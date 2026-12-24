@@ -239,6 +239,8 @@ describe('HilosStatusHistoryPage with real normalized rows and viewport', () => 
     act(() => zone.choose('Europe/Warsaw'))
     const h = page()
     h.window()
+    // No request below is answered: the rows on screen are the ones the table keeps.
+    h.windows.hold()
     const search = get('hilos-table-search')
     expect(search.getAttribute('aria-label')).toBe(
       'Search by component or maintenance title…',

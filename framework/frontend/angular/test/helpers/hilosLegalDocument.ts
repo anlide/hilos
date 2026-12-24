@@ -14,6 +14,10 @@ import {
   type TableViewportController,
 } from '@hilos/core/base'
 import type { HilosLegalAdminDocument } from '@hilos/core/admin/legal'
+import {
+  createTableWindowServer,
+  type TableWindowState,
+} from '@hilos/core/testing'
 import { vi } from 'vitest'
 import { HILOS_ROUTER } from '../../src/hilosRouterToken.js'
 
@@ -128,7 +132,6 @@ export function legalDocumentBench(
   const listeners = new Map<string, Set<Listener>>()
   const registered = new Map<string, TableViewportController<unknown>>()
   const controllers: TableViewportController<unknown>[] = []
-  const sendTableViewport = vi.fn(() => true)
   const sendTableRendered = vi.fn(() => true)
   const dispatch = vi.fn()
   const pageData = (document: unknown) => ({
@@ -156,7 +159,7 @@ export function legalDocumentBench(
     for (const [key, value] of Object.entries(pageData(document)))
       scope.data.set(key, value)
   }
-  const settingsWindow = (value: unknown) => ({
+  const settingsWindow = (value: unknown): TableWindowState => ({
     filter: {},
     rows: [
       {
@@ -164,29 +167,15 @@ export function legalDocumentBench(
         slots: { setting: { value, defaultValue: value } },
       },
     ],
-    totalCount: 1,
-    totalExact: true,
-    hasRowsBefore: false,
-    hasRowsAfter: false,
-    firstAnchor: null,
-    lastAnchor: null,
     limit: 25,
-    sort: [],
   })
-  const windowOf = (rows: TableRow[], tableKey: string) => ({
+  const windowOf = (rows: TableRow[], tableKey: string): TableWindowState => ({
     filter: tableKey === 'hilosLegalSettings' ? {} : { document: documentKey },
     rows,
-    totalCount: rows.length,
-    totalExact: true,
-    hasRowsBefore: false,
-    hasRowsAfter: false,
-    firstAnchor: null,
-    lastAnchor: null,
     limit: 25,
-    sort:
-      tableKey === 'hilosLegalRevisions'
-        ? [{ field: 'publishedOn', direction: 'desc' }]
-        : null,
+    ...(tableKey === 'hilosLegalRevisions'
+      ? { sort: [{ field: 'publishedOn', direction: 'desc' }] }
+      : {}),
   })
   const configuredDocument = Object.hasOwn(options, 'document')
     ? options.document
@@ -197,11 +186,27 @@ export function legalDocumentBench(
     'document' in configuredDocument
       ? configuredDocument.document
       : 'terms'
-  const responseWindows = options.tableKey
-    ? options.refused
-      ? {}
-      : { [options.tableKey]: windowOf(options.rows ?? [], options.tableKey) }
-    : { hilosLegalSettings: settingsWindow('freeze') }
+  const emit = (event: string, frame: { type?: string; data: unknown }) => {
+    for (const listener of listeners.get(event) ?? []) listener(frame)
+  }
+  // The window server answers every window request with the rows standing then;
+  // the page answer takes the table's first window from there too.
+  const windows = createTableWindowServer({
+    page,
+    tables: options.tableKey
+      ? { [options.tableKey]: windowOf(options.rows ?? [], options.tableKey) }
+      : { hilosLegalSettings: settingsWindow('freeze') },
+    deliver: (frame) =>
+      emit(
+        frame.type === 'table_window' ? 'tableWindow' : 'tableWindowRefused',
+        frame,
+      ),
+  })
+  const sendTableViewport = vi.fn(windows.connection.sendTableViewport)
+  const firstTableKey = options.tableKey ?? 'hilosLegalSettings'
+  const responseWindows = options.refused
+    ? {}
+    : { [firstTableKey]: windows.subscriptionWindow(firstTableKey) }
   const refusedWindows =
     options.tableKey && options.refused
       ? { [options.tableKey]: { errorCode: 'internal_error' } }
@@ -286,34 +291,25 @@ export function legalDocumentBench(
     sendTableRendered,
     dispatch,
     tableKey: options.tableKey,
-    emit(event: string, frame: { type?: string; data: unknown }) {
-      for (const listener of listeners.get(event) ?? []) listener(frame)
-    },
+    emit,
     window(tableKey: string, rows: TableRow[]) {
-      this.emit('tableWindow', {
-        type: 'table_window',
-        data: { page, tableKey, ...windowOf(rows, tableKey) },
-      })
+      windows.tables[tableKey] = windowOf(rows, tableKey)
+      windows.snapshot(tableKey)
     },
+    /** The table asks for its window anew, and that request is refused. */
     refuseWindow(tableKey: string) {
-      this.emit('tableWindowRefused', {
-        type: 'table_window_refused',
-        data: { page, tableKey, errorCode: 'internal_error' },
-      })
+      const resumeAnswers = windows.hold()
+      registered.get(tableKey)!.refresh()
+      windows.refuse('internal_error')
+      resumeAnswers()
     },
     /** The first answer carries the head and all four document links. */
     answer(document: unknown = DOCUMENT) {
       writePageData(document)
     },
     policy(value: unknown) {
-      for (const listener of listeners.get('tableWindow') ?? [])
-        listener({
-          data: {
-            page,
-            tableKey: 'hilosLegalSettings',
-            ...settingsWindow(value),
-          },
-        })
+      windows.tables.hilosLegalSettings = settingsWindow(value)
+      windows.snapshot('hilosLegalSettings')
     },
     listenerCount: () =>
       [...listeners.values()].reduce((sum, set) => sum + set.size, 0),

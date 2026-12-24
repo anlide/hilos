@@ -183,6 +183,8 @@ describe('HilosStatusSubscribersPage with the real viewport', () => {
     await nextTick()
     const search = h.wrapper.get('[data-id="hilos-table-search"]')
     expect(search.attributes('aria-label')).toBe('Search by email…')
+    // This window waits: the rows on screen are the ones the table keeps.
+    const answerAgain = h.windows.hold()
     await search.setValue('no-match')
     expect(h.viewports.at(-1)).toEqual([
       'hilos_status_subscribers',
@@ -190,6 +192,8 @@ describe('HilosStatusSubscribersPage with the real viewport', () => {
       expect.objectContaining({ filter: { search: 'no-match' } }),
     ])
     expect(h.wrapper.get('table').text()).toContain('reader@example.net')
+    h.windows.answer()
+    answerAgain()
     const filter = h.wrapper.get('[data-id="hilos-table-filter-confirmed"]')
     for (const [index, value] of [
       [0, true],

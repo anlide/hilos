@@ -19,6 +19,7 @@ import {
   HILOS_MODERATION_RULES_TABLE,
   type HilosModerationKindRow,
 } from '@hilos/core/admin/moderation'
+import { createTableWindowServer } from '@hilos/core/testing'
 import { afterEach, describe, expect, it } from 'vitest'
 import { HilosModerationKindRulesPage } from '@hilos/angular/admin/moderation'
 import { HILOS_ROUTER } from '@hilos/angular/base'
@@ -60,8 +61,18 @@ afterEach(() => {
 function backend() {
   const listeners = new Map<string, (event: { data?: unknown }) => void>()
   const sent: Array<Record<string, unknown>> = []
+  // The window server reads the socket: it answers every window request with the
+  // rows the last page answer declared, narrowed by the search it carries.
+  const windows = createTableWindowServer({
+    page: PAGE,
+    deliver: (frame) => receive(frame.type, frame.data),
+  })
   const socket: WebSocketLike = {
-    send: (text) => sent.push(JSON.parse(String(text))),
+    send: (text) => {
+      const frame = JSON.parse(String(text)) as Record<string, unknown>
+      sent.push(frame)
+      windows.receive(frame)
+    },
     close: () => {},
     addEventListener: (event, listener) => listeners.set(event, listener),
   }
@@ -111,6 +122,25 @@ function backend() {
     return { rowKey: row.kind, slots: { kind: row } }
   }
   function answer(row = initial, rules: string[] = [], search = ''): void {
+    windows.tables[HILOS_MODERATION_RULES_TABLE] = (request) => {
+      const sought = String(request?.filter.search ?? '')
+
+      return {
+        rows: rules
+          .map((rule, i) => ({
+            rowKey: String(i + 1),
+            slots: { rule: { id: i + 1, kind: row.kind, rule } },
+          }))
+          .filter(({ slots }) => slots.rule.rule.includes(sought)),
+        limit: 25,
+        filter: { kind: row.kind, ...(search === '' ? {} : { search }) },
+      }
+    }
+    windows.tables[TABLE] = {
+      rows: [wire(row)],
+      limit: 1,
+      filter: { kind: row.kind },
+    }
     receive('page_response', {
       page: PAGE,
       payload: {
@@ -134,33 +164,10 @@ function backend() {
           pageChildren: [],
         },
         windows: {
-          [HILOS_MODERATION_RULES_TABLE]: {
-            filter: { kind: row.kind, ...(search === '' ? {} : { search }) },
-            rows: rules.map((rule, i) => ({
-              rowKey: String(i + 1),
-              slots: { rule: { id: i + 1, kind: row.kind, rule } },
-            })),
-            sort: [],
-            limit: 25,
-            totalCount: rules.length,
-            totalExact: true,
-            hasRowsBefore: false,
-            hasRowsAfter: false,
-            firstAnchor: null,
-            lastAnchor: null,
-          },
-          [TABLE]: {
-            filter: { kind: row.kind },
-            rows: [wire(row)],
-            sort: [],
-            limit: 1,
-            totalCount: 1,
-            totalExact: true,
-            hasRowsBefore: false,
-            hasRowsAfter: false,
-            firstAnchor: null,
-            lastAnchor: null,
-          },
+          [HILOS_MODERATION_RULES_TABLE]: windows.subscriptionWindow(
+            HILOS_MODERATION_RULES_TABLE,
+          ),
+          [TABLE]: windows.subscriptionWindow(TABLE),
         },
       },
     })
@@ -269,25 +276,6 @@ describe('HilosModerationKindRulesPage', () => {
       tableKey: HILOS_MODERATION_RULES_TABLE,
       filter: { kind: policy.kind, search: 'no-match' },
     })
-    const request = h.sent
-      .filter((frame) => frame.type === 'table_viewport')
-      .at(-1)!
-    h.receive('table_window', {
-      page: PAGE,
-      tableKey: HILOS_MODERATION_RULES_TABLE,
-      requestId: String(request.requestId),
-      filter: { kind: policy.kind, search: 'no-match' },
-      rows: [],
-      sort: [],
-      limit: 25,
-      totalCount: 0,
-      totalExact: true,
-      hasRowsBefore: false,
-      hasRowsAfter: false,
-      firstAnchor: null,
-      lastAnchor: null,
-    })
-    fixture!.detectChanges()
     expect(text(view.querySelector('table'))).toContain('Nothing found')
     expect(text(view.querySelector('table'))).not.toContain(
       'No rules of your own yet',

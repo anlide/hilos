@@ -28,6 +28,10 @@ import {
   type HilosAnalyticsActionRow,
   type HilosAnalyticsContext,
 } from '@hilos/core/admin/analytics'
+import {
+  createTableWindowServer,
+  type TableWindowServer,
+} from '@hilos/core/testing'
 
 import { HilosAnalyticsBrowserSessionPage } from '../src/admin/analytics/HilosAnalyticsBrowserSessionPage.js'
 import { HilosRouterContext } from '../src/hilosRouterContext.js'
@@ -79,28 +83,12 @@ function writeAnswer(
 }
 
 /** The page answer's first window of the actions table. */
-function coldAnswer() {
+function coldAnswer(windows: TableWindowServer) {
   return {
     type: 'page_response',
     data: {
       page: PAGE,
-      payload: {
-        windows: {
-          [TABLE]: {
-            filter: {},
-            rows: [],
-            limit: 25,
-            totalCount: 0,
-            totalExact: true,
-            hasRowsBefore: false,
-            hasRowsAfter: false,
-            firstAnchor: null,
-            lastAnchor: null,
-            rowsBefore: 0,
-            sort: [{ field: 'createdTs', direction: 'asc' }],
-          },
-        },
-      },
+      payload: { windows: { [TABLE]: windows.subscriptionWindow(TABLE) } },
     },
   }
 }
@@ -109,7 +97,27 @@ function coldAnswer() {
 function fakeConnection() {
   const listeners = new Map<string, Set<Listener>>()
   const registered = new Map<string, Controller>()
-  const sendTableViewport = vi.fn(() => true)
+  // The page opens empty and asks for its own subject: the request waits until
+  // window() answers it or refuseWindow() refuses it.
+  const windows = createTableWindowServer({
+    page: PAGE,
+    tables: {
+      [TABLE]: {
+        rows: [],
+        limit: 25,
+        rowsBefore: 0,
+        sort: [{ field: 'createdTs', direction: 'asc' }],
+      },
+    },
+    deliver: (frame) => {
+      const event =
+        frame.type === 'table_window' ? 'tableWindow' : 'tableWindowRefused'
+      for (const listener of listeners.get(event) ?? [])
+        listener({ data: frame.data })
+    },
+  })
+  windows.hold()
+  const sendTableViewport = vi.fn(windows.connection.sendTableViewport)
   // Like the real connection, a stale binding cannot drop its successor.
   const unregisterTableWindow = vi.fn((key: string, source?: Controller) => {
     if (source === undefined || registered.get(key) === source)
@@ -135,6 +143,7 @@ function fakeConnection() {
 
   return {
     connection,
+    windows,
     listeners,
     registered,
     sendTableViewport,
@@ -207,7 +216,7 @@ function harness(
     // The router has ingested the answer and the connection still holds it
     // when the page mounts.
     writeAnswer(scopes.page()!, HEADER, 'Browser session #57', OWNER)
-    wire.held.pageResponse = coldAnswer()
+    wire.held.pageResponse = coldAnswer(wire.windows)
   }
   const context: HilosAnalyticsContext = { connection: wire.connection, scopes }
   function tree(nextContext: HilosAnalyticsContext) {
@@ -262,31 +271,23 @@ function harness(
       act(() => writeAnswer(scopes.page()!, value, label, owner))
     },
     coldWindow() {
-      const answer = coldAnswer()
+      const answer = coldAnswer(wire.windows)
       emit('projectSignal', answer.data, answer.type)
     },
     window(actions: Record<string, unknown>[], rowKey = '9') {
-      emit('tableWindow', {
-        page: PAGE,
-        tableKey: TABLE,
+      wire.windows.tables[TABLE] = {
         rows: actions.map((action) => ({ rowKey, slots: { action } })),
-        totalCount: actions.length,
-        totalExact: true,
         limit: 25,
-        hasRowsBefore: false,
-        hasRowsAfter: false,
-        sort: [],
-        firstAnchor: null,
-        lastAnchor: null,
         rowsBefore: 0,
+      }
+      act(() => {
+        if (wire.windows.lastRequest()?.answered === false)
+          wire.windows.answer()
+        else wire.windows.snapshot(TABLE)
       })
     },
     refuseWindow() {
-      emit('tableWindowRefused', {
-        page: PAGE,
-        tableKey: TABLE,
-        errorCode: 'unavailable',
-      })
+      act(() => wire.windows.refuse('unavailable'))
     },
   }
 }
@@ -622,6 +623,7 @@ describe('HilosAnalyticsBrowserSessionPage', () => {
     expect(h.view.container.textContent).toContain(
       'No actions recorded in this browser session yet',
     )
+    act(() => h.controller!.refresh())
     h.refuseWindow()
     expectHead(h, 'Browser session #57')
     expect(h.view.container.textContent).toContain('List unavailable')

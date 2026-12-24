@@ -11,7 +11,6 @@ import { flushPromises, mount } from '@vue/test-utils'
 import { defineComponent, h, markRaw, nextTick } from 'vue'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
-  type TableViewportController,
   ActionLifecycle,
   ActionError,
   type ActionHandle,
@@ -31,7 +30,6 @@ import {
   type Hideable,
   type PageSubscriptionError,
   type ProjectSignal,
-  type TableViewportDescriptor,
   resolveHilosPath,
   ScopeManager,
   createSignal,
@@ -62,6 +60,10 @@ import {
   USER_OPEN_SESSION_COUNT_FIELD,
   USER_PRESENCE_FIELD,
 } from '@hilos/core/admin/users'
+import {
+  createTableWindowServer,
+  type TableWindowRequest,
+} from '@hilos/core/testing'
 
 import HilosUserPage from './HilosUserPage.vue'
 import ErrorPage from '../../ErrorPage.vue'
@@ -163,7 +165,7 @@ function userContext(
   answerImpersonate: (reason?: string) => void
   failRename: () => void
   standingFrame: (data: Record<string, unknown>) => void
-  candidateViewports: TableViewportDescriptor[]
+  candidateViewports: readonly TableWindowRequest[]
   sent: Array<{ action: string; data: unknown; requestId?: string }>
 } {
   const scopes = options.scopes ?? new ScopeManager()
@@ -244,7 +246,6 @@ function userContext(
       listener(payload)
     }
   }
-  const candidateViewports: TableViewportDescriptor[] = []
   const candidateMerge: Record<string, unknown> = {
     accountMergeAvailability: { reserved: false, available: true },
     identities: options.candidateIdentitiesHidden
@@ -283,25 +284,17 @@ function userContext(
       },
     },
   ]
-  const serveCandidates = (requestId?: string): void => {
-    emit('tableWindow', {
-      data: {
-        page: HilosPages.USER,
-        tableKey: 'mergeCandidates',
-        requestId,
-        rows: candidateRows(),
-        totalCount: 2,
-        totalExact: true,
-        firstAnchor: null,
-        lastAnchor: null,
-        offset: 0,
+  // The window server answers every window request with the candidates standing then.
+  // The first window has none: no survivor narrows it, so the page has to ask.
+  const windows = createTableWindowServer({
+    page: HilosPages.USER,
+    tables: {
+      mergeCandidates: (request) => ({
+        rows: request ? candidateRows() : [],
         limit: 10,
-        hasRowsBefore: false,
-        hasRowsAfter: false,
-        sort: [],
-      },
-    })
-  }
+      }),
+    },
+  })
   const resendAt = Date.now()
   // The server's word on the step, answered on the next microtask as a socket would.
   const answerStepUp = (action: string, requestId?: string): void => {
@@ -337,41 +330,12 @@ function userContext(
     })
   }
   const connection = {
+    ...windows.connection,
     sendAction(action: string, data: unknown, requestId?: string): boolean {
       sent.push({ action, data, requestId })
       if (action.startsWith('hilos_step_up_')) {
         queueMicrotask(() => answerStepUp(action, requestId))
       }
-
-      return true
-    },
-    registerTableWindow(
-      tableKey: string,
-      controller: TableViewportController<unknown>,
-    ): void {
-      if (tableKey === 'mergeCandidates') {
-        controller.ingestSubscriptionWindow(
-          [],
-          0,
-          true,
-          null,
-          null,
-          10,
-          undefined,
-          {},
-          [],
-        )
-      }
-    },
-    unregisterTableWindow(): void {},
-    tableWindowDescriptors: () => ({}),
-    sendTableViewport(
-      _page: string,
-      _tableKey: string,
-      descriptor: TableViewportDescriptor,
-    ): boolean {
-      candidateViewports.push(descriptor)
-      serveCandidates(descriptor.requestId)
 
       return true
     },
@@ -382,8 +346,12 @@ function userContext(
       const eventListeners = listeners.get(event) ?? new Set()
       eventListeners.add(listener)
       listeners.set(event, eventListeners)
+      const stopWindows = windows.connection.on(event, listener)
 
-      return () => eventListeners.delete(listener)
+      return () => {
+        stopWindows()
+        eventListeners.delete(listener)
+      }
     },
   } as unknown as HilosConnection
 
@@ -514,7 +482,7 @@ function userContext(
         data,
       })
     },
-    candidateViewports,
+    candidateViewports: windows.requests,
     sent,
   }
 }

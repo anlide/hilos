@@ -71,6 +71,7 @@ import {
 } from '../../src/subscription/bindPageScope.js'
 import { type HilosTableProgress } from '../../src/table/tableProgress.js'
 import { type HilosTableSelectionTarget } from '../../src/table/tableSelection.js'
+import { createTableWindowServer } from '../../src/testing/tableWindowServer.js'
 import { bindTimeZoneState } from '../../src/timeZone/timeZoneState.js'
 import {
   readWireContract,
@@ -124,8 +125,12 @@ class BackupSocket implements WebSocketLike {
     Array<(event: { data?: unknown }) => void>
   >()
 
+  /** @param take Reads each frame the connection sends, as the server would. */
+  constructor(private readonly take?: (frame: unknown) => void) {}
+
   send(data: string | ArrayBuffer | Blob): void {
     this.sent.push(String(data))
+    this.take?.(JSON.parse(String(data)))
   }
 
   close(): void {}
@@ -157,11 +162,17 @@ interface BackupRequest extends TableViewportDescriptor {
 /** A mounted page and a table handle whose start is left to the case. */
 function liveBackupTable() {
   const sockets: BackupSocket[] = []
+  // Every case names the rows of an answer itself, so a request waits for it.
+  const windows = createTableWindowServer({
+    page: 'hilos_backup',
+    deliver: (frame) => socket().message(frame.type, frame.data),
+  })
+  windows.hold()
   const connection = new HilosConnection({
     url: 'ws://test/ws',
     projectSchemas: PAGE_SIGNAL_SCHEMAS,
     webSocketFactory: () => {
-      const socket = new BackupSocket()
+      const socket = new BackupSocket((frame) => windows.receive(frame))
       sockets.push(socket)
 
       return socket
@@ -184,24 +195,30 @@ function liveBackupTable() {
     socket().sent.map((text) => JSON.parse(text) as BackupRequest)
   const viewports = (): BackupRequest[] =>
     requests().filter((frame) => frame.type === 'table_viewport')
-  const window = (keys: string[], totalCount: number, pageIndex = 0) => {
-    const rowsBefore = pageIndex * 10
+  /** Declare the rows of the next window; the page asked for places them in the set. */
+  const declare = (
+    keys: string[],
+    totalCount: number,
+    filter: Record<string, unknown> = {},
+  ): void => {
+    windows.tables['hilosBackups'] = (request) => {
+      const rowsBefore = (request?.descriptor.pageIndex ?? 0) * 10
 
-    return {
-      filter: {},
-      rows: keys.map((rowKey) => ({
-        rowKey,
-        slots: { backup: { finished: true } },
-      })),
-      totalCount,
-      totalExact: true,
-      hasRowsBefore: rowsBefore > 0,
-      hasRowsAfter: rowsBefore + keys.length < totalCount,
-      rowsBefore,
-      limit: 10,
-      sort: [{ field: 'createdAt', direction: 'desc' }],
-      firstAnchor: { id: keys[0] },
-      lastAnchor: { id: keys.at(-1) },
+      return {
+        filter,
+        rows: keys.map((rowKey) => ({
+          rowKey,
+          slots: { backup: { finished: true } },
+        })),
+        totalCount,
+        hasRowsBefore: rowsBefore > 0,
+        hasRowsAfter: rowsBefore + keys.length < totalCount,
+        rowsBefore,
+        limit: 10,
+        sort: [{ field: 'createdAt', direction: 'desc' }],
+        firstAnchor: { id: keys[0] },
+        lastAnchor: { id: keys.at(-1) },
+      }
     }
   }
 
@@ -218,24 +235,17 @@ function liveBackupTable() {
       totalCount = 40,
       filter: Record<string, unknown> = {},
     ): void {
+      declare(keys, totalCount, filter)
       socket().message('page_response', {
         page: 'hilos_backup',
         payload: {
-          windows: { hilosBackups: { ...window(keys, totalCount), filter } },
+          windows: { hilosBackups: windows.subscriptionWindow('hilosBackups') },
         },
       })
     },
     answer(keys = ['b1'], totalCount = 40): void {
-      const pageIndex =
-        table.controller.descriptor()?.pageIndex ??
-        table.controller.frame.footer.get().page ??
-        0
-      socket().message('table_window', {
-        page: 'hilos_backup',
-        tableKey: 'hilosBackups',
-        ...window(keys, totalCount, pageIndex),
-        requestId: viewports().at(-1)?.requestId,
-      })
+      declare(keys, totalCount)
+      windows.answer()
     },
     dispose(): void {
       table.dispose()

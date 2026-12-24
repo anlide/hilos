@@ -34,6 +34,7 @@ import {
   type HilosMaintenanceContext,
   type HilosMaintenanceState,
 } from '@hilos/core/admin/maintenance'
+import { createTableWindowServer } from '@hilos/core/testing'
 import { HilosMaintenanceCirclePage as exportedPage } from '@hilos/angular/admin/maintenance'
 
 import { HilosMaintenanceCirclePage } from '../src/admin/maintenance/HilosMaintenanceCirclePage.js'
@@ -162,9 +163,9 @@ function makeActions(): {
 }
 
 /**
- * A context whose connection replays Circle's own page answer, carrying the
- * circle's first window, to every listener of project signals — the window is
- * never asked for on mount.
+ * A context whose window server opens the circle's table with Circle's own page
+ * answer — the window is never asked for on mount — and answers every window
+ * request with the members standing then.
  *
  * @param initial The members of the first window.
  * @param actions The action lifecycle the dialogs dispatch over.
@@ -185,52 +186,30 @@ function seededContext(
   const registered = new Map<string, TableViewportController<unknown>>()
   const scopes = new ScopeManager()
   scopes.openPage(HilosPages.MAINTENANCE_CIRCLE)
-  const windowListeners = new Set<(signal: { data: unknown }) => void>()
   const deltaListeners = new Set<(signal: { data: unknown }) => void>()
   const projectListeners = new Set<
     (signal: { type: string; data: unknown }) => void
   >()
-  const firstWindow = () => ({
-    filter: {},
-    rows: rows.map(wireRow),
-    totalCount: rows.length,
-    totalExact: true,
-    firstAnchor: null,
-    lastAnchor: null,
-    offset: 0,
-    limit: 10,
-    hasRowsBefore: false,
-    hasRowsAfter: false,
-    sort: [],
-  })
-  const serveWindow = (page: string, tableKey: string): void => {
-    for (const listener of windowListeners) {
-      listener({ data: { page, tableKey, ...firstWindow() } })
-    }
-  }
-  const pageAnswer = () => ({
-    type: 'page_response',
-    data: {
-      page: HilosPages.MAINTENANCE_CIRCLE,
-      payload: { windows: { [CIRCLE_TABLE]: firstWindow() } },
-    },
+  const windows = createTableWindowServer({
+    page: HilosPages.MAINTENANCE_CIRCLE,
+    tables: { [CIRCLE_TABLE]: () => ({ rows: rows.map(wireRow), limit: 10 }) },
   })
 
   const connection = {
+    ...windows.connection,
     registerTableWindow(
       tableKey: string,
       controller: TableViewportController<unknown>,
     ): void {
       registered.set(tableKey, controller)
+      windows.connection.registerTableWindow(tableKey, controller)
     },
-    unregisterTableWindow(tableKey: string): void {
+    unregisterTableWindow(
+      tableKey: string,
+      controller?: TableViewportController<unknown>,
+    ): void {
       registered.delete(tableKey)
-    },
-    tableWindowDescriptors: () => ({}),
-    sendTableViewport(page: string, tableKey: string): boolean {
-      serveWindow(page, tableKey)
-
-      return true
+      windows.connection.unregisterTableWindow(tableKey, controller)
     },
     sendTableRowFocus(page: string, tableKey: string, rowKey: string): boolean {
       focus.push(rowKey)
@@ -244,24 +223,18 @@ function seededContext(
       event: string,
       listener: (signal: { data: unknown }) => void,
     ): () => void {
-      if (event === 'tableWindow') {
-        windowListeners.add(listener)
-
-        return () => windowListeners.delete(listener)
-      }
       if (event === 'tableViewportDelta') {
         deltaListeners.add(listener)
 
         return () => deltaListeners.delete(listener)
       }
-      if (event === 'projectSignal') {
-        projectListeners.add(listener)
-        listener(pageAnswer())
+      const stopWindows = windows.connection.on(event, listener)
+      if (event === 'projectSignal') projectListeners.add(listener)
 
-        return () => projectListeners.delete(listener)
+      return () => {
+        stopWindows()
+        projectListeners.delete(listener)
       }
-
-      return () => {}
     },
   }
 

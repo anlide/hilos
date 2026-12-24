@@ -15,6 +15,10 @@ import {
   DAEMON_ENV_ENVIRONMENT_DATA,
   DAEMON_ENV_NODE_SILENT_DATA,
 } from '@hilos/core/admin/daemon'
+import {
+  createTableWindowServer,
+  type TableWindowState,
+} from '@hilos/core/testing'
 import { describe, expect, it, vi } from 'vitest'
 import { markRaw, nextTick } from 'vue'
 
@@ -52,7 +56,20 @@ function harness(diagramBuilt = false, nodeId = 'n1') {
   const listeners = new Map<string, Set<Listener>>()
   const activeWindows = new Map<string, unknown>()
   const lifecycle: string[] = []
-  const sendViewport = vi.fn()
+  // The window server answers every window request with the rows standing then.
+  const windows = createTableWindowServer({
+    page: HilosPages.DAEMON_ENV,
+    tables: {
+      hilosDaemonEnvKeys: windowState([], 'key'),
+      hilosDaemonEnvOrphans: windowState([], 'orphan'),
+    },
+    deliver: (frame) =>
+      emit(
+        frame.type === 'table_window' ? 'tableWindow' : 'tableWindowRefused',
+        { data: frame.data },
+      ),
+  })
+  const sendViewport = vi.fn(windows.connection.sendTableViewport)
   const connection = {
     on(event: string, listener: Listener): () => void {
       const group = listeners.get(event) ?? new Set<Listener>()
@@ -89,38 +106,16 @@ function harness(diagramBuilt = false, nodeId = 'n1') {
     }
   }
 
-  function keysWindowData(rows: Record<string, unknown>[]) {
+  function windowState(
+    rows: Record<string, unknown>[],
+    slot: string,
+  ): TableWindowState {
     return {
       rows: rows.map((row) => ({
         rowKey: String(row.key ?? row.rowKey),
-        slots: { key: row },
+        slots: { [slot]: row },
       })),
-      totalCount: rows.length,
-      totalExact: true,
-      hasRowsBefore: false,
-      hasRowsAfter: false,
       limit: 25,
-      sort: [],
-      firstAnchor: null,
-      lastAnchor: null,
-      rowsBefore: 0,
-    }
-  }
-
-  function orphansWindowData(rows: Record<string, unknown>[]) {
-    return {
-      rows: rows.map((row) => ({
-        rowKey: String(row.key ?? row.rowKey),
-        slots: { orphan: row },
-      })),
-      totalCount: rows.length,
-      totalExact: true,
-      hasRowsBefore: false,
-      hasRowsAfter: false,
-      limit: 25,
-      sort: [],
-      firstAnchor: null,
-      lastAnchor: null,
       rowsBefore: 0,
     }
   }
@@ -154,6 +149,12 @@ function harness(diagramBuilt = false, nodeId = 'n1') {
         },
       }
       ingest(scopes.page()!, { data })
+      if (keyRows !== undefined) {
+        windows.tables.hilosDaemonEnvKeys = windowState(keyRows, 'key')
+      }
+      if (orphanRows !== undefined) {
+        windows.tables.hilosDaemonEnvOrphans = windowState(orphanRows, 'orphan')
+      }
       emit('projectSignal', {
         type: 'page_response',
         data: {
@@ -163,32 +164,21 @@ function harness(diagramBuilt = false, nodeId = 'n1') {
             windows: {
               ...(keyRows === undefined
                 ? {}
-                : { hilosDaemonEnvKeys: keysWindowData(keyRows) }),
+                : {
+                    hilosDaemonEnvKeys:
+                      windows.subscriptionWindow('hilosDaemonEnvKeys'),
+                  }),
               ...(orphanRows === undefined
                 ? {}
-                : { hilosDaemonEnvOrphans: orphansWindowData(orphanRows) }),
+                : {
+                    hilosDaemonEnvOrphans: windows.subscriptionWindow(
+                      'hilosDaemonEnvOrphans',
+                    ),
+                  }),
             },
           },
         },
       })
-      if (keyRows !== undefined) {
-        emit('tableWindow', {
-          data: {
-            page: HilosPages.DAEMON_ENV,
-            tableKey: 'hilosDaemonEnvKeys',
-            ...keysWindowData(keyRows),
-          },
-        })
-      }
-      if (orphanRows !== undefined) {
-        emit('tableWindow', {
-          data: {
-            page: HilosPages.DAEMON_ENV,
-            tableKey: 'hilosDaemonEnvOrphans',
-            ...orphansWindowData(orphanRows),
-          },
-        })
-      }
     },
     selectNode(nextNodeId: string): void {
       currentRoute.set({

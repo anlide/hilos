@@ -122,21 +122,17 @@ function historyPage(viewer = false) {
       data: unknown = catalog,
       filter: Record<string, unknown> = {},
     ) {
+      h.windows.tables.hilosStatusHistory = {
+        rows,
+        limit: 25,
+        sort: [{ field: 'startedAt', direction: 'desc' }],
+        filter,
+      }
       answer({
         data: { statusHistory: data },
         windows: {
-          hilosStatusHistory: {
-            rows,
-            totalCount: rows.length,
-            totalExact: true,
-            hasRowsBefore: false,
-            hasRowsAfter: false,
-            firstAnchor: null,
-            lastAnchor: null,
-            limit: 25,
-            sort: [{ field: 'startedAt', direction: 'desc' }],
-            filter,
-          },
+          hilosStatusHistory:
+            h.windows.subscriptionWindow('hilosStatusHistory'),
         },
       })
     },
@@ -228,6 +224,8 @@ describe('HilosStatusHistoryPage over the real viewport', () => {
   it('delegates history filters and Start order while visible values update before Apply', () => {
     const h = historyPage()
     h.window()
+    // No request below is answered: the deltas land on the rows the table keeps.
+    h.windows.hold()
     h.detect()
     expect(
       el<HTMLInputElement>('hilos-table-search').getAttribute('aria-label'),

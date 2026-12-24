@@ -19,6 +19,7 @@ import type {
   HilosChannelSummary,
   HilosCommunicationsContext,
 } from '@hilos/core/admin/communications'
+import { createTableWindowServer } from '@hilos/core/testing'
 import { HilosRouterContext } from '../src/hilosRouterContext.js'
 
 export const channelSummary: HilosChannelSummary = {
@@ -113,48 +114,36 @@ export function communicationsHarness(
       : page === HilosPages.COMMUNICATIONS_DELIVERIES
         ? 'hilosNotificationDeliveries'
         : 'hilosCommunicationsChannelFields'
-  function pushWindow(requestId?: string) {
-    emit('tableWindow', {
-      data: {
-        page,
-        tableKey: table,
-        requestId,
+  // The window server answers every window request with the page's own rows.
+  const windows = createTableWindowServer({
+    page,
+    tables: {
+      [table]: {
         rows:
           page === HilosPages.COMMUNICATIONS
             ? [{ rowKey: 'email', slots: { channel: channelSummary } }]
             : [],
-        totalCount: page === HilosPages.COMMUNICATIONS ? 1 : 0,
-        totalExact: true,
-        offset: 0,
         limit: 20,
-        hasRowsBefore: false,
-        hasRowsAfter: false,
-        sort: [],
-        firstAnchor: null,
-        lastAnchor: null,
       },
-    })
-  }
-  const unregister = vi.fn(),
+    },
+  })
+  const unregister = vi.fn(windows.connection.unregisterTableWindow),
     focus = vi.fn(),
-    viewport = vi.fn<HilosConnection['sendTableViewport']>(
-      (_page, _table, descriptor) => {
-        pushWindow(descriptor.requestId)
-        return true
-      },
-    )
+    viewport = vi.fn(windows.connection.sendTableViewport)
   const connection = {
     on(event: string, listener: (frame: never) => void) {
       const set = listeners.get(event) ?? new Set()
       listeners.set(event, set)
       set.add(listener)
+      const stopWindows = windows.connection.on(event, listener)
       return () => {
+        stopWindows()
         set.delete(listener)
       }
     },
-    registerTableWindow: () => pushWindow(),
+    registerTableWindow: windows.connection.registerTableWindow,
     unregisterTableWindow: unregister,
-    tableWindowDescriptors: () => ({}),
+    tableWindowDescriptors: windows.connection.tableWindowDescriptors,
     sendTableViewport: viewport,
     sendTableRendered: () => true,
     sendTableRowFocus: focus,

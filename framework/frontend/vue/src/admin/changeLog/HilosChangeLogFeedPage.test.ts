@@ -25,6 +25,7 @@ import {
   type HilosChangeLogEntry,
   type HilosChangeLogOverview,
 } from '@hilos/core/admin/change-log'
+import { createTableWindowServer } from '@hilos/core/testing'
 
 import HilosChangeLogFeedPage from './HilosChangeLogFeedPage.vue'
 import HilosViewportTable from '../../HilosViewportTable.vue'
@@ -279,8 +280,6 @@ class Source implements ActionLifecycleSource {
   }
 }
 
-type WindowListener = (signal: { data: Record<string, unknown> }) => void
-
 function harness(
   overview: HilosChangeLogOverview = OVERVIEW,
   rows: Array<{ rowKey: string; slots: Record<string, unknown> }> = [],
@@ -288,38 +287,16 @@ function harness(
   const scopes = new ScopeManager()
   const scope = scopes.openPage(HilosPages.CHANGE_LOG_FEED)
   scope.data.set(CHANGE_LOG_OVERVIEW_SECTION, overview)
-  const listeners = new Set<WindowListener>()
+  // The window server answers every window request with the rows standing then;
+  // the page opens empty, and pushWindow() brings the rows.
+  const windows = createTableWindowServer({
+    page: HilosPages.CHANGE_LOG_FEED,
+    tables: { [TABLE]: { rows: [], limit: 25 } },
+  })
   const connection = {
-    registerTableWindow(
-      _key: string,
-      controller: TableViewportController<unknown>,
-    ): void {
-      controller.ingestSubscriptionWindow(
-        [],
-        0,
-        true,
-        null,
-        null,
-        25,
-        undefined,
-        {},
-        [],
-      )
-    },
-    unregisterTableWindow(): void {},
-    tableWindowDescriptors: () => ({}),
-    sendTableViewport(): boolean {
-      return true
-    },
+    ...windows.connection,
     sendTableRendered(): boolean {
       return true
-    },
-    on(event: string, listener: WindowListener): () => void {
-      if (event === 'tableWindow') {
-        listeners.add(listener)
-        return () => listeners.delete(listener)
-      }
-      return () => {}
     },
   }
   const source = new Source()
@@ -331,21 +308,8 @@ function harness(
     actions,
   }
   function pushWindow(nextRows = rows) {
-    const data = {
-      page: HilosPages.CHANGE_LOG_FEED,
-      tableKey: TABLE,
-      rows: nextRows,
-      totalCount: nextRows.length,
-      totalExact: true,
-      firstAnchor: null,
-      lastAnchor: null,
-      offset: 0,
-      limit: 25,
-      hasRowsBefore: false,
-      hasRowsAfter: false,
-      sort: [],
-    }
-    for (const listener of listeners) listener({ data })
+    windows.tables[TABLE] = { rows: nextRows, limit: 25 }
+    windows.snapshot(TABLE)
   }
   return { context, scope, pushWindow, source }
 }

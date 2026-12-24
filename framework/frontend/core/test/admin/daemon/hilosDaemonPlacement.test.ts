@@ -14,18 +14,18 @@ import {
   type HilosDaemonPlacementNode,
   type HilosDaemonPlacementRow,
 } from '../../../src/admin/daemon/hilosDaemonPlacement.js'
-import {
-  type HilosConnection,
-  type TableViewportDescriptor,
-} from '../../../src/connection/HilosConnection.js'
+import { type HilosConnection } from '../../../src/connection/HilosConnection.js'
 import { HilosPages } from '../../../src/routing/hilosPages.js'
 import { ScopeManager } from '../../../src/state/ScopeManager.js'
 import { createSignal } from '../../../src/state/signal.js'
 import { type TableRow } from '../../../src/state/TableRowsStore.js'
+import { createTableWindowServer } from '../../../src/testing/index.js'
 import {
   type HilosDaemonOverviewData,
   type HilosDaemonOverviewNode,
 } from '../../../src/admin/daemon/hilosDaemonOverview.js'
+
+const TABLE = 'hilosDaemonPlacement'
 
 function row(
   overrides: Partial<HilosDaemonPlacementRow> = {},
@@ -46,11 +46,10 @@ function rawRow(rowKey: string, slot: Record<string, unknown>): TableRow {
 }
 
 function stubTable(nodes: readonly HilosDaemonPlacementNode[]) {
-  const sent: Array<{
-    page: string
-    tableKey: string
-    descriptor: TableViewportDescriptor
-  }> = []
+  // The cases hand every window out themselves: a request waits for its answer.
+  const windows = createTableWindowServer({ page: HilosPages.DAEMON_PLACEMENT })
+  windows.hold()
+  const sent = windows.requests
   const sentRendered: Array<{
     page: string
     tableKey: string
@@ -63,28 +62,21 @@ function stubTable(nodes: readonly HilosDaemonPlacementNode[]) {
     const group = listeners.get(event) ?? new Set()
     group.add(listener)
     listeners.set(event, group)
+    const stopWindows = windows.connection.on(event, listener)
     return () => {
+      stopWindows()
       group.delete(listener)
       unbind()
     }
   })
-  const unregister = vi.fn()
+  const unregister = vi.fn(windows.connection.unregisterTableWindow)
   const scopes = new ScopeManager()
   scopes.openPage(HilosPages.DAEMON_PLACEMENT)
   const context: HilosDaemonPlacementContext = {
     connection: {
+      ...windows.connection,
       on,
-      registerTableWindow: vi.fn(),
       unregisterTableWindow: unregister,
-      tableWindowDescriptors: () => ({}),
-      sendTableViewport(
-        page: string,
-        tableKey: string,
-        descriptor: TableViewportDescriptor,
-      ): boolean {
-        sent.push({ page, tableKey, descriptor })
-        return true
-      },
       sendTableRendered(
         page: string,
         tableKey: string,
@@ -100,6 +92,7 @@ function stubTable(nodes: readonly HilosDaemonPlacementNode[]) {
   return {
     table: createHilosDaemonPlacementTable(context, nodeSignal),
     nodeSignal,
+    windows,
     sent,
     sentRendered,
     context,
@@ -365,43 +358,27 @@ function stubView() {
   const h = stubTable([])
   const overview = createSignal<HilosDaemonOverviewData | null>(viewPicture())
   const view = createHilosDaemonPlacementView(h.context, overview)
+  /** Change the rows and send them: to the request still waiting, or unasked. */
+  const serve = (rows: readonly TableRow[]) => {
+    h.windows.tables[TABLE] = { rows, limit: 25 }
+    if (h.sent.at(-1)?.answered === false) h.windows.answer()
+    else h.windows.snapshot(TABLE)
+  }
   const window = (
     ids: readonly string[] | null = ['chat_room:1', 'chat_room:2'],
-    requestId?: string,
-  ) => {
-    view.controller.ingestWindow(
-      [
-        rawRow('chat_room', {
-          agentType: 'chat_room',
-          placement: 'policy',
-          idle: false,
-          nodes: [{ nodeId: 'n1', agentIds: ids }],
-          unplacedAgentIds: [],
-        }),
-      ],
-      1,
-      true,
-      null,
-      null,
-      25,
-      null,
-      requestId,
-    )
-  }
+  ) =>
+    serve([
+      rawRow('chat_room', {
+        agentType: 'chat_room',
+        placement: 'policy',
+        idle: false,
+        nodes: [{ nodeId: 'n1', agentIds: ids }],
+        unplacedAgentIds: [],
+      }),
+    ])
   view.start()
-  view.controller.ingestSubscriptionWindow(
-    [],
-    0,
-    true,
-    null,
-    null,
-    25,
-    undefined,
-    {},
-    [],
-  )
   window()
-  return { ...h, overview, view, window }
+  return { ...h, overview, view, serve, window }
 }
 
 describe('daemon placement view', () => {
@@ -485,22 +462,15 @@ describe('daemon placement view', () => {
       ...viewPicture(),
       nodes: [...viewPicture().nodes, ...viewPicture({ nodeId: 'n2' }).nodes],
     })
-    h.view.controller.ingestWindow(
-      [
-        rawRow('chat_room', {
-          agentType: 'chat_room',
-          nodes: [
-            { nodeId: 'n1', agentIds: ['chat_room:1'] },
-            { nodeId: 'n2', agentIds: ['chat_room:2'] },
-          ],
-        }),
-      ],
-      1,
-      true,
-      null,
-      null,
-      25,
-    )
+    h.serve([
+      rawRow('chat_room', {
+        agentType: 'chat_room',
+        nodes: [
+          { nodeId: 'n1', agentIds: ['chat_room:1'] },
+          { nodeId: 'n2', agentIds: ['chat_room:2'] },
+        ],
+      }),
+    ])
     h.view.openCell('chat_room', 'n1')
     h.view.openCell('chat_room', 'n2')
     expect(h.view.selectedCell.get()).toEqual({
@@ -570,23 +540,11 @@ describe('daemon placement view', () => {
   it('forgets a missing row or node cell and will not revive it later', () => {
     const h = stubView()
     h.view.openCell('chat_room', 'n1')
-    h.view.controller.ingestWindow([], 0, true, null, null, 25)
+    h.serve([])
     h.window()
     expect(h.view.selectedCell.get()).toBeNull()
     h.view.openCell('chat_room', 'n1')
-    h.view.controller.ingestWindow(
-      [
-        rawRow('chat_room', {
-          agentType: 'chat_room',
-          nodes: [],
-        }),
-      ],
-      1,
-      true,
-      null,
-      null,
-      25,
-    )
+    h.serve([rawRow('chat_room', { agentType: 'chat_room', nodes: [] })])
     h.window()
     expect(h.view.selectedCell.get()).toBeNull()
     h.view.dispose()
@@ -643,7 +601,7 @@ describe('daemon placement view', () => {
       expect(h.view.controller.frame.body.get()).toBe('loading')
       expect(h.view.selectedCell.get()).toBeNull()
       h.view.openCell('chat_room', 'n1')
-      h.window(['chat_room:99'], h.sent.at(-1)?.descriptor.requestId)
+      h.window(['chat_room:99'])
       expect(h.view.selectedCell.get()).toBeNull()
       expect(h.view.controller.rows.get()[0]?.expanded).toBe(false)
       h.view.openCell('chat_room', 'n1')
@@ -651,16 +609,7 @@ describe('daemon placement view', () => {
       expect(h.view.controller.rows.get()[0]?.expanded).toBe(true)
       h.view.controller.setSearch('absent')
       vi.advanceTimersByTime(1000)
-      h.view.controller.ingestWindow(
-        [],
-        0,
-        true,
-        null,
-        null,
-        25,
-        null,
-        h.sent.at(-1)?.descriptor.requestId,
-      )
+      h.serve([])
       h.window()
       expect(h.view.selectedCell.get()).toBeNull()
     } finally {

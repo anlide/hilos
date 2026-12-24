@@ -14,6 +14,7 @@ import {
   HILOS_MODERATION_KINDS_TABLE,
   type HilosModerationKindRow,
 } from '@hilos/core/admin/moderation'
+import { createTableWindowServer } from '@hilos/core/testing'
 import { afterEach, describe, expect, it } from 'vitest'
 import { HilosModerationKindPage } from '@hilos/angular/admin/moderation'
 import { HILOS_ROUTER } from '@hilos/angular/base'
@@ -53,8 +54,18 @@ afterEach(() => {
 function backend() {
   const listeners = new Map<string, (event: { data?: unknown }) => void>()
   const sent: Array<Record<string, unknown>> = []
+  // The window server reads the socket: it answers every window request with the
+  // rows the last page answer declared.
+  const windows = createTableWindowServer({
+    page: PAGE,
+    deliver: (frame) => receive(frame.type, frame.data),
+  })
   const socket: WebSocketLike = {
-    send: (text) => sent.push(JSON.parse(String(text))),
+    send: (text) => {
+      const frame = JSON.parse(String(text)) as Record<string, unknown>
+      sent.push(frame)
+      windows.receive(frame)
+    },
     close: () => {},
     addEventListener: (event, listener) => listeners.set(event, listener),
   }
@@ -101,6 +112,11 @@ function backend() {
     return { rowKey: row.kind, slots: { kind: row } }
   }
   function answer(row = initial): void {
+    windows.tables[TABLE] = {
+      rows: [wire(row)],
+      limit: 1,
+      filter: { kind: row.kind },
+    }
     receive('page_response', {
       page: PAGE,
       payload: {
@@ -120,20 +136,7 @@ function backend() {
           pageTabs: [{ page: PAGE, label: 'Overview' }],
           pageChildren: [],
         },
-        windows: {
-          [TABLE]: {
-            filter: { kind: row.kind },
-            rows: [wire(row)],
-            sort: [],
-            limit: 1,
-            totalCount: 1,
-            totalExact: true,
-            hasRowsBefore: false,
-            hasRowsAfter: false,
-            firstAnchor: null,
-            lastAnchor: null,
-          },
-        },
+        windows: { [TABLE]: windows.subscriptionWindow(TABLE) },
       },
     })
   }

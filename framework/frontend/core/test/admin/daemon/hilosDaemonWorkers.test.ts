@@ -14,10 +14,7 @@ import {
   type HilosDaemonWorkersContext,
 } from '../../../src/admin/daemon/hilosDaemonWorkers.js'
 import * as connection from '../../../src/connection/HilosConnection.js'
-import {
-  type HilosConnection,
-  type TableViewportDescriptor,
-} from '../../../src/connection/HilosConnection.js'
+import { type HilosConnection } from '../../../src/connection/HilosConnection.js'
 import { SIGNAL_HANDSHAKE_RESPONSE } from '../../../src/protocol/constants.js'
 import type { ProjectSignal } from '../../../src/protocol/parseSignal.js'
 import { HilosPages } from '../../../src/routing/hilosPages.js'
@@ -25,6 +22,10 @@ import { applyServerTime } from '../../../src/session/serverClock.js'
 import { ScopeManager } from '../../../src/state/ScopeManager.js'
 import { subscribeSignal } from '../../../src/state/signal.js'
 import { type TableRow } from '../../../src/state/TableRowsStore.js'
+import {
+  createTableWindowServer,
+  type TableWindowServer,
+} from '../../../src/testing/index.js'
 import { bindReader } from '../../format/readerFixture.js'
 
 function row(
@@ -53,45 +54,39 @@ function rawRow(rowKey: string, slot: Record<string, unknown>): TableRow {
 function stubTable(nodeId = 'n1'): {
   table: ReturnType<typeof createHilosDaemonWorkersTable>
   handshake(): void
-  sent: Array<{
-    page: string
-    tableKey: string
-    descriptor: TableViewportDescriptor
-  }>
+  sent: TableWindowServer['requests']
 } {
-  const sent: Array<{
-    page: string
-    tableKey: string
-    descriptor: TableViewportDescriptor
-  }> = []
+  // The window server opens the table and answers every window request.
+  const windows = createTableWindowServer({
+    page: HilosPages.DAEMON_WORKERS,
+    tables: {
+      hilosDaemonWorkers: { rows: [], limit: 25 },
+    },
+  })
+  const scopes = new ScopeManager()
+  scopes.openPage(HilosPages.DAEMON_WORKERS)
   const projectListeners = new Set<(signal: ProjectSignal) => void>()
   const context: HilosDaemonWorkersContext = {
     connection: {
+      ...windows.connection,
       on(event: string, listener: (signal: ProjectSignal) => void) {
+        const stopWindows = windows.connection.on(event, listener)
         if (event === 'projectSignal') projectListeners.add(listener)
-        return () => projectListeners.delete(listener)
-      },
-      registerTableWindow(): void {},
-      unregisterTableWindow(): void {},
-      tableWindowDescriptors: () => ({}),
-      sendTableViewport(
-        page: string,
-        tableKey: string,
-        descriptor: TableViewportDescriptor,
-      ): boolean {
-        sent.push({ page, tableKey, descriptor })
-        return true
+        return () => {
+          stopWindows()
+          projectListeners.delete(listener)
+        }
       },
       sendTableRendered(): boolean {
         return true
       },
     } as unknown as HilosConnection,
-    scopes: new ScopeManager(),
+    scopes,
   }
 
   return {
     table: createHilosDaemonWorkersTable(context, nodeId),
-    sent,
+    sent: windows.requests,
     handshake() {
       for (const listener of projectListeners)
         listener({ type: SIGNAL_HANDSHAKE_RESPONSE, data: {} } as ProjectSignal)
@@ -154,22 +149,13 @@ describe('daemon workers viewport', () => {
     const { table, sent } = stubTable('standalone')
     expect(table.controller.descriptor()).toBeNull()
 
-    table.controller.ingestSubscriptionWindow(
-      [],
-      0,
-      true,
-      null,
-      null,
-      25,
-      undefined,
-      {},
-      [],
-    )
+    table.start()
 
     expect(sent.at(-1)?.page).toBe(HilosPages.DAEMON_WORKERS)
     expect(sent.at(-1)?.tableKey).toBe('hilosDaemonWorkers')
     expect(sent.at(-1)?.descriptor.filter).toEqual({ node: 'standalone' })
     expect(sent.at(-1)?.descriptor.sort).toBeNull()
+    table.dispose()
   })
 
   it('declares seven unsorted row columns and an agent detail panel', () => {

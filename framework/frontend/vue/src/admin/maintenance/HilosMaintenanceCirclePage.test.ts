@@ -26,6 +26,7 @@ import type {
   WritableSignal,
 } from '@hilos/core/base'
 import type { HilosMaintenanceContext } from '@hilos/core/admin/maintenance'
+import { createTableWindowServer } from '@hilos/core/testing'
 
 import HilosMaintenanceCirclePage from './HilosMaintenanceCirclePage.vue'
 import { hilosRouterKey } from '../../hilosRouterKey.js'
@@ -163,65 +164,17 @@ function seededContext(
   const focus: string[] = []
   const scopes = new ScopeManager()
   scopes.openPage(HilosPages.MAINTENANCE_CIRCLE)
-  const windowListeners = new Set<(signal: { data: unknown }) => void>()
   const deltaListeners = new Set<(signal: { data: unknown }) => void>()
   const stateListeners = new Set<
     (signal: { type: string; data: unknown }) => void
   >()
-  const serveWindow = (
-    page: string = HilosPages.MAINTENANCE_CIRCLE,
-    tableKey: string = CIRCLE_TABLE,
-  ): void => {
-    const data = {
-      page,
-      tableKey,
-      rows: rows.map(wireRow),
-      totalCount: rows.length,
-      totalExact: true,
-      firstAnchor: null,
-      lastAnchor: null,
-      offset: 0,
-      limit: 10,
-      hasRowsBefore: false,
-      hasRowsAfter: false,
-      sort: [],
-    }
-    for (const listener of windowListeners) {
-      listener({ data })
-    }
-  }
-
-  const pageWindow = () => ({
-    type: 'page_response',
-    data: {
-      page: HilosPages.MAINTENANCE_CIRCLE,
-      payload: {
-        windows: {
-          [CIRCLE_TABLE]: {
-            filter: {},
-            rows: rows.map(wireRow),
-            totalCount: rows.length,
-            totalExact: true,
-            hasRowsBefore: false,
-            hasRowsAfter: false,
-            firstAnchor: null,
-            lastAnchor: null,
-            offset: 0,
-            limit: 10,
-          },
-        },
-      },
-    },
+  // The window server answers every window request with the same circle.
+  const windows = createTableWindowServer({
+    page: HilosPages.MAINTENANCE_CIRCLE,
+    tables: { [CIRCLE_TABLE]: { rows: rows.map(wireRow), limit: 10 } },
   })
   const connection = {
-    registerTableWindow(): void {},
-    unregisterTableWindow(): void {},
-    tableWindowDescriptors: () => ({}),
-    sendTableViewport(page: string, tableKey: string): boolean {
-      serveWindow(page, tableKey)
-
-      return true
-    },
+    ...windows.connection,
     sendTableRowFocus(page: string, tableKey: string, rowKey: string): boolean {
       focus.push(rowKey)
 
@@ -234,29 +187,26 @@ function seededContext(
       event: string,
       listener: (signal: { data: unknown }) => void,
     ): () => void {
-      if (event === 'tableWindow') {
-        windowListeners.add(listener)
-
-        return () => windowListeners.delete(listener)
-      }
       if (event === 'tableViewportDelta') {
         deltaListeners.add(listener)
 
         return () => deltaListeners.delete(listener)
       }
+      const stopWindows = windows.connection.on(event, listener)
       if (event === 'projectSignal') {
-        stateListeners.add(
-          listener as (signal: { type: string; data: unknown }) => void,
-        )
-        listener(pageWindow())
+        const stateListener = listener as (signal: {
+          type: string
+          data: unknown
+        }) => void
+        stateListeners.add(stateListener)
 
-        return () =>
-          stateListeners.delete(
-            listener as (signal: { type: string; data: unknown }) => void,
-          )
+        return () => {
+          stopWindows()
+          stateListeners.delete(stateListener)
+        }
       }
 
-      return () => {}
+      return stopWindows
     },
   }
 

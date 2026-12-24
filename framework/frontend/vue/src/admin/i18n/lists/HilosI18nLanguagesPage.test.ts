@@ -18,6 +18,7 @@ import {
   type HilosRouter,
   type PageRouteMatch,
 } from '@hilos/core/base'
+import { createTableWindowServer } from '@hilos/core/testing'
 import { describe, expect, it, vi } from 'vitest'
 import { nextTick, ref } from 'vue'
 
@@ -113,43 +114,19 @@ function context(
 ) {
   const scopes = new ScopeManager()
   const scope = scopes.openPage(HilosPages.I18N_LANGUAGES)
-  const windowListeners = new Set<Listener>()
   const deltaListeners = new Set<Listener>()
   const focused: string[] = []
   const tableRows = rows.map((language) => ({
     rowKey: language.rowKey,
     slots: { language },
   }))
-  const serveWindow = (): void => {
-    const data = {
-      page: HilosPages.I18N_LANGUAGES,
-      tableKey: HILOS_I18N_LANGUAGES_TABLE,
-      rows: tableRows,
-      totalCount: tableRows.length,
-      totalExact: true,
-      firstAnchor: null,
-      lastAnchor: null,
-      offset: 0,
-      limit: 100,
-      hasRowsBefore: false,
-      hasRowsAfter: false,
-      sort: [],
-    }
-    for (const listener of windowListeners) {
-      listener({ data })
-    }
-  }
+  // The window server answers every window request with the same languages.
+  const windows = createTableWindowServer({
+    page: HilosPages.I18N_LANGUAGES,
+    tables: { [HILOS_I18N_LANGUAGES_TABLE]: { rows: tableRows, limit: 100 } },
+  })
   const connection = {
-    registerTableWindow(tableKey: string): void {
-      if (tableKey === HILOS_I18N_LANGUAGES_TABLE) {
-        serveWindow()
-      }
-    },
-    unregisterTableWindow(): void {},
-    tableWindowDescriptors: () => ({}),
-    sendTableViewport(): boolean {
-      return true
-    },
+    ...windows.connection,
     sendTableRendered(): boolean {
       return true
     },
@@ -164,13 +141,7 @@ function context(
           deltaListeners.delete(listener)
         }
       }
-      if (event === 'tableWindow') {
-        windowListeners.add(listener)
-
-        return () => windowListeners.delete(listener)
-      }
-
-      return () => {}
+      return windows.connection.on(event, listener)
     },
   } as unknown as HilosConnection
 

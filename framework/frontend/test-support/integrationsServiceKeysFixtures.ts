@@ -28,6 +28,11 @@ import {
   type TableViewportDescriptor,
   type WebSocketLike,
 } from '@hilos/core/base'
+import {
+  createTableWindowServer,
+  type TableWindowRequest,
+  type TableWindowState,
+} from '@hilos/core/testing'
 
 import {
   SIGNAL_TYPE_TABLE_FACETS,
@@ -114,20 +119,16 @@ function wireRow(row: HilosServiceKeyRow) {
   return { rowKey: row.code, slots: { [INTEGRATIONS_SERVICE_KEY_SLOT]: row } }
 }
 
-function windowOf(
+/** What the server holds for the Service keys table: the rows, in the opening order. */
+function keysWindow(
   rows: readonly HilosServiceKeyRow[],
-  sort: TableViewportDescriptor['sort'] = [],
-) {
+  filter: Readonly<Record<string, unknown>> = {},
+): TableWindowState {
   return {
     rows: rows.map(wireRow),
     limit: 25,
-    hasRowsBefore: false,
-    hasRowsAfter: false,
-    sort: sort ?? [],
-    totalCount: rows.length,
-    totalExact: true,
-    firstAnchor: null,
-    lastAnchor: null,
+    sort: [{ field: SERVICE_KEY_LABEL_FIELD, direction: 'asc' }],
+    filter,
   }
 }
 
@@ -136,14 +137,27 @@ export function serviceKeysBackend(viewer = false) {
   const page = serviceKeysPage
   const tableKey = INTEGRATIONS_SERVICE_KEYS_TABLE
   const sent: SentFrame[] = []
+  const taken = new Map<SentFrame, TableWindowRequest>()
   let listeners: Map<string, (event: { data?: unknown }) => void>
+  // The tests drive every window themselves, so a request waits for its answer.
+  const windows = createTableWindowServer({
+    page,
+    tables: { [tableKey]: keysWindow([]) },
+    deliver: (frame) => deliver(frame),
+  })
+  windows.hold()
   const connection = new HilosConnection({
     url: 'ws://test/ws',
     webSocketFactory: (): WebSocketLike => {
       const current = new Map<string, (event: { data?: unknown }) => void>()
       listeners = current
       return {
-        send: (text) => sent.push(JSON.parse(String(text))),
+        send: (text) => {
+          const frame = JSON.parse(String(text)) as SentFrame
+          sent.push(frame)
+          const request = windows.receive(frame)
+          if (request) taken.set(frame, request)
+        },
         close: () => {},
         addEventListener: (event, listener) => current.set(event, listener),
       }
@@ -190,35 +204,41 @@ export function serviceKeysBackend(viewer = false) {
   const answerFrame = (
     rows: readonly HilosServiceKeyRow[],
     filter: Readonly<Record<string, unknown>> = {},
-  ) => ({
-    type: SIGNAL_TYPE_PAGE_RESPONSE,
-    data: {
-      page,
-      payload: {
-        data: {
-          pageLabel: 'Service keys',
-          pageHeadOwner: {
-            page: HilosPages.INTEGRATIONS,
-            label: 'Integrations',
-            lead: '',
-            icon: null,
+  ) => {
+    windows.tables[tableKey] = keysWindow(rows, filter)
+
+    return {
+      type: SIGNAL_TYPE_PAGE_RESPONSE,
+      data: {
+        page,
+        payload: {
+          data: {
+            pageLabel: 'Service keys',
+            pageHeadOwner: {
+              page: HilosPages.INTEGRATIONS,
+              label: 'Integrations',
+              lead: '',
+              icon: null,
+            },
+            pageTabs: [
+              { page: HilosPages.INTEGRATIONS, label: 'Overview' },
+              { page, label: 'Service keys' },
+            ],
+            [INTEGRATIONS_SERVICE_KEYS_DATA]: serviceKeySections,
           },
-          pageTabs: [
-            { page: HilosPages.INTEGRATIONS, label: 'Overview' },
-            { page, label: 'Service keys' },
-          ],
-          [INTEGRATIONS_SERVICE_KEYS_DATA]: serviceKeySections,
-        },
-        windows: {
-          [tableKey]: {
-            ...windowOf(rows),
-            sort: [{ field: SERVICE_KEY_LABEL_FIELD, direction: 'asc' }],
-            filter,
+          windows: {
+            [tableKey]: {
+              ...windows.subscriptionWindow(tableKey),
+              // The Service keys window names no anchors; said here so the
+              // connection tests that restate the section keep its exact type.
+              firstAnchor: null,
+              lastAnchor: null,
+            },
           },
         },
       },
-    },
-  })
+    }
+  }
   const refusalFrame = () => ({
     type: SIGNAL_TYPE_PAGE_RESPONSE,
     data: {
@@ -228,25 +248,19 @@ export function serviceKeysBackend(viewer = false) {
       },
     },
   })
+  /** The request the server took off the socket for a sent viewport frame. */
+  const takenRequest = (request: SentFrame | null | undefined) =>
+    request ? taken.get(request) : undefined
+  // The window that answers a viewport frame carries that request's id; with no
+  // request to answer it is a snapshot, which carries none.
   const windowFrame = (
     rows: readonly HilosServiceKeyRow[],
     request: SentFrame | null | undefined = lastViewport(),
   ) => {
-    const sortSource = request ?? lastViewport()
-    const sort =
-      sortSource === undefined
-        ? [{ field: SERVICE_KEY_LABEL_FIELD, direction: 'asc' as const }]
-        : (sortSource.sort ?? [])
+    windows.tables[tableKey] = keysWindow(rows)
+    const asked = takenRequest(request)
 
-    return {
-      type: 'table_window',
-      data: {
-        page,
-        tableKey,
-        requestId: request?.requestId,
-        ...windowOf(rows, sort),
-      },
-    }
+    return asked ? windows.answerFrame(asked) : windows.snapshotFrame(tableKey)
   }
   connect()
   router.start()
@@ -289,15 +303,17 @@ export function serviceKeysBackend(viewer = false) {
       rows: readonly HilosServiceKeyRow[],
       request: SentFrame | null | undefined = lastViewport(),
     ) {
-      deliver(windowFrame(rows, request))
+      windows.tables[tableKey] = keysWindow(rows)
+      const asked = takenRequest(request)
+      if (asked) windows.answer(asked)
+      else windows.snapshot(tableKey)
     },
     refuseWindow(request = lastViewport(), errorCode = 'internal_error') {
-      receive('table_window_refused', {
-        page,
-        tableKey,
-        requestId: request?.requestId,
-        errorCode,
-      })
+      const asked = takenRequest(request)
+      if (asked) windows.refuse(errorCode, asked)
+      // With nothing asked the refusal is unsolicited: a frame the connection
+      // tests choose on purpose, which the window server never sends by itself.
+      else receive('table_window_refused', { page, tableKey, errorCode })
     },
     freezeWindow(since = 1) {
       receive('table_viewport_frozen', { page, tableKey, since })

@@ -28,6 +28,7 @@ import {
   type HilosRouter,
   type PageRouteMatch,
 } from '@hilos/core/base'
+import { createTableWindowServer } from '@hilos/core/testing'
 
 import { HilosChangeLogArchivePage } from '../src/admin/changeLog/HilosChangeLogArchivePage.js'
 import { HILOS_ROUTER } from '../src/hilosRouterToken.js'
@@ -139,11 +140,30 @@ async function mountPage({
   const scopes = new ScopeManager()
   scopes.openPage(PAGE)
   const listeners = new Map<string, Set<Listener>>()
+  // The window server answers every window request with the batches the page opened
+  // on, or with the returned ones when the request narrows to them.
+  const windows = createTableWindowServer({
+    page: PAGE,
+    tables: {
+      [TABLE]: (request) => ({
+        rows: request?.filter[CHANGE_LOG_ARCHIVE_RETURNED_FILTER]
+          ? rows.filter(({ slots }) => slots.batch.state === 'returned')
+          : rows,
+        limit: 25,
+        sort: [{ field: CHANGE_LOG_BATCH_MONTH_FIELD, direction: 'desc' }],
+      }),
+    },
+    deliver: (frame) =>
+      emit(
+        frame.type === 'table_window' ? 'tableWindow' : 'tableWindowRefused',
+        { data: { ...frame.data } },
+      ),
+  })
   const connection = {
     registerTableWindow: vi.fn(),
     unregisterTableWindow: vi.fn(),
     tableWindowDescriptors: () => ({}),
-    sendTableViewport: vi.fn(() => true),
+    sendTableViewport: vi.fn(windows.connection.sendTableViewport),
     sendTableRendered: vi.fn(() => true),
     sendTableRowFocus: vi.fn(() => true),
     sendAction: vi.fn<HilosConnection['sendAction']>().mockReturnValue(true),
@@ -192,21 +212,7 @@ async function mountPage({
     data: {
       page: PAGE,
       payload: {
-        windows: {
-          [TABLE]: {
-            filter: {},
-            rows,
-            totalCount: rows.length,
-            totalExact: true,
-            hasRowsBefore: false,
-            hasRowsAfter: false,
-            firstAnchor: null,
-            lastAnchor: null,
-            offset: 0,
-            limit: 25,
-            sort: [{ field: CHANGE_LOG_BATCH_MONTH_FIELD, direction: 'desc' }],
-          },
-        },
+        windows: { [TABLE]: windows.subscriptionWindow(TABLE) },
       },
     },
   })
@@ -769,7 +775,7 @@ describe('HilosChangeLogArchivePage', () => {
   })
 
   it('sends the returned filter while checked and clears its key when unchecked', async () => {
-    const { connection, emit, fixture, render } = await mountPage()
+    const { connection, fixture, render } = await mountPage()
     const filter = get<HTMLInputElement>(
       `[data-id="hilos-table-filter-${CHANGE_LOG_ARCHIVE_RETURNED_FILTER}"]`,
     )
@@ -782,22 +788,6 @@ describe('HilosChangeLogArchivePage', () => {
       TABLE,
       expect.objectContaining({ filter: { returned: true } }),
     )
-    emit('tableWindow', {
-      data: {
-        page: PAGE,
-        tableKey: TABLE,
-        rows: [],
-        totalCount: 0,
-        totalExact: true,
-        firstAnchor: null,
-        lastAnchor: null,
-        limit: 25,
-        hasRowsBefore: false,
-        hasRowsAfter: false,
-        sort: [],
-      },
-    })
-    await render()
     expect(text(get('[data-id="hilos-table-no-matches-terms"]'))).toBe(
       'No rows match Only returned',
     )

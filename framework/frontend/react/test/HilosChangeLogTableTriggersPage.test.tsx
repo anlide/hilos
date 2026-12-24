@@ -164,26 +164,20 @@ describe('HilosChangeLogTableTriggersPage', () => {
     const descriptor = h.connection.sendTableViewport.mock.calls[0]![2]
     expect(descriptor.requestId).toEqual(expect.any(String))
     act(() =>
-      h.pushMetadataWindow(
-        PAGE,
-        TABLE,
-        [
-          {
-            rowKey: 'envelope',
-            slots: {
-              trigger: {
-                ...ROWS[0]!.slots.trigger,
-                name: 'server_trigger',
-                event: 'DELETE',
-                table: 'server_table',
-                validFromMigration: 109,
-              },
+      h.pushMetadataWindow(PAGE, TABLE, [
+        {
+          rowKey: 'envelope',
+          slots: {
+            trigger: {
+              ...ROWS[0]!.slots.trigger,
+              name: 'server_trigger',
+              event: 'DELETE',
+              table: 'server_table',
+              validFromMigration: 109,
             },
           },
-        ],
-        false,
-        { requestId: descriptor.requestId },
-      ),
+        },
+      ]),
     )
     expect(cells()).toEqual([
       [
@@ -243,12 +237,7 @@ describe('HilosChangeLogTableTriggersPage', () => {
       TABLE,
       expect.objectContaining({ filter: { table: 'hilos_session' } }),
     )
-    const descriptor = h.connection.sendTableViewport.mock.calls.at(-1)![2]
-    act(() =>
-      h.pushMetadataWindow(PAGE, TABLE, [], false, {
-        requestId: descriptor.requestId,
-      }),
-    )
+    act(() => h.pushMetadataWindow(PAGE, TABLE, []))
     expect(
       screen.getByRole('heading', { level: 1, name: 'hilos_session' }),
     ).toBeTruthy()

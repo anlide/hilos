@@ -9,7 +9,6 @@ import {
 } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
-  type TableViewportController,
   ActionError,
   bindAdminAccess,
   ScopeManager,
@@ -25,6 +24,7 @@ import {
   type PageRouteMatch,
 } from '@hilos/core/base'
 import { type HilosDaemonNodeHeading } from '@hilos/core/admin/daemon'
+import { createTableWindowServer } from '@hilos/core/testing'
 import { HilosDaemonAgentsPage } from '../src/admin/daemon/HilosDaemonAgentsPage.js'
 import { HilosRouterContext } from '../src/hilosRouterContext.js'
 import { turnThePage } from '../../test-support/pageTurnFixtures.js'
@@ -32,6 +32,8 @@ import { turnThePage } from '../../test-support/pageTurnFixtures.js'
 const releases: Array<() => void> = []
 const UNAVAILABLE_REASON =
   'This node cannot currently confirm whether its agents can be restarted.'
+
+const TABLE = 'hilosDaemonAgents'
 
 function harness(showLogLinks?: boolean) {
   let resolve: (value: ActionResult) => void = () => {}
@@ -66,36 +68,29 @@ function harness(showLogLinks?: boolean) {
     navigate: vi.fn(),
   } as unknown as HilosRouter
   const listeners = new Map<string, Set<(payload: never) => void>>()
-  const unregister = vi.fn()
-  const register = vi.fn(
-    (_key: string, controller: TableViewportController<unknown>) => {
-      controller.ingestSubscriptionWindow(
-        [],
-        0,
-        true,
-        null,
-        null,
-        25,
-        undefined,
-        { node: 'n1' },
-        [],
-      )
-    },
-  )
+  // The window server answers every window request with the rows standing then.
+  const windows = createTableWindowServer({
+    page: HilosPages.DAEMON_AGENTS,
+    tables: { [TABLE]: { rows: [], limit: 25, filter: { node: 'n1' } } },
+  })
+  const unregister = vi.fn(windows.connection.unregisterTableWindow)
+  const register = vi.fn(windows.connection.registerTableWindow)
   const focus = vi.fn()
   const connection = {
     on(event: string, callback: (payload: never) => void) {
       const group = listeners.get(event) ?? new Set()
       group.add(callback)
       listeners.set(event, group)
+      const stopWindows = windows.connection.on(event, callback)
       return () => {
+        stopWindows()
         group.delete(callback)
       }
     },
     registerTableWindow: register,
     unregisterTableWindow: unregister,
-    tableWindowDescriptors: () => ({}),
-    sendTableViewport: vi.fn(),
+    tableWindowDescriptors: windows.connection.tableWindowDescriptors,
+    sendTableViewport: windows.connection.sendTableViewport,
     sendTableRendered: vi.fn(),
     sendTableRowFocus: focus,
   } as unknown as HilosConnection
@@ -113,6 +108,7 @@ function harness(showLogLinks?: boolean) {
   )
   return {
     view,
+    windows,
     dispatch,
     loading,
     viewer(value: boolean) {
@@ -152,28 +148,15 @@ function harness(showLogLinks?: boolean) {
       act(() => scope.data.set('processesReported', value))
     },
     window(rows: Record<string, unknown>[]) {
-      act(() => {
-        for (const listener of listeners.get('tableWindow') ?? [])
-          listener({
-            data: {
-              page: HilosPages.DAEMON_AGENTS,
-              tableKey: 'hilosDaemonAgents',
-              rows: rows.map((agent) => ({
-                rowKey: String(agent.rowKey),
-                slots: { agent },
-              })),
-              totalCount: rows.length,
-              totalExact: true,
-              limit: 25,
-              hasRowsBefore: false,
-              hasRowsAfter: false,
-              sort: [],
-              firstAnchor: null,
-              lastAnchor: null,
-              rowsBefore: 0,
-            },
-          } as never)
-      })
+      windows.tables[TABLE] = {
+        rows: rows.map((agent) => ({
+          rowKey: String(agent.rowKey),
+          slots: { agent },
+        })),
+        limit: 25,
+        rowsBefore: 0,
+      }
+      act(() => windows.snapshot(TABLE))
     },
   }
 }
@@ -244,7 +227,7 @@ function updateAgent(
 ): void {
   h.emit('tableViewportDelta', {
     page: HilosPages.DAEMON_AGENTS,
-    tableKey: 'hilosDaemonAgents',
+    tableKey: TABLE,
     kind: 'row_updated',
     rowKey: 'room:12',
     row: { rowKey: 'room:12', slots: { agent: agent(overrides) } },
@@ -482,7 +465,7 @@ describe('HilosDaemonAgentsPage', () => {
     const unavailable = h.find('hilos-daemon-restart-unavailable')
     h.emit('tableViewportDelta', {
       page: HilosPages.DAEMON_AGENTS,
-      tableKey: 'hilosDaemonAgents',
+      tableKey: TABLE,
       rowKey: 'room:12',
       kind: 'row_removed',
       reason: 'left_set',
@@ -504,19 +487,22 @@ describe('HilosDaemonAgentsPage', () => {
       if (state === 'frozen')
         h.emit('tableViewportFrozen', {
           page: HilosPages.DAEMON_AGENTS,
-          tableKey: 'hilosDaemonAgents',
+          tableKey: TABLE,
           since: 1700000000,
         })
       if (state === 'refused')
         h.emit('tableWindowRefused', {
           page: HilosPages.DAEMON_AGENTS,
-          tableKey: 'hilosDaemonAgents',
+          tableKey: TABLE,
           errorCode: 'unavailable',
         })
-      if (state === 'loading')
+      if (state === 'loading') {
+        // The search stays unanswered past the loading delay.
+        h.windows.hold()
         fireEvent.change(h.find('hilos-table-search')!, {
           target: { value: 'next' },
         })
+      }
       if (state === 'restarting')
         h.window([
           agent({ restarting: true, workerIndex: null, workerKind: null }),
@@ -629,7 +615,7 @@ describe('HilosDaemonAgentsPage', () => {
       if (state === 'frozen')
         h.emit('tableViewportFrozen', {
           page: HilosPages.DAEMON_AGENTS,
-          tableKey: 'hilosDaemonAgents',
+          tableKey: TABLE,
           since: 1700000000,
         })
       await waitFor(() =>

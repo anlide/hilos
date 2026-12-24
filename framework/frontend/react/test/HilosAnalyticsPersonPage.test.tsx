@@ -18,6 +18,7 @@ import {
   formatAnalyticsTime,
   type HilosAnalyticsBrowserSessionRow,
 } from '@hilos/core/admin/analytics'
+import { createTableWindowServer } from '@hilos/core/testing'
 
 import { HilosAnalyticsPersonPage } from '../src/admin/analytics/HilosAnalyticsPersonPage.js'
 import { HilosRouterContext } from '../src/hilosRouterContext.js'
@@ -69,7 +70,27 @@ function harness(
     string,
     TableViewportController<HilosAnalyticsBrowserSessionRow>
   >()
-  const sendTableViewport = vi.fn(() => true)
+  // The page opens empty and asks for its own subject: the request waits until
+  // window() answers it or refuseWindow() refuses it.
+  const windows = createTableWindowServer({
+    page: PAGE,
+    tables: {
+      [TABLE]: {
+        rows: [],
+        limit: 25,
+        rowsBefore: 0,
+        sort: [{ field: 'lastSeenTs', direction: 'desc' }],
+      },
+    },
+    deliver: (frame) => {
+      const event =
+        frame.type === 'table_window' ? 'tableWindow' : 'tableWindowRefused'
+      for (const listener of listeners.get(event) ?? [])
+        listener({ data: frame.data })
+    },
+  })
+  windows.hold()
+  const sendTableViewport = vi.fn(windows.connection.sendTableViewport)
   const unregisterTableWindow = vi.fn((key: string) => registered.delete(key))
   let heldPageResponse: Parameters<Listener>[0] | undefined
   const connection = {
@@ -168,51 +189,28 @@ function harness(
         {
           page: PAGE,
           payload: {
-            windows: {
-              [TABLE]: {
-                filter: {},
-                rows: [],
-                limit: 25,
-                totalCount: 0,
-                totalExact: true,
-                hasRowsBefore: false,
-                hasRowsAfter: false,
-                firstAnchor: null,
-                lastAnchor: null,
-                rowsBefore: 0,
-                sort: [{ field: 'lastSeenTs', direction: 'desc' }],
-              },
-            },
+            windows: { [TABLE]: windows.subscriptionWindow(TABLE) },
           },
         },
         'page_response',
       )
     },
     window(sessions: Array<[string, Record<string, unknown>]>) {
-      emit('tableWindow', {
-        page: PAGE,
-        tableKey: TABLE,
+      windows.tables[TABLE] = {
         rows: sessions.map(([rowKey, browserSession]) => ({
           rowKey,
           slots: { browserSession },
         })),
-        totalCount: sessions.length,
-        totalExact: true,
         limit: 25,
-        hasRowsBefore: false,
-        hasRowsAfter: false,
-        sort: [],
-        firstAnchor: null,
-        lastAnchor: null,
         rowsBefore: 0,
+      }
+      act(() => {
+        if (windows.lastRequest()?.answered === false) windows.answer()
+        else windows.snapshot(TABLE)
       })
     },
     refuseWindow() {
-      emit('tableWindowRefused', {
-        page: PAGE,
-        tableKey: TABLE,
-        errorCode: 'unavailable',
-      })
+      act(() => windows.refuse('unavailable'))
     },
   }
 }
@@ -558,6 +556,7 @@ describe('HilosAnalyticsPersonPage', () => {
     expect(h.view.container.textContent).toContain(
       'No browser sessions where this person signed in last',
     )
+    act(() => h.registered.get(TABLE)!.refresh())
     h.refuseWindow()
     expect(h.view.container.textContent).toContain('List unavailable')
     expect(h.view.container.textContent).not.toContain('No browser sessions')

@@ -1,6 +1,5 @@
 import { mount, type VueWrapper } from '@vue/test-utils'
 import {
-  type TableViewportController,
   ActionError,
   createSignal,
   bindAdminAccess,
@@ -26,6 +25,10 @@ import {
   type HilosI18nCountryCard,
   type HilosI18nCountryContext,
 } from '@hilos/core/admin/i18n'
+import {
+  createTableWindowServer,
+  type TableWindowRequest,
+} from '@hilos/core/testing'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { defineComponent, h, markRaw, nextTick } from 'vue'
 
@@ -151,76 +154,26 @@ function makeRouter(
 function seededContext(initialRows: Array<Record<string, unknown>> = []): {
   context: HilosI18nCountryContext
   scopes: ScopeManager
-  receivedFilters: Array<Record<string, unknown> | undefined>
+  requests: readonly TableWindowRequest[]
 } {
   const scopes = new ScopeManager()
   scopes.openPage(HilosPages.I18N_COUNTRY_NAMES)
-  const windowListeners = new Set<(signal: { data: unknown }) => void>()
-  const receivedFilters: Array<Record<string, unknown> | undefined> = []
-
-  const serveWindow = (filter?: Record<string, unknown>): void => {
-    if (filter !== undefined) {
-      receivedFilters.push(filter)
-    }
-    const data = {
-      page: HilosPages.I18N_COUNTRY_NAMES,
-      tableKey: HILOS_I18N_COUNTRY_NAMES_TABLE,
-      rows: initialRows.map((row) => ({
-        rowKey: String(row.inLanguageId),
-        slots: { language: row },
-      })),
-      totalCount: initialRows.length,
-      totalExact: true,
-      firstAnchor: null,
-      lastAnchor: null,
-      offset: 0,
-      limit: 10,
-      hasRowsBefore: false,
-      hasRowsAfter: false,
-      sort: [],
-    }
-    for (const listener of windowListeners) {
-      listener({ data })
-    }
-  }
+  // The window server answers every window request with the same names.
+  const windows = createTableWindowServer({
+    page: HilosPages.I18N_COUNTRY_NAMES,
+    tables: {
+      [HILOS_I18N_COUNTRY_NAMES_TABLE]: {
+        rows: initialRows.map((row) => ({
+          rowKey: String(row.inLanguageId),
+          slots: { language: row },
+        })),
+        limit: 10,
+      },
+    },
+  })
 
   const connection = {
-    on(
-      event: string,
-      listener: (signal: { data: unknown }) => void,
-    ): () => void {
-      if (event === 'tableWindow') {
-        windowListeners.add(listener)
-        return () => windowListeners.delete(listener)
-      }
-      return () => {}
-    },
-    registerTableWindow(
-      _key: string,
-      controller: TableViewportController<unknown>,
-    ): void {
-      controller.ingestSubscriptionWindow(
-        [],
-        0,
-        true,
-        null,
-        null,
-        10,
-        undefined,
-        {},
-        [],
-      )
-      serveWindow()
-    },
-    unregisterTableWindow(): void {},
-    sendTableViewport(
-      _page: string,
-      _tableKey: string,
-      descriptor: { filter?: Record<string, unknown> },
-    ): boolean {
-      serveWindow(descriptor.filter)
-      return true
-    },
+    ...windows.connection,
     sendTableRendered(): boolean {
       return true
     },
@@ -230,7 +183,7 @@ function seededContext(initialRows: Array<Record<string, unknown>> = []): {
   return {
     context: { connection, scopes, actions: {} as ActionLifecycle },
     scopes,
-    receivedFilters,
+    requests: windows.requests,
   }
 }
 
@@ -244,7 +197,7 @@ function harness(
   } = {},
 ) {
   const pageLoadingSignal = createSignal(options.pageLoading ?? false)
-  const { context, scopes, receivedFilters } = seededContext(options.rows ?? [])
+  const { context, scopes, requests } = seededContext(options.rows ?? [])
   const { navigation, currentRoute } = makeRouter(scopes, pageLoadingSignal)
   const scope = scopes.openPage(HilosPages.I18N_COUNTRY_NAMES)
   if (options.realShell) {
@@ -276,7 +229,7 @@ function harness(
     view,
     scope,
     pageLoadingSignal,
-    receivedFilters,
+    requests,
     navigation,
     currentRoute,
     scopes,
@@ -383,7 +336,7 @@ describe('HilosI18nCountryNamesPage', () => {
       code: 'gb',
     })
     await nextTick()
-    expect(h.receivedFilters.at(-1)).toEqual({
+    expect(h.requests.at(-1)?.filter).toEqual({
       [HILOS_I18N_COUNTRY_NAMES_FILTER]: 101,
     })
   })

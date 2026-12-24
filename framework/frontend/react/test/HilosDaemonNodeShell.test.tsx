@@ -703,44 +703,18 @@ describe('HilosDaemonNodeShell', () => {
         },
       },
     ]
+    h.windows.tables.hilosDaemonWorkers = { rows, limit: 25, rowsBefore: 0 }
     act(() => {
       h.publish(
         {},
         {
           windows: {
-            hilosDaemonWorkers: {
-              filter: {},
-              rows,
-              totalCount: 1,
-              totalExact: true,
-              hasRowsBefore: false,
-              hasRowsAfter: false,
-              firstAnchor: null,
-              lastAnchor: null,
-              limit: 25,
-              sort: [],
-              rowsBefore: 0,
-            },
+            hilosDaemonWorkers:
+              h.windows.subscriptionWindow('hilosDaemonWorkers'),
           },
         },
       )
-      h.emit('tableWindow', {
-        data: {
-          page: HilosPages.DAEMON_WORKERS,
-          tableKey: 'hilosDaemonWorkers',
-          requestId: h.sendViewport.mock.calls.at(-1)?.[2].requestId,
-          rows,
-          totalCount: 1,
-          totalExact: true,
-          firstAnchor: null,
-          lastAnchor: null,
-          limit: 25,
-          hasRowsBefore: false,
-          hasRowsAfter: false,
-          sort: [],
-          rowsBefore: 0,
-        },
-      })
+      h.windows.answer()
       h.workers!.controller.expandRow('regular:0', true)
     })
     const table = document.querySelector('table')

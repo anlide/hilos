@@ -15,9 +15,11 @@ import {
   PAGE_SIGNAL_SCHEMAS,
   resolvePageTitle,
   ScopeManager,
+  type TableViewportController,
   type WebSocketLike,
 } from '@hilos/core/base'
 import { formatAnalyticsTime } from '@hilos/core/admin/analytics'
+import { createTableWindowServer } from '@hilos/core/testing'
 import { HilosLayout } from '@hilos/angular/base'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
@@ -43,8 +45,19 @@ const ACTION = {
 function harness(param: string | undefined = '57') {
   const socketListeners = new Map<string, (event: { data?: unknown }) => void>()
   const sent: Array<Record<string, unknown>> = []
+  // The page opens empty and asks for its own subject: the request waits until
+  // window() answers it or refuseWindow() refuses it.
+  const windows = createTableWindowServer({
+    page: PAGE,
+    deliver: (frame) => receive(frame.type, frame.data),
+  })
+  windows.hold()
   const socket: WebSocketLike = {
-    send: (text) => sent.push(JSON.parse(String(text))),
+    send: (text) => {
+      const frame = JSON.parse(String(text)) as Record<string, unknown>
+      sent.push(frame)
+      windows.receive(frame)
+    },
     close: () => {},
     addEventListener: (event, listener) => socketListeners.set(event, listener),
   }
@@ -123,6 +136,12 @@ function harness(param: string | undefined = '57') {
   ) {
     currentHeader = value
     currentLabel = label
+    windows.tables[TABLE] = {
+      rows: actions.map((action) => ({ rowKey, slots: { action } })),
+      limit: 25,
+      rowsBefore: 0,
+      sort: [{ field: 'createdTs', direction: 'asc' }],
+    }
     receive('page_response', {
       page: PAGE,
       payload: {
@@ -148,21 +167,7 @@ function harness(param: string | undefined = '57') {
           pageChildren: [],
           browserSession: value,
         },
-        windows: {
-          [TABLE]: {
-            filter: {},
-            rows: actions.map((action) => ({ rowKey, slots: { action } })),
-            limit: 25,
-            totalCount: actions.length,
-            totalExact: true,
-            hasRowsBefore: false,
-            hasRowsAfter: false,
-            firstAnchor: null,
-            lastAnchor: null,
-            rowsBefore: 0,
-            sort: [{ field: 'createdTs', direction: 'asc' }],
-          },
-        },
+        windows: { [TABLE]: windows.subscriptionWindow(TABLE) },
       },
     })
     fixture.detectChanges()
@@ -199,28 +204,20 @@ function harness(param: string | undefined = '57') {
       answer(currentHeader, currentLabel)
     },
     window(actions: Record<string, unknown>[], rowKey = '9') {
-      receive('table_window', {
-        page: PAGE,
-        tableKey: TABLE,
+      windows.tables[TABLE] = {
         rows: actions.map((action) => ({ rowKey, slots: { action } })),
-        totalCount: actions.length,
-        totalExact: true,
         limit: 25,
-        hasRowsBefore: false,
-        hasRowsAfter: false,
-        sort: [],
-        firstAnchor: null,
-        lastAnchor: null,
         rowsBefore: 0,
-      })
+      }
+      if (windows.lastRequest(TABLE)?.answered === false) windows.answer()
+      else windows.snapshot(TABLE)
       fixture.detectChanges()
     },
+    /** A refusal answers a request, so the table asks again first. */
     refuseWindow() {
-      receive('table_window_refused', {
-        page: PAGE,
-        tableKey: TABLE,
-        errorCode: 'unavailable',
-      })
+      const table = registerTableWindow.mock.calls.at(-1)![1]
+      ;(table as TableViewportController<unknown>).refresh()
+      windows.refuse('unavailable')
       fixture.detectChanges()
     },
   }

@@ -110,21 +110,16 @@ export async function worksPage(cleanups: (() => void)[], viewer = false) {
       data = worksData,
       filter = {},
     ) {
+      h.windows.tables.hilosStatusWorks = {
+        rows,
+        limit: 25,
+        sort: [{ field: 'startsAt', direction: 'asc' }],
+        filter,
+      }
       answer({
         data: { statusWorks: data },
         windows: {
-          hilosStatusWorks: {
-            rows,
-            totalCount: rows.length,
-            totalExact: true,
-            hasRowsBefore: false,
-            hasRowsAfter: false,
-            firstAnchor: null,
-            lastAnchor: null,
-            limit: 25,
-            sort: [{ field: 'startsAt', direction: 'asc' }],
-            filter,
-          },
+          hilosStatusWorks: h.windows.subscriptionWindow('hilosStatusWorks'),
         },
       })
     },

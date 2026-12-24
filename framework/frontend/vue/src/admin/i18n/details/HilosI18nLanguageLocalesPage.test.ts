@@ -1,6 +1,5 @@
 import { mount, type VueWrapper } from '@vue/test-utils'
 import {
-  type TableViewportController,
   createSignal,
   HilosPages,
   ScopeManager,
@@ -18,6 +17,10 @@ import {
   LANGUAGE_CARD_DATA,
   type HilosI18nLanguageCard,
 } from '@hilos/core/admin/i18n'
+import {
+  createTableWindowServer,
+  type TableWindowRequest,
+} from '@hilos/core/testing'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { markRaw, nextTick } from 'vue'
 
@@ -113,84 +116,51 @@ function router(
   }
 }
 
-/** A connection stub that hands the locales window to the page and records the filters asked for. */
+/** A connection stub that hands the locales window to the page and records the requests it takes. */
 function makeConnection(): {
   connection: HilosConnection
   pushWindow: (rows: Record<string, unknown>[]) => void
-  filters: Record<string, unknown>[]
+  requests: readonly TableWindowRequest[]
   focused: string[]
   delta: (row: Record<string, unknown>) => void
 } {
-  const windowListeners: ((signal: { data: unknown }) => void)[] = []
   const deltaListeners: ((signal: { data: unknown }) => void)[] = []
-  const filters: Record<string, unknown>[] = []
+  // The window server opens the table empty and answers every window request with
+  // the rows standing then.
+  const windows = createTableWindowServer({
+    page: HilosPages.I18N_LANGUAGE_LOCALES,
+    tables: { [HILOS_I18N_LANGUAGE_LOCALES_TABLE]: { rows: [], limit: 100 } },
+  })
   const focused: string[] = []
   const connection = {
+    ...windows.connection,
     on(event: string, listener: (signal: never) => void): () => void {
-      if (event === 'tableWindow') {
-        windowListeners.push(
-          listener as unknown as (signal: { data: unknown }) => void,
-        )
-      }
       if (event === 'tableViewportDelta') {
         deltaListeners.push(
           listener as unknown as (signal: { data: unknown }) => void,
         )
       }
-      return () => {}
+      return windows.connection.on(event, listener)
     },
     sendTableRendered(): void {},
     sendTableRowFocus(_page: string, _tableKey: string, rowKey: string): void {
       focused.push(rowKey)
-    },
-    registerTableWindow(
-      _key: string,
-      controller: TableViewportController<unknown>,
-    ): void {
-      controller.ingestSubscriptionWindow(
-        [],
-        0,
-        true,
-        null,
-        null,
-        100,
-        undefined,
-        {},
-        [],
-      )
-    },
-    unregisterTableWindow(): void {},
-    tableWindowDescriptors: () => ({}),
-    sendTableViewport(
-      _page: string,
-      _tableKey: string,
-      descriptor: { filter?: Record<string, unknown> },
-    ): void {
-      filters.push(descriptor.filter ?? {})
     },
   } as unknown as HilosConnection
 
   return {
     connection,
     pushWindow(rows: Record<string, unknown>[]): void {
-      for (const listener of windowListeners) {
-        listener({
-          data: {
-            page: HilosPages.I18N_LANGUAGE_LOCALES,
-            tableKey: HILOS_I18N_LANGUAGE_LOCALES_TABLE,
-            rows: rows.map((slot) => ({
-              rowKey: String(slot.rowKey),
-              slots: { locale: slot },
-            })),
-            totalCount: rows.length,
-            hasRowsBefore: false,
-            hasRowsAfter: false,
-            sort: [],
-          },
-        })
+      windows.tables[HILOS_I18N_LANGUAGE_LOCALES_TABLE] = {
+        rows: rows.map((slot) => ({
+          rowKey: String(slot.rowKey),
+          slots: { locale: slot },
+        })),
+        limit: 100,
       }
+      windows.snapshot(HILOS_I18N_LANGUAGE_LOCALES_TABLE)
     },
-    filters,
+    requests: windows.requests,
     focused,
     delta(row: Record<string, unknown>): void {
       for (const listener of deltaListeners) {
@@ -236,7 +206,7 @@ function pair(
 
 /** The locales page of Russian: its own locale on, Ukraine's off, and Andorra and Belarus without a locale. */
 async function mountPage(actions = {} as ActionLifecycle) {
-  const { connection, pushWindow, filters, focused, delta } = makeConnection()
+  const { connection, pushWindow, requests, focused, delta } = makeConnection()
   const route = localesRoute()
   const scopes = new ScopeManager()
   const scope = scopes.openPage(HilosPages.I18N_LANGUAGE_LOCALES)
@@ -258,7 +228,7 @@ async function mountPage(actions = {} as ActionLifecycle) {
   ])
   await nextTick()
 
-  return { wrapper, filters, route, scope, scopes, focused, delta }
+  return { wrapper, requests, route, scope, scopes, focused, delta }
 }
 
 /** The single reply carries the owner's identity, ordered tabs and no child cards.
@@ -442,7 +412,7 @@ describe('HilosI18nLanguageLocalesPage', () => {
   })
 
   it('asks for the window of another language when the address moves to it', async () => {
-    const { filters, route, scope } = await mountPage()
+    const { requests, route, scope } = await mountPage()
 
     route.set({
       page: HilosPages.I18N_LANGUAGE_LOCALES,
@@ -457,7 +427,7 @@ describe('HilosI18nLanguageLocalesPage', () => {
       code: 'en',
     })
     await nextTick()
-    expect(filters.at(-1)).toEqual({ language: 11 })
+    expect(requests.at(-1)?.filter).toEqual({ language: 11 })
   })
 
   it('says "— no country" on the row of the language alone', async () => {

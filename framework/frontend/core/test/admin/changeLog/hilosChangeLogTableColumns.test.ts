@@ -11,6 +11,7 @@ import {
 } from '../../../src/admin/changeLog/hilosChangeLogTable.js'
 import { ScopeManager } from '../../../src/state/ScopeManager.js'
 import { type TableRow } from '../../../src/state/TableRowsStore.js'
+import { createTableWindowServer } from '../../../src/testing/index.js'
 
 const PAGE = 'hilos_change_log_table_columns'
 const TABLE = 'hilosChangeLogTableColumns'
@@ -35,6 +36,19 @@ function harness(tableName = 'bot') {
   scopes.openPage(PAGE)
   const listeners = new Map<string, Set<(signal: unknown) => void>>()
   const registrations = new Map<string, unknown>()
+  function emit(event: string, signal: unknown): void {
+    for (const listener of listeners.get(event) ?? []) listener(signal)
+  }
+  // The window server answers every window request with the rows standing then.
+  const windows = createTableWindowServer({
+    page: PAGE,
+    tables: { [TABLE]: { rows: [rawRow()], limit: 25, rowsBefore: 0 } },
+    deliver: (frame) =>
+      emit(
+        frame.type === 'table_window' ? 'tableWindow' : 'tableWindowRefused',
+        { data: frame.data },
+      ),
+  })
   const connection = {
     registerTableWindow: vi.fn((key: string, source: unknown) => {
       registrations.set(key, source)
@@ -43,7 +57,7 @@ function harness(tableName = 'bot') {
       if (registrations.get(key) === source) registrations.delete(key)
     }),
     tableWindowDescriptors: () => ({}),
-    sendTableViewport: vi.fn(() => true),
+    sendTableViewport: vi.fn(windows.connection.sendTableViewport),
     sendTableRendered: vi.fn(() => true),
     on(event: string, listener: (signal: unknown) => void) {
       const set = listeners.get(event) ?? new Set<(signal: unknown) => void>()
@@ -59,46 +73,27 @@ function harness(tableName = 'bot') {
   const create = (table: string) =>
     createHilosChangeLogTableColumnsTable(context, { table })
   const table = create(tableName)
-  function emit(event: string, signal: unknown): void {
-    for (const listener of listeners.get(event) ?? []) listener(signal)
-  }
   function windowRows(rows: TableRow[], page = PAGE, tableKey = TABLE): void {
-    emit('tableWindow', {
-      data: {
-        page,
-        tableKey,
-        rows,
-        totalCount: rows.length,
-        totalExact: true,
-        firstAnchor: null,
-        lastAnchor: null,
-        limit: 25,
-        hasRowsBefore: false,
-        hasRowsAfter: false,
-        sort: [],
-        rowsBefore: 0,
-      },
-    })
+    windows.tables[tableKey] = { page, rows, limit: 25, rowsBefore: 0 }
+    // The request still waiting on this page and table gets the rows as its answer.
+    const asked = page === PAGE ? windows.lastRequest(tableKey) : undefined
+    if (asked?.answered === false) windows.answer(asked)
+    else windows.snapshot(tableKey)
   }
   function firstWindow(page = PAGE, tableKey = TABLE): void {
+    windows.tables[tableKey] = {
+      page,
+      rows: [rawRow()],
+      limit: 25,
+      rowsBefore: 0,
+    }
     emit('projectSignal', {
       type: 'page_response',
       data: {
         page,
         payload: {
           windows: {
-            [tableKey]: {
-              filter: {},
-              rows: [rawRow()],
-              totalCount: 1,
-              totalExact: true,
-              hasRowsBefore: false,
-              hasRowsAfter: false,
-              firstAnchor: null,
-              lastAnchor: null,
-              limit: 25,
-              rowsBefore: 0,
-            },
+            [tableKey]: windows.subscriptionWindow(tableKey),
           },
         },
       },
@@ -106,6 +101,7 @@ function harness(tableName = 'bot') {
   }
   return {
     table,
+    windows,
     scopes,
     connection,
     listeners,
@@ -200,7 +196,10 @@ describe('table columns viewport', () => {
   })
 
   it('binds only its page and table, sends the preset and dependencies, then releases every listener', () => {
-    const { table, connection, listeners, firstWindow, windowRows } = harness()
+    const { table, connection, listeners, firstWindow, windowRows, windows } =
+      harness()
+    // The preset's request waits, so the cold rows are not drawn before its answer.
+    const answerAgain = windows.hold()
     table.start()
     expect(connection.registerTableWindow).toHaveBeenCalledWith(
       TABLE,
@@ -229,6 +228,7 @@ describe('table columns viewport', () => {
       resolveHilosChangeLogTableColumnsRow(rawRow()),
     )
     expect(table.controller.descriptor()?.filter).toEqual({ table: 'bot' })
+    answerAgain()
     table.controller.show()
     table.controller.resetFilters()
     expect(connection.sendTableViewport).toHaveBeenLastCalledWith(

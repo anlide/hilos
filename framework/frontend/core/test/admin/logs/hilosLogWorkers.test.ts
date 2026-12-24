@@ -25,15 +25,16 @@ import {
   type HilosLogWorkersContext,
   type HilosLogWorkersHeader,
 } from '../../../src/admin/logs/hilosLogWorkers.js'
-import {
-  type HilosConnection,
-  type TableViewportDescriptor,
-} from '../../../src/connection/HilosConnection.js'
+import { type HilosConnection } from '../../../src/connection/HilosConnection.js'
 import { HilosPages } from '../../../src/routing/hilosPages.js'
 import { createSignal, type ReadonlySignal } from '../../../src/state/signal.js'
-import { type ScopeManager } from '../../../src/state/ScopeManager.js'
+import { ScopeManager } from '../../../src/state/ScopeManager.js'
 import { type TableRow } from '../../../src/state/TableRowsStore.js'
 import { HILOS_TABLE_ACTIONS_KEY } from '../../../src/table/hilosTableColumn.js'
+import {
+  createTableWindowServer,
+  type TableWindowServer,
+} from '../../../src/testing/index.js'
 
 function row(overrides: Partial<HilosLogWorkerRow> = {}): HilosLogWorkerRow {
   return {
@@ -75,11 +76,7 @@ function tableOnAStubConnection(
   initialFilter?: Record<string, unknown>,
 ): {
   table: ReturnType<typeof createHilosLogWorkersTable>
-  sent: Array<{
-    page: string
-    tableKey: string
-    descriptor: TableViewportDescriptor
-  }>
+  sent: TableWindowServer['requests']
   sentRendered: Array<{
     page: string
     tableKey: string
@@ -91,11 +88,13 @@ function tableOnAStubConnection(
     facets: Readonly<Record<string, readonly unknown[]>>
   }>
 } {
-  const sent: Array<{
-    page: string
-    tableKey: string
-    descriptor: TableViewportDescriptor
-  }> = []
+  // The window server opens the table and answers every window request.
+  const windows = createTableWindowServer({
+    page: HilosPages.LOGS_WORKERS,
+    tables: { hilosLogWorkers: { rows: [], limit: 25 } },
+  })
+  const scopes = new ScopeManager()
+  scopes.openPage(HilosPages.LOGS_WORKERS)
   const sentRendered: Array<{
     page: string
     tableKey: string
@@ -108,18 +107,7 @@ function tableOnAStubConnection(
   }> = []
   const context: HilosLogWorkersContext = {
     connection: {
-      registerTableWindow(): void {},
-      unregisterTableWindow(): void {},
-      tableWindowDescriptors: () => ({}),
-      sendTableViewport(
-        page: string,
-        tableKey: string,
-        descriptor: TableViewportDescriptor,
-      ): boolean {
-        sent.push({ page, tableKey, descriptor })
-
-        return true
-      },
+      ...windows.connection,
       sendTableRendered(
         page: string,
         tableKey: string,
@@ -139,12 +127,12 @@ function tableOnAStubConnection(
         return true
       },
     } as unknown as HilosConnection,
-    scopes: {} as unknown as ScopeManager,
+    scopes,
   }
 
   return {
     table: createHilosLogWorkersTable(context, headerSignal, initialFilter),
-    sent,
+    sent: windows.requests,
     sentRendered,
     sentFacets,
   }
@@ -215,17 +203,7 @@ describe('the worker table descriptor', () => {
   it('sends the type filter to the server rather than narrowing the window here', () => {
     const { table, sent } = tableOnAStubConnection()
 
-    table.controller.ingestSubscriptionWindow(
-      [],
-      0,
-      true,
-      null,
-      null,
-      25,
-      undefined,
-      {},
-      [],
-    )
+    table.start()
     table.controller.setFilter(
       WORKER_FILTER_TYPE,
       HILOS_LOG_WORKER_TYPE_MONOPOLISTIC,
@@ -234,27 +212,19 @@ describe('the worker table descriptor', () => {
     expect(sent.at(-1)?.descriptor.filter).toEqual({
       [WORKER_FILTER_TYPE]: HILOS_LOG_WORKER_TYPE_MONOPOLISTIC,
     })
+    table.dispose()
   })
 
   it('sends a chosen ordering to the server too', () => {
     const { table, sent } = tableOnAStubConnection()
 
-    table.controller.ingestSubscriptionWindow(
-      [],
-      0,
-      true,
-      null,
-      null,
-      25,
-      undefined,
-      {},
-      [],
-    )
+    table.start()
     table.controller.setSort('key')
 
     expect(sent.at(-1)?.descriptor.sort).toEqual([
       { field: 'key', direction: 'asc' },
     ])
+    table.dispose()
   })
 })
 
@@ -295,17 +265,7 @@ describe('the worker table frame', () => {
   it('manages the type toggle filter', () => {
     const { table, sent } = tableOnAStubConnection()
 
-    table.controller.ingestSubscriptionWindow(
-      [],
-      0,
-      true,
-      null,
-      null,
-      25,
-      undefined,
-      {},
-      [],
-    )
+    table.start()
     table.controller.setFilter(
       WORKER_FILTER_TYPE,
       HILOS_LOG_WORKER_TYPE_MONOPOLISTIC,
@@ -316,6 +276,7 @@ describe('the worker table frame', () => {
 
     table.controller.setFilter(WORKER_FILTER_TYPE, '')
     expect(sent.at(-1)?.descriptor.filter).toEqual({})
+    table.dispose()
   })
 
   it('adapts columns, filters, and search placeholder to a late cluster header', () => {

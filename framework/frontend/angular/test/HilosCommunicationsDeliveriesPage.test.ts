@@ -21,9 +21,9 @@ import type {
   HilosRouter,
   PageRouteMatch,
   ProjectSignal,
-  TableViewportDescriptor,
 } from '@hilos/core/base'
 import type { HilosDeliveriesContext } from '@hilos/core/admin/communications'
+import { createTableWindowServer } from '@hilos/core/testing'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { HilosCommunicationsDeliveriesPage } from '../src/admin/communications/HilosCommunicationsDeliveriesPage.js'
@@ -130,64 +130,27 @@ function seededContext(
   })) {
     pageScope.data.set(key, value)
   }
-  const windowListeners = new Set<Listener>()
-  const serveWindow = (
-    page: string = HilosPages.COMMUNICATIONS_DELIVERIES,
-    tableKey: string = TABLE,
-    descriptor?: TableViewportDescriptor,
-  ): void => {
-    const data = {
-      page,
-      tableKey,
-      requestId: descriptor?.requestId,
-      rows: [
-        { rowKey: '57', slots: { delivery } },
-        ...Object.entries(neighbors).map(([rowKey, neighbor]) => ({
-          rowKey,
-          slots: { delivery: neighbor },
-        })),
-      ],
-      totalCount: 1 + Object.keys(neighbors).length,
-      totalExact: true,
-      firstAnchor: null,
-      lastAnchor: null,
-      offset: 0,
-      limit: 25,
-      hasRowsBefore: false,
-      hasRowsAfter: false,
-      sort: [],
-    }
-    for (const listener of windowListeners) {
-      listener({ data })
-    }
-  }
+  // The window server answers every window request with the same deliveries.
+  const windows = createTableWindowServer({
+    page: HilosPages.COMMUNICATIONS_DELIVERIES,
+    tables: {
+      [TABLE]: {
+        rows: [
+          { rowKey: '57', slots: { delivery } },
+          ...Object.entries(neighbors).map(([rowKey, neighbor]) => ({
+            rowKey,
+            slots: { delivery: neighbor },
+          })),
+        ],
+        limit: 25,
+      },
+    },
+  })
 
   const connection = {
-    registerTableWindow(): void {
-      serveWindow()
-    },
-    unregisterTableWindow(): void {},
-    tableWindowDescriptors: () => ({}),
-    sendTableViewport(
-      page: string,
-      tableKey: string,
-      descriptor: TableViewportDescriptor,
-    ): boolean {
-      serveWindow(page, tableKey, descriptor)
-
-      return true
-    },
+    ...windows.connection,
     sendTableRendered(): boolean {
       return true
-    },
-    on(event: string, listener: Listener): () => void {
-      if (event === 'tableWindow') {
-        windowListeners.add(listener)
-
-        return () => windowListeners.delete(listener)
-      }
-
-      return () => {}
     },
   }
   const successListeners = new Set<Listener>()

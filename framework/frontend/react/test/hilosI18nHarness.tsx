@@ -3,7 +3,6 @@ import { StrictMode, useEffect } from 'react'
 import type { ReactNode } from 'react'
 import { afterEach, expect, vi } from 'vitest'
 import {
-  type TableViewportController,
   ActionLifecycle,
   bindAdminAccess,
   createAppPageRouter,
@@ -29,6 +28,7 @@ import {
   type HilosI18nNameRow,
   type HilosI18nLocaleRow,
 } from '@hilos/core/admin/i18n'
+import { createTableWindowServer } from '@hilos/core/testing'
 import { HilosView } from '../src/HilosView.js'
 import { HilosRouterContext } from '../src/hilosRouterContext.js'
 import { readTextWithoutAriaHidden } from '../../test/breadcrumb.js'
@@ -215,14 +215,6 @@ export function harness(
   const listeners = new Map<string, Set<(frame: never) => void>>()
   const calls: { action: string; payload: unknown; requestId: string }[] = []
   const focuses: (string | null)[] = []
-  const unregister = vi.fn(),
-    sendViewport = vi.fn<HilosConnection['sendTableViewport']>(
-      (_page, _table, descriptor) => {
-        // Answer subject-filter changes as well as the initial registration.
-        pushWindow(rows, descriptor.requestId)
-        return true
-      },
-    )
   const scopes = new ScopeManager(),
     scope = scopes.openPage(page)
   scopes.session.data.set('adminViewMode', viewer)
@@ -254,56 +246,36 @@ export function harness(
   function rowKey(row: (typeof rows)[number]): string {
     return row.rowKey
   }
-  function pushWindow(next = rows, requestId?: string): void {
-    emit('tableWindow', {
-      data: {
-        page,
-        tableKey,
-        requestId,
-        rows: next.map((row) => ({
-          rowKey: rowKey(row),
-          slots: { [slot]: row },
-        })),
-        totalCount: next.length,
-        totalExact: true,
-        firstAnchor: null,
-        lastAnchor: null,
-        offset: 0,
-        limit: 100,
-        hasRowsBefore: false,
-        hasRowsAfter: false,
-        sort: [],
-      },
-    })
+  const windowOf = (next: typeof rows) => ({
+    rows: next.map((row) => ({ rowKey: rowKey(row), slots: { [slot]: row } })),
+    limit: 100,
+  })
+  // The window server answers every window request with the rows standing then.
+  const windows = createTableWindowServer({
+    page,
+    tables: { [tableKey]: windowOf(rows) },
+  })
+  const unregister = vi.fn(windows.connection.unregisterTableWindow),
+    sendViewport = vi.fn(windows.connection.sendTableViewport)
+  /** Change the rows of the set and send them as a window nobody asked for. */
+  function pushWindow(next = rows): void {
+    windows.tables[tableKey] = windowOf(next)
+    windows.snapshot(tableKey)
   }
   const connection = {
     on(event: string, listener: (frame: never) => void) {
       const set = listeners.get(event) ?? new Set()
       listeners.set(event, set)
       set.add(listener)
+      const stopWindows = windows.connection.on(event, listener)
       return () => {
+        stopWindows()
         set.delete(listener)
       }
     },
-    registerTableWindow: (
-      _key: string,
-      controller: TableViewportController<unknown>,
-    ) => {
-      controller.ingestSubscriptionWindow(
-        [],
-        0,
-        true,
-        null,
-        null,
-        100,
-        undefined,
-        {},
-        [],
-      )
-      pushWindow()
-    },
+    registerTableWindow: windows.connection.registerTableWindow,
     unregisterTableWindow: unregister,
-    tableWindowDescriptors: () => ({}),
+    tableWindowDescriptors: windows.connection.tableWindowDescriptors,
     sendTableViewport: sendViewport,
     sendTableRendered: () => true,
     sendTableRowFocus(_page: string, _table: string, key: string | null) {

@@ -6,14 +6,15 @@ import {
   resolveHilosChangeLogFeedRow,
 } from '../../../src/admin/changeLog/hilosChangeLogFeed.js'
 import { type HilosChangeLogContext } from '../../../src/admin/changeLog/hilosChangeLog.js'
-import {
-  type HilosConnection,
-  type TableViewportDescriptor,
-} from '../../../src/connection/HilosConnection.js'
+import { type HilosConnection } from '../../../src/connection/HilosConnection.js'
 import { HilosPages } from '../../../src/routing/hilosPages.js'
 import { HIDDEN_VALUE } from '../../../src/state/hiddenValue.js'
-import { type ScopeManager } from '../../../src/state/ScopeManager.js'
+import { ScopeManager } from '../../../src/state/ScopeManager.js'
 import { type TableRow } from '../../../src/state/TableRowsStore.js'
+import {
+  createTableWindowServer,
+  type TableWindowServer,
+} from '../../../src/testing/index.js'
 
 function rawRow(rowKey: string, slot: Record<string, unknown>): TableRow {
   return { rowKey, slots: { feed: slot } }
@@ -21,41 +22,35 @@ function rawRow(rowKey: string, slot: Record<string, unknown>): TableRow {
 
 function stubTable(): {
   table: ReturnType<typeof createHilosChangeLogFeedTable>
-  sent: Array<{
-    page: string
-    tableKey: string
-    descriptor: TableViewportDescriptor
-  }>
+  sent: TableWindowServer['requests']
   tables: string[]
 } {
-  const sent: Array<{
-    page: string
-    tableKey: string
-    descriptor: TableViewportDescriptor
-  }> = []
+  // The window server opens the table and answers every window request.
+  const windows = createTableWindowServer({
+    page: HilosPages.CHANGE_LOG_FEED,
+    tables: {
+      hilosChangeLogFeed: {
+        rows: [],
+        limit: 25,
+        sort: [{ field: 'createdAt', direction: 'desc' }],
+      },
+    },
+  })
+  const scopes = new ScopeManager()
+  scopes.openPage(HilosPages.CHANGE_LOG_FEED)
   const tables = ['bot']
   const context: HilosChangeLogContext = {
     connection: {
-      registerTableWindow(): void {},
-      unregisterTableWindow(): void {},
-      tableWindowDescriptors: () => ({}),
-      sendTableViewport(
-        page: string,
-        tableKey: string,
-        descriptor: TableViewportDescriptor,
-      ): boolean {
-        sent.push({ page, tableKey, descriptor })
-        return true
-      },
+      ...windows.connection,
       sendTableRendered(): boolean {
         return true
       },
     } as unknown as HilosConnection,
-    scopes: {} as ScopeManager,
+    scopes,
   }
   return {
     table: createHilosChangeLogFeedTable(context, { tables: () => tables }),
-    sent,
+    sent: windows.requests,
     tables,
   }
 }
@@ -189,17 +184,7 @@ describe('change-log feed viewport', () => {
 
   it('takes the first unfiltered window from the backend declaration', () => {
     const { table, sent } = stubTable()
-    table.controller.ingestSubscriptionWindow(
-      [],
-      0,
-      true,
-      null,
-      null,
-      25,
-      [{ field: 'createdAt', direction: 'desc' }],
-      {},
-      [],
-    )
+    table.start()
     expect(sent).toEqual([])
     table.controller.setFilter('channel', 'web')
     expect(sent.at(-1)?.page).toBe(HilosPages.CHANGE_LOG_FEED)
@@ -208,5 +193,6 @@ describe('change-log feed viewport', () => {
     expect(sent.at(-1)?.descriptor.sort).toEqual([
       { field: 'createdAt', direction: 'desc' },
     ])
+    table.dispose()
   })
 })

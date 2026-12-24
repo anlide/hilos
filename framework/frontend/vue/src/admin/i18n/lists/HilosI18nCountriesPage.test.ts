@@ -18,6 +18,7 @@ import {
   type HilosRouter,
   type PageRouteMatch,
 } from '@hilos/core/base'
+import { createTableWindowServer } from '@hilos/core/testing'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { nextTick, ref } from 'vue'
 
@@ -130,43 +131,19 @@ function context(
 } {
   const scopes = new ScopeManager()
   const scope = scopes.openPage(HilosPages.I18N_COUNTRIES)
-  const windowListeners = new Set<Listener>()
   const deltaListeners = new Set<Listener>()
   const focused: string[] = []
   const tableRows = rows.map((country) => ({
     rowKey: country.rowKey,
     slots: { country },
   }))
-  const serveWindow = (): void => {
-    const data = {
-      page: HilosPages.I18N_COUNTRIES,
-      tableKey: HILOS_I18N_COUNTRIES_TABLE,
-      rows: tableRows,
-      totalCount: tableRows.length,
-      totalExact: true,
-      firstAnchor: null,
-      lastAnchor: null,
-      offset: 0,
-      limit: 25,
-      hasRowsBefore: false,
-      hasRowsAfter: false,
-      sort: [],
-    }
-    for (const listener of windowListeners) {
-      listener({ data })
-    }
-  }
+  // The window server answers every window request with the same countries.
+  const windows = createTableWindowServer({
+    page: HilosPages.I18N_COUNTRIES,
+    tables: { [HILOS_I18N_COUNTRIES_TABLE]: { rows: tableRows, limit: 25 } },
+  })
   const connection = {
-    registerTableWindow(tableKey: string): void {
-      if (tableKey === HILOS_I18N_COUNTRIES_TABLE) {
-        serveWindow()
-      }
-    },
-    unregisterTableWindow(): void {},
-    tableWindowDescriptors: () => ({}),
-    sendTableViewport(): boolean {
-      return true
-    },
+    ...windows.connection,
     sendTableRendered(): boolean {
       return true
     },
@@ -181,13 +158,7 @@ function context(
           deltaListeners.delete(listener)
         }
       }
-      if (event === 'tableWindow') {
-        windowListeners.add(listener)
-
-        return () => windowListeners.delete(listener)
-      }
-
-      return () => {}
+      return windows.connection.on(event, listener)
     },
   } as unknown as HilosConnection
 

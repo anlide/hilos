@@ -12,6 +12,7 @@ import {
   type TableRow,
   type TableViewportController,
 } from '@hilos/core/base'
+import { createTableWindowServer } from '@hilos/core/testing'
 import { HilosLegalDocumentsPage as exportedPage } from '@hilos/angular/admin/legal'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
@@ -67,52 +68,25 @@ const ROWS: TableRow[] = [
 type Listener = (signal: { type?: string; data: unknown }) => void
 
 /**
- * The first page answer: both table windows the page subscribes to.
+ * The settings table as the server holds it.
  *
  * @param policy The refusal setting's value, hidden for a viewer.
- * @param rows The document rows of the first window.
  */
-function pageAnswer(policy: unknown, rows: TableRow[]) {
+function settingsState(policy: unknown) {
   return {
-    page: PAGE,
-    payload: {
-      windows: {
-        [DOCUMENTS]: {
-          filter: {},
-          rows,
-          totalCount: rows.length,
-          totalExact: true,
-          hasRowsBefore: false,
-          hasRowsAfter: false,
-          firstAnchor: null,
-          lastAnchor: null,
-          limit: 25,
-          sort: [{ field: 'publishedOn', direction: 'desc' }],
-        },
-        [SETTINGS]: {
-          filter: {},
-          rows: [
-            {
-              rowKey: 'legal.refusal_after_deadline',
-              slots: { setting: { value: policy, defaultValue: policy } },
-            },
-          ],
-          totalCount: 1,
-          totalExact: true,
-          hasRowsBefore: false,
-          hasRowsAfter: false,
-          firstAnchor: null,
-          lastAnchor: null,
-          limit: 25,
-          sort: null,
-        },
+    rows: [
+      {
+        rowKey: 'legal.refusal_after_deadline',
+        slots: { setting: { value: policy, defaultValue: policy } },
       },
-    },
+    ],
+    limit: 25,
   }
 }
 
 /**
- * Real carriers, head and table; the connection replays the first page answer.
+ * Real carriers, head and table; the window server opens both tables and
+ * answers every window request with the rows standing then.
  *
  * @param policy The refusal setting's value in the first answer.
  * @param rows The document rows of the first window.
@@ -123,7 +97,18 @@ function harness(policy: unknown = 'freeze', rows: TableRow[] = ROWS) {
   const listeners = new Map<string, Set<Listener>>()
   const registered = new Map<string, TableViewportController<unknown>>()
   const controllers = new Map<string, TableViewportController<unknown>>()
-  const sendTableViewport = vi.fn(() => true)
+  const windows = createTableWindowServer({
+    page: PAGE,
+    tables: {
+      [DOCUMENTS]: {
+        rows,
+        limit: 25,
+        sort: [{ field: 'publishedOn', direction: 'desc' }],
+      },
+      [SETTINGS]: settingsState(policy),
+    },
+  })
+  const sendTableViewport = vi.fn(windows.connection.sendTableViewport)
   const sendTableRendered = vi.fn(() => true)
   const dispatch = vi.fn()
   const context = {
@@ -133,9 +118,11 @@ function harness(policy: unknown = 'freeze', rows: TableRow[] = ROWS) {
         const set = listeners.get(event) ?? new Set<Listener>()
         listeners.set(event, set)
         set.add(listener)
-        if (event === 'projectSignal')
-          listener({ type: 'page_response', data: pageAnswer(policy, rows) })
-        return () => set.delete(listener)
+        const stopWindows = windows.connection.on(event, listener)
+        return () => {
+          stopWindows()
+          set.delete(listener)
+        }
       },
       registerTableWindow(
         key: string,
@@ -143,9 +130,14 @@ function harness(policy: unknown = 'freeze', rows: TableRow[] = ROWS) {
       ) {
         registered.set(key, controller)
         controllers.set(key, controller)
+        windows.connection.registerTableWindow(key, controller)
       },
-      unregisterTableWindow(key: string) {
+      unregisterTableWindow(
+        key: string,
+        controller?: TableViewportController<unknown>,
+      ) {
         registered.delete(key)
+        windows.connection.unregisterTableWindow(key, controller)
       },
       sendTableViewport,
       sendTableRendered,
@@ -218,27 +210,8 @@ function harness(policy: unknown = 'freeze', rows: TableRow[] = ROWS) {
      * @param value The refusal setting's new value.
      */
     policy(value: unknown) {
-      for (const listener of listeners.get('tableWindow') ?? [])
-        listener({
-          data: {
-            page: PAGE,
-            tableKey: SETTINGS,
-            rows: [
-              {
-                rowKey: 'legal.refusal_after_deadline',
-                slots: { setting: { value, defaultValue: value } },
-              },
-            ],
-            totalCount: 1,
-            totalExact: true,
-            limit: 25,
-            hasRowsBefore: false,
-            hasRowsAfter: false,
-            sort: [],
-            firstAnchor: null,
-            lastAnchor: null,
-          },
-        })
+      windows.tables[SETTINGS] = settingsState(value)
+      windows.snapshot(SETTINGS)
       fixture.detectChanges()
     },
     listenerCount: () =>
@@ -355,7 +328,8 @@ describe('HilosLegalDocumentsPage', () => {
         }),
       )
 
-      get(body[0]!, '[data-id="legal-document-open"]').click()
+      // The sorted answer drew the rows anew, so the link is looked up again.
+      get(table(h), 'tbody [data-id="legal-document-open"]').click()
       expect(h.navigate).toHaveBeenCalledWith('/hilos/legal/document/terms')
     } finally {
       h.fixture.destroy()

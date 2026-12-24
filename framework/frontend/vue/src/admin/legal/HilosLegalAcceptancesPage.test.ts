@@ -13,6 +13,7 @@ import {
   type TableViewportController,
 } from '@hilos/core/base'
 import { type HilosLegalAcceptanceRow } from '@hilos/core/admin/legal'
+import { createTableWindowServer } from '@hilos/core/testing'
 import { defineComponent, ref, type PropType } from 'vue'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import HilosLegalAcceptancesPage from './HilosLegalAcceptancesPage.vue'
@@ -271,16 +272,19 @@ async function mountExport(
   const sent: Array<{ name: string; data: unknown }> = []
   const held: Array<{ settle(): void; refuse(reason: string): void }> = []
   const stepUp = options.stepUp ?? 'skip'
+  // The window server opens the table empty and answers every window request.
+  const windows = createTableWindowServer({
+    page: 'hilos_legal_acceptances',
+    tables: { hilosLegalAcceptances: { rows: [], limit: 25 } },
+  })
   const context = {
     scopes,
     connection: {
+      ...windows.connection,
       on(event: string, listener: (signal: ProjectSignal) => void) {
         if (event === 'projectSignal') frames.push(listener)
-        return () => {}
+        return windows.connection.on(event, listener)
       },
-      registerTableWindow: vi.fn(),
-      unregisterTableWindow: vi.fn(),
-      sendTableViewport: vi.fn(),
       sendTableRendered: vi.fn(),
       sendTableRowFocus: vi.fn(),
       sendTableFacets: vi.fn(),
@@ -333,17 +337,6 @@ async function mountExport(
     },
     setup(props) {
       controller = props.controller
-      controller.ingestSubscriptionWindow(
-        [],
-        0,
-        true,
-        null,
-        null,
-        25,
-        undefined,
-        {},
-        [],
-      )
       return {}
     },
     template: '<div />',

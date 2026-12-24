@@ -1132,7 +1132,11 @@ describe('core public entries', () => {
     }
     expect(Object.keys(sections)).toHaveLength(17)
     expect(Object.keys(manifest.exports).sort()).toEqual(
-      ['./build/initial-bundle-budget', ...Object.keys(publicEntries)].sort(),
+      [
+        './build/initial-bundle-budget',
+        './testing',
+        ...Object.keys(publicEntries),
+      ].sort(),
     )
     for (const subpath of Object.keys(publicEntries)) {
       const entry = `${subpath.slice(2).replace('change-log', 'changeLog')}/index`
@@ -1149,6 +1153,14 @@ describe('core public entries', () => {
     expect(manifest.exports['./build/initial-bundle-budget']).toEqual({
       types: './bin/initial-bundle-budget.d.mts',
       import: './bin/initial-bundle-budget.mjs',
+    })
+    // The test-only entry is no runtime entry: a page test imports it, no
+    // application graph does.
+    expect(manifest.exports['./testing']).toEqual({
+      development: './src/testing/index.ts',
+      types: './dist/testing/index.d.ts',
+      import: './dist/testing/index.js',
+      default: './dist/testing/index.js',
     })
   })
 

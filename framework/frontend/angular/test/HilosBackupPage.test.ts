@@ -37,6 +37,7 @@ import {
   type HilosRestoreStatus,
 } from '@hilos/core/admin/backup'
 import { formatMoment, type HilosTableProgressFrame } from '@hilos/core/base'
+import { createTableWindowServer } from '@hilos/core/testing'
 
 import { registerBackupDeleteCases } from '../../test-support/backupDeleteCases.js'
 import { HilosBackupPage } from '../src/admin/backup/HilosBackupPage.js'
@@ -179,7 +180,6 @@ interface SeededContext {
   context: HilosBackupsContext
   pushUpdate: (item: BackupFixture) => void
   deliverDelta: (delta: TableViewportDelta) => void
-  updatePageResponse: () => void
   updateProgress: (progress: HilosTableProgressFrame) => void
   updateRestoreStatus: (status: HilosRestoreStatus) => void
 }
@@ -191,7 +191,7 @@ interface SeededContext {
  * @param initial The archives the table's window carries.
  * @param actions The action lifecycle a dispatch travels through.
  * @param options What the page's own answer says about restoring and reopening.
- * @returns The context and emitters for page data, rows, table progress, and restore progress.
+ * @returns The context and emitters for rows, table progress, and restore progress.
  */
 function seededContext(
   initial: BackupFixture[] = [ARCHIVE_FIXTURE],
@@ -208,7 +208,6 @@ function seededContext(
     page.data.set('backupReopen', options.backupReopen)
   }
 
-  const windowListeners = new Set<(signal: { data: unknown }) => void>()
   const deltaListeners = new Set<(signal: { data: unknown }) => void>()
   const progressListeners = new Set<(signal: { data: unknown }) => void>()
   const projectListeners = new Set<(signal: ProjectSignal) => void>()
@@ -227,40 +226,21 @@ function seededContext(
       })
     }
   }
-  const serveWindow = (
-    pageKey: string = HilosPages.BACKUP,
-    tableKey: string = BACKUPS_TABLE,
-  ): void => {
-    const data = {
-      page: pageKey,
-      tableKey,
-      rows: rows.map(wireRow),
-      totalCount: rows.length,
-      totalExact: true,
-      firstAnchor: null,
-      lastAnchor: null,
-      offset: 0,
-      limit: 10,
-      hasRowsBefore: false,
-      hasRowsAfter: false,
-      sort: [],
-    }
-    for (const listener of windowListeners) {
-      listener({ data })
-    }
-  }
+  // The window server answers every window request with the archives standing then.
+  const windows = createTableWindowServer({
+    page: HilosPages.BACKUP,
+    tables: {
+      [BACKUPS_TABLE]: () => ({
+        rows: rows.map(wireRow),
+        limit: 10,
+        sort: [{ field: 'createdAt', direction: 'desc' }],
+        progress: options.progress,
+      }),
+    },
+  })
 
   const connection = {
-    registerTableWindow(): void {
-      serveWindow()
-    },
-    unregisterTableWindow(): void {},
-    tableWindowDescriptors: () => ({}),
-    sendTableViewport(pageKey: string, tableKey: string): boolean {
-      serveWindow(pageKey, tableKey)
-
-      return true
-    },
+    ...windows.connection,
     sendTableRendered(): boolean {
       return true
     },
@@ -274,11 +254,6 @@ function seededContext(
       event: string,
       listener: (signal: { data: unknown }) => void,
     ): () => void {
-      if (event === 'tableWindow') {
-        windowListeners.add(listener)
-
-        return () => windowListeners.delete(listener)
-      }
       if (event === 'tableViewportDelta') {
         deltaListeners.add(listener)
 
@@ -289,45 +264,16 @@ function seededContext(
 
         return () => progressListeners.delete(listener)
       }
-      if (event === 'projectSignal') {
-        const projectListener = listener as (signal: ProjectSignal) => void
-        projectListeners.add(projectListener)
+      const stopWindows = windows.connection.on(event, listener)
+      if (event !== 'projectSignal') return stopWindows
+      const projectListener = listener as (signal: ProjectSignal) => void
+      projectListeners.add(projectListener)
 
-        return () => projectListeners.delete(projectListener)
+      return () => {
+        stopWindows()
+        projectListeners.delete(projectListener)
       }
-
-      return () => {}
     },
-  }
-  const updatePageResponse = (): void => {
-    const data = {
-      page: HilosPages.BACKUP,
-      payload: {
-        windows: {
-          [BACKUPS_TABLE]: {
-            filter: {},
-            rows: rows.map(wireRow),
-            totalCount: rows.length,
-            totalExact: true,
-            hasRowsBefore: false,
-            hasRowsAfter: false,
-            firstAnchor: null,
-            lastAnchor: null,
-            limit: 10,
-            sort: [{ field: 'createdAt', direction: 'desc' }],
-            progress: options.progress ?? [],
-          },
-        },
-      },
-    }
-    for (const listener of projectListeners) {
-      listener({
-        kind: 'project',
-        type: 'page_response',
-        data,
-        envelope: {},
-      } as unknown as ProjectSignal)
-    }
   }
 
   return {
@@ -344,7 +290,6 @@ function seededContext(
         })
       }
     },
-    updatePageResponse,
     updateProgress(progress): void {
       for (const listener of progressListeners) {
         listener({
@@ -1050,7 +995,7 @@ describe('HilosBackupPage in the admin view mode', () => {
   })
 
   registerBackupDeleteCases(
-    { it, expect },
+    { it, expect, vi },
     wireRow(ARCHIVE_FIXTURE),
     async () => {
       bindSession().handshake({ id: 1, admin: true }, true)
@@ -1395,15 +1340,10 @@ describe('HilosBackupPage table progress', () => {
         remainingSeconds: 12,
       },
     }
-    const { context, updatePageResponse, updateProgress } = seededContext(
-      [],
-      undefined,
-      {
-        progress: [initial],
-      },
-    )
+    const { context, updateProgress } = seededContext([], undefined, {
+      progress: [initial],
+    })
     const fixture = mountPage(context)
-    updatePageResponse()
     await settled(fixture)
     const title = `Backup ${ARCHIVE_ID} · dev · full`
 
@@ -1439,22 +1379,17 @@ describe('HilosBackupPage table progress', () => {
   })
 
   it('keeps old frames without a backup id readable and falls back for missing environment and scope', async () => {
-    const { context, updatePageResponse, updateProgress } = seededContext(
-      [],
-      undefined,
-      {
-        progress: [
-          {
-            scope: 'table',
-            progressKey: 'legacy',
-            current: 0,
-            detail: { phase: 'dumping', remainingSeconds: 12 },
-          },
-        ],
-      },
-    )
+    const { context, updateProgress } = seededContext([], undefined, {
+      progress: [
+        {
+          scope: 'table',
+          progressKey: 'legacy',
+          current: 0,
+          detail: { phase: 'dumping', remainingSeconds: 12 },
+        },
+      ],
+    })
     const fixture = mountPage(context)
-    updatePageResponse()
     await settled(fixture)
 
     expect(byId('hilos-table-progress')?.querySelector('strong')).toBeNull()

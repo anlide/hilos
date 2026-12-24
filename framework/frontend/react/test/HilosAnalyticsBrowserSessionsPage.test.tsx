@@ -15,7 +15,6 @@ import {
   type HilosConnection,
   type HilosRouter,
   type TableViewportController,
-  type TableViewportDescriptor,
 } from '@hilos/core/base'
 import {
   ANALYTICS_BROWSER_SESSION_LIST_TABLE,
@@ -24,6 +23,11 @@ import {
   type HilosAnalyticsBrowserSessionListRow,
   type HilosAnalyticsContext,
 } from '@hilos/core/admin/analytics'
+import {
+  createTableWindowServer,
+  type TableWindowServerSort,
+  type TableWindowState,
+} from '@hilos/core/testing'
 import { HilosAnalyticsBrowserSessionsPage as exportedPage } from '@hilos/react/admin/analytics'
 
 import { HilosAnalyticsBrowserSessionsPage } from '../src/admin/analytics/HilosAnalyticsBrowserSessionsPage.js'
@@ -60,32 +64,11 @@ const paths = createAppPageRouter({})
 type Listener = (signal: { type?: string; data: unknown }) => void
 type Controller = TableViewportController<HilosAnalyticsBrowserSessionListRow>
 
-/** The first list answer, also replayed for a late table binding. */
-function pageAnswer(
-  sort: Array<{ field: string; direction: 'asc' | 'desc' }> = [
-    { field: 'lastSeenTs', direction: 'desc' },
-  ],
-) {
-  return {
-    page: PAGE,
-    payload: {
-      windows: {
-        [TABLE]: {
-          filter: {},
-          rows: [],
-          limit: 25,
-          totalCount: 0,
-          totalExact: true,
-          hasRowsBefore: false,
-          hasRowsAfter: false,
-          firstAnchor: null,
-          lastAnchor: null,
-          rowsBefore: 0,
-          sort,
-        },
-      },
-    },
-  }
+/** The first list window: empty, since the page asks for its period right after. */
+function coldState(
+  sort: TableWindowServerSort = [{ field: 'lastSeenTs', direction: 'desc' }],
+): TableWindowState {
+  return { rows: [], limit: 25, rowsBefore: 0, sort }
 }
 
 /**
@@ -96,31 +79,35 @@ function pageAnswer(
 function fakeConnection(buffered: boolean) {
   const listeners = new Map<string, Set<Listener>>()
   const registered = new Map<string, Controller>()
-  const sendTableViewport = vi.fn<
-    (
-      page: string,
-      table: string,
-      descriptor: TableViewportDescriptor,
-    ) => boolean
-  >(() => true)
+  // A buffered page answer opens the table as it binds; otherwise coldWindow() does.
+  const windows = createTableWindowServer({
+    page: PAGE,
+    tables: buffered ? { [TABLE]: coldState() } : {},
+  })
+  // A window request waits until window() answers it or refuseWindow() refuses it.
+  windows.hold()
+  const sendTableViewport = vi.fn(windows.connection.sendTableViewport)
   const sendTableFacets = vi.fn(() => true)
   // Like the real connection, a stale binding cannot drop its successor.
   const unregisterTableWindow = vi.fn((key: string, source?: Controller) => {
     if (source === undefined || registered.get(key) === source)
       registered.delete(key)
+    windows.connection.unregisterTableWindow(key, source)
   })
   const connection = {
     on(event: string, listener: Listener) {
       const set = listeners.get(event) ?? new Set<Listener>()
       listeners.set(event, set)
       set.add(listener)
-      if (buffered && event === 'projectSignal') {
-        listener({ type: 'page_response', data: pageAnswer() })
+      const stopWindows = windows.connection.on(event, listener)
+      return () => {
+        stopWindows()
+        set.delete(listener)
       }
-      return () => set.delete(listener)
     },
     registerTableWindow(key: string, source: Controller) {
       registered.set(key, source)
+      windows.connection.registerTableWindow(key, source)
     },
     unregisterTableWindow,
     sendTableViewport,
@@ -130,6 +117,7 @@ function fakeConnection(buffered: boolean) {
 
   return {
     connection,
+    windows,
     listeners,
     registered,
     sendTableViewport,
@@ -216,10 +204,9 @@ function harness({
   }
   const view = render(tree(context, navigator.router))
 
-  function emit(event: string, data: unknown, type?: string) {
+  function emit(event: string, data: unknown) {
     act(() => {
-      for (const listener of wire.listeners.get(event) ?? [])
-        listener({ type, data })
+      for (const listener of wire.listeners.get(event) ?? []) listener({ data })
     })
   }
 
@@ -258,8 +245,9 @@ function harness({
         data.set('pageChildren', [])
       })
     },
-    coldWindow(sort?: Parameters<typeof pageAnswer>[0]) {
-      emit('projectSignal', pageAnswer(sort), 'page_response')
+    coldWindow(sort?: TableWindowServerSort) {
+      wire.windows.tables[TABLE] = coldState(sort)
+      act(() => wire.windows.snapshot(TABLE))
     },
     window(
       sessions: Array<[number, Record<string, unknown>]>,
@@ -267,10 +255,7 @@ function harness({
       totalExact = true,
       rowsBefore = 0,
     ) {
-      emit('tableWindow', {
-        page: PAGE,
-        tableKey: TABLE,
-        requestId: wire.sendTableViewport.mock.calls.at(-1)?.[2].requestId,
+      wire.windows.tables[TABLE] = {
         rows: sessions.map(([rowKey, browserSession]) => ({
           rowKey,
           slots: { browserSession },
@@ -280,11 +265,11 @@ function harness({
         limit: 25,
         hasRowsBefore: rowsBefore > 0,
         hasRowsAfter: rowsBefore + sessions.length < totalCount,
-        sort: wire.sendTableViewport.mock.calls.at(-1)?.[2].sort ?? [],
         firstAnchor: sessions.length ? { rowKey: sessions[0]![0] } : null,
         lastAnchor: sessions.length ? { rowKey: sessions.at(-1)![0] } : null,
         rowsBefore,
-      })
+      }
+      act(() => wire.windows.answer())
     },
     facets() {
       emit('tableFacetCounts', {
@@ -303,12 +288,7 @@ function harness({
       })
     },
     refuseWindow() {
-      emit('tableWindowRefused', {
-        page: PAGE,
-        tableKey: TABLE,
-        requestId: wire.sendTableViewport.mock.calls.at(-1)?.[2].requestId,
-        errorCode: 'unavailable',
-      })
+      act(() => wire.windows.refuse('unavailable'))
     },
   }
 }

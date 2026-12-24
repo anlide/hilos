@@ -28,6 +28,11 @@ import type {
   TableViewportController,
 } from '@hilos/core/base'
 import type { HilosSecurityOauthContext } from '@hilos/core/admin/security'
+import {
+  createTableWindowServer,
+  type TableWindowRequest,
+  type TableWindowServer,
+} from '@hilos/core/testing'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { registerOauthProviderResetCases } from '../../test-support/oauthResetConfirmationCases.js'
 
@@ -155,6 +160,8 @@ function seededContext(
     requestId?: string
   }>
   focus: string[]
+  /** The server side of the page's two windows. */
+  windows: TableWindowServer
 } {
   let fields = new Map<string, Record<string, unknown>>([
     [CLIENT_ID_KEY, fieldSlot('client_id', clientId)],
@@ -168,33 +175,31 @@ function seededContext(
   const focus: string[] = []
   const scopes = new ScopeManager()
   scopes.openPage(HilosPages.SECURITY_OAUTH_PROVIDER)
-  const windowListeners = new Set<(signal: { data: unknown }) => void>()
   const deltaListeners = new Set<(signal: { data: unknown }) => void>()
-  const serveWindow = (tableKey: string): void => {
-    const rows =
-      tableKey === FIELDS_TABLE
-        ? [...fields].map(([rowKey, field]) => ({ rowKey, slots: { field } }))
-        : providerSlot === null
-          ? []
-          : [{ rowKey: PROVIDER, slots: { provider: providerSlot } }]
-    const data = {
-      page: HilosPages.SECURITY_OAUTH_PROVIDER,
-      tableKey,
-      rows,
-      totalCount: rows.length,
-      totalExact: true,
-      firstAnchor: null,
-      lastAnchor: null,
-      offset: 0,
-      limit: 10,
-      hasRowsBefore: false,
-      hasRowsAfter: false,
-      sort: [],
-    }
-    for (const listener of windowListeners) {
-      listener({ data })
-    }
-  }
+  // The window server answers every window request with the rows standing then, of
+  // the provider the request names.
+  const asked = (request?: TableWindowRequest): boolean =>
+    request === undefined || request.filter.provider === PROVIDER
+  const windows = createTableWindowServer({
+    page: HilosPages.SECURITY_OAUTH_PROVIDER,
+    tables: {
+      [PROVIDERS_TABLE]: (request) => ({
+        rows:
+          providerSlot !== null && asked(request)
+            ? [{ rowKey: PROVIDER, slots: { provider: providerSlot } }]
+            : [],
+        limit: 10,
+        filter: { provider: PROVIDER },
+      }),
+      [FIELDS_TABLE]: (request) => ({
+        rows: asked(request)
+          ? [...fields].map(([rowKey, field]) => ({ rowKey, slots: { field } }))
+          : [],
+        limit: 10,
+        filter: { provider: PROVIDER },
+      }),
+    },
+  })
   const pushDelta = (
     data: Record<string, unknown>,
     tableKey = FIELDS_TABLE,
@@ -211,16 +216,7 @@ function seededContext(
   }
 
   const connection = {
-    registerTableWindow(tableKey: string): void {
-      serveWindow(tableKey)
-    },
-    unregisterTableWindow(): void {},
-    tableWindowDescriptors: () => ({}),
-    sendTableViewport(_page: string, tableKey: string): boolean {
-      serveWindow(tableKey)
-
-      return true
-    },
+    ...windows.connection,
     sendTableRendered(): boolean {
       return true
     },
@@ -237,18 +233,13 @@ function seededContext(
       event: string,
       listener: (signal: { data: unknown }) => void,
     ): () => void {
-      if (event === 'tableWindow') {
-        windowListeners.add(listener)
-
-        return () => windowListeners.delete(listener)
-      }
       if (event === 'tableViewportDelta') {
         deltaListeners.add(listener)
 
         return () => deltaListeners.delete(listener)
       }
 
-      return () => {}
+      return windows.connection.on(event, listener)
     },
   }
   const sent: Array<{
@@ -314,7 +305,7 @@ function seededContext(
     },
     pushProviderRemove(): void {
       providerSlot = null
-      serveWindow(PROVIDERS_TABLE)
+      windows.snapshot(PROVIDERS_TABLE)
     },
     pushRemove(rowKey: string): void {
       fields = new Map(fields)
@@ -342,6 +333,7 @@ function seededContext(
     },
     sent,
     focus,
+    windows,
   }
 }
 
@@ -653,6 +645,7 @@ describe('HilosSecurityOauthProviderPage reset dialog', () => {
     const route = createSignal(nav.currentRoute.get())
     const navigation = { ...nav, currentRoute: route }
     const fixture = mountPage(backend.context, navigation)
+    let answerAgain = () => {}
     return {
       root: fixture.nativeElement as HTMLElement,
       async run(operation) {
@@ -673,10 +666,16 @@ describe('HilosSecurityOauthProviderPage reset dialog', () => {
       pushUpdate: backend.pushUpdate,
       answer: (outcome, requestId) =>
         backend.answer(outcome, undefined, undefined, requestId),
-      leave: () =>
-        route.set({ ...route.get(), params: { providerId: 'google' } }),
-      revisit: () =>
-        route.set({ ...route.get(), params: { providerId: PROVIDER_NAME } }),
+      // The other provider's rows are still on their way when the person is back: the
+      // dialog closes before any answer, as over a socket.
+      leave: () => {
+        answerAgain = backend.windows.hold()
+        route.set({ ...route.get(), params: { providerId: 'google' } })
+      },
+      revisit: () => {
+        answerAgain()
+        route.set({ ...route.get(), params: { providerId: PROVIDER_NAME } })
+      },
       setConfigured: backend.pushProviderConfigured,
     }
   })

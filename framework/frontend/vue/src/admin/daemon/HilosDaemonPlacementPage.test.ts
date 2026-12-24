@@ -24,6 +24,7 @@ import {
   type HilosDaemonOverviewNode,
   type HilosDaemonDatabaseData,
 } from '@hilos/core/admin/daemon'
+import { createTableWindowServer } from '@hilos/core/testing'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   HilosDaemonPlacementPage,
@@ -430,6 +431,13 @@ function livePicture(
   }
 }
 
+const TABLE = 'hilosDaemonPlacement'
+
+/** What the server holds for the matrix: the whole set in one window. */
+function placementWindow(rows: readonly TableRow[]) {
+  return { rows, limit: 25, rowsBefore: 0 }
+}
+
 function liveHarness(
   envBuilt = true,
   initial?: HilosDaemonOverviewData,
@@ -445,7 +453,17 @@ function liveHarness(
   }
   const register = vi.fn<HilosConnection['registerTableWindow']>()
   const unregister = vi.fn()
-  const sendViewport = vi.fn<HilosConnection['sendTableViewport']>(() => true)
+  // The window server answers every window request with the rows standing then.
+  const windows = createTableWindowServer({
+    page: HilosPages.DAEMON_PLACEMENT,
+    tables: { [TABLE]: placementWindow([]) },
+    deliver: (frame) =>
+      emit(
+        frame.type === 'table_window' ? 'tableWindow' : 'tableWindowRefused',
+        { data: frame.data },
+      ),
+  })
+  const sendViewport = vi.fn(windows.connection.sendTableViewport)
   const sendRendered = vi.fn(() => true)
   const on = vi.fn((event: string, listener: (payload: never) => void) => {
     const group = listeners.get(event) ?? new Set()
@@ -509,6 +527,7 @@ function liveHarness(
     database: HilosDaemonDatabaseData | null = null,
     rows?: readonly TableRow[],
   ) => {
+    if (rows !== undefined) windows.tables[TABLE] = placementWindow(rows)
     const signal = {
       type: 'page_response',
       data: {
@@ -516,23 +535,7 @@ function liveHarness(
         payload: {
           ...(rows === undefined
             ? {}
-            : {
-                windows: {
-                  hilosDaemonPlacement: {
-                    filter: {},
-                    rows,
-                    totalCount: rows.length,
-                    totalExact: true,
-                    hasRowsBefore: false,
-                    hasRowsAfter: false,
-                    firstAnchor: null,
-                    lastAnchor: null,
-                    limit: 25,
-                    sort: [],
-                    rowsBefore: 0,
-                  },
-                },
-              }),
+            : { windows: { [TABLE]: windows.subscriptionWindow(TABLE) } }),
           data: {
             daemon: value,
             database,
@@ -596,24 +599,13 @@ function liveHarness(
     sendRendered,
     listeners,
     controller: () => register.mock.calls[0]![1],
-    window: (rows: readonly TableRow[], requestId?: string) =>
-      emit('tableWindow', {
-        data: {
-          ...(requestId === undefined ? {} : { requestId }),
-          page: HilosPages.DAEMON_PLACEMENT,
-          tableKey: 'hilosDaemonPlacement',
-          rows,
-          totalCount: rows.length,
-          totalExact: true,
-          firstAnchor: null,
-          lastAnchor: null,
-          limit: 25,
-          hasRowsBefore: false,
-          hasRowsAfter: false,
-          sort: [],
-          rowsBefore: 0,
-        },
-      }),
+    windows,
+    /** Change the rows and send them: to the request still waiting, or unasked. */
+    window: (rows: readonly TableRow[]) => {
+      windows.tables[TABLE] = placementWindow(rows)
+      if (windows.lastRequest(TABLE)?.answered === false) windows.answer()
+      else windows.snapshot(TABLE)
+    },
   }
 }
 
@@ -950,14 +942,13 @@ describe('HilosDaemonPlacementPage live windows', () => {
       await nextTick()
 
       await h.view.find(cell).trigger('click')
+      // The search stays unanswered past the loading delay.
+      h.windows.hold()
       await h.view.find('[data-id="hilos-table-search"]').setValue('99')
       vi.advanceTimersByTime(1000)
       await nextTick()
       expect(h.view.find(panel).exists()).toBe(false)
-      h.window(
-        placementRows(['chat_room:99']),
-        h.sendViewport.mock.calls.at(-1)?.[2].requestId,
-      )
+      h.window(placementRows(['chat_room:99']))
       await nextTick()
       expect(h.view.find(panel).exists()).toBe(false)
       expect(h.view.find(cell).attributes('aria-expanded')).toBe('false')

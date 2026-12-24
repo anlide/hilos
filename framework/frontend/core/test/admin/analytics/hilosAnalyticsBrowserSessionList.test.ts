@@ -22,7 +22,6 @@ import {
 import { type HilosAnalyticsContext } from '../../../src/admin/analytics/hilosAnalytics.js'
 import {
   HilosConnection,
-  type TableViewportDescriptor,
   type TableWindowDescriptorSource,
   type WebSocketLike,
 } from '../../../src/connection/HilosConnection.js'
@@ -43,6 +42,7 @@ import { HIDDEN_VALUE } from '../../../src/state/hiddenValue.js'
 import { ScopeManager } from '../../../src/state/ScopeManager.js'
 import { createSignal } from '../../../src/state/signal.js'
 import { type TableRow } from '../../../src/state/TableRowsStore.js'
+import { createTableWindowServer } from '../../../src/testing/index.js'
 import { hilosTimeZone } from '../../../src/timeZone/timeZoneState.js'
 
 const CONTEXT = {
@@ -108,11 +108,21 @@ function stubTable(tail = '', replay = false) {
       currentRoute.set(router.match(path))
     },
   }
-  const sent: Array<{
-    page: string
-    tableKey: string
-    descriptor: TableViewportDescriptor
-  }> = []
+  // The order the next window ran in, when the server chose it over the asked one.
+  let ranIn: TableWindowSectionWire['sort'] | undefined
+  // The cases hand every window out themselves: a request waits for answer().
+  const windows = createTableWindowServer({
+    page,
+    deliver: (frame) =>
+      emit(
+        frame.type === 'table_window' ? 'tableWindow' : 'tableWindowRefused',
+        frame.type === 'table_window' && ranIn !== undefined
+          ? { ...frame, data: { ...frame.data, sort: ranIn } }
+          : frame,
+      ),
+  })
+  windows.hold()
+  const sent = windows.requests
   const rendered: Array<readonly string[]> = []
   const facets: Array<{
     page: string
@@ -149,14 +159,7 @@ function stubTable(tail = '', replay = false) {
       unregisterTableWindow(key: string, source: TableWindowDescriptorSource) {
         if (registered.get(key) === source) registered.delete(key)
       },
-      sendTableViewport(
-        target: string,
-        tableKey: string,
-        descriptor: TableViewportDescriptor,
-      ) {
-        sent.push({ page: target, tableKey, descriptor })
-        return true
-      },
+      sendTableViewport: windows.connection.sendTableViewport,
       sendTableRendered(
         _target: string,
         _tableKey: string,
@@ -222,20 +225,12 @@ function stubTable(tail = '', replay = false) {
       }
       emit('projectSignal', { type: 'page_response', data })
     },
-    answer(
-      window = windowSection(),
-      requestId = sent.at(-1)?.descriptor.requestId,
-    ) {
-      emit('tableWindow', {
-        type: 'table_window',
-        data: {
-          page,
-          tableKey: 'hilosAnalyticsBrowserSessionList',
-          ...window,
-          requestId,
-        },
-      })
+    answer(window = windowSection(), sort?: TableWindowSectionWire['sort']) {
+      ranIn = sort
+      windows.tables['hilosAnalyticsBrowserSessionList'] = window
+      windows.answer()
     },
+    refuse: windows.refuse,
   }
 }
 
@@ -706,8 +701,19 @@ describe('Analytics browser-session list controller', () => {
     vi.useFakeTimers()
     const listeners = new Map<string, (event: { data?: unknown }) => void>()
     const sent: Array<Record<string, unknown>> = []
+    const page = HilosPages.ANALYTICS_BROWSER_SESSIONS
+    // The case answers each request itself, over the socket the connection reads.
+    const windows = createTableWindowServer({
+      page,
+      deliver: (frame) => receive(frame.type, frame.data),
+    })
+    windows.hold()
     const socket: WebSocketLike = {
-      send: (text) => sent.push(JSON.parse(String(text))),
+      send: (text) => {
+        const frame = JSON.parse(String(text)) as Record<string, unknown>
+        sent.push(frame)
+        windows.receive(frame)
+      },
       close: () => {},
       addEventListener: (event, listener) => listeners.set(event, listener),
     }
@@ -718,7 +724,6 @@ describe('Analytics browser-session list controller', () => {
     })
     const scopes = new ScopeManager()
     const pages = bindPageScope(connection, scopes)
-    const page = HilosPages.ANALYTICS_BROWSER_SESSIONS
     const currentRoute = createSignal(router.match(`${ROOT}/today`))
     const address = {
       currentRoute,
@@ -746,13 +751,10 @@ describe('Analytics browser-session list controller', () => {
       })
     const viewports = () =>
       sent.filter((frame) => frame.type === 'table_viewport')
-    const reply = (window: TableWindowSectionWire) =>
-      receive('table_window', {
-        page,
-        tableKey: ANALYTICS_BROWSER_SESSION_LIST_TABLE,
-        ...window,
-        requestId: viewports().at(-1)?.requestId,
-      })
+    const reply = (window: TableWindowSectionWire) => {
+      windows.tables[ANALYTICS_BROWSER_SESSION_LIST_TABLE] = window
+      windows.answer()
+    }
     connection.connect()
     listeners.get('open')?.({})
     pages.releaseOnSession()
@@ -922,18 +924,10 @@ describe('Analytics browser-session list controller', () => {
 
   it('keeps refusals and empty results in the standard table frame', () => {
     const fixture = stubTable()
-    const { table, emit, sent } = fixture
+    const { table } = fixture
     table.start()
     fixture.coldWindow()
-    emit('tableWindowRefused', {
-      type: 'table_window_refused',
-      data: {
-        page: HilosPages.ANALYTICS_BROWSER_SESSIONS,
-        tableKey: 'hilosAnalyticsBrowserSessionList',
-        errorCode: 'unavailable',
-        requestId: sent.at(-1)?.descriptor.requestId,
-      },
-    })
+    fixture.refuse('unavailable')
     expect(table.controller.frame.body.get()).toBe('unavailable')
     table.controller.setFilter('period', 'this-hour')
     fixture.answer()
@@ -967,6 +961,7 @@ describe('Analytics browser-session list controller', () => {
         firstAnchor: { rowKey: 9 },
         lastAnchor: { rowKey: 9 },
       }),
+      [{ field: 'lastSeenTs', direction: 'desc' }],
     )
     expect(table.controller.rows.get()[0]).toMatchObject({
       rowKey: '9',

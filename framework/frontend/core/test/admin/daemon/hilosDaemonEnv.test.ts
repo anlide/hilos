@@ -24,14 +24,15 @@ import {
   type HilosDaemonEnvKeyRow,
 } from '../../../src/admin/daemon/hilosDaemonEnv.js'
 import { DAEMON_NODE_STATE_SILENT } from '../../../src/admin/daemon/hilosDaemonNode.js'
-import {
-  type HilosConnection,
-  type TableViewportDescriptor,
-} from '../../../src/connection/HilosConnection.js'
+import { type HilosConnection } from '../../../src/connection/HilosConnection.js'
 import { HilosPages } from '../../../src/routing/hilosPages.js'
 import { HIDDEN_VALUE } from '../../../src/state/hiddenValue.js'
 import { ScopeManager } from '../../../src/state/ScopeManager.js'
 import { type TableRow } from '../../../src/state/TableRowsStore.js'
+import {
+  createTableWindowServer,
+  type TableWindowServer,
+} from '../../../src/testing/index.js'
 
 function rawRow(
   rowKey: string,
@@ -59,39 +60,30 @@ function keyRow(
   }
 }
 
-function stubContext(): {
+function stubContext(page: string = HilosPages.DAEMON_ENV): {
   context: HilosDaemonEnvContext
-  sent: Array<{
-    page: string
-    tableKey: string
-    descriptor: TableViewportDescriptor
-  }>
+  sent: TableWindowServer['requests']
 } {
-  const sent: Array<{
-    page: string
-    tableKey: string
-    descriptor: TableViewportDescriptor
-  }> = []
+  // The window server opens the page's table and answers every window request.
+  const windows = createTableWindowServer({
+    page,
+    tables: {
+      hilosDaemonEnvKeys: { rows: [], limit: 25 },
+      hilosDaemonEnvOrphans: { rows: [], limit: 25 },
+    },
+  })
+  const scopes = new ScopeManager()
+  scopes.openPage(page)
   const context: HilosDaemonEnvContext = {
     connection: {
-      registerTableWindow(): void {},
-      unregisterTableWindow(): void {},
-      tableWindowDescriptors: () => ({}),
-      sendTableViewport(
-        page: string,
-        tableKey: string,
-        descriptor: TableViewportDescriptor,
-      ): boolean {
-        sent.push({ page, tableKey, descriptor })
-        return true
-      },
+      ...windows.connection,
       sendTableRendered(): boolean {
         return true
       },
     } as unknown as HilosConnection,
-    scopes: {} as ScopeManager,
+    scopes,
   }
-  return { context, sent }
+  return { context, sent: windows.requests }
 }
 
 describe('daemon environment rows', () => {
@@ -191,36 +183,20 @@ describe('daemon environment rows', () => {
 
 describe('daemon environment viewports', () => {
   it('requests each node-scoped table without a sort', () => {
-    const { context, sent } = stubContext()
-    const keys = createHilosDaemonEnvKeysTable(context, 'standalone')
-    const orphans = createHilosDaemonEnvOrphansTable(context, 'node-2')
+    const env = stubContext()
+    const orphansPage = stubContext(HilosPages.DAEMON_ENV_ORPHANS)
+    const keys = createHilosDaemonEnvKeysTable(env.context, 'standalone')
+    const orphans = createHilosDaemonEnvOrphansTable(
+      orphansPage.context,
+      'node-2',
+    )
     expect(keys.controller.descriptor()).toBeNull()
     expect(orphans.controller.descriptor()).toBeNull()
 
-    keys.controller.ingestSubscriptionWindow(
-      [],
-      0,
-      true,
-      null,
-      null,
-      25,
-      undefined,
-      {},
-      [],
-    )
-    orphans.controller.ingestSubscriptionWindow(
-      [],
-      0,
-      true,
-      null,
-      null,
-      25,
-      undefined,
-      {},
-      [],
-    )
+    keys.start()
+    orphans.start()
 
-    expect(sent).toMatchObject([
+    expect([...env.sent, ...orphansPage.sent]).toMatchObject([
       {
         page: HilosPages.DAEMON_ENV,
         tableKey: 'hilosDaemonEnvKeys',
@@ -232,6 +208,8 @@ describe('daemon environment viewports', () => {
         descriptor: { filter: { node: 'node-2' }, sort: null },
       },
     ])
+    keys.dispose()
+    orphans.dispose()
   })
 
   it('declares search, attention and five unsorted catalog columns with dependencies', () => {
@@ -289,7 +267,13 @@ describe('daemon environment viewports', () => {
     const registered: string[] = []
     const unregistered: string[] = []
     const rendered: string[] = []
-    const sent: string[] = []
+    const windows = createTableWindowServer({
+      page: HilosPages.DAEMON_ENV_ORPHANS,
+      deliver: (frame) => {
+        for (const listener of listeners.get('tableWindow') ?? [])
+          listener({ data: frame.data } as never)
+      },
+    })
     const connection = {
       on(event: string, listener: (payload: never) => void) {
         const group = listeners.get(event) ?? new Set()
@@ -306,10 +290,7 @@ describe('daemon environment viewports', () => {
         unregistered.push(tableKey)
       },
       tableWindowDescriptors: () => ({}),
-      sendTableViewport(page: string) {
-        sent.push(page)
-        return true
-      },
+      sendTableViewport: windows.connection.sendTableViewport,
       sendTableRendered(page: string) {
         rendered.push(page)
         return true
@@ -321,10 +302,9 @@ describe('daemon environment viewports', () => {
     )
     orphans.start()
     expect(registered).toEqual(['hilosDaemonEnvOrphans'])
-    const frame = {
-      data: {
-        page: '',
-        tableKey: 'hilosDaemonEnvOrphans',
+    const emit = (page: string) => {
+      windows.tables.hilosDaemonEnvOrphans = {
+        page,
         rows: [
           {
             rowKey: 'RAW',
@@ -337,41 +317,35 @@ describe('daemon environment viewports', () => {
             },
           },
         ],
-        totalCount: 1,
-        totalExact: true,
         limit: 25,
-        hasRowsBefore: false,
-        hasRowsAfter: false,
-        sort: [],
-        firstAnchor: null,
-        lastAnchor: null,
         rowsBefore: 0,
-      },
-    }
-    const emit = (page: string) => {
-      frame.data.page = page
+      }
       for (const listener of listeners.get('projectSignal') ?? []) {
         listener({
           type: 'page_response',
           data: {
             page,
             payload: {
-              windows: { hilosDaemonEnvOrphans: frame.data },
+              windows: {
+                hilosDaemonEnvOrphans: windows.subscriptionWindow(
+                  'hilosDaemonEnvOrphans',
+                ),
+              },
             },
           },
         } as never)
       }
-      for (const listener of listeners.get('tableWindow') ?? []) {
-        listener(frame as never)
-      }
+      windows.snapshot('hilosDaemonEnvOrphans')
     }
     emit(HilosPages.DAEMON_ENV)
     expect(orphans.controller.rows.get()).toEqual([])
     emit(HilosPages.DAEMON_ENV_ORPHANS)
     expect(orphans.controller.rows.get()[0]?.rowKey).toBe('RAW')
-    expect(sent.every((page) => page === HilosPages.DAEMON_ENV_ORPHANS)).toBe(
-      true,
-    )
+    expect(
+      windows.requests.every(
+        ({ page }) => page === HilosPages.DAEMON_ENV_ORPHANS,
+      ),
+    ).toBe(true)
     expect(
       rendered.every((page) => page === HilosPages.DAEMON_ENV_ORPHANS),
     ).toBe(true)

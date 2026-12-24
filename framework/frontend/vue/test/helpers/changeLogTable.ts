@@ -18,6 +18,10 @@ import {
   CHANGE_LOG_TABLE_SECTION,
   type HilosChangeLogReceiptContext,
 } from '@hilos/core/admin/change-log'
+import {
+  createTableWindowServer,
+  type TableWindowState,
+} from '@hilos/core/testing'
 
 import { hilosRouterKey } from '../../src/hilosRouterKey.js'
 import HilosChangeLogTablePage from '../../src/admin/changeLog/HilosChangeLogTablePage.vue'
@@ -248,13 +252,21 @@ function harness(section: unknown = BOT) {
   const scope = scopes.openPage(HilosPages.CHANGE_LOG_TABLE_HISTORY)
   scope.data.set(CHANGE_LOG_TABLE_SECTION, section)
   const listeners = new Map<string, Set<Listener>>()
+  // The tests hand every window out themselves: a request waits for its answer.
+  const windows = createTableWindowServer({
+    page: HilosPages.CHANGE_LOG_TABLE_HISTORY,
+    deliver: (frame) =>
+      emit(
+        frame.type === 'table_window' ? 'tableWindow' : 'tableWindowRefused',
+        { data: frame.data },
+      ),
+  })
+  windows.hold()
   const connection = {
     registerTableWindow: vi.fn(),
     unregisterTableWindow: vi.fn(),
     tableWindowDescriptors: () => ({}),
-    sendTableViewport: vi.fn<
-      HilosChangeLogReceiptContext['connection']['sendTableViewport']
-    >(() => true),
+    sendTableViewport: vi.fn(windows.connection.sendTableViewport),
     sendTableRendered: vi.fn(() => true),
     on(event: string, listener: Listener): () => void {
       const set = listeners.get(event) ?? new Set<Listener>()
@@ -275,82 +287,67 @@ function harness(section: unknown = BOT) {
   function emit(event: string, signal: Parameters<Listener>[0]) {
     for (const listener of listeners.get(event) ?? []) listener(signal)
   }
+  /** Send the declared rows: to the request still waiting, or unasked. */
+  function send(page: string, tableKey: string) {
+    const asked = windows.lastRequest(tableKey)
+    if (asked?.answered === false && asked.page === page) windows.answer(asked)
+    else windows.snapshot(tableKey)
+  }
   function pushWindow(rows = ROWS) {
-    emit('tableWindow', {
-      data: {
-        page: HilosPages.CHANGE_LOG_TABLE_HISTORY,
-        tableKey: HISTORY,
-        rows,
-        totalCount: rows.length,
-        totalExact: true,
-        firstAnchor: null,
-        lastAnchor: null,
-        offset: 0,
-        limit: 25,
-        hasRowsBefore: false,
-        hasRowsAfter: false,
-        sort: [],
-      },
-    })
+    windows.tables[HISTORY] = { rows, limit: 25 }
+    send(HilosPages.CHANGE_LOG_TABLE_HISTORY, HISTORY)
   }
   function pushPageWindow() {
+    windows.tables[HISTORY] = {
+      rows: [],
+      limit: 25,
+      sort: [{ field: 'createdAt', direction: 'desc' }],
+    }
     emit('projectSignal', {
       type: 'page_response',
       data: {
         page: HilosPages.CHANGE_LOG_TABLE_HISTORY,
         payload: {
-          windows: {
-            [HISTORY]: {
-              filter: {},
-              rows: [],
-              totalCount: 0,
-              totalExact: true,
-              hasRowsBefore: false,
-              hasRowsAfter: false,
-              firstAnchor: null,
-              lastAnchor: null,
-              offset: 0,
-              limit: 25,
-              sort: [{ field: 'createdAt', direction: 'desc' }],
-            },
-          },
+          windows: { [HISTORY]: windows.subscriptionWindow(HISTORY) },
         },
       },
     })
   }
-  /** Deliver a metadata window through the same binder as a real page reply. */
+  /**
+   * Deliver a page's first window, the answer to the request still waiting, or,
+   * with nothing asked of that page and table, a window nobody asked for.
+   */
   function pushMetadataWindow(
     page: string,
     tableKey: string,
     rows: readonly { rowKey: string; slots: Record<string, unknown> }[],
     subscription = false,
-    extra: Record<string, unknown> = {},
+    extra: Partial<TableWindowState> = {},
   ) {
-    const section = {
-      filter: { table: BOT.name },
+    const { rowsBefore = 0, totalCount = rows.length } = extra
+    windows.tables[tableKey] = {
+      page,
       rows,
-      totalCount: rows.length,
-      totalExact: true,
-      firstAnchor: null,
-      lastAnchor: null,
-      rowsBefore: 0,
       limit: 25,
-      sort: [],
-      ...extra,
-    }
-    const rowsBefore = Number(section.rowsBefore)
-    const window = {
+      filter: { table: BOT.name },
       hasRowsBefore: rowsBefore > 0,
-      hasRowsAfter: rowsBefore + rows.length < Number(section.totalCount),
-      ...section,
+      hasRowsAfter: rowsBefore + rows.length < totalCount,
+      ...extra,
+      rowsBefore,
+      totalCount,
     }
     if (subscription) {
       emit('projectSignal', {
         type: 'page_response',
-        data: { page, payload: { windows: { [tableKey]: window } } },
+        data: {
+          page,
+          payload: {
+            windows: { [tableKey]: windows.subscriptionWindow(tableKey) },
+          },
+        },
       })
     } else {
-      emit('tableWindow', { data: { page, tableKey, ...window } })
+      send(page, tableKey)
     }
   }
   return {

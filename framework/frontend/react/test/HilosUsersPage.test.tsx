@@ -5,7 +5,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { act, cleanup, fireEvent, render } from '@testing-library/react'
 import {
-  type TableViewportController,
   ActionLifecycle,
   formatMoment,
   HIDDEN_VALUE,
@@ -22,14 +21,15 @@ import type {
   ActionLifecycleSource,
   Hideable,
   HilosRouter,
+  HilosTableProgressFrame,
   PageRouteMatch,
-  TableViewportDescriptor,
 } from '@hilos/core/base'
 import {
   HILOS_USERS_MERGE_PROGRESS_KEY,
   HILOS_USERS_ERASURE_PROGRESS_KEY,
   type HilosUsersContext,
 } from '@hilos/core/admin/users'
+import { createTableWindowServer } from '@hilos/core/testing'
 
 import { HilosUsersPage } from '../src/admin/users/HilosUsersPage.js'
 import { HilosRouterContext } from '../src/hilosRouterContext.js'
@@ -79,7 +79,7 @@ interface UserSeed {
  *
  * @param user The seeded person.
  */
-function wireRow(user: UserSeed): Record<string, unknown> {
+function wireRow(user: UserSeed) {
   return {
     rowKey: user.id,
     slots: {
@@ -124,7 +124,7 @@ interface LiveUsers {
    *
    * @param bar The bar's body, without the table's address.
    */
-  progress(bar: Record<string, unknown>): void
+  progress(bar: HilosTableProgressFrame): void
 }
 
 // A users context whose connection answers each viewport request with a window
@@ -144,15 +144,13 @@ function seededContext(users: UserSeed[]): HilosUsersContext {
  */
 function liveUsers(
   users: UserSeed[],
-  initialProgress: readonly Record<string, unknown>[] = [],
+  initialProgress: readonly HilosTableProgressFrame[] = [],
 ): LiveUsers {
   const scopes = new ScopeManager()
   scopes.openPage('hilos_users')
-  const windowListeners = new Set<(signal: { data: unknown }) => void>()
   const deltaListeners = new Set<(signal: { data: unknown }) => void>()
   const progressListeners = new Set<(signal: { data: unknown }) => void>()
-  let viewportRequestCount = 0
-  const progress = (data: Record<string, unknown>): void => {
+  const progress = (data: HilosTableProgressFrame): void => {
     for (const listener of progressListeners) {
       listener({
         data: { page: 'hilos_users', tableKey: 'hilosUsers', ...data },
@@ -166,89 +164,43 @@ function liveUsers(
       })
     }
   }
-  // The window this table would be served, by whichever road it arrives on: the page's
-  // own answer at bind time, or a reply to a window the reader changed.
-  const serveWindow = (
-    page = 'hilos_users',
-    tableKey = 'hilosUsers',
-    requestId?: string,
-  ): void => {
-    const data = {
-      page,
-      tableKey,
-      ...(requestId === undefined ? {} : { requestId }),
-      rows: users.map(wireRow),
-      totalCount: users.length,
-      offset: 0,
-      limit: 10,
-      hasRowsBefore: false,
-      hasRowsAfter: false,
-      sort: [],
-    }
-    for (const listener of windowListeners) {
-      listener({ data })
-    }
-    if (initialProgress.length > 0) {
-      queueMicrotask(() => {
-        for (const bar of initialProgress) progress(bar)
-      })
-    }
-  }
+  // The first window arrives with the page's own answer (HIL-642), and every window
+  // the reader changes is answered with the same people.
+  const windows = createTableWindowServer({
+    page: HilosPages.USERS,
+    tables: {
+      hilosUsers: {
+        rows: users.map(wireRow),
+        limit: 10,
+        sort: [{ field: 'id', direction: 'asc' }],
+        progress: initialProgress,
+      },
+    },
+  })
 
   const connection = {
+    ...windows.connection,
     // The lifecycle the context carries sends over it; this fake only has to accept it.
     sendAction(): boolean {
       return true
     },
-    // The first window arrives with the page's own answer now (HIL-642), and binding is
-    // when that answer would have landed — so this double serves it there rather than in
-    // reply to a request the table no longer makes on mount.
-    registerTableWindow(
-      _key: string,
-      controller: TableViewportController<unknown>,
-    ): void {
-      controller.ingestSubscriptionWindow(
-        [],
-        0,
-        true,
-        null,
-        null,
-        10,
-        [{ field: 'id', direction: 'asc' }],
-        {},
-        [],
-      )
-      serveWindow()
-    },
     sendTableRendered: () => true,
-    unregisterTableWindow(): void {},
-    tableWindowDescriptors: () => ({}),
-    sendTableViewport(
-      page: string,
-      tableKey: string,
-      descriptor: TableViewportDescriptor,
-    ): boolean {
-      viewportRequestCount++
-      // A reply completes this request; the unsolicited first window has no id.
-      serveWindow(page, tableKey, descriptor.requestId)
-
-      return true
-    },
     on(
       event: string,
       listener: (signal: { data: unknown }) => void,
     ): () => void {
-      const listeners =
-        event === 'tableWindow'
-          ? windowListeners
-          : event === 'tableViewportDelta'
-            ? deltaListeners
-            : event === 'tableProgress'
-              ? progressListeners
-              : null
-      listeners?.add(listener)
+      if (event === 'tableViewportDelta') {
+        deltaListeners.add(listener)
 
-      return () => listeners?.delete(listener)
+        return () => deltaListeners.delete(listener)
+      }
+      if (event === 'tableProgress') {
+        progressListeners.add(listener)
+
+        return () => progressListeners.delete(listener)
+      }
+
+      return windows.connection.on(event, listener)
     },
   }
   const collection = entityCollection(scopes, USER_ENTITY_TYPE, userFromFields)
@@ -260,7 +212,7 @@ function liveUsers(
       actions: new ActionLifecycle(connection as ActionLifecycleSource),
       users: collection,
     },
-    viewportRequests: () => viewportRequestCount,
+    viewportRequests: () => windows.requests.length,
     update(user: UserSeed): void {
       delta({ kind: 'row_updated', rowKey: user.id, row: wireRow(user) })
     },
@@ -846,8 +798,8 @@ describe('HilosUsersPage erasure (HIL-1961)', () => {
    */
   function erasureBar(
     rowKey: string,
-    fields: Record<string, unknown> = {},
-  ): Record<string, unknown> {
+    fields: Partial<HilosTableProgressFrame> = {},
+  ): HilosTableProgressFrame {
     return {
       scope: 'row',
       progressKey: 'hilos-account-erasure',
@@ -1056,7 +1008,10 @@ describe('HilosUsersPage merge (HIL-2010)', () => {
    * @param rowKey The account the row shows.
    * @param fields Fields that differ from a preparing merge.
    */
-  function mergeBar(rowKey: string, fields: Record<string, unknown> = {}) {
+  function mergeBar(
+    rowKey: string,
+    fields: Partial<HilosTableProgressFrame> = {},
+  ): HilosTableProgressFrame {
     return {
       scope: 'row',
       progressKey: HILOS_USERS_MERGE_PROGRESS_KEY,
@@ -1075,7 +1030,7 @@ describe('HilosUsersPage merge (HIL-2010)', () => {
    * @param seeds The people shown in the window.
    */
   async function mountMerge(
-    initialProgress: Record<string, unknown>[] = [],
+    initialProgress: HilosTableProgressFrame[] = [],
     seeds: UserSeed[] = [alice, bob],
   ) {
     const live = liveUsers(seeds, initialProgress)

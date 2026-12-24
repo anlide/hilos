@@ -28,6 +28,7 @@ import {
   type HilosPageIdentity,
   type HilosRouter,
   type PageRouteMatch,
+  type TableViewportController,
   type ProjectSignal,
 } from '@hilos/core/base'
 import {
@@ -37,6 +38,7 @@ import {
   type HilosChangeLogOverview,
   type HilosChangeLogReceiptContext,
 } from '@hilos/core/admin/change-log'
+import { createTableWindowServer } from '@hilos/core/testing'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import { HilosChangeLogPage } from '../src/admin/changeLog/HilosChangeLogPage.js'
@@ -263,24 +265,33 @@ function harness(
   if (overview !== null) answer(overview)
   const listeners = new Set<WindowListener>()
   const registered = new Set<string>()
+  // The overview holds no table, and the cases prove it takes no window.
+  const windows = createTableWindowServer({ page: HilosPages.CHANGE_LOG })
   const connection = {
-    registerTableWindow: vi.fn((key: string): void => {
-      registered.add(key)
-    }),
-    unregisterTableWindow: vi.fn((key: string): void => {
-      registered.delete(key)
-    }),
-    tableWindowDescriptors: () => ({}),
-    sendTableViewport: vi.fn(() => true),
+    registerTableWindow: vi.fn(
+      (key: string, controller: TableViewportController<unknown>): void => {
+        registered.add(key)
+        windows.connection.registerTableWindow(key, controller)
+      },
+    ),
+    unregisterTableWindow: vi.fn(
+      (key: string, controller?: TableViewportController<unknown>): void => {
+        registered.delete(key)
+        windows.connection.unregisterTableWindow(key, controller)
+      },
+    ),
+    tableWindowDescriptors: windows.connection.tableWindowDescriptors,
+    sendTableViewport: vi.fn(windows.connection.sendTableViewport),
     sendTableRendered(): boolean {
       return true
     },
     on(event: string, listener: WindowListener): () => void {
-      if (event === 'tableWindow') {
-        listeners.add(listener)
-        return () => listeners.delete(listener)
+      const stopWindows = windows.connection.on(event, listener)
+      if (event === 'tableWindow') listeners.add(listener)
+      return () => {
+        stopWindows()
+        listeners.delete(listener)
       }
-      return () => {}
     },
   }
   const source = new Source()
@@ -292,21 +303,8 @@ function harness(
     actions,
   }
   function pushWindow(nextRows = rows) {
-    const data = {
-      page: HilosPages.CHANGE_LOG,
-      tableKey: TABLE,
-      rows: nextRows,
-      totalCount: nextRows.length,
-      totalExact: true,
-      firstAnchor: null,
-      lastAnchor: null,
-      offset: 0,
-      limit: 25,
-      hasRowsBefore: false,
-      hasRowsAfter: false,
-      sort: [],
-    }
-    for (const listener of listeners) listener({ data })
+    windows.tables[TABLE] = { rows: nextRows, limit: 25 }
+    windows.snapshot(TABLE)
   }
   return {
     context,

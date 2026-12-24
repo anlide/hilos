@@ -12,8 +12,12 @@ import {
   type TableRow,
   type TableViewportController,
 } from '@hilos/core/base'
+import { createTableWindowServer } from '@hilos/core/testing'
 import HilosLegalDocumentsPage from './HilosLegalDocumentsPage.vue'
 import { hilosRouterKey } from '../../hilosRouterKey.js'
+
+const DOCUMENTS = 'hilosLegalDocuments'
+const SETTINGS = 'hilosLegalSettings'
 
 const revision = {
   revisionId: 'current',
@@ -66,48 +70,50 @@ function harness(
   const listeners = new Map<string, Set<(frame: never) => void>>()
   const registered = new Set<string>()
   const controllers = new Map<string, TableViewportController<unknown>>()
-  const sendViewport = vi.fn()
+  // The window server answers every window request with the rows standing then.
+  const windows = createTableWindowServer({
+    page: HilosPages.LEGAL_DOCUMENTS,
+    tables: {
+      [DOCUMENTS]: {
+        rows: documents,
+        limit: 25,
+        sort: [{ field: 'publishedOn', direction: 'desc' }],
+      },
+    },
+    deliver: (frame) => {
+      const event =
+        frame.type === 'table_window' ? 'tableWindow' : 'tableWindowRefused'
+      for (const listener of listeners.get(event) ?? [])
+        listener(frame as never)
+    },
+  })
+  const sendViewport = vi.fn(windows.connection.sendTableViewport)
   const sendRendered = vi.fn()
   const dispatch = vi.fn()
-  const answer = (value: unknown, documentRows = documents) => ({
-    type: 'page_response',
-    data: {
-      page: 'hilos_legal_documents',
-      payload: {
-        windows: {
-          hilosLegalDocuments: {
-            filter: {},
-            rows: documentRows,
-            totalCount: documentRows.length,
-            totalExact: true,
-            hasRowsBefore: false,
-            hasRowsAfter: false,
-            firstAnchor: null,
-            lastAnchor: null,
-            limit: 25,
-            sort: [{ field: 'publishedOn', direction: 'desc' }],
-          },
-          hilosLegalSettings: {
-            filter: {},
-            rows: [
-              {
-                rowKey: 'legal.refusal_after_deadline',
-                slots: { setting: { value, defaultValue: value } },
-              },
-            ],
-            totalCount: 1,
-            totalExact: true,
-            hasRowsBefore: false,
-            hasRowsAfter: false,
-            firstAnchor: null,
-            lastAnchor: null,
-            limit: 25,
-            sort: null,
+  const answer = (value: unknown) => {
+    windows.tables[SETTINGS] = {
+      rows: [
+        {
+          rowKey: 'legal.refusal_after_deadline',
+          slots: { setting: { value, defaultValue: value } },
+        },
+      ],
+      limit: 25,
+    }
+
+    return {
+      type: 'page_response',
+      data: {
+        page: HilosPages.LEGAL_DOCUMENTS,
+        payload: {
+          windows: {
+            [DOCUMENTS]: windows.subscriptionWindow(DOCUMENTS),
+            [SETTINGS]: windows.subscriptionWindow(SETTINGS),
           },
         },
       },
-    },
-  })
+    }
+  }
   const context = {
     scopes,
     connection: {

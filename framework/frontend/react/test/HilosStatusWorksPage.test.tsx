@@ -195,6 +195,8 @@ describe('HilosStatusWorksPage with real normalized rows and viewport', () => {
     fireEvent.click(
       get('hilos-dropdown-toggle', get('hilos-table-filter-componentKey')),
     )
+    // This window waits: the rows on screen are the ones the table keeps.
+    const answerAgain = h.windows.hold()
     fireEvent.click(get('hilos-dropdown-option-1'))
     expect(h.viewports.at(-1)).toEqual([
       'hilos_status_works',
@@ -209,6 +211,8 @@ describe('HilosStatusWorksPage with real normalized rows and viewport', () => {
       { componentKey: ['service', 'queue', 'database'] },
     ])
     expect(table().textContent).toContain('Database upgrade')
+    act(() => h.windows.answer())
+    answerAgain()
     for (const field of ['startsAt', 'endsAt', 'title']) {
       for (const direction of field === 'startsAt'
         ? ['desc', 'asc']

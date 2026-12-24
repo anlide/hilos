@@ -6,9 +6,12 @@ import {
   type TableRow,
   type TableViewportDelta,
 } from '@hilos/core/base'
-import type { expect, it } from 'vitest'
+import type * as Vitest from 'vitest'
 
 import { turnThePage } from './pageTurnFixtures.js'
+
+/** How long the table keeps its rows while a window request stays unanswered. */
+const LOADING_DELAY_MS = 400
 
 interface BackupDeleteView {
   readonly dispatched: readonly {
@@ -24,14 +27,15 @@ interface BackupDeleteView {
  *
  * @param runner The instance of Vitest that owns the component test.
  * @param row The archive row initially carried by the mounted table.
- * @param mount Mount the page with an administrator and that archive.
+ * @param mount Mount the page with an administrator and that archive, on the clock
+ *   standing at the call: a case that controls time takes it over first.
  */
 export function registerBackupDeleteCases(
-  runner: { it: typeof it; expect: typeof expect },
+  runner: Pick<typeof Vitest, 'it' | 'expect' | 'vi'>,
   row: TableRow,
   mount: () => Promise<BackupDeleteView>,
 ): void {
-  const { it, expect } = runner
+  const { it, expect, vi } = runner
   const rowKey = row.rowKey
   const action = 'backup_delete'
   const refusal = 'The backup could not be deleted.'
@@ -52,6 +56,25 @@ export function registerBackupDeleteCases(
     document.querySelector('[data-id="hilos-backup-delete-notice"]')
   const error = () =>
     document.querySelector('[data-id="hilos-action-error"]')?.textContent ?? ''
+
+  it('keeps the archive row and its Delete past the loading delay after opening', async () => {
+    vi.useFakeTimers()
+    try {
+      const view = await mount()
+      const archive = () =>
+        document.querySelector(`table [data-id="hilos-table-row-${rowKey}"]`)
+      expect(archive()).not.toBeNull()
+      expect(opener()?.disabled).toBe(false)
+
+      // Whatever the page asked for as it opened has been answered: an open request
+      // would replace the rows with loading right here.
+      await view.change(() => vi.advanceTimersByTime(LOADING_DELAY_MS))
+      expect(archive()).not.toBeNull()
+      expect(opener()?.disabled).toBe(false)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
 
   it('keeps the original id and disables Delete when the backup disappears', async () => {
     const view = await mount()

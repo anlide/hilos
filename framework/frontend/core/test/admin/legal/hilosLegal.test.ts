@@ -51,6 +51,7 @@ import {
   bindPageScope,
   PAGE_SIGNAL_SCHEMAS,
 } from '../../../src/subscription/bindPageScope.js'
+import { createTableWindowServer } from '../../../src/testing/tableWindowServer.js'
 import { Socket } from '../../status/fixtures.js'
 import { readWireContract } from '../../wireContract/wireContract.js'
 import { withLegalPageAnswer } from './legalPageWire.js'
@@ -239,7 +240,9 @@ function connectedHarness() {
   const frames: Array<Record<string, unknown>> = []
   const socket: WebSocketLike = {
     send(data) {
-      frames.push(JSON.parse(String(data)) as Record<string, unknown>)
+      const frame = JSON.parse(String(data)) as Record<string, unknown>
+      frames.push(frame)
+      windowServer.receive(frame)
     },
     close() {},
     addEventListener(type, listener) {
@@ -249,6 +252,14 @@ function connectedHarness() {
   const emit = (type: string, event: { data?: unknown } = {}) => {
     for (const listener of listeners.get(type) ?? []) listener(event)
   }
+  const project = (frame: unknown) =>
+    emit('message', { data: JSON.stringify(frame) })
+  // A window request waits until a case declares the table and answers it.
+  const windowServer = createTableWindowServer({
+    page: HilosPages.LEGAL,
+    deliver: project,
+  })
+  windowServer.hold()
   const connection = new HilosConnection({
     url: 'ws://test/ws',
     webSocketFactory: () => socket,
@@ -277,15 +288,14 @@ function connectedHarness() {
     context,
     pages,
     frames,
+    windowServer,
     emit,
     navigate(page: string, params: Record<string, string>) {
       const href = routes.path(page, params)
       if (href === undefined) throw new Error('Test route is missing')
       navigator.navigate(href)
     },
-    project(frame: unknown) {
-      emit('message', { data: JSON.stringify(frame) })
-    },
+    project,
     dispose() {
       pages.unsubscribe()
       connection.close()
@@ -1013,20 +1023,12 @@ describe('document tab table lifecycle', () => {
       departing.start()
       try {
         departing.controller.setSearch('no matching clause or revision')
-        h.project({
-          type: 'table_window',
-          data: {
-            ...opening.data.payload.windows[test.table],
-            page: test.page,
-            tableKey: test.table,
-            rows: [],
-            totalCount: 0,
-            rowsBefore: 0,
-            hasRowsBefore: false,
-            hasRowsAfter: false,
-            requestId: h.frames.at(-1)?.requestId,
-          },
-        })
+        h.windowServer.tables[test.table] = {
+          rows: [],
+          limit: 25,
+          rowsBefore: 0,
+        }
+        h.windowServer.answer()
         expect(departing.controller.frame.body.get()).toBe('empty_filtered')
         departing.controller.setSort(test.sortable[0])
         expect(departing.controller.descriptor()?.filter).toEqual({
@@ -1117,17 +1119,15 @@ describe('document tab table lifecycle', () => {
       departing.start()
       try {
         departing.controller.setPage(2)
-        h.project({
-          type: 'table_window',
-          data: {
-            ...opening.data.payload.windows[test.table],
-            page: test.page,
-            tableKey: test.table,
-            rowsBefore: 50,
-            hasRowsBefore: true,
-            requestId: h.frames.at(-1)?.requestId,
-          },
-        })
+        h.windowServer.tables[test.table] = {
+          rows: [test.row],
+          limit: 25,
+          totalCount: 101,
+          rowsBefore: 50,
+          hasRowsBefore: true,
+          hasRowsAfter: true,
+        }
+        h.windowServer.answer()
         expect(departing.controller.descriptor()?.pageIndex).toBe(2)
         expect(departing.controller.frame.footer.get()).toMatchObject({
           totalCount: 101,

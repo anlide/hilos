@@ -17,6 +17,7 @@ import {
   type HilosDaemonOverviewNode,
   type HilosDaemonOverviewData,
 } from '@hilos/core/admin/daemon'
+import { createTableWindowServer } from '@hilos/core/testing'
 import { vi } from 'vitest'
 
 import { HILOS_ROUTER } from '../../src/hilosRouterToken.js'
@@ -95,24 +96,33 @@ export function daemonHarness<T>(
   const emit = (event: string, value: unknown): void => {
     for (const listener of listeners.get(event) ?? []) listener(value as never)
   }
+  // Windows are handed out by window(): a request waits until a test calls it.
+  const windows = createTableWindowServer({ page })
+  windows.hold()
   const register = vi.fn()
+  register.mockImplementation(windows.connection.registerTableWindow)
   const unregister = vi.fn()
+  unregister.mockImplementation(windows.connection.unregisterTableWindow)
   const sendViewport = vi.fn()
+  sendViewport.mockImplementation(windows.connection.sendTableViewport)
   const connection = {
     get projectTimeZone() {
       return currentProjectTimeZone
     },
     on(event: string, listener: (value: never) => void) {
+      // The window server sends windows, refusals and a table's first window.
+      const stopWindows = windows.connection.on(event, listener)
       const group = listeners.get(event) ?? new Set()
       listeners.set(event, group)
       group.add(listener)
       return () => {
+        stopWindows()
         group.delete(listener)
       }
     },
     registerTableWindow: register,
     unregisterTableWindow: unregister,
-    tableWindowDescriptors: () => ({}),
+    tableWindowDescriptors: windows.connection.tableWindowDescriptors,
     sendTableViewport: sendViewport,
     sendTableRendered: vi.fn(),
     sendTableRowFocus: vi.fn(),
@@ -200,50 +210,18 @@ export function daemonHarness<T>(
       const sink = [...register.mock.calls]
         .reverse()
         .find(([key]) => key === tableKey)?.[1]
-      if (sink?.descriptor() === null) {
-        // First deliver the subscription metadata, then answer any legacy preset ask.
-        emit('projectSignal', {
-          type: 'page_response',
-          data: {
-            page,
-            payload: {
-              windows: {
-                [tableKey]: {
-                  filter: {},
-                  rows,
-                  totalCount: rows.length,
-                  totalExact: true,
-                  hasRowsBefore: false,
-                  hasRowsAfter: false,
-                  firstAnchor: null,
-                  lastAnchor: null,
-                  limit: 25,
-                  sort: [],
-                },
-              },
-            },
-          },
-        })
+      windows.tables[tableKey] = { rows, limit: 25 }
+      // A table holding no window yet takes this one as its first, on the page answer.
+      const first = sink?.descriptor() === null
+      if (first) windows.snapshot(tableKey)
+      // The request the table still waits on gets its answer; with none open the
+      // rows arrive as a snapshot.
+      const request = windows.lastRequest(tableKey)
+      if (request && sink?.acceptsWindowResponse?.(request.requestId)) {
+        windows.answer(request)
+      } else if (!first) {
+        windows.snapshot(tableKey)
       }
-      const requestId = sendViewport.mock.calls.at(-1)?.[2].requestId
-      emit('tableWindow', {
-        data: {
-          page,
-          tableKey,
-          requestId: sink?.acceptsWindowResponse?.(requestId)
-            ? requestId
-            : undefined,
-          rows,
-          totalCount: rows.length,
-          totalExact: true,
-          firstAnchor: null,
-          lastAnchor: null,
-          limit: 25,
-          hasRowsBefore: false,
-          hasRowsAfter: false,
-          sort: sendViewport.mock.calls.at(-1)?.[2].sort ?? [],
-        },
-      })
       fixture.detectChanges()
     },
   }

@@ -22,6 +22,7 @@ import {
   type HilosDaemonOverviewNode,
   type HilosDaemonDatabaseData,
 } from '@hilos/core/admin/daemon'
+import { createTableWindowServer } from '@hilos/core/testing'
 import {
   act,
   cleanup,
@@ -435,6 +436,13 @@ function livePicture(
   }
 }
 
+const TABLE = 'hilosDaemonPlacement'
+
+/** What the server holds for the matrix: the whole set in one window. */
+function placementWindow(rows: readonly TableRow[]) {
+  return { rows, limit: 25, rowsBefore: 0 }
+}
+
 function liveHarness(
   envBuilt = true,
   initial?: HilosDaemonOverviewData,
@@ -448,17 +456,25 @@ function liveHarness(
   const emit = (event: string, signal: unknown) => {
     for (const listener of listeners.get(event) ?? []) listener(signal as never)
   }
-  const register = vi.fn<HilosConnection['registerTableWindow']>()
-  const unregister = vi.fn()
-  const sendViewport = vi.fn<HilosConnection['sendTableViewport']>(() => true)
+  // The window server answers every window request with the rows standing then.
+  const windows = createTableWindowServer({
+    page: HilosPages.DAEMON_PLACEMENT,
+    tables: initialRows ? { [TABLE]: placementWindow(initialRows) } : {},
+  })
+  const register = vi.fn(windows.connection.registerTableWindow)
+  const unregister = vi.fn(windows.connection.unregisterTableWindow)
+  const sendViewport = vi.fn(windows.connection.sendTableViewport)
   const sendRendered = vi.fn(() => true)
   const on = vi.fn((event: string, listener: (payload: never) => void) => {
     const group = listeners.get(event) ?? new Set()
     group.add(listener)
     listeners.set(event, group)
+    // The table's first window arrives on its own page-answer subscription.
+    const stopWindows = windows.connection.on(event, listener)
     if (event === 'projectSignal' && lastResponse)
       listener(lastResponse as never)
     return () => {
+      stopWindows()
       group.delete(listener)
     }
   })
@@ -472,7 +488,7 @@ function liveHarness(
     sendTableViewport: sendViewport,
     sendTableRendered: sendRendered,
     forgetPageFrames: () => {},
-    tableWindowDescriptors: () => ({}),
+    tableWindowDescriptors: windows.connection.tableWindowDescriptors,
   } as unknown as HilosConnection
   const pages = bindPageScope(connection, scopes)
   const matcher = createAppPageRouter({})
@@ -512,32 +528,12 @@ function liveHarness(
   const update = (
     value: HilosDaemonOverviewData | null,
     database: HilosDaemonDatabaseData | null = null,
-    rows?: readonly TableRow[],
   ) => {
     const signal = {
       type: 'page_response',
       data: {
         page: HilosPages.DAEMON_PLACEMENT,
         payload: {
-          ...(rows === undefined
-            ? {}
-            : {
-                windows: {
-                  hilosDaemonPlacement: {
-                    filter: {},
-                    rows,
-                    totalCount: rows.length,
-                    totalExact: true,
-                    hasRowsBefore: false,
-                    hasRowsAfter: false,
-                    firstAnchor: null,
-                    lastAnchor: null,
-                    limit: 25,
-                    sort: [],
-                    rowsBefore: 0,
-                  },
-                },
-              }),
           data: {
             daemon: value,
             database,
@@ -573,7 +569,7 @@ function liveHarness(
     lastResponse = signal
     emit('projectSignal', signal)
   }
-  if (initial) update(initial, null, initialRows)
+  if (initial) update(initial)
   const initialListenerCount = [...listeners.values()].reduce(
     (n, group) => n + group.size,
     0,
@@ -612,24 +608,13 @@ function liveHarness(
     listeners,
     initialListenerCount,
     controller: () => register.mock.calls[0]![1],
-    window: (rows: readonly TableRow[], requestId?: string) =>
-      emit('tableWindow', {
-        data: {
-          ...(requestId === undefined ? {} : { requestId }),
-          page: HilosPages.DAEMON_PLACEMENT,
-          tableKey: 'hilosDaemonPlacement',
-          rows,
-          totalCount: rows.length,
-          totalExact: true,
-          firstAnchor: null,
-          lastAnchor: null,
-          limit: 25,
-          hasRowsBefore: false,
-          hasRowsAfter: false,
-          sort: [],
-          rowsBefore: 0,
-        },
-      }),
+    windows,
+    /** Change the rows and send them: to the request still waiting, or unasked. */
+    window: (rows: readonly TableRow[]) => {
+      windows.tables[TABLE] = placementWindow(rows)
+      if (windows.lastRequest(TABLE)?.answered === false) windows.answer()
+      else windows.snapshot(TABLE)
+    },
   }
 }
 
@@ -796,15 +781,12 @@ describe('HilosDaemonPlacementPage live windows', () => {
 
     const table = h.view.container.querySelector('table')!
     h.click(CELL, table)
+    // The search stays unanswered past the loading delay.
+    h.windows.hold()
     fireEvent.change(h.find('hilos-table-search')!, { target: { value: '99' } })
     act(() => vi.advanceTimersByTime(1000))
     expect(h.find(PANEL)).toBeNull()
-    act(() =>
-      h.window(
-        placementRows(['chat_room:99']),
-        h.sendViewport.mock.calls.at(-1)?.[2].requestId,
-      ),
-    )
+    act(() => h.window(placementRows(['chat_room:99'])))
     expect(h.find(PANEL)).toBeNull()
     expect(h.find(CELL, table)?.getAttribute('aria-expanded')).toBe('false')
     expect(h.find('hilos-daemon-placement-instances')?.textContent).toBe('27')

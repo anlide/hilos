@@ -16,6 +16,7 @@ import { HilosPages } from '../../../src/routing/hilosPages.js'
 import { ScopeManager } from '../../../src/state/ScopeManager.js'
 import { type TableRow } from '../../../src/state/TableRowsStore.js'
 import { hilosTableRowMessageCells } from '../../../src/table/tableRowMessage.js'
+import { createTableWindowServer } from '../../../src/testing/index.js'
 
 function node(overrides: Partial<HilosLogNodeRow> = {}): HilosLogNodeRow {
   return {
@@ -57,7 +58,19 @@ function windowData(rows: TableRow[], totalCount = rows.length) {
 function setup() {
   const emitter = new Emitter<HilosConnectionEventMap>()
   const registered = new Map<string, TableWindowDescriptorSource>()
-  const sendTableViewport = vi.fn(() => true)
+  // The window server answers every window request with the rows standing then.
+  const windows = createTableWindowServer({
+    page: HilosPages.LOGS,
+    deliver: (frame) => {
+      if (frame.type === 'table_window')
+        emitter.emit('tableWindow', {
+          kind: 'tableWindow',
+          data: frame.data,
+          envelope: { ...frame },
+        })
+    },
+  })
+  const sendTableViewport = vi.fn(windows.connection.sendTableViewport)
   const sendTableRendered = vi.fn(() => true)
   const sendTableFacets = vi.fn(() => true)
   let listenerCount = 0
@@ -102,9 +115,14 @@ function setup() {
     sendTableFacets,
     listenerCount: () => listenerCount,
     pageWindow(rows: TableRow[], totalCount = rows.length) {
+      windows.tables.hilosLogNodes = windowData(rows, totalCount)
       const data: PageResponseWire = {
         page: HilosPages.LOGS,
-        payload: { windows: { hilosLogNodes: windowData(rows, totalCount) } },
+        payload: {
+          windows: {
+            hilosLogNodes: { ...windows.subscriptionWindow('hilosLogNodes') },
+          },
+        },
       }
       emitter.emit('projectSignal', {
         kind: 'project',
@@ -114,16 +132,8 @@ function setup() {
       })
     },
     updateWindow(rows: TableRow[]) {
-      const data = {
-        page: HilosPages.LOGS,
-        tableKey: 'hilosLogNodes',
-        ...windowData(rows),
-      }
-      emitter.emit('tableWindow', {
-        kind: 'tableWindow',
-        data,
-        envelope: { type: 'table_window', data },
-      })
+      windows.tables.hilosLogNodes = windowData(rows)
+      windows.snapshot('hilosLogNodes')
     },
   }
 }

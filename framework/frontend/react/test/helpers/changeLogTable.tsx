@@ -16,6 +16,10 @@ import {
   type HilosChangeLogFieldChange,
   type HilosChangeLogReceiptContext,
 } from '@hilos/core/admin/change-log'
+import {
+  createTableWindowServer,
+  type TableWindowState,
+} from '@hilos/core/testing'
 
 import { HilosChangeLogTablePage } from '../../src/admin/changeLog/HilosChangeLogTablePage.js'
 import { HilosChangeLogTableShell } from '../../src/admin/changeLog/HilosChangeLogTableShell.js'
@@ -190,13 +194,21 @@ export function tableHarness(
     data: Record<string, unknown>
   }) => void
   const listeners = new Map<string, Set<Listener>>()
+  // The tests hand every window out themselves: a request waits for its answer.
+  const windows = createTableWindowServer({
+    page,
+    deliver: (frame) =>
+      emit(
+        frame.type === 'table_window' ? 'tableWindow' : 'tableWindowRefused',
+        { data: frame.data },
+      ),
+  })
+  windows.hold()
   const connection = {
     registerTableWindow: vi.fn(),
     unregisterTableWindow: vi.fn(),
     tableWindowDescriptors: () => ({}),
-    sendTableViewport: vi.fn<
-      HilosChangeLogReceiptContext['connection']['sendTableViewport']
-    >(() => true),
+    sendTableViewport: vi.fn(windows.connection.sendTableViewport),
     sendTableRendered: vi.fn(() => true),
     on: vi.fn((event: string, listener: Listener) => {
       const set = listeners.get(event) ?? new Set<Listener>()
@@ -219,39 +231,44 @@ export function tableHarness(
   function emit(event: string, signal: Parameters<Listener>[0]) {
     for (const listener of listeners.get(event) ?? []) listener(signal)
   }
-  /** Deliver a page's first window or a later correlated window reply. */
+  /**
+   * Deliver a page's first window, the answer to the request still waiting, or,
+   * with nothing asked of that page and table, a window nobody asked for.
+   */
   function pushMetadataWindow(
-    page: string,
+    target: string,
     tableKey: string,
     rows: readonly { rowKey: string; slots: Record<string, unknown> }[],
     subscription = false,
-    extra: Record<string, unknown> = {},
+    extra: Partial<TableWindowState> = {},
   ) {
-    const section = {
-      filter: { table: BOT.name },
+    const { rowsBefore = 0, totalCount = rows.length } = extra
+    windows.tables[tableKey] = {
+      page: target,
       rows,
-      totalCount: rows.length,
-      totalExact: true,
-      firstAnchor: null,
-      lastAnchor: null,
-      rowsBefore: 0,
       limit: 25,
-      sort: [],
-      ...extra,
-    }
-    const rowsBefore = Number(section.rowsBefore)
-    const window = {
+      filter: { table: BOT.name },
       hasRowsBefore: rowsBefore > 0,
-      hasRowsAfter: rowsBefore + rows.length < Number(section.totalCount),
-      ...section,
+      hasRowsAfter: rowsBefore + rows.length < totalCount,
+      ...extra,
+      rowsBefore,
+      totalCount,
     }
+    const asked = target === page ? windows.lastRequest(tableKey) : undefined
     if (subscription) {
       emit('projectSignal', {
         type: 'page_response',
-        data: { page, payload: { windows: { [tableKey]: window } } },
+        data: {
+          page: target,
+          payload: {
+            windows: { [tableKey]: windows.subscriptionWindow(tableKey) },
+          },
+        },
       })
+    } else if (asked?.answered === false) {
+      windows.answer(asked)
     } else {
-      emit('tableWindow', { data: { page, tableKey, ...window } })
+      windows.snapshot(tableKey)
     }
   }
   return {

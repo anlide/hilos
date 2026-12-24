@@ -242,28 +242,6 @@ describe('HilosModerationKindRulesPage', () => {
     fireEvent.change(h.view.getByRole('searchbox', { name: 'Search rules…' }), {
       target: { value: 'no match' },
     })
-    const request = h.sent
-      .filter((frame) => frame.type === 'table_viewport')
-      .at(-1)!
-    deliver(() =>
-      h.receive(
-        'table_window',
-        {
-          page: PAGE,
-          tableKey: RULES,
-          rows: [],
-          sort: [{ field: 'id', direction: 'asc' }],
-          limit: 25,
-          totalCount: 0,
-          totalExact: true,
-          hasRowsBefore: false,
-          hasRowsAfter: false,
-          firstAnchor: null,
-          lastAnchor: null,
-        },
-        { requestId: request.requestId },
-      ),
-    )
     expect(h.view.getAllByText('Nothing found').length).toBeGreaterThan(0)
     expect(h.view.queryByText('No rules of your own yet')).toBeNull()
     expect(el('hilos-moderation-rules-built-in')).not.toBeNull()

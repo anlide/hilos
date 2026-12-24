@@ -12,10 +12,13 @@ import {
   type HilosRouter,
   type PageRouteMatch,
 } from '@hilos/core/base'
+import { createTableWindowServer } from '@hilos/core/testing'
 import { HilosDaemonEnvOrphansPage } from '../src/admin/daemon/HilosDaemonEnvOrphansPage.js'
 import { HilosRouterContext } from '../src/hilosRouterContext.js'
 
 afterEach(cleanup)
+
+const TABLE = 'hilosDaemonEnvOrphans'
 
 function harness() {
   const scopes = new ScopeManager()
@@ -38,6 +41,19 @@ function harness() {
   } as unknown as HilosRouter
   const listeners = new Map<string, Set<(payload: never) => void>>()
   const lifecycle: string[] = []
+  function emit(event: string, value: unknown) {
+    for (const callback of listeners.get(event) ?? []) callback(value as never)
+  }
+  // The window server answers every window request with the rows standing then.
+  const windows = createTableWindowServer({
+    page: HilosPages.DAEMON_ENV_ORPHANS,
+    tables: { [TABLE]: { rows: [], limit: 25 } },
+    deliver: (frame) =>
+      emit(
+        frame.type === 'table_window' ? 'tableWindow' : 'tableWindowRefused',
+        { data: frame.data },
+      ),
+  })
   const connection = {
     on(event: string, callback: (payload: never) => void) {
       const group = listeners.get(event) ?? new Set()
@@ -54,7 +70,7 @@ function harness() {
       lifecycle.push(`unregister:${tableKey}`)
     },
     tableWindowDescriptors: () => ({}),
-    sendTableViewport: vi.fn(),
+    sendTableViewport: windows.connection.sendTableViewport,
     sendTableRendered: vi.fn(),
   } as unknown as HilosConnection
   const view = render(
@@ -62,10 +78,6 @@ function harness() {
       <HilosDaemonEnvOrphansPage context={{ connection, scopes }} />
     </HilosRouterContext.Provider>,
   )
-  function emit(value: unknown) {
-    for (const callback of listeners.get('projectSignal') ?? [])
-      callback(value as never)
-  }
   return {
     view,
     lifecycle,
@@ -85,40 +97,24 @@ function harness() {
           },
         }
         ingest(scopes.page()!, { data })
-        const opened = {
+        windows.tables[TABLE] = {
           rows: rows.map((row) => ({
             rowKey: String(row.key),
             slots: { orphan: row },
           })),
-          totalCount: rows.length,
-          totalExact: true,
-          hasRowsBefore: false,
-          hasRowsAfter: false,
           limit: 25,
-          sort: [],
-          firstAnchor: null,
-          lastAnchor: null,
           rowsBefore: 0,
         }
-        emit({
+        emit('projectSignal', {
           type: 'page_response',
           data: {
             page: HilosPages.DAEMON_ENV_ORPHANS,
             payload: {
               data,
-              windows: { hilosDaemonEnvOrphans: opened },
+              windows: { [TABLE]: windows.subscriptionWindow(TABLE) },
             },
           },
         })
-        for (const callback of listeners.get('tableWindow') ?? []) {
-          callback({
-            data: {
-              page: HilosPages.DAEMON_ENV_ORPHANS,
-              tableKey: 'hilosDaemonEnvOrphans',
-              ...opened,
-            },
-          } as never)
-        }
       })
     },
     selectNode(nodeId: string) {

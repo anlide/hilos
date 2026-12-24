@@ -26,6 +26,7 @@ import type {
   ProjectSignal,
 } from '@hilos/core/base'
 import type { HilosSecurityOauthContext } from '@hilos/core/admin/security'
+import { createTableWindowServer } from '@hilos/core/testing'
 
 import { HilosSecurityOauthPage } from '../src/admin/security/HilosSecurityOauthPage.js'
 import { HilosRouterContext } from '../src/hilosRouterContext.js'
@@ -102,13 +103,12 @@ function seededContext(
   const focus: string[] = []
   const scopes = new ScopeManager()
   scopes.openPage(HilosPages.SECURITY_OAUTH)
-  const windowListeners = new Set<(signal: { data: unknown }) => void>()
   const deltaListeners = new Set<(signal: { data: unknown }) => void>()
-  const serveWindow = (tableKey: string): void => {
-    if (tableKey === PROVIDERS_TABLE) {
-      const data = {
-        page: HilosPages.SECURITY_OAUTH,
-        tableKey,
+  // The window server answers every window request with the rows standing then.
+  const windows = createTableWindowServer({
+    page: HilosPages.SECURITY_OAUTH,
+    tables: {
+      [PROVIDERS_TABLE]: {
         rows: [
           { providerKey: 'oauth:github', label: 'GitHub' },
           { providerKey: 'oauth:google', label: 'Google' },
@@ -126,44 +126,17 @@ function seededContext(
             },
           },
         })),
-        totalCount: 2,
-        totalExact: true,
-        firstAnchor: null,
-        lastAnchor: null,
-        offset: 0,
         limit: 10,
-        hasRowsBefore: false,
-        hasRowsAfter: false,
-        sort: [],
-      }
-      for (const listener of windowListeners) {
-        listener({ data })
-      }
-
-      return
-    }
-    const served = tableKey === REDIRECT_TABLE ? rows : []
-    const data = {
-      page: HilosPages.SECURITY_OAUTH,
-      tableKey,
-      rows: served.map((redirect) => ({
-        rowKey: ROW_KEY,
-        slots: { redirect },
-      })),
-      totalCount: served.length,
-      totalExact: true,
-      firstAnchor: null,
-      lastAnchor: null,
-      offset: 0,
-      limit: 10,
-      hasRowsBefore: false,
-      hasRowsAfter: false,
-      sort: [],
-    }
-    for (const listener of windowListeners) {
-      listener({ data })
-    }
-  }
+      },
+      [REDIRECT_TABLE]: () => ({
+        rows: rows.map((redirect) => ({
+          rowKey: ROW_KEY,
+          slots: { redirect },
+        })),
+        limit: 10,
+      }),
+    },
+  })
   const pushDelta = (data: Record<string, unknown>): void => {
     for (const listener of deltaListeners) {
       listener({
@@ -177,16 +150,7 @@ function seededContext(
   }
 
   const connection = {
-    registerTableWindow(tableKey: string): void {
-      serveWindow(tableKey)
-    },
-    unregisterTableWindow(): void {},
-    tableWindowDescriptors: () => ({}),
-    sendTableViewport(_page: string, tableKey: string): boolean {
-      serveWindow(tableKey)
-
-      return true
-    },
+    ...windows.connection,
     sendTableRendered(): boolean {
       return true
     },
@@ -203,18 +167,13 @@ function seededContext(
       event: string,
       listener: (signal: { data: unknown }) => void,
     ): () => void {
-      if (event === 'tableWindow') {
-        windowListeners.add(listener)
-
-        return () => windowListeners.delete(listener)
-      }
       if (event === 'tableViewportDelta') {
         deltaListeners.add(listener)
 
         return () => deltaListeners.delete(listener)
       }
 
-      return () => {}
+      return windows.connection.on(event, listener)
     },
   }
   const sent: Array<{

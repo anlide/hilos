@@ -15,6 +15,10 @@ import {
   type TableViewportController,
 } from '@hilos/core/base'
 import type { HilosLegalAdminRevision } from '@hilos/core/admin/legal'
+import {
+  createTableWindowServer,
+  type TableWindowState,
+} from '@hilos/core/testing'
 import { vi } from 'vitest'
 import { HILOS_ROUTER } from '../../src/hilosRouterToken.js'
 
@@ -132,7 +136,6 @@ export function legalRevisionBench(
   const listeners = new Map<string, Set<Listener>>()
   const registered = new Map<string, TableViewportController<unknown>>()
   const controllers: TableViewportController<unknown>[] = []
-  const sendTableViewport = vi.fn(() => true)
   const dispatch = vi.fn()
   const tableKey = 'hilosLegalRevisions'
   const pageData = (revision: unknown) => ({
@@ -157,18 +160,27 @@ export function legalRevisionBench(
     legalCatalogRefusal: null,
     legalRevision: revision,
   })
-  const windowOf = (rows: TableRow[]) => ({
+  const windowOf = (rows: TableRow[]): TableWindowState => ({
     filter: { document: details.document, revision: details.revisionId },
     rows,
-    totalCount: rows.length,
-    totalExact: true,
-    hasRowsBefore: false,
-    hasRowsAfter: false,
-    firstAnchor: null,
-    lastAnchor: null,
     limit: 25,
     sort: [{ field: 'publishedOn', direction: 'desc' }],
   })
+  const emit = (event: string, frame: { type?: string; data: unknown }) => {
+    for (const listener of listeners.get(event) ?? []) listener(frame)
+  }
+  // The window server answers every window request with the rows standing then;
+  // the page answer takes the table's first window from there too.
+  const windows = createTableWindowServer({
+    page,
+    tables: { [tableKey]: windowOf(acceptanceRows(8)) },
+    deliver: (frame) =>
+      emit(
+        frame.type === 'table_window' ? 'tableWindow' : 'tableWindowRefused',
+        frame,
+      ),
+  })
+  const sendTableViewport = vi.fn(windows.connection.sendTableViewport)
   const writePageData = (revision: unknown) => {
     for (const [key, value] of Object.entries(pageData(revision)))
       scopes.page()!.data.set(key, value)
@@ -181,7 +193,7 @@ export function legalRevisionBench(
         data: pageData(details),
         windows:
           page === HilosPages.LEGAL_REVISION && options.window !== false
-            ? { [tableKey]: windowOf(acceptanceRows(8)) }
+            ? { [tableKey]: windows.subscriptionWindow(tableKey) }
             : {},
       },
     },
@@ -245,9 +257,6 @@ export function legalRevisionBench(
     start() {},
     stop() {},
   }
-  const emit = (event: string, frame: { type?: string; data: unknown }) => {
-    for (const listener of listeners.get(event) ?? []) listener(frame)
-  }
   return {
     context,
     scopes,
@@ -263,21 +272,31 @@ export function legalRevisionBench(
       writePageData(revision)
     },
     subscriptionWindow(rows: TableRow[]) {
+      windows.tables[tableKey] = windowOf(rows)
       emit('projectSignal', {
         type: 'page_response',
-        data: { page, payload: { windows: { [tableKey]: windowOf(rows) } } },
+        data: {
+          page,
+          payload: {
+            windows: { [tableKey]: windows.subscriptionWindow(tableKey) },
+          },
+        },
       })
     },
     window(rows: TableRow[]) {
-      emit('tableWindow', {
-        type: 'table_window',
-        data: { page, tableKey, ...windowOf(rows) },
-      })
+      windows.tables[tableKey] = windowOf(rows)
+      windows.snapshot(tableKey)
     },
+    /** A page answer that refuses the table's window: nobody asked for one. */
     refuse() {
-      emit('tableWindowRefused', {
-        type: 'table_window_refused',
-        data: { page, tableKey, errorCode: 'internal_error' },
+      emit('projectSignal', {
+        type: 'page_response',
+        data: {
+          page,
+          payload: {
+            refusedWindows: { [tableKey]: { errorCode: 'internal_error' } },
+          },
+        },
       })
     },
     listenerCount: () =>

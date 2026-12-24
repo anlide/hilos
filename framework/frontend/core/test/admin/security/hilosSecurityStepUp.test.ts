@@ -8,6 +8,9 @@ import {
 import { HIDDEN_VALUE } from '../../../src/state/hiddenValue.js'
 import { type ActionLifecycle } from '../../../src/connection/actionLifecycle.js'
 import { type HilosTwoFactorContext } from '../../../src/admin/security/hilosSecurityTwoFactor.js'
+import { HilosPages } from '../../../src/routing/hilosPages.js'
+import { ScopeManager } from '../../../src/state/ScopeManager.js'
+import { createTableWindowServer } from '../../../src/testing/index.js'
 
 describe('createHilosSecurityStepUpTable', () => {
   it('leaves the table untitled: the page heading names it', () => {
@@ -20,34 +23,30 @@ describe('createHilosSecurityStepUpTable', () => {
   })
 
   it('opens its window on the step-up operations page', () => {
-    const sent: Array<{ page: string; table: string }> = []
+    const windows = createTableWindowServer({
+      page: HilosPages.SECURITY_STEP_UP,
+      tables: { hilosSecurityStepUp: { rows: [], limit: 25 } },
+    })
+    const scopes = new ScopeManager()
+    scopes.openPage(HilosPages.SECURITY_STEP_UP)
     const context = {
       connection: {
+        ...windows.connection,
         sendTableRendered: () => true,
-        sendTableViewport: (page: string, table: string) => {
-          sent.push({ page, table })
-        },
       },
+      scopes,
     } as unknown as HilosTwoFactorContext
 
-    const { controller } = createHilosSecurityStepUpTable(context)
-    controller.ingestSubscriptionWindow(
-      [],
-      0,
-      true,
-      null,
-      null,
-      25,
-      undefined,
-      {},
-      [],
-    )
-    controller.refresh()
+    const table = createHilosSecurityStepUpTable(context)
+    table.start()
+    table.controller.refresh()
 
-    expect(sent[0]).toStrictEqual({
-      page: 'hilos_security_step_up',
-      table: 'hilosSecurityStepUp',
-    })
+    expect(
+      windows.requests.map(({ page, tableKey }) => ({ page, tableKey })),
+    ).toStrictEqual([
+      { page: 'hilos_security_step_up', tableKey: 'hilosSecurityStepUp' },
+    ])
+    table.dispose()
   })
 })
 

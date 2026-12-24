@@ -12,6 +12,10 @@ import {
   type HilosStatusIncident,
   type HilosStatusOverviewData,
 } from '../../../src/admin/status/index.js'
+import {
+  createTableWindowServer,
+  type TableWindowState,
+} from '../../../src/testing/index.js'
 import { openWireSocket } from '../../wireContract/wireSocket.js'
 
 export function openStatusWireSocket() {
@@ -68,6 +72,23 @@ export function harness(page: string = HilosPages.STATUS) {
   const registered = new Map<string, unknown>()
   const focuses: unknown[] = []
   const facets: unknown[] = []
+  const emit = (event: string, value: unknown): void => {
+    // A page answer names what its tables hold from now on: the window server
+    // answers later requests with those rows.
+    const answered = value as {
+      data?: { payload?: { windows?: Record<string, TableWindowState> } }
+    } | null
+    Object.assign(windows.tables, answered?.data?.payload?.windows)
+    for (const listener of [...(listeners.get(event) ?? [])]) listener(value)
+  }
+  const windows = createTableWindowServer({
+    page,
+    deliver: (frame) =>
+      emit(
+        frame.type === 'table_window' ? 'tableWindow' : 'tableWindowRefused',
+        { data: frame.data },
+      ),
+  })
   let connectionState: ConnectionState = 'connected'
   let protectedMode = PROTECTED_MODE_INACTIVE
   const connection = {
@@ -89,9 +110,11 @@ export function harness(page: string = HilosPages.STATUS) {
       sent.push({ action, data, requestId })
       return true
     },
-    sendTableViewport(...args: unknown[]) {
+    sendTableViewport(
+      ...args: Parameters<HilosConnection['sendTableViewport']>
+    ) {
       viewports.push(args)
-      return true
+      return windows.connection.sendTableViewport(...args)
     },
     sendTableRendered(...args: unknown[]) {
       rendered.push(args)
@@ -129,15 +152,14 @@ export function harness(page: string = HilosPages.STATUS) {
     scopes,
     listeners,
     sent,
+    windows,
     viewports,
     rendered,
     registered,
     focuses,
     facets,
     releaseAccess,
-    emit(event: string, value: unknown) {
-      for (const listener of [...(listeners.get(event) ?? [])]) listener(value)
-    },
+    emit,
     connect(state: ConnectionState) {
       connectionState = state
       for (const listener of [...(listeners.get('state') ?? [])])

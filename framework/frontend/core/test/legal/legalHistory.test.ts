@@ -26,6 +26,7 @@ import {
   bindPageScope,
   PAGE_SIGNAL_SCHEMAS,
 } from '../../src/subscription/bindPageScope.js'
+import { createTableWindowServer } from '../../src/testing/index.js'
 import {
   clause,
   current,
@@ -109,6 +110,12 @@ function world(
     },
   } as unknown as ActionLifecycle
   const sockets: HistorySocket[] = []
+  // The window server reads the socket: it answers every window request with the
+  // rows the last page answer declared.
+  const windows = createTableWindowServer({
+    page,
+    deliver: (frame) => sockets.at(-1)!.message(frame.type, frame.data),
+  })
   const connection = new HilosConnection({
     url: 'ws://test/ws',
     random: () => 0,
@@ -119,6 +126,11 @@ function world(
     webSocketFactory: () => {
       const socket = new HistorySocket()
       sockets.push(socket)
+      const send = socket.send.bind(socket)
+      socket.send = (text) => {
+        send(text)
+        windows.receive(JSON.parse(String(text)))
+      }
       return socket
     },
   })
@@ -152,6 +164,21 @@ function world(
   ): void => {
     const rowsBefore = pageIndex * 25
     const totalCount = published ? 40 : 0
+    windows.tables[tableKey] = {
+      rows: published
+        ? rows.map((revision) => ({
+            rowKey: revision.revisionId,
+            slots: { revision: { rowKey: revision.revisionId, ...revision } },
+          }))
+        : [],
+      totalCount,
+      hasRowsBefore: rowsBefore > 0,
+      hasRowsAfter: rowsBefore + rows.length < totalCount,
+      firstAnchor: published ? { rowKey: rows[0]!.revisionId } : null,
+      lastAnchor: published ? { rowKey: rows.at(-1)!.revisionId } : null,
+      limit: 25,
+      rowsBefore,
+    }
     target.message('page_response', {
       page: onPage,
       payload: {
@@ -160,26 +187,7 @@ function world(
           ...(mine === null ? {} : { legalAgreements: { documents: [mine] } }),
         },
         windows: {
-          [tableKey]: {
-            filter: {},
-            rows: published
-              ? rows.map((revision) => ({
-                  rowKey: revision.revisionId,
-                  slots: {
-                    revision: { rowKey: revision.revisionId, ...revision },
-                  },
-                }))
-              : [],
-            totalCount,
-            totalExact: true,
-            hasRowsBefore: rowsBefore > 0,
-            hasRowsAfter: rowsBefore + rows.length < totalCount,
-            firstAnchor: published ? { rowKey: rows[0]!.revisionId } : null,
-            lastAnchor: published ? { rowKey: rows.at(-1)!.revisionId } : null,
-            limit: 25,
-            sort: [],
-            rowsBefore,
-          },
+          [tableKey]: windows.subscriptionWindow(tableKey),
         },
       },
     })

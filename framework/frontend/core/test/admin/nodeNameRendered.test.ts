@@ -20,6 +20,7 @@ import { HilosPages } from '../../src/routing/hilosPages.js'
 import { ScopeManager } from '../../src/state/ScopeManager.js'
 import { createSignal } from '../../src/state/signal.js'
 import { PAGE_SIGNAL_SCHEMAS } from '../../src/subscription/bindPageScope.js'
+import { createTableWindowServer } from '../../src/testing/tableWindowServer.js'
 
 /** Only the socket is a double; parsing, binding and table updates are real. */
 class Socket implements WebSocketLike {
@@ -29,8 +30,12 @@ class Socket implements WebSocketLike {
     Array<(event: { data?: unknown }) => void>
   >()
 
+  /** @param take Reads each frame the connection sends, as the server would. */
+  constructor(private readonly take: (frame: unknown) => void) {}
+
   send(data: string | ArrayBuffer | Blob): void {
     this.sent.push(String(data))
+    this.take(JSON.parse(String(data)))
   }
 
   close(): void {}
@@ -180,7 +185,11 @@ describe('rendered node names', () => {
   it.each(cases)(
     '$tableKey declares the $column label and receives a name change in place',
     (test) => {
-      const socket = new Socket()
+      const windows = createTableWindowServer({
+        page: test.page,
+        deliver: (frame) => socket.message(frame.type, frame.data),
+      })
+      const socket = new Socket((frame) => windows.receive(frame))
       const connection = new HilosConnection({
         url: 'ws://test/ws',
         projectSchemas: PAGE_SIGNAL_SCHEMAS,
@@ -203,8 +212,9 @@ describe('rendered node names', () => {
         const secondKey = test.rowKey
           .replace('node-1', 'node-2')
           .replace('backup-1', 'backup-2')
-        const window = {
-          filter: {},
+        // Backup opens with the reader-zone preset and requests that window; the
+        // server answers it with the same rows.
+        windows.tables[test.tableKey] = {
           rows: [
             row,
             {
@@ -218,10 +228,6 @@ describe('rendered node names', () => {
               },
             },
           ],
-          totalCount: 2,
-          totalExact: true,
-          hasRowsBefore: false,
-          hasRowsAfter: false,
           limit: 25,
           rowsBefore: 0,
           sort: [{ field: test.sort, direction: 'desc' }],
@@ -234,21 +240,12 @@ describe('rendered node names', () => {
         }
         socket.message('page_response', {
           page: test.page,
-          payload: { windows: { [test.tableKey]: window } },
+          payload: {
+            windows: {
+              [test.tableKey]: windows.subscriptionWindow(test.tableKey),
+            },
+          },
         })
-        if (test.tableKey === 'hilosBackups') {
-          // Backup opens with the reader-zone preset and requests that window.
-          const request = socket.sent
-            .map((text) => JSON.parse(text))
-            .filter((frame) => frame.type === 'table_viewport')
-            .at(-1)
-          socket.message('table_window', {
-            page: test.page,
-            tableKey: test.tableKey,
-            ...window,
-            requestId: request.requestId,
-          })
-        }
         const controller = table.controller
         expect(
           controller.frame.columns

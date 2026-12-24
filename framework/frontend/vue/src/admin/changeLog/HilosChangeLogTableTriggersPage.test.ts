@@ -230,28 +230,22 @@ describe('HilosChangeLogTableTriggersPage', () => {
     ).toBe(false)
     const descriptor = h.connection.sendTableViewport.mock.calls[0]![2]
     expect(descriptor.requestId).toEqual(expect.any(String))
-    h.pushMetadataWindow(
-      PAGE,
-      TABLE,
-      [
-        {
-          rowKey: 'envelope',
-          slots: {
-            trigger: {
-              name: 'server_trigger',
-              owner: 'service',
-              timing: 'AFTER',
-              event: 'DELETE',
-              table: 'server_table',
-              writesTo: [],
-              validFromMigration: 109,
-            },
+    h.pushMetadataWindow(PAGE, TABLE, [
+      {
+        rowKey: 'envelope',
+        slots: {
+          trigger: {
+            name: 'server_trigger',
+            owner: 'service',
+            timing: 'AFTER',
+            event: 'DELETE',
+            table: 'server_table',
+            writesTo: [],
+            validFromMigration: 109,
           },
         },
-      ],
-      false,
-      { requestId: descriptor.requestId },
-    )
+      },
+    ])
     await settle()
     expect(
       wrapper

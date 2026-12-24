@@ -35,6 +35,7 @@ import {
   type HilosRouter,
   type PageRouteMatch,
 } from '@hilos/core/base'
+import { createTableWindowServer } from '@hilos/core/testing'
 
 import { HilosChangeLogArchivePage } from '../src/admin/changeLog/HilosChangeLogArchivePage.js'
 import { HilosRouterContext } from '../src/hilosRouterContext.js'
@@ -148,10 +149,20 @@ function mountPage({
   const scopes = new ScopeManager()
   scopes.openPage(PAGE)
   const listeners = new Map<string, Set<Listener>>()
+  // The window server answers every window request with the rows the last page
+  // answer declared.
+  const windows = createTableWindowServer({
+    page: PAGE,
+    deliver: (frame) =>
+      emit(
+        frame.type === 'table_window' ? 'tableWindow' : 'tableWindowRefused',
+        { data: frame.data },
+      ),
+  })
   const connection = {
     registerTableWindow: vi.fn(),
     unregisterTableWindow: vi.fn(),
-    sendTableViewport: vi.fn(() => true),
+    sendTableViewport: vi.fn(windows.connection.sendTableViewport),
     sendTableRendered: vi.fn(() => true),
     sendTableRowFocus: vi.fn(() => true),
     sendAction: vi.fn<HilosConnection['sendAction']>().mockReturnValue(true),
@@ -190,29 +201,19 @@ function mountPage({
   )
   releases.push(releaseAdminAccess)
   function pushWindow(windowRows: (typeof ROW)[], filter = {}) {
+    windows.tables[TABLE] = {
+      rows: windowRows,
+      limit: 25,
+      sort: [{ field: CHANGE_LOG_BATCH_MONTH_FIELD, direction: 'desc' }],
+      filter,
+    }
     act(() =>
       emit('projectSignal', {
         type: SIGNAL_TYPE_PAGE_RESPONSE,
         data: {
           page: PAGE,
           payload: {
-            windows: {
-              [TABLE]: {
-                filter,
-                rows: windowRows,
-                totalCount: windowRows.length,
-                totalExact: true,
-                hasRowsBefore: false,
-                hasRowsAfter: false,
-                firstAnchor: null,
-                lastAnchor: null,
-                offset: 0,
-                limit: 25,
-                sort: [
-                  { field: CHANGE_LOG_BATCH_MONTH_FIELD, direction: 'desc' },
-                ],
-              },
-            },
+            windows: { [TABLE]: windows.subscriptionWindow(TABLE) },
           },
         },
       }),

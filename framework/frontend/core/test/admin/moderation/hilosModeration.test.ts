@@ -20,6 +20,7 @@ import {
   bindPageScope,
   PAGE_SIGNAL_SCHEMAS,
 } from '../../../src/subscription/bindPageScope.js'
+import { createTableWindowServer } from '../../../src/testing/index.js'
 import { Socket } from '../../status/fixtures.js'
 import { readWireContract } from '../../wireContract/wireContract.js'
 
@@ -328,22 +329,16 @@ describe('createHilosModerationKindsTable', () => {
   })
 
   it('opens its window on the moderation page with exact table and page keys', () => {
-    const sent: Array<{
-      page: string
-      table: string
-      descriptor?: unknown
-    }> = []
+    const windows = createTableWindowServer({
+      page: HilosPages.MODERATION,
+      tables: { [HILOS_MODERATION_KINDS_TABLE]: { rows: [], limit: 25 } },
+    })
+    const sent = windows.requests
+    const scopes = new ScopeManager()
+    scopes.openPage(HilosPages.MODERATION)
     const context = {
-      connection: {
-        sendTableViewport: (
-          page: string,
-          table: string,
-          descriptor?: unknown,
-        ) => {
-          sent.push({ page, table, descriptor })
-        },
-        sendTableRendered: () => {},
-      },
+      connection: { ...windows.connection, sendTableRendered: () => {} },
+      scopes,
     } as unknown as HilosModerationContext
 
     const table = createHilosModerationKindsTable(context)
@@ -351,23 +346,14 @@ describe('createHilosModerationKindsTable', () => {
     // Cold window: no sendTableViewport on creation before refresh or start
     expect(sent).toHaveLength(0)
 
-    table.controller.ingestSubscriptionWindow(
-      [],
-      0,
-      true,
-      null,
-      null,
-      25,
-      undefined,
-      {},
-      [],
-    )
+    table.start()
     table.controller.refresh()
 
     expect(sent[0].page).toBe(HilosPages.MODERATION)
     expect(sent[0].page).toBe('hilos_moderation')
-    expect(sent[0].table).toBe(HILOS_MODERATION_KINDS_TABLE)
-    expect(sent[0].table).toBe('hilosModerationKinds')
+    expect(sent[0].tableKey).toBe(HILOS_MODERATION_KINDS_TABLE)
+    expect(sent[0].tableKey).toBe('hilosModerationKinds')
+    table.dispose()
   })
 
   it('binds viewport on start and unbinds on dispose', () => {

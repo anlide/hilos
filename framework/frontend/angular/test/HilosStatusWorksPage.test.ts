@@ -67,6 +67,8 @@ describe('HilosStatusWorksPage over the real viewport', () => {
         .querySelector<HTMLButtonElement>('[data-id="hilos-dropdown-toggle"]')!
         .click(),
     )
+    // This window waits: the rows on screen are the ones the table keeps.
+    const answerAgain = h.windows.hold()
     h.act(() => el('hilos-dropdown-option-1').click())
     expect(h.viewports.at(-1)).toEqual([
       HilosPages.STATUS_WORKS,
@@ -81,6 +83,8 @@ describe('HilosStatusWorksPage over the real viewport', () => {
       { componentKey: ['service', 'queue', 'database'] },
     ])
     expect(table().textContent).toContain('Database upgrade')
+    h.act(() => h.windows.answer())
+    answerAgain()
     for (const field of ['startsAt', 'endsAt', 'title']) {
       for (const direction of field === 'startsAt'
         ? ['desc', 'asc']

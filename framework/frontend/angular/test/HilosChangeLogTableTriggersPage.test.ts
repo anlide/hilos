@@ -21,6 +21,7 @@ import {
   type HilosChangeLogReceiptContext,
   type HilosChangeLogTableDetail,
 } from '@hilos/core/admin/change-log'
+import { createTableWindowServer } from '@hilos/core/testing'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import { HilosChangeLogTableTriggersPage } from '../src/admin/changeLog/HilosChangeLogTableTriggersPage.js'
@@ -123,13 +124,21 @@ function harness(section: unknown = BOT, page: string = PAGE) {
   const scope = scopes.openPage(page)
   const listeners = new Map<string, Set<Listener>>()
   let heldAnswer: Parameters<Listener>[0] | undefined
+  // The cases hand every window out themselves: a request waits for its answer.
+  const windows = createTableWindowServer({
+    page: PAGE,
+    deliver: (frame) =>
+      emit(
+        frame.type === 'table_window' ? 'tableWindow' : 'tableWindowRefused',
+        { data: { ...frame.data } },
+      ),
+  })
+  windows.hold()
   const connection = {
     registerTableWindow: vi.fn(),
     unregisterTableWindow: vi.fn(),
     tableWindowDescriptors: () => ({}),
-    sendTableViewport: vi.fn<
-      HilosChangeLogReceiptContext['connection']['sendTableViewport']
-    >(() => true),
+    sendTableViewport: vi.fn(windows.connection.sendTableViewport),
     sendTableRendered: vi.fn(() => true),
     on(event: string, listener: Listener): () => void {
       const set = listeners.get(event) ?? new Set<Listener>()
@@ -162,49 +171,20 @@ function harness(section: unknown = BOT, page: string = PAGE) {
     target.data.set('pageTabs', TABS)
   }
   answer(section)
-  function pushWindow(
-    rows: TableRowFragment[] = ROWS,
-    requestId?: string,
-  ): void {
-    emit('tableWindow', {
-      data: {
-        page: PAGE,
-        tableKey: TABLE,
-        rows,
-        totalCount: rows.length,
-        totalExact: true,
-        firstAnchor: null,
-        lastAnchor: null,
-        offset: 0,
-        limit: 25,
-        hasRowsBefore: false,
-        hasRowsAfter: false,
-        sort: [],
-        requestId,
-      },
-    })
+  /** Send the rows: to the request still waiting, or unasked. */
+  function pushWindow(rows: TableRowFragment[] = ROWS): void {
+    windows.tables[TABLE] = { rows, limit: 25 }
+    if (windows.lastRequest(TABLE)?.answered === false) windows.answer()
+    else windows.snapshot(TABLE)
   }
   function pushPageWindow(): void {
+    windows.tables[TABLE] = { rows: ROWS, limit: 25 }
     heldAnswer = {
       type: 'page_response',
       data: {
         page: PAGE,
         payload: {
-          windows: {
-            [TABLE]: {
-              filter: {},
-              rows: ROWS,
-              totalCount: ROWS.length,
-              totalExact: true,
-              hasRowsBefore: false,
-              hasRowsAfter: false,
-              firstAnchor: null,
-              lastAnchor: null,
-              offset: 0,
-              limit: 25,
-              sort: null,
-            },
-          },
+          windows: { [TABLE]: windows.subscriptionWindow(TABLE) },
         },
       },
     }
@@ -488,7 +468,7 @@ describe('HilosChangeLogTableTriggersPage', () => {
       }),
     ])
     expect(rows()).toEqual([])
-    h.pushWindow(ROWS, request[2].requestId)
+    h.pushWindow()
     await settle()
     expect(rows()).toHaveLength(ROWS.length)
   })

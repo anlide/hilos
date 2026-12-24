@@ -6,23 +6,24 @@ import {
   ScopeManager,
   createSignal,
   KEYS_HEADER_SIGNAL,
-  parseSignalValue,
 } from '@hilos/core/base'
 import type {
   HilosConnection,
   HilosLogKeysHeader,
   HilosRouter,
   PageRouteMatch,
-  ParsedSignal,
-  TableViewportDescriptor,
 } from '@hilos/core/base'
+import {
+  createTableWindowServer,
+  type TableWindowRequest,
+} from '@hilos/core/testing'
 
 import HilosLogsKeysPage from './HilosLogsKeysPage.vue'
 import { hilosRouterKey } from '../../hilosRouterKey.js'
 
 enableAutoUnmount(afterEach)
 
-type TableWindowSignal = Extract<ParsedSignal, { kind: 'tableWindow' }>
+const TABLE = 'hilosLogKeys'
 
 /** A header as the page answers a subscription with it. */
 function header(
@@ -71,122 +72,56 @@ function makeConnection(): {
   pushHeader: (frame: HilosLogKeysHeader) => void
   pushEmptyWindow: () => void
   pushWindow: (rows: Record<string, unknown>[]) => void
-  filters: Record<string, unknown>[]
+  requests: readonly TableWindowRequest[]
 } {
   const projectListeners: ((signal: {
     type: string
     data: unknown
   }) => void)[] = []
-  const windowListeners: ((signal: TableWindowSignal) => void)[] = []
-  const filters: Record<string, unknown>[] = []
-  let requestId: string | undefined
-  let limit = 25
+  // The window server opens the table empty and answers every window request with
+  // the rows standing then.
+  const opened = {
+    limit: 25,
+    sort: [{ field: 'bytes', direction: 'desc' }],
+  } as const
+  const windows = createTableWindowServer({
+    page: HilosPages.LOGS_KEYS,
+    tables: { [TABLE]: { ...opened, rows: [] } },
+  })
   const connection = {
+    ...windows.connection,
     on(event: string, listener: (signal: never) => void): () => void {
+      const stopWindows = windows.connection.on(event, listener)
       if (event === 'projectSignal') {
         const projectListener = listener as unknown as (signal: {
           type: string
           data: unknown
         }) => void
-        projectListener({
-          type: 'page_response',
-          data: {
-            page: HilosPages.LOGS_KEYS,
-            payload: {
-              windows: {
-                hilosLogKeys: {
-                  filter: {},
-                  rows: [],
-                  totalCount: 0,
-                  totalExact: true,
-                  hasRowsBefore: false,
-                  hasRowsAfter: false,
-                  limit: 25,
-                  sort: [{ field: 'bytes', direction: 'desc' }],
-                  firstAnchor: null,
-                  lastAnchor: null,
-                },
-              },
-            },
-          },
-        })
         projectListeners.push(projectListener)
 
         return () => {
+          stopWindows()
           const index = projectListeners.indexOf(projectListener)
           if (index !== -1) {
             projectListeners.splice(index, 1)
           }
         }
       }
-      if (event === 'tableWindow') {
-        const windowListener = listener as unknown as (
-          signal: TableWindowSignal,
-        ) => void
-        windowListeners.push(windowListener)
-
-        return () => {
-          const index = windowListeners.indexOf(windowListener)
-          if (index !== -1) {
-            windowListeners.splice(index, 1)
-          }
-        }
-      }
-
-      return () => {}
+      return stopWindows
     },
     sendTableFacets(): void {},
     sendTableRendered(): void {},
-    registerTableWindow(): void {},
-    unregisterTableWindow(): void {},
-    tableWindowDescriptors: () => ({}),
-    sendTableViewport(
-      page: string,
-      tableKey: string,
-      descriptor: TableViewportDescriptor,
-    ): void {
-      filters.push(descriptor.filter)
-      requestId = descriptor.requestId
-      limit = descriptor.limit
-    },
   } as unknown as HilosConnection
 
   const pushWindow = (rows: Record<string, unknown>[]): void => {
-    const result = parseSignalValue({
-      type: 'table_window',
-      data: {
-        page: HilosPages.LOGS_KEYS,
-        tableKey: 'hilosLogKeys',
-        rows: rows.map((slot) => ({
-          rowKey: String(slot.rowKey),
-          slots: { stream: slot },
-        })),
-        totalCount: rows.length,
-        totalExact: true,
-        limit,
-        hasRowsBefore: false,
-        hasRowsAfter: false,
-        sort: [],
-        firstAnchor: null,
-        lastAnchor: null,
-        ...(requestId === undefined ? {} : { requestId }),
-      },
-    })
-    if (!result.ok) {
-      const message =
-        'message' in result.failure
-          ? result.failure.message
-          : result.failure.kind
-      throw new Error(`table_window frame was not accepted: ${message}`)
+    windows.tables[TABLE] = {
+      ...opened,
+      rows: rows.map((slot) => ({
+        rowKey: String(slot.rowKey),
+        slots: { stream: slot },
+      })),
     }
-    if (result.signal.kind !== 'tableWindow') {
-      throw new Error(
-        `table_window frame was not accepted: ${result.signal.kind}`,
-      )
-    }
-    for (const windowListener of windowListeners) {
-      windowListener(result.signal)
-    }
+    windows.snapshot(TABLE)
   }
 
   return {
@@ -198,7 +133,7 @@ function makeConnection(): {
     },
     pushEmptyWindow: () => pushWindow([]),
     pushWindow,
-    filters,
+    requests: windows.requests,
   }
 }
 
@@ -315,7 +250,7 @@ describe('HilosLogsKeysPage', () => {
   })
 
   it('offers the node column and the node filter once the picture names nodes', async () => {
-    const { connection, pushHeader, pushEmptyWindow, filters } =
+    const { connection, pushHeader, pushEmptyWindow, requests } =
       makeConnection()
     const wrapper = mountPage(connection)
 
@@ -337,14 +272,14 @@ describe('HilosLogsKeysPage', () => {
     await nodeOption.trigger('click')
     pushEmptyWindow()
     await nextTick()
-    expect(filters.at(-1)).toEqual({ node: 'node-2' })
+    expect(requests.at(-1)?.filter).toEqual({ node: 'node-2' })
     expect(wrapper.find('[data-id="hilos-table-sort-node"]').exists()).toBe(
       true,
     )
   })
 
   it('sends the class switch to the server as a filter, never narrowing locally', async () => {
-    const { connection, pushEmptyWindow, filters } = makeConnection()
+    const { connection, pushEmptyWindow, requests } = makeConnection()
     const wrapper = mountPage(connection)
 
     const filter = wrapper.find('[data-id="hilos-table-filter-class"]')
@@ -353,7 +288,7 @@ describe('HilosLogsKeysPage', () => {
     pushEmptyWindow()
     await nextTick()
 
-    expect(filters.at(-1)).toEqual({ class: 'worker' })
+    expect(requests.at(-1)?.filter).toEqual({ class: 'worker' })
   })
 
   /**

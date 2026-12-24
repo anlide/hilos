@@ -9,13 +9,14 @@ import {
   type HilosDaemonHttpRouteRow,
   type HilosDaemonHttpRoutesContext,
 } from '../../../src/admin/daemon/hilosDaemonHttpRoutes.js'
-import {
-  type HilosConnection,
-  type TableViewportDescriptor,
-} from '../../../src/connection/HilosConnection.js'
+import { type HilosConnection } from '../../../src/connection/HilosConnection.js'
 import { HilosPages } from '../../../src/routing/hilosPages.js'
-import { type ScopeManager } from '../../../src/state/ScopeManager.js'
+import { ScopeManager } from '../../../src/state/ScopeManager.js'
 import { type TableRow } from '../../../src/state/TableRowsStore.js'
+import {
+  createTableWindowServer,
+  type TableWindowServer,
+} from '../../../src/testing/index.js'
 
 function row(
   overrides: Partial<HilosDaemonHttpRouteRow> = {},
@@ -38,38 +39,31 @@ function rawRow(rowKey: string, slot: Record<string, unknown>): TableRow {
 
 function stubTable(nodeId = 'n1'): {
   table: ReturnType<typeof createHilosDaemonHttpRoutesTable>
-  sent: Array<{
-    page: string
-    tableKey: string
-    descriptor: TableViewportDescriptor
-  }>
+  sent: TableWindowServer['requests']
 } {
-  const sent: Array<{
-    page: string
-    tableKey: string
-    descriptor: TableViewportDescriptor
-  }> = []
+  // The window server opens the table and answers every window request.
+  const windows = createTableWindowServer({
+    page: HilosPages.DAEMON_HTTP_SERVER,
+    tables: {
+      hilosDaemonHttpRoutes: { rows: [], limit: 25 },
+    },
+  })
+  const scopes = new ScopeManager()
+  scopes.openPage(HilosPages.DAEMON_HTTP_SERVER)
   const context: HilosDaemonHttpRoutesContext = {
     connection: {
-      registerTableWindow(): void {},
-      unregisterTableWindow(): void {},
-      tableWindowDescriptors: () => ({}),
-      sendTableViewport(
-        page: string,
-        tableKey: string,
-        descriptor: TableViewportDescriptor,
-      ): boolean {
-        sent.push({ page, tableKey, descriptor })
-        return true
-      },
+      ...windows.connection,
       sendTableRendered(): boolean {
         return true
       },
     } as unknown as HilosConnection,
-    scopes: {} as ScopeManager,
+    scopes,
   }
 
-  return { table: createHilosDaemonHttpRoutesTable(context, nodeId), sent }
+  return {
+    table: createHilosDaemonHttpRoutesTable(context, nodeId),
+    sent: windows.requests,
+  }
 }
 
 describe('daemon HTTP route row', () => {
@@ -126,22 +120,13 @@ describe('daemon HTTP routes viewport', () => {
     const { table, sent } = stubTable('standalone')
     expect(table.controller.descriptor()).toBeNull()
 
-    table.controller.ingestSubscriptionWindow(
-      [],
-      0,
-      true,
-      null,
-      null,
-      25,
-      undefined,
-      {},
-      [],
-    )
+    table.start()
 
     expect(sent.at(-1)?.page).toBe(HilosPages.DAEMON_HTTP_SERVER)
     expect(sent.at(-1)?.tableKey).toBe('hilosDaemonHttpRoutes')
     expect(sent.at(-1)?.descriptor.filter).toEqual({ node: 'standalone' })
     expect(sent.at(-1)?.descriptor.sort).toBeNull()
+    table.dispose()
   })
 
   it('declares four unsorted columns and no table header or empty state', () => {

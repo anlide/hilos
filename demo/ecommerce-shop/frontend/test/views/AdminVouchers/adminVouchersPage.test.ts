@@ -5,6 +5,10 @@ import {
   pageIdentity,
   type HilosConnection,
 } from '@hilos/core/base'
+import {
+  createTableWindowServer,
+  type TableWindowState,
+} from '@hilos/core/testing'
 
 import { scopes } from '../../../src/bootstrap/session.js'
 import { PAGE_ADMIN_VOUCHERS } from '../../../src/pages/keys.js'
@@ -37,7 +41,7 @@ const wire = vi.hoisted(() => {
       }),
       registerTableWindow: vi.fn(),
       unregisterTableWindow: vi.fn(),
-      sendTableViewport: vi.fn(),
+      sendTableViewport: vi.fn<HilosConnection['sendTableViewport']>(),
       sendTableRendered: vi.fn(),
       sendTableRowFocus: vi.fn(),
       sendTableFacets: vi.fn(),
@@ -54,6 +58,20 @@ vi.mock('../../../src/bootstrap/session.js', async () => {
   const { ScopeManager } = await import('@hilos/core/base')
   return { scopes: new ScopeManager() }
 })
+
+// The window server answers every window request with the vouchers standing then;
+// deliver() writes the page answer that opens the table.
+const windows = createTableWindowServer({
+  page: PAGE_ADMIN_VOUCHERS,
+  deliver: (frame) => {
+    const event =
+      frame.type === 'table_window' ? 'tableWindow' : 'tableWindowRefused'
+    for (const listener of wire.listeners.get(event) ?? []) listener(frame)
+  },
+})
+wire.connection.sendTableViewport.mockImplementation(
+  windows.connection.sendTableViewport,
+)
 
 const mounted: VouchersTable[] = []
 
@@ -75,7 +93,12 @@ function mount(): VouchersTable {
   return table
 }
 
-function deliver(rows: readonly unknown[]): void {
+function deliver(rows: TableWindowState['rows']): void {
+  windows.tables[VOUCHERS_TABLE] = {
+    rows,
+    limit: 25,
+    sort: [{ field: 'code', direction: 'asc' }],
+  }
   for (const listener of wire.listeners.get('projectSignal') ?? []) {
     listener({
       type: SIGNAL_TYPE_PAGE_RESPONSE,
@@ -83,18 +106,7 @@ function deliver(rows: readonly unknown[]): void {
         page: PAGE_ADMIN_VOUCHERS,
         payload: {
           windows: {
-            [VOUCHERS_TABLE]: {
-              rows,
-              totalCount: rows.length,
-              totalExact: true,
-              hasRowsBefore: false,
-              hasRowsAfter: false,
-              firstAnchor: null,
-              lastAnchor: null,
-              limit: 25,
-              sort: [{ field: 'code', direction: 'asc' }],
-              filter: {},
-            },
+            [VOUCHERS_TABLE]: windows.subscriptionWindow(VOUCHERS_TABLE),
           },
         },
       },

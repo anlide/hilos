@@ -24,14 +24,16 @@ import type {
   HilosRouter,
   PageRouteMatch,
   ProjectSignal,
-  TableViewportController,
-  TableViewportDescriptor,
 } from '@hilos/core/base'
 import {
   CHANNEL_SUMMARY_DATA,
   type HilosChannelSummary,
   type HilosDeliveriesContext,
 } from '@hilos/core/admin/communications'
+import {
+  createTableWindowServer,
+  type TableWindowRequest,
+} from '@hilos/core/testing'
 
 import { readTextWithoutAriaHidden } from '../../../../test/breadcrumb.js'
 import HilosCommunicationsDeliveriesPage from './HilosCommunicationsDeliveriesPage.vue'
@@ -105,7 +107,7 @@ function seededContext(
 ): {
   context: HilosDeliveriesContext
   viewportRequests: () => number
-  requests: TableViewportDescriptor[]
+  requests: readonly TableWindowRequest[]
   updateSummary: (summary: HilosChannelSummary) => void
   answer: (requestId: string) => void
   sent: Array<{
@@ -144,66 +146,19 @@ function seededContext(
       [CHANNEL_SUMMARY_DATA]: EMAIL_SUMMARY,
     },
   })
-  const requests: TableViewportDescriptor[] = []
   const listeners = new Map<string, Set<Listener>>()
-  let viewportCalls = 0
   const rows = Array.isArray(deliveryOrRows)
     ? deliveryOrRows
     : [{ rowKey: '57', slots: { delivery: deliveryOrRows } }]
-  const serveWindow = (requestId?: string): void => {
-    const data = {
-      page: HilosPages.COMMUNICATIONS_DELIVERIES,
-      tableKey: TABLE,
-      requestId,
-      rows,
-      totalCount: rows.length,
-      totalExact: true,
-      firstAnchor: null,
-      lastAnchor: null,
-      offset: 0,
-      limit: 25,
-      hasRowsBefore: false,
-      hasRowsAfter: false,
-      sort: [],
-    }
-    for (const listener of listeners.get('tableWindow') ?? []) {
-      listener({ data })
-    }
-  }
+  // The window server answers every window request with the same deliveries.
+  const windows = createTableWindowServer({
+    page: HilosPages.COMMUNICATIONS_DELIVERIES,
+    tables: { [TABLE]: { rows, limit: 25 } },
+  })
 
   const connection = {
+    ...windows.connection,
     projectTimeZone: 'UTC',
-    registerTableWindow(
-      _table: string,
-      source: TableViewportController<unknown>,
-    ): void {
-      source.ingestSubscriptionWindow(
-        [],
-        0,
-        true,
-        null,
-        null,
-        25,
-        undefined,
-        {},
-        [],
-      )
-      const descriptor = source.descriptor()
-      if (descriptor) requests.push(descriptor)
-    },
-    unregisterTableWindow(): void {},
-    tableWindowDescriptors: () => ({}),
-    sendTableViewport(
-      _page: string,
-      _table: string,
-      descriptor: TableViewportDescriptor,
-    ): boolean {
-      viewportCalls += 1
-      requests.push(descriptor)
-      serveWindow(descriptor.requestId)
-
-      return true
-    },
     sendTableRendered(): boolean {
       return true
     },
@@ -211,8 +166,12 @@ function seededContext(
       const group = listeners.get(event) ?? new Set()
       group.add(listener)
       listeners.set(event, group)
+      const stopWindows = windows.connection.on(event, listener)
 
-      return () => group.delete(listener)
+      return () => {
+        stopWindows()
+        group.delete(listener)
+      }
     },
   } as unknown as HilosConnection
 
@@ -258,8 +217,8 @@ function seededContext(
       scopes,
       actions,
     },
-    viewportRequests: () => viewportCalls,
-    requests,
+    viewportRequests: () => windows.requests.length,
+    requests: windows.requests,
     updateSummary(summary: HilosChannelSummary): void {
       ingest(scope, { data: { [CHANNEL_SUMMARY_DATA]: summary } })
     },

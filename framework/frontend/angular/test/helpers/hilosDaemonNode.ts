@@ -32,6 +32,7 @@ import {
   type HilosDaemonNodeHeading,
   type HilosDaemonNodeOverviewData,
 } from '@hilos/core/admin/daemon'
+import { createTableWindowServer } from '@hilos/core/testing'
 import { afterEach, vi } from 'vitest'
 import { HilosDaemonNodePage } from '../../src/admin/daemon/HilosDaemonNodePage.js'
 import { HilosDaemonNodeShell } from '../../src/admin/daemon/HilosDaemonNodeShell.js'
@@ -250,7 +251,17 @@ export function nodeHarness(
   const send = vi.fn(() => true)
   const sendAction = vi.fn()
   const registerTableWindow = vi.fn()
-  const sendViewport = vi.fn<HilosConnection['sendTableViewport']>(() => true)
+  // A window request waits until a test declares the table and answers it.
+  const windows = createTableWindowServer({
+    page: options.page ?? HilosPages.DAEMON_NODE,
+    deliver: (frame) =>
+      emit(
+        frame.type === 'table_window' ? 'tableWindow' : 'tableWindowRefused',
+        { data: frame.data },
+      ),
+  })
+  windows.hold()
+  const sendViewport = vi.fn(windows.connection.sendTableViewport)
   const sendRendered = vi.fn(() => true)
   const connection = {
     state: 'connected',
@@ -403,6 +414,7 @@ export function nodeHarness(
     pages,
     router,
     connection,
+    windows,
     send,
     sendAction,
     registerTableWindow,

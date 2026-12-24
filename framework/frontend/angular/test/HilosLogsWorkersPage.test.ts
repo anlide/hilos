@@ -10,6 +10,7 @@ import {
   type HilosRouter,
   type PageRouteMatch,
 } from '@hilos/core/base'
+import { createTableWindowServer } from '@hilos/core/testing'
 
 import { HilosLogsWorkersPage } from '../src/admin/logs/HilosLogsWorkersPage.js'
 import { HILOS_ROUTER } from '../src/hilosRouterToken.js'
@@ -43,40 +44,25 @@ function harness() {
   const headers: Array<
     (signal: { type: string; data: HilosLogWorkersHeader }) => void
   > = []
-  const windows: Array<(signal: { data: unknown }) => void> = []
-  const sendTableViewport = vi.fn()
-  const connection = {
-    on(event: string, listener: (signal: never) => void): () => void {
-      if (event === 'projectSignal')
-        listener({
-          type: 'page_response',
-          data: {
-            page: HilosPages.LOGS_WORKERS,
-            payload: {
-              windows: {
-                hilosLogWorkers: {
-                  filter: {},
-                  rows: [],
-                  totalCount: 0,
-                  totalExact: true,
-                  hasRowsBefore: false,
-                  hasRowsAfter: false,
-                  limit: 25,
-                  sort: [{ field: 'bytes', direction: 'desc' }],
-                  firstAnchor: null,
-                  lastAnchor: null,
-                },
-              },
-            },
-          },
-        } as never)
-      if (event === 'projectSignal') headers.push(listener as never)
-      if (event === 'tableWindow') windows.push(listener as never)
-      return () => {}
+  // The window server opens the table empty and answers every window request with
+  // the rows standing then.
+  const windows = createTableWindowServer({
+    page: HilosPages.LOGS_WORKERS,
+    tables: {
+      hilosLogWorkers: {
+        rows: [],
+        limit: 25,
+        sort: [{ field: 'bytes', direction: 'desc' }],
+      },
     },
-    registerTableWindow(): void {},
-    unregisterTableWindow(): void {},
-    tableWindowDescriptors: () => ({}),
+  })
+  const sendTableViewport = vi.fn(windows.connection.sendTableViewport)
+  const connection = {
+    ...windows.connection,
+    on(event: string, listener: (signal: never) => void): () => void {
+      if (event === 'projectSignal') headers.push(listener as never)
+      return windows.connection.on(event, listener)
+    },
     sendTableViewport,
     sendTableRendered(): void {},
     sendTableFacets(): void {},
@@ -100,26 +86,17 @@ function harness() {
       fixture.detectChanges()
     },
     window(rows: Record<string, unknown>[]): void {
-      for (const listener of windows)
-        listener({
-          data: {
-            page: HilosPages.LOGS_WORKERS,
-            tableKey: 'hilosLogWorkers',
-            rows: rows.map((slot) => ({
-              rowKey: String(slot.rowKey),
-              slots: { stream: slot },
-            })),
-            totalCount: rows.length,
-            totalExact: true,
-            firstAnchor: rows.length > 0 ? { key: rows[0]?.key } : null,
-            lastAnchor: rows.length > 0 ? { key: rows.at(-1)?.key } : null,
-            limit: 20,
-            hasRowsBefore: false,
-            hasRowsAfter: false,
-            sort: [],
-            rowsBefore: 0,
-          },
-        })
+      windows.tables.hilosLogWorkers = {
+        rows: rows.map((slot) => ({
+          rowKey: String(slot.rowKey),
+          slots: { stream: slot },
+        })),
+        firstAnchor: rows.length > 0 ? { key: rows[0]?.key } : null,
+        lastAnchor: rows.length > 0 ? { key: rows.at(-1)?.key } : null,
+        limit: 20,
+        rowsBefore: 0,
+      }
+      windows.snapshot('hilosLogWorkers')
       fixture.detectChanges()
     },
   }

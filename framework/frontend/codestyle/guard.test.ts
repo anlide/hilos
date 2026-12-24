@@ -103,6 +103,10 @@ import {
 } from './themePinned.js'
 import { checkRepository as checkTableLiveRoom } from './tableLiveRoom.js'
 import {
+  checkRepository as checkTestTableWindowFake,
+  TEST_TABLE_WINDOW_FAKE_RULE_ID,
+} from './tableWindowFake.js'
+import {
   checkRepository as checkTypeCheck,
   TYPE_CHECK_RULE_ID,
 } from './typeCheck.js'
@@ -158,6 +162,7 @@ const RULES: { id: string; check: (root: string) => string[] }[] = [
     id: 'TABLE-LIVE-ROOM',
     check: (root) => checkTableLiveRoom(root, (line) => console.warn(line)),
   },
+  { id: TEST_TABLE_WINDOW_FAKE_RULE_ID, check: checkTestTableWindowFake },
   { id: TYPE_CHECK_RULE_ID, check: checkTypeCheck },
   { id: VUE_TEMPLATE_REF_RULE_ID, check: checkVueTemplateRef },
   { id: WIRE_CONTRACT_RULE_ID, check: checkWireContractCoverage },

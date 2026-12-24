@@ -11,7 +11,6 @@ import { Component } from '@angular/core'
 import type { Provider, Type } from '@angular/core'
 import { TestBed, type ComponentFixture } from '@angular/core/testing'
 import {
-  type TableViewportController,
   ActionLifecycle,
   HilosPages,
   PageSubscription,
@@ -42,6 +41,7 @@ import type {
   HilosI18nLocaleTemplates,
   HilosI18nNameRow,
 } from '@hilos/core/admin/i18n'
+import { createTableWindowServer } from '@hilos/core/testing'
 import { afterEach, vi } from 'vitest'
 
 import { HilosView } from '../../src/HilosView.js'
@@ -546,7 +546,6 @@ export function i18nBench(
   const listeners = new Map<string, Set<(frame: never) => void>>()
   const calls: { action: string; payload: unknown; requestId: string }[] = []
   const focuses: string[] = []
-  const unregister = vi.fn()
   const scopes = new ScopeManager()
   const scope = scopes.openPage(page)
   scopes.session.data.set('adminViewMode', viewer)
@@ -554,56 +553,39 @@ export function i18nBench(
   const emit = (event: string, frame: unknown): void => {
     for (const listener of listeners.get(event) ?? []) listener(frame as never)
   }
+  const windowOf = (next: readonly BenchRow[]) => ({
+    rows: next.map((row) => ({
+      rowKey: benchRowKey(row),
+      slots: { [table.slot]: row },
+    })),
+    limit: 100,
+  })
+  // The window server answers every window request with the rows standing then.
+  const windows = createTableWindowServer({
+    page,
+    tables: { [table.tableKey]: windowOf(rows) },
+  })
+  const unregister = vi.fn(windows.connection.unregisterTableWindow)
+  /** Change the rows of the set and send them as a window nobody asked for. */
   const pushWindow = (next: readonly BenchRow[] = rows): void => {
-    emit('tableWindow', {
-      data: {
-        page,
-        tableKey: table.tableKey,
-        rows: next.map((row) => ({
-          rowKey: benchRowKey(row),
-          slots: { [table.slot]: row },
-        })),
-        totalCount: next.length,
-        totalExact: true,
-        firstAnchor: null,
-        lastAnchor: null,
-        offset: 0,
-        limit: 100,
-        hasRowsBefore: false,
-        hasRowsAfter: false,
-        sort: [],
-      },
-    })
+    windows.tables[table.tableKey] = windowOf(next)
+    windows.snapshot(table.tableKey)
   }
   const connection = {
     on(event: string, listener: (frame: never) => void) {
       const group = listeners.get(event) ?? new Set()
       listeners.set(event, group)
       group.add(listener)
+      const stopWindows = windows.connection.on(event, listener)
       return () => {
+        stopWindows()
         group.delete(listener)
       }
     },
-    registerTableWindow: (
-      _key: string,
-      controller: TableViewportController<unknown>,
-    ) => {
-      controller.ingestSubscriptionWindow(
-        [],
-        0,
-        true,
-        null,
-        null,
-        100,
-        undefined,
-        {},
-        [],
-      )
-      pushWindow()
-    },
+    registerTableWindow: windows.connection.registerTableWindow,
     unregisterTableWindow: unregister,
-    tableWindowDescriptors: () => ({}),
-    sendTableViewport: () => true,
+    tableWindowDescriptors: windows.connection.tableWindowDescriptors,
+    sendTableViewport: windows.connection.sendTableViewport,
     sendTableRendered: () => true,
     sendTableRowFocus(_page: string, _table: string, key: string) {
       focuses.push(key)

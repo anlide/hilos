@@ -17,6 +17,7 @@ import {
   HILOS_MODERATION_KIND_SLOT,
   type HilosModerationContext,
 } from '@hilos/core/admin/moderation'
+import { createTableWindowServer } from '@hilos/core/testing'
 
 import HilosModerationPage from './HilosModerationPage.vue'
 import { hilosRouterKey } from '../../hilosRouterKey.js'
@@ -71,15 +72,11 @@ function router(pageIdentityData?: HilosPageIdentity): HilosRouter {
 function seededContext(customRows?: TableRow[]): {
   context: HilosModerationContext
   registered: Set<string>
-  viewports: unknown[][]
   rendered: unknown[][]
-  serveWindow: (tableKey?: string, rows?: TableRow[]) => void
 } {
   const scopes = new ScopeManager()
   scopes.openPage(HilosPages.MODERATION)
-  const windowListeners = new Set<(signal: { data: unknown }) => void>()
   const registered = new Set<string>()
-  const viewports: unknown[][] = []
   const rendered: unknown[][] = []
 
   const defaultRows: TableRow[] = [
@@ -127,64 +124,35 @@ function seededContext(customRows?: TableRow[]): {
     },
   ]
 
-  const serveWindow = (
-    tableKey: string = HILOS_MODERATION_KINDS_TABLE,
-    rowsToServe: TableRow[] = customRows ?? defaultRows,
-  ): void => {
-    const data = {
-      page: HilosPages.MODERATION,
-      tableKey,
-      rows: rowsToServe,
-      totalCount: rowsToServe.length,
-      totalExact: true,
-      firstAnchor: null,
-      lastAnchor: null,
-      offset: 0,
-      limit: 10,
-      hasRowsBefore: false,
-      hasRowsAfter: false,
-      sort: [],
-    }
-    for (const listener of windowListeners) {
-      listener({ data })
-    }
-  }
+  // The window server answers every window request with the same kinds.
+  const windows = createTableWindowServer({
+    page: HilosPages.MODERATION,
+    tables: {
+      [HILOS_MODERATION_KINDS_TABLE]: {
+        rows: customRows ?? defaultRows,
+        limit: 10,
+      },
+    },
+  })
 
   const connection = {
-    registerTableWindow(tableKey: string): void {
-      registered.add(tableKey)
-      serveWindow(tableKey)
+    ...windows.connection,
+    registerTableWindow(
+      ...args: Parameters<typeof windows.connection.registerTableWindow>
+    ): void {
+      registered.add(args[0])
+      windows.connection.registerTableWindow(...args)
     },
-    unregisterTableWindow(tableKey: string): void {
-      registered.delete(tableKey)
-    },
-    tableWindowDescriptors: () => ({}),
-    sendTableViewport(
-      page: string,
-      tableKey: string,
-      descriptor: unknown,
-    ): boolean {
-      viewports.push([page, tableKey, descriptor])
-      serveWindow(tableKey)
-
-      return true
+    unregisterTableWindow(
+      ...args: Parameters<typeof windows.connection.unregisterTableWindow>
+    ): void {
+      registered.delete(args[0])
+      windows.connection.unregisterTableWindow(...args)
     },
     sendTableRendered(...args: unknown[]): boolean {
       rendered.push(args)
 
       return true
-    },
-    on(
-      event: string,
-      listener: (signal: { data: unknown }) => void,
-    ): () => void {
-      if (event === 'tableWindow') {
-        windowListeners.add(listener)
-
-        return () => windowListeners.delete(listener)
-      }
-
-      return () => {}
     },
   } as unknown as HilosConnection
 
@@ -194,9 +162,7 @@ function seededContext(customRows?: TableRow[]): {
       scopes,
     },
     registered,
-    viewports,
     rendered,
-    serveWindow,
   }
 }
 

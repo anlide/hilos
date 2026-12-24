@@ -26,6 +26,7 @@ import {
   HILOS_CHANGE_LOG_RECEIPT_READ,
   type HilosChangeLogReceiptContext,
 } from '@hilos/core/admin/change-log'
+import { createTableWindowServer } from '@hilos/core/testing'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import { HilosChangeLogTableHistoryPage } from '../src/admin/changeLog/HilosChangeLogTableHistoryPage.js'
@@ -273,11 +274,21 @@ function harness(section: unknown = BOT) {
   answer(section)
   const listeners = new Map<string, Set<Listener>>()
   let heldAnswer: Parameters<Listener>[0] | undefined
+  // The cases hand every window out themselves: a request waits for its answer.
+  const windows = createTableWindowServer({
+    page: HilosPages.CHANGE_LOG_TABLE_HISTORY,
+    deliver: (frame) =>
+      emit(
+        frame.type === 'table_window' ? 'tableWindow' : 'tableWindowRefused',
+        { data: { ...frame.data } },
+      ),
+  })
+  windows.hold()
   const connection = {
     registerTableWindow: vi.fn(),
     unregisterTableWindow: vi.fn(),
     tableWindowDescriptors: () => ({}),
-    sendTableViewport: vi.fn(() => true),
+    sendTableViewport: vi.fn(windows.connection.sendTableViewport),
     sendTableRendered: vi.fn(() => true),
     on(event: string, listener: Listener): () => void {
       const set = listeners.get(event) ?? new Set<Listener>()
@@ -299,46 +310,24 @@ function harness(section: unknown = BOT) {
   function emit(event: string, signal: Parameters<Listener>[0]) {
     for (const listener of listeners.get(event) ?? []) listener(signal)
   }
-  function pushWindow(rows: TableRowFragment[] = ROWS, requestId?: string) {
-    emit('tableWindow', {
-      data: {
-        page: HilosPages.CHANGE_LOG_TABLE_HISTORY,
-        tableKey: HISTORY,
-        rows,
-        totalCount: rows.length,
-        totalExact: true,
-        firstAnchor: null,
-        lastAnchor: null,
-        offset: 0,
-        limit: 25,
-        hasRowsBefore: false,
-        hasRowsAfter: false,
-        sort: [],
-        requestId,
-      },
-    })
+  /** Send the rows: to the request still waiting, or unasked. */
+  function pushWindow(rows: TableRowFragment[] = ROWS) {
+    windows.tables[HISTORY] = { rows, limit: 25 }
+    if (windows.lastRequest(HISTORY)?.answered === false) windows.answer()
+    else windows.snapshot(HISTORY)
   }
   function pushPageWindow() {
+    windows.tables[HISTORY] = {
+      rows: [],
+      limit: 25,
+      sort: [{ field: 'createdAt', direction: 'desc' }],
+    }
     heldAnswer = {
       type: 'page_response',
       data: {
         page: HilosPages.CHANGE_LOG_TABLE_HISTORY,
         payload: {
-          windows: {
-            [HISTORY]: {
-              filter: {},
-              rows: [],
-              totalCount: 0,
-              totalExact: true,
-              hasRowsBefore: false,
-              hasRowsAfter: false,
-              firstAnchor: null,
-              lastAnchor: null,
-              offset: 0,
-              limit: 25,
-              sort: [{ field: 'createdAt', direction: 'desc' }],
-            },
-          },
+          windows: { [HISTORY]: windows.subscriptionWindow(HISTORY) },
         },
       },
     }
@@ -803,6 +792,7 @@ describe('HilosChangeLogTableHistoryPage', () => {
     const h = harness()
     await mountPage(h, router({ tableId: 'bot', record: '57' }))
     h.pushPageWindow()
+    h.pushWindow()
     await settle()
     const field = element('hilos-table-filter-field')
     get('button', field).click()
@@ -820,6 +810,8 @@ describe('HilosChangeLogTableHistoryPage', () => {
         filter: { table: 'bot', record: ['57'], field: 'name' },
       }),
     )
+    h.pushWindow()
+    await settle()
     const period = element('hilos-table-filter-period')
     get('button', period).click()
     await settle()
@@ -836,6 +828,8 @@ describe('HilosChangeLogTableHistoryPage', () => {
         filter: { table: 'bot', record: ['57'], field: 'name', period: 'day' },
       }),
     )
+    h.pushWindow()
+    await settle()
     element('hilos-table-sort-createdAt').click()
     await settle()
     expect(h.connection.sendTableViewport).toHaveBeenLastCalledWith(
@@ -846,6 +840,8 @@ describe('HilosChangeLogTableHistoryPage', () => {
         sort: [{ field: 'createdAt', direction: 'asc' }],
       }),
     )
+    h.pushWindow()
+    await settle()
     expect(h.connection.registerTableWindow).toHaveBeenCalledTimes(1)
   })
 
@@ -1053,6 +1049,7 @@ describe('HilosChangeLogTableHistoryPage', () => {
         filter: expect.objectContaining({ table: 'bot', record: ['57'] }),
       }),
     )
+    h.pushWindow()
     await settle()
     const plate = element('hilos-change-log-record-filter')
     expect(text(plate)).toContain('Only record #57')
@@ -1094,6 +1091,7 @@ describe('HilosChangeLogTableHistoryPage', () => {
         filter: expect.objectContaining({ table: 'bot', record: ['57'] }),
       }),
     )
+    h.pushWindow()
     await settle()
     expect(text(element('hilos-change-log-record-filter'))).toContain(
       'Only record #57',

@@ -90,7 +90,10 @@ Core has no `/admin-views` or view-only billing, dashboard, MCP skills, roles or
 SIL entrypoint. Public `change-log` maps to source `admin/changeLog`; view
 `mcp-skills` maps to `admin/mcpSkills`. The build-only
 `@hilos/core/build/initial-bundle-budget` exports the graph/report tooling and
-its types; it belongs in build configuration, never the browser entry.
+its types; it belongs in build configuration, never the browser entry. The
+test-only `@hilos/core/testing` exports `createTableWindowServer`, the shared
+fake of the server side of a table window, and its types; it belongs in a test
+file, never in an application graph, and no runtime entry imports it.
 
 The React moderation section entry exports `HilosModerationPage`,
 `HilosModerationKindPage` and `HilosModerationKindRulesPage`, each with its
@@ -121,7 +124,8 @@ framework, so classes, state and tokens have one owner. This externalization is
 for the SDK library build; the consuming application bundles those dependencies.
 CSS imports are injected into the library output automatically.
 
-Core has 20 public exports: 19 runtime entries and the build-only entry above.
+Core has 21 public exports: 19 runtime entries, the build-only entry and the
+test-only entry above.
 Vue has 25 runtime entries. React has 24 runtime entries. Angular's source wrapper has no
 `exports` or root `main`/`module`/`types` metadata; its local `base/`,
 `admin-views/`, `status/` and `admin/<section>/package.json` forwarders point

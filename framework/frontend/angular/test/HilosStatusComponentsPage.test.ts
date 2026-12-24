@@ -27,31 +27,21 @@ const rows = states.map((state, index) => ({
   },
 }))
 
+const TABLE = 'hilosStatusComponents'
+
 function page() {
   const h = mountStatus(HilosStatusComponentsPage, HilosPages.STATUS_COMPONENTS)
   return {
     ...h,
     window(nextRows: readonly TableRow[] = rows, filter = {}) {
+      h.windows.tables[TABLE] = { rows: nextRows, limit: 25, filter }
       h.act(() =>
         h.emit('projectSignal', {
           type: 'page_response',
           data: {
             page: HilosPages.STATUS_COMPONENTS,
             payload: {
-              windows: {
-                hilosStatusComponents: {
-                  rows: nextRows,
-                  totalCount: nextRows.length,
-                  totalExact: true,
-                  hasRowsBefore: false,
-                  hasRowsAfter: false,
-                  firstAnchor: null,
-                  lastAnchor: null,
-                  limit: 25,
-                  sort: null,
-                  filter,
-                },
-              },
+              windows: { [TABLE]: h.windows.subscriptionWindow(TABLE) },
             },
           },
         }),
@@ -62,7 +52,7 @@ function page() {
         h.emit('tableViewportDelta', {
           data: {
             page: HilosPages.STATUS_COMPONENTS,
-            tableKey: 'hilosStatusComponents',
+            tableKey: TABLE,
             ...data,
           },
         }),
@@ -119,6 +109,8 @@ describe('HilosStatusComponentsPage over the real viewport', () => {
     expect(search.getAttribute('aria-label')).toBe(
       'Search by name, description or agent…',
     )
+    // This window waits: the rows on screen are the ones the table keeps.
+    const answerAgain = h.windows.hold()
     h.act(() => {
       search.value = 'agent0'
       search.dispatchEvent(new Event('input', { bubbles: true }))
@@ -129,6 +121,8 @@ describe('HilosStatusComponentsPage over the real viewport', () => {
       expect.objectContaining({ filter: { search: 'agent0' }, limit: 25 }),
     ])
     expect(table().textContent).toContain('Component 1')
+    h.act(() => h.windows.answer())
+    answerAgain()
     h.window([], { search: 'agent0' })
     expect(h.fixture.nativeElement.textContent).toContain('Nothing found')
     h.act(() =>

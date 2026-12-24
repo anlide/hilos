@@ -19,6 +19,7 @@ import {
   type TableViewportController,
   type WebSocketLike,
 } from '@hilos/core/base'
+import { createTableWindowServer } from '@hilos/core/testing'
 import HilosView from '../src/HilosView.vue'
 import HilosViewportTable from '../src/HilosViewportTable.vue'
 import HilosLegalDocumentSetPage from '../src/admin/legal/HilosLegalDocumentSetPage.vue'
@@ -81,7 +82,11 @@ function accessWindowHarness(admin: boolean, table: TableCase) {
   >()
   const frames: Array<Record<string, unknown>> = []
   const socket: WebSocketLike = {
-    send: (data) => frames.push(JSON.parse(String(data))),
+    send(data) {
+      const frame = JSON.parse(String(data))
+      frames.push(frame)
+      windows.receive(frame)
+    },
     close() {},
     addEventListener(type, listener) {
       listeners.set(type, [...(listeners.get(type) ?? []), listener])
@@ -92,6 +97,13 @@ function accessWindowHarness(admin: boolean, table: TableCase) {
   }
   const project = (type: string, data: unknown) =>
     emit('message', { data: JSON.stringify({ type, data }) })
+  const { page, tableKey, component } = table
+  // The cases answer every window request themselves.
+  const windows = createTableWindowServer({
+    page,
+    deliver: (frame) => project(frame.type, frame.data),
+  })
+  windows.hold()
   const { connection } = createHilosConnection({
     url: 'ws://test/ws',
     webSocketFactory: () => socket,
@@ -100,7 +112,6 @@ function accessWindowHarness(admin: boolean, table: TableCase) {
   bindSessionScope(connection, scopes)
   const pages = bindPageScope(connection, scopes)
   const routes = createAppPageRouter({})
-  const { page, tableKey, component } = table
   let path = routes.path(page, { documentKey: 'terms' })!
   const router = createHilosRouter(routes, pages, {
     pathname: () => path,
@@ -142,21 +153,24 @@ function accessWindowHarness(admin: boolean, table: TableCase) {
     },
     global: { provide: { [hilosRouterKey as symbol]: router } },
   })
-  const window = (rows: readonly TableRow[], metadata: WindowMetadata = {}) => {
+  /** Declare the rows the next window of the table is built from. */
+  const declare = (
+    rows: readonly TableRow[],
+    metadata: WindowMetadata = {},
+  ): void => {
     const { totalCount = rows.length, rowsBefore = 0 } = metadata
-    return {
+    windows.tables[tableKey] = {
       filter: { document: 'terms' },
       rows,
-      totalCount,
-      totalExact: true,
       hasRowsBefore: rowsBefore > 0,
       hasRowsAfter: rowsBefore + rows.length < totalCount,
       limit: 25,
       sort: table.sort,
       firstAnchor: rows[0] ? { rowKey: rows[0].rowKey } : null,
       lastAnchor: rows.at(-1) ? { rowKey: rows.at(-1)!.rowKey } : null,
-      rowsBefore,
       ...metadata,
+      totalCount,
+      rowsBefore,
     }
   }
   return {
@@ -170,11 +184,12 @@ function accessWindowHarness(admin: boolean, table: TableCase) {
     context,
     router,
     answer(rows: readonly TableRow[], metadata: WindowMetadata = {}) {
+      declare(rows, metadata)
       project('page_response', {
         page,
         payload: {
           data: { legalDocument },
-          windows: { [tableKey]: window(rows, metadata) },
+          windows: { [tableKey]: windows.subscriptionWindow(tableKey) },
         },
       })
     },
@@ -188,12 +203,17 @@ function accessWindowHarness(admin: boolean, table: TableCase) {
       })
     },
     window(rows: readonly TableRow[], metadata: WindowMetadata = {}) {
-      project('table_window', {
-        page,
-        tableKey,
-        ...window(rows, metadata),
-        requestId: frames.at(-1)?.requestId,
-      })
+      declare(rows, metadata)
+      windows.answer()
+    },
+    /** Answer the waiting request with a window in the opening order, not the asked one. */
+    windowInOpeningOrder(
+      rows: readonly TableRow[],
+      metadata: WindowMetadata = {},
+    ) {
+      declare(rows, metadata)
+      const { type, data } = windows.answerFrame()
+      project(type, { ...data, sort: table.sort })
     },
     reconnect(admin: boolean) {
       connection.close()
@@ -360,7 +380,10 @@ describe.each(cases)('Legal held $tableKey after access re-answer', (table) => {
           anchorDirection: 'before',
           anchor: { rowKey: table.rows[0]!.rowKey },
         })
-        test.window(table.rows, { totalCount: 75, rowsBefore: 25 })
+        test.windowInOpeningOrder(table.rows, {
+          totalCount: 75,
+          rowsBefore: 25,
+        })
         await nextTick()
         expect(test.view.get('[aria-current="page"]').text()).toBe('2')
         // The accepted window named the opening order again. The next click starts a

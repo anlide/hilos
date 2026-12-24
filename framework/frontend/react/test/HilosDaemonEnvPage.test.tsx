@@ -12,6 +12,10 @@ import {
   type HilosRouter,
   type PageRouteMatch,
 } from '@hilos/core/base'
+import {
+  createTableWindowServer,
+  type TableWindowState,
+} from '@hilos/core/testing'
 import { HilosDaemonEnvPage } from '../src/admin/daemon/HilosDaemonEnvPage.js'
 import { HilosRouterContext } from '../src/hilosRouterContext.js'
 
@@ -44,7 +48,36 @@ function harness() {
   const unregister = vi.fn((table: string) => {
     activeWindows.delete(table)
   })
-  const sendViewport = vi.fn()
+  function emit(event: string, value: unknown) {
+    for (const callback of listeners.get(event) ?? []) callback(value as never)
+  }
+  // The window server answers every window request with the rows standing then.
+  const windows = createTableWindowServer({
+    page: HilosPages.DAEMON_ENV,
+    tables: {
+      hilosDaemonEnvKeys: windowState([], 'key'),
+      hilosDaemonEnvOrphans: windowState([], 'orphan'),
+    },
+    deliver: (frame) =>
+      emit(
+        frame.type === 'table_window' ? 'tableWindow' : 'tableWindowRefused',
+        { data: frame.data },
+      ),
+  })
+  function windowState(
+    rows: Record<string, unknown>[],
+    slot: string,
+  ): TableWindowState {
+    return {
+      rows: rows.map((row) => ({
+        rowKey: String(row.key),
+        slots: { [slot]: row },
+      })),
+      limit: 25,
+      rowsBefore: 0,
+    }
+  }
+  const sendViewport = vi.fn(windows.connection.sendTableViewport)
   const connection = {
     on(event: string, callback: (payload: never) => void) {
       const group = listeners.get(event) ?? new Set()
@@ -65,26 +98,6 @@ function harness() {
       <HilosDaemonEnvPage context={{ connection, scopes }} />
     </HilosRouterContext.Provider>,
   )
-  function emit(event: string, value: unknown) {
-    for (const callback of listeners.get(event) ?? []) callback(value as never)
-  }
-  function windowData(rows: Record<string, unknown>[], slot: string) {
-    return {
-      rows: rows.map((row) => ({
-        rowKey: String(row.key),
-        slots: { [slot]: row },
-      })),
-      totalCount: rows.length,
-      totalExact: true,
-      hasRowsBefore: false,
-      hasRowsAfter: false,
-      limit: 25,
-      sort: [],
-      firstAnchor: null,
-      lastAnchor: null,
-      rowsBefore: 0,
-    }
-  }
   return {
     view,
     register,
@@ -118,6 +131,10 @@ function harness() {
           },
         }
         ingest(scopes.page()!, { data })
+        if (keys !== undefined)
+          windows.tables.hilosDaemonEnvKeys = windowState(keys, 'key')
+        if (orphans !== undefined)
+          windows.tables.hilosDaemonEnvOrphans = windowState(orphans, 'orphan')
         emit('projectSignal', {
           type: 'page_response',
           data: {
@@ -127,42 +144,26 @@ function harness() {
               windows: {
                 ...(keys === undefined
                   ? {}
-                  : { hilosDaemonEnvKeys: windowData(keys, 'key') }),
+                  : {
+                      hilosDaemonEnvKeys:
+                        windows.subscriptionWindow('hilosDaemonEnvKeys'),
+                    }),
                 ...(orphans === undefined
                   ? {}
-                  : { hilosDaemonEnvOrphans: windowData(orphans, 'orphan') }),
+                  : {
+                      hilosDaemonEnvOrphans: windows.subscriptionWindow(
+                        'hilosDaemonEnvOrphans',
+                      ),
+                    }),
               },
             },
           },
         })
-        if (keys !== undefined)
-          emit('tableWindow', {
-            data: {
-              page: HilosPages.DAEMON_ENV,
-              tableKey: 'hilosDaemonEnvKeys',
-              ...windowData(keys, 'key'),
-            },
-          })
-        if (orphans !== undefined)
-          emit('tableWindow', {
-            data: {
-              page: HilosPages.DAEMON_ENV,
-              tableKey: 'hilosDaemonEnvOrphans',
-              ...windowData(orphans, 'orphan'),
-            },
-          })
       })
     },
     window(rows: Record<string, unknown>[]) {
-      act(() =>
-        emit('tableWindow', {
-          data: {
-            page: HilosPages.DAEMON_ENV,
-            tableKey: 'hilosDaemonEnvKeys',
-            ...windowData(rows, 'key'),
-          },
-        }),
-      )
+      windows.tables.hilosDaemonEnvKeys = windowState(rows, 'key')
+      act(() => windows.snapshot('hilosDaemonEnvKeys'))
     },
     refuse() {
       act(() =>

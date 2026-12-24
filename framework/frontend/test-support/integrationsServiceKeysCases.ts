@@ -810,6 +810,10 @@ export function registerIntegrationsServiceKeysCases(
     })
 
     it('recovers a declined viewport and accepts only its matching empty window for the focused key', async () => {
+      // The request stays open through the case, and only the loading delay may
+      // take the old row away: the clock stands still, so it never runs out here.
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+      releases.push(() => vi.useRealTimers())
       const { root, run, backend } = await open([providerKey])
       await run(() => openReset(root).click())
       const oldRead = backend.actionsSent().at(-1)

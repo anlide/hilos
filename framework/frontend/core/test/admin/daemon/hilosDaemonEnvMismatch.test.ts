@@ -22,15 +22,13 @@ import {
   type HilosDaemonEnvMismatchRow,
   type HilosDaemonEnvMismatchSummary,
 } from '../../../src/admin/daemon/hilosDaemonEnvMismatch.js'
-import {
-  type HilosConnection,
-  type TableViewportDescriptor,
-} from '../../../src/connection/HilosConnection.js'
+import { type HilosConnection } from '../../../src/connection/HilosConnection.js'
 import { HilosPages } from '../../../src/routing/hilosPages.js'
 import { HIDDEN_VALUE } from '../../../src/state/hiddenValue.js'
 import { ScopeManager } from '../../../src/state/ScopeManager.js'
 import { createSignal } from '../../../src/state/signal.js'
 import { type TableRow } from '../../../src/state/TableRowsStore.js'
+import { createTableWindowServer } from '../../../src/testing/index.js'
 
 function cell(
   nodeId: string,
@@ -66,11 +64,19 @@ function rawRow(slot: Record<string, unknown>): TableRow {
 }
 
 function stubTables(nodes: readonly HilosDaemonEnvMismatchNode[]) {
-  const sent: Array<{
-    page: string
-    tableKey: string
-    descriptor: TableViewportDescriptor
-  }> = []
+  // The window server opens the table and answers every window request.
+  const windows = createTableWindowServer({
+    page: HilosPages.DAEMON_ENV_MISMATCH,
+    tables: {
+      hilosDaemonEnvMismatch: {
+        rows: [],
+        limit: 25,
+        sort: [{ field: 'position', direction: 'asc' }],
+      },
+    },
+  })
+  const scopes = new ScopeManager()
+  scopes.openPage(HilosPages.DAEMON_ENV_MISMATCH)
   const rendered: Array<{
     page: string
     tableKey: string
@@ -79,14 +85,7 @@ function stubTables(nodes: readonly HilosDaemonEnvMismatchNode[]) {
   const nodeSignal = createSignal(nodes)
   const context: HilosDaemonEnvMismatchContext = {
     connection: {
-      sendTableViewport(
-        page: string,
-        tableKey: string,
-        descriptor: TableViewportDescriptor,
-      ): boolean {
-        sent.push({ page, tableKey, descriptor })
-        return true
-      },
+      ...windows.connection,
       sendTableRendered(
         page: string,
         tableKey: string,
@@ -96,13 +95,13 @@ function stubTables(nodes: readonly HilosDaemonEnvMismatchNode[]) {
         return true
       },
     } as unknown as HilosConnection,
-    scopes: {} as ScopeManager,
+    scopes,
   }
 
   return {
     tables: createHilosDaemonEnvMismatchTable(context, nodeSignal),
     nodeSignal,
-    sent,
+    sent: windows.requests,
     rendered,
   }
 }
@@ -205,20 +204,16 @@ describe('daemon environment mismatch viewports', () => {
     expect(controller.frame.declaration?.empty).toBeUndefined()
     expect(controller.frame.declaration?.mainAction).toBeUndefined()
     expect(controller.frame.declaration?.bulkActions).toBeUndefined()
-    controller.ingestSubscriptionWindow(
-      [],
-      0,
-      true,
-      null,
-      null,
-      25,
-      [{ field: 'position', direction: 'asc' }],
-      {},
-      [],
-    )
+    tables.start()
     controller.refresh()
     expect(controller.frame.orders.get()).toEqual([])
-    expect(sent).toEqual([
+    expect(
+      sent.map(({ page, tableKey, descriptor }) => ({
+        page,
+        tableKey,
+        descriptor,
+      })),
+    ).toEqual([
       {
         page: HilosPages.DAEMON_ENV_MISMATCH,
         tableKey: 'hilosDaemonEnvMismatch',
@@ -235,6 +230,7 @@ describe('daemon environment mismatch viewports', () => {
         fields: ['key', 'sensitive', 'kind', 'node:n1', 'cells', 'value'],
       },
     ])
+    tables.dispose()
   })
 
   it('rebuilds columns in page order when the node signal changes', () => {
@@ -291,34 +287,6 @@ describe('combined mismatch binding', () => {
   it('keeps updates live, gates moves and removals, and recovers a refusal in the one binding', () => {
     const scopes = new ScopeManager()
     scopes.openPage(HilosPages.DAEMON_ENV_MISMATCH)
-    const listeners = new Map<string, Set<(value: never) => void>>()
-    const register = vi.fn()
-    const unregister = vi.fn()
-    const rendered = vi.fn()
-    const connection = {
-      on(event: string, listener: (value: never) => void) {
-        const group = listeners.get(event) ?? new Set()
-        listeners.set(event, group)
-        group.add(listener)
-        return () => {
-          group.delete(listener)
-        }
-      },
-      registerTableWindow: register,
-      unregisterTableWindow: unregister,
-      tableWindowDescriptors: () => ({}),
-      sendTableViewport: vi.fn(),
-      sendTableRendered: rendered,
-    } as unknown as HilosConnection
-    const table = createHilosDaemonEnvMismatchTable(
-      { connection, scopes },
-      createSignal([]),
-    )
-    table.start()
-    const emit = (event: string, data: unknown) => {
-      for (const listener of listeners.get(event) ?? [])
-        listener({ data } as never)
-    }
     const address = {
       page: HilosPages.DAEMON_ENV_MISMATCH,
       tableKey: 'hilosDaemonEnvMismatch',
@@ -343,40 +311,51 @@ describe('combined mismatch binding', () => {
     })
     const a = wireRow('A', 'diverged', 0)
     const b = wireRow('B', 'diverged', 1)
-    const window = (rows: TableRow[]) =>
-      emit('tableWindow', {
-        ...address,
-        rows,
-        totalCount: rows.length,
-        totalExact: true,
-        limit: 25,
-        hasRowsBefore: false,
-        hasRowsAfter: false,
-        sort: [],
-      })
-    for (const listener of listeners.get('projectSignal') ?? [])
-      listener({
-        type: 'page_response',
-        data: {
-          page: address.page,
-          payload: {
-            windows: {
-              [address.tableKey]: {
-                filter: {},
-                rows: [a, b],
-                totalCount: 2,
-                totalExact: true,
-                hasRowsBefore: false,
-                hasRowsAfter: false,
-                limit: 25,
-                sort: [{ field: 'position', direction: 'asc' }],
-                firstAnchor: null,
-                lastAnchor: null,
-              },
-            },
-          },
+    // The window server opens the table on its first window and sends every
+    // later window of this case as a snapshot: the table asks for none here.
+    const windows = createTableWindowServer({
+      page: address.page,
+      tables: {
+        [address.tableKey]: {
+          rows: [a, b],
+          limit: 25,
+          sort: [{ field: 'position', direction: 'asc' }],
         },
-      } as never)
+      },
+    })
+    const listeners = new Map<string, Set<(value: never) => void>>()
+    const register = vi.fn(windows.connection.registerTableWindow)
+    const unregister = vi.fn(windows.connection.unregisterTableWindow)
+    const rendered = vi.fn()
+    const connection = {
+      ...windows.connection,
+      on(event: string, listener: (value: never) => void) {
+        const group = listeners.get(event) ?? new Set()
+        listeners.set(event, group)
+        group.add(listener)
+        const leaveServer = windows.connection.on(event, listener)
+        return () => {
+          group.delete(listener)
+          leaveServer()
+        }
+      },
+      registerTableWindow: register,
+      unregisterTableWindow: unregister,
+      sendTableRendered: rendered,
+    } as unknown as HilosConnection
+    const table = createHilosDaemonEnvMismatchTable(
+      { connection, scopes },
+      createSignal([]),
+    )
+    table.start()
+    const emit = (event: string, data: unknown) => {
+      for (const listener of listeners.get(event) ?? [])
+        listener({ data } as never)
+    }
+    const window = (rows: TableRow[]) => {
+      windows.tables[address.tableKey] = { rows, limit: 25 }
+      windows.snapshot(address.tableKey)
+    }
     expect(register).toHaveBeenCalledTimes(1)
     expect(rendered.mock.calls[0]?.[1]).toBe('hilosDaemonEnvMismatch')
     expect(rendered.mock.calls[0]?.[2]).toContain('kind')

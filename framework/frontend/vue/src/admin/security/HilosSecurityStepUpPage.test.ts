@@ -22,6 +22,7 @@ import type {
   ProjectSignal,
 } from '@hilos/core/base'
 import type { HilosTwoFactorContext } from '@hilos/core/admin/security'
+import { createTableWindowServer } from '@hilos/core/testing'
 
 import HilosSecurityStepUpPage from './HilosSecurityStepUpPage.vue'
 import { hilosRouterKey } from '../../hilosRouterKey.js'
@@ -90,67 +91,32 @@ function seededContext(enabledValue: unknown = false): {
 } {
   const scopes = new ScopeManager()
   scopes.openPage(HilosPages.SECURITY_STEP_UP)
-  const windowListeners = new Set<(signal: { data: unknown }) => void>()
-  const serveWindow = (tableKey: string): void => {
-    const rows =
-      tableKey === STEP_UP_TABLE
-        ? [
-            {
-              rowKey: 'change_name',
-              slots: {
-                operation: {
-                  operationKey: 'change_name',
-                  label: 'Change name',
-                  owner: 'framework',
-                  enabled: enabledValue,
-                },
+  // The window server answers every window request with the one operation.
+  const windows = createTableWindowServer({
+    page: HilosPages.SECURITY_STEP_UP,
+    tables: {
+      [STEP_UP_TABLE]: {
+        rows: [
+          {
+            rowKey: 'change_name',
+            slots: {
+              operation: {
+                operationKey: 'change_name',
+                label: 'Change name',
+                owner: 'framework',
+                enabled: enabledValue,
               },
             },
-          ]
-        : []
-    const data = {
-      page: HilosPages.SECURITY_STEP_UP,
-      tableKey,
-      rows,
-      totalCount: rows.length,
-      totalExact: true,
-      firstAnchor: null,
-      lastAnchor: null,
-      offset: 0,
-      limit: 10,
-      hasRowsBefore: false,
-      hasRowsAfter: false,
-      sort: [],
-    }
-    for (const listener of windowListeners) {
-      listener({ data })
-    }
-  }
+          },
+        ],
+        limit: 10,
+      },
+    },
+  })
   const connection = {
-    registerTableWindow(tableKey: string): void {
-      serveWindow(tableKey)
-    },
-    unregisterTableWindow(): void {},
-    tableWindowDescriptors: () => ({}),
-    sendTableViewport(_page: string, tableKey: string): boolean {
-      serveWindow(tableKey)
-
-      return true
-    },
+    ...windows.connection,
     sendTableRendered(): boolean {
       return true
-    },
-    on(
-      event: string,
-      listener: (signal: { data: unknown }) => void,
-    ): () => void {
-      if (event === 'tableWindow') {
-        windowListeners.add(listener)
-
-        return () => windowListeners.delete(listener)
-      }
-
-      return () => {}
     },
   }
   const sent: Array<{ action: string; payload: Record<string, unknown> }> = []

@@ -26,6 +26,7 @@ import {
   createHilosModerationRules,
   type HilosModerationKindRow,
 } from '@hilos/core/admin/moderation'
+import { createTableWindowServer } from '@hilos/core/testing'
 
 import { HilosAdminPage } from '../src/HilosAdminPage.js'
 import { HilosViewportTable } from '../src/HilosViewportTable.js'
@@ -36,6 +37,7 @@ import { HilosTakeoverViewOnlyContext } from '../src/hilosLookOnly.js'
 import { HilosRouterContext } from '../src/hilosRouterContext.js'
 
 export const TABLE = 'hilosModerationKinds'
+const RULES_TABLE = 'hilosModerationRules'
 export const initial: HilosModerationKindRow = {
   kind: 'hilos_profile_name',
   title: 'Profile name',
@@ -67,8 +69,18 @@ export function harness(
 ) {
   const listeners = new Map<string, (event: { data?: unknown }) => void>()
   const sent: Array<Record<string, unknown>> = []
+  // The window server reads the socket: it answers every window request with the
+  // rows the last page answer declared.
+  const windows = createTableWindowServer({
+    page,
+    deliver: (frame) => receive(frame.type, frame.data),
+  })
   const socket: WebSocketLike = {
-    send: (text) => sent.push(JSON.parse(String(text))),
+    send: (text) => {
+      const frame = JSON.parse(String(text)) as Record<string, unknown>
+      sent.push(frame)
+      windows.receive(frame)
+    },
     close: () => {},
     addEventListener: (event, listener) => listeners.set(event, listener),
   }
@@ -141,6 +153,27 @@ export function harness(
       ? 'What is checked before it is shown, and by which rules.'
       : 'One declared check and the rules in force.'
     const owner = root ? answeredPage : HilosPages.MODERATION_KIND
+    const filter = root
+      ? {}
+      : { kind: navigation.currentRoute.get().params.kind }
+    windows.tables[TABLE] = {
+      page: answeredPage,
+      rows: rows.map((row) => ({ rowKey: row.kind, slots: { kind: row } })),
+      limit: root ? 10 : 1,
+      filter,
+    }
+    // The rules answer narrows by the search its request carries.
+    windows.tables[RULES_TABLE] = (request) => ({
+      page: answeredPage,
+      rows: rules
+        .filter(({ rule }) =>
+          rule.includes(String(request?.filter.search ?? '')),
+        )
+        .map((rule) => ({ rowKey: String(rule.id), slots: { rule } })),
+      limit: 25,
+      sort: [{ field: 'id', direction: 'asc' }],
+      filter,
+    })
     receive('page_response', {
       page: answeredPage,
       payload: {
@@ -167,41 +200,9 @@ export function harness(
           pageChildren: [],
         },
         windows: {
-          [TABLE]: {
-            filter: root
-              ? {}
-              : { kind: navigation.currentRoute.get().params.kind },
-            rows: rows.map((row) => ({
-              rowKey: row.kind,
-              slots: { kind: row },
-            })),
-            sort: [],
-            limit: root ? 10 : 1,
-            totalCount: rows.length,
-            totalExact: true,
-            hasRowsBefore: false,
-            hasRowsAfter: false,
-            firstAnchor: null,
-            lastAnchor: null,
-          },
+          [TABLE]: windows.subscriptionWindow(TABLE),
           ...(answeredPage === HilosPages.MODERATION_KIND_RULES
-            ? {
-                hilosModerationRules: {
-                  filter: { kind: navigation.currentRoute.get().params.kind },
-                  rows: rules.map((rule) => ({
-                    rowKey: String(rule.id),
-                    slots: { rule },
-                  })),
-                  sort: [{ field: 'id', direction: 'asc' }],
-                  limit: 25,
-                  totalCount: rules.length,
-                  totalExact: true,
-                  hasRowsBefore: false,
-                  hasRowsAfter: false,
-                  firstAnchor: null,
-                  lastAnchor: null,
-                },
-              }
+            ? { [RULES_TABLE]: windows.subscriptionWindow(RULES_TABLE) }
             : {}),
         },
       },
@@ -362,7 +363,7 @@ export function formHarness(
     incoming(rule: string) {
       h.receive('table_viewport_delta', {
         page,
-        tableKey: 'hilosModerationRules',
+        tableKey: RULES_TABLE,
         kind: 'row_updated',
         rowKey: '1',
         row: {
@@ -374,7 +375,7 @@ export function formHarness(
     gone() {
       h.receive('table_viewport_delta', {
         page,
-        tableKey: 'hilosModerationRules',
+        tableKey: RULES_TABLE,
         kind: 'row_removed',
         rowKey: '1',
         reason: 'deleted',

@@ -9,6 +9,10 @@ import {
   type HilosRouter,
   type TableRow,
 } from '@hilos/core/base'
+import {
+  createTableWindowServer,
+  type TableWindowState,
+} from '@hilos/core/testing'
 import { vi } from 'vitest'
 import { markRaw, type Component } from 'vue'
 import { hilosRouterKey } from '../src/hilosRouterKey.js'
@@ -145,7 +149,6 @@ export function documentHarness(
   const scope = scopes.openPage(page)
   const listeners = new Map<string, Set<(frame: never) => void>>()
   const registered = new Set<string>()
-  const sendViewport = vi.fn()
   const dispatch = vi.fn()
   const routeDocument =
     (options.document as { document?: string } | undefined)?.document ?? 'terms'
@@ -163,22 +166,37 @@ export function documentHarness(
       slots: { setting: { value, defaultValue: 'freeze' } },
     },
   ]
-  const windowOf = (rows: TableRow[]) => ({
+  const windowOf = (rows: TableRow[]): TableWindowState => ({
     filter:
       tableKey === 'hilosLegalSettings' ? {} : { document: routeDocument },
     rows,
-    totalCount: rows.length,
-    totalExact: true,
-    hasRowsBefore: false,
-    hasRowsAfter: false,
-    firstAnchor: null,
-    lastAnchor: null,
     limit: 25,
-    sort:
-      tableKey === 'hilosLegalRevisions'
-        ? [{ field: 'publishedOn', direction: 'desc' }]
-        : null,
+    ...(tableKey === 'hilosLegalRevisions'
+      ? { sort: [{ field: 'publishedOn', direction: 'desc' }] }
+      : {}),
   })
+  const emit = (event: string, frame: unknown) => {
+    for (const listener of listeners.get(event) ?? []) listener(frame as never)
+  }
+  // The window server answers every window request with the rows standing then;
+  // the page answer takes the table's first window from there too.
+  const windows = createTableWindowServer({
+    page,
+    tables: {
+      [tableKey]: windowOf(
+        options.rows ??
+          (tableKey === 'hilosLegalSettings'
+            ? settingsRows(options.policy ?? 'freeze')
+            : []),
+      ),
+    },
+    deliver: (frame) =>
+      emit(
+        frame.type === 'table_window' ? 'tableWindow' : 'tableWindowRefused',
+        frame,
+      ),
+  })
+  const sendViewport = vi.fn(windows.connection.sendTableViewport)
   const data = {
     pageLabel: documentTabs.find((tab) => tab.page === page)?.label,
     pageLead: 'This page lead',
@@ -211,14 +229,7 @@ export function documentHarness(
         data,
         windows: options.refused
           ? {}
-          : {
-              [tableKey]: windowOf(
-                options.rows ??
-                  (tableKey === 'hilosLegalSettings'
-                    ? settingsRows(options.policy ?? 'freeze')
-                    : []),
-              ),
-            },
+          : { [tableKey]: windows.subscriptionWindow(tableKey) },
         refusedWindows: options.refused
           ? { [tableKey]: { errorCode: 'internal_error' } }
           : {},
@@ -261,9 +272,6 @@ export function documentHarness(
     global: { provide: { [hilosRouterKey as symbol]: router } },
     attachTo: document.body,
   })
-  const emit = (event: string, frame: unknown) => {
-    for (const listener of listeners.get(event) ?? []) listener(frame as never)
-  }
   return {
     view,
     scope,
@@ -275,11 +283,11 @@ export function documentHarness(
     dispatch,
     emit,
     tableKey,
+    /** Change the rows and send them: to the request still waiting, or unasked. */
     window(rows: TableRow[]) {
-      emit('tableWindow', {
-        type: 'table_window',
-        data: { page, tableKey, ...windowOf(rows) },
-      })
+      windows.tables[tableKey] = windowOf(rows)
+      if (windows.lastRequest(tableKey)?.answered === false) windows.answer()
+      else windows.snapshot(tableKey)
     },
     policy(value: unknown) {
       this.window(settingsRows(value))

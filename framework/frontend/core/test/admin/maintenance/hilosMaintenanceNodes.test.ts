@@ -31,6 +31,7 @@ import {
 import { ScopeManager } from '../../../src/state/ScopeManager.js'
 import { type TableRow } from '../../../src/state/TableRowsStore.js'
 import { hilosTableRowMessageCells } from '../../../src/table/tableRowMessage.js'
+import { createTableWindowServer } from '../../../src/testing/index.js'
 
 function node(
   overrides: Partial<HilosMaintenanceNodeRow> = {},
@@ -83,7 +84,19 @@ function windowData(rows: TableRow[], totalCount = rows.length) {
 function setup(page: HilosPageKey = HilosPages.MAINTENANCE_NODES) {
   const emitter = new Emitter<HilosConnectionEventMap>()
   const registered = new Map<string, TableWindowDescriptorSource>()
-  const sendTableViewport = vi.fn(() => true)
+  // The window server answers every window request with the rows standing then.
+  const windows = createTableWindowServer({
+    page,
+    deliver: (frame) => {
+      if (frame.type === 'table_window')
+        emitter.emit('tableWindow', {
+          kind: 'tableWindow',
+          data: frame.data,
+          envelope: { ...frame },
+        })
+    },
+  })
+  const sendTableViewport = vi.fn(windows.connection.sendTableViewport)
   const sendTableRendered = vi.fn(() => true)
   const sendTableFacets = vi.fn(() => true)
   const sendAction = vi.fn(() => true)
@@ -129,10 +142,15 @@ function setup(page: HilosPageKey = HilosPages.MAINTENANCE_NODES) {
     sendAction,
     listenerCount: () => listeners,
     pageWindow(rows: TableRow[], totalCount = rows.length) {
+      windows.tables.hilosMaintenanceNodes = windowData(rows, totalCount)
       const data: PageResponseWire = {
         page,
         payload: {
-          windows: { hilosMaintenanceNodes: windowData(rows, totalCount) },
+          windows: {
+            hilosMaintenanceNodes: {
+              ...windows.subscriptionWindow('hilosMaintenanceNodes'),
+            },
+          },
         },
       }
       emitter.emit('projectSignal', {
@@ -143,16 +161,8 @@ function setup(page: HilosPageKey = HilosPages.MAINTENANCE_NODES) {
       })
     },
     updateWindow(rows: TableRow[]) {
-      const data = {
-        page,
-        tableKey: 'hilosMaintenanceNodes',
-        ...windowData(rows),
-      }
-      emitter.emit('tableWindow', {
-        kind: 'tableWindow',
-        data,
-        envelope: { type: 'table_window', data },
-      })
+      windows.tables.hilosMaintenanceNodes = windowData(rows)
+      windows.snapshot('hilosMaintenanceNodes')
     },
     updateRow(overrides: Partial<HilosMaintenanceNodeRow>) {
       const row = nodeRow(overrides)

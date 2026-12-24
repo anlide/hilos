@@ -636,6 +636,7 @@ describe('HilosChangeLogTableHistoryPage', () => {
         filter: expect.objectContaining({ table: 'bot', record: ['57'] }),
       }),
     )
+    act(() => h.pushWindow())
     const plate = element('hilos-change-log-record-filter', container)
     expect(text(plate)).toContain('Only record #57')
     expect(container.textContent).not.toContain('All records of this table')
@@ -671,6 +672,7 @@ describe('HilosChangeLogTableHistoryPage', () => {
         filter: expect.objectContaining({ table: 'bot', record: ['57'] }),
       }),
     )
+    act(() => h.pushWindow())
     expect(
       text(element('hilos-change-log-record-filter', container)),
     ).toContain('Only record #57')

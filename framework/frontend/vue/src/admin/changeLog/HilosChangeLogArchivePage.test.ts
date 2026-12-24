@@ -27,6 +27,7 @@ import {
   type HilosRouter,
   type PageRouteMatch,
 } from '@hilos/core/base'
+import { createTableWindowServer } from '@hilos/core/testing'
 
 import { hilosRouterKey } from '../../hilosRouterKey.js'
 import HilosChangeLogArchivePage from './HilosChangeLogArchivePage.vue'
@@ -138,10 +139,26 @@ async function mountPage({
   const scopes = new ScopeManager()
   scopes.openPage(PAGE)
   const listeners = new Map<string, Set<Listener>>()
+  // The window server answers every window request with the rows the page opened on.
+  const windows = createTableWindowServer({
+    page: PAGE,
+    tables: {
+      [TABLE]: {
+        rows,
+        limit: 25,
+        sort: [{ field: CHANGE_LOG_BATCH_MONTH_FIELD, direction: 'desc' }],
+      },
+    },
+    deliver: (frame) =>
+      emit(
+        frame.type === 'table_window' ? 'tableWindow' : 'tableWindowRefused',
+        { data: frame.data },
+      ),
+  })
   const connection = {
     registerTableWindow: vi.fn(),
     unregisterTableWindow: vi.fn(),
-    sendTableViewport: vi.fn(() => true),
+    sendTableViewport: vi.fn(windows.connection.sendTableViewport),
     sendTableRendered: vi.fn(() => true),
     sendTableRowFocus: vi.fn(() => true),
     sendAction: vi.fn<HilosConnection['sendAction']>().mockReturnValue(true),
@@ -184,21 +201,7 @@ async function mountPage({
     data: {
       page: PAGE,
       payload: {
-        windows: {
-          [TABLE]: {
-            filter: {},
-            rows,
-            totalCount: rows.length,
-            totalExact: true,
-            hasRowsBefore: false,
-            hasRowsAfter: false,
-            firstAnchor: null,
-            lastAnchor: null,
-            offset: 0,
-            limit: 25,
-            sort: [{ field: CHANGE_LOG_BATCH_MONTH_FIELD, direction: 'desc' }],
-          },
-        },
+        windows: { [TABLE]: windows.subscriptionWindow(TABLE) },
       },
     },
   })

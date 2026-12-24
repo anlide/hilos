@@ -11,6 +11,7 @@ import {
   resolveHilosPath,
 } from '@hilos/core/base'
 import type { HilosCommunicationsContext } from '@hilos/core/admin/communications'
+import { createTableWindowServer } from '@hilos/core/testing'
 import type {
   HilosConnection,
   HilosRouter,
@@ -68,8 +69,6 @@ const SMS_CHANNEL: ChannelSlot = {
   missingFields: 0,
 }
 
-type Listener = (signal: { data: unknown }) => void
-
 function seededContext(channel: ChannelSlot): {
   context: HilosCommunicationsContext
   sent: Array<{
@@ -80,53 +79,21 @@ function seededContext(channel: ChannelSlot): {
 } {
   const scopes = new ScopeManager()
   scopes.openPage(HilosPages.COMMUNICATIONS)
-  const windowListeners = new Set<Listener>()
-  const serveWindow = (): void => {
-    const data = {
-      page: HilosPages.COMMUNICATIONS,
-      tableKey: TABLE,
-      rows: [{ rowKey: channel.channel, slots: { channel } }],
-      totalCount: 1,
-      totalExact: true,
-      firstAnchor: null,
-      lastAnchor: null,
-      offset: 0,
-      limit: 10,
-      hasRowsBefore: false,
-      hasRowsAfter: false,
-      sort: [],
-    }
-    for (const listener of windowListeners) {
-      listener({ data })
-    }
-  }
+  // The window server answers every window request with the one channel.
+  const windows = createTableWindowServer({
+    page: HilosPages.COMMUNICATIONS,
+    tables: {
+      [TABLE]: {
+        rows: [{ rowKey: channel.channel, slots: { channel } }],
+        limit: 10,
+      },
+    },
+  })
 
   const connection = {
-    registerTableWindow(tableKey: string): void {
-      if (tableKey === TABLE) {
-        serveWindow()
-      }
-    },
-    unregisterTableWindow(): void {},
-    tableWindowDescriptors: () => ({}),
-    sendTableViewport(_page: string, tableKey: string): boolean {
-      if (tableKey === TABLE) {
-        serveWindow()
-      }
-
-      return true
-    },
+    ...windows.connection,
     sendTableRendered(): boolean {
       return true
-    },
-    on(event: string, listener: Listener): () => void {
-      if (event === 'tableWindow') {
-        windowListeners.add(listener)
-
-        return () => windowListeners.delete(listener)
-      }
-
-      return () => {}
     },
   } as unknown as HilosConnection
 

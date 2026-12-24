@@ -12,6 +12,10 @@ import type {
   HilosRouter,
   PageRouteMatch,
 } from '@hilos/core/base'
+import {
+  createTableWindowServer,
+  type TableWindowRequest,
+} from '@hilos/core/testing'
 
 import { HilosLogsKeysPage } from '../src/admin/logs/HilosLogsKeysPage.js'
 import { HilosRouterContext } from '../src/hilosRouterContext.js'
@@ -63,39 +67,25 @@ function makeConnection(): {
   pushHeader: (frame: HilosLogKeysHeader) => void
   pushEmptyWindow: () => void
   pushWindow: (rows: Record<string, unknown>[]) => void
-  filters: Record<string, unknown>[]
+  requests: readonly TableWindowRequest[]
 } {
   const projectListeners: ((signal: {
     type: string
     data: unknown
   }) => void)[] = []
-  const windowListeners: ((signal: { data: unknown }) => void)[] = []
-  const filters: Record<string, unknown>[] = []
+  // The window server opens the table empty and answers every window request with
+  // the rows standing then.
+  const opened = {
+    limit: 25,
+    sort: [{ field: 'bytes', direction: 'desc' }],
+  } as const
+  const windows = createTableWindowServer({
+    page: HilosPages.LOGS_KEYS,
+    tables: { hilosLogKeys: { ...opened, rows: [] } },
+  })
   const connection = {
+    ...windows.connection,
     on(event: string, listener: (signal: never) => void): () => void {
-      if (event === 'projectSignal')
-        listener({
-          type: 'page_response',
-          data: {
-            page: HilosPages.LOGS_KEYS,
-            payload: {
-              windows: {
-                hilosLogKeys: {
-                  filter: {},
-                  rows: [],
-                  totalCount: 0,
-                  totalExact: true,
-                  hasRowsBefore: false,
-                  hasRowsAfter: false,
-                  limit: 25,
-                  sort: [{ field: 'bytes', direction: 'desc' }],
-                  firstAnchor: null,
-                  lastAnchor: null,
-                },
-              },
-            },
-          },
-        } as never)
       if (event === 'projectSignal') {
         projectListeners.push(
           listener as unknown as (signal: {
@@ -104,47 +94,22 @@ function makeConnection(): {
           }) => void,
         )
       }
-      if (event === 'tableWindow') {
-        windowListeners.push(
-          listener as unknown as (signal: { data: unknown }) => void,
-        )
-      }
 
-      return () => {}
+      return windows.connection.on(event, listener)
     },
     sendTableFacets(): void {},
     sendTableRendered(): void {},
-    registerTableWindow(): void {},
-    unregisterTableWindow(): void {},
-    tableWindowDescriptors: () => ({}),
-    sendTableViewport(
-      page: string,
-      tableKey: string,
-      descriptor: { filter?: Record<string, unknown> },
-    ): void {
-      filters.push(descriptor.filter ?? {})
-    },
   } as unknown as HilosConnection
 
   const pushWindow = (rows: Record<string, unknown>[]): void => {
-    act(() => {
-      for (const listener of windowListeners) {
-        listener({
-          data: {
-            page: HilosPages.LOGS_KEYS,
-            tableKey: 'hilosLogKeys',
-            rows: rows.map((slot) => ({
-              rowKey: String(slot.rowKey),
-              slots: { stream: slot },
-            })),
-            totalCount: rows.length,
-            hasRowsBefore: false,
-            hasRowsAfter: false,
-            sort: [],
-          },
-        })
-      }
-    })
+    windows.tables.hilosLogKeys = {
+      ...opened,
+      rows: rows.map((slot) => ({
+        rowKey: String(slot.rowKey),
+        slots: { stream: slot },
+      })),
+    }
+    act(() => windows.snapshot('hilosLogKeys'))
   }
 
   return {
@@ -158,7 +123,7 @@ function makeConnection(): {
     },
     pushEmptyWindow: () => pushWindow([]),
     pushWindow,
-    filters,
+    requests: windows.requests,
   }
 }
 
@@ -210,7 +175,7 @@ describe('HilosLogsKeysPage', () => {
   afterEach(cleanup)
 
   it('names the stream node and filter choice while opening and filtering by id', () => {
-    const { connection, pushHeader, pushWindow, filters } = makeConnection()
+    const { connection, pushHeader, pushWindow, requests } = makeConnection()
     const container = mountPage(connection)
     pushHeader(header({ nodes: [{ nodeId: 'node-1', nodeName: 'North' }] }))
     pushWindow([
@@ -235,7 +200,7 @@ describe('HilosLogsKeysPage', () => {
     const choice = byId(filter, 'hilos-dropdown-option-0')!
     expect(choice.textContent).toBe('North (node-1)')
     fireEvent.click(choice)
-    expect(filters.at(-1)).toEqual({ node: 'node-1' })
+    expect(requests.at(-1)?.filter).toEqual({ node: 'node-1' })
   })
 
   it('waits rather than reporting a fault before any picture arrives', () => {
@@ -314,7 +279,7 @@ describe('HilosLogsKeysPage', () => {
   })
 
   it('sends the class switch to the server as a filter, never narrowing locally', () => {
-    const { connection, filters } = makeConnection()
+    const { connection, requests } = makeConnection()
     const container = mountPage(connection)
 
     const control = byId(container, 'hilos-table-filter-class') as HTMLElement
@@ -326,7 +291,7 @@ describe('HilosLogsKeysPage', () => {
         '[data-id="hilos-dropdown-option-2"]',
       ) as HTMLElement,
     )
-    expect(filters.at(-1)).toEqual({ class: 'worker' })
+    expect(requests.at(-1)?.filter).toEqual({ class: 'worker' })
 
     fireEvent.click(
       control.querySelector('[data-id="hilos-dropdown-toggle"]') as HTMLElement,
@@ -336,7 +301,7 @@ describe('HilosLogsKeysPage', () => {
         '[data-id="hilos-dropdown-option-0"]',
       ) as HTMLElement,
     )
-    expect(filters.at(-1)).toEqual({ class: 'daemon' })
+    expect(requests.at(-1)?.filter).toEqual({ class: 'daemon' })
   })
 
   /**

@@ -40,7 +40,6 @@ import type {
 import { HilosChangeLogPage } from '../src/admin/changeLog/HilosChangeLogPage.js'
 import { HilosRouterContext } from '../src/hilosRouterContext.js'
 
-const TABLE = 'hilosChangeLogFeed'
 const OVERVIEW: HilosChangeLogOverview = {
   journalEntries: 12,
   journalBytes: 2048,
@@ -215,14 +214,10 @@ type Listener = (signal: {
   data: Record<string, unknown>
 }) => void
 
-function harness(
-  overview: HilosChangeLogOverview | null = OVERVIEW,
-  rows: Array<{ rowKey: string; slots: Record<string, unknown> }> = [],
-) {
+function harness(overview: HilosChangeLogOverview | null = OVERVIEW) {
   const scopes = new ScopeManager()
   const scope = scopes.openPage(HilosPages.CHANGE_LOG)
   scope.data.set(CHANGE_LOG_OVERVIEW_SECTION, overview)
-  const listeners = new Set<Listener>()
   const projectSignals = new Set<Listener>()
   const connection = {
     registerTableWindow: vi.fn(),
@@ -235,10 +230,6 @@ function harness(
       return true
     },
     on(event: string, listener: Listener): () => void {
-      if (event === 'tableWindow') {
-        listeners.add(listener)
-        return () => listeners.delete(listener)
-      }
       if (event === 'projectSignal') {
         projectSignals.add(listener)
         return () => projectSignals.delete(listener)
@@ -253,23 +244,6 @@ function harness(
       connection as unknown as HilosChangeLogReceiptContext['connection'],
     scopes,
     actions,
-  }
-  function pushWindow(nextRows = rows) {
-    const data = {
-      page: HilosPages.CHANGE_LOG,
-      tableKey: TABLE,
-      rows: nextRows,
-      totalCount: nextRows.length,
-      totalExact: true,
-      firstAnchor: null,
-      lastAnchor: null,
-      offset: 0,
-      limit: 25,
-      hasRowsBefore: false,
-      hasRowsAfter: false,
-      sort: [],
-    }
-    for (const listener of listeners) listener({ data })
   }
   function viewMode() {
     bindSessionScope(context.connection, scopes)
@@ -290,7 +264,6 @@ function harness(
   }
   return {
     context,
-    pushWindow,
     source,
     connection,
     updateOverview,
@@ -300,7 +273,7 @@ function harness(
 }
 
 /**
- * Mount the page inside a navigator and answer its feed window.
+ * Mount the page inside a navigator.
  *
  * @param h The harness whose context the page is mounted with.
  * @param r The navigator the page reads.
@@ -317,9 +290,7 @@ function mountPage(
       <HilosChangeLogPage context={h.context} />
     </HilosRouterContext.Provider>
   )
-  const result = render(strict ? <StrictMode>{tree}</StrictMode> : tree)
-  act(() => h.pushWindow())
-  return result
+  return render(strict ? <StrictMode>{tree}</StrictMode> : tree)
 }
 
 function startEdit() {

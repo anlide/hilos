@@ -9,7 +9,6 @@ import { setImmediate } from 'node:timers/promises'
 
 import { TestBed, type ComponentFixture } from '@angular/core/testing'
 import {
-  type TableViewportController,
   ActionLifecycle,
   HILOS_VIEW_MODE_STRIP_TEXT_ID,
   HilosPages,
@@ -26,9 +25,9 @@ import type {
   HilosRouter,
   PageRouteMatch,
   ProjectSignal,
-  TableViewportDescriptor,
 } from '@hilos/core/base'
 import type { HilosSettingsContext } from '@hilos/core/admin/settings'
+import { createTableWindowServer } from '@hilos/core/testing'
 import { registerSettingsConfirmationCases } from '../../test-support/settingsConfirmationCases.js'
 import { HIDDEN_VALUE } from '@hilos/core/base'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -123,67 +122,31 @@ function seededContext(initial: SettingSlot[]): {
   const focus: string[] = []
   const scopes = new ScopeManager()
   scopes.openPage(HilosPages.SETTINGS)
-  const windowListeners = new Set<(signal: { data: unknown }) => void>()
   const deltaListeners = new Set<(signal: { data: unknown }) => void>()
-  const serveWindow = (
-    page: string = HilosPages.SETTINGS,
-    tableKey: string = 'settings',
-    descriptor?: TableViewportDescriptor,
-  ): void => {
-    const search = String(descriptor?.filter.search ?? '')
-    const shown = rows.filter((row) => row.key.includes(search))
-    const data = {
-      page,
-      tableKey,
-      requestId: descriptor?.requestId,
-      rows: shown.map((settings) => ({
-        rowKey: settings.key,
-        slots: { settings },
-      })),
-      totalCount: shown.length,
-      totalExact: true,
-      firstAnchor: null,
-      lastAnchor: null,
-      offset: 0,
-      limit: 10,
-      hasRowsBefore: false,
-      hasRowsAfter: false,
-      sort: [],
-    }
-    for (const listener of windowListeners) {
-      listener({ data })
-    }
-  }
+  // The window server answers every window request with the rows standing then,
+  // narrowed by the search the request carries.
+  const windows = createTableWindowServer({
+    page: HilosPages.SETTINGS,
+    tables: {
+      settings: (request) => {
+        const search = String(request?.filter.search ?? '')
+
+        return {
+          rows: rows
+            .filter((row) => row.key.includes(search))
+            .map((settings) => ({
+              rowKey: settings.key,
+              slots: { settings },
+            })),
+          limit: 10,
+        }
+      },
+    },
+  })
 
   const connection = {
-    registerTableWindow(
-      _key: string,
-      controller: TableViewportController<unknown>,
-    ): void {
-      controller.ingestSubscriptionWindow(
-        rows.map((settings) => ({ rowKey: settings.key, slots: { settings } })),
-        rows.length,
-        true,
-        null,
-        null,
-        10,
-        undefined,
-        {},
-        [],
-      )
-    },
+    ...windows.connection,
     sendTableRendered: () => true,
-    unregisterTableWindow(): void {},
-    tableWindowDescriptors: () => ({}),
-    sendTableViewport(
-      page: string,
-      tableKey: string,
-      descriptor: TableViewportDescriptor,
-    ): boolean {
-      serveWindow(page, tableKey, descriptor)
-
-      return true
-    },
     sendTableRowFocus(page: string, tableKey: string, rowKey: string): boolean {
       focus.push(rowKey)
 
@@ -193,18 +156,13 @@ function seededContext(initial: SettingSlot[]): {
       event: string,
       listener: (signal: { data: unknown }) => void,
     ): () => void {
-      if (event === 'tableWindow') {
-        windowListeners.add(listener)
-
-        return () => windowListeners.delete(listener)
-      }
       if (event === 'tableViewportDelta') {
         deltaListeners.add(listener)
 
         return () => deltaListeners.delete(listener)
       }
 
-      return () => {}
+      return windows.connection.on(event, listener)
     },
   }
   const sent: Array<{

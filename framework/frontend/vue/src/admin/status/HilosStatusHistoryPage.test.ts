@@ -105,21 +105,17 @@ async function page(viewer = false) {
       data: unknown = catalog,
       filter = {},
     ) {
+      h.windows.tables.hilosStatusHistory = {
+        rows,
+        limit: 25,
+        sort: [{ field: 'startedAt', direction: 'desc' }],
+        filter,
+      }
       answer({
         data: { statusHistory: data },
         windows: {
-          hilosStatusHistory: {
-            rows,
-            totalCount: rows.length,
-            totalExact: true,
-            hasRowsBefore: false,
-            hasRowsAfter: false,
-            firstAnchor: null,
-            lastAnchor: null,
-            limit: 25,
-            sort: [{ field: 'startedAt', direction: 'desc' }],
-            filter,
-          },
+          hilosStatusHistory:
+            h.windows.subscriptionWindow('hilosStatusHistory'),
         },
       })
     },
@@ -272,6 +268,8 @@ describe('HilosStatusHistoryPage', () => {
         },
       }),
     ])
+    // The sorted window waits: the rows on screen are the ones the table keeps.
+    const answerAgain = h.windows.hold()
     await h.wrapper
       .get('[data-id="hilos-table-sort-startedAt"]')
       .trigger('click')
@@ -283,6 +281,8 @@ describe('HilosStatusHistoryPage', () => {
       }),
     ])
     expect(h.wrapper.get('table').text()).toContain('Saved service')
+    h.windows.answer()
+    answerAgain()
     h.delta({ kind: 'row_removed', rowKey: maintenance.id, reason: 'deleted' })
     h.delta({
       kind: 'row_updated',

@@ -14,12 +14,17 @@ import {
   type HilosDaemonHttpSummary,
   type HilosDaemonNodeHeading,
 } from '@hilos/core/admin/daemon'
+import {
+  createTableWindowServer,
+  type TableWindowState,
+} from '@hilos/core/testing'
 import { describe, expect, it, vi } from 'vitest'
 import { markRaw, nextTick } from 'vue'
 
 import HilosDaemonHttpServerPage from './HilosDaemonHttpServerPage.vue'
 import { hilosRouterKey } from '../../hilosRouterKey.js'
 
+const TABLE = 'hilosDaemonHttpRoutes'
 const LIVE_HEADING: HilosDaemonNodeHeading = {
   clustered: true,
   name: null,
@@ -97,7 +102,17 @@ function harness(diagramBuilt = false, nodeId = 'n1') {
   const listeners = new Map<string, Set<Listener>>()
   const activeWindows = new Map<string, unknown>()
   const lifecycle: string[] = []
-  const sendViewport = vi.fn()
+  // The window server answers every window request with the rows standing then.
+  const windows = createTableWindowServer({
+    page: HilosPages.DAEMON_HTTP_SERVER,
+    tables: { [TABLE]: windowState([]) },
+    deliver: (frame) =>
+      emit(
+        frame.type === 'table_window' ? 'tableWindow' : 'tableWindowRefused',
+        { data: frame.data },
+      ),
+  })
+  const sendViewport = vi.fn(windows.connection.sendTableViewport)
   const connection = {
     on(event: string, listener: Listener): () => void {
       const group = listeners.get(event) ?? new Set<Listener>()
@@ -133,20 +148,13 @@ function harness(diagramBuilt = false, nodeId = 'n1') {
     }
   }
 
-  function windowData(rows: Record<string, unknown>[]) {
+  function windowState(rows: Record<string, unknown>[]): TableWindowState {
     return {
       rows: rows.map((row) => ({
         rowKey: String(row.rowKey),
         slots: { route: row },
       })),
-      totalCount: rows.length,
-      totalExact: true,
-      hasRowsBefore: false,
-      hasRowsAfter: false,
       limit: 25,
-      sort: [],
-      firstAnchor: null,
-      lastAnchor: null,
       rowsBefore: 0,
     }
   }
@@ -164,6 +172,7 @@ function harness(diagramBuilt = false, nodeId = 'n1') {
     ): void {
       const data = { node, http }
       ingest(scopes.page()!, { data })
+      if (rows !== undefined) windows.tables[TABLE] = windowState(rows)
       emit('projectSignal', {
         type: 'page_response',
         data: {
@@ -172,30 +181,16 @@ function harness(diagramBuilt = false, nodeId = 'n1') {
             data,
             ...(rows === undefined
               ? {}
-              : { windows: { hilosDaemonHttpRoutes: windowData(rows) } }),
+              : {
+                  windows: { [TABLE]: windows.subscriptionWindow(TABLE) },
+                }),
           },
         },
       })
-      // The cold window installs the node filter and requests its own viewport;
-      // answer that request as the existing HTTP table does on the wire.
-      if (rows !== undefined) {
-        emit('tableWindow', {
-          data: {
-            page: HilosPages.DAEMON_HTTP_SERVER,
-            tableKey: 'hilosDaemonHttpRoutes',
-            ...windowData(rows),
-          },
-        })
-      }
     },
     window(rows: Record<string, unknown>[]): void {
-      emit('tableWindow', {
-        data: {
-          page: HilosPages.DAEMON_HTTP_SERVER,
-          tableKey: 'hilosDaemonHttpRoutes',
-          ...windowData(rows),
-        },
-      })
+      windows.tables[TABLE] = windowState(rows)
+      windows.snapshot(TABLE)
     },
     selectNode(nextNodeId: string): void {
       currentRoute.set({

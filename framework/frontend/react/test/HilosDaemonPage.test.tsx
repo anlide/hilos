@@ -264,24 +264,6 @@ function harness(
     listeners,
     initialListenerCount,
     controller: () => register.mock.calls[0]![1],
-    window: (rows: readonly TableRow[], requestId?: string) =>
-      emit('tableWindow', {
-        data: {
-          ...(requestId === undefined ? {} : { requestId }),
-          page: HilosPages.DAEMON,
-          tableKey: 'hilosDaemonPlacement',
-          rows,
-          totalCount: rows.length,
-          totalExact: true,
-          firstAnchor: null,
-          lastAnchor: null,
-          limit: 25,
-          hasRowsBefore: false,
-          hasRowsAfter: false,
-          sort: [],
-          rowsBefore: 0,
-        },
-      }),
   }
 }
 

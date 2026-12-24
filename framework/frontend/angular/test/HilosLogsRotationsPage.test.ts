@@ -34,14 +34,19 @@ import {
   type HilosRouter,
   type PageRouteMatch,
   type ProjectSignal,
-  type TableViewportDescriptor,
 } from '@hilos/core/base'
 import { formatMoment } from '@hilos/core/base'
+import {
+  createTableWindowServer,
+  type TableWindowRequest,
+} from '@hilos/core/testing'
 import { afterEach, describe, expect, it } from 'vitest'
 
 import { HilosLogsRotationsPage } from '../src/admin/logs/HilosLogsRotationsPage.js'
 import { HILOS_ROUTER } from '../src/hilosRouterToken.js'
 import { bindTestTimeZone } from './timeZoneTestHarness.js'
+
+const TABLE = 'hilosLogRotations'
 
 /** A header as the page answers a subscription with it. */
 function header(
@@ -107,11 +112,12 @@ function router(
  * page's own header, and the window of the rotations table. The window matters
  * even when it is empty — until one arrives the table is loading.
  *
- * @returns The connection, the descriptors it was sent, and the pushes a case drives it with.
+ * @returns The connection, the window requests it took, and the pushes a case drives it with.
  */
 function makeConnection(): {
   connection: HilosConnection
-  sent: TableViewportDescriptor[]
+  sent: readonly TableWindowRequest[]
+  hold: () => void
   focus: string[]
   pushHeader: (frame: HilosLogRotationsHeader) => void
   pushWindow: (rows: Record<string, unknown>[]) => void
@@ -123,35 +129,32 @@ function makeConnection(): {
     type: string
     data: unknown
   }) => void)[] = []
-  const windowListeners: ((signal: { data: unknown }) => void)[] = []
   const deltaListeners: ((signal: { data: unknown }) => void)[] = []
-  const sent: TableViewportDescriptor[] = []
+  // The window server opens the table empty and answers every window request with
+  // the rows standing then, only the due ones when the request asks for those.
+  let batches: Record<string, unknown>[] = []
+  const windows = createTableWindowServer({
+    page: HilosPages.LOGS_ROTATIONS,
+    tables: {
+      [TABLE]: (request) => ({
+        rows: batches
+          .filter(
+            ({ retentionState }) =>
+              request?.filter.state !== 'due' || retentionState === 'due',
+          )
+          .map((slot) => ({
+            rowKey: String(slot.rowKey),
+            slots: { batch: slot },
+          })),
+        limit: 25,
+        sort: [{ field: 'batchAt', direction: 'desc' }],
+      }),
+    },
+  })
   const focus: string[] = []
   const connection = {
+    ...windows.connection,
     on(event: string, listener: (signal: never) => void): () => void {
-      if (event === 'projectSignal')
-        listener({
-          type: 'page_response',
-          data: {
-            page: HilosPages.LOGS_ROTATIONS,
-            payload: {
-              windows: {
-                hilosLogRotations: {
-                  filter: {},
-                  rows: [],
-                  totalCount: 0,
-                  totalExact: true,
-                  hasRowsBefore: false,
-                  hasRowsAfter: false,
-                  limit: 25,
-                  sort: [{ field: 'batchAt', direction: 'desc' }],
-                  firstAnchor: null,
-                  lastAnchor: null,
-                },
-              },
-            },
-          },
-        } as never)
       if (event === 'projectSignal') {
         projectListeners.push(
           listener as unknown as (signal: {
@@ -160,28 +163,13 @@ function makeConnection(): {
           }) => void,
         )
       }
-      if (event === 'tableWindow') {
-        windowListeners.push(
-          listener as unknown as (signal: { data: unknown }) => void,
-        )
-      }
       if (event === 'tableViewportDelta') {
         deltaListeners.push(
           listener as unknown as (signal: { data: unknown }) => void,
         )
       }
 
-      return () => {}
-    },
-    registerTableWindow(): void {},
-    unregisterTableWindow(): void {},
-    tableWindowDescriptors: () => ({}),
-    sendTableViewport(
-      _page: string,
-      _tableKey: string,
-      descriptor: TableViewportDescriptor,
-    ): void {
-      sent.push(descriptor)
+      return windows.connection.on(event, listener)
     },
     sendTableRowFocus(
       _page: string,
@@ -202,14 +190,15 @@ function makeConnection(): {
 
   return {
     connection,
-    sent,
+    sent: windows.requests,
+    hold: windows.hold,
     focus,
     pushFocusedChange(row?: Record<string, unknown>): void {
       for (const listener of deltaListeners) {
         listener({
           data: {
             page: HilosPages.LOGS_ROTATIONS,
-            tableKey: 'hilosLogRotations',
+            tableKey: TABLE,
             kind: 'row_removed',
             rowKey: 'node-1:1800000000',
             reason: row === undefined ? 'deleted' : 'left_set',
@@ -223,29 +212,14 @@ function makeConnection(): {
     // The window the page's own answer carries — every batch, whatever the address
     // named, because the page declares the table and not the route's filter.
     pushPageWindow(rows: Record<string, unknown>[]): void {
+      batches = rows
       for (const listener of projectListeners) {
         listener({
           type: SIGNAL_TYPE_PAGE_RESPONSE,
           data: {
             page: HilosPages.LOGS_ROTATIONS,
             payload: {
-              windows: {
-                hilosLogRotations: {
-                  filter: {},
-                  rows: rows.map((slot) => ({
-                    rowKey: String(slot.rowKey),
-                    slots: { batch: slot },
-                  })),
-                  sort: [{ field: 'batchAt', direction: 'desc' }],
-                  limit: 25,
-                  totalCount: rows.length,
-                  totalExact: true,
-                  hasRowsBefore: false,
-                  hasRowsAfter: false,
-                  firstAnchor: null,
-                  lastAnchor: null,
-                },
-              },
+              windows: { [TABLE]: windows.subscriptionWindow(TABLE) },
             },
           },
         })
@@ -261,7 +235,7 @@ function makeConnection(): {
         listener({
           data: {
             page: HilosPages.LOGS_ROTATIONS,
-            tableKey: 'hilosLogRotations',
+            tableKey: TABLE,
             kind: 'row_updated',
             rowKey: String(row.rowKey),
             row: { rowKey: String(row.rowKey), slots: { batch: row } },
@@ -270,23 +244,8 @@ function makeConnection(): {
       }
     },
     pushWindow(rows: Record<string, unknown>[]): void {
-      for (const listener of windowListeners) {
-        listener({
-          data: {
-            page: HilosPages.LOGS_ROTATIONS,
-            tableKey: 'hilosLogRotations',
-            rows: rows.map((slot) => ({
-              rowKey: String(slot.rowKey),
-              slots: { batch: slot },
-            })),
-            totalCount: rows.length,
-            limit: 25,
-            hasRowsBefore: false,
-            hasRowsAfter: false,
-            sort: [],
-          },
-        })
-      }
+      batches = rows
+      windows.snapshot(TABLE)
     },
   }
 }
@@ -1041,7 +1000,9 @@ describe('HilosLogsRotationsPage', () => {
   })
 
   it('opens on Awaiting carry-off when entered by the awaiting address', () => {
-    const { connection, sent, pushPageWindow } = makeConnection()
+    const { connection, sent, hold, pushPageWindow } = makeConnection()
+    // The awaiting window stays on its way: an answer would replace the page's rows.
+    hold()
     const fixture = mountPage(
       connection,
       makeActions().actions,

@@ -13,6 +13,7 @@ import {
   type WebSocketLike,
 } from '@hilos/core/base'
 import { type HilosModerationKindRow } from '@hilos/core/admin/moderation'
+import { createTableWindowServer } from '@hilos/core/testing'
 
 import { readTextWithoutAriaHidden } from '../../../../test/breadcrumb.js'
 import HilosModerationKindPage from './HilosModerationKindPage.vue'
@@ -47,8 +48,18 @@ async function harness(
   const first = { ...initial, ...patch }
   const listeners = new Map<string, (event: { data?: unknown }) => void>()
   const sent: Array<Record<string, unknown>> = []
+  // The window server reads the socket: it answers every window request with the
+  // rows the last page answer declared.
+  const windows = createTableWindowServer({
+    page: PAGE,
+    deliver: (frame) => receive(frame.type, frame.data),
+  })
   const socket: WebSocketLike = {
-    send: (text) => sent.push(JSON.parse(String(text))),
+    send: (text) => {
+      const frame = JSON.parse(String(text)) as Record<string, unknown>
+      sent.push(frame)
+      windows.receive(frame)
+    },
     close: () => {},
     addEventListener: (event, listener) => listeners.set(event, listener),
   }
@@ -92,6 +103,11 @@ async function harness(
     listeners.get('message')?.({ data: JSON.stringify({ type, data }) })
   }
   function answer(row: HilosModerationKindRow = first): void {
+    windows.tables[TABLE] = {
+      rows: [{ rowKey: row.kind, slots: { kind: row } }],
+      limit: 1,
+      filter: { kind: row.kind },
+    }
     receive('page_response', {
       page: PAGE,
       payload: {
@@ -118,18 +134,7 @@ async function harness(
           pageChildren: [],
         },
         windows: {
-          [TABLE]: {
-            filter: { kind: row.kind },
-            rows: [{ rowKey: row.kind, slots: { kind: row } }],
-            sort: [],
-            limit: 1,
-            totalCount: 1,
-            totalExact: true,
-            hasRowsBefore: false,
-            hasRowsAfter: false,
-            firstAnchor: null,
-            lastAnchor: null,
-          },
+          [TABLE]: windows.subscriptionWindow(TABLE),
         },
       },
     })

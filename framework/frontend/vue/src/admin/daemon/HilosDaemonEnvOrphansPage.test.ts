@@ -12,11 +12,14 @@ import {
   type PageRouteMatch,
 } from '@hilos/core/base'
 import { DAEMON_ENV_NODE_SILENT_DATA } from '@hilos/core/admin/daemon'
+import { createTableWindowServer } from '@hilos/core/testing'
 import { describe, expect, it, vi } from 'vitest'
 import { markRaw, nextTick } from 'vue'
 
 import HilosDaemonEnvOrphansPage from './HilosDaemonEnvOrphansPage.vue'
 import { hilosRouterKey } from '../../hilosRouterKey.js'
+
+const TABLE = 'hilosDaemonEnvOrphans'
 
 function harness(nodeId = 'n1') {
   const scopes = markRaw(new ScopeManager())
@@ -48,6 +51,16 @@ function harness(nodeId = 'n1') {
   const listeners = new Map<string, Set<Listener>>()
   const activeWindows = new Map<string, unknown>()
   const lifecycle: string[] = []
+  // The window server answers every window request with the rows standing then.
+  const windows = createTableWindowServer({
+    page: HilosPages.DAEMON_ENV_ORPHANS,
+    tables: { [TABLE]: { rows: [], limit: 25 } },
+    deliver: (frame) =>
+      emit(
+        frame.type === 'table_window' ? 'tableWindow' : 'tableWindowRefused',
+        { data: frame.data },
+      ),
+  })
   const connection = {
     on(event: string, listener: Listener): () => void {
       const group = listeners.get(event) ?? new Set<Listener>()
@@ -66,7 +79,7 @@ function harness(nodeId = 'n1') {
       lifecycle.push(`unregister:${tableKey}`)
     },
     tableWindowDescriptors: () => ({}),
-    sendTableViewport: vi.fn(),
+    sendTableViewport: windows.connection.sendTableViewport,
     sendTableRendered: vi.fn(),
   } as unknown as HilosConnection
   const view = mount(HilosDaemonEnvOrphansPage, {
@@ -77,24 +90,6 @@ function harness(nodeId = 'n1') {
 
   function emit(event: string, signal: { type?: string; data: unknown }): void {
     for (const listener of listeners.get(event) ?? []) listener(signal)
-  }
-
-  function window(rows: Record<string, unknown>[]) {
-    return {
-      rows: rows.map((row) => ({
-        rowKey: String(row.key),
-        slots: { orphan: row },
-      })),
-      totalCount: rows.length,
-      totalExact: true,
-      hasRowsBefore: false,
-      hasRowsAfter: false,
-      limit: 25,
-      sort: [],
-      firstAnchor: null,
-      lastAnchor: null,
-      rowsBefore: 0,
-    }
   }
 
   return {
@@ -114,22 +109,22 @@ function harness(nodeId = 'n1') {
         },
       }
       ingest(scopes.page()!, { data })
-      const opened = window(rows)
+      windows.tables[TABLE] = {
+        rows: rows.map((row) => ({
+          rowKey: String(row.key),
+          slots: { orphan: row },
+        })),
+        limit: 25,
+        rowsBefore: 0,
+      }
       emit('projectSignal', {
         type: 'page_response',
         data: {
           page: HilosPages.DAEMON_ENV_ORPHANS,
           payload: {
             data,
-            windows: { hilosDaemonEnvOrphans: opened },
+            windows: { [TABLE]: windows.subscriptionWindow(TABLE) },
           },
-        },
-      })
-      emit('tableWindow', {
-        data: {
-          page: HilosPages.DAEMON_ENV_ORPHANS,
-          tableKey: 'hilosDaemonEnvOrphans',
-          ...opened,
         },
       })
     },

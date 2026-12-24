@@ -109,6 +109,13 @@ vocabulary comes from its owner; checked values remain explicit examples under
 [Magic Values — Tests](../code-style/magic-values.md#tests). Do not invent a
 local page or error-code dictionary for the shared fixture.
 
+A page test whose table sends a window request answers it only through the
+shared window server, `createTableWindowServer` from `@hilos/core/testing`: it
+answers a request with that request's `requestId`, if it carries one, and sends
+the first window and a `snapshot()` without one; only `hold()` leaves a request
+waiting. Do not write a local stub that hands a window out itself. Checked
+automatically: `TEST-TABLE-WINDOW-FAKE`.
+
 #### Rollout
 
 HIL-1787 records this decision and the following proposal for later work. It

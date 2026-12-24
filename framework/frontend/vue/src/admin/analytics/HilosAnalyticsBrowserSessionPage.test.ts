@@ -15,6 +15,7 @@ import {
   formatAnalyticsTime,
   type HilosAnalyticsActionRow,
 } from '@hilos/core/admin/analytics'
+import { createTableWindowServer } from '@hilos/core/testing'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { markRaw, nextTick } from 'vue'
 
@@ -63,7 +64,18 @@ function harness(param: string | undefined = '57', icon = OWNER.icon) {
     string,
     TableViewportController<HilosAnalyticsActionRow>
   >()
-  const sendTableViewport = vi.fn(() => true)
+  // The page opens empty and asks for its own subject: the request waits until
+  // window() answers it or refuseWindow() refuses it.
+  const windows = createTableWindowServer({
+    page: PAGE,
+    deliver: (frame) =>
+      emit(
+        frame.type === 'table_window' ? 'tableWindow' : 'tableWindowRefused',
+        frame.data,
+      ),
+  })
+  windows.hold()
+  const sendTableViewport = vi.fn(windows.connection.sendTableViewport)
   const unregisterTableWindow = vi.fn((key: string) => registered.delete(key))
   let heldPageResponse: Parameters<Listener>[0] | undefined
   const connection = {
@@ -153,53 +165,32 @@ function harness(param: string | undefined = '57', icon = OWNER.icon) {
       })
     },
     coldWindow() {
+      windows.tables[TABLE] = {
+        rows: [],
+        limit: 25,
+        rowsBefore: 0,
+        sort: [{ field: 'createdTs', direction: 'asc' }],
+      }
       emit(
         'projectSignal',
         {
           page: PAGE,
-          payload: {
-            windows: {
-              [TABLE]: {
-                filter: {},
-                rows: [],
-                limit: 25,
-                totalCount: 0,
-                totalExact: true,
-                hasRowsBefore: false,
-                hasRowsAfter: false,
-                firstAnchor: null,
-                lastAnchor: null,
-                rowsBefore: 0,
-                sort: [{ field: 'createdTs', direction: 'asc' }],
-              },
-            },
-          },
+          payload: { windows: { [TABLE]: windows.subscriptionWindow(TABLE) } },
         },
         'page_response',
       )
     },
     window(actions: Record<string, unknown>[], rowKey = '9') {
-      emit('tableWindow', {
-        page: PAGE,
-        tableKey: TABLE,
+      windows.tables[TABLE] = {
         rows: actions.map((action) => ({ rowKey, slots: { action } })),
-        totalCount: actions.length,
-        totalExact: true,
         limit: 25,
-        hasRowsBefore: false,
-        hasRowsAfter: false,
-        sort: [],
-        firstAnchor: null,
-        lastAnchor: null,
         rowsBefore: 0,
-      })
+      }
+      if (windows.lastRequest(TABLE)?.answered === false) windows.answer()
+      else windows.snapshot(TABLE)
     },
     refuseWindow() {
-      emit('tableWindowRefused', {
-        page: PAGE,
-        tableKey: TABLE,
-        errorCode: 'unavailable',
-      })
+      windows.refuse('unavailable')
     },
   }
 }
@@ -535,6 +526,8 @@ describe('HilosAnalyticsBrowserSessionPage', () => {
     expect(h.view.text()).toContain(
       'No actions recorded in this browser session yet',
     )
+    // A refusal answers a request, so the table asks again first.
+    h.registered.get(TABLE)!.refresh()
     h.refuseWindow()
     await nextTick()
     expectHead(h, 'Browser session #57')

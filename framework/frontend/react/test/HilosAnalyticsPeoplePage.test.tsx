@@ -14,7 +14,6 @@ import {
   type HilosPageKey,
   type HilosRouter,
   type TableViewportController,
-  type TableViewportDescriptor,
 } from '@hilos/core/base'
 import {
   ANALYTICS_PEOPLE_TABLE,
@@ -23,6 +22,11 @@ import {
   type HilosAnalyticsContext,
   type HilosAnalyticsPersonRow,
 } from '@hilos/core/admin/analytics'
+import {
+  createTableWindowServer,
+  type TableWindowServerSort,
+  type TableWindowState,
+} from '@hilos/core/testing'
 import { HilosAnalyticsPeoplePage as exportedPage } from '@hilos/react/admin/analytics'
 
 import { HilosAnalyticsPeoplePage } from '../src/admin/analytics/HilosAnalyticsPeoplePage.js'
@@ -45,30 +49,11 @@ const PERSON = {
 }
 type Listener = (signal: { type?: string; data: unknown }) => void
 
-/** The first People page answer, also replayed for a late table binding. */
-function pageAnswer(
-  sort = [{ field: 'lastSeenTs', direction: 'desc' as const }],
-) {
-  return {
-    page: PAGE,
-    payload: {
-      windows: {
-        [TABLE]: {
-          filter: {},
-          rows: [],
-          limit: 25,
-          totalCount: 0,
-          totalExact: true,
-          hasRowsBefore: false,
-          hasRowsAfter: false,
-          firstAnchor: null,
-          lastAnchor: null,
-          rowsBefore: 0,
-          sort,
-        },
-      },
-    },
-  }
+/** The first list window: empty, since the page asks for its period right after. */
+function coldState(
+  sort: TableWindowServerSort = [{ field: 'lastSeenTs', direction: 'desc' }],
+): TableWindowState {
+  return { rows: [], limit: 25, rowsBefore: 0, sort }
 }
 
 function harness(
@@ -101,30 +86,36 @@ function harness(
     string,
     TableViewportController<HilosAnalyticsPersonRow>
   >()
-  const sendTableViewport = vi.fn<
-    (
-      page: string,
-      table: string,
-      descriptor: TableViewportDescriptor,
-    ) => boolean
-  >(() => true)
+  // A buffered page answer opens the table as it binds; otherwise coldWindow() does.
+  const windows = createTableWindowServer({
+    page: PAGE,
+    tables: buffered ? { [TABLE]: coldState() } : {},
+  })
+  // A window request waits until window() answers it or refuseWindow() refuses it.
+  windows.hold()
+  const sendTableViewport = vi.fn(windows.connection.sendTableViewport)
   const sendTableFacets = vi.fn(() => true)
-  const unregisterTableWindow = vi.fn((key: string) => registered.delete(key))
+  const unregisterTableWindow = vi.fn((key: string) => {
+    registered.delete(key)
+    windows.connection.unregisterTableWindow(key)
+  })
   const connection = {
     on(event: string, listener: Listener) {
       const set = listeners.get(event) ?? new Set<Listener>()
       listeners.set(event, set)
       set.add(listener)
-      if (buffered && event === 'projectSignal') {
-        listener({ type: 'page_response', data: pageAnswer() })
+      const stopWindows = windows.connection.on(event, listener)
+      return () => {
+        stopWindows()
+        set.delete(listener)
       }
-      return () => set.delete(listener)
     },
     registerTableWindow(
       key: string,
       source: TableViewportController<HilosAnalyticsPersonRow>,
     ) {
       registered.set(key, source)
+      windows.connection.registerTableWindow(key, source)
     },
     unregisterTableWindow,
     sendTableViewport,
@@ -149,10 +140,9 @@ function harness(
     ),
   )
 
-  function emit(event: string, data: unknown, type?: string) {
+  function emit(event: string, data: unknown) {
     act(() => {
-      for (const listener of listeners.get(event) ?? [])
-        listener({ type, data })
+      for (const listener of listeners.get(event) ?? []) listener({ data })
     })
   }
 
@@ -192,8 +182,9 @@ function harness(
         data.set('pageChildren', [])
       })
     },
-    coldWindow(sort?: Parameters<typeof pageAnswer>[0]) {
-      emit('projectSignal', pageAnswer(sort), 'page_response')
+    coldWindow(sort?: TableWindowServerSort) {
+      windows.tables[TABLE] = coldState(sort)
+      act(() => windows.snapshot(TABLE))
     },
     window(
       people: Array<[number, Record<string, unknown>]>,
@@ -201,10 +192,7 @@ function harness(
       totalExact = true,
       rowsBefore = 0,
     ) {
-      emit('tableWindow', {
-        page: PAGE,
-        tableKey: TABLE,
-        requestId: sendTableViewport.mock.calls.at(-1)?.[2].requestId,
+      windows.tables[TABLE] = {
         rows: people.map(([rowKey, person]) => ({
           rowKey,
           slots: { person },
@@ -214,11 +202,11 @@ function harness(
         limit: 25,
         hasRowsBefore: rowsBefore > 0,
         hasRowsAfter: rowsBefore + people.length < totalCount,
-        sort: sendTableViewport.mock.calls.at(-1)?.[2].sort ?? [],
         firstAnchor: people.length ? { rowKey: people[0]![0] } : null,
         lastAnchor: people.length ? { rowKey: people.at(-1)![0] } : null,
         rowsBefore,
-      })
+      }
+      act(() => windows.answer())
     },
     facets() {
       emit('tableFacetCounts', {
@@ -237,12 +225,7 @@ function harness(
       })
     },
     refuseWindow() {
-      emit('tableWindowRefused', {
-        page: PAGE,
-        tableKey: TABLE,
-        requestId: sendTableViewport.mock.calls.at(-1)?.[2].requestId,
-        errorCode: 'unavailable',
-      })
+      act(() => windows.refuse('unavailable'))
     },
   }
 }

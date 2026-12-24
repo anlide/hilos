@@ -24,6 +24,7 @@ import type {
   ProjectSignal,
 } from '@hilos/core/base'
 import type { HilosTwoFactorContext } from '@hilos/core/admin/security'
+import { createTableWindowServer } from '@hilos/core/testing'
 
 import { HilosSecurity2faPage } from '../src/admin/security/HilosSecurity2faPage.js'
 import { HilosRouterContext } from '../src/hilosRouterContext.js'
@@ -110,34 +111,20 @@ function seededContext(
   const focus: string[] = []
   const scopes = new ScopeManager()
   scopes.openPage(HilosPages.SECURITY_2FA)
-  const windowListeners = new Set<(signal: { data: unknown }) => void>()
   const deltaListeners = new Set<(signal: { data: unknown }) => void>()
-  const serveWindow = (tableKey: string): void => {
-    const rows =
-      tableKey === SETTINGS_TABLE
-        ? [...settings].map(([rowKey, setting]) => ({
-            rowKey,
-            slots: { setting },
-          }))
-        : []
-    const data = {
-      page: HilosPages.SECURITY_2FA,
-      tableKey,
-      rows,
-      totalCount: rows.length,
-      totalExact: true,
-      firstAnchor: null,
-      lastAnchor: null,
-      offset: 0,
-      limit: 10,
-      hasRowsBefore: false,
-      hasRowsAfter: false,
-      sort: [],
-    }
-    for (const listener of windowListeners) {
-      listener({ data })
-    }
-  }
+  // The window server answers every window request with the settings standing then.
+  const windows = createTableWindowServer({
+    page: HilosPages.SECURITY_2FA,
+    tables: {
+      [SETTINGS_TABLE]: () => ({
+        rows: [...settings].map(([rowKey, setting]) => ({
+          rowKey,
+          slots: { setting },
+        })),
+        limit: 10,
+      }),
+    },
+  })
   const pushDelta = (data: Record<string, unknown>): void => {
     for (const listener of deltaListeners) {
       listener({
@@ -151,16 +138,7 @@ function seededContext(
   }
 
   const connection = {
-    registerTableWindow(tableKey: string): void {
-      serveWindow(tableKey)
-    },
-    unregisterTableWindow(): void {},
-    tableWindowDescriptors: () => ({}),
-    sendTableViewport(_page: string, tableKey: string): boolean {
-      serveWindow(tableKey)
-
-      return true
-    },
+    ...windows.connection,
     sendTableRendered(): boolean {
       return true
     },
@@ -177,18 +155,13 @@ function seededContext(
       event: string,
       listener: (signal: { data: unknown }) => void,
     ): () => void {
-      if (event === 'tableWindow') {
-        windowListeners.add(listener)
-
-        return () => windowListeners.delete(listener)
-      }
       if (event === 'tableViewportDelta') {
         deltaListeners.add(listener)
 
         return () => deltaListeners.delete(listener)
       }
 
-      return () => {}
+      return windows.connection.on(event, listener)
     },
   }
   const sent: Array<{

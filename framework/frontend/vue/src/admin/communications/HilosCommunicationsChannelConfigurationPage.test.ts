@@ -25,13 +25,13 @@ import {
   CHANNEL_SUMMARY_DATA,
   type HilosCommunicationsContext,
 } from '@hilos/core/admin/communications'
+import { createTableWindowServer } from '@hilos/core/testing'
 import type {
   Hideable,
   HilosConnection,
   HilosRouter,
   PageRouteMatch,
   ProjectSignal,
-  TableViewportDescriptor,
 } from '@hilos/core/base'
 import { registerCommunicationsFieldResetCases } from '../../../../test-support/communicationsResetConfirmationCases.js'
 
@@ -124,51 +124,23 @@ function seededContext(initial: FieldSlot[]): {
   const focus: string[] = []
   const scopes = new ScopeManager()
   scopes.openPage(HilosPages.COMMUNICATIONS_CHANNEL_CONFIGURATION)
-  const windowListeners = new Set<(signal: { data: unknown }) => void>()
   const deltaListeners = new Set<(signal: { data: unknown }) => void>()
-  const serveWindow = (
-    page: string = HilosPages.COMMUNICATIONS_CHANNEL_CONFIGURATION,
-    tableKey: string = TABLE,
-    descriptor?: TableViewportDescriptor,
-  ): void => {
-    const data = {
-      page,
-      tableKey,
-      requestId: descriptor?.requestId,
-      rows: rows.map((field) => ({
-        rowKey: `notifications.channel.${field.channel}.${field.field}`,
-        slots: { field },
-      })),
-      totalCount: rows.length,
-      totalExact: true,
-      firstAnchor: null,
-      lastAnchor: null,
-      offset: 0,
-      limit: 10,
-      hasRowsBefore: false,
-      hasRowsAfter: false,
-      sort: [],
-    }
-    for (const listener of windowListeners) {
-      listener({ data })
-    }
-  }
+  // The window server answers every window request with the rows standing then.
+  const windows = createTableWindowServer({
+    page: HilosPages.COMMUNICATIONS_CHANNEL_CONFIGURATION,
+    tables: {
+      [TABLE]: () => ({
+        rows: rows.map((field) => ({
+          rowKey: `notifications.channel.${field.channel}.${field.field}`,
+          slots: { field },
+        })),
+        limit: 10,
+      }),
+    },
+  })
 
   const connection = {
-    registerTableWindow(): void {
-      serveWindow()
-    },
-    unregisterTableWindow(): void {},
-    tableWindowDescriptors: () => ({}),
-    sendTableViewport(
-      page: string,
-      tableKey: string,
-      descriptor: TableViewportDescriptor,
-    ): boolean {
-      serveWindow(page, tableKey, descriptor)
-
-      return true
-    },
+    ...windows.connection,
     sendTableRendered(): boolean {
       return true
     },
@@ -181,18 +153,13 @@ function seededContext(initial: FieldSlot[]): {
       event: string,
       listener: (signal: { data: unknown }) => void,
     ): () => void {
-      if (event === 'tableWindow') {
-        windowListeners.add(listener)
-
-        return () => windowListeners.delete(listener)
-      }
       if (event === 'tableViewportDelta') {
         deltaListeners.add(listener)
 
         return () => deltaListeners.delete(listener)
       }
 
-      return () => {}
+      return windows.connection.on(event, listener)
     },
   }
   const sent: Array<{

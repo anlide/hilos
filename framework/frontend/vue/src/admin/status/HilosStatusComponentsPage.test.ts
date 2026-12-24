@@ -31,6 +31,9 @@ const rows = states.map((state, index) => ({
     },
   },
 }))
+
+const TABLE = 'hilosStatusComponents'
+
 async function page() {
   const h = statusHarness(HilosPages.STATUS_COMPONENTS)
   cleanups.push(h.dispose)
@@ -41,29 +44,18 @@ async function page() {
   })
   cleanups.push(() => wrapper.unmount())
   await nextTick()
-  const window = (nextRows: readonly TableRow[] = rows, filter = {}) =>
+  const window = (nextRows: readonly TableRow[] = rows, filter = {}) => {
+    h.windows.tables[TABLE] = { rows: nextRows, limit: 25, filter }
     h.emit('projectSignal', {
       type: 'page_response',
       data: {
         page: 'hilos_status_components',
         payload: {
-          windows: {
-            hilosStatusComponents: {
-              rows: nextRows,
-              totalCount: nextRows.length,
-              totalExact: true,
-              hasRowsBefore: false,
-              hasRowsAfter: false,
-              firstAnchor: null,
-              lastAnchor: null,
-              limit: 25,
-              sort: null,
-              filter,
-            },
-          },
+          windows: { [TABLE]: h.windows.subscriptionWindow(TABLE) },
         },
       },
     })
+  }
   return { ...h, wrapper, window }
 }
 

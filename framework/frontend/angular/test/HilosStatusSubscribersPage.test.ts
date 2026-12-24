@@ -95,6 +95,8 @@ describe('HilosStatusSubscribersPage over the real viewport', () => {
     h.detect()
     const search = el<HTMLInputElement>('hilos-table-search')
     expect(search.getAttribute('aria-label')).toBe('Search by email…')
+    // This window waits: the rows on screen are the ones the table keeps.
+    const answerAgain = h.windows.hold()
     h.act(() => {
       search.value = 'no-match'
       search.dispatchEvent(new Event('input', { bubbles: true }))
@@ -105,6 +107,8 @@ describe('HilosStatusSubscribersPage over the real viewport', () => {
       expect.objectContaining({ filter: { search: 'no-match' } }),
     ])
     expect(table().textContent).toContain('reader@example.net')
+    h.act(() => h.windows.answer())
+    answerAgain()
 
     h.act(() =>
       el('hilos-table-filter-confirmed')

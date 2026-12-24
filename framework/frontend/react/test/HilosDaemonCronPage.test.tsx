@@ -12,10 +12,10 @@ import {
   type HilosConnection,
   type HilosRouter,
   type PageRouteMatch,
-  type TableViewportController,
   type TableViewportDescriptor,
 } from '@hilos/core/base'
 import { type HilosDaemonNodeHeading } from '@hilos/core/admin/daemon'
+import { createTableWindowServer } from '@hilos/core/testing'
 import {
   bindAdminAccess,
   hilosAdminAccess,
@@ -27,27 +27,20 @@ import { HilosRouterContext } from '../src/hilosRouterContext.js'
 import { readerTimeZone } from './readerTimeZone.js'
 import { readerMomentText } from '../../test-support/readerMomentText.js'
 
+const TABLE = 'hilosDaemonCron'
+
 function transport(initialProjectTimeZone?: string) {
   let projectTimeZone = initialProjectTimeZone
   const listeners = new Map<string, Set<(payload: never) => void>>()
-  const unregister = vi.fn()
-  const register = vi.fn(
-    (_key: string, controller: TableViewportController<unknown>) => {
-      controller.ingestSubscriptionWindow(
-        [],
-        0,
-        true,
-        null,
-        null,
-        25,
-        undefined,
-        { node: 'n1' },
-        [],
-      )
-    },
-  )
+  // The window server answers every window request with the rows standing then.
+  const windows = createTableWindowServer({
+    page: HilosPages.DAEMON_CRON,
+    tables: { [TABLE]: { rows: [], limit: 25, filter: { node: 'n1' } } },
+  })
+  const unregister = vi.fn(windows.connection.unregisterTableWindow)
+  const register = vi.fn(windows.connection.registerTableWindow)
   const focus = vi.fn()
-  const sendViewport = vi.fn<HilosConnection['sendTableViewport']>(() => true)
+  const sendViewport = vi.fn(windows.connection.sendTableViewport)
   const connection = {
     get projectTimeZone() {
       return projectTimeZone
@@ -56,19 +49,22 @@ function transport(initialProjectTimeZone?: string) {
       const group = listeners.get(event) ?? new Set()
       group.add(callback)
       listeners.set(event, group)
+      const stopWindows = windows.connection.on(event, callback)
       return () => {
+        stopWindows()
         group.delete(callback)
       }
     },
     registerTableWindow: register,
     unregisterTableWindow: unregister,
-    tableWindowDescriptors: () => ({}),
+    tableWindowDescriptors: windows.connection.tableWindowDescriptors,
     sendTableViewport: sendViewport,
     sendTableRendered: vi.fn(),
     sendTableRowFocus: focus,
   } as unknown as HilosConnection
   return {
     connection,
+    windows,
     register,
     unregister,
     listeners,
@@ -125,59 +121,21 @@ function harness(projectTimeZone?: string) {
     reported(value: boolean) {
       act(() => scope.data.set('cronReported', value))
     },
+    /** Change the rows and send them: to the request still waiting, or unasked. */
     window(rows: Record<string, unknown>[]) {
+      const { windows } = source
+      windows.tables[TABLE] = {
+        rows: rows.map((rule) => ({
+          rowKey: String(rule.rowKey),
+          slots: { rule },
+        })),
+        limit: 25,
+        rowsBefore: 0,
+      }
+      // A request a case holds gets these rows as its answer.
       act(() => {
-        if (source.register.mock.calls.at(-1)?.[1].descriptor() === null) {
-          for (const listener of source.listeners.get('projectSignal') ?? [])
-            listener({
-              type: 'page_response',
-              data: {
-                page: HilosPages.DAEMON_CRON,
-                payload: {
-                  windows: {
-                    hilosDaemonCron: {
-                      filter: {},
-                      rows: [],
-                      totalCount: 0,
-                      totalExact: true,
-                      hasRowsBefore: false,
-                      hasRowsAfter: false,
-                      firstAnchor: null,
-                      lastAnchor: null,
-                      limit: 25,
-                      sort:
-                        source.sendViewport.mock.calls.at(-1)?.[2].sort ?? [],
-                    },
-                  },
-                },
-              },
-            } as never)
-        }
-        const sink = source.register.mock.calls.at(-1)?.[1]
-        const requestId = source.sendViewport.mock.calls.at(-1)?.[2].requestId
-        for (const listener of source.listeners.get('tableWindow') ?? [])
-          listener({
-            data: {
-              page: HilosPages.DAEMON_CRON,
-              tableKey: 'hilosDaemonCron',
-              requestId: sink?.acceptsWindowResponse?.(requestId)
-                ? requestId
-                : undefined,
-              rows: rows.map((rule) => ({
-                rowKey: String(rule.rowKey),
-                slots: { rule },
-              })),
-              totalCount: rows.length,
-              totalExact: true,
-              limit: 25,
-              hasRowsBefore: false,
-              hasRowsAfter: false,
-              sort: source.sendViewport.mock.calls.at(-1)?.[2].sort ?? [],
-              firstAnchor: null,
-              lastAnchor: null,
-              rowsBefore: 0,
-            },
-          } as never)
+        if (windows.lastRequest(TABLE)?.answered === false) windows.answer()
+        else windows.snapshot(TABLE)
       })
     },
   }
@@ -383,6 +341,8 @@ describe('HilosDaemonCronPage', () => {
         h.window([rule()])
         const row = h.find('hilos-table-row-/cleanup')!
         const search = h.find('hilos-table-search') as HTMLInputElement
+        // Both changes wait: the old row stands until the searched window lands.
+        const answerAgain = h.windows.hold()
         expectViewportChange(
           h,
           () => fireEvent.click(h.find('hilos-table-sort-nextRunAt')!),
@@ -405,6 +365,7 @@ describe('HilosDaemonCronPage', () => {
         expect(h.find('hilos-table-row-/cleanup')).toBe(row)
         expect(h.find('hilos-table-no-matches')).toBeNull()
         h.window([])
+        answerAgain()
         expect(h.find('hilos-table-row-/cleanup')).toBeNull()
         for (const state of ['waiting', 'silent', 'none']) {
           if (state === 'silent')

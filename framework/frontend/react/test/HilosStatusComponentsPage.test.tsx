@@ -36,6 +36,8 @@ const rows = states.map((state, index) => ({
   },
 }))
 
+const TABLE = 'hilosStatusComponents'
+
 function find(
   id: string,
   root: ParentNode = document.body,
@@ -86,24 +88,14 @@ function page(strict = false) {
   cleanups.push(unmount)
   const answer = (nextRows: readonly TableRow[] = rows, filter = {}) =>
     act(() => {
+      h.windows.tables[TABLE] = { rows: nextRows, limit: 25, filter }
       h.emit('projectSignal', {
         type: 'page_response',
         data: {
           page: 'hilos_status_components',
           payload: {
             windows: {
-              hilosStatusComponents: {
-                rows: nextRows,
-                totalCount: nextRows.length,
-                totalExact: true,
-                hasRowsBefore: false,
-                hasRowsAfter: false,
-                firstAnchor: null,
-                lastAnchor: null,
-                limit: 25,
-                sort: null,
-                filter,
-              },
+              [TABLE]: h.windows.subscriptionWindow(TABLE),
             },
           },
         },
@@ -114,7 +106,7 @@ function page(strict = false) {
       h.emit('tableViewportDelta', {
         data: {
           page: 'hilos_status_components',
-          tableKey: 'hilosStatusComponents',
+          tableKey: TABLE,
           ...data,
         },
       })
@@ -321,24 +313,14 @@ describe('HilosStatusComponentsPage with the real viewport renderer', () => {
     const view = h.mount(<HilosStatusComponentsPage context={h.context} />)
     cleanups.push(view.unmount)
     act(() => {
+      h.windows.tables[TABLE] = { rows, limit: 25 }
       h.emit('projectSignal', {
         type: 'page_response',
         data: {
           page: 'hilos_status_components',
           payload: {
             windows: {
-              hilosStatusComponents: {
-                rows,
-                totalCount: rows.length,
-                totalExact: true,
-                hasRowsBefore: false,
-                hasRowsAfter: false,
-                firstAnchor: null,
-                lastAnchor: null,
-                limit: 25,
-                sort: null,
-                filter: {},
-              },
+              [TABLE]: h.windows.subscriptionWindow(TABLE),
             },
           },
         },

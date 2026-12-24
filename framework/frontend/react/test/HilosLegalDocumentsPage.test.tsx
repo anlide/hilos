@@ -13,12 +13,16 @@ import {
   type TableRow,
   type TableViewportController,
 } from '@hilos/core/base'
+import { createTableWindowServer } from '@hilos/core/testing'
 import { HilosLegalDocumentsPage as exportedPage } from '@hilos/react/admin/legal'
 
 import { HilosLegalDocumentsPage } from '../src/admin/legal/HilosLegalDocumentsPage.js'
 import { HilosRouterContext } from '../src/hilosRouterContext.js'
 
 afterEach(cleanup)
+
+const DOCUMENTS = 'hilosLegalDocuments'
+const SETTINGS = 'hilosLegalSettings'
 
 const revision = {
   revisionId: 'current',
@@ -76,50 +80,52 @@ function harness(
   const listeners = new Map<string, Set<Listener>>()
   const live = new Map<string, number>()
   const controllers = new Map<string, TableViewportController<unknown>>()
-  const sendViewport = vi.fn(() => true)
+  // The window server answers every window request with the rows standing then.
+  const windows = createTableWindowServer({
+    page: HilosPages.LEGAL_DOCUMENTS,
+    tables: {
+      [DOCUMENTS]: {
+        rows: documents,
+        limit: 25,
+        sort: [{ field: 'publishedOn', direction: 'desc' }],
+      },
+    },
+    deliver: (frame) => {
+      const event =
+        frame.type === 'table_window' ? 'tableWindow' : 'tableWindowRefused'
+      for (const listener of listeners.get(event) ?? [])
+        listener({ data: frame.data } as never)
+    },
+  })
+  const sendViewport = vi.fn(windows.connection.sendTableViewport)
   const sendRendered = vi.fn<(page: string, table: string) => boolean>(
     () => true,
   )
   const dispatch = vi.fn()
-  const answer = (value: unknown) => ({
-    type: 'page_response',
-    data: {
-      page: 'hilos_legal_documents',
-      payload: {
-        windows: {
-          hilosLegalDocuments: {
-            filter: {},
-            rows: documents,
-            totalCount: documents.length,
-            totalExact: true,
-            hasRowsBefore: false,
-            hasRowsAfter: false,
-            firstAnchor: null,
-            lastAnchor: null,
-            limit: 25,
-            sort: [{ field: 'publishedOn', direction: 'desc' }],
-          },
-          hilosLegalSettings: {
-            filter: {},
-            rows: [
-              {
-                rowKey: 'legal.refusal_after_deadline',
-                slots: { setting: { value, defaultValue: value } },
-              },
-            ],
-            totalCount: 1,
-            totalExact: true,
-            hasRowsBefore: false,
-            hasRowsAfter: false,
-            firstAnchor: null,
-            lastAnchor: null,
-            limit: 25,
-            sort: null,
+  const answer = (value: unknown) => {
+    windows.tables[SETTINGS] = {
+      rows: [
+        {
+          rowKey: 'legal.refusal_after_deadline',
+          slots: { setting: { value, defaultValue: value } },
+        },
+      ],
+      limit: 25,
+    }
+
+    return {
+      type: 'page_response',
+      data: {
+        page: HilosPages.LEGAL_DOCUMENTS,
+        payload: {
+          windows: {
+            [DOCUMENTS]: windows.subscriptionWindow(DOCUMENTS),
+            [SETTINGS]: windows.subscriptionWindow(SETTINGS),
           },
         },
       },
-    },
-  })
+    }
+  }
   const context = {
     scopes,
     connection: {
@@ -170,6 +176,7 @@ function harness(
 
   return {
     context,
+    windows,
     router,
     scope,
     controllers,
@@ -328,18 +335,6 @@ describe('React Legal Documents with the real table frame', () => {
 
   it('links the past-deadline count to the people it counts, only when there are any (HIL-945)', () => {
     const h = harness('freeze', null, [])
-    const windowListeners: ((signal: { data: unknown }) => void)[] = []
-    Object.assign(h.context.connection, {
-      on(event: string, listener: (signal: never) => void): () => void {
-        if (event === 'tableWindow') {
-          windowListeners.push(
-            listener as unknown as (signal: { data: unknown }) => void,
-          )
-        }
-
-        return () => {}
-      },
-    })
     const revision = {
       revisionId: 'current',
       publishedOn: '2026-09-27',
@@ -350,41 +345,31 @@ describe('React Legal Documents with the real table frame', () => {
     }
     const view = h.mount()
 
-    act(() => {
-      for (const listener of windowListeners) {
-        listener({
-          data: {
-            page: 'hilos_legal_documents',
-            tableKey: 'hilosLegalDocuments',
-            rows: [
-              {
-                rowKey: 'terms',
-                documentLabel: 'Terms of use',
-                publishedOn: '2026-09-27',
-                covered: 1,
-                window: 0,
-                lapsed: 2,
-              },
-              {
-                rowKey: 'privacy',
-                documentLabel: 'Privacy policy',
-                publishedOn: '2026-09-27',
-                covered: 3,
-                window: 0,
-                lapsed: 0,
-              },
-            ].map(({ rowKey, ...counts }) => ({
-              rowKey,
-              slots: { document: { declared: true, revision, ...counts } },
-            })),
-            totalCount: 2,
-            hasRowsBefore: false,
-            hasRowsAfter: false,
-            sort: [],
-          },
-        })
-      }
-    })
+    h.windows.tables[DOCUMENTS] = {
+      rows: [
+        {
+          rowKey: 'terms',
+          documentLabel: 'Terms of use',
+          publishedOn: '2026-09-27',
+          covered: 1,
+          window: 0,
+          lapsed: 2,
+        },
+        {
+          rowKey: 'privacy',
+          documentLabel: 'Privacy policy',
+          publishedOn: '2026-09-27',
+          covered: 3,
+          window: 0,
+          lapsed: 0,
+        },
+      ].map(({ rowKey, ...counts }) => ({
+        rowKey,
+        slots: { document: { declared: true, revision, ...counts } },
+      })),
+      limit: 25,
+    }
+    act(() => h.windows.snapshot(DOCUMENTS))
 
     // The table draws each cell twice — its rows and its narrow-screen cards — so
     // every copy is checked, not the first.
@@ -410,18 +395,6 @@ describe('React Legal Documents with the real table frame', () => {
 
   it('says "Past deadline" over the count while the refusal setting is hidden (HIL-1260)', () => {
     const h = harness('freeze', null, [])
-    const windowListeners: ((signal: { data: unknown }) => void)[] = []
-    Object.assign(h.context.connection, {
-      on(event: string, listener: (signal: never) => void): () => void {
-        if (event === 'tableWindow') {
-          windowListeners.push(
-            listener as unknown as (signal: { data: unknown }) => void,
-          )
-        }
-
-        return () => {}
-      },
-    })
     const revision = {
       revisionId: 'current',
       publishedOn: '2026-09-27',
@@ -436,63 +409,43 @@ describe('React Legal Documents with the real table frame', () => {
     const label = () =>
       view.container.querySelectorAll('table th[aria-sort]')[4]?.textContent
 
-    act(() => {
-      for (const listener of windowListeners) {
-        listener({
-          data: {
-            page: 'hilos_legal_documents',
-            tableKey: 'hilosLegalDocuments',
-            rows: [
-              {
-                rowKey: 'terms',
-                slots: {
-                  document: {
-                    documentLabel: 'Terms of use',
-                    publishedOn: '2026-09-27',
-                    declared: true,
-                    revision,
-                    covered: 1,
-                    window: 0,
-                    lapsed: 2,
-                  },
-                },
-              },
-            ],
-            totalCount: 1,
-            hasRowsBefore: false,
-            hasRowsAfter: false,
-            sort: [],
+    h.windows.tables[DOCUMENTS] = {
+      rows: [
+        {
+          rowKey: 'terms',
+          slots: {
+            document: {
+              documentLabel: 'Terms of use',
+              publishedOn: '2026-09-27',
+              declared: true,
+              revision,
+              covered: 1,
+              window: 0,
+              lapsed: 2,
+            },
           },
-        })
-      }
-    })
+        },
+      ],
+      limit: 25,
+    }
+    act(() => h.windows.snapshot(DOCUMENTS))
     expect(label()).toContain('Frozen')
 
-    act(() => {
-      for (const listener of windowListeners) {
-        listener({
-          data: {
-            page: 'hilos_legal_documents',
-            tableKey: 'hilosLegalSettings',
-            rows: [
-              {
-                rowKey: 'legal.refusal_after_deadline',
-                slots: {
-                  setting: {
-                    value: { _hidden: true },
-                    defaultValue: { _hidden: true },
-                  },
-                },
-              },
-            ],
-            totalCount: 1,
-            hasRowsBefore: false,
-            hasRowsAfter: false,
-            sort: [],
+    h.windows.tables[SETTINGS] = {
+      rows: [
+        {
+          rowKey: 'legal.refusal_after_deadline',
+          slots: {
+            setting: {
+              value: { _hidden: true },
+              defaultValue: { _hidden: true },
+            },
           },
-        })
-      }
-    })
+        },
+      ],
+      limit: 25,
+    }
+    act(() => h.windows.snapshot(SETTINGS))
     expect(label()).toContain('Past deadline')
   })
 

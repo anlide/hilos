@@ -5,7 +5,6 @@
 import { act, cleanup, fireEvent, render, within } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
-  type TableViewportController,
   ActionError,
   HILOS_VIEW_MODE_STRIP_TEXT_ID,
   HilosPages,
@@ -36,9 +35,12 @@ import type {
   PageRouteMatch,
   ProjectSignal,
   TableViewportDelta,
-  TableViewportDescriptor,
 } from '@hilos/core/base'
 import type { HilosBackupsContext } from '@hilos/core/admin/backup'
+import {
+  createTableWindowServer,
+  type TableWindowServer,
+} from '@hilos/core/testing'
 
 import { registerBackupDeleteCases } from '../../test-support/backupDeleteCases.js'
 import { HilosBackupPage } from '../src/admin/backup/HilosBackupPage.js'
@@ -171,6 +173,8 @@ interface SeededBackupsContext extends HilosBackupsContext {
    * @param row The updated archive row.
    */
   updateBackupRow(row: BackupFixture): void
+  /** The server side of the archives' window. */
+  readonly windows: TableWindowServer
   deliverDelta(delta: TableViewportDelta): void
   /** Deliver the next table progress frame.
    * @param progress The server's running or ended work.
@@ -198,66 +202,25 @@ function seededContext(
     page.data.set('backupReopen', options.backupReopen)
   }
 
-  const windowListeners = new Set<(signal: { data: unknown }) => void>()
   const deltaListeners = new Set<(signal: { data: unknown }) => void>()
   const progressListeners = new Set<(signal: { data: unknown }) => void>()
   const projectListeners = new Set<(signal: { data: unknown }) => void>()
-  const serveWindow = (
-    pageKey: string = HilosPages.BACKUP,
-    tableKey: string = BACKUPS_TABLE,
-    descriptor?: TableViewportDescriptor,
-  ): void => {
-    const data = {
-      page: pageKey,
-      tableKey,
-      requestId: descriptor?.requestId,
-      rows: rows.map(wireRow),
-      totalCount: rows.length,
-      totalExact: true,
-      firstAnchor: null,
-      lastAnchor: null,
-      offset: 0,
-      limit: 10,
-      hasRowsBefore: false,
-      hasRowsAfter: false,
-      sort:
-        descriptor === undefined
-          ? BACKUP_INITIAL_SORT
-          : (descriptor.sort ?? []),
-    }
-    for (const listener of windowListeners) {
-      listener({ data })
-    }
-  }
+  // The window server answers every window request with the rows standing then.
+  const windows = createTableWindowServer({
+    page: HilosPages.BACKUP,
+    tables: {
+      [BACKUPS_TABLE]: () => ({
+        rows: rows.map(wireRow),
+        limit: 10,
+        sort: BACKUP_INITIAL_SORT,
+        filter: options.appliedFilter ?? {},
+        progress: options.progress ?? [],
+      }),
+    },
+  })
 
   const connection = {
-    registerTableWindow(
-      _key: string,
-      controller: TableViewportController<unknown>,
-    ): void {
-      controller.ingestSubscriptionWindow(
-        rows.map(wireRow),
-        rows.length,
-        true,
-        null,
-        null,
-        10,
-        BACKUP_INITIAL_SORT,
-        options.appliedFilter ?? {},
-        options.progress ?? [],
-      )
-    },
-    unregisterTableWindow(): void {},
-    tableWindowDescriptors: () => ({}),
-    sendTableViewport(
-      pageKey: string,
-      tableKey: string,
-      descriptor: TableViewportDescriptor,
-    ): boolean {
-      serveWindow(pageKey, tableKey, descriptor)
-
-      return true
-    },
+    ...windows.connection,
     sendTableRendered(): boolean {
       return true
     },
@@ -271,11 +234,6 @@ function seededContext(
       event: string,
       listener: (signal: { data: unknown }) => void,
     ): () => void {
-      if (event === 'tableWindow') {
-        windowListeners.add(listener)
-
-        return () => windowListeners.delete(listener)
-      }
       if (event === 'tableViewportDelta') {
         deltaListeners.add(listener)
 
@@ -287,12 +245,17 @@ function seededContext(
         return () => progressListeners.delete(listener)
       }
       if (event === 'projectSignal') {
+        // The table's first window arrives on this subscription too.
+        const stopWindows = windows.connection.on(event, listener)
         projectListeners.add(listener)
 
-        return () => projectListeners.delete(listener)
+        return () => {
+          stopWindows()
+          projectListeners.delete(listener)
+        }
       }
 
-      return () => {}
+      return windows.connection.on(event, listener)
     },
   }
 
@@ -300,6 +263,7 @@ function seededContext(
     connection: connection as unknown as HilosBackupsContext['connection'],
     scopes,
     actions,
+    windows,
     deliverDelta(delta): void {
       for (const listener of deltaListeners) {
         listener({
@@ -622,7 +586,8 @@ describe('HilosBackupPage reader-zone moments', () => {
       const registrations = vi.spyOn(context.connection, 'registerTableWindow')
       const viewport = vi.spyOn(context.connection, 'sendTableViewport')
       const container = mountPage(context)
-      viewport.mockReturnValue(true)
+      // The changed filters stay unanswered: the held rows are the subject here.
+      context.windows.hold()
       expect(registrations).toHaveBeenCalledTimes(1)
 
       const search = byId<HTMLInputElement>('hilos-table-search')
@@ -1344,9 +1309,9 @@ describe('HilosBackupPage in the admin view mode', () => {
       })
       bindSession(context.scopes).handshake({ id: 1, admin: true }, true)
       const registrations = vi.spyOn(context.connection, 'registerTableWindow')
-      const viewport = vi
-        .spyOn(context.connection, 'sendTableViewport')
-        .mockReturnValue(true)
+      const viewport = vi.spyOn(context.connection, 'sendTableViewport')
+      // The new zone's window stays on its way: the dialog and its row are held.
+      context.windows.hold()
       const container = mountPage(context)
       const table = container.querySelector('table')
       const row = inTable(`hilos-table-row-${ARCHIVE_ID}`)
@@ -1423,7 +1388,7 @@ describe('HilosBackupPage in the admin view mode', () => {
   })
 
   registerBackupDeleteCases(
-    { it, expect },
+    { it, expect, vi },
     wireRow(ARCHIVE_FIXTURE),
     async () => {
       const { actions, dispatched } = makeActions()

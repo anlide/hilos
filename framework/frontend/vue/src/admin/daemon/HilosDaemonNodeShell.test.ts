@@ -479,43 +479,17 @@ describe('HilosDaemonNodeShell', () => {
         },
       },
     ]
+    h.windows.tables.hilosDaemonWorkers = { rows, limit: 25, rowsBefore: 0 }
     h.publish(
       {},
       {
         windows: {
-          hilosDaemonWorkers: {
-            filter: {},
-            rows,
-            totalCount: 1,
-            totalExact: true,
-            hasRowsBefore: false,
-            hasRowsAfter: false,
-            firstAnchor: null,
-            lastAnchor: null,
-            limit: 25,
-            sort: [],
-            rowsBefore: 0,
-          },
+          hilosDaemonWorkers:
+            h.windows.subscriptionWindow('hilosDaemonWorkers'),
         },
       },
     )
-    h.emit('tableWindow', {
-      data: {
-        page: HilosPages.DAEMON_WORKERS,
-        tableKey: 'hilosDaemonWorkers',
-        requestId: h.sendViewport.mock.calls.at(-1)?.[2].requestId,
-        rows,
-        totalCount: 1,
-        totalExact: true,
-        firstAnchor: null,
-        lastAnchor: null,
-        limit: 25,
-        hasRowsBefore: false,
-        hasRowsAfter: false,
-        sort: [],
-        rowsBefore: 0,
-      },
-    })
+    h.windows.answer()
     h.workers!.controller.expandRow('regular:0', true)
     await nextTick()
     const table = h.view.get('table').element
@@ -684,17 +658,11 @@ describe('actual node child pages', () => {
             slow: 0,
           },
         })
-        h.emit('tableWindow', {
-          data: {
-            page,
-            tableKey: table,
-            rows: [{ rowKey: 'one', slots: { [slot]: row } }],
-            totalCount: 1,
-            hasRowsBefore: false,
-            hasRowsAfter: false,
-            sort: [],
-          },
-        })
+        h.windows.tables[table] = {
+          rows: [{ rowKey: 'one', slots: { [slot]: row } }],
+          limit: 25,
+        }
+        h.windows.snapshot(table)
         await nextTick()
         const controller = h.registerTableWindow.mock.calls[0][1]
         const window = controller.rows.get()

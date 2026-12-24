@@ -5,14 +5,15 @@ import {
   resolveHilosChangeLogHistoryRow,
 } from '../../../src/admin/changeLog/hilosChangeLogHistory.js'
 import { type HilosChangeLogContext } from '../../../src/admin/changeLog/hilosChangeLog.js'
-import {
-  type HilosConnection,
-  type TableViewportDescriptor,
-} from '../../../src/connection/HilosConnection.js'
+import { type HilosConnection } from '../../../src/connection/HilosConnection.js'
 import { HilosPages } from '../../../src/routing/hilosPages.js'
 import { HIDDEN_VALUE } from '../../../src/state/hiddenValue.js'
 import { ScopeManager } from '../../../src/state/ScopeManager.js'
 import { type TableRow } from '../../../src/state/TableRowsStore.js'
+import {
+  createTableWindowServer,
+  type TableWindowServer,
+} from '../../../src/testing/index.js'
 
 function rawRow(rowKey: string, slot: Record<string, unknown>): TableRow {
   return { rowKey, slots: { history: slot } }
@@ -23,37 +24,25 @@ function stubTable(
   pageHeading = false,
 ): {
   table: ReturnType<typeof createHilosChangeLogHistoryTable>
-  sent: Array<{
-    page: string
-    tableKey: string
-    descriptor: TableViewportDescriptor
-  }>
+  sent: TableWindowServer['requests']
   fields: string[]
 } {
-  const sent: Array<{
-    page: string
-    tableKey: string
-    descriptor: TableViewportDescriptor
-  }> = []
+  // The window server opens the table and answers every window request.
+  const windows = createTableWindowServer({
+    page: HilosPages.CHANGE_LOG_TABLE_HISTORY,
+    tables: { hilosChangeLogHistory: { rows: [], limit: 25 } },
+  })
+  const scopes = new ScopeManager()
+  scopes.openPage(HilosPages.CHANGE_LOG_TABLE_HISTORY)
   const fields = ['name']
   const context: HilosChangeLogContext = {
     connection: {
-      registerTableWindow(): void {},
-      unregisterTableWindow(): void {},
-      tableWindowDescriptors: () => ({}),
-      sendTableViewport(
-        page: string,
-        tableKey: string,
-        descriptor: TableViewportDescriptor,
-      ): boolean {
-        sent.push({ page, tableKey, descriptor })
-        return true
-      },
+      ...windows.connection,
       sendTableRendered(): boolean {
         return true
       },
     } as unknown as HilosConnection,
-    scopes: {} as ScopeManager,
+    scopes,
   }
   return {
     table: createHilosChangeLogHistoryTable(context, {
@@ -62,7 +51,7 @@ function stubTable(
       fields: () => fields,
       pageHeading,
     }),
-    sent,
+    sent: windows.requests,
     fields,
   }
 }
@@ -216,11 +205,20 @@ describe('change-log history viewport', () => {
     const scopes = new ScopeManager()
     scopes.openPage(HilosPages.CHANGE_LOG_TABLE_HISTORY)
     const listeners = new Map<string, Set<(signal: unknown) => void>>()
+    const windows = createTableWindowServer({
+      page: HilosPages.CHANGE_LOG_TABLE_HISTORY,
+      deliver: (frame) => {
+        for (const listener of listeners.get('tableWindow') ?? [])
+          listener({ data: frame.data })
+      },
+    })
+    // The preset's request waits for the reply that carries its page and id.
+    const answerAgain = windows.hold()
     const connection = {
       registerTableWindow: vi.fn(),
       unregisterTableWindow: vi.fn(),
       tableWindowDescriptors: () => ({}),
-      sendTableViewport: vi.fn(() => true),
+      sendTableViewport: vi.fn(windows.connection.sendTableViewport),
       sendTableRendered: vi.fn(() => true),
       on(event: string, listener: (signal: unknown) => void) {
         const set = listeners.get(event) ?? new Set<(signal: unknown) => void>()
@@ -234,35 +232,38 @@ describe('change-log history viewport', () => {
       { table: 'bot', fields: () => ['name'] },
     )
     table.start()
-    const firstWindow = (page: string) => ({
-      type: 'page_response',
-      data: {
+    /** The history as a page declares it: the same one row, under any address. */
+    const declare = (page: string) => {
+      windows.tables.hilosChangeLogHistory = {
         page,
-        payload: {
-          windows: {
-            hilosChangeLogHistory: {
-              filter: {},
-              rows: [
-                rawRow('9', {
-                  createdAt: '2026-10-09T10:11:12.123Z',
-                  recordKey: [57],
-                  mutation: 'update',
-                  changes: [],
-                }),
-              ],
-              totalCount: 1,
-              totalExact: true,
-              hasRowsBefore: false,
-              hasRowsAfter: false,
-              firstAnchor: null,
-              lastAnchor: null,
-              offset: 0,
-              limit: 25,
+        rows: [
+          rawRow('9', {
+            createdAt: '2026-10-09T10:11:12.123Z',
+            recordKey: [57],
+            mutation: 'update',
+            changes: [],
+          }),
+        ],
+        limit: 25,
+      }
+    }
+    const firstWindow = (page: string) => {
+      declare(page)
+
+      return {
+        type: 'page_response',
+        data: {
+          page,
+          payload: {
+            windows: {
+              hilosChangeLogHistory: windows.subscriptionWindow(
+                'hilosChangeLogHistory',
+              ),
             },
           },
         },
-      },
-    })
+      }
+    }
     for (const listener of listeners.get('projectSignal') ?? [])
       listener(firstWindow(HilosPages.CHANGE_LOG_TABLE))
     expect(table.controller.rows.get()).toHaveLength(0)
@@ -276,18 +277,12 @@ describe('change-log history viewport', () => {
         rendered: expect.arrayContaining(['recordKey', 'actorId', 'receiptId']),
       }),
     )
-    const windowReply = (page: string) => ({
-      data: {
-        page,
-        tableKey: 'hilosChangeLogHistory',
-        ...firstWindow(page).data.payload.windows.hilosChangeLogHistory,
-      },
-    })
-    for (const listener of listeners.get('tableWindow') ?? [])
-      listener(windowReply(HilosPages.CHANGE_LOG_TABLE))
+    declare(HilosPages.CHANGE_LOG_TABLE)
+    windows.snapshot('hilosChangeLogHistory')
     expect(table.controller.rows.get()).toHaveLength(0)
-    for (const listener of listeners.get('tableWindow') ?? [])
-      listener(windowReply(HilosPages.CHANGE_LOG_TABLE_HISTORY))
+    declare(HilosPages.CHANGE_LOG_TABLE_HISTORY)
+    windows.answer()
+    answerAgain()
     expect(table.controller.rows.get()).toHaveLength(1)
     table.controller.setFilter('period', 'week')
     expect(connection.sendTableViewport).toHaveBeenLastCalledWith(
@@ -305,17 +300,7 @@ describe('change-log history viewport', () => {
 
   it('keeps the table and record preset in the initial viewport and on reset', () => {
     const { table, sent } = stubTable([57])
-    table.controller.ingestSubscriptionWindow(
-      [],
-      0,
-      true,
-      null,
-      null,
-      25,
-      undefined,
-      {},
-      [],
-    )
+    table.start()
     expect(sent.at(-1)?.page).toBe(HilosPages.CHANGE_LOG_TABLE_HISTORY)
     expect(sent.at(-1)?.tableKey).toBe('hilosChangeLogHistory')
     expect(sent.at(-1)?.descriptor.filter).toEqual({
@@ -329,19 +314,11 @@ describe('change-log history viewport', () => {
       record: [57],
     })
     const withoutRecord = stubTable()
-    withoutRecord.table.controller.ingestSubscriptionWindow(
-      [],
-      0,
-      true,
-      null,
-      null,
-      25,
-      undefined,
-      {},
-      [],
-    )
+    withoutRecord.table.start()
     expect(withoutRecord.sent.at(-1)?.descriptor.filter).toEqual({
       table: 'bot',
     })
+    table.dispose()
+    withoutRecord.table.dispose()
   })
 })

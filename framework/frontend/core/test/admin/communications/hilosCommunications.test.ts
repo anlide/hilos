@@ -13,11 +13,12 @@ import { Emitter } from '../../../src/connection/events.js'
 import {
   type HilosConnection,
   type HilosConnectionEventMap,
-  type TableViewportDescriptor,
 } from '../../../src/connection/HilosConnection.js'
 import { ScopeManager } from '../../../src/state/ScopeManager.js'
 import { createSignal } from '../../../src/state/signal.js'
 import { type TableRow } from '../../../src/state/TableRowsStore.js'
+import { HilosPages } from '../../../src/routing/hilosPages.js'
+import { createTableWindowServer } from '../../../src/testing/index.js'
 import { readWireContract } from '../../wireContract/wireContract.js'
 import {
   receivesCommunicationsRefusal,
@@ -375,7 +376,19 @@ describe('createHilosChannelFields', () => {
       const expectedPage = page ?? 'hilos_communications_channel'
       const tableKey = 'hilosCommunicationsChannelFields'
       const emitter = new Emitter<HilosConnectionEventMap>()
-      const sendTableViewport = vi.fn(() => true)
+      // The window server answers every window request with the one field.
+      const windows = createTableWindowServer({
+        page: expectedPage,
+        deliver: (frame) => {
+          if (frame.type === 'table_window')
+            emitter.emit('tableWindow', {
+              kind: 'tableWindow',
+              data: frame.data,
+              envelope: { ...frame },
+            })
+        },
+      })
+      const sendTableViewport = vi.fn(windows.connection.sendTableViewport)
       const sendTableRendered = vi.fn(() => true)
       const sendTableRowFocus = vi.fn(() => true)
       const registerTableWindow = vi.fn()
@@ -405,23 +418,19 @@ describe('createHilosChannelFields', () => {
         type: 'integer',
         value: 587,
       })
+      windows.tables[tableKey] = {
+        rows: [row],
+        limit: 10,
+        filter: { channel: 'email' },
+        firstAnchor: { key: rowKey },
+        lastAnchor: { key: rowKey },
+      }
       const emitWindow = (addressedPage: string): void => {
         const data = {
           page: addressedPage,
           payload: {
             windows: {
-              [tableKey]: {
-                filter: { channel: 'email' },
-                rows: [row],
-                sort: [],
-                totalCount: 1,
-                totalExact: true,
-                hasRowsBefore: false,
-                hasRowsAfter: false,
-                firstAnchor: { key: rowKey },
-                lastAnchor: { key: rowKey },
-                limit: 10,
-              },
+              [tableKey]: { ...windows.subscriptionWindow(tableKey) },
             },
           },
         }
@@ -534,22 +543,20 @@ describe('createHilosChannelFields', () => {
   })
 
   it('narrows the table to the route channel on the server and follows the route', () => {
-    const sent: TableViewportDescriptor[] = []
-    const connection = {
-      on: () => () => {},
-      registerTableWindow: () => {},
-      unregisterTableWindow: () => {},
-      sendTableViewport: (
-        _page: string,
-        _tableKey: string,
-        descriptor: TableViewportDescriptor,
-      ) => sent.push(descriptor) > 0,
-    } as unknown as HilosConnection
+    // The table opens later in the case, so the server is told of it only then.
+    const tableKey = 'hilosCommunicationsChannelFields'
+    const windows = createTableWindowServer({
+      page: HilosPages.COMMUNICATIONS_CHANNEL,
+    })
+    const sent = windows.requests
+    const connection = windows.connection as unknown as HilosConnection
+    const scopes = new ScopeManager()
+    scopes.openPage(HilosPages.COMMUNICATIONS_CHANNEL)
     const channel = createSignal('email')
     const fields = createHilosChannelFields(
       {
         connection,
-        scopes: new ScopeManager(),
+        scopes,
       } as unknown as HilosCommunicationsContext,
       channel,
     )
@@ -562,17 +569,8 @@ describe('createHilosChannelFields', () => {
     channel.set('')
     expect(fields.controller.filter.get()).toEqual({})
     channel.set('sms')
-    fields.controller.ingestSubscriptionWindow(
-      [],
-      0,
-      true,
-      null,
-      null,
-      10,
-      undefined,
-      {},
-      [],
-    )
+    windows.tables[tableKey] = { rows: [], limit: 10 }
+    windows.snapshot(tableKey)
     expect(sent.at(-1)?.filter).toEqual({ channel: 'sms' })
     channel.set('push')
     expect(sent.at(-1)?.filter).toEqual({ channel: 'push' })

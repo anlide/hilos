@@ -14,6 +14,7 @@ import {
   HILOS_MAINTENANCE_WORDS_TABLE,
   type HilosMaintenanceContext,
 } from '@hilos/core/admin/maintenance'
+import { createTableWindowServer } from '@hilos/core/testing'
 
 import HilosMaintenanceWordsPage from './HilosMaintenanceWordsPage.vue'
 import { hilosRouterKey } from '../../hilosRouterKey.js'
@@ -100,9 +101,7 @@ function seededContext(initial: WordsStub[] = []): {
   context: HilosMaintenanceContext
   registered: Set<string>
   activeListeners: () => number
-  serveWindow: (rows: WordsStub[]) => void
 } {
-  const rows = initial.slice()
   const scopes = new ScopeManager()
   scopes.openPage(HilosPages.MAINTENANCE_WORDS)
   const listeners = new Map<
@@ -111,42 +110,19 @@ function seededContext(initial: WordsStub[] = []): {
   >()
   const registered = new Set<string>()
 
-  const emit = (
-    event: string,
-    payload: { type?: string; data: unknown },
-  ): void => {
-    for (const listener of [...(listeners.get(event) ?? [])]) {
-      listener(payload)
-    }
-  }
-
-  const pageWindow = (nextRows: WordsStub[]) => ({
-    type: 'page_response',
-    data: {
-      page: HilosPages.MAINTENANCE_WORDS,
-      payload: {
-        windows: {
-          [HILOS_MAINTENANCE_WORDS_TABLE]: {
-            filter: {},
-            rows: nextRows.map(wireRow),
-            totalCount: nextRows.length,
-            totalExact: true,
-            hasRowsBefore: false,
-            hasRowsAfter: false,
-            firstAnchor: null,
-            lastAnchor: null,
-            offset: 0,
-            limit: 10,
-          },
-        },
+  // The window server answers every window request with the same words.
+  const windows = createTableWindowServer({
+    page: HilosPages.MAINTENANCE_WORDS,
+    tables: {
+      [HILOS_MAINTENANCE_WORDS_TABLE]: {
+        rows: initial.map(wireRow),
+        limit: 10,
       },
     },
   })
-  const serveWindow = (nextRows: WordsStub[]): void => {
-    emit('projectSignal', pageWindow(nextRows))
-  }
 
   const connection = {
+    ...windows.connection,
     projectTimeZone: 'UTC',
     on(
       event: string,
@@ -155,22 +131,24 @@ function seededContext(initial: WordsStub[] = []): {
       const bucket = listeners.get(event) ?? new Set()
       listeners.set(event, bucket)
       bucket.add(listener)
-      if (event === 'projectSignal') {
-        listener(pageWindow(rows))
-      }
+      const stopWindows = windows.connection.on(event, listener)
 
       return () => {
+        stopWindows()
         bucket.delete(listener)
       }
     },
-    registerTableWindow(tableKey: string): void {
-      registered.add(tableKey)
+    registerTableWindow(
+      ...args: Parameters<typeof windows.connection.registerTableWindow>
+    ): void {
+      registered.add(args[0])
+      windows.connection.registerTableWindow(...args)
     },
-    unregisterTableWindow(tableKey: string): void {
-      registered.delete(tableKey)
-    },
-    sendTableViewport(): boolean {
-      return true
+    unregisterTableWindow(
+      ...args: Parameters<typeof windows.connection.unregisterTableWindow>
+    ): void {
+      registered.delete(args[0])
+      windows.connection.unregisterTableWindow(...args)
     },
     sendTableRendered(): boolean {
       return true
@@ -197,7 +175,6 @@ function seededContext(initial: WordsStub[] = []): {
       }
       return count
     },
-    serveWindow,
   }
 }
 

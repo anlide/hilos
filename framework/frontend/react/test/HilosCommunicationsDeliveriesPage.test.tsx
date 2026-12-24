@@ -5,7 +5,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { act, cleanup, fireEvent, render } from '@testing-library/react'
 import {
-  type TableViewportController,
   ActionLifecycle,
   HILOS_VIEW_MODE_STRIP_TEXT_ID,
   HilosPages,
@@ -21,9 +20,9 @@ import type {
   HilosRouter,
   PageRouteMatch,
   ProjectSignal,
-  TableViewportDescriptor,
 } from '@hilos/core/base'
 import type { HilosDeliveriesContext } from '@hilos/core/admin/communications'
+import { createTableWindowServer } from '@hilos/core/testing'
 
 import { HilosCommunicationsDeliveriesPage } from '../src/admin/communications/HilosCommunicationsDeliveriesPage.js'
 import { HilosRouterContext } from '../src/hilosRouterContext.js'
@@ -94,87 +93,44 @@ function seededContext(
 ): {
   context: HilosDeliveriesContext
   sent: SentAction[]
-  requests: { registrations: number; viewports: number; windows: number }
+  requests: () => { registrations: number; viewports: number; windows: number }
   answer: (requestId: string) => void
 } {
   const scopes = new ScopeManager()
   scopes.openPage(HilosPages.COMMUNICATIONS_DELIVERIES)
-  const windowListeners = new Set<Listener>()
-  const requests = { registrations: 0, viewports: 0, windows: 0 }
-  const serveWindow = (
-    page: string = HilosPages.COMMUNICATIONS_DELIVERIES,
-    tableKey: string = TABLE,
-    descriptor?: TableViewportDescriptor,
-  ): void => {
-    requests.windows += 1
-    const data = {
-      page,
-      tableKey,
-      requestId: descriptor?.requestId,
-      rows: [
-        { rowKey: '57', slots: { delivery } },
-        ...Object.entries(neighbors).map(([rowKey, neighbor]) => ({
-          rowKey,
-          slots: { delivery: neighbor },
-        })),
-      ],
-      totalCount: 1 + Object.keys(neighbors).length,
-      totalExact: true,
-      firstAnchor: null,
-      lastAnchor: null,
-      offset: 0,
-      limit: 25,
-      hasRowsBefore: false,
-      hasRowsAfter: false,
-      sort: [],
-    }
-    for (const listener of windowListeners) {
-      listener({ data })
-    }
-  }
+  let registrations = 0
+  let served = 0
+  // The window server answers every window request with the same deliveries.
+  const windows = createTableWindowServer({
+    page: HilosPages.COMMUNICATIONS_DELIVERIES,
+    tables: {
+      [TABLE]: () => {
+        served += 1
+
+        return {
+          rows: [
+            { rowKey: '57', slots: { delivery } },
+            ...Object.entries(neighbors).map(([rowKey, neighbor]) => ({
+              rowKey,
+              slots: { delivery: neighbor },
+            })),
+          ],
+          limit: 25,
+        }
+      },
+    },
+  })
 
   const connection = {
+    ...windows.connection,
     registerTableWindow(
-      _key: string,
-      controller: TableViewportController<unknown>,
+      ...registration: Parameters<typeof windows.connection.registerTableWindow>
     ): void {
-      requests.registrations += 1
-      controller.ingestSubscriptionWindow(
-        [],
-        0,
-        true,
-        null,
-        null,
-        25,
-        undefined,
-        {},
-        [],
-      )
-      serveWindow()
-    },
-    unregisterTableWindow(): void {},
-    tableWindowDescriptors: () => ({}),
-    sendTableViewport(
-      page: string,
-      tableKey: string,
-      descriptor: TableViewportDescriptor,
-    ): boolean {
-      requests.viewports += 1
-      serveWindow(page, tableKey, descriptor)
-
-      return true
+      registrations += 1
+      windows.connection.registerTableWindow(...registration)
     },
     sendTableRendered(): boolean {
       return true
-    },
-    on(event: string, listener: Listener): () => void {
-      if (event === 'tableWindow') {
-        windowListeners.add(listener)
-
-        return () => windowListeners.delete(listener)
-      }
-
-      return () => {}
     },
   }
   const successListeners = new Set<Listener>()
@@ -207,7 +163,11 @@ function seededContext(
       actions,
     },
     sent,
-    requests,
+    requests: () => ({
+      registrations,
+      viewports: windows.requests.length,
+      windows: served,
+    }),
     answer(requestId: string): void {
       for (const listener of successListeners) {
         listener({
@@ -506,11 +466,11 @@ it('updates formatted delivery moments live without a new window or losing table
     expect(table?.querySelector('dd')?.textContent).toContain('Backup is ready')
     expect(readerZone).not.toBe(browserZone)
 
-    const beforeZoneChange = { ...requests }
+    const beforeZoneChange = requests()
     act(() => reader.choose(readerZone))
 
     expect(hilosTimeZone.get()).toBe(readerZone)
-    expect(requests).toEqual(beforeZoneChange)
+    expect(requests()).toEqual(beforeZoneChange)
     expect(document.querySelector('table')).toBe(table)
     expect(document.querySelector('table [data-id="hilos-table-row-57"]')).toBe(
       row57,

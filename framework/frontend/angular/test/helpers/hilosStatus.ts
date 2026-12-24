@@ -30,6 +30,7 @@ import type {
 } from '@hilos/core/admin/status'
 
 import type { PublicStatusFile, PublicStatusFetch } from '@hilos/core/status'
+import { createTableWindowServer } from '@hilos/core/testing'
 
 import { HILOS_ROUTER } from '../../src/hilosRouterToken.js'
 
@@ -82,6 +83,16 @@ export function statusHarness(page: string = HilosPages.STATUS) {
   const emit = (event: string, value: unknown): void => {
     for (const listener of [...(listeners.get(event) ?? [])]) listener(value)
   }
+  // The window server answers every window request with the rows the last page
+  // answer declared; a page answer takes its windows from there too.
+  const windows = createTableWindowServer({
+    page,
+    deliver: (frame) =>
+      emit(
+        frame.type === 'table_window' ? 'tableWindow' : 'tableWindowRefused',
+        { data: frame.data },
+      ),
+  })
   let connectionState: ConnectionState = 'connected'
   let protectedMode = PROTECTED_MODE_INACTIVE
   const connection = {
@@ -110,9 +121,11 @@ export function statusHarness(page: string = HilosPages.STATUS) {
       sent.push({ action, data, requestId })
       return true
     },
-    sendTableViewport(...args: unknown[]) {
+    sendTableViewport(
+      ...args: Parameters<HilosConnection['sendTableViewport']>
+    ) {
       viewports.push(args)
-      return true
+      return windows.connection.sendTableViewport(...args)
     },
     sendTableRendered(...args: unknown[]) {
       rendered.push(args)
@@ -201,6 +214,7 @@ export function statusHarness(page: string = HilosPages.STATUS) {
     context,
     router,
     sent,
+    windows,
     viewports,
     focuses,
     facets,
@@ -273,20 +287,17 @@ export function statusSubscribersHarness(viewer = false) {
   return {
     ...h,
     window(rows: readonly TableRow[] = [subscriberRow()], filter = {}) {
+      h.windows.tables.hilosStatusSubscribers = {
+        rows,
+        limit: 25,
+        sort: [{ field: 'subscribedAt', direction: 'desc' }],
+        filter,
+      }
       answer({
         windows: {
-          hilosStatusSubscribers: {
-            rows,
-            totalCount: rows.length,
-            totalExact: true,
-            hasRowsBefore: false,
-            hasRowsAfter: false,
-            firstAnchor: null,
-            lastAnchor: null,
-            limit: 25,
-            sort: [{ field: 'subscribedAt', direction: 'desc' }],
-            filter,
-          },
+          hilosStatusSubscribers: h.windows.subscriptionWindow(
+            'hilosStatusSubscribers',
+          ),
         },
       })
     },
@@ -399,21 +410,16 @@ export function statusWorksHarness(viewer = false) {
       data = worksData,
       filter = {},
     ) {
+      h.windows.tables.hilosStatusWorks = {
+        rows,
+        limit: 25,
+        sort: [{ field: 'startsAt', direction: 'asc' }],
+        filter,
+      }
       answer({
         data: { statusWorks: data },
         windows: {
-          hilosStatusWorks: {
-            rows,
-            totalCount: rows.length,
-            totalExact: true,
-            hasRowsBefore: false,
-            hasRowsAfter: false,
-            firstAnchor: null,
-            lastAnchor: null,
-            limit: 25,
-            sort: [{ field: 'startsAt', direction: 'asc' }],
-            filter,
-          },
+          hilosStatusWorks: h.windows.subscriptionWindow('hilosStatusWorks'),
         },
       })
     },

@@ -27,6 +27,7 @@ import {
   type HilosRouter,
   type PageRouteMatch,
 } from '@hilos/core/base'
+import { createTableWindowServer } from '@hilos/core/testing'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { markRaw, nextTick } from 'vue'
 
@@ -34,6 +35,7 @@ import HilosDaemonCronPage from './HilosDaemonCronPage.vue'
 import { hilosRouterKey } from '../../hilosRouterKey.js'
 import { readerMomentText } from '../../../../test-support/readerMomentText.js'
 
+const TABLE = 'hilosDaemonCron'
 const NOTICE_ROOM =
   '.position-relative > .alert-warning.invisible[aria-hidden="true"]'
 
@@ -78,23 +80,14 @@ function harness(
     for (const listener of listeners.get(event) ?? [])
       listener(payload as never)
   }
-  const register = vi.fn(
-    (_key: string, controller: TableViewportController<unknown>) => {
-      controller.ingestSubscriptionWindow(
-        [],
-        0,
-        true,
-        null,
-        null,
-        25,
-        undefined,
-        { node: 'n1' },
-        [],
-      )
-    },
-  )
-  const unregister = vi.fn()
-  const sendViewport = vi.fn<HilosConnection['sendTableViewport']>(() => true)
+  // The window server answers every window request with the rows standing then.
+  const windows = createTableWindowServer({
+    page: HilosPages.DAEMON_CRON,
+    tables: { [TABLE]: { rows: [], limit: 25, filter: { node: 'n1' } } },
+  })
+  const register = vi.fn(windows.connection.registerTableWindow)
+  const unregister = vi.fn(windows.connection.unregisterTableWindow)
+  const sendViewport = vi.fn(windows.connection.sendTableViewport)
   const send = vi.fn(() => true)
   const connection = {
     get projectTimeZone() {
@@ -104,11 +97,15 @@ function harness(
       const group = listeners.get(event) ?? new Set()
       group.add(listener)
       listeners.set(event, group)
-      return () => group.delete(listener)
+      const stopWindows = windows.connection.on(event, listener)
+      return () => {
+        stopWindows()
+        group.delete(listener)
+      }
     },
     registerTableWindow: register,
     unregisterTableWindow: unregister,
-    tableWindowDescriptors: () => ({}),
+    tableWindowDescriptors: windows.connection.tableWindowDescriptors,
     sendTableViewport: sendViewport,
     sendTableRendered(): void {},
     send,
@@ -124,6 +121,7 @@ function harness(
   return {
     view,
     connection,
+    windows,
     listeners,
     register,
     unregister,
@@ -145,21 +143,18 @@ function harness(
     reported(value: boolean): void {
       scope.data.set(DAEMON_CRON_REPORTED_DATA, value)
     },
+    /** Change the rows and send them: to the request still waiting, or unasked. */
     window(rows: Record<string, unknown>[]): void {
-      emit('tableWindow', {
-        data: {
-          page: HilosPages.DAEMON_CRON,
-          tableKey: 'hilosDaemonCron',
-          rows: rows.map((rule) => ({
-            rowKey: String(rule.rowKey),
-            slots: { rule },
-          })),
-          totalCount: rows.length,
-          hasRowsBefore: false,
-          hasRowsAfter: false,
-          sort: sendViewport.mock.calls.at(-1)?.[2].sort ?? [],
-        },
-      })
+      windows.tables[TABLE] = {
+        rows: rows.map((rule) => ({
+          rowKey: String(rule.rowKey),
+          slots: { rule },
+        })),
+        limit: 25,
+      }
+      // A request a case holds gets these rows as its answer.
+      if (windows.lastRequest(TABLE)?.answered === false) windows.answer()
+      else windows.snapshot(TABLE)
     },
   }
 }
@@ -365,6 +360,8 @@ describe('HilosDaemonCronPage', () => {
         '[data-id="hilos-table-search"]',
       )
       const requests = h.sendViewport.mock.calls.length
+      // The search waits: the old row stands until the searched window lands.
+      const answerAgain = h.windows.hold()
       await search.setValue('no-such-rule-or-agent')
       expect(h.sendViewport).toHaveBeenCalledTimes(requests + 1)
       expect(h.sendViewport).toHaveBeenLastCalledWith(
@@ -383,6 +380,7 @@ describe('HilosDaemonCronPage', () => {
         false,
       )
       h.window([])
+      answerAgain()
       await nextTick()
       for (const empty of h.view.findAll(
         '[data-id="hilos-table-no-matches"]',

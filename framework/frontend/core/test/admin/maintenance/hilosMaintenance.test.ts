@@ -44,7 +44,6 @@ import { Emitter } from '../../../src/connection/events.js'
 import {
   HilosConnection,
   type HilosConnectionEventMap,
-  type TableViewportDescriptor,
   type TableWindowDescriptorSource,
 } from '../../../src/connection/HilosConnection.js'
 import { createHilosConnection } from '../../../src/connection/createHilosConnection.js'
@@ -55,6 +54,7 @@ import { bindAdminAccess } from '../../../src/session/adminAccess.js'
 import { HilosPages } from '../../../src/routing/hilosPages.js'
 import { SIGNAL_TYPE_PAGE_RESPONSE } from '../../../src/protocol/constants.js'
 import { bindPageScope } from '../../../src/subscription/bindPageScope.js'
+import { createTableWindowServer } from '../../../src/testing/index.js'
 import { Socket } from '../../status/fixtures.js'
 import {
   readWireContract,
@@ -98,17 +98,28 @@ function circleRowWithMember(
   }
 }
 
+const CIRCLE_TABLE = 'hilosVerifierCircle'
+
 /** A connection event source that records the factory's outgoing table frames. */
 class MaintenanceCircleConnection {
   private readonly emitter = new Emitter<HilosConnectionEventMap>()
   private activeListeners = 0
 
   readonly registered = new Map<string, TableWindowDescriptorSource>()
-  readonly viewports: Array<{
-    page: string
-    tableKey: string
-    descriptor: TableViewportDescriptor
-  }> = []
+  /** The window server answers every window request with the rows standing then. */
+  readonly windows = createTableWindowServer({
+    page: HilosPages.MAINTENANCE,
+    tables: { [CIRCLE_TABLE]: { rows: [], limit: 25 } },
+    deliver: (frame) => {
+      if (frame.type === 'table_window')
+        this.emit('tableWindow', {
+          kind: 'tableWindow',
+          data: frame.data,
+          envelope: { ...frame },
+        })
+    },
+  })
+  readonly viewports = this.windows.requests
   readonly rendered: Array<{
     page: string
     tableKey: string
@@ -138,14 +149,7 @@ class MaintenanceCircleConnection {
           this.registered.delete(tableKey)
         }
       },
-      sendTableViewport: (
-        page: string,
-        tableKey: string,
-        descriptor: TableViewportDescriptor,
-      ) => {
-        this.viewports.push({ page, tableKey, descriptor })
-        return true
-      },
+      sendTableViewport: this.windows.connection.sendTableViewport,
       sendTableRendered: (
         page: string,
         tableKey: string,
@@ -171,6 +175,7 @@ class MaintenanceCircleConnection {
 
   /** Publish a page response with one first table window. */
   emitPageResponse(page: string, row: TableRow): void {
+    this.windows.tables[CIRCLE_TABLE] = { page, rows: [row], limit: 10 }
     this.emit('projectSignal', {
       kind: 'project',
       type: SIGNAL_TYPE_PAGE_RESPONSE,
@@ -178,18 +183,7 @@ class MaintenanceCircleConnection {
         page,
         payload: {
           windows: {
-            hilosVerifierCircle: {
-              filter: {},
-              rows: [row],
-              sort: [],
-              limit: 10,
-              totalCount: 1,
-              totalExact: true,
-              hasRowsBefore: false,
-              hasRowsAfter: false,
-              firstAnchor: null,
-              lastAnchor: null,
-            },
+            [CIRCLE_TABLE]: this.windows.subscriptionWindow(CIRCLE_TABLE),
           },
         },
       },
@@ -438,19 +432,27 @@ describe('createHilosMaintenanceCircleTable', () => {
 
   it('holds its window on the maintenance page under the circle table key', () => {
     const registered: string[] = []
-    const sent: Array<{ page: string; tableKey: string }> = []
+    const windows = createTableWindowServer({
+      page: 'hilos_maintenance',
+      tables: { [CIRCLE_TABLE]: { rows: [], limit: 25 } },
+    })
     const connection = {
-      on: () => () => {},
+      ...windows.connection,
       sendTableRendered: () => true,
-      registerTableWindow: (tableKey: string) => registered.push(tableKey),
-      unregisterTableWindow: () => {},
-      sendTableViewport: (page: string, tableKey: string) =>
-        sent.push({ page, tableKey }) > 0,
+      registerTableWindow: (
+        tableKey: string,
+        source: TableWindowDescriptorSource,
+      ) => {
+        registered.push(tableKey)
+        windows.connection.registerTableWindow(tableKey, source)
+      },
     } as unknown as HilosConnection
+    const scopes = new ScopeManager()
+    scopes.openPage(HilosPages.MAINTENANCE)
     const circle = createHilosMaintenanceCircleTable(
       {
         connection,
-        scopes: new ScopeManager(),
+        scopes,
         actions: {} as unknown as ActionLifecycle,
       },
       circleView(),
@@ -459,24 +461,12 @@ describe('createHilosMaintenanceCircleTable', () => {
     circle.start()
     // The first window rides the page's own answer; a request for it again goes to the
     // same address.
-    circle.controller.ingestSubscriptionWindow(
-      [],
-      0,
-      true,
-      null,
-      null,
-      25,
-      undefined,
-      {},
-      [],
-    )
     circle.controller.refresh()
 
     expect(registered).toEqual(['hilosVerifierCircle'])
-    expect(sent.at(-1)).toEqual({
-      page: 'hilos_maintenance',
-      tableKey: 'hilosVerifierCircle',
-    })
+    expect(
+      windows.requests.map(({ page, tableKey }) => ({ page, tableKey })),
+    ).toEqual([{ page: 'hilos_maintenance', tableKey: 'hilosVerifierCircle' }])
     circle.dispose()
   })
 

@@ -378,6 +378,8 @@ describe('Status History standard viewport', () => {
   it('offers only Start orders, saved-key component/outcome facets and a reader-zone calendar period', () => {
     const h = setup()
     h.window()
+    // No request below is answered: the rows read at the end are the ones the table keeps.
+    h.windows.hold()
     const controller = h.table.controller
     expect(
       controller.frame.columns

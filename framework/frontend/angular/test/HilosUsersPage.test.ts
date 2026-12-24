@@ -20,6 +20,7 @@ import type {
   PageRouteMatch,
 } from '@hilos/core/base'
 import type { HilosUsersContext } from '@hilos/core/admin/users'
+import { createTableWindowServer } from '@hilos/core/testing'
 import { HIDDEN_VALUE } from '@hilos/core/base'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
@@ -68,7 +69,7 @@ interface UserSeed {
  *
  * @param user The seeded person.
  */
-function wireRow(user: UserSeed): Record<string, unknown> {
+function wireRow(user: UserSeed) {
   return {
     rowKey: user.id,
     slots: {
@@ -131,7 +132,6 @@ function seededContext(users: UserSeed[]): HilosUsersContext {
 function liveUsers(users: UserSeed[]): LiveUsers {
   const scopes = new ScopeManager()
   scopes.openPage('hilos_users')
-  const windowListeners = new Set<(signal: { data: unknown }) => void>()
   const deltaListeners = new Set<(signal: { data: unknown }) => void>()
   const progressListeners = new Set<(signal: { data: unknown }) => void>()
   const progress = (data: Record<string, unknown>): void => {
@@ -148,54 +148,35 @@ function liveUsers(users: UserSeed[]): LiveUsers {
       })
     }
   }
-  const serveWindow = (page = 'hilos_users', tableKey = 'hilosUsers'): void => {
-    const data = {
-      page,
-      tableKey,
-      rows: users.map(wireRow),
-      totalCount: users.length,
-      offset: 0,
-      limit: 10,
-      hasRowsBefore: false,
-      hasRowsAfter: false,
-      sort: [],
-    }
-    for (const listener of windowListeners) {
-      listener({ data })
-    }
-  }
+  // The first window arrives with the page's own answer (HIL-642), and every window
+  // the reader changes is answered with the same people.
+  const windows = createTableWindowServer({
+    page: 'hilos_users',
+    tables: { hilosUsers: { rows: users.map(wireRow), limit: 10 } },
+  })
 
   const connection = {
+    ...windows.connection,
     sendAction(): boolean {
       return true
     },
-    // The first window arrives with the page's own answer (HIL-642), and binding
-    // is when that answer would have landed.
-    registerTableWindow(): void {
-      serveWindow()
-    },
-    unregisterTableWindow(): void {},
-    tableWindowDescriptors: () => ({}),
-    sendTableViewport(page: string, tableKey: string): boolean {
-      serveWindow(page, tableKey)
-
-      return true
-    },
+    sendTableRendered: () => true,
     on(
       event: string,
       listener: (signal: { data: unknown }) => void,
     ): () => void {
-      const listeners =
-        event === 'tableWindow'
-          ? windowListeners
-          : event === 'tableViewportDelta'
-            ? deltaListeners
-            : event === 'tableProgress'
-              ? progressListeners
-              : null
-      listeners?.add(listener)
+      if (event === 'tableViewportDelta') {
+        deltaListeners.add(listener)
 
-      return () => listeners?.delete(listener)
+        return () => deltaListeners.delete(listener)
+      }
+      if (event === 'tableProgress') {
+        progressListeners.add(listener)
+
+        return () => progressListeners.delete(listener)
+      }
+
+      return windows.connection.on(event, listener)
     },
   }
   const collection = entityCollection(scopes, USER_ENTITY_TYPE, userFromFields)

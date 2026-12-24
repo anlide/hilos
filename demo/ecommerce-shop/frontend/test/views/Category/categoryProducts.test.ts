@@ -6,7 +6,9 @@ import {
   ingest,
   parseSignalValue,
   type EntityRef,
+  type HilosConnection,
 } from '@hilos/core/base'
+import { createTableWindowServer } from '@hilos/core/testing'
 
 import { scopes } from '../../../src/bootstrap/session.js'
 import { kindText } from '../../../src/catalog/catalog.js'
@@ -39,7 +41,7 @@ const wire = vi.hoisted(() => {
       }),
       registerTableWindow: vi.fn(),
       unregisterTableWindow: vi.fn(),
-      sendTableViewport: vi.fn(),
+      sendTableViewport: vi.fn<HilosConnection['sendTableViewport']>(),
       sendTableRendered: vi.fn(),
       sendTableFacets: vi.fn(),
     },
@@ -78,25 +80,36 @@ function emit(name: string, signal: unknown): void {
   for (const listener of wire.listeners.get(name) ?? []) listener(signal)
 }
 
+// The window server answers every window request with the product standing then;
+// firstWindow() writes the page answer that opens the table.
+const windows = createTableWindowServer({
+  page,
+  deliver: (frame) =>
+    emit(
+      frame.type === 'table_window' ? 'tableWindow' : 'tableWindowRefused',
+      frame,
+    ),
+})
+wire.connection.sendTableViewport.mockImplementation(
+  windows.connection.sendTableViewport,
+)
+
 function firstWindow(categoryId: number, product: CategoryProductRow): void {
+  windows.tables[CATEGORY_PRODUCTS_TABLE] = {
+    rows: [{ rowKey: product.id, slots: { product } }],
+    limit: 25,
+    sort: [{ field: 'price', direction: 'asc' }],
+    filter: { category: categoryId },
+  }
   emit('projectSignal', {
     type: SIGNAL_TYPE_PAGE_RESPONSE,
     data: {
       page,
       payload: {
         windows: {
-          [CATEGORY_PRODUCTS_TABLE]: {
-            rows: [{ rowKey: product.id, slots: { product } }],
-            totalCount: 1,
-            totalExact: true,
-            hasRowsBefore: false,
-            hasRowsAfter: false,
-            firstAnchor: null,
-            lastAnchor: null,
-            limit: 25,
-            sort: [{ field: 'price', direction: 'asc' }],
-            filter: { category: categoryId },
-          },
+          [CATEGORY_PRODUCTS_TABLE]: windows.subscriptionWindow(
+            CATEGORY_PRODUCTS_TABLE,
+          ),
         },
       },
     },

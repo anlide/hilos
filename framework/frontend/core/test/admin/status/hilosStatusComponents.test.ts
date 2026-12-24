@@ -139,6 +139,7 @@ describe('Status Components', () => {
     const h = harness(HilosPages.STATUS_COMPONENTS)
     const table = createHilosStatusComponentsTable(h.context)
     const controller = table.controller
+    h.windows.tables.hilosStatusComponents = { rows: [], limit: 25 }
     table.start()
     controller.ingestSubscriptionWindow(
       [],

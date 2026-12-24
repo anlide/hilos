@@ -152,7 +152,6 @@ describe('HilosChangeLogTableColumnsPage', () => {
     expect(descriptor.requestId).toEqual(expect.any(String))
     act(() =>
       h.pushMetadataWindow(PAGE, TABLE, [ROWS[1]!], false, {
-        requestId: descriptor.requestId,
         totalCount: 30,
         firstAnchor: { name: 'name' },
         lastAnchor: { name: 'name' },
@@ -172,10 +171,8 @@ describe('HilosChangeLogTableColumnsPage', () => {
         anchorDirection: 'after',
       }),
     )
-    const next = h.connection.sendTableViewport.mock.calls.at(-1)![2]
     act(() =>
       h.pushMetadataWindow(PAGE, TABLE, [ROWS[2]!], false, {
-        requestId: next.requestId,
         totalCount: 30,
         rowsBefore: 25,
       }),

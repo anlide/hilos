@@ -20,6 +20,7 @@ import {
   type HilosModerationKindRow,
   type HilosModerationRuleRow,
 } from '@hilos/core/admin/moderation'
+import { createTableWindowServer } from '@hilos/core/testing'
 
 import { readTextWithoutAriaHidden } from '../../../../test/breadcrumb.js'
 import HilosModerationKindRulesPage from './HilosModerationKindRulesPage.vue'
@@ -67,8 +68,18 @@ async function harness(
   const first = { ...initial, ...patch }
   const listeners = new Map<string, (event: { data?: unknown }) => void>()
   const sent: Array<Record<string, unknown>> = []
+  // The window server reads the socket: it answers every window request with the
+  // rows the last page answer declared.
+  const windows = createTableWindowServer({
+    page: PAGE,
+    deliver: (frame) => receive(frame.type, frame.data),
+  })
   const socket: WebSocketLike = {
-    send: (text) => sent.push(JSON.parse(String(text))),
+    send: (text) => {
+      const frame = JSON.parse(String(text)) as Record<string, unknown>
+      sent.push(frame)
+      windows.receive(frame)
+    },
     close: () => {},
     addEventListener: (event, listener) => listeners.set(event, listener),
   }
@@ -115,24 +126,18 @@ async function harness(
   function receive(type: string, data: unknown): void {
     listeners.get('message')?.({ data: JSON.stringify({ type, data }) })
   }
-  function ruleWindow(
+  function declareRules(
     rules = options.empty ? [] : ['Own rule'],
     kind = first.kind,
-  ) {
-    return {
-      filter: { kind },
+  ): void {
+    windows.tables[RULES] = {
       rows: rules.map((rule, index) => ({
         rowKey: String(index + 1),
         slots: { rule: { id: index + 1, kind, rule } },
       })),
-      sort: [{ field: 'id', direction: 'asc' }],
       limit: 25,
-      totalCount: rules.length,
-      totalExact: true,
-      hasRowsBefore: false,
-      hasRowsAfter: false,
-      firstAnchor: null,
-      lastAnchor: null,
+      sort: [{ field: 'id', direction: 'asc' }],
+      filter: { kind },
       rowsBefore: 0,
     }
   }
@@ -140,6 +145,12 @@ async function harness(
     row: HilosModerationKindRow = first,
     rules = options.empty ? [] : ['Own rule'],
   ): void {
+    declareRules(rules, row.kind)
+    windows.tables[TABLE] = {
+      rows: [{ rowKey: row.kind, slots: { kind: row } }],
+      limit: 1,
+      filter: { kind: row.kind },
+    }
     receive('page_response', {
       page: PAGE,
       payload: {
@@ -164,19 +175,8 @@ async function harness(
           pageChildren: [],
         },
         windows: {
-          [RULES]: ruleWindow(rules, row.kind),
-          [TABLE]: {
-            filter: { kind: row.kind },
-            rows: [{ rowKey: row.kind, slots: { kind: row } }],
-            sort: [],
-            limit: 1,
-            totalCount: 1,
-            totalExact: true,
-            hasRowsBefore: false,
-            hasRowsAfter: false,
-            firstAnchor: null,
-            lastAnchor: null,
-          },
+          [RULES]: windows.subscriptionWindow(RULES),
+          [TABLE]: windows.subscriptionWindow(TABLE),
         },
       },
     })
@@ -230,6 +230,7 @@ async function harness(
     answer,
     update,
     sent,
+    windows,
     reopen() {
       connection.close()
       connection.connect()
@@ -260,13 +261,11 @@ async function harness(
         }),
       })
     },
-    ruleAnswer(rules: string[], requestId?: string) {
-      receive('table_window', {
-        page: PAGE,
-        tableKey: RULES,
-        ...ruleWindow(rules),
-        ...(requestId ? { requestId } : {}),
-      })
+    /** Change the rules and send them: to the request still waiting, or unasked. */
+    ruleAnswer(rules: string[]) {
+      declareRules(rules)
+      if (windows.lastRequest(RULES)?.answered === false) windows.answer()
+      else windows.snapshot(RULES)
     },
   }
 }
@@ -804,16 +803,16 @@ describe('HilosModerationKindRulesPage', () => {
   it.each([0, 2])(
     'keeps Nothing found separate from built-ins when metadata ownRuleCount is %s',
     async (ownRuleCount) => {
-      const { view, ruleAnswer, sent } = await harness({ ownRuleCount })
+      const { view, ruleAnswer, windows } = await harness({ ownRuleCount })
       const { controller } = view.getComponent(HilosViewportTable).props() as {
         controller: TableViewportController<HilosModerationRuleRow>
       }
+      windows.hold()
       controller.setSearch('no-match')
-      const requestId = String(
-        sent.filter((frame) => frame.type === 'table_viewport').at(-1)
-          ?.requestId,
-      )
-      ruleAnswer([], requestId)
+      expect(windows.lastRequest()?.filter).toMatchObject({
+        search: 'no-match',
+      })
+      ruleAnswer([])
       await nextTick()
       expect(view.text()).toContain('Nothing found')
       expect(view.text()).not.toContain('No rules of your own yet')

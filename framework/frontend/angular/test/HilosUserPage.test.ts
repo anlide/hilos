@@ -5,7 +5,6 @@
 // window at once, and finds the confirmation in it disabled by the mode.
 import { TestBed, type ComponentFixture } from '@angular/core/testing'
 import {
-  type TableViewportController,
   ActionLifecycle,
   ActionError,
   type ActionHandle,
@@ -38,6 +37,7 @@ import {
   type HilosAccountMergeProgress,
   type HilosUsersContext,
 } from '@hilos/core/admin/users'
+import { createTableWindowServer } from '@hilos/core/testing'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { HilosUserPage } from '../src/admin/users/HilosUserPage.js'
@@ -229,55 +229,34 @@ function userContext(
       },
     },
   ]
-  const tableWindowListeners: Array<(signal: unknown) => void> = []
   const tableDeltaListeners: Array<(signal: unknown) => void> = []
-  const serveCandidates = (requestId?: string): void => {
-    const signal = {
-      kind: 'tableWindow',
-      data: {
-        page: HilosPages.USER,
-        tableKey: 'mergeCandidates',
-        requestId,
-        rows: candidateRows(),
-        totalCount: 2,
-        totalExact: true,
-        firstAnchor: null,
-        lastAnchor: null,
-        offset: 0,
+  // The window server answers every window request with the candidates standing then.
+  // The first window has none: no survivor narrows it, so the page has to ask.
+  const windows = createTableWindowServer({
+    page: HilosPages.USER,
+    tables: {
+      mergeCandidates: (request) => ({
+        rows: request ? candidateRows() : [],
         limit: 10,
-        hasRowsBefore: false,
-        hasRowsAfter: false,
-        sort: [],
-      },
-    }
-    for (const listener of tableWindowListeners) {
-      listener(signal)
-    }
-  }
+      }),
+    },
+  })
   const registerWindow = connection.registerTableWindow.bind(connection)
   vi.spyOn(connection, 'registerTableWindow').mockImplementation(
     (key, source) => {
       registerWindow(key, source)
-      if (key === 'mergeCandidates')
-        (source as TableViewportController<unknown>).ingestSubscriptionWindow(
-          [],
-          0,
-          true,
-          null,
-          null,
-          10,
-          undefined,
-          {},
-          [],
-        )
+      windows.connection.registerTableWindow(key, source)
+    },
+  )
+  const unregisterWindow = connection.unregisterTableWindow.bind(connection)
+  vi.spyOn(connection, 'unregisterTableWindow').mockImplementation(
+    (key, source) => {
+      unregisterWindow(key, source)
+      windows.connection.unregisterTableWindow(key, source)
     },
   )
   vi.spyOn(connection, 'sendTableViewport').mockImplementation(
-    (_page, _table, descriptor) => {
-      serveCandidates(descriptor.requestId)
-
-      return true
-    },
+    windows.connection.sendTableViewport,
   )
   const resendAt = Date.now()
   // The server's word on the step, answered on the next microtask as a socket would.
@@ -337,9 +316,6 @@ function userContext(
         listener as (signal: Record<string, unknown>) => void,
       )
     }
-    if (event === 'tableWindow') {
-      tableWindowListeners.push(listener as (signal: unknown) => void)
-    }
     if (event === 'tableViewportDelta') {
       tableDeltaListeners.push(listener as (signal: unknown) => void)
     }
@@ -350,7 +326,13 @@ function userContext(
       ])
     }
 
-    return on(event, listener)
+    const stop = on(event, listener)
+    const stopWindows = windows.connection.on(String(event), listener)
+
+    return () => {
+      stopWindows()
+      stop()
+    }
   })
 
   const actions = new ActionLifecycle(connection)

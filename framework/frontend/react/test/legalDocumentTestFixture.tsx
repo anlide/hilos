@@ -13,6 +13,7 @@ import {
   type TableRow,
   type TableViewportController,
 } from '@hilos/core/base'
+import { createTableWindowServer } from '@hilos/core/testing'
 import { vi } from 'vitest'
 import { HilosRouterContext } from '../src/hilosRouterContext.js'
 
@@ -164,17 +165,10 @@ function windowOf(page: HilosPageKey, rows: TableRow[], document: string) {
   return {
     filter: page === HilosPages.LEGAL_DOCUMENT ? {} : { document },
     rows,
-    totalCount: rows.length,
-    totalExact: true,
-    hasRowsBefore: false,
-    hasRowsAfter: false,
-    firstAnchor: null,
-    lastAnchor: null,
     limit: 25,
-    sort:
-      page === HilosPages.LEGAL_DOCUMENT_REVISIONS
-        ? [{ field: 'publishedOn', direction: 'desc' }]
-        : null,
+    ...(page === HilosPages.LEGAL_DOCUMENT_REVISIONS
+      ? { sort: [{ field: 'publishedOn', direction: 'desc' }] as const }
+      : {}),
   }
 }
 
@@ -222,22 +216,20 @@ export function legalDocumentTestHarness(
   const listeners = new Map<string, Set<Listener>>()
   const live = new Map<string, number>()
   const controllers = new Map<string, TableViewportController<unknown>>()
-  const sendViewport = vi.fn(() => true)
   const sendRendered = vi.fn(() => true)
   const dispatch = vi.fn()
   const tableKey = tableKeyFor(page)
   const tableRows = rowsFor(page, options.rows)
-  const answer = {
-    type: 'page_response',
-    data: {
-      page,
-      payload: {
-        windows: {
-          [tableKey]: windowOf(page, tableRows, documentKey),
-        },
-      },
-    },
-  }
+  // The window server opens the tab's table and answers every window request with
+  // its rows; an unanswered page leaves the table without its first window.
+  const windows = createTableWindowServer({
+    page,
+    tables:
+      options.answered === false
+        ? {}
+        : { [tableKey]: windowOf(page, tableRows, documentKey) },
+  })
+  const sendViewport = vi.fn(windows.connection.sendTableViewport)
   const context = {
     scopes,
     connection: {
@@ -245,9 +237,11 @@ export function legalDocumentTestHarness(
         const group = listeners.get(event) ?? new Set<Listener>()
         listeners.set(event, group)
         group.add(listener)
-        if (event === 'projectSignal' && options.answered !== false)
-          listener(answer as never)
-        return () => group.delete(listener)
+        const stopWindows = windows.connection.on(event, listener)
+        return () => {
+          stopWindows()
+          group.delete(listener)
+        }
       },
       registerTableWindow(
         key: string,
@@ -255,9 +249,14 @@ export function legalDocumentTestHarness(
       ) {
         live.set(key, (live.get(key) ?? 0) + 1)
         controllers.set(key, controller)
+        windows.connection.registerTableWindow(key, controller)
       },
-      unregisterTableWindow(key: string) {
+      unregisterTableWindow(
+        key: string,
+        controller?: TableViewportController<unknown>,
+      ) {
         live.set(key, (live.get(key) ?? 0) - 1)
+        windows.connection.unregisterTableWindow(key, controller)
       },
       sendTableViewport: sendViewport,
       sendTableRendered: sendRendered,

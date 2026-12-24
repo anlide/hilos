@@ -5,23 +5,49 @@ import {
 } from '../../../src/admin/changeLog/hilosChangeLogNoisyColumns.js'
 import { type HilosChangeLogContext } from '../../../src/admin/changeLog/hilosChangeLog.js'
 import { ScopeManager } from '../../../src/state/ScopeManager.js'
+import { createTableWindowServer } from '../../../src/testing/index.js'
 
 /** A real page scope and an observable connection boundary. */
 function harness() {
   const scopes = new ScopeManager()
   scopes.openPage('hilos_change_log_noisy')
   const listeners = new Map<string, Set<(signal: unknown) => void>>()
+  // The window server answers every window request with the rows it opened with.
+  const windows = createTableWindowServer({
+    page: 'hilos_change_log_noisy',
+    tables: {
+      hilosChangeLogNoisyColumns: {
+        rows: [
+          {
+            rowKey: 'bot.heartbeat',
+            slots: {
+              noisyColumn: {
+                table: 'bot',
+                column: 'heartbeat',
+                reason: 'Automatic',
+              },
+            },
+          },
+        ],
+        limit: 25,
+      },
+    },
+  })
   const connection = {
-    registerTableWindow: vi.fn(),
-    unregisterTableWindow: vi.fn(),
-    tableWindowDescriptors: () => ({}),
-    sendTableViewport: vi.fn(() => true),
+    registerTableWindow: vi.fn(windows.connection.registerTableWindow),
+    unregisterTableWindow: vi.fn(windows.connection.unregisterTableWindow),
+    tableWindowDescriptors: windows.connection.tableWindowDescriptors,
+    sendTableViewport: vi.fn(windows.connection.sendTableViewport),
     sendTableRendered: vi.fn(() => true),
     on(event: string, listener: (signal: unknown) => void) {
       const set = listeners.get(event) ?? new Set()
       listeners.set(event, set)
       set.add(listener)
-      return () => set.delete(listener)
+      const stopWindows = windows.connection.on(event, listener)
+      return () => {
+        stopWindows()
+        set.delete(listener)
+      }
     },
   }
   const table = createHilosChangeLogNoisyColumnsTable({
@@ -79,40 +105,6 @@ describe('noisy-column viewport', () => {
       'hilosChangeLogNoisyColumns',
       expect.anything(),
     )
-    for (const listener of listeners.get('projectSignal') ?? [])
-      listener({
-        type: 'page_response',
-        data: {
-          page: 'hilos_change_log_noisy',
-          payload: {
-            windows: {
-              hilosChangeLogNoisyColumns: {
-                filter: {},
-                rows: [
-                  {
-                    rowKey: 'bot.heartbeat',
-                    slots: {
-                      noisyColumn: {
-                        table: 'bot',
-                        column: 'heartbeat',
-                        reason: 'Automatic',
-                      },
-                    },
-                  },
-                ],
-                totalCount: 1,
-                totalExact: true,
-                hasRowsBefore: false,
-                hasRowsAfter: false,
-                firstAnchor: null,
-                lastAnchor: null,
-                offset: 0,
-                limit: 25,
-              },
-            },
-          },
-        },
-      })
     expect(table.controller.rows.get()).toHaveLength(1)
     expect(connection.sendTableViewport).not.toHaveBeenCalled()
     expect(connection.sendTableRendered).toHaveBeenCalledWith(

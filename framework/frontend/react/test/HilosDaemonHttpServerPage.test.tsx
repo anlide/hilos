@@ -15,8 +15,14 @@ import {
   type HilosDaemonHttpSummary,
   type HilosDaemonNodeHeading,
 } from '@hilos/core/admin/daemon'
+import {
+  createTableWindowServer,
+  type TableWindowState,
+} from '@hilos/core/testing'
 import { HilosDaemonHttpServerPage } from '../src/admin/daemon/HilosDaemonHttpServerPage.js'
 import { HilosRouterContext } from '../src/hilosRouterContext.js'
+
+const TABLE = 'hilosDaemonHttpRoutes'
 
 function harness() {
   const scopes = new ScopeManager()
@@ -41,6 +47,30 @@ function harness() {
   const listeners = new Map<string, Set<(payload: never) => void>>()
   const unregister = vi.fn()
   const register = vi.fn<HilosConnection['registerTableWindow']>()
+  function emit(event: string, value: unknown) {
+    for (const callback of listeners.get(event) ?? []) callback(value as never)
+  }
+  function windowState(rows: Record<string, unknown>[]): TableWindowState {
+    return {
+      rows: rows.map((route) => ({
+        rowKey: String(route.rowKey),
+        slots: { route },
+      })),
+      limit: 25,
+      rowsBefore: 0,
+    }
+  }
+  // The window server answers every window request with the rows standing then.
+  const windows = createTableWindowServer({
+    page: HilosPages.DAEMON_HTTP_SERVER,
+    tables: { [TABLE]: windowState([]) },
+    deliver: (frame) =>
+      emit(
+        frame.type === 'table_window' ? 'tableWindow' : 'tableWindowRefused',
+        { data: frame.data },
+      ),
+  })
+  const sendViewport = vi.fn(windows.connection.sendTableViewport)
   const connection = {
     on(event: string, callback: (payload: never) => void) {
       const group = listeners.get(event) ?? new Set()
@@ -53,7 +83,7 @@ function harness() {
     registerTableWindow: register,
     unregisterTableWindow: unregister,
     tableWindowDescriptors: () => ({}),
-    sendTableViewport: vi.fn(),
+    sendTableViewport: sendViewport,
     sendTableRendered: vi.fn(),
   } as unknown as HilosConnection
   const view = render(
@@ -67,7 +97,7 @@ function harness() {
     register,
     unregister,
     listeners,
-    sendViewport: connection.sendTableViewport,
+    sendViewport,
     find: (id: string): HTMLElement | null =>
       view.container.querySelector(`[data-id="${id}"]`),
     response(
@@ -78,38 +108,21 @@ function harness() {
       act(() => {
         const data = { http, node }
         ingest(scopes.page()!, { data })
-        for (const listener of listeners.get('projectSignal') ?? [])
-          listener({
-            type: 'page_response',
-            data: {
-              page: HilosPages.DAEMON_HTTP_SERVER,
-              payload: {
-                data,
-                ...(rows === undefined
-                  ? {}
-                  : {
-                      windows: {
-                        hilosDaemonHttpRoutes: {
-                          filter: {},
-                          rows: rows.map((route) => ({
-                            rowKey: String(route.rowKey),
-                            slots: { route },
-                          })),
-                          totalCount: rows.length,
-                          totalExact: true,
-                          hasRowsBefore: false,
-                          hasRowsAfter: false,
-                          limit: 25,
-                          sort: [],
-                          firstAnchor: null,
-                          lastAnchor: null,
-                          rowsBefore: 0,
-                        },
-                      },
-                    }),
-              },
+        if (rows !== undefined) windows.tables[TABLE] = windowState(rows)
+        emit('projectSignal', {
+          type: 'page_response',
+          data: {
+            page: HilosPages.DAEMON_HTTP_SERVER,
+            payload: {
+              data,
+              ...(rows === undefined
+                ? {}
+                : {
+                    windows: { [TABLE]: windows.subscriptionWindow(TABLE) },
+                  }),
             },
-          } as never)
+          },
+        })
       })
     },
     selectNode(nodeId: string) {
@@ -123,28 +136,8 @@ function harness() {
       })
     },
     window(rows: Record<string, unknown>[]) {
-      act(() => {
-        for (const listener of listeners.get('tableWindow') ?? [])
-          listener({
-            data: {
-              page: HilosPages.DAEMON_HTTP_SERVER,
-              tableKey: 'hilosDaemonHttpRoutes',
-              rows: rows.map((route) => ({
-                rowKey: String(route.rowKey),
-                slots: { route },
-              })),
-              totalCount: rows.length,
-              totalExact: true,
-              limit: 25,
-              hasRowsBefore: false,
-              hasRowsAfter: false,
-              sort: [],
-              firstAnchor: null,
-              lastAnchor: null,
-              rowsBefore: 0,
-            },
-          } as never)
-      })
+      windows.tables[TABLE] = windowState(rows)
+      act(() => windows.snapshot(TABLE))
     },
   }
 }

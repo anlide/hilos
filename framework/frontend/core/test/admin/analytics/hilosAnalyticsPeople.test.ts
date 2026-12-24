@@ -18,7 +18,6 @@ import {
 import { type HilosAnalyticsContext } from '../../../src/admin/analytics/hilosAnalytics.js'
 import {
   type HilosConnection,
-  type TableViewportDescriptor,
   type TableWindowDescriptorSource,
 } from '../../../src/connection/HilosConnection.js'
 import { formatSnapshotMoment } from '../../../src/format/moment.js'
@@ -33,6 +32,7 @@ import { HIDDEN_VALUE } from '../../../src/state/hiddenValue.js'
 import { ScopeManager } from '../../../src/state/ScopeManager.js'
 import { subscribeSignal } from '../../../src/state/signal.js'
 import { type TableRow } from '../../../src/state/TableRowsStore.js'
+import { createTableWindowServer } from '../../../src/testing/index.js'
 import { hilosTimeZone } from '../../../src/timeZone/timeZoneState.js'
 
 const CONTEXT = {
@@ -83,11 +83,21 @@ function windowSection(
 
 function stubTable(options: Partial<HilosAnalyticsPeopleOptions> = {}) {
   const page = options.page ?? HilosPages.ANALYTICS_PEOPLE
-  const sent: Array<{
-    page: string
-    tableKey: string
-    descriptor: TableViewportDescriptor
-  }> = []
+  // The order the next window ran in, when the server chose it over the asked one.
+  let ranIn: TableWindowSectionWire['sort'] | undefined
+  // The cases hand every window out themselves: a request waits for answer().
+  const windows = createTableWindowServer({
+    page,
+    deliver: (frame) =>
+      emit(
+        frame.type === 'table_window' ? 'tableWindow' : 'tableWindowRefused',
+        frame.type === 'table_window' && ranIn !== undefined
+          ? { ...frame, data: { ...frame.data, sort: ranIn } }
+          : frame,
+      ),
+  })
+  windows.hold()
+  const sent = windows.requests
   const rendered: Array<readonly string[]> = []
   const facets: Array<{
     page: string
@@ -112,14 +122,7 @@ function stubTable(options: Partial<HilosAnalyticsPeopleOptions> = {}) {
       unregisterTableWindow(key: string, source: TableWindowDescriptorSource) {
         if (registered.get(key) === source) registered.delete(key)
       },
-      sendTableViewport(
-        target: string,
-        tableKey: string,
-        descriptor: TableViewportDescriptor,
-      ) {
-        sent.push({ page: target, tableKey, descriptor })
-        return true
-      },
+      sendTableViewport: windows.connection.sendTableViewport,
       sendTableRendered(
         _target: string,
         _tableKey: string,
@@ -185,14 +188,10 @@ function stubTable(options: Partial<HilosAnalyticsPeopleOptions> = {}) {
       }
       emit('projectSignal', { type: 'page_response', data })
     },
-    answer(
-      window = windowSection(),
-      requestId = sent.at(-1)?.descriptor.requestId,
-    ) {
-      emit('tableWindow', {
-        type: 'table_window',
-        data: { page, tableKey: 'hilosAnalyticsPeople', ...window, requestId },
-      })
+    answer(window = windowSection(), sort?: TableWindowSectionWire['sort']) {
+      ranIn = sort
+      windows.tables['hilosAnalyticsPeople'] = window
+      windows.answer()
     },
   }
 }
@@ -530,6 +529,7 @@ describe('Analytics People table lifecycle', () => {
         firstAnchor: { rowKey: 9 },
         lastAnchor: { rowKey: 9 },
       }),
+      [{ field: 'lastSeenTs', direction: 'desc' }],
     )
     expect(table.controller.rows.get()[0]).toMatchObject({
       rowKey: '9',
