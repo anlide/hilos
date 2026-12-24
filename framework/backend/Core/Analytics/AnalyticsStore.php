@@ -17,10 +17,11 @@ use Hilos\Utils\Logger;
  * accumulated in memory then written in multi-row inserts.
  *
  * The admin section's bounded SELECTs live in {@see AnalyticsSectionReader}; personal
- * export reads live in {@see AnalyticsPersonExportReader}. One cluster writer loads each
- * node's journal files through this store ({@see AnalyticsJournalLoader}). The store never decides
- * a moment: every method takes the time of the event as a parameter, because a journal record
- * is loaded long after it happened and its row must carry the moment at the source.
+ * export reads live in {@see AnalyticsPersonExportReader}; what is proven about a connection
+ * is read by {@see AnalyticsWsConnectionReader}. One cluster writer loads each node's journal
+ * files through this store ({@see AnalyticsJournalLoader}). The store never decides a moment:
+ * every method takes the time of the event as a parameter, because a journal record is loaded
+ * long after it happened and its row must carry the moment at the source.
  *
  * A session of a worker or of an agent is found by the key its process drew
  * ({@see AnalyticsJournalRecord::SESSION_KEY_PATTERN}): the insert is an upsert on that key, so
@@ -36,7 +37,7 @@ use Hilos\Utils\Logger;
  */
 final class AnalyticsStore
 {
-    /** @var int Fact rows written by one multi-row insert and linked by one lookup of cause keys */
+    /** @var int Fact rows written by one multi-row insert and linked by one lookup of cause keys; connections raised by one update */
     public const int FACT_PORTION_ROWS = 500;
 
     private const string TABLE_AGENT_USER_ACTION = 'hilos_analytics_agent_user_action';
@@ -58,6 +59,12 @@ final class AnalyticsStore
 
     /** @var array<string, list<array<string, int|string|null>>> Fact rows waiting for {@see self::flushFacts()}, by table */
     private array $facts = [];
+
+    /** @var array<string, array<string, int>> Latest presence of connections waiting for {@see self::flushFacts()}, by node and accept key */
+    private array $connectionPresence = [];
+
+    /** @var array<string, array<string, int>> Latest presence known only by its page, waiting likewise, by node and page session key */
+    private array $pagePresence = [];
 
     public function __construct()
     {
@@ -86,7 +93,7 @@ final class AnalyticsStore
     }
 
     /**
-     * Takes the committed cache back after a rollback, and drops the fact rows the transaction buffered.
+     * Takes the committed cache back after a rollback, and drops the fact rows and the presence the transaction buffered.
      */
     public function discardStaging(): void
     {
@@ -96,6 +103,8 @@ final class AnalyticsStore
         }
 
         $this->facts = [];
+        $this->connectionPresence = [];
+        $this->pagePresence = [];
     }
 
     /**
@@ -425,25 +434,40 @@ final class AnalyticsStore
     }
 
     /**
-     * Opens a WebSocket connection row without an owner and caches it by its accept key.
+     * Records the opening the master of a node saw, and caches the connection by its accept key.
+     *
+     * `node_id` is what says the opening is proven: only this method writes it, together with the
+     * first `last_present_ts`. A row an attachment or a close wrote first has no node; the opening
+     * replaces its temporary `opened_ts` and keeps its session and its close. A row whose opening
+     * is already known is left to {@see self::repeatWsOpening()}.
      *
      * @param string $acceptKey WebSocket accept key
      * @param ?string $clientIp Client IP address (IPv4 or IPv6), or null when unknown
      * @param int $ts Moment the connection opened, in milliseconds
-     * @throws DatabaseException When the insert fails
+     * @param ?string $nodeId Node whose master took the connection; null leaves the opening unproven
+     * @param ?string $runKey Key of the master launch in hex, or null when unknown
+     * @throws DatabaseException When a statement fails
      */
-    public function openWsConnection(string $acceptKey, ?string $clientIp, int $ts): void
+    public function openWsConnection(string $acceptKey, ?string $clientIp, int $ts, ?string $nodeId = null, ?string $runKey = null): void
     {
+        Database::sql('SELECT `node_id` FROM `hilos_analytics_ws_connection` WHERE `accept_key` = ? LIMIT 1', [$acceptKey]);
+        if (Database::field('node_id') !== null) {
+            $this->repeatWsOpening($acceptKey, $ts, $nodeId, $runKey);
+            return;
+        }
+
         $ip = $clientIp !== null ? $this->parseIp($clientIp) : new ParsedIp(null, null);
 
         Database::sql(
             'INSERT INTO `hilos_analytics_ws_connection`
-                (`browser_session_id`, `accept_key`, `opened_ipv4`, `opened_ipv6`, `opened_ts`, `closed_ts`)
-             VALUES (NULL, ?, ?, UNHEX(?), ?, NULL)
+                (`browser_session_id`, `accept_key`, `opened_ipv4`, `opened_ipv6`, `opened_ts`, `closed_ts`,
+                 `node_id`, `run_key`, `last_present_ts`)
+             VALUES (NULL, ?, ?, UNHEX(?), ?, NULL, ?, UNHEX(?), ?)
              ON DUPLICATE KEY UPDATE `id` = LAST_INSERT_ID(`id`),
                  `opened_ipv4` = VALUES(`opened_ipv4`), `opened_ipv6` = VALUES(`opened_ipv6`),
-                 `opened_ts` = VALUES(`opened_ts`)',
-            [$acceptKey, $ip->ipv4, $ip->ipv6Hex, $ts],
+                 `opened_ts` = VALUES(`opened_ts`), `node_id` = VALUES(`node_id`),
+                 `run_key` = VALUES(`run_key`), `last_present_ts` = VALUES(`last_present_ts`)',
+            [$acceptKey, $ip->ipv4, $ip->ipv6Hex, $ts, $nodeId, $runKey, $nodeId === null ? null : $ts],
         );
 
         $id = Database::lastInsertId();
@@ -454,7 +478,9 @@ final class AnalyticsStore
      * Gives the WebSocket connection row the browser session it belongs to.
      *
      * The attachment may reach this writer before the opening from another node. Both upsert
-     * the same accept key, and the later opening fills the address and opening moment.
+     * the same accept key, and the later opening fills the address and opening moment. A worker
+     * cannot name the launch or the moment of the opening, so a row written here has no `node_id`
+     * and its `opened_ts` is temporary.
      *
      * @param string $acceptKey WebSocket accept key
      * @param int $browserSessionId Browser session the connection belongs to
@@ -541,17 +567,46 @@ final class AnalyticsStore
     }
 
     /**
-     * Marks an open WS connection closed; nothing for an unknown key.
+     * Stamps a WebSocket connection with the exact moment it closed.
+     *
+     * A close loaded before its opening writes the row under a temporary `opened_ts` and no
+     * `node_id`, for the opening to complete. A connection opened on another known node is not
+     * closed.
      *
      * @param string $acceptKey WebSocket accept key
      * @param int $ts Moment the connection closed, in milliseconds
-     * @throws DatabaseException When the update fails
+     * @param ?string $nodeId Node whose master closed the connection, or null when unknown
+     * @throws DatabaseException When the upsert fails
      */
-    public function closeWsConnection(string $acceptKey, int $ts): void
+    public function closeWsConnection(string $acceptKey, int $ts, ?string $nodeId = null): void
     {
         Database::sql(
-            'UPDATE `hilos_analytics_ws_connection` SET `closed_ts` = ? WHERE `accept_key` = ?',
-            [$ts, $acceptKey],
+            'INSERT INTO `hilos_analytics_ws_connection`
+                (`browser_session_id`, `accept_key`, `opened_ipv4`, `opened_ipv6`, `opened_ts`, `closed_ts`)
+             VALUES (NULL, ?, NULL, NULL, ?, ?)
+             ON DUPLICATE KEY UPDATE `closed_ts` = IF(COALESCE(`node_id` = ?, TRUE), VALUES(`closed_ts`), `closed_ts`)',
+            [$acceptKey, $ts, $ts, $nodeId],
+        );
+    }
+
+    /**
+     * Keeps the earliest moment by which a launch of a node's master is known to have ended.
+     *
+     * It stands apart from the connection rows, which may be loaded later, and closes none of
+     * them: a launch that ended says nothing about when a browser left.
+     *
+     * @param string $nodeId Node the launch ran on
+     * @param string $runKey Key of the master launch in hex
+     * @param int $ts Moment by which the launch had ended, in milliseconds
+     * @throws DatabaseException When the upsert fails
+     */
+    public function recordWsRunEnd(string $nodeId, string $runKey, int $ts): void
+    {
+        Database::sql(
+            'INSERT INTO `hilos_analytics_ws_run_end` (`node_id`, `run_key`, `ended_by_ts`)
+             VALUES (?, UNHEX(?), ?)
+             ON DUPLICATE KEY UPDATE `ended_by_ts` = LEAST(`ended_by_ts`, VALUES(`ended_by_ts`))',
+            [$nodeId, $runKey, $ts],
         );
     }
 
@@ -902,40 +957,74 @@ final class AnalyticsStore
     }
 
     /**
-     * @return int Fact rows buffered and not yet written, across all tables
+     * Buffers a moment a connection showed it was still there, until {@see self::flushFacts()}.
+     *
+     * Only the latest moment of a connection is kept, so a portion of facts costs one update.
+     *
+     * @param string $nodeId Node whose master saw it
+     * @param string $acceptKey WebSocket accept key
+     * @param int $ts Moment of the event, in milliseconds
+     */
+    public function addConnectionPresence(string $nodeId, string $acceptKey, int $ts): void
+    {
+        $this->keepLatest($this->connectionPresence, $nodeId, $acceptKey, $ts);
+    }
+
+    /**
+     * Buffers a moment of presence for the connection of a page, when the record names only the page.
+     *
+     * @param string $nodeId Node whose master saw it
+     * @param string $pageKey Page session key
+     * @param int $ts Moment of the event, in milliseconds
+     */
+    public function addPagePresence(string $nodeId, string $pageKey, int $ts): void
+    {
+        $this->keepLatest($this->pagePresence, $nodeId, $pageKey, $ts);
+    }
+
+    /**
+     * @return int Fact rows, connections and pages with something buffered and not yet written
      */
     public function pendingFactCount(): int
     {
         $count = 0;
-        foreach ($this->facts as $rows) {
-            $count += count($rows);
+        foreach ([$this->facts, $this->connectionPresence, $this->pagePresence] as $buffer) {
+            foreach ($buffer as $entries) {
+                $count += count($entries);
+            }
         }
 
         return $count;
     }
 
     /**
-     * Writes the buffered fact rows in multi-row inserts of at most {@see self::FACT_PORTION_ROWS}.
+     * Writes the buffered fact rows in multi-row inserts of at most {@see self::FACT_PORTION_ROWS}, then the presence.
      *
      * Before each insert the cause keys the portion names are looked up in one select per table.
      * A cause that has not arrived yet leaves its response's row without a number; inserting
      * the cause later fills it.
      *
-     * The buffer is emptied before the first insert, so a failure does not write the same rows
+     * The buffers are emptied before the first statement, so a failure does not write the same rows
      * twice on the next flush.
      *
-     * @throws DatabaseException When a lookup or an insert fails
+     * @throws DatabaseException When a lookup or a write fails
      */
     public function flushFacts(): void
     {
         $facts = $this->facts;
+        $connections = $this->connectionPresence;
+        $pages = $this->pagePresence;
         $this->facts = [];
+        $this->connectionPresence = [];
+        $this->pagePresence = [];
 
         foreach ($facts as $table => $rows) {
             foreach (array_chunk($rows, self::FACT_PORTION_ROWS) as $portion) {
                 $this->bulkInsert($table, $this->linkCauses($portion));
             }
         }
+
+        $this->flushPresence($connections, $pages);
     }
 
     /**
@@ -990,6 +1079,112 @@ final class AnalyticsStore
             'INSERT INTO `hilos_analytics_loss` (`node_id`, `reason`, `event_count`, `from_ts`, `to_ts`)
              VALUES (?, ?, ?, ?, ?)',
             [$nodeId, $reason, $events, $fromTs, $toTs],
+        );
+    }
+
+    /**
+     * Takes a second opening of a connection whose first one is already known.
+     *
+     * From the same source it only fills in a launch key the first one lacked and may raise the
+     * presence. Another node or another launch under the same accept key is another socket, so
+     * the row stays as it is.
+     *
+     * @param string $acceptKey WebSocket accept key
+     * @param int $ts Moment of the opening, in milliseconds
+     * @param ?string $nodeId Node whose master took the connection, or null when unknown
+     * @param ?string $runKey Key of the master launch in hex, or null when unknown
+     * @throws DatabaseException When the update fails
+     */
+    private function repeatWsOpening(string $acceptKey, int $ts, ?string $nodeId, ?string $runKey): void
+    {
+        Database::sql(
+            'UPDATE `hilos_analytics_ws_connection`
+             SET `run_key` = COALESCE(`run_key`, UNHEX(?)), `last_present_ts` = GREATEST(`last_present_ts`, ?)
+             WHERE `accept_key` = ? AND `node_id` = ? AND COALESCE(`run_key` = UNHEX(?), TRUE)',
+            [$runKey, $ts, $acceptKey, $nodeId, $runKey],
+        );
+    }
+
+    /**
+     * Keeps the later of the buffered moment and the given one.
+     *
+     * @param array<string, array<string, int>> $buffer Moments by node and key, updated in place
+     * @param string $nodeId Node whose master saw the event
+     * @param string $key Accept key or page session key
+     * @param int $ts Moment of the event, in milliseconds
+     */
+    private function keepLatest(array &$buffer, string $nodeId, string $key, int $ts): void
+    {
+        $buffer[$nodeId][$key] = max($buffer[$nodeId][$key] ?? $ts, $ts);
+    }
+
+    /**
+     * Writes the buffered presence in updates of at most {@see self::FACT_PORTION_ROWS} connections.
+     *
+     * Pages are resolved to their connections first, so a connection named both ways is raised once.
+     * PHP turns a key of digits into an int, hence the casts.
+     *
+     * @param array<string, array<string, int>> $connections Latest moments by node and accept key
+     * @param array<string, array<string, int>> $pages Latest moments by node and page session key
+     * @throws DatabaseException When a lookup or an update fails
+     */
+    private function flushPresence(array $connections, array $pages): void
+    {
+        foreach ($pages as $nodeId => $moments) {
+            foreach (array_chunk($moments, self::FACT_PORTION_ROWS, true) as $portion) {
+                foreach ($this->findPageConnections(array_keys($portion)) as $pageKey => $acceptKey) {
+                    $this->keepLatest($connections, (string)$nodeId, $acceptKey, $portion[$pageKey]);
+                }
+            }
+        }
+
+        foreach ($connections as $nodeId => $moments) {
+            foreach (array_chunk($moments, self::FACT_PORTION_ROWS, true) as $portion) {
+                $this->raisePresence((string)$nodeId, $portion);
+            }
+        }
+    }
+
+    /**
+     * @param list<int|string> $pageKeys Page session keys
+     * @return array<string, string> Accept key of the connection by page session key; a page not loaded is absent
+     * @throws DatabaseException When the lookup fails
+     */
+    private function findPageConnections(array $pageKeys): array
+    {
+        Database::sql(
+            'SELECT LOWER(HEX(p.`session_key`)) AS `page_key`, c.`accept_key`
+             FROM `hilos_analytics_page_session` p
+             JOIN `hilos_analytics_ws_connection` c ON c.`id` = p.`ws_connection_id`
+             WHERE p.`session_key` IN (' . implode(', ', array_fill(0, count($pageKeys), 'UNHEX(?)')) . ')',
+            $pageKeys,
+        );
+
+        return array_column(Database::rows(), 'accept_key', 'page_key');
+    }
+
+    /**
+     * Raises `last_present_ts` of the connections whose opening this node proved; it never moves back.
+     *
+     * A connection opened elsewhere, or not proven to be opened at all, is left alone.
+     *
+     * @param string $nodeId Node whose master saw the events
+     * @param array<int|string, int> $moments Latest moment by accept key
+     * @throws DatabaseException When the update fails
+     */
+    private function raisePresence(string $nodeId, array $moments): void
+    {
+        $acceptKeys = array_map(strval(...), array_keys($moments));
+        $cases = [];
+        foreach ($acceptKeys as $acceptKey) {
+            array_push($cases, $acceptKey, $moments[$acceptKey]);
+        }
+
+        Database::sql(
+            'UPDATE `hilos_analytics_ws_connection`
+             SET `last_present_ts` = GREATEST(`last_present_ts`, CASE `accept_key`' . str_repeat(' WHEN ? THEN ?', count($moments)) . ' END)
+             WHERE `node_id` = ? AND `accept_key` IN (' . implode(', ', array_fill(0, count($moments), '?')) . ')',
+            [...$cases, $nodeId, ...$acceptKeys],
         );
     }
 

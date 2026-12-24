@@ -77,7 +77,7 @@ final class FrameworkTablesWithoutEntity implements TablesWithoutEntityProvider
             'hilos_analytics_browser_session_alias' => ['created_ts'],
             'hilos_analytics_browser_session_user_agent_change' => ['changed_ts'],
             'hilos_analytics_browser_session_accept_language_change' => ['changed_ts'],
-            'hilos_analytics_ws_connection' => ['opened_ts', 'closed_ts'],
+            'hilos_analytics_ws_connection' => ['opened_ts', 'closed_ts', 'last_present_ts'],
             'hilos_analytics_browser_entry' => ['created_ts'],
             'hilos_analytics_ws_connection_ipv4_change' => ['changed_ts'],
             'hilos_analytics_ws_connection_ipv6_change' => ['changed_ts'],
@@ -95,6 +95,7 @@ final class FrameworkTablesWithoutEntity implements TablesWithoutEntityProvider
             'hilos_analytics_journal_file' => ['loaded_ts'],
             'hilos_analytics_loss' => ['from_ts', 'to_ts'],
             'hilos_analytics_setting_change' => ['changed_ts'],
+            'hilos_analytics_ws_run_end' => ['ended_by_ts'],
             MigrationClaim::TABLE => ['claimed_at'],
             AdminViewModeLatchTable::TABLE => ['closed_at'],
             DatabaseMarker::TABLE => ['written_at'],
@@ -209,6 +210,7 @@ final class FrameworkTablesWithoutEntity implements TablesWithoutEntityProvider
             'hilos_analytics_journal_file' => [],
             'hilos_analytics_loss' => [],
             'hilos_analytics_setting_change' => [],
+            'hilos_analytics_ws_run_end' => [],
         ];
     }
 
@@ -269,7 +271,17 @@ final class FrameworkTablesWithoutEntity implements TablesWithoutEntityProvider
                 'new_accept_language_id',
                 'changed_ts',
             ],
-            'hilos_analytics_ws_connection' => ['id', 'browser_session_id', 'opened_ts', 'closed_ts'],
+            // `node_id` names a machine, `run_key` is a random name shared by every connection of one launch of
+            // the master, and the moments are the service's own clock: none of them names a person.
+            'hilos_analytics_ws_connection' => [
+                'id',
+                'browser_session_id',
+                'opened_ts',
+                'closed_ts',
+                'node_id',
+                'run_key',
+                'last_present_ts',
+            ],
             'hilos_analytics_browser_entry' => [],
             'hilos_analytics_ws_connection_ipv4_change' => ['id', 'ws_connection_id', 'changed_ts'],
             'hilos_analytics_ws_connection_ipv6_change' => ['id', 'ws_connection_id', 'changed_ts'],
@@ -378,6 +390,8 @@ final class FrameworkTablesWithoutEntity implements TablesWithoutEntityProvider
             // `change_key` is a random name the process gave one change. `setting_key` names a key of the settings
             // catalog and not a person, the same verdict as `Setting::_piiNotPersonal`.
             'hilos_analytics_setting_change' => ['id', 'change_key', 'setting_key', 'operation', 'changed_ts'],
+            // The same verdict as the connection's: a machine, the random name of one launch and a service moment.
+            'hilos_analytics_ws_run_end' => ['id', 'node_id', 'run_key', 'ended_by_ts'],
         ];
     }
 }

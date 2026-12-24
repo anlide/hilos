@@ -11,6 +11,7 @@ use Hilos\Cluster\NodeName;
 use Hilos\Constants\EnvConstants;
 use Hilos\Constants\ErrorConstants;
 use Hilos\Constants\ExitCode;
+use Hilos\Core\Analytics\AnalyticsWsRunMarker;
 use Hilos\Core\Bootstrap\EntrypointPrelude;
 use Hilos\Core\Feature\HilosFeature;
 use Hilos\Database\ChangeLog\CustomTriggerWriteColumnSource;
@@ -170,7 +171,10 @@ final class DaemonApplication
 
             $manager = new $daemonClass();
             $manager->boot(new DaemonContext($bootstrapDir, $projectRoot));
-            exit($manager->run()->exitCode());
+            // Boot is over and no connection is accepted yet: the marker of this launch is a file, and
+            // the loop writes none. The exit stays outside, so the marker is let go before it.
+            $departure = AnalyticsWsRunMarker::during(Hilos::$ac, $manager->run(...));
+            exit($departure->exitCode());
         } catch (Throwable $e) {
             // What reaches this catch is a failure of the startup, and the hard exit is the
             // right answer to it: there is no node yet to announce a departure for, no

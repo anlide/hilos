@@ -50,6 +50,35 @@ final class AnalyticsJournalRecordTest extends TestCase
         self::assertTrue(AnalyticsJournalRecord::isEvent(AnalyticsJournalRecord::TYPE_WS_CONNECTION_OPEN));
         self::assertTrue(AnalyticsJournalRecord::isEvent(AnalyticsJournalRecord::TYPE_BROWSER_ENTRY));
         self::assertTrue(AnalyticsJournalRecord::isEvent(AnalyticsJournalRecord::TYPE_SETTING_CHANGE));
+        self::assertTrue(AnalyticsJournalRecord::isEvent(AnalyticsJournalRecord::TYPE_WS_RUN_END));
+    }
+
+    public function testAnOpeningNamesTheLaunchOfItsMasterOnlyWhenItIsKnown(): void
+    {
+        $runKey = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+
+        self::assertSame(
+            ['t' => 'ws_connection_open', 'acceptKey' => 'accept', 'ip' => null, 'ts' => 10, 'runKey' => $runKey],
+            AnalyticsJournalRecord::wsConnectionOpen('accept', null, 10, $runKey),
+        );
+        self::assertSame(
+            ['t' => 'ws_connection_open', 'acceptKey' => 'accept', 'ip' => '192.0.2.1', 'ts' => 10],
+            AnalyticsJournalRecord::wsConnectionOpen('accept', '192.0.2.1', 10),
+        );
+    }
+
+    public function testTheEndOfALaunchTravelsAsItsKeyAndMoment(): void
+    {
+        $runKey = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+        $line = AnalyticsJournalRecord::encode(AnalyticsJournalRecord::wsRunEnd($runKey, -20));
+        self::assertNotNull($line);
+
+        $received = AnalyticsJournalAppendSignalData::fromArray((new AnalyticsJournalAppendSignalData([$line], 1, []))->toArray());
+
+        self::assertSame(
+            [['t' => 'ws_run_end', 'runKey' => $runKey, 'ts' => -20]],
+            array_map(static fn(string $sent): array => json_decode($sent, true, flags: JSON_THROW_ON_ERROR), $received->lines),
+        );
     }
 
     public function testASettingChangeIsWrittenAsFiveNamedFieldsAndNothingElse(): void

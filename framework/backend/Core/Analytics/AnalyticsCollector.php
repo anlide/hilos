@@ -60,6 +60,9 @@ final class AnalyticsCollector
     /** @var array<string, ?AnalyticsOpenPage> WebSocket accept key to its open page, or null */
     private array $connections = [];
 
+    /** @var ?string Key of this launch of the master, null until first asked for */
+    private ?string $wsRunKey = null;
+
     /** @var ?AnalyticsJournalSession The worker session of this process, null while none is live */
     private ?AnalyticsJournalSession $workerSession = null;
 
@@ -218,6 +221,19 @@ final class AnalyticsCollector
     }
 
     /**
+     * The key of this launch of the master, carried by every connection it opens and by its end.
+     *
+     * One per collector, and the master has one collector from its start to its exit. A freeze and a
+     * replaced database do not change it: the tabs that come back come back to the same process.
+     *
+     * @return string 32 lowercase hex characters
+     */
+    public function wsRunKey(): string
+    {
+        return $this->wsRunKey ??= RandomHelper::hex(self::SESSION_KEY_BYTES);
+    }
+
+    /**
      * Remembers a WebSocket connection and records its opening.
      *
      * Records the opening client IP and nothing about the visitor: the record is built on
@@ -240,7 +256,7 @@ final class AnalyticsCollector
         }
 
         $this->connections[$acceptKey] = null;
-        $this->record(AnalyticsJournalRecord::wsConnectionOpen($acceptKey, $clientIp, $this->nowTs()), null);
+        $this->record(AnalyticsJournalRecord::wsConnectionOpen($acceptKey, $clientIp, $this->nowTs(), $this->wsRunKey()), null);
     }
 
     /**
@@ -328,8 +344,11 @@ final class AnalyticsCollector
     }
 
     /**
-     * Closes the master's remembered connections before the node stops its journal agent.
+     * Closes the master's remembered connections and ends its launch before the node stops its journal agent.
+     *
      * The stop wave calls this before routing the agent_stop frame, so this batch reaches it first.
+     * The end of the launch is recorded with no connection left too: one closed earlier may have lost
+     * its record.
      */
     public function closeOpenConnections(): void
     {
@@ -340,6 +359,7 @@ final class AnalyticsCollector
             }
             $this->record(AnalyticsJournalRecord::wsConnectionClose($acceptKey, $ts), null);
         }
+        $this->record(AnalyticsJournalRecord::wsRunEnd($this->wsRunKey(), $ts), null);
         $this->connections = [];
         $this->flush();
     }

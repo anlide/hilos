@@ -65,7 +65,10 @@ final class AnalyticsCollectorMasterTest extends TestCase
             AnalyticsJournalRecord::TYPE_USER_ACTION,
             AnalyticsJournalRecord::TYPE_PAGE_SESSION_CLOSE,
             AnalyticsJournalRecord::TYPE_WS_CONNECTION_CLOSE,
+            AnalyticsJournalRecord::TYPE_WS_RUN_END,
         ], array_column($records, AnalyticsJournalRecord::KEY_TYPE));
+        $this->assertSame([$records[6]['ts'], $records[6]['ts']], [$records[7]['ts'], $records[8]['ts']]);
+        $this->assertSame($records[0]['runKey'], $records[8]['runKey']);
         $this->assertSame($records[3]['key'], $records[5]['pageKey']);
         $this->assertSame($actionKey, $records[5]['key']);
         $this->assertSame($records[3]['key'], $records[6]['key']);
@@ -73,6 +76,35 @@ final class AnalyticsCollectorMasterTest extends TestCase
         $this->assertSame('send', $records[5]['action']);
         $this->assertNull($records[5]['payload']);
         $this->assertNull($collector->logUserAction(self::ACCEPT_KEY, 'send', null));
+    }
+
+    /** Every tab of a launch carries its key, and so does its end, sent with no tab left too; the next launch has another. */
+    public function testOneLaunchKeyServesEveryTabAndANewLaunchDrawsAnother(): void
+    {
+        $collector = new AnalyticsCollector();
+        $runKey = $collector->wsRunKey();
+        $this->assertMatchesRegularExpression(AnalyticsJournalRecord::SESSION_KEY_PATTERN, $runKey);
+        $collector->openWsConnection(self::ACCEPT_KEY, null);
+        $collector->openWsConnection('second-tab', null);
+        $collector->closeWsConnection(self::ACCEPT_KEY);
+        $collector->closeWsConnection('second-tab');
+        $collector->flush();
+        $collector->forgetReplacedDatabase();
+        $collector->openWsConnection('tab-after-a-restore', null);
+        $collector->closeWsConnection('tab-after-a-restore');
+        $collector->flush();
+        $openings = array_filter(
+            $this->records(),
+            static fn(array $record): bool => $record['t'] === AnalyticsJournalRecord::TYPE_WS_CONNECTION_OPEN,
+        );
+        $this->assertSame([$runKey, $runKey, $runKey], array_column($openings, 'runKey'));
+
+        $collector->closeOpenConnections();
+        $end = $this->records();
+        $this->assertSame([AnalyticsJournalRecord::TYPE_WS_RUN_END], array_column($end, AnalyticsJournalRecord::KEY_TYPE));
+        $this->assertSame($runKey, $end[0]['runKey']);
+
+        $this->assertNotSame($runKey, new AnalyticsCollector()->wsRunKey());
     }
 
     /** Frames naming another page neither update nor close the connection's current page. */

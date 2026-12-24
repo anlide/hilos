@@ -35,7 +35,7 @@ final class DataExportTest extends IntegrationTestCase
 {
     /** Analytics tables written by the fixture, children before their parents. */
     private const array ANALYTICS_CLEANUP_ORDER = [
-        'hilos_analytics_setting_change', 'hilos_analytics_browser_entry', 'hilos_analytics_ws_connection',
+        'hilos_analytics_setting_change', 'hilos_analytics_browser_entry', 'hilos_analytics_ws_connection', 'hilos_analytics_ws_run_end',
         'hilos_analytics_person_event', 'hilos_analytics_api_request', 'hilos_analytics_browser_session',
         'hilos_analytics_page', 'hilos_analytics_page_params', 'hilos_analytics_action_name',
         'hilos_analytics_user_agent', 'hilos_analytics_accept_language',
@@ -178,6 +178,7 @@ final class DataExportTest extends IntegrationTestCase
     /**
      * The last user of a shared browser does not own the earlier actor's facts, whichever zone the
      * copy is written in: the zone changes only the notation of the analytics and project sections.
+     * What the master's launch left about the tabs of that browser belongs to neither of them.
      *
      * @param string $mode Exact server text policy
      * @param string $zone Zone the policy gives Alice
@@ -204,6 +205,7 @@ final class DataExportTest extends IntegrationTestCase
         $browserToken = 'shared-browser-' . bin2hex(random_bytes(8));
         $sessionId = $store->ensureBrowserSession($browserToken, null, null, self::EVENT_MOMENT_MS - 1);
         $guestSource = $this->storeBrowserEntry($store, $sessionId, 'guest-arrival', self::EVENT_MOMENT_MS - 1);
+        $launch = $this->storeEndedLaunch($store, $sessionId, self::EVENT_MOMENT_MS + 600_000);
         $store->setBrowserSessionIdentity($browserToken, 'user_id', (string)$aliceId, self::EVENT_MOMENT_MS);
         // Every Alice row has the same source moment: the second part needs the id tie-breaker.
         for ($row = 1; $row <= 501; $row++) {
@@ -270,13 +272,15 @@ final class DataExportTest extends IntegrationTestCase
         foreach ([$aliceArchive, $bobArchive] as $archive) {
             foreach (new RecursiveIteratorIterator($archive) as $file) {
                 $contents = $file->getContent();
-                foreach ([...$guestSource, ...$bobSource] as $marker) {
+                foreach ([...$guestSource, ...$bobSource, ...$launch] as $marker) {
                     self::assertStringNotContainsStringIgnoringCase($marker, $contents, $file->getFilename());
                 }
                 foreach ([
                     'entryKey', 'entry_key', 'referrerDomain', 'referrer_domain',
                     'utmSource', 'utmMedium', 'utmCampaign', 'utmTerm', 'utmContent',
                     'utm_source', 'utm_medium', 'utm_campaign', 'utm_term', 'utm_content',
+                    'acceptKey', 'accept_key', 'nodeId', 'node_id', 'runKey', 'run_key',
+                    'lastPresentTs', 'last_present_ts', 'endedByTs', 'ended_by_ts',
                 ] as $field) {
                     self::assertStringNotContainsString('"' . $field . '"', $contents, $file->getFilename());
                 }
@@ -465,6 +469,45 @@ final class DataExportTest extends IntegrationTestCase
         self::assertSame($expected, array_values($stored));
 
         return $expected;
+    }
+
+    /**
+     * Stores two tabs of the browser: one a master's launch held until it ended, one without a proven opening.
+     *
+     * @param AnalyticsStore $store Analytics fixture writer
+     * @param int $sessionId Browser session the tabs belong to
+     * @param int $ts Opening moment in Unix milliseconds
+     * @return list<string> Stored keys, address, node and bounds to look for in the archives
+     * @throws HilosException When the tabs or the end of the launch cannot be stored
+     */
+    private function storeEndedLaunch(AnalyticsStore $store, int $sessionId, int $ts): array
+    {
+        $held = 'held-tab-' . bin2hex(random_bytes(8));
+        $unproven = 'unproven-tab-' . bin2hex(random_bytes(8));
+        $node = 'export-node-' . bin2hex(random_bytes(8));
+        $runKey = bin2hex(random_bytes(16));
+        $store->openWsConnection($held, '203.0.113.9', $ts, $node, $runKey);
+        $store->attachWsConnection($held, $sessionId, $ts);
+        $store->attachWsConnection($unproven, $sessionId, $ts);
+        $store->addConnectionPresence($node, $held, $ts + 17);
+        $store->flushFacts();
+        $store->recordWsRunEnd($node, $runKey, $ts + 29);
+
+        $stored = Database::sql(
+            'SELECT c.`accept_key`, INET_NTOA(c.`opened_ipv4`) AS `address`, c.`node_id`, LOWER(HEX(e.`run_key`)) AS `run_key`,
+                c.`last_present_ts`, e.`ended_by_ts`
+             FROM `hilos_analytics_ws_connection` c
+             LEFT JOIN `hilos_analytics_ws_run_end` e ON e.`node_id` = c.`node_id` AND e.`run_key` = c.`run_key`
+             WHERE c.`browser_session_id` = ? AND c.`accept_key` IN (?, ?) ORDER BY c.`id`',
+            [$sessionId, $held, $unproven],
+        )->rows();
+        $markers = [$held, '203.0.113.9', $node, $runKey, (string)($ts + 17), (string)($ts + 29)];
+        self::assertSame(
+            [$markers, [$unproven, null, null, null, null, null]],
+            array_map(array_values(...), $stored),
+        );
+
+        return [...$markers, $unproven];
     }
 
     /**

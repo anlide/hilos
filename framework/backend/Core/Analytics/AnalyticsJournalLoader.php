@@ -150,9 +150,14 @@ final class AnalyticsJournalLoader
             AnalyticsJournalRecord::KEY_ACCEPT_KEY => self::KIND_NAME,
             AnalyticsJournalRecord::KEY_IP => self::KIND_NULLABLE_TEXT,
             AnalyticsJournalRecord::KEY_TS => self::KIND_MOMENT,
+            AnalyticsJournalRecord::KEY_RUN_KEY => self::KIND_SESSION_KEY,
         ],
         AnalyticsJournalRecord::TYPE_WS_CONNECTION_CLOSE => [
             AnalyticsJournalRecord::KEY_ACCEPT_KEY => self::KIND_NAME,
+            AnalyticsJournalRecord::KEY_TS => self::KIND_MOMENT,
+        ],
+        AnalyticsJournalRecord::TYPE_WS_RUN_END => [
+            AnalyticsJournalRecord::KEY_RUN_KEY => self::KIND_SESSION_KEY,
             AnalyticsJournalRecord::KEY_TS => self::KIND_MOMENT,
         ],
         AnalyticsJournalRecord::TYPE_WS_CONNECTION_IP_CHANGE => [
@@ -241,6 +246,7 @@ final class AnalyticsJournalLoader
      * @var array<string, list<string>>
      */
     private const array OPTIONAL_FIELDS = [
+        AnalyticsJournalRecord::TYPE_WS_CONNECTION_OPEN => [AnalyticsJournalRecord::KEY_RUN_KEY],
         AnalyticsJournalRecord::TYPE_API_REQUEST => [AnalyticsJournalRecord::KEY_IP],
     ];
 
@@ -379,14 +385,15 @@ final class AnalyticsJournalLoader
             AnalyticsJournalRecord::TYPE_WS_CONNECTION_ATTACH => $this->applyWsConnectionAttach($record),
             AnalyticsJournalRecord::TYPE_BROWSER_SESSION_RENAME => $this->applyBrowserSessionRename($record),
             AnalyticsJournalRecord::TYPE_BROWSER_SESSION_IDENTITY => $this->applyBrowserSessionIdentity($record),
-            AnalyticsJournalRecord::TYPE_WS_CONNECTION_OPEN => $this->applyWsConnectionOpen($record),
-            AnalyticsJournalRecord::TYPE_WS_CONNECTION_CLOSE => $this->applyWsConnectionClose($record),
-            AnalyticsJournalRecord::TYPE_WS_CONNECTION_IP_CHANGE => $this->applyWsConnectionIpChange($record),
-            AnalyticsJournalRecord::TYPE_BROWSER_ENTRY => $this->applyBrowserEntry($record),
-            AnalyticsJournalRecord::TYPE_PAGE_SESSION_OPEN => $this->applyPageSessionOpen($record),
-            AnalyticsJournalRecord::TYPE_PAGE_SESSION_UPDATE => $this->applyPageSessionUpdate($record),
+            AnalyticsJournalRecord::TYPE_WS_CONNECTION_OPEN => $this->applyWsConnectionOpen($record, $nodeId),
+            AnalyticsJournalRecord::TYPE_WS_CONNECTION_CLOSE => $this->applyWsConnectionClose($record, $nodeId),
+            AnalyticsJournalRecord::TYPE_WS_RUN_END => $this->applyWsRunEnd($record, $nodeId),
+            AnalyticsJournalRecord::TYPE_WS_CONNECTION_IP_CHANGE => $this->applyWsConnectionIpChange($record, $nodeId),
+            AnalyticsJournalRecord::TYPE_BROWSER_ENTRY => $this->applyBrowserEntry($record, $nodeId),
+            AnalyticsJournalRecord::TYPE_PAGE_SESSION_OPEN => $this->applyPageSessionOpen($record, $nodeId),
+            AnalyticsJournalRecord::TYPE_PAGE_SESSION_UPDATE => $this->applyPageSessionUpdate($record, $nodeId),
             AnalyticsJournalRecord::TYPE_PAGE_SESSION_CLOSE => $this->applyPageSessionClose($record),
-            AnalyticsJournalRecord::TYPE_USER_ACTION => $this->applyUserAction($record),
+            AnalyticsJournalRecord::TYPE_USER_ACTION => $this->applyUserAction($record, $nodeId),
             AnalyticsJournalRecord::TYPE_API_REQUEST => $this->applyApiRequest($record),
             AnalyticsJournalRecord::TYPE_PERSON_EVENT => $this->applyPersonEvent($record),
             AnalyticsJournalRecord::TYPE_SETTING_CHANGE => $this->applySettingChange($record),
@@ -611,61 +618,82 @@ final class AnalyticsJournalLoader
 
     /**
      * @param array<mixed> $record Well-formed connection opening
-     * @return ?AnalyticsJournalSkip Always null after the upsert
-     * @throws DatabaseException When the upsert fails
+     * @param string $nodeId Node whose master took the connection
+     * @return ?AnalyticsJournalSkip Always null after the write
+     * @throws DatabaseException When a statement fails
      */
-    private function applyWsConnectionOpen(array $record): ?AnalyticsJournalSkip
+    private function applyWsConnectionOpen(array $record, string $nodeId): ?AnalyticsJournalSkip
     {
         $this->store->openWsConnection($record[AnalyticsJournalRecord::KEY_ACCEPT_KEY],
-            $record[AnalyticsJournalRecord::KEY_IP], $record[AnalyticsJournalRecord::KEY_TS]);
+            $record[AnalyticsJournalRecord::KEY_IP], $record[AnalyticsJournalRecord::KEY_TS],
+            $nodeId, $record[AnalyticsJournalRecord::KEY_RUN_KEY] ?? null);
         return null;
     }
 
     /**
      * @param array<mixed> $record Well-formed connection close
-     * @return ?AnalyticsJournalSkip Always null after the update
-     * @throws DatabaseException When the update fails
+     * @param string $nodeId Node whose master closed the connection
+     * @return ?AnalyticsJournalSkip Always null after the upsert
+     * @throws DatabaseException When the upsert fails
      */
-    private function applyWsConnectionClose(array $record): ?AnalyticsJournalSkip
+    private function applyWsConnectionClose(array $record, string $nodeId): ?AnalyticsJournalSkip
     {
-        $this->store->closeWsConnection($record[AnalyticsJournalRecord::KEY_ACCEPT_KEY], $record[AnalyticsJournalRecord::KEY_TS]);
+        $this->store->closeWsConnection(
+            $record[AnalyticsJournalRecord::KEY_ACCEPT_KEY], $record[AnalyticsJournalRecord::KEY_TS], $nodeId,
+        );
+        return null;
+    }
+
+    /**
+     * @param array<mixed> $record Well-formed end of a master launch
+     * @param string $nodeId Node the launch ran on
+     * @return ?AnalyticsJournalSkip Always null after the upsert
+     * @throws DatabaseException When the upsert fails
+     */
+    private function applyWsRunEnd(array $record, string $nodeId): ?AnalyticsJournalSkip
+    {
+        $this->store->recordWsRunEnd($nodeId, $record[AnalyticsJournalRecord::KEY_RUN_KEY], $record[AnalyticsJournalRecord::KEY_TS]);
         return null;
     }
 
     /**
      * @param array<mixed> $record Well-formed address change
+     * @param string $nodeId Node whose master saw the new address
      * @return ?AnalyticsJournalSkip Unknown connection, or null after the change
      * @throws DatabaseException When a statement fails
      */
-    private function applyWsConnectionIpChange(array $record): ?AnalyticsJournalSkip
+    private function applyWsConnectionIpChange(array $record, string $nodeId): ?AnalyticsJournalSkip
     {
-        return $this->store->trackWsConnectionIpChange($record[AnalyticsJournalRecord::KEY_ACCEPT_KEY],
-            $record[AnalyticsJournalRecord::KEY_IP], $record[AnalyticsJournalRecord::KEY_TS]) === null
-            ? AnalyticsJournalSkip::UNKNOWN_CONNECTION : null;
+        $id = $this->store->trackWsConnectionIpChange($record[AnalyticsJournalRecord::KEY_ACCEPT_KEY],
+            $record[AnalyticsJournalRecord::KEY_IP], $record[AnalyticsJournalRecord::KEY_TS]);
+        return $this->provePresence($id, $record, $nodeId);
     }
 
     /**
      * @param array<mixed> $record Well-formed page opening
+     * @param string $nodeId Node whose master opened the page
      * @return ?AnalyticsJournalSkip Unknown connection, or null after the opening
      * @throws DatabaseException When a statement fails
      */
-    private function applyPageSessionOpen(array $record): ?AnalyticsJournalSkip
+    private function applyPageSessionOpen(array $record, string $nodeId): ?AnalyticsJournalSkip
     {
         $id = $this->store->openPageSession($record[AnalyticsJournalRecord::KEY_KEY],
             $record[AnalyticsJournalRecord::KEY_ACCEPT_KEY], $record[AnalyticsJournalRecord::KEY_PAGE],
             $record[AnalyticsJournalRecord::KEY_PARAMS], $record[AnalyticsJournalRecord::KEY_TS]);
-        return $id === null ? AnalyticsJournalSkip::UNKNOWN_CONNECTION : null;
+        return $this->provePresence($id, $record, $nodeId);
     }
 
     /**
-     * @param array<mixed> $record Well-formed page update
+     * @param array<mixed> $record Well-formed page update; it names its page and not the connection
+     * @param string $nodeId Node whose master updated the page
      * @return ?AnalyticsJournalSkip Always null after the update
      * @throws DatabaseException When a statement fails
      */
-    private function applyPageSessionUpdate(array $record): ?AnalyticsJournalSkip
+    private function applyPageSessionUpdate(array $record, string $nodeId): ?AnalyticsJournalSkip
     {
         $this->store->updatePageSession($record[AnalyticsJournalRecord::KEY_KEY],
             $record[AnalyticsJournalRecord::KEY_PARAMS], $record[AnalyticsJournalRecord::KEY_TS]);
+        $this->store->addPagePresence($nodeId, $record[AnalyticsJournalRecord::KEY_KEY], $record[AnalyticsJournalRecord::KEY_TS]);
         return null;
     }
 
@@ -682,16 +710,17 @@ final class AnalyticsJournalLoader
 
     /**
      * @param array<mixed> $record Well-formed user action
+     * @param string $nodeId Node whose master took the action
      * @return ?AnalyticsJournalSkip Unknown connection, or null after insertion
      * @throws DatabaseException When a statement fails
      */
-    private function applyUserAction(array $record): ?AnalyticsJournalSkip
+    private function applyUserAction(array $record, string $nodeId): ?AnalyticsJournalSkip
     {
         $id = $this->store->insertUserAction($record[AnalyticsJournalRecord::KEY_KEY],
             $record[AnalyticsJournalRecord::KEY_ACCEPT_KEY], $record[AnalyticsJournalRecord::KEY_PAGE_KEY],
             $record[AnalyticsJournalRecord::KEY_ACTION], $record[AnalyticsJournalRecord::KEY_PAYLOAD],
             $record[AnalyticsJournalRecord::KEY_TS]);
-        return $id === null ? AnalyticsJournalSkip::UNKNOWN_CONNECTION : null;
+        return $this->provePresence($id, $record, $nodeId);
     }
 
     /**
@@ -713,10 +742,11 @@ final class AnalyticsJournalLoader
 
     /**
      * @param array<mixed> $record Browser entry with all declared field types present
+     * @param string $nodeId Node whose master received the arrival
      * @return ?AnalyticsJournalSkip Why the arrival was skipped, or null when it was applied
      * @throws DatabaseException When a statement fails
      */
-    private function applyBrowserEntry(array $record): ?AnalyticsJournalSkip
+    private function applyBrowserEntry(array $record, string $nodeId): ?AnalyticsJournalSkip
     {
         $entry = AnalyticsBrowserEntry::fromJournal(
             $record[AnalyticsJournalRecord::KEY_ENTRY_KEY],
@@ -734,7 +764,30 @@ final class AnalyticsJournalLoader
         $connectionId = $this->store->insertBrowserEntry(
             $entry, $record[AnalyticsJournalRecord::KEY_ACCEPT_KEY], $record[AnalyticsJournalRecord::KEY_TS],
         );
-        return $connectionId === null ? AnalyticsJournalSkip::UNKNOWN_CONNECTION : null;
+        return $this->provePresence($connectionId, $record, $nodeId);
+    }
+
+    /**
+     * Finishes a record the master wrote because the connection itself did something.
+     *
+     * A close, an attachment and everything a worker writes never come here: none of them shows
+     * that the browser was still there.
+     *
+     * @param ?int $rowId Row the record was written to, or null when its connection is unknown
+     * @param array<mixed> $record Applied record naming its connection and its moment
+     * @param string $nodeId Node whose file carried the record
+     * @return ?AnalyticsJournalSkip Unknown connection, or null when the moment was counted as presence
+     */
+    private function provePresence(?int $rowId, array $record, string $nodeId): ?AnalyticsJournalSkip
+    {
+        if ($rowId === null) {
+            return AnalyticsJournalSkip::UNKNOWN_CONNECTION;
+        }
+
+        $this->store->addConnectionPresence(
+            $nodeId, $record[AnalyticsJournalRecord::KEY_ACCEPT_KEY], $record[AnalyticsJournalRecord::KEY_TS],
+        );
+        return null;
     }
 
     /**

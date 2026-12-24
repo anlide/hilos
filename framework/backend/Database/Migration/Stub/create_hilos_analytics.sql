@@ -135,10 +135,14 @@ CREATE TABLE `hilos_analytics_ws_connection` (
     `opened_ipv6` BINARY(16) DEFAULT NULL,
     `opened_ts` BIGINT NOT NULL,
     `closed_ts` BIGINT DEFAULT NULL,
+    `node_id` VARCHAR(64) DEFAULT NULL,
+    `run_key` BINARY(16) DEFAULT NULL,
+    `last_present_ts` BIGINT DEFAULT NULL,
     PRIMARY KEY (`id`),
     UNIQUE KEY `uk_ha_ws_accept_key` (`accept_key`),
     KEY `idx_ha_ws_browser_session` (`browser_session_id`),
     KEY `idx_ha_ws_opened_ts` (`opened_ts`),
+    KEY `idx_ha_ws_run` (`node_id`, `run_key`),
     CONSTRAINT `fk_ha_ws_browser_session` FOREIGN KEY (`browser_session_id`) REFERENCES `hilos_analytics_browser_session` (`id`) ON DELETE SET NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 
@@ -418,4 +422,13 @@ CREATE TABLE `hilos_analytics_setting_change` (
     PRIMARY KEY (`id`),
     UNIQUE KEY `uk_ha_setting_change_key` (`change_key`),
     KEY `idx_ha_setting_change_setting_ts` (`setting_key`, `changed_ts`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
+
+CREATE TABLE `hilos_analytics_ws_run_end` (
+    `id` BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+    `node_id` VARCHAR(64) NOT NULL,
+    `run_key` BINARY(16) NOT NULL,
+    `ended_by_ts` BIGINT NOT NULL,
+    PRIMARY KEY (`id`),
+    UNIQUE KEY `uk_ha_ws_run_end` (`node_id`, `run_key`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;

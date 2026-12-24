@@ -60,6 +60,11 @@ use Hilos\Socket\Command\DTO\CommandRequestDTO;
  * Losses are episodes by reason, saved beside the journal once a second and written as journal
  * records after a minute of quiet or at stop. A restore replaces discarded files with one ready
  * file carrying their event count and any open episodes.
+ *
+ * A start also finds the markers earlier launches of the master left ({@see AnalyticsWsRunMarker}).
+ * One whose lock is free belongs to a launch that serves nobody any more, and its end is recorded
+ * with the moment it was found, which is no earlier than the real one. Nothing else proves an end:
+ * a restart of this agent, a torn file and a silent node all happen under a living master.
  */
 final class AnalyticsJournalAgent extends AbstractAgent
 {
@@ -99,6 +104,7 @@ final class AnalyticsJournalAgent extends AbstractAgent
     private const string OPERATION_DELETE = 'delete a loaded file';
     private const string OPERATION_CEILING = 'read its ceiling';
     private const string OPERATION_STATE = 'keep its count of losses';
+    private const string OPERATION_RUN_END = 'record the end of an earlier master launch';
 
     private const int CEILING_CHECK_INTERVAL_MS = 5000;
     private const int LOSS_STATE_INTERVAL_MS = 1000;
@@ -501,24 +507,27 @@ final class AnalyticsJournalAgent extends AbstractAgent
     /**
      * Sets up the subdirectory unless that is done.
      *
-     * @param bool $announceReady Whether a recovered ready file should notify the writer
+     * @param bool $serving Whether the agent works on after this start; false on its way out
      * @return bool Whether the journal is ready to work
      */
-    private function ensureStarted(bool $announceReady = true): bool
+    private function ensureStarted(bool $serving = true): bool
     {
         if (!$this->started) {
-            $this->startJournal($announceReady);
+            $this->startJournal($serving);
         }
 
         return $this->started;
     }
 
     /**
-     * Sets up the subdirectory and closes what a previous life left open.
+     * Sets up the subdirectory, closes what a previous life left open and records the launches that ended.
      *
-     * @param bool $announceReady Whether a recovered ready file should notify the writer
+     * A start on the way out only makes the journal writable: it neither tells the writer about
+     * ready files nor judges launch markers, which the next real start does.
+     *
+     * @param bool $serving Whether the agent works on after this start; false on its way out
      */
-    private function startJournal(bool $announceReady = true): void
+    private function startJournal(bool $serving = true): void
     {
         if ($this->journal === null) {
             return;
@@ -534,18 +543,68 @@ final class AnalyticsJournalAgent extends AbstractAgent
             }
             // The listing belongs to the start: if it fails, the next tick must retry and
             // announce files that would otherwise remain unseen by an already running writer.
-            $hasReady = $announceReady && $this->journal->oldestReady() !== null;
+            $hasReady = $serving && $this->journal->oldestReady() !== null;
             $this->started = true;
             $this->clearFailure(self::OPERATION_START);
             if ($closed > 0) {
                 $this->logAgentInfo("Analytics journal: closed {$closed} file(s) a previous life left open");
             }
-            if ($hasReady) {
+            $endedRuns = $serving ? $this->recordEndedRuns() : 0;
+            if ($endedRuns > 0) {
+                $this->logAgentInfo("Analytics journal: recorded the end of {$endedRuns} earlier master launch(es)");
+            }
+            if ($hasReady || $endedRuns > 0) {
                 $this->announceReady();
             }
         } catch (FsException $failure) {
             $this->reportFailure(self::OPERATION_START, $failure);
         }
+    }
+
+    /**
+     * Records the end of every earlier launch of the master whose marker is free, each in a ready file of its own.
+     *
+     * Only the next start comes back to a marker left here: under a freeze, at the byte ceiling or
+     * after a failure. None of these is a loss, because the marker still carries the evidence.
+     *
+     * @return int Launches whose end was recorded
+     */
+    private function recordEndedRuns(): int
+    {
+        if ($this->journal === null || Hilos::$rt?->hilosProtectedModeRuntime?->silencesUnstoppedWriters() === true) {
+            return 0;
+        }
+
+        $ended = 0;
+        foreach ($this->journal->wsRunMarkers() as $marker) {
+            if ($this->journal->bytes() >= $this->ceilingBytes) {
+                break;
+            }
+
+            try {
+                if (AnalyticsWsRunMarker::endIfFree($marker, $this->nodeId, $this->writeRunEnd(...)) !== null) {
+                    $ended++;
+                    $this->clearFailure(self::OPERATION_RUN_END);
+                }
+            } catch (FsException $failure) {
+                $this->reportFailure(self::OPERATION_RUN_END, $failure);
+            }
+        }
+
+        return $ended;
+    }
+
+    /**
+     * Writes the end of a launch as one event and makes its file ready, which syncs it to the disk.
+     *
+     * @param string $runKey Key of the launch
+     * @throws FsException When the record cannot be written, synced or made ready
+     */
+    private function writeRunEnd(string $runKey): void
+    {
+        $nowMs = self::nowMs();
+        $this->journal?->append([(string)AnalyticsJournalRecord::encode(AnalyticsJournalRecord::wsRunEnd($runKey, $nowMs))], 1, $nowMs);
+        $this->journal?->rotate($nowMs);
     }
 
     /**

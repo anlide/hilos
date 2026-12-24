@@ -28,7 +28,9 @@ use Hilos\Utils\Helpers\RandomHelper;
  * The file half of a node's analytics journal: one subdirectory, its open file and its ready files (HIL-1154).
  *
  * Owned by exactly one process - the journal agent of the node ({@see AnalyticsJournalAgent}) - and
- * so it keeps the state of the open file in memory and never locks anything. The clock is handed
+ * so it keeps the state of the open file in memory and never locks anything. The master puts one
+ * kind of file beside the journal, the marker of its launch ({@see AnalyticsWsRunMarker}): a start
+ * lists the markers it met, and nothing else here counts or removes them. The clock is handed
  * in by the caller, so what is due does not depend on when the loop got round to asking, and a
  * test drives it without waiting.
  *
@@ -60,13 +62,15 @@ final class AnalyticsJournalDirectory
     /** @var string A ready file's name */
     public const string READY_NAME_PATTERN = '/^\d{12}-[0-9a-f]{16}\.jsonl$/';
 
+    /** @var int Mode of every file in the subdirectory */
+    public const int FILE_MODE = 0600;
+
     private const string OPEN_NAME_PATTERN = '/^\d{12}-[0-9a-f]{16}\.open$/';
     private const string OPEN_SUFFIX = '.open';
     private const string READY_SUFFIX = '.jsonl';
     private const string SEQUENCE_FORMAT = '%012d';
     private const int NAME_TAIL_BYTES = 8;
     private const int DIRECTORY_MODE = 0700;
-    private const int FILE_MODE = 0600;
     private const string LINE_BREAK = "\n";
     private const string LOSS_STATE_NAME = 'losses.json';
     private const string LOSS_STATE_TEMP_NAME = 'losses.json.tmp';
@@ -96,6 +100,9 @@ final class AnalyticsJournalDirectory
 
     /** @var int Number the next opened file gets */
     private int $nextSequence = 1;
+
+    /** @var list<string> Absolute paths of the launch markers the last start met */
+    private array $wsRunMarkers = [];
 
     /**
      * @param string $path Absolute path of the subdirectory this journal owns
@@ -137,6 +144,19 @@ final class AnalyticsJournalDirectory
     }
 
     /**
+     * Creates a journal subdirectory when it is missing and closes it to everybody but its owner.
+     *
+     * @param string $path Absolute path of the subdirectory
+     * @throws DirectoryCreateException When the subdirectory cannot be created
+     * @throws FilePermissionException When its mode cannot be set
+     */
+    public static function prepare(string $path): void
+    {
+        FsPath::ensureDirectory($path, self::DIRECTORY_MODE);
+        FsPath::chmod($path, self::DIRECTORY_MODE);
+    }
+
+    /**
      * Whether a name read from the wire names a ready file.
      *
      * @param string $file Name to check
@@ -151,7 +171,8 @@ final class AnalyticsJournalDirectory
      * Creates the subdirectory, closes the file a previous life left open as ready, and continues the numbering.
      *
      * A left-over file may end in half a line when the machine fell. A line break separates that
-     * tail from the summary, so the writer can pass the malformed record over.
+     * tail from the summary, so the writer can pass the malformed record over. The launch markers met
+     * on the way are listed for {@see self::wsRunMarkers()} and left where they are.
      *
      * @return int Files a previous life left open and this start closed
      * @throws DirectoryCreateException When the subdirectory cannot be created
@@ -164,11 +185,11 @@ final class AnalyticsJournalDirectory
      */
     public function start(): int
     {
-        FsPath::ensureDirectory($this->path, self::DIRECTORY_MODE);
-        FsPath::chmod($this->path, self::DIRECTORY_MODE);
+        self::prepare($this->path);
 
         $closed = 0;
         $largest = 0;
+        $this->wsRunMarkers = [];
         foreach (FsPath::entries($this->path) as $entry) {
             if (preg_match(self::OPEN_NAME_PATTERN, $entry) === 1) {
                 $stem = substr($entry, 0, -strlen(self::OPEN_SUFFIX));
@@ -180,6 +201,9 @@ final class AnalyticsJournalDirectory
                 FsPath::append($this->filePath($entry), $this->endLine($events, self::nowMs()));
                 FsPath::move($this->filePath($entry), $this->filePath($stem . self::READY_SUFFIX));
                 $closed++;
+            } elseif (AnalyticsWsRunMarker::isPublishedName($entry)) {
+                $this->wsRunMarkers[] = $this->filePath($entry);
+                continue;
             } elseif (!self::isReadyName($entry)) {
                 continue;
             }
@@ -196,6 +220,14 @@ final class AnalyticsJournalDirectory
         }
 
         return $closed;
+    }
+
+    /**
+     * @return list<string> Absolute paths of the launch markers the last start met, held or free
+     */
+    public function wsRunMarkers(): array
+    {
+        return $this->wsRunMarkers;
     }
 
     /**

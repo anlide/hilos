@@ -246,6 +246,53 @@ final class PiiRegistryCoverageTest extends IntegrationTestCase
         }
     }
 
+    /** A connection loses its key and addresses, while its moments and the link to its launch's end stay. */
+    public function testAnonymizationKeepsTheLaunchLinkAndMomentsOfConnections(): void
+    {
+        $statements = self::passStatements();
+        Database::transactionStart();
+        try {
+            $acceptKey = RandomHelper::secureHex(16);
+            $runKey = RandomHelper::secureHex(16);
+            Database::sql(
+                'INSERT INTO `hilos_analytics_ws_connection` '
+                . '(`accept_key`, `opened_ipv4`, `opened_ipv6`, `opened_ts`, `closed_ts`, `node_id`, `run_key`, `last_present_ts`) '
+                . 'VALUES (?, INET_ATON(?), INET6_ATON(?), ?, ?, ?, UNHEX(?), ?)',
+                [$acceptKey, '203.0.113.7', '2001:db8::7', 1700000000000, 1700000060000, 'standalone', $runKey, 1700000030000],
+            );
+            $connectionId = Database::lastInsertId();
+            Database::sql(
+                'INSERT INTO `hilos_analytics_ws_run_end` (`node_id`, `run_key`, `ended_by_ts`) VALUES (?, UNHEX(?), ?)',
+                ['standalone', $runKey, 1700000090000],
+            );
+            $endId = Database::lastInsertId();
+            $readConnection = 'SELECT * FROM `hilos_analytics_ws_connection` WHERE `id` = ?';
+            $readEnd = 'SELECT * FROM `hilos_analytics_ws_run_end` WHERE `id` = ?';
+            $connection = Database::sql($readConnection, [$connectionId])->row();
+            $end = Database::sql($readEnd, [$endId])->row();
+            $this->assertNotNull($connection);
+            $this->assertNotNull($end);
+            $this->assertNotNull($connection['opened_ipv4']);
+            $this->assertNotNull($connection['opened_ipv6']);
+
+            foreach ($statements as $statement) {
+                Database::sqlRun($statement);
+            }
+
+            $this->assertSame(
+                array_replace($connection, [
+                    'accept_key' => hash('sha256', self::TEST_SALT . $acceptKey),
+                    'opened_ipv4' => null,
+                    'opened_ipv6' => null,
+                ]),
+                Database::sql($readConnection, [$connectionId])->row(),
+            );
+            $this->assertSame($end, Database::sql($readEnd, [$endId])->row());
+        } finally {
+            Database::transactionRollback();
+        }
+    }
+
     /** A request without a session loses its addresses and header texts, while its row and dictionary links stay. */
     public function testAnonymizationClearsTheCallerOfRequestsWithoutSession(): void
     {

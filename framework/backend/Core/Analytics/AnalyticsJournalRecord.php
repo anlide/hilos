@@ -14,9 +14,9 @@ namespace Hilos\Core\Analytics;
  * it alike; the catalog itself is in docs/agents/architecture/analytics.md.
  *
  * A session of a worker or of an agent is named by a key its process drew in memory: 32 lowercase
- * hex characters, stored as `UNHEX()` of it. Every moment is the unix time in milliseconds at the
- * source, not at the writer. New action and signal records carry no payload; the nullable
- * payload field remains for older journal files.
+ * hex characters, stored as `UNHEX()` of it; a launch of the master is named the same way. Every
+ * moment is the unix time in milliseconds at the source, not at the writer. New action and signal
+ * records carry no payload; the nullable payload field remains for older journal files.
  *
  * The builders return raw arrays on purpose: a record is handed to `json_encode()` and back, and a
  * value object in between would only be taken apart again.
@@ -78,6 +78,7 @@ final class AnalyticsJournalRecord
     public const string KEY_EVENT_KIND = 'eventKind';
     public const string KEY_SETTING = 'setting';
     public const string KEY_OPERATION = 'operation';
+    public const string KEY_RUN_KEY = 'runKey';
 
     public const string TYPE_JOURNAL = 'journal';
     public const string TYPE_JOURNAL_END = 'journal_end';
@@ -105,9 +106,10 @@ final class AnalyticsJournalRecord
     public const string TYPE_BROWSER_ENTRY = 'browser_entry';
     public const string TYPE_PERSON_EVENT = 'person_event';
     public const string TYPE_SETTING_CHANGE = 'setting_change';
+    public const string TYPE_WS_RUN_END = 'ws_run_end';
 
-    /** @var string A session key as it travels: 16 random bytes in lowercase hex */
-    public const string SESSION_KEY_PATTERN = '/^[0-9a-f]{32}$/';
+    /** @var string A session key as it travels: 16 random bytes in lowercase hex, and no line break after them */
+    public const string SESSION_KEY_PATTERN = '/^[0-9a-f]{32}$/D';
 
     /**
      * A journal line must fit in a portion before it crosses the 8 MiB peer link buffer.
@@ -390,11 +392,17 @@ final class AnalyticsJournalRecord
      * @param string $acceptKey WebSocket accept key
      * @param ?string $ip Client address, or null
      * @param int $ts Opening moment in milliseconds
+     * @param ?string $runKey Key of the master launch that took the connection; null leaves the field out
      * @return array<string, int|string|null> Record
      */
-    public static function wsConnectionOpen(string $acceptKey, ?string $ip, int $ts): array
+    public static function wsConnectionOpen(string $acceptKey, ?string $ip, int $ts, ?string $runKey = null): array
     {
-        return [self::KEY_TYPE => self::TYPE_WS_CONNECTION_OPEN, self::KEY_ACCEPT_KEY => $acceptKey, self::KEY_IP => $ip, self::KEY_TS => $ts];
+        $record = [self::KEY_TYPE => self::TYPE_WS_CONNECTION_OPEN, self::KEY_ACCEPT_KEY => $acceptKey, self::KEY_IP => $ip, self::KEY_TS => $ts];
+        if ($runKey !== null) {
+            $record[self::KEY_RUN_KEY] = $runKey;
+        }
+
+        return $record;
     }
 
     /**
@@ -405,6 +413,20 @@ final class AnalyticsJournalRecord
     public static function wsConnectionClose(string $acceptKey, int $ts): array
     {
         return [self::KEY_TYPE => self::TYPE_WS_CONNECTION_CLOSE, self::KEY_ACCEPT_KEY => $acceptKey, self::KEY_TS => $ts];
+    }
+
+    /**
+     * Says a launch of the master serves no connection any more; it closes none of them.
+     *
+     * The node is not named: the writer takes it from the file, as it does for every record.
+     *
+     * @param string $runKey Key of the master launch that ended
+     * @param int $ts Moment by which it had ended, in milliseconds
+     * @return array<string, int|string> Record
+     */
+    public static function wsRunEnd(string $runKey, int $ts): array
+    {
+        return [self::KEY_TYPE => self::TYPE_WS_RUN_END, self::KEY_RUN_KEY => $runKey, self::KEY_TS => $ts];
     }
 
     /**

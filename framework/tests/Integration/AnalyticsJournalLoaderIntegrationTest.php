@@ -60,6 +60,17 @@ final class AnalyticsJournalLoaderIntegrationTest extends AnalyticsSchemaIntegra
 
     private const string ROTATED_TOKEN = 'hil-1154-rotated';
 
+    /** @var string An id of digits: PHP turns it into an int when it becomes an array key */
+    private const string OTHER_NODE = '7';
+
+    private const string OTHER_ACCEPT_KEY = 'hil-2742-other-accept-key';
+
+    private const string PAGE_KEY = '99999999999999999999999999999999';
+
+    private const string RUN_KEY = '11111111111111111111111111111111';
+
+    private const string OTHER_RUN_KEY = '22222222222222222222222222222222';
+
     private int $fileNumber = 0;
 
     /**
@@ -932,6 +943,344 @@ final class AnalyticsJournalLoaderIntegrationTest extends AnalyticsSchemaIntegra
     }
 
     /**
+     * @param bool $endFirst Whether the end of the launch is loaded before the opening it bounds
+     * @throws HilosException When a load fails
+     */
+    #[DataProvider('runEndOrders')]
+    public function testTheEndOfALaunchKeepsItsEarliestMomentOnItsOwnNodeAndClosesNothing(bool $endFirst): void
+    {
+        $opening = AnalyticsJournalRecord::wsConnectionOpen(self::ACCEPT_KEY, '192.0.2.1', self::STARTED_TS, self::RUN_KEY);
+        $end = AnalyticsJournalRecord::wsRunEnd(self::RUN_KEY, self::STARTED_TS + 50);
+        foreach ($endFirst ? [$end, $opening] : [$opening, $end] as $record) {
+            $this->assertSame([], $this->load([$record])->skipped);
+        }
+        $this->load([AnalyticsJournalRecord::wsRunEnd(self::RUN_KEY, self::STARTED_TS + 90)], node: self::OTHER_NODE);
+
+        $this->load([AnalyticsJournalRecord::wsRunEnd(self::RUN_KEY, self::STARTED_TS + 70)]);
+        $this->assertSame([
+            [self::NODE, self::RUN_KEY, (string)(self::STARTED_TS + 50)],
+            [self::OTHER_NODE, self::RUN_KEY, (string)(self::STARTED_TS + 90)],
+        ], $this->runEnds());
+
+        $this->load([AnalyticsJournalRecord::wsRunEnd(self::RUN_KEY, self::STARTED_TS + 40)]);
+        $this->assertSame([
+            [self::NODE, self::RUN_KEY, (string)(self::STARTED_TS + 40)],
+            [self::OTHER_NODE, self::RUN_KEY, (string)(self::STARTED_TS + 90)],
+        ], $this->runEnds());
+        $this->assertSame([
+            [self::ACCEPT_KEY, '192.0.2.1', (string)self::STARTED_TS, null, self::NODE, self::RUN_KEY, (string)self::STARTED_TS],
+        ], $this->connections());
+    }
+
+    /** @return iterable<string, array{bool}> Whether the end is loaded first */
+    public static function runEndOrders(): iterable
+    {
+        yield 'end before the opening' => [true];
+        yield 'end after the opening' => [false];
+    }
+
+    /**
+     * @throws HilosException When a load fails
+     */
+    public function testACloseLoadedBeforeItsOpeningWaitsForItAndALateCloseIsStillExact(): void
+    {
+        $this->assertSame([], $this->load([AnalyticsJournalRecord::wsConnectionClose(self::ACCEPT_KEY, self::STARTED_TS + 30)])->skipped);
+        $this->assertSame([
+            [self::ACCEPT_KEY, null, (string)(self::STARTED_TS + 30), (string)(self::STARTED_TS + 30), null, null, null],
+        ], $this->connections());
+
+        $this->load([
+            AnalyticsJournalRecord::wsConnectionOpen(self::ACCEPT_KEY, '192.0.2.1', self::STARTED_TS + 10, self::RUN_KEY),
+            AnalyticsJournalRecord::wsConnectionOpen(self::OTHER_ACCEPT_KEY, null, self::STARTED_TS + 11, self::RUN_KEY),
+            AnalyticsJournalRecord::wsRunEnd(self::RUN_KEY, self::STARTED_TS + 40),
+        ]);
+        $this->load([AnalyticsJournalRecord::wsConnectionClose(self::OTHER_ACCEPT_KEY, self::STARTED_TS + 45)]);
+
+        $this->assertSame([
+            [self::ACCEPT_KEY, '192.0.2.1', (string)(self::STARTED_TS + 10), (string)(self::STARTED_TS + 30),
+                self::NODE, self::RUN_KEY, (string)(self::STARTED_TS + 10)],
+            [self::OTHER_ACCEPT_KEY, null, (string)(self::STARTED_TS + 11), (string)(self::STARTED_TS + 45),
+                self::NODE, self::RUN_KEY, (string)(self::STARTED_TS + 11)],
+        ], $this->connections());
+    }
+
+    /**
+     * The key ending in a line break is one read from a file and not trimmed: the database would turn
+     * it into NULL and refuse the whole file.
+     *
+     * @throws HilosException When a load fails
+     */
+    public function testALaunchKeyMayBeAbsentFromAnOpeningButABrokenOneCostsItsRecord(): void
+    {
+        $opening = AnalyticsJournalRecord::wsConnectionOpen(self::OTHER_ACCEPT_KEY, null, self::STARTED_TS, self::RUN_KEY);
+        $end = AnalyticsJournalRecord::wsRunEnd(self::RUN_KEY, self::STARTED_TS + 9);
+        $outcome = $this->load([
+            [...$opening, AnalyticsJournalRecord::KEY_RUN_KEY => null],
+            [...$opening, AnalyticsJournalRecord::KEY_RUN_KEY => substr(self::RUN_KEY, 1)],
+            [...$opening, AnalyticsJournalRecord::KEY_TS => (string)self::STARTED_TS],
+            [...$end, AnalyticsJournalRecord::KEY_RUN_KEY => self::RUN_KEY . "\n"],
+            [...$end, AnalyticsJournalRecord::KEY_TS => self::STARTED_TS + 0.5],
+            array_diff_key($end, [AnalyticsJournalRecord::KEY_RUN_KEY => true]),
+            AnalyticsJournalRecord::wsConnectionOpen(self::ACCEPT_KEY, null, self::STARTED_TS),
+            AnalyticsJournalRecord::wsRunEnd(self::OTHER_RUN_KEY, self::STARTED_TS + 9),
+        ]);
+
+        $this->assertSame(8, $outcome->recordCount);
+        $this->assertSame([AnalyticsJournalSkip::MALFORMED->value => 6], $outcome->skipped);
+        $this->assertSame([['malformed', '6']], $this->rows('SELECT `reason`, `event_count` FROM `hilos_analytics_loss`'));
+        $this->assertSame([[self::NODE, self::OTHER_RUN_KEY, (string)(self::STARTED_TS + 9)]], $this->runEnds());
+        $this->assertSame([
+            [self::ACCEPT_KEY, null, (string)self::STARTED_TS, null, self::NODE, null, (string)self::STARTED_TS],
+        ], $this->connections());
+
+        $this->load([AnalyticsJournalRecord::wsConnectionOpen(self::ACCEPT_KEY, null, self::STARTED_TS, self::RUN_KEY)]);
+        $this->load([AnalyticsJournalRecord::wsConnectionOpen(self::ACCEPT_KEY, null, self::STARTED_TS)]);
+        $this->assertSame([
+            [self::ACCEPT_KEY, null, (string)self::STARTED_TS, null, self::NODE, self::RUN_KEY, (string)self::STARTED_TS],
+        ], $this->connections());
+    }
+
+    /**
+     * The file breaks on the end of the launch, after its opening was written and its action buffered.
+     *
+     * @throws HilosException When a load other than the broken one fails
+     */
+    public function testAnInterruptedFileLeavesNoLaunchOrPresenceAndAnotherWriterLoadsItOnce(): void
+    {
+        $loader = $this->loader();
+        $opening = AnalyticsJournalRecord::wsConnectionOpen(self::ACCEPT_KEY, '192.0.2.1', self::STARTED_TS, self::RUN_KEY);
+        $lines = $this->lines([
+            $opening,
+            AnalyticsJournalRecord::userAction(self::ACTION_KEY, self::ACCEPT_KEY, null, 'send', null, self::STARTED_TS + 5),
+            AnalyticsJournalRecord::wsRunEnd(self::RUN_KEY, self::STARTED_TS + 9),
+        ]);
+
+        Database::sql('RENAME TABLE `hilos_analytics_ws_run_end` TO `hilos_analytics_ws_run_end_away`');
+        try {
+            $loader->load(self::NODE, 'hil-2742.jsonl', $lines);
+            $this->fail('The load wrote into a table that is gone');
+        } catch (DatabaseException) {
+            // The failure under test.
+        } finally {
+            Database::sql('RENAME TABLE `hilos_analytics_ws_run_end_away` TO `hilos_analytics_ws_run_end`');
+        }
+        $this->assertSame([], $this->connections());
+
+        // The writer that failed goes on with another file: the action it buffered must not reach it.
+        $this->load([$opening], $loader);
+        $this->assertSame([
+            [self::ACCEPT_KEY, '192.0.2.1', (string)self::STARTED_TS, null, self::NODE, self::RUN_KEY, (string)self::STARTED_TS],
+        ], $this->connections());
+
+        $this->assertFalse($this->loader()->load(self::NODE, 'hil-2742.jsonl', $lines)->alreadyLoaded);
+        $this->assertTrue($this->loader()->load(self::NODE, 'hil-2742.jsonl', $lines)->alreadyLoaded);
+        $this->assertSame([
+            [self::ACCEPT_KEY, '192.0.2.1', (string)self::STARTED_TS, null, self::NODE, self::RUN_KEY, (string)(self::STARTED_TS + 5)],
+        ], $this->connections());
+        $this->assertSame([[self::NODE, self::RUN_KEY, (string)(self::STARTED_TS + 9)]], $this->runEnds());
+    }
+
+    /**
+     * @throws HilosException When a load fails
+     */
+    public function testPresenceIsTheLatestMomentWhicheverPortionCarriesIt(): void
+    {
+        $action = static fn(string $acceptKey, int $ts): array => AnalyticsJournalRecord::userAction(
+            md5("{$acceptKey} {$ts}"), $acceptKey, null, 'send', null, $ts,
+        );
+        $portion = array_fill(
+            0, AnalyticsStore::FACT_PORTION_ROWS, AnalyticsJournalRecord::workerSystemSignal(self::WORKER_KEY, 'hil_2742_fill', null, 0),
+        );
+
+        $this->load([
+            ...$this->sessions(),
+            AnalyticsJournalRecord::wsConnectionOpen(self::ACCEPT_KEY, null, -3000, self::RUN_KEY),
+            AnalyticsJournalRecord::wsConnectionOpen(self::OTHER_ACCEPT_KEY, null, -3000, self::RUN_KEY),
+            $action(self::ACCEPT_KEY, 0),
+            $action(self::ACCEPT_KEY, -1500),
+            $action(self::OTHER_ACCEPT_KEY, -2000),
+            ...$portion,
+            $action(self::ACCEPT_KEY, -1000),
+            $action(self::OTHER_ACCEPT_KEY, -500),
+        ]);
+        $presence = [[self::ACCEPT_KEY, '0'], [self::OTHER_ACCEPT_KEY, '-500']];
+        $this->assertSame($presence, $this->presence());
+
+        $this->load([
+            AnalyticsJournalRecord::wsConnectionOpen(self::ACCEPT_KEY, null, -3000, self::RUN_KEY),
+            $action(self::OTHER_ACCEPT_KEY, -501),
+        ]);
+        $this->assertSame($presence, $this->presence());
+    }
+
+    public function testBufferedPresenceFillsThePortionOncePerConnectionAndPage(): void
+    {
+        $store = new AnalyticsStore();
+        $store->addConnectionPresence(self::NODE, self::ACCEPT_KEY, 1);
+        $store->addConnectionPresence(self::NODE, self::ACCEPT_KEY, 2);
+        $store->addConnectionPresence(self::NODE, self::OTHER_ACCEPT_KEY, 1);
+        $store->addPagePresence(self::NODE, self::PAGE_KEY, 1);
+
+        $this->assertSame(3, $store->pendingFactCount());
+        $store->flushFacts();
+        $this->assertSame(0, $store->pendingFactCount());
+    }
+
+    /**
+     * @param array<string, mixed> $record Record loaded 50 ms after the opening of the connection
+     * @param int $presentAfter Milliseconds between the opening and the presence proven in the end
+     * @throws HilosException When a load fails
+     */
+    #[DataProvider('presenceEvidence')]
+    public function testOnlyWhatTheConnectionItselfDidRaisesItsPresence(array $record, int $presentAfter): void
+    {
+        $this->load([
+            ...$this->sessions(),
+            AnalyticsJournalRecord::wsConnectionOpen(self::ACCEPT_KEY, '192.0.2.1', self::STARTED_TS, self::RUN_KEY),
+            AnalyticsJournalRecord::pageSessionOpen(self::PAGE_KEY, self::ACCEPT_KEY, 'chat', null, self::STARTED_TS + 1),
+            AnalyticsJournalRecord::wsConnectionOpen(self::OTHER_ACCEPT_KEY, null, self::STARTED_TS, self::RUN_KEY),
+        ]);
+
+        $this->assertSame([], $this->load([$record])->skipped);
+        $this->assertSame([
+            [self::ACCEPT_KEY, (string)(self::STARTED_TS + $presentAfter)],
+            [self::OTHER_ACCEPT_KEY, (string)self::STARTED_TS],
+        ], $this->presence());
+    }
+
+    /** @return iterable<string, array{array<string, mixed>, int}> A record of one kind, and the presence after it */
+    public static function presenceEvidence(): iterable
+    {
+        $ts = self::STARTED_TS + 50;
+        $entry = AnalyticsBrowserEntry::fromBrowser(null, self::ENTRY_KEY);
+        self::assertNotNull($entry);
+
+        yield 'arrival by a link' => [AnalyticsJournalRecord::browserEntry($entry, self::ACCEPT_KEY, $ts), 50];
+        yield 'address change' => [AnalyticsJournalRecord::wsConnectionIpChange(self::ACCEPT_KEY, '192.0.2.2', $ts), 50];
+        yield 'page opening' => [
+            AnalyticsJournalRecord::pageSessionOpen('88888888888888888888888888888888', self::ACCEPT_KEY, 'chat', null, $ts), 50,
+        ];
+        yield 'page update' => [AnalyticsJournalRecord::pageSessionUpdate(self::PAGE_KEY, ['room' => 2], $ts), 50];
+        yield 'user action' => [AnalyticsJournalRecord::userAction(self::ACTION_KEY, self::ACCEPT_KEY, self::PAGE_KEY, 'send', null, $ts), 50];
+        yield 'page close' => [AnalyticsJournalRecord::pageSessionClose(self::PAGE_KEY, $ts), 1];
+        yield 'connection close' => [AnalyticsJournalRecord::wsConnectionClose(self::ACCEPT_KEY, $ts), 1];
+        yield 'attachment by a worker' => [AnalyticsJournalRecord::wsConnectionAttach(self::ACCEPT_KEY, self::TOKEN, null, null, $ts), 1];
+        yield 'answer of an agent' => [
+            AnalyticsJournalRecord::agentUserAction(self::AGENT_KEY, self::ACTION_KEY, 'hil_2742_answer', null, $ts), 1,
+        ];
+        yield 'end of the launch' => [AnalyticsJournalRecord::wsRunEnd(self::RUN_KEY, $ts), 1];
+    }
+
+    /**
+     * @throws HilosException When a load fails
+     */
+    public function testAnotherNodeOrLaunchUnderTheSameAcceptKeyLeavesTheConnectionAsItWas(): void
+    {
+        $this->load([
+            AnalyticsJournalRecord::wsConnectionOpen(self::ACCEPT_KEY, '192.0.2.1', self::STARTED_TS, self::RUN_KEY),
+            AnalyticsJournalRecord::pageSessionOpen(self::PAGE_KEY, self::ACCEPT_KEY, 'chat', null, self::STARTED_TS + 1),
+        ]);
+        $asItWas = [
+            [self::ACCEPT_KEY, '192.0.2.1', (string)self::STARTED_TS, null, self::NODE, self::RUN_KEY, (string)(self::STARTED_TS + 1)],
+        ];
+        $this->assertSame($asItWas, $this->connections());
+
+        $this->load([
+            AnalyticsJournalRecord::wsConnectionOpen(self::ACCEPT_KEY, '192.0.2.9', self::STARTED_TS + 100, self::RUN_KEY),
+            AnalyticsJournalRecord::userAction(self::ACTION_KEY, self::ACCEPT_KEY, null, 'send', null, self::STARTED_TS + 150),
+            AnalyticsJournalRecord::pageSessionUpdate(self::PAGE_KEY, null, self::STARTED_TS + 160),
+            AnalyticsJournalRecord::wsConnectionClose(self::ACCEPT_KEY, self::STARTED_TS + 200),
+        ], node: self::OTHER_NODE);
+        $this->assertSame($asItWas, $this->connections());
+
+        $this->load([AnalyticsJournalRecord::wsConnectionOpen(self::ACCEPT_KEY, '192.0.2.9', self::STARTED_TS + 100, self::OTHER_RUN_KEY)]);
+        $this->assertSame($asItWas, $this->connections());
+    }
+
+    /**
+     * @throws HilosException When a load fails
+     */
+    public function testARepeatedOpeningDoesNotBringBackTheAddressTheConnectionLeft(): void
+    {
+        $opening = AnalyticsJournalRecord::wsConnectionOpen(self::ACCEPT_KEY, '192.0.2.1', self::STARTED_TS, self::RUN_KEY);
+        $this->load([
+            $opening,
+            AnalyticsJournalRecord::wsConnectionIpChange(self::ACCEPT_KEY, '192.0.2.2', self::STARTED_TS + 1),
+            $opening,
+            AnalyticsJournalRecord::wsConnectionIpChange(self::ACCEPT_KEY, '192.0.2.3', self::STARTED_TS + 2),
+        ]);
+
+        $this->assertSame([['192.0.2.1', '192.0.2.2'], ['192.0.2.2', '192.0.2.3']], $this->rows(
+            'SELECT INET_NTOA(`old_ipv4`), INET_NTOA(`new_ipv4`) FROM `hilos_analytics_ws_connection_ipv4_change` ORDER BY `id`',
+        ));
+    }
+
+    /**
+     * @throws HilosException When a load fails
+     */
+    public function testAnAttachmentFromAnotherNodeProvesNoOpeningAndATokenMergeKeepsTheLaunch(): void
+    {
+        $this->load([
+            AnalyticsJournalRecord::wsConnectionAttach(self::ACCEPT_KEY, self::TOKEN, null, null, self::STARTED_TS + 5),
+            AnalyticsJournalRecord::wsConnectionAttach(self::OTHER_ACCEPT_KEY, self::ROTATED_TOKEN, null, null, self::STARTED_TS + 6),
+        ], node: self::OTHER_NODE);
+        $this->load([AnalyticsJournalRecord::userAction(self::ACTION_KEY, self::ACCEPT_KEY, null, 'send', null, self::STARTED_TS + 7)]);
+        $this->assertSame([
+            [self::ACCEPT_KEY, null, (string)(self::STARTED_TS + 5), null, null, null, null],
+            [self::OTHER_ACCEPT_KEY, null, (string)(self::STARTED_TS + 6), null, null, null, null],
+        ], $this->connections());
+        $ids = $this->rows('SELECT `id` FROM `hilos_analytics_ws_connection` ORDER BY `id`');
+
+        $this->load([
+            AnalyticsJournalRecord::wsConnectionOpen(self::ACCEPT_KEY, '192.0.2.1', self::STARTED_TS, self::RUN_KEY),
+            AnalyticsJournalRecord::browserSessionRename(self::TOKEN, self::ROTATED_TOKEN, self::STARTED_TS + 8),
+        ]);
+        $this->load([
+            AnalyticsJournalRecord::wsConnectionOpen(self::OTHER_ACCEPT_KEY, null, self::STARTED_TS + 1, self::OTHER_RUN_KEY),
+        ], node: self::OTHER_NODE);
+
+        $this->assertSame([
+            [self::ACCEPT_KEY, '192.0.2.1', (string)self::STARTED_TS, null, self::NODE, self::RUN_KEY, (string)self::STARTED_TS],
+            [self::OTHER_ACCEPT_KEY, null, (string)(self::STARTED_TS + 1), null,
+                self::OTHER_NODE, self::OTHER_RUN_KEY, (string)(self::STARTED_TS + 1)],
+        ], $this->connections());
+        $this->assertSame($ids, $this->rows('SELECT `id` FROM `hilos_analytics_ws_connection` ORDER BY `id`'));
+        $this->assertSame([[self::ROTATED_TOKEN], [self::ROTATED_TOKEN]], $this->rows(
+            'SELECT b.`session_token` FROM `hilos_analytics_ws_connection` c
+             JOIN `hilos_analytics_browser_session` b ON b.`id` = c.`browser_session_id`',
+        ));
+    }
+
+    /**
+     * @return list<list<?string>> Accept key, address, opening, close, node, launch and last presence of every connection
+     * @throws DatabaseException When the query fails
+     */
+    private function connections(): array
+    {
+        return $this->rows('SELECT `accept_key`, INET_NTOA(`opened_ipv4`), `opened_ts`, `closed_ts`, `node_id`, LOWER(HEX(`run_key`)),
+                `last_present_ts`
+            FROM `hilos_analytics_ws_connection` ORDER BY `id`');
+    }
+
+    /**
+     * @return list<list<?string>> Accept key and last proven presence of every connection
+     * @throws DatabaseException When the query fails
+     */
+    private function presence(): array
+    {
+        return $this->rows('SELECT `accept_key`, `last_present_ts` FROM `hilos_analytics_ws_connection` ORDER BY `id`');
+    }
+
+    /**
+     * @return list<list<?string>> Node, launch key and moment of every recorded end of a launch
+     * @throws DatabaseException When the query fails
+     */
+    private function runEnds(): array
+    {
+        return $this->rows('SELECT `node_id`, LOWER(HEX(`run_key`)), `ended_by_ts` FROM `hilos_analytics_ws_run_end` ORDER BY `id`');
+    }
+
+    /**
      * @param int $ts Moment of the change
      * @return array<string, int|string> An edit of one setting
      */
@@ -1033,14 +1382,15 @@ final class AnalyticsJournalLoaderIntegrationTest extends AnalyticsSchemaIntegra
      *
      * @param list<array<string, mixed>> $records Records of the file, in order
      * @param ?AnalyticsJournalLoader $loader Loader to load with; a fresh one when null
+     * @param string $node Node the file came from
      * @return AnalyticsJournalLoadOutcome What the load did
      * @throws HilosException When the load fails
      */
-    private function load(array $records, ?AnalyticsJournalLoader $loader = null): AnalyticsJournalLoadOutcome
+    private function load(array $records, ?AnalyticsJournalLoader $loader = null, string $node = self::NODE): AnalyticsJournalLoadOutcome
     {
         $this->fileNumber++;
 
-        return ($loader ?? $this->loader())->load(self::NODE, $this->lastFileName(), $this->lines($records));
+        return ($loader ?? $this->loader())->load($node, $this->lastFileName(), $this->lines($records));
     }
 
     /**

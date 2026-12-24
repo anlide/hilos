@@ -1,0 +1,19 @@
+{
+    "format": 1,
+    "id": "20261224043202952646_HIL-2742_ws_run_end",
+    "parts": [
+        {
+            "unit": "analytics",
+            "up": "analytics.sql",
+            "down": "analytics_down.sql",
+            "requires": [
+                {
+                    "changeId": "20261223234011116494_HIL-2664_setting_change",
+                    "unit": "analytics"
+                }
+            ],
+            "afterStubUpSha256": "395f0c67a15b0ee62a9e081974a57a77836a188ba775d38d9ba62dd722d17862",
+            "afterStubDownSha256": "51e95da55cd90adea5199f32fac7717374a1f1d6bd43067e4391da7b71823307"
+        }
+    ]
+}

@@ -131,6 +131,7 @@ final class WorkerServerStopWavesTest extends TestCase
                 AnalyticsJournalRecord::TYPE_PAGE_SESSION_OPEN,
                 AnalyticsJournalRecord::TYPE_PAGE_SESSION_CLOSE,
                 AnalyticsJournalRecord::TYPE_WS_CONNECTION_CLOSE,
+                AnalyticsJournalRecord::TYPE_WS_RUN_END,
             ], $types);
             $this->assertSame(['sigterm:' . self::PLAIN_WORKER], StopWavesTestLog::$events);
 

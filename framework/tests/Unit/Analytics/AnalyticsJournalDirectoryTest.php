@@ -370,6 +370,25 @@ final class AnalyticsJournalDirectoryTest extends TestCase
         $this->assertStringStartsWith('000000000001-', $this->files()[0]);
     }
 
+    /** A start lists the launch markers it meets; the journal neither counts, numbers nor throws them away. */
+    public function testLaunchMarkersAreListedAndAreNoPartOfTheJournal(): void
+    {
+        $journal = $this->startedJournal();
+        $marker = 'ws-run-0123456789abcdef0123456789abcdef.lock';
+        foreach ([$marker, 'ws-run-0123456789abcdef0123456789abcdef.tmp', 'ws-run-0123.lock'] as $name) {
+            file_put_contents($this->path . '/' . $name, '{}');
+        }
+
+        $this->assertSame([], $journal->wsRunMarkers());
+        $journal->start();
+        $journal->start();
+        $this->assertSame([$this->path . '/' . $marker], $journal->wsRunMarkers());
+        $this->assertSame(0, $journal->bytes());
+        $this->assertNull($journal->oldestReady());
+        $this->assertSame(0, $journal->discardAll()->files);
+        $this->assertCount(3, $this->files());
+    }
+
     /**
      * @throws FsException When a journal write or delete fails
      */

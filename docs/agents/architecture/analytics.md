@@ -125,7 +125,9 @@ therefore do not see each other's files. Directories are `0700`, files `0600`.
 
 - the open file: `<number, 12 digits>-<16 hex>.open`;
 - a ready file: the same stem with `.jsonl`, pattern `^\d{12}-[0-9a-f]{16}\.jsonl$`.
-- the open loss episodes: `losses.json`, replaced through `losses.json.tmp`.
+- the open loss episodes: `losses.json`, replaced through `losses.json.tmp`;
+- the marker of a master launch: `ws-run-<32 hex>.lock`, published from a `.tmp`
+  name ([The Marker Of A Launch](#the-marker-of-a-launch)).
 
 The number is the order — the largest on disk plus one. The random tail keeps a
 name unique when a freeze emptied the directory and the numbers began again,
@@ -136,8 +138,9 @@ name that comes over the wire is checked against the pattern; only
 At its start the journal agent closes a file a previous life left open as ready.
 It separates a partial final line from the appended `journal_end`, so the writer
 can count the malformed line, and continues the numbers. The start measures the
-open and ready files on that listing. The loss state file is not a journal file
-and does not enter the byte ceiling or the writer's ready-file listing.
+open and ready files on that listing. The loss state file and the launch markers
+are not journal files and do not enter the byte ceiling or the writer's
+ready-file listing.
 
 For an `ANALYTICS` project, the test-only `test:db:reset` command empties the
 contents of exactly this scope before dropping the database. The sweep removes
@@ -326,14 +329,17 @@ Keep stored IP addresses off the analytics screen
   including accounts merged into the requester even indirectly. A shared
   browser or a match on [the last person to sign in](#whose-browser-session-the-screen-names)
   is insufficient. Browser entries do not create `person_event` rows or enter
-  the personal copy. Setting changes name no person and do not enter it either.
+  the personal copy. Setting changes name no person and do not enter it either;
+  nor do connections, with their node, launch and bounds of presence.
   Guest activity, another person's activity and HTTP requests without a session
   stay out.
 - **[Anonymized restore](backup-anonymization.md)** nulls the addresses of
   connections and HTTP requests, masks User-Agent and language strings, hashes
   session tokens, aliases and connection keys, and removes
   `hilos_analytics_browser_entry` and `hilos_analytics_person_event` entirely.
-  `hilos_analytics_setting_change` holds nothing personal and is kept as it is.
+  `hilos_analytics_setting_change` and `hilos_analytics_ws_run_end` hold nothing
+  personal and are kept as they are. So are the node, the launch key and the
+  moments of a connection: a restored connection still finds the end of its launch.
 
 When adding fields, [classify them](backup-anonymization.md#adding-a-table-or-a-column)
 and provide compatible anonymization in the same schema change.
@@ -358,6 +364,8 @@ at the source, never at the writer. A `key`, `pageKey`, `userActionKey` or
 `browser_entry` record, `ts` is the receiving server's millisecond receipt time.
 In a `setting_change` record, `key` names that one change, `setting` is the key of
 the setting and `operation` is `create`, `update` or `delete`.
+`runKey` names one launch of a node's master: 32 lowercase hex characters, drawn
+once in the life of that process and written into every opening it records.
 
 ```
 {"t":"journal","v":2,"node":"<nodeId>","openedTs":…}             first line of a new file, by the journal agent
@@ -370,8 +378,9 @@ the setting and `operation` is `create`, `update` or `delete`.
 {"t":"agent_cron_signal","agentKey","cron","payload","ts"}
 {"t":"worker_system_signal","workerKey","signal","payload","ts"}
 {"t":"api_agent_action","apiRequestKey","agentKey","signal","payload","ts"}
-{"t":"ws_connection_open","acceptKey","ip","ts"}
+{"t":"ws_connection_open","acceptKey","ip","ts","runKey"}
 {"t":"ws_connection_close","acceptKey","ts"}
+{"t":"ws_run_end","runKey","ts"}
 {"t":"ws_connection_ip_change","acceptKey","ip","ts"}
 {"t":"page_session_open","key","acceptKey","page","params","ts"}
 {"t":"page_session_update","key","params","ts"}
@@ -436,6 +445,11 @@ identity events after commit; the page router records actions after its access
 guards but before the handler, so an accepted attempt remains an event even if
 the handler later refuses it. The existing journal version remains 2.
 
+`ws_run_end` says that the launch had ended by `ts`. It counts as an event in
+[the account of losses](#the-ceiling-and-the-account-of-losses). Neither it nor
+an opening names a node: the loader takes the node from the file. An opening
+without `runKey` loads with its launch unknown. Both belong to journal version 2.
+
 **A batch stands on its own.** It opens with the description of every session its
 records name — the worker first, then the agents — so a batch lost on the way
 loses only its own events, and no later event of the same agent is orphaned. A
@@ -456,19 +470,31 @@ header; the loader reads it without rewriting it and also checks an old empty-ID
 receipt before loading it again. A file already marked is only confirmed again: a
 lost confirmation or a writer that moved writes nothing twice. Journal loading and
 writing SQL lives in `AnalyticsStore`; section SELECTs live in
-`AnalyticsSectionReader`, and personal-export reads in
-`AnalyticsPersonExportReader`.
+`AnalyticsSectionReader`, personal-export reads in `AnalyticsPersonExportReader`,
+and the evidence about connections in `AnalyticsWsConnectionReader`.
 
 - A session description is an upsert on its key — a repeat costs nothing; a stop
   stamps `stopped_ts` once.
-- A connection opening and its browser-session attachment upsert the same unique
-  `accept_key`. Either may arrive first: the opening supplies the address and its
-  moment; the attachment supplies `browser_session_id`. If the attachment is
-  loaded first, its source time temporarily occupies `opened_ts`; a later opening
-  replaces that time and supplies the address. If the opening is first, the
-  attachment adds only `browser_session_id`. The temporary value is not evidence
-  of when the connection opened. A page or user action whose connection is still
-  unknown is skipped as `unknown_connection`.
+- A connection opening, its browser-session attachment and its close upsert the
+  same unique `accept_key`, in any order. The opening supplies the address, its
+  moment, the launch key and `node_id`, the node whose file is loading; the
+  attachment supplies `browser_session_id`, the close `closed_ts`. If the
+  attachment or the close is loaded first, its source time temporarily occupies
+  `opened_ts`; a later opening replaces that time and keeps the rest. The
+  temporary value is not evidence of when the connection opened: a row without
+  `node_id` has no proven opening. A page or user action whose connection is
+  still unknown is skipped as `unknown_connection`.
+- Once an opening is loaded, its row belongs to that source. An opening of another
+  node or launch, and a close or a sign of presence from another node, leave it
+  as it is. A repeated opening from the same source adds no row.
+- `last_present_ts` is the last moment the connection is proven to have been there.
+  The opening sets it; a page opening, a page update, a user action, a browser
+  entry and an address change raise it, and it never moves back. A page close, a
+  close, an attachment and the records of a worker do not raise it: none of them
+  shows the browser was still there.
+- `ws_run_end` keeps one row per `(node_id, run_key)` in
+  `hilos_analytics_ws_run_end`, with the earliest moment as `ended_by_ts`. It
+  closes no connection: a launch that ended does not say when a browser left.
 - Page sessions, user actions, API requests and setting changes upsert by
   process-drawn key; repeating their record in another file adds no row. A
   page-session update finds its key and replaces `page_params_id` on the existing
@@ -646,20 +672,49 @@ batch on the way out — `WorkerManager::cleanup()` records the stops and sends 
 batch with the stop hooks' frames — so a node stops in two waves (approved by the
 owner 30.09.2026): SIGTERM to every worker but the journal's; once their processes
 have exited and their connections are closed, the master records closures of its
-remaining pages and connections and sends that batch in `dispatchSignals()` of the
-same pass. The next pass stops the journal agent with an ordinary `agent_stop`
-over its connection, behind everything sent to it before, and closes its open file
-as ready and reports itself stopped; only then its worker gets SIGTERM. The daemon
-marks this with `AnalyticsJournalAgentDaemon::stopsAfterOtherWorkers()`; the
-mechanism is `WorkerServer`'s ([worker-lifecycle.md](worker-lifecycle.md)). The
-master's shutdown ceiling does not change. The stop of the journal's own worker
-session is lost — one line per stop of a node, by consequence.
+remaining pages and connections, then the end of its launch with the same moment,
+and sends that batch in `dispatchSignals()` of the same pass. The next pass stops
+the journal agent with an ordinary `agent_stop` over its connection, behind
+everything sent to it before, and closes its open file as ready and reports itself
+stopped; only then its worker gets SIGTERM. The daemon marks this with
+`AnalyticsJournalAgentDaemon::stopsAfterOtherWorkers()`; the mechanism is
+`WorkerServer`'s ([worker-lifecycle.md](worker-lifecycle.md)). The master's
+shutdown ceiling does not change. The stop of the journal's own worker session is
+lost — one line per stop of a node, by consequence.
 
 For an ordinary disconnect, `closed_ts` takes the source time when the WebSocket
 server handles `onClose`; that can differ from the physical network break. An
 orderly stop writes closures for remaining open connections in the final batch
-above. A crash can lose a close record, so its absence proves neither departure
-nor continued presence.
+above. A crash writes neither them nor the end of the launch, and any close record
+can be lost on its way, so the absence of a close proves neither departure nor
+continued presence. What is proven then is under
+[Missing close](#presence-in-one-browser-session).
+
+### The Marker Of A Launch
+
+After boot and before its first connection the master publishes a file naming its
+node and launch key in the journal's directory, and holds an exclusive lock on it
+for the whole of its service (`AnalyticsWsRunMarker`). The kernel lets the lock go when
+the process is gone, whatever ended it. If the marker cannot be published, the
+master says so in one warning and serves without it; a crash of that launch then
+leaves its end unknown.
+
+A starting journal agent tries the lock of every marker it finds:
+
+- **Free** proves that the launch serves nobody any more. The agent writes a
+  `ws_run_end` into a ready file of its own and then deletes the marker. The moment
+  is the one of the finding, no earlier than the real end. After an orderly stop
+  this repeats an end already recorded, and the earlier moment stays.
+- **Held** says that the master of that launch lives, as the current one does at
+  every start of the agent.
+
+Nothing else proves an end — not a torn journal file, a silent node or a lost link.
+
+A free marker stays for a later start of the agent when the node is frozen, the
+journal is at its byte ceiling, the end could not be recorded, or the agent
+started only to close the journal on its way out. That is no loss: the marker
+still carries the evidence, and a freeze that discards the journal leaves the
+markers.
 
 ## Browser Visits
 
@@ -696,15 +751,30 @@ requester. The rules below concern the visit calculation and admin reads only.
 - Apply the fixed gap to source facts without a setting, a per-person timer,
   a cron job or an nginx change (not in the code yet — HIL-2746).
 
-**Missing close.** A crash can [lose a close record](#stopping-a-node).
+**Missing close.** A connection can [lack its close record](#stopping-a-node).
+`AnalyticsWsConnectionReader::forSession()` reads what is proven about the
+connections of one resolved session, in pages of up to 500, and returns no key,
+node or address.
 
-- Distinguish a live connection, a recorded close and an incomplete interval
-  after the serving process is proven to have ended (not in the code yet — HIL-2742).
+| State | What is proven |
+|---|---|
+| `Closed` | The exact close is recorded, however late it was loaded |
+| `Incomplete` | The launch that held the connection has ended, and no close is recorded |
+| `Live` | The connection registry holds it now: its row and its node's are current, its socket is not in doubt and the node is reachable; the visitor need not act |
+| `Unknown` | None of the above |
+
 - Do not infer that the process ended from silence or temporary loss of
-  contact with its node (not in the code yet — HIL-2742).
-- Bound an unknown end below by the last proven presence and above by the
-  proven end of the run, without treating either bound as the departure time
-  or extending presence indefinitely (not in the code yet — HIL-2742).
+  contact with its node: a stale, missing or doubted row leaves the state
+  `Unknown` and proves no departure.
+- Bound an unknown end below by the last proven presence (`lastPresentTs`) and
+  above by the proven end of the run (`endedByTs`), without treating either bound
+  as the departure time or extending presence indefinitely.
+- Read `incomplete` before relying on a history. It is false only for a `Live` or
+  `Closed` connection whose opening is proven and whose moments agree. A close
+  before the last presence, or an end of the run before either, is a
+  contradiction: the exact moments stay and that end is not returned.
+- Read again instead of keeping an answer: a fact loaded later refines it. The
+  moment of a reading is never recorded as presence.
 - Include any other live tabs before testing the gap and use a result marked
   incomplete if every possible end gives the same answer
   (not in the code yet — HIL-2746).

@@ -4,95 +4,30 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Integration;
 
-use Hilos\Constants\EnvConstants;
 use Hilos\Database\Database;
-use Hilos\Database\DatabaseConnectionDefaults;
 use Hilos\Database\Migration;
 use Hilos\Database\Migration\FrameworkMigrationCatalog;
-use Hilos\Database\Migration\FrameworkMigrationPart;
 use Hilos\Database\Migration\FrameworkSchemaCatalog;
-use Hilos\Database\MigrationSqlReader;
-use Hilos\Fs\FsPath;
-use Hilos\Hilos;
-use Hilos\Utils\Helpers\RandomHelper;
-use ReflectionProperty;
 
 /** Runs the delivered analytics changes through the migrator on a disposable schema. */
 final class AnalyticsBrowserEntryMigrationIntegrationTest extends FrameworkIntegrationTestCase
 {
+    use RunsDeliveredAnalyticsMigrations;
+
     private const string MOMENTS_CHANGE = '20261109185924000000_HIL-1927_analytics_signed_moments';
     private const string ENTRY_CHANGE = '20261222121537514216_HIL-2662_browser_entry';
 
     public function testDeliveredUpDownUpKeepsConnectionsAndEnforcesCascade(): void
     {
-        $database = 'hilos-analytics-entry-' . RandomHelper::secureHex(6);
-        $migrationRoot = sys_get_temp_dir() . '/' . $database;
-        $track = $migrationRoot . '/Schema';
-        $previousMigration = [];
-        foreach (['migrationListPath', 'migrationName', 'initialized'] as $name) {
-            $property = new ReflectionProperty(Migration::class, $name);
-            $previousMigration[$name] = $property->getValue();
-        }
-
-        FsPath::ensureDirectory($track, 0700);
-        try {
-            $repository = dirname(__DIR__, 3);
+        $this->onDisposableDatabase(function (string $track): void {
             $catalog = new FrameworkMigrationCatalog(new FrameworkSchemaCatalog());
-            $momentsIndex = $this->copyDeliveredPair($repository, $track, $catalog, self::MOMENTS_CHANGE);
-            $entryIndex = $this->copyDeliveredPair($repository, $track, $catalog, self::ENTRY_CHANGE);
-
-            $primary = DatabaseConnectionDefaults::PRIMARY_INDEX;
-            $config = Database::getConnectionConfig($primary);
-            $password = Hilos::$env[EnvConstants::DB_ROOT_PASSWORD]->string();
-            Database::close($primary);
-            Database::configure($primary, $config->host, 'root', $password, $config->database, $config->port, $config->charset);
-            Database::connect($primary);
-            Database::sql("CREATE DATABASE `{$database}`");
-            try {
-                Database::close($primary);
-                Database::configure($primary, $config->host, 'root', $password, $database, $config->port, $config->charset);
-                Database::connect($primary);
-                $legacy = FsPath::read($repository . '/demo/tasks/backend/Database/Migration/Schema/048_create_hilos_analytics.sql');
-                foreach (MigrationSqlReader::statements($legacy) as $statement) {
-                    Database::sql($statement);
-                }
-
-                new ReflectionProperty(Migration::class, 'initialized')->setValue(null, []);
-                Migration::setMigrationListPath($migrationRoot);
-                Migration::setMigrationName('Schema');
-                $this->assertSame(1, Migration::migrateUp($momentsIndex));
-                $this->assertEntryTableAbsent();
-                $this->assertMigrationCycle($momentsIndex, $entryIndex);
-            } finally {
-                Database::sql("DROP DATABASE `{$database}`");
-            }
-        } finally {
-            foreach ($previousMigration as $name => $value) {
-                new ReflectionProperty(Migration::class, $name)->setValue(null, $value);
-            }
-            foreach (FsPath::entries($track) as $file) {
-                FsPath::delete($track . '/' . $file);
-            }
-            FsPath::removeDirectory($track);
-            FsPath::removeDirectory($migrationRoot);
-        }
-    }
-
-    /** Copies both directions under their delivered numbers after verifying their provenance. */
-    private function copyDeliveredPair(string $repository, string $track, FrameworkMigrationCatalog $catalog, string $change): int
-    {
-        $source = $catalog->part($change, 'analytics');
-        $stem = 'framework_change_' . hash('sha256', $source->key());
-        $upFiles = glob($repository . '/demo/chat/backend/Database/Migration/Schema/*_' . $stem . '.sql');
-        $this->assertCount(1, $upFiles);
-        [$up] = $upFiles;
-        $down = substr($up, 0, -strlen('.sql')) . '_down.sql';
-        $origin = $catalog->verifyPair(FsPath::read($up), FsPath::read($down));
-        $this->assertSame([$source->toArray()], array_map(static fn (FrameworkMigrationPart $part): array => $part->toArray(), $origin->parts));
-        FsPath::copy($up, $track . '/' . basename($up));
-        FsPath::copy($down, $track . '/' . basename($down));
-
-        return (int) strstr(basename($up), '_', true);
+            $momentsIndex = $this->copyDeliveredPair($track, $catalog, self::MOMENTS_CHANGE);
+            $entryIndex = $this->copyDeliveredPair($track, $catalog, self::ENTRY_CHANGE);
+            $this->createOriginalAnalyticsTables();
+            $this->assertSame(1, Migration::migrateUp($momentsIndex));
+            $this->assertEntryTableAbsent();
+            $this->assertMigrationCycle($momentsIndex, $entryIndex);
+        });
     }
 
     /** The new change owns entry rows; undoing it preserves the pre-existing connection. */

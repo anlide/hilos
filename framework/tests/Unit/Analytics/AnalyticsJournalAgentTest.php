@@ -44,12 +44,18 @@ use PHPUnit\Framework\TestCase;
  * The journal agent of a node (HIL-1154): a batch becomes lines of a file, a read is answered with
  * a portion, a confirmation deletes the file, and a stop either closes the journal or - under a
  * freeze - throws it away. The test-only rotation (HIL-1858) brings the rotation by age to now.
+ * A start records the end of an earlier master launch only by its free marker (HIL-2742); the lock
+ * of a living master is held here by a second descriptor of this process.
  */
 final class AnalyticsJournalAgentTest extends TestCase
 {
     private const string NODE = 'node-1';
 
     private const string SENDER = 'agent:hilos_analytics_writer';
+
+    private const string RUN_KEY = '0123456789abcdef0123456789abcdef';
+
+    private const string OTHER_RUN_KEY = 'fedcba9876543210fedcba9876543210';
 
     private string $root = '';
 
@@ -575,6 +581,141 @@ final class AnalyticsJournalAgentTest extends TestCase
     }
 
     /**
+     * A restart of the agent under a living master meets the marker held, and says nothing about the launch.
+     */
+    public function testARestartUnderALivingMasterRecordsNoEndOfItsLaunch(): void
+    {
+        $marker = $this->leaveMarker(self::RUN_KEY);
+        $master = fopen($marker, 'r');
+        self::assertIsResource($master);
+        self::assertTrue(flock($master, LOCK_EX | LOCK_NB));
+
+        try {
+            $this->startedAgent()->onStop();
+            $agent = $this->startedAgent();
+
+            self::assertSame([basename($marker)], $this->files());
+            self::assertNull(Hilos::$sr?->getNextQueuedSignal());
+            self::assertSame('', $this->agentLog());
+        } finally {
+            fclose($master);
+        }
+
+        $agent->onStop();
+        $this->startedAgent();
+        self::assertSame([self::RUN_KEY], array_column($this->runEnds(), AnalyticsJournalRecord::KEY_RUN_KEY));
+    }
+
+    /** @return iterable<string, array{list<string>}> Launches whose free markers the crash left */
+    public static function crashedLaunches(): iterable
+    {
+        yield 'a torn file alone' => [[]];
+        yield 'one free marker' => [[self::RUN_KEY]];
+        yield 'markers of two launches' => [[self::RUN_KEY, self::OTHER_RUN_KEY]];
+    }
+
+    /**
+     * A crash leaves the open file torn; only the free marker of a launch proves that it ended.
+     *
+     * @param list<string> $runKeys Launches whose markers were left
+     */
+    #[DataProvider('crashedLaunches')]
+    public function testAfterACrashOnlyAFreeMarkerRecordsTheEndAndTheWriterIsToldOnce(array $runKeys): void
+    {
+        $previous = new AnalyticsJournalDirectory($this->path, self::NODE);
+        $previous->start();
+        $previous->append(['{"t":"a"}'], 1, 1);
+        $ready = $previous->rotate(1);
+        $opening = AnalyticsJournalRecord::encode(AnalyticsJournalRecord::wsConnectionOpen('accept', null, 2, self::RUN_KEY));
+        $previous->append([(string)$opening], 1, 2);
+        file_put_contents($this->path . '/' . current(preg_grep('/\.open$/', $this->files())), '{"t":"ws_conn', FILE_APPEND);
+        foreach ($runKeys as $runKey) {
+            $this->leaveMarker($runKey);
+        }
+
+        $before = (int)floor(microtime(true) * 1000);
+        $agent = $this->startedAgent();
+        $after = (int)floor(microtime(true) * 1000);
+
+        $this->assertReadyNotice();
+        self::assertSame([], preg_grep('/\.jsonl$/', $this->files(), PREG_GREP_INVERT), 'no marker and no open file is left');
+        $ends = $this->runEnds();
+        self::assertSame($runKeys, array_column($ends, AnalyticsJournalRecord::KEY_RUN_KEY));
+        foreach ($ends as $end) {
+            self::assertGreaterThanOrEqual($before, $end[AnalyticsJournalRecord::KEY_TS]);
+            self::assertLessThanOrEqual($after, $end[AnalyticsJournalRecord::KEY_TS]);
+        }
+        $summaries = array_filter(
+            $this->journalRecords(),
+            static fn(array $record): bool => ($record[AnalyticsJournalRecord::KEY_TYPE] ?? null) === AnalyticsJournalRecord::TYPE_JOURNAL_END,
+        );
+        self::assertSame(array_fill(0, 2 + count($runKeys), 1), array_column($summaries, AnalyticsJournalRecord::KEY_EVENTS));
+
+        $this->read($agent, '', 0);
+        self::assertSame($ready, $this->portion()->file, 'the queue of the earlier life is read from its beginning');
+    }
+
+    /** A marker the start could not turn into a record stays, is no loss, and is recorded by a later start. */
+    public function testAMarkerThatCouldNotBeRecordedWaitsForTheNextStart(): void
+    {
+        $previous = $this->startedAgent();
+        $this->append($previous, ['{"t":"a"}']);
+        $previous->onStop();
+        $marker = $this->leaveMarker(self::RUN_KEY);
+
+        $this->startedAgent(1)->onStop();
+        $this->assertReadyNotice();
+        self::assertFileExists($marker);
+        self::assertSame([], $this->runEnds());
+
+        // A directory under a marker's name cannot be read: said once, and the start goes on past it.
+        $unreadable = $this->path . '/ws-run-' . str_repeat('0', 32) . '.lock';
+        mkdir($unreadable);
+        $agent = $this->startedAgent();
+        $this->assertReadyNotice();
+        self::assertFileDoesNotExist($marker);
+        self::assertSame([self::RUN_KEY], array_column($this->runEnds(), AnalyticsJournalRecord::KEY_RUN_KEY));
+        self::assertDirectoryExists($unreadable);
+        self::assertSame(1, substr_count($this->agentLog(), 'cannot record the end of an earlier master launch'));
+
+        $this->append($agent, ['{"t":"b"}']);
+        $agent->onStop();
+        $types = array_column($this->journalRecords(), AnalyticsJournalRecord::KEY_TYPE);
+        self::assertContains('b', $types, 'the journal works on');
+        self::assertNotContains(AnalyticsJournalRecord::TYPE_LOSS, $types);
+    }
+
+    /** Neither a start under the freeze nor one made on the way out judges a marker; the next real start does. */
+    public function testAStartUnderTheFreezeOrOnTheWayOutLeavesTheMarkerAlone(): void
+    {
+        $marker = $this->leaveMarker(self::RUN_KEY);
+        $this->freeze(ProtectedModeRuntime::PHASE_ACTIVE);
+        $this->startedAgent();
+        self::assertSame([basename($marker)], $this->files());
+        self::assertNull(Hilos::$sr?->getNextQueuedSignal());
+        Hilos::$rt = null;
+
+        rename($this->path, $this->path . '-aside');
+        file_put_contents($this->path, 'blocks the journal directory');
+        $leaving = new AnalyticsJournalAgent();
+        $leaving->openJournal(
+            new AnalyticsJournalDirectory($this->path, self::NODE),
+            self::NODE,
+            AnalyticsSettingsCatalog::DEFAULT_JOURNAL_MAX_BYTES,
+        );
+        unlink($this->path);
+        rename($this->path . '-aside', $this->path);
+        $leaving->onStop();
+        self::assertSame([basename($marker)], $this->files());
+        self::assertNull(Hilos::$sr?->getNextQueuedSignal());
+
+        $this->startedAgent();
+        $this->assertReadyNotice();
+        self::assertFileDoesNotExist($marker);
+        self::assertSame([self::RUN_KEY], array_column($this->runEnds(), AnalyticsJournalRecord::KEY_RUN_KEY));
+    }
+
+    /**
      * @return AnalyticsJournalAgent An agent over this case's journal, started
      */
     private function startedAgent(?int $ceilingBytes = null): AnalyticsJournalAgent
@@ -718,7 +859,7 @@ final class AnalyticsJournalAgentTest extends TestCase
     }
 
     /**
-     * @return list<array<string, mixed>> Decoded records of this node's open and ready files
+     * @return list<array<string, mixed>> Decoded records of this node's open and ready files; a torn line is an empty one
      */
     private function journalRecords(): array
     {
@@ -734,6 +875,34 @@ final class AnalyticsJournalAgentTest extends TestCase
         }
 
         return $records;
+    }
+
+    /**
+     * @return list<array<string, mixed>> Records that end a master launch, in file order
+     */
+    private function runEnds(): array
+    {
+        return array_values(array_filter(
+            $this->journalRecords(),
+            static fn(array $record): bool => ($record[AnalyticsJournalRecord::KEY_TYPE] ?? null) === AnalyticsJournalRecord::TYPE_WS_RUN_END,
+        ));
+    }
+
+    /**
+     * Leaves the published marker of a master launch, its lock free.
+     *
+     * @param string $runKey Key of the launch
+     * @return string Absolute path of the marker
+     */
+    private function leaveMarker(string $runKey): string
+    {
+        if (!is_dir($this->path)) {
+            mkdir($this->path, 0700, true);
+        }
+        $marker = $this->path . '/ws-run-' . $runKey . '.lock';
+        file_put_contents($marker, '{"node":"' . self::NODE . '","runKey":"' . $runKey . '"}');
+
+        return $marker;
     }
 
     /**
