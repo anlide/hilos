@@ -4,47 +4,35 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Integration;
 
-use Hilos\Backup\Anonymization\LiveSchemaReader;
-use Hilos\Backup\Anonymization\PiiRegistry;
 use Hilos\Constants\CliCommands;
 use Hilos\Constants\SignalTypeConstants;
-use Hilos\Core\Feature\HilosFeature;
 use Hilos\Core\Router\SignalRouter;
 use Hilos\Core\Source\SourceChange;
 use Hilos\Core\Source\SourceChangeBus;
 use Hilos\Core\Source\SourceChangeProvenance;
 use Hilos\Core\Source\SourceMirrorSubscriberInterface;
 use Hilos\Core\Source\Subscriber\ViewCacheSubscriber;
-use Hilos\Core\Table\Context\TableContext;
 use Hilos\Core\Table\Mutation\TableMutationType;
 use Hilos\Database\ChangeLog\Archive\ChangeLogRetention;
 use Hilos\Database\ChangeLog\Archive\ChangeLogSettingsCatalog;
 use Hilos\Database\ChangeLog\ChangeLogDatabase;
 use Hilos\Database\ChangeLog\JournalReceiptData;
 use Hilos\Database\ChangeLog\JournalReceiptScope;
-use Hilos\Database\ChangeLog\JournalTriggerColumnTypes;
-use Hilos\Database\ChangeLog\JournalTriggerRenderer;
 use Hilos\Database\Context\HilosDbContext;
 use Hilos\Database\Database;
-use Hilos\Database\DatabaseConnectionDefaults;
 use Hilos\Database\Entity\Item\Setting;
-use Hilos\Database\Migration\FrameworkSchemaCatalog;
-use Hilos\Database\Schema\JournalColumnPolicy;
 use Hilos\Database\Settings\Exception\SettingValueRefusedException;
 use Hilos\Database\Settings\Library\SettingsLibraryAgent;
 use Hilos\Database\Settings\SettingsAccessor;
 use Hilos\Database\Settings\SettingsCatalogConstants;
-use Hilos\Database\Settings\SettingsCatalogStub;
 use Hilos\Database\Settings\SettingsCommandConstants;
 use Hilos\Hilos;
 use Hilos\Socket\Command\DTO\CommandReplyDTO;
 use Hilos\Socket\Command\DTO\CommandRequestDTO;
 use Hilos\Socket\WebSocket\Delivery\DeliverySettingsCatalog;
-use Hilos\Tables\Settings\HilosSettingsTable;
 use Hilos\Testing\IntegrationTest;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\TestWith;
-use ReflectionProperty;
 
 /**
  * The test-only settings batch against the real settings table (HIL-1856).
@@ -262,49 +250,17 @@ final class SettingsTestWriteIntegrationTest extends SettingsTestWriteEnvironmen
 /** Owns the facade bindings and the change recorder outside the managed rollback case's lifecycle. */
 abstract class SettingsTestWriteEnvironment extends FrameworkRollbackIntegrationTestCase
 {
-    private ?SettingsAccessor $previousSetting = null;
-
-    private ?TableContext $previousTable = null;
+    private ?SettingsWriteFixture $settingsWrites = null;
 
     private ?SignalRouter $previousRouter = null;
 
-    private ?string $previousApp = null;
-
-    private ?string $journal = null;
-
     protected function prepareIntegrationEnvironment(): void
     {
-        $this->previousSetting = Hilos::$setting;
-        $this->previousTable = Hilos::$table;
+        $this->settingsWrites = new SettingsWriteFixture();
         $this->previousRouter = Hilos::$sr;
         parent::prepareIntegrationEnvironment();
-        $journalName = ChangeLogDatabase::configuredName();
-        $this->journal = ChangeLogDatabase::identifier($journalName);
-        Database::sqlRun(str_replace(
-            JournalTriggerRenderer::DATABASE_TOKEN,
-            $this->journal,
-            (string)file_get_contents(dirname(__DIR__, 2) . '/backend/Database/Migration/Stub/create_hilos_change_log.sql'),
-        ));
-        $primaryIndex = DatabaseConnectionDefaults::PRIMARY_INDEX;
-        $schema = LiveSchemaReader::read($primaryIndex)[Setting::_table];
-        foreach (JournalTriggerRenderer::render(
-            $schema,
-            JournalColumnPolicy::forTable(Setting::class, $schema, PiiRegistry::collect()),
-            JournalTriggerColumnTypes::read($primaryIndex),
-            1,
-        ) as $trigger) {
-            Database::sqlRun($trigger->sql($journalName));
-        }
-
-        Hilos::$setting = new SettingsAccessor(SettingsCatalogStub::class);
+        $this->settingsWrites->mount();
         Hilos::$sr = new SignalRouter();
-        Hilos::$table = new class extends TableContext {
-            public function configure(): void
-            {
-                $this->register(HilosSettingsTable::TABLE, new HilosSettingsTable());
-            }
-        };
-        Hilos::$table->configure();
         SettingsChangeRecorder::$changes = [];
         SourceChangeBus::reset();
         SourceChangeBus::subscribe(new ViewCacheSubscriber());
@@ -314,22 +270,14 @@ abstract class SettingsTestWriteEnvironment extends FrameworkRollbackIntegration
     protected function releaseIntegrationEnvironment(): void
     {
         try {
-            if ($this->journal !== null) {
-                foreach (array_reverse(FrameworkSchemaCatalog::CHANGE_LOG_TABLES) as $table) {
-                    Database::sqlRun("DROP TABLE IF EXISTS {$this->journal}.`{$table}`");
-                }
-            }
+            $this->settingsWrites?->dropJournal();
         } finally {
             try {
                 parent::releaseIntegrationEnvironment();
             } finally {
-                if ($this->previousApp !== null) {
-                    new ReflectionProperty(Hilos::class, 'appClass')->setValue(null, $this->previousApp);
-                }
+                $this->settingsWrites?->restoreFacades();
                 SourceChangeBus::reset();
                 SettingsChangeRecorder::$changes = [];
-                Hilos::$setting = $this->previousSetting;
-                Hilos::$table = $this->previousTable;
                 Hilos::$sr = $this->previousRouter;
             }
         }
@@ -338,27 +286,8 @@ abstract class SettingsTestWriteEnvironment extends FrameworkRollbackIntegration
     /** Mounts the real journal receipt collection for cases with the journal connection enabled. */
     protected function enableJournalReceipts(): void
     {
-        $primary = Database::getConnectionConfig(DatabaseConnectionDefaults::PRIMARY_INDEX);
-        Database::configure(
-            ChangeLogDatabase::CONNECTION_INDEX,
-            $primary->host,
-            $primary->user,
-            $primary->password,
-            ChangeLogDatabase::configuredName(),
-            $primary->port,
-            $primary->charset,
-        );
-        $this->previousApp = Hilos::appClass();
-        new ReflectionProperty(Hilos::class, 'appClass')->setValue(null, SettingsTestWriteJournalHilos::class);
-        Hilos::$db = new FrameworkRollbackDbContext();
-        Hilos::$db->configure();
+        $this->settingsWrites->enableJournalReceipts();
     }
-}
-
-/** Declares the journal feature so the framework mounts its production collections. */
-abstract class SettingsTestWriteJournalHilos extends Hilos
-{
-    protected const array FEATURES = [HilosFeature::CHANGE_LOG];
 }
 
 /**

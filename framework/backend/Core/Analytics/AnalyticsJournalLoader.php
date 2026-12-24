@@ -49,6 +49,7 @@ final class AnalyticsJournalLoader
     private const string KIND_BIG_ID = 'big_id';
     private const string KIND_NULLABLE_BIG_ID = 'nullable_big_id';
     private const string KIND_EVENT_KIND = 'event_kind';
+    private const string KIND_SETTING_OPERATION = 'setting_operation';
 
     /** @var int Widest value of a `VARCHAR(100)` column the records feed: names, tokens, accept keys */
     private const int NAME_MAX_CHARS = 100;
@@ -220,6 +221,12 @@ final class AnalyticsJournalLoader
             AnalyticsJournalRecord::KEY_IP => self::KIND_NULLABLE_TEXT,
             AnalyticsJournalRecord::KEY_TS => self::KIND_MOMENT,
         ],
+        AnalyticsJournalRecord::TYPE_SETTING_CHANGE => [
+            AnalyticsJournalRecord::KEY_KEY => self::KIND_SESSION_KEY,
+            AnalyticsJournalRecord::KEY_SETTING => self::KIND_NAME,
+            AnalyticsJournalRecord::KEY_OPERATION => self::KIND_SETTING_OPERATION,
+            AnalyticsJournalRecord::KEY_TS => self::KIND_MOMENT,
+        ],
         AnalyticsJournalRecord::TYPE_LOSS => [
             AnalyticsJournalRecord::KEY_REASON => self::KIND_LOSS_REASON,
             AnalyticsJournalRecord::KEY_EVENTS => self::KIND_POSITIVE_INT,
@@ -382,6 +389,7 @@ final class AnalyticsJournalLoader
             AnalyticsJournalRecord::TYPE_USER_ACTION => $this->applyUserAction($record),
             AnalyticsJournalRecord::TYPE_API_REQUEST => $this->applyApiRequest($record),
             AnalyticsJournalRecord::TYPE_PERSON_EVENT => $this->applyPersonEvent($record),
+            AnalyticsJournalRecord::TYPE_SETTING_CHANGE => $this->applySettingChange($record),
             AnalyticsJournalRecord::TYPE_LOSS => $this->applyLoss($record, $nodeId),
         };
     }
@@ -752,6 +760,19 @@ final class AnalyticsJournalLoader
     }
 
     /**
+     * @param array<mixed> $record Well-formed change of a stored setting
+     * @return ?AnalyticsJournalSkip Always null after insertion
+     * @throws DatabaseException When the insert fails
+     */
+    private function applySettingChange(array $record): ?AnalyticsJournalSkip
+    {
+        $this->store->insertSettingChange($record[AnalyticsJournalRecord::KEY_KEY],
+            $record[AnalyticsJournalRecord::KEY_SETTING], $record[AnalyticsJournalRecord::KEY_OPERATION],
+            $record[AnalyticsJournalRecord::KEY_TS]);
+        return null;
+    }
+
+    /**
      * @param array<mixed> $record Validated person event fields
      * @return bool Whether names and route params match their event kind
      */
@@ -824,6 +845,7 @@ final class AnalyticsJournalLoader
             self::KIND_BIG_ID => is_int($value) && $value > 0,
             self::KIND_NULLABLE_BIG_ID => $value === null || (is_int($value) && $value > 0),
             self::KIND_EVENT_KIND => is_string($value) && in_array($value, AnalyticsPersonEvent::KINDS, true),
+            self::KIND_SETTING_OPERATION => is_string($value) && AnalyticsSettingOperation::tryFrom($value) !== null,
         };
     }
 

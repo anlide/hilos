@@ -202,6 +202,22 @@ final class AnalyticsCollector
     }
 
     /**
+     * Records a committed change of a stored setting: its key and the operation, without a value or an author.
+     *
+     * @param string $settingKey Key of the setting
+     * @param AnalyticsSettingOperation $operation What happened to the setting row
+     */
+    public function logSettingChange(string $settingKey, AnalyticsSettingOperation $operation): void
+    {
+        $this->record(AnalyticsJournalRecord::settingChange(
+            RandomHelper::hex(self::SESSION_KEY_BYTES),
+            $settingKey,
+            $operation,
+            $this->nowTs(),
+        ), null);
+    }
+
+    /**
      * Remembers a WebSocket connection and records its opening.
      *
      * Records the opening client IP and nothing about the visitor: the record is built on

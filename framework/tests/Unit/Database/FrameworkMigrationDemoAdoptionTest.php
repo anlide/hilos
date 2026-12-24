@@ -41,6 +41,8 @@ final class FrameworkMigrationDemoAdoptionTest extends TestCase
 
     private const string API_REQUEST_CLIENT_CHANGE = '20261223145724237893_HIL-2663_api_request_client_details';
 
+    private const string SETTING_CHANGE_TABLE_CHANGE = '20261223234011116494_HIL-2664_setting_change';
+
     private const string JOURNAL_MOMENTS_CHANGE = '20261110164648748072_HIL-1929_journal_moments';
 
     private const string JOURNAL_BATCHES_CHANGE = '20261129233819038309_HIL-2390_change_log_batches';
@@ -389,6 +391,9 @@ final class FrameworkMigrationDemoAdoptionTest extends TestCase
                 $requestClient = $this->analyticsChangeOrigin($project->root, 35, self::API_REQUEST_CLIENT_CHANGE, $catalog);
                 $origins[] = $requestClient;
                 $coveredParts[] = $requestClient->parts[0];
+                $settingChange = $this->analyticsChangeOrigin($project->root, 36, self::SETTING_CHANGE_TABLE_CHANGE, $catalog);
+                $origins[] = $settingChange;
+                $coveredParts[] = $settingChange->parts[0];
                 $selectedUnits = array_column($schema->selectedUnits($project->facade), 'key');
                 self::assertSame(
                     $this->partRecords($catalog->partsForUnits($selectedUnits)),
@@ -1087,6 +1092,8 @@ final class FrameworkMigrationDemoAdoptionTest extends TestCase
             $origins[] = $this->analyticsChangeOrigin($project->root, $browserEntryIndices[$index], self::BROWSER_ENTRY_CHANGE, $catalog);
             $requestClientIndices = [188, 144, 144, 125, 143, 127];
             $origins[] = $this->analyticsChangeOrigin($project->root, $requestClientIndices[$index], self::API_REQUEST_CLIENT_CHANGE, $catalog);
+            $settingChangeIndices = [189, 145, 145, 126, 144, 128];
+            $origins[] = $this->analyticsChangeOrigin($project->root, $settingChangeIndices[$index], self::SETTING_CHANGE_TABLE_CHANGE, $catalog);
             self::assertSame([], $catalog->missingParts(array_column($schema->selectedUnits($project->facade), 'key'), $origins));
         }
         $this->assertLaterSecondFactorMomentTracks($projects, $catalog, $schema);
@@ -1573,6 +1580,7 @@ final class FrameworkMigrationDemoAdoptionTest extends TestCase
         self::assertContains('change_log', $selectedUnits);
         $momentChanges[] = $this->analyticsChangeOrigin($root, 28, self::BROWSER_ENTRY_CHANGE, $catalog);
         $momentChanges[] = $this->analyticsChangeOrigin($root, 29, self::API_REQUEST_CLIENT_CHANGE, $catalog);
+        $momentChanges[] = $this->analyticsChangeOrigin($root, 30, self::SETTING_CHANGE_TABLE_CHANGE, $catalog);
         $momentPartsOnDisk = array_merge(...array_map(
             static fn (FrameworkMigrationOrigin $moment): array => $moment->parts,
             $momentChanges,
@@ -1849,6 +1857,7 @@ final class FrameworkMigrationDemoAdoptionTest extends TestCase
         self::assertContains('language', $selectedUnits);
         $momentChanges[] = $this->analyticsChangeOrigin($root, 26, self::BROWSER_ENTRY_CHANGE, $catalog);
         $momentChanges[] = $this->analyticsChangeOrigin($root, 27, self::API_REQUEST_CLIENT_CHANGE, $catalog);
+        $momentChanges[] = $this->analyticsChangeOrigin($root, 28, self::SETTING_CHANGE_TABLE_CHANGE, $catalog);
         $momentPartsOnDisk = array_merge(...array_map(
             static fn (FrameworkMigrationOrigin $moment): array => $moment->parts,
             $momentChanges,

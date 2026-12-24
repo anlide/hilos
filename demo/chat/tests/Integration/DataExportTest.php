@@ -35,7 +35,7 @@ final class DataExportTest extends IntegrationTestCase
 {
     /** Analytics tables written by the fixture, children before their parents. */
     private const array ANALYTICS_CLEANUP_ORDER = [
-        'hilos_analytics_browser_entry', 'hilos_analytics_ws_connection',
+        'hilos_analytics_setting_change', 'hilos_analytics_browser_entry', 'hilos_analytics_ws_connection',
         'hilos_analytics_person_event', 'hilos_analytics_api_request', 'hilos_analytics_browser_session',
         'hilos_analytics_page', 'hilos_analytics_page_params', 'hilos_analytics_action_name',
         'hilos_analytics_user_agent', 'hilos_analytics_accept_language',
@@ -332,6 +332,41 @@ final class DataExportTest extends IntegrationTestCase
     }
 
     /**
+     * A setting change is recorded without an author: the copy of the person who made it holds their own events
+     * and nothing of the change.
+     *
+     * @throws HilosException When event storage or archive creation fails
+     * @throws JsonException When an archive part cannot be decoded
+     */
+    public function testArchiveOmitsTheSettingChangeMadeBesideThePersonsEvent(): void
+    {
+        $personId = $this->createUser('Administrator');
+        new AnalyticsStore()->insertPersonEvent(new AnalyticsPersonEvent(
+            'admin-browser-' . bin2hex(random_bytes(8)), $personId, null, 11, AnalyticsPersonEvent::ACTION, 'admin_action',
+            null, null, '203.0.113.7', self::EVENT_MOMENT_MS,
+        ));
+        $markers = $this->storeSettingChange(self::EVENT_MOMENT_MS + 1);
+
+        $agent = $this->agent = new DataExportAgent();
+        $this->startAgent($agent);
+        ExecutionContext::run(new ExecutionFrame(agentId: $agent->getId()), static function () use ($agent, $personId): void {
+            Hilos::$db->dataExports->actions->order($personId, self::ORDERED_AT);
+            $agent->onTick();
+        });
+
+        $export = Hilos::$db->dataExports->ofUser($personId);
+        self::assertSame(DataExportState::READY, $export?->state);
+        $archive = new PharData($this->directory . '/exports/' . $export->storedName);
+        $events = json_decode($archive['analytics_person_000001.json']->getContent(), true, flags: JSON_THROW_ON_ERROR);
+        self::assertSame(['admin_action'], array_column($events, 'name'));
+        foreach (new RecursiveIteratorIterator($archive) as $file) {
+            foreach ($markers as $marker) {
+                self::assertStringNotContainsStringIgnoringCase($marker, $file->getContent(), $file->getFilename());
+            }
+        }
+    }
+
+    /**
      * Written with raw SQL: the export must ignore the row whatever part of the analytics writes it.
      *
      * @param string $ipv4 Address the request came from
@@ -362,6 +397,34 @@ final class DataExportTest extends IntegrationTestCase
         );
 
         return [$key, $path, $userAgent, $acceptLanguage];
+    }
+
+    /**
+     * Written with raw SQL: the export must ignore the row whatever part of the analytics writes it.
+     *
+     * @param int $ts Moment of the change in Unix milliseconds
+     * @return list<string> Change key and setting key to look for in the archive
+     * @throws HilosException When the change cannot be stored or read back
+     */
+    private function storeSettingChange(int $ts): array
+    {
+        $key = bin2hex(random_bytes(16));
+        $settingKey = 'export-setting-' . $key;
+        Database::sql(
+            'INSERT INTO `hilos_analytics_setting_change` (`change_key`, `setting_key`, `operation`, `changed_ts`)
+             VALUES (UNHEX(?), ?, ?, ?)',
+            [$key, $settingKey, 'update', $ts],
+        );
+        $stored = Database::sql(
+            'SELECT LOWER(HEX(`change_key`)) AS `change_key`, `setting_key`
+             FROM `hilos_analytics_setting_change` WHERE `change_key` = UNHEX(?)',
+            [$key],
+        )->row();
+        $expected = [$key, $settingKey];
+        self::assertNotNull($stored);
+        self::assertSame($expected, array_values($stored));
+
+        return $expected;
     }
 
     /**

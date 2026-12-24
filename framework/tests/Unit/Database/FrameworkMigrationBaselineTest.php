@@ -218,7 +218,7 @@ final class FrameworkMigrationBaselineTest extends TestCase
             $this->body($pair->downSql),
         );
         $this->assertSame(1, $this->schema->unit('change_log')->connection);
-        $this->assertSame(29, substr_count($this->stub('analytics'), 'CREATE TABLE'));
+        $this->assertSame(30, substr_count($this->stub('analytics'), 'CREATE TABLE'));
         $this->assertSame(8, substr_count($this->stub('change_log'), 'CREATE TABLE'));
         $this->assertStringContainsString('{{change_log_database}}', $pair->upSql);
         $this->assertStringContainsString('DELIMITER $$', $pair->downSql);

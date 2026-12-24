@@ -716,6 +716,25 @@ final class AnalyticsStore
     }
 
     /**
+     * Writes one change of a stored setting; a change already written under its key stays as it is.
+     *
+     * @param string $key Key the source process drew for the change
+     * @param string $settingKey Key of the setting
+     * @param string $operation Value of {@see AnalyticsSettingOperation}
+     * @param int $ts Moment of the change in milliseconds
+     * @throws DatabaseException When the insert fails
+     */
+    public function insertSettingChange(string $key, string $settingKey, string $operation, int $ts): void
+    {
+        Database::sql(
+            'INSERT INTO `hilos_analytics_setting_change` (`change_key`, `setting_key`, `operation`, `changed_ts`)
+             VALUES (UNHEX(?), ?, ?, ?)
+             ON DUPLICATE KEY UPDATE `id` = `id`',
+            [$key, $settingKey, $operation, $ts],
+        );
+    }
+
+    /**
      * Writes one completed HTTP request and connects agent facts that reached the writer first.
      *
      * A request without a session token keeps its address, browser and languages on its own row.

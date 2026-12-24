@@ -7,10 +7,14 @@ namespace Hilos\Core\Source;
 use Throwable;
 
 /**
- * Receiver of one collection mutation, called synchronously at the point of mutation.
+ * Receiver of one collection mutation, called synchronously when the mutation is released to it.
  *
- * Implementations run inside the write that produced the fact, so they are for reactions that
- * must already have happened when the write returns - fixing a view the mutation invalidated,
+ * Under an open transaction only a mirror ({@see SourceMirrorSubscriberInterface}) is called at the
+ * write; any other implementation is called when the transaction commits, and never for a change
+ * that was rolled back. Outside a transaction both are called at the write ({@see SourceChangeBus}).
+ *
+ * Implementations run inside the write or the commit that released the fact, so they are for work
+ * that must already have happened when it returns - fixing a view the mutation invalidated,
  * queueing the outgoing sync. Anything a later moment can serve stays where it is: browser
  * tables and project agents are notified at the end of the tick, and moving them here would
  * let a subscriber mutate a collection from inside its own announcement.

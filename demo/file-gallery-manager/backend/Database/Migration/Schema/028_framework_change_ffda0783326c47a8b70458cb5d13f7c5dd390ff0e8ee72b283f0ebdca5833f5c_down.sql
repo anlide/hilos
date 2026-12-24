@@ -1,0 +1,2 @@
+-- hilos-framework: {"format":1,"kind":"change","units":["analytics"],"parts":[{"changeId":"20261223234011116494_HIL-2664_setting_change","unit":"analytics","upSha256":"cbabd640ea81b465a9bf7164392102d16eabe701fc57ae542a0da1ddc0d549e4","downSha256":"9b9ae052057e27d7e0a6b8a571792463ba886b95f61d747eb080a30e1d9d14d5"}],"upSha256":"cbabd640ea81b465a9bf7164392102d16eabe701fc57ae542a0da1ddc0d549e4","downSha256":"9b9ae052057e27d7e0a6b8a571792463ba886b95f61d747eb080a30e1d9d14d5"}
+DROP TABLE IF EXISTS `hilos_analytics_setting_change`;

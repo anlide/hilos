@@ -14,6 +14,7 @@ use Hilos\Core\Analytics\AnalyticsJournalRecord;
 use Hilos\Core\Analytics\AnalyticsJournalSkip;
 use Hilos\Core\Analytics\AnalyticsLossReason;
 use Hilos\Core\Analytics\AnalyticsPersonEvent;
+use Hilos\Core\Analytics\AnalyticsSettingOperation;
 use Hilos\Core\Analytics\AnalyticsStore;
 use Hilos\Database\Database;
 use Hilos\Database\DatabaseException;
@@ -51,6 +52,8 @@ final class AnalyticsJournalLoaderIntegrationTest extends AnalyticsSchemaIntegra
 
     private const string UNKNOWN_SOURCE_ENTRY_KEY = 'dddddddddddddddddddddddddddddddd';
 
+    private const string CHANGE_KEY = 'eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee';
+
     private const string ACCEPT_KEY = 'hil-1154-accept-key';
 
     private const string TOKEN = 'hil-1154-token';
@@ -82,10 +85,11 @@ final class AnalyticsJournalLoaderIntegrationTest extends AnalyticsSchemaIntegra
             AnalyticsJournalRecord::agentSessionStop(self::AGENT_KEY, self::STARTED_TS + 8),
             AnalyticsJournalRecord::workerSessionStop(self::WORKER_KEY, self::STARTED_TS + 9),
             $this->browserEntry(self::ENTRY_KEY, self::ACCEPT_KEY, self::STARTED_TS + 10),
+            $this->settingChange(self::STARTED_TS + 11),
         ]);
 
         $this->assertFalse($outcome->alreadyLoaded);
-        $this->assertSame(12, $outcome->recordCount);
+        $this->assertSame(13, $outcome->recordCount);
         $this->assertSame([], $outcome->skipped);
 
         $this->assertSame(
@@ -136,7 +140,11 @@ final class AnalyticsJournalLoaderIntegrationTest extends AnalyticsSchemaIntegra
             [[self::ENTRY_KEY, self::ACCEPT_KEY, (string)(self::STARTED_TS + 10), 'news.example', 'Newsletter', null, 'Spring', null, 'Feature']],
             $this->browserEntries(),
         );
-        $this->assertSame([[self::NODE, $this->lastFileName(), '12']], $this->rows(
+        $this->assertSame(
+            [[self::CHANGE_KEY, 'site.title', 'update', (string)(self::STARTED_TS + 11)]],
+            $this->settingChanges(),
+        );
+        $this->assertSame([[self::NODE, $this->lastFileName(), '13']], $this->rows(
             'SELECT `node_id`, `file_name`, `record_count` FROM `hilos_analytics_journal_file`',
         ));
     }
@@ -453,6 +461,7 @@ final class AnalyticsJournalLoaderIntegrationTest extends AnalyticsSchemaIntegra
             ...$this->sessions(),
             AnalyticsJournalRecord::wsConnectionOpen(self::ACCEPT_KEY, null, self::STARTED_TS),
             $this->browserEntry(self::ENTRY_KEY, self::ACCEPT_KEY, self::STARTED_TS),
+            $this->settingChange(self::STARTED_TS),
             AnalyticsJournalRecord::loss(AnalyticsLossReason::RESTORE, 2, self::STARTED_TS, self::STARTED_TS),
             AnalyticsJournalRecord::agentSystemSignal(self::AGENT_KEY, 'hil_1154_system', null, self::STARTED_TS),
             AnalyticsJournalRecord::agentCronSignal(self::AGENT_KEY, 'hil_1154_cron', null, self::STARTED_TS),
@@ -469,7 +478,8 @@ final class AnalyticsJournalLoaderIntegrationTest extends AnalyticsSchemaIntegra
         }
 
         foreach ([
-            'worker_session', 'agent_session', 'signal_name', 'agent_system_signal', 'ws_connection', 'browser_entry', 'journal_file',
+            'worker_session', 'agent_session', 'signal_name', 'agent_system_signal', 'ws_connection', 'browser_entry', 'setting_change',
+            'journal_file',
         ] as $table) {
             $this->assertSame([['0']], $this->rows("SELECT COUNT(*) FROM `hilos_analytics_{$table}`"), $table);
         }
@@ -491,6 +501,7 @@ final class AnalyticsJournalLoaderIntegrationTest extends AnalyticsSchemaIntegra
             [[self::ENTRY_KEY, self::ACCEPT_KEY, (string)self::STARTED_TS, 'news.example', 'Newsletter', null, 'Spring', null, 'Feature']],
             $this->browserEntries(),
         );
+        $this->assertSame([[self::CHANGE_KEY, 'site.title', 'update', (string)self::STARTED_TS]], $this->settingChanges());
         $this->assertSame([['1']], $this->rows('SELECT COUNT(*) FROM `hilos_analytics_journal_file`'));
         $this->assertTrue($loader->load(self::NODE, 'hil-1154.jsonl', $lines)->alreadyLoaded);
     }
@@ -876,6 +887,67 @@ final class AnalyticsJournalLoaderIntegrationTest extends AnalyticsSchemaIntegra
         );
         $this->assertSame([['0']], $this->rows('SELECT COUNT(*) FROM `hilos_analytics_person_event`'));
         $this->assertSame([['0']], $this->rows('SELECT COUNT(*) FROM `hilos_analytics_page_session`'));
+    }
+
+    /**
+     * @throws HilosException When a load fails
+     */
+    public function testASettingChangeRepeatedInAnotherFileLeavesItsRowAsItWas(): void
+    {
+        $this->load([$this->settingChange(self::STARTED_TS)]);
+        $id = $this->rows('SELECT `id` FROM `hilos_analytics_setting_change`');
+        $outcome = $this->load([
+            AnalyticsJournalRecord::settingChange(self::CHANGE_KEY, 'mail.from', AnalyticsSettingOperation::Delete, self::STARTED_TS + 5),
+        ]);
+
+        $this->assertFalse($outcome->alreadyLoaded);
+        $this->assertSame([], $outcome->skipped);
+        $this->assertSame($id, $this->rows('SELECT `id` FROM `hilos_analytics_setting_change`'));
+        $this->assertSame([[self::CHANGE_KEY, 'site.title', 'update', (string)self::STARTED_TS]], $this->settingChanges());
+    }
+
+    /**
+     * A key of a hundred characters fits its column and loads; one longer would have the database refuse the whole file.
+     *
+     * @throws HilosException When a load fails
+     */
+    public function testMalformedSettingChangesAreCountedAsLostAndTheirNeighborsLoad(): void
+    {
+        $change = $this->settingChange(self::STARTED_TS);
+        $withoutOperation = $change;
+        unset($withoutOperation[AnalyticsJournalRecord::KEY_OPERATION]);
+        $longest = str_repeat('s', 100);
+        $outcome = $this->load([
+            [...$change, AnalyticsJournalRecord::KEY_OPERATION => 'clear'],
+            [...$change, AnalyticsJournalRecord::KEY_SETTING => ''],
+            [...$change, AnalyticsJournalRecord::KEY_SETTING => $longest . 's'],
+            $withoutOperation,
+            [...$change, AnalyticsJournalRecord::KEY_SETTING => $longest],
+        ]);
+
+        $this->assertSame(5, $outcome->recordCount);
+        $this->assertSame([AnalyticsJournalSkip::MALFORMED->value => 4], $outcome->skipped);
+        $this->assertSame([[self::CHANGE_KEY, $longest, 'update', (string)self::STARTED_TS]], $this->settingChanges());
+        $this->assertSame([['malformed', '4']], $this->rows('SELECT `reason`, `event_count` FROM `hilos_analytics_loss`'));
+    }
+
+    /**
+     * @param int $ts Moment of the change
+     * @return array<string, int|string> An edit of one setting
+     */
+    private function settingChange(int $ts): array
+    {
+        return AnalyticsJournalRecord::settingChange(self::CHANGE_KEY, 'site.title', AnalyticsSettingOperation::Update, $ts);
+    }
+
+    /**
+     * @return list<list<?string>> Stored keys, settings, operations and moments
+     * @throws DatabaseException When the query fails
+     */
+    private function settingChanges(): array
+    {
+        return $this->rows('SELECT LOWER(HEX(`change_key`)), `setting_key`, `operation`, `changed_ts`
+            FROM `hilos_analytics_setting_change` ORDER BY `id`');
     }
 
     /**

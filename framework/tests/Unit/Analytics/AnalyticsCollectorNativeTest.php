@@ -10,6 +10,7 @@ use Hilos\Core\Analytics\AnalyticsCollector;
 use Hilos\Core\Analytics\AnalyticsJournalOutbox;
 use Hilos\Core\Analytics\AnalyticsJournalRecord;
 use Hilos\Core\Analytics\AnalyticsLossReason;
+use Hilos\Core\Analytics\AnalyticsSettingOperation;
 use Hilos\Core\Analytics\DTO\AnalyticsJournalAppendSignalData;
 use Hilos\Core\Daemon\DaemonManager;
 use Hilos\Core\EventLoop\EventLoop;
@@ -341,6 +342,56 @@ final class AnalyticsCollectorNativeTest extends TestCase
         $collector->openWsConnection('after-detach', null);
         $this->loop->tick();
         $this->assertFalse($this->loop->hasReadyWork());
+    }
+
+    /** Two saves of one setting are two facts: each has a key of its own and the moment it happened at. */
+    public function testEverySettingChangeHasItsOwnKeyAndTheMomentOfTheSource(): void
+    {
+        $collector = new AnalyticsCollector();
+        $before = (int)floor(microtime(true) * TimeConstants::MS_PER_SECOND);
+        $collector->logSettingChange('site.title', AnalyticsSettingOperation::Create);
+        $collector->logSettingChange('site.title', AnalyticsSettingOperation::Update);
+        $after = (int)floor(microtime(true) * TimeConstants::MS_PER_SECOND);
+        $collector->flush();
+
+        $frames = $this->frames();
+        $this->assertCount(1, $frames);
+        $this->assertSame(2, $frames[0]->events);
+        $records = array_map(static fn(string $line): array => json_decode($line, true, flags: JSON_THROW_ON_ERROR), $frames[0]->lines);
+        $this->assertSame(['create', 'update'], array_column($records, 'operation'));
+        foreach ($records as $record) {
+            $this->assertMatchesRegularExpression(AnalyticsJournalRecord::SESSION_KEY_PATTERN, $record['key']);
+            $this->assertGreaterThanOrEqual($before, $record['ts']);
+            $this->assertLessThanOrEqual($after, $record['ts']);
+        }
+        $this->assertNotSame($records[0]['key'], $records[1]['key']);
+    }
+
+    /** A setting saved under the freeze belongs to the database being replaced: it is counted as lost, not recorded. */
+    public function testASettingChangeUnderTheFreezeIsCountedAsLost(): void
+    {
+        $this->mount(ProtectedModeRuntime::PHASE_ACTIVE);
+        $collector = new AnalyticsCollector();
+        $collector->logSettingChange('site.title', AnalyticsSettingOperation::Update);
+
+        $this->mount(ProtectedModeRuntime::PHASE_INACTIVE);
+        $collector->logSettingChange('mail.from', AnalyticsSettingOperation::Delete);
+        $collector->flush();
+
+        $frames = $this->frames();
+        $this->assertCount(1, $frames);
+        $this->assertSame(1, $frames[0]->events);
+        $this->assertSame(
+            [['mail.from', 'delete']],
+            array_map(static function (string $line): array {
+                $record = json_decode($line, true, flags: JSON_THROW_ON_ERROR);
+
+                return [$record['setting'], $record['operation']];
+            }, $frames[0]->lines),
+        );
+        $this->assertCount(1, $frames[0]->losses);
+        $this->assertSame(AnalyticsLossReason::RESTORE, $frames[0]->losses[0]->reason);
+        $this->assertSame(1, $frames[0]->losses[0]->events);
     }
 
     /** Real framework mounts supply the singleton; no shared source slot is replaced. */

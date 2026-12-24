@@ -16,6 +16,7 @@ use Hilos\Auth\StepUp\StepUpOperationDirectory;
 use Hilos\Cluster\ClusterContext;
 use Hilos\Constants\HilosAgentType;
 use Hilos\Core\Analytics\AnalyticsCollector;
+use Hilos\Core\Analytics\AnalyticsSettingChangeSubscriber;
 use Hilos\Core\Browser\Context\BrowserContext;
 use Hilos\Core\Catalog\CatalogProviderInterface;
 use Hilos\Core\CLI\CliApplication;
@@ -1403,6 +1404,7 @@ abstract class Hilos implements TruthSourceOwner
         SourceChangeBus::subscribe(new OutboundRtSyncSubscriber());
         SourceChangeBus::subscribe(new LogWriteLevelSubscriber());
         SourceChangeBus::subscribe(new SettingPresetChangeSubscriber());
+        SourceChangeBus::subscribe(new AnalyticsSettingChangeSubscriber());
         SourceChangeBus::subscribe(new LegalAcceptanceChangeSubscriber());
         SourceChangeBus::subscribe(new AccountStandingChangeSubscriber());
         SourceChangeBus::subscribe(new UserProfileMemoryChangeSubscriber());

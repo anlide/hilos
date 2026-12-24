@@ -76,6 +76,8 @@ final class AnalyticsJournalRecord
     public const string KEY_SUBJECT_USER_ID = 'subjectUserId';
     public const string KEY_SESSION_ID = 'sessionId';
     public const string KEY_EVENT_KIND = 'eventKind';
+    public const string KEY_SETTING = 'setting';
+    public const string KEY_OPERATION = 'operation';
 
     public const string TYPE_JOURNAL = 'journal';
     public const string TYPE_JOURNAL_END = 'journal_end';
@@ -102,6 +104,7 @@ final class AnalyticsJournalRecord
     public const string TYPE_API_REQUEST = 'api_request';
     public const string TYPE_BROWSER_ENTRY = 'browser_entry';
     public const string TYPE_PERSON_EVENT = 'person_event';
+    public const string TYPE_SETTING_CHANGE = 'setting_change';
 
     /** @var string A session key as it travels: 16 random bytes in lowercase hex */
     public const string SESSION_KEY_PATTERN = '/^[0-9a-f]{32}$/';
@@ -523,6 +526,26 @@ final class AnalyticsJournalRecord
             self::KEY_UTM_CAMPAIGN => $entry->utmCampaign,
             self::KEY_UTM_TERM => $entry->utmTerm,
             self::KEY_UTM_CONTENT => $entry->utmContent,
+        ];
+    }
+
+    /**
+     * A committed change of a stored setting: which one and what happened to its row, never a value.
+     *
+     * @param string $key Key of this change, drawn by the process that wrote the setting
+     * @param string $settingKey Key of the setting
+     * @param AnalyticsSettingOperation $operation What happened to the setting row
+     * @param int $ts Moment of the change, in milliseconds
+     * @return array<string, int|string> Record
+     */
+    public static function settingChange(string $key, string $settingKey, AnalyticsSettingOperation $operation, int $ts): array
+    {
+        return [
+            self::KEY_TYPE => self::TYPE_SETTING_CHANGE,
+            self::KEY_KEY => $key,
+            self::KEY_SETTING => $settingKey,
+            self::KEY_OPERATION => $operation->value,
+            self::KEY_TS => $ts,
         ];
     }
 

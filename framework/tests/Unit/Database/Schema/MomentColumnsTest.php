@@ -473,6 +473,7 @@ final class MomentColumnsTest extends TestCase
             'hilos_analytics_page_params' => 'created_ts',
             'hilos_analytics_person_event' => 'created_ts',
             'hilos_analytics_browser_entry' => 'created_ts',
+            'hilos_analytics_setting_change' => 'changed_ts',
             MigrationClaim::TABLE => 'claimed_at',
             AdminViewModeLatchTable::TABLE => 'closed_at',
             DatabaseMarker::TABLE => 'written_at',

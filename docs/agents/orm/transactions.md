@@ -93,8 +93,8 @@ Two announcements wait, for a row and for a runtime state alike:
   `rt_sync_created`, `rt_sync_updated`, `rt_sync_deleted`); a dropped frame
   leaves nothing awaited: a receiver tells its own echo by the `emitter` stamp;
 - the fact on the source bus for every subscriber that is a *reaction* — the
-  log level, the setting presets, the legal acceptance projection, the outgoing
-  RT sync, a project's own subscriber.
+  log level, the setting presets, the analytics of setting changes, the legal
+  acceptance projection, the outgoing RT sync, a project's own subscriber.
 
 Two things do not wait:
 

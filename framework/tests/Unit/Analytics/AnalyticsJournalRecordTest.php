@@ -7,6 +7,7 @@ namespace Hilos\Tests\Unit\Analytics;
 use Hilos\Core\Analytics\AnalyticsJournalRecord;
 use Hilos\Core\Analytics\AnalyticsLossCount;
 use Hilos\Core\Analytics\AnalyticsLossReason;
+use Hilos\Core\Analytics\AnalyticsSettingOperation;
 use Hilos\Core\Analytics\DTO\AnalyticsJournalAppendSignalData;
 use Hilos\Core\Analytics\DTO\AnalyticsJournalLoadedSignalData;
 use Hilos\Core\Analytics\DTO\AnalyticsJournalPortionSignalData;
@@ -48,6 +49,17 @@ final class AnalyticsJournalRecordTest extends TestCase
         self::assertTrue(AnalyticsJournalRecord::isEvent(AnalyticsJournalRecord::TYPE_AGENT_SYSTEM_SIGNAL));
         self::assertTrue(AnalyticsJournalRecord::isEvent(AnalyticsJournalRecord::TYPE_WS_CONNECTION_OPEN));
         self::assertTrue(AnalyticsJournalRecord::isEvent(AnalyticsJournalRecord::TYPE_BROWSER_ENTRY));
+        self::assertTrue(AnalyticsJournalRecord::isEvent(AnalyticsJournalRecord::TYPE_SETTING_CHANGE));
+    }
+
+    public function testASettingChangeIsWrittenAsFiveNamedFieldsAndNothingElse(): void
+    {
+        $key = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+
+        self::assertSame(
+            ['t' => 'setting_change', 'key' => $key, 'setting' => 'site.title', 'operation' => 'update', 'ts' => 10],
+            AnalyticsJournalRecord::settingChange($key, 'site.title', AnalyticsSettingOperation::Update, 10),
+        );
     }
 
     public function testLossAndEndRecordsHaveTheNamedWireFields(): void

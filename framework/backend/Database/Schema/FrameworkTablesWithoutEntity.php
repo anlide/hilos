@@ -94,6 +94,7 @@ final class FrameworkTablesWithoutEntity implements TablesWithoutEntityProvider
             'hilos_analytics_api_agent_action' => ['created_ts'],
             'hilos_analytics_journal_file' => ['loaded_ts'],
             'hilos_analytics_loss' => ['from_ts', 'to_ts'],
+            'hilos_analytics_setting_change' => ['changed_ts'],
             MigrationClaim::TABLE => ['claimed_at'],
             AdminViewModeLatchTable::TABLE => ['closed_at'],
             DatabaseMarker::TABLE => ['written_at'],
@@ -207,6 +208,7 @@ final class FrameworkTablesWithoutEntity implements TablesWithoutEntityProvider
             'hilos_analytics_api_agent_action' => [],
             'hilos_analytics_journal_file' => [],
             'hilos_analytics_loss' => [],
+            'hilos_analytics_setting_change' => [],
         ];
     }
 
@@ -373,6 +375,9 @@ final class FrameworkTablesWithoutEntity implements TablesWithoutEntityProvider
             'hilos_analytics_journal_file' => ['id', 'node_id', 'file_name', 'record_count', 'loaded_ts'],
             // A node names a machine, a reason is framework vocabulary, and counts and moments name no person.
             'hilos_analytics_loss' => ['id', 'node_id', 'reason', 'event_count', 'from_ts', 'to_ts'],
+            // `change_key` is a random name the process gave one change. `setting_key` names a key of the settings
+            // catalog and not a person, the same verdict as `Setting::_piiNotPersonal`.
+            'hilos_analytics_setting_change' => ['id', 'change_key', 'setting_key', 'operation', 'changed_ts'],
         ];
     }
 }

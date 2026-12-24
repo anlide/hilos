@@ -51,13 +51,13 @@ every process, including master ── Hilos::$ac ──► AnalyticsJournalOutb
 ```
 
 - **The source** is `AnalyticsCollector` (`Hilos::$ac`) in every process. Its
-  worker methods describe sessions, signals, browser-session attachments and
-  token changes. The master records WebSocket connections, their current pages,
-  user actions and completed HTTP requests. It remembers only the key and name
-  of each connection's open page and correlation keys captured during
-  synchronous dispatch; it has no analytics database access. Records gather in
-  `AnalyticsJournalOutbox`. A batch leaves as one frame to the journal agent of
-  the node once a second, at 64 KiB gathered, and at worker shutdown
+  worker methods describe sessions, signals, browser-session attachments,
+  token changes and changes of stored settings. The master records WebSocket
+  connections, their current pages, user actions and completed HTTP requests. It
+  remembers only the key and name of each connection's open page and correlation
+  keys captured during synchronous dispatch; it has no analytics database access.
+  Records gather in `AnalyticsJournalOutbox`. A batch leaves as one frame to the
+  journal agent of the node once a second, at 64 KiB gathered, and at worker shutdown
   (`WorkerManager::cleanup()` sends it with the stop hooks' frames). The master
   queues its batch through its signal router, which `dispatchSignals()` delivers
   to the journal agent of that same node.
@@ -264,21 +264,29 @@ such a record.
 The page router records an authenticated action as a `person_event` after the
 access checks and before the handler. That attempt can survive a refusal.
 With Change Log enabled, triggers journal writes to `hilos_setting` and one
-[receipt](change-log.md#the-receipt) can cover several keys. Analytics has
-no separate event for a saved setting today.
+[receipt](change-log.md#the-receipt) can cover several keys. A saved setting has
+an analytics event of its own, `setting_change`, apart from both:
+`AnalyticsSettingChangeSubscriber` hears the settings collection on the source
+bus, as a reaction ([../orm/transactions.md](../orm/transactions.md)).
 
 - After commit, the process that wrote the settings emits one event per
-  changed key even with Change Log off, recording only the source time, key
-  and operation without old or new values (not in the code yet — HIL-2664).
+  changed row even with Change Log off, recording only the source time, key
+  and operation without old or new values.
+- The operation is what happened to the stored row: `create` for the first value
+  under a key, `update` for another value, `delete` for a reset to the default
+  and for the deletion of an obsolete key.
 - The rule covers forms, commands, resets, deletion of obsolete keys and
-  presets (not in the code yet — HIL-2664).
-- If independent writes succeed in part, only committed changes produce events
-  (not in the code yet — HIL-2664).
+  presets: the subscriber hears the collection and knows no door.
+- If independent writes succeed in part, only committed changes produce events.
 - Refusal, cancellation, rollback, an unchanged retry and applying a copy on
-  another node each produce zero such events, even with a recorded attempt
-  (not in the code yet — HIL-2664).
+  another node each produce zero such events, even with a recorded attempt.
 - When one preset changes two keys under one receipt, each changed key has its
-  own future analytics event (not in the code yet — HIL-2664).
+  own analytics event. The setting that stores the chosen preset is a key like
+  the others and has its event when it changes.
+- An update names only its row, so its key is read after the commit. When the
+  same transaction also deleted the row, only the deletion has an event. When the
+  read fails, the update has no event and the process logs an error; the setting
+  stays saved.
 - For this two-key save, Change Log gives one receipt; the **Changes** report
   specification counts receipts (HIL-2343), so the save contributes one count.
 
@@ -318,17 +326,17 @@ Keep stored IP addresses off the analytics screen
   including accounts merged into the requester even indirectly. A shared
   browser or a match on [the last person to sign in](#whose-browser-session-the-screen-names)
   is insufficient. Browser entries do not create `person_event` rows or enter
-  the personal copy. Guest activity, another person's activity and HTTP
-  requests without a session stay out.
+  the personal copy. Setting changes name no person and do not enter it either.
+  Guest activity, another person's activity and HTTP requests without a session
+  stay out.
 - **[Anonymized restore](backup-anonymization.md)** nulls the addresses of
   connections and HTTP requests, masks User-Agent and language strings, hashes
   session tokens, aliases and connection keys, and removes
   `hilos_analytics_browser_entry` and `hilos_analytics_person_event` entirely.
+  `hilos_analytics_setting_change` holds nothing personal and is kept as it is.
 
 When adding fields, [classify them](backup-anonymization.md#adding-a-table-or-a-column)
 and provide compatible anonymization in the same schema change.
-
-- Saved setting changes (not in the code yet — HIL-2664).
 
 The collector omits bodies from new actions and signals without rewriting
 older rows. Leave missing data unknown in existing rows and pending files
@@ -348,6 +356,8 @@ at the source, never at the writer. A `key`, `pageKey`, `userActionKey` or
 (`RandomHelper::hex(16)`) and stored as `UNHEX()` in its binary key column.
 `entryKey` is a browser-provided 32-character lowercase hex key. In a
 `browser_entry` record, `ts` is the receiving server's millisecond receipt time.
+In a `setting_change` record, `key` names that one change, `setting` is the key of
+the setting and `operation` is `create`, `update` or `delete`.
 
 ```
 {"t":"journal","v":2,"node":"<nodeId>","openedTs":…}             first line of a new file, by the journal agent
@@ -373,6 +383,7 @@ at the source, never at the writer. A `key`, `pageKey`, `userActionKey` or
 {"t":"browser_session_rename","oldToken","newToken","ts"}
 {"t":"browser_session_identity","sessionToken","identityType","identityValue","ts"}
 {"t":"person_event","sessionToken","userId","subjectUserId","sessionId","eventKind","action","page","params","ip","ts"}
+{"t":"setting_change","key","setting","operation","ts"}
 {"t":"loss","reason":"<AnalyticsLossReason>","events":n,"fromTs":…,"toTs":…}
 {"t":"journal_end","events":n,"closedTs":…}                   last line of a ready file
 ```
@@ -458,11 +469,12 @@ writing SQL lives in `AnalyticsStore`; section SELECTs live in
   attachment adds only `browser_session_id`. The temporary value is not evidence
   of when the connection opened. A page or user action whose connection is still
   unknown is skipped as `unknown_connection`.
-- Page sessions, user actions and API requests upsert by process-drawn key;
-  repeating their record in another file adds no row. A page-session update finds
-  its key and replaces `page_params_id` on the existing row; it does not add a
-  page-session row. A close also finds its key. An address change compares the
-  stored current address, including a previous change loaded in another file.
+- Page sessions, user actions, API requests and setting changes upsert by
+  process-drawn key; repeating their record in another file adds no row. A
+  page-session update finds its key and replaces `page_params_id` on the existing
+  row; it does not add a page-session row. A close also finds its key. An address
+  change compares the stored current address, including a previous change loaded
+  in another file.
 - A browser entry upserts by its `entryKey`. If a repeat has an earlier `ts`,
   the store replaces the connection and all source fields together; an equal or
   later `ts` leaves the stored row in place. File order, load time and browser
@@ -481,6 +493,9 @@ writing SQL lives in `AnalyticsStore`; section SELECTs live in
   a missing or invalid field as `malformed` and continues reading the file.
   Loading an older v2 file leaves it as written and does not infer a browser
   entry from its other records.
+- `setting_change` is part of journal version 2 as well. All five fields are
+  required: a `setting` of 1 to 100 characters and one of the three operations.
+  A record with a missing or invalid field is skipped as `malformed`.
 - Agent facts carry cause keys. Before each multi-row insert, the writer looks
   up known causes in one select per key column of that portion. An unknown cause
   leaves its fact's id column null while the fact stays. Inserting the cause
