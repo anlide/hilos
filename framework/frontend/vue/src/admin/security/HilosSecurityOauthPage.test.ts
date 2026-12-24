@@ -1,19 +1,10 @@
-// The return-address edit modal on the shared row-edit helper (HIL-1134): it
-// holds the address row in focus, reloads a pristine modal when the address
-// changes elsewhere and says so, shows the conflict chrome without Merge on a
-// changed one and answers Keep mine / Take theirs, locks save as "Deleted" when
-// the row goes, and asks before discarding a changed draft. The ↺ resets the
-// address only through a confirm dialog (HIL-1147).
-import { flushPromises, mount } from '@vue/test-utils'
+import { mount } from '@vue/test-utils'
 import type { DOMWrapper, VueWrapper } from '@vue/test-utils'
 import { markRaw, nextTick } from 'vue'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { registerOauthRedirectResetCases } from '../../../../test-support/oauthResetConfirmationCases.js'
 import {
   ActionLifecycle,
-  HILOS_VIEW_MODE_STRIP_TEXT_ID,
   HilosPages,
-  hilosToasts,
   lazyPage,
   ScopeManager,
   bindAdminAccess,
@@ -115,17 +106,7 @@ function seededContext(
   providerOverrides: Record<string, Record<string, unknown>> = {},
 ): {
   context: HilosSecurityOauthContext
-  pushUpdate: (
-    value: unknown,
-    source?: string,
-    fallback?: Record<string, unknown>,
-  ) => void
-  pushRemove: () => void
-  answer: (
-    outcome: 'success' | 'fail',
-    errorCode?: string,
-    requestId?: string,
-  ) => void
+  pushUpdate: (value: unknown, source?: string) => void
   sent: Array<{
     action: string
     payload: Record<string, unknown>
@@ -258,10 +239,6 @@ function seededContext(
     payload: Record<string, unknown>
     requestId?: string
   }> = []
-  const replyListeners = new Map<
-    string,
-    Set<(signal: Record<string, unknown>) => void>
-  >()
   const actions = new ActionLifecycle({
     sendAction: (
       action: string,
@@ -272,16 +249,7 @@ function seededContext(
 
       return true
     },
-    on: (
-      event: string,
-      listener: (signal: Record<string, unknown>) => void,
-    ) => {
-      const listeners = replyListeners.get(event) ?? new Set()
-      listeners.add(listener)
-      replyListeners.set(event, listeners)
-
-      return () => listeners.delete(listener)
-    },
+    on: () => () => {},
   } as unknown as ConstructorParameters<typeof ActionLifecycle>[0])
 
   return {
@@ -291,39 +259,13 @@ function seededContext(
       scopes,
       actions,
     },
-    pushUpdate(
-      value: unknown,
-      source?: string,
-      fallback: Record<string, unknown> = {},
-    ): void {
-      rows = [{ ...redirectSlot(value, source), ...fallback }]
+    pushUpdate(value: unknown, source?: string): void {
+      rows = [redirectSlot(value, source)]
       pushDelta({
         kind: 'row_updated',
         rowKey: ROW_KEY,
         row: { rowKey: ROW_KEY, slots: { redirect: rows[0] } },
       })
-    },
-    pushRemove(): void {
-      rows = []
-      pushDelta({ kind: 'row_removed', rowKey: ROW_KEY, reason: 'deleted' })
-    },
-    // Answer the named action (or the latest), the way the server replies to it.
-    answer(
-      outcome: 'success' | 'fail',
-      errorCode?: string,
-      requestId?: string,
-    ): void {
-      const last = sent[sent.length - 1]
-      const event = outcome === 'success' ? 'actionSuccess' : 'actionError'
-      for (const listener of replyListeners.get(event) ?? []) {
-        listener({
-          kind: event,
-          action: last?.action,
-          requestId: requestId ?? last?.requestId,
-          reason: 'The address refused the reset.',
-          ...(errorCode !== undefined ? { errorCode } : {}),
-        })
-      }
     },
     sent,
     focus,
@@ -338,72 +280,45 @@ afterEach(() => {
     wrapper.unmount()
   }
   for (const dispose of disposeViewMaps.splice(0)) dispose()
-  document.body.classList.remove('modal-open')
 })
 
-function modalEl(id: string): HTMLElement | null {
-  return document.querySelector(`[data-id="${id}"]`)
-}
-
-function valueInput(): HTMLInputElement {
-  return modalEl('hilos-oauth-redirect-input') as HTMLInputElement
-}
-
-function saveButton(): HTMLButtonElement {
-  return modalEl('hilos-oauth-redirect-save') as HTMLButtonElement
-}
-
-function notice(): HTMLElement | null {
-  return modalEl('hilos-oauth-redirect-edit-notice')
-}
-
-function cancelButton(): HTMLButtonElement {
-  return Array.from(
-    document.querySelectorAll<HTMLButtonElement>(
-      '[data-id="modal"] .modal-footer button',
-    ),
-  ).find((button) => button.textContent?.trim() === 'Cancel')!
-}
-
-// The fieldset the modal stands its body in; a save in flight disables it.
-function bodyLock(): HTMLFieldSetElement | null {
-  return document.querySelector('[data-id="modal"] .modal-body > fieldset')
-}
-
-// Every way a person closes the dialog: the ×, Cancel, Escape and the backdrop.
-function tryClosing(): void {
-  modalEl('modal-close')?.click()
-  cancelButton().click()
-  modalEl('modal')?.dispatchEvent(
-    new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }),
-  )
-  modalEl('modal')?.click()
-}
-
-async function typeDraft(text: string): Promise<void> {
-  const input = valueInput()
-  input.value = text
-  input.dispatchEvent(new Event('input', { bubbles: true }))
-  await nextTick()
-}
-
-/** Mount the page and open the modal on the seeded address. */
-async function openModal(context: HilosSecurityOauthContext): Promise<void> {
+async function mountPage(
+  context: HilosSecurityOauthContext,
+  nav: HilosRouter = router(context.scopes),
+) {
   const wrapper = mount(HilosSecurityOauthPage, {
     props: { context: markRaw(context) },
     attachTo: document.body,
-    global: { provide: { [hilosRouterKey as symbol]: router(context.scopes) } },
+    global: { provide: { [hilosRouterKey as symbol]: nav } },
   })
   mounted.push(wrapper)
   await nextTick()
-  modalEl('hilos-oauth-redirect-edit')?.click()
-  await nextTick()
+
+  return wrapper
 }
 
-/** Let a live frame reach the modal. */
-async function settle(): Promise<void> {
-  await nextTick()
-  await nextTick()
+const RETURN_ADDRESS_CARD =
+  'section[aria-labelledby="hilos-oauth-redirect-heading"]'
+const RETURN_ADDRESS_VALUE = '[data-id="hilos-oauth-redirect-value"]'
+
+function expectReadOnlyAddress(
+  wrapper: Pick<VueWrapper, 'get'>,
+  { sent, focus }: Pick<ReturnType<typeof seededContext>, 'sent' | 'focus'>,
+): void {
+  expect(
+    wrapper
+      .get(RETURN_ADDRESS_CARD)
+      .findAll(
+        'button, [role="button"], form, input, textarea, select, [contenteditable]',
+      ),
+  ).toHaveLength(0)
+  expect(
+    document.body.querySelector(
+      'dialog, [role="dialog"], [role="alertdialog"], [data-id="hilos-oauth-redirect-edit"], [data-id="hilos-oauth-redirect-reset"], [data-id="hilos-oauth-redirect-input"]',
+    ),
+  ).toBeNull()
+  expect(sent).toEqual([])
+  expect(focus).toEqual([])
 }
 
 /** Return the `Secret` column cell of a providers table row, located by its header. */
@@ -426,466 +341,75 @@ function cellText(cell: DOMWrapper<Element>): string {
   return cell.text().replace(/\s+/g, ' ').trim()
 }
 
-describe('HilosSecurityOauthPage return-address modal', () => {
-  it('opens on the live value with save locked and the message line empty', async () => {
-    const { context } = seededContext('https://a.example/cb')
-    await openModal(context)
-
-    expect(document.body.querySelectorAll('h1')).toHaveLength(1)
-    expect(document.body.querySelector('h1')?.textContent?.trim()).toBe(
-      'Security Center',
-    )
-    const tabs = document.body.querySelector(
-      'nav[aria-label="Security Center pages"]',
-    )
-    expect(tabs?.querySelectorAll('a')).toHaveLength(6)
-    expect(
-      tabs?.querySelector('[aria-current="page"]')?.textContent?.trim(),
-    ).toBe('OAuth providers')
-    expect(document.body.textContent).toContain('Providers used for sign-in.')
-    expect(
-      document.body.querySelector('[data-id="hilos-admin-children"]'),
-    ).toBeNull()
-    const table = document.body.querySelector('table')
-    expect(table?.getAttribute('aria-labelledby')).toBe(
-      document.body.querySelector('h1')?.id,
-    )
-
-    expect(valueInput().value).toBe('https://a.example/cb')
-    expect(saveButton().disabled).toBe(true)
-    expect(notice()).toBeNull()
-    expect(modalEl('hilos-oauth-redirect-edit-notice-idle')).not.toBeNull()
-  })
-
-  it('sends nothing on Enter while a conflict stands', async () => {
-    const { context, pushUpdate, sent } = seededContext('https://a.example/cb')
-    await openModal(context)
-    await typeDraft('https://mine.example/cb')
-    pushUpdate('https://b.example/cb')
-    await settle()
-
-    valueInput().form?.dispatchEvent(new Event('submit', { cancelable: true }))
-    await nextTick()
-
-    expect(sent).toHaveLength(0)
-    expect(modalEl('conflict-badge')).not.toBeNull()
-  })
-
-  it('reloads a pristine edit when the address changes elsewhere and says so', async () => {
-    const { context, pushUpdate } = seededContext('https://a.example/cb')
-    await openModal(context)
-
-    pushUpdate('https://b.example/cb')
-    await settle()
-
-    expect(valueInput().value).toBe('https://b.example/cb')
-    expect(modalEl('conflict-badge')).toBeNull()
-    expect(notice()?.textContent).toContain('Updated just now')
-    expect(saveButton().disabled).toBe(true)
-  })
-
-  it('surfaces a conflict on a changed edit, without Merge, and Keep mine sends mine', async () => {
-    const { context, pushUpdate, sent } = seededContext('https://a.example/cb')
-    await openModal(context)
-    await typeDraft('https://mine.example/cb')
-
-    pushUpdate('')
-    await settle()
-
-    expect(modalEl('conflict-badge')).not.toBeNull()
-    expect(notice()?.textContent).toContain('Changed elsewhere to "—"')
-    expect(modalEl('conflict-merge')).toBeNull()
-    expect(saveButton().disabled).toBe(true)
-
-    modalEl('conflict-accept-mine')?.click()
-    await nextTick()
-    expect(modalEl('conflict-badge')).toBeNull()
-    expect(saveButton().disabled).toBe(false)
-
-    saveButton().click()
-    await nextTick()
-    expect(sent).toHaveLength(1)
-    expect(sent[0]?.action).toBe('security_oauth_redirect_set')
-    expect(sent[0]?.payload).toMatchObject({ value: 'https://mine.example/cb' })
-  })
-
-  it('Take theirs puts the live value in, says so, and locks save', async () => {
-    const { context, pushUpdate } = seededContext('https://a.example/cb')
-    await openModal(context)
-    await typeDraft('https://mine.example/cb')
-    pushUpdate('https://b.example/cb')
-    await settle()
-
-    modalEl('conflict-accept-theirs')?.click()
-    await nextTick()
-
-    expect(valueInput().value).toBe('https://b.example/cb')
-    expect(notice()?.textContent).toContain('Updated just now')
-    expect(saveButton().disabled).toBe(true)
-  })
-
-  it('locks save as Deleted and keeps the draft when the row goes under the modal', async () => {
-    const { context, pushRemove } = seededContext('https://a.example/cb')
-    await openModal(context)
-    await typeDraft('https://mine.example/cb')
-    pushRemove()
-    await settle()
-
-    expect(notice()?.textContent).toContain('Deleted elsewhere')
-    expect(saveButton().disabled).toBe(true)
-    expect(saveButton().textContent?.trim()).toBe('Deleted')
-    expect(valueInput().value).toBe('https://mine.example/cb')
-  })
-
-  it('takes the row into focus on open, lets it go on close, and asks before discarding a changed draft', async () => {
-    const { context, focus } = seededContext('https://a.example/cb')
-    await openModal(context)
-    expect(focus).toEqual([ROW_KEY])
-    await typeDraft('https://mine.example/cb')
-
-    modalEl('modal-close')?.click()
-    await nextTick()
-    expect(modalEl('modal-confirm-discard')).not.toBeNull()
-
-    modalEl('modal-confirm-discard')?.click()
-    await nextTick()
-    expect(modalEl('modal')).toBeNull()
-    expect(focus).toEqual([ROW_KEY, ''])
-  })
-
-  it('closes a pristine edit on Save without a request', async () => {
-    const { context, sent } = seededContext('https://a.example/cb')
-    await openModal(context)
-
-    valueInput().form?.dispatchEvent(new Event('submit', { cancelable: true }))
-    await nextTick()
-
-    expect(sent).toHaveLength(0)
-    expect(modalEl('modal')).toBeNull()
-  })
-
-  it('holds the dialog and locks its body while the save is in flight, and frees the same field after a refusal', async () => {
-    const { context, sent, answer, focus } = seededContext(
-      'https://a.example/cb',
-    )
-    await openModal(context)
-    await typeDraft('https://mine.example/cb')
-    const field = valueInput()
-    const body = bodyLock()
-    const cancel = cancelButton()
-    const close = modalEl('modal-close') as HTMLButtonElement
-    expect(body?.contains(field)).toBe(true)
-    expect(body?.disabled).toBe(false)
-
-    saveButton().click()
-    await nextTick()
-    expect(sent.map((entry) => entry.action)).toEqual([
-      'security_oauth_redirect_set',
-    ])
-    expect(body?.disabled).toBe(true)
-    expect(cancel.disabled).toBe(true)
-    expect(close.disabled).toBe(true)
-    tryClosing()
-    await nextTick()
-    expect(modalEl('modal')).not.toBeNull()
-    expect(modalEl('modal-confirm')).toBeNull()
-    expect(focus).toEqual([ROW_KEY])
-
-    answer('fail')
-    await flushPromises()
-    expect(modalEl('modal')).not.toBeNull()
-    expect(bodyLock()).toBe(body)
-    expect(valueInput()).toBe(field)
-    expect(field.value).toBe('https://mine.example/cb')
-    expect(body?.disabled).toBe(false)
-    expect(cancel.disabled).toBe(false)
-    expect(close.disabled).toBe(false)
-
-    await typeDraft('https://mine.example/again')
-    saveButton().click()
-    await nextTick()
-    expect(sent[1]?.payload).toMatchObject({
-      value: 'https://mine.example/again',
-    })
-    answer('success')
-    await flushPromises()
-    expect(modalEl('modal')).toBeNull()
-    expect(focus).toEqual([ROW_KEY, ''])
-  })
-})
-
-it('leaves a late edit refusal with its original context', async () => {
-  const old = seededContext('https://a.example/cb')
-  const next = seededContext('https://b.example/cb')
-  await openModal(old.context)
-  await typeDraft('https://mine.example/cb')
-  saveButton().click()
-  await nextTick()
-  expect(old.sent).toHaveLength(1)
-
-  await mounted.at(-1)!.setProps({ context: markRaw(next.context) })
-  expect(modalEl('modal')).toBeNull()
-  expect(old.focus).toEqual([ROW_KEY, ''])
-  modalEl('hilos-oauth-redirect-edit')!.click()
-  await nextTick()
-  expect(next.focus).toEqual([ROW_KEY])
-
-  const toast = vi.spyOn(hilosToasts, 'push')
-  try {
-    old.answer('fail')
-    await flushPromises()
-    expect(modalEl('modal')).not.toBeNull()
-    expect(modalEl('hilos-action-error')).toBeNull()
-    expect(toast).toHaveBeenCalledWith('The address refused the reset.', {
-      severity: 'error',
-    })
-  } finally {
-    toast.mockRestore()
-    hilosToasts.clear()
-  }
-})
-
-describe('HilosSecurityOauthPage return-address reset dialog', () => {
-  function resetButton(): HTMLButtonElement {
-    return modalEl('hilos-oauth-redirect-reset') as HTMLButtonElement
-  }
-
-  function confirmButton(): HTMLButtonElement {
-    return modalEl('hilos-oauth-redirect-reset-confirm') as HTMLButtonElement
-  }
-
-  async function mountPage(context: HilosSecurityOauthContext) {
-    const wrapper = mount(HilosSecurityOauthPage, {
-      props: { context: markRaw(context) },
-      attachTo: document.body,
-      global: {
-        provide: { [hilosRouterKey as symbol]: router(context.scopes) },
-      },
-    })
-    mounted.push(wrapper)
-    await nextTick()
-    return wrapper
-  }
-
-  async function openReset(context: HilosSecurityOauthContext): Promise<void> {
-    await mountPage(context)
-    resetButton().click()
-    await nextTick()
-  }
-
-  registerOauthRedirectResetCases({ expect, it, vi }, async (initial) => {
-    const backend = seededContext(initial)
-    const wrapper = await mountPage(backend.context)
-    return {
-      root: document.body,
-      async run(operation) {
-        operation()
-        await settle()
-        await nextTick()
-      },
-      typeDraft,
-      async replaceContext(value) {
-        const next = seededContext(value)
-        await wrapper.setProps({ context: markRaw(next.context) })
-        await settle()
-        return next.focus
-      },
-      focus: backend.focus,
-      sent: backend.sent,
-      pushUpdate: backend.pushUpdate,
-      answer: (outcome, requestId) =>
-        backend.answer(outcome, undefined, requestId),
-      leave: () => backend.context.scopes.openPage(HilosPages.SECURITY),
-      revisit: () => backend.context.scopes.openPage(HilosPages.SECURITY_OAUTH),
-    }
-  })
-
-  it('opens on ↺ with the row in focus and sends nothing', async () => {
-    const { context, sent, focus } = seededContext('https://a.example/cb')
-    await openReset(context)
-
-    expect(modalEl('modal')?.textContent).toContain('Reset · Return address')
-    expect(focus).toEqual([ROW_KEY])
-    expect(sent).toEqual([])
-    expect(resetButton().title).toBe('Reset to default')
-    expect(resetButton().getAttribute('aria-label')).toBe('Reset to default')
-  })
-
-  it('shows the address now and where it goes back to', async () => {
-    const { context } = seededContext('https://a.example/cb')
-    await openReset(context)
-
-    expect(modalEl('hilos-oauth-redirect-reset-now')?.textContent?.trim()).toBe(
-      'https://a.example/cb',
-    )
-    expect(
-      modalEl('hilos-oauth-redirect-reset-default')
-        ?.textContent?.replace(/\s+/g, ' ')
-        .trim(),
-    ).toBe('— Default')
-    expect(
-      modalEl('hilos-oauth-redirect-reset-default')?.classList.contains(
-        'text-break',
-      ),
-    ).toBe(true)
-    expect(modalEl('hilos-oauth-field-reset-signin')).toBeNull()
-  })
-
-  it.each([
-    {
-      value: 'https://env.example/cb',
-      source: 'env',
-      set: true,
-      expected: 'https://env.example/cb From env',
-    },
-    { value: '', source: 'default', set: false, expected: '— Default' },
-    { value: '', source: 'env', set: false, expected: '— From env' },
-  ])(
-    'shows fallback $value from $source',
-    async ({ value, source, set, expected }) => {
-      const { context } = seededContext('https://a.example/cb', {
-        defaultValue: value,
-        defaultSource: source,
-        defaultSetState: set,
-      })
-      await openReset(context)
-
-      expect(
-        modalEl('hilos-oauth-redirect-reset-default')
-          ?.textContent?.replace(/\s+/g, ' ')
-          .trim(),
-      ).toBe(expected)
-    },
-  )
-
-  it('updates fallback value, source and set state in the open dialog', async () => {
-    const { context, pushUpdate, sent, focus } = seededContext(
-      'https://a.example/cb',
-    )
-    await openReset(context)
-    pushUpdate('https://b.example/cb', 'db', {
-      defaultValue: 'https://env.example/cb',
+describe('HilosSecurityOauthPage return address', () => {
+  it('displays the effective database URL and its source above the named providers table', async () => {
+    const address = 'https://app.example:8443/sign-in/return'
+    const seeded = seededContext(address, {
+      defaultValue: 'https://fallback.example/auth/callback',
       defaultSource: 'env',
       defaultSetState: true,
     })
-    await settle()
+    const wrapper = await mountPage(seeded.context)
+    const card = wrapper.get(RETURN_ADDRESS_CARD)
 
-    expect(modalEl('hilos-oauth-redirect-reset-now')?.textContent?.trim()).toBe(
-      'https://b.example/cb',
+    expect(card.get('h2').text()).toBe('Return address')
+    expect(card.get(RETURN_ADDRESS_VALUE).text()).toBe(address)
+    expect(card.text()).toContain('Set in admin')
+    expect(card.text()).not.toContain('From env')
+    const heading = wrapper.get('h1[id]')
+    expect(heading.text()).toBe('Security Center')
+    expect(wrapper.get('table').attributes('aria-labelledby')).toBe(
+      heading.attributes('id'),
     )
-    expect(
-      modalEl('hilos-oauth-redirect-reset-default')
-        ?.textContent?.replace(/\s+/g, ' ')
-        .trim(),
-    ).toBe('https://env.example/cb From env')
-
-    pushUpdate('https://b.example/cb', 'db', {
-      defaultValue: '',
-      defaultSource: 'default',
-      defaultSetState: false,
-    })
-    await settle()
-    expect(
-      modalEl('hilos-oauth-redirect-reset-default')
-        ?.textContent?.replace(/\s+/g, ' ')
-        .trim(),
-    ).toBe('— Default')
-    expect(focus).toEqual([ROW_KEY])
-    expect(sent).toEqual([])
+    expectReadOnlyAddress(wrapper, seeded)
   })
 
-  it.each([true, false])(
-    'keeps the hidden fallback mark when defaultSetState is %s',
-    async (defaultSetState) => {
-      const { context } = seededContext('https://a.example/cb', {
-        defaultValue: { _hidden: true },
-        defaultSource: 'env',
-        defaultSetState,
-      })
-      await openReset(context)
-
-      const fallback = modalEl('hilos-oauth-redirect-reset-default')
-      expect(fallback?.querySelector('[data-id="hilos-hidden"]')).not.toBeNull()
-      expect(fallback?.querySelector('.badge.ms-2')?.textContent?.trim()).toBe(
-        'From env',
-      )
-      expect(fallback?.textContent).not.toContain('[object Object]')
-      expect(fallback?.textContent).not.toContain('—')
-    },
-  )
-
-  it('Reset sends the reset and closes on success, letting the row go', async () => {
-    const { context, sent, focus, answer } = seededContext(
-      'https://a.example/cb',
+  it('follows changes to the effective value and source, including an empty address', async () => {
+    const seeded = seededContext('https://app.example/db-return')
+    const wrapper = await mountPage(seeded.context)
+    const card = wrapper.get(RETURN_ADDRESS_CARD)
+    expect(card.get(RETURN_ADDRESS_VALUE).text()).toBe(
+      'https://app.example/db-return',
     )
-    await openReset(context)
+    expect(card.text()).toContain('Set in admin')
 
-    confirmButton().click()
+    const envAddress = 'https://app.example/env-return'
+    seeded.pushUpdate(envAddress, 'env')
     await nextTick()
-    expect(sent.map(({ action, payload }) => ({ action, payload }))).toEqual([
-      { action: 'security_oauth_redirect_reset', payload: {} },
-    ])
 
-    answer('success')
-    await settle()
+    expect(card.get(RETURN_ADDRESS_VALUE).text()).toBe(envAddress)
+    expect(card.text()).toContain('From env')
+    expect(card.text()).not.toContain('Set in admin')
+    expectReadOnlyAddress(wrapper, seeded)
+
+    seeded.pushUpdate('')
     await nextTick()
-    expect(modalEl('modal')).toBeNull()
-    expect(focus).toEqual([ROW_KEY, ''])
+
+    expect(card.get(RETURN_ADDRESS_VALUE).text()).toBe('Not set')
+    expect(card.text()).toContain('Default')
+    expect(card.text()).not.toContain('From env')
+    expectReadOnlyAddress(wrapper, seeded)
   })
 
-  it('Cancel sends nothing and lets the row go', async () => {
-    const { context, sent, focus } = seededContext('https://a.example/cb')
-    await openReset(context)
-
-    const cancel = Array.from(
-      document.querySelectorAll<HTMLButtonElement>('[data-id="modal"] button'),
-    ).find((button) => button.textContent?.trim() === 'Cancel')
-    cancel?.click()
-    await nextTick()
-
-    expect(modalEl('modal')).toBeNull()
-    expect(sent).toEqual([])
-    expect(focus).toEqual([ROW_KEY, ''])
-  })
-
-  it('keeps the dialog open with the refusal on a failed reset', async () => {
-    const { context, answer } = seededContext('https://a.example/cb')
-    await openReset(context)
-
-    confirmButton().click()
-    await nextTick()
-    answer('fail')
-    await settle()
-    await nextTick()
-
-    expect(modalEl('modal')).not.toBeNull()
-    expect(modalEl('hilos-action-error')?.textContent).toContain(
-      'The address refused the reset.',
+  it('reads the new context and ignores late address updates from the old context', async () => {
+    const old = seededContext('https://old.example/auth/callback')
+    const nextAddress = 'https://new.example/auth/callback'
+    const next = seededContext(nextAddress)
+    const wrapper = await mountPage(old.context)
+    expect(wrapper.get(RETURN_ADDRESS_VALUE).text()).toBe(
+      'https://old.example/auth/callback',
     )
-  })
+    expectReadOnlyAddress(wrapper, old)
 
-  it('says a reset elsewhere and locks Reset', async () => {
-    const { context, pushUpdate } = seededContext('https://a.example/cb')
-    await openReset(context)
-    expect(modalEl('hilos-oauth-redirect-reset-gone')).toBeNull()
+    await wrapper.setProps({ context: markRaw(next.context) })
+    expect(wrapper.get(RETURN_ADDRESS_VALUE).text()).toBe(nextAddress)
 
-    pushUpdate('https://env.example/cb', 'env')
-    await settle()
+    old.pushUpdate('https://late.example/auth/callback', 'env')
+    await nextTick()
 
-    expect(
-      modalEl('hilos-oauth-redirect-reset-gone')?.textContent?.trim(),
-    ).toBe('Already reset elsewhere.')
-    expect(modalEl('hilos-oauth-redirect-reset-now')?.textContent?.trim()).toBe(
-      'https://env.example/cb',
-    )
-    expect(confirmButton().disabled).toBe(true)
-  })
-
-  it('locks ↺ while the address is not set in admin', async () => {
-    const { context } = seededContext('')
-    await mountPage(context)
-
-    expect(resetButton().disabled).toBe(true)
+    expect(wrapper.get(RETURN_ADDRESS_VALUE).text()).toBe(nextAddress)
+    expect(wrapper.get(RETURN_ADDRESS_CARD).text()).toContain('Set in admin')
+    expectReadOnlyAddress(wrapper, next)
   })
 })
 
@@ -908,15 +432,8 @@ async function mountProviders(
       : {}),
   })
   disposeViewMaps.push(views.dispose)
-  const wrapper = mount(HilosSecurityOauthPage, {
-    props: { context: markRaw(context) },
-    attachTo: document.body,
-    global: { provide: { [hilosRouterKey as symbol]: nav } },
-  })
-  mounted.push(wrapper)
-  await nextTick()
 
-  return wrapper
+  return mountPage(context, nav)
 }
 
 describe('HilosSecurityOauthPage provider secret links', () => {
@@ -1079,96 +596,22 @@ describe('HilosSecurityOauthPage in the admin view mode', () => {
     }
   }
 
-  function resetButton(): HTMLButtonElement {
-    return modalEl('hilos-oauth-redirect-reset') as HTMLButtonElement
-  }
+  it('displays the server-provided hidden mark for a viewer', async () => {
+    const seeded = seededContext({ _hidden: true })
+    bindSession(seeded.context.scopes).handshake(null, true)
+    const wrapper = await mountPage(seeded.context)
+    const card = wrapper.get(RETURN_ADDRESS_CARD)
+    const value = card.get(RETURN_ADDRESS_VALUE)
 
-  function confirmButton(): HTMLButtonElement {
-    return modalEl('hilos-oauth-redirect-reset-confirm') as HTMLButtonElement
-  }
-
-  it('a viewer opens return address edit, sees the hidden mark instead of an input, and closes via Cancel', async () => {
-    const { context, sent } = seededContext({ _hidden: true })
-    bindSession(context.scopes).handshake(null, true)
-    await openModal(context)
-
-    expect(modalEl('hilos-oauth-redirect-input')).toBeNull()
-    expect(modalEl('hilos-hidden')).not.toBeNull()
-    expect(saveButton().disabled).toBe(true)
-
-    saveButton().click()
-    await nextTick()
-    expect(sent).toEqual([])
-
-    const cancel = Array.from(
-      document.querySelectorAll<HTMLButtonElement>('[data-id="modal"] button'),
-    ).find((button) => button.textContent?.trim() === 'Cancel')
-    expect(cancel?.disabled).toBe(false)
-    cancel?.click()
-    await nextTick()
-
-    expect(modalEl('modal')).toBeNull()
-  })
-
-  it('a viewer opens return address reset, finds confirm disabled, and closes via Cancel', async () => {
-    const { context, sent } = seededContext({ _hidden: true })
-    bindSession(context.scopes).handshake(null, true)
-    const wrapper = mount(HilosSecurityOauthPage, {
-      props: { context: markRaw(context) },
-      attachTo: document.body,
-      global: {
-        provide: { [hilosRouterKey as symbol]: router(context.scopes) },
-      },
-    })
-    mounted.push(wrapper)
-    await nextTick()
-
-    expect(
-      document.querySelector(
-        'code[data-id="hilos-oauth-redirect-value"] [data-id="hilos-hidden"]',
-      ),
-    ).not.toBeNull()
-
-    expect(resetButton().disabled).toBe(false)
-    resetButton().click()
-    await nextTick()
-
-    expect(
-      modalEl('hilos-oauth-redirect-reset-now')?.querySelector(
-        '[data-id="hilos-hidden"]',
-      ),
-    ).not.toBeNull()
-    expect(confirmButton().disabled).toBe(true)
-    expect(confirmButton().getAttribute('aria-describedby')).toContain(
-      HILOS_VIEW_MODE_STRIP_TEXT_ID,
-    )
-
-    confirmButton().click()
-    await nextTick()
-    expect(sent).toEqual([])
-
-    const cancel = Array.from(
-      document.querySelectorAll<HTMLButtonElement>('[data-id="modal"] button'),
-    ).find((button) => button.textContent?.trim() === 'Cancel')
-    expect(cancel?.disabled).toBe(false)
-    cancel?.click()
-    await nextTick()
-
-    expect(modalEl('modal')).toBeNull()
+    expect(value.find('[data-id="hilos-hidden"]').exists()).toBe(true)
+    expect(card.text()).toContain('Set in admin')
+    expectReadOnlyAddress(wrapper, seeded)
   })
 
   it('a viewer sees the provider configure link in place', async () => {
     const { context } = seededContext('https://a.example/cb')
     bindSession(context.scopes).handshake(null, true)
-    const wrapper = mount(HilosSecurityOauthPage, {
-      props: { context: markRaw(context) },
-      attachTo: document.body,
-      global: {
-        provide: { [hilosRouterKey as symbol]: router(context.scopes) },
-      },
-    })
-    mounted.push(wrapper)
-    await nextTick()
+    const wrapper = await mountPage(context)
 
     expect(
       wrapper
@@ -1225,28 +668,15 @@ describe('HilosSecurityOauthPage in the admin view mode', () => {
     expect(sent).toEqual([])
   })
 
-  it('an admin on a node in the mode has Save and Reset active', async () => {
-    const { context } = seededContext('https://a.example/cb')
-    bindSession(context.scopes).handshake({ id: 1, admin: true }, true)
-    await openModal(context)
+  it('displays the full address read-only for an admin when view mode is enabled', async () => {
+    const address = 'https://app.example:8443/auth/callback'
+    const seeded = seededContext(address)
+    bindSession(seeded.context.scopes).handshake({ id: 1, admin: true }, true)
+    const wrapper = await mountPage(seeded.context)
+    const card = wrapper.get(RETURN_ADDRESS_CARD)
 
-    await typeDraft('https://mine.example/cb')
-    expect(saveButton().disabled).toBe(false)
-    expect(saveButton().getAttribute('aria-describedby')).toBeNull()
-
-    const cancel = Array.from(
-      document.querySelectorAll<HTMLButtonElement>('[data-id="modal"] button'),
-    ).find((button) => button.textContent?.trim() === 'Cancel')
-    cancel?.click()
-    await nextTick()
-
-    modalEl('modal-confirm-discard')?.click()
-    await nextTick()
-
-    resetButton().click()
-    await nextTick()
-
-    expect(confirmButton().disabled).toBe(false)
-    expect(confirmButton().getAttribute('aria-describedby')).toBeNull()
+    expect(card.get(RETURN_ADDRESS_VALUE).text()).toBe(address)
+    expect(card.text()).toContain('Set in admin')
+    expectReadOnlyAddress(wrapper, seeded)
   })
 })

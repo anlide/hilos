@@ -599,12 +599,14 @@ nobody is asked*).
   `LoadingButton`; a button that only opens a form stays as it is. Security has
   nothing to move: the switches of sign-in methods, of passkey without a
   confirmed address, of step-up operations and of impersonation are
-  `HilosSwitch`es, the Save of its four windows — a two-factor setting, an
-  OAuth return address, an OAuth provider field and the impersonation scope
-  (HIL-1170) — stands on `ConflictActions` and `LoadingButton`, the
-  confirms of its two resets are `LoadingButton`s, and its pencils and ↺ only
-  open those windows (HIL-1267). The people section has nothing to move: the
-  confirms of impersonation, rights, block, deletion and merge are
+  `HilosSwitch`es. The Save in the two-factor setting, OAuth provider field
+  and impersonation scope (HIL-1170) windows stands on `ConflictActions`
+  and `LoadingButton`. Vue shows the OAuth return address read-only.
+  React and Angular also have a return-address edit window with the same Save
+  controls. The OAuth provider field resets and the React and Angular
+  return-address resets confirm through `LoadingButton`. The pencils and ↺
+  open their respective windows (HIL-1267). The people section has nothing
+  to move: the confirms of impersonation, rights, block, deletion and merge are
   `LoadingButton`s and a rename's Save stands on `ConflictActions`; the five
   buttons of the card that open their windows after the server's word carry
   `opensWindow`, so a viewer opens every window at once, without the confirmation
