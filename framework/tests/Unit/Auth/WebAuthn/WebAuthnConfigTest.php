@@ -5,6 +5,12 @@ declare(strict_types=1);
 namespace Hilos\Tests\Unit\Auth\WebAuthn;
 
 use Hilos\Auth\WebAuthn\WebAuthnConfig;
+use Hilos\Constants\AppEnv;
+use Hilos\Constants\EnvConstants;
+use Hilos\Environment\EnvAccessor;
+use Hilos\Environment\EnvCatalogStub;
+use Hilos\Hilos;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 
 /**
@@ -36,6 +42,40 @@ final class WebAuthnConfigTest extends TestCase
         $config = $this->config(rpId: 'example.com');
 
         self::assertSame(hash('sha256', 'example.com', true), $config->rpIdHash());
+    }
+
+    /**
+     * With nothing on record the RP id is the bare host of the first public address.
+     *
+     * @param string $origins Value of HILOS_ORIGINS
+     * @param string $rpId RP id the configuration carries
+     */
+    #[DataProvider('firstAddresses')]
+    public function testFromEnvTakesTheRpIdFromTheFirstAddress(string $origins, string $rpId): void
+    {
+        $previousEnv = Hilos::$env;
+        $previousDb = Hilos::$db;
+        Hilos::$env = new EnvAccessor(EnvCatalogStub::class);
+        Hilos::$db = null;
+        putenv(EnvConstants::APP_ENV->name . '=' . AppEnv::TEST->value);
+        putenv(EnvConstants::HILOS_ORIGINS->name . '=' . $origins);
+        try {
+            $config = WebAuthnConfig::fromEnv();
+        } finally {
+            Hilos::$env = $previousEnv;
+            Hilos::$db = $previousDb;
+        }
+
+        self::assertSame($rpId, $config->rpId);
+        self::assertSame(hash('sha256', $rpId, true), $config->rpIdHash());
+    }
+
+    /** @return iterable<string, array{string, string}> Declared addresses and the RP id of the first one */
+    public static function firstAddresses(): iterable
+    {
+        yield 'DNS name before a second address' => ['https://app.example.com,https://old.example.org', 'app.example.com'];
+        yield 'localhost on a port of its own' => ['http://localhost:8206', 'localhost'];
+        yield 'IPv6 literal' => ['http://[::1]:8206', '::1'];
     }
 
     /**

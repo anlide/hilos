@@ -655,7 +655,7 @@ abstract class ProfileIntegrationTestCase extends HilosSessionIntegrationTestCas
     }
 
     /**
-     * Raises or drops the two auth tables the session integration base does not otherwise need.
+     * Raises or drops the auth tables the session integration base does not otherwise need.
      *
      * @param bool $down Drop tables when true, create them when false
      * @throws DatabaseException When a stub statement fails
@@ -663,8 +663,8 @@ abstract class ProfileIntegrationTestCase extends HilosSessionIntegrationTestCas
     private static function runExtraStubs(bool $down): void
     {
         $tables = $down
-            ? ['hilos_passkey_credential', 'hilos_user_verification']
-            : ['hilos_user_verification', 'hilos_passkey_credential'];
+            ? ['hilos_webauthn_rp', 'hilos_passkey_credential', 'hilos_user_verification']
+            : ['hilos_user_verification', 'hilos_passkey_credential', 'hilos_webauthn_rp'];
         // external-boundary: the up stub has no suffix in its file name
         $suffix = $down ? '_down' : '';
         foreach ($tables as $table) {

@@ -116,11 +116,12 @@ final class FrameworkMigrationCatalogTest extends TestCase
         $this->assertSame(1, count(array_keys($keys, 'user_verification', true)));
         $this->assertContains('identity', $keys);
         $this->assertContains('passkey_credential', $keys);
+        $this->assertContains('webauthn_rp', $keys);
         $this->assertContains('user_merge', $keys);
         $this->assertContains('oauth_provider', $keys);
         $this->assertContains('legal_acceptance_export', $keys);
         $this->assertNotContains('verifier_circle', $keys);
-        $this->assertCount(30, $keys);
+        $this->assertCount(31, $keys);
     }
 
     public function testAuthSelectsCopyWithItsAssignmentDependencyAndCoreDoesNot(): void

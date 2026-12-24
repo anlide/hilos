@@ -81,6 +81,7 @@ use Hilos\Database\View\Collection\UserRenames as DbCollectionUserRenames;
 use Hilos\Database\View\Collection\Users as DbCollectionUsers;
 use Hilos\Database\View\Collection\UserVerifications as DbCollectionUserVerifications;
 use Hilos\Database\View\Collection\VerifierCircleMembers as DbCollectionVerifierCircleMembers;
+use Hilos\Database\View\Collection\WebauthnRps as DbCollectionWebauthnRps;
 use Hilos\Database\View\Collection\AccountOperationResults as DbCollectionAccountOperationResults;
 use Hilos\Database\View\Item\Identity;
 use Hilos\Database\View\Item\PasskeyCredential;
@@ -116,6 +117,7 @@ final class FrameworkExtensionMountTest extends TestCase
         HilosDbContext::verifications => DbCollectionUserVerifications::class,
         HilosDbContext::registrationReservations => DbCollectionRegistrationReservations::class,
         HilosDbContext::passkeyCredentials => DbCollectionPasskeyCredentials::class,
+        HilosDbContext::webauthnRps => DbCollectionWebauthnRps::class,
         HilosDbContext::sessions => DbCollectionSessions::class,
         HilosDbContext::notifications => DbCollectionNotifications::class,
         HilosDbContext::notificationDeliveries => DbCollectionNotificationDeliveries::class,

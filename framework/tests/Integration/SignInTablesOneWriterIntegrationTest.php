@@ -61,8 +61,8 @@ final class SignInTablesOneWriterIntegrationTest extends HilosSessionIntegration
     protected function setUp(): void
     {
         parent::setUp();
-        self::verificationTable(down: true);
-        self::verificationTable(down: false);
+        self::libraryTables(down: true);
+        self::libraryTables(down: false);
         $this->previousAppClass = Hilos::appClass();
         SignInTablesTestHilos::initBrowser();
         $this->previousRouter = Hilos::$sr;
@@ -88,7 +88,7 @@ final class SignInTablesOneWriterIntegrationTest extends HilosSessionIntegration
         Hilos::$sr = $this->previousRouter;
         putenv(EnvConstants::HILOS_VERIFICATION_RESEND_COOLDOWN_SEC->name
             . ($this->previousCooldown === false ? '' : '=' . $this->previousCooldown));
-        self::verificationTable(down: true);
+        self::libraryTables(down: true);
         parent::tearDown();
     }
 
@@ -260,6 +260,23 @@ final class SignInTablesOneWriterIntegrationTest extends HilosSessionIntegration
     }
 
     /**
+     * The table of the passkey domain comes with the sign-in feature, so a project without it records nothing (HIL-2819).
+     *
+     * @throws HilosException When the library starts
+     */
+    public function testOnlyAProjectWithAuthRecordsThePasskeyDomain(): void
+    {
+        $signInApp = Hilos::appClass();
+        Hilos::initBrowser();
+        $this->users->onStart();
+        self::assertSame([], Database::sql('SELECT `rp_id` FROM `hilos_webauthn_rp`')->rows());
+
+        $signInApp::initBrowser();
+        $this->users->onStart();
+        self::assertSame([['rp_id' => 'localhost']], Database::sql('SELECT `rp_id` FROM `hilos_webauthn_rp`')->rows());
+    }
+
+    /**
      * @param string $session Browser requesting the code
      * @param ?array<string, string> $accepted Consent boundary map
      * @return AuthCodeMintedSignalData Library's self-contained order
@@ -320,13 +337,18 @@ final class SignInTablesOneWriterIntegrationTest extends HilosSessionIntegration
     }
 
     /**
-     * @param bool $down Whether to remove the verification table
-     * @throws HilosException When the stub statement fails
+     * Raises or drops the tables the users library needs beside the session base's: its codes, and what its start reads.
+     *
+     * @param bool $down Whether to remove the tables
+     * @throws HilosException When a stub statement fails
      */
-    private static function verificationTable(bool $down): void
+    private static function libraryTables(bool $down): void
     {
-        $stub = $down ? 'create_hilos_user_verification_down.sql' : 'create_hilos_user_verification.sql';
-        Database::sqlRun((string)file_get_contents(dirname(__DIR__, 2) . '/backend/Database/Migration/Stub/' . $stub));
+        // external-boundary: the up stub has no suffix in its file name
+        $suffix = $down ? '_down' : '';
+        foreach (['hilos_user_verification', 'hilos_passkey_credential', 'hilos_webauthn_rp'] as $table) {
+            Database::sqlRun((string)file_get_contents(dirname(__DIR__, 2) . "/backend/Database/Migration/Stub/create_{$table}{$suffix}.sql"));
+        }
     }
 }
 

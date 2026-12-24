@@ -197,12 +197,13 @@ services:
       # (chat.test + ws.chat.test, HIL-2559). Other specs reach chat-nginx-test,
       # which does not match this domain and stays host-only.
       - HILOS_SESSION_COOKIE_DOMAIN=chat.test
-      # WebAuthn / passkey (HIL-284): pin the Relying Party to the in-network e2e
-      # host so passkey.spec.ts's round-trip verifies. The runner reaches the app
-      # as https://chat-nginx-test, so the browser scopes the credential to that RP
-      # id and sends that origin in clientDataJSON; the daemon matches rpId hash and
-      # origin exactly, and the defaults (localhost / http://localhost) reject it.
-      - HILOS_WEBAUTHN_RP_ID=chat-nginx-test
+      # WebAuthn / passkey (HIL-284): the runner reaches the app as
+      # https://chat-nginx-test, so the browser scopes a device key to that host
+      # and sends that origin in clientDataJSON; the daemon matches both exactly.
+      # Nothing pins the Relying Party id: it is the host of the first
+      # HILOS_ORIGINS entry in test-origins.env, recorded in the database when the
+      # daemon first starts on it (HIL-2819). The allowed origin is still set
+      # here, because its default (http://localhost) rejects the runner.
       - HILOS_WEBAUTHN_ORIGIN=https://chat-nginx-test
       - HILOS_WEBAUTHN_CHALLENGE_SECRET=e2e-webauthn-challenge-secret
       # Mail (HIL-558): the email delivery channel sends over SMTP to the stand's

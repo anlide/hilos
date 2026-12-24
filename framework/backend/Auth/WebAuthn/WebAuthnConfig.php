@@ -8,6 +8,7 @@ use Hilos\Auth\AuthenticatorName;
 use Hilos\Constants\EnvConstants;
 use Hilos\Environment\Exception\EnvException;
 use Hilos\Hilos;
+use Hilos\HilosException;
 
 /**
  * The fully-resolved WebAuthn configuration for the passkey ceremonies (HIL-284).
@@ -17,8 +18,10 @@ use Hilos\Hilos;
  * the challenge lifetime and HMAC secret backing the stateless challenge token,
  * and the user-verification / timeout hints echoed into the client publicKey
  * options. The Relying Party name (`rpName`) comes from {@see AuthenticatorName}
- * and outside production carries the environment. Values come from env
- * (`HILOS_WEBAUTHN_*`) via {@see fromEnv()}; tests build one directly.
+ * and outside production carries the environment. The Relying Party id (`rpId`)
+ * is the domain recorded in the database ({@see WebAuthnRpIdResolver}); the other
+ * values come from env (`HILOS_WEBAUTHN_*`). {@see fromEnv()} puts them together;
+ * tests build one directly.
  * `challengeSecret` is env-only and never synced to a client.
  */
 final readonly class WebAuthnConfig
@@ -48,18 +51,22 @@ final readonly class WebAuthnConfig
     }
 
     /**
-     * Builds the configuration from the `HILOS_WEBAUTHN_*` environment values.
+     * Builds the configuration from the recorded Relying Party id and the `HILOS_WEBAUTHN_*` environment values.
+     *
+     * Reads only: an id not recorded yet is answered as the users library will record it, and is not written here.
      *
      * The origin list is the comma-separated `HILOS_WEBAUTHN_ORIGIN` split and
      * trimmed, dropping empties so a trailing comma cannot admit a blank origin.
      *
      * @return self Resolved configuration
-     * @throws EnvException When a WebAuthn env value is missing from the catalog or has the wrong type
+     * @throws EnvException When a WebAuthn env value is missing from the catalog or has the wrong type, or the
+     *     installation's own address or environment cannot be read
+     * @throws HilosException When the recorded Relying Party id cannot be read
      */
     public static function fromEnv(): self
     {
         return new self(
-            Hilos::$env[EnvConstants::HILOS_WEBAUTHN_RP_ID]->string(),
+            WebAuthnRpIdResolver::resolveFromEnv(),
             AuthenticatorName::fromEnv(),
             self::parseOrigins(Hilos::$env[EnvConstants::HILOS_WEBAUTHN_ORIGIN]->string()),
             Hilos::$env[EnvConstants::HILOS_WEBAUTHN_CHALLENGE_TTL_SEC]->int(),

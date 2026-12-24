@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Hilos\Database\Context;
 
 use Hilos\Auth\Session\SessionCarrier;
+use Hilos\Auth\WebAuthn\WebAuthnConfig;
 use Hilos\Core\Agent\AbstractAgent;
 use Hilos\Core\Browser\Context\BrowserContext;
 use Hilos\Core\Feature\HilosFeature;
@@ -104,6 +105,7 @@ use Hilos\Users\AccountStandingResolver;
 use Hilos\Users\AdminAudience;
 use Hilos\Database\View\Collection\UserVerifications as DbCollectionUserVerifications;
 use Hilos\Database\View\Collection\VerifierCircleMembers as DbCollectionVerifierCircleMembers;
+use Hilos\Database\View\Collection\WebauthnRps as DbCollectionWebauthnRps;
 use Hilos\Database\Actions\Collection\AccessLogEntriesActions;
 use Hilos\Database\Actions\Collection\AccountDeletionsActions;
 use Hilos\Database\Actions\Collection\ChangeLogBatchesActions;
@@ -146,6 +148,7 @@ use Hilos\Database\Actions\Collection\UserPhotosActions;
 use Hilos\Database\Actions\Collection\UserRenamesActions;
 use Hilos\Database\Actions\Collection\UsersActions;
 use Hilos\Database\Actions\Collection\VerifierCircleMembersActions;
+use Hilos\Database\Actions\Collection\WebauthnRpsActions;
 use Hilos\Database\Actions\Item\AccountDeletionActions;
 use Hilos\Database\Actions\Item\ChangeLogBatchActions;
 use Hilos\Database\Actions\Item\ChangeLogReceiptActions;
@@ -177,6 +180,7 @@ use Hilos\Database\Actions\Item\StatusSubscriberActions;
 use Hilos\Database\Actions\Item\UserActions;
 use Hilos\Database\Actions\Item\UserRenameActions;
 use Hilos\Database\Actions\Item\VerifierCircleMemberActions;
+use Hilos\Database\Actions\Item\WebauthnRpActions;
 use Hilos\Database\Exception\InvalidMountedCollectionException;
 
 /**
@@ -197,6 +201,7 @@ use Hilos\Database\Exception\InvalidMountedCollectionException;
  * @property-read DbCollectionUserVerifications $verifications
  * @property-read DbCollectionRegistrationReservations $registrationReservations
  * @property-read DbCollectionPasskeyCredentials $passkeyCredentials
+ * @property-read DbCollectionWebauthnRps $webauthnRps Domain this installation registers passkeys under
  * @property-read DbCollectionSessions $sessions
  * @property-read DbCollectionUsers $users
  * @property-read DbCollectionUserRenames $userRenames
@@ -283,6 +288,7 @@ abstract class HilosDbContext extends DbContext
     public const string registrationReservation = 'registrationReservation';
     public const string passkeyCredentials = 'passkeyCredentials';
     public const string passkeyCredential = 'passkeyCredential';
+    public const string webauthnRps = 'webauthnRps';
     public const string sessions = 'sessions';
     public const string session = 'session';
     public const string users = 'users';
@@ -482,6 +488,13 @@ abstract class HilosDbContext extends DbContext
             Objects::LAZY_STRATEGY_KEY,
             DbCollectionPasskeyCredentials::class,
             itemActions: PasskeyCredentialActions::class,
+        );
+        $this->mountFramework(
+            self::webauthnRps,
+            Objects::LAZY_STRATEGY_NONE,
+            DbCollectionWebauthnRps::class,
+            WebauthnRpsActions::class,
+            WebauthnRpActions::class,
         );
         $this->mountFramework(
             self::sessions,
@@ -949,6 +962,11 @@ abstract class HilosDbContext extends DbContext
      * write would reach only the worker that made it, and the guard elsewhere would go on judging
      * by the request or the acceptance that was there before.
      *
+     * The passkey domain (HIL-2819) is read wherever the WebAuthn configuration is resolved
+     * ({@see WebAuthnConfig::fromEnv()}), a static reader named by no page and no agent. The users
+     * library writes its one row, on whichever node it runs, and every other process has to answer
+     * with the same domain from then on.
+     *
      * Named rather than counted: what is here is what the framework is known to read that way,
      * and a seam this list forgets shows up as a refused read rather than as a stale row.
      *
@@ -973,6 +991,7 @@ abstract class HilosDbContext extends DbContext
             self::languages,
             self::locales,
             self::countries,
+            self::webauthnRps,
         ];
     }
 

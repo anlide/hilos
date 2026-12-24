@@ -168,6 +168,7 @@ use Hilos\Auth\Verification\VerificationSweepCommandConstants;
 use Hilos\Auth\Verification\VerificationEndPauseCommandConstants;
 use Hilos\Auth\Verification\VerificationSweepSettings;
 use Hilos\Auth\Verification\VerificationSweeper;
+use Hilos\Auth\WebAuthn\WebAuthnRpIdResolver;
 use Hilos\Constants\CliCommands;
 use Hilos\Constants\ErrorConstants;
 use Hilos\Constants\EnvConstants;
@@ -199,6 +200,7 @@ use Hilos\Core\Router\SignalDataInterface;
 use Hilos\Core\Router\SignalSource;
 use Hilos\Core\TruthSource\TruthSourceOperation;
 use Hilos\Core\TruthSource\TruthSourceOperations;
+use Hilos\Core\TruthSource\TruthSourceRegistry;
 use Hilos\Database\Context\HilosDbContext;
 use Hilos\Database\Database;
 use Hilos\Database\DatabaseException;
@@ -365,6 +367,11 @@ abstract class AbstractUsersLibraryAgent extends AbstractAgent
      * (owner's decision, 2026-10-10). This library judges the upload and the file, and finishes
      * after the write.
      *
+     * The domain passkeys are registered under is one row of the whole installation (HIL-2819).
+     * This library mints the keys, so it records the domain, and records another one when the
+     * database is opened in another environment ({@see ensureStoredWebAuthnRpId()}). It never
+     * removes the row.
+     *
      * @var array<string, list<TruthSourceOperation>>
      */
     public const array OWNS_DB = [
@@ -373,6 +380,7 @@ abstract class AbstractUsersLibraryAgent extends AbstractAgent
         HilosDbContext::verifications => TruthSourceOperation::ALL,
         HilosDbContext::registrationReservations => TruthSourceOperation::ALL,
         HilosDbContext::passkeyCredentials => [TruthSourceOperation::Add],
+        HilosDbContext::webauthnRps => [TruthSourceOperation::Add, TruthSourceOperation::Update],
         HilosDbContext::accountDeletions => [TruthSourceOperation::Add],
         HilosDbContext::legalAcceptances => [TruthSourceOperation::Add],
     ];
@@ -886,12 +894,14 @@ abstract class AbstractUsersLibraryAgent extends AbstractAgent
     }
 
     /**
-     * Arms the second-factor removal and registration-hold sweeps (HIL-494, HIL-1411).
+     * Arms the second-factor removal and registration-hold sweeps (HIL-494, HIL-1411) and records
+     * the passkey domain this installation has none on record for (HIL-2819).
      *
      * Never run rather than just run: removals whose time came while no library held the table
      * are the ones waiting longest, and the first tick carries them out.
      *
      * @throws CronRuleNameException When a sweep rule name does not match framework origin
+     * @throws HilosException When the passkey domain cannot be resolved or recorded
      */
     public function onStart(): void
     {
@@ -903,6 +913,25 @@ abstract class AbstractUsersLibraryAgent extends AbstractAgent
         $rule->lastRun = 0.0;
         $this->secondFactorResetSweepRule = $rule;
         $this->armReservationSweep();
+        $this->ensureStoredWebAuthnRpId();
+    }
+
+    /**
+     * Records the domain passkeys are registered under, when this environment has none on record.
+     *
+     * Does nothing in a project without the AUTH feature, which is what brings the table, in a process
+     * without a database or an environment, or where this library holds no claim on the record.
+     *
+     * @throws HilosException When the domain cannot be resolved, or the database refuses the write
+     */
+    public function ensureStoredWebAuthnRpId(): void
+    {
+        if (!Hilos::hasFeature(HilosFeature::AUTH) || Hilos::$db === null || Hilos::$env === null
+            || !TruthSourceRegistry::hasCreateSource(HilosDbContext::webauthnRps)) {
+            return;
+        }
+
+        WebAuthnRpIdResolver::ensureStored();
     }
 
     /**

@@ -1244,13 +1244,15 @@ final class MainPagePasswordResetTest extends IntegrationTestCase
             RtTruthSourceRegistry::register($collection, TruthSourceKeys::all(), $agent->getId());
         }
 
+        // Set before the library starts, because its start records the passkey domain: a case
+        // that ended on a refused action leaves the holder's id behind it.
+        ExecutionContext::setCurrentAgentId(self::TEST_AGENT_ID);
+
         // Built here rather than on first dispatch: onStart() is what lays down the
         // library's own narrower claim, and a claim that arrives after the first write
         // proves nothing.
         $this->usersLibrary();
         Hilos::$rt->connections->actions->clear();
-
-        ExecutionContext::setCurrentAgentId(self::TEST_AGENT_ID);
 
         Hilos::initSignalRouter(new ChatSignalRouter());
         Hilos::initBrowser();

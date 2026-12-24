@@ -127,7 +127,7 @@ final class PasskeyCommands extends AbstractLibraryCommands
         $acting = $this->confirmedUser($acceptKey, StepUpOperationKey::ADD_SIGN_IN_METHOD);
         AccountMergeAccess::requireProtectionChange($acting->userId);
 
-        $config = WebAuthnConfig::fromEnv();
+        $config = $this->config();
         $challenge = new WebAuthnChallengeSigner($config->challengeSecret)->issue(
             WebAuthnChallengeSigner::PURPOSE_REGISTER,
             $acting->sessionToken,
@@ -189,7 +189,7 @@ final class PasskeyCommands extends AbstractLibraryCommands
         $acting = $this->confirmedUser($acceptKey, StepUpOperationKey::ADD_SIGN_IN_METHOD);
         AccountMergeAccess::requireProtectionChange($acting->userId);
 
-        $config = WebAuthnConfig::fromEnv();
+        $config = $this->config();
         try {
             $claims = new WebAuthnChallengeSigner($config->challengeSecret)->verify(
                 $dto->signedChallenge,
@@ -296,7 +296,7 @@ final class PasskeyCommands extends AbstractLibraryCommands
             }
         }
 
-        $config = WebAuthnConfig::fromEnv();
+        $config = $this->config();
         $challenge = new WebAuthnChallengeSigner($config->challengeSecret)->issue(
             $normalized !== null ? WebAuthnChallengeSigner::PURPOSE_NEW_ACCOUNT_PROVEN : WebAuthnChallengeSigner::PURPOSE_NEW_ACCOUNT_UNPROVEN,
             $acting->sessionToken,
@@ -370,7 +370,7 @@ final class PasskeyCommands extends AbstractLibraryCommands
     {
         $acting = $this->acting($acceptKey);
 
-        $config = WebAuthnConfig::fromEnv();
+        $config = $this->config();
         try {
             $claims = new WebAuthnChallengeSigner($config->challengeSecret)->verifyOneOf(
                 $dto->signedChallenge,
@@ -479,7 +479,7 @@ final class PasskeyCommands extends AbstractLibraryCommands
     ): void {
         $acting = $this->acting($acceptKey);
 
-        $config = WebAuthnConfig::fromEnv();
+        $config = $this->config();
         $challenge = new WebAuthnChallengeSigner($config->challengeSecret)->issue(
             WebAuthnChallengeSigner::PURPOSE_LOGIN,
             $acting->sessionToken,
@@ -546,7 +546,7 @@ final class PasskeyCommands extends AbstractLibraryCommands
     {
         $acting = $this->acting($acceptKey);
 
-        $config = WebAuthnConfig::fromEnv();
+        $config = $this->config();
         try {
             $claims = new WebAuthnChallengeSigner($config->challengeSecret)->verify(
                 $dto->signedChallenge,
@@ -636,7 +636,7 @@ final class PasskeyCommands extends AbstractLibraryCommands
      */
     public function stepUpOptions(ActingSession $acting): array
     {
-        $config = WebAuthnConfig::fromEnv();
+        $config = $this->config();
         $challenge = new WebAuthnChallengeSigner($config->challengeSecret)->issue(
             WebAuthnChallengeSigner::PURPOSE_STEP_UP,
             $acting->sessionToken,
@@ -678,7 +678,7 @@ final class PasskeyCommands extends AbstractLibraryCommands
      */
     public function askStepUpUse(ActingSession $acting, StepUpPasskeyAnswer $answer, string $operation): void
     {
-        $config = WebAuthnConfig::fromEnv();
+        $config = $this->config();
         try {
             $claims = new WebAuthnChallengeSigner($config->challengeSecret)->verify(
                 $answer->signedChallenge,
@@ -755,6 +755,22 @@ final class PasskeyCommands extends AbstractLibraryCommands
             action: $this->library->runningAction(),
             successMessage: null,
         ));
+    }
+
+    /**
+     * Resolves the configuration a ceremony runs on, with the passkey domain recorded first.
+     *
+     * The library records the domain on its start; asking again covers a database that was restored
+     * or emptied under a running library, so no key is minted under a domain nobody recorded.
+     *
+     * @return WebAuthnConfig Resolved WebAuthn configuration
+     * @throws HilosException When the WebAuthn env config or the passkey domain cannot be read or recorded
+     */
+    private function config(): WebAuthnConfig
+    {
+        $this->library->ensureStoredWebAuthnRpId();
+
+        return WebAuthnConfig::fromEnv();
     }
 
     /**

@@ -882,7 +882,7 @@ final class StepUpIntegrationTest extends HilosSessionIntegrationTestCase
         );
         $settings = [
             EnvConstants::HILOS_WEBAUTHN_CHALLENGE_SECRET->name => 'step-up-wire-test-key',
-            EnvConstants::HILOS_WEBAUTHN_RP_ID->name => 'example.test',
+            EnvConstants::HILOS_ORIGINS->name => 'https://example.test',
             EnvConstants::HILOS_WEBAUTHN_USER_VERIFICATION->name => 'preferred',
             EnvConstants::HILOS_WEBAUTHN_TIMEOUT_MS->name => '60000',
             EnvConstants::HILOS_WEBAUTHN_CHALLENGE_TTL_SEC->name => '300',
@@ -1101,7 +1101,7 @@ final class StepUpIntegrationTest extends HilosSessionIntegrationTestCase
     }
 
     /**
-     * Raises or drops the two auth tables the session integration base does not otherwise need.
+     * Raises or drops the auth tables the session integration base does not otherwise need.
      *
      * @param bool $down Drop tables when true, create them when false
      * @throws DatabaseException When a stub statement fails
@@ -1109,8 +1109,8 @@ final class StepUpIntegrationTest extends HilosSessionIntegrationTestCase
     private static function runExtraStubs(bool $down): void
     {
         $tables = $down
-            ? ['hilos_passkey_credential', 'hilos_user_verification']
-            : ['hilos_user_verification', 'hilos_passkey_credential'];
+            ? ['hilos_webauthn_rp', 'hilos_passkey_credential', 'hilos_user_verification']
+            : ['hilos_user_verification', 'hilos_passkey_credential', 'hilos_webauthn_rp'];
         // external-boundary: the up stub has no suffix in its file name
         $suffix = $down ? '_down' : '';
         foreach ($tables as $table) {

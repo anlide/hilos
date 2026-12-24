@@ -39,11 +39,12 @@ import { readRegisterCode } from '../../../../../framework/frontend/scripts/mail
 // The virtual authenticator (ctap2/internal, resident key, user-verified) is
 // attached over CDP and auto-approves presence/UV, so the ceremony completes with
 // no OS prompt. The crypto itself is unit-covered (framework Auth/WebAuthn); this
-// file is the UI-driven cross-surface flow. It relies on the daemon's
-// HILOS_WEBAUTHN_RP_ID / _ORIGIN matching the e2e host (tasks-nginx-test, set in
-// demo/tasks/docker/docker-compose.test.yml): the authenticator scopes the
-// credential to the RP id and the server matches clientDataJSON's origin exactly,
-// so a mismatch fails the ceremony before its assertion is accepted.
+// file is the UI-driven cross-surface flow. It relies on the daemon's RP id and
+// HILOS_WEBAUTHN_ORIGIN matching the e2e host (tasks-nginx-test): the RP id is the
+// host of the first HILOS_ORIGINS entry in demo/tasks/docker/test-origins.env, the
+// origin is set in demo/tasks/docker/docker-compose.test.yml. The authenticator
+// scopes the credential to the RP id and the server matches clientDataJSON's
+// origin exactly, so a mismatch fails the ceremony before its assertion is accepted.
 //
 // CDP cannot vary the authenticator's algorithms or show an OS chooser. All
 // creation legs judge the actual request against the promised platform table
@@ -84,8 +85,8 @@ import { readRegisterCode } from '../../../../../framework/frontend/scripts/mail
 //
 // One test walks both: the account is started on a key, signed out, and opened
 // again by the same key from an empty field. The virtual authenticator is
-// attached over CDP and scoped to this stand's RP id (HILOS_WEBAUTHN_RP_ID in
-// demo/tasks/docker/docker-compose.test.yml).
+// attached over CDP and scoped to this stand's RP id (the host of the first
+// HILOS_ORIGINS entry in demo/tasks/docker/test-origins.env).
 
 test('adds a compatible key once, reopens the chooser and signs in without an address', async ({
   page,

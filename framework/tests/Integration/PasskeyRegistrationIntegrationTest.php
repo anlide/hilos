@@ -12,25 +12,42 @@ use Hilos\Auth\Library\AbstractSessionsLibraryAgent;
 use Hilos\Auth\Library\AbstractUsersLibraryAgent;
 use Hilos\Auth\Library\Command\AuthMessages;
 use Hilos\Auth\Library\DTO\CompleteRegistrationPasskeyActionDTO;
+use Hilos\Auth\Library\DTO\PasskeyDiscoverableLoginOptionsActionDTO;
+use Hilos\Auth\Library\DTO\PasskeyLoginConfirmActionDTO;
+use Hilos\Auth\Library\DTO\PasskeyRegisterConfirmActionDTO;
+use Hilos\Auth\Library\DTO\PasskeyRegisterOptionsActionDTO;
 use Hilos\Auth\Library\DTO\RegistrationPasskeyOptionsActionDTO;
 use Hilos\Auth\Registration\RegistrationReservationService;
 use Hilos\Auth\Session\DTO\SessionStateSignalData;
 use Hilos\Auth\Session\SessionAck;
+use Hilos\Auth\StepUp\StepUpOperationKey;
+use Hilos\Auth\StepUp\StepUpSettingsCatalog;
 use Hilos\Auth\WebAuthn\Base64Url;
+use Hilos\Auth\WebAuthn\ClientData;
 use Hilos\Auth\WebAuthn\DTO\PasskeyOptionsSignalData;
+use Hilos\Auth\WebAuthn\WebAuthnConfig;
+use Hilos\Constants\AppEnv;
 use Hilos\Constants\EnvConstants;
 use Hilos\Constants\HilosSignalConstants;
+use Hilos\Constants\TimeConstants;
 use Hilos\Core\Exception\ValidationException;
 use Hilos\Core\Feature\Definition\AuthFeature;
+use Hilos\Core\Feature\HilosFeature;
 use Hilos\Core\Router\AgentSignalData;
+use Hilos\Core\Router\SignalDataInterface;
 use Hilos\Core\Router\SignalRouter;
 use Hilos\Core\Router\WebSocketSignalData;
+use Hilos\Core\Source\SourceChange;
 use Hilos\Core\Source\SourceChangeBus;
+use Hilos\Core\Source\SourceChangeProvenance;
+use Hilos\Core\Source\SourceMirrorSubscriberInterface;
 use Hilos\Core\Source\Subscriber\ViewCacheSubscriber;
+use Hilos\Core\Table\Mutation\TableMutationType;
 use Hilos\Database\Context\HilosDbContext;
 use Hilos\Database\Database;
 use Hilos\Database\DatabaseConnectionDefaults;
 use Hilos\Database\DatabaseException;
+use Hilos\Database\DbSyncApplicator;
 use Hilos\Database\Exception\DatabaseConnectionException;
 use Hilos\Database\Exception\SqlConnection\CantConnectToMysqlServerException;
 use Hilos\Database\Identity\IdentityType;
@@ -48,12 +65,16 @@ use Hilos\Runtime\State\Collection\HilosSessionConnections;
 use Hilos\Runtime\State\Item\HilosOAuthTrip as StateHilosOAuthTrip;
 use Hilos\Runtime\State\Item\HilosSessionConnection;
 use Hilos\Runtime\State\Item\HilosSessionRotation as StateHilosSessionRotation;
+use Hilos\Runtime\State\Item\ProtectedModeRuntime;
 use Hilos\Runtime\State\Item\RecoveryWaiter as StateRecoveryWaiter;
 use Hilos\Runtime\State\Item\RegistrationWaiter as StateRegistrationWaiter;
 use Hilos\Runtime\View\Context\RtContext;
 use Hilos\Tests\Unit\Auth\Method\Fixtures\AuthMethodTestSettings;
 use Hilos\Tests\Unit\Auth\WebAuthn\WebAuthnTestVectors;
 use Hilos\TruthSource\RtTruthSourceRegistry;
+use Hilos\Users\DTO\PasskeyIdentityAddData;
+use Hilos\Users\DTO\UserIdentityAddSignalData;
+use Hilos\Users\DTO\UserPasskeyUseSignalData;
 use Hilos\Utils\Helpers\RandomHelper;
 use Hilos\Utils\Helpers\TimeHelper;
 
@@ -72,6 +93,10 @@ use Hilos\Utils\Helpers\TimeHelper;
  * while the installation allows it; a taken address or number turns the door into sign-in; a
  * road chosen by the first submit is not chosen again by the second; and a failure at the key
  * leaves nothing behind - before the landing, and inside it.
+ *
+ * The domain the keys are registered under is pinned here too (HIL-2819), because it is a row the
+ * same library writes on its start and before a ceremony: a moved or upgraded installation keeps
+ * the domain its keys answer to, and a copy opened in another environment takes its own.
  */
 final class PasskeyRegistrationIntegrationTest extends HilosSessionIntegrationTestCase
 {
@@ -88,11 +113,25 @@ final class PasskeyRegistrationIntegrationTest extends HilosSessionIntegrationTe
 
     private const string ACCEPT_KEY = 'accept-passkey-registration';
 
+    /** Tab of the same browser opened once the person is signed in. */
+    private const string SIGNED_IN_ACCEPT_KEY = 'accept-passkey-profile';
+
     /** Challenge secret the options are signed with here; the stand's env leaves it empty. */
     private const string CHALLENGE_SECRET = 'passkey-registration-test-secret';
 
     /** Origin the ceremony runs on - the env catalog's default, the one the verifier allows. */
     private const string ORIGIN = 'http://localhost';
+
+    /** Addresses of the installation in the cases about the passkey domain, and the domain the first one gives. */
+    private const string OLD_ORIGIN = 'https://old.example.org';
+    private const string OLD_DOMAIN = 'old.example.org';
+    private const string NEW_ORIGIN = 'https://new.example.net:8443';
+
+    /** Variable that named the domain before HIL-2819; out of the env catalog, so it has no constant. */
+    private const string RETIRED_DOMAIN_VARIABLE = 'HILOS_WEBAUTHN_RP_ID';
+
+    /** Seconds a seeded step-up confirmation stands; longer than any case runs. */
+    private const int CONFIRMED_FOR_SECONDS = 900;
 
     /** A browser of the kind the profile names a key after. */
     private const string USER_AGENT = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 '
@@ -126,6 +165,9 @@ final class PasskeyRegistrationIntegrationTest extends HilosSessionIntegrationTe
     private PasskeyRegistrationTestHolder $holder;
 
     private PasskeyRegistrationTestLibrary $library;
+
+    /** Address the browser has open; {@see serveAt()} opens another one. */
+    private string $origin = self::ORIGIN;
 
     /**
      * @throws DatabaseException When a stub statement or the schema reset fails
@@ -671,6 +713,210 @@ final class PasskeyRegistrationIntegrationTest extends HilosSessionIntegrationTe
     }
 
     /**
+     * A fresh installation records the host of its first address on the library's start, and runs all four ceremonies under it.
+     *
+     * The options name the domain to the browser; the confirmations accept a key only when its
+     * authenticator data carry SHA-256 of the same domain.
+     *
+     * @throws HilosException When a command or a lookup fails
+     */
+    public function testAFreshInstallationRunsEveryCeremonyUnderTheHostOfItsFirstAddress(): void
+    {
+        $this->serveAt(self::OLD_ORIGIN . ',' . self::NEW_ORIGIN, self::OLD_ORIGIN);
+        self::assertSame([], self::domainRows());
+
+        $this->library->onStart();
+
+        $this->assertDomainOnRecord(self::OLD_DOMAIN);
+        $vectors = new WebAuthnTestVectors(self::OLD_DOMAIN);
+        $credentialId = random_bytes(20);
+        self::assertSame(self::OLD_DOMAIN, $this->registerKey($vectors, $credentialId)->publicKeyOptions['rp']['id']);
+        $userId = $this->theOnlyUser();
+        self::assertSame(self::OLD_DOMAIN, $this->assertSignsIn($vectors, $credentialId, $userId)->publicKeyOptions['rpId']);
+
+        Hilos::$db->sessions->findByToken(self::SESSION_TOKEN)?->actions->bindUser($userId);
+        Hilos::$rt->sessionConnectionsSource()?->add(
+            PasskeyRegistrationTestConnection::create(self::SIGNED_IN_ACCEPT_KEY, $userId, self::SESSION_TOKEN),
+        );
+        Hilos::$setting = new SettingsAccessor(StepUpSettingsCatalog::class);
+        Hilos::$db->stepUps->actions->confirm(
+            ProtectedModeRuntime::hashSessionToken(self::SESSION_TOKEN),
+            $userId,
+            StepUpOperationKey::ADD_SIGN_IN_METHOD,
+            TimeHelper::nowMs() + self::CONFIRMED_FOR_SECONDS * TimeConstants::MS_PER_SECOND,
+        );
+        self::assertNull($this->library->onAgentAction(
+            self::SIGNED_IN_ACCEPT_KEY,
+            HilosSignalConstants::HILOS_PASSKEY_REGISTER_OPTIONS,
+            new PasskeyRegisterOptionsActionDTO(),
+        ));
+        $options = $this->queuedOptions();
+        self::assertSame(self::OLD_DOMAIN, $options?->publicKeyOptions['rp']['id']);
+        $secondId = random_bytes(20);
+        [$attestationObject, $clientDataJson] = $this->attest($options, new WebAuthnTestVectors(self::OLD_DOMAIN), $secondId);
+        self::assertNull($this->library->onAgentAction(
+            self::SIGNED_IN_ACCEPT_KEY,
+            HilosSignalConstants::HILOS_PASSKEY_REGISTER_CONFIRM,
+            new PasskeyRegisterConfirmActionDTO($options->signedChallenge, $attestationObject, $clientDataJson, ['internal'], self::USER_AGENT),
+        ));
+        $added = $this->queuedAsk(HilosSignalConstants::HILOS_USER_IDENTITY_ADD);
+        self::assertInstanceOf(UserIdentityAddSignalData::class, $added, 'The second key passed its check');
+        self::assertInstanceOf(PasskeyIdentityAddData::class, $added->identity);
+        self::assertSame(Base64Url::encode($secondId), $added->identity->credentialId);
+    }
+
+    /**
+     * An installation that moved to another address keeps the recorded domain, and a key made before the move signs in after it.
+     *
+     * The first reader after the move is a process that writes nothing: it answers off the row.
+     *
+     * @throws HilosException When a command or a lookup fails
+     */
+    public function testAMovedInstallationKeepsTheDomainItsKeysAnswerTo(): void
+    {
+        $this->serveAt(self::OLD_ORIGIN, self::OLD_ORIGIN);
+        $this->library->onStart();
+        $vectors = new WebAuthnTestVectors(self::OLD_DOMAIN);
+        $credentialId = random_bytes(20);
+        $this->registerKey($vectors, $credentialId);
+
+        $this->serveAt(self::NEW_ORIGIN, self::NEW_ORIGIN);
+        Hilos::$db->forgetLoadedDataForTest();
+        self::assertCeremoniesRunUnder(self::OLD_DOMAIN);
+        $this->restartLibrary();
+
+        $this->assertDomainOnRecord(self::OLD_DOMAIN);
+        $options = $this->assertSignsIn($vectors, $credentialId, $this->theOnlyUser());
+        self::assertSame(self::OLD_DOMAIN, $options->publicKeyOptions['rpId']);
+        $this->assertDomainOnRecord(self::OLD_DOMAIN);
+    }
+
+    /**
+     * An installation upgraded with keys already registered records the domain it was configured by, and needs the variable no more.
+     *
+     * @throws HilosException When a command or a lookup fails
+     */
+    public function testAnUpgradedInstallationRecordsTheDomainItsKeysWereRegisteredUnder(): void
+    {
+        $configured = 'example.org';
+        $this->serveAt(self::OLD_ORIGIN, self::OLD_ORIGIN);
+        putenv(self::RETIRED_DOMAIN_VARIABLE . '=' . $configured);
+        $vectors = new WebAuthnTestVectors($configured);
+        $credentialId = random_bytes(20);
+        $identity = Hilos::$db->identities->createPasskeyIdentity(self::RIVAL_USER_ID, Base64Url::encode($credentialId));
+        Hilos::$db->passkeyCredentials->createFromRegistration(
+            (int)$identity->id, self::RIVAL_USER_ID, Base64Url::encode($credentialId), $vectors->publicKeyPem, $vectors->algorithm,
+            0, 'internal', null, 'handle-before-the-upgrade', null,
+        );
+
+        $this->library->onStart();
+        $this->assertDomainOnRecord($configured);
+
+        putenv(self::RETIRED_DOMAIN_VARIABLE);
+        $this->serveAt(self::NEW_ORIGIN, self::NEW_ORIGIN);
+        $this->restartLibrary();
+
+        $this->assertDomainOnRecord($configured);
+        self::assertSame($configured, $this->assertSignsIn($vectors, $credentialId, self::RIVAL_USER_ID)->publicKeyOptions['rpId']);
+    }
+
+    /**
+     * An installation without a single key takes the domain of its address, whatever the retired variable still says.
+     *
+     * @throws HilosException When the library cannot start or the record cannot be read
+     */
+    public function testAnInstallationWithoutKeysIgnoresTheRetiredVariable(): void
+    {
+        $this->serveAt(self::OLD_ORIGIN, self::OLD_ORIGIN);
+        putenv(self::RETIRED_DOMAIN_VARIABLE . '=example.org');
+
+        $this->library->onStart();
+
+        $this->assertDomainOnRecord(self::OLD_DOMAIN);
+    }
+
+    /**
+     * A raw copy of the production database opened in staging takes the staging domain over the one it was copied with.
+     *
+     * A process that reads before the library started answers with the staging domain already.
+     *
+     * @throws HilosException When a command or a lookup fails
+     */
+    public function testARawCopyOpenedInStagingTakesItsOwnDomain(): void
+    {
+        $domain = 'staging.example.org';
+        Database::sqlRun(
+            'INSERT INTO `hilos_webauthn_rp` (`id`, `rp_id`, `environment`) VALUES (1, ?, ?)',
+            [self::OLD_DOMAIN, AppEnv::PROD->value],
+        );
+        putenv(EnvConstants::APP_ENV->name . '=' . AppEnv::STAGING->value);
+        $this->serveAt('https://' . $domain, 'https://' . $domain);
+        self::assertCeremoniesRunUnder($domain);
+
+        $this->library->onStart();
+
+        $this->assertDomainOnRecord($domain, AppEnv::STAGING);
+        self::assertSame($domain, $this->registerKey(new WebAuthnTestVectors($domain), random_bytes(20))->publicKeyOptions['rp']['id']);
+        self::assertSame(1, PasskeyRegistrationTestLibrary::usersVisible(), 'A key of the staging domain starts an account');
+    }
+
+    /**
+     * A restore that emptied the record under a running library is answered by the next ceremony, without a restart.
+     *
+     * Every worker re-reads the database once a restore replaced it; the library then finds no
+     * record in memory either, and writes one before the options leave.
+     *
+     * @throws HilosException When a command or a lookup fails
+     */
+    public function testACeremonyRecordsTheDomainAgainAfterARestoreEmptiedTheTable(): void
+    {
+        $this->serveAt(self::OLD_ORIGIN, self::OLD_ORIGIN);
+        $this->library->onStart();
+        $this->assertDomainOnRecord(self::OLD_DOMAIN);
+        Database::sqlRun('DELETE FROM `hilos_webauthn_rp`');
+        DbSyncApplicator::applyReHydrate();
+        self::assertSame([], self::domainRows());
+
+        AuthMethodTestSettings::$passkeyAllowsUnproven = true;
+        self::assertSame(self::OLD_DOMAIN, $this->askOptions(null)->publicKeyOptions['rp']['id']);
+
+        $this->assertDomainOnRecord(self::OLD_DOMAIN);
+    }
+
+    /**
+     * The record is written once, left alone while it says the same, and overwritten in another environment.
+     *
+     * @throws HilosException When the library cannot start or the record cannot be read
+     */
+    public function testTheDomainIsWrittenOnlyWhenTheRecordSaysSomethingElse(): void
+    {
+        $writes = new class implements SourceMirrorSubscriberInterface {
+            /** @var list<TableMutationType> Writes of the domain record heard so far */
+            public array $heard = [];
+
+            public function onSourceChange(SourceChange $change, SourceChangeProvenance $provenance): void
+            {
+                if ($change->kind === SourceChange::KIND_DB && $change->sourceKey === HilosDbContext::webauthnRps) {
+                    $this->heard[] = $change->mutationType;
+                }
+            }
+        };
+        SourceChangeBus::subscribe($writes);
+        $this->serveAt(self::OLD_ORIGIN, self::OLD_ORIGIN);
+
+        $this->library->onStart();
+        self::assertSame([TableMutationType::Create], $writes->heard);
+
+        $this->restartLibrary();
+        self::assertSame([TableMutationType::Create], $writes->heard, 'A record that says the same is left alone');
+
+        putenv(EnvConstants::APP_ENV->name . '=' . AppEnv::STAGING->value);
+        $this->library->onStart();
+        self::assertSame([TableMutationType::Create, TableMutationType::Update], $writes->heard);
+        $this->assertDomainOnRecord(self::OLD_DOMAIN, AppEnv::STAGING);
+    }
+
+    /**
      * Asks the options of a key for a new account and returns what arrived on the signal.
      *
      * @param ?string $identifier Address as typed, or null for the road without an address
@@ -713,15 +959,7 @@ final class PasskeyRegistrationIntegrationTest extends HilosSessionIntegrationTe
         ?array $acceptedRevisions = ['terms' => '2026-09-17'],
         ?string $themePick = null,
     ): mixed {
-        $authData = $vectors->authenticatorData(
-            WebAuthnTestVectors::FLAG_USER_PRESENT | WebAuthnTestVectors::FLAG_USER_VERIFIED
-                | WebAuthnTestVectors::FLAG_ATTESTED_CREDENTIAL_DATA,
-            0,
-            $vectors->attestedCredentialData($credentialId ?? random_bytes(20), str_repeat("\0", 16)),
-        );
-        $challenge = $echoedChallenge ?? $options->publicKeyOptions['challenge'] ?? null;
-        $this->assertIsString($challenge, 'The options carry the challenge the device signs');
-        $clientDataJson = $vectors->clientDataJson($challenge, self::ORIGIN);
+        [$attestationObject, $clientDataJson] = $this->attest($options, $vectors, $credentialId ?? random_bytes(20), $echoedChallenge);
 
         return $this->library->onAgentAction(
             self::ACCEPT_KEY,
@@ -729,14 +967,182 @@ final class PasskeyRegistrationIntegrationTest extends HilosSessionIntegrationTe
             new CompleteRegistrationPasskeyActionDTO(
                 $identifier,
                 $options->signedChallenge,
-                Base64Url::encode($vectors->attestationObject($authData)),
-                Base64Url::encode($clientDataJson),
+                $attestationObject,
+                $clientDataJson,
                 ['internal'],
                 self::USER_AGENT,
                 $acceptedRevisions,
                 $themePick,
             ),
         );
+    }
+
+    /**
+     * Makes a key the way the device does and returns what the browser submits for it.
+     *
+     * @param PasskeyOptionsSignalData $options Options the browser was sent
+     * @param WebAuthnTestVectors $vectors The authenticator
+     * @param string $credentialId Raw id of the key made
+     * @param ?string $echoedChallenge Challenge the client data echoes, or null for the one the options named
+     * @return array{string, string} Encoded attestation object and encoded client data
+     */
+    private function attest(
+        PasskeyOptionsSignalData $options,
+        WebAuthnTestVectors $vectors,
+        string $credentialId,
+        ?string $echoedChallenge = null,
+    ): array {
+        $authData = $vectors->authenticatorData(
+            WebAuthnTestVectors::FLAG_USER_PRESENT | WebAuthnTestVectors::FLAG_USER_VERIFIED
+                | WebAuthnTestVectors::FLAG_ATTESTED_CREDENTIAL_DATA,
+            0,
+            $vectors->attestedCredentialData($credentialId, str_repeat("\0", 16)),
+        );
+        $challenge = $echoedChallenge ?? $options->publicKeyOptions['challenge'] ?? null;
+        $this->assertIsString($challenge, 'The options carry the challenge the device signs');
+
+        return [
+            Base64Url::encode($vectors->attestationObject($authData)),
+            Base64Url::encode($vectors->clientDataJson($challenge, $this->origin)),
+        ];
+    }
+
+    /**
+     * Names the installation's public address, and opens it in the browser.
+     *
+     * @param string $origins Value of HILOS_ORIGINS
+     * @param string $opened The one of them the browser has open
+     */
+    private function serveAt(string $origins, string $opened): void
+    {
+        putenv(EnvConstants::HILOS_ORIGINS->name . '=' . $origins);
+        putenv(EnvConstants::HILOS_WEBAUTHN_ORIGIN->name . '=' . $opened);
+        $this->origin = $opened;
+    }
+
+    /**
+     * Starts the library again as another process would: a new instance over a memory that holds no row yet.
+     *
+     * @throws HilosException When the memory cannot be dropped or the library cannot start
+     */
+    private function restartLibrary(): void
+    {
+        Hilos::$db->forgetLoadedDataForTest();
+        $this->library = new PasskeyRegistrationTestLibrary();
+        $this->library->onStart();
+    }
+
+    /**
+     * Starts an account on a key, over the road without a code.
+     *
+     * @param WebAuthnTestVectors $vectors The authenticator
+     * @param string $credentialId Raw id of the key made
+     * @return PasskeyOptionsSignalData Options the key was made for
+     * @throws HilosException When a command fails
+     */
+    private function registerKey(WebAuthnTestVectors $vectors, string $credentialId): PasskeyOptionsSignalData
+    {
+        AuthMethodTestSettings::$passkeyAllowsUnproven = true;
+        $options = $this->askOptions(null);
+        self::assertNull($this->complete(null, $options, $vectors, credentialId: $credentialId));
+        $this->drainQueue();
+
+        return $options;
+    }
+
+    /**
+     * Signs in with a key and asserts the library accepted it: the key owner's agent is asked to record the use.
+     *
+     * @param WebAuthnTestVectors $vectors The authenticator
+     * @param string $credentialId Raw id of the key
+     * @param int $userId Account the key belongs to
+     * @return PasskeyOptionsSignalData Options the key answered
+     * @throws HilosException When a command fails or the key is refused
+     */
+    private function assertSignsIn(WebAuthnTestVectors $vectors, string $credentialId, int $userId): PasskeyOptionsSignalData
+    {
+        self::assertNull($this->library->onAgentAction(
+            self::ACCEPT_KEY,
+            HilosSignalConstants::HILOS_PASSKEY_DISCOVERABLE_LOGIN_OPTIONS,
+            new PasskeyDiscoverableLoginOptionsActionDTO(),
+        ));
+        $options = $this->queuedOptions();
+        self::assertNotNull($options, 'The options were sent to the browser that asked');
+
+        $authData = $vectors->authenticatorData(WebAuthnTestVectors::FLAG_USER_PRESENT | WebAuthnTestVectors::FLAG_USER_VERIFIED, 1);
+        $clientDataJson = $vectors->clientDataJson($options->publicKeyOptions['challenge'], $this->origin, ClientData::TYPE_GET);
+        self::assertNull($this->library->onAgentAction(
+            self::ACCEPT_KEY,
+            HilosSignalConstants::HILOS_PASSKEY_LOGIN_CONFIRM,
+            new PasskeyLoginConfirmActionDTO(
+                $options->signedChallenge,
+                Base64Url::encode($credentialId),
+                Base64Url::encode($authData),
+                Base64Url::encode($clientDataJson),
+                Base64Url::encode($vectors->sign($authData, $clientDataJson)),
+            ),
+        ));
+
+        $use = $this->queuedAsk(HilosSignalConstants::HILOS_USER_PASSKEY_USE);
+        self::assertInstanceOf(UserPasskeyUseSignalData::class, $use, 'The key opened the account');
+        self::assertSame($userId, $use->userId);
+        self::assertSame(Hilos::$db->passkeyCredentials->findByCredentialId(Base64Url::encode($credentialId))?->id, $use->passkeyId);
+
+        return $options;
+    }
+
+    /**
+     * Drains the queue down to the one ask sent to a person's agent under a name.
+     *
+     * @param string $signalName Name the ask travels under
+     * @return ?SignalDataInterface The ask, or null when none was sent
+     */
+    private function queuedAsk(string $signalName): ?SignalDataInterface
+    {
+        $ask = null;
+        while (($signal = Hilos::$sr?->getNextQueuedSignal()) !== null) {
+            if ($signal->signalName->getName() === $signalName && $signal->data instanceof AgentSignalData) {
+                self::assertNull($ask, 'The agent is asked once');
+                $ask = $signal->data->data;
+            }
+        }
+
+        return $ask;
+    }
+
+    /**
+     * Asserts the domain on record, read past every collection, and what the ceremonies compare against it.
+     *
+     * @param string $domain Domain expected
+     * @param AppEnv $environment Environment it is recorded in
+     * @throws HilosException When the record or the configuration cannot be read
+     */
+    private function assertDomainOnRecord(string $domain, AppEnv $environment = AppEnv::TEST): void
+    {
+        self::assertSame([['rp_id' => $domain, 'environment' => $environment->value]], self::domainRows());
+        self::assertCeremoniesRunUnder($domain);
+    }
+
+    /**
+     * Asserts the domain a ceremony names to the browser and the hash it compares the device's answer with.
+     *
+     * @param string $domain Domain expected
+     * @throws HilosException When the configuration cannot be read
+     */
+    private static function assertCeremoniesRunUnder(string $domain): void
+    {
+        $config = WebAuthnConfig::fromEnv();
+        self::assertSame($domain, $config->rpId);
+        self::assertSame(hash('sha256', $domain, true), $config->rpIdHash());
+    }
+
+    /**
+     * @return list<array<string, mixed>> Rows of the passkey domain record, straight from the table
+     * @throws DatabaseException When the query fails
+     */
+    private static function domainRows(): array
+    {
+        return Database::sql('SELECT `rp_id`, `environment` FROM `hilos_webauthn_rp`')->rows();
     }
 
     /**
@@ -922,17 +1328,19 @@ final class PasskeyRegistrationIntegrationTest extends HilosSessionIntegrationTe
     }
 
     /**
-     * Raises or drops the key table the session integration base does not otherwise need.
+     * Raises or drops the key table and the passkey domain record the session integration base does not otherwise need.
      *
-     * @param bool $down Drop the table when true, create it when false
-     * @throws DatabaseException When the stub statement fails
+     * @param bool $down Drop the tables when true, create them when false
+     * @throws DatabaseException When a stub statement fails
      */
     private static function runPasskeyStub(bool $down): void
     {
         // external-boundary: the up stub has no suffix in its file name
         $suffix = $down ? '_down' : '';
-        $stub = dirname(__DIR__, 2) . "/backend/Database/Migration/Stub/create_hilos_passkey_credential{$suffix}.sql";
-        Database::sqlRun((string)file_get_contents($stub));
+        foreach (['hilos_passkey_credential', 'hilos_webauthn_rp'] as $table) {
+            $stub = dirname(__DIR__, 2) . "/backend/Database/Migration/Stub/create_{$table}{$suffix}.sql";
+            Database::sqlRun((string)file_get_contents($stub));
+        }
     }
 
     /**
@@ -1103,8 +1511,10 @@ final class PasskeyRegistrationTestConnection extends HilosSessionConnection
     }
 }
 
-/** The passkey flow uses the framework example declaration for its accepted text. */
+/** A project with a sign-in surface; its accepted text is the framework example declaration. */
 abstract class PasskeyRegistrationLegalHilos extends Hilos
 {
+    protected const array FEATURES = [HilosFeature::AUTH];
+
     protected const ?string LEGAL_CATALOG = LegalCatalogStub::class;
 }

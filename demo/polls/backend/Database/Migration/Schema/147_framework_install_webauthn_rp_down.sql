@@ -1,0 +1,2 @@
+-- hilos-framework: {"format":1,"kind":"install","units":["webauthn_rp"],"parts":[{"changeId":"20261223220330382632_HIL-2819_webauthn_rp","unit":"webauthn_rp","upSha256":"001b1df2243806ad5b10cc6758dd1fee3527e581e8f4a0439c8cafb706172e4a","downSha256":"eadc8213abb429602cbd8a66fa45a0460bd3919e8fba093d04f19708b0444e42"}],"upSha256":"001b1df2243806ad5b10cc6758dd1fee3527e581e8f4a0439c8cafb706172e4a","downSha256":"eadc8213abb429602cbd8a66fa45a0460bd3919e8fba093d04f19708b0444e42"}
+DROP TABLE IF EXISTS `hilos_webauthn_rp`;

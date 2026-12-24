@@ -58,10 +58,18 @@ Paths that touch this surface:
 
 ### Before the manual run
 
-Set `HILOS_WEBAUTHN_RP_ID` to the host the browser opens and
-`HILOS_WEBAUTHN_ORIGIN` to its exact origin (`scheme://host:port`). Defaults are
-`localhost` and `http://localhost`; a different port needs its matching origin,
-or the ceremony fails on origin validation.
+The passkey domain (the RP id) is not a setting. The installation records the
+host of the first `HILOS_ORIGINS` entry in its database and keeps it
+([how it is recorded](../new-project/installation-addresses.md#passkeys-webauthn)),
+so open the stand at that host. Set `HILOS_WEBAUTHN_ORIGIN` to the exact origin
+the browser opens (`scheme://host:port`). Its default is `http://localhost`; a
+different port needs its matching origin, or the ceremony fails on origin
+validation.
+
+On a stand that has already recorded a domain, changing `HILOS_ORIGINS` does not
+change it. A check from a phone over an HTTPS address fails on a database that
+recorded `localhost`: it needs an installation whose database recorded the host
+of that address, such as a new one started with that address first in the list.
 
 A passkey works only at a secure address: HTTPS with a domain the device trusts,
 or localhost. The local stand publishes its ports only on the machine it runs

@@ -1107,8 +1107,8 @@ final class HilosAuthActionWireContractTest extends HilosSessionIntegrationTestC
     private static function runAuthStubs(bool $down): void
     {
         $stubs = $down
-            ? ['create_hilos_passkey_credential_down.sql', 'create_hilos_user_verification_down.sql']
-            : ['create_hilos_user_verification.sql', 'create_hilos_passkey_credential.sql'];
+            ? ['create_hilos_webauthn_rp_down.sql', 'create_hilos_passkey_credential_down.sql', 'create_hilos_user_verification_down.sql']
+            : ['create_hilos_user_verification.sql', 'create_hilos_passkey_credential.sql', 'create_hilos_webauthn_rp.sql'];
         foreach ($stubs as $name) {
             $stub = __DIR__ . "/../../backend/Database/Migration/Stub/{$name}";
             Database::sqlRun((string)file_get_contents($stub));

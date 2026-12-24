@@ -74,7 +74,7 @@ final class FrameworkMigrationSourcesTest extends TestCase
         $schema = new FrameworkSchemaCatalog();
         $catalog = new FrameworkMigrationCatalog($schema);
         $catalog->verifyCurrentStubs();
-        $this->assertCount(61, $schema->allUnits());
+        $this->assertCount(62, $schema->allUnits());
         $this->assertSame(
             [
                 '20261021021039718057_HIL-1580_add_user_time_zone/user',
@@ -117,6 +117,11 @@ final class FrameworkMigrationSourcesTest extends TestCase
         $this->assertCount(1, $observed);
         $this->assertSame('20261114021837718689_HIL-1887_status_observed_component/status_observed_component', $observed[0]->key());
         $this->assertTrue($observed[0]->introducesUnit);
+        $this->assertSame([], $schema->unit('webauthn_rp')->dependencies);
+        $passkeyDomain = $catalog->partsForUnits(['webauthn_rp']);
+        $this->assertCount(1, $passkeyDomain);
+        $this->assertSame('20261223220330382632_HIL-2819_webauthn_rp/webauthn_rp', $passkeyDomain[0]->key());
+        $this->assertTrue($passkeyDomain[0]->introducesUnit);
         $this->assertSame([], $schema->unit('contact_block')->dependencies);
         $contactBlock = $catalog->partsForUnits(['contact_block']);
         $this->assertCount(1, $contactBlock);

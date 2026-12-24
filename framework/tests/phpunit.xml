@@ -27,6 +27,9 @@
              suite runs unit and integration together under this limit. -->
         <ini name="memory_limit" value="1G"/>
         <env name="APP_ENV" value="test"/>
+        <!-- Every installation names its public address, and the users library reads it on its
+             start (HIL-2819). A case about another address sets its own. -->
+        <env name="HILOS_ORIGINS" value="http://localhost"/>
     </php>
     <extensions>
         <bootstrap class="Hilos\Testing\ProcessEnvironment\ProcessEnvironmentExtension"/>

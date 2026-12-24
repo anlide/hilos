@@ -403,7 +403,6 @@ final class EnvCatalogStub implements CatalogProviderInterface
             EnvConstants::CLUSTER_FAILOVER_GRACE_MS->name => self::entry(EnvCatalogConstants::TYPE_INTEGER, 8000, emptyIsMissing: true),
             EnvConstants::CLUSTER_TLS_CERT_FILE->name => self::entry(EnvCatalogConstants::TYPE_STRING, '', perNode: true),
             EnvConstants::CLUSTER_TLS_CA_FILE->name => self::entry(EnvCatalogConstants::TYPE_STRING, ''),
-            EnvConstants::HILOS_WEBAUTHN_RP_ID->name => self::entry(EnvCatalogConstants::TYPE_STRING, 'localhost', emptyIsMissing: true),
             EnvConstants::HILOS_WEBAUTHN_RP_NAME->name => self::entry(EnvCatalogConstants::TYPE_STRING, 'Hilos', emptyIsMissing: true),
             EnvConstants::HILOS_WEBAUTHN_ORIGIN->name => self::entry(EnvCatalogConstants::TYPE_STRING, 'http://localhost', emptyIsMissing: true),
             EnvConstants::HILOS_WEBAUTHN_CHALLENGE_TTL_SEC->name => self::entry(EnvCatalogConstants::TYPE_INTEGER, 300, emptyIsMissing: true),

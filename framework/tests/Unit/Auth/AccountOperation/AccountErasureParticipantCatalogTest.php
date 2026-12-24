@@ -102,9 +102,9 @@ final class AccountErasureParticipantCatalogTest extends TestCase
         }
         $declared = [...$covered, ...array_keys(AccountErasureParticipantCatalog::EXEMPT)];
 
-        self::assertCount(62, $mounted);
+        self::assertCount(63, $mounted);
         self::assertCount(22, $covered);
-        self::assertCount(40, AccountErasureParticipantCatalog::EXEMPT);
+        self::assertCount(41, AccountErasureParticipantCatalog::EXEMPT);
         foreach ($mounted as $key) {
             self::assertSame(1, count(array_keys($declared, $key, true)), "Collection [{$key}] is covered or exempt exactly once");
         }

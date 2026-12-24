@@ -47,6 +47,7 @@ abstract class FrameworkIntegrationTestCase extends TestCase
         HilosDbContext::verifications,
         HilosDbContext::registrationReservations,
         HilosDbContext::passkeyCredentials,
+        HilosDbContext::webauthnRps,
         HilosDbContext::authBlocks,
         HilosDbContext::notifications,
         HilosDbContext::notificationDeliveries,

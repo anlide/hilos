@@ -207,13 +207,13 @@ services:
       - MAIL_SMTP_SECURITY=none
       - MAIL_FROM_ADDRESS=notifications@concert-tickets.test
       - MAIL_FROM_NAME=Hilos Concert Tickets
-      # WebAuthn / passkey (HIL-284): pin the Relying Party to the in-network e2e
-      # host, so a device key enrolled in a spec verifies. The runner reaches the
-      # app as https://concert-tickets-nginx-test, so the browser scopes the
-      # credential to that RP id and sends that origin in clientDataJSON; the daemon
-      # matches rpId hash and origin exactly, and the defaults (localhost /
-      # http://localhost) reject it.
-      - HILOS_WEBAUTHN_RP_ID=concert-tickets-nginx-test
+      # WebAuthn / passkey (HIL-284): the runner reaches the app as
+      # https://concert-tickets-nginx-test, so the browser scopes a device key to
+      # that host and sends that origin in clientDataJSON; the daemon matches both
+      # exactly. Nothing pins the Relying Party id: it is the host of the first
+      # HILOS_ORIGINS entry in test-origins.env, recorded in the database when the
+      # daemon first starts on it (HIL-2819). The allowed origin is still set
+      # here, because its default (http://localhost) rejects the runner.
       - HILOS_WEBAUTHN_ORIGIN=https://concert-tickets-nginx-test
       - HILOS_WEBAUTHN_CHALLENGE_SECRET=e2e-webauthn-challenge-secret
       # SMS (HIL-653): a non-empty endpoint is what selects the generic HTTP

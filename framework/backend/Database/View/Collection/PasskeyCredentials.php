@@ -110,6 +110,19 @@ class PasskeyCredentials extends DbCollection
     }
 
     /**
+     * Whether this installation has registered any passkey yet, whoever owns it.
+     *
+     * Bridged to {@see ObjectPasskeyCredentials::hasAny()}.
+     *
+     * @return bool True when the table holds at least one credential
+     * @throws DatabaseException If the database query fails
+     */
+    public function hasAny(): bool
+    {
+        return $this->objectCollection->hasAny();
+    }
+
+    /**
      * Lists all passkey credentials owned by a user.
      *
      * Bridged to {@see ObjectPasskeyCredentials::listByUser()}; backs the register

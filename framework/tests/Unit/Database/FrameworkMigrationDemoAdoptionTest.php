@@ -45,6 +45,8 @@ final class FrameworkMigrationDemoAdoptionTest extends TestCase
 
     private const string WS_RUN_END_CHANGE = '20261224043202952646_HIL-2742_ws_run_end';
 
+    private const string WEBAUTHN_RP_CHANGE = '20261223220330382632_HIL-2819_webauthn_rp';
+
     private const string JOURNAL_MOMENTS_CHANGE = '20261110164648748072_HIL-1929_journal_moments';
 
     private const string JOURNAL_BATCHES_CHANGE = '20261129233819038309_HIL-2390_change_log_batches';
@@ -399,6 +401,9 @@ final class FrameworkMigrationDemoAdoptionTest extends TestCase
                 $wsRunEnd = $this->analyticsChangeOrigin($project->root, 37, self::WS_RUN_END_CHANGE, $catalog);
                 $origins[] = $wsRunEnd;
                 $coveredParts[] = $wsRunEnd->parts[0];
+                $passkeyDomain = $this->webauthnRpInstallPair($project->root, 38, $catalog, $schema);
+                $origins[] = $passkeyDomain;
+                $coveredParts[] = $passkeyDomain->parts[0];
                 $selectedUnits = array_column($schema->selectedUnits($project->facade), 'key');
                 self::assertSame(
                     $this->partRecords($catalog->partsForUnits($selectedUnits)),
@@ -1101,6 +1106,8 @@ final class FrameworkMigrationDemoAdoptionTest extends TestCase
             $origins[] = $this->analyticsChangeOrigin($project->root, $settingChangeIndices[$index], self::SETTING_CHANGE_TABLE_CHANGE, $catalog);
             $wsRunEndIndices = [190, 146, 146, 127, 145, 129];
             $origins[] = $this->analyticsChangeOrigin($project->root, $wsRunEndIndices[$index], self::WS_RUN_END_CHANGE, $catalog);
+            $passkeyDomainIndices = [191, 147, 147, 128, 146, 130];
+            $origins[] = $this->webauthnRpInstallPair($project->root, $passkeyDomainIndices[$index], $catalog, $schema);
             self::assertSame([], $catalog->missingParts(array_column($schema->selectedUnits($project->facade), 'key'), $origins));
         }
         $this->assertLaterSecondFactorMomentTracks($projects, $catalog, $schema);
@@ -1229,6 +1236,35 @@ final class FrameworkMigrationDemoAdoptionTest extends TestCase
         }
     }
 
+    public function testEveryProjectCarriesThePasskeyDomainInstallPair(): void
+    {
+        $schema = new FrameworkSchemaCatalog();
+        $catalog = new FrameworkMigrationCatalog($schema);
+        $catalog->verifyCurrentStubs(['webauthn_rp']);
+        $numbers = [
+            'chat' => 191,
+            'tasks' => 147,
+            'polls' => 147,
+            'binance-btc-tracker' => 128,
+            'ecommerce-shop' => 146,
+            'online-testing' => 130,
+            'preferans' => 38,
+            'pmd' => 40,
+            'concert-tickets' => 32,
+            'solar-system-model' => 31,
+            'roblox-game-server' => 32,
+            'file-gallery-manager' => 30,
+            'hilos-website' => 11,
+        ];
+        $projects = FrameworkMigrationProjectRegistry::load(dirname(__DIR__, 4) . '/framework-projects.json');
+        $names = array_map(static fn (string $root): string => basename(dirname($root, 4)), array_column($projects, 'root'));
+        self::assertEqualsCanonicalizing(array_keys($numbers), $names);
+        foreach ($projects as $index => $project) {
+            self::assertContains('webauthn_rp', array_column($schema->selectedUnits($project->facade), 'key'), $names[$index]);
+            $this->webauthnRpInstallPair($project->root, $numbers[$names[$index]], $catalog, $schema);
+        }
+    }
+
     public function testDemosThatSwitchedContactsOnCarryTheInstallPairsAndTheOthersNone(): void
     {
         $schema = new FrameworkSchemaCatalog();
@@ -1264,6 +1300,35 @@ final class FrameworkMigrationDemoAdoptionTest extends TestCase
             self::assertNotContains('contact', $selected);
             self::assertSame([], glob($project->root . '/*_framework_install_contact*.sql'));
         }
+    }
+
+    /**
+     * @param string $root Project migration track
+     * @param int $number Installer-assigned pair number
+     * @param FrameworkMigrationCatalog $catalog Immutable framework sources
+     * @param FrameworkSchemaCatalog $schema Current framework stubs
+     * @return FrameworkMigrationOrigin Verified exact install of the passkey domain table
+     */
+    private function webauthnRpInstallPair(
+        string $root,
+        int $number,
+        FrameworkMigrationCatalog $catalog,
+        FrameworkSchemaCatalog $schema,
+    ): FrameworkMigrationOrigin
+    {
+        $base = $root . '/' . sprintf('%03d', $number) . '_framework_install_webauthn_rp';
+        $up = FsPath::read($base . '.sql');
+        $down = FsPath::read($base . '_down.sql');
+        $origin = $catalog->verifyPair($up, $down);
+        self::assertSame(FrameworkMigrationOrigin::INSTALL, $origin->kind);
+        self::assertSame(['webauthn_rp'], $origin->units);
+        $source = $catalog->part(self::WEBAUTHN_RP_CHANGE, 'webauthn_rp');
+        self::assertTrue($source->introducesUnit);
+        self::assertSame([$source->toArray()], $this->partRecords($origin->parts));
+        $unit = $schema->unit('webauthn_rp');
+        self::assertSame(FsPath::read($unit->upPath), substr($up, strpos($up, "\n") + 1));
+        self::assertSame(FsPath::read($unit->downPath), substr($down, strpos($down, "\n") + 1));
+        return $origin;
     }
 
     /**
@@ -1589,6 +1654,7 @@ final class FrameworkMigrationDemoAdoptionTest extends TestCase
         $momentChanges[] = $this->analyticsChangeOrigin($root, 29, self::API_REQUEST_CLIENT_CHANGE, $catalog);
         $momentChanges[] = $this->analyticsChangeOrigin($root, 30, self::SETTING_CHANGE_TABLE_CHANGE, $catalog);
         $momentChanges[] = $this->analyticsChangeOrigin($root, 31, self::WS_RUN_END_CHANGE, $catalog);
+        $momentChanges[] = $this->webauthnRpInstallPair($root, 32, $catalog, $schema);
         $momentPartsOnDisk = array_merge(...array_map(
             static fn (FrameworkMigrationOrigin $moment): array => $moment->parts,
             $momentChanges,
@@ -1867,6 +1933,7 @@ final class FrameworkMigrationDemoAdoptionTest extends TestCase
         $momentChanges[] = $this->analyticsChangeOrigin($root, 27, self::API_REQUEST_CLIENT_CHANGE, $catalog);
         $momentChanges[] = $this->analyticsChangeOrigin($root, 28, self::SETTING_CHANGE_TABLE_CHANGE, $catalog);
         $momentChanges[] = $this->analyticsChangeOrigin($root, 29, self::WS_RUN_END_CHANGE, $catalog);
+        $momentChanges[] = $this->webauthnRpInstallPair($root, 30, $catalog, $schema);
         $momentPartsOnDisk = array_merge(...array_map(
             static fn (FrameworkMigrationOrigin $moment): array => $moment->parts,
             $momentChanges,

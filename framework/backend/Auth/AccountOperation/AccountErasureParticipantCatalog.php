@@ -57,6 +57,7 @@ final class AccountErasureParticipantCatalog
         HilosDbContext::countryNames => AccountErasureExemption::NotPersonal,
         HilosDbContext::locales => AccountErasureExemption::NotPersonal,
         HilosDbContext::i18nReflows => AccountErasureExemption::NotPersonal,
+        HilosDbContext::webauthnRps => AccountErasureExemption::NotPersonal,
         HilosDbContext::probeValues => AccountErasureExemption::NotPersonal,
         HilosDbContext::moderationRules => AccountErasureExemption::NotPersonal,
         // Mounted only under CHANGE_LOG and STATUS. The journal is not a store of personal data, and a

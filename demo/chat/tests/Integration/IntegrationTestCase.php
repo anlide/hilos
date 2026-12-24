@@ -199,6 +199,7 @@ abstract class IntegrationTestCase extends TestCase
         TruthSourceRegistry::register(HilosDbContext::verifications, TruthSourceKeys::all(), self::INTEGRATION_WRITER);
         TruthSourceRegistry::register(HilosDbContext::registrationReservations, TruthSourceKeys::all(), self::INTEGRATION_WRITER);
         TruthSourceRegistry::register(HilosDbContext::passkeyCredentials, TruthSourceKeys::all(), self::INTEGRATION_WRITER);
+        TruthSourceRegistry::register(HilosDbContext::webauthnRps, TruthSourceKeys::all(), self::INTEGRATION_WRITER);
         TruthSourceRegistry::register(HilosDbContext::authBlocks, TruthSourceKeys::all(), self::INTEGRATION_WRITER);
         TruthSourceRegistry::register(HilosDbContext::notifications, TruthSourceKeys::all(), self::INTEGRATION_WRITER);
         TruthSourceRegistry::register(HilosDbContext::notificationDeliveries, TruthSourceKeys::all(), self::INTEGRATION_WRITER);

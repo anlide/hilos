@@ -151,6 +151,19 @@ class PasskeyCredentials extends Objects
     }
 
     /**
+     * Whether this installation has registered any passkey yet, whoever owns it.
+     *
+     * Bounded: the database stops at the first rows, however many credentials the table holds.
+     *
+     * @return bool True when the table holds at least one credential
+     * @throws DatabaseException If the database query fails
+     */
+    public function hasAny(): bool
+    {
+        return static::entityClass()::countUpTo(1) > 0;
+    }
+
+    /**
      * Lists all passkey credentials owned by a user.
      *
      * Backs the register ceremony's `excludeCredentials`, the login ceremony's

@@ -8,6 +8,8 @@ use Closure;
 use Hilos\Core\Browser\Context\BrowserContext;
 use Hilos\AdminViewMode\AdminViewModeLatchFile;
 use Hilos\AdminViewMode\AdminViewModeLatchTable;
+use Hilos\Auth\Library\AbstractUsersLibraryAgent;
+use Hilos\Auth\WebAuthn\WebAuthnConfig;
 use Hilos\Backup\Anonymization\AnonymizationStrategy;
 use Hilos\Backup\ArchiveMigrationMarker;
 use Hilos\Backup\BackupConnectionMeta;
@@ -26,8 +28,10 @@ use Hilos\Backup\RestoreEnvDecision;
 use Hilos\Backup\RestoreMigrationGuard;
 use Hilos\Backup\RestoreNotifier;
 use Hilos\Backup\RestorePhase;
+use Hilos\Constants\AppEnv;
 use Hilos\Constants\EnvConstants;
 use Hilos\Core\Catalog\CatalogProviderInterface;
+use Hilos\Core\Feature\HilosFeature;
 use Hilos\Database\ChangeLog\ChangeLogDatabase;
 use Hilos\Database\ChangeLog\JournalTriggerFiles;
 use Hilos\Database\ChangeLog\JournalTriggerGenerator;
@@ -161,6 +165,9 @@ final class BackupRestorerIntegrationTest extends FrameworkIntegrationTestCase
     /** Administrator of the restored database, as its audience names them. */
     public const int ADMIN_USER_ID = 41;
 
+    /** @var list<string> Tables of a registered key and the domain it answers to, in the order a dump creates them. */
+    private const array PASSKEY_TABLES = ['hilos_user', 'hilos_identity', 'hilos_passkey_credential', 'hilos_webauthn_rp'];
+
     /** @var list<string> Framework notification tables the announcement cases raise and drop. */
     private const array NOTIFICATION_TABLES = ['hilos_user', 'hilos_notification', 'hilos_setting'];
 
@@ -195,6 +202,9 @@ final class BackupRestorerIntegrationTest extends FrameworkIntegrationTestCase
     private bool $deliveryTableRaised = false;
 
     private bool $llmProviderKeyTableRaised = false;
+
+    /** Whether a restore fixture raised the tables of a registered key. */
+    private bool $passkeyTablesRaised = false;
 
     /** Previous operation-log address; every case writes its evidence in its own fixture store. */
     private string|false $previousLogFile = false;
@@ -287,6 +297,12 @@ final class BackupRestorerIntegrationTest extends FrameworkIntegrationTestCase
         if ($this->llmProviderKeyTableRaised) {
             $steps[] = static fn () => Database::sql('DROP TABLE IF EXISTS `' . EntityLlmProviderKey::_table . '`',
                 index: DatabaseConnectionDefaults::PRIMARY_INDEX);
+        }
+        if ($this->passkeyTablesRaised) {
+            foreach (array_reverse(self::PASSKEY_TABLES) as $table) {
+                $steps[] = static fn () => Database::sql('DROP TABLE IF EXISTS `' . $table . '`',
+                    index: DatabaseConnectionDefaults::PRIMARY_INDEX);
+            }
         }
         $steps[] = $this->dropNotificationTables(...);
         $steps[] = $this->dropNotificationTables(...);
@@ -2206,6 +2222,38 @@ SQL);
         }
     }
 
+    /**
+     * An anonymized copy keeps neither the keys of the installation it came from nor their domain, and the
+     * library of the stand records the stand's own (HIL-2819).
+     */
+    public function testAnAnonymizedCopyRecordsThePasskeyDomainOfItsOwnStand(): void
+    {
+        $this->restoreMovedInstallation(AppEnv::STAGING, 'https://staging.example.org', RestoreEnvDecision::REQUIRE_ANONYMIZATION);
+        self::assertSame([], $this->passkeyDomainRows(), 'The domain of the source installation is purged');
+        self::assertSame([], Database::sql('SELECT `id` FROM `hilos_passkey_credential`')->rows(), 'Its keys are purged with it');
+
+        $this->startUsersLibrary();
+
+        self::assertSame([['rp_id' => 'staging.example.org', 'environment' => 'staging']], $this->passkeyDomainRows());
+        self::assertSame('staging.example.org', WebAuthnConfig::fromEnv()->rpId);
+        self::assertSame(hash('sha256', 'staging.example.org', true), WebAuthnConfig::fromEnv()->rpIdHash());
+    }
+
+    /** A production backup restored into production brings back the keys and the domain they answer to, whatever the address is now. */
+    public function testARestoreIntoTheSameEnvironmentKeepsThePasskeyDomainOfAMovedInstallation(): void
+    {
+        $this->restoreMovedInstallation(AppEnv::PROD, 'https://new.example.net:8443', RestoreEnvDecision::ALLOW);
+        $archived = [['rp_id' => 'old.example.org', 'environment' => 'prod']];
+        self::assertSame($archived, $this->passkeyDomainRows());
+
+        $this->startUsersLibrary();
+
+        self::assertSame($archived, $this->passkeyDomainRows());
+        self::assertSame('old.example.org', WebAuthnConfig::fromEnv()->rpId);
+        self::assertSame(hash('sha256', 'old.example.org', true), WebAuthnConfig::fromEnv()->rpIdHash());
+        self::assertCount(1, Database::sql('SELECT `id` FROM `hilos_passkey_credential`')->rows());
+    }
+
     public function testASchemaOnlyRestoreLeavesThePassUnrun(): void
     {
         // The skip nothing was watching (P-080): a schema-only archive carries no rows, so the
@@ -3087,6 +3135,55 @@ SQL);
     }
 
     /**
+     * Restores the backup of a production installation that moved off `old.example.org` with one key registered there.
+     *
+     * @param AppEnv $environment Environment of the target
+     * @param string $origins Public address of the target
+     * @param RestoreEnvDecision $decision Restore verdict for that environment
+     */
+    private function restoreMovedInstallation(AppEnv $environment, string $origins, RestoreEnvDecision $decision): void
+    {
+        putenv(EnvConstants::APP_ENV->name . '=' . $environment->value);
+        putenv(EnvConstants::HILOS_ORIGINS->name . '=' . $origins);
+        $dump = '';
+        foreach (array_reverse(self::PASSKEY_TABLES) as $table) {
+            $dump .= "DROP TABLE IF EXISTS `{$table}`;\n";
+        }
+        foreach (self::PASSKEY_TABLES as $table) {
+            $dump .= (string)file_get_contents(dirname(__DIR__, 2) . "/backend/Database/Migration/Stub/create_{$table}.sql");
+        }
+        $this->publishFixtureBackup($dump
+            . "INSERT INTO `hilos_user` (`id`, `name`) VALUES (1, 'Person');\n"
+            . "INSERT INTO `hilos_identity` (`id`, `created_at`, `updated_at`, `user_id`, `type`, `identifier`, `verified`)"
+            . " VALUES (1, 1786190280123, 1786190280123, 1, 'passkey', 'Y3JlZGVudGlhbA', 1);\n"
+            . "INSERT INTO `hilos_passkey_credential` (`identity_id`, `user_id`, `credential_id`, `public_key`, `algorithm`,"
+            . " `user_handle`, `created_at`) VALUES (1, 1, 'Y3JlZGVudGlhbA', 'public-key', -7, 'handle', 1786190280123);\n"
+            . "INSERT INTO `hilos_webauthn_rp` (`id`, `rp_id`, `environment`) VALUES (1, 'old.example.org', 'prod');\n");
+        $this->passkeyTablesRaised = true;
+        Hilos::$db = new DeliveryPiiRestoreTestDbContext();
+        Hilos::$db->configure();
+        PasskeyDomainRestoreTestHilos::initBrowser();
+
+        new BackupRestorer()->restore(self::BACKUP_ID, BackupScope::FULL, $decision);
+    }
+
+    /** Starts the users library of the target the way its worker does once the restore is over. */
+    private function startUsersLibrary(): void
+    {
+        $library = new class extends AbstractUsersLibraryAgent {
+        };
+        $library->onStart();
+    }
+
+    /**
+     * @return list<array<string, mixed>> Rows of the passkey domain record
+     */
+    private function passkeyDomainRows(): array
+    {
+        return Database::sql('SELECT `rp_id`, `environment` FROM `hilos_webauthn_rp`')->rows();
+    }
+
+    /**
      * A dump carrying personal data, laid out the way mysqldump writes a schema pass.
      *
      * The multi-line `CREATE TABLE` shape is load-bearing here and not decoration: the
@@ -3306,6 +3403,23 @@ final class PiiRestoreTestHilos extends Hilos
 }
 
 /**
+ * Project facade fixture with a sign-in surface, whose users library records the passkey domain.
+ */
+final class PasskeyDomainRestoreTestHilos extends Hilos
+{
+    protected const array FEATURES = [HilosFeature::AUTH];
+    protected const ?string BACKUP_CATALOG = FullPiiRestoreTestCatalog::class;
+
+    /**
+     * @return HilosDbContext Test DB context
+     */
+    protected static function createDb(): HilosDbContext
+    {
+        return new PiiRestoreTestDbContext();
+    }
+}
+
+/**
  * Project facade fixture whose catalog leaves the token table unclassified.
  */
 final class PartialPiiRestoreTestHilos extends Hilos
@@ -3366,7 +3480,7 @@ final class PiiRestoreTestDbContext extends HilosDbContext
     }
 }
 
-/** Mounts framework entities so their delivery verdicts enter the anonymization registry. */
+/** Mounts framework entities so their verdicts enter the anonymization registry. */
 final class DeliveryPiiRestoreTestDbContext extends HilosDbContext
 {
 }

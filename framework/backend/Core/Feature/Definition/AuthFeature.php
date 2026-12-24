@@ -34,6 +34,7 @@ use Hilos\Database\Entity\Item\StepUp;
 use Hilos\Database\Entity\Item\UserMerge;
 use Hilos\Database\Entity\Item\UserRename;
 use Hilos\Database\Entity\Item\UserVerification;
+use Hilos\Database\Entity\Item\WebauthnRp;
 use Hilos\Pages\AbstractHilosProfileDataPage;
 use Hilos\Pages\AbstractHilosProfilePage;
 use Hilos\Runtime\Exception\Rt\StateCollectionNotFoundException;
@@ -117,6 +118,7 @@ final class AuthFeature extends FeatureDefinition
                 Identity::_table,
                 UserVerification::_table,
                 PasskeyCredential::_table,
+                WebauthnRp::_table,
                 RegistrationReservation::_table,
                 SecondFactor::_table,
                 SecondFactorBackupCode::_table,

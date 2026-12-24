@@ -179,6 +179,7 @@ class FrameworkSchemaCatalog
             $this->tableUnit('user_verification', 'hilos_user_verification', [self::USER]),
             $this->tableUnit(self::IDENTITY, 'hilos_identity', [self::USER]),
             $this->tableUnit('passkey_credential', 'hilos_passkey_credential', [self::IDENTITY, self::USER]),
+            $this->tableUnit('webauthn_rp', 'hilos_webauthn_rp'),
             $this->tableUnit('registration_reservation', 'hilos_registration_reservation'),
             $this->tableUnit('second_factor', 'hilos_second_factor', [self::USER]),
             $this->tableUnit('second_factor_backup_code', 'hilos_second_factor_backup_code', [self::USER]),

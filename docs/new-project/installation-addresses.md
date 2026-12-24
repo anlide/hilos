@@ -39,8 +39,10 @@ Each subsystem still reads its existing configuration:
 - **Session cookie domain:** `HILOS_SESSION_COOKIE_DOMAIN` on every daemon node
   (unset or empty keeps host-only session cookies).
 - **WebAuthn passkeys:** `HILOS_WEBAUTHN_ORIGIN` (comma-separated exact allowed
-  origins) and `HILOS_WEBAUTHN_RP_ID` (bare relying-party domain without scheme
-  or port).
+  origins). The relying-party domain (`rpId`) is recorded in the database, not
+  configured: the first write takes the host of the first `HILOS_ORIGINS` entry,
+  and later changes to the list leave it as it is
+  ([Passkeys (WebAuthn)](#passkeys-webauthn)).
 - **Outbound email links, OAuth callback overrides, and Angular SEO origin:**
   magic sign-in links use `/auth/magic` and Status subscription links use
   `/status`, both on the first `HILOS_ORIGINS` entry. Second-factor cancellation
@@ -146,7 +148,8 @@ Write `HILOS_ORIGINS` as one comma-separated list of public
 credentials, paths, trailing slashes, query strings, and fragments. Include
 the external HTTPS port when it is non-standard. Magic sign-in links use
 `/auth/magic` and Status subscription links use `/status`, both on the first
-entry, and the Vue and React prerender reads the site address from it;
+entry, and the Vue and React prerender reads the site address from it. The
+passkey domain comes from that entry too, but only when it is first recorded.
 *Subsystem transition and expected outputs* lists the changes that move the
 other readers to it.
 
@@ -344,8 +347,18 @@ HILOS_ORIGINS=https://new.example.net:8443
 When running an **independent staging copy** — including a staging environment
 loaded from a separate copy of the production database — treat it as its own
 installation with its own environment, its own public origins, and its own
-passkey relying-party domain (`rpId`), never forcing the production passkey
-domain onto the copy (not in the code yet — HIL-2819).
+passkey relying-party domain (`rpId`). The copy takes that domain by itself: the
+record names the environment it was made in, and in another environment the
+first start replaces it with the host of the copy's own first `HILOS_ORIGINS`
+entry. Passkeys carried over in the copy answer to the production domain and do
+not sign in there. Give the copy an `APP_ENV` that names another environment.
+Hilos tells apart `prod`, `staging`, `dev`, `local` and `test`, under those names
+or their synonyms (`production`, `stg`, `ci` and the like), and any name it does
+not recognize counts as `prod`. So the copy needs one of these other than `prod`:
+in the source's environment it counts as the same installation and keeps the
+production domain.
+To rehearse a primary-origin change on the copy, start it on its old list first,
+so that it has a domain on record to keep.
 
 An independent staging copy has its own list.
 
@@ -363,12 +376,14 @@ Use the following order when moving an existing installation from
 `https://old.example.org` to `https://new.example.net:8443`:
 
 1. **Prepare before switching:**
-   - **Determine the previous effective passkey domain (`rpId`):** Check the
-     domain under which passkeys were actually registered (`HILOS_WEBAUTHN_RP_ID`
-     today). It may have differed from the old primary host — for example, a
-     parent domain such as `example.org` when the primary host was
-     `old.example.org`. Keep that existing `rpId` for the migrated installation
-     rather than recalculating it from the new first origin (not in the code yet — HIL-2819).
+   - **Find out the recorded passkey domain (`rpId`):** Read `rp_id` in the one
+     row of `hilos_webauthn_rp`. It may differ from the old primary host — for
+     example, a parent domain such as `example.org` when the primary host was
+     `old.example.org`. The new first origin does not change it, so nothing has
+     to be carried over. If this move also upgrades from a release configured by
+     `HILOS_WEBAUTHN_RP_ID` and passkeys are already registered, there is no
+     record yet: keep that variable set for the first start of the new release
+     ([Passkeys (WebAuthn)](#passkeys-webauthn)).
    - **Prepare domains, HTTPS, and reverse proxies:** Provision DNS, TLS
      certificates, and reverse proxy routing for `https://new.example.net:8443`.
      Keep HTTPS active on the `rpId` domain so its reverse proxy can forward the
@@ -451,21 +466,54 @@ Path, parameter, and session rules:
 
 | Passkey surface | Active source today | Transition and retirement | Expected behavior for `HILOS_ORIGINS=https://new.example.net:8443` |
 |---|---|---|---|
-| Relying-party ID (`rpId`) | `HILOS_WEBAUTHN_RP_ID` — bare domain without scheme or port (`WebAuthnConfig::fromEnv()`, bound via `SHA-256(rpId)`) | Preserve the installation's previous `rpId` across a primary-origin migration instead of recalculating it from the first entry of `HILOS_ORIGINS`; give an independent staging copy its own `rpId` instead of imposing the production domain (not in the code yet — HIL-2819) | Migrated installation retains its previous `rpId` (for example, `old.example.org`); an isolated staging copy uses its own staging `rpId` (not in the code yet — HIL-2819) |
+| Relying-party ID (`rpId`) | The one row of `hilos_webauthn_rp`: the domain and the environment (`APP_ENV`) it was recorded in (`WebAuthnRpIdResolver`, read by `WebAuthnConfig::fromEnv()`, bound via `SHA-256(rpId)`) | Active; recorded from the host of the first `HILOS_ORIGINS` entry and kept when the list changes. `HILOS_WEBAUTHN_RP_ID` has left the environment catalog and is read only for an installation that has passkeys and no record yet | Migrated installation keeps its recorded `rpId` (for example, `old.example.org`); a staging copy with an `APP_ENV` of its own records the host of its own first entry (for example, `staging.example.org`) |
 | Related Origin Requests document | None | Public unauthenticated `GET /.well-known/webauthn` served over HTTPS on the `rpId` domain without requiring a session (not in the code yet — HIL-2820) | `200` `application/json` returning `{"origins":["https://new.example.net:8443"]}`, forwarded by the `rpId` domain's proxy for that path alone (not in the code yet — HIL-2820) |
 | Allowed ceremony origins (registration and sign-in) | `HILOS_WEBAUTHN_ORIGIN` — separate comma-separated list of exact origins (`WebAuthnConfig::isAllowedOrigin()`) | `HILOS_WEBAUTHN_ORIGIN` is retired when WebAuthn uses the entire `HILOS_ORIGINS` list for passkey registration and sign-in (not in the code yet — HIL-2821) | Registration and sign-in work across every entry in `HILOS_ORIGINS`; pre-migration passkeys work on `https://new.example.net:8443` in clients that support Related Origin Requests (not in the code yet — HIL-2821) |
 
 Operational boundaries for passkeys during and after a move:
 
-- **Preserving `rpId` without assuming its storage ahead of implementation:**
-  Existing passkeys are cryptographically bound to the `rpId` domain under which
-  they were registered. Moving an installation to `https://new.example.net:8443`
-  must keep that previous `rpId` rather than recomputing it from the new first
-  origin, whereas a separate staging copy of the database gets its own `rpId`
-  and never carries the production domain (not in the code yet — HIL-2819).
-  Where the preserved `rpId` is stored and how `HILOS_WEBAUTHN_RP_ID` is retired
-  are decided by that change — do not pre-create custom database rows or invent
-  a retirement mechanism ahead of it (not in the code yet — HIL-2819).
+- **Where `rpId` is stored and when it changes:** A passkey answers only to the
+  `rpId` domain it was registered under, so the installation records that domain
+  instead of deriving it from `HILOS_ORIGINS` on every read. The record is the
+  one row of `hilos_webauthn_rp`, a table that comes with `HilosFeature::AUTH`.
+  The users library writes it on its start and checks it before every passkey
+  ceremony; everything else only reads it.
+  - **Recorded in this environment:** the recorded domain holds, whatever
+    `HILOS_ORIGINS` says now.
+  - **Recorded in another environment** (a raw copy of the database opened where
+    `APP_ENV` names a different one): the row is overwritten with the host of
+    this installation's first `HILOS_ORIGINS` entry. `HILOS_WEBAUTHN_RP_ID` is
+    not read.
+  - **Not recorded yet:** the host of the first `HILOS_ORIGINS` entry is
+    recorded, unless passkeys are already registered and the next rule applies.
+- **Upgrading an installation that already has passkeys:** Keep
+  `HILOS_WEBAUTHN_RP_ID` set to its previous bare domain, without scheme or port,
+  for the first start of the new release. That start records it, and the variable
+  is not read while the record exists, so remove it afterwards;
+  [restoring a backup](#restoring-a-backup-with-passkeys) taken before the record
+  existed may call for it again. When the variable is missing or is not a bare
+  domain name, the host of the first `HILOS_ORIGINS` entry is recorded instead,
+  and passkeys registered under any other domain stop signing in. An installation
+  without passkeys does not read the variable.
+- <a id="restoring-a-backup-with-passkeys"></a>**Restoring a backup:** A
+  production backup restored into production brings back the passkeys, and their
+  recorded domain when the archive was taken after that domain had been recorded.
+  - **Archive taken before the record existed:** it brings the passkeys back
+    without a domain — the restore is allowed, and the migrations create
+    `hilos_webauthn_rp` empty. If the domain of those passkeys is not the host of
+    the first `HILOS_ORIGINS` entry (it is a parent domain, or the installation
+    has moved since), set `HILOS_WEBAUTHN_RP_ID` to that bare domain again
+    **before restoring** the archive, and remove it once `hilos_webauthn_rp`
+    holds the domain. Do not leave it until the next start: a running users
+    library records the domain before the first passkey ceremony, without waiting
+    for a restart, and the variable does not replace that record. A running
+    daemon reads `.env` afresh for this variable, while a value set in the
+    process environment reaches it only if the daemon is restarted with it before
+    the restore.
+  - **Anonymizing restore:** it empties `hilos_webauthn_rp` together with the
+    passkeys, and the installation then records its own domain.
+- **No hand edits:** Do not create or change the row by hand. Passkeys registered
+  under one domain do not sign in once the row names another.
 - **Public `GET /.well-known/webauthn` on the `rpId` domain:** On the `rpId`
   domain over HTTPS, `GET /.well-known/webauthn` must be reachable publicly
   without a session and return `200` with `Content-Type: application/json` in

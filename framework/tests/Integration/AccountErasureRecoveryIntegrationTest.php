@@ -110,6 +110,7 @@ final class AccountErasureRecoveryIntegrationTest extends HilosSessionIntegratio
 
     private const array TABLES = [
         'hilos_passkey_credential',
+        'hilos_webauthn_rp',
         'hilos_user_verification',
         'hilos_legal_acceptance_export',
         'hilos_notification',

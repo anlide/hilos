@@ -833,14 +833,6 @@ enum EnvConstants
     // ── WebAuthn / passkey (HIL-284) ─────────────────────────────────────────
 
     /**
-     * @var string WebAuthn Relying Party id — the registrable domain the passkey is
-     * scoped to (no scheme/port), e.g. "example.com". The authenticator hashes it into
-     * authenticatorData; verification compares against SHA-256 of this value. Default
-     * "localhost" for the dev stack.
-     */
-    case HILOS_WEBAUTHN_RP_ID;
-
-    /**
      * @var string Human-readable Relying Party name shown by the authenticator UI.
      * Default "Hilos". Outside production the environment is appended — "Hilos (local)"
      * (AuthenticatorName, HIL-1247); the value itself stays the plain name.
