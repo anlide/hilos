@@ -30,6 +30,7 @@ final class ConnectionsOrder extends BaseDTO
      * @param ?int $userId User named by a user-scoped reassessment
      * @param ?int $throughMembershipGeneration Largest generation removed by leaveGroups
      * @param ?ConnectionsGroupOperation $groupOperation Arguments of a group order with a typed result
+     * @param ?ConnectionsPageRelease $pageRelease Exact page opening named by a release order
      * @throws PeerTransportException When the address or operation arguments are invalid
      */
     public function __construct(
@@ -41,6 +42,7 @@ final class ConnectionsOrder extends BaseDTO
         public readonly ?int $userId = null,
         public readonly ?int $throughMembershipGeneration = null,
         public readonly ?ConnectionsGroupOperation $groupOperation = null,
+        public readonly ?ConnectionsPageRelease $pageRelease = null,
     ) {
         if ($id <= 0 || $to === '' || $toStart === '') {
             throw new PeerTransportException('A connections order requires a positive id and a complete recipient address');
@@ -53,7 +55,8 @@ final class ConnectionsOrder extends BaseDTO
             ? $throughMembershipGeneration !== null && $throughMembershipGeneration >= 0
             : $throughMembershipGeneration === null;
         $validGroup = $kind->requiresGroupResult() ? $groupOperation?->kind === $kind : $groupOperation === null;
-        if (!$validTarget || !$validGeneration || !$validGroup) {
+        $validRelease = ($kind === ConnectionsOrderKind::ReleasePage) === ($pageRelease !== null);
+        if (!$validTarget || !$validGeneration || !$validGroup || !$validRelease) {
             throw new PeerTransportException("Invalid target for connections order {$kind->value}");
         }
     }
@@ -63,7 +66,8 @@ final class ConnectionsOrder extends BaseDTO
     {
         return strlen((string)$this->id) + strlen($this->to) + strlen($this->toStart) + strlen($this->kind->value)
             + strlen((string)($this->userId ?? $this->acceptKey)) + strlen((string)$this->throughMembershipGeneration)
-            + ($this->groupOperation?->usefulBytes() ?? 0);
+            + ($this->groupOperation?->usefulBytes() ?? 0)
+            + ($this->pageRelease?->usefulBytes() ?? 0);
     }
 
     /**
@@ -75,7 +79,8 @@ final class ConnectionsOrder extends BaseDTO
         return $this === $other || ($this->id === $other->id && $this->to === $other->to && $this->toStart === $other->toStart
             && $this->kind === $other->kind && $this->acceptKey === $other->acceptKey && $this->userId === $other->userId
             && $this->throughMembershipGeneration === $other->throughMembershipGeneration
-            && $this->groupOperation?->toArray() === $other->groupOperation?->toArray());
+            && $this->groupOperation?->toArray() === $other->groupOperation?->toArray()
+            && $this->pageRelease?->toArray() === $other->pageRelease?->toArray());
     }
 
     /** @return array<string, mixed> Order addressed to the recipient */
@@ -91,7 +96,8 @@ final class ConnectionsOrder extends BaseDTO
             : [self::FIELD_ACCEPT_KEY => $this->acceptKey])
             + ($this->kind === ConnectionsOrderKind::LeaveGroups
                 ? [self::FIELD_THROUGH_MEMBERSHIP_GENERATION => $this->throughMembershipGeneration] : [])
-            + ($this->groupOperation?->toArray() ?? []);
+            + ($this->groupOperation?->toArray() ?? [])
+            + ($this->pageRelease?->toArray() ?? []);
     }
 
     /**
@@ -113,6 +119,11 @@ final class ConnectionsOrder extends BaseDTO
                 throughMembershipGeneration: $kind === ConnectionsOrderKind::LeaveGroups
                     ? self::requireInt($data, self::FIELD_THROUGH_MEMBERSHIP_GENERATION) : null,
                 groupOperation: $kind->requiresGroupResult() ? self::readGroupOperation($kind, $data) : null,
+                pageRelease: $kind === ConnectionsOrderKind::ReleasePage ? new ConnectionsPageRelease(
+                    self::requireString($data, ConnectionsPageRelease::FIELD_AGENT_ID),
+                    self::requireString($data, ConnectionsPageRelease::FIELD_PAGE),
+                    self::requireString($data, ConnectionsPageRelease::FIELD_DELIVERY_ID),
+                ) : null,
             );
         } catch (InvalidFormatException | ValueError $e) {
             throw new PeerTransportException($e->getMessage(), previous: $e);

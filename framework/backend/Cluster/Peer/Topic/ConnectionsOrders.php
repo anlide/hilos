@@ -18,7 +18,7 @@ final class ConnectionsOrders
     /** @var array<string, array<int, ConnectionsApplied>> Local outcomes by publisher and number */
     public private(set) array $applied = [];
 
-    /** @var array<string, SplQueue<array{ConnectionsOrderKind, string|int, bool}|ConnectionsGroupRequest>> Debt pending start binding */
+    /** @var array<string, SplQueue<array{ConnectionsOrderKind, string|int, bool}|ConnectionsGroupRequest|ConnectionsPageReleaseRequest>> */
     private array $unbound = [];
 
     /** @var array<int, ConnectionsGroupRequest> Issuer-local waits, held only while the numbered debt is open */
@@ -87,6 +87,21 @@ final class ConnectionsOrders
             return null;
         }
         return $this->issueGroup($nodeId, $start, $request);
+    }
+
+    /**
+     * @param string $nodeId Node that received the opening
+     * @param ConnectionsPageReleaseRequest $request Release addressed to its original process
+     * @return ?ConnectionsOrder Published debt, or null until earlier requests take their numbers
+     * @throws PeerTransportException When the address or order number is invalid
+     */
+    public function requestPageRelease(string $nodeId, ConnectionsPageReleaseRequest $request): ?ConnectionsOrder
+    {
+        if (isset($this->unbound[$nodeId])) {
+            $this->unbound[$nodeId]->enqueue($request);
+            return null;
+        }
+        return $this->issue($request->bind($this->nextId(), $nodeId));
     }
 
     /**
@@ -191,9 +206,9 @@ final class ConnectionsOrders
 
     /**
      * @param string $nodeId Recipient whose first snapshot still awaits binding
-     * @return array{ConnectionsOrderKind, string|int, bool}|ConnectionsGroupRequest|null Original head, kept until issue commits
+     * @return array{ConnectionsOrderKind, string|int, bool}|ConnectionsGroupRequest|ConnectionsPageReleaseRequest|null Head, kept until issue commits
      */
-    public function unboundHead(string $nodeId): array|ConnectionsGroupRequest|null
+    public function unboundHead(string $nodeId): array|ConnectionsGroupRequest|ConnectionsPageReleaseRequest|null
     {
         return ($this->unbound[$nodeId] ?? null)?->bottom();
     }
@@ -215,9 +230,9 @@ final class ConnectionsOrders
 
     /**
      * @param string $nodeId Recipient with a nonempty unbound FIFO
-     * @return array{ConnectionsOrderKind, string|int, bool}|ConnectionsGroupRequest Original queue head
+     * @return array{ConnectionsOrderKind, string|int, bool}|ConnectionsGroupRequest|ConnectionsPageReleaseRequest Original queue head
      */
-    public function takeUnboundHead(string $nodeId): array|ConnectionsGroupRequest
+    public function takeUnboundHead(string $nodeId): array|ConnectionsGroupRequest|ConnectionsPageReleaseRequest
     {
         $queue = $this->unbound[$nodeId];
         $request = $queue->dequeue();

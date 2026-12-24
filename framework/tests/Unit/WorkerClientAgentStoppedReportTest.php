@@ -10,7 +10,13 @@ use Hilos\Constants\CommandConstants;
 use Hilos\Constants\HilosAgentType;
 use Hilos\Core\Daemon\DaemonManager;
 use Hilos\Core\Daemon\DaemonNodeReportTestDoor;
+use Hilos\Core\Daemon\PeerPageOpening;
 use Hilos\Core\Router\SignalRouter;
+use Hilos\Core\Router\SignalSource;
+use Hilos\Cluster\Peer\Topic\ConnectionsApplied;
+use Hilos\Cluster\Peer\Topic\ConnectionsOrder;
+use Hilos\Cluster\Peer\Topic\ConnectionsOrderKind;
+use Hilos\Cluster\Peer\Topic\ConnectionsPageRelease;
 use Hilos\Socket\Command\DTO\CommandRequestDTO;
 use Hilos\Socket\Command\DTO\CommandReplyDTO;
 use Hilos\Socket\Server\CommandServer;
@@ -130,10 +136,18 @@ final class WorkerClientAgentStoppedReportTest extends TestCase
         $replacement->method('getWorkerClient')->willReturn($client);
         $manager->addAgent(self::AGENT_ID, $replacement, self::WORKER_INDEX, false);
         $client->sendAgentStart(self::AGENT_ID);
+        $opening = new PeerPageOpening(new SignalSource(SignalSource::WEBSOCKET), 'node-b', 'start-b',
+            'tab-a', self::AGENT_ID, 'activity', 'replacement-opening', admission: null, identityRouted: true);
+        $client->rememberPeerPageOpening($opening);
+        $release = new ConnectionsOrder(1, 'node-a', 'start-a', ConnectionsOrderKind::ReleasePage, $opening->acceptKey,
+            pageRelease: new ConnectionsPageRelease(self::AGENT_ID, $opening->page, $opening->deliveryId));
+        $origin = new ConnectionsApplied($opening->originNode, $opening->originStart, $release->id);
 
         try {
+            $this->assertTrue($client->hasPeerPageOpening($release, $origin));
             $this->receiveReport($client, WorkerAgentStoppedDTO::forOrder(self::AGENT_ID, 1));
             $this->assertSame([self::AGENT_ID], $client->unansweredStarts());
+            $this->assertTrue($client->hasPeerPageOpening($release, $origin));
             $this->assertSame($replacement, $manager->getAgent(self::AGENT_ID));
             $this->assertSame($stopLog, $this->logContent());
         } finally {

@@ -6,12 +6,26 @@ namespace Hilos\Core\Daemon;
 
 use Closure;
 use Hilos\Cluster\Peer\PeerPageAdmission;
+use Hilos\Cluster\Peer\Session\PeerNodeSession;
+use Hilos\Socket\WebSocket\DTO\WebSocketPageSubscribeSignalDTO;
 use Hilos\Cluster\Placement\PageMirrorProof;
 use Hilos\Cluster\Placement\PlacementId;
 
 /** One process's delivery obligation to a selected agent; absent after completion or cancellation. */
 final class PendingPageDelivery
 {
+    /** Normalized original request, including the table windows checked on a relay. */
+    public ?WebSocketPageSubscribeSignalDTO $handoffRequest = null;
+
+    /** Direct session used for the relayed worker's latest question and its reply. */
+    public ?PeerNodeSession $probeSession = null;
+
+    /** Latest question, retained through admission of its reply to IPC. */
+    public ?string $workerChallenge = null;
+
+    /** Whether the latest question can still accept an answer. */
+    public bool $workerProbePending = false;
+
     /** Start observed on the selected route, retained for legacy returns and obsolete deliveries. */
     public ?PageMirrorProof $mirrorProof = null;
 
@@ -50,6 +64,7 @@ final class PendingPageDelivery
      * @param ?PageHandoffIdentity $identity Expected connection row certified by the request
      * @param ?PlacementId $placementOrder Order stamped on a local send or proven by a relay
      * @param ?PeerPageAdmission $pageAdmission Original socket authority of this local serving registration
+     * @param ?PeerPageOpening $peerOpening Exact peer attempt while its first handoff is pending
      */
     public function __construct(
         public readonly string $acceptKey,
@@ -62,6 +77,7 @@ final class PendingPageDelivery
         public readonly ?PageHandoffIdentity $identity = null,
         public ?PlacementId $placementOrder = null,
         public readonly ?PeerPageAdmission $pageAdmission = null,
+        public readonly ?PeerPageOpening $peerOpening = null,
     ) {
         $this->params = $params;
     }

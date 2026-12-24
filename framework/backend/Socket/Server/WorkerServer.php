@@ -12,6 +12,8 @@ use Generator;
 use WeakMap;
 use WeakReference;
 use Closure;
+use Hilos\Cluster\Peer\Topic\ConnectionsApplied;
+use Hilos\Cluster\Peer\Topic\ConnectionsOrder;
 use Hilos\Cluster\Peer\Request\PeerRequestReply;
 use Hilos\Core\Agent\Daemon\AgentStartSink;
 use Hilos\Cluster\Placement\ClusterPlacement;
@@ -43,6 +45,7 @@ use Hilos\Constants\WorkerConstants;
 use Hilos\Core\Agent\AgentId;
 use Hilos\Core\Daemon\DaemonManager;
 use Hilos\Core\Daemon\PageHandoffIdentity;
+use Hilos\Core\Daemon\PeerPageOpening;
 use Hilos\Core\Agent\AgentRegistry;
 use Hilos\Core\Daemon\ContainedFailure;
 use Hilos\DaemonSection\DaemonWorkerBusy;
@@ -4465,24 +4468,38 @@ abstract class WorkerServer extends AbstractServer implements
             $this->reportAgentSignalRefusal($messageDto, null);
             return;
         }
+        $opening = PeerPageOpening::fromSource($signal->signalSource);
+        $onStarted = $messageDto->onWriteStarted;
+        $observe = $onStarted === null && $opening === null ? null : function () use (
+            $agentId, $agentDaemon, $workerClient, $onStarted, $opening,
+        ): void {
+            if ($opening !== null) {
+                $workerClient->rememberPeerPageOpening($opening);
+                $opening->finishAdmission();
+            }
+            if ($onStarted !== null && $this->agentManager->getAgent($agentId) === $agentDaemon && $agentDaemon->hasWorkerClient()
+                && $agentDaemon->getWorkerClient() === $workerClient) {
+                $onStarted($agentDaemon, $workerClient);
+            }
+        };
         if ($messageDto->writeRevoked !== null && $permitted !== null) {
-            $workerClient->sendWindowSubscribeInTurn($line, $agentId, $permitted, $messageDto->writeRevoked, $messageDto->maintenanceSubscribe);
+            $workerClient->sendWindowSubscribeInTurn(
+                $line, $agentId, $permitted, $messageDto->writeRevoked, $messageDto->maintenanceSubscribe, $observe,
+            );
             return;
         }
         if (ActionRequestSource::trackedAction($signal) === null) {
-            if ($signal->signalType->getType() === SignalTypeConstants::GROUP_SUBSCRIBE) {
+            $type = $signal->signalType->getType();
+            if ($type === SignalTypeConstants::PAGE_UNSUBSCRIBE || $type === SignalTypeConstants::CONNECTION_CLOSE) {
+                $workerClient->sendPageRetirementInTurn($messageDto, $line, $permitted);
+                return;
+            }
+            if ($type === SignalTypeConstants::GROUP_SUBSCRIBE) {
                 $workerClient->rememberBrowserGroupAdmission($signal, $agentDaemon);
                 $previousPermission = $permitted;
                 $permitted = static fn (): bool => $workerClient->mayWriteBrowserGroupAdmission($signal)
                     && ($previousPermission === null || $previousPermission());
             }
-            $onStarted = $messageDto->onWriteStarted;
-            $observe = $onStarted === null ? null : function () use ($agentId, $agentDaemon, $workerClient, $onStarted): void {
-                if ($this->agentManager->getAgent($agentId) === $agentDaemon && $agentDaemon->hasWorkerClient()
-                    && $agentDaemon->getWorkerClient() === $workerClient) {
-                    $onStarted($agentDaemon, $workerClient);
-                }
-            };
             $workerClient->sendInTurn($line, $agentId, $permitted, $observe);
             return;
         }
@@ -6404,6 +6421,21 @@ abstract class WorkerServer extends AbstractServer implements
         if ($agent?->hasWorkerClient() === true) {
             $agent->getWorkerClient()->releaseRestartPageMirror($release);
         }
+    }
+
+    /**
+     * @param ConnectionsOrder $order Exact opening named by the release
+     * @param ConnectionsApplied $identity Publisher and process owning the order
+     * @return ?WorkerClient Original IPC still holding the opening
+     */
+    public function pageReleaseWorker(ConnectionsOrder $order, ConnectionsApplied $identity): ?WorkerClient
+    {
+        foreach ($this->clients as $worker) {
+            if ($worker instanceof WorkerClient && $worker->hasPeerPageOpening($order, $identity)) {
+                return $worker;
+            }
+        }
+        return null;
     }
 
     /**

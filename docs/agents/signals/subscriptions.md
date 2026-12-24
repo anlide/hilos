@@ -170,8 +170,24 @@ retires an unstarted control and ends the old return's effect on fresh actions.
 The browser sends a new ordinary `page_subscribe` with its current table windows.
 
 ### Unsubscribe
-Sent on page leave or WS close. The same page cleanup (`onUnsubscribe`) also
-runs on a refusal
+The browser sends `PAGE_UNSUBSCRIBE` on explicit page leave. The socket master
+publishes an exact release for an addressed remote opening before dropping
+its registration. A replacement subscribe releases the preceding remote
+token even when the page and parameters match. A confirmed socket close can
+retire the opening on the original IPC.
+
+The worker registers ordinary page openings after assembling their answer.
+The mirror keeps the socket opening token when supplied, including for
+Integrations, Daemon and Logs. An exact unsubscribe removes the matching
+parked subscribe or identity wait and the matching mirror. With a live
+holder, the usual agent and page unsubscribe hooks release the page's
+resources, including viewer registrations, and the worker drops its
+subscriber count and releases source interest when its remaining work permits
+it. A different tab or a newer token keeps its own registration. When a
+replacement for an opening with a token reaches the same worker under a
+different owner first, the worker runs the previous owner's cleanup before
+registering the new opening.
+The page's `onUnsubscribe` cleanup also runs on a refusal
 ([A refusal releases what the page holds](../architecture/page-access-control.md#a-refusal-releases-what-the-page-holds)).
 ```
 PAGE_UNSUBSCRIBE
@@ -234,15 +250,21 @@ but it does not hold the connection's whole queue. Synthetic resends without a
 browser-issued token do not start or finish another request's hold. Unsubscribe,
 navigation, disconnect or loss of the serving attempt cancels the unfinished
 packet. A correlated transport refusal already proved by the socket master
-or received from the authenticated peer remains owed after that packet is canceled. It
-keeps its own position relative to other surviving refusals. A reconnect
-starts with a new socket queue. When a remote identity
-handoff reaches its deadline, the socket settles the exact attempt. Expiry and
-internal reassessment address the release to that attempt's historical node.
-The receiving master clears the matching hold or sends the release to its
-already-started local holder. A stopped holder's original worker retires the
-exact mirror and its source interests as part of the stop. It runs the agent's
-and page's unsubscribe hooks before `onStop()` while the holder is still live.
+or received from the authenticated peer remains owed after that packet is
+canceled. It keeps its own position relative to other surviving refusals.
+A reconnect starts with a new socket queue. Canceling the tab's wait or
+starting a new subscribe can leave an outstanding
+[`releasePage` order](../architecture/transport.md#the-node-session) for the
+old opening. That order is settled by its applied record within the
+publisher's process lifetime.
+
+When a remote identity handoff reaches its deadline, the socket settles the
+exact attempt. Expiry and internal reassessment address cleanup to the
+historical holder, using the recorded relay release address when there is
+one. The receiving master clears the matching hold or sends the release to
+the holder's worker. When a stop retires a live mirror, the worker runs the
+agent's and page's unsubscribe hooks before `onStop()` and drops the mirror
+and its source interests.
 For an in-place POLICY restart, confirmed mirrors can stay on the original IPC
 through the start and, for a socket in its live roster, until the worker can
 confirm the connection row again. The retained mirror cannot publish a whole

@@ -43,6 +43,7 @@ use Hilos\Cluster\Connections\ConnectionOrderResult;
 use Hilos\Cluster\Peer\Topic\ConnectionsApplied;
 use Hilos\Cluster\Peer\Topic\ConnectionsOrder;
 use Hilos\Cluster\Peer\Topic\ConnectionsOrderKind;
+use Hilos\Cluster\Peer\Topic\ConnectionsPageRelease;
 use Hilos\Cluster\Connections\ClusterClientLocation;
 use Hilos\Cluster\Exception\ClusterConfigurationException;
 use Hilos\Cluster\Exception\ClusterDisabledException;
@@ -76,7 +77,6 @@ use Hilos\Cluster\Placement\PageMirrorBasis;
 use Hilos\Cluster\Peer\Session\PeerUploadActionReply;
 use Hilos\Cluster\Placement\BestFitPlacementPolicy;
 use Hilos\Cluster\Placement\ClusterPlacement;
-use Hilos\Cluster\Placement\PlacementId;
 use Hilos\Cluster\Placement\PlacementExecutor;
 use Hilos\Cluster\Placement\PlacementObserver;
 use Hilos\Cluster\Placement\PlacementRestartSink;
@@ -422,6 +422,7 @@ abstract class DaemonManager extends BaseManager implements
     use TerminalPageRecoveryTrait;
     use DaemonGroupOperationsTrait;
     use PolicyPageRecoveryTrait;
+    use PageHandoffTrait;
 
     /** Explicit opt-in to a project's atomic updateSubscriptions() override during retained dispatch. */
     protected const bool USE_SUBSCRIPTION_CALLBACK = false;
@@ -555,6 +556,9 @@ abstract class DaemonManager extends BaseManager implements
 
     /** @var ?WeakMap<ConnectionsOrder, ConnectionOrderWorkerDelivery> Local progress for each still-open publisher order */
     private ?WeakMap $connectionOrderDeliveries = null;
+
+    /** @var ?WeakMap<ConnectionsOrder, PageReleaseWorkerDelivery> Exact releases still owned by the connections topic */
+    private ?WeakMap $pageReleaseDeliveries = null;
 
     /** @var ?HttpRouter HTTP router instance */
     protected ?HttpRouter $httpRouter = null;
@@ -1289,6 +1293,7 @@ abstract class DaemonManager extends BaseManager implements
     {
         $this->policyDeclarations->noteChanged($agentId);
         $this->probeFleetSupervisor->noteChanged($agentId);
+        $this->resumePageRelays(agentId: $agentId);
         $this->resumeConnectionsOrdersOnLocalFact();
     }
 
@@ -1296,7 +1301,7 @@ abstract class DaemonManager extends BaseManager implements
     private function resumeConnectionsOrdersOnLocalFact(): void
     {
         $this->findPeerServer()?->resumeConnectionsOrdersOnLocalFact(
-            $this->connectionOrderDeliveries !== null && count($this->connectionOrderDeliveries) > 0,
+            count($this->connectionOrderDeliveries ?? []) > 0 || count($this->pageReleaseDeliveries ?? []) > 0,
         );
         $this->wakeWorkerGroupAttempts();
     }
@@ -3914,6 +3919,7 @@ abstract class DaemonManager extends BaseManager implements
         }
         if ($server instanceof PeerServer) {
             $server->setPeerRefusalFactory($this->preparePeerRefusal(...));
+            $server->setPageHandoffLookup(fn (string $key, string $id): ?PendingPageDelivery => $this->pendingPageIndex()->get($key, $id));
             $server->setPlacementDuty($this->agentRestarts->runPeerPlacementDuty(...));
         }
         if ($server instanceof WorkerServer || $server instanceof PeerServer) {
@@ -5227,6 +5233,18 @@ abstract class DaemonManager extends BaseManager implements
         $agentLabel = $agentIndex !== null ? "{$agentType} (index: {$agentIndex})" : $agentType;
 
         $request = $signal->data;
+        if (PageHandoffIdentity::isRelayProof($signal)) {
+            return;
+        }
+        if ($dispatch->placementRecoveryRelay && $request instanceof WebSocketPageSubscribeSignalDTO
+            && $request->deliveryId !== null && PageHandoffIdentity::fromMeta($signal->meta) !== null) {
+            $relay = PeerPageOpening::fromSource($signal->signalSource)?->relay;
+            if ($relay !== null && $relay->frame->agentType === $agentType && $relay->frame->agentIndex === $agentIndex) {
+                $relay->dispatched = true;
+                $this->tryPageRelay($dispatch, $relay);
+            }
+            return;
+        }
         if ($signal->signalSource instanceof PeerPageRequestSource
             && $signal->signalSource->admission->session->session->endReason() !== null) {
             return;
@@ -5245,6 +5263,9 @@ abstract class DaemonManager extends BaseManager implements
             $this->dispatchSourceWork(fn (SignalDispatch $effect): Generator => $this->returnRelayedPageDelivery(
                 $effect, $request->acceptKey, $request->page ?? $signalName, $request->params, $request->deliveryId,
             ), $dispatch);
+            return;
+        }
+        if (PeerPageOpening::fromSource($signal->signalSource)?->isRevoked()) {
             return;
         }
         if ($signalType === SignalTypeConstants::PAGE_ACCESS_REASSESS && $signal->signalSource->getSource() === SignalSource::DAEMON
@@ -5286,46 +5307,7 @@ abstract class DaemonManager extends BaseManager implements
         }
 
         if (isset($signal->meta[PageHandoffIdentity::META_PROOF])) {
-            if (!$request instanceof WebSocketPageSubscribeSignalDTO || !PageHandoffIdentity::isReply($signal, $request)) {
-                return;
-            }
-            $agentId = $this->agentManagerDaemon->buildAgentId($agentType, $agentIndex);
-            $granted = $signal->meta[PageHandoffIdentity::META_PROOF] === PageHandoffIdentity::GRANTED;
-            $index = $this->pendingPageIndex();
-            $pending = $index->get($request->acceptKey, $request->deliveryId);
-            $permitted = null;
-            if ($granted) {
-                if (!$pending?->handoff || $pending->awaitsRecovery || $pending->nodeId !== null
-                    || $pending->agentId !== $agentId || $pending->page !== $request->page
-                    || !self::samePageParams($pending->params, $request->params)
-                    || $pending->identity != PageHandoffIdentity::fromMeta($signal->meta)) {
-                    return;
-                }
-                if (!self::isLocalPageHandoffOwner($agentType, $agentIndex)) {
-                    $this->answerStartRefusedSubscription($signal);
-                    return;
-                }
-                if (!self::isCurrentPageHandoffGrant($agentId, $signal)) {
-                    return;
-                }
-                $ledger = WeakReference::create($index);
-                $permitted = static fn (): bool => !$pending->awaitsRecovery
-                    && $ledger->get()?->get($pending->acceptKey, $pending->deliveryId) === $pending;
-            } elseif ($this->deliveryClient($dispatch, $request->acceptKey) === null && $pending?->handoff && $pending->agentId === $agentId) {
-                $this->settlePendingPageDelivery($pending);
-            }
-            try {
-                if ($this->agentManagerDaemon->isAgentStarted($agentId)) {
-                    $workerServer->sendSignalToAgent($agentType, $agentIndex,
-                        new DaemonAgentMessageDTO($agentId, $signal, writePermitted: $permitted));
-                    return;
-                }
-            } catch (HilosException $failure) {
-                Logger::warning('Page handoff could not reach its serving worker: ' . $failure::class);
-            }
-            if ($granted) {
-                $this->answerStartRefusedSubscription($signal);
-            }
+            $this->deliverPageHandoffReply($dispatch, $workerServer, $agentType, $agentIndex, $signal);
             return;
         }
 
@@ -7116,6 +7098,20 @@ abstract class DaemonManager extends BaseManager implements
 
         if ($this->isAbandonedPageDelivery($dispatch, $signal) || $this->isStalePageRecovery($dispatch, $signal)) {
             return SignalDispatchPhase::Terminal;
+        }
+        if (PageHandoffIdentity::isRelayProof($signal)) {
+            return SignalDispatchPhase::Terminal;
+        }
+        if (($signal->meta[PageHandoffIdentity::META_PROOF] ?? null) === PageHandoffIdentity::PROBE
+            && isset($signal->meta[PageHandoffIdentity::META_RELAY_FROM]) && $signal->data instanceof WebSocketSignalData
+            && $signal->data->data instanceof WebSocketPageSubscribeSignalDTO && $signal->data->data->deliveryId !== null) {
+            $request = $signal->data->data;
+            $pending = $this->pendingPageIndex()->get($request->acceptKey, $request->deliveryId);
+            if ($peerServer !== null && $pending?->peerOpening?->relayWorker !== null) {
+                $this->forwardRelayWorkerProbe($peerServer, $pending, $signal, $request);
+                $this->acceptPageDeliveryControl($dispatch, $signal);
+                return SignalDispatchPhase::Terminal;
+            }
         }
         $signal = $this->bindPageCompletionOutcome($dispatch, $signal);
         $dispatch->replaceSignal($signal);
@@ -12644,6 +12640,7 @@ abstract class DaemonManager extends BaseManager implements
      */
     public function recoverPeerPageHandoffs(string $nodeId): void
     {
+        $this->resumePageRelays(nodeId: $nodeId);
         $this->wakePeerPageReturns($nodeId);
         $this->recoverRefusedPageHandoffs($this->pendingPageIndex()->recoveryCandidates(nodeId: $nodeId));
     }
@@ -12655,25 +12652,56 @@ abstract class DaemonManager extends BaseManager implements
     public function recoverPeerPageReturns(string $nodeId, array $closed = []): void
     {
         if ($closed !== []) {
-            $this->queueSignalEffectInDispatch(function (SignalDispatch $dispatch) use ($nodeId, $closed): Generator {
-                yield;
-                foreach ($closed as $acceptKey) {
-                    $mintedNode = ClusterAcceptKey::nodeOf($acceptKey);
-                    if (($mintedNode === null || $mintedNode === $nodeId)
-                        && Hilos::$cluster?->clientConnections()?->announcingNode($acceptKey) === null
-                        && $this->deliveryClient($dispatch, $acceptKey) === null) {
-                        $this->cancelPendingPageDeliveries($dispatch, $acceptKey, cancelSocket: false);
-                    }
-                    yield;
-                }
-            }, null, defer: true);
+            $this->queueSignalEffectInDispatch(
+                fn (SignalDispatch $dispatch): Generator => $this->retireClosedPeerPageOpenings($dispatch, $nodeId, $closed),
+                null,
+                defer: true,
+            );
         }
         $this->wakePeerPageReturns($nodeId, hasConnectionPicture: true);
+    }
+
+    /**
+     * @param SignalDispatch $dispatch Owner of the confirmed close effect
+     * @param string $nodeId Publisher that confirmed the closure
+     * @param list<string> $closed Keys retired by its accepted picture
+     * @return Generator<int, void> Cancellation of pending deliveries and retirement on the original IPC
+     * @throws InvalidArgumentException When an opening cannot name its original page
+     */
+    private function retireClosedPeerPageOpenings(SignalDispatch $dispatch, string $nodeId, array $closed): Generator
+    {
+        yield;
+        $stillClosed = fn (string $acceptKey): bool => Hilos::$cluster?->clientConnections()?->announcingNode($acceptKey) === null
+            && $this->deliveryClient($dispatch, $acceptKey) === null;
+        $confirmed = [];
+        foreach ($closed as $acceptKey) {
+            $mintedNode = ClusterAcceptKey::nodeOf($acceptKey);
+            if (($mintedNode === null || $mintedNode === $nodeId) && $stillClosed($acceptKey)) {
+                $confirmed[$acceptKey] = true;
+                $this->cancelPendingPageDeliveries($dispatch, $acceptKey, cancelSocket: false);
+            }
+            yield;
+        }
+        if ($confirmed === []) {
+            return;
+        }
+        foreach ($this->findWorkerServer()?->getClients() ?? [] as $worker) {
+            if ($worker instanceof WorkerClient) {
+                yield from $worker->visitPeerPageOpenings($confirmed, function (PeerPageOpening $opening) use ($worker, $nodeId, $stillClosed): void {
+                    if ($opening->originNode === $nodeId && $stillClosed($opening->acceptKey)) {
+                        $release = $this->pageHandoffRelease($opening->acceptKey, $opening->page, $opening->deliveryId);
+                        $worker->releaseClosedPeerPageOpening($opening, new DaemonAgentMessageDTO($opening->agentId, $release)->toJson());
+                    }
+                });
+            }
+            yield;
+        }
     }
 
     /** @param PeerNodeSession $session Ended socket-master generation whose return authority expired */
     public function retirePeerPageReturns(PeerNodeSession $session): void
     {
+        $this->resumePageRelays(nodeId: $session->nodeId);
         $pages = $this->pendingPageIndex();
         $synthetic = $pages->retireSyntheticPageAdmissions($session);
         $this->queueSignalEffectInDispatch(function () use ($pages, $session, $synthetic): Generator {
@@ -12741,9 +12769,13 @@ abstract class DaemonManager extends BaseManager implements
         ?string $pageMirrorGeneration = null,
     ): void
     {
-        if (($signal->meta[PageHandoffIdentity::META_PROOF] ?? null) === PageHandoffIdentity::PROBE) {
+        $proof = $signal->meta[PageHandoffIdentity::META_PROOF] ?? null;
+        if (PageHandoffIdentity::isRelayProof($signal) && ($proof !== PageHandoffIdentity::RELAY_PROBE || $sender === null)) {
+            return;
+        }
+        if ($proof === PageHandoffIdentity::PROBE || $proof === PageHandoffIdentity::RELAY_PROBE) {
             $this->queueSignalEffectInDispatch(
-                fn(SignalDispatch $dispatch): Generator => $this->replyToPageHandoffProbe($dispatch, $acceptKey, $signal),
+                fn(SignalDispatch $dispatch): Generator => $this->replyToPageHandoffProbe($dispatch, $acceptKey, $signal, $sender),
                 null,
                 peerApplyContext: 'page handoff authority',
             );
@@ -12892,363 +12924,6 @@ abstract class DaemonManager extends BaseManager implements
             && $client?->getSocket() !== null && !$client->shouldClose()) {
             $this->sendSignalToWebSocketClient($this->directSignalDispatch($completion), $server, $completion, $client->acceptKey);
         }
-    }
-
-    /**
-     * The serving worker asks only once it can run the handoff. The socket's current token is
-     * checked at the reply effect, after any peer transport yield and before an affirmative reply.
-     *
-     * @param SignalDispatch $dispatch Original probe's dispatch lifetime
-     * @param string $acceptKey Socket named by the addressed probe
-     * @param SignalDTO $probe Request for proof from a ready serving worker
-     * @return Generator<int, void> Existing local worker or addressed peer delivery
-     * @throws Throwable When the transport or terminal effect fails
-     */
-    private function replyToPageHandoffProbe(SignalDispatch $dispatch, string $acceptKey, SignalDTO $probe): Generator
-    {
-        yield;
-        $probeData = $probe->data;
-        $request = $probeData instanceof WebSocketSignalData ? $probeData->data : null;
-        $agentType = $probe->signalSource->getType();
-        $agentIndex = $probe->signalSource->getIndex();
-        $identity = PageHandoffIdentity::fromMeta($probe->meta);
-        $challenge = $probe->meta[PageHandoffIdentity::META_CHALLENGE] ?? null;
-        $expiry = $probe->meta[PageHandoffIdentity::META_TERMINAL_REFUSAL] ?? null;
-        if ($probe->signalType->getType() !== SignalTypeConstants::WS_USER
-            || $probe->signalName->getName() !== SignalTypeConstants::PAGE_ACCESS_REASSESS
-            || $probe->signalSource->getSource() !== SignalSource::AGENT
-            || !$request instanceof WebSocketPageSubscribeSignalDTO || $request->acceptKey !== $acceptKey
-            || $request->page === null || $request->deliveryId === null || $agentType === null || $identity === null
-            || ($expiry === null ? !PageHandoffIdentity::isChallenge($challenge) : $expiry !== $request->deliveryId)
-            || $probeData->targetAcceptKey !== $acceptKey) {
-            return;
-        }
-        $replyNode = $probe->meta[PageHandoffIdentity::META_REPLY_NODE] ?? null;
-        if ($replyNode !== null && !is_string($replyNode)) {
-            return;
-        }
-        $relayFrom = $probe->meta[PageHandoffIdentity::META_RELAY_FROM] ?? null;
-        $relayOrder = PageHandoffIdentity::relayOrder($probe->meta);
-        $workerOrder = PageHandoffIdentity::workerOrder($probe->meta);
-        if ($expiry !== null) {
-            yield from $this->resolveSignalEffectClient($dispatch, $acceptKey);
-            $pending = $this->pendingPageIndex()->get($acceptKey, $expiry);
-            $client = $this->deliveryClient($dispatch, $acceptKey);
-            if ($client?->isCurrentPageSubscription($request->page, $expiry) === true
-                && $client->isDeliveryPending($request->page, $expiry)
-                && $pending?->handoff && !$pending->awaitsRecovery && $pending->page === $request->page
-                && self::samePageParams($pending->params, $request->params) && $pending->identity == $identity
-                && $pending->agentId === $this->agentManagerDaemon->buildAgentId($agentType, $agentIndex)
-                && $this->matchesPageHandoffExpirySender($pending, $replyNode, $relayFrom, $relayOrder, $workerOrder)) {
-                $this->completeExpiredPageHandoff($client, $pending);
-            }
-            return;
-        }
-
-        $reply = function () use (
-            $dispatch, $request, $agentType, $agentIndex, $identity, $challenge, $replyNode, $relayFrom, $relayOrder, $workerOrder,
-        ): SignalDTO {
-            $subscription = Hilos::$sr->pageSubscription($request->acceptKey);
-            $client = $this->deliveryClient($dispatch, $request->acceptKey);
-            $pending = $this->pendingPageIndex()->get($request->acceptKey, $request->deliveryId);
-            $granted = $subscription?->deliveryId === $request->deliveryId && $subscription->page === $request->page
-                && $subscription->agentType === $agentType && $subscription->agentIndex === $agentIndex
-                && $client?->isCurrentPageSubscription($request->page, $request->deliveryId) === true
-                && $client->isDeliveryPending($request->page, $request->deliveryId)
-                && $pending?->handoff === true && !$pending->awaitsRecovery
-                && $pending->agentId === $this->agentManagerDaemon->buildAgentId($agentType, $agentIndex)
-                && $pending->page === $request->page && self::samePageParams($pending->params, $request->params)
-                && $pending->identity == $identity && $identity == PageHandoffIdentity::current($request->acceptKey)
-                && $this->permitsPageHandoffProbe($pending, $agentType, $agentIndex, $replyNode, $relayFrom, $relayOrder, $workerOrder);
-            if ($granted && $pending->nodeId !== $replyNode) {
-                // The verified relay changes the serving node on the original socket ledger.
-                $this->signalDispatcher()->recordPendingPageDelivery(new PendingPageDelivery(
-                    $pending->acceptKey, $pending->page, $pending->deliveryId, $pending->params, $pending->agentId,
-                    $replyNode, handoff: true, identity: $identity, placementOrder: $workerOrder,
-                ));
-                $subscription->handoffServingNode = $replyNode;
-            }
-            if ($client?->isPageHandoffDue($request->deliveryId) === true) {
-                $client->expireDuePageHandoff();
-                $granted = false;
-            }
-
-            return new SignalDTO(
-                new SignalSource(SignalSource::DAEMON),
-                new SignalType(SignalTypeConstants::PAGE_ACCESS_REASSESS),
-                new SignalName($request->page),
-                $request,
-                [
-                    ...$identity->toMeta(),
-                    PageHandoffIdentity::META_CHALLENGE => $challenge,
-                    PageHandoffIdentity::META_PROOF => $granted ? PageHandoffIdentity::GRANTED : PageHandoffIdentity::REFUSED,
-                    ...($granted && $workerOrder !== null ? [PageHandoffIdentity::META_WORKER_ORDER => $workerOrder->toArray()] : []),
-                ],
-            );
-        };
-        if (is_string($replyNode)) {
-            $peer = $this->findPeerServer();
-            if ($peer !== null) {
-                yield from $peer->addressedDelivery($replyNode, function () use (
-                    $peer, $replyNode, $agentType, $agentIndex, $reply, $request,
-                ): void {
-                    $signal = $reply();
-                    $pages = $this->pendingPageIndex();
-                    $pending = $pages->get($request->acceptKey, $request->deliveryId);
-                    $sourceId = $pending === null ? null : $pages->sourceId($pending);
-                    if (!$peer->sendSignalToNode($replyNode, $agentType, $agentIndex, $signal)
-                        && $signal->meta[PageHandoffIdentity::META_PROOF] === PageHandoffIdentity::GRANTED) {
-                        $this->answerRemotePageRefusal($signal, $sourceId);
-                    }
-                });
-            }
-            return;
-        }
-        $workers = $this->findWorkerServer();
-        if ($workers !== null) {
-            $this->deliverSignalToAgentInDispatch($dispatch, $agentType, $agentIndex, $reply());
-        }
-    }
-
-    /**
-     * An expiry can end the exact historical attempt even when its giver can no longer grant it.
-     * The linked node either owns that ledger address or received the request from that address.
-     *
-     * @param PendingPageDelivery $pending Exact live request on the socket
-     * @param ?string $replyNode Authenticated reporting node, absent for a local worker
-     * @param mixed $relayFrom Prior holder stamped at the authenticated relay ingress
-     * @param ?PlacementId $relayOrder Original order that carried the request across the relay
-     * @param ?PlacementId $workerOrder Order under which the concrete worker received it
-     * @return bool Whether this report names the outstanding wait without changing its address
-     */
-    private function matchesPageHandoffExpirySender(
-        PendingPageDelivery $pending, ?string $replyNode, mixed $relayFrom, ?PlacementId $relayOrder, ?PlacementId $workerOrder,
-    ): bool {
-        if ($pending->nodeId === $replyNode) {
-            return $pending->placementOrder === null || $pending->placementOrder->equals($workerOrder);
-        }
-
-        return $replyNode !== null && $pending->nodeId !== null && $relayFrom === $pending->nodeId && $relayOrder !== null;
-    }
-
-    /**
-     * Releases a proven expiry as a single refusal while preserving adjacent application frames.
-     *
-     * @param WebSocketClient $client Socket holding the exact expired request
-     * @param PendingPageDelivery $pending Ledger entry whose worker exhausted its deadline
-     * @throws Throwable When the refusal cannot be prepared, the hold released, or socket work rearmed
-     */
-    private function completeExpiredPageHandoff(WebSocketClient $client, PendingPageDelivery $pending): void
-    {
-        $this->settleExpiredPageHandoff($pending);
-        $message = null;
-        if ($pending->identity !== null) {
-            $client->bindPageDeliveryIdentity($pending->deliveryId, $pending->identity);
-        }
-        if ($client->hasCurrentPageDeliveryIdentity($pending->identity)) {
-            $message = $this->prepareSignalFrame(new SignalDTO(
-                new SignalSource(SignalSource::DAEMON),
-                new SignalType(SignalTypeConstants::WS_USER),
-                new SignalName(SignalConstants::SUBSCRIPTION_PAGE_ERROR),
-                new WebSocketSignalData(PageSubscriptionErrorSignalData::forStatus(
-                    page: $pending->page,
-                    httpCode: HttpConstants::HTTP_SERVICE_UNAVAILABLE,
-                    errorCode: self::SUBSCRIPTION_AGENT_UNAVAILABLE_CODE,
-                ), targetAcceptKey: $pending->acceptKey),
-                [
-                    WebSocketPageSubscribeSignalDTO::PAGE => $pending->page,
-                    WebSocketPageSubscribeSignalDTO::DELIVERY_ID => $pending->deliveryId,
-                ],
-            ));
-        } else {
-            $client->notePageDeliveryIdentityLost();
-        }
-        $client->expirePageDelivery($pending->page, $pending->deliveryId, $message);
-    }
-
-    /**
-     * @param PendingPageDelivery $pending Socket's last certified serving address
-     */
-    private function releaseExpiredPageHandoff(PendingPageDelivery $pending): void
-    {
-        $agent = AgentId::fromId($pending->agentId);
-        $this->sendPageHandoffRelease(
-            $agent->type, $agent->index, $pending->nodeId, $pending->acceptKey, $pending->page, $pending->deliveryId,
-        );
-    }
-
-    /**
-     * @param string $agentType Historical owner type
-     * @param ?string $agentIndex Historical owner index
-     * @param ?string $nodeId Historical peer, or null for the local worker path
-     * @param string $acceptKey Connection that held the subscription
-     * @param string $page Original page
-     * @param string $deliveryId Original token
-     */
-    private function sendPageHandoffRelease(
-        string $agentType, ?string $agentIndex, ?string $nodeId, string $acceptKey, string $page, string $deliveryId,
-    ): void {
-        try {
-            $release = $this->pageHandoffRelease($acceptKey, $page, $deliveryId);
-            if ($nodeId !== null) {
-                $this->findPeerServer()?->sendSignalToNode($nodeId, $agentType, $agentIndex, $release);
-                return;
-            }
-            $this->releaseLocalPageDelivery($agentType, $agentIndex, $release, $release->data, $deliveryId);
-        } catch (Throwable $failure) {
-            Logger::error('Serving page handoff release failed with ' . $failure::class);
-        }
-    }
-
-    /**
-     * Finish the attempt on this master or at its already-started local holder.
-     * A stopped holder's worker retires its exact mirror when it handles the stop.
-     *
-     * @param string $agentType Historical owner type
-     * @param ?string $agentIndex Historical owner index
-     * @param SignalDTO $signal Addressed unsubscribe envelope
-     * @param WebSocketPageUnsubscribeSignalDTO $request Unsubscribe carried by the envelope
-     * @param string $deliveryId Original token
-     * @throws Throwable When the historical hold or worker delivery fails
-     */
-    private function releaseLocalPageDelivery(
-        string $agentType, ?string $agentIndex, SignalDTO $signal, WebSocketPageUnsubscribeSignalDTO $request, string $deliveryId,
-    ): void {
-        $agentId = $this->agentManagerDaemon->buildAgentId($agentType, $agentIndex);
-        $pending = $this->pendingPageIndex()->get($request->acceptKey, $deliveryId);
-        if ($pending !== null && $pending->nodeId === null && $pending->agentId === $agentId
-            && $pending->page === ($request->page ?? $signal->signalName->getName())) {
-            $stillHeld = $pending->handoff && $this->agentSignalHolds()->pageDeliveryHold($pending) !== null;
-            $this->settlePendingPageDelivery($pending);
-            if ($stillHeld) {
-                return;
-            }
-        }
-        $workers = $this->findWorkerServer();
-        if ($this->agentManagerDaemon->isAgentStarted($agentId)) {
-            $workers?->sendSignalToAgent($agentType, $agentIndex, new DaemonAgentMessageDTO($agentId, $signal));
-        } else {
-            $workers?->releaseRestartPageMirror(new DaemonAgentMessageDTO($agentId, $signal));
-        }
-    }
-
-    /**
-     * @param string $acceptKey Connection that held the subscription
-     * @param string $page Original page
-     * @param ?string $deliveryId Original token, absent for a legacy subscription
-     * @return SignalDTO Addressed release that can never remove a replacement token
-     * @throws InvalidArgumentException When the original page cannot name the release
-     */
-    private function pageHandoffRelease(string $acceptKey, string $page, ?string $deliveryId): SignalDTO
-    {
-        return new SignalDTO(
-            new SignalSource(SignalSource::WEBSOCKET),
-            new SignalType(SignalTypeConstants::PAGE_UNSUBSCRIBE),
-            new SignalName($page),
-            new WebSocketPageUnsubscribeSignalDTO(acceptKey: $acceptKey),
-            $deliveryId === null ? [] : [WebSocketPageSubscribeSignalDTO::DELIVERY_ID => $deliveryId],
-        );
-    }
-
-    /**
-     * @param PendingPageDelivery $pending Exact expiry on the worker's master or the socket master
-     */
-    private function settleExpiredPageHandoff(PendingPageDelivery $pending): void
-    {
-        try {
-            $this->settlePendingPageDelivery($pending);
-        } catch (Throwable $failure) {
-            // The ledger and hold indexes have retired. A disposal failure must leave
-            // the report free to reach the socket and release its application hold.
-            Logger::error('Page handoff expiry cleanup failed with ' . $failure::class);
-        }
-    }
-
-    /**
-     * @param PendingPageDelivery $pending Socket's original selected address
-     * @param string $agentType Logical source of the probe
-     * @param ?string $agentIndex Logical source index
-     * @param ?string $replyNode Node authenticated by the peer link, or null for the local worker
-     * @param mixed $relayFrom Node that relayed the addressed handoff, if any
-     * @param ?PlacementId $relayOrder Order that confirmed the relayed destination
-     * @param ?PlacementId $workerOrder Order stamped when this attempt was handed to the serving worker
-     * @return bool Whether this holder may claim the original attempt
-     * @throws EnvException When the placement lookup reads invalid cluster configuration
-     * @throws ClusterConfigurationException When the local socket node is misconfigured
-     * @throws ClusterDisabledException When the local socket node loses its identity
-     */
-    private function permitsPageHandoffProbe(
-        PendingPageDelivery $pending,
-        string $agentType,
-        ?string $agentIndex,
-        ?string $replyNode,
-        mixed $relayFrom,
-        ?PlacementId $relayOrder,
-        ?PlacementId $workerOrder,
-    ): bool {
-        $placement = self::pageHandoffPlacement($agentType);
-        $sameNode = $pending->nodeId === $replyNode;
-        if ($placement === null) {
-            $address = Hilos::$sr->placeAgentDestination(new AgentDestination($agentType, $agentIndex));
-            return $sameNode && ($replyNode === null
-                ? $address instanceof AgentDestination && $this->agentManagerDaemon->isAgentStarted($pending->agentId)
-                : $address instanceof RemoteAgentDestination && $address->nodeId === $replyNode);
-        }
-
-        $expected = $sameNode ? $pending->placementOrder : $relayOrder;
-        if ($workerOrder === null || ($expected !== null && !$workerOrder->equals($expected))
-            || (!$sameNode && ($pending->nodeId === null || $relayFrom !== $pending->nodeId || $relayOrder === null))) {
-            return false;
-        }
-
-        if ($replyNode === null) {
-            return $this->agentManagerDaemon->isAgentStarted($pending->agentId)
-                && $workerOrder->equals($placement->confirmedLocalWorkerOrder($pending->agentId));
-        }
-
-        return $placement->permitsWorkerRelay($pending->agentId, $replyNode, $workerOrder);
-    }
-
-    /**
-     * @param string $agentId Logical owner addressed by the handoff grant
-     * @param SignalDTO $signal Grant carried to the worker
-     * @return bool Whether the serving node still has authority to start writing the grant
-     */
-    public static function isCurrentPageHandoffGrant(string $agentId, SignalDTO $signal): bool
-    {
-        $agent = AgentId::fromId($agentId);
-        $placement = self::pageHandoffPlacement($agent->type);
-        if ($placement === null) {
-            return !isset($signal->meta[PageHandoffIdentity::META_WORKER_ORDER])
-                && self::isLocalPageHandoffOwner($agent->type, $agent->index);
-        }
-
-        return PageHandoffIdentity::workerOrder($signal->meta)?->equals($placement->confirmedLocalWorkerOrder($agentId)) === true;
-    }
-
-    /**
-     * @param string $agentType Type of the handoff owner
-     * @param ?string $agentIndex Index of the handoff owner
-     * @return bool Whether the placement route still addresses this node
-     */
-    private static function isLocalPageHandoffOwner(string $agentType, ?string $agentIndex): bool
-    {
-        try {
-            return Hilos::$sr->placeAgentDestination(new AgentDestination($agentType, $agentIndex)) instanceof AgentDestination;
-        } catch (EnvException $failure) {
-            Logger::warning('Could not verify page grant placement: ' . $failure::class);
-            return false;
-        }
-    }
-
-    /**
-     * @param string $agentType Type of the handoff owner
-     * @return ?ClusterPlacement Coordinator when this agent follows an explicit cluster placement order
-     */
-    private static function pageHandoffPlacement(string $agentType): ?ClusterPlacement
-    {
-        return AgentRegistry::placement(Hilos::appClass()::AGENTS[$agentType] ?? null) === AgentPlacement::POLICY
-            ? Hilos::$cluster?->placement() : null;
     }
 
     /**
@@ -13633,6 +13308,16 @@ abstract class DaemonManager extends BaseManager implements
         $sourceId = $pending === null ? null : $pages->sourceId($pending);
         if ($sourceId === null || $pending->page !== $page->page || $pending->identity != $page->identity || $pending->awaitsRecovery) {
             return null;
+        }
+        if (($signal->meta[PageHandoffIdentity::META_PROOF] ?? null) === PageHandoffIdentity::GRANTED) {
+            $subscription = Hilos::$sr?->pageSubscription($page->acceptKey);
+            $recipient = $subscription?->deliveryId === $page->deliveryId ? $subscription->releaseAddress : null;
+            if ($recipient?->forwardedBy !== null && $recipient->forwardedBy->nodeId === $pending->nodeId) {
+                // Packing precedes numbering. Only the numbered worker grant moves the socket ledger.
+                return function () use ($pages, $sourceId, $page, $recipient): void {
+                    $this->queueTrackedPageRefusal($pages, $recipient->workerGrantSourceId ?? $sourceId, $page);
+                };
+            }
         }
         $relayReleased = false;
         if ($relayed) {
@@ -14378,12 +14063,15 @@ abstract class DaemonManager extends BaseManager implements
      * @param ConnectionsApplied $identity Exact publisher and number of the order
      * @param Closure(): bool $isCurrent Whether this continuation still owns the requested effect
      * @return Generator<int, ?true, mixed, ConnectionOrderResult> Exact transport outcome, with true marking a budget wait
-     * @throws InvalidFormatException Never: the group order already validated the cancellation fields
+     * @throws InvalidFormatException When an addressed effect cannot form an IPC message
      */
     public function applyConnectionOrder(ConnectionsOrder $order, ConnectionsApplied $identity, Closure $isCurrent): Generator
     {
         $acceptKey = $order->acceptKey;
         $operation = $order->groupOperation;
+        if ($order->kind === ConnectionsOrderKind::ReleasePage) {
+            return $this->applyPageReleaseOrder($order, $identity, $isCurrent);
+        }
         if ($order->kind === ConnectionsOrderKind::CancelGroupAdmission && $operation !== null && $acceptKey !== null) {
             if (!$isCurrent()) {
                 return ConnectionOrderResult::Deferred;
@@ -14457,6 +14145,45 @@ abstract class DaemonManager extends BaseManager implements
             unset($this->connectionCloseAttempts[$acceptKey]);
         }
         return $result;
+    }
+
+    /**
+     * @param ConnectionsOrder $order Exact opening to withdraw
+     * @param ConnectionsApplied $identity Publisher and process owning the order
+     * @param Closure(): bool $isCurrent Authority of the exact publisher copy
+     * @return ConnectionOrderResult Outcome of the withdrawal or original worker write
+     * @throws InvalidFormatException When the release cannot name its original page
+     */
+    private function applyPageReleaseOrder(ConnectionsOrder $order, ConnectionsApplied $identity, Closure $isCurrent): ConnectionOrderResult
+    {
+        if (!$isCurrent()) {
+            return ConnectionOrderResult::Deferred;
+        }
+        $release = $order->pageRelease;
+        $pending = $this->pendingPageIndex()->get($order->acceptKey, $release->deliveryId);
+        $exact = $pending !== null && $pending->nodeId === null && $pending->agentId === $release->agentId
+            && $pending->page === $release->page && $pending->peerOpening?->matches($order, $identity) === true;
+        if ($exact) {
+            $pending->peerOpening->release();
+            $this->discardRevokedPageOpening($pending);
+        }
+
+        $this->pageReleaseDeliveries ??= new WeakMap();
+        $delivery = $this->pageReleaseDeliveries[$order] ?? null;
+        if ($delivery === null) {
+            $worker = $this->findWorkerServer()?->pageReleaseWorker($order, $identity);
+            if ($worker === null) {
+                return $exact ? ConnectionOrderResult::Applied : ConnectionOrderResult::Absent;
+            }
+            try {
+                $signal = $this->pageHandoffRelease($order->acceptKey, $release->page, $release->deliveryId);
+            } catch (InvalidArgumentException $exception) {
+                throw new InvalidFormatException('Invalid page name in addressed release', previous: $exception);
+            }
+            $message = new DaemonAgentMessageDTO($release->agentId, $signal);
+            $delivery = $this->pageReleaseDeliveries[$order] = new PageReleaseWorkerDelivery($worker, $message->toJson());
+        }
+        return $delivery->deliver($order, $identity, $isCurrent);
     }
 
     /**
@@ -15541,7 +15268,13 @@ abstract class DaemonManager extends BaseManager implements
             identity: $handoff ? $identity : null,
             pageAdmission: $destination instanceof RemoteAgentDestination || !$signal->signalSource instanceof PeerPageRequestSource
                 ? null : $signal->signalSource->admission,
+            peerOpening: PeerPageOpening::fromSource($signal->signalSource),
         );
+        if ($handoff) {
+            $pending->handoffRequest = $data->page !== null ? $data : new WebSocketPageSubscribeSignalDTO(
+                $data->acceptKey, $pending->page, $data->params, $data->tableWindows, $pending->deliveryId,
+            );
+        }
         $this->signalDispatcher()->recordPendingPageDelivery($pending);
         if ($handoff) {
             $client = $this->deliveryClient($dispatch, $data->acceptKey);
@@ -15564,6 +15297,21 @@ abstract class DaemonManager extends BaseManager implements
             }
         }
         return $pending;
+    }
+
+    /**
+     * @param BrowserDeliveryTarget $target Exact local socket that sent the opening
+     * @param string $page Page being opened
+     * @param string $deliveryId Socket-issued opening id
+     * @return ?PageSubscription Current registered opening while its request can still be sent
+     */
+    private function currentRemotePageOpening(BrowserDeliveryTarget $target, string $page, string $deliveryId): ?PageSubscription
+    {
+        $client = $target->getClient();
+        $subscription = Hilos::$sr->pageSubscription($target->acceptKey);
+        return $client?->isCurrentPageSubscription($page, $deliveryId) === true && $client->isDeliveryPending($page, $deliveryId)
+            && $subscription?->page === $page && ($subscription->deliveryId ?? $subscription->socketDeliveryId) === $deliveryId
+            ? $subscription : null;
     }
 
     /**
@@ -16908,6 +16656,21 @@ abstract class DaemonManager extends BaseManager implements
                 if ($signal->data instanceof WebSocketPageUnsubscribeSignalDTO) {
                     $acceptKey = $signal->data->acceptKey;
                     $previous = Hilos::$sr->pageSubscription($acceptKey);
+                    if ($previous?->page === $signalName && $previous->releaseAddress !== null && $dispatch->peerOrigin === null
+                        && $signal->signalSource->getSource() === SignalSource::WEBSOCKET && $this->deliveryClient($dispatch, $acceptKey) !== null) {
+                        $token = $previous->deliveryId ?? $previous->socketDeliveryId;
+                        $requested = $signal->meta[WebSocketPageSubscribeSignalDTO::DELIVERY_ID] ?? $token;
+                        if ($token !== null && $requested === $token) {
+                            $original = new PageSubscriptionContext(Hilos::$sr, $acceptKey, $previous);
+                            $this->publishPageRelease($original);
+                            if ($original->isCurrent()) {
+                                $this->cancelPendingPageDeliveries($dispatch, $acceptKey, $signalName, cancelSocket: false);
+                                $original->router->unsubscribeFromPage($signalName, $signal->data);
+                            }
+                        }
+                        $dispatch->cancel();
+                        return;
+                    }
                     if ($previous?->page === $signalName && $previous->deliveryId !== null) {
                         $dispatch->replaceSignal(new SignalDTO(
                             $signal->signalSource, $signal->signalType, $signal->signalName, $signal->data,
@@ -17178,8 +16941,15 @@ abstract class DaemonManager extends BaseManager implements
     private function unsubscribeReplacedPageDelivery(SignalDispatch $dispatch, string $acceptKey, string $page, ?PageAgentAddress $address): Generator
     {
         $router = Hilos::$sr;
-        return $this->replacedPageDelivery($dispatch, new PageSubscriptionContext($router, $acceptKey, $router->pageSubscription($acceptKey)),
-            $page, $address);
+        $previous = $router->pageSubscription($acceptKey);
+        $signal = $dispatch->getSignal();
+        $browserOpening = $dispatch->peerOrigin === null && $signal?->signalType->getType() === SignalTypeConstants::PAGE_SUBSCRIBE
+            && $signal->signalSource->getSource() === SignalSource::WEBSOCKET && $signal->data instanceof WebSocketPageSubscribeSignalDTO
+            && $signal->data->deliveryId !== null && $signal->data->deliveryId !== ($previous?->deliveryId ?? $previous?->socketDeliveryId)
+            && $this->deliveryClient($dispatch, $acceptKey) !== null;
+        return $this->replacedPageDelivery(
+            $dispatch, new PageSubscriptionContext($router, $acceptKey, $previous), $page, $address, browserOpening: $browserOpening,
+        );
     }
 
     /**
@@ -17189,6 +16959,7 @@ abstract class DaemonManager extends BaseManager implements
      * @param ?PageAgentAddress $address Next resolved page owner
      * @param bool $releaseSameOwner Whether a new token retires the old one at the same logical agent
      * @param ?Closure(): Generator<int, void, mixed, bool> $nodeRerouteCurrent Exact node reroute authority, including its own settlement
+     * @param bool $browserOpening Whether a fresh socket token replaces the original registration
      * @return Generator<int, void, void, PageSubscriptionContext> Original context, including an abandoned lifetime
      * @throws EnvException When the old-owner placement reads invalid cluster configuration
      * @throws InvalidArgumentException When its unsubscribe cannot be named
@@ -17201,11 +16972,20 @@ abstract class DaemonManager extends BaseManager implements
         ?PageAgentAddress $address,
         bool $releaseSameOwner = false,
         ?Closure $nodeRerouteCurrent = null,
+        bool $browserOpening = false,
     ): Generator {
         yield;
         $previous = $nodeRerouteCurrent === null
             ? ($original->isCurrent() ? $original->subscription : null)
             : $original->currentRecoveryRegistration();
+        if ($browserOpening && $previous?->releaseAddress !== null) {
+            $this->publishPageRelease($original);
+            if ($original->isCurrent()) {
+                $this->cancelPendingPageDeliveries($dispatch, $original->acceptKey, $previous->page, cancelSocket: false);
+            }
+            return $original;
+        }
+
         $previousAgent = $previous === null ? null : $original->router->pageServingAgent($previous);
         if ($previousAgent === null || ($nodeRerouteCurrent !== null && !(yield from $nodeRerouteCurrent()))) {
             return $original;
@@ -17261,6 +17041,36 @@ abstract class DaemonManager extends BaseManager implements
             $this->pageHandoffRelease($original->acceptKey, $previous->page, $previous->deliveryId),
         ), $nodeRerouteCurrent);
         return $original;
+    }
+
+    /**
+     * @param PageSubscriptionContext $original Exact socket registration before retirement
+     * @throws ClusterException When the topic publication fails
+     * @throws PeerTransportException When the exact release order cannot be formed
+     * @throws RandomException When session cleanup encounters an entropy refusal
+     */
+    private function publishPageRelease(PageSubscriptionContext $original): void
+    {
+        $subscription = $original->subscription;
+        $address = $subscription?->releaseAddress;
+        $deliveryId = $subscription?->deliveryId ?? $subscription?->socketDeliveryId;
+        if ($address === null || $address->issued || $deliveryId === null || !$original->isCurrent()) {
+            return;
+        }
+        $address->issued = true;
+        $local = $address->localOpening;
+        if ($local !== null) {
+            $local->release();
+            if (($worker = $local->relayWorker?->get()) !== null) {
+                $message = $this->pageHandoffRelease($local->acceptKey, $local->page, $local->deliveryId);
+                $worker->releaseClosedPeerPageOpening($local, new DaemonAgentMessageDTO($local->agentId, $message)->toJson());
+            }
+            return;
+        }
+        $this->findPeerServer()?->publishAddressedPageRelease(
+            $address->nodeId, $address->remoteStart, $original->acceptKey,
+            new ConnectionsPageRelease($address->agentId, $subscription->page, $deliveryId),
+        );
     }
 
     /**
@@ -17837,6 +17647,10 @@ abstract class DaemonManager extends BaseManager implements
         }
         $signalType = $signal->signalType->getType();
         $signalName = $signal->signalName->getName();
+        $opening = PeerPageOpening::fromSource($signal->signalSource);
+        if ($opening?->isRevoked()) {
+            return AgentDeliveryOutcome::Delivered;
+        }
 
         $agentId = $this->agentManagerDaemon->buildAgentId($destination->agentType, $destination->agentIndex);
         if (!$destination instanceof AgentDestination) {
@@ -17931,7 +17745,13 @@ abstract class DaemonManager extends BaseManager implements
                 $pages = $this->pendingPageIndex();
                 $reply = new PeerFrameReply(
                     PeerSignalDTO::MESSAGE_TYPE,
-                    fn () => $this->queueTrackedPageRefusal($pages, $sourceId, $refusal),
+                    function () use ($pages, $sourceId, $refusal, $pending, $opening): void {
+                        if ($opening?->isRevoked()) {
+                            $this->discardRevokedPageOpening($pending);
+                            return;
+                        }
+                        $this->queueTrackedPageRefusal($pages, $sourceId, $refusal);
+                    },
                     static function () use ($pages, $sourceId, $pending): void {
                         if ($pages->candidate($sourceId) === $pending) {
                             $pages->remove($pending->acceptKey, $pending->deliveryId);
@@ -17942,7 +17762,7 @@ abstract class DaemonManager extends BaseManager implements
                     $destination->nodeId, $destination->agentType, $destination->agentIndex, $outbound, $reply,
                     static fn (): bool => $pages->candidate($sourceId) === $pending && !$pages->holdsNodeRecovery($pending),
                 );
-                if ($admission === PeerSendAdmission::Refused) {
+                if ($admission === PeerSendAdmission::Refused && $opening?->isRevoked() !== true) {
                     return AgentDeliveryOutcome::RemoteUnreachable;
                 }
                 $dispatch->peerReply?->finishSignalWait();
@@ -17972,12 +17792,34 @@ abstract class DaemonManager extends BaseManager implements
                 $socketCurrent = fn (): bool => $dispatch->groupOperation?->isCurrent() !== false
                     && $mesh->pageDeliverySession($destination->nodeId) === $groupRecipient;
             }
+            $positionAssigned = null;
+            if ($mesh instanceof PeerServer && !$relay && $pending !== null && $dispatch->peerOrigin === null
+                && ($signalType === SignalTypeConstants::PAGE_SUBSCRIBE
+                    || ($pending->handoff && $signalType === SignalTypeConstants::PAGE_ACCESS_REASSESS))
+                && ($target = $this->deliveryTarget($dispatch, $pending->acceptKey)) !== null) {
+                $recipient = $mesh->pageDeliverySession($destination->nodeId);
+                $previousGuard = $socketCurrent;
+                $socketCurrent = fn (): bool => ($previousGuard === null || $previousGuard())
+                    && $mesh->pageDeliverySession($destination->nodeId) === $recipient
+                    && $this->pendingPageIndex()->get($pending->acceptKey, $pending->deliveryId) === $pending
+                    && (!$pending->handoff || $pending->identity == PageHandoffIdentity::current($pending->acceptKey))
+                    && $this->currentRemotePageOpening($target, $pending->page, $pending->deliveryId) !== null;
+                if ($recipient !== null) {
+                    $positionAssigned = function () use ($target, $pending, $recipient): void {
+                        $opening = $this->currentRemotePageOpening($target, $pending->page, $pending->deliveryId);
+                        if ($opening !== null) {
+                            $opening->releaseAddress ??= new PageReleaseAddress($recipient->nodeId, $recipient->remoteStart, $pending->agentId);
+                        }
+                    };
+                }
+            }
             $delivered = $mesh instanceof PeerServer
                 ? $mesh->sendSignalToNode($destination->nodeId, $destination->agentType, $destination->agentIndex, $outbound,
                     placementRecoveryRelay: $relay, onOutcome: $onOutcome, mayAdmit: $socketCurrent,
                     pageAdmission: $admission?->peer, windowAdmissionCurrent: $windowCurrent,
                     windowSubscribeReturn: $windowCurrent === null ? null : $admission,
-                    onWorking: $onOutcome !== null && $dispatch->peerReply !== null ? $dispatch->peerReply->working(...) : null)
+                    onWorking: $onOutcome !== null && $dispatch->peerReply !== null ? $dispatch->peerReply->working(...) : null,
+                    positionAssigned: $positionAssigned)
                 : $mesh->sendSignalToNode($destination->nodeId, $destination->agentType, $destination->agentIndex, $outbound,
                     placementRecoveryRelay: $relay, onOutcome: $onOutcome);
             if (!$delivered) {
@@ -18100,6 +17942,7 @@ abstract class DaemonManager extends BaseManager implements
         $agentType = $destination->agentType;
         $agentIndex = $destination->agentIndex;
         if ($dispatch->peerReply?->withdrawSignalIfDue()
+            || PeerPageOpening::fromSource($signal->signalSource)?->isRevoked()
             || ($signal->signalSource instanceof PeerGroupRequestSource && $signal->signalSource->canceled)) {
             return AgentDeliveryOutcome::Delivered;
         }
@@ -18216,6 +18059,7 @@ abstract class DaemonManager extends BaseManager implements
                 holdSlot: $hold?->agentId === $agentId ? $hold->slot : null,
                 peerReply: $dispatch->peerReply,
                 localSend: $signal->localSend?->offer($agentId),
+                writePermitted: $pending === null ? null : $this->pageOpeningWritePermission($pending),
                 onWriteStarted: $observeWrite,
             );
             $workerServer->sendSignalToAgent($agentType, $agentIndex, $message, $this->signalLifecycleSink($dispatch));
@@ -18270,6 +18114,16 @@ abstract class DaemonManager extends BaseManager implements
         return AgentDeliveryOutcome::Delivered;
     }
 
+    /** @param PendingPageDelivery $pending Original, revoked pre-write attempt */
+    private function discardRevokedPageOpening(PendingPageDelivery $pending): void
+    {
+        $pages = $this->pendingPageIndex();
+        if ($pages->get($pending->acceptKey, $pending->deliveryId) === $pending) {
+            $pages->finishTrackedReturn($pending);
+            $this->settlePendingPageDelivery($pending);
+        }
+    }
+
     /**
      * The peer RT prefix covers the connection row. The verifier's admission
      * follows the Freeze topic and may still be awaiting local application.
@@ -18305,12 +18159,15 @@ abstract class DaemonManager extends BaseManager implements
         }
         $owner = WeakReference::create($this);
         $pages = WeakReference::create($ledger);
-        $isLive = static function () use ($admission, $pages, $sourceId, $address, $session): bool {
+        $original = WeakReference::create($pending);
+        $openingCurrent = $this->pageOpeningWritePermission($pending);
+        $isLive = static function () use ($admission, $pages, $original, $sourceId, $address, $session, $openingCurrent): bool {
             $token = Hilos::$rt?->sessionConnectionsSource()?->get($address->acceptKey)?->sessionToken;
+            $stillPending = $pages->get()?->candidate($sourceId);
 
             return $admission->session->session->endReason() === null
-                && $pages->get()?->candidate($sourceId)?->pageAdmission === $admission
-                && $token !== null && hash_equals($session, $token);
+                && $stillPending !== null && $stillPending === $original->get()
+                && $token !== null && hash_equals($session, $token) && $openingCurrent?->__invoke() !== false;
         };
         $refuse = static function () use ($owner, $pages, $sourceId, $address, $admission, $isLive): void {
             $original = $pages->get()?->candidate($sourceId);
@@ -18386,7 +18243,7 @@ abstract class DaemonManager extends BaseManager implements
                     $permitted = static fn (): bool => $isLive() && $windowCurrent?->__invoke() !== false;
                     $workers->sendSignalToAgent($destination->agentType, $destination->agentIndex,
                         new DaemonAgentMessageDTO($pending->agentId, $signal, writePermitted: $permitted, writeRevoked: $refuse,
-                            maintenanceSubscribe: $hold),
+                            onWriteStarted: $manager->observeLocalPageMirrorDelivery($pending, $signal), maintenanceSubscribe: $hold),
                         $manager->signalLifecycleSink($delivery),
                     );
                 } catch (HilosException $failure) {

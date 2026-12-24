@@ -153,11 +153,16 @@ The master tells the agent serving a page when its connection leaves. On
 the bound instance of a per-instance page, or to the page's agent type otherwise
 (`SignalRouter::pageServingAgent()`), before dropping the subscription record. It skips
 the extra delivery when the ordinary route already addressed that same type and index.
-On a `page_subscribe` moving to another agent, the master delivers `page_unsubscribe`
-straight to the previous agent before routing the new subscribe; queuing it would read
-the new record instead. Both deliveries use ordinary agent placement, including a node
-elsewhere in the cluster. A move to a page of the same agent is replaced inside that
-agent's own worker, where the previous subscription lives.
+For a remote opening with a recorded address, the socket master publishes one
+`releasePage` order on explicit unsubscribe or before a fresh `page_subscribe`
+replaces its token. The same page and parameters can be opened with a fresh
+token. The order stays in the socket master's topic until the matching
+applied record arrives or the publisher process ends. Its effect follows the
+original worker connection as described under
+[Exact page release](../architecture/transport.md#the-node-session).
+For a local opening, a move to another agent releases the previous agent
+before routing the new subscribe. A move between pages of the same local
+agent is handled inside that agent's worker.
 
 `connection_liveness` (HIL-1566) goes the way `connection_close` does: a `WEBSOCKET`
 service signal routed by type alone to `getDefaultWebSocketLifecycleAgentType()`, whose
@@ -396,10 +401,13 @@ the standalone node id names a replica.
 record.** For `NODE_PARAM`, the socket master re-resolves the serving address
 when the named node leaves or returns. If the address changes, it rebinds the
 record and asks the current tab to subscribe again. Later
-`page_update_subscription`, `table_viewport`, `action` and `page_unsubscribe`
-frames use the stored route. An unsubscribe carries only the accept key. The
-stored route also keeps a live client attached to its owner until the master
-can release that subscription.
+`page_update_subscription`, `table_viewport` and `action` frames use the stored
+route. A parameter update keeps the opening token. The remote release address
+records the node, process start and full agent id at peer numbering. A granted
+identity relay updates the release address first and updates the serving
+address when the socket master admits the worker's independent grant, as
+described under [Relaying an identity handoff](../architecture/transport.md#the-node-session).
+The release identifies the original accept key, page and opening token.
 
 The value form matches an indexed agent signal's: positive `int` or non-empty `string`.
 Anything else — no such param, an empty value, a guest on a "my" page — is not an error:

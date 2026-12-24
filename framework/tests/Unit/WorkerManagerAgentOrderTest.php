@@ -13,17 +13,26 @@ use Hilos\Core\Daemon\WorkerManager;
 use Hilos\Core\Execution\ExecutionContext;
 use Hilos\Core\Router\SignalRouter;
 use Hilos\Core\Source\Interest\SourceInterestRegistry;
+use Hilos\Core\TruthSource\TruthSourceKeys;
 use Hilos\Hilos;
+use Hilos\Runtime\Ordinary\RtOrdinaryAdmission;
+use Hilos\Runtime\Ordinary\RtOrdinaryQueue;
+use Hilos\Runtime\Row\RtRowArena;
+use Hilos\Runtime\State\Collection\HilosProbeFleetStatuses;
+use Hilos\Runtime\State\Item\HilosProbeFleetStatus;
 use Hilos\Socket\Worker\DTO\AgentStartDTO;
 use Hilos\Socket\Worker\DTO\AgentStopDTO;
 use Hilos\Socket\Worker\DTO\WorkerAgentStartedDTO;
 use Hilos\Socket\Worker\DTO\WorkerAgentStartFailedDTO;
 use Hilos\Socket\Worker\DTO\WorkerAgentStoppedDTO;
+use Hilos\Socket\Worker\DTO\WorkerRtSourceReleasedDTO;
 use Hilos\Socket\Worker\DTO\WorkerSourceInterestDTO;
 use Hilos\Socket\Worker\WorkerDaemonClient;
 use Hilos\Socket\Worker\WorkerDTO;
+use Hilos\TruthSource\RtTruthSourceRegistry;
 use PHPUnit\Framework\MockObject\MockObject;
 use PHPUnit\Framework\TestCase;
+use ReflectionMethod;
 use RuntimeException;
 
 final class WorkerManagerAgentOrderTest extends TestCase
@@ -56,6 +65,63 @@ final class WorkerManagerAgentOrderTest extends TestCase
 
         self::assertEquals([WorkerAgentStoppedDTO::forOrder($agent->getId(), 7)], $this->sent);
         self::assertSame(0, $agent->stops);
+    }
+
+    public function testSelfStopReportPrecedesARequestedKeepWaitingOnTheSameRtDebt(): void
+    {
+        $agent = new WorkerManagerAgentOrderTestAgent();
+        $worker = new AgentOrderTestWorker($agent, $this->client());
+        $worker->handleDaemonMessage(new AgentStartDTO($agent->getId()));
+        $this->sent = [];
+
+        $states = HilosProbeFleetStatuses::init();
+        $first = HilosProbeFleetStatus::create('first');
+        $second = HilosProbeFleetStatus::create('second');
+        $states->add($first);
+        $states->add($second);
+        $room = false;
+        RtOrdinaryAdmission::consumeBy(static function () use (&$room): bool { return $room; });
+        RtTruthSourceRegistry::register(HilosProbeFleetStatus::RT_COLLECTION, TruthSourceKeys::all(), $agent->getId());
+        try {
+            $agent->duringStop = static function () use ($states, $first, $second): void {
+                RtOrdinaryAdmission::bindSourceQueue(new RtOrdinaryQueue(RtRowArena::process(), maxCleanupOperations: 1));
+                RtOrdinaryAdmission::removeAsCleanup($states, HilosProbeFleetStatus::RT_COLLECTION, $first);
+                RtOrdinaryAdmission::removeAsCleanup($states, HilosProbeFleetStatus::RT_COLLECTION, $second);
+            };
+            $agent->requestStop();
+            (new ReflectionMethod(WorkerManager::class, 'tickAgents'))->invoke($worker);
+            self::assertSame(1, $agent->stops);
+            self::assertNull($states->get($first->getId()));
+            self::assertSame($second, $states->get($second->getId()));
+            self::assertTrue(RtOrdinaryAdmission::owes($agent->getId()));
+            self::assertSame([HilosProbeFleetStatus::RT_COLLECTION], RtTruthSourceRegistry::collectionsOf($agent->getId()));
+
+            $keep = new AgentStopDTO($agent->getId(), AgentStopDTO::KEEP_RESTART_MIRRORS, 7);
+            $worker->handleDaemonMessage($keep);
+            $worker->handleDaemonMessage($keep);
+            $worker->handleDaemonMessage(new AgentStopDTO($agent->getId(), stopId: 8));
+            self::assertSame([], $this->sent);
+            self::assertSame(1, $agent->stops);
+
+            ExecutionContext::clear();
+            $room = true;
+            RtOrdinaryAdmission::handOnCommitted();
+            self::assertFalse(RtOrdinaryAdmission::owes($agent->getId()));
+            self::assertNull($states->get($second->getId()));
+            $reportPaidStops = new ReflectionMethod(WorkerManager::class, 'reportStopsPaidUp');
+            $reportPaidStops->invoke($worker);
+            $reportPaidStops->invoke($worker);
+            self::assertSame([], RtTruthSourceRegistry::collectionsOf($agent->getId()));
+            self::assertEquals([
+                new WorkerRtSourceReleasedDTO($agent->getId()),
+                new WorkerAgentStoppedDTO($agent->getId()),
+                WorkerAgentStoppedDTO::forOrder($agent->getId(), 7),
+                WorkerAgentStoppedDTO::forOrder($agent->getId(), 8),
+            ], $this->sent);
+        } finally {
+            RtTruthSourceRegistry::unregisterAgent($agent->getId());
+            RtOrdinaryAdmission::reset();
+        }
     }
 
     public function testDiscardingRestartMirrorsAndAnEmptyStopOrderSendNoReport(): void
@@ -153,6 +219,9 @@ final class WorkerManagerAgentOrderTestAgent extends AbstractAgent
     /** @var ?Closure(): void Work to run during the start hook */
     public ?Closure $duringStart = null;
 
+    /** @var ?Closure(): void Work to run during the stop hook */
+    public ?Closure $duringStop = null;
+
     public int $starts = 0;
     public int $stops = 0;
 
@@ -165,6 +234,13 @@ final class WorkerManagerAgentOrderTestAgent extends AbstractAgent
     public function onStop(): void
     {
         $this->stops++;
+        ($this->duringStop)?->__invoke();
+    }
+
+    /** Requests the usual stop at the end of the next agent tick. */
+    public function requestStop(): void
+    {
+        $this->selfStop();
     }
 }
 

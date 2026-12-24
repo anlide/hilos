@@ -138,6 +138,14 @@ use Hilos\Cluster\Peer\Topic\MembershipLeadershipClaim;
 use Hilos\Cluster\Peer\DTO\PeerDTO;
 use Hilos\Cluster\Connections\ClusterClientLocation;
 use Hilos\Cluster\Peer\Topic\ConnectionsChange;
+use Hilos\Cluster\Peer\DTO\PeerSignalDTO;
+use Hilos\Cluster\Peer\Topic\ConnectionsPicture;
+use Hilos\Core\Agent\Daemon\AgentDaemonInterface;
+use Hilos\Socket\Transport\PlainSocketTransport;
+use Hilos\Socket\Worker\DTO\DaemonAgentMessageDTO;
+use Hilos\Socket\Worker\DTO\WorkerAgentStartedDTO;
+use Hilos\Tests\Unit\SessionViewConnection;
+use Hilos\Tests\Unit\SessionViewStates;
 use Hilos\Cluster\Peer\Topic\ConnectionsOrderKind;
 use Hilos\Cluster\Peer\DTO\PeerFreezePartDTO;
 use Hilos\Cluster\Peer\DTO\PeerProtectedModeDisableDTO;
@@ -173,6 +181,7 @@ use stdClass;
 use Hilos\Tests\Unit\WebSocketClientTestProbe;
 
 require_once __DIR__ . '/../Socket/WebSocket/DaemonManagerDeliveryTest.php';
+require_once __DIR__ . '/../HilosConnectionsViewTest.php';
 use RuntimeException;
 
 /** Exercises the cluster freeze against owned topic facts, real RT actions and recorded local effects. */
@@ -3715,18 +3724,25 @@ final class ClusterProtectedModeTest extends TestCase
     #[TestWith([false, false, true], 'accepted code has not been installed')]
     #[TestWith([false, false, true, true], 'replacement while the accepted code is unapplied')]
     #[TestWith([false, false, false, false, true], 'accepted verifying target precedes its local phase')]
+    #[TestWith([false, false, false, false, false, 'tab stays open'], 'open tab at the worker write')]
+    #[TestWith([false, false, false, false, false, 'tab closes'], 'tab closes before the worker write')]
     public function testPeerMaintenanceSubscribeWaitsForItsLocalAdmission(
         bool $authorityEnds, bool $indexPreparing, bool $codePending = false, bool $replace = false, bool $targetPending = false,
-    ): void
-    {
+        ?string $tabAtWrite = null,
+    ): void {
+        $peers = $tabAtWrite === null ? null : $this->protectedModePeerServer();
+        $link = $peers === null ? null : $this->protectedModePeerLink($peers, 'node-b', NodeRole::Master)[0];
         $budget = new FreezeDispatchBudget();
         $workers = new WorkerCircleWork($budget);
         $this->coordinator = new ClusterProtectedMode(self::SELF, $this->mesh, $this->executor, $workers);
         $mode = $this->coordinator;
         $this->mesh->windowChanged = static fn () => $mode->onFreezeTopicChanged(windowChanged: true);
         $code = hash(ProtectedModeAdmissionConstants::PASS_HASH_ALGO, 'verification code');
-        $this->withDaemonTruthSource(function () use ($mode, $code, $indexPreparing, $codePending, $targetPending): void {
+        $this->withDaemonTruthSource(function () use ($mode, $code, $indexPreparing, $codePending, $targetPending, $link): void {
             $this->promote(['node-b']);
+            if ($link !== null) {
+                new ReflectionProperty(FakeProtectedModeMesh::class, 'sessions')->setValue($this->mesh, ['node-b' => $link->nodeSession()]);
+            }
             $this->mesh->location = AgentLocation::here();
             if ($targetPending) {
                 $mode->onEnable(self::SELF, $this->enableDataFrom(self::SELF));
@@ -3765,7 +3781,7 @@ final class ClusterProtectedModeTest extends TestCase
             }
         });
         $this->withNativeWindowWork(function (EventLoop $loop) use (
-            $mode, $workers, $budget, $code, $authorityEnds, $replace, $targetPending,
+            $mode, $workers, $budget, $code, $authorityEnds, $replace, $targetPending, $tabAtWrite, $peers,
         ): void {
             $workers->bind($loop);
             $generation = $this->freezeRow->freezeId;
@@ -3779,7 +3795,7 @@ final class ClusterProtectedModeTest extends TestCase
                 self::assertTrue($reached());
             };
             $this->withFullWindowRtFifo(function (Closure $release) use (
-                $mode, $peer, $generation, $code, $session, $authorityEnds, $dispatchUntil, $replace, $targetPending,
+                $mode, $peer, $generation, $code, $session, $authorityEnds, $dispatchUntil, $replace, $targetPending, $tabAtWrite, $peers, $loop,
             ): void {
                 if ($targetPending) {
                     $before = $this->mesh->intent;
@@ -3791,6 +3807,10 @@ final class ClusterProtectedModeTest extends TestCase
                     self::assertSame(StateProtectedModeRuntime::PHASE_ACTIVE, $this->freezeRow->phase);
                 }
                 $this->receiveInput($peer, new FreezeWindowInput($generation, null, [new FreezeWindowAdmission($code, $session)]));
+                if ($tabAtWrite !== null) {
+                    $this->exerciseMaintenanceSubscribeWrite($peers, $peer, $loop, $dispatchUntil, $release, $session, $tabAtWrite === 'tab closes');
+                    return;
+                }
                 $wait = $mode->peerWindowAdmissionWait($peer, $session);
                 self::assertNotNull($wait);
                 $resumed = [];
@@ -3851,6 +3871,110 @@ final class ClusterProtectedModeTest extends TestCase
                 }
             });
         });
+    }
+
+    /**
+     * @param PeerServer $peers Serving peer receiver for the browser connections topic
+     * @param PeerNodeSession $peer Original socket master
+     * @param EventLoop $loop Shared dispatch steps for the verified window
+     * @param Closure(Closure(): bool): void $dispatchUntil Advance native and window work
+     * @param Closure(): void $release Free the ordinary RT FIFO for the window admission
+     * @param string $session Hash of the session presenting the verification code
+     * @param bool $closes Whether the socket master closes the tab before IPC starts
+     */
+    private function exerciseMaintenanceSubscribeWrite(
+        PeerServer $peers, PeerNodeSession $peer, EventLoop $loop, Closure $dispatchUntil, Closure $release, string $session, bool $closes,
+    ): void {
+        $previousRouter = Hilos::$sr;
+        $manager = new DeliveryTestManager();
+        $workers = new DeliveryTestWorkerServer();
+        $agents = $manager->getAgentManagerDaemon();
+        new ReflectionProperty(WorkerServer::class, 'agentManager')->setValue($workers, $agents);
+        new ReflectionProperty(DaemonManager::class, 'eventLoop')->setValue($manager, $loop);
+        $manager->registerServer($workers);
+        $manager->registerServer($peers);
+        new ReflectionMethod(DaemonManager::class, 'attachSignalDispatchEventLoop')->invoke($manager);
+        Hilos::$cluster->registerClientSignalSink($manager);
+        Hilos::$cluster->registerAgentSignalSink($manager);
+        Hilos::$cluster->registerProtectedMode($this->coordinator);
+        $locations = new ClusterClientLocation(self::SELF);
+        Hilos::$cluster->registerClientConnections($locations);
+
+        $acceptKey = 'maintenance-tab';
+        $page = HilosPageConstants::HILOS_MAINTENANCE;
+        $type = 'index';
+        $token = $acceptKey . ':1';
+        $sessions = SessionViewStates::init();
+        $sessions->add(SessionViewConnection::create($acceptKey, null, 'browser session'));
+        $collections = new ReflectionProperty(RtContext::class, '_stateCollections');
+        $collections->setValue(Hilos::$rt, [...$collections->getValue(Hilos::$rt), 'connections' => $sessions]);
+        $peers->onTopicSnapshotReceived($peer,
+            new PeerTopicSnapshotDTO(PeerTopicName::BrowserConnections, 1, new ConnectionsPicture([$acceptKey])),
+        );
+        self::assertSame($peer->nodeId, $locations->announcingNode($acceptKey));
+
+        self::assertTrue(socket_create_pair(AF_UNIX, SOCK_STREAM, 0, $sockets));
+        [$socket, $wire] = $sockets;
+        socket_set_nonblock($wire);
+        $worker = new WorkerClient($socket, $agents, $workers);
+        $agent = $this->createStub(AgentDaemonInterface::class);
+        $agent->method('hasWorkerClient')->willReturn(true);
+        $agent->method('getWorkerClient')->willReturn($worker);
+        $agents->addAgent($type, $agent, 2, false);
+        $agents->handleAgentStarted(new WorkerAgentStartedDTO($type, $type));
+        $workers->circleWork()->bind($loop);
+        try {
+            $signal = new SignalDTO(
+                new SignalSource(SignalSource::WEBSOCKET), new SignalType(SignalTypeConstants::PAGE_SUBSCRIBE),
+                new SignalName($page), new WebSocketPageSubscribeSignalDTO($acceptKey, $page, deliveryId: $token),
+            );
+            $frame = new PeerSignalDTO($peer->nodeId, self::SELF, $type, null, $signal, pageAdmissionId: 'first-opening');
+            $received = PeerDTO::fromWire($frame->toJson());
+            self::assertInstanceOf(PeerSignalDTO::class, $received);
+            $peers->onSignalReceived($peer->writer(), $received, bytes: strlen($frame->toJson()));
+            $dispatch = new ReflectionMethod(DaemonManager::class, 'dispatchSignals');
+            $pages = SignalDispatcherFixture::owner($manager)->pendingPageIndex();
+            $dispatchUntil(static function () use ($dispatch, $manager, $pages, $acceptKey, $token): bool {
+                $dispatch->invoke($manager);
+                return $pages->get($acceptKey, $token) !== null;
+            });
+            $pending = $pages->get($acceptKey, $token);
+            self::assertNotNull($pending->peerOpening);
+            self::assertFalse($worker->hasPendingWrite());
+
+            $release();
+            $dispatchUntil(fn (): bool => $this->freezeRow->admits($session));
+            $this->coordinator->onWindowAdmissionsStreamed($this->freezeRow->windowHashValues(false));
+            $dispatchUntil(static function () use ($worker, $dispatch, $manager): bool {
+                $dispatch->invoke($manager);
+                return $worker->hasPendingWrite();
+            });
+            if ($closes) {
+                $peers->onTopicChangeReceived($peer,
+                    new PeerTopicChangeDTO(PeerTopicName::BrowserConnections, 2, new ConnectionsChange([], [$acceptKey])),
+                );
+                self::assertNull($locations->announcingNode($acceptKey));
+                self::assertTrue($pending->peerOpening->isRevoked());
+            }
+            self::assertSame($pending, $pages->get($acceptKey, $token));
+            self::assertTrue($this->freezeRow->admits($session));
+            self::assertSame('browser session', $sessions->get($acceptKey)?->sessionToken);
+
+            $worker->write();
+            $bytes = (new PlainSocketTransport($wire))->read(65536);
+            if ($closes) {
+                self::assertSame('', $bytes, 'The closed tab must leave the worker IPC empty');
+                self::assertNull($pages->get($acceptKey, $token));
+            } else {
+                self::assertSame((new DaemonAgentMessageDTO($type, $signal))->toJson() . "\n", $bytes);
+            }
+        } finally {
+            $workers->circleWork()->bind(null);
+            new ReflectionMethod(DaemonManager::class, 'detachSignalDispatchEventLoop')->invoke($manager);
+            socket_close($socket);
+            socket_close($wire);
+            Hilos::$sr = $previousRouter;
+        }
     }
 
     /**

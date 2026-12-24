@@ -19,6 +19,7 @@ enum ConnectionsOrderKind: string
     case CompareGroupFamily = 'compareGroupFamily';
     case ReassessConnection = 'reassessConnection';
     case ReassessUser = 'reassessUser';
+    case ReleasePage = 'releasePage';
 
     /** @return bool Whether the operation reads the result of earlier RT writes */
     public function requiresAfterWrites(): bool

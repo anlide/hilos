@@ -25,8 +25,10 @@ use Hilos\Cluster\Connections\ConnectionOrderResult;
 use Hilos\Cluster\Peer\Topic\ConnectionsApplied;
 use Hilos\Cluster\Peer\Topic\ConnectionsGroupOperation;
 use Hilos\Cluster\Peer\Topic\ConnectionsGroupRequest;
+use Hilos\Cluster\Peer\Topic\ConnectionsOrder;
 use Hilos\Core\Agent\Daemon\AgentDaemonInterface;
 use Hilos\Core\Daemon\PeerGroupRequestSource;
+use Hilos\Core\Daemon\PeerPageOpening;
 use Hilos\Cluster\Peer\Topic\ConnectionsOrderKind;
 use Hilos\Cluster\Peer\Topic\FreezeCircle;
 use Hilos\Cluster\Peer\Topic\FreezeJsonScan;
@@ -103,7 +105,10 @@ use Hilos\Socket\DeliveryRefusal;
 use Hilos\Socket\SocketException;
 use Hilos\Socket\Server\WorkerServer;
 use Hilos\Socket\WebSocket\DTO\HandshakeResponseSignalData;
+use Hilos\Socket\WebSocket\DTO\WebSocketCloseSignalDTO;
 use Hilos\Socket\WebSocket\DTO\WebSocketGroupSubscribeSignalDTO;
+use Hilos\Socket\WebSocket\DTO\WebSocketPageSubscribeSignalDTO;
+use Hilos\Socket\WebSocket\DTO\WebSocketPageUnsubscribeSignalDTO;
 use Hilos\Socket\Worker\DTO\AgentStartDTO;
 use Hilos\Socket\Worker\DTO\AgentStopDTO;
 use Hilos\Socket\Worker\DTO\DaemonAgentMessageDTO;
@@ -266,8 +271,14 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
     /** @var array<int, string> Stop reports still due on this link after a failed start settled their orders */
     private array $stopsSettledByFailedStart = [];
 
-    /** @var array<string, true|string> In-place restarts on this link, with the original generation when known */
+    /** @var array<string, WorkerRestartPageMirrors> In-place restarts on this link */
     private array $restartPageMirrors = [];
+
+    /** @var array<string, array<int, WorkerRestartPageMirrors>> Discards awaiting their IPC delimiter by agent and stop */
+    private array $discardingRestartPageMirrors = [];
+
+    /** @var array<string, array<string, array<string, PeerPageOpening>>> Openings by agent, socket and publisher/page/token tuple */
+    private array $peerPageOpenings = [];
 
     /** @var array<string, ?PlacementId> Outstanding starts sent on this exact connection */
     private array $startsAwaitingReport = [];
@@ -354,7 +365,10 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
     /** @var array<int, Closure(): void> Browser replies for actions this link has yet to hand to its byte writer */
     private array $unwrittenActionTurns = [];
 
-    /** @var array<int, array{string, Closure(): bool, Closure(): void, ?MaintenanceSubscribeHold}> Charged Maintenance lines behind RT */
+    /**
+     * @var array<int, array{string, Closure(): bool, Closure(): void, ?MaintenanceSubscribeHold, ?Closure(): void}>
+     *      Charged Maintenance lines behind RT.
+     */
     private array $windowSubscribeTurns = [];
     private int $windowSubscribeBytes = 0;
     private int $lastWindowSubscribe = 0;
@@ -550,6 +564,7 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
     {
         $this->linkClosed = true;
         $this->restartPageMirrors = [];
+        $this->discardingRestartPageMirrors = [];
         $this->readBuffer = '';
         $this->replayedBytes = 0;
         if ($this->nativeWindowIpc && $this->deferredCirclePart !== null) {
@@ -1271,16 +1286,28 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
     private function handleAgentStartedMessage(WorkerAgentStartedDTO $dto): void
     {
         $agentId = $dto->agentId;
-        $keptGeneration = $this->restartPageMirrors[$agentId] ?? null;
-        if (is_string($keptGeneration) && !array_key_exists($agentId, $this->startsAwaitingReport)) {
-            // KEEP is between executions. A repeat from the stopped execution cannot settle it.
-            return;
+        $mirrors = $this->restartPageMirrors[$agentId] ?? null;
+        $keptGeneration = $mirrors?->keeping === true ? $mirrors->generation : null;
+        if ($mirrors !== null) {
+            if (!array_key_exists($agentId, $this->startsAwaitingReport)) {
+                // KEEP is between executions. A repeat from the stopped execution cannot settle it.
+                return;
+            }
+            unset($this->restartPageMirrors[$agentId]);
+            if ($mirrors->omittedOpenings !== null && $mirrors->omittedOpenings !== []) {
+                $this->forgetStoppedPeerPageOpenings($mirrors->omittedOpenings);
+                $this->workerServer->noteWorkerCapacityChanged();
+            }
         }
         $agent = $this->agentManager->getAgent($agentId);
         $placementId = $this->startsAwaitingReport[$agentId] ?? null;
         if ($placementId !== null && ($agent?->hasWorkerClient() !== true || $agent->getWorkerClient() !== $this)) {
             unset($this->startsAwaitingReport[$agentId]);
             $this->workerServer->stopOrphanedPlacement($this, AgentId::fromId($agentId), $placementId);
+            return;
+        }
+        if ($agent === null && $this->awaitsStopReport($agentId)) {
+            unset($this->startsAwaitingReport[$agentId]);
             return;
         }
         if ($agent?->hasWorkerClient() === true) {
@@ -1292,7 +1319,7 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
                 return;
             }
         }
-        unset($this->startsAwaitingReport[$agentId], $this->restartPageMirrors[$agentId]);
+        unset($this->startsAwaitingReport[$agentId]);
         try {
             $this->agentManager->handleAgentStarted(
                 $dto,
@@ -1303,7 +1330,7 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
                 if ($this->agentManager->isAgentStarted($agentId)) {
                     $this->workerServer->reportPlacementWorkerStarted(
                         $agentId, $placementId, $agent,
-                        is_string($keptGeneration) && !$this->linkClosed && !$this->shouldClose() ? $keptGeneration : null,
+                        !$this->linkClosed && !$this->shouldClose() ? $keptGeneration : null,
                     );
                 } else {
                     $this->workerServer->rejectPlacementStartReport($agentId, $placementId);
@@ -1346,8 +1373,12 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
         $pending = array_key_exists($agentId, $this->startsAwaitingReport);
         $placementId = $this->startsAwaitingReport[$agentId] ?? null;
         unset($this->startsAwaitingReport[$agentId]);
-        if ($pending) {
+        $mirrors = $this->restartPageMirrors[$agentId] ?? null;
+        if ($pending && $mirrors !== null) {
+            // The worker clears the retained mirrors before reporting the failure.
             unset($this->restartPageMirrors[$agentId]);
+            $this->forgetStoppedPeerPageOpenings($mirrors->stoppedOpenings ?? []);
+            $this->workerServer->noteWorkerCapacityChanged();
         }
         if ($pending && $this->awaitsStopReport($agentId)) {
             // A failed start already establishes the absence that the stop behind it reports.
@@ -1402,6 +1433,22 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
         $agent = $this->agentManager->getAgent($agentId);
         $awaited = $this->awaitsStopReport($agentId);
         $expectedStop = $this->stopsAwaitingReport[$agentId] ?? null;
+        $discarding = $expectedStop === null ? null : ($this->discardingRestartPageMirrors[$agentId][$expectedStop] ?? null);
+        $mirrors = $this->restartPageMirrors[$agentId] ?? $discarding;
+        $retired = false;
+        if ($mirrors !== null && $stopId === $mirrors->stopId && $mirrors->keeping) {
+            // Take the stop's openings before its report can seat a later execution.
+            $mirrors->stoppedOpenings ??= $this->identityPeerPageOpenings($agentId);
+        } else {
+            if ($discarding !== null) {
+                // A discard still in flight has nothing left to retire from this execution.
+                $discarding->stoppedOpenings ??= [];
+            }
+            $identityOpenings = $this->identityPeerPageOpenings($agentId);
+            $retired = $identityOpenings !== [];
+            $this->forgetStoppedPeerPageOpenings($identityOpenings);
+            unset($this->restartPageMirrors[$agentId]);
+        }
         $stopping = $expectedStop === null
             ? ($agent?->hasWorkerClient() === true && $agent->getWorkerClient() === $this ? $agent : null)
             : ($this->groupOwnersAwaitingStop[$expectedStop] ?? null);
@@ -1418,6 +1465,9 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
             $this->workerServer->refuseAgentRecovery($dto->agentId);
         }
         $this->workerServer->noteWorkerStopReport($this, $dto->agentId);
+        if ($retired) {
+            $this->workerServer->noteWorkerCapacityChanged();
+        }
         // A completion may seat the replacement synchronously, even on this connection.
         if ($this->agentManager->getAgent($dto->agentId) !== $agent
             || ($agent?->hasWorkerClient() === true && $agent->getWorkerClient() !== $this)) {
@@ -2942,14 +2992,82 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
      */
     public function sendConnectionOrder(string $message, ?Closure $inTurn = null): ?ConnectionOrderWrite
     {
+        return $this->sendConnectionOrderInTurn($message, $inTurn);
+    }
+
+    /**
+     * @param string $message Serialized exact page release without its delimiter
+     * @param ConnectionsOrder $order Exact socket, agent, page and token of the release
+     * @param ConnectionsApplied $identity Original publisher and start
+     * @param Closure(): bool $isCurrent Authority at the RT turn and at the first IPC byte
+     * @return ?ConnectionOrderWrite Receipt on this exact link, absent if it cannot take the effect
+     */
+    public function sendPageReleaseOrder(
+        string $message, ConnectionsOrder $order, ConnectionsApplied $identity, Closure $isCurrent,
+    ): ?ConnectionOrderWrite {
+        $opening = $this->peerPageOpening($order, $identity);
+        if ($opening === null || ($opening->identityRouted && isset($this->discardingRestartPageMirrors[$opening->agentId]))) {
+            // Identity releases already in the stream keep their turn ahead of the discard.
+            return null;
+        }
+        return $this->sendExactPeerPageRelease($opening, $message, $isCurrent);
+    }
+
+    /**
+     * @param PeerPageOpening $opening Opening accepted by this IPC
+     * @param string $message Serialized exact unsubscribe without its delimiter
+     */
+    public function releaseClosedPeerPageOpening(PeerPageOpening $opening, string $message): void
+    {
+        $opening->socketClosed = true;
+        $this->sendExactPeerPageRelease($opening, $message);
+    }
+
+    /**
+     * @param PeerPageOpening $opening Exact opening on this IPC
+     * @param string $message Serialized exact unsubscribe without its delimiter
+     * @param ?Closure(): bool $isCurrent Authority of the initiating topic order or addressed signal
+     * @return ?ConnectionOrderWrite Original line's receipt, absent when this IPC cannot take it
+     */
+    private function sendExactPeerPageRelease(
+        PeerPageOpening $opening, string $message, ?Closure $isCurrent = null,
+    ): ?ConnectionOrderWrite {
+        if ($opening->releaseWrite !== null && !$opening->releaseWrite->refused) {
+            return $opening->releaseWrite;
+        }
+        $original = WeakReference::create($opening);
+        $opening->releaseWrite = $this->sendConnectionOrderInTurn(
+            $message,
+            fn (): bool => $this->hasRecordedPeerPageOpening($opening) && ($opening->socketClosed || $isCurrent?->__invoke() === true),
+            $opening->agentId,
+            function () use ($original): void {
+                $opening = $original->get();
+                if ($opening !== null) {
+                    $this->forgetExactPeerPageOpening($opening);
+                }
+            },
+        );
+        return $opening->releaseWrite;
+    }
+
+    /**
+     * @param string $message Serialized IPC line without its delimiter
+     * @param ?Closure(): bool $inTurn Current order authority at the RT turn and first write
+     * @param ?string $agentId Agent whose IPC turn this order takes
+     * @param ?Closure(): void $afterWrite Retirement due on completion of the line
+     * @return ?ConnectionOrderWrite Receipt on this exact link, absent if it cannot take the effect
+     */
+    private function sendConnectionOrderInTurn(
+        string $message, ?Closure $inTurn, ?string $agentId = null, ?Closure $afterWrite = null,
+    ): ?ConnectionOrderWrite {
         if ($this->shouldClose || $this->linkClosed || $this->getSocket() === null) {
             return null;
         }
-        $receipt = new ConnectionOrderWrite();
-        if ($inTurn === null) {
+        $receipt = new ConnectionOrderWrite($afterWrite);
+        if ($inTurn === null && $agentId === null) {
             $this->queueConnectionOrderWrite($receipt, $message);
         } else {
-            $this->writeInAgentTurn(null, static function (self $client) use ($receipt, $message, $inTurn): void {
+            $this->writeInAgentTurn($agentId, static function (self $client) use ($receipt, $message, $inTurn): void {
                 $client->queueConnectionOrderWrite($receipt, $message, $inTurn);
             });
         }
@@ -2991,12 +3109,12 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
         };
         if ($message instanceof WorkerWindowFrame) {
             ($this->writePermissions ??= new SplQueue())->enqueue(new WorkerWritePermission(
-                $offset, $length, $admit, false, true, null, null, null,
+                $offset, $length, $admit, false, true, null, $receipt->start(...), null,
             ));
             $this->openWindowOutput()->appendFrame($message, $meter);
             $this->markReady();
         } else {
-            $this->queueInTurnWrite($message, $admit);
+            $this->queueInTurnWrite($message, $admit, onStarted: $receipt->start(...));
         }
     }
 
@@ -3278,6 +3396,7 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
     {
         $end = $this->writePosition + $written;
         $connectionOrderCompleted = false;
+        $retirements = [];
         try {
             if ($written > 0) {
                 while ($this->connectionOrderWrites !== null && !$this->connectionOrderWrites->isEmpty()) {
@@ -3289,7 +3408,11 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
                     if ($receipt->end > $end) {
                         break;
                     }
-                    $this->connectionOrderWrites->dequeue()->complete();
+                    $this->connectionOrderWrites->dequeue();
+                    $receipt->complete();
+                    if ($receipt->afterWrite !== null) {
+                        $retirements[] = $receipt->afterWrite;
+                    }
                     $connectionOrderCompleted = true;
                 }
                 $this->agentDeliveries?->startBefore($end);
@@ -3309,6 +3432,9 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
                 $this->forgetWritePermission();
                 $started?->__invoke();
                 $line->onStarted?->__invoke();
+            }
+            foreach ($retirements as $retire) {
+                $retire();
             }
             if ($connectionOrderCompleted) {
                 $this->workerServer->noteWorkerCapacityChanged();
@@ -3453,9 +3579,11 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
      * @param Closure(): bool $permitted Original socket registration and window authority
      * @param Closure(): void $revoked Refusal owned by the unstarted line
      * @param ?MaintenanceSubscribeHold $hold Exact original registration that can release this turn
+     * @param ?Closure(): void $onStarted Observes the first physical byte after the prefix
      */
     public function sendWindowSubscribeInTurn(
         string $message, string $agentId, Closure $permitted, Closure $revoked, ?MaintenanceSubscribeHold $hold = null,
+        ?Closure $onStarted = null,
     ): void {
         if ($hold?->isActive() === false) {
             return;
@@ -3470,7 +3598,7 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
         }
         $this->nativeWindowIpc = $this->nativeWindowIpc || $this->workerServer->circleWork()->transportLoop() !== null;
         $id = ++$this->lastWindowSubscribe;
-        $this->windowSubscribeTurns[$id] = [$message, $permitted, $revoked, $hold];
+        $this->windowSubscribeTurns[$id] = [$message, $permitted, $revoked, $hold, $onStarted];
         $this->windowSubscribeBytes += $bytes;
         $link = WeakReference::create($this);
         $hold?->watchWorkerTurn(static fn () => $link->get()?->takeWindowSubscribe($id));
@@ -3479,13 +3607,13 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
             if ($turn === null) {
                 return;
             }
-            [$line, $permitted, $revoked, $hold] = $turn;
+            [$line, $permitted, $revoked, $hold, $onStarted] = $turn;
             $hold?->finish();
             if (strlen($line) + strlen("\n") > PeerAfterHold::LIMIT_BYTES - $client->outboundBackpressureBytes()) {
                 $revoked();
                 return;
             }
-            $client->queueInTurnWrite($line, $permitted, checkAtOffset: true, onRevoked: $revoked);
+            $client->queueInTurnWrite($line, $permitted, checkAtOffset: true, onStarted: $onStarted, onRevoked: $revoked);
         }, static function (bool $unwritten) use ($link, $id): void {
             if (!$unwritten) {
                 return;
@@ -3500,7 +3628,7 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
 
     /**
      * @param int $id Addressed pre-IPC turn
-     * @return ?array{string, Closure(): bool, Closure(): void, ?MaintenanceSubscribeHold} Original line and terminal, once
+     * @return ?array{string, Closure(): bool, Closure(): void, ?MaintenanceSubscribeHold, ?Closure(): void} Original line and terminal, once
      */
     private function takeWindowSubscribe(int $id): ?array
     {
@@ -3658,15 +3786,18 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
      *
      * @param string $agentId Agent the frame names
      * @param string $message Message to send
+     * @param ?Closure(): void $afterWrite Observation of the complete frame and delimiter
      */
-    private function sendNamingAgent(string $agentId, string $message): void
+    private function sendNamingAgent(string $agentId, string $message, ?Closure $afterWrite = null): void
     {
-        if (isset($this->waitingInTurn[$agentId])) {
+        $waits = isset($this->waitingInTurn[$agentId]);
+        if ($afterWrite !== null) {
+            $this->sendConnectionOrderInTurn($message, null, $waits ? $agentId : null, $afterWrite);
+        } elseif ($waits) {
             $this->sendInTurn($message, $agentId);
-
-            return;
+        } else {
+            $this->send($message);
         }
-        $this->send($message);
     }
 
     /** @param RtReplicaFreezeVisit $visit Refused notice that can be retired by a later physical thaw */
@@ -3913,6 +4044,10 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
             liveAcceptKeys: $liveAcceptKeys,
         );
 
+        $mirrors = $this->restartPageMirrors[$agentId] ?? null;
+        if ($mirrors !== null && $mirrors->omittedOpenings === null) {
+            $mirrors->omittedOpenings = array_diff_key($mirrors->stoppedOpenings ?? [], array_fill_keys($dto->liveAcceptKeys, true));
+        }
         $this->startsAwaitingReport[$agentId] = $placementId;
         $this->sendInTurn($dto->toJson(), $agentId);
     }
@@ -3940,7 +4075,10 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
                 && $execution?->hasWorkerClient() === true && $execution->getWorkerClient() === $this
                 && !$this->linkClosed && !$this->shouldClose()
                 ? Hilos::$cluster?->placement()?->pageMirrorGenerationForRestart($agentId, $execution) : null;
-            $this->restartPageMirrors[$agentId] = $generation ?? true;
+            $this->restartPageMirrors[$agentId] = $this->discardingRestartPageMirrors[$agentId][$stopId]
+                ?? new WorkerRestartPageMirrors($stopId, $generation);
+        } elseif (($this->restartPageMirrors[$agentId]->omittedOpenings ?? null) !== null) {
+            $this->restartPageMirrors[$agentId]->keeping = false;
         } else {
             unset($this->restartPageMirrors[$agentId]);
         }
@@ -3958,13 +4096,65 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
      */
     public function discardRestartPageMirrors(string $agentId): void
     {
-        if (!isset($this->restartPageMirrors[$agentId])) {
+        $mirrors = $this->restartPageMirrors[$agentId] ?? null;
+        if ($mirrors?->keeping !== true) {
             return;
         }
         unset($this->restartPageMirrors[$agentId]);
-        if (!$this->linkClosed && !$this->shouldClose()) {
-            $this->sendNamingAgent($agentId, new AgentStopDTO($agentId, AgentStopDTO::DISCARD_RESTART_MIRRORS)->toJson());
+        if (!$this->linkClosed && !$this->shouldClose() && !isset($this->discardingRestartPageMirrors[$agentId][$mirrors->stopId])) {
+            $this->discardingRestartPageMirrors[$agentId][$mirrors->stopId] = $mirrors;
+            $discard = new AgentStopDTO($agentId, AgentStopDTO::DISCARD_RESTART_MIRRORS);
+            $this->sendNamingAgent($agentId, $discard->toJson(), function () use ($agentId, $mirrors): void {
+                // If DISCARD beats the stop report, the next start has not been sent yet.
+                $this->forgetStoppedPeerPageOpenings($mirrors->stoppedOpenings ?? $this->identityPeerPageOpenings($agentId));
+                if (($this->restartPageMirrors[$agentId] ?? null) === $mirrors) {
+                    unset($this->restartPageMirrors[$agentId]);
+                }
+                unset($this->discardingRestartPageMirrors[$agentId][$mirrors->stopId]);
+                if ($this->discardingRestartPageMirrors[$agentId] === []) {
+                    unset($this->discardingRestartPageMirrors[$agentId]);
+                }
+            });
         }
+    }
+
+    /**
+     * Worker STOP, START settlement and DISCARD act on the identity delivery token.
+     * An ordinary subscription keeps its socket token across those paths.
+     *
+     * @param string $agentId Agent addressed by the lifecycle message
+     * @return array<string, array<string, PeerPageOpening>> Identity openings by socket and token
+     */
+    private function identityPeerPageOpenings(string $agentId): array
+    {
+        $identityOpenings = [];
+        foreach ($this->peerPageOpenings[$agentId] ?? [] as $acceptKey => $openings) {
+            foreach ($openings as $key => $opening) {
+                if ($opening->identityRouted) {
+                    $identityOpenings[$acceptKey][$key] = $opening;
+                }
+            }
+        }
+        return $identityOpenings;
+    }
+
+    /** @param array<string, array<string, PeerPageOpening>> $stoppedOpenings Exact openings retired from a stopped execution */
+    private function forgetStoppedPeerPageOpenings(array $stoppedOpenings): void
+    {
+        foreach ($stoppedOpenings as $openings) {
+            foreach ($openings as $opening) {
+                $this->forgetExactPeerPageOpening($opening);
+            }
+        }
+    }
+
+    /**
+     * @param string $agentId Agent that stopped with retained mirrors
+     * @return bool Whether this IPC kept the agent's mirrors for restart
+     */
+    public function keepsRestartPageMirrors(string $agentId): bool
+    {
+        return ($this->restartPageMirrors[$agentId]->keeping ?? false);
     }
 
     /**
@@ -3972,9 +4162,142 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
      */
     public function releaseRestartPageMirror(DaemonAgentMessageDTO $release): void
     {
-        if (isset($this->restartPageMirrors[$release->agentId]) && !$this->linkClosed && !$this->shouldClose()) {
-            $this->sendInTurn($release->toJson(), $release->agentId);
+        if ($this->keepsRestartPageMirrors($release->agentId) && !$this->linkClosed && !$this->shouldClose()) {
+            $this->sendPageRetirementInTurn($release, $release->toJson(), null);
         }
+    }
+
+    /** @param PeerPageOpening $opening Authenticated opening whose first byte this exact IPC accepted */
+    public function rememberPeerPageOpening(PeerPageOpening $opening): void
+    {
+        $this->peerPageOpenings[$opening->agentId][$opening->acceptKey][$this->recordedOpeningKey($opening)] = $opening;
+    }
+
+    /**
+     * @param array<string, true> $keys Confirmed closed sockets by accept key
+     * @param Closure(PeerPageOpening): void $visit Visitor of a recorded opening on this IPC
+     * @return Generator<int, void> One matching opening or one agent boundary per step
+     */
+    public function visitPeerPageOpenings(array $keys, Closure $visit): Generator
+    {
+        foreach ($this->peerPageOpenings as $bySocket) {
+            foreach (array_intersect_key($bySocket, $keys) as $openings) {
+                foreach ($openings as $opening) {
+                    if ($this->hasRecordedPeerPageOpening($opening)) {
+                        $visit($opening);
+                    }
+                    yield;
+                }
+            }
+            yield;
+        }
+    }
+
+    /**
+     * @param ConnectionsOrder $order Exact socket, agent, page and token of the release
+     * @param ConnectionsApplied $identity Original publisher and start
+     * @return bool Whether this IPC accepted the opening and may still hold its mirror
+     */
+    public function hasPeerPageOpening(ConnectionsOrder $order, ConnectionsApplied $identity): bool
+    {
+        return $this->peerPageOpening($order, $identity) !== null;
+    }
+
+    /**
+     * @param ConnectionsOrder $order Exact socket, agent, page and token of the release
+     * @param ConnectionsApplied $identity Original publisher and start
+     * @return ?PeerPageOpening Opening on this IPC matching the release
+     */
+    private function peerPageOpening(ConnectionsOrder $order, ConnectionsApplied $identity): ?PeerPageOpening
+    {
+        $release = $order->pageRelease;
+        $key = serialize([$identity->originNodeId, $identity->originStart, $release->page, $release->deliveryId]);
+        return $this->peerPageOpenings[$release->agentId][$order->acceptKey][$key] ?? null;
+    }
+
+    /**
+     * @param PeerPageOpening $opening Opening inside its agent and socket bucket
+     * @return string Exact publisher, start, page and token of the opening
+     */
+    private function recordedOpeningKey(PeerPageOpening $opening): string
+    {
+        return serialize([$opening->originNode, $opening->originStart, $opening->page, $opening->deliveryId]);
+    }
+
+    /**
+     * @param PeerPageOpening $opening Opening recorded on this IPC
+     * @return bool Whether the same opening still stands
+     */
+    private function hasRecordedPeerPageOpening(PeerPageOpening $opening): bool
+    {
+        return ($this->peerPageOpenings[$opening->agentId][$opening->acceptKey][$this->recordedOpeningKey($opening)] ?? null) === $opening;
+    }
+
+    /** @param PeerPageOpening $opening Exact opening retired by a lifecycle report or a complete IPC line */
+    private function forgetExactPeerPageOpening(PeerPageOpening $opening): void
+    {
+        $agentId = $opening->agentId;
+        $acceptKey = $opening->acceptKey;
+        $key = $this->recordedOpeningKey($opening);
+        if (($this->peerPageOpenings[$agentId][$acceptKey][$key] ?? null) !== $opening) {
+            return;
+        }
+        unset($this->peerPageOpenings[$agentId][$acceptKey][$key]);
+        if ($this->peerPageOpenings[$agentId][$acceptKey] === []) {
+            unset($this->peerPageOpenings[$agentId][$acceptKey]);
+        }
+        if ($this->peerPageOpenings[$agentId] === []) {
+            unset($this->peerPageOpenings[$agentId]);
+        }
+    }
+
+    /**
+     * @param DaemonAgentMessageDTO $message Ordinary close or unsubscribe addressed to this IPC
+     * @param string $line Serialized message without the delimiter
+     * @param ?Closure(): bool $permitted Existing authority to write the message
+     */
+    public function sendPageRetirementInTurn(DaemonAgentMessageDTO $message, string $line, ?Closure $permitted): void
+    {
+        $retire = $this->pageRetirementObserver($message->agentId, $message->signal);
+        if ($retire === null) {
+            $this->sendInTurn($line, $message->agentId, $permitted);
+            return;
+        }
+        $this->sendConnectionOrderInTurn($line, $permitted, $message->agentId, $retire);
+    }
+
+    /**
+     * @param string $agentId Agent addressed by the ordinary close or unsubscribe
+     * @param SignalDTO $signal Original signal handed to this IPC
+     * @return ?Closure(): void Retirement of a recorded opening after the complete IPC line
+     */
+    private function pageRetirementObserver(string $agentId, SignalDTO $signal): ?Closure
+    {
+        $type = $signal->signalType->getType();
+        $data = $signal->data;
+        if ($type === SignalTypeConstants::CONNECTION_CLOSE && $data instanceof WebSocketCloseSignalDTO) {
+            return function () use ($agentId, $data): void {
+                unset($this->peerPageOpenings[$agentId][$data->acceptKey]);
+                if (($this->peerPageOpenings[$agentId] ?? null) === []) {
+                    unset($this->peerPageOpenings[$agentId]);
+                }
+            };
+        }
+        if ($type !== SignalTypeConstants::PAGE_UNSUBSCRIBE || !$data instanceof WebSocketPageUnsubscribeSignalDTO) {
+            return null;
+        }
+        $deliveryId = $signal->meta[WebSocketPageSubscribeSignalDTO::DELIVERY_ID] ?? null;
+        if (!is_string($deliveryId)) {
+            return null;
+        }
+        $page = $data->page ?? $signal->signalName->getName();
+        return function () use ($agentId, $data, $deliveryId, $page): void {
+            foreach ($this->peerPageOpenings[$agentId][$data->acceptKey] ?? [] as $opening) {
+                if ($opening->page === $page && $opening->deliveryId === $deliveryId) {
+                    $this->forgetExactPeerPageOpening($opening);
+                }
+            }
+        };
     }
 
     /**
@@ -4219,6 +4542,7 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
         }
         $this->rosterClosed = true;
         $this->linkClosed = true;
+        $this->peerPageOpenings = [];
         if ($this->groupAttemptSlots !== []) {
             $this->workerServer->noteGroupAttemptDebt($this, false);
         }

@@ -80,11 +80,14 @@ namespace Hilos\Cluster\Peer;
  * 56 — browser_connections can revoke an unfinished browser join when its worker IPC closes (HIL-2436).
  * 57 — the socket master can cancel an unfinished browser admission at its original agent master (HIL-2436).
  * 58 — peer_stop_agent can mark a planned stop; a host whose worker declared long work refuses it as busy (HIL-2775).
+ * 59 — browser_connections carries releasePage orders for an exact page opening (HIL-2631).
+ *      An identity relay carries the socket node and start. The receiving master sends relayProbe to
+ *      that node. Only relayGranted allows the first worker IPC byte. A relayRefused ends the attempt.
  */
 final class PeerProtocol
 {
     /** @var int Current peer wire-protocol version */
-    public const int VERSION = 58;
+    public const int VERSION = 59;
 
     /**
      * Reports whether a remote-declared protocol version can share this channel.

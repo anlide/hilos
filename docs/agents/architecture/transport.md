@@ -373,23 +373,26 @@ cutoff. See [Group Operations On The Socket Master](#group-operations-on-the-soc
 A fresh snapshot presents open orders addressed to the recipient's node. A
 resumed session uses ordinary replay. A gap or stale session does not start
 work and cannot clear an applied record. When the recipient processes a
-`close` or group order on a direct session, the order's immutable target start
-must match the recipient's authenticated process start for the effect to run.
+`close`, `releasePage` or group order on a direct session, the order's immutable
+target start must match the recipient's authenticated process start for the
+effect to run.
 A mismatch completes as absent. The `applied` record carries an explicit
 `absent` only for an order that requires a typed group result. Order sequencing
 and partial execution can defer processing to a later session. Indirect
 membership observations leave the order debt open.
 
-The recipient records its outcome locally before publishing `applied`. If
-that publication is lost, the same process includes the record in its snapshot
-on a new logical session without repeating the effect. The publisher removes
-each numbered order after seeing its applied record. The recipient keeps its
-record until a fresh publisher copy confirms the order is absent or the
-publisher's process start changes. The authenticated start selects the
-recipient's order numbers and applied records before the first incoming
-picture, even while the local outbound freeze snapshot is still in progress.
-Link cuts, session ends, timeouts, and TTLs leave the debt open. The issuer's
-own restart is the boundary of this in-memory debt (HIL-2349).
+The recipient records its outcome locally before publishing `applied`. A
+resumed session can replay the publication. If the session ends first, the
+same recipient process includes the record in its next snapshot without
+repeating the effect. The publisher removes the numbered order after accepting
+the matching applied record from the addressed node. The recipient keeps its
+record until a fresh snapshot or change from that publisher confirms the order
+is absent, or it authenticates a new start of the publisher. The authenticated
+start selects the recipient's order numbers and applied records before the
+first incoming picture, even while the local outbound freeze snapshot is still
+in progress. A peer ACK covers the transport position. Link cuts, session ends,
+timeouts and TTLs leave the order open within the issuer's process lifetime
+(HIL-2349).
 
 A matching close for a rotated session's sibling socket completes after
 closing the exact physical socket or verifying its absence. A reassessment
@@ -403,11 +406,12 @@ recipient publishes `applied` only after its local effect is complete.
 Reassessment snapshots and changes that add a reassessment order carry
 `afterWrites`: the snapshot is marked when `orders` contains
 `reassessUser` or `reassessConnection`, and a change is marked when
-`putOrders` adds one. The index, close and group orders, order
-removals, and applied-record changes do not add the mark by themselves. Keep
-versions of this topic in order; a newer version cannot pass a held earlier
-one. On a fresh session, an old RT position is not proof that the restored RT
-copy is ready. Hold the reassessment until the local readers performing it
+`putOrders` adds one. The index, close, group and `releasePage` orders, order
+removals and applied-record changes have no mark of their own. A snapshot or
+change carrying both a release and a reassessment still carries the
+reassessment's mark. Keep versions of this topic in order. A newer version
+waits behind a held earlier one. On a fresh session, confirm restored RT
+readiness locally. Hold the reassessment until the local readers performing it
 have their restored copy; if the initial RT snapshots are still in flight,
 wait for their normal confirmation without delaying RT restoration. `after: 0`
 is not proof that a missing write arrived.
@@ -525,7 +529,7 @@ its session.
 
 **Protocol version.** Both `peer_hello` and `peer_welcome` carry
 `protocolVersion`. The receiver requires exact equality with
-`PeerProtocol::VERSION` (currently `58`) before activating the link. Version 47
+`PeerProtocol::VERSION` (currently `59`) before activating the link. Version 47
 introduced the two placement topics and their repair frame. Version 48 added
 the receiver-side after-write mark on marked control. Version 49 made protected-mode enable and
 disable numbered requests, with ready nested in the enable outcome; enable can
@@ -542,6 +546,71 @@ browser join id on its order. Version 56 lets that topic revoke an unfinished
 browser join by its attempt id. Version 57 adds `cancelGroupAdmission` from
 the socket master to the original agent master. Version 58 lets
 `peer_stop_agent` mark a planned stop, which its host may refuse as `busy`.
+Version 59 adds the `releasePage` order format to both `browser_connections`
+snapshots and changes.
+The order names a page opening by `agentId`, `page` and `deliveryId`.
+Version 59 also carries the socket master's node and process start on an
+identity relay. The receiving master sends a direct `relayProbe` in
+`peer_client_signal`. The socket master answers with `relayGranted` or
+`relayRefused` in `peer_signal` on that session.
+Upgrade all nodes together for the new version.
+
+**Exact page release.** The receiving master remembers the opening
+at peer ingress, including the socket publisher and its process start. An
+accepted current `releasePage` revokes an unwritten opening for that socket,
+agent, page and token before deferred order processing. A current close from
+the socket publisher revokes openings for that socket. A fresh complete
+picture can confirm the disappearance of a previously witnessed socket. A
+route withdrawn after session loss or a stale copy leaves closure unconfirmed.
+
+The worker writer checks the opening immediately before its first byte,
+including for a Maintenance subscribe released through local admission. That
+byte records the opening on the original worker connection. The record
+survives the page response and changes to placement. Once the subscribe has
+started, its frame finishes on that IPC and an addressed unsubscribe takes
+the same agent's turn there. A confirmed socket close and a matching order can
+share the retirement write. Partial writes keep their progress on that IPC.
+The recipient publishes `applied` after final cancellation before the
+subscribe starts, verified absence of the original opening, or the full
+retirement frame including its delimiter on the original IPC. Loss of that
+IPC or a worker lifecycle report retiring the exact opening can establish
+absence. The write receipt is available as soon as the full frame leaves
+the master.
+
+An in-place restart can retain the original identity mirrors. The worker's
+STOP and START reports and a fully written DISCARD retire the affected
+identity tokens. An ordinary subscription with a socket delivery token can
+outlive those transitions on the same worker. The socket master publishes
+one release at explicit unsubscribe or replacement of a recorded remote
+opening, including a fresh token for the same page and parameters.
+
+A placement relay checks the same attempt before taking a peer sequence
+position. Revocation before numbering prevents admission. Once numbered, the
+session sends and replays the original position in order. The first-byte
+check still governs whether the recipient can start the opening on worker
+IPC. An ordinary relayed opening returns to the socket owner for ordinary
+page recovery.
+
+**Relaying an identity handoff.** The receiving master has ten seconds
+from receipt, including the wait for earlier RT writes, to start the opening
+on the selected worker connection. Its question uses the socket address
+observed by the original serving master, even during a gap in the connection
+picture. A resumed session replays its position. A fresh session of the
+same socket process needs a fresh challenge within the original deadline.
+
+The recipient's `relayProbe` asks whether the opening still belongs to the
+socket. Numbering a `relayGranted` moves its release address to the relay
+recipient. Recovery still uses the original serving address. The recipient
+rechecks the session, placement, execution, ingress deadline and revocation
+before the first worker IPC byte. When the recipient owns the socket, it
+checks the tab locally and records the local opening as the release address.
+
+The worker then waits for the connection identity and asks its own `probe`
+with a separate challenge. This second check confirms the same opening after
+the worker is ready. A positive `granted` moves the serving address at
+numbering when the holder changes, or at local admission when the holder is
+local. The original socket deadline covers both checks. The worker writer
+rechecks the exact attempt and placement before writing the worker's grant.
 
 **The start number.**
 
@@ -1242,8 +1311,9 @@ decides whether to send again.
   Today a started local delivery of a confirmed agent signal settles on the
   report from that IPC or the loss of that exact connection.
 
-**When a session ends.** What the session did with a message decides the
-outcome:
+**When a session ends.** What the session did with a message decides its
+transport outcome. An open `releasePage` order follows the
+[exact page release rules](#the-node-session) across sessions.
 
 | What happened to the message | Outcome | Status |
 |---|---|---|
@@ -2239,6 +2309,7 @@ The ordinary session ACK covers the numbered position.
 | `joinGroup`, `updateGroup`, `leaveGroupFamily`, `compareGroupFamily` orders in `browser_connections` | one socket master applies or compares against the exact live socket after its RT generation is confirmed. A terminal applied record carries the kind's typed result | `state` | `control` | no | exact recipient start and topic version | today |
 | `revokeGroupJoin` order in `browser_connections` | the socket master retires the exact unfinished browser attempt, even while RT remains held. A terminal record pays the revocation debt | `state` | `control` | no | exact recipient start and topic version | today |
 | `cancelGroupAdmission` order in `browser_connections` | the original agent master confirms cancellation of the held peer subscribe directly. If it already handed off the subscribe, it sends cancellation on the original IPC. The typed receipt settles the order | `state` | `control` | no | exact recipient start and topic version | today |
+| `releasePage` order in `browser_connections` | the applied record follows final cancellation before IPC transfer, verified absence, or a full retirement frame with delimiter on the original IPC | `state` | `control` | no mark of its own. A mixed publication keeps its reassessment mark | exact recipient start and topic version | today |
 | reassessment orders in `browser_connections` | local readers wait for the restored RT copy. Complete writes to the original workers precede the applied record | `state` | `control` | yes when a snapshot contains one or a change adds one | exact recipient and topic version | today |
 | `peer_upload_reserve` | `request`, correlated by the upload itself | `data` | no | — | today |
 | `peer_upload_granted` | `reliable`, inside the upload's stream | `data` | no | — | today |

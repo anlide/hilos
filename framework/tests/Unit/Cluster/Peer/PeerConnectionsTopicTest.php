@@ -28,6 +28,7 @@ use Hilos\Cluster\Peer\Topic\ConnectionsGroupOperation;
 use Hilos\Cluster\Peer\Topic\ConnectionsGroupRequest;
 use Hilos\Cluster\Peer\Topic\ConnectionsOrder;
 use Hilos\Cluster\Peer\Topic\ConnectionsOrderKind;
+use Hilos\Cluster\Peer\Topic\ConnectionsPageRelease;
 use Hilos\Cluster\Peer\Topic\ConnectionsPicture;
 use Hilos\Cluster\Peer\Topic\FreezePicture;
 use Hilos\Cluster\Peer\Topic\FreezeWindowAdmission;
@@ -336,6 +337,208 @@ final class PeerConnectionsTopicTest extends TestCase
         $cOutcomes = $this->publications($onC, 'c');
         self::assertSame([$cId], array_column($cOutcomes[1]->change->putApplied, 'id'));
         self::assertEquals($cOutcomes[1]->change->putApplied, $cOutcomes[2]->change->removeApplied);
+    }
+
+    /**
+     * @param string $interruption Point at which the writer or its session retires
+     */
+    #[TestWith(['writer'], 'undelivered change on a resumed session')]
+    #[TestWith(['session'], 'undelivered change on a fresh session')]
+    #[TestWith(['offline'], 'publication during the interval without a session')]
+    #[TestWith(['publisher restart'], 'an undelivered order ends with its publisher process')]
+    public function testPageReleaseKeepsItsOrderAcrossAnInterruption(string $interruption): void
+    {
+        $key = ClusterAcceptKey::compose('a', str_repeat('a', ClusterAcceptKey::RANDOM_LENGTH));
+        $this->announce([$key]);
+        $issuer = $this->network->server('a');
+        $recipient = $this->network->server('b');
+        $release = new ConnectionsPageRelease('owner:7', 'delivery', 'first-opening');
+        $expected = new ConnectionsOrder(1, 'b', $recipient->localStart(), ConnectionsOrderKind::ReleasePage, $key, pageRelease: $release);
+        $receipt = new ConnectionsApplied('a', $issuer->localStart(), 1);
+        if ($interruption === 'publisher restart') {
+            $this->expectNoClose('b');
+        } else {
+            $this->expectPageRelease($expected, $receipt);
+        }
+        $first = $this->network->link('a', 'b');
+        $this->network->run();
+        $session = $issuer->sessionClaimFor('b')->id;
+
+        $publish = fn () => $this->network->within('a', static fn () =>
+            $issuer->publishAddressedPageRelease('b', $expected->toStart, $key, $release));
+        $first->hold('a');
+        if ($interruption !== 'offline') {
+            $publish();
+            $this->network->run();
+            self::assertCount(1, $this->publications($first));
+        }
+        $first->cut();
+        $this->network->run();
+        if ($interruption === 'publisher restart') {
+            $this->network->restart('a');
+            $this->local = $this->registerIndex('a');
+            $this->announce([$key]);
+            $replacement = $this->network->link('a', 'b');
+            $this->network->run();
+            $snapshot = $this->publications($replacement)[0];
+            self::assertNotSame($receipt->originStart, $this->network->server('a')->localStart());
+            self::assertSame([$key], $snapshot->picture->acceptKeys);
+            self::assertSame([], $snapshot->picture->orders);
+            return;
+        }
+        if ($interruption !== 'writer') {
+            $this->network->outlast('a', 'b');
+        }
+        if ($interruption === 'offline') {
+            self::assertNull($this->network->within('a', static fn () => $issuer->pageDeliverySession('b')));
+            $publish();
+        }
+
+        $replacement = $this->network->link('a', 'b');
+        $this->network->run();
+        $fromIssuer = $this->publications($replacement);
+        if ($interruption === 'writer') {
+            self::assertSame($session, $issuer->sessionClaimFor('b')->id);
+            self::assertEquals([$expected], $fromIssuer[0]->change->putOrders);
+        } else {
+            self::assertNotSame($session, $issuer->sessionClaimFor('b')->id);
+            self::assertSame([$key], $fromIssuer[0]->picture->acceptKeys);
+            self::assertEquals([$expected], $fromIssuer[0]->picture->orders);
+        }
+        self::assertSame([$expected->id], $fromIssuer[1]->change->removeOrders);
+    }
+
+    public function testPageReleaseRepeatsItsAppliedRecordWithoutRepeatingTheEffect(): void
+    {
+        $key = ClusterAcceptKey::compose('a', str_repeat('a', ClusterAcceptKey::RANDOM_LENGTH));
+        $issuer = $this->network->server('a');
+        $recipient = $this->network->server('b');
+        $release = new ConnectionsPageRelease('owner', 'delivery', 'first-opening');
+        $expected = new ConnectionsOrder(1, 'b', $recipient->localStart(), ConnectionsOrderKind::ReleasePage, $key, pageRelease: $release);
+        $receipt = new ConnectionsApplied('a', $issuer->localStart(), $expected->id);
+        $this->expectPageRelease($expected, $receipt);
+        $first = $this->network->link('a', 'b');
+        $this->network->run();
+        $session = $issuer->sessionClaimFor('b')->id;
+        $first->hold('b');
+        $this->network->within('a', static fn () => $issuer->publishAddressedPageRelease('b', $expected->toStart, $key, $release));
+        $this->network->run();
+        self::assertEquals([$expected], $this->publications($first)[1]->change->putOrders);
+        self::assertCount(1, $this->publications($first, 'b'));
+        $first->cut();
+        $this->network->run();
+        $this->network->outlast('a', 'b');
+
+        $next = $this->network->link('a', 'b');
+        $this->network->run();
+        self::assertNotSame($session, $issuer->sessionClaimFor('b')->id);
+        $fromIssuer = $this->publications($next);
+        $fromRecipient = $this->publications($next, 'b');
+        self::assertEquals([$expected], $fromIssuer[0]->picture->orders);
+        self::assertEquals([$receipt], $fromRecipient[0]->picture->applied);
+        self::assertSame([$expected->id], $fromIssuer[1]->change->removeOrders);
+        self::assertEquals([$receipt], $fromRecipient[1]->change->removeApplied);
+    }
+
+    /**
+     * @param bool $restart Whether the intended recipient starts anew before seeing the release
+     * @param bool $queued Whether earlier debt is still binding when the release is requested
+     */
+    #[TestWith([false, false], 'original process with a neighbor subscribed')]
+    #[TestWith([true, false], 'a new process at the recipient node')]
+    #[TestWith([true, true], 'queued release keeps the historical start behind the first order')]
+    public function testPageReleaseTargetsOnlyItsOriginalNodeAndStart(bool $restart, bool $queued): void
+    {
+        $issuer = $this->network->server('a');
+        $recipient = $this->network->server('b');
+        $key = ClusterAcceptKey::compose('a', str_repeat('a', ClusterAcceptKey::RANDOM_LENGTH));
+        $release = new ConnectionsPageRelease('owner', 'delivery', 'first-opening');
+        $expected = new ConnectionsOrder(
+            $queued ? 2 : 1, 'b', $recipient->localStart(), ConnectionsOrderKind::ReleasePage, $key, pageRelease: $release,
+        );
+        $receipt = new ConnectionsApplied('a', $issuer->localStart(), $expected->id);
+
+        $this->network->addNode('c');
+        $this->registerIndex('c');
+        $this->expectNoClose('c');
+        $neighbor = $this->network->link('a', 'c');
+        $this->network->run();
+        $work = new SplQueue();
+        $earlier = null;
+        if ($queued) {
+            $earlier = new ConnectionsGroupRequest(
+                ClusterAcceptKey::compose('b', str_repeat('b', ClusterAcceptKey::RANDOM_LENGTH)),
+                new ConnectionsGroupOperation(ConnectionsOrderKind::LeaveGroupFamily, 2, family: 'cart'),
+            );
+            $this->network->within('a', static fn () => $issuer->requestSocketGroupOrder($earlier));
+            $issuer->setSourceInterestDelivery(static function (Closure $delivery) use ($work): void {
+                $work->enqueue($delivery(SignalDispatcherFixture::direct()));
+            });
+        }
+        $first = $this->network->link('a', 'b');
+        $this->network->run();
+        if (!$restart) {
+            $this->expectPageRelease($expected, $receipt);
+        }
+        $first->hold('a');
+        $this->network->within('a', static fn () => $issuer->publishAddressedPageRelease('b', $expected->toStart, $key, $release));
+        $this->network->run();
+
+        if ($queued) {
+            self::assertNull($earlier->publishedOrder);
+            self::assertCount(1, $this->publications($neighbor));
+        } else {
+            self::assertEquals([$expected], $this->publications($neighbor)[1]->change->putOrders);
+        }
+
+        if ($restart) {
+            $this->network->restart('b');
+            $this->registerIndex('b');
+            self::assertNotSame($expected->toStart, $this->network->server('b')->localStart());
+            if ($queued) {
+                $sink = $this->createMock(ClientSignalSink::class);
+                $sink->expects(self::once())->method('applyConnectionOrder')->willReturnCallback(
+                    static function (ConnectionsOrder $order): Generator {
+                        yield;
+                        self::assertSame(ConnectionsOrderKind::LeaveGroupFamily, $order->kind);
+                        return ConnectionOrderResult::Applied;
+                    },
+                );
+                $this->network->within('b', static fn () => Hilos::$cluster->registerClientSignalSink($sink));
+            } else {
+                $this->expectNoClose('b');
+            }
+            $next = $this->network->link('a', 'b');
+        } else {
+            $first->release('a');
+            $next = $first;
+        }
+        $this->network->run();
+        if ($queued) {
+            $drain = static function () use ($work): void {
+                while (!$work->isEmpty()) {
+                    foreach ($work->dequeue() as $_) {
+                    }
+                }
+            };
+            $this->network->within('a', $drain);
+            $this->network->run();
+            $this->network->within('a', $drain);
+            self::assertNotNull($earlier->publishedOrder);
+            self::assertEquals([$earlier->publishedOrder, $expected], $this->publications($next)[0]->picture->orders);
+            self::assertEquals([$earlier->publishedOrder], $this->publications($neighbor)[1]->change->putOrders);
+            self::assertEquals([$expected], $this->publications($neighbor)[2]->change->putOrders);
+        } elseif ($restart) {
+            self::assertEquals([$expected], $this->publications($next)[0]->picture->orders);
+        }
+        $applied = [];
+        foreach ($this->publications($next, 'b') as $frame) {
+            if ($frame instanceof PeerTopicChangeDTO) {
+                $applied = [...$applied, ...$frame->change->putApplied];
+            }
+        }
+        self::assertEquals($receipt, $applied[$queued ? 1 : 0]);
+        self::assertCount(1, $this->publications($neighbor, 'c'));
     }
 
     public function testAnUnreceivedOutcomeSurvivesANewLogicalSessionWithoutRepeatingTheEffect(): void
@@ -1393,6 +1596,21 @@ final class PeerConnectionsTopicTest extends TestCase
     private function issueClose(string $key): void
     {
         $this->network->within('a', fn () => $this->network->server('a')->broadcastConnectionDrop([$key]));
+    }
+
+    private function expectPageRelease(ConnectionsOrder $expected, ConnectionsApplied $receipt): void
+    {
+        $sink = $this->createMock(ClientSignalSink::class);
+        $sink->expects(self::once())->method('applyConnectionOrder')->willReturnCallback(
+            static function (ConnectionsOrder $order, ConnectionsApplied $identity, Closure $current) use ($expected, $receipt): Generator {
+                yield;
+                self::assertEquals($expected, $order);
+                self::assertEquals($receipt, $identity);
+                self::assertTrue($current());
+                return ConnectionOrderResult::Applied;
+            },
+        );
+        $this->network->within($expected->to, static fn () => Hilos::$cluster->registerClientSignalSink($sink));
     }
 
     private function expectClose(string $node, string $key, bool $deferFirst = false): void

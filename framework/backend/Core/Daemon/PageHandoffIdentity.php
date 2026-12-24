@@ -7,7 +7,11 @@ namespace Hilos\Core\Daemon;
 use Hilos\Cluster\Exception\PeerTransportException;
 use Hilos\Cluster\Placement\PlacementId;
 use Hilos\Constants\SignalTypeConstants;
+use Hilos\Core\Exception\InvalidArgumentException;
+use Hilos\Core\Router\SignalName;
 use Hilos\Core\Router\SignalSource;
+use Hilos\Core\Router\SignalType;
+use Hilos\Core\Router\WebSocketSignalData;
 use Hilos\Core\Router\DTO\SignalDTO;
 use Hilos\Hilos;
 use Hilos\Runtime\RtStaleness;
@@ -30,6 +34,12 @@ final readonly class PageHandoffIdentity
 
     public const string META_RELAY_FROM = 'pageHandoffRelayFrom';
 
+    public const string META_SOCKET_NODE = 'pageHandoffSocketNode';
+
+    public const string META_SOCKET_START = 'pageHandoffSocketStart';
+
+    public const string META_RELAY_START = 'pageHandoffRelayStart';
+
     public const string META_RELAY_LEADER = 'pageHandoffRelayLeader';
 
     public const string META_RELAY_TERM = 'pageHandoffRelayTerm';
@@ -45,6 +55,12 @@ final readonly class PageHandoffIdentity
     public const string GRANTED = 'granted';
 
     public const string REFUSED = 'refused';
+
+    public const string RELAY_PROBE = 'relayProbe';
+
+    public const string RELAY_GRANTED = 'relayGranted';
+
+    public const string RELAY_REFUSED = 'relayRefused';
 
     public const int CHALLENGE_BYTES = 16;
 
@@ -145,6 +161,73 @@ final readonly class PageHandoffIdentity
         } catch (PeerTransportException) {
             return null;
         }
+    }
+
+    /**
+     * @param SignalDTO $signal Internal signal at either master
+     * @return bool Whether the signal belongs exclusively to the pre-IPC exchange
+     */
+    public static function isRelayProof(SignalDTO $signal): bool
+    {
+        return in_array($signal->meta[self::META_PROOF] ?? null, [self::RELAY_PROBE, self::RELAY_GRANTED, self::RELAY_REFUSED], true);
+    }
+
+    /**
+     * @param WebSocketPageSubscribeSignalDTO $request Original opening with its page filled in
+     * @param string $agentType Serving agent type
+     * @param ?string $agentIndex Serving agent index
+     * @param string $from Direct sender of the relay
+     * @param string $start Sender's authenticated start
+     * @param PlacementId $order Order confirmed by both the sender and the recipient
+     * @param string $challenge Fresh correlation on the socket session
+     * @return SignalDTO Direct question from the receiving master
+     * @throws InvalidArgumentException When the signal cannot be named
+     */
+    public function relayProbe(
+        WebSocketPageSubscribeSignalDTO $request, string $agentType, ?string $agentIndex, string $from, string $start,
+        PlacementId $order, string $challenge,
+    ): SignalDTO {
+        return new SignalDTO(
+            new SignalSource(SignalSource::DAEMON, $agentType, $agentIndex),
+            new SignalType(SignalTypeConstants::WS_USER),
+            new SignalName(SignalTypeConstants::PAGE_ACCESS_REASSESS),
+            new WebSocketSignalData($request, targetAcceptKey: $request->acceptKey),
+            [
+                ...$this->toMeta(),
+                self::META_PROOF => self::RELAY_PROBE,
+                self::META_CHALLENGE => $challenge,
+                self::META_RELAY_FROM => $from,
+                self::META_RELAY_START => $start,
+                self::META_RELAY_LEADER => $order->leaderNodeId,
+                self::META_RELAY_TERM => $order->term,
+                self::META_RELAY_SEQUENCE => $order->sequence,
+                self::META_WORKER_ORDER => $order->toArray(),
+            ],
+        );
+    }
+
+    /**
+     * @param WebSocketPageSubscribeSignalDTO $request Opening checked at the socket master
+     * @param PlacementId $order Order from the direct question
+     * @param string $challenge Correlation of the master's question
+     * @param bool $granted Whether the socket still permits this handoff
+     * @return SignalDTO Answer consumed by the master before worker delivery
+     * @throws InvalidArgumentException When the page cannot be named
+     */
+    public function relayReply(WebSocketPageSubscribeSignalDTO $request, PlacementId $order, string $challenge, bool $granted): SignalDTO
+    {
+        return new SignalDTO(
+            new SignalSource(SignalSource::DAEMON),
+            new SignalType(SignalTypeConstants::PAGE_ACCESS_REASSESS),
+            new SignalName($request->page),
+            $request,
+            [
+                ...$this->toMeta(),
+                self::META_PROOF => $granted ? self::RELAY_GRANTED : self::RELAY_REFUSED,
+                self::META_CHALLENGE => $challenge,
+                self::META_WORKER_ORDER => $order->toArray(),
+            ],
+        );
     }
 
     /**

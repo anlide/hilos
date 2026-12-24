@@ -91,6 +91,8 @@ use Hilos\Cluster\Peer\Topic\ConnectionsOrder;
 use Hilos\Cluster\Peer\Topic\ConnectionsOrderObservation;
 use Hilos\Cluster\Peer\Topic\ConnectionsOrderKind;
 use Hilos\Cluster\Peer\Topic\ConnectionsOrders;
+use Hilos\Cluster\Peer\Topic\ConnectionsPageRelease;
+use Hilos\Cluster\Peer\Topic\ConnectionsPageReleaseRequest;
 use Hilos\Cluster\Peer\Topic\ConnectionsPicture;
 use Hilos\Cluster\Peer\Topic\ConnectionsReassessmentPublication;
 use Hilos\Cluster\Peer\Topic\FreezeApplied;
@@ -183,13 +185,18 @@ use Hilos\Core\Page\DTO\PageActionErrorSignalData;
 use Hilos\Core\Page\DTO\PageActionSuccessSignalData;
 use Hilos\Core\Daemon\ActionRequestSource;
 use Hilos\Core\Daemon\PageHandoffIdentity;
+use Hilos\Core\Daemon\PageRelayAttempt;
+use Hilos\Core\Daemon\PendingPageDelivery;
+use Hilos\Cluster\Peer\Session\PeerAfterHold;
 use Hilos\Core\Daemon\PeerActionRequestSource;
 use Hilos\Cluster\Connections\ClusterAcceptKey;
 use Hilos\Cluster\Connections\ConnectionOrderResult;
 use Hilos\Socket\WebSocket\DTO\WebSocketActionSignalDTO;
 use Hilos\Socket\WebSocket\DTO\WebSocketPageSubscribeSignalDTO;
 use Hilos\Core\Router\DTO\SignalDTO;
+use Hilos\Core\Daemon\PeerDirectPageReplySource;
 use Hilos\Core\Daemon\PeerGroupRequestSource;
+use Hilos\Core\Daemon\PeerPageOpening;
 use Hilos\Socket\WebSocket\DTO\WebSocketGroupSubscribeSignalDTO;
 use Hilos\Core\Router\AgentSignalData;
 use Hilos\Core\Router\WebSocketSignalData;
@@ -354,6 +361,21 @@ final class PeerServer extends AbstractTlsServer implements
     private readonly WeakMap $connectionsCopies;
     /** @var WeakMap<PeerTopicSnapshotDTO|PeerTopicChangeDTO, ConnectionsOrderObservation|false> Ordered input and its checked indexes */
     private readonly WeakMap $connectionsInput;
+
+    /** @var array<string, array<string, WeakReference<PeerPageOpeningAdmission>>> Live admissions by publisher and socket, then start */
+    private array $pageOpeningAdmissions = [];
+
+    /** @var array<string, PageRelayAttempt> Unwritten identity relays, charged separately from the ordered RT prefix */
+    private array $pageRelays = [];
+    /** @var array<int, string> Original attempt keys for bounded visits across session or placement changes */
+    private array $pageRelayKeys = [];
+    private ?SignalHoldIndex $pageRelayIndex = null;
+    private int $pageRelaySequence = 0;
+    private int $pageRelayBytes = 0;
+
+    /** @var ?Closure(string, string): ?PendingPageDelivery Exact serving registration for a worker's independent question */
+    private ?Closure $pageHandoffLookup = null;
+
     /**
      * A retry flag follows its canonical order and retires when that order is no longer retained.
      *
@@ -1314,6 +1336,9 @@ final class PeerServer extends AbstractTlsServer implements
     public function stop(): void
     {
         $this->peerOwnersRetired = true;
+        foreach ($this->pageRelays as $relay) {
+            $relay->opening->release();
+        }
         $this->closeNodeReportWake();
         $this->freezeTopic->retireDelivery();
         $this->sessionOutcomes->retire();
@@ -1521,6 +1546,9 @@ final class PeerServer extends AbstractTlsServer implements
 
         $this->detachEventLoop();
         $this->dialLoop = $loop;
+        foreach ($this->pageRelays as $relay) {
+            $relay->bind($loop);
+        }
         $this->probeSignalGate?->bind($loop);
         $this->probeHostedGate?->bind($loop);
         $this->peerCleanup->bind($loop);
@@ -1559,6 +1587,9 @@ final class PeerServer extends AbstractTlsServer implements
     /** Releases exact peer owners before base cleanup; established links retain their lifecycle. */
     public function detachEventLoop(): void
     {
+        foreach ($this->pageRelays as $relay) {
+            $relay->detach();
+        }
         $this->probeSignalGate?->bind(null);
         $this->probeHostedGate?->bind(null);
         $this->releaseDisconnectTimers(keepDeadline: true);
@@ -5655,11 +5686,13 @@ final class PeerServer extends AbstractTlsServer implements
      * @param bool $signal Whether the request deadline follows the signal through local handoff
      * @param int $bytes Original ingress charge before releasing the ordered turn
      * @param ?PeerGroupRequestSource $groupSource Authenticated browser admission from the original receive turn
+     * @param ?PeerPageOpening $opening Authenticated opening from the original receive turn
+     * @param ?PeerDirectPageReplySource $directReply Ordinary direct reply admitted before waiting for RT
      * @throws Throwable When a subsystem handler refuses or fails to apply a frame
      */
     public function dispatchSessionControl(
         PeerNodeSession $held, PeerDTO $frame, ?PeerRequestReply $reply, bool $signal, int $bytes = 0,
-        ?PeerGroupRequestSource $groupSource = null,
+        ?PeerGroupRequestSource $groupSource = null, ?PeerPageOpening $opening = null, ?PeerDirectPageReplySource $directReply = null,
     ): void {
         if (!$this->isCurrentPeerSession($held)) {
             $reply?->discardBeforeHandler();
@@ -5677,7 +5710,7 @@ final class PeerServer extends AbstractTlsServer implements
             $frame instanceof PeerRequestWorkingDTO => $this->requests->extendWorking(
                 $held, $frame->requestId, $frame->until, self::addRequestMilliseconds($frame->until, self::REQUEST_WORKER_STOP_ALLOWANCE_MS),
             ),
-            $frame instanceof PeerSignalDTO => $this->onSignalReceived($held, $frame, $reply, $bytes, $groupSource),
+            $frame instanceof PeerSignalDTO => $this->onSignalReceived($held, $frame, $reply, $bytes, $groupSource, $opening, $directReply),
             $frame instanceof PeerSourceInterestAnsweredDTO => $this->onSourceInterestAnsweredReceived($held, $frame),
             $frame instanceof PeerRtReplicaOfferDTO => $this->onRtReplicaOfferReceived($held, $frame),
             $frame instanceof PeerCommandReplyDTO => $this->onCommandReplyReceived($held, $frame),
@@ -5826,21 +5859,22 @@ final class PeerServer extends AbstractTlsServer implements
      * @param string $nodeId Addressed peer
      * @param PeerDTO $frame Payload supplying the delivery declaration
      * @param ?Closure(): bool $mayAdmit Local permission at admission
+     * @param ?Closure(PeerSession, int): void $positionAssigned Receives the actual numbered position
      * @return PeerSendAdmission Disposition on the addressed generation
      * @throws RandomException When peer frame admission or writer cleanup cannot obtain entropy
      */
-    private function sendNodeFrame(string $nodeId, PeerDTO $frame, ?Closure $mayAdmit): PeerSendAdmission
+    private function sendNodeFrame(string $nodeId, PeerDTO $frame, ?Closure $mayAdmit, ?Closure $positionAssigned = null): PeerSendAdmission
     {
         $link = $this->activeLinkToNode($nodeId);
         if ($link !== null) {
-            return $link->sendPackedFrame($frame, $frame->toJson(), mayAdmit: $mayAdmit);
+            return $link->sendPackedFrame($frame, $frame->toJson(), positionAssigned: $positionAssigned, mayAdmit: $mayAdmit);
         }
         $held = $this->sessions[$nodeId] ?? null;
         if ($this->peerOwnersRetired || $held === null || ($this->deliveryNodeId === $nodeId && $this->deliverySession !== $held)
             || (!$frame->frameDelivery()->isNumbered() && !PeerUploadStream::carries($frame))) {
             return PeerSendAdmission::Refused;
         }
-        return $this->sendPackedToSession($held, $frame, $frame->toJson(), $mayAdmit);
+        return $this->sendPackedToSession($held, $frame, $frame->toJson(), $mayAdmit, positionAssigned: $positionAssigned);
     }
 
     /**
@@ -5933,7 +5967,7 @@ final class PeerServer extends AbstractTlsServer implements
      *
      * @param PeerNodeSession $held Exact generation receiving the turn
      * @param Closure(Closure(?int, PeerSendAdmission): void, Closure(Throwable, bool): void): PeerSendAdmission $send Admits the span
-     * @param ?Closure(?int): void $positionAssigned Records acceptance before the writer is notified
+     * @param ?Closure(int): void $positionAssigned Records acceptance before the writer is notified
      * @return PeerSendAdmission Disposition recorded by the session
      * @throws RandomException When numbering or closing a failed writer encounters an entropy refusal
      */
@@ -5945,7 +5979,9 @@ final class PeerServer extends AbstractTlsServer implements
             $numbered = $first !== null;
             if ($admission === PeerSendAdmission::Accepted) {
                 $writer = $held->writer();
-                $positionAssigned?->__invoke($first);
+                if ($first !== null) {
+                    $positionAssigned?->__invoke($first);
+                }
                 $writer = $held->writer();
             }
         };
@@ -6011,6 +6047,7 @@ final class PeerServer extends AbstractTlsServer implements
      * @param ?Closure(): bool $windowAdmissionCurrent Local verification authority for an original Maintenance subscribe
      * @param ?PageReturnAdmission $windowSubscribeReturn Exact unnumbered Maintenance subscription's return address
      * @param ?Closure(int): PeerSendAdmission $onWorking Original peer reply's work notice path for a confirmed relay
+     * @param ?Closure(PeerSession, int): void $positionAssigned Notified once an ordinary agent frame takes its numbered position
      * @return bool True when the transport took responsibility for the request, or accepted or skipped an ordinary send
      * @throws RandomException When peer frame admission or writer cleanup cannot obtain entropy
      */
@@ -6026,6 +6063,7 @@ final class PeerServer extends AbstractTlsServer implements
         ?Closure $windowAdmissionCurrent = null,
         ?PageReturnAdmission $windowSubscribeReturn = null,
         ?Closure $onWorking = null,
+        ?Closure $positionAssigned = null,
     ): bool
     {
         if ($signal->data instanceof WebSocketFrameBinarySignalDTO && $this->uploadMemory?->isBudgeted($signal->data)) {
@@ -6053,6 +6091,18 @@ final class PeerServer extends AbstractTlsServer implements
             $original = $mayAdmit;
             $mayAdmit = fn (): bool => $this->isCurrentPeerSession($pageAdmission->session) && ($original === null || $original());
         }
+        $opening = $placementRecoveryRelay ? PeerPageOpening::fromSource($signal->signalSource) : null;
+        if ($placementRecoveryRelay) {
+            $signal = self::addressPageRelay($signal, $opening, $agentType, $agentIndex);
+            if ($signal === null) {
+                return false;
+            }
+        }
+        if ($opening !== null) {
+            $previous = $mayAdmit;
+            $mayAdmit = static fn (): bool => !$opening->isRevoked() && ($previous === null || $previous());
+            $positionAssigned = self::pageRelayPosition($opening, $positionAssigned);
+        }
         $actionPage = $signal->signalSource instanceof ActionRequestSource && !$signal->signalSource instanceof PeerActionRequestSource
             && !$placementRecoveryRelay ? $signal->signalSource->pageDelivery : null;
         $agentId = $agentIndex === null ? $agentType : $agentType . AgentConstants::ID_SEPARATOR . $agentIndex;
@@ -6072,12 +6122,12 @@ final class PeerServer extends AbstractTlsServer implements
             actionPageDeliveryId: $actionPage?->wasSentTo($this->pageDeliverySession($targetNodeId), $agentId) ? $actionPage->deliveryId : null,
         );
         if ($onOutcome !== null && PeerRequestWire::confirmsSignal($signal)) {
-            $this->request($targetNodeId, $frame, $onOutcome, $mayAdmit, onWorking: $onWorking);
+            $this->request($targetNodeId, $frame, $onOutcome, $mayAdmit, $positionAssigned, onWorking: $onWorking);
             return true;
         }
         $file = PeerUploadFileOrder::actionFile($frame);
         if ($file === null) {
-            return $this->sendToNode($targetNodeId, $frame, $mayAdmit);
+            return $this->sendNodeFrame($targetNodeId, $frame, $mayAdmit, $positionAssigned) !== PeerSendAdmission::Refused;
         }
         $reply = $frame->localReply ?? PeerUploadActionReply::forAction($signal->data);
         $session = $this->uploadSessionToNode($targetNodeId);
@@ -6140,10 +6190,64 @@ final class PeerServer extends AbstractTlsServer implements
     public function sendPageRelayToNode(
         string $nodeId, string $agentType, ?string $agentIndex, SignalDTO $signal, PeerFrameReply $reply, Closure $current,
     ): PeerSendAdmission {
+        $opening = PeerPageOpening::fromSource($signal->signalSource);
+        $signal = self::addressPageRelay($signal, $opening, $agentType, $agentIndex);
+        if ($signal === null) {
+            return PeerSendAdmission::Refused;
+        }
         $frame = new PeerSignalDTO(
             $this->localIdentity->nodeId, $nodeId, $agentType, $agentIndex, $signal, placementRecoveryRelay: true, localReply: $reply,
         );
-        return $this->sendExactPageFrame($nodeId, $frame, $reply, $current);
+        return $this->sendExactPageFrame($nodeId, $frame, $reply,
+            static fn (): bool => $opening?->isRevoked() !== true && $current(), self::pageRelayPosition($opening),
+        );
+    }
+
+    /**
+     * @param SignalDTO $signal Held request leaving the original serving master
+     * @param ?PeerPageOpening $opening Direct socket witness from before the hold
+     * @param string $agentType Original serving agent type
+     * @param ?string $agentIndex Original instance
+     * @return ?SignalDTO Relay with an authenticated return address, absent if that address was lost
+     */
+    private static function addressPageRelay(
+        SignalDTO $signal, ?PeerPageOpening $opening, string $agentType, ?string $agentIndex,
+    ): ?SignalDTO {
+        $request = $signal->data;
+        if (!$request instanceof WebSocketPageSubscribeSignalDTO || $request->deliveryId === null
+            || PageHandoffIdentity::fromMeta($signal->meta) === null || isset($signal->meta[PageHandoffIdentity::META_PROOF])) {
+            return $signal;
+        }
+        $agentId = $agentIndex === null ? $agentType : $agentType . AgentConstants::ID_SEPARATOR . $agentIndex;
+        if ($opening?->originStart === null || $opening->originStart === '' || $opening->originNode === ''
+            || $opening->agentId !== $agentId || (ClusterAcceptKey::nodeOf($request->acceptKey) ?? $opening->originNode) !== $opening->originNode
+            || $opening->deliveryId !== $request->deliveryId || $opening->acceptKey !== $request->acceptKey
+            || $opening->page !== ($request->page ?? $signal->signalName->getName())) {
+            return null;
+        }
+        try {
+            return new SignalDTO($signal->signalSource, $signal->signalType, $signal->signalName, $request, [
+                ...$signal->meta,
+                PageHandoffIdentity::META_SOCKET_NODE => $opening->originNode,
+                PageHandoffIdentity::META_SOCKET_START => $opening->originStart,
+            ]);
+        } catch (InvalidArgumentException $failure) {
+            Logger::warning('Invalid page relay envelope: ' . $failure->getMessage());
+            return null;
+        }
+    }
+
+    /**
+     * @param ?PeerPageOpening $opening Original attempt being relayed
+     * @param ?Closure(PeerSession, int): void $previous Existing numbering observer
+     * @return ?Closure(PeerSession, int): void Observer called as the session takes over the frame
+     */
+    private static function pageRelayPosition(?PeerPageOpening $opening, ?Closure $previous = null): ?Closure
+    {
+        return $opening === null ? $previous : static function (PeerSession $session, int $position) use ($opening, $previous): void {
+            $opening->finishAdmission();
+            $previous?->__invoke($session, $position);
+        };
     }
 
     /**
@@ -6169,6 +6273,68 @@ final class PeerServer extends AbstractTlsServer implements
         }, uploadOrigin: $origin);
     }
 
+    /** @param Closure(string, string): ?PendingPageDelivery $lookup Master-local registration of an exact worker probe */
+    public function setPageHandoffLookup(Closure $lookup): void
+    {
+        $this->pageHandoffLookup = $lookup;
+    }
+
+    /** @return ?Generator<int, PageRelayAttempt> Candidates present before a session or placement notification */
+    public function pageRelayCandidates(): ?Generator
+    {
+        if ($this->pageRelays === []) {
+            return null;
+        }
+        $candidates = $this->pageRelayIndex->candidates();
+        return (function () use ($candidates): Generator {
+            foreach ($candidates as $id) {
+                yield $this->pageRelays[$this->pageRelayKeys[$id]];
+            }
+        })();
+    }
+
+    /**
+     * @param PeerNodeSession $session Authenticated direct socket session
+     * @param string $key Original accept key
+     * @param SignalDTO $signal Master or worker question
+     * @param Closure(): bool $current Authority checked before numbering
+     * @return PeerSendAdmission Disposition on the original direct session
+     * @throws PeerTransportException When the addressed frame cannot be formed
+     * @throws RandomException When session cleanup cannot obtain entropy
+     */
+    public function sendPageProbe(PeerNodeSession $session, string $key, SignalDTO $signal, Closure $current): PeerSendAdmission
+    {
+        if ($session->announcedLeave || !$this->isCurrentPeerSession($session)) {
+            return PeerSendAdmission::Refused;
+        }
+        $frame = new PeerClientSignalDTO($this->localIdentity->nodeId, $session->nodeId, $key, $signal);
+        return $this->sendPackedToSession($session, $frame, $frame->toJson(), $current);
+    }
+
+    /**
+     * @param PeerNodeSession $session Authenticated source of this answer
+     * @param PeerSignalDTO $frame Master answer, consumed without entering the ordinary proof path
+     * @throws InvalidArgumentException When the original page cannot be named
+     * @throws RandomException When delivery cannot obtain entropy
+     */
+    private function receivePageRelayReply(PeerNodeSession $session, PeerSignalDTO $frame): void
+    {
+        $request = $frame->signal->data;
+        if (!$request instanceof WebSocketPageSubscribeSignalDTO) {
+            return;
+        }
+        $relay = $this->pageRelays[serialize([$request->acceptKey, $request->deliveryId])] ?? null;
+        if ($relay === null || !$relay->accepts($session, $frame)) {
+            return;
+        }
+        if ($frame->signal->meta[PageHandoffIdentity::META_PROOF] === PageHandoffIdentity::RELAY_REFUSED) {
+            $relay->opening->release();
+            return;
+        }
+        $relay->granted = true;
+        Hilos::$cluster?->agentSignalSink()?->deliverSignalToAgent($frame->agentType, $frame->agentIndex, $relay->workerSignal(), true);
+    }
+
     /**
      * @internal Checks a sender's handoff proof on admission, before it can enter the session hold.
      *
@@ -6186,8 +6352,51 @@ final class PeerServer extends AbstractTlsServer implements
             return false;
         }
         $acceptKey = $signal->data->acceptKey;
+        if (PageHandoffIdentity::isRelayProof($signal)) {
+            return ($this->pageRelays[serialize([$acceptKey, $signal->data->deliveryId])] ?? null)?->opening->originNode === $origin;
+        }
+        if (PageHandoffIdentity::isReply($signal, $signal->data)) {
+            $pending = $this->pageHandoffLookup?->__invoke($acceptKey, $signal->data->deliveryId);
+            if ($pending?->peerOpening?->relayWorker !== null) {
+                $agent = $frame->agentIndex === null ? $frame->agentType : $frame->agentType . AgentConstants::ID_SEPARATOR . $frame->agentIndex;
+                return $pending->workerProbePending && $pending->probeSession !== null && !$pending->probeSession->announcedLeave
+                    && $pending->agentId === $agent && !$frame->placementRecoveryRelay && $frame->pageAdmissionId === null
+                    && $pending->peerOpening->originNode === $origin && $pending->probeSession === ($this->sessions[$origin] ?? null)
+                    && $pending->probeSession->remoteStart === $pending->peerOpening->originStart
+                    && $pending->workerChallenge === $signal->meta[PageHandoffIdentity::META_CHALLENGE]
+                    && ($signal->meta[PageHandoffIdentity::META_PROOF] !== PageHandoffIdentity::GRANTED
+                        || $pending->placementOrder?->equals(PageHandoffIdentity::workerOrder($signal->meta)) === true)
+                    && $pending->handoffRequest?->toArray() === $signal->data->toArray()
+                    && $pending->identity == PageHandoffIdentity::fromMeta($signal->meta);
+            }
+        }
         return !isset($signal->meta[PageHandoffIdentity::META_PROOF])
             || $origin === (ClusterAcceptKey::nodeOf($acceptKey) ?? Hilos::$cluster?->clientLocation()?->nodeFor($acceptKey));
+    }
+
+    /**
+     * @internal Captures a direct reply after the caller has authenticated its origin.
+     *
+     * @param PeerNodeSession $session Peer session that admitted the frame
+     * @param PeerSignalDTO $frame Validated application signal
+     * @return ?PeerDirectPageReplySource Exact direct attempt whose reply can survive the RT hold
+     */
+    public function witnessDirectPageReply(PeerNodeSession $session, PeerSignalDTO $frame): ?PeerDirectPageReplySource
+    {
+        $signal = $frame->signal;
+        $request = $signal->data;
+        if ($frame->placementRecoveryRelay || $frame->pageAdmissionId !== null || !$request instanceof WebSocketPageSubscribeSignalDTO
+            || !PageHandoffIdentity::isReply($signal, $request) || $session->nodeId !== $frame->originNodeId
+            || $session->announcedLeave || !$this->isCurrentPeerSession($session)) {
+            return null;
+        }
+        $pending = $this->pageHandoffLookup?->__invoke($request->acceptKey, $request->deliveryId);
+        $opening = $pending?->peerOpening;
+        if ($opening === null || $opening->relay !== null || $opening->relayWorker !== null || $opening->isRevoked()
+            || $opening->originNode !== $session->nodeId || $opening->originStart !== $session->remoteStart) {
+            return null;
+        }
+        return new PeerDirectPageReplySource($signal->signalSource, $session, $pending);
     }
 
     /**
@@ -6214,6 +6423,157 @@ final class PeerServer extends AbstractTlsServer implements
     }
 
     /**
+     * @param PeerNodeSession $session Authenticated receive turn before waiting for RT
+     * @param PeerSignalDTO $frame Incoming browser opening or its placement relay
+     * @param int $bytes Number of bytes charged to this receive turn
+     * @return ?PeerPageOpening Exact direct or relayed opening
+     * @throws EventLoopException When the relay deadline cannot be armed
+     */
+    public function witnessPeerPageOpening(PeerNodeSession $session, PeerSignalDTO $frame, int $bytes = 0): ?PeerPageOpening
+    {
+        $signal = $frame->signal;
+        $request = $signal->data;
+        $type = $signal->signalType->getType();
+        if (!$request instanceof WebSocketPageSubscribeSignalDTO || $request->deliveryId === null
+            || ($type !== SignalTypeConstants::PAGE_SUBSCRIBE && $type !== SignalTypeConstants::PAGE_ACCESS_REASSESS)
+            || isset($signal->meta[PageHandoffIdentity::META_PROOF])
+            || $frame->targetNodeId !== $this->localIdentity->nodeId || $frame->originNodeId !== $session->nodeId
+            || !$this->isCurrentPeerSession($session)) {
+            return null;
+        }
+        $identity = $frame->placementRecoveryRelay ? PageHandoffIdentity::fromMeta($signal->meta) : null;
+        $minted = ClusterAcceptKey::nodeOf($request->acceptKey);
+        if ($identity !== null) {
+            $socketNode = $signal->meta[PageHandoffIdentity::META_SOCKET_NODE] ?? null;
+            $start = $signal->meta[PageHandoffIdentity::META_SOCKET_START] ?? null;
+            $order = PageHandoffIdentity::relayOrder($signal->meta);
+            $token = serialize([$request->acceptKey, $request->deliveryId]);
+            $bytes = $bytes > 0 ? $bytes : strlen($frame->toJson());
+            if (!is_string($socketNode) || $socketNode === '' || !is_string($start) || $start === '' || $order === null
+                || $identity->collectionKey === '' || $request->acceptKey === '' || $session->remoteStart === ''
+                || $session->announcedLeave || $frame->agentType === '' || $frame->pageAdmissionId !== null || $frame->uploadReservation !== null
+                || isset($this->retiredPeerStarts[$socketNode][$start]) || $frame->actionRefusalAllowed || $frame->actionPageDeliveryId !== null
+                || ($minted !== null && $minted !== $socketNode) || $socketNode === $session->nodeId
+                || ($socketNode === $this->localIdentity->nodeId && $start !== $this->localStart)
+                || ($request->page !== null && $request->page !== $signal->signalName->getName())
+                || isset($this->pageRelays[$token]) || count($this->pageRelays) >= PeerAfterHold::FRAME_LIMIT
+                || $bytes > PeerAfterHold::LIMIT_BYTES - $this->pageRelayBytes) {
+                return null;
+            }
+        } else {
+            $socketNode = $minted ?? Hilos::$cluster?->clientConnections()?->announcingNode($request->acceptKey);
+            $socketNode ??= $frame->placementRecoveryRelay ? null : $session->nodeId;
+            if ($socketNode === null || (!$frame->placementRecoveryRelay && $socketNode !== $session->nodeId)) {
+                return null;
+            }
+            $start = $socketNode === $session->nodeId ? $session->remoteStart : $this->pageDeliverySession($socketNode)?->remoteStart;
+        }
+        $agentId = $frame->agentIndex === null ? $frame->agentType : $frame->agentType . AgentConstants::ID_SEPARATOR . $frame->agentIndex;
+        $key = self::pageOpeningSocketKey($socketNode, $request->acceptKey);
+        $startKey = serialize($start);
+        $admission = ($this->pageOpeningAdmissions[$key][$startKey] ?? null)?->get();
+        if ($admission === null) {
+            $server = WeakReference::create($this);
+            $admission = new PeerPageOpeningAdmission(static function (PeerPageOpeningAdmission $retired) use ($server, $key, $startKey): void {
+                $server->get()?->forgetPageOpeningAdmission($key, $startKey, $retired);
+            });
+            $this->pageOpeningAdmissions[$key][$startKey] = WeakReference::create($admission);
+        }
+        $page = $request->page ?? $signal->signalName->getName();
+        $opening = new PeerPageOpening(
+            $signal->signalSource, $socketNode, $start, $request->acceptKey, $agentId, $page, $request->deliveryId, $admission,
+            identityRouted: Hilos::$sr?->pageAgentIndexRoute($page)?->source?->followsConnectionIdentity() === true,
+        );
+        if ($identity !== null) {
+            $id = ++$this->pageRelaySequence;
+            $attempt = new PageRelayAttempt(
+                $opening, $session, $frame, $identity, $order, $socketNode === $this->localIdentity->nodeId,
+                function () use ($token, $bytes, $id): void {
+                    $this->pageRelayIndex->remove($id);
+                    unset($this->pageRelays[$token], $this->pageRelayKeys[$id]);
+                    $this->pageRelayBytes -= $bytes;
+                },
+            );
+            if ($this->dialLoop !== null) {
+                $attempt->bind($this->dialLoop);
+            }
+            ($this->pageRelayIndex ??= new SignalHoldIndex())->add($id);
+            $this->pageRelayKeys[$id] = $token;
+            $this->pageRelayBytes += $bytes;
+            $this->pageRelays[$token] = $opening->relay = $attempt;
+        }
+        return $opening;
+    }
+
+    private static function pageOpeningSocketKey(string $nodeId, string $acceptKey): string
+    {
+        return serialize([$nodeId, $acceptKey]);
+    }
+
+    private function forgetPageOpeningAdmission(string $key, string $startKey, PeerPageOpeningAdmission $retired): void
+    {
+        $current = ($this->pageOpeningAdmissions[$key][$startKey] ?? null)?->get();
+        if ($current === null || $current === $retired) {
+            unset($this->pageOpeningAdmissions[$key][$startKey]);
+            if (($this->pageOpeningAdmissions[$key] ?? []) === []) {
+                unset($this->pageOpeningAdmissions[$key]);
+            }
+        }
+    }
+
+    /**
+     * @param PeerNodeSession $held Current direct publisher
+     * @param list<string> $closed Original addresses confirmed closed by the accepted version
+     * @param bool $completePicture Whether the snapshot confirms absence across the publisher's starts
+     */
+    private function revokeClosedPageOpenings(PeerNodeSession $held, array $closed, bool $completePicture = false): void
+    {
+        $currentStart = serialize($held->remoteStart);
+        foreach ($closed as $acceptKey) {
+            if ((ClusterAcceptKey::nodeOf($acceptKey) ?? $held->nodeId) !== $held->nodeId) {
+                continue;
+            }
+            $key = self::pageOpeningSocketKey($held->nodeId, $acceptKey);
+            foreach ($this->pageOpeningAdmissions[$key] ?? [] as $startKey => $reference) {
+                if (!$completePicture && $startKey !== $currentStart) {
+                    continue;
+                }
+                $admission = $reference->get();
+                if ($admission !== null) {
+                    $admission->close();
+                    $this->forgetPageOpeningAdmission($key, $startKey, $admission);
+                }
+            }
+        }
+    }
+
+    /**
+     * @param PeerNodeSession $held Publisher whose accepted copy owns the orders
+     * @param iterable<ConnectionsOrder> $orders Orders arriving with this version
+     */
+    private function observePageReleases(PeerNodeSession $held, iterable $orders): void
+    {
+        if ($held->announcedLeave || $this->pageOpeningAdmissions === []) {
+            return;
+        }
+        foreach ($orders as $incoming) {
+            if ($incoming->kind !== ConnectionsOrderKind::ReleasePage || $incoming->to !== $this->localIdentity->nodeId
+                || $incoming->toStart !== $this->localStart
+                || (ClusterAcceptKey::nodeOf($incoming->acceptKey) ?? $held->nodeId) !== $held->nodeId) {
+                continue;
+            }
+            $order = $this->connectionsOrders->observedOrder($held, $incoming->id);
+            if ($order === null) {
+                continue;
+            }
+            $key = self::pageOpeningSocketKey($held->nodeId, $order->acceptKey);
+            $admission = ($this->pageOpeningAdmissions[$key][serialize($held->remoteStart)] ?? null)?->get();
+            $release = $order->pageRelease;
+            $admission?->revoke($release->agentId, $release->page, $release->deliveryId);
+        }
+    }
+
+    /**
      * Delivers a received cross-node signal to the resolved agent on this node.
      *
      * Verifies the frame is addressed to this node, then hands the already-resolved target
@@ -6225,11 +6585,13 @@ final class PeerServer extends AbstractTlsServer implements
      * @param ?PeerRequestReply $peerReply Answer owed by a confirmed delivery on this session
      * @param int $bytes Original line size when admitted to the session's ordered control stream
      * @param ?PeerGroupRequestSource $groupSource Browser admission authenticated before the RT hold
+     * @param ?PeerPageOpening $opening Page opening authenticated before the RT hold
+     * @param ?PeerDirectPageReplySource $directReply Ordinary direct reply authenticated before the RT hold
      * @throws RandomException When the delivery cannot obtain entropy
      */
     public function onSignalReceived(
         PeerLink|PeerNodeSession $source, PeerSignalDTO $frame, ?PeerRequestReply $peerReply = null, int $bytes = 0,
-        ?PeerGroupRequestSource $groupSource = null,
+        ?PeerGroupRequestSource $groupSource = null, ?PeerPageOpening $opening = null, ?PeerDirectPageReplySource $directReply = null,
     ): void {
         if ($frame->targetNodeId !== $this->localIdentity->nodeId) {
             $peerReply?->refuse(DeliveryRefusalReason::NoAgent);
@@ -6243,6 +6605,12 @@ final class PeerServer extends AbstractTlsServer implements
         $session = $source instanceof PeerNodeSession ? $source : $source->nodeSession();
         $origin = $link === null ? $session->nodeId : $link->remoteIdentity()?->nodeId;
         try {
+            if (PageHandoffIdentity::isRelayProof($frame->signal)) {
+                if ($session !== null && $this->isCurrentPeerSession($session, $link) && $origin === $frame->originNodeId) {
+                    $this->receivePageRelayReply($session, $frame);
+                }
+                return;
+            }
             if ($frame->uploadReservation !== null) {
                 if ($link === null || $origin !== $frame->originNodeId || $this->uploadMemory === null) {
                     throw new PeerTransportException('Budgeted peer upload has no matching link identity or master ledger');
@@ -6285,18 +6653,25 @@ final class PeerServer extends AbstractTlsServer implements
                 );
             }
             if ($signal->data instanceof WebSocketPageSubscribeSignalDTO && PageHandoffIdentity::fromMeta($signal->meta) !== null) {
-                if ($link !== null && !$this->acceptsSignalOrigin($origin, $frame)) {
+                if (($directReply === null && !$this->acceptsSignalOrigin($origin, $frame))
+                    || ($directReply !== null && ($directReply->session !== $session || $session->announcedLeave))
+                    || ($session !== null && PageHandoffIdentity::isReply($signal, $signal->data) && !$this->isCurrentPeerSession($session, $link))) {
                     return;
                 }
+                if ($directReply === null && $link !== null && $session !== null) {
+                    $directReply = $this->witnessDirectPageReply($session, $frame);
+                }
                 $meta = $signal->meta;
-                unset($meta[PageHandoffIdentity::META_RELAY_FROM], $meta[PageHandoffIdentity::META_REPLY_NODE]);
+                unset($meta[PageHandoffIdentity::META_RELAY_FROM], $meta[PageHandoffIdentity::META_REPLY_NODE],
+                    $meta[PageHandoffIdentity::META_SOCKET_NODE], $meta[PageHandoffIdentity::META_SOCKET_START],
+                    $meta[PageHandoffIdentity::META_RELAY_START]);
                 if ($frame->placementRecoveryRelay) {
                     $meta[PageHandoffIdentity::META_RELAY_FROM] = $origin;
                 } else {
                     unset($meta[PageHandoffIdentity::META_RELAY_LEADER], $meta[PageHandoffIdentity::META_RELAY_TERM],
                         $meta[PageHandoffIdentity::META_RELAY_SEQUENCE]);
                 }
-                $signal = new SignalDTO($signal->signalSource, $signal->signalType, $signal->signalName, $signal->data, $meta);
+                $signal = new SignalDTO($directReply ?? $signal->signalSource, $signal->signalType, $signal->signalName, $signal->data, $meta);
             }
             $name = $signal->signalName->getName();
             if ($name === HilosSignalConstants::HILOS_UPLOAD_OWNER_CHECK || $name === HilosSignalConstants::HILOS_UPLOAD_OWNER_CHECK_RESULT) {
@@ -6360,6 +6735,21 @@ final class PeerServer extends AbstractTlsServer implements
                     return;
                 }
                 $pageAdmission = new PeerPageAdmission($frame->pageAdmissionId, $session, $bytes);
+            }
+            if ($link !== null && $session !== null) {
+                $opening ??= $this->witnessPeerPageOpening($session, $frame, $bytes);
+            }
+            if ($frame->placementRecoveryRelay && $signal->data instanceof WebSocketPageSubscribeSignalDTO
+                && $signal->data->deliveryId !== null && PageHandoffIdentity::fromMeta($signal->meta) !== null
+                && ($opening?->relay === null || $session === null || $opening->relay->sender !== $session
+                    || !$this->isCurrentPeerSession($session, $link))) {
+                return;
+            }
+            if ($opening !== null) {
+                if (!$frame->placementRecoveryRelay && $opening->isRevoked()) {
+                    return;
+                }
+                $signal = new SignalDTO($opening, $signal->signalType, $signal->signalName, $signal->data, $signal->meta);
             }
             $sink->deliverSignalToAgent(
                 $frame->agentType,
@@ -8845,11 +9235,13 @@ final class PeerServer extends AbstractTlsServer implements
      * @param PeerClientSignalDTO|PeerSignalDTO $frame Local application phase addressed to that node
      * @param PeerFrameReply $reply Owner of the outcome if the send is skipped before numbering
      * @param Closure(): bool $current Original application admission check
+     * @param ?Closure(PeerSession, int): void $positionAssigned Receives the actual numbered position
      * @return PeerSendAdmission Transport disposition of the exact frame
      * @throws RandomException When peer frame admission or writer cleanup cannot obtain entropy
      */
     private function sendExactPageFrame(
         string $nodeId, PeerClientSignalDTO|PeerSignalDTO $frame, PeerFrameReply $reply, Closure $current,
+        ?Closure $positionAssigned = null,
     ): PeerSendAdmission {
         $session = $this->deliveryNodeId === $nodeId ? $this->deliverySession : ($this->sessions[$nodeId] ?? null);
         if ($frame instanceof PeerClientSignalDTO) {
@@ -8868,8 +9260,33 @@ final class PeerServer extends AbstractTlsServer implements
             $withdrawn = true;
             $reply->reportUnwritten($nodeId, null);
             return false;
-        });
+        }, $positionAssigned);
         return $withdrawn ? PeerSendAdmission::Refused : $admission;
+    }
+
+    /**
+     * @param PeerClientSignalDTO $frame Direct question addressed to this socket master
+     * @return bool Whether both nested envelopes carry the agreed question and no other correlation
+     * @throws InvalidArgumentException When the service signal cannot be named
+     */
+    private function isDirectRelayProbe(PeerClientSignalDTO $frame): bool
+    {
+        $signal = $frame->signal;
+        $request = $signal->data instanceof WebSocketSignalData ? $signal->data->data : null;
+        $identity = PageHandoffIdentity::fromMeta($signal->meta);
+        $order = PageHandoffIdentity::relayOrder($signal->meta);
+        $challenge = $signal->meta[PageHandoffIdentity::META_CHALLENGE] ?? null;
+        $from = $signal->meta[PageHandoffIdentity::META_RELAY_FROM] ?? null;
+        $start = $signal->meta[PageHandoffIdentity::META_RELAY_START] ?? null;
+        $type = $signal->signalSource->getType();
+        return $request instanceof WebSocketPageSubscribeSignalDTO && $request->page !== null && $request->deliveryId !== null
+            && $frame->acceptKey !== '' && $request->acceptKey === $frame->acceptKey && $type !== null && $type !== ''
+            && $identity !== null && $identity->collectionKey !== '' && $order !== null && PageHandoffIdentity::isChallenge($challenge)
+            && is_string($from) && $from !== '' && is_string($start) && $start !== ''
+            && $frame->pageRecoveryDeliveryId === null && $frame->pageAdmissionId === null && $frame->pageMirrorGeneration === null
+            && $signal->toArray() === $identity->relayProbe(
+                $request, $type, $signal->signalSource->getIndex(), $from, $start, $order, $challenge,
+            )->toArray();
     }
 
     /**
@@ -8902,8 +9319,18 @@ final class PeerServer extends AbstractTlsServer implements
 
         try {
             $signal = $frame->signal;
-            if (($signal->meta[PageHandoffIdentity::META_PROOF] ?? null) === PageHandoffIdentity::PROBE) {
-                if ($link->remoteIdentity()?->nodeId !== $frame->originNodeId) {
+            $proof = $signal->meta[PageHandoffIdentity::META_PROOF] ?? null;
+            $sender = null;
+            if (PageHandoffIdentity::isRelayProof($signal) || $proof === PageHandoffIdentity::PROBE) {
+                $sender = $link->nodeSession();
+                if ($link->remoteIdentity()?->nodeId !== $frame->originNodeId
+                    || ($sender !== null && ($sender->nodeId !== $frame->originNodeId || $sender->announcedLeave
+                        || $sender->remoteStart === '' || !$this->isCurrentPeerSession($sender, $link)))) {
+                    return;
+                }
+                if ($proof !== PageHandoffIdentity::PROBE && ($sender === null || $proof !== PageHandoffIdentity::RELAY_PROBE
+                    || (ClusterAcceptKey::nodeOf($frame->acceptKey) ?? $this->localIdentity->nodeId) !== $this->localIdentity->nodeId
+                    || !$this->isDirectRelayProbe($frame))) {
                     return;
                 }
                 $signal = new SignalDTO(
@@ -8930,7 +9357,6 @@ final class PeerServer extends AbstractTlsServer implements
                     return;
                 }
             }
-            $sender = null;
             $completion = $signal->signalName->getName() === SignalConstants::DELIVERY_COMPLETE;
             if (PeerClientSignalDTO::admitsPageCorrelation($signal, $frame->acceptKey) || $completion) {
                 $sender = $link->nodeSession();
@@ -9344,6 +9770,26 @@ final class PeerServer extends AbstractTlsServer implements
         }
         $order = $this->connectionsOrders->issueGroup($recipient->nodeId, $recipient->remoteStart, $request);
         $this->publishConnectionsChange(new ConnectionsChange([], [], putOrders: [$order]));
+    }
+
+    /**
+     * @param string $nodeId Node that received the browser opening
+     * @param string $start Authenticated start at the opening's admission
+     * @param string $acceptKey Connection that opened the page
+     * @param ConnectionsPageRelease $release Exact agent, page and opening id
+     * @throws ClusterException When the topic publication fails
+     * @throws PeerTransportException When the addressed debt cannot be formed
+     * @throws RandomException When session cleanup encounters an entropy refusal
+     */
+    public function publishAddressedPageRelease(string $nodeId, string $start, string $acceptKey, ConnectionsPageRelease $release): void
+    {
+        if ($this->peerOwnersRetired) {
+            return;
+        }
+        $order = $this->connectionsOrders->requestPageRelease($nodeId, new ConnectionsPageReleaseRequest($start, $acceptKey, $release));
+        if ($order !== null) {
+            $this->publishConnectionsChange(new ConnectionsChange([], [], putOrders: [$order]));
+        }
     }
 
     /**
@@ -9803,6 +10249,13 @@ final class PeerServer extends AbstractTlsServer implements
                 yield;
                 continue;
             }
+            if ($head instanceof ConnectionsPageReleaseRequest) {
+                $order = $head->bind($this->connectionsOrders->nextId(), $held->nodeId);
+                $this->connectionsOrders->bindRequest($held, $order);
+                $this->publishConnectionsChange(new ConnectionsChange([], [], putOrders: [$order]));
+                yield;
+                continue;
+            }
             [$kind, $target, $window] = $head;
             if ($window) {
                 $prepared = null;
@@ -10167,11 +10620,13 @@ final class PeerServer extends AbstractTlsServer implements
         $copy->applySnapshot($held, new PeerTopicSnapshotDTO($frame->topic, $frame->version, $picture));
         $this->connectionsOrders->observe($held, $orders);
         $this->connectionsCopies[$held] = $copy;
+        $this->observePageReleases($held, $orders->local->orders());
         if (!$held->announcedLeave) {
             $closed = $connections->applySnapshot($held->nodeId, $picture->acceptKeys);
+            $this->revokeClosedPageOpenings($held, $closed, completePicture: true);
             $sink = Hilos::$cluster?->clientSignalSink();
             $sink?->retirePeerGroupConnections($held->nodeId, $closed);
-            $sink?->recoverPeerPageReturns($held->nodeId);
+            $sink?->recoverPeerPageReturns($held->nodeId, $closed);
             if ($this->unroutedGroupRequests !== [] && $picture->acceptKeys !== []) {
                 $this->resumeConnectionsOrdersOnLocalFact(false);
             }
@@ -10225,6 +10680,7 @@ final class PeerServer extends AbstractTlsServer implements
         if ($change instanceof ConnectionsChange) {
             if ($orders !== null) {
                 $this->connectionsOrders->observe($held, $orders);
+                $this->observePageReleases($held, $change->putOrders);
             }
             $closed = array_values(array_filter($change->closed, static function (string $key) use ($held, $connections): bool {
                 $mintedNode = ClusterAcceptKey::nodeOf($key);
@@ -10233,7 +10689,8 @@ final class PeerServer extends AbstractTlsServer implements
             $sink = Hilos::$cluster?->clientSignalSink();
             if (!$held->announcedLeave && ($change->opened !== [] || $change->closed !== [])) {
                 $connections->applyDelta($held->nodeId, $change->opened, $change->closed);
-                $sink?->recoverPeerPageReturns($held->nodeId, $change->closed);
+                $this->revokeClosedPageOpenings($held, $closed);
+                $sink?->recoverPeerPageReturns($held->nodeId, $closed);
                 if ($this->unroutedGroupRequests !== [] && $change->opened !== []) {
                     $this->resumeConnectionsOrdersOnLocalFact(false);
                 }
@@ -10397,8 +10854,10 @@ final class PeerServer extends AbstractTlsServer implements
         }
         $record = new ConnectionsApplied($held->nodeId, $held->remoteStart, $order->id);
         $result = ConnectionOrderResult::Absent;
+        $socketNode = $order->kind === ConnectionsOrderKind::ReleasePage ? ClusterAcceptKey::nodeOf($order->acceptKey) : null;
         // A reassessment can still address a live subscription served by the new process.
-        if ($order->toStart === $this->localStart || $order->kind->requiresAfterWrites()) {
+        if (($socketNode === null || $socketNode === $held->nodeId)
+            && ($order->toStart === $this->localStart || $order->kind->requiresAfterWrites())) {
             $sink = Hilos::$cluster?->clientSignalSink();
             if ($sink === null) {
                 return ConnectionOrderResult::Deferred;

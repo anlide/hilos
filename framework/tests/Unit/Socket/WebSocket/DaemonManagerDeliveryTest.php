@@ -554,6 +554,7 @@ final class DaemonManagerDeliveryTest extends TestCase
         $client = $this->connect(null, 'g');
         $client->acceptJson('{"type":"page_subscribe","page":"p"}');
         $request = Hilos::$sr->getNextQueuedSignal();
+        Hilos::$sr->subscribeToPage('p', $request->data);
         if ($update) {
             $client->completeDelivery('p', $request->data->deliveryId);
             $client->acceptJson('{"type":"page_update_subscription","page":"p","params":{"id":1}}');

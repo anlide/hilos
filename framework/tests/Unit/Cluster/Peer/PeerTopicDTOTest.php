@@ -21,11 +21,14 @@ use Hilos\Cluster\Peer\DTO\RtClaimRefusal;
 use Hilos\Cluster\Peer\PeerFrameDelivery;
 use Hilos\Cluster\Peer\PeerLane;
 use Hilos\Cluster\Peer\PeerOrderGroup;
+use Hilos\Cluster\Peer\PeerServer;
 use Hilos\Cluster\Peer\Request\PeerRequestWire;
+use Hilos\Cluster\Peer\Session\PeerNodeSession;
 use Hilos\Cluster\Peer\Topic\ConnectionsChange;
 use Hilos\Cluster\Peer\Topic\ConnectionsApplied;
 use Hilos\Cluster\Peer\Topic\ConnectionsOrder;
 use Hilos\Cluster\Peer\Topic\ConnectionsOrderKind;
+use Hilos\Cluster\Peer\Topic\ConnectionsOrders;
 use Hilos\Cluster\Peer\Topic\ConnectionsPicture;
 use Hilos\Cluster\Peer\Topic\FreezeApplied;
 use Hilos\Cluster\Peer\Topic\FreezeChange;
@@ -79,6 +82,9 @@ final class PeerTopicDTOTest extends TestCase
         yield 'old close' => ['close', [], null];
         yield 'old leave' => ['leaveGroups', ['throughMembershipGeneration' => 1], null];
         yield 'old reassessment' => ['reassessConnection', [], null];
+        yield 'release one page delivery' => ['releasePage', [
+            'agentId' => 'owner:cart', 'page' => 'cart', 'deliveryId' => 'open-1',
+        ], null];
         yield 'join with family' => ['joinGroup', [
             'membershipGeneration' => 2, 'group' => 'cart:a', 'params' => ['unit' => 'kg'], 'family' => 'cart',
         ], 'applied'];
@@ -120,7 +126,12 @@ final class PeerTopicDTOTest extends TestCase
         ));
         foreach ([$pictured, $changed] as $frame) {
             self::assertEquals($frame, PeerDTO::fromWire($frame->toJson()));
-            self::assertSame($order->kind === ConnectionsOrderKind::ReassessConnection, $frame->frameDelivery()->carriesAfter());
+            self::assertEquals(new PeerFrameDelivery(
+                DeliveryClass::State,
+                PeerLane::Control,
+                afterWrites: $kind === 'reassessConnection',
+                orderGroups: [],
+            ), $frame->frameDelivery());
         }
     }
 
@@ -136,6 +147,41 @@ final class PeerTopicDTOTest extends TestCase
         unset($fields['params']);
         $this->expectException(PeerTransportException::class);
         ConnectionsOrder::fromArray($fields);
+    }
+
+    public function testTheObservedReleaseChargesItsPageDeliveryAndKeepsItsMeaning(): void
+    {
+        $fields = [
+            'id' => 3, 'to' => 'agent', 'toStart' => 'agent-start', 'kind' => 'releasePage', 'acceptKey' => 'tab',
+            'agentId' => 'owner:été', 'page' => 'cart', 'deliveryId' => 'open-1',
+        ];
+        $order = ConnectionsOrder::fromArray($fields);
+        $bytes = strlen(implode('', $fields));
+        self::assertSame($bytes, $order->usefulBytes());
+
+        $local = new PeerNodeEntry('agent', 'Agent', NodeRole::Master, [], null);
+        $server = new PeerServer('127.0.0.1', 0, $local->toIdentity(), [], PeerTestTls::unread(), PeerTestMarkers::shared());
+        $publisher = new PeerNodeSession($server, 'socket', 'session', 'socket-start', static function (): void {});
+        $orders = new ConnectionsOrders('agent');
+        $orders->beginPublisher($publisher);
+        $observation = $orders->prepareObservation($publisher, new ConnectionsPicture([], [$order]));
+        self::assertSame([0, $bytes], iterator_to_array($observation, false));
+        $orders->observe($publisher, $observation->getReturn());
+
+        $repeated = new ConnectionsChange([], [], putOrders: [ConnectionsOrder::fromArray($fields)]);
+        $observation = $orders->prepareObservation($publisher, $repeated, freeze: false);
+        iterator_to_array($observation);
+        self::assertSame($order, $observation->getReturn()->local->get($order->id));
+
+        foreach (['agentId' => 'owner:other', 'page' => 'detail', 'deliveryId' => 'open-2'] as $field => $value) {
+            $changed = ConnectionsOrder::fromArray(array_replace($fields, [$field => $value]));
+            try {
+                iterator_to_array($orders->prepareObservation($publisher, new ConnectionsChange([], [], putOrders: [$changed]), freeze: false));
+                self::fail("A repeated page release changed its {$field}");
+            } catch (PeerTransportException $failure) {
+                self::assertSame('Connections order 3 changed meaning or returned', $failure->getMessage());
+            }
+        }
     }
 
     public function testADeferredOrderCannotBeAcknowledgedAsComplete(): void

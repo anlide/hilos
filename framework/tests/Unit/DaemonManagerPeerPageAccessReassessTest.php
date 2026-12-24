@@ -53,6 +53,18 @@ use Hilos\TruthSource\RtTruthSourceRegistry;
 use PHPUnit\Framework\TestCase;
 use ReflectionMethod;
 use ReflectionProperty;
+use Hilos\Cluster\Peer\Topic\ConnectionsPageRelease;
+use Hilos\Core\Daemon\PeerPageOpening;
+use Hilos\Socket\WebSocket\DTO\WebSocketCloseSignalDTO;
+use Hilos\Socket\Client\WorkerRestartPageMirrors;
+use Hilos\Socket\Server\AwaitingStopReportStart;
+use Hilos\Socket\Worker\DTO\AgentStartDTO;
+use Hilos\Socket\Worker\DTO\AgentStopDTO;
+use Hilos\Socket\Worker\DTO\DaemonAgentMessageDTO;
+use Hilos\Socket\Worker\DTO\WorkerAgentStartFailedDTO;
+use Hilos\Socket\Worker\DTO\WorkerAgentStartedDTO;
+use Hilos\Socket\Worker\DTO\WorkerAgentStoppedDTO;
+use WeakReference;
 
 /**
  * A remote page access announcement reaches every worker once and stops there (HIL-1306).
@@ -150,6 +162,471 @@ final class DaemonManagerPeerPageAccessReassessTest extends TestCase
             });
         } finally {
             $network->close();
+        }
+    }
+
+    #[TestWith(['delimiter'], 'the original IPC has only accepted a prefix')]
+    #[TestWith(['lost IPC'], 'the original IPC disappears after accepting a prefix')]
+    #[TestWith(['restart'], 'restart retains the mirror on the original IPC')]
+    #[TestWith(['refusal'], 'a new observation retries an order refused before its first byte')]
+    #[TestWith(['named turn'], 'the release names its agent while waiting behind RT')]
+    #[TestWith(['ordinary retirement'], 'an ordinary release retires its opening only after the IPC delimiter')]
+    #[TestWith(['socket close'], 'an addressed close retires its opening only after the IPC delimiter')]
+    public function testPageReleaseWaitsForItsOriginalWorkerIpc(string $interleave): void
+    {
+        $network = new ScriptedPeerNetwork();
+        try {
+            $network->addNode('node-a');
+            $network->within('node-a', function () use ($interleave): void {
+                $daemon = new PeerPageAccessReassessTestManager();
+                $agents = $daemon->getAgentManagerDaemon();
+                $workers = new PeerPageAccessReassessTestWorkerServer();
+                new ReflectionProperty(WorkerServer::class, 'agentManager')->setValue($workers, $agents);
+                $daemon->registerServer($workers);
+
+                $acceptKey = 'tab-a';
+                $agentId = $agents->buildAgentId('owner', '7');
+                $opening = new ConnectionsPageRelease($agentId, 'activity', 'old-opening');
+                $order = new ConnectionsOrder(1, 'node-a', 'local-start', ConnectionsOrderKind::ReleasePage, $acceptKey, pageRelease: $opening);
+                $source = new ConnectionsApplied('node-b', 'remote-start', $order->id);
+                $line = (new DaemonAgentMessageDTO($agentId, new SignalDTO(
+                    new SignalSource(SignalSource::WEBSOCKET),
+                    new SignalType(SignalTypeConstants::PAGE_UNSUBSCRIBE),
+                    new SignalName($opening->page),
+                    new WebSocketPageUnsubscribeSignalDTO(acceptKey: $acceptKey),
+                    [WebSocketPageSubscribeSignalDTO::DELIVERY_ID => $opening->deliveryId],
+                )))->toJson() . "\n";
+                if ($interleave === 'socket close') {
+                    $line = (new DaemonAgentMessageDTO($agentId, new SignalDTO(
+                        new SignalSource(SignalSource::WEBSOCKET),
+                        new SignalType(SignalTypeConstants::CONNECTION_CLOSE),
+                        new SignalName(SignalTypeConstants::CONNECTION_CLOSE),
+                        new WebSocketCloseSignalDTO($acceptKey),
+                    )))->toJson() . "\n";
+                }
+                $primary = new ScriptedPeerPipe('node-a', 'original-worker', strlen($line) - 1);
+                $neighbor = new ScriptedPeerPipe('node-a', 'neighbor-worker');
+                $first = $workers->attachScriptedWorker($primary, 1, $agents);
+                $other = $workers->attachScriptedWorker($neighbor, 2, $agents);
+                $first->rememberPeerPageOpening(new PeerPageOpening(
+                    new SignalSource(SignalSource::WEBSOCKET), $source->originNodeId, $source->originStart, $acceptKey,
+                    $agentId, $opening->page, $opening->deliveryId, admission: null, identityRouted: false,
+                ));
+
+                $currentWorker = $interleave === 'restart' ? $other : $first;
+                $agent = $this->createStub(AgentDaemonInterface::class);
+                $agent->method('hasWorkerClient')->willReturn(true);
+                $agent->method('getWorkerClient')->willReturnCallback(static function () use (&$currentWorker): WorkerClient {
+                    return $currentWorker;
+                });
+                $agents->addAgent($agentId, $agent, $interleave === 'restart' ? 2 : 1, false);
+                if ($interleave === 'restart') {
+                    new ReflectionProperty(WorkerClient::class, 'restartPageMirrors')->setValue($first, [
+                        $agentId => new WorkerRestartPageMirrors(1, null),
+                    ]);
+                    new ReflectionProperty(WorkerServer::class, 'agentsAwaitingStopReport')->setValue($workers, [
+                        $agentId => new AwaitingStopReportStart($agentId, 'owner', '7', true, null, 1, $first),
+                    ]);
+                }
+
+                $attempt = static function (Closure $current) use ($daemon, $order, $source): ConnectionOrderResult {
+                    $delivery = $daemon->applyConnectionOrder($order, $source, $current);
+                    foreach ($delivery as $_) {
+                    }
+                    return $delivery->getReturn();
+                };
+                $originalCurrent = true;
+                $originalGuard = static function () use (&$originalCurrent): bool { return $originalCurrent; };
+                $current = static fn (): bool => true;
+                if (in_array($interleave, ['ordinary retirement', 'socket close'], true)) {
+                    $frame = WorkerDTO::factoryWorkerDTO(rtrim($line, "\n"));
+                    self::assertInstanceOf(DaemonAgentMessageDTO::class, $frame);
+                    $first->sendPageRetirementInTurn($frame, rtrim($line, "\n"), null);
+                    $first->write();
+                    self::assertSame(substr($line, 0, -1), $primary->acceptorEnd()->read(strlen($line)));
+                    self::assertTrue($first->hasPeerPageOpening($order, $source));
+                    $first->write();
+                    self::assertSame("\n", $primary->acceptorEnd()->read(strlen($line)));
+                    self::assertFalse($first->hasPeerPageOpening($order, $source));
+                    $currentWorker = $other;
+                    self::assertSame(ConnectionOrderResult::Absent, $attempt($current));
+                    self::assertFalse($other->hasPendingWrite());
+                    self::assertSame([], $neighbor->acceptorEnd()->deliveredFrames);
+                    return;
+                }
+                $turnReady = false;
+                if ($interleave === 'named turn') {
+                    $stream = $first->rtSyncStream();
+                    $stream->reserveFreezeTurn(static function () use (&$turnReady): bool { return $turnReady; }, $current);
+                }
+                self::assertSame(ConnectionOrderResult::Deferred, $attempt($originalGuard));
+                if ($interleave === 'named turn') {
+                    self::assertFalse($first->hasPendingWrite());
+                    self::assertSame([$agentId => 1], new ReflectionProperty(WorkerClient::class, 'waitingInTurn')->getValue($first));
+                    $turnReady = true;
+                    while ($stream->pump(new RtWorkBudget())) {
+                    }
+                }
+                if ($interleave === 'refusal') {
+                    $originalCurrent = false;
+                    $first->write();
+                    self::assertSame([], $primary->acceptorEnd()->deliveredFrames);
+                    self::assertSame(ConnectionOrderResult::Deferred, $attempt($current));
+                }
+                $first->write();
+                self::assertSame(substr($line, 0, -1), $primary->acceptorEnd()->read(strlen($line)));
+                self::assertSame([], $primary->acceptorEnd()->deliveredFrames);
+                self::assertFalse($other->hasPendingWrite());
+
+                $currentWorker = $other;
+                $originalCurrent = false;
+                self::assertSame(ConnectionOrderResult::Deferred, $attempt($current));
+                if ($interleave === 'lost IPC') {
+                    $first->markShouldClose();
+                    self::assertSame(ConnectionOrderResult::Deferred, $attempt($current));
+                    $first->close();
+                    self::assertNull($first->getSocket());
+                    self::assertSame(ConnectionOrderResult::Absent, $attempt($current));
+                } else {
+                    self::assertTrue($first->hasPeerPageOpening($order, $source));
+                    $first->write();
+                    self::assertSame("\n", $primary->acceptorEnd()->read(strlen($line)));
+                    self::assertFalse($first->hasPeerPageOpening($order, $source));
+                    self::assertSame(ConnectionOrderResult::Deferred, $attempt($originalGuard));
+                    self::assertSame(ConnectionOrderResult::Applied, $attempt($current));
+                    self::assertSame(ConnectionOrderResult::Applied, $attempt($current));
+                    self::assertFalse($first->hasPendingWrite());
+                    [$bytes] = $primary->acceptorEnd()->deliveredFrames;
+                    self::assertSame([rtrim($line, "\n")], $primary->acceptorEnd()->deliveredFrames);
+                    $frame = WorkerDTO::factoryWorkerDTO($bytes);
+                    self::assertInstanceOf(DaemonAgentMessageDTO::class, $frame);
+                    self::assertSame($agentId, $frame->agentId);
+                    self::assertNull($frame->deliveryId);
+                    self::assertSame(SignalSource::WEBSOCKET, $frame->signal->signalSource->getSource());
+                    self::assertSame(SignalTypeConstants::PAGE_UNSUBSCRIBE, $frame->signal->signalType->getType());
+                    self::assertSame($opening->page, $frame->signal->signalName->getName());
+                    self::assertInstanceOf(WebSocketPageUnsubscribeSignalDTO::class, $frame->signal->data);
+                    self::assertSame($acceptKey, $frame->signal->data->acceptKey);
+                    self::assertSame($opening->deliveryId, $frame->signal->meta[WebSocketPageSubscribeSignalDTO::DELIVERY_ID]);
+
+                    $appliedOrder = WeakReference::create($order);
+                    unset($attempt, $order);
+                    self::assertNull($appliedOrder->get());
+                }
+                self::assertFalse($other->hasPendingWrite());
+                self::assertSame([], $neighbor->acceptorEnd()->deliveredFrames);
+            });
+        } finally {
+            $network->close();
+        }
+    }
+
+    /**
+     * @param string $interleave How the original restart mirror settles
+     * @param bool $identityRouted Whether the worker can retire the token during lifecycle settlement
+     */
+    #[TestWith(['moved'], 'restart is seated on a different worker')]
+    #[TestWith(['discard pending'], 'release arrives before the discard delimiter')]
+    #[TestWith(['started release'], 'discard follows a release that has already started')]
+    #[TestWith(['canceled'], 'a canceled restart is followed by a new opening on the same IPC')]
+    #[TestWith(['failed'], 'restart fails on the original worker')]
+    #[TestWith(['queued release'], 'start fails before a queued release starts writing')]
+    #[TestWith(['partial release'], 'start fails after a queued release starts writing')]
+    #[TestWith(['stop before failed start'], 'ordinary stop follows start before the release has written')]
+    #[TestWith(['stop after release prefix'], 'ordinary stop follows start after the first release byte')]
+    #[TestWith(['resumed'], 'a successful restart on the same worker retains its opening')]
+    #[TestWith(['omitted key'], 'a successful start retained only the key it was sent')]
+    #[TestWith(['omitted key before stop'], 'the start report confirms the omitted key before the ordinary stop report')]
+    #[TestWith(['omitted key during release'], 'a release prefix outlives the omitted key confirmed by the start report')]
+    #[TestWith(['self stop'], 'the old agent stopped on its own before handling the requested keep')]
+    #[TestWith(['socket gone'], 'the publisher closes the socket after handing off the release')]
+    #[TestWith(['socket gone after prefix'], 'the publisher closes the socket after the release prefix')]
+    #[TestWith(['moved', false], 'discard leaves the ordinary opening on the original IPC')]
+    #[TestWith(['failed', false], 'failed start leaves the ordinary opening on the original IPC')]
+    #[TestWith(['self stop', false], 'self stop leaves the ordinary opening on the original IPC')]
+    #[TestWith(['omitted key before stop', false], 'ordinary STOP after START leaves the ordinary opening on the original IPC')]
+    public function testPageReleaseFollowsTheOriginalWorkerRestartMirror(string $interleave, bool $identityRouted = true): void
+    {
+        $network = new ScriptedPeerNetwork();
+        try {
+            $network->addNode('node-a');
+            $network->within('node-a', function () use ($interleave, $identityRouted): void {
+                $daemon = new PeerPageAccessReassessTestManager();
+                $agents = $daemon->getAgentManagerDaemon();
+                $workers = new PeerPageAccessReassessTestWorkerServer();
+                new ReflectionProperty(WorkerServer::class, 'agentManager')->setValue($workers, $agents);
+                $daemon->registerServer($workers);
+
+                $agentId = $agents->buildAgentId('owner', '7');
+                $opening = new PeerPageOpening(new SignalSource(SignalSource::WEBSOCKET), 'node-b', 'remote-start',
+                    'tab-a', $agentId, 'activity', 'old-opening', admission: null, identityRouted: $identityRouted);
+                $release = new ConnectionsPageRelease($agentId, $opening->page, $opening->deliveryId);
+                $order = new ConnectionsOrder(1, 'node-a', 'local-start', ConnectionsOrderKind::ReleasePage,
+                    $opening->acceptKey, pageRelease: $release);
+                $source = new ConnectionsApplied($opening->originNode, $opening->originStart, $order->id);
+                $unsubscribe = (new DaemonAgentMessageDTO($agentId, new SignalDTO(
+                    new SignalSource(SignalSource::WEBSOCKET), new SignalType(SignalTypeConstants::PAGE_UNSUBSCRIBE),
+                    new SignalName($opening->page), new WebSocketPageUnsubscribeSignalDTO($opening->acceptKey),
+                    [WebSocketPageSubscribeSignalDTO::DELIVERY_ID => $opening->deliveryId],
+                )))->toJson();
+                $discard = new AgentStopDTO($agentId, AgentStopDTO::DISCARD_RESTART_MIRRORS);
+                $partialRelease = in_array($interleave, ['partial release', 'stop after release prefix', 'omitted key during release'], true);
+                $omittedKey = in_array($interleave, ['omitted key', 'omitted key before stop', 'omitted key during release'], true);
+                $ordinaryStop = in_array($interleave, ['stop before failed start', 'stop after release prefix', 'omitted key before stop'], true);
+                $socketGone = str_starts_with($interleave, 'socket gone');
+                $writesRelease = $partialRelease || $interleave === 'started release' || $socketGone || !$identityRouted;
+                $capacity = strlen($writesRelease ? $unsubscribe : $discard->toJson());
+                $primary = new ScriptedPeerPipe('node-a', 'original-worker', $capacity);
+                $neighbor = new ScriptedPeerPipe('node-a', 'neighbor-worker');
+                $first = $workers->attachScriptedWorker($primary, 1, $agents);
+                $other = $workers->attachScriptedWorker($neighbor, 2, $agents);
+                $reader = $primary->acceptorEnd();
+                $drain = static function () use ($first, $reader): array {
+                    while ($first->hasPendingWrite()) {
+                        $first->write();
+                        self::assertNotSame('', $reader->read(ScriptedPeerPipe::DEFAULT_CAPACITY_BYTES));
+                    }
+                    return $reader->deliveredFrames;
+                };
+                $releaseCurrent = true;
+                $attempt = static function () use ($daemon, $order, $source, &$releaseCurrent): ConnectionOrderResult {
+                    $delivery = $daemon->applyConnectionOrder($order, $source, static function () use (&$releaseCurrent): bool {
+                        return $releaseCurrent;
+                    });
+                    foreach ($delivery as $_) {
+                    }
+                    return $delivery->getReturn();
+                };
+                $agent = $this->createStub(AgentDaemonInterface::class);
+                $agent->method('hasWorkerClient')->willReturn(true);
+                $agent->method('getWorkerClient')->willReturn($first);
+                $agents->addAgent($agentId, $agent, 1, false);
+
+                $bystander = new PeerPageOpening(new SignalSource(SignalSource::WEBSOCKET), $opening->originNode, $opening->originStart,
+                    'tab-b', $omittedKey ? $agentId : $agents->buildAgentId('owner', '8'), $opening->page, 'neighbor-opening',
+                    admission: null, identityRouted: true);
+                $bystanderOrder = new ConnectionsOrder(2, 'node-a', 'local-start', ConnectionsOrderKind::ReleasePage, $bystander->acceptKey,
+                    pageRelease: new ConnectionsPageRelease($bystander->agentId, $bystander->page, $bystander->deliveryId));
+                $frames = [$this->sendRestartTestOpening($first, $opening), $this->sendRestartTestOpening($first, $bystander)];
+                self::assertSame($frames, $drain());
+
+                $first->sendAgentStop('owner', '7', keepPageMirrors: true);
+                $agents->removeAgent($agentId);
+                $keep = new AgentStopDTO($agentId, AgentStopDTO::KEEP_RESTART_MIRRORS, 1);
+                $frames[] = $keep->toJson();
+                self::assertSame($frames, $drain());
+                if ($interleave === 'canceled') {
+                    $first->discardRestartPageMirrors($agentId);
+                }
+                self::assertSame($first, $workers->pageReleaseWorker($order, $source));
+                if ($interleave === 'self stop') {
+                    $this->receiveRestartTestReport($first, $primary, new WorkerAgentStoppedDTO($agentId));
+                    if ($identityRouted) {
+                        self::assertSame(ConnectionOrderResult::Absent, $attempt());
+                    } else {
+                        self::assertSame($first, $workers->pageReleaseWorker($order, $source));
+                    }
+
+                    $agents->addAgent($agentId, $agent, 1, false);
+                    $first->sendAgentStart('owner', '7');
+                    $frames[] = (new AgentStartDTO($agentId))->toJson();
+                    $replacement = new PeerPageOpening(new SignalSource(SignalSource::WEBSOCKET), $opening->originNode,
+                        $opening->originStart, $opening->acceptKey, $agentId, $opening->page, 'new-opening', admission: null, identityRouted: true);
+                    $replacementOrder = new ConnectionsOrder(3, 'node-a', 'local-start', ConnectionsOrderKind::ReleasePage,
+                        $replacement->acceptKey, pageRelease: new ConnectionsPageRelease($agentId, $replacement->page, $replacement->deliveryId));
+                    $frames[] = $this->sendRestartTestOpening($first, $replacement);
+                    self::assertSame($frames, $drain());
+                    $this->receiveRestartTestReport($first, $primary, WorkerAgentStoppedDTO::forOrder($agentId, 1));
+                    self::assertSame([$agentId], $first->unansweredStarts());
+                    self::assertSame($first, $workers->pageReleaseWorker($replacementOrder, $source));
+                } else {
+                    $this->receiveRestartTestReport($first, $primary, WorkerAgentStoppedDTO::forOrder($agentId, 1));
+                    self::assertFalse($first->awaitsStopReport($agentId));
+                    self::assertSame($first, $workers->pageReleaseWorker($order, $source));
+                }
+
+                if ($socketGone) {
+                    self::assertSame(ConnectionOrderResult::Deferred, $attempt());
+                    if ($interleave === 'socket gone after prefix') {
+                        $first->write();
+                        self::assertSame($unsubscribe, $reader->read(ScriptedPeerPipe::DEFAULT_CAPACITY_BYTES));
+                        self::assertSame($first, $workers->pageReleaseWorker($order, $source));
+                    }
+                    $releaseCurrent = false;
+                    $daemon->recoverPeerPageReturns($opening->originNode, [$opening->acceptKey]);
+                    (new ReflectionMethod(DaemonManager::class, 'dispatchSignals'))->invoke($daemon);
+                    self::assertSame($first, $workers->pageReleaseWorker($order, $source));
+                    self::assertSame(ConnectionOrderResult::Deferred, $attempt());
+                    $frames[] = $unsubscribe;
+                    self::assertSame($frames, $drain());
+                    $releaseCurrent = true;
+                } elseif ($omittedKey || $ordinaryStop || $partialRelease || in_array($interleave, ['failed', 'queued release', 'resumed'], true)) {
+                    $agents->addAgent($agentId, $agent, 1, false);
+                    $liveKeys = [$omittedKey ? $bystander->acceptKey : $opening->acceptKey];
+                    $first->sendAgentStart('owner', '7', $liveKeys);
+                    $frames[] = (new AgentStartDTO($agentId, $liveKeys))->toJson();
+                    self::assertSame($frames, $drain());
+                    if ($interleave === 'resumed') {
+                        $this->receiveRestartTestReport($first, $primary, new WorkerAgentStartedDTO($agentId, 'owner', '7'));
+                        self::assertFalse($first->keepsRestartPageMirrors($agentId));
+                        self::assertSame($first, $workers->pageReleaseWorker($order, $source));
+                        self::assertSame(ConnectionOrderResult::Deferred, $attempt());
+                        $frames[] = $unsubscribe;
+                        self::assertSame($frames, $drain());
+                        self::assertSame(ConnectionOrderResult::Applied, $attempt());
+                        return;
+                    }
+                    if ($partialRelease || in_array($interleave, ['queued release', 'stop before failed start'], true)) {
+                        self::assertSame(ConnectionOrderResult::Deferred, $attempt());
+                        self::assertTrue($first->hasPendingWrite());
+                    }
+                    if ($partialRelease) {
+                        $first->write();
+                        self::assertSame($unsubscribe, $reader->read(ScriptedPeerPipe::DEFAULT_CAPACITY_BYTES));
+                        $frames[] = $unsubscribe;
+                    }
+                    if ($ordinaryStop) {
+                        (new ReflectionProperty(WorkerClient::class, 'isRegistered'))->setValue($first, true);
+                        $workers->revokePlacement('owner', '7');
+                        self::assertTrue($first->awaitsStopReport($agentId));
+                        self::assertFalse($first->keepsRestartPageMirrors($agentId));
+                        $frames[] = (new AgentStopDTO($agentId, stopId: 2))->toJson();
+                    }
+                    if ($omittedKey) {
+                        if ($ordinaryStop) {
+                            self::assertSame($frames, $drain());
+                        }
+                        $this->receiveRestartTestReport($first, $primary, new WorkerAgentStartedDTO($agentId, 'owner', '7'));
+                        self::assertSame($identityRouted ? null : $first, $workers->pageReleaseWorker($order, $source));
+                        if (!$identityRouted) {
+                            $this->receiveRestartTestReport($first, $primary, WorkerAgentStoppedDTO::forOrder($agentId, 2));
+                            self::assertNull($workers->pageReleaseWorker($bystanderOrder, $source));
+                        }
+                        if ($partialRelease) {
+                            self::assertSame(ConnectionOrderResult::Deferred, $attempt());
+                            self::assertSame($frames, $drain());
+                        }
+                    } else {
+                        $this->receiveRestartTestReport($first, $primary, new WorkerAgentStartFailedDTO($agentId, 'owner', '7', 'unavailable'));
+                        self::assertFalse($agents->hasAgent($agentId));
+                        self::assertFalse($first->awaitsStopReport($agentId));
+                        self::assertSame($identityRouted ? null : $first, $workers->pageReleaseWorker($order, $source));
+                        if ($partialRelease) {
+                            self::assertSame(ConnectionOrderResult::Deferred, $attempt());
+                        } elseif ($identityRouted) {
+                            self::assertSame(ConnectionOrderResult::Absent, $attempt());
+                        }
+                        if ($interleave === 'queued release') {
+                            $first->write();
+                            self::assertSame('', $reader->read(ScriptedPeerPipe::DEFAULT_CAPACITY_BYTES));
+                        }
+                        self::assertSame($frames, $drain());
+                    }
+                } elseif ($interleave === 'canceled') {
+                    $first->write();
+                    self::assertSame($discard->toJson(), $reader->read(ScriptedPeerPipe::DEFAULT_CAPACITY_BYTES));
+                    self::assertSame($first, $workers->pageReleaseWorker($order, $source));
+                    $first->sendAgentStart('owner', '7');
+                    $newOpening = new PeerPageOpening(new SignalSource(SignalSource::WEBSOCKET), $opening->originNode,
+                        $opening->originStart, $opening->acceptKey, $agentId, $opening->page, 'new-opening', admission: null, identityRouted: true);
+                    $newRequest = $this->sendRestartTestOpening($first, $newOpening);
+                    $first->write();
+                    $bytes = $reader->read(ScriptedPeerPipe::DEFAULT_CAPACITY_BYTES);
+                    $startLine = (new AgentStartDTO($agentId))->toJson();
+                    self::assertStringStartsWith("\n" . $startLine . "\n" . $newRequest[0], $bytes);
+                    $newOrder = new ConnectionsOrder(3, 'node-a', 'local-start', ConnectionsOrderKind::ReleasePage, $opening->acceptKey,
+                        pageRelease: new ConnectionsPageRelease($agentId, $newOpening->page, $newOpening->deliveryId));
+                    self::assertSame($first, $workers->pageReleaseWorker($newOrder, $source));
+                    array_push($frames, $discard->toJson(), $startLine, $newRequest);
+                    self::assertSame($frames, $drain());
+                } elseif ($interleave !== 'self stop') {
+                    if ($interleave === 'started release') {
+                        self::assertSame(ConnectionOrderResult::Deferred, $attempt());
+                        $first->write();
+                        self::assertSame($unsubscribe, $reader->read(ScriptedPeerPipe::DEFAULT_CAPACITY_BYTES));
+                        self::assertSame(ConnectionOrderResult::Deferred, $attempt());
+                        $frames[] = $unsubscribe;
+                    }
+                    $replacement = $this->createStub(AgentDaemonInterface::class);
+                    $replacement->method('hasWorkerClient')->willReturn(true);
+                    $replacement->method('getWorkerClient')->willReturn($other);
+                    $agents->addAgent($agentId, $replacement, 2, false);
+                    $awaiting = new AwaitingStopReportStart($agentId, 'owner', '7', true, null, 1, $first);
+                    foreach (['agentsAwaitingStopReport', 'stopReportPending'] as $property) {
+                        new ReflectionProperty(WorkerServer::class, $property)->setValue($workers, [$agentId => $awaiting]);
+                    }
+                    new ReflectionProperty(WorkerServer::class, 'stopReportWaiters')->setValue($workers, [
+                        spl_object_id($first) => [$agentId => $awaiting],
+                    ]);
+                    new ReflectionMethod(WorkerServer::class, 'advanceAgentsAwaitingStopReport')->invoke($workers);
+                    if ($interleave !== 'started release' && $identityRouted) {
+                        $first->write();
+                        self::assertSame($discard->toJson(), $reader->read(ScriptedPeerPipe::DEFAULT_CAPACITY_BYTES));
+                        self::assertSame($first, $workers->pageReleaseWorker($order, $source));
+                        if ($interleave === 'discard pending') {
+                            self::assertSame(ConnectionOrderResult::Deferred, $attempt());
+                        }
+                        $first->write();
+                        self::assertSame("\n", $reader->read(ScriptedPeerPipe::DEFAULT_CAPACITY_BYTES));
+                    }
+                    $frames[] = $discard->toJson();
+                    self::assertSame($frames, $drain());
+                }
+
+                if (!$identityRouted) {
+                    self::assertSame($first, $workers->pageReleaseWorker($order, $source));
+                    self::assertSame(ConnectionOrderResult::Deferred, $attempt());
+                    $frames[] = $unsubscribe;
+                    self::assertSame($frames, $drain());
+                }
+                $expected = $writesRelease ? ConnectionOrderResult::Applied : ConnectionOrderResult::Absent;
+                self::assertSame($expected, $attempt());
+                self::assertNull($workers->pageReleaseWorker($order, $source));
+                $bystanderWorker = $identityRouted || !$ordinaryStop ? $first : null;
+                self::assertSame($bystanderWorker, $workers->pageReleaseWorker($bystanderOrder, $source));
+                if ($interleave === 'omitted key before stop' && $identityRouted) {
+                    $this->receiveRestartTestReport($first, $primary, WorkerAgentStoppedDTO::forOrder($agentId, 2));
+                    self::assertNull($workers->pageReleaseWorker($bystanderOrder, $source));
+                }
+                self::assertFalse($first->hasPendingWrite());
+                self::assertFalse($other->hasPendingWrite());
+                self::assertSame($frames, $reader->deliveredFrames);
+                self::assertSame([], $neighbor->acceptorEnd()->deliveredFrames);
+            });
+        } finally {
+            $network->close();
+        }
+    }
+
+    /**
+     * @param WorkerClient $worker Original worker IPC
+     * @param PeerPageOpening $opening Opening recorded on acceptance of its first byte
+     * @return string Serialized subscribe frame, without the delimiter
+     */
+    private function sendRestartTestOpening(WorkerClient $worker, PeerPageOpening $opening): string
+    {
+        $line = (new DaemonAgentMessageDTO($opening->agentId, new SignalDTO(
+            new SignalSource(SignalSource::WEBSOCKET),
+            new SignalType(SignalTypeConstants::PAGE_SUBSCRIBE),
+            new SignalName($opening->page),
+            new WebSocketPageSubscribeSignalDTO($opening->acceptKey, $opening->page, deliveryId: $opening->deliveryId),
+        )))->toJson();
+        $worker->sendInTurn($line, $opening->agentId, onStarted: static fn () => $worker->rememberPeerPageOpening($opening));
+        return $line;
+    }
+
+    /**
+     * @param WorkerClient $worker Master side of the original IPC
+     * @param ScriptedPeerPipe $pipe Duplex IPC, limited in both directions
+     * @param WorkerDTO $report Lifecycle report from the worker side
+     */
+    private function receiveRestartTestReport(WorkerClient $worker, ScriptedPeerPipe $pipe, WorkerDTO $report): void
+    {
+        $line = $report->toJson() . "\n";
+        for ($offset = 0; $offset < strlen($line); $offset += $written) {
+            $written = $pipe->acceptorEnd()->write(substr($line, $offset));
+            self::assertGreaterThan(0, $written);
+            $worker->read();
         }
     }
 

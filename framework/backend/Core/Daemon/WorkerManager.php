@@ -437,8 +437,9 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
     /** Whether {@see self::cleanup()} is tearing this worker down, so queued page answers are rejected rather than written */
     private bool $cleaningUp = false;
     /**
-     * @var array<string, array<int, int>> Agents and stop order IDs whose RT claim and stop report wait for cleanup their FIFO still
-     *      owes ({@see RtOrdinaryAdmission::owes()}), by agent id, until {@see self::reportStopsPaidUp()} lets them go.
+     * @var array<string, array{stopIds: array<int, int>, unnumbered: bool, lateKeep: bool}> Stop reports waiting for
+     *      the agent's RT cleanup ({@see RtOrdinaryAdmission::owes()}). Numbered orders are keyed by ID in arrival order.
+     *      A KEEP received after removal can require the unnumbered report ahead of them ({@see self::sendDeferredStop()}).
      *      Process-local like the stream: a worker leaving lets them go with the debt unpaid ({@see self::cleanup()}).
      */
     private array $stopsBehindDebt = [];
@@ -1811,10 +1812,13 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
         if ($agent === null) {
             if (isset($this->stopsBehindDebt[$agentId])) {
                 if ($data->stopId !== null) {
-                    $this->stopsBehindDebt[$agentId][$data->stopId] = $data->stopId;
+                    $this->stopsBehindDebt[$agentId]['stopIds'][$data->stopId] = $data->stopId;
+                }
+                if ($data->pageMirrors === AgentStopDTO::KEEP_RESTART_MIRRORS) {
+                    $this->stopsBehindDebt[$agentId]['lateKeep'] = true;
                 }
             } elseif ($this->daemonClient?->isConnected() === true) {
-                $this->sendStop($agentId, releaseRtSources: false, stopIds: $data->stopId === null ? [] : [$data->stopId]);
+                $this->sendStop($agentId, [$data->stopId], releaseRtSources: false);
             }
 
             return;
@@ -3687,9 +3691,7 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
         if ($signalType === SignalTypeConstants::PAGE_UNSUBSCRIBE
             && $signalData instanceof WebSocketPageUnsubscribeSignalDTO && is_string($releaseId)) {
             $page = $signalData->page ?? $name;
-            if ($agentId === HilosAgentType::HILOS_INDEX) {
-                $this->dropParkedPageDelivery($agentId, $signalData->acceptKey, $page, $releaseId);
-            }
+            $this->dropParkedPageDelivery($agentId, $signalData->acceptKey, $page, $releaseId);
             $this->releasePageHandoffMirror($agentId, $signalData, $source, $page, $releaseId);
             return null;
         }
@@ -3930,14 +3932,14 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
                         $this->forgetPageHandoff($acceptKey);
                     }
                     $previousAgent = $this->agentManager->buildAgentId($subscription?->agentType, $subscription?->agentIndex);
+                    $previousDeliveryId = $subscription?->deliveryId ?? $subscription?->socketDeliveryId;
                     if ($previousAgent !== null && ($trackedHandoff
-                        || ($subscription->deliveryId !== null && $previousAgent !== $agentId))) {
+                        || ($previousDeliveryId !== null && $previousAgent !== $agentId))) {
                         $this->releasePageHandoffMirror(
                             $previousAgent, new WebSocketPageUnsubscribeSignalDTO($acceptKey),
-                            $source, $subscription->page, $subscription->deliveryId,
+                            $source, $subscription->page, $previousDeliveryId,
                         );
-                    }
-                    if (!$trackedHandoff && !$reassess) {
+                    } elseif (!$trackedHandoff && !$reassess) {
                         $this->dispatchPreviousPageUnsubscribeIfReplaced($agentId, $agent, $signalData, $name, $source);
                     }
                     // The old holder's hook may have changed the mirror, the wait or the connection.
@@ -4731,7 +4733,7 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
      * @param WebSocketPageUnsubscribeSignalDTO $data Addressed release
      * @param string $source Signal source
      * @param string $page Page held by the original mirror
-     * @param ?string $deliveryId Original authority, absent when an ordinary page is replaced by an admitted handoff
+     * @param ?string $deliveryId Original opening token for an exact release
      * @param bool $runHooks Whether the original instance may still run its unsubscribe hooks
      * @throws LogicException When ending source interest reads an unconfigured DB collection
      * @throws DatabaseException When ending source interest cannot re-read a DB collection
@@ -5343,9 +5345,9 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
      * Initial worker sources come first: starting an owner before that snapshot arrives would
      * let the snapshot overwrite the index its start hook just built. After that wait a frame
      * has at most two consumers: the agent it is addressed to, and the connection behind
-     * it when its signal carries one. Either is enough to hold it. A connection's close is the one
-     * frame not held behind its own connection: there is nobody left to answer, and it is what
-     * drops the wait ({@see dropParkedFrames()}).
+     * it when its signal carries one. Either is enough to hold it. A connection's close can
+     * drop its page wait ({@see dropParkedFrames()}). An exact unsubscribe skips all source
+     * waits so it can remove its own subscribe from the queue.
      *
      * @param WorkerDTO $data Frame that just arrived
      * @return ?string Consumer it waits behind, or null when it is handled now
@@ -5615,12 +5617,12 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
     }
 
     /**
-     * Removes only the matching first delivery from worker source waits, including before a mirror exists.
+     * Removes the matching subscribe from worker source waits, even before a mirror exists.
      *
-     * @param string $agentId Historical index holder
+     * @param string $agentId Agent addressed by the original subscribe
      * @param string $acceptKey Original socket
      * @param string $page Original page
-     * @param string $deliveryId Exact socket token of the abandoned subscribe
+     * @param string $deliveryId Opening token carried by the subscribe DTO
      * @throws LogicException When ending source interest reads an unconfigured DB collection
      * @throws DatabaseException When ending source interest cannot re-read a DB collection
      */
@@ -6089,8 +6091,12 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
         }
 
         $behindDebt = isset($this->stopsBehindDebt[$agentId]);
-        if ($behindDebt && $stopId !== null) {
-            $this->stopsBehindDebt[$agentId][$stopId] = $stopId;
+        if ($behindDebt) {
+            if ($stopId === null) {
+                $this->stopsBehindDebt[$agentId]['unnumbered'] = true;
+            } else {
+                $this->stopsBehindDebt[$agentId]['stopIds'][$stopId] = $stopId;
+            }
         }
         $this->setCurrentAgentId(null);
         try {
@@ -6102,7 +6108,7 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
             return;
         }
 
-        $this->sendStop($agentId, stopIds: $stopId === null ? [] : [$stopId]);
+        $this->sendStop($agentId, [$stopId]);
     }
 
     /**
@@ -6120,11 +6126,28 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
             if (RtOrdinaryAdmission::owes($agentId)) {
                 continue;
             }
-            $stopIds = $this->stopsBehindDebt[$agentId];
+            $stop = $this->stopsBehindDebt[$agentId];
             unset($this->stopsBehindDebt[$agentId]);
             RtTruthSourceRegistry::unregisterAgent($agentId);
-            $this->sendStop($agentId, stopIds: $stopIds);
+            $this->sendDeferredStop($agentId, $stop);
         }
+    }
+
+    /**
+     * Reports a stop that was held for RT cleanup. A numbered ordinary stop can
+     * carry the same fact as the unnumbered report. A late KEEP needs that report
+     * first to tell the master that the worker already removed the mirrors.
+     *
+     * @param string $agentId Agent that stopped
+     * @param array{stopIds: array<int, int>, unnumbered: bool, lateKeep: bool} $stop Reports held for this stop
+     */
+    private function sendDeferredStop(string $agentId, array $stop): void
+    {
+        $stopIds = $stop['stopIds'];
+        if ($stop['unnumbered'] && ($stopIds === [] || $stop['lateKeep'])) {
+            array_unshift($stopIds, null);
+        }
+        $this->sendStop($agentId, $stopIds);
     }
 
     /**
@@ -6134,20 +6157,17 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
      * id alone, which may now identify an owner on another worker.
      *
      * @param string $agentId Agent that stopped
+     * @param array<int, ?int> $stopIds Ordered reports, with null for a stop without an order number
      * @param bool $releaseRtSources Whether this stop also hands back the instance's RT sources
-     * @param array<int, int> $stopIds Orders paid by this report, empty for an unrequested stop
      */
-    private function sendStop(string $agentId, bool $releaseRtSources = true, array $stopIds = []): void
+    private function sendStop(string $agentId, array $stopIds, bool $releaseRtSources = true): void
     {
         if ($releaseRtSources) {
             $this->notifyRtSourcesReleased($agentId);
         }
-        if ($stopIds === []) {
-            $this->sendToDaemon(new WorkerAgentStoppedDTO($agentId)->toArray());
-            return;
-        }
         foreach ($stopIds as $stopId) {
-            $this->sendToDaemon(WorkerAgentStoppedDTO::forOrder($agentId, $stopId)->toArray());
+            $report = $stopId === null ? new WorkerAgentStoppedDTO($agentId) : WorkerAgentStoppedDTO::forOrder($agentId, $stopId);
+            $this->sendToDaemon($report->toArray());
         }
     }
 
@@ -6227,10 +6247,10 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
                 // Nor does a FIFO free from here, so a cleanup an agent still owes stays unpaid, as the
                 // unwritten parts below stay unwritten: the RT claims kept for such debts go, and their
                 // releases and stop reports with them.
-                foreach ($this->stopsBehindDebt as $agentId => $stopIds) {
+                foreach ($this->stopsBehindDebt as $agentId => $stop) {
                     RtTruthSourceRegistry::unregisterAgent((string)$agentId);
                     if ($this->leavingOnStopSignal) {
-                        $this->sendStop((string)$agentId, stopIds: $stopIds);
+                        $this->sendDeferredStop((string)$agentId, $stop);
                     } else {
                         $this->notifyRtSourcesReleased((string)$agentId);
                     }
@@ -6580,7 +6600,7 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
             }
             TruthSourceRegistry::unregisterAgent($agent->getId());
             if (RtOrdinaryAdmission::owes($agent->getId())) {
-                $this->stopsBehindDebt[$agent->getId()] = [];
+                $this->stopsBehindDebt[$agent->getId()] = ['stopIds' => [], 'unnumbered' => false, 'lateKeep' => false];
                 ExecutionContext::clearCurrentAgentIdIf($agent->getId());
             } else {
                 RtTruthSourceRegistry::unregisterAgent($agent->getId());

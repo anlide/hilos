@@ -63,6 +63,7 @@ use Hilos\Core\Daemon\AgentDeliveryOutcome;
 use Hilos\Core\Daemon\DaemonManager;
 use Hilos\Core\Daemon\ParkedAgentSignal;
 use Hilos\Core\Daemon\PeerActionRequestSource;
+use Hilos\Core\Daemon\PeerPageOpening;
 use Hilos\Core\EventLoop\EventLoop;
 use Hilos\Core\Execution\ExecutionContext;
 use Hilos\Core\Page\DTO\PageAccessReassessConnectionsSignalData;
@@ -816,7 +817,13 @@ final class PeerServerClientDeliveryTest extends TestCase
             $agent->expects(self::once())->method('deliverSignalToAgent')->with(
                 'products_agent',
                 null,
-                self::equalTo($request),
+                self::callback(static function (SignalDTO $signal) use ($request, $inboundSession): bool {
+                    $opening = $signal->signalSource;
+                    return $signal->toArray() === $request->toArray() && $opening instanceof PeerPageOpening
+                        && $opening->originNode === 'a' && $opening->originStart === $inboundSession->remoteStart
+                        && $opening->agentId === 'products_agent' && $opening->acceptKey === 'viewer'
+                        && $opening->page === 'products' && $opening->deliveryId === 'request-1' && $opening->relay === null;
+                }),
                 false,
                 false,
                 null,

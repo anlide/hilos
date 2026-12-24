@@ -6,6 +6,7 @@ namespace Hilos\Core\Router;
 
 use Hilos\Cluster\Placement\PageMirrorBasis;
 use Hilos\Core\Daemon\PageHandoffIdentity;
+use Hilos\Core\Daemon\PageReleaseAddress;
 
 /**
  * A client's page subscription on the socket master or its serving worker.
@@ -29,6 +30,9 @@ final class PageSubscription
 
     /** Whether the worker registered this mirror while its first whole response was parked. */
     public bool $awaitingFirstAnswer = false;
+
+    /** Historical recipient of this opening, captured on the socket master when the peer took it. */
+    public ?PageReleaseAddress $releaseAddress = null;
 
     /** Original record of an ordinary subscription whose serving agent was bound. */
     private ?self $registration = null;
@@ -87,6 +91,7 @@ final class PageSubscription
             $this->socketDeliveryId,
         );
         $updated->pageReturnRegistration = $this->pageReturnRegistration ?? $this;
+        $updated->releaseAddress = $this->releaseAddress;
         $updated->admittedIdentity = $this->admittedIdentity;
         $updated->retainedForRestart = $this->retainedForRestart;
         $updated->awaitingIdentityConfirmation = $this->awaitingIdentityConfirmation;
@@ -109,6 +114,7 @@ final class PageSubscription
             $this->page, $this->params, $agentType, $agentIndex, $agentNode, $this->deliveryId, $this->handoffServingNode, $this->socketDeliveryId,
         );
         $bound->awaitingFirstAnswer = $this->awaitingFirstAnswer;
+        $bound->releaseAddress = $this->releaseAddress;
         if ($this->agentType === $agentType && $this->agentIndex === $agentIndex && $this->agentNode === $agentNode) {
             $bound->pageReturnRegistration = $this->pageReturnRegistration ?? $this;
         }

@@ -9,6 +9,9 @@ use Hilos\Cluster\Peer\DTO\PeerClientSignalDTO;
 use Hilos\Cluster\Peer\DTO\PeerDTO;
 use Hilos\Cluster\Peer\DTO\PeerSignalDTO;
 use Hilos\Cluster\Peer\Request\PeerRequestWire;
+use Hilos\Cluster\Placement\PlacementId;
+use Hilos\Core\Daemon\PageHandoffIdentity;
+use Hilos\Core\Table\DTO\TableWindowDescriptorDTO;
 use Hilos\Constants\SignalConstants;
 use Hilos\Constants\SignalTypeConstants;
 use Hilos\Core\Page\DTO\PageResubscribeSignalData;
@@ -87,6 +90,65 @@ final class PeerSignalDTOTest extends TestCase
         self::assertSame($sent->toArray(), PeerDTO::fromWire($sent->toJson())->toArray());
         self::assertSame($returned->toJson(), PeerDTO::fromWire($returned->toJson())->toJson());
         self::assertArrayNotHasKey('pageAdmissionId', (new PeerClientSignalDTO('node-B', 'node-A', 'browser-key', $control))->toArray());
+    }
+
+    /**
+     * @param ?string $index Target instance or singleton
+     * @param bool $granted Socket decision
+     */
+    #[TestWith(['7', true], 'indexed relay granted')]
+    #[TestWith([null, false], 'singleton relay refused')]
+    public function testIdentityRelayChecksTheSocketBeforeTheWorkerQuestion(?string $index, bool $granted): void
+    {
+        $request = new WebSocketPageSubscribeSignalDTO('tab', 'products', ['section' => 'new'],
+            ['stock' => new TableWindowDescriptorDTO(limit: 15, pageIndex: 2)], 'tab:4');
+        $identity = new PageHandoffIdentity('connections', 7, 42);
+        $order = new PlacementId('leader', 3, 5);
+        $challenge = str_repeat('ac', PageHandoffIdentity::CHALLENGE_BYTES);
+        $data = ['acceptKey' => 'tab', 'page' => 'products', 'params' => ['section' => 'new'],
+            'tableWindows' => ['stock' => ['limit' => 15, 'pageIndex' => 2]], 'deliveryId' => 'tab:4'];
+        $person = ['pageHandoffCollection' => 'connections', 'pageHandoffUserId' => 7, 'pageHandoffSessionId' => 42];
+        $placement = ['pageHandoffRelayLeader' => 'leader', 'pageHandoffRelayTerm' => 3, 'pageHandoffRelaySequence' => 5];
+        $worker = ['pageHandoffWorkerOrder' => ['leaderNodeId' => 'leader', 'term' => 3, 'sequence' => 5]];
+        $source = ['source' => 'daemon', 'type' => null, 'index' => null];
+        $forward = new PeerSignalDTO('A', 'B', 'owner', $index, new SignalDTO(
+            new SignalSource(SignalSource::DAEMON), new SignalType(SignalTypeConstants::PAGE_ACCESS_REASSESS), new SignalName('products'),
+            $request, [...$identity->toMeta(), ...$placement, PageHandoffIdentity::META_SOCKET_NODE => 'S',
+                PageHandoffIdentity::META_SOCKET_START => 'socket-start'],
+        ), placementRecoveryRelay: true);
+        $probe = new PeerClientSignalDTO('B', 'S', 'tab', $identity->relayProbe($request, 'owner', $index, 'A', 'a-start', $order, $challenge));
+        $reply = new PeerSignalDTO('S', 'B', 'owner', $index, $identity->relayReply($request, $order, $challenge, $granted));
+        $base = ['signalSource' => $source, 'signalType' => 'page_access_reassess', 'signalName' => 'products',
+            'data' => $data, 'dataType' => WebSocketPageSubscribeSignalDTO::class];
+        self::assertSame([
+            'type' => 'peer_signal', 'originNodeId' => 'A', 'targetNodeId' => 'B', 'agentType' => 'owner', 'agentIndex' => $index,
+            'signal' => [...$base, 'meta' => [...$person, ...$placement, 'pageHandoffSocketNode' => 'S', 'pageHandoffSocketStart' => 'socket-start']],
+            'placementRecoveryRelay' => true,
+        ], json_decode($forward->toJson(), true, flags: JSON_THROW_ON_ERROR));
+        self::assertSame([
+            'type' => 'peer_client_signal', 'originNodeId' => 'B', 'targetNodeId' => 'S', 'acceptKey' => 'tab',
+            'signal' => [
+                'signalSource' => ['source' => 'daemon', 'type' => 'owner', 'index' => $index],
+                'signalType' => 'ws_user', 'signalName' => 'page_access_reassess',
+                'data' => ['data' => $data, 'dataType' => WebSocketPageSubscribeSignalDTO::class, 'targetAcceptKey' => 'tab'],
+                'dataType' => WebSocketSignalData::class,
+                'meta' => [...$person, 'pageHandoffProof' => 'relayProbe', 'pageHandoffChallenge' => $challenge,
+                    'pageHandoffRelayFrom' => 'A', 'pageHandoffRelayStart' => 'a-start', ...$placement, ...$worker],
+            ],
+        ], json_decode($probe->toJson(), true, flags: JSON_THROW_ON_ERROR));
+        self::assertSame([
+            'type' => 'peer_signal', 'originNodeId' => 'S', 'targetNodeId' => 'B', 'agentType' => 'owner', 'agentIndex' => $index,
+            'signal' => [...$base, 'meta' => [...$person, 'pageHandoffProof' => $granted ? 'relayGranted' : 'relayRefused',
+                'pageHandoffChallenge' => $challenge, ...$worker]],
+        ], json_decode($reply->toJson(), true, flags: JSON_THROW_ON_ERROR));
+        foreach ([$forward, $probe, $reply] as $frame) {
+            $restored = PeerDTO::fromWire($frame->toJson());
+            self::assertInstanceOf($frame::class, $restored);
+            self::assertSame($frame->toArray(), $restored->toArray());
+            self::assertSame($frame !== $forward, PageHandoffIdentity::isRelayProof($restored->signal));
+            self::assertFalse(PageHandoffIdentity::isReply($restored->signal, $request));
+            self::assertEquals($request, $frame === $probe ? $restored->signal->data->data : $restored->signal->data);
+        }
     }
 
     public function testAForwardedWebSocketActionPreservesNumericTypes(): void

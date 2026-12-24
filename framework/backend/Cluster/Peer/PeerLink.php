@@ -1970,17 +1970,21 @@ final class PeerLink extends AbstractClient
             $awaitCapacity = static fn (Closure $wake): bool => $server->awaitConnectionsAcceptance($held, $frame, $wake);
         }
         $groupSource = $frame instanceof PeerSignalDTO ? $server->witnessPeerGroupRequest($held, $frame) : null;
+        $opening = $frame instanceof PeerSignalDTO ? $server->witnessPeerPageOpening($held, $frame, $bytes) : null;
+        $directReply = $frame instanceof PeerSignalDTO ? $server->witnessDirectPageReply($held, $frame) : null;
         $held->acceptIncoming(new PeerAfterHoldFrame(
             $bytes,
             $after,
             $groups,
-            static function (?PeerRequestReply $reply) use ($server, $held, $frame, $signal, $hosted, $bytes, $groupSource): void {
+            static function (?PeerRequestReply $reply) use (
+                $server, $held, $frame, $signal, $hosted, $bytes, $groupSource, $opening, $directReply,
+            ): void {
                 $picture = $frame instanceof PeerTopicSnapshotDTO ? $frame->picture : null;
                 if ($picture instanceof HostedAgentsPicture && $hosted?->needsStopCover($frame->version)) {
                     $picture->prepareStopCover($hosted->prepareStopCover($bytes));
                 }
                 try {
-                    $server->dispatchSessionControl($held, $frame, $reply, $signal, $bytes, $groupSource);
+                    $server->dispatchSessionControl($held, $frame, $reply, $signal, $bytes, $groupSource, $opening, $directReply);
                 } finally {
                     if ($picture instanceof HostedAgentsPicture) {
                         $picture->discardPreparedStopCover();

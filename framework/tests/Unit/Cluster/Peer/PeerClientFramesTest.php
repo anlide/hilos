@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Unit\Cluster\Peer;
 
+use Closure;
 use Hilos\Cluster\Connections\ConnectionOrderResult;
 use Hilos\Cluster\Peer\DTO\PeerSignalDTO;
 use Hilos\Cluster\Peer\Topic\ConnectionsGroupOperation;
@@ -26,6 +27,7 @@ use Hilos\Cluster\Peer\Topic\ConnectionsApplied;
 use Hilos\Cluster\Peer\Topic\ConnectionsChange;
 use Hilos\Cluster\Peer\Topic\ConnectionsOrder;
 use Hilos\Cluster\Peer\Topic\ConnectionsOrderKind;
+use Hilos\Cluster\Peer\Topic\ConnectionsPageRelease;
 use Hilos\Cluster\Peer\Topic\ConnectionsPicture;
 use Hilos\Cluster\Peer\Topic\PeerTopicName;
 use Hilos\Constants\HttpConstants;
@@ -244,8 +246,12 @@ final class PeerClientFramesTest extends TestCase
             new ConnectionsOrder(2, 'recipient', 'start-b', ConnectionsOrderKind::LeaveGroups, acceptKey: 'tab-b', throughMembershipGeneration: 3),
             new ConnectionsOrder(3, 'recipient', 'start-b', ConnectionsOrderKind::ReassessConnection, acceptKey: 'tab-c'),
             new ConnectionsOrder(4, 'recipient', 'start-b', ConnectionsOrderKind::ReassessUser, userId: 7),
+            new ConnectionsOrder(
+                5, 'recipient', 'start-b', ConnectionsOrderKind::ReleasePage,
+                acceptKey: 'tab-d', pageRelease: new ConnectionsPageRelease('owner:cart', 'cart', 'open-1'),
+            ),
         ];
-        $applied = new ConnectionsApplied('origin', 'start-a', 8);
+        $applied = new ConnectionsApplied('origin', 'start-a', 5);
         $removed = new ConnectionsApplied('origin', 'previous-start', 8);
         $snapshot = new PeerTopicSnapshotDTO($topic, 1, new ConnectionsPicture(['open'], array_reverse($orders), [$applied]));
         $change = new PeerTopicChangeDTO($topic, 2, new ConnectionsChange(['new'], ['open'], $orders, [9], [$applied], [$removed]));
@@ -255,8 +261,11 @@ final class PeerClientFramesTest extends TestCase
             ['id' => 2] + $orderFields + ['kind' => 'leaveGroups', 'acceptKey' => 'tab-b', 'throughMembershipGeneration' => 3],
             ['id' => 3] + $orderFields + ['kind' => 'reassessConnection', 'acceptKey' => 'tab-c'],
             ['id' => 4] + $orderFields + ['kind' => 'reassessUser', 'userId' => 7],
+            ['id' => 5] + $orderFields + [
+                'kind' => 'releasePage', 'acceptKey' => 'tab-d', 'agentId' => 'owner:cart', 'page' => 'cart', 'deliveryId' => 'open-1',
+            ],
         ];
-        $appliedFields = ['originNodeId' => 'origin', 'originStart' => 'start-a', 'id' => 8];
+        $appliedFields = ['originNodeId' => 'origin', 'originStart' => 'start-a', 'id' => 5];
         self::assertSame(
             ['acceptKeys' => ['open'], 'orders' => $orderList, 'applied' => [$appliedFields]],
             json_decode($snapshot->toJson(), true, flags: JSON_THROW_ON_ERROR)[PeerTopicSnapshotDTO::FIELD_PICTURE],
@@ -268,8 +277,11 @@ final class PeerClientFramesTest extends TestCase
             ],
             json_decode($change->toJson(), true, flags: JSON_THROW_ON_ERROR)[PeerTopicChangeDTO::FIELD_CHANGE],
         );
-        self::assertEquals($snapshot, PeerDTO::fromWire($snapshot->toJson()));
-        self::assertEquals($change, PeerDTO::fromWire($change->toJson()));
+        foreach ([$snapshot, $change] as $frame) {
+            $restored = PeerDTO::fromWire($frame->toJson());
+            self::assertEquals($frame, $restored);
+            self::assertTrue($restored->frameDelivery()->carriesAfter());
+        }
     }
 
     /**
@@ -597,10 +609,16 @@ final class PeerClientFramesTest extends TestCase
      * @param string $field Order field serialized incorrectly
      * @param mixed $value Replacement value, or null to omit the field
      * @param string $message Error reported for the malformed order
+     * @param ?Closure(): ConnectionsOrder $constructInvalidOrder Equivalent mistake when building a typed order, if applicable
      */
     #[DataProvider('incompleteConnectionOrders')]
-    public function testConnectionOrdersRequireTheFieldsForTheirKind(ConnectionsOrder $order, string $field, mixed $value, string $message): void
-    {
+    public function testConnectionOrdersRequireTheFieldsForTheirKind(
+        ConnectionsOrder $order,
+        string $field,
+        mixed $value,
+        string $message,
+        ?Closure $constructInvalidOrder = null,
+    ): void {
         $snapshot = new PeerTopicSnapshotDTO(PeerTopicName::BrowserConnections, 1, new ConnectionsPicture([], [$order]));
         $change = new PeerTopicChangeDTO(PeerTopicName::BrowserConnections, 2, new ConnectionsChange([], [], putOrders: [$order]));
         $orderData = $order->toArray();
@@ -624,15 +642,23 @@ final class PeerClientFramesTest extends TestCase
                 self::assertStringContainsString($message, $failure->getMessage());
             }
         }
+
+        if ($constructInvalidOrder !== null) {
+            $this->expectException(PeerTransportException::class);
+            $this->expectExceptionMessage('Invalid target for connections order');
+            $constructInvalidOrder();
+        }
     }
 
-    /** @return iterable<string, array{ConnectionsOrder, string, mixed, string}> Errors in order arguments */
+    /** @return iterable<string, array{ConnectionsOrder, string, mixed, string, 4?: Closure(): ConnectionsOrder}> Errors in order arguments */
     public static function incompleteConnectionOrders(): iterable
     {
         $close = new ConnectionsOrder(1, 'node-B', 'start-b', ConnectionsOrderKind::Close, acceptKey: 'ak-1');
         $leave = new ConnectionsOrder(2, 'node-B', 'start-b', ConnectionsOrderKind::LeaveGroups, acceptKey: 'ak-2', throughMembershipGeneration: 3);
         $user = new ConnectionsOrder(3, 'node-B', 'start-b', ConnectionsOrderKind::ReassessUser, userId: 41);
         $connection = new ConnectionsOrder(4, 'node-B', 'start-b', ConnectionsOrderKind::ReassessConnection, acceptKey: 'ak-3');
+        $pageRelease = new ConnectionsPageRelease('owner:cart', 'cart', 'open-1');
+        $release = new ConnectionsOrder(5, 'node-B', 'start-b', ConnectionsOrderKind::ReleasePage, acceptKey: 'ak-3', pageRelease: $pageRelease);
 
         yield 'close without recipient' => [$close, ConnectionsOrder::FIELD_TO, null, ConnectionsOrder::FIELD_TO];
         yield 'close without a key' => [$close, ConnectionsOrder::FIELD_ACCEPT_KEY, null, ConnectionsOrder::FIELD_ACCEPT_KEY];
@@ -644,6 +670,31 @@ final class PeerClientFramesTest extends TestCase
         ];
         yield 'reassess without a user' => [$user, ConnectionsOrder::FIELD_USER_ID, null, ConnectionsOrder::FIELD_USER_ID];
         yield 'reassess without a key' => [$connection, ConnectionsOrder::FIELD_ACCEPT_KEY, null, ConnectionsOrder::FIELD_ACCEPT_KEY];
+        yield 'release without a delivery id' => [
+            $release, ConnectionsPageRelease::FIELD_DELIVERY_ID, null, ConnectionsPageRelease::FIELD_DELIVERY_ID,
+            static fn (): ConnectionsOrder => new ConnectionsOrder(5, 'node-B', 'start-b', ConnectionsOrderKind::ReleasePage, acceptKey: 'ak-3'),
+        ];
+        foreach ([ConnectionsPageRelease::FIELD_AGENT_ID, ConnectionsPageRelease::FIELD_PAGE] as $field) {
+            yield "release without {$field}" => [$release, $field, null, $field];
+        }
+        foreach ([ConnectionsPageRelease::FIELD_AGENT_ID, ConnectionsPageRelease::FIELD_PAGE, ConnectionsPageRelease::FIELD_DELIVERY_ID] as $field) {
+            yield "release with an empty {$field}" => [$release, $field, '', 'A page release requires a nonempty agentId, page, and deliveryId'];
+        }
+        yield 'release with a numeric delivery id' => [
+            $release, ConnectionsPageRelease::FIELD_DELIVERY_ID, 3, ConnectionsPageRelease::FIELD_DELIVERY_ID,
+        ];
+        yield 'release still carrying a user' => [
+            $release, ConnectionsOrder::FIELD_USER_ID, 41, 'Unexpected fields for connections order releasePage',
+        ];
+        yield 'release still carrying group params' => [
+            $release, ConnectionsGroupOperation::FIELD_PARAMS, ['unit' => 'kg'], 'Unexpected fields for connections order releasePage',
+        ];
+        yield 'close still carrying page arguments' => [
+            $close, ConnectionsPageRelease::FIELD_AGENT_ID, $pageRelease->agentId, 'Unexpected fields for connections order close',
+            static fn (): ConnectionsOrder => new ConnectionsOrder(
+                1, 'node-B', 'start-b', ConnectionsOrderKind::Close, acceptKey: 'ak-1', pageRelease: $pageRelease,
+            ),
+        ];
     }
 
     public function testTheWorkerJoinCarriesTheAdmittedGeneration(): void

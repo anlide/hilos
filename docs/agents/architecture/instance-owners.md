@@ -471,15 +471,27 @@ leaf for moving each chat subscription to the person's agent. See
 [Per-instance routing](../signals/routing.md#per-instance-page-subscriptions)
 already supports `SESSION_USER` (HIL-627). It uses the confirmed person on
 the connection, independent of route params. The registered unindexed fallback
-handles a guest's ordinary 401. On a change of person the master requests
-release of the old destination, then asks the new one to reassess access and
-answer. For a remote serving node, the master does not wait for the worker's
-cleanup result; if that node has no usable peer session, the send can be refused.
-Completing remote cleanup after loss of the connection is (not in the code yet —
-HIL-2631). The socket checks the current page delivery, its live registration
-and the connection's page-handoff identity before writing an ordinary scoped
-answer. This limits late answers from the previous opening but does not confirm
-cleanup at the remote worker. Checking continued updates in an open profile
+handles a guest's ordinary 401. An accepted close delta or the absence of a
+previously witnessed socket from a fresh snapshot confirms closure. The serving
+master revokes an unwritten opening or addresses its release to the original
+worker IPC once the subscribe has started writing there. A version gap or
+peer session loss alone leaves closure unconfirmed. On explicit `page_unsubscribe`
+or a replacement browser `page_subscribe`, the socket master publishes a
+[`releasePage` order](transport.md#the-node-session) for an already addressed
+remote opening, using its saved address before dropping or replacing its
+registration. This applies even when the new page uses the same agent.
+Navigation proceeds independently of the release result. A parameter update
+through `page_update_subscription` keeps the opening. On a change of person that
+replaces the opening, the master requests release at the previous destination
+before asking the new one to reassess access and answer. Handoff expiry and
+internal reassessment address cleanup to the historical holder. For the exact
+current opening with a confirmed relay address, the master uses that address
+to publish the release. A direct remote release can be refused if the
+historical node has no usable peer session. Before writing an ordinary scoped
+answer, the socket checks the current page delivery, its live registration
+and the connection's page-handoff identity. These checks limit late answers
+from the previous opening independently of remote worker cleanup.
+Checking continued updates in an open profile
 during a move is (not in the code yet — HIL-2716). An indexed page action has
 no destination without a live subscription to that page. Apply this route first
 to chat's Overview
