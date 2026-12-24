@@ -9,8 +9,8 @@ setup live in [README.md](README.md); view-framework specifics live in
 
 Declaring public addresses defines where an installation is served, not which
 capabilities it exposes: a public URL or path takes effect only when the project
-activates the corresponding feature in `FEATURES` on its `backend/Hilos.php`
-facade.
+activates the corresponding feature in `FEATURES`, or for Site MCP registers its
+server in `AGENTS`, on its `backend/Hilos.php` facade.
 
 ## Available in this version
 
@@ -657,12 +657,17 @@ startup validation is already active), after the link, auth, and build reader
 changes listed above, and proxy forwarding of external `Host` with port and
 `Origin` (not in the code yet — HIL-2817).
 
-Today neither `HttpClient::processSingleHttpRequest()`
+Today only a mounted MCP route has this check. When the project mounts `POST /mcp`
+([Site MCP](../agents/architecture/site-mcp.md#which-requests-reach-site)),
+`HttpRouter::route()` (`framework/backend/API/Router/HttpRouter.php`) refuses
+requests to it whose `Host` or `Origin` falls outside `HILOS_ORIGINS`
+(`framework/tests/Unit/HttpRouterMcpAddressTest.php`), so the proxy in front of
+that route has to preserve both headers from the start. For every other request
+neither `HttpClient::processSingleHttpRequest()`
 (`framework/backend/Socket/Client/HttpClient.php`) nor
 `WebSocketClient::handleHandshake()`
-(`framework/backend/Socket/Client/WebSocketClient.php`) rejects requests whose
-`Host` or `Origin` falls outside `HILOS_ORIGINS`. Once final-stage enforcement
-lands:
+(`framework/backend/Socket/Client/WebSocketClient.php`) makes such a check. Once
+final-stage enforcement lands:
 
 - **HTTP requests** check `Host` and any present `Origin` against
   `HILOS_ORIGINS` on every request before route dispatch or agent parking (not in the code yet — HIL-2832).
@@ -677,35 +682,39 @@ lands:
 
 | Surface and route | Incoming `Host` | Incoming `Origin` | Daemon response / next step |
 |---|---|---|---|
-| Any HTTP route (including mounted `POST /mcp`) | Unrecognized — not in `HILOS_ORIGINS` (even when `Origin` is also unrecognized) | Absent, allowed, or unrecognized | Refused immediately with HTTP `421 Misdirected Request` before route handling; `Host` takes priority over `Origin` (not in the code yet — HIL-2832) |
+| Mounted `POST /mcp` | Unrecognized — not in `HILOS_ORIGINS` (even when `Origin` is also unrecognized) | Absent, allowed, or unrecognized | Refused immediately with HTTP `421 Misdirected Request` before agent parking; `Host` takes priority over `Origin` |
+| HTTP routes other than a mounted `POST /mcp` | Unrecognized — not in `HILOS_ORIGINS` (even when `Origin` is also unrecognized) | Absent, allowed, or unrecognized | Refused immediately with HTTP `421 Misdirected Request` before route handling; `Host` takes priority over `Origin` (not in the code yet — HIL-2832) |
 | WebSocket upgrade (`/ws`) | Unrecognized — not in `HILOS_ORIGINS` (even when `Origin` is also unrecognized) | Absent, allowed, or unrecognized | Refused on the HTTP handshake with `421 Misdirected Request` before `101 Switching Protocols` and session creation; no WebSocket refusal frame (not in the code yet — HIL-2833) |
 | HTTP routes other than a mounted `POST /mcp` | Allowed by `HILOS_ORIGINS` | Present, not in `HILOS_ORIGINS` | Refused immediately with HTTP `421 Misdirected Request` before route handling (not in the code yet — HIL-2832) |
-| Opt-in `POST /mcp` route when mounted by the project (not in the code yet — HIL-2724) | Allowed by `HILOS_ORIGINS` | Present, not in `HILOS_ORIGINS` | Narrow exception: refused with HTTP `403 Forbidden` instead of `421` (applies only when the project mounts `POST /mcp`) (not in the code yet — HIL-2832) |
+| Opt-in `POST /mcp` route when mounted by the project | Allowed by `HILOS_ORIGINS` | Present, not in `HILOS_ORIGINS` | Narrow exception: refused with HTTP `403 Forbidden` instead of `421` (applies only when the project mounts `POST /mcp`) |
 | WebSocket upgrade (`/ws`) | Allowed by `HILOS_ORIGINS` | Present, not in `HILOS_ORIGINS` | Refused on the HTTP handshake with `421 Misdirected Request` before `101 Switching Protocols` and session creation; no WebSocket refusal frame (not in the code yet — HIL-2833) |
-| Any HTTP route (including `GET /.well-known/webauthn` (not in the code yet — HIL-2820) or mounted `POST /mcp` (not in the code yet — HIL-2724)) | Allowed by `HILOS_ORIGINS` | Absent | Passes the host/origin gate (`Host` check suffices when `Origin` is omitted) and proceeds to ordinary route, method, and authorization checks; `200` is not guaranteed (not in the code yet — HIL-2832) |
+| Mounted `POST /mcp` | Allowed by `HILOS_ORIGINS` | Absent, or present and matching the same or another entry in `HILOS_ORIGINS` | Passes the host/origin gate (`Host` check suffices when `Origin` is omitted) and proceeds to the MCP protocol checks; `200` is not guaranteed |
+| HTTP routes other than a mounted `POST /mcp` (including `GET /.well-known/webauthn` (not in the code yet — HIL-2820)) | Allowed by `HILOS_ORIGINS` | Absent | Passes the host/origin gate (`Host` check suffices when `Origin` is omitted) and proceeds to ordinary route, method, and authorization checks; `200` is not guaranteed (not in the code yet — HIL-2832) |
 | WebSocket upgrade (`/ws`) | Allowed by `HILOS_ORIGINS` | Absent | Passes the host/origin gate (`Host` check suffices when `Origin` is omitted) and proceeds to ordinary WebSocket upgrade and protected-mode checks; `101` is not guaranteed (not in the code yet — HIL-2833) |
-| Any HTTP route | Allowed by `HILOS_ORIGINS` | Present, matches the same or another entry in `HILOS_ORIGINS` | Passes the host/origin gate and proceeds to ordinary route, method, and authorization checks; `200` is not guaranteed (not in the code yet — HIL-2832) |
+| HTTP routes other than a mounted `POST /mcp` | Allowed by `HILOS_ORIGINS` | Present, matches the same or another entry in `HILOS_ORIGINS` | Passes the host/origin gate and proceeds to ordinary route, method, and authorization checks; `200` is not guaranteed (not in the code yet — HIL-2832) |
 | WebSocket upgrade (`/ws`) | Allowed by `HILOS_ORIGINS` (for example, `ws.example.org:8443`) | Present, matches the same or another entry in `HILOS_ORIGINS` (for example, `https://de.example.org` in Walkthrough 2) | Passes the host/origin gate and proceeds to ordinary WebSocket upgrade, session, and protected-mode checks; `101` is not guaranteed (not in the code yet — HIL-2833) |
 
 Key rules when reading or testing these responses:
 
-- **`Host` takes priority over `Origin`:** On HTTP requests, an unrecognized
-  `Host` returns `421` even when `Origin` is also invalid — including on
-  `POST /mcp`, where a foreign `Host` returns `421` rather than `403` (not in the code yet — HIL-2832).
+- **`Host` takes priority over `Origin`:** On a mounted `POST /mcp`, an
+  unrecognized `Host` returns `421` rather than `403` even when `Origin` is also
+  invalid. On every other HTTP route, an unrecognized `Host` likewise returns
+  `421` even when `Origin` is also invalid (not in the code yet — HIL-2832).
   On `/ws` upgrades, an unrecognized `Host` likewise returns `421` on the HTTP
   handshake before `101` even when `Origin` is also invalid (not in the code yet — HIL-2833).
 - **Narrow `403` exception on `POST /mcp` only when mounted:** When a project
-  mounts the opt-in `POST /mcp` route (not in the code yet — HIL-2724), an
-  allowed `Host` paired with a foreign `Origin` returns `403` instead of `421` (not in the code yet — HIL-2832).
+  mounts the opt-in `POST /mcp` route, an allowed `Host` paired with a foreign
+  `Origin` returns `403` instead of `421`.
   Mentioning `POST /mcp` here does not enable or promise Site MCP on every site:
   projects that do not mount `POST /mcp` have no `/mcp` endpoint.
 - **Two different allowed entries from `HILOS_ORIGINS` are valid together:** On
   WebSocket upgrades, `Host` may match one entry in `HILOS_ORIGINS` while
   `Origin` matches another — as in Walkthrough 2, where a page on
   `https://de.example.org` opens `/ws` with `Origin: https://de.example.org` and
-  `Host: ws.example.org:8443` (not in the code yet — HIL-2833). The same holds
-  on HTTP requests when a cross-origin request between two entries of
-  `HILOS_ORIGINS` sends both headers (not in the code yet — HIL-2832).
+  `Host: ws.example.org:8443` (not in the code yet — HIL-2833). A cross-origin
+  request between two entries of `HILOS_ORIGINS` that sends both headers likewise
+  passes the gate on a mounted `POST /mcp`, and on every other HTTP route
+  (not in the code yet — HIL-2832).
 - **Passing the gate does not guarantee `200` or `101`:** An allowed `Host`
   with an absent or allowed `Origin` only clears the host/origin check. The
   request still has to satisfy normal route existence, HTTP method, payload

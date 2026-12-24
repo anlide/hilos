@@ -252,6 +252,8 @@ use Hilos\Log\LogAggregatorAgent;
 use Hilos\Log\LogStoreAgent;
 use Hilos\Mail\Delivery\MailDeliveryChannelAgent;
 use Hilos\Mail\DTO\MailSendSignalData;
+use Hilos\Mcp\Site\AbstractSiteMcpAgent;
+use Hilos\Mcp\Site\SiteMcpHttp;
 use Hilos\Moderation\DTO\ModerationObserveCommandData;
 use Hilos\Moderation\DTO\ModerationRuleAddSignalData;
 use Hilos\Moderation\DTO\ModerationRuleDeleteSignalData;
@@ -844,6 +846,11 @@ final class FrameworkAgentRouteMapTest extends TestCase
             ],
             'http' => [
                 [HttpConstants::METHOD_GET, HilosFiles::DOWNLOAD_PATH],
+            ],
+        ],
+        AbstractSiteMcpAgent::class => [
+            'http' => [
+                [HttpConstants::METHOD_POST, SiteMcpHttp::PATH],
             ],
         ],
         UploadsAgent::class => [

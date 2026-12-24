@@ -109,6 +109,9 @@ final class HilosAgentType
     /** Cluster-wide monopolistic builder of personal data archives. */
     public const string HILOS_DATA_EXPORT = 'hilos_data_export';
 
+    /** Server of the installation's Site MCP address, POST /mcp. */
+    public const string HILOS_SITE_MCP = 'hilos_site_mcp';
+
     /** @var string Hilos log carrier agent (per-node monopolistic mover of rotated batches from staging into the archive) */
     public const string HILOS_LOG_CARRIER = 'hilos_log_carrier';
 

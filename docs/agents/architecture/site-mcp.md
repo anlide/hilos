@@ -26,10 +26,11 @@ HTTPS configurations.
 
 1. Supply the same ordered `HILOS_ORIGINS` list to the build and every daemon
    node. Put the installation's primary public origin first. The list
-   travels as environment configuration. A Site MCP endpoint depends on
-   explicit project registration (not in the code yet — HIL-2724). Its
-   shared HTTP entrance will use the installation's list for address
-   checks (not in the code yet — HIL-2832).
+   travels as environment configuration. A Site MCP endpoint exists where
+   the project [registers the server](#which-requests-reach-site), and the
+   daemon checks each request to it against the list. The shared HTTP
+   entrance makes the same check for every other route
+   (not in the code yet — HIL-2832).
 2. [`DaemonApplication::run()`](../../../framework/backend/Core/Daemon/DaemonApplication.php#L106)
    and [`InstallationOrigins::assertConfigured()`](../../../framework/backend/Environment/InstallationOrigins.php#L139)
    verify at startup (before log-root claim, log files, or socket creation)
@@ -54,7 +55,8 @@ Both [2026 Streamable HTTP](https://modelcontextprotocol.io/specification/2026-0
 and [2025 Streamable HTTP](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports)
 require HTTP 403 for an invalid `Origin` supplied to the MCP endpoint.
 The earlier check that the request addresses this installation, and its
-421 response, are Hilos policy (not in the code yet — HIL-2832).
+421 response, are Hilos policy. A mounted MCP route follows it. Every other
+HTTP route follows it too (not in the code yet — HIL-2832).
 
 Check the shared HTTP policy against that one list using an ordinary
 address configuration mistake, and verify that the MCP exception applies
@@ -63,12 +65,12 @@ even if its path is `/mcp` (not in the code yet — HIL-2832).
 
 | External `Host` on registered `POST /mcp` | `Origin` | Expected result at the HTTP entry |
 |---|---|---|
-| Outside the installation | Absent | 421 before MCP (not in the code yet — HIL-2832) |
-| Outside the installation | Allowed | 421 before MCP (not in the code yet — HIL-2832) |
-| Outside the installation | Invalid | 421 even when both addresses are wrong (not in the code yet — HIL-2832) |
-| Allowed | Invalid | 403 before processing the RPC (not in the code yet — HIL-2832) |
-| Allowed | Absent | Continue to protocol checks (not in the code yet — HIL-2832) |
-| Allowed | Allowed | Continue to protocol checks (not in the code yet — HIL-2832) |
+| Outside the installation | Absent | 421 before MCP |
+| Outside the installation | Allowed | 421 before MCP |
+| Outside the installation | Invalid | 421 even when both addresses are wrong |
+| Allowed | Invalid | 403 before processing the RPC |
+| Allowed | Absent | Continue to protocol checks |
+| Allowed | Allowed | Continue to protocol checks |
 
 The shared `Host`/`Origin` comparison and `421`/`403` status selection
 ([`InstallationOrigins::httpRefusalStatus()`](../../../framework/backend/Environment/InstallationOrigins.php#L317),
@@ -79,15 +81,27 @@ and mounted MCP route marking
 [`AgentHttpRouteRegistry::mcpRoutes()`](../../../framework/backend/Core/Topology/AgentHttpRouteRegistry.php#L68),
 [`Hilos::getMcpHttpAgentRoutes()`](../../../framework/backend/Hilos.php#L1134),
 [`TopologyValidator::validateAgentMcpHttpRoutes()`](../../../framework/backend/Core/Topology/TopologyValidator.php#L3643),
-[`HttpRouter::markMcpRoute()`](../../../framework/backend/API/Router/HttpRouter.php#L158) /
-[`isMcpRoute()`](../../../framework/backend/API/Router/HttpRouter.php#L173),
+[`HttpRouter::markMcpRoute()`](../../../framework/backend/API/Router/HttpRouter.php#L160) /
+[`isMcpRoute()`](../../../framework/backend/API/Router/HttpRouter.php#L175),
 [`DaemonManager::boot()`](../../../framework/backend/Core/Daemon/DaemonManager.php#L1588),
 covered by [`HttpRouterTrafficTest`](../../../framework/tests/Unit/HttpRouterTrafficTest.php#L137),
 [`AgentHttpRouteRegistryTest`](../../../framework/tests/Unit/AgentHttpRouteRegistryTest.php#L56),
 and [`TopologyValidatorTest`](../../../framework/tests/Unit/TopologyValidatorTest.php#L574))
-are in the code; wire the HTTP entry gate (not in the code yet — HIL-2832)
-and check all six decisions at the modern Site entry
-(not in the code yet — HIL-2724).
+are in the code. [`HttpRouter::route()`](../../../framework/backend/API/Router/HttpRouter.php#L238)
+applies them to a mounted MCP route before parking the request, so a refused
+one never reaches the agent. [`HttpRouterMcpAddressTest`](../../../framework/tests/Unit/HttpRouterMcpAddressTest.php)
+checks all six decisions, and [`SiteMcpHttpEntryTest`](../../../framework/tests/Unit/Socket/SiteMcpHttpEntryTest.php#L124)
+checks the 421 response bytes at the Site entry. Wire the gate for every other
+HTTP route (not in the code yet — HIL-2832).
+
+A project turns the Site server on by registering one pair in its `AGENTS`
+under [`HilosAgentType::HILOS_SITE_MCP`](../../../framework/backend/Constants/HilosAgentType.php#L113),
+a concrete subclass of [`AbstractSiteMcpAgent`](../../../framework/backend/Mcp/Site/AbstractSiteMcpAgent.php#L33)
+as the worker and one of [`AbstractSiteMcpAgentDaemon`](../../../framework/backend/Mcp/Site/AbstractSiteMcpAgentDaemon.php#L16)
+as the daemon. The agent declares `POST /mcp` with its protocol headers and marks
+it as an MCP route. See the [fixture facade](../../../framework/tests/Fixtures/Mcp/SiteMcpFixtureHilos.php#L16)
+and [`SiteMcpTopologyTest`](../../../framework/tests/Unit/Mcp/SiteMcpTopologyTest.php).
+
 For guest rights with a browser cookie in either exchange, see the
 [caller check](#from-a-tool-to-an-operation).
 
@@ -105,8 +119,9 @@ reaches the agent that owns the address. Keep all product reads and writes
    apply before the router selects a handler.
 2. **Shared POST delivery.** The agent declares a POST path with its own
    [list of header names](agent-http-routes.md#declaring-an-address).
-   [`HttpRouter::route()`](../../../framework/backend/API/Router/HttpRouter.php#L193)
-   parks the original body bytes and the selected headers with a null session token.
+   [`HttpRouter::route()`](../../../framework/backend/API/Router/HttpRouter.php#L200)
+   parks the original body bytes and the selected headers with a null session token,
+   on an MCP route once the [address check](#which-requests-reach-site) admits the request.
    The [DTO roundtrip](../../../framework/tests/Unit/Socket/HttpAgentRouteDtoTest.php#L209)
    checks the bytes and header map across worker messages and the peer DTO.
    The [GET download](../../../framework/backend/Files/Library/AbstractFilesLibraryAgent.php#L127)
@@ -117,12 +132,14 @@ reaches the agent that owns the address. Keep all product reads and writes
    selects the declaring agent by method and path. The [worker](../../../framework/backend/Core/Daemon/WorkerManager.php#L4084)
    calls `onSignalHttpRequest()`. See the [parking](../../../framework/tests/Unit/Socket/HttpClientParkTest.php#L106)
    and [routing](../../../framework/tests/Unit/HttpSignalRoutingTest.php#L35) tests.
-4. **At the Site server agent.** Verify that an admitted `POST /mcp`
-   reaches the server agent for the [modern exchange](#2026-07-28)
-   (not in the code yet — HIL-2724).
+4. **At the Site server agent.** An admitted `POST /mcp` reaches
+   [`AbstractSiteMcpAgent::onSignalHttpRequest()`](../../../framework/backend/Mcp/Site/AbstractSiteMcpAgent.php#L62)
+   for the [modern exchange](#2026-07-28). The [entry test](../../../framework/tests/Unit/Socket/SiteMcpHttpEntryTest.php#L95)
+   covers the trip from the request bytes to the response bytes in one process,
+   without the worker hop.
    Check the [legacy exchange](#2025-11-25) on that same address
    (not in the code yet — HIL-2725).
-   Both checks use the [same operation catalog](#from-a-tool-to-an-operation)
+   Both exchanges use the [same operation catalog](#from-a-tool-to-an-operation)
    for listing and calling tools (not in the code yet — HIL-2731).
 5. **From Site to the owner.** Verify that the Site agent passes the
    admitted operation and trusted caller context to its declared executor
@@ -185,9 +202,16 @@ Clients may skip it. The [tools specification](https://modelcontextprotocol.io/s
 requires a server offering tools to advertise `tools`. This revision has no
 standalone GET stream or protocol session.
 
-At `POST /mcp`, check discovery for the supported versions, server information
-and only implemented capabilities, then separately start with `tools/list`
-or `tools/call` without initializing or discovering first (not in the code yet — HIL-2724).
+At `POST /mcp` the server answers discovery with the
+[supported versions, server information and implemented capabilities](../../../framework/backend/Mcp/Site/AbstractSiteMcpAgent.php#L92).
+It implements none, so `capabilities` is an empty object
+([`SiteMcpDiscoverTest`](../../../framework/tests/Unit/Mcp/SiteMcpDiscoverTest.php)). A client may
+start with any method, because the server judges each request on its own.
+A request for a method other than `server/discover` goes through the same checks
+and, when correct, gets HTTP 404 with JSON-RPC Method not found (`-32601`), which
+[the tests](../../../framework/tests/Unit/Mcp/SiteMcpRequestChecksTest.php#L193) show for `tools/list`
+and `tools/call` sent first. Serve both methods and advertise `tools`
+(not in the code yet — HIL-2731).
 
 The protocol requires the version and client capabilities in
 [`params._meta`](https://modelcontextprotocol.io/specification/2026-07-28/basic/index#_meta).
@@ -202,27 +226,30 @@ fields are self-reported and stay in the body.
 }
 ```
 
-Check the example above as the `params._meta` of a `tools/list` request
-with `MCP-Protocol-Version: 2026-07-28` and `Mcp-Method: tools/list`
-(not in the code yet — HIL-2724).
+As the `params._meta` of a `tools/list` request with
+`MCP-Protocol-Version: 2026-07-28` and `Mcp-Method: tools/list`, the example
+above passes every check below. [`McpRpcRequest::fromHttp()`](../../../framework/backend/Mcp/Protocol/McpRpcRequest.php#L41)
+makes them in a fixed order after refusing a body that is not JSON (`-32700`)
+or not one JSON-RPC request with a string or integer ID (`-32600`), both with
+HTTP 400. The first failed check is the answer.
 
 | Check on each modern RPC at Site | Expected comparison or response |
 |---|---|
-| `MCP-Protocol-Version` | Match `params._meta["io.modelcontextprotocol/protocolVersion"]` (not in the code yet — HIL-2724) |
-| `Mcp-Method` | Match the JSON-RPC `method`, here `tools/list` (not in the code yet — HIL-2724) |
-| `Mcp-Name` for `tools/call` | Require an exact match to `params.name`, decoding the protocol's Base64 form first if present (not in the code yet — HIL-2724) |
-| Same valid request without `clientInfo` | Continue with the declared capabilities (not in the code yet — HIL-2724) |
-| Required body metadata omitted during serialization, such as `clientCapabilities` with valid headers and a matching version in the body | HTTP 400 with JSON-RPC Invalid params (`-32602`) (not in the code yet — HIL-2724) |
-| Required standard header missing, malformed or inconsistent with the body | HTTP 400 with JSON-RPC `HeaderMismatch` (`-32020`) (not in the code yet — HIL-2724) |
-| Header and body specify the same unsupported version | HTTP 400 with `UnsupportedProtocolVersionError` (`-32022`), `error.data.requested` and the list `error.data.supported` (not in the code yet — HIL-2724) |
+| `MCP-Protocol-Version` | Match `params._meta["io.modelcontextprotocol/protocolVersion"]` |
+| `Mcp-Method` | Match the JSON-RPC `method`, here `tools/list` |
+| `Mcp-Name` for `tools/call` | Require an exact match to `params.name`, decoding the protocol's Base64 form first if present |
+| Same valid request without `clientInfo` | Continue to the same answer |
+| Required body metadata omitted during serialization, such as `clientCapabilities` with valid headers and a matching version in the body | HTTP 400 with JSON-RPC Invalid params (`-32602`) |
+| Required standard header missing, malformed or inconsistent with the body | HTTP 400 with JSON-RPC `HeaderMismatch` (`-32020`) |
+| Header and body specify the same unsupported version | HTTP 400 with `UnsupportedProtocolVersionError` (`-32022`), `error.data.requested` and the list `error.data.supported` |
 
 Under [Streamable HTTP](https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/streamable-http),
 header names are case-insensitive and these values are case-sensitive.
 Neither `server/discover` nor `tools/list` requires `Mcp-Name`.
-Check the JSON-RPC error in each HTTP 400 response. For the unsupported
-version response, also check the
-[version error schema](https://modelcontextprotocol.io/specification/2026-07-28/schema#unsupportedprotocolversionerror)
-(not in the code yet — HIL-2724).
+[`SiteMcpRequestChecksTest`](../../../framework/tests/Unit/Mcp/SiteMcpRequestChecksTest.php)
+checks the JSON-RPC error in each HTTP 400 response and, for the unsupported
+version response, the data of the
+[version error schema](https://modelcontextprotocol.io/specification/2026-07-28/schema#unsupportedprotocolversionerror).
 
 ### 2025-11-25
 
@@ -522,7 +549,7 @@ Check for no change receipt on reads or refusals (not in the code yet — HIL-27
 
 ## What Analytics Counts
 
-The [router](../../../framework/backend/API/Router/HttpRouter.php#L208) starts
+The [router](../../../framework/backend/API/Router/HttpRouter.php#L215) starts
 ordinary HTTP accounting. The [collector](../../../framework/backend/Core/Analytics/AnalyticsCollector.php#L599)
 ignores request parameters and [finishes](../../../framework/backend/Core/Analytics/AnalyticsCollector.php#L622)
 an [`api_request`](analytics.md#the-records) with status and duration. For a

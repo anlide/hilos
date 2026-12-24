@@ -78,7 +78,9 @@ with fixed reasons.
 
 1. `HttpRouter::route()` matches an agent's address and, instead of a response,
    returns a `ParkedHttpRequest` carrying the request DTO with a fresh
-   correlation ID.
+   correlation ID. An address marked as MCP parks only a request that names the
+   installation. The router itself refuses a `Host` or `Origin` outside
+   `HILOS_ORIGINS` ([Site MCP](site-mcp.md#which-requests-reach-site)).
 2. `HttpClient` holds itself in its `HttpServer` under the correlation id,
    queues `http_request` (source DAEMON, name `"<METHOD> <path>"`) and parses no
    further request of that connection — a pipelined one waits in the buffer.

@@ -18,6 +18,7 @@ use Hilos\Core\Exception\LogicException;
 use Hilos\Core\Http\RequestQueryParams;
 use Hilos\Core\Topology\AgentHttpRouteRegistry;
 use Hilos\Environment\Exception\EnvException;
+use Hilos\Environment\InstallationOrigins;
 use Hilos\Hilos;
 use Hilos\Socket\Http\DTO\HttpRequestDTO;
 use Hilos\Utils\Helpers\HttpHeaderHelper;
@@ -34,7 +35,8 @@ use Throwable;
  * execute: its answer needs the database or the files, which the master process this router runs
  * in may not touch. The router answers it with a {@see ParkedHttpRequest} instead of a response,
  * and the connection parks until the agent's reply arrives
- * (docs/agents/architecture/agent-http-routes.md).
+ * (docs/agents/architecture/agent-http-routes.md). A mounted MCP address parks only what was sent
+ * to an address of this installation; the rest the router refuses itself.
  */
 class HttpRouter
 {
@@ -181,12 +183,17 @@ class HttpRouter
      * Analytics keeps a request description here and writes one journal record at its end;
      * a parked request is recorded by whoever writes the agent's reply.
      *
+     * A mounted MCP route ({@see markMcpRoute()}) checks the request against HILOS_ORIGINS before
+     * parking it: a Host outside the list is answered 421, a listed Host with an Origin outside the
+     * list 403, and the agent receives neither. The list is parsed from the environment in memory.
+     *
      * @param array<string, mixed> $request Request data (method, path, etc.)
      * @param ?string $clientIp Address the request came from, for its analytics record alone; null when unknown or not recorded
      * @return array{status: int, headers: array<string, string>, body: string}|ParkedHttpRequest HTTP
      *     response payload, or the request to hand to the agent that declares the address
      * @throws InvalidFormatException When the request carries a query-string map it cannot read
-     * @throws EnvException When a parked request reads whether the cluster is on and the flag is invalid
+     * @throws EnvException When an MCP route cannot read HILOS_ORIGINS or APP_ENV, or a parked request
+     *     reads whether the cluster is on and the flag is invalid
      * @throws ClusterConfigurationException When a parked request reads this node's id and its config is invalid
      * @throws ClusterDisabledException When the cluster reports itself on and then refuses its identity
      */
@@ -228,6 +235,27 @@ class HttpRouter
 
         $agentRoute = $this->agentRoutes[$route['method']][$route['path']] ?? null;
         if ($agentRoute !== null) {
+            $refusalStatus = $this->isMcpRoute($route['method'], $route['path'])
+                ? InstallationOrigins::fromEnv()->httpRefusalStatus(
+                    HttpHeaderHelper::get($headers, HttpConstants::HEADER_HOST),
+                    HttpHeaderHelper::get($headers, HttpConstants::HEADER_ORIGIN),
+                    true,
+                )
+                : null;
+            if ($refusalStatus !== null) {
+                $response = [
+                    HttpConstants::RESPONSE_KEY_STATUS => $refusalStatus,
+                    HttpConstants::RESPONSE_KEY_HEADERS => [
+                        HttpConstants::HEADER_CONTENT_TYPE => HttpConstants::CONTENT_TYPE_JSON,
+                        HttpConstants::HEADER_CACHE_CONTROL => HttpConstants::CACHE_CONTROL_NO_STORE,
+                    ],
+                    HttpConstants::RESPONSE_KEY_BODY => json_encode(['error' => HttpConstants::HTTP_STATUS_TEXTS[$refusalStatus]]),
+                ];
+                Hilos::$ac?->finishApiRequest($analytics, $refusalStatus, 0);
+                $this->traffic->record($route['method'], $route['path'], $refusalStatus, 0, time());
+                return $response;
+            }
+
             $post = $route['method'] === HttpConstants::METHOD_POST;
             $selectedHeaders = [];
             if ($post) {

@@ -178,6 +178,8 @@ final class AgentHttpRouteRegistryTest extends TestCase
         $previousAnalytics = Hilos::$ac;
         $backupFlag = EnvConstants::BACKUP_ENABLED->name;
         $previousBackup = getenv($backupFlag);
+        $originsKey = EnvConstants::HILOS_ORIGINS->name;
+        $previousOrigins = getenv($originsKey);
         try {
             $binding->setValue(null, HttpMcpRouteRegistryHilos::class);
             Hilos::$env = new EnvAccessor();
@@ -185,6 +187,7 @@ final class AgentHttpRouteRegistryTest extends TestCase
             Hilos::$cluster = null;
             Hilos::$ac = null;
             putenv($backupFlag . '=false');
+            putenv($originsKey . '=https://example.org');
 
             $routerWithoutOverride = null;
             $plainDaemon = $this->getMockBuilder(DaemonManager::class)
@@ -237,7 +240,7 @@ final class AgentHttpRouteRegistryTest extends TestCase
                 HttpConstants::REQUEST_KEY_METHOD => HttpConstants::METHOD_POST,
                 HttpConstants::REQUEST_KEY_PATH => '/_test/mcp',
                 HttpConstants::REQUEST_KEY_BODY => '{}',
-                HttpConstants::REQUEST_KEY_HEADERS => ['MCP-Protocol-Version' => '2026-07-28'],
+                HttpConstants::REQUEST_KEY_HEADERS => [HttpConstants::HEADER_HOST => 'example.org', 'MCP-Protocol-Version' => '2026-07-28'],
             ]);
             self::assertInstanceOf(ParkedHttpRequest::class, $parkedMcp);
             self::assertSame(['mcp-protocol-version' => '2026-07-28'], $parkedMcp->request->headers);
@@ -257,6 +260,7 @@ final class AgentHttpRouteRegistryTest extends TestCase
             Hilos::$cluster = $previousCluster;
             Hilos::$ac = $previousAnalytics;
             putenv($previousBackup === false ? $backupFlag : $backupFlag . '=' . $previousBackup);
+            putenv($previousOrigins === false ? $originsKey : $originsKey . '=' . $previousOrigins);
         }
     }
 }
