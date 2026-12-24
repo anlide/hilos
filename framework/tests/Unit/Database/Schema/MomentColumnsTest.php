@@ -472,6 +472,7 @@ final class MomentColumnsTest extends TestCase
             'hilos_analytics_payload_json' => 'created_ts',
             'hilos_analytics_page_params' => 'created_ts',
             'hilos_analytics_person_event' => 'created_ts',
+            'hilos_analytics_user_action_actor' => 'created_ts',
             'hilos_analytics_browser_entry' => 'created_ts',
             'hilos_analytics_setting_change' => 'changed_ts',
             'hilos_analytics_ws_run_end' => 'ended_by_ts',
@@ -482,6 +483,9 @@ final class MomentColumnsTest extends TestCase
             self::assertEquals(new MomentColumn($column, true, false), $moments[$table][$column]);
         }
         self::assertSame(AnonymizationStrategy::PURGE, FrameworkTablesWithoutEntity::pii()['hilos_analytics_person_event']);
+        self::assertSame(AnonymizationStrategy::PURGE, FrameworkTablesWithoutEntity::pii()['hilos_analytics_user_action_actor']);
+        self::assertSame([], FrameworkTablesWithoutEntity::piiNotPersonal()['hilos_analytics_user_action_actor']);
+        self::assertContains('page_key', FrameworkTablesWithoutEntity::piiNotPersonal()['hilos_analytics_user_action']);
         self::assertSame(AnonymizationStrategy::PURGE, FrameworkTablesWithoutEntity::pii()['hilos_analytics_browser_entry']);
         self::assertSame([], FrameworkTablesWithoutEntity::piiNotPersonal()['hilos_analytics_browser_entry']);
         self::assertSame(['from_ts', 'to_ts'], array_keys($moments['hilos_analytics_loss']));

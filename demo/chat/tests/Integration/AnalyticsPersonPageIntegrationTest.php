@@ -152,13 +152,14 @@ final class AnalyticsPersonPageIntegrationTest extends IntegrationTestCase
     {
         $personId = $this->user('Olena Kovalenko');
         $otherId = $this->user('Somebody else');
+        $nodeId = 'analytics-person-page-test-node';
         $older = $this->browserSession('person-token-a', $personId, 100, 300, self::USER_AGENT);
         $this->store->openWsConnection('person-accept-key', '192.0.2.44', 100);
         $this->store->attachWsConnection('person-accept-key', $older, 100);
-        $this->store->openPageSession(str_repeat('a', 32), 'person-accept-key', 'profile', ['private' => 'route-secret'], 100);
-        $this->store->insertUserAction(str_repeat('b', 32), 'person-accept-key', str_repeat('a', 32),
+        $this->store->openPageSession($nodeId, str_repeat('a', 32), 'person-accept-key', 'profile', ['private' => 'route-secret'], 100);
+        $this->store->insertUserAction($nodeId, str_repeat('b', 32), 'person-accept-key', str_repeat('a', 32),
             'rename', ['private' => 'legacy-body-secret'], 200);
-        $this->store->insertUserAction(str_repeat('c', 32), 'person-accept-key', null, 'sign_in', null, 150);
+        $this->store->insertUserAction($nodeId, str_repeat('c', 32), 'person-accept-key', null, 'sign_in', null, 150);
         $this->store->renameBrowserSession('person-token-a', 'person-token-renamed', 300);
         $newest = $this->browserSession('person-token-b', $personId, 200, 500);
         $tied = $this->browserSession('person-token-c', $personId, 250, 300);

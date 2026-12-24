@@ -63,6 +63,8 @@ final class AnalyticsJournalRecord
     public const string KEY_PAGE = 'page';
     public const string KEY_PARAMS = 'params';
     public const string KEY_ACTION = 'action';
+    public const string KEY_ACTION_KEY = 'actionKey';
+    public const string KEY_ACTOR_KIND = 'actorKind';
     public const string KEY_METHOD = 'method';
     public const string KEY_PATH = 'path';
     public const string KEY_STATUS = 'status';
@@ -102,6 +104,7 @@ final class AnalyticsJournalRecord
     public const string TYPE_PAGE_SESSION_UPDATE = 'page_session_update';
     public const string TYPE_PAGE_SESSION_CLOSE = 'page_session_close';
     public const string TYPE_USER_ACTION = 'user_action';
+    public const string TYPE_ACTION_ACTOR = 'action_actor';
     public const string TYPE_API_REQUEST = 'api_request';
     public const string TYPE_BROWSER_ENTRY = 'browser_entry';
     public const string TYPE_PERSON_EVENT = 'person_event';
@@ -491,12 +494,28 @@ final class AnalyticsJournalRecord
     }
 
     /**
+     * @param AnalyticsActionActor $actor Confirmed actor of the attempt
+     * @return array<string, mixed> Record
+     */
+    public static function actionActor(AnalyticsActionActor $actor): array
+    {
+        return [
+            self::KEY_TYPE => self::TYPE_ACTION_ACTOR,
+            self::KEY_ACTION_KEY => $actor->actionKey,
+            self::KEY_ACTOR_KIND => $actor->actorKind->value,
+            self::KEY_USER_ID => $actor->userId,
+            self::KEY_SUBJECT_USER_ID => $actor->subjectUserId,
+            self::KEY_TS => $actor->ts,
+        ];
+    }
+
+    /**
      * @param AnalyticsPersonEvent $event Event with a proven authenticated actor
      * @return array<string, mixed> Record
      */
     public static function personEvent(AnalyticsPersonEvent $event): array
     {
-        return [
+        $record = [
             self::KEY_TYPE => self::TYPE_PERSON_EVENT,
             self::KEY_SESSION_TOKEN => $event->sessionToken,
             self::KEY_USER_ID => $event->userId,
@@ -509,6 +528,10 @@ final class AnalyticsJournalRecord
             self::KEY_IP => $event->ip,
             self::KEY_TS => $event->ts,
         ];
+        if ($event->eventKind === AnalyticsPersonEvent::ACTION && $event->actionKey !== null) {
+            $record[self::KEY_ACTION_KEY] = $event->actionKey;
+        }
+        return $record;
     }
 
     /**

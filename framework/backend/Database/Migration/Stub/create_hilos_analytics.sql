@@ -216,7 +216,9 @@ CREATE TABLE `hilos_analytics_person_event` (
     `ipv4` INT UNSIGNED DEFAULT NULL,
     `ipv6` BINARY(16) DEFAULT NULL,
     `created_ts` BIGINT NOT NULL,
+    `action_key` BINARY(16) DEFAULT NULL,
     PRIMARY KEY (`id`),
+    UNIQUE KEY `uk_ha_person_event_action_key` (`action_key`),
     KEY `idx_ha_person_user_ts_id` (`user_id`, `created_ts`, `id`),
     KEY `idx_ha_person_session_ts_id` (`session_id`, `created_ts`, `id`),
     KEY `idx_ha_person_browser` (`browser_session_id`),
@@ -266,16 +268,29 @@ CREATE TABLE `hilos_analytics_user_action` (
     `action_name_id` BIGINT UNSIGNED NOT NULL,
     `payload_json_id` BIGINT UNSIGNED DEFAULT NULL,
     `created_ts` BIGINT NOT NULL,
+    `page_key` BINARY(16) DEFAULT NULL,
     PRIMARY KEY (`id`),
     UNIQUE KEY `uk_ha_user_action_key` (`action_key`),
     KEY `idx_ha_user_action_conn_ts` (`ws_connection_id`, `created_ts`),
     KEY `idx_ha_user_action_page_session` (`page_session_id`),
     KEY `idx_ha_user_action_name` (`action_name_id`),
     KEY `idx_ha_user_action_payload` (`payload_json_id`),
+    KEY `idx_ha_user_action_page_key` (`page_key`, `ws_connection_id`),
     CONSTRAINT `fk_ha_user_action_conn` FOREIGN KEY (`ws_connection_id`) REFERENCES `hilos_analytics_ws_connection` (`id`) ON DELETE CASCADE,
     CONSTRAINT `fk_ha_user_action_page_session` FOREIGN KEY (`page_session_id`) REFERENCES `hilos_analytics_page_session` (`id`) ON DELETE SET NULL,
     CONSTRAINT `fk_ha_user_action_name` FOREIGN KEY (`action_name_id`) REFERENCES `hilos_analytics_action_name` (`id`) ON DELETE RESTRICT,
     CONSTRAINT `fk_ha_user_action_payload` FOREIGN KEY (`payload_json_id`) REFERENCES `hilos_analytics_payload_json` (`id`) ON DELETE SET NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
+
+CREATE TABLE `hilos_analytics_user_action_actor` (
+    `id` BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+    `action_key` BINARY(16) NOT NULL,
+    `actor_kind` VARCHAR(16) NOT NULL,
+    `user_id` BIGINT UNSIGNED DEFAULT NULL,
+    `subject_user_id` BIGINT UNSIGNED DEFAULT NULL,
+    `created_ts` BIGINT NOT NULL,
+    PRIMARY KEY (`id`),
+    UNIQUE KEY `uk_ha_user_action_actor_key` (`action_key`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 
 CREATE TABLE `hilos_analytics_agent_user_action` (

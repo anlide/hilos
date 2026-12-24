@@ -11,6 +11,8 @@ use Demo\Chat\Core\Router\ChatSignalRouter;
 use Demo\Chat\Hilos;
 use Hilos\Constants\EnvConstants;
 use Hilos\Constants\TimeConstants;
+use Hilos\Core\Analytics\AnalyticsActionActor;
+use Hilos\Core\Analytics\AnalyticsActionActorKind;
 use Hilos\Core\Analytics\AnalyticsBrowserEntry;
 use Hilos\Core\Analytics\AnalyticsPersonEvent;
 use Hilos\Core\Analytics\AnalyticsStore;
@@ -35,10 +37,11 @@ final class DataExportTest extends IntegrationTestCase
 {
     /** Analytics tables written by the fixture, children before their parents. */
     private const array ANALYTICS_CLEANUP_ORDER = [
-        'hilos_analytics_setting_change', 'hilos_analytics_browser_entry', 'hilos_analytics_ws_connection', 'hilos_analytics_ws_run_end',
+        'hilos_analytics_setting_change', 'hilos_analytics_browser_entry', 'hilos_analytics_user_action_actor',
+        'hilos_analytics_user_action', 'hilos_analytics_page_session', 'hilos_analytics_ws_connection', 'hilos_analytics_ws_run_end',
         'hilos_analytics_person_event', 'hilos_analytics_api_request', 'hilos_analytics_browser_session',
         'hilos_analytics_page', 'hilos_analytics_page_params', 'hilos_analytics_action_name',
-        'hilos_analytics_user_agent', 'hilos_analytics_accept_language',
+        'hilos_analytics_payload_json', 'hilos_analytics_user_agent', 'hilos_analytics_accept_language',
     ];
 
     /** 2026-10-22T23:30:00Z: a moment whose date in Warsaw or Auckland is already the next day. */
@@ -207,23 +210,36 @@ final class DataExportTest extends IntegrationTestCase
         $guestSource = $this->storeBrowserEntry($store, $sessionId, 'guest-arrival', self::EVENT_MOMENT_MS - 1);
         $launch = $this->storeEndedLaunch($store, $sessionId, self::EVENT_MOMENT_MS + 600_000);
         $store->setBrowserSessionIdentity($browserToken, 'user_id', (string)$aliceId, self::EVENT_MOMENT_MS);
-        // Every Alice row has the same source moment: the second part needs the id tie-breaker.
+        // All 501 actions share one moment. The last name makes the id tie-breaker visible in the archive.
+        $aliceActionKey = bin2hex(random_bytes(16));
+        $aliceLastAction = new AnalyticsPersonEvent(
+            $browserToken, $aliceId, null, 11, AnalyticsPersonEvent::ACTION, 'alice_last_action',
+            null, null, '127.0.0.1', self::EVENT_MOMENT_MS + 1, $aliceActionKey,
+        );
         for ($row = 1; $row <= 501; $row++) {
-            $store->insertPersonEvent(new AnalyticsPersonEvent(
+            $store->insertPersonEvent($row === 501 ? $aliceLastAction : new AnalyticsPersonEvent(
                 $browserToken, $aliceId, null, 11, AnalyticsPersonEvent::ACTION, 'alice_action',
                 null, null, '127.0.0.1', self::EVENT_MOMENT_MS + 1,
             ));
         }
+        $keyedAliceRows = 'SELECT `id` FROM `hilos_analytics_person_event` WHERE `action_key` = UNHEX(?)';
+        $beforeRepeat = Database::sql($keyedAliceRows, [$aliceActionKey])->rows();
+        self::assertCount(1, $beforeRepeat);
+        $store->insertPersonEvent($aliceLastAction);
+        self::assertSame($beforeRepeat, Database::sql($keyedAliceRows, [$aliceActionKey])->rows());
+
         $store->insertPersonEvent(new AnalyticsPersonEvent(
             $browserToken, $olderId, null, 12, AnalyticsPersonEvent::PAGE_OPEN,
             null, 'chat', ['room' => 'mine'], '2001:db8::1', self::EVENT_MOMENT_MS + 502,
         ));
         $store->setBrowserSessionIdentity($browserToken, 'user_id', (string)$bobId, self::EVENT_MOMENT_MS + 503);
+        $bobActionKey = bin2hex(random_bytes(16));
         $store->insertPersonEvent(new AnalyticsPersonEvent(
             $browserToken, $bobId, $aliceId, 13, AnalyticsPersonEvent::ACTION, 'bob_action',
-            null, null, '127.0.0.2', self::EVENT_MOMENT_MS + 503,
+            null, null, '127.0.0.2', self::EVENT_MOMENT_MS + 503, $bobActionKey,
         ));
         $bobSource = $this->storeBrowserEntry($store, $sessionId, 'bob-arrival', self::EVENT_MOMENT_MS + 504);
+        $attemptMarkers = $this->storeActionAttempts($store, $sessionId, $aliceId, $bobId, $aliceActionKey, $bobActionKey);
 
         $agent = $this->agent = new DataExportAgent();
         $this->startAgent($agent);
@@ -249,7 +265,8 @@ final class DataExportTest extends IntegrationTestCase
         $second = json_decode($aliceArchive['analytics_person_000002.json']->getContent(), true, flags: JSON_THROW_ON_ERROR);
         self::assertCount(500, $first);
         self::assertCount(2, $second);
-        self::assertSame('alice_action', $first[0]['name']);
+        self::assertSame(array_fill(0, 500, 'alice_action'), array_column($first, 'name'));
+        self::assertSame('alice_last_action', $second[0]['name']);
         self::assertSame('chat', $second[1]['page']);
         self::assertSame(['room' => 'mine'], $second[1]['params']);
         self::assertSame('2001:db8::1', $second[1]['address']);
@@ -269,10 +286,20 @@ final class DataExportTest extends IntegrationTestCase
         self::assertSame('bob_action', $bobPart[0]['name']);
         self::assertSame($aliceId, $bobPart[0]['subjectUserId']);
         self::assertStringNotContainsString('alice_action', $bobArchive['analytics_person_000001.json']->getContent());
+        foreach ([$second[0], $bobPart[0]] as $linkedAction) {
+            self::assertNull($linkedAction['page']);
+            self::assertNull($linkedAction['params']);
+        }
+        foreach ([...$first, ...$second, ...$bobPart] as $event) {
+            self::assertSame(
+                ['at', 'kind', 'name', 'page', 'params', 'address', 'sessionId', 'browserSessionId', 'subjectUserId'],
+                array_keys($event),
+            );
+        }
         foreach ([$aliceArchive, $bobArchive] as $archive) {
             foreach (new RecursiveIteratorIterator($archive) as $file) {
                 $contents = $file->getContent();
-                foreach ([...$guestSource, ...$bobSource, ...$launch] as $marker) {
+                foreach ([...$guestSource, ...$bobSource, ...$launch, ...$attemptMarkers] as $marker) {
                     self::assertStringNotContainsStringIgnoringCase($marker, $contents, $file->getFilename());
                 }
                 foreach ([
@@ -281,6 +308,9 @@ final class DataExportTest extends IntegrationTestCase
                     'utm_source', 'utm_medium', 'utm_campaign', 'utm_term', 'utm_content',
                     'acceptKey', 'accept_key', 'nodeId', 'node_id', 'runKey', 'run_key',
                     'lastPresentTs', 'last_present_ts', 'endedByTs', 'ended_by_ts',
+                    'actionKey', 'action_key', 'pageKey', 'page_key', 'pageSessionId', 'page_session_id',
+                    'actorKind', 'actor_kind', 'userActionId', 'user_action_id',
+                    'payload', 'payloadJson', 'payload_json', 'payloadJsonId', 'payload_json_id', 'body',
                 ] as $field) {
                     self::assertStringNotContainsString('"' . $field . '"', $contents, $file->getFilename());
                 }
@@ -469,6 +499,97 @@ final class DataExportTest extends IntegrationTestCase
         self::assertSame($expected, array_values($stored));
 
         return $expected;
+    }
+
+    /**
+     * Stores two admitted actions, a guest attempt, an unconfirmed attempt, a refusal and standalone evidence.
+     *
+     * @param AnalyticsStore $store Analytics fixture writer
+     * @param int $sessionId Shared browser session
+     * @param int $aliceId Account whose copy includes the replayed action
+     * @param int $bobId Actor who acted on behalf of Alice
+     * @param string $aliceActionKey Key of Alice's replayed action
+     * @param string $bobActionKey Key of Bob's action for Alice
+     * @return list<string> Stored keys, excluded names and payload markers to look for in both archives
+     */
+    private function storeActionAttempts(
+        AnalyticsStore $store,
+        int $sessionId,
+        int $aliceId,
+        int $bobId,
+        string $aliceActionKey,
+        string $bobActionKey,
+    ): array {
+        $nodeId = 'export-action-test-node';
+        $acceptKey = 'action-tab-' . bin2hex(random_bytes(8));
+        $pageKey = bin2hex(random_bytes(16));
+        $guestKey = bin2hex(random_bytes(16));
+        $unconfirmedKey = bin2hex(random_bytes(16));
+        $refusedKey = bin2hex(random_bytes(16));
+        $evidenceOnlyKey = bin2hex(random_bytes(16));
+        $bodyMarker = 'unexported-action-body';
+        $roomMarker = 'attempt-only-room';
+        $attempts = [
+            [$guestKey, 'guest_attempt', AnalyticsActionActorKind::Guest, null, null, null, self::EVENT_MOMENT_MS - 1],
+            [$unconfirmedKey, 'unconfirmed_attempt', null, null, null, null, self::EVENT_MOMENT_MS],
+            [$refusedKey, 'refused_attempt', AnalyticsActionActorKind::Account, $aliceId, null, null, self::EVENT_MOMENT_MS],
+            [$aliceActionKey, 'alice_last_action', AnalyticsActionActorKind::Account, $aliceId, null, $aliceId, self::EVENT_MOMENT_MS + 1],
+            [$bobActionKey, 'bob_action', AnalyticsActionActorKind::Takeover, $bobId, $aliceId, $bobId, self::EVENT_MOMENT_MS + 503],
+        ];
+        $store->openWsConnection($acceptKey, null, self::EVENT_MOMENT_MS - 2);
+        $store->attachWsConnection($acceptKey, $sessionId, self::EVENT_MOMENT_MS - 2);
+
+        $expected = [];
+        foreach ($attempts as [$key, $name, $kind, $userId, $subjectId, $admittedActorId, $ts]) {
+            self::assertNotNull($store->insertUserAction($nodeId, $key, $acceptKey, $pageKey, $name, ['message' => $bodyMarker], $ts));
+            if ($kind !== null) {
+                $store->insertActionActor(new AnalyticsActionActor($key, $kind, $userId, $subjectId, $ts));
+            }
+            $expected[] = [
+                $key, $name, $pageKey, $pageKey, $roomMarker, $bodyMarker, $kind?->value,
+                $userId === null ? null : (string)$userId,
+                $subjectId === null ? null : (string)$subjectId,
+                $admittedActorId === null ? null : (string)$admittedActorId,
+            ];
+        }
+        // The opening reaches the store after its attempts, on the same connection.
+        self::assertNotNull($store->openPageSession($nodeId, $pageKey, $acceptKey, 'chat', ['room' => $roomMarker], self::EVENT_MOMENT_MS - 2));
+        $store->insertActionActor(new AnalyticsActionActor(
+            $evidenceOnlyKey, AnalyticsActionActorKind::Account, $bobId, null, self::EVENT_MOMENT_MS + 504,
+        ));
+
+        $stored = Database::sql(
+            'SELECT LOWER(HEX(a.`action_key`)), n.`name`, LOWER(HEX(a.`page_key`)), LOWER(HEX(p.`session_key`)),
+                JSON_UNQUOTE(JSON_EXTRACT(pp.`params_json`, "$.room")) AS `room`,
+                JSON_UNQUOTE(JSON_EXTRACT(b.`payload_json`, "$.message")) AS `message`,
+                w.`actor_kind`, w.`user_id`, w.`subject_user_id`, e.`user_id` AS `admitted_actor_id`
+             FROM `hilos_analytics_user_action` a
+             JOIN `hilos_analytics_ws_connection` c ON c.`id` = a.`ws_connection_id`
+             JOIN `hilos_analytics_action_name` n ON n.`id` = a.`action_name_id`
+             JOIN `hilos_analytics_page_session` p ON p.`id` = a.`page_session_id` AND p.`ws_connection_id` = c.`id`
+             JOIN `hilos_analytics_page_params` pp ON pp.`id` = p.`page_params_id`
+             JOIN `hilos_analytics_payload_json` b ON b.`id` = a.`payload_json_id`
+             LEFT JOIN `hilos_analytics_user_action_actor` w ON w.`action_key` = a.`action_key`
+             LEFT JOIN `hilos_analytics_person_event` e ON e.`action_key` = a.`action_key`
+             WHERE c.`browser_session_id` = ? AND c.`accept_key` = ? ORDER BY a.`id`',
+            [$sessionId, $acceptKey],
+        )->rows();
+        self::assertSame($expected, array_map(array_values(...), $stored));
+
+        $evidenceOnly = Database::sql(
+            'SELECT w.`actor_kind`, w.`user_id`, a.`id` AS `attempt_id`, e.`id` AS `event_id`
+             FROM `hilos_analytics_user_action_actor` w
+             LEFT JOIN `hilos_analytics_user_action` a ON a.`action_key` = w.`action_key`
+             LEFT JOIN `hilos_analytics_person_event` e ON e.`action_key` = w.`action_key`
+             WHERE w.`action_key` = UNHEX(?)',
+            [$evidenceOnlyKey],
+        )->rows();
+        self::assertSame([['account', (string)$bobId, null, null]], array_map(array_values(...), $evidenceOnly));
+
+        return [
+            $acceptKey, $pageKey, $aliceActionKey, $bobActionKey, $evidenceOnlyKey, $bodyMarker, $roomMarker,
+            $guestKey, 'guest_attempt', $unconfirmedKey, 'unconfirmed_attempt', $refusedKey, 'refused_attempt',
+        ];
     }
 
     /**

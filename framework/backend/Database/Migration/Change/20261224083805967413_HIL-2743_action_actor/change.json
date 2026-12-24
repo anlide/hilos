@@ -1,0 +1,19 @@
+{
+    "format": 1,
+    "id": "20261224083805967413_HIL-2743_action_actor",
+    "parts": [
+        {
+            "unit": "analytics",
+            "up": "analytics.sql",
+            "down": "analytics_down.sql",
+            "requires": [
+                {
+                    "changeId": "20261224043202952646_HIL-2742_ws_run_end",
+                    "unit": "analytics"
+                }
+            ],
+            "afterStubUpSha256": "5926ec6e4a90439e500a4df5172531456e74d8b001db036ae6639afaf155e35e",
+            "afterStubDownSha256": "050c4b4e6deb7846ff0ab2ac32b4ec8e6366f6fd3a4681b464ecb6a423e7b046"
+        }
+    ]
+}

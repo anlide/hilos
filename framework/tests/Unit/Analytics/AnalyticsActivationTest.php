@@ -315,6 +315,17 @@ final class AnalyticsActivationTest extends TestCase
         AnalyticsActivationHilos::initAnalytics();
     }
 
+    public function testCollectorInitializationRefusesAMissingFeatureBeforeCreatingTheCollector(): void
+    {
+        $this->expectException(IncompleteFeatureActivationException::class);
+        $this->expectExceptionMessage('Hilos::initAnalytics() needs HilosFeature::ANALYTICS');
+        try {
+            AnalyticsActivationPageOnlyHilos::initAnalytics();
+        } finally {
+            self::assertNull(Hilos::$ac);
+        }
+    }
+
     /** @throws IncompleteFeatureActivationException When the current revision drops the declaration */
     public function testOnlyTheCurrentPrivacyRevisionCounts(): void
     {

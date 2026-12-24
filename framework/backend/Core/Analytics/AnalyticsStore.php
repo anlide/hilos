@@ -651,7 +651,10 @@ final class AnalyticsStore
 
     /**
      * Opens the page named by its process key. The source sends a separate close for the previous page.
+     * Connects waiting attempts to the stored opening on their connection.
+     * Buffers presence when the frame matches the stored connection and opening moment.
      *
+     * @param string $nodeId Node whose file carried the opening
      * @param string $key Page session key
      * @param string $acceptKey WebSocket accept key
      * @param string $pageName Page name
@@ -660,7 +663,7 @@ final class AnalyticsStore
      * @return ?int Page session id, or null when its connection is unknown
      * @throws DatabaseException When a statement fails
      */
-    public function openPageSession(string $key, string $acceptKey, string $pageName, ?array $params, int $ts): ?int
+    public function openPageSession(string $nodeId, string $key, string $acceptKey, string $pageName, ?array $params, int $ts): ?int
     {
         $connectionId = $this->findWsConnection($acceptKey);
         if ($connectionId === null) {
@@ -674,6 +677,20 @@ final class AnalyticsStore
             [$key, $connectionId, $this->ensurePage($pageName, $ts), $this->ensurePageParams($params, $ts), $ts],
         );
         $id = Database::lastInsertId();
+        // A no-op upsert returns the stored id. Check the source pair before counting a repeat.
+        if (Database::affectedRows() === 1 || Database::sql(
+            'SELECT `id` FROM `hilos_analytics_page_session` WHERE `id` = ? AND `ws_connection_id` = ? AND `opened_ts` = ?',
+            [$id, $connectionId, $ts],
+        )->row() !== null) {
+            $this->addConnectionPresence($nodeId, $acceptKey, $ts);
+        }
+        Database::sql(
+            'UPDATE `hilos_analytics_page_session` p
+             JOIN `hilos_analytics_user_action` a ON a.`page_key` = p.`session_key` AND a.`ws_connection_id` = p.`ws_connection_id`
+             SET a.`page_session_id` = p.`id`
+             WHERE p.`id` = ? AND a.`page_session_id` IS NULL',
+            [$id],
+        );
         $this->cache->pageSessions[$key] = $id;
         return $id;
     }
@@ -710,32 +727,49 @@ final class AnalyticsStore
 
     /**
      * Writes a keyed user action and connects agent responses that reached the writer first.
+     * Saves the captured page key even if the opening on this connection has yet to arrive.
+     * Buffers presence when the frame matches the stored connection and receipt moment.
      *
+     * @param string $nodeId Node whose file carried the action
      * @param string $key User action key
      * @param string $acceptKey WebSocket accept key
-     * @param ?string $pageKey Current page session key, or null
+     * @param ?string $pageKey Page session key at receipt, or null when no page was open
      * @param string $actionName Client action name
      * @param ?array<string, mixed> $payload Masked action payload
      * @param int $ts Action moment in milliseconds
      * @return ?int Action row id, or null when the connection is unknown
      * @throws DatabaseException When a statement fails
      */
-    public function insertUserAction(string $key, string $acceptKey, ?string $pageKey, string $actionName, ?array $payload, int $ts): ?int
-    {
+    public function insertUserAction(
+        string $nodeId,
+        string $key,
+        string $acceptKey,
+        ?string $pageKey,
+        string $actionName,
+        ?array $payload,
+        int $ts,
+    ): ?int {
         $connectionId = $this->findWsConnection($acceptKey);
         if ($connectionId === null) {
             return null;
         }
         Database::sql(
             'INSERT INTO `hilos_analytics_user_action`
-                (`action_key`, `ws_connection_id`, `page_session_id`, `action_name_id`, `payload_json_id`, `created_ts`)
-             VALUES (UNHEX(?), ?, ?, ?, ?, ?)
+                (`action_key`, `ws_connection_id`, `page_key`, `page_session_id`, `action_name_id`, `payload_json_id`, `created_ts`)
+             VALUES (UNHEX(?), ?, UNHEX(?),
+                (SELECT `id` FROM `hilos_analytics_page_session` WHERE `session_key` = UNHEX(?) AND `ws_connection_id` = ?), ?, ?, ?)
              ON DUPLICATE KEY UPDATE `id` = LAST_INSERT_ID(`id`)',
-            [$key, $connectionId, $pageKey === null ? null : $this->findPageSession($pageKey),
+            [$key, $connectionId, $pageKey, $pageKey, $connectionId,
                 $this->ensureNamedDictionaryValue($actionName, 'hilos_analytics_action_name', $this->cache->actionNameIds, $ts),
                 $this->ensurePayloadJson($payload, $ts), $ts],
         );
         $id = Database::lastInsertId();
+        if (Database::affectedRows() === 1 || Database::sql(
+            'SELECT `id` FROM `hilos_analytics_user_action` WHERE `id` = ? AND `ws_connection_id` = ? AND `created_ts` = ?',
+            [$id, $connectionId, $ts],
+        )->row() !== null) {
+            $this->addConnectionPresence($nodeId, $acceptKey, $ts);
+        }
         Database::sql(
             'UPDATE `hilos_analytics_agent_user_action` SET `user_action_id` = ?
              WHERE `user_action_key` = UNHEX(?) AND `user_action_id` IS NULL',
@@ -745,7 +779,29 @@ final class AnalyticsStore
     }
 
     /**
-     * Writes an event under the authenticated actor, without a foreign key to the user row.
+     * Writes evidence independently of the attempt and keeps the earliest confirmation moment.
+     *
+     * @param AnalyticsActionActor $actor Evidence validated by the journal loader
+     * @throws DatabaseException When the insert fails
+     */
+    public function insertActionActor(AnalyticsActionActor $actor): void
+    {
+        // Compare the original kind and both ids before clearing the ids on a conflict.
+        Database::sql(
+            'INSERT INTO `hilos_analytics_user_action_actor` (`action_key`, `actor_kind`, `user_id`, `subject_user_id`, `created_ts`)
+             VALUES (UNHEX(?), ?, ?, ?, ?)
+             ON DUPLICATE KEY UPDATE
+                 `actor_kind` = IF(`actor_kind` = VALUES(`actor_kind`)
+                     AND (`user_id` <=> VALUES(`user_id`)) AND (`subject_user_id` <=> VALUES(`subject_user_id`)), `actor_kind`, ?),
+                 `user_id` = IF(`actor_kind` = VALUES(`actor_kind`), `user_id`, NULL),
+                 `subject_user_id` = IF(`actor_kind` = VALUES(`actor_kind`), `subject_user_id`, NULL),
+                 `created_ts` = LEAST(`created_ts`, VALUES(`created_ts`))',
+            [$actor->actionKey, $actor->actorKind->value, $actor->userId, $actor->subjectUserId, $actor->ts, 'conflict'],
+        );
+    }
+
+    /**
+     * Writes an event under the authenticated actor, keeping the original row on a keyed repeat.
      *
      * @param AnalyticsPersonEvent $event Event validated by the journal loader
      * @throws DatabaseException When a statement fails
@@ -763,10 +819,11 @@ final class AnalyticsStore
         Database::sql(
             'INSERT INTO `hilos_analytics_person_event`
                 (`user_id`, `subject_user_id`, `session_id`, `browser_session_id`, `event_kind`,
-                 `action_name_id`, `page_id`, `page_params_id`, `ipv4`, `ipv6`, `created_ts`)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, UNHEX(?), ?)',
+                 `action_name_id`, `page_id`, `page_params_id`, `ipv4`, `ipv6`, `created_ts`, `action_key`)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, UNHEX(?), ?, UNHEX(?))
+             ON DUPLICATE KEY UPDATE `id` = `id`',
             [$event->userId, $event->subjectUserId, $event->sessionId, $browserSessionId, $event->eventKind,
-                $actionNameId, $pageId, $pageParamsId, $ip->ipv4, $ip->ipv6Hex, $event->ts],
+                $actionNameId, $pageId, $pageParamsId, $ip->ipv4, $ip->ipv6Hex, $event->ts, $event->actionKey],
         );
     }
 

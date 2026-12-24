@@ -41,6 +41,7 @@ use Hilos\TruthSource\RtTruthSourceRegistry;
 final class AnalyticsBrowserSessionPageIntegrationTest extends IntegrationTestCase
 {
     private const string OWNER = 'analytics-page-test';
+    private const string NODE_ID = 'analytics-browser-session-test-node';
     private const string USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/128.0.0.0 Safari/537.36';
     private const array CLEANUP_ORDER = [
         'hilos_analytics_user_action', 'hilos_analytics_page_session', 'hilos_analytics_ws_connection',
@@ -111,15 +112,15 @@ final class AnalyticsBrowserSessionPageIntegrationTest extends IntegrationTestCa
         $other = $this->browserSession('other-session-token');
         $this->store->openWsConnection('private-accept-key', '192.0.2.123', 100);
         $this->store->attachWsConnection('private-accept-key', $id, 100);
-        $this->store->openPageSession(str_repeat('a', 32), 'private-accept-key', 'profile', ['private' => 'route-secret'], 100);
-        $late = $this->store->insertUserAction(str_repeat('b', 32), 'private-accept-key', str_repeat('a', 32),
+        $this->store->openPageSession(self::NODE_ID, str_repeat('a', 32), 'private-accept-key', 'profile', ['private' => 'route-secret'], 100);
+        $late = $this->store->insertUserAction(self::NODE_ID, str_repeat('b', 32), 'private-accept-key', str_repeat('a', 32),
             'rename', ['private' => 'legacy-body-secret'], 300);
-        $early = $this->store->insertUserAction(str_repeat('c', 32), 'private-accept-key', null, 'sign_in', null, 200);
+        $early = $this->store->insertUserAction(self::NODE_ID, str_repeat('c', 32), 'private-accept-key', null, 'sign_in', null, 200);
         $this->store->openWsConnection('other-accept-key', null, 100);
         $this->store->attachWsConnection('other-accept-key', $other, 100);
-        $this->store->insertUserAction(str_repeat('d', 32), 'other-accept-key', null, 'other_action', null, 150);
+        $this->store->insertUserAction(self::NODE_ID, str_repeat('d', 32), 'other-accept-key', null, 'other_action', null, 150);
         $this->store->openWsConnection('unattached-accept-key', null, 100);
-        $this->store->insertUserAction(str_repeat('e', 32), 'unattached-accept-key', null, 'unattached_action', null, 150);
+        $this->store->insertUserAction(self::NODE_ID, str_repeat('e', 32), 'unattached-accept-key', null, 'unattached_action', null, 150);
         $this->store->renameBrowserSession('private-session-token', 'renamed-session-token', 400);
 
         $response = $this->subscribe('analytics-admin', $id);
@@ -202,7 +203,7 @@ final class AnalyticsBrowserSessionPageIntegrationTest extends IntegrationTestCa
         $id = $this->browserSession('private-session-token', $this->user('Private account'), self::USER_AGENT);
         $this->store->openWsConnection('private-accept-key', '192.0.2.123', 100);
         $this->store->attachWsConnection('private-accept-key', $id, 100);
-        $actionId = $this->store->insertUserAction(str_repeat('f', 32), 'private-accept-key', null,
+        $actionId = $this->store->insertUserAction(self::NODE_ID, str_repeat('f', 32), 'private-accept-key', null,
             'private_action', ['private' => 'legacy-body-secret'], 200);
         $this->connect('analytics-viewer', $this->user('Viewer'));
         $this->connect('analytics-anonymous', null);

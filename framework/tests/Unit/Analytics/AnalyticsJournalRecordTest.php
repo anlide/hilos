@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Unit\Analytics;
 
+use Hilos\Core\Analytics\AnalyticsActionActor;
+use Hilos\Core\Analytics\AnalyticsActionActorKind;
 use Hilos\Core\Analytics\AnalyticsJournalRecord;
 use Hilos\Core\Analytics\AnalyticsLossCount;
 use Hilos\Core\Analytics\AnalyticsLossReason;
@@ -50,7 +52,29 @@ final class AnalyticsJournalRecordTest extends TestCase
         self::assertTrue(AnalyticsJournalRecord::isEvent(AnalyticsJournalRecord::TYPE_WS_CONNECTION_OPEN));
         self::assertTrue(AnalyticsJournalRecord::isEvent(AnalyticsJournalRecord::TYPE_BROWSER_ENTRY));
         self::assertTrue(AnalyticsJournalRecord::isEvent(AnalyticsJournalRecord::TYPE_SETTING_CHANGE));
+        self::assertTrue(AnalyticsJournalRecord::isEvent(AnalyticsJournalRecord::TYPE_ACTION_ACTOR));
         self::assertTrue(AnalyticsJournalRecord::isEvent(AnalyticsJournalRecord::TYPE_WS_RUN_END));
+    }
+
+    public function testActionActorEvidenceEncodesOnlyTheAttemptKeyActorAndMoment(): void
+    {
+        $key = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+        foreach ([
+            [AnalyticsActionActorKind::Guest, 'guest', null, null],
+            [AnalyticsActionActorKind::Account, 'account', 42, null],
+            [AnalyticsActionActorKind::Takeover, 'takeover', 42, 17],
+        ] as [$kind, $wireKind, $userId, $subjectUserId]) {
+            $record = AnalyticsJournalRecord::actionActor(new AnalyticsActionActor($key, $kind, $userId, $subjectUserId, -10));
+            $line = AnalyticsJournalRecord::encode($record);
+            self::assertNotNull($line);
+            self::assertSame(
+                [
+                    't' => 'action_actor', 'actionKey' => $key, 'actorKind' => $wireKind,
+                    'userId' => $userId, 'subjectUserId' => $subjectUserId, 'ts' => -10,
+                ],
+                json_decode($line, true, flags: JSON_THROW_ON_ERROR),
+            );
+        }
     }
 
     public function testAnOpeningNamesTheLaunchOfItsMasterOnlyWhenItIsKnown(): void

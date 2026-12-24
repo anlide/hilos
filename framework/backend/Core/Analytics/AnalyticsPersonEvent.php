@@ -36,6 +36,7 @@ final readonly class AnalyticsPersonEvent
      * @param ?array<string, mixed> $params Page route parameters, or null
      * @param ?string $ip Client address, or null
      * @param int $ts Event moment in milliseconds
+     * @param ?string $actionKey Source attempt key for an action event, or null
      */
     public function __construct(
         public ?string $sessionToken,
@@ -48,6 +49,7 @@ final readonly class AnalyticsPersonEvent
         public ?array $params,
         public ?string $ip,
         public int $ts,
+        public ?string $actionKey = null,
     ) {
     }
 }

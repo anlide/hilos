@@ -86,6 +86,7 @@ final class FrameworkTablesWithoutEntity implements TablesWithoutEntityProvider
             'hilos_analytics_worker_session' => ['started_ts', 'stopped_ts'],
             'hilos_analytics_agent_session' => ['started_ts', 'stopped_ts'],
             'hilos_analytics_user_action' => ['created_ts'],
+            'hilos_analytics_user_action_actor' => ['created_ts'],
             'hilos_analytics_agent_user_action' => ['created_ts'],
             'hilos_analytics_agent_system_signal' => ['created_ts'],
             'hilos_analytics_agent_cron_signal' => ['created_ts'],
@@ -198,6 +199,7 @@ final class FrameworkTablesWithoutEntity implements TablesWithoutEntityProvider
             'hilos_analytics_worker_session' => [],
             'hilos_analytics_agent_session' => [],
             'hilos_analytics_user_action' => [],
+            'hilos_analytics_user_action_actor' => AnonymizationStrategy::PURGE,
             'hilos_analytics_agent_user_action' => [],
             'hilos_analytics_agent_system_signal' => [],
             'hilos_analytics_agent_cron_signal' => [],
@@ -314,7 +316,7 @@ final class FrameworkTablesWithoutEntity implements TablesWithoutEntityProvider
                 'started_ts',
                 'stopped_ts',
             ],
-            // `action_key` is a random name a process drew in memory for one action, nothing more.
+            // `action_key` names one action and `page_key` names one page opening. Both are random keys.
             'hilos_analytics_user_action' => [
                 'id',
                 'action_key',
@@ -323,7 +325,9 @@ final class FrameworkTablesWithoutEntity implements TablesWithoutEntityProvider
                 'action_name_id',
                 'payload_json_id',
                 'created_ts',
+                'page_key',
             ],
+            'hilos_analytics_user_action_actor' => [],
             // `user_action_key` repeats the random name of the action it answers, nothing more.
             'hilos_analytics_agent_user_action' => [
                 'id',

@@ -5,6 +5,8 @@ declare(strict_types=1);
 namespace Hilos\Tests\Integration;
 
 use Hilos\Constants\TimeConstants;
+use Hilos\Core\Analytics\AnalyticsActionActor;
+use Hilos\Core\Analytics\AnalyticsActionActorKind;
 use Hilos\Core\Analytics\AnalyticsApiRequest;
 use Hilos\Core\Analytics\AnalyticsBrowserEntry;
 use Hilos\Core\Analytics\AnalyticsCollector;
@@ -23,6 +25,7 @@ use Hilos\HilosException;
 use Hilos\Runtime\State\Item\HilosClusterNode;
 use Hilos\Tests\Unit\WebSocketClientTestProbe;
 use PHPUnit\Framework\Attributes\DataProvider;
+use PHPUnit\Framework\Attributes\TestWith;
 
 /**
  * The writer's half of the analytics journal: a ready file loaded into the analytics tables (HIL-1154).
@@ -45,6 +48,8 @@ final class AnalyticsJournalLoaderIntegrationTest extends AnalyticsSchemaIntegra
     private const int STARTED_TS = 1_700_000_000_000;
 
     private const string ACTION_KEY = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+
+    private const string OTHER_ACTION_KEY = 'ffffffffffffffffffffffffffffffff';
 
     private const string REQUEST_KEY = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
 
@@ -97,10 +102,13 @@ final class AnalyticsJournalLoaderIntegrationTest extends AnalyticsSchemaIntegra
             AnalyticsJournalRecord::workerSessionStop(self::WORKER_KEY, self::STARTED_TS + 9),
             $this->browserEntry(self::ENTRY_KEY, self::ACCEPT_KEY, self::STARTED_TS + 10),
             $this->settingChange(self::STARTED_TS + 11),
+            AnalyticsJournalRecord::actionActor(new AnalyticsActionActor(
+                self::ACTION_KEY, AnalyticsActionActorKind::Account, 42, null, self::STARTED_TS + 12,
+            )),
         ]);
 
         $this->assertFalse($outcome->alreadyLoaded);
-        $this->assertSame(13, $outcome->recordCount);
+        $this->assertSame(14, $outcome->recordCount);
         $this->assertSame([], $outcome->skipped);
 
         $this->assertSame(
@@ -155,7 +163,8 @@ final class AnalyticsJournalLoaderIntegrationTest extends AnalyticsSchemaIntegra
             [[self::CHANGE_KEY, 'site.title', 'update', (string)(self::STARTED_TS + 11)]],
             $this->settingChanges(),
         );
-        $this->assertSame([[self::NODE, $this->lastFileName(), '13']], $this->rows(
+        $this->assertSame([[self::ACTION_KEY, 'account', '42', null, (string)(self::STARTED_TS + 12)]], $this->actionActors());
+        $this->assertSame([[self::NODE, $this->lastFileName(), '14']], $this->rows(
             'SELECT `node_id`, `file_name`, `record_count` FROM `hilos_analytics_journal_file`',
         ));
     }
@@ -346,6 +355,388 @@ final class AnalyticsJournalLoaderIntegrationTest extends AnalyticsSchemaIntegra
         );
     }
 
+    public function testAttemptsAndTheirEvidenceMeetByKeyAfterAWriterRestart(): void
+    {
+        $actionTs = self::STARTED_TS + 2;
+        $otherPageKey = '88888888888888888888888888888888';
+        $otherPage = AnalyticsJournalRecord::pageSessionOpen($otherPageKey, self::OTHER_ACCEPT_KEY, 'chat', null, $actionTs - 1);
+        $file = 'actions.jsonl';
+        $firstFile = $this->lines([
+            AnalyticsJournalRecord::journal(self::NODE, self::STARTED_TS),
+            ...$this->sessions(),
+            AnalyticsJournalRecord::wsConnectionOpen(self::ACCEPT_KEY, null, self::STARTED_TS, self::RUN_KEY),
+            AnalyticsJournalRecord::pageSessionOpen(self::PAGE_KEY, self::ACCEPT_KEY, 'chat', null, self::STARTED_TS + 1),
+            AnalyticsJournalRecord::userAction(self::ACTION_KEY, self::ACCEPT_KEY, self::PAGE_KEY, 'send', null, $actionTs),
+            AnalyticsJournalRecord::personEvent(new AnalyticsPersonEvent(
+                self::TOKEN, 43, null, 7, AnalyticsPersonEvent::ACTION, 'send', null, null, null, $actionTs + 5, self::ACTION_KEY,
+            )),
+            AnalyticsJournalRecord::actionActor(new AnalyticsActionActor(
+                self::OTHER_ACTION_KEY, AnalyticsActionActorKind::Takeover, 71, 72, $actionTs + 3,
+            )),
+            AnalyticsJournalRecord::agentUserAction(self::AGENT_KEY, self::OTHER_ACTION_KEY, 'send', null, $actionTs + 6),
+        ]);
+        $first = $this->loader()->load(self::NODE, $file, $firstFile);
+        $this->assertFalse($first->alreadyLoaded);
+        $this->assertSame([], $first->skipped);
+        $accountAttempt = [self::ACTION_KEY, self::ACCEPT_KEY, self::PAGE_KEY, 'send', (string)$actionTs];
+        $this->assertSame([[...$accountAttempt, null, null, null, null]], $this->actionAttempts());
+        $this->assertSame([[self::OTHER_ACTION_KEY, 'takeover', '71', '72', (string)($actionTs + 3)]], $this->actionActors());
+        $this->assertSame([[null]], $this->rows('SELECT `user_action_id` FROM `hilos_analytics_agent_user_action`'));
+
+        $secondFile = $this->lines([
+            AnalyticsJournalRecord::journal(self::OTHER_NODE, self::STARTED_TS),
+            AnalyticsJournalRecord::wsConnectionOpen(self::OTHER_ACCEPT_KEY, null, self::STARTED_TS, self::OTHER_RUN_KEY),
+            AnalyticsJournalRecord::userAction(self::OTHER_ACTION_KEY, self::OTHER_ACCEPT_KEY, $otherPageKey, 'send', null, $actionTs),
+            AnalyticsJournalRecord::actionActor(new AnalyticsActionActor(
+                self::ACTION_KEY, AnalyticsActionActorKind::Account, 42, null, $actionTs + 4,
+            )),
+            AnalyticsJournalRecord::personEvent(new AnalyticsPersonEvent(
+                null, 71, 72, 8, AnalyticsPersonEvent::ACTION, 'send', null, null, null, $actionTs + 7, self::OTHER_ACTION_KEY,
+            )),
+            AnalyticsJournalRecord::agentUserAction(self::AGENT_KEY, self::ACTION_KEY, 'send', null, $actionTs + 8),
+        ]);
+        $writer = $this->loader();
+        $second = $writer->load(self::OTHER_NODE, $file, $secondFile);
+        $this->assertFalse($second->alreadyLoaded);
+        $this->assertSame([], $second->skipped);
+        $attempts = [
+            [...$accountAttempt, 'account', '42', null, (string)($actionTs + 4)],
+            [self::OTHER_ACTION_KEY, self::OTHER_ACCEPT_KEY, null, 'send', (string)$actionTs, 'takeover', '71', '72', (string)($actionTs + 3)],
+        ];
+        $personalActions = [
+            [self::ACTION_KEY, '43', null, 'send', (string)($actionTs + 5)],
+            [self::OTHER_ACTION_KEY, '71', '72', 'send', (string)($actionTs + 7)],
+        ];
+        $this->assertSame($attempts, $this->actionAttempts());
+        $this->assertSame($personalActions, $this->personalActions());
+        $attemptIds = $this->rows('SELECT `id` FROM `hilos_analytics_user_action` ORDER BY `action_key`');
+        $personEventIds = $this->rows('SELECT `id` FROM `hilos_analytics_person_event` ORDER BY `action_key`');
+        $agentLinks = 'SELECT LOWER(HEX(f.`user_action_key`)), f.`user_action_id`
+            FROM `hilos_analytics_agent_user_action` f ORDER BY f.`user_action_key`, f.`id`';
+        [$accountLink, $takeoverLink] = [[self::ACTION_KEY, $attemptIds[0][0]], [self::OTHER_ACTION_KEY, $attemptIds[1][0]]];
+        $this->assertSame([$accountLink, $takeoverLink], $this->rows($agentLinks));
+
+        $accountPage = [self::ACTION_KEY, self::ACCEPT_KEY, self::PAGE_KEY, self::PAGE_KEY, (string)$actionTs];
+        $this->assertSame([
+            $accountPage,
+            [self::OTHER_ACTION_KEY, self::OTHER_ACCEPT_KEY, $otherPageKey, null, (string)$actionTs],
+        ], $this->attemptPages());
+        $pageFile = $this->lines([$otherPage]);
+        $opened = $writer->load(self::OTHER_NODE, 'late-page.jsonl', $pageFile);
+        $this->assertFalse($opened->alreadyLoaded);
+        $this->assertSame([], $opened->skipped);
+        $attempts[1][2] = $otherPageKey;
+        $this->assertSame($attempts, $this->actionAttempts());
+
+        $this->assertTrue($writer->load(self::NODE, $file, $firstFile)->alreadyLoaded);
+        $this->assertTrue($writer->load(self::OTHER_NODE, $file, $secondFile)->alreadyLoaded);
+        $this->assertTrue($writer->load(self::OTHER_NODE, 'late-page.jsonl', $pageFile)->alreadyLoaded);
+        $this->assertSame([$accountLink, $takeoverLink], $this->rows($agentLinks));
+        $this->assertFalse($writer->load(self::NODE, 'actions-copy.jsonl', $firstFile)->alreadyLoaded);
+        $this->assertFalse($writer->load(self::OTHER_NODE, 'actions-copy.jsonl', $secondFile)->alreadyLoaded);
+        $this->assertFalse($writer->load(self::OTHER_NODE, 'late-page-copy.jsonl', $pageFile)->alreadyLoaded);
+
+        // A later copy can bring different facts under the same keys. The first attempt and personal event stay put.
+        $this->load([
+            AnalyticsJournalRecord::userAction(self::ACTION_KEY, self::ACCEPT_KEY, null, 'save', null, $actionTs - 1),
+            AnalyticsJournalRecord::personEvent(new AnalyticsPersonEvent(
+                self::TOKEN, 44, null, 9, AnalyticsPersonEvent::ACTION, 'save', null, null, null, $actionTs + 9, self::ACTION_KEY,
+            )),
+        ], $writer);
+        $this->assertSame($attempts, $this->actionAttempts());
+        $this->assertSame([
+            $accountPage,
+            [self::OTHER_ACTION_KEY, self::OTHER_ACCEPT_KEY, $otherPageKey, $otherPageKey, (string)$actionTs],
+        ], $this->attemptPages());
+        $this->assertSame($personalActions, $this->personalActions());
+        $this->assertSame($attemptIds, $this->rows('SELECT `id` FROM `hilos_analytics_user_action` ORDER BY `action_key`'));
+        $this->assertSame($personEventIds, $this->rows('SELECT `id` FROM `hilos_analytics_person_event` ORDER BY `action_key`'));
+        $this->assertSame([$accountLink, $accountLink, $takeoverLink, $takeoverLink], $this->rows($agentLinks));
+        $this->assertSame([
+            [self::ACCEPT_KEY, null, (string)self::STARTED_TS, null, self::NODE, self::RUN_KEY, (string)$actionTs],
+            [self::OTHER_ACCEPT_KEY, null, (string)self::STARTED_TS, null, self::OTHER_NODE, self::OTHER_RUN_KEY, (string)$actionTs],
+        ], $this->connections());
+        $this->assertSame([
+            [self::NODE, $file, '8'],
+            [self::OTHER_NODE, $file, '5'],
+            [self::OTHER_NODE, 'late-page.jsonl', '1'],
+            [self::NODE, 'actions-copy.jsonl', '8'],
+            [self::OTHER_NODE, 'actions-copy.jsonl', '5'],
+            [self::OTHER_NODE, 'late-page-copy.jsonl', '1'],
+            [self::NODE, $this->lastFileName(), '2'],
+        ], $this->rows('SELECT `node_id`, `file_name`, `record_count` FROM `hilos_analytics_journal_file` ORDER BY `id`'));
+    }
+
+    public function testAttemptsKeepTheirOriginalPageOpeningOnTheirOwnConnection(): void
+    {
+        $ts = self::STARTED_TS;
+        $nextPageKey = '88888888888888888888888888888888';
+        $nextActionKey = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
+        $unpagedActionKey = 'cccccccccccccccccccccccccccccccc';
+        $warmActionKey = 'dddddddddddddddddddddddddddddddd';
+        $coldActionKey = 'eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee';
+        $writer = $this->loader();
+        $this->assertSame([], $this->load([
+            AnalyticsJournalRecord::wsConnectionOpen(self::ACCEPT_KEY, null, $ts, self::RUN_KEY),
+            AnalyticsJournalRecord::wsConnectionOpen(self::OTHER_ACCEPT_KEY, null, $ts, self::RUN_KEY),
+            AnalyticsJournalRecord::wsConnectionAttach(self::ACCEPT_KEY, self::TOKEN, null, null, $ts),
+            AnalyticsJournalRecord::wsConnectionAttach(self::OTHER_ACCEPT_KEY, self::TOKEN, null, null, $ts),
+            AnalyticsJournalRecord::userAction($unpagedActionKey, self::ACCEPT_KEY, null, 'send', null, $ts + 1),
+            AnalyticsJournalRecord::userAction(self::ACTION_KEY, self::ACCEPT_KEY, self::PAGE_KEY, 'send', null, $ts + 5),
+        ], $writer)->skipped);
+        $this->assertSame([[self::TOKEN], [self::TOKEN]], $this->rows(
+            'SELECT b.`session_token` FROM `hilos_analytics_ws_connection` c
+             JOIN `hilos_analytics_browser_session` b ON b.`id` = c.`browser_session_id`',
+        ));
+        $waiting = [self::ACTION_KEY, self::ACCEPT_KEY, self::PAGE_KEY, null, (string)($ts + 5)];
+        $unpaged = [$unpagedActionKey, self::ACCEPT_KEY, null, null, (string)($ts + 1)];
+        $this->assertSame([$waiting, $unpaged], $this->attemptPages());
+        $initialPresence = [[self::ACCEPT_KEY, (string)($ts + 5)], [self::OTHER_ACCEPT_KEY, (string)$ts]];
+        $this->assertSame($initialPresence, $this->presence());
+
+        $this->assertSame([], $this->load([
+            AnalyticsJournalRecord::actionActor(new AnalyticsActionActor(
+                self::ACTION_KEY, AnalyticsActionActorKind::Account, 42, null, $ts + 30,
+            )),
+            AnalyticsJournalRecord::personEvent(new AnalyticsPersonEvent(
+                self::TOKEN, 42, null, 7, AnalyticsPersonEvent::ACTION, 'send', null, null, null, $ts + 31, self::ACTION_KEY,
+            )),
+        ], $writer)->skipped);
+        $this->assertSame($initialPresence, $this->presence());
+        $this->assertSame([[self::ACTION_KEY, 'account', '42', null, (string)($ts + 30)]], $this->actionActors());
+        $this->assertSame([[self::ACTION_KEY, '42', null, 'send', (string)($ts + 31)]], $this->personalActions());
+        $this->assertSame([$waiting, $unpaged], $this->attemptPages());
+
+        $this->assertSame([], $this->load([
+            AnalyticsJournalRecord::pageSessionOpen($nextPageKey, self::ACCEPT_KEY, 'feed', null, $ts + 8),
+            AnalyticsJournalRecord::userAction($nextActionKey, self::ACCEPT_KEY, $nextPageKey, 'send', null, $ts + 9),
+        ], $writer)->skipped);
+        $next = [$nextActionKey, self::ACCEPT_KEY, $nextPageKey, $nextPageKey, (string)($ts + 9)];
+        $this->assertSame([$waiting, $next, $unpaged], $this->attemptPages());
+        $presenceAfterNextAction = [[self::ACCEPT_KEY, (string)($ts + 9)], [self::OTHER_ACCEPT_KEY, (string)$ts]];
+        $this->assertSame($presenceAfterNextAction, $this->presence());
+
+        $opening = AnalyticsJournalRecord::pageSessionOpen(self::PAGE_KEY, self::ACCEPT_KEY, 'chat', null, $ts + 4);
+        $this->assertSame([], $this->load([
+            $opening,
+            AnalyticsJournalRecord::pageSessionClose(self::PAGE_KEY, $ts + 7),
+        ], $writer)->skipped);
+        $original = [self::ACTION_KEY, self::ACCEPT_KEY, self::PAGE_KEY, self::PAGE_KEY, (string)($ts + 5)];
+        $this->assertSame([$original, $next, $unpaged], $this->attemptPages());
+        $this->assertSame($presenceAfterNextAction, $this->presence());
+
+        // A row written before page_key was added already had a page link.
+        Database::sql('INSERT INTO `hilos_analytics_user_action`
+                (`action_key`, `ws_connection_id`, `page_session_id`, `action_name_id`, `created_ts`)
+            SELECT UNHEX(?), `ws_connection_id`, `page_session_id`, `action_name_id`, ?
+            FROM `hilos_analytics_user_action` WHERE `action_key` = UNHEX(?)',
+            [self::OTHER_ACTION_KEY, $ts + 6, self::ACTION_KEY]);
+        $legacy = [self::OTHER_ACTION_KEY, self::ACCEPT_KEY, null, self::PAGE_KEY, (string)($ts + 6)];
+        $this->assertSame([$original, $next, $unpaged, $legacy], $this->attemptPages());
+
+        $this->assertSame([], $this->load([
+            AnalyticsJournalRecord::userAction($warmActionKey, self::OTHER_ACCEPT_KEY, self::PAGE_KEY, 'send', null, $ts + 10),
+        ], $writer)->skipped);
+        $warm = [$warmActionKey, self::OTHER_ACCEPT_KEY, self::PAGE_KEY, null, (string)($ts + 10)];
+        $this->assertSame([$original, $next, $unpaged, $warm, $legacy], $this->attemptPages());
+
+        $coldWriter = $this->loader();
+        $this->assertSame([], $this->load([
+            AnalyticsJournalRecord::userAction($coldActionKey, self::OTHER_ACCEPT_KEY, self::PAGE_KEY, 'send', null, $ts + 11),
+        ], $coldWriter)->skipped);
+        $cold = [$coldActionKey, self::OTHER_ACCEPT_KEY, self::PAGE_KEY, null, (string)($ts + 11)];
+        $attemptPages = [$original, $next, $unpaged, $warm, $cold, $legacy];
+        $this->assertSame($attemptPages, $this->attemptPages());
+
+        $this->assertSame([], $this->load([
+            $opening,
+            AnalyticsJournalRecord::userAction(self::ACTION_KEY, self::ACCEPT_KEY, $nextPageKey, 'send', null, $ts + 12),
+            AnalyticsJournalRecord::userAction($unpagedActionKey, self::ACCEPT_KEY, $nextPageKey, 'send', null, $ts + 13),
+            AnalyticsJournalRecord::userAction(self::OTHER_ACTION_KEY, self::ACCEPT_KEY, $nextPageKey, 'send', null, $ts + 14),
+        ], $writer)->skipped);
+        $this->assertSame($attemptPages, $this->attemptPages());
+        $this->assertSame([], $this->load([
+            AnalyticsJournalRecord::pageSessionOpen(self::PAGE_KEY, self::OTHER_ACCEPT_KEY, 'chat', null, $ts + 15),
+        ], $coldWriter)->skipped);
+        $this->assertSame($attemptPages, $this->attemptPages());
+        $this->assertSame([
+            [self::PAGE_KEY, self::ACCEPT_KEY, (string)($ts + 4), (string)($ts + 7)],
+            [$nextPageKey, self::ACCEPT_KEY, (string)($ts + 8), null],
+        ], $this->rows('SELECT LOWER(HEX(p.`session_key`)), c.`accept_key`, p.`opened_ts`, p.`closed_ts`
+            FROM `hilos_analytics_page_session` p JOIN `hilos_analytics_ws_connection` c ON c.`id` = p.`ws_connection_id`
+            ORDER BY p.`opened_ts`'));
+        $this->assertSame([[self::ACCEPT_KEY, (string)($ts + 9)], [self::OTHER_ACCEPT_KEY, (string)($ts + 11)]], $this->presence());
+
+        $this->assertSame([], $this->load([
+            AnalyticsJournalRecord::wsConnectionClose(self::ACCEPT_KEY, $ts + 16),
+            AnalyticsJournalRecord::wsConnectionClose(self::OTHER_ACCEPT_KEY, $ts + 16),
+        ], $writer)->skipped);
+        $closedConnections = [
+            [self::ACCEPT_KEY, null, (string)$ts, (string)($ts + 16), self::NODE, self::RUN_KEY, (string)($ts + 9)],
+            [self::OTHER_ACCEPT_KEY, null, (string)$ts, (string)($ts + 16), self::NODE, self::RUN_KEY, (string)($ts + 11)],
+        ];
+        $this->assertSame($closedConnections, $this->connections());
+        $this->assertSame([], $this->load([
+            AnalyticsJournalRecord::pageSessionOpen(self::PAGE_KEY, self::ACCEPT_KEY, 'chat', null, $ts + 17),
+            AnalyticsJournalRecord::userAction(self::ACTION_KEY, self::OTHER_ACCEPT_KEY, self::PAGE_KEY, 'send', null, $ts + 18),
+        ], $coldWriter)->skipped);
+        $this->assertSame($closedConnections, $this->connections());
+    }
+
+    public function testGuestUnknownActorAndEvidenceWithoutAnAttemptStayDistinct(): void
+    {
+        $orphanKey = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
+        $missingConnectionKey = 'cccccccccccccccccccccccccccccccc';
+        $ts = self::STARTED_TS;
+        $outcome = $this->load([
+            AnalyticsJournalRecord::wsConnectionOpen(self::ACCEPT_KEY, null, $ts),
+            AnalyticsJournalRecord::userAction(self::ACTION_KEY, self::ACCEPT_KEY, null, 'sign_in', null, $ts),
+            AnalyticsJournalRecord::actionActor(new AnalyticsActionActor(self::ACTION_KEY, AnalyticsActionActorKind::Guest, null, null, $ts)),
+            AnalyticsJournalRecord::userAction(self::OTHER_ACTION_KEY, self::ACCEPT_KEY, null, 'send', null, $ts),
+            AnalyticsJournalRecord::actionActor(new AnalyticsActionActor($orphanKey, AnalyticsActionActorKind::Account, 42, null, $ts)),
+            AnalyticsJournalRecord::userAction($missingConnectionKey, self::OTHER_ACCEPT_KEY, null, 'send', null, $ts),
+            AnalyticsJournalRecord::actionActor(new AnalyticsActionActor($missingConnectionKey, AnalyticsActionActorKind::Account, 43, null, $ts)),
+        ]);
+        $this->assertSame([AnalyticsJournalSkip::UNKNOWN_CONNECTION->value => 1], $outcome->skipped);
+        $this->assertSame([
+            [self::ACTION_KEY, self::ACCEPT_KEY, null, 'sign_in', (string)$ts, 'guest', null, null, (string)$ts],
+            [self::OTHER_ACTION_KEY, self::ACCEPT_KEY, null, 'send', (string)$ts, null, null, null, null],
+        ], $this->actionAttempts());
+        $this->assertSame([
+            [self::ACTION_KEY, 'guest', null, null, (string)$ts],
+            [$orphanKey, 'account', '42', null, (string)$ts],
+            [$missingConnectionKey, 'account', '43', null, (string)$ts],
+        ], $this->actionActors());
+        $this->assertSame([], $this->personalActions());
+
+        $legacy = AnalyticsJournalRecord::personEvent(new AnalyticsPersonEvent(
+            self::TOKEN, 42, null, 7, AnalyticsPersonEvent::ACTION, 'send', null, null, null, $ts,
+        ));
+        $this->load([$legacy]);
+        $this->load([$legacy]);
+        $this->assertSame([
+            [null, '42', null, 'send', (string)$ts],
+            [null, '42', null, 'send', (string)$ts],
+        ], $this->personalActions());
+        $this->assertSame([['unknown_connection', '1']], $this->rows('SELECT `reason`, `event_count` FROM `hilos_analytics_loss`'));
+    }
+
+    public function testContradictoryEvidenceKeepsAnIrreversibleConflictAndTheEarliestMoment(): void
+    {
+        $this->load([AnalyticsJournalRecord::wsConnectionOpen(self::ACCEPT_KEY, null, self::STARTED_TS)]);
+        $guest = [AnalyticsActionActorKind::Guest, null, null];
+        $account = [AnalyticsActionActorKind::Account, 42, null];
+        $cases = [
+            [$guest, $account],
+            [$account, $guest],
+            [$account, [AnalyticsActionActorKind::Account, 43, null]],
+            [[AnalyticsActionActorKind::Takeover, 42, 17], [AnalyticsActionActorKind::Takeover, 42, 18]],
+        ];
+        $expectedAttempts = [];
+        $expectedActors = [];
+        foreach ($cases as $index => [[$kind, $userId, $subjectUserId], [$otherKind, $otherUserId, $otherSubjectUserId]]) {
+            $key = str_repeat((string)$index, 32);
+            $this->load([
+                AnalyticsJournalRecord::userAction($key, self::ACCEPT_KEY, null, 'send', null, self::STARTED_TS),
+                AnalyticsJournalRecord::actionActor(new AnalyticsActionActor($key, $kind, $userId, $subjectUserId, 20)),
+                AnalyticsJournalRecord::actionActor(new AnalyticsActionActor($key, $kind, $userId, $subjectUserId, 10)),
+            ]);
+            $this->assertSame([
+                ...$expectedActors,
+                [$key, $kind->value, $userId === null ? null : (string)$userId, $subjectUserId === null ? null : (string)$subjectUserId, '10'],
+            ], $this->actionActors());
+
+            $this->load([AnalyticsJournalRecord::actionActor(new AnalyticsActionActor($key, $otherKind, $otherUserId, $otherSubjectUserId, -10))]);
+            $this->assertSame([...$expectedActors, [$key, 'conflict', null, null, '-10']], $this->actionActors());
+
+            $this->load([
+                AnalyticsJournalRecord::actionActor(new AnalyticsActionActor($key, $otherKind, $otherUserId, $otherSubjectUserId, 0)),
+                AnalyticsJournalRecord::actionActor(new AnalyticsActionActor($key, $kind, $userId, $subjectUserId, -20)),
+            ]);
+            $expectedActors[] = [$key, 'conflict', null, null, '-20'];
+            $expectedAttempts[] = [$key, self::ACCEPT_KEY, null, 'send', (string)self::STARTED_TS, 'conflict', null, null, '-20'];
+            $this->assertSame($expectedActors, $this->actionActors());
+            $this->assertSame($expectedAttempts, $this->actionAttempts());
+        }
+        $this->assertSame([], $this->personalActions());
+    }
+
+    public function testMalformedActorEvidenceAndPersonalKeysAreSkippedWithoutLosingTheirNeighbors(): void
+    {
+        $negativeKey = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
+        $invalidKey = 'cccccccccccccccccccccccccccccccc';
+        $futureTs = 4_102_444_800_000;
+        $actor = AnalyticsJournalRecord::actionActor(new AnalyticsActionActor($invalidKey, AnalyticsActionActorKind::Account, 42, null, 0));
+        $guest = AnalyticsJournalRecord::actionActor(new AnalyticsActionActor(self::ACTION_KEY, AnalyticsActionActorKind::Guest, null, null, 0));
+        $takeover = AnalyticsJournalRecord::actionActor(new AnalyticsActionActor(
+            self::OTHER_ACTION_KEY, AnalyticsActionActorKind::Takeover, 71, 72, $futureTs,
+        ));
+        $missingFields = [];
+        foreach (array_keys($actor) as $field) {
+            $missingFields[] = array_diff_key($actor, [$field => true]);
+        }
+        $person = AnalyticsJournalRecord::personEvent(new AnalyticsPersonEvent(
+            null, 42, null, 7, AnalyticsPersonEvent::ACTION, 'send', null, null, null, 0, self::ACTION_KEY,
+        ));
+        $signIn = AnalyticsJournalRecord::personEvent(new AnalyticsPersonEvent(
+            null, 42, null, 7, AnalyticsPersonEvent::SIGN_IN, null, null, null, null, 0,
+        ));
+
+        $outcome = $this->load([
+            AnalyticsJournalRecord::journal(self::NODE, -1500),
+            ...$missingFields,
+            [...$actor, AnalyticsJournalRecord::KEY_ACTION_KEY => strtoupper($invalidKey)],
+            [...$actor, AnalyticsJournalRecord::KEY_ACTION_KEY => 'short'],
+            [...$actor, AnalyticsJournalRecord::KEY_ACTION_KEY => null],
+            [...$actor, AnalyticsJournalRecord::KEY_ACTOR_KIND => 'conflict'],
+            [...$actor, AnalyticsJournalRecord::KEY_ACTOR_KIND => 1],
+            $guest,
+            [...$guest, AnalyticsJournalRecord::KEY_USER_ID => 42],
+            [...$guest, AnalyticsJournalRecord::KEY_SUBJECT_USER_ID => 42],
+            [...$actor, AnalyticsJournalRecord::KEY_USER_ID => null],
+            [...$actor, AnalyticsJournalRecord::KEY_USER_ID => 0],
+            [...$actor, AnalyticsJournalRecord::KEY_SUBJECT_USER_ID => 17],
+            [...$actor, AnalyticsJournalRecord::KEY_USER_ID => '42'],
+            [...$actor, AnalyticsJournalRecord::KEY_ACTION_KEY => $negativeKey, AnalyticsJournalRecord::KEY_TS => -1500],
+            [...$takeover, AnalyticsJournalRecord::KEY_USER_ID => null],
+            [...$takeover, AnalyticsJournalRecord::KEY_SUBJECT_USER_ID => null],
+            [...$takeover, AnalyticsJournalRecord::KEY_SUBJECT_USER_ID => 71],
+            [...$takeover, AnalyticsJournalRecord::KEY_SUBJECT_USER_ID => -1],
+            [...$actor, AnalyticsJournalRecord::KEY_TS => 10.5],
+            [...$actor, AnalyticsJournalRecord::KEY_TS => '0'],
+            [...$actor, AnalyticsJournalRecord::KEY_IP => null],
+            $takeover,
+            [...$person, AnalyticsJournalRecord::KEY_ACTION_KEY => null],
+            $person,
+            [...$person, AnalyticsJournalRecord::KEY_ACTION_KEY => 'short'],
+            [...$person, AnalyticsJournalRecord::KEY_ACTION_KEY => strtoupper($invalidKey)],
+            [...$person, AnalyticsJournalRecord::KEY_ACTION_KEY => $negativeKey, AnalyticsJournalRecord::KEY_TS => -1500],
+            [...$signIn, AnalyticsJournalRecord::KEY_ACTION_KEY => $invalidKey],
+            [...$person, AnalyticsJournalRecord::KEY_ACTION_KEY => self::OTHER_ACTION_KEY, AnalyticsJournalRecord::KEY_TS => $futureTs],
+            [AnalyticsJournalRecord::KEY_TYPE => 'unrecognized'],
+            AnalyticsJournalRecord::journalEnd(35, $futureTs),
+        ]);
+        $this->assertSame(35, $outcome->recordCount);
+        $this->assertSame([AnalyticsJournalSkip::MALFORMED->value => 28, AnalyticsJournalSkip::UNKNOWN_TYPE->value => 1], $outcome->skipped);
+        $this->assertSame([
+            [self::ACTION_KEY, 'guest', null, null, '0'],
+            [$negativeKey, 'account', '42', null, '-1500'],
+            [self::OTHER_ACTION_KEY, 'takeover', '71', '72', (string)$futureTs],
+        ], $this->actionActors());
+        $this->assertSame([
+            [self::ACTION_KEY, '42', null, 'send', '0'],
+            [$negativeKey, '42', null, 'send', '-1500'],
+            [self::OTHER_ACTION_KEY, '42', null, 'send', (string)$futureTs],
+        ], $this->personalActions());
+        $this->assertSame([
+            ['malformed', '28', '-1500', (string)$futureTs],
+            ['unknown_type', '1', '-1500', (string)$futureTs],
+        ], $this->rows('SELECT `reason`, `event_count`, `from_ts`, `to_ts` FROM `hilos_analytics_loss` ORDER BY `id`'));
+        $this->assertSame([[self::NODE, $this->lastFileName(), '35']], $this->rows(
+            'SELECT `node_id`, `file_name`, `record_count` FROM `hilos_analytics_journal_file`',
+        ));
+    }
+
     /**
      * @throws HilosException When a load fails
      */
@@ -463,9 +854,12 @@ final class AnalyticsJournalLoaderIntegrationTest extends AnalyticsSchemaIntegra
      * rows are rolled back, and a writer that kept their numbers in memory would hand the
      * second load numbers of rows that do not exist.
      *
+     * @param bool $restartWriter Whether another writer retries the interrupted file
      * @throws HilosException When the second load fails
      */
-    public function testAFailedLoadWritesNothingAndTheRetryUsesNoNumberOfTheRolledBackRows(): void
+    #[TestWith([false], 'continue with the same writer')]
+    #[TestWith([true], 'resume with a fresh writer')]
+    public function testAFailedLoadWritesNothingAndTheRetryUsesNoNumberOfTheRolledBackRows(bool $restartWriter): void
     {
         $loader = $this->loader();
         $lines = $this->lines([
@@ -473,6 +867,13 @@ final class AnalyticsJournalLoaderIntegrationTest extends AnalyticsSchemaIntegra
             AnalyticsJournalRecord::wsConnectionOpen(self::ACCEPT_KEY, null, self::STARTED_TS),
             $this->browserEntry(self::ENTRY_KEY, self::ACCEPT_KEY, self::STARTED_TS),
             $this->settingChange(self::STARTED_TS),
+            AnalyticsJournalRecord::userAction(self::ACTION_KEY, self::ACCEPT_KEY, null, 'send', null, self::STARTED_TS),
+            AnalyticsJournalRecord::personEvent(new AnalyticsPersonEvent(
+                self::TOKEN, 42, null, 7, AnalyticsPersonEvent::ACTION, 'send', null, null, null, self::STARTED_TS + 2, self::ACTION_KEY,
+            )),
+            AnalyticsJournalRecord::actionActor(new AnalyticsActionActor(
+                self::ACTION_KEY, AnalyticsActionActorKind::Account, 42, null, self::STARTED_TS + 1,
+            )),
             AnalyticsJournalRecord::loss(AnalyticsLossReason::RESTORE, 2, self::STARTED_TS, self::STARTED_TS),
             AnalyticsJournalRecord::agentSystemSignal(self::AGENT_KEY, 'hil_1154_system', null, self::STARTED_TS),
             AnalyticsJournalRecord::agentCronSignal(self::AGENT_KEY, 'hil_1154_cron', null, self::STARTED_TS),
@@ -490,15 +891,18 @@ final class AnalyticsJournalLoaderIntegrationTest extends AnalyticsSchemaIntegra
 
         foreach ([
             'worker_session', 'agent_session', 'signal_name', 'agent_system_signal', 'ws_connection', 'browser_entry', 'setting_change',
-            'journal_file',
+            'browser_session', 'action_name', 'user_action', 'person_event', 'user_action_actor', 'journal_file',
         ] as $table) {
             $this->assertSame([['0']], $this->rows("SELECT COUNT(*) FROM `hilos_analytics_{$table}`"), $table);
         }
         $this->assertSame([['0']], $this->rows('SELECT COUNT(*) FROM `hilos_analytics_loss`'));
 
-        $outcome = $loader->load(self::NODE, 'hil-1154.jsonl', $lines);
+        $retry = $restartWriter ? $this->loader() : $loader;
+        $outcome = $retry->load(self::NODE, 'hil-1154.jsonl', $lines);
 
         $this->assertFalse($outcome->alreadyLoaded);
+        $this->assertSame([], $outcome->skipped);
+        $this->assertSame(11, $outcome->recordCount);
         $this->assertSame(
             [[self::AGENT_KEY, self::WORKER_KEY, 'hil_1154_system']],
             $this->rows('SELECT LOWER(HEX(a.`session_key`)), LOWER(HEX(w.`session_key`)), n.`name`
@@ -513,8 +917,18 @@ final class AnalyticsJournalLoaderIntegrationTest extends AnalyticsSchemaIntegra
             $this->browserEntries(),
         );
         $this->assertSame([[self::CHANGE_KEY, 'site.title', 'update', (string)self::STARTED_TS]], $this->settingChanges());
-        $this->assertSame([['1']], $this->rows('SELECT COUNT(*) FROM `hilos_analytics_journal_file`'));
-        $this->assertTrue($loader->load(self::NODE, 'hil-1154.jsonl', $lines)->alreadyLoaded);
+        $this->assertSame(
+            [[self::ACTION_KEY, self::ACCEPT_KEY, null, 'send', (string)self::STARTED_TS, 'account', '42', null, (string)(self::STARTED_TS + 1)]],
+            $this->actionAttempts(),
+        );
+        $this->assertSame([[self::ACTION_KEY, '42', null, 'send', (string)(self::STARTED_TS + 2)]], $this->personalActions());
+        $this->assertSame([[self::TOKEN]], $this->rows('SELECT b.`session_token` FROM `hilos_analytics_person_event` e
+            JOIN `hilos_analytics_browser_session` b ON b.`id` = e.`browser_session_id`'));
+        $this->assertTrue($retry->load(self::NODE, 'hil-1154.jsonl', $lines)->alreadyLoaded);
+        $this->assertTrue($this->loader()->load(self::NODE, 'hil-1154.jsonl', $lines)->alreadyLoaded);
+        $this->assertSame([[self::NODE, 'hil-1154.jsonl', '11']], $this->rows(
+            'SELECT `node_id`, `file_name`, `record_count` FROM `hilos_analytics_journal_file`',
+        ));
     }
 
     /**
@@ -1269,6 +1683,45 @@ final class AnalyticsJournalLoaderIntegrationTest extends AnalyticsSchemaIntegra
     private function presence(): array
     {
         return $this->rows('SELECT `accept_key`, `last_present_ts` FROM `hilos_analytics_ws_connection` ORDER BY `id`');
+    }
+
+    /** @return list<list<?string>> Attempts with their source connection, open page and any evidence joined by action key */
+    private function actionAttempts(): array
+    {
+        return $this->rows('SELECT LOWER(HEX(a.`action_key`)), c.`accept_key`, LOWER(HEX(s.`session_key`)), n.`name`,
+                a.`created_ts` AS attempt_ts, p.`actor_kind`, p.`user_id`, p.`subject_user_id`, p.`created_ts` AS confirmed_ts
+            FROM `hilos_analytics_user_action` a
+            JOIN `hilos_analytics_ws_connection` c ON c.`id` = a.`ws_connection_id`
+            JOIN `hilos_analytics_action_name` n ON n.`id` = a.`action_name_id`
+            LEFT JOIN `hilos_analytics_page_session` s ON s.`id` = a.`page_session_id`
+            LEFT JOIN `hilos_analytics_user_action_actor` p ON p.`action_key` = a.`action_key`
+            ORDER BY a.`action_key`');
+    }
+
+    /** @return list<list<?string>> Attempt key, source connection, captured page key, linked page key and attempt moment */
+    private function attemptPages(): array
+    {
+        return $this->rows('SELECT LOWER(HEX(a.`action_key`)), c.`accept_key`, LOWER(HEX(a.`page_key`)),
+                LOWER(HEX(p.`session_key`)), a.`created_ts`
+            FROM `hilos_analytics_user_action` a
+            JOIN `hilos_analytics_ws_connection` c ON c.`id` = a.`ws_connection_id`
+            LEFT JOIN `hilos_analytics_page_session` p ON p.`id` = a.`page_session_id`
+            ORDER BY a.`action_key`');
+    }
+
+    /** @return list<list<?string>> Actor evidence including rows with no corresponding attempt */
+    private function actionActors(): array
+    {
+        return $this->rows('SELECT LOWER(HEX(`action_key`)), `actor_kind`, `user_id`, `subject_user_id`, `created_ts`
+            FROM `hilos_analytics_user_action_actor` ORDER BY `action_key`');
+    }
+
+    /** @return list<list<?string>> Personal action keys, actors, targets, names and source moments */
+    private function personalActions(): array
+    {
+        return $this->rows('SELECT LOWER(HEX(e.`action_key`)), e.`user_id`, e.`subject_user_id`, n.`name`, e.`created_ts`
+            FROM `hilos_analytics_person_event` e
+            LEFT JOIN `hilos_analytics_action_name` n ON n.`id` = e.`action_name_id` ORDER BY e.`action_key`, e.`id`');
     }
 
     /**

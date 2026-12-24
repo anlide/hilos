@@ -293,6 +293,93 @@ final class PiiRegistryCoverageTest extends IntegrationTestCase
         }
     }
 
+    /** The restore pass removes actor evidence and the personal event while keeping the linked attempt. */
+    public function testAnonymizationPurgesActionActorAndKeepsTheAttemptAndPage(): void
+    {
+        $statements = self::passStatements();
+        Database::transactionStart();
+        try {
+            $moment = 1766500000123;
+            $acceptKey = RandomHelper::secureHex(16);
+            $pageKey = RandomHelper::secureHex(16);
+            $actionKey = RandomHelper::secureHex(16);
+            Database::sql(
+                'INSERT INTO `hilos_analytics_ws_connection` (`accept_key`, `opened_ipv4`, `opened_ipv6`, `opened_ts`) '
+                . "VALUES (?, INET_ATON('192.0.2.1'), INET6_ATON('2001:db8::1'), ?)",
+                [$acceptKey, $moment],
+            );
+            $connectionId = Database::lastInsertId();
+            Database::sql('INSERT INTO `hilos_analytics_page` (`page_name`, `created_ts`) VALUES (?, ?)', ['restore-probe', $moment]);
+            $pageId = Database::lastInsertId();
+            Database::sql(
+                'INSERT INTO `hilos_analytics_page_session` (`session_key`, `ws_connection_id`, `page_id`, `opened_ts`) '
+                . 'VALUES (UNHEX(?), ?, ?, ?)',
+                [$pageKey, $connectionId, $pageId, $moment],
+            );
+            $pageSessionId = Database::lastInsertId();
+            Database::sql('INSERT INTO `hilos_analytics_action_name` (`name`, `created_ts`) VALUES (?, ?)', ['restore-probe', $moment]);
+            $actionNameId = Database::lastInsertId();
+            Database::sql(
+                'INSERT INTO `hilos_analytics_user_action_actor` (`action_key`, `actor_kind`, `user_id`, `subject_user_id`, `created_ts`) '
+                . "VALUES (UNHEX(?), 'takeover', 27, 38, ?)",
+                [$actionKey, $moment],
+            );
+            $actorId = Database::lastInsertId();
+            Database::sql(
+                'INSERT INTO `hilos_analytics_user_action` '
+                . '(`action_key`, `ws_connection_id`, `page_session_id`, `action_name_id`, `created_ts`, `page_key`) '
+                . 'VALUES (UNHEX(?), ?, ?, ?, ?, UNHEX(?))',
+                [$actionKey, $connectionId, $pageSessionId, $actionNameId, $moment, $pageKey],
+            );
+            $actionId = Database::lastInsertId();
+            Database::sql(
+                'INSERT INTO `hilos_analytics_person_event` '
+                . '(`user_id`, `subject_user_id`, `event_kind`, `action_name_id`, `page_id`, `created_ts`, `action_key`) '
+                . "VALUES (27, 38, 'action', ?, ?, ?, UNHEX(?))",
+                [$actionNameId, $pageId, $moment, $actionKey],
+            );
+            $eventId = Database::lastInsertId();
+
+            $readConnection = 'SELECT * FROM `hilos_analytics_ws_connection` WHERE `id` = ?';
+            $readPage = 'SELECT * FROM `hilos_analytics_page_session` WHERE `id` = ?';
+            $readAction = 'SELECT * FROM `hilos_analytics_user_action` WHERE `id` = ?';
+            $readActor = 'SELECT * FROM `hilos_analytics_user_action_actor` WHERE `id` = ?';
+            $readEvent = 'SELECT * FROM `hilos_analytics_person_event` WHERE `id` = ?';
+            $connection = Database::sql($readConnection, [$connectionId])->row();
+            $page = Database::sql($readPage, [$pageSessionId])->row();
+            $action = Database::sql($readAction, [$actionId])->row();
+            $this->assertNotNull($connection);
+            $this->assertNotNull($connection['opened_ipv4']);
+            $this->assertNotNull($connection['opened_ipv6']);
+            $this->assertNotNull($page);
+            $this->assertNotNull($action);
+            $this->assertSame(hex2bin($actionKey), Database::sql($readActor, [$actorId])->field('action_key'));
+            $this->assertSame(hex2bin($actionKey), Database::sql($readEvent, [$eventId])->field('action_key'));
+            $this->assertSame(hex2bin($actionKey), $action['action_key']);
+            $this->assertSame(hex2bin($pageKey), $action['page_key']);
+            $this->assertSame($page['id'], $action['page_session_id']);
+
+            foreach ($statements as $statement) {
+                Database::sqlRun($statement);
+            }
+
+            $this->assertNull(Database::sql($readActor, [$actorId])->row());
+            $this->assertNull(Database::sql($readEvent, [$eventId])->row());
+            $this->assertSame($action, Database::sql($readAction, [$actionId])->row());
+            $this->assertSame($page, Database::sql($readPage, [$pageSessionId])->row());
+            $this->assertSame(
+                array_replace($connection, [
+                    'accept_key' => hash('sha256', self::TEST_SALT . $acceptKey),
+                    'opened_ipv4' => null,
+                    'opened_ipv6' => null,
+                ]),
+                Database::sql($readConnection, [$connectionId])->row(),
+            );
+        } finally {
+            Database::transactionRollback();
+        }
+    }
+
     /** A request without a session loses its addresses and header texts, while its row and dictionary links stay. */
     public function testAnonymizationClearsTheCallerOfRequestsWithoutSession(): void
     {

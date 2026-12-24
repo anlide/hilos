@@ -165,15 +165,24 @@ final class AnalyticsJournalOutboxTest extends TestCase
         $collector->logPersonEvent(new AnalyticsPersonEvent(
             'token', 42, null, 7, AnalyticsPersonEvent::ACTION, 'send', null, null, '127.0.0.1', self::T0,
         ));
+        $collector->logPersonEvent(new AnalyticsPersonEvent(
+            'token', 42, null, 7, AnalyticsPersonEvent::ACTION, 'send', null, null, '127.0.0.1', self::T0, self::USER_ACTION_KEY,
+        ));
+        $collector->logPersonEvent(new AnalyticsPersonEvent(
+            'token', 42, null, 7, AnalyticsPersonEvent::SIGN_IN, null, null, null, '127.0.0.1', self::T0, self::USER_ACTION_KEY,
+        ));
         $collector->flush();
 
-        $record = $this->batches()[0][0];
+        $event = [
+            't' => AnalyticsJournalRecord::TYPE_PERSON_EVENT, 'sessionToken' => 'token', 'userId' => 42, 'subjectUserId' => null,
+            'sessionId' => 7, 'eventKind' => AnalyticsPersonEvent::ACTION, 'action' => 'send', 'page' => null, 'params' => null,
+            'ip' => '127.0.0.1', 'ts' => self::T0,
+        ];
         $this->assertSame([
-            't', 'sessionToken', 'userId', 'subjectUserId', 'sessionId', 'eventKind', 'action', 'page', 'params', 'ip', 'ts',
-        ], array_keys($record));
-        $this->assertSame(42, $record['userId']);
-        $this->assertSame('send', $record['action']);
-        $this->assertArrayNotHasKey('payload', $record);
+            $event,
+            [...$event, 'actionKey' => self::USER_ACTION_KEY],
+            [...$event, 'eventKind' => AnalyticsPersonEvent::SIGN_IN, 'action' => null],
+        ], $this->batches()[0]);
     }
 
     /** Request body parameters are gone before a journal line is built. */

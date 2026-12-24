@@ -49,6 +49,7 @@ final class AnalyticsJournalLoader
     private const string KIND_BIG_ID = 'big_id';
     private const string KIND_NULLABLE_BIG_ID = 'nullable_big_id';
     private const string KIND_EVENT_KIND = 'event_kind';
+    private const string KIND_ACTOR_KIND = 'actor_kind';
     private const string KIND_SETTING_OPERATION = 'setting_operation';
 
     /** @var int Widest value of a `VARCHAR(100)` column the records feed: names, tokens, accept keys */
@@ -200,6 +201,13 @@ final class AnalyticsJournalLoader
             AnalyticsJournalRecord::KEY_PAYLOAD => self::KIND_PAYLOAD,
             AnalyticsJournalRecord::KEY_TS => self::KIND_MOMENT,
         ],
+        AnalyticsJournalRecord::TYPE_ACTION_ACTOR => [
+            AnalyticsJournalRecord::KEY_ACTION_KEY => self::KIND_SESSION_KEY,
+            AnalyticsJournalRecord::KEY_ACTOR_KIND => self::KIND_ACTOR_KIND,
+            AnalyticsJournalRecord::KEY_USER_ID => self::KIND_NULLABLE_BIG_ID,
+            AnalyticsJournalRecord::KEY_SUBJECT_USER_ID => self::KIND_NULLABLE_BIG_ID,
+            AnalyticsJournalRecord::KEY_TS => self::KIND_MOMENT,
+        ],
         AnalyticsJournalRecord::TYPE_API_REQUEST => [
             AnalyticsJournalRecord::KEY_KEY => self::KIND_SESSION_KEY,
             AnalyticsJournalRecord::KEY_SESSION_TOKEN => self::KIND_NULLABLE_NAME,
@@ -225,6 +233,7 @@ final class AnalyticsJournalLoader
             AnalyticsJournalRecord::KEY_PARAMS => self::KIND_PAYLOAD,
             AnalyticsJournalRecord::KEY_IP => self::KIND_NULLABLE_TEXT,
             AnalyticsJournalRecord::KEY_TS => self::KIND_MOMENT,
+            AnalyticsJournalRecord::KEY_ACTION_KEY => self::KIND_SESSION_KEY,
         ],
         AnalyticsJournalRecord::TYPE_SETTING_CHANGE => [
             AnalyticsJournalRecord::KEY_KEY => self::KIND_SESSION_KEY,
@@ -248,6 +257,7 @@ final class AnalyticsJournalLoader
     private const array OPTIONAL_FIELDS = [
         AnalyticsJournalRecord::TYPE_WS_CONNECTION_OPEN => [AnalyticsJournalRecord::KEY_RUN_KEY],
         AnalyticsJournalRecord::TYPE_API_REQUEST => [AnalyticsJournalRecord::KEY_IP],
+        AnalyticsJournalRecord::TYPE_PERSON_EVENT => [AnalyticsJournalRecord::KEY_ACTION_KEY],
     ];
 
     /**
@@ -371,6 +381,9 @@ final class AnalyticsJournalLoader
         if ($type === AnalyticsJournalRecord::TYPE_PERSON_EVENT && !$this->isPersonEventShape($record)) {
             return AnalyticsJournalSkip::MALFORMED;
         }
+        if ($type === AnalyticsJournalRecord::TYPE_ACTION_ACTOR && !$this->isActionActorShape($record)) {
+            return AnalyticsJournalSkip::MALFORMED;
+        }
 
         return match ($type) {
             AnalyticsJournalRecord::TYPE_WORKER_SESSION => $this->applyWorkerSession($record),
@@ -394,6 +407,7 @@ final class AnalyticsJournalLoader
             AnalyticsJournalRecord::TYPE_PAGE_SESSION_UPDATE => $this->applyPageSessionUpdate($record, $nodeId),
             AnalyticsJournalRecord::TYPE_PAGE_SESSION_CLOSE => $this->applyPageSessionClose($record),
             AnalyticsJournalRecord::TYPE_USER_ACTION => $this->applyUserAction($record, $nodeId),
+            AnalyticsJournalRecord::TYPE_ACTION_ACTOR => $this->applyActionActor($record),
             AnalyticsJournalRecord::TYPE_API_REQUEST => $this->applyApiRequest($record),
             AnalyticsJournalRecord::TYPE_PERSON_EVENT => $this->applyPersonEvent($record),
             AnalyticsJournalRecord::TYPE_SETTING_CHANGE => $this->applySettingChange($record),
@@ -672,15 +686,15 @@ final class AnalyticsJournalLoader
     /**
      * @param array<mixed> $record Well-formed page opening
      * @param string $nodeId Node whose master opened the page
-     * @return ?AnalyticsJournalSkip Unknown connection, or null after the opening
+     * @return ?AnalyticsJournalSkip Unknown connection, or null after applying the opening or its repeat
      * @throws DatabaseException When a statement fails
      */
     private function applyPageSessionOpen(array $record, string $nodeId): ?AnalyticsJournalSkip
     {
-        $id = $this->store->openPageSession($record[AnalyticsJournalRecord::KEY_KEY],
+        $id = $this->store->openPageSession($nodeId, $record[AnalyticsJournalRecord::KEY_KEY],
             $record[AnalyticsJournalRecord::KEY_ACCEPT_KEY], $record[AnalyticsJournalRecord::KEY_PAGE],
             $record[AnalyticsJournalRecord::KEY_PARAMS], $record[AnalyticsJournalRecord::KEY_TS]);
-        return $this->provePresence($id, $record, $nodeId);
+        return $id === null ? AnalyticsJournalSkip::UNKNOWN_CONNECTION : null;
     }
 
     /**
@@ -711,16 +725,33 @@ final class AnalyticsJournalLoader
     /**
      * @param array<mixed> $record Well-formed user action
      * @param string $nodeId Node whose master took the action
-     * @return ?AnalyticsJournalSkip Unknown connection, or null after insertion
+     * @return ?AnalyticsJournalSkip Unknown connection, or null after applying the action or its repeat
      * @throws DatabaseException When a statement fails
      */
     private function applyUserAction(array $record, string $nodeId): ?AnalyticsJournalSkip
     {
-        $id = $this->store->insertUserAction($record[AnalyticsJournalRecord::KEY_KEY],
+        $id = $this->store->insertUserAction($nodeId, $record[AnalyticsJournalRecord::KEY_KEY],
             $record[AnalyticsJournalRecord::KEY_ACCEPT_KEY], $record[AnalyticsJournalRecord::KEY_PAGE_KEY],
             $record[AnalyticsJournalRecord::KEY_ACTION], $record[AnalyticsJournalRecord::KEY_PAYLOAD],
             $record[AnalyticsJournalRecord::KEY_TS]);
-        return $this->provePresence($id, $record, $nodeId);
+        return $id === null ? AnalyticsJournalSkip::UNKNOWN_CONNECTION : null;
+    }
+
+    /**
+     * @param array<mixed> $record Well-formed action actor evidence
+     * @return ?AnalyticsJournalSkip Always null after insertion
+     * @throws DatabaseException When the insert fails
+     */
+    private function applyActionActor(array $record): ?AnalyticsJournalSkip
+    {
+        $this->store->insertActionActor(new AnalyticsActionActor(
+            $record[AnalyticsJournalRecord::KEY_ACTION_KEY],
+            AnalyticsActionActorKind::from($record[AnalyticsJournalRecord::KEY_ACTOR_KIND]),
+            $record[AnalyticsJournalRecord::KEY_USER_ID],
+            $record[AnalyticsJournalRecord::KEY_SUBJECT_USER_ID],
+            $record[AnalyticsJournalRecord::KEY_TS],
+        ));
+        return null;
     }
 
     /**
@@ -808,6 +839,7 @@ final class AnalyticsJournalLoader
             $record[AnalyticsJournalRecord::KEY_PARAMS],
             $record[AnalyticsJournalRecord::KEY_IP],
             $record[AnalyticsJournalRecord::KEY_TS],
+            $record[AnalyticsJournalRecord::KEY_ACTION_KEY] ?? null,
         ));
         return null;
     }
@@ -827,7 +859,7 @@ final class AnalyticsJournalLoader
 
     /**
      * @param array<mixed> $record Validated person event fields
-     * @return bool Whether names and route params match their event kind
+     * @return bool Whether names, route params and the optional action key match their event kind
      */
     private function isPersonEventShape(array $record): bool
     {
@@ -839,7 +871,28 @@ final class AnalyticsJournalLoader
         return ($record[AnalyticsJournalRecord::KEY_ACTION] !== null) === $isAction
             && ($record[AnalyticsJournalRecord::KEY_PAGE] !== null) === $isPage
             && ($isPage || $record[AnalyticsJournalRecord::KEY_PARAMS] === null)
+            && ($isAction || !isset($record[AnalyticsJournalRecord::KEY_ACTION_KEY]))
             && (!$isTakeover || $record[AnalyticsJournalRecord::KEY_SUBJECT_USER_ID] !== null);
+    }
+
+    /**
+     * @param array<mixed> $record Validated action actor fields
+     * @return bool Whether the record has only evidence fields and the ids match the kind
+     */
+    private function isActionActorShape(array $record): bool
+    {
+        if (count($record) !== count(self::FIELDS[AnalyticsJournalRecord::TYPE_ACTION_ACTOR]) + 1) {
+            return false;
+        }
+
+        $userId = $record[AnalyticsJournalRecord::KEY_USER_ID];
+        $subjectUserId = $record[AnalyticsJournalRecord::KEY_SUBJECT_USER_ID];
+
+        return match (AnalyticsActionActorKind::from($record[AnalyticsJournalRecord::KEY_ACTOR_KIND])) {
+            AnalyticsActionActorKind::Guest => $userId === null && $subjectUserId === null,
+            AnalyticsActionActorKind::Account => $userId !== null && $subjectUserId === null,
+            AnalyticsActionActorKind::Takeover => $userId !== null && $subjectUserId !== null && $userId !== $subjectUserId,
+        };
     }
 
     /**
@@ -898,6 +951,7 @@ final class AnalyticsJournalLoader
             self::KIND_BIG_ID => is_int($value) && $value > 0,
             self::KIND_NULLABLE_BIG_ID => $value === null || (is_int($value) && $value > 0),
             self::KIND_EVENT_KIND => is_string($value) && in_array($value, AnalyticsPersonEvent::KINDS, true),
+            self::KIND_ACTOR_KIND => is_string($value) && AnalyticsActionActorKind::tryFrom($value) !== null,
             self::KIND_SETTING_OPERATION => is_string($value) && AnalyticsSettingOperation::tryFrom($value) !== null,
         };
     }

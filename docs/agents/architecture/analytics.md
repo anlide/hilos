@@ -364,12 +364,21 @@ Keep stored IP addresses off the analytics screen
   is insufficient. Browser entries do not create `person_event` rows or enter
   the personal copy. Setting changes name no person and do not enter it either;
   nor do connections, with their node, launch and bounds of presence.
+  An actor-evidence row confirms an accepted attempt; it does not attribute an
+  archive row. Attempts and their actor evidence stay out. A takeover action
+  belongs to the authenticated administrator for export. The target's copy does
+  not include it on the basis of the takeover. The copy omits the `actionKey`
+  and `pageKey` fields and their values, as well as the action body.
   Guest activity, another person's activity and HTTP requests without a session
   stay out.
 - **[Anonymized restore](backup-anonymization.md)** nulls the addresses of
   connections and HTTP requests, masks User-Agent and language strings, hashes
   session tokens, aliases and connection keys, and removes
-  `hilos_analytics_browser_entry` and `hilos_analytics_person_event` entirely.
+  `hilos_analytics_browser_entry`, `hilos_analytics_user_action_actor` and
+  `hilos_analytics_person_event` entirely. It keeps the attempt rows with their
+  random `action_key` and captured `page_key`, including null, and the
+  page-opening rows with their random `session_key`. Purging actor evidence and
+  personal events removes those rows and their copies of the action key.
   `hilos_analytics_setting_change` and `hilos_analytics_ws_run_end` hold nothing
   personal and are kept as they are. So are the node, the launch key and the
   moments of a connection: a restored connection still finds the end of its launch.
@@ -393,6 +402,7 @@ A line is one JSON object and a line break, encoded with
 at the source, never at the writer. A `key`, `pageKey`, `userActionKey` or
 `apiRequestKey` is 32 lowercase hex characters, drawn by the process
 (`RandomHelper::hex(16)`) and stored as `UNHEX()` in its binary key column.
+`actionKey` copies the `key` of a `user_action`.
 `entryKey` is a browser-provided 32-character lowercase hex key. In a
 `browser_entry` record, `ts` is the receiving server's millisecond receipt time.
 In a `setting_change` record, `key` names that one change, `setting` is the key of
@@ -419,6 +429,7 @@ once in the life of that process and written into every opening it records.
 {"t":"page_session_update","key","params","ts"}
 {"t":"page_session_close","key","ts"}
 {"t":"user_action","key","acceptKey","pageKey","action","payload","ts"}
+{"t":"action_actor","actionKey","actorKind","userId","subjectUserId","ts"}
 {"t":"api_request","key","sessionToken","method","path","params","userAgent","acceptLanguage","ip","startedTs","status","durationMs","ts"}
 {"t":"browser_entry","entryKey","acceptKey","ts","referrerDomain","utmSource","utmMedium","utmCampaign","utmTerm","utmContent"}
 {"t":"ws_connection_attach","acceptKey","sessionToken","userAgent","acceptLanguage","ts"}
@@ -466,17 +477,27 @@ subscription is sent before Continue
 it does not repair the journal after the fact. The owner approved this SDK
 ordering on 18.10.2026.
 
+`action_actor` carries a server's confirmation of the actor at action
+acceptance, with the confirmation's own source moment. Its six fields are
+required. `guest` carries two null ids, `account` a positive `userId` and a
+null `subjectUserId`, and `takeover` two distinct positive ids for the
+administrator and the target, respectively. Absent evidence leaves the actor
+unknown. The loader accepts these records in version 2. Sending them from the
+server at acceptance remains part of HIL-2745.
+
 `person_event` is written only when the source has a proven authenticated actor.
 Its `userId` is that actor, not the last user of the browser. During a takeover
 it names the administrator and `subjectUserId` names the account they act in.
 Kinds are `sign_in`, `sign_out`, `takeover_start`, `takeover_stop`, `page_open`,
-`page_update` and `action`. Page events keep route params; action events keep
-only their name, never a body. A person event has no `action_key` linking it to
-the separately stored `user_action`. A rejected page subscription, a rights
-reassessment or a resend is not another page open. The session holder announces
-identity events after commit; the page router records actions after its access
-guards but before the handler, so an accepted attempt remains an event even if
-the handler later refuses it. The existing journal version remains 2.
+`page_update` and `action`. Page events keep route params. Action events keep
+the action name and omit the body. An action event may also carry an
+`actionKey`. Omit it when absent. The loader reads that optional link in
+version 2, and the page router currently sends personal actions without it.
+A rejected page subscription, a rights reassessment or a resend is not another
+page open. The session holder announces identity events after commit.
+The page router records actions after its access guards and before the handler,
+so an accepted attempt remains an event even if the handler later refuses it.
+The personal action has its own authenticated actor and source moment.
 
 `ws_run_end` says that the launch had ended by `ts`. It counts as an event in
 [the account of losses](#the-ceiling-and-the-account-of-losses). Neither it nor
@@ -501,8 +522,10 @@ in multi-row inserts of up to 500, then the mark in `hilos_analytics_journal_fil
 then the commit. An older standalone ready file may still have `node: ''` in its
 header; the loader reads it without rewriting it and also checks an old empty-ID
 receipt before loading it again. A file already marked is only confirmed again: a
-lost confirmation or a writer that moved writes nothing twice. Journal loading and
-writing SQL lives in `AnalyticsStore`; section SELECTs live in
+lost confirmation or a writer that moved writes nothing twice. A database failure
+rolls back the file's changes and receipt together. The same writer or its
+replacement can retry the file. Journal loading and writing SQL lives in
+`AnalyticsStore`; section SELECTs live in
 `AnalyticsSectionReader`, personal-export reads in `AnalyticsPersonExportReader`,
 and the evidence about connections in `AnalyticsWsConnectionReader`.
 
@@ -523,8 +546,11 @@ and the evidence about connections in `AnalyticsWsConnectionReader`.
 - `last_present_ts` is the last moment the connection is proven to have been there.
   The opening sets it; a page opening, a page update, a user action, a browser
   entry and an address change raise it, and it never moves back. A page close, a
-  close, an attachment and the records of a worker do not raise it: none of them
-  shows the browser was still there.
+  close, an attachment, the records of a worker, actor evidence and personal
+  events do not raise it. A late page opening uses the moment in its frame.
+  A repeated page opening or user action contributes presence only if its
+  connection and moment match the saved fact.
+  Filling in an attempt's page reference adds no presence of its own.
 - `ws_run_end` keeps one row per `(node_id, run_key)` in
   `hilos_analytics_ws_run_end`, with the earliest moment as `ended_by_ts`. It
   closes no connection: a launch that ended does not say when a browser left.
@@ -534,6 +560,27 @@ and the evidence about connections in `AnalyticsWsConnectionReader`.
   row; it does not add a page-session row. A close also finds its key. An address
   change compares the stored current address, including a previous change loaded
   in another file.
+- A new attempt stores its captured `pageKey` in `page_key`. Its
+  `page_session_id` stays empty until a saved opening matches both that key
+  and the attempt's connection. Loading or replaying an opening fills only
+  empty references that match the saved opening's key and connection. An
+  explicit null stays null, and older attempts with a null `page_key` keep any
+  reference already stored. Replaying a keyed attempt preserves its captured
+  key and original connection and moment.
+- `action_actor` stores one row per `action_key` independently of the attempt
+  and its connection. An equal repeat keeps the kind and both ids. A disagreement
+  in any of the three stores `conflict` with both ids null. Further evidence
+  keeps the conflict, which leaves the author unknown. The row keeps the earliest
+  confirmation moment in all cases. To read the evidence alongside an attempt,
+  left join `hilos_analytics_user_action_actor` to `hilos_analytics_user_action`
+  on `action_key`. The two facts may arrive in either order. Evidence alone
+  creates neither an attempt nor a personal event.
+- A personal action with an `actionKey` keeps the first row written under that
+  key. Unkeyed personal events remain separate. A missing or invalid evidence
+  field, an invalid combination of kind and ids, or an unexpected evidence
+  field is skipped as `malformed`. For personal events, an explicit null or
+  invalid `actionKey`, or a key on a kind other than `action`, is likewise
+  `malformed`. The loader continues with the remaining records.
 - A browser entry upserts by its `entryKey`. If a repeat has an earlier `ts`,
   the store replaces the connection and all source fields together; an equal or
   later `ts` leaves the stored row in place. File order, load time and browser
@@ -832,9 +879,12 @@ node or address.
 
 ### Who acted and what counts
 
-The [current records](#the-records) give a user action a key but give
-`person_event` no matching action key. The session holder timestamps identity
-changes at source and announces them after commit.
+The version 2 journal and loader accept actor evidence and an optional action
+key on a personal action, storing the facts under the attempt key independently
+of arrival order. This is read and load support: the page router still does not
+send the personal action key or actor evidence. Live capture and forwarding at
+frame acceptance remain HIL-2745. The session holder timestamps identity changes
+at source and announces them after commit.
 
 - Split proven presence at each confirmed participant change, including an
   account change or takeover boundary, at its source time even between
@@ -866,9 +916,9 @@ changes at source and announces them after commit.
   is visible to the reader (not in the code yet — HIL-2755).
 - Distinguish a proven guest, a known person, an administrator with a takeover
   target and a lack of proof (not in the code yet — HIL-2745).
-- Have the loader join the evidence to the attempt by immutable source key
-  in either order, so replay adds no attempt (not in the code yet — HIL-2743).
-- Never match by name, time, IP address or last sign-in (not in the code yet — HIL-2743).
+- Attempts and evidence load independently under the same immutable source
+  key. Replay adds no attempt.
+- The stored facts match by that key alone.
 - Assign an accepted action with proven context to exactly one visit at
   acceptance, regardless of when the reply arrives (not in the code yet — HIL-2747).
 - Keep an unproven action in the session without assigning it to a guest or

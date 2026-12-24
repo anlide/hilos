@@ -4,9 +4,12 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Integration;
 
+use Hilos\Core\Analytics\AnalyticsActionActor;
+use Hilos\Core\Analytics\AnalyticsActionActorKind;
 use Hilos\Core\Analytics\AnalyticsBrowserEntry;
 use Hilos\Core\Analytics\AnalyticsCollector;
 use Hilos\Core\Analytics\AnalyticsJournalLoader;
+use Hilos\Core\Analytics\AnalyticsJournalRecord;
 use Hilos\Core\Analytics\AnalyticsPersonEvent;
 use Hilos\Core\Analytics\AnalyticsStore;
 use Hilos\Database\Database;
@@ -182,6 +185,8 @@ final class AnalyticsBrowserSessionRotationIntegrationTest extends AnalyticsSche
     {
         $collector = new AnalyticsCollector();
         $loader = new AnalyticsJournalLoader(new AnalyticsStore());
+        $pageKey = 'dddddddddddddddddddddddddddddddd';
+        $actionKey = 'eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee';
         $oldEntry = AnalyticsBrowserEntry::fromBrowser(
             'app.example', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'old.example', utmMedium: 'Email',
         );
@@ -197,13 +202,26 @@ final class AnalyticsBrowserSessionRotationIntegrationTest extends AnalyticsSche
         $collector->openWsConnection(self::ACCEPT_KEY, null);
         $collector->logBrowserEntry(self::ACCEPT_KEY, $oldEntry);
         $collector->attachWsConnectionToBrowserSession(self::ACCEPT_KEY, self::OLD_TOKEN, 'old UA', null);
-        $collector->logPersonEvent(new AnalyticsPersonEvent(
-            self::OLD_TOKEN, self::USER_ID, null, 11, AnalyticsPersonEvent::ACTION, 'old_action',
-            null, null, null, 10,
-        ));
+        $oldAction = new AnalyticsPersonEvent(
+            self::OLD_TOKEN, self::BOB_ID, self::USER_ID, 11, AnalyticsPersonEvent::ACTION, 'old_action',
+            null, null, null, 10, $actionKey,
+        );
+        $collector->logPersonEvent($oldAction);
         $request = $collector->startApiRequest(self::OLD_TOKEN, 'GET', '/before-login', null, null, null, null);
         $collector->finishApiRequest($request, 200, 1);
         $this->loadJournal($collector, $loader);
+
+        $opening = AnalyticsJournalRecord::encode(AnalyticsJournalRecord::pageSessionOpen($pageKey, self::ACCEPT_KEY, 'chat', null, 8));
+        $attempt = AnalyticsJournalRecord::encode(AnalyticsJournalRecord::userAction($actionKey, self::ACCEPT_KEY, $pageKey, 'old_action', null, 9));
+        $this->assertNotNull($opening);
+        $this->assertNotNull($attempt);
+        $this->assertSame([], $loader->load('', 'before-rotation.jsonl', [$opening, $attempt])->skipped);
+        Database::sql('SELECT a.`ws_connection_id`, a.`page_session_id`
+            FROM `hilos_analytics_user_action` a WHERE a.`action_key` = UNHEX(?)', [$actionKey]);
+        $source = Database::row();
+        $this->assertNotNull($source);
+        $this->assertNotNull($source['page_session_id']);
+
         $collector->openWsConnection('new-connection', null);
         $collector->logBrowserEntry('new-connection', $newEntry);
         $collector->attachWsConnectionToBrowserSession('new-connection', self::NEW_TOKEN, 'new UA', null);
@@ -220,6 +238,14 @@ final class AnalyticsBrowserSessionRotationIntegrationTest extends AnalyticsSche
         $collector->attachWsConnectionToBrowserSession('late-old-connection', self::OLD_TOKEN, null, null);
         $this->loadJournal($collector, $loader);
 
+        $evidence = AnalyticsJournalRecord::encode(AnalyticsJournalRecord::actionActor(new AnalyticsActionActor(
+            $actionKey, AnalyticsActionActorKind::Takeover, self::BOB_ID, self::USER_ID, 11,
+        )));
+        $this->assertNotNull($evidence);
+        $this->assertSame([], $loader->load('', 'after-rotation.jsonl', [$evidence])->skipped);
+        $collector->logPersonEvent($oldAction);
+        $this->assertSame([], $this->loadJournal($collector, $loader)->skipped);
+
         $this->assertCount(1, $this->browserSessionIds());
         $this->assertSame(self::NEW_TOKEN, $this->tokenOf($this->browserSessionIds()[0]));
         $this->assertSame((string)self::USER_ID, $this->identityValueOf($this->browserSessionIds()[0]));
@@ -232,6 +258,24 @@ final class AnalyticsBrowserSessionRotationIntegrationTest extends AnalyticsSche
         $browserSessionId = $this->browserSessionIds()[0];
         Database::sql('SELECT DISTINCT `browser_session_id` FROM `hilos_analytics_person_event`');
         $this->assertSame((string)$browserSessionId, (string)Database::field('browser_session_id'));
+        Database::sql('SELECT a.`ws_connection_id`, a.`page_session_id`, LOWER(HEX(a.`page_key`)) AS `page_key`,
+                LOWER(HEX(p.`session_key`)) AS `session_key`, c.`accept_key`, b.`session_token`, a.`created_ts` AS `attempt_ts`,
+                e.`actor_kind`, e.`user_id`, e.`subject_user_id`, e.`created_ts` AS `confirmed_ts`
+            FROM `hilos_analytics_user_action` a
+            JOIN `hilos_analytics_page_session` p ON p.`id` = a.`page_session_id` AND p.`ws_connection_id` = a.`ws_connection_id`
+            JOIN `hilos_analytics_ws_connection` c ON c.`id` = a.`ws_connection_id`
+            JOIN `hilos_analytics_browser_session` b ON b.`id` = c.`browser_session_id`
+            JOIN `hilos_analytics_user_action_actor` e ON e.`action_key` = a.`action_key`
+            WHERE a.`action_key` = UNHEX(?)', [$actionKey]);
+        $this->assertSame([[...$source, 'page_key' => $pageKey, 'session_key' => $pageKey, 'accept_key' => self::ACCEPT_KEY,
+            'session_token' => self::NEW_TOKEN, 'attempt_ts' => '9', 'actor_kind' => 'takeover',
+            'user_id' => (string)self::BOB_ID, 'subject_user_id' => (string)self::USER_ID, 'confirmed_ts' => '11']], Database::rows());
+        Database::sql('SELECT e.`user_id`, e.`subject_user_id`, e.`created_ts`, b.`session_token`
+            FROM `hilos_analytics_person_event` e
+            JOIN `hilos_analytics_browser_session` b ON b.`id` = e.`browser_session_id`
+            WHERE e.`action_key` = UNHEX(?)', [$actionKey]);
+        $this->assertSame([['user_id' => (string)self::BOB_ID, 'subject_user_id' => (string)self::USER_ID,
+            'created_ts' => '10', 'session_token' => self::NEW_TOKEN]], Database::rows());
         $this->assertSame([
             ['accept_key' => self::ACCEPT_KEY, 'referrer_domain' => 'old.example', 'utm_medium' => 'Email'],
             ['accept_key' => 'new-connection', 'referrer_domain' => 'new.example', 'utm_medium' => 'Social'],
