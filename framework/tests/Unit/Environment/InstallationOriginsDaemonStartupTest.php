@@ -14,6 +14,7 @@ use Hilos\Core\Agent\Exception\AgentDaemonCreationFailedException;
 use Hilos\Core\Daemon\DaemonApplication;
 use Hilos\Core\Daemon\DaemonContext;
 use Hilos\Core\Daemon\DaemonManager;
+use Hilos\Core\Feature\HilosFeature;
 use Hilos\Core\Process;
 use Hilos\Core\Router\SignalRouter;
 use Hilos\Database\DatabaseGuarantee;
@@ -28,7 +29,8 @@ use RecursiveDirectoryIterator;
 use RecursiveIteratorIterator;
 
 /**
- * Real-process startup tests for the HILOS_ORIGINS gate in {@see DaemonApplication::run()}.
+ * Real-process startup tests for the HILOS_ORIGINS gate in {@see DaemonApplication::run()}, for the
+ * comparison of language addresses with that list and for the session cookie coverage line (HIL-2813).
  *
  * Spawns a child PHP process through {@see Process} as the last step of the cross-process ladder
  * (docs/agents/testing/writing-tests.md): DaemonApplication::run() terminates via exit() on both
@@ -59,8 +61,6 @@ final class InstallationOriginsDaemonStartupTest extends TestCase
             self::fail("Cannot create temporary project root {$root}");
         }
         $this->projectRoot = $root;
-
-        $this->prepareProjectFixture($root);
     }
 
     protected function tearDown(): void
@@ -189,11 +189,56 @@ final class InstallationOriginsDaemonStartupTest extends TestCase
         self::assertSame(['http://localhost:5173'], $probe['origins']);
     }
 
+    public function testRefusesStartupWhenALanguageHostIsNotInHilosOrigins(): void
+    {
+        $run = $this->runDaemon(
+            AppEnv::TEST,
+            'https://www.example.org',
+            [
+                EnvConstants::HILOS_DEFAULT_LANGUAGE->name => 'en',
+                EnvConstants::HILOS_LANGUAGE_MAIN_HOST->name => 'www.example.org',
+                EnvConstants::HILOS_LANGUAGE_HOSTS->name => 'de=de.example.org',
+            ],
+            InstallationOriginsDaemonStartupTestI18nHilos::class,
+        );
+
+        self::assertSame(ExitCode::ERROR, $run['exitCode']);
+        self::assertStringContainsString(
+            "Daemon failed: Environment variable 'HILOS_LANGUAGE_HOSTS' has a host that HILOS_ORIGINS does not list in 'de=de.example.org'",
+            $run['stderr'],
+        );
+        $this->assertLogRootUnclaimedAndBootNotCalled($run);
+    }
+
+    public function testLogsSessionCookieCoverageOnceBeforeTheManagerRuns(): void
+    {
+        $run = $this->runDaemon(
+            AppEnv::TEST,
+            'https://app.example.net,https://www.example.org,https://ws.example.org:8443',
+            [EnvConstants::HILOS_SESSION_COOKIE_DOMAIN->name => 'example.org'],
+        );
+
+        self::assertSame(ExitCode::SUCCESS, $run['exitCode'], "Daemon stderr:\n{$run['stderr']}");
+        $logContents = file_get_contents($run['daemonLogFile']);
+        self::assertIsString($logContents);
+        $coverage = "Session cookie domain 'example.org' covers installation hosts: www.example.org, ws.example.org; "
+            . 'outside it: app.example.net (primary)';
+        self::assertSame(1, substr_count($logContents, $coverage), "Daemon log:\n{$logContents}");
+        self::assertStringContainsString('Daemon started with epoll', $logContents);
+        self::assertLessThan(
+            strpos($logContents, 'Daemon started with epoll'),
+            strpos($logContents, $coverage),
+            "Daemon log:\n{$logContents}",
+        );
+    }
+
     /**
      * Runs {@see DaemonApplication::run()} in an isolated child PHP process via `env -i`.
      *
      * @param AppEnv $appEnv Active application environment for the child process
      * @param ?string $originsValue Raw HILOS_ORIGINS value, or null to omit the variable
+     * @param array<string, string> $extraEnv Further variables the child is started with, keyed by name
+     * @param class-string<Hilos> $hilosClass Facade the child daemon runs as
      * @return array{
      *     exitCode: ?int,
      *     stdout: string,
@@ -204,9 +249,14 @@ final class InstallationOriginsDaemonStartupTest extends TestCase
      *     probeFile: string
      * } Observed child exit status, outputs, and fixture paths
      */
-    private function runDaemon(AppEnv $appEnv, ?string $originsValue): array
-    {
+    private function runDaemon(
+        AppEnv $appEnv,
+        ?string $originsValue,
+        array $extraEnv = [],
+        string $hilosClass = InstallationOriginsDaemonStartupTestHilos::class,
+    ): array {
         $root = $this->root();
+        $this->prepareProjectFixture($root, $hilosClass);
         $logRoot = $root . '/logs';
         $daemonLogFile = $logRoot . '/daemon.log';
         $daemonErrorLogFile = $logRoot . '/daemon-error.log';
@@ -230,6 +280,7 @@ final class InstallationOriginsDaemonStartupTest extends TestCase
             EnvConstants::WEBSOCKET_PORT->name => '8092',
             EnvConstants::APP_ENV->name => $appEnv->value,
             EnvConstants::CLUSTER_NODE_NAME->name => 'origins-startup-test-node',
+            ...$extraEnv,
         ];
         if ($originsValue !== null) {
             $env[EnvConstants::HILOS_ORIGINS->name] = $originsValue;
@@ -300,8 +351,9 @@ final class InstallationOriginsDaemonStartupTest extends TestCase
      * Creates minimal .env files, framework migration baseline, and daemon bootstrap script.
      *
      * @param string $root Temporary project root
+     * @param class-string<Hilos> $hilosClass Facade the daemon runs as; its features select the baseline migrations
      */
-    private function prepareProjectFixture(string $root): void
+    private function prepareProjectFixture(string $root, string $hilosClass): void
     {
         foreach ([$root . '/tests', $root . '/bootstrap', $root . '/backend/Database/Migration/Schema'] as $dir) {
             if (!mkdir($dir, 0775, true) && !is_dir($dir)) {
@@ -319,7 +371,7 @@ final class InstallationOriginsDaemonStartupTest extends TestCase
         $baseline = new FrameworkMigrationInstaller()->executeBaseline(
             new FrameworkMigrationProject(
                 $root . '/backend/Database/Migration/Schema',
-                InstallationOriginsDaemonStartupTestHilos::class,
+                $hilosClass,
             ),
         );
         self::assertFalse($baseline->hasFailures(), 'Temporary framework migration baseline must succeed');
@@ -328,6 +380,7 @@ final class InstallationOriginsDaemonStartupTest extends TestCase
         $testFilePath = var_export(__FILE__, true);
         $bootstrapDir = var_export($root . '/bootstrap', true);
         $projectRoot = var_export($root, true);
+        $facade = var_export($hilosClass, true);
 
         $script = <<<PHP
 <?php
@@ -338,13 +391,12 @@ require {$autoloadPath};
 require {$testFilePath};
 
 use Hilos\Core\Daemon\DaemonApplication;
-use Hilos\Tests\Unit\Environment\InstallationOriginsDaemonStartupTestHilos;
 use Hilos\Tests\Unit\Environment\InstallationOriginsDaemonStartupTestManager;
 
 DaemonApplication::run(
     {$bootstrapDir},
     {$projectRoot},
-    InstallationOriginsDaemonStartupTestHilos::class,
+    {$facade},
     InstallationOriginsDaemonStartupTestManager::class,
     static function (): void {
     },
@@ -419,6 +471,14 @@ abstract class InstallationOriginsDaemonStartupTestHilos extends Hilos
         DatabaseGuarantee::ONE_LOGICAL_DATABASE,
         DatabaseGuarantee::READ_AFTER_WRITE,
     ];
+}
+
+/**
+ * The same facade with i18n switched on, for a start that has to compare language addresses with the origins.
+ */
+abstract class InstallationOriginsDaemonStartupTestI18nHilos extends InstallationOriginsDaemonStartupTestHilos
+{
+    public const array FEATURES = [HilosFeature::I18N];
 }
 
 /**

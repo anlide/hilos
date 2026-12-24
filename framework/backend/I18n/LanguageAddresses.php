@@ -4,11 +4,12 @@ declare(strict_types=1);
 
 namespace Hilos\I18n;
 
-use Hilos\Auth\Session\SessionCookieDomain;
 use Hilos\Constants\EnvConstants;
 use Hilos\Core\Feature\HilosFeature;
 use Hilos\Environment\Exception\EnvException;
 use Hilos\Environment\Exception\EnvInvalidValueException;
+use Hilos\Environment\InstallationOrigin;
+use Hilos\Environment\InstallationOrigins;
 use Hilos\Hilos;
 use Hilos\I18n\Catalog\BuiltInI18nCatalog;
 use Hilos\I18n\DTO\TabLanguageAddresses;
@@ -32,6 +33,11 @@ use Hilos\I18n\DTO\TabLanguageAddresses;
  * host of a language. Whether the tab goes there is decided by the tab itself, in the browser core,
  * from the addresses its handshake response hands over ({@see forTab()}); the server does not refuse
  * a choice made on a language address.
+ *
+ * Language addresses are public addresses of the installation (HIL-2813), so HILOS_ORIGINS has to list
+ * the main host and every language host. A choice of language changes only the host in the address of a
+ * page, so they have to stand there on the scheme and the port of each entry of a language host. The
+ * start of the daemon asks this ({@see assertListedFor()}); the other reads do not look at the list.
  */
 final class LanguageAddresses
 {
@@ -127,73 +133,6 @@ final class LanguageAddresses
     }
 
     /**
-     * Startup line naming which language-address hosts sit under the session cookie domain.
-     *
-     * The line speaks about those hosts, not about a session: the cookie is decided by the
-     * Host of the socket, and VITE_WS_URL is not visible to the daemon. Environment only, no I/O.
-     *
-     * @return ?string Info line; null when no language address is declared
-     * @throws EnvException When a key is absent from the environment catalog
-     * @throws EnvInvalidValueException When the declaration of language addresses or of the main host
-     *     is malformed, which the daemon start has refused already
-     */
-    public static function sessionCookieDomainCoverage(): ?string
-    {
-        $hosts = self::hosts();
-        if ($hosts === []) {
-            return null;
-        }
-        $mainHost = self::mainHost();
-        if ($mainHost === null) {
-            return null;
-        }
-
-        $mainLabel = $mainHost . ' (main)';
-        $domain = SessionCookieDomain::declared();
-        if ($domain === null) {
-            // Decided before the split: forHost() answers null for every host when the domain is
-            // unset, which would report a domain that covers nothing instead of one that is not set.
-            $labels = [$mainLabel];
-            foreach ($hosts as $host) {
-                $labels[] = $host;
-            }
-
-            return 'Session cookie domain is not set ('
-                . EnvConstants::HILOS_SESSION_COOKIE_DOMAIN->name
-                . '): no language address is covered: '
-                . implode(', ', $labels);
-        }
-
-        $covered = [];
-        $outside = [];
-        if (SessionCookieDomain::forHost($mainHost) !== null) {
-            $covered[] = $mainLabel;
-        } else {
-            $outside[] = $mainLabel;
-        }
-        foreach ($hosts as $host) {
-            if (SessionCookieDomain::forHost($host) !== null) {
-                $covered[] = $host;
-            } else {
-                $outside[] = $host;
-            }
-        }
-        if ($covered === []) {
-            return "Session cookie domain '{$domain}' covers no language address; outside it: "
-                . implode(', ', $outside);
-        }
-        if ($outside === []) {
-            return "Session cookie domain '{$domain}' covers language addresses: "
-                . implode(', ', $covered);
-        }
-
-        return "Session cookie domain '{$domain}' covers language addresses: "
-            . implode(', ', $covered)
-            . '; outside it: '
-            . implode(', ', $outside);
-    }
-
-    /**
      * Refuses a facade that switches i18n on with a malformed declaration of language addresses or of
      * the main host.
      *
@@ -211,6 +150,63 @@ final class LanguageAddresses
         if (in_array(HilosFeature::I18N, Hilos::featuresOf($hilosClass), true)) {
             self::hosts();
             self::mainHost();
+        }
+    }
+
+    /**
+     * Refuses a facade that switches i18n on with language addresses that disagree with HILOS_ORIGINS.
+     *
+     * The daemon preflight asks this right after it has validated the list itself. The first
+     * disagreement is the one refused: the main host, then the language hosts in declared order, then
+     * where a choice of language leads from each listed entry of a language host. An entry of the main
+     * host starts no such check, because a tab on the main host stays there whatever it chooses.
+     *
+     * @param class-string<Hilos> $hilosClass Facade class whose feature declaration decides
+     * @throws EnvException When a key is absent from the environment catalog
+     * @throws EnvInvalidValueException When the facade declares I18N and HILOS_ORIGINS lists no entry for the
+     *     main host or a language host, or lacks one that a choice of language leads to; or when a
+     *     declaration is malformed, which the daemon start has refused already
+     */
+    public static function assertListedFor(string $hilosClass): void
+    {
+        if (!in_array(HilosFeature::I18N, Hilos::featuresOf($hilosClass), true)) {
+            return;
+        }
+        $mainHost = self::mainHost();
+        if ($mainHost === null) {
+            return;
+        }
+        $hosts = self::hosts();
+        $installationOrigins = InstallationOrigins::fromEnv();
+        $entries = $installationOrigins->entries();
+
+        $listedHosts = array_map(static fn (InstallationOrigin $entry): string => $entry->host, $entries);
+        $notListed = 'a host that ' . EnvConstants::HILOS_ORIGINS->name . ' does not list';
+        if (!in_array($mainHost, $listedHosts, true)) {
+            throw self::invalid(EnvConstants::HILOS_LANGUAGE_MAIN_HOST, $notListed, $mainHost);
+        }
+        foreach ($hosts as $code => $host) {
+            if (!in_array($host, $listedHosts, true)) {
+                throw self::invalid(EnvConstants::HILOS_LANGUAGE_HOSTS, $notListed, $code . self::CODE_HOST_SEPARATOR . $host);
+            }
+        }
+
+        // The list is canonical, so one string compares the scheme, the host and the port at once.
+        $listedOrigins = $installationOrigins->origins();
+        foreach ($entries as $entry) {
+            if (!in_array($entry->host, $hosts, true)) {
+                continue;
+            }
+            foreach ([$mainHost, ...array_values($hosts)] as $targetHost) {
+                $target = "{$entry->scheme}://{$targetHost}" . ($entry->hasDefaultPort() ? '' : ":{$entry->port}");
+                if (!in_array($target, $listedOrigins, true)) {
+                    throw self::invalid(
+                        EnvConstants::HILOS_ORIGINS,
+                        "a language address whose language choice leads to unlisted '{$target}'",
+                        $entry->origin,
+                    );
+                }
+            }
         }
     }
 

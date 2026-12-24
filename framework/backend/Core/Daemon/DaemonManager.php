@@ -298,7 +298,6 @@ use Hilos\Environment\Exception\EnvException;
 use Hilos\Environment\NonProductionGate;
 use Hilos\Hilos;
 use Hilos\HilosException;
-use Hilos\I18n\LanguageAddresses;
 use Hilos\Socket\Client\ClientInterface;
 use Hilos\Socket\Client\Interface\WebSocketClientInterface;
 use Hilos\Socket\Client\WebSocketClient;
@@ -1816,12 +1815,6 @@ abstract class DaemonManager extends BaseManager implements
             $sessionCookieName = SessionCookieName::resolve();
             $cookieSource = SessionCookieName::isOverridden() ? 'override' : 'derived';
             Logger::info("Session cookie '{$sessionCookieName}' ({$cookieSource})");
-            if (Hilos::hasFeature(HilosFeature::I18N)) {
-                $sessionCookieCoverage = LanguageAddresses::sessionCookieDomainCoverage();
-                if ($sessionCookieCoverage !== null) {
-                    Logger::info($sessionCookieCoverage);
-                }
-            }
 
             $this->masterHeartbeat = MasterHeartbeat::fromArguments($_SERVER['argv'] ?? []);
             $this->attachMasterHeartbeat();

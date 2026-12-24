@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Hilos\Tests\Unit\Auth\Session;
 
 use Hilos\Auth\Session\SessionCookieDomain;
+use Hilos\Constants\AppEnv;
 use Hilos\Constants\EnvConstants;
 use Hilos\Environment\EnvAccessor;
 use Hilos\Environment\EnvCatalogStub;
@@ -23,6 +24,8 @@ final class SessionCookieDomainTest extends TestCase
     private string|false $previousCookieName = false;
     private string|false $previousDbDatabase = false;
     private string|false $previousDbName = false;
+    private string|false $previousOrigins = false;
+    private string|false $previousAppEnv = false;
 
     protected function setUp(): void
     {
@@ -32,9 +35,13 @@ final class SessionCookieDomainTest extends TestCase
         $this->previousCookieName = getenv(EnvConstants::HILOS_SESSION_COOKIE_NAME->name);
         $this->previousDbDatabase = getenv(EnvConstants::DB_DATABASE->name);
         $this->previousDbName = getenv(EnvConstants::DB_NAME->name);
+        $this->previousOrigins = getenv(EnvConstants::HILOS_ORIGINS->name);
+        $this->previousAppEnv = getenv(EnvConstants::APP_ENV->name);
 
         putenv(EnvConstants::HILOS_SESSION_COOKIE_DOMAIN->name);
         putenv(EnvConstants::HILOS_SESSION_COOKIE_NAME->name);
+        putenv(EnvConstants::HILOS_ORIGINS->name);
+        putenv(EnvConstants::APP_ENV->name . '=' . AppEnv::TEST->value);
         Hilos::$env = new EnvAccessor(EnvCatalogStub::class);
     }
 
@@ -44,6 +51,8 @@ final class SessionCookieDomainTest extends TestCase
         $this->restoreEnv(EnvConstants::HILOS_SESSION_COOKIE_NAME, $this->previousCookieName);
         $this->restoreEnv(EnvConstants::DB_DATABASE, $this->previousDbDatabase);
         $this->restoreEnv(EnvConstants::DB_NAME, $this->previousDbName);
+        $this->restoreEnv(EnvConstants::HILOS_ORIGINS, $this->previousOrigins);
+        $this->restoreEnv(EnvConstants::APP_ENV, $this->previousAppEnv);
         Hilos::$env = $this->previousEnv;
         parent::tearDown();
     }
@@ -201,6 +210,65 @@ final class SessionCookieDomainTest extends TestCase
         }
 
         $this->fail('Declared domain with __Host- session cookie name was not rejected');
+    }
+
+    /** @return iterable<string, array{string, string, string}> Declared domain, HILOS_ORIGINS and the startup line */
+    public static function coverageLines(): iterable
+    {
+        yield 'no domain, several hosts' => [
+            '',
+            'https://app.example.org,https://www.example.org,https://de.example.org',
+            'Session cookie domain is not set (HILOS_SESSION_COOKIE_DOMAIN): each installation host keeps its own session cookie: '
+            . 'app.example.org (primary), www.example.org, de.example.org',
+        ];
+        yield 'no domain, one host' => [
+            '',
+            'https://app.example.org',
+            'Session cookie domain is not set (HILOS_SESSION_COOKIE_DOMAIN): each installation host keeps its own session cookie: '
+            . 'app.example.org (primary)',
+        ];
+        yield 'every host under the domain' => [
+            'example.org',
+            'https://app.example.org,https://www.example.org,https://de.example.org,https://ws.example.org',
+            "Session cookie domain 'example.org' covers installation hosts: "
+            . 'app.example.org (primary), www.example.org, de.example.org, ws.example.org',
+        ];
+        yield 'some hosts under the domain, the primary outside' => [
+            'chat.test',
+            'https://chat-nginx-test,https://chat.test,https://ws.chat.test',
+            "Session cookie domain 'chat.test' covers installation hosts: chat.test, ws.chat.test; "
+            . 'outside it: chat-nginx-test (primary)',
+        ];
+        yield 'no host under the domain' => [
+            'example.org',
+            'https://app.example.net,https://www.example.net',
+            "Session cookie domain 'example.org' covers no installation host; "
+            . 'outside it: app.example.net (primary), www.example.net',
+        ];
+        yield 'one host on two ports' => [
+            'example.org',
+            'https://app.example.org,https://ws.example.org,https://app.example.org:8443',
+            "Session cookie domain 'example.org' covers installation hosts: app.example.org (primary), ws.example.org",
+        ];
+        yield 'IP addresses' => [
+            'example.org',
+            'https://app.example.org,http://127.0.0.1:8080,http://[::1]:8080',
+            "Session cookie domain 'example.org' covers installation hosts: app.example.org (primary); outside it: 127.0.0.1, [::1]",
+        ];
+        yield 'domain in upper case' => [
+            'Example.ORG',
+            'https://app.example.org',
+            "Session cookie domain 'example.org' covers installation hosts: app.example.org (primary)",
+        ];
+    }
+
+    #[DataProvider('coverageLines')]
+    public function testCoverageNamesTheHostsUnderTheDomainAndOutsideIt(string $domain, string $origins, string $expected): void
+    {
+        putenv(EnvConstants::HILOS_SESSION_COOKIE_DOMAIN->name . '=' . $domain);
+        putenv(EnvConstants::HILOS_ORIGINS->name . '=' . $origins);
+
+        $this->assertSame($expected, SessionCookieDomain::coverage());
     }
 
     private function restoreEnv(EnvConstants $key, string|false $value): void

@@ -25,6 +25,8 @@ environment, outside the database and node identity.
 `DefaultLanguage`, `LanguageAddresses`, and `SessionCookieDomain` (backed by
 the shared `InstallationOrigins` / `InstallationOrigin` parser, host/origin
 matching contract, and `framework/tests/Fixtures/installation-origins.json`).
+In a project with `HilosFeature::I18N`, startup then compares the language
+addresses with the list (`LanguageAddresses::assertListedFor()`).
 Each subsystem still reads its existing configuration:
 
 - **WebSocket endpoint:** same-origin `/ws` on the page's address by default in
@@ -215,7 +217,9 @@ Both variables take **bare host names only** — no scheme, no port, and no path
 with one host per built-in language code, one language per host, and the same
 values on every node of a cluster. `HILOS_LANGUAGE_MAIN_HOST` is required once
 `HILOS_LANGUAGE_HOSTS` declares any pair and must not match any declared
-language host; a malformed value refuses daemon startup.
+language host; a malformed value refuses daemon startup. Each of these hosts
+must also stand in `HILOS_ORIGINS` on the same scheme and port as the other
+language addresses, or the daemon does not start.
 
 Keeping `app.example.org` first in `HILOS_ORIGINS` while setting
 `HILOS_LANGUAGE_MAIN_HOST=www.example.org` splits language navigation from
@@ -232,10 +236,14 @@ primary-origin links:
   entry of `HILOS_ORIGINS` (`https://app.example.org`). Second-factor removal
   cancellation links will use that origin when their builder moves from
   `HILOS_SECOND_FACTOR_CANCEL_URL` (not in the code yet — HIL-2815).
-- **Startup check against `HILOS_ORIGINS`:** Verifying at startup that
-  `HILOS_LANGUAGE_MAIN_HOST` and every host in `HILOS_LANGUAGE_HOSTS` are
-  covered by `HILOS_ORIGINS`, and logging a startup diagnostic line for that
-  coverage, is added separately (not in the code yet — HIL-2813).
+- **Startup check against `HILOS_ORIGINS` (active in this version):** The daemon
+  refuses to start when `HILOS_LANGUAGE_MAIN_HOST` or a host in
+  `HILOS_LANGUAGE_HOSTS` is not a host of `HILOS_ORIGINS`. It also refuses when,
+  for a listed entry of a language host, the main host or another language host
+  is not listed on that entry's scheme and port: choosing a language changes only
+  the host in the page's address. Without `https://de.example.org` in the list
+  above, the daemon refuses with
+  `Environment variable 'HILOS_LANGUAGE_HOSTS' has a host that HILOS_ORIGINS does not list in 'de=de.example.org'`.
 
 ### Separate WebSocket origin and client headers
 
@@ -291,11 +299,10 @@ carries strict boundaries:
   domain must belong to one trusted project — never host untrusted or
   third-party services under `HILOS_SESSION_COOKIE_DOMAIN`.
 - **Dependence on the WebSocket `Host` header — log coverage does not guarantee
-  shared sign-in:** At startup, an `I18N` daemon logs which of
-  `HILOS_LANGUAGE_MAIN_HOST` and `HILOS_LANGUAGE_HOSTS` fall under
-  `HILOS_SESSION_COOKIE_DOMAIN` (here `www.example.org (main)` and
-  `de.example.org`). That diagnostic inspects the declared page hosts only and
-  cannot see `VITE_WS_URL`. At runtime, `SessionCookieDomain::forHost()`
+  shared sign-in:** At startup, every daemon logs which hosts of `HILOS_ORIGINS`
+  fall under `HILOS_SESSION_COOKIE_DOMAIN` and which lie outside it (here all
+  four are covered: `app.example.org (primary)`, `www.example.org`,
+  `de.example.org`, and `ws.example.org`). At runtime, `SessionCookieDomain::forHost()`
   evaluates the incoming WebSocket request's `Host` header (`ws.example.org:8443`,
   stripped of `:8443` to `ws.example.org`). Shared sign-in works only when the
   socket's `Host` also equals or sits beneath `example.org` and the reverse

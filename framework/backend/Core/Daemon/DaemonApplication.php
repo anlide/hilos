@@ -39,13 +39,16 @@ use Throwable;
  * A daemon.php collapses to a single {@see run()} call naming its Hilos facade, its
  * manager class, and its persistence init. The spine runs the env prelude, checks the
  * environment against the project catalog and refuses to start naming every required value
- * that has no answer, checks the node's memory ceilings against their startup ratios, claims the
+ * that has no answer, checks the node's memory ceilings against their startup ratios, refuses a
+ * malformed default language, language address, session cookie domain or list of installation
+ * origins, refuses language addresses which that list does not carry, claims the
  * log directory so another daemon cannot share it, points the
  * logger at the daemon log, refuses a framework entity a project extended by halves, refuses a
  * table that does not declare whose set it is part of, refuses a table nobody answers for in the
  * account erasure, refuses a browser connections roster without its session stage, refuses
  * a project that does not state what its database guarantees, lets
- * a node carrying backup refuse a schema it could not anonymize, constructs the manager, hands it
+ * a node carrying backup refuse a schema it could not anonymize, logs which installation hosts
+ * the session cookie domain covers, constructs the manager, hands it
  * a {@see DaemonContext} to
  * compose its servers/routes/modules through {@see DaemonManager::boot()}, and enters the main
  * loop — all under one try/catch that logs and exits ERROR, replacing the four duplicated flat
@@ -105,6 +108,7 @@ final class DaemonApplication
             LanguageAddresses::assertConfiguredFor($hilosClass);
             SessionCookieDomain::assertConfigured();
             InstallationOrigins::assertConfigured();
+            LanguageAddresses::assertListedFor($hilosClass);
 
             // A refusal that the log directory belongs to another daemon cannot be written into
             // that daemon's journal. Logger without a file writes to stdout/stderr — a terminal, or
@@ -168,6 +172,11 @@ final class DaemonApplication
             // A configured change-log database activates a live-column verdict even when
             // this installation offers no backup. Read once, before the manager and loop.
             JournalCoverageGuard::assertMountedTablesPlaced();
+
+            // Said by a daemon that has passed every check above. It stands here and not in
+            // DaemonManager::run(), because the line reads the required HILOS_ORIGINS and unit
+            // tests run that loop without this preflight and without the variable.
+            Logger::info(SessionCookieDomain::coverage());
 
             $manager = new $daemonClass();
             $manager->boot(new DaemonContext($bootstrapDir, $projectRoot));

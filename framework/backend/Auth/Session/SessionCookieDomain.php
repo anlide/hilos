@@ -7,6 +7,8 @@ namespace Hilos\Auth\Session;
 use Hilos\Constants\EnvConstants;
 use Hilos\Environment\Exception\EnvException;
 use Hilos\Environment\Exception\EnvInvalidValueException;
+use Hilos\Environment\InstallationOrigin;
+use Hilos\Environment\InstallationOrigins;
 use Hilos\Hilos;
 
 /**
@@ -119,6 +121,48 @@ final class SessionCookieDomain
                 . self::HOST_ONLY_COOKIE_PREFIX . "'",
             );
         }
+    }
+
+    /**
+     * Startup line naming which hosts of HILOS_ORIGINS sit under the session cookie domain.
+     *
+     * Hosts keep the order of the list, each named once and without its port, which a cookie domain
+     * does not know. The line speaks about those hosts, not about a session: the cookie is decided by
+     * the Host of each handshake ({@see forHost()}). Environment only, no I/O.
+     *
+     * @return string Info line for the daemon log
+     * @throws EnvException When an environment value cannot be read
+     * @throws EnvInvalidValueException When HILOS_ORIGINS is malformed, which the daemon start has refused already
+     */
+    public static function coverage(): string
+    {
+        $hosts = array_unique(array_map(
+            static fn (InstallationOrigin $entry): string => $entry->host,
+            InstallationOrigins::fromEnv()->entries(),
+        ));
+        $covered = [];
+        $outside = [];
+        foreach ($hosts as $position => $host) {
+            $label = $position === 0 ? $host . ' (primary)' : $host;
+            if (self::forHost($host) !== null) {
+                $covered[] = $label;
+            } else {
+                $outside[] = $label;
+            }
+        }
+
+        $domain = self::declared();
+        if ($domain === null) {
+            // A domain that is not declared covers no host, so every one of them is outside.
+            return 'Session cookie domain is not set (' . EnvConstants::HILOS_SESSION_COOKIE_DOMAIN->name
+                . '): each installation host keeps its own session cookie: ' . implode(', ', $outside);
+        }
+        if ($covered === []) {
+            return "Session cookie domain '{$domain}' covers no installation host; outside it: " . implode(', ', $outside);
+        }
+
+        return "Session cookie domain '{$domain}' covers installation hosts: " . implode(', ', $covered)
+            . ($outside === [] ? '' : '; outside it: ' . implode(', ', $outside));
     }
 
     /**

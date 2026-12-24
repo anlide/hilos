@@ -16,8 +16,8 @@ and [WebAuthn origins](../../../framework/backend/Constants/EnvConstants.php#L86
 that those subsystems still read until their own cutovers. The [MCP entries in the page
 catalog](../../../framework/backend/Database/Pages/HilosPageCatalog.php#L721)
 describe admin pages. The daemon mounts the routes declared by registered
-agents through its [shared route registration](../../../framework/backend/Core/Daemon/DaemonManager.php#L1580)
-and marks declared [`MCP_HTTP_ROUTES`](../../../framework/backend/Core/Daemon/DaemonManager.php#L1588).
+agents through its [shared route registration](../../../framework/backend/Core/Daemon/DaemonManager.php#L1579)
+and marks declared [`MCP_HTTP_ROUTES`](../../../framework/backend/Core/Daemon/DaemonManager.php#L1587).
 The shop has no Site MCP endpoint in its current entry configuration.
 See the [local proxy map](../../../demo/ecommerce-shop/frontend/vite.config.ts#L70)
 and the [ordinary](../../../demo/ecommerce-shop/docker/nginx.conf.template#L34)
@@ -31,7 +31,7 @@ HTTPS configurations.
    daemon checks each request to it against the list. The shared HTTP
    entrance makes the same check for every other route
    (not in the code yet — HIL-2832).
-2. [`DaemonApplication::run()`](../../../framework/backend/Core/Daemon/DaemonApplication.php#L106)
+2. [`DaemonApplication::run()`](../../../framework/backend/Core/Daemon/DaemonApplication.php#L109)
    and [`InstallationOrigins::assertConfigured()`](../../../framework/backend/Environment/InstallationOrigins.php#L139)
    verify at startup (before log-root claim, log files, or socket creation)
    that `HILOS_ORIGINS` is present and valid (`scheme://host[:port]` without
@@ -83,7 +83,7 @@ and mounted MCP route marking
 [`TopologyValidator::validateAgentMcpHttpRoutes()`](../../../framework/backend/Core/Topology/TopologyValidator.php#L3643),
 [`HttpRouter::markMcpRoute()`](../../../framework/backend/API/Router/HttpRouter.php#L160) /
 [`isMcpRoute()`](../../../framework/backend/API/Router/HttpRouter.php#L175),
-[`DaemonManager::boot()`](../../../framework/backend/Core/Daemon/DaemonManager.php#L1588),
+[`DaemonManager::boot()`](../../../framework/backend/Core/Daemon/DaemonManager.php#L1587),
 covered by [`HttpRouterTrafficTest`](../../../framework/tests/Unit/HttpRouterTrafficTest.php#L137),
 [`AgentHttpRouteRegistryTest`](../../../framework/tests/Unit/AgentHttpRouteRegistryTest.php#L56),
 and [`TopologyValidatorTest`](../../../framework/tests/Unit/TopologyValidatorTest.php#L574))
@@ -156,16 +156,16 @@ queues `http_reply` by correlation ID. [Routing](../../../framework/backend/Core
 picks the local connection or the origin node. For a remote origin the
 [dispatcher](../../../framework/backend/Core/Daemon/SignalDispatcher.php#L1440)
 sends [`peer_http_reply`](../../../framework/backend/Cluster/Peer/PeerServer.php#L8968)
-back to the [origin master](../../../framework/backend/Core/Daemon/DaemonManager.php#L13271).
+back to the [origin master](../../../framework/backend/Core/Daemon/DaemonManager.php#L13264).
 [`HttpServer::deliver()`](../../../framework/backend/Socket/Server/HttpServer.php#L124)
 releases the hold before [`writeReply()`](../../../framework/backend/Socket/Client/HttpClient.php#L458).
 The tests check the [destination node](../../../framework/tests/Unit/Cluster/Peer/PeerServerClientDeliveryTest.php#L938)
 and [status, headers and body](../../../framework/tests/Unit/Socket/HttpClientParkTest.php#L132).
 
-- **Before handoff.** The master can [refuse a parked HTTP request](../../../framework/backend/Core/Daemon/DaemonManager.php#L14306)
+- **Before handoff.** The master can [refuse a parked HTTP request](../../../framework/backend/Core/Daemon/DaemonManager.php#L14299)
   with 503, for instance [without an agent](../../../framework/tests/Unit/DaemonManagerCommandRefusalTest.php#L363).
   When a peer session ends, [proven non-delivery](transport.md#the-outcome-a-sender-is-owed)
-  also [queues 503](../../../framework/backend/Core/Daemon/DaemonManager.php#L13607)
+  also [queues 503](../../../framework/backend/Core/Daemon/DaemonManager.php#L13600)
   if no link writer ever took the request.
 - **After handoff.** A [peer reply](transport.md#delivery-class-of-every-message)
   can wait across a cut within the same session. If the session ends after

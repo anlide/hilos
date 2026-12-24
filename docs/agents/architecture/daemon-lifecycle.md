@@ -76,13 +76,16 @@ is the daemon's own check of required names, in step 1, after the prelude.
 
    Right after `SessionCookieDomain::assertConfigured()` and **ahead of**
    `LogRootOwnershipGuard::claimLogRoot()` and `Logger::setLogFile()`,
-   [`DaemonApplication::run()`](../../../framework/backend/Core/Daemon/DaemonApplication.php#L106)
+   [`DaemonApplication::run()`](../../../framework/backend/Core/Daemon/DaemonApplication.php#L109)
    calls [`InstallationOrigins::assertConfigured()`](../../../framework/backend/Environment/InstallationOrigins.php#L139)
    to parse and validate `HILOS_ORIGINS` (`scheme://host[:port]`, rejecting `http`
    under `APP_ENV` `prod` or `staging`), throwing `EnvInvalidValueException` to
    stdout/stderr before any log-directory claim, log file, or network entrance opens;
    neither `CliApplication` nor `WorkerApplication` runs this gate
    ([`InstallationOriginsDaemonStartupTest`](../../../framework/tests/Unit/Environment/InstallationOriginsDaemonStartupTest.php)).
+   Next, a facade with `I18N` compares its language addresses with that list
+   (`LanguageAddresses::assertListedFor()`), and right before creating the manager every daemon
+   logs which hosts of the list the session cookie domain covers (`SessionCookieDomain::coverage()`).
 3. `LogRootOwnershipGuard::claimLogRoot()` claims this daemon as the owner of the log
    directory, or refuses the start when a marker already names another environment or
    node, or cannot be read. It runs after the required-environment check — `APP_ENV` and

@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Unit\I18n;
 
+use Hilos\Constants\AppEnv;
 use Hilos\Constants\EnvConstants;
 use Hilos\Core\Feature\HilosFeature;
 use Hilos\Environment\EnvAccessor;
@@ -19,11 +20,13 @@ use PHPUnit\Framework\TestCase;
 final class LanguageAddressesTest extends TestCase
 {
     private const string DECLARED = 'de=de.example.org,ru=ru.example.org';
+    private const string MAIN_HOST = 'www.example.org';
 
     private ?EnvAccessor $previousEnv;
     private string|false $previousHosts;
     private string|false $previousMainHost;
-    private string|false $previousCookieDomain;
+    private string|false $previousOrigins;
+    private string|false $previousAppEnv;
 
     protected function setUp(): void
     {
@@ -31,9 +34,11 @@ final class LanguageAddressesTest extends TestCase
         $this->previousEnv = Hilos::$env;
         $this->previousHosts = getenv(EnvConstants::HILOS_LANGUAGE_HOSTS->name);
         $this->previousMainHost = getenv(EnvConstants::HILOS_LANGUAGE_MAIN_HOST->name);
-        $this->previousCookieDomain = getenv(EnvConstants::HILOS_SESSION_COOKIE_DOMAIN->name);
+        $this->previousOrigins = getenv(EnvConstants::HILOS_ORIGINS->name);
+        $this->previousAppEnv = getenv(EnvConstants::APP_ENV->name);
         putenv(EnvConstants::HILOS_LANGUAGE_MAIN_HOST->name);
-        putenv(EnvConstants::HILOS_SESSION_COOKIE_DOMAIN->name);
+        putenv(EnvConstants::HILOS_ORIGINS->name);
+        putenv(EnvConstants::APP_ENV->name . '=' . AppEnv::TEST->value);
         Hilos::$env = new EnvAccessor(EnvCatalogStub::class);
     }
 
@@ -49,10 +54,15 @@ final class LanguageAddressesTest extends TestCase
         } else {
             putenv(EnvConstants::HILOS_LANGUAGE_MAIN_HOST->name . '=' . $this->previousMainHost);
         }
-        if ($this->previousCookieDomain === false) {
-            putenv(EnvConstants::HILOS_SESSION_COOKIE_DOMAIN->name);
+        if ($this->previousOrigins === false) {
+            putenv(EnvConstants::HILOS_ORIGINS->name);
         } else {
-            putenv(EnvConstants::HILOS_SESSION_COOKIE_DOMAIN->name . '=' . $this->previousCookieDomain);
+            putenv(EnvConstants::HILOS_ORIGINS->name . '=' . $this->previousOrigins);
+        }
+        if ($this->previousAppEnv === false) {
+            putenv(EnvConstants::APP_ENV->name);
+        } else {
+            putenv(EnvConstants::APP_ENV->name . '=' . $this->previousAppEnv);
         }
         Hilos::$env = $this->previousEnv;
         parent::tearDown();
@@ -287,68 +297,122 @@ final class LanguageAddressesTest extends TestCase
         $this->assertNull(LanguageAddresses::forTab(false));
     }
 
-    public function testSessionCookieDomainCoversEveryLanguageAddress(): void
+    /** @return iterable<string, array{string, string}> HILOS_ORIGINS that lists the main host and every declared language host */
+    public static function listedAddresses(): iterable
     {
-        putenv(EnvConstants::HILOS_LANGUAGE_HOSTS->name . '=' . self::DECLARED);
-        putenv(EnvConstants::HILOS_LANGUAGE_MAIN_HOST->name . '=example.org');
-        putenv(EnvConstants::HILOS_SESSION_COOKIE_DOMAIN->name . '=example.org');
-
-        $this->assertSame(
-            "Session cookie domain 'example.org' covers language addresses: "
-            . 'example.org (main), de.example.org, ru.example.org',
-            LanguageAddresses::sessionCookieDomainCoverage(),
-        );
+        yield 'the primary origin is not the main host' => [
+            'https://app.example.org,https://www.example.org,https://de.example.org,https://ru.example.org',
+            self::DECLARED,
+        ];
+        yield 'a main host without language hosts' => ['https://app.example.org,https://www.example.org', ''];
+        yield 'every address on a port of its own' => [
+            'https://www.example.org:8443,https://de.example.org:8443,https://ru.example.org:8443',
+            self::DECLARED,
+        ];
+        yield 'the main host on one more port, without language hosts there' => [
+            'https://www.example.org,https://de.example.org,https://ru.example.org,https://www.example.org:8443',
+            self::DECLARED,
+        ];
+        yield 'the whole set on two ports, entries interleaved' => [
+            'https://de.example.org:8443,https://www.example.org,https://ru.example.org,'
+            . 'https://www.example.org:8443,https://de.example.org,https://ru.example.org:8443',
+            self::DECLARED,
+        ];
     }
 
-    public function testSessionCookieDomainCoversSomeLanguageAddresses(): void
+    #[DataProvider('listedAddresses')]
+    public function testAFacadeWithI18nAcceptsAddressesTheOriginsList(string $origins, string $hosts): void
     {
-        putenv(EnvConstants::HILOS_LANGUAGE_HOSTS->name . '=de=de.example.org,ru=example.de');
-        putenv(EnvConstants::HILOS_LANGUAGE_MAIN_HOST->name . '=example.org');
-        putenv(EnvConstants::HILOS_SESSION_COOKIE_DOMAIN->name . '=example.org');
+        $this->declareAddresses($origins, $hosts, self::MAIN_HOST);
 
-        $this->assertSame(
-            "Session cookie domain 'example.org' covers language addresses: "
-            . 'example.org (main), de.example.org; outside it: example.de',
-            LanguageAddresses::sessionCookieDomainCoverage(),
-        );
+        $this->expectNotToPerformAssertions();
+        LanguageAddresses::assertListedFor(LanguageAddressesI18nHilos::class);
     }
 
-    public function testSessionCookieDomainCoversNoLanguageAddress(): void
+    /**
+     * @return iterable<string, array{string, string, string, string}> HILOS_ORIGINS, language hosts, the variable with
+     *     the problem and the element the refusal names
+     */
+    public static function unlistedAddresses(): iterable
     {
-        putenv(EnvConstants::HILOS_LANGUAGE_HOSTS->name . '=de=de.example.org,ru=example.de');
-        putenv(EnvConstants::HILOS_LANGUAGE_MAIN_HOST->name . '=example.org');
-        putenv(EnvConstants::HILOS_SESSION_COOKIE_DOMAIN->name . '=example.com');
-
-        $this->assertSame(
-            "Session cookie domain 'example.com' covers no language address; outside it: "
-            . 'example.org (main), de.example.org, example.de',
-            LanguageAddresses::sessionCookieDomainCoverage(),
-        );
-
-        putenv(EnvConstants::HILOS_SESSION_COOKIE_DOMAIN->name);
-
-        $this->assertSame(
-            'Session cookie domain is not set (HILOS_SESSION_COOKIE_DOMAIN): no language address is covered: '
-            . 'example.org (main), de.example.org, example.de',
-            LanguageAddresses::sessionCookieDomainCoverage(),
-        );
-
-        putenv(EnvConstants::HILOS_LANGUAGE_HOSTS->name);
-
-        $this->assertNull(LanguageAddresses::sessionCookieDomainCoverage());
+        yield 'a language host' => [
+            'https://www.example.org,https://de.example.org',
+            self::DECLARED,
+            "'HILOS_LANGUAGE_HOSTS' has a host that HILOS_ORIGINS does not list",
+            'ru=ru.example.org',
+        ];
+        yield 'the first of two language hosts' => [
+            'https://www.example.org',
+            self::DECLARED,
+            "'HILOS_LANGUAGE_HOSTS' has a host that HILOS_ORIGINS does not list",
+            'de=de.example.org',
+        ];
+        yield 'the main host ahead of the language hosts' => [
+            'https://app.example.org',
+            self::DECLARED,
+            "'HILOS_LANGUAGE_MAIN_HOST' has a host that HILOS_ORIGINS does not list",
+            'www.example.org',
+        ];
+        yield 'a main host without language hosts' => [
+            'https://app.example.org',
+            '',
+            "'HILOS_LANGUAGE_MAIN_HOST' has a host that HILOS_ORIGINS does not list",
+            'www.example.org',
+        ];
+        yield 'a language host listed on another port' => [
+            'https://www.example.org:8443,https://de.example.org:8443,https://ru.example.org',
+            self::DECLARED,
+            "'HILOS_ORIGINS' has a language address whose language choice leads to unlisted 'https://ru.example.org:8443'",
+            'https://de.example.org:8443',
+        ];
+        yield 'the main host listed under another scheme' => [
+            'https://www.example.org,https://de.example.org,https://ru.example.org,http://de.example.org',
+            self::DECLARED,
+            "'HILOS_ORIGINS' has a language address whose language choice leads to unlisted 'http://www.example.org'",
+            'http://de.example.org',
+        ];
     }
 
-    public function testSessionCookieDomainLeavesTheMainHostOutside(): void
-    {
-        putenv(EnvConstants::HILOS_LANGUAGE_HOSTS->name . '=' . self::DECLARED);
-        putenv(EnvConstants::HILOS_LANGUAGE_MAIN_HOST->name . '=www.example.net');
-        putenv(EnvConstants::HILOS_SESSION_COOKIE_DOMAIN->name . '=example.org');
+    #[DataProvider('unlistedAddresses')]
+    public function testAFacadeWithI18nIsRefusedAddressesTheOriginsDoNotList(
+        string $origins,
+        string $hosts,
+        string $variableAndProblem,
+        string $element,
+    ): void {
+        $this->declareAddresses($origins, $hosts, self::MAIN_HOST);
 
-        $this->assertSame(
-            "Session cookie domain 'example.org' covers language addresses: "
-            . 'de.example.org, ru.example.org; outside it: www.example.net (main)',
-            LanguageAddresses::sessionCookieDomainCoverage(),
-        );
+        $this->assertRefused(static function (): void {
+            LanguageAddresses::assertListedFor(LanguageAddressesI18nHilos::class);
+        }, $element, $variableAndProblem);
+    }
+
+    public function testAFacadeWithI18nThatDeclaresNoAddressesIsNotComparedWithTheOrigins(): void
+    {
+        $this->declareAddresses('https://app.example.org', '', '');
+
+        $this->expectNotToPerformAssertions();
+        LanguageAddresses::assertListedFor(LanguageAddressesI18nHilos::class);
+    }
+
+    public function testAFacadeWithoutI18nIsNotComparedWithTheOrigins(): void
+    {
+        $this->declareAddresses('https://app.example.org', self::DECLARED, self::MAIN_HOST);
+
+        $this->expectNotToPerformAssertions();
+        LanguageAddresses::assertListedFor(LanguageAddressesWithoutI18nHilos::class);
+    }
+
+    /**
+     * @param string $origins Value of HILOS_ORIGINS
+     * @param string $hosts Value of HILOS_LANGUAGE_HOSTS
+     * @param string $mainHost Value of HILOS_LANGUAGE_MAIN_HOST
+     */
+    private function declareAddresses(string $origins, string $hosts, string $mainHost): void
+    {
+        putenv(EnvConstants::HILOS_ORIGINS->name . '=' . $origins);
+        putenv(EnvConstants::HILOS_LANGUAGE_HOSTS->name . '=' . $hosts);
+        putenv(EnvConstants::HILOS_LANGUAGE_MAIN_HOST->name . '=' . $mainHost);
     }
 
     /**
