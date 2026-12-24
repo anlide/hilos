@@ -325,10 +325,15 @@ daemon sends its own body only to a browser whose connection this node holds:
 it never rides the peer link, whose 8 MiB queue two such downloads would
 overflow and drop together with every other frame between the nodes. A browser
 on another node gets a 500 at any size, and the line names its node and the
-env. The nginx side, beside the location proxying the daemon:
+env. The nginx side, beside the location proxying the daemon, which hands on the
+address the browser asked for; without that line nginx sends the daemon the name
+of the upstream:
 
 ```nginx
-location = /_hilos/file { proxy_pass http://daemon; }
+location = /_hilos/file {
+    proxy_pass http://daemon;
+    proxy_set_header Host $http_host;
+}
 location ^~ /_files_internal/ { internal; alias /path/to/files/; }
 ```
 

@@ -385,11 +385,17 @@ def ensure_open_for_tests(stand, timeout):
         pause(pending[0])
 
 
-def _upgrade_curl(url, cookie=None, seconds=3):
-    """The browser upgrade request shared by the one-shot and held-socket commands."""
+def _upgrade_curl(url, cookie=None, seconds=3, host=None):
+    """The browser upgrade request shared by the one-shot and held-socket commands.
+
+    `host` is the name the request asks for when the URL carries an address instead of it: a
+    browser opens the entry by its name, the one the stand's HILOS_ORIGINS lists (HIL-2817).
+    """
     args = ["curl", "--http1.1", "-k", "-sS", "-D", "-", "-o", "/dev/null", "--max-time", str(seconds),
             "-H", "Connection: Upgrade", "-H", "Upgrade: websocket",
             "-H", "Sec-WebSocket-Version: 13", "-H", "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ=="]
+    if host is not None:
+        args.extend(["-H", f"Host: {host}"])
     if cookie is not None:
         args.extend(["-H", f"Cookie: hilos_stand_master={cookie}"])
     return [*args, url]
@@ -408,7 +414,7 @@ def entry_upgrade(stand, master=None):
     if stand.entry is None:
         raise StandRefused(f"{stand.project} has no browser entry (x-hilos-cluster.entry)")
     outcome = _run(["docker", "exec", stand.cli_container,
-                    *_upgrade_curl(f"https://{stand.entry.ip}/ws", master)])
+                    *_upgrade_curl(f"https://{stand.entry.ip}/ws", master, host=stand.entry.container)])
     status, upstream = _upgrade_status(outcome.out)
     if status is None:
         return Outcome(outcome.code or 1, "", outcome.err or "entry upgrade gave no HTTP response")
@@ -434,20 +440,22 @@ def entry_json(stand, path):
 
 # Read the 101 and its first, unmasked WebSocket text frame inside the stand's CLI container.
 # PHP is already in that image; this uses the same TLS entry and cookie as a browser without
-# adding a one-off script to the mounted repository (HIL-1305).
+# adding a one-off script to the mounted repository (HIL-1305). It dials the entry's address and
+# asks for the entry's name, as `_upgrade_curl` does.
 ENTRY_WELCOME_PHP = r'''
 $entry = $argv[1];
-$master = $argv[2];
-$cookieName = $argv[3];
-$token = $argv[4];
-$pass = $argv[5];
+$host = $argv[2];
+$master = $argv[3];
+$cookieName = $argv[4];
+$token = $argv[5];
+$pass = $argv[6];
 $context = stream_context_create(['ssl' => ['verify_peer' => false, 'verify_peer_name' => false]]);
 $socket = stream_socket_client("tls://{$entry}:443", $number, $error, 5, STREAM_CLIENT_CONNECT, $context);
 if ($socket === false) { fwrite(STDERR, "entry welcome: {$error}\n"); exit(1); }
 stream_set_timeout($socket, 5);
 $path = '/ws' . ($pass === '' ? '' : '?hilosPass=' . rawurlencode($pass));
 $cookies = 'hilos_stand_master=' . $master . ($token === '' ? '' : '; ' . $cookieName . '=' . $token);
-$request = "GET {$path} HTTP/1.1\r\nHost: {$entry}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+$request = "GET {$path} HTTP/1.1\r\nHost: {$host}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
     . "Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nCookie: {$cookies}\r\n\r\n";
 fwrite($socket, $request);
 $raw = '';
@@ -519,7 +527,7 @@ def entry_welcome(stand, master, token=None, pass_code=None):
             return probe
         cookie_name = _session_cookie_names[stand.project]
     answer = _run(["docker", "exec", stand.cli_container, "php", "-r", ENTRY_WELCOME_PHP,
-                   stand.entry.ip, master, cookie_name, token or "", pass_code or ""])
+                   stand.entry.ip, stand.entry.container, master, cookie_name, token or "", pass_code or ""])
     if answer.code != 0:
         return Outcome(answer.code, "", answer.err or "entry welcome failed")
     try:
@@ -558,7 +566,7 @@ def entry_hold(stand, master, action):
         script = (f'if [ -f {pid_file} ]; then read hold < {pid_file}; '
                   f'kill "$hold" 2>/dev/null || true; rm -f {pid_file}; fi')
         return _run(["docker", "exec", stand.cli_container, "sh", "-c", script])
-    curl = _upgrade_curl(f"https://{stand.entry.ip}/ws", master, seconds=600)
+    curl = _upgrade_curl(f"https://{stand.entry.ip}/ws", master, seconds=600, host=stand.entry.container)
     script = (shlex.join(curl) + f" > /tmp/hilos-entry-hold.out 2>&1 & "
               f'hold=$!; echo "$hold" > {pid_file}; wait "$hold"')
     return _run(["docker", "exec", "-d", stand.cli_container, "sh", "-c", script])
@@ -571,10 +579,12 @@ def entry_hold(stand, master, action):
 # that the master's pongs pile up in its outbound bytes. A whole frame of any kind is what tells the
 # master the browser is there, so `silent` is the one mode the master sees as silence. What the
 # socket saw and did is published in its state file, written whole by a rename; nothing is printed.
+# It dials the entry's address and asks for the entry's name, as `_upgrade_curl` does.
 LIVENESS_HOLD_PHP = r'''
 $entry = $argv[1];
-$master = $argv[2];
-$base = $argv[3];
+$host = $argv[2];
+$master = $argv[3];
+$base = $argv[4];
 $modeFile = $base . '.mode';
 $stateFile = $base . '.state';
 $floodLimit = 256 * 1024 * 1024;
@@ -594,7 +604,7 @@ $socket = stream_socket_client("tls://{$entry}:443", $number, $error, 5, STREAM_
 if ($socket === false) { $publish(['state' => 'failed', 'closedBy' => "connect: {$error}"]); exit(1); }
 stream_set_timeout($socket, 5);
 $key = base64_encode(random_bytes(16));
-fwrite($socket, "GET /ws HTTP/1.1\r\nHost: {$entry}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+fwrite($socket, "GET /ws HTTP/1.1\r\nHost: {$host}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
     . "Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: {$key}\r\nCookie: hilos_stand_master={$master}\r\n\r\n");
 $buffer = '';
 while (($boundary = strpos($buffer, "\r\n\r\n")) === false) {
@@ -727,7 +737,7 @@ def liveness_hold(stand, name, action, master=None):
         if prepared.code != 0:
             return prepared
         return _said(_run(["docker", "exec", "-d", stand.cli_container, "php", "-r", LIVENESS_HOLD_PHP,
-                           stand.entry.ip, master, base]),
+                           stand.entry.ip, stand.entry.container, master, base]),
                      f"cluster: holding liveness socket {name} on {master}")
     if master is not None:
         raise StandRefused(LIVENESS_HOLD_USAGE)

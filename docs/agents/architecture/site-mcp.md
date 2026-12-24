@@ -45,9 +45,19 @@ HTTPS configurations.
    and [`isAllowedOrigin()`](../../../framework/backend/Environment/InstallationOrigins.php#L248)
    ([`installation-origins.json`](../../../framework/tests/Fixtures/installation-origins.json),
    [`InstallationOriginsTest`](../../../framework/tests/Unit/Environment/InstallationOriginsTest.php)).
-4. Compare the client's external `Host` with what the daemon receives through
-   the local, ordinary and cluster proxies, including the port
-   (not in the code yet — HIL-2817).
+4. The client's external `Host` reaches the daemon with its port through the
+   local, ordinary and cluster proxies. The
+   [ordinary](../../../demo/ecommerce-shop/docker/nginx.conf.template) and
+   [cluster](../../../demo/ecommerce-shop/docker/nginx.cluster.conf.template)
+   nginx templates and the
+   [local file gateway](../../../demo/ecommerce-shop/docker/nginx.files-local.conf)
+   set `proxy_set_header Host $http_host;` in every proxied location, and the
+   [development proxy](../../../demo/ecommerce-shop/frontend/vite.config.ts)
+   leaves the header alone.
+   [`DemoProxyHostGuardTest`](../../../framework/tests/Unit/Environment/DemoProxyHostGuardTest.php)
+   refuses any other form in the proxy files of the demos. These files have no
+   location for an MCP route: a project that mounts one proxies it with the same
+   header.
 
 ## Which Requests Reach Site?
 

@@ -61,13 +61,11 @@ export default defineConfig(({ mode, command, isSsrBuild }) => {
         '/_hilos/file': {
           target:
             env.VITE_FILES_TARGET || 'http://roblox-game-server-files-local',
-          changeOrigin: true,
         },
         '/_hilos/data-export': {
           target:
             env.VITE_DATA_EXPORT_TARGET ||
             'http://roblox-game-server-daemon-local:8090',
-          changeOrigin: true,
         },
         // Same-origin WebSocket: serving the page and the socket from the same
         // origin lets the session cookie (SameSite=Strict) and rotation ticket

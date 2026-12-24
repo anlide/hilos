@@ -68,7 +68,6 @@ export default defineConfig(({ mode, command, isSsrBuild }) => {
           target:
             env.VITE_DATA_EXPORT_TARGET ||
             'http://file-gallery-manager-daemon-local:8090',
-          changeOrigin: true,
         },
         // Same-origin WebSocket: serving the page and the socket from the same
         // origin lets the session cookie (SameSite=Strict) and rotation ticket

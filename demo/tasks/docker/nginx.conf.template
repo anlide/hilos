@@ -109,7 +109,7 @@ http {
         # Session authorization stays in the agent; only nginx reads the archive body.
         location = /_hilos/data-export {
             proxy_pass http://${FRONTEND_HTML_UPSTREAM}:8090;
-            proxy_set_header Host $host;
+            proxy_set_header Host $http_host;
             proxy_set_header X-Real-IP $remote_addr;
         }
         location ^~ /__hilos_data_export/ {
@@ -118,7 +118,7 @@ http {
         }
         location = /_hilos/legal-acceptances-export {
             proxy_pass http://${FRONTEND_HTML_UPSTREAM}:8090;
-            proxy_set_header Host $host;
+            proxy_set_header Host $http_host;
             proxy_set_header X-Real-IP $remote_addr;
         }
         location ^~ /__hilos_legal_export/ {
@@ -130,7 +130,7 @@ http {
         # published file. The browser keeps the same origin and session cookie.
         location = /_hilos/file {
             proxy_pass http://${FRONTEND_HTML_UPSTREAM}:8090;
-            proxy_set_header Host $host;
+            proxy_set_header Host $http_host;
             proxy_set_header X-Real-IP $remote_addr;
         }
         location ^~ /__hilos_files/ {
@@ -143,7 +143,7 @@ http {
             proxy_http_version 1.1;
             proxy_set_header Upgrade $http_upgrade;
             proxy_set_header Connection $connection_upgrade;
-            proxy_set_header Host $host;
+            proxy_set_header Host $http_host;
             proxy_set_header X-Real-IP $remote_addr;
             proxy_read_timeout 3600s;
         }

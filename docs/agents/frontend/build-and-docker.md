@@ -109,7 +109,9 @@ chat demo's `LLM_LOCAL_URL` at the same address.
 
 - HTTP surfaces (vite, daemon status, ws) are already reachable over
   the preview lane `*.hilos` on Tailscale — Caddy runs host-network and proxies
-  host loopback, so nothing needs to move off `127.0.0.1`.
+  host loopback, so nothing needs to move off `127.0.0.1`. The demo's preview
+  overlay (`docker/docker-compose.preview.yml`) adds its `*.hilos` names to the
+  stand's address list, `HILOS_ORIGINS`.
 - MySQL and the local/test nginx ports have no proxy; reach them by SSH tunnel
   over Tailscale.
 

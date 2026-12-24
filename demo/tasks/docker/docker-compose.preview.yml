@@ -12,8 +12,29 @@
 # browser at wss://ws.tasks.hilos instead, which Caddy terminates and proxies to
 # the daemon's WebSocket. HMR is turned off because its own socket can't traverse
 # the TLS proxy cleanly and the preview shows finished work, not live edits.
+#
+# The page, the socket and the status page are opened here by their *.hilos names, so
+# the overlay puts those names before the local addresses in HILOS_ORIGINS, the page
+# first: links in letters lead to the first entry. pma.tasks.hilos is phpMyAdmin, not an
+# address of the installation, and is not listed.
+
+# One list for the three services that read it. After the preview names comes the value of
+# x-local-origins in docker-compose.local.yml, copied because an anchor does not cross
+# files: change it there and here together.
+x-preview-origins: &preview-origins
+  "https://tasks.hilos,https://ws.tasks.hilos,https://status.tasks.hilos,${HILOS_ORIGINS:-http://localhost:${FRONTEND_DEV_PORT:-5174},https://localhost:${NGINX_HTTPS_PORT:-444},http://localhost:${HTTP_STATUS_HOST_PORT:-8098},http://localhost:${WEBSOCKET_HOST_PORT:-8100}}"
+
 services:
+  tasks-daemon-local:
+    environment:
+      HILOS_ORIGINS: *preview-origins
+
   tasks-frontend-local:
     environment:
+      HILOS_ORIGINS: *preview-origins
       VITE_WS_URL: "wss://ws.tasks.hilos"
       VITE_DISABLE_HMR: "1"
+
+  tasks-frontend-cli-local:
+    environment:
+      HILOS_ORIGINS: *preview-origins

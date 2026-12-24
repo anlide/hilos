@@ -647,51 +647,64 @@ Prepare reverse proxies, internal file gateways, and local development proxies
 **before** HTTP and WebSocket host/origin enforcement is turned on, so every
 proxied HTTP request and `/ws` upgrade reaches the daemon with the visitor's
 public `Host` (including any non-standard port) and client-supplied `Origin`
-intact (not in the code yet — HIL-2817).
+intact. The nginx templates, file gateways, and development proxies of the demos
+forward both headers this way. The proxies of your project and the web server in
+front of them owe the same.
 
 Header-forwarding and boundary rules:
 
 - **Preserve external `Host` (with port) and incoming `Origin` everywhere:**
   Forward the external `Host` header — keeping its explicit `:port` whenever the
   public origin uses a non-standard port — and pass through any incoming
-  `Origin` header unchanged on HTTP endpoints (including readiness probes,
-  `/_hilos/file`, `/_hilos/data-export`, `/_hilos/legal-acceptances-export`,
-  `/.well-known/webauthn`, and optional project HTTP routes) and on `/ws`
-  WebSocket upgrades (not in the code yet — HIL-2817). Apply the same rule to
-  development proxies and internal file-serving gateways so readiness checks and
-  file downloads preserve the public `Host` and port in local and test
-  environments as well (not in the code yet — HIL-2817).
+  `Origin` header unchanged in every location that proxies to the daemon: the
+  `/ws` upgrade, `/_hilos/file`, `/_hilos/data-export`,
+  `/_hilos/legal-acceptances-export`, and any HTTP route of your project. A demo
+  proxies only those of the named paths it serves. A route beyond them needs a
+  location of its own with the same header, `GET /.well-known/webauthn` included
+  (not in the code yet — HIL-2820). Development proxies and internal file-serving
+  gateways follow the same rule, so a file download keeps the public `Host` and
+  port in local and test environments as well.
+- **A client that dials the proxy by address still names the installation:** A
+  readiness check or a script that connects to the proxy by IP address or by an
+  internal name sends an address from `HILOS_ORIGINS` in `Host`. The cluster
+  harness opens `/ws` this way: `entry_upgrade()` in
+  `framework/docker/cluster/control.py` connects to the IP address of the entry
+  and sends the entry's name, which the stand lists in `HILOS_ORIGINS`.
 - **Never widen `HILOS_ORIGINS` with internal service addresses:**
   Each entry in `HILOS_ORIGINS` is an entrance from the browser's network.
   Do not add internal probe, peer, upstream, database, SMTP, emulator, or
   command-channel addresses. This includes loopback proxy targets and
   internal Docker service addresses such as `http://chat-local:8090`,
-  `http://chat-local:8092`, and `http://chat-files-local`. Proxy header
-  forwarding is covered by the proxy preparation change (not in the code yet — HIL-2817).
-- **Do not copy `$host` or `changeOrigin: true` as port-preserving defaults:**
-  Inspect current demo proxy configurations carefully rather than copying them
-  verbatim when non-standard ports or host checks are involved:
-  - **Nginx (`demo/chat/docker/nginx.conf.template`):** Today the proxied
-    locations (`/_hilos/data-export`, `/_hilos/legal-acceptances-export`, `/ws`,
-    and `/_hilos/file`, as well as `/_hilos/file` in
-    `demo/chat/docker/nginx.files-local.conf`) set `proxy_set_header Host $host;`.
-    In nginx, `$host` strips any port from the incoming `Host` header (unlike
-    `$http_host`, which preserves `host:port`), turning
-    `Host: app.example.org:8443` or `Host: ws.example.org:8443` into bare
-    `app.example.org` or `ws.example.org`. Do not copy `$host` assuming it
-    preserves a non-standard port; updating the proxy templates to preserve the
-    external `Host` with its port and the incoming `Origin` is tracked
-    separately (not in the code yet — HIL-2817).
-  - **Vite development proxy (`demo/chat/frontend/vite.config.ts`):** Today the
-    proxied HTTP entries (`/status-data`, `/_hilos/data-export`,
-    `/_hilos/legal-acceptances-export`, and `/_hilos/file`) set
-    `changeOrigin: true` (while `/ws` sets `ws: true` without `changeOrigin`).
-    In Vite's proxy, `changeOrigin: true` rewrites the outgoing `Host` header to
-    the internal target container's host and port (such as `chat-local:8090` or
-    `chat-files-local`), discarding the browser's external host and port. Do
-    not copy `changeOrigin: true` assuming it preserves the external `Host` and
-    port; updating development and file proxies to keep the external `Host`
-    (with port) and `Origin` is part of the same proxy preparation change (not in the code yet — HIL-2817).
+  `http://chat-local:8092`, and `http://chat-files-local`. A proxy that forwards
+  `Host` as it came needs none of them in the list.
+- **Forward `Host` the way the demo proxies do:**
+  - **Nginx (`demo/chat/docker/nginx.conf.template`):** Every proxied location
+    (`/_hilos/data-export`, `/_hilos/legal-acceptances-export`, `/ws`, and
+    `/_hilos/file`, as well as `/_hilos/file` in
+    `demo/chat/docker/nginx.files-local.conf`) sets
+    `proxy_set_header Host $http_host;`. `$http_host` is the header as the
+    browser sent it, so `Host: app.example.org:8443` and
+    `Host: ws.example.org:8443` arrive with their port. `$host` drops the port,
+    `$server_port` is the port nginx listens on rather than the one the visitor
+    opened, and a location without a `Host` line sends the name of its upstream,
+    such as `chat-local:8090`. `Origin` needs no line: nginx passes on the
+    request headers it is not told to change.
+  - **Vite development proxy (`demo/chat/frontend/vite.config.ts`):** Every entry
+    (`/status-data`, `/_hilos/data-export`, `/_hilos/legal-acceptances-export`,
+    `/ws`, and `/_hilos/file`) is an object with its `target`, and `/ws` adds
+    `ws: true`. Vite then keeps the browser's `Host` and `Origin`.
+    `changeOrigin: true` would put the host and port of the target, such as
+    `chat-local:8090` or `chat-files-local`, in place of the browser's. An entry
+    written as a bare string (`'/ws': 'http://…'`) turns `changeOrigin` on by
+    itself, so write the object. The Angular demos write their entries in
+    `frontend/proxy.conf.json`, also as objects without `changeOrigin`.
+  - **What holds the demos to it:**
+    `framework/tests/Unit/Environment/DemoProxyHostGuardTest.php` reads the nginx
+    files and the development proxy configurations of every demo. It refuses any
+    other `Host` line, a `proxy_pass` without one, and `changeOrigin`; a
+    bare-string entry it does not notice. It reads files and sends no request,
+    and it does not see the proxies of your project: compare there the `Host` a
+    browser sent with the one the daemon received.
 - **Narrow forwarding on a former `rpId` domain:** When a migrated installation
   serves `GET /.well-known/webauthn` on its previous passkey `rpId` domain, the
   reverse proxy on that former domain forwards **only** that exact path to an
@@ -707,9 +720,10 @@ Header-forwarding and boundary rules:
 
 Supply the same ordered list to the frontend build and every daemon node.
 Turn on HTTP and WebSocket host/origin refusals **last** (`InstallationOrigins`
-startup validation is already active), after the link, auth, and build reader
-changes listed above, and proxy forwarding of external `Host` with port and
-`Origin` (not in the code yet — HIL-2817).
+startup validation is already active): after the link, auth, and build reader
+changes listed above, and once every proxy in front of the daemon forwards the
+external `Host` with its port and `Origin`, as the
+[demo proxies](#proxy-configuration-before-enforcement) do.
 
 Today only a mounted MCP route has this check. When the project mounts `POST /mcp`
 ([Site MCP](../agents/architecture/site-mcp.md#which-requests-reach-site)),

@@ -139,7 +139,7 @@ http {
             if ($hilos_stand_http = '') { return 421; }
             proxy_pass http://$hilos_stand_http;
             add_header X-Hilos-Stand-Master $upstream_addr always;
-            proxy_set_header Host $host;
+            proxy_set_header Host $http_host;
             proxy_set_header X-Real-IP $remote_addr;
         }
         location ^~ /__hilos_data_export/ {
@@ -153,7 +153,7 @@ http {
             if ($hilos_stand_http = '') { return 421; }
             proxy_pass http://$hilos_stand_http;
             add_header X-Hilos-Stand-Master $upstream_addr always;
-            proxy_set_header Host $host;
+            proxy_set_header Host $http_host;
             proxy_set_header X-Real-IP $remote_addr;
         }
         location ^~ /__hilos_files/ {
@@ -168,7 +168,7 @@ http {
             proxy_http_version 1.1;
             proxy_set_header Upgrade $http_upgrade;
             proxy_set_header Connection $connection_upgrade;
-            proxy_set_header Host $host;
+            proxy_set_header Host $http_host;
             proxy_set_header X-Real-IP $remote_addr;
             proxy_read_timeout 3600s;
         }

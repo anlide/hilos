@@ -12,6 +12,28 @@
 # (serve.allowedHosts). Here we only turn off the dev server's live-reload, whose
 # own socket can't traverse the TLS proxy cleanly and is pointless for a preview
 # that shows finished work rather than live edits.
+#
+# The page with its socket and the status page are opened here by their *.hilos names, so
+# the overlay puts those names before the local addresses in HILOS_ORIGINS, the page
+# first: links in letters lead to the first entry. pma.polls.hilos is phpMyAdmin, not an
+# address of the installation, and is not listed.
+
+# One list for the three services that read it. After the preview names comes the value of
+# x-local-origins in docker-compose.local.yml, copied because an anchor does not cross
+# files: change it there and here together.
+x-preview-origins: &preview-origins
+  "https://polls.hilos,https://status.polls.hilos,${HILOS_ORIGINS:-http://localhost:${FRONTEND_DEV_PORT:-5175},https://localhost:${NGINX_HTTPS_PORT:-8445},http://localhost:${HTTP_STATUS_HOST_PORT:-8104},http://localhost:${WEBSOCKET_HOST_PORT:-8106}}"
+
 services:
+  polls-daemon-local:
+    environment:
+      HILOS_ORIGINS: *preview-origins
+
   polls-frontend-local:
+    environment:
+      HILOS_ORIGINS: *preview-origins
     command: sh -c "npm install && npm run dev -- --live-reload false"
+
+  polls-frontend-cli-local:
+    environment:
+      HILOS_ORIGINS: *preview-origins

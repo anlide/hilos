@@ -71,18 +71,15 @@ export default defineConfig(({ mode, command, isSsrBuild }) => {
         // Public Status JSON comes from the shared-volume nginx gateway.
         '/status-data': {
           target: 'http://ecommerce-shop-files-local',
-          changeOrigin: true,
         },
         // A published file: the same gateway asks the files library, then streams it via X-Accel.
         '/_hilos/file': {
           target: 'http://ecommerce-shop-files-local',
-          changeOrigin: true,
         },
         '/_hilos/data-export': {
           target:
             env.VITE_DATA_EXPORT_TARGET ||
             'http://ecommerce-shop-daemon-local:8090',
-          changeOrigin: true,
         },
         // Same-origin WebSocket: serving the page and the socket from the same
         // origin lets the session cookie (SameSite=Strict) and rotation ticket
