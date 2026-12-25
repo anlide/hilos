@@ -10,13 +10,13 @@ use Closure;
  * The part of a scanned root that one guard test judges.
  *
  * A root is judged whole unless it is too large for one test under the PHPUnit time
- * limit. Such a root is cut at one of its directories into three pieces — the files
- * directly in that directory, the files in its subdirectories, and everything else —
- * which hold every file of the root exactly once, and the last of which takes a
- * directory new to the root without a change to the cut. A piece changes nothing a
- * rule sees: rules are still built for the root and handed paths relative to it. It
- * only decides which files of the root its test reads and which baseline records
- * that test owns.
+ * limit. Such a root is cut at one of its directories into the files directly in that
+ * directory, the files in its subdirectories, one piece per named group of the root's
+ * other directories, and everything else. The pieces hold every file of the root
+ * exactly once, and the last of them takes a directory new to the root without a
+ * change to the cut. A piece changes nothing a rule sees: rules are still built for
+ * the root and handed paths relative to it. It only decides which files of the root
+ * its test reads and which baseline records that test owns.
  */
 final class RootPiece
 {
@@ -41,14 +41,17 @@ final class RootPiece
     /**
      * @param string $root Source root relative to the repository
      * @param string $directory Directory of the root, relative to it, that the cut runs through
-     * @return list<self> The files directly in the directory, the files in its subdirectories, everything else
+     * @param list<list<string>> $groups First-level directories of the root judged together, each named once and none of them the cut one
+     * @return list<self> The files directly in the directory, the files in its subdirectories, each group in turn, everything else
      */
-    public static function cutAt(string $root, string $directory): array
+    public static function cutAt(string $root, string $directory, array $groups = []): array
     {
         $prefix = $directory . '/';
         $inDirectory = static fn(string $relativePath): bool => str_starts_with($relativePath, $prefix);
         $inSubdirectory = static fn(string $relativePath): bool => $inDirectory($relativePath)
             && str_contains(substr($relativePath, strlen($prefix)), '/');
+        $inGroup = static fn(string $relativePath, array $group): bool => in_array(strstr($relativePath, '/', true), $group, true);
+        $grouped = array_merge(...$groups);
 
         return [
             new self(
@@ -57,7 +60,19 @@ final class RootPiece
                 static fn(string $relativePath): bool => $inDirectory($relativePath) && !$inSubdirectory($relativePath),
             ),
             new self($root, $root . ':subdirectories-of-' . $directory, $inSubdirectory),
-            new self($root, $root . ':outside-' . $directory, static fn(string $relativePath): bool => !$inDirectory($relativePath)),
+            ...array_map(
+                static fn(array $group): self => new self(
+                    $root,
+                    $root . ':' . implode('+', $group),
+                    static fn(string $relativePath): bool => $inGroup($relativePath, $group),
+                ),
+                $groups,
+            ),
+            new self(
+                $root,
+                $root . ':' . ($groups === [] ? 'outside-' . $directory : 'everything-else'),
+                static fn(string $relativePath): bool => !$inDirectory($relativePath) && !$inGroup($relativePath, $grouped),
+            ),
         ];
     }
 

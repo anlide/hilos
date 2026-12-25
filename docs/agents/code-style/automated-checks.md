@@ -662,18 +662,23 @@ Subsequent updates remain shrink-only.
 
 Regenerate it after paying debt off — the update mode rewrites the file and then
 fails on purpose, so the diff is reviewed rather than committed blind. The PHP
-guard runs one piece per source root, one shared piece for all cross-file rules,
-and one for integration contracts. A root too large for one test under the
-PHPUnit time limit (`docs/agents/testing/phpunit-gates.md`) — today only
-`framework/tests` — runs as three pieces cut by path at one of its directories:
-the files directly in it, the files in its subdirectories, and everything else.
-Every file of the root falls into exactly one piece — a directory new to the root
-into the last — and every rule is still built for the root and handed paths
-relative to it. The cross-file piece builds the complete production and standalone
-index once. `Baseline` limits each piece to its records: scanning rule ids at the
-paths of that piece of its root, or the piece's index rule ids at every path. Each
-piece reads the current file and preserves all other source lines verbatim,
-including their counts and owing tickets. The filter below runs every piece.
+guard runs one piece per source root and one shared piece for all cross-file
+rules. The index of the integration contracts is read in portions by consecutive
+tests and judged by the last of them, the piece that owns their records; it
+reads whatever portion is still unread, so it gives a verdict when run alone
+too. A root too large for one test under the PHPUnit time limit
+(`docs/agents/testing/phpunit-gates.md`) — `framework/backend` and
+`framework/tests` — is cut by path at one of its directories: the files directly
+in it, the files in its subdirectories, and everything else. In
+`framework/backend` named groups of the root's directories are pieces of their
+own in front of that last one. Every file of the root falls into exactly one
+piece — a directory new to the root into the last — and every rule is still
+built for the root and handed paths relative to it. The cross-file piece builds
+the complete production and standalone index once. `Baseline` limits each piece
+to its records: scanning rule ids at the paths of that piece of its root, or the
+piece's index rule ids at every path. Each piece reads the current file and
+preserves all other source lines verbatim, including their counts and owing
+tickets. The filter below runs every piece.
 
 Pressing the button only ever shrinks the file: a known record is written at the
 lower of its count and the tree, a record with nothing left disappears, and a key

@@ -263,6 +263,88 @@ final class BaselineContractTest extends TestCase
         );
     }
 
+    /** Groups of directories leave no path of the root without an owner, files directly in it included, and claim nothing past it. */
+    public function testPiecesOfARootCutWithGroupsTogetherOwnTheWholeRoot(): void
+    {
+        $baseline = Baseline::fromText(implode("\n", [
+            'PHPDOC-FQN framework/backend/Core/One.php 1 # HIL-521',
+            'PHPDOC-FQN framework/backend/Core/Deep/Two.php 1 # HIL-522',
+            'PHPDOC-FQN framework/backend/Auth/Three.php 1 # HIL-523',
+            'PHPDOC-FQN framework/backend/Socket/Four.php 1 # HIL-524',
+            'PHPDOC-FQN framework/backend/NewDirectory/Five.php 1 # HIL-525',
+            'PHPDOC-FQN framework/backend/Six.php 1 # HIL-526',
+            'PHPDOC-FQN framework/backend-extra/Auth/Seven.php 1 # HIL-527',
+        ]));
+
+        $this->assertSame(
+            ['baseline record "PHPDOC-FQN framework/backend-extra/Auth/Seven.php" has no guard owner — delete or correct the line'],
+            $baseline->reconcileUnowned(array_map(
+                static fn(RootPiece $piece): BaselineScope => BaselineScope::forPiece($piece, ['PHPDOC-FQN']),
+                $this->piecesCutWithGroups(),
+            )),
+        );
+    }
+
+    /** One piece holds each path: a group takes a directory by its whole name, and everything unnamed goes to the last piece. */
+    public function testEveryPathOfARootCutWithGroupsIsHeldByExactlyOnePiece(): void
+    {
+        $holders = [];
+        foreach ([
+            'Core/One.php',
+            'Core/Deep/Two.php',
+            'Auth/Three.php',
+            'Database/Object/Three.php',
+            'Socket/Four.php',
+            'NewDirectory/Five.php',
+            'NewDirectory/Auth/Five.php',
+            'DatabaseExtra/Five.php',
+            'Six.php',
+        ] as $path) {
+            $holders[$path] = array_column(
+                array_filter($this->piecesCutWithGroups(), static fn(RootPiece $piece): bool => $piece->holds($path)),
+                'name',
+            );
+        }
+
+        $this->assertSame([
+            'Core/One.php' => ['framework/backend:files-in-Core'],
+            'Core/Deep/Two.php' => ['framework/backend:subdirectories-of-Core'],
+            'Auth/Three.php' => ['framework/backend:Database+Auth'],
+            'Database/Object/Three.php' => ['framework/backend:Database+Auth'],
+            'Socket/Four.php' => ['framework/backend:Cluster+Runtime+Socket'],
+            'NewDirectory/Five.php' => ['framework/backend:everything-else'],
+            'NewDirectory/Auth/Five.php' => ['framework/backend:everything-else'],
+            'DatabaseExtra/Five.php' => ['framework/backend:everything-else'],
+            'Six.php' => ['framework/backend:everything-else'],
+        ], $holders);
+    }
+
+    /** Without groups the last piece is everything outside the cut directory, and its name says so. */
+    public function testRootCutWithoutGroupsKeepsItsThreePieces(): void
+    {
+        $this->assertSame(
+            ['framework/tests:files-in-Unit', 'framework/tests:subdirectories-of-Unit', 'framework/tests:outside-Unit'],
+            array_column(RootPiece::cutAt('framework/tests', 'Unit'), 'name'),
+        );
+    }
+
+    /** A group's empty scan pays off only the records in its own directories. */
+    public function testGroupPieceReconcilesOnlyTheRecordsOfItsDirectories(): void
+    {
+        [, , $databaseAndAuth] = $this->piecesCutWithGroups();
+        $baseline = Baseline::fromText(implode("\n", [
+            'PHPDOC-FQN framework/backend/Core/One.php 1 # HIL-521',
+            'PHPDOC-FQN framework/backend/Database/Two.php 1 # HIL-522',
+            'PHPDOC-FQN framework/backend/Socket/Three.php 1 # HIL-523',
+            'PHPDOC-FQN framework/backend/DatabaseExtra/Four.php 1 # HIL-524',
+        ]));
+
+        $this->assertSame(
+            ['baseline record "PHPDOC-FQN framework/backend/Database/Two.php" is paid off — delete the line'],
+            $baseline->reconcile([], BaselineScope::forPiece($databaseAndAuth, ['PHPDOC-FQN'])),
+        );
+    }
+
     /** Unknown rules and paths cannot disappear between the individual pieces' scopes. */
     public function testUnownedRecordsAreStillRejectedByTheParserPiece(): void
     {
@@ -395,6 +477,14 @@ final class BaselineContractTest extends TestCase
                 $this->assertStringNotContainsString($problem, $update->message());
             }
         }
+    }
+
+    /**
+     * @return list<RootPiece> A root cut at one directory with two groups of its other directories
+     */
+    private function piecesCutWithGroups(): array
+    {
+        return RootPiece::cutAt('framework/backend', 'Core', [['Database', 'Auth'], ['Cluster', 'Runtime', 'Socket']]);
     }
 
     /**

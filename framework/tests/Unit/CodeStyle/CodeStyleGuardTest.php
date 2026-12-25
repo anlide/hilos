@@ -48,6 +48,7 @@ use Hilos\Tests\CodeStyle\Rule\WiringRefusalSwallowedRule;
 use Hilos\Tests\CodeStyle\ScannedRoots;
 use Hilos\Tests\CodeStyle\SourceScanner;
 use Hilos\Tests\CodeStyle\SqlTextRule;
+use Hilos\Tests\CodeStyle\Throws\ClassRecord;
 use Hilos\Tests\CodeStyle\Throws\CrossFileRule;
 use Hilos\Tests\CodeStyle\Throws\SourceIndex;
 use Hilos\Tests\CodeStyle\Throws\ThrowsOrphanRule;
@@ -85,6 +86,17 @@ final class CodeStyleGuardTest extends TestCase
     private const array CUT_ROOTS = [
         'framework/backend' => 'Core',
         'framework/tests' => 'Unit',
+    ];
+
+    /**
+     * Groups of directories {@see RootPiece::cutAt()} makes into pieces of their own, for a
+     * cut root whose files outside the cut directory are still too many for one test. A
+     * directory named in no group, one new to the root included, stays in the last piece.
+     *
+     * @var array<string, list<list<string>>>
+     */
+    private const array CUT_ROOT_GROUPS = [
+        'framework/backend' => [['Database', 'Auth'], ['Cluster', 'Runtime', 'Socket']],
     ];
 
     /**
@@ -135,17 +147,55 @@ final class CodeStyleGuardTest extends TestCase
         'Hilos.php',
     ];
 
+    /** Suite root the portions of the integration index split at the directory {@see self::CUT_ROOTS} names. */
+    private const string CUT_SUITE_ROOT = 'framework/tests';
+
+    /** Portion of the integration index holding every production root. */
+    private const string PRODUCTION_PORTION = 'production';
+
+    /** Portion of the integration index holding the framework tests outside the subdirectories of the cut directory. */
+    private const string FRAMEWORK_TESTS_PORTION = 'framework-tests';
+
+    /** Portion of the integration index holding what the others leave, a suite root new to the tree included. */
+    private const string REMAINING_TESTS_PORTION = 'remaining-tests';
+
+    /** Index the portion tests fill in turn and the integration contracts are judged by; null while nothing is read. */
+    private static ?SourceIndex $integrationIndex = null;
+
+    /** @var array<string, true> Portions the index above holds in full, keyed by name */
+    private static array $readIntegrationPortions = [];
+
     /**
      * @return iterable<string, array{RootPiece, RootKind}> One independently judged piece of a source root per test
      */
     public static function sourcePieces(): iterable
     {
         foreach (ScannedRoots::all(dirname(__DIR__, 4)) as $root => $kind) {
-            $pieces = array_key_exists($root, self::CUT_ROOTS) ? RootPiece::cutAt($root, self::CUT_ROOTS[$root]) : [RootPiece::whole($root)];
+            $pieces = array_key_exists($root, self::CUT_ROOTS)
+                ? RootPiece::cutAt($root, self::CUT_ROOTS[$root], self::CUT_ROOT_GROUPS[$root] ?? [])
+                : [RootPiece::whole($root)];
             foreach ($pieces as $piece) {
                 yield $piece->name => [$piece, $kind];
             }
         }
+    }
+
+    /**
+     * @return iterable<string, array{string}> Name of one portion of the integration index per test
+     */
+    public static function integrationPortionNames(): iterable
+    {
+        foreach ([self::PRODUCTION_PORTION, self::FRAMEWORK_TESTS_PORTION, self::REMAINING_TESTS_PORTION] as $portion) {
+            yield $portion => [$portion];
+        }
+    }
+
+    /** Releases the integration index before the next test class, with the allocator pages it held. */
+    public static function tearDownAfterClass(): void
+    {
+        self::$integrationIndex = null;
+        self::$readIntegrationPortions = [];
+        gc_mem_caches();
     }
 
     /** Only this piece reports parsing errors and unowned records; corruption refuses every rewrite. */
@@ -186,7 +236,31 @@ final class CodeStyleGuardTest extends TestCase
         );
     }
 
-    /** Integration contracts have their own suite-aware index and baseline records. */
+    /**
+     * The integration index is too large for one test under the PHPUnit time limit, so
+     * these tests read it in turn and the next one judges it.
+     *
+     * @param string $portion Name of the portion this test reads
+     */
+    #[DataProvider('integrationPortionNames')]
+    public function testIntegrationIndexReadsItsPortion(string $portion): void
+    {
+        $this->readIntegrationPortion($portion);
+
+        $pieces = $this->integrationPortions()[$portion];
+        $this->assertTrue(
+            array_any(
+                self::integrationIndex()->classes(),
+                static fn(ClassRecord $class): bool => array_any(
+                    $pieces,
+                    static fn(RootPiece $piece): bool => $piece->holdsRepositoryPath($class->path),
+                ),
+            ),
+            'Portion ' . $portion . ' of the integration index holds no class: its roots or the directory they are cut at are gone.',
+        );
+    }
+
+    /** Integration contracts have their own suite-aware index and baseline records; run alone, this test reads all of it. */
     public function testIntegrationContractsCarryNoCodeStyleViolationsBeyondTheBaseline(): void
     {
         $roots = ScannedRoots::all($this->repositoryRoot());
@@ -199,6 +273,14 @@ final class CodeStyleGuardTest extends TestCase
     protected function tearDown(): void
     {
         gc_mem_caches();
+    }
+
+    /**
+     * @return SourceIndex Integration index shared by the tests of this class, empty until a portion is read
+     */
+    private static function integrationIndex(): SourceIndex
+    {
+        return self::$integrationIndex ??= new SourceIndex();
     }
 
     /**
@@ -298,25 +380,66 @@ final class CodeStyleGuardTest extends TestCase
 
     /**
      * Integration contracts need suite declarations; this separate index never widens THROWS.
-     * Both scans use the same exact fixture exclusions and feed the one baseline.
+     * Both scans use the same exact fixture exclusions and feed the one baseline. A portion
+     * its own test did not read, or was stopped in the middle of, is read here.
      *
      * @param IntegrationTestRule $rule Integration rule configured with every suite root
      * @return array<string, list<string>> Integration findings keyed by rule and repository path
      */
     private function reportedIntegrationViolations(IntegrationTestRule $rule): array
     {
-        $roots = ScannedRoots::all($this->repositoryRoot());
-        $index = SourceIndex::forRoots(
-            $this->repositoryRoot(),
-            array_keys(array_filter($roots, static fn(RootKind $kind): bool => $kind !== RootKind::Standalone)),
-            self::EXCLUDED_PATHS,
-        );
+        foreach (self::integrationPortionNames() as [$portion]) {
+            if (!isset(self::$readIntegrationPortions[$portion])) {
+                $this->readIntegrationPortion($portion);
+            }
+        }
         $reported = [];
-        foreach ($rule->check($index) as $violation) {
+        foreach ($rule->check(self::integrationIndex()) as $violation) {
             $reported[$rule->id() . ' ' . $violation->relativePath][] = $violation->describe($rule->doc());
         }
 
         return $reported;
+    }
+
+    /**
+     * Marks the portion read only after its last file: one stopped midway stays unread and
+     * is read again from its start.
+     *
+     * @param string $portion Name of the portion to read into the integration index
+     */
+    private function readIntegrationPortion(string $portion): void
+    {
+        foreach ($this->integrationPortions()[$portion] as $piece) {
+            self::integrationIndex()->readPiece($this->repositoryRoot(), $piece, self::EXCLUDED_PATHS[$piece->root] ?? []);
+        }
+        self::$readIntegrationPortions[$portion] = true;
+    }
+
+    /**
+     * Every file of the production and suite roots belongs to exactly one portion. A new
+     * demo needs no line here: its backend joins the production roots, its tests the last
+     * portion. Standalone scripts are no part of this index. The framework tests outside the
+     * cut directory are read before the rest of the suites: the largest suite file is among
+     * them, and its tokens on top of a nearly full index would raise the peak of the run.
+     *
+     * @return array<string, list<RootPiece>> Pieces each portion reads, keyed by portion name
+     */
+    private function integrationPortions(): array
+    {
+        [$unitFiles, $unitSubdirectories, $outsideUnit] = RootPiece::cutAt(self::CUT_SUITE_ROOT, self::CUT_ROOTS[self::CUT_SUITE_ROOT]);
+        $portions = [
+            self::PRODUCTION_PORTION => [],
+            self::FRAMEWORK_TESTS_PORTION => [$outsideUnit, $unitFiles],
+            self::REMAINING_TESTS_PORTION => [$unitSubdirectories],
+        ];
+        foreach (ScannedRoots::all($this->repositoryRoot()) as $root => $kind) {
+            if ($kind === RootKind::Standalone || $root === self::CUT_SUITE_ROOT) {
+                continue;
+            }
+            $portions[$kind === RootKind::Production ? self::PRODUCTION_PORTION : self::REMAINING_TESTS_PORTION][] = RootPiece::whole($root);
+        }
+
+        return $portions;
     }
 
     /**

@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\CodeStyle\Throws;
 
+use Hilos\Tests\CodeStyle\RootPiece;
 use Hilos\Tests\CodeStyle\SourceScanner;
 
 /**
@@ -97,16 +98,30 @@ final class SourceIndex
     {
         $index = new self();
         foreach ($roots as $root) {
-            $scanner = new SourceScanner($base . '/' . $root, $excludedPaths[$root] ?? []);
-            foreach ($scanner->files() as $file) {
-                $index->readFile(
-                    $root . '/' . $scanner->relativePath($file),
-                    (string)file_get_contents($file->getPathname()),
-                );
-            }
+            $index->readPiece($base, RootPiece::whole($root), $excludedPaths[$root] ?? []);
         }
 
         return $index;
+    }
+
+    /**
+     * Adds the files of one piece to the classes already indexed, so several tests can
+     * read one index in turn. A class is kept by its name: a piece read again replaces
+     * the records it left before.
+     *
+     * @param string $base Absolute path the root of the piece is relative to
+     * @param RootPiece $piece Part of a source root to read, the whole root included
+     * @param list<string> $excludedPaths Exact exclusions relative to that root
+     */
+    public function readPiece(string $base, RootPiece $piece, array $excludedPaths = []): void
+    {
+        $scanner = new SourceScanner($base . '/' . $piece->root, $excludedPaths);
+        foreach ($scanner->files() as $file) {
+            $relativePath = $scanner->relativePath($file);
+            if ($piece->holds($relativePath)) {
+                $this->readFile($piece->root . '/' . $relativePath, (string)file_get_contents($file->getPathname()));
+            }
+        }
     }
 
     /**
