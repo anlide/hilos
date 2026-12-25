@@ -152,8 +152,9 @@ declaration; the two shapes, the reason and the price of each are in
 
 The person's agent declares the index, idle window, row claim and child-set
 claims (HIL-630), and takes the frames of the edits that have moved to it
-(HIL-1404). The shop's `CheckoutPage` already addresses the person's agent.
-The [profile](#memory) still goes to the project's shared agent.
+(HIL-1404). The shop's `CheckoutPage` and chat's profile
+[Overview](#what-a-subscription-reads) address the person's agent. Every other
+registered profile page still goes to its project's shared agent.
 
 - The agent index is the instance id. The first frame addressed to it raises
   it, and `AgentRegistryKey::IDLE_TIMEOUT` lets it stop when idle. Follow
@@ -408,11 +409,17 @@ account and one whose erasure has begun are refused in the same words as an edit
 
 ### What a subscription reads
 
-Today the project's shared agent serves the registered profile pages.
+The person's own agent serves chat's Overview, and the project's shared agent
+serves every other registered profile page. A section moves to the person's
+agent by naming `PERSON_SUBSCRIPTION_AGENT_TYPE` and
+`PERSON_SUBSCRIPTION_AGENT_INDEX` as its own `SUBSCRIPTION_AGENT_TYPE` and
+`SUBSCRIPTION_AGENT_INDEX`: the address is the person behind the connection,
+and the users library refuses a guest. Such a section answers 409 at any other
+agent before it reads anything of the person.
 [`AbstractHilosProfileSectionPage`](page-head.md#profile-subscription-and-head-api)
-requires `AUTHENTICATED` and adds the project's `profilePhoto` flag and
-`secondFactor` to the section's own data. `AbstractPage` combines these with
-the separately built browser snapshot in
+offers both constants. It requires `AUTHENTICATED` and adds the project's
+`profilePhoto` flag and `secondFactor` to the section's own data.
+`AbstractPage` combines these with the separately built browser snapshot in
 [one `page_response`](../signals/subscriptions.md#one-subscription-answers-everything-the-page-renders).
 The first render needs no second request.
 
@@ -448,15 +455,22 @@ person's agent. After the answer each section joins the person's
   where only administrators must use a second factor, their circle are asked
   anew on every build. A person the [admission](#who-may-be-read) refuses fails
   the page whole here too.
+- On an Overview the person's agent serves, `accountDeletion` comes from the
+  same memory. `AbstractHilosProfilePage` asks the serving agent through
+  `AbstractUserAgent::profileAccountDeletionState()`, which answers for its own
+  person alone, and an Overview at the shared agent reads the collection.
+  `AccountDeletionStateProjector::fromDeletions()` chooses the standing request
+  for both, so an answer and an update published to `AccountDeletionGroup`
+  share one computation. A refused person fails the page whole here too.
 
-Changing a read source does not reroute a page. The last column names the
-leaf for moving each chat subscription to the person's agent. See
+Changing a read source does not reroute a page. The last column says what each
+chat subscription takes from the person's agent and names its leaf. See
 [app topology](../app-topology.md) for project bindings. The
 [release rule](#releasing-one-connection) applies to every row.
 
 | Section | Source today | Updates today | Planned move in chat |
 |---|---|---|---|
-| Overview | Name where bound, `accountDeletions`, shared time zone list | `selfConnection` for name changes, `AccountDeletionGroup` for deletion state | Read name and deletion state from memory, keeping tabs distinct (not in the code yet — HIL-2701). |
+| Overview | Name where bound, `accountDeletions`, shared time zone list; in chat the name and the deletion state come from the memory of the person's agent | `selfConnection` for name changes, `AccountDeletionGroup` for deletion state | Name and deletion state from memory, each tab with its own connection (built, HIL-2701). |
 | Ways to sign in | Common `profileIdentities` list, project providers | List follows identity and credential changes, including labels | Use the owner's sign-in data (not in the code yet — HIL-2702). |
 | Security | Common `secondFactor` snapshot | `SecondFactorGroup` | Reuse the common state without a second copy or moving commands (not in the code yet — HIL-2703). |
 | Sessions | Name where bound, DB sessions, RT tabs, current session by connection | `selfConnection` and DB/RT changes to `profileSessions` | Take only the person's name from memory here, keeping session and tab sources intact (not in the code yet — HIL-2704). |
@@ -493,9 +507,8 @@ and the connection's page-handoff identity. These checks limit late answers
 from the previous opening independently of remote worker cleanup.
 Checking continued updates in an open profile
 during a move is (not in the code yet — HIL-2716). An indexed page action has
-no destination without a live subscription to that page. Apply this route first
-to chat's Overview
-(not in the code yet — HIL-2701).
+no destination without a live subscription to that page. Chat's Overview is the
+first profile page on this route (HIL-2701).
 
 When the release reaches the serving worker, release only the old page's
 resources for this connection. Leave other tabs subscribed.
@@ -658,7 +671,7 @@ what landed and point any remaining promise at its implementing leaf.
 | HIL-2698 | [Committed changes and recovery of complete sets](#what-keeps-the-memory-true), and the [admission](#who-may-be-read) of a profile read (built). |
 | HIL-2699 | [Name and sign-in list sources](#what-a-subscription-reads) of a page the person's agent serves (built). |
 | HIL-2700 | [Second-factor source](#what-a-subscription-reads) of a page the person's agent serves, and one computation for its answers and updates (built). |
-| HIL-2701 | Move the first [chat subscription](#what-a-subscription-reads), Overview, to the person's agent (not in the code yet — HIL-2701). |
+| HIL-2701 | The first [chat subscription](#what-a-subscription-reads), Overview, at the person's agent, its deletion state taken from the memory (built). |
 | HIL-2710 | Route `hilos_link_oauth_start` through the tab's live Ways to sign in subscription in chat to start a provider link (not in the code yet — HIL-2710). |
 | HIL-2711 | Route `hilos_legal_revision_text` through the tab's live Revision history subscription in chat to read the selected text (not in the code yet — HIL-2711). |
 | HIL-2712 | Route `hilos_legal_revision_changes` through the tab's live Revision history subscription in chat to compare with the previous revision (not in the code yet — HIL-2712). |

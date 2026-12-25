@@ -11,10 +11,14 @@ The common Moderation section is framework-owned; see the canonical
 
 ## ProfilePage
 
-**Page constant:** `PageConstants::PROFILE` | **Agent:** `ChatAgent`
+**Page constant:** `PageConstants::HILOS_PROFILE` | **Agent:** `UserAgent` of the signed-in person
 
-User's own profile view. Shows personal settings.
-`onSubscribe`: sends current user entity + online connections.
+The root of the person's own profile, on the framework's `AbstractHilosProfilePage`.
+A guest is refused with 401 by `UsersLibraryAgent`. The subscription is answered with
+the tab's own connection, the sign-in methods, the photo flag, the second factor, the
+account deletion state and the time zones. The page hosts no actions.
+`READS_RT` names `hilosUploads`: the tab's connection state names a refused picture by
+the file name of its upload.
 
 ---
 

@@ -9,6 +9,8 @@ use Hilos\Utils\Logger;
 use Hilos\Constants\TimeConstants;
 use Hilos\Auth\SecondFactor\SecondFactorPolicy;
 use Closure;
+use Hilos\Auth\AccountDeletion\AccountDeletionStateProjector;
+use Hilos\Auth\AccountDeletion\DTO\AccountDeletionStateSignalData;
 use Hilos\Auth\AccountOperation\AccountDataOwnerDirectory;
 use Hilos\Auth\AccountOperation\AccountErasureCapture;
 use Hilos\Auth\AccountOperation\AccountErasureDeliveryCapture;
@@ -254,8 +256,9 @@ use Throwable;
  * created here from caller-verified material; new-account creation remains at the users library.
  * Creating an enrolment, a set of backup codes or a removal stays with its existing library.
  * To a page it serves the agent hands over the person's ways of signing in, passkeys and own row
- * from its {@see UserProfileMemory} ({@see ownedSourceItems()}, HIL-2699), and the second-factor
- * section computed from the same memory ({@see profileSecondFactorState()}, HIL-2700).
+ * from its {@see UserProfileMemory} ({@see ownedSourceItems()}, HIL-2699), the second-factor
+ * section computed from the same memory ({@see profileSecondFactorState()}, HIL-2700), and the
+ * account deletion state chosen from it ({@see profileAccountDeletionState()}, HIL-2701).
  *
  * The agent follows the state of its person (HIL-1939). Open: every frame is served. Erasure
  * begun - the person's deletion request is marked started, the first step of the agent's part in
@@ -692,6 +695,30 @@ abstract class AbstractUserAgent extends AbstractAgent implements BrowserSourceO
 
         try {
             return SecondFactorStateProjector::fromProfile($this->profileMemory());
+        } catch (JsonException $failure) {
+            throw new InvalidJsonException('Saved merge proofs of the person must contain valid JSON.', previous: $failure);
+        }
+    }
+
+    /**
+     * Answers the account deletion state of the person from the profile memory.
+     *
+     * Whose state is asked for is settled first: another person's is null, with no memory built
+     * and no admission asked. A refusal of the admission or a failed read keeps its type.
+     *
+     * @param int $userId Person whose state the page shows
+     * @return ?AccountDeletionStateSignalData The state as it stands now; null when the person is not this agent's
+     * @throws InvalidJsonException When the preparation proofs of an unresolved merge cannot be decoded
+     * @throws HilosException When the admission refuses the person, or the person's deletion requests cannot be read
+     */
+    public function profileAccountDeletionState(int $userId): ?AccountDeletionStateSignalData
+    {
+        if ($userId !== $this->userId) {
+            return null;
+        }
+
+        try {
+            return AccountDeletionStateProjector::fromProfile($this->profileMemory());
         } catch (JsonException $failure) {
             throw new InvalidJsonException('Saved merge proofs of the person must contain valid JSON.', previous: $failure);
         }

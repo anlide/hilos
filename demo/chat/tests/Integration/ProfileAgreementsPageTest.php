@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Demo\Chat\Tests\Integration;
 
 use Demo\Chat\Agents\ChatAgent;
+use Demo\Chat\Agents\Hilos\UserAgent;
 use Demo\Chat\Browser\ChatBrowserList;
 use Demo\Chat\Hilos;
 use Demo\Chat\Pages\Hilos\ProfileAgreementsHistoryPage;
@@ -82,8 +83,9 @@ final class ProfileAgreementsPageTest extends IntegrationTestCase
     public function testOneResponseCarriesTheWholePage(string $pageClass, ?string $extraSection): void
     {
         Hilos::$sr->subscribeToPage($pageClass::PAGE, new WebSocketPageSubscribeSignalDTO(self::ACCEPT_KEY, $pageClass::PAGE));
-        ExecutionContext::run(new ExecutionFrame(acceptKey: self::ACCEPT_KEY), static function () use ($pageClass): void {
-            new $pageClass(new ChatAgent())->onSubscribe(self::ACCEPT_KEY, new PageRouteParams([]));
+        $agent = $pageClass === ProfilePage::class ? new UserAgent((string)$this->userId) : new ChatAgent();
+        ExecutionContext::run(new ExecutionFrame(acceptKey: self::ACCEPT_KEY), static function () use ($pageClass, $agent): void {
+            new $pageClass($agent)->onSubscribe(self::ACCEPT_KEY, new PageRouteParams([]));
         });
         $socket = new GroupSocketFixture();
         $socket->open(self::ACCEPT_KEY);

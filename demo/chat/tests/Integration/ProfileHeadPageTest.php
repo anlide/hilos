@@ -5,6 +5,8 @@ declare(strict_types=1);
 namespace Demo\Chat\Tests\Integration;
 
 use Demo\Chat\Agents\ChatAgent;
+use Demo\Chat\Agents\Hilos\UserAgent;
+use Demo\Chat\Agents\Hilos\UsersLibraryAgent;
 use Demo\Chat\Core\Router\ChatSignalRouter;
 use Demo\Chat\Browser\ChatBrowserList;
 use Demo\Chat\Hilos;
@@ -143,7 +145,7 @@ final class ProfileHeadPageTest extends IntegrationTestCase
     {
         $expected = SecondFactorStateProjector::stateFor($this->userId)->toArray();
         Hilos::$db->forgetLoadedDataForTest();
-        $payload = $this->subscribe(new $pageClass(new ChatAgent()));
+        $payload = $this->subscribe(new $pageClass($pageClass === ProfilePage::class ? new UserAgent((string)$this->userId) : new ChatAgent()));
         $data = $payload->data;
         self::assertSame(Hilos::hasFeature(HilosFeature::PROFILE_PHOTO), $data[$pageClass::PROFILE_PHOTO_SECTION]);
         self::assertSame($expected, $data[$pageClass::SECOND_FACTOR_SECTION]);
@@ -217,7 +219,8 @@ final class ProfileHeadPageTest extends IntegrationTestCase
         Hilos::$sr = new ChatSignalRouter();
         $subscription = new WebSocketPageSubscribeSignalDTO('profile-head-guest', $pageClass::PAGE);
         Hilos::$sr->subscribeToPage($pageClass::PAGE, $subscription);
-        new PageSignalRouter(new HilosPageFactory(new ChatAgent(), Hilos::class), new ActionRouteConfig())
+        $agent = $pageClass === ProfilePage::class ? new UsersLibraryAgent() : new ChatAgent();
+        new PageSignalRouter(new HilosPageFactory($agent, Hilos::class), new ActionRouteConfig())
             ->dispatchPageSubscribe($subscription, 'websocket', $pageClass::PAGE);
         $refusal = Hilos::$sr->getNextQueuedSignal();
         self::assertNotNull($refusal);

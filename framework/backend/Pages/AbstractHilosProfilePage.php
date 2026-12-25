@@ -16,11 +16,13 @@ use Hilos\Database\Context\HilosDbContext;
 use Hilos\Hilos;
 use Hilos\HilosException;
 use Hilos\Pages\Profile\HilosProfileTimeZones;
+use Hilos\Users\Agent\AbstractUserAgent;
 
 /**
- * The framework current-user profile root, served by the project's agent.
+ * The framework current-user profile root, served by the person's own agent or by the project's shared one.
  *
- * Supplies account deletion state and time zones beside the shared profile payload.
+ * Supplies account deletion state and time zones beside the shared profile payload. The person's
+ * agent answers the state from its memory (HIL-2701), a shared agent reads it from the collection.
  * Account writes belong to the users library; profile sections own their own data.
  * The connection joins the person's deletion group after the answer.
  *
@@ -44,10 +46,12 @@ abstract class AbstractHilosProfilePage extends AbstractHilosProfileSectionPage
     /**
      * Answers the subscription with the sections of the person behind the connection.
      *
+     * A refusal of the person's agent is the page's refusal: the state is not read around it.
+     *
      * @param string $acceptKey WebSocket accept key of the subscribing connection
      * @param PageRouteParams $params Route params (unused; the profile has none)
      * @return ?PagePayload Deletion state and time zones, or null outside a signed-in session
-     * @throws HilosException When the account deletion lookup fails
+     * @throws HilosException When the person's agent refuses the read, or the account deletion lookup fails
      */
     protected function buildProfilePagePayload(string $acceptKey, PageRouteParams $params): ?PagePayload
     {
@@ -56,8 +60,10 @@ abstract class AbstractHilosProfilePage extends AbstractHilosProfileSectionPage
             return null;
         }
 
+        $state = $this->agent instanceof AbstractUserAgent ? $this->agent->profileAccountDeletionState($userId) : null;
+
         return new PagePayload(data: [
-            AccountDeletionStateProjector::SECTION => AccountDeletionStateProjector::stateFor($userId)->toArray(),
+            AccountDeletionStateProjector::SECTION => ($state ?? AccountDeletionStateProjector::stateFor($userId))->toArray(),
         ], lists: [HilosProfileTimeZones::LIST => HilosProfileTimeZones::toArray()]);
     }
 

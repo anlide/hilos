@@ -7,10 +7,14 @@ namespace Hilos\Pages;
 use Hilos\Auth\SecondFactor\DTO\SecondFactorStateSignalData;
 use Hilos\Auth\SecondFactor\SecondFactorGroup;
 use Hilos\Auth\SecondFactor\SecondFactorStateProjector;
+use Hilos\Constants\HilosAgentType;
 use Hilos\Core\Exception\InvalidArgumentException;
 use Hilos\Core\Feature\HilosFeature;
 use Hilos\Core\Page\AbstractPage;
+use Hilos\Core\Page\Config\PageAgentIndexKey;
+use Hilos\Core\Page\Config\PageAgentIndexSource;
 use Hilos\Core\Page\DTO\PagePayload;
+use Hilos\Core\Page\Exception\PageConflictException;
 use Hilos\Core\Page\PageAccessLevel;
 use Hilos\Core\Page\PageReach;
 use Hilos\Core\Page\PageRouteParams;
@@ -25,6 +29,20 @@ abstract class AbstractHilosProfileSectionPage extends AbstractPage
 {
     public const PageReach REACH = PageReach::ROUTE;
     public const PageAccessLevel ACCESS_LEVEL = PageAccessLevel::AUTHENTICATED;
+
+    /**
+     * Agent type of a section served by the agent of the person behind the connection (HIL-2701).
+     *
+     * A section takes it, with the index below, by naming both in its own SUBSCRIPTION_AGENT_TYPE and
+     * SUBSCRIPTION_AGENT_INDEX. This class leaves those two empty: the agent of every other section is its project's choice.
+     */
+    public const string PERSON_SUBSCRIPTION_AGENT_TYPE = HilosAgentType::HILOS_USER;
+
+    /** Address of that agent: the person behind the connection, and the users library while nobody is signed in. */
+    public const array PERSON_SUBSCRIPTION_AGENT_INDEX = [
+        PageAgentIndexKey::SOURCE => PageAgentIndexSource::SESSION_USER,
+        PageAgentIndexKey::FALLBACK_AGENT_TYPE => HilosAgentType::HILOS_USERS_LIBRARY,
+    ];
 
     public const string PROFILE_PHOTO_SECTION = 'profilePhoto';
     public const string SECOND_FACTOR_SECTION = 'secondFactor';
@@ -42,9 +60,13 @@ abstract class AbstractHilosProfileSectionPage extends AbstractPage
     /**
      * Keeps the common snapshot authoritative even when a project contributes its own body.
      *
+     * A section that follows the person behind the connection is answered by that person's agent
+     * alone: at any other agent it is refused before anything of the person is read.
+     *
      * @param string $acceptKey Subscribing connection
      * @param PageRouteParams $params Parameters passed to the section's body hook
      * @return ?PagePayload Common snapshot with the section's own payload, or null for a guest
+     * @throws PageConflictException When a section that follows the person is served by another agent than theirs
      * @throws HilosException When the person's own agent refuses the read, or the common snapshot or the section's body cannot be read
      */
     final protected function buildPagePayload(string $acceptKey, PageRouteParams $params): ?PagePayload
@@ -52,6 +74,12 @@ abstract class AbstractHilosProfileSectionPage extends AbstractPage
         $userId = Hilos::$browser?->resolveActionUserId($acceptKey);
         if ($userId === null) {
             return null;
+        }
+        if (
+            (static::SUBSCRIPTION_AGENT_INDEX[PageAgentIndexKey::SOURCE] ?? null) === PageAgentIndexSource::SESSION_USER
+            && (!$this->agent instanceof AbstractUserAgent || $this->agent->getIndex() !== (string)$userId)
+        ) {
+            throw new PageConflictException('The profile owner is not available at this agent');
         }
 
         return new PagePayload(data: [

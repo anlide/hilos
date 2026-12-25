@@ -310,6 +310,7 @@ use Hilos\Status\DTO\StatusUnsubscribeActionDTO;
 use Hilos\Status\DTO\StatusUnsubscribePreviewActionDTO;
 use Hilos\Database\Context\HilosDbContext;
 use Hilos\Runtime\State\Item\HilosClusterNode;
+use Hilos\Runtime\State\Item\HilosUpload;
 use Hilos\Status\StatusAgent;
 use Hilos\Status\StatusSettingsCatalog;
 use Hilos\Contacts\ContactsSettingsCatalog;
@@ -1514,11 +1515,18 @@ final class ChatTopologyRegistryTest extends TestCase
         self::assertSame([ChatTableContext::hilosAnalyticsBrowserSessions => []], Hilos::PAGE_TABLES[PersonPage::PAGE]);
     }
 
-    /** The Daemon environment page names the node whose replica serves it. */
-    public function testOnlyDaemonEnvironmentPageUsesNodeAddressedSubscription(): void
+    /** The profile root names the person behind the connection, and the Daemon environment pages the node whose replica serves them. */
+    public function testOnlyTheProfileRootAndTheDaemonEnvironmentPagesNameAnInstance(): void
     {
         $routes = Hilos::getPageAgentIndexRoutes();
-        $this->assertSame([DaemonEnvPage::PAGE, DaemonEnvOrphansPage::PAGE], array_keys($routes));
+        $this->assertSame([ProfilePage::PAGE, DaemonEnvPage::PAGE, DaemonEnvOrphansPage::PAGE], array_keys($routes));
+
+        $this->assertSame(HilosAgentType::HILOS_USER, Hilos::getPageRoutes()[ProfilePage::PAGE]);
+        $this->assertSame('session_user', $routes[ProfilePage::PAGE]->source->value);
+        $this->assertNull($routes[ProfilePage::PAGE]->param);
+        $this->assertSame(HilosAgentType::HILOS_USERS_LIBRARY, $routes[ProfilePage::PAGE]->fallbackAgentType);
+        $this->assertSame([HilosUpload::RT_COLLECTION], ProfilePage::READS_RT);
+
         foreach ([DaemonEnvPage::PAGE, DaemonEnvOrphansPage::PAGE] as $page) {
             $this->assertSame('node_param', $routes[$page]->source->value);
             $this->assertSame('nodeId', $routes[$page]->param);
