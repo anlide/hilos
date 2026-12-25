@@ -4,12 +4,15 @@ import {
   ActionError,
   createHilosProfilePhotoFlow,
   createSignal,
+  HILOS_PROFILE_PHOTO_COPY as COPY,
   ScopeManager,
   type ActionLifecycle,
   type HilosConnection,
   type HilosProfilePhotoFlow,
   type HilosProfilePhotoStep,
+  type HilosRowDeleteNotice,
   type ModalController,
+  type WritableSignal,
 } from '@hilos/core/base'
 import { afterEach, expect, it, vi } from 'vitest'
 import { HilosModal } from '../src/HilosModal.js'
@@ -21,11 +24,26 @@ afterEach(() => {
   document.body.classList.remove('modal-open')
 })
 
+/**
+ * The question before a removal, as a photo flow standing on a step offers it.
+ *
+ * @param step The step of the flow under the window.
+ */
+function removalQuestion(step: WritableSignal<HilosProfilePhotoStep>) {
+  return {
+    removeAvailable: createSignal(true),
+    removeNotice: createSignal<HilosRowDeleteNotice | null>(null),
+    askRemove: vi.fn(() => step.set('remove')),
+    cancelRemove: vi.fn(() => step.set('current')),
+  }
+}
+
 it('offers the picker, current-photo actions and an accessible crop canvas', async () => {
   const step = createSignal<HilosProfilePhotoStep>('pick')
   const remove = vi.fn(async () => {})
   const save = vi.fn(async () => {})
   const flow = {
+    ...removalQuestion(step),
     step,
     photo: createSignal<string | null>('/photo.webp'),
     name: createSignal('Ada'),
@@ -61,7 +79,8 @@ it('offers the picker, current-photo actions and an accessible crop canvas', asy
   fixture.detectChanges()
   await fixture.whenStable()
   byId('profile-photo-remove')?.click()
-  expect(remove).toHaveBeenCalledOnce()
+  expect(flow.askRemove).toHaveBeenCalledOnce()
+  expect(remove).not.toHaveBeenCalled()
   step.set('crop')
   fixture.detectChanges()
   await fixture.whenStable()
@@ -141,6 +160,7 @@ it('offers the picker, current-photo actions and an accessible crop canvas', asy
 it('preserves refusal slot identity and live region across error states and step transitions', async () => {
   const step = createSignal<HilosProfilePhotoStep>('pick')
   const flow = {
+    ...removalQuestion(step),
     step,
     photo: createSignal<string | null>('/photo.webp'),
     name: createSignal('Ada'),
@@ -257,8 +277,11 @@ function node(id: string): HTMLElement {
   return document.querySelector<HTMLElement>(`[data-id="${id}"]`)!
 }
 
-function attemptClose(fixture: ComponentFixture<unknown>): void {
-  node('profile-photo-cancel').click()
+function attemptClose(
+  fixture: ComponentFixture<unknown>,
+  cancel = 'profile-photo-cancel',
+): void {
+  node(cancel).click()
   node('modal-close').click()
   node('modal').dispatchEvent(
     new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }),
@@ -275,6 +298,7 @@ it.each(['busy', 'checking'] as const)(
   async (lock) => {
     const step = createSignal<HilosProfilePhotoStep>('pick')
     const flow = {
+      ...removalQuestion(step),
       step,
       photo: createSignal<string | null>('/photo.webp'),
       name: createSignal('Ada'),
@@ -410,6 +434,7 @@ it.each(['busy', 'checking'] as const)(
     expect(node('profile-photo-upload-another').matches(':disabled')).toBe(true)
     expect(node('profile-photo-remove').matches(':disabled')).toBe(true)
     node('profile-photo-remove').click()
+    expect(flow.askRemove).not.toHaveBeenCalled()
     expect(flow.remove).not.toHaveBeenCalled()
     flow[lock].set(false)
     await settle(fixture)
@@ -424,6 +449,7 @@ it.each(['busy', 'checking'] as const)(
   async (lock) => {
     const step = createSignal<HilosProfilePhotoStep>('crop')
     const flow = {
+      ...removalQuestion(step),
       step,
       photo: createSignal<string | null>('/photo.webp'),
       name: createSignal('Ada'),
@@ -473,7 +499,197 @@ it.each(['busy', 'checking'] as const)(
   },
 )
 
-it('holds a real removal request, unlocks on refusal and closes on the session echo', async () => {
+/**
+ * The window over a stub flow standing on a step.
+ *
+ * @param at The step the window stands at.
+ */
+async function photoWindow(at: HilosProfilePhotoStep) {
+  const step = createSignal<HilosProfilePhotoStep>(at)
+  const flow = {
+    ...removalQuestion(step),
+    step,
+    photo: createSignal<string | null>('/photo.webp'),
+    name: createSignal('Ada'),
+    initials: createSignal('A'),
+    preview: createSignal(null),
+    crop: createSignal({ zoom: 1, centerX: 0, centerY: 0 }),
+    zoom: createSignal(1),
+    busy: createSignal(false),
+    checking: createSignal(false),
+    refusal: createSignal<string | null>(null),
+    voice: createSignal(''),
+    open: () => step.set('pick'),
+    pick: vi.fn(async () => {}),
+    setZoom: vi.fn(),
+    move: vi.fn(),
+    save: vi.fn(async () => {}),
+    remove: vi.fn(async () => {}),
+    close: vi.fn(() => step.set('closed')),
+    dispose: vi.fn(),
+  } satisfies HilosProfilePhotoFlow
+  const fixture = TestBed.createComponent(HilosProfilePhoto)
+  document.body.append(fixture.nativeElement as HTMLElement)
+  fixture.componentRef.setInput('flow', flow)
+  await settle(fixture)
+
+  return { flow, fixture }
+}
+
+it('asks for the removal in the same dialog, and Cancel leaves the question without closing it', async () => {
+  const { flow, fixture } = await photoWindow('current')
+  const dialog = node('modal')
+  expect(dialog.getAttribute('aria-label')).toBe(COPY.title)
+  const ask = node('profile-photo-remove')
+  expect(ask.textContent?.trim()).toBe('Remove photo')
+  expect(ask.hasAttribute('aria-label')).toBe(false)
+  expect(ask.querySelector('i')?.getAttribute('aria-hidden')).toBe('true')
+
+  ask.click()
+  await settle(fixture)
+
+  expect(node('modal')).toBe(dialog)
+  expect(dialog.getAttribute('aria-label')).toBe('Remove photo')
+  expect(dialog.textContent).toContain(
+    'Your photo will be removed, and your initials will be shown instead.',
+  )
+  expect(node('hilos-avatar-photo').getAttribute('src')).toBe('/photo.webp')
+  expect(flow.remove).not.toHaveBeenCalled()
+
+  node('profile-photo-remove-cancel').click()
+  await settle(fixture)
+  expect(flow.cancelRemove).toHaveBeenCalledOnce()
+  expect(flow.remove).not.toHaveBeenCalled()
+  expect(flow.close).not.toHaveBeenCalled()
+  expect(node('modal')).toBe(dialog)
+  expect(dialog.getAttribute('aria-label')).toBe(COPY.title)
+
+  node('profile-photo-remove').click()
+  await settle(fixture)
+  node('profile-photo-remove-confirm').click()
+  expect(flow.remove).toHaveBeenCalledOnce()
+  fixture.destroy()
+})
+
+it('turns the confirmation off and says why when the photo under the question went away', async () => {
+  const { flow, fixture } = await photoWindow('remove')
+  const confirm = node('profile-photo-remove-confirm')
+  expect(confirm.matches(':disabled')).toBe(false)
+  expect(node('profile-photo-remove-notice')).toBeNull()
+
+  flow.photo.set(null)
+  flow.removeAvailable.set(false)
+  flow.removeNotice.set({ kind: 'deleted', text: COPY.removeGone })
+  await settle(fixture)
+
+  expect(confirm.matches(':disabled')).toBe(true)
+  expect(node('profile-photo-remove-notice').textContent).toContain(
+    COPY.removeGone,
+  )
+  expect(node('profile-photo-remove-notice-slot').getAttribute('role')).toBe(
+    'status',
+  )
+  expect(node('profile-photo-remove-cancel').matches(':disabled')).toBe(false)
+  expect(node('hilos-avatar-photo')).toBeNull()
+  confirm.click()
+  expect(flow.remove).not.toHaveBeenCalled()
+  fixture.destroy()
+})
+
+it('holds the question while its removal is out, and shows the refusal on it', async () => {
+  const { flow, fixture } = await photoWindow('remove')
+  const confirm = node('profile-photo-remove-confirm')
+  flow.busy.set(true)
+  await settle(fixture)
+
+  expect(confirm.getAttribute('aria-busy')).toBe('true')
+  expect(node('profile-photo-remove-cancel').matches(':disabled')).toBe(true)
+  confirm.click()
+  attemptClose(fixture, 'profile-photo-remove-cancel')
+  expect(flow.remove).not.toHaveBeenCalled()
+  expect(flow.cancelRemove).not.toHaveBeenCalled()
+  expect(flow.close).not.toHaveBeenCalled()
+
+  flow.busy.set(false)
+  flow.refusal.set('Photo could not be removed.')
+  await settle(fixture)
+  expect(node('profile-photo-error-slot').getAttribute('role')).toBe('alert')
+  expect(node('profile-photo-error').textContent).toContain(
+    'Photo could not be removed.',
+  )
+  expect(confirm.hasAttribute('aria-busy')).toBe(false)
+  confirm.click()
+  expect(flow.remove).toHaveBeenCalledOnce()
+  fixture.destroy()
+})
+
+it('keeps focus in the window through the question: on the dialog going in, on the button that asked coming back', async () => {
+  const { flow, fixture } = await photoWindow('current')
+  const dialog = node('modal')
+  node('profile-photo-remove').focus()
+  node('profile-photo-remove').click()
+  await settle(fixture)
+  expect(document.activeElement).toBe(dialog)
+
+  node('profile-photo-remove-cancel').focus()
+  node('profile-photo-remove-cancel').click()
+  await settle(fixture)
+  expect(document.activeElement).toBe(node('profile-photo-remove'))
+
+  // The photo went away under the question: its button is not there to return to.
+  node('profile-photo-remove').click()
+  await settle(fixture)
+  node('profile-photo-remove-cancel').focus()
+  flow.step.set('pick')
+  await settle(fixture)
+  expect(document.activeElement).toBe(dialog)
+  fixture.destroy()
+})
+
+it('takes focus to the dialog when a footer button goes off under it, and moves no other focus', async () => {
+  const { flow, fixture } = await photoWindow('remove')
+  const dialog = node('modal')
+  const confirm = node('profile-photo-remove-confirm')
+  const cancel = node('profile-photo-remove-cancel')
+
+  // Its own removal only blocks the button: focus stays and comes to the retry.
+  confirm.focus()
+  flow.busy.set(true)
+  await settle(fixture)
+  expect(document.activeElement).toBe(confirm)
+  flow.busy.set(false)
+  await settle(fixture)
+  expect(document.activeElement).toBe(confirm)
+
+  flow.removeAvailable.set(false)
+  await settle(fixture)
+  expect(document.activeElement).toBe(dialog)
+
+  flow.removeAvailable.set(true)
+  await settle(fixture)
+  cancel.focus()
+  flow.removeAvailable.set(false)
+  await settle(fixture)
+  expect(document.activeElement).toBe(cancel)
+
+  flow.checking.set(true)
+  await settle(fixture)
+  expect(document.activeElement).toBe(dialog)
+
+  // A browser may drop focus from the button that went off before the view looks.
+  flow.checking.set(false)
+  flow.removeAvailable.set(true)
+  await settle(fixture)
+  confirm.focus()
+  confirm.blur()
+  expect(document.activeElement).toBe(document.body)
+  flow.removeAvailable.set(false)
+  await settle(fixture)
+  expect(document.activeElement).toBe(dialog)
+  fixture.destroy()
+})
+
+it('holds a real removal request on the question, unlocks on refusal and closes on its success', async () => {
   let resolve!: (value: object) => void
   let reject!: (error: unknown) => void
   let response = new Promise<object>((accept, refuse) => {
@@ -494,35 +710,38 @@ it('holds a real removal request, unlocks on refusal and closes on the session e
   const fixture = TestBed.createComponent(HilosProfilePhoto)
   fixture.componentRef.setInput('flow', flow)
   await settle(fixture)
-  const current = node('profile-photo-remove')
   node('profile-photo-remove').click()
   await settle(fixture)
+  expect(flow.step.get()).toBe('remove')
+  expect(dispatch).not.toHaveBeenCalled()
+  const confirm = node('profile-photo-remove-confirm')
+  confirm.click()
+  await settle(fixture)
   expect(flow.busy.get()).toBe(true)
-  expect(current.matches(':disabled')).toBe(true)
-  attemptClose(fixture)
-  expect(flow.step.get()).toBe('current')
-  expect(node('profile-photo-remove')).toBe(current)
+  expect(confirm.getAttribute('aria-busy')).toBe('true')
+  attemptClose(fixture, 'profile-photo-remove-cancel')
+  expect(flow.step.get()).toBe('remove')
+  expect(node('profile-photo-remove-confirm')).toBe(confirm)
   expect(dispatch).toHaveBeenCalledOnce()
 
   reject(new ActionError('hilos_profile_photo_remove', 'fail', 'Try again'))
   await settle(fixture)
   expect(flow.busy.get()).toBe(false)
-  expect(node('profile-photo-remove')).toBe(current)
-  expect(current.matches(':disabled')).toBe(false)
+  expect(node('profile-photo-remove-confirm')).toBe(confirm)
+  expect(confirm.matches(':disabled')).toBe(false)
   expect(node('profile-photo-error').textContent).toContain('Try again')
   expect(node('modal')).not.toBeNull()
   expect(node('modal-confirm')).toBeNull()
   response = new Promise<object>((accept) => {
     resolve = accept
   })
-  current.click()
+  confirm.click()
   await settle(fixture)
   expect(dispatch).toHaveBeenCalledTimes(2)
+  expect(flow.busy.get()).toBe(true)
   resolve({})
   await settle(fixture)
-  expect(flow.busy.get()).toBe(true)
-  photo.set(null)
-  await settle(fixture)
+  expect(photo.get()).toBe('/photo.webp')
   expect(node('modal')).toBeNull()
   flow.dispose()
   fixture.destroy()

@@ -1,3 +1,8 @@
+import {
+  createHilosRowDelete,
+  type HilosRowDeleteNotice,
+} from '../conflict/rowDelete.js'
+import { hilosSignalRowEditSource } from '../conflict/rowEditSession.js'
 import { ActionErrorStore } from '../connection/ActionErrorStore.js'
 import { ActionError } from '../connection/actionLifecycle.js'
 import { formatInitials } from '../format/initials.js'
@@ -52,8 +57,12 @@ export const PROFILE_PHOTO_SIGNAL_SCHEMAS = {
   [SIGNAL_MODERATION_CHECK]: moderationCheckSchema,
 }
 
-/** The window's visible tiles. Checking stays over the crop tile. */
-export type HilosProfilePhotoStep = 'closed' | 'pick' | 'crop' | 'current'
+/**
+ * The window's visible tiles. Checking stays over the crop tile; `remove` is
+ * the question asked before the photo is removed.
+ */
+export type HilosProfilePhotoStep =
+  'closed' | 'pick' | 'crop' | 'current' | 'remove'
 
 /** A bitmap and the square that both preview and export draw. */
 export interface HilosProfilePhotoPreview {
@@ -74,6 +83,13 @@ export interface HilosProfilePhotoFlow {
   readonly checking: ReadonlySignal<boolean>
   readonly refusal: ReadonlySignal<string | null>
   readonly voice: ReadonlySignal<string>
+  /**
+   * Whether the photo the question was asked about can still be removed: the
+   * confirm button's look. It stays true while the removal is in flight.
+   */
+  readonly removeAvailable: ReadonlySignal<boolean>
+  /** Why the confirm button is off, or null while there is nothing to say. */
+  readonly removeNotice: ReadonlySignal<HilosRowDeleteNotice | null>
   open(): void
   /** @param file First selected or dropped picture. */
   pick(file: File): Promise<void>
@@ -86,6 +102,11 @@ export interface HilosProfilePhotoFlow {
    */
   move(dxPx: number, dyPx: number, viewSidePx: number): void
   save(): Promise<void>
+  /** Ask before removing the photo shown now; sends nothing. */
+  askRemove(): void
+  /** Leave the question for the step of the photo as it is now; sends nothing. */
+  cancelRemove(): void
+  /** Confirm the question: send the removal. */
   remove(): Promise<void>
   close(): void
   dispose(): void
@@ -111,6 +132,12 @@ export const HILOS_PROFILE_PHOTO_COPY = {
   uploadAnother: 'Upload another',
   remove: 'Remove photo',
   removeNote: 'Removing brings your initials back.',
+  removeTitle: 'Remove photo',
+  removeBody:
+    'Your photo will be removed, and your initials will be shown instead.',
+  removeConfirm: 'Remove',
+  removeGone: 'Your photo has already been removed.',
+  removeChanged: 'Your photo changed. Cancel and confirm again.',
   updated: 'Photo updated',
   removed: 'Photo removed',
   unreached: 'Could not reach the server.',
@@ -122,8 +149,15 @@ export const HILOS_PROFILE_PHOTO_COPY = {
  * A photo already sent stays on its way when the window closes, and the window
  * keeps its crop for the next opening. Its refusal arriving while the window is
  * closed reaches the person as a toast at once; the next opening shows no plate
- * of it. The refusal of a removal whose window has closed since reaches the
- * person the same way, and a window opened since no longer waits on it.
+ * of it.
+ *
+ * A removal is asked about first, on a step of the same window, and only the
+ * confirmation sends it. While the question stands, the photo it was asked about
+ * going away or changing turns the confirmation off and says why; the step stays
+ * until the person leaves it. The window closes on the success of its own
+ * removal and does not wait for the session echo; a refusal stays on the
+ * question. A reply whose window has closed since moves nothing in a window
+ * opened later, and its refusal reaches the person as a toast.
  *
  * @param context Page connection, scopes and action lifecycle.
  * @param photo The current user's published variant URL, or null.
@@ -154,12 +188,23 @@ export function createHilosProfilePhotoFlow(
   let stops: Unsubscribe[] = []
   let uploadStop: Unsubscribe | null = null
   let uploadId: string | null = null
-  let awaiting: 'set' | 'remove' | null = null
-  // The opening whose removal `awaiting` waits on: one opening sends one at a time.
-  let removeRound = 0
+  let awaiting: 'set' | null = null
   let was: string | null = null
   let round = 0
   let disposed = false
+  // The photo the question was asked about: its URL, held and watched by the
+  // machine every delete window shares.
+  const removal = createHilosRowDelete<string, string>({
+    source: hilosSignalRowEditSource(
+      computedSignal(() => photo.get() ?? undefined),
+    ),
+    capture: (url) => url,
+    unchanged: (opened, live) => live === opened,
+    words: {
+      deleted: HILOS_PROFILE_PHOTO_COPY.removeGone,
+      changed: HILOS_PROFILE_PHOTO_COPY.removeChanged,
+    },
+  })
 
   function forgetUpload(): void {
     uploadStop?.()
@@ -200,13 +245,12 @@ export function createHilosProfilePhotoFlow(
   function reconcile(): void {
     if (awaiting === 'set' && photo.get() !== was) {
       finish(HILOS_PROFILE_PHOTO_COPY.updated)
-    } else if (awaiting === 'remove' && photo.get() === null) {
-      finish(HILOS_PROFILE_PHOTO_COPY.removed)
     }
   }
 
   function listen(): void {
     if (stops.length > 0) return
+    removal.start()
     stops = [
       subscribeSignal(photo, () => {
         reconcile()
@@ -225,6 +269,11 @@ export function createHilosProfilePhotoFlow(
           checking.set(parsed.data.checking)
         }
       }),
+      // Every other way out of the question moves the step first, so a machine
+      // that closes under it was closed by a page turn.
+      subscribeSignal(removal.openState, (asking) => {
+        if (!asking && step.get() === 'remove') close()
+      }),
     ]
   }
 
@@ -240,6 +289,7 @@ export function createHilosProfilePhotoFlow(
     busy.set(false)
     for (const stop of stops) stop()
     stops = []
+    removal.dispose()
     if (awaiting === null) releaseBitmap()
   }
 
@@ -298,11 +348,13 @@ export function createHilosProfilePhotoFlow(
     checking,
     refusal,
     voice,
+    removeAvailable: removal.submitAvailable,
+    removeNotice: removal.notice,
     open() {
       if (disposed || step.get() !== 'closed') return
       voice.set('')
-      listen()
       reconcile()
+      listen()
       if (step.get() !== 'closed') return
       refusal.set(null)
       step.set(
@@ -399,35 +451,49 @@ export function createHilosProfilePhotoFlow(
         )
       }
     },
+    askRemove() {
+      if (
+        step.get() !== 'current' ||
+        busy.get() ||
+        checking.get() ||
+        !removal.open()
+      )
+        return
+      refusal.set(null)
+      step.set('remove')
+    },
+    cancelRemove() {
+      if (step.get() !== 'remove' || removal.saving.get()) return
+      refusal.set(null)
+      step.set(photo.get() === null ? 'pick' : 'current')
+      removal.close()
+    },
     async remove() {
-      if (step.get() === 'closed' || busy.get() || photo.get() === null) return
+      if (step.get() !== 'remove' || !removal.canSubmit.get()) return
       const started = round
-      awaiting = 'remove'
-      removeRound = started
-      was = photo.get()
       busy.set(true)
       refusal.set(null)
       try {
-        await context.actions.dispatch(PROFILE_PHOTO_REMOVE_ACTION, {}).done
-        if (round === started) reconcile()
+        await removal.submit(
+          () => context.actions.dispatch(PROFILE_PHOTO_REMOVE_ACTION, {}),
+          async (handle) => {
+            await handle.done
+            if (round === started) finish(HILOS_PROFILE_PHOTO_COPY.removed)
+            return true
+          },
+        )
       } catch (error) {
         const reason =
           error instanceof ActionError && error.outcome === 'fail'
             ? error.message
             : HILOS_PROFILE_PHOTO_COPY.unreached
-        if (round === started) {
-          awaiting = null
-          busy.set(false)
-          refusal.set(reason)
+        if (round !== started) {
+          // The window that sent it has closed: the refusal is told as a toast.
+          hilosToasts.push(reason, { severity: 'error' })
           return
         }
-        // The window that sent it has closed: the refusal is told as a toast,
-        // and a window opened since stops waiting on this removal.
-        hilosToasts.push(reason, { severity: 'error' })
-        if (awaiting === 'remove' && removeRound === started) {
-          awaiting = null
-          busy.set(false)
-        }
+        busy.set(false)
+        refusal.set(reason)
       }
     },
     close,

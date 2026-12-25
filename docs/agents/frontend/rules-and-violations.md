@@ -235,7 +235,8 @@ Topic documents are referenced by filename; several are still being authored.
   removal, user lifecycle confirmations, single-backup deletion, and chat/shop
   bot, category, warehouse, cart-line and voucher confirmations. It also covers
   profile and privacy confirmations for account deletion, sign-in method and
-  device removal, two-step verification actions and clearing this browser.
+  device removal, two-step verification actions, clearing this browser and
+  profile photo removal.
   Settings uses it for orphan deletion and value resets, OAuth for provider
   field resets and for return-address resets in React and Angular,
   Communications for channel field and email frame resets, and Integrations

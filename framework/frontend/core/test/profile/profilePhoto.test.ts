@@ -46,6 +46,7 @@ import {
   UPLOAD_ACTION_INIT,
   UPLOAD_PHASE_UPLOADING,
 } from '../../src/uploads/uploadProtocol.js'
+import { turnThePage } from '../routing/turnThePage.js'
 import {
   sessionActionProof,
   type SessionActionSender,
@@ -78,7 +79,8 @@ vi.mock('../../src/uploads/hilosUploads.js', async (importOriginal) => {
   }
 })
 
-vi.mock('../../src/profile/photoPick.js', () => ({
+vi.mock('../../src/profile/photoPick.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../src/profile/photoPick.js')>()),
   openHilosPhoto: vi.fn(),
   renderHilosPhotoSquare: vi.fn(),
 }))
@@ -135,6 +137,57 @@ function setup(initialPhoto: string | null = null) {
   )
   return { flow, photo, emit, dispatch }
 }
+
+/**
+ * Hold the reply of the next removal until the test gives it.
+ *
+ * @param dispatch The fixture's recorded dispatch.
+ */
+function holdRemoval(dispatch: ReturnType<typeof setup>['dispatch']) {
+  let accept!: (value: object) => void
+  let refuse!: (error: ActionError) => void
+  dispatch.mockImplementationOnce(() => ({
+    done: new Promise<object>((resolve, reject) => {
+      accept = resolve
+      refuse = reject
+    }),
+  }))
+  return {
+    async accept(): Promise<void> {
+      accept({})
+      await repliesHeard()
+    },
+    async refuse(error: ActionError): Promise<void> {
+      refuse(error)
+      await repliesHeard()
+    },
+  }
+}
+
+/** Let the flow hear a reply already given. */
+function repliesHeard(): Promise<void> {
+  return new Promise((settle) => setTimeout(settle, 0))
+}
+
+/** The toasts on screen, by what the person reads. */
+function toasted() {
+  return hilosToasts.toasts.get().map(({ message, severity, repeats }) => ({
+    message,
+    severity,
+    repeats,
+  }))
+}
+
+const REMOVAL_REFUSED = new ActionError(
+  PROFILE_PHOTO_REMOVE_ACTION,
+  'fail',
+  'Photos cannot be checked right now.',
+)
+const REMOVAL_CUT_OFF = new ActionError(
+  PROFILE_PHOTO_REMOVE_ACTION,
+  'disconnected',
+  'Socket closed',
+)
 
 function completeUpload(): void {
   uploads.set([
@@ -237,6 +290,7 @@ describe('profile photo flow', () => {
 
   it('sends the remove action and settles its tracked replies', async () => {
     const submit = photoAction('/_hilos/file?id=1', (flow) => {
+      flow.askRemove()
       void flow.remove()
     })
 
@@ -330,15 +384,250 @@ describe('profile photo flow', () => {
     flow.dispose()
   })
 
-  it('removes the live photo and waits for the session echo', async () => {
+  it('asks before removing and sends nothing until the question is confirmed', async () => {
+    const { flow, dispatch } = setup('/_hilos/file?id=1')
+    flow.open()
+    await flow.remove()
+    expect(flow.step.get()).toBe('current')
+    expect(flow.removeAvailable.get()).toBe(false)
+
+    flow.askRemove()
+
+    expect(flow.step.get()).toBe('remove')
+    expect(flow.busy.get()).toBe(false)
+    expect(flow.removeAvailable.get()).toBe(true)
+    expect(flow.removeNotice.get()).toBeNull()
+    expect(dispatch).not.toHaveBeenCalled()
+    flow.dispose()
+  })
+
+  it('asks nothing while there is no photo, while the photo is checked and while a picture is opened', () => {
+    const { flow, photo, emit } = setup()
+    const check = (checking: boolean): void =>
+      emit('projectSignal', {
+        type: SIGNAL_MODERATION_CHECK,
+        data: { kind: PROFILE_PHOTO_KIND, checking },
+      })
+    flow.open()
+    flow.askRemove()
+    expect(flow.step.get()).toBe('pick')
+    flow.close()
+
+    photo.set('/_hilos/file?id=1')
+    flow.open()
+    check(true)
+    flow.askRemove()
+    expect(flow.step.get()).toBe('current')
+    check(false)
+    vi.mocked(openHilosPhoto).mockReturnValueOnce(new Promise(() => {}))
+    void flow.pick(new File(['a'], 'photo.png', { type: 'image/png' }))
+    expect(flow.busy.get()).toBe(true)
+    flow.askRemove()
+    expect(flow.step.get()).toBe('current')
+    flow.dispose()
+  })
+
+  it('drops the refusal of an earlier pick when it asks', async () => {
+    const { flow } = setup('/_hilos/file?id=1')
+    vi.mocked(openHilosPhoto).mockRejectedValueOnce(new Error('unreadable'))
+    flow.open()
+    await flow.pick(new File(['a'], 'notes.txt'))
+    expect(flow.refusal.get()).toBe(HILOS_PROFILE_PHOTO_COPY.unreadable)
+
+    flow.askRemove()
+
+    expect(flow.step.get()).toBe('remove')
+    expect(flow.refusal.get()).toBeNull()
+    flow.dispose()
+  })
+
+  it('closes on the success of its removal and does not wait for the session echo', async () => {
+    const { flow, dispatch } = setup('/_hilos/file?id=1')
+    const reply = holdRemoval(dispatch)
+    flow.open()
+    flow.askRemove()
+    void flow.remove()
+    expect(dispatch).toHaveBeenCalledExactlyOnceWith(
+      PROFILE_PHOTO_REMOVE_ACTION,
+      {},
+    )
+    expect(flow.busy.get()).toBe(true)
+    expect(flow.voice.get()).toBe('')
+
+    await reply.accept()
+
+    expect(flow.photo.get()).toBe('/_hilos/file?id=1')
+    expect(flow.step.get()).toBe('closed')
+    expect(flow.busy.get()).toBe(false)
+    expect(flow.voice.get()).toBe(HILOS_PROFILE_PHOTO_COPY.removed)
+    flow.dispose()
+  })
+
+  it('says nothing of the echo of its own removal that comes before the success', async () => {
+    const { flow, photo, dispatch } = setup('/_hilos/file?id=1')
+    const reply = holdRemoval(dispatch)
+    flow.open()
+    flow.askRemove()
+    void flow.remove()
+
+    photo.set(null)
+
+    expect(flow.step.get()).toBe('remove')
+    expect(flow.busy.get()).toBe(true)
+    expect(flow.removeNotice.get()).toBeNull()
+    expect(flow.removeAvailable.get()).toBe(true)
+    expect(flow.voice.get()).toBe('')
+
+    await reply.accept()
+    expect(flow.step.get()).toBe('closed')
+    expect(flow.voice.get()).toBe(HILOS_PROFILE_PHOTO_COPY.removed)
+    flow.dispose()
+  })
+
+  it('leaves the question for the photo without sending anything, and the refusal goes with it', async () => {
+    const { flow, dispatch } = setup('/_hilos/file?id=1')
+    const reply = holdRemoval(dispatch)
+    flow.open()
+    flow.askRemove()
+    void flow.remove()
+    flow.cancelRemove()
+    expect(flow.step.get()).toBe('remove')
+    await reply.refuse(REMOVAL_REFUSED)
+    expect(flow.refusal.get()).toBe(REMOVAL_REFUSED.message)
+
+    flow.cancelRemove()
+
+    expect(flow.step.get()).toBe('current')
+    expect(flow.refusal.get()).toBeNull()
+    expect(flow.removeAvailable.get()).toBe(false)
+    expect(dispatch).toHaveBeenCalledOnce()
+    flow.dispose()
+  })
+
+  it('leaves the question for the picker once the photo is gone', () => {
     const { flow, photo, dispatch } = setup('/_hilos/file?id=1')
     flow.open()
-    expect(flow.step.get()).toBe('current')
-    void flow.remove()
-    expect(dispatch).toHaveBeenCalledWith(PROFILE_PHOTO_REMOVE_ACTION, {})
+    flow.askRemove()
     photo.set(null)
-    await vi.waitFor(() => expect(flow.step.get()).toBe('closed'))
-    expect(flow.voice.get()).toBe(HILOS_PROFILE_PHOTO_COPY.removed)
+    expect(flow.step.get()).toBe('remove')
+
+    flow.cancelRemove()
+
+    expect(flow.step.get()).toBe('pick')
+    expect(flow.removeNotice.get()).toBeNull()
+    expect(dispatch).not.toHaveBeenCalled()
+    flow.dispose()
+  })
+
+  it('turns the confirmation off when the photo goes away under the question', async () => {
+    const { flow, photo, dispatch } = setup('/_hilos/file?id=1')
+    flow.open()
+    flow.askRemove()
+    photo.set(null)
+
+    expect(flow.removeAvailable.get()).toBe(false)
+    expect(flow.removeNotice.get()).toEqual({
+      kind: 'deleted',
+      text: 'Your photo has already been removed.',
+    })
+    await flow.remove()
+    expect(dispatch).not.toHaveBeenCalled()
+    expect(flow.busy.get()).toBe(false)
+    flow.dispose()
+  })
+
+  it('watches the question in a window opened on a photo that landed while it was closed', async () => {
+    const { flow, photo, dispatch } = setup('/_hilos/file?id=1')
+    flow.open()
+    await submitPhotoUpload(flow)
+    await vi.waitFor(() =>
+      expect(dispatch).toHaveBeenCalledWith(PROFILE_PHOTO_SET_ACTION, {
+        clientUploadId: 'upload-1',
+      }),
+    )
+    flow.close()
+    photo.set('/_hilos/file?id=2')
+    flow.open()
+    expect(flow.step.get()).toBe('current')
+
+    flow.askRemove()
+    photo.set(null)
+
+    expect(flow.removeAvailable.get()).toBe(false)
+    expect(flow.removeNotice.get()).toEqual({
+      kind: 'deleted',
+      text: 'Your photo has already been removed.',
+    })
+    expect(flow.step.get()).toBe('remove')
+    flow.dispose()
+  })
+
+  it('keeps the confirmation off once the photo changed under the question, and says gone over changed', async () => {
+    const { flow, photo, dispatch } = setup('/_hilos/file?id=1')
+    const changed = {
+      kind: 'conflict',
+      text: 'Your photo changed. Cancel and confirm again.',
+    }
+    flow.open()
+    flow.askRemove()
+    photo.set('/_hilos/file?id=2')
+    expect(flow.removeAvailable.get()).toBe(false)
+    expect(flow.removeNotice.get()).toEqual(changed)
+    await flow.remove()
+    expect(dispatch).not.toHaveBeenCalled()
+
+    photo.set('/_hilos/file?id=1')
+    expect(flow.removeAvailable.get()).toBe(false)
+    expect(flow.removeNotice.get()).toEqual(changed)
+
+    photo.set(null)
+    expect(flow.removeNotice.get()?.kind).toBe('deleted')
+    photo.set('/_hilos/file?id=2')
+    expect(flow.removeNotice.get()?.kind).toBe('deleted')
+
+    flow.cancelRemove()
+    flow.askRemove()
+    expect(flow.removeAvailable.get()).toBe(true)
+    expect(flow.removeNotice.get()).toBeNull()
+    flow.dispose()
+  })
+
+  it('closes the question when the page turns, and opens again on the photo', () => {
+    const { flow, dispatch } = setup('/_hilos/file?id=1')
+    flow.open()
+    flow.askRemove()
+
+    turnThePage()
+
+    expect(flow.step.get()).toBe('closed')
+    expect(flow.voice.get()).toBe('')
+    expect(dispatch).not.toHaveBeenCalled()
+    flow.cancelRemove()
+    expect(flow.step.get()).toBe('closed')
+    flow.open()
+    expect(flow.step.get()).toBe('current')
+    flow.askRemove()
+    expect(flow.step.get()).toBe('remove')
+    turnThePage()
+    expect(flow.step.get()).toBe('closed')
+    flow.dispose()
+  })
+
+  it('closes a removal in flight when the page turns, and its success says nothing', async () => {
+    const { flow, dispatch } = setup('/_hilos/file?id=1')
+    const reply = holdRemoval(dispatch)
+    flow.open()
+    flow.askRemove()
+    void flow.remove()
+
+    turnThePage()
+
+    expect(flow.step.get()).toBe('closed')
+    expect(flow.busy.get()).toBe(false)
+    await reply.accept()
+    expect(flow.step.get()).toBe('closed')
+    expect(flow.voice.get()).toBe('')
+    expect(hilosToasts.toasts.get()).toEqual([])
     flow.dispose()
   })
 
@@ -454,96 +743,112 @@ describe('profile photo flow', () => {
     },
   )
 
-  it('shows a removal refused while its window is open in the plate, not in a toast', async () => {
-    const { flow, dispatch } = setup('/_hilos/file?id=1')
-    dispatch.mockImplementationOnce(() => ({
-      done: Promise.reject(
-        new ActionError(
-          PROFILE_PHOTO_REMOVE_ACTION,
-          'fail',
-          'Photos cannot be checked right now.',
-        ),
-      ),
-    }))
-    flow.open()
-    await flow.remove()
+  it.each([
+    ['refused', REMOVAL_REFUSED, 'Photos cannot be checked right now.'],
+    ['cut off', REMOVAL_CUT_OFF, 'Could not reach the server.'],
+  ] as const)(
+    'shows a removal %s while its window is open on the question, not in a toast',
+    async (_case, error, words) => {
+      const { flow, dispatch } = setup('/_hilos/file?id=1')
+      const reply = holdRemoval(dispatch)
+      flow.open()
+      flow.askRemove()
+      void flow.remove()
+      await reply.refuse(error)
 
-    expect(flow.step.get()).toBe('current')
-    expect(flow.refusal.get()).toBe('Photos cannot be checked right now.')
-    expect(flow.busy.get()).toBe(false)
-    expect(hilosToasts.toasts.get()).toEqual([])
+      expect(flow.step.get()).toBe('remove')
+      expect(flow.refusal.get()).toBe(words)
+      expect(flow.busy.get()).toBe(false)
+      expect(flow.removeAvailable.get()).toBe(true)
+      expect(hilosToasts.toasts.get()).toEqual([])
+
+      const again = holdRemoval(dispatch)
+      void flow.remove()
+      expect(dispatch).toHaveBeenCalledTimes(2)
+      expect(flow.refusal.get()).toBeNull()
+      await again.accept()
+      expect(flow.step.get()).toBe('closed')
+      flow.dispose()
+    },
+  )
+
+  it('watches the photo again after a refusal', async () => {
+    const { flow, photo, dispatch } = setup('/_hilos/file?id=1')
+    const reply = holdRemoval(dispatch)
+    flow.open()
+    flow.askRemove()
+    void flow.remove()
+    photo.set('/_hilos/file?id=2')
+    expect(flow.removeNotice.get()).toBeNull()
+
+    await reply.refuse(REMOVAL_REFUSED)
+
+    expect(flow.removeAvailable.get()).toBe(false)
+    expect(flow.removeNotice.get()?.kind).toBe('conflict')
+    expect(flow.refusal.get()).toBe(REMOVAL_REFUSED.message)
     flow.dispose()
   })
 
   it.each([
-    [
-      'refused before it reopens',
-      new ActionError(
-        PROFILE_PHOTO_REMOVE_ACTION,
-        'fail',
-        'Photos cannot be checked right now.',
-      ),
-      'after',
-    ],
-    [
-      'refused after it reopens',
-      new ActionError(
-        PROFILE_PHOTO_REMOVE_ACTION,
-        'fail',
-        'Photos cannot be checked right now.',
-      ),
-      'before',
-    ],
-    [
-      'cut off',
-      new ActionError(
-        PROFILE_PHOTO_REMOVE_ACTION,
-        'disconnected',
-        'Socket closed',
-      ),
-      'after',
-    ],
+    ['refused before it reopens', REMOVAL_REFUSED, 'after'],
+    ['refused after it reopens', REMOVAL_REFUSED, 'before'],
+    ['cut off', REMOVAL_CUT_OFF, 'after'],
   ] as const)(
-    'toasts the removal of a closed window, %s, with the words of its plate, and frees the reopened window (HIL-2657)',
+    'toasts the removal of a closed window, %s, with the words of its plate, and leaves the reopened window alone (HIL-2657)',
     async (_case, error, reopen) => {
       const words =
         error.outcome === 'fail'
           ? error.message
           : HILOS_PROFILE_PHOTO_COPY.unreached
       const { flow, dispatch } = setup('/_hilos/file?id=1')
-      let refuse!: (error: ActionError) => void
-      dispatch.mockImplementationOnce(() => ({
-        done: new Promise((_resolve, reject) => {
-          refuse = reject
-        }),
-      }))
+      const reply = holdRemoval(dispatch)
       flow.open()
+      flow.askRemove()
       void flow.remove()
       expect(dispatch).toHaveBeenCalledWith(PROFILE_PHOTO_REMOVE_ACTION, {})
       flow.close()
       if (reopen === 'before') {
         flow.open()
-        expect(flow.busy.get()).toBe(true)
+        expect(flow.busy.get()).toBe(false)
+        flow.askRemove()
       }
 
-      refuse(error)
-      await new Promise((settle) => setTimeout(settle, 0))
-      expect(
-        hilosToasts.toasts.get().map(({ message, severity, repeats }) => ({
-          message,
-          severity,
-          repeats,
-        })),
-      ).toEqual([{ message: words, severity: 'error', repeats: 1 }])
-      if (reopen === 'after') flow.open()
+      await reply.refuse(error)
+      expect(toasted()).toEqual([
+        { message: words, severity: 'error', repeats: 1 },
+      ])
+      if (reopen === 'after') {
+        flow.open()
+        flow.askRemove()
+      }
 
-      expect(flow.step.get()).toBe('current')
+      expect(flow.step.get()).toBe('remove')
       expect(flow.refusal.get()).toBeNull()
       expect(flow.busy.get()).toBe(false)
+      expect(flow.removeAvailable.get()).toBe(true)
       expect(hilosToasts.toasts.get()).toHaveLength(1)
       flow.dispose()
     },
   )
+
+  it('keeps a window opened since its removal was sent when the late success comes', async () => {
+    const { flow, dispatch } = setup('/_hilos/file?id=1')
+    const reply = holdRemoval(dispatch)
+    flow.open()
+    flow.askRemove()
+    void flow.remove()
+    flow.close()
+    flow.open()
+    flow.askRemove()
+
+    await reply.accept()
+
+    expect(flow.step.get()).toBe('remove')
+    expect(flow.busy.get()).toBe(false)
+    expect(flow.voice.get()).toBe('')
+    expect(hilosToasts.toasts.get()).toEqual([])
+    flow.dispose()
+  })
 
   it('follows the check frame of the photo kind alone, and only a well-formed one', async () => {
     const { flow, emit, dispatch } = setup()

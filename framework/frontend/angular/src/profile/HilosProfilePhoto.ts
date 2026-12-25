@@ -16,10 +16,12 @@ import {
   type HilosProfilePhotoFlow,
   type HilosProfilePhotoPreview,
   type HilosProfilePhotoStep,
+  type HilosRowDeleteNotice,
   type ReadonlySignal,
   type Unsubscribe,
 } from '@hilos/core/base'
 import { HilosAvatar } from '../HilosAvatar.js'
+import { HilosEditNotice } from '../HilosEditNotice.js'
 import { HilosFormError } from '../HilosFormError.js'
 import { HilosModal } from '../HilosModal.js'
 import { LoadingButton } from '../LoadingButton.js'
@@ -49,7 +51,13 @@ function mirror<T>(
 @Component({
   selector: 'hilos-profile-photo',
   changeDetection: ChangeDetectionStrategy.OnPush,
-  imports: [HilosAvatar, HilosFormError, HilosModal, LoadingButton],
+  imports: [
+    HilosAvatar,
+    HilosEditNotice,
+    HilosFormError,
+    HilosModal,
+    LoadingButton,
+  ],
   template: `
     <div
       class="visually-hidden"
@@ -63,7 +71,7 @@ function mirror<T>(
       [open]="step() !== 'closed'"
       (openChange)="onOpenChange($event)"
       [busy]="busy() || checking()"
-      [title]="copy.title"
+      [title]="step() === 'remove' ? copy.removeTitle : copy.title"
       initialFocus="dialog"
     >
       <input
@@ -201,19 +209,32 @@ function mirror<T>(
             >
               {{ copy.uploadAnother }}
             </button>
+            <!-- It stands inside the photo window: HIL-2904, the owner's decision of 2026-12-25. -->
             <button
+              #removeButton
               type="button"
               class="btn btn-outline-danger btn-sm"
               [disabled]="busy() || checking()"
               data-id="profile-photo-remove"
-              (click)="flow().remove()"
+              (click)="flow().askRemove()"
             >
-              {{ copy.remove }}
+              <i class="bi bi-trash me-1" aria-hidden="true"></i
+              >{{ copy.remove }}
             </button>
           </div>
           <p class="small text-body-secondary mt-2 mb-0">
             {{ copy.removeNote }}
           </p>
+        </div>
+      } @else if (step() === 'remove') {
+        <div class="text-center">
+          <hilos-avatar [name]="name()" [photo]="photo()" size="lg" />
+          <p class="mt-3 mb-0">{{ copy.removeBody }}</p>
+          <hilos-edit-notice
+            [kind]="removeNotice()?.kind ?? null"
+            [text]="removeNotice()?.text ?? ''"
+            dataId="profile-photo-remove-notice"
+          />
         </div>
       }
       <hilos-form-error
@@ -222,26 +243,48 @@ function mirror<T>(
         [announce]="true"
       />
       <ng-template #modalActions let-requestClose="requestClose">
-        <button
-          type="button"
-          class="btn btn-outline-secondary"
-          data-id="profile-photo-cancel"
-          [disabled]="busy() || checking()"
-          (click)="requestClose()"
-        >
-          {{ copy.cancel }}
-        </button>
-        @if (step() === 'crop') {
+        @if (step() === 'remove') {
+          <button
+            type="button"
+            class="btn btn-outline-secondary"
+            data-id="profile-photo-remove-cancel"
+            [disabled]="busy() || checking()"
+            (click)="flow().cancelRemove()"
+          >
+            {{ copy.cancel }}
+          </button>
           <button
             hilosLoadingButton
-            class="btn-primary"
+            class="btn-danger"
             [loading]="busy()"
-            [disabled]="checking()"
-            data-id="profile-photo-save"
-            (click)="flow().save()"
+            [disabled]="!removeAvailable()"
+            data-id="profile-photo-remove-confirm"
+            (click)="flow().remove()"
           >
-            {{ copy.save }}
+            {{ copy.removeConfirm }}
           </button>
+        } @else {
+          <button
+            type="button"
+            class="btn btn-outline-secondary"
+            data-id="profile-photo-cancel"
+            [disabled]="busy() || checking()"
+            (click)="requestClose()"
+          >
+            {{ copy.cancel }}
+          </button>
+          @if (step() === 'crop') {
+            <button
+              hilosLoadingButton
+              class="btn-primary"
+              [loading]="busy()"
+              [disabled]="checking()"
+              data-id="profile-photo-save"
+              (click)="flow().save()"
+            >
+              {{ copy.save }}
+            </button>
+          }
         }
       </ng-template>
     </hilos-modal>
@@ -260,8 +303,13 @@ export class HilosProfilePhoto {
   protected readonly checking = signal(false)
   protected readonly refusal = signal<string | null>(null)
   protected readonly voice = signal('')
+  protected readonly removeAvailable = signal(false)
+  protected readonly removeNotice = signal<HilosRowDeleteNotice | null>(null)
   private readonly inputFile = viewChild<ElementRef<HTMLInputElement>>('input')
   private readonly canvas = viewChild<ElementRef<HTMLCanvasElement>>('canvas')
+  private readonly removeButton =
+    viewChild<ElementRef<HTMLButtonElement>>('removeButton')
+  private shownStep: HilosProfilePhotoStep = 'closed'
   private dragging: { id: number; x: number; y: number } | null = null
 
   constructor() {
@@ -278,6 +326,8 @@ export class HilosProfilePhoto {
         mirror(flow.checking, this.checking),
         mirror(flow.refusal, this.refusal),
         mirror(flow.voice, this.voice),
+        mirror(flow.removeAvailable, this.removeAvailable),
+        mirror(flow.removeNotice, this.removeNotice),
       ]
       onCleanup(() => stops.forEach((stop) => stop()))
     })
@@ -287,6 +337,37 @@ export class HilosProfilePhoto {
       if (shown && canvas)
         drawHilosPhotoPreview(canvas, shown.bitmap, shown.square)
     })
+    // The step takes the button under focus away. The question holds focus on the
+    // dialog itself, so Enter confirms nothing; Cancel gives it back to the button
+    // that asked, or to the dialog when the photo is gone and the button with it.
+    afterRenderEffect(() => {
+      const step = this.step()
+      const button = this.removeButton()?.nativeElement
+      const previous = this.shownStep
+      this.shownStep = step
+      if (step === previous || step === 'closed') return
+      if (previous === 'remove' && button) {
+        button.focus()
+      } else if (previous === 'remove' || step === 'remove') {
+        this.focusDialog()
+      }
+    })
+    // A footer button turned off under focus would let it fall out of the window.
+    afterRenderEffect(() => {
+      this.removeAvailable()
+      this.busy()
+      this.checking()
+      if (this.step() !== 'remove') return
+      const focused = document.activeElement
+      if (!focused || focused.matches('body, :disabled')) this.focusDialog()
+    })
+  }
+
+  // The file input stands in the window at every step.
+  private focusDialog(): void {
+    this.inputFile()
+      ?.nativeElement.closest<HTMLElement>('[role="dialog"]')
+      ?.focus()
   }
 
   protected onOpenChange(open: boolean): void {

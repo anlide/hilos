@@ -302,6 +302,7 @@ test('refuses an oversized photo then publishes, replaces and removes a public c
 
     await clickSubmit(expect, page.getByTestId('profile-photo-open'))
     await clickSubmit(expect, page.getByTestId('profile-photo-remove'))
+    await clickSubmit(expect, page.getByTestId('profile-photo-remove-confirm'))
     await expect(page.getByTestId('modal')).toBeHidden()
     // The live admin browser table is also empty again: neither former file
     // remains the active photo, regardless of the file registry's retention.

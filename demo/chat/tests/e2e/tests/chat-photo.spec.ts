@@ -136,6 +136,10 @@ test(
       // The person removes it: the initials come back.
       await clickSubmit(expect, page.getByTestId('profile-photo-open'))
       await clickSubmit(expect, page.getByTestId('profile-photo-remove'))
+      await clickSubmit(
+        expect,
+        page.getByTestId('profile-photo-remove-confirm'),
+      )
       await expect(page.getByTestId('modal')).toBeHidden()
       for (const photo of photos) {
         await expect(photo).toHaveCount(0)

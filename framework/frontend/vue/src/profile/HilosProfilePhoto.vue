@@ -7,6 +7,7 @@ import {
 } from '@hilos/core/base'
 import { computed, nextTick, ref, watch } from 'vue'
 import HilosAvatar from '../HilosAvatar.vue'
+import HilosEditNotice from '../HilosEditNotice.vue'
 import HilosFormError from '../HilosFormError.vue'
 import HilosModal from '../HilosModal.vue'
 import LoadingButton from '../LoadingButton.vue'
@@ -23,6 +24,8 @@ const busy = useSignal(props.flow.busy)
 const checking = useSignal(props.flow.checking)
 const refusal = useSignal(props.flow.refusal)
 const voice = useSignal(props.flow.voice)
+const removeAvailable = useSignal(props.flow.removeAvailable)
+const removeNotice = useSignal(props.flow.removeNotice)
 // Every request of this window in flight - a picked file opening, a save, a
 // removal, and the moderator's check of the photo: nothing closes the window,
 // its body stays locked and Cancel waits with it. The canvas is no form control
@@ -31,6 +34,7 @@ const voice = useSignal(props.flow.voice)
 const inFlight = computed(() => busy.value || checking.value)
 const input = ref<HTMLInputElement | null>(null)
 const canvas = ref<HTMLCanvasElement | null>(null)
+const removeButton = ref<HTMLButtonElement | null>(null)
 let dragging: { id: number; x: number; y: number } | null = null
 const open = computed({
   get: () => step.value !== 'closed',
@@ -50,6 +54,38 @@ watch([preview, step], () => {
     }
   })
 })
+
+// The file input stands in the window at every step.
+function focusDialog(): void {
+  input.value?.closest<HTMLElement>('[role="dialog"]')?.focus()
+}
+
+// The step takes the button under focus away. The question holds focus on the
+// dialog itself, so Enter confirms nothing; Cancel gives it back to the button
+// that asked, or to the dialog when the photo is gone and the button with it.
+watch(
+  step,
+  (now, previous) => {
+    if (now === 'closed') return
+    if (previous === 'remove' && removeButton.value) {
+      removeButton.value.focus()
+    } else if (previous === 'remove' || now === 'remove') {
+      focusDialog()
+    }
+  },
+  { flush: 'post' },
+)
+
+// A footer button turned off under focus would let it fall out of the window.
+watch(
+  [removeAvailable, inFlight],
+  () => {
+    if (step.value !== 'remove') return
+    const focused = document.activeElement
+    if (!focused || focused.matches('body, :disabled')) focusDialog()
+  },
+  { flush: 'post' },
+)
 
 function choose(): void {
   if (inFlight.value) return
@@ -114,7 +150,7 @@ function arrow(event: KeyboardEvent): void {
   </div>
   <HilosModal
     v-model="open"
-    :title="COPY.title"
+    :title="step === 'remove' ? COPY.removeTitle : COPY.title"
     :busy="inFlight"
     initial-focus="dialog"
   >
@@ -246,38 +282,70 @@ function arrow(event: KeyboardEvent): void {
         >
           {{ COPY.uploadAnother }}
         </button>
+        <!-- It stands inside the photo window: HIL-2904, the owner's decision of 2026-12-25. -->
         <button
+          ref="removeButton"
           type="button"
           class="btn btn-outline-danger btn-sm"
           :disabled="busy"
           data-id="profile-photo-remove"
-          @click="flow.remove()"
+          @click="flow.askRemove()"
         >
-          {{ COPY.remove }}
+          <i class="bi bi-trash me-1" aria-hidden="true"></i>{{ COPY.remove }}
         </button>
       </div>
       <p class="small text-body-secondary mt-2 mb-0">{{ COPY.removeNote }}</p>
     </div>
+    <div v-else-if="step === 'remove'" class="text-center">
+      <HilosAvatar :name="name" :photo="photo" size="lg" />
+      <p class="mt-3 mb-0">{{ COPY.removeBody }}</p>
+      <HilosEditNotice
+        :kind="removeNotice?.kind ?? null"
+        :text="removeNotice?.text ?? ''"
+        data-id="profile-photo-remove-notice"
+      />
+    </div>
     <HilosFormError :message="refusal" data-id="profile-photo-error" announce />
     <template #actions="{ requestClose }">
-      <button
-        type="button"
-        class="btn btn-outline-secondary"
-        :disabled="inFlight"
-        data-id="profile-photo-cancel"
-        @click="requestClose"
-      >
-        {{ COPY.cancel }}
-      </button>
-      <LoadingButton
-        v-if="step === 'crop'"
-        class="btn-primary"
-        :loading="busy"
-        :disabled="checking"
-        data-id="profile-photo-save"
-        @click="flow.save()"
-        >{{ COPY.save }}</LoadingButton
-      >
+      <template v-if="step === 'remove'">
+        <button
+          type="button"
+          class="btn btn-outline-secondary"
+          :disabled="inFlight"
+          data-id="profile-photo-remove-cancel"
+          @click="flow.cancelRemove()"
+        >
+          {{ COPY.cancel }}
+        </button>
+        <LoadingButton
+          class="btn-danger"
+          :loading="busy"
+          :disabled="!removeAvailable"
+          data-id="profile-photo-remove-confirm"
+          @click="flow.remove()"
+          >{{ COPY.removeConfirm }}</LoadingButton
+        >
+      </template>
+      <template v-else>
+        <button
+          type="button"
+          class="btn btn-outline-secondary"
+          :disabled="inFlight"
+          data-id="profile-photo-cancel"
+          @click="requestClose"
+        >
+          {{ COPY.cancel }}
+        </button>
+        <LoadingButton
+          v-if="step === 'crop'"
+          class="btn-primary"
+          :loading="busy"
+          :disabled="checking"
+          data-id="profile-photo-save"
+          @click="flow.save()"
+          >{{ COPY.save }}</LoadingButton
+        >
+      </template>
     </template>
   </HilosModal>
 </template>

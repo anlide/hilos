@@ -293,6 +293,10 @@ test('refuses an oversized photo before a protected rename and the public crop l
         await expect(page.getByTestId('modal')).toBeHidden()
         await clickSubmit(expect, page.getByTestId('profile-photo-open'))
         await clickSubmit(expect, page.getByTestId('profile-photo-remove'))
+        await clickSubmit(
+          expect,
+          page.getByTestId('profile-photo-remove-confirm'),
+        )
         await expect(page.getByTestId('modal')).toBeHidden()
         for (const tab of [page, second]) {
           for (const avatar of avatarSurfaces(tab)) {
@@ -435,6 +439,10 @@ test('the admin card follows userPhoto while the viewer receives its personal ph
 
       await clickSubmit(expect, page.getByTestId('profile-photo-open'))
       await clickSubmit(expect, page.getByTestId('profile-photo-remove'))
+      await clickSubmit(
+        expect,
+        page.getByTestId('profile-photo-remove-confirm'),
+      )
       await expect(page.getByTestId('modal')).toBeHidden()
       await expect(photo).toHaveCount(0)
       await expect(avatar).toHaveText('PM')

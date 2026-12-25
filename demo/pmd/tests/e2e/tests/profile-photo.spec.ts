@@ -71,6 +71,7 @@ test('an EXIF-rotated photo reaches both tabs and guests, then can be removed', 
 
     await clickSubmit(expect, page.getByTestId('profile-photo-open'))
     await clickSubmit(expect, page.getByTestId('profile-photo-remove'))
+    await clickSubmit(expect, page.getByTestId('profile-photo-remove-confirm'))
     await expect(page.getByTestId('modal')).toBeHidden()
     await expect(navPhoto).toHaveCount(0)
     await expect(profilePhoto).toHaveCount(0)

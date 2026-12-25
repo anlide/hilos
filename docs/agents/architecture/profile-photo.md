@@ -75,11 +75,15 @@ reports the pending flag to that connection: `true` when the check opens,
 (`PROFILE_PHOTO_KIND`, `SIGNAL_MODERATION_CHECK` and `moderationCheckSchema`
 from `@hilos/core`) and ignores a malformed frame.
 
-"Remove photo" in the photo dialog sends `hilos_profile_photo_remove` at once,
-without the confirmation modal that section E of
-[rules-and-violations.md](../frontend/rules-and-violations.md#e-mutations-and-modals)
-requires of a deletion. This is a known departure from that rule, not an
-exception to it, and it waits for a leaf of its own.
+"Remove photo" in the photo dialog asks first. The dialog swaps its content to
+a confirmation step: the title names the action, the body shows the photo and
+says what will be gone, and the footer carries Cancel and a red Remove; only
+the red button sends `hilos_profile_photo_remove`. The step runs on the shared
+delete machine `createHilosRowDelete`, held by the photo flow in `@hilos/core`.
+The button stands inside the dialog, its question a step of it and not a second
+modal, by the owner's decision of 2026-12-25: the step with the photo in place
+holds no draft and no Save. Only the photo dialog has this; every other deletion
+follows [section E](../frontend/rules-and-violations.md#e-mutations-and-modals).
 
 Approval asks the files registry
 to publish; its `hilos_profile_photo_published` answer carries the registry

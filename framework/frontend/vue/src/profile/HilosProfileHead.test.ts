@@ -608,6 +608,9 @@ describe('HilosProfileHead', () => {
     ).toBe('/cora.jpg')
     byId('profile-photo-remove')!.click()
     await nextTick()
+    expect(next.dispatch).not.toHaveBeenCalled()
+    byId('profile-photo-remove-confirm')!.click()
+    await nextTick()
     expect(next.dispatch).toHaveBeenCalledExactlyOnceWith(
       PROFILE_PHOTO_REMOVE_ACTION,
       {},
@@ -625,12 +628,12 @@ describe('HilosProfileHead', () => {
       requestId,
     })
     await flushPromises()
-    expect(nextFlow.step.get()).toBe('current')
-    next.session('Cora Smith', null)
-    await flushPromises()
     expect(nextFlow.step.get()).toBe('closed')
     expect(nextFlow.busy.get()).toBe(false)
     expect(document.querySelector('[role="dialog"]')).toBeNull()
+    expect(head.get('img').attributes('src')).toBe('/cora.jpg')
+    next.session('Cora Smith', null)
+    await flushPromises()
     expect(head.find('img').exists()).toBe(false)
 
     unmountHead(head)

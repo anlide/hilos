@@ -1,5 +1,5 @@
 // The profile photo window; core owns the crop, upload and server outcome.
-import { useEffect, useRef } from 'react'
+import { useEffect, useLayoutEffect, useRef } from 'react'
 import type { ChangeEvent, DragEvent, KeyboardEvent, PointerEvent } from 'react'
 import {
   drawHilosPhotoPreview,
@@ -7,6 +7,7 @@ import {
   type HilosProfilePhotoFlow,
 } from '@hilos/core/base'
 import { HilosAvatar } from '../HilosAvatar.js'
+import { HilosEditNotice } from '../HilosEditNotice.js'
 import { HilosFormError } from '../HilosFormError.js'
 import { HilosModal } from '../HilosModal.js'
 import { LoadingButton } from '../LoadingButton.js'
@@ -25,7 +26,7 @@ const ARROW_MOVE: Record<string, readonly [number, number]> = {
 }
 
 /**
- * Draw the four photo states inside a focus-trapped modal.
+ * Draw the photo steps inside a focus-trapped modal.
  *
  * @param props Core flow owned by the profile page.
  */
@@ -40,10 +41,35 @@ export function HilosProfilePhoto({ flow }: HilosProfilePhotoProps) {
   const checking = useSignal(flow.checking)
   const refusal = useSignal(flow.refusal)
   const voice = useSignal(flow.voice)
+  const removeAvailable = useSignal(flow.removeAvailable)
+  const removeNotice = useSignal(flow.removeNotice)
   const inFlight = busy || checking
   const input = useRef<HTMLInputElement>(null)
   const canvas = useRef<HTMLCanvasElement>(null)
   const dragging = useRef<{ id: number; x: number; y: number } | null>(null)
+  const removeButton = useRef<HTMLButtonElement>(null)
+  const shownStep = useRef(step)
+
+  // The step takes the button under focus away. The question holds focus on the
+  // dialog itself, so Enter confirms nothing; Cancel gives it back to the button
+  // that asked, or to the dialog when the photo is gone and the button with it.
+  useLayoutEffect(() => {
+    const previous = shownStep.current
+    shownStep.current = step
+    if (step === previous || step === 'closed') return
+    if (previous === 'remove' && removeButton.current) {
+      removeButton.current.focus()
+    } else if (previous === 'remove' || step === 'remove') {
+      focusDialog()
+    }
+  }, [step])
+
+  // A footer button turned off under focus would let it fall out of the window.
+  useLayoutEffect(() => {
+    if (step !== 'remove') return
+    const focused = document.activeElement
+    if (!focused || focused.matches('body, :disabled')) focusDialog()
+  }, [step, removeAvailable, inFlight])
 
   useEffect(() => {
     if (canvas.current && preview) {
@@ -51,6 +77,10 @@ export function HilosProfilePhoto({ flow }: HilosProfilePhotoProps) {
     }
   }, [preview, step])
 
+  // The file input stands in the window at every step.
+  function focusDialog(): void {
+    input.current?.closest<HTMLElement>('[role="dialog"]')?.focus()
+  }
   // File selection and the canvas also read a lock raised before React renders.
   function isHeld(): boolean {
     return flow.busy.get() || flow.checking.get()
@@ -114,33 +144,56 @@ export function HilosProfilePhoto({ flow }: HilosProfilePhotoProps) {
       <HilosModal
         open={step !== 'closed'}
         onClose={() => flow.close()}
-        title={COPY.title}
+        title={step === 'remove' ? COPY.removeTitle : COPY.title}
         busy={inFlight}
         initialFocus="dialog"
-        actions={({ requestClose }) => (
-          <>
-            <button
-              type="button"
-              className="btn btn-outline-secondary"
-              data-id="profile-photo-cancel"
-              disabled={inFlight}
-              onClick={requestClose}
-            >
-              {COPY.cancel}
-            </button>
-            {step === 'crop' ? (
-              <LoadingButton
-                className="btn-primary"
-                loading={busy}
-                disabled={checking}
-                data-id="profile-photo-save"
-                onClick={() => void flow.save()}
+        actions={({ requestClose }) =>
+          step === 'remove' ? (
+            <>
+              <button
+                type="button"
+                className="btn btn-outline-secondary"
+                data-id="profile-photo-remove-cancel"
+                disabled={inFlight}
+                onClick={() => flow.cancelRemove()}
               >
-                {COPY.save}
+                {COPY.cancel}
+              </button>
+              <LoadingButton
+                className="btn-danger"
+                loading={busy}
+                disabled={!removeAvailable}
+                data-id="profile-photo-remove-confirm"
+                onClick={() => void flow.remove()}
+              >
+                {COPY.removeConfirm}
               </LoadingButton>
-            ) : null}
-          </>
-        )}
+            </>
+          ) : (
+            <>
+              <button
+                type="button"
+                className="btn btn-outline-secondary"
+                data-id="profile-photo-cancel"
+                disabled={inFlight}
+                onClick={requestClose}
+              >
+                {COPY.cancel}
+              </button>
+              {step === 'crop' ? (
+                <LoadingButton
+                  className="btn-primary"
+                  loading={busy}
+                  disabled={checking}
+                  data-id="profile-photo-save"
+                  onClick={() => void flow.save()}
+                >
+                  {COPY.save}
+                </LoadingButton>
+              ) : null}
+            </>
+          )
+        }
       >
         <input
           ref={input}
@@ -280,19 +333,32 @@ export function HilosProfilePhoto({ flow }: HilosProfilePhotoProps) {
               >
                 {COPY.uploadAnother}
               </button>
+              {/* It stands inside the photo window: HIL-2904, the owner's decision of 2026-12-25. */}
               <button
+                ref={removeButton}
                 type="button"
                 className="btn btn-outline-danger btn-sm"
                 disabled={busy}
                 data-id="profile-photo-remove"
-                onClick={() => void flow.remove()}
+                onClick={() => flow.askRemove()}
               >
+                <i className="bi bi-trash me-1" aria-hidden="true" />
                 {COPY.remove}
               </button>
             </div>
             <p className="small text-body-secondary mt-2 mb-0">
               {COPY.removeNote}
             </p>
+          </div>
+        ) : step === 'remove' ? (
+          <div className="text-center">
+            <HilosAvatar name={name} photo={photo} size="lg" />
+            <p className="mt-3 mb-0">{COPY.removeBody}</p>
+            <HilosEditNotice
+              kind={removeNotice?.kind ?? null}
+              text={removeNotice?.text ?? ''}
+              dataId="profile-photo-remove-notice"
+            />
           </div>
         ) : null}
         <HilosFormError

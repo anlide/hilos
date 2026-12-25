@@ -1,4 +1,4 @@
-import { act, cleanup, fireEvent, render } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import {
   ActionLifecycle,
   createHilosProfilePhotoFlow,
@@ -15,6 +15,7 @@ import {
   type HilosConnection,
   type HilosProfilePhotoFlow,
   type HilosProfilePhotoStep,
+  type HilosRowDeleteNotice,
   type HilosUpload,
   type WritableSignal,
 } from '@hilos/core/base'
@@ -60,11 +61,15 @@ function photoFlow(at: HilosProfilePhotoStep = 'pick') {
     checking: createSignal(false),
     refusal: createSignal<string | null>(null),
     voice: createSignal(''),
+    removeAvailable: createSignal(true),
+    removeNotice: createSignal<HilosRowDeleteNotice | null>(null),
     open: () => step.set('pick'),
     pick: vi.fn(async () => {}),
     setZoom: vi.fn(),
     move: vi.fn(),
     save: vi.fn(async () => {}),
+    askRemove: vi.fn(() => step.set('remove')),
+    cancelRemove: vi.fn(() => step.set('current')),
     remove: vi.fn(async () => {}),
     close: () => step.set('closed'),
     dispose: vi.fn(),
@@ -73,7 +78,7 @@ function photoFlow(at: HilosProfilePhotoStep = 'pick') {
 
 it('offers the picker, current-photo actions and an accessible crop canvas', () => {
   const flow = photoFlow()
-  const { step, remove, save } = flow
+  const { step, askRemove, remove, save } = flow
   render(<HilosProfilePhoto flow={flow} />)
   const byId = (id: string) =>
     document.querySelector<HTMLElement>(`[data-id="${id}"]`)
@@ -84,7 +89,8 @@ it('offers the picker, current-photo actions and an accessible crop canvas', () 
   expect(byId('profile-photo-drop')?.textContent).toContain('up to 40 MB')
   act(() => step.set('current'))
   fireEvent.click(byId('profile-photo-remove')!)
-  expect(remove).toHaveBeenCalledOnce()
+  expect(askRemove).toHaveBeenCalledOnce()
+  expect(remove).not.toHaveBeenCalled()
   act(() => step.set('crop'))
   expect(byId('profile-photo-preview')?.getAttribute('aria-label')).toContain(
     'arrow keys',
@@ -222,12 +228,15 @@ function shown<T extends HTMLElement = HTMLElement>(id: string): T {
   return element
 }
 
-function expectCloseHeld(flow: HilosProfilePhotoFlow): void {
+function expectCloseHeld(
+  flow: HilosProfilePhotoFlow,
+  cancel = 'profile-photo-cancel',
+): void {
   const root = shown('modal')
-  expect(shown('profile-photo-cancel').matches(':disabled')).toBe(true)
+  expect(shown(cancel).matches(':disabled')).toBe(true)
   expect(shown('modal-close').matches(':disabled')).toBe(true)
   for (const close of [
-    () => fireEvent.click(shown('profile-photo-cancel')),
+    () => fireEvent.click(shown(cancel)),
     () => fireEvent.click(shown('modal-close')),
     () => fireEvent.keyDown(root, { key: 'Escape' }),
     () => fireEvent.click(root),
@@ -238,6 +247,141 @@ function expectCloseHeld(flow: HilosProfilePhotoFlow): void {
     expect(document.querySelector('[data-id="modal-confirm"]')).toBeNull()
   }
 }
+
+it('asks for the removal in the same dialog, and Cancel leaves the question without closing it', () => {
+  const flow = photoFlow('current')
+  render(<HilosProfilePhoto flow={flow} />)
+  const dialog = screen.getByRole('dialog', { name: COPY.title })
+  const ask = screen.getByRole('button', { name: 'Remove photo' })
+  expect(ask.querySelector('i')?.getAttribute('aria-hidden')).toBe('true')
+
+  fireEvent.click(ask)
+
+  expect(screen.getByRole('dialog', { name: 'Remove photo' })).toBe(dialog)
+  expect(dialog.textContent).toContain(
+    'Your photo will be removed, and your initials will be shown instead.',
+  )
+  expect(shown('hilos-avatar-photo').getAttribute('src')).toBe('/photo.webp')
+  expect(flow.remove).not.toHaveBeenCalled()
+
+  fireEvent.click(shown('profile-photo-remove-cancel'))
+  expect(flow.cancelRemove).toHaveBeenCalledOnce()
+  expect(flow.remove).not.toHaveBeenCalled()
+  expect(screen.getByRole('dialog', { name: COPY.title })).toBe(dialog)
+
+  fireEvent.click(shown('profile-photo-remove'))
+  fireEvent.click(shown('profile-photo-remove-confirm'))
+  expect(flow.remove).toHaveBeenCalledOnce()
+})
+
+it('turns the confirmation off and says why when the photo under the question went away', () => {
+  const flow = photoFlow('remove')
+  render(<HilosProfilePhoto flow={flow} />)
+  const confirm = shown('profile-photo-remove-confirm')
+  expect(confirm.matches(':disabled')).toBe(false)
+  expect(
+    document.querySelector('[data-id="profile-photo-remove-notice"]'),
+  ).toBeNull()
+
+  act(() => {
+    flow.photo.set(null)
+    flow.removeAvailable.set(false)
+    flow.removeNotice.set({ kind: 'deleted', text: COPY.removeGone })
+  })
+
+  expect(confirm.matches(':disabled')).toBe(true)
+  expect(shown('profile-photo-remove-notice').textContent).toContain(
+    COPY.removeGone,
+  )
+  expect(shown('profile-photo-remove-notice-slot').getAttribute('role')).toBe(
+    'status',
+  )
+  expect(shown('profile-photo-remove-cancel').matches(':disabled')).toBe(false)
+  expect(document.querySelector('[data-id="hilos-avatar-photo"]')).toBeNull()
+  fireEvent.click(confirm)
+  expect(flow.remove).not.toHaveBeenCalled()
+})
+
+it('holds the question while its removal is out, and shows the refusal on it', () => {
+  const flow = photoFlow('remove')
+  render(<HilosProfilePhoto flow={flow} />)
+  const confirm = shown('profile-photo-remove-confirm')
+  act(() => flow.busy.set(true))
+
+  expect(confirm.getAttribute('aria-busy')).toBe('true')
+  fireEvent.click(confirm)
+  expect(flow.remove).not.toHaveBeenCalled()
+  expectCloseHeld(flow, 'profile-photo-remove-cancel')
+  expect(flow.cancelRemove).not.toHaveBeenCalled()
+
+  act(() => {
+    flow.busy.set(false)
+    flow.refusal.set('Photo could not be removed.')
+  })
+  expect(shown('profile-photo-error-slot').getAttribute('role')).toBe('alert')
+  expect(shown('profile-photo-error').textContent).toContain(
+    'Photo could not be removed.',
+  )
+  expect(confirm.hasAttribute('aria-busy')).toBe(false)
+  fireEvent.click(confirm)
+  expect(flow.remove).toHaveBeenCalledOnce()
+})
+
+it('keeps focus in the window through the question: on the dialog going in, on the button that asked coming back', () => {
+  const flow = photoFlow('current')
+  render(<HilosProfilePhoto flow={flow} />)
+  const dialog = shown('modal')
+  shown('profile-photo-remove').focus()
+  fireEvent.click(shown('profile-photo-remove'))
+  expect(document.activeElement).toBe(dialog)
+
+  shown('profile-photo-remove-cancel').focus()
+  fireEvent.click(shown('profile-photo-remove-cancel'))
+  expect(document.activeElement).toBe(shown('profile-photo-remove'))
+
+  // The photo went away under the question: its button is not there to return to.
+  fireEvent.click(shown('profile-photo-remove'))
+  shown('profile-photo-remove-cancel').focus()
+  act(() => flow.step.set('pick'))
+  expect(document.activeElement).toBe(dialog)
+})
+
+it('takes focus to the dialog when a footer button goes off under it, and moves no other focus', () => {
+  const flow = photoFlow('remove')
+  render(<HilosProfilePhoto flow={flow} />)
+  const dialog = shown('modal')
+  const confirm = shown('profile-photo-remove-confirm')
+  const cancel = shown('profile-photo-remove-cancel')
+
+  // Its own removal only blocks the button: focus stays and comes to the retry.
+  confirm.focus()
+  act(() => flow.busy.set(true))
+  expect(document.activeElement).toBe(confirm)
+  act(() => flow.busy.set(false))
+  expect(document.activeElement).toBe(confirm)
+
+  act(() => flow.removeAvailable.set(false))
+  expect(document.activeElement).toBe(dialog)
+
+  act(() => flow.removeAvailable.set(true))
+  cancel.focus()
+  act(() => flow.removeAvailable.set(false))
+  expect(document.activeElement).toBe(cancel)
+
+  act(() => flow.checking.set(true))
+  expect(document.activeElement).toBe(dialog)
+
+  // A browser may drop focus from the button that went off before the view looks.
+  act(() => {
+    flow.checking.set(false)
+    flow.removeAvailable.set(true)
+  })
+  confirm.focus()
+  confirm.blur()
+  expect(document.activeElement).toBe(document.body)
+  act(() => flow.removeAvailable.set(false))
+  expect(document.activeElement).toBe(dialog)
+})
 
 function layOut(canvas: HTMLCanvasElement) {
   const capture = vi.fn()
@@ -708,37 +852,44 @@ it('keeps a real save pending through upload and checking, preserves refusal/cro
   expect(voice.textContent).toBe(COPY.updated)
 })
 
-it('holds real removal until refusal or session echo and lets the owner force a pending close', async () => {
+it('holds a real removal on the question until its refusal or its success, and lets the owner force a pending close', async () => {
   const server = realPhoto('/photo.webp')
   const avatar = document.querySelector('[data-id="hilos-avatar"]')
   fireEvent.click(shown('profile-photo-remove'))
+  expect(server.flow.step.get()).toBe('remove')
+  expect(server.flow.busy.get()).toBe(false)
+  expect(server.sendAction).not.toHaveBeenCalled()
+  fireEvent.click(shown('profile-photo-remove-confirm'))
+  expect(server.sendAction).toHaveBeenCalledExactlyOnceWith(
+    PROFILE_PHOTO_REMOVE_ACTION,
+    {},
+    expect.any(String),
+  )
   expect(server.flow.busy.get()).toBe(true)
-  expectCloseHeld(server.flow)
-  expect(shown('profile-photo-upload-another').matches(':disabled')).toBe(true)
-  expect(shown('profile-photo-remove').matches(':disabled')).toBe(true)
+  expectCloseHeld(server.flow, 'profile-photo-remove-cancel')
   await server.reply(
     PROFILE_PHOTO_REMOVE_ACTION,
     'fail',
     'Photo could not be removed.',
   )
-  expect(server.flow.step.get()).toBe('current')
+  expect(server.flow.step.get()).toBe('remove')
   expect(server.flow.busy.get()).toBe(false)
   expect(document.querySelector('[data-id="hilos-avatar"]')).toBe(avatar)
   expect(shown('profile-photo-error').textContent).toContain(
     'Photo could not be removed.',
   )
-  expect(shown('profile-photo-remove').matches(':disabled')).toBe(false)
-  fireEvent.click(shown('profile-photo-remove'))
+  fireEvent.click(shown('profile-photo-remove-confirm'))
   await server.reply(PROFILE_PHOTO_REMOVE_ACTION, 'success')
-  expect(server.flow.step.get()).toBe('current')
-  act(() => server.photo.set(null))
+  expect(server.photo.get()).toBe('/photo.webp')
   expect(server.flow.step.get()).toBe('closed')
+  expect(document.querySelector('[data-id="modal"]')).toBeNull()
   expect(shown('profile-photo-live-assertive').textContent).toBe(COPY.removed)
   act(() => {
     server.photo.set('/another.webp')
     server.flow.open()
   })
   fireEvent.click(shown('profile-photo-remove'))
+  fireEvent.click(shown('profile-photo-remove-confirm'))
   expect(server.flow.busy.get()).toBe(true)
   act(() => server.flow.close())
   expect(server.flow.step.get()).toBe('closed')
