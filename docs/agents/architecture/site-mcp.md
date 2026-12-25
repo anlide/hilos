@@ -12,12 +12,12 @@ per-feature settings, see the
 is declared in [`EnvCatalogStub`](../../../framework/backend/Environment/EnvCatalogStub.php#L282)
 as a required cluster-wide string alongside the separate entries for
 [language hosts and their main host](../../../framework/backend/Constants/EnvConstants.php#L360)
-and [WebAuthn origins](../../../framework/backend/Constants/EnvConstants.php#L855)
+and [WebAuthn origins](../../../framework/backend/Constants/EnvConstants.php#L847)
 that those subsystems still read until their own cutovers. The [MCP entries in the page
 catalog](../../../framework/backend/Database/Pages/HilosPageCatalog.php#L721)
 describe admin pages. The daemon mounts the routes declared by registered
-agents through its [shared route registration](../../../framework/backend/Core/Daemon/DaemonManager.php#L1579)
-and marks declared [`MCP_HTTP_ROUTES`](../../../framework/backend/Core/Daemon/DaemonManager.php#L1587).
+agents through its [shared route registration](../../../framework/backend/Core/Daemon/DaemonManager.php#L1585)
+and marks declared [`MCP_HTTP_ROUTES`](../../../framework/backend/Core/Daemon/DaemonManager.php#L1593).
 The shop has no Site MCP endpoint in its current entry configuration.
 See the [local proxy map](../../../demo/ecommerce-shop/frontend/vite.config.ts#L70)
 and the [ordinary](../../../demo/ecommerce-shop/docker/nginx.conf.template#L34)
@@ -31,7 +31,7 @@ HTTPS configurations.
    daemon checks each request to it against the list. The shared HTTP
    entrance makes the same check for every other route
    (not in the code yet — HIL-2832).
-2. [`DaemonApplication::run()`](../../../framework/backend/Core/Daemon/DaemonApplication.php#L109)
+2. [`DaemonApplication::run()`](../../../framework/backend/Core/Daemon/DaemonApplication.php#L110)
    and [`InstallationOrigins::assertConfigured()`](../../../framework/backend/Environment/InstallationOrigins.php#L139)
    verify at startup (before log-root claim, log files, or socket creation)
    that `HILOS_ORIGINS` is present and valid (`scheme://host[:port]` without
@@ -89,11 +89,11 @@ The shared `Host`/`Origin` comparison and `421`/`403` status selection
 and mounted MCP route marking
 ([`AbstractAgent::MCP_HTTP_ROUTES`](../../../framework/backend/Core/Agent/AbstractAgent.php#L288),
 [`AgentHttpRouteRegistry::mcpRoutes()`](../../../framework/backend/Core/Topology/AgentHttpRouteRegistry.php#L68),
-[`Hilos::getMcpHttpAgentRoutes()`](../../../framework/backend/Hilos.php#L1134),
-[`TopologyValidator::validateAgentMcpHttpRoutes()`](../../../framework/backend/Core/Topology/TopologyValidator.php#L3643),
+[`Hilos::getMcpHttpAgentRoutes()`](../../../framework/backend/Hilos.php#L1135),
+[`TopologyValidator::validateAgentMcpHttpRoutes()`](../../../framework/backend/Core/Topology/TopologyValidator.php#L3725),
 [`HttpRouter::markMcpRoute()`](../../../framework/backend/API/Router/HttpRouter.php#L162) /
 [`isMcpRoute()`](../../../framework/backend/API/Router/HttpRouter.php#L177),
-[`DaemonManager::boot()`](../../../framework/backend/Core/Daemon/DaemonManager.php#L1587),
+[`DaemonManager::boot()`](../../../framework/backend/Core/Daemon/DaemonManager.php#L1593),
 covered by [`HttpRouterTrafficTest`](../../../framework/tests/Unit/HttpRouterTrafficTest.php#L137),
 [`AgentHttpRouteRegistryTest`](../../../framework/tests/Unit/AgentHttpRouteRegistryTest.php#L56),
 and [`TopologyValidatorTest`](../../../framework/tests/Unit/TopologyValidatorTest.php#L574))
@@ -109,7 +109,7 @@ HTTP route (not in the code yet — HIL-2832).
 
 A project turns the Site server on by registering one pair in its `AGENTS`
 under [`HilosAgentType::HILOS_SITE_MCP`](../../../framework/backend/Constants/HilosAgentType.php#L113),
-a concrete subclass of [`AbstractSiteMcpAgent`](../../../framework/backend/Mcp/Site/AbstractSiteMcpAgent.php#L36)
+a concrete subclass of [`AbstractSiteMcpAgent`](../../../framework/backend/Mcp/Site/AbstractSiteMcpAgent.php#L58)
 as the worker and one of [`AbstractSiteMcpAgentDaemon`](../../../framework/backend/Mcp/Site/AbstractSiteMcpAgentDaemon.php#L16)
 as the daemon. The agent declares `POST /mcp` with its protocol headers and marks
 it as an MCP route. See the [fixture facade](../../../framework/tests/Fixtures/Mcp/SiteMcpFixtureHilos.php#L16)
@@ -141,12 +141,12 @@ reaches the agent that owns the address. Keep all product reads and writes
    uses the GET request fields and the same return path.
 3. **Hold the connection.** [`HttpClient::park()`](../../../framework/backend/Socket/Client/HttpClient.php#L431)
    registers the hold by correlation ID before queuing `http_request`.
-   [`SignalRouter`](../../../framework/backend/Core/Router/SignalRouter.php#L3852)
-   selects the declaring agent by method and path. The [worker](../../../framework/backend/Core/Daemon/WorkerManager.php#L4084)
-   calls `onSignalHttpRequest()`. See the [parking](../../../framework/tests/Unit/Socket/HttpClientParkTest.php#L106)
+   [`SignalRouter`](../../../framework/backend/Core/Router/SignalRouter.php#L3864)
+   selects the declaring agent by method and path. The [worker](../../../framework/backend/Core/Daemon/WorkerManager.php#L4129)
+   calls `onSignalHttpRequest()`. See the [parking](../../../framework/tests/Unit/Socket/HttpClientParkTest.php#L109)
    and [routing](../../../framework/tests/Unit/HttpSignalRoutingTest.php#L35) tests.
 4. **At the Site server agent.** An admitted `POST /mcp` reaches
-   [`AbstractSiteMcpAgent::onSignalHttpRequest()`](../../../framework/backend/Mcp/Site/AbstractSiteMcpAgent.php#L65)
+   [`AbstractSiteMcpAgent::onSignalHttpRequest()`](../../../framework/backend/Mcp/Site/AbstractSiteMcpAgent.php#L98)
    for the [modern exchange](#2026-07-28) and for the
    [legacy exchange](#2025-11-25) alike. The [entry test](../../../framework/tests/Unit/Socket/SiteMcpHttpEntryTest.php#L95)
    covers the trip of a modern request, and of a
@@ -154,49 +154,98 @@ reaches the agent that owns the address. Keep all product reads and writes
    from the request bytes to the response bytes in one process, without the worker hop.
    Both exchanges use the [same operation catalog](#from-a-tool-to-an-operation)
    for listing and calling tools (not in the code yet — HIL-2731).
-5. **From Site to the owner.** Verify that the Site agent passes the
-   admitted operation and trusted caller context to its declared executor
-   locally, in a different worker and on another node (not in the code yet — HIL-2728).
-6. **Back to the caller.** Complete two parallel calls with different results
-   in reverse order and verify that each reply matches its original JSON-RPC
-   ID, reaches the parked request on its origin node and releases just that
-   wait (not in the code yet — HIL-2728).
+5. **From Site to the owner.** [`dispatchMcpOperation()`](../../../framework/backend/Mcp/Site/AbstractSiteMcpAgent.php#L197)
+   admits the call and sends it once as `hilos_mcp_operation`: the operation, the
+   person's ID or none, the runner's level if any, and the arguments.
+   [`SignalRouter`](../../../framework/backend/Core/Router/SignalRouter.php#L4466) takes this
+   signal from the mounted Site server alone and finds the recipient by the `agentType`
+   the operation declares. Placement picks the node, as for any agent. The
+   [executor's worker](../../../framework/backend/Core/Daemon/WorkerManager.php#L4186) checks the
+   sender and the recipient, [admits the call again](#from-a-tool-to-an-operation) and runs
+   `executeMcp()` of the agent
+   ([`McpOperationDelivery`](../../../framework/backend/Mcp/McpOperationDelivery.php#L48)).
+   With the server registered, the agent of every site operation implements
+   [`McpOperationExecutor`](../../../framework/backend/Mcp/McpOperationExecutor.php), or the
+   [start is refused](../../../framework/tests/Unit/Mcp/McpOperationRoutingTest.php#L397).
+   The tests hand calls to an executor in [the server's own
+   worker](../../../framework/tests/Unit/Mcp/McpOperationWorkerTest.php#L126), in
+   [another process](../../../framework/tests/Unit/Mcp/McpOperationWorkerTest.php#L160) and on
+   [another node](../../../framework/tests/Unit/Mcp/McpPeerDeliveryTest.php#L160).
+   Start this step from a public `tools/call` (not in the code yet — HIL-2731).
+6. **Back to the caller.** The executor answers with `hilos_site_mcp_reply`.
+   [Site](../../../framework/backend/Mcp/Site/AbstractSiteMcpAgent.php#L126) takes the reply
+   when its correlation ID, operation and sender match a waiting call, ends
+   [that wait alone](../../../framework/tests/Unit/Mcp/SiteMcpDeliveryTest.php#L231) and answers the
+   parked request on its origin node. Two calls
+   [completed in reverse order](../../../framework/tests/Unit/Mcp/McpPeerDeliveryTest.php#L160)
+   return to their own sockets on another node with their own JSON-RPC IDs.
 
 ### What The HTTP Return Already Proves
 
 [`replyToHttpRequest()`](../../../framework/backend/Core/Agent/AbstractAgent.php#L928)
-queues `http_reply` by correlation ID. [Routing](../../../framework/backend/Core/Router/SignalRouter.php#L3861)
+queues `http_reply` by correlation ID. [Routing](../../../framework/backend/Core/Router/SignalRouter.php#L3873)
 picks the local connection or the origin node. For a remote origin the
 [dispatcher](../../../framework/backend/Core/Daemon/SignalDispatcher.php#L1440)
-sends [`peer_http_reply`](../../../framework/backend/Cluster/Peer/PeerServer.php#L8968)
-back to the [origin master](../../../framework/backend/Core/Daemon/DaemonManager.php#L13264).
+sends [`peer_http_reply`](../../../framework/backend/Cluster/Peer/PeerServer.php#L9643)
+back to the [origin master](../../../framework/backend/Core/Daemon/DaemonManager.php#L12940).
 [`HttpServer::deliver()`](../../../framework/backend/Socket/Server/HttpServer.php#L124)
 releases the hold before [`writeReply()`](../../../framework/backend/Socket/Client/HttpClient.php#L458).
-The tests check the [destination node](../../../framework/tests/Unit/Cluster/Peer/PeerServerClientDeliveryTest.php#L938)
-and [status, headers and body](../../../framework/tests/Unit/Socket/HttpClientParkTest.php#L132).
+The tests check the [destination node](../../../framework/tests/Unit/Cluster/Peer/PeerServerClientDeliveryTest.php#L930)
+and [status, headers and body](../../../framework/tests/Unit/Socket/HttpClientParkTest.php#L135).
 
-- **Before handoff.** The master can [refuse a parked HTTP request](../../../framework/backend/Core/Daemon/DaemonManager.php#L14299)
-  with 503, for instance [without an agent](../../../framework/tests/Unit/DaemonManagerCommandRefusalTest.php#L363).
+- **Before handoff.** The master can [refuse a parked HTTP request](../../../framework/backend/Core/Daemon/DaemonManager.php#L13985)
+  with 503, for instance [without an agent](../../../framework/tests/Unit/DaemonManagerCommandRefusalTest.php#L365).
   When a peer session ends, [proven non-delivery](transport.md#the-outcome-a-sender-is-owed)
-  also [queues 503](../../../framework/backend/Core/Daemon/DaemonManager.php#L13600)
+  also [queues 503](../../../framework/backend/Core/Daemon/DaemonManager.php#L13276)
   if no link writer ever took the request.
 - **After handoff.** A [peer reply](transport.md#delivery-class-of-every-message)
   can wait across a cut within the same session. If the session ends after
   handoff, the outcome can be `unknown` and the caller can time out even
   though the work ran.
 - **Client gone.** [Closing a parked connection](../../../framework/backend/Socket/Client/HttpClient.php#L669)
-  abandons the hold. A [late reply](../../../framework/tests/Unit/Socket/HttpClientParkTest.php#L341)
+  abandons the hold. A [late reply](../../../framework/tests/Unit/Socket/HttpClientParkTest.php#L395)
   finds nobody to answer.
 
-For the separate call from Site to the operation owner, verify that the
-caller gets a definite non-delivery outcome when Site can establish that
-the call never reached the owner (not in the code yet — HIL-2728).
-If a link ends after possible handoff and execution cannot be established,
-verify that the caller observes an unknown outcome, which may be a timeout.
-For a write in this case, check for no automatic repeat
-(not in the code yet — HIL-2728).
-Check separately that the wait is released when the caller leaves
-(not in the code yet — HIL-2728).
+### How A Call Ends
+
+The call from Site to the operation owner ends separately from the HTTP request
+that waits for it, with one [status](../../../framework/backend/Mcp/McpOperationReplyStatus.php).
+
+| Status | When Site answers with it |
+|---|---|
+| `ok` | The operation ran and its result was packed |
+| `refused` | [Admission](#admission) refused the call at Site or at the executor, or the operation itself did. The reply carries the `outcome` and the `errors` |
+| `not_delivered` | The operation certainly did not run. Site did not send the call, for instance because reading the caller's rights failed. Or the [delivery ended](transport.md#the-outcome-a-sender-is-owed) as `not_delivered`, `expired` or refused with `no_agent`, `agent_stopped`, `start_refused`, `hold_full`, `busy` or `too_large`. Or the check at the executor failed in the same way |
+| `unknown` | The operation may have run. The send itself or the delivery failed in any other way, the operation or the packing of its result failed, or no reply came in time |
+
+Site sends each call once and never repeats it, whatever the status. The tests cover
+[each end of a delivery](../../../framework/tests/Unit/Mcp/SiteMcpDeliveryTest.php#L343) and
+[the same failure before and after the start](../../../framework/tests/Unit/Mcp/McpOperationWorkerTest.php#L338).
+A failure right after a write is `unknown` too, and the
+[stored row and the journal show one write](../../../framework/tests/Integration/McpOperationDeliveryIntegrationTest.php#L165).
+
+- **A cut between the nodes.** A call that no link writer took ends as
+  `not_delivered`. A call that was on the link, or whose operation ran while the reply
+  was lost, ends as `unknown`. After the nodes meet in a new session
+  [nothing is sent again](../../../framework/tests/Unit/Mcp/McpPeerDeliveryTest.php#L198).
+- **The time limit.** Site counts [30 seconds](../../../framework/backend/Mcp/Site/McpPendingOperations.php#L21)
+  from the send by its own monotonic clock, apart from the transport's deadlines.
+  Past the limit the call [ends as `unknown`](../../../framework/tests/Unit/Mcp/SiteMcpDeliveryTest.php#L389),
+  even if a reply arrives at last. The operation is not stopped.
+- **The caller gone.** The connection and Site's wait are released at different moments.
+  The HTTP server on the origin node drops its hold on the connection
+  [at once](../../../framework/tests/Unit/Mcp/McpPeerDeliveryTest.php#L236). Nobody tells
+  Site, so the operation may still run, and Site's own wait ends with the reply, a failed
+  delivery, the time limit or the server's stop. The late answer finds nobody.
+- **The server gone.** Waiting calls live in the memory of the server's instance.
+  A [stopped server forgets them](../../../framework/tests/Unit/Mcp/SiteMcpDeliveryTest.php#L427),
+  and their callers run into their own timeouts.
+
+The cross-node test runs real peer servers over connections that the test holds and
+cuts, with the masters' part between a worker and its peer server done by the test.
+A live run on the shop cluster is a [separate check](#scope-and-verification).
+Word these statuses for the client of a public `tools/call`
+(not in the code yet — HIL-2731).
 
 ## Two POST Exchanges
 
@@ -216,7 +265,7 @@ requires a server offering tools to advertise `tools`. This revision has no
 standalone GET stream or protocol session.
 
 At `POST /mcp` the server answers discovery with the
-[supported versions, server information and implemented capabilities](../../../framework/backend/Mcp/Site/AbstractSiteMcpAgent.php#L110).
+[supported versions, server information and implemented capabilities](../../../framework/backend/Mcp/Site/AbstractSiteMcpAgent.php#L346).
 It supports `2026-07-28` and `2025-11-25` and lists them in this order; the
 second one is spoken only in the [legacy exchange](#2025-11-25).
 It implements none of the capabilities, so `capabilities` is an empty object
@@ -286,7 +335,7 @@ and [compatibility with initialization-based versions](https://modelcontextproto
 2. The reply carries the server's information and actual capabilities, the same
    as in [discovery](#2026-07-28). Of the two supported revisions only
    `2025-11-25` uses initialization, so the reply
-   [selects it](../../../framework/backend/Mcp/Site/AbstractSiteMcpAgent.php#L128)
+   [selects it](../../../framework/backend/Mcp/Site/AbstractSiteMcpAgent.php#L364)
    whatever version the client proposed.
 3. A client unable to use the selected version should disconnect. After a
    successful negotiation it sends `notifications/initialized` without an ID and
@@ -355,8 +404,10 @@ checks the response bytes and the next `POST` on the same connection.
 6. **Admission.** A direct call and a run of a target each have a
    [checked entry](#admission). Whatever a list showed before, the entry checks the
    operation at the caller's address, current access, level and arguments, and
-   only then builds an admitted call. Verify that the handler receives nothing
-   but an admitted call (not in the code yet — HIL-2728).
+   only then builds an admitted call. The verdict does not travel with the call: the
+   executor's worker [admits it again](../../../framework/backend/Mcp/McpOperationDelivery.php#L112)
+   with the caller's rights of that moment, right before the operation, and the
+   executor receives [nothing but an admitted call](../../../framework/tests/Unit/Mcp/McpOperationWorkerTest.php#L322).
 
 The MCP tools specification distinguishes JSON-RPC protocol errors from
 execution errors in a tool result (`isError`). [Admission](#admission) names the
@@ -486,7 +537,7 @@ established who calls, never from a request body or tool arguments.
 
 `access()` answers the access the caller has now and keeps nothing between
 questions. A guest has `guest`, without a read. For a person it asks
-[`BrowserContext::isAdmin()`](../../../framework/backend/Core/Browser/Context/BrowserContext.php#L8786),
+[`BrowserContext::isAdmin()`](../../../framework/backend/Core/Browser/Context/BrowserContext.php#L8900),
 the [seam of the page access level](page-access-control.md#who-the-subscriber-is--the-identity-hook).
 A yes gives `admin`, a no gives `user`. In a process without a browser context
 every person has `user`. A failed read of the rights is neither a refusal nor an
@@ -560,7 +611,7 @@ needs it.
 
 An executor reports a missing object with the same exception and `not_found`.
 An empty selection is an ordinary successful reply. The
-[fixture executor](../../../framework/tests/Fixtures/Mcp/McpWriteFixtureAgent.php#L59)
+[fixture executor](../../../framework/tests/Fixtures/Mcp/McpWriteFixtureAgent.php#L70)
 answers both ways.
 
 The unit tests cover [the caller](../../../framework/tests/Unit/Mcp/McpCallerTest.php) and its access,
@@ -581,7 +632,9 @@ has no factory for it. With the journal configured,
 [`JournalReceiptScope::run()`](../../../framework/backend/Database/ChangeLog/JournalReceiptScope.php#L134)
 opens a receipt and [`join()`](../../../framework/backend/Database/ChangeLog/JournalReceiptScope.php#L307)
 continues an existing one on handover. The [change log](change-log.md#the-receipt)
-attributes a write to the agent active at the write.
+attributes a write to the agent active at the write. A receipt open when Site sends a
+call [covers the executor's write](../../../framework/tests/Integration/McpOperationDeliveryIntegrationTest.php#L182),
+and the executor's reply does not continue it.
 
 For each successful test change or deletion, find the resulting journal
 rows and verify that the operation has exactly one `mcp` receipt.
@@ -594,8 +647,8 @@ Check for no change receipt on reads or refusals (not in the code yet — HIL-27
 ## What Analytics Counts
 
 The [router](../../../framework/backend/API/Router/HttpRouter.php#L221) starts
-ordinary HTTP accounting. The [collector](../../../framework/backend/Core/Analytics/AnalyticsCollector.php#L599)
-ignores request parameters and [finishes](../../../framework/backend/Core/Analytics/AnalyticsCollector.php#L622)
+ordinary HTTP accounting. The [collector](../../../framework/backend/Core/Analytics/AnalyticsCollector.php#L635)
+ignores request parameters and [finishes](../../../framework/backend/Core/Analytics/AnalyticsCollector.php#L658)
 an [`api_request`](analytics.md#the-records) with status and duration. For a
 parked request this happens on [reply](../../../framework/backend/Socket/Client/HttpClient.php#L467)
 or on [departure with a null status](../../../framework/backend/Socket/Client/HttpClient.php#L682).
@@ -722,8 +775,10 @@ The page subscription's 404 defines no MCP error code.
    ([name](../../../framework/tests/Integration/McpAdmissionIntegrationTest.php#L81),
    [value](../../../framework/tests/Integration/McpAdmissionIntegrationTest.php#L93)).
    A refusal builds no admitted call, so the fixture executor does not run and the
-   [record stays as it was](../../../framework/tests/Integration/McpAdmissionIntegrationTest.php#L260). Verify zero calls to
-   the target handler on the delivery path (not in the code yet — HIL-2728).
+   [record stays as it was](../../../framework/tests/Integration/McpAdmissionIntegrationTest.php#L260).
+   On the delivery path Site sends nothing for a refused call. Handed to the executor
+   past that check, the same call is refused there too, with
+   [no operation performed and the same row](../../../framework/tests/Integration/McpOperationDeliveryIntegrationTest.php#L111).
 3. Compare the row before and after each refusal and verify no change
    receipt (not in the code yet — HIL-2729).
 4. Count one refusal fact per recognized call, without inventing a target
@@ -734,7 +789,7 @@ The page subscription's 404 defines no MCP error code.
 1. Outside the public shop, configure the journal and prepare one isolated
    journaled test record. Record its identifier and supply a trusted test
    person and role independently of tool arguments. The
-   [write fixture](../../../framework/tests/Fixtures/Mcp/McpWriteFixtureEnvironment.php#L37)
+   [write fixture](../../../framework/tests/Fixtures/Mcp/McpWriteFixtureEnvironment.php#L39)
    prepares all of this for each case. Its tests read back
    [the record](../../../framework/tests/Integration/McpWriteFixtureIntegrationTest.php#L20) and
    [the two people with their roles](../../../framework/tests/Integration/McpWriteFixtureIntegrationTest.php#L40).
@@ -742,8 +797,10 @@ The page subscription's 404 defines no MCP error code.
    so the change and the delete are checked separately. The test person changes the
    record by a [direct call](../../../framework/tests/Integration/McpAdmissionIntegrationTest.php#L44) and deletes it with a
    [run at the delete level](../../../framework/tests/Integration/McpAdmissionIntegrationTest.php#L57).
-3. Have the declared executor perform each operation and match its reply
-   to its own call, including a handover to another agent (not in the code yet — HIL-2728).
+3. Handed over by the Site agent, the declared executor
+   [performs both operations](../../../framework/tests/Integration/McpOperationDeliveryIntegrationTest.php#L73)
+   for the test person, and each reply answers its own POST. The test reads the row
+   after each step.
 
 | Check | Evidence before proceeding |
 |---|---|

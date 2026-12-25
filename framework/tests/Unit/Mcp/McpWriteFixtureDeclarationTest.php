@@ -17,6 +17,13 @@ use PHPUnit\Framework\TestCase;
 /** The shape of the write fixture's four declarations, read through the facade without a database. */
 final class McpWriteFixtureDeclarationTest extends TestCase
 {
+    public function testTheProjectServesItsSiteOperationsInAValidTopology(): void
+    {
+        $this->expectNotToPerformAssertions();
+
+        McpWriteFixtureHilos::validateTopology();
+    }
+
     public function testCatalogHoldsTheChangeAndTheDeleteForAPersonTheFindForAGuestAndTheInspectForAnAdministrator(): void
     {
         self::assertSame(

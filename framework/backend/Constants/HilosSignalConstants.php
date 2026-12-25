@@ -110,6 +110,8 @@ use Hilos\Log\LogStoreAgent;
 use Hilos\Mail\DTO\MailSendSignalData;
 use Hilos\Mail\Delivery\MailDeliveryChannel;
 use Hilos\Mail\HilosMailer;
+use Hilos\Mcp\DTO\McpOperationReplySignalData;
+use Hilos\Mcp\DTO\McpOperationRequestSignalData;
 use Hilos\Moderation\DTO\ModerationCheckSignalData;
 use Hilos\Moderation\DTO\ModerationVerdictSignalData;
 use Hilos\Notification\DTO\DeferredNotificationHandoverSignalData;
@@ -2755,6 +2757,21 @@ final class HilosSignalConstants
 
     /** Files library → users library: result of publishing the approved profile photo. */
     public const string HILOS_PROFILE_PHOTO_PUBLISHED = 'hilos_profile_photo_published';
+
+    /**
+     * Site MCP server → the agent an operation names as its executor: execute one admitted call (HIL-2728).
+     *
+     * Carried by {@see McpOperationRequestSignalData}. No agent declares it in AGENT_SIGNALS: the router
+     * finds the recipient by the operation the signal names.
+     */
+    public const string HILOS_MCP_OPERATION = 'hilos_mcp_operation';
+
+    /**
+     * Executor of a Site MCP operation → Site MCP server: how that call ended (HIL-2728).
+     *
+     * Carried by {@see McpOperationReplySignalData}, which names the call by its correlation id.
+     */
+    public const string HILOS_SITE_MCP_REPLY = 'hilos_site_mcp_reply';
 
     /**
      * Initiator → one connection: whether it is waiting on a moderation check of one kind (HIL-1625).

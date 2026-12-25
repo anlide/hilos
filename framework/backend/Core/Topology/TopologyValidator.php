@@ -11,6 +11,7 @@ use Hilos\Auth\Throttle\DTO\ThrottleVerdictSignalData;
 use Hilos\Constants\CliCommands;
 use Hilos\Constants\HilosAgentType;
 use Hilos\Constants\HilosPageConstants;
+use Hilos\Constants\HilosSignalConstants;
 use Hilos\Constants\HttpConstants;
 use Hilos\Constants\SignalTypeConstants;
 use Hilos\Core\Agent\AbstractAgent;
@@ -80,7 +81,11 @@ use Hilos\Database\Schema\SetOwnershipGuard;
 use Hilos\Database\Schema\SetTree;
 use Hilos\Hilos;
 use Hilos\Integrations\ServiceKey\ServiceKeyCatalogValidator;
+use Hilos\Mcp\DTO\McpOperationReplySignalData;
 use Hilos\Mcp\Exception\McpDeclarationException;
+use Hilos\Mcp\McpAddress;
+use Hilos\Mcp\McpOperationCatalog;
+use Hilos\Mcp\McpOperationExecutor;
 use Hilos\Notification\Delivery\AbstractDeliveryChannel;
 use Hilos\Notification\Delivery\AbstractDeliveryChannelAgent;
 use Hilos\Notification\Delivery\DeliveryChannelRegistry;
@@ -246,11 +251,14 @@ final class TopologyValidator
             $errors,
         );
         $errors = [...$errors, ...new ServiceKeyCatalogValidator()->errors($hilosClass)];
+        $mcpOperations = null;
         try {
-            Hilos::mcpOperationsOf($hilosClass);
+            $mcpOperations = Hilos::mcpOperationsOf($hilosClass);
         } catch (McpDeclarationException $exception) {
             $errors = [...$errors, ...$exception->errors];
         }
+        $this->validateMcpOperationRequestRoute($hilosClass::getAgentSignalRoutes(), $hilosClass::getPageSignalRoutes(), $errors);
+        $this->validateSiteMcpServer($agents, $mcpOperations, $errors);
 
         if ($errors !== []) {
             throw InvalidTopologyException::forErrors($hilosClass, $errors);
@@ -3627,6 +3635,80 @@ final class TopologyValidator
 
                     $declaredRoutes[$method][$path] = $agentType;
                 }
+            }
+        }
+    }
+
+    /**
+     * Refuses a declared recipient of the MCP operation signal, whether or not the project runs a server.
+     *
+     * The router finds the recipient by the operation the signal names, so a declaration would either
+     * never be read or, on a page, take the operations of every executor.
+     *
+     * @param array $agentSignalRoutes Computed agent signal route registry
+     * @param array $pageSignalRoutes Computed page signal route registry
+     * @param list<string> $errors Validation error accumulator
+     */
+    private function validateMcpOperationRequestRoute(array $agentSignalRoutes, array $pageSignalRoutes, array &$errors): void
+    {
+        $signal = HilosSignalConstants::HILOS_MCP_OPERATION;
+        $agentType = $agentSignalRoutes[$signal] ?? null;
+        if ($agentType !== null) {
+            $errors[] = "AGENTS[{$agentType}] must not declare {$signal} in AGENT_SIGNALS:"
+                . ' it goes to the executor of the operation it names';
+        }
+
+        // A type-wide route is a page key instead of a map, and holds no signal name.
+        $page = $pageSignalRoutes[SignalTypeConstants::AGENT_SIGNAL][$signal] ?? null;
+        if ($page !== null) {
+            $errors[] = "PAGES[{$page}] must not declare {$signal} in SIGNALS: it goes to the executor of the operation it names";
+        }
+    }
+
+    /**
+     * Validates what a registered Site MCP server needs to hand operations out and take the replies.
+     *
+     * Without the server the operations are only declarations, and their agents owe nothing. What the
+     * signal checks already refuse is not repeated: a second owner of the reply and a class that is no
+     * signal DTO.
+     *
+     * @param array $agents Agent registry
+     * @param ?McpOperationCatalog $operations Declared operations, or null when the declarations were refused
+     * @param list<string> $errors Validation error accumulator
+     */
+    private function validateSiteMcpServer(array $agents, ?McpOperationCatalog $operations, array &$errors): void
+    {
+        $server = $agents[HilosAgentType::HILOS_SITE_MCP] ?? null;
+        $serverClass = AgentRegistry::workerClass($server);
+        if ($serverClass === null || !is_subclass_of($serverClass, AbstractAgent::class)) {
+            return;
+        }
+
+        $where = 'AGENTS[' . HilosAgentType::HILOS_SITE_MCP . ']';
+        if (AgentRegistry::requiresIndex($server) || AgentRegistry::startsOnEveryNode($server)) {
+            $errors[] = "{$where} must be one instance cluster-wide, without " . AgentRegistryKey::INDEXED
+                . ' and scope ' . AgentScope::NODE->name . ': a reply names neither an instance nor a node';
+        }
+
+        $reply = HilosSignalConstants::HILOS_SITE_MCP_REPLY;
+        $replyDto = McpOperationReplySignalData::class;
+        $declared = $serverClass::AGENT_SIGNALS[$reply] ?? null;
+        if ($declared !== $replyDto && (!is_string($declared) || is_subclass_of($declared, SignalDataInterface::class))) {
+            $errors[] = "{$where} class {$serverClass} must declare AGENT_SIGNALS[{$reply}] as {$replyDto}:"
+                . ' without it the replies of the executors do not reach the server';
+        }
+
+        $siteOperations = [];
+        foreach ($operations ?? [] as $operation) {
+            if ($operation->address === McpAddress::SITE) {
+                $siteOperations[$operation->agentType][] = $operation->name;
+            }
+        }
+        foreach ($siteOperations as $agentType => $names) {
+            $agentClass = AgentRegistry::workerClass($agents[$agentType]);
+            if (is_subclass_of($agentClass, AbstractAgent::class) && !is_subclass_of($agentClass, McpOperationExecutor::class)) {
+                $errors[] = "AGENTS[{$agentType}] class {$agentClass} must implement " . McpOperationExecutor::class
+                    . ' to execute the site MCP operations ' . implode(', ', $names);
             }
         }
     }

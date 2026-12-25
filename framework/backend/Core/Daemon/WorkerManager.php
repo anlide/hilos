@@ -214,6 +214,9 @@ use Hilos\Socket\Worker\DTO\WorkerRtSourceRegisteredDTO;
 use Hilos\Socket\Worker\DTO\WorkerRtSourceReleasedDTO;
 use Hilos\Socket\Worker\DTO\WorkerRtSyncStreamDTO;
 use Hilos\Log\LogWriteLevelApplier;
+use Hilos\Mcp\DTO\McpOperationRequestSignalData;
+use Hilos\Mcp\McpOperationDelivery;
+use Hilos\Mcp\McpOperationErrorMask;
 use Hilos\ProtectedMode\DTO\ProtectedModeCircleSignalData;
 use Hilos\ProtectedMode\DTO\ProtectedModeDisableSignalData;
 use Hilos\ProtectedMode\DTO\ProtectedModeEnableSignalData;
@@ -4179,6 +4182,23 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
                         return null;
                     }
                     $dispatch = function () use ($data, $signalData, $name, $agent, $sender, $agentId): ?Throwable {
+                        // Only the executor's own method takes an admitted call, neither onSignalAgent() nor a page (HIL-2728).
+                        if ($name === HilosSignalConstants::HILOS_MCP_OPERATION) {
+                            try {
+                                $call = (Hilos::$sr?->createAgentSignalPayloadDTO($name, $signalData) ?? $signalData)->data;
+                                if (!$call instanceof McpOperationRequestSignalData) {
+                                    throw new InvalidAgentSignalPayloadException($name, McpOperationRequestSignalData::class, $call);
+                                }
+                                McpOperationErrorMask::run(
+                                    $call->correlationId,
+                                    static fn () => McpOperationDelivery::deliver($call, $data->signal->signalSource, $agent),
+                                );
+                                return null;
+                            } catch (AgentException $e) {
+                                Logger::logAgentError($agent->getId(), "MCP operation was not taken: {$e->getMessage()}");
+                                return $e;
+                            }
+                        }
                         $agentFailure = null;
                         $parsedAgentSignalData = $signalData;
                         try {

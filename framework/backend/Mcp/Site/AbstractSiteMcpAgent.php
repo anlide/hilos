@@ -5,11 +5,28 @@ declare(strict_types=1);
 namespace Hilos\Mcp\Site;
 
 use Hilos\Constants\HilosAgentType;
+use Hilos\Constants\HilosSignalConstants;
 use Hilos\Constants\HttpConstants;
+use Hilos\Constants\TimeConstants;
 use Hilos\Core\Agent\AbstractAgent;
+use Hilos\Core\Agent\Exception\AgentUnknownSignalException;
+use Hilos\Core\Agent\Exception\InvalidAgentSignalPayloadException;
+use Hilos\Core\Agent\SentSignalOutcome;
 use Hilos\Core\Exception\InvalidArgumentException;
+use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\Core\Exception\LogicException;
+use Hilos\Core\Router\AgentSignalData;
+use Hilos\Hilos;
+use Hilos\HilosException;
+use Hilos\Mcp\DTO\McpOperationReplySignalData;
+use Hilos\Mcp\DTO\McpOperationRequestSignalData;
+use Hilos\Mcp\Exception\McpCallRefusedException;
 use Hilos\Mcp\Exception\McpRpcRefusedException;
+use Hilos\Mcp\McpAddress;
+use Hilos\Mcp\McpAdmittedCall;
+use Hilos\Mcp\McpCaller;
+use Hilos\Mcp\McpLevel;
+use Hilos\Mcp\McpOperationErrorMask;
 use Hilos\Mcp\Protocol\McpHttpHeader;
 use Hilos\Mcp\Protocol\McpInitializedNotification;
 use Hilos\Mcp\Protocol\McpMetaKey;
@@ -19,16 +36,21 @@ use Hilos\Mcp\Protocol\McpRpcMethod;
 use Hilos\Mcp\Protocol\McpRpcReply;
 use Hilos\Mcp\Protocol\McpRpcRequest;
 use Hilos\Mcp\Protocol\McpServerInfo;
+use Hilos\Socket\DeliveryOutcome;
+use Hilos\Socket\DeliveryRefusalReason;
+use Hilos\Socket\Http\DTO\HttpReplyDTO;
 use Hilos\Socket\Http\DTO\HttpRequestDTO;
 use stdClass;
+use Throwable;
 
 /**
  * The Site MCP server: answers POST {@see SiteMcpHttp::PATH}.
  *
- * Every message is judged on its own: the server keeps nothing between two of them, so it neither
- * remembers a negotiated version nor checks that initialize came first. It answers server/discover
- * of the 2026-07-28 revision and initialize, notifications/initialized and ping of the 2025-11-25
- * one, and refuses every other method as unknown.
+ * Every message is judged on its own: the server neither remembers a negotiated version nor checks
+ * that initialize came first. Between two messages it keeps only the operation calls that wait for
+ * their executors ({@see McpPendingOperations}). It answers server/discover of the 2026-07-28 revision
+ * and initialize, notifications/initialized and ping of the 2025-11-25 one, and refuses every other
+ * method as unknown.
  *
  * A project turns the server on by registering a concrete subclass, together with an
  * {@see AbstractSiteMcpAgentDaemon}, under {@see HilosAgentType::HILOS_SITE_MCP}.
@@ -36,6 +58,11 @@ use stdClass;
 abstract class AbstractSiteMcpAgent extends AbstractAgent
 {
     public const string AGENT_TYPE = HilosAgentType::HILOS_SITE_MCP;
+
+    /** The way back from the agents that execute the operations. */
+    public const array AGENT_SIGNALS = [
+        HilosSignalConstants::HILOS_SITE_MCP_REPLY => McpOperationReplySignalData::class,
+    ];
 
     /** The MCP address with the headers the protocol checks against the body. */
     public const array AGENT_HTTP_ROUTES = [
@@ -50,6 +77,12 @@ abstract class AbstractSiteMcpAgent extends AbstractAgent
 
     /** How long a client may keep the discovery answer: one hour. */
     private const int DISCOVER_TTL_MS = 3_600_000;
+
+    /** Most calls one tick ends for having waited too long; the next tick goes on with the rest. */
+    private const int EXPIRED_CALLS_PER_TICK = 100;
+
+    /** Calls that wait for their executors, created on first use */
+    private ?McpPendingOperations $pendingOperations = null;
 
     /**
      * Answers one JSON-RPC message with exactly one reply, a refusal included.
@@ -76,9 +109,212 @@ abstract class AbstractSiteMcpAgent extends AbstractAgent
         $this->replyToHttpRequest($reply);
     }
 
-    /** The server holds nothing to release. */
+    /**
+     * Takes the end of a call from the agent that executed it.
+     *
+     * A reply that ends no waiting call, or comes from anyone but the executor of that call, is only
+     * noted in the journal.
+     *
+     * @param AgentSignalData $data Wrapped reply
+     * @param string $sender Agent that sent it
+     * @param string $name Signal name
+     * @throws InvalidAgentSignalPayloadException When the signal carries anything but a reply
+     * @throws AgentUnknownSignalException When the server does not take this signal
+     * @throws InvalidArgumentException When the answer cannot be named after the request
+     * @throws InvalidFormatException Never: each reply is filled for its status
+     */
+    public function onSignalAgent(AgentSignalData $data, string $sender, string $name): void
+    {
+        switch ($name) {
+            case HilosSignalConstants::HILOS_SITE_MCP_REPLY:
+                $reply = $data->data;
+                if (!$reply instanceof McpOperationReplySignalData) {
+                    throw new InvalidAgentSignalPayloadException($name, McpOperationReplySignalData::class, $reply);
+                }
+                $call = $this->pendingOperations()->find($reply->correlationId);
+                if ($call === null) {
+                    $this->logAgentWarning("MCP operation #{$reply->correlationId} is not waiting, so a reply from {$sender} was dropped");
+
+                    return;
+                }
+                if ($call->operation !== $reply->operation || $call->expectedSender !== $sender) {
+                    $this->logAgentWarning("MCP operation #{$reply->correlationId} still waits: a reply from {$sender} is not its own");
+
+                    return;
+                }
+                $this->finish($call, $reply);
+
+                return;
+
+            default:
+                throw new AgentUnknownSignalException($name);
+        }
+    }
+
+    /**
+     * Ends the calls that have waited too long, oldest first and a bounded portion at a time.
+     *
+     * The operation itself is not stopped: it may still run, or have run already.
+     *
+     * @throws InvalidArgumentException When the answer cannot be named after the request
+     * @throws InvalidFormatException Never: each reply is filled for its status
+     */
+    public function onTick(): void
+    {
+        $nowMs = $this->monotonicTimeMs();
+        for ($ended = 0; $ended < self::EXPIRED_CALLS_PER_TICK; $ended++) {
+            $call = $this->pendingOperations()->firstExpired($nowMs);
+            if ($call === null) {
+                return;
+            }
+            $this->finish($call, McpOperationReplySignalData::unknown($call->correlationId, $call->operation));
+        }
+    }
+
+    /** Forgets the calls that still wait: their clients get no answer and run into their own timeouts. */
     public function onStop(): void
     {
+        $this->pendingOperations = null;
+    }
+
+    /**
+     * Hands one operation call to the agent that executes it and answers the client when the call ends.
+     *
+     * The call is admitted here first and sent once, never again. While the server runs, the client gets
+     * its answer even when the call fails: a refusal, an operation that certainly did not start, or one
+     * whose end is unknown. The caller of this method adds no answer of its own.
+     *
+     * @param HttpRequestDTO $request Parked request to answer
+     * @param string|int $rpcId JSON-RPC id in the type the client sent it
+     * @param McpCaller $caller Caller established by the server, at the site address
+     * @param string $operation Exact name of the operation, not of a service one
+     * @param array<array-key, mixed> $arguments Map of argument names to values, as decoded from JSON
+     * @param ?McpLevel $runLevel Level of the runner, or null when the operation was called by its own name
+     * @param McpOperationReplyFormatter $formatter Writer of the client's answer
+     * @throws InvalidArgumentException When the answer cannot be named after the request
+     * @throws InvalidFormatException Never: each reply is filled for its status
+     */
+    final protected function dispatchMcpOperation(
+        HttpRequestDTO $request,
+        string|int $rpcId,
+        McpCaller $caller,
+        string $operation,
+        array $arguments,
+        ?McpLevel $runLevel,
+        McpOperationReplyFormatter $formatter,
+    ): void {
+        $correlationId = $request->correlationId;
+        if ($this->pendingOperations()->find($correlationId) !== null) {
+            // The one answer under this id belongs to the call that already waits.
+            $this->logAgentWarning("MCP operation #{$correlationId} is already waiting, so the repeated request was dropped");
+
+            return;
+        }
+
+        if ($caller->address !== McpAddress::SITE) {
+            $this->answerNotSent($request, $rpcId, $operation, $formatter, 'its caller did not come through the site');
+
+            return;
+        }
+
+        try {
+            $catalog = Hilos::mcpOperations();
+            $admitted = $runLevel === null
+                ? McpAdmittedCall::direct($catalog, $caller, $operation, $arguments)
+                : McpAdmittedCall::run($catalog, $caller, $runLevel, $operation, $arguments);
+            $message = new McpOperationRequestSignalData(
+                $correlationId,
+                $admitted->operation->name,
+                $caller->address,
+                $caller->userId,
+                $runLevel,
+                json_encode($admitted->arguments, JSON_THROW_ON_ERROR | JSON_PRESERVE_ZERO_FRACTION),
+            );
+        } catch (McpCallRefusedException $refusal) {
+            $this->answer(
+                $request->originNodeId,
+                $rpcId,
+                $formatter,
+                McpOperationReplySignalData::refused($correlationId, $operation, $refusal),
+            );
+
+            return;
+        } catch (Throwable $failure) {
+            $this->answerNotSent($request, $rpcId, $operation, $formatter, $failure::class);
+
+            return;
+        }
+        if ($admitted->operation->isService()) {
+            $this->answerNotSent($request, $rpcId, $operation, $formatter, 'a service operation has no executor');
+
+            return;
+        }
+
+        $call = $this->pendingOperations()->register($request, $rpcId, $admitted->operation, $formatter, $this->monotonicTimeMs());
+        try {
+            $sendId = $this->sendToAgent(HilosSignalConstants::HILOS_MCP_OPERATION, $message);
+        } catch (Throwable $failure) {
+            // Nothing proves that the signal stayed out of the queue, so the call may still run.
+            $this->logAgentError("MCP operation #{$correlationId} failed while it was being sent: " . $failure::class);
+            $this->finish($call, McpOperationReplySignalData::unknown($correlationId, $operation));
+
+            return;
+        }
+        $this->pendingOperations()->bindSend($call, $sendId);
+    }
+
+    /**
+     * Ends the call whose send failed; the usual journal line is written for every failed send.
+     *
+     * A successful delivery ends nothing, because only the executor's reply tells how the operation went.
+     *
+     * @param SentSignalOutcome $outcome Failed delivery of a signal this server sent
+     */
+    protected function onSentSignalFailed(SentSignalOutcome $outcome): void
+    {
+        parent::onSentSignalFailed($outcome);
+        if ($outcome->signalName !== HilosSignalConstants::HILOS_MCP_OPERATION) {
+            return;
+        }
+        $call = $this->pendingOperations()->findBySend($outcome->sendId);
+        if ($call === null) {
+            return;
+        }
+
+        try {
+            $this->finish($call, self::provesNotDelivered($outcome)
+                ? McpOperationReplySignalData::notDelivered($call->correlationId, $call->operation)
+                : McpOperationReplySignalData::unknown($call->correlationId, $call->operation));
+        } catch (HilosException $failure) {
+            $this->logAgentError("MCP operation #{$call->correlationId} ended, but its client cannot be answered: " . $failure::class);
+        }
+    }
+
+    /** @return int Monotonic milliseconds, overridable for tests that move the clock */
+    protected function monotonicTimeMs(): int
+    {
+        return intdiv(hrtime(true), TimeConstants::NS_PER_MILLISECOND);
+    }
+
+    /**
+     * @param SentSignalOutcome $outcome Failed delivery of an operation call
+     * @return bool Whether the executor certainly never saw the call
+     */
+    private static function provesNotDelivered(SentSignalOutcome $outcome): bool
+    {
+        return match ($outcome->outcome) {
+            DeliveryOutcome::NotDelivered, DeliveryOutcome::Expired => true,
+            DeliveryOutcome::Refused => match ($outcome->refusal?->reason) {
+                DeliveryRefusalReason::NoAgent,
+                DeliveryRefusalReason::AgentStopped,
+                DeliveryRefusalReason::StartRefused,
+                DeliveryRefusalReason::HoldFull,
+                DeliveryRefusalReason::Busy,
+                DeliveryRefusalReason::TooLarge => true,
+                default => false,
+            },
+            DeliveryOutcome::Unknown, DeliveryOutcome::Done => false,
+        };
     }
 
     /**
@@ -138,5 +374,92 @@ abstract class AbstractSiteMcpAgent extends AbstractAgent
     private static function capabilities(): stdClass
     {
         return new stdClass();
+    }
+
+    /** @return McpPendingOperations Calls that wait for their executors */
+    private function pendingOperations(): McpPendingOperations
+    {
+        return $this->pendingOperations ??= new McpPendingOperations();
+    }
+
+    /**
+     * Ends the wait of a call, then answers its client.
+     *
+     * Past the time limit the end is unknown, whatever arrived at last.
+     *
+     * @param McpPendingOperation $call Waiting call
+     * @param McpOperationReplySignalData $reply How it ended
+     * @throws InvalidArgumentException When the answer cannot be named after the request
+     * @throws InvalidFormatException Never: each reply is filled for its status
+     */
+    private function finish(McpPendingOperation $call, McpOperationReplySignalData $reply): void
+    {
+        $this->pendingOperations()->release($call);
+        if ($call->expiresAtMs <= $this->monotonicTimeMs()) {
+            $this->logAgentWarning("MCP operation #{$call->correlationId} did not end in time");
+            $reply = McpOperationReplySignalData::unknown($call->correlationId, $call->operation);
+        }
+
+        $this->answer($call->originNodeId, $call->rpcId, $call->formatter, $reply);
+    }
+
+    /**
+     * @param HttpRequestDTO $request Request whose call was not sent
+     * @param string|int $rpcId JSON-RPC id in the type the client sent it
+     * @param string $operation Operation it asked for
+     * @param McpOperationReplyFormatter $formatter Writer of the client's answer
+     * @param string $reason Why the call was not sent, without anything the client wrote
+     * @throws InvalidArgumentException When the answer cannot be named after the request
+     * @throws InvalidFormatException Never: the reply is filled for its status
+     */
+    private function answerNotSent(
+        HttpRequestDTO $request,
+        string|int $rpcId,
+        string $operation,
+        McpOperationReplyFormatter $formatter,
+        string $reason,
+    ): void {
+        $this->logAgentError("MCP operation #{$request->correlationId} was not sent: {$reason}");
+        $this->answer(
+            $request->originNodeId,
+            $rpcId,
+            $formatter,
+            McpOperationReplySignalData::notDelivered($request->correlationId, $operation),
+        );
+    }
+
+    /**
+     * Answers the client; when the formatter fails, with an empty HTTP 500.
+     *
+     * @param ?string $originNodeId Node that holds the connection, or null off a cluster
+     * @param string|int $rpcId JSON-RPC id in the type the client sent it
+     * @param McpOperationReplyFormatter $formatter Writer of the answer
+     * @param McpOperationReplySignalData $reply How the call ended
+     * @throws InvalidArgumentException When the answer cannot be named after the request
+     */
+    private function answer(
+        ?string $originNodeId,
+        string|int $rpcId,
+        McpOperationReplyFormatter $formatter,
+        McpOperationReplySignalData $reply,
+    ): void {
+        try {
+            ['status' => $status, 'headers' => $headers, 'body' => $body] = McpOperationErrorMask::run(
+                $reply->correlationId,
+                static fn (): array => $formatter->format($rpcId, $reply),
+            );
+            $answer = new HttpReplyDTO($reply->correlationId, $originNodeId, $status, $headers, $body);
+        } catch (Throwable $failure) {
+            $this->logAgentError("MCP operation #{$reply->correlationId} ended, but its answer was not written: " . $failure::class);
+            $answer = new HttpReplyDTO(
+                $reply->correlationId,
+                $originNodeId,
+                HttpConstants::HTTP_INTERNAL_ERROR,
+                [HttpConstants::HEADER_CACHE_CONTROL => HttpConstants::CACHE_CONTROL_NO_STORE],
+                '',
+            );
+        }
+
+        $this->replyToHttpRequest($answer);
     }
 }

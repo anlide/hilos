@@ -4,10 +4,15 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Fixtures\Mcp;
 
+use Closure;
 use Hilos\Core\Agent\AbstractAgent;
 use Hilos\Core\TruthSource\TruthSourceOperation;
 use Hilos\Hilos;
 use Hilos\Mcp\Exception\McpCallRefusedException;
+use Hilos\Mcp\McpAdmittedCall;
+use Hilos\Mcp\McpLevel;
+use Hilos\Mcp\McpOperationExecutor;
+use Hilos\Mcp\McpOperationResult;
 use Hilos\Mcp\McpOutcome;
 
 /**
@@ -16,7 +21,7 @@ use Hilos\Mcp\McpOutcome;
  * An operation on a record that is not there is answered NOT_FOUND; a search that matched nothing is
  * answered with an empty list.
  */
-final class McpWriteFixtureAgent extends AbstractAgent
+final class McpWriteFixtureAgent extends AbstractAgent implements McpOperationExecutor
 {
     public const string AGENT_TYPE = 'fixture_record_agent';
 
@@ -27,6 +32,12 @@ final class McpWriteFixtureAgent extends AbstractAgent
             TruthSourceOperation::Remove,
         ],
     ];
+
+    /** @var list<McpAdmittedCall> Calls that entered {@see executeMcp()}, oldest first */
+    public private(set) array $calls = [];
+
+    /** @var ?Closure(): void What happens inside a call right after it wrote, or null for nothing */
+    public ?Closure $afterWrite = null;
 
     /**
      * @param string $label Label of the new record
@@ -70,6 +81,28 @@ final class McpWriteFixtureAgent extends AbstractAgent
     public function inspect(int $id): array
     {
         return self::reply(self::record($id));
+    }
+
+    /**
+     * Performs an operation of the site; the inspection belongs to the admin and has no way here.
+     *
+     * @param McpAdmittedCall $call Call to perform
+     * @return McpOperationResult Records found, or null after a write
+     */
+    public function executeMcp(McpAdmittedCall $call): McpOperationResult
+    {
+        $this->calls[] = $call;
+        $arguments = $call->arguments;
+        $value = match ($call->operation->name) {
+            McpWriteFixtureHilos::FIND => $this->find($arguments['label']),
+            McpWriteFixtureHilos::CHANGE => $this->change($arguments['id'], $arguments['label']),
+            McpWriteFixtureHilos::DELETE => $this->delete($arguments['id']),
+        };
+        if ($this->afterWrite !== null && $call->operation->level !== McpLevel::READ) {
+            ($this->afterWrite)();
+        }
+
+        return new McpOperationResult($value);
     }
 
     /** The fixture holds nothing to release. */

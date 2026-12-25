@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Fixtures\Mcp;
 
+use Hilos\Constants\HilosAgentType;
 use Hilos\Core\Agent\Config\AgentRegistryKey;
 use Hilos\Core\Feature\HilosFeature;
 use Hilos\Database\Context\HilosDbContext;
@@ -18,6 +19,8 @@ use Hilos\Mcp\McpParameterType;
  * Test project with one record: anybody finds it, a signed-in person changes and deletes it on the
  * site, an administrator inspects it in the admin.
  *
+ * The Site MCP server hands the first three to the record's agent; the inspection has no server here.
+ *
  * Change and delete differ in direct on purpose: one may be called by its own name, the other only
  * through the common tool.
  */
@@ -29,6 +32,10 @@ final class McpWriteFixtureHilos extends Hilos
     public const string INSPECT = 'fixture_record_inspect';
 
     public const array AGENTS = [
+        HilosAgentType::HILOS_SITE_MCP => [
+            AgentRegistryKey::WORKER => McpDeliverySiteAgent::class,
+            AgentRegistryKey::DAEMON => SiteMcpFixtureAgentDaemon::class,
+        ],
         McpWriteFixtureAgent::AGENT_TYPE => [
             AgentRegistryKey::WORKER => McpWriteFixtureAgent::class,
             AgentRegistryKey::DAEMON => McpWriteFixtureAgentDaemon::class,

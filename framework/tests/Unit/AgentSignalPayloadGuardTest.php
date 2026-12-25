@@ -50,6 +50,8 @@ use Hilos\Log\DTO\NodeLogIndexSignalData;
 use Hilos\Log\LogAggregatorAgent;
 use Hilos\Mail\DTO\MailSendSignalData;
 use Hilos\Mail\Delivery\MailDeliveryChannelAgent;
+use Hilos\Mcp\DTO\McpOperationReplySignalData;
+use Hilos\Mcp\Site\AbstractSiteMcpAgent;
 use Hilos\Moderation\DTO\ModerationVerdictSignalData;
 use Hilos\Pages\AbstractHilosSettingsPage;
 use Hilos\Pages\Appearance\AbstractHilosAppearancePage;
@@ -565,6 +567,11 @@ final class AgentSignalPayloadGuardTest extends TestCase
                 HilosSignalConstants::LOGS_INDEX_WATCH,
                 LogsIndexWatchSignalData::class,
             ],
+            'HILOS_SITE_MCP_REPLY' => [
+                PayloadGuardSiteMcpAgent::class,
+                HilosSignalConstants::HILOS_SITE_MCP_REPLY,
+                McpOperationReplySignalData::class,
+            ],
             'HILOS_MAIL_SEND' => [
                 MailDeliveryChannelAgent::class,
                 HilosSignalConstants::HILOS_MAIL_SEND,
@@ -682,6 +689,10 @@ final class PayloadGuardHilosDaemonAgent extends AbstractHilosDaemonAgent
 }
 
 final class PayloadGuardHilosLogsAgent extends AbstractHilosLogsAgent
+{
+}
+
+final class PayloadGuardSiteMcpAgent extends AbstractSiteMcpAgent
 {
 }
 

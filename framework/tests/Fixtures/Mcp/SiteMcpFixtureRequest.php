@@ -63,7 +63,7 @@ final readonly class SiteMcpFixtureRequest
             'params' => $params + ['_meta' => self::meta($version)],
         ];
 
-        return new self($headers, json_encode($message, JSON_THROW_ON_ERROR));
+        return new self($headers, json_encode($message, JSON_THROW_ON_ERROR | JSON_PRESERVE_ZERO_FRACTION));
     }
 
     /**
@@ -165,6 +165,25 @@ final readonly class SiteMcpFixtureRequest
     }
 
     /**
+     * @param string $correlationId Id the master parks the connection under
+     * @param ?string $originNodeId Node that holds the connection, or null off a cluster
+     * @return HttpRequestDTO The request as the server's agent receives it
+     */
+    public function parked(string $correlationId, ?string $originNodeId = null): HttpRequestDTO
+    {
+        return new HttpRequestDTO(
+            $correlationId,
+            HttpConstants::METHOD_POST,
+            SiteMcpHttp::PATH,
+            [],
+            null,
+            $originNodeId,
+            $this->body,
+            array_change_key_case($this->headers),
+        );
+    }
+
+    /**
      * Hands the request to the server as its worker does and takes the one reply it queued.
      *
      * @param AbstractSiteMcpAgent $agent Server to ask
@@ -172,16 +191,7 @@ final readonly class SiteMcpFixtureRequest
      */
     public function answerFrom(AbstractSiteMcpAgent $agent): HttpReplyDTO
     {
-        $request = new HttpRequestDTO(
-            str_repeat('c', 32),
-            HttpConstants::METHOD_POST,
-            SiteMcpHttp::PATH,
-            [],
-            null,
-            null,
-            $this->body,
-            array_change_key_case($this->headers),
-        );
+        $request = $this->parked(str_repeat('c', 32));
         $previous = Hilos::$sr;
         Hilos::$sr = new SignalRouter();
         try {

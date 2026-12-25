@@ -92,6 +92,10 @@ use Hilos\Database\Database;
 use Hilos\Database\ChangeLog\JournalReceiptScope;
 use Hilos\Hilos;
 use Hilos\Mail\HilosMailer;
+use Hilos\Mcp\DTO\McpOperationRequestSignalData;
+use Hilos\Mcp\Exception\McpDeclarationException;
+use Hilos\Mcp\McpAddress;
+use Hilos\Mcp\McpOperationCatalog;
 use Hilos\Moderation\DTO\ModerationVerdictSignalData;
 use Hilos\Moderation\ModerationKind;
 use Hilos\Runtime\Exception\Actions\RtActionsStateCollectionNullException;
@@ -331,6 +335,14 @@ class SignalRouter
      *     topology does not route. Read once per name: the registries do not change in a process.
      */
     private array $actionSecretFields = [];
+
+    /**
+     * @var array<class-string<Hilos>, McpOperationCatalog> Validated Site MCP operations by the facade
+     *     that declares them. Built on the first operation signal and kept for the life of the router:
+     *     the declarations are constants of the facade, so there is nothing for {@see Hilos::$rt} to
+     *     synchronize, and an instance field lets each router keep only the facades it serves.
+     */
+    private array $mcpOperationCatalogs = [];
 
     /**
      * @var string Identity of this process as the emitter of the DB and RT syncs it sends.
@@ -4274,9 +4286,11 @@ class SignalRouter
      * Get agent destinations for agent-to-agent signal.
      *
      * Uses page-owned signal topology first, then agent AGENT_SIGNALS ownership
-     * through the active project topology. The moderation verdict is the one agent
-     * signal between the two that no agent declares: its recipient is named by the
-     * kind it carries ({@see getModerationVerdictDestinations()}).
+     * through the active project topology. Three framework signals between the two are
+     * declared by no agent, because what they carry names the recipient: the moderation
+     * verdict by its kind ({@see getModerationVerdictDestinations()}), the custom trigger
+     * rows by their collection ({@see getCustomTriggerRowsDestinations()}) and the MCP
+     * operation by its name ({@see getMcpOperationDestinations()}).
      *
      * For indexed multi-instance agents, reads the index field declared in
      * AGENT_SIGNALS config via getAgentSignalIndexFields() and extracts the
@@ -4322,6 +4336,9 @@ class SignalRouter
         }
         if ($signalName === HilosSignalConstants::CHANGE_LOG_CUSTOM_TRIGGER_ROWS) {
             return $this->getCustomTriggerRowsDestinations($signal);
+        }
+        if ($signalName === HilosSignalConstants::HILOS_MCP_OPERATION) {
+            return $this->getMcpOperationDestinations($signal);
         }
 
         $hilosClass = $this->hilosClass();
@@ -4436,6 +4453,53 @@ class SignalRouter
     }
 
     /**
+     * Resolves the one agent that executes an MCP operation from the project's declarations (HIL-2728).
+     *
+     * Only the mounted Site MCP server hands operations out, and only those of the site address: a
+     * service operation is offered at both addresses and is never handed to an executor. The arguments
+     * are not looked at, so they can pick neither an owner nor a node. The route reads constants alone,
+     * and the recipient is placed by the same post-pass as a declared one.
+     *
+     * @param SignalDTO $signal MCP operation from an accepted source
+     * @return list<AgentDestination> The operation's executor, or empty when the operation cannot be routed
+     */
+    private function getMcpOperationDestinations(SignalDTO $signal): array
+    {
+        $hilosClass = $this->hilosClass();
+        $sender = SignalSource::describe($signal->signalSource);
+        if ($sender !== SignalSource::describe(new SignalSource(SignalSource::AGENT, HilosAgentType::HILOS_SITE_MCP))
+            || !array_key_exists(HilosAgentType::HILOS_SITE_MCP, $hilosClass::AGENTS)) {
+            Logger::error("MCP operation signal from {$sender}: only the mounted Site MCP server sends it");
+            return [];
+        }
+        if (!$signal->data instanceof AgentSignalData) {
+            Logger::error('MCP operation signal carries no agent signal data');
+            return [];
+        }
+
+        $payload = $signal->data->data;
+        try {
+            $call = $payload instanceof McpOperationRequestSignalData
+                ? $payload
+                : McpOperationRequestSignalData::fromArray($payload->toArray());
+            $operation = ($this->mcpOperationCatalogs[$hilosClass] ??= Hilos::mcpOperationsOf($hilosClass))->find($call->operation);
+        } catch (InvalidFormatException $e) {
+            Logger::error("MCP operation signal carries an invalid payload: {$e->getMessage()}");
+            return [];
+        } catch (McpDeclarationException $e) {
+            Logger::error("MCP operation signal is not routed, the declarations are invalid: {$e->getMessage()}");
+            return [];
+        }
+
+        if ($operation?->address !== McpAddress::SITE) {
+            Logger::error('MCP operation signal names no operation of the site address');
+            return [];
+        }
+
+        return [new AgentDestination($operation->agentType)];
+    }
+
+    /**
      * Tells whether a node id names the node this router runs on.
      *
      * The standalone id is local too; unknown named ids still remain remote.
@@ -4455,8 +4519,8 @@ class SignalRouter
     /**
      * Creates agent-owned signal inner payload DTO from project topology.
      *
-     * The moderation verdict, which no agent declares, is parsed into the framework's own verdict
-     * DTO: whichever agent its kind names receives it typed (HIL-1625).
+     * The moderation verdict, the custom trigger rows and the MCP operation, which no agent declares,
+     * are parsed into the framework's own DTOs: whichever agent they are routed to receives them typed.
      *
      * @param string $signalName Signal name
      * @param AgentSignalData $signalData Wrapped agent signal payload
@@ -4470,6 +4534,7 @@ class SignalRouter
         $dtoClass = match ($signalName) {
             HilosSignalConstants::HILOS_MODERATION_VERDICT => ModerationVerdictSignalData::class,
             HilosSignalConstants::CHANGE_LOG_CUSTOM_TRIGGER_ROWS => CustomTriggerRowsSignalData::class,
+            HilosSignalConstants::HILOS_MCP_OPERATION => McpOperationRequestSignalData::class,
             default => $this->hilosClass()::getAgentSignalDtoRoutes()[$signalName] ?? null,
         };
         if (!is_string($dtoClass)) {
