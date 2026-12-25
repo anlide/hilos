@@ -1,9 +1,10 @@
 import { createHash } from 'node:crypto'
 import { writeFile } from 'node:fs/promises'
 import type { BrowserContext, TestInfo, Page } from '@playwright/test'
-import { test, expect } from '../test.js'
+import { test as base, expect } from '../test.js'
 
 import {
+  cleanupFixtures,
   login,
   armSocketDrop,
   controlSocketReconnect,
@@ -23,7 +24,9 @@ import {
   typeInto,
   gotoPage,
   createTestUser,
+  type TestCleanup,
 } from '../../../../../framework/frontend/e2e/index.js'
+import { pauseHistoryCleanup } from '../helpers/historyCleanup.js'
 import { logout, orphanSessionToken } from '../helpers/session.js'
 import {
   dictateModerationVerdict,
@@ -42,6 +45,8 @@ import {
 } from '../../../../../framework/frontend/core/src/base/index.js'
 
 // spec-owner: demo — files attached to chat's messages
+
+const test = base.extend<{ cleanup: TestCleanup }>({ cleanup: cleanupFixtures })
 
 const ATTACHMENT_MIME = 'image/png'
 const SPEED_FILE_BYTES = 5_070_675
@@ -168,7 +173,9 @@ test('a sent image opens from the feed, and its address refuses a request withou
   context,
   request,
   browser,
+  cleanup,
 }) => {
+  cleanup.defer(await pauseHistoryCleanup())
   await createTestUser(expect, page)
 
   const key = modelKey()
@@ -244,7 +251,9 @@ test('a sent image opens from the feed, and its address refuses a request withou
 // carries it into the feed.
 test('a picture dropped on the composer is sent with the message', async ({
   page,
+  cleanup,
 }) => {
+  cleanup.defer(await pauseHistoryCleanup())
   await createTestUser(expect, page)
 
   const key = modelKey()
@@ -299,7 +308,9 @@ test('a file of a type the chat does not take is refused with the server sentenc
 // the file still rides the message.
 test('a ready file survives a dropped connection and is sent with the message', async ({
   page,
+  cleanup,
 }) => {
+  cleanup.defer(await pauseHistoryCleanup())
   await armSocketDrop(page)
   await createTestUser(expect, page)
 
@@ -689,6 +700,8 @@ test.describe('the shared browser upload pool', () => {
       const pool = chatUploadPool(record)
       const traces: ReturnType<typeof watchUploadFrames>[] = []
       let original: number | undefined
+      const failures: unknown[] = []
+      const resumeHistoryCleanup = await pauseHistoryCleanup()
       try {
         const first = await browser.newContext()
         contexts.push(first)
@@ -802,9 +815,23 @@ test.describe('the shared browser upload pool', () => {
         await publishPoolFile(a, ua.name, fa, record)
         await publishPoolFile(b, ub.name, fb, record)
         expect([ta.connections(), tb.connections()]).toEqual(initialConnections)
+      } catch (error) {
+        failures.push(error)
       } finally {
-        await cleanupPoolProof(contexts, pool, original, traces, events, info)
+        const cleaned = await Promise.allSettled([
+          cleanupPoolProof(contexts, pool, original, traces, events, info),
+          resumeHistoryCleanup(),
+        ])
+        for (const result of cleaned)
+          if (result.status === 'rejected') failures.push(result.reason)
       }
+      if (failures.length === 1) throw failures[0]
+      if (failures.length)
+        throw new AggregateError(
+          failures,
+          'Upload pool scenario or cleanup failed',
+          { cause: failures[0] },
+        )
     },
   )
 

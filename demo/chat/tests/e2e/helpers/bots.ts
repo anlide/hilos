@@ -12,15 +12,12 @@ import {
   tableRowKeyByText,
   type TestCleanup,
 } from '../../../../../framework/frontend/e2e/index.js'
-import {
-  cancelCronPause,
-  pauseCronRule,
-} from '../../../../../framework/frontend/scripts/daemonMoments.mjs'
 import { createStandCommandChannel } from '../../../../../framework/frontend/scripts/standCommand.mjs'
 import {
   forgetModelKey,
   modelKey,
 } from '../../../../../framework/frontend/scripts/standModel.mjs'
+import { pauseHistoryCleanup } from './historyCleanup.js'
 
 // A bot's own reaction waits a random delay and draws a chance. A spec that
 // needs a bot's answer asks Chat's test-only command to send that bot to the
@@ -147,12 +144,11 @@ export async function restoreBot(
  *
  * @param cleanup The test-scoped, awaited cleanup owner.
  * @returns The fresh model key reserved for this test.
- * @throws {Error} When pausing `daemon/cleanup_history` fails.
+ * @throws {Error} When pausing the history cleanup fails.
  */
 export async function prepareBotAnswer(cleanup: TestCleanup): Promise<string> {
   const key = modelKey()
-  const { pauseId } = await pauseCronRule('daemon/cleanup_history')
-  cleanup.defer(() => cancelCronPause(pauseId))
+  cleanup.defer(await pauseHistoryCleanup())
   cleanup.defer(() => forgetModelKey(key))
 
   return key

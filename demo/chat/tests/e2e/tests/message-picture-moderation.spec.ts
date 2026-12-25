@@ -47,10 +47,6 @@ import {
   dictateGatewayBehavior,
   releaseGatewayAnswer,
 } from '../../../../../framework/frontend/scripts/standGateway.mjs'
-import {
-  cancelCronPause,
-  pauseCronRule,
-} from '../../../../../framework/frontend/scripts/daemonMoments.mjs'
 import { createStandCommandChannel } from '../../../../../framework/frontend/scripts/standCommand.mjs'
 import {
   UPLOADS_WORKER_AGENT,
@@ -60,6 +56,7 @@ import {
   borrowCompatibleModerationKey,
   saveCompatibleModerationSettings,
 } from '../helpers/externalModeration.js'
+import { pauseHistoryCleanup } from '../helpers/historyCleanup.js'
 import { queuedPicture, pictureControls } from '../helpers/queuedPicture.js'
 import { endSendPause } from '../helpers/sendPause.js'
 import { logout } from '../helpers/session.js'
@@ -180,8 +177,10 @@ test('the second picture refusal releases both inputs and a new selection can pu
   const record = (event: Record<string, unknown>) =>
     events.push({ at: Date.now(), ...event })
   const trace = await pictureControls(page, record)
+  let resumeHistoryCleanup: (() => Promise<void>) | undefined
   const failures: unknown[] = []
   try {
+    resumeHistoryCleanup = await pauseHistoryCleanup()
     const { userId } = await createTestUserJoined(expect, page)
     await dictateModerationVerdict(key, true, 'ok')
     await dictateModerationVerdict(key, true, 'ok')
@@ -359,6 +358,11 @@ test('the second picture refusal releases both inputs and a new selection can pu
     } catch (error) {
       failures.push(error)
     }
+    try {
+      await resumeHistoryCleanup?.()
+    } catch (error) {
+      failures.push(error)
+    }
     trace.observer.stop()
     const path = info.outputPath('picture-release-retry-proof.json')
     await writeFile(
@@ -383,12 +387,14 @@ test('the second picture refusal releases both inputs and a new selection can pu
     throw new AggregateError(
       failures,
       'Picture retry scenario or cleanup failed',
+      { cause: failures[0] },
     )
 })
 
 externalModerationTest(
   'an unavailable picture returns its chip and a corrected retry publishes once',
   async ({ browser, page, cleanup }) => {
+    cleanup.defer(await pauseHistoryCleanup())
     const { userId } = await createTestUserJoined(expect, page)
     const admin = await browser.newPage()
     cleanup.defer(() => admin.close())
@@ -786,8 +792,10 @@ test.describe('the whole picture group through final owner handover', () => {
     admin.on('pageerror', onAdminPageError)
     const diagnosticErrors: { operation: string; error: string }[] = []
     const workersFailure: Record<string, unknown> = {}
+    let resumeHistoryCleanup: (() => Promise<void>) | undefined
     const failures: unknown[] = []
     try {
+      resumeHistoryCleanup = await pauseHistoryCleanup()
       await createTestUserJoined(expect, author)
       await createTestAdmin(expect, admin)
       const worker = await readMonopolisticWorker(
@@ -1127,6 +1135,7 @@ test.describe('the whole picture group through final owner handover', () => {
         ...Object.values(keys).map(forgetModelKey),
         authorContext.close(),
         adminContext.close(),
+        resumeHistoryCleanup?.(),
       ])
       for (const result of cleaned)
         if (result.status === 'rejected') failures.push(result.reason)
@@ -1164,6 +1173,7 @@ test.describe('the whole picture group through final owner handover', () => {
       throw new AggregateError(
         failures,
         'Picture group scenario or cleanup failed',
+        { cause: failures[0] },
       )
   })
 
@@ -1183,9 +1193,11 @@ test.describe('the whole picture group through final owner handover', () => {
       events.push({ at: Date.now(), ...event })
     }
     const trace = await pictureControls(page, record)
+    let resumeHistoryCleanup: (() => Promise<void>) | undefined
     const failures: unknown[] = []
     let replacementId: string | undefined
     try {
+      resumeHistoryCleanup = await pauseHistoryCleanup()
       const { userId } = await createTestUserJoined(expect, page)
       await dictateModerationVerdict(keys.message, true, 'ok')
       await dictateModerationVerdict(keys.a1, true, 'ok')
@@ -1376,9 +1388,10 @@ test.describe('the whole picture group through final owner handover', () => {
           failures.push(error)
         }
       }
-      const cleaned = await Promise.allSettled(
-        Object.values(keys).map(forgetModelKey),
-      )
+      const cleaned = await Promise.allSettled([
+        ...Object.values(keys).map(forgetModelKey),
+        resumeHistoryCleanup?.(),
+      ])
       for (const result of cleaned)
         if (result.status === 'rejected') failures.push(result.reason)
       trace.observer.stop()
@@ -1409,6 +1422,7 @@ test.describe('the whole picture group through final owner handover', () => {
       throw new AggregateError(
         failures,
         'Uploads restart scenario or cleanup failed',
+        { cause: failures[0] },
       )
   })
 })
@@ -1442,15 +1456,11 @@ test.describe('an active picture loses its submitting connection or person', () 
         const trace = await pictureControls(author, record)
         const witnessTrace = await pictureControls(observer, record)
         let closeControl: SocketReconnectControl | undefined
-        let cleanupHistoryPauseId: string | undefined
+        let resumeHistoryCleanup: (() => Promise<void>) | undefined
         const failures: unknown[] = []
         try {
-          if (transition === 'close') {
-            cleanupHistoryPauseId = (
-              await pauseCronRule('daemon/cleanup_history')
-            ).pauseId
-            await armSocketDrop(author)
-          }
+          resumeHistoryCleanup = await pauseHistoryCleanup()
+          if (transition === 'close') await armSocketDrop(author)
           const oldPerson = await createTestUserJoined(expect, author)
           const newPerson = await createTestUserJoined(expect, observer)
           expect(newPerson.userId).not.toBe(oldPerson.userId)
@@ -1778,9 +1788,7 @@ test.describe('an active picture loses its submitting connection or person', () 
             ...Object.values(keys).map(forgetModelKey),
             authorContext.close(),
             observerContext.close(),
-            ...(cleanupHistoryPauseId
-              ? [cancelCronPause(cleanupHistoryPauseId)]
-              : []),
+            resumeHistoryCleanup?.(),
           ])
           for (const result of cleaned)
             if (result.status === 'rejected') failures.push(result.reason)
@@ -1826,6 +1834,7 @@ test.describe('an active picture loses its submitting connection or person', () 
           throw new AggregateError(
             failures,
             'Picture lifecycle scenario or cleanup failed',
+            { cause: failures[0] },
           )
       },
     )
