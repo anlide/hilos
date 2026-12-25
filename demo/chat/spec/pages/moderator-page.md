@@ -22,6 +22,19 @@ the file name of its upload.
 
 ---
 
+## ProfileSessionsPage
+
+**Page constant:** `HilosPageConstants::HILOS_PROFILE_SESSIONS` | **Agent:** `UserAgent` of the signed-in person
+
+The person's sessions section, on `AbstractHilosProfileSessionsPage`; a guest gets 401
+from `UsersLibraryAgent`. The name in `selfConnection`, sign-in methods (`profileIdentities`)
+and `secondFactor` come from `UserAgent`'s memory (with the `profilePhoto` flag), while
+durable sessions (`sessions` in DB, added to `READS_DB`) and live tabs (`connections` in RT)
+stay with their sources. `READS_RT` names `hilosUploads`. The page hosts no actions;
+`hilos_session_end` and `hilos_sessions_end_others` stay on `SessionsLibraryAgent`.
+
+---
+
 ## UserPage (chat-level)
 
 **Page constant:** `PageConstants::USER` | **Agent:** `ChatAgent`

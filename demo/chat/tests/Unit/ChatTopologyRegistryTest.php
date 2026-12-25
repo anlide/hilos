@@ -1515,17 +1515,28 @@ final class ChatTopologyRegistryTest extends TestCase
         self::assertSame([ChatTableContext::hilosAnalyticsBrowserSessions => []], Hilos::PAGE_TABLES[PersonPage::PAGE]);
     }
 
-    /** The profile root names the person behind the connection, and the Daemon environment pages the node whose replica serves them. */
-    public function testOnlyTheProfileRootAndTheDaemonEnvironmentPagesNameAnInstance(): void
+    /**
+     * Profile root and sessions pages name the person behind the connection, and Daemon environment pages
+     * name the node whose replica serves them.
+     */
+    public function testOnlyTheProfileRootSessionsAndDaemonEnvironmentPagesNameAnInstance(): void
     {
         $routes = Hilos::getPageAgentIndexRoutes();
-        $this->assertSame([ProfilePage::PAGE, DaemonEnvPage::PAGE, DaemonEnvOrphansPage::PAGE], array_keys($routes));
+        $this->assertSame(
+            [ProfilePage::PAGE, ProfileSessionsPage::PAGE, DaemonEnvPage::PAGE, DaemonEnvOrphansPage::PAGE],
+            array_keys($routes),
+        );
 
-        $this->assertSame(HilosAgentType::HILOS_USER, Hilos::getPageRoutes()[ProfilePage::PAGE]);
-        $this->assertSame('session_user', $routes[ProfilePage::PAGE]->source->value);
-        $this->assertNull($routes[ProfilePage::PAGE]->param);
-        $this->assertSame(HilosAgentType::HILOS_USERS_LIBRARY, $routes[ProfilePage::PAGE]->fallbackAgentType);
-        $this->assertSame([HilosUpload::RT_COLLECTION], ProfilePage::READS_RT);
+        foreach ([ProfilePage::class, ProfileSessionsPage::class] as $pageClass) {
+            $page = $pageClass::PAGE;
+            $this->assertSame(HilosAgentType::HILOS_USER, Hilos::getPageRoutes()[$page]);
+            $this->assertSame('session_user', $routes[$page]->source->value);
+            $this->assertNull($routes[$page]->param);
+            $this->assertSame(HilosAgentType::HILOS_USERS_LIBRARY, $routes[$page]->fallbackAgentType);
+            $this->assertSame([HilosUpload::RT_COLLECTION], $pageClass::READS_RT);
+        }
+        $this->assertSame([], ProfileSessionsPage::ACTIONS);
+        $this->assertSame([], ProfileSessionsPage::SIGNALS);
 
         foreach ([DaemonEnvPage::PAGE, DaemonEnvOrphansPage::PAGE] as $page) {
             $this->assertSame('node_param', $routes[$page]->source->value);

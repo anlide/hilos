@@ -5,16 +5,22 @@ declare(strict_types=1);
 namespace Demo\Chat\Tests\Integration;
 
 use Demo\Chat\Browser\Data\SelfConnectionBrowserData;
+use Demo\Chat\Browser\List\ProfileSessionsBrowserList;
 use Demo\Chat\Constants\ConnectionRuntimeConstants;
 use Demo\Chat\Core\Daemon\ChatWorkerManager;
 use Demo\Chat\Core\Router\DTO\SelfConnectionSignalData;
+use Demo\Chat\Database\ChatDbContext;
 use Demo\Chat\Files\ChatAttachmentUploadTarget;
 use Demo\Chat\Hilos;
 use Demo\Chat\Pages\Hilos\ProfilePage;
+use Demo\Chat\Pages\Hilos\ProfileSessionsPage;
+use Demo\Chat\Runtime\State\Item\Connection;
+use Demo\Chat\Runtime\View\Context\ChatRtContext;
 use Demo\Chat\Tests\Fixtures\ChatDatabaseReader;
 use Demo\Chat\Tests\Fixtures\ChatPageRuntime;
 use Hilos\Auth\AccountDeletion\AccountDeletionGroup;
 use Hilos\Auth\SecondFactor\SecondFactorGroup;
+use Hilos\Auth\SecondFactor\SecondFactorStateProjector;
 use Hilos\Auth\Session\SessionToken;
 use Hilos\Constants\HilosAgentType;
 use Hilos\Constants\HttpConstants;
@@ -24,7 +30,9 @@ use Hilos\Core\Daemon\PageHandoffIdentity;
 use Hilos\Core\Daemon\WorkerManager;
 use Hilos\Core\Execution\ExecutionContext;
 use Hilos\Core\Execution\ExecutionFrame;
+use Hilos\Core\Feature\HilosFeature;
 use Hilos\Core\Group\GroupOperationDispatch;
+use Hilos\Core\Page\DTO\PagePayload;
 use Hilos\Core\Page\DTO\PageResponseSignalData;
 use Hilos\Core\Page\DTO\PageSubscriptionErrorSignalData;
 use Hilos\Core\Router\DTO\SignalDTO;
@@ -38,17 +46,28 @@ use Hilos\Core\Source\Interest\SourceConsumer;
 use Hilos\Core\Source\Interest\SourceInterestRegistry;
 use Hilos\Core\Source\SourceChange;
 use Hilos\Core\Sync\DTO\DbSyncUpdatedSignalData;
+use Hilos\Core\Sync\DTO\RtSyncCreatedSignalData;
+use Hilos\Core\Sync\DTO\RtSyncDeletedSignalData;
+use Hilos\Core\Sync\DTO\RtSyncSignalDataInterface;
 use Hilos\Core\TruthSource\TruthSourceKeys;
 use Hilos\Core\TruthSource\TruthSourceRegistry;
 use Hilos\Database\Context\HilosDbContext;
 use Hilos\Database\Database;
+use Hilos\Database\Entity\Item\Session as EntitySession;
+use Hilos\Database\Object\Item\Identity;
+use Hilos\Database\Object\Item\PasskeyCredential;
+use Hilos\Database\Object\Item\Session;
 use Hilos\Database\Object\Item\User;
+use Hilos\Pages\Profile\HilosProfileIdentitiesBrowserList;
 use Hilos\Runtime\State\Item\HilosUpload;
+use Hilos\Runtime\Stream\RtSyncStreamChannel;
+use Hilos\Runtime\Stream\RtSyncStreamFrame;
 use Hilos\Socket\WebSocket\DTO\WebSocketPageSubscribeSignalDTO;
 use Hilos\Socket\WebSocket\DTO\WebSocketPageUnsubscribeSignalDTO;
 use Hilos\Socket\Worker\DTO\AgentStartDTO;
 use Hilos\Socket\Worker\DTO\DaemonAgentMessageDTO;
 use Hilos\Socket\Worker\DTO\WorkerDbSyncUpdatedMessageDTO;
+use Hilos\Socket\Worker\DTO\WorkerRtSyncStreamDTO;
 use Hilos\Socket\Worker\DTO\WorkerSourceInterestDTO;
 use Hilos\Socket\Worker\WorkerDaemonClient;
 use Hilos\Socket\Worker\WorkerDTO;
@@ -66,6 +85,8 @@ abstract class ChatProfilePageOwnerEnvironment extends RollbackIntegrationTestCa
 {
     protected const string FIRST = 'chat-profile-owner-first';
     protected const string SECOND = 'chat-profile-owner-second';
+    protected const string EXTRA_TAB = 'chat-profile-owner-extra';
+    protected const string FOREIGN_TAB = 'chat-profile-owner-foreign';
 
     /** Writes the connections and the uploads the way their owners do on other workers. */
     private const string RUNTIME_WRITER = 'chat-profile-owner-runtime';
@@ -78,6 +99,10 @@ abstract class ChatProfilePageOwnerEnvironment extends RollbackIntegrationTestCa
     private ?ChatDatabaseReader $databaseReader = null;
     private ?ChatPageRuntime $runtime = null;
     private ChatWorkerManager $worker;
+    private ?RtSyncStreamChannel $masterRtStream = null;
+
+    /** @var list<string> Tabs registered in this case so AgentStartDTO treats them as live sockets */
+    private array $connectedTabs = [];
 
     /** @var list<array{ReflectionProperty, array<string, mixed>}> Reader interest of the process before the case */
     private array $previousInterest = [];
@@ -113,6 +138,8 @@ abstract class ChatProfilePageOwnerEnvironment extends RollbackIntegrationTestCa
     /** Returns the process to the state other cases expect. */
     protected function releaseIntegrationEnvironment(): void
     {
+        $this->masterRtStream = null;
+        $this->connectedTabs = [];
         FixtureCleanup::run(
             static fn () => SourceInterestRegistry::readsWhatItMounts(),
             function (): void {
@@ -129,15 +156,16 @@ abstract class ChatProfilePageOwnerEnvironment extends RollbackIntegrationTestCa
      * Starts the agent the page's own route names for a connection.
      *
      * @param ?int $userId Person behind the connection, or null for a guest
+     * @param string $page Page whose route names the owner
      * @return string Id of the started agent
      */
-    protected function startOwner(?int $userId): string
+    protected function startOwner(?int $userId, string $page = ProfilePage::PAGE): string
     {
         $agentId = $userId === null
-            ? $this->agents->buildAgentId(Hilos::getPageAgentIndexRoutes()[ProfilePage::PAGE]->fallbackAgentType, null)
-            : $this->agents->buildAgentId(Hilos::getPageRoutes()[ProfilePage::PAGE], (string)$userId);
+            ? $this->agents->buildAgentId(Hilos::getPageAgentIndexRoutes()[$page]->fallbackAgentType, null)
+            : $this->agents->buildAgentId(Hilos::getPageRoutes()[$page], (string)$userId);
         self::assertNotNull($agentId);
-        $this->receive(new AgentStartDTO($agentId, [self::FIRST, self::SECOND]));
+        $this->receive(new AgentStartDTO($agentId, array_values(array_unique([self::FIRST, self::SECOND, ...$this->connectedTabs]))));
         self::assertTrue($this->agents->hasAgent($agentId));
 
         return $agentId;
@@ -146,23 +174,26 @@ abstract class ChatProfilePageOwnerEnvironment extends RollbackIntegrationTestCa
     /**
      * @param string $agentId Agent the subscription is addressed to
      * @param string $tab Subscribing connection
+     * @param string $page Subscribed page key
      */
-    protected function subscribe(string $agentId, string $tab): void
+    protected function subscribe(string $agentId, string $tab, string $page = ProfilePage::PAGE): void
     {
         $this->deliver(
             $agentId, SignalTypeConstants::PAGE_SUBSCRIBE,
-            new WebSocketPageSubscribeSignalDTO($tab, ProfilePage::PAGE),
+            new WebSocketPageSubscribeSignalDTO($tab, $page),
             SignalSource::WEBSOCKET,
+            page: $page,
         );
     }
 
     /**
      * @param string $agentId Agent serving the tab
      * @param string $tab Connection leaving the page
+     * @param string $page Left page key
      */
-    protected function unsubscribe(string $agentId, string $tab): void
+    protected function unsubscribe(string $agentId, string $tab, string $page = ProfilePage::PAGE): void
     {
-        $this->deliver($agentId, SignalTypeConstants::PAGE_UNSUBSCRIBE, new WebSocketPageUnsubscribeSignalDTO($tab));
+        $this->deliver($agentId, SignalTypeConstants::PAGE_UNSUBSCRIBE, new WebSocketPageUnsubscribeSignalDTO($tab), page: $page);
         $this->assertReleased($tab);
     }
 
@@ -171,17 +202,19 @@ abstract class ChatProfilePageOwnerEnvironment extends RollbackIntegrationTestCa
      *
      * @param string $previous Agent the master releases
      * @param string $next Agent it asks to answer instead
+     * @param string $page Page being handed off
      */
-    protected function handoff(string $previous, string $next): void
+    protected function handoff(string $previous, string $next, string $page = ProfilePage::PAGE): void
     {
         self::assertNotNull(Hilos::$sr->pageSubscription(self::FIRST));
-        $this->unsubscribe($previous, self::FIRST);
+        $this->unsubscribe($previous, self::FIRST, $page);
         $identity = PageHandoffIdentity::current(self::FIRST);
         self::assertNotNull($identity);
         $this->deliver(
             $next, SignalTypeConstants::PAGE_ACCESS_REASSESS,
-            new WebSocketPageSubscribeSignalDTO(self::FIRST, ProfilePage::PAGE),
+            new WebSocketPageSubscribeSignalDTO(self::FIRST, $page),
             meta: $identity->toMeta(),
+            page: $page,
         );
     }
 
@@ -263,20 +296,157 @@ abstract class ChatProfilePageOwnerEnvironment extends RollbackIntegrationTestCa
      */
     protected function connect(string $tab, ?int $userId): int
     {
+        return $this->connectWithSession($tab, $userId)[0];
+    }
+
+    /**
+     * Inserts a durable session with explicit metadata and registers one live tab on it.
+     *
+     * @param string $tab Connection to open
+     * @param ?int $userId Person signed in on it, or null for a guest
+     * @param ?string $deviceName Session device label
+     * @param ?string $browserTimeZone Browser IANA time zone
+     * @param ?int $createdAt Creation moment in UTC ms, or now when null
+     * @param ?int $lastSeenAt Last-seen moment in UTC ms, or creation moment when null
+     * @param ?int $expiresAt Expiry moment in UTC ms, or null for no expiry
+     * @return array{0: int, 1: string} Session id and cookie token
+     */
+    protected function connectWithSession(
+        string $tab,
+        ?int $userId,
+        ?string $deviceName = null,
+        ?string $browserTimeZone = null,
+        ?int $createdAt = null,
+        ?int $lastSeenAt = null,
+        ?int $expiresAt = null,
+    ): array {
         $token = SessionToken::mint();
-        $now = TimeHelper::nowMs();
-        Database::sql('INSERT INTO hilos_session (token, created_at, last_seen_at, user_id) VALUES (?, ?, ?, ?)', [$token, $now, $now, $userId]);
+        $created = $createdAt ?? TimeHelper::nowMs();
+        $lastSeen = $lastSeenAt ?? $created;
+        Database::sql(
+            'INSERT INTO hilos_session (token, created_at, last_seen_at, expires_at, user_id, device_name, browser_time_zone)'
+            . ' VALUES (?, ?, ?, ?, ?, ?, ?)',
+            [$token, $created, $lastSeen, $expiresAt, $userId, $deviceName, $browserTimeZone],
+        );
         $sessionId = Database::lastInsertId();
         $this->runtime?->registerConnection($tab, $userId, $token, $sessionId);
+        $this->connectedTabs[] = $tab;
 
-        return $sessionId;
+        return [$sessionId, $token];
+    }
+
+    /**
+     * Delivers a live RT connection creation from another worker through the real worker stream and flushes open pages.
+     *
+     * @param string $tab Newly opened tab accept key
+     * @param int $userId Signed-in person
+     * @param string $token Session token
+     * @param int $sessionId Existing durable session id
+     * @return array<string, mixed> Full connection row streamed into the worker
+     */
+    protected function openLiveTab(string $tab, int $userId, string $token, int $sessionId): array
+    {
+        $row = Connection::create($tab, $userId, $token, $sessionId)->toArray();
+        $this->connectedTabs[] = $tab;
+        $this->streamRtSync(new RtSyncCreatedSignalData(ChatRtContext::connections, $tab, $row));
+        $this->endTick();
+
+        return $row;
+    }
+
+    /**
+     * Delivers a live RT connection removal from another worker through the real worker stream and flushes open pages.
+     *
+     * @param string $tab Closed tab accept key
+     * @param array<string, mixed> $previousRow Full connection row before closure
+     */
+    protected function closeLiveTab(string $tab, array $previousRow): void
+    {
+        $this->connectedTabs = array_values(array_filter(
+            $this->connectedTabs,
+            static fn (string $existing): bool => $existing !== $tab,
+        ));
+        $this->streamRtSync(new RtSyncDeletedSignalData(ChatRtContext::connections, $tab, $previousRow));
+        $this->endTick();
+    }
+
+    /**
+     * Delivers a DB sync update of a durable session from another worker and flushes open pages.
+     *
+     * @param int $sessionId Updated session id
+     * @param array<string, mixed> $row Updated session fields
+     * @param array<string, mixed> $previous Previous values of changed fields
+     */
+    protected function hearSessionUpdate(int $sessionId, array $row, array $previous = []): void
+    {
+        $this->receive(new WorkerDbSyncUpdatedMessageDTO(
+            new DbSyncUpdatedSignalData(ChatDbContext::sessions, (string)$sessionId, $row, previous: $previous),
+        ));
+        $this->endTick();
+    }
+
+    /**
+     * Seeds sign-in methods, passkey credential, second-factor app, backup code and wait setting for one person.
+     *
+     * @param int $userId Person to seed facts for
+     * @param string $appLabel Authenticator label
+     * @return array{0: int, 1: int, 2: int} OAuth identity id, passkey identity id, and passkey credential id
+     */
+    protected static function seedProfileFacts(int $userId, string $appLabel = 'Own app'): array
+    {
+        $now = TimeHelper::nowMs();
+        Database::sql(
+            'INSERT INTO hilos_identity (user_id, type, identifier, provider, verified, created_at, updated_at)'
+            . " VALUES (?, 'oauth', ?, 'github', 1, ?, ?)",
+            [$userId, 'github:sessions-' . $userId, $now, $now],
+        );
+        $oauthIdentityId = Database::lastInsertId();
+        $credentialId = 'cred-sessions-' . $userId;
+        Database::sql(
+            'INSERT INTO hilos_identity (user_id, type, identifier, verified, created_at, updated_at)'
+            . " VALUES (?, 'passkey', ?, 1, ?, ?)",
+            [$userId, $credentialId, $now, $now],
+        );
+        $passkeyIdentityId = Database::lastInsertId();
+        Database::sql(
+            'INSERT INTO hilos_passkey_credential'
+            . ' (identity_id, user_id, credential_id, public_key, algorithm, sign_count, user_handle, label, created_at)'
+            . ' VALUES (?, ?, ?, ?, -7, 0, ?, ?, ?)',
+            [$passkeyIdentityId, $userId, $credentialId, '-----BEGIN PUBLIC KEY-----', 'handle-' . $userId, 'Laptop key', $now],
+        );
+        $credentialRowId = Database::lastInsertId();
+        Database::sql(
+            'INSERT INTO hilos_second_factor (user_id, label, secret, confirmed_at, created_at)'
+            . " VALUES (?, ?, 'JBSWY3DPEHPK3PXP', ?, ?)",
+            [$userId, $appLabel, $now, $now],
+        );
+        Database::sql(
+            'INSERT INTO hilos_second_factor_backup_code (user_id, code, created_at) VALUES (?, ?, ?), (?, ?, ?)',
+            [$userId, 'codea' . $userId, $now, $userId, 'codeb' . $userId, $now],
+        );
+        Database::sql(
+            'INSERT INTO hilos_second_factor_setting (user_id, reset_wait_days, updated_at) VALUES (?, 10, ?)',
+            [$userId, $now],
+        );
+
+        return [$oauthIdentityId, $passkeyIdentityId, $credentialRowId];
     }
 
     /** @param ?int $userId Person the first tab's session now belongs to, or null after a sign-out */
     protected function bindFirst(?int $userId): void
     {
-        Database::sql('UPDATE hilos_session SET user_id = ? WHERE id = ?', [$userId, Hilos::$rt->connections[self::FIRST]->sessionId]);
+        $sessionId = Hilos::$rt->connections[self::FIRST]->sessionId;
+        $previousUserId = Hilos::$rt->connections[self::FIRST]->userId;
+        Database::sql('UPDATE hilos_session SET user_id = ? WHERE id = ?', [$userId, $sessionId]);
+        $this->receive(new WorkerDbSyncUpdatedMessageDTO(new DbSyncUpdatedSignalData(
+            ChatDbContext::sessions,
+            (string)$sessionId,
+            [EntitySession::user_id => $userId],
+            previous: [EntitySession::user_id => $previousUserId],
+        )));
         self::asRuntimeWriter(static fn () => Hilos::$rt->connections[self::FIRST]->actions->bindUser($userId));
+        $this->endTick();
+        $this->takeFrames();
     }
 
     /**
@@ -373,6 +543,7 @@ abstract class ChatProfilePageOwnerEnvironment extends RollbackIntegrationTestCa
      * @param SignalDataInterface $payload Page request
      * @param string $source Logical source of the request
      * @param array<string, int|string> $meta Handoff metadata
+     * @param string $page Subscribed page key
      */
     private function deliver(
         string $agentId,
@@ -380,10 +551,21 @@ abstract class ChatProfilePageOwnerEnvironment extends RollbackIntegrationTestCa
         SignalDataInterface $payload,
         string $source = SignalSource::DAEMON,
         array $meta = [],
+        string $page = ProfilePage::PAGE,
     ): void {
         $this->receive(new DaemonAgentMessageDTO($agentId, new SignalDTO(
-            new SignalSource($source), new SignalType($type), new SignalName(ProfilePage::PAGE), $payload, $meta,
+            new SignalSource($source), new SignalType($type), new SignalName($page), $payload, $meta,
         )));
+    }
+
+    /** @param RtSyncSignalDataInterface $signalData RT sync fact streamed from the master */
+    private function streamRtSync(RtSyncSignalDataInterface $signalData): void
+    {
+        $this->masterRtStream ??= new RtSyncStreamChannel(
+            fn (RtSyncStreamFrame $frame) => $this->receive(new WorkerRtSyncStreamDTO($frame)),
+            static fn (): null => null,
+        );
+        $this->masterRtStream->send($signalData);
     }
 
     /** @param WorkerDTO $message Frame of the master, handled outside any agent */
@@ -547,19 +729,364 @@ final class ChatProfilePageOwnerIntegrationTest extends ChatProfilePageOwnerEnvi
         self::assertSame([$userId, 'Sasha'], self::personIn($frames[self::SECOND]));
     }
 
-    /** The first tab was sent the refusal of a guest and nothing else, and its subscription stays with the users library. */
-    private function assertRefusedGuest(): void
+    /** A guest on Sessions is refused at the users library: nobody's agent is started, and the tab joins no group. */
+    public function testSessionsGuestIsRefusedAtTheUsersLibrary(): void
+    {
+        $this->connect(self::FIRST, null);
+        $library = $this->startOwner(null, ProfileSessionsPage::PAGE);
+        self::assertSame(HilosAgentType::HILOS_USERS_LIBRARY, $library);
+        $this->takeFrames();
+
+        $this->subscribe($library, self::FIRST, ProfileSessionsPage::PAGE);
+
+        $this->assertRefusedGuest(ProfileSessionsPage::PAGE);
+        self::assertSame([$library], array_keys($this->agents->getAgents()));
+    }
+
+    /** A Sessions subscription routed to the wrong agent is refused with 409 before reading data or joining groups. */
+    public function testSessionsMismatchedAgentIsRefusedWithConflictBeforeReadingOrJoining(): void
+    {
+        $alex = self::person('Alex');
+        $robin = self::person('Robin');
+        self::seedProfileFacts($alex, 'Alex app');
+        $this->connect(self::FIRST, $alex);
+        $ofRobin = $this->startOwner($robin, ProfileSessionsPage::PAGE);
+        $library = $this->startOwner(null, ProfileSessionsPage::PAGE);
+        // Warm the standing gate so the refusal count measures only what the page itself would read.
+        AccountStandingResolver::of($alex);
+        $this->takeFrames();
+
+        foreach ([$ofRobin, $library] as $wrongAgent) {
+            self::assertSame(
+                0,
+                self::selectsOf(fn () => $this->subscribe($wrongAgent, self::FIRST, ProfileSessionsPage::PAGE)),
+                'A mismatched agent refuses before reading any personal data or sessions',
+            );
+            $frames = $this->takeFrames();
+            self::assertSame([self::FIRST], array_keys($frames));
+            $refusal = $frames[self::FIRST];
+            self::assertInstanceOf(PageSubscriptionErrorSignalData::class, $refusal);
+            self::assertSame(
+                [ProfileSessionsPage::PAGE, HttpConstants::HTTP_CONFLICT, 'conflict'],
+                [$refusal->page, $refusal->httpCode, $refusal->errorCode],
+            );
+            self::assertSame([], $this->joins);
+        }
+    }
+
+    /**
+     * Two durable sessions of one person, a live second tab on the first session, live session changes, foreign
+     * isolation, and waiting for the RT uploads copy on Sessions served by the person's agent.
+     */
+    public function testSessionsTwoSessionsAndLiveSecondTabMatchSelfConnectionAndWaitForUploads(): void
+    {
+        $userId = self::person('Alex');
+        $foreignUserId = self::person('Foreign');
+        [$oauthId, $passkeyIdentityId, $credentialId] = self::seedProfileFacts($userId, 'Alex app');
+        self::seedProfileFacts($foreignUserId, 'Foreign app');
+        [$firstSessionId, $firstToken] = $this->connectWithSession(
+            self::FIRST, $userId, 'First browser', 'Europe/Berlin', 1767225600000, 1767227400000, 1767312000000,
+        );
+        [$secondSessionId] = $this->connectWithSession(
+            self::SECOND, $userId, 'Second browser', null, 1767226000000, 1767228000000, null,
+        );
+        [$foreignSessionId] = $this->connectWithSession(
+            self::FOREIGN_TAB, $foreignUserId, 'Foreign browser', 'UTC', 1767225000000, 1767225500000, null,
+        );
+        self::refuseLastPicture(self::FIRST, $userId, 'The harbor', 'harbor.png');
+        self::refuseLastPicture(self::SECOND, $userId, 'Two of them', 'street.png', 'square.png');
+        $owner = $this->startOwner($userId, ProfileSessionsPage::PAGE);
+        $this->takeFrames();
+        $master = $this->connectToMaster(HilosUpload::RT_COLLECTION);
+
+        $this->subscribe($owner, self::FIRST, ProfileSessionsPage::PAGE);
+        $this->subscribe($owner, self::SECOND, ProfileSessionsPage::PAGE);
+        $this->answerReport($master->lastReport(), HilosUpload::RT_COLLECTION);
+        self::assertSame([], $this->takeFrames(), 'Both tabs wait for the copy of the uploads');
+        $this->answerReport($master->lastReport());
+
+        $initialFrames = $this->takeFrames();
+        self::assertSame([self::FIRST, self::SECOND], array_keys($initialFrames));
+        self::assertSame([
+            self::FIRST => [SecondFactorGroup::forUser($userId)],
+            self::SECOND => [SecondFactorGroup::forUser($userId)],
+        ], $this->joins);
+        $expectedSecondFactor = SecondFactorStateProjector::stateFor($userId)->toArray();
+
+        $expectedSelf = [
+            self::FIRST => [$firstSessionId, 'The harbor', 'Message rejected: attachment 1 (harbor.png) looks violent.'],
+            self::SECOND => [$secondSessionId, 'Two of them', 'Message rejected: attachment 2 (square.png) looks violent.'],
+        ];
+        foreach ($expectedSelf as $tab => [$sessionId, $text, $reason]) {
+            $payload = self::sessionsPayload($initialFrames[$tab]);
+            self::assertSame(Hilos::hasFeature(HilosFeature::PROFILE_PHOTO), $payload->data[ProfileSessionsPage::PROFILE_PHOTO_SECTION]);
+            self::assertSame($expectedSecondFactor, $payload->data[ProfileSessionsPage::SECOND_FACTOR_SECTION]);
+            $identityItem = $payload->lists[HilosProfileIdentitiesBrowserList::LIST][PagePayload::items][0];
+            self::assertSame($userId, $identityItem[PagePayload::itemKey]);
+            self::assertEqualsCanonicalizing(
+                [$oauthId, $passkeyIdentityId],
+                array_column($identityItem[PagePayload::slots][HilosDbContext::identities], Identity::id),
+            );
+            self::assertSame(
+                [$credentialId],
+                array_column($identityItem[PagePayload::slots][HilosDbContext::passkeyCredentials], PasskeyCredential::id),
+            );
+
+            $selfConnection = $payload->data[SelfConnectionBrowserData::DATA];
+            self::assertSame($tab, $selfConnection[SelfConnectionSignalData::acceptKey]);
+            self::assertSame($userId, $selfConnection[SelfConnectionSignalData::userId]);
+            self::assertSame($sessionId, $selfConnection[SelfConnectionSignalData::sessionId]);
+            self::assertSame(Hilos::$rt->connections[$tab]->connectedAt, $selfConnection[SelfConnectionSignalData::connectedAt]);
+            self::assertSame('Alex', $selfConnection[User::name]);
+            self::assertSame($text, $selfConnection[SelfConnectionSignalData::outboundModerationState]['text']);
+            self::assertSame($reason, $selfConnection[SelfConnectionSignalData::outboundModerationState]['reason']);
+
+            $sessionsItem = $payload->lists[ProfileSessionsBrowserList::LIST][PagePayload::items][0];
+            self::assertSame($userId, $sessionsItem[PagePayload::itemKey]);
+            $sessionsById = array_column($sessionsItem[PagePayload::slots][ChatDbContext::sessions], null, Session::id);
+            self::assertEqualsCanonicalizing([$firstSessionId, $secondSessionId], array_keys($sessionsById));
+            self::assertArrayNotHasKey($foreignSessionId, $sessionsById);
+            self::assertSame([
+                Session::id => $firstSessionId,
+                Session::userId => $userId,
+                Session::deviceName => 'First browser',
+                Session::browserTimeZone => 'Europe/Berlin',
+                Session::createdAt => 1767225600000,
+                Session::lastSeenAt => 1767227400000,
+                Session::expiresAt => 1767312000000,
+                Session::impersonatorUserId => null,
+            ], $sessionsById[$firstSessionId]);
+            self::assertSame([
+                Session::id => $secondSessionId,
+                Session::userId => $userId,
+                Session::deviceName => 'Second browser',
+                Session::browserTimeZone => null,
+                Session::createdAt => 1767226000000,
+                Session::lastSeenAt => 1767228000000,
+                Session::expiresAt => null,
+                Session::impersonatorUserId => null,
+            ], $sessionsById[$secondSessionId]);
+
+            $connectionsByKey = array_column(
+                $sessionsItem[PagePayload::slots][ChatRtContext::connections],
+                null,
+                SelfConnectionSignalData::acceptKey,
+            );
+            self::assertEqualsCanonicalizing([self::FIRST, self::SECOND], array_keys($connectionsByKey));
+            self::assertArrayNotHasKey(self::FOREIGN_TAB, $connectionsByKey);
+            self::assertSame($firstSessionId, $connectionsByKey[self::FIRST][SelfConnectionSignalData::sessionId]);
+            self::assertSame(
+                Hilos::$rt->connections[self::FIRST]->connectedAt,
+                $connectionsByKey[self::FIRST][SelfConnectionSignalData::connectedAt],
+            );
+            self::assertSame($secondSessionId, $connectionsByKey[self::SECOND][SelfConnectionSignalData::sessionId]);
+            self::assertSame(
+                Hilos::$rt->connections[self::SECOND]->connectedAt,
+                $connectionsByKey[self::SECOND][SelfConnectionSignalData::connectedAt],
+            );
+            self::assertSame($selfConnection[SelfConnectionSignalData::sessionId], $connectionsByKey[$tab][SelfConnectionSignalData::sessionId]);
+        }
+
+        $extraRow = $this->openLiveTab(self::EXTRA_TAB, $userId, $firstToken, $firstSessionId);
+        $openedExtra = $this->takeFrames();
+        self::assertSame([self::FIRST, self::SECOND], array_keys($openedExtra));
+        foreach ([self::FIRST, self::SECOND] as $tab) {
+            $connectionsByKey = self::sessionConnectionsByKey($openedExtra[$tab]);
+            self::assertEqualsCanonicalizing([self::FIRST, self::EXTRA_TAB, self::SECOND], array_keys($connectionsByKey));
+            self::assertSame($firstSessionId, $connectionsByKey[self::EXTRA_TAB][SelfConnectionSignalData::sessionId]);
+            self::assertSame($extraRow[Connection::connectedAt], $connectionsByKey[self::EXTRA_TAB][SelfConnectionSignalData::connectedAt]);
+        }
+
+        $this->closeLiveTab(self::EXTRA_TAB, $extraRow);
+        $closedExtra = $this->takeFrames();
+        self::assertSame([self::FIRST, self::SECOND], array_keys($closedExtra));
+        foreach ([self::FIRST, self::SECOND] as $tab) {
+            $connectionsByKey = self::sessionConnectionsByKey($closedExtra[$tab]);
+            self::assertEqualsCanonicalizing([self::FIRST, self::SECOND], array_keys($connectionsByKey));
+        }
+
+        Database::sql(
+            'UPDATE hilos_session SET browser_time_zone = ?, last_seen_at = ? WHERE id = ?',
+            ['Asia/Tokyo', 1767231000000, $secondSessionId],
+        );
+        $this->hearSessionUpdate(
+            $secondSessionId,
+            [EntitySession::browser_time_zone => 'Asia/Tokyo', EntitySession::last_seen_at => 1767231000000],
+            [EntitySession::browser_time_zone => null, EntitySession::last_seen_at => 1767228000000],
+        );
+        $updatedSessions = $this->takeFrames();
+        self::assertSame([self::FIRST, self::SECOND], array_keys($updatedSessions));
+        foreach ([self::FIRST, self::SECOND] as $tab) {
+            $sessionsById = self::durableSessionsById($updatedSessions[$tab]);
+            self::assertSame('Asia/Tokyo', $sessionsById[$secondSessionId][Session::browserTimeZone]);
+            self::assertSame(1767231000000, $sessionsById[$secondSessionId][Session::lastSeenAt]);
+        }
+
+        Database::sql('UPDATE hilos_session SET device_name = ? WHERE id = ?', ['Updated foreign', $foreignSessionId]);
+        $this->hearSessionUpdate(
+            $foreignSessionId,
+            [EntitySession::device_name => 'Updated foreign'],
+            [EntitySession::device_name => 'Foreign browser'],
+        );
+        self::assertSame([], $this->takeFrames(), 'Another person\'s session update never reaches open tabs');
+
+        Database::sql('UPDATE hilos_session SET user_id = NULL WHERE id = ?', [$secondSessionId]);
+        $this->hearSessionUpdate($secondSessionId, [EntitySession::user_id => null], [EntitySession::user_id => $userId]);
+        $afterEnd = $this->takeFrames();
+        self::assertSame([self::FIRST, self::SECOND], array_keys($afterEnd));
+        foreach ([self::FIRST, self::SECOND] as $tab) {
+            self::assertSame([$firstSessionId], array_keys(self::durableSessionsById($afterEnd[$tab])));
+        }
+    }
+
+    /**
+     * A repeat full Sessions answer on a warm owner reads only the sessions collection (zero reads of the warmed
+     * profile memory sets), a rename updates both tabs without a SELECT, and leaving releases only the leaving tab.
+     */
+    public function testSessionsRenameAndWarmRepeatAvoidMemoryReadsAndReleaseOnlyLeavingTab(): void
+    {
+        $userId = self::person('Alex');
+        [$oauthId, $passkeyIdentityId, $credentialId] = self::seedProfileFacts($userId, 'Alex app');
+        [$firstSessionId] = $this->connectWithSession(self::FIRST, $userId, 'First browser');
+        [$secondSessionId] = $this->connectWithSession(self::SECOND, $userId, 'Second browser');
+        $owner = $this->startOwner($userId, ProfileSessionsPage::PAGE);
+        $this->subscribe($owner, self::FIRST, ProfileSessionsPage::PAGE);
+        $firstInitial = $this->takeFrames();
+        self::assertSame([self::FIRST], array_keys($firstInitial));
+
+        // The sessions collection is read per subscription because ownedSourceItems() answers null for it;
+        // every warmed profile memory set (users, identities, passkeyCredentials, second-factor tables) stays at 0 SELECTs.
+        $sessionsOnlySelects = self::selectsOf(static fn () => Hilos::$db->sessions->whereColumnIs(Session::userId, $userId));
+        self::assertGreaterThan(0, $sessionsOnlySelects);
+        $repeatSelects = self::selectsOf(fn () => $this->subscribe($owner, self::SECOND, ProfileSessionsPage::PAGE));
+        self::assertSame($sessionsOnlySelects, $repeatSelects, 'Warm repeat reads only sessions, never warmed profile memory sets');
+
+        $secondInitial = $this->takeFrames();
+        self::assertSame([self::SECOND], array_keys($secondInitial));
+        $secondPayload = self::sessionsPayload($secondInitial[self::SECOND]);
+        self::assertSame('Alex', $secondPayload->data[SelfConnectionBrowserData::DATA][User::name]);
+        self::assertSame($secondSessionId, $secondPayload->data[SelfConnectionBrowserData::DATA][SelfConnectionSignalData::sessionId]);
+        $secondIdentitySlots = $secondPayload->lists[HilosProfileIdentitiesBrowserList::LIST][PagePayload::items][0][PagePayload::slots];
+        self::assertEqualsCanonicalizing(
+            [$oauthId, $passkeyIdentityId],
+            array_column($secondIdentitySlots[HilosDbContext::identities], Identity::id),
+        );
+        self::assertSame(
+            [$credentialId],
+            array_column($secondIdentitySlots[HilosDbContext::passkeyCredentials], PasskeyCredential::id),
+        );
+        self::assertSame(['Alex app'], array_column($secondPayload->data[ProfileSessionsPage::SECOND_FACTOR_SECTION]['authenticators'], 'label'));
+        self::assertEqualsCanonicalizing([$firstSessionId, $secondSessionId], array_keys(self::durableSessionsById($secondInitial[self::SECOND])));
+
+        self::storeName($userId, 'Sasha');
+        self::assertSame(0, self::selectsOf(fn () => $this->hearRename($userId, 'Sasha')), 'The fact reads nothing');
+        // A rename drops the standing the access gate judges a person by. Those reads are the gate's, not the page's, so they are made here.
+        self::assertGreaterThan(0, self::selectsOf(static fn () => AccountStandingResolver::of($userId)));
+        self::assertSame(0, self::selectsOf(fn () => $this->endTick()), 'The answers read nothing');
+
+        $renamed = $this->takeFrames();
+        self::assertSame([self::FIRST, self::SECOND], array_keys($renamed));
+        self::assertSame([$firstSessionId, 'Sasha'], [
+            self::selfConnection($renamed[self::FIRST], ProfileSessionsPage::PAGE)[SelfConnectionSignalData::sessionId],
+            self::selfConnection($renamed[self::FIRST], ProfileSessionsPage::PAGE)[User::name],
+        ]);
+        self::assertSame([$secondSessionId, 'Sasha'], [
+            self::selfConnection($renamed[self::SECOND], ProfileSessionsPage::PAGE)[SelfConnectionSignalData::sessionId],
+            self::selfConnection($renamed[self::SECOND], ProfileSessionsPage::PAGE)[User::name],
+        ]);
+
+        $kept = Hilos::$sr->pageSubscription(self::SECOND);
+        self::assertNotNull($kept);
+        $reads = SourceInterestRegistry::collectionsOfConsumer(SourceConsumer::page(self::SECOND), SourceChange::KIND_RT);
+        self::assertContains(HilosUpload::RT_COLLECTION, $reads);
+
+        $this->unsubscribe($owner, self::FIRST, ProfileSessionsPage::PAGE);
+
+        self::assertSame($kept, Hilos::$sr->pageSubscription(self::SECOND));
+        self::assertSame($reads, SourceInterestRegistry::collectionsOfConsumer(SourceConsumer::page(self::SECOND), SourceChange::KIND_RT));
+        $this->rename($userId, 'Masha');
+        $afterLeave = $this->takeFrames();
+        self::assertSame([self::SECOND], array_keys($afterLeave));
+        self::assertSame([$userId, 'Masha'], self::personIn($afterLeave[self::SECOND], ProfileSessionsPage::PAGE));
+    }
+
+    /** Signing in, changing the account and signing out hand an open Sessions page between owners and release the previous one. */
+    public function testSessionsOpenPageFollowsThePersonOfItsTab(): void
+    {
+        $alex = self::person('Alex');
+        $robin = self::person('Robin');
+        $sessionId = $this->connect(self::FIRST, null);
+        $library = $this->startOwner(null, ProfileSessionsPage::PAGE);
+        $ofAlex = $this->startOwner($alex, ProfileSessionsPage::PAGE);
+        $ofRobin = $this->startOwner($robin, ProfileSessionsPage::PAGE);
+        $this->takeFrames();
+        $this->subscribe($library, self::FIRST, ProfileSessionsPage::PAGE);
+        $this->assertRefusedGuest(ProfileSessionsPage::PAGE);
+
+        $this->bindFirst($alex);
+        $this->handoff($library, $ofAlex, ProfileSessionsPage::PAGE);
+        $this->assertSessionsAnsweredBy($alex, 'Alex', $sessionId);
+        $this->rename($alex, 'Alexis');
+        self::assertSame([$alex, 'Alexis'], self::personIn($this->takeFrames()[self::FIRST], ProfileSessionsPage::PAGE));
+
+        $this->bindFirst($robin);
+        $this->handoff($ofAlex, $ofRobin, ProfileSessionsPage::PAGE);
+        $this->assertSessionsAnsweredBy($robin, 'Robin', $sessionId);
+        $this->rename($alex, 'Alexandra');
+        self::assertSame([], $this->takeFrames(), 'The person before is heard no more');
+        $this->rename($robin, 'Robyn');
+        self::assertSame([$robin, 'Robyn'], self::personIn($this->takeFrames()[self::FIRST], ProfileSessionsPage::PAGE));
+
+        $this->bindFirst(null);
+        $this->handoff($ofRobin, $library, ProfileSessionsPage::PAGE);
+        $this->assertRefusedGuest(ProfileSessionsPage::PAGE);
+        $this->rename($robin, 'Robert');
+        self::assertSame([], $this->takeFrames(), 'Nobody is heard after the sign-out');
+    }
+
+    /** A folded account's memory refusal fails the entire Sessions response with no DB fallback and no group join. */
+    public function testSessionsOwnerMemoryRefusalFailsWholeResponseWithoutDbFallback(): void
+    {
+        $folded = self::person('Folded');
+        $survivor = self::person('Survivor');
+        $this->connect(self::FIRST, $folded);
+        Database::sql(
+            'INSERT INTO hilos_user_merge (user_id, survivor_user_id, merged_at) VALUES (?, ?, ?)',
+            [$folded, $survivor, TimeHelper::nowMs()],
+        );
+        $owner = $this->startOwner($folded, ProfileSessionsPage::PAGE);
+        $this->takeFrames();
+
+        $this->subscribe($owner, self::FIRST, ProfileSessionsPage::PAGE);
+
+        $frames = $this->takeFrames();
+        self::assertSame([self::FIRST], array_keys($frames));
+        $refusal = $frames[self::FIRST];
+        self::assertInstanceOf(PageSubscriptionErrorSignalData::class, $refusal);
+        self::assertSame(
+            [ProfileSessionsPage::PAGE, HttpConstants::HTTP_INTERNAL_ERROR, 'internal_error'],
+            [$refusal->page, $refusal->httpCode, $refusal->errorCode],
+        );
+        self::assertSame([], $this->joins);
+    }
+
+    /**
+     * The first tab was sent the refusal of a guest and nothing else, and its subscription stays with the users library.
+     *
+     * @param string $page Page key whose refusal is expected
+     */
+    private function assertRefusedGuest(string $page = ProfilePage::PAGE): void
     {
         $frames = $this->takeFrames();
         self::assertSame([self::FIRST], array_keys($frames));
         $refusal = $frames[self::FIRST];
         self::assertInstanceOf(PageSubscriptionErrorSignalData::class, $refusal);
         self::assertSame(
-            [ProfilePage::PAGE, HttpConstants::HTTP_UNAUTHORIZED, 'unauthorized'],
+            [$page, HttpConstants::HTTP_UNAUTHORIZED, 'unauthorized'],
             [$refusal->page, $refusal->httpCode, $refusal->errorCode],
         );
         self::assertSame([], $this->joins);
-        $this->assertServedBy(HilosAgentType::HILOS_USERS_LIBRARY, null);
+        $this->assertServedBy(HilosAgentType::HILOS_USERS_LIBRARY, null, $page);
     }
 
     /**
@@ -578,39 +1105,97 @@ final class ChatProfilePageOwnerIntegrationTest extends ChatProfilePageOwnerEnvi
     }
 
     /**
+     * The first tab was answered on Sessions by this person's agent, joined to their second-factor group alone.
+     *
+     * @param int $userId Person the tab is signed in as
+     * @param string $name Their name
+     * @param int $sessionId The tab's current durable session id
+     */
+    private function assertSessionsAnsweredBy(int $userId, string $name, int $sessionId): void
+    {
+        $frames = $this->takeFrames();
+        self::assertSame([self::FIRST], array_keys($frames));
+        self::assertSame([$userId, $name], self::personIn($frames[self::FIRST], ProfileSessionsPage::PAGE));
+        self::assertSame([$sessionId], array_keys(self::durableSessionsById($frames[self::FIRST])));
+        self::assertSame([self::FIRST => [SecondFactorGroup::forUser($userId)]], $this->joins);
+        $this->assertServedBy(HilosAgentType::HILOS_USER, (string)$userId, ProfileSessionsPage::PAGE);
+    }
+
+    /**
      * @param string $agentType Type of the agent the first tab's subscription must name
      * @param ?string $agentIndex Its instance, or null for the users library
+     * @param string $page Page key the subscription must name
      */
-    private function assertServedBy(string $agentType, ?string $agentIndex): void
+    private function assertServedBy(string $agentType, ?string $agentIndex, string $page = ProfilePage::PAGE): void
     {
         $subscription = Hilos::$sr->pageSubscription(self::FIRST);
         self::assertSame(
-            [ProfilePage::PAGE, $agentType, $agentIndex],
+            [$page, $agentType, $agentIndex],
             [$subscription?->page, $subscription?->agentType, $subscription?->agentIndex],
         );
     }
 
     /**
      * @param PageResponseSignalData|PageSubscriptionErrorSignalData $frame Frame a tab was sent
+     * @param string $page Expected page key
      * @return array{int, string} Person the tab is shown as its own, and their name
      */
-    private static function personIn(PageResponseSignalData|PageSubscriptionErrorSignalData $frame): array
-    {
-        $connection = self::selfConnection($frame);
+    private static function personIn(
+        PageResponseSignalData|PageSubscriptionErrorSignalData $frame,
+        string $page = ProfilePage::PAGE,
+    ): array {
+        $connection = self::selfConnection($frame, $page);
 
         return [$connection[SelfConnectionSignalData::userId], $connection[User::name]];
     }
 
     /**
      * @param PageResponseSignalData|PageSubscriptionErrorSignalData $frame Frame a tab was sent
+     * @param string $page Expected page key
      * @return array<string, mixed> The tab's own connection as the wire carries it
      */
-    private static function selfConnection(PageResponseSignalData|PageSubscriptionErrorSignalData $frame): array
-    {
+    private static function selfConnection(
+        PageResponseSignalData|PageSubscriptionErrorSignalData $frame,
+        string $page = ProfilePage::PAGE,
+    ): array {
         self::assertInstanceOf(PageResponseSignalData::class, $frame);
-        self::assertSame(ProfilePage::PAGE, $frame->pageKey);
+        self::assertSame($page, $frame->pageKey);
 
         return PageResponseSignalData::fromArray($frame->toArray())->payload->data[SelfConnectionBrowserData::DATA];
+    }
+
+    /**
+     * @param PageResponseSignalData|PageSubscriptionErrorSignalData $frame Frame a tab was sent
+     * @return PagePayload Wire-roundtripped payload of a Sessions page response
+     */
+    private static function sessionsPayload(PageResponseSignalData|PageSubscriptionErrorSignalData $frame): PagePayload
+    {
+        self::assertInstanceOf(PageResponseSignalData::class, $frame);
+        self::assertSame(ProfileSessionsPage::PAGE, $frame->pageKey);
+
+        return PageResponseSignalData::fromArray($frame->toArray())->payload;
+    }
+
+    /**
+     * @param PageResponseSignalData|PageSubscriptionErrorSignalData $frame Frame a tab was sent
+     * @return array<int, array<string, mixed>> Durable sessions slot indexed by session id
+     */
+    private static function durableSessionsById(PageResponseSignalData|PageSubscriptionErrorSignalData $frame): array
+    {
+        $item = self::sessionsPayload($frame)->lists[ProfileSessionsBrowserList::LIST][PagePayload::items][0];
+
+        return array_column($item[PagePayload::slots][ChatDbContext::sessions], null, Session::id);
+    }
+
+    /**
+     * @param PageResponseSignalData|PageSubscriptionErrorSignalData $frame Frame a tab was sent
+     * @return array<string, array<string, mixed>> Live tabs slot indexed by accept key
+     */
+    private static function sessionConnectionsByKey(PageResponseSignalData|PageSubscriptionErrorSignalData $frame): array
+    {
+        $item = self::sessionsPayload($frame)->lists[ProfileSessionsBrowserList::LIST][PagePayload::items][0];
+
+        return array_column($item[PagePayload::slots][ChatRtContext::connections], null, SelfConnectionSignalData::acceptKey);
     }
 }
 

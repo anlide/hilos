@@ -153,8 +153,8 @@ declaration; the two shapes, the reason and the price of each are in
 The person's agent declares the index, idle window, row claim and child-set
 claims (HIL-630), and takes the frames of the edits that have moved to it
 (HIL-1404). The shop's `CheckoutPage` and chat's profile
-[Overview](#what-a-subscription-reads) address the person's agent. Every other
-registered profile page still goes to its project's shared agent.
+[Overview and Sessions](#what-a-subscription-reads) address the person's agent.
+Every other registered profile page still goes to its project's shared agent.
 
 - The agent index is the instance id. The first frame addressed to it raises
   it, and `AgentRegistryKey::IDLE_TIMEOUT` lets it stop when idle. Follow
@@ -409,9 +409,9 @@ account and one whose erasure has begun are refused in the same words as an edit
 
 ### What a subscription reads
 
-The person's own agent serves chat's Overview, and the project's shared agent
-serves every other registered profile page. A section moves to the person's
-agent by naming `PERSON_SUBSCRIPTION_AGENT_TYPE` and
+The person's own agent serves chat's Overview and Sessions, and the project's
+shared agent serves every other registered profile page. A section moves to the
+person's agent by naming `PERSON_SUBSCRIPTION_AGENT_TYPE` and
 `PERSON_SUBSCRIPTION_AGENT_INDEX` as its own `SUBSCRIPTION_AGENT_TYPE` and
 `SUBSCRIPTION_AGENT_INDEX`: the address is the person behind the connection,
 and the users library refuses a guest. Such a section answers 409 at any other
@@ -473,7 +473,7 @@ chat subscription takes from the person's agent and names its leaf. See
 | Overview | Name where bound, `accountDeletions`, shared time zone list; in chat the name and the deletion state come from the memory of the person's agent | `selfConnection` for name changes, `AccountDeletionGroup` for deletion state | Name and deletion state from memory, each tab with its own connection (built, HIL-2701). |
 | Ways to sign in | Common `profileIdentities` list, project providers | List follows identity and credential changes, including labels | Use the owner's sign-in data (not in the code yet — HIL-2702). |
 | Security | Common `secondFactor` snapshot | `SecondFactorGroup` | Reuse the common state without a second copy or moving commands (not in the code yet — HIL-2703). |
-| Sessions | Name where bound, DB sessions, RT tabs, current session by connection | `selfConnection` and DB/RT changes to `profileSessions` | Take only the person's name from memory here, keeping session and tab sources intact (not in the code yet — HIL-2704). |
+| Sessions | Name where bound, DB sessions, RT tabs, current session by connection; in chat the name comes from the memory of the person's agent while DB sessions and RT tabs stay with their sources | `selfConnection` and DB/RT changes to `profileSessions` | Name from memory alongside common section state, keeping DB session and RT tab sources intact (built, HIL-2704). |
 | Notifications | DB preferences and addresses, project channels, settings and optional sign-in link | `address` and `hasAddress` in the section snapshot; `allowed` updates through the per-person preference map and `NotificationGroup` | Read preferences and addresses from memory, checking channel availability and the link against the project. Refresh an open section's displayed address and `hasAddress` after a confirmed address change in another tab (not in the code yet — HIL-2705). |
 | Devices | DB push subscriptions including expired rows, notification channel state | `profileDevices` list changes and `NotificationGroup` preference updates | Read personal subscriptions from memory alongside channel state (not in the code yet — HIL-2706). |
 | Agreements | DB acceptances, catalog and date at reply time | `LegalAgreementsGroup` updates state. A change of held or current revision triggers a full refresh of state and texts together. | Apply the current catalog and date to acceptances in memory (not in the code yet — HIL-2707). |
@@ -507,8 +507,8 @@ and the connection's page-handoff identity. These checks limit late answers
 from the previous opening independently of remote worker cleanup.
 Checking continued updates in an open profile
 during a move is (not in the code yet — HIL-2716). An indexed page action has
-no destination without a live subscription to that page. Chat's Overview is the
-first profile page on this route (HIL-2701).
+no destination without a live subscription to that page. Chat's Overview
+(HIL-2701) and Sessions (HIL-2704) are on this route.
 
 When the release reaches the serving worker, release only the old page's
 resources for this connection. Leave other tabs subscribed.
@@ -672,6 +672,7 @@ what landed and point any remaining promise at its implementing leaf.
 | HIL-2699 | [Name and sign-in list sources](#what-a-subscription-reads) of a page the person's agent serves (built). |
 | HIL-2700 | [Second-factor source](#what-a-subscription-reads) of a page the person's agent serves, and one computation for its answers and updates (built). |
 | HIL-2701 | The first [chat subscription](#what-a-subscription-reads), Overview, at the person's agent, its deletion state taken from the memory (built). |
+| HIL-2704 | Chat's [Sessions subscription](#what-a-subscription-reads) at the person's agent, taking the person's name and common section state from memory while keeping durable sessions and live tabs with their sources (built). |
 | HIL-2710 | Route `hilos_link_oauth_start` through the tab's live Ways to sign in subscription in chat to start a provider link (not in the code yet — HIL-2710). |
 | HIL-2711 | Route `hilos_legal_revision_text` through the tab's live Revision history subscription in chat to read the selected text (not in the code yet — HIL-2711). |
 | HIL-2712 | Route `hilos_legal_revision_changes` through the tab's live Revision history subscription in chat to compare with the previous revision (not in the code yet — HIL-2712). |

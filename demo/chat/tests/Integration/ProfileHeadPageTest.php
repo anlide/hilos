@@ -74,6 +74,7 @@ final class ProfileHeadPageTest extends IntegrationTestCase
         HilosDbContext::secondFactorResets,
         HilosDbContext::secondFactorSettings,
     ];
+    private const array PERSON_SERVED_PAGES = [ProfilePage::class, ProfileSessionsPage::class];
 
     private int $userId;
     private int $foreignUserId;
@@ -145,7 +146,10 @@ final class ProfileHeadPageTest extends IntegrationTestCase
     {
         $expected = SecondFactorStateProjector::stateFor($this->userId)->toArray();
         Hilos::$db->forgetLoadedDataForTest();
-        $payload = $this->subscribe(new $pageClass($pageClass === ProfilePage::class ? new UserAgent((string)$this->userId) : new ChatAgent()));
+        $agent = in_array($pageClass, self::PERSON_SERVED_PAGES, true)
+            ? new UserAgent((string)$this->userId)
+            : new ChatAgent();
+        $payload = $this->subscribe(new $pageClass($agent));
         $data = $payload->data;
         self::assertSame(Hilos::hasFeature(HilosFeature::PROFILE_PHOTO), $data[$pageClass::PROFILE_PHOTO_SECTION]);
         self::assertSame($expected, $data[$pageClass::SECOND_FACTOR_SECTION]);
@@ -219,7 +223,9 @@ final class ProfileHeadPageTest extends IntegrationTestCase
         Hilos::$sr = new ChatSignalRouter();
         $subscription = new WebSocketPageSubscribeSignalDTO('profile-head-guest', $pageClass::PAGE);
         Hilos::$sr->subscribeToPage($pageClass::PAGE, $subscription);
-        $agent = $pageClass === ProfilePage::class ? new UsersLibraryAgent() : new ChatAgent();
+        $agent = in_array($pageClass, self::PERSON_SERVED_PAGES, true)
+            ? new UsersLibraryAgent()
+            : new ChatAgent();
         new PageSignalRouter(new HilosPageFactory($agent, Hilos::class), new ActionRouteConfig())
             ->dispatchPageSubscribe($subscription, 'websocket', $pageClass::PAGE);
         $refusal = Hilos::$sr->getNextQueuedSignal();
