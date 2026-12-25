@@ -8,7 +8,10 @@ use Generator;
 use Hilos\Cluster\ClientSignalSink;
 use Hilos\Cluster\Connections\ClusterClientLocation;
 use Hilos\Cluster\Connections\ConnectionOrderResult;
+use Hilos\Cluster\Peer\DTO\PeerDTO;
+use Hilos\Cluster\Peer\DTO\PeerTopicChangeDTO;
 use Hilos\Cluster\Peer\Topic\ConnectionsApplied;
+use Hilos\Cluster\Peer\Topic\ConnectionsChange;
 use Hilos\Cluster\Peer\Topic\ConnectionsOrder;
 use Hilos\Cluster\Peer\Topic\ConnectionsOrderKind;
 use Hilos\Socket\Client\AbstractClient;
@@ -31,6 +34,7 @@ use Hilos\Core\Agent\Daemon\AgentManagerDaemon;
 use Hilos\Core\Agent\Exception\AgentDaemonCreationFailedException;
 use Hilos\Core\Daemon\DaemonManager;
 use Hilos\Core\EventLoop\EventLoop;
+use Hilos\Core\Page\DTO\PageAccessReassessConnectionsSignalData;
 use Hilos\Core\Router\DTO\SignalDTO;
 use Hilos\Core\Router\SignalName;
 use Hilos\Core\Router\SignalRouter;
@@ -118,50 +122,103 @@ final class DaemonManagerPeerPageAccessReassessTest extends TestCase
         self::assertNull(Hilos::$sr->getNextQueuedSignal());
     }
 
+    /**
+     * The last byte of the line on the slower original worker, and no repeat of the order, brings the applied record to its publisher.
+     */
     public function testTheOrderWaitsForEveryOriginalIpcToAcceptTheDelimiter(): void
     {
         $network = new ScriptedPeerNetwork();
+        $loop = new EventLoop();
+        $daemon = null;
         try {
-            $network->addNode('node-a');
-            $network->within('node-a', function (): void {
-                $daemon = new PeerPageAccessReassessTestManager();
-                $workers = new PeerPageAccessReassessTestWorkerServer();
+            $network->addNode('node-b');
+            $network->addNode('node-a', router: new SignalRouter());
+            $workers = new PeerPageAccessReassessTestWorkerServer();
+            $daemon = $network->within('node-a', static fn (): DaemonManager => new PeerPageAccessReassessTestManager());
+            $agents = $daemon->getAgentManagerDaemon();
+            $network->within('node-a', static function () use ($network, $loop, $daemon, $workers, $agents): void {
+                new ReflectionProperty(WorkerServer::class, 'agentManager')->setValue($workers, $agents);
                 $daemon->registerServer($workers);
-                $line = (new WorkerPageAccessReassessConnectionsMessageDTO(['tab-a']))->toJson() . "\n";
-                $first = new ScriptedPeerPipe('node-a', 'first-worker');
-                $second = new ScriptedPeerPipe('node-a', 'second-worker', strlen($line) - 1);
-                $one = $workers->attachScriptedWorker($first, 1, $daemon->getAgentManagerDaemon());
-                $two = $workers->attachScriptedWorker($second, 2, $daemon->getAgentManagerDaemon());
-                $order = new ConnectionsOrder(1, 'node-a', 'local-start', ConnectionsOrderKind::ReassessConnection, 'tab-a');
-                $source = new ConnectionsApplied('node-b', 'remote-start', $order->id);
-
-                $attempt = static function () use ($daemon, $order, $source): ConnectionOrderResult {
-                    $delivery = $daemon->applyConnectionOrder($order, $source, static fn (): bool => true);
-                    foreach ($delivery as $_) {
+                $network->registerMaster('node-a', $daemon);
+                new ReflectionProperty(DaemonManager::class, 'eventLoop')->setValue($daemon, $loop);
+                new ReflectionMethod(DaemonManager::class, 'attachSignalDispatchEventLoop')->invoke($daemon);
+            });
+            foreach (['node-b', 'node-a'] as $node) {
+                $network->within($node, static fn () => Hilos::$cluster->registerClientConnections(new ClusterClientLocation($node)));
+            }
+            $network->within('node-a', static fn () => Hilos::$cluster->registerClientSignalSink($daemon));
+            $settle = static function () use ($network, $daemon): void {
+                $network->within('node-a', static function () use ($daemon): void {
+                    $dispatch = new ReflectionMethod(DaemonManager::class, 'dispatchSignals');
+                    for ($portion = 0; $portion < 32; $portion++) {
+                        $dispatch->invoke($daemon);
                     }
-                    return $delivery->getReturn();
-                };
-                $this->assertSame(ConnectionOrderResult::Deferred, $attempt());
+                });
+                $network->run();
+            };
+            $link = $network->link('node-b', 'node-a');
+            $network->run();
+            $settle();
+
+            $line = (new WorkerPageAccessReassessConnectionsMessageDTO(['tab-a']))->toJson() . "\n";
+            $first = new ScriptedPeerPipe('node-a', 'first-worker');
+            $second = new ScriptedPeerPipe('node-a', 'second-worker', strlen($line) - 1);
+            [$one, $two] = $network->within('node-a', static fn (): array => [
+                $workers->attachScriptedWorker($first, 1, $agents),
+                $workers->attachScriptedWorker($second, 2, $agents),
+            ]);
+            $this->assertFalse($one->hasPendingWrite());
+            $this->assertFalse($two->hasPendingWrite());
+
+            $issuer = $network->server('node-b');
+            $network->within('node-b', static fn () => $issuer->broadcastPageAccessReassess(new SignalDTO(
+                new SignalSource(SignalSource::DAEMON),
+                new SignalType(SignalTypeConstants::PAGE_ACCESS_REASSESS_CONNECTIONS),
+                new SignalName(SignalConstants::PAGE_ACCESS_REASSESS_CONNECTIONS),
+                new PageAccessReassessConnectionsSignalData(['tab-a']),
+            )));
+            $network->run();
+            $settle();
+            $network->within('node-a', static function () use ($one, $two): void {
                 $one->write();
                 $two->write();
-                $this->assertSame($line, $first->acceptorEnd()->read(strlen($line)));
-                $this->assertSame(substr($line, 0, -1), $second->acceptorEnd()->read(strlen($line)));
-
-                $late = new ScriptedPeerPipe('node-a', 'late-worker');
-                $three = $workers->attachScriptedWorker($late, 3, $daemon->getAgentManagerDaemon());
-                $this->assertSame(ConnectionOrderResult::Deferred, $attempt());
-                $this->assertFalse($one->hasPendingWrite());
-                $this->assertFalse($three->hasPendingWrite());
-                $this->assertSame([], $second->acceptorEnd()->deliveredFrames);
-
-                $two->write();
-                $this->assertSame("\n", $second->acceptorEnd()->read(strlen($line)));
-                $this->assertSame(ConnectionOrderResult::Applied, $attempt());
-                $this->assertSame([rtrim($line, "\n")], $first->acceptorEnd()->deliveredFrames);
-                $this->assertSame($first->acceptorEnd()->deliveredFrames, $second->acceptorEnd()->deliveredFrames);
             });
+            $this->assertSame($line, $first->acceptorEnd()->read(strlen($line)));
+            $this->assertSame(substr($line, 0, -1), $second->acceptorEnd()->read(strlen($line)));
+
+            $late = new ScriptedPeerPipe('node-a', 'late-worker');
+            $three = $network->within('node-a', static fn (): WorkerClient => $workers->attachScriptedWorker($late, 3, $agents));
+            $settle();
+            $orders = array_merge(...array_column($this->connectionChanges($link, 'node-b'), 'putOrders'));
+            $this->assertCount(1, $orders);
+            $this->assertSame([], array_merge(...array_column($this->connectionChanges($link, 'node-a'), 'putApplied')));
+            $this->assertFalse($one->hasPendingWrite());
+            $this->assertFalse($three->hasPendingWrite());
+            $this->assertSame([], $second->acceptorEnd()->deliveredFrames);
+
+            $network->within('node-a', $two->write(...));
+            $this->assertSame("\n", $second->acceptorEnd()->read(strlen($line)));
+            $settle();
+            $this->assertEquals(
+                [new ConnectionsApplied('node-b', $issuer->localStart(), $orders[0]->id)],
+                array_merge(...array_column($this->connectionChanges($link, 'node-a'), 'putApplied')),
+            );
+            $this->assertFalse($one->hasPendingWrite());
+            $this->assertFalse($two->hasPendingWrite());
+            $this->assertFalse($three->hasPendingWrite());
+            $this->assertSame([rtrim($line, "\n")], $first->acceptorEnd()->deliveredFrames);
+            $this->assertSame($first->acceptorEnd()->deliveredFrames, $second->acceptorEnd()->deliveredFrames);
         } finally {
-            $network->close();
+            try {
+                if ($daemon !== null) {
+                    $network->within('node-a', static function () use ($daemon): void {
+                        new ReflectionMethod(DaemonManager::class, 'detachSignalDispatchEventLoop')->invoke($daemon);
+                    });
+                }
+            } finally {
+                $loop->close();
+                $network->close();
+            }
         }
     }
 
@@ -596,6 +653,24 @@ final class DaemonManagerPeerPageAccessReassessTest extends TestCase
         } finally {
             $network->close();
         }
+    }
+
+    /**
+     * @param ScriptedPeerPipe $pipe Link between the two nodes
+     * @param string $publisher Node whose publications to read
+     * @return list<ConnectionsChange> Browser connections deltas delivered by the publisher
+     */
+    private function connectionChanges(ScriptedPeerPipe $pipe, string $publisher): array
+    {
+        $changes = [];
+        foreach ($pipe->deliveredFrames($publisher) as $line) {
+            $frame = PeerDTO::fromWire($line);
+            if ($frame instanceof PeerTopicChangeDTO && $frame->change instanceof ConnectionsChange) {
+                $changes[] = $frame->change;
+            }
+        }
+
+        return $changes;
     }
 
     /**
