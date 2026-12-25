@@ -1515,16 +1515,16 @@ final class ChatTopologyRegistryTest extends TestCase
         self::assertSame([ChatTableContext::hilosAnalyticsBrowserSessions => []], Hilos::PAGE_TABLES[PersonPage::PAGE]);
     }
 
-    /** The three indexed profile pages name a person, and Daemon environment pages name a node. */
-    public function testOnlyOverviewSignInSessionsAndDaemonEnvironmentPagesNameAnInstance(): void
+    /** The four indexed profile pages name a person, and Daemon environment pages name a node. */
+    public function testOnlyOverviewSignInSessionsAgreementsAndDaemonEnvironmentPagesNameAnInstance(): void
     {
         $routes = Hilos::getPageAgentIndexRoutes();
         $this->assertSame([
             ProfilePage::PAGE, ProfileSignInPage::PAGE, ProfileSessionsPage::PAGE,
-            DaemonEnvPage::PAGE, DaemonEnvOrphansPage::PAGE,
+            DaemonEnvPage::PAGE, DaemonEnvOrphansPage::PAGE, ProfileAgreementsPage::PAGE,
         ], array_keys($routes));
 
-        foreach ([ProfilePage::PAGE, ProfileSignInPage::PAGE, ProfileSessionsPage::PAGE] as $page) {
+        foreach ([ProfilePage::PAGE, ProfileSignInPage::PAGE, ProfileSessionsPage::PAGE, ProfileAgreementsPage::PAGE] as $page) {
             $this->assertSame(HilosAgentType::HILOS_USER, Hilos::getPageRoutes()[$page]);
             $this->assertSame('session_user', $routes[$page]->source->value);
             $this->assertNull($routes[$page]->param);
@@ -1532,8 +1532,11 @@ final class ChatTopologyRegistryTest extends TestCase
         }
         $this->assertSame([HilosUpload::RT_COLLECTION], ProfilePage::READS_RT);
         $this->assertSame([HilosUpload::RT_COLLECTION], ProfileSessionsPage::READS_RT);
+        $this->assertSame([], ProfileAgreementsPage::READS_RT);
         $this->assertSame([], ProfileSessionsPage::ACTIONS);
         $this->assertSame([], ProfileSessionsPage::SIGNALS);
+        $this->assertSame([], ProfileAgreementsPage::ACTIONS);
+        $this->assertSame([], ProfileAgreementsPage::SIGNALS);
 
         foreach ([DaemonEnvPage::PAGE, DaemonEnvOrphansPage::PAGE] as $page) {
             $this->assertSame('node_param', $routes[$page]->source->value);

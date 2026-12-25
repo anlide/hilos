@@ -151,8 +151,8 @@ facades.
 
 ### Profile Page Registrations
 
-The framework profile has nine page types. Chat's Overview, Ways to sign in
-and Sessions are served by the person's own agent. All three set
+The framework profile has nine page types. Chat's Overview, Ways to sign in,
+Sessions and Agreements are served by the person's own agent. All four set
 `SUBSCRIPTION_AGENT_INDEX` to use `SESSION_USER`, with the users library as the
 fallback. Every other current profile page subscription uses its demo's shared
 agent type and has no per-person `SUBSCRIPTION_AGENT_INDEX`.
@@ -163,7 +163,7 @@ pages. These 13 demo registrations total 61 profile page subscriptions.
 
 | Demo | Registered profile pages | Count | `SelfConnectionBrowserData` pages | Planned move to the person's agent |
 |---|---|---:|---|---|
-| chat | Overview; Ways to sign in; Notifications; Sessions; Devices; Security; Agreements; Revision history; Your data | 9 | Overview; Sessions | Overview (built, HIL-2701)<br>Ways to sign in (built, HIL-2702)<br>Security (not in the code yet — HIL-2703)<br>Sessions (built, HIL-2704)<br>Notifications (not in the code yet — HIL-2705)<br>Devices (not in the code yet — HIL-2706)<br>Agreements (not in the code yet — HIL-2707)<br>Revision history (not in the code yet — HIL-2708)<br>Your data (not in the code yet — HIL-2709) |
+| chat | Overview; Ways to sign in; Notifications; Sessions; Devices; Security; Agreements; Revision history; Your data | 9 | Overview; Sessions | Overview (built, HIL-2701)<br>Ways to sign in (built, HIL-2702)<br>Security (not in the code yet — HIL-2703)<br>Sessions (built, HIL-2704)<br>Notifications (not in the code yet — HIL-2705)<br>Devices (not in the code yet — HIL-2706)<br>Agreements (built, HIL-2707)<br>Revision history (not in the code yet — HIL-2708)<br>Your data (not in the code yet — HIL-2709) |
 | pmd | Overview; Ways to sign in; Notifications; Sessions; Devices; Security; Agreements; Your data | 8 | Overview; Sessions | Move each listed page subscription (not in the code yet — HIL-2713) |
 | concert-tickets | Overview; Ways to sign in; Notifications; Sessions; Security; Agreements; Your data | 7 | Overview; Sessions | Move each listed page subscription (not in the code yet — HIL-2713) |
 | polls | Overview; Ways to sign in; Sessions; Security; Agreements; Revision history; Your data | 7 | Overview; Sessions | Move each listed page subscription (not in the code yet — HIL-2713) |

@@ -6,15 +6,21 @@ namespace Demo\Chat\Browser;
 
 use Demo\Chat\Core\Router\DTO\SelfConnectionSignalData;
 use Demo\Chat\Hilos;
+use Demo\Chat\Pages\Hilos\ProfileAgreementsPage;
 use Demo\Chat\Tables\ChatTableContext;
+use Hilos\Constants\HilosAgentType;
 use Hilos\Core\Browser\Context\BrowserContext;
 use Hilos\Core\Browser\Context\ConnectionIdentity;
 use Hilos\Core\Page\Exception\PageInternalErrorException;
 use Hilos\Core\Router\TableViewportSubscription;
+use Hilos\Core\Source\SourceChange;
+use Hilos\Core\Table\Mutation\TableMutationType;
+use Hilos\Database\Context\HilosDbContext;
 use Hilos\HilosException;
 use Hilos\Runtime\Exception\Rt\RtCollectionNotFoundException;
 use Hilos\Runtime\Exception\Actions\RtActionsStateCollectionNullException;
 use Hilos\Runtime\Exception\Rt\RtCollectionNotReadableException;
+use Hilos\Users\Agent\UserProfileMemory;
 
 /**
  * Chat demo browser-facing context.
@@ -124,6 +130,58 @@ final class ChatBrowserContext extends BrowserContext
         } catch (RtCollectionNotFoundException) {
             return ConnectionIdentity::resolved(null);
         }
+    }
+
+    /**
+     * Re-sends the personal legal agreements page when a legal acceptance fact may change its owner's state.
+     *
+     * @param string $page Page name from the subscription mirror
+     * @param string $acceptKey Subscriber connection whose session and serving agent must agree
+     * @param SourceChange $change Grouped DB or RT fact
+     * @return bool Whether the agreements page needs a new full answer
+     * @throws RtActionsStateCollectionNullException When runtime connection state is unavailable
+     * @throws RtCollectionNotReadableException When the runtime connections collection is unreadable
+     */
+    protected function observesOwnPageChange(string $page, string $acceptKey, SourceChange $change): bool
+    {
+        if (
+            $page !== ProfileAgreementsPage::PAGE
+            || !$change->isDb()
+            || $change->sourceKey !== HilosDbContext::legalAcceptances
+        ) {
+            return false;
+        }
+
+        $subscription = Hilos::$sr?->pageSubscription($acceptKey);
+        if ($subscription?->page !== $page) {
+            return false;
+        }
+
+        try {
+            $connection = Hilos::$rt?->connections[$acceptKey];
+        } catch (RtCollectionNotFoundException) {
+            return false;
+        }
+
+        if ($connection === null || $connection->staleSince() !== null || $connection->userId === null) {
+            return false;
+        }
+
+        $userId = $connection->userId;
+        if (
+            $subscription->agentType !== HilosAgentType::HILOS_USER
+            || $subscription->agentIndex !== (string)$userId
+        ) {
+            return false;
+        }
+
+        if ($change->mutationType === TableMutationType::Clear) {
+            return true;
+        }
+
+        $people = UserProfileMemory::peopleNamed($change->row, $change->previous);
+
+        return $people === [] || in_array($userId, $people, true);
     }
 
     /**

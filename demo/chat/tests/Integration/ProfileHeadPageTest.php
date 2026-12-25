@@ -74,7 +74,11 @@ final class ProfileHeadPageTest extends IntegrationTestCase
         HilosDbContext::secondFactorResets,
         HilosDbContext::secondFactorSettings,
     ];
-    private const array PERSON_SERVED_PAGES = [ProfilePage::class, ProfileSessionsPage::class];
+    private const array PERSON_SERVED_PAGES = [
+        ProfilePage::class,
+        ProfileSessionsPage::class,
+        ProfileAgreementsPage::class,
+    ];
 
     private int $userId;
     private int $foreignUserId;
@@ -204,7 +208,7 @@ final class ProfileHeadPageTest extends IntegrationTestCase
             self::assertArrayHasKey(ProfileNotificationsPage::ADDRESS_SECTION, $data);
         } elseif ($pageClass === ProfileAgreementsPage::class) {
             self::assertArrayHasKey(LegalAgreementsProjector::TEXTS_SECTION, $data);
-            self::assertContains(LegalAgreementsGroup::forUser($this->userId), $this->joins);
+            self::assertNotContains(LegalAgreementsGroup::forUser($this->userId), $this->joins);
         } elseif ($pageClass === ProfileAgreementsHistoryPage::class) {
             self::assertArrayHasKey(LegalAgreementsProjector::REVISIONS_SECTION, $data);
             self::assertContains(LegalAgreementsGroup::forUser($this->userId), $this->joins);

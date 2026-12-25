@@ -820,6 +820,52 @@ final class UserProfileMemoryTest extends TestCase
         });
     }
 
+    /** Another person gets null without a read; the owner's acceptances come from memory, empty included, and admission refusals keep their type. */
+    public function testProfileLegalAcceptancesUsesOwnerMemoryAndSkipsAnotherPerson(): void
+    {
+        $person = $this->profileRow(User::class, 41, 41);
+        $acceptance = $this->profileRow(LegalAcceptance::class, 101, 41);
+        $merge = $this->profileRow(UserMerge::class, 41, 41);
+        $rows = new ArrayObject([
+            HilosDbContext::users => [$person],
+            HilosDbContext::legalAcceptances => [$acceptance],
+        ]);
+        $reads = new ArrayObject();
+        $epochs = new ArrayObject();
+
+        $this->withProfileCollections($this->recordedCollections($rows, $reads, $epochs), static function () use (
+            $rows, $reads, $epochs, $acceptance, $merge,
+        ): void {
+            $agent = new ProfileMemoryUnitUserAgent('41');
+
+            self::assertNull($agent->profileLegalAcceptances(42));
+            self::assertSame([], self::taken($reads));
+
+            self::assertSame([$acceptance], $agent->profileLegalAcceptances(41));
+            self::assertSame([...self::ADMISSION, [HilosDbContext::legalAcceptances, 41]], self::taken($reads));
+
+            self::assertSame([$acceptance], $agent->profileLegalAcceptances(41));
+            self::assertSame([], self::taken($reads));
+
+            $rows[HilosDbContext::legalAcceptances] = [];
+            $epochs[HilosDbContext::legalAcceptances] = 1;
+            self::assertSame([], $agent->profileLegalAcceptances(41));
+            self::assertSame([[HilosDbContext::legalAcceptances, 41]], self::taken($reads));
+
+            self::assertSame([], $agent->profileLegalAcceptances(41));
+            self::assertSame([], self::taken($reads));
+
+            $rows[HilosDbContext::userMerges] = [$merge];
+            $epochs[HilosDbContext::userMerges] = 1;
+            try {
+                $agent->profileLegalAcceptances(41);
+                self::fail('A merged person must not read legal acceptances');
+            } catch (ValidationException) {
+                self::assertSame([self::ADMISSION[0], self::ADMISSION[1]], self::taken($reads));
+            }
+        });
+    }
+
     /**
      * @template T of DbItem
      * @param class-string<T> $class View type to stand in for a loaded row

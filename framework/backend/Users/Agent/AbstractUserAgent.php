@@ -122,6 +122,7 @@ use Hilos\Database\View\Item\AccountOperationAssignment;
 use Hilos\Database\View\Item\AccountOperation;
 use Hilos\Database\View\Item\AccountOperationResult;
 use Hilos\Database\View\Item\DbItem;
+use Hilos\Database\View\Item\LegalAcceptance;
 use Hilos\Database\View\Item\UserRename;
 use Hilos\Files\HilosFiles;
 use Hilos\Hilos;
@@ -257,8 +258,9 @@ use Throwable;
  * Creating an enrolment, a set of backup codes or a removal stays with its existing library.
  * To a page it serves the agent hands over the person's ways of signing in, passkeys and own row
  * from its {@see UserProfileMemory} ({@see ownedSourceItems()}, HIL-2699), the second-factor
- * section computed from the same memory ({@see profileSecondFactorState()}, HIL-2700), and the
- * account deletion state chosen from it ({@see profileAccountDeletionState()}, HIL-2701).
+ * section computed from the same memory ({@see profileSecondFactorState()}, HIL-2700), the
+ * account deletion state chosen from it ({@see profileAccountDeletionState()}, HIL-2701), and the
+ * legal acceptances retained in it ({@see profileLegalAcceptances()}, HIL-2707).
  *
  * The agent follows the state of its person (HIL-1939). Open: every frame is served. Erasure
  * begun - the person's deletion request is marked started, the first step of the agent's part in
@@ -719,6 +721,30 @@ abstract class AbstractUserAgent extends AbstractAgent implements BrowserSourceO
 
         try {
             return AccountDeletionStateProjector::fromProfile($this->profileMemory());
+        } catch (JsonException $failure) {
+            throw new InvalidJsonException('Saved merge proofs of the person must contain valid JSON.', previous: $failure);
+        }
+    }
+
+    /**
+     * Answers the legal acceptances of the person from the profile memory.
+     *
+     * Whose acceptances are asked for is settled first: another person's is null, with no memory
+     * built and no admission asked. A refusal of the admission or a failed read keeps its type.
+     *
+     * @param int $userId Person whose legal acceptances the page shows
+     * @return ?list<LegalAcceptance> All acceptances of the person in acceptance-time, then id order; null for another person
+     * @throws InvalidJsonException When the preparation proofs of an unresolved merge cannot be decoded
+     * @throws HilosException When the admission refuses the person, or the person's legal acceptances cannot be read
+     */
+    public function profileLegalAcceptances(int $userId): ?array
+    {
+        if ($userId !== $this->userId) {
+            return null;
+        }
+
+        try {
+            return $this->profileMemory()->legalAcceptances();
         } catch (JsonException $failure) {
             throw new InvalidJsonException('Saved merge proofs of the person must contain valid JSON.', previous: $failure);
         }

@@ -16,8 +16,14 @@ use Hilos\HilosException;
 use Hilos\Legal\LegalAgreementsGroup;
 use Hilos\Legal\LegalAgreementsProjector;
 use Hilos\Legal\LegalStandingResolver;
+use Hilos\Users\Agent\AbstractUserAgent;
 
-/** Authenticated personal legal acceptance state (HIL-498). */
+/**
+ * Authenticated personal legal acceptance state (HIL-498), served by the person's own agent or by the project's shared one.
+ *
+ * The person's agent supplies one full acceptance list from its memory for both state and texts
+ * (HIL-2707); a shared agent reads them through the projector wrappers.
+ */
 abstract class AbstractHilosProfileAgreementsPage extends AbstractHilosProfileSectionPage
 {
     public const string PAGE = HilosPageConstants::HILOS_PROFILE_AGREEMENTS;
@@ -31,10 +37,14 @@ abstract class AbstractHilosProfileAgreementsPage extends AbstractHilosProfileSe
     public const array READS_DB = [...parent::READS_DB, HilosDbContext::legalAcceptances];
 
     /**
+     * Answers the subscription with both legal sections of the person behind the connection.
+     *
+     * A refusal of the person's agent is the page's refusal: the acceptances are not read around it.
+     *
      * @param string $acceptKey Subscribing connection
      * @param PageRouteParams $params Route parameters, unused
      * @return ?PagePayload Personal state and the page's legal section
-     * @throws HilosException When the catalog, text or acceptance read fails
+     * @throws HilosException When the person's agent refuses the read, or the catalog, text or acceptance read fails
      */
     protected function buildProfilePagePayload(string $acceptKey, PageRouteParams $params): ?PagePayload
     {
@@ -43,6 +53,13 @@ abstract class AbstractHilosProfileAgreementsPage extends AbstractHilosProfileSe
             return null;
         }
         $today = LegalStandingResolver::today();
+        $acceptances = $this->agent instanceof AbstractUserAgent ? $this->agent->profileLegalAcceptances($userId) : null;
+        if ($acceptances !== null) {
+            return new PagePayload(data: [
+                LegalAgreementsProjector::SECTION => LegalAgreementsProjector::stateFromAcceptances($acceptances, $today)->toArray(),
+                LegalAgreementsProjector::TEXTS_SECTION => LegalAgreementsProjector::textsFromAcceptances($acceptances, $today),
+            ]);
+        }
 
         return new PagePayload(data: [
             LegalAgreementsProjector::SECTION => LegalAgreementsProjector::stateFor($userId, $today)->toArray(),

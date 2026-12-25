@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Demo\Chat\Tests\Integration;
 
+use Demo\Chat\Agents\Hilos\UsersLibraryAgent;
 use Demo\Chat\Browser\Data\SelfConnectionBrowserData;
 use Demo\Chat\Browser\List\ProfileSessionsBrowserList;
 use Demo\Chat\Constants\ConnectionRuntimeConstants;
@@ -12,6 +13,7 @@ use Demo\Chat\Core\Router\DTO\SelfConnectionSignalData;
 use Demo\Chat\Database\ChatDbContext;
 use Demo\Chat\Files\ChatAttachmentUploadTarget;
 use Demo\Chat\Hilos;
+use Demo\Chat\Pages\Hilos\ProfileAgreementsPage;
 use Demo\Chat\Pages\Hilos\ProfilePage;
 use Demo\Chat\Pages\Hilos\ProfileSessionsPage;
 use Demo\Chat\Pages\Hilos\ProfileSignInPage;
@@ -20,11 +22,13 @@ use Demo\Chat\Runtime\View\Context\ChatRtContext;
 use Demo\Chat\Tests\Fixtures\ChatDatabaseReader;
 use Demo\Chat\Tests\Fixtures\ChatPageRuntime;
 use Hilos\Auth\AccountDeletion\AccountDeletionGroup;
+use Hilos\Auth\Library\DTO\LegalAcceptActionDTO;
 use Hilos\Auth\SecondFactor\SecondFactorGroup;
 use Hilos\Auth\SecondFactor\SecondFactorStateProjector;
 use Hilos\Auth\Session\SessionToken;
 use Hilos\Auth\WebAuthn\PasskeyAlgorithm;
 use Hilos\Constants\HilosAgentType;
+use Hilos\Constants\HilosSignalConstants;
 use Hilos\Constants\HttpConstants;
 use Hilos\Constants\SignalTypeConstants;
 use Hilos\Core\Agent\AgentManager;
@@ -49,6 +53,7 @@ use Hilos\Core\Router\WebSocketSignalData;
 use Hilos\Core\Source\Interest\SourceConsumer;
 use Hilos\Core\Source\Interest\SourceInterestRegistry;
 use Hilos\Core\Source\SourceChange;
+use Hilos\Core\Sync\DTO\DbSyncCreatedSignalData;
 use Hilos\Core\Sync\DTO\DbSyncUpdatedSignalData;
 use Hilos\Core\Sync\DTO\RtSyncCreatedSignalData;
 use Hilos\Core\Sync\DTO\RtSyncDeletedSignalData;
@@ -58,6 +63,7 @@ use Hilos\Core\TruthSource\TruthSourceRegistry;
 use Hilos\Database\Context\HilosDbContext;
 use Hilos\Database\Database;
 use Hilos\Database\DbSyncAdmission;
+use Hilos\Database\Entity\Item\LegalAcceptance as EntityLegalAcceptance;
 use Hilos\Database\Entity\Item\Session as EntitySession;
 use Hilos\Database\Identity\IdentityType;
 use Hilos\Database\Object\Item\Identity;
@@ -65,6 +71,10 @@ use Hilos\Database\Object\Item\PasskeyCredential;
 use Hilos\Database\Object\Item\Session;
 use Hilos\Database\Object\Item\User;
 use Hilos\Database\Pages\PageCatalogConstants;
+use Hilos\Legal\LegalAgreementsProjector;
+use Hilos\Legal\LegalDocument;
+use Hilos\Legal\LegalSettings;
+use Hilos\Legal\LegalStandingResolver;
 use Hilos\Pages\Profile\HilosProfileIdentitiesBrowserList;
 use Hilos\Runtime\State\Item\HilosUpload;
 use Hilos\Runtime\Stream\RtSyncStreamChannel;
@@ -73,6 +83,7 @@ use Hilos\Socket\WebSocket\DTO\WebSocketPageSubscribeSignalDTO;
 use Hilos\Socket\WebSocket\DTO\WebSocketPageUnsubscribeSignalDTO;
 use Hilos\Socket\Worker\DTO\AgentStartDTO;
 use Hilos\Socket\Worker\DTO\DaemonAgentMessageDTO;
+use Hilos\Socket\Worker\DTO\WorkerDbSyncCreatedMessageDTO;
 use Hilos\Socket\Worker\DTO\WorkerDbSyncUpdatedMessageDTO;
 use Hilos\Socket\Worker\DTO\WorkerRtSyncStreamDTO;
 use Hilos\Socket\Worker\DTO\WorkerSourceInterestDTO;
@@ -391,6 +402,56 @@ abstract class ChatProfilePageOwnerEnvironment extends RollbackIntegrationTestCa
             new DbSyncUpdatedSignalData(ChatDbContext::sessions, (string)$sessionId, $row, previous: $previous),
         ));
         $this->endTick();
+    }
+
+    /**
+     * Delivers a committed legal acceptance creation fact to the worker and flushes open pages.
+     *
+     * @param int $acceptanceId Created legal acceptance primary key
+     * @param int $userId Person who accepted the revision
+     * @param string $document Accepted document key
+     * @param string $revisionId Accepted revision id
+     * @param int $acceptedAt Acceptance moment in UTC milliseconds
+     */
+    protected function hearLegalAcceptanceCreated(
+        int $acceptanceId,
+        int $userId,
+        string $document,
+        string $revisionId,
+        int $acceptedAt,
+    ): void {
+        $this->receive(new WorkerDbSyncCreatedMessageDTO(new DbSyncCreatedSignalData(
+            HilosDbContext::legalAcceptances,
+            (string)$acceptanceId,
+            [
+                EntityLegalAcceptance::id => $acceptanceId,
+                EntityLegalAcceptance::user_id => $userId,
+                EntityLegalAcceptance::document => $document,
+                EntityLegalAcceptance::revision_id => $revisionId,
+                EntityLegalAcceptance::accepted_at => $acceptedAt,
+            ],
+        )));
+        $this->endTick();
+    }
+
+    /**
+     * Inserts one legal acceptance row before agents load the person's acceptance set.
+     *
+     * @param int $userId Person holding the revision
+     * @param LegalDocument $document Declared legal document
+     * @param string $revisionId Declared revision id
+     * @param int $acceptedAt Acceptance moment in UTC milliseconds
+     */
+    protected static function seedLegalAcceptance(
+        int $userId,
+        LegalDocument $document,
+        string $revisionId,
+        int $acceptedAt,
+    ): void {
+        Database::sql(
+            'INSERT INTO hilos_legal_acceptance (user_id, document, revision_id, accepted_at) VALUES (?, ?, ?, ?)',
+            [$userId, $document->value, $revisionId, $acceptedAt],
+        );
     }
 
     /**
@@ -1202,34 +1263,215 @@ final class ChatProfilePageOwnerIntegrationTest extends ChatProfilePageOwnerEnvi
     }
 
     /**
-     * @param PageResponseSignalData|PageSubscriptionErrorSignalData $frame Frame addressed to one tab
-     * @param int $userId Person whose sign-in methods the frame carries
-     * @param ?array<string, mixed> $commonData Common profile data expected in a full answer
-     * @return array<string, mixed> Slots in the person's projected sign-in list item
+     * Two active tabs of one owner receive one consistent full Agreements answer after an ordinary
+     * acceptance command and its committed DB-sync fact; a leaving subscription and a foreign tab
+     * receive nothing, and warm repeats before and after the change read no legal_acceptances rows.
      */
-    private static function signInSlots(
-        PageResponseSignalData|PageSubscriptionErrorSignalData $frame,
-        int $userId,
-        ?array $commonData = null,
-    ): array {
-        self::assertInstanceOf(PageResponseSignalData::class, $frame);
-        self::assertSame(ProfileSignInPage::PAGE, $frame->pageKey);
-        $payload = PageResponseSignalData::fromArray($frame->toArray())->payload;
-        if ($commonData !== null) {
-            self::assertSame($commonData, array_intersect_key($payload->data, $commonData));
-            self::assertSame(ProfilePage::PAGE, $payload->data[PageCatalogConstants::WIRE_PAGE_HEAD_OWNER]['page'] ?? null);
-        } else {
-            self::assertSame([], array_intersect(array_keys($payload->data), [
-                ProfileSignInPage::PROFILE_PHOTO_SECTION,
-                ProfileSignInPage::SECOND_FACTOR_SECTION,
-                PageCatalogConstants::WIRE_PAGE_HEAD_OWNER,
-            ]), 'Live list delivery does not include the full profile data');
-        }
-        $items = $payload->lists[HilosProfileIdentitiesBrowserList::LIST][PagePayload::items];
-        self::assertCount(1, $items);
-        self::assertSame($userId, $items[0][PagePayload::itemKey]);
+    public function testAgreementsLiveAcceptanceUpdatesActiveTabsAndRebuildsMemoryWithoutRereads(): void
+    {
+        $userId = self::person('Alex');
+        $foreignUserId = self::person('Foreign');
+        self::seedLegalAcceptance($userId, LegalDocument::TERMS, '2026-09-27', 1767312000000);
+        self::seedLegalAcceptance($userId, LegalDocument::PRIVACY, '2026-09-17', 1767312000000);
+        self::seedLegalAcceptance($foreignUserId, LegalDocument::TERMS, '2026-09-17', 1767225600000);
 
-        return $items[0][PagePayload::slots];
+        $this->connect(self::FIRST, $userId);
+        $this->connect(self::SECOND, $userId);
+        $this->connect(self::EXTRA_TAB, $userId);
+        $this->connect(self::FOREIGN_TAB, $foreignUserId);
+
+        $owner = $this->startOwner($userId, ProfileAgreementsPage::PAGE);
+        $foreignOwner = $this->startOwner($foreignUserId, ProfileAgreementsPage::PAGE);
+        $library = $this->startOwner(null, ProfileAgreementsPage::PAGE);
+        $this->takeFrames();
+
+        $this->subscribe($owner, self::FIRST, ProfileAgreementsPage::PAGE);
+        $firstInitial = $this->takeFrames();
+        self::assertSame([self::FIRST], array_keys($firstInitial));
+        self::assertSame([self::FIRST => [SecondFactorGroup::forUser($userId)]], $this->joins);
+        $firstPayload = self::agreementsPayload($firstInitial[self::FIRST]);
+        $today = LegalStandingResolver::today();
+        self::assertSame(
+            LegalAgreementsProjector::stateFor($userId, $today)->toArray(),
+            $firstPayload->data[LegalAgreementsProjector::SECTION],
+        );
+        self::assertSame(
+            LegalAgreementsProjector::textsFor($userId, $today),
+            $firstPayload->data[LegalAgreementsProjector::TEXTS_SECTION],
+        );
+        self::assertSame('2026-09-27', $firstPayload->data[LegalAgreementsProjector::SECTION]['documents'][0]['held']['revisionId']);
+        self::assertSame('2026-10-01', $firstPayload->data[LegalAgreementsProjector::SECTION]['documents'][0]['current']['revisionId']);
+        self::assertNotNull($firstPayload->data[LegalAgreementsProjector::TEXTS_SECTION]['documents'][0]['held']);
+        self::assertNotEmpty($firstPayload->data[LegalAgreementsProjector::TEXTS_SECTION]['documents'][0]['changes']);
+
+        // Warm owner memory answers a second tab of the same owner with zero database reads.
+        self::assertSame(
+            0,
+            self::selectsOf(fn () => $this->subscribe($owner, self::SECOND, ProfileAgreementsPage::PAGE)),
+            'Warm owner serves a second agreements tab without querying legal_acceptances',
+        );
+        $secondInitial = $this->takeFrames();
+        self::assertSame([self::SECOND], array_keys($secondInitial));
+        self::assertSame([self::SECOND => [SecondFactorGroup::forUser($userId)]], $this->joins);
+        self::assertSame(
+            $firstPayload->data[LegalAgreementsProjector::SECTION],
+            self::agreementsPayload($secondInitial[self::SECOND])->data[LegalAgreementsProjector::SECTION],
+        );
+        self::assertSame(
+            $firstPayload->data[LegalAgreementsProjector::TEXTS_SECTION],
+            self::agreementsPayload($secondInitial[self::SECOND])->data[LegalAgreementsProjector::TEXTS_SECTION],
+        );
+
+        // Subscribe a third tab of the same owner and release it, plus a foreign owner's active tab.
+        $this->subscribe($owner, self::EXTRA_TAB, ProfileAgreementsPage::PAGE);
+        self::assertSame([self::EXTRA_TAB], array_keys($this->takeFrames()));
+        $this->unsubscribe($owner, self::EXTRA_TAB, ProfileAgreementsPage::PAGE);
+
+        $this->subscribe($foreignOwner, self::FOREIGN_TAB, ProfileAgreementsPage::PAGE);
+        $foreignInitial = $this->takeFrames();
+        self::assertSame([self::FOREIGN_TAB], array_keys($foreignInitial));
+        $foreignTerms = self::agreementsPayload($foreignInitial[self::FOREIGN_TAB])
+            ->data[LegalAgreementsProjector::SECTION]['documents'][0];
+        self::assertSame('2026-09-17', $foreignTerms['held']['revisionId']);
+
+        // Accept the current Terms revision through the ordinary UsersLibraryAgent action.
+        $libraryAgent = $this->agents->getAgent($library);
+        self::assertInstanceOf(UsersLibraryAgent::class, $libraryAgent);
+        ExecutionContext::run(
+            new ExecutionFrame(agentId: $library, acceptKey: self::FIRST),
+            static fn () => $libraryAgent->onAgentAction(
+                self::FIRST,
+                HilosSignalConstants::HILOS_LEGAL_ACCEPT,
+                new LegalAcceptActionDTO([LegalDocument::TERMS->value => '2026-10-01']),
+            ),
+        );
+        self::assertSame([], $this->takeFrames(), 'Group publication alone emits no page_response on the owner-backed page');
+
+        $accepted = Hilos::$db->legalAcceptances->findOne($userId, LegalDocument::TERMS, '2026-10-01');
+        self::assertNotNull($accepted);
+        self::assertNotNull($accepted->id);
+
+        // Deliver the committed DB-sync fact to the worker and flush open pages.
+        $this->hearLegalAcceptanceCreated(
+            $accepted->id,
+            $userId,
+            LegalDocument::TERMS->value,
+            '2026-10-01',
+            $accepted->acceptedAt,
+        );
+
+        $updated = $this->takeFrames();
+        self::assertSame([self::FIRST, self::SECOND], array_keys($updated));
+        self::assertSame([
+            self::FIRST => [SecondFactorGroup::forUser($userId)],
+            self::SECOND => [SecondFactorGroup::forUser($userId)],
+        ], $this->joins);
+
+        $afterToday = LegalStandingResolver::today();
+        $expectedState = LegalAgreementsProjector::stateFor($userId, $afterToday)->toArray();
+        $expectedTexts = LegalAgreementsProjector::textsFor($userId, $afterToday);
+        foreach ([self::FIRST, self::SECOND] as $tab) {
+            $payload = self::agreementsPayload($updated[$tab]);
+            self::assertSame($expectedState, $payload->data[LegalAgreementsProjector::SECTION]);
+            self::assertSame($expectedTexts, $payload->data[LegalAgreementsProjector::TEXTS_SECTION]);
+            $termsState = $payload->data[LegalAgreementsProjector::SECTION]['documents'][0];
+            $termsTexts = $payload->data[LegalAgreementsProjector::TEXTS_SECTION]['documents'][0];
+            self::assertSame('covered', $termsState['standing']);
+            self::assertNull($termsState['deadline']);
+            self::assertSame('2026-10-01', $termsState['held']['revisionId']);
+            self::assertSame($accepted->acceptedAt, $termsState['acceptedAt']);
+            self::assertSame(['2026-09-27', '2026-10-01'], array_column($termsState['accepted'], 'revisionId'));
+            self::assertNull($termsTexts['held']);
+            self::assertSame([], $termsTexts['changes']);
+        }
+
+        // After rebuilding owner memory during the live resend, a new answer reads no legal_acceptances rows.
+        self::assertSame(
+            0,
+            self::selectsOf(fn () => $this->subscribe($owner, self::EXTRA_TAB, ProfileAgreementsPage::PAGE)),
+            'Rebuilt owner memory answers a follow-up agreements subscription without reading legal_acceptances',
+        );
+        $followUp = $this->takeFrames();
+        self::assertSame([self::EXTRA_TAB], array_keys($followUp));
+        self::assertSame($expectedState, self::agreementsPayload($followUp[self::EXTRA_TAB])->data[LegalAgreementsProjector::SECTION]);
+        self::assertSame($expectedTexts, self::agreementsPayload($followUp[self::EXTRA_TAB])->data[LegalAgreementsProjector::TEXTS_SECTION]);
+        self::assertSame(HilosAgentType::HILOS_USER, Hilos::$sr->pageSubscription(self::FOREIGN_TAB)?->agentType);
+        self::assertSame((string)$foreignUserId, Hilos::$sr->pageSubscription(self::FOREIGN_TAB)?->agentIndex);
+    }
+
+    /**
+     * A guest on Agreements is refused with 401 at the users library, a frozen owner still sees their
+     * own agreements (OPEN_WHILE_FROZEN), and switching the tab's account hands over to the next owner's set.
+     */
+    public function testAgreementsRefusesGuestServesFrozenOwnerAndSwitchesAccountSetOnHandoff(): void
+    {
+        $frozenUser = self::person('Alex');
+        $otherUser = self::person('Robin');
+        self::seedLegalAcceptance($frozenUser, LegalDocument::TERMS, '2026-09-17', 1767225600000);
+        self::seedLegalAcceptance($otherUser, LegalDocument::TERMS, '2026-10-01', 1767398400000);
+        self::seedLegalAcceptance($otherUser, LegalDocument::PRIVACY, '2026-12-22', 1767398400000);
+
+        self::assertSame(LegalSettings::REFUSAL_FREEZE, LegalSettings::refusal());
+        self::assertTrue(AccountStandingResolver::isFrozen($frozenUser));
+        self::assertFalse(AccountStandingResolver::isFrozen($otherUser));
+
+        $this->connect(self::FIRST, null);
+        $library = $this->startOwner(null, ProfileAgreementsPage::PAGE);
+        self::assertSame(HilosAgentType::HILOS_USERS_LIBRARY, $library);
+        $this->takeFrames();
+
+        $this->subscribe($library, self::FIRST, ProfileAgreementsPage::PAGE);
+        $this->assertRefusedGuest(ProfileAgreementsPage::PAGE);
+        self::assertSame([$library], array_keys($this->agents->getAgents()));
+
+        $ofFrozen = $this->startOwner($frozenUser, ProfileAgreementsPage::PAGE);
+        $ofOther = $this->startOwner($otherUser, ProfileAgreementsPage::PAGE);
+        $this->takeFrames();
+
+        // Signing in as a frozen person hands Agreements to their own agent and serves their set.
+        $this->bindFirst($frozenUser);
+        $this->handoff($library, $ofFrozen, ProfileAgreementsPage::PAGE);
+        $frozenFrames = $this->takeFrames();
+        self::assertSame([self::FIRST], array_keys($frozenFrames));
+        self::assertSame([self::FIRST => [SecondFactorGroup::forUser($frozenUser)]], $this->joins);
+        $this->assertServedBy(HilosAgentType::HILOS_USER, (string)$frozenUser, ProfileAgreementsPage::PAGE);
+
+        $frozenPayload = self::agreementsPayload($frozenFrames[self::FIRST]);
+        $frozenDocs = $frozenPayload->data[LegalAgreementsProjector::SECTION]['documents'];
+        self::assertSame('lapsed', $frozenDocs[0]['standing']);
+        self::assertSame('2026-09-17', $frozenDocs[0]['held']['revisionId']);
+        self::assertSame('none', $frozenDocs[1]['standing']);
+        self::assertNull($frozenDocs[1]['held']);
+        self::assertNotNull($frozenPayload->data[LegalAgreementsProjector::TEXTS_SECTION]['documents'][0]['held']);
+        self::assertNotEmpty($frozenPayload->data[LegalAgreementsProjector::TEXTS_SECTION]['documents'][0]['changes']);
+
+        // Switching the same tab to another account hands over to the new owner and isolates the previous set.
+        $this->bindFirst($otherUser);
+        $this->handoff($ofFrozen, $ofOther, ProfileAgreementsPage::PAGE);
+        $otherFrames = $this->takeFrames();
+        self::assertSame([self::FIRST], array_keys($otherFrames));
+        self::assertSame([self::FIRST => [SecondFactorGroup::forUser($otherUser)]], $this->joins);
+        $this->assertServedBy(HilosAgentType::HILOS_USER, (string)$otherUser, ProfileAgreementsPage::PAGE);
+
+        $otherPayload = self::agreementsPayload($otherFrames[self::FIRST]);
+        $otherDocs = $otherPayload->data[LegalAgreementsProjector::SECTION]['documents'];
+        self::assertSame('covered', $otherDocs[0]['standing']);
+        self::assertSame('2026-10-01', $otherDocs[0]['held']['revisionId']);
+        self::assertSame('covered', $otherDocs[1]['standing']);
+        self::assertSame('2026-12-22', $otherDocs[1]['held']['revisionId']);
+        self::assertNull($otherPayload->data[LegalAgreementsProjector::TEXTS_SECTION]['documents'][0]['held']);
+        self::assertSame([], $otherPayload->data[LegalAgreementsProjector::TEXTS_SECTION]['documents'][0]['changes']);
+        self::assertNull($otherPayload->data[LegalAgreementsProjector::TEXTS_SECTION]['documents'][1]['held']);
+        self::assertSame([], $otherPayload->data[LegalAgreementsProjector::TEXTS_SECTION]['documents'][1]['changes']);
+
+        // A later acceptance fact for the previous account never reaches the switched tab.
+        $this->hearLegalAcceptanceCreated(999999, $frozenUser, LegalDocument::TERMS->value, '2026-10-01', 1767484800000);
+        self::assertSame([], $this->takeFrames(), 'The previous account is heard no more after handoff');
+
+        // Signing out hands the page back to the users library and refuses the guest with 401.
+        $this->bindFirst(null);
+        $this->handoff($ofOther, $library, ProfileAgreementsPage::PAGE);
+        $this->assertRefusedGuest(ProfileAgreementsPage::PAGE);
     }
 
     /**
@@ -1336,6 +1578,49 @@ final class ChatProfilePageOwnerIntegrationTest extends ChatProfilePageOwnerEnvi
         self::assertSame(ProfileSessionsPage::PAGE, $frame->pageKey);
 
         return PageResponseSignalData::fromArray($frame->toArray())->payload;
+    }
+
+    /**
+     * @param PageResponseSignalData|PageSubscriptionErrorSignalData $frame Frame a tab was sent
+     * @return PagePayload Wire-roundtripped payload of an Agreements page response
+     */
+    private static function agreementsPayload(PageResponseSignalData|PageSubscriptionErrorSignalData $frame): PagePayload
+    {
+        self::assertInstanceOf(PageResponseSignalData::class, $frame);
+        self::assertSame(ProfileAgreementsPage::PAGE, $frame->pageKey);
+
+        return PageResponseSignalData::fromArray($frame->toArray())->payload;
+    }
+
+    /**
+     * @param PageResponseSignalData|PageSubscriptionErrorSignalData $frame Frame addressed to one tab
+     * @param int $userId Person whose sign-in methods the frame carries
+     * @param ?array<string, mixed> $commonData Common profile data expected in a full answer
+     * @return array<string, mixed> Slots in the person's projected sign-in list item
+     */
+    private static function signInSlots(
+        PageResponseSignalData|PageSubscriptionErrorSignalData $frame,
+        int $userId,
+        ?array $commonData = null,
+    ): array {
+        self::assertInstanceOf(PageResponseSignalData::class, $frame);
+        self::assertSame(ProfileSignInPage::PAGE, $frame->pageKey);
+        $payload = PageResponseSignalData::fromArray($frame->toArray())->payload;
+        if ($commonData !== null) {
+            self::assertSame($commonData, array_intersect_key($payload->data, $commonData));
+            self::assertSame(ProfilePage::PAGE, $payload->data[PageCatalogConstants::WIRE_PAGE_HEAD_OWNER]['page'] ?? null);
+        } else {
+            self::assertSame([], array_intersect(array_keys($payload->data), [
+                ProfileSignInPage::PROFILE_PHOTO_SECTION,
+                ProfileSignInPage::SECOND_FACTOR_SECTION,
+                PageCatalogConstants::WIRE_PAGE_HEAD_OWNER,
+            ]), 'Live list delivery does not include the full profile data');
+        }
+        $items = $payload->lists[HilosProfileIdentitiesBrowserList::LIST][PagePayload::items];
+        self::assertCount(1, $items);
+        self::assertSame($userId, $items[0][PagePayload::itemKey]);
+
+        return $items[0][PagePayload::slots];
     }
 
     /**

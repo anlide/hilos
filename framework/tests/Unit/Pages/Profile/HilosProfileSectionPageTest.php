@@ -6,6 +6,7 @@ namespace Hilos\Tests\Unit\Pages\Profile;
 
 use Hilos\Constants\HilosAgentType;
 use Hilos\Core\Browser\Context\BrowserContext;
+use Hilos\Core\Exception\ValidationException;
 use Hilos\Core\Page\Config\PageAgentIndexKey;
 use Hilos\Core\Page\Config\PageAgentIndexSource;
 use Hilos\Core\Page\DTO\PagePayload;
@@ -16,7 +17,17 @@ use Hilos\Core\Page\PageReach;
 use Hilos\Core\Page\PageRouteParams;
 use Hilos\Core\Router\SignalRouter;
 use Hilos\Database\Context\HilosDbContext;
+use Hilos\Database\Entity\Item\LegalAcceptance as EntityLegalAcceptance;
+use Hilos\Database\Object\Item\LegalAcceptance as ObjectLegalAcceptance;
+use Hilos\Database\View\Collection\LegalAcceptances;
+use Hilos\Database\View\Item\LegalAcceptance;
 use Hilos\Hilos;
+use Hilos\Legal\LegalAgreementsProjector;
+use Hilos\Legal\LegalCatalogProviderInterface;
+use Hilos\Legal\LegalDocument;
+use Hilos\Legal\LegalRevision;
+use Hilos\Legal\LegalSignificance;
+use Hilos\Legal\LegalStanding;
 use Hilos\Pages\AbstractHilosProfileAgreementsHistoryPage;
 use Hilos\Pages\AbstractHilosProfileAgreementsPage;
 use Hilos\Pages\AbstractHilosProfileDataPage;
@@ -132,6 +143,76 @@ final class HilosProfileSectionPageTest extends TestCase
             Hilos::$sr = $previousRouter;
         }
     }
+
+    /** Agreements on the person's agent builds both sections from one owner read without DB fallback; a shared agent keeps the wrappers. */
+    public function testProfileAgreementsPageReadsOwnerAcceptancesOnceAndKeepsSharedFallback(): void
+    {
+        $previousBrowser = Hilos::$browser;
+        $previousDb = Hilos::$db;
+        ProfileAgreementsPageTestHilos::initBrowser();
+        try {
+            Hilos::$browser = $this->createMock(BrowserContext::class);
+            Hilos::$browser->method('resolveActionUserId')->willReturn(41);
+            Hilos::$db = null;
+
+            $entity = new EntityLegalAcceptance();
+            $entity->id = 7;
+            $entity->user_id = 41;
+            $entity->document = LegalDocument::TERMS->value;
+            $entity->revision_id = 'first';
+            $entity->accepted_at = 1_767_225_600_000;
+            $acceptance = new LegalAcceptance(ObjectLegalAcceptance::fromEntity($entity));
+
+            $owner = new ProfileAgreementsTestUserAgent('41', [$acceptance]);
+            $payload = new ProfileAgreementsMovedTestPage($owner)->profilePayload('tab');
+            self::assertNotNull($payload);
+            self::assertSame([41], $owner->askedUsers);
+            self::assertSame(
+                LegalStanding::COVERED->value,
+                $payload->data[LegalAgreementsProjector::SECTION]['documents'][0]['standing'],
+            );
+            self::assertSame(
+                'first',
+                $payload->data[LegalAgreementsProjector::SECTION]['documents'][0]['held']['revisionId'],
+            );
+            self::assertNull($payload->data[LegalAgreementsProjector::TEXTS_SECTION]['documents'][0]['held']);
+
+            $refusingOwner = new ProfileAgreementsTestUserAgent('41', [], new ValidationException('Merged account'));
+            try {
+                new ProfileAgreementsMovedTestPage($refusingOwner)->profilePayload('tab');
+                self::fail('Owner refusal must propagate without DB fallback');
+            } catch (ValidationException $refusal) {
+                self::assertSame('Merged account', $refusal->getMessage());
+            }
+
+            $collection = $this->createPartialMock(LegalAcceptances::class, ['ofUser']);
+            $collection->expects(self::exactly(2))
+                ->method('ofUser')
+                ->with(41)
+                ->willReturnCallback(static function () use ($collection, $acceptance): LegalAcceptances {
+                    $set = $collection::initEmpty();
+                    $set->add($acceptance);
+
+                    return $set;
+                });
+            $db = $this->getMockBuilder(HilosDbContext::class)->onlyMethods(['__get'])->getMock();
+            $db->method('__get')->with(HilosDbContext::legalAcceptances)->willReturn($collection);
+            Hilos::$db = $db;
+
+            $sharedPayload = new ProfileAgreementsSharedTestPage($this->createMock(PageAgentInterface::class))->profilePayload('tab');
+            self::assertNotNull($sharedPayload);
+            self::assertSame(
+                LegalStanding::COVERED->value,
+                $sharedPayload->data[LegalAgreementsProjector::SECTION]['documents'][0]['standing'],
+            );
+            self::assertNull($sharedPayload->data[LegalAgreementsProjector::TEXTS_SECTION]['documents'][0]['held']);
+        } finally {
+            Hilos::$browser = $previousBrowser;
+            Hilos::$db = $previousDb;
+            Hilos::initBrowser();
+            Hilos::resetBrowser();
+        }
+    }
 }
 
 /** A person's agent with nothing of a project in it. */
@@ -207,4 +288,85 @@ final class ProfileSectionGuestTestPage extends AbstractHilosProfileSectionPage
     {
         $this->afterCalled = true;
     }
+}
+
+/** Stubbed personal owner exposing deterministic legal acceptances without DB access. */
+final class ProfileAgreementsTestUserAgent extends AbstractUserAgent
+{
+    /** @var list<int> User ids passed to profileLegalAcceptances() */
+    public array $askedUsers = [];
+
+    /**
+     * @param string $agentIndex Person id
+     * @param list<LegalAcceptance> $acceptances Acceptances returned for this person
+     * @param ?ValidationException $refusal Admission refusal to throw instead of returning acceptances
+     */
+    public function __construct(
+        string $agentIndex,
+        private readonly array $acceptances,
+        private readonly ?ValidationException $refusal = null,
+    ) {
+        parent::__construct($agentIndex);
+    }
+
+    /**
+     * @param int $userId Person whose legal acceptances are requested
+     * @return ?list<LegalAcceptance> Acceptances for this agent's person, or null for another
+     */
+    public function profileLegalAcceptances(int $userId): ?array
+    {
+        $this->askedUsers[] = $userId;
+        if ($this->refusal !== null) {
+            throw $this->refusal;
+        }
+
+        return $this->acceptances;
+    }
+}
+
+/** Agreements section routed to the person's own agent, exposing buildProfilePagePayload(). */
+final class ProfileAgreementsMovedTestPage extends AbstractHilosProfileAgreementsPage
+{
+    public const string SUBSCRIPTION_AGENT_TYPE = self::PERSON_SUBSCRIPTION_AGENT_TYPE;
+    public const array SUBSCRIPTION_AGENT_INDEX = self::PERSON_SUBSCRIPTION_AGENT_INDEX;
+
+    /**
+     * @param string $acceptKey Subscribing connection
+     * @return ?PagePayload Agreements sections
+     */
+    public function profilePayload(string $acceptKey): ?PagePayload
+    {
+        return $this->buildProfilePagePayload($acceptKey, new PageRouteParams([]));
+    }
+}
+
+/** Agreements section staying on a shared agent, exposing buildProfilePagePayload(). */
+final class ProfileAgreementsSharedTestPage extends AbstractHilosProfileAgreementsPage
+{
+    /**
+     * @param string $acceptKey Subscribing connection
+     * @return ?PagePayload Agreements sections
+     */
+    public function profilePayload(string $acceptKey): ?PagePayload
+    {
+        return $this->buildProfilePagePayload($acceptKey, new PageRouteParams([]));
+    }
+}
+
+/** Minimal one-revision catalog for agreements page unit tests. */
+final class ProfileAgreementsPageTestCatalog implements LegalCatalogProviderInterface
+{
+    /** @return array<string, list<LegalRevision>> Single Terms declaration */
+    public static function revisions(): array
+    {
+        return [LegalDocument::TERMS->value => [
+            new LegalRevision(LegalDocument::TERMS, 'first', '2026-01-01', 1, LegalSignificance::SUBSTANTIAL, '2026-01-01', []),
+        ]];
+    }
+}
+
+/** Binds the agreements page test catalog. */
+abstract class ProfileAgreementsPageTestHilos extends Hilos
+{
+    protected const ?string LEGAL_CATALOG = ProfileAgreementsPageTestCatalog::class;
 }

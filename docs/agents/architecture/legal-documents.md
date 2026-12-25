@@ -287,14 +287,37 @@ The authenticated revision-history page supplies `legalAgreements` plus
 replies when a person opens a dialog. All three SDK layers use the same core
 schemas and reader; a closed or superseded dialog ignores a late reply.
 
-The Agreements and Revision history page subscriptions join the
-server-addressed group after their answers; its state signal updates those open
-views. On the agreements page, a changed held or current revision asks for a
-fresh answer of that same page subscription. The previous state/text pair stays
-together until that complete answer arrives, so a lightweight group frame
-cannot relabel old clauses as the text of a newly accepted revision. The
-history page's lightweight `legalAgreements` state updates from the group;
-revision text and comparison remain on-demand replies.
+In chat, `/profile/agreements` (`ProfileAgreementsPage`) is served by the
+person's own agent (`hilos_user` / `SESSION_USER`, with `hilos_users_library`
+as the guest fallback, HIL-2707). On each reply it reads the person's
+acceptances once from the owner's profile memory
+(`AbstractUserAgent::profileLegalAcceptances()`) and projects both
+`legalAgreements` and `legalAgreementTexts` against the current catalog and one
+`LegalStandingResolver::today()` date
+(`LegalAgreementsProjector::stateFromAcceptances()` and
+`textsFromAcceptances()`), failing the page whole on an admission refusal with
+no fallback DB read. It overrides `onProfileSubscribeAfterResponse()` to leave
+`LegalAgreementsGroup` unjoined (while still inheriting `SecondFactorGroup`
+from `AbstractHilosProfileSectionPage`), and
+`ChatBrowserContext::observesOwnPageChange()` watches committed DB-sync facts
+on `legalAcceptances` for that subscribed owner (or clear/unscoped facts) so
+`BrowserContext` re-sends a complete `page_response` after the DB-sync update
+and `UserProfileMemory` completeness reset.
+
+In the other demos' `/profile/agreements`, the shared-agent path keeps
+`LegalAgreementsProjector::stateFor()` and `textsFor()` and joins
+`LegalAgreementsGroup` after the answer so its state signal updates those open
+views. On those shared-agent agreements pages, a changed held or current
+revision asks for a fresh answer of that same page subscription; the previous
+state/text pair stays together until that complete answer arrives, so a
+lightweight group frame cannot relabel old clauses as the text of a newly
+accepted revision. `/profile/agreements/history` (as well as the public
+`/terms`, `/privacy` and their history pages) likewise keeps its existing
+collection-backed projector calls (`stateFor()`, plus `revisions()` on profile
+history or `terms()`/`privacy()` on the public pages) and joins
+`LegalAgreementsGroup` after the answer. The history page's lightweight
+`legalAgreements` state updates from the group; revision text and comparison
+remain on-demand replies.
 Records naming undeclared revisions are omitted from the public projection.
 A project with no catalog receives `documents: []`.
 
