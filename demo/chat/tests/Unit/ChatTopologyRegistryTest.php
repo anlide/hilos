@@ -1515,26 +1515,23 @@ final class ChatTopologyRegistryTest extends TestCase
         self::assertSame([ChatTableContext::hilosAnalyticsBrowserSessions => []], Hilos::PAGE_TABLES[PersonPage::PAGE]);
     }
 
-    /**
-     * Profile root and sessions pages name the person behind the connection, and Daemon environment pages
-     * name the node whose replica serves them.
-     */
-    public function testOnlyTheProfileRootSessionsAndDaemonEnvironmentPagesNameAnInstance(): void
+    /** The three indexed profile pages name a person, and Daemon environment pages name a node. */
+    public function testOnlyOverviewSignInSessionsAndDaemonEnvironmentPagesNameAnInstance(): void
     {
         $routes = Hilos::getPageAgentIndexRoutes();
-        $this->assertSame(
-            [ProfilePage::PAGE, ProfileSessionsPage::PAGE, DaemonEnvPage::PAGE, DaemonEnvOrphansPage::PAGE],
-            array_keys($routes),
-        );
+        $this->assertSame([
+            ProfilePage::PAGE, ProfileSignInPage::PAGE, ProfileSessionsPage::PAGE,
+            DaemonEnvPage::PAGE, DaemonEnvOrphansPage::PAGE,
+        ], array_keys($routes));
 
-        foreach ([ProfilePage::class, ProfileSessionsPage::class] as $pageClass) {
-            $page = $pageClass::PAGE;
+        foreach ([ProfilePage::PAGE, ProfileSignInPage::PAGE, ProfileSessionsPage::PAGE] as $page) {
             $this->assertSame(HilosAgentType::HILOS_USER, Hilos::getPageRoutes()[$page]);
             $this->assertSame('session_user', $routes[$page]->source->value);
             $this->assertNull($routes[$page]->param);
             $this->assertSame(HilosAgentType::HILOS_USERS_LIBRARY, $routes[$page]->fallbackAgentType);
-            $this->assertSame([HilosUpload::RT_COLLECTION], $pageClass::READS_RT);
         }
+        $this->assertSame([HilosUpload::RT_COLLECTION], ProfilePage::READS_RT);
+        $this->assertSame([HilosUpload::RT_COLLECTION], ProfileSessionsPage::READS_RT);
         $this->assertSame([], ProfileSessionsPage::ACTIONS);
         $this->assertSame([], ProfileSessionsPage::SIGNALS);
 
@@ -2068,7 +2065,7 @@ final class ChatTopologyRegistryTest extends TestCase
     {
         $this->assertSame([
             ChatSignalConstants::MESSAGE => AgentType::CHAT,
-            HilosSignalConstants::HILOS_LINK_OAUTH_START => AgentType::CHAT,
+            HilosSignalConstants::HILOS_LINK_OAUTH_START => HilosAgentType::HILOS_USER,
             ChatSignalConstants::BOT_CREATE => AgentType::LIBRARY,
             ChatSignalConstants::BOT_UPDATE => AgentType::LIBRARY,
             ChatSignalConstants::BOT_DELETE => AgentType::LIBRARY,

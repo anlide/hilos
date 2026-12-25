@@ -14,6 +14,7 @@ use Demo\Chat\Files\ChatAttachmentUploadTarget;
 use Demo\Chat\Hilos;
 use Demo\Chat\Pages\Hilos\ProfilePage;
 use Demo\Chat\Pages\Hilos\ProfileSessionsPage;
+use Demo\Chat\Pages\Hilos\ProfileSignInPage;
 use Demo\Chat\Runtime\State\Item\Connection;
 use Demo\Chat\Runtime\View\Context\ChatRtContext;
 use Demo\Chat\Tests\Fixtures\ChatDatabaseReader;
@@ -22,6 +23,7 @@ use Hilos\Auth\AccountDeletion\AccountDeletionGroup;
 use Hilos\Auth\SecondFactor\SecondFactorGroup;
 use Hilos\Auth\SecondFactor\SecondFactorStateProjector;
 use Hilos\Auth\Session\SessionToken;
+use Hilos\Auth\WebAuthn\PasskeyAlgorithm;
 use Hilos\Constants\HilosAgentType;
 use Hilos\Constants\HttpConstants;
 use Hilos\Constants\SignalTypeConstants;
@@ -35,6 +37,8 @@ use Hilos\Core\Group\GroupOperationDispatch;
 use Hilos\Core\Page\DTO\PagePayload;
 use Hilos\Core\Page\DTO\PageResponseSignalData;
 use Hilos\Core\Page\DTO\PageSubscriptionErrorSignalData;
+use Hilos\Core\Page\PageAccessGate;
+use Hilos\Core\Page\PageRouteParams;
 use Hilos\Core\Router\DTO\SignalDTO;
 use Hilos\Core\Router\SignalDataInterface;
 use Hilos\Core\Router\SignalName;
@@ -53,11 +57,14 @@ use Hilos\Core\TruthSource\TruthSourceKeys;
 use Hilos\Core\TruthSource\TruthSourceRegistry;
 use Hilos\Database\Context\HilosDbContext;
 use Hilos\Database\Database;
+use Hilos\Database\DbSyncAdmission;
 use Hilos\Database\Entity\Item\Session as EntitySession;
+use Hilos\Database\Identity\IdentityType;
 use Hilos\Database\Object\Item\Identity;
 use Hilos\Database\Object\Item\PasskeyCredential;
 use Hilos\Database\Object\Item\Session;
 use Hilos\Database\Object\Item\User;
+use Hilos\Database\Pages\PageCatalogConstants;
 use Hilos\Pages\Profile\HilosProfileIdentitiesBrowserList;
 use Hilos\Runtime\State\Item\HilosUpload;
 use Hilos\Runtime\Stream\RtSyncStreamChannel;
@@ -76,6 +83,7 @@ use Hilos\Testing\RollbackIntegrationTestCase;
 use Hilos\Tests\Fixtures\FixtureCleanup;
 use Hilos\TruthSource\RtTruthSourceRegistry;
 use Hilos\Users\AccountStandingResolver;
+use Hilos\Users\Agent\AbstractUserAgent;
 use Hilos\Utils\Helpers\TimeHelper;
 use ReflectionMethod;
 use ReflectionProperty;
@@ -566,10 +574,18 @@ abstract class ChatProfilePageOwnerEnvironment extends RollbackIntegrationTestCa
             static fn (): null => null,
         );
         $this->masterRtStream->send($signalData);
+
+        // Drive the worker loop's follow-up RT passes before the fixture flushes the browser queue.
+        $advance = new ReflectionMethod(WorkerManager::class, 'runRtPass');
+        $hasWork = new ReflectionMethod(WorkerManager::class, 'hasRtPassWork');
+        for ($pass = 0; $pass < 16 && $hasWork->invoke($this->worker); $pass++) {
+            $advance->invoke($this->worker);
+        }
+        self::assertFalse($hasWork->invoke($this->worker), 'The worker finished its RT passes before flushing the browser queue');
     }
 
     /** @param WorkerDTO $message Frame of the master, handled outside any agent */
-    private function receive(WorkerDTO $message): void
+    protected function receive(WorkerDTO $message): void
     {
         ExecutionContext::run(new ExecutionFrame(), fn () => $this->worker->handleDaemonMessage($message));
     }
@@ -700,6 +716,121 @@ final class ChatProfilePageOwnerIntegrationTest extends ChatProfilePageOwnerEnvi
             array_map(static fn (array $connection): array => array_replace($connection, [User::name => 'Sasha']), $opened),
             array_map(self::selfConnection(...), $this->takeFrames()),
         );
+    }
+
+    /** Two sign-in tabs get the changed label from their warm owner on live delivery, reopening, and full resend. */
+    public function testSignInMethodsFollowTheOwnerAcrossLiveAndFullAnswers(): void
+    {
+        $userId = self::person('Alex');
+        $page = ProfileSignInPage::PAGE;
+        $tabs = [self::FIRST, self::SECOND];
+        $now = TimeHelper::nowMs();
+        Database::sql(
+            'INSERT INTO hilos_identity (user_id, type, identifier, verified, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+            [$userId, IdentityType::MAGIC_LINK, 'alex@example.test', $now, $now],
+        );
+        $methodId = Database::lastInsertId();
+        $credentialId = 'desk-key';
+        Database::sql(
+            'INSERT INTO hilos_identity (user_id, type, identifier, verified, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+            [$userId, IdentityType::PASSKEY, $credentialId, $now, $now],
+        );
+        $identityId = Database::lastInsertId();
+        Database::sql(
+            'INSERT INTO hilos_passkey_credential'
+            . ' (identity_id, user_id, credential_id, public_key, algorithm, user_handle, label, created_at)'
+            . ' VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+            [$identityId, $userId, $credentialId, 'PUBLIC_KEY', PasskeyAlgorithm::Es256->value, 'alex-handle', 'Desk key', $now],
+        );
+        $keyId = Database::lastInsertId();
+        foreach ($tabs as $tab) {
+            $this->connect($tab, $userId);
+        }
+        $owner = $this->startOwner($userId, $page);
+        foreach ($tabs as $tab) {
+            $this->subscribe($owner, $tab, $page);
+        }
+
+        $opened = $this->takeFrames();
+        self::assertSame($tabs, array_keys($opened));
+        $commonData = [
+            ProfileSignInPage::PROFILE_PHOTO_SECTION => Hilos::hasFeature(HilosFeature::PROFILE_PHOTO),
+            ProfileSignInPage::SECOND_FACTOR_SECTION => SecondFactorStateProjector::stateFor($userId)->toArray(),
+        ];
+        $openedSlots = array_map(static fn ($frame): array => self::signInSlots($frame, $userId, $commonData), $opened);
+        foreach ($openedSlots as $slots) {
+            self::assertSame([$methodId, $identityId], array_column($slots[HilosDbContext::identities], Identity::id));
+            self::assertSame([$identityId], array_column($slots[HilosDbContext::passkeyCredentials], PasskeyCredential::identityId));
+            self::assertSame(
+                [$keyId => 'Desk key'],
+                array_column($slots[HilosDbContext::passkeyCredentials], PasskeyCredential::label, PasskeyCredential::id),
+            );
+        }
+
+        Database::sql('UPDATE hilos_passkey_credential SET label = ? WHERE id = ?', ['Travel key', $keyId]);
+        $fact = new DbSyncUpdatedSignalData(
+            HilosDbContext::passkeyCredentials, (string)$keyId, [PasskeyCredential::label => 'Travel key'],
+            previous: [PasskeyCredential::label => 'Desk key'],
+        );
+        $liveReads = self::selectsOf(function () use ($fact): void {
+            $this->receive(new WorkerDbSyncUpdatedMessageDTO($fact));
+            $this->endTick();
+        });
+        // Admitting this unstamped fact always looks up its merge fence. Measure that lookup on the same fact.
+        $syncAdmissionReads = self::selectsOf(static fn () => self::assertTrue(DbSyncAdmission::check($fact)->accepted));
+        self::assertSame($syncAdmissionReads, $liveReads, 'The live path reads only the sync admission data');
+
+        $changed = $this->takeFrames();
+        self::assertSame($tabs, array_keys($changed));
+        foreach ($tabs as $tab) {
+            $slots = self::signInSlots($changed[$tab], $userId);
+            $expected = $openedSlots[$tab];
+            $expected[HilosDbContext::passkeyCredentials][0][PasskeyCredential::label] = 'Travel key';
+            self::assertSame($expected, $slots);
+            self::assertSame(0, self::selectsOf(function () use ($owner, $tab, $page): void {
+                $this->unsubscribe($owner, $tab, $page);
+                $this->subscribe($owner, $tab, $page);
+            }), 'Reopening on the warm admission and second-factor data adds no reads');
+            $reopened = $this->takeFrames();
+            self::assertSame([$tab], array_keys($reopened));
+            self::assertSame($slots, self::signInSlots($reopened[$tab], $userId, $commonData));
+
+            self::assertSame(0, self::selectsOf(
+                static fn () => Hilos::$browser->resendPageWhole($page, $tab),
+            ), 'Full resend on the warm admission and second-factor data adds no reads');
+            $resent = $this->takeFrames();
+            self::assertSame([$tab], array_keys($resent));
+            self::assertSame($slots, self::signInSlots($resent[$tab], $userId, $commonData));
+        }
+
+        // The first replies warmed these paths. Check them after delivery so the probes cannot prime either path.
+        foreach ($tabs as $tab) {
+            self::assertSame(0, self::selectsOf(static function () use ($page, $tab): void {
+                PageAccessGate::assert(ProfileSignInPage::class, $tab);
+                Hilos::$browser->assertSubscriptionAccess($page, $tab, new PageRouteParams([]));
+            }), 'The warm page admission is served from memory');
+        }
+        $agent = $this->agents->getAgent($owner);
+        self::assertInstanceOf(AbstractUserAgent::class, $agent);
+        self::assertSame(0, self::selectsOf(static fn () => ExecutionContext::run(
+            new ExecutionFrame(agentId: $owner, acceptKey: self::FIRST),
+            static fn () => $agent->profileSecondFactorState($userId),
+        )), 'The warm owner admission and second-factor projection are served from memory');
+
+        foreach ([
+            HilosDbContext::identities => static fn () => Hilos::$db->identities->whereColumnIs(Identity::userId, $userId),
+            HilosDbContext::passkeyCredentials => static fn () => Hilos::$db->passkeyCredentials->whereColumnIs(PasskeyCredential::userId, $userId),
+        ] as $source => $read) {
+            // Each subscription gets one whole resend per browser flush.
+            $this->endTick();
+            self::assertSame(2, self::selectsOf(static function () use ($page, $read): void {
+                $read();
+                Hilos::$browser->resendPageWhole($page, self::FIRST);
+            }), "An extra {$source} SELECT and its SQL mode probe are visible during a full resend");
+            $resent = $this->takeFrames();
+            self::assertSame([self::FIRST], array_keys($resent));
+            self::assertSame(self::signInSlots($changed[self::FIRST], $userId), self::signInSlots($resent[self::FIRST], $userId, $commonData));
+        }
     }
 
     /** A tab that leaves the page is released alone: the other tab of the same person stays subscribed and hears the next change. */
@@ -1068,6 +1199,37 @@ final class ChatProfilePageOwnerIntegrationTest extends ChatProfilePageOwnerEnvi
             [$refusal->page, $refusal->httpCode, $refusal->errorCode],
         );
         self::assertSame([], $this->joins);
+    }
+
+    /**
+     * @param PageResponseSignalData|PageSubscriptionErrorSignalData $frame Frame addressed to one tab
+     * @param int $userId Person whose sign-in methods the frame carries
+     * @param ?array<string, mixed> $commonData Common profile data expected in a full answer
+     * @return array<string, mixed> Slots in the person's projected sign-in list item
+     */
+    private static function signInSlots(
+        PageResponseSignalData|PageSubscriptionErrorSignalData $frame,
+        int $userId,
+        ?array $commonData = null,
+    ): array {
+        self::assertInstanceOf(PageResponseSignalData::class, $frame);
+        self::assertSame(ProfileSignInPage::PAGE, $frame->pageKey);
+        $payload = PageResponseSignalData::fromArray($frame->toArray())->payload;
+        if ($commonData !== null) {
+            self::assertSame($commonData, array_intersect_key($payload->data, $commonData));
+            self::assertSame(ProfilePage::PAGE, $payload->data[PageCatalogConstants::WIRE_PAGE_HEAD_OWNER]['page'] ?? null);
+        } else {
+            self::assertSame([], array_intersect(array_keys($payload->data), [
+                ProfileSignInPage::PROFILE_PHOTO_SECTION,
+                ProfileSignInPage::SECOND_FACTOR_SECTION,
+                PageCatalogConstants::WIRE_PAGE_HEAD_OWNER,
+            ]), 'Live list delivery does not include the full profile data');
+        }
+        $items = $payload->lists[HilosProfileIdentitiesBrowserList::LIST][PagePayload::items];
+        self::assertCount(1, $items);
+        self::assertSame($userId, $items[0][PagePayload::itemKey]);
+
+        return $items[0][PagePayload::slots];
     }
 
     /**

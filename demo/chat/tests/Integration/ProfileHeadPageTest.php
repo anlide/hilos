@@ -146,7 +146,7 @@ final class ProfileHeadPageTest extends IntegrationTestCase
     {
         $expected = SecondFactorStateProjector::stateFor($this->userId)->toArray();
         Hilos::$db->forgetLoadedDataForTest();
-        $agent = in_array($pageClass, self::PERSON_SERVED_PAGES, true)
+        $agent = in_array($pageClass, [...self::PERSON_SERVED_PAGES, ProfileSignInPage::class], true)
             ? new UserAgent((string)$this->userId)
             : new ChatAgent();
         $payload = $this->subscribe(new $pageClass($agent));
@@ -223,7 +223,7 @@ final class ProfileHeadPageTest extends IntegrationTestCase
         Hilos::$sr = new ChatSignalRouter();
         $subscription = new WebSocketPageSubscribeSignalDTO('profile-head-guest', $pageClass::PAGE);
         Hilos::$sr->subscribeToPage($pageClass::PAGE, $subscription);
-        $agent = in_array($pageClass, self::PERSON_SERVED_PAGES, true)
+        $agent = in_array($pageClass, [...self::PERSON_SERVED_PAGES, ProfileSignInPage::class], true)
             ? new UsersLibraryAgent()
             : new ChatAgent();
         new PageSignalRouter(new HilosPageFactory($agent, Hilos::class), new ActionRouteConfig())

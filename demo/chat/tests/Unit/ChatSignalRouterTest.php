@@ -70,18 +70,24 @@ final class ChatSignalRouterTest extends TestCase
     public function testPageOwnedActionsRouteToOwningPageAgent(): void
     {
         $router = new ChatSignalRouter();
+        $tab = 'accept-key';
+        $userAgentIndex = '42';
+        $page = HilosPageConstants::HILOS_PROFILE_SIGN_IN;
+        $router->subscribeToPage($page, new WebSocketPageSubscribeSignalDTO($tab, $page));
+        $router->bindPageAgent($tab, $page, HilosAgentType::HILOS_USER, $userAgentIndex);
 
         foreach (Hilos::getActionAgentRoutes() as $action => $agentType) {
             $destinations = $router->getDestinations(new SignalDTO(
                 new SignalSource(SignalSource::WEBSOCKET),
                 new SignalType(SignalTypeConstants::ACTION),
                 new SignalName($action),
-                new WebSocketActionSignalDTO('accept-key', $action),
+                new WebSocketActionSignalDTO($tab, $action),
             ));
 
+            $expectedIndex = $action === HilosSignalConstants::HILOS_LINK_OAUTH_START ? $userAgentIndex : null;
             $this->assertEquals([
-                new AgentDestination($agentType),
-            ], $destinations);
+                new AgentDestination($agentType, $expectedIndex),
+            ], $destinations, $action);
         }
     }
 
