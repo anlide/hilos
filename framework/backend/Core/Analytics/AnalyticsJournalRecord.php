@@ -81,6 +81,9 @@ final class AnalyticsJournalRecord
     public const string KEY_SETTING = 'setting';
     public const string KEY_OPERATION = 'operation';
     public const string KEY_RUN_KEY = 'runKey';
+    public const string KEY_PAGE_OPENING_KEY = 'pageOpeningKey';
+    public const string KEY_PAGE_VIEW_KIND = 'pageViewKind';
+    public const string KEY_VIEW_NO = 'viewNo';
 
     public const string TYPE_JOURNAL = 'journal';
     public const string TYPE_JOURNAL_END = 'journal_end';
@@ -449,23 +452,32 @@ final class AnalyticsJournalRecord
      * @param string $page Page name
      * @param ?array<string, mixed> $params Page route params
      * @param int $ts Opening moment in milliseconds
+     * @param ?AnalyticsPageView $view View the opening stands for; null leaves its three fields out
      * @return array<string, mixed> Record
      */
-    public static function pageSessionOpen(string $key, string $acceptKey, string $page, ?array $params, int $ts): array
-    {
+    public static function pageSessionOpen(
+        string $key,
+        string $acceptKey,
+        string $page,
+        ?array $params,
+        int $ts,
+        ?AnalyticsPageView $view = null,
+    ): array {
         return [self::KEY_TYPE => self::TYPE_PAGE_SESSION_OPEN, self::KEY_KEY => $key, self::KEY_ACCEPT_KEY => $acceptKey,
-            self::KEY_PAGE => $page, self::KEY_PARAMS => $params, self::KEY_TS => $ts];
+            self::KEY_PAGE => $page, self::KEY_PARAMS => $params, self::KEY_TS => $ts, ...self::pageViewFields($view)];
     }
 
     /**
      * @param string $key Page session key
      * @param ?array<string, mixed> $params Page route params
      * @param int $ts Update moment in milliseconds
+     * @param ?AnalyticsPageView $view View the update stands for; null leaves its three fields out
      * @return array<string, mixed> Record
      */
-    public static function pageSessionUpdate(string $key, ?array $params, int $ts): array
+    public static function pageSessionUpdate(string $key, ?array $params, int $ts, ?AnalyticsPageView $view = null): array
     {
-        return [self::KEY_TYPE => self::TYPE_PAGE_SESSION_UPDATE, self::KEY_KEY => $key, self::KEY_PARAMS => $params, self::KEY_TS => $ts];
+        return [self::KEY_TYPE => self::TYPE_PAGE_SESSION_UPDATE, self::KEY_KEY => $key, self::KEY_PARAMS => $params, self::KEY_TS => $ts,
+            ...self::pageViewFields($view)];
     }
 
     /**
@@ -668,5 +680,18 @@ final class AnalyticsJournalRecord
         }
 
         return new AnalyticsJournalEncoding($line, $payloadDropped);
+    }
+
+    /**
+     * @param ?AnalyticsPageView $view View of a page opening or a page update, or null
+     * @return array<string, int|string> Its three fields, or none
+     */
+    private static function pageViewFields(?AnalyticsPageView $view): array
+    {
+        return $view === null ? [] : [
+            self::KEY_PAGE_OPENING_KEY => $view->pageOpeningKey,
+            self::KEY_PAGE_VIEW_KIND => $view->pageViewKind->value,
+            self::KEY_VIEW_NO => $view->viewNo,
+        ];
     }
 }

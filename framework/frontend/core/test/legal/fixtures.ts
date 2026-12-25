@@ -1,5 +1,8 @@
 import { type ActionLifecycle } from '../../src/connection/actionLifecycle.js'
-import { type HilosConnection } from '../../src/connection/HilosConnection.js'
+import {
+  type HilosConnection,
+  pageAnalyticsEnabled,
+} from '../../src/connection/HilosConnection.js'
 import { type ProjectSignal } from '../../src/protocol/parseSignal.js'
 import { ScopeManager } from '../../src/state/ScopeManager.js'
 import { ingest } from '../../src/state/normalizer.js'
@@ -140,6 +143,8 @@ export function legalContext(
   options: {
     readonly page?: string
     readonly data?: Readonly<Record<string, unknown>>
+    /** Whether the connection collects page views. */
+    readonly analytics?: boolean
   } = {},
 ) {
   const listeners = new Set<(signal: ProjectSignal) => void>()
@@ -155,6 +160,8 @@ export function legalContext(
     },
     // This signal-only connection keeps no buffered page frames.
     forgetPageFrames(): void {},
+    tableWindowDescriptors: () => ({}),
+    [pageAnalyticsEnabled]: () => options.analytics === true,
   } as unknown as HilosConnection
   const scopes = new ScopeManager()
   const page = scopes.openPage(options.page ?? 'hilos_profile_agreements')

@@ -535,6 +535,9 @@ function hasNamedSection(section: unknown): boolean {
 /** The socket that was carrying an effect before it could call user code. */
 export const captureCurrentSocket = Symbol('captureCurrentSocket')
 
+/** Whether the current socket's welcome lets a page subscribe name its page view. */
+export const pageAnalyticsEnabled = Symbol('pageAnalyticsEnabled')
+
 /** Bind to a page attempt and its responses on the original connection instance. */
 export const bindPageWindowResponses = Symbol('bindPageWindowResponses')
 
@@ -1785,6 +1788,10 @@ export class HilosConnection {
     const generation = this.generation
 
     return () => generation === this.generation
+  }
+
+  [pageAnalyticsEnabled](): boolean {
+    return this.analyticsEnabled
   }
 
   /** Deliver each inner signal through the existing per-signal lifecycle. */

@@ -1,5 +1,6 @@
 -- Migration Rollback: Drop Hilos analytics tables (stub/reference)
 
+DROP TABLE IF EXISTS `hilos_analytics_page_view`;
 DROP TABLE IF EXISTS `hilos_analytics_user_action_actor`;
 DROP TABLE IF EXISTS `hilos_analytics_ws_run_end`;
 DROP TABLE IF EXISTS `hilos_analytics_setting_change`;

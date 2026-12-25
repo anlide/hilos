@@ -37,7 +37,10 @@ use Hilos\Utils\Logger;
  */
 final class AnalyticsStore
 {
-    /** @var int Fact rows written by one multi-row insert and linked by one lookup of cause keys; connections raised by one update */
+    /**
+     * @var int Fact rows written by one multi-row insert and linked by one lookup of cause keys; connections raised
+     *     and pages given their latest parameters by one update
+     */
     public const int FACT_PORTION_ROWS = 500;
 
     private const string TABLE_AGENT_USER_ACTION = 'hilos_analytics_agent_user_action';
@@ -59,6 +62,12 @@ final class AnalyticsStore
 
     /** @var array<string, list<array<string, int|string|null>>> Fact rows waiting for {@see self::flushFacts()}, by table */
     private array $facts = [];
+
+    /** @var list<list<int|string|null>> Page views waiting likewise, in the column order of {@see self::insertPageViews()} */
+    private array $pageViews = [];
+
+    /** @var array<string, true> Page session keys whose current parameters {@see self::flushFacts()} has yet to settle */
+    private array $unsettledPages = [];
 
     /** @var array<string, array<string, int>> Latest presence of connections waiting for {@see self::flushFacts()}, by node and accept key */
     private array $connectionPresence = [];
@@ -93,7 +102,7 @@ final class AnalyticsStore
     }
 
     /**
-     * Takes the committed cache back after a rollback, and drops the fact rows and the presence the transaction buffered.
+     * Takes the committed cache back after a rollback, and drops everything the transaction buffered.
      */
     public function discardStaging(): void
     {
@@ -103,6 +112,8 @@ final class AnalyticsStore
         }
 
         $this->facts = [];
+        $this->pageViews = [];
+        $this->unsettledPages = [];
         $this->connectionPresence = [];
         $this->pagePresence = [];
     }
@@ -653,6 +664,7 @@ final class AnalyticsStore
      * Opens the page named by its process key. The source sends a separate close for the previous page.
      * Connects waiting attempts to the stored opening on their connection.
      * Buffers presence when the frame matches the stored connection and opening moment.
+     * Buffers its view, and lets the views already stored for the page settle its current parameters.
      *
      * @param string $nodeId Node whose file carried the opening
      * @param string $key Page session key
@@ -660,11 +672,19 @@ final class AnalyticsStore
      * @param string $pageName Page name
      * @param ?array<string, mixed> $params Page route parameters
      * @param int $ts Opening moment in milliseconds
+     * @param ?AnalyticsPageView $view View the opening stands for, or null when its record names none
      * @return ?int Page session id, or null when its connection is unknown
      * @throws DatabaseException When a statement fails
      */
-    public function openPageSession(string $nodeId, string $key, string $acceptKey, string $pageName, ?array $params, int $ts): ?int
-    {
+    public function openPageSession(
+        string $nodeId,
+        string $key,
+        string $acceptKey,
+        string $pageName,
+        ?array $params,
+        int $ts,
+        ?AnalyticsPageView $view = null,
+    ): ?int {
         $connectionId = $this->findWsConnection($acceptKey);
         if ($connectionId === null) {
             return null;
@@ -692,17 +712,29 @@ final class AnalyticsStore
             [$id],
         );
         $this->cache->pageSessions[$key] = $id;
+        if ($view !== null) {
+            $this->unsettledPages[$key] = true;
+            $this->addPageView($key, $view, $params, $ts);
+        }
         return $id;
     }
 
     /**
+     * Buffers the view of a numbered update, whether or not the opening of its page is loaded.
+     * An update without a view replaces the parameters of a loaded page at once.
+     *
      * @param string $key Page session key
      * @param ?array<string, mixed> $params New page route parameters
      * @param int $ts Update moment in milliseconds
+     * @param ?AnalyticsPageView $view View the update stands for, or null when its record names none
      * @throws DatabaseException When a statement fails
      */
-    public function updatePageSession(string $key, ?array $params, int $ts): void
+    public function updatePageSession(string $key, ?array $params, int $ts, ?AnalyticsPageView $view = null): void
     {
+        if ($view !== null) {
+            $this->addPageView($key, $view, $params, $ts);
+            return;
+        }
         $id = $this->findPageSession($key);
         if ($id === null) {
             return;
@@ -1040,11 +1072,11 @@ final class AnalyticsStore
     }
 
     /**
-     * @return int Fact rows, connections and pages with something buffered and not yet written
+     * @return int Fact rows, page views, pages waiting for their parameters, connections and pages waiting for their presence
      */
     public function pendingFactCount(): int
     {
-        $count = 0;
+        $count = count($this->pageViews) + count($this->unsettledPages);
         foreach ([$this->facts, $this->connectionPresence, $this->pagePresence] as $buffer) {
             foreach ($buffer as $entries) {
                 $count += count($entries);
@@ -1055,7 +1087,8 @@ final class AnalyticsStore
     }
 
     /**
-     * Writes the buffered fact rows in multi-row inserts of at most {@see self::FACT_PORTION_ROWS}, then the presence.
+     * Writes the buffered fact rows in multi-row inserts of at most {@see self::FACT_PORTION_ROWS}, then the page views
+     * with the parameters they leave their pages under, then the presence.
      *
      * Before each insert the cause keys the portion names are looked up in one select per table.
      * A cause that has not arrived yet leaves its response's row without a number; inserting
@@ -1069,9 +1102,13 @@ final class AnalyticsStore
     public function flushFacts(): void
     {
         $facts = $this->facts;
+        $pageViews = $this->pageViews;
+        $unsettledPages = $this->unsettledPages;
         $connections = $this->connectionPresence;
         $pages = $this->pagePresence;
         $this->facts = [];
+        $this->pageViews = [];
+        $this->unsettledPages = [];
         $this->connectionPresence = [];
         $this->pagePresence = [];
 
@@ -1079,6 +1116,13 @@ final class AnalyticsStore
             foreach (array_chunk($rows, self::FACT_PORTION_ROWS) as $portion) {
                 $this->bulkInsert($table, $this->linkCauses($portion));
             }
+        }
+
+        foreach (array_chunk($pageViews, self::FACT_PORTION_ROWS) as $portion) {
+            $this->insertPageViews($portion);
+        }
+        foreach (array_chunk(array_keys($unsettledPages), self::FACT_PORTION_ROWS) as $portion) {
+            $this->settlePageParams($portion);
         }
 
         $this->flushPresence($connections, $pages);
@@ -1159,6 +1203,67 @@ final class AnalyticsStore
              SET `run_key` = COALESCE(`run_key`, UNHEX(?)), `last_present_ts` = GREATEST(`last_present_ts`, ?)
              WHERE `accept_key` = ? AND `node_id` = ? AND COALESCE(`run_key` = UNHEX(?), TRUE)',
             [$runKey, $ts, $acceptKey, $nodeId, $runKey],
+        );
+    }
+
+    /**
+     * Buffers one page view until {@see self::flushFacts()}; a repeat is none.
+     *
+     * @param string $pageKey Page session key
+     * @param AnalyticsPageView $view View the record stands for
+     * @param ?array<string, mixed> $params Page route parameters viewed
+     * @param int $ts Moment of the view, in milliseconds
+     * @throws DatabaseException When the parameters cannot be written
+     */
+    private function addPageView(string $pageKey, AnalyticsPageView $view, ?array $params, int $ts): void
+    {
+        if ($view->pageViewKind === AnalyticsPageViewKind::Repeat) {
+            return;
+        }
+
+        $this->pageViews[] = [
+            $pageKey, $view->viewNo, $view->pageOpeningKey, $view->pageViewKind->value, $this->ensurePageParams($params, $ts), $ts,
+        ];
+        $this->unsettledPages[$pageKey] = true;
+    }
+
+    /**
+     * Writes page views; a view already stored under its page and number stays as it is.
+     *
+     * @param non-empty-list<list<int|string|null>> $views Page key, number, opening key, kind, parameters id and moment of each view
+     * @throws DatabaseException When the insert fails
+     */
+    private function insertPageViews(array $views): void
+    {
+        Database::sql(
+            'INSERT INTO `hilos_analytics_page_view`
+                (`page_key`, `view_no`, `page_opening_key`, `page_view_kind`, `page_params_id`, `created_ts`)
+             VALUES ' . implode(', ', array_fill(0, count($views), '(UNHEX(?), ?, UNHEX(?), ?, ?, ?)')) . '
+             ON DUPLICATE KEY UPDATE `id` = `id`',
+            array_merge(...$views),
+        );
+    }
+
+    /**
+     * Gives the loaded pages the parameters of their stored view with the largest number, NULL included.
+     *
+     * A page without a view keeps the parameters it was opened with, and a view whose page is not loaded waits for it.
+     *
+     * @param non-empty-list<int|string> $pageKeys Page session keys
+     * @throws DatabaseException When the update fails
+     */
+    private function settlePageParams(array $pageKeys): void
+    {
+        Database::sql(
+            'UPDATE `hilos_analytics_page_session` p
+             JOIN (
+                 SELECT `page_key`, MAX(`view_no`) AS `view_no` FROM `hilos_analytics_page_view`
+                 WHERE `page_key` IN (' . implode(', ', array_fill(0, count($pageKeys), 'UNHEX(?)')) . ')
+                 GROUP BY `page_key`
+             ) latest ON latest.`page_key` = p.`session_key`
+             JOIN `hilos_analytics_page_view` v ON v.`page_key` = latest.`page_key` AND v.`view_no` = latest.`view_no`
+             SET p.`page_params_id` = v.`page_params_id`',
+            $pageKeys,
         );
     }
 
@@ -1696,32 +1801,8 @@ final class AnalyticsStore
             return null;
         }
 
-        $normalized = $this->sortRecursive($value);
-        $json = json_encode($normalized, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+        $json = json_encode(AnalyticsCanonicalMap::sorted($value), JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
 
         return $json === false ? null : $json;
-    }
-
-    /**
-     * Recursively sorts associative arrays by key, leaving lists in order.
-     *
-     * @param mixed $value Value to sort
-     * @return mixed Value with associative arrays key-sorted
-     */
-    private function sortRecursive(mixed $value): mixed
-    {
-        if (!is_array($value)) {
-            return $value;
-        }
-
-        foreach ($value as $key => $item) {
-            $value[$key] = $this->sortRecursive($item);
-        }
-
-        if (!array_is_list($value)) {
-            ksort($value);
-        }
-
-        return $value;
     }
 }

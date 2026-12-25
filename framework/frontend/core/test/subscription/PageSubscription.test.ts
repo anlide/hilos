@@ -11,6 +11,7 @@ import {
   type ConnectionState,
   type HilosConnectionEventMap,
   type TableViewportDescriptor,
+  pageAnalyticsEnabled,
 } from '../../src/connection/HilosConnection.js'
 import {
   PROTECTED_MODE_INACTIVE,
@@ -60,6 +61,11 @@ function fakeConnection(initialState: ConnectionState = 'connected') {
     journal: [] as string[],
     /** Whether protected mode holds this connection, as the last frame said. */
     frozen: false,
+    /** Whether the current socket collects page views. */
+    analytics: false,
+    [pageAnalyticsEnabled](): boolean {
+      return this.analytics
+    },
     /** The windows this connection's tables are holding, as the subscribe frame reports them. */
     windows: {} as Record<string, TableViewportDescriptor>,
     forgotPageFrames: 0,
@@ -228,6 +234,135 @@ describe('PageSubscription param preparation', () => {
         page: 'hilos_analytics',
         params: { any: 'value' },
       },
+    ])
+  })
+})
+
+describe('PageSubscription page views', () => {
+  /** Every subscribe sent, its opening key replaced by the opening's number. */
+  function sentViews(connection: ReturnType<typeof fakeConnection>) {
+    const keys: unknown[] = [
+      ...new Set(connection.sent.map((frame) => frame.pageOpeningKey)),
+    ].filter((key) => key !== undefined)
+
+    return connection.sent
+      .filter((frame) => frame.type === 'page_subscribe')
+      .map(({ params, pageOpeningKey, pageViewKind }) => ({
+        params,
+        opening: keys.indexOf(pageOpeningKey) + 1 || null,
+        kind: pageViewKind ?? null,
+      }))
+  }
+
+  /** The socket drops, a new one opens and its session answers. */
+  function reconnect(
+    connection: ReturnType<typeof fakeConnection>,
+    pages: PageSubscription,
+  ): void {
+    connection.setState('reconnecting')
+    connection.setState('connected')
+    pages.releaseOnSession()
+  }
+
+  it('names an opening, a change of its params and a technical repeat of the same view', () => {
+    const connection = fakeConnection()
+    connection.analytics = true
+    const pages = new PageSubscription(connection, new ScopeManager())
+    pages.releaseOnSession()
+    const ids = ['1', '2']
+    const expected: ReturnType<typeof sentViews> = []
+    const expectSent = (view: (typeof expected)[number]): void => {
+      expected.push(view)
+      expect(sentViews(connection)).toEqual(expected)
+    }
+
+    pages.subscribe('page', { ids, tab: 'a' })
+    const first = { ids: ['1', '2'], tab: 'a' }
+    expectSent({ params: first, opening: 1, kind: 'open' })
+    reconnect(connection, pages)
+    expectSent({ params: first, opening: 1, kind: 'repeat' })
+    connection.requestRecovery('page', { tab: 'a', ids: ['1', '2'] })
+    expectSent({ params: first, opening: 1, kind: 'repeat' })
+
+    // The caller's own list moved: the next frame shows another list than the last one sent.
+    ids.reverse()
+    reconnect(connection, pages)
+    const reversed = { ids: ['2', '1'], tab: 'a' }
+    expectSent({ params: reversed, opening: 1, kind: 'change' })
+
+    pages.subscribe('page', { ids: ['1', '2'], tab: 'a' })
+    expectSent({ params: first, opening: 1, kind: 'change' })
+    // Asked for by a visit and not by a repeat: the same view opens anew, whatever the key order.
+    pages.subscribe('page', { tab: 'a', ids: ['1', '2'] })
+    expectSent({ params: first, opening: 2, kind: 'open' })
+
+    pages.followMove({ slug: 'new', tab: 'a' })
+    const moved = { slug: 'new', tab: 'a' }
+    expectSent({ params: moved, opening: 2, kind: 'change' })
+    pages.followMove({ tab: 'a', slug: 'new' })
+    expectSent({ params: moved, opening: 2, kind: 'repeat' })
+
+    pages.subscribe('other', { id: '1' })
+    expectSent({ params: { id: '1' }, opening: 3, kind: 'open' })
+    pages.subscribe('page', moved)
+    expectSent({ params: moved, opening: 4, kind: 'open' })
+    pages.unsubscribe()
+    pages.subscribe('page', moved)
+    expectSent({ params: moved, opening: 5, kind: 'open' })
+  })
+
+  it('spends an opening only on a frame that went out with its key', () => {
+    const connection = fakeConnection()
+    connection.analytics = true
+    const params = { id: '7' }
+    let displace: (() => void) | undefined
+    const pages = new PageSubscription(
+      connection,
+      new ScopeManager(),
+      (_page, raw) => {
+        const run = displace
+        displace = undefined
+        run?.()
+        return { ...raw }
+      },
+    )
+    const held = { ...PROTECTED_MODE_INACTIVE, active: true }
+    const send = vi.spyOn(connection, 'send')
+
+    // Not prepared, then refused by the connection, then displaced while preparing.
+    pages.subscribe('page', params)
+    expect(send).not.toHaveBeenCalled()
+    connection.setProtectedMode(held)
+    pages.releaseOnSession()
+    expect(send).toHaveBeenCalledOnce()
+    expect(send).toHaveReturnedWith(false)
+    displace = () => pages.followMove({ id: '8' })
+    connection.setProtectedMode(PROTECTED_MODE_INACTIVE)
+    const expected = [{ params: { id: '8' }, opening: 1, kind: 'open' }]
+    expect(sentViews(connection)).toEqual(expected)
+
+    // A visit to the page on screen waits out the hold as the visit it is.
+    connection.setProtectedMode(held)
+    pages.subscribe('page', { id: '8' })
+    connection.setProtectedMode(PROTECTED_MODE_INACTIVE)
+    expected.push({ params: { id: '8' }, opening: 2, kind: 'open' })
+    expect(sentViews(connection)).toEqual(expected)
+
+    // A change that did not go out is still a change of the opening on screen.
+    connection.setProtectedMode(held)
+    pages.subscribe('page', params)
+    connection.setProtectedMode(PROTECTED_MODE_INACTIVE)
+    expected.push({ params, opening: 2, kind: 'change' })
+    expect(sentViews(connection)).toEqual(expected)
+
+    // The next socket may collect no views; the one after it goes on with the opening.
+    connection.analytics = false
+    reconnect(connection, pages)
+    connection.analytics = true
+    reconnect(connection, pages)
+    expect(sentViews(connection).slice(expected.length)).toEqual([
+      { params, opening: null, kind: null },
+      { params, opening: 2, kind: 'repeat' },
     ])
   })
 })

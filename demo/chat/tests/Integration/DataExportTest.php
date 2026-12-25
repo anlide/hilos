@@ -14,6 +14,8 @@ use Hilos\Constants\TimeConstants;
 use Hilos\Core\Analytics\AnalyticsActionActor;
 use Hilos\Core\Analytics\AnalyticsActionActorKind;
 use Hilos\Core\Analytics\AnalyticsBrowserEntry;
+use Hilos\Core\Analytics\AnalyticsPageView;
+use Hilos\Core\Analytics\AnalyticsPageViewKind;
 use Hilos\Core\Analytics\AnalyticsPersonEvent;
 use Hilos\Core\Analytics\AnalyticsStore;
 use Hilos\Core\Execution\ExecutionContext;
@@ -40,7 +42,7 @@ final class DataExportTest extends IntegrationTestCase
         'hilos_analytics_setting_change', 'hilos_analytics_browser_entry', 'hilos_analytics_user_action_actor',
         'hilos_analytics_user_action', 'hilos_analytics_page_session', 'hilos_analytics_ws_connection', 'hilos_analytics_ws_run_end',
         'hilos_analytics_person_event', 'hilos_analytics_api_request', 'hilos_analytics_browser_session',
-        'hilos_analytics_page', 'hilos_analytics_page_params', 'hilos_analytics_action_name',
+        'hilos_analytics_page', 'hilos_analytics_page_view', 'hilos_analytics_page_params', 'hilos_analytics_action_name',
         'hilos_analytics_payload_json', 'hilos_analytics_user_agent', 'hilos_analytics_accept_language',
     ];
 
@@ -181,7 +183,8 @@ final class DataExportTest extends IntegrationTestCase
     /**
      * The last user of a shared browser does not own the earlier actor's facts, whichever zone the
      * copy is written in: the zone changes only the notation of the analytics and project sections.
-     * What the master's launch left about the tabs of that browser belongs to neither of them.
+     * What the master's launch left about the tabs of that browser belongs to neither of them, and a
+     * page view names nobody: the guest's, the one after the sign-in and the one whose opening never came.
      *
      * @param string $mode Exact server text policy
      * @param string $zone Zone the policy gives Alice
@@ -240,6 +243,7 @@ final class DataExportTest extends IntegrationTestCase
         ));
         $bobSource = $this->storeBrowserEntry($store, $sessionId, 'bob-arrival', self::EVENT_MOMENT_MS + 504);
         $attemptMarkers = $this->storeActionAttempts($store, $sessionId, $aliceId, $bobId, $aliceActionKey, $bobActionKey);
+        $viewMarkers = $this->storePageViews($store, $sessionId);
 
         $agent = $this->agent = new DataExportAgent();
         $this->startAgent($agent);
@@ -299,7 +303,7 @@ final class DataExportTest extends IntegrationTestCase
         foreach ([$aliceArchive, $bobArchive] as $archive) {
             foreach (new RecursiveIteratorIterator($archive) as $file) {
                 $contents = $file->getContent();
-                foreach ([...$guestSource, ...$bobSource, ...$launch, ...$attemptMarkers] as $marker) {
+                foreach ([...$guestSource, ...$bobSource, ...$launch, ...$attemptMarkers, ...$viewMarkers] as $marker) {
                     self::assertStringNotContainsStringIgnoringCase($marker, $contents, $file->getFilename());
                 }
                 foreach ([
@@ -309,6 +313,7 @@ final class DataExportTest extends IntegrationTestCase
                     'acceptKey', 'accept_key', 'nodeId', 'node_id', 'runKey', 'run_key',
                     'lastPresentTs', 'last_present_ts', 'endedByTs', 'ended_by_ts',
                     'actionKey', 'action_key', 'pageKey', 'page_key', 'pageSessionId', 'page_session_id',
+                    'pageOpeningKey', 'page_opening_key', 'pageViewKind', 'page_view_kind', 'viewNo', 'view_no',
                     'actorKind', 'actor_kind', 'userActionId', 'user_action_id',
                     'payload', 'payloadJson', 'payload_json', 'payloadJsonId', 'payload_json_id', 'body',
                 ] as $field) {
@@ -589,6 +594,75 @@ final class DataExportTest extends IntegrationTestCase
         return [
             $acceptKey, $pageKey, $aliceActionKey, $bobActionKey, $evidenceOnlyKey, $bodyMarker, $roomMarker,
             $guestKey, 'guest_attempt', $unconfirmedKey, 'unconfirmed_attempt', $refusedKey, 'refused_attempt',
+        ];
+    }
+
+    /**
+     * Stores the views of one opening: a guest opens the page and changes it, the tab comes back signed in on
+     * another connection and changes it twice more. A change of a page whose opening was never loaded stands apart.
+     *
+     * The last signed-in view carries the very parameters and moment of the person's own page event, so that a copy
+     * reading the views too would repeat it.
+     *
+     * @param AnalyticsStore $store Analytics fixture writer
+     * @param int $sessionId Browser session the tabs belong to
+     * @return list<string> Stored keys and the room values only the views carry, to look for in the archives
+     * @throws HilosException When the views cannot be stored or read back
+     */
+    private function storePageViews(AnalyticsStore $store, int $sessionId): array
+    {
+        $nodeId = 'export-view-test-node';
+        $guestTab = 'guest-view-tab-' . bin2hex(random_bytes(8));
+        $memberTab = 'member-view-tab-' . bin2hex(random_bytes(8));
+        [$guestPage, $memberPage, $lostPage, $opening, $lostOpening] = array_map(
+            static fn (): string => bin2hex(random_bytes(16)),
+            range(1, 5),
+        );
+        $expected = [
+            [$guestPage, '0', $opening, 'open', 'guest-view-first', (string)(self::EVENT_MOMENT_MS - 20), $guestTab, (string)$sessionId],
+            [$guestPage, '1', $opening, 'change', 'guest-view-second', (string)(self::EVENT_MOMENT_MS - 10), $guestTab, (string)$sessionId],
+            [$memberPage, '1', $opening, 'change', 'signed-in-view', (string)(self::EVENT_MOMENT_MS + 400), $memberTab, (string)$sessionId],
+            [$memberPage, '2', $opening, 'change', 'mine', (string)(self::EVENT_MOMENT_MS + 502), $memberTab, (string)$sessionId],
+            [$lostPage, '1', $lostOpening, 'change', 'unlinked-view', (string)(self::EVENT_MOMENT_MS + 503), null, null],
+        ];
+
+        foreach ([[$guestTab, self::EVENT_MOMENT_MS - 30], [$memberTab, self::EVENT_MOMENT_MS + 300]] as [$acceptKey, $ts]) {
+            $store->openWsConnection($acceptKey, null, $ts);
+            $store->attachWsConnection($acceptKey, $sessionId, $ts);
+        }
+        self::assertNotNull($store->openPageSession(
+            $nodeId, $guestPage, $guestTab, 'chat', ['room' => 'guest-view-first'], self::EVENT_MOMENT_MS - 20,
+            new AnalyticsPageView($opening, AnalyticsPageViewKind::Open, 0),
+        ));
+        // The return after the sign-in subscribes under the parameters already viewed, which is no view.
+        self::assertNotNull($store->openPageSession(
+            $nodeId, $memberPage, $memberTab, 'chat', ['room' => 'guest-view-second'], self::EVENT_MOMENT_MS + 300,
+            new AnalyticsPageView($opening, AnalyticsPageViewKind::Repeat, 0),
+        ));
+        foreach ($expected as [$pageKey, $viewNo, $openingKey, $kind, $room, $ts]) {
+            if ($kind === AnalyticsPageViewKind::Change->value) {
+                $store->updatePageSession(
+                    $pageKey, ['room' => $room], (int)$ts, new AnalyticsPageView($openingKey, AnalyticsPageViewKind::Change, (int)$viewNo),
+                );
+            }
+        }
+        $store->flushFacts();
+
+        $stored = Database::sql(
+            'SELECT LOWER(HEX(v.`page_key`)), v.`view_no`, LOWER(HEX(v.`page_opening_key`)), v.`page_view_kind`,
+                JSON_UNQUOTE(JSON_EXTRACT(pp.`params_json`, "$.room")) AS `room`, v.`created_ts`, c.`accept_key`, c.`browser_session_id`
+             FROM `hilos_analytics_page_view` v
+             JOIN `hilos_analytics_page_params` pp ON pp.`id` = v.`page_params_id`
+             LEFT JOIN `hilos_analytics_page_session` p ON p.`session_key` = v.`page_key`
+             LEFT JOIN `hilos_analytics_ws_connection` c ON c.`id` = p.`ws_connection_id`
+             WHERE v.`page_opening_key` IN (UNHEX(?), UNHEX(?)) ORDER BY v.`created_ts`',
+            [$opening, $lostOpening],
+        )->rows();
+        self::assertSame($expected, array_map(array_values(...), $stored));
+
+        return [
+            $guestTab, $memberTab, $guestPage, $memberPage, $lostPage, $opening, $lostOpening,
+            'guest-view-first', 'guest-view-second', 'signed-in-view', 'unlinked-view',
         ];
     }
 

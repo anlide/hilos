@@ -11,6 +11,7 @@ import {
   subscribeSignal,
   type ReadonlySignal,
 } from '../state/signal.js'
+import { repeatedPageViewFields } from '../subscription/pageView.js'
 import { hilosLegalDocumentLabel } from './legalDocumentLabel.js'
 
 export const PROFILE_LEGAL_AGREEMENTS_SECTION = 'legalAgreements'
@@ -142,8 +143,9 @@ export function createHilosLegalAgreementsStore(context: HilosLegalContext) {
                 next.held?.revisionId !== held.held?.revisionId
               )
             }))
+        const page = context.scopes.page()
         if (
-          context.scopes.page()?.key === HilosPages.PROFILE_AGREEMENTS &&
+          page?.key === HilosPages.PROFILE_AGREEMENTS &&
           changedTextRevisions
         ) {
           // A group frame carries no text. Keep the previous matched state/text pair until
@@ -153,6 +155,7 @@ export function createHilosLegalAgreementsStore(context: HilosLegalContext) {
               type: SIGNAL_TYPE_PAGE_SUBSCRIBE,
               page: HilosPages.PROFILE_AGREEMENTS,
               params: {},
+              ...repeatedPageViewFields(context.connection, page),
             }),
           )
           return

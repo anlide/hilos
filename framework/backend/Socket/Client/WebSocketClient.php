@@ -28,6 +28,7 @@ use Hilos\Constants\SocketConstants;
 use Hilos\Constants\TimeConstants;
 use Hilos\Constants\WebSocketConstants;
 use Hilos\Core\Analytics\AnalyticsBrowserEntry;
+use Hilos\Core\Analytics\AnalyticsPageView;
 use Hilos\Core\EventLoop\EventLoop;
 use Hilos\Core\EventLoop\EventLoopTimer;
 use Hilos\Core\EventLoop\Exception\EventLoopException;
@@ -3920,8 +3921,18 @@ abstract class WebSocketClient extends AbstractClient implements WebSocketClient
                 // Only parsing sees connection frames in order, the same order used for actions.
                 // The queue cannot preserve it: DaemonManager::parkUntilIdentified() parks a
                 // subscription whose page instance is the person until identity arrives; actions pass it.
+                // The opening pair of a subscribe goes nowhere else: its DTO does not read it, and a
+                // frame without a usable pair is an ordinary opening rather than a refusal.
                 match ($type) {
-                    SignalTypeConstants::PAGE_SUBSCRIBE => Hilos::$ac?->openPageSession($acceptKey, $page, $params),
+                    SignalTypeConstants::PAGE_SUBSCRIBE => Hilos::$ac?->openPageSession(
+                        $acceptKey,
+                        $page,
+                        $params,
+                        AnalyticsPageView::fromBrowser(
+                            $decoded[SignalPayloadConstants::FIELD_PAGE_OPENING_KEY] ?? null,
+                            $decoded[SignalPayloadConstants::FIELD_PAGE_VIEW_KIND] ?? null,
+                        ),
+                    ),
                     SignalTypeConstants::PAGE_UPDATE_SUBSCRIPTION => Hilos::$ac?->updatePageSession($acceptKey, $page, $params),
                     default => throw new UnsupportedOperationException("Unsupported page signal type: {$type}"),
                 };

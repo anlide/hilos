@@ -246,6 +246,57 @@ final class PiiRegistryCoverageTest extends IntegrationTestCase
         }
     }
 
+    /** Page views are removed whole, while the page session beside them keeps its row. */
+    public function testAnonymizationPurgesPageViewsAndKeepsThePageSession(): void
+    {
+        $this->assertTrue(PiiRegistry::collect()->isPurged(self::CONNECTION_INDEX, 'hilos_analytics_page_view'));
+        $statements = self::passStatements();
+        Database::transactionStart();
+        try {
+            $moment = 1766500000123;
+            $pageKey = RandomHelper::secureHex(16);
+            Database::sql(
+                'INSERT INTO `hilos_analytics_ws_connection` (`accept_key`, `opened_ts`) VALUES (?, ?)',
+                [RandomHelper::secureHex(16), $moment],
+            );
+            $connectionId = Database::lastInsertId();
+            Database::sql('INSERT INTO `hilos_analytics_page` (`page_name`, `created_ts`) VALUES (?, ?)', ['restore-probe', $moment]);
+            $pageId = Database::lastInsertId();
+            $params = '{"probe":1}';
+            Database::sql(
+                'INSERT INTO `hilos_analytics_page_params` (`sha1_hash`, `params_json`, `created_ts`) VALUES (UNHEX(SHA1(?)), ?, ?)',
+                [$params, $params, $moment],
+            );
+            $paramsId = Database::lastInsertId();
+            Database::sql(
+                'INSERT INTO `hilos_analytics_page_session` (`session_key`, `ws_connection_id`, `page_id`, `opened_ts`) '
+                . 'VALUES (UNHEX(?), ?, ?, ?)',
+                [$pageKey, $connectionId, $pageId, $moment],
+            );
+            $pageSessionId = Database::lastInsertId();
+            Database::sql(
+                'INSERT INTO `hilos_analytics_page_view` '
+                . '(`page_key`, `view_no`, `page_opening_key`, `page_view_kind`, `page_params_id`, `created_ts`) '
+                . "VALUES (UNHEX(?), 1, UNHEX(?), 'open', ?, ?), (UNHEX(?), 2, UNHEX(?), 'change', NULL, ?)",
+                [$pageKey, $pageKey, $paramsId, $moment, $pageKey, $pageKey, $moment],
+            );
+            $readViews = 'SELECT `id` FROM `hilos_analytics_page_view`';
+            $readPageSession = 'SELECT * FROM `hilos_analytics_page_session` WHERE `id` = ?';
+            $this->assertCount(2, Database::sql($readViews)->rows());
+            $pageSession = Database::sql($readPageSession, [$pageSessionId])->row();
+            $this->assertNotNull($pageSession);
+
+            foreach ($statements as $statement) {
+                Database::sqlRun($statement);
+            }
+
+            $this->assertSame([], Database::sql($readViews)->rows());
+            $this->assertSame($pageSession, Database::sql($readPageSession, [$pageSessionId])->row());
+        } finally {
+            Database::transactionRollback();
+        }
+    }
+
     /** A connection loses its key and addresses, while its moments and the link to its launch's end stay. */
     public function testAnonymizationKeepsTheLaunchLinkAndMomentsOfConnections(): void
     {

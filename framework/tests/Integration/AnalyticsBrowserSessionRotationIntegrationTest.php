@@ -10,6 +10,8 @@ use Hilos\Core\Analytics\AnalyticsBrowserEntry;
 use Hilos\Core\Analytics\AnalyticsCollector;
 use Hilos\Core\Analytics\AnalyticsJournalLoader;
 use Hilos\Core\Analytics\AnalyticsJournalRecord;
+use Hilos\Core\Analytics\AnalyticsPageView;
+use Hilos\Core\Analytics\AnalyticsPageViewKind;
 use Hilos\Core\Analytics\AnalyticsPersonEvent;
 use Hilos\Core\Analytics\AnalyticsStore;
 use Hilos\Database\Database;
@@ -288,6 +290,62 @@ final class AnalyticsBrowserSessionRotationIntegrationTest extends AnalyticsSche
     }
 
     /**
+     * A guest's tab and the same tab signed in are two connections of two sessions until the rename arrives.
+     * The merge moves the connections alone: each view stays with its page, and the page with its connection.
+     *
+     * @throws HilosException When a journal file cannot be loaded
+     */
+    public function testViewsUnderBothTokensStayWithTheirConnectionsWhenTheRenameArrivesLast(): void
+    {
+        $guestPage = '11111111111111111111111111111111';
+        $memberPage = '22222222222222222222222222222222';
+        $opening = '33333333333333333333333333333333';
+        $collector = new AnalyticsCollector();
+        $loader = new AnalyticsJournalLoader(new AnalyticsStore());
+        $collector->openWsConnection(self::ACCEPT_KEY, null);
+        $collector->attachWsConnectionToBrowserSession(self::ACCEPT_KEY, self::OLD_TOKEN, null, null);
+        $collector->openWsConnection('new-connection', null);
+        $collector->attachWsConnectionToBrowserSession('new-connection', self::NEW_TOKEN, null, null);
+        $this->loadJournal($collector, $loader);
+        $change = static fn(string $pageKey, string $room, int $ts, int $viewNo): array => AnalyticsJournalRecord::pageSessionUpdate(
+            $pageKey, ['room' => $room], $ts, new AnalyticsPageView($opening, AnalyticsPageViewKind::Change, $viewNo),
+        );
+        $this->loadRecords($loader, 'both-tokens.jsonl', [
+            AnalyticsJournalRecord::pageSessionOpen(
+                $guestPage, self::ACCEPT_KEY, 'chat', ['room' => 'a'], 10, new AnalyticsPageView($opening, AnalyticsPageViewKind::Open, 0),
+            ),
+            $change($guestPage, 'b', 20, 1),
+            AnalyticsJournalRecord::pageSessionOpen(
+                $memberPage, 'new-connection', 'chat', ['room' => 'b'], 30, new AnalyticsPageView($opening, AnalyticsPageViewKind::Repeat, 0),
+            ),
+            $change($memberPage, 'c', 40, 1),
+        ]);
+
+        $views = static fn(string $guestToken): array => [
+            [$guestPage, '0', $opening, 'open', 'a', '10', self::ACCEPT_KEY, $guestToken],
+            [$guestPage, '1', $opening, 'change', 'b', '20', self::ACCEPT_KEY, $guestToken],
+            [$memberPage, '1', $opening, 'change', 'c', '40', 'new-connection', self::NEW_TOKEN],
+        ];
+        $this->assertCount(2, $this->browserSessionIds());
+        $this->assertSame($views(self::OLD_TOKEN), $this->pageViews());
+
+        $collector->renameBrowserSession(self::OLD_TOKEN, self::NEW_TOKEN);
+        $this->loadJournal($collector, $loader);
+        $this->assertCount(1, $this->browserSessionIds());
+        $this->assertSame($views(self::NEW_TOKEN), $this->pageViews());
+
+        // A writer that remembers neither session loads one more change of the guest's page, and the first one again.
+        $this->loadRecords(new AnalyticsJournalLoader(new AnalyticsStore()), 'after-merge.jsonl', [
+            $change($guestPage, 'd', 25, 2),
+            $change($guestPage, 'e', 50, 1),
+        ]);
+        $this->assertCount(1, $this->browserSessionIds());
+        [$opened, $changed, $returned] = $views(self::NEW_TOKEN);
+        $late = [$guestPage, '2', $opening, 'change', 'd', '25', self::ACCEPT_KEY, self::NEW_TOKEN];
+        $this->assertSame([$opened, $changed, $late, $returned], $this->pageViews());
+    }
+
+    /**
      * @throws HilosException When a journal file cannot be loaded
      */
     public function testARenameLoadedBeforeEitherTokenDoesNotCreateAnEmptySession(): void
@@ -301,6 +359,45 @@ final class AnalyticsBrowserSessionRotationIntegrationTest extends AnalyticsSche
         $this->loadJournal($collector);
         $this->assertCount(1, $this->browserSessionIds());
         $this->assertSame(self::NEW_TOKEN, $this->tokenOf($this->browserSessionIds()[0]));
+    }
+
+    /**
+     * Loads records of the master as one journal file, every one of which must apply.
+     *
+     * @param AnalyticsJournalLoader $loader Writer's loader
+     * @param string $fileName Name of the ready file
+     * @param list<array<string, mixed>> $records Records in the order of the file
+     * @throws HilosException When the load fails
+     */
+    private function loadRecords(AnalyticsJournalLoader $loader, string $fileName, array $records): void
+    {
+        $lines = [];
+        foreach ($records as $record) {
+            $line = AnalyticsJournalRecord::encode($record);
+            $this->assertNotNull($line);
+            $lines[] = $line;
+        }
+
+        $this->assertSame([], $loader->load('', $fileName, $lines)->skipped);
+    }
+
+    /**
+     * @return list<list<?string>> Page key, number, opening key, kind, room parameter and moment of every view,
+     *     with the connection its page was opened on and the token of that connection's session
+     * @throws DatabaseException When the query fails
+     */
+    private function pageViews(): array
+    {
+        return array_map(array_values(...), Database::sql(
+            'SELECT LOWER(HEX(v.`page_key`)), v.`view_no`, LOWER(HEX(v.`page_opening_key`)), v.`page_view_kind`,
+                JSON_UNQUOTE(JSON_EXTRACT(d.`params_json`, \'$.room\')), v.`created_ts`, c.`accept_key`, b.`session_token`
+             FROM `hilos_analytics_page_view` v
+             LEFT JOIN `hilos_analytics_page_params` d ON d.`id` = v.`page_params_id`
+             LEFT JOIN `hilos_analytics_page_session` p ON p.`session_key` = v.`page_key`
+             LEFT JOIN `hilos_analytics_ws_connection` c ON c.`id` = p.`ws_connection_id`
+             LEFT JOIN `hilos_analytics_browser_session` b ON b.`id` = c.`browser_session_id`
+             ORDER BY v.`page_key`, v.`view_no`',
+        )->rows());
     }
 
     /**

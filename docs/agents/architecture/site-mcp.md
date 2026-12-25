@@ -647,8 +647,8 @@ Check for no change receipt on reads or refusals (not in the code yet — HIL-27
 ## What Analytics Counts
 
 The [router](../../../framework/backend/API/Router/HttpRouter.php#L221) starts
-ordinary HTTP accounting. The [collector](../../../framework/backend/Core/Analytics/AnalyticsCollector.php#L635)
-ignores request parameters and [finishes](../../../framework/backend/Core/Analytics/AnalyticsCollector.php#L658)
+ordinary HTTP accounting. The [collector](../../../framework/backend/Core/Analytics/AnalyticsCollector.php#L643)
+ignores request parameters and [finishes](../../../framework/backend/Core/Analytics/AnalyticsCollector.php#L666)
 an [`api_request`](analytics.md#the-records) with status and duration. For a
 parked request this happens on [reply](../../../framework/backend/Socket/Client/HttpClient.php#L467)
 or on [departure with a null status](../../../framework/backend/Socket/Client/HttpClient.php#L682).

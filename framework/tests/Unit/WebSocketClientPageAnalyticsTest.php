@@ -22,7 +22,9 @@ use Hilos\Environment\EnvAccessor;
 use Hilos\Hilos;
 use Hilos\Socket\SocketException;
 use Hilos\Socket\WebSocket\DTO\WebSocketActionSignalDTO;
+use Hilos\Socket\WebSocket\DTO\WebSocketPageSubscribeSignalDTO;
 use PHPUnit\Framework\Attributes\DataProvider;
+use PHPUnit\Framework\Attributes\TestWith;
 use PHPUnit\Framework\TestCase;
 
 /** Page analytics follows raw connection frames before the master's signal queue is drained. */
@@ -30,6 +32,7 @@ final class WebSocketClientPageAnalyticsTest extends TestCase
 {
     private const int FINAL_TEXT_FRAME = 0x81;
     private const int MAX_SHORT_PAYLOAD_BYTES = 125;
+    private const string OPENING_KEY = '0123456789abcdef0123456789abcdef';
 
     private ?SignalRouter $previousSignalRouter = null;
     private ?EnvAccessor $previousEnv = null;
@@ -56,6 +59,17 @@ final class WebSocketClientPageAnalyticsTest extends TestCase
     {
         yield 'text above largest action limit' => ["\x81\x65"];
         yield 'binary above default limit' => ["\x82\x51"];
+    }
+
+    /** @return iterable<string, array{array<string, mixed>}> Fields of a subscribe that name no usable opening */
+    public static function framesWithoutAUsableOpening(): iterable
+    {
+        yield 'a client that sends no pair' => [[]];
+        yield 'a key without a kind' => [['pageOpeningKey' => self::OPENING_KEY]];
+        yield 'a kind without a key' => [['pageViewKind' => 'repeat']];
+        yield 'a key of another length' => [['pageOpeningKey' => 'abc', 'pageViewKind' => 'repeat']];
+        yield 'an unknown kind' => [['pageOpeningKey' => self::OPENING_KEY, 'pageViewKind' => 'reopen']];
+        yield 'values of other types' => [['pageOpeningKey' => 7, 'pageViewKind' => ['repeat']]];
     }
 
     /** Installs the collector before the handshake opens its connection. */
@@ -154,6 +168,80 @@ final class WebSocketClientPageAnalyticsTest extends TestCase
         $this->assertSame($records[1]['key'], $records[2]['pageKey']);
         $this->assertSame($records[1]['key'], $records[3]['key']);
         $this->assertNull($records[4]['pageKey']);
+    }
+
+    /** The pair names the view of the opening; the page itself, its number and its action stay the server's own. */
+    public function testASubscribeCarriesOnTheOpeningItNamesUnderAPageKeyOfItsOwn(): void
+    {
+        $probe = $this->handshakenProbe();
+        $probe->feed(
+            $this->subscribeFrame(['pageOpeningKey' => self::OPENING_KEY, 'pageViewKind' => 'change'])
+            . $this->textFrame('{"type":"action","action":"probe_action","data":{}}')
+            . $this->textFrame('{"type":"page_update_subscription","page":"main","params":{"tab":"files"}}')
+            . $this->subscribeFrame(['pageOpeningKey' => self::OPENING_KEY, 'pageViewKind' => 'repeat']),
+        );
+
+        [, $first, $action, $update, $close, $second] = $this->records();
+        $view = static fn(array $record): array => [
+            $record['t'], $record['params'], $record['pageOpeningKey'], $record['pageViewKind'], $record['viewNo'],
+        ];
+        $this->assertSame([AnalyticsJournalRecord::TYPE_PAGE_SESSION_OPEN, ['room' => 'a'], self::OPENING_KEY, 'change', 0], $view($first));
+        $this->assertSame([AnalyticsJournalRecord::TYPE_USER_ACTION, $first['key']], [$action['t'], $action['pageKey']]);
+        $this->assertSame(
+            [AnalyticsJournalRecord::TYPE_PAGE_SESSION_UPDATE, ['room' => 'a', 'tab' => 'files'], self::OPENING_KEY, 'change', 1],
+            $view($update),
+        );
+        $this->assertSame([AnalyticsJournalRecord::TYPE_PAGE_SESSION_CLOSE, $first['key']], [$close['t'], $close['key']]);
+        $this->assertSame([AnalyticsJournalRecord::TYPE_PAGE_SESSION_OPEN, ['room' => 'a'], self::OPENING_KEY, 'repeat', 0], $view($second));
+        $this->assertCount(3, array_unique([self::OPENING_KEY, $first['key'], $second['key']]));
+    }
+
+    /**
+     * @param array<string, mixed> $fields Fields of the frame beside its page and parameters
+     */
+    #[DataProvider('framesWithoutAUsableOpening')]
+    public function testASubscribeWithoutAUsableOpeningIsAnOrdinaryOpening(array $fields): void
+    {
+        $probe = $this->handshakenProbe();
+        $handshake = $probe->outboundBytes();
+        $probe->feed($this->subscribeFrame($fields));
+
+        [, $opening] = $this->records();
+        $this->assertSame(
+            [AnalyticsJournalRecord::TYPE_PAGE_SESSION_OPEN, $opening['key'], 'open', 0],
+            [$opening['t'], $opening['pageOpeningKey'], $opening['pageViewKind'], $opening['viewNo']],
+        );
+        $this->assertSame($handshake, $probe->outboundBytes());
+    }
+
+    /**
+     * The page is asked for in the same words whatever the pair says, and whether or not analytics runs.
+     *
+     * @param bool $analytics Whether the process collects analytics
+     */
+    #[TestWith([true], 'analytics on')]
+    #[TestWith([false], 'analytics off')]
+    public function testTheOpeningPairStaysOutOfTheSubscribeSignal(bool $analytics): void
+    {
+        if (!$analytics) {
+            Hilos::$ac = null;
+        }
+        $probe = $this->handshakenProbe();
+        self::assertSame(SignalTypeConstants::HANDSHAKE, Hilos::$sr->getNextQueuedSignal()?->signalType->getType());
+        $probe->feed($this->subscribeFrame(['pageOpeningKey' => self::OPENING_KEY, 'pageViewKind' => 'repeat']));
+
+        $subscribe = Hilos::$sr->getNextQueuedSignal();
+        self::assertNotNull($subscribe);
+        self::assertSame(SignalTypeConstants::PAGE_SUBSCRIBE, $subscribe->signalType->getType());
+        self::assertSame('main', $subscribe->signalName->getName());
+        self::assertInstanceOf(WebSocketPageSubscribeSignalDTO::class, $subscribe->data);
+        self::assertSame([
+            'acceptKey' => $probe->acceptKey,
+            'page' => 'main',
+            'params' => ['room' => 'a'],
+            'deliveryId' => $probe->acceptKey . ':1',
+        ], $subscribe->data->toArray());
+        self::assertFalse(Hilos::$sr->hasQueuedSignals());
     }
 
     /** Finite numeric types and numeric-looking text reach the usual action queue and journal. */
@@ -323,6 +411,20 @@ final class WebSocketClientPageAnalyticsTest extends TestCase
         $this->assertLessThanOrEqual(self::MAX_SHORT_PAYLOAD_BYTES, strlen($payload));
 
         return chr(self::FINAL_TEXT_FRAME) . chr(strlen($payload)) . $payload;
+    }
+
+    /**
+     * @param array<string, mixed> $fields Fields of the frame beside its page and parameters
+     * @return string Frame subscribing to the main page in room a
+     */
+    private function subscribeFrame(array $fields): string
+    {
+        return WebSocketClientTestProbe::browserTextFrame(json_encode([
+            SignalPayloadConstants::FIELD_TYPE => SignalTypeConstants::PAGE_SUBSCRIBE,
+            SignalPayloadConstants::FIELD_PAGE => 'main',
+            SignalPayloadConstants::FIELD_PARAMS => ['room' => 'a'],
+            ...$fields,
+        ], JSON_THROW_ON_ERROR));
     }
 
     /**

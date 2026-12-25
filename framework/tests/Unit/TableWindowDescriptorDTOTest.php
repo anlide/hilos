@@ -5,7 +5,11 @@ declare(strict_types=1);
 namespace Hilos\Tests\Unit;
 
 use Hilos\Constants\SignalTypeConstants;
+use Hilos\Core\Analytics\AnalyticsCollector;
+use Hilos\Core\Analytics\AnalyticsJournalRecord;
+use Hilos\Core\Analytics\DTO\AnalyticsJournalAppendSignalData;
 use Hilos\Core\Exception\InvalidFormatException;
+use Hilos\Core\Router\AgentSignalData;
 use Hilos\Core\Router\SignalRouter;
 use Hilos\Core\Table\DTO\TableAnchorDTO;
 use Hilos\Core\Table\DTO\TableSortDTO;
@@ -13,6 +17,7 @@ use Hilos\Core\Table\DTO\TableSortOrderDTO;
 use Hilos\Core\Table\DTO\TableWindowDescriptorDTO;
 use Hilos\Core\Table\TableAnchorDirection;
 use Hilos\Core\Table\TableConstants;
+use Hilos\Environment\EnvAccessor;
 use Hilos\Hilos;
 use Hilos\Socket\WebSocket\DTO\WebSocketPageSubscribeSignalDTO;
 use Hilos\Tests\Fixtures\WireContract;
@@ -93,46 +98,57 @@ final class TableWindowDescriptorDTOTest extends TestCase
         $this->assertSame(1, $restored->tableWindows['settings']->pageIndex);
     }
 
-    /** A reconnect carries the retained windows into the queued page subscription. */
-    public function testTheBrowserSubscribeFrameRestoresNumberedAndAnchoredWindows(): void
+    /**
+     * A subscribe carries its windows into the queued page subscription, and its opening pair into the
+     * analytics journal alone.
+     */
+    public function testTheBrowserSubscribeFrameRestoresItsWindowsAndLeavesItsOpeningPairToAnalytics(): void
     {
         $previousRouter = Hilos::$sr;
+        $previousEnv = Hilos::$env;
         $previousCollector = Hilos::$ac;
-        Hilos::$sr = new SignalRouter();
-        Hilos::$ac = null;
+        Hilos::$env = new EnvAccessor();
 
         try {
             WireContract::read('frame/page_subscribe.json')->prove([
                 'numbered-and-anchored' => function (WireContractCase $case): void {
-                    $client = WebSocketClientTestProbe::createSocketless();
-                    $client->acceptKey = 'subscribe-client';
-                    $client->acceptJson($case->json());
+                    [$subscribe, $opening] = $this->acceptSubscribe($case);
+                    $this->assertSame(['id' => '42'], $subscribe->params);
+                    $this->assertSame(['numbered', 'anchored'], array_keys($subscribe->tableWindows));
 
-                    $signal = Hilos::$sr->getNextQueuedSignal();
-                    $this->assertSame(SignalTypeConstants::PAGE_SUBSCRIBE, $signal?->signalType->getType());
-                    $this->assertSame('p', $signal->signalName->getName());
-                    $this->assertInstanceOf(WebSocketPageSubscribeSignalDTO::class, $signal->data);
-                    $this->assertNull(Hilos::$sr->getNextQueuedSignal());
-
-                    $restored = $signal->data;
-                    $this->assertSame($client->acceptKey, $restored->acceptKey);
-                    $this->assertSame($client->acceptKey . ':1', $restored->deliveryId);
-                    $this->assertSame('p', $restored->page);
-                    $this->assertSame(['id' => '42'], $restored->params);
-                    $this->assertSame(['numbered', 'anchored'], array_keys($restored->tableWindows));
-
-                    $numbered = $restored->tableWindows['numbered'];
+                    $numbered = $subscribe->tableWindows['numbered'];
                     $this->assertSame(2, $numbered->pageIndex);
                     $this->assertNull($numbered->anchor);
 
-                    $anchored = $restored->tableWindows['anchored'];
+                    $anchored = $subscribe->tableWindows['anchored'];
                     $this->assertNull($anchored->pageIndex);
                     $this->assertSame(['id' => 1], $anchored->anchor?->toArray());
                     $this->assertSame(TableAnchorDirection::After, $anchored->anchorDirection);
+                    $this->assertSame([$opening['key'], 'open'], [$opening['pageOpeningKey'], $opening['pageViewKind']]);
+                },
+                'view-open' => function (WireContractCase $case): void {
+                    [$subscribe, $opening] = $this->acceptSubscribe($case);
+                    $this->assertSame(['id' => '42'], $subscribe->params);
+                    $this->assertSame([], $subscribe->tableWindows);
+                    $this->assertOpeningPair($case, 'open', $opening);
+                },
+                'view-change' => function (WireContractCase $case): void {
+                    [$subscribe, $opening] = $this->acceptSubscribe($case);
+                    $this->assertSame(['id' => '43'], $subscribe->params);
+                    $this->assertSame([], $subscribe->tableWindows);
+                    $this->assertOpeningPair($case, 'change', $opening);
+                },
+                'view-repeat' => function (WireContractCase $case): void {
+                    [$subscribe, $opening] = $this->acceptSubscribe($case);
+                    $this->assertSame(['id' => '43'], $subscribe->params);
+                    $this->assertSame(['numbered'], array_keys($subscribe->tableWindows));
+                    $this->assertSame(2, $subscribe->tableWindows['numbered']->pageIndex);
+                    $this->assertOpeningPair($case, 'repeat', $opening);
                 },
             ]);
         } finally {
             Hilos::$ac = $previousCollector;
+            Hilos::$env = $previousEnv;
             Hilos::$sr = $previousRouter;
         }
     }
@@ -208,5 +224,59 @@ final class TableWindowDescriptorDTOTest extends TestCase
             TableWindowDescriptorDTO::LIMIT => 10,
             TableWindowDescriptorDTO::RENDERED => ['name', ['presence']],
         ]);
+    }
+
+    /**
+     * Feeds one subscribe sample to a handshaken connection whose process collects analytics.
+     *
+     * @param WireContractCase $case Subscribe the browser sent
+     * @return array{WebSocketPageSubscribeSignalDTO, array<string, mixed>} The one queued subscribe and the
+     *     journal record of the page it opened
+     */
+    private function acceptSubscribe(WireContractCase $case): array
+    {
+        Hilos::$sr = new SignalRouter();
+        Hilos::$ac = new AnalyticsCollector();
+        $client = WebSocketClientTestProbe::createSocketless();
+        $client->feedBrowserUpgrade(null, WebSocketClientTestProbe::browserTextFrame($case->text()));
+
+        $this->assertSame(SignalTypeConstants::HANDSHAKE, Hilos::$sr->getNextQueuedSignal()?->signalType->getType());
+        $signal = Hilos::$sr->getNextQueuedSignal();
+        $this->assertSame(SignalTypeConstants::PAGE_SUBSCRIBE, $signal?->signalType->getType());
+        $this->assertSame('p', $signal->signalName->getName());
+        $this->assertInstanceOf(WebSocketPageSubscribeSignalDTO::class, $signal->data);
+        $this->assertNull(Hilos::$sr->getNextQueuedSignal());
+        $this->assertSame($client->acceptKey, $signal->data->acceptKey);
+        $this->assertSame($client->acceptKey . ':1', $signal->data->deliveryId);
+        $this->assertSame('p', $signal->data->page);
+        $this->assertArrayNotHasKey('pageOpeningKey', $signal->data->toArray());
+        $this->assertArrayNotHasKey('pageViewKind', $signal->data->toArray());
+
+        Hilos::$ac->flush();
+        $journal = Hilos::$sr->getNextQueuedSignal();
+        $this->assertInstanceOf(AgentSignalData::class, $journal?->data);
+        $this->assertInstanceOf(AnalyticsJournalAppendSignalData::class, $journal->data->data);
+        $lines = $journal->data->data->lines;
+        $this->assertCount(2, $lines);
+        $opening = json_decode($lines[1], true, flags: JSON_THROW_ON_ERROR);
+        $this->assertSame(AnalyticsJournalRecord::TYPE_PAGE_SESSION_OPEN, $opening['t']);
+        $this->assertSame($case->frame['params'], $opening['params']);
+
+        return [$signal->data, $opening];
+    }
+
+    /**
+     * @param WireContractCase $case Subscribe the browser sent
+     * @param string $kind Kind of the view the case stands for
+     * @param array<string, mixed> $opening Journal record of the page the subscribe opened
+     */
+    private function assertOpeningPair(WireContractCase $case, string $kind, array $opening): void
+    {
+        $this->assertSame(
+            [$case->frame['pageOpeningKey'], $kind],
+            [$opening['pageOpeningKey'], $opening['pageViewKind']],
+        );
+        $this->assertSame($case->frame['pageViewKind'], $kind);
+        $this->assertNotSame($opening['key'], $opening['pageOpeningKey']);
     }
 }

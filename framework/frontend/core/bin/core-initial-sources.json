@@ -196,6 +196,7 @@
   "src/subscription/bindTableViewport.ts",
   "src/subscription/hilosPageSubscribeParams.ts",
   "src/subscription/pageReadyGate.ts",
+  "src/subscription/pageView.ts",
   "src/table/TableViewportController.ts",
   "src/table/hilosTableColumn.ts",
   "src/table/tableBulkRequest.ts",

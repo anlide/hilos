@@ -24,8 +24,9 @@ use WeakReference;
  * Every process, including the master, builds records of the analytics journal
  * ({@see AnalyticsJournalRecord}). They gather in {@see AnalyticsJournalOutbox} and go to the
  * journal agent of the node in batches; one writer per cluster loads them into the tables.
- * The collector touches no database. The master remembers its live connections and their page
- * keys and names; correlation keys are captured only during synchronous action or request dispatch.
+ * The collector touches no database. The master remembers its live connections and the page open
+ * on each: its key, name, whole route parameters and last numbered view. Correlation keys are
+ * captured only during synchronous action or request dispatch.
  *
  * A worker session and an agent session are named by a key the process draws in memory
  * (`RandomHelper::hex()`, the tolerant axis: the key only has to not collide, nobody guesses it),
@@ -367,11 +368,15 @@ final class AnalyticsCollector
     /**
      * Opens a page session on a WS connection, closing any prior one first.
      *
+     * Every opening draws its own page session key, a repeat of the page included; the view only
+     * says which opening of the browser it carries on.
+     *
      * @param string $acceptKey WebSocket accept key; unknown is ignored
      * @param string $pageName Page name being opened; empty is ignored
      * @param ?array<string, mixed> $params Page route params, or null
+     * @param ?AnalyticsPageView $view View 0 the browser named, or null for an opening known by its own session key
      */
-    public function openPageSession(string $acceptKey, string $pageName, ?array $params = null): void
+    public function openPageSession(string $acceptKey, string $pageName, ?array $params = null, ?AnalyticsPageView $view = null): void
     {
         if (!array_key_exists($acceptKey, $this->connections) || $pageName === '') {
             return;
@@ -379,17 +384,18 @@ final class AnalyticsCollector
 
         $this->closeOpenPage($acceptKey);
         $key = RandomHelper::hex(self::SESSION_KEY_BYTES);
-        $this->connections[$acceptKey] = new AnalyticsOpenPage($key, $pageName);
-        $this->record(AnalyticsJournalRecord::pageSessionOpen($key, $acceptKey, $pageName, $params, $this->nowTs()), null);
+        $openPage = new AnalyticsOpenPage($key, $pageName, $params, $view ?? new AnalyticsPageView($key, AnalyticsPageViewKind::Open, 0));
+        $this->connections[$acceptKey] = $openPage;
+        $this->record(AnalyticsJournalRecord::pageSessionOpen($key, $acceptKey, $pageName, $params, $this->nowTs(), $openPage->view), null);
     }
 
     /**
-     * Updates the route params of the current page session.
+     * Records the next view of the current page session with the whole params the update leaves it with.
      * A frame naming another page is ignored, as it is by the master's {@see SubscriptionRegistry}.
      *
      * @param string $acceptKey WebSocket accept key; empty is ignored
      * @param string $pageName Page name that must match the open session
-     * @param ?array<string, mixed> $params New page route params, or null
+     * @param ?array<string, mixed> $params Route params to lay over the current ones; null changes nothing
      */
     public function updatePageSession(string $acceptKey, string $pageName, ?array $params): void
     {
@@ -398,7 +404,9 @@ final class AnalyticsCollector
             return;
         }
 
-        $this->record(AnalyticsJournalRecord::pageSessionUpdate($openPage->key, $params, $this->nowTs()), null);
+        $updated = $openPage->updated($params);
+        $this->connections[$acceptKey] = $updated;
+        $this->record(AnalyticsJournalRecord::pageSessionUpdate($updated->key, $updated->params, $this->nowTs(), $updated->view), null);
     }
 
     /**

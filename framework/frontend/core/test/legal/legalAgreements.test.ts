@@ -2,6 +2,7 @@ import { applyServerTime } from '../../src/session/serverClock.js'
 import { hilosTimeZone } from '../../src/timeZone/timeZoneState.js'
 import { describe, expect, it, vi } from 'vitest'
 import { type ActionLifecycle } from '../../src/connection/actionLifecycle.js'
+import { pageAnalyticsEnabled } from '../../src/connection/HilosConnection.js'
 import {
   createHilosLegalAgreementsStore,
   describeHilosLegalAgreement,
@@ -12,6 +13,7 @@ import {
   legalAgreementsStateSchema,
   legalChangeSchema,
 } from '../../src/legal/legalAgreements.js'
+import { bindPageScope } from '../../src/subscription/bindPageScope.js'
 import {
   agreement,
   change,
@@ -261,6 +263,45 @@ it('refreshes the matched agreement state and text when another tab accepts a di
   expect(store.texts.get()).toEqual(nextTexts)
   world.emit(next)
   expect(world.frames).toHaveLength(1)
+  stop()
+})
+
+it('asks for the texts of the page on screen as a repeat of its opening, also after the page scope is replaced', () => {
+  const world = legalContext({} as ActionLifecycle, { analytics: true })
+  const pages = bindPageScope(world.context.connection, world.context.scopes)
+  pages.subscribe('hilos_profile_agreements')
+  pages.releaseOnSession()
+  const store = createHilosLegalAgreementsStore(world.context)
+  const stop = store.start()
+  const answer = { legalAgreements: state, legalAgreementTexts: texts }
+  const next = { documents: [{ ...agreement, held: agreement.current }] }
+  world.answer(answer)
+  world.emit(next)
+  pages.awaitPageAnswer()
+  world.answer(answer)
+  world.emit(next)
+  world.answer(answer)
+  // The socket in use now collects no views, though the opening was named on another one.
+  vi.spyOn(world.context.connection, pageAnalyticsEnabled).mockReturnValue(
+    false,
+  )
+  world.emit(next)
+
+  const opened = {
+    type: 'page_subscribe',
+    page: 'hilos_profile_agreements',
+    params: {},
+    pageOpeningKey: expect.stringMatching(/^[0-9a-f]{32}$/),
+    pageViewKind: 'open',
+  }
+  expect(world.frames[0]).toEqual(opened)
+  const { pageOpeningKey } = world.frames[0] as { pageOpeningKey: string }
+  const repeated = { ...opened, pageOpeningKey, pageViewKind: 'repeat' }
+  expect(world.frames.slice(1)).toEqual([
+    repeated,
+    repeated,
+    { type: 'page_subscribe', page: 'hilos_profile_agreements', params: {} },
+  ])
   stop()
 })
 

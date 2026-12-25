@@ -82,6 +82,7 @@ final class FrameworkTablesWithoutEntity implements TablesWithoutEntityProvider
             'hilos_analytics_ws_connection_ipv4_change' => ['changed_ts'],
             'hilos_analytics_ws_connection_ipv6_change' => ['changed_ts'],
             'hilos_analytics_page_session' => ['opened_ts', 'closed_ts'],
+            'hilos_analytics_page_view' => ['created_ts'],
             'hilos_analytics_person_event' => ['created_ts'],
             'hilos_analytics_worker_session' => ['started_ts', 'stopped_ts'],
             'hilos_analytics_agent_session' => ['started_ts', 'stopped_ts'],
@@ -195,6 +196,7 @@ final class FrameworkTablesWithoutEntity implements TablesWithoutEntityProvider
                 'new_ipv6' => AnonymizationStrategy::NULLIFY,
             ],
             'hilos_analytics_page_session' => [],
+            'hilos_analytics_page_view' => AnonymizationStrategy::PURGE,
             'hilos_analytics_person_event' => AnonymizationStrategy::PURGE,
             'hilos_analytics_worker_session' => [],
             'hilos_analytics_agent_session' => [],
@@ -297,6 +299,7 @@ final class FrameworkTablesWithoutEntity implements TablesWithoutEntityProvider
                 'opened_ts',
                 'closed_ts',
             ],
+            'hilos_analytics_page_view' => [],
             'hilos_analytics_person_event' => [],
             // `session_key` is a random name a process drew in memory for its own session, nothing more.
             'hilos_analytics_worker_session' => [

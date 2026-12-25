@@ -1,0 +1,2 @@
+-- hilos-framework: {"format":1,"kind":"change","units":["analytics"],"parts":[{"changeId":"20261224175013306969_HIL-2744_page_view","unit":"analytics","upSha256":"f6d1b50e28c4941acdf69f7dd5852b3084ba7f94e3b0187536db57bdee29ac6e","downSha256":"8d5e81758533e2f7cf7b1725ae318c271dffb52c31595e74ae59746146370798"}],"upSha256":"f6d1b50e28c4941acdf69f7dd5852b3084ba7f94e3b0187536db57bdee29ac6e","downSha256":"8d5e81758533e2f7cf7b1725ae318c271dffb52c31595e74ae59746146370798"}
+DROP TABLE `hilos_analytics_page_view`;

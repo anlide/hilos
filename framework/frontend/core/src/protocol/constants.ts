@@ -142,6 +142,12 @@ export const FIELD_TYPE = 'type'
 /** Subscribe frame key carrying the page key (PHP `SignalPayloadConstants::FIELD_PAGE`). */
 export const FIELD_PAGE = 'page'
 
+/** Page subscribe key naming the opening its view belongs to, beside the view's kind (PHP `SignalPayloadConstants::FIELD_PAGE_OPENING_KEY`). */
+export const FIELD_PAGE_OPENING_KEY = 'pageOpeningKey'
+
+/** Page subscribe key saying why the page is asked for: `open`, `change` or `repeat` (PHP `SignalPayloadConstants::FIELD_PAGE_VIEW_KIND`). */
+export const FIELD_PAGE_VIEW_KIND = 'pageViewKind'
+
 /** Group frame key carrying the group identifier (PHP `SignalPayloadConstants::FIELD_GROUP`). */
 export const FIELD_GROUP = 'group'
 

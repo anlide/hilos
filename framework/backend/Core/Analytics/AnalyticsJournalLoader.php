@@ -51,6 +51,7 @@ final class AnalyticsJournalLoader
     private const string KIND_EVENT_KIND = 'event_kind';
     private const string KIND_ACTOR_KIND = 'actor_kind';
     private const string KIND_SETTING_OPERATION = 'setting_operation';
+    private const string KIND_PAGE_VIEW_KIND = 'page_view_kind';
 
     /** @var int Widest value of a `VARCHAR(100)` column the records feed: names, tokens, accept keys */
     private const int NAME_MAX_CHARS = 100;
@@ -183,11 +184,17 @@ final class AnalyticsJournalLoader
             AnalyticsJournalRecord::KEY_PAGE => self::KIND_NAME,
             AnalyticsJournalRecord::KEY_PARAMS => self::KIND_PAYLOAD,
             AnalyticsJournalRecord::KEY_TS => self::KIND_MOMENT,
+            AnalyticsJournalRecord::KEY_PAGE_OPENING_KEY => self::KIND_SESSION_KEY,
+            AnalyticsJournalRecord::KEY_PAGE_VIEW_KIND => self::KIND_PAGE_VIEW_KIND,
+            AnalyticsJournalRecord::KEY_VIEW_NO => self::KIND_UNSIGNED_INT,
         ],
         AnalyticsJournalRecord::TYPE_PAGE_SESSION_UPDATE => [
             AnalyticsJournalRecord::KEY_KEY => self::KIND_SESSION_KEY,
             AnalyticsJournalRecord::KEY_PARAMS => self::KIND_PAYLOAD,
             AnalyticsJournalRecord::KEY_TS => self::KIND_MOMENT,
+            AnalyticsJournalRecord::KEY_PAGE_OPENING_KEY => self::KIND_SESSION_KEY,
+            AnalyticsJournalRecord::KEY_PAGE_VIEW_KIND => self::KIND_PAGE_VIEW_KIND,
+            AnalyticsJournalRecord::KEY_VIEW_NO => self::KIND_UNSIGNED_INT,
         ],
         AnalyticsJournalRecord::TYPE_PAGE_SESSION_CLOSE => [
             AnalyticsJournalRecord::KEY_KEY => self::KIND_SESSION_KEY,
@@ -249,6 +256,13 @@ final class AnalyticsJournalLoader
         ],
     ];
 
+    /** @var list<string> Fields naming the view of a page opening or a page update: all three or none */
+    private const array PAGE_VIEW_FIELDS = [
+        AnalyticsJournalRecord::KEY_PAGE_OPENING_KEY,
+        AnalyticsJournalRecord::KEY_PAGE_VIEW_KIND,
+        AnalyticsJournalRecord::KEY_VIEW_NO,
+    ];
+
     /**
      * The declared fields a record type may lack; present, they are held to their kind like the rest.
      *
@@ -256,6 +270,8 @@ final class AnalyticsJournalLoader
      */
     private const array OPTIONAL_FIELDS = [
         AnalyticsJournalRecord::TYPE_WS_CONNECTION_OPEN => [AnalyticsJournalRecord::KEY_RUN_KEY],
+        AnalyticsJournalRecord::TYPE_PAGE_SESSION_OPEN => self::PAGE_VIEW_FIELDS,
+        AnalyticsJournalRecord::TYPE_PAGE_SESSION_UPDATE => self::PAGE_VIEW_FIELDS,
         AnalyticsJournalRecord::TYPE_API_REQUEST => [AnalyticsJournalRecord::KEY_IP],
         AnalyticsJournalRecord::TYPE_PERSON_EVENT => [AnalyticsJournalRecord::KEY_ACTION_KEY],
     ];
@@ -382,6 +398,10 @@ final class AnalyticsJournalLoader
             return AnalyticsJournalSkip::MALFORMED;
         }
         if ($type === AnalyticsJournalRecord::TYPE_ACTION_ACTOR && !$this->isActionActorShape($record)) {
+            return AnalyticsJournalSkip::MALFORMED;
+        }
+        $isOpening = $type === AnalyticsJournalRecord::TYPE_PAGE_SESSION_OPEN;
+        if (($isOpening || $type === AnalyticsJournalRecord::TYPE_PAGE_SESSION_UPDATE) && !$this->isPageViewShape($record, $isOpening)) {
             return AnalyticsJournalSkip::MALFORMED;
         }
 
@@ -693,7 +713,7 @@ final class AnalyticsJournalLoader
     {
         $id = $this->store->openPageSession($nodeId, $record[AnalyticsJournalRecord::KEY_KEY],
             $record[AnalyticsJournalRecord::KEY_ACCEPT_KEY], $record[AnalyticsJournalRecord::KEY_PAGE],
-            $record[AnalyticsJournalRecord::KEY_PARAMS], $record[AnalyticsJournalRecord::KEY_TS]);
+            $record[AnalyticsJournalRecord::KEY_PARAMS], $record[AnalyticsJournalRecord::KEY_TS], $this->pageView($record));
         return $id === null ? AnalyticsJournalSkip::UNKNOWN_CONNECTION : null;
     }
 
@@ -706,9 +726,22 @@ final class AnalyticsJournalLoader
     private function applyPageSessionUpdate(array $record, string $nodeId): ?AnalyticsJournalSkip
     {
         $this->store->updatePageSession($record[AnalyticsJournalRecord::KEY_KEY],
-            $record[AnalyticsJournalRecord::KEY_PARAMS], $record[AnalyticsJournalRecord::KEY_TS]);
+            $record[AnalyticsJournalRecord::KEY_PARAMS], $record[AnalyticsJournalRecord::KEY_TS], $this->pageView($record));
         $this->store->addPagePresence($nodeId, $record[AnalyticsJournalRecord::KEY_KEY], $record[AnalyticsJournalRecord::KEY_TS]);
         return null;
+    }
+
+    /**
+     * @param array<mixed> $record Well-formed page opening or page update
+     * @return ?AnalyticsPageView View the record stands for, or null when the record names none
+     */
+    private function pageView(array $record): ?AnalyticsPageView
+    {
+        return isset($record[AnalyticsJournalRecord::KEY_VIEW_NO]) ? new AnalyticsPageView(
+            $record[AnalyticsJournalRecord::KEY_PAGE_OPENING_KEY],
+            AnalyticsPageViewKind::from($record[AnalyticsJournalRecord::KEY_PAGE_VIEW_KIND]),
+            $record[AnalyticsJournalRecord::KEY_VIEW_NO],
+        ) : null;
     }
 
     /**
@@ -896,6 +929,27 @@ final class AnalyticsJournalLoader
     }
 
     /**
+     * @param array<mixed> $record Page opening or page update with fields of their declared kinds
+     * @param bool $isOpening Whether the record opens the page rather than updates it
+     * @return bool Whether the view is absent as a whole, or whole and possible for the record
+     */
+    private function isPageViewShape(array $record, bool $isOpening): bool
+    {
+        $present = array_intersect(self::PAGE_VIEW_FIELDS, array_keys($record));
+        if ($present === []) {
+            return true;
+        }
+        if ($present !== self::PAGE_VIEW_FIELDS) {
+            return false;
+        }
+
+        return $isOpening
+            ? $record[AnalyticsJournalRecord::KEY_VIEW_NO] === 0
+            : $record[AnalyticsJournalRecord::KEY_VIEW_NO] > 0
+                && $record[AnalyticsJournalRecord::KEY_PAGE_VIEW_KIND] !== AnalyticsPageViewKind::Open->value;
+    }
+
+    /**
      * Whether every field the type declares is present, unless it is optional, and of its kind.
      *
      * @param array<mixed> $record Decoded record
@@ -953,6 +1007,7 @@ final class AnalyticsJournalLoader
             self::KIND_EVENT_KIND => is_string($value) && in_array($value, AnalyticsPersonEvent::KINDS, true),
             self::KIND_ACTOR_KIND => is_string($value) && AnalyticsActionActorKind::tryFrom($value) !== null,
             self::KIND_SETTING_OPERATION => is_string($value) && AnalyticsSettingOperation::tryFrom($value) !== null,
+            self::KIND_PAGE_VIEW_KIND => is_string($value) && AnalyticsPageViewKind::tryFrom($value) !== null,
         };
     }
 

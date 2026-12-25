@@ -40,6 +40,7 @@ import {
   type TableViewportDescriptor,
   captureCurrentSocket,
   capturePreparedSession,
+  pageAnalyticsEnabled,
 } from '../connection/HilosConnection.js'
 import { HilosPages } from '../routing/hilosPages.js'
 import {
@@ -59,6 +60,13 @@ import {
   type ScopePayload,
 } from '../state/normalizer.js'
 import { createSignal, type ReadonlySignal } from '../state/signal.js'
+import {
+  bindPageView,
+  nextPageView,
+  pageViewFields,
+  sameParams,
+  type PageView,
+} from './pageView.js'
 
 /** The page status the auth gate owns: only its resume takes this one down. */
 const UNAUTHORIZED = 401
@@ -80,6 +88,7 @@ export interface PageSubscriptionConnection {
   readonly state: ConnectionState
   readonly reconnectDragging: boolean
   [captureCurrentSocket]?: HilosConnection[typeof captureCurrentSocket]
+  [pageAnalyticsEnabled]?: HilosConnection[typeof pageAnalyticsEnabled]
   send(text: string): boolean
   on<K extends keyof PageSubscriptionEventMap>(
     event: K,
@@ -174,6 +183,10 @@ export class PageSubscription {
     prepared: boolean
     /** An in-place move uses the current window controls even before preparation. */
     followingMove?: boolean
+    /** The last page view sent for this page; survives reconnects and a visit to the same page. */
+    sentView?: PageView
+    /** A visit asks for the page and no frame has named it yet. */
+    visited: boolean
   } | null = null
 
   private detached = false
@@ -373,10 +386,14 @@ export class PageSubscription {
     if (this.detached) return new Scope('page', pageKey)
 
     this.subscribeDelivered = false
+    const sentView =
+      this.current?.pageKey === pageKey ? this.current.sentView : undefined
     const current = (this.current = {
       pageKey,
       params: { ...params },
       prepared: false,
+      sentView,
+      visited: true,
     })
     this.subscriptionAttempt.set(null)
     this.notifySubscriptionWaiters()
@@ -947,6 +964,7 @@ export class PageSubscription {
     if (this.scopes.page() === scope) {
       if (current && this.current === current) {
         current.scope = scope
+        bindPageView(scope, current)
       } else if (this.detached) {
         this.scopes.dropPage()
       }
@@ -1049,7 +1067,13 @@ export class PageSubscription {
         }),
       )
     }
-    const text = JSON.stringify(frame)
+    const view = nextPageView(
+      this.connection,
+      current.sentView,
+      current.visited,
+      params,
+    )
+    const text = JSON.stringify({ ...frame, ...pageViewFields(view) })
     if (!isCurrent()) return
 
     const delivered = this.connection.send(text)
@@ -1059,6 +1083,10 @@ export class PageSubscription {
     if (delivered) {
       if (current.params !== params) current.params = { ...params }
       current.prepared = true
+      if (view) {
+        current.sentView = view
+        current.visited = false
+      }
       this.subscriptionAttempt.set({ serviceKeys })
     }
     this.notifySubscriptionWaiters()
@@ -1070,28 +1098,4 @@ export class PageSubscription {
       check()
     }
   }
-}
-
-/** Compare JSON param values, preserving array order while ignoring map key order. */
-function sameParams(left: unknown, right: unknown): boolean {
-  if (left === right) return true
-  if (
-    left === null ||
-    right === null ||
-    typeof left !== 'object' ||
-    typeof right !== 'object' ||
-    Array.isArray(left) !== Array.isArray(right)
-  ) {
-    return false
-  }
-  const leftMap = left as Record<string, unknown>
-  const rightMap = right as Record<string, unknown>
-  const keys = Object.keys(leftMap)
-  return (
-    keys.length === Object.keys(rightMap).length &&
-    keys.every(
-      (key) =>
-        Object.hasOwn(rightMap, key) && sameParams(leftMap[key], rightMap[key]),
-    )
-  )
 }

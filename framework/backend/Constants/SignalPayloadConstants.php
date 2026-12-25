@@ -21,6 +21,12 @@ final class SignalPayloadConstants
     /** @var string Payload field key for params */
     public const string FIELD_PARAMS = 'params';
 
+    /** @var string Payload field key for the browser-drawn key of a page opening, read by analytics only */
+    public const string FIELD_PAGE_OPENING_KEY = 'pageOpeningKey';
+
+    /** @var string Payload field key for what a subscribe did to the shown page: open, change or repeat */
+    public const string FIELD_PAGE_VIEW_KIND = 'pageViewKind';
+
     /** @var string Payload field key for group identifier */
     public const string FIELD_GROUP = 'group';
 

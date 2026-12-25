@@ -271,7 +271,7 @@ const TERMS = {
 type PublicApi = typeof TERMS | typeof PRIVACY
 
 /** Build a real page scope with controllable tracked replies and complete answers. */
-function publicWorld(api: PublicApi, start = true) {
+function publicWorld(api: PublicApi, start = true, analytics = false) {
   const requests: {
     name: string
     payload: unknown
@@ -293,6 +293,7 @@ function publicWorld(api: PublicApi, start = true) {
       [api.section]: api.behind,
       legalAgreements: { documents: [api.agreement] },
     },
+    analytics,
   })
   world.context.scopes.session.data.set('currentUser', { type: 'user', id: 1 })
   const store: Omit<HilosLegalPublicDocumentStore, 'copy'> = api.create(
@@ -403,6 +404,34 @@ describe.each([PRIVACY, TERMS])('$document public store lifecycle', (api) => {
     expect(world.store.agreement.get()).toEqual(world.covered)
     off()
     world.stop()
+  })
+
+  it('refreshes the page on screen as a repeat of its opening, and names none before one was sent', () => {
+    const world = publicWorld(api, false, true)
+    const pages = bindPageScope(world.context.connection, world.context.scopes)
+    pages.subscribe(api.page)
+    const behind = {
+      [api.section]: api.behind,
+      legalAgreements: { documents: [api.agreement] },
+    }
+    world.answer(behind)
+    const stop = world.store.start()
+    world.emit({ documents: [world.covered] })
+    const plain = { type: 'page_subscribe', page: api.page, params: {} }
+    expect(world.frames).toEqual([plain])
+
+    world.answer(behind)
+    pages.releaseOnSession()
+    world.emit({ documents: [world.covered] })
+    const [, opened, repeated] = world.frames as Record<string, unknown>[]
+    expect(opened).toEqual({
+      ...plain,
+      pageOpeningKey: expect.stringMatching(/^[0-9a-f]{32}$/),
+      pageViewKind: 'open',
+    })
+    expect(repeated).toEqual({ ...opened, pageViewKind: 'repeat' })
+    expect(world.frames).toHaveLength(3)
+    stop()
   })
 
   it('refreshes when its current changes even when its held revision does not', () => {

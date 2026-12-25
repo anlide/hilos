@@ -24,6 +24,48 @@
           }
         }
       }
+    },
+    "view-open": {
+      "from": "browser",
+      "frame": {
+        "type": "page_subscribe",
+        "page": "p",
+        "params": { "id": "42" },
+        "pageOpeningKey": "0123456789abcdef0123456789abcdef",
+        "pageViewKind": "open"
+      },
+      "any": { "/pageOpeningKey": "id" }
+    },
+    "view-change": {
+      "from": "browser",
+      "frame": {
+        "type": "page_subscribe",
+        "page": "p",
+        "params": { "id": "43" },
+        "pageOpeningKey": "1123456789abcdef0123456789abcdef",
+        "pageViewKind": "change"
+      },
+      "any": { "/pageOpeningKey": "id" }
+    },
+    "view-repeat": {
+      "from": "browser",
+      "frame": {
+        "type": "page_subscribe",
+        "page": "p",
+        "params": { "id": "43" },
+        "tableWindows": {
+          "numbered": {
+            "filter": {},
+            "sort": [{ "field": "id", "direction": "asc" }],
+            "limit": 1,
+            "pageIndex": 2,
+            "rendered": []
+          }
+        },
+        "pageOpeningKey": "2123456789abcdef0123456789abcdef",
+        "pageViewKind": "repeat"
+      },
+      "any": { "/pageOpeningKey": "id" }
     }
   }
 }

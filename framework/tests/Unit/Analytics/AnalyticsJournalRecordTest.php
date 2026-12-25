@@ -9,6 +9,8 @@ use Hilos\Core\Analytics\AnalyticsActionActorKind;
 use Hilos\Core\Analytics\AnalyticsJournalRecord;
 use Hilos\Core\Analytics\AnalyticsLossCount;
 use Hilos\Core\Analytics\AnalyticsLossReason;
+use Hilos\Core\Analytics\AnalyticsPageView;
+use Hilos\Core\Analytics\AnalyticsPageViewKind;
 use Hilos\Core\Analytics\AnalyticsSettingOperation;
 use Hilos\Core\Analytics\DTO\AnalyticsJournalAppendSignalData;
 use Hilos\Core\Analytics\DTO\AnalyticsJournalLoadedSignalData;
@@ -102,6 +104,34 @@ final class AnalyticsJournalRecordTest extends TestCase
         self::assertSame(
             [['t' => 'ws_run_end', 'runKey' => $runKey, 'ts' => -20]],
             array_map(static fn(string $sent): array => json_decode($sent, true, flags: JSON_THROW_ON_ERROR), $received->lines),
+        );
+    }
+
+    public function testAPageOpeningAndItsUpdateNameTheirViewOnlyWhenItIsKnown(): void
+    {
+        $pageKey = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+        $openingKey = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
+        $opening = ['t' => 'page_session_open', 'key' => $pageKey, 'acceptKey' => 'accept', 'page' => 'chat', 'params' => ['room' => 1], 'ts' => 10];
+        $update = ['t' => 'page_session_update', 'key' => $pageKey, 'params' => null, 'ts' => 20];
+
+        self::assertSame($opening, AnalyticsJournalRecord::pageSessionOpen($pageKey, 'accept', 'chat', ['room' => 1], 10));
+        self::assertSame($update, AnalyticsJournalRecord::pageSessionUpdate($pageKey, null, 20));
+
+        foreach ([
+            [AnalyticsPageViewKind::Open, 'open'],
+            [AnalyticsPageViewKind::Change, 'change'],
+            [AnalyticsPageViewKind::Repeat, 'repeat'],
+        ] as [$kind, $wireKind]) {
+            self::assertSame(
+                [...$opening, 'pageOpeningKey' => $openingKey, 'pageViewKind' => $wireKind, 'viewNo' => 0],
+                AnalyticsJournalRecord::pageSessionOpen(
+                    $pageKey, 'accept', 'chat', ['room' => 1], 10, new AnalyticsPageView($openingKey, $kind, 0),
+                ),
+            );
+        }
+        self::assertSame(
+            [...$update, 'pageOpeningKey' => $openingKey, 'pageViewKind' => 'change', 'viewNo' => 3],
+            AnalyticsJournalRecord::pageSessionUpdate($pageKey, null, 20, new AnalyticsPageView($openingKey, AnalyticsPageViewKind::Change, 3)),
         );
     }
 

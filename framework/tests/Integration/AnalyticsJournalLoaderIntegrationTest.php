@@ -15,6 +15,8 @@ use Hilos\Core\Analytics\AnalyticsJournalLoadOutcome;
 use Hilos\Core\Analytics\AnalyticsJournalRecord;
 use Hilos\Core\Analytics\AnalyticsJournalSkip;
 use Hilos\Core\Analytics\AnalyticsLossReason;
+use Hilos\Core\Analytics\AnalyticsPageView;
+use Hilos\Core\Analytics\AnalyticsPageViewKind;
 use Hilos\Core\Analytics\AnalyticsPersonEvent;
 use Hilos\Core\Analytics\AnalyticsSettingOperation;
 use Hilos\Core\Analytics\AnalyticsStore;
@@ -71,6 +73,10 @@ final class AnalyticsJournalLoaderIntegrationTest extends AnalyticsSchemaIntegra
     private const string OTHER_ACCEPT_KEY = 'hil-2742-other-accept-key';
 
     private const string PAGE_KEY = '99999999999999999999999999999999';
+
+    private const string OTHER_PAGE_KEY = '88888888888888888888888888888888';
+
+    private const string PAGE_OPENING_KEY = '77777777777777777777777777777777';
 
     private const string RUN_KEY = '11111111111111111111111111111111';
 
@@ -581,6 +587,322 @@ final class AnalyticsJournalLoaderIntegrationTest extends AnalyticsSchemaIntegra
             AnalyticsJournalRecord::userAction(self::ACTION_KEY, self::OTHER_ACCEPT_KEY, self::PAGE_KEY, 'send', null, $ts + 18),
         ], $coldWriter)->skipped);
         $this->assertSame($closedConnections, $this->connections());
+    }
+
+    /**
+     * @throws HilosException When a load fails
+     */
+    public function testEveryViewOfAPageStaysAndThePageHoldsTheParametersOfTheLatestOne(): void
+    {
+        $ts = self::STARTED_TS;
+        $change = $this->pageChange(1, 'b', $ts);
+        $loader = $this->loader();
+        $lines = $this->lines([
+            AnalyticsJournalRecord::wsConnectionOpen(self::ACCEPT_KEY, null, $ts, self::RUN_KEY),
+            $this->pageOpening('a', $ts),
+            $change,
+            $change,
+            $this->pageChange(2, 'a', $ts),
+            AnalyticsJournalRecord::pageSessionUpdate(
+                self::PAGE_KEY, ['room' => 'c'], $ts + 5, new AnalyticsPageView(self::PAGE_OPENING_KEY, AnalyticsPageViewKind::Repeat, 3),
+            ),
+        ]);
+        $this->assertSame([], $loader->load(self::NODE, 'hil-2744.jsonl', $lines)->skipped);
+
+        $views = [
+            [self::PAGE_KEY, '0', self::PAGE_OPENING_KEY, 'open', 'a', (string)$ts],
+            [self::PAGE_KEY, '1', self::PAGE_OPENING_KEY, 'change', 'b', (string)$ts],
+            [self::PAGE_KEY, '2', self::PAGE_OPENING_KEY, 'change', 'a', (string)$ts],
+        ];
+        $page = [self::PAGE_KEY, self::ACCEPT_KEY, 'a', (string)$ts, null];
+        $this->assertSame($views, $this->pageViews());
+        $this->assertSame([$page], $this->pageSessions());
+        $this->assertSame([[self::ACCEPT_KEY, (string)($ts + 5)]], $this->presence());
+
+        // The same file again, then its records under other moments and parameters in another file.
+        $this->assertTrue($loader->load(self::NODE, 'hil-2744.jsonl', $lines)->alreadyLoaded);
+        $this->load([$this->pageOpening('d', $ts + 7), $this->pageChange(2, 'd', $ts + 8)], $loader);
+        $this->assertSame($views, $this->pageViews());
+        $this->assertSame([$page], $this->pageSessions());
+
+        // Another node may give its file the same name; its page counts its views from its own opening.
+        $repeated = new AnalyticsPageView(self::PAGE_OPENING_KEY, AnalyticsPageViewKind::Repeat, 0);
+        $loader->load(self::OTHER_NODE, 'hil-2744.jsonl', $this->lines([
+            AnalyticsJournalRecord::wsConnectionOpen(self::OTHER_ACCEPT_KEY, null, $ts, self::OTHER_RUN_KEY),
+            AnalyticsJournalRecord::pageSessionOpen(self::OTHER_PAGE_KEY, self::OTHER_ACCEPT_KEY, 'chat', ['room' => 'e'], $ts + 9, $repeated),
+        ]));
+        $this->assertSame($views, $this->pageViews());
+        $this->assertSame([[self::OTHER_PAGE_KEY, self::OTHER_ACCEPT_KEY, 'e', (string)($ts + 9), null], $page], $this->pageSessions());
+
+        $this->load([$this->pageChange(1, null, $ts + 10, self::OTHER_PAGE_KEY)], $loader, self::OTHER_NODE);
+        $this->assertSame([[self::OTHER_PAGE_KEY, '1', self::PAGE_OPENING_KEY, 'change', null, (string)($ts + 10)], ...$views], $this->pageViews());
+        $this->assertSame([[self::OTHER_PAGE_KEY, self::OTHER_ACCEPT_KEY, null, (string)($ts + 9), null], $page], $this->pageSessions());
+    }
+
+    /**
+     * A guest opens a page, changes it twice and signs in: the tab comes back on another connection,
+     * subscribes to the page again on its own and then changes it once more.
+     *
+     * @throws HilosException When a load fails
+     */
+    public function testAGuestsViewsReachTheTablesFromTheirFramesAndSurviveTheSignIn(): void
+    {
+        $guest = WebSocketClientTestProbe::createSocketless();
+        $member = WebSocketClientTestProbe::createSocketless();
+        $guest->acceptedActions = $member->acceptedActions = ['send'];
+        $lines = $this->linesOfFrames(function (AnalyticsCollector $collector) use ($guest, $member): void {
+            $guest->feedBrowserUpgrade(null);
+            $collector->attachWsConnectionToBrowserSession($guest->acceptKey, self::TOKEN, null, null);
+            $guest->feed($this->pageFrame('page_subscribe', ['room' => 'a', 'tab' => 'files'], 'open'));
+            $guest->feed($this->pageFrame('page_update_subscription', ['room' => 'b']));
+            $guest->feed($this->pageFrame('page_update_subscription', ['room' => 'c']));
+            $guest->feed($guest::browserTextFrame('{"type":"action","action":"send","data":{}}'));
+            $collector->renameBrowserSession(self::TOKEN, self::ROTATED_TOKEN);
+            $guest->announceClose();
+            $member->feedBrowserUpgrade(null);
+            $collector->attachWsConnectionToBrowserSession($member->acceptKey, self::ROTATED_TOKEN, null, null);
+            $member->feed($this->pageFrame('page_subscribe', ['room' => 'c', 'tab' => 'files'], 'repeat'));
+            $member->feed($this->pageFrame('page_update_subscription', ['room' => 'd']));
+            $member->feed($member::browserTextFrame('{"type":"action","action":"send","data":{}}'));
+        });
+        $records = array_map(static fn(string $line): array => json_decode($line, true, flags: JSON_THROW_ON_ERROR), $lines);
+        $of = static fn(string $type): array => array_values(array_filter($records, static fn(array $record): bool => $record['t'] === $type));
+        $openings = $of('page_session_open');
+        $updates = $of('page_session_update');
+        [$guestAction, $memberAction] = $of('user_action');
+        $this->assertCount(2, $openings);
+        $this->assertCount(3, $updates);
+        [$guestPage, $memberPage] = array_column($openings, 'key');
+
+        // The journal carries the last change of the guest twice.
+        $loader = $this->loader();
+        $changed = array_search($updates[1], $records, true);
+        $this->assertIsInt($changed);
+        $file = [...array_slice($lines, 0, $changed + 1), ...array_slice($lines, $changed)];
+        $this->assertSame([], $loader->load(self::NODE, 'hil-2744.jsonl', $file)->skipped);
+        $this->assertTrue($loader->load(self::NODE, 'hil-2744.jsonl', $file)->alreadyLoaded);
+
+        $views = [
+            [$guestPage, '0', self::PAGE_OPENING_KEY, 'open', 'a', (string)$openings[0]['ts']],
+            [$guestPage, '1', self::PAGE_OPENING_KEY, 'change', 'b', (string)$updates[0]['ts']],
+            [$guestPage, '2', self::PAGE_OPENING_KEY, 'change', 'c', (string)$updates[1]['ts']],
+            [$memberPage, '1', self::PAGE_OPENING_KEY, 'change', 'd', (string)$updates[2]['ts']],
+        ];
+        $pages = [
+            [$guestPage, $guest->acceptKey, 'c', (string)$openings[0]['ts'], (string)$of('page_session_close')[0]['ts']],
+            [$memberPage, $member->acceptKey, 'd', (string)$openings[1]['ts'], null],
+        ];
+        $attempts = [
+            [$guestAction['key'], $guest->acceptKey, $guestPage, $guestPage, (string)$guestAction['ts']],
+            [$memberAction['key'], $member->acceptKey, $memberPage, $memberPage, (string)$memberAction['ts']],
+        ];
+        $byKey = static fn(array $first, array $second): int => strcmp($first[0] . $first[1], $second[0] . $second[1]);
+        usort($views, $byKey);
+        usort($pages, $byKey);
+        usort($attempts, $byKey);
+        $this->assertSame($views, $this->pageViews());
+        $this->assertSame($pages, $this->pageSessions());
+        $this->assertSame($attempts, $this->attemptPages());
+        $this->assertSame([['4', '4']], $this->rows('SELECT COUNT(*), SUM(JSON_UNQUOTE(JSON_EXTRACT(d.`params_json`, \'$.tab\')) = \'files\')
+            FROM `hilos_analytics_page_view` v JOIN `hilos_analytics_page_params` d ON d.`id` = v.`page_params_id`'));
+    }
+
+    /**
+     * Both halves of the journal are loaded by writers that remember nothing, the later half first.
+     *
+     * @throws HilosException When a load fails
+     */
+    public function testAReturnToTheFirstParametersWithinOneMillisecondIsItsOwnView(): void
+    {
+        $client = WebSocketClientTestProbe::createSocketless();
+        $lines = $this->linesOfFrames(function () use ($client): void {
+            $client->feedBrowserUpgrade(null);
+            $client->feed(
+                $this->pageFrame('page_subscribe', ['room' => 'a'], 'open')
+                . $this->pageFrame('page_update_subscription', ['room' => 'b'])
+                . $this->pageFrame('page_update_subscription', ['room' => 'a'])
+                . $this->pageFrame('page_update_subscription', []),
+            );
+        });
+        $records = array_map(
+            static fn(string $line): array => [...json_decode($line, true, flags: JSON_THROW_ON_ERROR), 'ts' => self::STARTED_TS],
+            $lines,
+        );
+        $this->assertSame(
+            ['ws_connection_open', 'page_session_open', 'page_session_update', 'page_session_update', 'page_session_update'],
+            array_column($records, 't'),
+        );
+
+        $this->load(array_slice($records, 3));
+        $this->load(array_slice($records, 0, 3));
+
+        $page = $records[1]['key'];
+        $this->assertSame([
+            [$page, '0', self::PAGE_OPENING_KEY, 'open', 'a', (string)self::STARTED_TS],
+            [$page, '1', self::PAGE_OPENING_KEY, 'change', 'b', (string)self::STARTED_TS],
+            [$page, '2', self::PAGE_OPENING_KEY, 'change', 'a', (string)self::STARTED_TS],
+        ], $this->pageViews());
+        $this->assertSame([[$page, $client->acceptKey, 'a', (string)self::STARTED_TS, null]], $this->pageSessions());
+    }
+
+    /**
+     * Every file is loaded by a writer that remembers nothing of the ones before it.
+     *
+     * @throws HilosException When a load fails
+     */
+    public function testViewsLoadedInReverseOrderAddHistoryAndLeaveThePageAtItsLatestParameters(): void
+    {
+        $ts = self::STARTED_TS;
+        $this->assertSame([], $this->load([
+            $this->pageChange(2, 'c', $ts + 2),
+            $this->pageChange(1, 'e', $ts + 6, self::OTHER_PAGE_KEY),
+        ])->skipped);
+        $latest = [self::PAGE_KEY, '2', self::PAGE_OPENING_KEY, 'change', 'c', (string)($ts + 2)];
+        $changeOfOther = [self::OTHER_PAGE_KEY, '1', self::PAGE_OPENING_KEY, 'change', 'e', (string)($ts + 6)];
+        $this->assertSame([$changeOfOther, $latest], $this->pageViews());
+        $this->assertSame([], $this->pageSessions());
+
+        // The other page carries on an opening already viewed, so its own opening is no view.
+        $repeated = new AnalyticsPageView(self::PAGE_OPENING_KEY, AnalyticsPageViewKind::Repeat, 0);
+        $this->load([
+            AnalyticsJournalRecord::wsConnectionOpen(self::ACCEPT_KEY, null, $ts, self::RUN_KEY),
+            $this->pageOpening('a', $ts),
+            AnalyticsJournalRecord::pageSessionClose(self::PAGE_KEY, $ts + 3),
+            AnalyticsJournalRecord::pageSessionOpen(self::OTHER_PAGE_KEY, self::ACCEPT_KEY, 'chat', ['room' => 'c'], $ts + 5, $repeated),
+        ]);
+        $opening = [self::PAGE_KEY, '0', self::PAGE_OPENING_KEY, 'open', 'a', (string)$ts];
+        $pages = [
+            [self::OTHER_PAGE_KEY, self::ACCEPT_KEY, 'e', (string)($ts + 5), null],
+            [self::PAGE_KEY, self::ACCEPT_KEY, 'c', (string)$ts, (string)($ts + 3)],
+        ];
+        $this->assertSame([$changeOfOther, $opening, $latest], $this->pageViews());
+        $this->assertSame($pages, $this->pageSessions());
+
+        $this->load([$this->pageChange(1, 'b', $ts + 1)]);
+        $this->assertSame([
+            $changeOfOther, $opening, [self::PAGE_KEY, '1', self::PAGE_OPENING_KEY, 'change', 'b', (string)($ts + 1)], $latest,
+        ], $this->pageViews());
+        $this->assertSame($pages, $this->pageSessions());
+    }
+
+    /**
+     * @throws DatabaseException When a statement fails
+     */
+    public function testViewsBeyondOnePortionAreAllWrittenAndTheLastPageIsSettled(): void
+    {
+        $store = new AnalyticsStore();
+        $store->openWsConnection(self::ACCEPT_KEY, null, self::STARTED_TS, self::NODE, self::RUN_KEY);
+        $change = new AnalyticsPageView(self::PAGE_OPENING_KEY, AnalyticsPageViewKind::Change, 1);
+        for ($number = 1; $number <= AnalyticsStore::FACT_PORTION_ROWS; $number++) {
+            $store->updatePageSession(md5("page {$number}"), ['room' => 'b'], self::STARTED_TS, $change);
+        }
+        $this->assertSame(2 * AnalyticsStore::FACT_PORTION_ROWS, $store->pendingFactCount());
+
+        $store->openPageSession(self::NODE, self::PAGE_KEY, self::ACCEPT_KEY, 'chat', ['room' => 'a'], self::STARTED_TS);
+        $store->updatePageSession(self::PAGE_KEY, ['room' => 'b'], self::STARTED_TS + 1, $change);
+        $store->flushFacts();
+
+        $this->assertSame(0, $store->pendingFactCount());
+        $this->assertSame(
+            [[(string)(AnalyticsStore::FACT_PORTION_ROWS + 1)]], $this->rows('SELECT COUNT(*) FROM `hilos_analytics_page_view`'),
+        );
+        $this->assertSame([[self::PAGE_KEY, self::ACCEPT_KEY, 'b', (string)self::STARTED_TS, null]], $this->pageSessions());
+    }
+
+    /**
+     * The file breaks on the end of the launch: a portion of its views is written by then, the rest is buffered.
+     *
+     * @param bool $restartWriter Whether another writer retries the interrupted file
+     * @throws HilosException When a load other than the broken one fails
+     */
+    #[TestWith([false], 'continue with the same writer')]
+    #[TestWith([true], 'resume with a fresh writer')]
+    public function testAnInterruptedFileLeavesNoViewAndEitherWriterLoadsItOnce(bool $restartWriter): void
+    {
+        $lastNo = AnalyticsStore::FACT_PORTION_ROWS + 1;
+        $changes = [];
+        for ($number = 1; $number <= $lastNo; $number++) {
+            $changes[] = $this->pageChange($number, "room {$number}", self::STARTED_TS + $number);
+        }
+        $lines = $this->lines([
+            AnalyticsJournalRecord::wsConnectionOpen(self::ACCEPT_KEY, null, self::STARTED_TS, self::RUN_KEY),
+            $this->pageOpening('a', self::STARTED_TS),
+            ...$changes,
+            AnalyticsJournalRecord::wsRunEnd(self::RUN_KEY, self::STARTED_TS + $lastNo),
+        ]);
+        $store = new AnalyticsStore();
+        $loader = new AnalyticsJournalLoader($store);
+
+        Database::sql('RENAME TABLE `hilos_analytics_ws_run_end` TO `hilos_analytics_ws_run_end_away`');
+        try {
+            $loader->load(self::NODE, 'hil-2744.jsonl', $lines);
+            $this->fail('The load wrote into a table that is gone');
+        } catch (DatabaseException) {
+            // The failure under test.
+        } finally {
+            Database::sql('RENAME TABLE `hilos_analytics_ws_run_end_away` TO `hilos_analytics_ws_run_end`');
+        }
+        $this->assertSame(0, $store->pendingFactCount());
+        foreach (['page_view', 'page_session', 'page_params', 'journal_file'] as $table) {
+            $this->assertSame([['0']], $this->rows("SELECT COUNT(*) FROM `hilos_analytics_{$table}`"), $table);
+        }
+
+        $other = $this->loader();
+        [$first, $second] = $restartWriter ? [$other, $loader] : [$loader, $other];
+        $this->assertSame([], $first->load(self::NODE, 'hil-2744.jsonl', $lines)->skipped);
+        $this->assertTrue($second->load(self::NODE, 'hil-2744.jsonl', $lines)->alreadyLoaded);
+
+        $this->assertSame([[(string)($lastNo + 1), '0', (string)$lastNo]], $this->rows(
+            'SELECT COUNT(*), MIN(`view_no`), MAX(`view_no`) FROM `hilos_analytics_page_view`',
+        ));
+        $this->assertSame(
+            [[self::PAGE_KEY, self::ACCEPT_KEY, "room {$lastNo}", (string)self::STARTED_TS, null]],
+            $this->pageSessions(),
+        );
+        $this->assertSame([[self::NODE, 'hil-2744.jsonl', (string)count($lines)]], $this->rows(
+            'SELECT `node_id`, `file_name`, `record_count` FROM `hilos_analytics_journal_file`',
+        ));
+    }
+
+    /**
+     * @throws HilosException When a load fails
+     */
+    public function testABrokenViewCostsItsRecordAndRecordsWithoutAViewKeepTheirOwnRules(): void
+    {
+        $ts = self::STARTED_TS;
+        $opening = $this->pageOpening('c', $ts, self::OTHER_PAGE_KEY);
+        $update = $this->pageChange(1, 'c', $ts);
+        $outcome = $this->load([
+            AnalyticsJournalRecord::wsConnectionOpen(self::ACCEPT_KEY, null, $ts, self::RUN_KEY),
+            $this->pageOpening('a', $ts),
+            array_diff_key($opening, [AnalyticsJournalRecord::KEY_PAGE_OPENING_KEY => true]),
+            [...$opening, AnalyticsJournalRecord::KEY_VIEW_NO => 1],
+            array_diff_key($update, [AnalyticsJournalRecord::KEY_VIEW_NO => true]),
+            [...$update, AnalyticsJournalRecord::KEY_VIEW_NO => 0],
+            [...$update, AnalyticsJournalRecord::KEY_PAGE_VIEW_KIND => AnalyticsPageViewKind::Open->value],
+            [...$update, AnalyticsJournalRecord::KEY_PAGE_VIEW_KIND => 'reopen'],
+            [...$opening, AnalyticsJournalRecord::KEY_ACCEPT_KEY => 'unknown-connection'],
+            $this->pageChange(2, 'b', $ts + 2),
+        ]);
+
+        $this->assertSame([
+            AnalyticsJournalSkip::MALFORMED->value => 6,
+            AnalyticsJournalSkip::UNKNOWN_CONNECTION->value => 1,
+        ], $outcome->skipped);
+        $views = [
+            [self::PAGE_KEY, '0', self::PAGE_OPENING_KEY, 'open', 'a', (string)$ts],
+            [self::PAGE_KEY, '2', self::PAGE_OPENING_KEY, 'change', 'b', (string)($ts + 2)],
+        ];
+        $page = [self::PAGE_KEY, self::ACCEPT_KEY, 'b', (string)$ts, null];
+        $this->assertSame($views, $this->pageViews());
+        $this->assertSame([$page], $this->pageSessions());
+
+        $this->assertSame([], $this->load([
+            AnalyticsJournalRecord::pageSessionOpen(self::OTHER_PAGE_KEY, self::ACCEPT_KEY, 'chat', ['room' => 'd'], $ts + 3),
+            AnalyticsJournalRecord::pageSessionUpdate(self::OTHER_PAGE_KEY, ['room' => 'e'], $ts + 4),
+        ])->skipped);
+        $this->assertSame($views, $this->pageViews());
+        $this->assertSame([[self::OTHER_PAGE_KEY, self::ACCEPT_KEY, 'e', (string)($ts + 3), null], $page], $this->pageSessions());
     }
 
     public function testGuestUnknownActorAndEvidenceWithoutAnAttemptStayDistinct(): void
@@ -1707,6 +2029,89 @@ final class AnalyticsJournalLoaderIntegrationTest extends AnalyticsSchemaIntegra
             JOIN `hilos_analytics_ws_connection` c ON c.`id` = a.`ws_connection_id`
             LEFT JOIN `hilos_analytics_page_session` p ON p.`id` = a.`page_session_id`
             ORDER BY a.`action_key`');
+    }
+
+    /**
+     * @param string $room Route parameter of the opening
+     * @param int $ts Moment of the opening, in milliseconds
+     * @param string $pageKey Page session key
+     * @return array<string, mixed> Opening of a page on the connection under test, as its view 0
+     */
+    private function pageOpening(string $room, int $ts, string $pageKey = self::PAGE_KEY): array
+    {
+        return AnalyticsJournalRecord::pageSessionOpen(
+            $pageKey, self::ACCEPT_KEY, 'chat', ['room' => $room], $ts, new AnalyticsPageView(self::PAGE_OPENING_KEY, AnalyticsPageViewKind::Open, 0),
+        );
+    }
+
+    /**
+     * @param int $viewNo Number of the update within its page
+     * @param ?string $room New route parameter, or null for a page left without any
+     * @param int $ts Moment of the update, in milliseconds
+     * @param string $pageKey Page session key
+     * @return array<string, mixed> Update of the page to other parameters
+     */
+    private function pageChange(int $viewNo, ?string $room, int $ts, string $pageKey = self::PAGE_KEY): array
+    {
+        return AnalyticsJournalRecord::pageSessionUpdate(
+            $pageKey, $room === null ? null : ['room' => $room], $ts,
+            new AnalyticsPageView(self::PAGE_OPENING_KEY, AnalyticsPageViewKind::Change, $viewNo),
+        );
+    }
+
+    /**
+     * @param callable(AnalyticsCollector): void $frames Feeds the frames to clients under a collector of their own
+     * @return list<string> Journal lines the master wrote for them, in order
+     */
+    private function linesOfFrames(callable $frames): array
+    {
+        $previousCollector = Hilos::$ac;
+        Hilos::$ac = new AnalyticsCollector();
+        try {
+            $frames(Hilos::$ac);
+            Hilos::$ac->flush();
+
+            return $this->queuedJournalLines();
+        } finally {
+            Hilos::$ac = $previousCollector;
+        }
+    }
+
+    /**
+     * @param string $type Page signal type
+     * @param array<string, string> $params Route parameters the frame carries
+     * @param ?string $kind What a subscribe did to the page, or null for a frame that names no opening
+     * @return string Browser frame about the chat page
+     */
+    private function pageFrame(string $type, array $params, ?string $kind = null): string
+    {
+        return WebSocketClientTestProbe::browserTextFrame(json_encode([
+            'type' => $type,
+            'page' => 'chat',
+            'params' => $params,
+            ...($kind === null ? [] : ['pageOpeningKey' => self::PAGE_OPENING_KEY, 'pageViewKind' => $kind]),
+        ], JSON_THROW_ON_ERROR));
+    }
+
+    /** @return list<list<?string>> Page key, number, opening key, kind, room parameter and moment of every stored view */
+    private function pageViews(): array
+    {
+        return $this->rows('SELECT LOWER(HEX(v.`page_key`)), v.`view_no`, LOWER(HEX(v.`page_opening_key`)), v.`page_view_kind`,
+                JSON_UNQUOTE(JSON_EXTRACT(d.`params_json`, \'$.room\')), v.`created_ts`
+            FROM `hilos_analytics_page_view` v
+            LEFT JOIN `hilos_analytics_page_params` d ON d.`id` = v.`page_params_id`
+            ORDER BY v.`page_key`, v.`view_no`');
+    }
+
+    /** @return list<list<?string>> Page key, connection, current room parameter, opening and close of every page session */
+    private function pageSessions(): array
+    {
+        return $this->rows('SELECT LOWER(HEX(p.`session_key`)), c.`accept_key`, JSON_UNQUOTE(JSON_EXTRACT(d.`params_json`, \'$.room\')),
+                p.`opened_ts`, p.`closed_ts`
+            FROM `hilos_analytics_page_session` p
+            JOIN `hilos_analytics_ws_connection` c ON c.`id` = p.`ws_connection_id`
+            LEFT JOIN `hilos_analytics_page_params` d ON d.`id` = p.`page_params_id`
+            ORDER BY p.`session_key`');
     }
 
     /** @return list<list<?string>> Actor evidence including rows with no corresponding attempt */

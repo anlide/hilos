@@ -10,6 +10,8 @@ use Hilos\Core\Analytics\AnalyticsBrowserEntry;
 use Hilos\Core\Analytics\AnalyticsCollector;
 use Hilos\Core\Analytics\AnalyticsJournalRecord;
 use Hilos\Core\Analytics\AnalyticsLossReason;
+use Hilos\Core\Analytics\AnalyticsPageView;
+use Hilos\Core\Analytics\AnalyticsPageViewKind;
 use Hilos\Core\Analytics\DTO\AnalyticsJournalAppendSignalData;
 use Hilos\Core\Router\AgentSignalData;
 use Hilos\Core\Router\DTO\SignalDTO;
@@ -146,6 +148,114 @@ final class AnalyticsCollectorMasterTest extends TestCase
         $this->assertNull($records[3]['pageKey']);
     }
 
+    /** Each update is laid over the top level of the parameters, takes the next number and says whether anything changed. */
+    public function testEveryUpdateRecordsTheWholeParametersAsTheNextViewOfTheOpening(): void
+    {
+        $collector = new AnalyticsCollector();
+        $collector->openWsConnection(self::ACCEPT_KEY, null);
+        $collector->openPageSession(self::ACCEPT_KEY, 'chat', ['room' => 'a', 'filter' => ['from' => 1, 'to' => 2], 'tags' => ['x', 'y']]);
+        $collector->updatePageSession(self::ACCEPT_KEY, 'chat', ['room' => 'b']);
+        $collector->updatePageSession(self::ACCEPT_KEY, 'chat', ['room' => 'a']);
+        $collector->updatePageSession(self::ACCEPT_KEY, 'chat', ['filter' => ['to' => 2, 'from' => 1]]);
+        $collector->updatePageSession(self::ACCEPT_KEY, 'chat', []);
+        $collector->updatePageSession(self::ACCEPT_KEY, 'chat', null);
+        $collector->updatePageSession(self::ACCEPT_KEY, 'chat', ['tags' => ['y', 'x']]);
+        $collector->updatePageSession(self::ACCEPT_KEY, 'chat', ['filter' => ['from' => '1']]);
+        $collector->flush();
+
+        $views = array_slice($this->records(), 1);
+        $this->assertSame([
+            [0, 'open', ['room' => 'a', 'filter' => ['from' => 1, 'to' => 2], 'tags' => ['x', 'y']]],
+            [1, 'change', ['room' => 'b', 'filter' => ['from' => 1, 'to' => 2], 'tags' => ['x', 'y']]],
+            [2, 'change', ['room' => 'a', 'filter' => ['from' => 1, 'to' => 2], 'tags' => ['x', 'y']]],
+            [3, 'repeat', ['room' => 'a', 'filter' => ['to' => 2, 'from' => 1], 'tags' => ['x', 'y']]],
+            [4, 'repeat', ['room' => 'a', 'filter' => ['to' => 2, 'from' => 1], 'tags' => ['x', 'y']]],
+            [5, 'repeat', ['room' => 'a', 'filter' => ['to' => 2, 'from' => 1], 'tags' => ['x', 'y']]],
+            [6, 'change', ['room' => 'a', 'filter' => ['to' => 2, 'from' => 1], 'tags' => ['y', 'x']]],
+            [7, 'change', ['room' => 'a', 'filter' => ['from' => '1'], 'tags' => ['y', 'x']]],
+        ], array_map(static fn(array $view): array => [$view['viewNo'], $view['pageViewKind'], $view['params']], $views));
+        $this->assertSame(array_fill(0, 8, $views[0]['key']), array_column($views, 'key'));
+        $this->assertSame(array_fill(0, 8, $views[0]['key']), array_column($views, 'pageOpeningKey'));
+    }
+
+    /** An update that carries nothing leaves absent parameters absent and numbered keys as they are. */
+    public function testAnEmptyUpdateLeavesTheParametersExactlyAsTheyWere(): void
+    {
+        $collector = new AnalyticsCollector();
+        $collector->openWsConnection(self::ACCEPT_KEY, null);
+        $collector->openPageSession(self::ACCEPT_KEY, 'main');
+        $collector->updatePageSession(self::ACCEPT_KEY, 'main', null);
+        $collector->openPageSession(self::ACCEPT_KEY, 'chat', [7 => 'a']);
+        $collector->updatePageSession(self::ACCEPT_KEY, 'chat', []);
+        $collector->flush();
+
+        $updates = array_values(array_filter(
+            $this->records(),
+            static fn(array $record): bool => $record['t'] === AnalyticsJournalRecord::TYPE_PAGE_SESSION_UPDATE,
+        ));
+        $this->assertSame([null, [7 => 'a']], array_column($updates, 'params'));
+        $this->assertSame(['repeat', 'repeat'], array_column($updates, 'pageViewKind'));
+    }
+
+    /**
+     * A subscription that carries an opening on is a page session of its own: only the opening key and
+     * the kind come from the browser, and its views are counted from the start.
+     */
+    public function testAnOpeningKeepsTheViewItWasGivenUnderAFreshPageKeyAndNumbersFromZero(): void
+    {
+        $openingKey = '0123456789abcdef0123456789abcdef';
+        $collector = new AnalyticsCollector();
+        $collector->openWsConnection(self::ACCEPT_KEY, null);
+        $collector->openPageSession(
+            self::ACCEPT_KEY, 'chat', ['room' => 'a'], new AnalyticsPageView($openingKey, AnalyticsPageViewKind::Open, 0),
+        );
+        $collector->updatePageSession(self::ACCEPT_KEY, 'chat', ['room' => 'b']);
+        $collector->openPageSession(
+            self::ACCEPT_KEY, 'chat', ['room' => 'b'], new AnalyticsPageView($openingKey, AnalyticsPageViewKind::Repeat, 0),
+        );
+        $collector->updatePageSession(self::ACCEPT_KEY, 'chat', ['room' => 'b']);
+        $collector->updatePageSession(self::ACCEPT_KEY, 'chat', ['room' => 'c']);
+        $collector->openPageSession(self::ACCEPT_KEY, 'chat', ['room' => 'c']);
+        $collector->flush();
+
+        $records = $this->records();
+        [, $first, $firstChange, $close, $second, $repeat, $secondChange, $secondClose, $unnamed] = $records;
+        $this->assertCount(9, $records);
+        $view = static fn(array $record): array => [$record['key'], $record['pageOpeningKey'], $record['pageViewKind'], $record['viewNo']];
+        $this->assertSame([$first['key'], $openingKey, 'open', 0], $view($first));
+        $this->assertSame([$first['key'], $openingKey, 'change', 1], $view($firstChange));
+        $this->assertSame($first['key'], $close['key']);
+        $this->assertSame([$second['key'], $openingKey, 'repeat', 0], $view($second));
+        $this->assertSame([$second['key'], $openingKey, 'repeat', 1], $view($repeat));
+        $this->assertSame([$second['key'], $openingKey, 'change', 2], $view($secondChange));
+        $this->assertSame($second['key'], $secondClose['key']);
+        $this->assertSame([$unnamed['key'], $unnamed['key'], 'open', 0], $view($unnamed));
+        $this->assertCount(4, array_unique([$openingKey, $first['key'], $second['key'], $unnamed['key']]));
+    }
+
+    /** An update of a page that is not open changes neither the parameters nor the count of the one that is. */
+    public function testAnUpdateOfAForeignOrClosedPageTakesNoNumber(): void
+    {
+        $collector = new AnalyticsCollector();
+        $collector->updatePageSession(self::ACCEPT_KEY, 'chat', ['room' => 'unknown connection']);
+        $collector->openWsConnection(self::ACCEPT_KEY, null);
+        $collector->openPageSession(self::ACCEPT_KEY, 'chat', ['room' => 'a']);
+        $collector->updatePageSession(self::ACCEPT_KEY, 'feed', ['tab' => 'foreign']);
+        $collector->updatePageSession(self::ACCEPT_KEY, 'chat', ['room' => 'b']);
+        $collector->closePageSession(self::ACCEPT_KEY, 'chat');
+        $collector->updatePageSession(self::ACCEPT_KEY, 'chat', ['room' => 'c']);
+        $collector->flush();
+
+        $records = $this->records();
+        $this->assertSame([
+            AnalyticsJournalRecord::TYPE_WS_CONNECTION_OPEN,
+            AnalyticsJournalRecord::TYPE_PAGE_SESSION_OPEN,
+            AnalyticsJournalRecord::TYPE_PAGE_SESSION_UPDATE,
+            AnalyticsJournalRecord::TYPE_PAGE_SESSION_CLOSE,
+        ], array_column($records, AnalyticsJournalRecord::KEY_TYPE));
+        $this->assertSame([['room' => 'b'], 'change', 1], [$records[2]['params'], $records[2]['pageViewKind'], $records[2]['viewNo']]);
+    }
+
     /** A parked request has no active cause until its synchronous handler is running. */
     public function testOnlySynchronousCapturesPutKeysInSignalMeta(): void
     {
@@ -188,16 +298,7 @@ final class AnalyticsCollectorMasterTest extends TestCase
         $collector = new AnalyticsCollector();
         $entry = AnalyticsBrowserEntry::fromBrowser(null, '0123456789abcdef0123456789abcdef');
         $this->assertNotNull($entry);
-        Hilos::$rt = new AnalyticsCollectorMasterTestRtContext();
-        Hilos::$rt->mountFeatureItem(ProtectedModeRuntime::RT_ITEM, ProtectedModeRuntime::fromRow([
-            ProtectedModeRuntime::phase => ProtectedModeRuntime::PHASE_ACTIVE,
-            ProtectedModeRuntime::passHashes => [],
-            ProtectedModeRuntime::admittedSessionTokenHashes => [],
-            ProtectedModeRuntime::circleSessionTokenHashes => [],
-            ProtectedModeRuntime::circleNamedCount => 0,
-            ProtectedModeRuntime::circlePhotographed => false,
-            ProtectedModeRuntime::enteredFromBrowser => false,
-        ]));
+        Hilos::$rt = $this->frozenContext();
         $collector->openWsConnection(self::ACCEPT_KEY, null);
         $collector->logBrowserEntry(self::ACCEPT_KEY, $entry);
         $collector->flush();
@@ -215,6 +316,34 @@ final class AnalyticsCollectorMasterTest extends TestCase
         $this->assertNull($collector->logUserAction(self::ACCEPT_KEY, 'send', null));
         $collector->flush();
         $this->assertSame([], $this->records());
+    }
+
+    /** Updates lost to the freeze are counted as lost, and the page is remembered as they left it. */
+    public function testTheFreezeLosesRecordsButThePageKeepsUpWithItsFrames(): void
+    {
+        $collector = new AnalyticsCollector();
+        $collector->openWsConnection(self::ACCEPT_KEY, null);
+        $collector->openPageSession(self::ACCEPT_KEY, 'chat', ['room' => 'a']);
+        $collector->flush();
+        $opening = $this->records()[1];
+
+        Hilos::$rt = $this->frozenContext();
+        $collector->updatePageSession(self::ACCEPT_KEY, 'chat', ['tab' => 'files']);
+        $collector->flush();
+        $this->assertSame([], $this->records());
+
+        Hilos::$rt = null;
+        $collector->updatePageSession(self::ACCEPT_KEY, 'chat', ['tab' => 'files']);
+        $collector->updatePageSession(self::ACCEPT_KEY, 'chat', ['room' => 'b']);
+        $collector->flush();
+
+        $this->assertSame([
+            [$opening['key'], ['room' => 'a', 'tab' => 'files'], 'repeat', 2],
+            [$opening['key'], ['room' => 'b', 'tab' => 'files'], 'change', 3],
+        ], array_map(
+            static fn(array $record): array => [$record['key'], $record['params'], $record['pageViewKind'], $record['viewNo']],
+            $this->records(expectedRestoreLosses: 1),
+        ));
     }
 
     public function testBrowserEntryRequiresAnOpenConnectionButNoPage(): void
@@ -241,6 +370,23 @@ final class AnalyticsCollectorMasterTest extends TestCase
             'referrerDomain' => null, 'utmSource' => null, 'utmMedium' => 'email', 'utmCampaign' => null,
             'utmTerm' => null, 'utmContent' => null,
         ], $records[1]);
+    }
+
+    /** @return RtContext Runtime of a node whose protected-mode freeze is active */
+    private function frozenContext(): RtContext
+    {
+        $context = new AnalyticsCollectorMasterTestRtContext();
+        $context->mountFeatureItem(ProtectedModeRuntime::RT_ITEM, ProtectedModeRuntime::fromRow([
+            ProtectedModeRuntime::phase => ProtectedModeRuntime::PHASE_ACTIVE,
+            ProtectedModeRuntime::passHashes => [],
+            ProtectedModeRuntime::admittedSessionTokenHashes => [],
+            ProtectedModeRuntime::circleSessionTokenHashes => [],
+            ProtectedModeRuntime::circleNamedCount => 0,
+            ProtectedModeRuntime::circlePhotographed => false,
+            ProtectedModeRuntime::enteredFromBrowser => false,
+        ]));
+
+        return $context;
     }
 
     /**

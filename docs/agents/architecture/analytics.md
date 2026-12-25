@@ -53,9 +53,10 @@ every process, including master ── Hilos::$ac ──► AnalyticsJournalOutb
 - **The source** is `AnalyticsCollector` (`Hilos::$ac`) in every process. Its
   worker methods describe sessions, signals, browser-session attachments,
   token changes and changes of stored settings. The master records WebSocket
-  connections, their current pages, user actions and completed HTTP requests. It
-  remembers only the key and name of each connection's open page and correlation
-  keys captured during synchronous dispatch; it has no analytics database access.
+  connections, their current pages, user actions and completed HTTP requests. For
+  that it remembers the open page of each connection - its key, name, whole route
+  parameters and last view - and the correlation keys captured during synchronous
+  dispatch; it has no analytics database access.
   Records gather in `AnalyticsJournalOutbox`. A batch leaves as one frame to the
   journal agent of the node once a second, at 64 KiB gathered, and at worker shutdown
   (`WorkerManager::cleanup()` sends it with the stop hooks' frames). The master
@@ -342,6 +343,25 @@ known peer's address. `X-Forwarded-For` plays no part. Frames reuse the
 handshake address. The loader understands `ws_connection_ip_change`, but the
 framework has no live observer checking the address on each frame.
 
+### 5. A guest's page views and a sign-in
+
+A guest opens a page, changes its parameters twice and signs in. The tab comes
+back on another socket, asks for the same page again and then changes the
+parameters once more. One journal record of a change is delivered twice.
+
+| Frame | Page session and view | Row in `hilos_analytics_page_view` |
+|---|---|---|
+| Subscribe, `open`, room `a` | first, view 0 | `open`, room `a` |
+| Update to room `b` | first, view 1 | `change`, room `b` |
+| Update to room `c`, its record delivered twice | first, view 2 | one, `change`, room `c` |
+| Subscribe on the new socket, `repeat`, room `c` | second, view 0 | none |
+| Update to room `d` | second, view 1 | `change`, room `d` |
+
+These are four views under one `page_opening_key`, each with the moment its
+frame was parsed. The guest's three stay with the guest's connection. The current
+parameters of the first page session are room `c`, those of the second room `d`.
+The rows name no person: whose views they are is not decided here.
+
 ### Privacy, personal copies and restore
 
 The separate [account access log](access-log.md#what-is-written) keeps sign-ins
@@ -363,7 +383,10 @@ Keep stored IP addresses off the analytics screen
   browser or a match on [the last person to sign in](#whose-browser-session-the-screen-names)
   is insufficient. Browser entries do not create `person_event` rows or enter
   the personal copy. Setting changes name no person and do not enter it either;
-  nor do connections, with their node, launch and bounds of presence.
+  nor do connections, with their node, launch and bounds of presence. Page views
+  stay out too, before a sign-in and after it, with their keys and parameter
+  values: the page names and parameters in the analytics parts come from the
+  selected `person_event` rows, and a view creates none.
   An actor-evidence row confirms an accepted attempt; it does not attribute an
   archive row. Attempts and their actor evidence stay out. A takeover action
   belongs to the authenticated administrator for export. The target's copy does
@@ -374,7 +397,8 @@ Keep stored IP addresses off the analytics screen
 - **[Anonymized restore](backup-anonymization.md)** nulls the addresses of
   connections and HTTP requests, masks User-Agent and language strings, hashes
   session tokens, aliases and connection keys, and removes
-  `hilos_analytics_browser_entry`, `hilos_analytics_user_action_actor` and
+  `hilos_analytics_browser_entry`, `hilos_analytics_page_view`,
+  `hilos_analytics_user_action_actor` and
   `hilos_analytics_person_event` entirely. It keeps the attempt rows with their
   random `action_key` and captured `page_key`, including null, and the
   page-opening rows with their random `session_key`. Purging actor evidence and
@@ -403,6 +427,9 @@ at the source, never at the writer. A `key`, `pageKey`, `userActionKey` or
 `apiRequestKey` is 32 lowercase hex characters, drawn by the process
 (`RandomHelper::hex(16)`) and stored as `UNHEX()` in its binary key column.
 `actionKey` copies the `key` of a `user_action`.
+`pageOpeningKey` has the same form and names one opening of a page: the key the
+browser drew for it, or the `key` of the page session itself when the frame gave
+no usable one.
 `entryKey` is a browser-provided 32-character lowercase hex key. In a
 `browser_entry` record, `ts` is the receiving server's millisecond receipt time.
 In a `setting_change` record, `key` names that one change, `setting` is the key of
@@ -425,8 +452,8 @@ once in the life of that process and written into every opening it records.
 {"t":"ws_connection_close","acceptKey","ts"}
 {"t":"ws_run_end","runKey","ts"}
 {"t":"ws_connection_ip_change","acceptKey","ip","ts"}
-{"t":"page_session_open","key","acceptKey","page","params","ts"}
-{"t":"page_session_update","key","params","ts"}
+{"t":"page_session_open","key","acceptKey","page","params","ts","pageOpeningKey","pageViewKind","viewNo"}   the last three together or not at all
+{"t":"page_session_update","key","params","ts","pageOpeningKey","pageViewKind","viewNo"}                    the last three together or not at all
 {"t":"page_session_close","key","ts"}
 {"t":"user_action","key","acceptKey","pageKey","action","payload","ts"}
 {"t":"action_actor","actionKey","actorKind","userId","subjectUserId","ts"}
@@ -476,6 +503,32 @@ subscription is sent before Continue
 ([session-token rotation](../frontend/wire-protocol.md#session-token-rotation-hil-582));
 it does not repair the journal after the fact. The owner approved this SDK
 ordering on 18.10.2026.
+
+**A page session numbers its views.** A subscribing frame may say which opening
+of the page it belongs to and why the page is asked for: the pair
+`pageOpeningKey` and `pageViewKind`, described under
+[Page subscriptions](../frontend/wire-protocol.md#page-subscriptions-01). The
+browser sends no number and no moment. The master puts the pair into the record
+of the opening as view 0, so view 0 may be `open`, `change` or `repeat`; a frame
+without a usable pair is an `open`. Every update the open page accepts is the
+next view of the same opening. `ts` is the moment the master parses the frame.
+
+An update's record carries the whole parameters it leaves the page with, not the
+frame's own: the master lays the frame's map over the top level of the current
+one, as the page subscription does, and an absent or empty map changes nothing.
+The update is a `repeat` when the parameters stay as they were and a `change`
+otherwise. `AnalyticsCanonicalMap` holds that comparison: the order of map keys
+does not count at any level, while the order of a list and the type of a value
+do. The writer's JSON dictionaries keep their keys in the same order.
+
+A `repeat` shows nothing new. An opening of that kind still opens its page
+session, and a `repeat` of either form still proves the connection present. A
+return to earlier parameters is a `change` like any other: A, then B, then A
+again are three views, even within one millisecond.
+
+The master writes the three fields in every `page_session_open` and
+`page_session_update`. A record with none of them comes from a build that did not
+number views, and [the loader](#loading) reads it by the rules of that time.
 
 `action_actor` carries a server's confirmation of the actor at action
 acceptance, with the confirmation's own source moment. Its six fields are
@@ -556,10 +609,38 @@ and the evidence about connections in `AnalyticsWsConnectionReader`.
   closes no connection: a launch that ended does not say when a browser left.
 - Page sessions, user actions, API requests and setting changes upsert by
   process-drawn key; repeating their record in another file adds no row. A
-  page-session update finds its key and replaces `page_params_id` on the existing
-  row; it does not add a page-session row. A close also finds its key. An address
-  change compares the stored current address, including a previous change loaded
-  in another file.
+  page-session update does not add a page-session row. A close finds its key. An
+  address change compares the stored current address, including a previous change
+  loaded in another file.
+- `hilos_analytics_page_view` keeps one row for each `open` and `change`: the key
+  of the page session in `page_key`, `view_no`, `page_opening_key`,
+  `page_view_kind`, a reference to the page-parameter dictionary and the source
+  moment in `created_ts`. A `repeat` adds no row. The table is unique on
+  `(page_key, view_no)`, and a record delivered again leaves the stored row as it
+  is, its moment and parameters included.
+- A view reaches its connection only through the page session whose `session_key`
+  equals its `page_key`, so a token rotation or a merge of browser sessions
+  rewrites no view. There is no foreign key between the two: an update may load
+  before the opening of its page, and its view is stored at once and stays
+  without a connection until that opening arrives.
+- `page_opening_key` can come from a browser and is no evidence of its own. It
+  ties the views of one opening across the connections of a tab only within one
+  resolved browser session and one page, and only where the `open` view itself is
+  stored. It is not unique, does not join two tabs or two browser sessions and
+  does not name a person.
+- The current parameters of a page session, `page_params_id`, are those of its
+  stored view with the largest number; a view without parameters leaves none. The
+  writer settles them after storing the views, for the page sessions whose
+  numbered opening or change it has just loaded. So a late record adds history
+  without bringing older parameters back, and a late opening takes the parameters
+  of a later view already stored. A page session without a stored view is left as
+  it is.
+- An opening or an update without the three view fields adds no view, and such an
+  update replaces `page_params_id` of its loaded page session at once. A record
+  with only some of the three or an invalid one, an opening numbered other than 0,
+  and an update numbered 0 or of kind `open` are skipped as `malformed`; the loader
+  goes on with the file. An opening whose connection is unknown is skipped with
+  its view.
 - A new attempt stores its captured `pageKey` in `page_key`. Its
   `page_session_id` stays empty until a saved opening matches both that key
   and the attempt's connection. Loading or replaying an opening fills only
@@ -737,9 +818,10 @@ leaves one ready file with its `restore` count and closed loss episodes; the
 writer starts again with empty caches. The collector is in no roster and answers
 the freeze itself, in the master as in workers: while the node's row silences the
 unstopped writers it records nothing and counts its gathered batch and each
-refused event as `restore`. The master keeps its connection-to-page map. An
-agent stopped meanwhile has its
-stop handed over, with its own moment, once the freeze lets go
+refused event as `restore`. The master keeps its connection-to-page map and goes
+on laying the updates over it and numbering them, so a view recorded after the
+freeze has the whole parameters and a number past the lost ones. An agent stopped
+meanwhile has its stop handed over, with its own moment, once the freeze lets go
 ([protected-mode.md](protected-mode.md)). `forgetReplacedDatabase()` counts the
 discarded batch as `restore`, drops active captures and forgets the master's
 connections and pages; browsers reconnect. Worker-session descriptions travel
@@ -923,10 +1005,10 @@ at source and announces them after commit.
   acceptance, regardless of when the reply arrives (not in the code yet — HIL-2747).
 - Keep an unproven action in the session without assigning it to a guest or
   a person (not in the code yet — HIL-2747).
-- Retain one view for a page opening and one for each genuine parameter change,
-  each with its source time and link to the opening, including for guests and
-  excluding technical repeats (not in the code yet — HIL-2744).
-- Keep parameter values out of the visit timeline (not in the code yet — HIL-2744).
+- [Loading](#loading) retains one view for a page opening and one for each genuine
+  parameter change, each with its source time and the key of the opening, for
+  guests too and excluding technical repeats.
+- Keep parameter values out of the visit timeline (not in the code yet — HIL-2755).
 - On upgrade, use only what the older records prove and leave overwritten
   parameters unknown (not in the code yet — HIL-2771).
 - Count views and accepted actions separately, including actions refused
@@ -1112,8 +1194,8 @@ already gives 404 on a new subscription.
   visible to the reader (not in the code yet — HIL-2755).
 - Both Saves link to Ivan's one visit and the unproven action has **S only**
   (not in the code yet — HIL-2758).
-- The four views share one page opening, with no extra view for replaying
-  the parameter change (not in the code yet — HIL-2744).
+- The four views are [stored](#5-a-guests-page-views-and-a-sign-in) under one page
+  opening, with no extra view for replaying the parameter change.
 
 **Lost close.** Ivan's first connection opens at 09:00 and is last observed
 at 09:59. Its server process has ended by 10:00. No close survives. Ivan

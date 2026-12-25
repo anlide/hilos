@@ -503,6 +503,39 @@ A connection has **at most one** page subscription.
 
 The URL is the source of truth for the page subscription on cold load.
 
+**Where analytics runs, a page subscribe names the page view it stands for.**
+When the current socket's `handshake` carried `analyticsEnabled: true`, the
+browser adds two fields to `page_subscribe`, both or neither:
+
+```json
+{"type":"page_subscribe","page":"product","params":{"slug":"summer-meadow"},"pageOpeningKey":"0123456789abcdef0123456789abcdef","pageViewKind":"change"}
+```
+
+`pageOpeningKey` names one opening of a page: 16 random bytes as 32 lowercase hex
+characters, minted by the tab and kept in its memory alone, not in the URL, a
+cookie or storage. `pageViewKind` says why the page is asked for:
+
+| Kind | The frame asks for the page because | Key |
+|---|---|---|
+| `open` | it is visited: the first subscribe of a tab, a navigation from another page, a return to a page left before, or a visit to the page on screen under the params last sent | a new one |
+| `change` | the page on screen gets other params, by a visit or by a `page_moved` to the same page | the opening's |
+| `repeat` | the page on screen is asked for again under the params last sent, and nobody visited it: on a new socket, the one after a sign-in included, by `page_resubscribe`, or for new agreement texts | the opening's |
+
+The params compared are the ones the two frames carry; the order of map keys does
+not matter and the order of a list does. *Last sent* is the last frame that went
+out with the pair. A frame the connection refused spends nothing: an opening held
+by protected mode goes out later as `open`, with a key of its own. A socket that
+drops or collects no analytics does not end the opening; leaving the page does.
+
+The pair is read by analytics alone. The subscription the server queues, the
+page's answer and its access verdict are the same with the pair and without it.
+The browser leaves it out when the welcome did not enable analytics and when the
+platform gives no random bytes for a new key; a request for new agreement texts
+leaves it out also while the opening on screen has sent no pair yet. The server
+takes a frame without a usable pair, a tab of an older build included, as an
+ordinary opening. `page_update_subscription` and `page_unsubscribe` carry no pair,
+and rewriting the address without a subscribe sends nothing.
+
 **A changed LEADER owner asks the existing tab to subscribe again.** The
 framework control signal is
 `{"type":"page_resubscribe","data":{"page":"<pageKey>","params":{}}}`.
@@ -629,6 +662,7 @@ windows of the page's tables stay, as on `page_resubscribe`. The repeat goes as
 change: on a per-instance page the new address names another instance, and only
 a fresh subscription reaches the agent that serves it (*Rename* in
 [Per-instance page subscriptions](../signals/routing.md#per-instance-page-subscriptions)).
+For analytics it is a `change` within the same opening, not a new one.
 When it is another page, the client leaves and subscribes in the ordinary way. When the navigator
 cannot build the address, the client draws the "no such page" screen
 (`not_served`, the same refusal as an unbuilt page) and the address bar stays.

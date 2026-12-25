@@ -14,6 +14,7 @@ import {
   subscribeSignal,
   type ReadonlySignal,
 } from '../state/signal.js'
+import { repeatedPageViewFields } from '../subscription/pageView.js'
 import {
   formatHilosLegalDate,
   legalAgreementsStateSchema,
@@ -330,6 +331,7 @@ export function createHilosLegalPublicDocumentStore(
             type: SIGNAL_TYPE_PAGE_SUBSCRIBE,
             page: options.page,
             params: {},
+            ...repeatedPageViewFields(context.connection, page),
           }),
         )
       }

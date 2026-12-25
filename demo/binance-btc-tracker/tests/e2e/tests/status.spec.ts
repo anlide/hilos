@@ -335,14 +335,26 @@ test('Subscribers returns through the live Overview tab on the same document and
             type: 'page_subscribe',
             page: 'hilos_status_subscribers',
             params: {},
+            pageOpeningKey: expect.stringMatching(/^[0-9a-f]{32}$/),
+            pageViewKind: 'open',
           },
         },
         {
           socket,
-          wire: { type: 'page_subscribe', page: 'hilos_status', params: {} },
+          wire: {
+            type: 'page_subscribe',
+            page: 'hilos_status',
+            params: {},
+            pageOpeningKey: expect.stringMatching(/^[0-9a-f]{32}$/),
+            pageViewKind: 'open',
+          },
         },
       ],
     )
+    const [subscribersKey, overviewKey] = subscriptions.map(
+      ({ wire }) => deliveryObject(wire).pageOpeningKey,
+    )
+    expect(overviewKey).not.toBe(subscribersKey)
     await expectDocumentUnchanged(expect, page)
     expect(wire.connections).toEqual([
       { socket, opened: wire.connections[0].opened },

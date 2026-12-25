@@ -103,6 +103,8 @@ class MockWebSocket implements WebSocketLike {
 
 const WELCOME_A = '{"type":"handshake","data":{"build":"build-a"}}'
 const WELCOME_B = '{"type":"handshake","data":{"build":"build-b"}}'
+const ANALYTICS_WELCOME =
+  '{"type":"handshake","data":{"build":"build-a","analyticsEnabled":true}}'
 
 describe('table presentation dispatch', () => {
   function source(name: string, events: string[]): TableWindowDescriptorSource {
@@ -655,8 +657,6 @@ describe('keepalive', () => {
 })
 
 describe('analytics entry send', () => {
-  const enabledWelcome =
-    '{"type":"handshake","data":{"build":"build-a","analyticsEnabled":true}}'
   const unknownSource = {
     entryKey: 'fedcba9876543210fedcba9876543210',
     referrerDomain: null,
@@ -672,7 +672,7 @@ describe('analytics entry send', () => {
     connection.connect()
     const socket = MockWebSocket.last
     socket.open()
-    socket.message(enabledWelcome)
+    socket.message(ANALYTICS_WELCOME)
     expect(socket.sent).toEqual([])
 
     await readWireContract('frame/analytics_entry.json').prove({
@@ -707,7 +707,7 @@ describe('analytics entry send', () => {
     connection.connect()
     const socket = MockWebSocket.last
     socket.open()
-    socket.message(enabledWelcome)
+    socket.message(ANALYTICS_WELCOME)
 
     for (const entryKey of [
       'draft',
@@ -749,7 +749,7 @@ describe('analytics entry send', () => {
     const stop = connection.on('handshake', () => {
       expect(connection.sendAnalyticsEntry(unknownSource)).toBe(true)
     })
-    first.message(enabledWelcome)
+    first.message(ANALYTICS_WELCOME)
     stop()
     expect(first.sent).toHaveLength(1)
 
@@ -758,7 +758,7 @@ describe('analytics entry send', () => {
     vi.advanceTimersByTime(1000)
     const second = MockWebSocket.last
     second.open()
-    first.message(enabledWelcome)
+    first.message(ANALYTICS_WELCOME)
     expect(connection.sendAnalyticsEntry(unknownSource)).toBe(false)
     second.message(WELCOME_A)
     expect(connection.sendAnalyticsEntry(unknownSource)).toBe(false)
@@ -777,7 +777,7 @@ describe('analytics entry send', () => {
     connection.connect()
     const socket = MockWebSocket.last
     socket.open()
-    socket.message(enabledWelcome)
+    socket.message(ANALYTICS_WELCOME)
     socket.message(
       JSON.stringify({
         type: SIGNAL_TYPE_PROTECTED_MODE,
@@ -1493,7 +1493,77 @@ describe('table viewport send', () => {
     connection.close()
   })
 
-  it('reports numbered and anchored windows in the reconnect subscription', async () => {
+  /**
+   * One opening of page `p` as three subscribes: it opens, its id changes, and a
+   * new socket brings it back with the table it was showing.
+   *
+   * @param welcome The welcome both sockets begin with.
+   */
+  function playOpening(welcome: string) {
+    const { connection } = createConnection({
+      projectSchemas: PAGE_SIGNAL_SCHEMAS,
+    })
+    const scopes = new ScopeManager()
+    const pages = bindPageScope(connection, scopes)
+    connection.connect()
+    const socket = MockWebSocket.last
+    socket.open()
+    socket.message(welcome)
+    pages.releaseOnSession()
+    pages.subscribe('p', { id: '42' })
+    pages.subscribe('p', { id: '43' })
+    const [opened, changed] = socket.sent as string[]
+
+    const controller = new TableViewportController({
+      resolve: (row) => row,
+      sendViewport: (descriptor) =>
+        connection.sendTableViewport('p', 'numbered', descriptor),
+      frame: { columns: [] },
+    })
+    const unbind = bindTableViewport(
+      connection,
+      scopes,
+      { page: 'p', tableKey: 'numbered' },
+      controller,
+    )
+    const window = {
+      filter: {},
+      rows: [{ rowKey: 'first', slots: {} }],
+      totalCount: 3,
+      totalExact: true,
+      hasRowsBefore: false,
+      hasRowsAfter: true,
+      limit: 1,
+      sort: [{ field: 'id', direction: 'asc' }],
+      firstAnchor: { id: 1 },
+      lastAnchor: { id: 1 },
+    }
+    socket.message(
+      JSON.stringify({
+        type: 'page_response',
+        data: { page: 'p', payload: { windows: { numbered: window } } },
+      }),
+    )
+    controller.setPage(2)
+
+    socket.drop()
+    vi.advanceTimersByTime(1000)
+    const reconnected = MockWebSocket.last
+    reconnected.open()
+    reconnected.message(welcome)
+    pages.releaseOnSession()
+    expect(reconnected.sent).toHaveLength(1)
+    const [restored] = reconnected.sent as string[]
+
+    unbind()
+    controller.dispose()
+    pages.unsubscribe()
+    connection.close()
+
+    return { opened, changed, restored }
+  }
+
+  it('reports numbered and anchored windows in the reconnect subscription, and names the page view where analytics runs', async () => {
     const { connection } = createConnection({
       projectSchemas: PAGE_SIGNAL_SCHEMAS,
     })
@@ -1554,10 +1624,14 @@ describe('table viewport send', () => {
     pages.releaseOnSession()
 
     expect(reconnected.sent).toHaveLength(1)
+    const viewed = playOpening(ANALYTICS_WELCOME)
     await readWireContract('frame/page_subscribe.json').prove({
       'numbered-and-anchored': (contractCase) => {
         contractCase.expectSent(reconnected.sent[0] as string)
       },
+      'view-open': (contractCase) => contractCase.expectSent(viewed.opened),
+      'view-change': (contractCase) => contractCase.expectSent(viewed.changed),
+      'view-repeat': (contractCase) => contractCase.expectSent(viewed.restored),
     })
 
     for (const { controller, unbind } of [numbered, anchored]) {
@@ -1567,6 +1641,52 @@ describe('table viewport send', () => {
     pages.unsubscribe()
     connection.close()
   })
+
+  it('keeps one random key through an opening and mints another for the next one', () => {
+    const openings = [
+      playOpening(ANALYTICS_WELCOME),
+      playOpening(ANALYTICS_WELCOME),
+    ].map(({ opened, changed, restored }) =>
+      [opened, changed, restored].map(
+        (text) =>
+          (JSON.parse(text) as { pageOpeningKey: string }).pageOpeningKey,
+      ),
+    )
+    for (const keys of openings) {
+      expect(keys[0]).toMatch(/^[0-9a-f]{32}$/)
+      expect(keys).toEqual([keys[0], keys[0], keys[0]])
+    }
+    expect(openings[0]![0]).not.toBe(openings[1]![0])
+  })
+
+  it.each([
+    ['the welcome does not enable analytics', WELCOME_A, false],
+    ['the platform gives no random bytes', ANALYTICS_WELCOME, true],
+  ])(
+    'leaves every page subscribe as it was when %s',
+    (_name, welcome, broken) => {
+      const random = vi.spyOn(crypto, 'getRandomValues')
+      if (broken)
+        random.mockImplementation((array) => {
+          // Only the opening key is drawn as bytes here; a table draws words for its mount.
+          if (array instanceof Uint8Array) throw new Error('No random source')
+          return array
+        })
+      const { opened, changed, restored } = playOpening(welcome)
+      random.mockRestore()
+
+      expect(opened).toBe(
+        '{"type":"page_subscribe","page":"p","params":{"id":"42"}}',
+      )
+      expect(changed).toBe(
+        '{"type":"page_subscribe","page":"p","params":{"id":"43"}}',
+      )
+      expect(restored).toBe(
+        '{"type":"page_subscribe","page":"p","params":{"id":"43"},"tableWindows":' +
+          '{"numbered":{"filter":{},"sort":[{"field":"id","direction":"asc"}],"limit":1,"pageIndex":2,"rendered":[]}}}',
+      )
+    },
+  )
 
   it('sends correlation at the top level and strips it from held reports across replacement and disconnect', () => {
     const { connection } = createConnection()
