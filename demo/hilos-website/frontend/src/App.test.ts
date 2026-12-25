@@ -45,6 +45,7 @@ import {
   HilosChangeLogTableTriggersPage,
 } from '@hilos/vue/admin/change-log'
 import { hilosRouterKey } from '@hilos/vue/base'
+import { HilosStatusPage as HilosPublicStatusPage } from '@hilos/vue/status'
 import { enableAutoUnmount, mount, shallowMount } from '@vue/test-utils'
 import { afterEach, describe, expect, it } from 'vitest'
 import { defineComponent, nextTick, type Component, type PropType } from 'vue'
@@ -467,6 +468,28 @@ describe('App Status admin views', () => {
       }
     },
   )
+})
+
+describe('App public Status view', () => {
+  it('lazily mounts /status with the SDK reader and the site connection', async () => {
+    const match = router.match('/status')
+    expect(match.page).toBe(HilosPages.PUBLIC_STATUS)
+    expect(match.admin).toBe(false)
+
+    const pages = mountAppPages()
+    const entry = pages[HilosPages.PUBLIC_STATUS]
+    expect(isLazyPageView(entry)).toBe(true)
+    if (!isLazyPageView(entry)) {
+      return
+    }
+
+    const loaded = await entry.load()
+    const pageWrapper = shallowMount(loaded)
+    const sdkPage = pageWrapper.getComponent(HilosPublicStatusPage)
+
+    expect(sdkPage.props('connection')).toBe(connection)
+    expect(sdkPage.props('actions')).toBe(actions)
+  })
 })
 
 describe('App Change Log admin views', () => {

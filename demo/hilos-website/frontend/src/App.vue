@@ -217,6 +217,9 @@ const pages: Record<string, PageView<Component>> = {
   [HilosPages.PUBLIC_CONTACTS]: lazyPage(() =>
     import('./views/Contacts/Contacts.vue').then((m) => m.default),
   ),
+  [HilosPages.PUBLIC_STATUS]: lazyPage(() =>
+    import('./views/Status/Status.vue').then((m) => m.default),
+  ),
   [HilosPages.TERMS]: Terms,
   [HilosPages.TERMS_HISTORY]: TermsHistory,
   [HilosPages.PRIVACY]: Privacy,

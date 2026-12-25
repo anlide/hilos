@@ -146,6 +146,7 @@ services:
       - ../frontend/dist:/usr/share/nginx/html:ro
       - ${HILOS_DATA_ROOT:-../data}/data_export:/data_export:ro
       - ${HILOS_DATA_ROOT:-../data}/media:/media:ro
+      - ${HILOS_DATA_ROOT:-../data}/status:/status:ro
       - nginx-ssl-prod:/etc/nginx/ssl
     ports:
       # The public front door on every address by default. An installation behind

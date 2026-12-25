@@ -60,6 +60,10 @@ export default defineConfig(({ mode, command, isSsrBuild }) => {
       port: 5173,
       strictPort: true,
       proxy: {
+        // Public Status JSON comes from the shared-volume nginx gateway.
+        '/status-data': {
+          target: 'http://hilos-website-files-local',
+        },
         '/_hilos/data-export': {
           target:
             env.VITE_DATA_EXPORT_TARGET ||

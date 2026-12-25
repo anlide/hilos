@@ -29,7 +29,7 @@ root.
 | `/history` | "History" | The chronicle from 2007–2009 to the factory of 2026, with the quote of 2023; kosk.online, hleb.studio and hilos-dev.org are external links that open in a new tab | `frontend/src/views/History/History.vue` |
 | `/about` | "About" | What the site is, with links to the factory, the demos, the video and the history; at the bottom, a line leading to Contacts | `frontend/src/views/About/About.vue`, in the framework's frame `HilosAboutPage` |
 | `/contacts` | "Contacts" | The author's contacts: an intro line and the blocks Author and Project with their links. A framework page; its content is the data of the Contacts admin section (see "Contacts" below) | the framework's `HilosContactsPage`, bound in `frontend/src/views/Contacts/Contacts.vue` |
-| `/status` | "System status" | Public service status for the Website component, announced and active maintenance, incident and 90-day history, and guest email subscriptions, read from published static JSON files even during maintenance or without a live connection (see [Guest status page and status mail](#guest-status-page-and-status-mail)) | the framework's `HilosStatusPage` (not built yet: HIL-2689) |
+| `/status` | "System status" | Public service status for the Website component, announced and active maintenance, incident and 90-day history, and guest email subscriptions, read from published static JSON files even during maintenance or without a live connection (see [Guest status page and status mail](#guest-status-page-and-status-mail)) | the framework's `HilosStatusPage`, bound in `frontend/src/views/Status/Status.vue` |
 
 Terms, Privacy and License — with their revision histories and Dependencies —
 are framework pages that carry the site's text; they open from the footer's
@@ -59,9 +59,8 @@ There is no sign-in button. Static brand assets come from
   framework pages only (`HILOS_SITE_MAP` in
   `framework/frontend/core/src/routing/hilosPages.ts`), filtered to the routes
   the site mounts: Terms, Privacy and License (with their companion pages),
-  About and Contacts today. Its Status entry (`/status`) joins the window once
-  the site mounts public `/status` (not built yet: HIL-2689). The site's own
-  pages are not in it.
+  About, Contacts and Status (`/status`) today. The site's own pages are not in
+  it.
 - **Factory section**: four pages — `/factory` "The factory",
   `/factory/pipeline` "How a task travels", `/factory/checks` "Checks and
   acceptance" and `/factory/dark` "Dark factory". Under the heading of each
@@ -132,8 +131,9 @@ There is no sign-in button. Static brand assets come from
   (`/profile`, `/profile/data`, `/profile/sign-in`). Node process log files
   live on disk under `/var/log/hilos` (`${HILOS_DATA_ROOT}/logs*`), whereas
   logging modes, rotation thresholds, and retention settings live in the
-  database (`hilos_setting`). Remaining planned single-node operational
-  sections and public `/status` are listed with their task marks under
+  database (`hilos_setting`). What the Status section publishes, guests read
+  on public `/status`. Remaining planned single-node operational sections are
+  listed with their task marks under
   [Single-node operations](#single-node-operations).
 
 The site has no e2e: its PHP tests and frontend checks and unit tests run in
@@ -211,7 +211,7 @@ composer run install-deps       # composer install in the PHP container
 #   docker compose -f framework/docker/docker-compose.frontend.yml \
 #     run --rm hilos-frontend-cli npm install
 composer run frontend:install   # npm install in the frontend container
-composer run daemon-start       # MySQL + Mailpit + daemon + Vite dev server (local only)
+composer run daemon-start       # MySQL + Mailpit + daemon + Status files gateway + Vite dev server (local only)
 ```
 
 The daemon applies migrations on startup. Local endpoints (loopback defaults):
@@ -226,7 +226,9 @@ The daemon applies migrations on startup. Local endpoints (loopback defaults):
 | MySQL (from host, local) | localhost:33085 |
 
 A file put into `data/media/` is served by the nginx of `daemon-start-build` at
-`https://localhost:8296/media/<name>`.
+`https://localhost:8296/media/<name>`. The dev server gets the public Status
+files from the `hilos-website-files-local` service, an nginx over `data/status/`
+that has no host port and does not depend on the daemon.
 
 These host-side ports are compose *interpolation* values, so `.env` cannot
 change them — compose reads them from the shell environment or from
@@ -292,7 +294,7 @@ directly with `-p <environment>` (see
 
 | Command | What it does |
 |---|---|
-| `composer run daemon-start` | start the local stack (MySQL, Mailpit, daemon, Vite dev server) |
+| `composer run daemon-start` | start the local stack (MySQL, Mailpit, daemon, Status files gateway, Vite dev server) |
 | `composer run daemon-start-build` | the same plus the prod-parity nginx over the built artifact (local) |
 | `composer run daemon-stop` | stop the local stack |
 | `composer run daemon-restart` | restart the local daemon container |
@@ -321,8 +323,8 @@ directly with `-p <environment>` (see
 `hilos-website` runs as a single-node Vue installation with no cluster stand.
 Before moving to its own repository (`HIL-2153`), it runs six single-node
 administrative sections (`Logs`, `Daemon`, `Status`, and `Change Log` are active
-today; `Maintenance` and `Backup` are planned) and public `/status`
-(planned). Each remaining task below removes its `(not built yet: HIL-…)` mark
+today; `Maintenance` and `Backup` are planned) and public `/status` (active
+today). Each remaining task below removes its `(not built yet: HIL-…)` mark
 when its implementation lands.
 
 The framework route catalog (`framework/frontend/core/src/routing/hilosPages.ts`)
@@ -330,11 +332,13 @@ already declares `/hilos/logs`, `/hilos/daemon`, `/hilos/status`,
 `/hilos/maintenance`, `/hilos/maintenance/circle`, `/hilos/change-log`,
 `/hilos/backup`, and `/status`, and the site's nginx configuration
 (`docker/nginx.conf.template`) falls back to `/index.html` with HTTP `200` for
-any unmounted path (`try_files $uri $uri.html /index.html;`). Neither an entry
-in `hilosPages.ts` nor an HTTP `200` HTML shell means a screen is wired on the
-site: a feature works only when `backend/Hilos.php` registers its pages,
-agents, tables, and storage, `frontend/src/App.vue` mounts its views, and nginx
-serves any static files it owns.
+any unmounted path (`try_files $uri $uri.html /index.html;`), except names under
+`/status-data`, which never get the shell. Neither an entry in `hilosPages.ts`
+nor an HTTP `200` HTML shell means a screen is wired on the site: a feature
+works only when `backend/Hilos.php` registers its pages, agents, tables, and
+storage, `frontend/src/App.vue` mounts its views, and nginx serves any static
+files it owns. Public `/status` needs no backend page: its view is mounted in
+`App.vue` and its content is the two files nginx serves.
 
 ### Active today and target rollout
 
@@ -372,11 +376,14 @@ What already runs on the single node today:
   `Website`, through the public-pages agent (`HilosWebsiteAgent`), records its
   outages, holds the scheduled works, and publishes `status.json` and
   `heartbeat.json` into the persistent `data/status/` directory
-  (`${HILOS_DATA_ROOT}/status` in production). Serving those files and the
-  guest screen that reads them and offers a subscription are separate work
-  (not built yet: HIL-2689). The server half of email subscriptions is already
-  on: the subscribe, confirm, and unsubscribe actions and the mail to confirmed
-  subscribers.
+  (`${HILOS_DATA_ROOT}/status` in production). It also answers the guest
+  subscribe, confirm, and unsubscribe actions and mails confirmed subscribers.
+- **Public status reader and guest subscription relay (`/status`)**: the site
+  mounts `/status` (`Status` in the footer's Site map window), nginx serves
+  `/status-data/status.json` and `/status-data/heartbeat.json` with
+  `Cache-Control: no-store`, and the page gives guests the screen for the email
+  subscribe, confirm, and unsubscribe actions, without an account (see
+  [Guest status page and status mail](#guest-status-page-and-status-mail)).
 - **Audit trail (`Change Log`)** (`/hilos/change-log` with its Feed, Noisy,
   Archive, and Tables pages and each table's Columns, Triggers, and History
   tabs): database triggers record new edits to contacts, settings, and the owner
@@ -395,12 +402,6 @@ What already runs on the single node today:
   distinct from admin `/hilos/status` and guest `/status`.
 
 Target single-node additions, split by the task that builds each step:
-- **Public status reader and guest subscription relay (`/status`)**: mount
-  `/status` (exposing `Status` in the footer's Site map window), serve
-  `/status-data/status.json` and `/status-data/heartbeat.json` from nginx with
-  `Cache-Control: no-store`, and give guests the screen for the email
-  subscribe, confirm, and unsubscribe actions the server already answers,
-  without an account (not built yet: HIL-2689).
 - **Manual freeze and verifier circle (`Maintenance`)**: register and mount
   `/hilos/maintenance`, `/hilos/maintenance/circle`, and
   `/hilos/maintenance/words` for manual site closure and reopening, guest
@@ -421,7 +422,7 @@ an unmounted route rather than a live subscribed section.
 |---|---|---|
 | Read node process logs, follow a log file, or manage rotations and retention | **Logs** — `/hilos/logs`, `/hilos/logs/keys`, `/hilos/logs/workers`, `/hilos/logs/rotations/{state?}`, `/hilos/logs/settings`, `/hilos/logs/view/{nodeId?}/{source?}/{stream?}/{anchor?}` | `LogStoreAgent` lists the single node's own log streams and rotation batches from `/var/log/hilos` (`${HILOS_DATA_ROOT}/logs*`), logging modes and retention settings read/write `hilos_setting` in MariaDB, and `/hilos/logs/view/...` streams real lines from the node (`docs/agents/architecture/logs.md`) |
 | Inspect the active node, workers, agents, cron, connections, or environment, or jump to a process log | **Daemon** — `/hilos/daemon`, `/hilos/daemon/placement`, `/hilos/daemon/node/{nodeId}` (`/workers`, `/agents`, `/cron`, `/websockets`, `/http`, `/env`, `/env/orphans`), `/hilos/daemon/env-mismatch` | Shows one active standalone node (`Single installation` on `/hilos/daemon/node/{nodeId}`), populated Workers, Agents, Cron, HTTP, and masked Environment tabs, a numeric `WebSocket connections now` tile, and working jumps from the node, workers, and agents into `Logs` (`/hilos/logs/view/...`) (`docs/agents/architecture/daemon-section.md`) |
-| Check the `Website` component, publish incidents or scheduled works, or review 90-day history and subscribers | **Status** — `/hilos/status`, `/hilos/status/components`, `/hilos/status/subscribers`, `/hilos/status/works`, `/hilos/status/history` | Reports one `Website` component observed internally from the public-pages agent (`HilosWebsiteAgent`) — not an external HTTP probe — and publishes `status.json` and `heartbeat.json` into `${HILOS_DATA_ROOT}/status`; scheduling a work in `/hilos/status/works` announces a window only and never closes visitor access. The Overview's link to the public page opens `/status`, which the site does not draw until `HIL-2689` (`docs/agents/architecture/status-page.md`) |
+| Check the `Website` component, publish incidents or scheduled works, or review 90-day history and subscribers | **Status** — `/hilos/status`, `/hilos/status/components`, `/hilos/status/subscribers`, `/hilos/status/works`, `/hilos/status/history` | Reports one `Website` component observed internally from the public-pages agent (`HilosWebsiteAgent`) — not an external HTTP probe — and publishes `status.json` and `heartbeat.json` into `${HILOS_DATA_ROOT}/status`; scheduling a work in `/hilos/status/works` announces a window only and never closes visitor access. The Overview's link to the public page opens guest `/status` (`docs/agents/architecture/status-page.md`) |
 | Close or reopen the site by hand, inspect visitor stub wording, or manage the verifier circle | **Maintenance** — `/hilos/maintenance`, `/hilos/maintenance/circle`, `/hilos/maintenance/words` (catalog also declares `/hilos/maintenance/nodes`) | Open `/hilos/maintenance` directly (or from the admin menu) to enable manual maintenance, including for an announced window; `/hilos/status` shows a `View Maintenance` link to `/hilos/maintenance` only while maintenance is already active, and `/hilos/backup` (`HIL-2692`) always links to `/hilos/maintenance/circle` to prepare verifiers; toggling manual maintenance actually gates guest pages behind the stub and lifts cleanly (`docs/agents/architecture/admin-features.md`) (not built yet: HIL-2690) |
 | Audit who changed contacts, settings, or the owner account and when, or browse archived journal months | **Change Log** — `/hilos/change-log`, `/hilos/change-log/feed`, `/hilos/change-log/noisy`, `/hilos/change-log/archive`, `/hilos/change-log/tables`, `/hilos/change-log/table/{tableId}` (`/columns`, `/triggers`, `/history/{record?}`) | Backed by the companion journal database; records new edits made after activation with author and timestamp and never writes secret values (no retrospective backfill of earlier rows), and a fresh contact or setting edit appears in the feed while `/hilos/change-log/archive` loads cleanly (`docs/agents/architecture/change-log.md`) |
 | Take or verify full backups, check the daily 03:00 backup history, prune old copies, or get production CLI restore commands | **Backup** — `/hilos/backup` | Writes to a private persistent backup directory outside web serving, covers both MariaDB databases and the Change Log archive (`media/` is backed up separately), links to `/hilos/maintenance/circle` (`HIL-2690`), exposes only `How to restore` CLI instructions in production (no UI restore trigger), passes integrity verification, and retains history across container recreation (not built yet: HIL-2692) |
@@ -429,12 +430,13 @@ an unmounted route rather than a live subscribed section.
 ### Guest status page and status mail
 
 Keep the three status addresses separate: guest `/status` is the public visitor
-page (`HIL-2689`), admin `/hilos/status` is the operator console, and
+page, admin `/hilos/status` is the operator console, and
 `http://localhost:8290/status` is the daemon's local HTTP diagnostic API on the
-host (see [Run it locally](#run-it-locally)). Today
-`docker/nginx.conf.template` serves `/index.html` with HTTP `200` for any
-unmounted path (`try_files $uri $uri.html /index.html;`), so an HTTP `200`
-response on `/status` or `/status-data/*` proves nothing by itself.
+host (see [Run it locally](#run-it-locally)). `docker/nginx.conf.template`
+serves the `/index.html` shell on `/status`, JSON on exactly two names,
+`/status-data/status.json` and `/status-data/heartbeat.json`, and `404` on
+`/status-data` and every other name under it. An HTTP `200` on `/status`
+therefore proves only the shell; the state is in the two files.
 
 For email delivery, `MailDeliveryChannel` (`email`) is registered in
 `backend/Notification/HilosWebsiteDeliveryChannelRegistry.php` for the site's
@@ -442,34 +444,42 @@ For email delivery, `MailDeliveryChannel` (`email`) is registered in
 notifications. Auth verification codes and Status subscriber emails are direct
 raw mail sends and leave no delivery-journal rows.
 
-The server half of status email subscriptions is active: `StatusAgent` answers
-the subscribe, confirm, and unsubscribe actions, sends confirmation mail after
-a subscription challenge commits, and sends post-commit mail to confirmed
-subscribers for published incident timeline events and scheduled works. The
-guest screen that calls those actions is what a visitor still needs in order to
-subscribe (not built yet: HIL-2689).
+Status email subscriptions are active: guest `/status` calls the subscribe,
+confirm, and unsubscribe actions, and `StatusAgent` answers them, sends
+confirmation mail after a subscription challenge commits, and sends post-commit
+mail to confirmed subscribers for published incident timeline events and
+scheduled works.
 
 The framework code (`framework/backend/Status/StatusSubscriptionLink.php`)
 derives the confirmation and unsubscribe links from the first `HILOS_ORIGINS`
-entry and appends `/status`, an address the site does not draw until
-`HIL-2689`. Magic sign-in links are built on the same first entry, with no URL
-variable of their own. Set `HILOS_SECOND_FACTOR_CANCEL_URL` only while the
-target release still reads it. The active source of every link is in the table
-"Emails and verification links" of `docs/new-project/installation-addresses.md`
-at that release.
+entry and appends `/status`. Locally that first entry is the dev server,
+`http://localhost:5185`; to follow the links on the built site, put
+`https://localhost:8296` first in `HILOS_ORIGINS` (in the shell or
+`docker/.env`), keeping the other entries. Then run
+`composer run daemon-start-build` again, which recreates the daemon container
+with the new list; a plain `composer run daemon-restart` keeps the old address.
+Magic sign-in links are built on the same first entry, with no URL variable of
+their own. Set `HILOS_SECOND_FACTOR_CANCEL_URL` only while the target release
+still reads it.
+The active source of every link is in the table "Emails and verification links"
+of `docs/new-project/installation-addresses.md` at that release.
 
-Planned guest `/status` behavior (`docs/agents/architecture/status-page.md`):
+Guest `/status` behavior (`docs/agents/architecture/status-page.md`):
 
-- **Direct, Site map, and maintenance-freeze access over static JSON**: guests
-  open `/status` directly, from the footer's Site map window, or from the
-  **Service status** link on the maintenance stub — even during manual
-  maintenance (`HIL-2690`) and without a live WebSocket connection or daemon
-  reply, as long as nginx is reachable. nginx serves only
+- **Direct, Site map, and maintenance-freeze access over static JSON**: the
+  direct `/status` address always opens for guests as long as nginx is
+  reachable — even during manual maintenance and without a live WebSocket
+  connection or daemon reply. The footer's Site map window is a way in only
+  while the connection is live and outside maintenance; on the maintenance stub,
+  the way in is the **Service status** link. Until the Maintenance section lands
+  (`HIL-2690`), the core commands close and reopen the site: locally
+  `composer run cli -- maintenance:enable` and
+  `composer run cli -- maintenance:disable`. nginx serves only
   `/status-data/status.json` and `/status-data/heartbeat.json` (`GET` and
   `HEAD` only, `Cache-Control: no-store`, directory listing disabled, every
   other `/status-data/` path refused), and the reader accepts a pair only when
   both files share a matching publication `revision` and a supported
-  `schemaVersion` (not built yet: HIL-2689).
+  `schemaVersion`.
 - **Temporary read errors, stale heartbeat, and current state vs history**: a
   missing, empty, malformed, or temporarily unreadable file on reread does not
   replace the last accepted coherent pair; the reader retains that pair and
@@ -482,14 +492,14 @@ Planned guest `/status` behavior (`docs/agents/architecture/status-page.md`):
   marked unconfirmed current), whereas **history** remains distinct and keeps
   accepted open outages, scheduled maintenance announcements, and completed
   90-day incident/maintenance history (marking silent elapsed calendar
-  intervals as `No data` rather than `Operational`) (not built yet: HIL-2689).
+  intervals as `No data` rather than `Operational`).
 - **Guest subscribe, confirm, and unsubscribe without an account**: while the
   application is running and reachable, a visitor on `/status` can subscribe by
   email without an account, open the confirmation link (`#status-confirm=…`),
   receive published notifications, and unsubscribe from the unsubscribe link
   (`#status-unsubscribe=…`) without signing in; verification inspects the
   destination URL of both links in the delivered emails to confirm they point
-  to the installation's public `/status` address (not built yet: HIL-2689).
+  to the installation's public `/status` address.
 
 ### Production environment, persistent data, and CLI context
 
@@ -533,6 +543,7 @@ or reuse local development defaults in production:
     `hilos-website-frontend-prod`, e.g. `hilos.mp4`),
     `${HILOS_DATA_ROOT}/logs-prod` (`/var/log/hilos` on `hilos-website-prod`),
     `${HILOS_DATA_ROOT}/data_export` (`/data_export:ro` on
+    `hilos-website-frontend-prod`), `${HILOS_DATA_ROOT}/status` (`/status:ro` on
     `hilos-website-frontend-prod`), and `${HILOS_DATA_ROOT}` (`/app/data` on
     `hilos-website-prod` and `hilos-website-cli-prod`, holding
     `analytics_journal/`, `data_export/`, `status/`, `change_log_archive/`, and
@@ -950,23 +961,25 @@ HTTP `200`, because nginx falls back to `/index.html` for unmounted paths):**
   `/hilos/status/works` announces a scheduled window without closing visitor
   access, and `status.json` and `heartbeat.json` update on disk in
   `${HILOS_DATA_ROOT}/status`.
-- **Status subscriber mail**: this check needs a confirmed subscriber, and one
-  can appear only through the guest screen (not built yet: HIL-2689). Incident
+- **Status subscriber mail**: this check needs a confirmed subscriber, so
+  subscribe on guest `/status` and open the confirmation link first. Incident
   and work publications then send post-commit mail directly through the
   configured `MAIL_*` relay — verify delivery via the relay or the subscriber
   inbox (or Mailpit locally), not in
   `/hilos/communications/channel/email/deliveries`, because subscriber mail
   bypasses the notification delivery journal.
 - **Public `/status`, `/status-data/*`, and guest email subscriptions**:
-  `/status` opens directly, from the footer's Site map window, and from the
-  maintenance stub — even during manual maintenance or with WebSocket
-  disconnected — reading `/status-data/status.json` and
+  the direct `/status` address always opens while nginx is reachable — even
+  during manual maintenance, with WebSocket disconnected, or without a daemon
+  reply — the footer's Site map window leads there only while the connection is
+  live and outside maintenance, and the maintenance stub offers the **Service
+  status** link; the page reads `/status-data/status.json` and
   `/status-data/heartbeat.json` (`Cache-Control: no-store`, every other
   `/status-data/` path refused, showing `not responding` / `Unknown` when stale
   or missing); while the daemon is up, a guest without an account can
   subscribe, confirm (`#status-confirm=…`), and unsubscribe
   (`#status-unsubscribe=…`), with both email links pointing to the
-  installation's public `/status` URL (not built yet: HIL-2689).
+  installation's public `/status` URL.
 - **`Maintenance` (`/hilos/maintenance`)**: `/hilos/maintenance`,
   `/hilos/maintenance/circle`, and `/hilos/maintenance/words` open directly (or
   from the admin menu) to enable manual maintenance, including for an announced
@@ -1089,11 +1102,11 @@ checks, and never execute `backup:restore` as a smoke test.
 ## Thin on purpose
 
 The site carries its public content pages (the filled home page, the Factory
-section, Demos, Video, History, About, Legal and License pages, and
-`/contacts`) and, behind `/hilos` with registration closed, the owner's sign-in
+section, Demos, Video, History, About, Legal and License pages, `/contacts`, and
+`/status`) and, behind `/hilos` with registration closed, the owner's sign-in
 and profile, Analytics, Settings, Logs, Daemon, Status, Change Log, Contacts, and
 the email delivery journal (`backend/Hilos.php`, `frontend/src/App.vue`). The
-remaining two single-node operational sections and public `/status` under
+remaining two single-node operational sections under
 [Single-node operations](#single-node-operations) are planned deliberately for
 running the official site before its repository split, while a change that
 switches a framework feature on in every demo still leaves this one out, and
