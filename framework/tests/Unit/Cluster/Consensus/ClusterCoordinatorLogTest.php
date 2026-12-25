@@ -84,6 +84,21 @@ final class ClusterCoordinatorLogTest extends TestCase
         ], $this->newLines());
     }
 
+    public function testRefusalsForWantOfAVoteNameWhoseVoteIsMissing(): void
+    {
+        $mesh = new ConsensusLogTestMesh(self::MASTER_SET);
+        $this->coordinator($mesh)->onRequestVote(new PeerRequestVoteDTO(1, 'd'));
+        $voteless = new ClusterCoordinator(
+            new ClusterConsensusConfig('d', self::MASTER_SET, 2, 1000, 1000, 100), $mesh, new ConsensusLogTestObserver(),
+        );
+        $voteless->onRequestVote(new PeerRequestVoteDTO(1, 'b'));
+
+        $this->assertSame([
+            "Consensus: refused the vote to node 'd' in term 1: candidate is not in the master set",
+            "Consensus: refused the vote to node 'b' in term 1: this master has no vote",
+        ], $this->newLines());
+    }
+
     public function testQuorumLossNamesTheCountAndTheLostLeadership(): void
     {
         $mesh = new ConsensusLogTestMesh(self::MASTER_SET);

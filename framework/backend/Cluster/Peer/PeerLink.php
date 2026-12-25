@@ -1545,6 +1545,7 @@ final class PeerLink extends AbstractClient
             }
             ++$processed;
             $freezePart = false;
+            $frame = null;
             try {
                 $data = json_decode($message, true);
                 if (!is_array($data)) {
@@ -1609,6 +1610,9 @@ final class PeerLink extends AbstractClient
             } catch (PeerTransportException $e) {
                 if ($freezePart && $this->nodeSession?->writer() === $this) {
                     $this->server->rejectFreezeInput($this->nodeSession, $e);
+                }
+                if ($frame === null && is_array($data)) {
+                    $this->recordUnreadableHandshake($data, $e);
                 }
                 $this->dropBadPeerFrame($e);
                 return;
@@ -1684,6 +1688,26 @@ final class PeerLink extends AbstractClient
             unset($this->heardHelloFor->pendingHelloReadTimes[$this]);
         }
         $this->heardHelloFor = null;
+    }
+
+    /**
+     * Remembers a hello or a welcome this node cannot read as a refused handshake; a frame of another protocol
+     * version is one of them. The name in the frame counts only when the certificate gives it too.
+     *
+     * A readable frame is refused where it is judged ({@see self::onHello()}, {@see self::onWelcome()}). What else drops
+     * a link there - a lost duplicate, a start already retired - says nothing about whether the node may come in.
+     *
+     * @param array<string, mixed> $data Payload of the frame that was not restored
+     * @param PeerTransportException $failure Why it was not
+     */
+    private function recordUnreadableHandshake(array $data, PeerTransportException $failure): void
+    {
+        $certifiedName = $this->transport->verifiedPeerName();
+        if ($certifiedName !== null && ($data[PeerHandshakeDTO::FIELD_NODE_ID] ?? null) === $certifiedName
+            && $this->remoteIdentity === null && $this->candidateIdentity === null
+            && in_array($data[PeerDTO::TYPE] ?? null, [PeerHelloDTO::MESSAGE_TYPE, PeerWelcomeDTO::MESSAGE_TYPE], true)) {
+            $this->server->recordHandshakeRefusal($certifiedName, $failure->getMessage());
+        }
     }
 
     /** @param PeerTransportException $failure Protocol failure on this link */
@@ -2884,6 +2908,7 @@ final class PeerLink extends AbstractClient
         $refusal = $this->helloLimitsRefusal($hello);
         if ($refusal !== null) {
             Logger::warning("Peer link refused: {$refusal}");
+            $this->server->recordHandshakeRefusal($hello->nodeId, $refusal);
             $this->sendRejectedWelcome($hello);
             return;
         }
@@ -2985,6 +3010,7 @@ final class PeerLink extends AbstractClient
         $this->requireSameMarkers($welcome);
         $refusal = $this->limitsRefusal($welcome);
         if ($refusal !== null) {
+            $this->server->recordHandshakeRefusal($welcome->nodeId, $refusal);
             throw new PeerTransportException($refusal);
         }
         $this->welcomed = true;
@@ -3421,7 +3447,8 @@ final class PeerLink extends AbstractClient
     /**
      * Rejects a handshake frame whose markers differ from this node's.
      *
-     * Judged after the certificate name, so the refusal names a node the transport vouched for.
+     * Judged after the certificate name, so the refusal names a node the transport vouched for, and the
+     * server remembers it under that name. A hello can be judged twice, and the second refusal is the same.
      * The rule and the words of the refusal are {@see PeerMarkers::refusalFor()}'s.
      *
      * @param PeerHandshakeDTO $frame Handshake frame to check
@@ -3431,6 +3458,7 @@ final class PeerLink extends AbstractClient
     {
         $refusal = $this->server->localMarkers()->refusalFor($frame->nodeId, $frame->markers);
         if ($refusal !== null) {
+            $this->server->recordHandshakeRefusal($frame->nodeId, $refusal);
             throw new PeerTransportException($refusal);
         }
     }

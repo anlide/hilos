@@ -359,6 +359,88 @@ final class ClusterRegistryTest extends TestCase
         $this->assertSame(2, $registry->version());
     }
 
+    public function testADirectObservationKeepsTheCurrentAndThePreviousStart(): void
+    {
+        $registry = new ClusterRegistry();
+        $peer = NodeIdentity::of('node-b', 'Node node-b', NodeRole::Slave, []);
+
+        $this->assertTrue($registry->merge($peer, true, 100.0, 'start-1'));
+        $this->assertStarts($registry, 'start-1', null);
+        $this->assertFalse($registry->merge($peer, true, 101.0, 'start-1'), 'The same run is no news');
+        $this->assertFalse($registry->merge($peer, true, 102.0), 'An observation that names no start takes none away');
+        $this->assertFalse($registry->merge($peer, true, 103.0, ''), 'An empty start names none');
+        $this->assertStarts($registry, 'start-1', null);
+        $this->assertSame(1, $registry->version());
+
+        $registry->markOffline('node-b', 110.0);
+        $this->assertStarts($registry, null, null);
+        $this->assertTrue($registry->merge($peer, true, 120.0, 'start-1'));
+        $this->assertStarts($registry, 'start-1', null);
+
+        $registry->markOffline('node-b', 130.0);
+        $this->assertTrue($registry->merge($peer, true, 140.0, 'start-2'));
+        $this->assertStarts($registry, 'start-2', 'start-1');
+        $registry->markOffline('node-b', 150.0);
+        $this->assertStarts($registry, null, 'start-1');
+
+        $registry->recordPeer($peer, 160.0, 'start-3');
+        $this->assertStarts($registry, 'start-3', 'start-2');
+        $this->assertTrue($registry->merge($peer, true, 170.0, 'start-4'), 'Another run is news even with no departure before it');
+        $this->assertStarts($registry, 'start-4', 'start-3');
+        $this->assertTrue($registry->merge($peer, false, 180.0));
+        $this->assertStarts($registry, null, 'start-3');
+    }
+
+    public function testANewStartIsTheSameNodeWithTheBlockItHad(): void
+    {
+        $registry = new ClusterRegistry();
+        $self = NodeIdentity::of('node-a', 'Node node-a', NodeRole::Master, []);
+        $peer = NodeIdentity::of('node-b', 'Node node-b', NodeRole::Slave, []);
+        $blocked = new NodePlacementModeState(NodePlacementMode::Blocked, 4);
+        $registry->seedLocal($self, $blocked, 100.0);
+        $this->assertTrue($registry->seedLocal($self, $blocked, 101.0, 'local-start'));
+        $this->assertFalse($registry->seedLocal($self, $blocked, 102.0), 'A repeated seed that names no start keeps the one recorded');
+        $registry->merge($peer, true, 103.0, 'start-1');
+        $registry->notePlacementMode('node-b', NodePlacementMode::Blocked, 4, 104.0);
+        $this->assertStarts($registry, 'start-1', null);
+
+        $registry->markOffline('node-b', 110.0);
+        $registry->merge($peer, true, 120.0, 'start-2');
+
+        $this->assertSame(['node-a', 'node-b'], array_column($registry->snapshot(), 'nodeId'));
+        $this->assertSame(['node-a', 'node-b'], iterator_to_array($registry->knownNodeIds(), false));
+        $this->assertSame('local-start', $this->findNode($registry, 'node-a')->start);
+        $this->assertStarts($registry, 'start-2', 'start-1');
+        $this->assertBlockedWithoutConfirmation($registry);
+    }
+
+    public function testNewsOfWhatANodeIsMadeOfTouchesNoStart(): void
+    {
+        $registry = new ClusterRegistry();
+        $registry->mergeMembership(NodeIdentity::of('node-b', 'Node node-b', NodeRole::Slave, []), 100.0);
+        $this->assertStarts($registry, null, null);
+        $peer = NodeIdentity::of('node-b', 'Node node-b', NodeRole::Slave, []);
+        $registry->merge($peer, true, 101.0, 'start-1');
+        $registry->markOffline('node-b', 102.0);
+        $registry->merge($peer, true, 103.0, 'start-2');
+
+        $this->assertTrue($registry->mergeMembership(NodeIdentity::of('node-b', 'Renamed', NodeRole::Slave, []), 104.0));
+
+        $this->assertSame('Renamed', $this->findNode($registry, 'node-b')->name);
+        $this->assertStarts($registry, 'start-2', 'start-1');
+    }
+
+    /**
+     * @param ClusterRegistry $registry Registry holding node-b
+     * @param ?string $start Start expected of its current session
+     * @param ?string $previousStart Start expected of the run before
+     */
+    private function assertStarts(ClusterRegistry $registry, ?string $start, ?string $previousStart): void
+    {
+        $node = $this->findNode($registry, 'node-b');
+        $this->assertSame([$start, $previousStart], [$node->start, $node->previousStart]);
+    }
+
     private function assertBlockedWithoutConfirmation(ClusterRegistry $registry): void
     {
         $node = $this->findNode($registry, 'node-b');

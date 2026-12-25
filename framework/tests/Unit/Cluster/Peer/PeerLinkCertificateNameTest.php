@@ -213,9 +213,13 @@ final class PeerLinkCertificateNameTest extends TestCase
     #[TestWith([true, 54, true], 'v54 complete handshake')]
     public function testPreviousProtocolHelloAndWelcomeAreRefusedBeforeRegistration(bool $withSession, int $version, bool $withLimits = false): void
     {
+        $reason = $withSession
+            ? sprintf('Incompatible peer protocol version %d, expected %d', $version, PeerProtocol::VERSION)
+            : 'Peer handshake is missing the session field';
         foreach ([false, true] as $dialer) {
             [$near, $far] = $this->makeSocketPair();
-            $link = $this->link($near, dialer: $dialer, transport: new NamedPeerTestTransport($near, self::REMOTE_NODE));
+            $server = $this->server();
+            $link = $this->link($near, dialer: $dialer, transport: new NamedPeerTestTransport($near, self::REMOTE_NODE), server: $server);
             $wire = [
                 'type' => $dialer ? PeerWelcomeDTO::MESSAGE_TYPE : PeerHelloDTO::MESSAGE_TYPE,
                 'protocolVersion' => $version,
@@ -244,10 +248,8 @@ final class PeerLinkCertificateNameTest extends TestCase
             $this->assertNull($link->candidateIdentity());
             $this->assertNull($link->remoteIdentity());
             $this->assertNotContains(self::REMOTE_NODE, $this->registeredNodeIds());
+            $this->assertSame($reason, $server->lastHandshakeRefusal(self::REMOTE_NODE), 'An admission of the node can tell why');
         }
-        $reason = $withSession
-            ? sprintf('Incompatible peer protocol version %d, expected %d', $version, PeerProtocol::VERSION)
-            : 'Peer handshake is missing the session field';
         $this->assertSame(2, substr_count($this->log(), "Peer link dropped: {$reason}\n"));
     }
 

@@ -8,6 +8,7 @@ use Closure;
 use Hilos\Core\EventLoop\Exception\EventLoopException;
 use Hilos\Runtime\Exception\Actions\RtActionsStateCollectionNullException;
 use Hilos\Runtime\Exception\Rt\RtCollectionNotReadableException;
+use Hilos\Cluster\Admission\NodeAdmissionControl;
 use Hilos\Cluster\Clock\ClusterClock;
 use Hilos\Cluster\Connections\ClusterClientLocation;
 use Hilos\Cluster\Consensus\ClusterCoordinator;
@@ -85,6 +86,9 @@ final class ClusterContext
     /** @var ?NodePlacementModeState Placement mode this node was left with, null when its mode was never changed. */
     private ?NodePlacementModeState $localPlacementMode = null;
 
+    /** @var ?string Start of this node's master, registered by the transport at start; null before it. */
+    private ?string $localStart = null;
+
     /** @var ?Leadership Local node's leadership seam, built on first access from the current mode. */
     private ?Leadership $leadership = null;
 
@@ -120,6 +124,9 @@ final class ClusterContext
 
     /** @var ?NodePlacementModeControl Command of the leader that changes the placement mode of a node, once registered */
     private ?NodePlacementModeControl $placementModeControl = null;
+
+    /** @var ?NodeAdmissionControl Command of the leader that admits a prepared node, once registered */
+    private ?NodeAdmissionControl $nodeAdmissionControl = null;
 
     /** @var ?ProtectedModeSwitch Protected-mode request seam, registered at start by whichever topology this node runs. */
     private ?ProtectedModeSwitch $protectedMode = null;
@@ -268,7 +275,7 @@ final class ClusterContext
 
         if ($this->registry === null) {
             $this->registry = new ClusterRegistry();
-            $this->registry->seedLocal($this->identity(), $this->localPlacementMode(), microtime(true));
+            $this->registry->seedLocal($this->identity(), $this->localPlacementMode(), microtime(true), $this->localStart);
         }
 
         return $this->registry;
@@ -299,7 +306,8 @@ final class ClusterContext
     public function registerLocalPlacementMode(NodePlacementModeState $state): void
     {
         $this->localPlacementMode = $state;
-        if ($this->registry === null || $this->identity === null || !$this->registry->seedLocal($this->identity, $state, microtime(true))) {
+        if ($this->registry === null || $this->identity === null
+            || !$this->registry->seedLocal($this->identity, $state, microtime(true), $this->localStart)) {
             return;
         }
 
@@ -320,6 +328,23 @@ final class ClusterContext
     public function localPlacementMode(): NodePlacementModeState
     {
         return $this->localPlacementMode ?? NodePlacementModeState::initial();
+    }
+
+    /**
+     * Records the start of this node's master: the value its handshakes name to every peer.
+     *
+     * The peer server calls this once at start. A local record already in the registry takes the start at
+     * once, and one built later is seeded with it. No observer hears of it: the start is known before the
+     * node takes any peer.
+     *
+     * @param string $start Start of the local master
+     */
+    public function registerLocalStart(string $start): void
+    {
+        $this->localStart = $start;
+        if ($this->registry !== null && $this->identity !== null) {
+            $this->registry->seedLocal($this->identity, $this->localPlacementMode(), microtime(true), $start);
+        }
     }
 
     /**
@@ -624,6 +649,32 @@ final class ClusterContext
     public function placementModeControl(): ?NodePlacementModeControl
     {
         return $this->placementModeControl;
+    }
+
+    /**
+     * Installs the command that admits a prepared node.
+     *
+     * The peer transport builds it at start on every clustered node; only the leader answers with an acceptance.
+     *
+     * SCAFFOLD: installed ahead of its reader - the command that reaches the leader from any node (HIL-2791).
+     *
+     * @param NodeAdmissionControl $control Command to install
+     */
+    public function registerNodeAdmissionControl(NodeAdmissionControl $control): void
+    {
+        $this->nodeAdmissionControl = $control;
+    }
+
+    /**
+     * Returns the command that admits a prepared node, or null off-cluster.
+     *
+     * SCAFFOLD: no caller yet - the command that reaches the leader from any node asks here (HIL-2791).
+     *
+     * @return ?NodeAdmissionControl Command of this node, or null without a peer transport
+     */
+    public function nodeAdmissionControl(): ?NodeAdmissionControl
+    {
+        return $this->nodeAdmissionControl;
     }
 
     /**
@@ -1212,7 +1263,7 @@ final class ClusterContext
         );
 
         $this->identity = $identity;
-        $changed = $this->registry()->merge($identity, true, microtime(true));
+        $changed = $this->registry()->merge($identity, true, microtime(true), $this->localStart);
         if ($changed) {
             $this->localAnnouncer?->announceLocalNode();
             $this->notifyNodeJoined(ClusterNode::fromIdentity($identity, true, microtime(true)));

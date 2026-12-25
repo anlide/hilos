@@ -16,6 +16,7 @@ use Hilos\Cluster\Peer\DTO\PeerRequestVoteDTO;
 use Hilos\Cluster\Peer\DTO\PeerVoteReplyDTO;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
+use ReflectionProperty;
 
 /**
  * Unit tests for the raft-like consensus state machine (HIL-339).
@@ -562,6 +563,108 @@ final class ClusterCoordinatorTest extends TestCase
         $this->assertSame(2, $mesh->requestVotes()[0]->term);
     }
 
+    public function testAMasterWithoutAVoteCountsTheQuorumAndFollowsTheLeader(): void
+    {
+        $mesh = $this->mesh(['a', 'b', 'd']);
+        $observer = new RecordingLeadershipObserver();
+        $coordinator = new ClusterCoordinator($this->votelessConfig(), $mesh, $observer);
+        $this->assertFalse($coordinator->hasVote());
+        $this->assertTrue($coordinator->isVoter('a'));
+        $this->assertFalse($coordinator->isVoter('d'));
+
+        $coordinator->tick(0.0);
+        $this->assertTrue($coordinator->hasQuorum());
+        $this->assertSame(2, $coordinator->onlineMasterCount(), 'The local master is outside the count');
+        $this->assertSame(3, $coordinator->masterSetSize());
+
+        $coordinator->noteTermSeen(3, 'b');
+        $this->assertSame(3, $coordinator->term());
+        $coordinator->onHeartbeat(new PeerHeartbeatDTO(4, 'b', true));
+        $this->assertSame(4, $coordinator->term());
+        $this->assertSame('b', $coordinator->leaderId());
+        $this->assertTrue($coordinator->leaderWebSocketOpen());
+
+        $mesh->online = ['a', 'd'];
+        $coordinator->tick(0.1);
+        $this->assertFalse($coordinator->hasQuorum(), 'One voter and a master without a vote are no majority');
+        $this->assertSame(1, $observer->quorumLost);
+    }
+
+    public function testAMasterWithoutAVoteNeverCampaigns(): void
+    {
+        $mesh = $this->mesh(['a', 'b', 'c', 'd']);
+        $coordinator = new ClusterCoordinator($this->votelessConfig(), $mesh, new RecordingLeadershipObserver());
+        $coordinator->tick(0.0);
+        $this->assertTrue($coordinator->hasQuorum(), 'Precondition: a master with a vote would campaign from here');
+
+        $coordinator->tick(1.0);
+        $this->assertSame(
+            2.0,
+            new ReflectionProperty($coordinator, 'electionDeadline')->getValue($coordinator),
+            'An expired timer moves on instead of staying due',
+        );
+        $coordinator->tick(2.0);
+        $this->assertSame(ConsensusRole::Follower, $coordinator->consensusRole());
+        $this->assertSame(0, $coordinator->term(), 'An expired timer opens no term');
+
+        $coordinator->onHeartbeat(new PeerHeartbeatDTO(1, 'b', false));
+        $coordinator->triggerDesignatedElection();
+        $this->assertSame('b', $coordinator->leaderId(), 'Named successor by mistake, it keeps following');
+        $coordinator->tick(2.1);
+
+        $coordinator->noteNodeOffline('b');
+        $coordinator->tick(2.2);
+        $coordinator->tick(3.2);
+        $this->assertNull($coordinator->leaderId());
+        $this->assertSame(ConsensusRole::Follower, $coordinator->consensusRole());
+        $this->assertSame(1, $coordinator->term());
+        $this->assertSame([], $mesh->requestVotes());
+    }
+
+    public function testAMasterWithoutAVoteRefusesACandidateAndKeepsFollowingTheLeaderUntilTheWinnerIsHeard(): void
+    {
+        $mesh = $this->mesh(['a', 'b', 'c', 'd']);
+        $coordinator = new ClusterCoordinator($this->votelessConfig(), $mesh, new RecordingLeadershipObserver());
+        $coordinator->onHeartbeat(new PeerHeartbeatDTO(1, 'b', false));
+
+        $coordinator->onRequestVote(new PeerRequestVoteDTO(2, 'c'));
+
+        $reply = $mesh->lastVoteReply();
+        $this->assertFalse($reply->voteGranted);
+        $this->assertSame(1, $reply->term, 'The refusal names the term of the node that answers');
+        $this->assertSame('d', $reply->voterId);
+        $this->assertSame('c', $mesh->lastUnicastNodeId());
+        $this->assertSame(1, $coordinator->term());
+        $this->assertSame('b', $coordinator->leaderId());
+
+        $this->assertFalse($coordinator->leaderWebSocketOpen(), 'Precondition: only the next heartbeat reports it open');
+        $coordinator->onHeartbeat(new PeerHeartbeatDTO(1, 'b', true));
+        $this->assertTrue($coordinator->leaderWebSocketOpen(), 'The living leader is still heard in its own term');
+
+        $coordinator->onHeartbeat(new PeerHeartbeatDTO(2, 'c', false));
+        $this->assertSame(2, $coordinator->term());
+        $this->assertSame('c', $coordinator->leaderId());
+    }
+
+    public function testAMasterOutsideTheSetIsTakenForNeitherACandidateNorALeader(): void
+    {
+        $mesh = $this->mesh(['a', 'b', 'c', 'd']);
+        $observer = new RecordingLeadershipObserver();
+        $coordinator = $this->electedLeader($mesh, $observer);
+
+        $coordinator->onRequestVote(new PeerRequestVoteDTO(7, 'd'));
+        $reply = $mesh->lastVoteReply();
+        $this->assertFalse($reply->voteGranted);
+        $this->assertSame(1, $reply->term, 'The term of a candidate outside the set is not adopted');
+        $this->assertSame('d', $mesh->lastUnicastNodeId());
+
+        $coordinator->onHeartbeat(new PeerHeartbeatDTO(7, 'd', true));
+        $this->assertTrue($coordinator->amLeader());
+        $this->assertSame('a', $coordinator->leaderId());
+        $this->assertSame(1, $coordinator->term());
+        $this->assertSame([], $observer->lostLeadership);
+    }
+
     public function testTermAndRoleAreReadableThroughTheInspectionSeam(): void
     {
         $mesh = $this->mesh(self::MASTER_SET);
@@ -615,6 +718,14 @@ final class ClusterCoordinatorTest extends TestCase
     private function config(): ClusterConsensusConfig
     {
         return new ClusterConsensusConfig('a', self::MASTER_SET, 2, 1000, 1000, 100);
+    }
+
+    /**
+     * @return ClusterConsensusConfig Config for master 'd', which the same 3-node set does not name
+     */
+    private function votelessConfig(): ClusterConsensusConfig
+    {
+        return new ClusterConsensusConfig('d', self::MASTER_SET, 2, 1000, 1000, 100);
     }
 }
 

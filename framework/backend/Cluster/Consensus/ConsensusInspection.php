@@ -26,7 +26,7 @@ interface ConsensusInspection extends LeadershipTerm
      */
     public function consensusRole(): ConsensusRole;
 
-    /** @return int Masters visible on the coordinator's last tick, or zero before its first tick */
+    /** @return int Masters of the configured static set online at the coordinator's last count, or zero before its first */
     public function onlineMasterCount(): int;
 
     /** @return int Masters in the configured static set */

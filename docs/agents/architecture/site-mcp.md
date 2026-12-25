@@ -186,7 +186,7 @@ reaches the agent that owns the address. Keep all product reads and writes
 queues `http_reply` by correlation ID. [Routing](../../../framework/backend/Core/Router/SignalRouter.php#L3873)
 picks the local connection or the origin node. For a remote origin the
 [dispatcher](../../../framework/backend/Core/Daemon/SignalDispatcher.php#L1440)
-sends [`peer_http_reply`](../../../framework/backend/Cluster/Peer/PeerServer.php#L9643)
+sends [`peer_http_reply`](../../../framework/backend/Cluster/Peer/PeerServer.php#L9758)
 back to the [origin master](../../../framework/backend/Core/Daemon/DaemonManager.php#L12940).
 [`HttpServer::deliver()`](../../../framework/backend/Socket/Server/HttpServer.php#L124)
 releases the hold before [`writeReply()`](../../../framework/backend/Socket/Client/HttpClient.php#L458).

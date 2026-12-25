@@ -1016,7 +1016,8 @@ final class ProtectedModePeerFrameTest extends TestCase
         $observer = $this->createStub(LeadershipObserver::class);
         $observer->method('onBecameLeader')->willReturnCallback($sync->onBecameLeader(...));
         $observer->method('onLostLeadership')->willReturnCallback($sync->onLostLeadership(...));
-        $config = new ClusterConsensusConfig('node-a', ['node-a'], 1, 1000, 1000, 100);
+        // The peer is in the set, so its heartbeat can end this leadership; a quorum of one elects without its vote.
+        $config = new ClusterConsensusConfig('node-a', ['node-a', 'node-b'], 1, 1000, 1000, 100);
         $consensus = new ClusterCoordinator($config, $server, $observer);
         new ReflectionProperty(PeerServer::class, 'coordinator')->setValue($server, $consensus);
         Hilos::$cluster->registerLeadership($consensus);

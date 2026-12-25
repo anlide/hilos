@@ -24,9 +24,14 @@ use Hilos\Cluster\Placement\NodePlacementModeState;
  * The placement mode is the node's own word about itself, kept with the revision that orders
  * its changes. What the node states on its current session is kept beside it: a node that lost its
  * file states less than it once did, and a leader that remembers the later mode orders it back.
- * Only a record read from the registry carries it: the records given to
+ *
+ * `start` tells one run of the node's master from another. It is taken from this master's own handshake
+ * with the node, never from gossip, and holds while the node is online; `previousStart` is the run seen
+ * before that one, and it outlives the session.
+ *
+ * Only a record read from the registry carries the placement mode and the starts: the records given to
  * {@see MembershipObserver::onNodeJoined()} and {@see MembershipObserver::onNodeLeft()} are built from
- * the identity alone and always say open at revision 0.
+ * the identity alone, always say open at revision 0 and name no start.
  */
 final class ClusterNode
 {
@@ -44,6 +49,9 @@ final class ClusterNode
      * @param ?int $placementStatedRevision Revision the node states on its current session, null while it states none
      * @param ?NodePlacementMode $placementStatedMode Mode the node states on its current session, null while it states none;
      *                                                it differs from the last known mode only under a revision below the highest
+     * @param ?string $start Start the node's master named in its handshake with this one; null while the node is
+     *                       offline or known only from gossip
+     * @param ?string $previousStart Last other start of this node id this master saw first-hand, null before a second one
      */
     private function __construct(
         public readonly string $nodeId,
@@ -57,6 +65,8 @@ final class ClusterNode
         public readonly int $placementRevision,
         public readonly ?int $placementStatedRevision,
         public readonly ?NodePlacementMode $placementStatedMode,
+        public readonly ?string $start = null,
+        public readonly ?string $previousStart = null,
     ) {
     }
 
@@ -67,9 +77,10 @@ final class ClusterNode
      * @param bool $online Whether the node is currently connected
      * @param float $lastSeen Microtime the node was last observed; for a node known only from
      *                        gossip, the moment this node learned of it
-     * @return self Node record
+     * @param ?string $start Start the node named first-hand, null when none is known; an offline record drops it
+     * @return self Node record, with no previous start
      */
-    public static function fromIdentity(NodeIdentity $identity, bool $online, float $lastSeen): self
+    public static function fromIdentity(NodeIdentity $identity, bool $online, float $lastSeen, ?string $start = null): self
     {
         return new self(
             $identity->nodeId,
@@ -83,13 +94,16 @@ final class ClusterNode
             0,
             null,
             null,
+            $online ? $start : null,
+            null,
         );
     }
 
     /**
      * Returns a copy of this node marked offline as of the given time.
      *
-     * The mode and its revision stay known; the statement goes with the session that carried it.
+     * The mode, its revision and the previous start stay known; the statement and the current start go
+     * with the session that carried them.
      *
      * @param float $lastSeen Microtime the node went offline
      * @return self Offline copy
@@ -108,11 +122,13 @@ final class ClusterNode
             $this->placementRevision,
             null,
             null,
+            null,
+            $this->previousStart,
         );
     }
 
     /**
-     * Returns a copy of this node with another placement mode, its identity and liveness as they are.
+     * Returns a copy of this node with another placement mode, its identity, liveness and starts as they are.
      *
      * @param NodePlacementMode $mode Last known placement mode
      * @param int $revision Highest revision the node has stated
@@ -134,6 +150,34 @@ final class ClusterNode
             $revision,
             $stated?->revision,
             $stated?->mode,
+            $this->start,
+            $this->previousStart,
+        );
+    }
+
+    /**
+     * Returns a copy of this node with other starts, everything else as it is.
+     *
+     * @param ?string $start Start of the current online session, null when none is known
+     * @param ?string $previousStart Last other start seen first-hand, null when there was none
+     * @return self Copy with the starts
+     */
+    public function withStarts(?string $start, ?string $previousStart): self
+    {
+        return new self(
+            $this->nodeId,
+            $this->name,
+            $this->role,
+            $this->capabilities,
+            $this->address,
+            $this->online,
+            $this->lastSeen,
+            $this->placementMode,
+            $this->placementRevision,
+            $this->placementStatedRevision,
+            $this->placementStatedMode,
+            $start,
+            $previousStart,
         );
     }
 

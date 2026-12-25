@@ -12,6 +12,7 @@ use Hilos\Cluster\Peer\DTO\PeerPongDTO;
 use Hilos\Cluster\Peer\PeerAddress;
 use Hilos\Cluster\Peer\PeerDial;
 use Hilos\Cluster\Peer\PeerLink;
+use Hilos\Cluster\Peer\PeerMarkers;
 use Hilos\Cluster\Peer\PeerServer;
 use Hilos\Constants\EnvConstants;
 use Hilos\Core\Daemon\DaemonManager;
@@ -92,6 +93,7 @@ final class ScriptedPeerNetwork
      * @param array<string, string> $startupSettings Process settings for constructing this node's server and links
      * @param ?string $logFile File receiving this node's logger output during its turns
      * @param ?string $stateDirectory Directory of this node's daemon log, kept across its restarts
+     * @param ?PeerMarkers $markers Markers of this node, kept across its restarts, or null for the ones the test mesh shares
      */
     public function addNode(
         string $nodeId,
@@ -105,13 +107,14 @@ final class ScriptedPeerNetwork
         array $startupSettings = [],
         ?string $logFile = null,
         ?string $stateDirectory = null,
+        ?PeerMarkers $markers = null,
     ): void {
         if (isset($this->nodes[$nodeId])) {
             throw new InvalidArgumentException("Node '{$nodeId}' already exists");
         }
         $this->nodes[$nodeId] = new ScriptedPeerNode(
             $nodeId, $role, $capabilities, $router, $rt, $requestNowMs, $rtSnapshotNow, $resendWindowBytes, $startupSettings, $logFile,
-            $stateDirectory,
+            $stateDirectory, $markers,
         );
     }
 
@@ -179,15 +182,17 @@ final class ScriptedPeerNetwork
      * @param ?RtContext $rt Runtime mounted for the replacement process
      * @param ?Closure(): int $requestNowMs Request clock for this incarnation
      * @param ?list<string> $capabilities Changed startup tags, or null to reuse the original configuration
+     * @param ?PeerMarkers $markers Changed markers, or null to reuse the original configuration
      */
     public function restart(
         string $nodeId, bool $silently = false, ?RtContext $rt = null, ?Closure $requestNowMs = null, ?array $capabilities = null,
+        ?PeerMarkers $markers = null,
     ): void {
         $old = $this->node($nodeId);
         $replacement = new ScriptedPeerNode(
             $nodeId, $old->role, $capabilities ?? $old->capabilities, null, $rt, $requestNowMs,
             resendWindowBytes: $old->resendWindowBytes, startupSettings: $old->startupSettings, logFile: $old->logFile,
-            stateDirectory: $old->stateDirectory,
+            stateDirectory: $old->stateDirectory, markers: $markers ?? $old->markers,
         );
         try {
             $old->within($silently ? $old->vanish(...) : $old->disconnect(...));

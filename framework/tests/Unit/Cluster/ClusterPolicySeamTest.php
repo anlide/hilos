@@ -6,6 +6,7 @@ namespace Hilos\Tests\Unit\Cluster;
 
 use Hilos\Core\Agent\Daemon\AgentStartSink;
 use Closure;
+use Hilos\Cluster\Admission\NodeAdmissionControl;
 use Hilos\Cluster\ClusterContext;
 use Hilos\Cluster\ClusterNode;
 use Hilos\Cluster\Exception\NodePlacementModeUnreadableException;
@@ -54,8 +55,8 @@ use ReflectionProperty;
  * node are chosen.
  *
  * The same module reads the placement mode the node was left with before it builds the server
- * (HIL-2777), so the cases about that read stand here too, and the one about the command that
- * changes the mode, which the started server registers.
+ * (HIL-2777), so the cases about that read stand here too, and the ones about the commands the
+ * started server registers: the one that changes the mode and the one that admits nodes.
  */
 final class ClusterPolicySeamTest extends TestCase
 {
@@ -221,6 +222,18 @@ final class ClusterPolicySeamTest extends TestCase
         new ReflectionMethod($server, 'onStart')->invoke($server);
 
         $this->assertInstanceOf(NodePlacementModeControl::class, Hilos::$cluster->placementModeControl());
+    }
+
+    public function testAStartedPeerServerCarriesTheCommandThatAdmitsNodesAndTheStartOfThisOne(): void
+    {
+        $server = $this->peerServerBuiltWith();
+        $this->assertNull(Hilos::$cluster->nodeAdmissionControl());
+        $this->assertNull(Hilos::$cluster->registry()->node('node-a')?->start);
+
+        new ReflectionMethod($server, 'onStart')->invoke($server);
+
+        $this->assertInstanceOf(NodeAdmissionControl::class, Hilos::$cluster->nodeAdmissionControl());
+        $this->assertSame($server->localStart(), Hilos::$cluster->registry()->node('node-a')?->start);
     }
 
     public function testANodeLeftBlockedComesUpBlockedAndSaysSo(): void

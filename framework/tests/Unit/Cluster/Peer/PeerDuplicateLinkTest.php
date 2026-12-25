@@ -1003,6 +1003,7 @@ final class PeerDuplicateLinkTest extends TestCase
         self::assertSame($resume, $welcome->session->id === $old->id);
         self::assertNull($lateDialer->candidateIdentity());
         self::assertNull($lateDialer->remoteIdentity());
+        self::assertNull($this->network->server('b')->lastHandshakeRefusal('a'), 'A welcome of the run that is gone says nothing against the node');
         self::assertSame($current, $this->session('b', 'a'));
         self::assertSame($writer, $current->writer());
         $this->assertWorkingOn($fresh);

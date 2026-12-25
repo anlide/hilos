@@ -20,8 +20,10 @@ use Hilos\Cluster\Placement\NodePlacementReading;
  * neighbour's gossip lies here offline, with its membership current, until this
  * node's own handshake with it (HIL-1059). The placement mode of a node is taken from
  * that node alone, and the node's statement of it holds for the session that carried
- * it: the mode outlives the session, the confirmation does not. `version()` bumps on every
- * change so a future master->browser projection (HIL-337) can detect updates and
+ * it: the mode outlives the session, the confirmation does not. The start of a node is taken
+ * first-hand only, from this master's own handshake with it, and the registry remembers the last
+ * two different ones across departures, so a return of the same run is told from a restart.
+ * `version()` bumps on every change so a future master->browser projection (HIL-337) can detect updates and
  * mirror snapshots downstream without the registry becoming a second source of
  * truth. Time is passed in by the caller so the registry stays testable without
  * mocking the clock.
@@ -34,6 +36,12 @@ final class ClusterRegistry
     /** @var list<string> Stable positions of known ids in insertion order */
     private array $nodeOrder = [];
 
+    /** @var array<string, string> Last start each node named first-hand, keyed by node id; a departure keeps it */
+    private array $lastDirectStarts = [];
+
+    /** @var array<string, string> Start each node named first-hand before the last one, keyed by node id */
+    private array $previousDirectStarts = [];
+
     /** @var int Monotonic change counter, bumped on every membership mutation */
     private int $version = 0;
 
@@ -41,17 +49,18 @@ final class ClusterRegistry
      * Records the local node as an online member in the placement mode it is in.
      *
      * The local node needs no session to state its mode, so its record is always confirmed. A repeated
-     * call takes the new identity and the new mode.
+     * call takes the new identity, the new mode and the new start.
      *
      * @param NodeIdentity $self Local node identity
      * @param NodePlacementModeState $placement Placement mode the local node is in
      * @param float $now Current microtime
+     * @param ?string $start Start of the local master, null to keep the one recorded
      * @return bool True when the record is new or changed
      */
-    public function seedLocal(NodeIdentity $self, NodePlacementModeState $placement, float $now): bool
+    public function seedLocal(NodeIdentity $self, NodePlacementModeState $placement, float $now, ?string $start = null): bool
     {
         $existing = $this->nodes[$self->nodeId] ?? null;
-        $incoming = ClusterNode::fromIdentity($self, true, $now)
+        $incoming = $this->observedRecord($self, true, $now, $start)
             ->withPlacement($placement->mode, $placement->revision, $placement, $now);
 
         if ($existing !== null && !self::isMeaningfulChange($existing, $incoming) && !self::isPlacementChange($existing, $incoming)) {
@@ -68,10 +77,11 @@ final class ClusterRegistry
      *
      * @param NodeIdentity $peer Remote node identity learned from a handshake
      * @param float $now Current microtime
+     * @param ?string $start Start the peer named in that handshake, null to keep the one recorded
      */
-    public function recordPeer(NodeIdentity $peer, float $now): void
+    public function recordPeer(NodeIdentity $peer, float $now, ?string $start = null): void
     {
-        $this->merge($peer, true, $now);
+        $this->merge($peer, true, $now, $start);
     }
 
     /**
@@ -79,20 +89,21 @@ final class ClusterRegistry
      *
      * The path of observation: this node's own handshake with a peer, and the local
      * node itself. Gossip about a node goes through {@see mergeMembership()} instead,
-     * which never touches liveness. A change of name, role, capabilities, address, or online
-     * status counts; a repeated identical record does not. `lastSeen` alone is never a
+     * which never touches liveness. A change of name, role, capabilities, address, online
+     * status, or start counts; a repeated identical record does not. `lastSeen` alone is never a
      * meaningful change. What an online node stated about its placement mode is kept: this method
      * cannot tell a new session from the one that carried the statement.
      *
      * @param NodeIdentity $node Node identity to upsert
      * @param bool $online Whether the node is currently online
      * @param float $now Current microtime
+     * @param ?string $start Start the node named first-hand, null to keep the one recorded for an online node
      * @return bool True when the membership changed meaningfully
      */
-    public function merge(NodeIdentity $node, bool $online, float $now): bool
+    public function merge(NodeIdentity $node, bool $online, float $now, ?string $start = null): bool
     {
         $existing = $this->nodes[$node->nodeId] ?? null;
-        $incoming = ClusterNode::fromIdentity($node, $online, $now);
+        $incoming = $this->observedRecord($node, $online, $now, $start);
 
         if ($existing !== null && !self::isMeaningfulChange($existing, $incoming)) {
             return false;
@@ -111,8 +122,9 @@ final class ClusterRegistry
      * the moment this node learned of it. A known node takes the new name, role, capabilities
      * or address and keeps the `online` and `lastSeen` it had: liveness is taken only
      * from this node's own link (HIL-1059). Its placement mode is not touched either: gossip
-     * does not carry it. A repeated identical record changes nothing,
-     * so membership gossip converges instead of echoing forever.
+     * does not carry it. Nor are its starts: a neighbour's word about a start is not first-hand.
+     * A repeated identical record changes nothing, so membership gossip converges instead of
+     * echoing forever.
      *
      * @param NodeIdentity $node Node identity the gossip carries
      * @param float $now Current microtime
@@ -123,7 +135,8 @@ final class ClusterRegistry
         $existing = $this->nodes[$node->nodeId] ?? null;
         $incoming = $existing === null
             ? ClusterNode::fromIdentity($node, false, $now)
-            : ClusterNode::fromIdentity($node, $existing->online, $existing->lastSeen);
+            : ClusterNode::fromIdentity($node, $existing->online, $existing->lastSeen)
+                ->withStarts($existing->start, $existing->previousStart);
 
         if ($existing !== null && !self::isMembershipChange($existing, $incoming)) {
             return false;
@@ -301,6 +314,34 @@ final class ClusterRegistry
     }
 
     /**
+     * Remembers the start of a first-hand observation and builds the record that observation makes.
+     *
+     * An observation without a start leaves an online node the one it already had.
+     *
+     * @param NodeIdentity $node Observed node identity
+     * @param bool $online Whether the node is online by this observation
+     * @param float $now Current microtime
+     * @param ?string $start Start the observation names, null when it names none
+     * @return ClusterNode Record with the starts known now and no word about the placement mode
+     */
+    private function observedRecord(NodeIdentity $node, bool $online, float $now, ?string $start): ClusterNode
+    {
+        if ($start !== null && $start !== '') {
+            $last = $this->lastDirectStarts[$node->nodeId] ?? null;
+            if ($last !== null && $last !== $start) {
+                $this->previousDirectStarts[$node->nodeId] = $last;
+            }
+            $this->lastDirectStarts[$node->nodeId] = $start;
+        } else {
+            $start = ($this->nodes[$node->nodeId] ?? null)?->start;
+        }
+
+        $record = ClusterNode::fromIdentity($node, $online, $now, $start);
+
+        return $record->withStarts($record->start, $this->previousDirectStarts[$node->nodeId] ?? null);
+    }
+
+    /**
      * @param ClusterNode $node Record to install
      * @param bool $isNew Whether the node needs an insertion position
      */
@@ -366,15 +407,18 @@ final class ClusterRegistry
      *
      * @param ClusterNode $existing Current node record
      * @param ClusterNode $incoming Candidate node record
-     * @return bool True when name, role, capabilities, address, or online status differs
+     * @return bool True when name, role, capabilities, address, online status, or a start differs
      */
     private static function isMeaningfulChange(ClusterNode $existing, ClusterNode $incoming): bool
     {
-        return $existing->online !== $incoming->online || self::isMembershipChange($existing, $incoming);
+        return $existing->online !== $incoming->online
+            || $existing->start !== $incoming->start
+            || $existing->previousStart !== $incoming->previousStart
+            || self::isMembershipChange($existing, $incoming);
     }
 
     /**
-     * Reports whether what a node is made of differs between two records, liveness aside.
+     * Reports whether what a node is made of differs between two records, liveness and starts aside.
      *
      * @param ClusterNode $existing Current node record
      * @param ClusterNode $incoming Candidate node record

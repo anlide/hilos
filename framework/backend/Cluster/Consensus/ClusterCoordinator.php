@@ -38,10 +38,15 @@ use Random\RandomException;
  * that cannot see a quorum steps down (so an isolated minority never keeps leading).
  * What it drops: no replicated log or state machine, and no vote log-recency check.
  * Term is monotonic and in-memory only; on restart it resets and is re-learned from
- * the first heartbeat or request-vote the node sees, or from the highest term a newly
- * linked node names in its handshake ({@see noteTermSeen()}). A node that outlived every
- * master keeps the next election above the term it took orders from (HIL-2368).
+ * the first heartbeat the node sees, on a master with a vote from the first request-vote
+ * too, or from the highest term a newly linked node names in its handshake
+ * ({@see noteTermSeen()}). A node that outlived every master keeps the next election
+ * above the term it took orders from (HIL-2368).
  * Candidacy is gated on a live quorum, so an isolated minority never inflates the term.
+ * A master outside the static set has no vote ({@see hasVote()}): it counts the same quorum and
+ * follows the elected leader, and it never campaigns, never grants and takes no term from a candidate.
+ * In turn a candidate or a leader outside the set is not taken for one: its request-vote is refused
+ * and its heartbeat ignored.
  * The last representable term ends candidacy. A node in that term can still follow
  * a leader and grant votes. Advancing one term per election cannot reach this limit
  * in practice. A corrupt term named by a peer can bring a node to the limit.
@@ -90,7 +95,7 @@ final class ClusterCoordinator implements Leadership, ConsensusInspection
     /** @var bool Last computed quorum state, used to fire quorum transitions on the edge */
     private bool $lastQuorum = false;
 
-    /** @var int Masters visible on the last tick, including this node */
+    /** @var int Masters of the static set online at the last count, this node among them only when the set names it */
     private int $lastOnlineMasterCount = 0;
 
     /** @var bool Whether the election timer should be refreshed on the next tick */
@@ -235,7 +240,10 @@ final class ClusterCoordinator implements Leadership, ConsensusInspection
         return $this->role;
     }
 
-    /** @return int Masters visible on the last tick, or zero before the first tick */
+    /**
+     * @return int Masters of the static set online at the last count, this node among them only when the set
+     *             names it; zero before the first count
+     */
     public function onlineMasterCount(): int
     {
         return $this->lastOnlineMasterCount;
@@ -251,6 +259,21 @@ final class ClusterCoordinator implements Leadership, ConsensusInspection
     public function quorumSize(): int
     {
         return $this->config->quorumSize;
+    }
+
+    /** @return bool True when the static set names the local master, so it may campaign and grant */
+    public function hasVote(): bool
+    {
+        return $this->config->isVoter();
+    }
+
+    /**
+     * @param string $nodeId Node id to look up in the static set
+     * @return bool True when the static set names the node, so it may campaign and its grant counts
+     */
+    public function isVoter(string $nodeId): bool
+    {
+        return $this->config->isVoter($nodeId);
     }
 
     /**
@@ -354,10 +377,15 @@ final class ClusterCoordinator implements Leadership, ConsensusInspection
     /**
      * Handles a request-vote frame from a candidate.
      *
-     * Adopts a newer term (stepping down first), then grants the vote when the term
-     * matches and this node has not already voted for someone else this term.
+     * A master with a vote adopts a newer term (stepping down first), then grants the vote when
+     * the term matches and this node has not already voted for someone else this term.
      * Granting refreshes the election timer so the granter does not immediately
      * start a competing election. Always replies so the candidate can count grants.
+     * A candidate outside the master set is refused and its term is not adopted: it can win
+     * nothing, so it must not unseat a leader either. A master without a vote refuses every
+     * candidate and keeps its term and its leader: the candidate may still lose, and under its
+     * higher term this node would drop the living leader's heartbeats as stale, with no election
+     * of its own to end that. It learns the winner's term from the winner's heartbeat.
      *
      * @param PeerRequestVoteDTO $frame Incoming request-vote frame
      * @throws EventLoopException When a live restart caller deadline cannot be armed or canceled
@@ -366,12 +394,19 @@ final class ClusterCoordinator implements Leadership, ConsensusInspection
      */
     public function onRequestVote(PeerRequestVoteDTO $frame): void
     {
-        if ($frame->term > $this->currentTerm) {
+        $candidateHasVote = $this->config->isVoter($frame->candidateId);
+        if ($candidateHasVote && $this->hasVote() && $frame->term > $this->currentTerm) {
             $this->stepDownToFollower($frame->term, $frame->candidateId);
         }
 
         $granted = false;
-        if ($frame->term === $this->currentTerm
+        if (!$candidateHasVote) {
+            Logger::info("Consensus: refused the vote to node '{$frame->candidateId}' in term {$frame->term}:"
+                . ' candidate is not in the master set');
+        } elseif (!$this->hasVote()) {
+            Logger::info("Consensus: refused the vote to node '{$frame->candidateId}' in term {$frame->term}:"
+                . ' this master has no vote');
+        } elseif ($frame->term === $this->currentTerm
             && ($this->votedFor === null || $this->votedFor === $frame->candidateId)) {
             $this->votedFor = $frame->candidateId;
             $granted = true;
@@ -430,9 +465,10 @@ final class ClusterCoordinator implements Leadership, ConsensusInspection
     /**
      * Handles a heartbeat frame from a leader.
      *
-     * Ignores its own echo and stale terms; a newer term makes it step down and
-     * adopt the term, an equal term makes a candidate yield. Either way it accepts
-     * the sender as leader and refreshes its election timer.
+     * Ignores its own echo, stale terms and a sender outside the master set, which cannot
+     * have been elected; a newer term makes it step down and adopt the term, an equal term
+     * makes a candidate yield. Either way it accepts the sender as leader and refreshes its
+     * election timer. A master without a vote follows the leader the same way.
      *
      * @param PeerHeartbeatDTO $frame Incoming heartbeat frame
      * @throws EventLoopException When a live restart caller deadline cannot be armed or canceled
@@ -441,7 +477,8 @@ final class ClusterCoordinator implements Leadership, ConsensusInspection
      */
     public function onHeartbeat(PeerHeartbeatDTO $frame): void
     {
-        if ($frame->leaderId === $this->config->selfNodeId || $frame->term < $this->currentTerm) {
+        if ($frame->leaderId === $this->config->selfNodeId || $frame->term < $this->currentTerm
+            || !$this->config->isVoter($frame->leaderId)) {
             return;
         }
 
@@ -526,14 +563,14 @@ final class ClusterCoordinator implements Leadership, ConsensusInspection
      * followers keep waiting theirs. Only the successor short-circuits its timer, so it
      * wins cleanly with no split vote — the delay a broadcast-and-race would reintroduce.
      * Still gated on a live quorum by {@see tickFollower()}, so a successor stranded in a
-     * minority never inflates the term. A no-op unless this node is a follower.
+     * minority never inflates the term. A no-op unless this node is a follower with a vote.
      *
      * @throws ClusterException When the local leadership claim cannot be published
      * @throws RandomException When a membership recipient's session end encounters an entropy refusal
      */
     public function triggerDesignatedElection(): void
     {
-        if ($this->role !== ConsensusRole::Follower) {
+        if ($this->role !== ConsensusRole::Follower || !$this->hasVote()) {
             return;
         }
 
@@ -634,10 +671,10 @@ final class ClusterCoordinator implements Leadership, ConsensusInspection
     }
 
     /**
-     * Follower tick: start an election once the timer expires, but only with quorum.
+     * Follower tick: start an election once the timer expires, but only with quorum and a vote.
      *
-     * Without a quorum an expired deadline rolls to another randomized timeout,
-     * without changing the term. Quorum return keeps that original deadline.
+     * Without a quorum, or on a master without a vote, an expired deadline rolls to another
+     * randomized timeout, without changing the term. Quorum return keeps that original deadline.
      *
      * @param float $now Current process-clock seconds
      * @param bool $hasQuorum Whether the master set forms a quorum this tick
@@ -646,7 +683,7 @@ final class ClusterCoordinator implements Leadership, ConsensusInspection
      */
     private function tickFollower(float $now, bool $hasQuorum): void
     {
-        if (!$hasQuorum) {
+        if (!$hasQuorum || !$this->hasVote()) {
             if ($now >= $this->electionDeadline) {
                 $this->electionDeadline = $now + $this->randomElectionTimeout();
             }
@@ -721,7 +758,8 @@ final class ClusterCoordinator implements Leadership, ConsensusInspection
      *
      * A single-master set (quorum of one) elects the node immediately from its own
      * vote; otherwise it awaits replies. A reason left by a path that forced the
-     * timer wins over the caller's own, and is spent here.
+     * timer wins over the caller's own, and is spent here. A master without a vote opens
+     * no term, whichever path asked for the election.
      * At the last representable term (PHP_INT_MAX), the node logs the refusal,
      * sets its role to follower in that term, keeps any vote it granted in that
      * term, and starts a fresh election timeout.
@@ -733,6 +771,10 @@ final class ClusterCoordinator implements Leadership, ConsensusInspection
      */
     private function startElection(float $now, string $reason): void
     {
+        if (!$this->hasVote()) {
+            return;
+        }
+
         if ($this->currentTerm === PHP_INT_MAX) {
             Logger::error("Consensus: candidacy refused in term {$this->currentTerm}: no higher term exists");
             $this->role = ConsensusRole::Follower;

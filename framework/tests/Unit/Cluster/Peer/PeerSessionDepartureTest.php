@@ -99,6 +99,7 @@ final class PeerSessionDepartureTest extends TestCase
         self::assertStringNotContainsString('Peer joined', $this->logged());
         self::assertSame([], $this->unreachable, 'The RT copies of its rows stayed current');
         self::assertSame('b', $coordinator->leaderId(), 'No fast path of the election');
+        self::assertSame([$held->remoteStart, null], $this->starts('b'), 'The same run of the node');
     }
 
     public function testASessionThatRunsOutDepartsTheNodeOnceAsSilence(): void
@@ -163,6 +164,7 @@ final class PeerSessionDepartureTest extends TestCase
         self::assertSame(['b', 'b'], $this->network->membership('a')->joined);
         preg_match_all('/Peer (?:restarted: b|left: b \(\w+\)|joined: b role=master)/', $this->logged(), $matches);
         self::assertSame(['Peer restarted: b', 'Peer left: b (new_start)', 'Peer joined: b role=master'], $matches[0]);
+        self::assertSame([$this->network->server('b')->localStart(), $held->remoteStart], $this->starts('b'));
     }
 
     public function testALeavingChangeThenTheCloseEndsTheSessionAtOnceAndTellsTheObserversOnce(): void
@@ -457,6 +459,17 @@ final class PeerSessionDepartureTest extends TestCase
             $this->reports[] = $report;
         });
         $this->network->server('a')->setContainedFailureSink($sink);
+    }
+
+    /**
+     * @param string $peer Node whose record in the registry of node 'a' to read
+     * @return array{?string, ?string} Its current start and the one before it
+     */
+    private function starts(string $peer): array
+    {
+        $record = $this->network->within('a', static fn () => Hilos::$cluster->registry()->node($peer));
+        self::assertNotNull($record);
+        return [$record->start, $record->previousStart];
     }
 
     /** @return string Journal written since {@see self::watchDeparture()} */

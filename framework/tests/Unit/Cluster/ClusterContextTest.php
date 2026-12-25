@@ -29,6 +29,8 @@ use Hilos\Cluster\Peer\Session\PeerSessionEndReason;
 use Hilos\Cluster\PeerSessionInspector;
 use Hilos\Cluster\Placement\BestFitPlacementPolicy;
 use Hilos\Cluster\Placement\ClusterPlacement;
+use Hilos\Cluster\Placement\NodePlacementMode;
+use Hilos\Cluster\Placement\NodePlacementModeState;
 use Hilos\Cluster\Placement\PlacementCandidate;
 use Hilos\Cluster\Placement\PlacementPolicy;
 use Hilos\Cluster\Placement\PlacementRecord;
@@ -437,6 +439,39 @@ final class ClusterContextTest extends TestCase
 
         $this->assertTrue($context->reload());
         $this->assertFalse($context->reload());
+    }
+
+    /** @param bool $registryFirst Whether the registry was read before the transport registered the start */
+    #[DataProvider('localStartOrders')]
+    public function testTheLocalRecordCarriesTheStartOfThisMaster(bool $registryFirst): void
+    {
+        putenv('CLUSTER_ENABLED=true');
+        putenv('CLUSTER_NODE_ID=node-a');
+        putenv('CLUSTER_NODE_ROLE=master');
+        putenv('CLUSTER_NODE_NAME=Original name');
+        $context = new ClusterContext();
+        if ($registryFirst) {
+            $this->assertNull($context->registry()->node('node-a')?->start);
+        }
+
+        $context->registerLocalStart('local-start');
+        $this->assertSame('local-start', $context->registry()->node('node-a')?->start);
+
+        $context->registerLocalPlacementMode(new NodePlacementModeState(NodePlacementMode::Blocked, 1));
+        putenv('CLUSTER_NODE_NAME=Renamed node');
+        $this->assertTrue($context->reload());
+
+        $record = $context->registry()->node('node-a');
+        $this->assertSame('Renamed node', $record?->name);
+        $this->assertSame(NodePlacementMode::Blocked, $record->placementMode);
+        $this->assertSame(['local-start', null], [$record->start, $record->previousStart]);
+    }
+
+    /** @return iterable<string, array{bool}> Either order of building the registry and registering the start */
+    public static function localStartOrders(): iterable
+    {
+        yield 'registry already seeded' => [true];
+        yield 'registry built later' => [false];
     }
 
     public function testIdentityIsMemoized(): void

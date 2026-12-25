@@ -125,12 +125,11 @@ final class ScriptedPeerNetworkTest extends TestCase
                 $refusals = array_values(array_filter($lines, static fn (string $line): bool => str_contains($line, 'Incompatible peer limits')));
                 self::assertCount(1, $refusals, "Refusal log for node {$id}");
                 $event = $id === $acceptor ? 'refused' : 'dropped';
-                self::assertStringEndsWith(
-                    "Peer link {$event}: Incompatible peer limits at node {$id}: a -> b: "
+                $reason = "Incompatible peer limits at node {$id}: a -> b: "
                     . 'CLUSTER_SESSION_RESEND_WINDOW_BYTES=134217728 + CLUSTER_LINK_WRITE_BUFFER_MAX_BYTES=8388608 '
-                    . 'exceeds SOCKET_JSON_FRAME_MAX_BYTES=100663296 bytes; raise SOCKET_JSON_FRAME_MAX_BYTES on b to at least 142606336 bytes',
-                    $refusals[0],
-                );
+                    . 'exceeds SOCKET_JSON_FRAME_MAX_BYTES=100663296 bytes; raise SOCKET_JSON_FRAME_MAX_BYTES on b to at least 142606336 bytes';
+                self::assertStringEndsWith("Peer link {$event}: {$reason}", $refusals[0]);
+                self::assertSame($reason, $this->network->server($id)->lastHandshakeRefusal($peer));
             }
         } finally {
             try {

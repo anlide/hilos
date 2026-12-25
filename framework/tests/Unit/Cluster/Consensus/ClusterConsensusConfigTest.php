@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Hilos\Tests\Unit\Cluster\Consensus;
 
 use Hilos\Cluster\Consensus\ClusterConsensusConfig;
+use Hilos\Cluster\Exception\ClusterConfigurationException;
 use Hilos\Cluster\NodeIdentity;
 use Hilos\Cluster\NodeRole;
 use Hilos\Constants\EnvConstants;
@@ -45,6 +46,29 @@ final class ClusterConsensusConfigTest extends TestCase
 
         $this->assertSame($expectedQuorum, $config->quorumSize);
         $this->assertCount($masterCount, $config->masterSet);
+    }
+
+    public function testAMasterOutsideTheMasterSetHasNoVoteAndCountsTheSameQuorum(): void
+    {
+        putenv(EnvConstants::CLUSTER_MASTER_SET->name . '=m1,m2,m3');
+
+        $config = ClusterConsensusConfig::fromEnv(NodeIdentity::of('m4', 'Node m4', NodeRole::Master, []));
+
+        $this->assertFalse($config->isVoter());
+        $this->assertTrue($config->isVoter('m1'));
+        $this->assertSame(['m1', 'm2', 'm3'], $config->masterSet, 'The set is taken as declared, without the local master');
+        $this->assertSame(2, $config->quorumSize);
+        $this->assertTrue(ClusterConsensusConfig::fromEnv(NodeIdentity::of('m1', 'Node m1', NodeRole::Master, []))->isVoter());
+    }
+
+    public function testAnEmptyMasterSetIsStillRefused(): void
+    {
+        putenv(EnvConstants::CLUSTER_MASTER_SET->name . '=');
+
+        $this->expectException(ClusterConfigurationException::class);
+        $this->expectExceptionMessage(EnvConstants::CLUSTER_MASTER_SET->name);
+
+        ClusterConsensusConfig::fromEnv(NodeIdentity::of('m1', 'Node m1', NodeRole::Master, []));
     }
 
     /** Isolates the master set and the facade's environment accessor. */

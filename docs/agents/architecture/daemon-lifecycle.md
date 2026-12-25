@@ -839,8 +839,8 @@ serves both sides. The check stands before the link remembers the peer or tells 
 server about it; a mismatch drops the link through the same branch as an incompatible
 protocol version (`Peer link dropped: …`), and the registry is not touched. Addresses are
 not a basis for trust (they churn, HIL-343), and neither are pinned fingerprints (the
-membership is not known in advance, HIL-1244). The role is not in the certificate: who may
-be a master is still `CLUSTER_MASTER_SET`, by name.
+membership is not known in advance, HIL-1244). The role is not in the certificate: a node
+declares it itself, and which masters vote is still `CLUSTER_MASTER_SET`, by name.
 
 **Two environment values**, both required when `CLUSTER_ENABLED` is true:
 
@@ -1084,25 +1084,27 @@ replicated log or state machine.
   are in the mesh but never vote and host no coordinator.
 - **Quorum.** A static expected-master-set (`CLUSTER_MASTER_SET`) defines the
   quorum as a fixed majority (`floor(n/2)+1`). `hasQuorum()` counts master-set
-  members currently online in the registry, including self, so a partition shrinks
-  one side below majority for free. Online means this node's own session with the node
-  has not ended; a neighbour's word about a master does not count (HIL-1059). A master
-  that cannot see a quorum stops leading. A saved voter set replaces the static
-  expected-master-set, as described in
+  members currently online in the registry, including self when the set names it, so a
+  partition shrinks one side below majority for free. Online means this node's own
+  session with the node has not ended; a neighbour's word about a master does not count
+  (HIL-1059). A master that cannot see a quorum stops leading. A saved voter set replaces
+  the static expected-master-set, as described in
   [The Record And The File](voter-set-change.md#the-record-and-the-file)
   (not in the code yet — HIL-2783).
 - **Election.** Followers hold a randomized election timeout
-  (`CLUSTER_ELECTION_TIMEOUT_MIN_MS`..`MAX_MS`); the first to expire becomes a
-  candidate, requests votes, and leads on a majority. Candidacy is gated on a live
-  quorum, so an isolated minority never inflates the term. A leader asserts its
-  term with a one-way heartbeat every `CLUSTER_HEARTBEAT_INTERVAL_MS`; liveness for
+  (`CLUSTER_ELECTION_TIMEOUT_MIN_MS`..`MAX_MS`); the first one with a vote whose timeout
+  expires becomes a candidate, requests votes, and leads on a majority. Candidacy is
+  gated on a live quorum, so an isolated minority never inflates the term. A leader
+  asserts its term with a one-way heartbeat every `CLUSTER_HEARTBEAT_INTERVAL_MS`; liveness for
   quorum comes from the registry, so heartbeats need no ack. A follower with quorum
   normally starts its next election after the randomized timeout; the end of the
   leader's session marks it offline and expires that timeout at once (fast path),
   while a cut link alone leaves the timeout running. Term is
   in-memory only; on restart it is re-learned from the first heartbeat or request-vote
-  seen, or from the highest term a newly linked node names in its handshake
-  (`knownTerm`): a master takes a higher one and, leading below it, steps down.
+  seen — a request-vote teaches it only to a master with a vote, and one without a vote
+  waits for the winner's heartbeat — or from the highest term a newly linked node names
+  in its handshake (`knownTerm`): a master takes a higher one and, leading below it,
+  steps down.
   A slave that outlived every master therefore keeps the next election above the
   term it took orders from — it takes the new leader, and the leader adopts its
   agents and its saved placement picture instead of skipping them as from a future
@@ -1531,9 +1533,21 @@ node that does take it and has no slot free, or declares other capacities and no
 **Identity and authority.** A node introduced by a neighbour enters the
 registry offline. Its own [handshake](transport.md#the-node-session) puts it
 online and identifies the process by `(nodeId, start)`. Display names may
-repeat. A master must belong to its startup `CLUSTER_MASTER_SET`. For a set
-of size `n` the coordinator needs `floor(n/2) + 1` online masters from that
-set, including itself. Fewer visible members cannot lower the threshold.
+repeat. Only the masters of the startup `CLUSTER_MASTER_SET` vote. A master
+outside that list starts without a vote: it follows the leader, never
+campaigns, grants no vote and is not named as the successor of a leaving
+leader. Keep `CLUSTER_MASTER_SET` the same on every master. A new master does
+not add itself to its own copy: it starts with the list the others have, and
+without a vote. A master that only its own copy names believes it has a vote,
+while the others refuse it and do not take its term. Once it misses the
+leader's heartbeats for longer than its election timeout, with a majority of
+its own list online, it raises its term again and again and drops the leader's
+later heartbeats as stale. A slave takes the highest term any master names, so
+the slaves lose the leader until a new handshake brings the raised term to a
+master that does vote and a leader is elected above it.
+For a set of size `n` the coordinator needs `floor(n/2) + 1` online
+masters from that set, itself included when the set names it. Fewer visible
+members cannot lower the threshold.
 Reloading node configuration neither changes the startup role nor grants
 a vote. Check [browser readiness](#websocket-readiness-gate) separately.
 A master can open its WebSocket in degraded mode and a slave has no browser
@@ -1665,7 +1679,7 @@ implementation responsible for that rule.
 | **Block new placements** | Operator → current leader with quorum (not in the code yet — HIL-2788). The leader blocks only a node whose own statement of its mode it holds on the current session, and refuses otherwise | Read back that node's confirmed mode before retrying, expecting a block on success and the prior mode on refusal |
 | **Drain** | Operator → current leader with quorum, even for a first request on a node that still allows new placements (not in the code yet — HIL-2780). The leader allows at most one active drain per node, and an accepted drain establishes or keeps the placement block before any moves (not in the code yet — HIL-2780). Administrator → same operation after confirmation (not in the code yet — HIL-2798) | After a lost reply or a leader change, repeat the same request with the current leader to check the original drain for completion with no moves left, partial progress, refusal to begin or a still unknown outcome (not in the code yet — HIL-2780). The repeat returns the original drain's confirmed outcome once known, even after completion, without starting a second drain (not in the code yet — HIL-2780) |
 | **Lift the block** | Operator → current leader with quorum, without silently cancelling an active drain (not in the code yet — HIL-2789) | Verify the block is lifted on the same node and confirm a previously drained master's return to the shared browser entrance separately (not in the code yet — HIL-2789). On conflict with an active drain, read back both the placement mode and the drain outcome before retrying (not in the code yet — HIL-2789) |
-| **Admit a node** | Operator → current leader with quorum after successful normal startup, topology validation and peer handshake (not in the code yet — HIL-2782) | Check for acceptance of the current start before retrying and correct any failed prerequisite on refusal (not in the code yet — HIL-2782) |
+| **Admit a node** | Operator → current leader with quorum (not in the code yet — HIL-2791). The leader accepts a node only after the node's normal startup and peer handshake, over its own working link with it (`NodeAdmissionControl::admit()`) | An acceptance names the start it is for: compare it with the node's current one before retrying. On a refusal correct the prerequisite it names. After `pending` ask again |
 | **Change one vote** | Operator → current leader with a majority at each step, adding one ready candidate or removing one voter (not in the code yet — HIL-2784) | Reject competing changes (not in the code yet — HIL-2784). Before starting another change, verify the confirmed outcome of this same transition and the corresponding voter set and majority threshold with the current leader holding quorum (not in the code yet — HIL-2784). A refusal leaves the previously accepted voter set in force (not in the code yet — HIL-2784) |
 
 **Placement block.** A node's placement mode is `open` or `blocked`, with a
@@ -1786,9 +1800,30 @@ exact worker confirmation at the destination (not in the code yet — HIL-2779).
 Even a complete drain leaves the server running with its vote intact and
 cannot by itself authorize shutdown (not in the code yet — HIL-2780).
 
-**Admission and votes.** Admit a prepared node without restarting peers,
-checking its id, name and current start separately from readiness to host
-work or browsers, and grant no vote on admission (not in the code yet — HIL-2782).
+**Admission and votes.** A prepared node comes in by its own startup and peer
+handshake, with no restart of its peers. `NodeAdmissionControl::admit()` lets
+nobody past that check, sends nothing and grants no vote: a leader that sees a
+quorum reads what the handshake ended with and answers for the node's current
+run. It accepts another node only over its own working link with it, so a node
+known from a neighbor alone, or one whose link is cut, is not accepted.
+
+- An acceptance names the node's id, readable name, role and accepted start. It
+  is `admitted` for a new node, `rejoined` for another run of a node this leader
+  has seen before, and `already_admitted` for a run it has accepted before or for
+  the first run of a node its startup configuration knows.
+- Whether the node can take placed work is told beside the acceptance and is no
+  condition of it. The answer says nothing of a master's
+  [browser readiness](#websocket-readiness-gate).
+- `pending` means that the handshake is still going on. It is the final answer
+  to that call, and the caller asks again.
+- A refusal is `not_leader`, `no_quorum`, `handshake_refused`, `node_offline` or
+  `unknown_node`. The leader knows the reason only of a handshake it refused
+  itself. When the new node refused, the leader answers `unknown_node` or
+  `node_offline`, and the reason is in the log of the new node.
+- The accepted runs are remembered by the leader's process. After a leadership
+  change the same run can be named accepted for the first time. A repeat is still
+  safe when the caller compares the id together with the start.
+
 Assemble the first voter set from the initial voter list only when all masters
 on that list are online, each of them has no file yet or still holds the first
 record untouched, and their names and file numbers match
@@ -1816,7 +1851,7 @@ intermediate thresholds, is in [Changing The Voter Set](voter-set-change.md).
 | Start reply lost | Launch no second copy anywhere, including the source, while awaiting a matching worker confirmation, proof of failure or ordinary recovery after session loss (not in the code yet — HIL-2779) |
 | Leader changes with a majority | Read the same drain's progress from the successor and reconcile confirmed moves and any outstanding order before continuing, ignoring superseded replies (not in the code yet — HIL-2780) |
 | Majority lost between moves | Issue no further move until a leader has a majority again and has reconciled the drain and actual hosts (not in the code yet — HIL-2780) |
-| Admission retried, first answer arrives late | Compare the accepted id and current start, ignoring a stale answer and reusing the entry on retry or return without clearing its block (not in the code yet — HIL-2782) |
+| Admission retried, first answer arrives late | Compare the accepted id and start with the node's current ones and ignore an answer about an earlier run (`NodeAdmissionOutcome::matchesAccepted()`). A retry or a return keeps the node's one registry entry and does not lift its block |
 | Vote change retried, first answer arrives late | While the outcome of this transition is unknown, start no other change and send the same command again with the same identifier: the leader reports on the change, carries it out, or refuses it when the voter set number has moved on, as in [R8](voter-set-change.md#r8-recognizing-a-repeated-command) (not in the code yet — HIL-2784). Apply the retried change at most once and discard a late reply from an earlier transition even if the voter or threshold matches (not in the code yet — HIL-2784) |
 
 ### R4 operator and administrator actions

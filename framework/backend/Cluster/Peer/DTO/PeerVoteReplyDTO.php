@@ -12,30 +12,31 @@ use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\Socket\DeliveryClass;
 
 /**
- * Consensus frame a voter sends back to a candidate in reply to a request-vote.
+ * Consensus frame a master sends back to a candidate in reply to a request-vote.
  *
- * Carries the voter's current term, whether it granted its vote, and its node id
- * so the candidate can count distinct grants toward a majority. A reply whose term
- * is newer than the candidate's makes the candidate step down.
+ * Carries the answering master's current term, whether it granted its vote, and its
+ * node id so the candidate can count distinct grants toward a majority. A master
+ * without a vote answers too, and always refuses. A reply whose term is newer than
+ * the candidate's makes the candidate step down.
  */
 final class PeerVoteReplyDTO extends PeerDTO
 {
     /** @var string Wire message type for the vote-reply frame */
     public const string MESSAGE_TYPE = 'peer_vote_reply';
 
-    /** @var string Payload key: voter current term */
+    /** @var string Payload key: current term of the answering master */
     public const string FIELD_TERM = 'term';
 
     /** @var string Payload key: whether the vote was granted */
     public const string FIELD_VOTE_GRANTED = 'voteGranted';
 
-    /** @var string Payload key: voter node id */
+    /** @var string Payload key: node id of the answering master, with a vote or without */
     public const string FIELD_VOTER_ID = 'voterId';
 
     /**
-     * @param int $term Voter current term
-     * @param bool $voteGranted Whether the voter granted its vote
-     * @param string $voterId Voter node id
+     * @param int $term Current term of the answering master
+     * @param bool $voteGranted Whether that master granted its vote; always false from a master without one
+     * @param string $voterId Node id of the answering master, with a vote or without
      */
     public function __construct(
         public readonly int $term,

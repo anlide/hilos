@@ -37,6 +37,8 @@ use Hilos\Runtime\Exception\Actions\RtActionsStateCollectionNullException;
 use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\Cluster\Exception\PeerTransportException;
 
+use Hilos\Cluster\Admission\NodeAdmissionControl;
+use Hilos\Cluster\Admission\NodeAdmissionMesh;
 use Hilos\Cluster\AgentSignalMesh;
 use Hilos\Cluster\ClientMesh;
 use Hilos\Cluster\ClientSignalSink;
@@ -315,6 +317,7 @@ final class PeerServer extends AbstractTlsServer implements
     ConsensusMesh,
     PlacementMesh,
     NodePlacementModeMesh,
+    NodeAdmissionMesh,
     ProtectedModeMesh,
     RtClaimMesh,
     RtSyncMesh,
@@ -341,6 +344,9 @@ final class PeerServer extends AbstractTlsServer implements
 
     /** Random bytes in a new session id minted by this acceptor. */
     private const int SESSION_ID_BYTES = 8;
+
+    /** @var int Node names whose last refused handshake is remembered; the oldest refusal gives its place up */
+    private const int MAX_HANDSHAKE_REFUSALS = 64;
 
     /** Milliseconds allowed for the worker heartbeat and stop grace. */
     private const int REQUEST_WORKER_STOP_ALLOWANCE_MS =
@@ -532,6 +538,9 @@ final class PeerServer extends AbstractTlsServer implements
 
     /** @var array<string, PeerLink> Latest agreed candidate waiting on the previous generation's close observers */
     private array $waitingForReaders = [];
+
+    /** @var array<string, string> Reason of the last refused handshake per certified node name, in the order of refusal */
+    private array $handshakeRefusals = [];
 
     /** @var ?ClusterCoordinator Consensus coordinator, built at start for a master node; null for a slave */
     private ?ClusterCoordinator $coordinator = null;
@@ -965,6 +974,7 @@ final class PeerServer extends AbstractTlsServer implements
         // routes the freeze frames here and drives its leader-side role from the daemon's leadership
         // hooks; a node that never mounted the runtime item simply writes nothing.
         if (Hilos::$cluster !== null) {
+            $this->bindNodeAdmission();
             // Every clustered node carries the command: the leader orders through it, any other node refuses.
             Hilos::$cluster->registerPlacementModeControl(new NodePlacementModeControl($this->localIdentity->nodeId, $this));
             $this->reportProtectedModeFreshness(false);
@@ -996,6 +1006,17 @@ final class PeerServer extends AbstractTlsServer implements
 
         Logger::info("Peer server listening as node {$this->localIdentity->nodeId}");
         $this->logDeclaredCapacity();
+    }
+
+    /**
+     * Gives the cluster facade the start of this master and the command that admits nodes by their starts.
+     *
+     * @internal Public for the scripted peer nodes of the tests, which build a server and open no listener.
+     */
+    public function bindNodeAdmission(): void
+    {
+        Hilos::$cluster?->registerLocalStart($this->localStart);
+        Hilos::$cluster?->registerNodeAdmissionControl(new NodeAdmissionControl($this->localIdentity->nodeId, $this));
     }
 
     /**
@@ -1310,13 +1331,14 @@ final class PeerServer extends AbstractTlsServer implements
 
     /**
      * Picks the successor a leaving leader designates: the most-recently-heard online
-     * master peer, excluding self.
+     * master peer with a vote, excluding self.
      *
-     * Naming the freshest peer makes it the most likely to be reachable and current.
-     * Returns null when no other online master is known, leaving the ordinary election
-     * as the sole path to a new leader.
+     * Naming the freshest peer makes it the most likely to be reachable and current. A master
+     * without a vote never campaigns, so naming it would only lose the fast hand-over.
+     * Returns null when no other online master with a vote is known, leaving the ordinary
+     * election as the sole path to a new leader.
      *
-     * @return ?string Successor node id, or null when no online master peer is known
+     * @return ?string Successor node id, or null when no online master peer with a vote is known
      */
     private function pickDesignatedSuccessor(): ?string
     {
@@ -1328,6 +1350,10 @@ final class PeerServer extends AbstractTlsServer implements
         $best = null;
         foreach ($registry->snapshot() as $node) {
             if (!$node->online || $node->role !== NodeRole::Master || $node->nodeId === $this->localIdentity->nodeId) {
+                continue;
+            }
+
+            if ($this->coordinator !== null && !$this->coordinator->isVoter($node->nodeId)) {
                 continue;
             }
 
@@ -2234,7 +2260,8 @@ final class PeerServer extends AbstractTlsServer implements
         }
 
         $now = microtime(true);
-        $changed = $registry->merge($remote, true, $now);
+        $changed = $registry->merge($remote, true, $now, $held?->remoteStart ?? $link->remoteStart());
+        $this->clearHandshakeRefusal($remote->nodeId);
         if ($held !== null) {
             // Before the online row is remembered below: a statement replaces the row, and a replaced row ends the join.
             $this->alignPlacementStatement($held);
@@ -2308,6 +2335,12 @@ final class PeerServer extends AbstractTlsServer implements
         if ($canCompleteJoin()) {
             $this->handOverPeerState($link, $remote, $held, full: true);
         }
+    }
+
+    /** @param string $nodeId Node whose handshake succeeded, which makes an earlier refusal stale */
+    private function clearHandshakeRefusal(string $nodeId): void
+    {
+        unset($this->handshakeRefusals[$nodeId]);
     }
 
     /**
@@ -4460,6 +4493,88 @@ final class PeerServer extends AbstractTlsServer implements
     public function leaderHeartbeatsSent(): int
     {
         return $this->coordinator?->heartbeatsSent() ?? 0;
+    }
+
+    /**
+     * A link becomes the working one at the end of the hand-over, so a session still in it has no route yet;
+     * nor has a session that lost its writer.
+     *
+     * @param string $nodeId Node to ask about
+     * @return bool Whether a working link carries the current session with the node; always true for the local node
+     */
+    public function hasActiveRoute(string $nodeId): bool
+    {
+        return $nodeId === $this->localIdentity->nodeId || $this->hasActiveLinkToNode($nodeId);
+    }
+
+    /**
+     * Joins the stages of one handshake: this node's own dial, the candidate, its wait for the end of the
+     * previous session, and the new session until its node is online.
+     *
+     * @param string $nodeId Node to ask about
+     * @return bool Whether a link or a session with the node is on its way to work
+     */
+    public function hasHandshakeInProgress(string $nodeId): bool
+    {
+        $candidate = $this->candidateLinks[$nodeId] ?? null;
+
+        return ($candidate !== null && !$candidate->shouldClose())
+            || isset($this->waitingForReaders[$nodeId])
+            || (isset($this->sessions[$nodeId]) && $this->registry()?->isOnline($nodeId) !== true)
+            || $this->hasDialInProgressTo($nodeId);
+    }
+
+    /**
+     * Remembers why this node refused a handshake. A later refusal under the same name takes its place, at the
+     * end of the order, and a handshake that brings the node in clears it.
+     *
+     * @param string $nodeId Name that both the peer's certificate and its handshake frame give
+     * @param string $reason Reason the link was refused with
+     */
+    public function recordHandshakeRefusal(string $nodeId, string $reason): void
+    {
+        unset($this->handshakeRefusals[$nodeId]);
+        $this->handshakeRefusals[$nodeId] = $reason;
+        if (count($this->handshakeRefusals) > self::MAX_HANDSHAKE_REFUSALS) {
+            unset($this->handshakeRefusals[array_key_first($this->handshakeRefusals)]);
+        }
+    }
+
+    /**
+     * Knows only what this node refused itself: a peer that refuses this node closes the link and gives no reason.
+     *
+     * @param string $nodeId Node to ask about
+     * @return ?string Reason of the last refusal still remembered, null without one
+     */
+    public function lastHandshakeRefusal(string $nodeId): ?string
+    {
+        return $this->handshakeRefusals[$nodeId] ?? null;
+    }
+
+    /**
+     * A seed is known by its name once a link has named it, and by its address from the start.
+     *
+     * @param string $nodeId Node to ask about
+     * @return bool True for the local node, a master with a vote and a seed
+     */
+    public function isStartupKnownNode(string $nodeId): bool
+    {
+        if ($nodeId === $this->localIdentity->nodeId || $this->isVoter($nodeId)
+            || array_any($this->seedDials, static fn (PeerDial $dial): bool => $dial->remoteNodeId === $nodeId)) {
+            return true;
+        }
+        $address = $this->registry()?->node($nodeId)?->address?->toString();
+
+        return $address !== null && array_any($this->seeds, static fn (PeerAddress $seed): bool => $seed->toString() === $address);
+    }
+
+    /**
+     * @param string $nodeId Node to ask about
+     * @return bool Whether the static master set names the node; false on a node that runs no consensus
+     */
+    public function isVoter(string $nodeId): bool
+    {
+        return $this->coordinator?->isVoter($nodeId) ?? false;
     }
 
     /**

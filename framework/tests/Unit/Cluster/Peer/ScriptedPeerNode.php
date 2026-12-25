@@ -10,6 +10,7 @@ use Hilos\Cluster\NodeIdentity;
 use Hilos\Cluster\NodeRole;
 use Hilos\Cluster\Peer\PeerDial;
 use Hilos\Cluster\Peer\PeerLink;
+use Hilos\Cluster\Peer\PeerMarkers;
 use Hilos\Cluster\Peer\PeerServer;
 use Hilos\Cluster\Placement\NodePlacementModeStore;
 use Hilos\Constants\EnvConstants;
@@ -48,6 +49,7 @@ final class ScriptedPeerNode implements ClientSocketDetacher
      * @param array<string, string> $startupSettings Process settings for constructing this node's server and links
      * @param ?string $logFile File receiving this node's logger output during its turns
      * @param ?string $stateDirectory Directory of this node's daemon log during its turns, where its placement mode is kept
+     * @param ?PeerMarkers $markers Markers this node names on its handshakes, or null for the ones the test mesh shares
      */
     public function __construct(
         public readonly string $id,
@@ -61,6 +63,7 @@ final class ScriptedPeerNode implements ClientSocketDetacher
         public readonly array $startupSettings = [],
         public readonly ?string $logFile = null,
         public readonly ?string $stateDirectory = null,
+        public readonly ?PeerMarkers $markers = null,
     ) {
         $name = 'Node ' . $id;
         $settings = $startupSettings + [
@@ -91,10 +94,12 @@ final class ScriptedPeerNode implements ClientSocketDetacher
                 $this->cluster->registerMembershipObserver($this->membership);
                 $this->identity = NodeIdentity::of($id, $name, $role, $capabilities);
                 $this->server = new PeerServer(
-                    '127.0.0.1', 0, $this->identity, [], PeerTestTls::unread(), PeerTestMarkers::shared(),
+                    '127.0.0.1', 0, $this->identity, [], PeerTestTls::unread(), $this->markers ?? PeerTestMarkers::shared(),
                     requestNowMs: $requestNowMs, rtSnapshotNow: $rtSnapshotNow,
                 );
                 $this->server->setClientSocketDetacher($this);
+                // A listener never starts here, and what its start gives the facade for admissions is given by hand.
+                $this->server->bindNodeAdmission();
             });
         });
     }

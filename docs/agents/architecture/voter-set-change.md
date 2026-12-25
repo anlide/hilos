@@ -31,7 +31,7 @@ The frame:
   This is today's rule, and it stays.
 - The voter set changes by exactly one vote at a time
   (not in the code yet — HIL-2784).
-- Admitting a node grants it no vote (not in the code yet — HIL-2782).
+- Admitting a node grants it no vote.
 
 **Why one vote at a time is not enough by itself.** The majorities of two
 voter sets that differ by one vote always share a master. Two different changes
@@ -68,7 +68,7 @@ record, even when the record holds another pair with its name
 (not in the code yet — HIL-2783). This is one state, whatever led to it: the
 master was admitted and never granted a vote, its vote was removed, or it came
 back with a new file. Such a master saves records like every other one
-(not in the code yet — HIL-2782).
+(not in the code yet — HIL-2783).
 
 **Order.** Compare two records by `term` first and by `number` second; the
 higher one is newer (not in the code yet — HIL-2783).
@@ -407,7 +407,7 @@ then on it hands records on like every other master
 (not in the code yet — HIL-2783). No earlier record gives a vote to the new
 file: with `{A#71,B#12,C#40}` in the record, the master `C#93` is not counted as
 `C#40` (not in the code yet — HIL-2783). It is in the same position as a master
-that has just been admitted (not in the code yet — HIL-2782).
+that has just been admitted (not in the code yet — HIL-2783).
 
 The operator returns the vote with two ordinary commands, both naming `C`. The
 first removes the vote of `C#40` (not in the code yet — HIL-2793). The second is

@@ -16,7 +16,9 @@ use Hilos\Utils\Logger;
  *
  * Consensus runs against a static expected-master-set declared in configuration,
  * not the live registry: the quorum is a fixed majority of that set, so a network
- * partition can never manufacture a second majority. The timings drive the
+ * partition can never manufacture a second majority. A master outside that set runs
+ * without a vote: it counts the same quorum and follows its leader, and neither
+ * campaigns nor grants. The timings drive the
  * randomized election timeout (which spreads simultaneous bootstraps and avoids
  * split votes) and the leader heartbeat interval. The whole object is captured
  * once at start; consensus state itself is never persisted.
@@ -24,7 +26,7 @@ use Hilos\Utils\Logger;
 final class ClusterConsensusConfig
 {
     /**
-     * @param string $selfNodeId Local node id (always a member of the master set)
+     * @param string $selfNodeId Local node id; outside the master set the local master has no vote
      * @param list<string> $masterSet Expected master-set node ids that define the quorum
      * @param int $quorumSize Majority of the master set: floor(n/2)+1
      * @param int $electionTimeoutMinMs Lower bound of the randomized election timeout
@@ -44,10 +46,12 @@ final class ClusterConsensusConfig
     /**
      * Builds the consensus configuration for the local master node from env.
      *
-     * Called only for a clustered master, so a missing or self-excluding master set
-     * is a configuration error rather than a default. A master set smaller than
+     * Called only for a clustered master, so a missing master set is a configuration
+     * error rather than a default. A set that does not name this master is no error:
+     * the master starts without a vote and the log says so. A master set smaller than
      * three is allowed but warned about — it is useful for tests but offers no real
-     * fault tolerance. The quorum is a fixed majority of the declared set.
+     * fault tolerance. The quorum is a fixed majority of the declared set, whether or
+     * not this master is in it.
      *
      * @param NodeIdentity $identity Local node identity (supplies the self node id)
      * @return self Resolved consensus configuration
@@ -62,7 +66,7 @@ final class ClusterConsensusConfig
         }
 
         if (!in_array($identity->nodeId, $masterSet, true)) {
-            throw ClusterConfigurationException::nodeNotInMasterSet($identity->nodeId);
+            Logger::info("Consensus: master '{$identity->nodeId}' is not in CLUSTER_MASTER_SET and starts without a vote");
         }
 
         if (count($masterSet) < 3) {
@@ -85,6 +89,15 @@ final class ClusterConsensusConfig
             electionTimeoutMaxMs: $maxMs,
             heartbeatIntervalMs: $heartbeatMs,
         );
+    }
+
+    /**
+     * @param ?string $nodeId Node id to look up, null for the local node
+     * @return bool True when the master set names the node, so its vote counts
+     */
+    public function isVoter(?string $nodeId = null): bool
+    {
+        return in_array($nodeId ?? $this->selfNodeId, $this->masterSet, true);
     }
 
     /**

@@ -823,6 +823,7 @@ final class PeerServerMembershipTest extends TestCase
             $this->assertTrue($server->hasConsensusReadyWork());
             $coordinator = new ReflectionProperty($server, 'coordinator')->getValue($server);
             $this->assertSame($coordinator, Hilos::$cluster->leadership());
+            $this->assertSame($server->localStart(), Hilos::$cluster->registry()->node('node-a')?->start);
             $coordinator->dispatchReady();
             $this->assertGreaterThan(hrtime(true) / 1e9, $this->roleTimer($coordinator)->getDeadline());
         } finally {
