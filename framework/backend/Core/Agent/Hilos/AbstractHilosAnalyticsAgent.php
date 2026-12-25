@@ -10,6 +10,7 @@ use Hilos\Core\Analytics\AnalyticsCommandConstants;
 use Hilos\Core\Analytics\AnalyticsSectionAction;
 use Hilos\Core\Analytics\AnalyticsSectionReader;
 use Hilos\Core\Analytics\AnalyticsWindowOrder;
+use Hilos\Core\Analytics\DTO\AnalyticsBrowserEntryCommandData;
 use Hilos\Core\Analytics\DTO\AnalyticsSessionlessRequestCommandData;
 use Hilos\Core\Exception\InvalidArgumentException;
 use Hilos\Core\Table\TableAnchorDirection;
@@ -30,6 +31,7 @@ abstract class AbstractHilosAnalyticsAgent extends AbstractHilosAgent
     public const array AGENT_COMMANDS = [
         ...parent::AGENT_COMMANDS,
         AnalyticsCommandConstants::TEST_BROWSER_SESSION,
+        CliCommands::ANALYTICS_TEST_BROWSER_ENTRY => AnalyticsBrowserEntryCommandData::class,
         CliCommands::ANALYTICS_TEST_SESSIONLESS_REQUEST => AnalyticsSessionlessRequestCommandData::class,
     ];
 
@@ -52,6 +54,11 @@ abstract class AbstractHilosAnalyticsAgent extends AbstractHilosAgent
         switch ($data->command) {
             case AnalyticsCommandConstants::TEST_BROWSER_SESSION:
                 $this->handleBrowserSessionProbe($data);
+
+                return;
+
+            case CliCommands::ANALYTICS_TEST_BROWSER_ENTRY:
+                $this->handleBrowserEntryProbe($data);
 
                 return;
 
@@ -106,6 +113,32 @@ abstract class AbstractHilosAnalyticsAgent extends AbstractHilosAgent
                 $actions,
             ),
         ]));
+    }
+
+    /**
+     * @param CommandRequestDTO $data Request carrying the validated entry probe
+     * @throws InvalidArgumentException When the reply carries an empty correlation id
+     */
+    private function handleBrowserEntryProbe(CommandRequestDTO $data): void
+    {
+        $probe = $data->parsedPayload;
+        if (!($probe instanceof AnalyticsBrowserEntryCommandData)) {
+            $this->replyToCommand(CommandReplyDTO::error($data->correlationId, 'Invalid analytics browser entry probe'));
+
+            return;
+        }
+
+        try {
+            $count = $this->sectionReader()->browserEntryMatchCount($probe);
+        } catch (Throwable) {
+            $message = 'Cannot read analytics browser entry';
+            $this->logAgentError($message);
+            $this->replyToCommand(CommandReplyDTO::error($data->correlationId, $message));
+
+            return;
+        }
+
+        $this->replyToCommand(CommandReplyDTO::ok($data->correlationId, [AnalyticsCommandConstants::FIELD_COUNT => $count]));
     }
 
     /**

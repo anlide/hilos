@@ -9,6 +9,7 @@ use Hilos\Constants\CommandConstants;
 use Hilos\Constants\SignalTypeConstants;
 use Hilos\Core\Agent\AbstractAgent;
 use Hilos\Core\Agent\Config\AgentRegistryKey;
+use Hilos\Core\Analytics\DTO\AnalyticsBrowserEntryCommandData;
 use Hilos\Core\CLI\Exception\TestOnlyCommandOnProductionException;
 use Hilos\Core\Router\SignalRouter;
 use Hilos\Database\Context\HilosDbContext;
@@ -232,12 +233,18 @@ final class CommandClientTestOnlyGateTest extends TestCase
         );
     }
 
-    /** @return iterable<array{string, string}> Both observation names on production-like nodes */
+    /** @return iterable<array{string, string, array<string, mixed>}> Observation commands on production-like nodes */
     public static function observationNames(): iterable
     {
-        foreach ([ModerationCommandConstants::TEST_OBSERVE, 'test:chat:submission-observe'] as $command) {
+        foreach ([
+            ModerationCommandConstants::TEST_OBSERVE => ['acceptKey' => 'ak', 'kind' => 'photo'],
+            'test:chat:submission-observe' => ['acceptKey' => 'ak', 'kind' => 'photo'],
+            CliCommands::ANALYTICS_TEST_BROWSER_ENTRY => new AnalyticsBrowserEntryCommandData(
+                ['0123456789abcdef0123456789abcdef'], 'news.example', 'Newsletter', null, null, null, null,
+            )->toArray(),
+        ] as $command => $payload) {
             foreach (['prod', 'staging'] as $env) {
-                yield [$command, $env];
+                yield [$command, $env, $payload];
             }
         }
     }
@@ -245,14 +252,15 @@ final class CommandClientTestOnlyGateTest extends TestCase
     /**
      * @param string $command Actual observational command wire name
      * @param string $env Production-like environment
+     * @param array<string, mixed> $payload Observation request
      */
     #[DataProvider('observationNames')]
-    public function testObservationNamesAreRefusedBeforeRouting(string $command, string $env): void
+    public function testObservationNamesAreRefusedBeforeRouting(string $command, string $env, array $payload): void
     {
         Hilos::$sr = new SignalRouter();
         $client = $this->clientOn($env);
         $client->feed([
-            'correlationId' => 'observe-gate', 'command' => $command, 'payload' => ['acceptKey' => 'ak', 'kind' => 'photo'],
+            'correlationId' => 'observe-gate', 'command' => $command, 'payload' => $payload,
         ]);
         $this->assertSame('error', $client->lastReply()['status']);
         $this->assertSame(TestOnlyCommandOnProductionException::message($command), $client->lastReply()['payload']['message']);

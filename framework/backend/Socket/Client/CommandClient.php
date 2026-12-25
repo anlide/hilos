@@ -13,6 +13,7 @@ use Hilos\Constants\CommandConstants;
 use Hilos\Constants\SignalConstants;
 use Hilos\Constants\SignalTypeConstants;
 use Hilos\Constants\TimeConstants;
+use Hilos\Core\Analytics\AnalyticsCommandConstants;
 use Hilos\Core\CLI\Exception\TestOnlyCommandOnProductionException;
 use Hilos\Core\Daemon\CronFireTestRequests;
 use Hilos\Auth\AccountOperation\Testing\AccountOperationProbeRequest;
@@ -263,6 +264,19 @@ class CommandClient extends AbstractClient implements CommandClientInterface
                     TestOnlyCommandOnProductionException::message($request->command),
                 )->toJson() . "\n");
                 continue;
+            }
+
+            if ($request->command === CliCommands::ANALYTICS_TEST_BROWSER_ENTRY) {
+                // The shared DTO decoder turns JSON objects into arrays. Read the original
+                // list shape here and leave entry keys and source values to worker hydration.
+                $wireRequest = json_decode($message);
+                if (!is_array($wireRequest->{CommandConstants::FIELD_PAYLOAD}->{AnalyticsCommandConstants::FIELD_ENTRY_KEYS} ?? null)) {
+                    $this->queueWrite(CommandReplyDTO::error(
+                        $request->correlationId,
+                        'Analytics browser entry keys must be a JSON array',
+                    )->toJson() . "\n");
+                    continue;
+                }
             }
 
             if ($request->command === CommandConstants::COMMAND_PING) {

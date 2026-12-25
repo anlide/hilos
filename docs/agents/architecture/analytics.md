@@ -1797,6 +1797,15 @@ One pair therefore crosses follower → leader reader → another follower witho
 assigning a fixed master the leader role. This is a live-only snapshot proof;
 failover and live page updates are outside it.
 
+The section agent answers `test:analytics:browser-entry` in `test`, `dev` and
+`local` through the same command-channel gate. The
+[CLI invocation](../cli/commands.md#analytics-browser-entry-count) supplies a list
+of 1–16 entry keys and the six expected domain and UTM fields. The reader counts
+loaded rows with a supplied key and exact matches on all six fields, including
+nulls. Repeating a key still counts its row once. A successful reply carries
+only `count`, including zero. A read failure returns
+`Cannot read analytics browser entry` as the error message.
+
 `browser` is a short browser/version and operating-system label, not a raw
 User-Agent excerpt of 160 characters. An unrecognized User-Agent falls back to
 its first 60 characters; an absent one is null.

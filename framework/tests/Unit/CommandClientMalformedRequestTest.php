@@ -4,10 +4,18 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Unit;
 
+use Hilos\Constants\AppEnv;
+use Hilos\Constants\CliCommands;
 use Hilos\Constants\CommandConstants;
+use Hilos\Constants\EnvConstants;
+use Hilos\Constants\SignalTypeConstants;
+use Hilos\Core\Analytics\AnalyticsCommandConstants;
+use Hilos\Core\Analytics\DTO\AnalyticsBrowserEntryCommandData;
+use Hilos\Core\Router\SignalRouter;
 use Hilos\Environment\EnvAccessor;
 use Hilos\Hilos;
 use Hilos\Socket\Client\CommandClient;
+use Hilos\Socket\Command\DTO\CommandRequestDTO;
 use Hilos\Socket\Server\CommandServer;
 use Hilos\Utils\Helpers\JsonHelper;
 use PHPUnit\Framework\TestCase;
@@ -139,6 +147,50 @@ final class CommandClientMalformedRequestTest extends TestCase
         $this->assertSame('corr-2', $client->lastReply()[CommandConstants::FIELD_CORRELATION_ID] ?? null);
     }
 
+    public function testBrowserEntryKeysEncodedAsAnObjectAreRefusedBeforeRouting(): void
+    {
+        $appEnvKey = EnvConstants::APP_ENV->name;
+        $previousAppEnv = getenv($appEnvKey);
+        $previousRouter = Hilos::$sr;
+        putenv($appEnvKey . '=' . AppEnv::TEST->value);
+        Hilos::$sr = new SignalRouter();
+        try {
+            $client = $this->client();
+            $entryKeys = ['0123456789abcdef0123456789abcdef'];
+            $payload = new AnalyticsBrowserEntryCommandData($entryKeys, 'news.example', null, null, null, null, null)->toArray();
+            $client->feed(new CommandRequestDTO(
+                'object-keys',
+                CliCommands::ANALYTICS_TEST_BROWSER_ENTRY,
+                [AnalyticsCommandConstants::FIELD_ENTRY_KEYS => (object) $entryKeys] + $payload,
+            )->toArray());
+
+            self::assertSame([
+                CommandConstants::FIELD_CORRELATION_ID => 'object-keys',
+                CommandConstants::FIELD_STATUS => CommandConstants::STATUS_ERROR,
+                CommandConstants::FIELD_PAYLOAD => [
+                    CommandConstants::FIELD_MESSAGE => 'Analytics browser entry keys must be a JSON array',
+                ],
+            ], $client->lastReply());
+            self::assertSame(1, $client->replyCount());
+            self::assertNull(Hilos::$sr->getNextQueuedSignal());
+
+            $client->feed(new CommandRequestDTO('list-keys', CliCommands::ANALYTICS_TEST_BROWSER_ENTRY, $payload)->toArray());
+
+            $signal = Hilos::$sr->getNextQueuedSignal();
+            self::assertNotNull($signal);
+            self::assertSame(SignalTypeConstants::COMMAND_REQUEST, $signal->signalType->getType());
+            self::assertSame(CliCommands::ANALYTICS_TEST_BROWSER_ENTRY, $signal->signalName->getName());
+            self::assertInstanceOf(CommandRequestDTO::class, $signal->data);
+            self::assertSame('list-keys', $signal->data->correlationId);
+            self::assertSame($payload, $signal->data->payload);
+            self::assertNull(Hilos::$sr->getNextQueuedSignal());
+            self::assertSame(1, $client->replyCount());
+        } finally {
+            Hilos::$sr = $previousRouter;
+            putenv($previousAppEnv === false ? $appEnvKey : $appEnvKey . '=' . $previousAppEnv);
+        }
+    }
+
     /**
      * Builds a command client over a socket pair the test owns.
      *
@@ -183,6 +235,12 @@ final class CommandClientMalformedRequestTestClient extends CommandClient
     {
         $this->readBuffer .= $line . "\n";
         $this->processReadBuffer();
+    }
+
+    /** @return int Number of reply lines queued for this connection */
+    public function replyCount(): int
+    {
+        return substr_count($this->writeBuffer, "\n");
     }
 
     /**

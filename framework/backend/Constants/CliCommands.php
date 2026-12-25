@@ -541,6 +541,9 @@ final class CliCommands
      */
     public const string ANALYTICS_TEST_ROTATE = 'test:analytics:rotate';
 
+    /** @var string Command: Count stored browser entries matching the supplied keys and source (test-only) */
+    public const string ANALYTICS_TEST_BROWSER_ENTRY = 'test:analytics:browser-entry';
+
     /**
      * Compare a loaded sessionless HTTP request with a test probe.
      *

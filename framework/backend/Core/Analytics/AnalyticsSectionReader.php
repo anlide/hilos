@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Hilos\Core\Analytics;
 
 use Hilos\Constants\HttpConstants;
+use Hilos\Core\Analytics\DTO\AnalyticsBrowserEntryCommandData;
 use Hilos\Core\Analytics\DTO\AnalyticsSessionlessRequestCommandData;
 use Hilos\Core\Exception\InvalidArgumentException;
 use Hilos\Core\Table\TableAnchorDirection;
@@ -275,6 +276,46 @@ final class AnalyticsSectionReader
     public function browserSessionCount(int $userId, int $ceiling = TableConstants::COUNT_CEILING): int
     {
         return $this->boundedBrowserSessionCount($userId, AnalyticsWindowOrder::NUMBER, null, $ceiling);
+    }
+
+    /**
+     * @param AnalyticsBrowserEntryCommandData $probe Arrival keys and exact stored source fields to match
+     * @return int Number of matching stored entries, possibly zero
+     * @throws Throwable When the read fails, including a lost connection, or its aggregate is invalid
+     */
+    public function browserEntryMatchCount(AnalyticsBrowserEntryCommandData $probe): int
+    {
+        $entryKeys = array_values(array_unique($probe->entryKeys));
+        $placeholders = implode(', ', array_fill(0, count($entryKeys), 'UNHEX(?)'));
+        $index = Database::getCurrentIndex();
+        $row = Database::withoutReconnectRetries(
+            static fn (): ?array => Database::sql(
+                'SELECT COUNT(*) AS `match_count` FROM `hilos_analytics_browser_entry`
+                 WHERE `entry_key` IN (' . $placeholders . ')
+                   AND CAST(`referrer_domain` AS BINARY) <=> CAST(? AS BINARY)
+                   AND CAST(`utm_source` AS BINARY) <=> CAST(? AS BINARY)
+                   AND CAST(`utm_medium` AS BINARY) <=> CAST(? AS BINARY)
+                   AND CAST(`utm_campaign` AS BINARY) <=> CAST(? AS BINARY)
+                   AND CAST(`utm_term` AS BINARY) <=> CAST(? AS BINARY)
+                   AND CAST(`utm_content` AS BINARY) <=> CAST(? AS BINARY)',
+                [
+                    ...$entryKeys,
+                    $probe->referrerDomain, $probe->utmSource, $probe->utmMedium, $probe->utmCampaign, $probe->utmTerm, $probe->utmContent,
+                ],
+                index: $index,
+            )->row(),
+            $index,
+        );
+
+        $count = $row['match_count'] ?? null;
+        if (is_string($count) && (string)(int)$count === $count) {
+            $count = (int)$count;
+        }
+        if (!is_int($count) || $count < 0 || $count > count($entryKeys)) {
+            throw new DatabaseRuntimeException('Analytics browser entry query returned an invalid aggregate');
+        }
+
+        return $count;
     }
 
     /**

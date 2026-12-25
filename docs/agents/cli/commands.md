@@ -264,6 +264,21 @@ Use this seam for a test-only command over a feature owned by one project. Comma
 framework-owned state stay in `framework/backend/Core/CLI/Commands/`, even when one
 project is their only current consumer.
 
+### Analytics browser entry count
+
+Run `php cli.php test:analytics:browser-entry '<request JSON>'` in `test`, `dev`
+or `local` with the analytics section agent running. The CLI takes one JSON
+object and sends it to the daemon without opening a database connection.
+Supply `entryKeys` as a list of 1–16 lowercase 32-character hexadecimal keys,
+including any repeats in the limit. Include all six source fields:
+`referrerDomain`, `utmSource`, `utmMedium`, `utmCampaign`, `utmTerm` and
+`utmContent`. Use the exact stored string or `null` for each absent value.
+
+The daemon counts loaded entries that match a supplied key and all six source
+fields. Each distinct key counts at most once. Success prints one `{"count":N}`
+line to stdout, including `{"count":0}` when nothing matches. The result
+contains only the count. A read failure produces an error on stderr.
+
 ### Account operation probe
 
 | Command | Site | Description |

@@ -12,6 +12,8 @@ final class AnalyticsCommandConstants
     public const string FIELD_BROWSER_SESSION_ID = 'browserSessionId';
     public const string FIELD_ACTION_NAMES = 'actionNames';
     public const string FIELD_ROTATED = 'rotated';
+    public const string FIELD_ENTRY_KEYS = 'entryKeys';
+    public const string FIELD_COUNT = 'count';
     public const string FIELD_PROBE_ID = 'probeId';
     public const string FIELD_EXPECTED_IP_SHA256 = 'expectedIpSha256';
     public const string FIELD_RESULT = 'result';

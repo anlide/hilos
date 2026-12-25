@@ -147,6 +147,19 @@ final class AnalyticsActivationTest extends TestCase
         self::assertStringContainsString('Unknown command', $agent->replies[0]->payload[CommandConstants::FIELD_MESSAGE]);
     }
 
+    public function testBrowserEntryProbeAnswersOnceWithoutReadingWhenTheParsedPayloadIsMissing(): void
+    {
+        $agent = new AnalyticsProbeValidationAgent();
+        $request = new CommandRequestDTO('entry-probe-unparsed', CliCommands::ANALYTICS_TEST_BROWSER_ENTRY);
+        $agent->onSignalCommand($request, '', '');
+
+        self::assertCount(1, $agent->replies);
+        $reply = $agent->replies[0];
+        self::assertSame($request->correlationId, $reply->correlationId);
+        self::assertSame(CommandConstants::STATUS_ERROR, $reply->status);
+        self::assertSame(['message' => 'Invalid analytics browser entry probe'], $reply->payload);
+    }
+
     public function testSessionlessRequestProbeRoutesAndHydratesItsTwoFields(): void
     {
         $command = CliCommands::ANALYTICS_TEST_SESSIONLESS_REQUEST;

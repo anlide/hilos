@@ -4081,14 +4081,19 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
                     $previous = $agent instanceof AbstractAgent ? $agent->exchangeActiveCommand($signalData) : null;
                     try {
                         $parsedCommandData = Hilos::$sr?->createCommandPayloadDTO($name, $signalData) ?? $signalData;
-                        JournalReceiptScope::run(
-                            JournalReceiptData::cli(
-                                $signalData->command,
-                                $agent->getId(),
-                                Hilos::$sr?->commandReceiptAddress($name, $signalData) ?? [],
-                            ),
-                            static fn () => $agent->onSignalCommand($parsedCommandData, $source, $name),
-                        );
+                        $dispatch = static fn () => $agent->onSignalCommand($parsedCommandData, $source, $name);
+                        if ($agentId === HilosAgentType::HILOS_ANALYTICS && $signalData->command === CliCommands::ANALYTICS_TEST_BROWSER_ENTRY) {
+                            $dispatch();
+                        } else {
+                            JournalReceiptScope::run(
+                                JournalReceiptData::cli(
+                                    $signalData->command,
+                                    $agent->getId(),
+                                    Hilos::$sr?->commandReceiptAddress($name, $signalData) ?? [],
+                                ),
+                                $dispatch,
+                            );
+                        }
                     } catch (InvalidCommandPayloadException $e) {
                         Logger::logAgentError($agent->getId(), "Command payload validation failed: {$e->getMessage()}");
                         $agent->replyToCommand(CommandReplyDTO::error($signalData->correlationId, $e->getMessage()));
