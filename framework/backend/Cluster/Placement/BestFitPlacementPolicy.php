@@ -15,10 +15,10 @@ namespace Hilos\Cluster\Placement;
  *
  * Selection runs in two stages over the candidate nodes:
  *
- * 1. Hard gate — {@see PlacementCandidate::accepts()}: every required capability tag present,
- *    some capacity declared at all, and free room for every resource the agent costs, its slot
- *    included. A node that exhausted its stock stops being a candidate here, however few agents
- *    it runs.
+ * 1. Hard gate — {@see PlacementCandidate::accepts()}: the node confirmed open to new placed work
+ *    (HIL-2778), every required capability tag present, some capacity declared at all, and free
+ *    room for every resource the agent costs, its slot included. A node that is blocked, or that
+ *    exhausted its stock, stops being a candidate here, however few agents it runs.
  * 2. Ranking — among the accepted nodes, in order:
  *    1. the lower load after placement ({@see PlacementCandidate::loadAfter()}), equal within
  *       {@see LOAD_EPSILON} so 3/5 and 6/10 tie. Filling every node to the same share is what

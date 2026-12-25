@@ -41,6 +41,7 @@ use Hilos\Cluster\Peer\Request\PeerRequestWire;
 use Hilos\Cluster\Peer\Request\PeerSignalDeadlines;
 use Hilos\Cluster\Placement\AgentLocation;
 use Hilos\Cluster\Placement\ClusterPlacement;
+use Hilos\Cluster\Placement\NodePlacementReading;
 use Hilos\Cluster\Placement\PlacementId;
 use Hilos\Cluster\Placement\PlacementDuty;
 use Hilos\Cluster\Placement\PlacementMesh;
@@ -1551,6 +1552,7 @@ final class DaemonManagerPeerSignalOutcomeTest extends TestCase
         $sender = new LocalSignalRefusalTestSender($this->workers, $this->master->getAgentManagerDaemon());
         $mesh = $this->createMock(PlacementMesh::class);
         $mesh->method('nodeCapabilities')->willReturn(['slots=10']);
+        $mesh->method('nodePlacementReading')->willReturn(NodePlacementReading::Open);
         $attempt = 0;
         $mesh->expects(self::exactly(3))->method('request')->willReturnCallback(
             static function (string $node, PeerPlacementRequestDTO $request, Closure $answer) use (&$attempt): void {
@@ -1630,6 +1632,7 @@ final class DaemonManagerPeerSignalOutcomeTest extends TestCase
         $sender = new LocalSignalRefusalTestSender($this->workers, $this->master->getAgentManagerDaemon());
         $mesh = $this->createMock(PlacementMesh::class);
         $mesh->method('nodeCapabilities')->willReturn(['slots=10']);
+        $mesh->method('nodePlacementReading')->willReturn(NodePlacementReading::Open);
         $placement = $this->bindPolicyPlacement($mesh);
         $mesh->expects(self::once())->method('request')->willReturnCallback(
             static function (string $node, PeerPlacementRequestDTO $request, Closure $answer) use ($inNotification, $placement): void {
@@ -2650,6 +2653,7 @@ final class DaemonManagerPeerSignalOutcomeTest extends TestCase
     {
         $mesh = $this->createMock(PlacementMesh::class);
         $mesh->method('nodeCapabilities')->willReturn(['slots=10']);
+        $mesh->method('nodePlacementReading')->willReturn(NodePlacementReading::Open);
         $attempts = [];
         $mesh->expects(self::exactly(4))->method('request')
             ->with('a', new PeerPlacementRequestDTO('policy', null, 7), self::isInstanceOf(Closure::class))
@@ -3729,6 +3733,7 @@ final class DaemonManagerPeerSignalOutcomeTest extends TestCase
         $mesh = $this->createStub(PlacementMesh::class);
         $mesh->method('onlineNodeIds')->willReturn(['c']);
         $mesh->method('nodeCapabilities')->willReturn(['slots=10']);
+        $mesh->method('nodePlacementReading')->willReturn(NodePlacementReading::Open);
         $orders = [];
         $mesh->method('request')->willReturnCallback(static function (string $node, PeerPlaceAgentDTO $frame) use (
             &$placement, &$orders, $reported, $loopFailure,
@@ -3881,6 +3886,7 @@ final class DaemonManagerPeerSignalOutcomeTest extends TestCase
         $mesh = $this->createStub(PlacementMesh::class);
         $mesh->method('onlineNodeIds')->willReturn(['c']);
         $mesh->method('nodeCapabilities')->willReturn(['slots=10']);
+        $mesh->method('nodePlacementReading')->willReturn(NodePlacementReading::Open);
         $orders = [];
         $mesh->method('request')->willReturnCallback(static function (string $node, PeerPlaceAgentDTO $frame) use (
             &$orders, &$placement, $reported,

@@ -75,6 +75,7 @@ use Hilos\Cluster\Peer\Session\PeerPayloadSpan;
 use Hilos\Cluster\Peer\Session\PeerSessionWire;
 use Hilos\Cluster\Placement\AgentLocation;
 use Hilos\Cluster\Placement\ClusterPlacement;
+use Hilos\Cluster\Placement\NodePlacementReading;
 use Hilos\Cluster\Placement\PageMirrorBasis;
 use Hilos\Cluster\WorkerPlacement;
 use Hilos\Cluster\Placement\PlacementExecutor;
@@ -5921,6 +5922,7 @@ final class WebSocketDeliveryIntegrationTest extends TestCase
                 $executor->method('executePlacement')->willReturn(1);
                 $executor->method('placedWorkerId')->willReturn(1);
                 $mesh->method('nodeCapabilities')->willReturn(['slots=10']);
+                $mesh->method('nodePlacementReading')->willReturn(NodePlacementReading::Open);
             }
             $socketPlacement = new ClusterPlacement('socket', $mesh, $executor);
             $socketCluster->registerPlacement($socketPlacement);
@@ -6877,6 +6879,7 @@ final class WebSocketDeliveryIntegrationTest extends TestCase
             $executor->method('placedWorkerId')->willReturn(1);
             $mesh = $this->createStub(PlacementMesh::class);
             $mesh->method('nodeCapabilities')->willReturn(['slots=10']);
+            $mesh->method('nodePlacementReading')->willReturn(NodePlacementReading::Open);
             $socketPlacement = new ClusterPlacement('socket', $mesh, $executor);
             $socketCluster->registerPlacement($socketPlacement);
             $socketCluster->registerWorkerPlacement($socketPlacement);
@@ -11963,6 +11966,7 @@ final class WebSocketDeliveryIntegrationTest extends TestCase
         }
         $mesh = $this->createStub(PlacementMesh::class);
         $mesh->method('nodeCapabilities')->willReturn(['slots=10']);
+        $mesh->method('nodePlacementReading')->willReturn(NodePlacementReading::Open);
         $hostPlacement = new ClusterPlacement($node, $mesh, $workers);
         $hostCluster->registerPlacement($hostPlacement);
         $hostCluster->registerWorkerPlacement($hostPlacement);
@@ -13570,6 +13574,7 @@ final class WebSocketDeliveryIntegrationTest extends TestCase
             Hilos::$cluster->registerLeadership(new SnapshotTestLeadership($order->leaderNodeId, $order->term));
             $mesh = $this->createStub(PlacementMesh::class);
             $mesh->method('nodeCapabilities')->willReturn(['slots=10']);
+            $mesh->method('nodePlacementReading')->willReturn(NodePlacementReading::Open);
             $placement = new ClusterPlacement('serving', $mesh, $workerServer);
             Hilos::$cluster->registerPlacement($placement);
             $topics = PlacementTopicsFixture::forPlacement($placement);
@@ -14723,6 +14728,7 @@ final class WebSocketDeliveryIntegrationTest extends TestCase
         $executor->method('placedWorkerId')->willReturn(1);
         $mesh = $this->createStub(PlacementMesh::class);
         $mesh->method('nodeCapabilities')->willReturn(['slots=10']);
+        $mesh->method('nodePlacementReading')->willReturn(NodePlacementReading::Open);
         $placement = new ClusterPlacement($node, $mesh, $executor);
         Hilos::$cluster->registerPlacement($placement);
         PlacementTopicsFixture::recognize($placement, $order->leaderNodeId, $order->term);
@@ -14792,6 +14798,7 @@ final class WebSocketDeliveryIntegrationTest extends TestCase
         $executor->method('placedWorkerId')->willReturn($localWorker);
         $mesh = $this->createStub(PlacementMesh::class);
         $mesh->method('nodeCapabilities')->willReturn(['slots=10']);
+        $mesh->method('nodePlacementReading')->willReturn(NodePlacementReading::Open);
         $placement = new ClusterPlacement($nodeId, $mesh, $executor);
         Hilos::$cluster->registerPlacement($placement);
         $order = new PlacementId('socket', 1, $sequence);

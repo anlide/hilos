@@ -39,6 +39,7 @@ use Hilos\Cluster\Peer\Request\PeerRequestWire;
 use Hilos\Cluster\Peer\Session\PeerSessionWire;
 use Hilos\Cluster\Placement\ClusterPlacement;
 use Hilos\Cluster\Placement\MoveObstacle;
+use Hilos\Cluster\Placement\NodePlacementReading;
 use Hilos\Cluster\Placement\PlacementExecutor;
 use Hilos\Cluster\Placement\PlacementMesh;
 use Hilos\Cluster\Placement\PlacementId;
@@ -785,6 +786,78 @@ final class AgentRestartsTest extends TestCase
         self::assertSame(CommandConstants::STATUS_OK, $reply->status);
         self::assertSame('target', $reply->payload[CommandConstants::FIELD_NODE_ID]);
         self::assertSame([], $this->restarts->restartingAgents());
+    }
+
+    /** The host has the most room, so only its placement block sends the restarted agent away (HIL-2778). */
+    public function testLeaderMovesPolicyOffABlockedHostOnlyAfterItReportsStopped(): void
+    {
+        [$placement, $mesh] = $this->installCluster(true, ['self' => [], 'remote' => ['slots=100'], 'target' => ['slots=10']]);
+        PlacementTopicsFixture::forPlacement($placement);
+        $placement->onBecameLeader(1000.0);
+        FakePlacementMesh::hosted($placement, 'remote', new HostedAgentsPicture([], null));
+        FakePlacementMesh::hosted($placement, 'target', new HostedAgentsPicture([], null));
+        $placement->tick(1000.0);
+        $order = new PlacementId('self', 0, 1);
+        $placement->registry()->put(new PlacementRecord('policy', null, 'remote', PlacementState::Started, placementId: $order));
+        self::assertSame('remote', $placement->bestNodeFor('policy', null));
+        $mesh->placementReadings['remote'] = NodePlacementReading::Blocked;
+
+        $this->restarts->request($this->request('policy'));
+
+        self::assertSame([], $this->forwarded);
+        self::assertCount(1, $mesh->sent);
+        [$stoppedNode, $stop] = $mesh->sent[0];
+        self::assertSame('remote', $stoppedNode);
+        self::assertInstanceOf(PeerStopAgentDTO::class, $stop);
+        self::assertSame('remote', $placement->registry()->get('policy')?->nodeId);
+
+        $mesh->completeRequest($stop, new PeerRequestOutcome(DeliveryOutcome::Done, reply: $stop->stoppedStatus()));
+
+        $assignment = $placement->registry()->get('policy');
+        self::assertSame('target', $assignment?->nodeId);
+        self::assertNotNull($assignment->placementId);
+        $placement->onAgentStatus('target', PeerAgentStatusDTO::started(
+            'policy', null, 1, $assignment->placementId, $assignment->placementId->term, workerStarted: true,
+        ));
+        $reply = $this->nextReply();
+        self::assertSame(CommandConstants::STATUS_OK, $reply->status);
+        self::assertSame('target', $reply->payload[CommandConstants::FIELD_NODE_ID]);
+    }
+
+    public function testLeaderDoesNotStopPolicyOnABlockedHostWhenNoOtherNodeFits(): void
+    {
+        [$placement, $mesh] = $this->installCluster(true, ['self' => [], 'remote' => ['slots=10']]);
+        $record = new PlacementRecord('policy', null, 'remote', PlacementState::Started);
+        $placement->registry()->put($record);
+        $mesh->placementReadings['remote'] = NodePlacementReading::Blocked;
+
+        $this->restarts->request($this->request('policy'));
+
+        self::assertSame('No node can take policy now; it was not stopped', $this->nextReply()->payload[CommandConstants::FIELD_MESSAGE]);
+        self::assertSame([], $this->forwarded);
+        self::assertSame([], $mesh->sent);
+        self::assertSame($record, $placement->registry()->get('policy'));
+        self::assertSame([], $this->restarts->restartingAgents());
+    }
+
+    /** A pinned agent is not placed anew by its restart, so the block of its host does not concern it (HIL-2778). */
+    public function testLeaderRestartsAPinnedAgentInPlaceOnABlockedHost(): void
+    {
+        [$placement, $mesh] = $this->installCluster(true, ['self' => [], 'remote' => ['slots=10'], 'target' => ['slots=10']]);
+        $record = new PlacementRecord('pinned', null, 'remote', PlacementState::Started);
+        $placement->registry()->put($record);
+        $mesh->placementReadings['remote'] = NodePlacementReading::Blocked;
+        self::assertSame('target', $placement->bestNodeFor('pinned', null));
+
+        $this->restarts->request($this->request('pinned'));
+
+        self::assertCount(1, $this->forwarded);
+        self::assertSame('remote', $this->forwarded[0][0]);
+        self::assertSame('remote', $this->forwarded[0][1]->nodeId);
+        self::assertTrue($this->forwarded[0][1]->inPlace);
+        self::assertNull(Hilos::$sr?->getNextQueuedSignal());
+        self::assertSame([], $mesh->sent);
+        self::assertSame($record, $placement->registry()->get('pinned'));
     }
 
     public function testTheDaemonKeepsAMoveCallerWhenItsOldHostRejoinsBeforeGrace(): void
@@ -2225,6 +2298,9 @@ final class AgentRestartsTestMesh implements PlacementMesh
     /** @var list<array{string, PeerDTO}> */
     public array $sent = [];
 
+    /** @var array<string, NodePlacementReading> Placement mode read of a node, by node id; a node not named here is open */
+    public array $placementReadings = [];
+
     /** @param array<string, list<string>> $capabilities Capabilities by online node */
     public function __construct(public array $capabilities)
     {
@@ -2243,6 +2319,11 @@ final class AgentRestartsTestMesh implements PlacementMesh
     public function nodeCapabilities(string $nodeId): ?array
     {
         return $this->capabilities[$nodeId] ?? null;
+    }
+
+    public function nodePlacementReading(string $nodeId): NodePlacementReading
+    {
+        return $this->placementReadings[$nodeId] ?? NodePlacementReading::Open;
     }
 
     public function onlineNodeIds(): array

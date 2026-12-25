@@ -238,6 +238,8 @@ final class PeerPlacementDTOTest extends TestCase
     public static function everyRefusalCode(): array
     {
         return [
+            'placement_blocked' => [PlacementRefusal::placementBlocked('s1')],
+            'placement_mode_unknown' => [PlacementRefusal::placementModeUnknown('s2')],
             'missing_capabilities' => [PlacementRefusal::unmetCapabilities('s1', ['gpu', 'ssd'])],
             'no_declared_capacity' => [PlacementRefusal::noDeclaredCapacity('m1')],
             'insufficient_capacity' => [PlacementRefusal::insufficientCapacity('s2', [
@@ -282,6 +284,14 @@ final class PeerPlacementDTOTest extends TestCase
         $this->assertSame(
             '{"nodeId":"m1","reasonCode":"no_declared_capacity","missingCapabilities":[],"shortfalls":{}}',
             json_encode(PlacementRefusal::noDeclaredCapacity('m1')->toArray()),
+        );
+        $this->assertSame(
+            '{"nodeId":"s1","reasonCode":"placement_blocked","missingCapabilities":[],"shortfalls":{}}',
+            json_encode(PlacementRefusal::placementBlocked('s1')->toArray()),
+        );
+        $this->assertSame(
+            '{"nodeId":"s1","reasonCode":"placement_mode_unknown","missingCapabilities":[],"shortfalls":{}}',
+            json_encode(PlacementRefusal::placementModeUnknown('s1')->toArray()),
         );
         $this->assertSame(
             '{"nodeId":null,"reasonCode":"no_online_nodes","missingCapabilities":[],"shortfalls":{}}',
@@ -417,6 +427,30 @@ final class PeerPlacementDTOTest extends TestCase
             'shortfalls on no declared capacity' => [
                 [$refusal(['reasonCode' => 'no_declared_capacity'])],
                 'does not fit its shortfalls',
+            ],
+            'capabilities on a blocked node' => [
+                [$refusal(['reasonCode' => 'placement_blocked', 'missingCapabilities' => ['gpu'], 'shortfalls' => []])],
+                "'placement_blocked' does not fit its missing capabilities",
+            ],
+            'shortfalls on a blocked node' => [
+                [$refusal(['reasonCode' => 'placement_blocked'])],
+                "'placement_blocked' does not fit its shortfalls",
+            ],
+            'a blocked node not named' => [
+                [$refusal(['nodeId' => null, 'reasonCode' => 'placement_blocked', 'shortfalls' => []])],
+                "'placement_blocked' names no node",
+            ],
+            'capabilities on an unknown placement mode' => [
+                [$refusal(['reasonCode' => 'placement_mode_unknown', 'missingCapabilities' => ['gpu'], 'shortfalls' => []])],
+                "'placement_mode_unknown' does not fit its missing capabilities",
+            ],
+            'shortfalls on an unknown placement mode' => [
+                [$refusal(['reasonCode' => 'placement_mode_unknown'])],
+                "'placement_mode_unknown' does not fit its shortfalls",
+            ],
+            'a node of unknown placement mode not named' => [
+                [$refusal(['nodeId' => null, 'reasonCode' => 'placement_mode_unknown', 'shortfalls' => []])],
+                "'placement_mode_unknown' names no node",
             ],
             'shortfalls as a list' => [[$refusal(['shortfalls' => [['cost' => 1, 'free' => 0]]])], 'not a map by resource'],
             'shortfalls missing' => [[$refusal(['shortfalls' => null])], 'not a map by resource'],

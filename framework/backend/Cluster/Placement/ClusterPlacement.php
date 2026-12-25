@@ -155,6 +155,7 @@ final class ClusterPlacement implements WorkerPlacement
 
     private const string RETRY_PERIODIC = 'periodic';
     private const string RETRY_NODE_ONLINE = 'node_online';
+    private const string RETRY_PLACEMENT_OPEN = 'placement_open';
     private const string RETRY_CAPACITY_RELEASED = 'capacity_released';
     private const string RETRY_REQUEST = 'request';
     private const string RETRY_NEW_LEADER = 'new_leader';
@@ -1047,9 +1048,9 @@ final class ClusterPlacement implements WorkerPlacement
      * Places an agent of the given type on a named node: the permanent remote-placement
      * primitive.
      *
-     * Passes the target node through the hard gate (required capability tags, a declared
-     * capacity, free room for the agent's cost) first and rejects before anything is sent when it
-     * does not fit. A placement at this node runs the local start path synchronously; any other node id sends a place frame
+     * Passes the target node through the hard gate (its placement mode, required capability tags,
+     * a declared capacity, free room for the agent's cost) first and rejects before anything is sent
+     * when it does not fit. A placement at this node runs the local start path synchronously; any other node id sends a place frame
      * and records the placement as pending until the node's status reply lands. To let the
      * policy choose the node instead of naming one, use {@see placeAgentOnBestNode()}.
      *
@@ -1064,7 +1065,7 @@ final class ClusterPlacement implements WorkerPlacement
      * @param string $nodeId Id of the node to place the agent on
      * @param ?AgentStartSink $immediateStartSink Synchronous reports for this call only; deferred reports use the registered sink
      * @param ?Closure(Throwable, bool, ?PlacementSelection=): void $onAttemptFailure Failure disposition and exact diagnosis when available
-     * @throws PlacementCapabilityException When the node lacks a required tag, declares no capacity or has no room for the cost
+     * @throws PlacementCapabilityException When the node is not confirmed open, lacks a required tag, declares no capacity or has no room
      * @throws LogicException When the agent, or one already placed, declares a negative cost or the reserved slot
      * @throws AgentDaemonCreationFailedException When a local placement's daemon cannot be built
      * @throws NoSuitableWorkerException When a local placement has no worker to host it
@@ -5998,6 +5999,23 @@ final class ClusterPlacement implements WorkerPlacement
     }
 
     /**
+     * Reacts to a node whose confirmed placement mode has just become open: wakes waiting work on a leader.
+     *
+     * Until now the gate turned every agent away from this node, so any Unplaced record may fit it. This
+     * callback places nothing and touches no running agent, and Failed records keep their five-second
+     * interval. A node that does not lead ignores it.
+     *
+     * @param string $nodeId Node that takes new placed work again
+     * @param float $now Local monotonic observation in seconds
+     */
+    public function notePlacementOpen(string $nodeId, float $now): void
+    {
+        if ($this->isLeader) {
+            $this->wakeUnplaced($now, self::RETRY_PLACEMENT_OPEN);
+        }
+    }
+
+    /**
      * A fresh claim can end isolation from the master that still holds this slave's work.
      *
      * @param string $nodeId Master whose current session reports it leads
@@ -6693,8 +6711,11 @@ final class ClusterPlacement implements WorkerPlacement
     }
 
     /**
+     * A queued wake of an opened node keeps its trigger when a later fact joins it: under the other triggers an
+     * agent reconciled with its returned host may be passed over ({@see self::isRejoinReleaseAlreadyUsed()}).
+     *
      * @param float $now Actual source fact time
-     * @param string $trigger Capacity or online fact
+     * @param string $trigger Capacity, online or placement mode fact
      */
     private function queueCapacityWake(float $now, string $trigger): void
     {
@@ -6703,8 +6724,10 @@ final class ClusterPlacement implements WorkerPlacement
             $this->capacityWakeTrigger = $trigger;
             $this->capacityPrepareThrough = $this->dirtySequence;
         } else {
+            if ($this->capacityFollowupAt === null || $this->capacityFollowupTrigger !== self::RETRY_PLACEMENT_OPEN) {
+                $this->capacityFollowupTrigger = $trigger;
+            }
             $this->capacityFollowupAt = $now;
-            $this->capacityFollowupTrigger = $trigger;
             $this->capacityFollowupThrough = $this->dirtySequence;
         }
         $this->markPlacementReady();
@@ -8182,6 +8205,7 @@ final class ClusterPlacement implements WorkerPlacement
                 $this->heldBy($live[$nodeId]),
                 count($live[$nodeId]),
                 $this->isLeader && $nodeId === $this->selfNodeId,
+                $this->mesh->nodePlacementReading($nodeId),
             );
         }
 
@@ -8197,7 +8221,7 @@ final class ClusterPlacement implements WorkerPlacement
      * what it hosts plus the starts it accepted while they wait for a worker, each agent once;
      * a waiting start holds its cost until it is seated or let go, exactly as a Placing record does
      * on the leader. The agent being placed is left out, as the leader leaves out its record. Its
-     * tags are the ones this node advertises now.
+     * tags are the ones this node advertises now, and its placement mode the one it is in now.
      *
      * @param string $placedAgentId Id of the agent being placed
      * @return PlacementCandidate This node as a candidate for the agent
@@ -8216,6 +8240,7 @@ final class ClusterPlacement implements WorkerPlacement
             $this->heldBy(array_values($held)),
             count($held),
             $this->isLeader,
+            $this->mesh->nodePlacementReading($this->selfNodeId),
         );
     }
 
@@ -10109,20 +10134,22 @@ final class ClusterPlacement implements WorkerPlacement
     }
 
     /**
-     * Rejects a placement the target node cannot satisfy: a missing required capability tag, no
-     * declared capacity at all, or too little free capacity for the agent's cost.
+     * Rejects a placement the target node cannot satisfy: a placement mode that is blocked or not
+     * confirmed, a missing required capability tag, no declared capacity at all, or too little free
+     * capacity for the agent's cost.
      *
      * The hard gate both the named-node and best-fit paths pass through, so a placement never
      * launches an agent on an unfit node. The room check is {@see PlacementCandidate} against the
      * same occupancy the policy saw, so a placement by name cannot overfill a node past the
-     * accounting. The node need not be online: an undeliverable placement still ends Failed.
+     * accounting. An offline node is refused here too: nothing confirms its mode. An order that
+     * clears the gate and cannot be delivered still ends Failed.
      *
      * The caller records a refusal only if the selection still owns its basis (HIL-447).
      *
      * @param string $agentType Agent type
      * @param ?string $agentIndex Agent index, or null for a singleton agent
      * @param string $nodeId Target node id
-     * @throws PlacementCapabilityException When a required tag is missing, no capacity is declared, or the cost does not fit
+     * @throws PlacementCapabilityException When the node is not confirmed open, a tag or capacity is missing, or the cost does not fit
      * @throws LogicException When the agent, or one already placed, declares a negative cost or the reserved slot
      * @throws AgentDaemonCreationFailedException When an agent daemon cannot be built to read its requirements or cost
      * @throws HilosException Whatever the project's agent-daemon factory raises
@@ -10135,12 +10162,12 @@ final class ClusterPlacement implements WorkerPlacement
 
     /**
      * Rejects a place frame this node cannot satisfy, before anything starts here (HIL-447): the
-     * node end of the gate the leader passed before it sent the frame, judged by what this node
-     * advertises and runs itself ({@see localCandidate()}).
+     * node end of the gate the leader passed before it sent the frame, judged by the placement mode
+     * this node is in and by what it advertises and runs itself ({@see localCandidate()}).
      *
      * @param string $agentType Agent type
      * @param ?string $agentIndex Agent index, or null for a singleton agent
-     * @throws PlacementCapabilityException When a required tag is missing, no capacity is declared, or the cost does not fit
+     * @throws PlacementCapabilityException When this node is not confirmed open, a tag or capacity is missing, or the cost does not fit
      * @throws LogicException When the agent, or one this node holds, declares a negative cost or the reserved slot
      * @throws AgentDaemonCreationFailedException When an agent daemon cannot be built to read its requirements or cost
      * @throws HilosException Whatever the project's agent-daemon factory raises
@@ -10152,15 +10179,16 @@ final class ClusterPlacement implements WorkerPlacement
 
     /**
      * The hard gate itself, one body for the leader and the node (HIL-448, HIL-447), checked in
-     * order by {@see PlacementCandidate::refusal()}: every required capability tag advertised, some
-     * capacity declared at all, then free room for the agent's cost as placement charges it — its
-     * mandatory slot included, so a node that declares capacity but no `slots` is short of one.
+     * order by {@see PlacementCandidate::refusal()}: the node confirmed open to new placed work
+     * (HIL-2778), every required capability tag advertised, some capacity declared at all, then free
+     * room for the agent's cost as placement charges it — its mandatory slot included, so a node that
+     * declares capacity but no `slots` is short of one.
      * The exception carries the refusal's structure, rebuilt by its factory from the same data.
      *
      * @param PlacementCandidate $candidate Node judged, with what its live placements already hold
      * @param string $agentType Agent type
      * @param ?string $agentIndex Agent index, or null for a singleton agent
-     * @throws PlacementCapabilityException When a required tag is missing, no capacity is declared, or the cost does not fit
+     * @throws PlacementCapabilityException When the node is not confirmed open, a tag or capacity is missing, or the cost does not fit
      * @throws LogicException When the agent declares a negative cost or the reserved slot, or the candidate refuses for want of online nodes
      * @throws AgentDaemonCreationFailedException When the agent daemon cannot be built to read its requirements or cost
      * @throws HilosException Whatever the project's agent-daemon factory raises
@@ -10177,6 +10205,8 @@ final class ClusterPlacement implements WorkerPlacement
 
         $agentId = $this->agentId($agentType, $agentIndex);
         throw match ($refusal->reasonCode) {
+            PlacementRefusalCode::PlacementBlocked => PlacementCapabilityException::placementBlocked($candidate->nodeId, $agentId),
+            PlacementRefusalCode::PlacementModeUnknown => PlacementCapabilityException::placementModeUnknown($candidate->nodeId, $agentId),
             PlacementRefusalCode::MissingCapabilities => PlacementCapabilityException::unmetCapabilities(
                 $candidate->nodeId,
                 $agentId,

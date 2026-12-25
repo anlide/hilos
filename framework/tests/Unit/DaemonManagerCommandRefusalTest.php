@@ -9,6 +9,7 @@ use Hilos\Cluster\Peer\DTO\PeerAgentRestartDTO;
 use Hilos\Cluster\Peer\PeerServer;
 use Hilos\Cluster\Peer\Request\PeerRequestOutcome;
 use Hilos\Cluster\Placement\ClusterPlacement;
+use Hilos\Cluster\Placement\NodePlacementReading;
 use Hilos\Cluster\Placement\PlacementExecutor;
 use Hilos\Cluster\Placement\PlacementMesh;
 use Hilos\Cluster\Placement\PlacementRecord;
@@ -298,6 +299,7 @@ final class DaemonManagerCommandRefusalTest extends TestCase
         $mesh = $this->createStub(PlacementMesh::class);
         $mesh->method('onlineNodeIds')->willReturn(['b']);
         $mesh->method('nodeCapabilities')->willReturn(['slots=10']);
+        $mesh->method('nodePlacementReading')->willReturn(NodePlacementReading::Open);
         $executor = $this->createStub(PlacementExecutor::class);
         $executor->method('placementProfile')->willReturn(ResourceProfile::none());
         $placement = new ClusterPlacement('a', $mesh, $executor);

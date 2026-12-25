@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Hilos\Tests\Unit\Cluster\Placement;
 
 use Hilos\Cluster\Placement\NodeCapacities;
+use Hilos\Cluster\Placement\NodePlacementReading;
 use Hilos\Cluster\Placement\PlacementCandidate;
 use Hilos\Cluster\Placement\PlacementRefusalCode;
 use Hilos\Cluster\Placement\ResourceProfile;
@@ -14,7 +15,8 @@ use PHPUnit\Framework\TestCase;
  * Unit tests for one node as the placement policy sees it (HIL-448): free capacity, the gate
  * both the policy and a placement by node name go through, and the load after placement — each
  * at the cost placement charges, the agent's own plus its mandatory slot (HIL-447) — and the
- * gate's answer as a structured refusal naming the first gate the node fails (HIL-447).
+ * gate's answer as a structured refusal naming the first gate the node fails (HIL-447), the
+ * node's placement mode ahead of the rest (HIL-2778).
  */
 final class PlacementCandidateTest extends TestCase
 {
@@ -186,6 +188,55 @@ final class PlacementCandidateTest extends TestCase
         );
     }
 
+    public function testABlockedNodeRefusesBeforeAnyOtherGate(): void
+    {
+        $blocked = $this->candidate([], reading: NodePlacementReading::Blocked);
+        $refusal = $blocked->refusal(['gpu'], ResourceProfile::costs(['ram' => 2.0]));
+
+        $this->assertNotNull($refusal);
+        $this->assertSame(
+            PlacementRefusalCode::PlacementBlocked,
+            $refusal->reasonCode,
+            'The block is named before the missing tag, the empty declaration and the shortfall',
+        );
+        $this->assertSame('n1', $refusal->nodeId);
+        $this->assertSame([], $refusal->missingCapabilities);
+        $this->assertSame([], $refusal->shortfalls);
+        $this->assertFalse(
+            $this->candidate(['gpu', 'slots=1'], reading: NodePlacementReading::Blocked)->accepts(['gpu'], ResourceProfile::none()),
+            'A blocked node with the tag and the room takes nothing either',
+        );
+    }
+
+    public function testANodeWithoutAConfirmedModeRefusesUnderItsOwnCode(): void
+    {
+        $unknown = $this->candidate(['gpu', 'slots=1'], reading: NodePlacementReading::Unknown);
+        $refusal = $unknown->refusal(['gpu'], ResourceProfile::none());
+
+        $this->assertNotNull($refusal);
+        $this->assertSame(PlacementRefusalCode::PlacementModeUnknown, $refusal->reasonCode);
+        $this->assertSame('n1', $refusal->nodeId);
+        $this->assertSame([], $refusal->missingCapabilities);
+        $this->assertSame([], $refusal->shortfalls);
+        $this->assertFalse($unknown->accepts(['gpu'], ResourceProfile::none()));
+        $this->assertSame(
+            PlacementRefusalCode::PlacementModeUnknown,
+            $this->candidate([], reading: NodePlacementReading::Unknown)->refusal(['gpu'], ResourceProfile::none())?->reasonCode,
+            'The unconfirmed mode is named before the missing tag',
+        );
+    }
+
+    public function testAnOpenNodeIsJudgedByTheRemainingGatesInTheirOrder(): void
+    {
+        $refusal = fn(array $tags): ?PlacementRefusalCode => $this->candidate($tags, reading: NodePlacementReading::Open)
+            ->refusal(['gpu'], ResourceProfile::costs(['ram' => 2.0]))?->reasonCode;
+
+        $this->assertSame(PlacementRefusalCode::MissingCapabilities, $refusal([]));
+        $this->assertSame(PlacementRefusalCode::NoDeclaredCapacity, $refusal(['gpu']));
+        $this->assertSame(PlacementRefusalCode::InsufficientCapacity, $refusal(['gpu', 'ram=1']));
+        $this->assertNull($refusal(['gpu', 'ram=2', 'slots=1']));
+    }
+
     public function testRefusalIsNullExactlyWhenTheNodeAccepts(): void
     {
         $fits = $this->candidate(['gpu', 'ram=10', 'slots=1']);
@@ -203,10 +254,15 @@ final class PlacementCandidateTest extends TestCase
      * @param list<string> $tags Advertised capability tags
      * @param array<string, float> $used Held capacity keyed by resource name
      * @param int $hosted Live placements on the node
+     * @param NodePlacementReading $reading Placement mode read of the node
      * @return PlacementCandidate Candidate
      */
-    private function candidate(array $tags, array $used = [], int $hosted = 0): PlacementCandidate
-    {
-        return new PlacementCandidate('n1', NodeCapacities::fromTags($tags), $used, $hosted, false);
+    private function candidate(
+        array $tags,
+        array $used = [],
+        int $hosted = 0,
+        NodePlacementReading $reading = NodePlacementReading::Open,
+    ): PlacementCandidate {
+        return new PlacementCandidate('n1', NodeCapacities::fromTags($tags), $used, $hosted, false, $reading);
     }
 }

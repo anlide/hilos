@@ -535,7 +535,7 @@ its session.
 
 **Protocol version.** Both `peer_hello` and `peer_welcome` carry
 `protocolVersion`. The receiver requires exact equality with
-`PeerProtocol::VERSION` (currently `60`) before activating the link. Version 47
+`PeerProtocol::VERSION` (currently `61`) before activating the link. Version 47
 introduced the two placement topics and their repair frame. Version 48 added
 the receiver-side after-write mark on marked control. Version 49 made protected-mode enable and
 disable numbered requests, with ready nested in the enable outcome; enable can
@@ -561,7 +561,8 @@ identity relay. The receiving master sends a direct `relayProbe` in
 `relayRefused` in `peer_signal` on that session. Version 60 adds the required
 `placement` part to the membership picture, the `placement` kind to its
 changes, and the `peer_placement_mode` request with its nested
-`peer_placement_mode_status` reply.
+`peer_placement_mode_status` reply. Version 61 lets a placement refusal carry
+the reason codes `placement_blocked` and `placement_mode_unknown`.
 Upgrade all nodes together for the new version.
 
 **Exact page release.** The receiving master remembers the opening

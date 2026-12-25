@@ -8,7 +8,9 @@ use Hilos\Cluster\Placement\PlacementRefusal;
 
 /**
  * Thrown when an agent is placed on a node that does not satisfy the agent's hard placement
- * gate, which refuses for one of three reasons: a missing boolean capability tag
+ * gate, which refuses for one of five reasons: a node blocked for new placed work
+ * ({@see placementBlocked()}, HIL-2778), a node whose placement mode is not confirmed
+ * ({@see placementModeUnknown()}, HIL-2778), a missing boolean capability tag
  * ({@see unmetCapabilities()}), a node that declares no capacity and so accepts no placed work
  * ({@see noDeclaredCapacity()}, HIL-445), or too little free capacity for the agent's cost
  * ({@see insufficientCapacity()}, HIL-448) — the mandatory slot every placed agent costs among
@@ -29,6 +31,40 @@ class PlacementCapabilityException extends ClusterException
     public function __construct(string $message, public readonly PlacementRefusal $refusal)
     {
         parent::__construct($message);
+    }
+
+    /**
+     * Builds an exception for a node confirmed to be blocked, which takes no new placed work until
+     * its block is lifted.
+     *
+     * @param string $nodeId Target node id
+     * @param string $agentId Agent id that could not be placed
+     * @return self Capability exception
+     */
+    public static function placementBlocked(string $nodeId, string $agentId): self
+    {
+        return new self(sprintf(
+            "Cannot place agent '%s' on node '%s': the node is blocked for new placements",
+            $agentId,
+            $nodeId,
+        ), PlacementRefusal::placementBlocked($nodeId));
+    }
+
+    /**
+     * Builds an exception for a node whose placement mode the reader has no confirmation of, which
+     * is refused exactly because it might be blocked.
+     *
+     * @param string $nodeId Target node id
+     * @param string $agentId Agent id that could not be placed
+     * @return self Capability exception
+     */
+    public static function placementModeUnknown(string $nodeId, string $agentId): self
+    {
+        return new self(sprintf(
+            "Cannot place agent '%s' on node '%s': the node's placement mode is not confirmed, so it accepts no new placed work",
+            $agentId,
+            $nodeId,
+        ), PlacementRefusal::placementModeUnknown($nodeId));
     }
 
     /**

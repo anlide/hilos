@@ -21,6 +21,7 @@ use Hilos\Cluster\Peer\PeerServer;
 use Hilos\Cluster\Peer\Request\PeerRequestOutcome;
 use Hilos\Cluster\Peer\Request\PeerRequestReply;
 use Hilos\Cluster\Peer\Session\PeerNodeSession;
+use Hilos\Cluster\Placement\NodePlacementReading;
 use Hilos\Cluster\Placement\PlacementRecovery;
 use Hilos\Cluster\Placement\PlacementId;
 use Hilos\Constants\TimeConstants;
@@ -315,6 +316,7 @@ final class ClusterPlacementRequestTest extends TestCase
         $mesh = $this->createStub(PlacementMesh::class);
         $mesh->method('onlineNodeIds')->willReturn(['host']);
         $mesh->method('nodeCapabilities')->willReturn(['worker', self::SLOTS]);
+        $mesh->method('nodePlacementReading')->willReturn(NodePlacementReading::Open);
         $orders = [];
         $mesh->method('request')->willReturnCallback(static function (string $node, PeerPlaceAgentDTO $frame) use (&$orders, $stage): void {
             $orders[] = $frame->agentIndex;

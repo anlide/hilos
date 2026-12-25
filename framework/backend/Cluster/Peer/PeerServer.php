@@ -157,6 +157,7 @@ use Hilos\Cluster\Placement\NodePlacementModeControl;
 use Hilos\Cluster\Placement\NodePlacementModeMesh;
 use Hilos\Cluster\Placement\NodePlacementModeState;
 use Hilos\Cluster\Placement\NodePlacementModeStore;
+use Hilos\Cluster\Placement\NodePlacementReading;
 use Hilos\Cluster\Placement\PlacementMesh;
 use Hilos\Cluster\Probe\AddresseeProbeAgent;
 use Hilos\Cluster\Probe\ClusterProbe;
@@ -3960,6 +3961,7 @@ final class PeerServer extends AbstractTlsServer implements
      * versions - the lost change may have been the mode - or an announced leave. A node that comes
      * back after its leave on the same session sends no second snapshot, so the statement returns
      * from the picture already held. The end of the session is not told here ({@see self::departNode()}).
+     * A statement that makes the node open to new placed work also wakes the work that waits for a node.
      *
      * @param PeerNodeSession $held Session of the node; one that is no longer current changes nothing
      */
@@ -3970,11 +3972,27 @@ final class PeerServer extends AbstractTlsServer implements
             return;
         }
         $stated = $held->announcedLeave ? null : $this->membershipTopic->freshPlacementOf($held);
+        $before = $registry->placementReading($held->nodeId);
         $changed = $stated === null
             ? $registry->withdrawPlacementStatement($held->nodeId)
             : $registry->notePlacementMode($held->nodeId, $stated->mode, $stated->revision, microtime(true));
         if ($changed) {
             $this->notifyRecordChanged($registry, $held->nodeId);
+            $this->wakePlacementOnceOpen($held->nodeId, $before);
+        }
+    }
+
+    /**
+     * Tells placement that a node became open to new placed work. A node that read open before, and one that
+     * does not read open now, tell nothing.
+     *
+     * @param string $nodeId Node whose placement mode or its confirmation may have changed
+     * @param NodePlacementReading $before What the registry answered about the node before that
+     */
+    private function wakePlacementOnceOpen(string $nodeId, NodePlacementReading $before): void
+    {
+        if ($before !== NodePlacementReading::Open && $this->nodePlacementReading($nodeId) === NodePlacementReading::Open) {
+            $this->placement?->notePlacementOpen($nodeId, self::monotonicNow());
         }
     }
 
@@ -4446,7 +4464,8 @@ final class PeerServer extends AbstractTlsServer implements
 
     /**
      * Carries the order out on this node and announces the mode, then tells the outcome. An entropy refusal of
-     * the announcement goes on up to stop the node, after the outcome was told.
+     * the announcement goes on up to stop the node, after the outcome was told. Work waiting for a node is woken
+     * last, when the order opened this one, so that nothing about it can change or withhold the outcome.
      *
      * @param PeerPlacementModeDTO $order Mode, revision and authority term of the order
      * @param Closure(PeerRequestOutcome): void $onOutcome Told once, inside this call
@@ -4454,12 +4473,14 @@ final class PeerServer extends AbstractTlsServer implements
      */
     public function applyPlacementModeOrder(PeerPlacementModeDTO $order, Closure $onOutcome): void
     {
+        $before = $this->nodePlacementReading($this->localIdentity->nodeId);
         $outcome = $this->carryOutPlacementMode($order, $this->localIdentity->nodeId);
         try {
             $this->announcePlacementMode();
         } finally {
             $onOutcome($outcome);
         }
+        $this->wakePlacementOnceOpen($this->localIdentity->nodeId, $before);
     }
 
     /**
@@ -11445,6 +11466,18 @@ final class PeerServer extends AbstractTlsServer implements
         }
 
         return null;
+    }
+
+    /**
+     * Returns the confirmed placement mode of a node from the registry. A registry hiccup reads as
+     * Unknown, so the node takes no new placed work until the registry answers.
+     *
+     * @param string $nodeId Node id to look up
+     * @return NodePlacementReading Confirmed placement mode, or Unknown without a confirmation
+     */
+    public function nodePlacementReading(string $nodeId): NodePlacementReading
+    {
+        return $this->registry()?->placementReading($nodeId) ?? NodePlacementReading::Unknown;
     }
 
     /**

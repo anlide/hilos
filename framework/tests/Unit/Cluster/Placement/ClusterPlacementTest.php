@@ -10,6 +10,7 @@ use Hilos\Cluster\Peer\Topic\HostedAgentFailureKey;
 use Hilos\Cluster\Peer\Topic\HostedAgentsChange;
 use Hilos\Cluster\Peer\Topic\HostedAgentsPicture;
 use Hilos\Cluster\Peer\DTO\PeerTopicChangeDTO;
+use Hilos\Cluster\Placement\NodePlacementReading;
 use Hilos\Cluster\Placement\PlacementDuty;
 use Hilos\Cluster\Placement\PlacementId;
 use Hilos\Cluster\NodeIdentity;
@@ -426,6 +427,35 @@ final class ClusterPlacementTest extends TestCase
 
         $placement->noteAgentStarted('render', '9', placementId: $placement->localPlacementId('render:9'));
         $this->assertCount(1, $mesh->sent, 'Nothing was deferred, so no later start answers the refused frame');
+    }
+
+    /**
+     * The node end of a placement block (HIL-2778): the order was sent before the leader heard of the
+     * block, and the node answers it with the refusal instead of a start.
+     */
+    public function testABlockedNodeAnswersAPlaceFrameWithItsBlockAndHoldsNothing(): void
+    {
+        $mesh = new FakePlacementMesh(['slave' => ['slots=1']], linked: ['leader']);
+        $mesh->placementReadings['slave'] = NodePlacementReading::Blocked;
+        $executor = new FakePlacementExecutor();
+        $executor->waitsForWorker = true;
+        $placement = new ClusterPlacement('slave', $mesh, $executor);
+
+        $mesh->receivePlaceRequest($placement, 'leader', new PeerPlaceAgentDTO('render', '9', new PlacementId('leader', 0, 1)));
+
+        $this->assertSame([], $executor->executed);
+        $this->assertCount(1, $mesh->sent);
+        [$nodeId, $frame] = $mesh->sent[0];
+        $this->assertSame('leader', $nodeId);
+        $this->assertInstanceOf(PeerAgentStatusDTO::class, $frame);
+        $this->assertSame(PlacementState::Failed, $frame->state);
+        $this->assertSame([['slave', PlacementRefusalCode::PlacementBlocked]], $this->refusalCodes($frame->refusals));
+
+        $mesh->placementReadings['slave'] = NodePlacementReading::Open;
+        $mesh->receivePlaceRequest($placement, 'leader', new PeerPlaceAgentDTO('render', '10', new PlacementId('leader', 0, 2)));
+
+        $this->assertSame([['render', '10']], $executor->executed, 'The refused order took no part of the only slot');
+        $this->assertCount(1, $mesh->sent, 'render:10 waits for its worker');
     }
 
     public function testTheNodeGateRefusesAMissingTagAndAMissingDeclaration(): void
@@ -982,6 +1012,36 @@ final class ClusterPlacementTest extends TestCase
         $this->assertCount(1, $mesh->sent, 'One place frame, for the agent lost with node-c');
         [$nodeId, $frame] = $mesh->sent[0];
         $this->assertSame('node-d', $nodeId, 'The agent lost with node-c is re-placed onto the surviving node');
+        $this->assertInstanceOf(PeerPlaceAgentDTO::class, $frame);
+        $this->assertSame('node-d', $placement->registry()->get('render:9')?->nodeId);
+    }
+
+    /** The survivor with the most room is under a placement block, so the lost agent goes to the other one (HIL-2778). */
+    public function testFailoverPassesOverABlockedSurvivor(): void
+    {
+        $mesh = new FakePlacementMesh(
+            capabilities: ['node-b' => ['gpu', self::SLOTS], 'node-c' => ['gpu', 'slots=100'], 'node-d' => ['gpu', self::SLOTS]],
+            linked: ['node-b', 'node-c', 'node-d'],
+            online: [self::SELF, 'node-b', 'node-c', 'node-d'],
+        );
+        $placement = new ClusterPlacement(self::SELF, $mesh, new FakePlacementExecutor(['gpu']), null, failoverGraceMs: 500);
+        PlacementTopicsFixture::forPlacement($placement);
+        $placement->onBecameLeader(1000.0);
+        FakePlacementMesh::hosted($placement, 'node-b', new HostedAgentsPicture([new PeerPlacedAgentEntry('render', '9')], null));
+        FakePlacementMesh::hosted($placement, 'node-c', new HostedAgentsPicture([], null));
+        FakePlacementMesh::hosted($placement, 'node-d', new HostedAgentsPicture([], null));
+        $placement->tick(1000.0);
+        $mesh->online = [self::SELF, 'node-c', 'node-d'];
+        $this->assertSame('node-c', $placement->bestNodeFor('render', '9'), 'Open, node-c is the better survivor');
+        $mesh->placementReadings['node-c'] = NodePlacementReading::Blocked;
+        $mesh->sent = [];
+
+        $placement->noteNodeOffline('node-b', 1000.0);
+        $placement->tick(1000.6);
+
+        $this->assertCount(1, $mesh->sent);
+        [$nodeId, $frame] = $mesh->sent[0];
+        $this->assertSame('node-d', $nodeId);
         $this->assertInstanceOf(PeerPlaceAgentDTO::class, $frame);
         $this->assertSame('node-d', $placement->registry()->get('render:9')?->nodeId);
     }
@@ -4204,6 +4264,134 @@ final class ClusterPlacementTest extends TestCase
         $this->assertCount(2, $placement->registry()->all(), 'One hosted row and exactly one waiting row');
     }
 
+    /** Each node is the best one left until its own mode takes it out, so either reading alone would show (HIL-2778). */
+    public function testThePolicyPassesOverABlockedAndAnUnconfirmedNode(): void
+    {
+        [$placement, $mesh] = $this->leaderOfThreeOpenNodes();
+        $this->assertSame('node-b', $placement->bestNodeFor('render', '9'));
+        $mesh->placementReadings['node-b'] = NodePlacementReading::Blocked;
+        $this->assertSame('node-c', $placement->bestNodeFor('render', '9'));
+        $mesh->placementReadings['node-c'] = NodePlacementReading::Unknown;
+
+        $this->assertSame('node-d', $placement->placeAgentOnBestNode('render', '9'));
+
+        $this->assertSame('node-d', $placement->registry()->get('render:9')?->nodeId);
+        $this->assertSame(['node-d'], array_column($mesh->sent, 0));
+        $this->assertInstanceOf(PeerPlaceAgentDTO::class, $mesh->sent[0][1]);
+    }
+
+    public function testNoOpenNodeKeepsEveryBlockAndOneWaitingRecord(): void
+    {
+        [$placement, $mesh] = $this->leaderOfThreeOpenNodes();
+        foreach ([self::SELF, 'node-b', 'node-c', 'node-d'] as $nodeId) {
+            $mesh->placementReadings[$nodeId] = NodePlacementReading::Blocked;
+        }
+
+        $this->assertNull($placement->placeAgentOnBestNode('render', '9'));
+
+        $this->assertSame([], $mesh->sent);
+        $this->assertCount(1, $placement->registry()->all());
+        $record = $placement->registry()->get('render:9');
+        $this->assertSame(PlacementState::Unplaced, $record?->state);
+        $this->assertNull($record->nodeId);
+        $this->assertSame('no capable and online node fits the agent', $record->reason);
+        $this->assertSame([
+            [self::SELF, PlacementRefusalCode::PlacementBlocked],
+            ['node-b', PlacementRefusalCode::PlacementBlocked],
+            ['node-c', PlacementRefusalCode::PlacementBlocked],
+            ['node-d', PlacementRefusalCode::PlacementBlocked],
+        ], $this->refusalCodes($record->refusals));
+    }
+
+    /** An address does not pass a placement block: a running agent stays where it is, a new one waits (HIL-2778). */
+    public function testANamedNodeUnderABlockIsRefusedAndOnlyAnUnplacedAgentIsLeftWaiting(): void
+    {
+        [$placement, $mesh] = $this->leaderOfThreeOpenNodes();
+        $running = new PlacementRecord('render', '1', 'node-c', PlacementState::Started);
+        $placement->registry()->put($running);
+        $mesh->placementReadings['node-b'] = NodePlacementReading::Blocked;
+
+        foreach (['1', '9'] as $index) {
+            try {
+                $placement->placeAgentOnNode('render', $index, 'node-b');
+                $this->fail('A blocked node takes no new placed work, named or not');
+            } catch (PlacementCapabilityException $refused) {
+                $this->assertSame([['node-b', PlacementRefusalCode::PlacementBlocked]], $this->refusalCodes([$refused->refusal]));
+            }
+        }
+
+        $this->assertSame([], $mesh->sent);
+        $this->assertSame($running, $placement->registry()->get('render:1'));
+        $waiting = $placement->registry()->get('render:9');
+        $this->assertSame(PlacementState::Unplaced, $waiting?->state);
+        $this->assertNull($waiting->nodeId);
+        $this->assertSame([['node-b', PlacementRefusalCode::PlacementBlocked]], $this->refusalCodes($waiting->refusals));
+    }
+
+    /** The node closed after the leader had chosen it: its refusal frees the slot, and the ordinary retry finds the open node (HIL-2778). */
+    public function testAnOrderRefusedByABlockIsRetriedOnAnOpenNodeAfterTheFullInterval(): void
+    {
+        $mesh = new FakePlacementMesh(
+            ['node-b' => ['slots=1'], 'node-c' => [self::SLOTS]], linked: ['node-b', 'node-c'], online: [self::SELF, 'node-b', 'node-c'],
+        );
+        $mesh->placementReadings['node-c'] = NodePlacementReading::Blocked;
+        $placement = new ClusterPlacement(self::SELF, $mesh, new FakePlacementExecutor());
+        PlacementTopicsFixture::forPlacement($placement);
+        $placement->onBecameLeader(1000.0);
+        FakePlacementMesh::hosted($placement, 'node-b', new HostedAgentsPicture([], null));
+        FakePlacementMesh::hosted($placement, 'node-c', new HostedAgentsPicture([], null));
+        $placement->tick(1000.0);
+        new ReflectionProperty($placement, 'tickNow')->setValue($placement, 1000.0);
+        $this->assertSame('node-b', $placement->placeAgentOnBestNode('render', '9'));
+        $this->assertNull($placement->bestNodeFor('render', '10'), 'The order on its way holds the only slot');
+
+        $refusal = PlacementRefusal::placementBlocked('node-b');
+        FakePlacementMesh::status($placement, 'node-b', PeerAgentStatusDTO::failed('render', '9', 'closed', [$refusal]));
+
+        $failed = $placement->registry()->get('render:9');
+        $this->assertSame(PlacementState::Failed, $failed?->state);
+        $this->assertSame([$refusal], $failed->refusals);
+        $this->assertSame('node-b', $placement->bestNodeFor('render', '10'), 'The failed order holds no slot');
+
+        $mesh->placementReadings = ['node-b' => NodePlacementReading::Blocked];
+        $mesh->sent = [];
+        $placement->tick(1004.999);
+        $this->assertSame([], $mesh->sent);
+        $placement->tick(1005.0);
+        $this->assertSame(['node-c'], array_column($mesh->sent, 0));
+        $this->assertInstanceOf(PeerPlaceAgentDTO::class, $mesh->sent[0][1]);
+        $this->assertSame('node-c', $placement->registry()->get('render:9')?->nodeId);
+    }
+
+    /** A placement block concerns new work only: what the node runs stays there while a waiting agent is refused (HIL-2778). */
+    public function testABlockDoesNotTouchTheAgentsTheNodeRuns(): void
+    {
+        [$placement, $mesh] = $this->leaderOfThreeOpenNodes();
+        $running = [];
+        foreach (['1', '2'] as $index) {
+            $running[$index] = new PlacementRecord('render', $index, 'node-b', PlacementState::Started);
+            $placement->registry()->put($running[$index]);
+        }
+        foreach (['node-b', 'node-c', 'node-d'] as $nodeId) {
+            $mesh->placementReadings[$nodeId] = NodePlacementReading::Blocked;
+        }
+        $placement->registry()->put(new PlacementRecord('render', '9', null, PlacementState::Unplaced, 'not asked yet'));
+
+        foreach ([1001.0, 1006.0, 1020.0] as $now) {
+            $placement->tick($now);
+        }
+
+        $this->assertSame(
+            ['node-b', PlacementRefusalCode::PlacementBlocked],
+            $this->refusalCodes($placement->registry()->get('render:9')->refusals)[1],
+            'The passes did read the block of node-b',
+        );
+        $this->assertSame([], $mesh->sent, 'No Stop, and no order to a blocked node');
+        foreach ($running as $index => $record) {
+            $this->assertSame($record, $placement->registry()->get('render:' . $index));
+        }
+    }
+
     public function testNoOnlineNodeIsNotReadAsAShortage(): void
     {
         $mesh = new FakePlacementMesh(capabilities: [], online: []);
@@ -4569,6 +4757,29 @@ final class ClusterPlacementTest extends TestCase
     }
 
     /**
+     * Builds a leader without room of its own and three open nodes, node-b the best of them and node-d the last.
+     *
+     * @return array{0: ClusterPlacement, 1: FakePlacementMesh} Leader and its mesh
+     */
+    private function leaderOfThreeOpenNodes(): array
+    {
+        $mesh = new FakePlacementMesh(
+            capabilities: ['node-b' => ['slots=100'], 'node-c' => ['slots=50'], 'node-d' => [self::SLOTS]],
+            linked: ['node-b', 'node-c', 'node-d'],
+            online: [self::SELF, 'node-b', 'node-c', 'node-d'],
+        );
+        $placement = new ClusterPlacement(self::SELF, $mesh, new FakePlacementExecutor());
+        PlacementTopicsFixture::forPlacement($placement);
+        $placement->onBecameLeader(1000.0);
+        foreach (['node-b', 'node-c', 'node-d'] as $nodeId) {
+            FakePlacementMesh::hosted($placement, $nodeId, new HostedAgentsPicture([], null));
+        }
+        $placement->tick(1000.0);
+
+        return [$placement, $mesh];
+    }
+
+    /**
      * Builds a leader that has sent 'render:9' to node-b and waits for its status.
      *
      * @return array{0: ClusterPlacement, 1: FakePlacementMesh} Leader and its mesh
@@ -4754,6 +4965,9 @@ final class FakePlacementMesh implements PlacementMesh
     /** @var array<string, list<string>> Advertised capabilities keyed by node id */
     public array $capabilities;
 
+    /** @var array<string, NodePlacementReading> Placement mode read of a node, by node id; a node not named here is open */
+    public array $placementReadings = [];
+
     /** @var list<string> Node ids a link exists to (sendToNode succeeds) */
     public array $linked;
 
@@ -4813,6 +5027,11 @@ final class FakePlacementMesh implements PlacementMesh
     public function nodeCapabilities(string $nodeId): ?array
     {
         return $this->capabilities[$nodeId] ?? null;
+    }
+
+    public function nodePlacementReading(string $nodeId): NodePlacementReading
+    {
+        return $this->placementReadings[$nodeId] ?? NodePlacementReading::Open;
     }
 
     public function onlineNodeIds(): array

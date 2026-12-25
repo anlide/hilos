@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Unit;
 
+use Hilos\Cluster\Placement\NodePlacementReading;
 use Hilos\Cluster\Placement\PlacementId;
 use Hilos\Core\Agent\Daemon\AgentStartSink;
 use Closure;
@@ -594,6 +595,11 @@ final class WorkerDeathTestPlacementMesh implements PlacementMesh
     public function nodeCapabilities(string $nodeId): ?array
     {
         return ['slots=10'];
+    }
+
+    public function nodePlacementReading(string $nodeId): NodePlacementReading
+    {
+        return NodePlacementReading::Open;
     }
 
     public function onlineNodeIds(): array

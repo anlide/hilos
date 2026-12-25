@@ -10,6 +10,7 @@ use Hilos\Cluster\Connections\ClusterClientLocation;
 use Hilos\Cluster\Peer\Topic\ConnectionsChange;
 use Hilos\Cluster\Peer\Topic\ConnectionsOrderKind;
 use Hilos\Cluster\Peer\Topic\ConnectionsPicture;
+use Hilos\Cluster\Placement\NodePlacementReading;
 use Hilos\Cluster\Placement\PlacementId;
 use Hilos\Tests\Fixtures\SignalDispatcherFixture;
 use Hilos\Core\Daemon\SignalDispatch;
@@ -3022,6 +3023,7 @@ final class RtSyncStreamTransportTest extends TestCase
             $socket = $there->getSocket();
             $mesh = $this->createStub(PlacementMesh::class);
             $mesh->method('nodeCapabilities')->willReturn(['slots=10']);
+            $mesh->method('nodePlacementReading')->willReturn(NodePlacementReading::Open);
             $mesh->method('onlineNodeIds')->willReturn(['node-a']);
             $executor = $this->createStub(PlacementExecutor::class);
             $executor->method('placementProfile')->willReturn(ResourceProfile::none());

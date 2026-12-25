@@ -11,9 +11,11 @@ use Hilos\Cluster\Peer\DTO\PeerPlacementRequestDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlacementVerdictDTO;
 use Hilos\Cluster\Placement\BestFitPlacementPolicy;
 use Hilos\Cluster\Placement\ClusterPlacement;
+use Hilos\Cluster\Placement\NodePlacementReading;
 use Hilos\Cluster\Placement\PlacementCandidate;
 use Hilos\Cluster\Placement\PlacementPolicy;
 use Hilos\Cluster\Placement\PlacementRecord;
+use Hilos\Cluster\Placement\PlacementRefusal;
 use Hilos\Cluster\Placement\PlacementRefusalCode;
 use Hilos\Cluster\Placement\PlacementState;
 use Hilos\Cluster\Placement\ResourceProfile;
@@ -237,6 +239,88 @@ final class ClusterPlacementRetryTest extends TestCase
         $this->assertSame(PlacementState::Started, $placement->registry()->get('render:1')?->state);
     }
 
+    public function testAnOpenedNodeWakesUnplacedAndDoesNoPlacementInTheCallback(): void
+    {
+        $log = tempnam(sys_get_temp_dir(), 'hil2778-');
+        Logger::setLogFile($log);
+        [$placement, $mesh, , $policy] = $this->waiting(['1'], blocked: ['leader', 'reporter']);
+        $mesh->capabilities['leader'] = ['slots=10'];
+        $mesh->placementReadings = [];
+
+        $placement->notePlacementOpen('leader', 1001.0);
+
+        $this->assertSame(1, $policy->attempts);
+        $this->assertSame(PlacementState::Unplaced, $placement->registry()->get('render:1')?->state);
+        $placement->tick(1001.0);
+        $this->assertSame(2, $policy->attempts);
+        $this->assertSame(PlacementState::Started, $placement->registry()->get('render:1')?->state);
+        $lines = file_get_contents($log);
+        $this->assertSame(1, substr_count($lines, "Placement waiting: 'render:1'"));
+        $this->assertSame(1, substr_count($lines, "Placement retry: 'render:1' trigger=placement_open"));
+        unlink($log);
+    }
+
+    public function testFailedKeepsFiveSecondsAcrossAnOpenedNode(): void
+    {
+        [$placement, $mesh, , $policy] = $this->waiting(['1'], fail: true);
+        $this->assertSame(PlacementState::Failed, $placement->registry()->get('render:1')?->state);
+        $mesh->capabilities['leader'] = ['slots=10'];
+        $placement->notePlacementOpen('leader', 1001.0);
+        $placement->tick(1001.0);
+        $placement->tick(1004.999);
+        $this->assertSame(1, $policy->attempts);
+        $placement->tick(1005.0);
+        $this->assertSame(2, $policy->attempts);
+        $this->assertSame(PlacementState::Started, $placement->registry()->get('render:1')?->state);
+    }
+
+    /** Waking a record that has no retry yet writes its waiting line, so a silent log shows that nothing was woken. */
+    public function testAnOpenedNodeWakesNothingOnANodeThatDoesNotLead(): void
+    {
+        $log = tempnam(sys_get_temp_dir(), 'hil2778-');
+        Logger::setLogFile($log);
+        $policy = new RetryTestPolicy();
+        $follower = new ClusterPlacement('leader', new FakePlacementMesh(['leader' => ['slots=10']], online: ['leader']),
+            new FakePlacementExecutor(), policy: $policy);
+        $waiting = new PlacementRecord('render', '1', null, PlacementState::Unplaced, 'no nodes');
+        $follower->registry()->put($waiting);
+
+        $follower->notePlacementOpen('leader', 1001.0);
+        $follower->tick(1100.0);
+
+        $this->assertSame(0, $policy->attempts);
+        $this->assertSame($waiting, $follower->registry()->get('render:1'));
+        $this->assertSame('', file_get_contents($log));
+        unlink($log);
+    }
+
+    public function testThePeriodicRetryUnderAStandingBlockKeepsTheDiagnosisAndTheOneWaitingLine(): void
+    {
+        $log = tempnam(sys_get_temp_dir(), 'hil2778-');
+        Logger::setLogFile($log);
+        [$placement, $mesh, , $policy] = $this->waiting(['1'], blocked: ['leader', 'reporter']);
+        $mesh->capabilities = ['leader' => ['slots=10'], 'reporter' => ['slots=10']];
+        $diagnosis = static fn (): array => array_map(
+            static fn (PlacementRefusal $refusal): array => [$refusal->nodeId, $refusal->reasonCode],
+            $placement->registry()->get('render:1')->refusals,
+        );
+        $blocked = [['leader', PlacementRefusalCode::PlacementBlocked], ['reporter', PlacementRefusalCode::PlacementBlocked]];
+        $this->assertSame($blocked, $diagnosis());
+
+        foreach ([1005.0, 1010.0] as $retry => $now) {
+            $placement->tick($now);
+            $this->assertSame($retry + 2, $policy->attempts);
+            $this->assertSame(PlacementState::Unplaced, $placement->registry()->get('render:1')?->state);
+            $this->assertSame('no capable and online node fits the agent', $placement->registry()->get('render:1')?->reason);
+            $this->assertSame($blocked, $diagnosis());
+        }
+
+        $lines = file_get_contents($log);
+        $this->assertSame(1, substr_count($lines, "Placement waiting: 'render:1'"));
+        $this->assertSame(2, substr_count($lines, "Placement retry: 'render:1' trigger=periodic"));
+        unlink($log);
+    }
+
     public function testReleasingAReservationWakesUnplacedBeforeThePeriodicDeadline(): void
     {
         [$placement, $mesh, , $policy] = $this->waiting(['1']);
@@ -413,11 +497,13 @@ final class ClusterPlacementRetryTest extends TestCase
      * @param list<?string> $indexes Agent indexes, including singleton null
      * @param bool $fail Whether the first selection throws before any host is chosen
      * @param float $now Explicit origin of the initial attempts
+     * @param list<string> $blocked Nodes under a placement block during those attempts
      * @return array{ClusterPlacement, FakePlacementMesh, FakePlacementExecutor, RetryTestPolicy} Driven coordinator and ports
      */
-    private function waiting(array $indexes, bool $fail = false, float $now = 1000.0): array
+    private function waiting(array $indexes, bool $fail = false, float $now = 1000.0, array $blocked = []): array
     {
         $mesh = new FakePlacementMesh(['leader' => [], 'reporter' => []], linked: ['reporter'], online: ['leader', 'reporter']);
+        $mesh->placementReadings = array_fill_keys($blocked, NodePlacementReading::Blocked);
         $executor = new FakePlacementExecutor();
         $policy = new RetryTestPolicy();
         $policy->throwNext = $fail;

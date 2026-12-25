@@ -9,6 +9,7 @@ use Hilos\Cluster\Peer\Topic\HostedAgentsPicture;
 use Hilos\Cluster\Peer\Topic\PeerTopicName;
 use Hilos\Cluster\Peer\Topic\PlacementView;
 use Hilos\Cluster\Peer\Request\PeerRequestReply;
+use Hilos\Cluster\Placement\NodePlacementReading;
 use Hilos\Cluster\Placement\PlacementId;
 use Hilos\Core\Agent\Daemon\AgentStartSink;
 use Hilos\Core\Agent\Exception\AgentNotLinkedToWorkerException;
@@ -37,6 +38,7 @@ use Hilos\Cluster\Placement\PlacementDuty;
 use Hilos\Cluster\Placement\PlacementExecutor;
 use Hilos\Cluster\Placement\PlacementMesh;
 use Hilos\Cluster\Placement\PlacementRecord;
+use Hilos\Cluster\Placement\PlacementRefusalCode;
 use Hilos\Cluster\Placement\PlacementState;
 use Hilos\Cluster\Placement\PlacementTimer;
 use Hilos\Cluster\Placement\ResourceProfile;
@@ -684,6 +686,44 @@ final class ClusterPlacementEventLoopTest extends TestCase
         self::assertSame($nested, $placement->registry()->get('render:9'));
         self::assertSame($refusals, $placement->placementRefusals());
         self::assertSame($retry, new ReflectionProperty($placement, 'retryAt')->getValue($placement));
+    }
+
+    /**
+     * The host came back without the agent and with its mode unconfirmed, so its return is spent for the agent and
+     * a later join does not offer it again. The opened host does, whichever fact joins its wake in the queue (HIL-2778).
+     */
+    public function testAJoinQueuedAfterAnOpenedNodeDoesNotNarrowItsWake(): void
+    {
+        $mesh = new FakePlacementMesh(['lost' => ['slots=10']], linked: ['lost'], online: ['leader', 'lost']);
+        $mesh->placementReadings['lost'] = NodePlacementReading::Unknown;
+        $placement = $this->owner(new ClusterPlacement('leader', $mesh, new NativePlacementExecutor()));
+        new PlacementTopicsFixture('leader', $placement, rejoinStops: true);
+        $placement->onBecameLeader(10.0, 2);
+        $clock = new ReflectionProperty($placement, 'tickNow');
+        $clock->setValue($placement, 10.0);
+        $placement->attachEventLoop($this->loop);
+        $placement->registry()->put(
+            new PlacementRecord('render', '9', 'lost', PlacementState::Started, placementId: new PlacementId('former', 1, 21)),
+        );
+        $this->openReturningHost($placement, 'lost', 10.0);
+        FakePlacementMesh::hosted($placement, 'lost', new HostedAgentsPicture([], null));
+        $placement->dispatchReady();
+        $waiting = $placement->registry()->get('render:9');
+        self::assertSame(PlacementState::Unplaced, $waiting?->state);
+        self::assertSame(PlacementRefusalCode::PlacementModeUnknown, $waiting->refusals[1]->reasonCode);
+
+        $clock->setValue($placement, 11.0);
+        $mesh->placementReadings['lost'] = NodePlacementReading::Open;
+        $placement->notePlacementOpen('lost', 11.0);
+        $placement->noteNodeOnline('lost', 11.0);
+        for ($pass = 0; $pass < 5 && $placement->hasReadyWork(); ++$pass) {
+            $placement->dispatchReady();
+            $this->loop->tick();
+        }
+
+        $placed = $placement->registry()->get('render:9');
+        self::assertSame(PlacementState::Placing, $placed?->state);
+        self::assertSame('lost', $placed->nodeId);
     }
 
     public function testCapacityAdvancesOnlyUnplacedAndKeepsTheOriginalFailedDeadline(): void
@@ -2186,6 +2226,11 @@ final class NativePlacementMesh implements PlacementMesh
     public function nodeCapabilities(string $nodeId): ?array
     {
         return $this->capabilities[$nodeId] ?? null;
+    }
+
+    public function nodePlacementReading(string $nodeId): NodePlacementReading
+    {
+        return NodePlacementReading::Open;
     }
 
     public function onlineNodeIds(): array

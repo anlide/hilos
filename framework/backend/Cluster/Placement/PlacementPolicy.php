@@ -28,11 +28,12 @@ interface PlacementPolicy
      * Chooses the node best suited to host an agent, or null when none is a fit.
      *
      * The implementation is the arbiter of both the hard gate and the ranking among the
-     * candidates that clear it. The gate is {@see PlacementCandidate::accepts()} — the same one a
-     * placement that names its node passes — so a policy that skips it would pick a node the
+     * candidates that clear it. The gate is {@see PlacementCandidate::accepts()} — the node's
+     * placement mode (HIL-2778), the agent's tags, a declared capacity and free room, the same gate
+     * a placement that names its node passes — so a policy that skips it would pick a node the
      * placement then refuses. The choice must be deterministic so re-elections and repeated
      * calls converge on the same node — "deterministic" means a function of the candidates,
-     * whose occupancy changes as agents land, not the same node every time.
+     * whose occupancy and mode change over time, not the same node every time.
      *
      * @param list<string> $requiredTags Boolean capability tags the agent must have
      * @param ResourceProfile $cost Resource cost of the agent

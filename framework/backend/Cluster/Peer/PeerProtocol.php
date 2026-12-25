@@ -85,11 +85,12 @@ namespace Hilos\Cluster\Peer;
  *      that node. Only relayGranted allows the first worker IPC byte. A relayRefused ends the attempt.
  * 60 — membership carries the owner's placement mode; peer_placement_mode orders a change of it, with
  *      peer_placement_mode_status nested in the outcome (HIL-2777).
+ * 61 — a placement refusal can name placement_blocked or placement_mode_unknown (HIL-2778).
  */
 final class PeerProtocol
 {
     /** @var int Current peer wire-protocol version */
-    public const int VERSION = 60;
+    public const int VERSION = 61;
 
     /**
      * Reports whether a remote-declared protocol version can share this channel.

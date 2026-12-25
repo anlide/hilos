@@ -50,6 +50,7 @@ use Hilos\Cluster\Peer\PeerServer;
 use Hilos\Cluster\Peer\Request\PeerRequestOutcome;
 use Hilos\Cluster\Peer\Session\PeerSessionEndReason;
 use Hilos\Cluster\Placement\ClusterPlacement;
+use Hilos\Cluster\Placement\NodePlacementReading;
 use Hilos\Cluster\Placement\PlacementExecutor;
 use Hilos\Cluster\Placement\PlacementMesh;
 use Hilos\Cluster\Placement\PlacementId;
@@ -521,6 +522,7 @@ final class PeerRequestOutcomeTest extends TestCase
         $sender = $this->network->server('a');
         $mesh = $this->createStub(PlacementMesh::class);
         $mesh->method('nodeCapabilities')->willReturn(['slots=10']);
+        $mesh->method('nodePlacementReading')->willReturn(NodePlacementReading::Open);
         $mesh->method('onlineNodeIds')->willReturn(['a', 'b']);
         $mesh->method('afterRtWritesAnswered')->willReturnCallback(static fn (Closure $then) => $then());
         $mesh->method('request')->willReturnCallback($sender->request(...));
@@ -609,6 +611,7 @@ final class PeerRequestOutcomeTest extends TestCase
         $receiver = $this->network->server('b');
         $mesh = $this->createStub(PlacementMesh::class);
         $mesh->method('nodeCapabilities')->willReturn(['slots=10']);
+        $mesh->method('nodePlacementReading')->willReturn(NodePlacementReading::Open);
         $mesh->method('onlineNodeIds')->willReturn(['a', 'b']);
         $mesh->method('request')->willReturnCallback($sender->request(...));
         $leader = new ClusterPlacement('a', $mesh, new FakePlacementExecutor());
@@ -717,6 +720,7 @@ final class PeerRequestOutcomeTest extends TestCase
         $receiver = $this->network->server('b');
         $mesh = $this->createStub(PlacementMesh::class);
         $mesh->method('nodeCapabilities')->willReturnMap([['a', []], ['b', ['slots=10']]]);
+        $mesh->method('nodePlacementReading')->willReturn(NodePlacementReading::Open);
         $mesh->method('onlineNodeIds')->willReturn(['a', 'b']);
         $mesh->method('request')->willReturnCallback($sender->request(...));
         $leader = new ClusterPlacement('a', $mesh, new FakePlacementExecutor());
@@ -821,6 +825,7 @@ final class PeerRequestOutcomeTest extends TestCase
         $receiver = $this->network->server('b');
         $mesh = $this->createStub(PlacementMesh::class);
         $mesh->method('nodeCapabilities')->willReturn(['slots=10']);
+        $mesh->method('nodePlacementReading')->willReturn(NodePlacementReading::Open);
         $mesh->method('onlineNodeIds')->willReturn(['a', 'b']);
         $mesh->method('request')->willReturnCallback($sender->request(...));
         $leader = new ClusterPlacement('a', $mesh, new FakePlacementExecutor());
@@ -947,6 +952,7 @@ final class PeerRequestOutcomeTest extends TestCase
         $sender = $this->network->server('a');
         $mesh = $this->createStub(PlacementMesh::class);
         $mesh->method('nodeCapabilities')->willReturn(['slots=10']);
+        $mesh->method('nodePlacementReading')->willReturn(NodePlacementReading::Open);
         $mesh->method('request')->willReturnCallback($sender->request(...));
         $leader = new ClusterPlacement('a', $mesh, new FakePlacementExecutor());
         new ReflectionProperty(PeerServer::class, 'placement')->setValue($sender, $leader);
@@ -980,6 +986,7 @@ final class PeerRequestOutcomeTest extends TestCase
         $server = $this->network->server('b');
         $mesh = $this->createStub(PlacementMesh::class);
         $mesh->method('nodeCapabilities')->willReturn(['slots=10']);
+        $mesh->method('nodePlacementReading')->willReturn(NodePlacementReading::Open);
         $mesh->method('sendToNode')->willReturnCallback($server->sendToNode(...));
         if ($afterRtWritesAnswered !== null) {
             $mesh->method('afterRtWritesAnswered')->willReturnCallback($afterRtWritesAnswered);
@@ -1123,6 +1130,7 @@ final class PeerRequestOutcomeTest extends TestCase
         $mesh = $this->createStub(PlacementMesh::class);
         $mesh->method('onlineNodeIds')->willReturn(['b']);
         $mesh->method('nodeCapabilities')->willReturn(['slots=10']);
+        $mesh->method('nodePlacementReading')->willReturn(NodePlacementReading::Open);
         $placement = $this->placement($executor, mesh: $mesh);
         $firstLoop = new EventLoop();
         $arms = 0;
@@ -1202,6 +1210,7 @@ final class PeerRequestOutcomeTest extends TestCase
         $mesh = $this->createStub(PlacementMesh::class);
         $mesh->method('onlineNodeIds')->willReturn(['b']);
         $mesh->method('nodeCapabilities')->willReturn(['slots=10']);
+        $mesh->method('nodePlacementReading')->willReturn(NodePlacementReading::Open);
         $placement = $this->placement($executor, mesh: $mesh);
         $loop = new EventLoop();
         $arms = 0;
@@ -1285,6 +1294,7 @@ final class PeerRequestOutcomeTest extends TestCase
         $mesh = $this->createStub(PlacementMesh::class);
         $mesh->method('onlineNodeIds')->willReturn(['b']);
         $mesh->method('nodeCapabilities')->willReturn(['slots=10']);
+        $mesh->method('nodePlacementReading')->willReturn(NodePlacementReading::Open);
         $placement = $this->placement(mesh: $mesh);
         $loop = new EventLoop();
         $arms = 0;

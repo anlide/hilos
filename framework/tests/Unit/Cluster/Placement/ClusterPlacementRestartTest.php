@@ -12,6 +12,7 @@ use Hilos\Cluster\Peer\Topic\PeerTopicName;
 use Hilos\Cluster\Peer\DTO\PeerTopicChangeDTO;
 use Hilos\Cluster\Peer\DTO\PeerTopicSnapshotDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlacedAgentEntry;
+use Hilos\Cluster\Placement\NodePlacementReading;
 use Hilos\Cluster\Placement\PlacementId;
 use Hilos\Cluster\Peer\DTO\PeerPlacementRequestDTO;
 use Hilos\Socket\DeliveryOutcome;
@@ -1955,6 +1956,11 @@ final class RestartTestMesh implements PlacementMesh
     {
         $this->readingCapabilities?->__invoke();
         return $this->capabilities[$nodeId] ?? null;
+    }
+
+    public function nodePlacementReading(string $nodeId): NodePlacementReading
+    {
+        return NodePlacementReading::Open;
     }
 
     public function onlineNodeIds(): array

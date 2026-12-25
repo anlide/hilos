@@ -205,8 +205,6 @@ final class ClusterRegistry
     /**
      * Answers whether a node is open to new placed work, blocked, or not to be relied on in either sense.
      *
-     * SCAFFOLD: no caller yet - choosing a node for an agent asks here once it consults the mode (HIL-2778).
-     *
      * @param string $nodeId Node to ask about
      * @return NodePlacementReading Mode the node confirms, or Unknown without a confirmation and for an unknown node
      */

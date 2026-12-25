@@ -17,8 +17,8 @@ use Hilos\Cluster\Exception\PeerTransportException;
  *
  * A refusal speaks about one node, except {@see PlacementRefusalCode::NoOnlineNodes}, which has
  * none to name. Only the details of its own code are filled: the tags a node lacks for a missing
- * capability, the resources it is short of for an insufficient capacity, nothing for the other
- * two. On the wire the shortfalls are an object keyed by resource name, even when empty, and the
+ * capability, the resources it is short of for an insufficient capacity, nothing for any other
+ * code. On the wire the shortfalls are an object keyed by resource name, even when empty, and the
  * missing capabilities a list.
  */
 final class PlacementRefusal
@@ -53,6 +53,28 @@ final class PlacementRefusal
         public readonly array $missingCapabilities,
         public readonly array $shortfalls,
     ) {
+    }
+
+    /**
+     * Builds the refusal of a node confirmed to be blocked for new placed work.
+     *
+     * @param string $nodeId Node that refused
+     * @return self Placement-blocked refusal
+     */
+    public static function placementBlocked(string $nodeId): self
+    {
+        return new self($nodeId, PlacementRefusalCode::PlacementBlocked, [], []);
+    }
+
+    /**
+     * Builds the refusal of a node whose placement mode the reader has no confirmation of.
+     *
+     * @param string $nodeId Node that refused
+     * @return self Placement-mode-unknown refusal
+     */
+    public static function placementModeUnknown(string $nodeId): self
+    {
+        return new self($nodeId, PlacementRefusalCode::PlacementModeUnknown, [], []);
     }
 
     /**

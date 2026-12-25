@@ -1222,11 +1222,12 @@ statements; the mechanism they govern is built by HIL-447 and HIL-448.
 1. **Role is not a placement gate, and is not going to become one.** Candidacy is
    decided by what a node *declares*, never by whether it is a master or a slave.
    Selection works this way: `ClusterPlacement::pickBestNode()` builds a candidate from
-   every online node, and `PlacementCandidate::accepts()` — required tags, a declared
-   capacity, free room for the agent's cost and its mandatory slot — is the whole hard
-   gate, the one implementation both the policy and a placement by node name go through,
-   and the one the node that receives the place frame passes again before it starts
-   anything (HIL-447). The word "master" appears nowhere in it.
+   every online node, and `PlacementCandidate::accepts()` — a confirmed `open`
+   [placement mode](#r4-operations), required tags, a declared capacity, free room for the
+   agent's cost and its mandatory slot — is the whole hard gate, the one implementation
+   both the policy and a placement by node name go through, and the one the node that
+   receives the place frame passes again before it starts anything (HIL-447). The word
+   "master" appears nowhere in it.
 2. **A master may carry placed work, and carries node replicas today.** A
    `NODE`-scope replica starts on any node (the placement gate in
    `WorkerServer::startAgent()` lets it through), and scenario 11 —
@@ -1313,21 +1314,22 @@ Placement is resource accounting, not a pick by labels and head count.
   Started; Unplaced, Refused, Failed and Stopped hold nothing. The record of the agent being
   placed is left out, so its old reservation never blocks its own re-placement. The cost is
   read from the executor at the moment of choice — `PlacementRecord` does not store it.
-- **Gate** — `PlacementCandidate::accepts()`: every required tag, a declared capacity, and
+- **Gate** — `PlacementCandidate::accepts()`: a confirmed `open`
+  [placement mode](#r4-operations), every required tag, a declared capacity, and
   free (declared minus held) at least the cost for every resource the agent costs.
   Oversubscription is refused outright; to oversubscribe, declare more than the hardware has.
   `ClusterPlacement::placeAgentOnNode()` checks the same gate against the same occupancy, so
   a placement by name cannot overfill a node past the accounting.
 - **The node's own gate (HIL-447).** A node that receives a place frame passes the same gate
   in `ClusterPlacement::onPlaceAgent()` before it starts or defers anything, judged by what
-  it knows first-hand: the tags it advertises now, and held = the agents it hosts plus the
-  starts it accepted while a worker is raised for them, each agent once, the agent being
-  placed left out, at the same effective costs. It does not read its own registry, which on
-  a node that does not lead is a copy and not the whole picture. A waiting start holds its
-  slot until it is seated and gives it back when the start fails or the agent is stopped. A
-  refused frame is answered with the ordinary failed status carrying the gate's text and its
-  refusal (see *Why placed work does not run* below); the leader records it Failed with both,
-  which holds nothing.
+  it knows first-hand: the placement mode it is in, the tags it advertises now, and held =
+  the agents it hosts plus the starts it accepted while a worker is raised for them, each
+  agent once, the agent being placed left out, at the same effective costs. It does not
+  read its own placement registry, which on a node that does not lead is a copy and not the
+  whole picture. A waiting start holds its slot until it is seated and gives it back when
+  the start fails or the agent is stopped. A refused frame is answered with the ordinary
+  failed status carrying the gate's text and its refusal (see *Why placed work does not run*
+  below); the leader records it Failed with both, which holds nothing.
 - **Ranking** — `BestFitPlacementPolicy`, in order: the lower load after placement (the
   highest, over the costed resources, of held-plus-cost over declared; equal within `1e-9`),
   which fills the nodes to equal shares — proportional to capacity — and sends a heavy agent
@@ -1350,10 +1352,11 @@ Placement is resource accounting, not a pick by labels and head count.
   with `nodeId=null`, reason and refusals; an error before choosing a host gets `Failed`
   with `nodeId=null`. Repeated requests upsert the same agent id. The active leader
   retries at most one eligible waiting agent per tick in round-robin order.
-  Periodic attempts are at least five seconds apart per agent. A node joining or
-  a live reservation being released makes `Unplaced` eligible sooner, without placing
-  inside the event callback; `Failed` always keeps its five seconds. Diagnostic revisions
-  release no capacity and cannot wake the queue. The periodic pass also covers missed events.
+  Periodic attempts are at least five seconds apart per agent. A node joining, a node
+  becoming confirmed `open` or a live reservation being released makes `Unplaced`
+  eligible sooner, without placing inside the event callback; `Failed` always keeps its
+  five seconds. Diagnostic revisions release no capacity and cannot wake the queue. The
+  periodic pass also covers missed events.
   On-demand asks share this interval across asking nodes and get the last negative verdict
   immediately while it holds. For an address, `PlacementAsks` holds either one live
   `PlacementAsk` or a monotonic retry deadline; only pauses enter its deadline queue. The ask
@@ -1441,6 +1444,8 @@ failed, checked in this order, with that gate's details and no others.
 
 | `reasonCode` | The node | Details |
 |---|---|---|
+| `placement_blocked` | is confirmed [blocked](#r4-operations) for new placements | none |
+| `placement_mode_unknown` | has no [placement mode](#r4-operations) confirmed to the node that judges it | none |
 | `missing_capabilities` | does not advertise every tag the agent requires | `missingCapabilities`: the tags it lacks |
 | `no_declared_capacity` | declares no `key=value` at all, so it takes no placed work | none |
 | `insufficient_capacity` | has less free than the agent's effective cost of some resource, the slot included | `shortfalls`: per resource, the agent's `cost` and the node's `free` |
@@ -1536,21 +1541,23 @@ entrance.
 
 **Placement and retry.** A master can carry `POLICY` work. Best fit ranks
 eligible online nodes by load after placement, with head count only a
-tie-breaker. Even a named target must have the required tags, declared
-capacity and enough free resources for the cost including one slot. The
-leader subtracts other `Placing` and `Started` reservations. The receiving
-node checks again against its own hosted and pending starts, counting each
-once and excluding the order's own agent.
+tie-breaker. Even a named target must be confirmed `open` and have the
+required tags, declared capacity and enough free resources for the cost
+including one slot. The leader subtracts other `Placing` and `Started`
+reservations. The receiving node checks again against its own mode and its
+hosted and pending starts, counting each agent once and excluding the order's
+own.
 
 - For `Unplaced`, check [why no node took the work](#why-placed-work-does-not-run-hil-447).
-  There may be no online candidate, missing tags, no declared capacity or
-  too little free capacity. A project policy can also decline a node that fits.
+  There may be no online candidate, a blocked or unknown placement mode,
+  missing tags, no declared capacity or too little free capacity. A project
+  policy can also decline a node that fits.
 - `Failed` records an error during selection or a failed attempt on a host,
-  including a refusal at the receiving node's capacity check.
+  including a refusal at the receiving node's own check.
 - The leader retries both waiting states periodically at five-second
-  intervals or longer. A join, return or released reservation can advance
-  an `Unplaced` retry. It leaves `Failed` on its timer and `Started` where
-  it runs, even with a 9/1 split.
+  intervals or longer. A join, a return, a node becoming confirmed `open` or
+  a released reservation can advance an `Unplaced` retry. It leaves `Failed`
+  on its timer and `Started` where it runs, even with a 9/1 split.
 - A conflicting RT ownership claim can produce `Refused`, which excludes
   the agent from automatic retry for that term.
 
@@ -1670,13 +1677,13 @@ opens: no file means `open` at revision 0, a file it cannot understand refuses
 the startup, and a node that comes up `blocked` logs a warning. A block thus
 stays through restarts and leadership changes until it is explicitly lifted.
 The block alone leaves leadership, running agents, existing browser connections
-and the node's vote intact. Exclude blocked nodes both
-when choosing a host and when accepting new work, including named targets,
-queued requests, ordinary retries, failover and orders already in flight
-(not in the code yet — HIL-2778). Refuse new work while the mode is unknown
-(not in the code yet — HIL-2778). Once unblocked, a node that passes the
-placement checks can take new and waiting work without pulling running
-agents back, even at 9/1 (not in the code yet — HIL-2789).
+and the node's vote intact. A blocked node is excluded both when the leader
+chooses a host and when the node itself accepts new work, including named
+targets, queued requests, ordinary retries and failover. An order that reaches
+the node after the block is refused there, while a start it admitted earlier
+carries on. A node whose mode is unknown gets no new work either. Once unblocked,
+a node that passes the placement checks can take new and waiting work without
+pulling running agents back, even at 9/1.
 
 A master's registry reads a node as `open`, `blocked` or `unknown`
 (`ClusterRegistry::placementReading()`). Only the node's own word counts: it
@@ -1804,7 +1811,7 @@ intermediate thresholds, is in [Changing The Voter Set](voter-set-change.md).
 |---|---|
 | 17 of 20 `POLICY` agents moved | Keep the drain open and report partial progress with each remaining agent and reason, for example `A` pinned to this host, `B` busy and `C` waiting for a slot (not in the code yet — HIL-2780) |
 | A slot opens while the drain and block still hold | Let the same drain resume without a second request and verify that `C` started on its target before counting the eighteenth move (not in the code yet — HIL-2780) |
-| A slot opens with only a block | Verify that no drain is active (not in the code yet — HIL-2780). With the block still in force, let ordinary retries for pending placements use eligible hosts, leaving running agents in place even at 9/1 or when a new or returning node offers room (not in the code yet — HIL-2778) |
+| A slot opens with only a block | Verify that no drain is active (not in the code yet — HIL-2780). With the block still in force, let ordinary retries for pending placements use eligible hosts, leaving running agents in place even at 9/1 or when a new or returning node offers room |
 | Source instance stopped, target reports failure | Verify the failure covers the exact order and rules out a live copy before recovering just that agent on the blocked source, leaving it in ordinary retry with a reason if recovery is impossible (not in the code yet — HIL-2779) |
 | Start reply lost | Launch no second copy anywhere, including the source, while awaiting a matching worker confirmation, proof of failure or ordinary recovery after session loss (not in the code yet — HIL-2779) |
 | Leader changes with a majority | Read the same drain's progress from the successor and reconcile confirmed moves and any outstanding order before continuing, ignoring superseded replies (not in the code yet — HIL-2780) |
@@ -1940,11 +1947,11 @@ equal agents does not pile onto one node.
   reading remains; keepalive and `CLUSTER_LINK_TIMEOUT_MS` still own link liveness.
 - **Failover re-placement (leader).** `onNodeLeft` arms a failover for each placed agent the
   lost node hosted; after `CLUSTER_FAILOVER_GRACE_MS` (flap tolerance) the leader re-runs the
-  `ClusterPlacement::placeAgentOnNode()` primitive onto another capable+online node
-  (capability gate only). A node back before its grace cancels its own failover: only the
-  leader's own handshake can put a node back online, the registry reports that return every
-  time, and `noteNodeOnline()` calls the failover off and logs
-  `Failover of <n> agent(s) on '<node>' called off` (HIL-1059).
+  `ClusterPlacement::placeAgentOnNode()` primitive onto another online node that passes the
+  [placement gate](#why-placed-work-does-not-run-hil-447). A node back before its grace
+  cancels its own failover: only the leader's own handshake can put a node back online,
+  the registry reports that return every time, and `noteNodeOnline()` calls the failover
+  off and logs `Failover of <n> agent(s) on '<node>' called off` (HIL-1059).
   The deadline carries the node whose loss armed it, and
   firing it re-places only an agent the registry still puts there: inside one grace period the
   fleet's own supervisor may restart the agent on a neighbour, and a deadline outliving that
@@ -2016,11 +2023,11 @@ equal agents does not pile onto one node.
   and failures continue to update the node's topic across authority changes.
 - **Degrade gracefully.** When re-placement finds no capable+online node, the agent is
   marked `PlacementState::Unplaced`, logged, and the project `onPlacementDegraded()` hook
-  fires. A node joining (`onNodeJoined`) only wakes `Unplaced`; the leader's tick makes the
-  bounded attempt, and the same queue also retries periodically and after a live reservation
-  is released. Failed starts keep their five-second minimum through those events. The
-  record says why — the reason and every online node's refusal, or the gate's when the node
-  picked refused (HIL-447, *Why placed work does not run* above).
+  fires. A node joining (`onNodeJoined`) or becoming confirmed `open` only wakes `Unplaced`;
+  the leader's tick makes the bounded attempt, and the same queue also retries periodically
+  and after a live reservation is released. Failed starts keep their five-second minimum
+  through those events. The record says why — the reason and every online node's refusal,
+  or the gate's when the node picked refused (HIL-447, *Why placed work does not run* above).
 - **Wiring.** `PlacementState::Unplaced` and the `peer_ping` / `peer_pong` frames raise the
   peer protocol version to `4`. The framework `onNodeLeft` / `onNodeJoined` defaults now
   drive failover, so a project override must call the parent. `PeerServer::onTick()` calls

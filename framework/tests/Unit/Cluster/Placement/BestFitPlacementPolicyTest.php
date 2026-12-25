@@ -6,13 +6,14 @@ namespace Hilos\Tests\Unit\Cluster\Placement;
 
 use Hilos\Cluster\Placement\BestFitPlacementPolicy;
 use Hilos\Cluster\Placement\NodeCapacities;
+use Hilos\Cluster\Placement\NodePlacementReading;
 use Hilos\Cluster\Placement\PlacementCandidate;
 use Hilos\Cluster\Placement\ResourceProfile;
 use PHPUnit\Framework\TestCase;
 
 /**
  * Unit tests for the default best-fit node-selection policy (HIL-182, HIL-448): the gate over
- * tags, declared capacity and free room, and the ranking chain — load after placement, the
+ * placement mode, tags, declared capacity and free room, and the ranking chain — load after placement, the
  * leader last among equals, head count, total capacity, id. Every cost is ranked as placement
  * charges it, with its mandatory slot (HIL-447), so a node that must stay a candidate declares
  * `slots`, and what a node holds counts one slot per live placement.
@@ -43,6 +44,20 @@ final class BestFitPlacementPolicyTest extends TestCase
             $this->policy->selectNode(['gpu'], ResourceProfile::none(), $candidates),
             'A far stronger node without the required tag is still ineligible',
         );
+    }
+
+    public function testABlockedNodeAndOneWithoutAConfirmedModeAreNotChosen(): void
+    {
+        $blocked = $this->candidate('blocked', ['slots=64'], reading: NodePlacementReading::Blocked);
+        $unknown = $this->candidate('unknown', ['slots=64'], reading: NodePlacementReading::Unknown);
+        $open = $this->candidate('worker', ['slots=2'], ['slots' => 1.0], 1);
+
+        $this->assertSame(
+            'worker',
+            $this->policy->selectNode([], ResourceProfile::none(), $this->candidates($blocked, $unknown, $open)),
+            'Two emptier and stronger nodes are passed over for the one confirmed open',
+        );
+        $this->assertNull($this->policy->selectNode([], ResourceProfile::none(), $this->candidates($blocked, $unknown)));
     }
 
     public function testSpreadIsProportionalToDeclaredCapacity(): void
@@ -248,11 +263,18 @@ final class BestFitPlacementPolicyTest extends TestCase
      * @param array<string, float> $used Held capacity keyed by resource name
      * @param int $hosted Live placements on the node
      * @param bool $isLeader Whether the node leads
+     * @param NodePlacementReading $reading Placement mode read of the node
      * @return PlacementCandidate Candidate
      */
-    private function candidate(string $nodeId, array $tags, array $used = [], int $hosted = 0, bool $isLeader = false): PlacementCandidate
-    {
-        return new PlacementCandidate($nodeId, NodeCapacities::fromTags($tags), $used, $hosted, $isLeader);
+    private function candidate(
+        string $nodeId,
+        array $tags,
+        array $used = [],
+        int $hosted = 0,
+        bool $isLeader = false,
+        NodePlacementReading $reading = NodePlacementReading::Open,
+    ): PlacementCandidate {
+        return new PlacementCandidate($nodeId, NodeCapacities::fromTags($tags), $used, $hosted, $isLeader, $reading);
     }
 
     /**

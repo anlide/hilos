@@ -9,6 +9,7 @@ use Hilos\Cluster\Peer\Topic\HostedAgentFailure;
 use Hilos\Cluster\Peer\Topic\HostedAgentFailureKey;
 use Hilos\Cluster\Peer\Topic\HostedAgentsChange;
 use Hilos\Cluster\Peer\Topic\HostedAgentsPicture;
+use Hilos\Cluster\Placement\NodePlacementReading;
 use Hilos\Cluster\Placement\PlacementRecovery;
 use Hilos\Core\Agent\Daemon\AgentStartSink;
 use Closure;
@@ -669,6 +670,11 @@ final class CancellationMesh implements PlacementMesh
     public function nodeCapabilities(string $nodeId): ?array
     {
         return $this->capabilities[$nodeId] ?? null;
+    }
+
+    public function nodePlacementReading(string $nodeId): NodePlacementReading
+    {
+        return NodePlacementReading::Open;
     }
 
     public function onlineNodeIds(): array

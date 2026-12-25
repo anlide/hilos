@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Unit\Cluster\Placement;
 
+use Hilos\Cluster\Placement\NodePlacementReading;
 use Hilos\Cluster\Placement\PlacementId;
 use Hilos\Core\Agent\Daemon\AgentStartSink;
 use Closure;
@@ -577,6 +578,15 @@ final class PlacementViewTestMesh implements PlacementMesh
     public function nodeCapabilities(string $nodeId): ?array
     {
         return [self::SLOTS];
+    }
+
+    /**
+     * @param string $nodeId Node id to look up
+     * @return NodePlacementReading Always open; these cases block no node
+     */
+    public function nodePlacementReading(string $nodeId): NodePlacementReading
+    {
+        return NodePlacementReading::Open;
     }
 
     /**

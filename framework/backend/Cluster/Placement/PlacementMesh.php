@@ -69,6 +69,18 @@ interface PlacementMesh
     public function nodeCapabilities(string $nodeId): ?array;
 
     /**
+     * Returns whether a node is open to new placed work, blocked, or neither for certain.
+     *
+     * Backs the first check of the placement gate ({@see PlacementCandidate::refusal()}). Open and
+     * Blocked are said only of a mode this node has first-hand: its own always, another node's from
+     * that node's own statement on their current session. Everything else is Unknown.
+     *
+     * @param string $nodeId Node id to look up
+     * @return NodePlacementReading Confirmed placement mode, or Unknown without a confirmation
+     */
+    public function nodePlacementReading(string $nodeId): NodePlacementReading;
+
+    /**
      * Returns the ids of every currently-online node, including the local node.
      *
      * Backs best-fit node-selection: the leader builds the candidate set from the online nodes

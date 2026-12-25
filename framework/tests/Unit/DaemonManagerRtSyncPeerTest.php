@@ -8,6 +8,7 @@ use Hilos\Cluster\Peer\DTO\PeerSourceInterestAnsweredDTO;
 use Hilos\Cluster\Peer\Topic\SourceInterestPicture;
 use Hilos\Cluster\Peer\PeerSendAdmission;
 use Hilos\Tests\Unit\Cluster\Peer\PeerSourceInterestFrames;
+use Hilos\Cluster\Placement\NodePlacementReading;
 use Hilos\Cluster\Placement\PlacementId;
 use Hilos\Tests\Fixtures\SignalDispatcherFixture;
 use Hilos\Core\Agent\Daemon\AgentStartSink;
@@ -6987,6 +6988,11 @@ final class DaemonManagerRtSyncPeerTestPlacementMesh implements PlacementMesh
     public function nodeCapabilities(string $nodeId): ?array
     {
         return ['slots=10'];
+    }
+
+    public function nodePlacementReading(string $nodeId): NodePlacementReading
+    {
+        return NodePlacementReading::Open;
     }
 
     public function onlineNodeIds(): array
