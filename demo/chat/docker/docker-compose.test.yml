@@ -459,6 +459,7 @@ services:
         /hilos/demo/chat/tests/e2e/playwright-report
       HOME: /tmp
       BASE_URL: https://chat-nginx-test
+      STAND_ADDITIONAL_ORIGINS: https://chat.test,https://ws.chat.test
       CI: "1"
       NPM_CONFIG_UPDATE_NOTIFIER: "false"
       # The admin-gating spec grants admin over the daemon command channel

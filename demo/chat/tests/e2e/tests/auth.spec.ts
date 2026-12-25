@@ -31,6 +31,8 @@ import {
   PAGE_READY,
   createTestUser,
   grantAdminToSelf,
+  separateSessionAddress,
+  sharedSessionAddresses,
 } from '../../../../../framework/frontend/e2e/index.js'
 import { DATA_EXPORT_DOWNLOAD_PATH } from '../../../../../framework/frontend/core/src/base/index.js'
 import { setAdmin } from '../../../../../framework/frontend/scripts/adminGrant.mjs'
@@ -39,6 +41,7 @@ import {
   readMagicLinkUrl,
   readRegisterCode,
 } from '../../../../../framework/frontend/scripts/mail.mjs'
+import { standAddresses } from '../../../../../framework/frontend/scripts/standAddresses.mjs'
 import { seedTestUser } from '../../../../../framework/frontend/scripts/testUser.mjs'
 import { logout } from '../helpers/session.js'
 
@@ -479,37 +482,37 @@ test('re-decides an open profile when the person signs out, in place', async ({
   expect(fullLoads).toBe(0)
 })
 
-const SPLIT_PAGE_HOST = 'chat.test'
-const SPLIT_PAGE_ORIGIN = `https://${SPLIT_PAGE_HOST}`
-const SPLIT_SOCKET_HOST = 'ws.chat.test'
-
 test('keeps the session across rotation, reload, and page-host downloads when the socket uses another host on the same site', async ({
+  browser,
   page,
 }) => {
-  await armSocketHost(page, SPLIT_SOCKET_HOST)
+  const [pageOrigin, socketOrigin] = await sharedSessionAddresses(browser)
+  const pageHost = new URL(pageOrigin).host
+  const socketHost = new URL(socketOrigin).host
+  await armSocketHost(page, socketHost)
   const sockets = watchOpenedSockets(page)
 
-  // Open the gated profile on chat.test while every WebSocket connects to
-  // ws.chat.test. The first socket is a guest's and must be welcomed on the
+  // Open the gated profile on the page host while every WebSocket connects to
+  // the socket host. The first socket is a guest's and must be welcomed on the
   // separate socket host before registration begins.
-  await gotoPage(expect, page, `${SPLIT_PAGE_ORIGIN}/profile`)
+  await gotoPage(expect, page, `${pageOrigin}/profile`)
   await expect(page.getByTestId('auth-surface')).toBeVisible()
   await expect(page.getByTestId('profile-name')).toHaveCount(0)
-  expect(new URL(page.url()).origin).toBe(SPLIT_PAGE_ORIGIN)
+  expect(new URL(page.url()).origin).toBe(pageOrigin)
   await expectWelcomedSockets(expect, sockets, 1)
-  expect(sockets.map(({ url }) => url.host)).toEqual([SPLIT_SOCKET_HOST])
+  expect(sockets.map(({ url }) => url.host)).toEqual([socketHost])
 
-  // A guest on chat.test cannot download personal data exports.
+  // A guest on the page host cannot download personal data exports.
   const asGuest = await page.evaluate(async (path: string) => {
     const response = await fetch(path)
     return { host: new URL(response.url).host, status: response.status }
   }, DATA_EXPORT_DOWNLOAD_PATH)
-  expect(asGuest).toEqual({ host: SPLIT_PAGE_HOST, status: 401 })
+  expect(asGuest).toEqual({ host: pageHost, status: 401 })
 
   // Register with a password (passkey RP is pinned to chat-nginx-test).
-  // Signing in rotates the session over ws.chat.test; the browser must carry
-  // the rotation cookie from chat.test to ws.chat.test and resume the gated
-  // profile without a document reload.
+  // Signing in rotates the session over the socket host; the browser must carry
+  // the rotation cookie there from the page host and resume the gated profile
+  // without a document reload.
   let fullLoads = 0
   page.on('load', () => {
     fullLoads += 1
@@ -517,39 +520,36 @@ test('keeps the session across rotation, reload, and page-host downloads when th
   await register(expect, page, uniqueEmail(), PASSWORD)
   await expect(page.getByTestId('profile-name')).toBeVisible()
   await expect(page.getByTestId('auth-surface')).toHaveCount(0)
-  expect(new URL(page.url()).origin).toBe(SPLIT_PAGE_ORIGIN)
+  expect(new URL(page.url()).origin).toBe(pageOrigin)
   expect(new URL(page.url()).pathname).toBe('/profile')
   expect(fullLoads).toBe(0)
   await expectWelcomedSockets(expect, sockets, 2)
-  expect(sockets.map(({ url }) => url.host)).toEqual([
-    SPLIT_SOCKET_HOST,
-    SPLIT_SOCKET_HOST,
-  ])
+  expect(sockets.map(({ url }) => url.host)).toEqual([socketHost, socketHost])
 
   // Reloading the page (F5) must keep the person signed in over a fresh
-  // ws.chat.test socket.
+  // socket to the socket host.
   await page.reload()
   await expectPageReady(expect, page)
   await expect(page.getByTestId('profile-name')).toBeVisible()
   await expect(page.getByTestId('auth-surface')).toHaveCount(0)
-  expect(new URL(page.url()).origin).toBe(SPLIT_PAGE_ORIGIN)
+  expect(new URL(page.url()).origin).toBe(pageOrigin)
   await expectWelcomedSockets(expect, sockets, 3)
   expect(sockets.map(({ url }) => url.host)).toEqual([
-    SPLIT_SOCKET_HOST,
-    SPLIT_SOCKET_HOST,
-    SPLIT_SOCKET_HOST,
+    socketHost,
+    socketHost,
+    socketHost,
   ])
 
   // Prepare a personal data export and download it through the browser from
-  // chat.test: refused without the session cookie, ZIP archive with it.
-  await gotoPage(expect, page, `${SPLIT_PAGE_ORIGIN}/profile/data`, PAGE_READY)
+  // the page host: refused without the session cookie, ZIP archive with it.
+  await gotoPage(expect, page, `${pageOrigin}/profile/data`, PAGE_READY)
   await expect(page.getByTestId('profile-data-view')).toBeVisible()
   await expectWelcomedSockets(expect, sockets, 4)
   expect(sockets.map(({ url }) => url.host)).toEqual([
-    SPLIT_SOCKET_HOST,
-    SPLIT_SOCKET_HOST,
-    SPLIT_SOCKET_HOST,
-    SPLIT_SOCKET_HOST,
+    socketHost,
+    socketHost,
+    socketHost,
+    socketHost,
   ])
 
   await clickSubmit(expect, page.getByTestId('data-export-prepare'))
@@ -562,7 +562,7 @@ test('keeps the session across rotation, reload, and page-host downloads when th
     const response = await fetch(path, { credentials: 'omit' })
     return { host: new URL(response.url).host, status: response.status }
   }, DATA_EXPORT_DOWNLOAD_PATH)
-  expect(withoutSession).toEqual({ host: SPLIT_PAGE_HOST, status: 401 })
+  expect(withoutSession).toEqual({ host: pageHost, status: 401 })
 
   const downloadLink = page.getByTestId('data-export-download')
   await expect(downloadLink).toHaveAttribute('href', DATA_EXPORT_DOWNLOAD_PATH)
@@ -571,9 +571,6 @@ test('keeps the session across rotation, reload, and page-host downloads when th
   expect(bytes.length).toBeGreaterThan(0)
   expect(bytes.subarray(0, 2).toString()).toBe('PK')
 })
-
-/** The stand's primary address: the first one in its `HILOS_ORIGINS`. */
-const PRIMARY_PAGE_ORIGIN = 'https://chat-nginx-test'
 
 /**
  * Order the sign-in letter for a member with a password, from the sign-in surface
@@ -600,7 +597,7 @@ async function orderSignInLetter(page: Page, email: string): Promise<void> {
 async function readPrimaryLinkUrl(email: string): Promise<string> {
   const url = await readMagicLinkUrl(email)
   const parsed = new URL(url)
-  expect(parsed.origin).toBe(PRIMARY_PAGE_ORIGIN)
+  expect(parsed.origin).toBe(standAddresses().primary)
   expect(parsed.pathname).toBe('/auth/magic')
   expect(parsed.search).toContain(`email=${encodeURIComponent(email)}`)
   expect(parsed.searchParams.get('email')).toBe(email)
@@ -610,10 +607,13 @@ async function readPrimaryLinkUrl(email: string): Promise<string> {
 }
 
 test('finishes a sign-in letter ordered on the additional address: the link on the primary one, the code where it was asked for', async ({
+  browser,
   page,
   context,
 }) => {
-  await gotoPage(expect, page, `${SPLIT_PAGE_ORIGIN}/profile`)
+  const { primary } = standAddresses()
+  const additional = await separateSessionAddress(browser)
+  await gotoPage(expect, page, `${additional}/profile`)
   await expect(page.getByTestId('auth-surface')).toBeVisible()
 
   await test.step('the link signs in on the primary address and leaves the asking tab a guest', async () => {
@@ -631,20 +631,15 @@ test('finishes a sign-in letter ordered on the additional address: the link on t
     // collects the new cookie. Leaving before it is welcomed would drop the cookie.
     await expectWelcomedSockets(expect, sockets, 2)
 
-    await gotoPage(
-      expect,
-      primaryPage,
-      `${PRIMARY_PAGE_ORIGIN}/profile`,
-      PAGE_READY,
-    )
+    await gotoPage(expect, primaryPage, `${primary}/profile`, PAGE_READY)
     await expect(primaryPage.getByTestId('profile-name')).toHaveText(
       member.name,
     )
-    expect(new URL(primaryPage.url()).origin).toBe(PRIMARY_PAGE_ORIGIN)
+    expect(new URL(primaryPage.url()).origin).toBe(primary)
 
     await expect(page.getByTestId('auth-surface')).toBeVisible()
     await expect(page.getByTestId('profile-name')).toHaveCount(0)
-    expect(new URL(page.url()).origin).toBe(SPLIT_PAGE_ORIGIN)
+    expect(new URL(page.url()).origin).toBe(additional)
   })
 
   await test.step('the code signs in on the additional address, in the tab that asked', async () => {
@@ -661,7 +656,7 @@ test('finishes a sign-in letter ordered on the additional address: the link on t
     await clickSubmit(expect, page.getByTestId('auth-submit'))
     await continueFromDone(expect, page)
     await expect(page.getByTestId('profile-name')).toHaveText(member.name)
-    expect(new URL(page.url()).origin).toBe(SPLIT_PAGE_ORIGIN)
+    expect(new URL(page.url()).origin).toBe(additional)
     expect(new URL(page.url()).pathname).toBe('/profile')
   })
 })

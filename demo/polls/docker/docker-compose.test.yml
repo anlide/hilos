@@ -359,6 +359,10 @@ services:
     networks:
       hilos-polls-test-network:
         ipv4_address: ${DOCKER_TEST_NGINX_IP:-10.${HILOS_STAND_NET_POLLS:-188}.0.12}
+        # The stand's second address, with a session of its own (HIL-2818). This
+        # one nginx answers every name.
+        aliases:
+          - polls.test
 
   polls-cli-test:
     cpu_shares: ${HILOS_STAND_CPU_SHARES:-0}
@@ -446,6 +450,7 @@ services:
         /hilos/demo/polls/tests/e2e/playwright-report
       HOME: /tmp
       BASE_URL: https://polls-nginx-test
+      STAND_ADDITIONAL_ORIGINS: https://polls.test
       # The admin-gated /hilos specs take the grant over the daemon command
       # channel before they navigate (framework/frontend/scripts/adminGrant.mjs).
       COMMAND_HOST: polls-daemon-test

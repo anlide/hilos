@@ -346,6 +346,10 @@ services:
     networks:
       hilos-tasks-test-network:
         ipv4_address: ${DOCKER_TEST_NGINX_IP:-10.${HILOS_STAND_NET_TASKS:-187}.0.12}
+        # The stand's second address, with a session of its own (HIL-2818). This
+        # one nginx answers every name.
+        aliases:
+          - tasks.test
 
   tasks-cli-test:
     cpu_shares: ${HILOS_STAND_CPU_SHARES:-0}
@@ -433,6 +437,7 @@ services:
         /hilos/demo/tasks/tests/e2e/playwright-report
       HOME: /tmp
       BASE_URL: https://tasks-nginx-test
+      STAND_ADDITIONAL_ORIGINS: https://tasks.test
       # The admin-gated /hilos specs take the grant over the daemon command
       # channel before they navigate (framework/frontend/scripts/adminGrant.mjs).
       COMMAND_HOST: tasks-daemon-test

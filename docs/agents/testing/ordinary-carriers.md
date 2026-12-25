@@ -82,7 +82,10 @@ The middle two lines are alternative pointed runs; replace `<title>` with the
 test title. `test:e2e-full` runs teardown → base infrastructure up → frontend
 build → e2e install → e2e check → e2e up → tests → teardown. Every link except
 `@test:e2e` retains `@no_additional_args`, so a selector reaches only the test
-entry. `test:e2e-up` prepares the database and starts the application and nginx.
+entry. At tasks that link, given no selector, also runs the address-move cycle
+after the main suite; given one, it runs the main suite alone
+([Stand addresses](../frontend/testing-strategy.md#stand-addresses--declared-by-the-runner-moved-by-one-fixture)).
+`test:e2e-up` prepares the database and starts the application and nginx.
 `test:up` alone starts the base infrastructure, not the whole browser stand.
 Use the [clean rerun rule](selective.md#re-running-tests-and-state-between-runs).
 

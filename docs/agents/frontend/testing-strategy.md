@@ -1375,6 +1375,122 @@ parses a moderation verdict, so its wrapper
 `STAND_GATEWAY_URL` and `MAILPIT_URL` — come from the environment of the demo's runner, and the resident
 itself is described in [stand-services.md](../stand-services.md).
 
+### Stand addresses — declared by the runner, moved by one fixture
+
+Read this before a spec or a helper opens an address other than the runner's
+base one, before a stand gets one more address, and before a scenario changes
+which address of the stand is the primary one.
+
+**The runner declares the addresses its browser opens.** On an ordinary stand
+the e2e runner service in the demo's `docker/docker-compose.test.yml` carries
+`BASE_URL`, the primary address — the first entry of `HILOS_ORIGINS` in
+`docker/test-origins.env` — and, where the stand has more, the comma-separated
+additional addresses that browser can open in `STAND_ADDITIONAL_ORIGINS`.
+`standAddresses()` (`framework/frontend/scripts/standAddresses.mjs`) reads both
+at the call and returns `{ primary, additional }`, each an origin without a
+trailing slash; a missing `BASE_URL`, or an entry that is not an origin, throws
+with the name of the variable. A relative path still opens on the primary
+address: it is the `baseURL` of the demo's Playwright config.
+
+A new stand address is one change in three places of the demo's `docker/`: an
+alias of the test nginx on the stand's network, an entry in `HILOS_ORIGINS` and
+an entry in the runner's `STAND_ADDITIONAL_ORIGINS`. Declare only what the
+runner's browser reaches inside the stand's network: an address `HILOS_ORIGINS`
+names for another browser — the published `localhost` port, the cluster entry —
+stays out of the declaration. A stand that declares an additional address waits
+for every declared address in its `tests/e2e/global-setup.ts`, the built
+frontend and the WebSocket upgrade on each;
+`demo/tasks/tests/e2e/global-setup.ts` is the sample, and a stand declaring its
+first additional address brings its global setup to that loop in the same
+change.
+
+**Do not write a stand host as a literal in a spec or a shared helper; take the
+address from `standAddresses()`.** A scenario that depends on how two addresses
+relate names its need, and the toolbox finds the addresses
+(`framework/frontend/e2e/standAddresses.ts`, exported through `index.ts`):
+
+- `await separateSessionAddress(browser)` — an additional address whose session
+  is not the primary address's: the same browser is one visitor on the primary
+  address and another one there;
+- `await sharedSessionAddresses(browser)` — two additional addresses under one
+  session cookie: a sign-in on one is a sign-in on the other.
+
+Neither reads the relation off the names: each opens an address in a browser
+context of its own and compares the session cookie the browser really got.
+When the stand declares no such address or pair, the helper throws, naming the
+need and the declared addresses. Do not skip the test on that, and do not
+substitute another pair: the red test says the stand lacks the address. Declare
+it as above, or carry the scenario on a stand that has it
+([Which demo carries a spec](#which-demo-carries-a-spec--the-server-check-travels-the-product-stays-home)).
+
+One exception: a host name that is itself the product setting under test stays
+a literal, and the demo's spec interprets it. `LANGUAGE_MAIN_HOST` in
+`demo/binance-btc-tracker/tests/e2e/tests/i18n-language-choice.spec.ts` is the
+case: a language's host puts its code before that name, and the spec still
+picks each origin among the declared additional addresses and fails by name
+when the stand declares none on that host.
+
+The rule binds new and edited code. A stand host spelled in a spec written
+before it is not a precedent: do not copy it, and replace it when you edit the
+lines that carry it.
+The older specs take their addresses the same way (not in the code yet — HIL-2834).
+
+**Only the `addressMove` fixture changes the primary address, and only in the
+address-move cycle.** A scenario under a demo's ordinary `tests/` directory
+never changes the stand's addresses: the main suite is written for the layout
+the stand starts with, and a move recreates the daemon under every open
+browser. The fixture throws in a runner the cycle did not start. Today one
+stand moves, tasks: its scenarios live in `demo/tasks/tests/e2e/address-move/`
+and bind the fixture from the toolbox:
+
+```ts
+import { test as base, expect } from '../test.js'
+import {
+  addressMoveFixtures,
+  type AddressMove,
+} from '../../../../../framework/frontend/e2e/index.js'
+
+const test = base.extend<{ addressMove: AddressMove }>({
+  addressMove: addressMoveFixtures,
+})
+```
+
+- `await addressMove.move()` recreates the daemon in the layout of the stand's
+  overlay and returns `{ primary, former }`: the new primary address and the
+  former one, which stays an address of the installation.
+- The fixture returns the stand to its own addresses before the test and after
+  it, a failed or timed-out test included. Call `addressMove.prepare()` in a
+  scenario only to prove that a stand left moved comes back.
+- `move()` and `prepare()` return once the address has answered a first page.
+  The readiness probes of the global setup are not enough after a recreation:
+  the daemon takes sockets before its agents are up and holds every frame for
+  them until then.
+- The scenario asks the host for an operation by its name and sends nothing
+  else about the stand — no address, no command, no path. Where the stand moves
+  is written in its compose overlay,
+  `demo/tasks/docker/docker-compose.e2e-address-move.yml`: change the layout
+  there, not from a spec.
+- The cycle runs with one worker and no retries
+  (`demo/tasks/tests/e2e/playwright.address-move.config.ts`). A scenario whose
+  recreations take it past the base cap declares its own
+  ([A test longer than the cap declares its own](#a-test-longer-than-the-cap-declares-its-own)).
+
+Run the cycle with `composer -d demo/tasks run test:e2e-address-move`, on a
+stand that is up (`test:e2e-up`). At tasks, `composer run test:e2e` without
+arguments runs the main suite and then the cycle, after a red main suite too but
+not after an interrupted one; with any Playwright argument it runs the main
+suite alone, so a pointed `test:e2e-full -- <spec>` does not reach an
+address-move scenario. The header of `scripts/stand-address-move.php` lists both
+modes and the exit codes, which tell a red scenario from a cycle that could not
+do its job and from a stand that did not return to its addresses.
+
+**A move on another stand arrives with its first consumer.** The host command
+is written for the one stand that moves: its demo directory, compose services
+and compose files are constants in `scripts/stand-address-move.php` and
+`scripts/stand-address-move-requests.php`. The leaf whose scenario needs a
+second stand to move adds that stand's overlay and its own set of those
+constants; a request still names an operation and nothing about the stand.
+
 ### `dismissToasts(page)` — when the notice is in the way
 
 A toast stands over the bottom-right corner for twenty seconds and takes clicks

@@ -1,4 +1,4 @@
-import type { Page } from '@playwright/test'
+import type { BrowserContext, Page } from '@playwright/test'
 
 /**
  * Session cookie prefix derived by the framework when HILOS_SESSION_COOKIE_NAME is unset.
@@ -35,20 +35,36 @@ export function isRotateCookie(name: string): boolean {
  * @returns The session token this browser presents on its handshake.
  */
 export async function sessionToken(page: Page, url?: string): Promise<string> {
+  const token = await findSessionToken(page.context(), url)
+  if (token === undefined) {
+    throw new Error(`no ${SESSION_COOKIE_PREFIX}* cookie on this context`)
+  }
+
+  return token
+}
+
+/**
+ * The read behind {@link sessionToken}, for a caller to whom an address without
+ * a session is an answer rather than a failure.
+ *
+ * @param context Browser context whose cookies to read.
+ * @param url The address whose session to read; every cookie of the context when omitted.
+ * @returns The session token, or undefined when the context holds none for that address.
+ */
+export async function findSessionToken(
+  context: BrowserContext,
+  url?: string,
+): Promise<string | undefined> {
   const host = url === undefined ? undefined : new URL(url).hostname
-  const cookies = await page.context().cookies(url)
+  const cookies = await context.cookies(url)
   const sessions = cookies.filter((cookie) => isSessionCookie(cookie.name))
   const chosen =
     host === undefined
       ? sessions[0]
       : (sessions.find((cookie) => cookie.domain === host) ??
         sessions.find((cookie) => sharedDomainCoversHost(cookie.domain, host)))
-  const token = chosen?.value
-  if (token === undefined) {
-    throw new Error(`no ${SESSION_COOKIE_PREFIX}* cookie on this context`)
-  }
 
-  return token
+  return chosen?.value
 }
 
 /**

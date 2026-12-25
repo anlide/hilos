@@ -109,6 +109,11 @@ frontend build and list. The first entry is the ordinary browser's
 has a browser entry, its network also resolves the ordinary nginx name to
 that entry.
 
+The ordinary stands of `tasks` and `polls` each carry one additional address,
+`https://tasks.test` and `https://polls.test`, with a session of its own. The
+additional addresses a stand's browser opens are listed by the e2e runner in
+`STAND_ADDITIONAL_ORIGINS`, beside `BASE_URL`.
+
 A manual browser stand with a fixed published HTTPS port includes
 `https://localhost:<port>`. With `NGINX_TEST_HTTPS_PORT=0`, the list omits
 this address because Docker chooses the port. The ordinary stand and cluster

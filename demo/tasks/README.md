@@ -176,7 +176,8 @@ pointed at a subset.
 | `composer run test:e2e-install` | install the Playwright deps |
 | `composer run test:e2e-check` | typecheck the e2e test code (in the runner) |
 | `composer run test:e2e-up` | start the e2e stack: MySQL (reset) + daemon + nginx |
-| `composer run test:e2e` | run the e2e suite (`-- --grep "..."` filters) |
+| `composer run test:e2e` | run the e2e suite, then the address-move cycle; with arguments (`-- --grep "..."` filters) the suite alone |
+| `composer run test:e2e-address-move` | move the stand to another primary address and back under one scenario: recreates the daemon twice |
 | `composer run test:e2e-down` | tear the e2e stack down |
 | `composer run test:e2e-full` | build → install → check → up → test → down; `-- <spec>` or `-- --grep "…"` points the same clean cycle at a subset |
 

@@ -114,6 +114,29 @@ export async function gotoPage(
 }
 
 /**
+ * Open a page and wait for its subscription to answer, for a fixture that gets a
+ * stand ready and is handed no `expect`. The wait is an action's, not an
+ * assertion's: a daemon that has just started holds what the page sends until its
+ * agents are up, which takes longer than a page of a running one may.
+ *
+ * @param page The Playwright page.
+ * @param address The address to open.
+ */
+export async function openFirstPage(
+  page: Page,
+  address: string,
+): Promise<void> {
+  await page.goto(address)
+  await page
+    .locator(
+      [PAGE_READY, PAGE_REFUSED]
+        .map((state) => `[data-id="${PAGE_STATE}"][data-state="${state}"]`)
+        .join(', '),
+    )
+    .waitFor({ state: 'attached' })
+}
+
+/**
  * Open an in-app history destination when no visible link targets it.
  *
  * The mounted navigator handles popstate with its ordinary leave/subscribe

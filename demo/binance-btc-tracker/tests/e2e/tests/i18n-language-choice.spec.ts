@@ -29,6 +29,7 @@ import {
   i18nFixtures,
   type I18nFixtureScope,
 } from '../../../../../framework/frontend/scripts/i18nFixtures.mjs'
+import { standAddresses } from '../../../../../framework/frontend/scripts/standAddresses.mjs'
 import { seedTestUser } from '../../../../../framework/frontend/scripts/testUser.mjs'
 
 const test = base.extend<{ i18n: I18nFixtureScope }>({ i18n: i18nFixtures })
@@ -41,23 +42,27 @@ test.use({ timezoneId: 'America/North_Dakota/Beulah', locale: 'en' })
 const LANGUAGE_MAIN_HOST = 'btc.test'
 
 /**
- * One of the stand's language addresses: the main host is the stand's session
- * domain, a language's host puts its code before that name, and the scheme
- * and port stay those of the runner's base address.
+ * One of the stand's language addresses, among those its runner declares: the
+ * main host is the stand's session domain, and a language's host puts its code
+ * before that name.
  *
- * @param baseURL The runner's base address, read for its scheme and port.
  * @param code The language whose host to name, null for the main one.
  * @returns The host's origin, without a trailing slash.
  */
-function standOrigin(baseURL: string | undefined, code: string | null): string {
-  if (baseURL === undefined) {
-    throw new Error('the stand names no base address')
-  }
-  const url = new URL(baseURL)
-  url.hostname =
+function standOrigin(code: string | null): string {
+  const host =
     code === null ? LANGUAGE_MAIN_HOST : `${code}.${LANGUAGE_MAIN_HOST}`
+  const { additional } = standAddresses()
+  const origin = additional.find(
+    (address) => new URL(address).hostname === host,
+  )
+  if (origin === undefined) {
+    throw new Error(
+      `the stand declares no address on ${host}: ${additional.join(', ') || 'none'}`,
+    )
+  }
 
-  return url.origin
+  return origin
 }
 
 test('a right-to-left language turns the document right to left and back', async ({
@@ -273,14 +278,13 @@ test("a signed-in person's choice reaches their other session and not a stranger
 })
 
 test('on a language address another language is a move: with its own address nothing is remembered, without one the account keeps it first', async ({
-  baseURL,
   page,
   i18n,
 }) => {
   await i18n.exampleInstallation()
-  const main = standOrigin(baseURL, null)
-  const german = standOrigin(baseURL, 'de')
-  const russian = standOrigin(baseURL, 'ru')
+  const main = standOrigin(null)
+  const german = standOrigin('de')
+  const russian = standOrigin('ru')
   const person = await seedTestUser({ email: uniqueEmail() })
   await bindTestUser(expect, page, person, { origin: main })
   const html = page.locator('html')
@@ -372,16 +376,15 @@ test("sign-in brings the account's language over the guest's choice, and sign-ou
 })
 
 test("a sign-in, a sign-out and a guest's language choice on one language address reach the session's other addresses without a reload", async ({
-  baseURL,
   context,
   page,
   i18n,
 }) => {
   await i18n.exampleInstallation()
   const person = await seedTestUser({ email: uniqueEmail() })
-  const main = standOrigin(baseURL, null)
-  const german = standOrigin(baseURL, 'de')
-  const russian = standOrigin(baseURL, 'ru')
+  const main = standOrigin(null)
+  const german = standOrigin('de')
+  const russian = standOrigin('ru')
   const opened: Page[] = []
   try {
     const russianPage = await context.newPage()

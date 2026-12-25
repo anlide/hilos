@@ -253,6 +253,11 @@ export {
   sessionToken,
 } from './sessionCookie.js'
 export {
+  separateSessionAddress,
+  sharedSessionAddresses,
+} from './standAddresses.js'
+export { addressMoveFixtures, type AddressMove } from './standAddressMove.js'
+export {
   ANALYTICS_WRITER_TIMEOUT_MS,
   ANALYTICS_SESSION_LIST_PATH,
   ANALYTICS_SESSION_LIST_HANDLE,

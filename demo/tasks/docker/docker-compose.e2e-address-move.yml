@@ -1,0 +1,12 @@
+# The tasks stand after its primary address moved: the first entry of
+# HILOS_ORIGINS becomes https://tasks.test, the former primary stays an address
+# of the installation, and everything that follows the primary one follows it.
+# scripts/stand-address-move.php recreates the daemon with this file and without
+# it; nothing else starts it. These values win over test-origins.env.
+services:
+  tasks-daemon-test:
+    environment:
+      - HILOS_ORIGINS=https://tasks.test,https://tasks-nginx-test
+      # Every address a passkey may be used on: both, while an installation moves.
+      - HILOS_WEBAUTHN_ORIGIN=https://tasks.test,https://tasks-nginx-test
+      - OAUTH_REDIRECT_URI=https://tasks.test/auth/callback

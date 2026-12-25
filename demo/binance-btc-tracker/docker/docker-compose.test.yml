@@ -347,6 +347,7 @@ services:
         /hilos/demo/binance-btc-tracker/tests/e2e/playwright-report
       HOME: /tmp
       BASE_URL: https://binance-btc-tracker-nginx-test
+      STAND_ADDITIONAL_ORIGINS: https://btc.test,https://de.btc.test,https://ru.btc.test
       # The admin-gated /hilos specs take the grant, and the protected-mode spec
       # drives the freeze, over the daemon command channel (adminGrant.mjs and
       # protectedMode.mjs in framework/frontend/scripts).
