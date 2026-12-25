@@ -23,7 +23,12 @@ Common ground (containers, connection, e2e, stable ids) is in
   `app.config.ts` keeps only `provideBrowserGlobalErrorListeners()`.
 - Flat dist: `outputPath: { "base": "dist", "browser": "" }` so the nginx
   mount stays `../frontend/dist`, uniform with the Vite demos.
-- After `ng build`, run
+- `prebuild` ends with `check-site-origin.mjs`, which refuses a missing or
+  malformed `HILOS_ORIGINS` before `ng build` empties `dist`. Right after
+  `ng build`, `apply-site-origin.mjs dist` writes the first entry of the list
+  over `https://localhost` in the built copies of `public/robots.txt` and
+  `public/sitemap.xml`.
+- After that step, run
   `node node_modules/@hilos/core/bin/theme-head.mjs dist`, then the initial-bundle
   CLI below. In the production
   configuration set `optimization.styles.inlineCritical: false` so Bootstrap's

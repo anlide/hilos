@@ -133,6 +133,7 @@ services:
     working_dir: /hilos/demo/polls/frontend
     environment:
       NPM_CONFIG_UPDATE_NOTIFIER: "false"
+      APP_ENV: prod
       HILOS_ORIGINS: ${HILOS_ORIGINS:-}
       # Browser storage belongs to DOM tests and the browser, not Node SSR.
       NODE_OPTIONS: "--no-experimental-webstorage"

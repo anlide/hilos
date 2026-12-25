@@ -203,8 +203,9 @@ chunk-optimizer pass also runs on a build with a server entry (the static
 prerender), re-cuts the esbuild chunk graph and trims each APF forwarding chunk
 to the names in use, and the forwarding proof below refuses such a chunk. The
 variable keeps the graph the gate proves; Angular 22.0 never ran the pass here.
-After that `ng build` (including static prerender) and theme-head pass, its
-build script runs the same graph policy through the shipped CLI:
+After that `ng build` (including static prerender), the site-address step
+([SSG and the public surface](#ssg-and-the-public-surface)) and theme-head pass,
+its build script runs the same graph policy through the shipped CLI:
 
 ```sh
 node node_modules/@hilos/core/bin/initial-bundle-budget.mjs angular dist --project-sources src/app/pages/routes.ts src/app/app.ts
@@ -399,7 +400,10 @@ declares the public pages as an `@angular/router` config and marks them
 `RenderMode.Prerender`; the builder emits one `<route>/index.html` per page and
 `index.csr.html` as the client-render shell (there is no root `index.html`
 because `/` — the authed SPA — is not prerendered). `robots.txt` / `sitemap.xml`
-are static assets in the Angular demo's `public/`.
+are static assets in the Angular demo's `public/`, written with the address
+`https://localhost`; the build replaces it in their copies in `dist` with the
+site address, the first entry of `HILOS_ORIGINS`
+([installation-addresses.md](../../new-project/installation-addresses.md)).
 
 nginx then serves the prerendered file for a public path
 (`try_files $uri $uri.html $uri/index.html`) and falls back to the SPA shell
@@ -488,13 +492,14 @@ uses internally (`@hilos/angular`'s `prebuild` builds `@hilos/core`, through the
 same script in its `core` mode).
 
 The hook then runs `generate-license-inventory.mjs`, and in a demo that
-prerenders with a Vite SSR build it ends with `check-site-origin.mjs`. That last
-step refuses a missing or malformed `HILOS_ORIGINS`, the list whose first entry
-is the site address
+prerenders with a Vite SSR build, and in an Angular demo, it ends with
+`check-site-origin.mjs`. That last step refuses a missing or malformed
+`HILOS_ORIGINS`, the list whose first entry is the site address
 ([installation-addresses.md](../../new-project/installation-addresses.md)). It
-stands before `vite build` because `vite build` empties `dist`, while the
-prerender step, which reads the address too, runs only after the client build
-has replaced the served files: a refusal in the hook leaves the previous build
+stands before `vite build` or `ng build` because either one empties `dist`, while
+the step that writes the address reads the list only after that: the prerender
+step of a Vite demo, or `apply-site-origin.mjs dist`, which an Angular demo runs
+right after `ng build`. A refusal in the hook therefore leaves the previous build
 in place. The check imports `@hilos/prerender`, which the first step has built.
 
 `prebuild-sdk.mjs` runs a **per-view** script (`build:vue`, `build:react`,

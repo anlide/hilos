@@ -48,9 +48,8 @@ Subsystems read their addresses from these sources.
   `/auth/magic`, `/auth/second-factor/cancel`, and `/status`, respectively.
 - **OAuth callback overrides** use `OAUTH_REDIRECT_URI` and the OAuth redirect
   setting.
-- **Vue and React prerendered SEO output** uses the first entry of
-  `HILOS_ORIGINS` as the site address.
-- **Angular builds** use their static SEO files.
+- **SEO output of a Vue or React prerender and of an Angular static build** uses
+  the first entry of `HILOS_ORIGINS` as the site address.
 
 ## Where to set the list
 
@@ -74,16 +73,15 @@ server. Use the plain `HILOS_ORIGINS` key, without a `VITE_` prefix.
   daemon or the `build` profile's frontend builder. Use the port visitors open
   even when the reverse proxy connects to a different port. For an independent
   staging deployment using the production Compose file, supply its own list
-  and project name. The Vue and React builders, the Hilos website's among
-  them, refuse to build without the list. See the website's
+  and project name. The Vue, React, and Angular builders, the Hilos website's
+  among them, refuse to build without the list. See the website's
   [installation steps](../../demo/hilos-website/README.md#clean-install).
 - **External build.** Pass the same string in the build process environment,
   in the same order as for every daemon. For the site address, a Vue or React
-  prerender needs `HILOS_ORIGINS` alone, so the server's `.env` stays on the
-  server. With `APP_ENV` naming `prod` or `staging`, as the Vue and React
-  builders of `docker-compose.prod.yml` set it, the build also refuses an
-  `http://` entry. Generating Angular's static SEO files from the list is
-  tracked by HIL-2823.
+  prerender or an Angular static build needs `HILOS_ORIGINS` alone, so the
+  server's `.env` stays on the server. With `APP_ENV` naming `prod` or
+  `staging`, as the frontend builders of `docker-compose.prod.yml` set it, the
+  build also refuses an `http://` entry.
 - **Standalone cluster.** Start from `docker/cluster/standalone.env.example`
   and pass the completed file with Compose's `--env-file` when starting
   each node. Set the same explicit list for the external build. The node
@@ -152,9 +150,9 @@ Write `HILOS_ORIGINS` as one comma-separated list of public
 credentials, paths, trailing slashes, query strings, and fragments. Include
 the external HTTPS port when it is non-standard. The first entry sets the
 origin for magic sign-in links, second-factor removal cancellation links,
-Status subscription links, and the Vue and React prerender. The host of that
-entry also supplies the passkey domain for a new installation when the domain
-is first recorded.
+Status subscription links, the Vue and React prerender, and the Angular static
+build. The host of that entry also supplies the passkey domain for a new
+installation when the domain is first recorded.
 See *Subsystem transition and expected outputs* for the other readers.
 
 On the standard HTTPS port, set the following value.
@@ -417,9 +415,8 @@ Use the following order when moving an existing installation from
      `https://new.example.net:8443/auth/magic?email=user%40example.org&token=<magic-token>`,
      `https://new.example.net:8443/auth/second-factor/cancel?token=<cancel-token>`,
      `https://new.example.net:8443/auth/callback` (not in the code yet — HIL-2831),
-     `https://new.example.net:8443/sitemap.xml` in Vue/React prerender, the same
-     URL in Angular static SEO builds (not in the code yet — HIL-2823), and
-     `GET /.well-known/webauthn` on the `rpId` domain
+     `https://new.example.net:8443/sitemap.xml` in Vue/React prerender and
+     Angular static builds, and `GET /.well-known/webauthn` on the `rpId` domain
      (not in the code yet — HIL-2820).
    - End-to-end verification of the live primary-origin update procedure across
      an installation is tracked separately (not in the code yet — HIL-2839).
@@ -611,7 +608,7 @@ and path, as in `https://new.example.net:8443/auth/callback`
 | Build artifact | Active source today | When legacy source is retired | Expected output for `HILOS_ORIGINS=https://new.example.net:8443` |
 |---|---|---|---|
 | `robots.txt` and `sitemap.xml` (Vue and React prerender); on the Hilos website also the prerendered `canonical`, `og:url`, and `og:image` addresses | First entry of `HILOS_ORIGINS` (`resolveSiteOrigin()` from `@hilos/prerender`) | Retired: neither `HILOS_SITE_ORIGIN` nor an `https://localhost` fallback determines the site address | `Sitemap: https://new.example.net:8443/sitemap.xml` in `robots.txt`, `<loc>https://new.example.net:8443/...</loc>` in `https://new.example.net:8443/sitemap.xml`, and, on the Hilos website, `https://new.example.net:8443/...` in emitted `canonical` links |
-| Angular static SEO files (`public/robots.txt` and `public/sitemap.xml`) | Static `https://localhost` entries (`Sitemap: https://localhost/sitemap.xml` and `<loc>https://localhost/...</loc>`) | Hardcoded `https://localhost` entries in Angular static SEO files are replaced from the first entry of `HILOS_ORIGINS` during the build (not in the code yet — HIL-2823) | `Sitemap: https://new.example.net:8443/sitemap.xml` in `robots.txt` and `<loc>https://new.example.net:8443/...</loc>` entries in `https://new.example.net:8443/sitemap.xml` (not in the code yet — HIL-2823) |
+| Angular static SEO files (`public/robots.txt` and `public/sitemap.xml`) | First entry of `HILOS_ORIGINS`, which the build writes over the `https://localhost` address in the copies of the files inside `dist` | Retired: the `https://localhost` entries written in the files under `public/` do not determine the site address of a build | `Sitemap: https://new.example.net:8443/sitemap.xml` in `robots.txt` and `<loc>https://new.example.net:8443/...</loc>` entries in `https://new.example.net:8443/sitemap.xml` |
 
 Build and verification rules:
 
@@ -621,29 +618,26 @@ Build and verification rules:
   frontend leaves previously built URLs in place. Rebuild and redeploy static
   assets when the installation list changes, with the current build origin
   configured as shown in the table. Reordering the list changes the output of
-  the next Vue or React prerender, and of the Angular static SEO build
-  (not in the code yet — HIL-2823).
+  the next Vue or React prerender or Angular static build.
 - **A refused list leaves the previous build in place:** in a Vue or React
-  prerender project `prebuild` checks `HILOS_ORIGINS` before `vite build`
-  empties `dist`, so a missing or refused list leaves the previous `dist`
-  untouched.
+  prerender project and in an Angular one, `prebuild` checks `HILOS_ORIGINS`
+  before `vite build` or `ng build` empties `dist`, so a missing or refused list
+  leaves the previous `dist` untouched.
 - **Check full URLs including port after changing or reordering origins:** After
   rebuilding with `HILOS_ORIGINS=https://new.example.net:8443`, verify:
   - `Sitemap: https://new.example.net:8443/sitemap.xml` in `robots.txt` for
-    Vue/React prerender, and for Angular static builds
-    (not in the code yet — HIL-2823);
+    Vue/React prerender and Angular static builds;
   - `<loc>https://new.example.net:8443/...</loc>` entries (such as `/`,
     `/about`, `/terms`, `/privacy`, `/license`) inside
-    `https://new.example.net:8443/sitemap.xml` for Vue/React prerender, and for
-    Angular static builds (not in the code yet — HIL-2823);
+    `https://new.example.net:8443/sitemap.xml` for Vue/React prerender and
+    Angular static builds;
   - on the Hilos website, emitted
     `<link rel="canonical" href="https://new.example.net:8443/...">` tags
     carrying the full origin and `:8443` port.
-- **Same pages and indexing rules:** In the Vue and React prerender the first
-  entry of `HILOS_ORIGINS` sets only the origin prefix; the set of public pages
-  and the indexing rules (`User-agent: *`, `Allow: /`) do not depend on it. The
-  Angular static SEO change (not in the code yet — HIL-2823) replaces the origin
-  prefix and keeps both.
+- **Same pages and indexing rules:** In the Vue and React prerender and in the
+  Angular static build the first entry of `HILOS_ORIGINS` sets only the origin
+  prefix; the set of public pages and the indexing rules (`User-agent: *`,
+  `Allow: /`) do not depend on it.
 
 ## Proxy configuration before enforcement
 
