@@ -16,11 +16,7 @@ use Hilos\Notification\NotificationDraft;
 use PHPUnit\Framework\TestCase;
 
 /**
- * Unit tests for the cancel link a second-factor removal repeats (HIL-1302).
- *
- * The first notice and the reminder are asked with one token. What is pinned is that both
- * carry that token's link in the body and in data.url, using the notifier's own link builder
- * rather than a second copy of it.
+ * The first removal notice and its reminders link to the current primary installation origin.
  */
 final class SecondFactorResetNotifierTest extends TestCase
 {
@@ -39,51 +35,55 @@ final class SecondFactorResetNotifierTest extends TestCase
     /** @var ?HilosNotifier Notifier the suite had, put back so this file does not decide the next one */
     private ?HilosNotifier $previousNotify = null;
 
+    private ?EnvAccessor $previousEnv = null;
+
     protected function setUp(): void
     {
+        parent::setUp();
         $this->previousNotify = Hilos::$notify;
+        $this->previousEnv = Hilos::$env;
+        Hilos::$env = new EnvAccessor(EnvCatalogStub::class);
+        putenv(EnvConstants::HILOS_ORIGINS->name . '=https://primary.example.test:8443,https://secondary.example.test:443');
+        putenv(EnvConstants::HILOS_SERVER_TEXT_TIME_ZONE_MODE->name . '=utc');
     }
 
     protected function tearDown(): void
     {
         Hilos::$notify = $this->previousNotify;
+        Hilos::$env = $this->previousEnv;
 
         parent::tearDown();
     }
 
     /**
-     * The reminder carries the same cancel link as the notice that opened the removal.
+     * The link keeps the removal token while following the first canonical origin.
      */
-    public function testTheReminderRepeatsTheFirstNoticeLink(): void
+    public function testNoticesLinkToTheCurrentPrimaryOrigin(): void
     {
         $capture = new SecondFactorResetNotifierCapture();
         Hilos::$notify = $capture;
-        $previousEnv = Hilos::$env;
-        $previousMode = getenv(EnvConstants::HILOS_SERVER_TEXT_TIME_ZONE_MODE->name);
-        try {
-            Hilos::$env = new EnvAccessor(EnvCatalogStub::class);
-            putenv(EnvConstants::HILOS_SERVER_TEXT_TIME_ZONE_MODE->name . '=utc');
+        $legacyKey = 'HILOS_SECOND_FACTOR_CANCEL_URL';
+        putenv($legacyKey . '=https://legacy.example.test/cancel');
+        self::assertArrayNotHasKey($legacyKey, EnvCatalogStub::getCatalog());
 
-            SecondFactorResetNotifier::requested(self::USER_ID, self::TOKEN, self::EFFECTIVE_AT_MS);
-            SecondFactorResetNotifier::reminder(self::USER_ID, self::TOKEN, self::EFFECTIVE_AT_MS);
+        SecondFactorResetNotifier::requested(self::USER_ID, self::TOKEN, self::EFFECTIVE_AT_MS);
+        SecondFactorResetNotifier::reminder(self::USER_ID, self::TOKEN, self::EFFECTIVE_AT_MS);
+        putenv(EnvConstants::HILOS_ORIGINS->name . '=https://secondary.example.test:443,https://primary.example.test:8443');
+        SecondFactorResetNotifier::reminder(self::USER_ID, self::TOKEN, self::EFFECTIVE_AT_MS);
 
-            self::assertCount(2, $capture->drafts);
-            $requested = $capture->drafts[0];
-            $reminder = $capture->drafts[1];
-            $url = SecondFactorResetNotifier::cancelUrl(self::TOKEN);
-            self::assertSame(SecondFactorNotificationType::RESET_REQUESTED, $requested->type);
-            self::assertSame(SecondFactorNotificationType::RESET_REMINDER, $reminder->type);
-            self::assertIsArray($requested->data);
-            self::assertIsArray($reminder->data);
-            self::assertSame($url, $requested->data['url']);
-            self::assertSame($url, $reminder->data['url']);
-            self::assertStringContainsString($url, (string)$requested->body);
-            self::assertStringContainsString($url, (string)$reminder->body);
-            self::assertStringContainsString(self::TOKEN, $url);
-        } finally {
-            Hilos::$env = $previousEnv;
-            putenv(EnvConstants::HILOS_SERVER_TEXT_TIME_ZONE_MODE->name . ($previousMode === false ? '' : '=' . $previousMode));
-        }
+        self::assertCount(3, $capture->drafts);
+        [$requested, $reminder, $nextReminder] = $capture->drafts;
+        $url = 'https://primary.example.test:8443/auth/second-factor/cancel?token=' . self::TOKEN;
+        $nextUrl = 'https://secondary.example.test/auth/second-factor/cancel?token=' . self::TOKEN;
+        self::assertSame(SecondFactorNotificationType::RESET_REQUESTED, $requested->type);
+        self::assertSame(SecondFactorNotificationType::RESET_REMINDER, $reminder->type);
+        self::assertSame(SecondFactorNotificationType::RESET_REMINDER, $nextReminder->type);
+        self::assertSame(['url' => $url], $requested->data);
+        self::assertSame(['url' => $url], $reminder->data);
+        self::assertSame(['url' => $nextUrl], $nextReminder->data);
+        self::assertStringEndsWith($url, (string)$requested->body);
+        self::assertStringEndsWith($url, (string)$reminder->body);
+        self::assertStringEndsWith($nextUrl, (string)$nextReminder->body);
     }
 
     /**
@@ -93,29 +93,20 @@ final class SecondFactorResetNotifierTest extends TestCase
     {
         $capture = new SecondFactorResetNotifierCapture();
         Hilos::$notify = $capture;
-        $previousEnv = Hilos::$env;
-        $previousMode = getenv(EnvConstants::HILOS_SERVER_TEXT_TIME_ZONE_MODE->name);
-        try {
-            Hilos::$env = new EnvAccessor(EnvCatalogStub::class);
-            putenv(EnvConstants::HILOS_SERVER_TEXT_TIME_ZONE_MODE->name . '=utc');
 
-            SecondFactorResetNotifier::requested(self::USER_ID, self::TOKEN, self::FRACTIONAL_EFFECTIVE_AT_MS);
-            SecondFactorResetNotifier::reminder(self::USER_ID, self::TOKEN, self::FRACTIONAL_EFFECTIVE_AT_MS);
-            SecondFactorResetNotifier::requested(
-                self::USER_ID,
-                self::TOKEN,
-                self::FRACTIONAL_EFFECTIVE_AT_MS - TimeConstants::MS_PER_SECOND,
-            );
+        SecondFactorResetNotifier::requested(self::USER_ID, self::TOKEN, self::FRACTIONAL_EFFECTIVE_AT_MS);
+        SecondFactorResetNotifier::reminder(self::USER_ID, self::TOKEN, self::FRACTIONAL_EFFECTIVE_AT_MS);
+        SecondFactorResetNotifier::requested(
+            self::USER_ID,
+            self::TOKEN,
+            self::FRACTIONAL_EFFECTIVE_AT_MS - TimeConstants::MS_PER_SECOND,
+        );
 
-            self::assertCount(3, $capture->drafts);
-            $writtenMinute = '2026-01-15 12:34 +00:00 (UTC)';
-            self::assertStringContainsString($writtenMinute, (string)$capture->drafts[0]->body);
-            self::assertStringContainsString($writtenMinute, (string)$capture->drafts[1]->body);
-            self::assertStringContainsString($writtenMinute, (string)$capture->drafts[2]->body);
-        } finally {
-            Hilos::$env = $previousEnv;
-            putenv(EnvConstants::HILOS_SERVER_TEXT_TIME_ZONE_MODE->name . ($previousMode === false ? '' : '=' . $previousMode));
-        }
+        self::assertCount(3, $capture->drafts);
+        $writtenMinute = '2026-01-15 12:34 +00:00 (UTC)';
+        self::assertStringContainsString($writtenMinute, (string)$capture->drafts[0]->body);
+        self::assertStringContainsString($writtenMinute, (string)$capture->drafts[1]->body);
+        self::assertStringContainsString($writtenMinute, (string)$capture->drafts[2]->body);
     }
 }
 

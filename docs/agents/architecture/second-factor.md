@@ -91,7 +91,7 @@ opens the factor; hashing the codes would add work and protect nothing.
 a copy of the database already holds the app secret, so it already opens the
 factor, and the link only cancels a removal. Hashing it would leave a reminder
 with nothing to repeat. The token stays out of the object, the view and the
-browser. The first notice and every daily reminder carry the same link.
+browser. The first notice and every daily reminder carry the same stored cancel token.
 
 ## Account merge
 
@@ -372,13 +372,15 @@ tick does nothing; on its answer the library tells the session holder, which
 drops the trusts, and mails the person. A reminder is marked first, by a
 conditional write the same day cannot repeat, and mailed on the answer: a letter
 that fails after the mark loses that day's reminder, rather than a failed mark
-sending one every minute. The reminder carries the same "it was not me" link as
-the first notice (`HILOS_SECOND_FACTOR_CANCEL_URL`, route
-`/auth/second-factor/cancel`). Every notice is a mandatory notification type on
-every channel, and the link cancels the removal without signing in - the library
-finds the removal by its token, the person's agent cancels it. Any accepted code
-on the code step cancels a standing removal too — whoever shows the factor has
-not lost it.
+sending one every minute. The first notice and each reminder read the first
+canonical origin in `HILOS_ORIGINS` using `InstallationOrigins`. They append
+`/auth/second-factor/cancel` with the stored removal token in the `token` query
+parameter and put the link at the end of the body and in `data.url`. A change to
+the first origin takes effect with the next notice. Cancellation and completion
+notices carry no link. Each notice is a mandatory notification type. The link
+cancels the removal without signing in. The library finds the removal by its
+token and the person's agent cancels it. Any accepted code on the code step
+cancels a standing removal too — whoever shows the factor has not lost it.
 
 ## The app-code ceiling
 

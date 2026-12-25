@@ -12,6 +12,7 @@ import {
   createTestUser,
   grantAdminToSelf,
 } from '../../../../../framework/frontend/e2e/index.js'
+import { standAddresses } from '../../../../../framework/frontend/scripts/standAddresses.mjs'
 import { waitForMailTo } from '../../../../../framework/frontend/scripts/standMailbox.mjs'
 
 /** The subject of the notice that a removal was asked for. */
@@ -19,7 +20,7 @@ const RESET_REQUESTED_SUBJECT = 'Removal of two-step verification requested'
 
 /** The "it was not me" link in that notice. */
 const CANCEL_LINK_PATTERN =
-  /(https?:\/\/\S+\/auth\/second-factor\/cancel\?token=\S+)/
+  /(?:^|\s)(https?:\/\/\S+\/auth\/second-factor\/cancel\?token=\S+)/
 
 /**
  * A page in a browser of its own: no cookie, so no trust either.
@@ -49,17 +50,14 @@ test('announces a removal by mail, and its link cancels it without signing in', 
   await expect(page.getByTestId('profile-2fa-reset-pending')).toBeVisible()
 
   const mail = await waitForMailTo(user.email, RESET_REQUESTED_SUBJECT)
-  const link = CANCEL_LINK_PATTERN.exec(mail.text)?.[1]
-  expect(link).toBeTruthy()
-  const url = new URL(link ?? '')
+  const link = CANCEL_LINK_PATTERN.exec(mail.text)?.[1] ?? ''
+  const token = /\?token=([0-9a-fA-F]{64})$/.exec(link)?.[1]
+  expect(token).toBeDefined()
+  const { primary } = standAddresses()
+  expect(link).toBe(`${primary}/auth/second-factor/cancel?token=${token}`)
 
   const stranger = await freshPage(browser)
-  await gotoAuthReturn(
-    expect,
-    stranger,
-    `${url.pathname}${url.search}`,
-    'auth-second-factor-cancel',
-  )
+  await gotoAuthReturn(expect, stranger, link, 'auth-second-factor-cancel')
   await expect(
     stranger.getByTestId('auth-second-factor-cancel-done'),
   ).toBeVisible()

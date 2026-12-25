@@ -570,9 +570,7 @@ final class UserProtectionCreationIntegrationTest extends ProfileIntegrationTest
     public function testResetReadsTheOwnerWaitAndNotifiesOnlyAfterCommitWithoutLeakingItsToken(): void
     {
         $previousNotifier = Hilos::$notify;
-        $key = EnvConstants::HILOS_SECOND_FACTOR_CANCEL_URL->name;
-        $previousUrl = getenv($key);
-        putenv($key . '=https://example.test/cancel');
+        putenv(EnvConstants::HILOS_ORIGINS->name . '=https://example.test');
         $notifier = new class extends HilosNotifier {
             /** @var list<NotificationDraft> Requests observed after their commits */
             public array $drafts = [];
@@ -618,7 +616,6 @@ final class UserProtectionCreationIntegrationTest extends ProfileIntegrationTest
             self::assertSame($reset, Hilos::$db->secondFactorResets->liveOf(self::USER_ID));
         } finally {
             Hilos::$notify = $previousNotifier;
-            putenv($previousUrl === false ? $key : $key . '=' . $previousUrl);
         }
     }
 

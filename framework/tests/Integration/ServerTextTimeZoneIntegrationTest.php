@@ -230,13 +230,12 @@ final class ServerTextTimeZoneIntegrationTest extends FrameworkRollbackIntegrati
     private function assertDatedNotifications(int $userId, int $momentMs, string $expectedTime): void
     {
         $previousNotify = Hilos::$notify;
-        $previousCancelUrl = getenv(EnvConstants::HILOS_SECOND_FACTOR_CANCEL_URL->name);
         $capture = new ServerTextTimeZoneNotifierCapture();
         try {
             Hilos::$notify = $capture;
-            putenv(EnvConstants::HILOS_SECOND_FACTOR_CANCEL_URL->name . '=https://example.test/cancel-second-factor');
+            putenv(EnvConstants::HILOS_ORIGINS->name . '=https://example.test:8443,https://secondary.example.test');
             $token = 'cancel-token';
-            $url = 'https://example.test/cancel-second-factor?token=cancel-token';
+            $url = 'https://example.test:8443/auth/second-factor/cancel?token=cancel-token';
 
             SecondFactorLockNotifier::locked($userId, 3, $momentMs);
             SecondFactorResetNotifier::requested($userId, $token, $momentMs);
@@ -273,7 +272,6 @@ final class ServerTextTimeZoneIntegrationTest extends FrameworkRollbackIntegrati
             }
         } finally {
             Hilos::$notify = $previousNotify;
-            putenv(EnvConstants::HILOS_SECOND_FACTOR_CANCEL_URL->name . ($previousCancelUrl === false ? '' : '=' . $previousCancelUrl));
         }
     }
 

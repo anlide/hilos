@@ -476,14 +476,6 @@ enum EnvConstants
     case HILOS_VERIFICATION_SEND_CAP_SMS;
 
     /**
-     * Absolute address of the screen the "it was not me" link of a second-factor removal opens
-     * (HIL-494). The link's token is appended as a query param, and the result is what every
-     * announcement of the removal carries - the letter, the SMS, the push and the bell - so
-     * it has to survive leaving the application and is the project's to set.
-     */
-    case HILOS_SECOND_FACTOR_CANCEL_URL;
-
-    /**
      * Wrong authenticator-app codes a person may enter within a day before app codes are
      * locked (HIL-1285). Default 10. Counted per person wherever the code is entered - the
      * sign-in step, the profile and the confirmation of an operation; backup codes are not

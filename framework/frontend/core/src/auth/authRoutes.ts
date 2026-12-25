@@ -1,15 +1,14 @@
 // The routes an auth flow comes BACK on (HIL-409): a magic link opened from a mail
 // client, a provider's redirect after an OAuth consent screen, and the "it was not
-// me" link of a second-factor removal (HIL-494). All are entered by something
-// outside the app — an email, a provider — so both halves have to agree on the
-// path.
+// me" link of a second-factor removal (HIL-494). These paths bring the browser
+// back from a notification or a provider, so the frontend and backend agree
+// on where each flow resumes.
 //
-// They are paths and not page keys: nothing subscribes here. Each is a relay that
-// dispatches once and says or navigates on, which is why none appears in HilosPages.
-// The magic link has no setting of its own: its letter always opens the path below on
-// the installation's primary address, the first entry of HILOS_ORIGINS. A deployment
-// that serves either of the other two elsewhere overrides its backend redirect/link
-// setting and registers its own route.
+// These routes bypass page subscriptions. Each dispatches the action and reports
+// the result or navigates onward. Magic sign-in and second-factor cancel links
+// open on the primary installation origin, the first entry of HILOS_ORIGINS.
+// Deployments with a custom OAuth callback path configure the backend redirect
+// and register the matching frontend route.
 
 /**
  * Where a magic-link email lands: this path on the installation's primary
@@ -25,9 +24,9 @@ export const AUTH_MAGIC_LINK_PATH = '/auth/magic'
 export const AUTH_OAUTH_CALLBACK_PATH = '/auth/callback'
 
 /**
- * Where the "it was not me" link of a second-factor removal lands (HIL-494;
- * backend default: `EnvCatalogStub` `HILOS_SECOND_FACTOR_CANCEL_URL`). It works
- * without signing in: the token in the link is the whole proof.
+ * The path of the "it was not me" link on the primary installation origin,
+ * the first entry of `HILOS_ORIGINS`. Guests can cancel a second-factor removal
+ * with the `token` query parameter.
  */
 export const AUTH_SECOND_FACTOR_CANCEL_PATH = '/auth/second-factor/cancel'
 

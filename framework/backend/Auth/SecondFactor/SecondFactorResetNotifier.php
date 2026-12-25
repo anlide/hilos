@@ -5,7 +5,6 @@ declare(strict_types=1);
 namespace Hilos\Auth\SecondFactor;
 
 use DateTimeImmutable;
-use Hilos\Constants\EnvConstants;
 use Hilos\Constants\TimeConstants;
 use Hilos\Core\Exception\InvalidArgumentException;
 use Hilos\Core\Exception\LogicException;
@@ -13,6 +12,7 @@ use Hilos\Database\DatabaseException;
 use Hilos\Database\Exception\View\Collection\ItemNotFoundException;
 use Hilos\Environment\Exception\EnvException;
 use Hilos\Environment\Exception\EnvInvalidValueException;
+use Hilos\Environment\InstallationOrigins;
 use Hilos\Hilos;
 use Hilos\Notification\NotificationDraft;
 use Hilos\Notification\NotificationSeverity;
@@ -23,8 +23,9 @@ use Hilos\Utils\Helpers\TimeHelper;
  *
  * Four announcements ({@see SecondFactorNotificationType}), all mandatory, all at warning: the
  * removal asked for, the daily reminder, the cancel, and the removal carried out. The first
- * and every reminder carry the same "it was not me" link - in the body for mail and SMS, and
- * as `data.url`, which the push opens and the bell links to. No channel is chosen here: a
+ * notice and every reminder carry the "it was not me" link in the body for mail and SMS and
+ * as `data.url`, which the push opens and the bell links to. Each uses the current primary
+ * installation origin and the token of the removal. No channel is chosen here: a
  * mandatory type goes to every enabled channel the person has an address on, whatever their
  * own preferences say.
  *
@@ -34,6 +35,9 @@ final class SecondFactorResetNotifier
 {
     /** Query parameter the cancel link carries its token in. */
     public const string TOKEN_PARAM = 'token';
+
+    /** Path the cancel link opens on the primary installation origin. */
+    private const string CANCEL_PATH = '/auth/second-factor/cancel';
 
     /** Key of the link in the notification data - the one push and bell read. */
     private const string DATA_URL = 'url';
@@ -48,8 +52,8 @@ final class SecondFactorResetNotifier
      * @param string $token Token of the cancel link
      * @param int $effectiveAtMs Moment the removal takes effect (epoch milliseconds)
      * @throws InvalidArgumentException When the recipient View is invalid or the emit signal cannot be queued
-     * @throws EnvException When the cancel link or server text configuration cannot be read
-     * @throws EnvInvalidValueException When the server text mode is invalid
+     * @throws EnvException When the installation origins or server text configuration cannot be read
+     * @throws EnvInvalidValueException When the origins configuration or server text mode is invalid
      * @throws ItemNotFoundException When the required recipient no longer exists
      * @throws DatabaseException When loading the recipient fails
      * @throws LogicException When the users collection is not configured
@@ -74,14 +78,14 @@ final class SecondFactorResetNotifier
     }
 
     /**
-     * Reminds that a removal still stands, repeating the cancel link of the first notice.
+     * Reminds that a removal still stands, issuing a link with the same cancel token.
      *
      * @param int $userId Person whose second factor is to be removed
      * @param string $token Token of the cancel link
      * @param int $effectiveAtMs Moment the removal takes effect (epoch milliseconds)
      * @throws InvalidArgumentException When the recipient View is invalid or the emit signal cannot be queued
-     * @throws EnvException When the cancel link or server text configuration cannot be read
-     * @throws EnvInvalidValueException When the server text mode is invalid
+     * @throws EnvException When the installation origins or server text configuration cannot be read
+     * @throws EnvInvalidValueException When the origins configuration or server text mode is invalid
      * @throws ItemNotFoundException When the required recipient no longer exists
      * @throws DatabaseException When loading the recipient fails
      * @throws LogicException When the users collection is not configured
@@ -140,15 +144,16 @@ final class SecondFactorResetNotifier
     }
 
     /**
-     * Builds the "it was not me" link of a removal.
+     * Builds the "it was not me" link on the first validated origin in HILOS_ORIGINS.
      *
      * @param string $token Token of the cancel link
      * @return string Absolute link
-     * @throws EnvException When the cancel link address cannot be read
+     * @throws EnvException When HILOS_ORIGINS or APP_ENV cannot be read
+     * @throws EnvInvalidValueException When the environment accessor is uninitialized or HILOS_ORIGINS is invalid
      */
     public static function cancelUrl(string $token): string
     {
-        return Hilos::$env[EnvConstants::HILOS_SECOND_FACTOR_CANCEL_URL]->string() . '?'
+        return InstallationOrigins::fromEnv()->primaryOrigin() . self::CANCEL_PATH . '?'
             . http_build_query([self::TOKEN_PARAM => $token]);
     }
 

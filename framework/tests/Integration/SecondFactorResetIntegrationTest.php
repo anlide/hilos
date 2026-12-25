@@ -30,6 +30,7 @@ use Hilos\Auth\SecondFactor\SecondFactorSettingsCatalog;
 use Hilos\Auth\SecondFactor\Totp;
 use Hilos\Auth\StepUp\StepUpMessages;
 use Hilos\Auth\StepUp\StepUpOperationKey;
+use Hilos\Constants\EnvConstants;
 use Hilos\Constants\HilosAgentType;
 use Hilos\Constants\HilosSignalConstants;
 use Hilos\Constants\SignalConstants;
@@ -163,6 +164,7 @@ final class SecondFactorResetIntegrationTest extends HilosSessionIntegrationTest
         parent::setUp();
         self::runPasskeyStub(down: true);
         self::runPasskeyStub(down: false);
+        putenv(EnvConstants::HILOS_ORIGINS->name . '=https://primary.example.test:8443,https://secondary.example.test');
 
         $this->previousSignalRouter = Hilos::$sr;
         $this->previousRt = Hilos::$rt;
@@ -716,6 +718,9 @@ final class SecondFactorResetIntegrationTest extends HilosSessionIntegrationTest
     public function testARemovalIsCanceledByItsLinkOnce(): void
     {
         $this->connectFirstApp();
+        $factorId = Hilos::$db->secondFactors->confirmedOf(self::USER_ID)[0]->id;
+        $backupCodes = Hilos::$db->secondFactorBackupCodes->entriesOf(self::USER_ID);
+        $this->assertCount(SecondFactorSettings::DEFAULT_BACKUP_CODES, $backupCodes);
         $this->drain();
 
         $this->act(self::ACCEPT_KEY, HilosSignalConstants::PROFILE_SECOND_FACTOR_RESET_REQUEST, new ProfileSecondFactorResetRequestActionDTO());
@@ -727,18 +732,38 @@ final class SecondFactorResetIntegrationTest extends HilosSessionIntegrationTest
             $reset->effectiveAt - $reset->requestedAt,
             2 * TimeConstants::MS_PER_SECOND,
         );
+        $storedToken = $reset->readCancelToken();
+        $this->assertNotNull($storedToken);
+        $expectedUrl = 'https://primary.example.test:8443/auth/second-factor/cancel?token=' . $storedToken;
         $announcement = $this->announcement(SecondFactorNotificationType::RESET_REQUESTED);
-        $url = $announcement?->data['url'] ?? null;
-        $this->assertIsString($url, 'The announcement carries the cancel link');
-        parse_str((string)parse_url($url, PHP_URL_QUERY), $query);
-        $token = $query[SecondFactorResetNotifier::TOKEN_PARAM] ?? null;
-        $this->assertIsString($token);
-        $this->assertSame($token, $reset->readCancelToken());
-        $this->assertStringContainsString($url, (string)$announcement?->body);
+        $this->assertNotNull($announcement);
+        $this->assertSame($expectedUrl, $announcement->data['url'] ?? null);
+        $this->assertStringEndsWith($expectedUrl, (string)$announcement->body);
+        $token = $this->tokenOf($announcement);
+        $this->assertSame($storedToken, $token);
         $this->assertNotContains($token, $reset->toArray());
+
+        $resetId = (int)$reset->id;
+        $deadline = $reset->effectiveAt;
+        $dueIds = [];
+        foreach (Hilos::$db->secondFactorResets->dueBy($deadline) as $due) {
+            $dueIds[] = (int)$due->id;
+        }
+        $this->assertContains($resetId, $dueIds);
 
         $this->act('accept-anyone', HilosSignalConstants::HILOS_SECOND_FACTOR_RESET_CANCEL_LINK, new SecondFactorResetCancelLinkActionDTO($token));
         $this->assertNull(Hilos::$db->secondFactorResets->liveOf(self::USER_ID));
+        $dueIds = [];
+        foreach (Hilos::$db->secondFactorResets->dueBy($deadline) as $due) {
+            $dueIds[] = (int)$due->id;
+        }
+        $this->assertNotContains($resetId, $dueIds);
+        $this->assertNotNull($this->announcement(SecondFactorNotificationType::RESET_CANCELED));
+        $this->assertNull($this->announcement(SecondFactorNotificationType::RESET_COMPLETED));
+        $factors = Hilos::$db->secondFactors->confirmedOf(self::USER_ID);
+        $this->assertCount(1, $factors);
+        $this->assertSame($factorId, $factors[0]->id);
+        $this->assertEquals($backupCodes, Hilos::$db->secondFactorBackupCodes->entriesOf(self::USER_ID));
 
         $this->expectException(ValidationException::class);
         $this->act('accept-anyone', HilosSignalConstants::HILOS_SECOND_FACTOR_RESET_CANCEL_LINK, new SecondFactorResetCancelLinkActionDTO($token));
@@ -858,7 +883,17 @@ final class SecondFactorResetIntegrationTest extends HilosSessionIntegrationTest
         $this->connectFirstApp();
         $this->requestAndAgeTheNotice();
         $this->tick();
-        $token = $this->tokenOf($this->announcement(SecondFactorNotificationType::RESET_REMINDER));
+        $reset = Hilos::$db->secondFactorResets->liveOf(self::USER_ID);
+        $this->assertNotNull($reset);
+        $storedToken = $reset->readCancelToken();
+        $this->assertNotNull($storedToken);
+        $expectedUrl = 'https://primary.example.test:8443/auth/second-factor/cancel?token=' . $storedToken;
+        $reminder = $this->announcement(SecondFactorNotificationType::RESET_REMINDER);
+        $this->assertNotNull($reminder);
+        $this->assertSame($expectedUrl, $reminder->data['url'] ?? null);
+        $this->assertStringEndsWith($expectedUrl, (string)$reminder->body);
+        $token = $this->tokenOf($reminder);
+        $this->assertSame($storedToken, $token);
 
         $this->act('accept-anyone', HilosSignalConstants::HILOS_SECOND_FACTOR_RESET_CANCEL_LINK, new SecondFactorResetCancelLinkActionDTO($token));
         $this->assertNull(Hilos::$db->secondFactorResets->liveOf(self::USER_ID));

@@ -27,7 +27,7 @@ the shared `InstallationOrigins` / `InstallationOrigin` parser, host/origin
 matching contract, and `framework/tests/Fixtures/installation-origins.json`).
 In a project with `HilosFeature::I18N`, startup then compares the language
 addresses with the list (`LanguageAddresses::assertListedFor()`).
-Each subsystem still reads its existing configuration:
+Subsystems read their addresses from these sources.
 
 - **WebSocket endpoint:** same-origin `/ws` on the page's address by default in
   Vue, React, and Angular. Vue and React builds accept `VITE_WS_URL` when the
@@ -43,15 +43,14 @@ Each subsystem still reads its existing configuration:
   configured: the first write takes the host of the first `HILOS_ORIGINS` entry,
   and later changes to the list leave it as it is
   ([Passkeys (WebAuthn)](#passkeys-webauthn)).
-- **Outbound email links, OAuth callback overrides, and Angular SEO origin:**
-  magic sign-in links use `/auth/magic` and Status subscription links use
-  `/status`, both on the first `HILOS_ORIGINS` entry. Second-factor cancellation
-  links use their existing variable (`HILOS_SECOND_FACTOR_CANCEL_URL`). OAuth callback
-  overrides use `OAUTH_REDIRECT_URI` and the OAuth redirect setting. Angular
-  builds use their static SEO files.
-
-The Vue and React prerender takes the site address for its SEO output from the
-first entry of `HILOS_ORIGINS`.
+- **Magic sign-in, second-factor removal cancellation, and Status subscription
+  links** use the first canonical origin in `HILOS_ORIGINS` with
+  `/auth/magic`, `/auth/second-factor/cancel`, and `/status`, respectively.
+- **OAuth callback overrides** use `OAUTH_REDIRECT_URI` and the OAuth redirect
+  setting.
+- **Vue and React prerendered SEO output** uses the first entry of
+  `HILOS_ORIGINS` as the site address.
+- **Angular builds** use their static SEO files.
 
 ## Where to set the list
 
@@ -151,12 +150,12 @@ and `/ws` WebSocket upgrades from a single public HTTPS address.
 Write `HILOS_ORIGINS` as one comma-separated list of public
 `scheme://host[:port]` origins with the primary address first. Omit spaces,
 credentials, paths, trailing slashes, query strings, and fragments. Include
-the external HTTPS port when it is non-standard. Magic sign-in links use
-`/auth/magic` and Status subscription links use `/status`, both on the first
-entry, and the Vue and React prerender reads the site address from it. The
-passkey domain comes from that entry too, but only when it is first recorded.
-*Subsystem transition and expected outputs* lists the changes that move the
-other readers to it.
+the external HTTPS port when it is non-standard. The first entry sets the
+origin for magic sign-in links, second-factor removal cancellation links,
+Status subscription links, and the Vue and React prerender. The host of that
+entry also supplies the passkey domain for a new installation when the domain
+is first recorded.
+See *Subsystem transition and expected outputs* for the other readers.
 
 On the standard HTTPS port, set the following value.
 
@@ -239,11 +238,10 @@ primary-origin links:
   Choosing a language without a dedicated host of its own saves the ordinary
   preference (on the session for a guest, on the account for a signed-in user)
   and sends the browser to `HILOS_LANGUAGE_MAIN_HOST` (`www.example.org`).
-- **Outbound email links:** Magic sign-in links use `/auth/magic`, and Status
-  subscription confirmation and unsubscribe links use `/status`, on the first
-  entry of `HILOS_ORIGINS` (`https://app.example.org`). Second-factor removal
-  cancellation links will use that origin when their builder moves from
-  `HILOS_SECOND_FACTOR_CANCEL_URL` (not in the code yet — HIL-2815).
+- **Outbound email links** use the first entry of `HILOS_ORIGINS`
+  (`https://app.example.org`). Magic sign-in uses `/auth/magic`,
+  second-factor removal cancellation uses `/auth/second-factor/cancel`, and
+  Status subscription confirmation and unsubscribe use `/status`.
 - **Startup check against `HILOS_ORIGINS` (active in this version):** The daemon
   refuses to start when `HILOS_LANGUAGE_MAIN_HOST` or a host in
   `HILOS_LANGUAGE_HOSTS` is not a host of `HILOS_ORIGINS`. It also refuses when,
@@ -416,7 +414,8 @@ Use the following order when moving an existing installation from
    - Check the resulting URLs and documents across every subsystem against the
      full new primary origin `https://new.example.net:8443` (including `:8443`),
      comparing them with the transition tables below — including
-     `https://new.example.net:8443/auth/magic?...`,
+     `https://new.example.net:8443/auth/magic?email=user%40example.org&token=<magic-token>`,
+     `https://new.example.net:8443/auth/second-factor/cancel?token=<cancel-token>`,
      `https://new.example.net:8443/auth/callback` (not in the code yet — HIL-2831),
      `https://new.example.net:8443/sitemap.xml` in Vue/React prerender, the same
      URL in Angular static SEO builds (not in the code yet — HIL-2823), and
@@ -437,9 +436,9 @@ in `<angle-brackets>` and `user%40example.org` are synthetic placeholders.
 
 | Outbound link | Active source today | Transition status | Expected output for `HILOS_ORIGINS=https://new.example.net:8443` |
 |---|---|---|---|
-| Magic sign-in link | First entry of `HILOS_ORIGINS` plus `/auth/magic` (`VerificationService` + `MagicLinkUrl::build()`) | Active | `https://new.example.net:8443/auth/magic?email=user%40example.org&token=<magic-token>` |
-| Second-factor removal cancel link ("it was not me") | `HILOS_SECOND_FACTOR_CANCEL_URL` (`SecondFactorResetNotifier::cancelUrl()`) | Retired when the cancel-link builder derives `/auth/second-factor/cancel` from the first entry of `HILOS_ORIGINS` (not in the code yet — HIL-2815) | `https://new.example.net:8443/auth/second-factor/cancel?token=<cancel-token>` (not in the code yet — HIL-2815) |
-| Status subscription confirm and unsubscribe links | First entry of `HILOS_ORIGINS` plus `/status` (`StatusSubscriptionLink::fromEnvironment()`) | Active; token stays in the URL fragment | `https://new.example.net:8443/status#status-confirm=<64-hex-token>` and `https://new.example.net:8443/status#status-unsubscribe=<64-hex-token>` |
+| Magic sign-in link | First canonical origin in `HILOS_ORIGINS` plus `/auth/magic` (`VerificationService` + `MagicLinkUrl::build()`) | Active | `https://new.example.net:8443/auth/magic?email=user%40example.org&token=<magic-token>` |
+| Second-factor removal cancel link ("it was not me") | First canonical origin in `HILOS_ORIGINS` plus `/auth/second-factor/cancel` (`SecondFactorResetNotifier::cancelUrl()`) | Active with the token in the query string | `https://new.example.net:8443/auth/second-factor/cancel?token=<cancel-token>` |
+| Status subscription confirm and unsubscribe links | First entry of `HILOS_ORIGINS` plus `/status` (`StatusSubscriptionLink::fromEnvironment()`) | Active with the token in the URL fragment | `https://new.example.net:8443/status#status-confirm=<64-hex-token>` and `https://new.example.net:8443/status#status-unsubscribe=<64-hex-token>` |
 
 Path, parameter, and session rules:
 
@@ -449,8 +448,8 @@ Path, parameter, and session rules:
   Second-factor removal cancellation links keep the `token` query parameter on
   `/auth/second-factor/cancel` (`AUTH_SECOND_FACTOR_CANCEL_PATH`) and work
   without an authenticated session because the token in the link is the whole
-  proof (not in the code yet — HIL-2815). Status subscription confirmation and
-  unsubscribe links keep their 64-character hexadecimal secret strictly inside
+  proof. Status subscription confirmation and unsubscribe links keep their
+  64-character hexadecimal secret strictly inside
   the URL fragment (`#status-confirm=…` and `#status-unsubscribe=…`), never in
   the query string or path.
 - **Two completion choices from one magic-link email:** Every magic-link email
