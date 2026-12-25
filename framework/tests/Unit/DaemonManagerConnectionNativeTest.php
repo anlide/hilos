@@ -855,11 +855,6 @@ final class ConnectionNativeMesh implements ClientMesh
     {
     }
 
-    /** @param list<string> $acceptKeys Unused group departures */
-    public function broadcastGroupLeaveAll(array $acceptKeys, int $throughMembershipGeneration): void
-    {
-    }
-
     /**
      * @param list<string> $opened Actual batched opens
      * @param list<string> $closed Actual batched closes

@@ -86,38 +86,6 @@ final class MembershipTopic
     }
 
     /**
-     * @param list<array-key> $nodeIds Recipients selected by the peer server
-     * @param array<string, PeerNodeSession> $sessions Current generations held by the peer server
-     * @return array<array-key, list<string>> Distinct direct and witnessed starts for each requested node
-     */
-    public function witnessedStarts(array $nodeIds, array $sessions): array
-    {
-        if ($nodeIds === []) {
-            return [];
-        }
-
-        $startsByNode = [];
-        foreach ($nodeIds as $nodeId) {
-            $direct = $this->directStart((string)$nodeId);
-            $startsByNode[$nodeId] = $direct !== null && $direct !== '' ? [$direct => $direct] : [];
-        }
-
-        foreach ($sessions as $owner) {
-            $copy = $this->copies[$owner->nodeId] ?? null;
-            if (!$copy?->isFreshFor($owner) || !($this->isCurrent)($owner) || !$copy->picture instanceof MembershipPicture) {
-                continue;
-            }
-            foreach ($copy->picture->nodes as $entry) {
-                if (isset($startsByNode[$entry->nodeId]) && $entry->start !== null && $entry->start !== '') {
-                    $startsByNode[$entry->nodeId][$entry->start] = $entry->start;
-                }
-            }
-        }
-
-        return array_map(array_values(...), $startsByNode);
-    }
-
-    /**
      * @param PeerNodeSession $source Session carrying an incoming topic frame
      * @return ?PeerTopicCopy Owner's copy, or null when the source session has ended or been replaced
      */

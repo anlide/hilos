@@ -1216,7 +1216,11 @@ final class PeerServerClientDeliveryTest extends TestCase
         try {
             $pipe = $this->linkConnectionOrderNodes($network);
             $keys = match ($kind) {
-                ConnectionsOrderKind::Close, ConnectionsOrderKind::LeaveGroups => ['ak-1', 'ak-2'],
+                ConnectionsOrderKind::Close => ['ak-1', 'ak-2'],
+                ConnectionsOrderKind::LeaveGroups => [
+                    ClusterAcceptKey::compose('recipient', str_repeat('a', ClusterAcceptKey::RANDOM_LENGTH)),
+                    ClusterAcceptKey::compose('recipient', str_repeat('b', ClusterAcceptKey::RANDOM_LENGTH)),
+                ],
                 ConnectionsOrderKind::ReassessConnection => ['ak-1'],
                 ConnectionsOrderKind::ReassessUser => [],
             };
@@ -1239,17 +1243,25 @@ final class PeerServerClientDeliveryTest extends TestCase
             }
 
             $issuer = $network->server('issuer');
-            $network->within('issuer', static fn () => match ($kind) {
-                ConnectionsOrderKind::Close => $issuer->broadcastConnectionDrop($keys),
-                ConnectionsOrderKind::LeaveGroups => $issuer->broadcastGroupLeaveAll($keys, 3),
-                ConnectionsOrderKind::ReassessConnection => $issuer->broadcastPageAccessReassess(new SignalDTO(
-                    new SignalSource(SignalSource::DAEMON), new SignalType(SignalTypeConstants::PAGE_ACCESS_REASSESS_CONNECTIONS),
-                    new SignalName(SignalConstants::PAGE_ACCESS_REASSESS_CONNECTIONS), new PageAccessReassessConnectionsSignalData($keys),
-                )),
-                ConnectionsOrderKind::ReassessUser => $issuer->broadcastPageAccessReassess(new SignalDTO(
-                    new SignalSource(SignalSource::DAEMON), new SignalType(SignalTypeConstants::PAGE_ACCESS_REASSESS_USER),
-                    new SignalName(SignalConstants::PAGE_ACCESS_REASSESS_USER), new PageAccessReassessUserSignalData(41),
-                )),
+            $network->within('issuer', static function () use ($issuer, $kind, $keys): void {
+                if ($kind === ConnectionsOrderKind::LeaveGroups) {
+                    foreach ($keys as $key) {
+                        $issuer->requestSocketGroupOrder(new ConnectionsGroupRequest($key, throughMembershipGeneration: 3));
+                    }
+                    return;
+                }
+
+                match ($kind) {
+                    ConnectionsOrderKind::Close => $issuer->broadcastConnectionDrop($keys),
+                    ConnectionsOrderKind::ReassessConnection => $issuer->broadcastPageAccessReassess(new SignalDTO(
+                        new SignalSource(SignalSource::DAEMON), new SignalType(SignalTypeConstants::PAGE_ACCESS_REASSESS_CONNECTIONS),
+                        new SignalName(SignalConstants::PAGE_ACCESS_REASSESS_CONNECTIONS), new PageAccessReassessConnectionsSignalData($keys),
+                    )),
+                    ConnectionsOrderKind::ReassessUser => $issuer->broadcastPageAccessReassess(new SignalDTO(
+                        new SignalSource(SignalSource::DAEMON), new SignalType(SignalTypeConstants::PAGE_ACCESS_REASSESS_USER),
+                        new SignalName(SignalConstants::PAGE_ACCESS_REASSESS_USER), new PageAccessReassessUserSignalData(41),
+                    )),
+                };
             });
             $network->run();
             if ($registerLate) {

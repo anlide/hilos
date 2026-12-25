@@ -84,18 +84,6 @@ interface ClientMesh
     public function broadcastPageAccessReassess(SignalDTO $signal): void;
 
     /**
-     * Asks every other node, slaves included, to drop every group membership of connections
-     * whose person changed (HIL-1284).
-     *
-     * Records an order for each remote process start witnessed when the removal is issued.
-     * Each order remains open across cuts until the recipient confirms its outcome.
-     *
-     * @param list<string> $acceptKeys Connections whose memberships changed
-     * @param int $throughMembershipGeneration Largest membership generation to remove
-     */
-    public function broadcastGroupLeaveAll(array $acceptKeys, int $throughMembershipGeneration): void;
-
-    /**
      * Announces which browser connections this node has gained and lost to every other node.
      *
      * Advances the owner's connection topic. Subscribed node sessions retain each change

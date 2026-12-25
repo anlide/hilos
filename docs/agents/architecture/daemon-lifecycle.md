@@ -596,17 +596,18 @@ stays offline until its own handshake confirms direct contact. Its initial
 its previous `lastSeen` and `online` values. Identical entries leave the record
 untouched.
 
-An observation published by one of this node's neighbors can carry the exact
-`(nodeId, start)` of a process it authenticated directly. That pair can
-address a `leaveGroups` order. It does not make the process online here, is not
-re-published as this node's first-hand observation, and does not change an order
-already issued.
-Knowing only the `nodeId` is not enough to issue `leaveGroups`; learning the start in
-a later handshake does not create that order retroactively. A start belongs to one
-daemon process and is exchanged in the authenticated hello/welcome described in
-[The start number](transport.md#the-node-session); process startup is covered by
-[Startup sequence](#startup-sequence). Online status is liveness, not proof that the
-node's RT copy is ready; that readiness is covered by
+A neighbor's membership picture can carry the `(nodeId, start)` of a process
+that neighbor authenticated directly. The receiving node keeps the pair in
+the copy of the neighbor's picture and records first-hand starts from its
+own authenticated sessions. A `leaveGroups` order for a remote socket master
+uses the process start authenticated by the node issuing the order. A request
+to a known socket master without a directly observed start waits for the
+first suitable direct session to bind the order. See
+[Group Operations On The Socket Master](transport.md#group-operations-on-the-socket-master).
+A start belongs to one daemon process and is exchanged in the authenticated
+hello/welcome described in [The start number](transport.md#the-node-session).
+See [Startup sequence](#startup-sequence) for process startup. Online status
+tracks liveness. The node's RT copy has its own readiness check, described in
 [RT Snapshot Confirmation](transport.md#rt-snapshot-confirmation).
 
 If a node announced its leave while its old link was still open, the handshake on the

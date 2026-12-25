@@ -174,28 +174,6 @@ final class ConnectionsOrders
     }
 
     /**
-     * @param string $nodeId Recipient at issue time
-     * @param string $start Witnessed process start at issue time
-     * @param string $acceptKey Connection whose memberships changed
-     * @param int $throughMembershipGeneration Largest generation removed by this order
-     * @return ConnectionsOrder Published order for this exact recipient start
-     * @throws PeerTransportException When the address or target is invalid
-     */
-    public function leaveGroups(string $nodeId, string $start, string $acceptKey, int $throughMembershipGeneration): ConnectionsOrder
-    {
-        $order = new ConnectionsOrder(
-            ++$this->lastId,
-            $nodeId,
-            $start,
-            ConnectionsOrderKind::LeaveGroups,
-            $acceptKey,
-            throughMembershipGeneration: $throughMembershipGeneration,
-        );
-        $this->orders[$order->id] = $order;
-        return $order;
-    }
-
-    /**
      * @param string $nodeId Recipient of unbound requests
      * @return bool Whether a direct start must be bound before serving the first picture
      */
