@@ -69,10 +69,10 @@ const props = defineProps<{ authGate: AuthGate }>()
 // section, the framework admin defaults (hilosAdminViews, of which only the
 // dashboard is served by this backend), and then exactly the other pages the
 // backend serves (Hilos.php PAGES): the Analytics, Settings, Logs, Daemon,
-// Status and Contacts sections and the delivery journal — mapped by the site
-// itself, because those pages need the project's context and hilosAdminViews
-// leaves them out — the profile pages, the public Contacts page the header
-// links to, and the footer pages whose text is this site's.
+// Status, Change Log and Contacts sections and the delivery journal — mapped by
+// the site itself, because those pages need the project's context and
+// hilosAdminViews leaves them out — the profile pages, the public Contacts page
+// the header links to, and the footer pages whose text is this site's.
 // Each descriptor is created once for this App instance; selecting a page
 // loads only its project wrapper and SDK section. The prose pages stay eager.
 const pages: Record<string, PageView<Component>> = {
@@ -153,6 +153,33 @@ const pages: Record<string, PageView<Component>> = {
   ),
   [HilosPages.STATUS_HISTORY]: lazyPage(() =>
     import('./views/Hilos/Status/History.vue').then((m) => m.default),
+  ),
+  [HilosPages.CHANGE_LOG]: lazyPage(() =>
+    import('./views/Hilos/ChangeLog/ChangeLog.vue').then((m) => m.default),
+  ),
+  [HilosPages.CHANGE_LOG_FEED]: lazyPage(() =>
+    import('./views/Hilos/ChangeLog/Feed.vue').then((m) => m.default),
+  ),
+  [HilosPages.CHANGE_LOG_NOISY]: lazyPage(() =>
+    import('./views/Hilos/ChangeLog/Noisy.vue').then((m) => m.default),
+  ),
+  [HilosPages.CHANGE_LOG_ARCHIVE]: lazyPage(() =>
+    import('./views/Hilos/ChangeLog/Archive.vue').then((m) => m.default),
+  ),
+  [HilosPages.CHANGE_LOG_TABLES]: lazyPage(() =>
+    import('./views/Hilos/ChangeLog/Tables.vue').then((m) => m.default),
+  ),
+  [HilosPages.CHANGE_LOG_TABLE]: lazyPage(() =>
+    import('./views/Hilos/ChangeLog/Table.vue').then((m) => m.default),
+  ),
+  [HilosPages.CHANGE_LOG_TABLE_COLUMNS]: lazyPage(() =>
+    import('./views/Hilos/ChangeLog/TableColumns.vue').then((m) => m.default),
+  ),
+  [HilosPages.CHANGE_LOG_TABLE_TRIGGERS]: lazyPage(() =>
+    import('./views/Hilos/ChangeLog/TableTriggers.vue').then((m) => m.default),
+  ),
+  [HilosPages.CHANGE_LOG_TABLE_HISTORY]: lazyPage(() =>
+    import('./views/Hilos/ChangeLog/TableHistory.vue').then((m) => m.default),
   ),
   [HilosPages.CONTACTS]: lazyPage(() =>
     import('./views/Hilos/Contacts/Contacts.vue').then((m) => m.default),

@@ -17,6 +17,12 @@ final class AgentType
     /** Analytics section agent type. */
     public const string HILOS_ANALYTICS = HilosAgentType::HILOS_ANALYTICS;
 
+    /** Change Log section reader agent type. */
+    public const string HILOS_CHANGE_LOG = HilosAgentType::HILOS_CHANGE_LOG;
+
+    /** Change Log archive owner agent type. */
+    public const string HILOS_CHANGE_LOG_ARCHIVER = HilosAgentType::HILOS_CHANGE_LOG_ARCHIVER;
+
     /** Logs section agent type. */
     public const string HILOS_LOGS = HilosAgentType::HILOS_LOGS;
 

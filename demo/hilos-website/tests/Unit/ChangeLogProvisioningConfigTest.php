@@ -4,13 +4,11 @@ declare(strict_types=1);
 
 namespace Demo\HilosWebsite\Tests\Unit;
 
-use Demo\HilosWebsite\Hilos;
-use Hilos\Core\Feature\HilosFeature;
 use Hilos\Database\ChangeLog\ChangeLogDatabase;
 use PHPUnit\Framework\TestCase;
 
 /**
- * Verifies the MariaDB change-log provisioning scripts, Compose mounts, and pre-activation feature state.
+ * Verifies the MariaDB change-log provisioning scripts and Compose mounts.
  */
 final class ChangeLogProvisioningConfigTest extends TestCase
 {
@@ -79,12 +77,6 @@ final class ChangeLogProvisioningConfigTest extends TestCase
                 "{$relativePath}: {$serviceName} must mount provision-change-log.sh read-only",
             );
         }
-    }
-
-    public function testChangeLogFeatureRemainsDisabledUntilRuntimeActivation(): void
-    {
-        self::assertNotContains(HilosFeature::CHANGE_LOG, Hilos::features());
-        self::assertFalse(Hilos::hasFeature(HilosFeature::CHANGE_LOG));
     }
 
     /**

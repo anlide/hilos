@@ -117,8 +117,14 @@ There is no sign-in button. Static brand assets come from
   `/hilos/logs/view/{nodeId?}/{source?}/{stream?}/{anchor?}`), Contacts
   (`/hilos/contacts`), Daemon (`/hilos/daemon` and its node views), Status
   (`/hilos/status`, `/hilos/status/components`, `/hilos/status/subscribers`,
-  `/hilos/status/works`, `/hilos/status/history`), and the email delivery
-  journal
+  `/hilos/status/works`, `/hilos/status/history`), Change Log
+  (`/hilos/change-log`, `/hilos/change-log/feed`, `/hilos/change-log/noisy`,
+  `/hilos/change-log/archive`, `/hilos/change-log/tables`,
+  `/hilos/change-log/table/{tableId}`,
+  `/hilos/change-log/table/{tableId}/columns`,
+  `/hilos/change-log/table/{tableId}/triggers`,
+  `/hilos/change-log/table/{tableId}/history/{record?}`), and the email
+  delivery journal
   (`/hilos/communications/channel/{channelId}/deliveries` for the `email`
   channel registered in
   `backend/Notification/HilosWebsiteDeliveryChannelRegistry.php`; the rest of
@@ -254,9 +260,26 @@ block. If the check still fails, inspect the MariaDB logs and verify the existin
 database name and credentials. Continue the update after provisioning succeeds.
 You can safely repeat provisioning on the same data directory.
 
-The application continues to open only the primary database connection (index
-`0` in `backend/Database/Database.php`) until Change Log is activated
-(`HIL-2691`).
+The application opens both databases on every start
+(`Database::openConnections()` in `backend/Database/Database.php`): the primary
+one at connection index `0` and the journal at index `1`, with the same host,
+port, user, and password. A missing journal database or grant keeps the daemon
+from starting.
+
+**What the Change Log journals.** The site declares `CHANGE_LOG` and journals
+exactly `hilos_user`, `hilos_identity`, `hilos_second_factor`, `hilos_setting`,
+`hilos_contact_block` and `hilos_contact`. No additional environment keys are
+needed. The primary migration track creates the journal's tables; connection `1`
+runs no separate migrator.
+
+The Change Log triggers of the journaled tables are files under
+`backend/Database/Migration/Triggers`; the daemon installs them at startup, after
+the migrations. To regenerate them on the test stand after migrations, use
+`composer run test:change-log:generate`; repeating it leaves matching files
+untouched. Commit the complete generated set before starting a daemon: a file
+that is missing or differs from the generated one refuses the start. See the
+[Change Log guide](../../docs/agents/architecture/change-log.md) for the
+journal's database and its triggers.
 
 ## Stack commands
 
@@ -288,6 +311,7 @@ directly with `-p <environment>` (see
 |---|---|
 | `composer run test:install-deps` | install the locked PHP dependencies in the test CLI container |
 | `composer run test:db-reset` | reset the test database |
+| `composer run test:change-log:generate` | regenerate the Change Log trigger files from the migrated test database |
 | `composer run test:phpunit` | run the whole PHPUnit suite |
 | `composer run test:check` | frontend type-check, unit tests, lint and format check |
 | `composer run test:down` | stop the test stack |
@@ -296,8 +320,8 @@ directly with `-p <environment>` (see
 
 `hilos-website` runs as a single-node Vue installation with no cluster stand.
 Before moving to its own repository (`HIL-2153`), it runs six single-node
-administrative sections (`Logs`, `Daemon`, and `Status` are active today;
-`Maintenance`, `Change Log`, and `Backup` are planned) and public `/status`
+administrative sections (`Logs`, `Daemon`, `Status`, and `Change Log` are active
+today; `Maintenance` and `Backup` are planned) and public `/status`
 (planned). Each remaining task below removes its `(not built yet: HIL-…)` mark
 when its implementation lands.
 
@@ -321,16 +345,16 @@ What already runs on the single node today:
   Terms/Privacy/License with their revision histories and Dependencies)
   prerendered for the first `HILOS_ORIGINS` entry, read-only `/media/`
   assets, and live `/contacts`.
-- One primary MariaDB database (`ONE_LOGICAL_DATABASE` in `backend/Hilos.php`),
-  with schema migrations applied automatically on daemon startup.
+- One primary MariaDB database (`ONE_LOGICAL_DATABASE` in `backend/Hilos.php`)
+  and the Change Log journal database beside it on the same server, with schema
+  migrations applied automatically on daemon startup.
 - **Companion Change Log database provisioning**: fresh `local`, `test`, and
   `prod` MariaDB volumes run `docker/mysql/init-change-log.sh` (calling
   `/usr/local/bin/provision-change-log.sh`) to create `<main-db>-change-log`
   (`utf8mb4` / `utf8mb4_0900_ai_ci`) on the same server and grant `MYSQL_USER`
   privileges on it, and `/usr/local/bin/provision-change-log.sh` provisions
   existing data volumes idempotently without clearing data; the application
-  continues to open only the primary database connection (index `0`) until
-  Change Log is activated (`HIL-2691`).
+  opens it at connection index `1`, beside the primary database at index `0`.
 - Sign-in only at `/hilos` with registration closed, one owner administrator
   account bootstrapped with `admin:create <sessionToken>` and email-confirmed
   password setup on `/profile/sign-in`, and the active admin surfaces: `/hilos`
@@ -353,6 +377,13 @@ What already runs on the single node today:
   (not built yet: HIL-2689). The server half of email subscriptions is already
   on: the subscribe, confirm, and unsubscribe actions and the mail to confirmed
   subscribers.
+- **Audit trail (`Change Log`)** (`/hilos/change-log` with its Feed, Noisy,
+  Archive, and Tables pages and each table's Columns, Triggers, and History
+  tabs): database triggers record new edits to contacts, settings, and the owner
+  account in the companion journal database, and a separate archive agent keeps
+  the archived journal months in the persistent `data/change_log_archive/`
+  directory (`${HILOS_DATA_ROOT}/change_log_archive` in production). Rows that
+  existed before the section was activated get no retrospective history.
 - **Node process logs (`Logs`)**: reads the single node's log files and
   rotation batches from disk (`/var/log/hilos`, mounted from
   `${HILOS_DATA_ROOT}/logs-prod` in production and `logs*` in local/test
@@ -374,10 +405,6 @@ Target single-node additions, split by the task that builds each step:
   `/hilos/maintenance`, `/hilos/maintenance/circle`, and
   `/hilos/maintenance/words` for manual site closure and reopening, guest
   maintenance stub wording, and the verifier circle (not built yet: HIL-2690).
-- **Audit trail (`Change Log`)**: register and mount `/hilos/change-log` and
-  its child views on the companion journal database (`HIL-2687`), installing
-  triggers and a persistent monthly archive for new edits to contacts,
-  settings, and the owner account (not built yet: HIL-2691).
 - **Database and journal archives (`Backup`)**: provision a private persistent
   backup directory and container dump/import tools, and mount `/hilos/backup`
   for manual and daily (03:00 project time) full backups of both databases and
@@ -396,7 +423,7 @@ an unmounted route rather than a live subscribed section.
 | Inspect the active node, workers, agents, cron, connections, or environment, or jump to a process log | **Daemon** — `/hilos/daemon`, `/hilos/daemon/placement`, `/hilos/daemon/node/{nodeId}` (`/workers`, `/agents`, `/cron`, `/websockets`, `/http`, `/env`, `/env/orphans`), `/hilos/daemon/env-mismatch` | Shows one active standalone node (`Single installation` on `/hilos/daemon/node/{nodeId}`), populated Workers, Agents, Cron, HTTP, and masked Environment tabs, a numeric `WebSocket connections now` tile, and working jumps from the node, workers, and agents into `Logs` (`/hilos/logs/view/...`) (`docs/agents/architecture/daemon-section.md`) |
 | Check the `Website` component, publish incidents or scheduled works, or review 90-day history and subscribers | **Status** — `/hilos/status`, `/hilos/status/components`, `/hilos/status/subscribers`, `/hilos/status/works`, `/hilos/status/history` | Reports one `Website` component observed internally from the public-pages agent (`HilosWebsiteAgent`) — not an external HTTP probe — and publishes `status.json` and `heartbeat.json` into `${HILOS_DATA_ROOT}/status`; scheduling a work in `/hilos/status/works` announces a window only and never closes visitor access. The Overview's link to the public page opens `/status`, which the site does not draw until `HIL-2689` (`docs/agents/architecture/status-page.md`) |
 | Close or reopen the site by hand, inspect visitor stub wording, or manage the verifier circle | **Maintenance** — `/hilos/maintenance`, `/hilos/maintenance/circle`, `/hilos/maintenance/words` (catalog also declares `/hilos/maintenance/nodes`) | Open `/hilos/maintenance` directly (or from the admin menu) to enable manual maintenance, including for an announced window; `/hilos/status` shows a `View Maintenance` link to `/hilos/maintenance` only while maintenance is already active, and `/hilos/backup` (`HIL-2692`) always links to `/hilos/maintenance/circle` to prepare verifiers; toggling manual maintenance actually gates guest pages behind the stub and lifts cleanly (`docs/agents/architecture/admin-features.md`) (not built yet: HIL-2690) |
-| Audit who changed contacts, settings, or the owner account and when, or browse archived journal months | **Change Log** — `/hilos/change-log`, `/hilos/change-log/feed`, `/hilos/change-log/noisy`, `/hilos/change-log/archive`, `/hilos/change-log/tables`, `/hilos/change-log/table/{tableId}` (`/columns`, `/triggers`, `/history/{record?}`) | Backed by the companion journal database (`HIL-2687`); records new edits made after activation with author, timestamp, and masked secrets (no retrospective backfill of earlier rows), and a fresh contact or setting edit appears in the feed while `/hilos/change-log/archive` loads cleanly (not built yet: HIL-2691) |
+| Audit who changed contacts, settings, or the owner account and when, or browse archived journal months | **Change Log** — `/hilos/change-log`, `/hilos/change-log/feed`, `/hilos/change-log/noisy`, `/hilos/change-log/archive`, `/hilos/change-log/tables`, `/hilos/change-log/table/{tableId}` (`/columns`, `/triggers`, `/history/{record?}`) | Backed by the companion journal database; records new edits made after activation with author and timestamp and never writes secret values (no retrospective backfill of earlier rows), and a fresh contact or setting edit appears in the feed while `/hilos/change-log/archive` loads cleanly (`docs/agents/architecture/change-log.md`) |
 | Take or verify full backups, check the daily 03:00 backup history, prune old copies, or get production CLI restore commands | **Backup** — `/hilos/backup` | Writes to a private persistent backup directory outside web serving, covers both MariaDB databases and the Change Log archive (`media/` is backed up separately), links to `/hilos/maintenance/circle` (`HIL-2690`), exposes only `How to restore` CLI instructions in production (no UI restore trigger), passes integrity verification, and retains history across container recreation (not built yet: HIL-2692) |
 
 ### Guest status page and status mail
@@ -508,9 +535,10 @@ or reuse local development defaults in production:
     `${HILOS_DATA_ROOT}/data_export` (`/data_export:ro` on
     `hilos-website-frontend-prod`), and `${HILOS_DATA_ROOT}` (`/app/data` on
     `hilos-website-prod` and `hilos-website-cli-prod`, holding
-    `analytics_journal/`, `data_export/`, `status/`, and `media/` today):
+    `analytics_journal/`, `data_export/`, `status/`, `change_log_archive/`, and
+    `media/` today):
     - Persistent `change_log_archive/` directory under `${HILOS_DATA_ROOT}` for
-      monthly journal batches (not built yet: HIL-2691).
+      monthly journal batches.
     - Private persistent backup directory under `${HILOS_DATA_ROOT}` outside
       nginx web serving (not built yet: HIL-2692).
   - **Optional Compose overrides**: `MYSQL_DATABASE` (default
@@ -580,7 +608,8 @@ Run all commands from `demo/hilos-website`:
    - **Active today**: verify `git lfs pull` has materialized
      `framework/data/`. Create the permanent `HILOS_DATA_ROOT` directory
      outside the release directory (with `mysql/`, `media/`, `logs-prod/`,
-     `data_export/`, `status/`, and `analytics_journal/`; place `hilos.mp4` in
+     `data_export/`, `status/`, `analytics_journal/`, and
+     `change_log_archive/`; place `hilos.mp4` in
      `${HILOS_DATA_ROOT}/media/hilos.mp4` when serving the video). Configure
      `docker/.env` (the six required passwords/network keys, `HILOS_DATA_ROOT`,
      `HILOS_ORIGINS` as a non-empty HTTPS list, and bind/port settings) and
@@ -632,11 +661,12 @@ Run all commands from `demo/hilos-website`:
      names; `init-change-log.sh` reads `MYSQL_DATABASE`, `MYSQL_USER`, and
      `MYSQL_ROOT_PASSWORD` from the container environment.
    - If binary logging is enabled on the MariaDB server, configure
-     `log_bin_trust_function_creators=1` before Change Log is activated in
-     `HIL-2691` (otherwise MariaDB refuses `CREATE TRIGGER` with error 1419).
-   - The application continues to open only the primary database
-     (`Database::openConnections()` in `backend/Database/Database.php`,
-     connection index `0`) until Change Log is activated (`HIL-2691`).
+     `log_bin_trust_function_creators=1` before the daemon's first start
+     (otherwise MariaDB refuses `CREATE TRIGGER` with error 1419 and the daemon
+     does not start). The site's own Compose files leave binary logging off.
+   - The application opens both databases (`Database::openConnections()` in
+     `backend/Database/Database.php`): the primary one at connection index `0`
+     and `<actual-primary-db>-change-log` at index `1`.
 5. **Start the application daemon (automatic migrations) and nginx.**
    Keep the same `HILOS_ORIGINS` input in the shell or `docker/.env` for the
    build and this start. If the list changes, rebuild the frontend and recreate
@@ -646,16 +676,14 @@ Run all commands from `demo/hilos-website`:
    docker compose -p <environment> -f docker/docker-compose.prod.yml \
      up -d hilos-website-prod hilos-website-frontend-prod
    ```
-   - **Active today**: on startup, `backend/Bootstrap/docker.php`
-     (`DockerApplication::run()`) connects to MariaDB with retries, applies
-     pending migrations on the primary track before `Hilos::init()`, and
-     supervises `daemon.php`. Run the post-startup CLI checks immediately and
-     confirm `Overall status: ✓ UP TO DATE` (see
+   - On startup, `backend/Bootstrap/docker.php` (`DockerApplication::run()`)
+     connects to both databases with retries, applies pending migrations on the
+     primary track, extends the monthly journal partitions, runs
+     `Hilos::init()`, installs the journal triggers on the site's six journaled
+     tables, and supervises `daemon.php`. A trigger file that is missing or
+     differs from the generated one refuses the start. Run the post-startup CLI
+     checks immediately and confirm `Overall status: ✓ UP TO DATE` (see
      [Migrations and post-startup verification](#migrations-and-post-startup-verification)).
-   - **Target Change Log startup rollout**: once Change Log is enabled, the
-     startup rollout hook after migrations also extends the monthly journal
-     partitions, runs `Hilos::init()`, and installs journal triggers across the
-     site's six journaled tables (not built yet: HIL-2691).
 6. **Bootstrap the single owner administrator account.** Registration is
    closed (see [Around the pages](#around-the-pages)). Open `/hilos` in a
    browser over HTTPS so the WebSocket handshake creates a guest session, copy
@@ -687,7 +715,8 @@ rehearsal passes.
    Analytics visit/session totals (`/hilos/analytics`), recent `email` delivery
    journal rows, and files under `HILOS_DATA_ROOT` (`media/hilos.mp4` on
    `/video` when present, `analytics_journal/`, `data_export/`, `logs-prod/`,
-   and `status/` when the running release already has the Status section).
+   `status/` when the running release already has the Status section, and
+   `change_log_archive/` when it already has the Change Log section).
    Take an **independent host-level backup** of MariaDB (consistent SQL dump or
    stopped-service copy of `${HILOS_DATA_ROOT}/mysql`), all directories under
    `HILOS_DATA_ROOT`, `docker/.env`, and `.env` — do not rely on the planned
@@ -773,15 +802,15 @@ rehearsal passes.
      Verify both database connections and query `INFORMATION_SCHEMA.SCHEMATA`
      on that same server from the application's network with its existing
      account. If binary logging is enabled, ensure
-     `log_bin_trust_function_creators=1` before Change Log activation in
-     `HIL-2691` to avoid `CREATE TRIGGER` error 1419
+     `log_bin_trust_function_creators=1` before the first start of the target
+     release to avoid `CREATE TRIGGER` error 1419
      (see `docs/agents/architecture/change-log.md`).
 
    Continue to step 4 when both connections succeed, `INFORMATION_SCHEMA.SCHEMATA`
    shows `utf8mb4` / `utf8mb4_0900_ai_ci` for both databases, and repeating
    provisioning leaves the existing control rows intact. Connection index `1`
-   will require the companion schema and grant when Change Log is enabled in
-   `HIL-2691`.
+   requires the companion schema and grant: without them the daemon does not
+   start.
 4. **Restart the application and web server, verify startup and control data,
    and confirm persistence across a second restart:**
    Use the same `HILOS_ORIGINS` input in the shell or `docker/.env` as for
@@ -809,20 +838,17 @@ All release migrations run on the single primary track
 `framework/backend/Core/Daemon/DockerApplication.php`): the watchdog connects
 without reading table schemas, takes the primary `hilos_migration_claim`
 (`docs/agents/orm/migrations.md`), applies pending migrations via
-`Migration::migrateUp()`, and calls `Hilos::init()` only after the rollout
-completes. `<actual-primary-db>-change-log` has no separate migration journal.
-The track carries the `Status` tables: incidents and their updates, scheduled
-works, maintenance and silence periods, observed components, and email
-subscribers. Do not assume fixed migration numbers ahead of their tasks; along
-the primary track, the planned addition is:
-
-- `Change Log` tables in `<actual-primary-db>-change-log` (created from the
-  primary track after the `Status` migrations), followed under the startup
-  rollout claim by preparing the current and next 24 UTC monthly partitions,
-  running `Hilos::init()`, installing journal triggers across the site's six
-  journaled tables (users, identities, second factor, settings, contact blocks,
-  and contacts), and mounting the persistent `change_log_archive` directory
-  under `HILOS_DATA_ROOT` (not built yet: HIL-2691).
+`Migration::migrateUp()`, prepares the current and next 24 UTC monthly journal
+partitions, calls `Hilos::init()`, installs the journal triggers on the site's
+six journaled tables (users, identities, second factor, settings, contact
+blocks, and contacts), and releases the claim before it starts `daemon.php`.
+`<actual-primary-db>-change-log` has no separate migration journal. The track
+carries the `Status` tables (incidents and their updates, scheduled works,
+maintenance and silence periods, observed components, and email subscribers)
+and, after them, the `Change Log` tables, created in
+`<actual-primary-db>-change-log`. The archived journal months live beside the
+databases, in the persistent `change_log_archive` directory under
+`HILOS_DATA_ROOT`.
 
 **Mandatory CLI check after every startup and restart:**
 
@@ -917,8 +943,8 @@ HTTP `200`, because nginx falls back to `/index.html` for unmounted paths):**
   `<actual-primary-db>-change-log` exist with `utf8mb4` / `utf8mb4_0900_ai_ci`,
   and the application database account (`MYSQL_USER`) connects to and accesses
   both cleanly on fresh and upgraded volumes alike without altering existing
-  primary rows (while the application continues opening only index `0` until
-  Change Log is activated in `HIL-2691`).
+  primary rows; the running application holds both, the primary at connection
+  index `0` and the journal at index `1`.
 - **`Status` (`/hilos/status`)**: `/hilos/status` and its child tabs report one
   `Website` component observed internally from `HilosWebsiteAgent`,
   `/hilos/status/works` announces a scheduled window without closing visitor
@@ -953,9 +979,9 @@ HTTP `200`, because nginx falls back to `/index.html` for unmounted paths):**
 - **`Change Log` (`/hilos/change-log`)**: make a new edit to a contact in
   `/hilos/contacts` or a setting in `/hilos/settings` after activation, locate
   that new change in `/hilos/change-log` with its author and timestamp across
-  the six covered tables, confirm secret values stay masked and pre-activation
-  rows are not retrospectively backfilled, and verify `/hilos/change-log/archive`
-  reads the persistent archive directory cleanly (not built yet: HIL-2691).
+  the six covered tables, confirm secret values are not written and
+  pre-activation rows are not retrospectively backfilled, and verify
+  `/hilos/change-log/archive` reads the persistent archive directory cleanly.
 - **`Backup` (`/hilos/backup`)**: verify a manual full backup, the daily
   `03:00` project-time schedule, archive coverage of both databases and the
   Change Log archive, `backup:verify` checksum validation, `How to restore` in
@@ -969,8 +995,8 @@ Today neither the private backup directory nor the database dump/import client
 binaries are installed: `docker/Dockerfile` installs only `libevent-dev`,
 `libssl-dev`, `git`, `zip`, and `unzip` (no `mysqldump` or `mysql` client), and
 `backend/Fs/HilosWebsiteFsContext.php` registers only `analytics_journal`,
-`data_export`, and `status`. Until `/hilos/backup` lands, take host-level
-backups of MariaDB and `HILOS_DATA_ROOT`.
+`data_export`, `status`, and `change_log_archive`. Until `/hilos/backup` lands,
+take host-level backups of MariaDB and `HILOS_DATA_ROOT`.
 
 Planned `/hilos/backup` setup and verification:
 
@@ -1065,9 +1091,9 @@ checks, and never execute `backup:restore` as a smoke test.
 The site carries its public content pages (the filled home page, the Factory
 section, Demos, Video, History, About, Legal and License pages, and
 `/contacts`) and, behind `/hilos` with registration closed, the owner's sign-in
-and profile, Analytics, Settings, Logs, Daemon, Status, Contacts, and the email
-delivery journal (`backend/Hilos.php`, `frontend/src/App.vue`). The remaining
-three single-node operational sections and public `/status` under
+and profile, Analytics, Settings, Logs, Daemon, Status, Change Log, Contacts, and
+the email delivery journal (`backend/Hilos.php`, `frontend/src/App.vue`). The
+remaining two single-node operational sections and public `/status` under
 [Single-node operations](#single-node-operations) are planned deliberately for
 running the official site before its repository split, while a change that
 switches a framework feature on in every demo still leaves this one out, and

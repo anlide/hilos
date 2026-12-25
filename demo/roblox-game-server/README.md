@@ -15,10 +15,12 @@ the framework's operations sections; the game server described under
 - Signed-in users have the standard profile page, with its photo, and Profile
   notifications.
 - The `/hilos` admin area has Analytics, Users, Settings, Appearance,
-  Communications, Change Log, Moderation, Daemon, Backup, Logs and Maintenance.
+  Communications, Contacts, Change Log, Moderation, Daemon, Backup, Logs and
+  Maintenance.
 - The Change Log journals `hilos_user`, `hilos_identity`, `hilos_second_factor`,
-  `hilos_setting` and `hilos_moderation_rule` into its own database beside the
-  primary one, on the same MariaDB server.
+  `hilos_setting`, `hilos_moderation_rule`, `hilos_contact_block` and
+  `hilos_contact` into its own database beside the primary one, on the same
+  MariaDB server.
 - Local development and the test stand each use this project's MariaDB service.
 - The cluster stand runs three masters and one slave over a MariaDB Galera
   cluster of two data nodes with an arbitrator (see [Cluster stand](#cluster-stand)).

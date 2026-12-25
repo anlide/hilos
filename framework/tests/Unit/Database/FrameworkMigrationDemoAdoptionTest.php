@@ -65,6 +65,9 @@ final class FrameworkMigrationDemoAdoptionTest extends TestCase
 
     private const string JOURNAL_TRIGGER_NAME_PAIR = 'framework_change_a2baf792c1e66937009afeab2da52bf874276050258edd5fdaa6d8107677c37c';
 
+    /** @var array<int, int> Install pair number by project index, where the journal arrived whole instead of by changes */
+    private const array JOURNAL_INSTALL_PAIRS = [12 => 21];
+
     private const string CONTACTS_CHANGE = '20261211052049064568_HIL-2488_add_contacts';
 
     private const string ACCOUNT_DELETION_START_CHANGE = '20261112235132210121_HIL-1939_account_deletion_start';
@@ -1195,6 +1198,16 @@ final class FrameworkMigrationDemoAdoptionTest extends TestCase
         $projects = FrameworkMigrationProjectRegistry::load(dirname(__DIR__, 4) . '/framework-projects.json');
         foreach ($projects as $index => $project) {
             $selected = array_column($schema->selectedUnits($project->facade), 'key');
+            if (isset(self::JOURNAL_INSTALL_PAIRS[$index])) {
+                self::assertContains($unit->key, $selected);
+                self::assertSame([], glob($project->root . '/*_' . $pair . '*.sql'));
+                $base = $project->root . '/' . sprintf('%03d', self::JOURNAL_INSTALL_PAIRS[$index]) . '_framework_install_' . $unit->key;
+                $origin = $catalog->verifyPair(FsPath::read($base . '.sql'), FsPath::read($base . '_down.sql'));
+                self::assertSame(FrameworkMigrationOrigin::INSTALL, $origin->kind);
+                self::assertSame([$unit->key], $origin->units);
+                self::assertContains($source->toArray(), $this->partRecords($origin->parts));
+                continue;
+            }
             $number = $indices[$index];
             if ($number === null) {
                 self::assertNotContains($unit->key, $selected);
@@ -1210,17 +1223,21 @@ final class FrameworkMigrationDemoAdoptionTest extends TestCase
         }
     }
 
-    /** @return iterable<string, array{string, string, string, list<?int>}> Change, dependency, pair, and project indices */
+    /**
+     * A project of JOURNAL_INSTALL_PAIRS has no index here: its install pair carries every change.
+     *
+     * @return iterable<string, array{string, string, string, list<?int>}> Change, dependency, pair, and project indices
+     */
     public static function journalChangePairs(): iterable
     {
         yield 'batches' => [self::JOURNAL_BATCHES_CHANGE, self::JOURNAL_MOMENTS_CHANGE, self::JOURNAL_BATCHES_PAIR,
-            [179, 136, 136, 118, 134, 119, null, null, 21, null, 21, 20, null]];
+            [179, 136, 136, 118, 134, 119, null, null, 21, null, 21, 20]];
         yield 'batch files' => [self::JOURNAL_BATCH_FILES_CHANGE, self::JOURNAL_BATCHES_CHANGE, self::JOURNAL_BATCH_FILES_PAIR,
-            [180, 137, 137, 119, 136, 120, null, null, 22, null, 22, 21, null]];
+            [180, 137, 137, 119, 136, 120, null, null, 22, null, 22, 21]];
         yield 'return manifest' => [self::JOURNAL_RETURN_MANIFEST_CHANGE, self::JOURNAL_BATCH_FILES_CHANGE, self::JOURNAL_RETURN_MANIFEST_PAIR,
-            [181, 138, 138, 120, 137, 121, null, null, 23, null, 23, 22, null]];
+            [181, 138, 138, 120, 137, 121, null, null, 23, null, 23, 22]];
         yield 'custom trigger name' => [self::JOURNAL_TRIGGER_NAME_CHANGE, self::JOURNAL_RETURN_MANIFEST_CHANGE, self::JOURNAL_TRIGGER_NAME_PAIR,
-            [182, 139, 139, 121, 138, 122, null, null, 24, null, 24, 23, null]];
+            [182, 139, 139, 121, 138, 122, null, null, 24, null, 24, 23]];
     }
 
     public function testEveryAuthDemoCarriesTheNewCopyInstallWithoutRewritingItsHistory(): void

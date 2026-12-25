@@ -13,10 +13,12 @@ use Hilos\Copyright\CopyrightSettingsCatalog;
 use Hilos\Core\Catalog\CatalogProviderInterface;
 use Hilos\Core\Feature\Definition\AnalyticsFeature;
 use Hilos\Core\Feature\Definition\AuthThrottleFeature;
+use Hilos\Core\Feature\Definition\ChangeLogFeature;
 use Hilos\Core\Feature\Definition\ContactsFeature;
 use Hilos\Core\Feature\Definition\LogsFeature;
 use Hilos\Core\Feature\Definition\NotificationDeliveryFeature;
 use Hilos\Core\Feature\Definition\StatusFeature;
+use Hilos\Database\ChangeLog\Archive\ChangeLogSettingsCatalog;
 use Hilos\Database\Settings\SettingsCatalogConstants;
 use Hilos\Log\LogSettingsCatalog;
 use Hilos\Mail\Delivery\MailDeliveryChannel;
@@ -34,8 +36,8 @@ use Hilos\Status\StatusSettingsCatalog;
  * orphans.
  *
  * The catalog carries what an activated feature requires and nothing more: Analytics, Logs,
- * Status, the auth throttle, notification delivery and Contacts refuse to start without their
- * fragments.
+ * Status, the auth throttle, the change log, notification delivery and Contacts refuse to start
+ * without their fragments.
  * The site has no spec that writes a setting, so the framework example keys are left out, and so
  * are the theme keys - the site has no Appearance section, and the theme falls back to its
  * declared defaults.
@@ -50,6 +52,7 @@ use Hilos\Status\StatusSettingsCatalog;
  * @see SettingsCatalogConstants
  * @see AnalyticsFeature The feature whose required fragment the Analytics keys are
  * @see AuthThrottleFeature The feature whose required fragment the throttle grace key is
+ * @see ChangeLogFeature The feature whose required fragment the journal retention key is
  * @see LogsFeature The feature whose required fragment the Logs keys are
  * @see StatusFeature The feature whose required fragment the publication delay key is
  * @see NotificationDeliveryFeature The feature whose required fragments the channel and journal keys are
@@ -78,6 +81,7 @@ final class HilosWebsiteSettingsCatalog implements CatalogProviderInterface
             StatusSettingsCatalog::getCatalog(),
             AnalyticsSettingsCatalog::getCatalog(),
             AuthThrottleSettingsCatalog::getCatalog(),
+            ChangeLogSettingsCatalog::getCatalog(),
             ContactsSettingsCatalog::getCatalog(),
             [
                 ContactsSettingsCatalog::INTRO_LINE_KEY => [

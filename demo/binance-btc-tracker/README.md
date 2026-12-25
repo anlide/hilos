@@ -58,9 +58,10 @@ the framework's, and the archives and the logs are files.
 ## Change Log
 
 The demo declares `CHANGE_LOG` and journals exactly `hilos_user`, `hilos_identity`,
-`hilos_second_factor` and `hilos_setting`. The journal is the primary database name
-plus `-change-log`, on the same MariaDB server with the same host, port, user,
-password and charset. No additional environment keys are needed. The primary
+`hilos_second_factor`, `hilos_setting`, `hilos_contact_block` and `hilos_contact`.
+The journal is the primary database name plus `-change-log`, on the same MariaDB
+server with the same host, port, user, password and charset. No additional
+environment keys are needed. The primary
 migration track creates its six tables; connection 1 runs no separate migrator.
 Backup includes the pair and the journal's personal-data verdicts.
 

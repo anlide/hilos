@@ -8,6 +8,8 @@ use Demo\HilosWebsite\Agents\HilosWebsiteAgent;
 use Demo\HilosWebsite\Agents\Hilos\DataExportAgent;
 use Demo\HilosWebsite\Agents\Hilos\DemoHilosAgent;
 use Demo\HilosWebsite\Agents\Hilos\DemoHilosAnalyticsAgent;
+use Demo\HilosWebsite\Agents\Hilos\DemoHilosChangeLogAgent;
+use Demo\HilosWebsite\Agents\Hilos\DemoHilosChangeLogArchiverAgent;
 use Demo\HilosWebsite\Agents\Hilos\DemoHilosDaemonAgent;
 use Demo\HilosWebsite\Agents\Hilos\DemoHilosLogsAgent;
 use Demo\HilosWebsite\Agents\Hilos\NotificationsLibraryAgent;
@@ -20,6 +22,8 @@ use Demo\HilosWebsite\Constants\AgentType;
 use Demo\HilosWebsite\Core\Agent\Daemon\HilosWebsiteAgentDaemon;
 use Demo\HilosWebsite\Core\Agent\Daemon\Hilos\DemoHilosAgentDaemon;
 use Demo\HilosWebsite\Core\Agent\Daemon\Hilos\DemoHilosAnalyticsAgentDaemon;
+use Demo\HilosWebsite\Core\Agent\Daemon\Hilos\DemoHilosChangeLogAgentDaemon;
+use Demo\HilosWebsite\Core\Agent\Daemon\Hilos\DemoHilosChangeLogArchiverAgentDaemon;
 use Demo\HilosWebsite\Core\Agent\Daemon\Hilos\DemoHilosDaemonAgentDaemon;
 use Demo\HilosWebsite\Core\Agent\Daemon\Hilos\DemoHilosLogsAgentDaemon;
 use Demo\HilosWebsite\Core\Agent\Daemon\Hilos\NotificationsLibraryAgentDaemon;
@@ -46,6 +50,15 @@ use Demo\HilosWebsite\Pages\Hilos\Analytics\BrowserSessionsPage;
 use Demo\HilosWebsite\Pages\Hilos\Analytics\BrowserSessionPage;
 use Demo\HilosWebsite\Pages\Hilos\Analytics\PeoplePage;
 use Demo\HilosWebsite\Pages\Hilos\Analytics\PersonPage;
+use Demo\HilosWebsite\Pages\Hilos\ChangeLog\ChangeLogArchivePage;
+use Demo\HilosWebsite\Pages\Hilos\ChangeLog\ChangeLogDashboardPage;
+use Demo\HilosWebsite\Pages\Hilos\ChangeLog\ChangeLogFeedPage;
+use Demo\HilosWebsite\Pages\Hilos\ChangeLog\ChangeLogNoisyPage;
+use Demo\HilosWebsite\Pages\Hilos\ChangeLog\ChangeLogTablePage;
+use Demo\HilosWebsite\Pages\Hilos\ChangeLog\ChangeLogTableColumnsPage;
+use Demo\HilosWebsite\Pages\Hilos\ChangeLog\ChangeLogTableHistoryPage;
+use Demo\HilosWebsite\Pages\Hilos\ChangeLog\ChangeLogTableTriggersPage;
+use Demo\HilosWebsite\Pages\Hilos\ChangeLog\ChangeLogTablesPage;
 use Demo\HilosWebsite\Pages\Hilos\Communications\CommunicationsDeliveriesPage;
 use Demo\HilosWebsite\Pages\Hilos\Contacts\ContactsPage;
 use Demo\HilosWebsite\Pages\Hilos\Daemon\DaemonAgentsPage;
@@ -129,6 +142,13 @@ use Hilos\Tables\Analytics\HilosAnalyticsActionsTable;
 use Hilos\Tables\Analytics\HilosAnalyticsBrowserSessionListTable;
 use Hilos\Tables\Analytics\HilosAnalyticsBrowserSessionsTable;
 use Hilos\Tables\Analytics\HilosAnalyticsPeopleTable;
+use Hilos\Tables\ChangeLog\HilosChangeLogBatchesTable;
+use Hilos\Tables\ChangeLog\HilosChangeLogFeedTable;
+use Hilos\Tables\ChangeLog\HilosChangeLogHistoryTable;
+use Hilos\Tables\ChangeLog\HilosChangeLogNoisyColumnsTable;
+use Hilos\Tables\ChangeLog\HilosChangeLogTableColumnsTable;
+use Hilos\Tables\ChangeLog\HilosChangeLogTableTriggersTable;
+use Hilos\Tables\ChangeLog\HilosChangeLogTablesTable;
 use Hilos\Tables\Communications\HilosNotificationDeliveriesTable;
 use Hilos\Tables\Daemon\HilosDaemonAgentsTable;
 use Hilos\Tables\Daemon\HilosDaemonCronTable;
@@ -158,8 +178,8 @@ use Hilos\Pages\Profile\HilosProfileIdentitiesBrowserList;
  * Hilos - Main app facade for data access.
  *
  * The official Hilos site: a public home page and the author's contacts, and behind /hilos
- * the owner's account with the profile, settings, Contacts, Analytics, Logs, Daemon, Status and the
- * delivery journal of its email channel.
+ * the owner's account with the profile, settings, Contacts, Analytics, Logs, Change Log, Daemon,
+ * Status and the delivery journal of its email channel.
  * Registration is closed - the one account is handed out by admin:create.
  *
  * Usage:
@@ -213,6 +233,15 @@ final class Hilos extends HilosFacade
         StatusSubscribersPage::PAGE => StatusSubscribersPage::class,
         StatusWorksPage::PAGE => StatusWorksPage::class,
         StatusHistoryPage::PAGE => StatusHistoryPage::class,
+        ChangeLogDashboardPage::PAGE => ChangeLogDashboardPage::class,
+        ChangeLogFeedPage::PAGE => ChangeLogFeedPage::class,
+        ChangeLogNoisyPage::PAGE => ChangeLogNoisyPage::class,
+        ChangeLogArchivePage::PAGE => ChangeLogArchivePage::class,
+        ChangeLogTablesPage::PAGE => ChangeLogTablesPage::class,
+        ChangeLogTablePage::PAGE => ChangeLogTablePage::class,
+        ChangeLogTableColumnsPage::PAGE => ChangeLogTableColumnsPage::class,
+        ChangeLogTableTriggersPage::PAGE => ChangeLogTableTriggersPage::class,
+        ChangeLogTableHistoryPage::PAGE => ChangeLogTableHistoryPage::class,
         CommunicationsDeliveriesPage::PAGE => CommunicationsDeliveriesPage::class,
         SettingsPage::PAGE => SettingsPage::class,
         ContactsPage::PAGE => ContactsPage::class,
@@ -245,6 +274,14 @@ final class Hilos extends HilosFacade
         DemoHilosAnalyticsAgent::AGENT_TYPE => [
             AgentRegistryKey::WORKER => DemoHilosAnalyticsAgent::class,
             AgentRegistryKey::DAEMON => DemoHilosAnalyticsAgentDaemon::class,
+        ],
+        DemoHilosChangeLogAgent::AGENT_TYPE => [
+            AgentRegistryKey::WORKER => DemoHilosChangeLogAgent::class,
+            AgentRegistryKey::DAEMON => DemoHilosChangeLogAgentDaemon::class,
+        ],
+        DemoHilosChangeLogArchiverAgent::AGENT_TYPE => [
+            AgentRegistryKey::WORKER => DemoHilosChangeLogArchiverAgent::class,
+            AgentRegistryKey::DAEMON => DemoHilosChangeLogArchiverAgentDaemon::class,
         ],
         DemoHilosLogsAgent::AGENT_TYPE => [
             AgentRegistryKey::WORKER => DemoHilosLogsAgent::class,
@@ -371,6 +408,13 @@ final class Hilos extends HilosFacade
         HilosWebsiteTableContext::hilosStatusSubscribers => HilosStatusSubscribersTable::class,
         HilosWebsiteTableContext::hilosStatusWorks => HilosStatusWorksTable::class,
         HilosWebsiteTableContext::hilosStatusHistory => HilosStatusHistoryTable::class,
+        HilosWebsiteTableContext::hilosChangeLogFeed => HilosChangeLogFeedTable::class,
+        HilosWebsiteTableContext::hilosChangeLogHistory => HilosChangeLogHistoryTable::class,
+        HilosWebsiteTableContext::hilosChangeLogTableColumns => HilosChangeLogTableColumnsTable::class,
+        HilosWebsiteTableContext::hilosChangeLogTableTriggers => HilosChangeLogTableTriggersTable::class,
+        HilosWebsiteTableContext::hilosChangeLogBatches => HilosChangeLogBatchesTable::class,
+        HilosWebsiteTableContext::hilosChangeLogNoisyColumns => HilosChangeLogNoisyColumnsTable::class,
+        HilosWebsiteTableContext::hilosChangeLogTables => HilosChangeLogTablesTable::class,
     ];
 
     public const array BROWSER_LISTS = [
@@ -460,6 +504,27 @@ final class Hilos extends HilosFacade
         StatusHistoryPage::PAGE => [
             HilosWebsiteTableContext::hilosStatusHistory => [],
         ],
+        ChangeLogFeedPage::PAGE => [
+            HilosWebsiteTableContext::hilosChangeLogFeed => [],
+        ],
+        ChangeLogTablesPage::PAGE => [
+            HilosWebsiteTableContext::hilosChangeLogTables => [],
+        ],
+        ChangeLogNoisyPage::PAGE => [
+            HilosWebsiteTableContext::hilosChangeLogNoisyColumns => [],
+        ],
+        ChangeLogArchivePage::PAGE => [
+            HilosWebsiteTableContext::hilosChangeLogBatches => [],
+        ],
+        ChangeLogTableHistoryPage::PAGE => [
+            HilosWebsiteTableContext::hilosChangeLogHistory => [],
+        ],
+        ChangeLogTableColumnsPage::PAGE => [
+            HilosWebsiteTableContext::hilosChangeLogTableColumns => [],
+        ],
+        ChangeLogTableTriggersPage::PAGE => [
+            HilosWebsiteTableContext::hilosChangeLogTableTriggers => [],
+        ],
         CommunicationsDeliveriesPage::PAGE => [
             HilosWebsiteTableContext::hilosNotificationDeliveries => [],
         ],
@@ -494,6 +559,7 @@ final class Hilos extends HilosFacade
         HilosFeature::LOGS,
         HilosFeature::DAEMON,
         HilosFeature::STATUS,
+        HilosFeature::CHANGE_LOG,
         HilosFeature::NOTIFICATIONS,
         HilosFeature::NOTIFICATION_DELIVERY,
         HilosFeature::CONTACTS,

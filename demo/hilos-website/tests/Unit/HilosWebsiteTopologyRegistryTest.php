@@ -26,9 +26,13 @@ use Hilos\Core\TruthSource\OwnershipDeclaration;
 use Hilos\Core\TruthSource\TruthSourceOperation;
 use Hilos\Runtime\State\Item\HilosProfileNameChange;
 use Demo\HilosWebsite\Agents\Hilos\DemoHilosAnalyticsAgent;
+use Demo\HilosWebsite\Agents\Hilos\DemoHilosChangeLogAgent;
+use Demo\HilosWebsite\Agents\Hilos\DemoHilosChangeLogArchiverAgent;
 use Demo\HilosWebsite\Agents\Hilos\DemoHilosDaemonAgent;
 use Demo\HilosWebsite\Agents\Hilos\DemoHilosLogsAgent;
 use Demo\HilosWebsite\Core\Agent\Daemon\Hilos\DemoHilosAnalyticsAgentDaemon;
+use Demo\HilosWebsite\Core\Agent\Daemon\Hilos\DemoHilosChangeLogAgentDaemon;
+use Demo\HilosWebsite\Core\Agent\Daemon\Hilos\DemoHilosChangeLogArchiverAgentDaemon;
 use Demo\HilosWebsite\Core\Agent\Daemon\Hilos\DemoHilosDaemonAgentDaemon;
 use Demo\HilosWebsite\Core\Agent\Daemon\Hilos\DemoHilosLogsAgentDaemon;
 use Demo\HilosWebsite\Pages\Hilos\AnalyticsPage;
@@ -71,6 +75,15 @@ use Demo\HilosWebsite\Database\HilosWebsiteDbContext;
 use Demo\HilosWebsite\Database\Settings\HilosWebsiteSettingsCatalog;
 use Demo\HilosWebsite\Groups\Hilos\NotificationsGroup;
 use Demo\HilosWebsite\Notification\HilosWebsiteDeliveryChannelRegistry;
+use Demo\HilosWebsite\Pages\Hilos\ChangeLog\ChangeLogArchivePage;
+use Demo\HilosWebsite\Pages\Hilos\ChangeLog\ChangeLogDashboardPage;
+use Demo\HilosWebsite\Pages\Hilos\ChangeLog\ChangeLogFeedPage;
+use Demo\HilosWebsite\Pages\Hilos\ChangeLog\ChangeLogNoisyPage;
+use Demo\HilosWebsite\Pages\Hilos\ChangeLog\ChangeLogTablePage;
+use Demo\HilosWebsite\Pages\Hilos\ChangeLog\ChangeLogTableColumnsPage;
+use Demo\HilosWebsite\Pages\Hilos\ChangeLog\ChangeLogTableHistoryPage;
+use Demo\HilosWebsite\Pages\Hilos\ChangeLog\ChangeLogTableTriggersPage;
+use Demo\HilosWebsite\Pages\Hilos\ChangeLog\ChangeLogTablesPage;
 use Demo\HilosWebsite\Pages\Hilos\Communications\CommunicationsDeliveriesPage;
 use Demo\HilosWebsite\Pages\Hilos\Contacts\ContactsPage;
 use Demo\HilosWebsite\Pages\Hilos\Daemon\DaemonAgentsPage;
@@ -91,6 +104,7 @@ use Demo\HilosWebsite\Pages\Hilos\Status\StatusPage;
 use Demo\HilosWebsite\Pages\Hilos\Status\StatusSubscribersPage;
 use Demo\HilosWebsite\Pages\Hilos\Status\StatusWorksPage;
 use Demo\HilosWebsite\Hilos;
+use Hilos\Tests\Fixtures\DatabaseFixtureScope;
 use Hilos\Tests\Unit\ProjectAgentRoutes;
 use Hilos\Core\Browser\Config\BrowserConfigKey;
 use Demo\HilosWebsite\Pages\Hilos\AboutPage;
@@ -170,6 +184,8 @@ use Hilos\Core\Page\PageAccessLevel;
 use Hilos\Database\Settings\Library\SettingsLibraryAgent;
 use Hilos\Database\Settings\Library\SettingsLibraryAgentDaemon;
 use Hilos\Database\Settings\SettingsCatalogConstants;
+use Hilos\Database\ChangeLog\Archive\ChangeLogSettingsCatalog;
+use Hilos\Database\ChangeLog\ChangeLogDatabase;
 use Hilos\Database\Database;
 use Hilos\Database\Entity\Item\Contact;
 use Hilos\Database\Entity\Item\ContactBlock;
@@ -185,6 +201,13 @@ use Hilos\Tables\Analytics\HilosAnalyticsActionsTable;
 use Hilos\Tables\Analytics\HilosAnalyticsBrowserSessionListTable;
 use Hilos\Tables\Analytics\HilosAnalyticsBrowserSessionsTable;
 use Hilos\Tables\Analytics\HilosAnalyticsPeopleTable;
+use Hilos\Tables\ChangeLog\HilosChangeLogBatchesTable;
+use Hilos\Tables\ChangeLog\HilosChangeLogFeedTable;
+use Hilos\Tables\ChangeLog\HilosChangeLogHistoryTable;
+use Hilos\Tables\ChangeLog\HilosChangeLogNoisyColumnsTable;
+use Hilos\Tables\ChangeLog\HilosChangeLogTableColumnsTable;
+use Hilos\Tables\ChangeLog\HilosChangeLogTableTriggersTable;
+use Hilos\Tables\ChangeLog\HilosChangeLogTablesTable;
 use Hilos\Tables\Communications\HilosNotificationDeliveriesTable;
 use Hilos\Notification\Delivery\ChannelSettingsCatalog;
 use Hilos\Notification\Delivery\DeliveryChannelSettings;
@@ -599,6 +622,15 @@ final class HilosWebsiteTopologyRegistryTest extends TestCase
             StatusSubscribersPage::PAGE => StatusSubscribersPage::class,
             StatusWorksPage::PAGE => StatusWorksPage::class,
             StatusHistoryPage::PAGE => StatusHistoryPage::class,
+            ChangeLogDashboardPage::PAGE => ChangeLogDashboardPage::class,
+            ChangeLogFeedPage::PAGE => ChangeLogFeedPage::class,
+            ChangeLogNoisyPage::PAGE => ChangeLogNoisyPage::class,
+            ChangeLogArchivePage::PAGE => ChangeLogArchivePage::class,
+            ChangeLogTablesPage::PAGE => ChangeLogTablesPage::class,
+            ChangeLogTablePage::PAGE => ChangeLogTablePage::class,
+            ChangeLogTableColumnsPage::PAGE => ChangeLogTableColumnsPage::class,
+            ChangeLogTableTriggersPage::PAGE => ChangeLogTableTriggersPage::class,
+            ChangeLogTableHistoryPage::PAGE => ChangeLogTableHistoryPage::class,
             CommunicationsDeliveriesPage::PAGE => CommunicationsDeliveriesPage::class,
             SettingsPage::PAGE => SettingsPage::class,
             ContactsPage::PAGE => ContactsPage::class,
@@ -665,6 +697,8 @@ final class HilosWebsiteTopologyRegistryTest extends TestCase
             AgentType::WEBSITE,
             AgentType::HILOS_INDEX,
             AgentType::HILOS_ANALYTICS,
+            AgentType::HILOS_CHANGE_LOG,
+            AgentType::HILOS_CHANGE_LOG_ARCHIVER,
             AgentType::HILOS_LOGS,
             AgentType::HILOS_DAEMON,
             HilosAgentType::HILOS_DAEMON_NODE,
@@ -822,6 +856,7 @@ final class HilosWebsiteTopologyRegistryTest extends TestCase
             HilosFeature::LOGS,
             HilosFeature::DAEMON,
             HilosFeature::STATUS,
+            HilosFeature::CHANGE_LOG,
             HilosFeature::NOTIFICATIONS,
             HilosFeature::NOTIFICATION_DELIVERY,
             HilosFeature::CONTACTS,
@@ -910,6 +945,13 @@ final class HilosWebsiteTopologyRegistryTest extends TestCase
             HilosWebsiteTableContext::hilosStatusSubscribers => HilosStatusSubscribersTable::class,
             HilosWebsiteTableContext::hilosStatusWorks => HilosStatusWorksTable::class,
             HilosWebsiteTableContext::hilosStatusHistory => HilosStatusHistoryTable::class,
+            HilosWebsiteTableContext::hilosChangeLogFeed => HilosChangeLogFeedTable::class,
+            HilosWebsiteTableContext::hilosChangeLogHistory => HilosChangeLogHistoryTable::class,
+            HilosWebsiteTableContext::hilosChangeLogTableColumns => HilosChangeLogTableColumnsTable::class,
+            HilosWebsiteTableContext::hilosChangeLogTableTriggers => HilosChangeLogTableTriggersTable::class,
+            HilosWebsiteTableContext::hilosChangeLogBatches => HilosChangeLogBatchesTable::class,
+            HilosWebsiteTableContext::hilosChangeLogNoisyColumns => HilosChangeLogNoisyColumnsTable::class,
+            HilosWebsiteTableContext::hilosChangeLogTables => HilosChangeLogTablesTable::class,
         ], Hilos::TABLES);
         $this->assertSame([], Hilos::BROWSER_TABLES);
         $this->assertSame([], Hilos::BROWSER_DATA);
@@ -936,6 +978,13 @@ final class HilosWebsiteTopologyRegistryTest extends TestCase
             StatusSubscribersPage::PAGE,
             StatusWorksPage::PAGE,
             StatusHistoryPage::PAGE,
+            ChangeLogFeedPage::PAGE,
+            ChangeLogTablesPage::PAGE,
+            ChangeLogNoisyPage::PAGE,
+            ChangeLogArchivePage::PAGE,
+            ChangeLogTableHistoryPage::PAGE,
+            ChangeLogTableColumnsPage::PAGE,
+            ChangeLogTableTriggersPage::PAGE,
             CommunicationsDeliveriesPage::PAGE,
             SettingsPage::PAGE,
             TermsHistoryPage::PAGE,
@@ -964,6 +1013,7 @@ final class HilosWebsiteTopologyRegistryTest extends TestCase
                 StatusSettingsCatalog::getCatalog(),
                 AnalyticsSettingsCatalog::getCatalog(),
                 AuthThrottleSettingsCatalog::getCatalog(),
+                ChangeLogSettingsCatalog::getCatalog(),
                 ContactsSettingsCatalog::getCatalog(),
                 [
                     ContactsSettingsCatalog::INTRO_LINE_KEY => [
@@ -1433,6 +1483,76 @@ final class HilosWebsiteTopologyRegistryTest extends TestCase
         self::assertSame(AgentPlacement::LEADER, $website->placement);
     }
 
+    /** The nine ADMIN Change Log pages on the reader, both monopolistic cluster agents, tables, retention key and two heads. */
+    public function testChangeLogAdminFeatureIsActivated(): void
+    {
+        self::assertContains(HilosFeature::CHANGE_LOG, Hilos::features());
+
+        $signals = [
+            ChangeLogDashboardPage::class => HilosSignalConstants::SUBSCRIPTION_PAGE_HILOS_CHANGE_LOG,
+            ChangeLogFeedPage::class => HilosSignalConstants::SUBSCRIPTION_PAGE_HILOS_CHANGE_LOG_FEED,
+            ChangeLogNoisyPage::class => HilosSignalConstants::SUBSCRIPTION_PAGE_HILOS_CHANGE_LOG_NOISY,
+            ChangeLogArchivePage::class => HilosSignalConstants::SUBSCRIPTION_PAGE_HILOS_CHANGE_LOG_ARCHIVE,
+            ChangeLogTablesPage::class => HilosSignalConstants::SUBSCRIPTION_PAGE_HILOS_CHANGE_LOG_TABLES,
+            ChangeLogTablePage::class => HilosSignalConstants::SUBSCRIPTION_PAGE_HILOS_CHANGE_LOG_TABLE,
+            ChangeLogTableColumnsPage::class => HilosSignalConstants::SUBSCRIPTION_PAGE_HILOS_CHANGE_LOG_TABLE_COLUMNS,
+            ChangeLogTableTriggersPage::class => HilosSignalConstants::SUBSCRIPTION_PAGE_HILOS_CHANGE_LOG_TABLE_TRIGGERS,
+            ChangeLogTableHistoryPage::class => HilosSignalConstants::SUBSCRIPTION_PAGE_HILOS_CHANGE_LOG_TABLE_HISTORY,
+        ];
+        foreach ($signals as $pageClass => $signal) {
+            self::assertSame($pageClass, Hilos::PAGES[$pageClass::PAGE]);
+            self::assertSame(PageAccessLevel::ADMIN, $pageClass::ACCESS_LEVEL);
+            self::assertSame(AgentType::HILOS_CHANGE_LOG, $pageClass::SUBSCRIPTION_AGENT_TYPE);
+            self::assertSame(AgentType::HILOS_CHANGE_LOG, Hilos::getPageRoutes()[$pageClass::PAGE]);
+            self::assertSame($signal, $pageClass::BROWSER[BrowserConfigKey::SIGNAL]);
+        }
+
+        // Exact entries: the leader's lifecycle starts both, so neither names a scope or a placement.
+        foreach ([
+            AgentType::HILOS_CHANGE_LOG => [DemoHilosChangeLogAgent::class, DemoHilosChangeLogAgentDaemon::class],
+            AgentType::HILOS_CHANGE_LOG_ARCHIVER => [DemoHilosChangeLogArchiverAgent::class, DemoHilosChangeLogArchiverAgentDaemon::class],
+        ] as $agentType => [$workerClass, $daemonClass]) {
+            $entry = Hilos::AGENTS[$agentType];
+            self::assertSame([
+                AgentRegistryKey::WORKER => $workerClass,
+                AgentRegistryKey::DAEMON => $daemonClass,
+            ], $entry);
+            self::assertSame(AgentScope::CLUSTER, AgentRegistry::scope($entry));
+            self::assertSame(AgentPlacement::LEADER, AgentRegistry::placement($entry));
+            self::assertTrue((new $daemonClass())->requiresMonopolisticProcess());
+        }
+
+        foreach ([
+            ChangeLogFeedPage::PAGE => [HilosWebsiteTableContext::hilosChangeLogFeed, HilosChangeLogFeedTable::class],
+            ChangeLogTablesPage::PAGE => [HilosWebsiteTableContext::hilosChangeLogTables, HilosChangeLogTablesTable::class],
+            ChangeLogNoisyPage::PAGE => [HilosWebsiteTableContext::hilosChangeLogNoisyColumns, HilosChangeLogNoisyColumnsTable::class],
+            ChangeLogArchivePage::PAGE => [HilosWebsiteTableContext::hilosChangeLogBatches, HilosChangeLogBatchesTable::class],
+            ChangeLogTableHistoryPage::PAGE => [HilosWebsiteTableContext::hilosChangeLogHistory, HilosChangeLogHistoryTable::class],
+            ChangeLogTableColumnsPage::PAGE => [HilosWebsiteTableContext::hilosChangeLogTableColumns, HilosChangeLogTableColumnsTable::class],
+            ChangeLogTableTriggersPage::PAGE => [HilosWebsiteTableContext::hilosChangeLogTableTriggers, HilosChangeLogTableTriggersTable::class],
+        ] as $page => [$table, $tableClass]) {
+            self::assertSame($tableClass, Hilos::TABLES[$table]);
+            self::assertSame([$table => []], Hilos::PAGE_TABLES[$page]);
+        }
+        self::assertArrayNotHasKey(ChangeLogDashboardPage::PAGE, Hilos::PAGE_TABLES);
+        self::assertArrayNotHasKey(ChangeLogTablePage::PAGE, Hilos::PAGE_TABLES);
+
+        self::assertSame(
+            ChangeLogSettingsCatalog::getCatalog(),
+            array_intersect_key(HilosWebsiteSettingsCatalog::getCatalog(), ChangeLogSettingsCatalog::getCatalog()),
+        );
+
+        $catalogPages = PageCatalog::pages();
+        foreach ([HilosPageConstants::HILOS_CHANGE_LOG, HilosPageConstants::HILOS_CHANGE_LOG_TABLE] as $page) {
+            self::assertArrayHasKey($page, $catalogPages);
+            self::assertTrue($catalogPages[$page][PageCatalogConstants::CATALOG_ENTRY_PAGE_HEAD]);
+            self::assertSame(
+                array_replace(HilosPageCatalog::CATALOG[$page], [PageCatalogConstants::CATALOG_ENTRY_PAGE_HEAD => true]),
+                $catalogPages[$page],
+            );
+        }
+    }
+
     /** The restart action and its page-owned reply resolve through the computed topology. */
     public function testDaemonRestartRoutesResolveToWebsitePageAndDaemonAgent(): void
     {
@@ -1529,20 +1649,17 @@ final class HilosWebsiteTopologyRegistryTest extends TestCase
         // every key passes as the framework's own; the day one is, this names the refusal in
         // seconds instead of a stand that did not come up.
         $previous = Hilos::$db;
-        $databaseMetadata = [];
-        foreach (['configurations', 'databaseBindings'] as $property) {
-            $databaseMetadata[$property] = new ReflectionProperty(Database::class, $property)->getValue();
-        }
         try {
-            Database::configure(database: 'topology_unit');
-            Hilos::$db = new HilosWebsiteDbContext();
-            Hilos::$db->configure();
-            FrameworkExtensionGuard::assertMountedExtensionsWhole();
+            DatabaseFixtureScope::run(static function (): void {
+                // The mounted journal chains need physical schema identities; configuration alone opens no connection.
+                Database::configure(database: 'topology_unit');
+                Database::configure(index: ChangeLogDatabase::CONNECTION_INDEX, database: ChangeLogDatabase::configuredName());
+                Hilos::$db = new HilosWebsiteDbContext();
+                Hilos::$db->configure();
+                FrameworkExtensionGuard::assertMountedExtensionsWhole();
+            });
         } finally {
             Hilos::$db = $previous;
-            foreach ($databaseMetadata as $property => $value) {
-                new ReflectionProperty(Database::class, $property)->setValue(null, $value);
-            }
         }
 
         $this->addToAssertionCount(1);

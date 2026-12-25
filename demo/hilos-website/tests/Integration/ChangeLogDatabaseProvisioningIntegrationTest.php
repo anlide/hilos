@@ -18,80 +18,65 @@ use Hilos\Tests\Fixtures\DatabaseFixtureScope;
  */
 final class ChangeLogDatabaseProvisioningIntegrationTest extends IntegrationTestCase
 {
-    public function testPrimaryConnectionStaysSingleAndProvisionedJournalDatabaseIsAccessibleToAppUser(): void
+    public function testOpenConnectionsKeepsPrimaryActiveBesideTheProvisionedJournalDatabase(): void
     {
         Database::openConnections();
-        self::assertSame([DatabaseConnectionDefaults::PRIMARY_INDEX], Database::getConfiguredIndices());
+        self::assertSame(
+            [DatabaseConnectionDefaults::PRIMARY_INDEX, ChangeLogDatabase::CONNECTION_INDEX],
+            Database::getConfiguredIndices(),
+        );
+        self::assertSame(DatabaseConnectionDefaults::PRIMARY_INDEX, Database::getCurrentIndex());
 
         $primary = Database::getConnectionConfig(DatabaseConnectionDefaults::PRIMARY_INDEX);
         self::assertNotSame('root', $primary->user);
 
         $journal = ChangeLogDatabase::configuredName();
         self::assertSame(ChangeLogDatabase::name($primary->database), $journal);
+        self::assertSame($journal, Database::getConnectionConfig(ChangeLogDatabase::CONNECTION_INDEX)->database);
 
-        DatabaseFixtureScope::run(function () use ($primary, $journal): void {
-            Database::configure(
-                index: ChangeLogDatabase::CONNECTION_INDEX,
-                host: $primary->host,
-                user: $primary->user,
-                password: $primary->password,
-                database: $journal,
-                port: $primary->port,
-                charset: $primary->charset,
+        Database::useConnection(ChangeLogDatabase::CONNECTION_INDEX);
+        try {
+            Database::sql(
+                'SELECT SCHEMA_NAME, DEFAULT_CHARACTER_SET_NAME, DEFAULT_COLLATION_NAME '
+                . 'FROM INFORMATION_SCHEMA.SCHEMATA WHERE SCHEMA_NAME IN (?, ?) ORDER BY SCHEMA_NAME',
+                [$primary->database, $journal],
             );
-            Database::connect(ChangeLogDatabase::CONNECTION_INDEX);
-            self::assertSame(
-                [DatabaseConnectionDefaults::PRIMARY_INDEX, ChangeLogDatabase::CONNECTION_INDEX],
-                Database::getConfiguredIndices(),
-            );
-
-            Database::useConnection(ChangeLogDatabase::CONNECTION_INDEX);
-            try {
-                Database::sql(
-                    'SELECT SCHEMA_NAME, DEFAULT_CHARACTER_SET_NAME, DEFAULT_COLLATION_NAME '
-                    . 'FROM INFORMATION_SCHEMA.SCHEMATA WHERE SCHEMA_NAME IN (?, ?) ORDER BY SCHEMA_NAME',
-                    [$primary->database, $journal],
-                );
-                $schemas = [];
-                foreach (Database::rows() as $row) {
-                    $schemas[$row['SCHEMA_NAME']] = [
-                        'charset' => $row['DEFAULT_CHARACTER_SET_NAME'],
-                        'collation' => $row['DEFAULT_COLLATION_NAME'],
-                    ];
-                }
-
-                self::assertSame([
-                    'charset' => 'utf8mb4',
-                    'collation' => 'utf8mb4_0900_ai_ci',
-                ], $schemas[$primary->database] ?? null);
-                self::assertSame([
-                    'charset' => 'utf8mb4',
-                    'collation' => 'utf8mb4_0900_ai_ci',
-                ], $schemas[$journal] ?? null);
-
-                Database::sql('SHOW GRANTS FOR CURRENT_USER()');
-                $grants = [];
-                foreach (Database::rows() as $row) {
-                    $grants[] = (string)array_values($row)[0];
-                }
-
-                $escapedJournal = str_replace(['_', '%'], ['\\_', '\\%'], $journal);
-                $expectedGrantFragment = "ALL PRIVILEGES ON `{$escapedJournal}`.*";
-                $matched = array_filter(
-                    $grants,
-                    static fn (string $grant): bool => str_contains($grant, $expectedGrantFragment),
-                );
-                self::assertNotEmpty(
-                    $matched,
-                    "Expected grant fragment '{$expectedGrantFragment}' in SHOW GRANTS output: " . implode('; ', $grants),
-                );
-            } finally {
-                Database::useConnection(DatabaseConnectionDefaults::PRIMARY_INDEX);
+            $schemas = [];
+            foreach (Database::rows() as $row) {
+                $schemas[$row['SCHEMA_NAME']] = [
+                    'charset' => $row['DEFAULT_CHARACTER_SET_NAME'],
+                    'collation' => $row['DEFAULT_COLLATION_NAME'],
+                ];
             }
-        }, ChangeLogDatabase::CONNECTION_INDEX);
 
-        self::assertSame([DatabaseConnectionDefaults::PRIMARY_INDEX], Database::getConfiguredIndices());
-        self::assertSame(DatabaseConnectionDefaults::PRIMARY_INDEX, Database::getCurrentIndex());
+            self::assertSame([
+                'charset' => 'utf8mb4',
+                'collation' => 'utf8mb4_0900_ai_ci',
+            ], $schemas[$primary->database] ?? null);
+            self::assertSame([
+                'charset' => 'utf8mb4',
+                'collation' => 'utf8mb4_0900_ai_ci',
+            ], $schemas[$journal] ?? null);
+
+            Database::sql('SHOW GRANTS FOR CURRENT_USER()');
+            $grants = [];
+            foreach (Database::rows() as $row) {
+                $grants[] = (string)array_values($row)[0];
+            }
+
+            $escapedJournal = str_replace(['_', '%'], ['\\_', '\\%'], $journal);
+            $expectedGrantFragment = "ALL PRIVILEGES ON `{$escapedJournal}`.*";
+            $matched = array_filter(
+                $grants,
+                static fn (string $grant): bool => str_contains($grant, $expectedGrantFragment),
+            );
+            self::assertNotEmpty(
+                $matched,
+                "Expected grant fragment '{$expectedGrantFragment}' in SHOW GRANTS output: " . implode('; ', $grants),
+            );
+        } finally {
+            Database::useConnection(DatabaseConnectionDefaults::PRIMARY_INDEX);
+        }
     }
 
     public function testUnprovisionedJournalDatabaseRefusesConnectionAndNamesMissingSchema(): void
@@ -117,6 +102,9 @@ final class ChangeLogDatabaseProvisioningIntegrationTest extends IntegrationTest
             }
         }, ChangeLogDatabase::CONNECTION_INDEX);
 
-        self::assertSame([DatabaseConnectionDefaults::PRIMARY_INDEX], Database::getConfiguredIndices());
+        self::assertSame(
+            [DatabaseConnectionDefaults::PRIMARY_INDEX, ChangeLogDatabase::CONNECTION_INDEX],
+            Database::getConfiguredIndices(),
+        );
     }
 }

@@ -12,8 +12,9 @@ use PHPUnit\Framework\TestCase;
 /**
  * Unit tests for the hilos-website filesystem context (HIL-1240).
  *
- * The export agent and the Status publisher may move between nodes, so the directories they write
- * are the cluster's and the start accepts the declaration; the analytics journal stays on its node.
+ * The export agent, the Status publisher and the change log archiver may move between nodes, so the
+ * directories they write are the cluster's and the start accepts the declaration; the analytics
+ * journal stays on its node.
  */
 final class HilosWebsiteFsContextTest extends TestCase
 {
@@ -23,7 +24,7 @@ final class HilosWebsiteFsContextTest extends TestCase
         $context->configure();
 
         self::assertSame(
-            [FsContext::ANALYTICS_JOURNAL, FsContext::DATA_EXPORT, FsContext::STATUS],
+            [FsContext::ANALYTICS_JOURNAL, FsContext::DATA_EXPORT, FsContext::STATUS, FsContext::CHANGE_LOG_ARCHIVE],
             array_keys($context->getDirectories()),
         );
         self::assertSame(DirectoryScope::NODE, $context->getDirectory(FsContext::ANALYTICS_JOURNAL)->getScope());
@@ -43,6 +44,7 @@ final class HilosWebsiteFsContextTest extends TestCase
             [
                 FsContext::DATA_EXPORT => dirname(__DIR__, 2) . '/data/data_export',
                 FsContext::STATUS => dirname(__DIR__, 2) . '/data/status',
+                FsContext::CHANGE_LOG_ARCHIVE => dirname(__DIR__, 2) . '/data/change_log_archive',
             ],
             $context->clusterDirectories(),
         );

@@ -33,6 +33,17 @@ import {
   HilosStatusSubscribersPage,
   HilosStatusWorksPage,
 } from '@hilos/vue/admin/status'
+import {
+  HilosChangeLogArchivePage,
+  HilosChangeLogFeedPage,
+  HilosChangeLogNoisyPage,
+  HilosChangeLogPage,
+  HilosChangeLogTableColumnsPage,
+  HilosChangeLogTableHistoryPage,
+  HilosChangeLogTablePage,
+  HilosChangeLogTablesPage,
+  HilosChangeLogTableTriggersPage,
+} from '@hilos/vue/admin/change-log'
 import { hilosRouterKey } from '@hilos/vue/base'
 import { enableAutoUnmount, mount, shallowMount } from '@vue/test-utils'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -266,6 +277,63 @@ const statusAdminViews = [
   ],
 ] as const
 
+const changeLogAdminViews = [
+  [
+    '/hilos/change-log',
+    HilosPages.CHANGE_LOG,
+    HilosChangeLogPage,
+    { scopes, connection, actions },
+  ],
+  [
+    '/hilos/change-log/feed',
+    HilosPages.CHANGE_LOG_FEED,
+    HilosChangeLogFeedPage,
+    { scopes, connection, actions },
+  ],
+  [
+    '/hilos/change-log/noisy',
+    HilosPages.CHANGE_LOG_NOISY,
+    HilosChangeLogNoisyPage,
+    { scopes, connection, actions },
+  ],
+  [
+    '/hilos/change-log/archive',
+    HilosPages.CHANGE_LOG_ARCHIVE,
+    HilosChangeLogArchivePage,
+    { scopes, connection, actions },
+  ],
+  [
+    '/hilos/change-log/tables',
+    HilosPages.CHANGE_LOG_TABLES,
+    HilosChangeLogTablesPage,
+    { scopes, connection, actions },
+  ],
+  [
+    '/hilos/change-log/table/hilos_contact',
+    HilosPages.CHANGE_LOG_TABLE,
+    HilosChangeLogTablePage,
+    { scopes, connection, actions },
+  ],
+  [
+    '/hilos/change-log/table/hilos_contact/columns',
+    HilosPages.CHANGE_LOG_TABLE_COLUMNS,
+    HilosChangeLogTableColumnsPage,
+    { scopes, connection, actions },
+  ],
+  [
+    '/hilos/change-log/table/hilos_contact/triggers',
+    HilosPages.CHANGE_LOG_TABLE_TRIGGERS,
+    HilosChangeLogTableTriggersPage,
+    { scopes, connection, actions },
+  ],
+  [
+    '/hilos/change-log/table/hilos_contact/history/42',
+    HilosPages.CHANGE_LOG_TABLE_HISTORY,
+    HilosChangeLogTableHistoryPage,
+    { scopes, connection, actions },
+  ],
+] as const
+
 describe('App header menu', () => {
   it('links to the five site pages in order', () => {
     const { links } = mountMenu('/')
@@ -373,6 +441,36 @@ describe('App Daemon admin views', () => {
 
 describe('App Status admin views', () => {
   it.each(statusAdminViews)(
+    'lazily mounts %s (%s) with its SDK page component and site context',
+    async (path, pageKey, expectedComponent, expectedContext) => {
+      const match = router.match(path)
+      expect(match.page).toBe(pageKey)
+      expect(match.admin).toBe(true)
+
+      const pages = mountAppPages()
+      const entry = pages[pageKey]
+      expect(isLazyPageView(entry)).toBe(true)
+      if (!isLazyPageView(entry)) {
+        return
+      }
+
+      const loaded = await entry.load()
+      const pageWrapper = shallowMount(loaded)
+      const sdkPage = pageWrapper.getComponent(expectedComponent)
+      const context: Record<string, unknown> = { ...sdkPage.props('context') }
+
+      expect(Object.keys(context).sort()).toEqual(
+        Object.keys(expectedContext).sort(),
+      )
+      for (const [key, dependency] of Object.entries(expectedContext)) {
+        expect(context[key]).toBe(dependency)
+      }
+    },
+  )
+})
+
+describe('App Change Log admin views', () => {
+  it.each(changeLogAdminViews)(
     'lazily mounts %s (%s) with its SDK page component and site context',
     async (path, pageKey, expectedComponent, expectedContext) => {
       const match = router.match(path)

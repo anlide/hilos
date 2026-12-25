@@ -10,6 +10,13 @@ use Hilos\Tables\Analytics\HilosAnalyticsActionsTable;
 use Hilos\Tables\Analytics\HilosAnalyticsBrowserSessionListTable;
 use Hilos\Tables\Analytics\HilosAnalyticsBrowserSessionsTable;
 use Hilos\Tables\Analytics\HilosAnalyticsPeopleTable;
+use Hilos\Tables\ChangeLog\HilosChangeLogBatchesTable;
+use Hilos\Tables\ChangeLog\HilosChangeLogFeedTable;
+use Hilos\Tables\ChangeLog\HilosChangeLogHistoryTable;
+use Hilos\Tables\ChangeLog\HilosChangeLogNoisyColumnsTable;
+use Hilos\Tables\ChangeLog\HilosChangeLogTableColumnsTable;
+use Hilos\Tables\ChangeLog\HilosChangeLogTableTriggersTable;
+use Hilos\Tables\ChangeLog\HilosChangeLogTablesTable;
 use Hilos\Tables\Communications\HilosNotificationDeliveriesTable;
 use Hilos\Tables\Daemon\HilosDaemonAgentsTable;
 use Hilos\Tables\Daemon\HilosDaemonCronTable;
@@ -58,6 +65,13 @@ use Hilos\Tables\Status\HilosStatusWorksTable;
  * @property-read HilosStatusSubscribersTable $hilosStatusSubscribers
  * @property-read HilosStatusWorksTable $hilosStatusWorks
  * @property-read HilosStatusHistoryTable $hilosStatusHistory
+ * @property-read HilosChangeLogFeedTable $hilosChangeLogFeed
+ * @property-read HilosChangeLogHistoryTable $hilosChangeLogHistory
+ * @property-read HilosChangeLogTableColumnsTable $hilosChangeLogTableColumns
+ * @property-read HilosChangeLogTableTriggersTable $hilosChangeLogTableTriggers
+ * @property-read HilosChangeLogBatchesTable $hilosChangeLogBatches
+ * @property-read HilosChangeLogNoisyColumnsTable $hilosChangeLogNoisyColumns
+ * @property-read HilosChangeLogTablesTable $hilosChangeLogTables
  */
 final class HilosWebsiteTableContext extends TableContext
 {
@@ -85,6 +99,13 @@ final class HilosWebsiteTableContext extends TableContext
     public const string hilosStatusSubscribers = HilosStatusSubscribersTable::TABLE;
     public const string hilosStatusWorks = HilosStatusWorksTable::TABLE;
     public const string hilosStatusHistory = HilosStatusHistoryTable::TABLE;
+    public const string hilosChangeLogFeed = HilosChangeLogFeedTable::TABLE;
+    public const string hilosChangeLogHistory = HilosChangeLogHistoryTable::TABLE;
+    public const string hilosChangeLogTableColumns = HilosChangeLogTableColumnsTable::TABLE;
+    public const string hilosChangeLogTableTriggers = HilosChangeLogTableTriggersTable::TABLE;
+    public const string hilosChangeLogBatches = HilosChangeLogBatchesTable::TABLE;
+    public const string hilosChangeLogNoisyColumns = HilosChangeLogNoisyColumnsTable::TABLE;
+    public const string hilosChangeLogTables = HilosChangeLogTablesTable::TABLE;
 
     /**
      * Registers table definitions from the project topology registry.

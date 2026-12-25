@@ -9,7 +9,7 @@ use Hilos\Database\Pages\HilosPageCatalog;
 use Hilos\Database\Pages\PageCatalogConstants;
 use Hilos\Database\Pages\PageCatalogProviderInterface;
 
-/** Framework page head adoption for the hilos-website demo. */
+/** Logs, Change Log, Analytics Browser Session and Person head adoption for the hilos-website demo. */
 final class PageCatalog implements PageCatalogProviderInterface
 {
     /**
@@ -23,6 +23,14 @@ final class PageCatalog implements PageCatalogProviderInterface
         return [
             HilosPageConstants::HILOS_LOGS => array_replace(
                 HilosPageCatalog::CATALOG[HilosPageConstants::HILOS_LOGS],
+                [PageCatalogConstants::CATALOG_ENTRY_PAGE_HEAD => true],
+            ),
+            HilosPageConstants::HILOS_CHANGE_LOG => array_replace(
+                HilosPageCatalog::CATALOG[HilosPageConstants::HILOS_CHANGE_LOG],
+                [PageCatalogConstants::CATALOG_ENTRY_PAGE_HEAD => true],
+            ),
+            HilosPageConstants::HILOS_CHANGE_LOG_TABLE => array_replace(
+                HilosPageCatalog::CATALOG[HilosPageConstants::HILOS_CHANGE_LOG_TABLE],
                 [PageCatalogConstants::CATALOG_ENTRY_PAGE_HEAD => true],
             ),
             HilosPageConstants::HILOS_ANALYTICS_BROWSER_SESSION => array_replace(
