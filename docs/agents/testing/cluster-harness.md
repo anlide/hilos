@@ -530,6 +530,9 @@ Fresh node logs prove the LEADER/NODE agents, accounting for stops, worker death
 and daemon restarts; inspect's POLICY placements are not their registry.
 The leader and term must stay unchanged throughout each pair.
 
+A guest reconnects across masters in the same document. The test rechecks entry,
+sessionless GET and setting change after a control loads from each node's journal.
+
 The graph runs this step after `online-testing-e2e`, and both it and
 `online-testing-cluster` share the `online-testing-cluster` group. A directed graph
 run is `composer run test:suite -- online-testing-cluster-e2e --lanes=1` from

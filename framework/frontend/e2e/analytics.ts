@@ -16,6 +16,11 @@ import {
   countAnalyticsBrowserEntries,
   type AnalyticsBrowserEntrySource,
 } from '../scripts/analyticsBrowserEntry.mjs'
+import {
+  countAnalyticsSettingChanges,
+  readAnalyticsSessionlessRequest,
+  type SessionlessRequestProbe,
+} from '../scripts/analyticsCluster.mjs'
 import { deliveryObject, type DeliveryFrameLog } from './deliveryFrames.js'
 import {
   expectReaderMillisecondMoment,
@@ -179,6 +184,7 @@ const sessionListSurface = {
 
 /** A command-channel request function, as the stand's address binds it. */
 type SendCommand = Parameters<typeof readAnalyticsBrowserSession>[0]
+const ROTATE_ANALYTICS = 'test:analytics:rotate'
 
 /**
  * Wait on the real journal writer for a session and, when given, its action.
@@ -216,9 +222,7 @@ export async function waitAnalyticsBrowserSession(
 
   await expect
     .poll(async () => {
-      await Promise.all(
-        journals.map((send) => send('test:analytics:rotate', {})),
-      )
+      await Promise.all(journals.map((send) => send(ROTATE_ANALYTICS, {})))
       const session = await readAnalyticsBrowserSession(sendCommand, userId)
       return (
         session.browserSessionId !== null &&
@@ -414,6 +418,18 @@ export async function expectAnalyticsBrowserEntrySent(
     .toBe(0)
 }
 
+function readAnalyticsBrowserEntryCount(
+  sendCommand: SendCommand,
+  log: AnalyticsBrowserEntryLog,
+  source: AnalyticsBrowserEntrySource,
+): Promise<number> {
+  return countAnalyticsBrowserEntries(
+    sendCommand,
+    analyticsBrowserEntryKeys(log, source),
+    source,
+  )
+}
+
 /**
  * Wait on the real journal writer until the arrivals of one opening have become
  * exactly one loaded entry with this source.
@@ -429,6 +445,7 @@ export async function expectAnalyticsBrowserEntrySent(
  * @param log The log {@link watchAnalyticsBrowserEntries} keeps.
  * @param source The source the opened link names, written out by the spec.
  * @param sockets How many admitted sockets the scenario has opened at least.
+ * @param options Whether to validate the rotation reply before reading the count.
  */
 export async function waitAnalyticsBrowserEntry(
   expect: Expect,
@@ -436,18 +453,189 @@ export async function waitAnalyticsBrowserEntry(
   log: AnalyticsBrowserEntryLog,
   source: AnalyticsBrowserEntrySource,
   sockets: number,
+  { requireRotationReply = false }: { requireRotationReply?: boolean } = {},
 ): Promise<void> {
   await expectAnalyticsBrowserEntrySent(expect, log, source, sockets)
   await expect
     .poll(async () => {
-      await sendCommand('test:analytics:rotate', {})
-      return countAnalyticsBrowserEntries(
-        sendCommand,
-        analyticsBrowserEntryKeys(log, source),
-        source,
-      )
+      if (requireRotationReply) await rotateAnalyticsJournal(sendCommand)
+      else await sendCommand(ROTATE_ANALYTICS, {})
+      return readAnalyticsBrowserEntryCount(sendCommand, log, source)
     })
     .toBe(1)
+  await expectAnalyticsBrowserEntrySent(expect, log, source, sockets)
+}
+
+/** Keep server messages and connection details out of cluster analytics failures. */
+function clusterAnalyticsChannel(send: SendCommand): SendCommand {
+  return async (command, payload) => {
+    try {
+      return await send(command, payload)
+    } catch {
+      throw new Error(`Analytics command failed: ${command}`)
+    }
+  }
+}
+
+async function rotateAnalyticsJournal(send: SendCommand): Promise<void> {
+  const reply = await clusterAnalyticsChannel(send)(ROTATE_ANALYTICS, {})
+  if (
+    typeof reply !== 'object' ||
+    reply === null ||
+    Array.isArray(reply) ||
+    Object.keys(reply).length !== 1 ||
+    !Object.hasOwn(reply, 'rotated') ||
+    typeof reply.rotated !== 'boolean'
+  ) {
+    throw new Error('Invalid analytics journal rotation reply')
+  }
+}
+
+async function rotateClusterAnalyticsJournals(
+  journals: readonly SendCommand[],
+): Promise<void> {
+  await Promise.all(journals.map(rotateAnalyticsJournal))
+}
+
+function trackLoadedAnalyticsFact(
+  read: () => Promise<boolean>,
+  fact: string,
+  alreadyLoaded = false,
+): () => Promise<boolean> {
+  let matched = alreadyLoaded
+  return async () => {
+    const found = await read()
+    if (matched && !found) {
+      throw new Error(`A loaded analytics ${fact} disappeared`)
+    }
+    matched = found
+    return found
+  }
+}
+
+interface ClusterAnalyticsDelivery {
+  readonly journals: readonly SendCommand[]
+  readonly reader: SendCommand
+  readonly browserEntry: {
+    readonly log: AnalyticsBrowserEntryLog
+    readonly source: AnalyticsBrowserEntrySource
+    readonly sockets: number
+    /** The caller already proved delivery before reconnecting the tab. */
+    readonly alreadyLoaded?: boolean
+  }
+  readonly request: SessionlessRequestProbe
+  readonly setting: {
+    readonly key: string
+    readonly before: number
+    readonly replicas: readonly {
+      readonly before: number
+      readonly read: () => Promise<number>
+    }[]
+  }
+  readonly sendControlRequests: () => Promise<
+    readonly SessionlessRequestProbe[]
+  >
+}
+
+/**
+ * Wait for loaded analytics facts and settings replica receipt. Once they are
+ * observed, call the scenario once to send a fresh control request per journal node.
+ * The journal files of each node load in order, so wait for all control facts
+ * and read the original facts once more after rotating every journal again.
+ */
+export async function waitClusterAnalyticsDelivery(
+  expect: Expect,
+  {
+    journals,
+    reader,
+    browserEntry,
+    request,
+    setting,
+    sendControlRequests,
+  }: ClusterAnalyticsDelivery,
+): Promise<void> {
+  const { log, source, sockets, alreadyLoaded } = browserEntry
+  await expectAnalyticsBrowserEntrySent(expect, log, source, sockets)
+
+  const entryChannel = clusterAnalyticsChannel(reader)
+  const readEntry = trackLoadedAnalyticsFact(
+    async () =>
+      (await readAnalyticsBrowserEntryCount(entryChannel, log, source)) === 1,
+    'browser entry',
+    alreadyLoaded,
+  )
+  const trackRequest = (probe: SessionlessRequestProbe) =>
+    trackLoadedAnalyticsFact(
+      async () =>
+        (await readAnalyticsSessionlessRequest(reader, probe)) === 'match',
+      'sessionless request',
+    )
+  const readRequest = trackRequest(request)
+  let lastSettingCount = setting.before
+  const readSetting = async () => {
+    const count = await countAnalyticsSettingChanges(reader, setting.key)
+    if (count < lastSettingCount || count - setting.before > 1) {
+      throw new Error('Unexpected analytics setting-changes count')
+    }
+    lastSettingCount = count
+    return count > setting.before
+  }
+  const readReplicas = setting.replicas.map(({ before, read }) => {
+    let lastCount = before
+    return async () => {
+      const count = await read()
+      if (count < lastCount) {
+        throw new Error('A cluster settings replica count decreased')
+      }
+      lastCount = count
+      return count > before
+    }
+  })
+  const originals = [readEntry, readRequest, readSetting, ...readReplicas]
+  const waitForFacts = (
+    reads: readonly (() => Promise<boolean>)[],
+    message: string,
+  ) => {
+    let pending = [...reads]
+    return expect
+      .poll(
+        async () => {
+          await rotateClusterAnalyticsJournals(journals)
+          const found = await Promise.all(pending.map((read) => read()))
+          pending = pending.filter((_, index) => !found[index])
+          return pending.length === 0
+        },
+        { message },
+      )
+      .toBe(true)
+  }
+
+  await waitForFacts(
+    originals,
+    'Cluster analytics facts and settings replica receipt',
+  )
+
+  const controls = await sendControlRequests()
+  const probeIds = new Set([
+    request.probeId,
+    ...controls.map(({ probeId }) => probeId),
+  ])
+  if (
+    controls.length !== journals.length ||
+    probeIds.size !== controls.length + 1
+  ) {
+    throw new Error(
+      'Expected one fresh analytics control request per journal node',
+    )
+  }
+  await waitForFacts(
+    controls.map(trackRequest),
+    'Loaded analytics control requests from all journal nodes',
+  )
+
+  await rotateClusterAnalyticsJournals(journals)
+  // The original observations are already present, so any regression throws.
+  await Promise.all(originals.map((read) => read()))
   await expectAnalyticsBrowserEntrySent(expect, log, source, sockets)
 }
 

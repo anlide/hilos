@@ -7,8 +7,10 @@ import {
   expectAnalyticsBrowserEntrySent,
   waitAnalyticsBrowserEntry,
   waitAnalyticsBrowserSession,
+  waitClusterAnalyticsDelivery,
   watchAnalyticsBrowserEntries,
 } from '../analytics.js'
+import { clusterSettingsReplicaCount } from '../cluster.js'
 
 const ROTATE = 'test:analytics:rotate'
 const PROBE = 'test:analytics:browser-session'
@@ -377,6 +379,37 @@ describe('expectAnalyticsBrowserEntrySent', () => {
 })
 
 describe('waitAnalyticsBrowserEntry', () => {
+  it('requires an exact rotation reply before the first cluster arrival count', async () => {
+    const tab = opening()
+    tab.arrive()
+    for (const [rotation, commands] of [
+      [{}, [ROTATE]],
+      [{ rotated: false }, [ROTATE, ENTRY_PROBE]],
+    ] as const) {
+      const { send, requests } = channel('first master', [], async (command) =>
+        command === ROTATE ? rotation : { count: 1 },
+      )
+      const result = waitAnalyticsBrowserEntry(
+        checks(),
+        send,
+        tab.log,
+        source,
+        1,
+        {
+          requireRotationReply: true,
+        },
+      )
+      if (commands.length === 1) {
+        await expect(result).rejects.toThrow(
+          'Invalid analytics journal rotation reply',
+        )
+      } else {
+        await result
+      }
+      expect(requests.map(({ command }) => command)).toEqual(commands)
+    }
+  })
+
   it('rotates before each probe, repeats only a zero and fails on anything else at once', async () => {
     const wait = (
       tab: ReturnType<typeof opening>,
@@ -406,6 +439,9 @@ describe('waitAnalyticsBrowserEntry', () => {
     const late = wait(tab, [none, none, one])
     await late.result
     expect(late.requests).toEqual([rotate, probe, rotate, probe, rotate, probe])
+    const legacy = wait(tab, [one], () => ({}))
+    await legacy.result
+    expect(legacy.requests).toEqual([rotate, probe])
 
     const unrotated = wait(tab, [one], () => {
       throw new Error('Analytics journal is not writable on this node')
@@ -449,6 +485,355 @@ describe('waitAnalyticsBrowserEntry', () => {
       ])
       await expect(result).rejects.toThrow('sent the key of another')
       expect(requests).toEqual(asked)
+    }
+  })
+})
+
+const REQUEST_PROBE = 'test:analytics:sessionless-request'
+const SETTINGS_PROBE = 'test:analytics:setting-changes'
+const SETTING_KEY = 'example.analytics-delivery'
+const SETTING_BEFORE = 4
+const JOURNAL_NODES = ['a', 'b', 'c'] as const
+const ORIGINAL_REQUEST = 'original'
+const CONTROL_REQUESTS = JOURNAL_NODES.map((node) => `control-${node}`)
+
+function requestProof(probeId: string) {
+  return { probeId, expectedIpSha256: '0'.repeat(64) }
+}
+
+/** Drive the delivery check with individually scripted journal and reader replies. */
+function clusterAnalytics({
+  answer,
+  rotate,
+  replica,
+  alreadyLoaded,
+  controls = CONTROL_REQUESTS,
+}: {
+  answer?: (fact: string, round: number) => Record<string, unknown> | undefined
+  rotate?: (node: string, round: number) => Promise<Record<string, unknown>>
+  replica?: (index: number, round: number) => number
+  alreadyLoaded?: boolean
+  controls?: readonly string[]
+} = {}) {
+  const tab = opening()
+  tab.arrive()
+  tab.arrive()
+  const events: string[] = []
+  let round = 0
+  const journals = JOURNAL_NODES.map(
+    (node, index): Send =>
+      async (command, payload) => {
+        expect({ command, payload }).toEqual({ command: ROTATE, payload: {} })
+        if (index === 0) round += 1
+        events.push(`rotate-${node}`)
+        return rotate?.(node, round) ?? { rotated: false }
+      },
+  )
+  const reader: Send = async (command, payload) => {
+    switch (command) {
+      case ENTRY_PROBE:
+        events.push('entry')
+        expect(payload).toEqual({
+          entryKeys: [ENTRY_KEY, ENTRY_KEY],
+          ...source,
+        })
+        return answer?.('entry', round) ?? { count: 1 }
+      case REQUEST_PROBE: {
+        const probeId = String(payload.probeId)
+        expect(payload).toEqual(requestProof(probeId))
+        events.push(probeId)
+        return answer?.(probeId, round) ?? { result: 'match' }
+      }
+      case SETTINGS_PROBE:
+        events.push('changes')
+        expect(payload).toEqual({ settingKey: SETTING_KEY })
+        return answer?.('changes', round) ?? { count: SETTING_BEFORE + 1 }
+      default:
+        throw new Error('Unexpected analytics test command')
+    }
+  }
+  const replicas = [2, 7].map((before, index) => ({
+    before,
+    async read() {
+      events.push(`replica-${index}`)
+      return replica?.(index, round) ?? before + 1
+    },
+  }))
+  const wait = () =>
+    waitClusterAnalyticsDelivery(checks(), {
+      journals,
+      reader,
+      browserEntry: { log: tab.log, source, sockets: 2, alreadyLoaded },
+      request: requestProof(ORIGINAL_REQUEST),
+      setting: { key: SETTING_KEY, before: SETTING_BEFORE, replicas },
+      async sendControlRequests() {
+        events.push('repeat-write', ...controls.map((probe) => `send-${probe}`))
+        return controls.map(requestProof)
+      },
+    })
+  return { tab, events, wait }
+}
+
+describe('waitClusterAnalyticsDelivery', () => {
+  it('rotates all journals, waits for both copies and every control, then reads the originals again', async () => {
+    let release!: () => void
+    const held = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    let rotating!: () => void
+    const started = new Promise<void>((resolve) => {
+      rotating = resolve
+    })
+    const { events, wait } = clusterAnalytics({
+      async rotate(node, round) {
+        if (node === 'a' && round === 1) {
+          rotating()
+          await held
+        }
+        return { rotated: node === 'b' }
+      },
+      answer(fact, round) {
+        if (round === 1 && fact === 'entry') return { count: 0 }
+        if (round === 1 && fact === ORIGINAL_REQUEST)
+          return { result: 'absent' }
+        if (round === 1 && fact === 'changes') return { count: SETTING_BEFORE }
+        if (round === 4 && fact === 'control-c') return { result: 'absent' }
+      },
+      replica(index, round) {
+        if (index === 0) return 3
+        return round < 3 ? 7 : 8
+      },
+    })
+
+    const result = wait()
+    await started
+    try {
+      expect(events).toEqual(['rotate-a', 'rotate-b', 'rotate-c'])
+    } finally {
+      release()
+    }
+    await result
+
+    const rotations = ['rotate-a', 'rotate-b', 'rotate-c']
+    const originals = [
+      'entry',
+      ORIGINAL_REQUEST,
+      'changes',
+      'replica-0',
+      'replica-1',
+    ]
+    expect(events).toEqual([
+      ...rotations,
+      ...originals,
+      ...rotations,
+      'entry',
+      ORIGINAL_REQUEST,
+      'changes',
+      'replica-1',
+      ...rotations,
+      'replica-1',
+      'repeat-write',
+      'send-control-a',
+      'send-control-b',
+      'send-control-c',
+      ...rotations,
+      ...CONTROL_REQUESTS,
+      ...rotations,
+      'control-c',
+      ...rotations,
+      ...originals,
+    ])
+  })
+
+  it('fails in the offending round on an invalid reply, extra change or lost observation', async () => {
+    const cases: {
+      options: Parameters<typeof clusterAnalytics>[0]
+      error: string
+      rounds: number
+    }[] = [
+      {
+        options: { rotate: async () => ({ rotated: true, extra: null }) },
+        error: 'Invalid analytics journal rotation reply',
+        rounds: 1,
+      },
+      {
+        options: { rotate: async () => ({ rotated: 'yes' }) },
+        error: 'Invalid analytics journal rotation reply',
+        rounds: 1,
+      },
+      {
+        options: {
+          rotate: async () => {
+            throw new Error('server details')
+          },
+        },
+        error: `Analytics command failed: ${ROTATE}`,
+        rounds: 1,
+      },
+      {
+        options: {
+          answer(fact) {
+            if (fact === 'entry') throw new Error('server details')
+          },
+        },
+        error: `Analytics command failed: ${ENTRY_PROBE}`,
+        rounds: 1,
+      },
+      {
+        options: {
+          answer: (fact) =>
+            fact === ORIGINAL_REQUEST ? { result: 'duplicate' } : undefined,
+        },
+        error: 'Analytics sessionless-request probe: duplicate',
+        rounds: 1,
+      },
+      {
+        options: {
+          answer: (fact) =>
+            fact === 'changes' ? { count: SETTING_BEFORE + 2 } : undefined,
+        },
+        error: 'Unexpected analytics setting-changes count',
+        rounds: 1,
+      },
+      {
+        options: {
+          alreadyLoaded: true,
+          answer: (fact) => (fact === 'entry' ? { count: 0 } : undefined),
+        },
+        error: 'A loaded analytics browser entry disappeared',
+        rounds: 1,
+      },
+      {
+        options: {
+          answer(fact, round) {
+            if (fact === 'entry' && round === 3) return { count: 0 }
+          },
+        },
+        error: 'A loaded analytics browser entry disappeared',
+        rounds: 3,
+      },
+      {
+        options: {
+          answer(fact, round) {
+            if (fact === ORIGINAL_REQUEST && round === 3)
+              return { result: 'absent' }
+          },
+        },
+        error: 'A loaded analytics sessionless request disappeared',
+        rounds: 3,
+      },
+      {
+        options: {
+          answer(fact, round) {
+            if (fact === ORIGINAL_REQUEST && round === 3)
+              return { result: 'duplicate' }
+          },
+        },
+        error: 'Analytics sessionless-request probe: duplicate',
+        rounds: 3,
+      },
+      {
+        options: {
+          answer(fact, round) {
+            if (fact === 'changes' && round === 3)
+              return { count: SETTING_BEFORE }
+          },
+        },
+        error: 'Unexpected analytics setting-changes count',
+        rounds: 3,
+      },
+      {
+        options: {
+          replica(index, round) {
+            if (index === 1) return 8
+            return round === 3 ? 2 : 3
+          },
+        },
+        error: 'A cluster settings replica count decreased',
+        rounds: 3,
+      },
+      {
+        options: {
+          answer(fact, round) {
+            if (fact === 'control-c' && round === 2)
+              return { result: 'duplicate' }
+          },
+        },
+        error: 'Analytics sessionless-request probe: duplicate',
+        rounds: 2,
+      },
+      {
+        options: {
+          answer: (fact, round) =>
+            fact === 'changes' && round === 3
+              ? { count: SETTING_BEFORE + 2 }
+              : undefined,
+        },
+        error: 'Unexpected analytics setting-changes count',
+        rounds: 3,
+      },
+      {
+        options: { controls: CONTROL_REQUESTS.slice(1) },
+        error: 'Expected one fresh analytics control request per journal node',
+        rounds: 1,
+      },
+      {
+        options: { controls: [ORIGINAL_REQUEST, ...CONTROL_REQUESTS.slice(1)] },
+        error: 'Expected one fresh analytics control request per journal node',
+        rounds: 1,
+      },
+    ]
+    for (const { options, error, rounds } of cases) {
+      const { events, wait } = clusterAnalytics(options)
+      await expect(wait()).rejects.toThrow(
+        expect.objectContaining({ message: error }),
+      )
+      expect(events.filter((event) => event === 'rotate-a')).toHaveLength(
+        rounds,
+      )
+    }
+
+    const spoiled = clusterAnalytics({
+      answer(fact, round) {
+        if (fact === 'entry' && round === 3) {
+          spoiled.tab.arrive({ ...arrival, entryKey: OTHER_KEY })
+        }
+      },
+    })
+    await expect(spoiled.wait()).rejects.toThrow('sent the key of another')
+  })
+})
+
+describe('clusterSettingsReplicaCount', () => {
+  it('reads the receiving master’s settings count and distinguishes an empty map from an invalid reply', () => {
+    expect(clusterSettingsReplicaCount({ dbReplicasByCollection: [] })).toBe(0)
+    expect(clusterSettingsReplicaCount({ dbReplicasByCollection: {} })).toBe(0)
+    expect(
+      clusterSettingsReplicaCount({ dbReplicasByCollection: { other: 12 } }),
+    ).toBe(0)
+    expect(
+      clusterSettingsReplicaCount({
+        dbReplicasByCollection: { settings: 9, other: 12 },
+      }),
+    ).toBe(9)
+    expect(() => clusterSettingsReplicaCount({})).toThrow(
+      'Invalid cluster DB replica counts by collection',
+    )
+    for (const invalid of [null, 12, 'settings', [1]]) {
+      expect(() =>
+        clusterSettingsReplicaCount({ dbReplicasByCollection: invalid }),
+      ).toThrow('Invalid cluster DB replica counts by collection')
+    }
+    for (const settings of [
+      -1,
+      1.5,
+      '2',
+      undefined,
+      Number.MAX_SAFE_INTEGER + 1,
+    ]) {
+      expect(() =>
+        clusterSettingsReplicaCount({ dbReplicasByCollection: { settings } }),
+      ).toThrow('Invalid cluster settings replica count')
     }
   })
 })

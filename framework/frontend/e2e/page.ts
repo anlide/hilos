@@ -114,6 +114,35 @@ export async function gotoPage(
 }
 
 /**
+ * Open a fresh Chromium page with a URL that must stay out of Playwright's
+ * reported navigation steps. The caller must disable tracing for this test.
+ *
+ * @param expect The calling spec's Playwright expect.
+ * @param page The fresh Playwright page.
+ * @param address The absolute address the browser should open.
+ * @param navigationTimeout The runner's navigation budget in milliseconds.
+ */
+export async function gotoChromiumPageWithPrivateUrl(
+  expect: Expect,
+  page: Page,
+  address: string,
+  navigationTimeout: number,
+): Promise<void> {
+  const session = await page.context().newCDPSession(page)
+  try {
+    await Promise.all([
+      page.waitForEvent('load', { timeout: navigationTimeout }),
+      session.send('Page.navigate', { url: address }).then(({ errorText }) => {
+        if (errorText) throw new Error('Chromium refused the navigation')
+      }),
+    ])
+  } finally {
+    await session.detach()
+  }
+  await expectPageReady(expect, page)
+}
+
+/**
  * Open a page and wait for its subscription to answer, for a fixture that gets a
  * stand ready and is handed no `expect`. The wait is an action's, not an
  * assertion's: a daemon that has just started holds what the page sends until its

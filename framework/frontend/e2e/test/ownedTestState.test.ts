@@ -23,6 +23,7 @@ import { randomBytes } from 'node:crypto'
 import { cleanupFixtures, type TestCleanup } from '../cleanupFixtures.js'
 import {
   borrowSetting,
+  borrowSettingForWrites,
   borrowOAuthProvider,
   emitOwnedNotification,
   leaveMonthInArchive,
@@ -103,6 +104,90 @@ it('captures then defers restoration before mutation, including a failed setup a
   expect(defer).not.toHaveBeenCalled()
   expect(send).toHaveBeenCalledTimes(1)
 })
+
+it.each([
+  ['endpoint refusal', 'No command endpoint'],
+  ['receipt', 'Test fixture teardown has started'],
+  ['lost reply', 'Local response was lost'],
+  ['invalid receipt', 'Invalid test:settings:write reply'],
+])(
+  'restores after a settings write with %s and preserves the test failure',
+  async (outcome, writeError) => {
+    const firstError = new Error(
+      'Test failed while a settings write was pending',
+    )
+    const releaseUse = Promise.withResolvers<void>()
+    const writeStarted = Promise.withResolvers<void>()
+    const writeReply = Promise.withResolvers<unknown>()
+    const restoreStarted = Promise.withResolvers<void>()
+    const restoreReply = Promise.withResolvers<{ restored: true }>()
+    const value = '8'
+    send.mockImplementation(async (command: string) => {
+      switch (command) {
+        case 'test:settings:snapshot':
+          return { snapshot: original }
+        case 'test:settings:write':
+          writeStarted.resolve()
+          return writeReply.promise
+        case 'test:settings:restore':
+          restoreStarted.resolve()
+          return restoreReply.promise
+        default:
+          throw new Error('Unexpected settings command')
+      }
+    })
+
+    let write!: Promise<void>
+    const result = cleanupFixtures({ page }, async (cleanup) => {
+      const borrowed = await borrowSettingForWrites(cleanup, original.key)
+      write = borrowed.write(value, 'settings-owner.test')
+      await releaseUse.promise
+    })
+    const failure = result.catch((error: unknown) => error)
+    await writeStarted.promise
+    releaseUse.reject(firstError)
+    await setImmediate()
+    expect(send.mock.calls.map(([command]) => command)).toEqual([
+      'test:settings:snapshot',
+      'test:settings:write',
+    ])
+
+    const writeResult = expect(write).rejects.toThrow(writeError)
+    if (outcome === 'receipt') {
+      writeReply.resolve({
+        writes: [{ key: original.key, value, acceptedAt: 123 }],
+      })
+    } else if (outcome === 'endpoint refusal') {
+      writeReply.reject(new StandCommandEndpointError(writeError))
+    } else if (outcome === 'lost reply') {
+      writeReply.reject(new Error(writeError))
+    } else {
+      writeReply.resolve({ writes: [] })
+    }
+
+    await writeResult
+    await restoreStarted.promise
+    expect(send).toHaveBeenLastCalledWith('test:settings:restore', {
+      snapshot: original,
+    })
+    restoreReply.resolve({ restored: true })
+    if (outcome === 'lost reply' || outcome === 'invalid receipt') {
+      expect(await failure).toMatchObject({
+        cause: firstError,
+        errors: [
+          firstError,
+          expect.objectContaining({
+            message:
+              'Test setting cleanup could not establish whether the write finished before restoration',
+          }),
+        ],
+      })
+    } else {
+      expect(await failure).toBe(firstError)
+    }
+    expect(send).toHaveBeenCalledTimes(3)
+  },
+)
 
 it('reserves UI subjects and unique command titles before sending and waits for their own terminal deliveries', async () => {
   const events: string[] = []

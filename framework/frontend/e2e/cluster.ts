@@ -47,6 +47,7 @@ export interface ClusterInspection {
   leaderId: string | null
   term: number | null
   placements: readonly { agentId: string; nodeId: string; state: string }[]
+  dbReplicasByCollection?: unknown
 }
 
 export const STAND_MASTER_COOKIE = 'hilos_stand_master'
@@ -252,6 +253,28 @@ export async function inspectClusterNode(
   )) as unknown as ClusterInspection
 }
 
+/** Count settings replicas accepted by the inspected master. */
+export function clusterSettingsReplicaCount(
+  view: Pick<ClusterInspection, 'dbReplicasByCollection'>,
+): number {
+  const counts = view.dbReplicasByCollection
+  // PHP serializes an empty map as an empty array.
+  if (Array.isArray(counts) && counts.length === 0) return 0
+  if (typeof counts !== 'object' || counts === null || Array.isArray(counts)) {
+    throw new Error('Invalid cluster DB replica counts by collection')
+  }
+  if (!Object.hasOwn(counts, 'settings')) return 0
+  const { settings } = counts as { settings: unknown }
+  if (
+    typeof settings !== 'number' ||
+    !Number.isSafeInteger(settings) ||
+    settings < 0
+  ) {
+    throw new Error('Invalid cluster settings replica count')
+  }
+  return settings
+}
+
 /** Read the sole started placement while the harness leader and term stay put. */
 export async function clusterPlacementNode(
   expect: Expect,
@@ -279,15 +302,22 @@ export async function expectClusterLeaderUnchanged(
   expect(before.leaderId, 'The harness leader before the scenario').toBe(
     stand.leader,
   )
-  expect(before.term, 'A known election term').not.toBeNull()
+  expect(isElectionTerm(before.term), 'A known initial election term').toBe(
+    true,
+  )
   const now = await clusterCommandChannel(stand, stand.follower)(
     'test:cluster:inspect',
     {},
   )
+  expect(isElectionTerm(now.term), 'A known current election term').toBe(true)
   expect(
     { leaderId: now.leaderId, term: now.term },
     'Cluster leadership must stay unchanged during the browser scenario',
   ).toEqual({ leaderId: before.leaderId, term: before.term })
+}
+
+function isElectionTerm(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
 }
 
 /**
@@ -493,7 +523,7 @@ export function confirmClusterAgentLoss(result: ClusterAgentLossResult): void {
 }
 
 const ANALYTICS_READER = 'hilos_analytics'
-const ANALYTICS_WRITER = 'hilos_analytics_writer'
+export const ANALYTICS_WRITER = 'hilos_analytics_writer'
 const ANALYTICS_JOURNAL = 'hilos_analytics_journal'
 const ANALYTICS_AGENTS = [
   ANALYTICS_READER,

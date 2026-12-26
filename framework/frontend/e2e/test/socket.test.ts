@@ -656,13 +656,44 @@ describe('shared incoming socket observations', () => {
         data: { page: 'b', httpCode: 403 },
       }),
     )
-    connect()(JSON.stringify(pageResponse('c')))
+    const second = connect()
+    second(JSON.stringify({ type: 'page_response', data: { page: 'c' } }))
     expect(watch.replies).toEqual([
       { socket: 1, type: 'page_response', page: 'a' },
       { socket: 1, type: 'subscription_page_error', page: 'b', httpCode: 403 },
       { socket: 2, type: 'page_response', page: 'c' },
     ])
     expect(watch.sockets()).toBe(2)
+    watch.stop()
+    second(JSON.stringify(pageResponse('d')))
+    connect()(JSON.stringify(pageResponse('e')))
+    expect(watch.replies).toHaveLength(3)
+    expect(watch.sockets()).toBe(2)
+  })
+
+  it('refuses a page response with a null payload on a new socket', () => {
+    const { page, connect } = browser()
+    const watch = watchPageReplies(page)
+    const response = pageResponse('main')
+    connect()(JSON.stringify(response))
+    const previousSockets = watch.sockets()
+    const receive = connect()
+    try {
+      expect(() =>
+        receive(
+          JSON.stringify({
+            ...response,
+            data: { ...response.data, payload: null },
+          }),
+        ),
+      ).toThrow(/^Malformed page response in browser evidence\.$/)
+      expect(watch.sockets()).toBeGreaterThan(previousSockets)
+      expect(watch.replies).toEqual([
+        { socket: previousSockets, type: 'page_response', page: 'main' },
+      ])
+    } finally {
+      watch.stop()
+    }
   })
 })
 

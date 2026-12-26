@@ -67,3 +67,100 @@ it('keeps the original failure identity when cleanup succeeds', async () => {
   await expect(result).rejects.toBe(failure)
   expect(close).toHaveBeenCalledTimes(1)
 })
+
+it.each(['first', 'repeat'])(
+  'refuses a late %s write during teardown',
+  async (phase) => {
+    const counts = Promise.withResolvers<void>()
+    const releaseUse = Promise.withResolvers<void>()
+    const closing = Promise.withResolvers<void>()
+    const releaseClose = Promise.withResolvers<void>()
+    const started = Promise.withResolvers<void>()
+    const restore = vi.fn()
+    const write = vi.fn(async () => {})
+    let late: Promise<void> | undefined
+    const result = cleanupFixtures(fixtures, async (cleanup) => {
+      cleanup.defer(restore)
+      cleanup.defer(() => {
+        closing.resolve()
+        return releaseClose.promise
+      })
+      if (phase === 'repeat') await cleanup.run(write)
+      late = counts.promise.then(() => cleanup.run(write))
+      started.resolve()
+      await releaseUse.promise
+    })
+
+    await started.promise
+    releaseUse.resolve()
+    await closing.promise
+    try {
+      counts.resolve()
+      await expect(late).rejects.toThrow('Test fixture teardown has started')
+      expect(write).toHaveBeenCalledTimes(phase === 'first' ? 0 : 1)
+      expect(restore).not.toHaveBeenCalled()
+    } finally {
+      releaseClose.resolve()
+    }
+    await result
+    expect(restore).toHaveBeenCalledTimes(1)
+  },
+)
+
+it('drains a late snapshot and restores it without allowing a write', async () => {
+  const releaseUse = Promise.withResolvers<void>()
+  const snapshot = Promise.withResolvers<void>()
+  const write = vi.fn(async () => {})
+  const restore = vi.fn()
+  let body: Promise<void> | undefined
+  const result = cleanupFixtures(fixtures, (cleanup) => {
+    body = cleanup
+      .run(async () => {
+        await snapshot.promise
+        cleanup.defer(restore)
+      })
+      .then(() => cleanup.run(write))
+    return releaseUse.promise
+  })
+
+  releaseUse.resolve()
+  snapshot.resolve()
+  await expect(body).rejects.toThrow('Test fixture teardown has started')
+  await result
+  expect(write).not.toHaveBeenCalled()
+  expect(restore).toHaveBeenCalledTimes(1)
+})
+
+it('waits for a rejected in-flight write and reports restore failure separately', async () => {
+  const original = new Error('Test failed while a write was pending')
+  const writeFailure = new Error('Write rejected')
+  const restoreFailure = new Error('Restore rejected')
+  const write = Promise.withResolvers<void>()
+  const releaseUse = Promise.withResolvers<void>()
+  const events: string[] = []
+  let body: Promise<void> | undefined
+  const result = cleanupFixtures(fixtures, (cleanup) => {
+    cleanup.defer(() => {
+      events.push('restore')
+      throw restoreFailure
+    })
+    cleanup.defer(() => events.push('close'))
+    body = cleanup.run(async () => {
+      try {
+        await write.promise
+      } finally {
+        events.push('write settled')
+      }
+    })
+    return releaseUse.promise
+  })
+  const observed = expect(result).rejects.toMatchObject({
+    cause: original,
+    errors: [original, restoreFailure],
+  })
+  releaseUse.reject(original)
+  write.reject(writeFailure)
+  await expect(body).rejects.toBe(writeFailure)
+  await observed
+  expect(events).toEqual(['write settled', 'close', 'restore'])
+})

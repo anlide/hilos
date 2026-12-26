@@ -9,6 +9,7 @@ import type {
   BudgetedInitialBundleReport,
   InitialBundleSection,
 } from '../core/bin/initial-bundle-budget.mjs'
+import { pageResponseSchema } from '../core/src/protocol/scopePayload.js'
 import {
   createSocketFrameReader,
   isApplicationSocket,
@@ -409,6 +410,12 @@ function pageReply(frame: SocketFrame): PageReply | null {
   const wire = object(frame.wire)
   if (wire.type !== 'page_response' && wire.type !== 'subscription_page_error')
     return null
+  if (
+    wire.type === 'page_response' &&
+    (frame.failure || !pageResponseSchema.safeParse(wire.data).success)
+  ) {
+    throw new Error('Malformed page response in browser evidence.')
+  }
   const data = object(wire.data)
   if (typeof data.page !== 'string')
     throw new Error('Page reply has no page key.')
@@ -431,7 +438,7 @@ export function watchPageReplies(page: Page) {
     const reply = pageReply(frame)
     if (reply) replies.push(reply)
   })
-  return { replies, sockets: observer.sockets }
+  return { replies, ...observer }
 }
 
 /**

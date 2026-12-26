@@ -21,13 +21,16 @@ import {
   type NotificationInspection,
 } from '../scripts/notifications.mjs'
 import { captureSetting, restoreSetting } from '../scripts/settings.mjs'
-import { writeSettingsUnderReceipt } from '../scripts/settingsWrites.mjs'
+import {
+  writeSettings,
+  writeSettingsUnderReceipt,
+} from '../scripts/settingsWrites.mjs'
 import {
   captureOAuthProvider,
   restoreOAuthProvider,
 } from '../scripts/oauthProviders.mjs'
 import { StandCommandEndpointError } from '../scripts/standCommand.mjs'
-import type { TestCleanup } from './cleanupFixtures.js'
+import type { TestCleanup, TestCleanupScope } from './cleanupFixtures.js'
 
 const RETENTION_MONTHS = 3
 // The youngest month wholly older than the minimum finite retention.
@@ -43,6 +46,62 @@ export async function borrowSetting(cleanup: TestCleanup, key: string) {
   const snapshot = await captureSetting(key)
   cleanup.defer(() => restoreSetting(snapshot))
   return snapshot
+}
+
+/**
+ * Borrow a setting for command writes whose completion must precede restoration.
+ *
+ * @param cleanup Fixture that closes and drains command calls before restoration.
+ * @param key Setting to borrow.
+ */
+export async function borrowSettingForWrites(
+  cleanup: TestCleanupScope,
+  key: string,
+) {
+  let writeOutcomeUnknown = false
+  const snapshot = await cleanup.run(() =>
+    borrowSetting(
+      {
+        defer(restore) {
+          cleanup.defer(async () => {
+            try {
+              await restore()
+            } catch {
+              throw new Error(
+                writeOutcomeUnknown
+                  ? 'Test setting restoration failed and the write outcome is unknown'
+                  : 'Test setting restoration failed',
+              )
+            }
+            if (writeOutcomeUnknown) {
+              throw new Error(
+                'Test setting cleanup could not establish whether the write finished before restoration',
+              )
+            }
+          })
+        },
+      },
+      key,
+    ).catch(() => {
+      throw new Error('Test setting snapshot failed')
+    }),
+  )
+
+  return {
+    snapshot,
+    write: (value: string, host: string) =>
+      cleanup.run(async () => {
+        try {
+          await writeSettings([{ key, value }], { host })
+        } catch (error) {
+          // A lost or invalid reply leaves the command's outcome open.
+          if (!(error instanceof StandCommandEndpointError)) {
+            writeOutcomeUnknown = true
+          }
+          throw error
+        }
+      }),
+  }
 }
 
 /**

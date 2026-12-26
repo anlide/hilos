@@ -9,6 +9,7 @@ import {
   rmSync,
   writeFileSync,
 } from 'node:fs'
+import net from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -18,10 +19,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
   activeClusterAgents,
   confirmClusterAgentLoss,
+  expectClusterLeaderUnchanged,
   readClusterBrowserStand,
   readClusterNodeNames,
   readClusterNodeJournal,
   requestClusterAgentLoss,
+  type ClusterInspection,
 } from '../cluster.js'
 
 vi.mock('node:fs', async (original) => {
@@ -35,7 +38,31 @@ const nodeNames = {
   s1: 'Data node',
 }
 
-afterEach(() => vi.unstubAllEnvs())
+afterEach(() => {
+  vi.unstubAllEnvs()
+})
+
+function mockInspectSocket() {
+  const socket = new net.Socket()
+  const write = vi.spyOn(socket, 'write').mockReturnValue(true)
+  const connect = vi.spyOn(net, 'connect').mockReturnValue(socket)
+  return {
+    connect,
+    respond(payload: unknown) {
+      socket.emit('connect')
+      expect(write).toHaveBeenCalledTimes(1)
+      const request: unknown = JSON.parse(String(write.mock.calls[0]?.[0]))
+      expect(request).toMatchObject({
+        command: 'test:cluster:inspect',
+        payload: {},
+      })
+      socket.emit(
+        'data',
+        Buffer.from(JSON.stringify({ status: 'ok', payload }) + '\n'),
+      )
+    },
+  }
+}
 
 describe('cluster node names', () => {
   beforeEach(() => {
@@ -112,6 +139,55 @@ describe('cluster browser environment', () => {
   it('accepts an empty slave list', () => {
     vi.stubEnv('CLUSTER_SLAVES', '')
     expect(readClusterBrowserStand().slaves).toEqual([])
+  })
+
+  it.each([undefined, null, '1', 1.5, -1, Number.MAX_SAFE_INTEGER + 1])(
+    'refuses an unknown or invalid election term in either inspect reply (%s)',
+    async (term) => {
+      const stand = readClusterBrowserStand()
+      const checks = expect as unknown as Expect
+      const valid = { leaderId: stand.leader, term: 1, placements: [] }
+      const invalid = {
+        leaderId: valid.leaderId,
+        placements: valid.placements,
+        ...(term === undefined ? {} : { term }),
+      }
+      const { connect, respond } = mockInspectSocket()
+      try {
+        await expect(
+          expectClusterLeaderUnchanged(
+            checks,
+            stand,
+            invalid as ClusterInspection,
+          ),
+        ).rejects.toThrow('A known initial election term')
+        expect(connect).not.toHaveBeenCalled()
+
+        const check = expectClusterLeaderUnchanged(checks, stand, valid)
+        respond(invalid)
+        await expect(check).rejects.toThrow('A known current election term')
+        expect(connect).toHaveBeenCalledTimes(1)
+      } finally {
+        connect.mockRestore()
+      }
+    },
+  )
+
+  it('accepts election term zero in both inspections', async () => {
+    const stand = readClusterBrowserStand()
+    const view = { leaderId: stand.leader, term: 0, placements: [] }
+    const { connect, respond } = mockInspectSocket()
+    try {
+      const check = expectClusterLeaderUnchanged(
+        expect as unknown as Expect,
+        stand,
+        view,
+      )
+      respond(view)
+      await check
+    } finally {
+      connect.mockRestore()
+    }
   })
 
   it('refuses a slave that is also a master', () => {

@@ -21,7 +21,11 @@
 // any demo runner does.
 
 export { expectBreadcrumbLabels } from './breadcrumb.js'
-export { cleanupFixtures, type TestCleanup } from './cleanupFixtures.js'
+export {
+  cleanupFixtures,
+  type TestCleanup,
+  type TestCleanupScope,
+} from './cleanupFixtures.js'
 export {
   fitsInScrollport,
   fitsWithoutOverflow,
@@ -303,6 +307,7 @@ export {
   watchAnalyticsFrames,
   waitAnalyticsBrowserEntry,
   waitAnalyticsBrowserSession,
+  waitClusterAnalyticsDelivery,
   type AnalyticsActionRow,
   type AnalyticsBrowserEntryLog,
   type AnalyticsBrowserSession,
@@ -634,6 +639,7 @@ export {
   clusterNodeHost,
   clusterCommandChannel,
   inspectClusterNode,
+  clusterSettingsReplicaCount,
   clusterPlacementNode,
   requestClusterNodeStop,
   readClusterCarry,
@@ -648,6 +654,7 @@ export {
   watchClusterMasterUpgrades,
   markClusterNodeLogs,
   expectNoProtectedModeAgentStops,
+  ANALYTICS_WRITER,
   STAND_MASTER_COOKIE,
   type ClusterAgentLossResult,
   type ClusterBrowserStand,
@@ -669,6 +676,7 @@ export {
   PAGE_READY,
   PAGE_REFUSED,
   gotoPage,
+  gotoChromiumPageWithPrivateUrl,
   navigateByHistory,
   expectPageReady,
   expectPageRefused,
@@ -851,6 +859,7 @@ export {
 } from './testUser.js'
 export {
   borrowSetting,
+  borrowSettingForWrites,
   leaveMonthInArchive,
   borrowOAuthProvider,
   ownNotificationSubject,
