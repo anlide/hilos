@@ -625,7 +625,8 @@ rolls back the file's changes and receipt together. The same writer or its
 replacement can retry the file. Journal loading and writing SQL lives in
 `AnalyticsStore`; section SELECTs live in
 `AnalyticsSectionReader`, personal-export reads in `AnalyticsPersonExportReader`,
-and the evidence about connections in `AnalyticsWsConnectionReader`.
+connection evidence in `AnalyticsWsConnectionReader`, and visit input facts in
+`AnalyticsVisitFactReader`.
 
 - A session description is an upsert on its key — a repeat costs nothing; a stop
   stamps `stopped_ts` once.
@@ -931,6 +932,43 @@ reads browser sessions. The [personal export](data-export.md#building-and-restar
 already selects person events by actor, including accounts merged into the
 requester. The rules below concern the visit calculation and admin reads only.
 
+### Reading visit inputs
+
+`AnalyticsVisitFactReader` takes the row id of a browser session after token
+resolution. Its `boundaries()`, `actions()` and `views()` each take an independent
+`afterId` and a limit clamped to 1–500 rows. Start each stream at 0 and use the
+returned `lastId` as its next cursor. An empty portion with a null cursor ends
+that stream. Database errors propagate to the caller. The row id orders the
+read. Each fact carries its source keys where available and its signed Unix
+millisecond moment.
+
+- `boundaries()` reads sign-in, sign-out and takeover boundaries from
+  `person_event`, including those before the first connection and in gaps.
+  Each carries the actor, any takeover target and the application session id
+  when recorded.
+- `actions()` reads attempts from the session's connections at their acceptance
+  time. It reads actor evidence by attempt key. A proven guest has its own
+  participant value with two null ids. Missing or malformed evidence leaves the
+  participant unknown. A stored conflict also leaves it unknown and sets a
+  conflict flag. An attempt keeps its recorded page key if it has one. The page
+  name and match flag come from a subscription with that key on the same
+  connection. The match gives order relative to the physical subscription's
+  opening. Later changes within the same millisecond need other evidence.
+- `views()` reads stored views through their page subscription and connection.
+  The subscription supplies the page name once it has loaded. An `open` yields
+  `page_open` and a `change` yields `page_update`. View number 0 marks a physical
+  subscription's opening in either case. Page, opening and action keys use
+  32 lowercase hex digits when present.
+
+Attempt and view facts mark their connection's opening as proven when the
+connection row has a node id. Facts on a row with a temporary opening time
+remain in the read with that flag clear. The presence calculator derives
+presence from the separate connection evidence.
+
+Production recalculation will collect one consistent snapshot of these streams
+and the connection evidence, then repeat the read when the snapshot changes
+(not in the code yet — HIL-2748).
+
 ### Presence in one browser session
 
 `AnalyticsPresenceCalculator::calculate()` derives from the connections of one
@@ -941,9 +979,13 @@ answer. With it goes the inclusive moment through which every event is settled, 
 null when that is unknown. The calculation reads no database, runtime state or clock
 and stores nothing, and nothing in production calls it yet.
 
-A span is not a visit. It knows no participant, keeps the separate parts between its
-returns and gets no number. Visits are cut from spans at the participant's boundaries
-(not in the code yet — HIL-2747), then stored, numbered and published
+A presence span knows no participant and keeps the separate parts between its returns.
+`AnalyticsVisitCalculator::calculate()` takes the whole presence timeline and the visit
+facts of the same resolved browser session in any input order. It refuses a fact from
+another session, even when no opening is proven. Its in-memory result contains the
+proven visit parts with ordered events and counts, plus the source facts retained
+at session level with their reasons. The production caller collects both inputs,
+calculates presence, then calculates and publishes visits
 (not in the code yet — HIL-2748).
 
 1. After [token rotations](#loading) have been resolved, calculate presence
@@ -958,8 +1000,7 @@ returns and gets no number. Visits are cut from spans at the participant's bound
    midnight.
 5. Continue the span if the next opening comes within **60 000 ms inclusive** of
    the **last** server-observed disconnect and start another at that opening if the
-   gap is longer. Apply the same to the visit of an unchanged participant
-   (not in the code yet — HIL-2747).
+   gap is longer. A visit of an unchanged participant follows the same decision.
 6. Keep the end provisional while a return can still qualify and, if none does,
    end at the disconnect itself without adding the minute to the duration. Only a
    settled moment that reaches the end of that minute, or a later span, rules the
@@ -1014,20 +1055,47 @@ its guards.
 The session holder timestamps identity changes at source and announces them
 after commit.
 
-- Split proven presence at each confirmed participant change, including an
-  account change or takeover boundary, at its source time even between
-  connections; do not extend the earlier participant's visit to that boundary
-  or create a visit outside presence (not in the code yet — HIL-2747).
-- Keep a guest's sign-in attempt with the guest, with no boundary on failure
-  (not in the code yet — HIL-2747).
-- Start the person's visit at successful sign-in and end it at sign-out if
-  still present (not in the code yet — HIL-2747).
-- Give each takeover visit the administrator as its actor and record the
-  target account separately (not in the code yet — HIL-2747).
-- Within one unchanged takeover, apply the last-disconnect rule; a gap over
-  60,000 ms starts another visit at the return opening (not in the code yet — HIL-2747).
-- Create no empty visit between takeover stop and immediate sign-out or from
-  an identity change outside presence (not in the code yet — HIL-2747).
+- Cut continuous presence at a confirmed participant change. A change in the gap between
+  parts updates the context at the next opening and can prevent a join even if a second
+  change restores the earlier participant. The preceding visit keeps its proven end.
+- During proven presence, sign-in and takeover start belong to the arriving participant.
+  Sign-out and takeover stop belong to the departing participant when that visit is
+  proven. A standalone account sign-out can establish the guest context even when its departing
+  visit is disputed. Keep that exit unassigned and preserve the events already
+  attributed before the dispute. A successful sign-in alone leaves the preceding
+  participant unknown. A proven guest's sign-in attempt belongs to the guest's visit.
+  A failed attempt preserves the participant.
+- A takeover visit carries the administrator as participant and the target separately.
+  The stop and direct sign-out of the same application session, administrator and target
+  go with the takeover when the stop belongs to it. The stop sets the cut. Each event
+  keeps its source millisecond, and a later sign-out confirms the applied transition
+  when the calculation reaches the sign-out's own group. An intervening identity
+  boundary breaks the pairing. An independent transition in the same group as the
+  later sign-out establishes its own context.
+- Mark both sides of an undecided join. Keep the last proven presence, latest possible
+  end and exact disconnect separately. An exact disconnect stays provisional as a visit
+  end while its successor might continue the visit. A change in an unproven tail can
+  narrow its upper bound. An earlier incomplete tab can coexist with a later exact end.
+- Compatible attempts with a proven actor and a proven opening on their own connection
+  can establish the participant of a continuous part. At a returning opening, use
+  the preceding part's participant as a fallback consistent with the new part's
+  evidence. A transition in the gap or one that establishes the next side at the
+  exact disconnect still supplies confirmed context. Resolve the first boundary in a
+  gap using the completed visit's applicable local actor evidence when it is newer
+  than the last confirmation. If that evidence conflicts, the departing side is
+  undecided. An unresolved boundary group during presence marks its visit as disputed
+  and clears the visit's local evidence along with the carried context. Later boundaries
+  in the gap use the context resulting from the preceding boundary, which can be unknown
+  after a reset.
+- A lone sign-in can continue a compatible account's visit. After the opening, the
+  compatible fallback can establish the departing participant when local evidence
+  leaves it unknown. At the opening millisecond, an attempt by the signing-in
+  account can fit both sides when the preceding participant is unknown. Conflicting
+  evidence leaves the affected part uncertain without supplying a time of change.
+  At the millisecond of a confirmed transition, compare the action's actor with both
+  contexts. Assign the action when one side fits. The physical subscription's opening
+  also belongs to the departing side when it precedes an action proven to belong
+  there. A view with no proven side stays at session level.
 
 **Actions and views**
 
@@ -1044,29 +1112,43 @@ after commit.
 - Attempts and evidence load independently under the same immutable source
   key. Replay adds no attempt.
 - The stored facts match by that key alone.
-- Assign an accepted action with proven context to exactly one visit at
-  acceptance, regardless of when the reply arrives (not in the code yet — HIL-2747).
-- Keep an unproven action in the session without assigning it to a guest or
-  a person (not in the code yet — HIL-2747).
+- Assign a keyed action to the visit proven at acceptance, regardless of when the
+  reply arrives. The attempt key identifies one action, including a refusal.
+- Keep attempts with a missing key, missing actor evidence or an actor conflict
+  among the unassigned facts. A view or action without a proven opening on its own
+  connection stays at session level. Indistinguishable unnamed facts retain their
+  source multiplicity.
 - [Loading](#loading) retains one view for a page opening and one for each genuine
   parameter change, each with its source time and the key of the opening, for
   guests too and excluding technical repeats.
-- Keep parameter values out of the visit timeline (not in the code yet — HIL-2755).
+- The calculator identifies a view by physical subscription key and numeric view
+  number. Its result carries page names and keys. Keep parameter values out of
+  the visit timeline display (not in the code yet — HIL-2755).
 - On upgrade, use only what the older records prove and leave overwritten
   parameters unknown (not in the code yet — HIL-2771).
-- Count views and accepted actions separately, including actions refused
-  for lack of rights and excluding HTTP requests and MCP calls from visit
-  events (not in the code yet — HIL-2747).
+- Count attributed openings and changes together as views. Count attributed
+  WebSocket attempts separately, including refusals. Identity boundaries affect
+  neither count. A definite visit without activity has zero for both. When a
+  participant or a join is disputed, the affected parts keep their proven events
+  and have null totals. Incomplete connection history has its own flag.
 
 **Within one source millisecond**
 
-- Preserve proven frame order on each connection and causal order across
-  events, including attempt before result and takeover stop before sign-out
-  (not in the code yet — HIL-2747).
-- Among independent events whose predecessors have been placed, choose
-  consistently by event kind and immutable source key, irrespective of file
-  order, replay or row numbers assigned on rebuild (not in the code yet — HIL-2747).
-- Never infer the actor from display order (not in the code yet — HIL-2747).
+- A confirmed transition orders the facts on its two sides, including the
+  departing context's attempts before the boundary and the stop before a direct
+  sign-out. A proven keyed guest attempt between a confirmed sign-out and
+  sign-in at the same moment belongs to a zero-length guest visit. A matching
+  physical subscription opening goes with that attempt when it has no proof
+  of an earlier side. The journal stores no attempt key on sign-in. Within a
+  physical subscription, view numbers establish order. View 0 precedes actions
+  with a proven match to that subscription. A later update and a matched action
+  in the same millisecond can remain independent.
+- Among independent events whose predecessors have been placed, choose by event
+  kind and typed source key. Compare numbers numerically and strings bytewise.
+  The zero-based position spans all visits of the browser session at that source
+  millisecond. Merge attributed events by source time and position to recover
+  the common order.
+- Determine membership before assigning positions.
 - Reverse the entire sequence for the opposite direction, including ties
   across window boundaries (not in the code yet — HIL-2749).
 
@@ -1176,30 +1258,32 @@ The examples use the following shorthand for proposed admin links.
 
 Each case uses one logical browser session. Times omit zero seconds and
 milliseconds. Letters apply to each visit in the row unless stated otherwise.
+They describe links in the published history (not in the code yet — HIL-2749,
+HIL-2750). Guest examples assume evidence that establishes the guest participant.
 
 **Two tabs and the last disconnect**
 
 | Guest connections | Presence, visits and links |
 |---|---|
-| Node A 09:00–09:58, node B 09:55–10:00 | 1 span 09:00–10:00, still present at A's close. It is 1 guest visit **VS** (not in the code yet — HIL-2747) |
-| Outer tab 09:00–10:00, inner tab 09:15–09:20, next tab 10:01–10:10 | 1 span 09:00–10:10, measuring from the outer tab's close. It is 1 guest visit **VS** (not in the code yet — HIL-2747) |
+| Node A 09:00–09:58, node B 09:55–10:00 | 1 span 09:00–10:00, still present at A's close. It is 1 guest visit **VS** |
+| Outer tab 09:00–10:00, inner tab 09:15–09:20, next tab 10:01–10:10 | 1 span 09:00–10:10, measuring from the outer tab's close. It is 1 guest visit **VS** |
 
 In the first case the last tab closes at 10:00:00.000. Each return below
 ends at 10:10.
 
 | Return after that close | Presence, visits and links |
 |---|---|
-| F5 or reconnect after 0, 20 000, 59 999 or 60 000 ms | 1 span 09:00–10:10 in each case. It is 1 guest visit **VS** (not in the code yet — HIL-2747) |
-| 60 001 ms | 2 spans, 09:00–10:00 and 10:01:00.001–10:10. They are 2 guest visits **VS** (not in the code yet — HIL-2747) |
-| No return | 1 span 09:00–10:00, end provisional until the minute is settled, duration one hour. It is 1 guest visit **VS** (not in the code yet — HIL-2747) |
+| F5 or reconnect after 0, 20 000, 59 999 or 60 000 ms | 1 span 09:00–10:10 in each case. It is 1 guest visit **VS** |
+| 60 001 ms | 2 spans, 09:00–10:00 and 10:01:00.001–10:10. They are 2 guest visits **VS** |
+| No return | 1 span 09:00–10:00, end provisional until the minute is settled, duration one hour. It is 1 guest visit **VS** |
 
 **Midnight and token rotation.** Ivan keeps a tab connected without actions
 from 23:50 to 00:10. Rotation at 00:00 merges two rows of the same browser
 session. The [vanished session number](#numbers-order-delay-and-volume)
 already gives 404 on a new subscription.
 
-- The session has 1 span 23:50–00:10. It is 1 visit by Ivan **VSP**
-  (not in the code yet — HIL-2747).
+- The session has 1 span 23:50–00:10. With Ivan's identity established, it is
+  1 visit by Ivan **VSP**.
 - The visit keeps its number across this session row merge (not in the code yet — HIL-2748).
 - Each day includes that same visit once (not in the code yet — HIL-2749).
 - **S** on the Vue visit page opens the surviving session (not in the code yet — HIL-2759).
@@ -1208,14 +1292,14 @@ already gives 404 on a new subscription.
 
 | Events in source order | Visits and links |
 |---|---|
-| Guest from 09:00, failed sign-in, Ivan signs in at 09:05 and out at 09:10, guest action, Maria signs in at 09:11, disconnect at 09:20 | 4 visits — guest 09:00–09:05 **VS**, Ivan 09:05–09:10 **VSP**, guest 09:10–09:11 **VS**, Maria 09:11–09:20 **VSP** (not in the code yet — HIL-2747) |
-| Ivan disconnects at 10:00 after opening at 09:00, Maria returns 20 seconds later until 10:10 | 2 visits — Ivan 09:00–10:00 **VSP**, Maria 10:00:20–10:10 **VSP** (not in the code yet — HIL-2747) |
-| Admin connected 10:00–10:10, acting in Maria's account 10:05–10:08 | 3 admin visits **VSP** — 10:00–10:05, 10:05–10:08 (target Maria), 10:08–10:10, zero for Maria (not in the code yet — HIL-2747) |
-| Same takeover, direct sign-out and disconnect at 10:08 | 2 admin visits **VSP** — 10:00–10:05 and 10:05–10:08 (target Maria), zero for Maria (not in the code yet — HIL-2747) |
+| Proven guest from 09:00, failed sign-in, Ivan signs in at 09:05 and out at 09:10, guest action, Maria signs in at 09:11, disconnect at 09:20 | 4 visits — guest 09:00–09:05 **VS**, Ivan 09:05–09:10 **VSP**, guest 09:10–09:11 **VS**, Maria 09:11–09:20 **VSP** |
+| Ivan disconnects at 10:00 after opening at 09:00, Maria returns 20 seconds later until 10:10 | 2 visits — Ivan 09:00–10:00 **VSP**, Maria 10:00:20–10:10 **VSP** |
+| Admin connected 10:00–10:10, acting in Maria's account 10:05–10:08 | 3 admin visits **VSP** — 10:00–10:05, 10:05–10:08 (target Maria), 10:08–10:10, zero for Maria |
+| Same takeover, direct sign-out and disconnect at 10:08 | 2 admin visits **VSP** — 10:00–10:05 and 10:05–10:08 (target Maria), zero for Maria |
 
 - In the first row both attempts to sign in as Ivan belong to the first
-  guest visit, even if the successful attempt and result share a millisecond
-  (not in the code yet — HIL-2747).
+  guest visit with evidence of a guest actor, even if the successful attempt and
+  result share a millisecond.
 - Ivan's history in that row has only 09:05–09:10 and Maria's only
   09:11–09:20 (not in the code yet — HIL-2750).
 - In view mode the Visits row for 10:05–10:08 exposes **VS** only, hiding
@@ -1223,11 +1307,11 @@ already gives 404 on a new subscription.
 
 **Actions and views**
 
-| Frames | Visits and links |
+| Frames | Calculated visits and counts |
 |---|---|
-| Ivan's two tabs, both 12:00–12:10, each submit Save at 12:05:00.123 with proven context, one refused for lack of rights | 1 visit by Ivan 12:00–12:10 **VSP**, 2 accepted actions including the refusal (not in the code yet — HIL-2747) |
-| Same session, one more action without evidence of its actor | Still 1 visit by Ivan 12:00–12:10 **VSP** with 2 attributed actions, no extra guest visit (not in the code yet — HIL-2747) |
-| Guest opens a page at 09:00, changes parameters twice, one change repeats, Ivan signs in at 09:05, changes parameters once and disconnects at 09:10 | 2 visits — guest 09:00–09:05 **VS** with 3 views, Ivan 09:05–09:10 **VSP** with 1 view, 4 views in all (not in the code yet — HIL-2747) |
+| Ivan's two tabs, both 12:00–12:10, each submit Save at 12:05:00.123 with proven context, one refused for lack of rights | 1 visit by Ivan 12:00–12:10 with 2 attributed attempts including the refusal |
+| Same session, one more action without evidence of its actor | Still 1 visit by Ivan 12:00–12:10 with 2 attributed attempts and the added attempt unassigned |
+| Proven guest opens a page at 09:00, changes parameters twice, one change repeats, Ivan signs in at 09:05, changes parameters once and disconnects at 09:10 | 2 visits — guest 09:00–09:05 with 3 views, Ivan 09:05–09:10 with 1 view, 4 views in all |
 
 - The refused Save carries the Settings page key captured at acceptance even
   if its tab navigates before handling, and the other Save carries the absence
@@ -1245,9 +1329,9 @@ reconnects until 10:10, with no other tab unless specified.
 
 | Return | Presence, visits and links |
 |---|---|
-| 10:01:00.001 | Every possible close at or before 10:00 leaves a gap over 60,000 ms: 2 spans — 09:00–unknown (incomplete, end between 09:59 and 10:00) and 10:01:00.001–10:10. They are 2 visits by Ivan **VSP**; **VSP** applies to this confirmed result (not in the code yet — HIL-2747) |
-| 10:00:30 | With possible ends from 09:59 to 10:00, a close before 09:59:30.000 would separate the return: 09:00 to that close and 10:00:30–10:10. A close at or after 09:59:30.000 would continue the presence, 09:00–10:10. While both outcomes fit the evidence, the boundary between 09:00–unknown and 10:00:30–10:10 is undecided. So is whether Ivan made 1 visit or 2 (not in the code yet — HIL-2747). If later evidence moves the lower bound to 09:59:40, the possible gap is 30–50 seconds. That confirms 1 span 09:00–10:10, marked incomplete because the first connection's exact end is unknown. It is 1 visit by Ivan **VSP** (not in the code yet — HIL-2747) |
-| 10:01:00.001 with a second tab live on another node 09:58–10:02 | 1 span 09:00–10:10 despite the incomplete first connection, marked incomplete. It is 1 visit by Ivan **VSP** (not in the code yet — HIL-2747) |
+| 10:01:00.001 | Every possible close at or before 10:00 leaves a gap over 60,000 ms: 2 spans — 09:00–unknown (incomplete, end between 09:59 and 10:00) and 10:01:00.001–10:10. They are 2 visits by Ivan **VSP**; **VSP** applies to this confirmed result |
+| 10:00:30 | With possible ends from 09:59 to 10:00, a close before 09:59:30.000 would separate the return: 09:00 to that close and 10:00:30–10:10. A close at or after 09:59:30.000 would continue the presence, 09:00–10:10. While both outcomes fit the evidence, the boundary between 09:00–unknown and 10:00:30–10:10 is undecided. So is whether Ivan made 1 visit or 2. If later evidence moves the lower bound to 09:59:40, the possible gap is 30–50 seconds. That confirms 1 span 09:00–10:10, marked incomplete because the first connection's exact end is unknown. It is 1 visit by Ivan **VSP** |
+| 10:01:00.001 with a second tab live on another node 09:58–10:02 | 1 span 09:00–10:10 despite the incomplete first connection, marked incomplete. It is 1 visit by Ivan **VSP** |
 
 - While the 10:00:30 split is undecided, keep the browser-session number **S**
   as the known address, but do not link either hypothetical visit branch

@@ -24,8 +24,8 @@ final class AnalyticsPresenceCalculator
      * order: {@see AnalyticsWsConnectionReader::forSession()} pages by connection id, not by time, so
      * a page alone can give a wrong answer. It carries no session id: the caller answers for whose it is.
      *
-     * SCAFFOLD: no production caller yet; participant boundaries (HIL-2747) and the recalculation of
-     * visits (HIL-2748) call it first.
+     * SCAFFOLD: not wired yet — HIL-2748 reads the connection evidence and visit facts from one snapshot,
+     * then passes this presence timeline and the facts to {@see AnalyticsVisitCalculator::calculate()}.
      *
      * @param int $browserSessionId Row number of the resolved browser session
      * @param ?int $coveredThroughTs Inclusive moment through which every event is settled, or null when unknown
@@ -67,11 +67,11 @@ final class AnalyticsPresenceCalculator
         foreach ($parts as $part) {
             // Moments are compared by their difference: a sum loses precision at the edge of the integer range.
             if ($whole !== null && $part->startedTs - $whole->lastPresentTs > self::RECONNECT_WINDOW_MS) {
-                $spans[] = $this->span($whole, $boundary, $this->end($whole, true, $coveredThroughTs), ...$spanParts);
+                $spans[] = $this->span($whole, $boundary, self::classifyEnd($whole, true, $coveredThroughTs), ...$spanParts);
                 // An end left open earlier can outlast the closed span. After a proven separation it no longer
                 // matters: every later end lies past it.
                 $preceding = $preceding === null ? $whole : $this->combine($preceding, $whole);
-                $boundary = $this->boundaryAfter($preceding, $part->startedTs);
+                $boundary = self::boundaryAfter($preceding->endedByTs, $part->startedTs);
                 $whole = null;
                 $spanParts = [];
             }
@@ -79,10 +79,40 @@ final class AnalyticsPresenceCalculator
             $spanParts[] = $part;
         }
         if ($whole !== null) {
-            $spans[] = $this->span($whole, $boundary, $this->end($whole, false, $coveredThroughTs), ...$spanParts);
+            $spans[] = $this->span($whole, $boundary, self::classifyEnd($whole, false, $coveredThroughTs), ...$spanParts);
         }
 
         return new AnalyticsPresenceTimeline($browserSessionId, $coveredThroughTs, $incomplete, ...$spans);
+    }
+
+    /**
+     * @param ?int $endedByTs Upper bound before a gap already longer than the window from the last proven moment
+     * @param int $openedTs Opening after that gap
+     * @return AnalyticsPresenceBoundary SEPARATE when even its latest possible end leaves such a gap
+     */
+    public static function boundaryAfter(?int $endedByTs, int $openedTs): AnalyticsPresenceBoundary
+    {
+        return $endedByTs !== null && $openedTs - $endedByTs > self::RECONNECT_WINDOW_MS
+            ? AnalyticsPresenceBoundary::SEPARATE
+            : AnalyticsPresenceBoundary::UNDECIDED;
+    }
+
+    /**
+     * @param AnalyticsPresencePart $whole Bounds of the span
+     * @param bool $isFollowed Whether another span follows it, so that no return continued it
+     * @param ?int $coveredThroughTs Inclusive moment through which every event is settled, or null when unknown
+     * @return AnalyticsPresenceEnd What is known about the end of the span
+     */
+    public static function classifyEnd(AnalyticsPresencePart $whole, bool $isFollowed, ?int $coveredThroughTs): AnalyticsPresenceEnd
+    {
+        return match (true) {
+            $whole->live => AnalyticsPresenceEnd::LIVE,
+            $whole->closedTs === null => AnalyticsPresenceEnd::UNCERTAIN,
+            $isFollowed,
+            $coveredThroughTs !== null && $coveredThroughTs - $whole->closedTs >= self::RECONNECT_WINDOW_MS
+                => AnalyticsPresenceEnd::CLOSED,
+            default => AnalyticsPresenceEnd::PROVISIONAL,
+        };
     }
 
     /**
@@ -131,36 +161,6 @@ final class AnalyticsPresenceCalculator
             $earlier->live || $later->live,
             $earlier->incomplete || $later->incomplete,
         );
-    }
-
-    /**
-     * @param AnalyticsPresencePart $preceding All presence before a gap longer than the window from its last proven moment
-     * @param int $openedTs Opening after that gap
-     * @return AnalyticsPresenceBoundary SEPARATE when even its latest possible end leaves such a gap
-     */
-    private function boundaryAfter(AnalyticsPresencePart $preceding, int $openedTs): AnalyticsPresenceBoundary
-    {
-        return $preceding->endedByTs !== null && $openedTs - $preceding->endedByTs > self::RECONNECT_WINDOW_MS
-            ? AnalyticsPresenceBoundary::SEPARATE
-            : AnalyticsPresenceBoundary::UNDECIDED;
-    }
-
-    /**
-     * @param AnalyticsPresencePart $whole Bounds of the span
-     * @param bool $isFollowed Whether another span follows it, so that no return continued it
-     * @param ?int $coveredThroughTs Inclusive moment through which every event is settled, or null when unknown
-     * @return AnalyticsPresenceEnd What is known about the end of the span
-     */
-    private function end(AnalyticsPresencePart $whole, bool $isFollowed, ?int $coveredThroughTs): AnalyticsPresenceEnd
-    {
-        return match (true) {
-            $whole->live => AnalyticsPresenceEnd::LIVE,
-            $whole->closedTs === null => AnalyticsPresenceEnd::UNCERTAIN,
-            $isFollowed,
-            $coveredThroughTs !== null && $coveredThroughTs - $whole->closedTs >= self::RECONNECT_WINDOW_MS
-                => AnalyticsPresenceEnd::CLOSED,
-            default => AnalyticsPresenceEnd::PROVISIONAL,
-        };
     }
 
     /**
