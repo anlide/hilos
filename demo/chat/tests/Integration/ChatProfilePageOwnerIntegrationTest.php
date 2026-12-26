@@ -4,11 +4,15 @@ declare(strict_types=1);
 
 namespace Demo\Chat\Tests\Integration;
 
+use Demo\Chat\Agents\Hilos\DemoHilosAgent;
 use Demo\Chat\Agents\Hilos\UsersLibraryAgent;
+use Demo\Chat\Auth\ChatOAuthConfig;
 use Demo\Chat\Browser\Data\SelfConnectionBrowserData;
 use Demo\Chat\Browser\List\ProfileSessionsBrowserList;
+use Demo\Chat\Constants\ChatEnvConstants;
 use Demo\Chat\Constants\ConnectionRuntimeConstants;
 use Demo\Chat\Core\Daemon\ChatWorkerManager;
+use Demo\Chat\Core\Router\ChatSignalRouter;
 use Demo\Chat\Core\Router\DTO\SelfConnectionSignalData;
 use Demo\Chat\Database\ChatDbContext;
 use Demo\Chat\Files\ChatAttachmentUploadTarget;
@@ -24,15 +28,28 @@ use Demo\Chat\Tests\Fixtures\ChatDatabaseReader;
 use Demo\Chat\Tests\Fixtures\ChatPageRuntime;
 use Hilos\Auth\AccountDeletion\AccountDeletionGroup;
 use Hilos\Auth\Impersonation\Takeover;
+use Hilos\Auth\Library\Command\AuthMessages;
 use Hilos\Auth\Library\DTO\LegalAcceptActionDTO;
+use Hilos\Auth\Library\DTO\LinkOAuthStartActionDTO;
+use Hilos\Auth\Method\AuthMethodSettings;
+use Hilos\Auth\Method\EnabledAuthMethods;
+use Hilos\Auth\OAuth\DTO\OAuthAuthorizeSignalData;
+use Hilos\Auth\OAuth\Exception\OAuthStateException;
+use Hilos\Auth\OAuth\OAuthProviderPreset;
+use Hilos\Auth\OAuth\OAuthStateSigner;
 use Hilos\Auth\SecondFactor\SecondFactorGroup;
 use Hilos\Auth\SecondFactor\SecondFactorStateProjector;
 use Hilos\Auth\Session\SessionToken;
+use Hilos\Auth\StepUp\StepUpMessages;
+use Hilos\Auth\StepUp\StepUpOperationKey;
+use Hilos\Auth\StepUp\StepUpSettings;
 use Hilos\Auth\WebAuthn\PasskeyAlgorithm;
 use Hilos\Constants\HilosAgentType;
 use Hilos\Constants\HilosSignalConstants;
 use Hilos\Constants\HttpConstants;
+use Hilos\Constants\SignalConstants;
 use Hilos\Constants\SignalTypeConstants;
+use Hilos\Constants\TimeConstants;
 use Hilos\Core\Agent\AgentManager;
 use Hilos\Core\Daemon\PageHandoffIdentity;
 use Hilos\Core\Daemon\WorkerManager;
@@ -40,17 +57,19 @@ use Hilos\Core\Execution\ExecutionContext;
 use Hilos\Core\Execution\ExecutionFrame;
 use Hilos\Core\Feature\HilosFeature;
 use Hilos\Core\Group\GroupOperationDispatch;
+use Hilos\Core\Page\DTO\PageActionErrorSignalData;
+use Hilos\Core\Page\DTO\PageActionSuccessSignalData;
 use Hilos\Core\Page\DTO\PagePayload;
 use Hilos\Core\Page\DTO\PageResponseSignalData;
 use Hilos\Core\Page\DTO\PageSubscriptionErrorSignalData;
 use Hilos\Core\Page\PageAccessGate;
 use Hilos\Core\Page\PageRouteParams;
+use Hilos\Core\Router\Destination\AgentDestination;
 use Hilos\Core\Router\Destination\Destination;
 use Hilos\Core\Router\Destination\WebSocketDestination;
 use Hilos\Core\Router\DTO\SignalDTO;
 use Hilos\Core\Router\SignalDataInterface;
 use Hilos\Core\Router\SignalName;
-use Hilos\Core\Router\SignalRouter;
 use Hilos\Core\Router\SignalSource;
 use Hilos\Core\Router\SignalType;
 use Hilos\Core\Router\WebSocketSignalData;
@@ -63,6 +82,8 @@ use Hilos\Core\Sync\DTO\RtSyncCreatedSignalData;
 use Hilos\Core\Sync\DTO\RtSyncDeletedSignalData;
 use Hilos\Core\Sync\DTO\RtSyncSignalDataInterface;
 use Hilos\Core\TruthSource\TruthSourceKeys;
+use Hilos\Core\TruthSource\TruthSourceOperation;
+use Hilos\Core\TruthSource\TruthSourceOperations;
 use Hilos\Core\TruthSource\TruthSourceRegistry;
 use Hilos\DataExport\DataExportGroup;
 use Hilos\DataExport\DataExportState;
@@ -81,6 +102,7 @@ use Hilos\Database\Object\Item\Session;
 use Hilos\Database\Object\Item\User;
 use Hilos\Database\Object\Objects;
 use Hilos\Database\Pages\PageCatalogConstants;
+use Hilos\Database\Settings\Library\SettingsLibraryAgent;
 use Hilos\Legal\LegalAgreementsProjector;
 use Hilos\Legal\LegalDocument;
 use Hilos\Legal\LegalSettings;
@@ -88,8 +110,10 @@ use Hilos\Legal\LegalStandingResolver;
 use Hilos\Pages\Profile\HilosProfileIdentitiesBrowserList;
 use Hilos\Runtime\Ordinary\RtOrdinaryAdmission;
 use Hilos\Runtime\State\Item\HilosUpload;
+use Hilos\Runtime\State\Item\ProtectedModeRuntime;
 use Hilos\Runtime\Stream\RtSyncStreamChannel;
 use Hilos\Runtime\Stream\RtSyncStreamFrame;
+use Hilos\Socket\WebSocket\DTO\WebSocketActionSignalDTO;
 use Hilos\Socket\WebSocket\DTO\WebSocketPageSubscribeSignalDTO;
 use Hilos\Socket\WebSocket\DTO\WebSocketPageUnsubscribeSignalDTO;
 use Hilos\Socket\Worker\DTO\AgentStartDTO;
@@ -110,6 +134,7 @@ use Hilos\Users\Agent\AbstractUserAgent;
 use Hilos\Utils\Helpers\TimeHelper;
 use ReflectionMethod;
 use ReflectionProperty;
+use SensitiveParameter;
 
 /** The production chat worker over a runtime of the case's own; its agents are started by the master's frame. */
 abstract class ChatProfilePageOwnerEnvironment extends RollbackIntegrationTestCase
@@ -167,7 +192,7 @@ abstract class ChatProfilePageOwnerEnvironment extends RollbackIntegrationTestCa
             $this->previousInterest[] = [$property, $property->getValue()];
             $property->setValue(null, []);
         }
-        $this->runtime->open(self::RUNTIME_WRITER, new SignalRouter(), self::RUNTIME_WRITER, adminView: false);
+        $this->runtime->open(self::RUNTIME_WRITER, new ChatSignalRouter(), self::RUNTIME_WRITER, adminView: false);
         ExecutionContext::setCurrentAgentId(null);
         RtTruthSourceRegistry::register(HilosUpload::RT_COLLECTION, TruthSourceKeys::all(), self::RUNTIME_WRITER);
         Hilos::$db->declareProcessWideReads();
@@ -546,6 +571,43 @@ abstract class ChatProfilePageOwnerEnvironment extends RollbackIntegrationTestCa
         self::asRuntimeWriter(static fn () => Hilos::$rt->connections[self::FIRST]->actions->bindUser($userId));
         $this->endTick();
         $this->takeFrames();
+    }
+
+    /**
+     * @param int $sessionId Existing session the first tab is switching to
+     * @param int $userId Person signed in on that session
+     * @param string $token Token of that session
+     */
+    protected function switchFirstSession(int $sessionId, int $userId, #[SensitiveParameter] string $token): void
+    {
+        self::asRuntimeWriter(static fn () => Hilos::$rt->connections[self::FIRST]->actions->applySessionIdentity(
+            $sessionId, $userId, $token,
+        ));
+        $this->endTick();
+        $this->takeFrames();
+    }
+
+    /**
+     * @param string $key Catalog setting to arrange for this case
+     * @param string $value Value the application reads during the case
+     */
+    protected static function setSignInSetting(string $key, string $value): void
+    {
+        $owner = new SettingsLibraryAgent()->getId();
+        TruthSourceRegistry::register(
+            HilosDbContext::settings,
+            TruthSourceKeys::all(),
+            $owner,
+            TruthSourceOperations::of(TruthSourceOperation::Add, TruthSourceOperation::Update),
+        );
+        ExecutionContext::run(new ExecutionFrame(agentId: $owner), static function () use ($key, $value): void {
+            $setting = Hilos::$db->settings[$key] ?? null;
+            if ($setting === null) {
+                Hilos::$db->settings->actions->add($key, $value, Hilos::$setting->catalog());
+            } else {
+                $setting->actions->updateValue($value);
+            }
+        });
     }
 
     /**
@@ -1139,6 +1201,103 @@ final class ChatProfilePageOwnerIntegrationTest extends ChatProfilePageOwnerEnvi
             $resent = $this->takeFrames();
             self::assertSame([self::FIRST], array_keys($resent));
             self::assertSame(self::signInSlots($changed[self::FIRST], $userId), self::signInSlots($resent[self::FIRST], $userId, $commonData));
+        }
+    }
+
+    /** A link start follows the open page to the new session and asks for that session's own confirmation. */
+    public function testOAuthLinkStartReachesTheNewOwnerAndOnlyRepliesToTheRequestingTab(): void
+    {
+        $alex = self::person('Alex');
+        $robin = self::person('Robin');
+        $this->createSignInProofIdentity($robin);
+        self::setSignInSetting(StepUpSettings::ENABLED_KEY, StepUpOperationKey::ADD_SIGN_IN_METHOD);
+        $provider = OAuthProviderPreset::GITHUB->value;
+        self::assertTrue(ChatOAuthConfig::buildProviderRegistry()->has($provider), 'GitHub is configured for the link start');
+
+        [$alexSession, $alexToken, $ofAlex] = $this->openSignInTab(self::FIRST, $alex);
+        [$robinSession, $robinToken, $ofRobin] = $this->openSignInTab(self::SECOND, $robin);
+        self::assertNotSame($alexSession, $robinSession);
+        self::assertTrue($alexToken !== $robinToken, 'The tabs start on different tokens');
+        self::confirmSignInAddition($ofAlex, $alex, $alexToken);
+
+        $refused = self::linkStartRequest($provider, 'link-request-before-proof', 'link-trip-before-proof');
+        self::assertSame($ofAlex, $this->linkStartDestination($refused));
+        $this->handoffSignInTab($ofAlex, $ofRobin, $robinSession, $robin, $robinToken);
+        $this->assertLinkStartRefused($refused, $ofRobin, StepUpMessages::EXPIRED);
+
+        self::confirmSignInAddition($ofRobin, $robin, $robinToken);
+        $accepted = self::linkStartRequest($provider, 'link-request-after-proof', 'link-trip-after-proof');
+        $identitiesBefore = self::storedIdentities();
+        $frames = $this->sendLinkStart($accepted, $ofRobin);
+        self::assertTrue($identitiesBefore === self::storedIdentities(), 'A successful link start preserves stored sign-in identities');
+        self::assertSame([
+            SignalConstants::ACTION_ERROR => 0,
+            SignalConstants::ACTION_SUCCESS => 1,
+            HilosSignalConstants::HILOS_OAUTH_AUTHORIZE => 1,
+        ], array_map(count(...), $frames));
+        [$ack] = $frames[SignalConstants::ACTION_SUCCESS];
+        self::assertTrue($ack instanceof PageActionSuccessSignalData && $ack->toArray() === [
+            'action' => HilosSignalConstants::HILOS_LINK_OAUTH_START,
+            'requestId' => 'link-request-after-proof',
+        ], 'The success echoes the action and request id without a link payload');
+        [$authorize] = $frames[HilosSignalConstants::HILOS_OAUTH_AUTHORIZE];
+        self::assertTrue($authorize instanceof OAuthAuthorizeSignalData, 'The authorize frame contains the OAuth payload');
+        self::assertTrue($authorize->acceptKey === self::FIRST, 'The link payload names the requesting tab');
+        self::assertTrue($authorize->tripId === 'link-trip-after-proof', 'The link echoes the trip id');
+        self::assertTrue($authorize->provider === $provider, 'The link names the requested provider');
+        self::assertLinkState($authorize, $robinToken);
+    }
+
+    /** After the handoff and confirmation, each provider refusal goes to the requesting tab. */
+    public function testOAuthLinkStartRefusesUnconfiguredAndDisabledProvidersAfterSessionHandoff(): void
+    {
+        $alex = self::person('Alex');
+        $robin = self::person('Robin');
+        $this->createSignInProofIdentity($robin);
+        self::setSignInSetting(StepUpSettings::ENABLED_KEY, StepUpOperationKey::ADD_SIGN_IN_METHOD);
+
+        [$alexSession, $alexToken, $ofAlex] = $this->openSignInTab(self::FIRST, $alex);
+        [$robinSession, $robinToken, $ofRobin] = $this->openSignInTab(self::SECOND, $robin);
+        self::assertNotSame($alexSession, $robinSession);
+        self::assertTrue($alexToken !== $robinToken, 'The tabs start on different tokens');
+        $this->handoffSignInTab($ofAlex, $ofRobin, $robinSession, $robin, $robinToken);
+        self::confirmSignInAddition($ofRobin, $robin, $robinToken);
+
+        $github = OAuthProviderPreset::GITHUB->value;
+        $google = OAuthProviderPreset::GOOGLE->value;
+        $previousEnvironment = [];
+        try {
+            foreach ([
+                ChatEnvConstants::OAUTH_GITHUB_CLIENT_ID, ChatEnvConstants::OAUTH_GITHUB_CLIENT_SECRET,
+                ChatEnvConstants::OAUTH_GOOGLE_CLIENT_ID, ChatEnvConstants::OAUTH_GOOGLE_CLIENT_SECRET,
+            ] as $key) {
+                $previousEnvironment[$key] = getenv($key);
+                self::assertTrue(putenv($key . '='), "Cleared OAuth environment key {$key}");
+            }
+            self::configureLinkStartProviders();
+            self::setSignInSetting(AuthMethodSettings::DISABLED_KEY, AuthMethodSettings::format([$github]));
+
+            $providers = ChatOAuthConfig::buildProviderRegistry();
+            self::assertTrue(EnabledAuthMethods::isEnabled($google), 'Google is enabled');
+            self::assertFalse($providers->has($google), 'Google has no configured provider');
+            $this->assertLinkStartRefused(
+                self::linkStartRequest($google, 'link-request-unconfigured', 'link-trip-unconfigured'),
+                $ofRobin,
+                AuthMessages::UNKNOWN_PROVIDER,
+            );
+
+            self::assertContains($github, EnabledAuthMethods::disabledKeys(), 'GitHub is switched off');
+            self::assertTrue(Hilos::authMethodDirectoryClass()::has($github), 'GitHub is a declared sign-in method');
+            self::assertTrue($providers->has($github), 'GitHub has a configured provider');
+            $this->assertLinkStartRefused(
+                self::linkStartRequest($github, 'link-request-disabled', 'link-trip-disabled'),
+                $ofRobin,
+                AuthMessages::METHOD_TURNED_OFF,
+            );
+        } finally {
+            foreach ($previousEnvironment as $key => $value) {
+                putenv($value === false ? $key : $key . '=' . $value);
+            }
         }
     }
 
@@ -2003,6 +2162,217 @@ final class ChatProfilePageOwnerIntegrationTest extends ChatProfilePageOwnerEnvi
         $this->bindFirst(null);
         $this->handoff($ofOther, $library, ProfileAgreementsPage::PAGE);
         $this->assertRefusedGuest(ProfileAgreementsPage::PAGE);
+    }
+
+    /** @param int $userId Person whose confirmed email supplies a sign-in proof method */
+    private function createSignInProofIdentity(int $userId): void
+    {
+        $library = $this->startOwner(null, ProfileSignInPage::PAGE);
+        ExecutionContext::run(
+            new ExecutionFrame(agentId: $library),
+            static fn () => Hilos::$db->identities->createMagicLinkIdentity($userId, 'robin-link@example.test'),
+        );
+    }
+
+    /** Arranges the stored provider fields under their owner inside the test's rollback scope. */
+    private static function configureLinkStartProviders(): void
+    {
+        $owner = new DemoHilosAgent()->getId();
+        TruthSourceRegistry::register(
+            HilosDbContext::oauthProviders,
+            TruthSourceKeys::all(),
+            $owner,
+            TruthSourceOperations::of(TruthSourceOperation::Add, TruthSourceOperation::Update),
+        );
+        ExecutionContext::run(new ExecutionFrame(agentId: $owner), static function (): void {
+            foreach ([OAuthProviderPreset::GITHUB->value => true, OAuthProviderPreset::GOOGLE->value => false] as $key => $complete) {
+                $provider = Hilos::$db->oauthProviders[$key] ?? Hilos::$db->oauthProviders->actions->add($key);
+                $provider->actions->updateClientId('link-start-test-client');
+                $provider->actions->writeClientSecret($complete ? 'link-start-test-secret' : null);
+            }
+        });
+    }
+
+    /**
+     * @param string $tab Connection subscribing to the sign-in methods page
+     * @param int $userId Person signed in on the tab
+     * @return array{int, string, string} Session id, token and serving agent id
+     */
+    private function openSignInTab(string $tab, int $userId): array
+    {
+        [$sessionId, $token] = $this->connectWithSession($tab, $userId);
+        $owner = $this->startOwner($userId, ProfileSignInPage::PAGE);
+        $this->subscribe($owner, $tab, ProfileSignInPage::PAGE);
+        $frames = $this->takeFrames();
+        self::assertSame([$tab], array_keys($frames));
+        self::assertTrue($frames[$tab] instanceof PageResponseSignalData, 'The sign-in methods page opened');
+
+        return [$sessionId, $token, $owner];
+    }
+
+    /**
+     * @param string $previous Agent serving the first tab before the switch
+     * @param string $next Agent serving the second tab and taking over the first
+     * @param int $sessionId Session both tabs will share
+     * @param int $userId Person of that session
+     * @param string $token Token of that session
+     */
+    private function handoffSignInTab(
+        string $previous,
+        string $next,
+        int $sessionId,
+        int $userId,
+        #[SensitiveParameter] string $token,
+    ): void {
+        $secondSubscription = Hilos::$sr->pageSubscription(self::SECOND);
+        self::assertNotNull($secondSubscription);
+        self::assertSame((string)$userId, $secondSubscription->agentIndex);
+        $this->switchFirstSession($sessionId, $userId, $token);
+        $this->handoff($previous, $next, ProfileSignInPage::PAGE);
+        $frames = $this->takeFrames();
+        self::assertSame([self::FIRST], array_keys($frames));
+        self::assertTrue($frames[self::FIRST] instanceof PageResponseSignalData, 'The new owner answered the open page');
+        $this->assertServedBy(HilosAgentType::HILOS_USER, (string)$userId, ProfileSignInPage::PAGE);
+        self::assertTrue($secondSubscription === Hilos::$sr->pageSubscription(self::SECOND), 'The second tab kept its subscription');
+        foreach ([self::FIRST, self::SECOND] as $tab) {
+            $connection = Hilos::$rt->connections[$tab];
+            self::assertSame($userId, $connection->userId);
+            self::assertSame($sessionId, $connection->sessionId);
+            self::assertTrue($token === $connection->sessionToken, 'Both tabs use the new session token');
+        }
+    }
+
+    /**
+     * @param string $owner Agent allowed to record the person's confirmation
+     * @param int $userId Person confirming the addition
+     * @param string $token Confirmed browser session token
+     */
+    private static function confirmSignInAddition(string $owner, int $userId, #[SensitiveParameter] string $token): void
+    {
+        ExecutionContext::run(new ExecutionFrame(agentId: $owner), static fn () => Hilos::$db->stepUps->actions->confirm(
+            ProtectedModeRuntime::hashSessionToken($token),
+            $userId,
+            StepUpOperationKey::ADD_SIGN_IN_METHOD,
+            TimeHelper::nowMs() + TimeConstants::SECONDS_PER_HOUR * TimeConstants::MS_PER_SECOND,
+        ));
+    }
+
+    /**
+     * @param string $provider Requested OAuth provider
+     * @param string $requestId Id for the action outcome
+     * @param string $tripId Id for the OAuth authorize frame
+     * @return SignalDTO Action as received from the requesting tab
+     */
+    private static function linkStartRequest(string $provider, string $requestId, string $tripId): SignalDTO
+    {
+        $action = HilosSignalConstants::HILOS_LINK_OAUTH_START;
+
+        return new SignalDTO(
+            new SignalSource(SignalSource::WEBSOCKET),
+            new SignalType(SignalTypeConstants::ACTION),
+            new SignalName($action),
+            new WebSocketActionSignalDTO(self::FIRST, $action, new LinkOAuthStartActionDTO($provider, $tripId)->toArray(), $requestId),
+        );
+    }
+
+    /**
+     * @param SignalDTO $request Action received from the requesting tab
+     * @return string The only local agent address resolved by the project router
+     */
+    private function linkStartDestination(SignalDTO $request): string
+    {
+        $destinations = Hilos::$sr->getDestinations($request);
+        self::assertCount(1, $destinations);
+        [$destination] = $destinations;
+        self::assertInstanceOf(AgentDestination::class, $destination);
+        $agentId = $this->agents->buildAgentId($destination->agentType, $destination->agentIndex);
+        self::assertNotNull($agentId);
+
+        return $agentId;
+    }
+
+    /**
+     * @param SignalDTO $request Link-start action received from the requesting tab
+     * @param string $owner Agent expected to receive the action
+     * @return array<string, list<SignalDataInterface>> All action outcomes and authorize payloads by signal name
+     */
+    private function sendLinkStart(SignalDTO $request, string $owner): array
+    {
+        $this->takeFrames();
+        $destination = $this->linkStartDestination($request);
+        self::assertSame($owner, $destination);
+        $this->receive(new DaemonAgentMessageDTO($destination, $request));
+        $this->endTick();
+
+        $frames = [
+            SignalConstants::ACTION_ERROR => [],
+            SignalConstants::ACTION_SUCCESS => [],
+            HilosSignalConstants::HILOS_OAUTH_AUTHORIZE => [],
+        ];
+        while (($signal = Hilos::$sr->getNextQueuedSignal()) !== null) {
+            $name = $signal->signalName->getName();
+            if (!array_key_exists($name, $frames)) {
+                continue;
+            }
+            self::assertSame(SignalTypeConstants::WS_USER, $signal->signalType->getType());
+            self::assertTrue($signal->data instanceof WebSocketSignalData, 'The reply has a browser envelope');
+            self::assertTrue($signal->data->targetAcceptKey === self::FIRST, 'The reply goes only to the requesting tab');
+            $frames[$name][] = $signal->data->data;
+        }
+
+        return $frames;
+    }
+
+    /**
+     * @param SignalDTO $request Link-start action expected to be refused
+     * @param string $owner Agent expected to receive the action
+     * @param string $reason Person-facing refusal reason
+     */
+    private function assertLinkStartRefused(SignalDTO $request, string $owner, string $reason): void
+    {
+        $identitiesBefore = self::storedIdentities();
+        $frames = $this->sendLinkStart($request, $owner);
+        self::assertTrue($identitiesBefore === self::storedIdentities(), "Link start refused with {$reason} preserves stored sign-in identities");
+        self::assertSame([
+            SignalConstants::ACTION_ERROR => 1,
+            SignalConstants::ACTION_SUCCESS => 0,
+            HilosSignalConstants::HILOS_OAUTH_AUTHORIZE => 0,
+        ], array_map(count(...), $frames));
+        [$error] = $frames[SignalConstants::ACTION_ERROR];
+        self::assertTrue($request->data instanceof WebSocketActionSignalDTO);
+        self::assertTrue($error instanceof PageActionErrorSignalData, 'The refusal has an action error payload');
+        self::assertTrue($error->reason === $reason, "Expected link-start refusal: {$reason}");
+        self::assertTrue($error->toArray() === [
+            'action' => $request->data->action,
+            'reason' => $reason,
+            'requestId' => $request->data->requestId,
+        ], 'The refusal echoes the action and request id');
+    }
+
+    /**
+     * @param OAuthAuthorizeSignalData $authorize Redirect yielded by the page
+     * @param string $token Token of the session the state must open on return
+     */
+    private static function assertLinkState(
+        #[SensitiveParameter] OAuthAuthorizeSignalData $authorize,
+        #[SensitiveParameter] string $token,
+    ): void {
+        $query = parse_url($authorize->authorizeUrl, PHP_URL_QUERY);
+        self::assertTrue(is_string($query), 'The provider link has a query');
+        parse_str($query, $params);
+        self::assertTrue(is_string($params['state'] ?? null), 'The provider link carries state');
+        try {
+            $mode = ChatOAuthConfig::buildService()->verifyState($params['state'], $token);
+        } catch (OAuthStateException) {
+            self::fail('The provider link state must verify for the new session');
+        }
+        self::assertTrue($mode === OAuthStateSigner::MODE_LINK, 'The verified state is for linking');
+    }
+
+    /** @return list<array<string, mixed>> Persisted identity rows in primary key order, read independently of the ORM */
+    private static function storedIdentities(): array
+    {
+        return Database::sql('SELECT * FROM hilos_identity ORDER BY id')->rows();
     }
 
     /**

@@ -696,7 +696,7 @@ what landed and point any remaining promise at its implementing leaf.
 | HIL-2704 | Chat's [Sessions subscription](#what-a-subscription-reads) at the person's agent, taking the person's name and common section state from memory while keeping durable sessions and live tabs with their sources (built). |
 | HIL-2707 | Chat's [Agreements subscription](#what-a-subscription-reads) at the person's agent, projecting `legalAgreements` and `legalAgreementTexts` from acceptance memory against the current catalog and date, with complete page resends on committed `legalAcceptances` DB-sync facts instead of `LegalAgreementsGroup` (built). |
 | HIL-2709 | Chat's Your data [subscription](#what-a-subscription-reads) at the person's agent, with the export agent still supplying copy state and updates (built). |
-| HIL-2710 | Exercise the full provider-link start in chat after a session change, including the provider check and delivery of the reply to the requesting tab (not in the code yet — HIL-2710). |
+| HIL-2710 | Chat integration tests cover the provider-link start after a session change, including provider refusals and replies addressed to the requesting tab (built). |
 | HIL-2711 | Route `hilos_legal_revision_text` through the tab's live Revision history subscription in chat to read the selected text (not in the code yet — HIL-2711). |
 | HIL-2712 | Route `hilos_legal_revision_changes` through the tab's live Revision history subscription in chat to compare with the previous revision (not in the code yet — HIL-2712). |
 | HIL-2713 | Move the registered profile pages in pmd, concert-tickets, polls and roblox-game-server (not in the code yet — HIL-2713). |
