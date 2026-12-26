@@ -15,7 +15,7 @@ services:
   # node_modules lands in the project via the bind-mount, where PhpStorm sees it.
   hilos-frontend-cli:
     cpu_shares: ${HILOS_STAND_CPU_SHARES:-0}
-    image: node:26.13.1-bookworm-slim@sha256:0042e17d232a87a2cd485be1da7900fca4d10a4ad11b29e9285da1d2e54798c9
+    image: node:26.13.1-trixie-slim@sha256:abe7e5a82b61a8ef67b315b85497c9e65173387ccf2f4a029248184b8e020be5
     container_name: hilos-frontend-cli${HILOS_STAND_SUFFIX:-}
     volumes:
       - ../..:/hilos
