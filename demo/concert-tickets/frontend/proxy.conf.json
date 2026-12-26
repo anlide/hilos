@@ -2,6 +2,9 @@
   "/_hilos/data-export": {
     "target": "http://concert-tickets-daemon-local:8090"
   },
+  "/.well-known/webauthn": {
+    "target": "http://concert-tickets-daemon-local:8090"
+  },
   "/_hilos/file": {
     "target": "http://concert-tickets-files-local"
   },

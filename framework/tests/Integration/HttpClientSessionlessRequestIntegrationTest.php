@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Hilos\Tests\Integration;
 
 use Hilos\API\Router\HttpRouter;
+use Hilos\Auth\WebAuthn\WebAuthnRelatedOriginsHandler;
 use Hilos\Constants\EnvConstants;
 use Hilos\Constants\HttpConstants;
 use Hilos\Core\Analytics\AnalyticsCollector;
@@ -90,6 +91,44 @@ final class HttpClientSessionlessRequestIntegrationTest extends AnalyticsSchemaI
             'ipv6' => null,
             'user_agent' => 'Visitor/1.0',
             'accept_language' => 'de-DE,de;q=0.9',
+        ]], Database::rows());
+        Database::sql('SELECT COUNT(*) AS `sessions` FROM `hilos_analytics_browser_session`');
+        $this->assertEquals([['sessions' => 0]], Database::rows());
+    }
+
+    /**
+     * @throws HilosException When the request cannot be answered or its journal cannot be loaded
+     */
+    public function testTheRelatedOriginsDocumentIsServedAndNoSessionIsOpened(): void
+    {
+        $previousOrigins = getenv(EnvConstants::HILOS_ORIGINS->name);
+        putenv(EnvConstants::HILOS_ORIGINS->name . '=https://www.example.org,https://app.example.org:8443');
+        try {
+            [$accepted, $proxy] = $this->loopbackPair();
+            $router = new HttpRouter();
+            $router->addRoute(HttpConstants::METHOD_GET, '/.well-known/webauthn', new WebAuthnRelatedOriginsHandler());
+            $client = new HttpClient($accepted);
+            $client->setRouter($router);
+            $request = "GET /.well-known/webauthn HTTP/1.1\r\nHost: www.example.org\r\n\r\n";
+
+            $this->assertSame(strlen($request), socket_write($proxy, $request));
+            $client->read();
+            $response = (string)socket_read($proxy, self::PEER_READ_BYTES);
+        } finally {
+            putenv(EnvConstants::HILOS_ORIGINS->name . ($previousOrigins === false ? '' : '=' . $previousOrigins));
+        }
+
+        $this->assertStringStartsWith('HTTP/1.1 200 OK', $response);
+        $this->assertStringEndsWith(
+            "\r\n\r\n" . '{"origins":["https://www.example.org","https://app.example.org:8443"]}',
+            $response,
+        );
+        $this->assertSame([], $this->loadJournal(Hilos::$ac)->skipped);
+        Database::sql('SELECT `path`, `status_code`, `browser_session_id` FROM `hilos_analytics_api_request`');
+        $this->assertEquals([[
+            'path' => '/.well-known/webauthn',
+            'status_code' => 200,
+            'browser_session_id' => null,
         ]], Database::rows());
         Database::sql('SELECT COUNT(*) AS `sessions` FROM `hilos_analytics_browser_session`');
         $this->assertEquals([['sessions' => 0]], Database::rows());

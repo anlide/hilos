@@ -83,6 +83,11 @@ export default defineConfig(({ mode, command, isSsrBuild }) => {
           target:
             env.VITE_DATA_EXPORT_TARGET || 'http://tasks-daemon-local:8090',
         },
+        // The WebAuthn related origins document, answered by the daemon.
+        '/.well-known/webauthn': {
+          target:
+            env.VITE_DATA_EXPORT_TARGET || 'http://tasks-daemon-local:8090',
+        },
         // Same-origin download: keep page and legal acceptances export on one
         // origin; in test/prod nginx does the same.
         '/_hilos/legal-acceptances-export': {

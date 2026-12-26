@@ -46,6 +46,25 @@ final class HttpRouterTrafficTest extends TestCase
         self::assertEquals(new HttpRouteTally(1, 0, 0, 0), $router->traffic()->unroutedTally($now));
     }
 
+    public function testADotInARegisteredPathMatchesOnlyADot(): void
+    {
+        $router = new HttpRouter();
+        $router->addRoute(HttpConstants::METHOD_GET, '/.well-known/webauthn', static fn (): array => ['route' => 'static']);
+        $router->addRoute(HttpConstants::METHOD_GET, '/files/{name}.json', static fn (): array => ['route' => 'template']);
+        $statuses = [
+            '/.well-known/webauthn' => 200,
+            '/_well-known/webauthn' => 404,
+            '/files/report.json' => 200,
+            '/files/report_json' => 404,
+        ];
+
+        foreach ($statuses as $path => $status) {
+            $response = $router->route(self::request($path));
+            self::assertIsArray($response);
+            self::assertSame($status, $response[HttpConstants::RESPONSE_KEY_STATUS], $path);
+        }
+    }
+
     /** @throws EnvException When the router cannot read the session cookie name */
     public function testHandlerExceptionAndAgentAddressOwnership(): void
     {

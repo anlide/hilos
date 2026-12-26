@@ -41,8 +41,9 @@ Subsystems read their addresses from these sources.
 - **WebAuthn passkeys:** `HILOS_WEBAUTHN_ORIGIN` (comma-separated exact allowed
   origins). The relying-party domain (`rpId`) is recorded in the database, not
   configured: the first write takes the host of the first `HILOS_ORIGINS` entry,
-  and later changes to the list leave it as it is
-  ([Passkeys (WebAuthn)](#passkeys-webauthn)).
+  and later changes to the list leave it as it is. In a project with
+  `HilosFeature::AUTH` the daemon answers `GET /.well-known/webauthn` with the
+  whole `HILOS_ORIGINS` list ([Passkeys (WebAuthn)](#passkeys-webauthn)).
 - **Magic sign-in, second-factor removal cancellation, and Status subscription
   links** use the first canonical origin in `HILOS_ORIGINS` with
   `/auth/magic`, `/auth/second-factor/cancel`, and `/status`, respectively.
@@ -389,7 +390,7 @@ Use the following order when moving an existing installation from
      certificates, and reverse proxy routing for `https://new.example.net:8443`.
      Keep HTTPS active on the `rpId` domain so its reverse proxy can forward the
      single path `GET /.well-known/webauthn` to an allowed entrance of the
-     installation (not in the code yet — HIL-2820).
+     installation ([example](#former-rpid-domain-proxy)).
    - **Pre-register the new OAuth callback URL:** Register the complete new
      callback address — including the port,
      `https://new.example.net:8443/auth/callback` — with every enabled OAuth
@@ -416,8 +417,7 @@ Use the following order when moving an existing installation from
      `https://new.example.net:8443/auth/second-factor/cancel?token=<cancel-token>`,
      `https://new.example.net:8443/auth/callback` (not in the code yet — HIL-2831),
      `https://new.example.net:8443/sitemap.xml` in Vue/React prerender and
-     Angular static builds, and `GET /.well-known/webauthn` on the `rpId` domain
-     (not in the code yet — HIL-2820).
+     Angular static builds, and `GET /.well-known/webauthn` on the `rpId` domain.
    - End-to-end verification of the live primary-origin update procedure across
      an installation is tracked separately (not in the code yet — HIL-2839).
 
@@ -468,7 +468,7 @@ Path, parameter, and session rules:
 | Passkey surface | Active source today | Transition and retirement | Expected behavior for `HILOS_ORIGINS=https://new.example.net:8443` |
 |---|---|---|---|
 | Relying-party ID (`rpId`) | The one row of `hilos_webauthn_rp`: the domain and the environment (`APP_ENV`) it was recorded in (`WebAuthnRpIdResolver`, read by `WebAuthnConfig::fromEnv()`, bound via `SHA-256(rpId)`) | Active; recorded from the host of the first `HILOS_ORIGINS` entry and kept when the list changes. `HILOS_WEBAUTHN_RP_ID` has left the environment catalog and is read only for an installation that has passkeys and no record yet | Migrated installation keeps its recorded `rpId` (for example, `old.example.org`); a staging copy with an `APP_ENV` of its own records the host of its own first entry (for example, `staging.example.org`) |
-| Related Origin Requests document | None | Public unauthenticated `GET /.well-known/webauthn` served over HTTPS on the `rpId` domain without requiring a session (not in the code yet — HIL-2820) | `200` `application/json` returning `{"origins":["https://new.example.net:8443"]}`, forwarded by the `rpId` domain's proxy for that path alone (not in the code yet — HIL-2820) |
+| Related Origin Requests document | `HILOS_ORIGINS` — `GET /.well-known/webauthn`, answered by the daemon of a project with `HilosFeature::AUTH` (`WebAuthnRelatedOriginsHandler`) | Active; public, needs no session, and reads the list on every request. It has to be reachable over HTTPS on the `rpId` domain | `200` `application/json` returning `{"origins":["https://new.example.net:8443"]}`, forwarded by the `rpId` domain's proxy for that path alone |
 | Allowed ceremony origins (registration and sign-in) | `HILOS_WEBAUTHN_ORIGIN` — separate comma-separated list of exact origins (`WebAuthnConfig::isAllowedOrigin()`) | `HILOS_WEBAUTHN_ORIGIN` is retired when WebAuthn uses the entire `HILOS_ORIGINS` list for passkey registration and sign-in (not in the code yet — HIL-2821) | Registration and sign-in work across every entry in `HILOS_ORIGINS`; pre-migration passkeys work on `https://new.example.net:8443` in clients that support Related Origin Requests (not in the code yet — HIL-2821) |
 
 Operational boundaries for passkeys during and after a move:
@@ -519,24 +519,55 @@ Operational boundaries for passkeys during and after a move:
   domain over HTTPS, `GET /.well-known/webauthn` must be reachable publicly
   without a session and return `200` with `Content-Type: application/json` in
   the W3C WebAuthn Level 3 Related Origin Requests format
-  (`https://www.w3.org/TR/webauthn-3/#sctn-related-origins`) (not in the code yet — HIL-2820).
+  (`https://www.w3.org/TR/webauthn-3/#sctn-related-origins`). The daemon of a
+  project with `HilosFeature::AUTH` answers it with the entries of `HILOS_ORIGINS`
+  in their declared order and `Cache-Control: no-store`; any other method on that
+  path gets `404`.
 
   Example `200` `application/json` response body for a single-entry list
-  `HILOS_ORIGINS=https://new.example.net:8443` (not in the code yet — HIL-2820):
+  `HILOS_ORIGINS=https://new.example.net:8443`:
 
   ```json
   {"origins":["https://new.example.net:8443"]}
   ```
 
-  When the installation has moved away from the `rpId` host, keep HTTPS on the
-  former domain and configure its reverse proxy to forward **only** that exact
-  path (`/.well-known/webauthn`) to an allowed entrance of the installation (not in the code yet — HIL-2820).
-  Serving `/.well-known/webauthn` on the former domain does **not** grant the
-  old domain general admission as an application or WebSocket origin (not in the code yet — HIL-2820).
+  <a id="former-rpid-domain-proxy"></a>When the installation has moved away from
+  the `rpId` host, keep HTTPS on the former domain and configure its reverse proxy
+  to forward **only** that exact path (`/.well-known/webauthn`) to an allowed
+  entrance of the installation. For nginx, with `old.example.org` as the former
+  domain:
+
+  ```nginx
+  server {
+      listen 443 ssl;
+      server_name old.example.org;
+
+      ssl_certificate     /etc/nginx/ssl/old.example.org.pem;
+      ssl_certificate_key /etc/nginx/ssl/old.example.org.key;
+
+      location = /.well-known/webauthn {
+          proxy_pass https://new.example.net:8443;
+          proxy_ssl_server_name on;
+          proxy_set_header Host new.example.net:8443;
+      }
+
+      location / {
+          add_header Cache-Control "no-store" always;
+          return 404;
+      }
+  }
+  ```
+
+  `Host` names the allowed entrance here, port included, instead of passing on
+  the former domain. The former domain itself stays out of `HILOS_ORIGINS`:
+  serving `/.well-known/webauthn` on it does **not** grant the old domain general
+  admission as an application or WebSocket origin. The chat test stand runs the
+  same proxy (`demo/chat/tests/e2e/former-webauthn-rp.conf`).
+
   Re-verify `GET /.well-known/webauthn` through the former domain's proxy after
   HTTP `421` host/origin refusal enforcement is turned on (not in the code yet — HIL-2832)
   so the forwarded request still lands on an allowed entrance and returns `200`
-  `application/json` (not in the code yet — HIL-2820).
+  `application/json`.
 - **Full origin list and client support limits:** Once WebAuthn reads the full
   `HILOS_ORIGINS` list for both registration and authentication and retires
   `HILOS_WEBAUTHN_ORIGIN`, an existing passkey registered under the preserved
@@ -656,10 +687,12 @@ Header-forwarding and boundary rules:
   public origin uses a non-standard port — and pass through any incoming
   `Origin` header unchanged in every location that proxies to the daemon: the
   `/ws` upgrade, `/_hilos/file`, `/_hilos/data-export`,
-  `/_hilos/legal-acceptances-export`, and any HTTP route of your project. A demo
-  proxies only those of the named paths it serves. A route beyond them needs a
-  location of its own with the same header, `GET /.well-known/webauthn` included
-  (not in the code yet — HIL-2820). Development proxies and internal file-serving
+  `/_hilos/legal-acceptances-export`, `/.well-known/webauthn`, and any HTTP route
+  of your project. A demo proxies only those of the named paths it serves. A route
+  beyond them needs a location of its own with the same header. The demos' nginx
+  keeps `/.well-known` out of the trailing-slash redirect and answers every path
+  there other than `/.well-known/webauthn` with `404` instead of the application
+  shell. Development proxies and internal file-serving
   gateways follow the same rule, so a file download keeps the public `Host` and
   port in local and test environments as well.
 - **A client that dials the proxy by address still names the installation:** A
@@ -677,9 +710,9 @@ Header-forwarding and boundary rules:
   `Host` as it came needs none of them in the list.
 - **Forward `Host` the way the demo proxies do:**
   - **Nginx (`demo/chat/docker/nginx.conf.template`):** Every proxied location
-    (`/_hilos/data-export`, `/_hilos/legal-acceptances-export`, `/ws`, and
-    `/_hilos/file`, as well as `/_hilos/file` in
-    `demo/chat/docker/nginx.files-local.conf`) sets
+    (`/.well-known/webauthn`, `/_hilos/data-export`,
+    `/_hilos/legal-acceptances-export`, `/ws`, and `/_hilos/file`, as well as
+    `/_hilos/file` in `demo/chat/docker/nginx.files-local.conf`) sets
     `proxy_set_header Host $http_host;`. `$http_host` is the header as the
     browser sent it, so `Host: app.example.org:8443` and
     `Host: ws.example.org:8443` arrive with their port. `$host` drops the port,
@@ -688,9 +721,9 @@ Header-forwarding and boundary rules:
     such as `chat-local:8090`. `Origin` needs no line: nginx passes on the
     request headers it is not told to change.
   - **Vite development proxy (`demo/chat/frontend/vite.config.ts`):** Every entry
-    (`/status-data`, `/_hilos/data-export`, `/_hilos/legal-acceptances-export`,
-    `/ws`, and `/_hilos/file`) is an object with its `target`, and `/ws` adds
-    `ws: true`. Vite then keeps the browser's `Host` and `Origin`.
+    (`/status-data`, `/_hilos/data-export`, `/.well-known/webauthn`,
+    `/_hilos/legal-acceptances-export`, `/ws`, and `/_hilos/file`) is an object
+    with its `target`, and `/ws` adds `ws: true`. Vite then keeps the browser's `Host` and `Origin`.
     `changeOrigin: true` would put the host and port of the target, such as
     `chat-local:8090` or `chat-files-local`, in place of the browser's. An entry
     written as a bare string (`'/ws': 'http://…'`) turns `changeOrigin` on by
@@ -706,9 +739,8 @@ Header-forwarding and boundary rules:
 - **Narrow forwarding on a former `rpId` domain:** When a migrated installation
   serves `GET /.well-known/webauthn` on its previous passkey `rpId` domain, the
   reverse proxy on that former domain forwards **only** that exact path to an
-  allowed entrance of the installation (not in the code yet — HIL-2820), so the
-  daemon receives an allowed `Host` without admitting the retired domain as a
-  general HTTP or WebSocket origin.
+  allowed entrance of the installation, so the daemon receives an allowed `Host`
+  without admitting the retired domain as a general HTTP or WebSocket origin.
 - **Project-owned web-server and domain duties:** DNS records, TLS certificates,
   virtual-host `server_name` blocks, `www` vs. bare-domain canonicalization,
   HTTP-to-HTTPS or host-to-host redirects, and web-server static or error pages
@@ -761,7 +793,7 @@ matches such a request, it is one of the other HTTP routes.
 | Opt-in `POST /mcp` route when mounted by the project | Allowed by `HILOS_ORIGINS` | Present, not in `HILOS_ORIGINS` | Narrow exception: refused with HTTP `403 Forbidden` instead of `421` (applies only when the project mounts `POST /mcp`) |
 | WebSocket upgrade (`/ws`) | Allowed by `HILOS_ORIGINS` | Present, not in `HILOS_ORIGINS` | Refused on the HTTP handshake with `421 Misdirected Request` before `101 Switching Protocols` and session creation; no WebSocket refusal frame (not in the code yet — HIL-2833) |
 | Mounted `POST /mcp` | Allowed by `HILOS_ORIGINS` | Absent, or present and matching the same or another entry in `HILOS_ORIGINS` | Passes the host/origin gate (`Host` check suffices when `Origin` is omitted) and proceeds to the MCP protocol checks; `200` is not guaranteed. A `GET` or `DELETE` without a route of its own gets `405` here |
-| HTTP routes other than a mounted `POST /mcp` (including `GET /.well-known/webauthn` (not in the code yet — HIL-2820)) | Allowed by `HILOS_ORIGINS` | Absent | Passes the host/origin gate (`Host` check suffices when `Origin` is omitted) and proceeds to ordinary route, method, and authorization checks; `200` is not guaranteed (not in the code yet — HIL-2832) |
+| HTTP routes other than a mounted `POST /mcp` (including `GET /.well-known/webauthn`) | Allowed by `HILOS_ORIGINS` | Absent | Passes the host/origin gate (`Host` check suffices when `Origin` is omitted) and proceeds to ordinary route, method, and authorization checks; `200` is not guaranteed (not in the code yet — HIL-2832) |
 | WebSocket upgrade (`/ws`) | Allowed by `HILOS_ORIGINS` | Absent | Passes the host/origin gate (`Host` check suffices when `Origin` is omitted) and proceeds to ordinary WebSocket upgrade and protected-mode checks; `101` is not guaranteed (not in the code yet — HIL-2833) |
 | HTTP routes other than a mounted `POST /mcp` | Allowed by `HILOS_ORIGINS` | Present, matches the same or another entry in `HILOS_ORIGINS` | Passes the host/origin gate and proceeds to ordinary route, method, and authorization checks; `200` is not guaranteed (not in the code yet — HIL-2832) |
 | WebSocket upgrade (`/ws`) | Allowed by `HILOS_ORIGINS` (for example, `ws.example.org:8443`) | Present, matches the same or another entry in `HILOS_ORIGINS` (for example, `https://de.example.org` in Walkthrough 2) | Passes the host/origin gate and proceeds to ordinary WebSocket upgrade, session, and protected-mode checks; `101` is not guaranteed (not in the code yet — HIL-2833) |
@@ -797,4 +829,4 @@ Key rules when reading or testing these responses:
   `GET /.well-known/webauthn` on the `rpId` domain again once HTTP `421`
   enforcement is active (not in the code yet — HIL-2832) to confirm that the
   former domain's proxy forwards that single path to an allowed entrance and
-  still returns `200` `application/json` (not in the code yet — HIL-2820).
+  still returns `200` `application/json`.

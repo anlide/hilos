@@ -339,6 +339,8 @@ services:
       - nginx-ssl-test:/etc/nginx/ssl
       # Published attachments, streamed by nginx via the daemon's X-Accel-Redirect.
       - ../data/test/chat_attachments/published:/published:ro
+      # The proxy of a domain the installation has left, for the related origins e2e.
+      - ../tests/e2e/former-webauthn-rp.conf:/etc/nginx/extra-servers/former-webauthn-rp.conf:ro
     ports:
       - "${HILOS_BIND_HOST:-127.0.0.1}:${NGINX_TEST_HTTP_PORT:-8086}:80"
       - "${HILOS_BIND_HOST:-127.0.0.1}:${NGINX_TEST_HTTPS_PORT:-8446}:443"
@@ -352,10 +354,12 @@ services:
       hilos-chat-test-network:
         ipv4_address: ${DOCKER_TEST_NGINX_IP:-10.${HILOS_STAND_NET_CHAT:-186}.0.12}
         # Separate page and WebSocket hosts under one site, for the split-host
-        # session e2e (HIL-2559). This one nginx answers every name.
+        # session e2e (HIL-2559), and a domain the installation has left, which is
+        # not in HILOS_ORIGINS. This one nginx answers every name.
         aliases:
           - chat.test
           - ws.chat.test
+          - old-rp.chat.test
 
   chat-cli-test:
     cpu_shares: ${HILOS_STAND_CPU_SHARES:-0}
@@ -452,13 +456,22 @@ services:
     working_dir: /hilos/demo/chat/tests/e2e
     entrypoint: [sh, /hilos/framework/docker/test-writer-entrypoint.sh]
     command: ["node"]
+    # The daemon's own address list, which the related origins e2e compares with.
+    env_file:
+      - ../../../framework/docker/cluster/test-localhost-origin.env
+      - *no-fixed-https
+      - ./test-origins.env
     environment:
+      _HILOS_TEST_LOCALHOST_ORIGIN:
+      _HILOS_TEST_FIXED_ORIGIN: ",https://localhost:${NGINX_TEST_HTTPS_PORT:-8446}"
       HILOS_TEST_OWNER_ROOT: /hilos
       HILOS_TEST_WRITE_DIRS: >-
         /hilos/demo/chat/tests/e2e/node_modules /hilos/demo/chat/tests/e2e/test-results
         /hilos/demo/chat/tests/e2e/playwright-report
       HOME: /tmp
       BASE_URL: https://chat-nginx-test
+      # https://ws.chat.test:8443 of HILOS_ORIGINS is not here: nothing listens
+      # on it, it only gives the document a port.
       STAND_ADDITIONAL_ORIGINS: https://chat.test,https://ws.chat.test
       CI: "1"
       NPM_CONFIG_UPDATE_NOTIFIER: "false"

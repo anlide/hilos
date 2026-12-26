@@ -19,6 +19,7 @@ use Hilos\API\Router\Exception\PageSubscriptionNotFoundException;
 use Hilos\API\Router\HttpRouter;
 use Hilos\AdminViewMode\AdminViewModeStartup;
 use Hilos\Auth\Session\SessionCookieName;
+use Hilos\Auth\WebAuthn\WebAuthnRelatedOriginsHandler;
 use Hilos\Backup\BackupSchedule;
 use Hilos\Backup\Exception\BackupScheduleException;
 use Hilos\Cluster\AgentSignalMesh;
@@ -1529,7 +1530,8 @@ abstract class DaemonManager extends BaseManager implements
      *
      * Called once by {@see DaemonApplication} after the facade is initialized: it
      * registers the servers from {@see createServers()}, builds the HTTP router with a
-     * default GET / hint ({@see RootInfoHandler}), the addresses registered agents declare to
+     * default GET / hint ({@see RootInfoHandler}), the WebAuthn related origins document in a
+     * project with sign-in ({@see WebAuthnRelatedOriginsHandler}), the addresses registered agents declare to
      * answer ({@see AbstractAgent::AGENT_HTTP_ROUTES}), marking those declared in
      * {@see AbstractAgent::MCP_HTTP_ROUTES}, plus the routes from {@see httpRoutes()}
      * (a demo route on / overrides the hint, and one on an agent's address overrides the agent
@@ -1578,10 +1580,19 @@ abstract class DaemonManager extends BaseManager implements
         // daemon, so a project that forgot to declare the route used to break that promise. Ahead
         // of the project's own routes, so a daemon that wants its own /status still overrides this.
         $router->addRoute(HttpConstants::METHOD_GET, ApiEndpoint::STATUS->value, new StatusHandler($this));
+        $appClass = Hilos::appClass();
+        // Only where people sign in: without passkeys there is nothing for related origins to share.
+        // Ahead of the project's own routes, so a project may answer this address itself.
+        if ($appClass::hasFeature(HilosFeature::AUTH)) {
+            $router->addRoute(
+                HttpConstants::METHOD_GET,
+                ApiEndpoint::WELL_KNOWN_WEBAUTHN->value,
+                new WebAuthnRelatedOriginsHandler(),
+            );
+        }
         // The addresses agents answer, from what the registered agents declare: after /status and
         // ahead of the project's own routes, so a project route on the same address replaces the
         // agent's the way it replaces /status (docs/agents/architecture/agent-http-routes.md).
-        $appClass = Hilos::appClass();
         foreach ($appClass::getHttpAgentRoutes() as $method => $paths) {
             foreach ($paths as $path => $agentType) {
                 $headers = $method === HttpConstants::METHOD_POST

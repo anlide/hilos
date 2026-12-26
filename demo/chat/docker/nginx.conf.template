@@ -46,8 +46,8 @@ http {
         gzip_types text/plain text/css text/xml text/javascript application/javascript application/json;
 
         # Trailing slash redirect to no-trailing-slash
-        # Status namespace rejects every unlisted name, including trailing slashes.
-        rewrite ^(?!/status-data(?:/|$))(.+)/$ $1 permanent;
+        # Status and /.well-known reject every unlisted name, including trailing slashes.
+        rewrite ^(?!(?:/status-data|/\.well-known)(?:/|$))(.+)/$ $1 permanent;
 
         # Public Status files: exact names only; never ask the daemon.
         # Repeat security headers because add_header replaces inherited headers.
@@ -103,6 +103,30 @@ http {
             try_files $uri =404;
             expires 1y;
             add_header Cache-Control "public, immutable";
+        }
+
+        # The WebAuthn related origins document comes from the daemon; every other name
+        # under /.well-known is a 404 rather than the SPA shell.
+        # Repeat security headers because add_header replaces inherited headers.
+        location = /.well-known/webauthn {
+            proxy_pass http://${FRONTEND_HTML_UPSTREAM}:8090;
+            proxy_set_header Host $http_host;
+            proxy_set_header X-Real-IP $remote_addr;
+        }
+        location = /.well-known {
+            add_header Cache-Control "no-store" always;
+            add_header X-Frame-Options "SAMEORIGIN" always;
+            add_header X-Content-Type-Options "nosniff" always;
+            add_header X-XSS-Protection "1; mode=block" always;
+            return 404;
+        }
+        location ^~ /.well-known/ {
+            autoindex off;
+            add_header Cache-Control "no-store" always;
+            add_header X-Frame-Options "SAMEORIGIN" always;
+            add_header X-Content-Type-Options "nosniff" always;
+            add_header X-XSS-Protection "1; mode=block" always;
+            return 404;
         }
 
         # WebSocket upgrade proxy for Docker E2E and HTTPS deployments.
@@ -219,4 +243,8 @@ http {
         add_header X-Content-Type-Options "nosniff" always;
         add_header X-XSS-Protection "1; mode=block" always;
     }
+
+    # Servers a stack mounts beside this one; none by default. Last on purpose: with
+    # no default_server declared, the first server on 443 answers every other name.
+    include /etc/nginx/extra-servers/*.conf;
 }

@@ -333,12 +333,12 @@ already declares `/hilos/logs`, `/hilos/daemon`, `/hilos/status`,
 `/hilos/backup`, and `/status`, and the site's nginx configuration
 (`docker/nginx.conf.template`) falls back to `/index.html` with HTTP `200` for
 any unmounted path (`try_files $uri $uri.html /index.html;`), except names under
-`/status-data`, which never get the shell. Neither an entry in `hilosPages.ts`
-nor an HTTP `200` HTML shell means a screen is wired on the site: a feature
-works only when `backend/Hilos.php` registers its pages, agents, tables, and
-storage, `frontend/src/App.vue` mounts its views, and nginx serves any static
-files it owns. Public `/status` needs no backend page: its view is mounted in
-`App.vue` and its content is the two files nginx serves.
+`/status-data` and `/.well-known`, which never get the shell. Neither an entry
+in `hilosPages.ts` nor an HTTP `200` HTML shell means a screen is wired on the
+site: a feature works only when `backend/Hilos.php` registers its pages, agents,
+tables, and storage, `frontend/src/App.vue` mounts its views, and nginx serves
+any static files it owns. Public `/status` needs no backend page: its view is
+mounted in `App.vue` and its content is the two files nginx serves.
 
 ### Active today and target rollout
 

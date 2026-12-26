@@ -21,6 +21,10 @@ if [ ! -f /etc/nginx/ssl/cert.pem ]; then
         -addext "subjectAltName=DNS:localhost,DNS:*.hilos,IP:127.0.0.1"
 fi
 
+# Servers a stack mounts beside the main one, included by the template. Empty unless
+# the stack mounts a file here.
+mkdir -p /etc/nginx/extra-servers
+
 # The proxy in front of this nginx names the visitor in X-Real-IP, and only the
 # addresses in NGINX_REAL_IP_FROM (comma-separated CIDRs) are believed. Unset or
 # empty leaves the file empty: $remote_addr stays the TCP peer, which is right for

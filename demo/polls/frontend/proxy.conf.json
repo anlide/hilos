@@ -8,6 +8,9 @@
   "/_hilos/data-export": {
     "target": "http://polls-daemon-local:8090"
   },
+  "/.well-known/webauthn": {
+    "target": "http://polls-daemon-local:8090"
+  },
   "/_hilos/legal-acceptances-export": {
     "target": "http://polls-daemon-local:8090"
   },

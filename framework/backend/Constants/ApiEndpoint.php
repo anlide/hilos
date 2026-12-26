@@ -15,4 +15,7 @@ enum ApiEndpoint: string
 {
     /** @var string Daemon status endpoint */
     case STATUS = '/status';
+
+    /** @var string Related Origin Requests document of WebAuthn */
+    case WELL_KNOWN_WEBAUTHN = '/.well-known/webauthn';
 }

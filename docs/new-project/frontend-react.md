@@ -189,7 +189,8 @@ server: {
 
 The proxy target uses the compose service name — the dev container and the
 daemon share the local network. `/_hilos/data-export` is proxied the same way
-to the daemon's `:8090`, so a personal data copy downloads in dev as well.
+to the daemon's `:8090`, so a personal data copy downloads in dev as well, and so
+is `/.well-known/webauthn`, the list of addresses a passkey may be used on.
 
 ## Module duplication — REQUIRED config
 

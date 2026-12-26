@@ -8,6 +8,9 @@
   "/_hilos/data-export": {
     "target": "http://online-testing-daemon-local:8090"
   },
+  "/.well-known/webauthn": {
+    "target": "http://online-testing-daemon-local:8090"
+  },
   "/ws": {
     "target": "http://online-testing-daemon-local:8092",
     "ws": true

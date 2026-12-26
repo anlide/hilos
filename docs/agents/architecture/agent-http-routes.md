@@ -46,7 +46,7 @@ method-and-path map of owner types pinned by the topology snapshots.
 
 `DaemonManager::boot()` mounts every declared address after `/status` and
 before `httpRoutes()`, taking each POST header list from its registered
-owner. Agent POST paths match literally, including dots. A project route
+owner. Agent paths match literally, including dots. A project route
 on the same method and path replaces the agent route and its header
 selection. An unmatched method and path gets the ordinary 404, including
 `HEAD` when the project has no handler for it. The one exception is an

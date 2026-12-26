@@ -66,6 +66,8 @@ import { logout } from '../helpers/session.js'
 //   - a sign-in letter ordered on the installation's additional address: the link
 //     leads to the primary one and signs in there, the code signs in where it was
 //     asked for. This stand serves two independent addresses, as the case needs.
+//   - the WebAuthn related origins document over HTTPS, on the installation's own
+//     address and through the proxy of a domain it has left (HIL-2820).
 
 test('registers with stable steps and resumes the gated profile on registration and login', async ({
   page,
@@ -658,5 +660,78 @@ test('finishes a sign-in letter ordered on the additional address: the link on t
     await expect(page.getByTestId('profile-name')).toHaveText(member.name)
     expect(new URL(page.url()).origin).toBe(additional)
     expect(new URL(page.url()).pathname).toBe('/profile')
+  })
+})
+
+test('serves the WebAuthn related origins document on the primary address and through the proxy of a former domain', async ({
+  request,
+}) => {
+  const { primary } = standAddresses()
+  // Not an address of the installation, so standAddresses() cannot give it: the
+  // name former-webauthn-rp.conf answers to.
+  const formerOrigin = 'https://old-rp.chat.test'
+  const documentPath = '/.well-known/webauthn'
+
+  await test.step('both addresses answer with the whole address list of the installation', async () => {
+    const origins = (process.env.HILOS_ORIGINS ?? '').split(',')
+    expect(origins).toContain(primary)
+    expect(origins.map((origin) => new URL(origin).port)).toContain('8443')
+    expect(origins).not.toContain(formerOrigin)
+
+    for (const origin of [primary, formerOrigin]) {
+      const response = await request.get(`${origin}${documentPath}`, {
+        maxRedirects: 0,
+      })
+      expect(response.status(), origin).toBe(200)
+      expect(response.headers()['content-type'], origin).toBe(
+        'application/json',
+      )
+      expect(response.headers()['cache-control'], origin).toBe('no-store')
+      expect(await response.json(), origin).toEqual({ origins })
+    }
+  })
+
+  await test.step('the document answers GET alone', async () => {
+    for (const origin of [primary, formerOrigin]) {
+      for (const method of [
+        'POST',
+        'PUT',
+        'DELETE',
+        'HEAD',
+        'PATCH',
+        'OPTIONS',
+      ]) {
+        const response = await request.fetch(`${origin}${documentPath}`, {
+          method,
+          maxRedirects: 0,
+        })
+        expect(response.status(), `${method} ${origin}`).toBe(404)
+      }
+    }
+  })
+
+  await test.step('neighboring paths, and every other path of the former domain, are a 404 without the application', async () => {
+    const neighbors = [
+      '/.well-known',
+      '/.well-known/',
+      '/.well-known/other',
+      `${documentPath}/`,
+    ]
+    const addresses = [
+      ...neighbors.map((path) => `${primary}${path}`),
+      ...[
+        ...neighbors,
+        '/',
+        '/about',
+        '/status',
+        DATA_EXPORT_DOWNLOAD_PATH,
+      ].map((path) => `${formerOrigin}${path}`),
+    ]
+    for (const address of addresses) {
+      const response = await request.get(address, { maxRedirects: 0 })
+      expect(response.status(), address).toBe(404)
+      expect(response.headers()['cache-control'], address).toBe('no-store')
+      expect(await response.text(), address).not.toContain('<div id="app">')
+    }
   })
 })

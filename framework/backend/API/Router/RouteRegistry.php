@@ -12,16 +12,21 @@ namespace Hilos\API\Router;
  */
 class RouteRegistry
 {
+    /** @var string Pattern of one {param} token, captured so that a split keeps it */
+    private const string PARAM_TOKEN_PATTERN = '/(\{[a-zA-Z0-9_]+})/';
+
     /** @var array<string, array<string, array<string, mixed>>> routes by method and path */
     private array $routes = [];
 
     /**
      * Registers a route.
      *
+     * A path without {param} tokens matches only itself.
+     *
      * @param string $method HTTP method
      * @param string $path URL path
      * @param callable $handler Handler function
-     * @param bool $exact Whether the path is matched literally
+     * @param bool $exact Whether the path is matched literally even with {param} tokens in it
      */
     public function register(string $method, string $path, callable $handler, bool $exact = false): void
     {
@@ -35,7 +40,9 @@ class RouteRegistry
             'method' => $method,
             'path' => $path,
             'handler' => $handler,
-            'pattern' => $exact ? null : $this->compilePattern($path),
+            'pattern' => $exact || preg_match(self::PARAM_TOKEN_PATTERN, $path) !== 1
+                ? null
+                : $this->compilePattern($path),
         ];
     }
 
@@ -73,20 +80,20 @@ class RouteRegistry
     /**
      * Compiles path pattern to regex.
      *
-     * Converts route path like /user/{id} to regex pattern.
+     * Each {param} token of a path like /user/{id} takes one path segment or a part of it;
+     * everything between the tokens matches literally.
      *
      * @param string $path Route path
      * @return string Regex pattern
      */
     private function compilePattern(string $path): string
     {
-        // Convert /user/{id} to /user/([^/]+)
-        $pattern = preg_replace('/\{([a-zA-Z0-9_]+)}/', '([^/]+)', $path);
+        $compiled = '';
+        foreach (preg_split(self::PARAM_TOKEN_PATTERN, $path, -1, PREG_SPLIT_DELIM_CAPTURE) as $part) {
+            $compiled .= preg_match(self::PARAM_TOKEN_PATTERN, $part) === 1 ? '([^/]+)' : preg_quote($part, '#');
+        }
 
-        // Escape slashes and add anchors
-        $pattern = '#^' . $pattern . '$#';
-
-        return $pattern;
+        return '#^' . $compiled . '$#D';
     }
 
     /**
