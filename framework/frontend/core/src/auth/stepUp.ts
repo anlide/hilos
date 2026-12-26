@@ -156,10 +156,13 @@ function actionMessage(error: unknown): string {
  *   confirmed without its own Confirm — by Send again finding it confirmed, or
  *   by another tab of the session confirming it. A window that has closed
  *   meanwhile must make it a no-op.
+ * @param canContinue Whether the target of the current opening still permits
+ *   sending proof or applying a successful Send again reply.
  */
 export function createHilosStepUpStep(
   actions: HilosStepUpActions,
   onPassed?: () => void | Promise<void>,
+  canContinue?: () => boolean,
 ): HilosStepUpStep & { dispose(): void } {
   const opening = createSignal<HilosStepUpOpening | null>(null)
   const code = createSignal('')
@@ -291,7 +294,7 @@ export function createHilosStepUpStep(
       let passed = false
       try {
         const result = await actions.start(operation).done
-        if (round !== started) return
+        if (round !== started || canContinue?.() === false) return
         const next = result.reply as HilosStepUpOpening
         opening.set(next)
         if (next.send !== undefined)
@@ -355,7 +358,13 @@ export function createHilosStepUpStep(
           }
         }
 
-        if (round !== started || operation === null) return false
+        if (
+          round !== started ||
+          operation === null ||
+          canContinue?.() === false
+        ) {
+          return false
+        }
         await actions.confirm(operation, {
           method: current.method,
           code: code.get(),

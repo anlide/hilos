@@ -240,11 +240,10 @@ Topic documents are referenced by filename; several are still being authored.
   Settings uses it for orphan deletion and value resets, OAuth for provider
   field resets and for return-address resets in Angular,
   Communications for channel field and email frame resets, and Integrations
-  for service key resets. The five confirmation actions tracked separately
-  in P-1885 remain outside this coverage:
-  `HilosStatusIncidentModal` cancel-publication; `HilosUserSessionsPage` end
-  session and end all sessions; `HilosProfileSessions` end session and sign out
-  everywhere else.
+  for service key resets. The six confirmation actions tracked separately
+  in P-1885 are covered here: `HilosStatusIncidentModal` Do not publish and
+  Publish the outage now; `HilosUserSessionsPage` End session and End all
+  sessions; `HilosProfileSessions` End session and Sign out everywhere else.
   When another tab deletes the target, or another row now stands under its key,
   the modal stays open: the red button is disabled, a calm notice says that the
   target is gone, Cancel stays live, no deletion is sent for the row that

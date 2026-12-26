@@ -14,7 +14,31 @@
 
 import { type EntityId, type EntityRef } from './EntityStore.js'
 import { type Scope } from './ScopeManager.js'
+import { createSignal, type WritableSignal } from './signal.js'
 import { type TableRow } from './TableRowsStore.js'
+
+const applyingPayloads = new WeakMap<Scope, WritableSignal<boolean>>()
+
+function applyingPayload(scope: Scope): WritableSignal<boolean> {
+  let applying = applyingPayloads.get(scope)
+  if (applying === undefined) {
+    applying = createSignal(false)
+    applyingPayloads.set(scope, applying)
+  }
+
+  return applying
+}
+
+/**
+ * Whether the scope is between writes of one payload. A reader combining
+ * sections can wait for the final state while the stores still publish each
+ * write synchronously.
+ *
+ * @param scope The scope whose data the reader combines.
+ */
+export function scopePayloadIsApplying(scope: Scope): boolean {
+  return applyingPayload(scope).get()
+}
 
 /**
  * One entity's curated projection inside a payload slot. The stable `id` is
@@ -193,37 +217,44 @@ export function ingestWhileCurrent(
     }
   }
 
-  for (const [sourceKey, fragments] of Object.entries(slots)) {
-    if (isCurrent && !isCurrent()) return
-    if (fragments === null) {
-      // A null slot is the downgrade signal: the entity left the slot (the
-      // session user on logout). Clear the reference so the slot's selectors
-      // read empty — the symmetric inverse of upserting a fragment.
-      scope.data.set(sourceKey, undefined)
+  const applying = applyingPayload(scope)
+  const alreadyApplying = applying.get()
+  try {
+    applying.set(true)
+    for (const [sourceKey, fragments] of Object.entries(slots)) {
+      if (isCurrent && !isCurrent()) return
+      if (fragments === null) {
+        // A null slot is the downgrade signal: the entity left the slot (the
+        // session user on logout). Clear the reference so the slot's selectors
+        // read empty — the symmetric inverse of upserting a fragment.
+        scope.data.set(sourceKey, undefined)
 
-      continue
+        continue
+      }
+      const type = entityTypeFor(sourceKey, options)
+      const value = Array.isArray(fragments)
+        ? fragments.map((fragment) =>
+            ingestFragment(scope, type, sourceKey, fragment, isCurrent),
+          )
+        : ingestFragment(scope, type, sourceKey, fragments, isCurrent)
+      if (isCurrent && !isCurrent()) return
+      scope.data.set(sourceKey, value)
     }
-    const type = entityTypeFor(sourceKey, options)
-    const value = Array.isArray(fragments)
-      ? fragments.map((fragment) =>
-          ingestFragment(scope, type, sourceKey, fragment, isCurrent),
-        )
-      : ingestFragment(scope, type, sourceKey, fragments, isCurrent)
-    if (isCurrent && !isCurrent()) return
-    scope.data.set(sourceKey, value)
-  }
-  for (const [key, value] of Object.entries(data)) {
-    if (isCurrent && !isCurrent()) return
-    if (omitData?.includes(key)) continue
-    scope.data.set(key, value, pageSubscriptionProof)
-  }
-  for (const [listKey, section] of Object.entries(lists)) {
-    if (isCurrent && !isCurrent()) return
-    ingestList(scope, listKey, section, options, isCurrent)
-  }
-  for (const [tableKey, section] of Object.entries(tables)) {
-    if (isCurrent && !isCurrent()) return
-    ingestTable(scope, tableKey, section, options, isCurrent)
+    for (const [key, value] of Object.entries(data)) {
+      if (isCurrent && !isCurrent()) return
+      if (omitData?.includes(key)) continue
+      scope.data.set(key, value, pageSubscriptionProof)
+    }
+    for (const [listKey, section] of Object.entries(lists)) {
+      if (isCurrent && !isCurrent()) return
+      ingestList(scope, listKey, section, options, isCurrent)
+    }
+    for (const [tableKey, section] of Object.entries(tables)) {
+      if (isCurrent && !isCurrent()) return
+      ingestTable(scope, tableKey, section, options, isCurrent)
+    }
+  } finally {
+    applying.set(alreadyApplying)
   }
 }
 

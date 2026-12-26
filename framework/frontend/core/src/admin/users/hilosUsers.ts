@@ -3102,16 +3102,20 @@ function cardOperation(window: HilosUserCardWindow): string | undefined {
  * @param context The project context whose action lifecycle carries the step.
  * @param onPassed Continuation when a repeat finds the operation already
  *   confirmed, or another tab of the session confirms it (HIL-1330).
+ * @param canContinue Whether the open window still permits sending proof
+ *   or applying a successful Send again reply.
  */
 export function createHilosUserCardStepUp(
   context: HilosUsersContext,
   onPassed?: () => void | Promise<void>,
+  canContinue?: () => boolean,
 ): HilosUserCardStepUp & {
   readonly step: ReturnType<typeof createHilosStepUpStep>
 } {
   const step = createHilosStepUpStep(
     createHilosStepUpActions(context.actions),
     onPassed,
+    canContinue,
   )
 
   return {

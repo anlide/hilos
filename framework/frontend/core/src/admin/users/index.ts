@@ -152,9 +152,13 @@ export {
   type HilosAccountMergeCancel,
 } from './hilosAccountMergeCancel.js'
 export {
+  createHilosUserSessionEndWindows,
   createHilosUserSessions,
   type HilosUserSession,
+  type HilosUserSessionEndTarget,
+  type HilosUserSessionEndWindows,
   type HilosUserSessions,
+  type HilosUserSessionsEndAllTarget,
 } from './hilosUserSessions.js'
 export {
   SIGNAL_ACCOUNT_STANDING_STATE,

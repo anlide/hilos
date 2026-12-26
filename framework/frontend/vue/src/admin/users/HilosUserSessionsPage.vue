@@ -10,15 +10,10 @@ name; one in which the person acts as somebody else names that other person.
 Both names follow a rename without a reload.
 Each ending stands in its own window, after the confirmation step the card's
 windows open with (createHilosUserCardStepUp, operation `end_user_sessions`).
-The single window holds the person and the session it was opened on: when that
-session leaves the person's list — ended elsewhere, or bound to somebody else —
-the window stays and says it has already ended, and its Confirm is off. The
-window for all of them holds the person and reads its number from the live list,
-and says the same of an empty list. Neither says so of its own ending until the
-window has acted on the answer: the server's answer and its update of the list
-reach the tab in either order, the answer usually first. A success closes the
-window and the server's sentence comes as a toast; a refusal stays in the
-window. An ending takes its row's End with it, and an emptied list turns End all
+Both windows use the core's session confirmations to hold what was named,
+watch the live lists, and wait for the outcome of an ending. A change or loss
+of the target also blocks the identity step. A success closes the window and
+the server's sentence comes as a toast; a refusal stays in the window. An ending takes its row's End with it, and an emptied list turns End all
 sessions off; in either order the focus lands on End all sessions, or on the tab
 itself when that is off too. On the administrator's
 own card the windows say this tab may lose the account too: ending reaches every
@@ -32,7 +27,16 @@ tabs may lag, one line long with the whole of it behind a button; the sessions
 themselves are read from the database and stay live, and so do the endings.
 Bootstrap classes only (styling-rules.md). -->
 <script setup lang="ts">
-import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
+import {
+  computed,
+  nextTick,
+  onBeforeUnmount,
+  onMounted,
+  onUnmounted,
+  ref,
+  shallowRef,
+  watch,
+} from 'vue'
 import {
   focusableElements,
   focusInitial,
@@ -40,23 +44,28 @@ import {
   HILOS_STEP_UP_COPY,
   HilosPages,
   hiddenAsWord,
+  hilosAdminAccess,
+  hilosTakeoverViewOnly,
   isHiddenValue,
   registerFocusReturnFallback,
   sessionUserId,
-  type Hideable,
+  type HilosActionRun,
+  type HilosRowDelete,
   type HilosStepUpOpenOutcome,
 } from '@hilos/core/base'
 import {
   createHilosUserCardStepUp,
   createHilosUserDetail,
+  createHilosUserSessionEndWindows,
   createHilosUserSessions,
   createHilosUserStanding,
   hilosUserMergedNotice,
-  type HilosUserSession,
+  type HilosUserCardWindow,
   type HilosUsersContext,
 } from '@hilos/core/admin/users'
 
 import HilosStepUpStep from '../../auth/HilosStepUpStep.vue'
+import HilosEditNotice from '../../HilosEditNotice.vue'
 import HilosFormError from '../../HilosFormError.vue'
 import HilosHiddenMark from '../../HilosHiddenMark.vue'
 import HilosHideable from '../../HilosHideable.vue'
@@ -67,7 +76,7 @@ import HilosSessionRow from '../../profile/HilosSessionRow.vue'
 import { useConnectionState } from '../../useConnectionState.js'
 import { useRtStaleness } from '../../useRtStaleness.js'
 import { useSignal } from '../../useSignal.js'
-import { useTrackedAction } from '../../useTrackedAction.js'
+import { useTrackedAction, type TrackedAction } from '../../useTrackedAction.js'
 import HilosUserPageShell from './HilosUserPageShell.vue'
 
 const props = defineProps<{
@@ -75,17 +84,20 @@ const props = defineProps<{
   context: HilosUsersContext
 }>()
 
-/** The words the single window keeps while its session is gone from the list. */
-const SESSION_GONE = 'This session has already ended'
-/** The words the window for all of them keeps while the list is empty. */
-const ALL_GONE = 'All sessions have already ended'
 /** The strip over the list while a frozen copy may hold the tabs back. */
 const TABS_MAY_LAG =
   'The tab lists may lag behind right now; the sessions themselves are current.'
 
-const detail = useSignal(createHilosUserDetail(props.context))
+const detailSource = createHilosUserDetail(props.context)
+const detail = useSignal(detailSource)
 const controller = createHilosUserSessions(props.context)
 const sessions = useSignal(controller.sessions)
+const count = useSignal(controller.count)
+const { endSession, endAllSessions } = createHilosUserSessionEndWindows(
+  props.context,
+  detailSource,
+  controller,
+)
 const userStanding = createHilosUserStanding(props.context)
 const standing = useSignal(userStanding.standing)
 onMounted(userStanding.start)
@@ -216,142 +228,196 @@ function focusWindow(body: HTMLElement | null): void {
   })
 }
 
-// One session (Flow: ONE SESSION). The window holds the person and the session
-// of the row it was opened on, and the session as it was then, for its words
-// once the row is gone.
-const endAction = useTrackedAction()
-const endTarget = ref<{
-  userId: number
-  session: HilosUserSession
-} | null>(null)
-const endProof = ref<HilosStepUpOpenOutcome>('skip')
-// The row whose End waits for the server's word; a second press sends nothing.
-const endOpening = ref<number | null>(null)
-const endBody = ref<HTMLElement | null>(null)
-const endStepUp = createHilosUserCardStepUp(props.context, () => {
-  if (endProof.value === 'ask' && endTarget.value !== null) {
-    endProof.value = 'skip'
-  }
-})
-const endStepUpBusy = useSignal(endStepUp.step.busy)
-const endStepUpRefusal = useSignal(endStepUp.step.refusal)
-watch(endProof, () => focusWindow(endBody.value))
-// The session still in this person's list; a hidden list proves nothing gone.
-const endListed = computed(() => {
-  const target = endTarget.value
-  const list = sessions.value
-  if (target === null || isHiddenValue(list)) {
-    return undefined
-  }
-
-  return detail.value?.id === target.userId
-    ? list.find((session) => session.id === target.session.id)
-    : undefined
-})
-// From Confirm until the window has acted on the answer: closed on a success,
-// kept on a refusal. The action stops being busy a step before its success
-// closes the window.
-const endSubmitted = ref(false)
-// Not of its own ending: the answer and the list's update come in either order,
-// so a row that leaves before the window has acted on the answer is the ending
-// at work, not a session gone under the window.
-const endGone = computed(
+const adminAccess = useSignal(hilosAdminAccess)
+const takeoverViewOnly = useSignal(hilosTakeoverViewOnly)
+const mayAct = computed(
   () =>
-    endTarget.value !== null &&
-    !endSubmitted.value &&
-    !isHiddenValue(sessions.value) &&
-    endListed.value === undefined,
+    adminAccess.value === 'full' && !takeoverViewOnly.value && !merged.value,
 )
-const endShown = computed(
-  () => endListed.value ?? endTarget.value?.session ?? null,
-)
-const endError = computed(() =>
-  endGone.value ? SESSION_GONE : endAction.error.value,
-)
-const endOpen = computed({
-  get: () => endTarget.value !== null,
-  set: (open: boolean) => {
-    if (!open) closeEnd()
-  },
-})
 
 /**
- * Open the window over one session, after the confirmation step when it asks.
+ * Bind a session confirmation to its modal and optional identity step.
  *
- * @param session The session of the row whose End was pressed.
+ * @param window The core confirmation for the target.
+ * @param operation The account-card window asking the server for proof.
  */
-async function openEnd(session: HilosUserSession): Promise<void> {
-  const userId = detail.value?.id
-  if (
-    userId === undefined ||
-    endAction.busy.value ||
-    endOpening.value !== null
-  ) {
-    return
+function useSessionEndWindow<T>(
+  window: Omit<HilosRowDelete<T>, 'open' | 'submit'> & {
+    submit(run: HilosActionRun): Promise<void>
+  },
+  operation: Extract<HilosUserCardWindow, 'endSession' | 'endAllSessions'>,
+) {
+  const active = useSignal(window.openState)
+  const target = useSignal(window.target)
+  const notice = useSignal(window.notice)
+  const saving = useSignal(window.saving)
+  const available = useSignal(window.submitAvailable)
+  const action = shallowRef<TrackedAction | null>(null)
+  const proof = ref<HilosStepUpOpenOutcome | null>(null)
+  const opening = computed(() => active.value && proof.value === null)
+  const visible = computed(() => active.value && proof.value !== null)
+  const body = ref<HTMLElement | null>(null)
+  const disabled = computed(
+    () => !available.value || (!saving.value && !mayAct.value),
+  )
+
+  function canConfirmStep(): boolean {
+    return proof.value === 'ask' && mayAct.value && window.canSubmit.get()
   }
-  endAction.clearError()
-  endOpening.value = session.id
-  endProof.value = await endStepUp.open('endSession')
-  endOpening.value = null
-  endTarget.value = { userId, session }
+
+  const stepUp = createHilosUserCardStepUp(
+    props.context,
+    () => {
+      if (canConfirmStep()) proof.value = 'skip'
+    },
+    canConfirmStep,
+  )
+  const step = {
+    ...stepUp.step,
+    async sendAgain() {
+      if (canConfirmStep()) await stepUp.step.sendAgain()
+    },
+  }
+  const stepBusy = useSignal(step.busy)
+  const stepRefusal = useSignal(step.refusal)
+
+  onMounted(window.start)
+  onBeforeUnmount(window.dispose)
+  watch(
+    active,
+    (open) => {
+      if (!open) {
+        proof.value = null
+        stepUp.step.dispose()
+      }
+    },
+    { flush: 'sync' },
+  )
+  watch([proof, disabled], ([outcome, blocked], [before]) => {
+    if (outcome !== before || (outcome === 'ask' && blocked)) {
+      focusWindow(body.value)
+    }
+  })
+
+  async function open(openTarget: () => boolean): Promise<void> {
+    if (
+      window.openState.get() ||
+      action.value?.busy.value ||
+      merged.value ||
+      adminAccess.value === 'none' ||
+      !openTarget()
+    ) {
+      return
+    }
+
+    const captured = window.target.get()
+    const tracked = useTrackedAction({
+      isCurrent: () =>
+        action.value === tracked && window.target.get() === captured,
+    })
+    action.value = tracked
+    const readOnly = !mayAct.value
+    const outcome = takeoverViewOnly.value
+      ? 'skip'
+      : await stepUp.open(operation)
+    if (window.target.get() !== captured) return
+    if (readOnly !== !mayAct.value || !window.canSubmit.get()) {
+      window.close()
+      return
+    }
+    proof.value = outcome
+  }
+
+  async function confirmStep(): Promise<void> {
+    if (!canConfirmStep()) return
+    const captured = window.target.get()
+    if (
+      (await stepUp.step.confirm()) &&
+      window.target.get() === captured &&
+      canConfirmStep()
+    ) {
+      proof.value = 'skip'
+    }
+  }
+
+  function submit(): void {
+    const tracked = action.value
+    if (
+      tracked === null ||
+      proof.value !== 'skip' ||
+      !mayAct.value ||
+      !window.canSubmit.get()
+    ) {
+      return
+    }
+    void window.submit(tracked.run)
+  }
+
+  return {
+    target,
+    notice,
+    saving,
+    disabled,
+    error: computed(() => action.value?.error.value ?? null),
+    proof,
+    step,
+    stepBusy,
+    stepRefusal,
+    opening,
+    visible,
+    body,
+    open,
+    close: window.close,
+    confirmStep,
+    submit,
+  }
 }
 
-/** Send the step's proof; the window's own content follows a success. */
-async function confirmEndStep(): Promise<void> {
-  if (
-    endProof.value === 'ask' &&
-    (await endStepUp.step.confirm()) &&
-    endTarget.value !== null
-  ) {
-    endProof.value = 'skip'
-  }
-}
+const {
+  target: endTarget,
+  notice: endNotice,
+  saving: endSaving,
+  disabled: endDisabled,
+  error: endError,
+  proof: endProof,
+  step: endStep,
+  stepBusy: endStepBusy,
+  stepRefusal: endStepRefusal,
+  opening: endOpening,
+  visible: endOpen,
+  body: endBody,
+  open: openEndWindow,
+  close: closeEnd,
+  confirmStep: confirmEndStep,
+  submit: submitEnd,
+} = useSessionEndWindow(endSession, 'endSession')
 
-// An action in flight does not hold the window: a page change closes it, and
-// the opener waits for the reply before the window opens again.
-function closeEnd(): void {
-  endTarget.value = null
-}
+const {
+  target: allTarget,
+  notice: allNotice,
+  saving: allSaving,
+  disabled: allDisabled,
+  error: allError,
+  proof: allProof,
+  step: allStep,
+  stepBusy: allStepBusy,
+  stepRefusal: allStepRefusal,
+  opening: allOpening,
+  visible: allOpen,
+  body: allBody,
+  open: openAllWindow,
+  close: closeAll,
+  confirmStep: confirmAllStep,
+  submit: submitAll,
+} = useSessionEndWindow(endAllSessions, 'endAllSessions')
 
-// The list follows the server: a success only closes the window.
-async function submitEnd(): Promise<void> {
-  const target = endTarget.value
-  if (
-    target === null ||
-    endProof.value !== 'skip' ||
-    endListed.value === undefined ||
-    merged.value ||
-    endAction.busy.value
-  ) {
-    return
-  }
-  endSubmitted.value = true
-  if (
-    await endAction.run(controller.endSession(target.userId, target.session.id))
-  ) {
-    closeEnd()
-  }
-  endSubmitted.value = false
-}
-
-// All sessions (Flow: ALL SESSIONS). The window holds the person; its number is
-// the live list's.
-const allAction = useTrackedAction()
-const allTarget = ref<{ userId: number } | null>(null)
-const allProof = ref<HilosStepUpOpenOutcome>('skip')
-const allOpening = ref(false)
-const allBody = ref<HTMLElement | null>(null)
-const allStepUp = createHilosUserCardStepUp(props.context, () => {
-  if (allProof.value === 'ask' && allTarget.value !== null) {
-    allProof.value = 'skip'
-  }
-})
-const allStepUpBusy = useSignal(allStepUp.step.busy)
-const allStepUpRefusal = useSignal(allStepUp.step.refusal)
-watch(allProof, () => focusWindow(allBody.value))
-const allCount = computed<Hideable<number>>(() =>
-  isHiddenValue(sessions.value) ? HIDDEN_VALUE : sessions.value.length,
+const endShown = useSignal(endSession.shownNames)
+const allName = computed(() =>
+  detail.value === undefined || isHiddenValue(detail.value.name)
+    ? HIDDEN_VALUE
+    : (allTarget.value?.name ?? HIDDEN_VALUE),
 )
+const allCount = computed(() => count.value ?? HIDDEN_VALUE)
 const allActedAs = computed(
   () =>
     !isHiddenValue(sessions.value) &&
@@ -362,80 +428,20 @@ const allActingElsewhere = computed(
     !isHiddenValue(sessions.value) &&
     sessions.value.some((session) => session.actingAsName !== null),
 )
-// From Confirm until the window has acted on the answer, as for one session.
-const allSubmitted = ref(false)
-// Not of its own ending: the list may empty before the window has acted on the
-// answer.
-const allGone = computed(
-  () => allTarget.value !== null && !allSubmitted.value && allCount.value === 0,
-)
-const allError = computed(() =>
-  allGone.value ? ALL_GONE : allAction.error.value,
-)
-const allOpen = computed({
-  get: () => allTarget.value !== null,
-  set: (open: boolean) => {
-    if (!open) closeAll()
-  },
-})
 
-/** Open the window over all the person's sessions, after the step when it asks. */
-async function openAll(): Promise<void> {
-  const userId = detail.value?.id
-  if (userId === undefined || allAction.busy.value || allOpening.value) {
-    return
-  }
-  allAction.clearError()
-  allOpening.value = true
-  allProof.value = await allStepUp.open('endAllSessions')
-  allOpening.value = false
-  allTarget.value = { userId }
+function openEnd(sessionId: number): void {
+  void openEndWindow(() => endSession.open(sessionId))
 }
 
-/** Send the step's proof; the window's own content follows a success. */
-async function confirmAllStep(): Promise<void> {
-  if (
-    allProof.value === 'ask' &&
-    (await allStepUp.step.confirm()) &&
-    allTarget.value !== null
-  ) {
-    allProof.value = 'skip'
-  }
+function openAll(): void {
+  void openAllWindow(endAllSessions.open)
 }
 
-// An action in flight does not hold the window: a page change closes it, and
-// the opener waits for the reply before the window opens again.
-function closeAll(): void {
-  allTarget.value = null
-}
-
-// The server ends every session current when it carries this out and says how
-// many; that sentence, not the number shown here, is the success.
-async function submitAll(): Promise<void> {
-  const target = allTarget.value
-  if (
-    target === null ||
-    allProof.value !== 'skip' ||
-    allGone.value ||
-    detail.value?.id !== target.userId ||
-    merged.value ||
-    allAction.busy.value
-  ) {
-    return
-  }
-  allSubmitted.value = true
-  if (await allAction.run(controller.endAllSessions(target.userId))) {
-    closeAll()
-  }
-  allSubmitted.value = false
-}
-
-// A merge that lands under an open window closes it: there is nothing left to
-// end on the account. A window whose action is in flight stays for its answer.
-watch(merged, (isMerged) => {
+// A merge closes an idle window; the core holds a submitted one for its answer.
+watch([merged, endSaving, allSaving], ([isMerged]) => {
   if (isMerged) {
-    if (!endAction.busy.value) closeEnd()
-    if (!allAction.busy.value) closeAll()
+    closeEnd()
+    closeAll()
   }
 })
 </script>
@@ -530,10 +536,10 @@ watch(merged, (isMerged) => {
               <LoadingButton
                 class="btn-sm btn-outline-danger"
                 opens-window
-                :loading="endOpening === session.id"
+                :loading="endOpening && endTarget?.sessionId === session.id"
                 :aria-label="`End session #${session.id}`"
                 data-id="user-session-end"
-                @click="openEnd(session)"
+                @click="openEnd(session.id)"
               >
                 End
               </LoadingButton>
@@ -558,19 +564,19 @@ watch(merged, (isMerged) => {
 
     <template #modals>
       <HilosModal
-        v-model="endOpen"
+        :model-value="endOpen"
         :title="
           endProof === 'skip'
-            ? `End session #${endTarget?.session.id ?? ''}`
+            ? `End session #${endTarget?.sessionId ?? ''}`
             : HILOS_STEP_UP_COPY.title
         "
         initial-focus="inner"
-        :busy="endAction.busy.value"
+        :busy="endSaving"
         @cancel="closeEnd"
       >
         <div ref="endBody">
           <div class="visually-hidden" role="alert" aria-live="assertive">
-            {{ endProof === 'skip' ? endError : endStepUpRefusal }}
+            {{ endProof === 'skip' ? endError : endStepRefusal }}
           </div>
           <form
             v-if="endProof !== 'skip'"
@@ -578,10 +584,13 @@ watch(merged, (isMerged) => {
             data-id="user-session-end-step-up"
             @submit.prevent="confirmEndStep()"
           >
-            <HilosStepUpStep :controller="endStepUp.step" />
+            <HilosStepUpStep
+              :controller="endStep"
+              :actions-disabled="endDisabled"
+            />
           </form>
-          <template v-else-if="endShown !== null">
-            <template v-if="endShown.actingAsName !== null">
+          <template v-else>
+            <template v-if="endShown && endShown.actingAsName !== null">
               <p>
                 In this session the person is acting as
                 <HilosHideable :value="endShown.actingAsName" />. Ending it
@@ -593,7 +602,9 @@ watch(merged, (isMerged) => {
                 browsers keep working.
               </div>
             </template>
-            <template v-else-if="endShown.impersonatorName !== null">
+            <template
+              v-else-if="endShown && endShown.impersonatorName !== null"
+            >
               <p>
                 In this session
                 <HilosHideable :value="endShown.impersonatorName" /> is acting
@@ -623,12 +634,17 @@ watch(merged, (isMerged) => {
               data-id="user-session-end-error"
             />
           </template>
+          <HilosEditNotice
+            :kind="endNotice?.kind ?? null"
+            :text="endNotice?.text ?? ''"
+            data-id="user-session-end-notice"
+          />
         </div>
         <template #actions="{ requestClose }">
           <button
             type="button"
             class="btn btn-secondary"
-            :disabled="endAction.busy.value"
+            :disabled="endSaving"
             data-id="user-session-end-cancel"
             @click="requestClose"
           >
@@ -639,17 +655,16 @@ watch(merged, (isMerged) => {
             class="btn-primary"
             type="submit"
             form="hilos-user-session-end-proof"
-            :loading="endStepUpBusy"
+            :loading="endStepBusy"
+            :disabled="endDisabled"
             data-id="user-session-end-step-up-confirm"
             >{{ HILOS_STEP_UP_COPY.confirm }}</LoadingButton
           >
           <LoadingButton
             v-else-if="endProof === 'skip'"
             class="btn-danger"
-            :loading="endAction.busy.value"
-            :disabled="
-              (endListed === undefined && !endAction.busy.value) || merged
-            "
+            :loading="endSaving"
+            :disabled="endDisabled"
             data-id="user-session-end-confirm"
             @click="submitEnd"
             >End</LoadingButton
@@ -658,21 +673,19 @@ watch(merged, (isMerged) => {
       </HilosModal>
 
       <HilosModal
-        v-model="allOpen"
+        :model-value="allOpen"
         :title="
           allProof !== 'skip'
             ? HILOS_STEP_UP_COPY.title
-            : detail
-              ? `End all sessions · ${hiddenAsWord(detail.name)}`
-              : 'End all sessions'
+            : `End all sessions · ${hiddenAsWord(allName)}`
         "
         initial-focus="inner"
-        :busy="allAction.busy.value"
+        :busy="allSaving"
         @cancel="closeAll"
       >
         <div ref="allBody">
           <div class="visually-hidden" role="alert" aria-live="assertive">
-            {{ allProof === 'skip' ? allError : allStepUpRefusal }}
+            {{ allProof === 'skip' ? allError : allStepRefusal }}
           </div>
           <form
             v-if="allProof !== 'skip'"
@@ -680,7 +693,10 @@ watch(merged, (isMerged) => {
             data-id="user-sessions-end-all-step-up"
             @submit.prevent="confirmAllStep()"
           >
-            <HilosStepUpStep :controller="allStepUp.step" />
+            <HilosStepUpStep
+              :controller="allStep"
+              :actions-disabled="allDisabled"
+            />
           </form>
           <template v-else>
             <p>
@@ -710,12 +726,17 @@ watch(merged, (isMerged) => {
               data-id="user-sessions-end-all-error"
             />
           </template>
+          <HilosEditNotice
+            :kind="allNotice?.kind ?? null"
+            :text="allNotice?.text ?? ''"
+            data-id="user-sessions-end-all-notice"
+          />
         </div>
         <template #actions="{ requestClose }">
           <button
             type="button"
             class="btn btn-secondary"
-            :disabled="allAction.busy.value"
+            :disabled="allSaving"
             data-id="user-sessions-end-all-cancel"
             @click="requestClose"
           >
@@ -726,15 +747,16 @@ watch(merged, (isMerged) => {
             class="btn-primary"
             type="submit"
             form="hilos-user-sessions-end-all-proof"
-            :loading="allStepUpBusy"
+            :loading="allStepBusy"
+            :disabled="allDisabled"
             data-id="user-sessions-end-all-step-up-confirm"
             >{{ HILOS_STEP_UP_COPY.confirm }}</LoadingButton
           >
           <LoadingButton
             v-else-if="allProof === 'skip'"
             class="btn-danger"
-            :loading="allAction.busy.value"
-            :disabled="allGone || detail?.id !== allTarget?.userId || merged"
+            :loading="allSaving"
+            :disabled="allDisabled"
             data-id="user-sessions-end-all-confirm"
             @click="submitAll"
             >End all</LoadingButton

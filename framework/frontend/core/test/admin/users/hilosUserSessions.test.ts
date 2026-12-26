@@ -1,7 +1,11 @@
 import { afterEach, describe, expect, it } from 'vitest'
 
-import { type HilosUsersContext } from '../../../src/admin/users/hilosUsers.js'
 import {
+  createHilosUserDetail,
+  type HilosUsersContext,
+} from '../../../src/admin/users/hilosUsers.js'
+import {
+  createHilosUserSessionEndWindows,
   createHilosUserSessions,
   type HilosUserSession,
 } from '../../../src/admin/users/index.js'
@@ -210,6 +214,163 @@ function bindAccess(
 
   return handshake
 }
+
+/** Mount both confirmations on a card with an authoritative session list. */
+function sessionEndWindows() {
+  const { context, scopes, dispatched } = usersContext()
+  const seenAt = 1790000000000
+  const sessionId = 3
+  const userId = 5
+  answerPage(scopes, [item(sessionRow(sessionId, seenAt))])
+  const page = scopes.page()!
+  const user = { type: USER_ENTITY_TYPE, id: userId }
+  page.entities.upsert(user, { id: userId, name: 'Alice' })
+  page.tables.upsert('userDetail', userId, { users: user })
+  const controller = createHilosUserSessions(context)
+  const windows = createHilosUserSessionEndWindows(
+    context,
+    createHilosUserDetail(context),
+    controller,
+  )
+  windows.endSession.start()
+  windows.endAllSessions.start()
+  releases.push(windows.endSession.dispose, windows.endAllSessions.dispose)
+
+  return { ...windows, page, controller, dispatched, sessionId, seenAt, user }
+}
+
+describe('Users Sessions confirmations', () => {
+  it('blocks both windows during an unreadable interval and can submit when the same session returns', async () => {
+    const world = sessionEndWindows()
+    const { endSession, endAllSessions, page, sessionId, seenAt } = world
+    expect(endSession.open(sessionId)).toBe(true)
+    expect(endAllSessions.open()).toBe(true)
+
+    const ref = { type: 'session', id: sessionId }
+    page.entities.upsert(ref, { deviceName: HIDDEN_VALUE })
+    for (const window of [endSession, endAllSessions]) {
+      expect(window.submitAvailable.get()).toBe(false)
+      expect(window.notice.get()).toBeNull()
+      await window.submit(async () => true)
+    }
+    expect(world.dispatched).toEqual([])
+
+    page.entities.upsert(ref, { deviceName: 'Browser', lastSeenAt: seenAt + 1 })
+    expect(endSession.canSubmit.get()).toBe(true)
+    expect(endAllSessions.canSubmit.get()).toBe(true)
+    await endSession.submit(async () => true)
+    await endAllSessions.submit(async () => true)
+    expect(world.dispatched).toEqual([
+      { action: 'hilos_user_session_end', payload: { userId: 5, sessionId } },
+      { action: 'hilos_user_sessions_end_all', payload: { userId: 5 } },
+    ])
+  })
+
+  it('judges both confirmations after one update moves a session between the lists', async () => {
+    const world = sessionEndWindows()
+    const {
+      endSession,
+      endAllSessions,
+      page,
+      controller,
+      sessionId,
+      seenAt,
+      user,
+    } = world
+    expect(endSession.open(sessionId)).toBe(true)
+    expect(endAllSessions.open()).toBe(true)
+    const attempts: Promise<void>[] = []
+    releases.push(
+      subscribeSignal(page.entities.signal(user), () => {
+        attempts.push(
+          endSession.submit(async () => true),
+          endAllSessions.submit(async () => true),
+        )
+      }),
+    )
+
+    ingest(
+      page,
+      {
+        entities: { users: { id: user.id, lastActivity: seenAt } },
+        lists: {
+          userSessions: { deleted: [sessionId] },
+          userActingSessions: {
+            items: [
+              item(
+                sessionRow(sessionId, seenAt, {
+                  userId: 8,
+                  impersonatorUserId: 5,
+                }),
+                [],
+                { id: 8, name: 'Maria' },
+              ),
+            ],
+          },
+        },
+      },
+      CHAT_TYPES,
+    )
+    expect(attempts).toHaveLength(2)
+    await Promise.all(attempts)
+    expect(world.dispatched).toEqual([])
+    expect(endSession.notice.get()).toEqual({
+      kind: 'conflict',
+      text: 'This session changed. Close this window and confirm again.',
+    })
+    expect(endSession.canSubmit.get()).toBe(false)
+    expect(endAllSessions.notice.get()).toBeNull()
+    expect(endAllSessions.canSubmit.get()).toBe(true)
+    expect(controller.count.get()).toBe(1)
+  })
+
+  it('uses the live combined count but keeps a bulk confirmation unavailable once it reaches zero', () => {
+    const { endAllSessions, page, controller, seenAt } = sessionEndWindows()
+    expect(endAllSessions.open()).toBe(true)
+    ingest(
+      page,
+      {
+        lists: { userActingSessions: { items: [item(sessionRow(8, seenAt))] } },
+      },
+      CHAT_TYPES,
+    )
+    expect(controller.count.get()).toBe(2)
+    ingest(page, { lists: { userSessions: { cleared: true } } })
+    expect(controller.count.get()).toBe(1)
+    expect(endAllSessions.canSubmit.get()).toBe(true)
+    ingest(page, { lists: { userActingSessions: { cleared: true } } })
+    expect(endAllSessions.notice.get()).toEqual({
+      kind: 'deleted',
+      text: 'All sessions have already ended',
+    })
+    ingest(
+      page,
+      { lists: { userSessions: { items: [item(sessionRow(9, seenAt))] } } },
+      CHAT_TYPES,
+    )
+    expect(controller.count.get()).toBe(1)
+    expect(endAllSessions.canSubmit.get()).toBe(false)
+    expect(endAllSessions.notice.get()?.kind).toBe('deleted')
+  })
+
+  it('keeps the original name through a rename, and closes both windows when the card changes people', () => {
+    const { endSession, endAllSessions, page, sessionId, user } =
+      sessionEndWindows()
+    expect(endSession.open(sessionId)).toBe(true)
+    expect(endAllSessions.open()).toBe(true)
+    page.entities.upsert(user, { name: 'Alicia' })
+    expect(endSession.canSubmit.get()).toBe(true)
+    expect(endAllSessions.target.get()?.name).toBe('Alice')
+    expect(endAllSessions.notice.get()?.kind).toBe('conflict')
+
+    const next = { type: USER_ENTITY_TYPE, id: 8 }
+    page.entities.upsert(next, { id: next.id, name: 'Maria' })
+    page.tables.delete('userDetail', user.id)
+    page.tables.upsert('userDetail', next.id, { users: next })
+    expect(endSession.openState.get()).toBe(false)
+    expect(endAllSessions.openState.get()).toBe(false)
+  })
+})
 
 describe('Users Sessions wire contracts', () => {
   it('loads the person’s session and tab identity from the subscription answer', async () => {

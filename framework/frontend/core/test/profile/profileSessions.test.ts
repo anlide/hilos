@@ -1,14 +1,19 @@
 import { sessionActionProof } from '../wireContract/sessionActionProof.js'
 import { readWireContract } from '../wireContract/wireContract.js'
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 
 import {
   createHilosProfileSessionActions,
+  createHilosProfileSessionEndWindows,
+  createSignal,
   endableProfileSessionCount,
   formatProfileDateTime,
   resolveHilosProfileSessions,
   type ActionHandle,
   type ActionLifecycle,
+  type HilosActionRun,
+  type HilosProfileSession,
+  type HilosProfileSessionActions,
 } from '../../src/base/index.js'
 import { HilosPages } from '../../src/routing/hilosPages.js'
 import { applyServerTime } from '../../src/session/serverClock.js'
@@ -178,6 +183,191 @@ describe('profile sessions', () => {
       { action: 'hilos_session_end', payload: { sessionId: 42 } },
       { action: 'hilos_sessions_end_others', payload: {} },
     ])
+  })
+})
+
+describe('profile session end confirmations', () => {
+  function setup() {
+    const other: HilosProfileSession = {
+      id: 2,
+      deviceName: 'Laptop',
+      browserTimeZone: null,
+      createdAt: 0,
+      lastSeenAt: 0,
+      expiresAt: null,
+      current: false,
+      impersonated: false,
+      tabs: [],
+    }
+    const current = { ...other, id: 1, current: true }
+    const impersonated = { ...other, id: 3, impersonated: true }
+    const sessions = createSignal([current, other, impersonated])
+    const ready = createSignal(true)
+    const page = createSignal('profile')
+    const handle = {} as ActionHandle
+    const actions = {
+      endSession: vi
+        .fn<HilosProfileSessionActions['endSession']>()
+        .mockReturnValue(handle),
+      endOtherSessions: vi
+        .fn<HilosProfileSessionActions['endOtherSessions']>()
+        .mockReturnValue(handle),
+    }
+    const windows = createHilosProfileSessionEndWindows(actions, {
+      sessions,
+      ready,
+      page,
+    })
+    for (const window of [windows.endSession, windows.endOtherSessions]) {
+      window.start()
+      onTestFinished(window.dispose)
+    }
+
+    return {
+      current,
+      other,
+      impersonated,
+      sessions,
+      ready,
+      page,
+      actions,
+      handle,
+      ...windows,
+    }
+  }
+
+  it('opens only for an available target and blocks an open session once it becomes current', async () => {
+    const {
+      current,
+      other,
+      impersonated,
+      sessions,
+      endSession,
+      endOtherSessions,
+      actions,
+    } = setup()
+
+    expect(endSession.open(current.id)).toBe(false)
+    expect(endSession.open(impersonated.id)).toBe(false)
+    sessions.set([current, impersonated])
+    expect(endSession.open(other.id)).toBe(false)
+    expect(endOtherSessions.open()).toBe(false)
+
+    sessions.set([current, other, impersonated])
+    expect(endSession.open(other.id)).toBe(true)
+    expect(endSession.canSubmit.get()).toBe(true)
+    sessions.set([{ ...other, current: true }, impersonated])
+    expect(endSession.notice.get()?.kind).toBe('deleted')
+    await endSession.submit(vi.fn())
+    expect(actions.endSession).not.toHaveBeenCalled()
+  })
+
+  it('holds a single session by id across list changes and latches its disappearance', async () => {
+    const { current, other, sessions, endSession, actions, handle } = setup()
+    expect(endSession.open(other.id)).toBe(true)
+
+    const newer = { ...other, id: 4, lastSeenAt: 20 }
+    sessions.set([
+      current,
+      newer,
+      {
+        ...other,
+        lastSeenAt: 10,
+        tabs: [{ acceptKey: 'other-tab', connectedAt: 10, current: false }],
+      },
+    ])
+    expect(endSession.target.get()).toBe(other.id)
+    expect(endSession.canSubmit.get()).toBe(true)
+    expect(endSession.notice.get()).toBeNull()
+
+    sessions.set([current, newer])
+    expect(endSession.openState.get()).toBe(true)
+    expect(endSession.notice.get()).toEqual({
+      kind: 'deleted',
+      text: 'This session has already ended',
+    })
+    sessions.set([current, newer, other])
+    expect(endSession.submitAvailable.get()).toBe(false)
+    await endSession.submit(vi.fn())
+    expect(actions.endSession).not.toHaveBeenCalled()
+
+    endSession.close()
+    expect(endSession.open(other.id)).toBe(true)
+    const run = vi.fn<HilosActionRun>().mockResolvedValue(true)
+    await endSession.submit(run)
+    expect(actions.endSession.mock.calls).toEqual([[other.id]])
+    expect(run.mock.calls).toEqual([[handle]])
+    expect(endSession.openState.get()).toBe(false)
+  })
+
+  it('follows changes to the other sessions count and latches a confirmed zero', async () => {
+    const {
+      current,
+      other,
+      impersonated,
+      sessions,
+      endOtherSessions,
+      endableCount,
+      actions,
+      handle,
+    } = setup()
+    expect(endableCount.get()).toBe(1)
+    expect(endOtherSessions.open()).toBe(true)
+    const second = { ...other, id: 4 }
+    const third = { ...other, id: 5 }
+    sessions.set([current, impersonated, second, third])
+    expect(endableCount.get()).toBe(2)
+    expect(endOtherSessions.canSubmit.get()).toBe(true)
+    expect(endOtherSessions.notice.get()).toBeNull()
+
+    sessions.set([current, impersonated])
+    expect(endableCount.get()).toBe(0)
+    expect(endOtherSessions.openState.get()).toBe(true)
+    expect(endOtherSessions.notice.get()).toEqual({
+      kind: 'deleted',
+      text: 'Your other sessions have already ended',
+    })
+    sessions.set([current, impersonated, third])
+    expect(endableCount.get()).toBe(1)
+    expect(endOtherSessions.submitAvailable.get()).toBe(false)
+    await endOtherSessions.submit(vi.fn())
+    expect(actions.endOtherSessions).not.toHaveBeenCalled()
+
+    endOtherSessions.close()
+    expect(endOtherSessions.open()).toBe(true)
+    const run = vi.fn<HilosActionRun>().mockResolvedValue(true)
+    await endOtherSessions.submit(run)
+    expect(actions.endOtherSessions.mock.calls).toEqual([[]])
+    expect(run.mock.calls).toEqual([[handle]])
+    expect(endOtherSessions.openState.get()).toBe(false)
+  })
+
+  it('waits for the session list and closes the confirmations on a page change', () => {
+    const { other, sessions, ready, page, endSession, endOtherSessions } =
+      setup()
+    const available = sessions.get()
+
+    ready.set(false)
+    expect(endSession.open(other.id)).toBe(false)
+    expect(endOtherSessions.open()).toBe(false)
+    ready.set(true)
+    expect(endSession.open(other.id)).toBe(true)
+    expect(endOtherSessions.open()).toBe(true)
+
+    ready.set(false)
+    sessions.set([])
+    for (const window of [endSession, endOtherSessions]) {
+      expect(window.notice.get()).toBeNull()
+      expect(window.submitAvailable.get()).toBe(false)
+    }
+    sessions.set(available)
+    ready.set(true)
+    expect(endSession.canSubmit.get()).toBe(true)
+    expect(endOtherSessions.canSubmit.get()).toBe(true)
+
+    page.set('another profile')
+    expect(endSession.openState.get()).toBe(false)
+    expect(endOtherSessions.openState.get()).toBe(false)
   })
 })
 

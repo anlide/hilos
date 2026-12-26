@@ -8,6 +8,7 @@ import {
   hilosToasts,
 } from '@hilos/core/base'
 
+import { registerStatusIncidentPublicationCases } from '../../../../test-support/statusIncidentPublicationCases.js'
 import HilosStatusPage from './HilosStatusPage.vue'
 import { hilosRouterKey } from '../../hilosRouterKey.js'
 import {
@@ -53,6 +54,23 @@ async function settled() {
 }
 
 describe('HilosStatusIncidentModal with real modal and LoadingButton', () => {
+  registerStatusIncidentPublicationCases(
+    { it, expect },
+    incident(),
+    async () => {
+      const h = await page()
+      return {
+        sent: h.sent,
+        reply: h.reply,
+        setIncidents: (incidents) => h.setOverview(overview({ incidents })),
+        async change(change) {
+          change()
+          await settled()
+        },
+      }
+    },
+  )
+
   it.each([
     [
       'cancel-publication',
@@ -218,7 +236,7 @@ describe('HilosStatusIncidentModal with real modal and LoadingButton', () => {
     await input.trigger('keydown', { key: 'Enter', ctrlKey: true })
     expect(sent).toEqual([])
   })
-  it('keeps a newly suppressed or published target open with an explicit reason', async () => {
+  it('keeps the original suppression reason after a later publication update', async () => {
     const { wrapper, setOverview, sent } = await page()
     await wrapper
       .get('[data-id="hilos-status-publish-now-11"]')
@@ -231,7 +249,7 @@ describe('HilosStatusIncidentModal with real modal and LoadingButton', () => {
       await nextTick()
       expect(
         body().get('[data-id="hilos-status-incident-blocked"]').text(),
-      ).toMatch(/Publication was canceled|already published/)
+      ).toBe('Publication was canceled for this incident.')
       expect(
         (
           body().get('[data-id="hilos-status-incident-confirm"]')

@@ -31,11 +31,12 @@ let incidentFormSequence = 0
   imports: [HilosEditNotice, HilosFormError, HilosModal, LoadingButton],
   template: `
     <hilos-modal
+      #incidentModal
       [open]="dialog() !== null"
       [title]="copy()?.title ?? ''"
       [busy]="busy()"
       [initialFocus]="dialog()?.operation === 'add-update' ? 'inner' : 'dialog'"
-      (openChange)="controller().close()"
+      (openChange)="onOpenChange($event, incidentModal)"
     >
       @if (dialog(); as dialog) {
         @if (copy(); as copy) {
@@ -168,6 +169,14 @@ export class HilosStatusIncidentModal {
         for (const stop of stops) stop()
       })
     })
+  }
+
+  protected onOpenChange(open: boolean, modal: HilosModal): void {
+    if (open) return
+    const controller = this.controller()
+    // Restore the model if the controller refuses a close before busy renders.
+    controller.close()
+    modal.open.set(controller.dialog.get() !== null)
   }
 
   protected onDraft(event: Event): void {

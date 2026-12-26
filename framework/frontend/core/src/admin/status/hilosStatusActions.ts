@@ -2,6 +2,7 @@ import {
   ActionError,
   type ActionHandle,
 } from '../../connection/actionLifecycle.js'
+import { createHilosRowDelete } from '../../conflict/rowDelete.js'
 import { HilosPages } from '../../routing/hilosPages.js'
 import { hilosAdminAccess } from '../../session/adminAccess.js'
 import {
@@ -12,6 +13,7 @@ import {
 } from '../../state/signal.js'
 import { hilosToasts } from '../../state/toasts.js'
 import {
+  hilosStatusIncidentMomentLabels,
   type HilosStatusContext,
   type HilosStatusIncident,
   type HilosStatusState,
@@ -95,7 +97,7 @@ export interface HilosStatusIncidentDialog {
   readonly incident: HilosStatusIncident
 }
 
-/** One modal state machine for the three parameterized operations. */
+/** One modal for the publication confirmations and the update form. */
 export interface HilosStatusIncidentController {
   readonly dialog: ReadonlySignal<HilosStatusIncidentDialog | null>
   readonly target: ReadonlySignal<HilosStatusIncidentCard | null>
@@ -124,7 +126,7 @@ export function createHilosStatusIncidentController(
   const actions = createHilosStatusActions(context)
   const dialog = createSignal<HilosStatusIncidentDialog | null>(null)
   const draft = createSignal('')
-  const busy = createSignal(false)
+  const updating = createSignal(false)
   const loading = createSignal(false)
   const error = createSignal<string | null>(null)
   const failure = createSignal<ActionError | null>(null)
@@ -134,56 +136,153 @@ export function createHilosStatusIncidentController(
   let offLoading: (() => void) | undefined
   let round = 0
   let disposed = false
-  let openedScope = context.scopes.page()
-  const target = computedSignal(
-    () =>
-      state.cards
-        .get()
-        .find(
-          (card) =>
-            card.incident.incidentId === dialog.get()?.incident.incidentId,
-        ) ?? null,
+  const page = { get: () => context.scopes.page() }
+  let openedScope = page.get()
+  const cards = state.cards
+  const publicationId = createSignal<string | undefined>(undefined)
+  const publicationReady = computedSignal(
+    () => state.overview.get()?.incidents != null,
   )
+  const publicationRow = (key: string | undefined) =>
+    cards.get().find(({ incident }) => String(incident.incidentId) === key)
+  const publicationLive = computedSignal(() =>
+    publicationRow(publicationId.get()),
+  )
+  const publicationBlock = createSignal<string | null>(null)
+  const publication = createHilosRowDelete({
+    source: {
+      open(key) {
+        const row = publicationRow(key)
+        if (row === undefined) return null
+        publicationId.set(key)
+        return row
+      },
+      live: publicationLive,
+      close() {
+        publicationId.set(undefined)
+      },
+    },
+    capture: (card) => card,
+    sameTarget: (opened, live) =>
+      opened.incident.incidentId === live.incident.incidentId,
+    offered: (card) => card.canPublishNow,
+    ready: publicationReady,
+    page,
+    words: { deleted: 'This incident has ended.' },
+  })
+  const busy = computedSignal(() => updating.get() || publication.saving.get())
+  const target = computedSignal(() => {
+    if (publication.saving.get()) {
+      const captured = publication.target.get()
+      return captured === null
+        ? null
+        : { ...captured, ...hilosStatusIncidentMomentLabels(captured.incident) }
+    }
+    const id = dialog.get()?.incident.incidentId
+    return (
+      cards.get().find(({ incident }) => incident.incidentId === id) ?? null
+    )
+  })
   const blockedReason = computedSignal(() => {
     const current = dialog.get()
     if (current === null) return null
-    if (state.overview.get()?.incidents == null)
-      return HILOS_STATUS_ACTION_COPY.unavailable
+    if (current.operation !== 'add-update') {
+      if (publication.saving.get()) return null
+      return (
+        publicationBlock.get() ??
+        (publicationReady.get() ? null : 'Incident data is unavailable.')
+      )
+    }
+    if (!publicationReady.get()) return HILOS_STATUS_ACTION_COPY.unavailable
     const incident = target.get()?.incident
     if (incident === undefined) return HILOS_STATUS_ACTION_COPY.ended
     if (incident.suppressedAt !== null)
       return HILOS_STATUS_ACTION_COPY.suppressed
-    if (current.operation === 'add-update')
-      return incident.publishedAt === null
-        ? HILOS_STATUS_ACTION_COPY.unpublished
-        : null
-    return incident.publishedAt !== null
-      ? HILOS_STATUS_ACTION_COPY.published
+    return incident.publishedAt === null
+      ? HILOS_STATUS_ACTION_COPY.unpublished
       : null
   })
-  const canSubmit = computedSignal(
-    () =>
-      !disposed &&
-      dialog.get() !== null &&
-      openedScope === context.scopes.page() &&
-      hilosAdminAccess.get() === 'full' &&
-      !busy.get() &&
-      blockedReason.get() === null &&
-      (dialog.get()?.operation !== 'add-update' ||
-        draft.get().trim().length > 0),
-  )
+  const canSubmit = computedSignal(() => {
+    const current = dialog.get()
+    if (
+      disposed ||
+      current === null ||
+      openedScope !== page.get() ||
+      hilosAdminAccess.get() !== 'full' ||
+      busy.get() ||
+      blockedReason.get() !== null
+    )
+      return false
+    return current.operation === 'add-update'
+      ? draft.get().trim().length > 0
+      : publication.submitAvailable.get()
+  })
   const reset = (): void => {
     round++
     offLoading?.()
     offLoading = undefined
     dialog.set(null)
     draft.set('')
-    busy.set(false)
+    updating.set(false)
     loading.set(false)
     error.set(null)
     failure.set(null)
     requestId.set(null)
     unconfirmed.set(false)
+    publicationBlock.set(null)
+  }
+  const run = async (
+    operation: HilosStatusIncidentOperation,
+    started: number,
+    handle: ActionHandle,
+  ): Promise<boolean> => {
+    const isCurrent = () =>
+      !disposed && started === round && openedScope === page.get()
+    try {
+      if (isCurrent()) {
+        error.set(null)
+        failure.set(null)
+        unconfirmed.set(false)
+        requestId.set(handle.requestId)
+        loading.set(handle.loading.get())
+        offLoading = subscribeSignal(handle.loading, (value) =>
+          loading.set(value),
+        )
+      }
+      const result = await handle.done
+      if (!isCurrent()) return false
+      hilosToasts.push(
+        result.message ?? HILOS_STATUS_ACTION_COPY[operation].success,
+        { severity: 'success' },
+      )
+      return true
+    } catch (caught) {
+      const actionFailure = caught instanceof ActionError ? caught : null
+      const uncertain =
+        actionFailure?.outcome === 'timeout' ||
+        actionFailure?.outcome === 'disconnected' ||
+        actionFailure?.outcome === 'invalid-reply'
+      const message =
+        actionFailure?.outcome === 'fail'
+          ? actionFailure.message
+          : uncertain
+            ? HILOS_STATUS_ACTION_COPY.unconfirmed
+            : HILOS_STATUS_ACTION_COPY.localFailure
+      // The refusal reaches the person whether or not its opening is still here.
+      hilosToasts.push(message, { severity: 'error' })
+      if (isCurrent()) {
+        failure.set(actionFailure)
+        unconfirmed.set(uncertain)
+        error.set(message)
+      }
+      return false
+    } finally {
+      if (isCurrent()) {
+        offLoading?.()
+        offLoading = undefined
+        loading.set(false)
+      }
+    }
   }
   return {
     dialog,
@@ -199,14 +298,37 @@ export function createHilosStatusIncidentController(
     canSubmit,
     start() {
       if (disposed || off !== undefined) return
-      off = subscribeSignal({ get: () => context.scopes.page() }, () => reset())
+      const stops = [
+        subscribeSignal(page, () => {
+          if (dialog.get()?.operation === 'add-update') reset()
+        }),
+        subscribeSignal(publication.openState, (opened) => {
+          const current = dialog.get()
+          if (!opened && current !== null && current.operation !== 'add-update')
+            reset()
+        }),
+        subscribeSignal(publication.notice, (notice) => {
+          // Keep the reason for the first definitive loss, even if the list changes again.
+          if (notice === null || publicationBlock.get() !== null) return
+          const incident = publicationLive.get()?.incident
+          if (incident?.suppressedAt != null) {
+            publicationBlock.set(HILOS_STATUS_ACTION_COPY.suppressed)
+          } else if (incident?.publishedAt != null) {
+            publicationBlock.set(HILOS_STATUS_ACTION_COPY.published)
+          } else {
+            publicationBlock.set(notice.text)
+          }
+        }),
+      ]
+      off = () => stops.forEach((stop) => stop())
+      publication.start()
     },
     open(operation, incidentId) {
       if (
         disposed ||
         off === undefined ||
         busy.get() ||
-        context.scopes.page()?.key !== HilosPages.STATUS
+        page.get()?.key !== HilosPages.STATUS
       )
         return
       const incident = state.overview
@@ -214,87 +336,54 @@ export function createHilosStatusIncidentController(
         ?.incidents?.find((item) => item.incidentId === incidentId)
       if (incident === undefined) return
       reset()
-      openedScope = context.scopes.page()
+      if (operation === 'add-update') publication.close()
+      else if (!publication.open(String(incidentId))) return
+      openedScope = page.get()
       dialog.set({ operation, incident })
     },
     setDraft(text) {
-      if (!disposed && dialog.get() !== null && !busy.get()) draft.set(text)
+      if (dialog.get()?.operation === 'add-update' && !busy.get())
+        draft.set(text)
     },
     close() {
-      // A request in flight does not hold the window: a page change closes it,
-      // and its reply belongs to this opening only.
-      reset()
+      if (dialog.get()?.operation === 'add-update') reset()
+      else publication.close()
     },
     async submit() {
-      if (!canSubmit.get()) return false
-      const current = dialog.get()!
+      const current = dialog.get()
+      if (current === null || !canSubmit.get()) return false
       const started = ++round
-      busy.set(true)
-      error.set(null)
-      failure.set(null)
-      unconfirmed.set(false)
-      const handle =
-        current.operation === 'add-update'
-          ? actions.addUpdate(current.incident.incidentId, draft.get())
-          : current.operation === 'publish-now'
-            ? actions.publishNow(current.incident.incidentId)
-            : actions.cancelPublication(current.incident.incidentId)
-      requestId.set(handle.requestId)
-      loading.set(handle.loading.get())
-      offLoading = subscribeSignal(handle.loading, (value) =>
-        loading.set(value),
-      )
-      try {
-        const result = await handle.done
-        if (
-          disposed ||
-          started !== round ||
-          openedScope !== context.scopes.page()
+      if (current.operation === 'add-update') {
+        updating.set(true)
+        const saved = await run(
+          current.operation,
+          started,
+          actions.addUpdate(current.incident.incidentId, draft.get()),
         )
-          return false
-        hilosToasts.push(
-          result.message ?? HILOS_STATUS_ACTION_COPY[current.operation].success,
-          { severity: 'success' },
-        )
-        reset()
-        return true
-      } catch (caught) {
-        const actionFailure = caught instanceof ActionError ? caught : null
-        const uncertain =
-          actionFailure?.outcome === 'timeout' ||
-          actionFailure?.outcome === 'disconnected' ||
-          actionFailure?.outcome === 'invalid-reply'
-        const message =
-          actionFailure?.outcome === 'fail'
-            ? actionFailure.message
-            : uncertain
-              ? HILOS_STATUS_ACTION_COPY.unconfirmed
-              : HILOS_STATUS_ACTION_COPY.localFailure
-        // The refusal reaches the person whether or not its opening is still here.
-        hilosToasts.push(message, { severity: 'error' })
-        if (
-          disposed ||
-          started !== round ||
-          openedScope !== context.scopes.page()
-        )
-          return false
-        failure.set(actionFailure)
-        unconfirmed.set(uncertain)
-        error.set(message)
-        return false
-      } finally {
-        if (started === round) {
-          offLoading?.()
-          offLoading = undefined
-          loading.set(false)
-          busy.set(false)
-        }
+        if (dialog.get() !== current) return false
+        if (saved) reset()
+        else updating.set(false)
+        return saved
       }
+      if (!publication.canSubmit.get()) return false
+      let saved = false
+      await publication.submit(
+        ({ incident }) =>
+          current.operation === 'publish-now'
+            ? actions.publishNow(incident.incidentId)
+            : actions.cancelPublication(incident.incidentId),
+        async (handle) => {
+          saved = await run(current.operation, started, handle)
+          return saved
+        },
+      )
+      return saved
     },
     dispose() {
       disposed = true
       off?.()
       off = undefined
+      publication.dispose()
       reset()
     },
   }

@@ -99,7 +99,9 @@ describe('Status mutation controller', () => {
       h.controller.setDraft('replacement')
       h.controller.open('cancel-publication', 11)
       expect(h.controller.dialog.get()?.operation).toBe(operation)
-      expect(h.controller.draft.get()).toBe('  Recovery is under way.  ')
+      expect(h.controller.draft.get()).toBe(
+        operation === 'add-update' ? '  Recovery is under way.  ' : '',
+      )
       vi.advanceTimersByTime(30)
       expect(h.controller.loading.get()).toBe(true)
       h.answer(true)
@@ -184,9 +186,127 @@ describe('Status mutation controller', () => {
         }),
       )
       expect(h.controller.blockedReason.get()).toBe(reason)
-      expect(h.controller.draft.get()).toBe('Copy me')
+      expect(h.controller.draft.get()).toBe(
+        operation === 'add-update' ? 'Copy me' : '',
+      )
       expect(await h.controller.submit()).toBe(false)
       expect(h.controller.dialog.get()).not.toBeNull()
+      h.dispose()
+    },
+  )
+
+  it('resumes confirmation when the incident list returns even after the countdown expires', async () => {
+    const h = setup()
+    h.controller.open('cancel-publication', 11)
+    const opening = h.controller.dialog.get()
+    h.setOverview(overview({ healthKnown: false, incidents: null }))
+    expect(h.controller.blockedReason.get()).toBe(
+      'Incident data is unavailable.',
+    )
+    expect(await h.controller.submit()).toBe(false)
+    expect(h.sent).toEqual([])
+
+    h.setOverview(
+      overview({ incidents: [incident({ publishAt: Date.now() - 1 })] }),
+    )
+    expect(h.controller.target.get()?.waitingForPublication).toBe(true)
+    expect(h.controller.dialog.get()).toBe(opening)
+    expect(h.controller.blockedReason.get()).toBeNull()
+    expect(h.controller.canSubmit.get()).toBe(true)
+    const pending = h.controller.submit()
+    h.answer(true)
+    expect(await pending).toBe(true)
+
+    // The reply can lead the live list. Only the server list changes the cards.
+    expect(h.controller.dialog.get()).toBeNull()
+    expect(h.state.cards.get()[0]?.incident.suppressedAt).toBeNull()
+    h.setOverview(
+      overview({ incidents: [incident({ suppressedAt: Date.now() })] }),
+    )
+    expect(h.state.cards.get()[0]?.suppressed).toBe(true)
+    expect(h.controller.dialog.get()).toBeNull()
+    h.dispose()
+  })
+
+  it('holds a confirmation through its early publication and ignores close until the reply', async () => {
+    const h = setup()
+    h.controller.open('publish-now', 11)
+    const opening = h.controller.dialog.get()
+    const target = h.controller.target.get()
+    const pending = h.controller.submit()
+    h.setOverview(
+      overview({ incidents: [incident({ publishedAt: Date.now() })] }),
+    )
+    h.controller.close()
+    expect(h.controller.dialog.get()).toBe(opening)
+    expect(h.controller.target.get()).toEqual(target)
+    expect(h.controller.blockedReason.get()).toBeNull()
+    expect(h.controller.busy.get()).toBe(true)
+    expect(h.controller.requestId.get()).toBe('1')
+    h.answer(true)
+    expect(await pending).toBe(true)
+    expect(h.controller.dialog.get()).toBeNull()
+    h.dispose()
+  })
+
+  it('keeps the original confirmation blocked after its incident disappears and returns', async () => {
+    const h = setup()
+    h.controller.open('cancel-publication', 11)
+    h.setOverview(overview({ incidents: [incident({ incidentId: 12 })] }))
+    expect(h.controller.blockedReason.get()).toBe('This incident has ended.')
+    h.setOverview(overview({ incidents: null }))
+    h.setOverview(
+      overview({ incidents: [incident({ componentName: 'New caption' })] }),
+    )
+    expect(h.controller.blockedReason.get()).toBe('This incident has ended.')
+    expect(h.controller.dialog.get()?.incident.componentName).toBe('Service')
+    expect(await h.controller.submit()).toBe(false)
+    expect(h.sent).toEqual([])
+
+    h.controller.close()
+    h.controller.open('cancel-publication', 11)
+    expect(h.controller.dialog.get()?.incident.componentName).toBe(
+      'New caption',
+    )
+    expect(h.controller.blockedReason.get()).toBeNull()
+    expect(h.controller.canSubmit.get()).toBe(true)
+    h.dispose()
+  })
+
+  it.each(['success', 'refusal'] as const)(
+    'closes a pending confirmation on a page turn and leaves a new confirmation untouched by its late %s',
+    async (outcome) => {
+      const h = setup()
+      h.controller.open('publish-now', 11)
+      const first = h.controller.submit()
+      turnThePage('session')
+      expect(h.controller.dialog.get()).toBeNull()
+      expect(h.controller.busy.get()).toBe(false)
+      h.controller.open('cancel-publication', 11)
+      const second = h.controller.submit()
+      h.answer(
+        outcome === 'success',
+        { reason: 'Publication was declined.' },
+        0,
+      )
+      expect(await first).toBe(false)
+      expect(h.controller.dialog.get()?.operation).toBe('cancel-publication')
+      expect(h.controller.error.get()).toBeNull()
+      expect(h.controller.failure.get()).toBeNull()
+      expect(h.controller.busy.get()).toBe(true)
+      expect(h.controller.requestId.get()).toBe('2')
+      if (outcome === 'refusal') {
+        expect(h.toast).toHaveBeenCalledExactlyOnceWith(
+          'Publication was declined.',
+          {
+            severity: 'error',
+          },
+        )
+      } else {
+        expect(h.toast).not.toHaveBeenCalled()
+      }
+      h.answer(true)
+      expect(await second).toBe(true)
       h.dispose()
     },
   )
@@ -254,11 +374,12 @@ describe('Status mutation controller', () => {
     h.dispose()
   })
 
-  it('retains the draft and diagnostic failure on backend decline in a racing publication', async () => {
+  it('rechecks a racing publication after backend decline and preserves the diagnostic failure separately', async () => {
     const h = setup()
     h.controller.open('publish-now', 11)
-    h.controller.setDraft('draft')
     const submit = h.controller.submit()
+    h.setOverview(overview({ incidents: [incident({ suppressedAt: 2 })] }))
+    expect(h.controller.blockedReason.get()).toBeNull()
     h.answer(false, {
       reason: 'Publication has been canceled for this incident.',
       errorType: 'StatusRefusal',
@@ -269,7 +390,15 @@ describe('Status mutation controller', () => {
       'Publication has been canceled for this incident.',
     )
     expect(h.controller.failure.get()?.errorDetail).toBe('detail')
-    expect(h.controller.draft.get()).toBe('draft')
+    expect(h.controller.blockedReason.get()).toBe(
+      'Publication was canceled for this incident.',
+    )
+    h.setOverview(overview({ incidents: [incident({ publishedAt: 3 })] }))
+    expect(h.controller.blockedReason.get()).toBe(
+      'Publication was canceled for this incident.',
+    )
+    expect(await h.controller.submit()).toBe(false)
+    expect(h.sent).toHaveLength(1)
     h.dispose()
   })
 

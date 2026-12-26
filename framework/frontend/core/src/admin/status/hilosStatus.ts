@@ -167,6 +167,22 @@ export interface HilosStatusIncidentCard {
   })[]
 }
 
+/** Format the incident's absolute moments for the current reader. */
+export function hilosStatusIncidentMomentLabels(incident: HilosStatusIncident) {
+  return {
+    detectedAtLabel: formatMoment(incident.detectedAt),
+    publishAtLabel: formatMoment(incident.publishAt),
+    publishedAtLabel:
+      incident.publishedAt === null ? null : formatMoment(incident.publishedAt),
+    observedAtLabel:
+      incident.observedAt === null ? null : formatMoment(incident.observedAt),
+    updates: incident.updates.map((update) => ({
+      ...update,
+      atLabel: formatMoment(update.at),
+    })),
+  }
+}
+
 /** Presentation never treats an expired countdown as a published incident. */
 export function hilosStatusIncidentCard(
   incident: HilosStatusIncident,
@@ -189,16 +205,7 @@ export function hilosStatusIncidentCard(
     canCancelPublication: candidate && !suppressed,
     canPublishNow: candidate && !suppressed,
     canAddUpdate: !candidate && !suppressed,
-    detectedAtLabel: formatMoment(incident.detectedAt),
-    publishAtLabel: formatMoment(incident.publishAt),
-    publishedAtLabel:
-      incident.publishedAt === null ? null : formatMoment(incident.publishedAt),
-    observedAtLabel:
-      incident.observedAt === null ? null : formatMoment(incident.observedAt),
-    updates: incident.updates.map((update) => ({
-      ...update,
-      atLabel: formatMoment(update.at),
-    })),
+    ...hilosStatusIncidentMomentLabels(incident),
   }
 }
 

@@ -1,15 +1,19 @@
 <script setup lang="ts">
 import {
-  endableProfileSessionCount,
+  createHilosProfileSessionEndWindows,
+  createSignal,
   type HilosProfileSession,
   type HilosProfileSessionActions,
 } from '@hilos/core/base'
-import { computed, ref } from 'vue'
+import { onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 
+import HilosEditNotice from '../HilosEditNotice.vue'
 import HilosFormError from '../HilosFormError.vue'
 import HilosModal from '../HilosModal.vue'
 import LoadingButton from '../LoadingButton.vue'
-import { useTrackedAction } from '../useTrackedAction.js'
+import { useLookOnly } from '../hilosAdminViewMode.js'
+import { useSignal } from '../useSignal.js'
+import { useTrackedAction, type TrackedAction } from '../useTrackedAction.js'
 import HilosSessionRow from './HilosSessionRow.vue'
 
 const props = defineProps<{
@@ -20,26 +24,44 @@ const props = defineProps<{
 }>()
 
 const expanded = ref<ReadonlySet<number>>(new Set())
-const endingSessionId = ref<number | null>(null)
-const endOthersOpen = ref(false)
-const endAction = useTrackedAction()
-const endOthersAction = useTrackedAction()
-const selectedSession = computed(() =>
-  props.sessions.find((session) => session.id === endingSessionId.value),
+const { locked } = useLookOnly()
+const sessionsSource = createSignal(props.sessions)
+watch(
+  () => props.sessions,
+  (sessions) => sessionsSource.set(sessions),
+  { flush: 'sync' },
 )
-const endError = computed(() =>
-  selectedSession.value === undefined
-    ? 'This session has already ended'
-    : endAction.error.value,
-)
-const endBusy = computed(() => endAction.busy.value)
-const endOthersBusy = computed(() => endOthersAction.busy.value)
-const endableCount = computed(() => endableProfileSessionCount(props.sessions))
-const endOthersError = computed(() =>
-  endableCount.value === 0
-    ? 'Your other sessions have already ended'
-    : endOthersAction.error.value,
-)
+const { endSession, endOtherSessions, endableCount } =
+  createHilosProfileSessionEndWindows(
+    {
+      endSession: (id) => props.actions.endSession(id),
+      endOtherSessions: () => props.actions.endOtherSessions(),
+    },
+    { sessions: sessionsSource },
+  )
+
+const endOpen = useSignal(endSession.openState)
+const endingSessionId = useSignal(endSession.target)
+const endNotice = useSignal(endSession.notice)
+const endBusy = useSignal(endSession.saving)
+const endAvailable = useSignal(endSession.submitAvailable)
+const endAction = shallowRef<TrackedAction | null>(null)
+
+const endOthersOpen = useSignal(endOtherSessions.openState)
+const endOthersNotice = useSignal(endOtherSessions.notice)
+const endOthersBusy = useSignal(endOtherSessions.saving)
+const endOthersAvailable = useSignal(endOtherSessions.submitAvailable)
+const endOthersAction = shallowRef<TrackedAction | null>(null)
+const otherSessionCount = useSignal(endableCount)
+
+onMounted(() => {
+  endSession.start()
+  endOtherSessions.start()
+})
+onBeforeUnmount(() => {
+  endSession.dispose()
+  endOtherSessions.dispose()
+})
 
 function toggleTabs(sessionId: number): void {
   const next = new Set(expanded.value)
@@ -52,32 +74,33 @@ function toggleTabs(sessionId: number): void {
 }
 
 function openEnd(sessionId: number): void {
-  endAction.clearError()
-  endingSessionId.value = sessionId
+  if (!endSession.open(sessionId)) return
+  const action = useTrackedAction({
+    isCurrent: () => endAction.value === action && endSession.openState.get(),
+  })
+  endAction.value = action
 }
 
-async function confirmEnd(): Promise<void> {
-  const session = selectedSession.value
-  if (session === undefined) {
-    return
-  }
-  if (await endAction.run(props.actions.endSession(session.id))) {
-    endingSessionId.value = null
-  }
+function confirmEnd(): void {
+  const action = endAction.value
+  if (action === null || locked.value || !endSession.canSubmit.get()) return
+  void endSession.submit(action.run)
 }
 
 function openEndOthers(): void {
-  endOthersAction.clearError()
-  endOthersOpen.value = true
+  if (!endOtherSessions.open()) return
+  const action = useTrackedAction({
+    isCurrent: () =>
+      endOthersAction.value === action && endOtherSessions.openState.get(),
+  })
+  endOthersAction.value = action
 }
 
-async function confirmEndOthers(): Promise<void> {
-  if (endableCount.value === 0) {
+function confirmEndOthers(): void {
+  const action = endOthersAction.value
+  if (action === null || locked.value || !endOtherSessions.canSubmit.get())
     return
-  }
-  if (await endOthersAction.run(props.actions.endOtherSessions())) {
-    endOthersOpen.value = false
-  }
+  void endOtherSessions.submit(action.run)
 }
 </script>
 
@@ -131,7 +154,7 @@ async function confirmEndOthers(): Promise<void> {
     <button
       type="button"
       class="btn btn-outline-danger btn-sm mt-3"
-      :disabled="endableCount === 0"
+      :disabled="otherSessionCount === 0"
       data-id="profile-sessions-end-others"
       @click="openEndOthers"
     >
@@ -139,11 +162,11 @@ async function confirmEndOthers(): Promise<void> {
     </button>
 
     <HilosModal
-      :model-value="endingSessionId !== null"
+      :model-value="endOpen"
       :title="`End session #${endingSessionId ?? ''}`"
       :busy="endBusy"
       initial-focus="dialog"
-      @update:model-value="endingSessionId = $event ? endingSessionId : null"
+      @update:model-value="$event || endSession.close()"
     >
       <p>
         Tabs of this session lose the account at once: where an account is
@@ -151,9 +174,14 @@ async function confirmEndOthers(): Promise<void> {
       </p>
       <p>Your other sessions are not touched.</p>
       <HilosFormError
-        :message="endError"
+        :message="endAction?.error.value ?? null"
         data-id="profile-session-end-error"
         announce
+      />
+      <HilosEditNotice
+        :kind="endNotice?.kind ?? null"
+        :text="endNotice?.text ?? ''"
+        data-id="profile-session-end-notice"
       />
       <template #actions="{ requestClose }">
         <button
@@ -167,7 +195,7 @@ async function confirmEndOthers(): Promise<void> {
         <LoadingButton
           class="btn-danger"
           :loading="endBusy"
-          :disabled="selectedSession === undefined"
+          :disabled="!endAvailable"
           data-id="profile-session-end-confirm"
           @click="confirmEnd"
         >
@@ -181,12 +209,12 @@ async function confirmEndOthers(): Promise<void> {
       title="Sign out everywhere else"
       :busy="endOthersBusy"
       initial-focus="dialog"
-      @update:model-value="endOthersOpen = $event"
+      @update:model-value="$event || endOtherSessions.close()"
     >
       <p>
         Other sessions that will end:
         <strong data-id="profile-sessions-end-others-count">{{
-          endableCount
+          otherSessionCount
         }}</strong
         >.
       </p>
@@ -196,9 +224,14 @@ async function confirmEndOthers(): Promise<void> {
       </p>
       <p>This session stays signed in.</p>
       <HilosFormError
-        :message="endOthersError"
+        :message="endOthersAction?.error.value ?? null"
         data-id="profile-sessions-end-others-error"
         announce
+      />
+      <HilosEditNotice
+        :kind="endOthersNotice?.kind ?? null"
+        :text="endOthersNotice?.text ?? ''"
+        data-id="profile-sessions-end-others-notice"
       />
       <template #actions="{ requestClose }">
         <button
@@ -212,7 +245,7 @@ async function confirmEndOthers(): Promise<void> {
         <LoadingButton
           class="btn-danger"
           :loading="endOthersBusy"
-          :disabled="endableCount === 0"
+          :disabled="!endOthersAvailable"
           data-id="profile-sessions-end-others-confirm"
           @click="confirmEndOthers"
         >

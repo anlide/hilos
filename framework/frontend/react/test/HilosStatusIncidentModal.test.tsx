@@ -10,6 +10,7 @@ import {
   hilosToasts,
 } from '@hilos/core/base'
 
+import { registerStatusIncidentPublicationCases } from '../../test-support/statusIncidentPublicationCases.js'
 import { HilosStatusPage } from '../src/admin/status/HilosStatusPage.js'
 import { incident, overview, statusHarness } from './statusFixtures.js'
 
@@ -76,6 +77,19 @@ async function answer(
 }
 
 describe('HilosStatusIncidentModal with real modal and LoadingButton', () => {
+  registerStatusIncidentPublicationCases({ it, expect }, incident(), () => {
+    const h = page()
+    return {
+      sent: h.sent,
+      reply: h.reply,
+      setIncidents: (incidents) => h.setOverview(overview({ incidents })),
+      async change(change) {
+        act(change)
+        await settled()
+      },
+    }
+  })
+
   it.each([
     [
       'cancel-publication',
@@ -213,7 +227,7 @@ describe('HilosStatusIncidentModal with real modal and LoadingButton', () => {
     expect(sent).toEqual([])
   })
 
-  it('keeps a newly suppressed or published target open with an explicit reason', () => {
+  it('keeps the original suppression reason after a later publication update', () => {
     const { setOverview, sent } = page()
     fireEvent.click(get('hilos-status-publish-now-11'))
     for (const change of [
@@ -221,8 +235,8 @@ describe('HilosStatusIncidentModal with real modal and LoadingButton', () => {
       { publishedAt: 1800000000000 },
     ]) {
       setOverview(overview({ incidents: [incident(change)] }))
-      expect(get('hilos-status-incident-blocked').textContent).toMatch(
-        /Publication was canceled|already published/,
+      expect(get('hilos-status-incident-blocked').textContent?.trim()).toBe(
+        'Publication was canceled for this incident.',
       )
       expect(confirmButton().disabled).toBe(true)
       fireEvent.submit(get('hilos-status-incident-form'))

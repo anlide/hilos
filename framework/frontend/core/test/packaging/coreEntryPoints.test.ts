@@ -3,6 +3,7 @@ import { dirname, join, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import ts from 'typescript'
 import { describe, expect, expectTypeOf, it } from 'vitest'
+import * as initialBundleBudget from '../../bin/initial-bundle-budget.mjs'
 import * as analytics from '../../src/admin/analytics/index.js'
 import * as analyticsOverview from '../../src/admin/analytics/hilosAnalyticsOverview.js'
 import * as analyticsPeople from '../../src/admin/analytics/hilosAnalyticsPeople.js'
@@ -91,6 +92,7 @@ import * as popupEffects from '../../src/dom/popupEffects.js'
 import * as tableFocusReturn from '../../src/dom/tableFocusReturn.js'
 import { HilosConnection } from '../../src/connection/HilosConnection.js'
 import * as publicStatus from '../../src/status/index.js'
+import * as testing from '../../src/testing/index.js'
 import * as dateTimePicker from '../../src/primitives/dateTimePicker.js'
 import * as dateTimePickerFactors from '../../src/primitives/dateTimePickerFactors.js'
 import * as notificationPreferences from '../../src/notifications/notificationPreferences.js'
@@ -100,6 +102,7 @@ import * as accountDeletion from '../../src/profile/accountDeletion.js'
 import * as timeZonePicker from '../../src/timeZone/timeZonePicker.js'
 import * as profileNameState from '../../src/profile/profileNameState.js'
 import * as profileRenameMemory from '../../src/profile/profileRenameMemory.js'
+import * as profileSessions from '../../src/profile/profileSessions.js'
 import * as routedPages from '../../src/routing/routedPages.js'
 import * as legalAgreements from '../../src/legal/legalAgreements.js'
 import * as legalDocumentLabel from '../../src/legal/legalDocumentLabel.js'
@@ -196,8 +199,17 @@ const legalOverviewTypes = ['HilosLegalOverview']
 /** The shared revision reader belongs only to the lazy Legal section. */
 const legalRevisionValues = ['createHilosLegalRevision']
 /** The card's sessions controller belongs only to the lazy Users section. */
-const userSessionsValues = ['createHilosUserSessions']
-const userSessionsTypes = ['HilosUserSession', 'HilosUserSessions']
+const userSessionsValues = [
+  'createHilosUserSessionEndWindows',
+  'createHilosUserSessions',
+] as const
+const userSessionsTypes = [
+  'HilosUserSession',
+  'HilosUserSessionEndTarget',
+  'HilosUserSessionEndWindows',
+  'HilosUserSessions',
+  'HilosUserSessionsEndAllTarget',
+]
 /** The distinct open-session field belongs only to the lazy Users section. */
 const userRowValues = ['USER_OPEN_SESSION_COUNT_FIELD']
 /** The page head's tab links resolver, shared by the base. */
@@ -357,6 +369,11 @@ const timeZonePickerTypes = ['HilosTimeZonePicker', 'HilosTimeZonePickerRow']
 /** The staged profile head has one factory and type owner in base. */
 const profileHeadValues = ['createHilosProfileHeadStore']
 const profileHeadTypes = ['HilosProfileHeadStore']
+const profileSessionEndValues = ['createHilosProfileSessionEndWindows']
+const profileSessionEndTypes = [
+  'HilosProfileSessionEndWindows',
+  'HilosProfileSessionEndWindowsOptions',
+]
 /** The held name snapshot has one eager owner, shared by base. */
 const profileNameStateValues = [
   'bindProfileNameState',
@@ -1105,6 +1122,23 @@ describe('core public entries', () => {
     expectTypeOf<users.HilosUserLifecycleWindowTarget>().toEqualTypeOf<userLifecycleWindow.HilosUserLifecycleWindowTarget>()
   })
 
+  it('exports the Users session controllers only from the lazy Users entry', () => {
+    const entries = {
+      ...publicEntries,
+      './build/initial-bundle-budget': initialBundleBudget,
+      './testing': testing,
+    }
+    for (const name of userSessionsValues) {
+      expect(users, name).toHaveProperty(name)
+      expect(users[name], name).toBe(userSessions[name])
+      for (const [entry, api] of Object.entries(entries)) {
+        if (entry !== './admin/users') {
+          expect(api, `${entry}:${name}`).not.toHaveProperty(name)
+        }
+      }
+    }
+  })
+
   it('exports the local dependency controller from one implementation in base', () => {
     expect(base.createHilosLicenseDependencies).toBe(
       licenseDependencies.createHilosLicenseDependencies,
@@ -1381,14 +1415,6 @@ describe('core public entries', () => {
         ) {
           expect(base, name).not.toHaveProperty(name)
           expect(value, name).toBe(legalModel[name as keyof typeof legalModel])
-        } else if (
-          entry === './admin/users' &&
-          userSessionsValues.includes(name)
-        ) {
-          expect(base, name).not.toHaveProperty(name)
-          expect(value, name).toBe(
-            userSessions[name as keyof typeof userSessions],
-          )
         } else if (entry === './admin/users' && userRowValues.includes(name)) {
           expect(base, name).not.toHaveProperty(name)
           expect(value, name).toBe(userRows[name as keyof typeof userRows])
@@ -1639,6 +1665,7 @@ describe('core public entries', () => {
       ...accessLossValues,
       ...timeZonePickerValues,
       ...profileHeadValues,
+      ...profileSessionEndValues,
       ...profileNameStateValues,
       ...profileRenameMemoryValues,
       ...tableTextValues,
@@ -1661,6 +1688,9 @@ describe('core public entries', () => {
       profileHead.createHilosProfileHeadStore,
     )
     expectTypeOf<base.HilosProfileHeadStore>().toEqualTypeOf<profileHead.HilosProfileHeadStore>()
+    expect(base.createHilosProfileSessionEndWindows).toBe(
+      profileSessions.createHilosProfileSessionEndWindows,
+    )
     for (const name of profileNameStateValues) {
       const owner: Record<string, unknown> = profileNameState
       expect((base as Record<string, unknown>)[name], name).toBe(owner[name])
@@ -1833,8 +1863,14 @@ describe('core public entries', () => {
           `admin/${section.replace('change-log', 'changeLog')}/index.ts`,
       ),
     )
+    const nonRuntimeEntries = [
+      '../bin/initial-bundle-budget.d.mts',
+      'testing/index.ts',
+    ]
     const program = ts.createProgram(
-      entries.map((entry) => join(sourceRoot, entry)),
+      [...entries, ...nonRuntimeEntries].map((entry) =>
+        join(sourceRoot, entry),
+      ),
       {
         module: ts.ModuleKind.ESNext,
         moduleResolution: ts.ModuleResolutionKind.Bundler,
@@ -1886,6 +1922,8 @@ describe('core public entries', () => {
       ...timeZonePickerValues,
       ...profileHeadTypes,
       ...profileHeadValues,
+      ...profileSessionEndTypes,
+      ...profileSessionEndValues,
       ...profileNameStateTypes,
       ...profileNameStateValues,
       ...profileRenameMemoryTypes,
@@ -1997,6 +2035,13 @@ describe('core public entries', () => {
     for (const name of [...profileHeadValues, ...profileHeadTypes]) {
       expect(baseExports.get(name), name).toBe(profileHeadExports.get(name))
     }
+    const profileSessionExports = exportsOf('profile/profileSessions.ts')
+    for (const name of [
+      ...profileSessionEndValues,
+      ...profileSessionEndTypes,
+    ]) {
+      expect(baseExports.get(name), name).toBe(profileSessionExports.get(name))
+    }
     const nameStateExports = exportsOf('profile/profileNameState.ts')
     for (const name of [...profileNameStateValues, ...profileNameStateTypes]) {
       expect(baseExports.get(name), name).toBe(nameStateExports.get(name))
@@ -2081,8 +2126,21 @@ describe('core public entries', () => {
     const legalOverviewExports = exportsOf('admin/legal/hilosLegalOverview.ts')
     const legalOverviewNames = [...legalOverviewValues, ...legalOverviewTypes]
     const legalRevisionExports = exportsOf('admin/legal/hilosLegal.ts')
+    const usersEntry = 'admin/users/index.ts'
+    const usersExports = exportsOf(usersEntry)
     const userSessionsExports = exportsOf('admin/users/hilosUserSessions.ts')
     const userSessionsNames = [...userSessionsValues, ...userSessionsTypes]
+    for (const name of userSessionsNames) {
+      expect(usersExports.has(name), name).toBe(true)
+      expect(usersExports.get(name), name).toBe(userSessionsExports.get(name))
+    }
+    for (const entry of [...entries, ...nonRuntimeEntries]) {
+      if (entry === usersEntry) continue
+      const exported = exportsOf(entry)
+      for (const name of userSessionsNames) {
+        expect(exported.has(name), `${entry}:${name}`).toBe(false)
+      }
+    }
     const userRowExports = exportsOf('admin/users/hilosUsers.ts')
     const daemonClockExports = exportsOf('admin/daemon/hilosDaemonNode.ts')
     const daemonClockNames = [...daemonClockValues, ...daemonClockTypes]
@@ -2328,12 +2386,6 @@ describe('core public entries', () => {
           expect(symbol, `${entry}:${name}`).toBe(
             legalRevisionExports.get(name),
           )
-        } else if (
-          entry === 'admin/users/index.ts' &&
-          userSessionsNames.includes(name)
-        ) {
-          expect(baseExports.has(name), name).toBe(false)
-          expect(symbol, `${entry}:${name}`).toBe(userSessionsExports.get(name))
         } else if (
           entry === 'admin/users/index.ts' &&
           userRowValues.includes(name)

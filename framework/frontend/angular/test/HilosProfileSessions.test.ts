@@ -4,16 +4,21 @@ import {
   ActionError,
   createSignal,
   formatProfileDateTime,
+  hilosTimeZone,
+  hilosToasts,
+  PROFILE_SESSIONS_END_OTHERS_ACTION,
   type ActionHandle,
   type HilosProfileSession,
   type HilosProfileSessionActions,
+  type ModalController,
 } from '@hilos/core/base'
-import { hilosTimeZone, type ModalController } from '@hilos/core/base'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   bindReader,
   type ReaderFixture,
 } from '../../core/test/format/readerFixture.js'
+import { turnThePage } from '../../test-support/pageTurnFixtures.js'
+import { registerProfileSessionEndCases } from '../../test-support/profileSessionEndCases.js'
 import { HilosProfileSessions } from '../src/profile/HilosProfileSessions.js'
 import { HilosModal } from '../src/HilosModal.js'
 import {
@@ -37,11 +42,13 @@ afterEach(() => {
     readerBinding = null
   }
   vi.restoreAllMocks()
+  hilosToasts.clear()
   document.body.innerHTML = ''
   document.body.classList.remove('modal-open')
 })
 
 async function settle(fixture: ComponentFixture<unknown>): Promise<void> {
+  await flush(fixture)
   await fixture.whenStable()
   fixture.detectChanges()
 }
@@ -142,12 +149,19 @@ function setup(
     endSession,
     endOtherSessions,
   }
+  const fixture = mountSessions(initialSessions, actions)
+  return { actions, endOtherSessions, endSession, fixture }
+}
+
+function mountSessions(
+  sessions: readonly HilosProfileSession[],
+  actions: HilosProfileSessionActions,
+): ComponentFixture<HilosProfileSessions> {
   const fixture = TestBed.createComponent(HilosProfileSessions)
-  fixture.componentRef.setInput('sessions', initialSessions)
+  fixture.componentRef.setInput('sessions', sessions)
   fixture.componentRef.setInput('actions', actions)
   fixture.detectChanges()
-
-  return { actions, endOtherSessions, endSession, fixture }
+  return fixture
 }
 
 async function open(fixture: ComponentFixture<unknown>): Promise<void> {
@@ -172,6 +186,94 @@ function attemptClose(
 }
 
 describe('HilosProfileSessions (Angular)', () => {
+  registerProfileSessionEndCases(
+    { it, expect, vi },
+    {
+      current: makeSession(1, { current: true }),
+      impersonated: makeSession(2, { impersonated: true }),
+      other: makeSession(3),
+      another: makeSession(4),
+    },
+    (sessions, actions) => {
+      const fixture = mountSessions(sessions, actions)
+      return {
+        async change(change) {
+          change()
+          await settle(fixture)
+        },
+        async setSessions(sessions) {
+          fixture.componentRef.setInput('sessions', sessions)
+          await settle(fixture)
+        },
+      }
+    },
+  )
+
+  it.each([
+    {
+      opener: 'profile-session-revoke',
+      prefix: 'profile-session-end',
+      outcome: 'success',
+    },
+    {
+      opener: 'profile-sessions-end-others',
+      prefix: 'profile-sessions-end-others',
+      outcome: 'refusal',
+    },
+  ])(
+    'keeps the reopened $prefix dialog after a late $outcome reply',
+    async ({ opener, prefix, outcome }) => {
+      const refusal = 'Try again later'
+      let finish!: () => void
+      const pending = new Promise((resolve, reject) => {
+        finish = () => {
+          if (outcome === 'success') resolve({})
+          else
+            reject(
+              new ActionError(
+                PROFILE_SESSIONS_END_OTHERS_ACTION,
+                'fail',
+                refusal,
+              ),
+            )
+        }
+      })
+      const { endSession, endOtherSessions, fixture } = setup(
+        undefined,
+        () => pending,
+        () => pending,
+      )
+      byId(opener).click()
+      await settle(fixture)
+      byId(`${prefix}-confirm`).click()
+      await settle(fixture)
+      expect(
+        endSession.mock.calls.length + endOtherSessions.mock.calls.length,
+      ).toBe(1)
+      expect(byId(`${prefix}-confirm`).getAttribute('aria-busy')).toBe('true')
+
+      turnThePage()
+      await settle(fixture)
+      expect(document.querySelector('[role="dialog"]')).toBeNull()
+      byId(opener).click()
+      await settle(fixture)
+      const dialog = byId('modal')
+      const confirm = byId(`${prefix}-confirm`)
+      expect(confirm.getAttribute('aria-busy')).toBeNull()
+
+      finish()
+      await settle(fixture)
+      expect(byId('modal')).toBe(dialog)
+      expect(confirm.matches(':disabled')).toBe(false)
+      expect(byId(`${prefix}-error-slot`).textContent?.trim()).toBe('')
+      if (outcome === 'refusal') {
+        expect(hilosToasts.toasts.get()).toContainEqual(
+          expect.objectContaining({ severity: 'error', message: refusal }),
+        )
+      }
+    },
+  )
+
   it('formats a live tab directly from epoch milliseconds', async () => {
     const { fixture } = setup([
       {
@@ -353,39 +455,6 @@ describe('HilosProfileSessions (Angular)', () => {
     )
   })
 
-  it('reactively updates count under the open modal and disables confirm when all other sessions end', async () => {
-    const { actions, fixture } = setup()
-    await open(fixture)
-    expect(byId('profile-sessions-end-others-count').textContent?.trim()).toBe(
-      '1',
-    )
-
-    fixture.componentRef.setInput('sessions', [
-      makeSession(1, { current: true }),
-      makeSession(2),
-      makeSession(3),
-    ])
-    await settle(fixture)
-    expect(byId('profile-sessions-end-others-count').textContent?.trim()).toBe(
-      '2',
-    )
-
-    fixture.componentRef.setInput('sessions', [
-      makeSession(1, { current: true }),
-    ])
-    await settle(fixture)
-    expect(byId('profile-sessions-end-others-count').textContent?.trim()).toBe(
-      '0',
-    )
-    expect(byId('profile-sessions-end-others-error').textContent).toContain(
-      'Your other sessions have already ended',
-    )
-    expect(
-      byId('profile-sessions-end-others-confirm').hasAttribute('disabled'),
-    ).toBe(true)
-    expect(actions.endOtherSessions).not.toHaveBeenCalled()
-  })
-
   it('calls endOtherSessions once on Sign out and closes modal on success', async () => {
     const { endOtherSessions, fixture } = setup()
     await open(fixture)
@@ -424,8 +493,13 @@ describe('HilosProfileSessions (Angular)', () => {
         : 'profile-sessions-end-others-confirm'
       const confirm = byId(confirmId) as HTMLButtonElement
       confirm.click()
+      // Escape reaches the dialog before Angular applies its busy input.
+      dialog.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }),
+      )
       await flush(fixture)
 
+      expect(document.querySelector('[data-id="modal"]')).toBe(dialog)
       expect(body.matches(':disabled')).toBe(true)
       expect(cancel.matches(':disabled')).toBe(true)
       expect(byId('modal-close').matches(':disabled')).toBe(true)
@@ -621,9 +695,12 @@ describe('HilosProfileSessions (Angular)', () => {
     expect(byId('profile-session-end-error-slot')).toBe(slot)
   })
 
-  it('closes modal on Cancel without calling endOtherSessions', async () => {
+  it('returns focus to the opener on Cancel without calling endOtherSessions', async () => {
     const { endOtherSessions, fixture } = setup()
+    const opener = byId('profile-sessions-end-others')
+    opener.focus()
     await open(fixture)
+    expect(document.activeElement).toBe(byId('modal'))
 
     const cancel = document.querySelector<HTMLButtonElement>(
       '.modal.show .modal-footer .btn-secondary',
@@ -635,6 +712,7 @@ describe('HilosProfileSessions (Angular)', () => {
     expect(
       document.querySelector('[data-id="profile-sessions-end-others-confirm"]'),
     ).toBeNull()
+    expect(document.activeElement).toBe(opener)
     expect(endOtherSessions).not.toHaveBeenCalled()
   })
 

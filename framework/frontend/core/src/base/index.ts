@@ -738,6 +738,7 @@ export {
 } from '../profile/accountDeletion.js'
 export {
   createHilosProfileSessionActions,
+  createHilosProfileSessionEndWindows,
   endableProfileSessionCount,
   formatProfileDateTime,
   PROFILE_SESSION_BROWSER_TIME_ZONE_FIELD,
@@ -758,6 +759,8 @@ export {
   type HilosProfileSession,
   type HilosProfileSessionActionContext,
   type HilosProfileSessionActions,
+  type HilosProfileSessionEndWindows,
+  type HilosProfileSessionEndWindowsOptions,
   type HilosProfileSessionSource,
   type HilosProfileSessionTab,
 } from '../profile/profileSessions.js'

@@ -1,15 +1,20 @@
 import {
-  endableProfileSessionCount,
+  computedSignal,
+  createHilosProfileSessionEndWindows,
+  createSignal,
   formatProfileDateTime,
   type HilosProfileSession,
   type HilosProfileSessionActions,
+  type HilosProfileSessionEndWindows,
   hilosReaderDisplay,
 } from '@hilos/core/base'
-import { useState } from 'react'
+import { useLayoutEffect, useState } from 'react'
 
+import { HilosEditNotice } from '../HilosEditNotice.js'
 import { HilosFormError } from '../HilosFormError.js'
 import { HilosModal } from '../HilosModal.js'
 import { LoadingButton } from '../LoadingButton.js'
+import { useLookOnly } from '../hilosLookOnly.js'
 import { useSignal } from '../useSignal.js'
 import { useTrackedAction } from '../useTrackedAction.js'
 
@@ -39,22 +44,37 @@ export function HilosProfileSessions({
 }: HilosProfileSessionsProps) {
   useSignal(hilosReaderDisplay)
   const [expanded, setExpanded] = useState<ReadonlySet<number>>(new Set())
-  const [endingSessionId, setEndingSessionId] = useState<number | null>(null)
-  const [endOthersOpen, setEndOthersOpen] = useState(false)
-  const endAction = useTrackedAction()
-  const endOthersAction = useTrackedAction()
-  const selectedSession = sessions.find(
-    (session) => session.id === endingSessionId,
+  const [source] = useState(() => createSignal({ sessions, actions }))
+  const [{ endSession, endOtherSessions, endableCount }] = useState(() =>
+    createHilosProfileSessionEndWindows(
+      {
+        endSession: (id) => source.get().actions.endSession(id),
+        endOtherSessions: () => source.get().actions.endOtherSessions(),
+      },
+      { sessions: computedSignal(() => source.get().sessions) },
+    ),
   )
-  const endError =
-    selectedSession === undefined
-      ? 'This session has already ended'
-      : endAction.error
-  const endableCount = endableProfileSessionCount(sessions)
-  const endOthersError =
-    endableCount === 0
-      ? 'Your other sessions have already ended'
-      : endOthersAction.error
+  const [endOpening] = useState(() => createSignal(0))
+  const [endOthersOpening] = useState(() => createSignal(0))
+  const endGeneration = useSignal(endOpening)
+  const endOthersGeneration = useSignal(endOthersOpening)
+  const endOpen = useSignal(endSession.openState)
+  const endOthersOpen = useSignal(endOtherSessions.openState)
+  const endingSessionId = useSignal(endSession.target)
+  const otherSessionCount = useSignal(endableCount)
+
+  useLayoutEffect(() => {
+    source.set({ sessions, actions })
+  }, [source, sessions, actions])
+
+  useLayoutEffect(() => {
+    endSession.start()
+    endOtherSessions.start()
+    return () => {
+      endSession.dispose()
+      endOtherSessions.dispose()
+    }
+  }, [endSession, endOtherSessions])
 
   function toggleTabs(sessionId: number): void {
     const next = new Set(expanded)
@@ -66,26 +86,15 @@ export function HilosProfileSessions({
     setExpanded(next)
   }
 
+  function openEnd(sessionId: number): void {
+    if (endSession.open(sessionId)) {
+      endOpening.set(endOpening.get() + 1)
+    }
+  }
+
   function openEndOthers(): void {
-    endOthersAction.clearError()
-    setEndOthersOpen(true)
-  }
-
-  async function confirmEnd(): Promise<void> {
-    if (selectedSession === undefined) {
-      return
-    }
-    if (await endAction.run(actions.endSession(selectedSession.id))) {
-      setEndingSessionId(null)
-    }
-  }
-
-  async function confirmEndOthers(): Promise<void> {
-    if (endableCount === 0) {
-      return
-    }
-    if (await endOthersAction.run(actions.endOtherSessions())) {
-      setEndOthersOpen(false)
+    if (endOtherSessions.open()) {
+      endOthersOpening.set(endOthersOpening.get() + 1)
     }
   }
 
@@ -176,10 +185,7 @@ export function HilosProfileSessions({
                     type="button"
                     className="btn btn-outline-danger btn-sm"
                     data-id="profile-session-revoke"
-                    onClick={() => {
-                      endAction.clearError()
-                      setEndingSessionId(session.id)
-                    }}
+                    onClick={() => openEnd(session.id)}
                   >
                     Revoke
                   </button>
@@ -236,99 +242,168 @@ export function HilosProfileSessions({
       <button
         type="button"
         className="btn btn-outline-danger btn-sm mt-3"
-        disabled={endableCount === 0}
+        disabled={otherSessionCount === 0}
         data-id="profile-sessions-end-others"
         onClick={openEndOthers}
       >
         Sign out everywhere else
       </button>
 
-      <HilosModal
-        open={endingSessionId !== null}
-        title={`End session #${endingSessionId ?? ''}`}
-        initialFocus="dialog"
-        onClose={() => setEndingSessionId(null)}
-        busy={endAction.busy}
-        actions={(args) => (
-          <>
-            <button
-              type="button"
-              className="btn btn-secondary"
-              disabled={endAction.busy}
-              onClick={args.requestClose}
-            >
-              Cancel
-            </button>
-            <LoadingButton
-              className="btn-danger"
-              loading={endAction.busy}
-              disabled={selectedSession === undefined}
-              data-id="profile-session-end-confirm"
-              onClick={() => void confirmEnd()}
-            >
-              End
-            </LoadingButton>
-          </>
-        )}
-      >
-        <p>
-          Tabs of this session lose the account at once: where an account is
-          needed, the sign-in form takes the place of the content.
-        </p>
-        <p>Your other sessions are not touched.</p>
-        <HilosFormError
-          message={endError}
-          dataId="profile-session-end-error"
-          announce
+      {endOpen && endingSessionId !== null && (
+        <ProfileSessionEndDialog
+          key={endGeneration}
+          end={endSession}
+          sessionId={endingSessionId}
+          isCurrent={() =>
+            endOpening.get() === endGeneration && endSession.openState.get()
+          }
         />
-      </HilosModal>
-
-      <HilosModal
-        open={endOthersOpen}
-        title="Sign out everywhere else"
-        initialFocus="dialog"
-        onClose={() => setEndOthersOpen(false)}
-        busy={endOthersAction.busy}
-        actions={(args) => (
-          <>
-            <button
-              type="button"
-              className="btn btn-secondary"
-              disabled={endOthersAction.busy}
-              onClick={args.requestClose}
-            >
-              Cancel
-            </button>
-            <LoadingButton
-              className="btn-danger"
-              loading={endOthersAction.busy}
-              disabled={endableCount === 0}
-              data-id="profile-sessions-end-others-confirm"
-              onClick={() => void confirmEndOthers()}
-            >
-              Sign out
-            </LoadingButton>
-          </>
-        )}
-      >
-        <p>
-          Other sessions that will end:{' '}
-          <strong data-id="profile-sessions-end-others-count">
-            {endableCount}
-          </strong>
-          .
-        </p>
-        <p>
-          Their tabs lose the account at once: where an account is needed, the
-          sign-in form takes the place of the content.
-        </p>
-        <p>This session stays signed in.</p>
-        <HilosFormError
-          message={endOthersError}
-          dataId="profile-sessions-end-others-error"
-          announce
+      )}
+      {endOthersOpen && (
+        <ProfileSessionEndOthersDialog
+          key={endOthersGeneration}
+          end={endOtherSessions}
+          count={otherSessionCount}
+          isCurrent={() =>
+            endOthersOpening.get() === endOthersGeneration &&
+            endOtherSessions.openState.get()
+          }
         />
-      </HilosModal>
+      )}
     </section>
+  )
+}
+
+function ProfileSessionEndDialog({
+  end,
+  sessionId,
+  isCurrent,
+}: {
+  end: HilosProfileSessionEndWindows['endSession']
+  sessionId: number
+  isCurrent: () => boolean
+}) {
+  const saving = useSignal(end.saving)
+  const available = useSignal(end.submitAvailable)
+  const notice = useSignal(end.notice)
+  const { locked } = useLookOnly()
+  const action = useTrackedAction({ isCurrent })
+
+  return (
+    <HilosModal
+      open
+      title={`End session #${sessionId}`}
+      initialFocus="dialog"
+      onClose={end.close}
+      busy={saving}
+      actions={({ requestClose }) => (
+        <>
+          <button
+            type="button"
+            className="btn btn-secondary"
+            disabled={saving}
+            onClick={requestClose}
+          >
+            Cancel
+          </button>
+          <LoadingButton
+            className="btn-danger"
+            loading={saving}
+            disabled={!available}
+            data-id="profile-session-end-confirm"
+            onClick={() => {
+              if (!locked && end.canSubmit.get()) void end.submit(action.run)
+            }}
+          >
+            End
+          </LoadingButton>
+        </>
+      )}
+    >
+      <p>
+        Tabs of this session lose the account at once: where an account is
+        needed, the sign-in form takes the place of the content.
+      </p>
+      <p>Your other sessions are not touched.</p>
+      <HilosFormError
+        message={action.error}
+        dataId="profile-session-end-error"
+        announce
+      />
+      <HilosEditNotice
+        kind={notice?.kind ?? null}
+        text={notice?.text ?? ''}
+        dataId="profile-session-end-notice"
+      />
+    </HilosModal>
+  )
+}
+
+function ProfileSessionEndOthersDialog({
+  end,
+  count,
+  isCurrent,
+}: {
+  end: HilosProfileSessionEndWindows['endOtherSessions']
+  count: number
+  isCurrent: () => boolean
+}) {
+  const saving = useSignal(end.saving)
+  const available = useSignal(end.submitAvailable)
+  const notice = useSignal(end.notice)
+  const { locked } = useLookOnly()
+  const action = useTrackedAction({ isCurrent })
+
+  return (
+    <HilosModal
+      open
+      title="Sign out everywhere else"
+      initialFocus="dialog"
+      onClose={end.close}
+      busy={saving}
+      actions={({ requestClose }) => (
+        <>
+          <button
+            type="button"
+            className="btn btn-secondary"
+            disabled={saving}
+            onClick={requestClose}
+          >
+            Cancel
+          </button>
+          <LoadingButton
+            className="btn-danger"
+            loading={saving}
+            disabled={!available}
+            data-id="profile-sessions-end-others-confirm"
+            onClick={() => {
+              if (!locked && end.canSubmit.get()) void end.submit(action.run)
+            }}
+          >
+            Sign out
+          </LoadingButton>
+        </>
+      )}
+    >
+      <p>
+        Other sessions that will end:{' '}
+        <strong data-id="profile-sessions-end-others-count">{count}</strong>.
+      </p>
+      <p>
+        Their tabs lose the account at once: where an account is needed, the
+        sign-in form takes the place of the content.
+      </p>
+      <p>This session stays signed in.</p>
+      <HilosFormError
+        message={action.error}
+        dataId="profile-sessions-end-others-error"
+        announce
+      />
+      <HilosEditNotice
+        kind={notice?.kind ?? null}
+        text={notice?.text ?? ''}
+        dataId="profile-sessions-end-others-notice"
+      />
+    </HilosModal>
   )
 }

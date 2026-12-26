@@ -4,12 +4,16 @@ import {
   ActionError,
   createSignal,
   formatProfileDateTime,
+  hilosTimeZone,
+  hilosToasts,
+  PROFILE_SESSIONS_END_OTHERS_ACTION,
   type ActionHandle,
   type HilosProfileSession,
   type HilosProfileSessionActions,
 } from '@hilos/core/base'
-import { hilosTimeZone } from '@hilos/core/base'
 import { bindReader } from '../../core/test/format/readerFixture.js'
+import { turnThePage } from '../../test-support/pageTurnFixtures.js'
+import { registerProfileSessionEndCases } from '../../test-support/profileSessionEndCases.js'
 import { HilosProfileSessions } from '../src/profile/HilosProfileSessions.js'
 import { readerTimeZone } from './readerTimeZone.js'
 
@@ -17,6 +21,7 @@ const readerTimeZoneReleases: Array<() => void> = []
 
 afterEach(() => {
   cleanup()
+  hilosToasts.clear()
   for (const release of readerTimeZoneReleases.splice(0)) release()
   document.body.innerHTML = ''
   document.body.classList.remove('modal-open')
@@ -99,6 +104,93 @@ function setup(
 }
 
 describe('HilosProfileSessions (React)', () => {
+  registerProfileSessionEndCases(
+    { it, expect, vi },
+    {
+      current: makeSession(1, { current: true }),
+      impersonated: makeSession(2, { impersonated: true }),
+      other: makeSession(3),
+      another: makeSession(4),
+    },
+    (sessions, actions) => {
+      const view = render(
+        <HilosProfileSessions sessions={sessions} actions={actions} />,
+      )
+      return {
+        async change(change) {
+          await act(async () => change())
+        },
+        async setSessions(sessions) {
+          await act(async () => {
+            view.rerender(
+              <HilosProfileSessions sessions={sessions} actions={actions} />,
+            )
+          })
+        },
+      }
+    },
+  )
+
+  it.each([
+    {
+      opener: 'profile-session-revoke',
+      prefix: 'profile-session-end',
+      outcome: 'success',
+    },
+    {
+      opener: 'profile-sessions-end-others',
+      prefix: 'profile-sessions-end-others',
+      outcome: 'refusal',
+    },
+  ])(
+    'keeps the reopened $prefix dialog after a late $outcome reply',
+    async ({ opener, prefix, outcome }) => {
+      const refusal = 'Try again later'
+      let finish!: () => void
+      const pending = new Promise((resolve, reject) => {
+        finish = () => {
+          if (outcome === 'success') resolve({})
+          else
+            reject(
+              new ActionError(
+                PROFILE_SESSIONS_END_OTHERS_ACTION,
+                'fail',
+                refusal,
+              ),
+            )
+        }
+      })
+      const { endSession, endOtherSessions } = setup(
+        undefined,
+        () => pending,
+        () => pending,
+      )
+      await act(async () => byId(opener).click())
+      await act(async () => byId(`${prefix}-confirm`).click())
+      expect(
+        endSession.mock.calls.length + endOtherSessions.mock.calls.length,
+      ).toBe(1)
+      expect(byId(`${prefix}-confirm`).getAttribute('aria-busy')).toBe('true')
+
+      await act(async () => turnThePage())
+      expect(document.querySelector('[role="dialog"]')).toBeNull()
+      await act(async () => byId(opener).click())
+      const dialog = byId('modal')
+      const confirm = byId(`${prefix}-confirm`)
+      expect(confirm.getAttribute('aria-busy')).toBeNull()
+
+      await act(async () => finish())
+      expect(byId('modal')).toBe(dialog)
+      expect(confirm.matches(':disabled')).toBe(false)
+      expect(byId(`${prefix}-error-slot`).textContent?.trim()).toBe('')
+      if (outcome === 'refusal') {
+        expect(hilosToasts.toasts.get()).toContainEqual(
+          expect.objectContaining({ severity: 'error', message: refusal }),
+        )
+      }
+    },
+  )
+
   it.each(['one', 'others'] as const)(
     'holds the %s session dialog through pending and refusal, then closes on retry success',
     async (kind) => {
@@ -185,72 +277,6 @@ describe('HilosProfileSessions (React)', () => {
       expect(cancel.matches(':disabled')).toBe(true)
       await act(async () => {
         resolve({ reply: null })
-      })
-      expect(document.querySelector('[data-id="modal"]')).toBeNull()
-    },
-  )
-
-  it.each(['one', 'others'] as const)(
-    'preserves the independent missing-session prohibition after a pending %s refusal',
-    async (kind) => {
-      let reject!: (error: unknown) => void
-      const result = () =>
-        new Promise<never>((_resolve, no) => {
-          reject = no
-        })
-      const { actions, view, endSession, endOtherSessions } = setup(
-        [makeSession(1, { current: true }), makeSession(2)],
-        result,
-        result,
-      )
-      const confirmId =
-        kind === 'one'
-          ? 'profile-session-end-confirm'
-          : 'profile-sessions-end-others-confirm'
-      const action = kind === 'one' ? endSession : endOtherSessions
-      await act(async () => {
-        fireEvent.click(
-          byId(
-            kind === 'one'
-              ? 'profile-session-revoke'
-              : 'profile-sessions-end-others',
-          ),
-        )
-      })
-      const confirm = byId(confirmId)
-      await act(async () => {
-        fireEvent.click(confirm)
-      })
-      view.rerender(
-        <HilosProfileSessions
-          sessions={[makeSession(1, { current: true })]}
-          actions={actions}
-        />,
-      )
-      await act(async () => {
-        reject(
-          new ActionError(
-            'hilos_sessions_end',
-            'fail',
-            'Session ended elsewhere',
-          ),
-        )
-      })
-      expect(byId(confirmId)).toBe(confirm)
-      expect(confirm.matches(':disabled')).toBe(true)
-      expect(byId('modal-close').matches(':disabled')).toBe(false)
-      expect(
-        document
-          .querySelector('.modal-footer .btn-secondary')!
-          .matches(':disabled'),
-      ).toBe(false)
-      await act(async () => {
-        fireEvent.click(confirm)
-        fireEvent.keyDown(confirm, { key: 'Enter' })
-      })
-      expect(action).toHaveBeenCalledTimes(1)
-      await act(async () => {
-        fireEvent.click(byId('modal-close'))
       })
       expect(document.querySelector('[data-id="modal"]')).toBeNull()
     },
@@ -578,53 +604,6 @@ describe('HilosProfileSessions (React)', () => {
     )
   })
 
-  it('reactively updates count under the open modal and disables confirm when all other sessions end', async () => {
-    const { actions, view } = setup([
-      makeSession(1, { current: true }),
-      makeSession(2),
-    ])
-    await act(async () => {
-      fireEvent.click(byId('profile-sessions-end-others'))
-    })
-    expect(byId('profile-sessions-end-others-count').textContent?.trim()).toBe(
-      '1',
-    )
-
-    await act(async () => {
-      view.rerender(
-        <HilosProfileSessions
-          sessions={[
-            makeSession(1, { current: true }),
-            makeSession(2),
-            makeSession(3),
-          ]}
-          actions={actions}
-        />,
-      )
-    })
-    expect(byId('profile-sessions-end-others-count').textContent?.trim()).toBe(
-      '2',
-    )
-
-    await act(async () => {
-      view.rerender(
-        <HilosProfileSessions
-          sessions={[makeSession(1, { current: true })]}
-          actions={actions}
-        />,
-      )
-    })
-    expect(byId('profile-sessions-end-others-count').textContent?.trim()).toBe(
-      '0',
-    )
-    expect(byId('profile-sessions-end-others-error').textContent).toContain(
-      'Your other sessions have already ended',
-    )
-    expect(
-      byId('profile-sessions-end-others-confirm').hasAttribute('disabled'),
-    ).toBe(true)
-  })
-
   it('calls endOtherSessions once on Sign out and closes modal on success', async () => {
     let resolveAction!: () => void
     const actionPromise = new Promise<{ reply: null }>((resolve) => {
@@ -818,11 +797,14 @@ describe('HilosProfileSessions (React)', () => {
     expect(byId('profile-session-end-error-slot')).toBe(slot)
   })
 
-  it('closes modal on Cancel without calling endOtherSessions', async () => {
+  it('returns focus to the opener on Cancel without calling endOtherSessions', async () => {
     const { endOtherSessions } = setup()
+    const opener = byId('profile-sessions-end-others')
+    opener.focus()
     await act(async () => {
-      fireEvent.click(byId('profile-sessions-end-others'))
+      fireEvent.click(opener)
     })
+    expect(document.activeElement).toBe(byId('modal'))
 
     const cancel = document.querySelector<HTMLButtonElement>(
       '.modal.show .modal-footer .btn-secondary',
@@ -835,6 +817,7 @@ describe('HilosProfileSessions (React)', () => {
     expect(
       document.querySelector('[data-id="profile-sessions-end-others-confirm"]'),
     ).toBeNull()
+    expect(document.activeElement).toBe(opener)
     expect(endOtherSessions).not.toHaveBeenCalled()
   })
 

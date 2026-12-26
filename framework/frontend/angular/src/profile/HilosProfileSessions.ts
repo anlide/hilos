@@ -1,29 +1,38 @@
 import {
   ChangeDetectionStrategy,
   Component,
+  DestroyRef,
   computed,
+  effect,
+  inject,
   input,
   signal,
 } from '@angular/core'
 import {
-  endableProfileSessionCount,
+  createHilosProfileSessionEndWindows,
+  createSignal,
   formatProfileDateTime,
   hilosReaderDisplay,
   type HilosProfileSession as ProfileSession,
   type HilosProfileSessionActions,
 } from '@hilos/core/base'
 
+import { injectLookOnly } from '../hilosLookOnly.js'
 import { hilosSignal } from '../hilosSignal.js'
+import { HilosEditNotice } from '../HilosEditNotice.js'
 import { HilosFormError } from '../HilosFormError.js'
 import { HilosModal } from '../HilosModal.js'
 import { LoadingButton } from '../LoadingButton.js'
-import { createHilosTrackedAction } from '../hilosTrackedAction.js'
+import {
+  createHilosTrackedAction,
+  type HilosTrackedAction,
+} from '../hilosTrackedAction.js'
 
 /** The shared session list, tab disclosure, and end-session controls. */
 @Component({
   selector: 'hilos-profile-sessions',
   changeDetection: ChangeDetectionStrategy.OnPush,
-  imports: [HilosFormError, HilosModal, LoadingButton],
+  imports: [HilosEditNotice, HilosFormError, HilosModal, LoadingButton],
   template: `
     <section aria-label="Sessions" data-id="profile-sessions">
       <p class="small text-body-secondary">
@@ -162,11 +171,12 @@ import { createHilosTrackedAction } from '../hilosTrackedAction.js'
       </button>
 
       <hilos-modal
-        [open]="endingSessionId() !== null"
-        (openChange)="$event ? null : endingSessionId.set(null)"
+        #endModal
+        [open]="endOpen()"
+        (openChange)="onConfirmationOpenChange($event, endModal, endSession)"
         [title]="endTitle()"
         initialFocus="dialog"
-        [busy]="endAction.busy()"
+        [busy]="endBusy()"
       >
         <p>
           Tabs of this session lose the account at once: where an account is
@@ -174,15 +184,20 @@ import { createHilosTrackedAction } from '../hilosTrackedAction.js'
         </p>
         <p>Your other sessions are not touched.</p>
         <hilos-form-error
-          [message]="endError()"
+          [message]="endAction()?.error() ?? null"
           dataId="profile-session-end-error"
           [announce]="true"
+        />
+        <hilos-edit-notice
+          [kind]="endNotice()?.kind ?? null"
+          [text]="endNotice()?.text ?? ''"
+          dataId="profile-session-end-notice"
         />
         <ng-template #modalActions let-requestClose="requestClose">
           <button
             type="button"
             class="btn btn-secondary"
-            [disabled]="endAction.busy()"
+            [disabled]="endBusy()"
             (click)="requestClose()"
           >
             Cancel
@@ -190,8 +205,8 @@ import { createHilosTrackedAction } from '../hilosTrackedAction.js'
           <button
             hilosLoadingButton
             class="btn-danger"
-            [loading]="endAction.busy()"
-            [disabled]="selectedSession() === undefined"
+            [loading]="endBusy()"
+            [disabled]="!endAvailable()"
             data-id="profile-session-end-confirm"
             (click)="confirmEnd()"
           >
@@ -201,11 +216,14 @@ import { createHilosTrackedAction } from '../hilosTrackedAction.js'
       </hilos-modal>
 
       <hilos-modal
+        #endOthersModal
         [open]="endOthersOpen()"
-        (openChange)="$event ? null : endOthersOpen.set(false)"
+        (openChange)="
+          onConfirmationOpenChange($event, endOthersModal, endOtherSessions)
+        "
         title="Sign out everywhere else"
         initialFocus="dialog"
-        [busy]="endOthersAction.busy()"
+        [busy]="endOthersBusy()"
       >
         <p>
           Other sessions that will end:
@@ -220,15 +238,20 @@ import { createHilosTrackedAction } from '../hilosTrackedAction.js'
         </p>
         <p>This session stays signed in.</p>
         <hilos-form-error
-          [message]="endOthersError()"
+          [message]="endOthersAction()?.error() ?? null"
           dataId="profile-sessions-end-others-error"
           [announce]="true"
+        />
+        <hilos-edit-notice
+          [kind]="endOthersNotice()?.kind ?? null"
+          [text]="endOthersNotice()?.text ?? ''"
+          dataId="profile-sessions-end-others-notice"
         />
         <ng-template #modalActions let-requestClose="requestClose">
           <button
             type="button"
             class="btn btn-secondary"
-            [disabled]="endOthersAction.busy()"
+            [disabled]="endOthersBusy()"
             (click)="requestClose()"
           >
             Cancel
@@ -236,8 +259,8 @@ import { createHilosTrackedAction } from '../hilosTrackedAction.js'
           <button
             hilosLoadingButton
             class="btn-danger"
-            [loading]="endOthersAction.busy()"
-            [disabled]="endableCount() === 0"
+            [loading]="endOthersBusy()"
+            [disabled]="!endOthersAvailable()"
             data-id="profile-sessions-end-others-confirm"
             (click)="confirmEndOthers()"
           >
@@ -252,31 +275,50 @@ export class HilosProfileSessions {
   readonly sessions = input.required<readonly ProfileSession[]>()
   readonly actions = input.required<HilosProfileSessionActions>()
 
+  private readonly lookOnly = injectLookOnly()
+  private readonly sessionsSource = createSignal<readonly ProfileSession[]>([])
+  private readonly windows = createHilosProfileSessionEndWindows(
+    {
+      endSession: (id) => this.actions().endSession(id),
+      endOtherSessions: () => this.actions().endOtherSessions(),
+    },
+    { sessions: this.sessionsSource },
+  )
+
   protected readonly expanded = signal<ReadonlySet<number>>(new Set())
-  protected readonly endingSessionId = signal<number | null>(null)
-  protected readonly endOthersOpen = signal(false)
-  protected readonly endAction = createHilosTrackedAction()
-  protected readonly endOthersAction = createHilosTrackedAction()
-  protected readonly selectedSession = computed(() =>
-    this.sessions().find((session) => session.id === this.endingSessionId()),
-  )
-  protected readonly endableCount = computed(() =>
-    endableProfileSessionCount(this.sessions()),
-  )
-  protected readonly endError = computed(() =>
-    this.selectedSession() === undefined
-      ? 'This session has already ended'
-      : this.endAction.error(),
-  )
-  protected readonly endOthersError = computed(() =>
-    this.endableCount() === 0
-      ? 'Your other sessions have already ended'
-      : this.endOthersAction.error(),
-  )
+  protected readonly endSession = this.windows.endSession
+  protected readonly endOpen = hilosSignal(this.endSession.openState)
+  protected readonly endBusy = hilosSignal(this.endSession.saving)
+  protected readonly endAvailable = hilosSignal(this.endSession.submitAvailable)
+  protected readonly endNotice = hilosSignal(this.endSession.notice)
+  protected readonly endAction = signal<HilosTrackedAction | null>(null)
+  private readonly endingSessionId = hilosSignal(this.endSession.target)
   protected readonly endTitle = computed(
     () => `End session #${this.endingSessionId() ?? ''}`,
   )
+
+  protected readonly endOtherSessions = this.windows.endOtherSessions
+  protected readonly endOthersOpen = hilosSignal(
+    this.endOtherSessions.openState,
+  )
+  protected readonly endOthersBusy = hilosSignal(this.endOtherSessions.saving)
+  protected readonly endOthersAvailable = hilosSignal(
+    this.endOtherSessions.submitAvailable,
+  )
+  protected readonly endOthersNotice = hilosSignal(this.endOtherSessions.notice)
+  protected readonly endOthersAction = signal<HilosTrackedAction | null>(null)
+  protected readonly endableCount = hilosSignal(this.windows.endableCount)
   private readonly readerDisplay = hilosSignal(hilosReaderDisplay)
+
+  constructor() {
+    this.endSession.start()
+    this.endOtherSessions.start()
+    inject(DestroyRef).onDestroy(() => {
+      this.endSession.dispose()
+      this.endOtherSessions.dispose()
+    })
+    effect(() => this.sessionsSource.set(this.sessions()))
+  }
 
   protected date(value: number | null): string {
     this.readerDisplay()
@@ -311,31 +353,56 @@ export class HilosProfileSessions {
     this.expanded.set(next)
   }
 
-  protected openEnd(sessionId: number): void {
-    this.endAction.clearError()
-    this.endingSessionId.set(sessionId)
+  protected onConfirmationOpenChange(
+    open: boolean,
+    modal: HilosModal,
+    confirmation: typeof this.endSession | typeof this.endOtherSessions,
+  ): void {
+    if (open) return
+    // The modal wrote its model before emitting. The confirmation can already
+    // be saving before Angular renders busy, so restore any close it refuses.
+    confirmation.close()
+    modal.open.set(confirmation.openState.get())
   }
 
-  protected async confirmEnd(): Promise<void> {
-    const session = this.selectedSession()
-    if (session !== undefined) {
-      if (await this.endAction.run(this.actions().endSession(session.id))) {
-        this.endingSessionId.set(null)
-      }
-    }
+  protected openEnd(sessionId: number): void {
+    if (!this.endSession.open(sessionId)) return
+    const action = createHilosTrackedAction({
+      isCurrent: () =>
+        this.endAction() === action && this.endSession.openState.get(),
+    })
+    this.endAction.set(action)
+  }
+
+  protected confirmEnd(): void {
+    const action = this.endAction()
+    if (
+      action === null ||
+      this.lookOnly.locked() ||
+      !this.endSession.canSubmit.get()
+    )
+      return
+    void this.endSession.submit(action.run)
   }
 
   protected openEndOthers(): void {
-    this.endOthersAction.clearError()
-    this.endOthersOpen.set(true)
+    if (!this.endOtherSessions.open()) return
+    const action = createHilosTrackedAction({
+      isCurrent: () =>
+        this.endOthersAction() === action &&
+        this.endOtherSessions.openState.get(),
+    })
+    this.endOthersAction.set(action)
   }
 
-  protected async confirmEndOthers(): Promise<void> {
-    if (this.endableCount() === 0) {
+  protected confirmEndOthers(): void {
+    const action = this.endOthersAction()
+    if (
+      action === null ||
+      this.lookOnly.locked() ||
+      !this.endOtherSessions.canSubmit.get()
+    )
       return
-    }
-    if (await this.endOthersAction.run(this.actions().endOtherSessions())) {
-      this.endOthersOpen.set(false)
-    }
+    void this.endOtherSessions.submit(action.run)
   }
 }

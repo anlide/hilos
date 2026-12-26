@@ -6,6 +6,7 @@ import {
 } from '@hilos/core/base'
 import { describe, expect, it, vi } from 'vitest'
 
+import { registerStatusIncidentPublicationCases } from '../../test-support/statusIncidentPublicationCases.js'
 import { HilosStatusPage } from '../src/admin/status/HilosStatusPage.js'
 import {
   el,
@@ -42,6 +43,19 @@ function open(
 const confirm = () => el<HTMLButtonElement>('hilos-status-incident-confirm')
 
 describe('HilosStatusIncidentModal over the real page controller', () => {
+  registerStatusIncidentPublicationCases({ it, expect }, incident(), () => {
+    const h = page()
+    return {
+      sent: h.sent,
+      reply: h.reply,
+      setIncidents: (incidents) => h.setOverview(overview({ incidents })),
+      async change(change) {
+        h.act(change)
+        await settled(h.fixture)
+      },
+    }
+  })
+
   it.each([
     [
       'cancel-publication',
@@ -50,16 +64,23 @@ describe('HilosStatusIncidentModal over the real page controller', () => {
     ],
     ['publish-now', 'hilos_status_publish_now', 'Outage published.'],
   ])(
-    'confirms %s once and waits for its own tracked acknowledgement',
+    'keeps the %s dialog through dismissal attempts, refusal, and retry',
     async (operation, action, message) => {
       const h = page()
       const opener = open(h, operation)
-      expect(document.activeElement).toBe(el('modal'))
+      const dialog = el('modal')
+      expect(document.activeElement).toBe(dialog)
       expect(text('hilos-status-incident-target')).toBe('Service · #11')
-      h.act(() => enter(el('hilos-status-incident-form')))
+      h.act(() => {
+        enter(el('hilos-status-incident-form'))
+        dialog.dispatchEvent(
+          new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }),
+        )
+      })
       expect(h.sent).toEqual([
         { action, data: { incidentId: 11 }, requestId: expect.any(String) },
       ])
+      expect(query('modal')).toBe(dialog)
       expect(confirm().getAttribute('aria-busy')).toBe('true')
       expect(confirm().disabled).toBe(false)
       const fieldset = el('hilos-status-incident-form').closest('fieldset')!
@@ -80,10 +101,26 @@ describe('HilosStatusIncidentModal over the real page controller', () => {
       expect(
         el<HTMLButtonElement>('hilos-status-incident-cancel').disabled,
       ).toBe(true)
+      const refusal = 'The incident changed. Please check it.'
+      h.reply(false, { reason: refusal })
+      await settled(h.fixture)
+      expect(query('modal')).toBe(dialog)
+      expect(text('hilos-status-incident-error')).toContain(refusal)
+      expect(confirm().getAttribute('aria-busy')).toBeNull()
+      expect(fieldset.disabled).toBe(false)
+      h.act(() => confirm().click())
+      expect(h.sent).toHaveLength(2)
+      expect(h.sent[1]).toEqual({
+        action,
+        data: { incidentId: 11 },
+        requestId: expect.any(String),
+      })
+      expect(h.sent[1]?.requestId).not.toBe(h.sent[0]?.requestId)
       h.reply(true)
       await settled(h.fixture)
       expect(query('modal')).toBeNull()
       expect(hilosToasts.toasts.get().map((toast) => toast.message)).toEqual([
+        refusal,
         message,
       ])
       expect(document.activeElement).toBe(opener)
@@ -150,7 +187,7 @@ describe('HilosStatusIncidentModal over the real page controller', () => {
     expect(h.sent).toEqual([])
   })
 
-  it('blocks a newly suppressed or already published target and preserves Enter on a notice details button', () => {
+  it('keeps the suppression reason after a later publication update and preserves Enter on the notice details button', () => {
     const h = page()
     open(h, 'publish-now')
     for (const change of [
@@ -158,8 +195,8 @@ describe('HilosStatusIncidentModal over the real page controller', () => {
       { publishedAt: Date.now() },
     ]) {
       h.act(() => h.setOverview(overview({ incidents: [incident(change)] })))
-      expect(text('hilos-status-incident-blocked')).toMatch(
-        /Publication was canceled|already published/,
+      expect(text('hilos-status-incident-blocked')).toBe(
+        'Publication was canceled for this incident.',
       )
       expect(confirm().disabled).toBe(true)
       h.act(submit)
@@ -253,14 +290,23 @@ describe('HilosStatusIncidentModal over the real page controller', () => {
     expect(hilosToasts.toasts.get()).toEqual(notices)
   })
 
-  it('updates open-window moments on a zone change and drops a pending result when context is replaced', async () => {
+  it('updates the held incident time on zone changes and drops a pending result when context is replaced', async () => {
     const h = page()
     h.chooseZone('Europe/Warsaw')
     open(h, 'publish-now')
     const before = text('hilos-status-incident-time')
     h.chooseZone('Asia/Tokyo')
-    expect(text('hilos-status-incident-time')).not.toBe(before)
+    const tokyo = text('hilos-status-incident-time')
+    expect(tokyo).not.toBe(before)
     h.act(submit)
+    expect(text('hilos-status-incident-time')).toBe(tokyo)
+
+    h.act(() => h.setOverview(overview({ incidents: [] })))
+    expect(text('hilos-status-incident-time')).toBe(tokyo)
+    h.chooseZone('Europe/Warsaw')
+    expect(text('hilos-status-incident-time')).toBe(before)
+    expect(text('hilos-status-incident-target')).toBe('Service · #11')
+
     const second = statusHarness()
     try {
       second.setOverview(

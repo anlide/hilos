@@ -21,6 +21,14 @@
 // Nothing here removes a session from the list: ending one is answered by the
 // server, and the list follows the server's own update.
 
+import {
+  createHilosRowDelete,
+  type HilosRowDelete,
+} from '../../conflict/rowDelete.js'
+import {
+  hilosSignalRowEditSource,
+  type HilosActionRun,
+} from '../../conflict/rowEditSession.js'
 import { type ActionHandle } from '../../connection/actionLifecycle.js'
 import {
   PROFILE_SESSION_BROWSER_TIME_ZONE_FIELD,
@@ -49,8 +57,17 @@ import {
   isHiddenValue,
 } from '../../state/hiddenValue.js'
 import { type ListItem } from '../../state/ListStore.js'
-import { computedSignal, type ReadonlySignal } from '../../state/signal.js'
-import { USER_NAME_FIELD, type HilosUsersContext } from './hilosUsers.js'
+import { scopePayloadIsApplying } from '../../state/normalizer.js'
+import {
+  computedSignal,
+  createSignal,
+  type ReadonlySignal,
+} from '../../state/signal.js'
+import {
+  USER_NAME_FIELD,
+  type HilosUserDetailRow,
+  type HilosUsersContext,
+} from './hilosUsers.js'
 
 /** Page list key of the person's sessions, as the framework list declares it. */
 const USER_SESSIONS_LIST = 'userSessions'
@@ -105,6 +122,21 @@ export interface HilosUserSession extends HilosProfileSession {
    */
   readonly actingAsName: Hideable<string> | null
 }
+
+type SessionParticipantNames = Pick<
+  HilosUserSession,
+  'actingAsName' | 'impersonatorName'
+>
+
+interface SessionParticipant {
+  readonly id: number
+  readonly role: keyof SessionParticipantNames
+  readonly name: ReadonlySignal<Hideable<string>>
+}
+
+// Keep the identity and name reader beside the resolved row. The window can
+// keep reading that participant even when the list names someone else.
+const sessionParticipants = new WeakMap<HilosUserSession, SessionParticipant>()
 
 /** The person's sessions as the card reads them, and the two commands that end them. */
 export interface HilosUserSessions {
@@ -237,27 +269,29 @@ export function createHilosUserSessions<TUser extends User>(
   const enabled = context.scopes.pageDataSignal(USER_SESSIONS_ENABLED_KEY)
 
   /**
-   * The name read from the person row the list item carries.
+   * The person the list item names, with a live reader of their name.
    *
    * @param item The list item of the session.
-   * @param userId The person the session names, or null.
+   * @param role The position the participant holds in the session.
+   * @param id The person the session names.
    */
-  function userName(
+  function readParticipant(
     item: ListItem,
-    userId: number | null,
-  ): Hideable<string> | null {
-    if (userId === null) {
-      return null
-    }
-    const ref = referenceSlot(item.slots[USER_SESSIONS_USER_SLOT])
-    const user = ref ? context.users.signal(ref).get() : undefined
-    if (ref === undefined || user === undefined) {
-      return `#${userId}`
-    }
+    role: SessionParticipant['role'],
+    id: number,
+  ): SessionParticipant {
+    const slot = referenceSlot(item.slots[USER_SESSIONS_USER_SLOT])
+    const ref = String(slot?.id) === String(id) ? slot : undefined
+    const user = ref === undefined ? undefined : context.users.signal(ref)
+    const hidden = context.users.hidden(ref ?? id, USER_NAME_FIELD)
 
-    return context.users.hidden(ref, USER_NAME_FIELD).get()
-      ? HIDDEN_VALUE
-      : user.name
+    return {
+      id,
+      role,
+      name: computedSignal(() =>
+        hidden.get() ? HIDDEN_VALUE : (user?.get()?.name ?? `#${id}`),
+      ),
+    }
   }
 
   const sessions = computedSignal((): Hideable<readonly HilosUserSession[]> => {
@@ -265,10 +299,7 @@ export function createHilosUserSessions<TUser extends User>(
       return HIDDEN_VALUE
     }
     const sources: HilosProfileSessionSource[] = []
-    const names = new Map<
-      number,
-      Pick<HilosUserSession, 'impersonatorName' | 'actingAsName'>
-    >()
+    const participants = new Map<number, SessionParticipant | null>()
     for (const [list, actingAs] of [
       [items.get(), false],
       [actingItems.get(), true],
@@ -285,7 +316,7 @@ export function createHilosUserSessions<TUser extends User>(
           return HIDDEN_VALUE
         }
         const id = readNumber(session, PROFILE_SESSION_ID_FIELD)
-        if (names.has(id)) {
+        if (participants.has(id)) {
           continue
         }
         const tabs = item.slots[USER_SESSIONS_CONNECTIONS_SLOT]
@@ -297,30 +328,37 @@ export function createHilosUserSessions<TUser extends User>(
           return HIDDEN_VALUE
         }
         sources.push({ session, connections })
-        names.set(id, {
-          impersonatorName: actingAs
+        const participantId = actingAs
+          ? readNumber(session, PROFILE_SESSION_USER_ID_FIELD)
+          : readNumberOrNull(
+              session,
+              PROFILE_SESSION_IMPERSONATOR_USER_ID_FIELD,
+            )
+        const role = actingAs ? 'actingAsName' : 'impersonatorName'
+        participants.set(
+          id,
+          participantId === null
             ? null
-            : userName(
-                item,
-                readNumberOrNull(
-                  session,
-                  PROFILE_SESSION_IMPERSONATOR_USER_ID_FIELD,
-                ),
-              ),
-          actingAsName: actingAs
-            ? userName(item, readNumber(session, PROFILE_SESSION_USER_ID_FIELD))
-            : null,
-        })
+            : readParticipant(item, role, participantId),
+        )
       }
     }
 
     return resolveHilosProfileSessions(sources)
-      .map((session) => ({
-        ...session,
-        tabs: [...session.tabs].sort(byTabConnection),
-        impersonatorName: names.get(session.id)?.impersonatorName ?? null,
-        actingAsName: names.get(session.id)?.actingAsName ?? null,
-      }))
+      .map((session) => {
+        const participant = participants.get(session.id)
+        const name = participant?.name.get() ?? null
+        const row = {
+          ...session,
+          tabs: [...session.tabs].sort(byTabConnection),
+          impersonatorName:
+            participant?.role === 'impersonatorName' ? name : null,
+          actingAsName: participant?.role === 'actingAsName' ? name : null,
+        }
+        if (participant) sessionParticipants.set(row, participant)
+
+        return row
+      })
       .sort(bySessionActivity)
   })
 
@@ -344,6 +382,209 @@ export function createHilosUserSessions<TUser extends User>(
       return context.actions.dispatch(HILOS_USER_SESSIONS_END_ALL_ACTION, {
         userId,
       })
+    },
+  }
+}
+
+/** The session and the impersonation details its confirmation named on opening. */
+export interface HilosUserSessionEndTarget {
+  readonly userId: number
+  readonly sessionId: number
+  readonly actingAsName: HilosUserSession['actingAsName']
+  readonly impersonatorName: HilosUserSession['impersonatorName']
+}
+
+/** The person named by the confirmation for all of their sessions. */
+export interface HilosUserSessionsEndAllTarget {
+  readonly userId: number
+  readonly name: HilosUserDetailRow['name']
+}
+
+/** The two confirmations on a person's Sessions tab. */
+export interface HilosUserSessionEndWindows {
+  readonly endSession: Omit<
+    HilosRowDelete<HilosUserSessionEndTarget>,
+    'open' | 'submit'
+  > & {
+    /** The opened role and name, subject to the live reading of that participant. */
+    readonly shownNames: ReadonlySignal<SessionParticipantNames | null>
+    open(sessionId: number): boolean
+    submit(run: HilosActionRun): Promise<void>
+  }
+  readonly endAllSessions: Omit<
+    HilosRowDelete<HilosUserSessionsEndAllTarget>,
+    'open' | 'submit'
+  > & {
+    open(): boolean
+    submit(run: HilosActionRun): Promise<void>
+  }
+}
+
+/** A hidden name gives no evidence of a rename. Null identifies an absent role. */
+function sameSessionName(
+  opened: Hideable<string> | null,
+  live: Hideable<string> | null,
+): boolean {
+  return (
+    opened === live ||
+    (opened !== null &&
+      live !== null &&
+      (isHiddenValue(opened) || isHiddenValue(live)))
+  )
+}
+
+/**
+ * Watch the person and their sessions while either ending is being confirmed.
+ *
+ * @param context The page scope of the person's card.
+ * @param detail The live detail row identifying the person.
+ * @param controller The card's combined list, count and tracked actions.
+ */
+export function createHilosUserSessionEndWindows(
+  context: Pick<HilosUsersContext, 'scopes'>,
+  detail: ReadonlySignal<HilosUserDetailRow | undefined>,
+  controller: HilosUserSessions,
+): HilosUserSessionEndWindows {
+  const userId = computedSignal(() => detail.get()?.id)
+  const page = computedSignal(() => ({
+    scope: context.scopes.page(),
+    userId: userId.get(),
+  }))
+  const settled = computedSignal(() => {
+    const scope = context.scopes.page()
+
+    return scope !== undefined && !scopePayloadIsApplying(scope)
+  })
+  const held = createSignal<{
+    sessionId: number
+    participant: SessionParticipant | undefined
+  } | null>(null)
+
+  function readSession(sessionId: number) {
+    const id = userId.get()
+    const sessions = controller.sessions.get()
+    if (id === undefined || isHiddenValue(sessions)) return undefined
+    const session = sessions.find((row) => row.id === sessionId)
+
+    return session === undefined ? undefined : { userId: id, session }
+  }
+
+  const single = createHilosRowDelete({
+    source: {
+      open(key) {
+        const fresh = readSession(Number(key))
+        if (fresh === undefined) return null
+        held.set({
+          sessionId: fresh.session.id,
+          participant: sessionParticipants.get(fresh.session),
+        })
+
+        return fresh
+      },
+      live: computedSignal(() => {
+        const target = held.get()
+
+        return target === null ? undefined : readSession(target.sessionId)
+      }),
+      close: () => held.set(null),
+    },
+    // Both lists contribute to absence. Judge it after the current payload has
+    // applied, and read the live list again when the handler submits.
+    ready: computedSignal(
+      () => settled.get() && typeof controller.count.get() === 'number',
+    ),
+    page,
+    capture: ({ userId, session }): HilosUserSessionEndTarget => ({
+      userId,
+      sessionId: session.id,
+      actingAsName: session.actingAsName,
+      impersonatorName: session.impersonatorName,
+    }),
+    sameTarget: (opened, live) =>
+      opened.userId === live.userId && opened.sessionId === live.session.id,
+    unchanged: (opened, { session }) =>
+      held.get()?.participant?.id === sessionParticipants.get(session)?.id &&
+      sameSessionName(opened.actingAsName, session.actingAsName) &&
+      sameSessionName(opened.impersonatorName, session.impersonatorName),
+    words: {
+      deleted: 'This session has already ended',
+      changed: 'This session changed. Close this window and confirm again.',
+    },
+  })
+  const shownNames = computedSignal((): SessionParticipantNames | null => {
+    const target = single.target.get()
+    if (target === null || target.userId !== userId.get()) return null
+    const sessions = controller.sessions.get()
+    if (isHiddenValue(sessions) || hilosAdminAccess.get() !== 'full')
+      return null
+
+    const participant = held.get()?.participant
+    const canShowName =
+      typeof controller.count.get() === 'number' &&
+      participant !== undefined &&
+      !isHiddenValue(participant.name.get()) &&
+      (single.saving.get() ||
+        sessions.some((row) => row.id === target.sessionId))
+
+    const { actingAsName, impersonatorName } = target
+    return {
+      actingAsName:
+        canShowName || actingAsName === null ? actingAsName : HIDDEN_VALUE,
+      impersonatorName:
+        canShowName || impersonatorName === null
+          ? impersonatorName
+          : HIDDEN_VALUE,
+    }
+  })
+
+  const allLive = computedSignal(() => {
+    const row = detail.get()
+    const count = controller.count.get()
+
+    return row === undefined ? undefined : { row, count }
+  })
+  const all = createHilosRowDelete({
+    source: hilosSignalRowEditSource(allLive),
+    // A viewer can read the bulk confirmation with a hidden count.
+    ready: computedSignal(() => {
+      if (!settled.get()) return false
+      const count = controller.count.get()
+
+      return (
+        typeof count === 'number' ||
+        (isHiddenValue(count) && hilosAdminAccess.get() === 'view')
+      )
+    }),
+    page,
+    capture: ({ row: { id, name } }): HilosUserSessionsEndAllTarget => ({
+      userId: id,
+      name,
+    }),
+    sameTarget: (opened, { row }) => opened.userId === row.id,
+    offered: ({ count }) => count !== 0,
+    unchanged: (opened, { row }) => sameSessionName(opened.name, row.name),
+    words: {
+      deleted: 'All sessions have already ended',
+      changed: 'This account changed. Close this window and confirm again.',
+    },
+  })
+
+  return {
+    endSession: {
+      ...single,
+      shownNames,
+      open: (sessionId) => single.open(String(sessionId)),
+      submit: (run) =>
+        single.submit(
+          ({ userId, sessionId }) => controller.endSession(userId, sessionId),
+          run,
+        ),
+    },
+    endAllSessions: {
+      ...all,
+      open: () => all.open(),
+      submit: (run) =>
+        all.submit(({ userId }) => controller.endAllSessions(userId), run),
     },
   }
 }

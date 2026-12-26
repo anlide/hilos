@@ -7,7 +7,7 @@
 // either order, the answer usually first, so the tests play both.
 import { flushPromises, mount } from '@vue/test-utils'
 import { markRaw, nextTick } from 'vue'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   ActionLifecycle,
   bindAdminAccess,
@@ -17,6 +17,8 @@ import {
   createSignal,
   entityCollection,
   HIDDEN_VALUE,
+  HILOS_STEP_UP_CONFIRM_ACTION,
+  HILOS_STEP_UP_START_ACTION,
   HILOS_VIEW_MODE_STRIP_TEXT_ID,
   hilosToasts,
   HilosPages,
@@ -29,6 +31,7 @@ import {
   type Hideable,
   type HilosConnection,
   type HilosRouter,
+  type HilosStepUpOpening,
   type PageRouteMatch,
   type ProjectSignal,
   type RtStalenessStatus,
@@ -59,6 +62,7 @@ type StepUpAnswer = 'skip' | 'ask' | 'refused'
 interface SessionFixture {
   readonly id: number
   readonly lastSeenAt: number
+  readonly deviceName?: Hideable<string>
   readonly tabs?: readonly string[]
   /** The administrator acting in it, and whether their person row came along. */
   readonly impersonator?: { readonly id: number; readonly delivered: boolean }
@@ -157,6 +161,9 @@ function standing(
 function sessionsWorld(
   options: {
     stepUp?: StepUpAnswer
+    stepMethod?: 'password' | 'email_code' | 'passkey'
+    holdStep?:
+      typeof HILOS_STEP_UP_START_ACTION | typeof HILOS_STEP_UP_CONFIRM_ACTION
     scopes?: ScopeManager
     currentUserId?: number
     standing?: Record<string, unknown>
@@ -164,7 +171,9 @@ function sessionsWorld(
     answered?: boolean
   } = {},
 ) {
-  const scopes = options.scopes ?? new ScopeManager()
+  const scopes =
+    options.scopes ??
+    signIn({ id: options.currentUserId ?? 99, admin: true }, false)
   const page = scopes.openPage(HilosPages.USER_SESSIONS)
   page.data.set('pageLabel', 'Sessions')
   page.data.set('pageHeadOwner', {
@@ -182,12 +191,6 @@ function sessionsWorld(
     { page: HilosPages.USER, label: 'Overview' },
     { page: HilosPages.USER_SESSIONS, label: 'Sessions' },
   ])
-  if (!options.scopes) {
-    scopes.session.data.set('currentUser', {
-      type: 'user',
-      id: options.currentUserId ?? 99,
-    })
-  }
   page.entities.upsert(
     { type: 'user', id: 99 },
     { id: 99, name: 'Admin', lastActivity: null },
@@ -218,9 +221,13 @@ function sessionsWorld(
     requestId?: string
   }> = []
   // The server's word on the step, on the next microtask as a socket would.
-  const answerStepUp = (action: string, requestId?: string): void => {
+  const answerStepUp = (
+    action: string,
+    requestId?: string,
+    reply?: HilosStepUpOpening,
+  ): void => {
     const stepUp = options.stepUp ?? 'skip'
-    if (action === 'hilos_step_up_start' && stepUp === 'refused') {
+    if (action === HILOS_STEP_UP_START_ACTION && stepUp === 'refused') {
       emit('actionError', {
         kind: 'actionError',
         action,
@@ -236,12 +243,28 @@ function sessionsWorld(
       action,
       requestId,
       reply:
-        action === 'hilos_step_up_start'
-          ? {
+        action === HILOS_STEP_UP_START_ACTION
+          ? (reply ?? {
               required: stepUp === 'ask',
               purpose: 'end sessions',
-              method: 'password',
-            }
+              method: options.stepMethod ?? 'password',
+              ...(options.stepMethod === 'email_code'
+                ? {
+                    destination: 'admin@example.test',
+                    send: {
+                      sent: true,
+                      resendAt: 0,
+                      expiresAt: null,
+                    },
+                  }
+                : {}),
+              ...(options.stepMethod === 'passkey'
+                ? {
+                    publicKeyOptions: { challenge: 'AA' },
+                    signedChallenge: 'signed',
+                  }
+                : {}),
+            })
           : undefined,
     })
   }
@@ -263,7 +286,7 @@ function sessionsWorld(
       requestId?: string,
     ): boolean {
       sent.push({ action, data, requestId })
-      if (action.startsWith('hilos_step_up_')) {
+      if (action.startsWith('hilos_step_up_') && action !== options.holdStep) {
         queueMicrotask(() => answerStepUp(action, requestId))
       }
 
@@ -292,6 +315,14 @@ function sessionsWorld(
     /** The endings sent, without the confirmation step's own requests. */
     endings: () =>
       sent.filter((entry) => !entry.action.startsWith('hilos_step_up_')),
+    answerHeldStep(
+      reply?: HilosStepUpOpening,
+      request = sent
+        .filter((entry) => entry.action === options.holdStep)
+        .at(-1)!,
+    ): void {
+      answerStepUp(request.action, request.requestId, reply)
+    },
     /** The server delivers one session of the person, or its update. */
     give(session: SessionFixture): void {
       const person = session.actingAs ?? session.impersonator
@@ -307,7 +338,7 @@ function sessionsWorld(
                     sessions: {
                       id: session.id,
                       userId: session.actingAs?.id ?? 1,
-                      deviceName: `Browser ${session.id}`,
+                      deviceName: session.deviceName ?? `Browser ${session.id}`,
                       browserTimeZone: 'Europe/Warsaw',
                       createdAt: CREATED_AT,
                       lastSeenAt: session.lastSeenAt,
@@ -810,12 +841,17 @@ describe('HilosUserSessionsPage ending one session', () => {
 
   it('says nothing of a session gone while its own ending waits, closes on the answer and gives the focus to End all', async () => {
     const world = sessionsWorld()
-    world.give({ id: 11, lastSeenAt: CREATED_AT })
+    world.give({
+      id: 11,
+      lastSeenAt: CREATED_AT,
+      impersonator: { id: 99, delivered: true },
+    })
     world.give({ id: 12, lastSeenAt: CREATED_AT + 1 })
     await mountTab(world.context)
 
     endButton(11).focus()
     await click(endButton(11))
+    expect(dialog()?.textContent).toContain('In this session Admin is acting')
     const confirm = el('user-session-end-confirm') as HTMLButtonElement
     await click(confirm)
     const gone = watchWords('This session has already ended')
@@ -826,6 +862,13 @@ describe('HilosUserSessionsPage ending one session', () => {
     expect(dialog()).not.toBeNull()
     expect(el('user-session-end-error')).toBeNull()
     expect(windowAlert()).toBe('')
+    expect(confirm.getAttribute('aria-busy')).toBe('true')
+    expect(dialog()?.textContent).toContain('In this session Admin is acting')
+
+    world.rename(99, HIDDEN_VALUE)
+    await settle()
+    expect(dialog()?.textContent).toContain('In this session Hidden is acting')
+    expect(dialog()?.textContent).not.toContain('Admin is acting')
     expect(confirm.getAttribute('aria-busy')).toBe('true')
 
     world.answer({ message: 'Session #11 ended' })
@@ -895,19 +938,35 @@ describe('HilosUserSessionsPage ending one session', () => {
 
   it('says the session is gone once a refusal ends the wait its row left in', async () => {
     const world = sessionsWorld()
-    world.give({ id: 11, lastSeenAt: CREATED_AT })
+    world.give({
+      id: 11,
+      lastSeenAt: CREATED_AT,
+      impersonator: { id: 99, delivered: true },
+    })
     await mountTab(world.context)
 
     await click(endButton(11))
+    expect(dialog()?.textContent).toContain('In this session Admin is acting')
     await click(el('user-session-end-confirm'))
+    world.rename(99, HIDDEN_VALUE)
+    await settle()
+    expect(dialog()?.textContent).toContain('In this session Hidden is acting')
     world.take(11)
     await settle()
+    expect(dialog()?.textContent).toContain('In this session Hidden is acting')
+    expect(dialog()?.textContent).not.toContain('Admin is acting')
     expect(el('user-session-end-error')).toBeNull()
     world.answer({ reason: 'The sessions library is not answering' })
     await settle()
     expect(dialog()).not.toBeNull()
-    expect(el('user-session-end-error')?.textContent).toContain(
+    expect(el('user-session-end-notice')?.textContent).toContain(
       'This session has already ended',
+    )
+    expect(el('user-session-end-error')?.textContent).toContain(
+      'The sessions library is not answering',
+    )
+    expect(dialog()?.querySelector('[role="alert"]')?.textContent?.trim()).toBe(
+      'The sessions library is not answering',
     )
     expect((el('user-session-end-confirm') as HTMLButtonElement).disabled).toBe(
       true,
@@ -927,13 +986,126 @@ describe('HilosUserSessionsPage ending one session', () => {
     world.take(11)
     await settle()
     expect(dialog()).not.toBeNull()
-    expect(el('user-session-end-error')?.textContent).toContain(
+    expect(el('user-session-end-notice')?.textContent).toContain(
       'This session has already ended',
     )
+    expect(el('user-session-end-notice-slot')?.getAttribute('role')).toBe(
+      'status',
+    )
+    expect(el('user-session-end-notice-slot')?.getAttribute('aria-live')).toBe(
+      'polite',
+    )
+    expect(el('user-session-end-error')).toBeNull()
     const confirm = el('user-session-end-confirm') as HTMLButtonElement
+    expect(confirm.disabled).toBe(true)
+    world.give({ id: 11, lastSeenAt: CREATED_AT })
+    await settle()
     expect(confirm.disabled).toBe(true)
     await click(confirm)
     expect(world.endings()).toEqual([])
+  })
+
+  it('keeps the named role when it changes and reports the later loss of that session', async () => {
+    const world = sessionsWorld()
+    world.rename(22, 'Carol')
+    world.give({
+      id: 11,
+      lastSeenAt: CREATED_AT,
+      actingAs: { id: 22, delivered: true },
+    })
+    await mountTab(world.context)
+
+    await click(endButton(11))
+    expect(dialog()?.textContent).toContain('Carol')
+    world.rename(22, 'Caroline')
+    world.give({ id: 11, lastSeenAt: CREATED_AT + 1 })
+    world.take(11, 'userActingSessions')
+    await settle()
+    expect(dialog()?.textContent).toContain('acting as Carol.')
+    expect(el('user-session-end-notice')?.textContent?.trim()).toBe(
+      'This session changed. Close this window and confirm again.',
+    )
+    expect(windowButton('End')?.disabled).toBe(true)
+    world.take(11)
+    await settle()
+    expect(el('user-session-end-notice')?.textContent?.trim()).toBe(
+      'This session has already ended',
+    )
+  })
+
+  it.each(['role', 'participant'] as const)(
+    'keeps the original name hidden after a change of %s',
+    async (change) => {
+      const world = sessionsWorld()
+      world.rename(22, 'Carol')
+      world.give({
+        id: 11,
+        lastSeenAt: CREATED_AT,
+        actingAs: { id: 22, delivered: true },
+      })
+      await mountTab(world.context)
+
+      await click(endButton(11))
+      expect(dialog()?.textContent).toContain('acting as Carol.')
+      world.rename(22, HIDDEN_VALUE)
+      await settle()
+      expect(dialog()?.textContent).toContain('acting as Hidden.')
+      expect(el('user-session-end-notice')).toBeNull()
+
+      if (change === 'role') {
+        world.give({ id: 11, lastSeenAt: CREATED_AT + 1 })
+        world.take(11, 'userActingSessions')
+      } else {
+        world.rename(23, 'Carol')
+        world.give({
+          id: 11,
+          lastSeenAt: CREATED_AT + 1,
+          actingAs: { id: 23, delivered: true },
+        })
+      }
+      await settle()
+      expect(dialog()?.textContent).toContain('acting as Hidden.')
+      expect(dialog()?.textContent).not.toContain('Carol')
+      expect(el('user-session-end-notice')?.textContent?.trim()).toBe(
+        'This session changed. Close this window and confirm again.',
+      )
+      expect(windowButton('End')?.disabled).toBe(true)
+      expect(world.endings()).toEqual([])
+    },
+  )
+
+  it('masks names that become hidden while either confirmation is open', async () => {
+    const world = sessionsWorld()
+    world.rename(22, 'Carol')
+    world.give({
+      id: 11,
+      lastSeenAt: CREATED_AT,
+      actingAs: { id: 22, delivered: true },
+    })
+    await mountTab(world.context)
+
+    await click(endButton(11))
+    expect(dialog()?.textContent).toContain('Carol')
+    world.rename(22, HIDDEN_VALUE)
+    await settle()
+    expect(dialog()?.textContent).toContain('Hidden')
+    expect(dialog()?.textContent).not.toContain('Carol')
+    expect(el('user-session-end-notice')).toBeNull()
+    await click(windowButton('Cancel'))
+
+    await click(el('user-sessions-end-all'))
+    const title = dialog()?.querySelector('.modal-title')
+    expect(title?.textContent).toBe('End all sessions · Alice')
+    world.rename(1, HIDDEN_VALUE)
+    await settle()
+    expect(title?.textContent).toBe('End all sessions · Hidden')
+    expect(el('user-sessions-end-all-notice')).toBeNull()
+    world.rename(1, 'Alicia')
+    await settle()
+    expect(title?.textContent).toBe('End all sessions · Alice')
+    expect(el('user-sessions-end-all-notice')?.textContent?.trim()).toBe(
+      'This account changed. Close this window and confirm again.',
+    )
   })
 
   it('tells an administrator acting in a session that their browser goes back to them, and warns on their own card', async () => {
@@ -1158,9 +1330,13 @@ describe('HilosUserSessionsPage ending all sessions', () => {
     world.take(11)
     await settle()
     expect(dialog()).not.toBeNull()
-    expect(el('user-sessions-end-all-error')?.textContent).toContain(
+    expect(el('user-sessions-end-all-notice')?.textContent).toContain(
       'All sessions have already ended',
     )
+    expect(el('user-sessions-end-all-notice-slot')?.getAttribute('role')).toBe(
+      'status',
+    )
+    expect(el('user-sessions-end-all-error')).toBeNull()
     const confirm = el('user-sessions-end-all-confirm') as HTMLButtonElement
     expect(confirm.disabled).toBe(true)
     await click(confirm)
@@ -1169,6 +1345,241 @@ describe('HilosUserSessionsPage ending all sessions', () => {
 })
 
 describe('HilosUserSessionsPage confirmation step', () => {
+  it('discards the step opening when its session leaves before the answer', async () => {
+    const world = sessionsWorld({
+      stepUp: 'ask',
+      holdStep: HILOS_STEP_UP_START_ACTION,
+    })
+    world.give({ id: 11, lastSeenAt: CREATED_AT })
+    await mountTab(world.context)
+
+    await click(endButton(11))
+    expect(world.sent).toHaveLength(1)
+    world.take(11)
+    world.answerHeldStep()
+    await settle()
+    expect(dialog()).toBeNull()
+    expect(world.endings()).toEqual([])
+  })
+
+  it('keeps details and Cancel when the last session leaves during code entry', async () => {
+    const world = sessionsWorld({ stepUp: 'ask', stepMethod: 'email_code' })
+    world.give({ id: 11, lastSeenAt: CREATED_AT })
+    await mountTab(world.context)
+
+    await click(el('user-sessions-end-all'))
+    const input = el('step-up-code') as HTMLInputElement
+    input.value = '123456'
+    input.dispatchEvent(new Event('input', { bubbles: true }))
+    const again = el('step-up-send-again') as HTMLButtonElement
+    expect(again.disabled).toBe(false)
+    world.take(11)
+    // The change can arrive while the controls from the last render are still on screen.
+    again.click()
+    input.form!.dispatchEvent(
+      new Event('submit', { bubbles: true, cancelable: true }),
+    )
+    await settle()
+
+    expect(world.sent.map(({ action }) => action)).toEqual([
+      HILOS_STEP_UP_START_ACTION,
+    ])
+    expect(again.disabled).toBe(true)
+    expect(input.disabled).toBe(true)
+    expect(windowButton('Confirm')?.disabled).toBe(true)
+    expect(dialog()?.contains(document.activeElement)).toBe(true)
+    await click(el('user-sessions-end-all-notice-details'))
+    expect(el('user-sessions-end-all-notice-full')?.textContent?.trim()).toBe(
+      'All sessions have already ended',
+    )
+    await click(el('user-sessions-end-all-notice-close'))
+    await click(windowButton('Cancel'))
+    expect(dialog()).toBeNull()
+  })
+
+  it('keeps the device-key step open without submitting after its session leaves during the browser prompt', async () => {
+    const world = sessionsWorld({ stepUp: 'ask', stepMethod: 'passkey' })
+    world.give({ id: 11, lastSeenAt: CREATED_AT })
+    let finishBrowserRequest!: () => void
+    const browserRequest = new Promise<void>((resolve) => {
+      finishBrowserRequest = resolve
+    })
+    const get = vi.fn(async () => {
+      await browserRequest
+      const bytes = Uint8Array.of(0).buffer
+      return {
+        rawId: bytes,
+        response: {
+          authenticatorData: bytes,
+          clientDataJSON: bytes,
+          signature: bytes,
+          userHandle: null,
+        },
+      }
+    })
+    const previous = Object.getOwnPropertyDescriptor(navigator, 'credentials')
+    Object.defineProperty(navigator, 'credentials', {
+      configurable: true,
+      value: { get },
+    })
+    releases.push(() => {
+      if (previous === undefined) {
+        Reflect.deleteProperty(navigator, 'credentials')
+      } else {
+        Object.defineProperty(navigator, 'credentials', previous)
+      }
+    })
+    await mountTab(world.context)
+
+    await click(endButton(11))
+    await click(windowButton('Confirm'))
+    expect(get).toHaveBeenCalledOnce()
+
+    world.take(11)
+    finishBrowserRequest()
+    await settle()
+
+    expect(world.sent.map(({ action }) => action)).toEqual([
+      HILOS_STEP_UP_START_ACTION,
+    ])
+    expect(el('step-up-text')?.textContent).toContain(
+      'confirm with your device key',
+    )
+    expect(windowButton('Confirm')?.disabled).toBe(true)
+    await click(el('user-session-end-notice-details'))
+    expect(el('user-session-end-notice-full')?.textContent?.trim()).toBe(
+      'This session has already ended',
+    )
+    await click(el('user-session-end-notice-close'))
+    await click(windowButton('Cancel'))
+    expect(dialog()).toBeNull()
+  })
+
+  it.each(['ends', 'becomes unreadable'] as const)(
+    'keeps the original code step when a resend finds confirmation after the last session %s',
+    async (state) => {
+      const world = sessionsWorld({
+        stepUp: 'ask',
+        stepMethod: 'email_code',
+        holdStep: HILOS_STEP_UP_START_ACTION,
+      })
+      const session = { id: 11, lastSeenAt: CREATED_AT }
+      world.give(session)
+      await mountTab(world.context)
+
+      await click(el('user-sessions-end-all'))
+      world.answerHeldStep()
+      await settle()
+      await click(el('step-up-send-again'))
+      expect(world.sent.map(({ action }) => action)).toEqual([
+        HILOS_STEP_UP_START_ACTION,
+        HILOS_STEP_UP_START_ACTION,
+      ])
+
+      if (state === 'ends') {
+        world.take(11)
+      } else {
+        world.give({ ...session, deviceName: HIDDEN_VALUE })
+      }
+      world.answerHeldStep({ required: false, purpose: 'end sessions' })
+      await settle()
+
+      expect(el('step-up-text')?.textContent).toContain('admin@example.test')
+      expect((el('step-up-code') as HTMLInputElement).disabled).toBe(true)
+      expect((el('step-up-send-again') as HTMLButtonElement).disabled).toBe(
+        true,
+      )
+      expect(windowButton('Confirm')?.disabled).toBe(true)
+      expect(windowButton('Cancel')?.disabled).toBe(false)
+      expect(world.endings()).toEqual([])
+
+      if (state === 'ends') {
+        expect(el('user-sessions-end-all-notice')?.textContent).toContain(
+          'All sessions have already ended',
+        )
+        return
+      }
+
+      world.give(session)
+      await settle()
+      const input = el('step-up-code') as HTMLInputElement
+      expect(input.disabled).toBe(false)
+      expect((el('step-up-send-again') as HTMLButtonElement).disabled).toBe(
+        false,
+      )
+      input.value = '123456'
+      input.dispatchEvent(new Event('input', { bubbles: true }))
+      await click(windowButton('Confirm'))
+      expect(world.sent.at(-1)).toMatchObject({
+        action: HILOS_STEP_UP_CONFIRM_ACTION,
+        data: { operation: 'end_user_sessions', code: '123456' },
+      })
+      expect(el('user-sessions-end-all-confirm')).not.toBeNull()
+      expect(world.endings()).toEqual([])
+    },
+  )
+
+  it('keeps the new identity step when an earlier resend answers after a page turn', async () => {
+    const world = sessionsWorld({
+      stepUp: 'ask',
+      stepMethod: 'email_code',
+      holdStep: HILOS_STEP_UP_START_ACTION,
+    })
+    world.give({ id: 11, lastSeenAt: CREATED_AT })
+    await mountTab(world.context)
+
+    await click(endButton(11))
+    world.answerHeldStep()
+    await settle()
+    await click(el('step-up-send-again'))
+    expect(world.sent).toHaveLength(2)
+    const resend = world.sent.at(-1)!
+    turnThePage()
+    await settle()
+    expect(dialog()).toBeNull()
+
+    await click(endButton(11))
+    world.answerHeldStep({
+      required: true,
+      purpose: 'end sessions',
+      method: 'password',
+    })
+    await settle()
+    world.answerHeldStep({ required: false, purpose: 'end sessions' }, resend)
+    await settle()
+
+    expect(el('step-up-text')?.textContent).toContain('enter your password')
+    expect(el('step-up-password')).not.toBeNull()
+    expect(el('user-session-end-confirm')).toBeNull()
+    await passStep()
+    expect(el('user-session-end-confirm')).not.toBeNull()
+    expect(world.endings()).toEqual([])
+  })
+
+  it('keeps the identity step blocked when a pending proof succeeds after the session left', async () => {
+    const world = sessionsWorld({
+      stepUp: 'ask',
+      holdStep: HILOS_STEP_UP_CONFIRM_ACTION,
+    })
+    world.give({ id: 11, lastSeenAt: CREATED_AT })
+    await mountTab(world.context)
+
+    await click(endButton(11))
+    await passStep()
+    expect(world.sent.at(-1)?.action).toBe(HILOS_STEP_UP_CONFIRM_ACTION)
+    world.take(11)
+    world.answerHeldStep()
+    await settle()
+
+    expect(el('user-session-end-step-up')).not.toBeNull()
+    expect(el('user-session-end-confirm')).toBeNull()
+    expect(el('user-session-end-notice')?.textContent).toContain(
+      'This session has already ended',
+    )
+    expect(windowButton('Cancel')?.disabled).toBe(false)
+    expect(world.endings()).toEqual([])
+  })
+
   it('asks the administrator first, and after an expired confirmation asks again on the next opening', async () => {
     const world = sessionsWorld({ stepUp: 'ask' })
     world.give({ id: 11, lastSeenAt: CREATED_AT })
