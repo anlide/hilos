@@ -182,12 +182,15 @@ here, another ballast included. The functions:
   until the leader names none of them. It cancels only records the leader already
   shows, so wait for the record of a `want` before relying on `cleanup`.
 
-`prepare` asks for the pinned probes one at a time, because the policy picks the
-node of each, and asks at most `ASK_LIMIT` times, 16. For work that costs a slot
-alone the policy prefers the node with the smaller share of its slots taken. Where
-almost all the work stands on one node, every ask can go to the others and leave
-that node without a pinned probe; `prepare` then fails with the leader's picture.
-That failure reports how the stand is loaded, not a fault of the module.
+`prepare` counts the pinned probes from the leader's picture and asks for them in
+one go. For work that costs a slot alone the policy picks the node that would have
+the smallest share of its slots taken, so the probes first level the nodes and
+only then go to the busiest one. The count is therefore the sum, over the nodes,
+of how many live placements each is short of the busiest, plus one for every node,
+but never more than the slots free on all of them. Where the nodes declare equal
+slots, that puts a probe on each however unevenly they are loaded, as long as the
+busiest still has a slot free. If a node is left without a started pinned probe
+all the same, `prepare` fails with the leader's picture and asks for no ballast.
 
 Every new `scenarios` or `e2e` invocation, pointed or unpointed, checks its
 prerequisites before one `down --volumes` and a fresh `up`. There is no further

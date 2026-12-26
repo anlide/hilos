@@ -34,8 +34,9 @@ class WorkloadTest(unittest.TestCase):
     def setUp(self):
         self.rows = []
         self.commands = []
-        # The nodes the leader gives the next pinned probes, in the order they are asked for.
-        self.pinned_nodes = ["s1", "s2"]
+        # The nodes the leader gives the next pinned probes, in the order they are asked for; None leaves
+        # the choice to the share of slots taken, as the policy makes it.
+        self.pinned_nodes = None
         contexts = ExitStack()
         self.addCleanup(contexts.close)
         contexts.enter_context(patch.object(scenarios, "ALL_NODES", list(CAPABILITIES)))
@@ -68,11 +69,21 @@ class WorkloadTest(unittest.TestCase):
         if action == "cancel":
             self.rows = [row for row in self.rows if row["agentId"] != f"{agent_type}:{index}"]
         elif agent_type == scenarios.PINNED_AGENT_TYPE:
-            self.rows.append(pinned(index, self.pinned_nodes.pop(0)))
+            host = self.pinned_nodes.pop(0) if self.pinned_nodes is not None else self.least_taken()
+            self.rows.append(pinned(index, host, "started" if host else "unplaced"))
         else:
             host = next((node for node, ram in (("s1", 10), ("s2", 4)) if ram - 2 * self.ballasts(node) >= 2), None)
             self.rows.append(ballast(index, host, "started" if host else "unplaced"))
         return True
+
+    def least_taken(self):
+        """The node with a free slot whose share of slots taken stays the smallest with one more."""
+        taken = [(self.live(node), slots, node) for node, slots in (("s1", 64), ("s2", 64))]
+        open_nodes = [((live + 1) / slots, live, node) for live, slots, node in taken if slots - live >= 1]
+        return min(open_nodes)[2] if open_nodes else None
+
+    def live(self, node):
+        return sum(1 for row in self.rows if row["nodeId"] == node and row["state"] in scenarios.LIVE_PLACEMENT_STATES)
 
     def ballasts(self, node):
         return sum(1 for row in self.rows if row["nodeId"] == node and row["agentType"] == scenarios.BALLAST_AGENT_TYPE)
@@ -176,6 +187,9 @@ class WorkloadTest(unittest.TestCase):
         laid = workload.prepare(scenarios)
         self.assertEqual([("cancel", "hilos_probe_ballast:workload-ram-6"),
                           ("cancel", "hilos_probe_ballast:workload-ram-5")], self.commands[:2])
+        # The foreign ballast is one ahead of s2: one probe to level them, and one more to each.
+        self.assertEqual([f"hilos_probe_pinned:workload-pin-{number}" for number in range(3)],
+                         self.asked("place", scenarios.PINNED_AGENT_TYPE))
         # Ten of ram less the foreign ballast's two, and four: four places and two.
         self.assertEqual([f"hilos_probe_ballast:workload-ram-{number}" for number in range(6)],
                          self.asked("place", scenarios.BALLAST_AGENT_TYPE))
@@ -183,18 +197,44 @@ class WorkloadTest(unittest.TestCase):
         self.assertEqual({}, laid["waiting"])
         self.assertIn(ballast("3", "s1"), self.rows)
 
-    def test_prepare_asks_for_the_pinned_until_every_node_has_one(self):
-        self.pinned_nodes = ["s2", "s2", "s2", "s1", "s1"]
+    def test_prepare_levels_the_nodes_when_all_the_work_stands_on_one(self):
+        self.rows = [record(scenarios.WORKER_AGENT_TYPE, str(index), "s2") for index in range(32)]
         laid = workload.prepare(scenarios)
-        self.assertEqual([f"hilos_probe_pinned:workload-pin-{number}" for number in range(4)],
+        self.assertEqual([f"hilos_probe_pinned:workload-pin-{number}" for number in range(34)],
                          self.asked("place", scenarios.PINNED_AGENT_TYPE))
-        self.assertEqual(["s2", "s2", "s2", "s1"], [row["nodeId"] for row in laid["own"]["pin"].values()])
+        # Thirty-two level s1 with s2, and the next two go one to each.
+        self.assertEqual(["s1"] * 33 + ["s2"], [row["nodeId"] for row in laid["own"]["pin"].values()])
+        self.assertEqual([f"hilos_probe_ballast:workload-ram-{number}" for number in range(7)],
+                         self.asked("place", scenarios.BALLAST_AGENT_TYPE))
+        self.assertEqual({"s1": 5, "s2": 2}, {node: row["ballast"] for node, row in laid["nodes"].items()})
+        self.assertEqual({}, laid["waiting"])
+
+    def test_prepare_caps_pinned_asks_at_the_free_slots(self):
+        self.rows = [record(scenarios.WORKER_AGENT_TYPE, str(index), "s2") for index in range(64)]
+        with self.assertRaisesRegex(AssertionError, r"64 pinned probes of workload left \['s2'\] without one: \{"):
+            workload.prepare(scenarios)
+        self.assertEqual([f"hilos_probe_pinned:workload-pin-{number}" for number in range(64)],
+                         self.asked("place", scenarios.PINNED_AGENT_TYPE))
+        self.assertEqual([], [row for row in self.rows if row["state"] == "unplaced"])
+        self.assertEqual([], self.asked("place", scenarios.BALLAST_AGENT_TYPE))
+
+    def test_prepare_takes_no_slots_off_the_free_ones_for_a_node_over_its_stock(self):
+        self.rows = [record(scenarios.WORKER_AGENT_TYPE, str(index), "s2") for index in range(66)]
+        with self.assertRaisesRegex(AssertionError, r"64 pinned probes of workload left \['s2'\] without one: \{"):
+            workload.prepare(scenarios)
+        self.assertEqual(64, len(self.asked("place", scenarios.PINNED_AGENT_TYPE)))
+
+    def test_prepare_asks_for_nothing_where_no_node_declares_a_stock(self):
+        with patch.dict(CAPABILITIES, {"s1": ["worker"], "s2": ["worker"]}):
+            laid = workload.prepare(scenarios)
+        self.assertEqual({}, laid["nodes"])
+        self.assertEqual([], self.commands)
 
     def test_prepare_gives_up_on_a_node_the_policy_never_picks(self):
-        self.pinned_nodes = ["s1"] * 20
-        with self.assertRaisesRegex(AssertionError, r"16 pinned probes of workload left \['s2'\] without one: \{"):
+        self.pinned_nodes = ["s1", "s1"]
+        with self.assertRaisesRegex(AssertionError, r"2 pinned probes of workload left \['s2'\] without one: \{"):
             workload.prepare(scenarios)
-        self.assertEqual(16, len(self.asked("place", scenarios.PINNED_AGENT_TYPE)))
+        self.assertEqual(2, len(self.asked("place", scenarios.PINNED_AGENT_TYPE)))
         self.assertEqual([], self.asked("place", scenarios.BALLAST_AGENT_TYPE))
 
     # ----------------------------------------------------------------- scenario

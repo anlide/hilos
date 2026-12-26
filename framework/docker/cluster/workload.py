@@ -33,9 +33,6 @@ RAM = "ram"
 PIN = "pin"
 # A kind fits() alone takes: any work that costs a slot and nothing else.
 SLOT = "slot"
-# How many pinned probes prepare() asks for at most. The policy picks the node of each, so covering
-# every node may take more asks than there are nodes.
-ASK_LIMIT = 16
 
 
 # --------------------------------------------------------------- what is whose
@@ -190,24 +187,27 @@ def cleanup(s, name=NAME):
 def prepare(s, name=NAME):
     """Lay the workload out from nothing: a pinned probe on every node, then ballast in all free ram.
 
-    The pinned come first and one at a time, because the policy picks the node of each and only its
-    answer says whether another is needed. The ballast is asked for by the count of places free, so
-    somebody else's ballast stays where it is and none of this workload's is left waiting. Returns
-    the picture of the result.
+    The policy picks the node of each pinned probe: the one with the smaller share of its slots taken.
+    So the probes are counted from the load of the nodes in the leader's picture - as many as level every
+    node with the busiest, and one more for each, but no more than there are slots free. The ballast is
+    asked for by the count of places free, so somebody else's ballast stays where it is and none of this
+    workload's is left waiting. Each kind is asked for in one go. Returns the picture of the result.
     """
     cleanup(s, name)
     laid = picture(s, name)
 
-    def bare():
-        pinned = {row["nodeId"] for row in laid["own"][PIN].values() if row["state"] == "started"}
-        return [node for node in laid["nodes"] if node not in pinned]
-
-    for asked in itertools.count():
-        if not bare():
-            break
-        assert asked < ASK_LIMIT, \
-            f"{ASK_LIMIT} pinned probes of {name} left {bare()} without one: {json.dumps(laid)}"
-        laid = _picture(s, _wait_started(s, [want(s, PIN, name)]), name)
+    # Asked for in one go: the leader holds a slot for every probe it is starting, so each ask counts
+    # the ones before it.
+    nodes = laid["nodes"]
+    top = max((row["live"] for row in nodes.values()), default=0)
+    need = sum(top - row["live"] for row in nodes.values()) + len(nodes)
+    free_slots = sum(max(row["free_slots"], 0) for row in nodes.values())
+    pins = min(need, free_slots)
+    views = _wait_started(s, [_ask(s, laid["leader"], PIN, number, name) for number in range(pins)])
+    laid = _picture(s, views, name)
+    pinned = {row["nodeId"] for row in laid["own"][PIN].values() if row["state"] == "started"}
+    bare = [node for node in laid["nodes"] if node not in pinned]
+    assert not bare, f"{pins} pinned probes of {name} left {bare} without one: {json.dumps(laid)}"
 
     # The cleanup left no number taken, and the count is known, so they are asked for in one go.
     places = sum(row["free_ram"] // s.BALLAST_RAM_COST for row in laid["nodes"].values())
