@@ -4,25 +4,46 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Unit;
 
+use Generator;
 use Hilos\Constants\HilosSignalConstants;
 use Hilos\Constants\SignalConstants;
 use Hilos\Constants\SignalPayloadConstants;
 use Hilos\Constants\SignalTypeConstants;
+use Hilos\Constants\TimeConstants;
 use Hilos\Core\Agent\Exception\AgentUnknownActionException;
+use Hilos\Core\Analytics\AnalyticsActionContext;
 use Hilos\Core\Analytics\AnalyticsCollector;
 use Hilos\Core\Analytics\AnalyticsJournalRecord;
 use Hilos\Core\Analytics\DTO\AnalyticsJournalAppendSignalData;
+use Hilos\Core\Browser\Context\BrowserContext;
+use Hilos\Core\Browser\Context\ConnectionIdentity;
 use Hilos\Core\Daemon\DaemonManager;
 use Hilos\Core\Exception\InvalidStateException;
 use Hilos\Core\Exception\UnsupportedOperationException;
 use Hilos\Core\Router\AgentSignalData;
+use Hilos\Core\Router\DTO\SignalDTO;
+use Hilos\Core\Router\SignalData;
+use Hilos\Core\Router\SignalName;
 use Hilos\Core\Router\SignalRouter;
+use Hilos\Core\Router\SignalSource;
+use Hilos\Core\Router\SignalType;
 use Hilos\Core\Router\WebSocketSignalData;
 use Hilos\Environment\EnvAccessor;
 use Hilos\Hilos;
+use Hilos\Runtime\RtRowReader;
+use Hilos\Runtime\RtRowWriter;
+use Hilos\Runtime\RtStaleness;
+use Hilos\Runtime\RtWork;
+use Hilos\Runtime\State\Collection\HilosSessionConnections;
+use Hilos\Runtime\State\Item\HilosSessionConnection;
+use Hilos\Runtime\State\Item\RtState;
+use Hilos\Runtime\View\Collection\HilosSessionConnections as ViewSessionConnections;
+use Hilos\Runtime\View\Context\RtContext;
+use Hilos\Runtime\View\Item\HilosSessionConnection as ViewSessionConnection;
 use Hilos\Socket\SocketException;
 use Hilos\Socket\WebSocket\DTO\WebSocketActionSignalDTO;
 use Hilos\Socket\WebSocket\DTO\WebSocketPageSubscribeSignalDTO;
+use Hilos\Tests\Unit\Fixtures\IdentityTestBrowser;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\TestWith;
 use PHPUnit\Framework\TestCase;
@@ -33,10 +54,13 @@ final class WebSocketClientPageAnalyticsTest extends TestCase
     private const int FINAL_TEXT_FRAME = 0x81;
     private const int MAX_SHORT_PAYLOAD_BYTES = 125;
     private const string OPENING_KEY = '0123456789abcdef0123456789abcdef';
+    private const string ACTION_FRAME = '{"type":"action","action":"probe_action","data":{}}';
 
     private ?SignalRouter $previousSignalRouter = null;
     private ?EnvAccessor $previousEnv = null;
     private ?AnalyticsCollector $previousCollector = null;
+    private ?BrowserContext $previousBrowser;
+    private ?RtContext $previousRt;
 
     /** @return iterable<string, array{string, int}> Actions at their custom limits */
     public static function actionsAtCustomLimits(): iterable
@@ -78,9 +102,13 @@ final class WebSocketClientPageAnalyticsTest extends TestCase
         $this->previousSignalRouter = Hilos::$sr;
         $this->previousEnv = Hilos::$env;
         $this->previousCollector = Hilos::$ac;
+        $this->previousBrowser = Hilos::$browser;
+        $this->previousRt = Hilos::$rt;
         Hilos::$sr = new SignalRouter();
         Hilos::$env = new EnvAccessor();
         Hilos::$ac = new AnalyticsCollector();
+        Hilos::$browser = null;
+        Hilos::$rt = null;
     }
 
     /** Restores the facades replaced by this case. */
@@ -89,6 +117,8 @@ final class WebSocketClientPageAnalyticsTest extends TestCase
         Hilos::$sr = $this->previousSignalRouter;
         Hilos::$env = $this->previousEnv;
         Hilos::$ac = $this->previousCollector;
+        Hilos::$browser = $this->previousBrowser;
+        Hilos::$rt = $this->previousRt;
         parent::tearDown();
     }
 
@@ -265,6 +295,122 @@ final class WebSocketClientPageAnalyticsTest extends TestCase
         self::assertSame([AnalyticsJournalRecord::TYPE_USER_ACTION], array_column($this->records(), AnalyticsJournalRecord::KEY_TYPE));
     }
 
+    /** @param ?int $userId Settled person for the session, or null for a guest */
+    #[TestWith([17], 'signed in')]
+    #[TestWith([null], 'guest session')]
+    public function testTheMasterCapturesTheActionSessionAndReadsIdentityOnce(?int $userId): void
+    {
+        $probe = $this->handshakenProbe();
+        $this->records();
+        $this->mountActionConnections(AnalyticsTestConnection::create($probe->acceptKey, $userId, sessionId: 29));
+        $browser = $this->createMock(BrowserContext::class);
+        $browser->expects(self::once())->method('connectionIdentity')->with($probe->acceptKey)->willReturn(ConnectionIdentity::resolved($userId));
+        Hilos::$browser = $browser;
+
+        $action = $this->queueProbeAction($probe);
+        $records = $this->records();
+        self::assertSame([AnalyticsJournalRecord::TYPE_USER_ACTION], array_column($records, AnalyticsJournalRecord::KEY_TYPE));
+        self::assertSame($probe->acceptKey, $records[0]['acceptKey']);
+        self::assertNull($records[0]['pageKey']);
+        $context = Hilos::$ac->getSignalActionContext($action);
+        self::assertNotNull($context);
+        self::assertGreaterThanOrEqual($records[0]['ts'], $context->ts);
+        self::assertLessThanOrEqual((int)floor(microtime(true) * TimeConstants::MS_PER_SECOND), $context->ts);
+        self::assertSame([
+            AnalyticsCollector::META_USER_ACTION_KEY => $records[0]['key'],
+            AnalyticsActionContext::META_TS => $context->ts,
+            ...($userId === null ? [] : [AnalyticsActionContext::META_USER_ID => $userId]),
+            AnalyticsActionContext::META_SESSION_ID => 29,
+        ], $action->meta);
+
+        Hilos::$sr->queueSignal(
+            new SignalSource(SignalSource::AGENT, 'probe_agent'),
+            new SignalType(SignalTypeConstants::AGENT_SIGNAL),
+            new SignalName('probe_reply'),
+            new AgentSignalData(new SignalData()),
+        );
+        self::assertSame([], Hilos::$sr->getNextQueuedSignal()?->meta);
+    }
+
+    /** A project without a registry confirms its settled guest with a timestamp alone. */
+    public function testASettledGuestWithoutARegistryHasOnlyAConfirmationTime(): void
+    {
+        $probe = $this->handshakenProbe();
+        $this->records();
+        Hilos::$browser = new IdentityTestBrowser(userId: null, admin: false);
+
+        $action = $this->queueProbeAction($probe);
+        $records = $this->records();
+        $context = Hilos::$ac->getSignalActionContext($action);
+        self::assertNotNull($context);
+        self::assertGreaterThanOrEqual($records[0]['ts'], $context->ts);
+        self::assertSame([
+            AnalyticsCollector::META_USER_ACTION_KEY => $records[0]['key'],
+            AnalyticsActionContext::META_TS => $context->ts,
+        ], $action->meta);
+    }
+
+    /** @param string $case Reason the master cannot confirm the actor */
+    #[TestWith(['pending'])]
+    #[TestWith(['no browser context'])]
+    #[TestWith(['person without a registry'])]
+    #[TestWith(['nonpositive user'])]
+    #[TestWith(['missing row'])]
+    #[TestWith(['stale row'])]
+    #[TestWith(['missing session'])]
+    #[TestWith(['nonpositive session'])]
+    public function testAnUnconfirmedConnectionKeepsOnlyTheAttemptKey(string $case): void
+    {
+        $probe = $this->handshakenProbe();
+        $this->records();
+        $sessionId = match ($case) {
+            'missing session' => null,
+            'nonpositive session' => 0,
+            default => 29,
+        };
+        if ($case !== 'person without a registry') {
+            $row = $case === 'missing row' ? null : AnalyticsTestConnection::create($probe->acceptKey, 17, sessionId: $sessionId);
+            $this->mountActionConnections($row);
+        }
+        if ($case !== 'no browser context') {
+            $browser = $this->createMock(BrowserContext::class);
+            $browser->expects(self::once())->method('connectionIdentity')->willReturn(match ($case) {
+                'pending' => ConnectionIdentity::pending(),
+                'nonpositive user' => ConnectionIdentity::resolved(0),
+                default => ConnectionIdentity::resolved(17),
+            });
+            Hilos::$browser = $browser;
+        }
+
+        if ($case === 'stale row') {
+            RtStaleness::mark(AnalyticsTestConnections::COLLECTION, [$probe->acceptKey], microtime(true));
+        }
+        try {
+            $action = $this->queueProbeAction($probe);
+        } finally {
+            RtStaleness::clear(AnalyticsTestConnections::COLLECTION, [$probe->acceptKey]);
+        }
+        $records = $this->records();
+        self::assertSame([AnalyticsCollector::META_USER_ACTION_KEY => $records[0]['key']], $action->meta);
+        self::assertNull(Hilos::$ac->getSignalActionContext($action));
+    }
+
+    /** @param bool $enabled Whether the collector is present but has no open connection */
+    #[TestWith([false], 'collector disabled')]
+    #[TestWith([true], 'collector does not know this connection')]
+    public function testTheMasterDoesNotReadIdentityWithoutAnAttemptKey(bool $enabled): void
+    {
+        $probe = $this->handshakenProbe();
+        $this->records();
+        Hilos::$ac = $enabled ? new AnalyticsCollector() : null;
+        $browser = $this->createMock(BrowserContext::class);
+        $browser->expects(self::never())->method('connectionIdentity');
+        Hilos::$browser = $browser;
+
+        self::assertSame([], $this->queueProbeAction($probe)->meta);
+        self::assertFalse(Hilos::$sr->hasQueuedSignals());
+    }
+
     /**
      * @param string $action Action with its own limit
      * @param int $messageBytes Complete fragmented message size
@@ -428,6 +574,43 @@ final class WebSocketClientPageAnalyticsTest extends TestCase
     }
 
     /**
+     * @param WebSocketClientTestProbe $probe Handshaken socket accepting the probe action
+     * @return SignalDTO Action as it leaves the socket for the master's queue
+     */
+    private function queueProbeAction(WebSocketClientTestProbe $probe): SignalDTO
+    {
+        $probe->feed($this->textFrame(self::ACTION_FRAME));
+        $action = Hilos::$sr->getNextQueuedSignal();
+        self::assertNotNull($action);
+        self::assertSame(SignalTypeConstants::ACTION, $action->signalType->getType());
+
+        return $action;
+    }
+
+    /** @param ?AnalyticsTestConnection $row Connection replica, or null for an empty registry */
+    private function mountActionConnections(?AnalyticsTestConnection $row): void
+    {
+        $connections = AnalyticsTestConnections::init();
+        if ($row !== null) {
+            $connections->add($row);
+        }
+        Hilos::$rt = new class($connections) extends RtContext {
+            public function __construct(private readonly AnalyticsTestConnections $connections)
+            {
+                parent::__construct();
+            }
+
+            /** Mounts this project's socket registry. */
+            public function configure(): void
+            {
+                $this->_stateCollections[AnalyticsTestConnections::COLLECTION] = $this->connections;
+                $this->setRepresent(AnalyticsTestConnections::COLLECTION, AnalyticsTestConnectionViews::class);
+            }
+        };
+        Hilos::$rt->configure();
+    }
+
+    /**
      * @return list<array<string, mixed>> Journal records, excluding queued browser signals
      */
     private function records(): array
@@ -449,6 +632,64 @@ final class WebSocketClientPageAnalyticsTest extends TestCase
         }
 
         return $records;
+    }
+}
+
+/** Session-stage replica without project fields. */
+final class AnalyticsTestConnection extends HilosSessionConnection
+{
+    /** @return Generator<int, RtWork, int, void> Empty project initialization */
+    protected function initOwn(): Generator
+    {
+        yield from [];
+    }
+
+    /**
+     * @param RtRowReader $row Replica row without project fields
+     * @return Generator<int, RtWork, int, void> Empty project hydration
+     */
+    protected function hydrateOwn(RtRowReader $row): Generator
+    {
+        yield from [];
+    }
+
+    /**
+     * @param RtRowWriter $out Row destination
+     * @return Generator<int, RtWork, int, void> Empty project export
+     */
+    protected function exportOwn(RtRowWriter $out): Generator
+    {
+        yield from [];
+    }
+
+    /**
+     * @param RtRowReader $diff Replica change without project fields
+     * @return Generator<int, RtWork, int, void> Empty project patch
+     */
+    protected function applyOwnDiff(RtRowReader $diff): Generator
+    {
+        yield from [];
+    }
+}
+
+/** @extends HilosSessionConnections<AnalyticsTestConnection> */
+final class AnalyticsTestConnections extends HilosSessionConnections
+{
+    public const string COLLECTION = 'actionAnalyticsConnections';
+
+    public const string STATE_CLASS = AnalyticsTestConnection::class;
+}
+
+/** Represented session-stage registry for the probe. */
+final class AnalyticsTestConnectionViews extends ViewSessionConnections
+{
+    /**
+     * @param AnalyticsTestConnection $state Backing connection replica
+     * @return ViewSessionConnection Session-stage view
+     */
+    protected function createRtItem(RtState $state): ViewSessionConnection
+    {
+        return new class($state) extends ViewSessionConnection {};
     }
 }
 

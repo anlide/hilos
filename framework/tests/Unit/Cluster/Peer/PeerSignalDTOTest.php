@@ -10,6 +10,8 @@ use Hilos\Cluster\Peer\DTO\PeerDTO;
 use Hilos\Cluster\Peer\DTO\PeerSignalDTO;
 use Hilos\Cluster\Peer\Request\PeerRequestWire;
 use Hilos\Cluster\Placement\PlacementId;
+use Hilos\Core\Analytics\AnalyticsActionContext;
+use Hilos\Core\Analytics\AnalyticsCollector;
 use Hilos\Core\Daemon\PageHandoffIdentity;
 use Hilos\Core\Table\DTO\TableWindowDescriptorDTO;
 use Hilos\Constants\SignalConstants;
@@ -171,6 +173,27 @@ final class PeerSignalDTOTest extends TestCase
         self::assertInstanceOf(PeerSignalDTO::class, $parsed);
         self::assertInstanceOf(WebSocketActionSignalDTO::class, $parsed->signal->data);
         self::assertSame($frame->toArray(), $parsed->toArray());
+    }
+
+    /** A peer restores the accepting master's context as integer metadata on the action. */
+    public function testAForwardedActionKeepsItsAnalyticsContext(): void
+    {
+        $action = new WebSocketActionSignalDTO('browser-key', 'project_action', []);
+        $context = new AnalyticsActionContext(17, 29, 1767225600123);
+        $meta = [AnalyticsCollector::META_USER_ACTION_KEY => 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'] + $context->toMeta();
+        $frame = new PeerSignalDTO('node-A', 'node-B', 'project_agent', '42', new SignalDTO(
+            new SignalSource(SignalSource::WEBSOCKET),
+            new SignalType(SignalTypeConstants::ACTION),
+            new SignalName($action->action),
+            $action,
+            $meta,
+        ));
+
+        $parsed = PeerDTO::fromWire($frame->toJson());
+
+        self::assertInstanceOf(PeerSignalDTO::class, $parsed);
+        self::assertSame($meta, $parsed->signal->meta);
+        self::assertEquals($context, new AnalyticsCollector()->getSignalActionContext($parsed->signal));
     }
 
     #[TestWith([false], 'absent and explicit false')]

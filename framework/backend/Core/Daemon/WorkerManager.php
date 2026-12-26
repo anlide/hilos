@@ -18,6 +18,7 @@ use Hilos\Socket\Worker\WorkerGroupWait;
 use Hilos\Runtime\State\Item\HilosConnection as StateHilosConnection;
 use Generator;
 use Hilos\Auth\AccountOperation\AccountOperationAsks;
+use Hilos\Auth\Impersonation\Takeover;
 use Hilos\Cluster\Peer\PeerLink;
 use Hilos\Core\Analytics\AnalyticsCollector;
 use Hilos\Constants\AgentConstants;
@@ -3819,6 +3820,19 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
 
             case SignalTypeConstants::ACTION:
                 if ($signalData instanceof WebSocketActionSignalDTO) {
+                    if ($userActionKey !== null) {
+                        try {
+                            $context = Hilos::$ac?->getSignalActionContext($data->signal);
+                            if ($context !== null) {
+                                $actor = Takeover::resolveActionActor($userActionKey, $context);
+                                if ($actor !== null) {
+                                    Hilos::$ac?->logActionActor($actor);
+                                }
+                            }
+                        } catch (Throwable $failure) {
+                            Logger::logAgentError($agentId, 'Could not record action actor evidence: ' . $failure::class);
+                        }
+                    }
                     Hilos::$ac?->logAgentUserAction($agent->getType(), $agent->getIndex(), $userActionKey, $name, $signalData->toArray());
                     if ($apiRequestKey !== null) {
                         Hilos::$ac?->logApiAgentAction($apiRequestKey, $agent->getType(), $agent->getIndex(), $name, $signalData->toArray());
@@ -3829,7 +3843,7 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
                     // agent-owned alike: it is where the identity wait, the throttle park, the
                     // auth guard and the tracked reply live, and an agent that was called
                     // straight from here reached none of them (HIL-622).
-                    $this->getPageSignalRouter($agentId, $agent)->dispatchAction($signalData, $source);
+                    $this->getPageSignalRouter($agentId, $agent)->dispatchAction($signalData, $source, $userActionKey);
                 } else {
                     Logger::error("onSignalAction - invalid signal data type: " . get_class($signalData));
                 }

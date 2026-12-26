@@ -6,9 +6,11 @@ namespace Hilos\Core\Analytics;
 
 use Closure;
 use Hilos\Constants\HilosAgentType;
+use Hilos\Constants\SignalTypeConstants;
 use Hilos\Constants\TimeConstants;
 use Hilos\Core\Agent\AgentId;
 use Hilos\Core\Exception\InvalidArgumentException;
+use Hilos\Core\Execution\ExecutionContext;
 use Hilos\Core\Router\DTO\SignalDTO;
 use Hilos\Core\Router\SubscriptionRegistry;
 use Hilos\Hilos;
@@ -78,6 +80,9 @@ final class AnalyticsCollector
 
     /** @var ?string Active user action key during synchronous signal dispatch */
     private ?string $activeUserActionKey = null;
+
+    /** @var ?AnalyticsActionContext Connection identity captured while the master queues a browser action */
+    private ?AnalyticsActionContext $activeUserActionContext = null;
 
     /** @var bool Whether the next tick must read the current protected-mode singleton */
     private bool $protectedModeDirty = true;
@@ -189,6 +194,16 @@ final class AnalyticsCollector
     public function identifyBrowserSessionUser(string $sessionToken, int $userId): void
     {
         $this->setBrowserSessionIdentity($sessionToken, self::IDENTITY_TYPE_USER_ID, (string)$userId);
+    }
+
+    /**
+     * Records the worker's evidence of the actor of an accepted attempt.
+     *
+     * @param AnalyticsActionActor $actor Evidence with the attempt key and confirmation moment
+     */
+    public function logActionActor(AnalyticsActionActor $actor): void
+    {
+        $this->record(AnalyticsJournalRecord::actionActor($actor), null, failureAgentId: ExecutionContext::currentAgentId());
     }
 
     /**
@@ -700,21 +715,24 @@ final class AnalyticsCollector
     }
 
     /**
-     * Sets the active user action key used to correlate subsequent signals.
+     * Captures an action key during synchronous dispatch.
      *
      * @param ?string $userActionKey User action key to correlate, or null to clear
+     * @param ?AnalyticsActionContext $context Identity confirmed by the master for the inbound action
      */
-    public function startUserActionCapture(?string $userActionKey): void
+    public function startUserActionCapture(?string $userActionKey, ?AnalyticsActionContext $context = null): void
     {
         $this->activeUserActionKey = $userActionKey;
+        $this->activeUserActionContext = $context;
     }
 
     /**
-     * Clears the active user action correlation key.
+     * Clears the active user action key and context.
      */
     public function clearUserActionCapture(): void
     {
         $this->activeUserActionKey = null;
+        $this->activeUserActionContext = null;
     }
 
     /**
@@ -736,7 +754,7 @@ final class AnalyticsCollector
     /**
      * Builds correlation metadata for an outgoing signal from active synchronous captures.
      *
-     * @return array<string, string> Meta keyed by META_* constants; empty when nothing is active
+     * @return array<string, int|string> Meta keyed by META_* constants, empty when nothing is active
      */
     public function captureSignalMeta(): array
     {
@@ -748,6 +766,7 @@ final class AnalyticsCollector
 
         if ($this->activeUserActionKey !== null) {
             $meta[self::META_USER_ACTION_KEY] = $this->activeUserActionKey;
+            $meta += $this->activeUserActionContext?->toMeta() ?? [];
         }
 
         return $meta;
@@ -764,6 +783,19 @@ final class AnalyticsCollector
     {
         $value = $signal->meta[$key] ?? null;
         return is_string($value) && preg_match(AnalyticsJournalRecord::SESSION_KEY_PATTERN, $value) === 1 ? $value : null;
+    }
+
+    /**
+     * @param SignalDTO $signal Inbound action envelope
+     * @return ?AnalyticsActionContext Confirmed identity on a correlated action, or null without evidence
+     */
+    public function getSignalActionContext(SignalDTO $signal): ?AnalyticsActionContext
+    {
+        if ($signal->signalType->getType() !== SignalTypeConstants::ACTION || $this->getSignalMetaKey($signal, self::META_USER_ACTION_KEY) === null) {
+            return null;
+        }
+
+        return AnalyticsActionContext::fromMeta($signal->meta);
     }
 
     /** @return bool Whether buffered data or stops held by the freeze need another tick */
@@ -820,7 +852,7 @@ final class AnalyticsCollector
     {
         $this->flush();
         $this->activeApiRequestKey = null;
-        $this->activeUserActionKey = null;
+        $this->clearUserActionCapture();
     }
 
     /**
@@ -842,7 +874,7 @@ final class AnalyticsCollector
         $lost = $this->outbox->clear();
         $this->outbox->countLoss(AnalyticsLossReason::RESTORE, $lost, $this->nowTs(), $this->nowTs());
         $this->activeApiRequestKey = null;
-        $this->activeUserActionKey = null;
+        $this->clearUserActionCapture();
         $this->connections = [];
     }
 
@@ -868,16 +900,21 @@ final class AnalyticsCollector
      * @param array<string, mixed> $record Record built by {@see AnalyticsJournalRecord}
      * @param ?AnalyticsJournalSession $agentSession Agent session the record names, null for none
      * @param ?array<string, array<string, mixed>> $sessions Sessions the record names, when not derived from the agent session
+     * @param ?string $failureAgentId Agent whose error log receives a queue failure, or null for the process log
      */
-    private function record(array $record, ?AnalyticsJournalSession $agentSession, ?array $sessions = null): void
-    {
+    private function record(
+        array $record,
+        ?AnalyticsJournalSession $agentSession,
+        ?array $sessions = null,
+        ?string $failureAgentId = null,
+    ): void {
         if (!$this->recordable()) {
             $this->outbox->countLoss(AnalyticsLossReason::RESTORE, 1, $this->nowTs(), $this->nowTs());
             return;
         }
 
         $named = $sessions ?? ($agentSession === null ? [] : $this->sessionsNamedBy($agentSession));
-        $this->toOutbox(fn() => $this->outbox->add($record, $named, $this->nowTs(), $this->intervalNowMs()));
+        $this->toOutbox(fn() => $this->outbox->add($record, $named, $this->nowTs(), $this->intervalNowMs()), $failureAgentId);
     }
 
     /**
@@ -945,13 +982,18 @@ final class AnalyticsCollector
      * Runs a change of the outbox, containing the one failure it can raise.
      *
      * @param Closure(): void $change The change
+     * @param ?string $failureAgentId Agent whose error log receives a queue failure, or null for the process log
      */
-    private function toOutbox(Closure $change): void
+    private function toOutbox(Closure $change, ?string $failureAgentId = null): void
     {
         try {
             $change();
         } catch (InvalidArgumentException $failure) {
-            Logger::error('Analytics batch could not be queued for the journal: ' . $failure->getMessage());
+            if ($failureAgentId !== null) {
+                Logger::logAgentError($failureAgentId, 'Analytics batch could not be queued for the journal: ' . $failure::class);
+            } else {
+                Logger::error('Analytics batch could not be queued for the journal: ' . $failure->getMessage());
+            }
         }
     }
 

@@ -11,6 +11,10 @@ use Hilos\Constants\HilosSignalConstants;
 use Hilos\Constants\SignalConstants;
 use Hilos\Core\Agent\AbstractAgent;
 use Hilos\Core\Agent\Config\AgentRegistryKey;
+use Hilos\Core\Analytics\AnalyticsCollector;
+use Hilos\Core\Analytics\AnalyticsJournalRecord;
+use Hilos\Core\Analytics\AnalyticsPersonEvent;
+use Hilos\Core\Analytics\DTO\AnalyticsJournalAppendSignalData;
 use Hilos\Core\Browser\Context\BrowserContext;
 use Hilos\Core\Browser\Context\ConnectionIdentity;
 use Hilos\Core\Execution\ExecutionContext;
@@ -53,12 +57,15 @@ final class AgentActionRailsTest extends TestCase
 
     private const string SESSION_IDENTITY = '1b4f0e9851971998e732078544c96b36c3d01cedf7caa332359d6f1d83567014';
 
+    private ?AnalyticsCollector $previousCollector = null;
+
     private ?SignalRouter $previousSignalRouter = null;
 
     private ?EnvAccessor $previousEnv = null;
 
     protected function setUp(): void
     {
+        $this->previousCollector = HilosFacade::$ac;
         $this->previousSignalRouter = HilosFacade::$sr;
         $this->previousEnv = HilosFacade::$env;
         HilosFacade::$sr = new AgentRailsTestSignalRouter();
@@ -71,6 +78,7 @@ final class AgentActionRailsTest extends TestCase
         putenv(EnvConstants::HILOS_AUTH_THROTTLE_ENABLED->name);
         HilosFacade::$env = $this->previousEnv;
         HilosFacade::$sr = $this->previousSignalRouter;
+        HilosFacade::$ac = $this->previousCollector;
         HilosFacade::resetBrowser();
 
         parent::tearDown();
@@ -165,6 +173,29 @@ final class AgentActionRailsTest extends TestCase
         $this->assertInstanceOf(PageActionSuccessSignalData::class, $this->successAck());
     }
 
+    public function testAcceptedAgentActionRecordsItsAttemptKey(): void
+    {
+        HilosFacade::$ac = new AnalyticsCollector();
+        HilosFacade::$browser = new AgentRailsTestBrowser(42);
+        $agent = new AgentRailsTestAgent();
+        $attemptKey = '1d93571fac874ed3aeb4f18e6bdf6732';
+
+        $this->dispatch($agent, AgentRailsTestAgent::GUARDED_ACTION, userActionKey: $attemptKey);
+        $this->assertSame(self::ACCEPT_KEY, $agent->handledAcceptKey);
+        HilosFacade::$ac->flush();
+
+        $signal = HilosFacade::$sr->getNextQueuedSignal();
+        $this->assertInstanceOf(AgentSignalData::class, $signal?->data);
+        $this->assertInstanceOf(AnalyticsJournalAppendSignalData::class, $signal->data->data);
+        $this->assertCount(1, $signal->data->data->lines);
+        $record = json_decode($signal->data->data->lines[0], true, flags: JSON_THROW_ON_ERROR);
+        $this->assertSame(AnalyticsJournalRecord::TYPE_PERSON_EVENT, $record[AnalyticsJournalRecord::KEY_TYPE]);
+        $this->assertSame(AnalyticsPersonEvent::ACTION, $record[AnalyticsJournalRecord::KEY_EVENT_KIND]);
+        $this->assertSame(AgentRailsTestAgent::GUARDED_ACTION, $record[AnalyticsJournalRecord::KEY_ACTION]);
+        $this->assertSame($attemptKey, $record['actionKey'] ?? null);
+        $this->assertNull(HilosFacade::$sr->getNextQueuedSignal());
+    }
+
     public function testThrottledAgentActionWaitsForItsVerdictBeforeTheHandler(): void
     {
         $agent = new AgentRailsTestAgent();
@@ -201,10 +232,15 @@ final class AgentActionRailsTest extends TestCase
      * @param AgentRailsTestAgent $agent Agent owning the action
      * @param string $action Action name to dispatch
      * @param ?string $requestId Client-minted request id, or null for an untracked action
+     * @param ?string $userActionKey Source attempt key, or null when none was assigned
      * @return PageSignalRouter Router the action went through, for verdict delivery
      */
-    private function dispatch(AgentRailsTestAgent $agent, string $action, ?string $requestId = null): PageSignalRouter
-    {
+    private function dispatch(
+        AgentRailsTestAgent $agent,
+        string $action,
+        ?string $requestId = null,
+        ?string $userActionKey = null,
+    ): PageSignalRouter {
         $router = new PageSignalRouter(new AgentRailsTestPageFactory($agent), new ActionRouteConfig([]));
         $router->dispatchAction(
             new WebSocketActionSignalDTO(
@@ -215,6 +251,7 @@ final class AgentActionRailsTest extends TestCase
                 sessionIdentity: self::SESSION_IDENTITY,
             ),
             SignalSource::WEBSOCKET,
+            $userActionKey,
         );
 
         return $router;

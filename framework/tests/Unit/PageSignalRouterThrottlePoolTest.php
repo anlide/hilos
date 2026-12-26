@@ -11,6 +11,10 @@ use Hilos\Auth\Throttle\ThrottleIdentity;
 use Hilos\Auth\Throttle\ThrottleScope;
 use Hilos\Constants\EnvConstants;
 use Hilos\Constants\HilosSignalConstants;
+use Hilos\Core\Analytics\AnalyticsCollector;
+use Hilos\Core\Analytics\AnalyticsJournalRecord;
+use Hilos\Core\Analytics\AnalyticsPersonEvent;
+use Hilos\Core\Analytics\DTO\AnalyticsJournalAppendSignalData;
 use Hilos\Core\Catalog\CatalogProviderInterface;
 use Hilos\Core\Execution\ExecutionContext;
 use Hilos\Core\Feature\Definition\AuthThrottleFeature;
@@ -40,6 +44,7 @@ use Hilos\Runtime\View\Collection\AuthAttempts;
 use Hilos\Runtime\View\Context\RtContext;
 use Hilos\Socket\WebSocket\DTO\WebSocketActionSignalDTO;
 use Hilos\Status\DTO\StatusSubscribeActionDTO;
+use Hilos\Tests\Unit\Fixtures\IdentityTestBrowser;
 use Hilos\TruthSource\RtTruthSourceRegistry;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
@@ -68,6 +73,10 @@ final class PageSignalRouterThrottlePoolTest extends TestCase
 
     private const int RETRY_AFTER = 120;
 
+    private const string ATTEMPT_KEY = '2e91b450bc2f4d43a45253805d49692e';
+
+    private ?AnalyticsCollector $previousCollector = null;
+
     private ?SignalRouter $previousSignalRouter = null;
 
     private ?EnvAccessor $previousEnv = null;
@@ -78,6 +87,7 @@ final class PageSignalRouterThrottlePoolTest extends TestCase
 
     protected function setUp(): void
     {
+        $this->previousCollector = HilosFacade::$ac;
         $this->previousSignalRouter = HilosFacade::$sr;
         $this->previousEnv = HilosFacade::$env;
         $this->previousRt = HilosFacade::$rt;
@@ -98,6 +108,7 @@ final class PageSignalRouterThrottlePoolTest extends TestCase
         HilosFacade::$setting = $this->previousSetting;
         HilosFacade::$env = $this->previousEnv;
         HilosFacade::$sr = $this->previousSignalRouter;
+        HilosFacade::$ac = $this->previousCollector;
         HilosFacade::resetBrowser();
 
         parent::tearDown();
@@ -297,6 +308,54 @@ final class PageSignalRouterThrottlePoolTest extends TestCase
         $this->assertSame(self::RETRY_AFTER, $page->actionException->retryAfter);
     }
 
+    public function testAllowedActionKeepsItsAttemptKeyAfterAllThrottleVerdicts(): void
+    {
+        HilosFacade::$ac = new AnalyticsCollector();
+        HilosFacade::$browser = new IdentityTestBrowser(42, false);
+        $page = $this->dispatchThrottledAction(userActionKey: self::ATTEMPT_KEY);
+        $checks = $this->queuedChecks();
+        $this->assertCount(2, $checks);
+
+        $this->deliverVerdict($page->router, new ThrottleVerdictSignalData($checks[0]->requestKey, true));
+        $this->assertFalse($page->handled);
+        HilosFacade::$ac->flush();
+        $this->assertNull(HilosFacade::$sr->getNextQueuedSignal());
+
+        $this->deliverVerdict($page->router, new ThrottleVerdictSignalData($checks[1]->requestKey, true));
+        $this->assertTrue($page->handled);
+        $this->assertNull($page->actionException);
+        HilosFacade::$ac->flush();
+
+        $signal = HilosFacade::$sr->getNextQueuedSignal();
+        $this->assertInstanceOf(AgentSignalData::class, $signal?->data);
+        $this->assertInstanceOf(AnalyticsJournalAppendSignalData::class, $signal->data->data);
+        $this->assertCount(1, $signal->data->data->lines);
+        $record = json_decode($signal->data->data->lines[0], true, flags: JSON_THROW_ON_ERROR);
+        $this->assertSame(AnalyticsJournalRecord::TYPE_PERSON_EVENT, $record[AnalyticsJournalRecord::KEY_TYPE]);
+        $this->assertSame(AnalyticsPersonEvent::ACTION, $record[AnalyticsJournalRecord::KEY_EVENT_KIND]);
+        $this->assertSame(self::ATTEMPT_KEY, $record['actionKey'] ?? null);
+        $this->assertNull(HilosFacade::$sr->getNextQueuedSignal());
+    }
+
+    public function testThrottleRefusalDoesNotRecordAPersonalAction(): void
+    {
+        HilosFacade::$ac = new AnalyticsCollector();
+        HilosFacade::$browser = new IdentityTestBrowser(42, false);
+        $page = $this->dispatchThrottledAction(requestId: 'req-analytics', userActionKey: self::ATTEMPT_KEY);
+        $checks = $this->queuedChecks();
+        $this->assertCount(2, $checks);
+
+        $this->deliverVerdict($page->router, new ThrottleVerdictSignalData($checks[0]->requestKey, false, self::RETRY_AFTER));
+        $this->deliverVerdict($page->router, new ThrottleVerdictSignalData($checks[1]->requestKey, true));
+
+        $this->assertFalse($page->handled);
+        $this->assertInstanceOf(ActionRateLimitedException::class, $page->trackedFailure);
+        $this->assertSame(ActionRateLimitedException::ERROR_CODE, $page->trackedFailure->errorCode);
+        $this->assertSame(self::RETRY_AFTER, $page->trackedFailure->retryAfter);
+        HilosFacade::$ac->flush();
+        $this->assertNull(HilosFacade::$sr->getNextQueuedSignal());
+    }
+
     public function testATrackedCallerIsToldHowLongToWait(): void
     {
         $page = $this->dispatchThrottledAction(requestId: 'req-1');
@@ -379,12 +438,13 @@ final class PageSignalRouterThrottlePoolTest extends TestCase
      * Dispatches the throttled action and returns the page it was routed to.
      *
      * @param ?string $requestId Client-minted request id, or null for an untracked action
+     * @param ?string $userActionKey Source attempt key, or null when none was assigned
      * @return ThrottlePoolTestPage Page the action was routed to
      * @throws PageNotFoundException When the fixture page cannot be resolved
      */
-    private function dispatchThrottledAction(?string $requestId = null): ThrottlePoolTestPage
+    private function dispatchThrottledAction(?string $requestId = null, ?string $userActionKey = null): ThrottlePoolTestPage
     {
-        return $this->dispatchAction(ThrottlePoolTestPage::THROTTLED_ACTION, $requestId);
+        return $this->dispatchAction(ThrottlePoolTestPage::THROTTLED_ACTION, $requestId, userActionKey: $userActionKey);
     }
 
     /**
@@ -394,6 +454,7 @@ final class PageSignalRouterThrottlePoolTest extends TestCase
      * @param ?string $requestId Client-minted request id, or null for an untracked action
      * @param array<string, mixed> $payload Payload to parse before asking for verdicts
      * @param string $verdictSignal Parking agent's own answer name
+     * @param ?string $userActionKey Source attempt key, or null when none was assigned
      * @return ThrottlePoolTestPage Page the action was routed to
      * @throws PageNotFoundException When the fixture page cannot be resolved
      */
@@ -402,6 +463,7 @@ final class PageSignalRouterThrottlePoolTest extends TestCase
         ?string $requestId = null,
         array $payload = [],
         string $verdictSignal = HilosSignalConstants::HILOS_AUTH_THROTTLE_VERDICT,
+        ?string $userActionKey = null,
     ): ThrottlePoolTestPage {
         $factory = new ThrottlePoolTestPageFactory(new ThrottlePoolTestAgent());
         $router = new PageSignalRouter(
@@ -424,6 +486,7 @@ final class PageSignalRouterThrottlePoolTest extends TestCase
                 sessionIdentity: self::SESSION_IDENTITY,
             ),
             SignalSource::WEBSOCKET,
+            $userActionKey,
         );
 
         $page = $factory->getPage(ThrottlePoolTestPage::PAGE);

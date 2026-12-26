@@ -98,6 +98,7 @@ use Hilos\Socket\WebSocket\DTO\WebSocketTableRowFocusSignalDTO;
 use Hilos\Socket\WebSocket\DTO\WebSocketTableViewportSignalDTO;
 use Hilos\Users\AccountStandingResolver;
 use Hilos\Utils\Logger;
+use SensitiveParameter;
 use Throwable;
 
 /**
@@ -1399,15 +1400,19 @@ class PageSignalRouter
      *
      * @param WebSocketActionSignalDTO $data Signal data
      * @param string $source Signal source
+     * @param ?string $userActionKey Analytics attempt key from the receiving master, or null
      * @throws InvalidArgumentException When the action-error signal cannot be named
      */
-    public function dispatchAction(WebSocketActionSignalDTO $data, string $source): void
-    {
-        if ($this->parkUntilIdentified(PendingFrameKind::Action, $data, $source, $data->action)) {
+    public function dispatchAction(
+        WebSocketActionSignalDTO $data,
+        string $source,
+        #[SensitiveParameter] ?string $userActionKey = null,
+    ): void {
+        if ($this->parkUntilIdentified(PendingFrameKind::Action, $data, $source, $data->action, $userActionKey)) {
             return;
         }
 
-        $this->runActionFrame($data, $source);
+        $this->runActionFrame($data, $source, $userActionKey);
     }
 
     /**
@@ -1415,10 +1420,14 @@ class PageSignalRouter
      *
      * @param WebSocketActionSignalDTO $data Signal data
      * @param string $source Signal source
+     * @param ?string $userActionKey Analytics attempt key, or null
      * @throws InvalidArgumentException When the action-error signal cannot be named
      */
-    private function runActionFrame(WebSocketActionSignalDTO $data, string $source): void
-    {
+    private function runActionFrame(
+        WebSocketActionSignalDTO $data,
+        string $source,
+        #[SensitiveParameter] ?string $userActionKey,
+    ): void {
         $host = $this->resolveActionHost($data->action, $data->acceptKey);
         if ($host === null) {
             return;
@@ -1428,10 +1437,10 @@ class PageSignalRouter
 
         try {
             $dto = $this->createActionPayloadDTO($host, $data);
-            if ($this->deferForThrottleVerdict($host, $data, $dto)) {
+            if ($this->deferForThrottleVerdict($host, $data, $dto, $userActionKey)) {
                 return;
             }
-            $this->runAction($host, $data->acceptKey, $data->action, $dto, $data->requestId, $data->clientIp);
+            $this->runAction($host, $data->acceptKey, $data->action, $dto, $data->requestId, $data->clientIp, $userActionKey);
         } catch (Throwable $e) {
             $this->failAction($host, $data->acceptKey, $data->action, $dto, $data->requestId, $e);
         }
@@ -1505,6 +1514,7 @@ class PageSignalRouter
      * @param ?string $page Page name, or null for an action
      * @param ?array<string, mixed> $params Route params, or null for an action
      * @param ?string $clientIp Address carried by an action frame, or null
+     * @param ?string $actionKey Analytics attempt key for an action, or null
      * @throws HilosException When the takeover's session cannot be read
      */
     private function recordPersonEvent(
@@ -1514,6 +1524,7 @@ class PageSignalRouter
         ?string $page = null,
         ?array $params = null,
         ?string $clientIp = null,
+        #[SensitiveParameter] ?string $actionKey = null,
     ): void {
         if (Hilos::$ac === null) {
             return;
@@ -1537,6 +1548,7 @@ class PageSignalRouter
             $params,
             $clientIp,
             (int)floor(microtime(true) * TimeConstants::MS_PER_SECOND),
+            $actionKey,
         ));
     }
 
@@ -1562,6 +1574,7 @@ class PageSignalRouter
      * @param ActionPayloadDTO $dto Parsed action payload
      * @param ?string $requestId Client-minted request id, or null for an untracked action
      * @param ?string $clientIp Peer address carried by the action, or null
+     * @param ?string $userActionKey Analytics attempt key, or null
      * @throws ActionForbiddenException When the page's ADMIN level denies the acting user
      * @throws ActionAccountFrozenException When a frozen person asks for an action that neither only reads,
      *     belongs to the session, nor is an exit outside a takeover
@@ -1578,13 +1591,20 @@ class PageSignalRouter
         ActionPayloadDTO $dto,
         ?string $requestId,
         ?string $clientIp,
+        #[SensitiveParameter] ?string $userActionKey,
     ): void {
         if ($host instanceof AbstractPage) {
             $this->assertPageAccessLevel($host, $acceptKey, $action);
         }
         $this->assertActionAuthorized($host, $action, $acceptKey);
         $this->assertTakeover($host, $action, $acceptKey);
-        $this->recordPersonEvent($acceptKey, AnalyticsPersonEvent::ACTION, action: $action, clientIp: $clientIp);
+        $this->recordPersonEvent(
+            $acceptKey,
+            AnalyticsPersonEvent::ACTION,
+            action: $action,
+            clientIp: $clientIp,
+            actionKey: $userActionKey,
+        );
         $administratorId = Takeover::administratorBehind($acceptKey);
         $connection = Hilos::$rt?->sessionConnectionsSource()?->get($acceptKey);
         $receipt = JournalReceiptData::web(
@@ -1721,6 +1741,7 @@ class PageSignalRouter
      * @param ActionHostInterface $host Owner the action was routed to
      * @param WebSocketActionSignalDTO $data Action being dispatched
      * @param ActionPayloadDTO $dto Parsed action payload, held for the resumed dispatch
+     * @param ?string $userActionKey Analytics attempt key, or null
      * @return bool True when the action has been parked and must not run now
      * @throws ActionRateLimitedException When a block on one of this action's keys is already in force
      */
@@ -1728,6 +1749,7 @@ class PageSignalRouter
         ActionHostInterface $host,
         WebSocketActionSignalDTO $data,
         ActionPayloadDTO $dto,
+        #[SensitiveParameter] ?string $userActionKey,
     ): bool {
         if (!in_array($data->action, $host->throttledActions(), true) || !$this->throttleGate->enabled()) {
             return false;
@@ -1757,6 +1779,7 @@ class PageSignalRouter
             askedAt: $now,
             deadline: $now + $this->throttleGate->verdictTimeoutSeconds(),
             awaitingVerdicts: count($checks),
+            userActionKey: $userActionKey,
         );
 
         foreach ($checks as $check) {
@@ -1889,7 +1912,13 @@ class PageSignalRouter
                 }
 
                 $this->runAction(
-                    $entry->host, $entry->acceptKey, $entry->action, $entry->dto, $entry->requestId, $entry->clientIp,
+                    $entry->host,
+                    $entry->acceptKey,
+                    $entry->action,
+                    $entry->dto,
+                    $entry->requestId,
+                    $entry->clientIp,
+                    $entry->userActionKey,
                 );
             } catch (Throwable $e) {
                 $this->failAction($entry->host, $entry->acceptKey, $entry->action, $entry->dto, $entry->requestId, $e);
@@ -2396,6 +2425,7 @@ class PageSignalRouter
      *     |WebSocketTableRowFocusSignalDTO $data Frame as it arrived
      * @param string $source Signal source the frame was dispatched with
      * @param string $name Signal name the frame was dispatched with
+     * @param ?string $userActionKey Analytics attempt key for an action, or null
      * @return bool True when the frame has been parked and must not run now
      */
     private function parkUntilIdentified(
@@ -2405,6 +2435,7 @@ class PageSignalRouter
             |WebSocketTableRowFocusSignalDTO $data,
         string $source,
         string $name,
+        #[SensitiveParameter] ?string $userActionKey = null,
     ): bool {
         $acceptKey = $data->acceptKey;
         if ($acceptKey === '') {
@@ -2424,6 +2455,7 @@ class PageSignalRouter
             name: $name,
             arrivedAt: $arrivedAt,
             deadline: $arrivedAt + self::IDENTITY_WAIT_TIMEOUT_MS / TimeConstants::MS_PER_SECOND,
+            userActionKey: $userActionKey,
         );
 
         return true;
@@ -2665,7 +2697,7 @@ class PageSignalRouter
                 } elseif ($data instanceof WebSocketPageUpdateSubscriptionSignalDTO) {
                     $this->runPageUpdateSubscriptionFrame($data, $frame->source, $frame->name);
                 } elseif ($data instanceof WebSocketActionSignalDTO) {
-                    $this->runActionFrame($data, $frame->source);
+                    $this->runActionFrame($data, $frame->source, $frame->userActionKey);
                 } elseif ($data instanceof WebSocketTableViewportSignalDTO) {
                     $this->runTableViewportFrame($data, $frame->source, $frame->name);
                 } elseif ($data instanceof WebSocketTableRenderedSignalDTO) {

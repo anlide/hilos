@@ -7,6 +7,7 @@ namespace Hilos\Core\Page;
 use Hilos\Auth\Throttle\ThrottleGate;
 use Hilos\Core\Action\ActionHostInterface;
 use Hilos\Core\Router\DTO\ActionPayloadDTO;
+use SensitiveParameter;
 
 /**
  * One action held mid-dispatch while the anti-abuse layer decides about it (HIL-420).
@@ -33,6 +34,7 @@ final class DeferredAction
      * @param float $askedAt Unix seconds when the throttle agent was asked; a silence of the agent is measured from here
      * @param float $deadline Unix seconds after which the action stops waiting for its verdict
      * @param int $awaitingVerdicts Verdicts still outstanding; the action runs when the last allow lands
+     * @param ?string $userActionKey Analytics attempt key, or null
      */
     public function __construct(
         public readonly ActionHostInterface $host,
@@ -44,6 +46,7 @@ final class DeferredAction
         public readonly float $askedAt,
         public readonly float $deadline,
         public int $awaitingVerdicts,
+        #[SensitiveParameter] public readonly ?string $userActionKey = null,
     ) {
     }
 }

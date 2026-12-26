@@ -6,6 +6,8 @@ namespace Hilos\Tests\Unit\Analytics;
 
 use Hilos\Constants\HilosAgentType;
 use Hilos\Constants\HilosSignalConstants;
+use Hilos\Core\Analytics\AnalyticsActionActor;
+use Hilos\Core\Analytics\AnalyticsActionActorKind;
 use Hilos\Core\Analytics\AnalyticsCollector;
 use Hilos\Core\Analytics\AnalyticsJournalOutbox;
 use Hilos\Core\Analytics\AnalyticsJournalRecord;
@@ -121,6 +123,7 @@ final class AnalyticsJournalOutboxTest extends TestCase
         $collector->logApiAgentAction(self::API_REQUEST_KEY, self::AGENT_TYPE, '4', 'hil_1154_api', ['d' => 4]);
         $collector->attachWsConnectionToBrowserSession('ak', 'token-a', 'UA', 'en');
         $collector->identifyBrowserSessionUser('token-a', 42);
+        $collector->logActionActor(new AnalyticsActionActor(self::USER_ACTION_KEY, AnalyticsActionActorKind::Takeover, 42, 7, self::T0));
         $collector->closeAgentSession(self::AGENT_TYPE, '4');
         $collector->closeWorkerSession();
         // Last, because a rename sends the batch at once.
@@ -137,6 +140,7 @@ final class AnalyticsJournalOutboxTest extends TestCase
             [AnalyticsJournalRecord::TYPE_API_AGENT_ACTION, ['t', 'apiRequestKey', 'agentKey', 'signal', 'payload', 'ts']],
             [AnalyticsJournalRecord::TYPE_WS_CONNECTION_ATTACH, ['t', 'acceptKey', 'sessionToken', 'userAgent', 'acceptLanguage', 'ts']],
             [AnalyticsJournalRecord::TYPE_BROWSER_SESSION_IDENTITY, ['t', 'sessionToken', 'identityType', 'identityValue', 'ts']],
+            [AnalyticsJournalRecord::TYPE_ACTION_ACTOR, ['t', 'actionKey', 'actorKind', 'userId', 'subjectUserId', 'ts']],
             [AnalyticsJournalRecord::TYPE_AGENT_SESSION_STOP, ['t', 'key', 'ts']],
             [AnalyticsJournalRecord::TYPE_WORKER_SESSION_STOP, ['t', 'key', 'ts']],
             [AnalyticsJournalRecord::TYPE_BROWSER_SESSION_RENAME, ['t', 'oldToken', 'newToken', 'ts']],
@@ -155,7 +159,11 @@ final class AnalyticsJournalOutboxTest extends TestCase
         $this->assertNull($records[6]['payload']);
         $this->assertSame(self::API_REQUEST_KEY, $records[6]['apiRequestKey']);
         $this->assertSame(['user_id', '42'], [$records[8]['identityType'], $records[8]['identityValue']]);
-        $this->assertSame([$agent['key'], $worker['key']], [$records[9]['key'], $records[10]['key']]);
+        $this->assertSame(
+            [AnalyticsJournalRecord::TYPE_ACTION_ACTOR, self::USER_ACTION_KEY, AnalyticsActionActorKind::Takeover->value, 42, 7, self::T0],
+            array_values($records[9]),
+        );
+        $this->assertSame([$agent['key'], $worker['key']], [$records[10]['key'], $records[11]['key']]);
     }
 
     /** Authenticated events have the exact wire keys and carry no action body. */

@@ -462,17 +462,28 @@ once in the life of that process and written into every opening it records.
 {"t":"ws_connection_attach","acceptKey","sessionToken","userAgent","acceptLanguage","ts"}
 {"t":"browser_session_rename","oldToken","newToken","ts"}
 {"t":"browser_session_identity","sessionToken","identityType","identityValue","ts"}
-{"t":"person_event","sessionToken","userId","subjectUserId","sessionId","eventKind","action","page","params","ip","ts"}
+{"t":"person_event","sessionToken","userId","subjectUserId","sessionId","eventKind","action","page","params","ip","ts","actionKey"}   the last field only for a keyed action
 {"t":"setting_change","key","setting","operation","ts"}
 {"t":"loss","reason":"<AnalyticsLossReason>","events":n,"fromTs":…,"toTs":…}
 {"t":"journal_end","events":n,"closedTs":…}                   last line of a ready file
 ```
 
-The master's synchronous signal meta carries `userActionKey` or `apiRequestKey`;
-an agent response carries that key in its journal record. A parked HTTP request
-keeps its `api_request` description on the originating connection, but does not
-keep synchronous agent-action capture while it waits. Older journal files may
-contain a masked object payload or null; newly collected actions and signals
+The master's synchronous signal meta carries `userActionKey` or `apiRequestKey`.
+When the collector returns a key for a browser action attempt, the accepting
+master reads identity from the project's in-memory connection registry. A
+settled identity on a current row confirms the context. A session-stage row also needs a
+positive session id. A settled guest in a project without a registry is
+confirmed as well. The master adds `userActionContextTs` (confirmation time in
+Unix milliseconds), `userActionContextUserId` when a person is known, and
+`userActionContextSessionId` when a session is known. These fields travel in
+the internal action meta alongside `userActionKey`, including across nodes and
+while the action waits for delivery. Without an attempt key the master
+skips the identity read. An agent response carries the correlation key in its
+journal record. The action context travels only with the inbound action.
+
+A parked HTTP request keeps its `api_request` description on the originating
+connection, but does not keep synchronous agent-action capture while it waits.
+Older journal files may contain a masked object payload or null. Newly collected actions and signals
 always write `payload: null`. An old payload that cannot be encoded travels as
 null and counts as `payload_dropped`.
 The master's `ip`, `pageKey`,
@@ -530,27 +541,47 @@ The master writes the three fields in every `page_session_open` and
 `page_session_update`. A record with none of them comes from a build that did not
 number views, and [the loader](#loading) reads it by the rules of that time.
 
-`action_actor` carries a server's confirmation of the actor at action
-acceptance, with the confirmation's own source moment. Its six fields are
-required. `guest` carries two null ids, `account` a positive `userId` and a
-null `subjectUserId`, and `takeover` two distinct positive ids for the
-administrator and the target, respectively. Absent evidence leaves the actor
-unknown. The loader accepts these records in version 2. Sending them from the
-server at acceptance remains part of HIL-2745.
+The receiving worker writes `action_actor` when a page or agent action reaches
+its ACTION handler, before the action hooks and access checks. Its six fields
+are required, and `ts` is the master's confirmation time from
+`userActionContextTs`. A confirmed guest gives `guest` with two null ids
+regardless of the presence of a session id. A confirmed person without a
+session id gives `account` with their `userId` and a null `subjectUserId`.
+When the context names both a person and a session, the worker reads that
+session by id. If it still names the confirmed person, a distinct
+impersonator gives `takeover` with the administrator as `userId` and the
+confirmed person as `subjectUserId`. The same session gives `account` when
+its impersonator is absent or matches its user.
+
+A missing attempt key or an absent or malformed context leaves the attempt
+without evidence. The same applies when a confirmed person's context names
+a session whose row is missing or now names someone else. The worker logs
+session read and evidence enqueue exceptions for the agent and continues
+the action. The collector accounts for records lost during a freeze by its
+usual rules.
+
+A repeat delivery uses the original key and confirmation time. An unchanged
+session verdict yields the same evidence. A session that has changed owner
+yields no new evidence, and a different valid verdict is handled by the
+[loader's conflict rule](#loading).
 
 `person_event` is written only when the source has a proven authenticated actor.
 Its `userId` is that actor, not the last user of the browser. During a takeover
 it names the administrator and `subjectUserId` names the account they act in.
 Kinds are `sign_in`, `sign_out`, `takeover_start`, `takeover_stop`, `page_open`,
 `page_update` and `action`. Page events keep route params. Action events keep
-the action name and omit the body. An action event may also carry an
-`actionKey`. Omit it when absent. The loader reads that optional link in
-version 2, and the page router currently sends personal actions without it.
+the action name and omit the body. For page and agent actions, the router
+keeps the original attempt key through the waits for connection identity and
+for throttle verdicts. The action event carries it as `actionKey` whenever
+the worker received a valid key, even if the attempt has no actor evidence.
+Page and session events omit the field.
 A rejected page subscription, a rights reassessment or a resend is not another
 page open. The session holder announces identity events after commit.
 The page router records actions after its access guards and before the handler,
-so an accepted attempt remains an event even if the handler later refuses it.
-The personal action has its own authenticated actor and source moment.
+so an admitted action remains an event even if the handler later refuses it.
+At that point the router resolves the current authenticated actor and
+timestamps the event. The actor and moment can differ from what the master
+confirmed at frame acceptance.
 
 `ws_run_end` says that the launch had ended by `ts`. It counts as an event in
 [the account of losses](#the-ceiling-and-the-account-of-losses). Neither it nor
@@ -961,12 +992,13 @@ node or address.
 
 ### Who acted and what counts
 
-The version 2 journal and loader accept actor evidence and an optional action
-key on a personal action, storing the facts under the attempt key independently
-of arrival order. This is read and load support: the page router still does not
-send the personal action key or actor evidence. Live capture and forwarding at
-frame acceptance remain HIL-2745. The session holder timestamps identity changes
-at source and announces them after commit.
+The master captures the action context at frame acceptance. The receiving
+worker [records the actor evidence](#the-records), and the loader stores it
+under the attempt key independently of arrival order. Personal action events
+use the same key and reflect the authenticated actor when the action passes
+its guards.
+The session holder timestamps identity changes at source and announces them
+after commit.
 
 - Split proven presence at each confirmed participant change, including an
   account change or takeover boundary, at its source time even between
@@ -986,18 +1018,15 @@ at source and announces them after commit.
 **Actions and views**
 
 - For both page and agent actions, carry the original action key and the
-  server-confirmed context at frame acceptance through immediate or deferred
-  dispatch, even on a permission refusal or an account change before handling
-  (not in the code yet — HIL-2745).
-- Use the frame-time rule in [The Records](#the-records) to carry the key of the
-  page open on the action's connection at frame acceptance, or the fact that no
-  page key was present, with the action key and acceptance context even if
-  navigation happens before handling
-  (not in the code yet — HIL-2745).
+  server-confirmed context from frame acceptance to the worker receiving the
+  action, including actions it will refuse.
+- The attempt records the key of the page open on the action's connection
+  at frame acceptance, or the absence of a page key, even if navigation
+  happens before handling. See [The Records](#the-records).
 - Show a dash for an absent page in the visit timeline row when the page field
   is visible to the reader (not in the code yet — HIL-2755).
-- Distinguish a proven guest, a known person, an administrator with a takeover
-  target and a lack of proof (not in the code yet — HIL-2745).
+- Actor evidence distinguishes a proven guest, a known person and an
+  administrator with a takeover target. Absent evidence leaves the actor unknown.
 - Attempts and evidence load independently under the same immutable source
   key. Replay adds no attempt.
 - The stored facts match by that key alone.
@@ -1188,8 +1217,7 @@ already gives 404 on a new subscription.
 
 - The refused Save carries the Settings page key captured at acceptance even
   if its tab navigates before handling, and the other Save carries the absence
-  of a page key because its frame precedes that connection's first page
-  (not in the code yet — HIL-2745).
+  of a page key because its frame precedes that connection's first page.
 - The other Save shows a dash in its visit timeline row when the page field is
   visible to the reader (not in the code yet — HIL-2755).
 - Both Saves link to Ivan's one visit and the unproven action has **S only**

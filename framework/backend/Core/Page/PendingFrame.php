@@ -11,6 +11,7 @@ use Hilos\Socket\WebSocket\DTO\WebSocketPageUpdateSubscriptionSignalDTO;
 use Hilos\Socket\WebSocket\DTO\WebSocketTableFacetsSignalDTO;
 use Hilos\Socket\WebSocket\DTO\WebSocketTableRenderedSignalDTO;
 use Hilos\Socket\WebSocket\DTO\WebSocketTableRowFocusSignalDTO;
+use SensitiveParameter;
 use Hilos\Socket\WebSocket\DTO\WebSocketTableViewportSignalDTO;
 
 /**
@@ -45,6 +46,7 @@ final class PendingFrame
      * @param string $name Signal name the frame was dispatched with (page name for the page doors)
      * @param float $arrivedAt Unix seconds, with microseconds, when the frame arrived and was held
      * @param float $deadline Unix seconds after which the frame is judged whether or not the identity arrived
+     * @param ?string $userActionKey Analytics attempt key for an action, or null
      */
     public function __construct(
         public readonly string $acceptKey,
@@ -56,6 +58,7 @@ final class PendingFrame
         public readonly string $name,
         public readonly float $arrivedAt,
         public readonly float $deadline,
+        #[SensitiveParameter] public readonly ?string $userActionKey = null,
     ) {
     }
 }

@@ -27,6 +27,7 @@ use Hilos\Constants\SignalTypeConstants;
 use Hilos\Constants\SocketConstants;
 use Hilos\Constants\TimeConstants;
 use Hilos\Constants\WebSocketConstants;
+use Hilos\Core\Analytics\AnalyticsActionContext;
 use Hilos\Core\Analytics\AnalyticsBrowserEntry;
 use Hilos\Core\Analytics\AnalyticsPageView;
 use Hilos\Core\EventLoop\EventLoop;
@@ -64,6 +65,8 @@ use Hilos\Files\Upload\UploadMemoryPoolSink;
 use Hilos\Files\Upload\DTO\UploadCreditRequestSignalData;
 use Hilos\ProtectedMode\ProtectedModeAdmissionConstants;
 use Hilos\ProtectedMode\ProtectedModeStubCopy;
+use Hilos\Runtime\RtStaleness;
+use Hilos\Runtime\State\Item\HilosSessionConnection;
 use Hilos\Runtime\State\Item\ProtectedModeRuntime;
 use Hilos\Runtime\Exception\RtBaseException;
 use Hilos\Runtime\RtRowValues;
@@ -3081,6 +3084,37 @@ abstract class WebSocketClient extends AbstractClient implements WebSocketClient
         return new PageConnectionIdentity(PageHandoffIdentity::current($this->acceptKey), Hilos::$browser?->connectionIdentity($this->acceptKey));
     }
 
+    /** @return ?AnalyticsActionContext Identity confirmed from the master's in-memory connection registry */
+    private function readActionAnalyticsContext(): ?AnalyticsActionContext
+    {
+        $identity = Hilos::$browser?->connectionIdentity($this->acceptKey);
+        if ($identity === null || $identity->pending || ($identity->userId !== null && $identity->userId <= 0)) {
+            return null;
+        }
+
+        $sessionId = null;
+        $source = Hilos::$rt?->connectionsSource();
+        if ($source === null) {
+            if ($identity->userId !== null) {
+                return null;
+            }
+        } else {
+            $row = $source->get($this->acceptKey);
+            $collectionKey = Hilos::$rt?->connectionsRegistry()?->getCollectionName();
+            if ($collectionKey === null || $row === null || RtStaleness::staleSince($collectionKey, $this->acceptKey) !== null) {
+                return null;
+            }
+            if ($row instanceof HilosSessionConnection) {
+                $sessionId = $row->sessionId;
+                if ($sessionId === null || $sessionId <= 0) {
+                    return null;
+                }
+            }
+        }
+
+        return new AnalyticsActionContext($identity->userId, $sessionId, (int)floor(microtime(true) * TimeConstants::MS_PER_SECOND));
+    }
+
     /** Retire the opening's admissions when its connection source ceases to confirm the same identity. */
     public function notePageReturnIdentityChanged(): void
     {
@@ -3844,7 +3878,8 @@ abstract class WebSocketClient extends AbstractClient implements WebSocketClient
                 }
                 $this->acceptDeliveryRequest();
                 $userActionKey = Hilos::$ac?->logUserAction($acceptKey, $actionName, $dto->data);
-                Hilos::$ac?->startUserActionCapture($userActionKey);
+                $actionContext = $userActionKey === null ? null : $this->readActionAnalyticsContext();
+                Hilos::$ac?->startUserActionCapture($userActionKey, $actionContext);
                 try {
                     Hilos::$sr->queueSignal(
                         $source,

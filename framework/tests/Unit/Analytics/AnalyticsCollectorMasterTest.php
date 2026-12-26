@@ -6,6 +6,7 @@ namespace Hilos\Tests\Unit\Analytics;
 
 use Hilos\Constants\HilosSignalConstants;
 use Hilos\Constants\SignalTypeConstants;
+use Hilos\Core\Analytics\AnalyticsActionContext;
 use Hilos\Core\Analytics\AnalyticsBrowserEntry;
 use Hilos\Core\Analytics\AnalyticsCollector;
 use Hilos\Core\Analytics\AnalyticsJournalRecord;
@@ -274,6 +275,37 @@ final class AnalyticsCollectorMasterTest extends TestCase
         $this->assertSame($request->key, $records[0]['key']);
         $this->assertSame(200, $records[0]['status']);
         $this->assertSame(12, $records[0]['durationMs']);
+    }
+
+    /** The master shares context only during its keyed capture of the inbound action. */
+    public function testActionContextTravelsWithTheActiveActionKey(): void
+    {
+        $collector = new AnalyticsCollector();
+        $key = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+        $context = new AnalyticsActionContext(17, 29, 1767225600123);
+
+        $collector->startUserActionCapture($key, $context);
+        $meta = $collector->captureSignalMeta();
+        self::assertSame([AnalyticsCollector::META_USER_ACTION_KEY => $key] + $context->toMeta(), $meta);
+
+        $source = new SignalSource(SignalSource::WEBSOCKET);
+        $type = new SignalType(SignalTypeConstants::ACTION);
+        $name = new SignalName('send');
+        $data = new SignalData();
+        $keyOnly = [AnalyticsCollector::META_USER_ACTION_KEY => $key];
+        self::assertEquals($context, $collector->getSignalActionContext(new SignalDTO($source, $type, $name, $data, $meta)));
+        self::assertNull($collector->getSignalActionContext(new SignalDTO($source, $type, $name, $data, $context->toMeta())));
+        self::assertNull($collector->getSignalActionContext(new SignalDTO($source, $type, $name, $data, $keyOnly)));
+        self::assertNull($collector->getSignalActionContext(new SignalDTO(
+            new SignalSource(SignalSource::AGENT, 'chat'), new SignalType(SignalTypeConstants::AGENT_SIGNAL), $name, $data, $meta,
+        )));
+
+        $collector->clearUserActionCapture();
+        self::assertSame([], $collector->captureSignalMeta());
+        $collector->startUserActionCapture(null, $context);
+        self::assertSame([], $collector->captureSignalMeta());
+        $collector->startUserActionCapture($key);
+        self::assertSame($keyOnly, $collector->captureSignalMeta());
     }
 
     /** A number or malformed string from an older signal envelope is no cause key. */

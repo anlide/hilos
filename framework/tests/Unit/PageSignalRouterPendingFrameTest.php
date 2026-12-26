@@ -6,6 +6,10 @@ namespace Hilos\Tests\Unit;
 
 use Hilos\Constants\SignalConstants;
 use Hilos\Constants\SignalTypeConstants;
+use Hilos\Core\Analytics\AnalyticsCollector;
+use Hilos\Core\Analytics\AnalyticsJournalRecord;
+use Hilos\Core\Analytics\AnalyticsPersonEvent;
+use Hilos\Core\Analytics\DTO\AnalyticsJournalAppendSignalData;
 use Hilos\Core\Browser\Context\BrowserContext;
 use Hilos\Core\Browser\Context\ConnectionIdentity;
 use Hilos\Core\Page\AbstractPage;
@@ -18,6 +22,7 @@ use Hilos\Core\Page\PageAccessLevel;
 use Hilos\Core\Page\PageAgentInterface;
 use Hilos\Core\Page\PageRouteParams;
 use Hilos\Core\Page\PageSignalRouter;
+use Hilos\Core\Router\AgentSignalData;
 use Hilos\Core\Router\DTO\ActionPayloadDTO;
 use Hilos\Core\Router\DTO\ActionReplyDTO;
 use Hilos\Core\Router\DTO\PageSubscriptionProofAction;
@@ -83,10 +88,13 @@ final class PageSignalRouterPendingFrameTest extends TestCase
 
     private ?RtContext $previousRt = null;
 
+    private ?AnalyticsCollector $previousCollector = null;
+
     private string $logFile = '';
 
     protected function setUp(): void
     {
+        $this->previousCollector = Hilos::$ac;
         Hilos::$sr = new SignalRouter();
         Hilos::$table = new class extends TableContext {
             public function configure(): void
@@ -102,6 +110,7 @@ final class PageSignalRouterPendingFrameTest extends TestCase
     {
         RtTruthSourceRegistry::unregisterDaemon(StateTableLagRuntime::RT_ITEM);
         Hilos::$rt = $this->previousRt;
+        Hilos::$ac = $this->previousCollector;
         Hilos::$sr = null;
         Hilos::$table = null;
         Hilos::resetBrowser();
@@ -193,6 +202,41 @@ final class PageSignalRouterPendingFrameTest extends TestCase
 
         $this->assertSame(['subscribe', 'action'], $this->page($factory)->handled);
         $this->assertSame([$proof, $originalDeliveryId], $this->page($factory)->actionProof);
+    }
+
+    public function testActionKeepsItsAttemptKeyWhileWaitingForIdentity(): void
+    {
+        Hilos::$ac = new AnalyticsCollector();
+        $browser = $this->mountBrowser();
+        $factory = new PendingFrameTestPageFactory(new PendingFrameTestAgent());
+        $router = $this->router($factory);
+        $attemptKey = '9d560130cb6945d690d0435a99b9915b';
+
+        $router->dispatchAction(
+            new WebSocketActionSignalDTO(self::ACCEPT_KEY, PendingFrameTestPage::ACTION),
+            SignalSource::WEBSOCKET,
+            $attemptKey,
+        );
+        $this->assertSame([], $this->page($factory)->handled);
+        Hilos::$ac->flush();
+        $this->assertNull(Hilos::$sr->getNextQueuedSignal());
+
+        $browser->identity = ConnectionIdentity::resolved(self::USER_ID);
+        $router->releasePendingFrames();
+        $router->releasePendingFrames();
+        $this->assertSame(['action'], $this->page($factory)->handled);
+        Hilos::$ac->flush();
+
+        $signal = Hilos::$sr->getNextQueuedSignal();
+        $this->assertInstanceOf(AgentSignalData::class, $signal?->data);
+        $this->assertInstanceOf(AnalyticsJournalAppendSignalData::class, $signal->data->data);
+        $this->assertCount(1, $signal->data->data->lines);
+        $record = json_decode($signal->data->data->lines[0], true, flags: JSON_THROW_ON_ERROR);
+        $this->assertSame(AnalyticsJournalRecord::TYPE_PERSON_EVENT, $record[AnalyticsJournalRecord::KEY_TYPE]);
+        $this->assertSame(AnalyticsPersonEvent::ACTION, $record[AnalyticsJournalRecord::KEY_EVENT_KIND]);
+        $this->assertSame(self::USER_ID, $record[AnalyticsJournalRecord::KEY_USER_ID]);
+        $this->assertSame($attemptKey, $record['actionKey'] ?? null);
+        $this->assertNull(Hilos::$sr->getNextQueuedSignal());
     }
 
     public function testAnIdentityThatNeverArrivesCostsTheDeadlineAndThenTodaysVerdict(): void

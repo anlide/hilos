@@ -6,6 +6,8 @@ namespace Hilos\Tests\Unit;
 
 use Hilos\Constants\SignalTypeConstants;
 use Hilos\Constants\WorkerConstants;
+use Hilos\Core\Analytics\AnalyticsActionContext;
+use Hilos\Core\Analytics\AnalyticsCollector;
 use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\Core\Router\DTO\SignalDTO;
 use Hilos\Core\Router\SignalData;
@@ -57,11 +59,13 @@ final class DaemonWorkerSignalDTOTest extends TestCase
             data: ['integer' => 19, 'wholeFloat' => 19.0, 'fractionalFloat' => -0.25],
             requestId: 'request-1',
         );
+        $context = new AnalyticsActionContext(17, 29, 1767225600123);
         $frame = new DaemonAgentMessageDTO('project_agent', new SignalDTO(
             new SignalSource(SignalSource::WEBSOCKET),
             new SignalType(SignalTypeConstants::ACTION),
             new SignalName($action->action),
             $action,
+            [AnalyticsCollector::META_USER_ACTION_KEY => 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'] + $context->toMeta(),
         ));
 
         $restored = WorkerDTO::factoryWorkerDTO($frame->toJson());

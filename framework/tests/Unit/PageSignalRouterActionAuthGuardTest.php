@@ -4,11 +4,12 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Unit;
 
-use Hilos\Core\Browser\Context\BrowserContext;
-use Hilos\Core\Browser\Context\ConnectionIdentity;
 use Hilos\Core\Analytics\AnalyticsCollector;
 use Hilos\Core\Analytics\AnalyticsJournalRecord;
+use Hilos\Core\Analytics\AnalyticsPersonEvent;
 use Hilos\Core\Analytics\DTO\AnalyticsJournalAppendSignalData;
+use Hilos\Core\Browser\Context\BrowserContext;
+use Hilos\Core\Browser\Context\ConnectionIdentity;
 use Hilos\Core\Page\AbstractPage;
 use Hilos\Core\Page\AbstractPageFactory;
 use Hilos\Core\Page\ActionRouteConfig;
@@ -23,7 +24,9 @@ use Hilos\Core\Router\SignalRouter;
 use Hilos\Core\Router\SignalSource;
 use Hilos\Core\Router\SignalSourceInterface;
 use Hilos\Hilos as HilosFacade;
+use Hilos\Runtime\View\Context\RtContext;
 use Hilos\Socket\WebSocket\DTO\WebSocketActionSignalDTO;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use Throwable;
 
@@ -34,8 +37,27 @@ use Throwable;
  */
 final class PageSignalRouterActionAuthGuardTest extends TestCase
 {
+    private const string ATTEMPT_KEY = '9c492fa72a014ee6b4c198845ca1b35e';
+
+    private ?AnalyticsCollector $previousCollector = null;
+    private ?SignalRouter $previousRouter = null;
+    private ?RtContext $previousRt = null;
+
+    protected function setUp(): void
+    {
+        $this->previousCollector = HilosFacade::$ac;
+        $this->previousRouter = HilosFacade::$sr;
+        $this->previousRt = HilosFacade::$rt;
+        HilosFacade::$rt = null;
+        HilosFacade::$sr = new SignalRouter();
+        HilosFacade::$ac = new AnalyticsCollector();
+    }
+
     public function tearDown(): void
     {
+        HilosFacade::$ac = $this->previousCollector;
+        HilosFacade::$sr = $this->previousRouter;
+        HilosFacade::$rt = $this->previousRt;
         HilosFacade::resetBrowser();
 
         parent::tearDown();
@@ -53,6 +75,7 @@ final class PageSignalRouterActionAuthGuardTest extends TestCase
         $router->dispatchAction(
             new WebSocketActionSignalDTO('ak-1', ActionAuthGuardTestPage::GUARDED_ACTION),
             'websocket',
+            self::ATTEMPT_KEY,
         );
 
         $page = $factory->getPage(ActionAuthGuardTestPage::PAGE);
@@ -60,6 +83,8 @@ final class PageSignalRouterActionAuthGuardTest extends TestCase
         $this->assertFalse($page->handled);
         $this->assertInstanceOf(ActionUnauthorizedException::class, $page->actionException);
         $this->assertSame(ActionUnauthorizedException::ERROR_CODE, $page->actionException->errorCode);
+        HilosFacade::$ac->flush();
+        $this->assertNull(HilosFacade::$sr->getNextQueuedSignal());
     }
 
     public function testGuardedActionByAuthenticatedSessionRunsHandler(): void
@@ -101,40 +126,45 @@ final class PageSignalRouterActionAuthGuardTest extends TestCase
         $this->assertTrue($page->handled);
     }
 
-    /** An accepted action is attributed before its handler, while a guest leaves no person row. */
-    public function testAcceptedActionRecordsItsActorAndAddressWithoutItsBody(): void
+    /** @return iterable<string, array{?string}> Attempt keys supplied to the router */
+    public static function attemptKeys(): iterable
     {
-        $previousCollector = HilosFacade::$ac;
-        $previousRouter = HilosFacade::$sr;
-        $previousRt = HilosFacade::$rt;
-        try {
-            HilosFacade::$rt = null;
-            HilosFacade::$sr = new SignalRouter();
-            HilosFacade::$ac = new AnalyticsCollector();
-            HilosFacade::$browser = new ActionAuthGuardTestBrowser(42);
-            $router = new PageSignalRouter(
-                new ActionAuthGuardTestPageFactory(new ActionAuthGuardTestAgent()),
-                new ActionRouteConfig([ActionAuthGuardTestPage::GUARDED_ACTION => ActionAuthGuardTestPage::PAGE]),
-            );
-            $router->dispatchAction(new WebSocketActionSignalDTO(
-                'ak-1', ActionAuthGuardTestPage::GUARDED_ACTION, ['secret' => 'hidden'], clientIp: '127.0.0.1',
-            ), 'websocket');
-            HilosFacade::$ac->flush();
+        yield 'without an attempt key' => [null];
+        yield 'with an attempt key' => [self::ATTEMPT_KEY];
+    }
 
-            $signal = HilosFacade::$sr->getNextQueuedSignal();
-            $this->assertInstanceOf(AgentSignalData::class, $signal?->data);
-            $this->assertInstanceOf(AnalyticsJournalAppendSignalData::class, $signal->data->data);
-            $record = json_decode($signal->data->data->lines[0], true);
-            $this->assertSame(AnalyticsJournalRecord::TYPE_PERSON_EVENT, $record['t']);
-            $this->assertSame(42, $record['userId']);
-            $this->assertSame('127.0.0.1', $record['ip']);
-            $this->assertSame(ActionAuthGuardTestPage::GUARDED_ACTION, $record['action']);
-            $this->assertArrayNotHasKey('payload', $record);
-        } finally {
-            HilosFacade::$ac = $previousCollector;
-            HilosFacade::$sr = $previousRouter;
-            HilosFacade::$rt = $previousRt;
+    /** @param ?string $attemptKey Source attempt key, or null when none was assigned */
+    #[DataProvider('attemptKeys')]
+    public function testAcceptedActionRecordsItsActorAddressAndOptionalAttemptKey(?string $attemptKey): void
+    {
+        HilosFacade::$browser = new ActionAuthGuardTestBrowser(42);
+        $router = new PageSignalRouter(
+            new ActionAuthGuardTestPageFactory(new ActionAuthGuardTestAgent()),
+            new ActionRouteConfig([ActionAuthGuardTestPage::GUARDED_ACTION => ActionAuthGuardTestPage::PAGE]),
+        );
+        $router->dispatchAction(new WebSocketActionSignalDTO(
+            'ak-1', ActionAuthGuardTestPage::GUARDED_ACTION, ['secret' => 'hidden'], clientIp: '127.0.0.1',
+        ), 'websocket', $attemptKey);
+        HilosFacade::$ac->flush();
+
+        $signal = HilosFacade::$sr->getNextQueuedSignal();
+        $this->assertInstanceOf(AgentSignalData::class, $signal?->data);
+        $this->assertInstanceOf(AnalyticsJournalAppendSignalData::class, $signal->data->data);
+        $this->assertCount(1, $signal->data->data->lines);
+        $record = json_decode($signal->data->data->lines[0], true, flags: JSON_THROW_ON_ERROR);
+        $this->assertSame(AnalyticsJournalRecord::TYPE_PERSON_EVENT, $record['t']);
+        $this->assertSame(AnalyticsPersonEvent::ACTION, $record[AnalyticsJournalRecord::KEY_EVENT_KIND]);
+        $this->assertSame(42, $record['userId']);
+        $this->assertSame('127.0.0.1', $record['ip']);
+        $this->assertSame(ActionAuthGuardTestPage::GUARDED_ACTION, $record['action']);
+        $this->assertArrayNotHasKey('payload', $record);
+        if ($attemptKey === null) {
+            $this->assertArrayNotHasKey('actionKey', $record);
+        } else {
+            $this->assertArrayHasKey('actionKey', $record);
+            $this->assertSame($attemptKey, $record['actionKey']);
         }
+        $this->assertNull(HilosFacade::$sr->getNextQueuedSignal());
     }
 }
 
