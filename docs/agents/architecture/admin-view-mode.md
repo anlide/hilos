@@ -240,15 +240,16 @@ and open only outside a takeover ([account-standing.md](account-standing.md)).
 The start refuses a reading name the page does not own through `ACTIONS` or
 the agent through `AGENT_ACTIONS` (`TopologyValidator`): a typo would quietly
 close a reading action. The same agent validation checks `FROZEN_EXIT_ACTIONS`.
-No owner is required to mark its actions. Today there are twelve reading actions,
+No owner is required to mark its actions. Today there are fourteen reading actions,
 pinned by `ReadingActionsRegistryTest`:
 
 | Owner (`READING_ACTIONS`) | Actions |
 |---|---|
 | `AbstractHilosLogsViewPage` | `LOGS_READ_LINES` (`logs_read_lines`), `LOGS_FOLLOW_START` (`logs_follow_start`), `LOGS_FOLLOW_STOP` (`logs_follow_stop`) |
 | `AbstractHilosTermsPage` | `HILOS_TERMS_REVISION_TEXT` (`hilos_terms_revision_text`) |
+| `AbstractHilosPrivacyPage` | `HILOS_PRIVACY_REVISION_TEXT` (`hilos_privacy_revision_text`) |
 | `AbstractHilosProfileAgreementsHistoryPage` | `HILOS_LEGAL_REVISION_TEXT` (`hilos_legal_revision_text`), `HILOS_LEGAL_REVISION_CHANGES` (`hilos_legal_revision_changes`) |
-| `AbstractUsersLibraryAgent` | `HILOS_LEGAL_CONSENT` (`hilos_legal_consent`), `HILOS_LEGAL_RECONSENT` (`hilos_legal_reconsent`), `HILOS_LEGAL_RECONSENT_PREVIEW` (`hilos_legal_reconsent_preview`) |
+| `AbstractUsersLibraryAgent` | `HILOS_LEGAL_CONSENT` (`hilos_legal_consent`), `HILOS_LEGAL_RECONSENT` (`hilos_legal_reconsent`), `HILOS_LEGAL_RECONSENT_PREVIEW` (`hilos_legal_reconsent_preview`), `HILOS_OAUTH_RETURN_TARGET` (`hilos_oauth_return_target`) |
 | `AbstractHilosChangeLogFeedPage` | `HILOS_CHANGE_LOG_RECEIPT_READ` (`hilos_change_log_receipt_read`), `HILOS_CHANGE_LOG_ENTRY_READ` (`hilos_change_log_entry_read`) |
 | `AbstractHilosIntegrationsSecretsPage` | `INTEGRATIONS_SERVICE_KEY_RESET_INFO` (`integrations_service_key_reset_info`) |
 

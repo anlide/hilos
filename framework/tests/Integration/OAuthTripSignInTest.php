@@ -20,8 +20,10 @@ use Hilos\Auth\Session\DTO\OAuthResumeActionDTO;
 use Hilos\Auth\Session\DTO\OAuthResumeReplyDTO;
 use Hilos\Auth\Session\DTO\SessionStateSignalData;
 use Hilos\Constants\HilosSignalConstants;
+use Hilos\Constants\SignalConstants;
 use Hilos\Core\Feature\Definition\AuthFeature;
 use Hilos\Core\Router\AgentSignalData;
+use Hilos\Core\Router\DTO\SignalDTO;
 use Hilos\Core\Router\SignalRouter;
 use Hilos\Core\Router\WebSocketSignalData;
 use Hilos\Core\Source\SourceChangeBus;
@@ -59,6 +61,10 @@ final class OAuthTripSignInTest extends AccountMergeGuardIntegrationTestCase
 {
     use SessionActionWireProof;
 
+    public const string REPLACEMENT_SESSION_TOKEN = 'aa00000000000000000000000000aa45';
+
+    public const string REPLACEMENT_ACCEPT_KEY = 'accept-replacement';
+
     private const int CREATED_AT = 1788254100000;
 
     /** Cookie the trip is started under. */
@@ -74,6 +80,8 @@ final class OAuthTripSignInTest extends AccountMergeGuardIntegrationTestCase
     private const string RETURNING_ACCEPT_KEY = 'accept-returning';
 
     private const string TRIP_KEY = 'fedcba9876543210fedcba9876543210';
+
+    private const string PREVIOUS_TRIP_KEY = '0123456789abcdef0123456789abcdef';
 
     private const int USER_ID = 42;
 
@@ -267,6 +275,41 @@ final class OAuthTripSignInTest extends AccountMergeGuardIntegrationTestCase
         $this->assertSame(StateHilosOAuthTrip::ENDING_SIGNED_IN, $this->trip()?->ending);
     }
 
+    public function testAHeldSignInWaitsForItsSessionAndAttemptAfterTheSocketCloses(): void
+    {
+        self::seedSession(self::SESSION_TOKEN, null, self::CREATED_AT, null);
+        self::seedSession(self::REPLACEMENT_SESSION_TOKEN, null, self::CREATED_AT, null);
+        $agent = new OAuthTripSignInTestAgent();
+        $this->withSessionWireTopology(function () use ($agent): void {
+            $this->openTrip($agent, self::LIVE_ACCEPT_KEY, self::PREVIOUS_TRIP_KEY);
+            $this->endTrip($agent, self::LIVE_ACCEPT_KEY, OAuthResultSignalData::REASON_LOGIN_FAILED, tripKey: self::PREVIOUS_TRIP_KEY);
+            $this->openTrip($agent, self::LIVE_ACCEPT_KEY);
+            Hilos::$rt->sessionConnectionsSource()->remove(self::LIVE_ACCEPT_KEY);
+            $this->grant($agent, self::LIVE_ACCEPT_KEY);
+            self::assertNull($this->lastStateFrame());
+
+            [$changedSession, $changedState] = $this->resumeOnWire($agent, self::REPLACEMENT_ACCEPT_KEY, self::TRIP_KEY);
+            self::assertFalse($changedSession->known);
+            self::assertSame(AuthMessages::OAUTH_LOGIN_FAILED, $changedSession->message);
+            self::assertNull($changedState);
+            $this->assertSignInStillHeld();
+
+            [$previousAttempt, $previousState] = $this->resumeOnWire($agent, self::RETURNING_ACCEPT_KEY, self::PREVIOUS_TRIP_KEY);
+            self::assertTrue($previousAttempt->known);
+            self::assertNull($previousState);
+            $this->assertSignInStillHeld();
+
+            [$currentAttempt, $currentState] = $this->resumeOnWire($agent, self::RETURNING_ACCEPT_KEY, self::TRIP_KEY, '2');
+            self::assertTrue($currentAttempt->known);
+            self::assertNotNull($currentState);
+            self::assertSame([self::RETURNING_ACCEPT_KEY], $currentState->acceptKeys);
+            self::assertSame(self::USER_ID, $currentState->userId);
+            self::assertNotNull($currentState->rotationTicket);
+            self::assertNull(self::sessionRow(self::SESSION_TOKEN));
+            self::assertSame(StateHilosOAuthTrip::ENDING_SIGNED_IN, $this->trip()?->ending);
+        });
+    }
+
     /**
      * @throws HilosException When the grant or the presentation fails
      * @throws DatabaseException When seeding or reading the rows fails
@@ -422,6 +465,22 @@ final class OAuthTripSignInTest extends AccountMergeGuardIntegrationTestCase
         }
     }
 
+    /** Checks that the current grant and both anonymous sessions survived a reconnect. */
+    private function assertSignInStillHeld(): void
+    {
+        $trip = $this->trip();
+        self::assertNotNull($trip);
+        self::assertSame(StateHilosOAuthTrip::ENDING_GRANTED, $trip->ending);
+        self::assertSame(self::LIVE_ACCEPT_KEY, $trip->acceptKey);
+        self::assertSame(ProtectedModeRuntime::hashSessionToken(self::SESSION_TOKEN), $trip->sessionTokenHash);
+        foreach ([self::SESSION_TOKEN, self::REPLACEMENT_SESSION_TOKEN] as $token) {
+            $session = Hilos::$db->sessions->findByToken($token);
+            self::assertNotNull($session);
+            self::assertNull($session->userId);
+        }
+        self::assertCount(0, Hilos::$rt->hilosSessionRotations);
+    }
+
     /** A different ORM writes the immutable give after this reader has cached its absence. */
     private function saveMergeFactWithoutDbSync(): void
     {
@@ -512,20 +571,63 @@ final class OAuthTripSignInTest extends AccountMergeGuardIntegrationTestCase
 
     /**
      * @param OAuthTripSignInTestAgent $agent Holder under test
+     * @param string $acceptKey Connection that started the exchange
      * @throws HilosException When the grant fails
      */
-    private function grant(OAuthTripSignInTestAgent $agent): void
+    private function grant(OAuthTripSignInTestAgent $agent, string $acceptKey = self::DROPPED_ACCEPT_KEY): void
     {
         $agent->onSignalAgent(
             new AgentSignalData(data: new AuthSessionGrantSignalData(
                 sessionToken: self::SESSION_TOKEN,
                 userId: self::USER_ID,
-                acceptKey: self::DROPPED_ACCEPT_KEY,
+                acceptKey: $acceptKey,
                 tripKeyHash: StateHilosOAuthTrip::hashKey(self::TRIP_KEY),
             )),
             'test',
             HilosSignalConstants::HILOS_AUTH_SESSION_GRANT,
         );
+    }
+
+    /**
+     * @param OAuthTripSignInTestAgent $agent Holder under test
+     * @param string $acceptKey Connection presenting its key
+     * @param string $tripKey The key carried by that browser
+     * @param string $requestId Correlation ID chosen by the browser
+     * @return array{OAuthResumeReplyDTO, ?SessionStateSignalData} Correlated reply and optional sign-in state
+     */
+    private function resumeOnWire(
+        OAuthTripSignInTestAgent $agent,
+        string $acceptKey,
+        string $tripKey,
+        string $requestId = '1',
+    ): array {
+        $action = HilosSignalConstants::HILOS_OAUTH_RESUME;
+        $request = WireContractServer::receiveAction(json_encode([
+            'type' => 'action',
+            'action' => $action,
+            'data' => [OAuthResumeActionDTO::tripKey => $tripKey],
+            'requestId' => $requestId,
+        ], JSON_THROW_ON_ERROR), $acceptKey, [$action]);
+        $state = null;
+        $reply = $this->sessionReplyFrame($agent, $request, null, function () use (&$state): array {
+            $frames = $this->carrySessionWireQueue();
+            foreach ($frames as $frame) {
+                $restored = SignalDTO::fromArray($frame->toArray());
+                if ($restored->data instanceof AgentSignalData && $restored->data->data instanceof SessionStateSignalData) {
+                    self::assertNull($state);
+                    $state = $restored->data->data;
+                }
+            }
+
+            return $frames;
+        });
+        $frame = json_decode($reply, true, flags: JSON_THROW_ON_ERROR);
+        self::assertSame(SignalConstants::ACTION_SUCCESS, $frame['type']);
+        self::assertSame($requestId, $frame['requestId']);
+        self::assertSame($requestId, $frame['data']['requestId']);
+        self::assertSame($action, $frame['data']['action']);
+
+        return [OAuthResumeReplyDTO::fromArray($frame['data']['reply']), $state];
     }
 
     /**
@@ -582,6 +684,11 @@ final class OAuthTripSignInTestRtContext extends RtContext
         $connections = OAuthTripSignInTestConnections::init();
         $connections->add(OAuthTripSignInTestConnection::create('accept-live', null, 'aa00000000000000000000000000aa44'));
         $connections->add(OAuthTripSignInTestConnection::create('accept-returning', null, 'aa00000000000000000000000000aa44'));
+        $connections->add(OAuthTripSignInTestConnection::create(
+            OAuthTripSignInTest::REPLACEMENT_ACCEPT_KEY,
+            null,
+            OAuthTripSignInTest::REPLACEMENT_SESSION_TOKEN,
+        ));
         $this->_stateCollections[OAuthTripSignInTestConnections::RT_COLLECTION] = $connections;
     }
 }

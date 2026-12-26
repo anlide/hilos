@@ -1,0 +1,89 @@
+{
+  "cases": {
+    "request": {
+      "from": "browser",
+      "frame": {
+        "type": "action",
+        "action": "hilos_oauth_return_target",
+        "data": {
+          "state": "state-1",
+          "callbackOrigin": "https://online-testing.example.test"
+        },
+        "requestId": "1"
+      }
+    },
+    "same-session": {
+      "from": "server",
+      "frame": {
+        "type": "action_success",
+        "data": {
+          "action": "hilos_oauth_return_target",
+          "requestId": "1",
+          "reply": {
+            "mode": "login",
+            "provider": "oauth:github",
+            "openerOrigin": "http://localhost:3000",
+            "sameSession": true,
+            "validForMs": 600000
+          }
+        },
+        "outcome": "success",
+        "requestId": "1"
+      },
+      "any": { "/data/reply/validForMs": "time" }
+    },
+    "other-session": {
+      "from": "server",
+      "frame": {
+        "type": "action_success",
+        "data": {
+          "action": "hilos_oauth_return_target",
+          "requestId": "1",
+          "reply": {
+            "mode": "login",
+            "provider": "oauth:github",
+            "openerOrigin": "http://localhost:3000",
+            "sameSession": false,
+            "validForMs": 580000
+          }
+        },
+        "outcome": "success",
+        "requestId": "1"
+      },
+      "any": { "/data/reply/validForMs": "time" }
+    },
+    "link": {
+      "from": "server",
+      "frame": {
+        "type": "action_success",
+        "data": {
+          "action": "hilos_oauth_return_target",
+          "requestId": "1",
+          "reply": {
+            "mode": "link",
+            "provider": "oauth:github",
+            "openerOrigin": null,
+            "sameSession": true,
+            "validForMs": 590000
+          }
+        },
+        "outcome": "success",
+        "requestId": "1"
+      },
+      "any": { "/data/reply/validForMs": "time" }
+    },
+    "refused": {
+      "from": "server",
+      "frame": {
+        "type": "action_error",
+        "data": {
+          "action": "hilos_oauth_return_target",
+          "requestId": "1",
+          "reason": "OAuth verification failed"
+        },
+        "outcome": "fail",
+        "requestId": "1"
+      }
+    }
+  }
+}

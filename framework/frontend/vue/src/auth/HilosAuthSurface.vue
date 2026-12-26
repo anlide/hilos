@@ -62,12 +62,14 @@ import {
   oauthTripTitle,
   PASSWORD_METHOD_KEY,
   PASSWORD_MIN_LENGTH,
+  sessionAccountBlocked,
   sessionAuthMethods,
   sessionCodeDelivery,
   sessionPasskeyAllowsUnproven,
   sessionPendingAck,
   sessionPendingAuthStep,
   sessionSecondFactorPolicy,
+  sessionUserId,
   shouldLowerAckPanel,
   SMS_CODE_CHANNEL,
   TELEGRAM_CODE_CHANNEL,
@@ -1383,6 +1385,20 @@ onMounted(() => {
   if (patch !== null) {
     panelRaisedByAck = true
     auth.applyExternal(patch)
+  } else if (
+    resumable.value === null &&
+    !linkPrompt.value &&
+    sessionAccountBlocked(context.scopes).get() === null &&
+    sessionUserId(context.scopes).get() === null
+  ) {
+    const account = oauth.peekOAuthAccount()
+    if (account !== null) {
+      auth.applyExternal({
+        step: 'consent',
+        intent: 'register',
+        methodKey: account.provider,
+      })
+    }
   }
 })
 

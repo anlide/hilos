@@ -121,6 +121,25 @@ describe('pageReadyGate', () => {
     expect(await isSettled(second)).toBe(true)
   })
 
+  it('detaches an aborted waiter while leaving the other page wait in place', async () => {
+    const { openPageReady, whenPageReady } = await freshGate()
+    const controller = new AbortController()
+    const { signal } = controller
+    const removeAbort = vi.spyOn(signal, 'removeEventListener')
+    const waiting = whenPageReady(signal)
+    const staying = whenPageReady()
+
+    controller.abort()
+    expect(await isSettled(waiting)).toBe(true)
+    expect(removeAbort).toHaveBeenCalledExactlyOnceWith(
+      'abort',
+      expect.any(Function),
+    )
+    expect(await isSettled(staying)).toBe(false)
+    openPageReady()
+    expect(await isSettled(staying)).toBe(true)
+  })
+
   it('resolves a waiter that arrives after the page already answered', async () => {
     const { bindPageReady, whenPageReady } = await freshGate()
     const connection = fakeConnection()

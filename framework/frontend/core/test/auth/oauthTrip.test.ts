@@ -9,7 +9,7 @@
 // follows came later (HIL-707), and the closed window that waits for a return it
 // posted before closing later still (HIL-926).
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { Socket } from '../status/fixtures.js'
+import { deferred, Socket } from '../status/fixtures.js'
 import {
   readWireContract,
   type WireContractCase,
@@ -17,6 +17,8 @@ import {
 } from '../wireContract/wireContract.js'
 import { type ZodType } from 'zod'
 import {
+  finishSessionPreparation,
+  holdForSessionPreparation,
   type HilosConnection,
   type WebSocketLike,
 } from '../../src/connection/HilosConnection.js'
@@ -35,6 +37,7 @@ import {
   AUTH_ACTION_OAUTH_CREATE_ACCOUNT,
   AUTH_ACTION_OAUTH_START,
 } from '../../src/auth/authProtocol.js'
+import { AUTH_OAUTH_CALLBACK_PATH } from '../../src/auth/authRoutes.js'
 import { createAuthActions } from '../../src/auth/authActions.js'
 import {
   createHilosAuthContext,
@@ -48,13 +51,21 @@ import {
 import {
   createOAuthLogin,
   dropOAuthAccount,
+  HILOS_OAUTH_WINDOW_NAME,
   oauthLinkWait,
   OAUTH_POPUP_BLOCKED_MESSAGE,
   OAUTH_RETURN_MESSAGE_TYPE,
+  OAUTH_WINDOW_FEATURES,
   OAUTH_WINDOW_POLL_MS,
+  oauthReturnTargetReplySchema,
   type HilosOAuthLogin,
+  type OAuthReturnMessage,
   type OAuthTripOutcome,
 } from '../../src/auth/oauthLogin.js'
+import {
+  AUTH_ACTION_OAUTH_RETURN_TARGET,
+  relayOAuthReturn,
+} from '../../src/base/index.js'
 import { turnThePage } from '../routing/turnThePage.js'
 import {
   OAUTH_AUTHORIZE_SIGNAL,
@@ -71,6 +82,7 @@ import {
   SIGNAL_TYPE_ACTION_ERROR,
   SIGNAL_TYPE_PAGE_RESPONSE,
   SIGNAL_TYPE_ACTION_SUCCESS,
+  SIGNAL_TYPE_HANDSHAKE,
   SIGNAL_TYPE_PAGE_SUBSCRIPTION_ERROR,
 } from '../../src/protocol/constants.js'
 import { type ProjectSignal } from '../../src/protocol/parseSignal.js'
@@ -89,8 +101,16 @@ const GITHUB = 'oauth:github'
 /** A second provider, so a start over a live trip can name a different one. */
 const GOOGLE = 'oauth:google'
 
-/** The absolute URL the daemon answers a start with. */
-const AUTHORIZE_URL = 'https://github.test/login/oauth/authorize?state=abc'
+const AUTHORIZE_ENDPOINT = 'https://github.test/login/oauth/authorize'
+const ISSUED_STATE = 'attempt-one.signature-one'
+const NEXT_ISSUED_STATE = 'attempt-two.signature-two'
+const READY = { type: 'hilos.oauth.ready' }
+const ACCEPT = 'hilos.oauth.accept'
+const DELIVERY_ERROR = {
+  kind: 'error',
+  message:
+    'Sign-in was not completed. Return to the site where you started and try again.',
+}
 
 /** Where the machine stashes the provider for the cold path to read back. */
 const PROVIDER_STORAGE_KEY = 'hilos.oauth.provider'
@@ -99,6 +119,11 @@ const PROVIDER_STORAGE_KEY = 'hilos.oauth.provider'
 interface ProviderWindow {
   closed: boolean
   close(): void
+  postMessage: ReturnType<
+    typeof vi.fn<
+      (message: unknown, origin: string, ports?: MessagePort[]) => void
+    >
+  >
   location: { replace(url: string): void }
   /** Every URL the machine put into the window, in order. */
   visited: string[]
@@ -115,6 +140,7 @@ function providerWindow(): ProviderWindow {
     close: () => {
       win.closed = true
     },
+    postMessage: vi.fn(),
     location: {
       replace: (url: string) => {
         win.visited.push(url)
@@ -129,6 +155,7 @@ function providerWindow(): ProviderWindow {
 /** One test's world: the bound client, the wire doubles, and what they saw. */
 interface TripWorld {
   oauth: HilosOAuthLogin
+  context: HilosAuthContext
   /** The window the next start is handed, or null to play a blocked pop-up. */
   opened: ProviderWindow | null
   /**
@@ -147,6 +174,8 @@ interface TripWorld {
   dropCallback: boolean
   /** What the server answers a presented trip key with (HIL-1044). */
   resumeReply: unknown
+  /** The verified return target answered by the caller's server. */
+  returnTarget: Promise<unknown>
   /** Hold the next start's answer back, for the test to refuse when it chooses. */
   holdStart: boolean
   /** Refuse a held start, the way a slow backend refusal lands. */
@@ -157,18 +186,21 @@ interface TripWorld {
   setState(state: string): void
   /** Report the repair of the connection dragging, the way its event does (HIL-831). */
   setDragging(dragging: boolean): void
+  /** Count the connection listeners parked by an operation. */
+  readinessListeners(): number
   /** Sign the session in, the way the handshake fan-out does. */
   signIn(userId: number): void
   /** Deliver a courier message from a window at an origin. */
   courier(
     message: Record<string, unknown>,
-    from?: { source?: unknown; origin?: string },
+    from?: { source?: unknown; origin?: string; ports?: MessagePort[] },
   ): void
   /** Drop every registration this world made. */
   unbind(): void
 }
 
 let active: TripWorld | null = null
+const relayStops: Array<() => void> = []
 
 /**
  * Stand up one trip world: a connection that fans signals out, an action
@@ -177,12 +209,15 @@ let active: TripWorld | null = null
  *
  * @returns The world, already bound.
  */
-function tripWorld(transport?: {
-  connection: HilosConnection
-  scopes: ScopeManager
-  actions?: ActionLifecycle
-  receive: (type: string, data: Record<string, unknown>) => void
-}): TripWorld {
+function tripWorld(
+  transport?: {
+    connection: HilosConnection
+    scopes: ScopeManager
+    actions?: ActionLifecycle
+    receive: (type: string, data: Record<string, unknown>) => void
+  },
+  ready = true,
+): TripWorld {
   const listeners: Array<(signal: ProjectSignal) => void> = []
   const stateListeners: Array<(state: string) => void> = []
   const draggingListeners: Array<(dragging: boolean) => void> = []
@@ -246,12 +281,20 @@ function tripWorld(transport?: {
       world.dispatched.push({ action, payload })
       if (transport?.actions)
         return transport.actions.dispatch(action, payload, options)
-      if (action === 'hilos_oauth_resume') {
+      if (
+        action === 'hilos_oauth_resume' ||
+        action === AUTH_ACTION_OAUTH_RETURN_TARGET
+      ) {
+        const reply =
+          action === AUTH_ACTION_OAUTH_RETURN_TARGET
+            ? world.returnTarget
+            : Promise.resolve(world.resumeReply)
         return {
           requestId: `req-${world.dispatched.length}`,
+          sent: true,
           loading: createSignal(false),
-          done: Promise.resolve().then(() => {
-            const parsed = options?.replySchema?.safeParse(world.resumeReply)
+          done: reply.then((value) => {
+            const parsed = options?.replySchema?.safeParse(value)
             if (!parsed?.success) {
               throw new ActionError(action, 'invalid-reply', 'Malformed reply')
             }
@@ -263,6 +306,7 @@ function tripWorld(transport?: {
       if (action === 'hilos_oauth_callback' && world.dropCallback) {
         return {
           requestId: `req-${world.dispatched.length}`,
+          sent: true,
           loading: createSignal(false),
           done: Promise.reject(
             new ActionError(action, 'disconnected', 'Not connected.'),
@@ -280,6 +324,7 @@ function tripWorld(transport?: {
 
       return {
         requestId: `req-${world.dispatched.length}`,
+        sent: true,
         loading: createSignal(false),
         done,
       } as unknown as ActionHandle
@@ -355,6 +400,7 @@ function tripWorld(transport?: {
 
   const world: TripWorld = {
     oauth,
+    context,
     opened: providerWindow(),
     stashedAtOpen: null,
     dispatched: [],
@@ -362,6 +408,7 @@ function tripWorld(transport?: {
     refuseStart: null,
     dropCallback: false,
     resumeReply: { known: true, message: null },
+    returnTarget: Promise.resolve(returnTarget(true)),
     holdStart: false,
     refuseHeldStart(message) {
       held.shift()?.(new Error(message))
@@ -391,6 +438,9 @@ function tripWorld(transport?: {
         listener(dragging)
       }
     },
+    readinessListeners() {
+      return stateListeners.length + draggingListeners.length + listeners.length
+    },
     signIn(userId) {
       scopes.session.data.set('currentUser', {
         type: 'user',
@@ -402,6 +452,7 @@ function tripWorld(transport?: {
         data: message,
         origin: from.origin ?? window.location.origin,
         source: from.source ?? world.opened,
+        ports: from.ports ?? [],
       } as unknown as MessageEvent
       for (const listener of [...messageListeners]) {
         listener(event)
@@ -416,7 +467,14 @@ function tripWorld(transport?: {
 
   // Latch the page-ready gate the exchange waits on: the main window answered its
   // page long before anybody clicked a provider.
-  world.emit(SIGNAL_TYPE_PAGE_RESPONSE, { page: 'main', payload: {} })
+  if (ready) {
+    if (!transport) {
+      finishSessionPreparation(connection, {
+        type: SIGNAL_HANDSHAKE_RESPONSE,
+      } as ProjectSignal)
+    }
+    world.emit(SIGNAL_TYPE_PAGE_RESPONSE, { page: 'main', payload: {} })
+  }
   active = world
 
   return world
@@ -439,6 +497,44 @@ function lastTripId(world: TripWorld): string {
 }
 
 /**
+ * Build the provider URL the server issues for a trip.
+ *
+ * @param state The full issued state.
+ * @param redirectUri The configured callback URL.
+ * @returns The provider's absolute authorize URL.
+ */
+function buildAuthorizeUrl(
+  state = ISSUED_STATE,
+  redirectUri = new URL(AUTH_OAUTH_CALLBACK_PATH, window.location.origin).href,
+): string {
+  const url = new URL(AUTHORIZE_ENDPOINT)
+  url.searchParams.set('redirect_uri', redirectUri)
+  url.searchParams.set('state', state)
+
+  return url.href
+}
+
+/**
+ * Deliver the authorize response to the most recent start.
+ *
+ * @param world The world that dispatched the start.
+ * @param authorizeUrl The issued provider URL.
+ * @param provider The provider named in the response.
+ */
+function emitAuthorize(
+  world: TripWorld,
+  authorizeUrl = buildAuthorizeUrl(),
+  provider = GITHUB,
+): void {
+  world.emit(OAUTH_AUTHORIZE_SIGNAL, {
+    acceptKey: 'accept-1',
+    authorizeUrl,
+    tripId: lastTripId(world),
+    provider,
+  })
+}
+
+/**
  * Take a trip to the point where the provider window is showing its consent
  * screen: started, accepted, authorize URL delivered.
  *
@@ -454,12 +550,7 @@ async function reachProvider(
       ? world.oauth.startOAuthLogin(GITHUB)
       : world.oauth.startOAuthLink(GITHUB)
   await started
-  world.emit(OAUTH_AUTHORIZE_SIGNAL, {
-    acceptKey: 'accept-1',
-    authorizeUrl: AUTHORIZE_URL,
-    tripId: lastTripId(world),
-    provider: GITHUB,
-  })
+  emitAuthorize(world)
 }
 
 /**
@@ -477,7 +568,7 @@ async function reachExchange(
   world.courier({
     type: OAUTH_RETURN_MESSAGE_TYPE,
     code: 'code-1',
-    state: 'state-1',
+    state: ISSUED_STATE,
     error: '',
   })
   await Promise.resolve()
@@ -485,12 +576,789 @@ async function reachExchange(
 }
 
 afterEach(() => {
+  for (const stop of relayStops.splice(0)) {
+    stop()
+  }
   active?.oauth.cancelOAuthTrip()
   active?.unbind()
   active = null
   sessionStorage.clear()
   vi.restoreAllMocks()
+  vi.unstubAllGlobals()
   vi.useRealTimers()
+  window.history.replaceState(null, '', '/')
+})
+
+function returnedCode(state = ISSUED_STATE): OAuthReturnMessage {
+  return { type: OAUTH_RETURN_MESSAGE_TYPE, code: 'code-1', state, error: '' }
+}
+
+function relayReturn(world: TripWorld, message = returnedCode()): () => void {
+  const stop = relayOAuthReturn(world.context, message)
+  relayStops.push(stop)
+
+  return stop
+}
+
+function returnTarget(sameSession: boolean, validForMs = 10_000) {
+  return {
+    mode: 'login',
+    provider: GITHUB,
+    openerOrigin: window.location.origin,
+    sameSession,
+    validForMs,
+  }
+}
+
+/** Queue delivery like a message port while keeping task timing under the test clock. */
+function courierChannel() {
+  function port() {
+    return {
+      onmessage: null as ((event: { data: unknown }) => void) | null,
+      postMessage: vi.fn<(data: unknown) => void>(),
+      close: vi.fn(),
+    }
+  }
+  const port1 = port()
+  const port2 = port()
+  port2.postMessage.mockImplementation((data) => {
+    setTimeout(() => port1.onmessage?.({ data }), 0)
+  })
+
+  return {
+    port1,
+    port2,
+    transferred: port2 as unknown as MessagePort,
+  }
+}
+
+describe('the verified OAuth return relay', () => {
+  it('passes a verified profile link on a configured route without a page answer', async () => {
+    vi.useFakeTimers()
+    const world = tripWorld(undefined, false)
+    window.history.replaceState(null, '', '/configured/oauth/return')
+    const opener = providerWindow()
+    vi.spyOn(window, 'opener', 'get').mockReturnValue(opener)
+    const closeCallback = vi.spyOn(window, 'close').mockImplementation(() => {})
+    world.returnTarget = Promise.resolve({
+      ...returnTarget(true),
+      mode: 'link',
+      openerOrigin: null,
+    })
+    const message = returnedCode()
+    relayReturn(world, message)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(world.dispatched).toEqual([])
+    finishSessionPreparation(world.context.connection, {
+      type: SIGNAL_HANDSHAKE_RESPONSE,
+    } as ProjectSignal)
+    world.emit(SIGNAL_HANDSHAKE_RESPONSE, {})
+    await vi.advanceTimersByTimeAsync(0)
+
+    expect(opener.postMessage).toHaveBeenCalledExactlyOnceWith(
+      message,
+      window.location.origin,
+    )
+    expect(closeCallback).toHaveBeenCalledOnce()
+    expect(world.dispatched).toHaveLength(1)
+  })
+
+  it.each([false, true])(
+    'uses the new prepared session after reconnect (exchange already sent: %s)',
+    async (alreadySent) => {
+      vi.useFakeTimers()
+      const first = new Socket()
+      const second = new Socket()
+      const { connection, actions } = createHilosConnection({
+        url: 'ws://test/ws',
+        webSocketFactory: vi
+          .fn()
+          .mockReturnValueOnce(first)
+          .mockReturnValueOnce(second),
+      })
+      const scopes = new ScopeManager()
+      const session = { data: { accessLossReason: null } }
+      holdForSessionPreparation(connection)
+      bindSessionScope(connection, scopes)
+      const stopPreparation = connection.on('projectSignal', (signal) => {
+        if (signal.type === SIGNAL_HANDSHAKE_RESPONSE) {
+          finishSessionPreparation(connection, signal)
+        }
+      })
+      const dispatch = vi.spyOn(actions, 'dispatch')
+      const world = tripWorld(
+        {
+          connection,
+          actions,
+          scopes,
+          receive: (type, data) => first.push(type, data),
+        },
+        false,
+      )
+      window.history.replaceState(null, '', '/configured/oauth/return')
+      connection.connect()
+      const stop = relayReturn(world)
+      try {
+        first.emit('open')
+        first.push(SIGNAL_TYPE_HANDSHAKE, { build: 'test-build' })
+        await vi.advanceTimersByTimeAsync(0)
+        expect(world.dispatched).toEqual([])
+        first.push(SIGNAL_HANDSHAKE_RESPONSE, session)
+        await vi.advanceTimersByTimeAsync(0)
+        expect(dispatch).toHaveBeenCalledOnce()
+        const request = dispatch.mock.results[0].value!
+        expect(request.sent).toBe(true)
+        first.emit('message', {
+          data: JSON.stringify({
+            type: SIGNAL_TYPE_ACTION_SUCCESS,
+            requestId: request.requestId,
+            outcome: 'success',
+            data: {
+              action: AUTH_ACTION_OAUTH_RETURN_TARGET,
+              requestId: request.requestId,
+              reply: returnTarget(true),
+            },
+          }),
+        })
+        if (alreadySent) {
+          await vi.advanceTimersByTimeAsync(0)
+          expect(world.dispatched[1]?.action).toBe(AUTH_ACTION_OAUTH_CALLBACK)
+          expect(dispatch.mock.results[1].value?.sent).toBe(true)
+        }
+        first.emit('close')
+        await vi.advanceTimersByTimeAsync(DEFAULT_RECONNECT_OPTIONS.baseDelayMs)
+        second.emit('open')
+        first.push(SIGNAL_HANDSHAKE_RESPONSE, session)
+        await vi.advanceTimersByTimeAsync(0)
+        const beforeSession = alreadySent ? 2 : 1
+        expect(world.dispatched).toHaveLength(beforeSession)
+
+        second.push(SIGNAL_HANDSHAKE_RESPONSE, session)
+        await vi.advanceTimersByTimeAsync(0)
+        expect(world.dispatched.slice(beforeSession)).toEqual(
+          alreadySent
+            ? [
+                {
+                  action: 'hilos_oauth_resume',
+                  payload: { tripKey: world.dispatched[1].payload.tripKey },
+                },
+              ]
+            : [
+                {
+                  action: AUTH_ACTION_OAUTH_CALLBACK,
+                  payload: {
+                    provider: GITHUB,
+                    code: returnedCode().code,
+                    state: ISSUED_STATE,
+                    tripKey: expect.any(String),
+                  },
+                },
+              ],
+        )
+        expect(dispatch.mock.results[beforeSession].value?.sent).toBe(true)
+        expect(second.send).toHaveBeenCalledExactlyOnceWith(
+          expect.stringContaining(
+            alreadySent ? 'hilos_oauth_resume' : AUTH_ACTION_OAUTH_CALLBACK,
+          ),
+        )
+        expect(world.outcomes).toEqual([])
+        second.push(SIGNAL_HANDSHAKE_RESPONSE, {
+          ...session,
+          entities: { currentUser: { id: 42 } },
+        })
+        expect(world.outcomes).toEqual([{ kind: 'signed_in', message: '' }])
+      } finally {
+        stop()
+        stopPreparation()
+        connection.close()
+      }
+    },
+  )
+
+  it('cancels both a target lookup and a cold exchange parked on readiness', async () => {
+    vi.useFakeTimers()
+    const world = tripWorld(undefined, false)
+    const listeners = world.readinessListeners()
+    const stop = relayReturn(world)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(world.dispatched).toEqual([])
+    expect(world.readinessListeners()).toBeGreaterThan(listeners)
+    stop()
+    expect(world.readinessListeners()).toBe(listeners)
+
+    sessionStorage.setItem(PROVIDER_STORAGE_KEY, GITHUB)
+    world.oauth.resumeOAuthReturn('code-1', ISSUED_STATE, '')
+    world.oauth.cancelOAuthTrip()
+    world.emit(SIGNAL_TYPE_PAGE_RESPONSE, { page: 'main', payload: {} })
+    await vi.advanceTimersByTimeAsync(0)
+
+    expect(world.dispatched).toEqual([])
+    expect(world.outcomes).toEqual([{ kind: 'canceled', message: '' }])
+  })
+
+  it.each([true, false])(
+    'sends the code through the assigned port at another origin (same session: %s)',
+    async (sameSession) => {
+      vi.useFakeTimers()
+      const world = tripWorld()
+      const opener = providerWindow()
+      vi.spyOn(window, 'opener', 'get').mockReturnValue(opener)
+      const opened = world.opened!
+      const openerOrigin = window.location.origin
+      const redirect = new URL('/sign-in/return', openerOrigin)
+      redirect.port = '4000'
+      const target = returnTarget(sameSession)
+      const channel = courierChannel()
+      const createChannel = vi.fn(function () {
+        return channel
+      })
+      vi.stubGlobal('MessageChannel', createChannel)
+      const closeCallback = vi
+        .spyOn(window, 'close')
+        .mockImplementation(() => {})
+      const observedPhases: Array<string | undefined> = []
+      vi.spyOn(opened, 'close').mockImplementation(() => {
+        observedPhases.push(world.oauth.trip.get()?.phase)
+        opened.closed = true
+        stopRelay()
+      })
+      await world.oauth.startOAuthLogin(GITHUB)
+      emitAuthorize(world, buildAuthorizeUrl(ISSUED_STATE, redirect.href))
+      world.returnTarget = Promise.resolve(target)
+
+      const location = vi.spyOn(window, 'location', 'get')
+      location.mockReturnValue(redirect as unknown as Location)
+      const result = returnedCode()
+      const stopRelay = relayReturn(world, result)
+      await vi.advanceTimersByTimeAsync(0)
+      expect(world.dispatched.at(-1)).toEqual({
+        action: AUTH_ACTION_OAUTH_RETURN_TARGET,
+        payload: { state: result.state, callbackOrigin: redirect.origin },
+      })
+      expect(opener.postMessage).toHaveBeenCalledExactlyOnceWith(
+        READY,
+        openerOrigin,
+      )
+      expect(world.oauth.trip.get()?.phase).toBe('authorizing')
+
+      location.mockRestore()
+      expect(window.location.origin).not.toBe(redirect.origin)
+      world.courier(READY, { origin: redirect.origin })
+      world.courier(READY, { origin: redirect.origin })
+      await vi.advanceTimersByTimeAsync(0)
+      expect(world.dispatched.at(-1)).toEqual({
+        action: AUTH_ACTION_OAUTH_RETURN_TARGET,
+        payload: { state: ISSUED_STATE, callbackOrigin: redirect.origin },
+      })
+      expect(createChannel).toHaveBeenCalledOnce()
+      expect(opened.postMessage).toHaveBeenCalledExactlyOnceWith(
+        { type: ACCEPT, state: result.state },
+        redirect.origin,
+        [channel.port2],
+      )
+      const [accept] = opened.postMessage.mock.lastCall!
+      const fromOpener = {
+        source: opener,
+        origin: openerOrigin,
+        ports: [channel.transferred],
+      }
+      world.courier(accept as Record<string, unknown>, fromOpener)
+      world.courier(accept as Record<string, unknown>, fromOpener)
+      expect(channel.port2.postMessage).toHaveBeenCalledExactlyOnceWith(result)
+      expect(channel.port2.close).toHaveBeenCalledOnce()
+      expect(opened.closed).toBe(false)
+      expect(closeCallback).not.toHaveBeenCalled()
+      expect(world.outcomes).toEqual([])
+      opener.closed = true
+      await vi.advanceTimersByTimeAsync(OAUTH_WINDOW_POLL_MS)
+
+      expect(observedPhases).toEqual(['exchanging'])
+      expect(channel.port1.close).toHaveBeenCalledOnce()
+      expect(world.dispatched.map(({ action }) => action)).toEqual([
+        AUTH_ACTION_OAUTH_START,
+        AUTH_ACTION_OAUTH_RETURN_TARGET,
+        AUTH_ACTION_OAUTH_RETURN_TARGET,
+        AUTH_ACTION_OAUTH_CALLBACK,
+      ])
+      expect(world.dispatched.at(-1)?.payload).toMatchObject({
+        provider: GITHUB,
+        code: result.code,
+        state: result.state,
+      })
+      expect(world.outcomes).toEqual([])
+      world.signIn(7)
+      expect(world.outcomes).toEqual([{ kind: 'signed_in', message: '' }])
+    },
+  )
+
+  it.each([
+    {
+      outcome: 'fail',
+      reason: 'This sign-in method is turned off',
+      message: 'This sign-in method is turned off',
+      close: false,
+    },
+    {
+      outcome: 'disconnected',
+      reason: 'The connection closed.',
+      message: 'Could not reach the server. Please try again.',
+      close: false,
+    },
+    {
+      outcome: 'fail',
+      reason: 'This sign-in method is turned off',
+      message: 'This sign-in method is turned off',
+      close: true,
+    },
+  ] as const)(
+    'handles $outcome from the original tab’s target request (return window closed: $close)',
+    async ({ outcome, reason, message, close }) => {
+      vi.useFakeTimers()
+      const world = tripWorld()
+      await reachProvider(world)
+      const reply = deferred<void>()
+      world.returnTarget = reply.promise.then(() => {
+        throw new ActionError(AUTH_ACTION_OAUTH_RETURN_TARGET, outcome, reason)
+      })
+      world.courier(READY)
+      await vi.advanceTimersByTimeAsync(0)
+      expect(world.dispatched.map(({ action }) => action)).toEqual([
+        AUTH_ACTION_OAUTH_START,
+        AUTH_ACTION_OAUTH_RETURN_TARGET,
+      ])
+
+      if (close) {
+        world.opened!.close()
+      }
+      reply.resolve()
+      await vi.advanceTimersByTimeAsync(0)
+      expect(world.outcomes).toEqual(close ? [] : [{ kind: 'error', message }])
+      expect(world.opened!.postMessage).not.toHaveBeenCalled()
+      expect(world.dispatched).toHaveLength(2)
+    },
+  )
+
+  it('reports an unreachable server before the original tab can read the target', async () => {
+    vi.useFakeTimers()
+    const world = tripWorld()
+    await reachProvider(world)
+    world.courier(READY)
+    world.setDragging(true)
+    await vi.advanceTimersByTimeAsync(0)
+
+    expect(world.dispatched.map(({ action }) => action)).toEqual([
+      AUTH_ACTION_OAUTH_START,
+    ])
+    expect(world.outcomes).toEqual([
+      {
+        kind: 'error',
+        message: 'Could not reach the server. Please try again.',
+      },
+    ])
+  })
+
+  it('closes the old port on replacement and only accepts the current refusal', async () => {
+    vi.useFakeTimers()
+    const world = tripWorld()
+    const abandoned = courierChannel()
+    const current = courierChannel()
+    let channel = abandoned
+    vi.stubGlobal('MessageChannel', function () {
+      return channel
+    })
+    await reachProvider(world)
+    world.courier(READY)
+    await vi.advanceTimersByTimeAsync(0)
+    const late = abandoned.port1.onmessage
+    abandoned.port2.postMessage({
+      ...returnedCode(),
+      code: '',
+      error: 'access_denied',
+    })
+
+    world.opened = providerWindow()
+    await world.oauth.startOAuthLogin(GITHUB)
+    emitAuthorize(world, buildAuthorizeUrl(NEXT_ISSUED_STATE))
+    channel = current
+    world.courier(READY)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(abandoned.port1.close).toHaveBeenCalledOnce()
+    late?.({ data: { ...returnedCode(), code: '', error: 'access_denied' } })
+    await vi.advanceTimersByTimeAsync(0)
+    expect(world.oauth.trip.get()?.phase).toBe('authorizing')
+    expect(world.outcomes).toEqual([{ kind: 'canceled', message: '' }])
+
+    current.port2.postMessage({
+      ...returnedCode(NEXT_ISSUED_STATE),
+      code: '',
+      error: 'access_denied',
+    })
+    await vi.advanceTimersByTimeAsync(0)
+    expect(current.port1.close).toHaveBeenCalledOnce()
+    expect(world.opened.closed).toBe(true)
+    expect(world.dispatched.map(({ action }) => action)).toEqual([
+      AUTH_ACTION_OAUTH_START,
+      AUTH_ACTION_OAUTH_RETURN_TARGET,
+      AUTH_ACTION_OAUTH_START,
+      AUTH_ACTION_OAUTH_RETURN_TARGET,
+    ])
+    expect(world.outcomes).toEqual([
+      { kind: 'canceled', message: '' },
+      { kind: 'canceled', message: '' },
+    ])
+  })
+
+  it.each([
+    ['absent', true],
+    ['closed while waiting', true],
+    ['closed before port send', true],
+    ['closed while waiting', false],
+  ] as const)(
+    'handles an opener %s from the return page (same session: %s)',
+    async (when, sameSession) => {
+      vi.useFakeTimers()
+      const world = tripWorld()
+      const opener = providerWindow()
+      vi.spyOn(window, 'opener', 'get').mockReturnValue(
+        when === 'absent' ? null : opener,
+      )
+      world.returnTarget = Promise.resolve(returnTarget(sameSession))
+      expect(sessionStorage.getItem(PROVIDER_STORAGE_KEY)).toBeNull()
+      relayReturn(world)
+      await vi.advanceTimersByTimeAsync(0)
+      if (when !== 'absent') {
+        expect(opener.postMessage).toHaveBeenCalledExactlyOnceWith(
+          READY,
+          window.location.origin,
+        )
+        expect(world.dispatched).toHaveLength(1)
+        opener.closed = true
+        if (when === 'closed before port send') {
+          const channel = courierChannel()
+          world.courier(
+            { type: ACCEPT, state: ISSUED_STATE },
+            {
+              source: opener,
+              ports: [channel.transferred],
+            },
+          )
+          await vi.advanceTimersByTimeAsync(0)
+          expect(channel.port2.postMessage).not.toHaveBeenCalled()
+          expect(channel.port2.close).toHaveBeenCalledOnce()
+        } else {
+          await vi.advanceTimersByTimeAsync(OAUTH_WINDOW_POLL_MS)
+        }
+      }
+
+      if (sameSession) {
+        expect(world.dispatched.at(-1)).toEqual({
+          action: AUTH_ACTION_OAUTH_CALLBACK,
+          payload: {
+            provider: GITHUB,
+            code: 'code-1',
+            state: ISSUED_STATE,
+            tripKey: expect.any(String),
+          },
+        })
+        expect(world.dispatched).toHaveLength(2)
+        world.signIn(7)
+        expect(world.outcomes).toEqual([{ kind: 'signed_in', message: '' }])
+      } else {
+        expect(world.dispatched).toHaveLength(1)
+        expect(world.outcomes).toEqual([DELIVERY_ERROR])
+      }
+    },
+  )
+
+  it.each([true, false])(
+    'handles an opener closing during history replacement (same session: %s)',
+    async (sameSession) => {
+      vi.useFakeTimers()
+      const world = tripWorld()
+      const opener = providerWindow()
+      const channel = courierChannel()
+      vi.spyOn(window, 'opener', 'get').mockReturnValue(opener)
+      const message = returnedCode()
+      const route = `${AUTH_OAUTH_CALLBACK_PATH}?locale=en&utm_source=campaign#return`
+      const historyState = { from: '/profile', source: 'campaign' }
+      const url = new URL(route, window.location.origin)
+      url.searchParams.set('code', message.code)
+      url.searchParams.set('state', message.state)
+      window.history.replaceState(historyState, '', url)
+      const replaceState = window.history.replaceState.bind(window.history)
+      vi.spyOn(window.history, 'replaceState').mockImplementationOnce(
+        (...args) => {
+          replaceState(...args)
+          opener.close()
+        },
+      )
+      world.returnTarget = Promise.resolve(returnTarget(sameSession))
+      relayReturn(world, message)
+      await vi.advanceTimersByTimeAsync(0)
+      expect(opener.postMessage).toHaveBeenCalledExactlyOnceWith(
+        READY,
+        window.location.origin,
+      )
+      world.courier(
+        { type: ACCEPT, state: message.state },
+        { source: opener, ports: [channel.transferred] },
+      )
+      await vi.advanceTimersByTimeAsync(OAUTH_WINDOW_POLL_MS)
+
+      expect(window.location.href).toBe(new URL(route, url).href)
+      expect(window.history.state).toEqual(historyState)
+      expect(channel.port2.postMessage).not.toHaveBeenCalled()
+      expect(channel.port2.close).toHaveBeenCalledOnce()
+      expect(world.dispatched.map(({ action }) => action)).toEqual(
+        sameSession
+          ? [AUTH_ACTION_OAUTH_RETURN_TARGET, AUTH_ACTION_OAUTH_CALLBACK]
+          : [AUTH_ACTION_OAUTH_RETURN_TARGET],
+      )
+      if (sameSession) {
+        expect(world.dispatched.at(-1)?.payload).toMatchObject({
+          provider: GITHUB,
+          code: message.code,
+          state: message.state,
+        })
+        expect(world.outcomes).toEqual([])
+        world.signIn(7)
+        expect(world.outcomes).toEqual([{ kind: 'signed_in', message: '' }])
+      } else {
+        expect(world.outcomes).toEqual([DELIVERY_ERROR])
+      }
+    },
+  )
+
+  it('pauses only for the lifetime remaining after target lookup', async () => {
+    vi.useFakeTimers()
+    const world = tripWorld()
+    const opener = providerWindow()
+    vi.spyOn(window, 'opener', 'get').mockReturnValue(opener)
+    const reply = deferred<unknown>()
+    world.returnTarget = reply.promise
+    relayReturn(world)
+    await vi.advanceTimersByTimeAsync(400)
+    reply.resolve(returnTarget(true, 1000))
+    await vi.advanceTimersByTimeAsync(599)
+    expect(opener.postMessage).toHaveBeenCalledOnce()
+    expect(world.outcomes).toEqual([])
+    await vi.advanceTimersByTimeAsync(1)
+    expect(world.outcomes).toEqual([DELIVERY_ERROR])
+    opener.closed = true
+    await vi.advanceTimersByTimeAsync(OAUTH_WINDOW_POLL_MS)
+    expect(world.dispatched).toHaveLength(1)
+  })
+
+  it('ends both waits when the assigned port arrives at the return page after expiry', async () => {
+    vi.useFakeTimers()
+    const world = tripWorld()
+    const opener = providerWindow()
+    const channel = courierChannel()
+    vi.spyOn(window, 'opener', 'get').mockReturnValue(opener)
+    vi.stubGlobal('MessageChannel', function () {
+      return channel
+    })
+    await reachProvider(world)
+    const opened = world.opened!
+    const timers = vi.getTimerCount()
+    const lifetime = 100
+    world.returnTarget = Promise.resolve(returnTarget(true, lifetime))
+    relayReturn(world)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(opener.postMessage).toHaveBeenCalledOnce()
+    world.courier(READY)
+    await vi.advanceTimersByTimeAsync(0)
+    const [accept] = opened.postMessage.mock.lastCall!
+
+    // The reply task runs after the deadline, before the timer task gets a turn.
+    const clock = vi
+      .spyOn(performance, 'now')
+      .mockReturnValue(performance.now() + lifetime)
+    world.courier(accept as Record<string, unknown>, {
+      source: opener,
+      ports: [channel.transferred],
+    })
+    clock.mockRestore()
+    await vi.advanceTimersByTimeAsync(lifetime)
+
+    expect(channel.port2.postMessage).not.toHaveBeenCalled()
+    expect(channel.port2.close).toHaveBeenCalledOnce()
+    expect(channel.port1.close).toHaveBeenCalledOnce()
+    expect(channel.port1.onmessage).toBeNull()
+    expect(world.oauth.trip.get()).toBeNull()
+    expect(opened.closed).toBe(false)
+    expect(world.outcomes).toEqual([DELIVERY_ERROR, DELIVERY_ERROR])
+    expect(world.dispatched.map(({ action }) => action)).not.toContain(
+      AUTH_ACTION_OAUTH_CALLBACK,
+    )
+    expect(vi.getTimerCount()).toBe(timers)
+  })
+
+  it.each(['opener closes', 'return expires'])(
+    'reports uncertain queued delivery when the %s',
+    async (ending) => {
+      vi.useFakeTimers()
+      const world = tripWorld()
+      const opener = providerWindow()
+      const channel = courierChannel()
+      // The write is queued, but the receiver never runs its handler.
+      channel.port2.postMessage.mockImplementation(() => {})
+      vi.spyOn(window, 'opener', 'get').mockReturnValue(opener)
+      const message = returnedCode()
+      const route = `${AUTH_OAUTH_CALLBACK_PATH}?locale=en#return`
+      const routerState = { from: '/profile' }
+      const url = new URL(route, window.location.origin)
+      url.searchParams.set('code', message.code)
+      url.searchParams.set('state', message.state)
+      window.history.replaceState(routerState, '', url)
+      world.returnTarget = Promise.resolve(
+        returnTarget(true, OAUTH_WINDOW_POLL_MS * 2),
+      )
+      relayReturn(world, message)
+      await vi.advanceTimersByTimeAsync(0)
+      world.courier(
+        { type: ACCEPT, state: message.state },
+        {
+          source: opener,
+          ports: [channel.transferred],
+        },
+      )
+      expect(channel.port2.postMessage).toHaveBeenCalledExactlyOnceWith(message)
+      expect(channel.port2.close).toHaveBeenCalledOnce()
+      expect(world.outcomes).toEqual([])
+      if (ending === 'opener closes') {
+        opener.closed = true
+      }
+      await vi.advanceTimersByTimeAsync(
+        ending === 'opener closes'
+          ? OAUTH_WINDOW_POLL_MS
+          : OAUTH_WINDOW_POLL_MS * 2,
+      )
+
+      expect(world.outcomes).toEqual([DELIVERY_ERROR])
+      expect(window.location.href).toBe(new URL(route, url).href)
+      expect(window.history.state).toEqual(routerState)
+      opener.closed = true
+      const query = new URLSearchParams(window.location.search)
+      relayReturn(world, {
+        type: OAUTH_RETURN_MESSAGE_TYPE,
+        code: query.get('code') ?? '',
+        state: query.get('state') ?? '',
+        error: query.get('error') ?? '',
+      })
+      await vi.advanceTimersByTimeAsync(0)
+      expect(world.dispatched.map(({ action }) => action)).toEqual([
+        AUTH_ACTION_OAUTH_RETURN_TARGET,
+      ])
+    },
+  )
+
+  it('reports an unreachable server before sending the target request', async () => {
+    vi.useFakeTimers()
+    const world = tripWorld(undefined, false)
+    relayReturn(world)
+    world.setDragging(true)
+    await vi.advanceTimersByTimeAsync(0)
+
+    expect(world.dispatched).toEqual([])
+    expect(world.outcomes).toEqual([
+      {
+        kind: 'error',
+        message: 'Could not reach the server. Please try again.',
+      },
+    ])
+  })
+
+  it('reports an unreachable server when the target request disconnects', async () => {
+    vi.useFakeTimers()
+    const world = tripWorld()
+    const disconnect = deferred<void>()
+    world.returnTarget = disconnect.promise.then(() => {
+      throw new ActionError(
+        AUTH_ACTION_OAUTH_RETURN_TARGET,
+        'disconnected',
+        'The connection closed.',
+      )
+    })
+    relayReturn(world)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(world.dispatched.map(({ action }) => action)).toEqual([
+      AUTH_ACTION_OAUTH_RETURN_TARGET,
+    ])
+
+    disconnect.resolve()
+    await vi.advanceTimersByTimeAsync(0)
+    expect(world.outcomes).toEqual([
+      {
+        kind: 'error',
+        message: 'Could not reach the server. Please try again.',
+      },
+    ])
+    expect(world.dispatched).toHaveLength(1)
+  })
+
+  it('ignores a verified reply after the callback page leaves', async () => {
+    vi.useFakeTimers()
+    const world = tripWorld()
+    const opener = providerWindow()
+    vi.spyOn(window, 'opener', 'get').mockReturnValue(opener)
+    const reply = deferred<unknown>()
+    world.returnTarget = reply.promise
+    const stop = relayReturn(world)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(world.dispatched).toHaveLength(1)
+    stop()
+    reply.resolve(returnTarget(true))
+    await vi.advanceTimersByTimeAsync(0)
+    expect(opener.postMessage).not.toHaveBeenCalled()
+    expect(world.dispatched).toHaveLength(1)
+    expect(world.outcomes).toEqual([])
+  })
+
+  it('releases the accept wait when the return page leaves', async () => {
+    vi.useFakeTimers()
+    const world = tripWorld()
+    const opener = providerWindow()
+    vi.spyOn(window, 'opener', 'get').mockReturnValue(opener)
+    world.returnTarget = Promise.resolve(returnTarget(true))
+    const stop = relayReturn(world)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(opener.postMessage).toHaveBeenCalledOnce()
+
+    stop()
+    const channel = courierChannel()
+    world.courier(
+      { type: ACCEPT, state: ISSUED_STATE },
+      { source: opener, ports: [channel.transferred] },
+    )
+    opener.closed = true
+    await vi.advanceTimersByTimeAsync(OAUTH_WINDOW_POLL_MS)
+
+    expect(channel.port2.postMessage).not.toHaveBeenCalled()
+    expect(world.dispatched).toHaveLength(1)
+    expect(world.outcomes).toEqual([])
+  })
+
+  it.each([
+    { code: '', error: '' },
+    { code: 'code-1', error: 'access_denied' },
+    { code: 'code-1', error: '', state: '' },
+  ])(
+    'refuses an incomplete or ambiguous return before any request',
+    async (fields) => {
+      vi.useFakeTimers()
+      const world = tripWorld()
+      relayReturn(world, { ...returnedCode(), ...fields })
+      await vi.advanceTimersByTimeAsync(0)
+      expect(world.dispatched).toEqual([])
+      expect(world.outcomes).toEqual([
+        {
+          kind: 'error',
+          message: 'This sign-in link is invalid or incomplete.',
+        },
+      ])
+    },
+  )
 })
 
 describe('the link wait on a page turn', () => {
@@ -573,8 +1441,73 @@ describe('the OAuth trip machine', () => {
       providerName: 'GitHub',
       intent: 'login',
     })
-    expect(world.opened?.visited).toEqual([AUTHORIZE_URL])
+    expect(world.opened?.visited).toEqual([buildAuthorizeUrl()])
   })
+
+  it('keeps the first authorize for the login and completes its direct return', async () => {
+    const world = tripWorld()
+    await world.oauth.startOAuthLogin(GITHUB)
+
+    emitAuthorize(world, buildAuthorizeUrl('other-provider-state'), GOOGLE)
+    expect(world.opened?.visited).toEqual([])
+
+    emitAuthorize(world)
+    emitAuthorize(world, buildAuthorizeUrl('later-state'))
+    expect(world.opened?.visited).toEqual([buildAuthorizeUrl()])
+
+    world.courier({
+      type: OAUTH_RETURN_MESSAGE_TYPE,
+      code: 'code-1',
+      state: ISSUED_STATE,
+      error: '',
+    })
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(world.dispatched).toHaveLength(2)
+    expect(world.dispatched[1].action).toBe(AUTH_ACTION_OAUTH_CALLBACK)
+
+    world.signIn(7)
+    expect(world.outcomes).toEqual([{ kind: 'signed_in', message: '' }])
+    expect(world.oauth.trip.get()).toBeNull()
+  })
+
+  it.each([
+    ['relative provider URL', '/login/oauth/authorize'],
+    ['non-HTTP provider URL', buildAuthorizeUrl().replace('https:', 'ftp:')],
+    ['missing state', AUTHORIZE_ENDPOINT + '?redirect_uri=https://app.test'],
+    ['empty state', buildAuthorizeUrl('')],
+    ['repeated state', buildAuthorizeUrl() + '&state=' + ISSUED_STATE],
+    ['missing redirect URI', AUTHORIZE_ENDPOINT + '?state=' + ISSUED_STATE],
+    ['empty redirect URI', buildAuthorizeUrl(ISSUED_STATE, '')],
+    [
+      'repeated redirect URI',
+      buildAuthorizeUrl() + '&redirect_uri=https://app.test',
+    ],
+    [
+      'relative redirect URI',
+      buildAuthorizeUrl(ISSUED_STATE, AUTH_OAUTH_CALLBACK_PATH),
+    ],
+    [
+      'non-HTTP redirect URI',
+      buildAuthorizeUrl(ISSUED_STATE, 'ftp://app.test/callback'),
+    ],
+  ])(
+    'ends the login before navigation for a %s',
+    async (_label, authorizeUrl) => {
+      const world = tripWorld()
+      await world.oauth.startOAuthLogin(GITHUB)
+
+      emitAuthorize(world, authorizeUrl)
+
+      expect(world.opened?.visited).toEqual([])
+      expect(world.opened?.closed).toBe(true)
+      expect(world.oauth.trip.get()).toBeNull()
+      expect(sessionStorage.getItem(PROVIDER_STORAGE_KEY)).toBeNull()
+      expect(world.outcomes).toEqual([
+        { kind: 'error', message: 'OAuth login failed. Please try again.' },
+      ])
+    },
+  )
 
   it('leaves the live trip alone when the frame names an abandoned one', async () => {
     // The race the trip id exists for: GitHub, cancel, Google. The answer to the
@@ -592,7 +1525,7 @@ describe('the OAuth trip machine', () => {
 
     world.emit(OAUTH_AUTHORIZE_SIGNAL, {
       acceptKey: 'accept-1',
-      authorizeUrl: AUTHORIZE_URL,
+      authorizeUrl: buildAuthorizeUrl(),
       tripId: abandoned,
       provider: GITHUB,
     })
@@ -609,7 +1542,7 @@ describe('the OAuth trip machine', () => {
 
     world.emit(OAUTH_AUTHORIZE_SIGNAL, {
       acceptKey: 'accept-1',
-      authorizeUrl: AUTHORIZE_URL,
+      authorizeUrl: buildAuthorizeUrl(),
       tripId: 'trip-nobody-is-running',
       provider: GITHUB,
     })
@@ -629,10 +1562,20 @@ describe('the OAuth trip machine', () => {
     await world.oauth.startOAuthLink(GITHUB)
     const link = lastTripId(world)
 
+    expect(window.open).toHaveBeenNthCalledWith(
+      2,
+      '',
+      HILOS_OAUTH_WINDOW_NAME,
+      OAUTH_WINDOW_FEATURES,
+    )
     expect(world.dispatched).toEqual([
       {
         action: AUTH_ACTION_OAUTH_START,
-        payload: { provider: GITHUB, tripId: login },
+        payload: {
+          provider: GITHUB,
+          tripId: login,
+          openerOrigin: 'http://localhost:3000',
+        },
       },
       {
         action: AUTH_ACTION_LINK_OAUTH_START,
@@ -688,8 +1631,20 @@ describe('the OAuth trip machine', () => {
     const first = world.opened
 
     world.opened = providerWindow()
-    await world.oauth.startOAuthLogin(GOOGLE)
+    const started = world.oauth.startOAuthLogin(GOOGLE)
 
+    expect(window.open).toHaveBeenNthCalledWith(
+      1,
+      '',
+      '_blank',
+      OAUTH_WINDOW_FEATURES,
+    )
+    expect(window.open).toHaveBeenNthCalledWith(
+      2,
+      '',
+      '_blank',
+      OAUTH_WINDOW_FEATURES,
+    )
     expect(world.outcomes).toEqual([{ kind: 'canceled', message: '' }])
     expect(first?.closed).toBe(true)
     expect(world.oauth.trip.get()).toEqual({
@@ -699,6 +1654,7 @@ describe('the OAuth trip machine', () => {
       intent: 'login',
     })
     expect(world.stashedAtOpen).toBe(GOOGLE)
+    await started
   })
 
   it('cancels the trip and closes the window when the person cancels', async () => {
@@ -743,7 +1699,7 @@ describe('the OAuth trip machine', () => {
       world.courier({
         type: OAUTH_RETURN_MESSAGE_TYPE,
         code: 'code-1',
-        state: 'state-1',
+        state: ISSUED_STATE,
         error: '',
       })
     }, 1)
@@ -766,7 +1722,7 @@ describe('the OAuth trip machine', () => {
     world.courier({
       type: OAUTH_RETURN_MESSAGE_TYPE,
       code: '',
-      state: '',
+      state: ISSUED_STATE,
       error: 'access_denied',
     })
 
@@ -774,24 +1730,55 @@ describe('the OAuth trip machine', () => {
     expect(world.dispatched).toHaveLength(1)
   })
 
-  it('ignores a return from another origin', async () => {
+  it('leaves direct delivery waiting when the callback has a different origin from the opener', async () => {
     const world = tripWorld()
-    await reachProvider(world)
+    await world.oauth.startOAuthLogin(GITHUB)
+    const redirect = new URL(AUTH_OAUTH_CALLBACK_PATH, window.location.origin)
+    redirect.port = '4000'
+    emitAuthorize(world, buildAuthorizeUrl(ISSUED_STATE, redirect.href))
 
     world.courier(
       {
         type: OAUTH_RETURN_MESSAGE_TYPE,
-        code: 'stolen',
-        state: 'stolen',
+        code: 'code-1',
+        state: ISSUED_STATE,
         error: '',
       },
-      { origin: 'https://evil.test' },
+      { origin: redirect.origin },
     )
     await Promise.resolve()
 
     expect(world.dispatched).toHaveLength(1)
     expect(world.oauth.trip.get()?.phase).toBe('authorizing')
   })
+
+  it.each([
+    ['port', 'http://localhost:4000'],
+    ['scheme', 'https://localhost:3000'],
+  ])(
+    'ignores a direct return on the opener origin when the redirect uses another %s',
+    async (_label, redirectOrigin) => {
+      const world = tripWorld()
+      await world.oauth.startOAuthLogin(GITHUB)
+      emitAuthorize(
+        world,
+        buildAuthorizeUrl(
+          ISSUED_STATE,
+          new URL(AUTH_OAUTH_CALLBACK_PATH, redirectOrigin).href,
+        ),
+      )
+
+      world.courier({
+        type: OAUTH_RETURN_MESSAGE_TYPE,
+        code: '',
+        state: ISSUED_STATE,
+        error: 'access_denied',
+      })
+
+      expect(world.outcomes).toEqual([])
+      expect(world.oauth.trip.get()?.phase).toBe('authorizing')
+    },
+  )
 
   it('ignores a return from a window that is not the trip window', async () => {
     const world = tripWorld()
@@ -800,8 +1787,8 @@ describe('the OAuth trip machine', () => {
     world.courier(
       {
         type: OAUTH_RETURN_MESSAGE_TYPE,
-        code: 'stolen',
-        state: 'stolen',
+        code: 'code-1',
+        state: ISSUED_STATE,
         error: '',
       },
       { source: providerWindow() },
@@ -819,12 +1806,14 @@ describe('the OAuth trip machine', () => {
 
     world.opened = providerWindow()
     await world.oauth.startOAuthLogin(GOOGLE)
+    emitAuthorize(world, buildAuthorizeUrl(NEXT_ISSUED_STATE), GOOGLE)
+    expect(world.opened.visited).toEqual([buildAuthorizeUrl(NEXT_ISSUED_STATE)])
 
     world.courier(
       {
         type: OAUTH_RETURN_MESSAGE_TYPE,
         code: 'code-1',
-        state: 'state-1',
+        state: ISSUED_STATE,
         error: '',
       },
       { source: first },
@@ -834,6 +1823,53 @@ describe('the OAuth trip machine', () => {
     expect(world.dispatched).toHaveLength(2)
     expect(world.oauth.trip.get()?.phase).toBe('authorizing')
     expect(world.outcomes).toEqual([{ kind: 'canceled', message: '' }])
+  })
+
+  it('ignores a late decline from a replaced attempt and accepts the current one', async () => {
+    const world = tripWorld()
+    await reachProvider(world)
+    const first = world.opened
+
+    world.opened = providerWindow()
+    await world.oauth.startOAuthLogin(GITHUB)
+    const currentState = 'attempt-two.signature-two'
+    emitAuthorize(world, buildAuthorizeUrl(currentState))
+
+    world.courier(
+      {
+        type: OAUTH_RETURN_MESSAGE_TYPE,
+        code: '',
+        state: ISSUED_STATE,
+        error: 'access_denied',
+      },
+      { source: first },
+    )
+    expect(world.outcomes).toEqual([{ kind: 'canceled', message: '' }])
+    expect(world.opened.closed).toBe(false)
+
+    // The old callback URL is opened in the current window as well. It carries
+    // the provider's original refusal and the state issued to the first attempt.
+    world.courier({
+      type: OAUTH_RETURN_MESSAGE_TYPE,
+      code: '',
+      state: ISSUED_STATE,
+      error: 'access_denied',
+    })
+    expect(world.outcomes).toEqual([{ kind: 'canceled', message: '' }])
+    expect(world.opened.closed).toBe(false)
+
+    world.courier({
+      type: OAUTH_RETURN_MESSAGE_TYPE,
+      code: '',
+      state: currentState,
+      error: 'access_denied',
+    })
+    expect(world.outcomes).toEqual([
+      { kind: 'canceled', message: '' },
+      { kind: 'canceled', message: '' },
+    ])
+    expect(world.oauth.trip.get()).toBeNull()
+    expect(world.dispatched).toHaveLength(2)
   })
 
   it('exchanges the return over this window and moves to the exchanging phase', async () => {
@@ -847,7 +1883,7 @@ describe('the OAuth trip machine', () => {
       payload: {
         provider: GITHUB,
         code: 'code-1',
-        state: 'state-1',
+        state: ISSUED_STATE,
         tripKey: expect.stringMatching(/^[0-9a-f]{32}$/),
       },
     })
@@ -1551,14 +2587,14 @@ it('proves the OAuth resume wire contract on the replacement socket', async () =
         await started
         first.push(OAUTH_AUTHORIZE_SIGNAL, {
           acceptKey: 'accept-1',
-          authorizeUrl: AUTHORIZE_URL,
+          authorizeUrl: buildAuthorizeUrl(),
           tripId: lastTripId(world),
           provider: GITHUB,
         })
         world.courier({
           type: OAUTH_RETURN_MESSAGE_TYPE,
           code: 'code-1',
-          state: 'state-1',
+          state: ISSUED_STATE,
           error: '',
         })
         await vi.advanceTimersByTimeAsync(0)
@@ -1869,6 +2905,123 @@ it('sends the provider return and keeps waiting after the correlated callback ac
     accepted: callbackProof(null),
     'unverified-return': callbackProof('OAuth verification failed'),
   })
+})
+
+it('reads the verified OAuth return target through the correlated action reply', async () => {
+  const action = AUTH_ACTION_OAUTH_RETURN_TARGET
+  const data = {
+    state: 'state-1',
+    callbackOrigin: 'https://online-testing.example.test',
+  }
+  type ReturnTarget = ReturnType<typeof oauthReturnTargetReplySchema.parse>
+
+  function targetProof(expected?: ReturnTarget | null): WireContractProof {
+    return oauthWireProof(async (sample, fixture) => {
+      const { context, socket, world } = fixture
+      const handle = context.actions.dispatch(action, data, {
+        replySchema: oauthReturnTargetReplySchema,
+      })
+      if (expected === undefined) {
+        void handle.done.catch(() => undefined)
+        expect(socket.send).toHaveBeenCalledOnce()
+        sample.expectSent(String(socket.send.mock.lastCall?.[0]))
+        return
+      }
+
+      await receiveOAuthReply(
+        sample,
+        fixture,
+        action,
+        expected === null ? 'fail' : 'success',
+      )
+      if (expected === null) {
+        await expect(handle.done).rejects.toMatchObject({
+          action,
+          outcome: 'fail',
+          message: 'OAuth verification failed',
+        })
+      } else {
+        await expect(handle.done).resolves.toEqual({
+          message: undefined,
+          reply: expected,
+        })
+      }
+      expect(socket.send).toHaveBeenCalledOnce()
+      expect(world.outcomes).toEqual([])
+    })
+  }
+
+  const login = {
+    mode: 'login',
+    provider: GITHUB,
+    openerOrigin: 'http://localhost:3000',
+  } as const
+  await readWireContract('action/hilos_oauth_return_target.json').prove({
+    request: targetProof(),
+    'same-session': targetProof({
+      ...login,
+      sameSession: true,
+      validForMs: 600_000,
+    }),
+    'other-session': targetProof({
+      ...login,
+      sameSession: false,
+      validForMs: 580_000,
+    }),
+    link: targetProof({
+      mode: 'link',
+      provider: GITHUB,
+      openerOrigin: null,
+      sameSession: true,
+      validForMs: 590_000,
+    }),
+    refused: targetProof(null),
+  })
+})
+
+it('rejects a return-target reply that omits the explicit null for a link', async () => {
+  const socket = new Socket()
+  const { connection, actions } = createHilosConnection({
+    url: 'ws://test/ws',
+    webSocketFactory: () => socket,
+  })
+  connection.connect()
+  socket.emit('open')
+  try {
+    const action = AUTH_ACTION_OAUTH_RETURN_TARGET
+    const handle = actions.dispatch(
+      action,
+      {
+        state: 'state-1',
+        callbackOrigin: 'https://online-testing.example.test',
+      },
+      { replySchema: oauthReturnTargetReplySchema },
+    )
+    expect(handle.sent).toBe(true)
+    socket.emit('message', {
+      data: JSON.stringify({
+        type: SIGNAL_TYPE_ACTION_SUCCESS,
+        outcome: 'success',
+        requestId: handle.requestId,
+        data: {
+          action,
+          requestId: handle.requestId,
+          reply: {
+            mode: 'link',
+            provider: GITHUB,
+            sameSession: true,
+            validForMs: 590_000,
+          },
+        },
+      }),
+    })
+    await expect(handle.done).rejects.toMatchObject({
+      action,
+      outcome: 'invalid-reply',
+    })
+  } finally {
+    connection.close()
+  }
 })
 
 it('redeems a pending link on re-authentication and correlates the result of that redemption', async () => {

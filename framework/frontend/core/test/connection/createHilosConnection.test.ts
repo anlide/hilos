@@ -105,7 +105,7 @@ it('parses the OAuth authorize signal through the framework registry', async () 
     'authorize-provider': oauthSignalProof(OAUTH_AUTHORIZE_SIGNAL, {
       acceptKey: 'auth-tab',
       authorizeUrl:
-        'https://provider.test/authorize?client_id=fixture-client&response_type=code&state=state-1',
+        'https://provider.test/authorize?client_id=fixture-client&response_type=code&state=state-1&redirect_uri=https%3A%2F%2Fonline-testing.example.test%2Fauth%2Fcallback',
       tripId: '1',
       provider: 'oauth:github',
     }),

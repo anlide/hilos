@@ -1,5 +1,5 @@
-// The page-ready gate (HIL-607): the one latch a cold-loaded return route waits
-// on before it dispatches. An auth return — /auth/magic, /auth/callback — is
+// The page-ready gate (HIL-607) holds page-scoped actions and legacy auth
+// returns before they dispatch. An auth return — /auth/magic, /auth/callback — is
 // entered by a full browser load, so the app mounts the relay view in the same
 // tick `bootHilos` calls `connect()`: the socket is not open yet, `send()` drops
 // the frame rather than queueing it (a new socket is a fresh protocol exchange),
@@ -24,18 +24,20 @@
 // no page, so the navigator subscribes nobody and no page answer will arrive.
 // The confirms it dispatches are agent actions: they route with no page
 // subscription at all ({@link openPageReady}). What they still cannot outrun is
-// the session. Boot opens this latch when the session response lands on such a
-// path — after the socket can carry a frame, and after the server has a session
-// to bind the sign-in to. Opening it on the welcome, or on `connected`, would
-// send that frame into a socket the server has not been told about. A plain
-// miss is not opened: nothing there is waiting to dispatch.
+// the session. Boot opens this latch on its known return paths once it prepares
+// the session response. A verified OAuth relay waits for the current prepared
+// session independently, since its configured return path may be a route miss.
+// The welcome and `connected` precede that session.
 
 import {
+  hasCurrentSessionAnswer,
   isCurrentProjectSignal,
   isProjectSignalFromCurrentSocket,
+  isReplayedProjectSignal,
   type HilosConnection,
 } from '../connection/HilosConnection.js'
 import {
+  SIGNAL_HANDSHAKE_RESPONSE,
   SIGNAL_TYPE_PAGE_RESPONSE,
   SIGNAL_TYPE_PAGE_SUBSCRIPTION_ERROR,
 } from '../protocol/constants.js'
@@ -53,7 +55,7 @@ import {
 let pageReady = false
 
 /** Resolvers parked by {@link whenPageReady} before the first answer landed. */
-const pageReadyWaiters: Array<() => void> = []
+const pageReadyWaiters = new Set<() => void>()
 
 /** Open the latch and release everyone parked on it. A second call changes nothing. */
 function openLatch(): void {
@@ -61,8 +63,8 @@ function openLatch(): void {
     return
   }
   pageReady = true
-  while (pageReadyWaiters.length > 0) {
-    pageReadyWaiters.shift()?.()
+  for (const ready of pageReadyWaiters) {
+    ready()
   }
 }
 
@@ -124,15 +126,22 @@ export function openPageReady(): void {
  * this pending — the relay screen's own timeout is what keeps its spinner from
  * wedging.
  *
- * @returns A promise that settles when the page is first answered.
+ * @param signal An optional cancellation of the caller's wait.
+ * @returns A promise that settles when the page is first answered or the wait is canceled.
  */
-export function whenPageReady(): Promise<void> {
-  if (pageReady) {
+export function whenPageReady(signal?: AbortSignal): Promise<void> {
+  if (pageReady || signal?.aborted) {
     return Promise.resolve()
   }
 
   return new Promise<void>((resolve) => {
-    pageReadyWaiters.push(resolve)
+    const settle = (): void => {
+      pageReadyWaiters.delete(settle)
+      signal?.removeEventListener('abort', settle)
+      resolve()
+    }
+    pageReadyWaiters.add(settle)
+    signal?.addEventListener('abort', settle, { once: true })
   })
 }
 
@@ -147,16 +156,76 @@ export function whenPageReady(): Promise<void> {
  * whole framework.
  *
  * @param connection The application's Hilos connection.
+ * @param signal An optional cancellation of the caller's wait.
  * @returns Whether the connection can carry a dispatch.
  */
 export function whenPageReadyOrUnreachable(
   connection: HilosConnection,
+  signal?: AbortSignal,
 ): Promise<boolean> {
-  if (connection.reconnectDragging || connection.state === 'disconnected') {
+  return waitForReadiness(connection, whenPageReady, signal)
+}
+
+/**
+ * Wait for the prepared session on the current socket for an action with no
+ * page subscription, including one mounted on a configured return path.
+ *
+ * @param connection The connection carrying the action.
+ * @param signal Cancels the wait when the caller leaves.
+ * @returns Whether the session answered before cancellation or network failure.
+ */
+export function whenSessionReadyOrUnreachable(
+  connection: HilosConnection,
+  signal: AbortSignal,
+): Promise<boolean> {
+  return waitForReadiness(
+    connection,
+    (waiting) => {
+      if (hasCurrentSessionAnswer(connection)) {
+        return Promise.resolve()
+      }
+
+      return new Promise<void>((resolve) => {
+        const settle = (): void => {
+          stopAnswer()
+          waiting.removeEventListener('abort', settle)
+          resolve()
+        }
+        const stopAnswer = connection.on('projectSignal', (answer) => {
+          if (
+            answer.type === SIGNAL_HANDSHAKE_RESPONSE &&
+            !isReplayedProjectSignal(answer)
+          ) {
+            // Boot applies the session on the same signal.
+            queueMicrotask(() => {
+              if (!waiting.aborted && hasCurrentSessionAnswer(connection)) {
+                settle()
+              }
+            })
+          }
+        })
+        waiting.addEventListener('abort', settle, { once: true })
+      })
+    },
+    signal,
+  )
+}
+
+function waitForReadiness(
+  connection: HilosConnection,
+  whenReady: (signal: AbortSignal) => Promise<void>,
+  signal?: AbortSignal,
+): Promise<boolean> {
+  if (
+    signal?.aborted ||
+    connection.reconnectDragging ||
+    connection.state === 'disconnected'
+  ) {
     return Promise.resolve(false)
   }
 
   return new Promise<boolean>((resolve) => {
+    const readiness = new AbortController()
     let settled = false
     const settle = (canCarry: boolean): void => {
       if (settled) {
@@ -165,8 +234,11 @@ export function whenPageReadyOrUnreachable(
       settled = true
       stopDragging()
       stopState()
+      signal?.removeEventListener('abort', cancel)
+      readiness.abort()
       resolve(canCarry)
     }
+    const cancel = (): void => settle(false)
     const stopDragging = connection.on('reconnectDragging', (dragging) => {
       if (dragging) {
         settle(false)
@@ -177,7 +249,8 @@ export function whenPageReadyOrUnreachable(
         settle(false)
       }
     })
-    void whenPageReady().then(() => {
+    signal?.addEventListener('abort', cancel, { once: true })
+    void whenReady(readiness.signal).then(() => {
       settle(true)
     })
   })

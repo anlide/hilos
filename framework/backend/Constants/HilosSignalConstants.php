@@ -1907,6 +1907,9 @@ final class HilosSignalConstants
     /** Client → server: hand back the OAuth provider code+state after the redirect (public, anonymous-reachable). */
     public const string HILOS_OAUTH_CALLBACK = 'hilos_oauth_callback';
 
+    /** Client → server: read the return target of a signed OAuth attempt (public, anonymous-reachable). */
+    public const string HILOS_OAUTH_RETURN_TARGET = 'hilos_oauth_return_target';
+
     /**
      * Client → session holder: this connection is the tab that started the trip under this key.
      *

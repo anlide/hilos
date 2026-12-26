@@ -31,10 +31,9 @@
 // and the pop-up blocker eats it. There is no fallback to a full-page redirect when
 // it is blocked — that fallback is exactly the page-unload this ticket removes.
 //
-// The provider key still rides session storage, but only for the COLD path: a
-// callback that finds no opener (the main window was closed while the person was at
-// the provider) finishes the exchange in its own document, and the callback URL
-// carries only `code` + `state`.
+// The return relay verifies the signed attempt before it contacts the opener.
+// If the opener is gone, it can exchange the code on the original session.
+// Session storage still carries the provider for the legacy cold return.
 //
 // A page change does not end a trip. The link's waiting modal hides on it until
 // the trip ends ({@link oauthLinkWait}); the trip goes on, its provider window
@@ -43,6 +42,7 @@ import { z } from 'zod'
 import { browserValue } from '../browser/browserValue.js'
 import { ActionError } from '../connection/actionLifecycle.js'
 import {
+  SIGNAL_HANDSHAKE_RESPONSE,
   SIGNAL_TYPE_PAGE_RESPONSE,
   SIGNAL_TYPE_PAGE_SUBSCRIPTION_ERROR,
 } from '../protocol/constants.js'
@@ -58,8 +58,12 @@ import {
   subscribeSignal,
   type ReadonlySignal,
 } from '../state/signal.js'
-import { whenPageReady } from '../subscription/pageReadyGate.js'
 import {
+  whenPageReady,
+  whenSessionReadyOrUnreachable,
+} from '../subscription/pageReadyGate.js'
+import {
+  hasCurrentSessionAnswer,
   isCurrentProjectSignal,
   isProjectSignalFromCurrentSocket,
   isReplayedProjectSignal,
@@ -70,6 +74,7 @@ import {
   AUTH_ACTION_LINK_OAUTH_START,
   AUTH_ACTION_OAUTH_CALLBACK,
   AUTH_ACTION_OAUTH_RESUME,
+  AUTH_ACTION_OAUTH_RETURN_TARGET,
   AUTH_ACTION_OAUTH_START,
 } from './authProtocol.js'
 import {
@@ -89,9 +94,9 @@ import {
 export type OAuthTripIntent = 'login' | 'link'
 
 /**
- * Where a trip is. `authorizing` is the person's time at the provider;
- * `exchanging` is our own round trip to the daemon. Neither has a deadline: the
- * exchange ends on a fact the server delivers, or on the connection's verdict
+ * Where a trip is. `authorizing` covers the person's time at the provider and
+ * the return delivery. Only the delivery uses the remaining state lifetime.
+ * The exchange ends on a fact the server delivers or the connection's verdict
  * that the server cannot be reached (HIL-1044).
  */
 export type OAuthTripPhase = 'authorizing' | 'exchanging'
@@ -171,6 +176,9 @@ export function oauthTripMessage(trip: OAuthTrip): string {
 /** The `type` discriminator of the courier message a callback window sends home. */
 export const OAUTH_RETURN_MESSAGE_TYPE = 'hilos.oauth.return'
 
+const OAUTH_READY_MESSAGE_TYPE = 'hilos.oauth.ready'
+const OAUTH_ACCEPT_MESSAGE_TYPE = 'hilos.oauth.accept'
+
 /**
  * The `type` discriminator of the notice this window posts ITSELF when the poll
  * finds the provider window closed — see {@link receiveWindowClosed}. Not exported:
@@ -197,11 +205,9 @@ export interface OAuthReturnMessage {
 }
 
 /**
- * The name given to the provider window. Named rather than anonymous so a start
- * after a reload can sit in a provider window that was still hanging: the trip is
- * already gone from memory, and a constant name reuses that window instead of
- * leaving an orphan behind it. A second start over a live trip does not reuse the
- * window — it closes it first.
+ * The name of the profile-link provider window. The name lets a link started
+ * after a reload reuse a window still open from before the reload. Each login
+ * opens a separate window.
  */
 export const HILOS_OAUTH_WINDOW_NAME = 'hilosOAuth'
 
@@ -253,10 +259,8 @@ const OAUTH_FAILED_MESSAGE = 'OAuth login failed. Please try again.'
 
 // TODO(i18n): Remove this client-side fallback when backend-provided local error copy is available.
 /**
- * Shown when the connection cannot be brought back while the exchange runs: the
- * connection's own verdict that the repair is dragging (HIL-831), or a connection
- * that gave up. There is no Cancel on the exchange step (HIL-633), so this is the
- * way out of a wait nothing on the server can end (HIL-1044).
+ * Shown when a return cannot reach the server or the connection cannot be
+ * brought back while an exchange runs (HIL-1044).
  */
 const OAUTH_UNREACHABLE_MESSAGE =
   'Could not reach the server. Please try again.'
@@ -264,6 +268,10 @@ const OAUTH_UNREACHABLE_MESSAGE =
 // TODO(i18n): Remove this client-side fallback when backend-provided local error copy is available.
 /** Shown when the provider came back without the code and state to exchange. */
 const OAUTH_INCOMPLETE_MESSAGE = 'This sign-in link is invalid or incomplete.'
+
+// TODO(i18n): Remove this client-side fallback when backend-provided local error copy is available.
+const OAUTH_DELIVERY_FAILED_MESSAGE =
+  'Sign-in was not completed. Return to the site where you started and try again.'
 
 /**
  * Byte length of the key a trip is exchanged under (HIL-1044); the key is these
@@ -275,6 +283,15 @@ const OAUTH_TRIP_KEY_BYTES = 16
 const oauthResumeReplySchema = z.object({
   known: z.boolean(),
   message: z.string().nullable(),
+})
+
+/** Reads the verified target and remaining lifetime for an OAuth return. */
+export const oauthReturnTargetReplySchema = z.strictObject({
+  mode: z.enum(['login', 'link']),
+  provider: z.string(),
+  openerOrigin: z.string().nullable(),
+  sameSession: z.boolean(),
+  validForMs: z.int(),
 })
 
 /**
@@ -302,7 +319,7 @@ export interface HilosOAuthLogin {
   /** End the live trip the way a person ends it: close the window, no error. */
   cancelOAuthTrip(): void
   /**
-   * Subscribe to how trips end. Fires once per trip that began.
+   * Subscribe to trip endings and to outcomes handled on the return page.
    *
    * @param handler Called with the outcome when a trip ends.
    */
@@ -353,12 +370,25 @@ interface OAuthTripAttempt {
   intent: OAuthTripIntent
   phase: OAuthTripPhase
   window: Window
+  /** The return expected by a login once its authorize URL has arrived. */
+  loginReturn: OAuthLoginReturn | null
+  /** Releases the target check, receiving port and deadline for this delivery. */
+  releaseReturnDelivery: (() => void) | null
+  /** Removes the cancel listener on the initiating surface's signal. */
+  stopAbort: () => void
   /**
    * This document's name for the trip, sent with the start and echoed back on the
    * authorize signal. Not part of {@link OAuthTrip}: nothing a person is shown
    * depends on it, and the only reader is the signal reaction below.
    */
   tripId: string
+}
+
+interface OAuthLoginReturn {
+  /** The full state issued with the authorize URL. */
+  state: string
+  /** The origin of the redirect URI in that URL. */
+  origin: string
 }
 
 let attempt: OAuthTripAttempt | null = null
@@ -415,6 +445,9 @@ const outcomeHandlers = new Set<(outcome: OAuthTripOutcome) => void>()
  */
 let releaseExchange: (() => void) | null = null
 
+/** Cancels the return page's current relay and any local exchange it started. */
+let stopReturnRelay: (() => void) | null = null
+
 /**
  * Mirror the live attempt into the signal the waiting surfaces read. A trip is
  * published as a new object every time, because change detection is `Object.is`.
@@ -433,14 +466,16 @@ function publishTrip(): void {
 }
 
 /**
- * Drop the trip and everything holding it open, without saying anything about how
- * it went. Closing the provider window is NOT here: whether it is closed depends on
- * who ended the trip, and by the exchange leg it has closed itself.
+ * Drop the trip and its registrations. Cancellation and accepted returns handle
+ * the provider window before reaching this cleanup.
  */
 function clearTrip(): void {
-  releaseExchange?.()
+  const release = releaseExchange
   releaseExchange = null
+  attempt?.stopAbort()
+  attempt?.releaseReturnDelivery?.()
   attempt = null
+  release?.()
   sessionStorage.removeItem(OAUTH_PROVIDER_STORAGE_KEY)
   publishTrip()
 }
@@ -455,6 +490,10 @@ function clearTrip(): void {
  */
 function finishTrip(outcome: OAuthTripOutcome): void {
   clearTrip()
+  reportOAuthOutcome(outcome)
+}
+
+function reportOAuthOutcome(outcome: OAuthTripOutcome): void {
   for (const handler of [...outcomeHandlers]) {
     handler(outcome)
   }
@@ -497,11 +536,9 @@ function beginTrip(
   intent: OAuthTripIntent,
   signal?: AbortSignal,
 ): OAuthTripAttempt | null {
-  // End a live trip as a real cancellation, not a silent overwrite: its window
-  // closes, so window.open under the same name below gets a NEW browsing context,
-  // and the event.source gate in receiveOAuthReturn() can tell the documents
-  // apart again. The call sits ABOVE the stash because ending the trip clears
-  // that key.
+  // Close the previous window and report its cancellation before stashing the
+  // next provider. Ending the trip clears the stash.
+  stopReturnRelay?.()
   cancelOAuthTrip()
   // Stashed BEFORE the window is opened, and that order is the whole of the cold
   // path: a window opened from this one starts with a COPY of this document's
@@ -509,7 +546,11 @@ function beginTrip(
   // afterwards is invisible inside it — and that copy is the only place a callback
   // with no opener has to read the provider back from.
   sessionStorage.setItem(OAUTH_PROVIDER_STORAGE_KEY, provider)
-  const opened = window.open('', HILOS_OAUTH_WINDOW_NAME, OAUTH_WINDOW_FEATURES)
+  const opened = window.open(
+    '',
+    intent === 'login' ? '_blank' : HILOS_OAUTH_WINDOW_NAME,
+    OAUTH_WINDOW_FEATURES,
+  )
   if (opened === null) {
     // No window, no trip: a stash left behind would outlive a trip that never
     // began and name the provider of a later, unrelated cold return.
@@ -517,12 +558,20 @@ function beginTrip(
 
     return null
   }
+  const onAbort = (): void => {
+    if (attempt === started) {
+      cancelOAuthTrip()
+    }
+  }
   const started: OAuthTripAttempt = {
     provider,
     providerName: providerNameOf(context, provider),
     intent,
     phase: 'authorizing',
     window: opened,
+    loginReturn: null,
+    releaseReturnDelivery: null,
+    stopAbort: () => signal?.removeEventListener('abort', onAbort),
     // Numbered here rather than at the top of the call: a trip the browser
     // refused a window returned above, never went on the wire, and has no answer
     // coming that anybody would have to match.
@@ -530,19 +579,8 @@ function beginTrip(
   }
   tripTurn.set(hilosPageTurn.get().count)
   attempt = started
+  signal?.addEventListener('abort', onAbort, { once: true })
   publishTrip()
-  signal?.addEventListener(
-    'abort',
-    () => {
-      // An abort that arrives after a NEWER trip started belongs to the old one
-      // and must not end the new one.
-      if (attempt !== started) {
-        return
-      }
-      cancelOAuthTrip()
-    },
-    { once: true },
-  )
   if (signal?.aborted === true) {
     // `addEventListener` never fires on an already-aborted signal, and a trip
     // starting from one is over before it began.
@@ -600,7 +638,14 @@ function startTrip(
     return Promise.reject(new OAuthWindowBlockedError())
   }
 
-  const payload = { provider, tripId: started.tripId }
+  const payload =
+    intent === 'login'
+      ? {
+          provider,
+          tripId: started.tripId,
+          openerOrigin: window.location.origin,
+        }
+      : { provider, tripId: started.tripId }
 
   return context.actions.dispatch(action, payload).done.then(
     () => undefined,
@@ -665,6 +710,41 @@ function startOAuthLink(
 }
 
 /**
+ * Read the expected login return from the provider URL issued for this attempt.
+ *
+ * @param authorizeUrl The absolute URL from the authorize signal.
+ * @returns The state and return origin, or null for an unusable URL.
+ */
+function readLoginReturn(authorizeUrl: string): OAuthLoginReturn | null {
+  try {
+    const url = new URL(authorizeUrl)
+    if (url.protocol !== 'https:' && url.protocol !== 'http:') {
+      return null
+    }
+
+    const states = url.searchParams.getAll('state')
+    const redirects = url.searchParams.getAll('redirect_uri')
+    if (
+      states.length !== 1 ||
+      states[0] === '' ||
+      redirects.length !== 1 ||
+      redirects[0] === ''
+    ) {
+      return null
+    }
+
+    const redirect = new URL(redirects[0])
+    if (redirect.protocol !== 'https:' && redirect.protocol !== 'http:') {
+      return null
+    }
+
+    return { state: states[0], origin: redirect.origin }
+  } catch {
+    return null
+  }
+}
+
+/**
  * Register the three bindings a trip needs from the document it runs in: the
  * authorize URL going into the provider window, the courier message coming back,
  * and the poll that notices the window being closed by hand. Register them once at
@@ -688,22 +768,28 @@ function bindOAuthTrip(context: HilosAuthContext): () => void {
       const data = signal.data as ReturnType<
         typeof oauthAuthorizeSignalSchema.parse
       >
-      // Three ways an authorize URL is not this window's to follow, and the same
-      // answer to all three. No trip at all, or a trip that is not the one the
-      // frame names: the frame belongs to a trip that was abandoned, and the
-      // window it would steer is one the person is standing in front of right
-      // now. The frame's own trip past the authorizing leg: the window has closed
-      // itself, and an authorize URL answers a question nobody is still asking.
       if (
         attempt === null ||
         attempt.tripId !== data.tripId ||
-        attempt.phase !== 'authorizing'
+        attempt.phase !== 'authorizing' ||
+        (attempt.intent === 'login' &&
+          (attempt.provider !== data.provider || attempt.loginReturn !== null))
       ) {
         console.warn(
           `[hilos] dropped an authorize URL for ${data.provider} trip ${data.tripId}: this window is not waiting on it`,
         )
 
         return
+      }
+      if (attempt.intent === 'login') {
+        const loginReturn = readLoginReturn(data.authorizeUrl)
+        if (loginReturn === null) {
+          attempt.window.close()
+          finishTrip({ kind: 'error', message: OAUTH_FAILED_MESSAGE })
+
+          return
+        }
+        attempt.loginReturn = loginReturn
       }
       // `replace`, not `assign`: the blank page the window opened on is not
       // somewhere its Back button should be able to return to.
@@ -714,7 +800,11 @@ function bindOAuthTrip(context: HilosAuthContext): () => void {
     if (receiveWindowClosed(event)) {
       return
     }
-    receiveOAuthReturn(context, event)
+    if (event.data?.type === OAUTH_READY_MESSAGE_TYPE) {
+      acceptOAuthCourier(context, event)
+    } else {
+      receiveOAuthReturn(context, event)
+    }
   }
   window.addEventListener('message', onMessage)
   const poll = setInterval(() => {
@@ -738,6 +828,7 @@ function bindOAuthTrip(context: HilosAuthContext): () => void {
     stopAuthorize()
     window.removeEventListener('message', onMessage)
     clearInterval(poll)
+    attempt?.releaseReturnDelivery?.()
   }
 }
 
@@ -812,20 +903,121 @@ function readReturnMessage(data: unknown): OAuthReturnMessage | null {
   }
 }
 
+function isCompleteReturn(message: OAuthReturnMessage): boolean {
+  return (
+    message.state !== '' && (message.code === '') !== (message.error === '')
+  )
+}
+
+/** Issue the live login window a channel for this attempt's return. */
+function acceptOAuthCourier(
+  context: HilosAuthContext,
+  event: MessageEvent,
+): void {
+  const current = attempt
+  const expected = current?.loginReturn
+  if (
+    current?.intent !== 'login' ||
+    current.phase !== 'authorizing' ||
+    !expected ||
+    current.releaseReturnDelivery !== null ||
+    event.source !== current.window ||
+    event.origin !== expected.origin ||
+    current.window.closed
+  ) {
+    return
+  }
+
+  const readiness = new AbortController()
+  let releasePort: (() => void) | undefined
+  const release = (): void => {
+    current.releaseReturnDelivery = null
+    readiness.abort()
+    releasePort?.()
+  }
+  current.releaseReturnDelivery = release
+  const isLive = (): boolean =>
+    attempt === current &&
+    current.phase === 'authorizing' &&
+    current.releaseReturnDelivery === release
+  const failDelivery = (): void => {
+    if (isLive()) {
+      finishTrip({ kind: 'error', message: OAUTH_DELIVERY_FAILED_MESSAGE })
+    }
+  }
+  // Ready carries no lifetime. Read the issued attempt's remaining time so the
+  // receiving end can expire even if the transfer of the other port is delayed.
+  void dispatchOnPreparedSession(context, readiness.signal, () =>
+    readOAuthReturnTarget(context, expected.state, expected.origin),
+  )
+    .then((target) => {
+      if (!isLive() || current.window.closed) {
+        return
+      }
+      if (target === undefined) {
+        finishTrip({ kind: 'error', message: OAUTH_UNREACHABLE_MESSAGE })
+
+        return
+      }
+      if (
+        target.reply?.mode !== 'login' ||
+        performance.now() >= target.deadline
+      ) {
+        failDelivery()
+
+        return
+      }
+      const { deadline } = target
+      const { port1, port2 } = new MessageChannel()
+      const expiration = setTimeout(failDelivery, deadline - performance.now())
+      releasePort = () => {
+        clearTimeout(expiration)
+        port1.onmessage = null
+        port1.close()
+      }
+      port1.onmessage = (delivery): void => {
+        if (!isLive()) {
+          return
+        }
+        if (performance.now() >= deadline) {
+          failDelivery()
+
+          return
+        }
+        const message = readReturnMessage(delivery.data)
+        if (
+          message !== null &&
+          message.state === expected.state &&
+          isCompleteReturn(message)
+        ) {
+          completeOAuthReturn(context, current, message, true)
+        }
+      }
+      try {
+        current.window.postMessage(
+          { type: OAUTH_ACCEPT_MESSAGE_TYPE, state: expected.state },
+          expected.origin,
+          [port2],
+        )
+      } catch {
+        port2.close()
+        failDelivery()
+      }
+    })
+    .catch((error: unknown) => {
+      if (isLive() && !current.window.closed) {
+        finishTrip({ kind: 'error', message: describeReturnTargetError(error) })
+      }
+    })
+}
+
 /**
  * Take the provider's return from the courier window and move the trip onto its
  * exchange leg.
  *
- * TWO gates, and both are needed. The origin gate keeps a message from any other
- * site out; the source gate keeps out a message from another window of THIS site,
- * including one this page opened for something else. Neither alone is a check: the
- * provider key is read from the trip we started rather than from the message, so
- * even a message that passes both cannot name a provider of its own. The source
- * gate compares WINDOWS, and the document in a window is replaceable, so what
- * makes the comparison mean what it reads as is that a window never passes from a
- * live trip to a live trip: a start closes the previous window before opening its
- * own, and window.open under the same name after close() yields a new browsing
- * context (checked on chromium, firefox, and webkit).
+ * A direct return comes from the trip's own window at the opener's origin.
+ * A login return must also match the origin and full state issued for that
+ * attempt, whether the provider granted or declined access.
  *
  * @param context The project auth context the wire dispatches over.
  * @param event The received message event.
@@ -847,6 +1039,24 @@ function receiveOAuthReturn(
   if (message === null) {
     return
   }
+  if (
+    attempt.intent === 'login' &&
+    (attempt.loginReturn === null ||
+      attempt.releaseReturnDelivery !== null ||
+      event.origin !== attempt.loginReturn.origin ||
+      message.state !== attempt.loginReturn.state)
+  ) {
+    return
+  }
+  completeOAuthReturn(context, attempt, message, false)
+}
+
+function completeOAuthReturn(
+  context: HilosAuthContext,
+  current: OAuthTripAttempt,
+  message: OAuthReturnMessage,
+  closeWindow: boolean,
+): void {
   if (message.error !== '') {
     // The person declined at the provider (`access_denied`) or the provider
     // refused: a quiet ending, not a red one.
@@ -859,10 +1069,16 @@ function receiveOAuthReturn(
 
     return
   }
-  const provider = attempt.provider
-  attempt.phase = 'exchanging'
+  current.phase = 'exchanging'
+  current.releaseReturnDelivery?.()
   publishTrip()
-  runExchange(context, provider, message.code, message.state)
+  if (attempt !== current) {
+    return
+  }
+  if (closeWindow) {
+    current.window.close()
+  }
+  runExchange(context, current.provider, message.code, message.state)
 }
 
 /**
@@ -885,17 +1101,22 @@ function receiveOAuthReturn(
  * @param provider The provider key the callback belongs to.
  * @param code The authorization code the provider returned.
  * @param state The signed state the provider returned.
+ * @param onRelease An optional cleanup for the return page that owns this exchange.
+ * @returns Silent cancellation limited to this exchange.
  */
 function runExchange(
   context: HilosAuthContext,
   provider: string,
   code: string,
   state: string,
-): void {
+  onRelease?: () => void,
+): () => void {
+  const local = attempt === null
+  const readiness = new AbortController()
   const stopResult = context.connection.on(
     'projectSignal',
     (signal: ProjectSignal) => {
-      if (signal.type !== OAUTH_RESULT_SIGNAL) {
+      if (signal.type !== OAUTH_RESULT_SIGNAL || !isLive()) {
         return
       }
       applyResult(
@@ -907,37 +1128,57 @@ function runExchange(
   // A login succeeds by the session becoming somebody's (HIL-161). A link never
   // changes the session, so this stays silent for one and `link_ok` answers it.
   const stopUser = subscribeSignal(sessionUserId(context.scopes), (id) => {
-    if (id !== null) {
+    if (id !== null && isLive()) {
       finishTrip({ kind: 'signed_in', message: '' })
     }
   })
   const isLive = (): boolean => releaseExchange === release
   const stopUnreachable = armUnreachableServer(context, isLive)
   const tripKey = mintTripKey()
-  const stopResume = armTripKeyPresentation(context, tripKey, isLive)
+  let stopResume: (() => void) | undefined
   const release = (): void => {
+    readiness.abort()
     stopResult()
     stopUser()
     stopUnreachable()
-    stopResume()
+    stopResume?.()
+    onRelease?.()
   }
+  const previous = releaseExchange
   releaseExchange = release
+  previous?.()
 
-  dispatchOAuthCallback(context, provider, code, state, tripKey).catch(
-    (error: unknown) => {
-      // A rejection landing after the trip already ended belongs to a trip that is
-      // over; unlike the other arms, a promise cannot be unsubscribed from.
-      if (!isLive()) {
-        return
-      }
-      if (error instanceof ActionError && error.outcome === 'disconnected') {
-        // Gone with the connection, maybe after the server took it: the key
-        // presented on the next connection says which.
-        return
-      }
-      finishTrip({ kind: 'error', message: describeOAuthError(error) })
+  dispatchOAuthCallback(
+    context,
+    provider,
+    code,
+    state,
+    tripKey,
+    { signal: readiness.signal, returnPage: onRelease !== undefined },
+    () => {
+      stopResume = armTripKeyPresentation(context, tripKey, isLive, local)
     },
-  )
+  ).catch((error: unknown) => {
+    // A rejection landing after the trip already ended belongs to a trip that is
+    // over; unlike the other arms, a promise cannot be unsubscribed from.
+    if (!isLive()) {
+      return
+    }
+    if (error instanceof ActionError && error.outcome === 'disconnected') {
+      // Only a callback that left this document has a key to present again.
+      if (stopResume === undefined) {
+        finishTrip({ kind: 'error', message: OAUTH_UNREACHABLE_MESSAGE })
+      }
+      return
+    }
+    finishTrip({ kind: 'error', message: describeOAuthError(error) })
+  })
+
+  return () => {
+    if (isLive()) {
+      clearTrip()
+    }
+  }
 }
 
 /**
@@ -1011,33 +1252,34 @@ function mintTripKey(): string {
  * Present the trip's key after every reconnect while the exchange is running, so
  * the outcome owed to the old connection reaches the new one (HIL-1044).
  *
- * It is sent once the new connection's page has answered — on a page that is
- * subscribed, that answer is when the connection can carry an action; the same
- * arrival the page-ready gate latches. The latch itself is no use here: it is
- * set once and stays set across a reconnect.
+ * A subscribed tab waits for the replacement socket's page answer. The local
+ * return page has no subscription and waits for that socket's prepared session.
  *
  * @param context The project auth context the wire dispatches over.
  * @param tripKey The key the exchange was sent under.
  * @param isLive Whether the exchange this presentation belongs to is still running.
+ * @param local Whether the exchange is running on the unsubscribed return page.
  * @returns Teardown for the arm.
  */
 function armTripKeyPresentation(
   context: HilosAuthContext,
   tripKey: string,
   isLive: () => boolean,
+  local: boolean,
 ): () => void {
   let stopAnswer: (() => void) | null = null
-  // Only a connection that actually dropped during the exchange replaced the one
-  // the outcome is owed to. The first `connected` of a freshly loaded document -
-  // the cold path - is the connection the callback itself is about to leave on,
-  // and presenting the key ahead of it would be answered "unknown".
   let dropped = false
   const stopState = context.connection.on('state', (connectionState) => {
+    if (!isLive()) {
+      return
+    }
     if (
       connectionState === 'reconnecting' ||
       connectionState === 'disconnected'
     ) {
       dropped = true
+      stopAnswer?.()
+      stopAnswer = null
 
       return
     }
@@ -1045,24 +1287,34 @@ function armTripKeyPresentation(
       return
     }
     dropped = false
-    stopAnswer?.()
     stopAnswer = context.connection.on('projectSignal', (signal) => {
-      if (
-        signal.type !== SIGNAL_TYPE_PAGE_RESPONSE &&
-        signal.type !== SIGNAL_TYPE_PAGE_SUBSCRIPTION_ERROR
-      ) {
+      const expected = local
+        ? signal.type === SIGNAL_HANDSHAKE_RESPONSE
+        : signal.type === SIGNAL_TYPE_PAGE_RESPONSE ||
+          signal.type === SIGNAL_TYPE_PAGE_SUBSCRIPTION_ERROR
+      if (!expected || isReplayedProjectSignal(signal)) {
         return
       }
-      if (
-        isReplayedProjectSignal(signal) ||
-        !isProjectSignalFromCurrentSocket(signal) ||
-        !isCurrentProjectSignal(signal)
-      ) {
-        return
+      const present = (): void => {
+        if (
+          !isLive() ||
+          stopAnswer === null ||
+          !isProjectSignalFromCurrentSocket(signal) ||
+          !isCurrentProjectSignal(signal) ||
+          (local && !hasCurrentSessionAnswer(context.connection))
+        ) {
+          return
+        }
+        stopAnswer()
+        stopAnswer = null
+        presentTripKey(context, tripKey, isLive)
       }
-      stopAnswer?.()
-      stopAnswer = null
-      presentTripKey(context, tripKey, isLive)
+      if (local) {
+        // Let boot apply the session before presenting anything on this socket.
+        queueMicrotask(present)
+      } else {
+        present()
+      }
     })
   })
 
@@ -1172,11 +1424,291 @@ function applyResult(
   finishTrip({ kind: 'error', message: data.message ?? '' })
 }
 
+async function dispatchOnPreparedSession<T>(
+  context: HilosAuthContext,
+  signal: AbortSignal,
+  send: () => Promise<T>,
+): Promise<T | undefined> {
+  const { connection } = context
+  while (
+    (await whenSessionReadyOrUnreachable(connection, signal)) &&
+    !signal.aborted
+  ) {
+    // The prepared answer can be superseded before this continuation runs.
+    if (hasCurrentSessionAnswer(connection)) {
+      return send()
+    }
+  }
+
+  return undefined
+}
+
+async function readOAuthReturnTarget(
+  context: HilosAuthContext,
+  state: string,
+  callbackOrigin: string,
+) {
+  const requestedAt = performance.now()
+  const { reply } = await context.actions.dispatch(
+    AUTH_ACTION_OAUTH_RETURN_TARGET,
+    { state, callbackOrigin },
+    { replySchema: oauthReturnTargetReplySchema },
+  ).done
+
+  return { reply, deadline: requestedAt + (reply?.validForMs ?? 0) }
+}
+
+function describeReturnTargetError(error: unknown): string {
+  if (error instanceof ActionError) {
+    if (error.outcome === 'fail') {
+      return error.message
+    }
+    if (error.outcome === 'disconnected') {
+      return OAUTH_UNREACHABLE_MESSAGE
+    }
+  }
+
+  return OAUTH_DELIVERY_FAILED_MESSAGE
+}
+
 /**
- * Finish a provider return in the document that received it, because there is no
- * opener to hand it to — the main window was closed while the person was at the
- * provider, or somebody opened the callback URL directly. This is the only way to
- * finish a trip whose starting window is gone.
+ * Hand a provider return to the window that started it, or continue an
+ * undelivered login locally on the original session. Subscribe to OAuth
+ * outcomes before calling, then release the relay when the return page leaves.
+ * A delivered return closes with the opener's acceptance and reports its
+ * sign-in outcome there.
+ *
+ * @param context The return page's auth context.
+ * @param payload The provider's code or refusal and the full returned state.
+ * @returns Silent cancellation for this relay and its local exchange.
+ */
+export function relayOAuthReturn(
+  context: HilosAuthContext,
+  payload: OAuthReturnMessage,
+): () => void {
+  stopReturnRelay?.()
+  const readiness = new AbortController()
+  let stopDelivery: (() => void) | undefined
+  let stopExchange: (() => void) | undefined
+  const isLive = (): boolean => stopReturnRelay === stop
+  const stop = (): void => {
+    if (!isLive()) {
+      return
+    }
+    stopReturnRelay = null
+    readiness.abort()
+    stopDelivery?.()
+    stopExchange?.()
+  }
+  stopReturnRelay = stop
+
+  const finish = (outcome: OAuthTripOutcome): void => {
+    stop()
+    reportOAuthOutcome(outcome)
+  }
+  const failDelivery = (): void => {
+    finish({ kind: 'error', message: OAUTH_DELIVERY_FAILED_MESSAGE })
+  }
+  const failUnreachable = (): void => {
+    finish({ kind: 'error', message: OAUTH_UNREACHABLE_MESSAGE })
+  }
+  const message = readReturnMessage(payload)
+  if (message === null || !isCompleteReturn(message)) {
+    finish({ kind: 'error', message: OAUTH_INCOMPLETE_MESSAGE })
+
+    return stop
+  }
+
+  const locateOpener = async (): Promise<void> => {
+    const callbackOrigin = window.location.origin
+    const target = await dispatchOnPreparedSession(
+      context,
+      readiness.signal,
+      () => readOAuthReturnTarget(context, message.state, callbackOrigin),
+    )
+    if (!isLive()) {
+      return
+    }
+    if (!target) {
+      failUnreachable()
+
+      return
+    }
+    const { reply, deadline } = target
+    if (reply === undefined || performance.now() >= deadline) {
+      failDelivery()
+
+      return
+    }
+
+    const opener = (window.opener ?? null) as Window | null
+    if (reply.mode === 'link') {
+      if (opener !== null && !opener.closed) {
+        opener.postMessage(message, callbackOrigin)
+        stop()
+        window.close()
+      } else {
+        stopExchange = resumeOAuthReturn(
+          context,
+          message.code,
+          message.state,
+          message.error,
+          stop,
+        )
+        if (stopExchange === undefined) {
+          stop()
+        }
+      }
+
+      return
+    }
+
+    const continueLocally = (): void => {
+      stopDelivery?.()
+      stopDelivery = undefined
+      if (performance.now() >= deadline || !reply.sameSession) {
+        failDelivery()
+      } else if (message.error !== '') {
+        finish({ kind: 'canceled', message: '' })
+      } else {
+        stopExchange = runExchange(
+          context,
+          reply.provider,
+          message.code,
+          message.state,
+          stop,
+        )
+      }
+    }
+    if (opener === null || opener.closed) {
+      continueLocally()
+
+      return
+    }
+    const origin = reply.openerOrigin
+    if (origin === null) {
+      failDelivery()
+
+      return
+    }
+    stopDelivery = deliverOAuthReturn(opener, origin, message, deadline, {
+      isLive,
+      continueLocally,
+      failDelivery,
+    })
+  }
+
+  void locateOpener().catch((error: unknown) => {
+    if (isLive()) {
+      finish({ kind: 'error', message: describeReturnTargetError(error) })
+    }
+  })
+
+  return stop
+}
+
+/** Send once on the assigned channel and watch for loss until the window closes. */
+function deliverOAuthReturn(
+  opener: Window,
+  origin: string,
+  message: OAuthReturnMessage,
+  deadline: number,
+  relay: {
+    isLive: () => boolean
+    continueLocally: () => void
+    failDelivery: () => void
+  },
+): (() => void) | undefined {
+  let queued = false
+  const openerGone = (): boolean => window.opener == null || opener.closed
+  const onAccept = (event: MessageEvent): void => {
+    if (
+      !relay.isLive() ||
+      event.source !== opener ||
+      event.origin !== origin ||
+      event.data?.type !== OAUTH_ACCEPT_MESSAGE_TYPE
+    ) {
+      return
+    }
+    try {
+      if (event.data.state !== message.state || event.ports.length !== 1) {
+        return
+      }
+      if (performance.now() >= deadline) {
+        relay.failDelivery()
+      } else if (openerGone()) {
+        relay.continueLocally()
+      } else if (window.opener === opener) {
+        try {
+          // Retire the URL before queuing the return, so remount or reload
+          // cannot revive it if the receiving window disappears.
+          const url = new URL(window.location.href)
+          url.searchParams.delete('code')
+          url.searchParams.delete('state')
+          url.searchParams.delete('error')
+          if (url.href !== window.location.href) {
+            window.history.replaceState(window.history.state, '', url)
+          }
+          window.removeEventListener('message', onAccept)
+          if (openerGone()) {
+            relay.continueLocally()
+
+            return
+          }
+          queued = true
+          event.ports[0].postMessage(message)
+        } catch {
+          relay.failDelivery()
+        }
+      }
+    } finally {
+      for (const port of event.ports) {
+        port.close()
+      }
+    }
+  }
+  window.addEventListener('message', onAccept)
+  const poll = setInterval(() => {
+    if (relay.isLive() && openerGone()) {
+      if (queued) {
+        relay.failDelivery()
+      } else {
+        relay.continueLocally()
+      }
+    }
+  }, OAUTH_WINDOW_POLL_MS)
+  const expiration = setTimeout(
+    () => {
+      if (relay.isLive()) {
+        relay.failDelivery()
+      }
+    },
+    Math.max(0, deadline - performance.now()),
+  )
+  const release = (): void => {
+    window.removeEventListener('message', onAccept)
+    clearInterval(poll)
+    clearTimeout(expiration)
+  }
+  try {
+    opener.postMessage({ type: OAUTH_READY_MESSAGE_TYPE }, origin)
+  } catch {
+    release()
+    if (openerGone()) {
+      relay.continueLocally()
+    } else {
+      relay.failDelivery()
+    }
+
+    return undefined
+  }
+
+  return release
+}
+
+/**
+ * Finish a legacy provider return in the document that received it. This path
+ * reads the provider from inherited storage when its starting window is gone.
  *
  * No trip is published: the callback page IS the surface here, showing its own
  * progress and doing its own navigating, and a waiting modal over it would be a
@@ -1186,13 +1718,16 @@ function applyResult(
  * @param code The authorization code the provider returned, or empty.
  * @param state The signed state the provider returned, or empty.
  * @param error The provider's error code, or empty.
+ * @param onRelease An optional cleanup for the return page that owns the exchange.
+ * @returns Silent cancellation if a local exchange started.
  */
 function resumeOAuthReturn(
   context: HilosAuthContext,
   code: string,
   state: string,
   error: string,
-): void {
+  onRelease?: () => void,
+): (() => void) | undefined {
   const provider = takeOAuthProvider()
   if (error !== '') {
     finishTrip({ kind: 'canceled', message: '' })
@@ -1204,7 +1739,7 @@ function resumeOAuthReturn(
 
     return
   }
-  runExchange(context, provider, code, state)
+  return runExchange(context, provider, code, state, onRelease)
 }
 
 /**
@@ -1227,26 +1762,17 @@ function takeOAuthProvider(): string {
  * the trip's arms resolve it. A rejection is the synchronous CSRF/state gate (a
  * bad, expired, or foreign state).
  *
- * {@link whenPageReady} holds the dispatch until the page-ready gate opens
- * (HIL-607). On the hot path that is already true — the window that dispatches
- * never left the page — but the cold path loads a fresh document, and transport
- * `connected` alone is not enough there: a frame is dropped (not queued) before
- * the socket connects, and — the subtler race — a callback dispatched after
- * `connected` but before the handshake builds its op from a connection with no
- * session yet, so the completed login binds nothing back to this browser and the
- * spinner hangs. A subscribed page's answer closes both, and closes them
- * strictly harder than the welcome this used to wait on: a page is only answered
- * after the session that judges it. A cold return path subscribes no page, so
- * that answer never comes; boot opens the same latch when the session response
- * lands, which is that session and not the welcome. A connection that never
- * comes up leaves this pending, and the connection's own verdict that the server
- * cannot be reached ends the trip instead (HIL-1044).
+ * A subscribed opener retains its page-ready barrier (HIL-607). The verified
+ * return page can dispatch its agent action once boot prepares the session on
+ * the current socket. The welcome precedes the session used to bind the exchange.
  *
  * @param context The project auth context the wire dispatches over.
  * @param provider The provider key the callback belongs to.
  * @param code The authorization code the provider returned.
  * @param state The signed state the provider returned.
  * @param tripKey The key the exchange is sent under.
+ * @param readiness How the caller waits, and the signal that cancels the wait.
+ * @param onSent Arms reconnect recovery once the callback has left.
  */
 async function dispatchOAuthCallback(
   context: HilosAuthContext,
@@ -1254,12 +1780,32 @@ async function dispatchOAuthCallback(
   code: string,
   state: string,
   tripKey: string,
+  readiness: { signal: AbortSignal; returnPage: boolean },
+  onSent: () => void,
 ): Promise<void> {
-  await whenPageReady()
+  const { signal, returnPage } = readiness
+  const send = () => {
+    const callback = context.actions.dispatch(AUTH_ACTION_OAUTH_CALLBACK, {
+      provider,
+      code,
+      state,
+      tripKey,
+    })
+    if (callback.sent && !signal.aborted) {
+      onSent()
+    }
 
-  return context.actions
-    .dispatch(AUTH_ACTION_OAUTH_CALLBACK, { provider, code, state, tripKey })
-    .done.then(() => undefined)
+    return callback.done
+  }
+
+  if (returnPage) {
+    await dispatchOnPreparedSession(context, signal, send)
+  } else {
+    await whenPageReady(signal)
+    if (!signal.aborted) {
+      await send()
+    }
+  }
 }
 
 /**
@@ -1438,8 +1984,9 @@ export function createOAuthLogin(context: HilosAuthContext): HilosOAuthLogin {
     trip: tripSignal,
     cancelOAuthTrip,
     subscribeOAuthOutcome,
-    resumeOAuthReturn: (code, state, error) =>
-      resumeOAuthReturn(context, code, state, error),
+    resumeOAuthReturn: (code, state, error) => {
+      resumeOAuthReturn(context, code, state, error)
+    },
     bindOAuthTrip: () => bindOAuthTrip(context),
     armOAuthLink,
     peekOAuthLink,

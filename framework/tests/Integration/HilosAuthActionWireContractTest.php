@@ -16,6 +16,7 @@ use Hilos\Auth\Code\DTO\CodeSendProgressSignalData;
 use Hilos\Auth\CodeChannel\CodeChannelRegistry;
 use Hilos\Auth\CodeChannel\SmsCodeChannel;
 use Hilos\Auth\Library\AbstractUsersLibraryAgent;
+use Hilos\Auth\Library\Command\AuthMessages;
 use Hilos\Auth\Library\DTO\CancelRegistrationActionDTO;
 use Hilos\Auth\Library\DTO\CompletePasswordResetActionDTO;
 use Hilos\Auth\Library\DTO\CompleteRegistrationActionDTO;
@@ -31,6 +32,8 @@ use Hilos\Auth\Library\DTO\LinkOAuthAfterReauthActionDTO;
 use Hilos\Auth\Library\DTO\LoginActionDTO;
 use Hilos\Auth\Library\DTO\OAuthCallbackActionDTO;
 use Hilos\Auth\Library\DTO\OAuthCreateAccountActionDTO;
+use Hilos\Auth\Library\DTO\OAuthReturnTargetActionDTO;
+use Hilos\Auth\Library\DTO\OAuthReturnTargetReplyDTO;
 use Hilos\Auth\Library\DTO\OAuthStartActionDTO;
 use Hilos\Auth\Library\DTO\PasskeyDiscoverableLoginOptionsActionDTO;
 use Hilos\Auth\Library\DTO\PasskeyLoginConfirmActionDTO;
@@ -43,7 +46,9 @@ use Hilos\Auth\Library\DTO\RequestPasswordResetActionDTO;
 use Hilos\Auth\Library\DTO\RequestPhoneCodeActionDTO;
 use Hilos\Auth\Library\DTO\RequestRegisterConfirmActionDTO;
 use Hilos\Auth\Method\AuthMethodDirectory;
+use Hilos\Auth\OAuth\DTO\OAuthAuthorizeSignalData;
 use Hilos\Auth\OAuth\DTO\OAuthPendingLoginSignalData;
+use Hilos\Auth\OAuth\HttpOAuthProvider;
 use Hilos\Auth\OAuth\OAuthAccountTokenSigner;
 use Hilos\Auth\OAuth\OAuthLinkTokenSigner;
 use Hilos\Auth\OAuth\OAuthProviderDescriptor;
@@ -118,10 +123,12 @@ use Hilos\Socket\WebSocket\DTO\WebSocketActionSignalDTO;
 use Hilos\Tests\Fixtures\WireContract;
 use Hilos\Tests\Fixtures\WireContractCase;
 use Hilos\Tests\Fixtures\WireContractServer;
+use Hilos\Tests\Unit\Auth\Method\Fixtures\AuthMethodTestDirectory;
 use Hilos\Tests\Unit\Auth\Method\Fixtures\AuthMethodTestSettings;
 use Hilos\Tests\Unit\Auth\WebAuthn\WebAuthnTestVectors;
 use Hilos\Theme\ThemeSettingsCatalog;
 use Hilos\TruthSource\RtTruthSourceRegistry;
+use Hilos\Users\AccountStandingResolver;
 use Hilos\Utils\Helpers\TimeHelper;
 use PHPUnit\Framework\Attributes\DataProvider;
 
@@ -151,9 +158,13 @@ final class HilosAuthActionWireContractTest extends HilosSessionIntegrationTestC
     private const string PHONE = '+14155552671';
     private const string LINK_TOKEN = 'fixture-link-token';
     private const array ACCEPTED_REVISIONS = ['terms' => 'current-terms'];
+    private const string PRIMARY_ORIGIN = 'https://online-testing.example.test';
     private const string OAUTH_PROVIDER = OAuthProviderPreset::GITHUB->value;
+    private const string OAUTH_OTHER_PROVIDER = OAuthProviderPreset::GOOGLE->value;
     private const string OAUTH_SUBJECT = 'fixture-provider-person';
-    private const string OAUTH_AUTHORIZE_URL = 'https://provider.test/authorize?client_id=fixture-client&response_type=code&state=state-1';
+    private const string OAUTH_OPENER_ORIGIN = 'http://localhost:3000';
+    private const string OAUTH_AUTHORIZE_URL = 'https://provider.test/authorize?client_id=fixture-client&response_type=code&state=state-1'
+        . '&redirect_uri=https%3A%2F%2Fonline-testing.example.test%2Fauth%2Fcallback';
     private const string OAUTH_TRIP_KEY = 'fedcba9876543210fedcba9876543210';
     private const string OAUTH_FIXTURE_SECRET = 'fixture-oauth-signing-secret';
     private const string OAUTH_CREATE_REQUEST_ID = '2';
@@ -889,30 +900,32 @@ final class HilosAuthActionWireContractTest extends HilosSessionIntegrationTestC
 
     public function testOAuthStartWireContract(): void
     {
-        $action = HilosSignalConstants::HILOS_OAUTH_START;
-        $data = ['provider' => self::OAUTH_PROVIDER, 'tripId' => '1'];
-        $unavailable = $this->reply($action, $data);
-        $this->installOAuthProvider();
-        $authorize = null;
-        $accepted = $this->sessionReplyFrame(
-            $this->users,
-            $this->request($action, $data),
-            null,
-            function () use (&$authorize): array {
-                $frames = $this->carryFrames();
-                $authorize = $this->oauthBrowserFrame($frames, HilosSignalConstants::HILOS_OAUTH_AUTHORIZE);
+        $this->withInstallationOrigins(function (): void {
+            $action = HilosSignalConstants::HILOS_OAUTH_START;
+            $data = ['provider' => self::OAUTH_PROVIDER, 'tripId' => '1', 'openerOrigin' => self::OAUTH_OPENER_ORIGIN];
+            $unavailable = $this->reply($action, $data);
+            $this->installOAuthProvider();
+            $authorize = null;
+            $accepted = $this->sessionReplyFrame(
+                $this->users,
+                $this->request($action, $data),
+                null,
+                function () use (&$authorize): array {
+                    $frames = $this->carryFrames();
+                    $authorize = $this->oauthAuthorizeFrame($frames);
 
-                return $frames;
-            },
-        );
+                    return $frames;
+                },
+            );
 
-        $this->proveAction(WireContract::read('action/hilos_oauth_start.json'), $action, $data, OAuthStartActionDTO::class, [
-            'accepted' => $accepted,
-            'provider-unavailable' => $unavailable,
-        ]);
-        WireContract::read('frame/hilos_oauth_authorize.json')->prove([
-            'authorize-provider' => static fn (WireContractCase $case) => $case->assertSent($authorize),
-        ]);
+            $this->proveAction(WireContract::read('action/hilos_oauth_start.json'), $action, $data, OAuthStartActionDTO::class, [
+                'accepted' => $accepted,
+                'provider-unavailable' => $unavailable,
+            ]);
+            WireContract::read('frame/hilos_oauth_authorize.json')->prove([
+                'authorize-provider' => static fn (WireContractCase $case) => $case->assertSent($authorize),
+            ]);
+        }, self::PRIMARY_ORIGIN . ',' . self::OAUTH_OPENER_ORIGIN);
     }
 
     public function testOAuthCallbackWireContract(): void
@@ -926,29 +939,134 @@ final class HilosAuthActionWireContractTest extends HilosSessionIntegrationTestC
             'tripKey' => self::OAUTH_TRIP_KEY,
         ];
         $unverified = $this->reply($action, $data);
-        $state = new OAuthStateSigner(self::OAUTH_FIXTURE_SECRET)->issue(self::SESSION_TOKEN, self::CODE_TTL);
-        $accepted = $this->sessionReplyFrame(
-            $this->users,
-            $this->request($action, [...$data, 'state' => $state]),
-            null,
-            function () use ($data): array {
-                $frames = $this->carryFrames();
-                $pending = array_values(array_filter(
-                    $frames,
-                    static fn (SignalDTO $signal): bool => $signal->signalName->getName() === HilosSignalConstants::HILOS_OAUTH_PENDING,
-                ));
-                self::assertCount(1, $pending);
-                self::assertInstanceOf(AgentSignalData::class, $pending[0]->data);
-                self::assertInstanceOf(OAuthPendingLoginSignalData::class, $pending[0]->data->data);
-                self::assertSame($data['code'], $pending[0]->data->data->code);
+        $this->withInstallationOrigins(function () use ($action, $data, $unverified): void {
+            $accepted = $this->sessionReplyFrame(
+                $this->users,
+                $this->request($action, [...$data, 'state' => self::oauthLoginState()]),
+                null,
+                function () use ($data): array {
+                    $frames = $this->carryFrames();
+                    $pending = array_values(array_filter(
+                        $frames,
+                        static fn (SignalDTO $signal): bool => $signal->signalName->getName() === HilosSignalConstants::HILOS_OAUTH_PENDING,
+                    ));
+                    self::assertCount(1, $pending);
+                    self::assertInstanceOf(AgentSignalData::class, $pending[0]->data);
+                    self::assertInstanceOf(OAuthPendingLoginSignalData::class, $pending[0]->data->data);
+                    self::assertSame($data['code'], $pending[0]->data->data->code);
 
-                return $frames;
-            },
+                    return $frames;
+                },
+            );
+            $this->proveAction(WireContract::read('action/hilos_oauth_callback.json'), $action, $data, OAuthCallbackActionDTO::class, [
+                'accepted' => $accepted,
+                'unverified-return' => $unverified,
+            ]);
+        }, self::PRIMARY_ORIGIN . ',' . self::OAUTH_OPENER_ORIGIN);
+    }
+
+    public function testOAuthCallbackRefusesAChangedSessionOrProviderBeforeOpeningATrip(): void
+    {
+        $this->installOAuthProvider();
+        self::seedSession(self::OTHER_TOKEN, null, self::CREATED_AT, null);
+        $this->registerConnection(self::OTHER_TAB, self::OTHER_TOKEN);
+        $this->withInstallationOrigins(function (): void {
+            $data = [
+                'provider' => self::OAUTH_PROVIDER,
+                'code' => 'code-1',
+                'state' => self::oauthLoginState(),
+                'tripKey' => self::OAUTH_TRIP_KEY,
+            ];
+            $this->assertOAuthCallbackRefused($data, self::OTHER_TAB);
+            $this->assertOAuthCallbackRefused([...$data, 'provider' => self::OAUTH_OTHER_PROVIDER], self::ACCEPT_KEY);
+        }, self::PRIMARY_ORIGIN . ',' . self::OAUTH_OPENER_ORIGIN);
+    }
+
+    public function testOAuthReturnTargetWireContract(): void
+    {
+        $provider = $this->createMock(HttpOAuthProvider::class);
+        $provider->method('getKey')->willReturn(self::OAUTH_PROVIDER);
+        $provider->method('buildAuthorizeUrl')->willReturnCallback(
+            static fn (string $state): string => str_replace('state=state-1', 'state=' . rawurlencode($state), self::OAUTH_AUTHORIZE_URL),
         );
-        $this->proveAction(WireContract::read('action/hilos_oauth_callback.json'), $action, $data, OAuthCallbackActionDTO::class, [
-            'accepted' => $accepted,
-            'unverified-return' => $unverified,
-        ]);
+        $provider->expects(self::never())->method('buildTokenRequest');
+        $provider->expects(self::never())->method('buildUserInfoRequest');
+        $service = $this->installOAuthProvider($provider);
+
+        self::seedSession(self::OTHER_TOKEN, self::USER_ID, self::CREATED_AT, null);
+        $this->registerConnection(self::OTHER_TAB, self::OTHER_TOKEN);
+        $this->withInstallationOrigins(function () use ($service): void {
+            $loginUrl = $service->beginAuthorization(self::OAUTH_PROVIDER, self::SESSION_TOKEN, openerOrigin: self::OAUTH_OPENER_ORIGIN);
+            $linkUrl = $service->beginAuthorization(self::OAUTH_PROVIDER, self::OTHER_TOKEN, OAuthStateSigner::MODE_LINK);
+            parse_str(parse_url($loginUrl, PHP_URL_QUERY), $login);
+            parse_str(parse_url($linkUrl, PHP_URL_QUERY), $link);
+            $expired = new OAuthStateSigner(self::OAUTH_FIXTURE_SECRET)->issue(
+                self::SESSION_TOKEN,
+                -self::CODE_TTL,
+                OAuthStateSigner::MODE_LOGIN,
+                self::OAUTH_PROVIDER,
+                self::OAUTH_OPENER_ORIGIN,
+            );
+
+            $this->proveAction(
+                WireContract::read('action/hilos_oauth_return_target.json'),
+                HilosSignalConstants::HILOS_OAUTH_RETURN_TARGET,
+                ['state' => 'state-1', 'callbackOrigin' => self::PRIMARY_ORIGIN],
+                OAuthReturnTargetActionDTO::class,
+                [
+                    'same-session' => $this->oauthReturnTargetReply($login['state'], self::ACCEPT_KEY),
+                    'other-session' => $this->oauthReturnTargetReply($login['state'], self::OTHER_TAB),
+                    'link' => $this->oauthReturnTargetReply($link['state'], self::OTHER_TAB),
+                    'refused' => $this->oauthReturnTargetReply($expired, self::ACCEPT_KEY),
+                ],
+            );
+            $reply = $this->oauthReturnTargetReply($login['state'], self::ACCEPT_KEY, self::PRIMARY_ORIGIN . ':443');
+            $frame = json_decode($reply, true, flags: JSON_THROW_ON_ERROR);
+            self::assertSame(SignalConstants::ACTION_ERROR, $frame['type']);
+            self::assertSame(AuthMessages::OAUTH_VERIFICATION_FAILED, $frame['data']['reason']);
+
+            $previousSettings = Hilos::$setting;
+            $previousDisabled = AuthMethodTestSettings::$disabled;
+            AuthActionWireOAuthTargetProject::initBrowser(Hilos::$browser);
+            AuthMethodTestSettings::$disabled = self::OAUTH_PROVIDER;
+            Hilos::$setting = new AuthMethodTestSettings();
+            try {
+                $reply = $this->oauthReturnTargetReply($login['state'], self::ACCEPT_KEY);
+                $frame = json_decode($reply, true, flags: JSON_THROW_ON_ERROR);
+                self::assertSame(SignalConstants::ACTION_ERROR, $frame['type']);
+                self::assertSame(AuthMessages::METHOD_TURNED_OFF, $frame['data']['reason']);
+            } finally {
+                Hilos::$setting = $previousSettings;
+                AuthMethodTestSettings::$disabled = $previousDisabled;
+                AuthActionWireProject::initBrowser(Hilos::$browser);
+            }
+        }, self::PRIMARY_ORIGIN . ',' . self::OAUTH_OPENER_ORIGIN);
+    }
+
+    public function testOAuthReturnTargetReadsFromAFrozenCallbackSession(): void
+    {
+        $this->installOAuthProvider();
+        self::seedSession(self::OTHER_TOKEN, self::USER_ID, self::CREATED_AT, null);
+        $this->registerConnection(self::OTHER_TAB, self::OTHER_TOKEN);
+        AuthActionWirePublishedProject::initBrowser(Hilos::$browser);
+        AccountStandingResolver::forgetAll();
+        try {
+            Hilos::$db->legalAcceptances->actions->accept(self::USER_ID, LegalDocument::TERMS, AuthActionWireLegalCatalog::EARLIER_TERMS);
+            self::assertTrue(AccountStandingResolver::isFrozen(self::USER_ID));
+            $this->carryFrames();
+
+            $this->withInstallationOrigins(function (): void {
+                $reply = $this->oauthReturnTargetReply(self::oauthLoginState(), self::OTHER_TAB);
+                $frame = json_decode($reply, true, flags: JSON_THROW_ON_ERROR);
+                self::assertSame(SignalConstants::ACTION_SUCCESS, $frame['type'], $reply);
+                self::assertSame(self::REQUEST_ID, $frame['data']['requestId']);
+                self::assertSame(self::OAUTH_OPENER_ORIGIN, $frame['data']['reply']['openerOrigin']);
+                self::assertFalse($frame['data']['reply']['sameSession']);
+            }, self::PRIMARY_ORIGIN . ',' . self::OAUTH_OPENER_ORIGIN);
+        } finally {
+            AccountStandingResolver::forgetAll();
+            AuthActionWireProject::initBrowser(Hilos::$browser);
+        }
     }
 
     public function testOAuthLinkAfterReauthWireContract(): void
@@ -1144,12 +1262,15 @@ final class HilosAuthActionWireContractTest extends HilosSessionIntegrationTestC
         }
     }
 
-    /** @param callable(): void $prove Request whose letter carries a link on the primary origin */
-    private function withInstallationOrigins(callable $prove): void
+    /**
+     * @param callable(): void $prove Request using the test installation addresses
+     * @param string $origins Canonical origins for the test
+     */
+    private function withInstallationOrigins(callable $prove, string $origins = self::PRIMARY_ORIGIN): void
     {
         $name = EnvConstants::HILOS_ORIGINS->name;
         $previous = getenv($name);
-        putenv($name . '=https://online-testing.example.test');
+        putenv($name . '=' . $origins);
         try {
             $prove();
         } finally {
@@ -1373,14 +1494,29 @@ final class HilosAuthActionWireContractTest extends HilosSessionIntegrationTestC
         $this->carryFrames();
     }
 
-    /** @return OAuthService Configured provider and real signers for the current browser session */
-    private function installOAuthProvider(): OAuthService
+    /**
+     * @param ?OAuthProviderInterface $provider Provider for this scenario, or null for the start sample's provider
+     * @return OAuthService Configured providers and real signers
+     */
+    private function installOAuthProvider(?OAuthProviderInterface $provider = null): OAuthService
     {
-        $provider = $this->createStub(OAuthProviderInterface::class);
-        $provider->method('getKey')->willReturn(self::OAUTH_PROVIDER);
-        $provider->method('buildAuthorizeUrl')->willReturn(self::OAUTH_AUTHORIZE_URL);
+        if ($provider === null) {
+            $provider = $this->createStub(OAuthProviderInterface::class);
+            $provider->method('getKey')->willReturn(self::OAUTH_PROVIDER);
+            $provider->method('buildAuthorizeUrl')->willReturnCallback(static function (string $state): string {
+                $attempt = new OAuthStateSigner(self::OAUTH_FIXTURE_SECRET)->read($state);
+                self::assertSame(OAuthStateSigner::MODE_LOGIN, $attempt->mode);
+                self::assertSame(self::OAUTH_PROVIDER, $attempt->provider);
+                self::assertSame(self::OAUTH_OPENER_ORIGIN, $attempt->openerOrigin);
+                self::assertTrue($attempt->matchesSession(self::SESSION_TOKEN));
+
+                return self::OAUTH_AUTHORIZE_URL;
+            });
+        }
+        $otherProvider = $this->createStub(OAuthProviderInterface::class);
+        $otherProvider->method('getKey')->willReturn(self::OAUTH_OTHER_PROVIDER);
         $service = new OAuthService(
-            new OAuthProviderRegistry([$provider]),
+            new OAuthProviderRegistry([$provider, $otherProvider]),
             new OAuthStateSigner(self::OAUTH_FIXTURE_SECRET),
             self::CODE_TTL,
             new OAuthLinkTokenSigner(self::OAUTH_FIXTURE_SECRET),
@@ -1394,16 +1530,99 @@ final class HilosAuthActionWireContractTest extends HilosSessionIntegrationTestC
     }
 
     /**
-     * @param list<SignalDTO> $frames Published frames of an OAuth action
-     * @param string $name Signal addressed to the browser
+     * @param string $state Signed attempt returned by the provider
+     * @param string $acceptKey Connection on which the callback page reads the target
+     * @param string $callbackOrigin Origin reported by the callback page
+     * @return string The only frame emitted by the read
+     */
+    private function oauthReturnTargetReply(string $state, string $acceptKey, string $callbackOrigin = self::PRIMARY_ORIGIN): string
+    {
+        $payload = new OAuthReturnTargetActionDTO($state, $callbackOrigin);
+        $restored = OAuthReturnTargetActionDTO::fromJson($payload->toJson());
+        self::assertEquals($payload, $restored);
+
+        $action = HilosSignalConstants::HILOS_OAUTH_RETURN_TARGET;
+        $request = WireContractServer::receiveAction(json_encode([
+            'type' => 'action',
+            'action' => $action,
+            'data' => $restored->toArray(),
+            'requestId' => self::REQUEST_ID,
+        ], JSON_THROW_ON_ERROR), $acceptKey, [$action]);
+        $before = TimeHelper::nowMs();
+        $reply = $this->sessionReplyFrame(
+            $this->users,
+            WebSocketActionSignalDTO::fromJson($request->toJson()),
+            null,
+            function (): array {
+                $frames = $this->carryFrames();
+                self::assertCount(1, $frames, 'Reading the target sends only a reply');
+
+                return [SignalDTO::fromJson($frames[0]->toJson())];
+            },
+        );
+        $after = TimeHelper::nowMs();
+        $frame = json_decode($reply, true, flags: JSON_THROW_ON_ERROR);
+        if ($frame['type'] === SignalConstants::ACTION_SUCCESS) {
+            $data = $frame['data']['reply'];
+            $target = OAuthReturnTargetReplyDTO::fromArray($data);
+            self::assertSame($data, OAuthReturnTargetReplyDTO::fromJson($target->toJson())->toArray());
+            $signed = new OAuthStateSigner(self::OAUTH_FIXTURE_SECRET)->read($state);
+            $expiryMs = ($signed->expires + 1) * TimeConstants::MS_PER_SECOND;
+            self::assertGreaterThanOrEqual($expiryMs - $after, $target->validForMs);
+            self::assertLessThanOrEqual($expiryMs - $before, $target->validForMs);
+        }
+
+        return $reply;
+    }
+
+    /**
+     * @param list<SignalDTO> $frames Published frames of the OAuth start action
      * @return string Serialized signal as the daemon would write it
      */
-    private function oauthBrowserFrame(array $frames, string $name): string
+    private function oauthAuthorizeFrame(array $frames): string
     {
-        $matches = array_values(array_filter($frames, static fn (SignalDTO $signal): bool => $signal->signalName->getName() === $name));
+        $matches = array_values(array_filter(
+            $frames,
+            static fn (SignalDTO $signal): bool => $signal->signalName->getName() === HilosSignalConstants::HILOS_OAUTH_AUTHORIZE,
+        ));
         self::assertCount(1, $matches);
+        $restored = SignalDTO::fromArray($matches[0]->toArray());
+        self::assertInstanceOf(WebSocketSignalData::class, $restored->data);
+        self::assertInstanceOf(OAuthAuthorizeSignalData::class, $restored->data->data);
 
-        return WireContractServer::addressed($matches[0], self::ACCEPT_KEY);
+        return WireContractServer::addressed($restored, self::ACCEPT_KEY);
+    }
+
+    private static function oauthLoginState(): string
+    {
+        return new OAuthStateSigner(self::OAUTH_FIXTURE_SECRET)->issue(
+            self::SESSION_TOKEN,
+            self::CODE_TTL,
+            OAuthStateSigner::MODE_LOGIN,
+            self::OAUTH_PROVIDER,
+            self::OAUTH_OPENER_ORIGIN,
+        );
+    }
+
+    /** @param array<string, string> $data Provider return submitted by the browser */
+    private function assertOAuthCallbackRefused(array $data, string $acceptKey): void
+    {
+        $reply = $this->sessionReplyFrame(
+            $this->users,
+            $this->request(HilosSignalConstants::HILOS_OAUTH_CALLBACK, $data, $acceptKey),
+            null,
+            function (): array {
+                $frames = $this->carryFrames();
+                $names = array_map(static fn (SignalDTO $frame): string => $frame->signalName->getName(), $frames);
+                self::assertNotContains(HilosSignalConstants::HILOS_OAUTH_TRIP_OPENED, $names);
+                self::assertNotContains(HilosSignalConstants::HILOS_OAUTH_PENDING, $names);
+
+                return $frames;
+            },
+        );
+        $frame = json_decode($reply, true, flags: JSON_THROW_ON_ERROR);
+        self::assertSame(SignalConstants::ACTION_ERROR, $frame['type']);
+        self::assertSame(AuthMessages::OAUTH_VERIFICATION_FAILED, $frame['data']['reason']);
     }
 
     /**
@@ -1956,6 +2175,12 @@ final class AuthActionWireUsers extends AbstractUsersLibraryAgent
     }
 }
 
+/** Exposes the OAuth methods to the installation's sign-in switches. */
+abstract class AuthActionWireOAuthTargetProject extends AuthActionWireProject
+{
+    protected const string AUTH_METHOD_DIRECTORY = AuthMethodTestDirectory::class;
+}
+
 /** Registers through the same users library with published terms of service. */
 abstract class AuthActionWirePublishedProject extends AuthActionWireProject
 {
@@ -1999,11 +2224,14 @@ final class AuthActionWireRegistrationMethods extends AuthMethodDirectory
 /** Terms shown to the guest before they send the first code. */
 final class AuthActionWireLegalCatalog implements LegalCatalogProviderInterface
 {
+    public const string EARLIER_TERMS = 'earlier-terms';
+
     /** @return array<string, list<LegalRevision>> The terms the fixture project publishes */
     public static function revisions(): array
     {
         return [
             LegalDocument::TERMS->value => [
+                new LegalRevision(LegalDocument::TERMS, self::EARLIER_TERMS, '2026-01-01', 1, LegalSignificance::SUBSTANTIAL, '2026-01-01', []),
                 new LegalRevision(LegalDocument::TERMS, 'current-terms', '2026-02-01', 1, LegalSignificance::SUBSTANTIAL, '2026-02-01', []),
             ],
         ];

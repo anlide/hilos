@@ -35,6 +35,7 @@ final class ReadingActionsRegistryTest extends TestCase
             HilosSignalConstants::HILOS_LEGAL_CONSENT,
             HilosSignalConstants::HILOS_LEGAL_RECONSENT,
             HilosSignalConstants::HILOS_LEGAL_RECONSENT_PREVIEW,
+            HilosSignalConstants::HILOS_OAUTH_RETURN_TARGET,
         ],
         AbstractHilosPrivacyHistoryPage::class => [],
         AbstractHilosPrivacyPage::class => [HilosSignalConstants::HILOS_PRIVACY_REVISION_TEXT],

@@ -102,6 +102,7 @@ use Hilos\Auth\Library\DTO\LoginActionDTO;
 use Hilos\Auth\Library\DTO\OAuthCallbackActionDTO;
 use Hilos\Auth\Library\DTO\OAuthCreateAccountActionDTO;
 use Hilos\Auth\Library\DTO\OAuthLoginReadySignalData;
+use Hilos\Auth\Library\DTO\OAuthReturnTargetActionDTO;
 use Hilos\Auth\Library\DTO\OAuthStartActionDTO;
 use Hilos\Auth\Library\DTO\PasskeyDiscoverableLoginOptionsActionDTO;
 use Hilos\Auth\Library\DTO\PasskeyLoginConfirmActionDTO;
@@ -537,6 +538,7 @@ abstract class AbstractUsersLibraryAgent extends AbstractAgent
         HilosSignalConstants::HILOS_CONFIRM_MAGIC_LINK_CODE => ConfirmMagicLinkCodeActionDTO::class,
         HilosSignalConstants::HILOS_OAUTH_START => OAuthStartActionDTO::class,
         HilosSignalConstants::HILOS_OAUTH_CALLBACK => OAuthCallbackActionDTO::class,
+        HilosSignalConstants::HILOS_OAUTH_RETURN_TARGET => OAuthReturnTargetActionDTO::class,
         HilosSignalConstants::HILOS_LINK_OAUTH_AFTER_REAUTH => LinkOAuthAfterReauthActionDTO::class,
         HilosSignalConstants::HILOS_OAUTH_CREATE_ACCOUNT => OAuthCreateAccountActionDTO::class,
         HilosSignalConstants::HILOS_PASSKEY_REGISTER_OPTIONS => PasskeyRegisterOptionsActionDTO::class,
@@ -733,13 +735,14 @@ abstract class AbstractUsersLibraryAgent extends AbstractAgent
     ];
 
     /**
-     * Legal document reads, open in every look-only state (HIL-1290).
+     * Legal document and OAuth return target reads, open in every look-only state (HIL-1290).
      * Under a takeover the re-consent identifier is already null.
      */
     public const array READING_ACTIONS = [
         HilosSignalConstants::HILOS_LEGAL_CONSENT,
         HilosSignalConstants::HILOS_LEGAL_RECONSENT,
         HilosSignalConstants::HILOS_LEGAL_RECONSENT_PREVIEW,
+        HilosSignalConstants::HILOS_OAUTH_RETURN_TARGET,
     ];
 
     /**
@@ -3059,6 +3062,13 @@ abstract class AbstractUsersLibraryAgent extends AbstractAgent
                 $this->oauthCommands()->callbackOAuth($acceptKey, $dto);
 
                 return null;
+
+            case HilosSignalConstants::HILOS_OAUTH_RETURN_TARGET:
+                if (!$dto instanceof OAuthReturnTargetActionDTO) {
+                    throw new InvalidActionPayloadException($action, OAuthReturnTargetActionDTO::class, $dto);
+                }
+
+                return $this->oauthCommands()->returnTargetOAuth($acceptKey, $dto);
 
             case HilosSignalConstants::HILOS_LINK_OAUTH_AFTER_REAUTH:
                 if (!$dto instanceof LinkOAuthAfterReauthActionDTO) {

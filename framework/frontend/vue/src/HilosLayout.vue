@@ -109,6 +109,7 @@ import {
 } from '@hilos/core/base'
 import {
   computed,
+  h,
   inject,
   nextTick,
   onMounted,
@@ -119,6 +120,8 @@ import {
   provide,
   ref,
   watch,
+  type FunctionalComponent,
+  type Slot,
 } from 'vue'
 
 import HilosAccountBlocked from './HilosAccountBlocked.vue'
@@ -130,6 +133,7 @@ import HilosLanguageMenu from './HilosLanguageMenu.vue'
 import HilosThemeMenu from './HilosThemeMenu.vue'
 import HilosToastHost from './HilosToastHost.vue'
 import type { HilosToastCorner } from './hilosToastCorner.js'
+import HilosOAuthCallbackPage from './auth/HilosOAuthCallbackPage.vue'
 import HilosOAuthWaitModal from './auth/HilosOAuthWaitModal.vue'
 import HilosLanguageWindow from './HilosLanguageWindow.vue'
 import HilosModal from './HilosModal.vue'
@@ -646,6 +650,26 @@ watch(
   },
   { immediate: true },
 )
+
+// Pass the page slot as an input so Vue updates this renderer when the caller
+// replaces the slot. Keep the sole, direct callback in the same scope when
+// its session becomes frozen, including on a configured return path.
+const LayoutPage: FunctionalComponent<{ renderPage?: Slot }> = (
+  { renderPage },
+  { slots },
+) => {
+  const page = renderPage?.() ?? []
+  if (
+    frozenShown.value &&
+    (page.length !== 1 || page[0]?.type !== HilosOAuthCallbackPage)
+  ) {
+    return slots.frozen?.()
+  }
+
+  return h(HilosTakeoverScope, null, () => page)
+}
+LayoutPage.props = ['renderPage']
+
 watch(
   () => pageTitle?.value,
   (title) => {
@@ -1008,38 +1032,40 @@ const adminHref = HILOS_PAGE_ROUTES[HilosPages.DASHBOARD]
                 v-if="accountBlocked !== null && !publicStatus"
                 :notice="accountBlocked"
               />
-              <div
-                v-else-if="frozenShown"
-                class="row justify-content-center"
-                data-id="legal-frozen-screen"
-              >
-                <div class="col-12 col-md-10 col-lg-8">
-                  <div class="text-center mb-3">
-                    <span
-                      class="bg-info-subtle text-info rounded-circle d-inline-flex align-items-center justify-content-center p-3 fs-4 lh-1"
-                    >
-                      <i class="bi bi-snow" aria-hidden="true"></i>
-                    </span>
+              <LayoutPage v-else :render-page="$slots.default">
+                <template #frozen>
+                  <div
+                    class="row justify-content-center"
+                    data-id="legal-frozen-screen"
+                  >
+                    <div class="col-12 col-md-10 col-lg-8">
+                      <div class="text-center mb-3">
+                        <span
+                          class="bg-info-subtle text-info rounded-circle d-inline-flex align-items-center justify-content-center p-3 fs-4 lh-1"
+                        >
+                          <i class="bi bi-snow" aria-hidden="true"></i>
+                        </span>
+                      </div>
+                      <HilosLegalReconsent
+                        variant="frozen"
+                        :content="reconsentContent"
+                        :view="reconsentView"
+                        :loading="reconsentLoading"
+                        :error="reconsentError"
+                        :busy="reconsentBusy"
+                        :person="reconsentPerson"
+                        :deletion-scheduled="
+                          standing?.deletionEffectiveAt != null
+                        "
+                        :now="reconsentNow"
+                        @accept="onReconsentAccept"
+                        @retry="onReconsentRetry"
+                        @show="hilosLegalReconsent.show"
+                      />
+                    </div>
                   </div>
-                  <HilosLegalReconsent
-                    variant="frozen"
-                    :content="reconsentContent"
-                    :view="reconsentView"
-                    :loading="reconsentLoading"
-                    :error="reconsentError"
-                    :busy="reconsentBusy"
-                    :person="reconsentPerson"
-                    :deletion-scheduled="standing?.deletionEffectiveAt != null"
-                    :now="reconsentNow"
-                    @accept="onReconsentAccept"
-                    @retry="onReconsentRetry"
-                    @show="hilosLegalReconsent.show"
-                  />
-                </div>
-              </div>
-              <HilosTakeoverScope v-else>
-                <slot />
-              </HilosTakeoverScope>
+                </template>
+              </LayoutPage>
             </fieldset>
           </div>
         </main>

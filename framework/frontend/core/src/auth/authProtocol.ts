@@ -71,6 +71,9 @@ export const AUTH_ACTION_OAUTH_START = 'hilos_oauth_start'
 /** Client→server: hand back the OAuth provider code+state after the redirect (PHP `HilosSignalConstants::HILOS_OAUTH_CALLBACK`). */
 export const AUTH_ACTION_OAUTH_CALLBACK = 'hilos_oauth_callback'
 
+/** Client→server: read the return target of a signed attempt (PHP `HilosSignalConstants::HILOS_OAUTH_RETURN_TARGET`). */
+export const AUTH_ACTION_OAUTH_RETURN_TARGET = 'hilos_oauth_return_target'
+
 /** Client→server: this new connection is the tab whose OAuth trip runs under this key (PHP `HilosSignalConstants::HILOS_OAUTH_RESUME`). */
 export const AUTH_ACTION_OAUTH_RESUME = 'hilos_oauth_resume'
 

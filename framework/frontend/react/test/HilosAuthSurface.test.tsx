@@ -22,12 +22,14 @@ import {
   AUTH_ACTION_DISMISS_SESSION_ACK,
   AUTH_ACTION_LEGAL_CONSENT,
   AUTH_ACTION_LOGIN,
+  AUTH_ACTION_OAUTH_START,
   AUTH_ACTION_REGISTER,
   AUTH_ACTION_REGISTRATION_PASSKEY_OPTIONS,
   AUTH_ACTION_REQUEST_MAGIC_LINK,
   AUTH_ACTION_REQUEST_PHONE_CODE,
   AUTH_CODE_REASON_CHANNEL_UNAVAILABLE,
   AUTH_CONVERGE_SIGNAL,
+  AUTH_OAUTH_CALLBACK_PATH,
   AUTH_SURFACE_HEADING_ID,
   bindCodeSendProgress,
   bindPageReady,
@@ -47,6 +49,7 @@ import {
   DEFAULT_DETECT_DEBOUNCE_MS,
   DEFAULT_SPINNER_DELAY_MS,
   MAGIC_LINK_METHOD_KEY,
+  OAUTH_AUTHORIZE_SIGNAL,
   OAUTH_RESULT_SIGNAL,
   OAUTH_REASON_CONSENT_REQUIRED,
   OAUTH_RETURN_MESSAGE_TYPE,
@@ -821,9 +824,16 @@ function oauthTripWorld(): TripWorld {
     },
   } as unknown as HilosConnection
   let dispatches = 0
+  let tripId: string | null = null
   const actions = {
-    dispatch: () => {
+    dispatch: (action: string, payload: Record<string, unknown>) => {
       dispatches += 1
+      if (
+        action === AUTH_ACTION_OAUTH_START &&
+        typeof payload.tripId === 'string'
+      ) {
+        tripId = payload.tripId
+      }
 
       return {
         requestId: `req-${dispatches}`,
@@ -875,11 +885,28 @@ function oauthTripWorld(): TripWorld {
   const world: TripWorld = {
     context,
     courier(error) {
+      if (tripId === null) {
+        throw new Error('The OAuth start did not send a trip ID.')
+      }
+      const state = 'state-1'
+      const authorizeUrl = new URL('https://github.test/login/oauth/authorize')
+      authorizeUrl.searchParams.set(
+        'redirect_uri',
+        new URL(AUTH_OAUTH_CALLBACK_PATH, window.location.origin).href,
+      )
+      authorizeUrl.searchParams.set('state', state)
+      world.emit(OAUTH_AUTHORIZE_SIGNAL, {
+        acceptKey: 'accept-1',
+        authorizeUrl: authorizeUrl.href,
+        tripId,
+        provider: GITHUB_PROVIDER,
+      })
+
       const event = {
         data: {
           type: OAUTH_RETURN_MESSAGE_TYPE,
           code: error === '' ? 'code-1' : '',
-          state: error === '' ? 'state-1' : '',
+          state,
           error,
         },
         origin: window.location.origin,

@@ -1246,7 +1246,7 @@ final class ChatProfilePageOwnerIntegrationTest extends ChatProfilePageOwnerEnvi
         self::assertTrue($authorize->acceptKey === self::FIRST, 'The link payload names the requesting tab');
         self::assertTrue($authorize->tripId === 'link-trip-after-proof', 'The link echoes the trip id');
         self::assertTrue($authorize->provider === $provider, 'The link names the requested provider');
-        self::assertLinkState($authorize, $robinToken);
+        self::assertLinkState($authorize, $robinToken, $provider);
     }
 
     /** After the handoff and confirmation, each provider refusal goes to the requesting tab. */
@@ -2481,17 +2481,19 @@ final class ChatProfilePageOwnerIntegrationTest extends ChatProfilePageOwnerEnvi
     /**
      * @param OAuthAuthorizeSignalData $authorize Redirect yielded by the page
      * @param string $token Token of the session the state must open on return
+     * @param string $providerKey Provider requested for linking
      */
     private static function assertLinkState(
         #[SensitiveParameter] OAuthAuthorizeSignalData $authorize,
         #[SensitiveParameter] string $token,
+        string $providerKey,
     ): void {
         $query = parse_url($authorize->authorizeUrl, PHP_URL_QUERY);
         self::assertTrue(is_string($query), 'The provider link has a query');
         parse_str($query, $params);
         self::assertTrue(is_string($params['state'] ?? null), 'The provider link carries state');
         try {
-            $mode = ChatOAuthConfig::buildService()->verifyState($params['state'], $token);
+            $mode = ChatOAuthConfig::buildService()->verifyState($params['state'], $token, $providerKey);
         } catch (OAuthStateException) {
             self::fail('The provider link state must verify for the new session');
         }

@@ -34,6 +34,7 @@ use Hilos\Core\Router\SignalSource;
 use Hilos\Core\Router\SignalSourceInterface;
 use Hilos\Database\DatabaseException;
 use Hilos\Database\Identity\IdentityType;
+use Hilos\Environment\InstallationOrigins;
 use Hilos\Hilos;
 use Hilos\HilosException;
 use Hilos\Pages\AbstractHilosProfileSignInPage;
@@ -297,10 +298,18 @@ final class StepUpAddSignInIntegrationTest extends ProfileIntegrationTestCase
      */
     private function providerReturn(string $mode): OAuthCallbackActionDTO
     {
+        $provider = OAuthProviderPreset::GITHUB->value;
+
         return new OAuthCallbackActionDTO(
-            OAuthProviderPreset::GITHUB->value,
+            $provider,
             'provider-code',
-            new OAuthStateSigner(self::OAUTH_SECRET)->issue(self::SESSION_TOKEN, self::STATE_TTL_SECONDS, $mode),
+            new OAuthStateSigner(self::OAUTH_SECRET)->issue(
+                self::SESSION_TOKEN,
+                self::STATE_TTL_SECONDS,
+                $mode,
+                $provider,
+                $mode === OAuthStateSigner::MODE_LOGIN ? InstallationOrigins::fromEnv()->primaryOrigin() : null,
+            ),
             'trip-key-1138',
         );
     }

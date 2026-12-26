@@ -24,12 +24,14 @@ import {
   AUTH_ACTION_DISMISS_SESSION_ACK,
   AUTH_ACTION_LEGAL_CONSENT,
   AUTH_ACTION_LOGIN,
+  AUTH_ACTION_OAUTH_START,
   AUTH_ACTION_REGISTER,
   AUTH_ACTION_REGISTRATION_PASSKEY_OPTIONS,
   AUTH_ACTION_REQUEST_MAGIC_LINK,
   AUTH_ACTION_REQUEST_PHONE_CODE,
   AUTH_CODE_REASON_CHANNEL_UNAVAILABLE,
   AUTH_CONVERGE_SIGNAL,
+  AUTH_OAUTH_CALLBACK_PATH,
   AUTH_SURFACE_HEADING_ID,
   bindCodeSendProgress,
   bindPageReady,
@@ -48,7 +50,9 @@ import {
   createSignal,
   DEFAULT_DETECT_DEBOUNCE_MS,
   DEFAULT_SPINNER_DELAY_MS,
+  dropOAuthAccount,
   MAGIC_LINK_METHOD_KEY,
+  OAUTH_AUTHORIZE_SIGNAL,
   OAUTH_RESULT_SIGNAL,
   OAUTH_REASON_CONSENT_REQUIRED,
   OAUTH_RETURN_MESSAGE_TYPE,
@@ -880,6 +884,8 @@ const OAUTH_REASON_LOGIN_FAILED = 'oauth_login_failed'
 /** What the trip says when a sign-in exchange failed (oauthLogin.ts). */
 const OAUTH_FAILED_MESSAGE = 'OAuth login failed. Please try again.'
 
+const PROVIDER_EMAIL = 'provider@example.test'
+
 /** One trip case's world: the context to mount with and the doors a trip comes home by. */
 interface TripWorld {
   context: HilosAuthContext
@@ -935,9 +941,16 @@ function oauthTripWorld(): TripWorld {
     },
   } as unknown as HilosConnection
   let dispatches = 0
+  let tripId: string | null = null
   const actions = {
-    dispatch: () => {
+    dispatch: (action: string, payload: Record<string, unknown>) => {
       dispatches += 1
+      if (
+        action === AUTH_ACTION_OAUTH_START &&
+        typeof payload.tripId === 'string'
+      ) {
+        tripId = payload.tripId
+      }
 
       return {
         requestId: `req-${dispatches}`,
@@ -989,11 +1002,28 @@ function oauthTripWorld(): TripWorld {
   const world: TripWorld = {
     context,
     courier(error) {
+      if (tripId === null) {
+        throw new Error('The OAuth start did not send a trip ID.')
+      }
+      const state = 'state-1'
+      const authorizeUrl = new URL('https://github.test/login/oauth/authorize')
+      authorizeUrl.searchParams.set(
+        'redirect_uri',
+        new URL(AUTH_OAUTH_CALLBACK_PATH, window.location.origin).href,
+      )
+      authorizeUrl.searchParams.set('state', state)
+      world.emit(OAUTH_AUTHORIZE_SIGNAL, {
+        acceptKey: 'accept-1',
+        authorizeUrl: authorizeUrl.href,
+        tripId,
+        provider: GITHUB_PROVIDER,
+      })
+
       const event = {
         data: {
           type: OAUTH_RETURN_MESSAGE_TYPE,
           code: error === '' ? 'code-1' : '',
-          state: error === '' ? 'state-1' : '',
+          state,
           error,
         },
         origin: window.location.origin,
@@ -1027,6 +1057,22 @@ function oauthTripWorld(): TripWorld {
   activeTrip = world
 
   return world
+}
+
+/** Finish an OAuth exchange before a sign-in surface has mounted. */
+async function holdProviderConsent(world: TripWorld): Promise<void> {
+  const oauth = createOAuthLogin(world.context)
+  await oauth.startOAuthLogin(GITHUB_PROVIDER)
+  world.courier('')
+  world.emit(OAUTH_RESULT_SIGNAL, {
+    acceptKey: 'accept-1',
+    provider: GITHUB_PROVIDER,
+    reason: OAUTH_REASON_CONSENT_REQUIRED,
+    message: null,
+    email: PROVIDER_EMAIL,
+    accountToken: 'signed-account-token',
+  })
+  expect(oauth.peekOAuthAccount()?.email).toBe(PROVIDER_EMAIL)
 }
 
 describe('HilosAuthSurface Continue waits for its subscription (HIL-1557)', () => {
@@ -3047,6 +3093,96 @@ describe('HilosAuthSurface on a sign-in held on its second factor (HIL-494)', ()
     message: null,
     secondFactor: { trustDeviceDays: 30, resetEffectiveAt: null },
   }
+
+  it('restores provider consent on mount and drops the proof when the form leaves', async () => {
+    const world = oauthTripWorld()
+    await holdProviderConsent(world)
+    const open = vi.mocked(window.open)
+    const wrapper = mount(HilosAuthSurface, {
+      props: { context: world.context },
+    })
+    try {
+      await flush(wrapper)
+      expect(wrapper.get('[data-id="auth-consent-provider"]').text()).toBe(
+        PROVIDER_EMAIL,
+      )
+      expect(open).toHaveBeenCalledOnce()
+    } finally {
+      wrapper.unmount()
+      world.unbind()
+      activeTrip = null
+    }
+    expect(createOAuthLogin(world.context).peekOAuthAccount()).toBeNull()
+  })
+
+  it.each([
+    ['second factor', PENDING_AUTH_STEP_SLOT, HELD_STEP, 'auth-code'],
+    [
+      'session acknowledgement',
+      PENDING_ACK_SLOT,
+      SESSION_ACK_REGISTERED,
+      'auth-continue',
+    ],
+    [
+      'account block',
+      'accountBlocked',
+      { identifier: PROVIDER_EMAIL },
+      'auth-identifier',
+    ],
+    [
+      'signed-in session',
+      'currentUser',
+      { entityType: 'user', id: 7 },
+      'auth-identifier',
+    ],
+  ] as const)(
+    'preserves the %s when provider consent is pending on mount',
+    async (_kind, slot, value, element) => {
+      const world = oauthTripWorld()
+      await holdProviderConsent(world)
+      world.context.scopes.session.data.set(slot, value)
+      const wrapper = mount(HilosAuthSurface, {
+        props: { context: world.context },
+      })
+      try {
+        await flush(wrapper)
+        expect(wrapper.find(`[data-id="${element}"]`).exists()).toBe(true)
+        expect(wrapper.find('[data-id="auth-consent-provider"]').exists()).toBe(
+          false,
+        )
+      } finally {
+        wrapper.unmount()
+        dropOAuthAccount()
+        world.unbind()
+        activeTrip = null
+      }
+    },
+  )
+
+  it('keeps the existing-account sign-in prompt when consent is also pending', async () => {
+    const world = oauthTripWorld()
+    await holdProviderConsent(world)
+    const oauth = createOAuthLogin(world.context)
+    const userId = createSignal<number | null>(null)
+    const stopReplay = oauth.bindOAuthLinkReplay(userId)
+    oauth.armOAuthLink('existing@example.test', 'link-proof')
+    const wrapper = mount(HilosAuthSurface, {
+      props: { context: world.context },
+    })
+    try {
+      await flush(wrapper)
+      expect(wrapper.find('[data-id="auth-link-prompt"]').exists()).toBe(true)
+      expect(wrapper.find('[data-id="auth-consent-provider"]').exists()).toBe(
+        false,
+      )
+    } finally {
+      wrapper.unmount()
+      userId.set(7)
+      stopReplay()
+      world.unbind()
+      activeTrip = null
+    }
+  })
 
   it('draws the code step restored by the handshake, with the trust the step offers', async () => {
     const { context } = passwordOnlyContext()

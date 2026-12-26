@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Hilos\Tests\Unit\Auth\OAuth;
 
 use Hilos\Auth\OAuth\OAuthLinkTokenSigner;
+use Hilos\Auth\OAuth\OAuthProviderPreset;
 use Hilos\Auth\OAuth\OAuthStateSigner;
 use JsonException;
 use PHPUnit\Framework\Attributes\DataProvider;
@@ -144,7 +145,13 @@ final class OAuthLinkTokenSignerTest extends TestCase
      */
     public function testVerifyRejectsAStateTokenSharingTheSecret(): void
     {
-        $stateToken = new OAuthStateSigner(self::SECRET)->issue('session-token', 600);
+        $stateToken = new OAuthStateSigner(self::SECRET)->issue(
+            'session-token',
+            600,
+            OAuthStateSigner::MODE_LINK,
+            OAuthProviderPreset::GITHUB->value,
+            null,
+        );
 
         self::assertNull(new OAuthLinkTokenSigner(self::SECRET)->verify($stateToken));
     }

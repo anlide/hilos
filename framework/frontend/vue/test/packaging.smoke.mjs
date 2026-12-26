@@ -415,6 +415,10 @@ try {
               'groupPublicContacts',
             ]
               .map((key) => `coreBase.${key} !== undefined`)
+              .concat(
+                "typeof coreBase.relayOAuthReturn === 'function'",
+                "coreBase.AUTH_ACTION_OAUTH_RETURN_TARGET === 'hilos_oauth_return_target'",
+              )
               .join(' && ')}
             export const sectionValues = ${[
               ...[

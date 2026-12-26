@@ -12,6 +12,8 @@ use Hilos\Auth\Library\DTO\LinkOAuthAfterReauthActionDTO;
 use Hilos\Auth\Library\DTO\OAuthCallbackActionDTO;
 use Hilos\Auth\Library\DTO\OAuthCreateAccountActionDTO;
 use Hilos\Auth\Library\DTO\OAuthLoginReadySignalData;
+use Hilos\Auth\Library\DTO\OAuthReturnTargetActionDTO;
+use Hilos\Auth\Library\DTO\OAuthReturnTargetReplyDTO;
 use Hilos\Auth\Library\DTO\OAuthStartActionDTO;
 use Hilos\Auth\Method\AuthMethodGate;
 use Hilos\Auth\OAuth\Agent\AbstractOAuthAgent;
@@ -28,6 +30,7 @@ use Hilos\Auth\Registration\RegistrationConsent;
 use Hilos\Auth\StepUp\StepUpGate;
 use Hilos\Auth\StepUp\StepUpOperationKey;
 use Hilos\Constants\HilosSignalConstants;
+use Hilos\Constants\TimeConstants;
 use Hilos\Core\Exception\DuplicateValueException;
 use Hilos\Core\Exception\EmptyValueException;
 use Hilos\Core\Exception\InvalidArgumentException;
@@ -35,6 +38,7 @@ use Hilos\Core\Exception\ItemNotFoundForUpdateException;
 use Hilos\Core\Exception\ValidationException;
 use Hilos\Database\Identity\IdentityType;
 use Hilos\Database\View\Item\Identity;
+use Hilos\Environment\InstallationOrigins;
 use Hilos\Hilos;
 use Hilos\HilosException;
 use Hilos\Runtime\State\Item\HilosOAuthTrip;
@@ -42,6 +46,7 @@ use Hilos\Runtime\State\Item\ProtectedModeRuntime;
 use Hilos\Users\DTO\OAuthIdentityAddData;
 use Hilos\Users\DTO\UserIdentityAddSignalData;
 use Hilos\Users\DTO\UserIdentityProviderNameWriteSignalData;
+use Hilos\Utils\Helpers\TimeHelper;
 use Hilos\Utils\Logger;
 use JsonException;
 use Random\RandomException;
@@ -77,12 +82,12 @@ final class OAuthCommands extends AbstractLibraryCommands
      * the browser is still running is the browser's own question (HIL-707).
      *
      * @param string $acceptKey Accept key the action arrived on
-     * @param OAuthStartActionDTO $dto Parsed start payload (provider, trip id)
+     * @param OAuthStartActionDTO $dto Parsed start payload (provider, trip id, opener origin)
      * @throws ItemNotFoundForUpdateException When the acting connection has no session
-     * @throws ValidationException When the provider is switched off, the project has no OAuth wiring, or the provider is not configured
+     * @throws ValidationException When the provider is unavailable or the opener origin is invalid
      * @throws InvalidArgumentException When the authorize signal cannot be named or queued
      * @throws RandomException When the platform CSPRNG cannot produce a state nonce
-     * @throws HilosException When the provider registry or the sign-in method setting cannot be read
+     * @throws HilosException When the provider registry, sign-in method setting or installation origins cannot be read
      */
     public function startOAuth(string $acceptKey, OAuthStartActionDTO $dto): void
     {
@@ -90,9 +95,15 @@ final class OAuthCommands extends AbstractLibraryCommands
         AuthMethodGate::assertProviderOpen($dto->provider);
 
         try {
-            $authorizeUrl = $this->oauthService()->beginAuthorization($dto->provider, $acting->sessionToken);
+            $authorizeUrl = $this->oauthService()->beginAuthorization(
+                $dto->provider,
+                $acting->sessionToken,
+                openerOrigin: $dto->openerOrigin,
+            );
         } catch (OAuthUnknownProviderException) {
             throw new ValidationException(AuthMessages::UNKNOWN_PROVIDER);
+        } catch (OAuthStateException) {
+            throw new ValidationException(AuthMessages::OAUTH_VERIFICATION_FAILED);
         }
 
         $this->library->sendToUser(
@@ -130,7 +141,7 @@ final class OAuthCommands extends AbstractLibraryCommands
      * @throws ValidationException When the provider is switched off, the project has no OAuth wiring, the provider is unknown,
      *     the state is invalid, or a link-mode return is not confirmed
      * @throws InvalidArgumentException When the hand-off to the OAuth agent cannot be named or queued
-     * @throws HilosException When the provider registry, the sign-in method setting, or the confirmation cannot be read
+     * @throws HilosException When the provider registry, installation origins, sign-in method setting or confirmation cannot be read
      * @throws JsonException When a saved merge reservation is malformed
      */
     public function callbackOAuth(string $acceptKey, OAuthCallbackActionDTO $dto): void
@@ -141,8 +152,7 @@ final class OAuthCommands extends AbstractLibraryCommands
 
         $service = $this->oauthService();
         try {
-            $service->providerFor($dto->provider);
-            $mode = $service->verifyState($dto->state, $acting->sessionToken);
+            $mode = $service->verifyState($dto->state, $acting->sessionToken, $dto->provider);
         } catch (OAuthUnknownProviderException | OAuthStateException) {
             throw new ValidationException(AuthMessages::OAUTH_VERIFICATION_FAILED);
         }
@@ -187,6 +197,42 @@ final class OAuthCommands extends AbstractLibraryCommands
                 $mode,
                 $linkUserId,
             ),
+        );
+    }
+
+    /**
+     * Reads the verified return target for the callback page, which may have its own session.
+     *
+     * @param string $acceptKey Connection requesting the return target
+     * @param OAuthReturnTargetActionDTO $dto Provider state and origin of the callback page
+     * @return OAuthReturnTargetReplyDTO Signed attempt details and the caller's session match
+     * @throws ItemNotFoundForUpdateException When the acting connection has no session
+     * @throws ValidationException When OAuth is unavailable, the attempt or callback origin is invalid, or the method is closed
+     * @throws HilosException When the installation origins or sign-in method setting cannot be read
+     */
+    public function returnTargetOAuth(string $acceptKey, OAuthReturnTargetActionDTO $dto): OAuthReturnTargetReplyDTO
+    {
+        $acting = $this->acting($acceptKey);
+        if (!in_array($dto->callbackOrigin, InstallationOrigins::fromEnv()->origins(), true)) {
+            throw new ValidationException(AuthMessages::OAUTH_VERIFICATION_FAILED);
+        }
+
+        try {
+            $attempt = $this->oauthService()->readState($dto->state);
+        } catch (OAuthUnknownProviderException | OAuthStateException) {
+            throw new ValidationException(AuthMessages::OAUTH_VERIFICATION_FAILED);
+        }
+        AuthMethodGate::assertProviderOpen($attempt->provider);
+
+        // The signed expiry second is still valid. The deadline is the start of the next second.
+        $deadlineMs = ($attempt->expires + 1) * TimeConstants::MS_PER_SECOND;
+
+        return new OAuthReturnTargetReplyDTO(
+            mode: $attempt->mode,
+            provider: $attempt->provider,
+            openerOrigin: $attempt->openerOrigin,
+            sameSession: $attempt->matchesSession($acting->sessionToken),
+            validForMs: max(0, $deadlineMs - TimeHelper::nowMs()),
         );
     }
 

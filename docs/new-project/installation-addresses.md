@@ -614,45 +614,43 @@ Operational boundaries for passkeys during and after a move:
 
 ### OAuth callbacks and provider settings
 
-In this version, OAuth callback resolution and popup return have two constraints
-to account for before any primary-origin change:
+The application sends the effective configured callback URL as `redirect_uri`
+in the authorization request. Register that same URL with the provider, which
+uses it to return the popup. In `OAuthConfigResolver`, a non-empty
+`oauth_redirect_uri` setting persisted in the database
+(`OAuthSettingsCatalog::REDIRECT_URI_KEY`) takes priority over the project's
+`OAUTH_REDIRECT_URI` environment variable. An empty stored setting falls back
+to `OAUTH_REDIRECT_URI`. Updating the environment alone does nothing while a
+non-empty `oauth_redirect_uri` remains saved in the database.
 
-- **Database setting takes priority over environment today:** In
-  `OAuthConfigResolver`, a non-empty `oauth_redirect_uri` setting persisted in
-  the database (`OAuthSettingsCatalog::REDIRECT_URI_KEY`) overrides the
-  project's `OAUTH_REDIRECT_URI` environment variable (an empty stored setting
-  falls back to `OAUTH_REDIRECT_URI`). Updating `OAUTH_REDIRECT_URI` in the
-  environment alone does nothing while a non-empty `oauth_redirect_uri` remains
-  saved in the database.
-- **Single-origin callback relay today:** Cross-origin OAuth return is not
-  available yet. Today `HilosOAuthCallbackPage.vue` posts the callback payload
-  with `opener.postMessage(payload, window.location.origin)`, and
-  `receiveOAuthReturn()` in `@hilos/core` (`oauthLogin.ts`) rejects any message
-  whose `event.origin` differs from `window.location.origin` or whose
-  `event.source` is not the popup window opened for that attempt. Both the tab
-  starting OAuth and `/auth/callback` must therefore run on the same origin
-  today.
+Vue OAuth sign-in already supports a callback on another configured origin from
+the one where sign-in started, including when those origins use independent
+browser sessions. The return continues the same attempt in its open initiating
+tab, including first consent and repeat sign-in. If that tab closes before the
+return is delivered, the return window continues through the ordinary form only
+when it has the original session. With a separate session, it shows an
+unfinished sign-in and `Back to sign in`; the attempt is not handed to another
+session. After upgrading from a version that used the previous OAuth state
+format, start any unfinished attempt from that version again. Existing sessions
+and account links continue to work.
 
-In the target rollout, OAuth separates **where the provider redirects** from
-**where the user's attempt finishes**, split across the changes below:
+In the planned primary-callback migration, OAuth separates **where the provider
+redirects** from **where the user's attempt finishes**, across the changes below:
 
 1. **Provider return to the primary `/auth/callback`:** Every OAuth provider
    redirects to `<primary-origin>/auth/callback` (`AUTH_OAUTH_CALLBACK_PATH`) —
    for example, `https://new.example.net:8443/auth/callback` (not in the code yet — HIL-2831).
-2. **Completion of the specific attempt in the originating tab:** Even when
-   sign-in or account linking started on another origin in `HILOS_ORIGINS` with
-   an independent browser session, the return to the primary `/auth/callback`
-   completes only that specific attempt inside the originating tab that started
-   it — for Vue sign-in (not in the code yet — HIL-2824), Vue account linking
-   (not in the code yet — HIL-2825), React sign-in and linking
-   (not in the code yet — HIL-2827), and Angular sign-in and linking
-   (not in the code yet — HIL-2828). If the originating tab was closed, the
-   outcome is dropped and never delivered to another tab or another user.
+2. **Completion of the specific attempt in the originating tab:** Vue sign-in
+   already completes the attempt in its originating tab, even when it started
+   on another origin in `HILOS_ORIGINS` with an independent browser session.
+   Vue account linking (not in the code yet — HIL-2825), React sign-in and
+   linking (not in the code yet — HIL-2827), and Angular sign-in and linking
+   (not in the code yet — HIL-2828) remain future steps.
 
 | OAuth component | Active behavior today | Transition and retirement | Expected behavior for `HILOS_ORIGINS=https://new.example.net:8443` |
 |---|---|---|---|
 | Backend redirect URI resolution | Non-empty DB `oauth_redirect_uri` overrides `OAUTH_REDIRECT_URI` env var (`OAuthConfigResolver`) | Single computed callback URL replaces both `oauth_redirect_uri` and `OAUTH_REDIRECT_URI` while preserving all other provider settings (client IDs, secrets, enabled flags, endpoints) (not in the code yet — HIL-2831) | Daemon always resolves and sends `https://new.example.net:8443/auth/callback` (not in the code yet — HIL-2831) |
-| Vue OAuth sign-in | Single-origin popup `postMessage` (`window.location.origin`) | Provider returns to primary `/auth/callback`; sign-in completes only for that attempt in the originating Vue tab (including across separate sessions), and a closed tab never hands its result to another user (not in the code yet — HIL-2824) | Provider redirects to `https://new.example.net:8443/auth/callback`; originating Vue tab completes sign-in (not in the code yet — HIL-2824) |
+| Vue OAuth sign-in | Attempt-specific popup return to the originating Vue tab across configured origins | Delivery to the originating tab is active; automatic selection of the primary callback remains future work (not in the code yet — HIL-2831) | After HIL-2831 selects the primary origin, the provider redirects to `https://new.example.net:8443/auth/callback`; the originating Vue tab completes sign-in |
 | Vue OAuth account linking | Single-origin popup `postMessage` (`window.location.origin`) | Provider returns to primary `/auth/callback`; account linking completes only for that attempt in the originating Vue tab, and a closed tab never hands its result to another user (not in the code yet — HIL-2825) | Provider redirects to `https://new.example.net:8443/auth/callback`; originating Vue tab completes account linking (not in the code yet — HIL-2825) |
 | React OAuth sign-in and account linking | Single-origin callback flow | Provider returns to primary `/auth/callback`; sign-in and account linking complete only for that attempt in the originating React tab (including across separate sessions), and a closed tab never hands its result to another user (not in the code yet — HIL-2827) | Provider redirects to `https://new.example.net:8443/auth/callback`; originating React tab completes sign-in or linking (not in the code yet — HIL-2827) |
 | Angular OAuth sign-in and account linking | Single-origin callback flow | Provider returns to primary `/auth/callback`; sign-in and account linking complete only for that attempt in the originating Angular tab (including across separate sessions), and a closed tab never hands its result to another user (not in the code yet — HIL-2828) | Provider redirects to `https://new.example.net:8443/auth/callback`; originating Angular tab completes sign-in or linking (not in the code yet — HIL-2828) |

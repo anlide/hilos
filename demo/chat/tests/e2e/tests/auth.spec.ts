@@ -1,5 +1,5 @@
 import type { Page } from '@playwright/test'
-import { test, expect } from '../test.js'
+import { test as base, expect } from '../test.js'
 
 import {
   continueFromDone,
@@ -27,23 +27,41 @@ import {
   typeInto,
   expectPageRefused,
   gotoAuthReturn,
+  gotoAdmitted,
   gotoPage,
   PAGE_READY,
+  bindTestUser,
+  cleanupFixtures,
   createTestUser,
   grantAdminToSelf,
   separateSessionAddress,
   sharedSessionAddresses,
+  acceptTermsAsNewAccount,
+  chooseAccount,
+  confirmConsent,
+  denyConsent,
+  type TestCleanup,
+  waitForProviderWindow,
 } from '../../../../../framework/frontend/e2e/index.js'
-import { DATA_EXPORT_DOWNLOAD_PATH } from '../../../../../framework/frontend/core/src/base/index.js'
+import {
+  AUTH_OAUTH_CALLBACK_PATH,
+  DATA_EXPORT_DOWNLOAD_PATH,
+} from '../../../../../framework/frontend/core/src/base/index.js'
 import { setAdmin } from '../../../../../framework/frontend/scripts/adminGrant.mjs'
+import { holdLegalRevision } from '../../../../../framework/frontend/scripts/legal.mjs'
 import {
   readMagicLinkCode,
   readMagicLinkUrl,
   readRegisterCode,
 } from '../../../../../framework/frontend/scripts/mail.mjs'
 import { standAddresses } from '../../../../../framework/frontend/scripts/standAddresses.mjs'
+import { declareOAuthAccount } from '../../../../../framework/frontend/scripts/standOAuth.mjs'
 import { seedTestUser } from '../../../../../framework/frontend/scripts/testUser.mjs'
 import { logout } from '../helpers/session.js'
+
+const test = base.extend<{ cleanup: TestCleanup }>({
+  cleanup: cleanupFixtures,
+})
 
 // Auth e2e for the chat demo (HIL-167). Following the test consolidation
 // (HIL-1324), server-side auth methods (OAuth, phone code channels, magic links,
@@ -66,6 +84,8 @@ import { logout } from '../helpers/session.js'
 //   - a sign-in letter ordered on the installation's additional address: the link
 //     leads to the primary one and signs in there, the code signs in where it was
 //     asked for. This stand serves two independent addresses, as the case needs.
+//   - OAuth returns through the primary address to the tab that asked, or
+//     continues in the return window when the original session is available there.
 //   - the WebAuthn related origins document over HTTPS, on the installation's own
 //     address and through the proxy of a domain it has left (HIL-2820).
 
@@ -660,6 +680,190 @@ test('finishes a sign-in letter ordered on the additional address: the link on t
     await expect(page.getByTestId('profile-name')).toHaveText(member.name)
     expect(new URL(page.url()).origin).toBe(additional)
     expect(new URL(page.url()).pathname).toBe('/profile')
+  })
+})
+
+async function expectOAuthCallback(
+  providerWindow: Page,
+  primary: string,
+): Promise<void> {
+  const frame = await providerWindow.waitForEvent(
+    'framenavigated',
+    (frame) => frame === providerWindow.mainFrame(),
+  )
+  const { origin, pathname } = new URL(frame.url())
+  expect({ origin, pathname }).toEqual({
+    origin: primary,
+    pathname: AUTH_OAUTH_CALLBACK_PATH,
+  })
+}
+
+test('OAuth return in Chat reaches its own tab while another tab waits', async ({
+  browser,
+  page,
+  context,
+}) => {
+  const { primary } = standAddresses()
+  const additional = await separateSessionAddress(browser)
+  const email = uniqueEmail()
+  // Chat uses the GitHub login as the profile name.
+  const login = 'morgan-relay'
+  const account = await declareOAuthAccount('github', { email, login })
+
+  await gotoPage(expect, page, `${additional}/profile`)
+  const primaryPage = await context.newPage()
+  await gotoPage(expect, primaryPage, `${primary}/profile`)
+
+  const additionalPopup = waitForProviderWindow(page)
+  await page.getByTestId('auth-icon-oauth-github').click()
+  const additionalProvider = await additionalPopup
+  const primaryPopup = waitForProviderWindow(primaryPage)
+  await primaryPage.getByTestId('auth-icon-oauth-github').click()
+  const primaryProvider = await primaryPopup
+
+  await test.step('the additional tab receives its account and resumes its profile', async () => {
+    await chooseAccount(additionalProvider, account)
+    await Promise.all([
+      expectOAuthCallback(additionalProvider, primary),
+      additionalProvider.waitForEvent('close'),
+      confirmConsent(additionalProvider),
+    ])
+
+    await expect(page.getByTestId('auth-consent-provider')).toHaveText(email)
+    await acceptTermsAsNewAccount(page)
+    await expect(page.getByTestId('profile-name')).toHaveText(login)
+    const { origin, pathname } = new URL(page.url())
+    expect({ origin, pathname }).toEqual({
+      origin: additional,
+      pathname: '/profile',
+    })
+  })
+
+  await test.step('the primary tab waits for its own decision and returns quietly to sign-in', async () => {
+    await expect(
+      primaryPage.getByText('Waiting for GitHub', { exact: true }),
+    ).toBeVisible()
+    expect(primaryProvider.isClosed()).toBe(false)
+    await Promise.all([
+      expectOAuthCallback(primaryProvider, primary),
+      primaryProvider.waitForEvent('close'),
+      denyConsent(primaryProvider),
+    ])
+
+    await expect(primaryPage.getByTestId('auth-surface')).toBeVisible()
+    await expect(primaryPage.getByTestId('auth-identifier')).toBeVisible()
+    await expect(primaryPage.getByTestId('auth-error')).toHaveCount(0)
+    await expect(primaryPage.getByTestId('auth-notice')).toHaveCount(0)
+    await expect(primaryPage.getByTestId('profile-name')).toHaveCount(0)
+    const { origin, pathname } = new URL(primaryPage.url())
+    expect({ origin, pathname }).toEqual({
+      origin: primary,
+      pathname: '/profile',
+    })
+  })
+})
+
+test('OAuth return in Chat reaches the asking tab through a separate frozen session', async ({
+  browser,
+  page,
+  context,
+  cleanup,
+}) => {
+  const { primary } = standAddresses()
+  const additional = await separateSessionAddress(browser)
+  const member = await seedTestUser({ email: uniqueEmail() })
+  const primaryPage = await context.newPage()
+  await bindTestUser(expect, primaryPage, member, { origin: primary })
+  // Chat's demo reset terms made the first revision lapse on publication.
+  cleanup.defer(() => holdLegalRevision(member.userId, 'terms', '2026-10-01'))
+  expect(
+    await holdLegalRevision(member.userId, 'terms', '2026-09-17'),
+  ).toMatchObject({ standing: 'lapsed', frozen: true })
+  await expect(primaryPage.getByTestId('legal-frozen-screen')).toBeVisible()
+
+  const email = uniqueEmail()
+  const login = 'riley-relay'
+  const account = await declareOAuthAccount('github', { email, login })
+  await gotoPage(expect, page, `${additional}/profile`)
+  const popup = waitForProviderWindow(page)
+  await page.getByTestId('auth-icon-oauth-github').click()
+  const provider = await popup
+  await chooseAccount(provider, account)
+  await Promise.all([
+    expectOAuthCallback(provider, primary),
+    provider.waitForEvent('close'),
+    confirmConsent(provider),
+  ])
+
+  await expect(page.getByTestId('auth-consent-provider')).toHaveText(email)
+  await acceptTermsAsNewAccount(page)
+  await expect(page.getByTestId('profile-name')).toHaveText(login)
+  await expect(page).toHaveURL(`${additional}/profile`)
+
+  await gotoAdmitted(expect, primaryPage, `${primary}/profile`)
+  await expect(primaryPage.getByTestId('legal-frozen-screen')).toBeVisible()
+  await expect(primaryPage.getByTestId('profile-name')).toHaveCount(0)
+})
+
+test('OAuth return in Chat needs the original session when the asking tab closes', async ({
+  browser,
+  page,
+  context,
+}) => {
+  const { primary } = standAddresses()
+  const additional = await separateSessionAddress(browser)
+
+  await test.step('the return window stays a guest when the additional tab closes', async () => {
+    const account = await declareOAuthAccount('github', {
+      email: uniqueEmail(),
+    })
+    await gotoPage(expect, page, `${additional}/profile`)
+    const popup = waitForProviderWindow(page)
+    await page.getByTestId('auth-icon-oauth-github').click()
+    const provider = await popup
+    await chooseAccount(provider, account)
+    await page.close()
+    await Promise.all([
+      expectOAuthCallback(provider, primary),
+      confirmConsent(provider),
+    ])
+
+    await expect(provider.getByTestId('auth-oauth-callback-error')).toHaveText(
+      'Sign-in was not completed. Return to the site where you started and try again.',
+    )
+    await provider.getByTestId('auth-oauth-to-login').click()
+    await expect(provider.getByTestId('auth-surface')).toBeVisible()
+    await expect(provider.getByTestId('auth-identifier')).toBeVisible()
+    await expect(provider.getByTestId('profile-name')).toHaveCount(0)
+    await provider.close()
+  })
+
+  await test.step('the return window signs in with the session of the closed primary tab', async () => {
+    const email = uniqueEmail()
+    const login = 'robin-return'
+    const account = await declareOAuthAccount('github', { email, login })
+    const primaryPage = await context.newPage()
+    await gotoPage(expect, primaryPage, `${primary}/profile`)
+    const popup = waitForProviderWindow(primaryPage)
+    await primaryPage.getByTestId('auth-icon-oauth-github').click()
+    const provider = await popup
+    await chooseAccount(provider, account)
+    await primaryPage.close()
+    await Promise.all([
+      expectOAuthCallback(provider, primary),
+      confirmConsent(provider),
+    ])
+
+    await expect(provider.getByTestId('auth-consent-provider')).toHaveText(
+      email,
+    )
+    await acceptTermsAsNewAccount(provider)
+    await expect(provider.getByTestId('profile-name')).toHaveText(login)
+    const { origin, pathname } = new URL(provider.url())
+    expect({ origin, pathname }).toEqual({
+      origin: primary,
+      pathname: '/profile',
+    })
   })
 })
 

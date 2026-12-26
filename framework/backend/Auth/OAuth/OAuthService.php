@@ -6,6 +6,9 @@ namespace Hilos\Auth\OAuth;
 
 use Hilos\Auth\OAuth\Exception\OAuthStateException;
 use Hilos\Auth\OAuth\Exception\OAuthUnknownProviderException;
+use Hilos\Environment\Exception\EnvException;
+use Hilos\Environment\Exception\EnvInvalidValueException;
+use Hilos\Environment\InstallationOrigins;
 use JsonException;
 use Random\RandomException;
 
@@ -49,39 +52,55 @@ final class OAuthService
     }
 
     /**
-     * Builds the authorization URL for a provider, binding a signed state to the
-     * initiating session.
+     * Builds the authorization URL with a signed state for the initiating browser.
      *
      * @param string $providerKey Provider key, e.g. 'oauth:github'
      * @param string $sessionToken Initiating session token to bind into the state
      * @param string $mode Flow mode to bind ({@see OAuthStateSigner::MODE_LOGIN} default, {@see OAuthStateSigner::MODE_LINK})
+     * @param ?string $openerOrigin Canonical installation origin required for login, null for a link
      * @return string Absolute authorization URL the browser is sent to
      * @throws OAuthUnknownProviderException When the provider is not configured
+     * @throws OAuthStateException When the mode or opener origin is invalid or the state cannot be encoded
+     * @throws EnvException When the installation origin configuration cannot be read
+     * @throws EnvInvalidValueException When the installation origin configuration is invalid
      * @throws RandomException When the platform CSPRNG cannot produce a nonce
      */
     public function beginAuthorization(
         string $providerKey,
         string $sessionToken,
         string $mode = OAuthStateSigner::MODE_LOGIN,
+        ?string $openerOrigin = null,
     ): string {
         $provider = $this->providerFor($providerKey);
-        $state = $this->stateSigner->issue($sessionToken, $this->stateTtlSeconds, $mode);
+        $this->assertOpenerOrigin($mode, $openerOrigin);
+        $state = $this->stateSigner->issue($sessionToken, $this->stateTtlSeconds, $mode, $providerKey, $openerOrigin);
 
         return $provider->buildAuthorizeUrl($state);
     }
 
     /**
-     * Verifies a callback state against the initiating session (CSRF gate), returning its bound mode.
+     * Verifies that the returned attempt may be exchanged for this provider and session.
      *
      * @param string $state State token returned to the callback
      * @param string $sessionToken Session token the callback arrived on
+     * @param string $providerKey Provider named in the callback
      * @return string Bound flow mode ({@see OAuthStateSigner::MODE_LOGIN} or {@see OAuthStateSigner::MODE_LINK})
-     * @throws OAuthStateException When the state is malformed, has a bad
-     *   signature, is bound to a different session, has an unknown mode, or has expired
+     * @throws OAuthStateException When the attempt is invalid or belongs to a different provider or session
+     * @throws OAuthUnknownProviderException When the signed provider is no longer configured
+     * @throws EnvException When the installation origin configuration cannot be read
+     * @throws EnvInvalidValueException When the installation origin configuration is invalid
      */
-    public function verifyState(string $state, string $sessionToken): string
+    public function verifyState(string $state, string $sessionToken, string $providerKey): string
     {
-        return $this->stateSigner->verify($state, $sessionToken);
+        $data = $this->readState($state);
+        if ($data->provider !== $providerKey) {
+            throw new OAuthStateException('OAuth state is bound to a different provider');
+        }
+        if (!$data->matchesSession($sessionToken)) {
+            throw new OAuthStateException('OAuth state is bound to a different session');
+        }
+
+        return $data->mode;
     }
 
     /**
@@ -168,5 +187,46 @@ final class OAuthService
         }
 
         return $provider;
+    }
+
+    /**
+     * Reads a current installation attempt independently of the session presenting it.
+     *
+     * @param string $state State token returned by the provider
+     * @return OAuthStateData Verified attempt fields
+     * @throws OAuthStateException When the attempt or its opener origin is invalid
+     * @throws OAuthUnknownProviderException When the signed provider is no longer configured
+     * @throws EnvException When the installation origin configuration cannot be read
+     * @throws EnvInvalidValueException When the installation origin configuration is invalid
+     */
+    public function readState(string $state): OAuthStateData
+    {
+        $data = $this->stateSigner->read($state);
+        $this->providerFor($data->provider);
+        $this->assertOpenerOrigin($data->mode, $data->openerOrigin);
+
+        return $data;
+    }
+
+    /**
+     * @param string $mode Flow mode selected by the server
+     * @param ?string $openerOrigin Claimed origin of the initiating tab
+     * @throws OAuthStateException When this mode does not admit the supplied origin
+     * @throws EnvException When the installation origin configuration cannot be read
+     * @throws EnvInvalidValueException When the installation origin configuration is invalid
+     */
+    private function assertOpenerOrigin(string $mode, ?string $openerOrigin): void
+    {
+        if ($mode === OAuthStateSigner::MODE_LINK && $openerOrigin === null) {
+            return;
+        }
+        if ($mode === OAuthStateSigner::MODE_LOGIN
+            && $openerOrigin !== null
+            && in_array($openerOrigin, InstallationOrigins::fromEnv()->origins(), true)
+        ) {
+            return;
+        }
+
+        throw new OAuthStateException('OAuth attempt mode or opener origin is invalid');
     }
 }

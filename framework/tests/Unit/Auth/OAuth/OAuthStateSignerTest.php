@@ -5,41 +5,61 @@ declare(strict_types=1);
 namespace Hilos\Tests\Unit\Auth\OAuth;
 
 use Hilos\Auth\OAuth\Exception\OAuthStateException;
+use Hilos\Auth\OAuth\OAuthProviderPreset;
 use Hilos\Auth\OAuth\OAuthStateSigner;
+use Hilos\Runtime\State\Item\ProtectedModeRuntime;
 use PHPUnit\Framework\TestCase;
 use Random\RandomException;
 
 /**
  * Unit tests for the stateless, signed OAuth state token (HIL-281).
  *
- * The CSRF guard: a state round-trips only for the session it was bound to and
- * only while unexpired, and any tamper or wrong secret is rejected — all without
- * persisting anything.
+ * The signed attempt retains its fields during the provider round trip.
  */
 final class OAuthStateSignerTest extends TestCase
 {
     private const string SECRET = 'unit-test-signing-secret';
     private const string SESSION = 'session-token-abc123';
+    private const string ORIGIN = 'https://login.example.test:8443';
+    private const int TTL_SECONDS = 600;
 
     /**
-     * A state minted for a session verifies for that same session and defaults to login mode.
+     * The provider carries the complete login attempt, with a session hash and a fresh nonce.
      *
      * @throws RandomException When the CSPRNG cannot produce a nonce
      * @throws OAuthStateException Never in the success path
      */
-    public function testValidStateRoundTripsForBoundSession(): void
+    public function testReadsVerifiedLoginFieldsFromTwoSeparateAttempts(): void
     {
         $signer = new OAuthStateSigner(self::SECRET);
+        $before = time();
+        $state = self::issueLogin($signer);
+        $data = $signer->read($state);
 
-        $state = $signer->issue(self::SESSION, 600);
-        $mode = $signer->verify($state, self::SESSION);
-
-        self::assertStringContainsString('.', $state);
-        self::assertSame(OAuthStateSigner::MODE_LOGIN, $mode);
+        [$payload] = explode('.', $state, 2);
+        $decoded = base64_decode(strtr($payload, '-_', '+/'), true);
+        self::assertIsString($decoded);
+        self::assertSame([
+            'tag' => 'oauth-state',
+            'sessionHash' => ProtectedModeRuntime::hashSessionToken(self::SESSION),
+            'nonce' => $data->nonce,
+            'expires' => $data->expires,
+            'mode' => 'login',
+            'provider' => OAuthProviderPreset::GITHUB->value,
+            'openerOrigin' => self::ORIGIN,
+        ], json_decode($decoded, true, flags: JSON_THROW_ON_ERROR));
+        self::assertSame(ProtectedModeRuntime::hashSessionToken(self::SESSION), $data->sessionHash);
+        self::assertSame(OAuthStateSigner::MODE_LOGIN, $data->mode);
+        self::assertSame(OAuthProviderPreset::GITHUB->value, $data->provider);
+        self::assertSame(self::ORIGIN, $data->openerOrigin);
+        self::assertGreaterThanOrEqual($before + self::TTL_SECONDS, $data->expires);
+        self::assertLessThanOrEqual(time() + self::TTL_SECONDS, $data->expires);
+        self::assertMatchesRegularExpression('/^[a-f0-9]{32}$/', $data->nonce);
+        self::assertNotSame($data->nonce, $signer->read(self::issueLogin($signer))->nonce);
     }
 
     /**
-     * A link-mode state round-trips and verify returns the bound link mode (HIL-401).
+     * A link-mode state round-trips with an explicit null opener origin (HIL-401).
      *
      * @throws RandomException When the CSPRNG cannot produce a nonce
      * @throws OAuthStateException Never in the success path
@@ -48,10 +68,11 @@ final class OAuthStateSignerTest extends TestCase
     {
         $signer = new OAuthStateSigner(self::SECRET);
 
-        $state = $signer->issue(self::SESSION, 600, OAuthStateSigner::MODE_LINK);
-        $mode = $signer->verify($state, self::SESSION);
+        $state = $signer->issue(self::SESSION, self::TTL_SECONDS, OAuthStateSigner::MODE_LINK, OAuthProviderPreset::GITHUB->value, null);
+        $data = $signer->read($state);
 
-        self::assertSame(OAuthStateSigner::MODE_LINK, $mode);
+        self::assertSame(OAuthStateSigner::MODE_LINK, $data->mode);
+        self::assertNull($data->openerOrigin);
     }
 
     /**
@@ -62,10 +83,10 @@ final class OAuthStateSignerTest extends TestCase
     public function testUnknownModeIsRejected(): void
     {
         $signer = new OAuthStateSigner(self::SECRET);
-        $state = $signer->issue(self::SESSION, 600, 'not-a-real-mode');
+        $state = $signer->issue(self::SESSION, self::TTL_SECONDS, 'not-a-real-mode', OAuthProviderPreset::GITHUB->value, self::ORIGIN);
 
         $this->expectException(OAuthStateException::class);
-        $signer->verify($state, self::SESSION);
+        $signer->read($state);
     }
 
     /**
@@ -76,26 +97,26 @@ final class OAuthStateSignerTest extends TestCase
     public function testTamperedSignatureIsRejected(): void
     {
         $signer = new OAuthStateSigner(self::SECRET);
-        $state = $signer->issue(self::SESSION, 600);
+        $state = self::issueLogin($signer);
 
         $tampered = substr($state, 0, -1) . ($state[-1] === 'A' ? 'B' : 'A');
 
         $this->expectException(OAuthStateException::class);
-        $signer->verify($tampered, self::SESSION);
+        $signer->read($tampered);
     }
 
     /**
-     * A state bound to one session does not verify for another.
+     * A reader can inspect a valid attempt before establishing whether its session matches.
      *
      * @throws RandomException When the CSPRNG cannot produce a nonce
      */
-    public function testStateBoundToAnotherSessionIsRejected(): void
+    public function testSessionMatchIsSeparateFromReadingTheAttempt(): void
     {
         $signer = new OAuthStateSigner(self::SECRET);
-        $state = $signer->issue(self::SESSION, 600);
+        $data = $signer->read(self::issueLogin($signer));
 
-        $this->expectException(OAuthStateException::class);
-        $signer->verify($state, 'a-different-session');
+        self::assertTrue($data->matchesSession(self::SESSION));
+        self::assertFalse($data->matchesSession('a-different-session'));
     }
 
     /**
@@ -106,10 +127,10 @@ final class OAuthStateSignerTest extends TestCase
     public function testExpiredStateIsRejected(): void
     {
         $signer = new OAuthStateSigner(self::SECRET);
-        $state = $signer->issue(self::SESSION, -10);
+        $state = self::issueLogin($signer, -10);
 
         $this->expectException(OAuthStateException::class);
-        $signer->verify($state, self::SESSION);
+        $signer->read($state);
     }
 
     /**
@@ -120,7 +141,7 @@ final class OAuthStateSignerTest extends TestCase
         $signer = new OAuthStateSigner(self::SECRET);
 
         $this->expectException(OAuthStateException::class);
-        $signer->verify('not-a-valid-state', self::SESSION);
+        $signer->read('not-a-valid-state');
     }
 
     /**
@@ -130,9 +151,25 @@ final class OAuthStateSignerTest extends TestCase
      */
     public function testStateSignedWithAnotherSecretIsRejected(): void
     {
-        $state = new OAuthStateSigner('secret-a')->issue(self::SESSION, 600);
+        $state = self::issueLogin(new OAuthStateSigner('secret-a'));
 
         $this->expectException(OAuthStateException::class);
-        new OAuthStateSigner('secret-b')->verify($state, self::SESSION);
+        new OAuthStateSigner('secret-b')->read($state);
+    }
+
+    public function testReturnFromBeforeTheUpdateHasToStartAgain(): void
+    {
+        $payload = implode('|', [self::SESSION, str_repeat('a', 32), time() + self::TTL_SECONDS, 'login']);
+        $encoded = rtrim(strtr(base64_encode($payload), '+/', '-_'), '=');
+        $signature = rtrim(strtr(base64_encode(hash_hmac('sha256', $encoded, self::SECRET, true)), '+/', '-_'), '=');
+
+        $this->expectException(OAuthStateException::class);
+        $this->expectExceptionMessage('OAuth state payload is malformed');
+        new OAuthStateSigner(self::SECRET)->read($encoded . '.' . $signature);
+    }
+
+    private static function issueLogin(OAuthStateSigner $signer, int $ttlSeconds = self::TTL_SECONDS): string
+    {
+        return $signer->issue(self::SESSION, $ttlSeconds, OAuthStateSigner::MODE_LOGIN, OAuthProviderPreset::GITHUB->value, self::ORIGIN);
     }
 }

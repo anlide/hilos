@@ -62,6 +62,7 @@ use Hilos\Auth\Library\DTO\LoginActionDTO;
 use Hilos\Auth\Library\DTO\OAuthCallbackActionDTO;
 use Hilos\Auth\Library\DTO\OAuthCreateAccountActionDTO;
 use Hilos\Auth\Library\DTO\OAuthLoginReadySignalData;
+use Hilos\Auth\Library\DTO\OAuthReturnTargetActionDTO;
 use Hilos\Auth\Library\DTO\OAuthStartActionDTO;
 use Hilos\Auth\Library\DTO\PasskeyDiscoverableLoginOptionsActionDTO;
 use Hilos\Auth\Library\DTO\PasskeyLoginConfirmActionDTO;
@@ -571,6 +572,7 @@ final class FrameworkAgentRouteMapTest extends TestCase
                 HilosSignalConstants::HILOS_CONFIRM_MAGIC_LINK_CODE => [ConfirmMagicLinkCodeActionDTO::class],
                 HilosSignalConstants::HILOS_OAUTH_START => [OAuthStartActionDTO::class],
                 HilosSignalConstants::HILOS_OAUTH_CALLBACK => [OAuthCallbackActionDTO::class],
+                HilosSignalConstants::HILOS_OAUTH_RETURN_TARGET => [OAuthReturnTargetActionDTO::class],
                 HilosSignalConstants::HILOS_LINK_OAUTH_AFTER_REAUTH => [LinkOAuthAfterReauthActionDTO::class],
                 HilosSignalConstants::HILOS_OAUTH_CREATE_ACCOUNT => [OAuthCreateAccountActionDTO::class],
                 HilosSignalConstants::HILOS_PASSKEY_REGISTER_OPTIONS => [PasskeyRegisterOptionsActionDTO::class],

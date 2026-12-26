@@ -14,7 +14,13 @@ use Hilos\Auth\OAuth\OAuthProviderPreset;
 use Hilos\Auth\OAuth\OAuthProviderRegistry;
 use Hilos\Auth\OAuth\OAuthService;
 use Hilos\Auth\OAuth\OAuthStateSigner;
+use Hilos\Constants\AppEnv;
+use Hilos\Constants\EnvConstants;
+use Hilos\Environment\EnvAccessor;
+use Hilos\Environment\EnvCatalogStub;
 use Hilos\Environment\Exception\EnvException;
+use Hilos\Hilos;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use Random\RandomException;
 
@@ -28,6 +34,36 @@ use Random\RandomException;
 final class OAuthServiceTest extends TestCase
 {
     private const string SESSION = 'session-token-abc123';
+    private const string PRIMARY_ORIGIN = 'https://app.example';
+    private const string OPENER_ORIGIN = 'https://login.example.test:8443';
+    private const string SIGNING_SECRET = 'unit-secret';
+
+    private ?EnvAccessor $previousEnv;
+
+    /** @var array<string, string|false> Original installation environment */
+    private array $previousValues;
+
+    protected function setUp(): void
+    {
+        parent::setUp();
+        $this->previousEnv = Hilos::$env;
+        Hilos::$env = new EnvAccessor(EnvCatalogStub::class);
+        $this->previousValues = [];
+        foreach ([EnvConstants::APP_ENV, EnvConstants::HILOS_ORIGINS] as $entry) {
+            $this->previousValues[$entry->name] = getenv($entry->name);
+        }
+        putenv(EnvConstants::APP_ENV->name . '=' . AppEnv::TEST->value);
+        putenv(EnvConstants::HILOS_ORIGINS->name . '=' . self::PRIMARY_ORIGIN . ',' . self::OPENER_ORIGIN);
+    }
+
+    protected function tearDown(): void
+    {
+        foreach ($this->previousValues as $name => $value) {
+            putenv($value === false ? $name : $name . '=' . $value);
+        }
+        Hilos::$env = $this->previousEnv;
+        parent::tearDown();
+    }
 
     /**
      * The provider every case configures: a real one over the GitHub preset.
@@ -37,7 +73,7 @@ final class OAuthServiceTest extends TestCase
      */
     private function providerConfig(): OAuthProviderConfig
     {
-        return OAuthProviderPreset::GITHUB->config('client-123', 'secret-xyz', 'https://app.example/auth/callback');
+        return OAuthProviderPreset::GITHUB->config('client-123', 'secret-xyz', self::PRIMARY_ORIGIN . '/auth/callback');
     }
 
     /**
@@ -50,11 +86,11 @@ final class OAuthServiceTest extends TestCase
 
         return new OAuthService(
             $registry,
-            new OAuthStateSigner('unit-secret'),
+            new OAuthStateSigner(self::SIGNING_SECRET),
             600,
-            new OAuthLinkTokenSigner('unit-secret'),
+            new OAuthLinkTokenSigner(self::SIGNING_SECRET),
             600,
-            new OAuthAccountTokenSigner('unit-secret'),
+            new OAuthAccountTokenSigner(self::SIGNING_SECRET),
             1800,
         );
     }
@@ -92,17 +128,15 @@ final class OAuthServiceTest extends TestCase
     {
         $service = $this->service();
 
-        $url = $service->beginAuthorization(OAuthProviderPreset::GITHUB->value, self::SESSION);
+        $provider = OAuthProviderPreset::GITHUB->value;
+        $url = $service->beginAuthorization($provider, self::SESSION, openerOrigin: self::OPENER_ORIGIN);
+        $state = self::stateFromAuthorizeUrl($url);
 
-        $query = parse_url($url, PHP_URL_QUERY);
-        self::assertIsString($query);
-        parse_str($query, $params);
-        self::assertArrayHasKey('state', $params);
-        self::assertIsString($params['state']);
-
-        $mode = $service->verifyState($params['state'], self::SESSION);
+        $mode = $service->verifyState($state, self::SESSION, $provider);
         self::assertSame(OAuthStateSigner::MODE_LOGIN, $mode);
+        self::assertSame(self::OPENER_ORIGIN, new OAuthStateSigner(self::SIGNING_SECRET)->read($state)->openerOrigin);
         self::assertStringStartsWith($this->providerConfig()->authorizeUrl . '?', $url);
+        self::assertStringContainsString('redirect_uri=' . rawurlencode(self::PRIMARY_ORIGIN . '/auth/callback'), $url);
     }
 
     /**
@@ -122,12 +156,9 @@ final class OAuthServiceTest extends TestCase
             OAuthStateSigner::MODE_LINK,
         );
 
-        $query = parse_url($url, PHP_URL_QUERY);
-        self::assertIsString($query);
-        parse_str($query, $params);
-        self::assertIsString($params['state']);
-
-        self::assertSame(OAuthStateSigner::MODE_LINK, $service->verifyState($params['state'], self::SESSION));
+        $state = self::stateFromAuthorizeUrl($url);
+        self::assertSame(OAuthStateSigner::MODE_LINK, $service->verifyState($state, self::SESSION, OAuthProviderPreset::GITHUB->value));
+        self::assertNull(new OAuthStateSigner(self::SIGNING_SECRET)->read($state)->openerOrigin);
     }
 
     /**
@@ -139,7 +170,35 @@ final class OAuthServiceTest extends TestCase
     public function testBeginAuthorizationRejectsUnknownProvider(): void
     {
         $this->expectException(OAuthUnknownProviderException::class);
-        $this->service()->beginAuthorization('oauth:nope', self::SESSION);
+        $this->service()->beginAuthorization('oauth:nope', self::SESSION, openerOrigin: self::OPENER_ORIGIN);
+    }
+
+    /** @return iterable<string, array{string, ?string}> Modes and addresses that cannot begin an attempt */
+    public static function invalidOpenerOrigins(): iterable
+    {
+        yield 'login without origin' => [OAuthStateSigner::MODE_LOGIN, null];
+        yield 'login with full page address' => [OAuthStateSigner::MODE_LOGIN, self::OPENER_ORIGIN . '/sign-in'];
+        yield 'login without configured port' => [OAuthStateSigner::MODE_LOGIN, 'https://login.example.test'];
+        yield 'login with noncanonical host spelling' => [OAuthStateSigner::MODE_LOGIN, 'https://LOGIN.example.test:8443'];
+        yield 'link with origin' => [OAuthStateSigner::MODE_LINK, self::OPENER_ORIGIN];
+    }
+
+    #[DataProvider('invalidOpenerOrigins')]
+    public function testStartRefusesAnInvalidOpenerOrigin(string $mode, ?string $origin): void
+    {
+        $this->expectException(OAuthStateException::class);
+        $this->service()->beginAuthorization(OAuthProviderPreset::GITHUB->value, self::SESSION, $mode, $origin);
+    }
+
+    public function testExchangeRefusesAnOriginRemovedSinceStart(): void
+    {
+        $service = $this->service();
+        $provider = OAuthProviderPreset::GITHUB->value;
+        $state = self::stateFromAuthorizeUrl($service->beginAuthorization($provider, self::SESSION, openerOrigin: self::OPENER_ORIGIN));
+        putenv(EnvConstants::HILOS_ORIGINS->name . '=' . self::PRIMARY_ORIGIN);
+
+        $this->expectException(OAuthStateException::class);
+        $service->verifyState($state, self::SESSION, $provider);
     }
 
     /**
@@ -192,5 +251,16 @@ final class OAuthServiceTest extends TestCase
         $token = $service->issueLinkToken(OAuthProviderPreset::GITHUB->value, '4242', 'user@example.com');
 
         self::assertNull($service->verifyLinkToken($token . 'x'));
+    }
+
+    private static function stateFromAuthorizeUrl(string $url): string
+    {
+        $query = parse_url($url, PHP_URL_QUERY);
+        self::assertIsString($query);
+        parse_str($query, $params);
+        self::assertArrayHasKey('state', $params);
+        self::assertIsString($params['state']);
+
+        return $params['state'];
     }
 }
