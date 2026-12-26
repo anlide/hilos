@@ -101,7 +101,7 @@ final class WebSocketClientBinaryFrameTest extends TestCase
                 $frame = UploadFrame::parse($this->nextBinarySignal($probe)->payload);
                 $this->assertNotNull($frame);
                 $this->assertSame('u1', $frame->clientUploadId);
-                $this->assertSame("\x00\xff", $frame->bytes);
+                $this->assertSame('00ff', bin2hex($frame->bytes));
                 $this->assertNull(Hilos::$sr->getNextQueuedSignal());
             },
         ]);
