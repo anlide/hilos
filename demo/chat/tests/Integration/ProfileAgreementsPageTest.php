@@ -4,10 +4,8 @@ declare(strict_types=1);
 
 namespace Demo\Chat\Tests\Integration;
 
-use Demo\Chat\Agents\ChatAgent;
 use Demo\Chat\Agents\Hilos\UserAgent;
 use Demo\Chat\Browser\ChatBrowserList;
-use Demo\Chat\Constants\AgentType;
 use Demo\Chat\Core\Router\ChatSignalRouter;
 use Demo\Chat\Hilos;
 use Demo\Chat\Pages\Hilos\ProfileAgreementsHistoryPage;
@@ -100,9 +98,7 @@ final class ProfileAgreementsPageTest extends IntegrationTestCase
     public function testOneResponseCarriesTheWholePage(string $pageClass, ?string $extraSection): void
     {
         Hilos::$sr->subscribeToPage($pageClass::PAGE, new WebSocketPageSubscribeSignalDTO(self::ACCEPT_KEY, $pageClass::PAGE));
-        $agent = in_array($pageClass, [ProfilePage::class, ProfileAgreementsPage::class], true)
-            ? new UserAgent((string)$this->userId)
-            : new ChatAgent();
+        $agent = new UserAgent((string)$this->userId);
         ExecutionContext::run(new ExecutionFrame(acceptKey: self::ACCEPT_KEY), static function () use ($pageClass, $agent): void {
             new $pageClass($agent)->onSubscribe(self::ACCEPT_KEY, new PageRouteParams([]));
         });
@@ -147,8 +143,6 @@ final class ProfileAgreementsPageTest extends IntegrationTestCase
         if ($extraSection === LegalAgreementsProjector::TEXTS_SECTION) {
             self::assertCount(6, $sections[$extraSection]['documents'][0]['current']);
             self::assertNull($sections[$extraSection]['documents'][0]['held']);
-            self::assertNull($legalMembership);
-            return;
         }
         if ($extraSection === LegalAgreementsProjector::REVISIONS_SECTION) {
             self::assertSame(
@@ -157,10 +151,7 @@ final class ProfileAgreementsPageTest extends IntegrationTestCase
             );
             self::assertArrayNotHasKey(LegalAgreementsProjector::TEXTS_SECTION, $sections);
         }
-        self::assertSame(
-            LegalAgreementsGroup::forUser($this->userId),
-            $legalMembership,
-        );
+        self::assertNull($legalMembership);
     }
 
     public function testAgreementsPageUsesOwnerMemoryOnRepeatAndKeepsStatusAndTextsPaired(): void
@@ -194,16 +185,25 @@ final class ProfileAgreementsPageTest extends IntegrationTestCase
         self::assertSame($first[LegalAgreementsProjector::TEXTS_SECTION], $second[LegalAgreementsProjector::TEXTS_SECTION]);
     }
 
-    public function testBrowserContextObservesLegalAcceptanceFactsForActiveAgreementsOwner(): void
+    /** @return iterable<string, array{string}> Legal profile pages that observe acceptance facts */
+    public static function legalPages(): iterable
+    {
+        yield 'agreements' => [ProfileAgreementsPage::PAGE];
+        yield 'history' => [ProfileAgreementsHistoryPage::PAGE];
+    }
+
+    /** @param string $page Subscribed legal profile page */
+    #[DataProvider('legalPages')]
+    public function testBrowserContextObservesLegalAcceptanceFactsForActiveOwner(string $page): void
     {
         $foreignUserId = (int)Hilos::$db->users->actions->createWithName('Foreign agreements owner')->id;
-        $this->bindAgreementsSubscription(self::ACCEPT_KEY, $this->userId);
+        $this->bindPersonalSubscription($page, $this->userId);
 
         $resends = 0;
         $resender = $this->createMock(PageResender::class);
         $resender->method('resendPage')->willReturnCallback(
-            static function (string $page, string $acceptKey) use (&$resends): PageResendOutcome {
-                self::assertSame(ProfileAgreementsPage::PAGE, $page);
+            static function (string $resendingPage, string $acceptKey) use ($page, &$resends): PageResendOutcome {
+                self::assertSame($page, $resendingPage);
                 self::assertSame(self::ACCEPT_KEY, $acceptKey);
                 $resends++;
 
@@ -243,13 +243,13 @@ final class ProfileAgreementsPageTest extends IntegrationTestCase
         self::assertSame([], Hilos::$browser->flushToSignalRouter());
         self::assertSame(4, $resends);
 
-        // Non-legal DB facts and RT facts do not trigger an agreements resend.
+        // Other DB sources and RT facts leave the count unchanged.
         Hilos::$browser->record(SourceChange::dbUpdated(HilosDbContext::users, (string)$this->userId, ['name' => 'Renamed']));
         Hilos::$browser->record(SourceChange::rtUpdated(ChatRtContext::connections, self::ACCEPT_KEY, ['userId' => $this->userId]));
         self::assertSame([], Hilos::$browser->flushToSignalRouter());
         self::assertSame(4, $resends);
 
-        // A frozen account can still receive live agreements resends (OPEN_WHILE_FROZEN).
+        // A frozen account can still receive live resends (OPEN_WHILE_FROZEN).
         TruthSourceRegistry::register(HilosDbContext::legalAcceptances, TruthSourceKeys::all(), self::TEST_AGENT);
         TruthSourceRegistry::register(HilosDbContext::settings, TruthSourceKeys::all(), self::TEST_AGENT);
         $refusalSetting = Hilos::$db->settings[LegalSettings::REFUSAL_KEY] ?? null;
@@ -269,22 +269,18 @@ final class ProfileAgreementsPageTest extends IntegrationTestCase
         self::assertSame(5, $resends);
 
         // Another profile page does not observe legalAcceptances through this hook.
-        Hilos::$sr->subscribeToPage(
-            ProfileAgreementsHistoryPage::PAGE,
-            new WebSocketPageSubscribeSignalDTO(self::ACCEPT_KEY, ProfileAgreementsHistoryPage::PAGE),
-        );
-        Hilos::$sr->bindPageAgent(self::ACCEPT_KEY, ProfileAgreementsHistoryPage::PAGE, AgentType::CHAT, null);
+        $this->bindPersonalSubscription(ProfilePage::PAGE, $this->userId);
         Hilos::$browser->record(SourceChange::dbCreated(HilosDbContext::legalAcceptances, '8', ['user_id' => $this->userId]));
         self::assertSame([], Hilos::$browser->flushToSignalRouter());
         self::assertSame(5, $resends);
 
         // A subscription served by another owner or a connection switched to another user is ignored.
-        $this->bindAgreementsSubscription(self::ACCEPT_KEY, $foreignUserId);
+        $this->bindPersonalSubscription($page, $foreignUserId);
         Hilos::$browser->record(SourceChange::dbCreated(HilosDbContext::legalAcceptances, '9', ['user_id' => $this->userId]));
         self::assertSame([], Hilos::$browser->flushToSignalRouter());
         self::assertSame(5, $resends);
 
-        $this->bindAgreementsSubscription(self::ACCEPT_KEY, $this->userId);
+        $this->bindPersonalSubscription($page, $this->userId);
         RtStaleness::mark(ChatRtContext::connections, [self::ACCEPT_KEY], 1.0);
         Hilos::$browser->record(SourceChange::dbCreated(HilosDbContext::legalAcceptances, '10', ['user_id' => $this->userId]));
         self::assertSame([], Hilos::$browser->flushToSignalRouter());
@@ -299,7 +295,7 @@ final class ProfileAgreementsPageTest extends IntegrationTestCase
 
     public function testTextAndComparisonRepliesUseTheDeclaredCatalog(): void
     {
-        $page = new ProfileAgreementsHistoryPage(new ChatAgent());
+        $page = new ProfileAgreementsHistoryPage(new UserAgent((string)$this->userId));
         $text = $page->onAction(self::ACCEPT_KEY, HilosSignalConstants::HILOS_LEGAL_REVISION_TEXT,
             LegalRevisionTextActionDTO::fromArray(['document' => 'terms', 'revisionId' => '2026-09-27']));
         self::assertInstanceOf(LegalRevisionTextReplyDTO::class, $text);
@@ -323,22 +319,31 @@ final class ProfileAgreementsPageTest extends IntegrationTestCase
     {
         $this->expectException(ValidationException::class);
         $this->expectExceptionMessage('The first revision has nothing to compare with');
-        new ProfileAgreementsHistoryPage(new ChatAgent())->onAction(self::ACCEPT_KEY, HilosSignalConstants::HILOS_LEGAL_REVISION_CHANGES,
-            new LegalRevisionChangesActionDTO('terms', '2026-09-17'));
+        new ProfileAgreementsHistoryPage(new UserAgent((string)$this->userId))->onAction(
+            self::ACCEPT_KEY,
+            HilosSignalConstants::HILOS_LEGAL_REVISION_CHANGES,
+            new LegalRevisionChangesActionDTO('terms', '2026-09-17'),
+        );
     }
 
     public function testAnUnknownDocumentIsUserInputNotACatalogFault(): void
     {
         $this->expectException(ValidationException::class);
-        new ProfileAgreementsHistoryPage(new ChatAgent())->onAction(self::ACCEPT_KEY, HilosSignalConstants::HILOS_LEGAL_REVISION_TEXT,
-            new LegalRevisionTextActionDTO('unknown', '2026-09-17'));
+        new ProfileAgreementsHistoryPage(new UserAgent((string)$this->userId))->onAction(
+            self::ACCEPT_KEY,
+            HilosSignalConstants::HILOS_LEGAL_REVISION_TEXT,
+            new LegalRevisionTextActionDTO('unknown', '2026-09-17'),
+        );
     }
 
     public function testAnUnknownRevisionIsUserInputNotACatalogFault(): void
     {
         $this->expectException(ValidationException::class);
-        new ProfileAgreementsHistoryPage(new ChatAgent())->onAction(self::ACCEPT_KEY, HilosSignalConstants::HILOS_LEGAL_REVISION_TEXT,
-            new LegalRevisionTextActionDTO('terms', 'unknown'));
+        new ProfileAgreementsHistoryPage(new UserAgent((string)$this->userId))->onAction(
+            self::ACCEPT_KEY,
+            HilosSignalConstants::HILOS_LEGAL_REVISION_TEXT,
+            new LegalRevisionTextActionDTO('terms', 'unknown'),
+        );
     }
 
     public function testAnIncompleteActionPayloadIsRefused(): void
@@ -353,7 +358,7 @@ final class ProfileAgreementsPageTest extends IntegrationTestCase
      */
     private function subscribeAgreements(UserAgent $agent): array
     {
-        $this->bindAgreementsSubscription(self::ACCEPT_KEY, $this->userId);
+        $this->bindPersonalSubscription(ProfileAgreementsPage::PAGE, $this->userId);
         ExecutionContext::run(new ExecutionFrame(acceptKey: self::ACCEPT_KEY), static function () use ($agent): void {
             new ProfileAgreementsPage($agent)->onSubscribe(self::ACCEPT_KEY, new PageRouteParams([]));
         });
@@ -385,15 +390,12 @@ final class ProfileAgreementsPageTest extends IntegrationTestCase
     }
 
     /**
-     * @param string $acceptKey Connection key
-     * @param int $ownerUserId User id bound as serving owner of the agreements subscription
+     * @param string $page Subscribed profile page
+     * @param int $ownerUserId User id bound as serving owner of the subscription
      */
-    private function bindAgreementsSubscription(string $acceptKey, int $ownerUserId): void
+    private function bindPersonalSubscription(string $page, int $ownerUserId): void
     {
-        Hilos::$sr->subscribeToPage(
-            ProfileAgreementsPage::PAGE,
-            new WebSocketPageSubscribeSignalDTO($acceptKey, ProfileAgreementsPage::PAGE),
-        );
-        Hilos::$sr->bindPageAgent($acceptKey, ProfileAgreementsPage::PAGE, HilosAgentType::HILOS_USER, (string)$ownerUserId);
+        Hilos::$sr->subscribeToPage($page, new WebSocketPageSubscribeSignalDTO(self::ACCEPT_KEY, $page));
+        Hilos::$sr->bindPageAgent(self::ACCEPT_KEY, $page, HilosAgentType::HILOS_USER, (string)$ownerUserId);
     }
 }

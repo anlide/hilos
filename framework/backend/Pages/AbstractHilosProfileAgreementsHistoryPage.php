@@ -8,6 +8,7 @@ use Hilos\Core\Browser\Config\BrowserConfigKey;
 use Hilos\Constants\HilosPageConstants;
 use Hilos\Constants\HilosSignalConstants;
 use Hilos\Core\Exception\InvalidArgumentException;
+use Hilos\Core\Exception\InvalidJsonException;
 use Hilos\Core\Page\DTO\PagePayload;
 use Hilos\Core\Page\PageRouteParams;
 use Hilos\Database\Context\HilosDbContext;
@@ -21,6 +22,7 @@ use Hilos\Core\Router\Exception\InvalidActionPayloadException;
 use Hilos\Core\Exception\ValidationException;
 use Hilos\Core\Router\DTO\ActionPayloadDTO;
 use Hilos\Core\Router\DTO\ActionReplyDTO;
+use Hilos\Legal\Exception\LegalException;
 use Hilos\Legal\Exception\UnknownRevisionException;
 use Hilos\Legal\LegalCatalogResolver;
 use Hilos\Legal\LegalDocument;
@@ -30,6 +32,7 @@ use Hilos\Pages\Legal\DTO\LegalRevisionTextActionDTO;
 use Hilos\Pages\Legal\DTO\LegalRevisionChangesActionDTO;
 use Hilos\Pages\Legal\DTO\LegalRevisionTextReplyDTO;
 use Hilos\Pages\Legal\DTO\LegalRevisionChangesReplyDTO;
+use Hilos\Users\Agent\AbstractUserAgent;
 
 /** Authenticated personal legal revision history (HIL-498). */
 abstract class AbstractHilosProfileAgreementsHistoryPage extends AbstractHilosProfileSectionPage
@@ -87,10 +90,15 @@ abstract class AbstractHilosProfileAgreementsHistoryPage extends AbstractHilosPr
     }
 
     /**
+     * The person's agent supplies the complete acceptance list, including an empty one.
+     * An admission refusal propagates to the page response builder.
+     *
      * @param string $acceptKey Subscribing connection
      * @param PageRouteParams $params Route parameters, unused
-     * @return ?PagePayload Personal state and the page's legal section
-     * @throws HilosException When the catalog, text or acceptance read fails
+     * @return ?PagePayload Personal acceptance state and shared revision catalog, or null for a guest
+     * @throws InvalidJsonException When the owner's saved merge proofs cannot be decoded
+     * @throws LegalException When the revision catalog is invalid
+     * @throws HilosException When the owner refuses admission or the catalog or acceptance lookup fails
      */
     protected function buildProfilePagePayload(string $acceptKey, PageRouteParams $params): ?PagePayload
     {
@@ -98,9 +106,14 @@ abstract class AbstractHilosProfileAgreementsHistoryPage extends AbstractHilosPr
         if ($userId === null) {
             return null;
         }
+        $today = LegalStandingResolver::today();
+        $acceptances = $this->agent instanceof AbstractUserAgent ? $this->agent->profileLegalAcceptances($userId) : null;
+        $agreements = $acceptances === null
+            ? LegalAgreementsProjector::stateFor($userId, $today)
+            : LegalAgreementsProjector::stateFromAcceptances($acceptances, $today);
 
         return new PagePayload(data: [
-            LegalAgreementsProjector::SECTION => LegalAgreementsProjector::stateFor($userId, LegalStandingResolver::today())->toArray(),
+            LegalAgreementsProjector::SECTION => $agreements->toArray(),
             LegalAgreementsProjector::REVISIONS_SECTION => LegalAgreementsProjector::revisions(),
         ]);
     }

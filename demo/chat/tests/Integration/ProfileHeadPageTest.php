@@ -80,6 +80,7 @@ final class ProfileHeadPageTest extends IntegrationTestCase
         ProfileSignInPage::class,
         ProfileSessionsPage::class,
         ProfileAgreementsPage::class,
+        ProfileAgreementsHistoryPage::class,
         ProfileDataPage::class,
     ];
 
@@ -214,7 +215,7 @@ final class ProfileHeadPageTest extends IntegrationTestCase
             self::assertNotContains(LegalAgreementsGroup::forUser($this->userId), $this->joins);
         } elseif ($pageClass === ProfileAgreementsHistoryPage::class) {
             self::assertArrayHasKey(LegalAgreementsProjector::REVISIONS_SECTION, $data);
-            self::assertContains(LegalAgreementsGroup::forUser($this->userId), $this->joins);
+            self::assertNotContains(LegalAgreementsGroup::forUser($this->userId), $this->joins);
         } elseif ($pageClass === ProfileDataPage::class) {
             self::assertArrayHasKey(DataExportStateProjector::SECTION, $data);
             self::assertContains(DataExportGroup::forUser($this->userId), $this->joins);

@@ -6,6 +6,7 @@ namespace Demo\Chat\Browser;
 
 use Demo\Chat\Core\Router\DTO\SelfConnectionSignalData;
 use Demo\Chat\Hilos;
+use Demo\Chat\Pages\Hilos\ProfileAgreementsHistoryPage;
 use Demo\Chat\Pages\Hilos\ProfileAgreementsPage;
 use Demo\Chat\Tables\ChatTableContext;
 use Hilos\Constants\HilosAgentType;
@@ -133,19 +134,19 @@ final class ChatBrowserContext extends BrowserContext
     }
 
     /**
-     * Re-sends the personal legal agreements page when a legal acceptance fact may change its owner's state.
+     * Refreshes the agreements or revision history page when an acceptance fact may change its owner's state.
      *
      * @param string $page Page name from the subscription mirror
      * @param string $acceptKey Subscriber connection whose session and serving agent must agree
      * @param SourceChange $change Grouped DB or RT fact
-     * @return bool Whether the agreements page needs a new full answer
+     * @return bool Whether the page needs a new full answer
      * @throws RtActionsStateCollectionNullException When runtime connection state is unavailable
      * @throws RtCollectionNotReadableException When the runtime connections collection is unreadable
      */
     protected function observesOwnPageChange(string $page, string $acceptKey, SourceChange $change): bool
     {
         if (
-            $page !== ProfileAgreementsPage::PAGE
+            ($page !== ProfileAgreementsPage::PAGE && $page !== ProfileAgreementsHistoryPage::PAGE)
             || !$change->isDb()
             || $change->sourceKey !== HilosDbContext::legalAcceptances
         ) {

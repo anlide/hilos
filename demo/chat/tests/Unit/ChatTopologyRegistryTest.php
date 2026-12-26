@@ -1516,10 +1516,10 @@ final class ChatTopologyRegistryTest extends TestCase
     }
 
     /**
-     * The five indexed profile pages name the person behind the connection, and the Daemon environment pages
+     * The indexed profile pages name the person behind the connection, and the Daemon environment pages
      * name the node whose replica serves them.
      */
-    public function testOnlyOverviewSignInSessionsAgreementsDataAndDaemonEnvironmentPagesNameAnInstance(): void
+    public function testOnlyListedProfileAndDaemonEnvironmentPagesNameAnInstance(): void
     {
         $routes = Hilos::getPageAgentIndexRoutes();
         $this->assertSame(
@@ -1530,6 +1530,7 @@ final class ChatTopologyRegistryTest extends TestCase
                 DaemonEnvPage::PAGE,
                 DaemonEnvOrphansPage::PAGE,
                 ProfileAgreementsPage::PAGE,
+                ProfileAgreementsHistoryPage::PAGE,
                 ProfileDataPage::PAGE,
             ],
             array_keys($routes),
@@ -1540,6 +1541,7 @@ final class ChatTopologyRegistryTest extends TestCase
             ProfileSignInPage::PAGE,
             ProfileSessionsPage::PAGE,
             ProfileAgreementsPage::PAGE,
+            ProfileAgreementsHistoryPage::PAGE,
             ProfileDataPage::PAGE,
         ] as $page) {
             $this->assertSame(HilosAgentType::HILOS_USER, Hilos::getPageRoutes()[$page]);
@@ -2168,8 +2170,8 @@ final class ChatTopologyRegistryTest extends TestCase
             HilosSignalConstants::SECURITY_STEP_UP_OPERATION_SET => AgentType::HILOS_INDEX,
             HilosSignalConstants::LEGAL_ACCEPTANCES_EXPORT => AgentType::HILOS_LEGAL,
             HilosSignalConstants::LEGAL_SETTING_SET => AgentType::HILOS_LEGAL,
-            HilosSignalConstants::HILOS_LEGAL_REVISION_TEXT => AgentType::CHAT,
-            HilosSignalConstants::HILOS_LEGAL_REVISION_CHANGES => AgentType::CHAT,
+            HilosSignalConstants::HILOS_LEGAL_REVISION_TEXT => HilosAgentType::HILOS_USER,
+            HilosSignalConstants::HILOS_LEGAL_REVISION_CHANGES => HilosAgentType::HILOS_USER,
             HilosSignalConstants::SECURITY_OAUTH_REDIRECT_SET => AgentType::HILOS_INDEX,
             HilosSignalConstants::SECURITY_OAUTH_REDIRECT_RESET => AgentType::HILOS_INDEX,
             HilosSignalConstants::SECURITY_OAUTH_PROVIDER_SET => AgentType::HILOS_INDEX,

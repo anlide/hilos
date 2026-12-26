@@ -17,6 +17,7 @@ use Demo\Chat\Core\Router\DTO\SelfConnectionSignalData;
 use Demo\Chat\Database\ChatDbContext;
 use Demo\Chat\Files\ChatAttachmentUploadTarget;
 use Demo\Chat\Hilos;
+use Demo\Chat\Pages\Hilos\ProfileAgreementsHistoryPage;
 use Demo\Chat\Pages\Hilos\ProfileAgreementsPage;
 use Demo\Chat\Pages\Hilos\ProfileDataPage;
 use Demo\Chat\Pages\Hilos\ProfilePage;
@@ -2164,6 +2165,134 @@ final class ChatProfilePageOwnerIntegrationTest extends ChatProfilePageOwnerEnvi
         $this->assertRefusedGuest(ProfileAgreementsPage::PAGE);
     }
 
+    public function testRevisionHistoryResendsToActiveOwnerTabsAndReusesRebuiltMemory(): void
+    {
+        $page = ProfileAgreementsHistoryPage::PAGE;
+        $userId = self::person('Alex');
+        $otherUserId = self::person('Robin');
+        $oldMark = ['revisionId' => '2026-09-27', 'acceptedAt' => 1767312000000];
+        $otherMark = ['revisionId' => '2026-09-17', 'acceptedAt' => 1767225600000];
+        self::seedLegalAcceptance($userId, LegalDocument::TERMS, $oldMark['revisionId'], $oldMark['acceptedAt']);
+        self::seedLegalAcceptance($otherUserId, LegalDocument::TERMS, $otherMark['revisionId'], $otherMark['acceptedAt']);
+
+        $this->connect(self::FIRST, $userId);
+        $this->connect(self::SECOND, $userId);
+        $this->connect(self::EXTRA_TAB, $userId);
+        $this->connect(self::FOREIGN_TAB, $otherUserId);
+        $owner = $this->startOwner($userId, $page);
+        $otherOwner = $this->startOwner($otherUserId, $page);
+        $library = $this->startOwner(null, $page);
+        $this->takeFrames();
+
+        $this->subscribe($owner, self::FIRST, $page);
+        $initial = $this->takeFrames();
+        self::assertSame([self::FIRST], array_keys($initial));
+        self::assertSame([self::FIRST => [SecondFactorGroup::forUser($userId)]], $this->joins);
+        $history = self::revisionHistory($initial[self::FIRST]);
+        $catalog = $history[LegalAgreementsProjector::REVISIONS_SECTION];
+        self::assertSame(LegalAgreementsProjector::revisions(), $catalog);
+        self::assertSame([[$oldMark], []], array_column($history[LegalAgreementsProjector::SECTION]['documents'], 'accepted'));
+
+        self::assertSame(0, self::selectsOf(fn () => $this->subscribe($owner, self::SECOND, $page)));
+        $repeat = $this->takeFrames();
+        self::assertSame([self::SECOND], array_keys($repeat));
+        self::assertSame($history, self::revisionHistory($repeat[self::SECOND]));
+
+        $this->subscribe($owner, self::EXTRA_TAB, $page);
+        self::assertSame([self::EXTRA_TAB], array_keys($this->takeFrames()));
+        $this->unsubscribe($owner, self::EXTRA_TAB, $page);
+        self::assertNull(Hilos::$sr->pageSubscription(self::EXTRA_TAB));
+        $this->subscribe($otherOwner, self::FOREIGN_TAB, $page);
+        $other = $this->takeFrames();
+        self::assertSame([self::FOREIGN_TAB], array_keys($other));
+        $otherHistory = self::revisionHistory($other[self::FOREIGN_TAB]);
+        self::assertSame($catalog, $otherHistory[LegalAgreementsProjector::REVISIONS_SECTION]);
+        self::assertSame([[$otherMark], []], array_column($otherHistory[LegalAgreementsProjector::SECTION]['documents'], 'accepted'));
+
+        $libraryAgent = $this->agents->getAgent($library);
+        self::assertInstanceOf(UsersLibraryAgent::class, $libraryAgent);
+        ExecutionContext::run(
+            new ExecutionFrame(agentId: $library, acceptKey: self::FIRST),
+            static fn () => $libraryAgent->onAgentAction(
+                self::FIRST,
+                HilosSignalConstants::HILOS_LEGAL_ACCEPT,
+                new LegalAcceptActionDTO([LegalDocument::TERMS->value => '2026-10-01']),
+            ),
+        );
+        self::assertSame([], $this->takeFrames());
+        $accepted = Hilos::$db->legalAcceptances->findOne($userId, LegalDocument::TERMS, '2026-10-01');
+        self::assertNotNull($accepted);
+        self::assertNotNull($accepted->id);
+        $newMark = ['revisionId' => '2026-10-01', 'acceptedAt' => $accepted->acceptedAt];
+
+        // Deliver the committed acceptance to this worker and flush its open pages.
+        $this->hearLegalAcceptanceCreated($accepted->id, $userId, LegalDocument::TERMS->value, '2026-10-01', $accepted->acceptedAt);
+        $updated = $this->takeFrames();
+        self::assertSame([self::FIRST, self::SECOND], array_keys($updated));
+        foreach ($updated as $frame) {
+            $updatedHistory = self::revisionHistory($frame);
+            $documents = $updatedHistory[LegalAgreementsProjector::SECTION]['documents'];
+            self::assertSame($catalog, $updatedHistory[LegalAgreementsProjector::REVISIONS_SECTION]);
+            self::assertSame([[$oldMark, $newMark], []], array_column($documents, 'accepted'));
+            self::assertSame('2026-10-01', $documents[0]['held']['revisionId']);
+        }
+
+        self::assertSame(0, self::selectsOf(fn () => $this->subscribe($owner, self::EXTRA_TAB, $page)));
+        $reopened = $this->takeFrames();
+        self::assertSame([self::EXTRA_TAB], array_keys($reopened));
+        self::assertSame(self::revisionHistory($updated[self::FIRST]), self::revisionHistory($reopened[self::EXTRA_TAB]));
+    }
+
+    public function testRevisionHistoryFollowsTheSignedInPersonAndStaysOpenWhileFrozen(): void
+    {
+        $page = ProfileAgreementsHistoryPage::PAGE;
+        $frozenUser = self::person('Alex');
+        $otherUser = self::person('Robin');
+        $frozenMark = ['revisionId' => '2026-09-17', 'acceptedAt' => 1767225600000];
+        $termsMark = ['revisionId' => '2026-10-01', 'acceptedAt' => 1767398400000];
+        $privacyMark = ['revisionId' => '2026-12-22', 'acceptedAt' => 1767398400000];
+        self::seedLegalAcceptance($frozenUser, LegalDocument::TERMS, $frozenMark['revisionId'], $frozenMark['acceptedAt']);
+        self::seedLegalAcceptance($otherUser, LegalDocument::TERMS, $termsMark['revisionId'], $termsMark['acceptedAt']);
+        self::seedLegalAcceptance($otherUser, LegalDocument::PRIVACY, $privacyMark['revisionId'], $privacyMark['acceptedAt']);
+        self::assertTrue(AccountStandingResolver::isFrozen($frozenUser));
+        self::assertFalse(AccountStandingResolver::isFrozen($otherUser));
+
+        $this->connect(self::FIRST, null);
+        $library = $this->startOwner(null, $page);
+        $this->takeFrames();
+        $this->subscribe($library, self::FIRST, $page);
+        $this->assertRefusedGuest($page);
+
+        $ofFrozen = $this->startOwner($frozenUser, $page);
+        $ofOther = $this->startOwner($otherUser, $page);
+        $this->takeFrames();
+        $this->bindFirst($frozenUser);
+        $this->handoff($library, $ofFrozen, $page);
+        $frozen = $this->takeFrames();
+        self::assertSame([self::FIRST], array_keys($frozen));
+        self::assertSame([self::FIRST => [SecondFactorGroup::forUser($frozenUser)]], $this->joins);
+        $this->assertServedBy(HilosAgentType::HILOS_USER, (string)$frozenUser, $page);
+        $frozenHistory = self::revisionHistory($frozen[self::FIRST]);
+        $frozenDocuments = $frozenHistory[LegalAgreementsProjector::SECTION]['documents'];
+        self::assertSame(['lapsed', 'none'], array_column($frozenDocuments, 'standing'));
+        self::assertSame([[$frozenMark], []], array_column($frozenDocuments, 'accepted'));
+
+        $this->bindFirst($otherUser);
+        $this->handoff($ofFrozen, $ofOther, $page);
+        $other = $this->takeFrames();
+        self::assertSame([self::FIRST], array_keys($other));
+        self::assertSame([self::FIRST => [SecondFactorGroup::forUser($otherUser)]], $this->joins);
+        $this->assertServedBy(HilosAgentType::HILOS_USER, (string)$otherUser, $page);
+        $otherHistory = self::revisionHistory($other[self::FIRST]);
+        $otherDocuments = $otherHistory[LegalAgreementsProjector::SECTION]['documents'];
+        self::assertSame([[$termsMark], [$privacyMark]], array_column($otherDocuments, 'accepted'));
+        self::assertSame($frozenHistory[LegalAgreementsProjector::REVISIONS_SECTION], $otherHistory[LegalAgreementsProjector::REVISIONS_SECTION]);
+
+        $this->bindFirst(null);
+        $this->handoff($ofOther, $library, $page);
+        $this->assertRefusedGuest($page);
+    }
+
     /** @param int $userId Person whose confirmed email supplies a sign-in proof method */
     private function createSignInProofIdentity(int $userId): void
     {
@@ -2531,6 +2660,26 @@ final class ChatProfilePageOwnerIntegrationTest extends ChatProfilePageOwnerEnvi
         self::assertSame(ProfileAgreementsPage::PAGE, $frame->pageKey);
 
         return PageResponseSignalData::fromArray($frame->toArray())->payload;
+    }
+
+    /**
+     * @param PageResponseSignalData|PageSubscriptionErrorSignalData $frame Frame a tab was sent
+     * @return array<string, mixed> Agreement state and revision catalog from a complete History answer
+     */
+    private static function revisionHistory(PageResponseSignalData|PageSubscriptionErrorSignalData $frame): array
+    {
+        self::assertInstanceOf(PageResponseSignalData::class, $frame);
+        self::assertSame(ProfileAgreementsHistoryPage::PAGE, $frame->pageKey);
+        $payload = PageResponseSignalData::fromArray($frame->toArray())->payload;
+        self::assertArrayHasKey(PageCatalogConstants::WIRE_PAGE_HEAD_OWNER, $payload->data);
+        self::assertArrayHasKey(ProfileAgreementsHistoryPage::SECOND_FACTOR_SECTION, $payload->data);
+        self::assertArrayHasKey(HilosProfileIdentitiesBrowserList::LIST, $payload->lists);
+        self::assertArrayNotHasKey(LegalAgreementsProjector::TEXTS_SECTION, $payload->data);
+
+        return [
+            LegalAgreementsProjector::SECTION => $payload->data[LegalAgreementsProjector::SECTION],
+            LegalAgreementsProjector::REVISIONS_SECTION => $payload->data[LegalAgreementsProjector::REVISIONS_SECTION],
+        ];
     }
 
     /**

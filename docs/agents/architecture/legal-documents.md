@@ -287,22 +287,24 @@ The authenticated revision-history page supplies `legalAgreements` plus
 replies when a person opens a dialog. All three SDK layers use the same core
 schemas and reader; a closed or superseded dialog ignores a late reply.
 
-In chat, `/profile/agreements` (`ProfileAgreementsPage`) is served by the
-person's own agent (`hilos_user` / `SESSION_USER`, with `hilos_users_library`
-as the guest fallback, HIL-2707). On each reply it reads the person's
-acceptances once from the owner's profile memory
-(`AbstractUserAgent::profileLegalAcceptances()`) and projects both
-`legalAgreements` and `legalAgreementTexts` against the current catalog and one
-`LegalStandingResolver::today()` date
-(`LegalAgreementsProjector::stateFromAcceptances()` and
-`textsFromAcceptances()`), failing the page whole on an admission refusal with
-no fallback DB read. It overrides `onProfileSubscribeAfterResponse()` to leave
-`LegalAgreementsGroup` unjoined (while still inheriting `SecondFactorGroup`
-from `AbstractHilosProfileSectionPage`), and
-`ChatBrowserContext::observesOwnPageChange()` watches committed DB-sync facts
-on `legalAcceptances` for that subscribed owner (or clear/unscoped facts) so
-`BrowserContext` re-sends a complete `page_response` after the DB-sync update
-and `UserProfileMemory` completeness reset.
+In chat, `/profile/agreements` (HIL-2707) and `/profile/agreements/history`
+(HIL-2708) are served by the person's own agent (`hilos_user` /
+`SESSION_USER`, with `hilos_users_library` as the guest fallback). Each reply
+reads the complete acceptance set once through
+`AbstractUserAgent::profileLegalAcceptances()` and projects `legalAgreements`
+against the current catalog and one `LegalStandingResolver::today()` date.
+An admission refusal fails the whole reply. Agreements uses the same rows
+and date to build `legalAgreementTexts`. Revision history pairs the person's
+marks with the shared `legalRevisions` catalog. The history tab's live
+subscription routes its text and comparison requests to the serving agent.
+
+Both chat pages leave `LegalAgreementsGroup` unjoined and inherit the common
+second-factor subscription. `ChatBrowserContext::observesOwnPageChange()`
+watches applied `legalAcceptances` facts for the current subscribed owner,
+including facts naming that owner in the previous row, collection clears
+and facts with no named owner. `BrowserContext` re-sends one complete
+`page_response` per affected active tab in the flush. The owner reloads the
+acceptances when the change invalidates their completeness in memory.
 
 In the other demos' `/profile/agreements`, the shared-agent path keeps
 `LegalAgreementsProjector::stateFor()` and `textsFor()` and joins
@@ -311,13 +313,10 @@ views. On those shared-agent agreements pages, a changed held or current
 revision asks for a fresh answer of that same page subscription; the previous
 state/text pair stays together until that complete answer arrives, so a
 lightweight group frame cannot relabel old clauses as the text of a newly
-accepted revision. `/profile/agreements/history` (as well as the public
-`/terms`, `/privacy` and their history pages) likewise keeps its existing
-collection-backed projector calls (`stateFor()`, plus `revisions()` on profile
-history or `terms()`/`privacy()` on the public pages) and joins
-`LegalAgreementsGroup` after the answer. The history page's lightweight
-`legalAgreements` state updates from the group; revision text and comparison
-remain on-demand replies.
+accepted revision. The other demos' `/profile/agreements/history` also uses
+`stateFor()` alongside the shared `revisions()` catalog and updates the
+marks through the group. The public `/terms`, `/privacy` and their history
+pages keep their collection-backed reads and group updates.
 Records naming undeclared revisions are omitted from the public projection.
 A project with no catalog receives `documents: []`.
 

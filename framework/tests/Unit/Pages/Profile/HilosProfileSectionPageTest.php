@@ -28,6 +28,7 @@ use Hilos\Legal\LegalDocument;
 use Hilos\Legal\LegalRevision;
 use Hilos\Legal\LegalSignificance;
 use Hilos\Legal\LegalStanding;
+use Hilos\Legal\LegalWire;
 use Hilos\Pages\AbstractHilosProfileAgreementsHistoryPage;
 use Hilos\Pages\AbstractHilosProfileAgreementsPage;
 use Hilos\Pages\AbstractHilosProfileDataPage;
@@ -213,6 +214,128 @@ final class HilosProfileSectionPageTest extends TestCase
             Hilos::resetBrowser();
         }
     }
+
+    /** History pairs one complete owner read per answer with the ordered catalog and keeps the shared collection path. */
+    public function testProfileAgreementsHistoryReadsOwnerAcceptancesOnceAndKeepsSharedFallback(): void
+    {
+        $previousBrowser = Hilos::$browser;
+        $previousApp = Hilos::appClass();
+        $previousDb = Hilos::$db;
+        try {
+            $browser = $this->createMock(BrowserContext::class);
+            $browser->method('resolveActionUserId')->with('tab')->willReturn(41);
+            ProfileAgreementsHistoryTestHilos::initBrowser($browser);
+            Hilos::$db = null;
+
+            $acceptances = [];
+            foreach ([
+                [LegalDocument::TERMS, 'first', 1_767_312_000_000],
+                [LegalDocument::PRIVACY, 'first', 1_767_398_400_000],
+                [LegalDocument::TERMS, 'second', 1_770_076_800_000],
+                [LegalDocument::TERMS, 'undeclared', 1_770_163_200_000],
+            ] as $id => [$document, $revisionId, $acceptedAt]) {
+                $entity = new EntityLegalAcceptance();
+                $entity->id = $id + 1;
+                $entity->user_id = 41;
+                $entity->document = $document->value;
+                $entity->revision_id = $revisionId;
+                $entity->accepted_at = $acceptedAt;
+                $acceptances[] = new LegalAcceptance(ObjectLegalAcceptance::fromEntity($entity));
+            }
+
+            $catalog = ProfileAgreementsHistoryTestCatalog::revisions();
+            [$firstTerms, $secondTerms, $currentTerms] = array_map(LegalWire::revision(...), $catalog['terms']);
+            $currentPrivacy = LegalWire::revision($catalog['privacy'][0]);
+            $expectedRevisions = ['documents' => [
+                ['document' => 'terms', 'revisions' => [
+                    [...$firstTerms, 'origin' => 'first', 'previousSetVersion' => null],
+                    [...$secondTerms, 'origin' => 'project', 'previousSetVersion' => 1],
+                    [...$currentTerms, 'origin' => 'project', 'previousSetVersion' => 1],
+                ]],
+                ['document' => 'privacy', 'revisions' => [
+                    [...$currentPrivacy, 'origin' => 'first', 'previousSetVersion' => null],
+                ]],
+            ]];
+            $expected = [
+                'legalAgreements' => ['documents' => [
+                    [
+                        'document' => 'terms',
+                        'current' => $currentTerms,
+                        'held' => $secondTerms,
+                        'acceptedAt' => 1_770_076_800_000,
+                        'accepted' => [
+                            ['revisionId' => 'first', 'acceptedAt' => 1_767_312_000_000],
+                            ['revisionId' => 'second', 'acceptedAt' => 1_770_076_800_000],
+                        ],
+                        'standing' => 'covered',
+                        'deadline' => null,
+                    ],
+                    [
+                        'document' => 'privacy',
+                        'current' => $currentPrivacy,
+                        'held' => $currentPrivacy,
+                        'acceptedAt' => 1_767_398_400_000,
+                        'accepted' => [['revisionId' => 'first', 'acceptedAt' => 1_767_398_400_000]],
+                        'standing' => 'covered',
+                        'deadline' => null,
+                    ],
+                ]],
+                'legalRevisions' => $expectedRevisions,
+            ];
+
+            $owner = new ProfileAgreementsTestUserAgent('41', $acceptances);
+            $page = new ProfileAgreementsHistoryTestPage($owner);
+            self::assertSame($expected, $page->profilePayload('tab')?->data);
+            self::assertSame([41], $owner->askedUsers);
+            self::assertSame($expected, $page->profilePayload('tab')?->data);
+            self::assertSame([41, 41], $owner->askedUsers);
+
+            $emptyOwner = new ProfileAgreementsTestUserAgent('41', []);
+            $emptyPayload = new ProfileAgreementsHistoryTestPage($emptyOwner)->profilePayload('tab');
+            self::assertNotNull($emptyPayload);
+            self::assertSame([41], $emptyOwner->askedUsers);
+            self::assertSame($expectedRevisions, $emptyPayload->data['legalRevisions']);
+            self::assertSame([[], []], array_column($emptyPayload->data['legalAgreements']['documents'], 'accepted'));
+            self::assertSame([null, null], array_column($emptyPayload->data['legalAgreements']['documents'], 'held'));
+
+            $refusal = new ValidationException('Merged account');
+            $refusingOwner = new ProfileAgreementsTestUserAgent('41', [], $refusal);
+            try {
+                new ProfileAgreementsHistoryTestPage($refusingOwner)->profilePayload('tab');
+                self::fail('Owner refusal must propagate without DB fallback');
+            } catch (ValidationException $failure) {
+                self::assertSame($refusal, $failure);
+            }
+            self::assertSame([41], $refusingOwner->askedUsers);
+
+            Hilos::initBrowser($browser);
+            self::assertSame([
+                'legalAgreements' => ['documents' => []],
+                'legalRevisions' => ['documents' => []],
+            ], $page->profilePayload('tab')?->data);
+            self::assertSame([41, 41, 41], $owner->askedUsers);
+
+            $collection = $this->createPartialMock(LegalAcceptances::class, ['ofUser']);
+            $set = $collection::initEmpty();
+            foreach ($acceptances as $acceptance) {
+                $set->add($acceptance);
+            }
+            $collection->expects(self::once())->method('ofUser')->with(41)->willReturn($set);
+            $db = $this->getMockBuilder(HilosDbContext::class)->onlyMethods(['__get'])->getMock();
+            $db->method('__get')->with(HilosDbContext::legalAcceptances)->willReturn($collection);
+            Hilos::$db = $db;
+            ProfileAgreementsHistoryTestHilos::initBrowser($browser);
+
+            $sharedPage = new ProfileAgreementsHistoryTestPage($this->createMock(PageAgentInterface::class));
+            self::assertSame($expected, $sharedPage->profilePayload('tab')?->data);
+        } finally {
+            Hilos::$db = $previousDb;
+            $previousApp::initBrowser($previousBrowser);
+            if ($previousBrowser === null) {
+                Hilos::resetBrowser();
+            }
+        }
+    }
 }
 
 /** A person's agent with nothing of a project in it. */
@@ -369,4 +492,42 @@ final class ProfileAgreementsPageTestCatalog implements LegalCatalogProviderInte
 abstract class ProfileAgreementsPageTestHilos extends Hilos
 {
     protected const ?string LEGAL_CATALOG = ProfileAgreementsPageTestCatalog::class;
+}
+
+/** Exposes the legal sections independently of the common profile payload. */
+final class ProfileAgreementsHistoryTestPage extends AbstractHilosProfileAgreementsHistoryPage
+{
+    /**
+     * @param string $acceptKey Subscribing connection
+     * @return ?PagePayload Legal history sections
+     */
+    public function profilePayload(string $acceptKey): ?PagePayload
+    {
+        return $this->buildProfilePagePayload($acceptKey, new PageRouteParams([]));
+    }
+}
+
+/** Terms and Privacy share a revision id, and current Terms can differ from the accepted revision. */
+final class ProfileAgreementsHistoryTestCatalog implements LegalCatalogProviderInterface
+{
+    /** @return array<string, list<LegalRevision>> Declared revisions in catalog order */
+    public static function revisions(): array
+    {
+        return [
+            LegalDocument::TERMS->value => [
+                new LegalRevision(LegalDocument::TERMS, 'first', '2026-01-01', 1, LegalSignificance::SUBSTANTIAL, '2026-01-01', []),
+                new LegalRevision(LegalDocument::TERMS, 'second', '2026-02-01', 1, LegalSignificance::SUBSTANTIAL, '2026-02-01', []),
+                new LegalRevision(LegalDocument::TERMS, 'third', '2026-03-01', 1, LegalSignificance::EDITORIAL, '2026-03-01', []),
+            ],
+            LegalDocument::PRIVACY->value => [
+                new LegalRevision(LegalDocument::PRIVACY, 'first', '2026-01-01', 1, LegalSignificance::SUBSTANTIAL, '2026-01-01', []),
+            ],
+        ];
+    }
+}
+
+/** Binds the revision-history test catalog. */
+abstract class ProfileAgreementsHistoryTestHilos extends Hilos
+{
+    protected const ?string LEGAL_CATALOG = ProfileAgreementsHistoryTestCatalog::class;
 }

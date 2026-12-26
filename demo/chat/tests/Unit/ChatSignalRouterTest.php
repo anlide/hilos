@@ -70,13 +70,24 @@ final class ChatSignalRouterTest extends TestCase
     public function testPageOwnedActionsRouteToOwningPageAgent(): void
     {
         $router = new ChatSignalRouter();
-        $tab = 'accept-key';
-        $userAgentIndex = '42';
-        $page = HilosPageConstants::HILOS_PROFILE_SIGN_IN;
-        $router->subscribeToPage($page, new WebSocketPageSubscribeSignalDTO($tab, $page));
-        $router->bindPageAgent($tab, $page, HilosAgentType::HILOS_USER, $userAgentIndex);
+        $signInTab = 'sign-in-key';
+        $signInUserAgentIndex = '42';
+        $signInPage = HilosPageConstants::HILOS_PROFILE_SIGN_IN;
+        $router->subscribeToPage($signInPage, new WebSocketPageSubscribeSignalDTO($signInTab, $signInPage));
+        $router->bindPageAgent($signInTab, $signInPage, HilosAgentType::HILOS_USER, $signInUserAgentIndex);
+
+        $historyTab = 'history-key';
+        $historyUserAgentIndex = '84';
+        $historyPage = HilosPageConstants::HILOS_PROFILE_AGREEMENTS_HISTORY;
+        $router->subscribeToPage($historyPage, new WebSocketPageSubscribeSignalDTO($historyTab, $historyPage));
+        $router->bindPageAgent($historyTab, $historyPage, HilosAgentType::HILOS_USER, $historyUserAgentIndex);
 
         foreach (Hilos::getActionAgentRoutes() as $action => $agentType) {
+            $tab = match ($action) {
+                HilosSignalConstants::HILOS_LEGAL_REVISION_TEXT,
+                HilosSignalConstants::HILOS_LEGAL_REVISION_CHANGES => $historyTab,
+                default => $signInTab,
+            };
             $destinations = $router->getDestinations(new SignalDTO(
                 new SignalSource(SignalSource::WEBSOCKET),
                 new SignalType(SignalTypeConstants::ACTION),
@@ -84,10 +95,17 @@ final class ChatSignalRouterTest extends TestCase
                 new WebSocketActionSignalDTO($tab, $action),
             ));
 
-            $expectedIndex = $action === HilosSignalConstants::HILOS_LINK_OAUTH_START ? $userAgentIndex : null;
-            $this->assertEquals([
-                new AgentDestination($agentType, $expectedIndex),
-            ], $destinations, $action);
+            $expectedDestinations = match ($action) {
+                HilosSignalConstants::HILOS_LEGAL_REVISION_TEXT,
+                HilosSignalConstants::HILOS_LEGAL_REVISION_CHANGES => [
+                    new AgentDestination(HilosAgentType::HILOS_USER, $historyUserAgentIndex),
+                ],
+                HilosSignalConstants::HILOS_LINK_OAUTH_START => [
+                    new AgentDestination(HilosAgentType::HILOS_USER, $signInUserAgentIndex),
+                ],
+                default => [new AgentDestination($agentType)],
+            };
+            $this->assertEquals($expectedDestinations, $destinations, $action);
         }
     }
 
