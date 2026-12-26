@@ -116,7 +116,9 @@ There is no sign-in button. Static brand assets come from
   `/hilos/logs/view/{nodeId?}/{source?}/{stream?}/{anchor?}`), Contacts
   (`/hilos/contacts`), Daemon (`/hilos/daemon` and its node views), Status
   (`/hilos/status`, `/hilos/status/components`, `/hilos/status/subscribers`,
-  `/hilos/status/works`, `/hilos/status/history`), Change Log
+  `/hilos/status/works`, `/hilos/status/history`), Maintenance
+  (`/hilos/maintenance`, `/hilos/maintenance/circle`,
+  `/hilos/maintenance/words`), Change Log
   (`/hilos/change-log`, `/hilos/change-log/feed`, `/hilos/change-log/noisy`,
   `/hilos/change-log/archive`, `/hilos/change-log/tables`,
   `/hilos/change-log/table/{tableId}`,
@@ -132,8 +134,7 @@ There is no sign-in button. Static brand assets come from
   live on disk under `/var/log/hilos` (`${HILOS_DATA_ROOT}/logs*`), whereas
   logging modes, rotation thresholds, and retention settings live in the
   database (`hilos_setting`). What the Status section publishes, guests read
-  on public `/status`. Remaining planned single-node operational sections are
-  listed with their task marks under
+  on public `/status`. The planned Backup section is listed under
   [Single-node operations](#single-node-operations).
 
 The site has no e2e: its PHP tests and frontend checks and unit tests run in
@@ -321,15 +322,13 @@ directly with `-p <environment>` (see
 ## Single-node operations
 
 `hilos-website` runs as a single-node Vue installation with no cluster stand.
-Before moving to its own repository (`HIL-2153`), it runs six single-node
-administrative sections (`Logs`, `Daemon`, `Status`, and `Change Log` are active
-today; `Maintenance` and `Backup` are planned) and public `/status` (active
-today). Each remaining task below removes its `(not built yet: HIL-…)` mark
-when its implementation lands.
+The rollout before the move to its own repository (`HIL-2153`) covers six
+administrative sections. Logs, Daemon, Status, Maintenance, and Change Log
+are active today, alongside public `/status`. Backup is planned (`HIL-2692`).
 
 The framework route catalog (`framework/frontend/core/src/routing/hilosPages.ts`)
 already declares `/hilos/logs`, `/hilos/daemon`, `/hilos/status`,
-`/hilos/maintenance`, `/hilos/maintenance/circle`, `/hilos/change-log`,
+`/hilos/maintenance` and its child paths, `/hilos/change-log`,
 `/hilos/backup`, and `/status`, and the site's nginx configuration
 (`docker/nginx.conf.template`) falls back to `/index.html` with HTTP `200` for
 any unmounted path (`try_files $uri $uri.html /index.html;`), except names under
@@ -400,32 +399,78 @@ What already runs on the single node today:
 - The daemon's local HTTP diagnostic endpoint `http://localhost:8290/status`
   (see [Run it locally](#run-it-locally)), which is internal to the host and
   distinct from admin `/hilos/status` and guest `/status`.
+- **Manual maintenance (`Maintenance`)**: administrators can close and reopen
+  the application from Overview, manage the verifier circle in Circle, and
+  inspect the visitor and verifier wording in Words. The Nodes tab is hidden
+  on this single-node installation. A direct subscription to
+  `/hilos/maintenance/nodes` returns not found even when nginx serves the HTML
+  shell at that address.
 
-Target single-node additions, split by the task that builds each step:
-- **Manual freeze and verifier circle (`Maintenance`)**: register and mount
-  `/hilos/maintenance`, `/hilos/maintenance/circle`, and
-  `/hilos/maintenance/words` for manual site closure and reopening, guest
-  maintenance stub wording, and the verifier circle (not built yet: HIL-2690).
-- **Database and journal archives (`Backup`)**: provision a private persistent
-  backup directory and container dump/import tools, and mount `/hilos/backup`
-  for manual and daily (03:00 project time) full backups of both databases and
-  the Change Log archive, integrity verification, and production CLI
-  `How to restore` guidance (not built yet: HIL-2692).
+The planned **Backup** section (`HIL-2692`) will use a private persistent
+backup directory and container dump and import tools. `/hilos/backup` will
+cover manual and daily (03:00 project time) full backups of both databases
+and the Change Log archive, integrity verification, and production CLI
+`How to restore` guidance.
 
 ### Administrator task directory
 
 All paths below come from `framework/frontend/core/src/routing/hilosPages.ts`.
-Until each owning task lands, visiting its URL only loads the SPA fallback or
-an unmounted route rather than a live subscribed section.
+The Backup path is reserved for the planned section.
 
 | When you need to… | Entry and child addresses | What proves it is wired (beyond opening the URL) |
 |---|---|---|
 | Read node process logs, follow a log file, or manage rotations and retention | **Logs** — `/hilos/logs`, `/hilos/logs/keys`, `/hilos/logs/workers`, `/hilos/logs/rotations/{state?}`, `/hilos/logs/settings`, `/hilos/logs/view/{nodeId?}/{source?}/{stream?}/{anchor?}` | `LogStoreAgent` lists the single node's own log streams and rotation batches from `/var/log/hilos` (`${HILOS_DATA_ROOT}/logs*`), logging modes and retention settings read/write `hilos_setting` in MariaDB, and `/hilos/logs/view/...` streams real lines from the node (`docs/agents/architecture/logs.md`) |
 | Inspect the active node, workers, agents, cron, connections, or environment, or jump to a process log | **Daemon** — `/hilos/daemon`, `/hilos/daemon/placement`, `/hilos/daemon/node/{nodeId}` (`/workers`, `/agents`, `/cron`, `/websockets`, `/http`, `/env`, `/env/orphans`), `/hilos/daemon/env-mismatch` | Shows one active standalone node (`Single installation` on `/hilos/daemon/node/{nodeId}`), populated Workers, Agents, Cron, HTTP, and masked Environment tabs, a numeric `WebSocket connections now` tile, and working jumps from the node, workers, and agents into `Logs` (`/hilos/logs/view/...`) (`docs/agents/architecture/daemon-section.md`) |
 | Check the `Website` component, publish incidents or scheduled works, or review 90-day history and subscribers | **Status** — `/hilos/status`, `/hilos/status/components`, `/hilos/status/subscribers`, `/hilos/status/works`, `/hilos/status/history` | Reports one `Website` component observed internally from the public-pages agent (`HilosWebsiteAgent`) — not an external HTTP probe — and publishes `status.json` and `heartbeat.json` into `${HILOS_DATA_ROOT}/status`; scheduling a work in `/hilos/status/works` announces a window only and never closes visitor access. The Overview's link to the public page opens guest `/status` (`docs/agents/architecture/status-page.md`) |
-| Close or reopen the site by hand, inspect visitor stub wording, or manage the verifier circle | **Maintenance** — `/hilos/maintenance`, `/hilos/maintenance/circle`, `/hilos/maintenance/words` (catalog also declares `/hilos/maintenance/nodes`) | Open `/hilos/maintenance` directly (or from the admin menu) to enable manual maintenance, including for an announced window; `/hilos/status` shows a `View Maintenance` link to `/hilos/maintenance` only while maintenance is already active, and `/hilos/backup` (`HIL-2692`) always links to `/hilos/maintenance/circle` to prepare verifiers; toggling manual maintenance actually gates guest pages behind the stub and lifts cleanly (`docs/agents/architecture/admin-features.md`) (not built yet: HIL-2690) |
+| Close or reopen the site by hand, inspect visitor stub wording, or manage the verifier circle | **Maintenance** — `/hilos/maintenance`, `/hilos/maintenance/circle`, `/hilos/maintenance/words` | Open Overview from the admin menu or directly. `/hilos/status` shows admitted administrators **View Maintenance** only while maintenance is active and the router can resolve `/hilos/maintenance`. See [Manual maintenance on one node](#manual-maintenance-on-one-node). |
 | Audit who changed contacts, settings, or the owner account and when, or browse archived journal months | **Change Log** — `/hilos/change-log`, `/hilos/change-log/feed`, `/hilos/change-log/noisy`, `/hilos/change-log/archive`, `/hilos/change-log/tables`, `/hilos/change-log/table/{tableId}` (`/columns`, `/triggers`, `/history/{record?}`) | Backed by the companion journal database; records new edits made after activation with author and timestamp and never writes secret values (no retrospective backfill of earlier rows), and a fresh contact or setting edit appears in the feed while `/hilos/change-log/archive` loads cleanly (`docs/agents/architecture/change-log.md`) |
-| Take or verify full backups, check the daily 03:00 backup history, prune old copies, or get production CLI restore commands | **Backup** — `/hilos/backup` | Writes to a private persistent backup directory outside web serving, covers both MariaDB databases and the Change Log archive (`media/` is backed up separately), links to `/hilos/maintenance/circle` (`HIL-2690`), exposes only `How to restore` CLI instructions in production (no UI restore trigger), passes integrity verification, and retains history across container recreation (not built yet: HIL-2692) |
+| Take or verify full backups, check the daily 03:00 backup history, prune old copies, or get production CLI restore commands | **Backup** — `/hilos/backup` | The planned section writes to a private persistent backup directory outside web serving, covers both MariaDB databases and the Change Log archive (`media/` is backed up separately), links to `/hilos/maintenance/circle`, exposes only `How to restore` CLI instructions in production (no UI restore trigger), passes integrity verification, and retains history across container recreation (not built yet: HIL-2692) |
+
+### Manual maintenance on one node
+
+Use two separate browser sessions, A and B, signed in as the same administrator
+with a verified email address. Use a third browser session, C, as a guest.
+Registration stays closed throughout.
+
+1. In A, open **Maintenance** from the admin menu. In **Words**, read the
+   `manual_maintenance` title, visitor message, and banner for admitted
+   sessions. Words is read-only and shows when an operation uses the default
+   wording. In **Circle**, add the administrator's verified email address and
+   check the live online marker while B is connected. Circle accepts verified
+   addresses of existing accounts and rejects duplicate memberships.
+2. In A, open **Overview**, select **Turn on maintenance**, and confirm. The
+   application enters the verification window immediately and background
+   processes keep running. A stays admitted as the initiator. B stays admitted
+   because its session was online when the circle was captured. Check the
+   maintenance banner against Words. From B, open `/hilos/status` and use
+   **View Maintenance** to return to Overview.
+3. In C, compare the **Closed for maintenance** screen with the title and
+   visitor message in Words. Open **Service status**, then open `/status`
+   directly. Both lead to the public status page, which reads its files even
+   without a WebSocket connection. nginx continues serving the built public
+   HTML during maintenance.
+4. In A, select the trash button for the address in **Circle**. Check the
+   address and the warning about the captured circle. Cancel and check that
+   the row remains, then open the dialog again and confirm removal. B stays
+   admitted for the rest of the window. Circle changes apply at the next
+   closure. From an admitted admin session, confirm **Turn off maintenance**
+   and check that the pages reload in all three sessions.
+5. From A, turn maintenance on again. B now sees the maintenance screen. In
+   A, select **Issue code** on Overview and confirm. The code is shown once.
+   In B, open `/hilos` and enter it on the maintenance screen. A code can
+   admit several browsers during the window. Administrator rights still come
+   from the signed-in account. Confirm **Turn off maintenance** again to
+   reopen the site and invalidate the code.
+6. Confirm that there is no **Nodes** tab and that opening
+   `/hilos/maintenance/nodes` directly gives a page-not-found result from the
+   subscription.
+
+A daemon restart keeps manual maintenance active and clears existing admissions,
+the captured circle, and issued codes. In the console, run `maintenance:pass`
+to issue a fresh code for `/hilos`, or `maintenance:disable` to reopen the site.
+The console can also close the site with `maintenance:enable`. Locally, run
+these commands with `composer run cli -- <command>`. In production, use the
+[production CLI context](#production-environment-persistent-data-and-cli-context).
 
 ### Guest status page and status mail
 
@@ -471,11 +516,8 @@ Guest `/status` behavior (`docs/agents/architecture/status-page.md`):
   reachable — even during manual maintenance and without a live WebSocket
   connection or daemon reply. The footer's Site map window is a way in only
   while the connection is live and outside maintenance; on the maintenance stub,
-  the way in is the **Service status** link. Until the Maintenance section lands
-  (`HIL-2690`), the core commands close and reopen the site: locally
-  `composer run cli -- maintenance:enable` and
-  `composer run cli -- maintenance:disable`. nginx serves only
-  `/status-data/status.json` and `/status-data/heartbeat.json` (`GET` and
+  the way in is the **Service status** link. Under `/status-data`, nginx serves
+  only `/status-data/status.json` and `/status-data/heartbeat.json` (`GET` and
   `HEAD` only, `Cache-Control: no-store`, directory listing disabled, every
   other `/status-data/` path refused), and the reader accepts a pair only when
   both files share a matching publication `revision` and a supported
@@ -980,15 +1022,10 @@ HTTP `200`, because nginx falls back to `/index.html` for unmounted paths):**
   subscribe, confirm (`#status-confirm=…`), and unsubscribe
   (`#status-unsubscribe=…`), with both email links pointing to the
   installation's public `/status` URL.
-- **`Maintenance` (`/hilos/maintenance`)**: `/hilos/maintenance`,
-  `/hilos/maintenance/circle`, and `/hilos/maintenance/words` open directly (or
-  from the admin menu) to enable manual maintenance, including for an announced
-  window; `/hilos/status` shows a `View Maintenance` link to
-  `/hilos/maintenance` only while maintenance is already active, and
-  `/hilos/backup` (`HIL-2692`) always links to `/hilos/maintenance/circle`;
-  enabling manual maintenance gates visitor pages behind the stub while
-  verifier-circle members pass through and `/status` stays readable, and
-  disabling it reopens the site cleanly (not built yet: HIL-2690).
+- **`Maintenance` (`/hilos/maintenance`)**. Follow the
+  [single-node maintenance procedure](#manual-maintenance-on-one-node) to
+  check the guest screen, admission by circle and by code, the Status link,
+  and browser reloads when the site reopens.
 - **`Change Log` (`/hilos/change-log`)**: make a new edit to a contact in
   `/hilos/contacts` or a setting in `/hilos/settings` after activation, locate
   that new change in `/hilos/change-log` with its author and timestamp across
@@ -999,7 +1036,7 @@ HTTP `200`, because nginx falls back to `/index.html` for unmounted paths):**
   `03:00` project-time schedule, archive coverage of both databases and the
   Change Log archive, `backup:verify` checksum validation, `How to restore` in
   production UI (no UI restore trigger), navigation to
-  `/hilos/maintenance/circle` (`HIL-2690`), and history survival after
+  `/hilos/maintenance/circle`, and history survival after
   recreating `hilos-website-prod` (not built yet: HIL-2692).
 
 ### Backups and media preservation

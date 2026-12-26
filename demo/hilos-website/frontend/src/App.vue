@@ -69,10 +69,10 @@ const props = defineProps<{ authGate: AuthGate }>()
 // section, the framework admin defaults (hilosAdminViews, of which only the
 // dashboard is served by this backend), and then exactly the other pages the
 // backend serves (Hilos.php PAGES): the Analytics, Settings, Logs, Daemon,
-// Status, Change Log and Contacts sections and the delivery journal — mapped by
-// the site itself, because those pages need the project's context and
-// hilosAdminViews leaves them out — the profile pages, the public Contacts page
-// the header links to, and the footer pages whose text is this site's.
+// Status, Maintenance, Change Log and Contacts sections and the delivery
+// journal — mapped by the site itself, because those pages need the project's
+// context and hilosAdminViews leaves them out — the profile pages, the public
+// Contacts page the header links to, and the footer pages whose text is this site's.
 // Each descriptor is created once for this App instance; selecting a page
 // loads only its project wrapper and SDK section. The prose pages stay eager.
 const pages: Record<string, PageView<Component>> = {
@@ -153,6 +153,18 @@ const pages: Record<string, PageView<Component>> = {
   ),
   [HilosPages.STATUS_HISTORY]: lazyPage(() =>
     import('./views/Hilos/Status/History.vue').then((m) => m.default),
+  ),
+  [HilosPages.MAINTENANCE]: lazyPage(() =>
+    import('./views/Hilos/Maintenance/Maintenance.vue').then((m) => m.default),
+  ),
+  [HilosPages.MAINTENANCE_CIRCLE]: lazyPage(() =>
+    import('./views/Hilos/Maintenance/Circle.vue').then((m) => m.default),
+  ),
+  [HilosPages.MAINTENANCE_WORDS]: lazyPage(() =>
+    import('./views/Hilos/Maintenance/Words.vue').then((m) => m.default),
+  ),
+  [HilosPages.MAINTENANCE_NODES]: lazyPage(() =>
+    import('./views/Hilos/Maintenance/Nodes.vue').then((m) => m.default),
   ),
   [HilosPages.CHANGE_LOG]: lazyPage(() =>
     import('./views/Hilos/ChangeLog/ChangeLog.vue').then((m) => m.default),

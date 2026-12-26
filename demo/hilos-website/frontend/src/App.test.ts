@@ -34,6 +34,12 @@ import {
   HilosStatusWorksPage,
 } from '@hilos/vue/admin/status'
 import {
+  HilosMaintenanceCirclePage,
+  HilosMaintenanceNodesPage,
+  HilosMaintenancePage,
+  HilosMaintenanceWordsPage,
+} from '@hilos/vue/admin/maintenance'
+import {
   HilosChangeLogArchivePage,
   HilosChangeLogFeedPage,
   HilosChangeLogNoisyPage,
@@ -278,6 +284,25 @@ const statusAdminViews = [
   ],
 ] as const
 
+const maintenanceAdminViews = [
+  ['/hilos/maintenance', HilosPages.MAINTENANCE, HilosMaintenancePage],
+  [
+    '/hilos/maintenance/circle',
+    HilosPages.MAINTENANCE_CIRCLE,
+    HilosMaintenanceCirclePage,
+  ],
+  [
+    '/hilos/maintenance/words',
+    HilosPages.MAINTENANCE_WORDS,
+    HilosMaintenanceWordsPage,
+  ],
+  [
+    '/hilos/maintenance/nodes',
+    HilosPages.MAINTENANCE_NODES,
+    HilosMaintenanceNodesPage,
+  ],
+] as const
+
 const changeLogAdminViews = [
   [
     '/hilos/change-log',
@@ -466,6 +491,39 @@ describe('App Status admin views', () => {
       for (const [key, dependency] of Object.entries(expectedContext)) {
         expect(context[key]).toBe(dependency)
       }
+    },
+  )
+})
+
+describe('App Maintenance admin views', () => {
+  it.each(maintenanceAdminViews)(
+    'lazily mounts %s (%s) with its SDK page component and site context',
+    async (path, pageKey, expectedComponent) => {
+      const match = router.match(path)
+      expect(match.page).toBe(pageKey)
+      expect(match.admin).toBe(true)
+      expect(router.path(pageKey)).toBe(path)
+
+      const pages = mountAppPages()
+      const entry = pages[pageKey]
+      expect(isLazyPageView(entry)).toBe(true)
+      if (!isLazyPageView(entry)) {
+        return
+      }
+
+      const loaded = await entry.load()
+      const pageWrapper = shallowMount(loaded)
+      const sdkPage = pageWrapper.getComponent(expectedComponent)
+      const context = sdkPage.props('context')
+
+      expect(Object.keys(context).sort()).toEqual([
+        'actions',
+        'connection',
+        'scopes',
+      ])
+      expect(context.actions).toBe(actions)
+      expect(context.connection).toBe(connection)
+      expect(context.scopes).toBe(scopes)
     },
   )
 })

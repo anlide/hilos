@@ -32,6 +32,9 @@ use Hilos\Tables\Logs\HilosLogKeysTable;
 use Hilos\Tables\Logs\HilosLogNodesTable;
 use Hilos\Tables\Logs\HilosLogRotationsTable;
 use Hilos\Tables\Logs\HilosLogWorkersTable;
+use Hilos\Tables\ProtectedMode\HilosMaintenanceNodesTable;
+use Hilos\Tables\ProtectedMode\HilosMaintenanceWordsTable;
+use Hilos\Tables\ProtectedMode\HilosVerifierCircleTable;
 use Hilos\Tables\Settings\HilosSettingsTable;
 use Hilos\Tables\Status\HilosStatusComponentsTable;
 use Hilos\Tables\Status\HilosStatusHistoryTable;
@@ -65,6 +68,9 @@ use Hilos\Tables\Status\HilosStatusWorksTable;
  * @property-read HilosStatusSubscribersTable $hilosStatusSubscribers
  * @property-read HilosStatusWorksTable $hilosStatusWorks
  * @property-read HilosStatusHistoryTable $hilosStatusHistory
+ * @property-read HilosVerifierCircleTable $hilosVerifierCircle
+ * @property-read HilosMaintenanceWordsTable $hilosMaintenanceWords
+ * @property-read HilosMaintenanceNodesTable $hilosMaintenanceNodes
  * @property-read HilosChangeLogFeedTable $hilosChangeLogFeed
  * @property-read HilosChangeLogHistoryTable $hilosChangeLogHistory
  * @property-read HilosChangeLogTableColumnsTable $hilosChangeLogTableColumns
@@ -99,6 +105,9 @@ final class HilosWebsiteTableContext extends TableContext
     public const string hilosStatusSubscribers = HilosStatusSubscribersTable::TABLE;
     public const string hilosStatusWorks = HilosStatusWorksTable::TABLE;
     public const string hilosStatusHistory = HilosStatusHistoryTable::TABLE;
+    public const string hilosVerifierCircle = HilosVerifierCircleTable::TABLE;
+    public const string hilosMaintenanceWords = HilosMaintenanceWordsTable::TABLE;
+    public const string hilosMaintenanceNodes = HilosMaintenanceNodesTable::TABLE;
     public const string hilosChangeLogFeed = HilosChangeLogFeedTable::TABLE;
     public const string hilosChangeLogHistory = HilosChangeLogHistoryTable::TABLE;
     public const string hilosChangeLogTableColumns = HilosChangeLogTableColumnsTable::TABLE;

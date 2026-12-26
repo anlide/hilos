@@ -80,6 +80,10 @@ use Demo\HilosWebsite\Pages\Hilos\Logs\LogsRotationsPage;
 use Demo\HilosWebsite\Pages\Hilos\Logs\LogsSettingsPage;
 use Demo\HilosWebsite\Pages\Hilos\Logs\LogsViewPage;
 use Demo\HilosWebsite\Pages\Hilos\Logs\LogsWorkersPage;
+use Demo\HilosWebsite\Pages\Hilos\Maintenance\MaintenanceCirclePage;
+use Demo\HilosWebsite\Pages\Hilos\Maintenance\MaintenanceNodesPage;
+use Demo\HilosWebsite\Pages\Hilos\Maintenance\MaintenancePage;
+use Demo\HilosWebsite\Pages\Hilos\Maintenance\MaintenanceWordsPage;
 use Demo\HilosWebsite\Pages\Hilos\PrivacyPage;
 use Demo\HilosWebsite\Pages\Hilos\PrivacyHistoryPage;
 use Demo\HilosWebsite\Pages\Hilos\ProfileDataPage;
@@ -164,6 +168,9 @@ use Hilos\Tables\Logs\HilosLogKeysTable;
 use Hilos\Tables\Logs\HilosLogNodesTable;
 use Hilos\Tables\Logs\HilosLogRotationsTable;
 use Hilos\Tables\Logs\HilosLogWorkersTable;
+use Hilos\Tables\ProtectedMode\HilosMaintenanceNodesTable;
+use Hilos\Tables\ProtectedMode\HilosMaintenanceWordsTable;
+use Hilos\Tables\ProtectedMode\HilosVerifierCircleTable;
 use Hilos\Tables\Settings\HilosSettingsTable;
 use Hilos\Tables\Status\HilosStatusComponentsTable;
 use Hilos\Tables\Status\HilosStatusHistoryTable;
@@ -233,6 +240,10 @@ final class Hilos extends HilosFacade
         StatusSubscribersPage::PAGE => StatusSubscribersPage::class,
         StatusWorksPage::PAGE => StatusWorksPage::class,
         StatusHistoryPage::PAGE => StatusHistoryPage::class,
+        MaintenancePage::PAGE => MaintenancePage::class,
+        MaintenanceCirclePage::PAGE => MaintenanceCirclePage::class,
+        MaintenanceWordsPage::PAGE => MaintenanceWordsPage::class,
+        MaintenanceNodesPage::PAGE => MaintenanceNodesPage::class,
         ChangeLogDashboardPage::PAGE => ChangeLogDashboardPage::class,
         ChangeLogFeedPage::PAGE => ChangeLogFeedPage::class,
         ChangeLogNoisyPage::PAGE => ChangeLogNoisyPage::class,
@@ -408,6 +419,9 @@ final class Hilos extends HilosFacade
         HilosWebsiteTableContext::hilosStatusSubscribers => HilosStatusSubscribersTable::class,
         HilosWebsiteTableContext::hilosStatusWorks => HilosStatusWorksTable::class,
         HilosWebsiteTableContext::hilosStatusHistory => HilosStatusHistoryTable::class,
+        HilosWebsiteTableContext::hilosVerifierCircle => HilosVerifierCircleTable::class,
+        HilosWebsiteTableContext::hilosMaintenanceWords => HilosMaintenanceWordsTable::class,
+        HilosWebsiteTableContext::hilosMaintenanceNodes => HilosMaintenanceNodesTable::class,
         HilosWebsiteTableContext::hilosChangeLogFeed => HilosChangeLogFeedTable::class,
         HilosWebsiteTableContext::hilosChangeLogHistory => HilosChangeLogHistoryTable::class,
         HilosWebsiteTableContext::hilosChangeLogTableColumns => HilosChangeLogTableColumnsTable::class,
@@ -503,6 +517,15 @@ final class Hilos extends HilosFacade
         ],
         StatusHistoryPage::PAGE => [
             HilosWebsiteTableContext::hilosStatusHistory => [],
+        ],
+        MaintenanceCirclePage::PAGE => [
+            HilosWebsiteTableContext::hilosVerifierCircle => [],
+        ],
+        MaintenanceWordsPage::PAGE => [
+            HilosWebsiteTableContext::hilosMaintenanceWords => [],
+        ],
+        MaintenanceNodesPage::PAGE => [
+            HilosWebsiteTableContext::hilosMaintenanceNodes => [],
         ],
         ChangeLogFeedPage::PAGE => [
             HilosWebsiteTableContext::hilosChangeLogFeed => [],

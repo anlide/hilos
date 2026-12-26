@@ -97,6 +97,10 @@ use Demo\HilosWebsite\Pages\Hilos\Daemon\DaemonPage;
 use Demo\HilosWebsite\Pages\Hilos\Daemon\DaemonPlacementPage;
 use Demo\HilosWebsite\Pages\Hilos\Daemon\DaemonWebsocketsPage;
 use Demo\HilosWebsite\Pages\Hilos\Daemon\DaemonWorkersPage;
+use Demo\HilosWebsite\Pages\Hilos\Maintenance\MaintenanceCirclePage;
+use Demo\HilosWebsite\Pages\Hilos\Maintenance\MaintenanceNodesPage;
+use Demo\HilosWebsite\Pages\Hilos\Maintenance\MaintenancePage;
+use Demo\HilosWebsite\Pages\Hilos\Maintenance\MaintenanceWordsPage;
 use Demo\HilosWebsite\Pages\Hilos\PublicContactsPage;
 use Demo\HilosWebsite\Pages\Hilos\Status\StatusComponentsPage;
 use Demo\HilosWebsite\Pages\Hilos\Status\StatusHistoryPage;
@@ -229,6 +233,9 @@ use Hilos\Tables\Daemon\HilosDaemonEnvOrphansTable;
 use Hilos\Tables\Daemon\HilosDaemonHttpRoutesTable;
 use Hilos\Tables\Daemon\HilosDaemonPlacementTable;
 use Hilos\Tables\Daemon\HilosDaemonWorkersTable;
+use Hilos\Tables\ProtectedMode\HilosMaintenanceNodesTable;
+use Hilos\Tables\ProtectedMode\HilosMaintenanceWordsTable;
+use Hilos\Tables\ProtectedMode\HilosVerifierCircleTable;
 use Hilos\Tables\Status\HilosStatusComponentsTable;
 use Hilos\Tables\Status\HilosStatusHistoryTable;
 use Hilos\Tables\Status\HilosStatusSubscribersTable;
@@ -241,6 +248,16 @@ use Hilos\Pages\Logs\DTO\LogsFollowStopActionDTO;
 use Hilos\Pages\Logs\DTO\LogsReadLinesActionDTO;
 use Hilos\Pages\Logs\DTO\LogsTakeoutConfirmActionDTO;
 use Hilos\Pages\Logs\DTO\LogsTakeoutUndoActionDTO;
+use Hilos\Pages\Maintenance\DTO\MaintenanceCircleAddActionDTO;
+use Hilos\Pages\Maintenance\DTO\MaintenanceCircleRemoveActionDTO;
+use Hilos\Pages\Maintenance\DTO\MaintenanceDisableActionDTO;
+use Hilos\Pages\Maintenance\DTO\MaintenanceEnableActionDTO;
+use Hilos\Pages\Maintenance\DTO\MaintenancePassActionDTO;
+use Hilos\Pages\Maintenance\DTO\MaintenanceRestoreCloseActionDTO;
+use Hilos\Pages\Maintenance\DTO\MaintenanceRestoreOpenActionDTO;
+use Hilos\Pages\Maintenance\DTO\MaintenanceRestorePassActionDTO;
+use Hilos\ProtectedMode\DTO\MaintenanceRestoreControlDoneSignalData;
+use Hilos\ProtectedMode\DTO\ManualMaintenancePassDoneSignalData;
 use Hilos\Pages\Contacts\AbstractHilosContactsPage;
 use Hilos\Pages\Contacts\AbstractHilosPublicContactsPage;
 use Hilos\Pages\Contacts\DTO\HilosContactAddActionDTO;
@@ -622,6 +639,10 @@ final class HilosWebsiteTopologyRegistryTest extends TestCase
             StatusSubscribersPage::PAGE => StatusSubscribersPage::class,
             StatusWorksPage::PAGE => StatusWorksPage::class,
             StatusHistoryPage::PAGE => StatusHistoryPage::class,
+            MaintenancePage::PAGE => MaintenancePage::class,
+            MaintenanceCirclePage::PAGE => MaintenanceCirclePage::class,
+            MaintenanceWordsPage::PAGE => MaintenanceWordsPage::class,
+            MaintenanceNodesPage::PAGE => MaintenanceNodesPage::class,
             ChangeLogDashboardPage::PAGE => ChangeLogDashboardPage::class,
             ChangeLogFeedPage::PAGE => ChangeLogFeedPage::class,
             ChangeLogNoisyPage::PAGE => ChangeLogNoisyPage::class,
@@ -795,6 +816,10 @@ final class HilosWebsiteTopologyRegistryTest extends TestCase
             StatusSubscribersPage::class,
             StatusWorksPage::class,
             StatusHistoryPage::class,
+            MaintenancePage::class,
+            MaintenanceCirclePage::class,
+            MaintenanceWordsPage::class,
+            MaintenanceNodesPage::class,
             CommunicationsDeliveriesPage::class,
             SettingsPage::class,
             ContactsPage::class,
@@ -945,6 +970,9 @@ final class HilosWebsiteTopologyRegistryTest extends TestCase
             HilosWebsiteTableContext::hilosStatusSubscribers => HilosStatusSubscribersTable::class,
             HilosWebsiteTableContext::hilosStatusWorks => HilosStatusWorksTable::class,
             HilosWebsiteTableContext::hilosStatusHistory => HilosStatusHistoryTable::class,
+            HilosWebsiteTableContext::hilosVerifierCircle => HilosVerifierCircleTable::class,
+            HilosWebsiteTableContext::hilosMaintenanceWords => HilosMaintenanceWordsTable::class,
+            HilosWebsiteTableContext::hilosMaintenanceNodes => HilosMaintenanceNodesTable::class,
             HilosWebsiteTableContext::hilosChangeLogFeed => HilosChangeLogFeedTable::class,
             HilosWebsiteTableContext::hilosChangeLogHistory => HilosChangeLogHistoryTable::class,
             HilosWebsiteTableContext::hilosChangeLogTableColumns => HilosChangeLogTableColumnsTable::class,
@@ -978,6 +1006,9 @@ final class HilosWebsiteTopologyRegistryTest extends TestCase
             StatusSubscribersPage::PAGE,
             StatusWorksPage::PAGE,
             StatusHistoryPage::PAGE,
+            MaintenanceCirclePage::PAGE,
+            MaintenanceWordsPage::PAGE,
+            MaintenanceNodesPage::PAGE,
             ChangeLogFeedPage::PAGE,
             ChangeLogTablesPage::PAGE,
             ChangeLogNoisyPage::PAGE,
@@ -1483,6 +1514,36 @@ final class HilosWebsiteTopologyRegistryTest extends TestCase
         self::assertSame(AgentPlacement::LEADER, $website->placement);
     }
 
+    public function testMaintenanceAdminPagesAndTablesAreRegistered(): void
+    {
+        $pageRoutes = Hilos::getPageRoutes();
+        foreach ([
+            HilosPageConstants::HILOS_MAINTENANCE => MaintenancePage::class,
+            HilosPageConstants::HILOS_MAINTENANCE_CIRCLE => MaintenanceCirclePage::class,
+            HilosPageConstants::HILOS_MAINTENANCE_WORDS => MaintenanceWordsPage::class,
+            HilosPageConstants::HILOS_MAINTENANCE_NODES => MaintenanceNodesPage::class,
+        ] as $page => $pageClass) {
+            self::assertSame($pageClass, Hilos::PAGES[$page]);
+            self::assertSame(PageAccessLevel::ADMIN, $pageClass::ACCESS_LEVEL);
+            self::assertSame(PageReach::ROUTE, $pageClass::REACH);
+            self::assertSame(AgentType::HILOS_INDEX, $pageRoutes[$page]);
+            self::assertSame(
+                HilosSignalConstants::SUBSCRIPTION_PAGE_HILOS_MAINTENANCE,
+                $pageClass::BROWSER[BrowserConfigKey::SIGNAL],
+            );
+        }
+
+        foreach ([
+            MaintenanceCirclePage::PAGE => [HilosWebsiteTableContext::hilosVerifierCircle, HilosVerifierCircleTable::class],
+            MaintenanceWordsPage::PAGE => [HilosWebsiteTableContext::hilosMaintenanceWords, HilosMaintenanceWordsTable::class],
+            MaintenanceNodesPage::PAGE => [HilosWebsiteTableContext::hilosMaintenanceNodes, HilosMaintenanceNodesTable::class],
+        ] as $page => [$table, $tableClass]) {
+            self::assertSame($tableClass, Hilos::TABLES[$table]);
+            self::assertSame([$table => []], Hilos::PAGE_TABLES[$page]);
+        }
+        self::assertArrayNotHasKey(MaintenancePage::PAGE, Hilos::PAGE_TABLES);
+    }
+
     /** The nine ADMIN Change Log pages on the reader, both monopolistic cluster agents, tables, retention key and two heads. */
     public function testChangeLogAdminFeatureIsActivated(): void
     {
@@ -1580,6 +1641,43 @@ final class HilosWebsiteTopologyRegistryTest extends TestCase
             AgentType::HILOS_DAEMON,
             Hilos::getPageSignalAgentRoutes()[SignalTypeConstants::AGENT_SIGNAL][HilosSignalConstants::DAEMON_AGENT_RESTART_DONE],
         );
+    }
+
+    public function testMaintenanceActionAndReplyRoutesResolveToWebsitePagesAndIndexAgent(): void
+    {
+        $pageActionRoutes = Hilos::getPageActionRoutes();
+        $actionDtoRoutes = Hilos::getActionDtoRoutes();
+        $actionAgentRoutes = Hilos::getActionAgentRoutes();
+
+        foreach ([
+            HilosSignalConstants::MAINTENANCE_ENABLE => [MaintenancePage::PAGE, MaintenanceEnableActionDTO::class],
+            HilosSignalConstants::MAINTENANCE_DISABLE => [MaintenancePage::PAGE, MaintenanceDisableActionDTO::class],
+            HilosSignalConstants::MAINTENANCE_PASS => [MaintenancePage::PAGE, MaintenancePassActionDTO::class],
+            HilosSignalConstants::MAINTENANCE_RESTORE_PASS => [MaintenancePage::PAGE, MaintenanceRestorePassActionDTO::class],
+            HilosSignalConstants::MAINTENANCE_RESTORE_OPEN => [MaintenancePage::PAGE, MaintenanceRestoreOpenActionDTO::class],
+            HilosSignalConstants::MAINTENANCE_RESTORE_CLOSE => [MaintenancePage::PAGE, MaintenanceRestoreCloseActionDTO::class],
+            HilosSignalConstants::MAINTENANCE_CIRCLE_ADD => [MaintenanceCirclePage::PAGE, MaintenanceCircleAddActionDTO::class],
+            HilosSignalConstants::MAINTENANCE_CIRCLE_REMOVE => [MaintenanceCirclePage::PAGE, MaintenanceCircleRemoveActionDTO::class],
+        ] as $action => [$page, $dtoClass]) {
+            self::assertSame($page, $pageActionRoutes[$action]);
+            self::assertSame($dtoClass, $actionDtoRoutes[$action]);
+            self::assertSame(AgentType::HILOS_INDEX, $actionAgentRoutes[$action]);
+        }
+
+        $pageSignalRoutes = Hilos::getPageSignalRoutes()[SignalTypeConstants::AGENT_SIGNAL];
+        $pageSignalDtoRoutes = Hilos::getPageSignalDtoRoutes()[SignalTypeConstants::AGENT_SIGNAL];
+        $pageSignalAgentRoutes = Hilos::getPageSignalAgentRoutes()[SignalTypeConstants::AGENT_SIGNAL];
+
+        foreach ([
+            HilosSignalConstants::MAINTENANCE_ENABLE_DONE => HandoverAnswerSignalData::class,
+            HilosSignalConstants::MAINTENANCE_DISABLE_DONE => HandoverAnswerSignalData::class,
+            HilosSignalConstants::MAINTENANCE_PASS_DONE => ManualMaintenancePassDoneSignalData::class,
+            HilosSignalConstants::MAINTENANCE_RESTORE_CONTROL_DONE => MaintenanceRestoreControlDoneSignalData::class,
+        ] as $signal => $dtoClass) {
+            self::assertSame(MaintenancePage::PAGE, $pageSignalRoutes[$signal]);
+            self::assertSame($dtoClass, $pageSignalDtoRoutes[$signal]);
+            self::assertSame(AgentType::HILOS_INDEX, $pageSignalAgentRoutes[$signal]);
+        }
     }
 
     /** Computed action and preset-reply routes bind Logs operations to website pages and the logs agent. */
