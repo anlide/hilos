@@ -14,6 +14,7 @@ use Demo\Chat\Database\ChatDbContext;
 use Demo\Chat\Files\ChatAttachmentUploadTarget;
 use Demo\Chat\Hilos;
 use Demo\Chat\Pages\Hilos\ProfileAgreementsPage;
+use Demo\Chat\Pages\Hilos\ProfileDataPage;
 use Demo\Chat\Pages\Hilos\ProfilePage;
 use Demo\Chat\Pages\Hilos\ProfileSessionsPage;
 use Demo\Chat\Pages\Hilos\ProfileSignInPage;
@@ -22,6 +23,7 @@ use Demo\Chat\Runtime\View\Context\ChatRtContext;
 use Demo\Chat\Tests\Fixtures\ChatDatabaseReader;
 use Demo\Chat\Tests\Fixtures\ChatPageRuntime;
 use Hilos\Auth\AccountDeletion\AccountDeletionGroup;
+use Hilos\Auth\Impersonation\Takeover;
 use Hilos\Auth\Library\DTO\LegalAcceptActionDTO;
 use Hilos\Auth\SecondFactor\SecondFactorGroup;
 use Hilos\Auth\SecondFactor\SecondFactorStateProjector;
@@ -43,6 +45,8 @@ use Hilos\Core\Page\DTO\PageResponseSignalData;
 use Hilos\Core\Page\DTO\PageSubscriptionErrorSignalData;
 use Hilos\Core\Page\PageAccessGate;
 use Hilos\Core\Page\PageRouteParams;
+use Hilos\Core\Router\Destination\Destination;
+use Hilos\Core\Router\Destination\WebSocketDestination;
 use Hilos\Core\Router\DTO\SignalDTO;
 use Hilos\Core\Router\SignalDataInterface;
 use Hilos\Core\Router\SignalName;
@@ -60,9 +64,14 @@ use Hilos\Core\Sync\DTO\RtSyncDeletedSignalData;
 use Hilos\Core\Sync\DTO\RtSyncSignalDataInterface;
 use Hilos\Core\TruthSource\TruthSourceKeys;
 use Hilos\Core\TruthSource\TruthSourceRegistry;
+use Hilos\DataExport\DataExportGroup;
+use Hilos\DataExport\DataExportState;
+use Hilos\DataExport\DataExportStateProjector;
+use Hilos\DataExport\DTO\DataExportStateSignalData;
 use Hilos\Database\Context\HilosDbContext;
 use Hilos\Database\Database;
 use Hilos\Database\DbSyncAdmission;
+use Hilos\Database\Entity\Item\DataExport as EntityDataExport;
 use Hilos\Database\Entity\Item\LegalAcceptance as EntityLegalAcceptance;
 use Hilos\Database\Entity\Item\Session as EntitySession;
 use Hilos\Database\Identity\IdentityType;
@@ -70,12 +79,14 @@ use Hilos\Database\Object\Item\Identity;
 use Hilos\Database\Object\Item\PasskeyCredential;
 use Hilos\Database\Object\Item\Session;
 use Hilos\Database\Object\Item\User;
+use Hilos\Database\Object\Objects;
 use Hilos\Database\Pages\PageCatalogConstants;
 use Hilos\Legal\LegalAgreementsProjector;
 use Hilos\Legal\LegalDocument;
 use Hilos\Legal\LegalSettings;
 use Hilos\Legal\LegalStandingResolver;
 use Hilos\Pages\Profile\HilosProfileIdentitiesBrowserList;
+use Hilos\Runtime\Ordinary\RtOrdinaryAdmission;
 use Hilos\Runtime\State\Item\HilosUpload;
 use Hilos\Runtime\Stream\RtSyncStreamChannel;
 use Hilos\Runtime\Stream\RtSyncStreamFrame;
@@ -92,6 +103,7 @@ use Hilos\Socket\Worker\WorkerDTO;
 use Hilos\Testing\IntegrationTest;
 use Hilos\Testing\RollbackIntegrationTestCase;
 use Hilos\Tests\Fixtures\FixtureCleanup;
+use Hilos\Tests\Fixtures\GroupSocketFixture;
 use Hilos\TruthSource\RtTruthSourceRegistry;
 use Hilos\Users\AccountStandingResolver;
 use Hilos\Users\Agent\AbstractUserAgent;
@@ -109,6 +121,17 @@ abstract class ChatProfilePageOwnerEnvironment extends RollbackIntegrationTestCa
 
     /** Writes the connections and the uploads the way their owners do on other workers. */
     private const string RUNTIME_WRITER = 'chat-profile-owner-runtime';
+
+    /**
+     * Most RT passes one streamed fact is given under a loaded box.
+     *
+     * A pass stops at its wall-clock budget, and under load one pass may finish
+     * only a single retirement round at an eighth of the default allowance, so
+     * clearing the shared arena backlog takes up to 512 passes.
+     *
+     * @var int Round count of that bound, so a stuck debt still fails the test
+     */
+    private const int MAX_OWED_RT_PASSES = 512;
 
     protected AgentManager $agents;
 
@@ -132,6 +155,8 @@ abstract class ChatProfilePageOwnerEnvironment extends RollbackIntegrationTestCa
         $this->databaseReader = new ChatDatabaseReader();
         $this->databaseReader->open();
         Hilos::$db->forgetLoadedDataForTest();
+        AccountStandingResolver::forgetAll();
+        RtOrdinaryAdmission::reset();
         $this->runtime = new ChatPageRuntime();
         // The claims other cases left stand for agents this worker does not run; the runtime fixture puts them back.
         foreach ([TruthSourceRegistry::class, RtTruthSourceRegistry::class] as $registry) {
@@ -160,6 +185,8 @@ abstract class ChatProfilePageOwnerEnvironment extends RollbackIntegrationTestCa
         $this->masterRtStream = null;
         $this->connectedTabs = [];
         FixtureCleanup::run(
+            static fn () => RtOrdinaryAdmission::reset(),
+            static fn () => AccountStandingResolver::forgetAll(),
             static fn () => SourceInterestRegistry::readsWhatItMounts(),
             function (): void {
                 foreach ($this->previousInterest as [$property, $value]) {
@@ -311,11 +338,12 @@ abstract class ChatProfilePageOwnerEnvironment extends RollbackIntegrationTestCa
     /**
      * @param string $tab Connection to open
      * @param ?int $userId Person signed in on it, or null for a guest
+     * @param ?int $impersonatorUserId Administrator behind a takeover, or null for an ordinary session
      * @return int Its session
      */
-    protected function connect(string $tab, ?int $userId): int
+    protected function connect(string $tab, ?int $userId, ?int $impersonatorUserId = null): int
     {
-        return $this->connectWithSession($tab, $userId)[0];
+        return $this->connectWithSession($tab, $userId, impersonatorUserId: $impersonatorUserId)[0];
     }
 
     /**
@@ -328,6 +356,7 @@ abstract class ChatProfilePageOwnerEnvironment extends RollbackIntegrationTestCa
      * @param ?int $createdAt Creation moment in UTC ms, or now when null
      * @param ?int $lastSeenAt Last-seen moment in UTC ms, or creation moment when null
      * @param ?int $expiresAt Expiry moment in UTC ms, or null for no expiry
+     * @param ?int $impersonatorUserId Administrator behind a takeover, or null for an ordinary session
      * @return array{0: int, 1: string} Session id and cookie token
      */
     protected function connectWithSession(
@@ -338,14 +367,15 @@ abstract class ChatProfilePageOwnerEnvironment extends RollbackIntegrationTestCa
         ?int $createdAt = null,
         ?int $lastSeenAt = null,
         ?int $expiresAt = null,
+        ?int $impersonatorUserId = null,
     ): array {
         $token = SessionToken::mint();
         $created = $createdAt ?? TimeHelper::nowMs();
         $lastSeen = $lastSeenAt ?? $created;
         Database::sql(
-            'INSERT INTO hilos_session (token, created_at, last_seen_at, expires_at, user_id, device_name, browser_time_zone)'
-            . ' VALUES (?, ?, ?, ?, ?, ?, ?)',
-            [$token, $created, $lastSeen, $expiresAt, $userId, $deviceName, $browserTimeZone],
+            'INSERT INTO hilos_session (token, created_at, last_seen_at, expires_at, user_id, device_name, browser_time_zone, impersonator_user_id)'
+            . ' VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+            [$token, $created, $lastSeen, $expiresAt, $userId, $deviceName, $browserTimeZone, $impersonatorUserId],
         );
         $sessionId = Database::lastInsertId();
         $this->runtime?->registerConnection($tab, $userId, $token, $sessionId);
@@ -544,22 +574,229 @@ abstract class ChatProfilePageOwnerEnvironment extends RollbackIntegrationTestCa
 
     /**
      * @param string $name Display name
+     * @param bool $admin Whether the person holds administrator rights
      * @return int Id of the new person
      */
-    protected static function person(string $name): int
+    protected static function person(string $name, bool $admin = false): int
     {
-        Database::sql('INSERT INTO hilos_user (name, admin, block) VALUES (?, 0, 0)', [$name]);
+        Database::sql('INSERT INTO hilos_user (name, admin, block) VALUES (?, ?, 0)', [$name, $admin ? 1 : 0]);
 
         return Database::lastInsertId();
     }
 
-    /** @return array<string, PageResponseSignalData|PageSubscriptionErrorSignalData> The one page frame each tab was sent, in the order of sending */
-    protected function takeFrames(): array
+    /**
+     * Seeds one confirmed sign-in method, one confirmed authenticator and one backup code outside this worker.
+     *
+     * @param int $userId Owner of the profile rows
+     * @param string $identifier Unique OAuth subject
+     * @param string $authenticatorLabel Confirmed authenticator label
+     * @param string $backupCode Unused backup code
+     * @param int $createdAt Moment in epoch milliseconds
+     * @return int Inserted identity id
+     */
+    protected static function seedProfileMethods(
+        int $userId,
+        string $identifier,
+        string $authenticatorLabel,
+        string $backupCode,
+        int $createdAt,
+    ): int {
+        Database::sql(
+            'INSERT INTO hilos_identity (user_id, type, identifier, provider, verified, created_at, updated_at) '
+                . 'VALUES (?, ?, ?, ?, 1, ?, ?)',
+            [$userId, IdentityType::OAUTH, $identifier, 'github', $createdAt, $createdAt],
+        );
+        $identityId = Database::lastInsertId();
+        Database::sql(
+            'INSERT INTO hilos_second_factor (user_id, label, secret, confirmed_at, created_at) VALUES (?, ?, ?, ?, ?)',
+            [$userId, $authenticatorLabel, 'JBSWY3DPEHPK3PXP', $createdAt, $createdAt],
+        );
+        Database::sql(
+            'INSERT INTO hilos_second_factor_backup_code (user_id, code, created_at) VALUES (?, ?, ?)',
+            [$userId, $backupCode, $createdAt],
+        );
+
+        return $identityId;
+    }
+
+    /**
+     * @param int $userId Owner of the export request
+     * @param int $requestedAt Request moment in epoch milliseconds
+     * @return int Inserted export id
+     */
+    protected static function storePreparingExport(int $userId, int $requestedAt): int
+    {
+        Database::sql(
+            'INSERT INTO hilos_data_export (user_id, state, requested_at) VALUES (?, ?, ?)',
+            [$userId, DataExportState::PREPARING, $requestedAt],
+        );
+
+        return Database::lastInsertId();
+    }
+
+    /**
+     * @param int $userId Owner of the ready copy
+     * @param int $requestedAt Request moment in epoch milliseconds
+     * @param int $finishedAt Completion moment in epoch milliseconds
+     * @param int $expiresAt Expiry moment in epoch milliseconds
+     * @param string $storedName Stored archive file name
+     * @param int $sizeBytes Archive size in bytes
+     * @return int Inserted export id
+     */
+    protected static function storeReadyExport(
+        int $userId,
+        int $requestedAt,
+        int $finishedAt,
+        int $expiresAt,
+        string $storedName,
+        int $sizeBytes,
+    ): int {
+        Database::sql(
+            'INSERT INTO hilos_data_export (user_id, state, requested_at, finished_at, expires_at, stored_name, size_bytes, time_zone) '
+                . 'VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+            [$userId, DataExportState::READY, $requestedAt, $finishedAt, $expiresAt, $storedName, $sizeBytes, 'UTC'],
+        );
+
+        return Database::lastInsertId();
+    }
+
+    /**
+     * @param int $exportId Existing export row id
+     * @param int $finishedAt Completion moment in epoch milliseconds
+     * @param int $expiresAt Expiry moment in epoch milliseconds
+     * @param string $storedName Stored archive file name
+     * @param int $sizeBytes Archive size in bytes
+     */
+    protected static function finishExportInDatabase(
+        int $exportId,
+        int $finishedAt,
+        int $expiresAt,
+        string $storedName,
+        int $sizeBytes,
+    ): void {
+        Database::sql(
+            'UPDATE hilos_data_export SET state = ?, finished_at = ?, expires_at = ?, stored_name = ?, size_bytes = ?, time_zone = ? '
+                . 'WHERE id = ?',
+            [DataExportState::READY, $finishedAt, $expiresAt, $storedName, $sizeBytes, 'UTC', $exportId],
+        );
+    }
+
+    /**
+     * Delivers DB_SYNC_CREATED for a preparing export written by the data export worker.
+     *
+     * @param int $exportId Inserted export row id
+     * @param int $userId Owner of the export
+     * @param int $requestedAt Request moment in epoch milliseconds
+     */
+    protected function hearDataExportCreated(int $exportId, int $userId, int $requestedAt): void
+    {
+        $this->receive(new WorkerDbSyncCreatedMessageDTO(new DbSyncCreatedSignalData(
+            HilosDbContext::dataExports,
+            (string)$exportId,
+            [
+                EntityDataExport::id => $exportId,
+                EntityDataExport::user_id => $userId,
+                EntityDataExport::state => DataExportState::PREPARING,
+                EntityDataExport::requested_at => $requestedAt,
+                EntityDataExport::finished_at => null,
+                EntityDataExport::expires_at => null,
+                EntityDataExport::stored_name => null,
+                EntityDataExport::size_bytes => null,
+                EntityDataExport::time_zone => null,
+            ],
+        )));
+    }
+
+    /**
+     * Delivers DB_SYNC_UPDATED for an export finished ready by the data export worker.
+     *
+     * @param int $exportId Existing export row id
+     * @param int $finishedAt Completion moment in epoch milliseconds
+     * @param int $expiresAt Expiry moment in epoch milliseconds
+     * @param string $storedName Stored archive file name
+     * @param int $sizeBytes Archive size in bytes
+     */
+    protected function hearDataExportReady(
+        int $exportId,
+        int $finishedAt,
+        int $expiresAt,
+        string $storedName,
+        int $sizeBytes,
+    ): void {
+        $this->receive(new WorkerDbSyncUpdatedMessageDTO(new DbSyncUpdatedSignalData(
+            HilosDbContext::dataExports,
+            (string)$exportId,
+            [
+                EntityDataExport::state => DataExportState::READY,
+                EntityDataExport::finished_at => $finishedAt,
+                EntityDataExport::expires_at => $expiresAt,
+                EntityDataExport::stored_name => $storedName,
+                EntityDataExport::size_bytes => $sizeBytes,
+                EntityDataExport::time_zone => 'UTC',
+            ],
+        )));
+    }
+
+    /**
+     * @param int $userId Person whose erasure has begun
+     * @param int $nowMs Current moment in epoch milliseconds
+     */
+    protected static function startAccountErasure(int $userId, int $nowMs): void
+    {
+        Database::sql(
+            'INSERT INTO hilos_account_deletion (user_id, requested_at, effective_at, started_at) VALUES (?, ?, ?, ?)',
+            [$userId, $nowMs, $nowMs, $nowMs],
+        );
+    }
+
+    /**
+     * @param int $userId Folded account id
+     * @param int $survivorUserId Survivor account id
+     * @param int $mergedAt Merge moment in epoch milliseconds
+     */
+    protected static function markAccountMerged(int $userId, int $survivorUserId, int $mergedAt): void
+    {
+        Database::sql(
+            'INSERT INTO hilos_user_merge (user_id, survivor_user_id, merged_at) VALUES (?, ?, ?)',
+            [$userId, $survivorUserId, $mergedAt],
+        );
+    }
+
+    /**
+     * Accepts only the superseded first chat terms revision so the person's standing is frozen.
+     *
+     * @param int $userId Person to freeze on lapsed terms
+     * @param int $acceptedAt Acceptance moment in epoch milliseconds
+     */
+    protected static function freezeOnPreviousTerms(int $userId, int $acceptedAt): void
+    {
+        Database::sql(
+            'INSERT INTO hilos_legal_acceptance (user_id, document, revision_id, accepted_at) VALUES (?, ?, ?, ?)',
+            [$userId, LegalDocument::TERMS->value, '2026-09-17', $acceptedAt],
+        );
+        AccountStandingResolver::forgetAll();
+    }
+
+    /** @return list<int|string> Export row ids currently held in this worker's ORM cache */
+    protected static function cachedDataExportIds(): array
+    {
+        $collection = Hilos::$db->getObjectCollection(HilosDbContext::dataExports);
+        self::assertInstanceOf(Objects::class, $collection);
+
+        return array_keys(new ReflectionProperty(Objects::class, 'objects')->getValue($collection));
+    }
+
+    /**
+     * @param ?GroupSocketFixture $socket Optional socket master to apply queued group joins to
+     * @return array<string, PageResponseSignalData|PageSubscriptionErrorSignalData> The one page frame each tab was sent, in the order of sending
+     */
+    protected function takeFrames(?GroupSocketFixture $socket = null): array
     {
         $this->joins = [];
         $frames = [];
         while (($signal = Hilos::$sr->getNextQueuedSignal()) !== null) {
             if ($signal instanceof GroupOperationDispatch) {
+                $socket?->apply($signal);
                 $this->joins[$signal->acceptKey][] = $signal->operation->group;
                 continue;
             }
@@ -627,7 +864,11 @@ abstract class ChatProfilePageOwnerEnvironment extends RollbackIntegrationTestCa
         )));
     }
 
-    /** @param RtSyncSignalDataInterface $signalData RT sync fact streamed from the master */
+    /**
+     * Streams one RT sync fact from the master and drains every RT pass the worker still owes.
+     *
+     * @param RtSyncSignalDataInterface $signalData RT sync fact streamed from the master
+     */
     private function streamRtSync(RtSyncSignalDataInterface $signalData): void
     {
         $this->masterRtStream ??= new RtSyncStreamChannel(
@@ -636,13 +877,12 @@ abstract class ChatProfilePageOwnerEnvironment extends RollbackIntegrationTestCa
         );
         $this->masterRtStream->send($signalData);
 
-        // Drive the worker loop's follow-up RT passes before the fixture flushes the browser queue.
-        $advance = new ReflectionMethod(WorkerManager::class, 'runRtPass');
-        $hasWork = new ReflectionMethod(WorkerManager::class, 'hasRtPassWork');
-        for ($pass = 0; $pass < 16 && $hasWork->invoke($this->worker); $pass++) {
-            $advance->invoke($this->worker);
+        $pass = new ReflectionMethod(WorkerManager::class, 'runRtPass');
+        $owes = new ReflectionMethod(WorkerManager::class, 'hasRtPassWork');
+        for ($passes = 0; $passes < self::MAX_OWED_RT_PASSES && $owes->invoke($this->worker); $passes++) {
+            ExecutionContext::run(new ExecutionFrame(), fn () => $pass->invoke($this->worker));
         }
-        self::assertFalse($hasWork->invoke($this->worker), 'The worker finished its RT passes before flushing the browser queue');
+        self::assertFalse($owes->invoke($this->worker), 'The RT passes the worker owed are run');
     }
 
     /** @param WorkerDTO $message Frame of the master, handled outside any agent */
@@ -676,13 +916,21 @@ abstract class ChatProfilePageOwnerEnvironment extends RollbackIntegrationTestCa
 }
 
 /**
- * The profile root of chat is served by the agent of the person behind the tab, and by the users library for a guest (HIL-2701).
+ * The migrated profile pages of chat are served by the agent of the person behind the tab, and by
+ * the users library for a guest (HIL-2701, HIL-2704, HIL-2709).
  *
- * Every frame goes through the production chat worker, and the agents are the ones the page's route names.
+ * Every frame goes through the production chat worker, and the agents are the ones each page's route names.
  */
 #[IntegrationTest]
 final class ChatProfilePageOwnerIntegrationTest extends ChatProfilePageOwnerEnvironment
 {
+    /** 2026-09-27T10:00:00Z in epoch milliseconds. */
+    private const int EXPORT_ORDERED_AT = 1790503200000;
+    /** 2026-09-27T10:01:00Z in epoch milliseconds. */
+    private const int EXPORT_FINISHED_AT = 1790503260000;
+    /** 2026-10-04T10:01:00Z in epoch milliseconds. */
+    private const int EXPORT_EXPIRES_AT = 1791108060000;
+
     /** A guest is refused at the users library: nobody's agent is started for the page, and the tab joins no group. */
     public function testAGuestIsRefusedAtTheUsersLibrary(): void
     {
@@ -1263,6 +1511,289 @@ final class ChatProfilePageOwnerIntegrationTest extends ChatProfilePageOwnerEnvi
     }
 
     /**
+     * On Personal Data, a guest is refused at the users library without starting a person agent; a mismatched
+     * owner or a closed account (begun erasure or merge) is refused before reading exports or joining groups.
+     */
+    public function testProfileDataGuestAndClosedOwnersAreRefusedBeforeReadingExportsOrJoiningGroups(): void
+    {
+        $alex = self::person('Alex');
+        $robin = self::person('Robin');
+        $erasing = self::person('Erasing');
+        $merged = self::person('Merged');
+        self::storeReadyExport($alex, self::EXPORT_ORDERED_AT, self::EXPORT_FINISHED_AT, self::EXPORT_EXPIRES_AT, 'alex.zip', 128);
+        self::storeReadyExport($erasing, self::EXPORT_ORDERED_AT, self::EXPORT_FINISHED_AT, self::EXPORT_EXPIRES_AT, 'erasing.zip', 256);
+        self::storeReadyExport($merged, self::EXPORT_ORDERED_AT, self::EXPORT_FINISHED_AT, self::EXPORT_EXPIRES_AT, 'merged.zip', 512);
+        self::startAccountErasure($erasing, self::EXPORT_ORDERED_AT);
+        self::markAccountMerged($merged, $alex, self::EXPORT_ORDERED_AT);
+
+        $this->connect(self::FIRST, null);
+        $library = $this->startOwner(null, ProfileDataPage::PAGE);
+        self::assertSame(HilosAgentType::HILOS_USERS_LIBRARY, $library);
+        $this->takeFrames();
+
+        $this->subscribe($library, self::FIRST, ProfileDataPage::PAGE);
+        $this->assertRefusedGuest(ProfileDataPage::PAGE);
+        self::assertSame([$library], array_keys($this->agents->getAgents()));
+        $this->unsubscribe($library, self::FIRST, ProfileDataPage::PAGE);
+
+        $this->bindFirst($alex);
+        $ofRobin = $this->startOwner($robin, ProfileDataPage::PAGE);
+        $this->takeFrames();
+        self::assertSame([], self::cachedDataExportIds());
+
+        $this->subscribe($ofRobin, self::FIRST, ProfileDataPage::PAGE);
+        $this->assertRefused(self::FIRST, ProfileDataPage::PAGE, HttpConstants::HTTP_CONFLICT, 'conflict');
+        self::assertSame([], self::cachedDataExportIds());
+        $this->unsubscribe($ofRobin, self::FIRST, ProfileDataPage::PAGE);
+
+        self::assertTrue(isset(Hilos::$db->users[$erasing]));
+        self::assertNotNull(Hilos::$db->accountDeletions->startedOf($erasing));
+        $this->bindFirst($erasing);
+        $ofErasing = $this->startOwner($erasing, ProfileDataPage::PAGE);
+        $this->takeFrames();
+
+        $this->subscribe($ofErasing, self::FIRST, ProfileDataPage::PAGE);
+        $this->assertRefused(self::FIRST, ProfileDataPage::PAGE, HttpConstants::HTTP_INTERNAL_ERROR, 'internal_error');
+        self::assertSame([], self::cachedDataExportIds());
+        $this->unsubscribe($ofErasing, self::FIRST, ProfileDataPage::PAGE);
+
+        self::assertTrue(isset(Hilos::$db->users[$merged]));
+        self::assertTrue(isset(Hilos::$db->userMerges[$merged]));
+        $this->connect(self::SECOND, $merged);
+        $ofMerged = $this->startOwner($merged, ProfileDataPage::PAGE);
+        $this->takeFrames();
+
+        $this->subscribe($ofMerged, self::SECOND, ProfileDataPage::PAGE);
+        $this->assertRefused(self::SECOND, ProfileDataPage::PAGE, HttpConstants::HTTP_INTERNAL_ERROR, 'internal_error');
+        self::assertSame([], self::cachedDataExportIds());
+    }
+
+    /**
+     * Personal Data answers with common profile sections and only the current person's export state, joins
+     * their live export group, fans readiness without reload, and reuses warmed profile memory on re-delivery.
+     */
+    public function testProfileDataDeliversLiveReadyExportAndReusesWarmedProfileMemory(): void
+    {
+        $alex = self::person('Alex');
+        $robin = self::person('Robin');
+        $alexIdentity = self::seedProfileMethods($alex, 'alex-data-id', 'Alex app', 'ALEXCODE', self::EXPORT_ORDERED_AT);
+        $robinIdentity = self::seedProfileMethods($robin, 'robin-data-id', 'Robin app', 'ROBINCODE', self::EXPORT_ORDERED_AT);
+        self::storeReadyExport($robin, self::EXPORT_ORDERED_AT, self::EXPORT_FINISHED_AT, self::EXPORT_EXPIRES_AT, 'robin.zip', 999);
+        $this->connect(self::FIRST, $alex);
+        $this->connect(self::SECOND, $robin);
+        $ofAlex = $this->startOwner($alex, ProfileDataPage::PAGE);
+        $ofRobin = $this->startOwner($robin, ProfileDataPage::PAGE);
+        $this->takeFrames();
+
+        $socket = new GroupSocketFixture();
+        try {
+            $socket->open(self::FIRST);
+            $socket->open(self::SECOND);
+
+            $this->subscribe($ofAlex, self::FIRST, ProfileDataPage::PAGE);
+            $this->subscribe($ofRobin, self::SECOND, ProfileDataPage::PAGE);
+            $frames = $this->takeFrames($socket);
+            self::assertSame([self::FIRST, self::SECOND], array_keys($frames));
+
+            $alexPayload = self::profileDataPayload($frames[self::FIRST]);
+            self::assertArrayHasKey(DataExportStateProjector::SECTION, $alexPayload->data);
+            self::assertNull($alexPayload->data[DataExportStateProjector::SECTION]);
+            self::assertSame(Hilos::hasFeature(HilosFeature::PROFILE_PHOTO), $alexPayload->data[ProfileDataPage::PROFILE_PHOTO_SECTION]);
+            self::assertSame(['Alex app'], array_column($alexPayload->data[ProfileDataPage::SECOND_FACTOR_SECTION]['authenticators'], 'label'));
+            self::assertSame(1, $alexPayload->data[ProfileDataPage::SECOND_FACTOR_SECTION]['backupCodesLeft']);
+            self::assertSame([$alexIdentity], self::identityIdsIn($alexPayload));
+            self::assertSame([SecondFactorGroup::forUser($alex), DataExportGroup::forUser($alex)], $this->joins[self::FIRST]);
+            self::assertSame(SecondFactorGroup::forUser($alex), $socket->router->groupSubscriptionName(self::FIRST, SecondFactorGroup::NAME));
+            self::assertSame(DataExportGroup::forUser($alex), $socket->router->groupSubscriptionName(self::FIRST, DataExportGroup::NAME));
+            $this->assertServedBy(HilosAgentType::HILOS_USER, (string)$alex, ProfileDataPage::PAGE, self::FIRST);
+
+            $robinPayload = self::profileDataPayload($frames[self::SECOND]);
+            self::assertSame(DataExportState::READY, $robinPayload->data[DataExportStateProjector::SECTION][DataExportStateSignalData::state]);
+            self::assertSame(999, $robinPayload->data[DataExportStateProjector::SECTION][DataExportStateSignalData::sizeBytes]);
+            self::assertSame([$robinIdentity], self::identityIdsIn($robinPayload));
+            self::assertSame(DataExportGroup::forUser($robin), $socket->router->groupSubscriptionName(self::SECOND, DataExportGroup::NAME));
+
+            $alexExportId = self::storePreparingExport($alex, self::EXPORT_ORDERED_AT);
+            $this->hearDataExportCreated($alexExportId, $alex, self::EXPORT_ORDERED_AT);
+            self::assertSame(DataExportState::PREPARING, Hilos::$db->dataExports->ofUser($alex)?->state);
+
+            self::finishExportInDatabase($alexExportId, self::EXPORT_FINISHED_AT, self::EXPORT_EXPIRES_AT, 'alex.zip', 4321);
+            $this->hearDataExportReady($alexExportId, self::EXPORT_FINISHED_AT, self::EXPORT_EXPIRES_AT, 'alex.zip', 4321);
+
+            $expectedReady = [
+                DataExportStateSignalData::state => DataExportState::READY,
+                DataExportStateSignalData::requestedAt => self::EXPORT_ORDERED_AT,
+                DataExportStateSignalData::finishedAt => self::EXPORT_FINISHED_AT,
+                DataExportStateSignalData::expiresAt => self::EXPORT_EXPIRES_AT,
+                DataExportStateSignalData::sizeBytes => 4321,
+            ];
+            $published = new SignalDTO(
+                new SignalSource(HilosAgentType::HILOS_DATA_EXPORT),
+                new SignalType(SignalTypeConstants::WS_GROUP),
+                new SignalName(HilosSignalConstants::HILOS_DATA_EXPORT_STATE),
+                new WebSocketSignalData(data: DataExportStateProjector::stateFor($alex), targetGroup: DataExportGroup::forUser($alex)),
+            );
+            self::assertSame(
+                [self::FIRST],
+                array_map(static function (Destination $destination): string {
+                    self::assertInstanceOf(WebSocketDestination::class, $destination);
+
+                    return $destination->acceptKey;
+                }, $socket->router->localClientDestinations($published)),
+            );
+            self::assertSame(
+                $expectedReady,
+                DataExportStateSignalData::fromArray($published->data->data->toArray())->dataExport,
+            );
+
+            $oneExportRead = self::selectsOf(static fn () => Hilos::$db->dataExports->ofUser($alex));
+            self::assertGreaterThan(0, $oneExportRead);
+            $warmSelects = self::selectsOf(fn () => $this->subscribe($ofAlex, self::FIRST, ProfileDataPage::PAGE));
+            self::assertSame(
+                $oneExportRead,
+                $warmSelects,
+                'Only the export lookup hits the database; profile sets come from warmed owner memory',
+            );
+            $warmFrames = $this->takeFrames();
+            self::assertSame([self::FIRST], array_keys($warmFrames));
+            $warmPayload = self::profileDataPayload($warmFrames[self::FIRST]);
+            self::assertSame($expectedReady, $warmPayload->data[DataExportStateProjector::SECTION]);
+            self::assertSame(['Alex app'], array_column($warmPayload->data[ProfileDataPage::SECOND_FACTOR_SECTION]['authenticators'], 'label'));
+            self::assertSame([$alexIdentity], self::identityIdsIn($warmPayload));
+        } finally {
+            $socket->close();
+        }
+    }
+
+    /**
+     * Leaving one tab keeps the other's subscription and export interest alive; leaving the last tab drops the
+     * worker's export cache before the next open, and changing the session person hands the page to the new owner.
+     */
+    public function testProfileDataTabReleaseDropsLastCacheAndHandoffFollowsThePerson(): void
+    {
+        $alex = self::person('Alex');
+        $robin = self::person('Robin');
+        $alexExportId = self::storePreparingExport($alex, self::EXPORT_ORDERED_AT);
+        self::storeReadyExport($robin, self::EXPORT_ORDERED_AT, self::EXPORT_FINISHED_AT, self::EXPORT_EXPIRES_AT, 'robin.zip', 777);
+        $this->connect(self::FIRST, $alex);
+        $this->connect(self::SECOND, $alex);
+        $ofAlex = $this->startOwner($alex, ProfileDataPage::PAGE);
+        $ofRobin = $this->startOwner($robin, ProfileDataPage::PAGE);
+        $library = $this->startOwner(null, ProfileDataPage::PAGE);
+        $this->takeFrames();
+
+        $this->subscribe($ofAlex, self::FIRST, ProfileDataPage::PAGE);
+        $this->subscribe($ofAlex, self::SECOND, ProfileDataPage::PAGE);
+        $opened = $this->takeFrames();
+        self::assertSame([self::FIRST, self::SECOND], array_keys($opened));
+        foreach ($opened as $frame) {
+            self::assertSame(
+                DataExportState::PREPARING,
+                self::profileDataPayload($frame)->data[DataExportStateProjector::SECTION][DataExportStateSignalData::state],
+            );
+        }
+        $kept = Hilos::$sr->pageSubscription(self::SECOND);
+        self::assertNotNull($kept);
+        $secondDbReads = SourceInterestRegistry::collectionsOfConsumer(SourceConsumer::page(self::SECOND), SourceChange::KIND_DB);
+        self::assertContains(HilosDbContext::dataExports, $secondDbReads);
+
+        $this->unsubscribe($ofAlex, self::FIRST, ProfileDataPage::PAGE);
+        self::assertSame($kept, Hilos::$sr->pageSubscription(self::SECOND));
+        self::assertSame($secondDbReads, SourceInterestRegistry::collectionsOfConsumer(SourceConsumer::page(self::SECOND), SourceChange::KIND_DB));
+        self::assertTrue(SourceInterestRegistry::hasConsumers(SourceChange::KIND_DB, HilosDbContext::dataExports));
+        self::assertSame([$alexExportId], self::cachedDataExportIds());
+
+        $this->unsubscribe($ofAlex, self::SECOND, ProfileDataPage::PAGE);
+        self::assertFalse(SourceInterestRegistry::hasConsumers(SourceChange::KIND_DB, HilosDbContext::dataExports));
+        self::assertSame([], self::cachedDataExportIds());
+
+        // Without any subscriber here, another worker finishes the export and no DB_SYNC arrives.
+        self::finishExportInDatabase($alexExportId, self::EXPORT_FINISHED_AT, self::EXPORT_EXPIRES_AT, 'alex-fresh.zip', 2048);
+
+        $this->subscribe($ofAlex, self::FIRST, ProfileDataPage::PAGE);
+        $reopened = $this->takeFrames();
+        self::assertSame([self::FIRST], array_keys($reopened));
+        self::assertSame(
+            DataExportState::READY,
+            self::profileDataPayload($reopened[self::FIRST])->data[DataExportStateProjector::SECTION][DataExportStateSignalData::state],
+        );
+        self::assertSame(
+            2048,
+            self::profileDataPayload($reopened[self::FIRST])->data[DataExportStateProjector::SECTION][DataExportStateSignalData::sizeBytes],
+        );
+
+        $this->bindFirst($robin);
+        $this->handoff($ofAlex, $ofRobin, ProfileDataPage::PAGE);
+        $handed = $this->takeFrames();
+        self::assertSame([self::FIRST], array_keys($handed));
+        self::assertSame(
+            777,
+            self::profileDataPayload($handed[self::FIRST])->data[DataExportStateProjector::SECTION][DataExportStateSignalData::sizeBytes],
+        );
+        self::assertSame([self::FIRST => [SecondFactorGroup::forUser($robin), DataExportGroup::forUser($robin)]], $this->joins);
+        $this->assertServedBy(HilosAgentType::HILOS_USER, (string)$robin, ProfileDataPage::PAGE, self::FIRST);
+
+        $this->bindFirst(null);
+        $this->handoff($ofRobin, $library, ProfileDataPage::PAGE);
+        $this->assertRefusedGuest(ProfileDataPage::PAGE);
+    }
+
+    /** A frozen person still opens Personal Data at their own agent while ordinary profile pages refuse them. */
+    public function testProfileDataStaysOpenWhileFrozen(): void
+    {
+        $frozen = self::person('Frozen');
+        self::storeReadyExport($frozen, self::EXPORT_ORDERED_AT, self::EXPORT_FINISHED_AT, self::EXPORT_EXPIRES_AT, 'frozen.zip', 321);
+        self::freezeOnPreviousTerms($frozen, self::EXPORT_ORDERED_AT);
+        self::assertTrue(AccountStandingResolver::isFrozen($frozen));
+        $this->connect(self::FIRST, $frozen);
+        $ofFrozen = $this->startOwner($frozen, ProfileDataPage::PAGE);
+        $this->takeFrames();
+
+        $this->subscribe($ofFrozen, self::FIRST, ProfilePage::PAGE);
+        $this->assertRefused(self::FIRST, ProfilePage::PAGE, HttpConstants::HTTP_FORBIDDEN, 'account_frozen');
+        $this->unsubscribe($ofFrozen, self::FIRST, ProfilePage::PAGE);
+
+        $this->subscribe($ofFrozen, self::FIRST, ProfileDataPage::PAGE);
+        $frozenFrames = $this->takeFrames();
+        self::assertSame([self::FIRST], array_keys($frozenFrames));
+        self::assertSame(
+            321,
+            self::profileDataPayload($frozenFrames[self::FIRST])->data[DataExportStateProjector::SECTION][DataExportStateSignalData::sizeBytes],
+        );
+        self::assertSame([self::FIRST => [SecondFactorGroup::forUser($frozen), DataExportGroup::forUser($frozen)]], $this->joins);
+        $this->assertServedBy(HilosAgentType::HILOS_USER, (string)$frozen, ProfileDataPage::PAGE, self::FIRST);
+    }
+
+    /** Under impersonation, Personal Data answers at the represented person's agent with the represented person's export. */
+    public function testProfileDataAnswersForRepresentedPersonUnderImpersonation(): void
+    {
+        $admin = self::person('Administrator', admin: true);
+        $represented = self::person('Represented');
+        self::storeReadyExport($admin, self::EXPORT_ORDERED_AT, self::EXPORT_FINISHED_AT, self::EXPORT_EXPIRES_AT, 'admin.zip', 111);
+        self::storeReadyExport($represented, self::EXPORT_ORDERED_AT, self::EXPORT_FINISHED_AT, self::EXPORT_EXPIRES_AT, 'represented.zip', 222);
+        $this->connect(self::SECOND, $represented, impersonatorUserId: $admin);
+        self::assertSame($admin, Takeover::administratorBehind(self::SECOND));
+        self::assertSame($represented, Hilos::$browser->resolveActionUserId(self::SECOND));
+        $ofAdmin = $this->startOwner($admin, ProfileDataPage::PAGE);
+        $ofRepresented = $this->startOwner($represented, ProfileDataPage::PAGE);
+        $this->takeFrames();
+
+        $this->subscribe($ofAdmin, self::SECOND, ProfileDataPage::PAGE);
+        $this->assertRefused(self::SECOND, ProfileDataPage::PAGE, HttpConstants::HTTP_CONFLICT, 'conflict');
+        $this->unsubscribe($ofAdmin, self::SECOND, ProfileDataPage::PAGE);
+
+        $this->subscribe($ofRepresented, self::SECOND, ProfileDataPage::PAGE);
+        $representedFrames = $this->takeFrames();
+        self::assertSame([self::SECOND], array_keys($representedFrames));
+        self::assertSame(
+            222,
+            self::profileDataPayload($representedFrames[self::SECOND])->data[DataExportStateProjector::SECTION][DataExportStateSignalData::sizeBytes],
+        );
+        self::assertSame([self::SECOND => [SecondFactorGroup::forUser($represented), DataExportGroup::forUser($represented)]], $this->joins);
+        $this->assertServedBy(HilosAgentType::HILOS_USER, (string)$represented, ProfileDataPage::PAGE, self::SECOND);
+    }
+
+    /**
      * Two active tabs of one owner receive one consistent full Agreements answer after an ordinary
      * acceptance command and its committed DB-sync fact; a leaving subscription and a foreign tab
      * receive nothing, and warm repeats before and after the change read no legal_acceptances rows.
@@ -1477,20 +2008,28 @@ final class ChatProfilePageOwnerIntegrationTest extends ChatProfilePageOwnerEnvi
     /**
      * The first tab was sent the refusal of a guest and nothing else, and its subscription stays with the users library.
      *
-     * @param string $page Page key whose refusal is expected
+     * @param string $page Page key the guest attempted to open
      */
     private function assertRefusedGuest(string $page = ProfilePage::PAGE): void
     {
-        $frames = $this->takeFrames();
-        self::assertSame([self::FIRST], array_keys($frames));
-        $refusal = $frames[self::FIRST];
-        self::assertInstanceOf(PageSubscriptionErrorSignalData::class, $refusal);
-        self::assertSame(
-            [$page, HttpConstants::HTTP_UNAUTHORIZED, 'unauthorized'],
-            [$refusal->page, $refusal->httpCode, $refusal->errorCode],
-        );
-        self::assertSame([], $this->joins);
+        $this->assertRefused(self::FIRST, $page, HttpConstants::HTTP_UNAUTHORIZED, 'unauthorized');
         $this->assertServedBy(HilosAgentType::HILOS_USERS_LIBRARY, null, $page);
+    }
+
+    /**
+     * @param string $tab Tab that received the refusal
+     * @param string $page Page key named by the refusal
+     * @param int $httpCode Expected HTTP status code
+     * @param string $errorCode Expected wire error code
+     */
+    private function assertRefused(string $tab, string $page, int $httpCode, string $errorCode): void
+    {
+        $frames = $this->takeFrames();
+        self::assertSame([$tab], array_keys($frames));
+        $refusal = $frames[$tab];
+        self::assertInstanceOf(PageSubscriptionErrorSignalData::class, $refusal);
+        self::assertSame([$page, $httpCode, $errorCode], [$refusal->page, $refusal->httpCode, $refusal->errorCode]);
+        self::assertSame([], $this->joins);
     }
 
     /**
@@ -1526,16 +2065,48 @@ final class ChatProfilePageOwnerIntegrationTest extends ChatProfilePageOwnerEnvi
     }
 
     /**
-     * @param string $agentType Type of the agent the first tab's subscription must name
+     * @param string $agentType Type of the agent the tab's subscription must name
      * @param ?string $agentIndex Its instance, or null for the users library
      * @param string $page Page key the subscription must name
+     * @param string $tab Connection whose subscription is checked
      */
-    private function assertServedBy(string $agentType, ?string $agentIndex, string $page = ProfilePage::PAGE): void
-    {
-        $subscription = Hilos::$sr->pageSubscription(self::FIRST);
+    private function assertServedBy(
+        string $agentType,
+        ?string $agentIndex,
+        string $page = ProfilePage::PAGE,
+        string $tab = self::FIRST,
+    ): void {
+        $subscription = Hilos::$sr->pageSubscription($tab);
         self::assertSame(
             [$page, $agentType, $agentIndex],
             [$subscription?->page, $subscription?->agentType, $subscription?->agentIndex],
+        );
+    }
+
+    /**
+     * @param PageResponseSignalData|PageSubscriptionErrorSignalData $frame Frame a tab was sent
+     * @return PagePayload Restored payload of a personal-data page answer
+     */
+    private static function profileDataPayload(PageResponseSignalData|PageSubscriptionErrorSignalData $frame): PagePayload
+    {
+        self::assertInstanceOf(PageResponseSignalData::class, $frame);
+        self::assertSame(ProfileDataPage::PAGE, $frame->pageKey);
+
+        return PageResponseSignalData::fromArray($frame->toArray())->payload;
+    }
+
+    /**
+     * @param PagePayload $payload Restored page payload carrying the profile identities browser list
+     * @return list<int> Identity ids projected for the tab's person
+     */
+    private static function identityIdsIn(PagePayload $payload): array
+    {
+        $items = $payload->lists[HilosProfileIdentitiesBrowserList::LIST][PagePayload::items];
+        self::assertCount(1, $items);
+
+        return array_map(
+            static fn (array $identity): int => (int)$identity[Identity::id],
+            $items[0][PagePayload::slots][HilosDbContext::identities],
         );
     }
 

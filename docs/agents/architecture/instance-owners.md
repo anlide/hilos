@@ -153,7 +153,7 @@ declaration; the two shapes, the reason and the price of each are in
 The person's agent declares the index, idle window, row claim and child-set
 claims (HIL-630), and takes the frames of the edits that have moved to it
 (HIL-1404). The shop's `CheckoutPage` and chat's profile
-[Overview, Ways to sign in, Sessions and Agreements](#what-a-subscription-reads)
+[Overview, Ways to sign in, Sessions, Agreements and Your data](#what-a-subscription-reads)
 address the person's agent.
 Every other registered profile page still goes to its project's shared agent.
 
@@ -410,10 +410,10 @@ account and one whose erasure has begun are refused in the same words as an edit
 
 ### What a subscription reads
 
-The person's own agent serves chat's Overview, Ways to sign in, Sessions and
-Agreements.
-The shared agents of the demos serve the remaining registered profile pages.
-A section moves to the person's agent by naming `PERSON_SUBSCRIPTION_AGENT_TYPE` and
+The person's own agent serves chat's Overview, Ways to sign in, Sessions,
+Agreements and Your data. The shared agents of the demos serve the remaining
+registered profile pages. A section moves to the person's agent by naming
+`PERSON_SUBSCRIPTION_AGENT_TYPE` and
 `PERSON_SUBSCRIPTION_AGENT_INDEX` as its own `SUBSCRIPTION_AGENT_TYPE` and
 `SUBSCRIPTION_AGENT_INDEX`: the address is the person behind the connection,
 and the users library refuses a guest. Such a section answers 409 at any other
@@ -496,7 +496,7 @@ chat subscription takes from the person's agent and names its leaf. See
 | Devices | DB push subscriptions including expired rows, notification channel state | `profileDevices` list changes and `NotificationGroup` preference updates | Read personal subscriptions from memory alongside channel state (not in the code yet — HIL-2706). |
 | Agreements | DB acceptances, catalog and date at reply time; in chat the acceptances come from the memory of the person's agent | `LegalAgreementsGroup` updates state, and a change of held or current revision triggers a full refresh of state and texts together; in chat the page leaves `LegalAgreementsGroup` unjoined and re-sends the complete `page_response` on committed `legalAcceptances` DB-sync facts | Apply the current catalog and date to acceptances in memory, with complete page resends on acceptance facts (built, HIL-2707). |
 | Revision history | Personal DB acceptance marks on shared published revisions | `LegalAgreementsGroup` updates marks. Text and comparison are on demand. | Read marks from memory against the shared history (not in the code yet — HIL-2708). |
-| Your data | Export agent's `dataExports` row for this person or its absence | `DataExportGroup` reports readiness and other changes for that person | Serve the page with the export agent still supplying copy state and updates (not in the code yet — HIL-2709). |
+| Your data | Export agent's `dataExports` row for this person or its absence; in chat the person's agent serves the page, taking the common sections from memory and still reading `dataExports` | `DataExportGroup` reports readiness and other changes for that person | Served by the person's agent, with the export agent still supplying copy state and updates (built, HIL-2709). |
 
 ### Releasing one connection
 
@@ -525,11 +525,10 @@ and the connection's page-handoff identity. These checks limit late answers
 from the previous opening independently of remote worker cleanup.
 Checking continued updates in an open profile
 during a move is (not in the code yet — HIL-2716). Chat's Overview (HIL-2701),
-Ways to sign in (HIL-2702), Sessions (HIL-2704) and Agreements (HIL-2707) use
-this subscription route.
-An indexed page action needs a live subscription to that page. In chat,
-`hilos_link_oauth_start` uses that subscription to reach the agent serving
-Ways to sign in.
+Ways to sign in (HIL-2702), Sessions (HIL-2704), Agreements (HIL-2707) and Your
+data (HIL-2709) use this subscription route. An indexed page action needs a live
+subscription to that page. In chat, `hilos_link_oauth_start` uses that
+subscription to reach the agent serving Ways to sign in.
 
 When the release reaches the serving worker, release only the old page's
 resources for this connection. Leave other tabs subscribed.
@@ -696,6 +695,7 @@ what landed and point any remaining promise at its implementing leaf.
 | HIL-2702 | Chat's [Ways to sign in subscription](#what-a-subscription-reads) at the person's agent, with identities and passkeys taken from memory. The tab's live subscription routes `hilos_link_oauth_start` to that same agent (built). |
 | HIL-2704 | Chat's [Sessions subscription](#what-a-subscription-reads) at the person's agent, taking the person's name and common section state from memory while keeping durable sessions and live tabs with their sources (built). |
 | HIL-2707 | Chat's [Agreements subscription](#what-a-subscription-reads) at the person's agent, projecting `legalAgreements` and `legalAgreementTexts` from acceptance memory against the current catalog and date, with complete page resends on committed `legalAcceptances` DB-sync facts instead of `LegalAgreementsGroup` (built). |
+| HIL-2709 | Chat's Your data [subscription](#what-a-subscription-reads) at the person's agent, with the export agent still supplying copy state and updates (built). |
 | HIL-2710 | Exercise the full provider-link start in chat after a session change, including the provider check and delivery of the reply to the requesting tab (not in the code yet — HIL-2710). |
 | HIL-2711 | Route `hilos_legal_revision_text` through the tab's live Revision history subscription in chat to read the selected text (not in the code yet — HIL-2711). |
 | HIL-2712 | Route `hilos_legal_revision_changes` through the tab's live Revision history subscription in chat to compare with the previous revision (not in the code yet — HIL-2712). |

@@ -1515,16 +1515,33 @@ final class ChatTopologyRegistryTest extends TestCase
         self::assertSame([ChatTableContext::hilosAnalyticsBrowserSessions => []], Hilos::PAGE_TABLES[PersonPage::PAGE]);
     }
 
-    /** The four indexed profile pages name a person, and Daemon environment pages name a node. */
-    public function testOnlyOverviewSignInSessionsAgreementsAndDaemonEnvironmentPagesNameAnInstance(): void
+    /**
+     * The five indexed profile pages name the person behind the connection, and the Daemon environment pages
+     * name the node whose replica serves them.
+     */
+    public function testOnlyOverviewSignInSessionsAgreementsDataAndDaemonEnvironmentPagesNameAnInstance(): void
     {
         $routes = Hilos::getPageAgentIndexRoutes();
-        $this->assertSame([
-            ProfilePage::PAGE, ProfileSignInPage::PAGE, ProfileSessionsPage::PAGE,
-            DaemonEnvPage::PAGE, DaemonEnvOrphansPage::PAGE, ProfileAgreementsPage::PAGE,
-        ], array_keys($routes));
+        $this->assertSame(
+            [
+                ProfilePage::PAGE,
+                ProfileSignInPage::PAGE,
+                ProfileSessionsPage::PAGE,
+                DaemonEnvPage::PAGE,
+                DaemonEnvOrphansPage::PAGE,
+                ProfileAgreementsPage::PAGE,
+                ProfileDataPage::PAGE,
+            ],
+            array_keys($routes),
+        );
 
-        foreach ([ProfilePage::PAGE, ProfileSignInPage::PAGE, ProfileSessionsPage::PAGE, ProfileAgreementsPage::PAGE] as $page) {
+        foreach ([
+            ProfilePage::PAGE,
+            ProfileSignInPage::PAGE,
+            ProfileSessionsPage::PAGE,
+            ProfileAgreementsPage::PAGE,
+            ProfileDataPage::PAGE,
+        ] as $page) {
             $this->assertSame(HilosAgentType::HILOS_USER, Hilos::getPageRoutes()[$page]);
             $this->assertSame('session_user', $routes[$page]->source->value);
             $this->assertNull($routes[$page]->param);
@@ -1533,10 +1550,13 @@ final class ChatTopologyRegistryTest extends TestCase
         $this->assertSame([HilosUpload::RT_COLLECTION], ProfilePage::READS_RT);
         $this->assertSame([HilosUpload::RT_COLLECTION], ProfileSessionsPage::READS_RT);
         $this->assertSame([], ProfileAgreementsPage::READS_RT);
+        $this->assertSame([], ProfileDataPage::READS_RT);
         $this->assertSame([], ProfileSessionsPage::ACTIONS);
         $this->assertSame([], ProfileSessionsPage::SIGNALS);
         $this->assertSame([], ProfileAgreementsPage::ACTIONS);
         $this->assertSame([], ProfileAgreementsPage::SIGNALS);
+        $this->assertSame([], ProfileDataPage::ACTIONS);
+        $this->assertSame([], ProfileDataPage::SIGNALS);
 
         foreach ([DaemonEnvPage::PAGE, DaemonEnvOrphansPage::PAGE] as $page) {
             $this->assertSame('node_param', $routes[$page]->source->value);

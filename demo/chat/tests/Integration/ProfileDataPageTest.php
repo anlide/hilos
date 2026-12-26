@@ -4,7 +4,6 @@ declare(strict_types=1);
 
 namespace Demo\Chat\Tests\Integration;
 
-use Demo\Chat\Agents\ChatAgent;
 use Demo\Chat\Agents\Hilos\UserAgent;
 use Demo\Chat\Agents\Hilos\UsersLibraryAgent;
 use Demo\Chat\Hilos;
@@ -136,11 +135,7 @@ final class ProfileDataPageTest extends IntegrationTestCase
     {
         Hilos::$sr = new SignalRouter();
         $userId = Hilos::$rt->connections[self::ACCEPT_KEY]?->userId;
-        $agent = match (true) {
-            $pageClass !== ProfilePage::class => new ChatAgent(),
-            $userId === null => new UsersLibraryAgent(),
-            default => new UserAgent((string)$userId),
-        };
+        $agent = $userId === null ? new UsersLibraryAgent() : new UserAgent((string)$userId);
         ExecutionContext::run(
             new ExecutionFrame(acceptKey: self::ACCEPT_KEY),
             static function () use ($pageClass, $agent): void {
