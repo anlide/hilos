@@ -209,6 +209,10 @@ final class PeerPlacementTopicTest extends TestCase
         self::assertFalse($held->hasUnsentTurns());
     }
 
+    /**
+     * The removal is the one a stopped copy publishes behind the peers' answers; its publication is
+     * red without the wait ahead of the hosted removal in {@see ClusterPlacement::trackLocalStop()}.
+     */
     #[TestWith([false], 'refused at once')]
     #[TestWith([true], 'refused while RT is open')]
     public function testTheLastRemovalRepairsOnTheSameWriterBeforeDependentControls(bool $behindRt): void
@@ -245,12 +249,16 @@ final class PeerPlacementTopicTest extends TestCase
 
         $key = PeerLink::orderAgentId($reader->agentType, $reader->agentIndex);
         $mesh->holdRtWritesAnswered = true;
-        $stop = static fn () => $placement->noteAgentStopped($reader->agentType, $reader->agentIndex);
-        $publication = $this->network->within('a', fn () => $this->network->server('a')->captureBroadcastDelivery($stop));
+        $this->network->within('a', static fn () => $placement->noteAgentStopped($reader->agentType, $reader->agentIndex));
+        self::assertCount(1, $mesh->heldRtWritesAnswered);
+        // The removal is published once the peers answered the writes of the stopped copy, not before.
+        self::assertEquals([$reader], $placement->hostedAgentsPicture()->agents);
+        $publication = $this->network->within('a', fn () =>
+            $this->network->server('a')->captureBroadcastDelivery($mesh->releaseRtWritesAnswered(...)));
         if (!$behindRt) {
             $this->deliverPublications($publication);
         }
-        self::assertCount(1, $mesh->heldRtWritesAnswered);
+        self::assertSame([], $mesh->heldRtWritesAnswered);
         self::assertSame([], $placement->hostedAgentsPicture()->agents);
         self::assertTrue($a->placementTopic(self::HOSTED)->holdsAgent($key));
         self::assertFalse($a->placementTopic(self::HOSTED)->holdsAgent(PeerLink::orderAgentId('unrelated', null)));

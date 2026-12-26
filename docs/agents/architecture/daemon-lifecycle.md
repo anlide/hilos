@@ -1556,7 +1556,8 @@ entrance.
 
 **Placement and retry.** A master can carry `POLICY` work. Best fit ranks
 eligible online nodes by load after placement, with head count only a
-tie-breaker. Even a named target must be confirmed `open` and have the
+tie-breaker. Even a named target must be confirmed `open` — the source a
+planned move returns its agent to excepted — and have the
 required tags, declared capacity and enough free resources for the cost
 including one slot. The leader subtracts other `Placing` and `Started`
 reservations. The receiving node checks again against its own mode and its
@@ -1587,6 +1588,7 @@ most:
 | `pinned` | the registry entry [forbids planned moves](entity-libraries.md#placement-is-two-axes-not-one-flag) | no |
 | `state_unknown` | this node cannot confirm one running copy: it does not lead, the host has not reported the copy as started by its worker, or a move, restart, stop, failover or unapplied report still concerns the address | yes |
 | `busy` | the agent's worker has a [long operation](../agent-system/monopolistic-agent.md#timing-in-a-dedicated-worker) declared | yes |
+| `no_destination` | no node other than the host can take the agent now. Only the start of a move looks for one, so asking whether the agent may be moved never names it | yes |
 
 The first three come from the declaration, and any node names them. The answer
 also marks an agent whose class writes a DB or RT collection. That mark is no
@@ -1604,9 +1606,14 @@ An operator's restart, a cancellation, a refused RT claim and the cleanup of a
 stray copy never ask. They stop the agent of a busy worker once the operation
 returns, and they do so even when a planned stop of the same agent is still out.
 
-Nothing in production starts a planned move yet. Choosing its target, settling
-an unclear outcome and returning the agent to its source belong to its caller
-(not in the code yet — HIL-2779).
+Nothing in production starts a planned move yet. The move picks its target
+itself, by the rules of best fit among the nodes other than the host, before it
+stops the agent. Once it has started, its caller hears exactly one end. An order
+with an unclear outcome starts no second copy, and a start proven to have failed
+sends the agent back to its source once. So does a move left without a node
+after the stop: nobody accepted it, or none fits. A move held before its order
+is out leaves the agent waiting in the registry, where a new leader finds and
+places it.
 
 **Evidence for one move.** On a [single-agent restart](daemon-section.md#restarting-one-agent)
 the leader checks best fit for a running `POLICY` agent before stopping it.
@@ -1620,8 +1627,9 @@ on its host. For a move, trace the separate
    order. A peer reply belongs to the request on its exact node session.
 2. On the old host wait for the stop report on the instance's worker
    connection or the loss of that connection. Local dispatch settles the RT
-   writes already received before releasing the stop. The Stop reply also
-   waits for live peer sessions to answer through that point. A refusal or
+   writes already received before releasing the stop. The Stop reply and the
+   removal of the instance from `hosted_agents` also wait for live peer
+   sessions to answer through that point. A refusal or
    session end can settle a wait without the peer accepting a write.
 3. For a remote stop the leader needs the matching `stopped` reply
    (`stopId` and `placementId`) or evidence from `hosted_agents` that the
@@ -1696,9 +1704,10 @@ and the node's vote intact. A blocked node is excluded both when the leader
 chooses a host and when the node itself accepts new work, including named
 targets, queued requests, ordinary retries and failover. An order that reaches
 the node after the block is refused there, while a start it admitted earlier
-carries on. A node whose mode is unknown gets no new work either. Once unblocked,
-a node that passes the placement checks can take new and waiting work without
-pulling running agents back, even at 9/1.
+carries on. A node whose mode is unknown gets no new work either. Both still take
+the [return](transport.md#addressed-placement-and-stop) of an agent they stopped
+for a planned move. Once unblocked, a node that passes the placement checks can
+take new and waiting work without pulling running agents back, even at 9/1.
 
 A master's registry reads a node as `open`, `blocked` or `unknown`
 (`ClusterRegistry::placementReading()`). Only the node's own word counts: it
@@ -1794,10 +1803,10 @@ collections. Its host refuses the planned stop of a busy one. Leave a move that
 meets an obstacle pending (not in the code yet — HIL-2780).
 
 Find an eligible destination before stopping the agent on its old host,
-counting its reservation once and leaving it running if no destination fits
-(not in the code yet — HIL-2779). Wait for the old instance and its RT writes
-to settle before starting the replacement, then count the move only on
-exact worker confirmation at the destination (not in the code yet — HIL-2779).
+counting its reservation once and leaving it running if no destination fits.
+Wait for the old instance and its RT writes to settle before starting the
+replacement, then count the move only on exact worker confirmation at the
+destination.
 Even a complete drain leaves the server running with its vote intact and
 cannot by itself authorize shutdown (not in the code yet — HIL-2780).
 
@@ -1848,8 +1857,8 @@ intermediate thresholds, is in [Changing The Voter Set](voter-set-change.md).
 | 17 of 20 `POLICY` agents moved | Keep the drain open and report partial progress with each remaining agent and reason, for example `A` pinned to this host, `B` busy and `C` waiting for a slot (not in the code yet — HIL-2780) |
 | A slot opens while the drain and block still hold | Let the same drain resume without a second request and verify that `C` started on its target before counting the eighteenth move (not in the code yet — HIL-2780) |
 | A slot opens with only a block | Verify that no drain is active (not in the code yet — HIL-2780). With the block still in force, let ordinary retries for pending placements use eligible hosts, leaving running agents in place even at 9/1 or when a new or returning node offers room |
-| Source instance stopped, target reports failure | Verify the failure covers the exact order and rules out a live copy before recovering just that agent on the blocked source, leaving it in ordinary retry with a reason if recovery is impossible (not in the code yet — HIL-2779) |
-| Start reply lost | Launch no second copy anywhere, including the source, while awaiting a matching worker confirmation, proof of failure or ordinary recovery after session loss (not in the code yet — HIL-2779) |
+| Source instance stopped, target reports failure | Verify the failure covers the exact order and rules out a live copy before ordering just that agent back to its source, leaving it in ordinary retry with a reason if the return is impossible. A blocked source takes it back too: only its placement mode is waived, and only for the copy that node itself stopped by a planned stop |
+| Start reply lost | Launch no second copy anywhere, including the source, while awaiting a matching worker confirmation, proof of failure or ordinary recovery after session loss |
 | Leader changes with a majority | Read the same drain's progress from the successor and reconcile confirmed moves and any outstanding order before continuing, ignoring superseded replies (not in the code yet — HIL-2780) |
 | Majority lost between moves | Issue no further move until a leader has a majority again and has reconciled the drain and actual hosts (not in the code yet — HIL-2780) |
 | Admission retried, first answer arrives late | Compare the accepted id and start with the node's current ones and ignore an answer about an earlier run (`NodeAdmissionOutcome::matchesAccepted()`). A retry or a return keeps the node's one registry entry and does not lift its block |
@@ -1911,7 +1920,8 @@ survivors keep working under the new leader.
   `CLUSTER_SLAVE_WORK_GRACE_MS` (`Self-fence armed: quorum lost, …` then `Self-fence:
   quorum lost, stopping N placed agent(s)`). The majority's leader waits out the grace
   for affected addresses. A fence that fires publishes the local removals in
-  `hosted_agents` after the stops and RT writes, so a leader that adopted work from a
+  `hosted_agents` after the stops, the RT writes and the answers of the live node
+  sessions to them, so a leader that adopted work from a
   returning node can reconcile it again.
   Before this, a leader cut off with placed work kept it running, and the majority ran a
   second copy — the one double-run the slave self-fence below did not cover, because a
@@ -2024,8 +2034,9 @@ equal agents does not pile onto one node.
   deadline. If it expires, the leader sends a new request with the same `stopId`.
   `not_delivered` and `unknown` keep the obligation for rejoin or failover.
   A repeated `stopId` on the host waits on the existing `localStops`, and each
-  live reply belongs to the session that asked. The host returns `stopped` after
-  its worker and RT writes finish. On a fresh session the leader resends only
+  live reply belongs to the session that asked. The host returns `stopped`, and
+  withdraws the instance from `hosted_agents`, after its worker and RT writes finish
+  and the live node sessions answered them. On a fresh session the leader resends only
   the current debt, with the same `stopId` and `placementId` in a new request.
   The outcome or a causal hosted observation settles that debt once. See
   [Addressed Placement And Stop](transport.md#addressed-placement-and-stop).

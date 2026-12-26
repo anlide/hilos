@@ -604,7 +604,7 @@ brought to the rule.
 | iteration without a declared complete set | `CollectionNotFullyLoadedException`, naming the collection |
 | no holder — quorum lost, or the library is between nodes | the list answers `SignalConstants::SUBSCRIPTION_PAGE_ERROR`; reads by key keep working, because they never needed the holder |
 | the holder's node dies | the existing failover re-places it (HIL-183); the new instance calls `preloadAll()` again |
-| rebalance | nothing moves a library to even out load. It is the single writer of its set, and `ClusterPlacement::moveVerdict()` allows its planned move (not in the code yet — HIL-2779) only from a confirmed state. See [Live cluster maintenance](daemon-lifecycle.md#live-cluster-maintenance) for placement and recovery. |
+| rebalance | nothing moves a library to even out load. It is the single writer of its set, and `ClusterPlacement::moveVerdict()` allows its planned move only from a confirmed state. See [Live cluster maintenance](daemon-lifecycle.md#live-cluster-maintenance) for placement and recovery. |
 
 **An empty list where the holder is missing is forbidden.** `[]` is a statement
 about the data — "there are no rows" — and a caller cannot tell it from "nobody

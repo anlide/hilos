@@ -14,8 +14,8 @@ final class PeerProtocolTest extends TestCase
 {
     public function testCurrentVersionIsCompatible(): void
     {
-        $this->assertSame(61, PeerProtocol::VERSION);
-        $this->assertTrue(PeerProtocol::isCompatible(61));
+        $this->assertSame(62, PeerProtocol::VERSION);
+        $this->assertTrue(PeerProtocol::isCompatible(62));
     }
 
     public function testOtherVersionsAreIncompatible(): void

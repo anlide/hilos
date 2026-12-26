@@ -95,6 +95,39 @@ final class PeerPlacementDTOTest extends TestCase
         $this->assertNull($parsed->agentIndex);
     }
 
+    /** The order of a planned move that returns the agent names the order its source stopped. */
+    public function testPlaceAgentFrameCarriesTheOrderItRestores(): void
+    {
+        $restores = new PlacementId('leader', 7, 1);
+        $parsed = PeerDTO::fromWire(new PeerPlaceAgentDTO('chat', '42', new PlacementId('leader', 7, 3), $restores)->toJson());
+
+        $this->assertInstanceOf(PeerPlaceAgentDTO::class, $parsed);
+        $this->assertEquals(new PlacementId('leader', 7, 3), $parsed->placementId);
+        $this->assertEquals($restores, $parsed->restores);
+    }
+
+    /** Any other order has no such field at all, so it reads the way it did before the field existed. */
+    public function testPlaceAgentFrameOmitsTheRestoredOrderOfAnOrdinaryOrder(): void
+    {
+        $frame = new PeerPlaceAgentDTO('chat', '42', new PlacementId('leader', 7, 1));
+
+        $this->assertArrayNotHasKey(PeerPlaceAgentDTO::FIELD_RESTORES, $frame->toArray());
+        $parsed = PeerDTO::fromWire($frame->toJson());
+        $this->assertInstanceOf(PeerPlaceAgentDTO::class, $parsed);
+        $this->assertNull($parsed->restores);
+    }
+
+    /** A sender that wrote the field without an order identity in it made a mistake the receiver does not guess around. */
+    public function testPlaceAgentFrameRejectsARestoredOrderItCannotRead(): void
+    {
+        $wire = new PeerPlaceAgentDTO('chat', '42', new PlacementId('leader', 7, 1))->toArray();
+        $wire[PeerPlaceAgentDTO::FIELD_RESTORES] = null;
+
+        $this->expectException(PeerTransportException::class);
+        $this->expectExceptionMessage('Placement id is not an object');
+        PeerPlaceAgentDTO::fromArray($wire);
+    }
+
     public function testPlaceAgentFrameRejectsAMissingType(): void
     {
         $this->expectException(PeerTransportException::class);

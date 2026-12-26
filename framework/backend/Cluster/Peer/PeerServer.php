@@ -3589,7 +3589,7 @@ final class PeerServer extends AbstractTlsServer implements
      *     Applies or withdraws the exact peer's copy
      * @param ?Closure(PeerNodeSession, PeerTopicSnapshotDTO): array<string, PeerPlacedAgentEntry> $snapshotKeys Entries indexed by agent order key
      * @param ?Closure(): void $beforeFirstSnapshot Freezes the author's recovery basis before selecting the snapshot version
-     * @param ?Closure(PeerNodeSession, Closure(): void): void $snapshotBarrier Holds a full picture behind local writes
+     * @param ?Closure(PeerNodeSession, Closure(): void): void $snapshotBarrier Holds a full picture behind the author's local stops
      * @param ?Closure(PeerNodeSession): bool $needsStopCover Whether acceptance needs to keep the picture's exact orders
      * @param ?Closure(string): bool $hasHostedWork Address with local work relevant to the next hosted snapshot
      * @return PeerPlacementTopic The owner's publication port

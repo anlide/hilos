@@ -8,7 +8,7 @@ namespace Hilos\Cluster\Placement;
  * Why an agent cannot be taken off its node by a planned move.
  *
  * The first three come from the agent's declaration and hold until the declaration changes.
- * The other two describe this moment ({@see self::passes()}).
+ * The other three describe this moment ({@see self::passes()}).
  */
 enum MoveObstacle: string
 {
@@ -27,11 +27,14 @@ enum MoveObstacle: string
     /** Nobody can confirm here that one settled copy runs on one known node. */
     case StateUnknown = 'state_unknown';
 
+    /** No node other than the agent's host can take it now. */
+    case NoDestination = 'no_destination';
+
     /**
      * @return bool Whether waiting can clear the obstacle without a change of the declaration
      */
     public function passes(): bool
     {
-        return $this === self::Busy || $this === self::StateUnknown;
+        return $this === self::Busy || $this === self::StateUnknown || $this === self::NoDestination;
     }
 }

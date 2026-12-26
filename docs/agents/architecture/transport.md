@@ -535,7 +535,7 @@ its session.
 
 **Protocol version.** Both `peer_hello` and `peer_welcome` carry
 `protocolVersion`. The receiver requires exact equality with
-`PeerProtocol::VERSION` (currently `61`) before activating the link. Version 47
+`PeerProtocol::VERSION` (currently `62`) before activating the link. Version 47
 introduced the two placement topics and their repair frame. Version 48 added
 the receiver-side after-write mark on marked control. Version 49 made protected-mode enable and
 disable numbered requests, with ready nested in the enable outcome; enable can
@@ -562,7 +562,8 @@ identity relay. The receiving master sends a direct `relayProbe` in
 `placement` part to the membership picture, the `placement` kind to its
 changes, and the `peer_placement_mode` request with its nested
 `peer_placement_mode_status` reply. Version 61 lets a placement refusal carry
-the reason codes `placement_blocked` and `placement_mode_unknown`.
+the reason codes `placement_blocked` and `placement_mode_unknown`. Version 62
+lets `peer_place_agent` name the order it restores on its source.
 Upgrade all nodes together for the new version.
 
 **Exact page release.** The receiving master remembers the opening
@@ -1153,10 +1154,11 @@ writer is connected.
 See the declarations in [Delivery Class Of Every Message](#delivery-class-of-every-message)
 and the deadline in [The Outcome A Sender Is Owed](#the-outcome-a-sender-is-owed).
 
-**Stop before relocation.** The old instance's stop fact leaves its node
-only after every live node session has answered the RT writes handed to it
-before that stop (HIL-2108). `ClusterPlacement` wraps the fact, and
-`afterRtWritesAnswered()` releases it. A cut or writer replacement preserves
+**Stop before relocation.** The old instance's stop facts — the `stopped`
+reply and its removal from `hosted_agents`, as a change or as a full picture
+without it — leave its node only after every live node session has answered
+the RT writes handed to it before that stop (HIL-2108). `ClusterPlacement`
+wraps them in one wait, and `afterRtWritesAnswered()` releases it. A cut or writer replacement preserves
 the wait. A `gap` leaves the receiving terminal RT prefix unchanged. When
 the sender matches it to an awaited position and part in that stream, it
 ends the exact session and leaves the wait for departure cleanup. Answers
@@ -1183,7 +1185,9 @@ The recipient sends `peer_request_outcome` with the same `requestId`. The
 `peer_place_agent`, `peer_stop_agent`, `peer_agent_restart` and
 `peer_placement_mode` frames are numbered requests with a deadline. A
 `peer_place_agent` `done` carries the initial `started` or `failed` status for
-that exact order. A
+that exact order. The order that returns the agent of a failed planned move to
+its source names in `restores` the order that node stopped; any other order
+omits the key. A
 `peer_stop_agent` `done` carries `stopped` after the worker and its RT writes
 have finished. A stop marked `planned: true` can instead return `refused` with
 `busy` and `until`, and then the agent keeps running there. Any other stop
@@ -1978,8 +1982,12 @@ with `afterWrites` and the `agent` order group.
   can coexist with the older failure. `clearFailure` takes the exact key
   `{agentType, agentIndex, placementId}`.
 - A full picture replaces entries and failures together. Both full pictures
-  and deltas follow the relevant RT writes. A full picture waits for the
-  older local stops and their writes to finish. On send, its `agent` order
+  and deltas follow the relevant RT writes. The removal of a stopped instance
+  also waits for every live node session to answer those writes, and an instance
+  lost together with its worker, its start confirmed or not, is removed the same
+  way; the facts of a start reported failed or given up before it ran wait for
+  the local writes alone. A full picture waits until no such local fact is
+  still held. On send, its `agent` order
   keys cover the snapshot's entries and failures, the entries and failures
   in the picture already numbered for that recipient, and the address
   changes covered by this publication. At admission, the receiver combines
@@ -2109,6 +2117,13 @@ session establishes its own version floor. Old callbacks cannot alter it.
 
 ### Addressed Placement And Stop
 
+A planned move whose accepted order is proven failed — its `failed` status, its
+lost worker, a fresh picture without it, or the answered stop of an order whose
+handler failed — orders the agent back to its source once. So does a move left
+without a node after the stop: nobody accepted it, or none fits. The gate waives only
+the placement mode for that order, and the source does so only if the last stop
+it accepted for the agent in this term was planned and ended the order in `restores`.
+
 On election the leader starts with its local facts, fresh exact-session
 hosted copies and the best confirmed registry already available. A late
 better donor repairs unresolved history, including waiting, refused and
@@ -2140,8 +2155,9 @@ For Stop, the leader keeps an address-specific debt for the exact host,
 owned, unsettled debt as an ordinary `peer_stop_agent` request with a new
 request ID and deadline and the same stop and placement IDs. Once the refusal for an address has a numbered position, its dependent Stop
 follows that frame and waits for its own terminal RT prefix. The host can reuse the existing
-local stop and returns `done(stopped)` after the worker and RT writes finish.
-The outcome and the hosted fact may arrive in either order. The first
+local stop. It returns `done(stopped)` and withdraws the hosted fact behind one
+wait: the worker is gone, its RT writes are handed on and every live node
+session answered them. The outcome and the hosted fact may arrive in either order. The first
 applicable proof settles that exact debt once.
 
 A removal delta proves an absence when it matches the previously seen
@@ -2306,7 +2322,7 @@ The ordinary session ACK covers the numbered position.
 | `peer_topic_change` | each recipient session receives consecutive subsequent versions, including across a writer change. A missed placement topic version is covered by a correcting snapshot | `state` | `control` | yes for RT claims, RT claim refusals and hosted agents. For `browser_connections`, yes when `putOrders` contains a `reassessConnection` or `reassessUser` order | by topic, as for the snapshot | topic publishers |
 | `peer_topic_resync` | requests the current snapshot for `hosted_agents` or `placement_view` on the exact live session | `reliable` | `control` | no | — | placement topic reader |
 | **Placement** | | | | | | |
-| `peer_place_agent` | a numbered request with a deadline. `done` carries the first `started` or `failed` status for its exact order | `request` | `control` | yes | `agent`, `placement` | today |
+| `peer_place_agent` | a numbered request with a deadline. `done` carries the first `started` or `failed` status for its exact order. `restores` names the stopped order a planned move returns | `request` | `control` | yes | `agent`, `placement` | today |
 | `peer_stop_agent` | a numbered request with a deadline. `done` carries `stopped` after worker and RT writes finish. A `planned` one can be `refused/busy` with `until`. A fresh session replays only outstanding exact Stops | `request` | `control` | yes | `agent`, `placement` | today |
 | `peer_agent_restart` | a numbered request with a deadline. `done` means handoff and leaves after the agent's published hosted facts, and the command result follows in `peer_command_reply` | `request` | `control` | no | `agent`, `placement` | today |
 | `peer_agent_status` | only the typed reply to Place or Stop inside `peer_request_outcome` | `request` reply, carried by reliable `peer_request_outcome` | `control` | yes | `agent` | Place and Stop handlers |

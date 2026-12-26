@@ -116,13 +116,13 @@ final class PinnedProbePlacementContractTest extends TestCase
     }
 
     /**
-     * @param string $agentType Probe to move to the node that hosts nothing
+     * @param string $agentType Probe to move off its host
      * @return MoveVerdict Allowed when the move has started
      */
     private function move(ClusterPlacement $leader, string $agentType): MoveVerdict
     {
-        return $leader->movePlanned($agentType, self::INDEX, self::OTHER, static function (): void {
-            self::fail('No host refused a stop here');
+        return $leader->movePlanned($agentType, self::INDEX, static function (): void {
+            self::fail('No host answered a stop here');
         });
     }
 }

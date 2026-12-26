@@ -28,7 +28,7 @@ final class PlacementCandidate
      * @param array<string, float> $used Capacity already held by live placements on the node, keyed by resource name
      * @param int $hosted Number of live placements on the node
      * @param bool $isLeader Whether the node currently holds the cluster leadership
-     * @param NodePlacementReading $placement Placement mode of the node, as the node that builds the candidate reads it
+     * @param NodePlacementReading $placement Mode of the node as the builder of the candidate reads it; open for the return of a planned move
      */
     public function __construct(
         public readonly string $nodeId,

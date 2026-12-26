@@ -4171,6 +4171,9 @@ final class RtSyncStreamTransportTest extends TestCase
             $this->assertTrue($this->master->worker->isAgentAwaitingStopReport($agentType));
             $this->assertTrue($placement->isLocalPlacementCurrent($agentType, $next));
             $peer->startPlacementTopic($leaderLink->nodeSession(), PeerTopicName::HostedAgents);
+            // The outcome of the Place queues behind the picture, and the loop is what moves that queue.
+            $leaderLink->nodeSession()->bindPlacementTopics($loop);
+            $loop->tick();
             $this->assertSame([], $this->writtenBy($leaderLink, $leaderSocket), 'The old worker cannot answer the new Place');
 
             $this->streamTwoPartWrite($source, $sourceLink);
@@ -4200,31 +4203,34 @@ final class RtSyncStreamTransportTest extends TestCase
             $this->assertSame($this->readerLink, $agents->getAgent($agentType)->getWorkerClient());
             $this->assertSame([WorkerRtSyncStreamDTO::class, WorkerRtSyncStreamDTO::class, AgentStartDTO::class], $this->reader->received);
             $this->assertTrue($placement->hasPendingLocalStop($agentType), 'The peer still owes an RT answer for the Stop');
-            [$firstPicture] = $this->writtenBy($leaderLink, $leaderSocket);
-            $this->assertInstanceOf(PeerTopicSnapshotDTO::class, $firstPicture);
-            $this->assertSame(PeerTopicName::HostedAgents, $firstPicture->topic);
-            $this->assertEquals($next, $firstPicture->picture->agents[0]->placementId);
-            $this->assertFalse($firstPicture->picture->agents[0]->workerStarted);
+            $loop->tick();
+            $this->assertSame([], $this->writtenBy($leaderLink, $leaderSocket), 'Until that answer the leader hears nothing');
 
             $this->reader->send(new WorkerAgentStartedDTO($agentType, $agentType));
             $this->readerLink->read();
             $this->assertSame($next, $placement->localPlacementId($agentType));
             $this->assertTrue($placement->hasPendingLocalStop($agentType));
+            $placement->tick(1000.0);
+            $loop->tick();
+            $this->assertSame([], $this->writtenBy($leaderLink, $leaderSocket), 'nor does the start of the replacement reach it');
             $this->answerRtWrite($leaderLink);
             $this->assertFalse($placement->hasPendingLocalStop($agentType));
             $placement->tick(1000.0);
+            $loop->tick();
             $frames = $this->writtenBy($leaderLink, $leaderSocket);
+            $this->assertSame([PeerTopicSnapshotDTO::class, PeerRequestOutcomeDTO::class], $this->frameTypes($frames),
+                'Behind the answer the picture leaves first and the outcome of the Place follows it');
+            $firstPicture = $frames[0];
+            $this->assertSame(PeerTopicName::HostedAgents, $firstPicture->topic);
+            $this->assertCount(1, $firstPicture->picture->agents);
+            $this->assertEquals($next, $firstPicture->picture->agents[0]->placementId);
+            $this->assertTrue($firstPicture->picture->agents[0]->workerStarted, 'The first picture already carries the start');
             $outcomes = array_values(array_filter($frames,
                 static fn (PeerDTO $frame): bool => $frame instanceof PeerRequestOutcomeDTO));
             $this->assertCount(1, $outcomes);
             $this->assertEquals(new PeerRequestOutcomeDTO(
                 $request->requestId, DeliveryOutcome::Done, reply: PeerAgentStatusDTO::started($agentType, null, 2, $next, 9, workerStarted: true),
             ), $outcomes[0]);
-            $hosted = array_find(array_reverse($frames), static fn (PeerDTO $frame): bool =>
-                $frame instanceof PeerTopicChangeDTO && $frame->change instanceof HostedAgentsChange
-                && $frame->change->value instanceof PeerPlacedAgentEntry && $frame->change->value->workerStarted);
-            $this->assertInstanceOf(PeerTopicChangeDTO::class, $hosted);
-            $this->assertEquals($next, $hosted->change->value->placementId);
             $sourceLink->write();
             $source->read();
             $this->assertSame([$agentType], $source->stopped);

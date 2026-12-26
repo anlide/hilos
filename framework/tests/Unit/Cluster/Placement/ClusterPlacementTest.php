@@ -1155,8 +1155,11 @@ final class ClusterPlacementTest extends TestCase
 
     /**
      * A leader's stop is confirmed only once the stopped instance is gone and then every active
-     * link to a peer answered the RT writes handed it before (HIL-2108). With nothing held, as on
-     * a node without peers, the answer leaves on the stop's own stack.
+     * link to a peer answered the RT writes handed it before (HIL-2108): the full picture without
+     * the copy and the exact replies leave together. With nothing held, as on a node without
+     * peers, the answer leaves on the stop's own stack.
+     *
+     * The picture is red without the wait ahead of the hosted removal in {@see ClusterPlacement::trackLocalStop()}.
      */
     public function testAStopIsConfirmedOnlyBehindTheGoneInstanceAndThePeersAnswers(): void
     {
@@ -1182,11 +1185,12 @@ final class ClusterPlacementTest extends TestCase
         $executor->releaseStopped();
         $this->assertCount(1, $mesh->heldRtWritesAnswered);
         self::assertSame([], $mesh->outcomes, 'The exact replies still wait for peer RT answers');
+        self::assertSame($initial, $topics->frames('observer'), 'So does the picture without the copy');
+
+        $mesh->releaseRtWritesAnswered();
         $picture = $topics->frames('observer')[1];
         self::assertInstanceOf(PeerTopicSnapshotDTO::class, $picture);
         self::assertEquals(new HostedAgentsPicture([], null), $picture->picture);
-
-        $mesh->releaseRtWritesAnswered();
         $answer = ['leader', new PeerRequestOutcome(DeliveryOutcome::Done, reply: $stop->stoppedStatus())];
         self::assertEquals([$answer, $answer], $mesh->outcomes);
         $mesh->receiveStopRequest($placement, 'leader', $stop, recordReplyAsFrame: false);
@@ -1658,7 +1662,10 @@ final class ClusterPlacementTest extends TestCase
 
     /**
      * A node's note that its agent stopped reaches the leader only behind the peers' RT answers,
-     * and the agent placed here again meanwhile silences the note.
+     * and the agent placed here again meanwhile silences the note: the removal held for the idle
+     * order never leaves, and the successor stays in the picture.
+     *
+     * Red without the wait ahead of the hosted removal in {@see ClusterPlacement::trackLocalStop()}.
      */
     public function testTheHostedRemovalOfAnIdleOrderDoesNotRemoveItsSuccessor(): void
     {
@@ -1675,19 +1682,53 @@ final class ClusterPlacementTest extends TestCase
         $placement->noteAgentStopped('render', '9', afterWrites: static function (Closure $after) use (&$settle): void {
             $settle = $after;
         });
-        self::assertCount(2, $topics->frames('leader'));
+        $published = $topics->frames('leader');
+        self::assertCount(2, $published);
         $settle();
-        $removed = array_last($topics->frames('leader'));
-        self::assertInstanceOf(PeerTopicChangeDTO::class, $removed);
-        self::assertEquals(new HostedAgentsChange(new HostedAgentRemoval('render', '9', $old)), $removed->change);
+        self::assertSame($published, $topics->frames('leader'), 'The removal waits for the peers as well');
 
         $mesh->receivePlaceRequest($placement, 'leader', new PeerPlaceAgentDTO('render', '9', $new));
         $frames = $topics->frames('leader');
-        self::assertEquals($new, array_last($frames)->change->value->placementId);
+        $placed = array_map(static fn (PeerTopicChangeDTO $frame): object => $frame->change->value, array_slice($frames, count($published)));
+        self::assertContainsOnlyInstancesOf(PeerPlacedAgentEntry::class, $placed);
+        self::assertEquals([$new, $new], array_column($placed, 'placementId'), 'The reservation and the worker proof of the successor');
         $mesh->releaseRtWritesAnswered();
         self::assertSame($frames, $topics->frames('leader'));
         self::assertSame([], $this->stoppedStatuses($mesh));
         self::assertSame($new, $placement->localPlacementId('render:9'));
+    }
+
+    /**
+     * An agent that stopped by itself leaves the node's picture only once the peers answered its
+     * RT writes, by the exact removal of its order.
+     *
+     * Red without the wait ahead of the hosted removal in {@see ClusterPlacement::trackLocalStop()}.
+     */
+    public function testTheHostedRemovalOfAnIdleOrderLeavesOnlyBehindThePeersAnswers(): void
+    {
+        $mesh = new FakePlacementMesh(['slave' => [self::SLOTS]], linked: ['leader']);
+        $placement = new ClusterPlacement('slave', $mesh, new FakePlacementExecutor(workerId: 5));
+        $topics = PlacementTopicsFixture::forPlacement($placement);
+        $order = new PlacementId('leader', 0, 1);
+        $mesh->receivePlaceRequest($placement, 'leader', new PeerPlaceAgentDTO('render', '9', $order));
+        $topics->subscribe('leader');
+        $mesh->holdRtWritesAnswered = true;
+
+        $settle = null;
+        $placement->noteAgentStopped('render', '9', afterWrites: static function (Closure $after) use (&$settle): void {
+            $settle = $after;
+        });
+        $published = $topics->frames('leader');
+        $settle();
+        self::assertCount(1, $mesh->heldRtWritesAnswered);
+        self::assertSame($published, $topics->frames('leader'));
+
+        $mesh->releaseRtWritesAnswered();
+        $frames = $topics->frames('leader');
+        self::assertCount(count($published) + 1, $frames);
+        $removed = array_last($frames);
+        self::assertInstanceOf(PeerTopicChangeDTO::class, $removed);
+        self::assertEquals(new HostedAgentsChange(new HostedAgentRemoval('render', '9', $order)), $removed->change);
     }
 
     /** A leader hosting its own placement forgets the record of a stopped agent only once the peers answered. */
@@ -1819,6 +1860,8 @@ final class ClusterPlacementTest extends TestCase
     /**
      * A self-fenced node reports its emptied set only once every revoked instance is gone and then
      * every active link to a peer answered the RT writes handed it before (HIL-2108).
+     *
+     * Red without the wait ahead of the hosted removal in {@see ClusterPlacement::trackLocalStop()}.
      */
     public function testASelfFencedNodesFirstHostedPictureWaitsForEveryLocalStop(): void
     {
@@ -1848,14 +1891,15 @@ final class ClusterPlacementTest extends TestCase
 
         $executor->releaseStopped();
         $this->assertCount(1, $mesh->heldRtWritesAnswered);
+        $this->assertSame($initial, $topics->frames('observer'), 'The peers have not answered the second stop');
+        $mesh->releaseRtWritesAnswered();
         $frames = $topics->frames('observer');
         self::assertCount(2, $frames);
         self::assertInstanceOf(PeerTopicSnapshotDTO::class, $frames[1]);
         self::assertEquals(new HostedAgentsPicture([], null), $frames[1]->picture);
-        $mesh->releaseRtWritesAnswered();
-        self::assertSame($frames, $topics->frames('observer'));
     }
 
+    /** The picture is red without the wait ahead of the hosted removal in {@see ClusterPlacement::trackLocalStop()}. */
     public function testSelfFenceContinuesAfterARevokeRaisesWithAWorkerStopStillPending(): void
     {
         $mesh = new FakePlacementMesh(['slave' => [self::SLOTS]], linked: ['next']);
@@ -1879,13 +1923,14 @@ final class ClusterPlacementTest extends TestCase
         $mesh->releaseRtWritesAnswered();
         self::assertSame([], $this->hostedSnapshots($topics, 'next'));
         $executor->releaseStopped();
+        self::assertSame([], $this->hostedSnapshots($topics, 'next'), 'The peers have not answered the last stop');
+        $mesh->releaseRtWritesAnswered();
         $snapshots = $this->hostedSnapshots($topics, 'next');
         self::assertCount(1, $snapshots);
         self::assertSame([], $snapshots[0]->picture->agents);
-        $mesh->releaseRtWritesAnswered();
-        self::assertSame($snapshots, $this->hostedSnapshots($topics, 'next'));
     }
 
+    /** The picture is red without the wait ahead of the hosted removal in {@see ClusterPlacement::trackLocalStop()}. */
     public function testTheHostedSnapshotWaitsForLocalStopWritesWhileAnEndedRecipientDropsItsDebt(): void
     {
         $mesh = new FakePlacementMesh(['slave' => [self::SLOTS]], linked: ['leader']);
@@ -1904,15 +1949,46 @@ final class ClusterPlacementTest extends TestCase
         $topics->retire('ended');
 
         $executor->releaseStopped();
+        self::assertSame([], $this->hostedSnapshots($topics, 'remaining'), 'The peers have not answered the stop');
+        self::assertSame([], $mesh->outcomes);
+
+        $mesh->releaseRtWritesAnswered();
         $received = $this->hostedSnapshots($topics, 'remaining');
         self::assertCount(1, $received);
         self::assertSame([], $received[0]->picture->agents);
         self::assertSame([], $this->hostedSnapshots($topics, 'ended'));
+        self::assertEquals([['leader', new PeerRequestOutcome(DeliveryOutcome::Done, reply: $stop->stoppedStatus())]], $mesh->outcomes);
+    }
+
+    /**
+     * The worker is gone and its writes are handed on, but the peers have not answered them: a session
+     * opened now gets no full picture without the copy, or its reader would close the stop by it.
+     *
+     * Red without the wait for the peers' answers ahead of the hosted removal in
+     * {@see ClusterPlacement::trackLocalStop()}: the hold on the picture is lifted with the local writes.
+     */
+    public function testTheHostedSnapshotOfANewSessionWaitsForThePeersAnswersToAStoppedCopy(): void
+    {
+        $mesh = new FakePlacementMesh(['slave' => [self::SLOTS]], linked: ['leader']);
+        $placement = new ClusterPlacement('slave', $mesh, new FakePlacementExecutor());
+        $topics = new PlacementTopicsFixture('slave', $placement, rejoinStops: true);
+        PlacementTopicsFixture::recognize($placement, 'leader', 1);
+        $order = new PlacementId('leader', 1, 1);
+        $mesh->receivePlaceRequest($placement, 'leader', new PeerPlaceAgentDTO('render', '9', $order));
+        $mesh->holdRtWritesAnswered = true;
+        $stop = new PeerStopAgentDTO('render', '9', 1, 'stop-nine', $order);
+        $mesh->receiveStopRequest($placement, 'leader', $stop);
+        self::assertCount(1, $mesh->heldRtWritesAnswered, 'The worker is gone: only the peers are waited for');
+
+        $topics->subscribe('rejoined');
+        self::assertSame([], $this->hostedSnapshots($topics, 'rejoined'));
         self::assertSame([], $mesh->outcomes);
 
         $mesh->releaseRtWritesAnswered();
+        $received = $this->hostedSnapshots($topics, 'rejoined');
+        self::assertCount(1, $received);
+        self::assertSame([], $received[0]->picture->agents);
         self::assertEquals([['leader', new PeerRequestOutcome(DeliveryOutcome::Done, reply: $stop->stoppedStatus())]], $mesh->outcomes);
-        self::assertSame($received, $this->hostedSnapshots($topics, 'remaining'));
     }
 
     /** @return list<PeerTopicSnapshotDTO> Full hosted pictures admitted for the recipient */

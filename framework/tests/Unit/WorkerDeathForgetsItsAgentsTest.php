@@ -121,26 +121,8 @@ final class WorkerDeathForgetsItsAgentsTest extends TestCase
         $manager->addAgent($this->agentId('1'), new WorkerDeathTestAgentDaemon('1'), self::HOST_WORKER, false);
 
         try {
-            Hilos::$cluster = new ClusterContext();
-            Hilos::$cluster->registerLeadership(new PendingLeadership());
-            Hilos::$cluster->registerPlacement($placement);
-            PlaceRequestFixture::receive($placement, self::LEADER_NODE, new PeerPlaceAgentDTO(self::AGENT_TYPE, '1', $order));
-            $initialFrames = $topics->subscribe(self::LEADER_NODE);
-            $removal = new HostedAgentRemoval(self::AGENT_TYPE, '1', $order);
-            $this->assertCount(2, $initialFrames);
-            $this->assertInstanceOf(PeerTopicSnapshotDTO::class, $initialFrames[0]);
-            $this->assertSame(PeerTopicName::HostedAgents, $initialFrames[0]->topic);
-            $this->assertInstanceOf(HostedAgentsPicture::class, $initialFrames[0]->picture);
-            $this->assertCount(1, $initialFrames[0]->picture->agents);
-            $this->assertTrue($removal->matches($initialFrames[0]->picture->agents[0]));
-            Hilos::$sr = new SignalRouter();
-            $manager->handleWorkerRtSyncStream(
-                RtSyncStreamOperation::fromSignalData(new RtSyncCreatedSignalData('workerDeathRows', '1', ['name' => 'Ada']), 1),
-                static function (bool $applied): void {
-                },
-            );
-            $write = Hilos::$sr->getNextQueuedSignal()?->data;
-            $this->assertInstanceOf(RtSyncSignalDataInterface::class, $write);
+            $initialFrames = $this->placeForTheLeader($placement, $topics, $order);
+            $write = $this->readAWriteFromTheWorker($manager);
 
             $lost = $manager->forgetAgentsOfWorker(self::HOST_WORKER, false);
 
@@ -156,11 +138,51 @@ final class WorkerDeathForgetsItsAgentsTest extends TestCase
             Hilos::$cluster = $previousCluster;
         }
 
-        $changes = array_slice($topics->frames(self::LEADER_NODE), count($initialFrames));
-        $this->assertCount(1, $changes, 'The leader is told of the stop exactly once after the write is answered');
-        $this->assertInstanceOf(PeerTopicChangeDTO::class, $changes[0]);
-        $this->assertSame(PeerTopicName::HostedAgents, $changes[0]->topic);
-        $this->assertEquals(new HostedAgentsChange($removal), $changes[0]->change);
+        $this->assertTheRemovalAloneFollowed(
+            $initialFrames, $topics, $order, 'The leader is told of the stop exactly once after the write is answered',
+        );
+        $this->assertSame([], $mesh->sent, 'The worker loss sends no direct placement frames');
+    }
+
+    /**
+     * The dispatch has answered the dead worker's write on this node and the live peers have not: the cluster's placement
+     * says nothing of the agent's stop until they do. An agent lost with its worker leaves the node's published roster by
+     * the same rule as a stopped one: the leader places the agent anew on that word, so every live peer answers the old
+     * instance's writes before the word leaves.
+     */
+    public function testThePlacementHearsOfADeadWorkersAgentOnlyOnceThePeersHaveAnsweredItsWrite(): void
+    {
+        $previousRouter = Hilos::$sr;
+        $previousCluster = Hilos::$cluster;
+        $mesh = new WorkerDeathTestPlacementMesh();
+        $mesh->holdRtWritesAnswered = true;
+        $placement = new ClusterPlacement(self::THIS_NODE, $mesh, new WorkerDeathTestPlacementExecutor());
+        $topics = PlacementTopicsFixture::forPlacement($placement);
+        $order = new PlacementId(self::LEADER_NODE, 0, 1);
+        $manager = new WorkerDeathTestAgentManagerDaemon();
+        $manager->addAgent($this->agentId('1'), new WorkerDeathTestAgentDaemon('1'), self::HOST_WORKER, false);
+
+        try {
+            $initialFrames = $this->placeForTheLeader($placement, $topics, $order);
+            $write = $this->readAWriteFromTheWorker($manager);
+
+            $manager->forgetAgentsOfWorker(self::HOST_WORKER, false);
+            RtSyncStreamSettle::settle($write, true);
+
+            $this->assertSame($initialFrames, $topics->frames(self::LEADER_NODE),
+                'The leader hears nothing while the peers have not answered the write');
+            $this->assertSame([], $mesh->sent, 'No direct placement frame was sent before the peers answered');
+            $this->assertCount(1, $mesh->heldRtWritesAnswered, 'The stop of the lost agent is what waits for the peers');
+
+            $mesh->releaseRtWritesAnswered();
+        } finally {
+            Hilos::$sr = $previousRouter;
+            Hilos::$cluster = $previousCluster;
+        }
+
+        $this->assertTheRemovalAloneFollowed(
+            $initialFrames, $topics, $order, 'The leader is told of the stop exactly once after the peers answered',
+        );
         $this->assertSame([], $mesh->sent, 'The worker loss sends no direct placement frames');
     }
 
@@ -355,6 +377,71 @@ final class WorkerDeathForgetsItsAgentsTest extends TestCase
             $server->startedAgentIds,
             'Once the roster forgets the dead worker, addressing the agent has to start it again.',
         );
+    }
+
+    /**
+     * Places instance 1 of the agent on this node by the leader's order and subscribes the leader to this node's topics.
+     * Binds {@see Hilos::$cluster}, which the caller restores.
+     *
+     * @param ClusterPlacement $placement Placement of this node
+     * @param PlacementTopicsFixture $topics Topic frames that placement publishes
+     * @param PlacementId $order Order the leader places the agent by
+     * @return list<PeerDTO> What the leader got on subscribing, its picture of hosted agents holding that order alone
+     */
+    private function placeForTheLeader(ClusterPlacement $placement, PlacementTopicsFixture $topics, PlacementId $order): array
+    {
+        Hilos::$cluster = new ClusterContext();
+        Hilos::$cluster->registerLeadership(new PendingLeadership());
+        Hilos::$cluster->registerPlacement($placement);
+        PlaceRequestFixture::receive($placement, self::LEADER_NODE, new PeerPlaceAgentDTO(self::AGENT_TYPE, '1', $order));
+        $frames = $topics->subscribe(self::LEADER_NODE);
+        $this->assertCount(2, $frames);
+        $this->assertInstanceOf(PeerTopicSnapshotDTO::class, $frames[0]);
+        $this->assertSame(PeerTopicName::HostedAgents, $frames[0]->topic);
+        $this->assertInstanceOf(HostedAgentsPicture::class, $frames[0]->picture);
+        $this->assertCount(1, $frames[0]->picture->agents);
+        $this->assertTrue(new HostedAgentRemoval(self::AGENT_TYPE, '1', $order)->matches($frames[0]->picture->agents[0]));
+
+        return $frames;
+    }
+
+    /**
+     * Has the master read one RT write of a worker and leaves it unanswered. Binds {@see Hilos::$sr}, which the caller
+     * restores.
+     *
+     * @param WorkerDeathTestAgentManagerDaemon $manager Master that reads the write
+     * @return RtSyncSignalDataInterface The write as the master queued it, for the caller to answer
+     */
+    private function readAWriteFromTheWorker(WorkerDeathTestAgentManagerDaemon $manager): RtSyncSignalDataInterface
+    {
+        Hilos::$sr = new SignalRouter();
+        $manager->handleWorkerRtSyncStream(
+            RtSyncStreamOperation::fromSignalData(new RtSyncCreatedSignalData('workerDeathRows', '1', ['name' => 'Ada']), 1),
+            static function (bool $applied): void {
+            },
+        );
+        $write = Hilos::$sr->getNextQueuedSignal()?->data;
+        $this->assertInstanceOf(RtSyncSignalDataInterface::class, $write);
+
+        return $write;
+    }
+
+    /**
+     * Asserts the leader got one frame since subscribing: the removal of the order's instance from the hosted agents.
+     *
+     * @param list<PeerDTO> $initialFrames What the leader got on subscribing
+     * @param PlacementTopicsFixture $topics Topic frames of the placement
+     * @param PlacementId $order Order whose removal is owed
+     * @param string $miscounted What a number of later frames other than one would mean
+     */
+    private function assertTheRemovalAloneFollowed(
+        array $initialFrames, PlacementTopicsFixture $topics, PlacementId $order, string $miscounted,
+    ): void {
+        $changes = array_slice($topics->frames(self::LEADER_NODE), count($initialFrames));
+        $this->assertCount(1, $changes, $miscounted);
+        $this->assertInstanceOf(PeerTopicChangeDTO::class, $changes[0]);
+        $this->assertSame(PeerTopicName::HostedAgents, $changes[0]->topic);
+        $this->assertEquals(new HostedAgentsChange(new HostedAgentRemoval(self::AGENT_TYPE, '1', $order)), $changes[0]->change);
     }
 
     /**
@@ -567,11 +654,17 @@ final class WorkerDeathTestRefusingStopSink implements ProtectedModeAgentStopSin
     }
 }
 
-/** Placement mesh whose peers have answered every announced RT write. */
+/** Placement mesh whose peers have answered every announced RT write, unless a test holds their answers back. */
 final class WorkerDeathTestPlacementMesh implements PlacementMesh
 {
     /** @var list<array{string, PeerDTO}> Direct frames in send order */
     public array $sent = [];
+
+    /** Whether a wait for RT answers is held until {@see self::releaseRtWritesAnswered()} instead of ending at once */
+    public bool $holdRtWritesAnswered = false;
+
+    /** @var list<Closure(): void> Waits for RT answers held so far, in the order asked */
+    public array $heldRtWritesAnswered = [];
 
     public function request(
         string $nodeId, PeerDTO $frame, Closure $onOutcome, ?Closure $mayAdmit = null, ?Closure $positionAssigned = null,
@@ -609,7 +702,22 @@ final class WorkerDeathTestPlacementMesh implements PlacementMesh
 
     public function afterRtWritesAnswered(Closure $then): void
     {
-        $then();
+        if (!$this->holdRtWritesAnswered) {
+            $then();
+
+            return;
+        }
+        $this->heldRtWritesAnswered[] = $then;
+    }
+
+    /** Ends the waits for RT answers held so far, in the order asked; a wait asked meanwhile stays held */
+    public function releaseRtWritesAnswered(): void
+    {
+        $held = $this->heldRtWritesAnswered;
+        $this->heldRtWritesAnswered = [];
+        foreach ($held as $then) {
+            $then();
+        }
     }
 }
 

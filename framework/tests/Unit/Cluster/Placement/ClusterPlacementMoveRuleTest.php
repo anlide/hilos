@@ -117,6 +117,21 @@ final class ClusterPlacementMoveRuleTest extends TestCase
         self::assertSame($expected, $leader->moveVerdict($agentType, null)->obstacle);
     }
 
+    /** Room elsewhere comes and goes; only a move looks for it, so the verdict still allows one. */
+    public function testAMissingDestinationPassesByItself(): void
+    {
+        self::assertTrue(MoveObstacle::NoDestination->passes());
+
+        $placement = $this->leader();
+        $this->confirm($placement, 'plain');
+        $this->mesh->online = [self::HOST];
+
+        self::assertTrue($placement->moveVerdict('plain', null)->isAllowed());
+        self::assertSame(MoveObstacle::NoDestination, $placement->movePlanned('plain', null, static function (): void {
+            self::fail('Nothing started, so nothing ended');
+        })->obstacle);
+    }
+
     public function testAnAgentTheRegistryDoesNotDeclareIsUnknown(): void
     {
         self::assertSame(MoveObstacle::StateUnknown, $this->leader()->moveVerdict('never-declared', null)->obstacle);

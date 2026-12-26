@@ -30,15 +30,20 @@ final class PeerPlaceAgentDTO extends PeerDTO
 
     public const string FIELD_PLACEMENT_ID = 'placementId';
 
+    /** @var string Payload key: the stopped order a planned move puts back on its source; absent on any other order */
+    public const string FIELD_RESTORES = 'restores';
+
     /**
      * @param string $agentType Agent type to launch
      * @param ?string $agentIndex Agent index, or null for a singleton agent
      * @param PlacementId $placementId Order issued by the leader
+     * @param ?PlacementId $restores Order this node stopped for a planned move that now returns the agent to it, or null
      */
     public function __construct(
         public readonly string $agentType,
         public readonly ?string $agentIndex,
         public readonly PlacementId $placementId,
+        public readonly ?PlacementId $restores = null,
     ) {
     }
 
@@ -72,12 +77,17 @@ final class PeerPlaceAgentDTO extends PeerDTO
      */
     public function toArray(): array
     {
-        return [
+        $data = [
             self::TYPE => self::MESSAGE_TYPE,
             self::FIELD_AGENT_TYPE => $this->agentType,
             self::FIELD_AGENT_INDEX => $this->agentIndex,
             self::FIELD_PLACEMENT_ID => $this->placementId->toArray(),
         ];
+        if ($this->restores !== null) {
+            $data[self::FIELD_RESTORES] = $this->restores->toArray();
+        }
+
+        return $data;
     }
 
     /**
@@ -85,7 +95,7 @@ final class PeerPlaceAgentDTO extends PeerDTO
      *
      * @param array<string, mixed> $data Frame payload
      * @return static Restored frame
-     * @throws PeerTransportException When the agent type or order identity is invalid
+     * @throws PeerTransportException When the agent type, the order identity or the restored order is invalid
      */
     public static function fromArray(array $data): static
     {
@@ -99,6 +109,7 @@ final class PeerPlaceAgentDTO extends PeerDTO
             $agentType,
             PeerPlacedAgentEntry::readAgentIndex($data[self::FIELD_AGENT_INDEX] ?? null),
             PlacementId::fromWire($data[self::FIELD_PLACEMENT_ID] ?? null),
+            array_key_exists(self::FIELD_RESTORES, $data) ? PlacementId::fromWire($data[self::FIELD_RESTORES]) : null,
         );
     }
 }

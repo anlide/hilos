@@ -1128,6 +1128,10 @@ final class ClusterPlacementOrderOutcomeTest extends TestCase
         self::assertSame([], array_filter(array_column($mesh->sent, 1), static fn ($frame) => $frame instanceof PeerStopAgentDTO));
     }
 
+    /**
+     * The old writer stays in the node's picture until the peers answered its writes; red without
+     * the wait ahead of the hosted removal in {@see ClusterPlacement::trackLocalStop()}.
+     */
     #[TestWith([false])]
     #[TestWith([true])]
     public function testAFailedReplacementWaitsForTheOldWorkerAndItsWritesUnlessSuperseded(bool $superseded): void
@@ -1150,7 +1154,7 @@ final class ClusterPlacementOrderOutcomeTest extends TestCase
         $executor->releaseStopped();
         self::assertCount(1, $mesh->heldRtWritesAnswered);
         self::assertSame([], $mesh->placeOutcomes);
-        self::assertSame([], $host->hostedAgentsPicture()->agents);
+        self::assertSame([$first->placementId], array_column($host->hostedAgentsPicture()->agents, 'placementId'));
 
         if ($superseded) {
             $mesh->capabilities['host'][] = 'gpu';
@@ -1162,6 +1166,7 @@ final class ClusterPlacementOrderOutcomeTest extends TestCase
             $executor->releaseStopped();
             $mesh->releaseRtWritesAnswered();
             self::assertCount(1, $mesh->placeOutcomes);
+            self::assertSame([$new->placementId], array_column($host->hostedAgentsPicture()->agents, 'placementId'));
             $executor->seatedWorkerId = 1;
             $host->noteAgentStarted('render', '9', placementId: $new->placementId);
             self::assertEquals(['leader', new PeerRequestOutcome(DeliveryOutcome::Done, reply: self::workerStarted($new))], $mesh->placeOutcomes[1]);
@@ -1169,6 +1174,7 @@ final class ClusterPlacementOrderOutcomeTest extends TestCase
         }
 
         $mesh->releaseRtWritesAnswered();
+        self::assertSame([], $host->hostedAgentsPicture()->agents);
         self::assertCount(1, $mesh->placeOutcomes);
         $outcome = $mesh->placeOutcomes[0][1];
         self::assertSame(DeliveryOutcome::Done, $outcome->outcome);
@@ -1194,6 +1200,10 @@ final class ClusterPlacementOrderOutcomeTest extends TestCase
         self::assertEquals([['leader', new PeerRequestOutcome(DeliveryOutcome::Done, reply: $stopped)]], $mesh->placeOutcomes);
     }
 
+    /**
+     * The stopped copy leaves the node's picture behind the peers' answers; red without the wait
+     * ahead of the hosted removal in {@see ClusterPlacement::trackLocalStop()}.
+     */
     #[TestWith([false])]
     #[TestWith([true])]
     public function testLocalStopFactsFollowWorkerWritesAcrossAuthorityChanges(bool $replaced): void
@@ -1235,7 +1245,9 @@ final class ClusterPlacementOrderOutcomeTest extends TestCase
         $afterWrites();
 
         self::assertCount(1, $mesh->heldRtWritesAnswered);
-        self::assertEquals($replaced ? [$new->placementId] : [], array_column($host->hostedAgentsPicture()->agents, 'placementId'));
+        self::assertEquals(
+            [$replaced ? $new->placementId : $place->placementId], array_column($host->hostedAgentsPicture()->agents, 'placementId'),
+        );
         $mesh->releaseRtWritesAnswered();
         self::assertEquals($replaced ? [$new->placementId] : [], array_column($host->hostedAgentsPicture()->agents, 'placementId'));
     }
@@ -1369,6 +1381,10 @@ final class ClusterPlacementOrderOutcomeTest extends TestCase
         }
     }
 
+    /**
+     * Both proofs of the stop leave the host behind the peers' answers; the leader's duty is still open
+     * before them, red without the wait ahead of the hosted removal in {@see ClusterPlacement::trackLocalStop()}.
+     */
     #[TestWith([false], 'outcome before snapshot')]
     #[TestWith([true], 'snapshot before outcome')]
     #[TestWith([true, true], 'replacement published while previous worker is stopping')]
@@ -1477,18 +1493,16 @@ final class ClusterPlacementOrderOutcomeTest extends TestCase
             $network->within('host', $executor->releaseStopped(...));
             $network->run();
             self::assertCount(1, $hostMesh->heldRtWritesAnswered);
-            if ($pictureFirst) {
-                self::assertInstanceOf(HostedAgentsPicture::class, $leaderServer->freshPlacementTopicPicture($fresh, PeerTopicName::HostedAgents));
-                self::assertNull($leader->registry()->get('render:9')?->nodeId);
-                self::assertSame($initialRevision + 1, $leader->registry()->revision());
-            } else {
-                self::assertSame($initialRevision, $leader->registry()->revision());
-            }
+            // Neither proof of the stop leaves the host before the peers answered the writes of the copy.
+            self::assertNull($leaderServer->freshPlacementTopicPicture($fresh, PeerTopicName::HostedAgents));
+            self::assertSame('host', $leader->registry()->get('render:9')?->nodeId);
+            self::assertSame($initialRevision, $leader->registry()->revision());
 
             $network->within('host', $hostMesh->releaseRtWritesAnswered(...));
             $network->run();
+            $sent = array_map(PeerDTO::fromWire(...), $rejoin->deliveredFrames('host'));
             $outcomes = array_filter(
-                array_map(PeerDTO::fromWire(...), $rejoin->deliveredFrames('host')),
+                $sent,
                 static fn (?PeerDTO $frame): bool => $frame instanceof PeerRequestOutcomeDTO
                     && $frame->requestId === $repeat[PeerRequestWire::FIELD_REQUEST_ID],
             );
@@ -1496,6 +1510,13 @@ final class ClusterPlacementOrderOutcomeTest extends TestCase
             $result = reset($outcomes);
             self::assertSame(DeliveryOutcome::Done, $result->outcome);
             self::assertEquals(PeerStopAgentDTO::fromArray($repeat)->stoppedStatus(), $result->reply);
+            if ($pictureFirst) {
+                $pictures = array_filter($sent, static fn (?PeerDTO $frame): bool =>
+                    $frame instanceof PeerTopicSnapshotDTO && $frame->topic === PeerTopicName::HostedAgents);
+                self::assertCount(1, $pictures);
+                self::assertLessThan(array_key_first($outcomes), array_key_first($pictures), 'The picture leaves ahead of the reply');
+                self::assertInstanceOf(HostedAgentsPicture::class, $leaderServer->freshPlacementTopicPicture($fresh, PeerTopicName::HostedAgents));
+            }
             if (!$pictureFirst) {
                 self::assertNull($leaderServer->freshPlacementTopicPicture($fresh, PeerTopicName::HostedAgents));
                 self::assertSame($initialRevision + 1, $leader->registry()->revision());

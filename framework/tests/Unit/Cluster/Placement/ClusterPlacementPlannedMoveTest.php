@@ -12,7 +12,9 @@ use Hilos\Cluster\Peer\DTO\PeerStopAgentDTO;
 use Hilos\Cluster\Peer\Request\PeerRequestOutcome;
 use Hilos\Cluster\Peer\Topic\HostedAgentsPicture;
 use Hilos\Cluster\Placement\ClusterPlacement;
+use Hilos\Cluster\Placement\MoveEnd;
 use Hilos\Cluster\Placement\MoveObstacle;
+use Hilos\Cluster\Placement\MoveOutcome;
 use Hilos\Cluster\Placement\MoveVerdict;
 use Hilos\Cluster\Placement\PlacementId;
 use Hilos\Cluster\Placement\PlacementState;
@@ -41,8 +43,8 @@ final class ClusterPlacementPlannedMoveTest extends TestCase
 
     private PlacementTopicsFixture $topics;
 
-    /** @var list<array{MoveObstacle, ?int}> Calls to the moves' caller */
-    private array $calledOff = [];
+    /** @var list<MoveEnd> Ends told to the moves' caller */
+    private array $ends = [];
 
     protected function setUp(): void
     {
@@ -67,7 +69,7 @@ final class ClusterPlacementPlannedMoveTest extends TestCase
 
         self::assertSame([], $this->mesh->sent);
         self::assertSame([], $this->executor->revoked);
-        self::assertSame([], $this->calledOff);
+        self::assertSame([], $this->ends);
     }
 
     /** The leader reads its own worker, so nothing has to be called off. */
@@ -91,7 +93,7 @@ final class ClusterPlacementPlannedMoveTest extends TestCase
         self::assertTrue($this->move($leader)->isAllowed());
         self::assertSame([['plain', null]], $this->executor->revoked);
         self::assertSame(self::OTHER, $leader->registry()->get('plain')?->nodeId);
-        self::assertSame([], $this->calledOff);
+        self::assertSame([], $this->ends, 'The new worker has not confirmed the agent yet');
     }
 
     /** The host declares the operation after the leader's verdict, and only the host knows of it. */
@@ -114,7 +116,7 @@ final class ClusterPlacementPlannedMoveTest extends TestCase
         $this->mesh->completeRequest($stop, $refusal);
         $this->mesh->completeRequest($stop, $refusal);
 
-        self::assertSame([[MoveObstacle::Busy, self::BUSY_UNTIL_MS]], $this->calledOff);
+        self::assertEquals([$this->calledOff()], $this->ends);
         self::assertSame($running, $leader->registry()->get('plain'));
         $this->settle($leader);
         self::assertSame($running, $leader->registry()->get('plain'));
@@ -145,12 +147,13 @@ final class ClusterPlacementPlannedMoveTest extends TestCase
     }
 
     /** The move belongs to its caller, so nobody who restarts agents hears how it ended. */
-    public function testAPlannedMoveStartsTheAgentOnTheNamedNode(): void
+    public function testAPlannedMoveStartsTheAgentOnTheNodeThePolicyPicks(): void
     {
         $sink = new RestartTestSink();
         $leader = $this->leader($sink);
+        $this->mesh->capabilities[self::HOST] = ['slots=1000'];
         $this->confirm($leader);
-        self::assertSame(self::SELF, $leader->bestNodeFor('plain', null));
+        self::assertSame(self::HOST, $leader->bestNodeFor('plain', null), 'The policy alone would pick the host itself');
 
         self::assertTrue($this->move($leader)->isAllowed());
         $this->reports($leader, self::HOST, []);
@@ -159,10 +162,11 @@ final class ClusterPlacementPlannedMoveTest extends TestCase
         [$target, $start] = $this->mesh->sent[1];
         self::assertSame(self::OTHER, $target);
         self::assertInstanceOf(PeerPlaceAgentDTO::class, $start);
+        self::assertSame([], $this->ends);
         $this->reports($leader, self::OTHER, [$this->entry('plain', $start->placementId)]);
         self::assertSame(self::OTHER, $leader->registry()->get('plain')?->nodeId);
         self::assertTrue($leader->moveVerdict('plain', null)->isAllowed());
-        self::assertSame([], $this->calledOff);
+        self::assertEquals([new MoveEnd(MoveOutcome::Moved, self::OTHER)], $this->ends);
         self::assertSame([], $sink->placed);
         self::assertSame([], $sink->notPlaced);
     }
@@ -171,11 +175,12 @@ final class ClusterPlacementPlannedMoveTest extends TestCase
      * Whoever has to stop the agent now cannot be refused for a planned Stop that is still out.
      *
      * @param string $reason Who takes the address over
+     * @param string $told What the move's caller hears
      */
-    #[TestWith(['restart'])]
-    #[TestWith(['cancellation'])]
-    #[TestWith(['truth-source refusal'])]
-    public function testAnyOtherStopReplacesAPlannedOneStillOut(string $reason): void
+    #[TestWith(['restart', 'another placement superseded the restart'])]
+    #[TestWith(['cancellation', 'placement canceled'])]
+    #[TestWith(['truth-source refusal', 'placement refused by the truth-source guard'])]
+    public function testAnyOtherStopReplacesAPlannedOneStillOut(string $reason, string $told): void
     {
         $leader = $this->leader();
         $this->confirm($leader);
@@ -197,12 +202,12 @@ final class ClusterPlacementPlannedMoveTest extends TestCase
         $before = $leader->registry()->get('plain');
         $this->refuseBusy($planned);
         self::assertSame($before, $leader->registry()->get('plain'));
-        self::assertSame([], $this->calledOff);
         self::assertSame(MoveObstacle::StateUnknown, $leader->moveVerdict('plain', null)->obstacle);
+        $this->mesh->answerStopRequest($stop);
+        self::assertEquals([new MoveEnd(MoveOutcome::Interrupted, reason: $told)], $this->ends);
         if ($reason !== 'restart') {
             return;
         }
-        $this->mesh->answerStopRequest($stop);
         self::assertSame(self::SELF, $leader->registry()->get('plain')?->nodeId, 'The restart still ends where it was sent');
     }
 
@@ -239,14 +244,15 @@ final class ClusterPlacementPlannedMoveTest extends TestCase
         self::assertSame($stop, $this->stopSent(1));
 
         $this->refuseBusy($stop);
-        self::assertSame([], $this->calledOff);
+        self::assertSame([], $this->ends);
         $this->refuseBusy($stop, 1);
-        self::assertSame([[MoveObstacle::Busy, self::BUSY_UNTIL_MS]], $this->calledOff);
+        self::assertEquals([$this->calledOff()], $this->ends);
 
         $this->confirm($leader, order: $order);
         self::assertTrue($leader->moveVerdict('plain', null)->isAllowed());
         $this->settle($leader, 1100.0);
         self::assertSame(self::HOST, $leader->registry()->get('plain')?->nodeId, 'No failover is left behind');
+        self::assertCount(1, $this->ends);
     }
 
     /** @param bool $planned Whether the leader marked the Stop; the other half of the condition is missing */
@@ -324,18 +330,23 @@ final class ClusterPlacementPlannedMoveTest extends TestCase
     /** @param list<string> $linked Peers this node can send to */
     private function newMesh(array $linked): FakePlacementMesh
     {
-        // The leader has the most room, so the policy would never pick the target these moves name.
+        // The other node has the most room, so the policy picks it for every agent it does not host.
         return new FakePlacementMesh(
-            [self::SELF => ['slots=100'], self::HOST => ['slots=10'], self::OTHER => ['slots=10']],
+            [self::SELF => ['slots=10'], self::HOST => ['slots=10'], self::OTHER => ['slots=100']],
             linked: $linked, online: [self::SELF, self::HOST, self::OTHER],
         );
     }
 
     private function move(ClusterPlacement $leader, string $agentType = 'plain'): MoveVerdict
     {
-        return $leader->movePlanned($agentType, null, self::OTHER, function (MoveObstacle $obstacle, ?int $untilMs): void {
-            $this->calledOff[] = [$obstacle, $untilMs];
+        return $leader->movePlanned($agentType, null, function (MoveEnd $end): void {
+            $this->ends[] = $end;
         });
+    }
+
+    private function calledOff(): MoveEnd
+    {
+        return new MoveEnd(MoveOutcome::CalledOff, self::HOST, MoveObstacle::Busy, self::BUSY_UNTIL_MS);
     }
 
     /** @param int $attempt Which sending of this Stop the host answers */

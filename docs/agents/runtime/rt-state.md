@@ -496,7 +496,8 @@ the master's dispatch has handed the writes it read before them to the peers
 is announced to the peers only while an agent of its node owns the collection, so a
 claim dropped ahead of the agent's last writes would keep them from the other
 nodes. A claim the agent reports anew meanwhile stands. A node's word that an agent
-stopped - its status to the leader, the leader's own note of an agent it hosted, the
+stopped - its status to the leader, the removal of the agent from the node's
+`hosted_agents`, the leader's own note of an agent it hosted, the
 report of a node that fenced itself - leaves only once every live node session
 has answered the RT operations the node handed it before
 (`PlacementMesh::afterRtWritesAnswered()`, `RtSyncStreamChannel::afterAnswered()`) - a

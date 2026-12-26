@@ -32,7 +32,7 @@ final class PeerPlacementTopic
      * @param Closure(): iterable<?PeerNodeSession> $candidates Captures the publication's original session slots
      * @param Closure(Generator<int, void>): void $continueDelivery Runs the existing portioned broadcast walk
      * @param ?Closure(): void $beforeFirstSnapshot Captures recovery before reading the session's first version
-     * @param ?Closure(PeerNodeSession, Closure(): void): void $snapshotBarrier Holds a full picture behind local worker writes
+     * @param ?Closure(PeerNodeSession, Closure(): void): void $snapshotBarrier Holds a full picture behind the author's local stops
      * @param ?Closure(PeerNodeSession): bool $needsStopCover Whether the observer owes exact Stop checks for a new snapshot
      * @param ?Closure(string): bool $hasHostedWork Address with local work relevant to the next hosted snapshot
      * @throws PeerTransportException When the topic does not support live recovery
