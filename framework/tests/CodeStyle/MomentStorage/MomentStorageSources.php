@@ -35,7 +35,7 @@ final class MomentStorageSources
      * @param string $repositoryRoot Repository containing the framework and optionally demos
      * @return array{roots: list<string>, excludedPaths: array<string, list<string>>, catalog: list<array{
      *     entity: ?string, declaration: string, table: string, column: string,
-     *     mapped: bool, frameworkOwned: bool, projectStorage: ?string}>} Complete production inputs
+     *     mapped: bool, frameworkOwned: bool, projectStorage: ?string}>, index: SourceIndex} Complete production inputs
      */
     public static function forRepository(string $repositoryRoot): array
     {
@@ -158,7 +158,7 @@ final class MomentStorageSources
             }
             ksort($unique, SORT_STRING);
 
-            return ['roots' => $roots, 'excludedPaths' => $excludedPaths, 'catalog' => array_values($unique)];
+            return ['roots' => $roots, 'excludedPaths' => $excludedPaths, 'catalog' => array_values($unique), 'index' => $index];
         } finally {
             $loader->unregister();
         }

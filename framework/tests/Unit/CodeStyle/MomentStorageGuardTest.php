@@ -38,7 +38,9 @@ final class MomentStorageGuardTest extends TestCase
                 ], $inputs['catalog'], 'Project declarations stay distinct; inherited framework moments keep their canonical owner.');
             }
         }
-        $report = MomentStorageSourceRule::forRoots($repositoryRoot, $inputs['roots'], $inputs['catalog'], $inputs['excludedPaths']);
+        $report = MomentStorageSourceRule::forRoots(
+            $repositoryRoot, $inputs['roots'], $inputs['catalog'], $inputs['excludedPaths'], $inputs['index'],
+        );
         $findings = array_merge(...array_values($report['reported']));
         $this->assertSame([], $findings, implode(PHP_EOL, $findings));
     }

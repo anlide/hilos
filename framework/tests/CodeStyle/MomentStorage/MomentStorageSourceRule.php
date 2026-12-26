@@ -65,10 +65,16 @@ final class MomentStorageSourceRule
      * @param list<array{entity: ?string, declaration: string, table: string, column: string,
      *     mapped: bool, frameworkOwned: bool, projectStorage: ?string}> $catalog Validated semantic columns
      * @param array<string, list<string>> $excludedPaths Exact exclusions keyed by root
+     * @param ?SourceIndex $index Index built from the same base, roots and excludedPaths; null makes the rule build its own
      * @return array{reported: array<string, list<string>>, subjects: list<string>} Exact findings and proven current sink subjects
      */
-    public static function forRoots(string $base, array $roots, array $catalog, array $excludedPaths = []): array
-    {
+    public static function forRoots(
+        string $base,
+        array $roots,
+        array $catalog,
+        array $excludedPaths = [],
+        ?SourceIndex $index = null,
+    ): array {
         $sources = [];
         foreach ($roots as $root) {
             if (!is_dir($base . '/' . $root) || !is_readable($base . '/' . $root)) {
@@ -84,7 +90,7 @@ final class MomentStorageSourceRule
             }
         }
 
-        return (new self(SourceIndex::forRoots($base, $roots, $excludedPaths), $catalog))->analyze($sources);
+        return (new self($index ?? SourceIndex::forRoots($base, $roots, $excludedPaths), $catalog))->analyze($sources);
     }
 
     /**
@@ -741,6 +747,7 @@ final class MomentStorageSourceRule
     /**
      * A trait method gets the scope of its importing class, retained when inherited.
      * Its lexical declaration retains sinks whose proof does not depend on caller scope.
+     * Only a class with its own trait use gives a scope, so the rest are skipped before the costly method lookup.
      *
      * @param ClassRecord $class Lexical declaration
      * @param MethodRecord $method Indexed method body
@@ -753,7 +760,8 @@ final class MomentStorageSourceRule
         }
         $scopes = [$class];
         foreach ($this->index->classes() as $candidate) {
-            if (!in_array($candidate->declarationKind, [T_CLASS, T_ENUM], true)
+            if ($candidate->traits === []
+                || !in_array($candidate->declarationKind, [T_CLASS, T_ENUM], true)
                 || $this->index->resolveMethod($candidate->name, $method->name) !== $method) {
                 continue;
             }

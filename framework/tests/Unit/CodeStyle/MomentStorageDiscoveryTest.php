@@ -161,6 +161,9 @@ PHP);
             'table' => 'discovery_event', 'column' => 'recorded_at', 'mapped' => false, 'frameworkOwned' => false, 'projectStorage' => null,
         ], $inputs['catalog'], 'A DB-only moment absent from _columns stays a declared source input.');
         $report = MomentStorageSourceRule::forRoots($this->repository, $inputs['roots'], $inputs['catalog'], $inputs['excludedPaths']);
+        self::assertSame($report, MomentStorageSourceRule::forRoots(
+            $this->repository, $inputs['roots'], $inputs['catalog'], $inputs['excludedPaths'], $inputs['index'],
+        ), 'The index of the discovery pass gives the same report as an index the rule builds itself.');
         self::assertCount(1, $report['reported']);
         self::assertCount(1, $report['subjects']);
         self::assertSame(['source', $sourcePath,
