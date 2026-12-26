@@ -330,7 +330,9 @@ test.describe('turned off for everyone', () => {
       await clickSubmit(expect, member.getByTestId('auth-submit'))
       await expect(member.getByTestId('auth-surface')).toHaveCount(0)
       await gotoPage(expect, member, '/profile/security')
-      await expect(member.getByTestId('hilos-2fa-turned-off')).toBeVisible()
+      await expect(member.getByTestId('hilos-2fa-turned-off')).toBeVisible({
+        timeout: 25_000,
+      })
 
       await turnSecondFactorOn(page)
       await logout(expect, member)

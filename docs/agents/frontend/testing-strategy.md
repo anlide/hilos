@@ -1246,11 +1246,31 @@ cooldown stays what it is. A browser spec calls the shared
 `endResendPause(page, address)` from `framework/frontend/e2e` instead of a local
 copy; it wraps `endVerificationPause`, the network call in
 `framework/frontend/scripts`. A missing command is the leaf's contract work.
-If a cron rule's natural run can invalidate the spec's own checks, pause that
-rule before `test:cron:fire` and remove the pause in awaited `finally` cleanup;
-do not work around the race by choosing a less frequent rule.
-See
-[cron schedule pause commands](../cli/commands.md#pausing-a-cron-schedule-while-its-test-checks-the-rule).
+If a cron rule's natural run can invalidate the spec's own checks,
+[pause that rule](../cli/commands.md#pausing-a-cron-schedule-while-its-test-checks-the-rule)
+before the first affected read and before `test:cron:fire`. Cancel only your
+own pause in awaited `finally` cleanup. Do not work around the race by choosing
+a less frequent rule.
+
+<a id="unrequested-clock-events"></a>
+
+**Keep unrequested clock events out of the check.** If a framework schedule
+on the stand could change the result without a step in the scenario, prevent
+it from firing automatically during the check. Apply the same rule to a day,
+week or month boundary or a clock change in the reader's time zone. Bring a
+required event to now with the feature's test command instead of waiting for it.
+Stands defer [nightly log rotation](#nightly-log-rotation) to 29 February.
+For [Today after a fresh sign-in](#explicit-browser-time-zones), call
+`zoneClearOfMidnight` with two fixed zones once per attempt, before sign-in
+and before creating the reader's context. It picks the first zone where the
+previous and next local date changes are both at least 30 minutes away.
+On the project clock, the Roblox history and `Any` count tests need a pause
+to prevent new 03:00 full backups,
+the 03:20 delivery cleanup keeps Binance's fresh rows, the 04:00 cluster
+check uses the active test offset, and the 04:30 change log transfer has no
+month due under indefinite retention and is paused by the archive fixture.
+
+<a id="nightly-log-rotation"></a>
 
 **The nightly log rotation is held far away on every stand.** A stand that runs
 a daemon sets `LOG_ROTATION_CRON=0 3 29 2 *` (29 February), because a rotation
@@ -1308,8 +1328,8 @@ clock-wait debt are in
 
 ### People and administrators as preconditions
 
-For an ordinary administrator, call `await grantAdminToSelf(expect, page)` once
-per scenario, not once per step. It opens the main page, grants the visitor
+By default, prepare an ordinary administrator once per scenario with
+`await grantAdminToSelf(expect, page)`. It opens the main page, grants the visitor
 rights over the command channel and waits for full access in that browser.
 When the scenario needs a verified account, use
 `createTestUser(expect, page, options)`; for a verified administrator use
@@ -1317,6 +1337,25 @@ When the scenario needs a verified account, use
 `framework/frontend/e2e/index.ts`. The account helpers use the existing
 `testUser.mjs` create/bind operations; do not infer a global session or
 `storageState` policy from them.
+
+**Reuse an administrator only as a precondition.** Within one worker, several
+tests in one file or one shared scenario registration may reuse an administrator.
+In `test.beforeAll`, call `createAdminStorageState(expect, browser, contextOptions)`
+once per administrator. The helper closes the setup context. Keep each snapshot
+in memory and give each test a fresh browser context with that `storageState`.
+Tests using the same snapshot share the account and server session. Do not
+reuse it if the test checks or changes that administrator's sign-in, session,
+permissions or account, or needs an untouched account. Each test must still
+pass on its own. The lifetime and cleanup rules below still apply.
+
+Give each person a separate session. Start guests and viewers in clean
+contexts. [Contacts](../../../framework/frontend/e2e/contactsScenarios.ts)
+applies two administrators' snapshots only to their respective contexts. Use
+`test.use({ storageState })` for a whole file only if every test uses that
+administrator in its main context. In the
+[Binance overview](../../../demo/binance-btc-tracker/tests/e2e/tests/i18n-overview.spec.ts),
+even the viewer test first reads the summary as the administrator, then opens
+the viewer's context with `storageState: { cookies: [], origins: [] }`.
 
 Keep UI sign-up when registration, consent or identity creation is the subject,
 including an event whose production depends on that real registration. Likewise,

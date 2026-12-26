@@ -7,7 +7,9 @@ description: >
   and cleanup, distinguishing behavior from cosmetics, choosing a demo or
   spec owner, reusing helpers, or adding selectors, input, submit, socket-state
   assertions, themes or viewports to a Playwright test, or when a scenario
-  meets a timer — an expiry, a cooldown, a window, an interval, a heartbeat.
+  meets a timer (an expiry, a cooldown, a window, an interval, a heartbeat)
+  or reads a calendar period (today, this week), or a framework schedule can
+  change what it checks.
   For which suites to run use $hilos-selective-testing; for how to run them
   use $hilos-testing-cli.
 ---
@@ -58,6 +60,8 @@ use `$hilos-testing-cli`.
 - A scenario meets a timer — the feature command, setups without clock waiting,
   the temporary e2e real-wait exception and approval boundaries:
   [Time — a command brings the moment to now](../../docs/agents/frontend/testing-strategy.md#time--a-command-brings-the-moment-to-now).
+- When a scenario reads a calendar period or a framework schedule can change
+  what it checks, read [Unrequested clock events](../../docs/agents/frontend/testing-strategy.md#unrequested-clock-events).
 - Test-owned setup/cleanup, account preparation and how long a test's people live:
   `docs/agents/frontend/testing-strategy.md`, "Preconditions — test commands with
   owned cleanup" and "People and administrators as preconditions".
@@ -119,7 +123,10 @@ use `$hilos-testing-cli`.
 7. Use test-command operations for available preconditions with test-scoped,
    awaited cleanup, including failures and timeouts. Reserve cleanup before a
    UI creation that is itself the subject. Prepare an ordinary admin once per
-   scenario with `grantAdminToSelf`; use existing account helpers when needed.
+   scenario with `grantAdminToSelf` by default, or use `createAdminStorageState`
+   within one worker only under the
+   [conditions for reusing an admin session](../../docs/agents/frontend/testing-strategy.md#people-and-administrators-as-preconditions).
+   Use existing account helpers when needed.
    Keep subject-specific UI sign-up/session transitions; follow the canon's
    ownership, teardown and missing-command contract rules.
 8. Select actions by **stable `data-id`**, not text or position; find the page
@@ -140,7 +147,10 @@ use `$hilos-testing-cli`.
     test-only command by default; a missing command is the leaf's contract work.
     Follow the canonical [Time rules](../../docs/agents/frontend/testing-strategy.md#time--a-command-brings-the-moment-to-now)
     for setups without clock waiting, the temporary e2e exception and approval
-    boundaries, including stand timer changes.
+    boundaries, including stand timer changes. Keep
+    [unrequested clock events](../../docs/agents/frontend/testing-strategy.md#unrequested-clock-events)
+    out of the check when a scheduled run, calendar boundary or clock change
+    could affect the result.
 13. Where the action makes the application **reload itself** — today the lift of
     protected mode — do not navigate at all: mark the document beforehand with
     `markDocument`, wait for the mark to go with `expectSelfReload`, then add
@@ -187,8 +197,10 @@ use `$hilos-testing-cli`.
   and not the attack, and keep access checks as feature tests
   (`docs/agents/testing/writing-tests.md`, "A protection is tested without attacking it").
 - Use available test-command preconditions and owned cleanup; UI creation or
-  sign-up stays when it is the subject. Prepare the admin/account once per
-  scenario with the existing toolbox, without sharing away session isolation.
+  sign-up stays when it is the subject. Prepare accounts per scenario by
+  default. Reuse an admin session only under the
+  [precondition rules](../../docs/agents/frontend/testing-strategy.md#people-and-administrators-as-preconditions)
+  and keep a fresh browser context per test.
   The people a scenario makes, what it does around them and the admin rights it
   grants live until the clean cycle between runs: the test does not owe their
   cleanup, touches only its own people and does not rely on another test's.
