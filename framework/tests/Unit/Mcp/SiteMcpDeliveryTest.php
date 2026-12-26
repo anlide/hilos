@@ -9,6 +9,9 @@ use Hilos\Constants\HttpConstants;
 use Hilos\Constants\SignalTypeConstants;
 use Hilos\Core\Agent\Exception\AgentUnknownSignalException;
 use Hilos\Core\Agent\SentSignalOutcome;
+use Hilos\Core\Analytics\AnalyticsCollector;
+use Hilos\Core\Analytics\AnalyticsMcpCall;
+use Hilos\Core\Analytics\AnalyticsMcpOutcome;
 use Hilos\Core\Exception\InvalidArgumentException;
 use Hilos\Core\Exception\LogicException;
 use Hilos\Core\Router\AgentSignalData;
@@ -28,6 +31,7 @@ use Hilos\Mcp\McpAddress;
 use Hilos\Mcp\McpCaller;
 use Hilos\Mcp\McpLevel;
 use Hilos\Mcp\McpOperationKey;
+use Hilos\Mcp\Protocol\McpMetaKey;
 use Hilos\Mcp\Protocol\McpRpcMethod;
 use Hilos\Mcp\Site\SiteMcpHttp;
 use Hilos\Socket\DeliveryOutcome;
@@ -42,13 +46,14 @@ use Hilos\Utils\Logger;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use ReflectionProperty;
+use RuntimeException;
 
 /**
  * The Site MCP server hands a call to its executor and returns the end of it to the client that asked.
  *
  * The client's request, the executor's reply and the outcome of the send reach the server the way its
  * worker hands them over; what the server sends is read from the signal queue. Its clock stands still
- * until a test moves it.
+ * until a test moves it. Analytics is a real collector whose receiver keeps the facts.
  */
 final class SiteMcpDeliveryTest extends TestCase
 {
@@ -57,10 +62,15 @@ final class SiteMcpDeliveryTest extends TestCase
     private const int PERSON_ID = 7;
     private const int SENT_AT_MS = 5_000;
     private const string QUOTE_AGENT = 'agent/fixture_quote_agent';
+    private const string CLIENT = 'Example';
+    private const string OTHER_CLIENT = 'Another';
 
     private const string NOT_DELIVERED = '{"status":"not_delivered","outcome":null,"errors":[],"value":null}';
     private const string UNKNOWN = '{"status":"unknown","outcome":null,"errors":[],"value":null}';
     private const string PRICE = '{"status":"ok","outcome":null,"errors":[],"value":{"price":12.0}}';
+
+    /** @var list<array<string, mixed>> Fields of the facts analytics received */
+    private array $facts = [];
 
     private McpDeliverySiteAgent $server;
 
@@ -73,13 +83,19 @@ final class SiteMcpDeliveryTest extends TestCase
 
     private ?SignalRouter $previousRouter = null;
 
+    private ?AnalyticsCollector $previousCollector = null;
+
     protected function setUp(): void
     {
         parent::setUp();
         $this->previousApp = Hilos::appClass();
         $this->previousRouter = Hilos::$sr;
+        $this->previousCollector = Hilos::$ac;
         $this->bind(McpDeliveryFixtureHilos::class);
         Hilos::$sr = new SignalRouter();
+        Hilos::$ac = new AnalyticsCollector(function (AnalyticsMcpCall $call): void {
+            $this->facts[] = (array)$call;
+        });
         $this->logDirectory = sys_get_temp_dir() . '/hilos-mcp-site-' . bin2hex(random_bytes(8));
         mkdir($this->logDirectory);
         Logger::setLogFile($this->logDirectory . '/worker.log');
@@ -96,6 +112,7 @@ final class SiteMcpDeliveryTest extends TestCase
         }
         rmdir($this->logDirectory);
         Hilos::resetBrowser();
+        Hilos::$ac = $this->previousCollector;
         Hilos::$sr = $this->previousRouter;
         new ReflectionProperty(Hilos::class, 'appClass')->setValue(null, $this->previousApp);
         parent::tearDown();
@@ -140,31 +157,37 @@ final class SiteMcpDeliveryTest extends TestCase
 
         self::assertEquals($sent, self::onlySend($this->queued())->data->data);
         self::assertSame([], $this->journal());
+        self::assertSame([], $this->facts);
     }
 
     /**
      * @return iterable<string, array{
      *     SiteMcpFixtureRequest,
      *     string,
-     *     2?: list<string>,
-     *     3?: ?McpCaller,
-     *     4?: ?DatabaseException,
-     *     5?: class-string<McpDeliveryFixtureHilos>
-     * }> Request, result for the client, journal, caller, failure of the lookup of rights and project
+     *     array<string, mixed>,
+     *     3?: list<string>,
+     *     4?: ?McpCaller,
+     *     5?: ?DatabaseException,
+     *     6?: class-string<McpDeliveryFixtureHilos>
+     * }> Request, result for the client, fact, journal, caller, failure of the lookup of rights and project
      */
     public static function callsThatAreNotSent(): iterable
     {
+        $change = McpDeliveryFixtureHilos::NOTE_CHANGE;
         yield 'arguments do not match' => [
             self::tool(McpDeliveryFixtureHilos::QUOTE, ['amount' => 'twelve']),
             '{"status":"refused","outcome":"invalid_parameters","errors":["Parameter \"amount\" must be of type number."],"value":null}',
+            self::fact(AnalyticsMcpOutcome::INVALID_PARAMETERS),
         ];
         yield 'guest runs an operation for people' => [
-            self::tool('run_change', ['operation' => McpDeliveryFixtureHilos::NOTE_CHANGE, 'arguments' => ['id' => 3, 'text' => 'New']]),
+            self::tool('run_change', ['operation' => $change, 'arguments' => ['id' => 3, 'text' => 'New']]),
             '{"status":"refused","outcome":"sign_in_required","errors":["Operation \"fixture_note_change\" requires sign-in."],"value":null}',
+            self::fact(AnalyticsMcpOutcome::SIGN_IN_REQUIRED, operation: $change, level: McpLevel::CHANGE),
         ];
         yield 'rights cannot be read' => [
-            self::tool('run_change', ['operation' => McpDeliveryFixtureHilos::NOTE_CHANGE, 'arguments' => ['id' => 3, 'text' => 'New']]),
+            self::tool('run_change', ['operation' => $change, 'arguments' => ['id' => 3, 'text' => 'New']]),
             self::NOT_DELIVERED,
+            self::fact(AnalyticsMcpOutcome::ERROR, userId: self::PERSON_ID, operation: $change, level: McpLevel::CHANGE),
             ['MCP operation #' . self::FIRST . ' was not sent: ' . DatabaseException::class],
             McpCaller::person(McpAddress::SITE, self::PERSON_ID),
             new DatabaseException('connection text'),
@@ -173,17 +196,20 @@ final class SiteMcpDeliveryTest extends TestCase
         yield 'number beyond the range of a float' => [
             $quote->withBody(str_replace('12.5', '1e400', $quote->body)),
             self::NOT_DELIVERED,
+            self::fact(AnalyticsMcpOutcome::ERROR),
             ['MCP operation #' . self::FIRST . ' was not sent: JsonException'],
         ];
         yield 'caller of the admin address' => [
             $quote,
             self::NOT_DELIVERED,
+            self::fact(AnalyticsMcpOutcome::ERROR),
             ['MCP operation #' . self::FIRST . ' was not sent: its caller did not come through the site'],
             McpCaller::guest(McpAddress::ADMIN),
         ];
         yield 'service operation' => [
             self::tool('find_operation', []),
             self::NOT_DELIVERED,
+            self::fact(AnalyticsMcpOutcome::ERROR, operation: 'find_operation'),
             ['MCP operation #' . self::FIRST . ' was not sent: a service operation has no executor'],
             null,
             null,
@@ -194,6 +220,7 @@ final class SiteMcpDeliveryTest extends TestCase
     /**
      * @param SiteMcpFixtureRequest $request Request of the client
      * @param string $result Result it gets
+     * @param array<string, mixed> $fact Fact analytics gets with the answer
      * @param list<string> $journal What the journal says
      * @param ?McpCaller $caller Who asks, or null for a guest
      * @param ?DatabaseException $failure Failure of the lookup of rights, or null while it answers
@@ -203,6 +230,7 @@ final class SiteMcpDeliveryTest extends TestCase
     public function testACallThatCannotBeHandedOutIsAnsweredAtOnce(
         SiteMcpFixtureRequest $request,
         string $result,
+        array $fact,
         array $journal = [],
         ?McpCaller $caller = null,
         ?DatabaseException $failure = null,
@@ -215,6 +243,7 @@ final class SiteMcpDeliveryTest extends TestCase
         $this->ask($request, self::FIRST, 'node-2');
 
         $this->assertAnswered(self::FIRST, $result, node: 'node-2');
+        self::assertSame([$fact], $this->facts);
         self::assertSame($journal, $this->journal());
         $this->server->caller = null;
         $this->askQuote(self::FIRST);
@@ -230,14 +259,23 @@ final class SiteMcpDeliveryTest extends TestCase
     #[DataProvider('clientIds')]
     public function testEachReplyReturnsToItsOwnClientInAnyOrder(string|int $firstId, string|int $secondId): void
     {
+        $this->server->caller = McpCaller::person(McpAddress::SITE, self::PERSON_ID);
         $this->askQuote(self::FIRST, $firstId);
-        $this->askQuote(self::SECOND, $secondId, 'node-2');
+        $this->server->nowMs = self::SENT_AT_MS + 300;
+        $this->server->caller = McpCaller::person(McpAddress::SITE, 8);
+        $this->askQuote(self::SECOND, $secondId, 'node-2', self::OTHER_CLIENT);
+        self::assertSame([], $this->facts);
 
+        $this->server->nowMs = self::SENT_AT_MS + 700;
         $this->reply(McpOperationReplySignalData::ok(self::SECOND, McpDeliveryFixtureHilos::QUOTE, '"second"'));
         $this->assertAnswered(self::SECOND, '{"status":"ok","outcome":null,"errors":[],"value":"second"}', $secondId, 'node-2');
+        $second = self::fact(AnalyticsMcpOutcome::OK, 400, self::OTHER_CLIENT, 8);
+        self::assertSame([$second], $this->facts);
 
+        $this->server->nowMs = self::SENT_AT_MS + 1_000;
         $this->reply(McpOperationReplySignalData::ok(self::FIRST, McpDeliveryFixtureHilos::QUOTE, '"first"'));
         $this->assertAnswered(self::FIRST, '{"status":"ok","outcome":null,"errors":[],"value":"first"}', $firstId);
+        self::assertSame([$second, self::fact(AnalyticsMcpOutcome::OK, 1_000, self::CLIENT, self::PERSON_ID)], $this->facts);
         self::assertSame([], $this->journal());
     }
 
@@ -245,16 +283,18 @@ final class SiteMcpDeliveryTest extends TestCase
     {
         $this->askQuote(self::FIRST, 1);
 
-        $this->ask(self::quote(2), self::FIRST);
-        $this->ask(self::tool(McpDeliveryFixtureHilos::QUOTE, ['amount' => 'twelve'], 3), self::FIRST);
+        $this->ask(self::quote(2, self::OTHER_CLIENT), self::FIRST);
+        $this->ask(self::tool(McpDeliveryFixtureHilos::QUOTE, ['amount' => 'twelve'], 3, self::OTHER_CLIENT), self::FIRST);
 
         self::assertSame([], $this->queued());
+        self::assertSame([], $this->facts);
         self::assertSame(
             array_fill(0, 2, '[WARNING] MCP operation #' . self::FIRST . ' is already waiting, so the repeated request was dropped'),
             $this->journal(),
         );
         $this->replyWithPrice(self::FIRST);
         $this->assertAnswered(self::FIRST, self::PRICE, 1);
+        self::assertSame([self::fact(AnalyticsMcpOutcome::OK)], $this->facts);
     }
 
     /** @return iterable<string, array{string, string}> Operation named by the reply and its sender */
@@ -274,9 +314,11 @@ final class SiteMcpDeliveryTest extends TestCase
         $this->reply(McpOperationReplySignalData::ok(self::FIRST, $operation, '"foreign"'), $sender);
 
         self::assertSame([], $this->queued());
+        self::assertSame([], $this->facts);
         self::assertSame(['[WARNING] MCP operation #' . self::FIRST . " still waits: a reply from {$sender} is not its own"], $this->journal());
         $this->replyWithPrice(self::FIRST);
         $this->assertAnswered(self::FIRST, self::PRICE);
+        self::assertSame([self::fact(AnalyticsMcpOutcome::OK)], $this->facts);
     }
 
     public function testASignalTheServerDoesNotTakeIsRefused(): void
@@ -291,15 +333,19 @@ final class SiteMcpDeliveryTest extends TestCase
         $sendId = $this->askQuote(self::FIRST);
         $this->deliver($sendId, DeliveryOutcome::Done);
         self::assertSame([], $this->queued());
+        self::assertSame([], $this->facts);
 
         $this->replyWithPrice(self::FIRST);
         $this->assertAnswered(self::FIRST, self::PRICE);
+        $first = self::fact(AnalyticsMcpOutcome::OK);
+        self::assertSame([$first], $this->facts);
 
-        $this->askQuote(self::SECOND);
+        $this->askQuote(self::SECOND, client: self::OTHER_CLIENT);
         $this->deliver($sendId, DeliveryOutcome::Done);
         self::assertSame([], $this->journal());
         $this->replyWithPrice(self::FIRST);
         self::assertSame([], $this->queued());
+        self::assertSame([$first], $this->facts);
         self::assertSame(
             ['[WARNING] MCP operation #' . self::FIRST . ' is not waiting, so a reply from ' . self::QUOTE_AGENT . ' was dropped'],
             $this->journal(),
@@ -307,6 +353,7 @@ final class SiteMcpDeliveryTest extends TestCase
 
         $this->replyWithPrice(self::SECOND);
         $this->assertAnswered(self::SECOND, self::PRICE);
+        self::assertSame([$first, self::fact(AnalyticsMcpOutcome::OK, client: self::OTHER_CLIENT)], $this->facts);
     }
 
     public function testAnEndedCallFreesItsIdAndTheNumberOfItsSend(): void
@@ -315,11 +362,15 @@ final class SiteMcpDeliveryTest extends TestCase
         $this->replyWithPrice(self::FIRST);
         $this->assertAnswered(self::FIRST, self::PRICE, 1);
 
-        $this->askQuote(self::FIRST, 2);
+        $this->askQuote(self::FIRST, 2, client: self::OTHER_CLIENT);
         $this->deliver($sendId, DeliveryOutcome::Unknown);
         self::assertSame([], $this->queued());
         $this->replyWithPrice(self::FIRST);
         $this->assertAnswered(self::FIRST, self::PRICE, 2);
+        self::assertSame(
+            [self::fact(AnalyticsMcpOutcome::OK), self::fact(AnalyticsMcpOutcome::OK, client: self::OTHER_CLIENT)],
+            $this->facts,
+        );
     }
 
     /** @return iterable<string, array{DeliveryOutcome, ?DeliveryRefusal, string}> Outcome, its reason and the result for the client */
@@ -343,18 +394,22 @@ final class SiteMcpDeliveryTest extends TestCase
     public function testAFailedDeliveryEndsItsOwnCallOnce(DeliveryOutcome $outcome, ?DeliveryRefusal $refusal, string $result): void
     {
         $sendId = $this->askQuote(self::FIRST);
-        $this->askQuote(self::SECOND);
+        $this->askQuote(self::SECOND, client: self::OTHER_CLIENT);
 
         $this->deliver($sendId, $outcome, $refusal, 'another_signal');
         $this->deliver($sendId + 100, $outcome, $refusal);
         self::assertSame([], $this->queued());
+        self::assertSame([], $this->facts);
 
         $this->deliver($sendId, $outcome, $refusal);
         $this->assertAnswered(self::FIRST, $result);
+        $failed = self::fact(AnalyticsMcpOutcome::ERROR);
+        self::assertSame([$failed], $this->facts);
 
         $this->deliver($sendId, $outcome, $refusal);
         $this->reply(McpOperationReplySignalData::ok(self::FIRST, McpDeliveryFixtureHilos::QUOTE, '"late"'));
         self::assertSame([], $this->queued());
+        self::assertSame([$failed], $this->facts);
         $usual = static fn (string $signalName): string => '[WARNING] '
             . new SentSignalOutcome($sendId, $signalName, null, $outcome, $refusal)->describe();
         self::assertSame(
@@ -368,15 +423,17 @@ final class SiteMcpDeliveryTest extends TestCase
 
         $this->replyWithPrice(self::SECOND);
         $this->assertAnswered(self::SECOND, self::PRICE);
+        self::assertSame([$failed, self::fact(AnalyticsMcpOutcome::OK, client: self::OTHER_CLIENT)], $this->facts);
     }
 
-    public function testAFailedDeliveryOfACallWithoutAnAddressIsOnlyJournaled(): void
+    public function testAFailedDeliveryOfACallWithoutAnAddressIsJournaledAndReported(): void
     {
         $sendId = $this->askQuote('');
 
         $this->deliver($sendId, DeliveryOutcome::NotDelivered);
 
         self::assertSame([], $this->queued());
+        self::assertSame([self::fact(AnalyticsMcpOutcome::ERROR)], $this->facts);
         self::assertSame(
             [
                 '[WARNING] Signal hilos_mcp_operation: not_delivered',
@@ -390,16 +447,19 @@ final class SiteMcpDeliveryTest extends TestCase
     {
         $this->askQuote(self::FIRST);
         $this->server->nowMs = self::SENT_AT_MS + 10_000;
-        $this->askQuote(self::SECOND);
+        $this->askQuote(self::SECOND, client: self::OTHER_CLIENT);
 
         $this->server->nowMs = self::SENT_AT_MS + 29_999;
         $this->server->onTick();
         self::assertSame([], $this->queued());
         self::assertSame([], $this->journal());
+        self::assertSame([], $this->facts);
 
         $this->server->nowMs = self::SENT_AT_MS + 30_000;
         $this->server->onTick();
         $this->assertAnswered(self::FIRST, self::UNKNOWN);
+        $expired = self::fact(AnalyticsMcpOutcome::ERROR, 30_000);
+        self::assertSame([$expired], $this->facts);
         self::assertSame(['[WARNING] MCP operation #' . self::FIRST . ' did not end in time'], $this->journal());
 
         $this->server->nowMs = self::SENT_AT_MS + 40_000;
@@ -408,6 +468,7 @@ final class SiteMcpDeliveryTest extends TestCase
         self::assertSame('[WARNING] MCP operation #' . self::SECOND . ' did not end in time', array_last($this->journal()));
         $this->server->onTick();
         self::assertSame([], $this->queued());
+        self::assertSame([$expired, self::fact(AnalyticsMcpOutcome::ERROR, 30_000, self::OTHER_CLIENT)], $this->facts);
     }
 
     public function testOneTickEndsABoundedPortionOldestFirst(): void
@@ -420,25 +481,40 @@ final class SiteMcpDeliveryTest extends TestCase
 
         $this->server->onTick();
         self::assertSame(array_slice($ids, 0, 100), array_map(self::answeredId(...), $this->queued()));
+        $expired = self::fact(AnalyticsMcpOutcome::ERROR, 30_000);
+        self::assertSame(array_fill(0, 100, $expired), $this->facts);
         $this->server->onTick();
         self::assertSame([$ids[100]], array_map(self::answeredId(...), $this->queued()));
+        self::assertSame(array_fill(0, 101, $expired), $this->facts);
     }
 
-    public function testAStoppedServerForgetsTheCallsItWaitedFor(): void
+    public function testAStoppedServerReportsTheCallsItWaitedForAndForgetsThem(): void
     {
         $sendId = $this->askQuote(self::FIRST);
+        $this->server->nowMs = self::SENT_AT_MS + 300;
+        $this->askQuote(self::SECOND, client: self::OTHER_CLIENT);
+
+        $this->server->nowMs = self::SENT_AT_MS + 700;
+        $this->server->onStop();
+        $stopped = [
+            self::fact(AnalyticsMcpOutcome::ERROR, 700),
+            self::fact(AnalyticsMcpOutcome::ERROR, 400, self::OTHER_CLIENT),
+        ];
+        self::assertSame($stopped, $this->facts);
 
         $this->server->onStop();
         $this->replyWithPrice(self::FIRST);
-        $this->server->nowMs = self::SENT_AT_MS + 30_000;
+        $this->server->nowMs = self::SENT_AT_MS + 30_300;
         $this->server->onTick();
         self::assertSame([], $this->queued());
+        self::assertSame($stopped, $this->facts);
 
         $this->askQuote(self::FIRST);
         $this->deliver($sendId, DeliveryOutcome::NotDelivered);
         self::assertSame([], $this->queued());
         $this->replyWithPrice(self::FIRST);
         $this->assertAnswered(self::FIRST, self::PRICE);
+        self::assertSame([...$stopped, self::fact(AnalyticsMcpOutcome::OK)], $this->facts);
     }
 
     public function testAnAnswerThatCannotBeWrittenIsAnEmptyServerError(): void
@@ -451,6 +527,7 @@ final class SiteMcpDeliveryTest extends TestCase
         self::assertCount(1, $queued);
         self::assertEquals(new HttpReplyDTO(self::FIRST, 'node-2', 500, ['Cache-Control' => 'no-store'], ''), $queued[0]->data);
         self::assertSame(['MCP operation #' . self::FIRST . ' ended, but its answer was not written: JsonException'], $this->journal());
+        self::assertSame([self::fact(AnalyticsMcpOutcome::ERROR)], $this->facts);
     }
 
     public function testAFailureWhileSendingLeavesTheEndUnknownAndNothingWaiting(): void
@@ -481,8 +558,51 @@ final class SiteMcpDeliveryTest extends TestCase
         self::assertSame(HilosSignalConstants::HILOS_MCP_OPERATION, Hilos::$sr->getNextQueuedSignal()?->signalName->getName());
         $this->assertAnswered(self::FIRST, self::UNKNOWN);
         self::assertSame(['MCP operation #' . self::FIRST . ' failed while it was being sent: ' . LogicException::class], $this->journal());
+        self::assertSame([self::fact(AnalyticsMcpOutcome::ERROR)], $this->facts);
         Hilos::$sr = $router;
         $this->askQuote(self::FIRST);
+    }
+
+    public function testACallEndsOnceWithItsUsualAnswerWhenAnalyticsFails(): void
+    {
+        $reports = 0;
+        Hilos::$ac = new AnalyticsCollector(static function () use (&$reports): never {
+            $reports++;
+
+            throw new RuntimeException('analytics text');
+        });
+        $sendId = $this->askQuote(self::FIRST);
+
+        $this->replyWithPrice(self::FIRST);
+        $this->assertAnswered(self::FIRST, self::PRICE);
+
+        $this->deliver($sendId, DeliveryOutcome::Unknown);
+        $this->replyWithPrice(self::FIRST);
+        $this->server->nowMs = self::SENT_AT_MS + 30_000;
+        $this->server->onTick();
+        $this->server->onStop();
+        self::assertSame([], $this->queued());
+        self::assertSame(1, $reports);
+    }
+
+    /**
+     * @param AnalyticsMcpOutcome $outcome How the call ended
+     * @param int $durationMs Milliseconds from its receipt to its end
+     * @param string $client Name its client gave itself
+     * @param ?int $userId Person who called, or null for a guest
+     * @param string $operation Operation it was about
+     * @param McpLevel $level Declared level of that operation
+     * @return array<string, mixed> Fields of the fact about a call outside any visit
+     */
+    private static function fact(
+        AnalyticsMcpOutcome $outcome,
+        int $durationMs = 0,
+        string $client = self::CLIENT,
+        ?int $userId = null,
+        string $operation = McpDeliveryFixtureHilos::QUOTE,
+        McpLevel $level = McpLevel::READ,
+    ): array {
+        return (array)new AnalyticsMcpCall($operation, $level, $outcome, $durationMs, $client, McpAddress::SITE, null, $userId);
     }
 
     /** @param class-string<Hilos> $project Project of the server, with a lookup of rights that knows no administrators */
@@ -496,16 +616,24 @@ final class SiteMcpDeliveryTest extends TestCase
      * @param string $name Tool the client names
      * @param array<string, mixed> $arguments Arguments it sends
      * @param string|int $id Its JSON-RPC id
+     * @param string $client Name it gives itself
      */
-    private static function tool(string $name, array $arguments, string|int $id = 1): SiteMcpFixtureRequest
+    private static function tool(string $name, array $arguments, string|int $id = 1, string $client = self::CLIENT): SiteMcpFixtureRequest
     {
-        return SiteMcpFixtureRequest::modern(McpRpcMethod::TOOLS_CALL, ['name' => $name, 'arguments' => $arguments], $id);
+        return SiteMcpFixtureRequest::modern(McpRpcMethod::TOOLS_CALL, [
+            'name' => $name,
+            'arguments' => $arguments,
+            '_meta' => [...SiteMcpFixtureRequest::meta(), McpMetaKey::CLIENT_INFO => ['name' => $client, 'version' => '1.0']],
+        ], $id);
     }
 
-    /** @param string|int $id JSON-RPC id of a guest who asks for a price */
-    private static function quote(string|int $id): SiteMcpFixtureRequest
+    /**
+     * @param string|int $id JSON-RPC id of a client that asks for a price
+     * @param string $client Name it gives itself
+     */
+    private static function quote(string|int $id, string $client = self::CLIENT): SiteMcpFixtureRequest
     {
-        return self::tool(McpDeliveryFixtureHilos::QUOTE, ['amount' => 12.5], $id);
+        return self::tool(McpDeliveryFixtureHilos::QUOTE, ['amount' => 12.5], $id, $client);
     }
 
     /**
@@ -528,11 +656,12 @@ final class SiteMcpDeliveryTest extends TestCase
      * @param string $correlationId Id the connection is parked under
      * @param string|int $id JSON-RPC id of the client
      * @param ?string $node Node that holds the connection, or null off a cluster
+     * @param string $client Name the client gives itself
      * @return int Number of the send
      */
-    private function askQuote(string $correlationId, string|int $id = 1, ?string $node = null): int
+    private function askQuote(string $correlationId, string|int $id = 1, ?string $node = null, string $client = self::CLIENT): int
     {
-        $this->ask(self::quote($id), $correlationId, $node);
+        $this->ask(self::quote($id, $client), $correlationId, $node);
         $send = self::onlySend($this->queued());
         self::assertInstanceOf(McpOperationRequestSignalData::class, $send->data->data);
         self::assertSame($correlationId, $send->data->data->correlationId);

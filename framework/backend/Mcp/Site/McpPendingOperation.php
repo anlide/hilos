@@ -21,6 +21,7 @@ final class McpPendingOperation
      * @param string $operation Exact name of the operation
      * @param string $expectedSender Only sender whose reply ends the call
      * @param McpOperationReplyFormatter $formatter Writer of the client's answer
+     * @param McpCallObservation $observation Observation to finish when the call ends
      * @param int $expiresAtMs First moment of the monotonic clock at which the call has waited too long
      */
     public function __construct(
@@ -30,6 +31,7 @@ final class McpPendingOperation
         public readonly string $operation,
         public readonly string $expectedSender,
         public readonly McpOperationReplyFormatter $formatter,
+        public readonly McpCallObservation $observation,
         public readonly int $expiresAtMs,
     ) {
     }

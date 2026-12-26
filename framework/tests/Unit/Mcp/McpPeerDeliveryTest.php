@@ -6,6 +6,7 @@ namespace Hilos\Tests\Unit\Mcp;
 
 use Hilos\API\Router\HttpRouter;
 use Hilos\Cluster\AgentSignalSink;
+use Hilos\Cluster\ClusterContext;
 use Hilos\Cluster\Peer\DTO\PeerDTO;
 use Hilos\Cluster\Peer\DTO\PeerHttpReplyDTO;
 use Hilos\Cluster\Peer\DTO\PeerSignalDTO;
@@ -15,8 +16,13 @@ use Hilos\Cluster\Placement\AgentLocation;
 use Hilos\Cluster\WorkerPlacement;
 use Hilos\Constants\EnvConstants;
 use Hilos\Constants\HilosAgentType;
+use Hilos\Constants\HilosSignalConstants;
 use Hilos\Constants\HttpConstants;
 use Hilos\Constants\SignalTypeConstants;
+use Hilos\Core\Analytics\AnalyticsCollector;
+use Hilos\Core\Analytics\AnalyticsJournalRecord;
+use Hilos\Core\Analytics\AnalyticsMcpCall;
+use Hilos\Core\Analytics\AnalyticsMcpOutcome;
 use Hilos\Core\Execution\ExecutionContext;
 use Hilos\Core\Router\Destination\RemoteAgentDestination;
 use Hilos\Core\Router\Destination\RemoteHttpReplyDestination;
@@ -27,6 +33,8 @@ use Hilos\Database\Context\HilosDbContext;
 use Hilos\Hilos;
 use Hilos\Mcp\McpAddress;
 use Hilos\Mcp\McpCaller;
+use Hilos\Mcp\McpLevel;
+use Hilos\Mcp\Protocol\McpMetaKey;
 use Hilos\Mcp\Protocol\McpRpcMethod;
 use Hilos\Mcp\Site\SiteMcpHttp;
 use Hilos\Socket\Client\HttpClient;
@@ -63,7 +71,8 @@ use Socket;
  *
  * Real peer servers exchange the frames, over connections the test holds and cuts between two of them: a
  * stand's tick is wider than that window. Each agent has a worker of its own. The test does the masters'
- * part between a worker and the peer server, with the destinations of the real router.
+ * part between a worker and the peer server, with the destinations of the real router. The nodes share one
+ * analytics collector, so each fact is kept beside the cluster context it was reported in.
  */
 final class McpPeerDeliveryTest extends TestCase
 {
@@ -75,6 +84,8 @@ final class McpPeerDeliveryTest extends TestCase
     ];
 
     private const int PERSON_ID = 7;
+    private const string QUOTE_CLIENT = 'Example';
+    private const string NOTE_CLIENT = 'Another';
 
     private ScriptedPeerNetwork $network;
 
@@ -95,12 +106,20 @@ final class McpPeerDeliveryTest extends TestCase
     /** @var list<PeerRequestReply> Answers owed to the other node; the first one belongs to delivery number 1 */
     private array $owed = [];
 
+    /** @var list<array<string, mixed>> Fields of the facts analytics received */
+    private array $facts = [];
+
+    /** @var list<?ClusterContext> Cluster context each of those facts was reported in */
+    private array $reporters = [];
+
     private string $logDirectory;
 
     /** @var class-string<Hilos> */
     private string $previousApp;
 
     private ?HilosDbContext $previousDb = null;
+
+    private ?AnalyticsCollector $previousCollector = null;
 
     private string|false $previousOrigins = false;
 
@@ -110,6 +129,11 @@ final class McpPeerDeliveryTest extends TestCase
         $this->previousApp = Hilos::appClass();
         $this->previousDb = Hilos::$db;
         Hilos::$db = null;
+        $this->previousCollector = Hilos::$ac;
+        Hilos::$ac = new AnalyticsCollector(function (AnalyticsMcpCall $call): void {
+            $this->facts[] = (array)$call;
+            $this->reporters[] = Hilos::$cluster;
+        });
         McpDeliveryFixtureHilos::initBrowser(new McpRightsBrowser([]));
         $this->previousOrigins = getenv(EnvConstants::HILOS_ORIGINS->name);
         putenv(EnvConstants::HILOS_ORIGINS->name . '=https://example.org');
@@ -153,6 +177,7 @@ final class McpPeerDeliveryTest extends TestCase
             : putenv(EnvConstants::HILOS_ORIGINS->name . '=' . $this->previousOrigins);
         Hilos::resetBrowser();
         Hilos::$db = $this->previousDb;
+        Hilos::$ac = $this->previousCollector;
         new ReflectionProperty(Hilos::class, 'appClass')->setValue(null, $this->previousApp);
         parent::tearDown();
     }
@@ -163,11 +188,13 @@ final class McpPeerDeliveryTest extends TestCase
         $note = $this->askNoteChange('7');
         $this->carry(HilosAgentType::HILOS_SITE_MCP);
         self::assertSame([1, 1], $this->entries());
+        $this->assertReported([]);
 
         $this->carry(McpDeliveryFixtureNoteAgent::AGENT_TYPE);
         $this->carry(HilosAgentType::HILOS_SITE_MCP);
         self::assertSame(self::response('"7"', self::noteResult()), $note->received());
         self::assertSame('', $quote->received());
+        $this->assertReported([self::noteFact()]);
 
         $this->carry(McpDeliveryFixtureQuoteAgent::AGENT_TYPE);
         $this->carry(HilosAgentType::HILOS_SITE_MCP);
@@ -176,9 +203,11 @@ final class McpPeerDeliveryTest extends TestCase
             $quote->received(),
         );
         self::assertSame('', $note->received());
+        $this->assertReported([self::noteFact(), self::quoteFact(AnalyticsMcpOutcome::OK)]);
 
         self::assertSame(['http_request', 'http_request', 'hilos_site_mcp_reply', 'hilos_site_mcp_reply'], $this->signalsFrom('a'));
         self::assertSame(['hilos_mcp_operation', 'hilos_mcp_operation', 'http_reply', 'http_reply'], $this->signalsFrom('b'));
+        self::assertSame([HttpConstants::HTTP_OK, HttpConstants::HTTP_OK], $this->accountedStatuses());
     }
 
     /** @return iterable<string, array{?string, string, int}> Node whose frames stay on the link, status for the client, executions */
@@ -208,6 +237,7 @@ final class McpPeerDeliveryTest extends TestCase
         $this->cut();
         self::assertSame([$executions, 0], $this->entries());
         self::assertSame([], $this->written[HilosAgentType::HILOS_SITE_MCP], 'the link may still come back');
+        $this->assertReported([]);
 
         $this->network->outlast('b', 'a');
         $this->network->outlast('a', 'b');
@@ -218,6 +248,7 @@ final class McpPeerDeliveryTest extends TestCase
             self::response('1', '{"status":"' . $status . '","outcome":null,"errors":[],"value":null}'),
             $client->received(),
         );
+        $this->assertReported([self::quoteFact(AnalyticsMcpOutcome::ERROR)]);
 
         $this->site()->nowMs = 60_000;
         $this->inWorker(HilosAgentType::HILOS_SITE_MCP, function (McpDeliveryWorker $worker): array {
@@ -231,6 +262,8 @@ final class McpPeerDeliveryTest extends TestCase
         self::assertSame([], $this->signalsFrom('a'));
         self::assertSame([$executions, 0], $this->entries());
         self::assertSame('', $client->received());
+        $this->assertReported([self::quoteFact(AnalyticsMcpOutcome::ERROR)]);
+        self::assertSame([HttpConstants::HTTP_OK], $this->accountedStatuses());
     }
 
     public function testAClientThatLeftIsForgottenAtOnceAndTheOtherOneIsAnswered(): void
@@ -243,6 +276,7 @@ final class McpPeerDeliveryTest extends TestCase
         self::assertNotNull($this->http->heldRequestSource($staying->correlationId));
         $this->carry(HilosAgentType::HILOS_SITE_MCP);
         self::assertSame([1, 1], $this->entries(), 'nobody tells the server that a client left');
+        $this->assertReported([]);
 
         $this->carry(McpDeliveryFixtureQuoteAgent::AGENT_TYPE);
         $this->carry(HilosAgentType::HILOS_SITE_MCP);
@@ -251,10 +285,13 @@ final class McpPeerDeliveryTest extends TestCase
             file_get_contents($this->logDirectory . '/node.log'),
         );
         self::assertSame('', $staying->received());
+        $this->assertReported([self::quoteFact(AnalyticsMcpOutcome::OK)]);
 
         $this->carry(McpDeliveryFixtureNoteAgent::AGENT_TYPE);
         $this->carry(HilosAgentType::HILOS_SITE_MCP);
         self::assertSame(self::response('2', self::noteResult()), $staying->received());
+        $this->assertReported([self::quoteFact(AnalyticsMcpOutcome::OK), self::noteFact()]);
+        self::assertSame([null, HttpConstants::HTTP_OK], $this->accountedStatuses());
     }
 
     /**
@@ -389,7 +426,7 @@ final class McpPeerDeliveryTest extends TestCase
     /** @param string|int $id JSON-RPC id of a client that asks for a price */
     private function askQuote(string|int $id): McpPeerTestClient
     {
-        return $this->ask(McpDeliveryFixtureHilos::QUOTE, ['amount' => 12.5], $id);
+        return $this->ask(McpDeliveryFixtureHilos::QUOTE, ['amount' => 12.5], $id, self::QUOTE_CLIENT);
     }
 
     /** @param string|int $id JSON-RPC id of a client that changes a note */
@@ -398,7 +435,7 @@ final class McpPeerDeliveryTest extends TestCase
         return $this->ask('run_change', [
             'operation' => McpDeliveryFixtureHilos::NOTE_CHANGE,
             'arguments' => ['id' => 3, 'text' => 'New'],
-        ], $id);
+        ], $id, self::NOTE_CLIENT);
     }
 
     /**
@@ -407,14 +444,19 @@ final class McpPeerDeliveryTest extends TestCase
      * @param string $tool Tool the client names
      * @param array<string, mixed> $arguments Arguments it sends
      * @param string|int $id Its JSON-RPC id
+     * @param string $client Name it gives itself
      */
-    private function ask(string $tool, array $arguments, string|int $id): McpPeerTestClient
+    private function ask(string $tool, array $arguments, string|int $id, string $client): McpPeerTestClient
     {
         $pair = [];
         self::assertTrue(socket_create_pair(AF_UNIX, SOCK_STREAM, 0, $pair));
         self::assertTrue(socket_set_nonblock($pair[0]));
         self::assertTrue(socket_set_nonblock($pair[1]));
-        $call = SiteMcpFixtureRequest::modern(McpRpcMethod::TOOLS_CALL, ['name' => $tool, 'arguments' => $arguments], $id);
+        $call = SiteMcpFixtureRequest::modern(McpRpcMethod::TOOLS_CALL, [
+            'name' => $tool,
+            'arguments' => $arguments,
+            '_meta' => [...SiteMcpFixtureRequest::meta(), McpMetaKey::CLIENT_INFO => ['name' => $client, 'version' => '1.0']],
+        ], $id);
         $headers = [
             HttpConstants::HEADER_HOST => 'example.org',
             HttpConstants::HEADER_CONTENT_LENGTH => (string)strlen($call->body),
@@ -497,6 +539,83 @@ final class McpPeerDeliveryTest extends TestCase
         }
 
         return $signals;
+    }
+
+    /**
+     * Checks every fact so far and that each of them was reported on the server's node.
+     *
+     * @param list<array<string, mixed>> $facts Fields of the facts analytics must have by now
+     */
+    private function assertReported(array $facts): void
+    {
+        self::assertSame($facts, $this->facts);
+        $cluster = $this->network->within(self::NODES[HilosAgentType::HILOS_SITE_MCP], static fn (): ?ClusterContext => Hilos::$cluster);
+        foreach ($this->reporters as $reporter) {
+            self::assertSame($cluster, $reporter);
+        }
+    }
+
+    /**
+     * Reads the usual accounting of the requests that entered node a.
+     *
+     * @return list<?int> Status of each record, null for a client that left, oldest first
+     */
+    private function accountedStatuses(): array
+    {
+        return $this->network->within('a', static function (): array {
+            Hilos::$ac->flush();
+            $statuses = [];
+            while (($signal = Hilos::$sr->getNextQueuedSignal()) !== null) {
+                self::assertSame(HilosSignalConstants::ANALYTICS_JOURNAL_APPEND, $signal->signalName->getName());
+                foreach ($signal->data->data->lines as $line) {
+                    $record = json_decode($line, true, flags: JSON_THROW_ON_ERROR);
+                    self::assertSame(
+                        [AnalyticsJournalRecord::TYPE_API_REQUEST, HttpConstants::METHOD_POST, SiteMcpHttp::PATH],
+                        [
+                            $record[AnalyticsJournalRecord::KEY_TYPE],
+                            $record[AnalyticsJournalRecord::KEY_METHOD],
+                            $record[AnalyticsJournalRecord::KEY_PATH],
+                        ],
+                    );
+                    $statuses[] = $record[AnalyticsJournalRecord::KEY_STATUS];
+                }
+            }
+
+            return $statuses;
+        });
+    }
+
+    /**
+     * @param AnalyticsMcpOutcome $outcome How the call ended
+     * @return array<string, mixed> Fields of the fact about {@see askQuote()}
+     */
+    private static function quoteFact(AnalyticsMcpOutcome $outcome): array
+    {
+        return (array)new AnalyticsMcpCall(
+            McpDeliveryFixtureHilos::QUOTE,
+            McpLevel::READ,
+            $outcome,
+            0,
+            self::QUOTE_CLIENT,
+            McpAddress::SITE,
+            null,
+            self::PERSON_ID,
+        );
+    }
+
+    /** @return array<string, mixed> Fields of the fact about a finished {@see askNoteChange()} */
+    private static function noteFact(): array
+    {
+        return (array)new AnalyticsMcpCall(
+            McpDeliveryFixtureHilos::NOTE_CHANGE,
+            McpLevel::CHANGE,
+            AnalyticsMcpOutcome::OK,
+            0,
+            self::NOTE_CLIENT,
+            McpAddress::SITE,
+            null,
+            self::PERSON_ID,
+        );
     }
 
     /** What the executor of the note tells about {@see askNoteChange()}. */

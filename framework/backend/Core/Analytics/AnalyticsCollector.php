@@ -95,8 +95,12 @@ final class AnalyticsCollector
     /** @var ?Closure(): void Optional master observer; workers retain their existing cadence */
     private ?Closure $scheduleWake = null;
 
-    /** Starts the single monotonic interval owner without reading shared state. */
-    public function __construct()
+    /**
+     * Starts the single monotonic interval owner without reading shared state.
+     *
+     * @param ?Closure(AnalyticsMcpCall): void $onMcpCall Receiver of the facts about MCP calls, or null when nobody takes them
+     */
+    public function __construct(private readonly ?Closure $onMcpCall = null)
     {
         $this->outbox = new AnalyticsJournalOutbox($this->intervalNowMs());
         $owner = WeakReference::create($this);
@@ -218,6 +222,19 @@ final class AnalyticsCollector
         }
 
         $this->record(AnalyticsJournalRecord::personEvent($event), null);
+    }
+
+    /**
+     * Hands the fact about one MCP call to the receiver of this collector, once.
+     *
+     * The journal has no record of this type, so without a receiver the fact goes no further and
+     * is not counted as a loss.
+     *
+     * @param AnalyticsMcpCall $call Complete fact
+     */
+    public function logMcpCall(AnalyticsMcpCall $call): void
+    {
+        $this->onMcpCall?->__invoke($call);
     }
 
     /**

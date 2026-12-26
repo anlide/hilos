@@ -268,10 +268,13 @@ With a valid token the browser and languages belong to the browser session, and
 these columns of the request row stay null. The collector puts no address into
 such a record.
 
-- Send one analytics fact for each
-  [recognized Site MCP tool call](site-mcp.md#what-analytics-counts), separately
-  from ordinary HTTP accounting (not in the code yet — HIL-2730).
-  Storage and reporting for that fact are tracked in HIL-2346.
+A `POST` that carries a [recognized Site MCP tool call](site-mcp.md#what-analytics-counts)
+gives analytics one more fact, separate from its `api_request`. It enters by
+[`AnalyticsCollector::logMcpCall()`](../../../framework/backend/Core/Analytics/AnalyticsCollector.php#L235),
+which hands it to the receiver passed to the constructor and writes
+[no journal record](../../../framework/tests/Unit/Analytics/AnalyticsMcpCallTest.php#L99).
+The collector Hilos creates has no receiver.
+Collect, store and report these facts (not in the code yet — HIL-2346).
 
 For a test probe, generate a `probeId` from 16 random bytes as lowercase hex
 and send one `GET /_hilos-test/analytics/<probeId>` with `User-Agent: HilosTest/1.0`

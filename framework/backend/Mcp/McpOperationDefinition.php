@@ -23,8 +23,9 @@ final readonly class McpOperationDefinition
         McpOperationKey::AGENT_TYPE,
     ];
     private const array PARAMETER_FIELDS = [McpOperationKey::NAME, McpOperationKey::TYPE, McpOperationKey::REQUIRED];
+    private const string FIND_OPERATION = 'find_operation';
     private const array SERVICE_LEVELS = [
-        'find_operation' => McpLevel::READ,
+        self::FIND_OPERATION => McpLevel::READ,
         'run_read' => McpLevel::READ,
         'run_change' => McpLevel::CHANGE,
         'run_delete' => McpLevel::DELETE,
@@ -113,6 +114,12 @@ final readonly class McpOperationDefinition
     public function isService(): bool
     {
         return isset(self::SERVICE_LEVELS[$this->name]);
+    }
+
+    /** @return bool Whether this is one of the reserved Hilos operations that run another one */
+    public function isRunner(): bool
+    {
+        return $this->isService() && $this->name !== self::FIND_OPERATION;
     }
 
     /**

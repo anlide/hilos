@@ -109,7 +109,7 @@ HTTP route (not in the code yet — HIL-2832).
 
 A project turns the Site server on by registering one pair in its `AGENTS`
 under [`HilosAgentType::HILOS_SITE_MCP`](../../../framework/backend/Constants/HilosAgentType.php#L113),
-a concrete subclass of [`AbstractSiteMcpAgent`](../../../framework/backend/Mcp/Site/AbstractSiteMcpAgent.php#L58)
+a concrete subclass of [`AbstractSiteMcpAgent`](../../../framework/backend/Mcp/Site/AbstractSiteMcpAgent.php#L65)
 as the worker and one of [`AbstractSiteMcpAgentDaemon`](../../../framework/backend/Mcp/Site/AbstractSiteMcpAgentDaemon.php#L16)
 as the daemon. The agent declares `POST /mcp` with its protocol headers and marks
 it as an MCP route. See the [fixture facade](../../../framework/tests/Fixtures/Mcp/SiteMcpFixtureHilos.php#L16)
@@ -142,11 +142,11 @@ reaches the agent that owns the address. Keep all product reads and writes
 3. **Hold the connection.** [`HttpClient::park()`](../../../framework/backend/Socket/Client/HttpClient.php#L431)
    registers the hold by correlation ID before queuing `http_request`.
    [`SignalRouter`](../../../framework/backend/Core/Router/SignalRouter.php#L3864)
-   selects the declaring agent by method and path. The [worker](../../../framework/backend/Core/Daemon/WorkerManager.php#L4129)
+   selects the declaring agent by method and path. The [worker](../../../framework/backend/Core/Daemon/WorkerManager.php#L4148)
    calls `onSignalHttpRequest()`. See the [parking](../../../framework/tests/Unit/Socket/HttpClientParkTest.php#L109)
    and [routing](../../../framework/tests/Unit/HttpSignalRoutingTest.php#L35) tests.
 4. **At the Site server agent.** An admitted `POST /mcp` reaches
-   [`AbstractSiteMcpAgent::onSignalHttpRequest()`](../../../framework/backend/Mcp/Site/AbstractSiteMcpAgent.php#L98)
+   [`AbstractSiteMcpAgent::onSignalHttpRequest()`](../../../framework/backend/Mcp/Site/AbstractSiteMcpAgent.php#L105)
    for the [modern exchange](#2026-07-28) and for the
    [legacy exchange](#2025-11-25) alike. The [entry test](../../../framework/tests/Unit/Socket/SiteMcpHttpEntryTest.php#L95)
    covers the trip of a modern request, and of a
@@ -154,13 +154,13 @@ reaches the agent that owns the address. Keep all product reads and writes
    from the request bytes to the response bytes in one process, without the worker hop.
    Both exchanges use the [same operation catalog](#from-a-tool-to-an-operation)
    for listing and calling tools (not in the code yet — HIL-2731).
-5. **From Site to the owner.** [`dispatchMcpOperation()`](../../../framework/backend/Mcp/Site/AbstractSiteMcpAgent.php#L197)
+5. **From Site to the owner.** [`dispatchMcpOperation()`](../../../framework/backend/Mcp/Site/AbstractSiteMcpAgent.php#L212)
    admits the call and sends it once as `hilos_mcp_operation`: the operation, the
    person's ID or none, the runner's level if any, and the arguments.
    [`SignalRouter`](../../../framework/backend/Core/Router/SignalRouter.php#L4466) takes this
    signal from the mounted Site server alone and finds the recipient by the `agentType`
    the operation declares. Placement picks the node, as for any agent. The
-   [executor's worker](../../../framework/backend/Core/Daemon/WorkerManager.php#L4186) checks the
+   [executor's worker](../../../framework/backend/Core/Daemon/WorkerManager.php#L4205) checks the
    sender and the recipient, [admits the call again](#from-a-tool-to-an-operation) and runs
    `executeMcp()` of the agent
    ([`McpOperationDelivery`](../../../framework/backend/Mcp/McpOperationDelivery.php#L52)).
@@ -171,14 +171,14 @@ reaches the agent that owns the address. Keep all product reads and writes
    The tests hand calls to an executor in [the server's own
    worker](../../../framework/tests/Unit/Mcp/McpOperationWorkerTest.php#L129), in
    [another process](../../../framework/tests/Unit/Mcp/McpOperationWorkerTest.php#L163) and on
-   [another node](../../../framework/tests/Unit/Mcp/McpPeerDeliveryTest.php#L160).
+   [another node](../../../framework/tests/Unit/Mcp/McpPeerDeliveryTest.php#L185).
    Start this step from a public `tools/call` (not in the code yet — HIL-2731).
 6. **Back to the caller.** The executor answers with `hilos_site_mcp_reply`.
-   [Site](../../../framework/backend/Mcp/Site/AbstractSiteMcpAgent.php#L126) takes the reply
+   [Site](../../../framework/backend/Mcp/Site/AbstractSiteMcpAgent.php#L133) takes the reply
    when its correlation ID, operation and sender match a waiting call, ends
-   [that wait alone](../../../framework/tests/Unit/Mcp/SiteMcpDeliveryTest.php#L231) and answers the
+   [that wait alone](../../../framework/tests/Unit/Mcp/SiteMcpDeliveryTest.php#L260) and answers the
    parked request on its origin node. Two calls
-   [completed in reverse order](../../../framework/tests/Unit/Mcp/McpPeerDeliveryTest.php#L160)
+   [completed in reverse order](../../../framework/tests/Unit/Mcp/McpPeerDeliveryTest.php#L185)
    return to their own sockets on another node with their own JSON-RPC IDs.
 
 ### What The HTTP Return Already Proves
@@ -219,28 +219,34 @@ that waits for it, with one [status](../../../framework/backend/Mcp/McpOperation
 | `not_delivered` | The operation certainly did not run. Site did not send the call, for instance because reading the caller's rights failed. Or the [delivery ended](transport.md#the-outcome-a-sender-is-owed) as `not_delivered`, `expired` or refused with `no_agent`, `agent_stopped`, `start_refused`, `hold_full`, `busy` or `too_large`. Or the check at the executor failed in the same way, or the [change receipt](#the-change-receipt) could not be opened there |
 | `unknown` | The operation may have run. The send itself or the delivery failed in any other way, the operation or the packing of its result failed, or no reply came in time |
 
+A call that needs no executor, the search among them, ends at Site itself with the same
+statuses. [`answerMcpCallLocally()`](../../../framework/backend/Mcp/Site/AbstractSiteMcpAgent.php#L299)
+runs the work it is given, and a
+[failure of that work](../../../framework/tests/Unit/Mcp/SiteMcpAnalyticsTest.php#L185) is `unknown`.
+
 Site sends each call once and never repeats it, whatever the status. The tests cover
-[each end of a delivery](../../../framework/tests/Unit/Mcp/SiteMcpDeliveryTest.php#L343) and
+[each end of a delivery](../../../framework/tests/Unit/Mcp/SiteMcpDeliveryTest.php#L394) and
 [the same failure before and after the start](../../../framework/tests/Unit/Mcp/McpOperationWorkerTest.php#L341).
 A failure right after a write is `unknown` too, and the
-[stored row and the journal show one write](../../../framework/tests/Integration/McpOperationDeliveryIntegrationTest.php#L207).
+[stored row and the journal show one write](../../../framework/tests/Integration/McpOperationDeliveryIntegrationTest.php#L241).
 
 - **A cut between the nodes.** A call that no link writer took ends as
   `not_delivered`. A call that was on the link, or whose operation ran while the reply
   was lost, ends as `unknown`. After the nodes meet in a new session
-  [nothing is sent again](../../../framework/tests/Unit/Mcp/McpPeerDeliveryTest.php#L198).
+  [nothing is sent again](../../../framework/tests/Unit/Mcp/McpPeerDeliveryTest.php#L227).
 - **The time limit.** Site counts [30 seconds](../../../framework/backend/Mcp/Site/McpPendingOperations.php#L21)
   from the send by its own monotonic clock, apart from the transport's deadlines.
-  Past the limit the call [ends as `unknown`](../../../framework/tests/Unit/Mcp/SiteMcpDeliveryTest.php#L389),
+  Past the limit the call [ends as `unknown`](../../../framework/tests/Unit/Mcp/SiteMcpDeliveryTest.php#L446),
   even if a reply arrives at last. The operation is not stopped.
 - **The caller gone.** The connection and Site's wait are released at different moments.
   The HTTP server on the origin node drops its hold on the connection
-  [at once](../../../framework/tests/Unit/Mcp/McpPeerDeliveryTest.php#L236). Nobody tells
+  [at once](../../../framework/tests/Unit/Mcp/McpPeerDeliveryTest.php#L269). Nobody tells
   Site, so the operation may still run, and Site's own wait ends with the reply, a failed
   delivery, the time limit or the server's stop. The late answer finds nobody.
 - **The server gone.** Waiting calls live in the memory of the server's instance.
-  A [stopped server forgets them](../../../framework/tests/Unit/Mcp/SiteMcpDeliveryTest.php#L427),
-  and their callers run into their own timeouts.
+  A stopped server [reports an `error` for each and forgets them](../../../framework/tests/Unit/Mcp/SiteMcpDeliveryTest.php#L491)
+  (see [What Analytics Counts](#what-analytics-counts)), and their callers run into
+  their own timeouts.
 
 The cross-node test runs real peer servers over connections that the test holds and
 cuts, with the masters' part between a worker and its peer server done by the test.
@@ -266,7 +272,7 @@ requires a server offering tools to advertise `tools`. This revision has no
 standalone GET stream or protocol session.
 
 At `POST /mcp` the server answers discovery with the
-[supported versions, server information and implemented capabilities](../../../framework/backend/Mcp/Site/AbstractSiteMcpAgent.php#L346).
+[supported versions, server information and implemented capabilities](../../../framework/backend/Mcp/Site/AbstractSiteMcpAgent.php#L432).
 It supports `2026-07-28` and `2025-11-25` and lists them in this order; the
 second one is spoken only in the [legacy exchange](#2025-11-25).
 It implements none of the capabilities, so `capabilities` is an empty object
@@ -336,7 +342,7 @@ and [compatibility with initialization-based versions](https://modelcontextproto
 2. The reply carries the server's information and actual capabilities, the same
    as in [discovery](#2026-07-28). Of the two supported revisions only
    `2025-11-25` uses initialization, so the reply
-   [selects it](../../../framework/backend/Mcp/Site/AbstractSiteMcpAgent.php#L364)
+   [selects it](../../../framework/backend/Mcp/Site/AbstractSiteMcpAgent.php#L450)
    whatever version the client proposed.
 3. A client unable to use the selected version should disconnect. After a
    successful negotiation it sends `notifications/initialized` without an ID and
@@ -647,14 +653,14 @@ compare every field.
 The receipt holds no arguments, no result and no request identifiers.
 
 - **One operation, one receipt.** A change and the deletion after it have
-  [two receipts](../../../framework/tests/Integration/McpOperationDeliveryIntegrationTest.php#L75), and every journal
+  [two receipts](../../../framework/tests/Integration/McpOperationDeliveryIntegrationTest.php#L84), and every journal
   row of an operation carries the number of its own.
-- **Nothing to journal.** A [read](../../../framework/tests/Integration/McpOperationDeliveryIntegrationTest.php#L99) opens no
-  receipt, and a [refused call](../../../framework/tests/Integration/McpOperationDeliveryIntegrationTest.php#L143) never
-  reaches one. When the executor [finds no such record](../../../framework/tests/Integration/McpOperationDeliveryIntegrationTest.php#L179)
+- **Nothing to journal.** A [read](../../../framework/tests/Integration/McpOperationDeliveryIntegrationTest.php#L114) opens no
+  receipt, and a [refused call](../../../framework/tests/Integration/McpOperationDeliveryIntegrationTest.php#L167) never
+  reaches one. When the executor [finds no such record](../../../framework/tests/Integration/McpOperationDeliveryIntegrationTest.php#L208)
   or changes nothing and hands nothing on, the empty receipt is removed as the call ends.
 - **A receipt already there.** A call that carries a receipt number is performed
-  [under that receipt](../../../framework/tests/Integration/McpOperationDeliveryIntegrationTest.php#L228), and no second
+  [under that receipt](../../../framework/tests/Integration/McpOperationDeliveryIntegrationTest.php#L263), and no second
   one is opened. Site opens none when it sends a call. What the executor hands on to
   another agent carries the number as [any handover does](change-log.md#the-receipt).
   The reply carries none.
@@ -663,33 +669,74 @@ The receipt holds no arguments, no result and no request identifiers.
   [does not run](../../../framework/tests/Unit/Mcp/McpOperationWorkerTest.php#L367) and the call ends as
   `not_delivered`.
 - **A failure after the write.** The journal row [stays with its
-  receipt](../../../framework/tests/Integration/McpOperationDeliveryIntegrationTest.php#L207), and the call ends as
+  receipt](../../../framework/tests/Integration/McpOperationDeliveryIntegrationTest.php#L241), and the call ends as
   `unknown`. A receipt is not a transaction and undoes nothing.
 
 ## What Analytics Counts
 
 The [router](../../../framework/backend/API/Router/HttpRouter.php#L221) starts
-ordinary HTTP accounting. The [collector](../../../framework/backend/Core/Analytics/AnalyticsCollector.php#L643)
-ignores request parameters and [finishes](../../../framework/backend/Core/Analytics/AnalyticsCollector.php#L666)
+ordinary HTTP accounting. The [collector](../../../framework/backend/Core/Analytics/AnalyticsCollector.php#L675)
+ignores request parameters and [finishes](../../../framework/backend/Core/Analytics/AnalyticsCollector.php#L698)
 an [`api_request`](analytics.md#the-records) with status and duration. For a
 parked request this happens on [reply](../../../framework/backend/Socket/Client/HttpClient.php#L467)
 or on [departure with a null status](../../../framework/backend/Socket/Client/HttpClient.php#L682).
 For an early HTTP refusal before any tool call is recognized, trace only the
 HTTP accounting reached. A parser refusal can precede the router altogether.
 
-- Count one fact sent to analytics per recognized tool call, including
-  each search and refusal, separately from HTTP accounting (not in the code yet — HIL-2730).
-- Compare direct calls with calls through a runner and across agents,
-  counting the target once with no extra fact for the runner or handover
-  (not in the code yet — HIL-2730).
-- Inspect the operation, level, outcome, duration, reported client and Site
-  address, plus visit and person when available (not in the code yet — HIL-2730).
-- Check that unknown details stay absent and that the fact contains no
-  product URL, arguments, reply, changes or secrets (not in the code yet — HIL-2730).
+[Apart from that accounting](../../../framework/tests/Unit/Mcp/McpPeerDeliveryTest.php#L269), Site hands
+analytics one fact for each recognized tool call.
+[`McpCallObservation`](../../../framework/backend/Mcp/Site/McpCallObservation.php) starts when
+[Site takes the call](../../../framework/backend/Mcp/Site/AbstractSiteMcpAgent.php#L485)
+and ends once, when the answer is ready and not yet on its way to the connection, or when
+the server stops.
+
+- **What counts.** A search is a call, and so is a [refusal](../../../framework/tests/Unit/Mcp/SiteMcpAnalyticsTest.php#L260).
+  A run is one call of its target. Only Site reports, so neither the runner nor the
+  [handover to the executor](../../../framework/tests/Integration/McpOperationDeliveryIntegrationTest.php#L84)
+  adds a fact, on [another node](../../../framework/tests/Unit/Mcp/McpPeerDeliveryTest.php#L185) either. A [search and the run of what it found](../../../framework/tests/Unit/Mcp/SiteMcpAnalyticsTest.php#L102)
+  are two.
+- **One end, one fact.** A call handed to an executor is reported when it ends: with the
+  executor's reply, a failed [send](../../../framework/tests/Unit/Mcp/SiteMcpDeliveryTest.php#L533) or
+  [delivery](../../../framework/tests/Unit/Mcp/SiteMcpDeliveryTest.php#L394), the
+  [time limit](../../../framework/tests/Unit/Mcp/SiteMcpDeliveryTest.php#L446) or the
+  [server's stop](../../../framework/tests/Unit/Mcp/SiteMcpDeliveryTest.php#L491). A
+  [foreign](../../../framework/tests/Unit/Mcp/SiteMcpDeliveryTest.php#L310) or a
+  [late](../../../framework/tests/Unit/Mcp/SiteMcpDeliveryTest.php#L331) reply adds nothing. A
+  [cut between the nodes](../../../framework/tests/Unit/Mcp/McpPeerDeliveryTest.php#L227) gives one `error`, and a
+  [client that left](../../../framework/tests/Unit/Mcp/McpPeerDeliveryTest.php#L269) does not change the outcome of its
+  call. Calls that wait together
+  [keep their own client, person and duration](../../../framework/tests/Unit/Mcp/SiteMcpDeliveryTest.php#L260).
+- **What does not.** Discovery, negotiation and a request refused before a call is recognized
+  give [no fact](../../../framework/tests/Unit/Mcp/SiteMcpAnalyticsTest.php#L277). Neither does a request
+  [dropped](../../../framework/tests/Unit/Mcp/SiteMcpDeliveryTest.php#L282) because a call already waits under
+  its correlation ID.
+- **When analytics fails.** The operation and the
+  [answer](../../../framework/tests/Unit/Mcp/SiteMcpDeliveryTest.php#L566) do not depend on it. Site does not
+  send the fact again and [journals the class of the failure alone](../../../framework/tests/Unit/Mcp/McpCallObservationTest.php#L179).
+
+Pass the public `tools/call` through these entries (not in the code yet — HIL-2731).
+
+The fact is an [`AnalyticsMcpCall`](../../../framework/backend/Core/Analytics/AnalyticsMcpCall.php)
+of eight fields. It holds no arguments, product URL, answer, changes, secrets or ID of the
+request, and each unknown detail is `null` on its own.
+
+| Field | Value |
+|---|---|
+| `operation`, `level` | From the [declaration](#operation-declaration) of the operation, or of the target of a run, if the site offers it. A refused call keeps them. Both are `null` when there is [no such operation at the site](../../../framework/tests/Unit/Mcp/SiteMcpAnalyticsTest.php#L260), when a runner got no target, when the target is a service operation and when the declarations are invalid. The text the client sent is never put here |
+| `outcome` | `ok`, one of the five [admission outcomes](#admission), or `error`. Everything technical is [one `error`](../../../framework/tests/Unit/Mcp/McpCallObservationTest.php#L172): `not_delivered`, `unknown`, an [answer that could not be written](../../../framework/tests/Unit/Mcp/SiteMcpDeliveryTest.php#L520) and a stop of the server |
+| `durationMs` | From the receipt at Site until the answer is ready, both by Site's own monotonic clock. It includes the admission, the trip to the executor and its work |
+| `clientName` | `name` of `clientInfo` in `params._meta` of [the same request](../../../framework/backend/Mcp/Site/McpCallContext.php#L36), as sent. `null` if it is absent, not a text, blank, longer than 255 characters, a URL or has [control characters](../../../framework/tests/Unit/Mcp/McpCallObservationTest.php#L115). A name told in `initialize` alone is not remembered |
+| `address` | `site`, the address the call was made at |
+| `visitId` | Set by the server and [never read from the request](../../../framework/tests/Unit/Mcp/McpCallObservationTest.php#L124). Give calls their visits (not in the code yet — HIL-2683) |
+| `userId` | The person the server established, `null` for a guest |
+
+The [collector](../../../framework/backend/Core/Analytics/AnalyticsCollector.php#L235) gives the fact
+to the receiver passed to its constructor. The one Hilos creates has no receiver, so
+[nothing is stored](../../../framework/tests/Unit/Analytics/AnalyticsMcpCallTest.php#L99).
+Collect, store and report the facts (not in the code yet — HIL-2346).
 
 A handoff alone cannot prove storage. The [analytics journal accounts for
-losses](analytics.md#the-ceiling-and-the-account-of-losses). Storage and
-reporting are outside this contract (HIL-2346).
+losses](analytics.md#the-ceiling-and-the-account-of-losses), and this fact is not in it.
 
 ## Five Checks From Question To Evidence
 
@@ -725,7 +772,8 @@ and the [old link after a rename](../../../demo/ecommerce-shop/tests/e2e/tests/s
    (not in the code yet — HIL-2732).
 4. A read [opens no change receipt](#the-change-receipt). Expect that of the product
    operation too, with the product data unchanged (not in the code yet — HIL-2732).
-5. Count one successful read fact per direct call (not in the code yet — HIL-2730).
+5. A direct call is [one fact](#what-analytics-counts). Check for one `ok` with the level
+   `read` per call of the product operation (not in the code yet — HIL-2732).
 
 ### 2. How Many Are Left?
 
@@ -753,8 +801,10 @@ and [checks the return to zero without reloading](../../../demo/ecommerce-shop/t
 5. A read [opens no change receipt](#the-change-receipt). Verify that the search and the
    stock operation leave the database and the receipts unchanged
    (not in the code yet — HIL-2733).
-6. Count two facts for a search followed by one read — one for the search
-   and one for the target — then one per further call (not in the code yet — HIL-2730).
+6. A search followed by one read gives
+   [two facts](../../../framework/tests/Unit/Mcp/SiteMcpAnalyticsTest.php#L102), one for the search
+   and one for the target, and each further call gives one more. Check these facts
+   for the stock operation (not in the code yet — HIL-2733).
 
 ### 3. Is The Product Missing Or Out Of Stock?
 
@@ -780,8 +830,10 @@ The page subscription's 404 defines no MCP error code.
    (not in the code yet — HIL-2733).
 4. A read [opens no change receipt](#the-change-receipt), whatever it finds. Check for no
    write and no receipt in all four cases (not in the code yet — HIL-2733).
-5. Expect one read fact per call with the actual outcome, including a
-   missing product (not in the code yet — HIL-2730).
+5. A call for a missing object gives [one fact](#what-analytics-counts) with the outcome
+   `not_found` under the name of its operation. Check for one read fact with the actual
+   outcome per call of the product operation (not in the code yet — HIL-2732) and of the
+   stock operation (not in the code yet — HIL-2733).
 
 ### 4. Can A Caller Still Write After Finding A Tool?
 
@@ -803,12 +855,14 @@ The page subscription's 404 defines no MCP error code.
    [record stays as it was](../../../framework/tests/Integration/McpAdmissionIntegrationTest.php#L260).
    On the delivery path Site sends nothing for a refused call. Handed to the executor
    past that check, the same call is refused there too, with
-   [no operation performed and the same row](../../../framework/tests/Integration/McpOperationDeliveryIntegrationTest.php#L143).
-3. The delivery test compares the row and [the whole journal](../../../framework/tests/Integration/McpOperationDeliveryIntegrationTest.php#L143)
+   [no operation performed and the same row](../../../framework/tests/Integration/McpOperationDeliveryIntegrationTest.php#L167).
+3. The delivery test compares the row and [the whole journal](../../../framework/tests/Integration/McpOperationDeliveryIntegrationTest.php#L167)
    before and after each of its refusals. A refusal adds neither a row nor a
    [change receipt](#the-change-receipt), not even an empty one.
-4. Count one refusal fact per recognized call, without inventing a target
-   or a person (not in the code yet — HIL-2730).
+4. Each refused call is [one fact](../../../framework/tests/Unit/Mcp/SiteMcpAnalyticsTest.php#L260)
+   with the outcome of the refusal. It names an operation only when the site offers it, and
+   no person for a guest. The same call handed to the executor past Site
+   [adds none](../../../framework/tests/Integration/McpOperationDeliveryIntegrationTest.php#L167).
 
 ### 5. Who Changed And Then Deleted The Test Row?
 
@@ -824,18 +878,18 @@ The page subscription's 404 defines no MCP error code.
    record by a [direct call](../../../framework/tests/Integration/McpAdmissionIntegrationTest.php#L44) and deletes it with a
    [run at the delete level](../../../framework/tests/Integration/McpAdmissionIntegrationTest.php#L57).
 3. Handed over by the Site agent, the declared executor
-   [performs both operations](../../../framework/tests/Integration/McpOperationDeliveryIntegrationTest.php#L75)
+   [performs both operations](../../../framework/tests/Integration/McpOperationDeliveryIntegrationTest.php#L84)
    for the test person, and each reply answers its own POST. The test reads the row
    after each step.
 
 | Check | Evidence before proceeding |
 |---|---|
 | `run_change` | Called directly, the declared executor [stores the changed value](../../../framework/tests/Integration/McpWriteFixtureIntegrationTest.php#L20). Through `run_change`, expect success and read back the changed value from the database before deletion (not in the code yet — HIL-2731) |
-| Change receipt | Every journal row for the change references the single `mcp` receipt of that operation, filled as in [The Change Receipt](#the-change-receipt): for a [direct call](../../../framework/tests/Integration/McpOperationDeliveryIntegrationTest.php#L75) and for a [run at the change level by another person](../../../framework/tests/Integration/McpOperationDeliveryIntegrationTest.php#L99) |
-| Change fact | One successful change fact for the target, including after handover (not in the code yet — HIL-2730) |
+| Change receipt | Every journal row for the change references the single `mcp` receipt of that operation, filled as in [The Change Receipt](#the-change-receipt): for a [direct call](../../../framework/tests/Integration/McpOperationDeliveryIntegrationTest.php#L84) and for a [run at the change level by another person](../../../framework/tests/Integration/McpOperationDeliveryIntegrationTest.php#L114) |
+| Change fact | A direct call handed over by Site gives [one `ok` with the level `change`](../../../framework/tests/Integration/McpOperationDeliveryIntegrationTest.php#L84), as [What Analytics Counts](#what-analytics-counts) says. Through the public `run_change`, expect the same fact for the target (not in the code yet — HIL-2731) |
 | `run_delete` | Called directly, the declared executor [removes the row](../../../framework/tests/Integration/McpWriteFixtureIntegrationTest.php#L30). Through `run_delete`, expect a separate successful reply and verify the row is absent from the database (not in the code yet — HIL-2731) |
-| Deletion receipt | Every journal row for the deletion references [its own single new `mcp` receipt](../../../framework/tests/Integration/McpOperationDeliveryIntegrationTest.php#L75), filled as in [The Change Receipt](#the-change-receipt) |
-| Deletion fact | One successful delete fact for the target (not in the code yet — HIL-2730) |
+| Deletion receipt | Every journal row for the deletion references [its own single new `mcp` receipt](../../../framework/tests/Integration/McpOperationDeliveryIntegrationTest.php#L84), filled as in [The Change Receipt](#the-change-receipt) |
+| Deletion fact | A run at the delete level handed over by Site gives [one `ok` with the level `delete`](../../../framework/tests/Integration/McpOperationDeliveryIntegrationTest.php#L84) for the target. Through the public `run_delete`, expect the same fact (not in the code yet — HIL-2731) |
 
 Check cleanup after a normal run and after a run that fails after creating
 the test record. After each run, query the database by that run's original

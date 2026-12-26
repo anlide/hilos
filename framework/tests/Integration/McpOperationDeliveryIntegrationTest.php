@@ -8,6 +8,9 @@ use Hilos\Constants\HilosAgentType;
 use Hilos\Constants\HilosSignalConstants;
 use Hilos\Constants\HttpConstants;
 use Hilos\Constants\SignalTypeConstants;
+use Hilos\Core\Analytics\AnalyticsCollector;
+use Hilos\Core\Analytics\AnalyticsMcpCall;
+use Hilos\Core\Analytics\AnalyticsMcpOutcome;
 use Hilos\Core\Router\AgentSignalData;
 use Hilos\Core\Router\DTO\SignalDTO;
 use Hilos\Core\Router\SignalName;
@@ -18,10 +21,12 @@ use Hilos\Database\ChangeLog\JournalReceiptData;
 use Hilos\Database\ChangeLog\JournalReceiptScope;
 use Hilos\Database\Database;
 use Hilos\Database\DatabaseException;
+use Hilos\Hilos;
 use Hilos\Mcp\DTO\McpOperationRequestSignalData;
 use Hilos\Mcp\McpAddress;
 use Hilos\Mcp\McpCaller;
 use Hilos\Mcp\McpLevel;
+use Hilos\Mcp\Protocol\McpMetaKey;
 use Hilos\Mcp\Protocol\McpRpcMethod;
 use Hilos\Mcp\Site\SiteMcpHttp;
 use Hilos\Socket\Http\DTO\HttpReplyDTO;
@@ -45,6 +50,7 @@ use PHPUnit\Framework\Attributes\DataProvider;
  * and the rights are read from the stored people. The record is read past the ORM after each call, and
  * the whole journal is compared with what it was before: every receipt, an empty one too, and every entry
  * of the record's table.
+ * Analytics is a real collector whose receiver keeps the facts; the project has no analytics section.
  */
 #[IntegrationTest]
 final class McpOperationDeliveryIntegrationTest extends McpWriteFixtureEnvironment
@@ -59,6 +65,9 @@ final class McpOperationDeliveryIntegrationTest extends McpWriteFixtureEnvironme
     private McpDeliveryWorker $worker;
 
     private McpDeliverySiteAgent $site;
+
+    /** @var list<array<string, mixed>> Fields of the facts analytics received */
+    private array $facts = [];
 
     protected function setUpInTransaction(): void
     {
@@ -78,6 +87,8 @@ final class McpOperationDeliveryIntegrationTest extends McpWriteFixtureEnvironme
         $change = ['id' => $this->recordId, 'label' => self::NEW_LABEL];
         self::assertSame(self::WRITTEN, $this->ask(McpWriteFixtureHilos::CHANGE, $change));
         self::assertSame([$change], $this->storedRecord($this->recordId));
+        $changeFact = self::fact(McpWriteFixtureHilos::CHANGE, McpLevel::CHANGE, AnalyticsMcpOutcome::OK);
+        self::assertSame([$changeFact], $this->facts);
 
         $changeReceiptId = $this->assertWritten($created, 'update', self::USER_ID, 'fixture_record_change', 'tool fixture_record_change');
         $changed = $this->journaled();
@@ -85,6 +96,10 @@ final class McpOperationDeliveryIntegrationTest extends McpWriteFixtureEnvironme
         $delete = ['id' => $this->recordId];
         self::assertSame(self::WRITTEN, $this->ask('run_delete', ['operation' => McpWriteFixtureHilos::DELETE, 'arguments' => $delete]));
         self::assertSame([], $this->storedRecord($this->recordId));
+        self::assertSame(
+            [$changeFact, self::fact(McpWriteFixtureHilos::DELETE, McpLevel::DELETE, AnalyticsMcpOutcome::OK)],
+            $this->facts,
+        );
 
         self::assertSame(
             [[McpWriteFixtureHilos::CHANGE, self::USER_ID, $change], [McpWriteFixtureHilos::DELETE, self::USER_ID, $delete]],
@@ -118,23 +133,32 @@ final class McpOperationDeliveryIntegrationTest extends McpWriteFixtureEnvironme
         self::assertSame([null, $receiptId, null], $this->agent->receiptIds);
     }
 
-    /** @return iterable<string, array{?int, string, ?McpLevel, array<string, mixed>, string}> Person, operation, runner, arguments and outcome */
+    /**
+     * @return iterable<string, array{?int, string, McpLevel, ?McpLevel, array<string, mixed>, string}>
+     *     Person, operation, its level, runner, arguments and outcome
+     */
     public static function refusedCalls(): iterable
     {
-        yield 'guest changes' => [null, McpWriteFixtureHilos::CHANGE, null, ['label' => self::NEW_LABEL], 'sign_in_required'];
-        yield 'delete by its own name' => [self::USER_ID, McpWriteFixtureHilos::DELETE, null, [], 'wrong_level'];
-        yield 'change at the read level' => [
-            self::USER_ID, McpWriteFixtureHilos::CHANGE, McpLevel::READ, ['label' => self::NEW_LABEL], 'wrong_level',
+        yield 'guest changes' => [
+            null, McpWriteFixtureHilos::CHANGE, McpLevel::CHANGE, null, ['label' => self::NEW_LABEL], 'sign_in_required',
         ];
-        yield 'mistyped parameter name' => [self::USER_ID, McpWriteFixtureHilos::CHANGE, null, ['lable' => self::NEW_LABEL], 'invalid_parameters'];
+        yield 'delete by its own name' => [self::USER_ID, McpWriteFixtureHilos::DELETE, McpLevel::DELETE, null, [], 'wrong_level'];
+        yield 'change at the read level' => [
+            self::USER_ID, McpWriteFixtureHilos::CHANGE, McpLevel::CHANGE, McpLevel::READ, ['label' => self::NEW_LABEL], 'wrong_level',
+        ];
+        yield 'mistyped parameter name' => [
+            self::USER_ID, McpWriteFixtureHilos::CHANGE, McpLevel::CHANGE, null, ['lable' => self::NEW_LABEL], 'invalid_parameters',
+        ];
     }
 
     /**
      * The server refuses the client's call and hands nothing out. The same call is then given to the executor
-     * without the server's check, because the server's verdict is not what protects the record.
+     * without the server's check, because the server's verdict is not what protects the record. That one is
+     * not a call the server took, so analytics hears of the first one only.
      *
      * @param ?int $userId Person who calls, or null for a guest
      * @param string $operation Operation to call
+     * @param McpLevel $level Declared level of that operation
      * @param ?McpLevel $runLevel Level of the runner, or null for a direct call
      * @param array<string, mixed> $arguments Arguments besides the id of the record
      * @param string $outcome Outcome of the refusal
@@ -143,6 +167,7 @@ final class McpOperationDeliveryIntegrationTest extends McpWriteFixtureEnvironme
     public function testARefusedCallIsNeverPerformedAndTheRecordStands(
         ?int $userId,
         string $operation,
+        McpLevel $level,
         ?McpLevel $runLevel,
         array $arguments,
         string $outcome,
@@ -156,6 +181,8 @@ final class McpOperationDeliveryIntegrationTest extends McpWriteFixtureEnvironme
             : self::clientLine("run_{$runLevel->value}", ['operation' => $operation, 'arguments' => $arguments])));
 
         self::assertSame(['refused', $outcome], [$answer['status'], $answer['outcome']]);
+        $refused = self::fact($operation, $level, AnalyticsMcpOutcome::from($outcome), $userId);
+        self::assertSame([$refused], $this->facts);
 
         $this->site->sendToAgent(HilosSignalConstants::HILOS_MCP_OPERATION, new McpOperationRequestSignalData(
             self::CORRELATION_ID,
@@ -167,12 +194,14 @@ final class McpOperationDeliveryIntegrationTest extends McpWriteFixtureEnvironme
         ));
         $handed = self::exchanged($this->worker->flush());
         self::assertCount(1, $handed);
-        $reply = self::agentSignal($this->receive(McpDeliveryWorker::masterFrame($handed[0], 1)), HilosSignalConstants::HILOS_SITE_MCP_REPLY);
+        $replied = $this->receive(McpDeliveryWorker::masterFrame($handed[0], 1));
 
-        $refusal = $reply->data->toArray();
+        $refusal = self::agentSignal($replied, HilosSignalConstants::HILOS_SITE_MCP_REPLY)->data->toArray();
         self::assertSame(['refused', $outcome, $answer['errors']], [$refusal['status'], $refusal['outcome'], $refusal['errors']]);
         self::assertSame([], $this->performed());
         self::assertSame([['id' => $this->recordId, 'label' => self::INITIAL_LABEL]], $this->storedRecord($this->recordId));
+        self::assertSame([], $this->receive(McpDeliveryWorker::masterFrame($replied[0], 2)));
+        self::assertSame([$refused], $this->facts);
         $this->assertNothingWritten($created);
     }
 
@@ -184,6 +213,8 @@ final class McpOperationDeliveryIntegrationTest extends McpWriteFixtureEnvironme
             ['status' => 'refused', 'outcome' => 'not_found', 'errors' => ["Record {$missingId} was not found."], 'value' => null],
             $this->ask(McpWriteFixtureHilos::CHANGE, ['id' => $missingId, 'label' => self::NEW_LABEL]),
         );
+        $missing = self::fact(McpWriteFixtureHilos::CHANGE, McpLevel::CHANGE, AnalyticsMcpOutcome::NOT_FOUND);
+        self::assertSame([$missing], $this->facts);
 
         // The change had a receipt while it looked for the record, and an empty one is not kept.
         self::assertIsInt($this->agent->receiptIds[0]);
@@ -195,10 +226,13 @@ final class McpOperationDeliveryIntegrationTest extends McpWriteFixtureEnvironme
             'arguments' => ['label' => $label],
         ]);
         self::assertSame(['status' => 'ok', 'outcome' => null, 'errors' => [], 'value' => []], $found(self::NEW_LABEL));
+        $searched = self::fact(McpWriteFixtureHilos::FIND, McpLevel::READ, AnalyticsMcpOutcome::OK, null);
+        self::assertSame([$missing, $searched], $this->facts);
 
         $record = ['id' => $this->recordId, 'label' => self::INITIAL_LABEL];
         self::assertSame(['status' => 'ok', 'outcome' => null, 'errors' => [], 'value' => [$record]], $found(self::INITIAL_LABEL));
         self::assertSame([$record], $this->storedRecord($this->recordId));
+        self::assertSame([$missing, $searched, $searched], $this->facts);
 
         self::assertSame([null, null], array_slice($this->agent->receiptIds, 1));
         $this->assertNothingWritten($created);
@@ -214,12 +248,13 @@ final class McpOperationDeliveryIntegrationTest extends McpWriteFixtureEnvironme
             $this->ask(McpWriteFixtureHilos::CHANGE, ['id' => $this->recordId, 'label' => self::NEW_LABEL]),
         );
         $this->site->nowMs = 60_000;
-        $this->site->onTick();
+        $this->reporting($this->site->onTick(...));
 
         self::assertSame([], self::exchanged($this->worker->flush()));
         self::assertCount(1, $this->performed());
         self::assertSame([['id' => $this->recordId, 'label' => self::NEW_LABEL]], $this->storedRecord($this->recordId));
         self::assertSame(['create', 'update'], array_column($this->journal(), 'mutation_type'));
+        self::assertSame([self::fact(McpWriteFixtureHilos::CHANGE, McpLevel::CHANGE, AnalyticsMcpOutcome::ERROR)], $this->facts);
 
         $this->assertWritten($created, 'update', self::USER_ID, 'fixture_record_change', 'tool fixture_record_change');
     }
@@ -252,16 +287,20 @@ final class McpOperationDeliveryIntegrationTest extends McpWriteFixtureEnvironme
     /**
      * Carries a call from the client's POST through the server and the executor back to the client's answer.
      *
+     * Analytics must hear nothing of it before the executor's reply is back at the server.
+     *
      * @param string $tool Tool the client names
      * @param array<string, mixed> $arguments Arguments it sends
      * @return array{status: string, outcome: ?string, errors: list<string>, value: mixed} What the client is told
      */
     private function ask(string $tool, array $arguments): array
     {
+        $earlier = $this->facts;
         $handed = $this->receive(self::clientLine($tool, $arguments));
         self::agentSignal($handed, HilosSignalConstants::HILOS_MCP_OPERATION);
         $replied = $this->receive(McpDeliveryWorker::masterFrame($handed[0], 1));
         self::agentSignal($replied, HilosSignalConstants::HILOS_SITE_MCP_REPLY);
+        self::assertSame($earlier, $this->facts);
 
         return self::answer($this->receive(McpDeliveryWorker::masterFrame($replied[0], 2)));
     }
@@ -272,7 +311,42 @@ final class McpOperationDeliveryIntegrationTest extends McpWriteFixtureEnvironme
      */
     private function receive(string $line): array
     {
-        return self::exchanged($this->worker->receive($line));
+        return self::exchanged($this->reporting(fn (): array => $this->worker->receive($line)));
+    }
+
+    /**
+     * Lets the server work while analytics is a collector whose receiver keeps the facts.
+     *
+     * The collector is mounted for this work alone, because a marked case has no hook that would restore
+     * the previous one at its end.
+     *
+     * @template T
+     * @param callable(): T $work Work that may end a call
+     * @return T Its result
+     */
+    private function reporting(callable $work): mixed
+    {
+        $previous = Hilos::$ac;
+        Hilos::$ac = new AnalyticsCollector(function (AnalyticsMcpCall $call): void {
+            $this->facts[] = (array)$call;
+        });
+        try {
+            return $work();
+        } finally {
+            Hilos::$ac = $previous;
+        }
+    }
+
+    /**
+     * @param string $operation Operation the call was about
+     * @param McpLevel $level Declared level of that operation
+     * @param AnalyticsMcpOutcome $outcome How the call ended
+     * @param ?int $userId Person who called, or null for a guest
+     * @return array<string, mixed> Fields of the fact about a call outside any visit
+     */
+    private static function fact(string $operation, McpLevel $level, AnalyticsMcpOutcome $outcome, ?int $userId = self::USER_ID): array
+    {
+        return (array)new AnalyticsMcpCall($operation, $level, $outcome, 0, 'Example', McpAddress::SITE, null, $userId);
     }
 
     /** @return list<array{string, ?int, array<string, mixed>}> Operation, person and arguments of each call the executor performed */
@@ -397,7 +471,11 @@ final class McpOperationDeliveryIntegrationTest extends McpWriteFixtureEnvironme
      */
     private static function clientLine(string $tool, array $arguments): string
     {
-        $request = SiteMcpFixtureRequest::modern(McpRpcMethod::TOOLS_CALL, ['name' => $tool, 'arguments' => $arguments]);
+        $request = SiteMcpFixtureRequest::modern(McpRpcMethod::TOOLS_CALL, [
+            'name' => $tool,
+            'arguments' => $arguments,
+            '_meta' => [...SiteMcpFixtureRequest::meta(), McpMetaKey::CLIENT_INFO => ['name' => 'Example', 'version' => '1.0']],
+        ]);
 
         return WorkerDaemonClient::encodeLine(new DaemonAgentMessageDTO(HilosAgentType::HILOS_SITE_MCP, new SignalDTO(
             new SignalSource(SignalSource::DAEMON),

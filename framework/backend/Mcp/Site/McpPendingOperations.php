@@ -33,6 +33,7 @@ final class McpPendingOperations
      * @param string|int $rpcId JSON-RPC id in the type the client sent it
      * @param McpOperationDefinition $operation Admitted operation
      * @param McpOperationReplyFormatter $formatter Writer of the client's answer
+     * @param McpCallObservation $observation Observation to finish when the call ends
      * @param int $nowMs Present moment of the monotonic clock
      * @return McpPendingOperation Waiting call
      */
@@ -41,6 +42,7 @@ final class McpPendingOperations
         string|int $rpcId,
         McpOperationDefinition $operation,
         McpOperationReplyFormatter $formatter,
+        McpCallObservation $observation,
         int $nowMs,
     ): McpPendingOperation {
         return $this->calls[$request->correlationId] = new McpPendingOperation(
@@ -50,6 +52,7 @@ final class McpPendingOperations
             $operation->name,
             SignalSource::describe(new SignalSource(SignalSource::AGENT, $operation->agentType)),
             $formatter,
+            $observation,
             $nowMs + self::WAIT_MS,
         );
     }
@@ -95,6 +98,12 @@ final class McpPendingOperations
         $oldest = array_first($this->calls);
 
         return $oldest !== null && $oldest->expiresAtMs <= $nowMs ? $oldest : null;
+    }
+
+    /** @return list<McpCallObservation> Observations of the calls that still wait, oldest first */
+    public function observations(): array
+    {
+        return array_values(array_map(static fn (McpPendingOperation $call): McpCallObservation => $call->observation, $this->calls));
     }
 
     /** @param McpPendingOperation $call Call that ended; both its id and the number of its send are free again */
