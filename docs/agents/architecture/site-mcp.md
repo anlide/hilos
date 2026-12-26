@@ -163,13 +163,14 @@ reaches the agent that owns the address. Keep all product reads and writes
    [executor's worker](../../../framework/backend/Core/Daemon/WorkerManager.php#L4186) checks the
    sender and the recipient, [admits the call again](#from-a-tool-to-an-operation) and runs
    `executeMcp()` of the agent
-   ([`McpOperationDelivery`](../../../framework/backend/Mcp/McpOperationDelivery.php#L48)).
+   ([`McpOperationDelivery`](../../../framework/backend/Mcp/McpOperationDelivery.php#L52)).
+   A change or a deletion runs under one [change receipt](#the-change-receipt).
    With the server registered, the agent of every site operation implements
    [`McpOperationExecutor`](../../../framework/backend/Mcp/McpOperationExecutor.php), or the
    [start is refused](../../../framework/tests/Unit/Mcp/McpOperationRoutingTest.php#L397).
    The tests hand calls to an executor in [the server's own
-   worker](../../../framework/tests/Unit/Mcp/McpOperationWorkerTest.php#L126), in
-   [another process](../../../framework/tests/Unit/Mcp/McpOperationWorkerTest.php#L160) and on
+   worker](../../../framework/tests/Unit/Mcp/McpOperationWorkerTest.php#L129), in
+   [another process](../../../framework/tests/Unit/Mcp/McpOperationWorkerTest.php#L163) and on
    [another node](../../../framework/tests/Unit/Mcp/McpPeerDeliveryTest.php#L160).
    Start this step from a public `tools/call` (not in the code yet — HIL-2731).
 6. **Back to the caller.** The executor answers with `hilos_site_mcp_reply`.
@@ -215,14 +216,14 @@ that waits for it, with one [status](../../../framework/backend/Mcp/McpOperation
 |---|---|
 | `ok` | The operation ran and its result was packed |
 | `refused` | [Admission](#admission) refused the call at Site or at the executor, or the operation itself did. The reply carries the `outcome` and the `errors` |
-| `not_delivered` | The operation certainly did not run. Site did not send the call, for instance because reading the caller's rights failed. Or the [delivery ended](transport.md#the-outcome-a-sender-is-owed) as `not_delivered`, `expired` or refused with `no_agent`, `agent_stopped`, `start_refused`, `hold_full`, `busy` or `too_large`. Or the check at the executor failed in the same way |
+| `not_delivered` | The operation certainly did not run. Site did not send the call, for instance because reading the caller's rights failed. Or the [delivery ended](transport.md#the-outcome-a-sender-is-owed) as `not_delivered`, `expired` or refused with `no_agent`, `agent_stopped`, `start_refused`, `hold_full`, `busy` or `too_large`. Or the check at the executor failed in the same way, or the [change receipt](#the-change-receipt) could not be opened there |
 | `unknown` | The operation may have run. The send itself or the delivery failed in any other way, the operation or the packing of its result failed, or no reply came in time |
 
 Site sends each call once and never repeats it, whatever the status. The tests cover
 [each end of a delivery](../../../framework/tests/Unit/Mcp/SiteMcpDeliveryTest.php#L343) and
-[the same failure before and after the start](../../../framework/tests/Unit/Mcp/McpOperationWorkerTest.php#L338).
+[the same failure before and after the start](../../../framework/tests/Unit/Mcp/McpOperationWorkerTest.php#L341).
 A failure right after a write is `unknown` too, and the
-[stored row and the journal show one write](../../../framework/tests/Integration/McpOperationDeliveryIntegrationTest.php#L165).
+[stored row and the journal show one write](../../../framework/tests/Integration/McpOperationDeliveryIntegrationTest.php#L207).
 
 - **A cut between the nodes.** A call that no link writer took ends as
   `not_delivered`. A call that was on the link, or whose operation ran while the reply
@@ -405,9 +406,9 @@ checks the response bytes and the next `POST` on the same connection.
    [checked entry](#admission). Whatever a list showed before, the entry checks the
    operation at the caller's address, current access, level and arguments, and
    only then builds an admitted call. The verdict does not travel with the call: the
-   executor's worker [admits it again](../../../framework/backend/Mcp/McpOperationDelivery.php#L112)
+   executor's worker [admits it again](../../../framework/backend/Mcp/McpOperationDelivery.php#L138)
    with the caller's rights of that moment, right before the operation, and the
-   executor receives [nothing but an admitted call](../../../framework/tests/Unit/Mcp/McpOperationWorkerTest.php#L322).
+   executor receives [nothing but an admitted call](../../../framework/tests/Unit/Mcp/McpOperationWorkerTest.php#L325).
 
 The MCP tools specification distinguishes JSON-RPC protocol errors from
 execution errors in a tool result (`isError`). [Admission](#admission) names the
@@ -611,7 +612,7 @@ needs it.
 
 An executor reports a missing object with the same exception and `not_found`.
 An empty selection is an ordinary successful reply. The
-[fixture executor](../../../framework/tests/Fixtures/Mcp/McpWriteFixtureAgent.php#L70)
+[fixture executor](../../../framework/tests/Fixtures/Mcp/McpWriteFixtureAgent.php#L74)
 answers both ways.
 
 The unit tests cover [the caller](../../../framework/tests/Unit/Mcp/McpCallerTest.php) and its access,
@@ -627,22 +628,43 @@ record](../../../framework/tests/Integration/McpAdmissionIntegrationTest.php#L26
 ## The Change Receipt
 
 The [feed filter](../../../framework/backend/Database/ChangeLog/Section/ChangeLogFeedFilter.php#L13)
-recognizes `mcp`. [`JournalReceiptData`](../../../framework/backend/Database/ChangeLog/JournalReceiptData.php#L34)
-has no factory for it. With the journal configured,
-[`JournalReceiptScope::run()`](../../../framework/backend/Database/ChangeLog/JournalReceiptScope.php#L134)
-opens a receipt and [`join()`](../../../framework/backend/Database/ChangeLog/JournalReceiptScope.php#L307)
-continues an existing one on handover. The [change log](change-log.md#the-receipt)
-attributes a write to the agent active at the write. A receipt open when Site sends a
-call [covers the executor's write](../../../framework/tests/Integration/McpOperationDeliveryIntegrationTest.php#L182),
-and the executor's reply does not continue it.
+recognizes `mcp`. The executor's worker
+[opens one such receipt](../../../framework/backend/Mcp/McpOperationDelivery.php#L162) around the
+agent's `executeMcp()`. It does so after the call is admitted there, and only for an
+operation whose level is `change` or `delete`.
+[`JournalReceiptData::mcp()`](../../../framework/backend/Database/ChangeLog/JournalReceiptData.php#L75)
+fills it, and the [unit tests](../../../framework/tests/Unit/Mcp/McpJournalReceiptTest.php)
+compare every field.
 
-For each successful test change or deletion, find the resulting journal
-rows and verify that the operation has exactly one `mcp` receipt.
-Check that every journal row carries that receipt number and that the
-receipt identifies the person, actual operation, source and agent that
-performed the write. Repeat these checks when another agent writes after handover
-(not in the code yet — HIL-2729).
-Check for no change receipt on reads or refusals (not in the code yet — HIL-2729).
+| Field | Value |
+|---|---|
+| Person | The person the call acts for, or empty for a guest |
+| On whose behalf, session | Empty |
+| Action | The name of the operation that is performed, for a run the target |
+| Agent | The executor. The [change log](change-log.md#the-receipt) replaces it with the agent that wrote when the write was handed on |
+| Source | `tool` and the operation's name for a direct call, `tool run_change` or `tool run_delete` for a run at that level |
+
+The receipt holds no arguments, no result and no request identifiers.
+
+- **One operation, one receipt.** A change and the deletion after it have
+  [two receipts](../../../framework/tests/Integration/McpOperationDeliveryIntegrationTest.php#L75), and every journal
+  row of an operation carries the number of its own.
+- **Nothing to journal.** A [read](../../../framework/tests/Integration/McpOperationDeliveryIntegrationTest.php#L99) opens no
+  receipt, and a [refused call](../../../framework/tests/Integration/McpOperationDeliveryIntegrationTest.php#L143) never
+  reaches one. When the executor [finds no such record](../../../framework/tests/Integration/McpOperationDeliveryIntegrationTest.php#L179)
+  or changes nothing and hands nothing on, the empty receipt is removed as the call ends.
+- **A receipt already there.** A call that carries a receipt number is performed
+  [under that receipt](../../../framework/tests/Integration/McpOperationDeliveryIntegrationTest.php#L228), and no second
+  one is opened. Site opens none when it sends a call. What the executor hands on to
+  another agent carries the number as [any handover does](change-log.md#the-receipt).
+  The reply carries none.
+- **No journal.** Without a configured journal the operation runs with no receipt. When the
+  journal is configured and the receipt cannot be opened, the operation
+  [does not run](../../../framework/tests/Unit/Mcp/McpOperationWorkerTest.php#L367) and the call ends as
+  `not_delivered`.
+- **A failure after the write.** The journal row [stays with its
+  receipt](../../../framework/tests/Integration/McpOperationDeliveryIntegrationTest.php#L207), and the call ends as
+  `unknown`. A receipt is not a transaction and undoes nothing.
 
 ## What Analytics Counts
 
@@ -701,7 +723,8 @@ and the [old link after a rename](../../../demo/ecommerce-shop/tests/e2e/tests/s
    Check that the call creates no page subscription and adds no
    [viewer](../../../demo/ecommerce-shop/backend/Pages/ProductPage.php#L204)
    (not in the code yet — HIL-2732).
-4. Expect unchanged product data and no change receipt (not in the code yet — HIL-2729).
+4. A read [opens no change receipt](#the-change-receipt). Expect that of the product
+   operation too, with the product data unchanged (not in the code yet — HIL-2732).
 5. Count one successful read fact per direct call (not in the code yet — HIL-2730).
 
 ### 2. How Many Are Left?
@@ -727,8 +750,9 @@ and [checks the return to zero without reloading](../../../demo/ecommerce-shop/t
    another interface changes the test stock (not in the code yet — HIL-2733).
    Restore the fixture and check `/product/ceramic-pot-18-cm-sand` for
    42 units across two warehouses (not in the code yet — HIL-2733).
-5. Verify that search and reading leave the database and receipts unchanged
-   (not in the code yet — HIL-2729).
+5. A read [opens no change receipt](#the-change-receipt). Verify that the search and the
+   stock operation leave the database and the receipts unchanged
+   (not in the code yet — HIL-2733).
 6. Count two facts for a search followed by one read — one for the search
    and one for the target — then one per further call (not in the code yet — HIL-2730).
 
@@ -754,7 +778,8 @@ The page subscription's 404 defines no MCP error code.
    [unique orchid](../../../demo/ecommerce-shop/backend/Database/Migration/Seed/001_hilos_flowers.sql#L165)
    [placed in a warehouse](../../../demo/ecommerce-shop/backend/Database/Migration/Seed/001_hilos_flowers.sql#L305)
    (not in the code yet — HIL-2733).
-4. Check for no write and no change receipt in all four cases (not in the code yet — HIL-2729).
+4. A read [opens no change receipt](#the-change-receipt), whatever it finds. Check for no
+   write and no receipt in all four cases (not in the code yet — HIL-2733).
 5. Expect one read fact per call with the actual outcome, including a
    missing product (not in the code yet — HIL-2730).
 
@@ -778,9 +803,10 @@ The page subscription's 404 defines no MCP error code.
    [record stays as it was](../../../framework/tests/Integration/McpAdmissionIntegrationTest.php#L260).
    On the delivery path Site sends nothing for a refused call. Handed to the executor
    past that check, the same call is refused there too, with
-   [no operation performed and the same row](../../../framework/tests/Integration/McpOperationDeliveryIntegrationTest.php#L111).
-3. Compare the row before and after each refusal and verify no change
-   receipt (not in the code yet — HIL-2729).
+   [no operation performed and the same row](../../../framework/tests/Integration/McpOperationDeliveryIntegrationTest.php#L143).
+3. The delivery test compares the row and [the whole journal](../../../framework/tests/Integration/McpOperationDeliveryIntegrationTest.php#L143)
+   before and after each of its refusals. A refusal adds neither a row nor a
+   [change receipt](#the-change-receipt), not even an empty one.
 4. Count one refusal fact per recognized call, without inventing a target
    or a person (not in the code yet — HIL-2730).
 
@@ -798,17 +824,17 @@ The page subscription's 404 defines no MCP error code.
    record by a [direct call](../../../framework/tests/Integration/McpAdmissionIntegrationTest.php#L44) and deletes it with a
    [run at the delete level](../../../framework/tests/Integration/McpAdmissionIntegrationTest.php#L57).
 3. Handed over by the Site agent, the declared executor
-   [performs both operations](../../../framework/tests/Integration/McpOperationDeliveryIntegrationTest.php#L73)
+   [performs both operations](../../../framework/tests/Integration/McpOperationDeliveryIntegrationTest.php#L75)
    for the test person, and each reply answers its own POST. The test reads the row
    after each step.
 
 | Check | Evidence before proceeding |
 |---|---|
 | `run_change` | Called directly, the declared executor [stores the changed value](../../../framework/tests/Integration/McpWriteFixtureIntegrationTest.php#L20). Through `run_change`, expect success and read back the changed value from the database before deletion (not in the code yet — HIL-2731) |
-| Change receipt | Every journal row for the change references the single `mcp` receipt for that operation. Verify person, actual operation, source and actual writer as in [The Change Receipt](#the-change-receipt) (not in the code yet — HIL-2729) |
+| Change receipt | Every journal row for the change references the single `mcp` receipt of that operation, filled as in [The Change Receipt](#the-change-receipt): for a [direct call](../../../framework/tests/Integration/McpOperationDeliveryIntegrationTest.php#L75) and for a [run at the change level by another person](../../../framework/tests/Integration/McpOperationDeliveryIntegrationTest.php#L99) |
 | Change fact | One successful change fact for the target, including after handover (not in the code yet — HIL-2730) |
 | `run_delete` | Called directly, the declared executor [removes the row](../../../framework/tests/Integration/McpWriteFixtureIntegrationTest.php#L30). Through `run_delete`, expect a separate successful reply and verify the row is absent from the database (not in the code yet — HIL-2731) |
-| Deletion receipt | Every journal row for the deletion references its own single new `mcp` receipt. Verify person, actual operation, source and actual writer as in [The Change Receipt](#the-change-receipt) (not in the code yet — HIL-2729) |
+| Deletion receipt | Every journal row for the deletion references [its own single new `mcp` receipt](../../../framework/tests/Integration/McpOperationDeliveryIntegrationTest.php#L75), filled as in [The Change Receipt](#the-change-receipt) |
 | Deletion fact | One successful delete fact for the target (not in the code yet — HIL-2730) |
 
 Check cleanup after a normal run and after a run that fails after creating

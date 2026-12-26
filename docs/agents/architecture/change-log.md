@@ -144,7 +144,7 @@ One action has one receipt: who is at the keyboard, on whose behalf, the session
 the channel, the action, the agent, the source and the time. The framework
 creates it in the process executing the action, before the handler or migration
 SQL file; creation is not handed to the journal agent. The receipt collection
-creates the row during that action, on the web, agent, CLI, cron and migration
+creates the row during that action, on the web, agent, CLI, cron, MCP and migration
 channels. `JournalReceiptScope` writes no journal-row SQL of its own. It calls
 the receipt actions `createReceipt`, `adjustHandovers`, `deleteIfEmpty` and
 `deleteEmptyMigrationReceipt`.
@@ -171,7 +171,7 @@ answer: `Session::userAtKeyboard()` in
 | `agent` | Empty, shown as “System” | The initiating agent; the actual writer after handover | The initiating agent's id | Explicit `JournalReceiptScope::run()` around one autonomous operation |
 | `cli` | Empty | The executing agent | The command's name and its declared address fields; never a value it was given | `WorkerManager` around the agent's `onSignalCommand()` |
 | `cron` | Empty | The initiating agent; the actual writer after handover | The rule name and its schedule expression | Worker CRON dispatch and explicit scopes around local scheduled work |
-| `mcp` | The person | The writing agent | The tool | Outside phase 1 of the journal. See [Site MCP](site-mcp.md#the-change-receipt) (not in the code yet — HIL-2729) |
+| `mcp` | The person, or empty for a guest | The operation's executor; the actual writer after handover | `tool` and the operation's name, or `tool run_change` / `tool run_delete` when it went through that runner | `McpOperationDelivery` around one admitted change or deletion. See [Site MCP](site-mcp.md#the-change-receipt) |
 
 The CLI command channel has no person by design; see
 [Who may call a command — nobody is asked](command-server.md#who-may-call-a-command--nobody-is-asked).
@@ -2258,7 +2258,7 @@ the live cross-node observation is in [The Demo Triggers](#the-demo-triggers).
 - Archive, retention, and the Archive screen — phase 2, [The Archive](#the-archive).
 - Custom project triggers, their column mode and the demo triggers — phase 2,
   [Custom Project Triggers](#custom-project-triggers).
-- The [Site MCP change receipt](site-mcp.md#the-change-receipt) (not in the code yet — HIL-2729).
+- The [Site MCP change receipt](site-mcp.md#the-change-receipt) — added after phase 1.
 - A field's history in the edit modal and “what this person changed” on the
   account card — later, separate work.
 - The account access log — [access-log.md](access-log.md).

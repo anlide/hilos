@@ -66,6 +66,18 @@ final readonly class JournalReceiptData
     }
 
     /**
+     * @param ?int $actorUserId Person the call acts for, or null for a guest
+     * @param string $action Name of the operation that is performed
+     * @param string $agent Agent that performs it
+     * @param string $tool Name the client called: the operation itself, or the runner it went through
+     * @return self Attribution of one MCP change or deletion, without its arguments and result
+     */
+    public static function mcp(?int $actorUserId, string $action, string $agent, string $tool): self
+    {
+        return new self($actorUserId, null, null, 'mcp', $action, $agent, 'tool ' . $tool);
+    }
+
+    /**
      * @param string $direction Migration direction, up or down
      * @param int $index Migration number
      * @param string $file Exact SQL file path

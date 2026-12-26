@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Hilos\Mcp;
 
+use Closure;
 use Hilos\Constants\HilosAgentType;
 use Hilos\Constants\HilosSignalConstants;
 use Hilos\Core\Agent\AbstractAgent;
@@ -13,6 +14,8 @@ use Hilos\Core\Exception\InvalidArgumentException;
 use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\Core\Router\SignalSource;
 use Hilos\Core\Router\SignalSourceInterface;
+use Hilos\Database\ChangeLog\JournalReceiptData;
+use Hilos\Database\ChangeLog\JournalReceiptScope;
 use Hilos\Hilos;
 use Hilos\HilosException;
 use Hilos\Mcp\DTO\McpOperationReplySignalData;
@@ -28,7 +31,8 @@ use Throwable;
  *
  * The server's verdict does not travel with the call: it is admitted again here, with the rights the
  * caller has now, right before the operation runs. The one reply tells a call that did not run from
- * one that may have.
+ * one that may have. A change or a deletion runs under one journal receipt, which the reply does not
+ * carry.
  */
 final class McpOperationDelivery
 {
@@ -68,7 +72,8 @@ final class McpOperationDelivery
 
     /**
      * Admits and executes the call under separate guards: the same failure means that nothing ran
-     * before the operation starts, and that nobody can tell afterwards.
+     * before the executor is entered, and that nobody can tell afterwards. A receipt that cannot be
+     * opened is a failure before it.
      *
      * @param McpOperationRequestSignalData $call Call to execute
      * @param McpOperationCatalog $catalog Operations of the installation
@@ -88,18 +93,39 @@ final class McpOperationDelivery
         } catch (McpCallRefusedException $refusal) {
             return McpOperationReplySignalData::refused($call->correlationId, $call->operation, $refusal);
         } catch (Throwable $failure) {
-            Logger::logAgentError($agentId, "MCP operation #{$call->correlationId} did not run: " . $failure::class);
-
-            return McpOperationReplySignalData::notDelivered($call->correlationId, $call->operation);
+            return self::notRun($call, $agentId, $failure);
         }
 
+        $entered = false;
+        $perform = static function () use ($executor, $admitted, &$entered): McpOperationResult {
+            $entered = true;
+
+            return $executor->executeMcp($admitted);
+        };
         try {
-            return self::execute($call, $admitted, $executor);
+            return self::execute($call, $admitted, $agentId, $perform);
         } catch (Throwable $failure) {
+            if (!$entered) {
+                return self::notRun($call, $agentId, $failure);
+            }
             Logger::logAgentError($agentId, "MCP operation #{$call->correlationId} failed after it started: " . $failure::class);
 
             return McpOperationReplySignalData::unknown($call->correlationId, $call->operation);
         }
+    }
+
+    /**
+     * @param McpOperationRequestSignalData $call Call whose operation was not entered
+     * @param string $agentId Id of the executor for the journal
+     * @param Throwable $failure What stopped the call
+     * @return McpOperationReplySignalData Reply that nothing ran
+     * @throws InvalidFormatException Never: the reply is filled for its status
+     */
+    private static function notRun(McpOperationRequestSignalData $call, string $agentId, Throwable $failure): McpOperationReplySignalData
+    {
+        Logger::logAgentError($agentId, "MCP operation #{$call->correlationId} did not run: " . $failure::class);
+
+        return McpOperationReplySignalData::notDelivered($call->correlationId, $call->operation);
     }
 
     /**
@@ -122,20 +148,36 @@ final class McpOperationDelivery
     }
 
     /**
+     * Opens a receipt for a change or a deletion. A read has none, and a call that came under a receipt
+     * goes on under that one.
+     *
      * @param McpOperationRequestSignalData $call Call to answer
      * @param McpAdmittedCall $admitted The same call, admitted
-     * @param McpOperationExecutor $executor Agent that executes the operation
+     * @param string $agentId Id of the executor for the receipt
+     * @param Closure(): McpOperationResult $perform Enters the executor with the admitted call
      * @return McpOperationReplySignalData Result, or the refusal of the operation itself
-     * @throws HilosException When the operation fails
+     * @throws HilosException When the receipt cannot be opened or the operation fails
      * @throws JsonException When the result cannot be written as JSON
      */
     private static function execute(
         McpOperationRequestSignalData $call,
         McpAdmittedCall $admitted,
-        McpOperationExecutor $executor,
+        string $agentId,
+        Closure $perform,
     ): McpOperationReplySignalData {
+        $operation = $admitted->operation;
         try {
-            $result = $executor->executeMcp($admitted);
+            $result = $operation->level === McpLevel::READ || JournalReceiptScope::currentId() !== null
+                ? $perform()
+                : JournalReceiptScope::run(
+                    JournalReceiptData::mcp(
+                        $admitted->caller->userId,
+                        $operation->name,
+                        $agentId,
+                        $call->runLevel === null ? $operation->name : "run_{$call->runLevel->value}",
+                    ),
+                    $perform,
+                );
         } catch (McpCallRefusedException $refusal) {
             return McpOperationReplySignalData::refused($call->correlationId, $call->operation, $refusal);
         }

@@ -7,6 +7,7 @@ namespace Hilos\Tests\Fixtures\Mcp;
 use Closure;
 use Hilos\Core\Agent\AbstractAgent;
 use Hilos\Core\TruthSource\TruthSourceOperation;
+use Hilos\Database\ChangeLog\JournalReceiptScope;
 use Hilos\Hilos;
 use Hilos\Mcp\Exception\McpCallRefusedException;
 use Hilos\Mcp\McpAdmittedCall;
@@ -35,6 +36,9 @@ final class McpWriteFixtureAgent extends AbstractAgent implements McpOperationEx
 
     /** @var list<McpAdmittedCall> Calls that entered {@see executeMcp()}, oldest first */
     public private(set) array $calls = [];
+
+    /** @var list<?int> Journal receipt open at the entrance of each of those calls, or null where there was none */
+    public private(set) array $receiptIds = [];
 
     /** @var ?Closure(): void What happens inside a call right after it wrote, or null for nothing */
     public ?Closure $afterWrite = null;
@@ -92,6 +96,7 @@ final class McpWriteFixtureAgent extends AbstractAgent implements McpOperationEx
     public function executeMcp(McpAdmittedCall $call): McpOperationResult
     {
         $this->calls[] = $call;
+        $this->receiptIds[] = JournalReceiptScope::currentId();
         $arguments = $call->arguments;
         $value = match ($call->operation->name) {
             McpWriteFixtureHilos::FIND => $this->find($arguments['label']),

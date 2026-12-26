@@ -22,7 +22,9 @@ use Hilos\Core\Router\SignalDataInterface;
 use Hilos\Core\Router\SignalName;
 use Hilos\Core\Router\SignalSource;
 use Hilos\Core\Router\SignalType;
+use Hilos\Database\ChangeLog\ChangeLogDatabase;
 use Hilos\Database\Context\HilosDbContext;
+use Hilos\Database\Database;
 use Hilos\Database\DatabaseException;
 use Hilos\Hilos;
 use Hilos\Mcp\DTO\McpOperationReplySignalData;
@@ -48,6 +50,7 @@ use Hilos\Socket\Worker\DTO\WorkerAgentMessageDTO;
 use Hilos\Socket\Worker\DTO\WorkerAgentSignalOutcomeDTO;
 use Hilos\Socket\Worker\WorkerDaemonClient;
 use Hilos\Socket\Worker\WorkerDTO;
+use Hilos\Tests\Fixtures\DatabaseFixtureScope;
 use Hilos\Tests\Fixtures\Mcp\McpDeliveryFixtureExecutor;
 use Hilos\Tests\Fixtures\Mcp\McpDeliveryFixtureHilos;
 use Hilos\Tests\Fixtures\Mcp\McpDeliveryFixtureNoteAgent;
@@ -359,6 +362,30 @@ final class McpOperationWorkerTest extends TestCase
         );
         self::assertSame(1, $note->entries);
         $this->assertJournal(McpDeliveryFixtureNoteAgent::AGENT_TYPE, 'failed after it started: ' . DatabaseException::class);
+    }
+
+    public function testAChangeWhoseReceiptCannotBeOpenedDoesNotRun(): void
+    {
+        $worker = new McpDeliveryWorker(McpDeliveryFixtureNoteAgent::AGENT_TYPE);
+        $note = self::executor($worker, McpDeliveryFixtureNoteAgent::AGENT_TYPE);
+        $call = self::noteCall();
+
+        // The journal is configured, and this process has no collection to write its receipt with.
+        DatabaseFixtureScope::run(static function () use ($worker, $call): void {
+            Database::configure(database: 'mcp_worker');
+            Database::configure(index: ChangeLogDatabase::CONNECTION_INDEX, database: ChangeLogDatabase::configuredName());
+            self::assertReply(
+                McpOperationReplySignalData::notDelivered($call->correlationId, $call->operation),
+                McpDeliveryFixtureNoteAgent::AGENT_TYPE,
+                $worker->receive(self::fromServer($call)),
+            );
+        });
+        self::assertSame(0, $note->entries);
+        $this->assertJournal(McpDeliveryFixtureNoteAgent::AGENT_TYPE, 'did not run: ' . DatabaseException::class);
+
+        $performed = self::assertAnswered(McpDeliveryFixtureNoteAgent::AGENT_TYPE, $worker->receive(self::fromServer($call)));
+        self::assertSame(McpOperationReplyStatus::OK, $performed->status);
+        self::assertSame(1, $note->entries);
     }
 
     /** @return iterable<string, array{Closure(): McpOperationResult, McpOperationReplyStatus, 2?: ?string}> Work, status and journaled failure */
