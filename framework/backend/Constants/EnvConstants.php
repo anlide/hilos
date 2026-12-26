@@ -831,13 +831,6 @@ enum EnvConstants
      */
     case HILOS_WEBAUTHN_RP_NAME;
 
-    /**
-     * @var string Comma-separated list of allowed ceremony origins (scheme://host[:port]),
-     * e.g. "https://example.com,https://www.example.com". clientDataJSON.origin must match
-     * one entry exactly. Default "http://localhost" for the dev stack.
-     */
-    case HILOS_WEBAUTHN_ORIGIN;
-
     /** @var string Seconds a WebAuthn challenge stays valid before it expires. Default 300 (5m). */
     case HILOS_WEBAUTHN_CHALLENGE_TTL_SEC;
 

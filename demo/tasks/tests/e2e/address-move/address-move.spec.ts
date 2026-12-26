@@ -1,29 +1,76 @@
+import { createHash } from 'node:crypto'
+import { once } from 'node:events'
+import { connect } from 'node:tls'
 import type { Page } from '@playwright/test'
 import { test as base, expect } from '../test.js'
 
 import {
+  PASSWORD,
+  addVirtualAuthenticator,
   addressMoveFixtures,
   type AddressMove,
+  cleanupFixtures,
   clickSubmit,
+  createTestUser,
   gotoPage,
+  logout,
   signInAs,
   signUpAs,
+  type TestCleanup,
   typeInto,
   uniqueEmail,
 } from '../../../../../framework/frontend/e2e/index.js'
+import { resolveHilosPath } from '../../../../../framework/frontend/core/src/routing/hilosAdmin.js'
+import { HilosPages } from '../../../../../framework/frontend/core/src/routing/hilosPages.js'
 import { readMagicLinkUrl } from '../../../../../framework/frontend/scripts/mail.mjs'
+import { standAddresses } from '../../../../../framework/frontend/scripts/standAddresses.mjs'
 import { declareOAuthAccount } from '../../../../../framework/frontend/scripts/standOAuth.mjs'
 import { seedTestUser } from '../../../../../framework/frontend/scripts/testUser.mjs'
 
 // An installation moves to another primary address: the first entry of
 // HILOS_ORIGINS changes, the daemon restarts, and the former address stays one of
-// the installation's. People keep their accounts, a provider brings them back to
+// the installation's. A passkey and a provider reopen the same accounts on
 // the new address, and letters name it wherever they were ordered. The daemon is
 // recreated twice on the way, so this runs in a cycle of its own
 // (playwright.address-move.config.ts).
 
-const test = base.extend<{ addressMove: AddressMove }>({
+const test = base.extend<{ addressMove: AddressMove; cleanup: TestCleanup }>({
   addressMove: addressMoveFixtures,
+  cleanup: cleanupFixtures,
+})
+
+// Chromium fetches /.well-known/webauthn outside the page's context, where
+// ignoreHTTPSErrors has no effect. Both addresses use the same test nginx.
+// Trust its self-signed key for this browser, including that internal request.
+test.use({
+  launchOptions: async ({ launchOptions }, use) => {
+    const { hostname, port } = new URL(standAddresses().primary)
+    const socket = connect({
+      host: hostname,
+      port: Number(port || 443),
+      servername: hostname,
+      rejectUnauthorized: false,
+    })
+    let pin: string
+    try {
+      await once(socket, 'secureConnect')
+      const certificate = socket.getPeerX509Certificate()
+      if (!certificate) throw new Error('Missing test nginx certificate')
+      pin = createHash('sha256')
+        .update(certificate.publicKey.export({ type: 'spki', format: 'der' }))
+        .digest('base64')
+    } finally {
+      socket.destroy()
+    }
+
+    await use({
+      ...launchOptions,
+      args: [
+        ...(launchOptions.args ?? []),
+        `--ignore-certificate-errors-spki-list=${pin}`,
+      ],
+    })
+  },
 })
 
 /**
@@ -52,6 +99,7 @@ async function signInLetterOrigin(
 test('people keep their accounts when the installation moves to another primary address', async ({
   addressMove,
   browser,
+  cleanup,
   page,
 }) => {
   // Measured at 24 s on a quiet box, 8 s of it in the two recreations of the
@@ -81,9 +129,52 @@ test('people keep their accounts when the installation moves to another primary 
     passwordHash: null,
   })
 
+  const keyContext = await browser.newContext({ ignoreHTTPSErrors: false })
+  cleanup.defer(() => keyContext.close())
+  const keyPage = await keyContext.newPage()
+  const keyOwner =
+    await test.step('another person adds a passkey on the original address and signs out', async () => {
+      await addVirtualAuthenticator(keyPage)
+      const user = await createTestUser(expect, keyPage)
+      await gotoPage(
+        expect,
+        keyPage,
+        resolveHilosPath(HilosPages.PROFILE_SIGN_IN),
+      )
+      await clickSubmit(expect, keyPage.getByTestId('profile-sign-in-add'))
+      await typeInto(keyPage.getByTestId('step-up-password'), PASSWORD)
+      await clickSubmit(
+        expect,
+        keyPage.getByTestId('profile-sign-in-add-step-up-confirm'),
+      )
+      await clickSubmit(expect, keyPage.getByTestId('profile-passkey-add'))
+      await expect(
+        keyPage.getByTestId('profile-sign-in-add-modal'),
+      ).toHaveCount(0)
+      await expect(keyPage.getByTestId('identity-passkey-added')).toBeVisible()
+      const origin = new URL(keyPage.url()).origin
+      await logout(expect, keyPage)
+
+      return { name: user.name, origin }
+    })
+
   const { primary, former } =
     await test.step('the installation moves to another primary address', () =>
       addressMove.move())
+
+  await test.step('the original passkey opens the same profile on the new primary address', async () => {
+    expect(keyOwner.origin).toBe(former)
+    const profile = primary + resolveHilosPath(HilosPages.PROFILE)
+    await gotoPage(expect, keyPage, profile)
+    await expect(keyPage.getByTestId('auth-surface')).toBeVisible()
+    await expect(keyPage).toHaveURL(profile)
+    await expect(keyPage.getByTestId('auth-identifier')).toHaveValue('')
+    await keyPage.getByTestId('auth-icon-passkey').click()
+    await expect(keyPage.getByTestId('auth-surface')).toHaveCount(0)
+    await expect(keyPage.getByTestId('profile-name')).toBeVisible()
+    await expect(keyPage.getByTestId('profile-name')).toHaveText(keyOwner.name)
+    await expect(keyPage).toHaveURL(profile)
+  })
 
   await test.step('the provider signs the same person in on the new primary address', async () => {
     await gotoPage(expect, page, `${primary}/profile`)
@@ -95,7 +186,9 @@ test('people keep their accounts when the installation moves to another primary 
     expect(new URL(page.url()).origin).toBe(primary)
   })
 
-  const guest = await (await browser.newContext()).newPage()
+  const guestContext = await browser.newContext()
+  cleanup.defer(() => guestContext.close())
+  const guest = await guestContext.newPage()
 
   await test.step('a letter ordered on the former address leads to the new primary one', async () => {
     expect(await signInLetterOrigin(guest, former, email)).toBe(primary)

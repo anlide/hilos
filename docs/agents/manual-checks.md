@@ -32,8 +32,8 @@ The ceremony has three layers:
 
 - **Request:** `framework/frontend/e2e/passkeyCreation.ts` records what the page
   hands to `navigator.credentials.create` and judges its algorithms against the
-  promised platform table. `demo/chat/tests/e2e/tests/passkey.spec.ts` uses it for
-  both creation paths: adding a key in the profile and starting an account on a key.
+  promised platform table. The [Tasks passkey tests](../../demo/tasks/tests/e2e/tests/passkey.spec.ts)
+  use it both to add a key in the profile and to start an account on a key.
 - **Outcome:** `framework/frontend/core/test/auth/passkeyCeremony.test.ts`
   covers the browser-result/error interpretation. The full key path for each
   declared algorithm — enrollment, stored database row, assertion — is covered
@@ -54,22 +54,24 @@ Paths that touch this surface:
 - `framework/frontend/core/src/auth/passkey.ts`
 - `framework/frontend/core/src/auth/passkeyCeremony.ts`
 - `framework/frontend/core/src/auth/stepUp.ts`
-- `HILOS_WEBAUTHN_*` settings in `framework/backend/Environment/EnvCatalogStub.php`
+- `HILOS_ORIGINS` and `HILOS_WEBAUTHN_*` in `framework/backend/Environment/EnvCatalogStub.php`
 
 ### Before the manual run
 
-The passkey domain (the RP id) is not a setting. The installation records the
-host of the first `HILOS_ORIGINS` entry in its database and keeps it
-([how it is recorded](../new-project/installation-addresses.md#passkeys-webauthn)),
-so open the stand at that host. Set `HILOS_WEBAUTHN_ORIGIN` to the exact origin
-the browser opens (`scheme://host:port`). Its default is `http://localhost`; a
-different port needs its matching origin, or the ceremony fails on origin
-validation.
+Include every browser address you will use in `HILOS_ORIGINS`, including
+language addresses and any localhost address. The browser's origin must match
+a canonical entry exactly, including the scheme and any non-default port.
 
-On a stand that has already recorded a domain, changing `HILOS_ORIGINS` does not
-change it. A check from a phone over an HTTPS address fails on a database that
-recorded `localhost`: it needs an installation whose database recorded the host
-of that address, such as a new one started with that address first in the list.
+Check the [recorded passkey domain](../new-project/installation-addresses.md#passkeys-webauthn)
+(`rpId`). A new stand records the host of the first entry and keeps it when
+the list changes. For a phone check, start a fresh stand with the phone's
+reachable HTTPS address first if the existing stand recorded `localhost`.
+
+For a move to an unrelated domain, enroll a key before the move and keep the
+same database and environment. Verify that `https://<rpId>/.well-known/webauthn`
+returns the updated list without a session. In a client supporting Related
+Origin Requests, repeat item 3 at the new address with the original key.
+Record separately whether it opened the same account without re-enrollment.
 
 A passkey works only at a secure address: HTTPS with a domain the device trusts,
 or localhost. The local stand publishes its ports only on the machine it runs

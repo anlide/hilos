@@ -7,6 +7,4 @@ services:
   tasks-daemon-test:
     environment:
       - HILOS_ORIGINS=https://tasks.test,https://tasks-nginx-test
-      # Every address a passkey may be used on: both, while an installation moves.
-      - HILOS_WEBAUTHN_ORIGIN=https://tasks.test,https://tasks-nginx-test
       - OAUTH_REDIRECT_URI=https://tasks.test/auth/callback

@@ -7,6 +7,7 @@ namespace Hilos\Auth\WebAuthn;
 use Hilos\Auth\AuthenticatorName;
 use Hilos\Constants\EnvConstants;
 use Hilos\Environment\Exception\EnvException;
+use Hilos\Environment\InstallationOrigins;
 use Hilos\Hilos;
 use Hilos\HilosException;
 
@@ -19,9 +20,9 @@ use Hilos\HilosException;
  * and the user-verification / timeout hints echoed into the client publicKey
  * options. The Relying Party name (`rpName`) comes from {@see AuthenticatorName}
  * and outside production carries the environment. The Relying Party id (`rpId`)
- * is the domain recorded in the database ({@see WebAuthnRpIdResolver}); the other
- * values come from env (`HILOS_WEBAUTHN_*`). {@see fromEnv()} puts them together;
- * tests build one directly.
+ * is the domain recorded in the database ({@see WebAuthnRpIdResolver}). The
+ * allowed origins follow the current `HILOS_ORIGINS` list even when the
+ * installation moves away from that domain.
  * `challengeSecret` is env-only and never synced to a client.
  */
 final readonly class WebAuthnConfig
@@ -51,16 +52,11 @@ final readonly class WebAuthnConfig
     }
 
     /**
-     * Builds the configuration from the recorded Relying Party id and the `HILOS_WEBAUTHN_*` environment values.
-     *
-     * Reads only: an id not recorded yet is answered as the users library will record it, and is not written here.
-     *
-     * The origin list is the comma-separated `HILOS_WEBAUTHN_ORIGIN` split and
-     * trimmed, dropping empties so a trailing comma cannot admit a blank origin.
+     * Reads the Relying Party id without writing it, using the same resolution as the users library.
+     * Only the installation's configured origins are canonicalized. The browser's origin must match exactly.
      *
      * @return self Resolved configuration
-     * @throws EnvException When a WebAuthn env value is missing from the catalog or has the wrong type, or the
-     *     installation's own address or environment cannot be read
+     * @throws EnvException When the WebAuthn settings, installation origins or environment are missing or invalid
      * @throws HilosException When the recorded Relying Party id cannot be read
      */
     public static function fromEnv(): self
@@ -68,7 +64,7 @@ final readonly class WebAuthnConfig
         return new self(
             WebAuthnRpIdResolver::resolveFromEnv(),
             AuthenticatorName::fromEnv(),
-            self::parseOrigins(Hilos::$env[EnvConstants::HILOS_WEBAUTHN_ORIGIN]->string()),
+            InstallationOrigins::fromEnv()->origins(),
             Hilos::$env[EnvConstants::HILOS_WEBAUTHN_CHALLENGE_TTL_SEC]->int(),
             Hilos::$env[EnvConstants::HILOS_WEBAUTHN_USER_VERIFICATION]->string(),
             Hilos::$env[EnvConstants::HILOS_WEBAUTHN_TIMEOUT_MS]->int(),
@@ -105,14 +101,5 @@ final readonly class WebAuthnConfig
     public function requiresUserVerification(): bool
     {
         return $this->userVerification === self::USER_VERIFICATION_REQUIRED;
-    }
-
-    /**
-     * @param string $csv Comma-separated origin list
-     * @return list<string> Trimmed, non-empty origins
-     */
-    private static function parseOrigins(string $csv): array
-    {
-        return array_values(array_filter(array_map('trim', explode(',', $csv)), static fn (string $o): bool => $o !== ''));
     }
 }

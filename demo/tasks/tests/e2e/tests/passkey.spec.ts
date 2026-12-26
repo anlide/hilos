@@ -24,6 +24,8 @@ import {
 } from '../helpers/session.js'
 import { readRegisterCode } from '../../../../../framework/frontend/scripts/mail.mjs'
 
+// spec-owner: demo — Tasks owns the profile and sign-in surfaces in this passkey flow.
+
 // Passkey (WebAuthn) e2e (HIL-284): the register -> login round-trip driven
 // through the live daemon and built frontend, with a CDP virtual authenticator
 // standing in for a real platform authenticator. It exercises the two ceremonies
@@ -39,12 +41,10 @@ import { readRegisterCode } from '../../../../../framework/frontend/scripts/mail
 // The virtual authenticator (ctap2/internal, resident key, user-verified) is
 // attached over CDP and auto-approves presence/UV, so the ceremony completes with
 // no OS prompt. The crypto itself is unit-covered (framework Auth/WebAuthn); this
-// file is the UI-driven cross-surface flow. It relies on the daemon's RP id and
-// HILOS_WEBAUTHN_ORIGIN matching the e2e host (tasks-nginx-test): the RP id is the
-// host of the first HILOS_ORIGINS entry in demo/tasks/docker/test-origins.env, the
-// origin is set in demo/tasks/docker/docker-compose.test.yml. The authenticator
-// scopes the credential to the RP id and the server matches clientDataJSON's
-// origin exactly, so a mismatch fails the ceremony before its assertion is accepted.
+// file is the UI-driven cross-surface flow. It relies on the saved RP id from the
+// first HILOS_ORIGINS entry in demo/tasks/docker/test-origins.env and the server's
+// exact match of clientDataJSON.origin against HILOS_ORIGINS. A mismatch fails
+// the ceremony before its assertion is accepted.
 //
 // CDP cannot vary the authenticator's algorithms or show an OS chooser. All
 // creation legs judge the actual request against the promised platform table

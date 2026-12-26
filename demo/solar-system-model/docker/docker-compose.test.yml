@@ -201,14 +201,6 @@ services:
       - MAIL_SMTP_SECURITY=none
       - MAIL_FROM_ADDRESS=notifications@solar-system-model.test
       - MAIL_FROM_NAME=Hilos Solar System Model
-      # WebAuthn / passkey (HIL-284): the runner reaches the app as
-      # https://solar-system-model-nginx-test, so the browser scopes a device key
-      # to that host and sends that origin in clientDataJSON; the daemon matches
-      # both exactly. Nothing pins the Relying Party id: it is the host of the
-      # first HILOS_ORIGINS entry in test-origins.env, recorded in the database
-      # when the daemon first starts on it (HIL-2819). The allowed origin is still
-      # set here, because its default (http://localhost) rejects the runner.
-      - HILOS_WEBAUTHN_ORIGIN=https://solar-system-model-nginx-test
       - HILOS_WEBAUTHN_CHALLENGE_SECRET=e2e-webauthn-challenge-secret
       # OAuth (HIL-924): the stand's own provider emulator, which the presets are pointed
       # at as a base - each builds <base>/<github|google>/authorize|token|userinfo from it.

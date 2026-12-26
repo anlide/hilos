@@ -119,7 +119,7 @@ final class PasskeyRegistrationIntegrationTest extends HilosSessionIntegrationTe
     /** Challenge secret the options are signed with here; the stand's env leaves it empty. */
     private const string CHALLENGE_SECRET = 'passkey-registration-test-secret';
 
-    /** Origin the ceremony runs on - the env catalog's default, the one the verifier allows. */
+    /** Browser origin listed in HILOS_ORIGINS by framework/tests/phpunit.xml. */
     private const string ORIGIN = 'http://localhost';
 
     /** Addresses of the installation in the cases about the passkey domain, and the domain the first one gives. */
@@ -713,16 +713,17 @@ final class PasskeyRegistrationIntegrationTest extends HilosSessionIntegrationTe
     }
 
     /**
-     * A fresh installation records the host of its first address on the library's start, and runs all four ceremonies under it.
+     * A fresh installation records the first host on library startup and keeps it across browser origins.
      *
-     * The options name the domain to the browser; the confirmations accept a key only when its
-     * authenticator data carry SHA-256 of the same domain.
+     * The browser registers on the primary address, then signs in and adds a second key on a
+     * language address. Only the browser changes address. The installation keeps the full list.
      *
      * @throws HilosException When a command or a lookup fails
      */
     public function testAFreshInstallationRunsEveryCeremonyUnderTheHostOfItsFirstAddress(): void
     {
-        $this->serveAt(self::OLD_ORIGIN . ',' . self::NEW_ORIGIN, self::OLD_ORIGIN);
+        $languageOrigin = 'https://pl.old.example.org:8443';
+        $this->serveAt(self::OLD_ORIGIN . ',' . $languageOrigin . ',https://old.example.org:8443', self::OLD_ORIGIN);
         self::assertSame([], self::domainRows());
 
         $this->library->onStart();
@@ -732,6 +733,8 @@ final class PasskeyRegistrationIntegrationTest extends HilosSessionIntegrationTe
         $credentialId = random_bytes(20);
         self::assertSame(self::OLD_DOMAIN, $this->registerKey($vectors, $credentialId)->publicKeyOptions['rp']['id']);
         $userId = $this->theOnlyUser();
+
+        $this->origin = $languageOrigin;
         self::assertSame(self::OLD_DOMAIN, $this->assertSignsIn($vectors, $credentialId, $userId)->publicKeyOptions['rpId']);
 
         Hilos::$db->sessions->findByToken(self::SESSION_TOKEN)?->actions->bindUser($userId);
@@ -761,6 +764,7 @@ final class PasskeyRegistrationIntegrationTest extends HilosSessionIntegrationTe
         ));
         $added = $this->queuedAsk(HilosSignalConstants::HILOS_USER_IDENTITY_ADD);
         self::assertInstanceOf(UserIdentityAddSignalData::class, $added, 'The second key passed its check');
+        self::assertSame($userId, $added->userId);
         self::assertInstanceOf(PasskeyIdentityAddData::class, $added->identity);
         self::assertSame(Base64Url::encode($secondId), $added->identity->credentialId);
     }
@@ -779,6 +783,11 @@ final class PasskeyRegistrationIntegrationTest extends HilosSessionIntegrationTe
         $vectors = new WebAuthnTestVectors(self::OLD_DOMAIN);
         $credentialId = random_bytes(20);
         $this->registerKey($vectors, $credentialId);
+        $userId = $this->theOnlyUser();
+        $before = Hilos::$db->passkeyCredentials->listByUser($userId);
+        self::assertCount(1, $before);
+        $passkeyId = $before[0]->id;
+        $identityId = $before[0]->identityId;
 
         $this->serveAt(self::NEW_ORIGIN, self::NEW_ORIGIN);
         Hilos::$db->forgetLoadedDataForTest();
@@ -786,8 +795,16 @@ final class PasskeyRegistrationIntegrationTest extends HilosSessionIntegrationTe
         $this->restartLibrary();
 
         $this->assertDomainOnRecord(self::OLD_DOMAIN);
-        $options = $this->assertSignsIn($vectors, $credentialId, $this->theOnlyUser());
+        $config = WebAuthnConfig::fromEnv();
+        self::assertSame([self::NEW_ORIGIN], $config->origins);
+        self::assertFalse($config->isAllowedOrigin(self::OLD_ORIGIN));
+        $options = $this->assertSignsIn($vectors, $credentialId, $userId);
         self::assertSame(self::OLD_DOMAIN, $options->publicKeyOptions['rpId']);
+        self::assertSame($userId, $this->theOnlyUser());
+        $after = Hilos::$db->passkeyCredentials->listByUser($userId);
+        self::assertCount(1, $after);
+        self::assertSame($passkeyId, $after[0]->id);
+        self::assertSame($identityId, $after[0]->identityId);
         $this->assertDomainOnRecord(self::OLD_DOMAIN);
     }
 
@@ -1008,7 +1025,7 @@ final class PasskeyRegistrationIntegrationTest extends HilosSessionIntegrationTe
     }
 
     /**
-     * Names the installation's public address, and opens it in the browser.
+     * Configures the installation's addresses and chooses the origin the browser reports in clientDataJSON.
      *
      * @param string $origins Value of HILOS_ORIGINS
      * @param string $opened The one of them the browser has open
@@ -1016,7 +1033,6 @@ final class PasskeyRegistrationIntegrationTest extends HilosSessionIntegrationTe
     private function serveAt(string $origins, string $opened): void
     {
         putenv(EnvConstants::HILOS_ORIGINS->name . '=' . $origins);
-        putenv(EnvConstants::HILOS_WEBAUTHN_ORIGIN->name . '=' . $opened);
         $this->origin = $opened;
     }
 

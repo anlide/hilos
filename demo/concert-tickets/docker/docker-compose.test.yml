@@ -207,14 +207,6 @@ services:
       - MAIL_SMTP_SECURITY=none
       - MAIL_FROM_ADDRESS=notifications@concert-tickets.test
       - MAIL_FROM_NAME=Hilos Concert Tickets
-      # WebAuthn / passkey (HIL-284): the runner reaches the app as
-      # https://concert-tickets-nginx-test, so the browser scopes a device key to
-      # that host and sends that origin in clientDataJSON; the daemon matches both
-      # exactly. Nothing pins the Relying Party id: it is the host of the first
-      # HILOS_ORIGINS entry in test-origins.env, recorded in the database when the
-      # daemon first starts on it (HIL-2819). The allowed origin is still set
-      # here, because its default (http://localhost) rejects the runner.
-      - HILOS_WEBAUTHN_ORIGIN=https://concert-tickets-nginx-test
       - HILOS_WEBAUTHN_CHALLENGE_SECRET=e2e-webauthn-challenge-secret
       # SMS (HIL-653): a non-empty endpoint is what selects the generic HTTP
       # provider over the stub, so the daemon really posts the message and the
