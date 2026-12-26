@@ -427,10 +427,9 @@ and provide compatible anonymization in the same schema change.
 
 The collector omits bodies from new actions and signals without rewriting
 older rows. Leave missing data unknown in existing rows and pending files
-across the upgrade (not in the code yet — HIL-2674). For example, if a file
-from the previous build contains one sessionless request without an IP,
-loading it and retrying it leaves one row with the address still unknown
-(not in the code yet — HIL-2674).
+across the upgrade. For example, if a file from the previous build contains
+one sessionless request without an IP, loading it and retrying it leaves one
+row with the address still unknown.
 This example does not imply support for arbitrary older formats.
 
 ## The Records
