@@ -259,13 +259,19 @@ source values become `null` independently, without truncation. An entry with
 all six source fields `null` is valid. Extra frame fields do not enter the
 journal.
 
-`HilosConnection.sendAnalyticsEntry()` is the manual sender. It sends only when
+`HilosConnection.sendAnalyticsEntry()` is the sender. It sends only when
 the current socket's welcome enabled analytics and the common socket send path
 accepts the frame. A return value of `true` means the frame was handed to the
 socket. Delivery and journal recording are unconfirmed. There is no send
-queue for the entry. Capturing the original transition before the application
-replaces the URL, generating the key and automatically retrying after reconnect
-remain future work (not in the code yet — HIL-2669).
+queue for the entry.
+
+`bootHilos` calls the sender for the arrival the document was loaded by. The
+source is read and the key generated once, on the first welcome, and only when
+that welcome enables analytics and protected mode is not active. Each later
+socket whose welcome enables analytics is given the same key and fields once.
+A repeated welcome on one socket adds nothing. Which loads are arrivals and how
+long one is kept:
+[Following a link from an email](../architecture/analytics.md#1-following-a-link-from-an-email).
 
 ### Discriminated-union parsing (layered)
 

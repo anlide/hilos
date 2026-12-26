@@ -1,18 +1,32 @@
 import { expectBreadcrumbLabels } from './breadcrumb.js'
-import type { Expect, Locator, Page } from '@playwright/test'
+import type { Expect, Locator, Page, WebSocket } from '@playwright/test'
 import {
   AUTH_ACTION_COMPLETE_REGISTRATION,
   AUTH_ACTION_DISMISS_SESSION_ACK,
 } from '../core/src/auth/authProtocol.js'
+import { parseSignalValue } from '../core/src/base/index.js'
+import {
+  FIELD_ENTRY_KEY,
+  FIELD_TYPE,
+  SIGNAL_TYPE_ANALYTICS_ENTRY,
+} from '../core/src/protocol/constants.js'
 import { resolveHilosPath } from '../core/src/routing/hilosAdmin.js'
 import { HilosPages } from '../core/src/routing/hilosPages.js'
+import {
+  countAnalyticsBrowserEntries,
+  type AnalyticsBrowserEntrySource,
+} from '../scripts/analyticsBrowserEntry.mjs'
 import { deliveryObject, type DeliveryFrameLog } from './deliveryFrames.js'
 import {
   expectReaderMillisecondMoment,
   readerMillisecondMoment,
 } from './moments.js'
 import { shownByTestId } from './table.js'
-import { watchSocketFrames, type SocketFrame } from './socket.js'
+import {
+  createSocketFrameReader,
+  watchSocketFrames,
+  type SocketFrame,
+} from './socket.js'
 
 /**
  * Analytics section checks all three kits must meet alike. Tests, their order
@@ -221,6 +235,220 @@ export async function waitAnalyticsBrowserSession(
     ).toBe(true)
   }
   return session
+}
+
+/** One application socket of a watched opening, as its arrival is judged. */
+interface AnalyticsEntrySocket {
+  /**
+   * Whether the socket's first welcome lets the arrival through: analytics
+   * enabled and no protected mode over this connection. Undefined before it.
+   */
+  readonly admitted: boolean | undefined
+  /** The arrival frames sent on the socket, with its verdict at that moment. */
+  readonly sent: readonly {
+    readonly admitted: boolean | undefined
+    readonly frame: Readonly<Record<string, unknown>>
+  }[]
+}
+
+/** The sockets of one opening of a page, in the order the page opened them. */
+export interface AnalyticsBrowserEntryLog {
+  readonly sockets: readonly AnalyticsEntrySocket[]
+  /** Stop observing and take every listener off. */
+  stop(): void
+}
+
+/**
+ * Keep the arrivals one opening of a page sends, socket by socket. Arm it before
+ * the navigation and stop it in `finally`: a second document in the same tab is
+ * an arrival of its own and would read here as a wrong key.
+ *
+ * The log keeps arrival frames and each welcome's verdict, nothing else. Other
+ * outgoing frames carry what the person types, a password among them, so they
+ * are dropped as they pass.
+ *
+ * @param page The page whose sockets are observed.
+ */
+export function watchAnalyticsBrowserEntries(
+  page: Page,
+): AnalyticsBrowserEntryLog {
+  const sockets: AnalyticsEntrySocket[] = []
+  const detach: (() => void)[] = []
+  const opened = (socket: WebSocket) => {
+    let admitted: boolean | undefined
+    const sent: AnalyticsEntrySocket['sent'][number][] = []
+    sockets.push({
+      get admitted() {
+        return admitted
+      },
+      sent,
+    })
+    const read = createSocketFrameReader(sockets.length)
+    const received = ({ payload }: { payload: string | Buffer }) => {
+      if (admitted !== undefined) return
+      for (const { wire } of read(payload)) {
+        const parsed = parseSignalValue(wire)
+        if (parsed.ok && parsed.signal.kind === 'handshake') {
+          const { analyticsEnabled, protectedMode } = parsed.signal
+          admitted = analyticsEnabled && !protectedMode.active
+          return
+        }
+      }
+    }
+    const sending = ({ payload }: { payload: string | Buffer }) => {
+      // The name first: neither a keepalive nor an upload chunk is JSON.
+      if (
+        typeof payload !== 'string' ||
+        !payload.includes(SIGNAL_TYPE_ANALYTICS_ENTRY)
+      ) {
+        return
+      }
+      const frame = deliveryObject(JSON.parse(payload))
+      if (frame[FIELD_TYPE] === SIGNAL_TYPE_ANALYTICS_ENTRY) {
+        sent.push({ admitted, frame })
+      }
+    }
+    socket.on('framereceived', received)
+    socket.on('framesent', sending)
+    detach.push(() => {
+      socket.off('framereceived', received)
+      socket.off('framesent', sending)
+    })
+  }
+  page.on('websocket', opened)
+
+  return {
+    sockets,
+    stop() {
+      page.off('websocket', opened)
+      for (const off of detach.splice(0)) off()
+    },
+  }
+}
+
+/**
+ * Read the key of every arrival sent so far, refusing what no waiting can mend:
+ * an arrival on a socket that was not let to send one, a second one on the same
+ * socket, a field that differs from the source, and a key of another arrival.
+ *
+ * A refusal names the socket and the fields, never their values.
+ *
+ * @param log The log {@link watchAnalyticsBrowserEntries} keeps.
+ * @param source The source the opened link names, written out by the spec.
+ * @returns One key per frame, so a repeat of one arrival repeats its key.
+ */
+function analyticsBrowserEntryKeys(
+  log: AnalyticsBrowserEntryLog,
+  source: AnalyticsBrowserEntrySource,
+): string[] {
+  const expected: Record<string, unknown> = {
+    [FIELD_TYPE]: SIGNAL_TYPE_ANALYTICS_ENTRY,
+    ...source,
+  }
+  const keys: string[] = []
+  for (const [index, { sent }] of log.sockets.entries()) {
+    const socket = `Socket ${index + 1}`
+    if (sent.length > 1) {
+      throw new Error(`${socket} sent ${sent.length} analytics arrivals`)
+    }
+    for (const { admitted, frame } of sent) {
+      if (admitted !== true) {
+        throw new Error(`${socket} sent an analytics arrival without admission`)
+      }
+      const { [FIELD_ENTRY_KEY]: key, ...fields } = frame
+      const wrong = [
+        ...new Set([...Object.keys(expected), ...Object.keys(fields)]),
+      ].filter((field) => fields[field] !== expected[field])
+      if (wrong.length > 0) {
+        throw new Error(
+          `${socket} sent an analytics arrival with wrong ${wrong.join(', ')}`,
+        )
+      }
+      if (typeof key !== 'string' || !/^[0-9a-f]{32}$/.test(key)) {
+        throw new Error(`${socket} sent an analytics arrival without a key`)
+      }
+      if (keys.length > 0 && keys[0] !== key) {
+        throw new Error(`${socket} sent the key of another analytics arrival`)
+      }
+      keys.push(key)
+    }
+  }
+
+  return keys
+}
+
+/**
+ * Wait until every admitted socket of the opening has sent its one arrival, all
+ * under one key and with exactly this source. A missing arrival runs the wait
+ * out; a wrong, repeated or uninvited one fails it at once.
+ *
+ * The welcomes say how many arrivals are owed, not the arrivals themselves, so a
+ * socket that skipped its own is not mistaken for one that was never admitted.
+ *
+ * @param expect The calling spec's Playwright expect.
+ * @param log The log {@link watchAnalyticsBrowserEntries} keeps.
+ * @param source The source the opened link names, written out by the spec.
+ * @param sockets How many admitted sockets the scenario has opened at least. A
+ *   reconnect it did not plan is allowed and owes its arrival like the others.
+ */
+export async function expectAnalyticsBrowserEntrySent(
+  expect: Expect,
+  log: AnalyticsBrowserEntryLog,
+  source: AnalyticsBrowserEntrySource,
+  sockets: number,
+): Promise<void> {
+  await expect
+    .poll(
+      () => {
+        analyticsBrowserEntryKeys(log, source)
+        const admitted = log.sockets.filter((socket) => socket.admitted)
+        return (
+          Math.max(0, sockets - admitted.length) +
+          admitted.filter(({ sent }) => sent.length === 0).length
+        )
+      },
+      {
+        message: `analytics arrivals still owed by ${sockets} or more admitted sockets`,
+      },
+    )
+    .toBe(0)
+}
+
+/**
+ * Wait on the real journal writer until the arrivals of one opening have become
+ * exactly one loaded entry with this source.
+ *
+ * The journal is rotated before each probe, so the writer loads what the node
+ * holds now. Only a successful zero is asked again: a refusal, an impossible
+ * reply or a wrong arrival seen meanwhile fails the wait at once. The sent
+ * arrivals are judged once more after the entry was found.
+ *
+ * @param expect The calling spec's Playwright expect.
+ * @param sendCommand The stand's command-channel request function; it carries
+ *   both the rotation and the probe.
+ * @param log The log {@link watchAnalyticsBrowserEntries} keeps.
+ * @param source The source the opened link names, written out by the spec.
+ * @param sockets How many admitted sockets the scenario has opened at least.
+ */
+export async function waitAnalyticsBrowserEntry(
+  expect: Expect,
+  sendCommand: SendCommand,
+  log: AnalyticsBrowserEntryLog,
+  source: AnalyticsBrowserEntrySource,
+  sockets: number,
+): Promise<void> {
+  await expectAnalyticsBrowserEntrySent(expect, log, source, sockets)
+  await expect
+    .poll(async () => {
+      await sendCommand('test:analytics:rotate', {})
+      return countAnalyticsBrowserEntries(
+        sendCommand,
+        analyticsBrowserEntryKeys(log, source),
+        source,
+      )
+    })
+    .toBe(1)
+  await expectAnalyticsBrowserEntrySent(expect, log, source, sockets)
 }
 
 /** Real requests for one table surface, in the order the browser sent them. */

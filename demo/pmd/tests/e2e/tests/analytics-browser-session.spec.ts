@@ -5,12 +5,14 @@ import {
   uniqueEmail,
   login,
   openSignIn,
+  waitAnalyticsBrowserEntry,
   waitAnalyticsBrowserSession,
   analyticsBrowserSessionPath,
   analyticsSessionLink,
   expectAnalyticsActionRows,
   expectAnalyticsActionsInOrder,
   expectAnalyticsActionsOnPage,
+  expectAnalyticsBrowserEntrySent,
   expectAnalyticsBrowserSessionHead,
   expectAnalyticsPersonSession,
   expectAnalyticsSessionFrames,
@@ -18,6 +20,7 @@ import {
   expectNoAnalyticsBodies,
   expectNoAnalyticsPersonSession,
   expectOtherAnalyticsSession,
+  watchAnalyticsBrowserEntries,
   watchAnalyticsFrames,
   expectPageReady,
   gotoPage,
@@ -31,12 +34,32 @@ import { AUTH_ACTION_LOGIN } from '../../../../../framework/frontend/core/src/au
 // to their browser sessions, a session lists its actions in source order, and no
 // action body — a sign-in address or password — reaches the screen or frames.
 // Both actors sign in through the real surface on the main page.
+//
+// The first person comes by a link from a letter, so the same opening proves that
+// where they came from travels from the page load to the journal: read off the
+// load itself though the address has lost its labels, sent again under the same
+// key when the sign-in changes the socket, and stored once.
 
 const sendCommand = createCommandChannel({
   host: process.env.COMMAND_HOST ?? 'pmd-daemon-test',
   port: Number(process.env.COMMAND_PORT ?? 8094),
   timeoutMs: 5_000,
 })
+
+/** The link as a mail service writes it; `issue` is none of the five labels. */
+const LETTER_LINK =
+  '/?utm_source=Newsletter&utm_medium=email&utm_campaign=Spring+Preview' +
+  '&utm_term=%C3%89t%C3%A9&utm_content=Feature&issue=42'
+
+/** Where the letter's link says the person came from; a letter has no referrer. */
+const LETTER_SOURCE = {
+  referrerDomain: null,
+  utmSource: 'Newsletter',
+  utmMedium: 'email',
+  utmCampaign: 'Spring Preview',
+  utmTerm: 'Été',
+  utmContent: 'Feature',
+}
 
 test('shows real session actions in source order without bodies or another session', async ({
   page,
@@ -45,9 +68,30 @@ test('shows real session actions in source order without bodies or another sessi
   ignoreHTTPSErrors,
 }) => {
   const user = await seedTestUser({ email: uniqueEmail() })
-  await gotoPage(expect, page, '/')
-  await openSignIn(expect, page)
-  await login(expect, page, user.email, PASSWORD)
+  // The labels leave the address before any script of the application runs. Only
+  // the letter's link is rewritten: the script runs on every load of this tab.
+  await page.addInitScript((link) => {
+    if (location.pathname + location.search === link) {
+      history.replaceState(null, '', location.pathname)
+    }
+  }, LETTER_LINK)
+  const entries = watchAnalyticsBrowserEntries(page)
+  try {
+    await gotoPage(expect, page, LETTER_LINK)
+    await expect(page).toHaveURL('/')
+    await expectAnalyticsBrowserEntrySent(expect, entries, LETTER_SOURCE, 1)
+    await openSignIn(expect, page)
+    await login(expect, page, user.email, PASSWORD)
+    await waitAnalyticsBrowserEntry(
+      expect,
+      sendCommand,
+      entries,
+      LETTER_SOURCE,
+      2,
+    )
+  } finally {
+    entries.stop()
+  }
   const browserMajor = await page.evaluate(
     () => navigator.userAgent.match(/Chrome\/(\d+)/)?.[1],
   )

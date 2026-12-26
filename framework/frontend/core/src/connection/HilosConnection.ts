@@ -88,6 +88,10 @@ import {
   type RtStalenessStatus,
 } from '../protocol/rtStaleness.js'
 import {
+  normalizeCampaignLabel,
+  normalizeReferrerDomain,
+} from './analyticsEntry.js'
+import {
   computeBackoffDelay,
   DEFAULT_RECONNECT_OPTIONS,
   type ReconnectOptions,
@@ -108,45 +112,6 @@ import { readBrowserTimeZone } from '../timeZone/timeZoneBrowser.js'
 
 export type ConnectionState =
   'connecting' | 'connected' | 'reconnecting' | 'disconnected'
-
-/** Normalize a standalone DNS name. The server compares it with the Upgrade Origin. */
-function normalizeReferrerDomain(value: unknown): string | null {
-  if (typeof value !== 'string') return null
-  const domain = value.endsWith('.') ? value.slice(0, -1) : value
-  if (domain.length > 253) return null
-  const labels = domain.split('.')
-  if (
-    !labels.every((label) =>
-      /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i.test(label),
-    )
-  )
-    return null
-  if (
-    labels.length === 4 &&
-    labels.every(
-      (label) => /^(?:0|[1-9][0-9]{0,2})$/.test(label) && Number(label) <= 255,
-    )
-  ) {
-    return null
-  }
-  return domain.toLowerCase()
-}
-
-/** Match the individual campaign label checks in PHP AnalyticsBrowserEntry. */
-function normalizeCampaignLabel(value: unknown): string | null {
-  if (typeof value !== 'string' || /[\p{Cc}\p{Cs}\p{Zl}\p{Zp}]/u.test(value))
-    return null
-  const label = value.replace(/^\p{Zs}+|\p{Zs}+$/gu, '')
-  if (label === '' || Array.from(label).length > 255) return null
-  if (
-    /[/\\?#]|\b[a-z][a-z0-9+.-]*:[^\s]|[&;]\s*[^\s&;=]+\s*=|%(?:23|26|2f|3a|3b|3d|3f|40|5b|5c|5d)/iu.test(
-      label,
-    )
-  ) {
-    return null
-  }
-  return label
-}
 
 /**
  * The place in a table's own order a window is taken from: the value it carries in every
@@ -1242,8 +1207,8 @@ export class HilosConnection {
   }
 
   /**
-   * Send one browser arrival on an enabled connection. Automatic collection
-   * will call this method in HIL-2669.
+   * Send one browser arrival on an enabled connection. {@link bootHilos} calls it
+   * for the arrival the document was loaded by; a caller may send its own.
    *
    * @param entry The caller's arrival key and individual source fields.
    * @returns Whether the frame was sent on the current socket.

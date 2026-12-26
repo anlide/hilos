@@ -231,6 +231,9 @@ function scriptedSocket() {
     open: () => {
       for (const listener of listeners.get('open') ?? []) listener({})
     },
+    drop: () => {
+      for (const listener of listeners.get('close') ?? []) listener({})
+    },
     message: (frame: Record<string, unknown>) => {
       for (const listener of listeners.get('message') ?? []) {
         listener({ data: JSON.stringify(frame) })
@@ -312,6 +315,136 @@ function productMove(from: string, to: string, targetPage = 'product') {
   }
 }
 
+/**
+ * Boot over real sockets in a document an outside link opened, recording every
+ * read of where it came from.
+ *
+ * The document stands at one address for the browser's own record and at the
+ * navigator's for `location`, which is what the application moves.
+ */
+function bootArrival() {
+  vi.useFakeTimers({
+    toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'],
+  })
+  const reads: string[] = []
+  const landing = 'https://app.example/?utm_source=Letter&utm_medium=email'
+  let current = new URL(landing)
+  const move = (pathname: string): void => {
+    current = new URL(pathname, current)
+  }
+  vi.stubGlobal('location', {
+    get href() {
+      reads.push('location')
+      return current.href
+    },
+    get search() {
+      reads.push('location')
+      return current.search
+    },
+  })
+  vi.stubGlobal('document', {
+    // The theme and the tab's language are written here at boot.
+    documentElement: { setAttribute: () => {} },
+    get referrer() {
+      reads.push('referrer')
+      return 'https://news.example/issue'
+    },
+  })
+  vi.spyOn(performance, 'getEntriesByType').mockImplementation((type) => {
+    reads.push(type)
+    return [{ type: 'navigate', name: landing } as unknown as PerformanceEntry]
+  })
+  vi.spyOn(crypto, 'getRandomValues').mockImplementation((array) => {
+    reads.push('key')
+    ;(array as unknown as Uint8Array).fill(0xab)
+    return array
+  })
+  const sockets: Array<ReturnType<typeof scriptedSocket>> = []
+  const { connection, actions } = createHilosConnection({
+    url: 'ws://test/ws',
+    onBuildMismatch: () => {},
+    onProtectedModeLift: () => {},
+    webSocketFactory: () => {
+      const socket = scriptedSocket()
+      sockets.push(socket)
+      return socket.socket
+    },
+  })
+  const send = vi.spyOn(connection, 'sendAnalyticsEntry')
+  const router = bootHilos({
+    connection,
+    actions,
+    scopes: new ScopeManager(),
+    viewLayer: 'vue',
+    router: createAppPageRouter({
+      main: { path: '/', admin: false },
+      product: { path: '/product/:slug', admin: false },
+    }),
+    navigationEnvironment: {
+      pathname: () => current.pathname,
+      pushState: move,
+      replaceState: move,
+      onPopState: () => () => {},
+    },
+  })
+
+  return {
+    connection,
+    router,
+    reads,
+    send,
+    /** The socket opened last. */
+    socket: () => sockets.at(-1)!,
+    /** Lose the current socket and open the one that replaces it. */
+    reconnect: () => {
+      sockets.at(-1)!.drop()
+      vi.runOnlyPendingTimers()
+      sockets.at(-1)!.open()
+      return sockets.at(-1)!
+    },
+    stop: () => {
+      router.stop()
+      connection.close()
+    },
+  }
+}
+
+/** The one frame {@link bootArrival}'s document owes a connection. */
+const arrivalFrame = {
+  type: 'analytics_entry',
+  entryKey: 'ab'.repeat(16),
+  referrerDomain: 'news.example',
+  utmSource: 'Letter',
+  utmMedium: 'email',
+  utmCampaign: null,
+  utmTerm: null,
+  utmContent: null,
+}
+
+/** @param socket The socket to pick the arrival frames of, among its page frames. */
+function arrivalsOn(
+  socket: ReturnType<typeof scriptedSocket>,
+): Array<Record<string, unknown>> {
+  return socket.sent.filter((frame) => frame.type === arrivalFrame.type)
+}
+
+/** What one reading of the arrival touches, each source once. */
+const arrivalReads = ['navigation', 'referrer', 'key']
+
+/**
+ * @param analyticsEnabled The welcome's flag, sent as given; undefined omits it.
+ * @param rest Further welcome fields.
+ */
+function welcomeFrame(
+  analyticsEnabled: unknown,
+  rest: Record<string, unknown> = {},
+) {
+  return {
+    type: SIGNAL_TYPE_HANDSHAKE,
+    data: { build: 'test-build', analyticsEnabled, ...rest },
+  }
+}
+
 const numberedProductReport = {
   limit: 20,
   filter: { search: 'in stock' },
@@ -323,6 +456,8 @@ describe('bootHilos', () => {
   afterEach(() => {
     // The stack is the shared singleton every boot binds to.
     hilosToasts.clear()
+    vi.useRealTimers()
+    vi.restoreAllMocks()
     vi.unstubAllGlobals()
   })
 
@@ -790,6 +925,126 @@ describe('bootHilos', () => {
       stopEffective()
       connection.close()
       vi.restoreAllMocks()
+    }
+  })
+
+  it('sends the arrival the document was loaded by, not the address it moved to', () => {
+    const { router, reads, socket, stop } = bootArrival()
+    try {
+      socket().open()
+      router.navigate('/product/lamp')
+      expect(arrivalsOn(socket())).toEqual([])
+      expect(reads).toEqual([])
+
+      socket().message(welcomeFrame(true))
+      expect(arrivalsOn(socket())).toEqual([arrivalFrame])
+      expect(reads).toEqual(arrivalReads)
+
+      router.navigate('/')
+      socket().message(welcomeFrame(true))
+      expect(arrivalsOn(socket())).toEqual([arrivalFrame])
+      expect(reads).toEqual(arrivalReads)
+    } finally {
+      stop()
+    }
+  })
+
+  it('never reads the arrival once the first welcome did not enable analytics', () => {
+    for (const flag of [false, undefined, 'true', 1, null]) {
+      const { reads, send, socket, reconnect, stop } = bootArrival()
+      try {
+        socket().open()
+        socket().message(welcomeFrame(flag))
+        socket().message(welcomeFrame(true))
+        expect(arrivalsOn(socket()), String(flag)).toEqual([])
+
+        reconnect().message(welcomeFrame(true))
+        expect(arrivalsOn(socket()), String(flag)).toEqual([])
+        expect(send, String(flag)).not.toHaveBeenCalled()
+        expect(reads, String(flag)).toEqual([])
+      } finally {
+        stop()
+      }
+    }
+  })
+
+  it('repeats one arrival on every later connection that enables analytics', () => {
+    const { reads, router, send, socket, reconnect, stop } = bootArrival()
+    try {
+      const unanswered = socket()
+      unanswered.open()
+      const first = reconnect()
+      unanswered.message(welcomeFrame(true))
+      expect(reads).toEqual([])
+      first.message(welcomeFrame(true))
+      expect(arrivalsOn(first)).toEqual([arrivalFrame])
+
+      router.navigate('/product/lamp')
+      const otherServer = reconnect()
+      expect(arrivalsOn(otherServer)).toEqual([])
+      otherServer.message(welcomeFrame(true, { build: 'other-build' }))
+      expect(arrivalsOn(otherServer)).toEqual([arrivalFrame])
+      expect(send).toHaveBeenCalledTimes(2)
+
+      const disabled = reconnect()
+      disabled.message(welcomeFrame(false))
+      disabled.message(welcomeFrame(true))
+      expect(arrivalsOn(disabled)).toEqual([])
+      expect(send).toHaveBeenCalledTimes(2)
+
+      const enabledAgain = reconnect()
+      enabledAgain.message(welcomeFrame(true))
+      expect(arrivalsOn(enabledAgain)).toEqual([arrivalFrame])
+      expect(arrivalsOn(first)).toEqual([arrivalFrame])
+      expect(arrivalsOn(unanswered)).toEqual([])
+      expect(reads).toEqual(arrivalReads)
+    } finally {
+      stop()
+    }
+  })
+
+  it('respects protected mode and keeps an arrival whose send failed for the next connection', () => {
+    const active = { active: true, operation: 'restore' }
+    const blocked = bootArrival()
+    try {
+      blocked.socket().open()
+      blocked.socket().message(welcomeFrame(true, { protectedMode: active }))
+      blocked.socket().message({
+        type: 'protected_mode',
+        data: { active: false },
+      })
+      blocked.reconnect().message(welcomeFrame(true))
+      expect(blocked.connection.protectedMode.active).toBe(false)
+      expect(arrivalsOn(blocked.socket())).toEqual([])
+      expect(blocked.reads).toEqual([])
+    } finally {
+      blocked.stop()
+    }
+
+    const { connection, reads, send, socket, reconnect, stop } = bootArrival()
+    const welcomed = vi.fn()
+    connection.on('handshake', welcomed)
+    try {
+      const broken = socket()
+      broken.socket.send = () => {
+        throw new Error('The socket is gone.')
+      }
+      broken.open()
+      expect(() => broken.message(welcomeFrame(true))).not.toThrow()
+      expect(send).toHaveBeenCalledTimes(1)
+      expect(welcomed).toHaveBeenCalledTimes(1)
+
+      const frozen = reconnect()
+      frozen.message(welcomeFrame(true, { protectedMode: active }))
+      expect(send).toHaveLastReturnedWith(false)
+      expect(arrivalsOn(frozen)).toEqual([])
+
+      const working = reconnect()
+      working.message(welcomeFrame(true))
+      expect(arrivalsOn(working)).toEqual([arrivalFrame])
+      expect(reads).toEqual(arrivalReads)
+    } finally {
+      stop()
     }
   })
 

@@ -1983,6 +1983,29 @@ for that action in `actionNames`. The session-action specs wait for
 person's admin card into Analytics. Ordinary People/session preconditions
 can use the same waiter without `expectedAction`.
 
+A tab's own arrival is followed from the page load to the journal by three
+helpers, each covering one opening of a page:
+
+- `watchAnalyticsBrowserEntries(page)`, armed before the navigation and stopped
+  in `finally`, keeps for every socket the verdict of its first welcome and the
+  `analytics_entry` frames sent on it. The bodies of other outgoing frames are
+  not kept.
+- `expectAnalyticsBrowserEntrySent(expect, log, source, sockets)` waits until
+  every admitted socket, at least `sockets` of them, has sent one arrival with
+  exactly this source, all under one key. The welcomes say how many arrivals are
+  owed. A wrong, repeated or uninvited arrival fails the wait at once.
+- `waitAnalyticsBrowserEntry(expect, sendCommand, log, source, sockets)` makes the
+  same check, then rotates the journal before each probe and repeats only a zero
+  until one entry is loaded, and checks the sent arrivals again. It asks about the
+  key of every frame seen through `countAnalyticsBrowserEntries`
+  (`framework/frontend/scripts/analyticsBrowserEntry.mjs`), which rejects a
+  refusal, an impossible reply and a list outside 1–16 keys.
+
+The spec writes `source` out from the link it opens. PMD's
+`analytics-browser-session.spec.ts` carries the scenario: its first person comes
+by a letter's link whose labels leave the address before the application runs,
+and the sign-in gives the second socket.
+
 Solar's React `analytics.spec.ts` uses the shared Overview helper with the
 `'react'` kit, keeps the snapshot oracle and carries the count links — each
 opens Browser sessions on its own period, and Period, Reset, F5, Back and

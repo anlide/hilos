@@ -179,10 +179,9 @@ Raw analytics rows do not expire automatically.
 ### 1. Following a link from an email
 
 nginx can serve the landing page itself. The app can replace the URL and
-reopen its socket independently. `HilosConnection.sendAnalyticsEntry()` is the
-manual sender for a browser entry. Automatic reading of the original transition,
-key generation and redelivery are not in place yet (not in the code yet —
-HIL-2669).
+reopen its socket independently. `bootHilos` reads how the document was loaded
+and sends that arrival through `HilosConnection.sendAnalyticsEntry()`. A caller
+can also use the method to send an entry of its own.
 
 - The sender carries an `entryKey`, a candidate external `referrerDomain`, and
   the five UTM labels `utmSource`, `utmMedium`, `utmCampaign`, `utmTerm` and
@@ -198,7 +197,7 @@ HIL-2669).
   action body.
 - With analytics disabled, a socket locked out by the current protected-mode
   check, or collection held by a freeze, this frame does not produce an entry.
-  The manual sender returns `true` when it hands the frame to the socket.
+  The sender returns `true` when it hands the frame to the socket.
   Delivery and journal recording are unconfirmed.
 - Each independent arrival gets an `entryKey` made from 16 random bytes.
   Redelivery after reconnect uses that same key, even on another node. The
@@ -215,11 +214,22 @@ HIL-2669).
   person in, open a page or start a visit. Personal copies remain based on
   confirmed `person_event` rows; a shared browser session gives no access to an
   earlier guest arrival or another person's activity.
-- Automatic collection will read only the source fields before the app replaces
-  the landing URL, retain one entry for a link with `utm_medium=email` and no
-  known referring domain through resource requests and internal navigation,
-  and retry after reconnect to another node. It will not collect or send those
-  details with analytics disabled (not in the code yet — HIL-2669).
+- The first welcome a document receives decides whether its arrival is read.
+  When that welcome enables analytics and protected mode is not active, the
+  browser reads its own navigation record of the load and `document.referrer`
+  once. The record keeps the landing URL after the app has replaced it.
+  Otherwise neither is read, and a later welcome does not bring the arrival
+  back.
+- Only a load of type `navigate` is an arrival. A reload, a return through
+  history, a referrer on the document's own host and a load without a usable
+  navigation record are not. A link with `utm_medium=email` and no known
+  referring domain is an arrival. Resource requests and navigation inside the
+  app add none.
+- The key and the normalized fields stay in the memory of that document. Each
+  later connection whose welcome enables analytics is given the same entry
+  once, on another node too. A connection that does not enable analytics is
+  given nothing. No timer repeats a failed send, and an arrival that reached no
+  connection is lost with its document.
 
 ### 2. Four HTTP requests without a session token
 

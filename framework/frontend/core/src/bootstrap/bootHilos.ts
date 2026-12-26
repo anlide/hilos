@@ -75,6 +75,7 @@ import {
 import { releasePreparedSession } from '../subscription/PageSubscription.js'
 import { bindPageReady, openPageReady } from '../subscription/pageReadyGate.js'
 import { bindUploads } from '../uploads/hilosUploads.js'
+import { bindBrowserEntry } from './browserEntry.js'
 
 /** Configuration for {@link bootHilos}. */
 export interface BootHilosConfig {
@@ -150,6 +151,10 @@ export function bootHilos(config: BootHilosConfig): HilosRouter {
   // The reader's zone reads the browser and the connection's project zone now,
   // then follows every welcome and session response from the first one.
   bindTimeZoneState(config.connection, config.session)
+  // Where this document was opened from, for analytics. Bound before the socket
+  // opens because the first welcome alone decides whether it may be read. No
+  // option: a server without analytics never enables it in a welcome.
+  bindBrowserEntry(config.connection)
   // Theme belongs to the common browser shell. It reads cached values and
   // applies the mode before the socket opens, then follows session frames.
   bindThemeState(config.connection, config.scopes, config.actions)
