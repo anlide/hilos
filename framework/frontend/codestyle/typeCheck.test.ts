@@ -45,6 +45,16 @@ const REPORT_LINE = /^(\S+) ([^\s:]+):\d+ /
  */
 const COMPILE_TIMEOUT_MS = 60_000
 
+/**
+ * The case over this repository builds the types of the whole tree, so it has a
+ * ceiling of its own. Unloaded it takes about 13 s (median 12.7 s, nine in ten
+ * up to 18.7 s over 517 runs). On a loaded host (load 65 to 80 on 16 cores) it
+ * took 50.3, 53.2 and 65.9 s; the last of these (2026-12-25) timed out against
+ * a 60-second ceiling with no violation to report. This ceiling is three times
+ * that one.
+ */
+const REPOSITORY_TIMEOUT_MS = 180_000
+
 /** What the compiler's own matcher returns for one directory. */
 interface MatchFiles {
   (
@@ -457,5 +467,5 @@ it(
       ),
     ).toEqual([])
   },
-  COMPILE_TIMEOUT_MS,
+  REPOSITORY_TIMEOUT_MS,
 )
