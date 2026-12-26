@@ -2167,7 +2167,7 @@ The React component tests verify that the Security page links both provider
 secret states to Service keys without sending an action. The provider page
 links its masked secret status there without edit or reset controls, and the
 link navigates to Service keys without an action. Separate edit flows keep
-Client ID, Scope and callback editing on the Security pages.
+Client ID and Scope editing on the provider page.
 
 Tasks' `integrations.spec.ts` opens the section from the dashboard card, reads
 the overview counters and table, filters by Source and checks Show/Apply through
@@ -2188,7 +2188,7 @@ removes the test's override if the scenario stops after a save.
 Tasks' `admin-reset-default.spec.ts` moves its GitHub reset-to-env proof from
 Security to Service keys. It previews the source, confirms the reset, and checks
 the updated row and the reason beside the disabled reset control. The Client ID,
-Scope, callback and SMTP host reset checks stay in place.
+Scope and SMTP host reset checks stay in place.
 
 Polls' `integrations.spec.ts` is the Angular browser carrier. It opens Overview
 from the dashboard, reconciles its counts with the Service keys table, filters

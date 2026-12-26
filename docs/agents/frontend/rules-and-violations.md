@@ -238,7 +238,7 @@ Topic documents are referenced by filename; several are still being authored.
   device removal, two-step verification actions, clearing this browser and
   profile photo removal.
   Settings uses it for orphan deletion and value resets, OAuth for provider
-  field resets and for return-address resets in React and Angular,
+  field resets and for return-address resets in Angular,
   Communications for channel field and email frame resets, and Integrations
   for service key resets. The five confirmation actions tracked separately
   in P-1885 remain outside this coverage:

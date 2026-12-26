@@ -657,13 +657,13 @@ In the target rollout, OAuth separates **where the provider redirects** from
 | React OAuth sign-in and account linking | Single-origin callback flow | Provider returns to primary `/auth/callback`; sign-in and account linking complete only for that attempt in the originating React tab (including across separate sessions), and a closed tab never hands its result to another user (not in the code yet — HIL-2827) | Provider redirects to `https://new.example.net:8443/auth/callback`; originating React tab completes sign-in or linking (not in the code yet — HIL-2827) |
 | Angular OAuth sign-in and account linking | Single-origin callback flow | Provider returns to primary `/auth/callback`; sign-in and account linking complete only for that attempt in the originating Angular tab (including across separate sessions), and a closed tab never hands its result to another user (not in the code yet — HIL-2828) | Provider redirects to `https://new.example.net:8443/auth/callback`; originating Angular tab completes sign-in or linking (not in the code yet — HIL-2828) |
 | Vue admin redirect URI display | The read-only Return address card shows the effective redirect URI supplied by the server and its source | The card shows the callback computed from the primary origin after backend cutover (not in the code yet — HIL-2831) | Shows `https://new.example.net:8443/auth/callback` once computed resolution is active (not in the code yet — HIL-2831) |
-| React admin redirect URI display | Editable `oauth_redirect_uri` setting | Read-only field without editing; shows the currently effective redirect URI before backend cutover and the computed callback afterward (not in the code yet — HIL-2829) | Shows `https://new.example.net:8443/auth/callback` read-only once computed resolution is active (not in the code yet — HIL-2829) |
+| React admin redirect URI display | The read-only Return address card shows the effective redirect URI supplied by the server and its source | The card shows the callback computed from the primary origin after backend cutover (not in the code yet — HIL-2831) | Shows `https://new.example.net:8443/auth/callback` once computed resolution is active (not in the code yet — HIL-2831) |
 | Angular admin redirect URI display | Editable `oauth_redirect_uri` setting | Read-only field without editing; shows the currently effective redirect URI before backend cutover and the computed callback afterward (not in the code yet — HIL-2830) | Shows `https://new.example.net:8443/auth/callback` read-only once computed resolution is active (not in the code yet — HIL-2830) |
 
-At cutover, compare the read-only callback URI displayed in the Vue, React
-(not in the code yet — HIL-2829), or Angular (not in the code yet — HIL-2830)
-admin with the redirect URI registered in every enabled provider's console
-and the decoded `redirect_uri` parameter sent on live OAuth requests.
+At cutover, compare the read-only callback URI displayed in the Vue, React,
+or Angular (not in the code yet — HIL-2830) admin with the redirect URI
+registered in every enabled provider's console and the decoded `redirect_uri`
+parameter sent on live OAuth requests.
 All three should match the full computed address, including the scheme, port,
 and path, as in `https://new.example.net:8443/auth/callback`
 (not in the code yet — HIL-2831).

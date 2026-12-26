@@ -9,7 +9,6 @@ import {
   gotoPage,
   grantAdminToSelf,
   borrowOAuthProvider,
-  borrowSetting,
   cleanupFixtures,
   expectServiceKeySource,
   serviceKeyRow,
@@ -67,12 +66,11 @@ test('channel reset applies the env value shown in Back to', async ({
 })
 
 secretTest(
-  'OAuth and callback resets restore their fallbacks',
+  'OAuth provider resets restore their fallbacks',
   async ({ page, cleanup }) => {
     const github = 'oauth:github'
     await grantAdminToSelf(expect, page)
     await borrowOAuthProvider(cleanup, github)
-    await borrowSetting(cleanup, 'oauth_redirect_uri')
     await test.step('provider resets apply the env client ID and recipe scope', async () => {
       await gotoPage(
         expect,
@@ -203,37 +201,6 @@ secretTest(
       } finally {
         await document.dispose()
       }
-    })
-    await test.step('return address reset applies the env address shown in Back to', async () => {
-      await gotoPage(expect, page, resolveHilosPath(HilosPages.SECURITY_OAUTH))
-
-      const value = page.getByTestId('hilos-oauth-redirect-value')
-      const reset = page.getByTestId('hilos-oauth-redirect-reset')
-      await page.getByTestId('hilos-oauth-redirect-edit').click()
-      await typeInto(
-        page.getByTestId('hilos-oauth-redirect-input'),
-        'https://override.example/auth/callback',
-      )
-      await clickSubmit(expect, page.getByTestId('hilos-oauth-redirect-save'))
-      await expect(page.getByTestId('modal')).toHaveCount(0)
-      await expect(value).toHaveText('https://override.example/auth/callback')
-      await expect(reset).toBeEnabled()
-
-      await dismissToasts(page)
-      await reset.click()
-      const back = page.getByTestId('hilos-oauth-redirect-reset-default')
-      await expect(back).toHaveText(
-        'https://tasks-nginx-test/auth/callback From env',
-      )
-      await expect(back.locator('.badge')).toHaveText('From env')
-      const preview = (await back.innerText()).replace('From env', '').trim()
-      await clickSubmit(
-        expect,
-        page.getByTestId('hilos-oauth-redirect-reset-confirm'),
-      )
-      await expect(page.getByTestId('modal')).toHaveCount(0)
-      await expect(value).toHaveText(preview)
-      await expect(reset).toBeDisabled()
     })
   },
 )

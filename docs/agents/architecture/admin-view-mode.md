@@ -601,10 +601,10 @@ nobody is asked*).
   confirmed address, of step-up operations and of impersonation are
   `HilosSwitch`es. The Save in the two-factor setting, OAuth provider field
   and impersonation scope (HIL-1170) windows stands on `ConflictActions`
-  and `LoadingButton`. Vue shows the OAuth return address read-only.
-  React and Angular also have a return-address edit window with the same Save
-  controls. The OAuth provider field resets and the React and Angular
-  return-address resets confirm through `LoadingButton`. The pencils and ↺
+  and `LoadingButton`. Vue and React show the OAuth return address read-only.
+  Angular also has a return-address edit window with the same Save
+  controls. The OAuth provider field resets and the Angular
+  return-address reset confirm through `LoadingButton`. The pencils and ↺
   open their respective windows (HIL-1267). The people section has nothing
   to move: the confirms of impersonation, rights, block, deletion and merge are
   `LoadingButton`s and a rename's Save stands on `ConflictActions`; the five
