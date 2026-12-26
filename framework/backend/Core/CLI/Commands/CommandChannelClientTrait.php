@@ -61,7 +61,8 @@ trait CommandChannelClientTrait
     ): CommandChannelResult {
         $host = Hilos::$env[EnvConstants::HILOS_DAEMON_HOST]->string();
         $port = Hilos::$env[EnvConstants::COMMAND_PORT]->int();
-        if ($command === CliCommands::ANALYTICS_TEST_SESSIONLESS_REQUEST && ($port <= 0 || $port > self::MAX_TCP_PORT)) {
+        if (($command === CliCommands::ANALYTICS_TEST_SESSIONLESS_REQUEST || $command === CliCommands::ANALYTICS_TEST_SETTING_CHANGES)
+            && ($port <= 0 || $port > self::MAX_TCP_PORT)) {
             throw new EnvInvalidValueException('COMMAND_PORT is outside the TCP port range');
         }
         $address = "{$host}:{$port}";

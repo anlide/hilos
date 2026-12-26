@@ -7,6 +7,7 @@ namespace Hilos\Core\Analytics;
 use Hilos\Constants\HttpConstants;
 use Hilos\Core\Analytics\DTO\AnalyticsBrowserEntryCommandData;
 use Hilos\Core\Analytics\DTO\AnalyticsSessionlessRequestCommandData;
+use Hilos\Core\Analytics\DTO\AnalyticsSettingChangesCommandData;
 use Hilos\Core\Exception\InvalidArgumentException;
 use Hilos\Core\Table\TableAnchorDirection;
 use Hilos\Core\Table\TableConstants;
@@ -97,6 +98,35 @@ final class AnalyticsSectionReader
         $digest = hash('sha256', $probe->probeId . "\x00" . $address);
 
         return $digest === $probe->expectedIpSha256 ? AnalyticsSessionlessRequestResult::MATCHED : AnalyticsSessionlessRequestResult::MISMATCH;
+    }
+
+    /**
+     * @param AnalyticsSettingChangesCommandData $probe Exact key of the test setting to count
+     * @return int Number of loaded changes for the key, including creates, updates and deletes
+     * @throws Throwable When the read fails or its aggregate is invalid
+     */
+    public function settingChangeCount(AnalyticsSettingChangesCommandData $probe): int
+    {
+        $index = Database::getCurrentIndex();
+        $row = Database::withoutReconnectRetries(
+            static fn (): ?array => Database::sql(
+                'SELECT COUNT(*) AS `change_count` FROM `hilos_analytics_setting_change`
+                 WHERE `setting_key` = ? AND CAST(`setting_key` AS BINARY) = CAST(? AS BINARY)',
+                [$probe->settingKey, $probe->settingKey],
+                index: $index,
+            )->row(),
+            $index,
+        );
+
+        $count = $row['change_count'] ?? null;
+        if (is_string($count) && (string)(int)$count === $count) {
+            $count = (int)$count;
+        }
+        if (!is_int($count) || $count < 0) {
+            throw new DatabaseRuntimeException('Analytics setting changes query returned an invalid aggregate');
+        }
+
+        return $count;
     }
 
     /**

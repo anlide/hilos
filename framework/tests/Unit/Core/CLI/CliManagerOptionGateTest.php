@@ -223,6 +223,26 @@ final class CliManagerOptionGateTest extends TestCase
         self::assertSame([], $manager->standardError);
     }
 
+    public function testAnalyticsSettingChangesReportsUnknownOptionWithoutItsName(): void
+    {
+        $manager = $this->manager([CliCommands::ANALYTICS_TEST_SETTING_CHANGES, '--verbose']);
+        [$answered, $stdout] = $this->capture(fn (): ?int => $manager->answerWithoutRunning());
+
+        self::assertSame(ExitCode::INVALID_ARGUMENT, $answered);
+        self::assertSame('', $stdout);
+        self::assertSame(['This command does not accept options'], $manager->standardError);
+    }
+
+    public function testAnalyticsSettingChangesHelpTakesPrecedenceOverUnknownOptions(): void
+    {
+        $manager = $this->manager([CliCommands::ANALYTICS_TEST_SETTING_CHANGES, '--verbose', '--help']);
+        [$answered, $stdout] = $this->capture(fn (): ?int => $manager->answerWithoutRunning());
+
+        self::assertSame(ExitCode::SUCCESS, $answered);
+        self::assertStringContainsString('Command: test:analytics:setting-changes <settingKey>', $stdout);
+        self::assertSame([], $manager->standardError);
+    }
+
     public function testBaselineHelpDoesNotNeedConfiguredSourcesOrFacade(): void
     {
         $appClass = new ReflectionProperty(Hilos::class, 'appClass');

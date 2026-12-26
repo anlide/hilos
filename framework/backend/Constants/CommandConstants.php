@@ -101,7 +101,7 @@ final class CommandConstants
     /** @var string Request payload key: row id a test DB announcement names */
     public const string FIELD_ROW_ID = 'rowId';
 
-    /** @var string Request payload key: settings key a test DB write or read names */
+    /** @var string Request payload key: settings key for a test DB write, read or analytics change count */
     public const string FIELD_SETTING_KEY = 'settingKey';
 
     /** @var string Request payload key: settings value a test DB write carries, or a read answers with */

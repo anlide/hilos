@@ -12,6 +12,7 @@ use Hilos\Core\Analytics\AnalyticsSectionReader;
 use Hilos\Core\Analytics\AnalyticsWindowOrder;
 use Hilos\Core\Analytics\DTO\AnalyticsBrowserEntryCommandData;
 use Hilos\Core\Analytics\DTO\AnalyticsSessionlessRequestCommandData;
+use Hilos\Core\Analytics\DTO\AnalyticsSettingChangesCommandData;
 use Hilos\Core\Exception\InvalidArgumentException;
 use Hilos\Core\Table\TableAnchorDirection;
 use Hilos\Socket\Command\DTO\CommandReplyDTO;
@@ -33,6 +34,7 @@ abstract class AbstractHilosAnalyticsAgent extends AbstractHilosAgent
         AnalyticsCommandConstants::TEST_BROWSER_SESSION,
         CliCommands::ANALYTICS_TEST_BROWSER_ENTRY => AnalyticsBrowserEntryCommandData::class,
         CliCommands::ANALYTICS_TEST_SESSIONLESS_REQUEST => AnalyticsSessionlessRequestCommandData::class,
+        CliCommands::ANALYTICS_TEST_SETTING_CHANGES => AnalyticsSettingChangesCommandData::class,
     ];
 
     /**
@@ -64,6 +66,11 @@ abstract class AbstractHilosAnalyticsAgent extends AbstractHilosAgent
 
             case CliCommands::ANALYTICS_TEST_SESSIONLESS_REQUEST:
                 $this->handleSessionlessRequestProbe($data);
+
+                return;
+
+            case CliCommands::ANALYTICS_TEST_SETTING_CHANGES:
+                $this->handleSettingChangesProbe($data);
 
                 return;
 
@@ -165,5 +172,31 @@ abstract class AbstractHilosAnalyticsAgent extends AbstractHilosAgent
         }
 
         $this->replyToCommand(CommandReplyDTO::ok($data->correlationId, [AnalyticsCommandConstants::FIELD_RESULT => $result->value]));
+    }
+
+    /**
+     * @param CommandRequestDTO $data Request carrying the parsed setting changes probe
+     * @throws InvalidArgumentException When the reply carries an empty correlation id
+     */
+    private function handleSettingChangesProbe(CommandRequestDTO $data): void
+    {
+        $probe = $data->parsedPayload;
+        if (!($probe instanceof AnalyticsSettingChangesCommandData)) {
+            $this->replyToCommand(CommandReplyDTO::error($data->correlationId, 'Invalid analytics setting changes probe'));
+
+            return;
+        }
+
+        try {
+            $count = $this->sectionReader()->settingChangeCount($probe);
+        } catch (Throwable) {
+            $message = 'Cannot read analytics setting changes';
+            $this->logAgentError($message);
+            $this->replyToCommand(CommandReplyDTO::error($data->correlationId, $message));
+
+            return;
+        }
+
+        $this->replyToCommand(CommandReplyDTO::ok($data->correlationId, [AnalyticsCommandConstants::FIELD_COUNT => $count]));
     }
 }

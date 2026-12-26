@@ -553,6 +553,9 @@ final class CliCommands
      */
     public const string ANALYTICS_TEST_SESSIONLESS_REQUEST = 'test:analytics:sessionless-request';
 
+    /** @var string Command: Count loaded analytics changes for one test setting (test-only) */
+    public const string ANALYTICS_TEST_SETTING_CHANGES = 'test:analytics:setting-changes';
+
     /**
      * Enter protected mode through the live initiator agent (test-only).
      *

@@ -337,6 +337,11 @@ bus, as a reaction ([../orm/transactions.md](../orm/transactions.md)).
 - For this two-key save, Change Log gives one receipt; the **Changes** report
   specification counts receipts (HIL-2343), so the save contributes one count.
 
+`test:analytics:setting-changes <settingKey>` counts loaded create, update and delete rows for the exact key. Facts still in a node's journal are excluded.
+Start on a fresh stand with no earlier writes to the key, or after independently confirming that all earlier facts for it have loaded. Save a snapshot with `test:settings:snapshot <key>` and take the baseline count.
+Use `test:settings:write <key>=<value>` to write a changed value, then repeat that write. Writing the same value again produces no new analytics fact.
+Exclude other writes to the key from the baseline through the second observation. Rotate with `test:analytics:rotate` on the settings-library node, then repeat rotation and poll until the count is one above baseline. Run `test:settings:restore <snapshot-json>` after that second observation because restoration can add a fact.
+
 ### 4. One browser session on two networks
 
 A browser session opens a WebSocket from `192.0.2.1`, then reconnects from

@@ -267,8 +267,8 @@ final class CommandClientTestOnlyGateTest extends TestCase
         $this->assertNull(Hilos::$sr->getNextQueuedSignal());
     }
 
-    /** @return iterable<string, array{?string, bool}> Environments and their sessionless probe admission */
-    public static function sessionlessProbeEnvironments(): iterable
+    /** @return iterable<string, array{?string, bool}> Environments and their analytics probe admission */
+    public static function analyticsProbeEnvironments(): iterable
     {
         foreach (['test', 'dev', 'local'] as $env) {
             yield $env => [$env, true];
@@ -283,7 +283,7 @@ final class CommandClientTestOnlyGateTest extends TestCase
      * @param ?string $env APP_ENV value the node reports, or null when unset
      * @param bool $admitted Whether the command reaches the routing queue
      */
-    #[DataProvider('sessionlessProbeEnvironments')]
+    #[DataProvider('analyticsProbeEnvironments')]
     public function testSessionlessRequestProbePassesThroughTheSharedEnvironmentGate(?string $env, bool $admitted): void
     {
         Hilos::$sr = new SignalRouter();
@@ -307,6 +307,38 @@ final class CommandClientTestOnlyGateTest extends TestCase
         } else {
             self::assertSame([
                 'correlationId' => 'sessionless-probe-gate',
+                'status' => CommandConstants::STATUS_ERROR,
+                'payload' => ['message' => TestOnlyCommandOnProductionException::message($command)],
+            ], $client->lastReply());
+        }
+        self::assertNull(Hilos::$sr->getNextQueuedSignal());
+    }
+
+    /**
+     * @param ?string $env APP_ENV value the node reports, or null when unset
+     * @param bool $admitted Whether the command reaches the routing queue
+     */
+    #[DataProvider('analyticsProbeEnvironments')]
+    public function testSettingChangesProbePassesThroughTheSharedEnvironmentGate(?string $env, bool $admitted): void
+    {
+        Hilos::$sr = new SignalRouter();
+        $command = CliCommands::ANALYTICS_TEST_SETTING_CHANGES;
+        $client = $this->clientOn($env);
+        $client->feed([
+            'correlationId' => 'setting-changes-probe-gate',
+            'command' => $command,
+            'payload' => ['settingKey' => 'example_string'],
+        ]);
+
+        if ($admitted) {
+            self::assertSame([], $client->lastReply());
+            $queued = Hilos::$sr->getNextQueuedSignal();
+            self::assertNotNull($queued);
+            self::assertSame(SignalTypeConstants::COMMAND_REQUEST, $queued->signalType->getType());
+            self::assertSame($command, $queued->signalName->getName());
+        } else {
+            self::assertSame([
+                'correlationId' => 'setting-changes-probe-gate',
                 'status' => CommandConstants::STATUS_ERROR,
                 'payload' => ['message' => TestOnlyCommandOnProductionException::message($command)],
             ], $client->lastReply());

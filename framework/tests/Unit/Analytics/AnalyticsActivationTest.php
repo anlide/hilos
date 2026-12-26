@@ -15,6 +15,7 @@ use Hilos\Core\Analytics\AnalyticsCommandConstants;
 use Hilos\Core\Analytics\AnalyticsSectionReader;
 use Hilos\Core\Analytics\AnalyticsSettingsCatalog;
 use Hilos\Core\Analytics\DTO\AnalyticsSessionlessRequestCommandData;
+use Hilos\Core\Analytics\DTO\AnalyticsSettingChangesCommandData;
 use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\Core\Feature\Definition\AnalyticsFeature;
 use Hilos\Core\Feature\Exception\IncompleteFeatureActivationException;
@@ -240,6 +241,77 @@ final class AnalyticsActivationTest extends TestCase
             self::assertSame('sessionless-unparsed', $agent->replies[0]->correlationId);
             self::assertFalse($agent->replies[0]->isOk());
             self::assertSame(['message' => 'Invalid analytics sessionless request probe'], $agent->replies[0]->payload);
+        }
+    }
+
+    public function testSettingChangesProbeRoutesAndHydratesOnlyTheSettingKey(): void
+    {
+        $command = CliCommands::ANALYTICS_TEST_SETTING_CHANGES;
+        self::assertSame('test:analytics:setting-changes', $command);
+        self::assertTrue(TestOnlyCommandRegistry::isTestOnly($command));
+        self::assertSame(HilosAgentType::HILOS_ANALYTICS, AnalyticsProbeValidationHilos::getCommandAgentRoutes()[$command]);
+        self::assertSame(AnalyticsSettingChangesCommandData::class, AnalyticsProbeValidationHilos::getCommandDtoRoutes()[$command]);
+        self::assertArrayNotHasKey($command, AnalyticsProbeValidationHilos::getCommandAddressRoutes());
+
+        $payload = ['settingKey' => 'example_string'];
+        $request = new CommandRequestDTO('setting-changes-probe', $command, $payload);
+        $parsed = new AnalyticsProbeValidationRouter()->createCommandPayloadDTO($command, $request);
+        self::assertSame($request->correlationId, $parsed->correlationId);
+        self::assertSame($request->toArray(), $parsed->toArray());
+        self::assertInstanceOf(AnalyticsSettingChangesCommandData::class, $parsed->parsedPayload);
+        self::assertSame('example_string', $parsed->parsedPayload->settingKey);
+        self::assertSame($payload, $parsed->parsedPayload->toArray());
+        self::assertSame($payload, AnalyticsSettingChangesCommandData::fromArray($parsed->parsedPayload->toArray())->toArray());
+    }
+
+    /** @param array<string, mixed> $payload Probe with an ordinary format mistake */
+    #[DataProvider('malformedSettingChangesProbes')]
+    public function testSettingChangesProbeRefusesMalformedPayloadWithoutEchoingIt(array $payload): void
+    {
+        $command = CliCommands::ANALYTICS_TEST_SETTING_CHANGES;
+        $request = new CommandRequestDTO('setting-changes-invalid', $command, $payload);
+        try {
+            new AnalyticsProbeValidationRouter()->createCommandPayloadDTO($command, $request);
+            self::fail('A malformed probe must be refused before it reaches the agent');
+        } catch (InvalidCommandPayloadException $exception) {
+            self::assertInstanceOf(InvalidFormatException::class, $exception->getPrevious());
+            self::assertSame('Invalid setting changes probe payload', $exception->getPrevious()->getMessage());
+            self::assertSame(
+                'Invalid payload type for ' . $command . ': expected ' . AnalyticsSettingChangesCommandData::class
+                . ', got array; fromArray failed: ' . InvalidFormatException::class . ': Invalid setting changes probe payload',
+                $exception->getMessage(),
+            );
+        }
+    }
+
+    /** @return iterable<string, array{array<string, mixed>}> Mistakes in the setting key payload */
+    public static function malformedSettingChangesProbes(): iterable
+    {
+        yield 'missing key' => [[]];
+        yield 'wrong field' => [['key' => 'example_string']];
+        yield 'extra field' => [['settingKey' => 'example_string', 'testLabel' => 'old label']];
+        yield 'non-string key' => [['settingKey' => 7]];
+        yield 'unknown key' => [['settingKey' => 'example_text']];
+        yield 'different case' => [['settingKey' => 'Example_string']];
+        yield 'trailing space' => [['settingKey' => 'example_string ']];
+    }
+
+    public function testSettingChangesProbeRequiresItsParsedPayloadBeforeReading(): void
+    {
+        foreach ([null, AnalyticsSessionlessRequestCommandData::fromArray(self::SESSIONLESS_PROBE)] as $parsedPayload) {
+            $agent = new AnalyticsProbeValidationAgent();
+            $request = new CommandRequestDTO(
+                'setting-changes-unparsed',
+                CliCommands::ANALYTICS_TEST_SETTING_CHANGES,
+                ['settingKey' => 'example_string'],
+                parsedPayload: $parsedPayload,
+            );
+            $agent->onSignalCommand($request, '', '');
+
+            self::assertCount(1, $agent->replies);
+            self::assertSame($request->correlationId, $agent->replies[0]->correlationId);
+            self::assertSame(CommandConstants::STATUS_ERROR, $agent->replies[0]->status);
+            self::assertSame(['message' => 'Invalid analytics setting changes probe'], $agent->replies[0]->payload);
         }
     }
 

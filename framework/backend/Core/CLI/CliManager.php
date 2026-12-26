@@ -20,6 +20,7 @@ use Hilos\Core\CLI\Commands\AdminViewModeTestCommand;
 use Hilos\Core\CLI\Commands\AnalyticsTestBrowserEntryCommand;
 use Hilos\Core\CLI\Commands\AnalyticsTestRotateCommand;
 use Hilos\Core\CLI\Commands\AnalyticsTestSessionlessRequestCommand;
+use Hilos\Core\CLI\Commands\AnalyticsTestSettingChangesCommand;
 use Hilos\Core\CLI\Commands\BackupTestAgeCommand;
 use Hilos\Core\CLI\Commands\BackupTestPruneCommand;
 use Hilos\Core\CLI\Commands\BackupTestShipCommand;
@@ -304,6 +305,7 @@ class CliManager
         $this->commands[CliCommands::ANALYTICS_TEST_ROTATE] = new AnalyticsTestRotateCommand();
         $this->commands[CliCommands::ANALYTICS_TEST_BROWSER_ENTRY] = new AnalyticsTestBrowserEntryCommand();
         $this->commands[CliCommands::ANALYTICS_TEST_SESSIONLESS_REQUEST] = new AnalyticsTestSessionlessRequestCommand();
+        $this->commands[CliCommands::ANALYTICS_TEST_SETTING_CHANGES] = new AnalyticsTestSettingChangesCommand();
         $this->commands[CliCommands::ADMIN_GRANT] = new AdminGrantCommand();
         $this->commands[CliCommands::ADMIN_REVOKE] = new AdminRevokeCommand();
         $this->commands[CliCommands::ADMIN_CREATE] = new AdminCreateCommand();
@@ -531,7 +533,8 @@ class CliManager
             return null;
         }
 
-        if ($this->command === CliCommands::ANALYTICS_TEST_SESSIONLESS_REQUEST) {
+        if ($this->command === CliCommands::ANALYTICS_TEST_SESSIONLESS_REQUEST
+            || $this->command === CliCommands::ANALYTICS_TEST_SETTING_CHANGES) {
             $this->writeToStandardError('This command does not accept options');
 
             return ExitCode::INVALID_ARGUMENT;

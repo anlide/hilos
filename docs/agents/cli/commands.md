@@ -355,6 +355,15 @@ Analytics agent; the CLI does not read analytics rows. See the [sessionless HTTP
 request example](../architecture/analytics.md#2-four-http-requests-without-a-session-token)
 for the request setup, digest, observation results and errors.
 
+### Analytics setting change count
+
+| Command | Site | Description |
+|---|---|---|
+| `test:analytics:setting-changes <settingKey>` | `daemon` | Count loaded setting changes for one test key |
+
+`settingKey` accepts exactly `example_string`, `example_integer` or `example_boolean`. The command is available in `test`, `dev` and `local`.
+Success prints `{"count":N}`. A read failure reports `Refused: Cannot read analytics setting changes` on stderr without JSON.
+
 ### Fixture account and session commands
 
 | Command | Site | Description |
@@ -930,7 +939,7 @@ settings library answers and writes, and the CLI process has nothing to read or 
 HIL-1856 and HIL-1886),
 `test:account:force-purge`, `test:account:operation-probe` (the master routes it
 to the worker running an existing local agent; the CLI does not read or write
-database state), `test:analytics:sessionless-request` (the CLI sends the probe to
+database state), `test:analytics:sessionless-request` and `test:analytics:setting-changes` (the CLI sends each to
 the Analytics agent; database reads stay in the daemon), `test:verification:sweep`,
 `test:legal:hold` (the users library creates the held acceptance if missing without publication,
 then the personal owner removes later rows; the library checks the result before publishing),

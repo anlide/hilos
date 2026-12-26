@@ -4096,7 +4096,13 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
                     try {
                         $parsedCommandData = Hilos::$sr?->createCommandPayloadDTO($name, $signalData) ?? $signalData;
                         $dispatch = static fn () => $agent->onSignalCommand($parsedCommandData, $source, $name);
-                        if ($agentId === HilosAgentType::HILOS_ANALYTICS && $signalData->command === CliCommands::ANALYTICS_TEST_BROWSER_ENTRY) {
+                        if (
+                            $agentId === HilosAgentType::HILOS_ANALYTICS
+                            && in_array($signalData->command, [
+                                CliCommands::ANALYTICS_TEST_BROWSER_ENTRY,
+                                CliCommands::ANALYTICS_TEST_SETTING_CHANGES,
+                            ], true)
+                        ) {
                             $dispatch();
                         } else {
                             JournalReceiptScope::run(

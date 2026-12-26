@@ -196,6 +196,7 @@ use Hilos\Core\Analytics\DTO\AnalyticsJournalPortionSignalData;
 use Hilos\Core\Analytics\DTO\AnalyticsJournalReadSignalData;
 use Hilos\Core\Analytics\DTO\AnalyticsJournalReadySignalData;
 use Hilos\Core\Analytics\DTO\AnalyticsSessionlessRequestCommandData;
+use Hilos\Core\Analytics\DTO\AnalyticsSettingChangesCommandData;
 use Hilos\Core\Topology\AgentActionRouteRegistry;
 use Hilos\Core\Topology\AgentCommandRouteRegistry;
 use Hilos\Core\Topology\AgentHttpRouteRegistry;
@@ -715,6 +716,7 @@ final class FrameworkAgentRouteMapTest extends TestCase
                 AnalyticsCommandConstants::TEST_BROWSER_SESSION => [],
                 CliCommands::ANALYTICS_TEST_BROWSER_ENTRY => [AnalyticsBrowserEntryCommandData::class],
                 CliCommands::ANALYTICS_TEST_SESSIONLESS_REQUEST => [AnalyticsSessionlessRequestCommandData::class],
+                CliCommands::ANALYTICS_TEST_SETTING_CHANGES => [AnalyticsSettingChangesCommandData::class],
             ],
         ],
         AbstractHilosChangeLogAgent::class => [
