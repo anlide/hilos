@@ -88,11 +88,12 @@ namespace Hilos\Cluster\Peer;
  * 61 — a placement refusal can name placement_blocked or placement_mode_unknown (HIL-2778).
  * 62 — peer_place_agent can name the order it restores on its source, so that node may take it back while blocked (HIL-2779).
  * 63 — peer_leader_command carries cordon to the leader, with peer_leader_command_result nested in the outcome (HIL-2788).
+ * 64 — peer_leader_command and its nested reply support join and the leader's admission result (HIL-2791).
  */
 final class PeerProtocol
 {
     /** @var int Current peer wire-protocol version */
-    public const int VERSION = 63;
+    public const int VERSION = 64;
 
     /**
      * Reports whether a remote-declared protocol version can share this channel.

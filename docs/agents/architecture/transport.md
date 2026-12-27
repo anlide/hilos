@@ -535,7 +535,7 @@ its session.
 
 **Protocol version.** Both `peer_hello` and `peer_welcome` carry
 `protocolVersion`. The receiver requires exact equality with
-`PeerProtocol::VERSION` (currently `63`) before activating the link. Version 47
+`PeerProtocol::VERSION` (currently `64`) before activating the link. Version 47
 introduced the two placement topics and their repair frame. Version 48 added
 the receiver-side after-write mark on marked control. Version 49 made protected-mode enable and
 disable numbered requests, with ready nested in the enable outcome; enable can
@@ -565,7 +565,8 @@ changes, and the `peer_placement_mode` request with its nested
 the reason codes `placement_blocked` and `placement_mode_unknown`. Version 62
 lets `peer_place_agent` name the order it restores on its source.
 Version 63 adds `peer_leader_command` for cordon and its nested
-`peer_leader_command_result` reply.
+`peer_leader_command_result` reply. Version 64 adds the join variant to
+that request and reply.
 Upgrade all nodes together for the new version.
 
 **Exact page release.** The receiving master remembers the opening
@@ -1186,7 +1187,7 @@ On the peer channel, the request carries `requestId` and `deadlineAtMs`.
 The recipient sends `peer_request_outcome` with the same `requestId`. The
 `peer_place_agent`, `peer_stop_agent`, `peer_agent_restart` and
 `peer_placement_mode` frames are numbered requests with a deadline. The
-`peer_leader_command` format uses the same request envelope. A
+cordon and join variants of `peer_leader_command` use the same request envelope. A
 `peer_place_agent` `done` carries the initial `started` or `failed` status for
 that exact order. The order that returns the agent of a failed planned move to
 its source names in `restores` the order that node stopped; any other order
@@ -1215,25 +1216,53 @@ five outcomes. Its refusal carries `reason` and, for `busy`, the worker's
 `until` in UTC epoch milliseconds. Other signal outcomes carry only the
 request ID and outcome.
 
-The `peer_leader_command` payload carries `command: "cluster:cordon"`, a
-nonempty `nodeId` and a nonnegative integer `authorityTerm`. Its typed reply,
-`peer_leader_command_result`, belongs in a `done` outcome and echoes those
-three fields. The `result` is `applied`, `refused` or `unknown`. A `refused`
+The `peer_leader_command` payload carries `command` (`cluster:cordon` or
+`cluster:join`), a nonempty `nodeId` and a nonnegative integer `authorityTerm`.
+Its typed reply, `peer_leader_command_result`, belongs only in the `reply` of a
+`done` outcome. The session and `requestId` identify the pending request.
+The reply must echo the command, case-sensitive node id and term exactly.
+Each variant requires all its fields, including those whose value is `null`.
+
+For **cordon**, `result` is `applied`, `refused` or `unknown`. A `refused`
 result carries one of `not_leader`, `no_quorum`, `unknown_node`,
 `mode_unconfirmed`, `busy` or `node_refused` in `refusal`. Other results carry
-`null` there. The result carries the leader's view separately as `mode`
+`null` there. Only cordon carries the leader's placement view as `mode`
 (`open`, `blocked` or `null`), `revision` (a nonnegative integer or `null`) and
 the boolean `confirmed`. Confirmation requires both mode and revision.
 
-The entry node binds a forwarded cordon to its selected leader, term, and
-exact node session before admission. The leader checks the request deadline
-and its term before entering the placement mode control. It returns the
-decision on the original session, without occupying the placement order
-while the control waits for the target node. A refusal before the order
-remains evidence even during the sender's transport allowance. An outcome
-after a possible write requires a live session, the original authority,
-time remaining on the wire deadline, and a matching reply. Otherwise it is
-unknown. A new writer in the same session carries the same request.
+For **join**, the reply includes the leader's boolean `hasVote` for every
+result. The node's `name` and `role` (`master` or `slave`) travel together.
+Both are `null` when the answer has no node record.
+
+- An `admitted`, `already_admitted` or `rejoined` result requires the name,
+  role, nonempty `acceptedStart` and a `workReadiness` of `ready`,
+  `waiting_placement_mode`, `placement_blocked` or `no_declared_capacity`.
+- For `pending` and `refused`, `acceptedStart` and `workReadiness` are `null`.
+  Only `refused` carries a non-null `refusal`, one of `not_leader`, `no_quorum`,
+  `unknown_node`, `node_offline` or `handshake_refused`. A `handshake_refused`
+  answer requires the leader's reason in `refusalDetail`. In every other
+  case `refusalDetail` is `null`.
+
+The entry node binds either command to the selected leader, term and exact
+node session. The leader checks the wire deadline and its authority in that
+term before entering the decision. It answers on the original session.
+Cordon can wait for a placement mode order without occupying the placement
+order group. Join calls `NodeAdmissionControl::admit()` once and answers
+inline, including when the handshake is still pending. It sends no order to
+the target. A replacement writer in the same session carries the same request.
+
+A refusal before an order or admission remains evidence during the sender's
+transport allowance. A confirmation requires the original session and
+authority, time remaining on the wire deadline and a matching typed reply.
+A handler failure or loss of confirmation gives the caller `unknown`.
+For join this is a delivery outcome. The admission decision itself has no
+`unknown` value.
+
+On receipt of an acceptance, the entry node compares `acceptedStart` with
+its own start if it is the target, or with the target's current start from
+its own handshake while it has a working route to that target. A mismatch
+gives `unknown`. Without a direct observation the leader's answer stands.
+Neither a neighbor's report nor a previous start establishes a mismatch.
 
 Protected-mode enable and disable expose those same five outcomes to the
 originating worker. A successful enable confirms readiness of the exact
@@ -2355,8 +2384,8 @@ The ordinary session ACK covers the numbered position.
 | `peer_placement_verdict` | returned as the typed reply to `peer_placement_request` | `request` reply, carried by reliable `peer_request_outcome` | `control` | no | `agent` | today |
 | `peer_placement_mode` | a numbered request with a deadline: the leader's order of a node's placement mode. Without an answer the leader reports the result as unknown and does not repeat the order | `request` | `control` | yes | `placement` | today |
 | `peer_placement_mode_status` | only the typed reply to `peer_placement_mode` inside `peer_request_outcome` | `request` reply, carried by reliable `peer_request_outcome` | `control` | no | `placement` | today |
-| `peer_leader_command` | numbered cordon request addressed to the leader for a specific term | `request` | `control` | no | `placement` | today |
-| `peer_leader_command_result` | typed reply to `peer_leader_command` inside a `done` outcome | `request` reply, carried by reliable `peer_request_outcome` | `control` | no | `placement` | today |
+| `peer_leader_command` | numbered cordon or join request addressed to the leader for a specific term | `request` | `control` | no | `placement` | today |
+| `peer_leader_command_result` | placement or admission result inside a `done` outcome for `peer_leader_command` | `request` reply, carried by reliable `peer_request_outcome` | `control` | no | `placement` | today |
 | **Signals, replies, connections and uploads** | | | | | | |
 | `peer_signal` | a confirmed agent signal returns its delivery outcome; an unconfirmed signal has no outcome. An unwritten position can refuse a waiting subscription, command or HTTP request. `actionPageDeliveryId` optionally correlates an action with its exact in-flight ordinary page attempt. A returned related attempt stops the action before admission; proven non-delivery can return `action_error` only with `actionRefusalAllowed: true` and the original browser session. Possible delivery without a result leaves the usual browser wait | of the signal: `request` when `confirmed`, `unguaranteed` when `unconfirmed` | `control` | yes | `agent` | today |
 | `peer_signal`, the portion of an upload | unacknowledged portions replay on a replacement link within the same session | `reliable`, inside the upload's stream | `data` | no | — | today |

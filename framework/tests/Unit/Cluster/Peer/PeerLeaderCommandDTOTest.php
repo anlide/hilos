@@ -4,7 +4,12 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Unit\Cluster\Peer;
 
+use Hilos\Cluster\Admission\NodeAdmissionOutcome;
+use Hilos\Cluster\Admission\NodeAdmissionRefusal;
+use Hilos\Cluster\Admission\NodeAdmissionResult;
+use Hilos\Cluster\Admission\NodeWorkReadiness;
 use Hilos\Cluster\Exception\PeerTransportException;
+use Hilos\Cluster\NodeRole;
 use Hilos\Cluster\Peer\DTO\PeerDTO;
 use Hilos\Cluster\Peer\DTO\PeerLeaderCommandDTO;
 use Hilos\Cluster\Peer\DTO\PeerLeaderCommandResultDTO;
@@ -17,17 +22,24 @@ use Hilos\Cluster\Placement\NodePlacementMode;
 use Hilos\Cluster\Placement\NodePlacementModeOutcome;
 use Hilos\Cluster\Placement\NodePlacementModeRefusal;
 use Hilos\Cluster\Placement\NodePlacementModeResult;
+use Hilos\Constants\CliCommands;
 use Hilos\Socket\DeliveryClass;
 use Hilos\Socket\DeliveryOutcome;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\TestWith;
 use PHPUnit\Framework\TestCase;
 
 final class PeerLeaderCommandDTOTest extends TestCase
 {
-    /** The command preserves its exact target and the transport coordinates on the wire. */
-    public function testCommandTravelsInARequestEnvelope(): void
+    /**
+     * @param string $name Command selected by the caller
+     * @param string $wireName Expected command on the wire
+     */
+    #[TestWith([CliCommands::CLUSTER_CORDON, 'cluster:cordon'])]
+    #[TestWith([CliCommands::CLUSTER_JOIN, 'cluster:join'])]
+    public function testCommandTravelsInARequestEnvelope(string $name, string $wireName): void
     {
-        $command = new PeerLeaderCommandDTO('Node-B', 7);
+        $command = new PeerLeaderCommandDTO('Node-B', 7, $name);
         $coordinates = new PeerRequestWire(17, 1_764_600_030_000);
         $line = $coordinates->line($command);
         $data = json_decode($line, true, flags: JSON_THROW_ON_ERROR);
@@ -36,7 +48,7 @@ final class PeerLeaderCommandDTOTest extends TestCase
             'type' => 'peer_leader_command',
             'requestId' => 17,
             'deadlineAtMs' => 1_764_600_030_000,
-            'command' => 'cluster:cordon',
+            'command' => $wireName,
             'nodeId' => 'Node-B',
             'authorityTerm' => 7,
         ], $data);
@@ -49,24 +61,16 @@ final class PeerLeaderCommandDTOTest extends TestCase
     }
 
     /**
-     * @param NodePlacementModeOutcome $outcome Command result and node view to serialize
+     * @param NodePlacementModeOutcome|NodeAdmissionOutcome $outcome Command result and node view to serialize
      * @param array<string, mixed> $resultFields Expected wire fields for that result
      */
-    #[TestWith([
-        new NodePlacementModeOutcome(NodePlacementModeResult::Applied, null, NodePlacementMode::Blocked, 3, false),
-        ['result' => 'applied', 'refusal' => null, 'mode' => 'blocked', 'revision' => 3, 'confirmed' => false],
-    ])]
-    #[TestWith([
-        new NodePlacementModeOutcome(NodePlacementModeResult::Refused, NodePlacementModeRefusal::NoQuorum, NodePlacementMode::Open, 0, true),
-        ['result' => 'refused', 'refusal' => 'no_quorum', 'mode' => 'open', 'revision' => 0, 'confirmed' => true],
-    ])]
-    #[TestWith([
-        new NodePlacementModeOutcome(NodePlacementModeResult::Unknown, null, null, null, false),
-        ['result' => 'unknown', 'refusal' => null, 'mode' => null, 'revision' => null, 'confirmed' => false],
-    ])]
-    public function testResultRoundTripsAsTheReplyOfACompletedRequest(NodePlacementModeOutcome $outcome, array $resultFields): void
-    {
-        $command = new PeerLeaderCommandDTO('Node-B', 7);
+    #[DataProvider('commandResults')]
+    public function testResultRoundTripsAsTheReplyOfACompletedRequest(
+        NodePlacementModeOutcome|NodeAdmissionOutcome $outcome,
+        array $resultFields,
+    ): void {
+        $join = $outcome instanceof NodeAdmissionOutcome;
+        $command = $join ? new PeerLeaderCommandDTO('Node-B', 7, CliCommands::CLUSTER_JOIN) : new PeerLeaderCommandDTO('Node-B', 7);
         $result = new PeerLeaderCommandResultDTO($command, $outcome);
         $completed = new PeerRequestOutcomeDTO(17, DeliveryOutcome::Done, reply: $result);
 
@@ -76,23 +80,115 @@ final class PeerLeaderCommandDTOTest extends TestCase
             PeerRequestOutcomeDTO::FIELD_OUTCOME => DeliveryOutcome::Done->value,
             PeerRequestOutcomeDTO::FIELD_REPLY => [
                 'type' => 'peer_leader_command_result',
-                'command' => 'cluster:cordon',
+                'command' => $join ? 'cluster:join' : 'cluster:cordon',
                 'nodeId' => 'Node-B',
                 'authorityTerm' => 7,
             ] + $resultFields,
         ], json_decode($completed->toJson(), true, flags: JSON_THROW_ON_ERROR));
         $decoded = PeerDTO::fromWire($completed->toJson());
         self::assertInstanceOf(PeerRequestOutcomeDTO::class, $decoded);
+        self::assertSame(17, $decoded->requestId);
+        self::assertSame(DeliveryOutcome::Done, $decoded->outcome);
         self::assertInstanceOf(PeerLeaderCommandResultDTO::class, $decoded->reply);
         self::assertEquals($outcome, $decoded->reply->outcome);
         self::assertTrue($decoded->reply->matchesRequest($command));
-        self::assertFalse($decoded->reply->matchesRequest(new PeerLeaderCommandDTO('node-b', 7)));
-        self::assertFalse($decoded->reply->matchesRequest(new PeerLeaderCommandDTO('Node-B', 8)));
+        $otherCommand = $join ? CliCommands::CLUSTER_CORDON : CliCommands::CLUSTER_JOIN;
+        self::assertFalse($decoded->reply->matchesRequest(new PeerLeaderCommandDTO('Node-B', 7, $otherCommand)));
+        self::assertFalse($decoded->reply->matchesRequest(new PeerLeaderCommandDTO('node-b', 7, $command->command)));
+        self::assertFalse($decoded->reply->matchesRequest(new PeerLeaderCommandDTO('Node-B', 8, $command->command)));
         self::assertFalse(PeerRequestWire::isApplicationRequest($decoded->reply->getType()));
         self::assertEquals(
             new PeerFrameDelivery(DeliveryClass::Request, PeerLane::Control, afterWrites: false, orderGroups: [PeerOrderGroup::Placement]),
             $decoded->reply->frameDelivery(),
         );
+    }
+
+    /** @return iterable<string, array{NodePlacementModeOutcome|NodeAdmissionOutcome, array<string, mixed>}> Decisions and their exact fields */
+    public static function commandResults(): iterable
+    {
+        yield 'cordon applied' => [
+            new NodePlacementModeOutcome(NodePlacementModeResult::Applied, null, NodePlacementMode::Blocked, 3, false),
+            ['result' => 'applied', 'refusal' => null, 'mode' => 'blocked', 'revision' => 3, 'confirmed' => false],
+        ];
+        yield 'cordon refused' => [
+            new NodePlacementModeOutcome(NodePlacementModeResult::Refused, NodePlacementModeRefusal::NoQuorum, NodePlacementMode::Open, 0, true),
+            ['result' => 'refused', 'refusal' => 'no_quorum', 'mode' => 'open', 'revision' => 0, 'confirmed' => true],
+        ];
+        yield 'cordon unknown' => [
+            new NodePlacementModeOutcome(NodePlacementModeResult::Unknown, null, null, null, false),
+            ['result' => 'unknown', 'refusal' => null, 'mode' => null, 'revision' => null, 'confirmed' => false],
+        ];
+        foreach ([
+            ['admitted', NodeAdmissionResult::Admitted, 'ready', NodeWorkReadiness::Ready, false],
+            ['already_admitted', NodeAdmissionResult::AlreadyAdmitted, 'waiting_placement_mode', NodeWorkReadiness::WaitingPlacementMode, false],
+            ['rejoined', NodeAdmissionResult::Rejoined, 'placement_blocked', NodeWorkReadiness::PlacementBlocked, false],
+            ['already_admitted', NodeAdmissionResult::AlreadyAdmitted, 'no_declared_capacity', NodeWorkReadiness::NoDeclaredCapacity, true],
+        ] as [$wireResult, $result, $wireReadiness, $readiness, $hasVote]) {
+            yield $wireResult . ' ' . $wireReadiness => [
+                new NodeAdmissionOutcome('Node-B', $result, null, null, 'Store', NodeRole::Master, 'run-B', $hasVote, $readiness),
+                ['result' => $wireResult, 'refusal' => null, 'refusalDetail' => null, 'name' => 'Store', 'role' => 'master',
+                    'acceptedStart' => 'run-B', 'hasVote' => $hasVote, 'workReadiness' => $wireReadiness],
+            ];
+        }
+        yield 'pending before a registry entry' => [
+            new NodeAdmissionOutcome('Node-B', NodeAdmissionResult::Pending, null, null, null, null, null, true, null),
+            ['result' => 'pending', 'refusal' => null, 'refusalDetail' => null, 'name' => null, 'role' => null,
+                'acceptedStart' => null, 'hasVote' => true, 'workReadiness' => null],
+        ];
+        yield 'known node reconnecting' => [
+            new NodeAdmissionOutcome('Node-B', NodeAdmissionResult::Pending, null, null, 'Store', NodeRole::Slave, null, false, null),
+            ['result' => 'pending', 'refusal' => null, 'refusalDetail' => null, 'name' => 'Store', 'role' => 'slave',
+                'acceptedStart' => null, 'hasVote' => false, 'workReadiness' => null],
+        ];
+        yield 'known node offline' => [
+            new NodeAdmissionOutcome('Node-B', NodeAdmissionResult::Refused, NodeAdmissionRefusal::NodeOffline, null, 'Store',
+                NodeRole::Slave, null, false, null),
+            ['result' => 'refused', 'refusal' => 'node_offline', 'refusalDetail' => null, 'name' => 'Store', 'role' => 'slave',
+                'acceptedStart' => null, 'hasVote' => false, 'workReadiness' => null],
+        ];
+        foreach ([
+            'not_leader' => NodeAdmissionRefusal::NotLeader,
+            'no_quorum' => NodeAdmissionRefusal::NoQuorum,
+            'unknown_node' => NodeAdmissionRefusal::UnknownNode,
+            'handshake_refused' => NodeAdmissionRefusal::HandshakeRefused,
+        ] as $wire => $refusal) {
+            $detail = $refusal === NodeAdmissionRefusal::HandshakeRefused ? 'Incompatible peer limits' : null;
+            yield $wire => [
+                new NodeAdmissionOutcome('Node-B', NodeAdmissionResult::Refused, $refusal, $detail, null, null, null, false, null),
+                ['result' => 'refused', 'refusal' => $wire, 'refusalDetail' => $detail, 'name' => null, 'role' => null,
+                    'acceptedStart' => null, 'hasVote' => false, 'workReadiness' => null],
+            ];
+        }
+    }
+
+    /**
+     * @param string $command Command associated with the request
+     * @param NodePlacementModeOutcome|NodeAdmissionOutcome $outcome Decision for a different request
+     */
+    #[TestWith([CliCommands::CLUSTER_JOIN, new NodePlacementModeOutcome(NodePlacementModeResult::Unknown, null, null, null, false)])]
+    #[TestWith([
+        CliCommands::CLUSTER_CORDON,
+        new NodeAdmissionOutcome('Node-B', NodeAdmissionResult::Pending, null, null, null, null, null, false, null),
+    ])]
+    #[TestWith([
+        CliCommands::CLUSTER_JOIN,
+        new NodeAdmissionOutcome('node-b', NodeAdmissionResult::Pending, null, null, null, null, null, false, null),
+    ])]
+    public function testReplyRejectsADecisionForAnotherRequest(string $command, NodePlacementModeOutcome|NodeAdmissionOutcome $outcome): void
+    {
+        $this->expectException(PeerTransportException::class);
+        new PeerLeaderCommandResultDTO(new PeerLeaderCommandDTO('Node-B', 7, $command), $outcome);
+    }
+
+    /** An unknown transport outcome cannot report an admission decision. */
+    public function testUnknownDeliveryCannotCarryAJoinReply(): void
+    {
+        $reply = new PeerLeaderCommandResultDTO(
+            new PeerLeaderCommandDTO('Node-B', 7, CliCommands::CLUSTER_JOIN),
+            new NodeAdmissionOutcome('Node-B', NodeAdmissionResult::Pending, null, null, null, null, null, false, null),
+        );
+        $this->expectException(PeerTransportException::class);
+        new PeerRequestOutcomeDTO(17, DeliveryOutcome::Unknown, reply: $reply);
     }
 
     /**
@@ -104,6 +200,11 @@ final class PeerLeaderCommandDTOTest extends TestCase
     #[TestWith([['authorityTerm' => '7']], 'term supplied as text')]
     #[TestWith([['authorityTerm' => -1]], 'negative term')]
     #[TestWith([['command' => 'cluster:cordn']], 'misspelled command')]
+    #[TestWith([[], 'command'], 'command omitted')]
+    #[TestWith([['command' => 'cluster:join'], 'deadlineAtMs'], 'join deadline omitted')]
+    #[TestWith([['command' => 'cluster:join'], 'requestId'], 'join request number omitted')]
+    #[TestWith([['command' => 'cluster:join'], 'authorityTerm'], 'join term omitted')]
+    #[TestWith([['command' => 'cluster:join'], 'nodeId'], 'join target omitted')]
     #[TestWith([[], 'deadlineAtMs'], 'deadline omitted')]
     #[TestWith([[], 'requestId'], 'request number omitted')]
     #[TestWith([['deadlineAtMs' => 0]], 'zero deadline')]
@@ -140,6 +241,7 @@ final class PeerLeaderCommandDTOTest extends TestCase
     #[TestWith([['confirmed' => 1]], 'confirmation supplied as a number')]
     #[TestWith([['confirmed' => true, 'mode' => null]], 'confirmation without mode')]
     #[TestWith([['confirmed' => true, 'revision' => null]], 'confirmation without revision')]
+    #[TestWith([['acceptedStart' => null]], 'cordon with join field')]
     #[TestWith([[], 'refusal'], 'refusal field omitted')]
     #[TestWith([[], 'mode'], 'mode field omitted')]
     #[TestWith([[], 'revision'], 'revision field omitted')]
@@ -159,7 +261,70 @@ final class PeerLeaderCommandDTOTest extends TestCase
         if ($omittedField !== null) {
             unset($reply[$omittedField]);
         }
+        $this->assertMalformedReply($reply);
+    }
 
+    /** @param array<string, mixed> $reply Incomplete or inconsistent join reply */
+    #[DataProvider('malformedJoinReplies')]
+    public function testMalformedJoinResultIsRejected(array $reply): void
+    {
+        $this->assertMalformedReply($reply);
+    }
+
+    /** @return iterable<string, array{array<string, mixed>}> One mistake in a join reply */
+    public static function malformedJoinReplies(): iterable
+    {
+        $pending = [
+            'type' => 'peer_leader_command_result',
+            'command' => 'cluster:join',
+            'nodeId' => 'Node-B',
+            'authorityTerm' => 7,
+            'result' => 'pending',
+            'refusal' => null,
+            'refusalDetail' => null,
+            'name' => null,
+            'role' => null,
+            'acceptedStart' => null,
+            'hasVote' => false,
+            'workReadiness' => null,
+        ];
+        foreach (array_keys($pending) as $field) {
+            $incomplete = $pending;
+            unset($incomplete[$field]);
+            yield 'missing ' . $field => [$incomplete];
+        }
+        $accepted = [
+            'result' => 'admitted', 'name' => 'Store', 'role' => 'slave', 'acceptedStart' => 'run-B', 'workReadiness' => 'ready',
+        ] + $pending;
+        $refused = ['result' => 'refused', 'refusal' => 'handshake_refused'] + $pending;
+        yield 'transport outcome as result' => [['result' => 'unknown'] + $pending];
+        yield 'numeric vote' => [['hasVote' => 1] + $pending];
+        yield 'vote left undecided' => [['hasVote' => null] + $pending];
+        yield 'unknown role' => [['role' => 'worker'] + $accepted];
+        yield 'unknown readiness' => [['workReadiness' => 'waiting'] + $accepted];
+        yield 'name alone' => [['name' => 'Store'] + $pending];
+        yield 'role alone' => [['role' => 'slave'] + $pending];
+        yield 'blank name' => [['name' => ''] + $accepted];
+        yield 'acceptance without node record' => [['name' => null, 'role' => null] + $accepted];
+        yield 'acceptance without start' => [['acceptedStart' => null] + $accepted];
+        yield 'blank start' => [['acceptedStart' => ''] + $accepted];
+        yield 'acceptance without readiness' => [['workReadiness' => null] + $accepted];
+        yield 'pending with start' => [['acceptedStart' => 'run-B'] + $pending];
+        yield 'refused with readiness' => [['workReadiness' => 'ready', 'refusal' => 'no_quorum'] + $refused];
+        yield 'accepted with refusal' => [['refusal' => 'no_quorum'] + $accepted];
+        yield 'refused without reason' => [['result' => 'refused'] + $pending];
+        yield 'unknown refusal' => [['refusal' => 'offline'] + $refused];
+        yield 'handshake refusal without detail' => [$refused];
+        yield 'blank handshake detail' => [['refusalDetail' => ''] + $refused];
+        yield 'detail for another refusal' => [['refusal' => 'unknown_node', 'refusalDetail' => 'Peer limits'] + $refused];
+        yield 'join with mode' => [['mode' => null] + $pending];
+        yield 'join with revision' => [['revision' => 0] + $pending];
+        yield 'join with confirmation' => [['confirmed' => false] + $pending];
+    }
+
+    /** @param array<string, mixed> $reply Reply that must fail inside its real envelope */
+    private function assertMalformedReply(array $reply): void
+    {
         $this->expectException(PeerTransportException::class);
         PeerDTO::fromWire(json_encode([
             PeerDTO::TYPE => PeerRequestOutcomeDTO::MESSAGE_TYPE,

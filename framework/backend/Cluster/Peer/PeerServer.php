@@ -39,6 +39,7 @@ use Hilos\Cluster\Exception\PeerTransportException;
 
 use Hilos\Cluster\Admission\NodeAdmissionControl;
 use Hilos\Cluster\Admission\NodeAdmissionMesh;
+use Hilos\Cluster\Admission\NodeAdmissionOutcome;
 use Hilos\Cluster\AgentSignalMesh;
 use Hilos\Cluster\ClientMesh;
 use Hilos\Cluster\ClientSignalSink;
@@ -180,6 +181,7 @@ use Hilos\Cluster\RtSyncSink;
 use Hilos\Cluster\PeerSessionInspector;
 use Hilos\Cluster\SourceInterestMesh;
 use Hilos\Cluster\Tls\ClusterTlsConfig;
+use Hilos\Constants\CliCommands;
 use Hilos\Constants\EnvConstants;
 use Hilos\Constants\HilosAgentType;
 use Hilos\Constants\SignalConstants;
@@ -4378,10 +4380,10 @@ final class PeerServer extends AbstractTlsServer implements
     }
 
     /**
-     * Answers in the accepting session after the placement mode control settles the command.
+     * Answers in the accepting session. Only cordon enters the placement mode control.
      *
      * @param PeerNodeSession $held Authenticated source generation
-     * @param PeerLeaderCommandDTO $frame Cordon addressed to this node in a specific term
+     * @param PeerLeaderCommandDTO $frame Command addressed to this node in a specific term
      * @param PeerRequestReply $reply Reply on the requesting session
      * @throws PeerTransportException When the request has no deadline or the reply is invalid
      * @throws ClusterDisabledException When cluster mode is disabled
@@ -4399,21 +4401,26 @@ final class PeerServer extends AbstractTlsServer implements
         }
 
         $reply->defer();
-        $commands->executeCordon(
+        $commands->execute(
             $frame,
             $deadlineAtMs,
-            function (NodePlacementModeOutcome|ClusterLeaderCommandEnd $outcome) use ($held, $frame, $reply, $deadlineAtMs): void {
+            function (NodeAdmissionOutcome|NodePlacementModeOutcome|ClusterLeaderCommandEnd $outcome) use (
+                $held, $frame, $reply, $deadlineAtMs,
+            ): void {
                 if (!$this->isCurrentPeerSession($held)) {
                     return;
                 }
-                match (true) {
-                    $outcome instanceof NodePlacementModeOutcome => $reply->done(
+                if (!$outcome instanceof ClusterLeaderCommandEnd) {
+                    $reply->done(
                         new PeerLeaderCommandResultDTO($frame, $outcome),
-                        $outcome->refusedBeforeOrder() ? null : fn (): bool => $this->requestTimeMs() < $deadlineAtMs
-                            && $this->leadsCordonTerm($frame->authorityTerm),
-                    ),
-                    $outcome === ClusterLeaderCommandEnd::Expired => $reply->expired(),
-                    $outcome === ClusterLeaderCommandEnd::NotLeader => $reply->refuse(DeliveryRefusalReason::NotLeader),
+                        ClusterLeaderCommands::refusedBeforeEffect($outcome) ? null : fn (): bool =>
+                            $this->requestTimeMs() < $deadlineAtMs && $this->leadsCommandTerm($frame->authorityTerm),
+                    );
+                    return;
+                }
+                match ($outcome) {
+                    ClusterLeaderCommandEnd::Expired => $reply->expired(),
+                    ClusterLeaderCommandEnd::NotLeader => $reply->refuse(DeliveryRefusalReason::NotLeader),
                     default => $reply->unknown(),
                 };
             },
@@ -4537,15 +4544,15 @@ final class PeerServer extends AbstractTlsServer implements
     }
 
     /**
-     * @internal Sends cordon to the one selected leader on the session chosen here.
+     * @internal Sends one command to the selected leader on the session chosen here.
      *
      * @param string $leaderId Leader selected by the caller
-     * @param PeerLeaderCommandDTO $frame Cordon and the authority term that was selected
+     * @param PeerLeaderCommandDTO $frame Command and the authority term that was selected
      * @param int $deadlineAtMs Caller's absolute UTC upper limit for entering the decision
-     * @param Closure(NodePlacementModeOutcome|ClusterLeaderCommandEnd): void $onOutcome Told once on a later master turn
+     * @param Closure(NodeAdmissionOutcome|NodePlacementModeOutcome|ClusterLeaderCommandEnd): void $onOutcome Told once on a later master turn
      * @throws RandomException When session lookup or peer request admission cannot obtain entropy
      */
-    public function forwardCordon(string $leaderId, PeerLeaderCommandDTO $frame, int $deadlineAtMs, Closure $onOutcome): void
+    public function forwardLeaderCommand(string $leaderId, PeerLeaderCommandDTO $frame, int $deadlineAtMs, Closure $onOutcome): void
     {
         $held = $this->sessionForAdmission($leaderId);
         if ($this->deliveryNodeId === $leaderId && $this->deliverySession !== $held) {
@@ -4569,8 +4576,7 @@ final class PeerServer extends AbstractTlsServer implements
                     $result->outcome === DeliveryOutcome::Refused && $result->reason === DeliveryRefusalReason::NotLeader =>
                         ClusterLeaderCommandEnd::NotLeader,
                     $result->outcome === DeliveryOutcome::Done && $reply instanceof PeerLeaderCommandResultDTO && $reply->matchesRequest($frame)
-                        && ($reply->outcome->refusedBeforeOrder() || ($held !== null && $this->isCurrentPeerSession($held)
-                            && $sentWire !== null && $this->requestTimeMs() < $sentWire->deadlineAtMs && $sameAuthority())) => $reply->outcome,
+                        => $this->leaderCommandOutcome($reply, $held, $sentWire, $sameAuthority),
                     default => ClusterLeaderCommandEnd::Unknown,
                 });
             },
@@ -4599,13 +4605,55 @@ final class PeerServer extends AbstractTlsServer implements
     }
 
     /**
-     * @internal Tests local cordon authority before a decision and before confirming its effect.
+     * A proved refusal survives the transport allowance. An acceptance must still agree with
+     * any direct observation of the target's run at the node that opened the request.
+     *
+     * @param PeerLeaderCommandResultDTO $reply Reply matching the command, term and target
+     * @param ?PeerNodeSession $held Session selected for the request
+     * @param ?PeerRequestWire $wire Coordinates actually sent
+     * @param Closure(): bool $sameAuthority Whether the selected leader and term still hold
+     * @return NodeAdmissionOutcome|NodePlacementModeOutcome|ClusterLeaderCommandEnd Decision or lost confirmation
+     */
+    private function leaderCommandOutcome(
+        PeerLeaderCommandResultDTO $reply, ?PeerNodeSession $held, ?PeerRequestWire $wire, Closure $sameAuthority,
+    ): NodeAdmissionOutcome|NodePlacementModeOutcome|ClusterLeaderCommandEnd {
+        $outcome = $reply->outcome;
+        $matches = match ($reply->request->command) {
+            CliCommands::CLUSTER_CORDON => $outcome instanceof NodePlacementModeOutcome,
+            CliCommands::CLUSTER_JOIN => $outcome instanceof NodeAdmissionOutcome,
+        };
+        if (!$matches) {
+            return ClusterLeaderCommandEnd::Unknown;
+        }
+        if (ClusterLeaderCommands::refusedBeforeEffect($outcome)) {
+            return $outcome;
+        }
+        if ($held === null || !$this->isCurrentPeerSession($held) || $wire === null
+            || $this->requestTimeMs() >= $wire->deadlineAtMs || !$sameAuthority()) {
+            return ClusterLeaderCommandEnd::Unknown;
+        }
+        if ($outcome instanceof NodeAdmissionOutcome && $outcome->isAccepted()) {
+            $nodeId = $reply->request->nodeId;
+            $start = match (true) {
+                $nodeId === $this->localIdentity->nodeId => $this->localStart,
+                $this->hasActiveRoute($nodeId) => $this->registry()?->node($nodeId)?->start,
+                default => null,
+            };
+            if ($start !== null && !$outcome->matchesAccepted($nodeId, $start)) {
+                return ClusterLeaderCommandEnd::Unknown;
+            }
+        }
+        return $outcome;
+    }
+
+    /**
+     * @internal Tests local leadership before a decision and before confirming its effect.
      *
      * @param int $term Term addressed by the command
      * @return bool Whether this node can answer as leader of that term
      * @throws EnvException When a cluster env value cannot be read
      */
-    public function leadsCordonTerm(int $term): bool
+    public function leadsCommandTerm(int $term): bool
     {
         $leadership = Hilos::$cluster?->leadership();
         return !$this->preparingShutdown && $leadership instanceof LeadershipTerm && $leadership->amLeader()
@@ -6141,7 +6189,7 @@ final class PeerServer extends AbstractTlsServer implements
     }
 
     /**
-     * @internal Shares the peer request clock with the local cordon decision.
+     * @internal Shares the peer request clock with the local leader decision.
      * @return int Current UTC milliseconds on this node
      */
     public function requestTimeMs(): int

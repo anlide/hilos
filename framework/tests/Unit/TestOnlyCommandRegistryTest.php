@@ -50,6 +50,7 @@ final class TestOnlyCommandRegistryTest extends TestCase
         $this->assertFalse(TestOnlyCommandRegistry::isTestOnly(CliCommands::CLUSTER_NODES));
         $this->assertFalse(TestOnlyCommandRegistry::isTestOnly(CliCommands::CLUSTER_RELOAD));
         $this->assertFalse(TestOnlyCommandRegistry::isTestOnly(CliCommands::CLUSTER_CORDON));
+        $this->assertFalse(TestOnlyCommandRegistry::isTestOnly(CliCommands::CLUSTER_JOIN));
     }
 
     public function testANameNoAgentDeclaresIsJudgedAllTheSame(): void

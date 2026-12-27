@@ -5,6 +5,8 @@ declare(strict_types=1);
 namespace Hilos\Tests\Unit;
 
 use Closure;
+use Hilos\Cluster\Admission\NodeAdmissionControl;
+use Hilos\Cluster\Admission\NodeAdmissionMesh;
 use Hilos\Cluster\ClusterContext;
 use Hilos\Cluster\ClusterLeaderCommands;
 use Hilos\Cluster\Consensus\ClusterConsensusConfig;
@@ -17,12 +19,15 @@ use Hilos\Cluster\Peer\DTO\PeerDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlacementModeDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlacementModeStatusDTO;
 use Hilos\Cluster\Peer\DTO\PeerSignalDTO;
+use Hilos\Cluster\Peer\PeerServer;
 use Hilos\Cluster\Peer\Request\PeerRequestOutcome;
+use Hilos\Cluster\Peer\Topic\MembershipLeadership;
 use Hilos\Cluster\Placement\NodePlacementMode;
 use Hilos\Cluster\Placement\NodePlacementModeControl;
 use Hilos\Cluster\Placement\NodePlacementModeMesh;
 use Hilos\Socket\DeliveryOutcome;
 use Hilos\Tests\Unit\Cluster\Peer\ScriptedPeerNetwork;
+use Hilos\Tests\Unit\Cluster\Peer\ScriptedPeerPipe;
 use Hilos\Tests\Unit\Fixtures\PageAgentRestartTestManager;
 use Hilos\Core\Router\SignalName;
 use Hilos\Core\Router\SignalType;
@@ -301,6 +306,140 @@ final class CommandClientDeadlineTest extends TestCase
         self::assertFalse($this->loop->hasReadyWork());
     }
 
+    /** @param bool $expires Whether the socket window closes inside admission */
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function testSynchronousJoinHoldsBeforeAdmissionAndReleasesItsBufferedPing(bool $expires): void
+    {
+        putenv('APP_ENV=production');
+        [$client, $server, $console] = $this->client();
+        $mesh = $this->createMock(NodeAdmissionMesh::class);
+        $mesh->expects(self::once())->method('isStartupKnownNode')->with('a')->willReturn(true);
+        $mesh->expects(self::once())->method('isVoter')->with('a')->willReturnCallback(function () use ($client, $server, $expires): bool {
+            self::assertNotNull($this->deadline($client));
+            self::assertSame($this->deadline($client), $this->timer($client)->getDeadline());
+            $this->heldAttempt($client, $server);
+            if ($expires) {
+                $this->makeDue($client);
+            }
+            return true;
+        });
+        $this->withCordonLeader($this->createStub(NodePlacementModeMesh::class), function () use ($mesh, $client, $server, $console, $expires): void {
+            Hilos::$cluster->registerNodeAdmissionControl(new NodeAdmissionControl('a', $mesh));
+            $this->send($console, new CommandRequestDTO('join', CliCommands::CLUSTER_JOIN, [CommandConstants::FIELD_NODE_ID => 'a']));
+            $this->send($console, new CommandRequestDTO('ping', CommandConstants::COMMAND_PING));
+            $this->poll();
+            self::assertEquals([
+                CommandReplyDTO::ok('join', $expires ? ['nodeId' => 'a', 'result' => 'unknown'] : [
+                    'nodeId' => 'a', 'result' => 'already_admitted', 'name' => 'Node a', 'role' => 'master',
+                    'acceptedStart' => Hilos::$cluster->registry()->node('a')->start, 'hasVote' => true, 'workReadiness' => 'no_declared_capacity',
+                ]),
+                CommandReplyDTO::ok('ping'),
+            ], $this->replies($console));
+            self::assertNull($this->deadline($client));
+            self::assertNull($this->timer($client)->getDeadline());
+            self::assertSame([], new ReflectionProperty(CommandServer::class, 'heldAgentRequests')->getValue($server));
+            self::assertNull(Hilos::$sr->getNextQueuedSignal());
+        });
+    }
+
+    /** @param bool $expires Whether the held deadline falls due before the leader's refusal arrives */
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function testJoinChecksTheHoldWhenTheReplyRunsBeforeTheTimer(bool $expires): void
+    {
+        [$client, $server, $console] = $this->client();
+        $network = new ScriptedPeerNetwork();
+        try {
+            $pipe = $this->joinNetwork($network);
+            $pipe->hold('a');
+            $this->send($console, new CommandRequestDTO('join', CliCommands::CLUSTER_JOIN, [CommandConstants::FIELD_NODE_ID => 'missing']));
+            $this->send($console, new CommandRequestDTO('ping', CommandConstants::COMMAND_PING));
+            $network->within('s', $this->poll(...));
+            $network->run();
+            $this->heldAttempt($client, $server);
+            self::assertSame([], $this->replies($console));
+
+            if ($expires) {
+                $this->makeDue($client);
+            }
+            $pipe->release('a');
+            $network->run();
+            // Only the peer callback has run. The command socket has not serviced its timer.
+            self::assertNull($this->deadline($client));
+            self::assertNull($this->timer($client)->getDeadline());
+            self::assertSame([], new ReflectionProperty(CommandServer::class, 'heldAgentRequests')->getValue($server));
+            $network->within('s', $this->poll(...));
+            self::assertEquals([
+                $expires ? CommandReplyDTO::ok('join', ['nodeId' => 'missing', 'result' => 'unknown'])
+                    : CommandReplyDTO::error('join', 'Node missing: unknown_node'),
+                CommandReplyDTO::ok('ping'),
+            ], $this->replies($console));
+            self::assertNull(Hilos::$sr->getNextQueuedSignal());
+        } finally {
+            $network->close();
+        }
+    }
+
+    /** @param bool $timeout Whether the original caller waits until expiry or disconnects */
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function testLateJoinCannotCompleteARepeatWithTheSameCorrelationAndTarget(bool $timeout): void
+    {
+        [$first, $server, $firstConsole] = $this->client();
+        [$second, , $secondConsole] = $this->client($server);
+        $network = new ScriptedPeerNetwork();
+        try {
+            $pipe = $this->joinNetwork($network);
+            $entry = $network->server('s');
+            $pipe->hold('a');
+            $request = new CommandRequestDTO('retry', CliCommands::CLUSTER_JOIN, [CommandConstants::FIELD_NODE_ID => 's']);
+            $this->send($firstConsole, $request);
+            $network->within('s', $this->poll(...));
+            $network->run();
+            $attempt = $this->heldAttempt($first, $server);
+            self::assertSame([], $this->replies($firstConsole));
+            if ($timeout) {
+                $this->send($firstConsole, new CommandRequestDTO('ping', CommandConstants::COMMAND_PING));
+                $this->makeDue($first);
+                $network->within('s', $this->poll(...));
+                self::assertEquals([
+                    CommandReplyDTO::ok('retry', ['nodeId' => 's', 'result' => 'unknown']),
+                    CommandReplyDTO::ok('ping'),
+                ], $this->replies($firstConsole));
+            } else {
+                $socket = $first->getSocket();
+                $this->sockets = array_filter($this->sockets, static fn (Socket $entry): bool => $entry !== $socket);
+                $first->close();
+            }
+            self::assertNull($this->deadline($first));
+            self::assertSame([], new ReflectionProperty(CommandServer::class, 'heldAgentRequests')->getValue($server));
+
+            $pipe->hold('s');
+            $this->send($secondConsole, $request);
+            $network->within('s', $this->poll(...));
+            self::assertNotSame($attempt, $this->heldAttempt($second, $server));
+            $pipe->release('a');
+            $network->run();
+            $network->within('s', $this->poll(...));
+            self::assertSame([], $this->replies($firstConsole));
+            self::assertSame([], $this->replies($secondConsole));
+            self::assertNotNull($this->deadline($second));
+
+            $pipe->release('s');
+            $network->run();
+            $network->within('s', $this->poll(...));
+            self::assertEquals([CommandReplyDTO::ok('retry', [
+                'nodeId' => 's', 'result' => 'already_admitted', 'name' => 'Node s', 'role' => 'slave',
+                'acceptedStart' => $entry->localStart(), 'hasVote' => false, 'workReadiness' => 'no_declared_capacity',
+            ])], $this->replies($secondConsole));
+            self::assertNull($this->deadline($second));
+            self::assertNull(Hilos::$sr->getNextQueuedSignal());
+        } finally {
+            $network->close();
+        }
+    }
+
     public function testSynchronousCordonHoldsBeforeTheOutcomeAndReleasesItsBufferedPing(): void
     {
         putenv('APP_ENV=production');
@@ -564,6 +703,51 @@ final class CommandClientDeadlineTest extends TestCase
         Hilos::$cluster = $this->previousCluster;
         putenv($this->previousAppEnv === false ? 'APP_ENV' : 'APP_ENV=' . $this->previousAppEnv);
         putenv($this->previousReadSize === false ? 'SOCKET_READ_BUFFER_SIZE' : 'SOCKET_READ_BUFFER_SIZE=' . $this->previousReadSize);
+    }
+
+    /**
+     * @param CommandClient $client Socket waiting for its own attempt
+     * @param CommandServer $server Server holding this socket
+     * @return string Attempt registered on both sides
+     */
+    private function heldAttempt(CommandClient $client, CommandServer $server): string
+    {
+        $attempt = new ReflectionProperty(CommandClient::class, 'heldAttemptId')->getValue($client);
+        self::assertIsString($attempt);
+        $held = new ReflectionProperty(CommandServer::class, 'heldAgentRequests')->getValue($server);
+        self::assertSame([$attempt], array_keys($held));
+        self::assertSame($client, $held[$attempt]['client']);
+        return $attempt;
+    }
+
+    /**
+     * @param ScriptedPeerNetwork Network shared by the leader and the command entry
+     * @return ScriptedPeerPipe Established link from slave s to leader a
+     */
+    private function joinNetwork(ScriptedPeerNetwork $network): ScriptedPeerPipe
+    {
+        $network->addNode('a');
+        $network->addNode('s', NodeRole::Slave, router: Hilos::$sr);
+        $leader = $network->server('a');
+        $entry = $network->server('s');
+        $network->within('a', static function () use ($leader): void {
+            $coordinator = new ClusterCoordinator(new ClusterConsensusConfig('a', ['a'], 1, 1000, 1000, 100), $leader,
+                new NullLeadershipObserver());
+            new ReflectionProperty(PeerServer::class, 'coordinator')->setValue($leader, $coordinator);
+            Hilos::$cluster->registerLeadership($coordinator);
+            $leader->bindLeaderCommands();
+            $coordinator->tick(1000.0);
+            $coordinator->tick(1002.0);
+        });
+        $network->within('s', static function () use ($entry): void {
+            $membership = new MembershipLeadership();
+            new ReflectionProperty(PeerServer::class, 'membershipLeadership')->setValue($entry, $membership);
+            Hilos::$cluster->registerLeadership($membership);
+            $entry->bindLeaderCommands();
+        });
+        $pipe = $network->link('s', 'a');
+        $network->run();
+        return $pipe;
     }
 
     /** @param NodePlacementModeMesh $mesh Destination of the leader's placement mode orders

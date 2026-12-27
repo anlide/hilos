@@ -5,6 +5,9 @@ declare(strict_types=1);
 namespace Hilos\Tests\Unit\Cluster\Peer;
 
 use Closure;
+use Hilos\Cluster\Admission\NodeAdmissionOutcome;
+use Hilos\Cluster\Admission\NodeAdmissionResult;
+use Hilos\Cluster\Admission\NodeWorkReadiness;
 use Hilos\Cluster\ClusterLeaderCommandEnd;
 use Hilos\Cluster\ClusterNode;
 use Hilos\Cluster\Consensus\ClusterConsensusConfig;
@@ -14,6 +17,7 @@ use Hilos\Cluster\LeadershipObserver;
 use Hilos\Cluster\MembershipObserver;
 use Hilos\Cluster\NodeRole;
 use Hilos\Cluster\Peer\DTO\PeerLeaderCommandDTO;
+use Hilos\Cluster\Peer\DTO\PeerLeaderCommandResultDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlacementModeDTO;
 use Hilos\Cluster\Peer\DTO\PeerPongDTO;
 use Hilos\Cluster\Peer\DTO\PeerRequestOutcomeDTO;
@@ -21,6 +25,7 @@ use Hilos\Cluster\Peer\PeerFrameDelivery;
 use Hilos\Cluster\Peer\PeerLink;
 use Hilos\Cluster\Peer\PeerSendAdmission;
 use Hilos\Cluster\Peer\PeerServer;
+use Hilos\Cluster\Peer\Request\PeerRequestOutcome;
 use Hilos\Cluster\Peer\Request\PeerRequestWire;
 use Hilos\Cluster\Peer\Session\PeerSession;
 use Hilos\Cluster\Peer\Topic\MembershipLeadership;
@@ -45,6 +50,7 @@ use Hilos\ProtectedMode\ProtectedModeCoordinator;
 use Hilos\Socket\Client\CommandClient;
 use Hilos\Socket\Command\DTO\CommandReplyDTO;
 use Hilos\Socket\Command\DTO\CommandRequestDTO;
+use Hilos\Socket\DeliveryOutcome;
 use Hilos\Socket\Server\CommandServer;
 use Hilos\Tests\Unit\Cluster\Placement\NativePlacementExecutor;
 use Hilos\Utils\Helpers\TimeHelper;
@@ -157,6 +163,33 @@ final class PlacementBlockNetworkTest extends TestCase
         $this->network->run();
         self::assertEquals([$reply], $repeat());
         self::assertSame($orders, $this->placementOrders());
+    }
+
+    /** An admission shares the leader entry with cordon and leaves the target open. */
+    public function testJoinAdmitsWithoutOrderingAPlacementBlock(): void
+    {
+        $this->cordonNetwork();
+        $sender = $this->network->server('t');
+        $answers = [];
+        $this->network->within('t', static function () use ($sender, &$answers): void {
+            $leadership = Hilos::$cluster->leadership();
+            self::assertInstanceOf(LeadershipTerm::class, $leadership);
+            self::assertSame('a', $leadership->leaderId());
+            $join = new PeerLeaderCommandDTO('s', $leadership->term(), CliCommands::CLUSTER_JOIN);
+            $sender->request('a', $join, static function (PeerRequestOutcome $outcome) use (&$answers): void {
+                $answers[] = $outcome;
+            });
+        });
+        $this->network->run();
+
+        $join = new PeerLeaderCommandDTO('s', 1, CliCommands::CLUSTER_JOIN);
+        $accepted = new NodeAdmissionOutcome(
+            's', NodeAdmissionResult::Admitted, null, null, 'Node s', NodeRole::Slave,
+            $this->network->server('s')->localStart(), false, NodeWorkReadiness::Ready,
+        );
+        self::assertEquals([new PeerRequestOutcome(DeliveryOutcome::Done, reply: new PeerLeaderCommandResultDTO($join, $accepted))], $answers);
+        self::assertSame([], $this->placementOrders());
+        self::assertSame(NodePlacementReading::Open, $this->reading('a', 's'));
     }
 
     #[TestWith(['a'])]
@@ -413,7 +446,7 @@ final class PlacementBlockNetworkTest extends TestCase
         $answers = [];
         $this->network->within('t', static function () use ($server, $request, &$answers): void {
             self::assertSame('b', Hilos::$cluster->leadership()->leaderId());
-            $server->forwardCordon(
+            $server->forwardLeaderCommand(
                 'a',
                 $request,
                 $server->requestTimeMs() + PeerFrameDelivery::DEFAULT_REQUEST_DEADLINE_MS,

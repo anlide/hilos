@@ -9,24 +9,32 @@ use Hilos\Cluster\Peer\PeerFrameDelivery;
 use Hilos\Cluster\Peer\PeerLane;
 use Hilos\Cluster\Peer\PeerOrderGroup;
 use Hilos\Constants\CliCommands;
+use Hilos\Constants\CommandConstants;
 use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\Socket\DeliveryClass;
 
-/** Operator's placement command addressed to the leader in a specific term. */
+/** Operator's cordon or join request addressed to the leader in a specific term. */
 final class PeerLeaderCommandDTO extends PeerDTO
 {
     public const string MESSAGE_TYPE = 'peer_leader_command';
-    public const string FIELD_COMMAND = 'command';
-    public const string FIELD_NODE_ID = 'nodeId';
+    public const string FIELD_COMMAND = CommandConstants::FIELD_COMMAND;
+    public const string FIELD_NODE_ID = CommandConstants::FIELD_NODE_ID;
     public const string FIELD_AUTHORITY_TERM = PeerDTO::FIELD_AUTHORITY_TERM;
 
     /**
-     * @param string $nodeId Exact id of the node whose placement mode is requested to change
+     * @param string $nodeId Exact id of the target node
      * @param int $authorityTerm Leadership term the caller addresses
-     * @throws PeerTransportException When the node id is empty
+     * @param string $command Operator command to run on the leader
+     * @throws PeerTransportException When the node id is empty or the command is unsupported
      */
-    public function __construct(public readonly string $nodeId, public readonly int $authorityTerm)
-    {
+    public function __construct(
+        public readonly string $nodeId,
+        public readonly int $authorityTerm,
+        public readonly string $command = CliCommands::CLUSTER_CORDON,
+    ) {
+        if (!in_array($command, [CliCommands::CLUSTER_CORDON, CliCommands::CLUSTER_JOIN], true)) {
+            throw new PeerTransportException('Unknown peer leader command');
+        }
         if ($nodeId === '') {
             throw new PeerTransportException('Peer leader command requires a nonempty nodeId');
         }
@@ -49,7 +57,7 @@ final class PeerLeaderCommandDTO extends PeerDTO
     {
         return [
             self::TYPE => self::MESSAGE_TYPE,
-            self::FIELD_COMMAND => CliCommands::CLUSTER_CORDON,
+            self::FIELD_COMMAND => $this->command,
             self::FIELD_NODE_ID => $this->nodeId,
             self::FIELD_AUTHORITY_TERM => $this->authorityTerm,
         ];
@@ -58,21 +66,20 @@ final class PeerLeaderCommandDTO extends PeerDTO
     /**
      * Reads the command identity shared by the request and its nested reply.
      *
-     * @param array<string, mixed> Payload carrying the command identity
+     * @param array<string, mixed> $data Payload carrying the command identity
      * @return static Restored command
      * @throws PeerTransportException When the command, node id or term is missing or invalid
      */
     public static function fromArray(array $data): static
     {
         try {
-            if (self::requireString($data, self::FIELD_COMMAND) !== CliCommands::CLUSTER_CORDON) {
-                throw new PeerTransportException('Unknown peer leader command');
-            }
-            $nodeId = self::requireString($data, self::FIELD_NODE_ID);
+            return new static(
+                self::requireString($data, self::FIELD_NODE_ID),
+                self::readAuthorityTerm($data),
+                self::requireString($data, self::FIELD_COMMAND),
+            );
         } catch (InvalidFormatException $exception) {
             throw new PeerTransportException('Peer leader command is malformed', previous: $exception);
         }
-
-        return new static($nodeId, self::readAuthorityTerm($data));
     }
 }

@@ -1688,7 +1688,7 @@ implementation responsible for that rule.
 | **Block new placements** | `php cli.php cluster:cordon <nodeId>` uses the closed command port. The current leader decides with quorum and requires the target's own mode statement on its current session | Success reports the confirmed block and its revision. If the outcome is unknown and the block is still needed, repeat the same command manually. A confirmed block returns its existing revision |
 | **Drain** | Operator → current leader with quorum, even for a first request on a node that still allows new placements (not in the code yet — HIL-2780). The leader allows at most one active drain per node, and an accepted drain establishes or keeps the placement block before any moves (not in the code yet — HIL-2780). Administrator → same operation after confirmation (not in the code yet — HIL-2798) | After a lost reply or a leader change, repeat the same request with the current leader to check the original drain for completion with no moves left, partial progress, refusal to begin or a still unknown outcome (not in the code yet — HIL-2780). The repeat returns the original drain's confirmed outcome once known, even after completion, without starting a second drain (not in the code yet — HIL-2780) |
 | **Lift the block** | Operator → current leader with quorum, without silently cancelling an active drain (not in the code yet — HIL-2789) | Verify the block is lifted on the same node and confirm a previously drained master's return to the shared browser entrance separately (not in the code yet — HIL-2789). On conflict with an active drain, read back both the placement mode and the drain outcome before retrying (not in the code yet — HIL-2789) |
-| **Admit a node** | Operator → current leader with quorum (not in the code yet — HIL-2791). The leader accepts a node only after the node's normal startup and peer handshake, over its own working link with it (`NodeAdmissionControl::admit()`) | An acceptance names the start it is for: compare it with the node's current one before retrying. On a refusal correct the prerequisite it names. After `pending` ask again |
+| **Admit a node** | `php cli.php cluster:join <nodeId>` on the closed command port of any node reaches the current leader. Acceptance requires quorum and a completed handshake with a working link for a remote target | Compare the node id and accepted start with the target's current run. Correct a refused prerequisite before retrying. Repeat manually after `pending` or `unknown` |
 | **Change one vote** | Operator → current leader with a majority at each step, adding one ready candidate or removing one voter (not in the code yet — HIL-2784) | Reject competing changes (not in the code yet — HIL-2784). Before starting another change, verify the confirmed outcome of this same transition and the corresponding voter set and majority threshold with the current leader holding quorum (not in the code yet — HIL-2784). A refusal leaves the previously accepted voter set in force (not in the code yet — HIL-2784) |
 
 **Placement block.** A node's placement mode is `open` or `blocked`, with a
@@ -1811,11 +1811,17 @@ Even a complete drain leaves the server running with its vote intact and
 cannot by itself authorize shutdown (not in the code yet — HIL-2780).
 
 **Admission and votes.** A prepared node comes in by its own startup and peer
-handshake, with no restart of its peers. `NodeAdmissionControl::admit()` lets
-nobody past that check, sends nothing and grants no vote: a leader that sees a
-quorum reads what the handshake ended with and answers for the node's current
-run. It accepts another node only over its own working link with it, so a node
-known from a neighbor alone, or one whose link is cut, is not accepted.
+handshake, with no restart of its peers. Run [`php cli.php cluster:join <nodeId>`](command-server.md#join-at-the-command-port)
+on any node, including the target. The receiving master chooses the leader
+and term once. It executes locally if it leads, otherwise it forwards once
+even if its own registry has no entry for the target. A working cluster keeps
+its voter set, majority threshold and running placements. New work follows
+the usual placement rules.
+
+The leader calls `NodeAdmissionControl::admit()` once. With quorum it
+reads its own local record for itself. For another node it requires its own
+working link and the current start it learned at the handshake. Admission
+leaves connections, placement blocks and voting rights unchanged.
 
 - An acceptance names the node's id, readable name, role and accepted start. It
   is `admitted` for a new node, `rejoined` for another run of a node this leader
@@ -1833,6 +1839,9 @@ known from a neighbor alone, or one whose link is cut, is not accepted.
 - The accepted runs are remembered by the leader's process. After a leadership
   change the same run can be named accepted for the first time. A repeat is still
   safe when the caller compares the id together with the start.
+- A missing confirmation or direct evidence of a different current start
+  at the entry node gives `unknown`. Without a direct link to the target,
+  the entry can still report what the leader confirmed at decision time.
 
 Assemble the first voter set from the initial voter list only when all masters
 on that list are online, each of them has no file yet or still holds the first
@@ -1893,7 +1902,14 @@ environments.
   block at its existing revision.
 - Lift the block (not in the code yet — HIL-2789).
 - Drain a node (not in the code yet — HIL-2790).
-- Admit a prepared node (not in the code yet — HIL-2791).
+- [`php cli.php cluster:join <nodeId>`](../cli/commands.md#system-commands)
+  asks the leader to admit a prepared node. Only acceptance with `work=ready`
+  exits 0. Other readiness values leave the acceptance in force and report
+  the accepted start and readiness on stderr with exit 1.
+  After `pending` or `unknown`, repeat with the same node id and check the
+  accepted start against the current run. A repeat reads work readiness again.
+  After a refusal, correct the reported prerequisite first. Check the target
+  node's log when the leader has no handshake reason.
 - Add one vote (not in the code yet — HIL-2792).
 - Remove one vote (not in the code yet — HIL-2793).
 

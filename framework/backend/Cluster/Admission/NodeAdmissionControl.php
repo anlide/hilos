@@ -55,8 +55,6 @@ final class NodeAdmissionControl
      * The answer is given inside this call from what the master already holds: nothing is sent and
      * nothing is waited for. A pending answer is final for this call, and the caller asks again.
      *
-     * SCAFFOLD: no caller yet - the command that reaches the leader from any node calls here (HIL-2791).
-     *
      * @param string $nodeId Node to admit
      * @return NodeAdmissionOutcome Answer, with the accepted run when the node is in
      * @throws ClusterDisabledException When cluster mode is disabled

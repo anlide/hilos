@@ -48,8 +48,8 @@ trait CommandChannelClientTrait
     /**
      * Sends one command over the channel and waits for its reply.
      *
-     * @param string $command Command-channel wire name routed to the owning agent
-     * @param array<string, mixed> $payload Request payload delivered to the agent
+     * @param string $command Wire name of a master or agent command
+     * @param array<string, mixed> $payload Request payload for the command owner
      * @param ?float $waitSeconds Wait budget, or the standard caller window when null
      * @return CommandChannelResult Reply, or why none arrived
      * @throws EnvException When daemon host/port env values are missing or invalid
@@ -61,14 +61,16 @@ trait CommandChannelClientTrait
     ): CommandChannelResult {
         $host = Hilos::$env[EnvConstants::HILOS_DAEMON_HOST]->string();
         $port = Hilos::$env[EnvConstants::COMMAND_PORT]->int();
-        if ($command === CliCommands::CLUSTER_CORDON && !self::isCommandHost($host)) {
+        $join = $command === CliCommands::CLUSTER_JOIN;
+        $leaderCommand = $join || $command === CliCommands::CLUSTER_CORDON;
+        if ($leaderCommand && !self::isCommandHost($host, checkDnsSize: $join)) {
             throw new EnvInvalidValueException('HILOS_DAEMON_HOST must contain a host name or IP address');
         }
-        if (in_array($command, [
+        $checkPort = $leaderCommand || in_array($command, [
             CliCommands::ANALYTICS_TEST_SESSIONLESS_REQUEST,
             CliCommands::ANALYTICS_TEST_SETTING_CHANGES,
-            CliCommands::CLUSTER_CORDON,
-        ], true) && ($port <= 0 || $port > self::MAX_TCP_PORT)) {
+        ], true);
+        if ($checkPort && ($port <= 0 || $port > self::MAX_TCP_PORT)) {
             throw new EnvInvalidValueException('COMMAND_PORT is outside the TCP port range');
         }
         $address = "{$host}:{$port}";
@@ -82,23 +84,32 @@ trait CommandChannelClientTrait
 
         try {
             $client->startRequest($request);
-            if ($request->command === CliCommands::CLUSTER_CORDON) {
+            if ($leaderCommand) {
                 $client->failOnReplyEof();
             }
 
-            $startedAtMs = microtime(true) * TimeConstants::MS_PER_SECOND;
-            $budgetMs = ($waitSeconds ?? CommandChannelWindows::CALLER_WAIT_SECONDS) * TimeConstants::MS_PER_SECOND;
+            // Join has a strict monotonic window. Other callers keep their original wall-clock wait.
+            $clock = $join ? $this->commandChannelSeconds(...) : static fn (): float => microtime(true);
+            $deadline = $clock() + ($waitSeconds ?? CommandChannelWindows::CALLER_WAIT_SECONDS);
             while (!$client->hasResult()) {
-                if ((microtime(true) * TimeConstants::MS_PER_SECOND - $startedAtMs) > $budgetMs) {
+                $now = $clock();
+                if ($join ? $now >= $deadline : $now > $deadline) {
                     return CommandChannelResult::timedOut($address);
                 }
 
                 $client->tick();
+                // Judge a completed join at the receive step, before another polling interval.
+                if ($join && $client->hasResult()) {
+                    break;
+                }
                 usleep(CommandConstants::POLL_INTERVAL_US);
+            }
+            if ($join && $clock() >= $deadline) {
+                return CommandChannelResult::timedOut($address);
             }
 
             $reply = $client->consumeResult();
-            if ($request->command === CliCommands::CLUSTER_CORDON && $reply->correlationId !== $request->correlationId) {
+            if ($leaderCommand && $reply->correlationId !== $request->correlationId) {
                 return CommandChannelResult::unmatchedReply($address);
             }
 
@@ -119,6 +130,12 @@ trait CommandChannelClientTrait
     protected function createCommandClient(string $host, int $port): AsyncCommandClient
     {
         return new AsyncCommandClient($host, $port);
+    }
+
+    /** @return float Monotonic seconds for the command reply window */
+    protected function commandChannelSeconds(): float
+    {
+        return hrtime(true) / TimeConstants::NS_PER_MILLISECOND / TimeConstants::MS_PER_SECOND;
     }
 
     /**
@@ -237,12 +254,14 @@ trait CommandChannelClientTrait
 
     /**
      * @param string $host Host supplied separately from the port
+     * @param bool $checkDnsSize Whether to enforce DNS label and name size limits
      * @return bool Whether the value is a host name, IPv4 address, or bracketed IPv6 address with an optional zone
      */
-    private static function isCommandHost(string $host): bool
+    private static function isCommandHost(string $host, bool $checkDnsSize): bool
     {
         if (preg_match('/\A[\p{L}\p{N}_-]+(?:\.[\p{L}\p{N}_-]+)*\.?\z/u', $host) === 1) {
-            return true;
+            // Without FILTER_FLAG_HOSTNAME the filter checks sizes while preserving local names.
+            return !$checkDnsSize || filter_var($host, FILTER_VALIDATE_DOMAIN) !== false;
         }
 
         if (str_starts_with($host, '[') && str_ends_with($host, ']')) {

@@ -12,6 +12,7 @@ use Hilos\Constants\ExitCode;
 use Hilos\Core\CLI\Commands\AnalyticsTestSessionlessRequestCommand;
 use Hilos\Core\CLI\Commands\AnalyticsTestSettingChangesCommand;
 use Hilos\Core\CLI\Commands\ClusterCordonCommand;
+use Hilos\Core\CLI\Commands\ClusterJoinCommand;
 use Hilos\Core\CLI\Commands\CommandChannelFailure;
 use Hilos\Core\CLI\Commands\CommandChannelResult;
 use Hilos\Database\Settings\SettingsCatalogConstants;
@@ -19,6 +20,7 @@ use Hilos\Environment\EnvAccessor;
 use Hilos\Hilos;
 use Hilos\Socket\Command\DTO\CommandReplyDTO;
 use Hilos\Socket\Command\DTO\CommandRequestDTO;
+use Hilos\Socket\Exception\SocketReadException;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use ReflectionProperty;
@@ -36,25 +38,59 @@ final class CommandChannelTcpEofTest extends TestCase
         'revision' => 7,
         'confirmed' => true,
     ];
+    private const array JOIN_REPLY = [
+        'nodeId' => self::NODE_ID,
+        'result' => 'admitted',
+        'name' => 'East',
+        'role' => 'slave',
+        'acceptedStart' => 'S1',
+        'hasVote' => false,
+        'workReadiness' => 'ready',
+    ];
 
+    /** @return iterable<string, array> Command inputs, peer endings and expected channel observations */
     public static function exchanges(): iterable
     {
         $cordon = [CordonOverTcp::class, [self::NODE_ID], self::CORDON_REPLY];
+        $join = [JoinOverTcp::class, [self::NODE_ID], self::JOIN_REPLY];
         $sessionless = [SessionlessRequestOverTcp::class, [str_repeat('a', 32), str_repeat('b', 64)], ['result' => 'match']];
         $settings = [SettingChangesOverTcp::class, [SettingsCatalogConstants::STUB_KEY_EXAMPLE_STRING], ['count' => 2]];
 
         foreach ([CommandTcpReply::EmptyEof, CommandTcpReply::PartialEof] as $ending) {
             yield "cordon {$ending->name}" => [...$cordon, $ending, CommandChannelFailure::UNREACHABLE, '', [self::UNKNOWN]];
+            yield "join {$ending->name}" => [...$join, $ending, CommandChannelFailure::UNREACHABLE, '', ['Node s1: admission outcome unknown']];
             yield "sessionless request {$ending->name}" => [...$sessionless, $ending, null, '', [], 'waitsForReply' => true];
             yield "setting changes {$ending->name}" => [...$settings, $ending, null, '', [], 'waitsForReply' => true];
         }
 
         yield 'cordon silent' => [...$cordon, CommandTcpReply::Silent, null, '', [], 'waitsForReply' => true];
         yield 'cordon complete' => [...$cordon, CommandTcpReply::Complete, null, "Node s1: placement blocked (revision 7)\n", []];
+        yield 'join silent' => [...$join, CommandTcpReply::Silent, null, '', [], 'waitsForReply' => true];
+        yield 'join just before deadline' => [
+            ...$join, CommandTcpReply::Complete, null, "Node East (s1): admitted start=S1 role=slave vote=no work=ready\n", [],
+            'elapsedAtRead' => 14.999,
+        ];
+        $timeout = [CommandChannelFailure::TIMEOUT, '', [
+            'The daemon did not answer cluster:join within 15s', 'Node s1: admission outcome unknown',
+        ]];
+        yield 'join silent at deadline' => [...$join, CommandTcpReply::Silent, ...$timeout, 'elapsedAtRead' => 15.0];
+        yield 'join at deadline' => [...$join, CommandTcpReply::Complete, ...$timeout, 'elapsedAtRead' => 15.0];
+        yield 'join after deadline' => [...$join, CommandTcpReply::Complete, ...$timeout, 'elapsedAtRead' => 15.001];
         yield 'sessionless request complete' => [...$sessionless, CommandTcpReply::Complete, null, "{\"result\":\"match\"}\n", []];
         yield 'setting changes complete' => [...$settings, CommandTcpReply::Complete, null, "{\"count\":2}\n", []];
     }
 
+    /**
+     * @param class-string $commandClass CLI command with the controlled TCP client
+     * @param list<string> $args Positional arguments
+     * @param array<string, mixed> $replyPayload Peer reply fields
+     * @param CommandTcpReply $ending Peer behavior after the request
+     * @param ?CommandChannelFailure $failure Expected channel failure
+     * @param string $stdout Expected output
+     * @param list<string> $stderr Expected extra diagnostics
+     * @param bool $waitsForReply Whether the reader should still be waiting
+     * @param float $elapsedAtRead Seconds spent waiting at the complete or silent receive step
+     */
     #[DataProvider('exchanges')]
     public function testReadsTheReplyThroughTheCommandChannel(
         string $commandClass,
@@ -65,6 +101,7 @@ final class CommandChannelTcpEofTest extends TestCase
         string $stdout,
         array $stderr,
         bool $waitsForReply = false,
+        float $elapsedAtRead = 0.0,
     ): void {
         $listener = stream_socket_server('tcp://' . self::HOST . ':0', $errno, $error);
         self::assertIsResource($listener, $error);
@@ -75,7 +112,7 @@ final class CommandChannelTcpEofTest extends TestCase
             $address = stream_socket_get_name($listener, false);
             self::assertIsString($address);
             $port = (int)substr($address, strrpos($address, ':') + 1);
-            $client = new CommandTcpTestClient(self::HOST, $port, $listener, $ending, $replyPayload, $waitsForReply);
+            $client = new CommandTcpTestClient(self::HOST, $port, $listener, $ending, $replyPayload, $waitsForReply, $elapsedAtRead);
             $command = new $commandClass($client);
 
             foreach ([
@@ -95,6 +132,7 @@ final class CommandChannelTcpEofTest extends TestCase
             self::assertNotNull($client->receivedRequest);
             self::assertSame($command->getName(), $client->receivedRequest->command);
             self::assertSame($ending !== CommandTcpReply::Silent, $client->writeClosed);
+            self::assertSame($failure === CommandChannelFailure::UNREACHABLE, $client->readFailed);
 
             if ($waitsForReply) {
                 self::assertTrue($client->isBusy(), 'The real client should still be receiving');
@@ -107,13 +145,16 @@ final class CommandChannelTcpEofTest extends TestCase
 
             self::assertSame($failure, $command->result->failure);
             self::assertSame($failure === null ? ExitCode::SUCCESS : ExitCode::ERROR, $exitCode);
-            self::assertFalse($client->isInFlight());
+            if ($failure === CommandChannelFailure::TIMEOUT && $ending === CommandTcpReply::Complete) {
+                self::assertEquals(CommandReplyDTO::ok($client->receivedRequest->correlationId, self::JOIN_REPLY), $client->consumeResult());
+            }
+            self::assertSame($ending === CommandTcpReply::Silent, $client->isInFlight());
 
             if ($failure === CommandChannelFailure::UNREACHABLE) {
                 array_unshift($stderr, "Cannot reach the daemon command channel at {$address}");
             }
             self::assertSame($stderr, $command->stderr);
-            self::assertSame($ending === CommandTcpReply::Complete ? $client->reply?->toArray() : null, $command->result->reply?->toArray());
+            self::assertSame($failure === null ? $client->reply?->toArray() : null, $command->result->reply?->toArray());
         } finally {
             Hilos::$env = $env;
             $client?->reset();
@@ -138,12 +179,18 @@ trait CommandTcpTestExecution
      *
      * @param string $command Daemon command name
      * @param array $payload Daemon command arguments
-     * @param ?float $waitSeconds Caller deadline replaced by the fixture's tick limit
+     * @param ?float $waitSeconds Original caller budget
      * @return CommandChannelResult Outcome produced by the CLI channel
      */
     protected function sendCommand(string $command, array $payload, ?float $waitSeconds = null): CommandChannelResult
     {
-        return $this->result = parent::sendCommand($command, $payload, INF);
+        return $this->result = parent::sendCommand($command, $payload, $waitSeconds);
+    }
+
+    /** @return float Command wait clock advanced by the receive step */
+    protected function commandChannelSeconds(): float
+    {
+        return 100.0 + $this->client->elapsedSeconds;
     }
 
     protected function createCommandClient(string $host, int $port): AsyncCommandClient
@@ -158,6 +205,11 @@ trait CommandTcpTestExecution
 }
 
 final class CordonOverTcp extends ClusterCordonCommand
+{
+    use CommandTcpTestExecution;
+}
+
+final class JoinOverTcp extends ClusterJoinCommand
 {
     use CommandTcpTestExecution;
 }
@@ -189,8 +241,10 @@ final class CommandTcpTestClient extends AsyncCommandClient
     public ?CommandRequestDTO $receivedRequest = null;
     public ?CommandReplyDTO $reply = null;
     public bool $writeClosed = false;
+    public bool $readFailed = false;
     public bool $tickLimitReached = false;
     public bool $waitingCheckpointReached = false;
+    public float $elapsedSeconds = 0.0;
 
     /** @var ?resource Accepted peer connection */
     private $peer = null;
@@ -204,6 +258,7 @@ final class CommandTcpTestClient extends AsyncCommandClient
      * @param CommandTcpReply $ending Peer behavior after reading the request
      * @param array $replyPayload Payload for partial and complete reply lines
      * @param bool $waitsForReply Whether to stop at the waiting checkpoint
+     * @param float $elapsedAtRead Elapsed seconds at a complete or silent read
      */
     public function __construct(
         string $host,
@@ -212,6 +267,7 @@ final class CommandTcpTestClient extends AsyncCommandClient
         private readonly CommandTcpReply $ending,
         private readonly array $replyPayload,
         private readonly bool $waitsForReply,
+        private readonly float $elapsedAtRead,
     ) {
         parent::__construct($host, $port);
     }
@@ -231,8 +287,16 @@ final class CommandTcpTestClient extends AsyncCommandClient
         }
 
         $atWaitingCheckpoint = $this->waitsForReply && $this->receivedRequest !== null && $this->peerEndingIsVisible();
-        parent::tick();
+        try {
+            parent::tick();
+        } catch (SocketReadException $failure) {
+            $this->readFailed = true;
+            throw $failure;
+        }
 
+        if ($this->hasResult() || ($this->ending === CommandTcpReply::Silent && $this->receivedRequest !== null)) {
+            $this->elapsedSeconds = $this->elapsedAtRead;
+        }
         if ($atWaitingCheckpoint) {
             // The CLI catches this stop signal. The test checks the client state after the real tick.
             $this->waitingCheckpointReached = true;

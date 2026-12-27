@@ -7,10 +7,7 @@ namespace Hilos\Cluster;
 use Hilos\Constants\CommandConstants;
 
 /**
- * Wire keys for the cluster command-channel payloads.
- *
- * The CLI client and the daemon share these keys for the `cluster:nodes`,
- * `cluster:reload`, `cluster:cordon` and `test:cluster:inspect` replies.
+ * Wire keys for cluster commands on the command channel and in peer replies from the leader.
  */
 final class ClusterCommandConstants
 {
@@ -26,11 +23,23 @@ final class ClusterCommandConstants
     /** @var string Reply key: list of node rows the daemon knows about */
     public const string FIELD_NODES = 'nodes';
 
-    /** @var string Node-row and cordon reply key: node id */
+    /** @var string Node id in a node row or leader command */
     public const string FIELD_NODE_ID = CommandConstants::FIELD_NODE_ID;
 
-    /** @var string Cordon reply key: how the command ended */
+    /** @var string How the leader command ended */
     public const string FIELD_RESULT = 'result';
+
+    /** @var string Reason the leader refused the handshake */
+    public const string FIELD_REFUSAL_DETAIL = 'refusalDetail';
+
+    /** @var string Run of the node accepted by the leader */
+    public const string FIELD_ACCEPTED_START = 'acceptedStart';
+
+    /** @var string Whether the leader counts the node as a voter */
+    public const string FIELD_HAS_VOTE = 'hasVote';
+
+    /** @var string Readiness of the accepted node for placed work */
+    public const string FIELD_WORK_READINESS = 'workReadiness';
 
     /** @var string Cordon reply key: last known placement mode */
     public const string FIELD_MODE = 'mode';
@@ -41,10 +50,10 @@ final class ClusterCommandConstants
     /** @var string Cordon reply key: whether the node stated the mode on its current session */
     public const string FIELD_CONFIRMED = 'confirmed';
 
-    /** @var string Node-row key: readable node name */
+    /** @var string Readable node name in a node row or join reply */
     public const string FIELD_NODE_NAME = 'name';
 
-    /** @var string Node-row key: node role */
+    /** @var string Node role in a node row or join reply */
     public const string FIELD_NODE_ROLE = 'role';
 
     /** @var string Node-row key: declared capability tags */

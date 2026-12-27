@@ -5,6 +5,8 @@ declare(strict_types=1);
 namespace Hilos\Tests\Unit\Cluster\Peer;
 
 use DirectoryIterator;
+use Hilos\Cluster\Admission\NodeAdmissionOutcome;
+use Hilos\Cluster\Admission\NodeAdmissionResult;
 use Hilos\Cluster\Peer\DTO\PeerAgentStatusDTO;
 use Hilos\Cluster\Peer\DTO\PeerClientFanoutDTO;
 use Hilos\Cluster\Peer\DTO\PeerClientSignalDTO;
@@ -41,6 +43,7 @@ use Hilos\Cluster\Peer\Topic\RtClaimsPicture;
 use Hilos\Cluster\Placement\NodePlacementMode;
 use Hilos\Cluster\Placement\NodePlacementModeOutcome;
 use Hilos\Cluster\Placement\NodePlacementModeResult;
+use Hilos\Constants\CliCommands;
 use Hilos\Constants\SignalTypeConstants;
 use Hilos\Core\Router\DTO\SignalDTO;
 use Hilos\Core\Router\SignalData;
@@ -152,6 +155,10 @@ final class PeerFrameDeliveryDeclarationTest extends TestCase
             new PeerLeaderCommandDTO('node-b', 2),
             new NodePlacementModeOutcome(NodePlacementModeResult::Applied, null, NodePlacementMode::Blocked, 3, true),
         );
+        $joinResult = new PeerLeaderCommandResultDTO(
+            new PeerLeaderCommandDTO('node-b', 2, CliCommands::CLUSTER_JOIN),
+            new NodeAdmissionOutcome('node-b', NodeAdmissionResult::Pending, null, null, null, null, null, false, null),
+        );
         $upload = new PeerSignalDTO('a', 'b', 'reader', null,
             self::signal(SignalTypeConstants::FRAME_BINARY, [SignalDelivery::META_KEY => SignalDelivery::Unconfirmed->value]),
             new UploadMemoryReservationData('window', 'portion', 1));
@@ -201,6 +208,10 @@ final class PeerFrameDeliveryDeclarationTest extends TestCase
             ],
             'leader command reply' => [
                 new PeerRequestOutcomeDTO(1, DeliveryOutcome::Done, reply: $leaderCommandResult),
+                new PeerFrameDelivery(DeliveryClass::Reliable, PeerLane::Control, afterWrites: false, orderGroups: [PeerOrderGroup::Placement]),
+            ],
+            'join reply' => [
+                new PeerRequestOutcomeDTO(1, DeliveryOutcome::Done, reply: $joinResult),
                 new PeerFrameDelivery(DeliveryClass::Reliable, PeerLane::Control, afterWrites: false, orderGroups: [PeerOrderGroup::Placement]),
             ],
             'upload reservation' => [

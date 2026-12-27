@@ -4,7 +4,7 @@ declare(strict_types=1);
 
 namespace Hilos\Cluster;
 
-/** Routing or delivery ended without a usable placement mode outcome. */
+/** Routing or delivery ended without a usable decision from the leader. */
 enum ClusterLeaderCommandEnd: string
 {
     case NoLeader = 'no_leader';

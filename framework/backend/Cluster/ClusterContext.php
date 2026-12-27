@@ -671,8 +671,6 @@ final class ClusterContext
      *
      * The peer transport builds it at start on every clustered node; only the leader answers with an acceptance.
      *
-     * SCAFFOLD: installed ahead of its reader - the command that reaches the leader from any node (HIL-2791).
-     *
      * @param NodeAdmissionControl $control Command to install
      */
     public function registerNodeAdmissionControl(NodeAdmissionControl $control): void
@@ -682,8 +680,6 @@ final class ClusterContext
 
     /**
      * Returns the command that admits a prepared node, or null off-cluster.
-     *
-     * SCAFFOLD: no caller yet - the command that reaches the leader from any node asks here (HIL-2791).
      *
      * @return ?NodeAdmissionControl Command of this node, or null without a peer transport
      */

@@ -1,6 +1,7 @@
 # CLI Commands
 
-Run via: `php Backend/Bootstrap/cli.php <command> [options]`
+From a demo root, run `php backend/Bootstrap/cli.php <command> [options]`.
+The examples using `php cli.php` run from `backend/Bootstrap/`.
 
 `--help` / `-h` after the command print its help and run nothing. An option the
 command has not declared is refused with exit 2, before the daemon is asked and
@@ -118,6 +119,7 @@ archive directory.
 | `daemon:ping` | `daemon` | Probe the command channel itself |
 | `agent:restart <agentId> [--node=<nodeId>]` | `daemon` | Stop one running agent and start the same instance again; the daemon reports the result |
 | `cluster:cordon <nodeId>` | `daemon` | Ask the current cluster leader to block new placements on one node through the [closed command port](../architecture/command-server.md#cordon-at-the-command-port); running work stays in place |
+| `cluster:join <nodeId>` | `daemon` | Ask the leader to admit a prepared node through the [closed command port](../architecture/command-server.md#join-at-the-command-port) and report its readiness for work |
 | `help` | `cli-read` | List available commands — runs while the server is still down |
 
 `cluster:cordon` prints `Node <nodeId>: placement blocked (revision <revision>)` on
@@ -136,6 +138,38 @@ repeat the command manually with the same node id; the CLI does not retry automa
 Disconnecting does not cancel accepted work, and the current leader checks the mode again
 and returns the existing revision for an already confirmed block. See
 [the operator command description](../architecture/daemon-lifecycle.md#r4-operator-and-administrator-actions).
+
+Run `php cli.php cluster:join s1` on any cluster node, including `s1` itself.
+Supply one case-sensitive node id. The CLI trims surrounding whitespace,
+sends one request and waits up to 15 seconds for the reply. When the leader
+accepts a ready node, the CLI prints one line on stdout and exits 0.
+
+```text
+Node East (s1): admitted start=S1 role=slave vote=no work=ready
+```
+
+The leader reports `admitted`, `already_admitted` or `rejoined`. With
+`work=ready` the node can participate in placement with its declared capacity.
+A specific agent may still have no free slot. For `waiting_placement_mode`,
+`placement_blocked` or `no_declared_capacity`, the CLI prints the same fields
+on stderr with the reported `work` value and exits 1. The admission stands.
+
+The following outcomes also exit 1 on stderr.
+
+- `pending` ends the call while the handshake is in progress.
+- `unknown` means the CLI lacks a valid confirmation for this target. A
+  channel failure prints its diagnostic first.
+- `Refused: <message>` relays the daemon's reason. Correct the reported
+  problem before retrying. Check the target node's log for a handshake
+  reason if the leader reports `unknown_node` or `node_offline`.
+
+After `pending` or `unknown`, repeat the command manually with the same id.
+Compare the id and `start` (`acceptedStart`) with the target's current run.
+A repeat checks readiness again, and a new leader may report `admitted` again.
+
+A missing, blank or extra id or an undeclared option exits 2. Invalid
+`HILOS_DAEMON_HOST` or `COMMAND_PORT` (TCP range 1–65535) exits 3 before
+connecting.
 
 ## Account and session commands
 
@@ -915,7 +949,7 @@ Marked today: `db:framework:baseline` and `db:framework:pull` (write versioned s
 without reading a database),
 `db:wait` (its poll *is* the connect, and it has to run before the server
 answers), `agent:restart` (the master coordinates the stop and start over its command
-socket, and the CLI process has no database work), `cluster:cordon` (the CLI asks the
+socket, and the CLI process has no database work), `cluster:cordon` and `cluster:join` (the CLI asks the
 cluster leader over the command socket and does no database work),
 `test:orm:forget` (only the addressed
 live process forgets ORM state; see [the test-only canon](../testing/orm-forgetting.md#forgetting-loaded-orm-state)),

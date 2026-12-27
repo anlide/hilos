@@ -119,6 +119,7 @@ HELP;
                 CliCommands::DAEMON_MONITOR,
                 CliCommands::AGENT_RESTART,
                 CliCommands::CLUSTER_CORDON,
+                CliCommands::CLUSTER_JOIN,
             ],
             'Database Migrations' => [
                 CliCommands::MIGRATION_UP,

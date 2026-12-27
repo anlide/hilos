@@ -100,7 +100,7 @@ second status and no second key: `STATUS_ERROR` with the sentence under `FIELD_M
    master. An agent-owned command **parks**: the master holds the client connection
    under a fresh opaque `signal.meta.commandAttemptId`, queues a `COMMAND_REQUEST`, and stops
    parsing that socket until the reply. A master-owned command that finishes later,
-   such as `agent:restart` or `cluster:cordon`, holds the connection and calls
+   such as `agent:restart`, `cluster:cordon` or `cluster:join`, holds the connection and calls
    its master entry directly, without a `COMMAND_REQUEST`.
 3. **Routing** — `SignalRouter` resolves `COMMAND_REQUEST` to an `AgentDestination`
    via `Hilos::getCommandAgentRoutes()[command]`; the worker delivers it to the
@@ -171,14 +171,22 @@ answering node logs a warning. The caller's own deadline still applies.
 The reply frame was introduced in peer protocol version 14.
 See [The node session](transport.md#the-node-session).
 
-## Cordon at the command port
+## Leader commands at the command port
 
-`cluster:cordon` is an ordinary command on the closed command port, including
+`cluster:cordon` and `cluster:join` use the closed command port, including
 in production. The accepting master reads the operator's `correlationId` and
 `payload.nodeId`. It trims the id and preserves its case. A missing, non-string
 or blank id is refused as `invalid_node_id`. A standalone daemon answers
 `cluster_disabled`. When the cluster has no ready command entry or known leader,
 the answer is `no_leader`.
+
+For both commands the CLI checks the host and TCP port before connecting.
+It waits up to 15 seconds for one complete reply line. EOF before the newline
+fails the channel immediately. An open socket with no data stays pending.
+Before interpreting either `ok` or `error`, the CLI compares the external
+`correlationId` with the request's. A mismatch prints
+`The daemon reply did not match the <command> request`. A channel failure
+prints its diagnostic before the command reports an unknown outcome.
 
 The accepting master issues an internal attempt and parks the socket before
 calling the leader entry. It computes an absolute UTC deadline from the standard
@@ -191,24 +199,49 @@ return route are chosen by the daemon. See
 
 A proved refusal uses `error` with a `message` naming the target and the
 reason, including `not_delivered` or `expired` when the request never entered
-the leader's decision. A placement refusal includes the mode and revision
+the leader's decision. The master publishes an inline result after the call
+returns successfully.
+
+The command channel holds for 30 seconds. Expiry releases the exact attempt
+and answers `unknown` on its socket with its original target and correlation.
+Disconnect releases the attempt while the operation continues. A late outcome
+cannot answer a subsequent request that reused the external correlation.
+
+## Join at the command port
+
+Send `cluster:join` with `payload` containing the target's string `nodeId`.
+The [leader command entry](#leader-commands-at-the-command-port) works on
+any node, including a slave or the target itself. Only the leader needs
+quorum and a direct observation of the target to accept it.
+
+- An acceptance uses `ok` with `nodeId`, `result` (`admitted`, `already_admitted`
+  or `rejoined`), `name`, `role`, `acceptedStart`, boolean `hasVote` and
+  `workReadiness`. The [peer reply](transport.md#the-outcome-a-sender-is-owed)
+  defines the readiness values and the check against a directly known start.
+- A handshake in progress or a lost confirmation uses `ok` with just `nodeId`
+  and `result` (`pending` or `unknown`). Each ends its attempt.
+- A refusal uses `error` with one `message`. The leader can report `not_leader`,
+  `no_quorum`, `unknown_node`, `node_offline` or `handshake_refused`. The last
+  includes the reason observed at the leader.
+
+The [CLI](../cli/commands.md#system-commands) checks the exact target and the
+fields of the reported result. Only a complete acceptance with `ready` exits 0.
+Other readiness values preserve the acceptance on stderr. A refusal needs a
+single nonblank message. An unexpected status, incomplete or contradictory
+payload or different target reports `Node <nodeId>: admission outcome unknown`.
+
+## Cordon at the command port
+
+For `cluster:cordon`, the [same entry](#leader-commands-at-the-command-port)
+waits for the placement decision. A placement refusal includes the mode and revision
 when the leader has confirmation. The `ok` payload carries `nodeId`, `result`
 (`applied` or `unknown`), `mode`, `revision` and `confirmed`. An applied
 result can have `confirmed: false`. An unknown delivery or an unexpected
 failure after possible execution uses `unknown`; absent readings use
 `mode: null`, `revision: null` and `confirmed: false`.
 
-The command channel still holds for 30 seconds and the CLI wait budget is
-15 seconds. The command hold's expiry first releases the exact attempt and then
-answers `unknown` on its socket with its original target and correlation.
-Disconnect releases the attempt while the operation continues. A late outcome
-cannot answer a subsequent request that reused the external correlation.
-
-For `cluster:cordon`, the CLI also checks that the reply's external
-`correlationId` matches its request before interpreting the payload. A mismatch
-prints `The daemon reply did not match the cluster:cordon request` and then
-`Node <nodeId>: placement outcome unknown`, with exit 1; the reply is not
-treated as either a refusal or a confirmed block.
+After a channel diagnostic the CLI prints
+`Node <nodeId>: placement outcome unknown` and exits 1.
 
 ## Wiring a command
 
