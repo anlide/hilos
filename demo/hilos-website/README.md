@@ -134,8 +134,8 @@ There is no sign-in button. Static brand assets come from
   live on disk under `/var/log/hilos` (`${HILOS_DATA_ROOT}/logs*`), whereas
   logging modes, rotation thresholds, and retention settings live in the
   database (`hilos_setting`). What the Status section publishes, guests read
-  on public `/status`. The planned Backup section is listed under
-  [Single-node operations](#single-node-operations).
+  on public `/status`. See [Backups and media preservation](#backups-and-media-preservation)
+  for storage setup and acceptance.
 
 The site has no e2e: its PHP tests and frontend checks and unit tests run in
 its test stack, and the owner accepts the visible result by hand
@@ -323,8 +323,8 @@ directly with `-p <environment>` (see
 
 `hilos-website` runs as a single-node Vue installation with no cluster stand.
 The rollout before the move to its own repository (`HIL-2153`) covers six
-administrative sections. Logs, Daemon, Status, Maintenance, and Change Log
-are active today, alongside public `/status`. Backup is planned (`HIL-2692`).
+administrative sections. Logs, Daemon, Status, Maintenance, Change Log, and
+Backups are active alongside public `/status`.
 
 The framework route catalog (`framework/frontend/core/src/routing/hilosPages.ts`)
 already declares `/hilos/logs`, `/hilos/daemon`, `/hilos/status`,
@@ -406,16 +406,15 @@ What already runs on the single node today:
   `/hilos/maintenance/nodes` returns not found even when nginx serves the HTML
   shell at that address.
 
-The planned **Backup** section (`HIL-2692`) will use a private persistent
-backup directory and container dump and import tools. `/hilos/backup` will
-cover manual and daily (03:00 project time) full backups of both databases
-and the Change Log archive, integrity verification, and production CLI
-`How to restore` guidance.
+- **Backups**. Administrators can create and manage backups at `/hilos/backup`.
+  The default Full schedule runs daily at 03:00 project time. Manual and
+  scheduled Full backups include both databases and available Change Log
+  archive batches. The page shows integrity results and offers production
+  CLI guidance through **How to restore**.
 
 ### Administrator task directory
 
 All paths below come from `framework/frontend/core/src/routing/hilosPages.ts`.
-The Backup path is reserved for the planned section.
 
 | When you need to… | Entry and child addresses | What proves it is wired (beyond opening the URL) |
 |---|---|---|
@@ -424,7 +423,7 @@ The Backup path is reserved for the planned section.
 | Check the `Website` component, publish incidents or scheduled works, or review 90-day history and subscribers | **Status** — `/hilos/status`, `/hilos/status/components`, `/hilos/status/subscribers`, `/hilos/status/works`, `/hilos/status/history` | Reports one `Website` component observed internally from the public-pages agent (`HilosWebsiteAgent`) — not an external HTTP probe — and publishes `status.json` and `heartbeat.json` into `${HILOS_DATA_ROOT}/status`; scheduling a work in `/hilos/status/works` announces a window only and never closes visitor access. The Overview's link to the public page opens guest `/status` (`docs/agents/architecture/status-page.md`) |
 | Close or reopen the site by hand, inspect visitor stub wording, or manage the verifier circle | **Maintenance** — `/hilos/maintenance`, `/hilos/maintenance/circle`, `/hilos/maintenance/words` | Open Overview from the admin menu or directly. `/hilos/status` shows admitted administrators **View Maintenance** only while maintenance is active and the router can resolve `/hilos/maintenance`. See [Manual maintenance on one node](#manual-maintenance-on-one-node). |
 | Audit who changed contacts, settings, or the owner account and when, or browse archived journal months | **Change Log** — `/hilos/change-log`, `/hilos/change-log/feed`, `/hilos/change-log/noisy`, `/hilos/change-log/archive`, `/hilos/change-log/tables`, `/hilos/change-log/table/{tableId}` (`/columns`, `/triggers`, `/history/{record?}`) | Backed by the companion journal database; records new edits made after activation with author and timestamp and never writes secret values (no retrospective backfill of earlier rows), and a fresh contact or setting edit appears in the feed while `/hilos/change-log/archive` loads cleanly (`docs/agents/architecture/change-log.md`) |
-| Take or verify full backups, check the daily 03:00 backup history, prune old copies, or get production CLI restore commands | **Backup** — `/hilos/backup` | The planned section writes to a private persistent backup directory outside web serving, covers both MariaDB databases and the Change Log archive (`media/` is backed up separately), links to `/hilos/maintenance/circle`, exposes only `How to restore` CLI instructions in production (no UI restore trigger), passes integrity verification, and retains history across container recreation (not built yet: HIL-2692) |
+| Take a full backup, check verification and schedule history, pin or delete copies, or read production restore commands | **Backups** — `/hilos/backup` | History comes from the persistent private backup directory. Full backups cover both databases and available Change Log archive batches. **Maintenance Circle** opens `/hilos/maintenance/circle`. See [manual acceptance](#backups-manual-acceptance). |
 
 ### Manual maintenance on one node
 
@@ -588,12 +587,12 @@ or reuse local development defaults in production:
     `hilos-website-frontend-prod`), `${HILOS_DATA_ROOT}/status` (`/status:ro` on
     `hilos-website-frontend-prod`), and `${HILOS_DATA_ROOT}` (`/app/data` on
     `hilos-website-prod` and `hilos-website-cli-prod`, holding
-    `analytics_journal/`, `data_export/`, `status/`, `change_log_archive/`, and
-    `media/` today):
+    `analytics_journal/`, `data_export/`, `status/`, `change_log_archive/`,
+    `backup/`, and `media/`):
     - Persistent `change_log_archive/` directory under `${HILOS_DATA_ROOT}` for
       monthly journal batches.
-    - Private persistent backup directory under `${HILOS_DATA_ROOT}` outside
-      nginx web serving (not built yet: HIL-2692).
+    - Private persistent `backup/` directory under `${HILOS_DATA_ROOT}` with
+      mode `0700` and the PHP runtime's ownership.
   - **Optional Compose overrides**: `MYSQL_DATABASE` (default
     `hilos-demo-hilos-website`), `MYSQL_USER` (default `hilos`),
     `HILOS_BIND_HOST` (default
@@ -668,10 +667,9 @@ Run all commands from `demo/hilos-website`:
      `HILOS_ORIGINS` as a non-empty HTTPS list, and bind/port settings) and
      `.env` (real `MAIL_*` delivery settings,
      `HILOS_PROJECT_TIME_ZONE`, and release-matched URL keys).
-   - **Target Backup storage and runtime tools**: provision the private
-     persistent backup directory inside `HILOS_DATA_ROOT` outside web serving,
-     with `mysqldump` and `mysql` client utilities installed in the PHP runtime
-     image (not built yet: HIL-2692).
+   - Before the first daemon start, provision
+     [the private backup directory](#backups-and-media-preservation). The PHP
+     runtime image provides the `mysqldump` and `mysql` client utilities.
 2. **Build the PHP images and install locked PHP dependencies:**
    ```bash
    docker compose -p <environment> -f docker/docker-compose.prod.yml \
@@ -772,8 +770,8 @@ rehearsal passes.
    `change_log_archive/` when it already has the Change Log section).
    Take an **independent host-level backup** of MariaDB (consistent SQL dump or
    stopped-service copy of `${HILOS_DATA_ROOT}/mysql`), all directories under
-   `HILOS_DATA_ROOT`, `docker/.env`, and `.env` — do not rely on the planned
-   in-app `/hilos/backup` section (`HIL-2692`) as the pre-upgrade safety copy.
+   `HILOS_DATA_ROOT`, `docker/.env`, and `.env`. Keep this pre-upgrade safety
+   copy independent of the site's Backups section.
 2. **Preserve environment, project time zone, data, and volume mounts when
    switching code.** Keep the same `-p <environment>`, the same external
    `HILOS_DATA_ROOT` path, the same `docker/.env` (database credentials,
@@ -866,6 +864,9 @@ rehearsal passes.
    start.
 4. **Restart the application and web server, verify startup and control data,
    and confirm persistence across a second restart:**
+   Before restarting, prepare the [backup directory](#backups-and-media-preservation)
+   with mode `0700` and ownership for the daemon's runtime user. Confirm that
+   the production CLI can read and write it.
    Use the same `HILOS_ORIGINS` input in the shell or `docker/.env` as for
    the frontend build in step 2.
 
@@ -1032,48 +1033,119 @@ HTTP `200`, because nginx falls back to `/index.html` for unmounted paths):**
   the six covered tables, confirm secret values are not written and
   pre-activation rows are not retrospectively backfilled, and verify
   `/hilos/change-log/archive` reads the persistent archive directory cleanly.
-- **`Backup` (`/hilos/backup`)**: verify a manual full backup, the daily
-  `03:00` project-time schedule, archive coverage of both databases and the
-  Change Log archive, `backup:verify` checksum validation, `How to restore` in
-  production UI (no UI restore trigger), navigation to
-  `/hilos/maintenance/circle`, and history survival after
-  recreating `hilos-website-prod` (not built yet: HIL-2692).
+- **Backups** (`/hilos/backup`). Use the [manual acceptance procedure](#backups-manual-acceptance)
+  on disposable data before the rollout.
 
 ### Backups and media preservation
 
-Today neither the private backup directory nor the database dump/import client
-binaries are installed: `docker/Dockerfile` installs only `libevent-dev`,
-`libssl-dev`, `git`, `zip`, and `unzip` (no `mysqldump` or `mysql` client), and
-`backend/Fs/HilosWebsiteFsContext.php` registers only `analytics_journal`,
-`data_export`, `status`, and `change_log_archive`. Until `/hilos/backup` lands,
-take host-level backups of MariaDB and `HILOS_DATA_ROOT`.
+Before starting the production daemon, create `${HILOS_DATA_ROOT}/backup`
+with mode `0700` and give ownership to the runtime user of
+`hilos-website-prod`. Ensure `hilos-website-cli-prod` can read and write it.
+Both services mount the same root at `/app/data` and use `/app/data/backup`
+by default. Keep the directory outside all nginx mounts and mappings.
+The test daemon and CLI share the separate `data/test` root.
 
-Planned `/hilos/backup` setup and verification:
+The default daily Full schedule runs at 03:00 in `HILOS_PROJECT_TIME_ZONE`.
+Retention calendar buckets use the same zone. For each Full backup, look
+under `backup/full/` for `<id>-<env>-full.tar.gz` and its sibling `.json`.
+The sidecar includes the SHA-256 digest when it was computed. A backup can
+be published with a warning if the digest could not be computed.
+For that backup, `backup:verify` reports `skipped`. The integrity check did
+not run, so there is no checksum comparison result.
+The archive carries original data in `db-0.sql`
+(primary database), `db-1.sql` (the `-change-log` companion), and the batches
+available under `journal-archive/`. Its `metadata.json` describes the
+contents. Review `journalArchiveOmissions` in history for any skipped month
+and its reason. Preparation can also fail before an archive is published.
+A passing checksum establishes file integrity. Check coverage separately.
 
-- **Private persistent directory and image tools**: backups are stored in a
-  private directory inside `HILOS_DATA_ROOT`, outside nginx web serving and
-  mounted into both `hilos-website-prod` and `hilos-website-cli-prod`, with
-  `mysqldump` and `mysql` client binaries installed on `PATH` in the PHP
-  runtime image (not built yet: HIL-2692).
-- **Manual and daily `03:00` project-time full backups**: full backups run on
-  demand from `/hilos/backup` and daily by default at `03:00` in
-  `HILOS_PROJECT_TIME_ZONE` (`BackupConstants::DEFAULT_SCHEDULE_CRON = '0 3 * *
-  *'` in `framework/backend/Backup/BackupConstants.php`, with calendar
-  retention buckets also evaluated in the project time zone,
-  `docs/agents/architecture/time-zones.md`) (not built yet: HIL-2692).
-- **Archive contents vs separate `media/` preservation**: a full backup
-  captures **both MariaDB databases** (the primary database and
-  `<actual-primary-db>-change-log`), the **Change Log monthly archive**, and a
-  sidecar with the archive's SHA-256 digest; **files in
-  `${HILOS_DATA_ROOT}/media/` (such as `hilos.mp4`) are not included in
-  database/journal archives and must be backed up separately from
-  `HILOS_DATA_ROOT`** (not built yet: HIL-2692).
-- **Composition, integrity, and history persistence checks**: trigger a manual
-  full backup, verify that the archive contains both database dumps and the
-  Change Log archive, run `backup:verify <id> --scope=full` to confirm the
-  SHA-256 digest, and recreate `hilos-website-prod` to verify that
-  `/hilos/backup` rescans the persistent backup directory on startup and
-  preserves its backup history (not built yet: HIL-2692).
+Back up `${HILOS_DATA_ROOT}/media/` separately, including `hilos.mp4` when
+present. Database backups cover database and journal data. This single-node
+setup uses local storage.
+
+### Backups manual acceptance
+
+Use an isolated site with a live daemon, a browser frontend, and disposable
+data. Run CLI commands from `/app` as `php backend/Bootstrap/cli.php`. On the
+test stack, from `demo/hilos-website` in the same Compose project and stand
+instance used to prepare the database, use the wrapper below.
+
+```sh
+test_cli() {
+  docker compose -f docker/docker-compose.test.yml exec -T \
+    hilos-website-daemon-test php backend/Bootstrap/cli.php "$@"
+}
+```
+
+The test Compose file serves the daemon and toolchain. Use the site's Vite
+frontend with `VITE_WS_TARGET` pointing to the isolated daemon and add the
+frontend origin to the daemon's `HILOS_ORIGINS` for browser checks. Run these
+checks on the disposable installation.
+
+1. As an administrator, open **Platform → Backups** and visit
+   `/hilos/backup` directly. Confirm the shared heading and the single view.
+   Follow the circle link to `/hilos/maintenance/circle`. Check direct access
+   separately as a guest and as a signed-in user without ADMIN, and confirm
+   the Backups data and actions are unavailable to both.
+2. Identify an archived Change Log month with a known batch file via
+   `test_cli test:change-log:batches`. On a fresh disposable test node with
+   an empty archive, create a contact through the normal editor and open its
+   receipt in `/hilos/change-log/feed` to read the receipt ID. Use a completed
+   operation. Save the JSON from
+   `test_cli test:settings:snapshot change_log.retention_months`.
+   Use `test_cli test:change-log:age "$receipt_id" --months-ago=4` to move
+   just that receipt into a free month. Temporarily set the retention with
+   `test_cli settings:set change_log.retention_months 3` and run
+   `test_cli test:cron:fire hilos_change_log_archiver/hilos_change_log_transfer`.
+   Confirm the month is `archived` and record its filename from
+   `test_cli test:change-log:batches`. Restore the original setting with
+   `test_cli test:settings:restore "$snapshot_json"` even if a step fails.
+3. On the test node, run `test_cli test:backup:run-schedule` without a name.
+   It starts the configured default schedule immediately. Record the reported
+   ID and scope and wait for that Full copy to finish in history. Open
+   **Create backup** in the browser, cancel once, then reopen and confirm
+   that **Full** is selected. Create it, watch the progress row, and record
+   the separate completed backup ID. Search by environment, scope, or status
+   and exercise the scope and date filters. Match the results to each copy's
+   creation time and confirm the ID in its row dialog.
+4. For each ID, use `tar -tzf` to list the archive contents. Inspect
+   `metadata.json` and both nonempty SQL dumps privately to confirm the
+   expected database names and table definitions. Confirm the known month
+   appears under `journal-archive/` and that the metadata and history list
+   no omission for it. Keep the contents of both dumps and journal files
+   private. Run `test_cli backup:verify "$backup_id" --scope=full` for each
+   ID. Require exit code 0 and
+   `checked 1: ok 1, mismatch 0, skipped 0, unverified 0`. Confirm the
+   verification result updates in history for each ID. Use **Apply** if the
+   open table has pending changes.
+5. Pin one verified copy and record its ID, verification time, and pin
+   state. Recreate only the daemon with the same data mounts and Compose
+   project, leaving the database running.
+
+   ```sh
+   docker compose -f docker/docker-compose.test.yml up -d --no-deps \
+     --force-recreate hilos-website-daemon-test
+   ```
+
+   On return to Backups, find the same ID and compare the verification date
+   and pin. Compare the exact `verifiedAt` in the sidecar before and after.
+   Keep the existing database and filesystem state throughout this check.
+   Inspect the nginx mounts and request the archive and sidecar under
+   `/backup/full/` on the frontend serving nginx.
+   Require that neither file is served. A SPA shell with HTTP 200 is a
+   fallback, so inspect the returned content type and body.
+6. Use expendable copies to try single and bulk deletion. Cancel each kind
+   of confirmation and check that all target rows and files survive. Then
+   explicitly confirm each kind and check that the targeted rows, archives,
+   and sidecars disappear and that the interface reports progress and any
+   errors. Leave the pinned check copy in place.
+7. In an isolated production configuration with a compatible expendable
+   archive, check **How to restore** opens a command with that ID and scope.
+   The server disallows the UI restore action in production and when the
+   environment is unknown. The existing `RestoreUiGateTest` covers the server
+   policy. The displayed `php cli.php` command assumes
+   `/app/backend/Bootstrap` as the working directory. Keep restore commands
+   unexecuted during acceptance.
 
 ### Emergency restore in production
 
@@ -1086,15 +1158,14 @@ checks, and never execute `backup:restore` as a smoke test.
   button (`docs/agents/architecture/admin-feature-scaffold.md`) and displays
   only `How to restore` with the archive's `<id>` and `--scope` (archives from
   newer code are badged `incompatible` and refused permanently because there is
-  no downgrade path, and non-prod archives are always refused in `prod`)
-  (not built yet: HIL-2692).
+  no downgrade path, and non-prod archives are always refused in `prod`).
 - **1. Verify the archive from the site's production CLI (`/app`) before
   deciding to restore**: from `demo/hilos-website`, run `backup:verify`
   (`backend/Bootstrap/cli.php` inside `hilos-website-cli-prod`) against the
   candidate full backup and confirm exit code `0` and a matched SHA-256 digest
-  on a compatible `prod` archive (not built yet: HIL-2692):
+  on a compatible `prod` archive.
+
   ```bash
-  # Planned owner pre-restore integrity check (not built yet: HIL-2692)
   docker compose -p <environment> -f docker/docker-compose.prod.yml \
     --profile composer run --rm hilos-website-cli-prod \
     php backend/Bootstrap/cli.php backup:verify <id> --scope=full
@@ -1108,10 +1179,10 @@ checks, and never execute `backup:restore` as a smoke test.
   changes written after the backup was taken. Run it only as a deliberate owner
   decision for a verified, compatible production archive (hot restore is the
   default when the daemon is running; `--cold` is only for a stopped daemon,
-  and a silent daemon fails rather than falling back to cold)
-  (not built yet: HIL-2692):
+  and a silent daemon fails rather than falling back to cold).
+
   ```bash
-  # Planned destructive owner restore — reference only, do not execute as a test (not built yet: HIL-2692)
+  # Reference only. Do not execute as a test.
   docker compose -p <environment> -f docker/docker-compose.prod.yml \
     --profile composer run --rm hilos-website-cli-prod \
     php backend/Bootstrap/cli.php backup:restore <id> --scope=full --yes
@@ -1127,10 +1198,9 @@ checks, and never execute `backup:restore` as a smoke test.
   the verifier circle photographed when the freeze began; if rehydration fails,
   the node stays shut to everyone and `protected-mode:inspect` reports the
   phase). After inspecting the restored state, the owner reopens public access
-  separately (`protected-mode:close` re-freezes if needed)
-  (not built yet: HIL-2692):
+  separately (`protected-mode:close` re-freezes if needed).
+
   ```bash
-  # Planned owner command to open the site after post-restore verification (not built yet: HIL-2692)
   docker compose -p <environment> -f docker/docker-compose.prod.yml \
     --profile composer run --rm hilos-website-cli-prod \
     php backend/Bootstrap/cli.php protected-mode:open
@@ -1141,14 +1211,10 @@ checks, and never execute `backup:restore` as a smoke test.
 The site carries its public content pages (the filled home page, the Factory
 section, Demos, Video, History, About, Legal and License pages, `/contacts`, and
 `/status`) and, behind `/hilos` with registration closed, the owner's sign-in
-and profile, Analytics, Settings, Logs, Daemon, Status, Change Log, Contacts, and
-the email delivery journal (`backend/Hilos.php`, `frontend/src/App.vue`). The
-remaining two single-node operational sections under
-[Single-node operations](#single-node-operations) are planned deliberately for
-running the official site before its repository split, while a change that
-switches a framework feature on in every demo still leaves this one out, and
-the site has no e2e suite of its own and no cluster stand. The thinner the
-site, the cheaper its move.
+and profile, Analytics, Settings, Logs, Daemon, Status, Maintenance, Change Log,
+Backups, Contacts, and the email delivery journal (`backend/Hilos.php`,
+`frontend/src/App.vue`). The site has no e2e suite of its own and no cluster
+stand.
 
 ## Its own repository
 

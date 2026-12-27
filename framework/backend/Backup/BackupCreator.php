@@ -678,14 +678,12 @@ final class BackupCreator
     }
 
     /**
-     * Trims a raw failure reason, caps it, and collapses an empty result to null.
+     * Bounds error detail for the backup sidecar and stores blank detail as null.
      *
-     * The reason carries a killed child's stderr, which can be a wall of text, so the tail is
-     * cut past the cap with an ellipsis (the useful part is at the front, per the
-     * NotificationDeliveries::recordFailure precedent). A blank reason is stored as null, so a
-     * reader tells "no detail" from an empty string.
+     * The create supervisor supplies catalog wording and logs process diagnostics by backup ID.
+     * Shipping errors use the same storage limit.
      *
-     * @param ?string $failureReason Raw failure reason
+     * @param ?string $failureReason Detail supplied by the caller
      * @return ?string Capped reason, or null when there is nothing to record
      */
     private function capFailureReason(?string $failureReason): ?string

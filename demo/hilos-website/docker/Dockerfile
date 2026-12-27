@@ -5,10 +5,11 @@
 FROM php:8.5.13-cli@sha256:e33c9c494e41d56e18c4e9609b98dbdeac68682916cd7d2917582492a6e15618
 
 # -----------------------------------------------------------
-# System dependencies for PECL "event" extension and Composer
+# System dependencies for PECL "event", Composer and backups
 # - libevent-dev: required to compile ext-event
 # - libssl-dev: enables SSL support (optional)
 # - git, zip, unzip: required for Composer installations
+# - default-mysql-client: provides mysqldump and mysql for backups and restores
 # -----------------------------------------------------------
 RUN apt-get update && apt-get install -y --no-install-recommends \
     libevent-dev \
@@ -16,6 +17,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     git \
     zip \
     unzip \
+    default-mysql-client \
  && rm -rf /var/lib/apt/lists/*
 
 # -----------------------------------------------------------
@@ -52,6 +54,12 @@ WORKDIR /app
 
 # Optional: create log and runtime directories
 RUN mkdir -p /var/log/hilos
+
+# Check the commands used by the backup subsystem in the PHP image.
+RUN command -v mysqldump \
+ && command -v mysql \
+ && command -v tar \
+ && command -v gzip
 
 # -----------------------------------------------------------
 # Entrypoint

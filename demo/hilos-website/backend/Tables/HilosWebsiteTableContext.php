@@ -10,6 +10,7 @@ use Hilos\Tables\Analytics\HilosAnalyticsActionsTable;
 use Hilos\Tables\Analytics\HilosAnalyticsBrowserSessionListTable;
 use Hilos\Tables\Analytics\HilosAnalyticsBrowserSessionsTable;
 use Hilos\Tables\Analytics\HilosAnalyticsPeopleTable;
+use Hilos\Tables\Backup\HilosBackupHistoryTable;
 use Hilos\Tables\ChangeLog\HilosChangeLogBatchesTable;
 use Hilos\Tables\ChangeLog\HilosChangeLogFeedTable;
 use Hilos\Tables\ChangeLog\HilosChangeLogHistoryTable;
@@ -78,6 +79,7 @@ use Hilos\Tables\Status\HilosStatusWorksTable;
  * @property-read HilosChangeLogBatchesTable $hilosChangeLogBatches
  * @property-read HilosChangeLogNoisyColumnsTable $hilosChangeLogNoisyColumns
  * @property-read HilosChangeLogTablesTable $hilosChangeLogTables
+ * @property-read HilosBackupHistoryTable $hilosBackups
  */
 final class HilosWebsiteTableContext extends TableContext
 {
@@ -115,6 +117,7 @@ final class HilosWebsiteTableContext extends TableContext
     public const string hilosChangeLogBatches = HilosChangeLogBatchesTable::TABLE;
     public const string hilosChangeLogNoisyColumns = HilosChangeLogNoisyColumnsTable::TABLE;
     public const string hilosChangeLogTables = HilosChangeLogTablesTable::TABLE;
+    public const string hilosBackups = HilosBackupHistoryTable::TABLE;
 
     /**
      * Registers table definitions from the project topology registry.

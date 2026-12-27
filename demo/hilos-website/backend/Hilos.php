@@ -17,6 +17,7 @@ use Demo\HilosWebsite\Agents\Hilos\SessionsLibraryAgent;
 use Demo\HilosWebsite\Agents\Hilos\UserAgent;
 use Demo\HilosWebsite\Agents\Hilos\UsersLibraryAgent;
 use Demo\HilosWebsite\Auth\HilosWebsiteAuthMethodDirectory;
+use Demo\HilosWebsite\Backup\BackupCatalog;
 use Demo\HilosWebsite\Browser\HilosWebsiteBrowserContext;
 use Demo\HilosWebsite\Constants\AgentType;
 use Demo\HilosWebsite\Core\Agent\Daemon\HilosWebsiteAgentDaemon;
@@ -50,6 +51,7 @@ use Demo\HilosWebsite\Pages\Hilos\Analytics\BrowserSessionsPage;
 use Demo\HilosWebsite\Pages\Hilos\Analytics\BrowserSessionPage;
 use Demo\HilosWebsite\Pages\Hilos\Analytics\PeoplePage;
 use Demo\HilosWebsite\Pages\Hilos\Analytics\PersonPage;
+use Demo\HilosWebsite\Pages\Hilos\Backup\BackupPage;
 use Demo\HilosWebsite\Pages\Hilos\ChangeLog\ChangeLogArchivePage;
 use Demo\HilosWebsite\Pages\Hilos\ChangeLog\ChangeLogDashboardPage;
 use Demo\HilosWebsite\Pages\Hilos\ChangeLog\ChangeLogFeedPage;
@@ -105,6 +107,8 @@ use Demo\HilosWebsite\Runtime\View\Context\HilosWebsiteRtContext;
 use Demo\HilosWebsite\Tables\HilosWebsiteTableContext;
 use Hilos\Auth\Throttle\Agent\AuthThrottleAgent;
 use Hilos\Auth\Throttle\Agent\AuthThrottleAgentDaemon;
+use Hilos\Backup\Agent\BackupAgent;
+use Hilos\Backup\Agent\BackupAgentDaemon;
 use Hilos\Contacts\Library\ContactsLibraryAgent;
 use Hilos\Contacts\Library\ContactsLibraryAgentDaemon;
 use Hilos\Core\Agent\AgentRegistry;
@@ -146,6 +150,7 @@ use Hilos\Tables\Analytics\HilosAnalyticsActionsTable;
 use Hilos\Tables\Analytics\HilosAnalyticsBrowserSessionListTable;
 use Hilos\Tables\Analytics\HilosAnalyticsBrowserSessionsTable;
 use Hilos\Tables\Analytics\HilosAnalyticsPeopleTable;
+use Hilos\Tables\Backup\HilosBackupHistoryTable;
 use Hilos\Tables\ChangeLog\HilosChangeLogBatchesTable;
 use Hilos\Tables\ChangeLog\HilosChangeLogFeedTable;
 use Hilos\Tables\ChangeLog\HilosChangeLogHistoryTable;
@@ -253,6 +258,7 @@ final class Hilos extends HilosFacade
         ChangeLogTableColumnsPage::PAGE => ChangeLogTableColumnsPage::class,
         ChangeLogTableTriggersPage::PAGE => ChangeLogTableTriggersPage::class,
         ChangeLogTableHistoryPage::PAGE => ChangeLogTableHistoryPage::class,
+        BackupPage::PAGE => BackupPage::class,
         CommunicationsDeliveriesPage::PAGE => CommunicationsDeliveriesPage::class,
         SettingsPage::PAGE => SettingsPage::class,
         ContactsPage::PAGE => ContactsPage::class,
@@ -317,6 +323,11 @@ final class Hilos extends HilosFacade
             AgentRegistryKey::WORKER => StatusAgent::class,
             AgentRegistryKey::DAEMON => StatusAgentDaemon::class,
             AgentRegistryKey::SCOPE => AgentScope::CLUSTER,
+            AgentRegistryKey::PLACEMENT => AgentPlacement::POLICY,
+        ],
+        BackupAgent::AGENT_TYPE => [
+            AgentRegistryKey::WORKER => BackupAgent::class,
+            AgentRegistryKey::DAEMON => BackupAgentDaemon::class,
             AgentRegistryKey::PLACEMENT => AgentPlacement::POLICY,
         ],
         LogStoreAgent::AGENT_TYPE => [
@@ -429,6 +440,7 @@ final class Hilos extends HilosFacade
         HilosWebsiteTableContext::hilosChangeLogBatches => HilosChangeLogBatchesTable::class,
         HilosWebsiteTableContext::hilosChangeLogNoisyColumns => HilosChangeLogNoisyColumnsTable::class,
         HilosWebsiteTableContext::hilosChangeLogTables => HilosChangeLogTablesTable::class,
+        HilosWebsiteTableContext::hilosBackups => HilosBackupHistoryTable::class,
     ];
 
     public const array BROWSER_LISTS = [
@@ -548,6 +560,9 @@ final class Hilos extends HilosFacade
         ChangeLogTableTriggersPage::PAGE => [
             HilosWebsiteTableContext::hilosChangeLogTableTriggers => [],
         ],
+        BackupPage::PAGE => [
+            HilosWebsiteTableContext::hilosBackups => [],
+        ],
         CommunicationsDeliveriesPage::PAGE => [
             HilosWebsiteTableContext::hilosNotificationDeliveries => [],
         ],
@@ -574,6 +589,8 @@ final class Hilos extends HilosFacade
 
     protected const ?string LEGAL_CATALOG = HilosWebsiteLegalCatalog::class;
 
+    protected const ?string BACKUP_CATALOG = BackupCatalog::class;
+
     protected const array FEATURES = [
         HilosFeature::SETTINGS,
         HilosFeature::AUTH,
@@ -583,6 +600,7 @@ final class Hilos extends HilosFacade
         HilosFeature::DAEMON,
         HilosFeature::STATUS,
         HilosFeature::CHANGE_LOG,
+        HilosFeature::BACKUP,
         HilosFeature::NOTIFICATIONS,
         HilosFeature::NOTIFICATION_DELIVERY,
         HilosFeature::CONTACTS,

@@ -10,6 +10,7 @@ use Hilos\AdminViewMode\WireField;
 use Hilos\Auth\Session\BrowserTimeZone;
 use Hilos\Backup\Agent\BackupAgent;
 use Hilos\Backup\BackupChecksumState;
+use Hilos\Backup\BackupCreationFailure;
 use Hilos\Backup\BackupProgress;
 use Hilos\Backup\BackupShipState;
 use Hilos\Backup\BackupStatus;
@@ -262,11 +263,11 @@ class HilosBackupHistoryTable extends TableDefinition implements ViewportTable
      * Declares where each field of a backup history row comes from, for a viewer of the admin view mode (HIL-1250).
      *
      * Every field comes from the RT index or is computed by the table (rowFromHistory), with no database columns
-     * involved, and is declared non-personal; the three refusal texts (failureReason, shipError, restoreFailureReason)
-     * may carry arbitrary exception or driver detail and are omitted from the map and therefore hidden; the migration
-     * notice is shown because code formats it from connection counts and migration levels ({@see RestoreMigrationGuard}),
-     * and the decision and lag it describes are already fields of the same row. The journal archive omissions are shown
-     * too: each is a checked YYYY-MM month and a reason from a closed set, with no file, path, host or exception text.
+     * involved. The create failure text admits catalog messages and replaces older free text with a server-log hint
+     * ({@see BackupCreationFailure::forHistory()}). Shipping and restore errors may carry diagnostic detail.
+     * The map omits all three texts so viewers cannot see them. Shown fields are declared non-personal.
+     * The migration notice is formatted from connection counts and migration levels ({@see RestoreMigrationGuard}).
+     * Each journal archive omission is a checked YYYY-MM month and a reason from a closed set.
      *
      * @return array<string, WireField>
      */
@@ -667,7 +668,7 @@ class HilosBackupHistoryTable extends TableDefinition implements ViewportTable
             keep: $history->keep,
             status: $history->status,
             finished: $history->status === BackupStatus::SUCCESS->value ? true : null,
-            failureReason: $history->failureReason,
+            failureReason: BackupCreationFailure::forHistory($history->failureReason),
             checksumState: BackupChecksumState::fromRecord($history->sha256, $history->verifyOutcome),
             verifiedAt: $history->verifiedAt,
             shipState: BackupShipState::fromRecord(

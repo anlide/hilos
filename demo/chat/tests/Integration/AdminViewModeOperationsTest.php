@@ -535,7 +535,7 @@ final class AdminViewModeOperationsTest extends IntegrationTestCase
         }
         self::assertNotNull($slotA);
         self::assertNotNull($slotB);
-        self::assertSame('pg_dump failed: ' . self::TEST_USER_EMAIL, $slotA[HilosBackupTableRow::failureReason]);
+        self::assertSame('See the server log for this backup ID.', $slotA[HilosBackupTableRow::failureReason]);
         self::assertSame('ssh: connect to backup.example.com timed out', $slotB[HilosBackupTableRow::shipError]);
 
         self::assertStringNotContainsString(HiddenValue::KEY, json_encode(self::payloads($frames), JSON_THROW_ON_ERROR));

@@ -7,6 +7,7 @@ namespace Demo\HilosWebsite\Tests\Unit;
 use Composer\InstalledVersions;
 use Hilos\Users\DTO\UserIdentityAddDoneSignalData;
 use Hilos\Users\DTO\UserIdentityAddSignalData;
+use Demo\HilosWebsite\Backup\BackupCatalog;
 use Demo\HilosWebsite\Browser\HilosWebsiteBrowserContext;
 use Demo\HilosWebsite\Pages\Hilos\ProfileDataPage;
 use Demo\HilosWebsite\Pages\Hilos\ProfilePage;
@@ -40,6 +41,7 @@ use Demo\HilosWebsite\Pages\Hilos\Analytics\BrowserSessionsPage;
 use Demo\HilosWebsite\Pages\Hilos\Analytics\BrowserSessionPage;
 use Demo\HilosWebsite\Pages\Hilos\Analytics\PeoplePage;
 use Demo\HilosWebsite\Pages\Hilos\Analytics\PersonPage;
+use Demo\HilosWebsite\Pages\Hilos\Backup\BackupPage;
 use Demo\HilosWebsite\Pages\Hilos\Logs\LogsKeysPage;
 use Demo\HilosWebsite\Pages\Hilos\Logs\LogsOverviewPage;
 use Demo\HilosWebsite\Pages\Hilos\Logs\LogsRotationsPage;
@@ -128,6 +130,21 @@ use Demo\HilosWebsite\Pages\VideoPage;
 use Demo\HilosWebsite\Runtime\View\Context\HilosWebsiteRtContext;
 use Demo\HilosWebsite\Tables\HilosWebsiteTableContext;
 use Hilos\Auth\Session\DTO\SessionStateSignalData;
+use Hilos\Backup\Agent\BackupAgent;
+use Hilos\Backup\Agent\BackupAgentDaemon;
+use Hilos\Backup\Agent\DTO\BackupCreateSignalData;
+use Hilos\Backup\Agent\DTO\BackupDeleteDoneSignalData;
+use Hilos\Backup\Agent\DTO\BackupDeleteSignalData;
+use Hilos\Backup\Agent\DTO\BackupJournalSnapshotPreparedSignalData;
+use Hilos\Backup\Agent\DTO\BackupRestoreSignalData;
+use Hilos\Backup\Agent\DTO\BackupSetKeepSignalData;
+use Hilos\Backup\Agent\DTO\ChangeLogArchiverPrepareBackupSignalData;
+use Hilos\Backup\Agent\DTO\DeferredNoticesSentSignalData;
+use Hilos\Backup\Agent\DTO\DeferredSessionsCarriedSignalData;
+use Hilos\Backup\BackupConstants;
+use Hilos\Backup\BackupSchedule;
+use Hilos\Backup\BackupScheduleMechanism;
+use Hilos\Backup\BackupScope;
 use Hilos\Constants\HilosAgentType;
 use Hilos\Constants\HilosPageConstants;
 use Hilos\Constants\HilosSignalConstants;
@@ -181,6 +198,7 @@ use Hilos\Core\Agent\Daemon\StatusAgentDaemon;
 use Hilos\Core\Agent\Hilos\DaemonCollectorAgent;
 use Hilos\Core\Agent\Hilos\DaemonNodeAgent;
 use Hilos\Core\CLI\CliManager;
+use Hilos\Core\Daemon\Cron\CronRuleOrigin;
 use Hilos\Core\Feature\Definition\ContactsFeature;
 use Hilos\Core\Feature\FeatureRegistry;
 use Hilos\Core\Feature\HilosFeature;
@@ -191,6 +209,7 @@ use Hilos\Database\Settings\SettingsCatalogConstants;
 use Hilos\Database\ChangeLog\Archive\ChangeLogSettingsCatalog;
 use Hilos\Database\ChangeLog\ChangeLogDatabase;
 use Hilos\Database\Database;
+use Hilos\Database\DatabaseConnectionDefaults;
 use Hilos\Database\Entity\Item\Contact;
 use Hilos\Database\Entity\Item\ContactBlock;
 use Hilos\Database\Migration\FrameworkSchemaCatalog;
@@ -205,6 +224,7 @@ use Hilos\Tables\Analytics\HilosAnalyticsActionsTable;
 use Hilos\Tables\Analytics\HilosAnalyticsBrowserSessionListTable;
 use Hilos\Tables\Analytics\HilosAnalyticsBrowserSessionsTable;
 use Hilos\Tables\Analytics\HilosAnalyticsPeopleTable;
+use Hilos\Tables\Backup\HilosBackupHistoryTable;
 use Hilos\Tables\ChangeLog\HilosChangeLogBatchesTable;
 use Hilos\Tables\ChangeLog\HilosChangeLogFeedTable;
 use Hilos\Tables\ChangeLog\HilosChangeLogHistoryTable;
@@ -240,6 +260,11 @@ use Hilos\Tables\Status\HilosStatusComponentsTable;
 use Hilos\Tables\Status\HilosStatusHistoryTable;
 use Hilos\Tables\Status\HilosStatusSubscribersTable;
 use Hilos\Tables\Status\HilosStatusWorksTable;
+use Hilos\Pages\Backup\DTO\BackupBulkDeleteActionDTO;
+use Hilos\Pages\Backup\DTO\BackupCreateActionDTO;
+use Hilos\Pages\Backup\DTO\BackupDeleteActionDTO;
+use Hilos\Pages\Backup\DTO\BackupRestoreActionDTO;
+use Hilos\Pages\Backup\DTO\BackupSetKeepActionDTO;
 use Hilos\Pages\Daemon\DTO\HilosDaemonAgentRestartActionDTO;
 use Hilos\Tables\Settings\HilosSettingsTable;
 use Hilos\Pages\DTO\SettingPresetApplyActionDTO;
@@ -257,6 +282,7 @@ use Hilos\Pages\Maintenance\DTO\MaintenanceRestoreCloseActionDTO;
 use Hilos\Pages\Maintenance\DTO\MaintenanceRestoreOpenActionDTO;
 use Hilos\Pages\Maintenance\DTO\MaintenanceRestorePassActionDTO;
 use Hilos\ProtectedMode\DTO\MaintenanceRestoreControlDoneSignalData;
+use Hilos\ProtectedMode\DTO\MaintenanceRestoreControlSignalData;
 use Hilos\ProtectedMode\DTO\ManualMaintenancePassDoneSignalData;
 use Hilos\Pages\Contacts\AbstractHilosContactsPage;
 use Hilos\Pages\Contacts\AbstractHilosPublicContactsPage;
@@ -652,6 +678,7 @@ final class HilosWebsiteTopologyRegistryTest extends TestCase
             ChangeLogTableColumnsPage::PAGE => ChangeLogTableColumnsPage::class,
             ChangeLogTableTriggersPage::PAGE => ChangeLogTableTriggersPage::class,
             ChangeLogTableHistoryPage::PAGE => ChangeLogTableHistoryPage::class,
+            BackupPage::PAGE => BackupPage::class,
             CommunicationsDeliveriesPage::PAGE => CommunicationsDeliveriesPage::class,
             SettingsPage::PAGE => SettingsPage::class,
             ContactsPage::PAGE => ContactsPage::class,
@@ -725,6 +752,7 @@ final class HilosWebsiteTopologyRegistryTest extends TestCase
             HilosAgentType::HILOS_DAEMON_NODE,
             HilosAgentType::HILOS_DAEMON_COLLECTOR,
             HilosAgentType::HILOS_STATUS,
+            BackupAgent::AGENT_TYPE,
             HilosAgentType::HILOS_LOG_STORE,
             HilosAgentType::HILOS_LOG_CARRIER,
             HilosAgentType::HILOS_LOG_AGGREGATOR,
@@ -820,6 +848,7 @@ final class HilosWebsiteTopologyRegistryTest extends TestCase
             MaintenanceCirclePage::class,
             MaintenanceWordsPage::class,
             MaintenanceNodesPage::class,
+            BackupPage::class,
             CommunicationsDeliveriesPage::class,
             SettingsPage::class,
             ContactsPage::class,
@@ -882,6 +911,7 @@ final class HilosWebsiteTopologyRegistryTest extends TestCase
             HilosFeature::DAEMON,
             HilosFeature::STATUS,
             HilosFeature::CHANGE_LOG,
+            HilosFeature::BACKUP,
             HilosFeature::NOTIFICATIONS,
             HilosFeature::NOTIFICATION_DELIVERY,
             HilosFeature::CONTACTS,
@@ -980,6 +1010,7 @@ final class HilosWebsiteTopologyRegistryTest extends TestCase
             HilosWebsiteTableContext::hilosChangeLogBatches => HilosChangeLogBatchesTable::class,
             HilosWebsiteTableContext::hilosChangeLogNoisyColumns => HilosChangeLogNoisyColumnsTable::class,
             HilosWebsiteTableContext::hilosChangeLogTables => HilosChangeLogTablesTable::class,
+            HilosWebsiteTableContext::hilosBackups => HilosBackupHistoryTable::class,
         ], Hilos::TABLES);
         $this->assertSame([], Hilos::BROWSER_TABLES);
         $this->assertSame([], Hilos::BROWSER_DATA);
@@ -1016,6 +1047,7 @@ final class HilosWebsiteTopologyRegistryTest extends TestCase
             ChangeLogTableHistoryPage::PAGE,
             ChangeLogTableColumnsPage::PAGE,
             ChangeLogTableTriggersPage::PAGE,
+            BackupPage::PAGE,
             CommunicationsDeliveriesPage::PAGE,
             SettingsPage::PAGE,
             TermsHistoryPage::PAGE,
@@ -1612,6 +1644,96 @@ final class HilosWebsiteTopologyRegistryTest extends TestCase
                 $catalogPages[$page],
             );
         }
+    }
+
+    public function testBackupAdminFeatureIsActivated(): void
+    {
+        self::assertContains(HilosFeature::BACKUP, Hilos::features());
+        self::assertSame(BackupCatalog::class, Hilos::getBackupCatalogClass());
+        self::assertSame([
+            BackupConstants::CATALOG_REFERENCES => [
+                DatabaseConnectionDefaults::PRIMARY_INDEX => [],
+                ChangeLogDatabase::CONNECTION_INDEX => [],
+            ],
+        ], BackupCatalog::getCatalog());
+
+        $schedule = BackupSchedule::fromCatalog()->entries();
+        self::assertCount(1, $schedule);
+        [$daily] = $schedule;
+        self::assertSame('hilos_backup_daily_full', $daily->name);
+        self::assertSame('0 3 * * *', $daily->expression);
+        self::assertSame(BackupScope::FULL, $daily->scope);
+        self::assertSame(BackupScheduleMechanism::AGENT, $daily->mechanism);
+        self::assertSame(CronRuleOrigin::FRAMEWORK, $daily->origin);
+
+        self::assertSame(BackupPage::class, Hilos::PAGES[HilosPageConstants::HILOS_BACKUP]);
+        self::assertSame(PageAccessLevel::ADMIN, BackupPage::ACCESS_LEVEL);
+        self::assertSame(PageReach::ROUTE, BackupPage::REACH);
+        self::assertSame(
+            array_replace(
+                HilosPageCatalog::CATALOG[HilosPageConstants::HILOS_BACKUP],
+                [PageCatalogConstants::CATALOG_ENTRY_PAGE_HEAD => true],
+            ),
+            PageCatalog::pages()[HilosPageConstants::HILOS_BACKUP],
+        );
+
+        $owner = Hilos::AGENTS[BackupAgent::AGENT_TYPE];
+        self::assertSame(BackupAgent::class, AgentRegistry::workerClass($owner));
+        self::assertSame(BackupAgentDaemon::class, AgentRegistry::daemonClass($owner));
+        self::assertSame(AgentScope::CLUSTER, AgentRegistry::scope($owner));
+        self::assertSame(AgentPlacement::POLICY, AgentRegistry::placement($owner));
+        self::assertFalse(AgentRegistry::requiresIndex($owner));
+        self::assertTrue((new BackupAgentDaemon())->requiresMonopolisticProcess());
+
+        self::assertSame(HilosBackupHistoryTable::class, Hilos::TABLES[HilosWebsiteTableContext::hilosBackups]);
+        self::assertSame([HilosWebsiteTableContext::hilosBackups => []], Hilos::PAGE_TABLES[BackupPage::PAGE]);
+    }
+
+    public function testBackupRoutesResolveThroughWebsiteTopology(): void
+    {
+        self::assertSame(AgentType::HILOS_INDEX, Hilos::getPageRoutes()[BackupPage::PAGE]);
+        self::assertSame(HilosSignalConstants::SUBSCRIPTION_PAGE_HILOS_BACKUP, BackupPage::BROWSER[BrowserConfigKey::SIGNAL]);
+
+        $pageActionRoutes = Hilos::getPageActionRoutes();
+        $actionDtoRoutes = Hilos::getActionDtoRoutes();
+        $actionAgentRoutes = Hilos::getActionAgentRoutes();
+        foreach ([
+            HilosSignalConstants::BACKUP_CREATE => BackupCreateActionDTO::class,
+            HilosSignalConstants::BACKUP_DELETE => BackupDeleteActionDTO::class,
+            HilosSignalConstants::BACKUP_BULK_DELETE => BackupBulkDeleteActionDTO::class,
+            HilosSignalConstants::BACKUP_SET_KEEP => BackupSetKeepActionDTO::class,
+            HilosSignalConstants::BACKUP_RESTORE => BackupRestoreActionDTO::class,
+        ] as $action => $dtoClass) {
+            self::assertSame(BackupPage::PAGE, $pageActionRoutes[$action]);
+            self::assertSame($dtoClass, $actionDtoRoutes[$action]);
+            self::assertSame(AgentType::HILOS_INDEX, $actionAgentRoutes[$action]);
+        }
+
+        $agentSignalRoutes = Hilos::getAgentSignalRoutes();
+        $agentSignalDtoRoutes = Hilos::getAgentSignalDtoRoutes();
+        foreach ([
+            HilosSignalConstants::BACKUP_AGENT_CREATE => BackupCreateSignalData::class,
+            HilosSignalConstants::BACKUP_AGENT_DELETE => BackupDeleteSignalData::class,
+            HilosSignalConstants::BACKUP_AGENT_SET_KEEP => BackupSetKeepSignalData::class,
+            HilosSignalConstants::BACKUP_AGENT_RESTORE => BackupRestoreSignalData::class,
+            HilosSignalConstants::MAINTENANCE_AGENT_RESTORE_CONTROL => MaintenanceRestoreControlSignalData::class,
+            HilosSignalConstants::BACKUP_AGENT_SESSIONS_CARRIED => DeferredSessionsCarriedSignalData::class,
+            HilosSignalConstants::BACKUP_AGENT_NOTICES_SENT => DeferredNoticesSentSignalData::class,
+            HilosSignalConstants::BACKUP_AGENT_JOURNAL_SNAPSHOT_PREPARED => BackupJournalSnapshotPreparedSignalData::class,
+        ] as $signal => $dtoClass) {
+            self::assertSame(BackupAgent::AGENT_TYPE, $agentSignalRoutes[$signal]);
+            self::assertSame($dtoClass, $agentSignalDtoRoutes[$signal]);
+        }
+        self::assertSame(AgentType::HILOS_CHANGE_LOG_ARCHIVER, $agentSignalRoutes[HilosSignalConstants::CHANGE_LOG_ARCHIVER_PREPARE_BACKUP]);
+        self::assertSame(
+            ChangeLogArchiverPrepareBackupSignalData::class,
+            $agentSignalDtoRoutes[HilosSignalConstants::CHANGE_LOG_ARCHIVER_PREPARE_BACKUP],
+        );
+
+        $signal = HilosSignalConstants::HILOS_BACKUP_DELETE_DONE;
+        self::assertSame(BackupPage::PAGE, Hilos::getPageSignalRoutes()[SignalTypeConstants::AGENT_SIGNAL][$signal]);
+        self::assertSame(BackupDeleteDoneSignalData::class, Hilos::getPageSignalDtoRoutes()[SignalTypeConstants::AGENT_SIGNAL][$signal]);
+        self::assertSame(AgentType::HILOS_INDEX, Hilos::getPageSignalAgentRoutes()[SignalTypeConstants::AGENT_SIGNAL][$signal]);
     }
 
     /** The restart action and its page-owned reply resolve through the computed topology. */

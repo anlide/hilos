@@ -27,6 +27,7 @@ use Hilos\Backup\Agent\DTO\DeferredNoticesSentSignalData;
 use Hilos\Backup\Agent\DTO\DeferredSessionsCarriedSignalData;
 use Hilos\Backup\BackupCeilingSpare;
 use Hilos\Backup\BackupConstants;
+use Hilos\Backup\BackupCreationFailure;
 use Hilos\Backup\BackupCreator;
 use Hilos\Backup\BackupDeletionMarker;
 use Hilos\Backup\BackupDump;
@@ -2423,7 +2424,7 @@ final class BackupAgent extends AbstractAgent implements DeferredQueueHandoverSi
         } catch (Throwable $e) {
             // childProcess stayed null (the constructor threw), so finishRun records the
             // failed attempt and clears the lock exactly as it does for a bad exit.
-            $this->finishRun(false, 'failed to spawn child: ' . $e->getMessage());
+            $this->finishRun(false, 'failed to spawn child: ' . $e->getMessage(), BackupCreationFailure::START_PROCESS);
 
             return;
         }
@@ -2522,7 +2523,7 @@ final class BackupAgent extends AbstractAgent implements DeferredQueueHandoverSi
     private function refuseBackup(BackupScope $scope, ?string $initiator, BackupSpaceDecision $decision): void
     {
         $id = self::generateBackupId(new DateTimeImmutable());
-        $reason = $decision->reason ?? 'insufficient free space';
+        $reason = $decision->reason ?? BackupCreationFailure::NO_SPACE;
         $this->logAgentError("Backup {$id} refused: {$reason}");
         $this->sendFailureNotice($initiator, $id, $reason);
         $this->recordFailure($id, $scope, 0, $reason);
@@ -2662,7 +2663,12 @@ final class BackupAgent extends AbstractAgent implements DeferredQueueHandoverSi
                 $child->stopFromStatus($status);
                 $child->halt();
                 // Once we have asked the child to stop, a restore may have been interrupted while writing.
-                $this->finishChild(false, "timed out after {$this->timeoutSeconds}s", null);
+                $this->finishChild(
+                    false,
+                    "timed out after {$this->timeoutSeconds}s",
+                    null,
+                    sprintf(BackupCreationFailure::TIMEOUT, (int)$this->timeoutSeconds),
+                );
 
                 return;
             }
@@ -2709,6 +2715,7 @@ final class BackupAgent extends AbstractAgent implements DeferredQueueHandoverSi
                 false,
                 "timed out after {$this->timeoutSeconds}s: the change log archive owner did not bring the months moving"
                     . ' to or from the archive to rest',
+                sprintf(BackupCreationFailure::SNAPSHOT_TIMEOUT, (int)$this->timeoutSeconds),
             );
 
             return;
@@ -2726,7 +2733,8 @@ final class BackupAgent extends AbstractAgent implements DeferredQueueHandoverSi
         $this->journalSnapshotRequestId = null;
         $this->journalSnapshotAnswer = null;
         if ($answer->outcome === BackupJournalSnapshotOutcome::Stuck) {
-            $this->finishRun(false, "change log month {$answer->month} is stuck moving to or from the archive");
+            $reason = sprintf(BackupCreationFailure::STUCK_MONTH, $answer->month);
+            $this->finishRun(false, $reason, $reason);
 
             return;
         }
@@ -2788,7 +2796,7 @@ final class BackupAgent extends AbstractAgent implements DeferredQueueHandoverSi
         try {
             $dump = new BackupCreator()->readStagedDump($id, $scope);
         } catch (Throwable $e) {
-            $this->finishRun(false, $e->getMessage());
+            $this->finishRun(false, $e->getMessage(), BackupCreationFailure::READ_DUMP);
 
             return;
         }
@@ -2806,7 +2814,11 @@ final class BackupAgent extends AbstractAgent implements DeferredQueueHandoverSi
         try {
             $this->placer = new BackupCreator()->journalArchivePlacer($id, $scope, $window);
         } catch (Throwable $e) {
-            $this->finishRun(false, 'cannot place the change log archive into the copy: ' . $e->getMessage());
+            $this->finishRun(
+                false,
+                'cannot place the change log archive into the copy: ' . $e->getMessage(),
+                BackupCreationFailure::PREPARE_ARCHIVE,
+            );
 
             return;
         }
@@ -2853,7 +2865,8 @@ final class BackupAgent extends AbstractAgent implements DeferredQueueHandoverSi
             return true;
         }
 
-        $this->finishRun(false, $decision->reason ?? 'insufficient free space to place the change log archive');
+        $reason = $decision->reason ?? BackupCreationFailure::NO_PLACEMENT_SPACE;
+        $this->finishRun(false, $reason, $reason);
 
         return false;
     }
@@ -2894,7 +2907,8 @@ final class BackupAgent extends AbstractAgent implements DeferredQueueHandoverSi
         }
 
         if (microtime(true) - $this->startedAt >= $this->timeoutSeconds) {
-            $this->finishRun(false, "timed out after {$this->timeoutSeconds}s placing the change log archive into the copy");
+            $reason = sprintf(BackupCreationFailure::PLACEMENT_TIMEOUT, (int)$this->timeoutSeconds);
+            $this->finishRun(false, $reason, $reason);
 
             return;
         }
@@ -2909,7 +2923,7 @@ final class BackupAgent extends AbstractAgent implements DeferredQueueHandoverSi
                     static fn () => $placer->placeNext(),
                 );
             } catch (Throwable $e) {
-                $this->finishRun(false, $e->getMessage());
+                $this->finishRun(false, $e->getMessage(), BackupCreationFailure::PREPARE_ARCHIVE);
             }
 
             return;
@@ -2918,7 +2932,7 @@ final class BackupAgent extends AbstractAgent implements DeferredQueueHandoverSi
         try {
             new BackupCreator()->writeStagedDump($id, $scope, $dump->withJournalArchiveMeta($placer->meta()));
         } catch (Throwable $e) {
-            $this->finishRun(false, $e->getMessage());
+            $this->finishRun(false, $e->getMessage(), BackupCreationFailure::PREPARE_ARCHIVE);
 
             return;
         }
@@ -3868,16 +3882,33 @@ final class BackupAgent extends AbstractAgent implements DeferredQueueHandoverSi
      * Routes a finished child to its kind's finalizer.
      *
      * @param bool $success Whether the child exited cleanly
-     * @param ?string $failureReason Human-readable reason when the run failed
+     * @param ?string $diagnosis Diagnostic reason when the child failed
      * @param ?int $exitCode Exit code the child reported, or null when it was killed or never read
+     * @param ?string $creationReason Known create failure cause, or null for a server-log hint with any reported phase
+     * @throws FramePopOrderException When the stamped create index rescan leaves the execution frame stack imbalanced
      */
-    private function finishChild(bool $success, ?string $failureReason, ?int $exitCode): void
-    {
+    private function finishChild(
+        bool $success,
+        ?string $diagnosis,
+        ?int $exitCode,
+        ?string $creationReason = null,
+    ): void {
         if ($this->runKind === BackupRunKind::RESTORE) {
-            $this->finishRestore($success, $failureReason, self::restoreTouchedDatabase($exitCode));
-        } else {
-            $this->finishRun($success, $failureReason);
+            $this->finishRestore($success, $diagnosis, self::restoreTouchedDatabase($exitCode));
+
+            return;
         }
+
+        if (!$success && $creationReason === null) {
+            $phaseName = $this->runtimeView()?->phase;
+            $phase = $phaseName === null ? null : BackupPhase::tryFrom($phaseName);
+            // The pack child can exit before speaking. In that case the dump phase belongs to its predecessor.
+            if ($this->childStage === BackupRunStage::Pack && $phase === BackupPhase::DUMPING) {
+                $phase = null;
+            }
+            $creationReason = BackupCreationFailure::forPhase($phase);
+        }
+        $this->finishRun($success, $diagnosis, $creationReason ?? BackupCreationFailure::SEE_LOG);
     }
 
     /**
@@ -4428,10 +4459,11 @@ final class BackupAgent extends AbstractAgent implements DeferredQueueHandoverSi
      * Finalizes a completed run: records success or failure, refreshes the index, and unlocks.
      *
      * @param bool $success Whether the child exited cleanly
-     * @param ?string $failureReason Human-readable reason when the run failed
+     * @param ?string $diagnosis What failed, to be logged together with the child's stderr
+     * @param string $reason Person-facing cause from the creation failure catalog
      * @throws FramePopOrderException When the stamped index rescan leaves the execution frame stack imbalanced
      */
-    private function finishRun(bool $success, ?string $failureReason): void
+    private function finishRun(bool $success, ?string $diagnosis, string $reason = BackupCreationFailure::SEE_LOG): void
     {
         $id = $this->currentBackupId;
         if ($id === null) {
@@ -4451,11 +4483,11 @@ final class BackupAgent extends AbstractAgent implements DeferredQueueHandoverSi
             $this->logAgentInfo("Backup {$id} completed in {$durationSeconds}s");
             $this->announceCreatedBackup($id);
         } else {
-            $detail = $stderr !== null ? "{$failureReason}: {$stderr}" : (string)$failureReason;
-            $this->logAgentError("Backup {$id} failed: {$detail}");
-            $this->notifyInitiatorOfFailure($id, $detail);
+            $detail = $stderr !== null ? "{$diagnosis}: {$stderr}" : (string)$diagnosis;
+            $this->logCreateFailure("Backup {$id} failed: {$detail}");
+            $this->sendFailureNotice($this->currentInitiator, $id, $reason);
             if ($scope !== null) {
-                $this->recordFailure($id, $scope, $durationSeconds, $detail);
+                $this->recordFailure($id, $scope, $durationSeconds, $reason);
             }
         }
 
@@ -4545,35 +4577,16 @@ final class BackupAgent extends AbstractAgent implements DeferredQueueHandoverSi
     }
 
     /**
-     * Tells the connection that asked for this run that it failed.
-     *
-     * This is not the create action's reply — that was sent at acceptance, because a dump
-     * outlives any request timeout. It is an addressed, uncorrelated action_error the client
-     * keeps as that action's latest failure, so the requester learns the reason instead of
-     * watching a table that never grows a row.
-     *
-     * An unattended run (schedule, CLI) has no initiator and tells nobody: a nightly backup
-     * failing is a record in the backup list, not an interruption for whoever is online.
-     *
-     * @param string $id Backup id that failed
-     * @param string $detail Failure detail, already carrying the child's stderr when it had any
-     */
-    private function notifyInitiatorOfFailure(string $id, string $detail): void
-    {
-        $this->sendFailureNotice($this->currentInitiator, $id, $detail);
-    }
-
-    /**
      * Sends the addressed create-failure toast to an initiator, if there is one.
      *
-     * Shared by a failed run ({@see notifyInitiatorOfFailure()}) and an up-front refusal
-     * ({@see refuseBackup()}). An unattended run (schedule, CLI) has no initiator and tells nobody.
+     * This uncorrelated action_error can arrive after the create action's reply. Shared by
+     * {@see finishRun()} and {@see refuseBackup()}. An unattended run has no initiator.
      *
      * @param ?string $initiator Connection to tell, or null when the run was unattended
      * @param string $id Backup id the notice is about
-     * @param string $detail Failure detail (first line is shown, capped)
+     * @param string $reason Person-facing cause from the creation failure catalog
      */
-    private function sendFailureNotice(?string $initiator, string $id, string $detail): void
+    private function sendFailureNotice(?string $initiator, string $id, string $reason): void
     {
         if ($initiator === null) {
             return;
@@ -4584,7 +4597,7 @@ final class BackupAgent extends AbstractAgent implements DeferredQueueHandoverSi
             $initiator,
             new PageActionErrorSignalData(
                 HilosSignalConstants::BACKUP_CREATE,
-                self::failureNotice($id, $detail),
+                self::failureNotice($id, $reason),
             ),
         );
     }
@@ -4592,12 +4605,11 @@ final class BackupAgent extends AbstractAgent implements DeferredQueueHandoverSi
     /**
      * Builds the one-line failure notice the requester is shown.
      *
-     * A child's stderr can be a wall of text while a notice is one sentence, so only its first
-     * line survives, capped; the whole detail stays in the agent error log for diagnosis. Pure
-     * so the wording and the cap are unit-testable.
+     * The caller supplies the person-facing cause. The formatter bounds the detail to a
+     * single line and retains the id the operator can use to find the full server diagnosis.
      *
      * @param string $id Backup id that failed
-     * @param string $detail Raw failure detail
+     * @param string $detail Person-facing failure detail
      * @return string Human-readable one-line notice
      */
     public static function failureNotice(string $id, string $detail): string
@@ -4616,15 +4628,25 @@ final class BackupAgent extends AbstractAgent implements DeferredQueueHandoverSi
      * @param string $id Backup id
      * @param BackupScope $scope Backup scope
      * @param int $durationSeconds Wall-clock time consumed before failing
-     * @param ?string $failureReason Assembled failure detail (reason + child stderr), stored on the error record
+     * @param string $reason Person-facing cause to store on the error record
      */
-    private function recordFailure(string $id, BackupScope $scope, int $durationSeconds, ?string $failureReason): void
+    private function recordFailure(string $id, BackupScope $scope, int $durationSeconds, string $reason): void
     {
         try {
-            new BackupCreator()->recordFailure($id, $scope, $durationSeconds, $failureReason);
+            new BackupCreator()->recordFailure($id, $scope, $durationSeconds, $reason);
         } catch (Throwable $e) {
-            $this->logAgentError("Failed to record backup failure for {$id}: " . $e->getMessage());
+            $this->logCreateFailure("Failed to record backup failure for {$id}: " . $e->getMessage());
         }
+    }
+
+    /**
+     * Keeps the full diagnosis and backup id on one physical agent log line.
+     *
+     * @param string $message Create failure message with the backup id
+     */
+    private function logCreateFailure(string $message): void
+    {
+        $this->logAgentError(strtr($message, ["\r" => '\r', "\n" => '\n']));
     }
 
     /**

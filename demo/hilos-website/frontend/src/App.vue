@@ -193,6 +193,9 @@ const pages: Record<string, PageView<Component>> = {
   [HilosPages.CHANGE_LOG_TABLE_HISTORY]: lazyPage(() =>
     import('./views/Hilos/ChangeLog/TableHistory.vue').then((m) => m.default),
   ),
+  [HilosPages.BACKUP]: lazyPage(() =>
+    import('./views/Hilos/Backup/Backup.vue').then((m) => m.default),
+  ),
   [HilosPages.CONTACTS]: lazyPage(() =>
     import('./views/Hilos/Contacts/Contacts.vue').then((m) => m.default),
   ),

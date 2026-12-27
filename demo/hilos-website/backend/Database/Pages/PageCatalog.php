@@ -33,6 +33,10 @@ final class PageCatalog implements PageCatalogProviderInterface
                 HilosPageCatalog::CATALOG[HilosPageConstants::HILOS_CHANGE_LOG_TABLE],
                 [PageCatalogConstants::CATALOG_ENTRY_PAGE_HEAD => true],
             ),
+            HilosPageConstants::HILOS_BACKUP => array_replace(
+                HilosPageCatalog::CATALOG[HilosPageConstants::HILOS_BACKUP],
+                [PageCatalogConstants::CATALOG_ENTRY_PAGE_HEAD => true],
+            ),
             HilosPageConstants::HILOS_ANALYTICS_BROWSER_SESSION => array_replace(
                 HilosPageCatalog::CATALOG[HilosPageConstants::HILOS_ANALYTICS_BROWSER_SESSION],
                 [PageCatalogConstants::CATALOG_ENTRY_PAGE_HEAD => true],

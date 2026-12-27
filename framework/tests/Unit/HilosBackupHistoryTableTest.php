@@ -38,6 +38,7 @@ use Hilos\Runtime\View\Item\RestoreRuntime;
 use Hilos\Tables\Backup\HilosBackupHistoryTable;
 use Hilos\Tables\Backup\HilosBackupTableRow;
 use PHPUnit\Framework\Attributes\DataProvider;
+use PHPUnit\Framework\Attributes\TestWith;
 use PHPUnit\Framework\TestCase;
 use Hilos\Tests\Unit\Fixtures\LogsRuntimeFixture;
 use RuntimeException;
@@ -200,6 +201,53 @@ final class HilosBackupHistoryTableTest extends TestCase
 
         $this->assertNotNull($mutation);
         $this->assertSame('timed out after 30s', $mutation->row?->failureReason);
+    }
+
+    #[TestWith(['child exited with code 1', 'See the server log for this backup ID.'])]
+    #[TestWith(['Could not calculate the backup checksum.', 'See the server log for this backup ID.'])]
+    #[TestWith([
+        'Last reported phase: calculating the backup checksum. See the server log for this backup ID.',
+        'Last reported phase: calculating the backup checksum. See the server log for this backup ID.',
+    ])]
+    #[TestWith(['Could not start the backup process.', 'Could not start the backup process.'])]
+    #[TestWith([
+        'change log month 2026-09 is stuck moving to or from the archive',
+        'change log month 2026-09 is stuck moving to or from the archive',
+    ])]
+    #[TestWith([
+        'Insufficient free space for full backup: need 450 bytes (estimated from 3 recent runs × 1.50 margin), 200 bytes free',
+        'Insufficient free space for full backup: need 450 bytes (estimated from 3 recent runs × 1.50 margin), 200 bytes free',
+    ])]
+    #[TestWith([
+        'Refusing schema-only backup: no prior successful run carries a dump size to estimate from '
+        . 'and BACKUP_REFUSE_WITHOUT_ESTIMATE is set (200 bytes free)',
+        'Refusing schema-only backup: no prior successful run carries a dump size to estimate from '
+        . 'and BACKUP_REFUSE_WITHOUT_ESTIMATE is set (200 bytes free)',
+    ])]
+    #[TestWith([null, null])]
+    public function testTheWindowAndUpdatesShowTheSameCreationFailure(?string $stored, ?string $expected): void
+    {
+        $table = $this->table(histories: $this->historiesWith(
+            BackupHistory::fromRow($this->historyRow([
+                BackupHistory::id => 'b3',
+                BackupHistory::status => 'error',
+                BackupHistory::failureReason => $stored,
+            ])),
+        ));
+
+        $window = $table->getPage(new TableQueryDTO());
+        $this->assertCount(1, $window->rows);
+        $row = $window->rows[0];
+        $this->assertInstanceOf(HilosBackupTableRow::class, $row);
+        $this->assertSame('b3', $row->rowKey);
+        $this->assertSame($expected, $row->failureReason);
+
+        $updated = $this->storedRowOf($table, 'b3');
+        $this->assertSame('b3', $updated->rowKey);
+        $this->assertSame($expected, $updated->failureReason);
+        if ($expected !== null) {
+            $this->assertSame(['b3'], $this->windowKeys($table, new TableQueryDTO(search: $expected)));
+        }
     }
 
     public function testMissingStoredBackupDeletesRow(): void

@@ -70,7 +70,7 @@ final class BackupSpaceGuard
         // floor when a small estimate is lifted by it, so the operator reads the number that refused.
         $reason = $estimate >= $floor
             ? sprintf(
-                'Insufficient free space for %s backup: need %d bytes (estimated from %d recent runs × %.2f margin), %d bytes free',
+                BackupCreationFailure::SPACE_ESTIMATE,
                 $scope->value,
                 $required,
                 count($recent),
@@ -111,8 +111,7 @@ final class BackupSpaceGuard
         }
 
         return new BackupSpaceDecision(false, $required, $freeBytes, sprintf(
-            'Insufficient free space to place the change log archive into the %s backup: '
-            . 'need %d bytes (%d archive bytes × %d × %.2f margin), %d bytes free',
+            BackupCreationFailure::PLACEMENT_SPACE,
             $scope->value,
             $required,
             $placedBytes,
@@ -139,8 +138,7 @@ final class BackupSpaceGuard
     ): BackupSpaceDecision {
         if ($policy->refuseWithoutEstimate) {
             $reason = sprintf(
-                'Refusing %s backup: no prior successful run carries a dump size to estimate from '
-                . 'and BACKUP_REFUSE_WITHOUT_ESTIMATE is set (%d bytes free)',
+                BackupCreationFailure::NO_ESTIMATE,
                 $scope->value,
                 $freeBytes,
             );
@@ -209,7 +207,7 @@ final class BackupSpaceGuard
     private function floorReason(BackupScope $scope, int $floor, int $freeBytes): string
     {
         return sprintf(
-            'Insufficient free space for %s backup: need %d bytes (minimum free-space floor), %d bytes free',
+            BackupCreationFailure::SPACE_FLOOR,
             $scope->value,
             $floor,
             $freeBytes,

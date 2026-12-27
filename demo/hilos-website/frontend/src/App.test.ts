@@ -5,6 +5,7 @@ import {
   type LazyPageView,
   type PageView,
 } from '@hilos/core/base'
+import { HilosBackupPage } from '@hilos/vue/admin/backup'
 import {
   HilosLogsKeysPage,
   HilosLogsPage,
@@ -578,4 +579,33 @@ describe('App Change Log admin views', () => {
       }
     },
   )
+})
+
+describe('App Backups admin view', () => {
+  it('lazily mounts /hilos/backup with the SDK page and site context', async () => {
+    const match = router.match('/hilos/backup')
+    expect(match.page).toBe(HilosPages.BACKUP)
+    expect(match.admin).toBe(true)
+
+    const pages = mountAppPages()
+    const entry = pages[HilosPages.BACKUP]
+    expect(isLazyPageView(entry)).toBe(true)
+    if (!isLazyPageView(entry)) {
+      return
+    }
+
+    const loaded = await entry.load()
+    const pageWrapper = shallowMount(loaded)
+    const sdkPage = pageWrapper.getComponent(HilosBackupPage)
+    const context = sdkPage.props('context')
+
+    expect(Object.keys(context).sort()).toEqual([
+      'actions',
+      'connection',
+      'scopes',
+    ])
+    expect(context.actions).toBe(actions)
+    expect(context.connection).toBe(connection)
+    expect(context.scopes).toBe(scopes)
+  })
 })

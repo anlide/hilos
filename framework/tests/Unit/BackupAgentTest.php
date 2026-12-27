@@ -26,6 +26,8 @@ use Hilos\Backup\BackupJournalArchiveFileStatus;
 use Hilos\Backup\BackupJournalArchiveMetaBatch;
 use Hilos\Backup\BackupJournalArchivePlacer;
 use Hilos\Backup\BackupMetadata;
+use Hilos\Backup\BackupPhase;
+use Hilos\Backup\BackupProgressMarker;
 use Hilos\Backup\BackupRunStage;
 use Hilos\Backup\BackupScope;
 use Hilos\Backup\BackupShipOutcome;
@@ -55,6 +57,7 @@ use Hilos\Environment\EnvCatalogConstants;
 use Hilos\Environment\Exception\EnvException;
 use Hilos\Fs\Context\FsContext;
 use Hilos\Hilos;
+use Hilos\Log\AgentLogStream;
 use Hilos\ProtectedMode\DTO\ProtectedModeEnableSignalData;
 use Hilos\Runtime\State\Collection\BackupHistories as StateBackupHistories;
 use Hilos\Runtime\State\Item\BackupHistory as StateBackupHistory;
@@ -1121,6 +1124,151 @@ final class BackupAgentTest extends TestCase
         );
     }
 
+    #[TestWith([
+        self::INITIATOR, BackupPhase::DUMPING,
+        'Last reported phase: dumping the databases. See the server log for this backup ID.',
+    ])]
+    #[TestWith([
+        null, BackupPhase::DUMPING,
+        'Last reported phase: dumping the databases. See the server log for this backup ID.',
+    ])]
+    #[TestWith([
+        self::INITIATOR, BackupPhase::ARCHIVING,
+        'Last reported phase: packing the backup archive. See the server log for this backup ID.',
+    ])]
+    #[TestWith([
+        self::INITIATOR, BackupPhase::DIGESTING,
+        'Last reported phase: calculating the backup checksum. See the server log for this backup ID.',
+    ])]
+    #[TestWith([
+        self::INITIATOR, BackupPhase::PUBLISHING,
+        'Last reported phase: publishing the backup. See the server log for this backup ID.',
+    ])]
+    #[TestWith([self::INITIATOR, null, 'See the server log for this backup ID.'])]
+    public function testFailedCreateChildRecordsTheReasonAndOnlyNotifiesItsInitiator(
+        ?string $initiator,
+        ?BackupPhase $phase,
+        string $reason,
+    ): void {
+        $diagnostic = "Backup failed: Failed to write /app/data/backup/metadata.json\r\n"
+            . "No space left on device\nCould not save backup metadata";
+        $child = $this->createMock(Process::class);
+        $child->method('observe')->willReturn([Process::STATUS_RUNNING => false]);
+        $child->method('getExitCode')->willReturn(1);
+        $child->method('getStdOut')->willReturn($phase === null ? '' : BackupProgressMarker::statement($phase->value));
+        $child->method('getStdErr')->willReturn($diagnostic);
+        $agent = $this->journalAgent(startCreateProcess: static fn (array $args): Process => $child);
+        $this->create($agent, BackupScope::SCHEMA_ONLY, $initiator);
+        $id = $this->spawned[0][2];
+
+        Logger::setLogFile($this->journalRoot . '/daemon.log');
+        try {
+            $this->pollRun($agent);
+        } finally {
+            Logger::resetLogFile();
+        }
+
+        $log = AgentLogStream::pathFor($this->journalRoot, $agent->getId(), errorStream: true);
+        $expectedMessage = "Backup {$id} failed: child exited with code 1: "
+            . 'Backup failed: Failed to write /app/data/backup/metadata.json\r\nNo space left on device\nCould not save backup metadata';
+        preg_match_all(
+            '/^\[[^\]\r\n]+\] (Backup ' . preg_quote($id, '/') . ' failed: [^\r\n]*)\r?$/m',
+            file_get_contents($log),
+            $failures,
+        );
+        $this->assertSame([$expectedMessage], $failures[1]);
+        $this->assertSame($reason, $this->recordedCreationFailure($id, BackupScope::SCHEMA_ONLY));
+
+        $notices = [];
+        while (($signal = Hilos::$sr->getNextQueuedSignal()) !== null) {
+            if ($signal->signalName->getName() === SignalConstants::ACTION_ERROR) {
+                $notices[] = $signal;
+            }
+        }
+        if ($initiator === null) {
+            $this->assertSame([], $notices);
+
+            return;
+        }
+        $this->assertCount(1, $notices);
+        $this->assertSame(SignalTypeConstants::WS_USER, $notices[0]->signalType->getType());
+        $notice = $notices[0]->data;
+        $this->assertInstanceOf(WebSocketSignalData::class, $notice);
+        $this->assertSame($initiator, $notice->targetAcceptKey);
+        $this->assertInstanceOf(PageActionErrorSignalData::class, $notice->data);
+        $this->assertSame(['action' => 'backup_create', 'reason' => "Backup {$id} failed: {$reason}"], $notice->data->toArray());
+    }
+
+    #[TestWith([true, 'Last reported phase: calculating the backup checksum. See the server log for this backup ID.'])]
+    #[TestWith([false, 'See the server log for this backup ID.'])]
+    public function testPackMetadataWriteFailureReportsOnlyAPhaseFromPack(bool $reportedDigest, string $reason): void
+    {
+        $dump = $this->createMock(Process::class);
+        $dump->method('observe')->willReturn([Process::STATUS_RUNNING => false]);
+        $dump->method('getExitCode')->willReturn(0);
+        $dump->method('getStdOut')->willReturn(BackupProgressMarker::statement(BackupPhase::DUMPING->value));
+
+        $metadataFile = $reportedDigest ? '.tmp-full-backup.json' : '.tmp-full-backup-work/metadata.json';
+        $diagnostic = "Backup failed: Failed to write /app/data/backup/full/{$metadataFile}";
+        $pack = $this->createMock(Process::class);
+        $pack->method('observe')->willReturn([Process::STATUS_RUNNING => false]);
+        $pack->method('getExitCode')->willReturn(1);
+        if ($reportedDigest) {
+            $pack->method('getStdOut')->willReturn(BackupProgressMarker::statement(BackupPhase::DIGESTING->value));
+        }
+        $pack->method('getStdErr')->willReturn($diagnostic);
+
+        $next = $this->createMock(Process::class);
+        $next->method('observe')->willReturn([Process::STATUS_RUNNING => false]);
+        $next->method('getExitCode')->willReturn(1);
+        $agent = $this->journalAgent(startCreateProcess: static fn (array $args): Process => match (true) {
+            in_array('--' . BackupConstants::STAGE_OPTION . '=' . BackupRunStage::Dump->value, $args, true) => $dump,
+            in_array('--' . BackupConstants::STAGE_OPTION . '=' . BackupRunStage::Pack->value, $args, true) => $pack,
+            default => $next,
+        });
+        $id = $this->dumpChildSpawned($agent, self::INITIATOR);
+        $this->dumpChildLeaves($id, new BackupJournalArchive([$this->archivedFile('2026-01', 'january')]));
+        $this->pollRun($agent);
+        $this->pollRun($agent);
+        $this->pollRun($agent);
+        $this->assertSame(
+            BackupAgent::buildChildArgs('/app/cli.php', $id, BackupScope::FULL, BackupRunStage::Pack),
+            $this->spawned[1] ?? null,
+        );
+
+        Logger::setLogFile($this->journalRoot . '/daemon.log');
+        try {
+            $this->pollRun($agent);
+        } finally {
+            Logger::resetLogFile();
+        }
+
+        $log = AgentLogStream::pathFor($this->journalRoot, $agent->getId(), errorStream: true);
+        $this->assertStringContainsString("Backup {$id} failed: child exited with code 1: {$diagnostic}", file_get_contents($log));
+        $this->assertSame($reason, $this->recordedCreationFailure($id, BackupScope::FULL));
+        $this->assertSame("Backup {$id} failed: {$reason}", $this->lastActionError()?->reason);
+
+        $this->create($agent, BackupScope::SCHEMA_ONLY, self::INITIATOR);
+        $nextId = $this->spawned[2][2];
+        $this->pollRun($agent);
+
+        $this->assertSame('See the server log for this backup ID.', $this->recordedCreationFailure($nextId, BackupScope::SCHEMA_ONLY));
+        $this->assertSame("Backup {$nextId} failed: See the server log for this backup ID.", $this->lastActionError()?->reason);
+    }
+
+    public function testCreateThatCannotSpawnRecordsTheStartFailure(): void
+    {
+        $agent = $this->journalAgent(startCreateProcess: static function (array $args): Process {
+            throw new RuntimeException('Cannot open a process pipe');
+        });
+
+        $this->create($agent, BackupScope::SCHEMA_ONLY, self::INITIATOR);
+
+        $id = $this->spawned[0][2];
+        $this->assertSame('Could not start the backup process.', $this->recordedCreationFailure($id, BackupScope::SCHEMA_ONLY));
+        $this->assertSame("Backup {$id} failed: Could not start the backup process.", $this->lastActionError()?->reason);
+    }
+
     public function testAStuckAnswerFailsTheAttemptWithItsMonthAndPublishesNothing(): void
     {
         $agent = $this->journalAgent();
@@ -1133,7 +1281,9 @@ final class BackupAgentTest extends TestCase
 
         $error = $this->lastActionError();
         $this->assertNotNull($error, 'The initiator was not told the attempt failed');
-        $this->assertStringContainsString('2026-09', $error->reason);
+        $reason = 'change log month 2026-09 is stuck moving to or from the archive';
+        $this->assertSame("Backup {$prepare->backupId} failed: {$reason}", $error->reason);
+        $this->assertSame($reason, $this->recordedCreationFailure($prepare->backupId, BackupScope::FULL));
         $this->assertSame([], $this->spawned);
         $this->assertSame([], glob($this->journalRoot . '/' . BackupScope::FULL->value . '/*' . BackupCreator::ARCHIVE_EXTENSION));
         $this->assertFileExists(
@@ -1214,7 +1364,9 @@ final class BackupAgentTest extends TestCase
 
         $error = $this->lastActionError();
         $this->assertNotNull($error, 'The initiator was not told the wait timed out');
-        $this->assertStringContainsString('timed out', $error->reason);
+        $reason = 'timed out after 600s waiting for the change log archive to be ready';
+        $this->assertSame("Backup {$prepare->backupId} failed: {$reason}", $error->reason);
+        $this->assertSame($reason, $this->recordedCreationFailure($prepare->backupId, BackupScope::FULL));
         $this->assertSame([], glob($this->journalRoot . '/' . BackupScope::FULL->value . '/*' . BackupCreator::ARCHIVE_EXTENSION));
         $this->answer($agent, $prepare->requestId, $prepare->backupId, BackupJournalSnapshotOutcome::Ready);
         $this->pollRun($agent);
@@ -1305,7 +1457,9 @@ final class BackupAgentTest extends TestCase
 
         $error = $this->lastActionError();
         $this->assertNotNull($error, 'The initiator was not told the placing ran out of time');
-        $this->assertStringContainsString('timed out', $error->reason);
+        $reason = 'timed out after 600s placing the change log archive into the copy';
+        $this->assertSame("Backup {$backupId} failed: {$reason}", $error->reason);
+        $this->assertSame($reason, $this->recordedCreationFailure($backupId, BackupScope::FULL));
         $this->assertCount(1, $this->spawned, 'A pack child was spawned for an attempt that ran out');
         $scopeDir = $this->journalRoot . '/' . BackupScope::FULL->value;
         $this->assertSame([], glob($scopeDir . '/*' . BackupCreator::ARCHIVE_EXTENSION) ?: []);
@@ -1342,7 +1496,14 @@ final class BackupAgentTest extends TestCase
 
         $error = $this->lastActionError();
         $this->assertNotNull($error, 'The initiator was not told the archive files do not fit');
-        $this->assertStringContainsString('Insufficient free space', $error->reason);
+        $reason = $this->recordedCreationFailure($backupId, BackupScope::FULL);
+        $this->assertNotNull($reason);
+        $this->assertMatchesRegularExpression(
+            '/\AInsufficient free space to place the change log archive into the full backup: '
+            . 'need 2251799813685248 bytes \(1125899906842624 archive bytes × 2 × 1\.00 margin\), [0-9]+ bytes free\z/',
+            $reason,
+        );
+        $this->assertSame("Backup {$backupId} failed: {$reason}", $error->reason);
         $this->assertDirectoryDoesNotExist($workDir);
         $this->assertCount(1, $this->spawned);
     }
@@ -1551,9 +1712,10 @@ final class BackupAgentTest extends TestCase
      * stand-in process.
      *
      * @param bool $journalConnection Whether the journal's connection is configured beside the declared feature
+     * @param ?Closure $startCreateProcess Optional replacement for the successful child
      * @return BackupAgent Agent of that installation
      */
-    private function journalAgent(bool $journalConnection = true): BackupAgent
+    private function journalAgent(bool $journalConnection = true, ?Closure $startCreateProcess = null): BackupAgent
     {
         $this->journalInstallation = BackupJournalInstallation::mount($journalConnection);
         $this->journalRoot = sys_get_temp_dir() . '/backup-journal-' . bin2hex(random_bytes(8));
@@ -1563,8 +1725,11 @@ final class BackupAgentTest extends TestCase
         Hilos::$rt->mountFeatureItem(StateBackupRuntime::RT_ITEM, StateBackupRuntime::create());
         RtTruthSourceRegistry::registerDaemon(StateBackupRuntime::RT_ITEM);
 
-        return new BackupAgent(startCreateProcess: function (array $args): Process {
+        return new BackupAgent(startCreateProcess: function (array $args) use ($startCreateProcess): Process {
             $this->spawned[] = $args;
+            if ($startCreateProcess !== null) {
+                return $startCreateProcess($args);
+            }
             // Every child has exited cleanly by the time a case polls it; a case that never polls never asks.
             $child = $this->createMock(Process::class);
             $child->method('observe')->willReturn([Process::STATUS_RUNNING => false]);
@@ -1572,6 +1737,23 @@ final class BackupAgentTest extends TestCase
 
             return $child;
         });
+    }
+
+    /**
+     * @param string $id Id of the failed attempt
+     * @param BackupScope $scope Scope of the failed attempt
+     * @return ?string Reason from the published error sidecar
+     */
+    private function recordedCreationFailure(string $id, BackupScope $scope): ?string
+    {
+        $base = BackupCreator::archiveBaseName($id, self::JOURNAL_ENV, $scope);
+        $path = $this->journalRoot . '/' . $scope->value . '/' . $base . BackupCreator::SIDECAR_EXTENSION;
+        $this->assertFileExists($path);
+        $record = BackupMetadata::fromArray(json_decode(file_get_contents($path), true, flags: JSON_THROW_ON_ERROR));
+        $this->assertSame($id, $record->id);
+        $this->assertSame('error', $record->status->value);
+
+        return $record->failureReason;
     }
 
     /**
