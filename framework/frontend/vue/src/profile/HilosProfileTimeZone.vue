@@ -35,13 +35,60 @@ const automatic = useSignal(
     previewOpen.get() ? props.picker.automatic.get() : null,
   ),
 )
-// Automatic's presence is core's normalized-search verdict, including spaces
-// and underscores. The view groups its rows without searching a second time.
-const groups = computed(() => [
-  ...(automatic.value ? [{ heading: null, rows: [automatic.value] }] : []),
+const region = useSignal(
+  computedSignal(() => (previewOpen.get() ? props.picker.region.get() : null)),
+)
+
+interface TimeZoneGroupRow {
+  readonly id: string
+  readonly row: HilosTimeZonePickerRow
+}
+
+interface TimeZoneGroup {
+  readonly key: string
+  readonly heading: string | null
+  readonly rows: readonly TimeZoneGroupRow[]
+}
+
+// Automatic's and region's presence is core's normalized-search verdict,
+// including spaces and underscores. The view groups rows without searching again.
+const groups = computed<readonly TimeZoneGroup[]>(() => [
+  ...(automatic.value
+    ? [
+        {
+          key: 'automatic',
+          heading: null,
+          rows: [
+            {
+              id: 'profile-time-zone-automatic',
+              row: automatic.value,
+            },
+          ],
+        },
+      ]
+    : []),
+  ...(region.value
+    ? [
+        {
+          key: 'region',
+          heading: `Your region · ${region.value.countryName}`,
+          rows: region.value.rows.map((row) => ({
+            id: `profile-time-zone-region-option-${row.timeZone}`,
+            row,
+          })),
+        },
+      ]
+    : []),
   {
+    key: 'all',
     heading: automatic.value ? 'All time zones' : 'Found',
-    rows: rows.value,
+    rows: rows.value.map((row) => ({
+      id:
+        row.timeZone === null
+          ? 'profile-time-zone-automatic'
+          : `profile-time-zone-option-${row.timeZone}`,
+      row,
+    })),
   },
 ])
 const signedIn = useSignal(hilosSignedIn)
@@ -50,6 +97,7 @@ const available = computed(() => signedIn.value && impersonation.value === null)
 const action = useTrackedAction()
 const busy = computed(() => action.busy.value)
 const loading = computed(() => action.loading.value)
+/** The data-id of the row whose write is out, the one its spinner stands on. */
 const submitted = ref<string | null>(null)
 const open = computed({
   get: () => props.modelValue && available.value,
@@ -80,7 +128,32 @@ onBeforeUnmount(() => {
   props.picker.stop()
 })
 
-async function choose(row: HilosTimeZonePickerRow): Promise<void> {
+/**
+ * Whether the row's own write is out: the row is aria-busy.
+ *
+ * @param key The row's data-id.
+ */
+function pending(key: string): boolean {
+  return busy.value && submitted.value === key
+}
+
+/**
+ * Whether the row's own write has outlasted the deferred-loading delay: the
+ * row's spinner stands in place of its mark.
+ *
+ * @param key The row's data-id.
+ */
+function spinning(key: string): boolean {
+  return loading.value && submitted.value === key
+}
+
+/**
+ * Submit a picked time zone row and tie the pending state to its button id.
+ *
+ * @param row The picker row to send.
+ * @param key The pressed button's data-id.
+ */
+async function choose(row: HilosTimeZonePickerRow, key: string): Promise<void> {
   if (
     !props.modelValue ||
     action.busy.value ||
@@ -91,8 +164,9 @@ async function choose(row: HilosTimeZonePickerRow): Promise<void> {
     return
   }
   const sentFrom = opening
-  submitted.value = row.timeZone
+  submitted.value = key
   const success = await action.run(props.picker.pick(row.timeZone))
+  submitted.value = null
   if (success && opening === sentFrom && open.value) {
     emit('update:modelValue', false)
   }
@@ -117,7 +191,7 @@ async function choose(row: HilosTimeZonePickerRow): Promise<void> {
         :disabled="busy"
         @input="picker.setQuery(($event.target as HTMLInputElement).value)"
       />
-      <div v-for="(group, index) in groups" :key="index" class="mt-3">
+      <div v-for="group in groups" :key="group.key" class="mt-3">
         <h6
           v-if="group.heading"
           class="small fw-semibold text-body-secondary mb-1"
@@ -126,45 +200,40 @@ async function choose(row: HilosTimeZonePickerRow): Promise<void> {
         </h6>
         <div class="list-group">
           <button
-            v-for="row in group.rows"
-            :key="row.timeZone ?? 'automatic'"
+            v-for="entry in group.rows"
+            :key="entry.id"
             type="button"
             class="list-group-item list-group-item-action d-flex align-items-center gap-2 position-relative"
-            :class="{ active: row.selected }"
-            :aria-current="row.selected ? 'true' : undefined"
-            :disabled="busy || !row.available"
-            :aria-busy="busy && submitted === row.timeZone ? true : undefined"
-            :data-id="
-              row.timeZone === null
-                ? 'profile-time-zone-automatic'
-                : `profile-time-zone-option-${row.timeZone}`
-            "
-            @click="choose(row)"
+            :class="{ active: entry.row.selected }"
+            :aria-current="entry.row.selected ? 'true' : undefined"
+            :disabled="busy || !entry.row.available"
+            :aria-busy="pending(entry.id) || undefined"
+            :data-id="entry.id"
+            @click="choose(entry.row, entry.id)"
           >
             <span class="flex-grow-1 text-break">
-              {{ row.timeZone === null ? 'Automatic' : row.label }}
+              {{ entry.row.timeZone === null ? 'Automatic' : entry.row.label }}
               <span
-                v-if="row.timeZone === null || !row.available"
+                v-if="entry.row.timeZone === null || !entry.row.available"
                 class="d-block small"
-                :class="{ 'text-body-secondary': !row.selected }"
+                :class="{ 'text-body-secondary': !entry.row.selected }"
                 >{{
-                  row.timeZone === null
-                    ? `${row.label} — from this browser`
+                  entry.row.timeZone === null
+                    ? `${entry.row.label} — from this browser`
                     : 'Unavailable in this browser'
                 }}</span
               >
             </span>
-            <span class="small text-nowrap">{{ row.time ?? '—' }}</span>
+            <span class="small text-nowrap">{{ entry.row.time ?? '—' }}</span>
             <i
               class="bi bi-check2"
               :class="{
-                invisible:
-                  !row.selected || (loading && submitted === row.timeZone),
+                invisible: !entry.row.selected || spinning(entry.id),
               }"
               aria-hidden="true"
             ></i>
             <span
-              v-if="loading && submitted === row.timeZone"
+              v-if="spinning(entry.id)"
               class="position-absolute top-50 end-0 translate-middle-y me-3 spinner-border spinner-border-sm"
               role="status"
               data-id="profile-time-zone-loading"

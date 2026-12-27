@@ -7,6 +7,7 @@ import type { SocketFrame } from './socket.js'
 
 /** The accessible-name text a row that no browser clock can display carries. */
 const UNAVAILABLE_ROW_TEXT = 'Unavailable in this browser'
+const COUNTRY_CODE_PATTERN = /^[A-Z]{2}$/
 const MIDNIGHT_MARGIN_MS = 30 * 60 * 1000
 
 /**
@@ -211,11 +212,27 @@ export async function expectProfileTimeZone(
       : `profile-time-zone-option-${ownTimeZone}`,
   )
   await expect(selected).toHaveCount(selectedVisible ? 1 : 0)
+  const regionSelected =
+    ownTimeZone === null
+      ? null
+      : page.getByTestId(`profile-time-zone-region-option-${ownTimeZone}`)
+  let expectedCurrentCount = 0
   if (selectedVisible) {
     await expect(selected).toHaveAttribute('aria-current', 'true')
+    expectedCurrentCount = 1
+    if (regionSelected !== null) {
+      const regionSelectedCount = await regionSelected.count()
+      expect(regionSelectedCount).toBeLessThanOrEqual(1)
+      if (regionSelectedCount > 0) {
+        await expect(regionSelected).toHaveAttribute('aria-current', 'true')
+        expectedCurrentCount += regionSelectedCount
+      }
+    }
+  } else if (regionSelected !== null) {
+    await expect(regionSelected).toHaveCount(0)
   }
   await expect(modal.locator('[aria-current="true"]')).toHaveCount(
-    selectedVisible ? 1 : 0,
+    expectedCurrentCount,
   )
   const automatic = page.getByTestId('profile-time-zone-automatic')
   if ((await automatic.count()) > 0) {
@@ -229,7 +246,7 @@ export async function expectProfileTimeZone(
   // core's own unit contract, not an e2e outcome. Nothing in a row is a live
   // region: a clock that ticks every minute must not be announced each time.
   const rows = await modal
-    .getByTestId(/^profile-time-zone-(?:option-|automatic$)/)
+    .getByTestId(/^profile-time-zone-(?:(?:region-)?option-|automatic$)/)
     .evaluateAll(
       (rows, unavailableText) =>
         rows.map((row) => ({
@@ -302,20 +319,25 @@ export async function expectProfileTimeZoneCatalog(
   for (const item of items) {
     const row = deliveryObject(item)
     expect(typeof row.itemKey).toBe('string')
+    const slots = deliveryObject(row.slots)
+    const { countryCode } = slots
+    if (countryCode !== null) {
+      expect(countryCode).toEqual(expect.stringMatching(COUNTRY_CODE_PATTERN))
+    }
     expect(row).toEqual({
       itemKey: row.itemKey,
-      slots: { timeZone: row.itemKey },
+      slots: { timeZone: row.itemKey, countryCode },
     })
   }
-  for (const timeZone of [
-    'UTC',
-    'Europe/Warsaw',
-    'Asia/Tokyo',
-    'America/New_York',
-  ]) {
+  for (const [timeZone, countryCode] of [
+    ['UTC', null],
+    ['Europe/Warsaw', 'PL'],
+    ['Asia/Tokyo', 'JP'],
+    ['America/New_York', 'US'],
+  ] as const) {
     expect(items).toContainEqual({
       itemKey: timeZone,
-      slots: { timeZone },
+      slots: { timeZone, countryCode },
     })
   }
 }

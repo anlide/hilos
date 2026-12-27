@@ -2,11 +2,23 @@ import { describe, expect, it } from 'vitest'
 
 import { ActionLifecycle } from '../../src/connection/actionLifecycle.js'
 import { type HilosConnection } from '../../src/connection/HilosConnection.js'
+import { HILOS_DEFAULT_READER_FORMATS } from '../../src/format/readerDisplay.js'
+import { hilosAvailableLanguages } from '../../src/language/availableLanguages.js'
+import {
+  bindLanguageChoiceState,
+  type HilosLanguageChoice,
+} from '../../src/language/languageChoiceState.js'
+import {
+  bindTabLanguageState,
+  type HilosTabLanguage,
+} from '../../src/language/tabLanguageState.js'
 import { createHilosAccountDeletionStore } from '../../src/profile/accountDeletion.js'
 import {
   PROFILE_SECOND_FACTOR_SECTION,
   secondFactorStateSchema,
 } from '../../src/profile/secondFactor.js'
+import { SIGNAL_HANDSHAKE_RESPONSE } from '../../src/protocol/constants.js'
+import { type ProjectSignal } from '../../src/protocol/parseSignal.js'
 import { pageIdentity } from '../../src/routing/hilosPageIdentity.js'
 import { HilosPages } from '../../src/routing/hilosPages.js'
 import { type ScopeManager } from '../../src/state/ScopeManager.js'
@@ -18,6 +30,37 @@ import {
 import { openWirePage } from '../wireContract/wireSocket.js'
 
 const profileLead = 'Your account and everything that belongs to it.'
+
+function languageFrameConnection() {
+  const listeners = new Set<(signal: ProjectSignal) => void>()
+
+  return {
+    on(event: string, listener: (payload: never) => void): () => void {
+      if (event === 'projectSignal') {
+        listeners.add(listener as (signal: ProjectSignal) => void)
+      }
+
+      return () => {
+        listeners.delete(listener as (signal: ProjectSignal) => void)
+      }
+    },
+    emit(
+      languageChoice: HilosLanguageChoice | null,
+      tabLanguage: HilosTabLanguage | null,
+    ): void {
+      const signal = {
+        type: SIGNAL_HANDSHAKE_RESPONSE,
+        data: {
+          entities: { currentUser: null },
+          data: { languageChoice, tabLanguage },
+        },
+      } as ProjectSignal
+      for (const listener of listeners) {
+        listener(signal)
+      }
+    },
+  }
+}
 
 function assertPageAnswer(
   { text }: WireContractCase,
@@ -96,11 +139,18 @@ function assertProfileRootData(
   scopes: ScopeManager,
 ): void {
   const deletion = createHilosAccountDeletionStore({ connection, scopes })
+  const actions = new ActionLifecycle(connection)
   const picker = createHilosTimeZonePicker({
     connection,
     scopes,
-    actions: new ActionLifecycle(connection),
+    actions,
   })
+  const languageSource = languageFrameConnection()
+  const languageConnection = languageSource as unknown as HilosConnection
+  const releaseChoice = bindLanguageChoiceState(languageConnection, actions)
+  const releaseTab = bindTabLanguageState(languageConnection)
+  hilosAvailableLanguages.clear()
+
   try {
     deletion.start()
     expect(deletion.state.get()).toStrictEqual({
@@ -113,7 +163,75 @@ function assertProfileRootData(
     ])
     picker.setQuery('utc')
     expect(picker.rows.get().map((row) => row.timeZone)).toStrictEqual(['UTC'])
+
+    picker.setQuery('')
+    expect(picker.region.get()).toBeNull()
+
+    hilosAvailableLanguages.ingest([
+      {
+        id: 1,
+        code: 'en',
+        nativeName: 'English',
+        locales: [
+          {
+            id: 11,
+            code: 'en-GB',
+            countryCode: 'gb',
+            countryName: 'United Kingdom',
+          },
+        ],
+      },
+      {
+        id: 2,
+        code: 'uk',
+        nativeName: 'Українська',
+        locales: [
+          {
+            id: 21,
+            code: 'uk-UA',
+            countryCode: 'ua',
+            countryName: 'Ukraine',
+          },
+        ],
+      },
+    ])
+    languageSource.emit(
+      { languageId: 1, localeId: 11 },
+      {
+        languageId: 1,
+        languageCode: 'en',
+        rtl: false,
+        localeId: 11,
+        localeCode: 'en-GB',
+        formats: HILOS_DEFAULT_READER_FORMATS,
+      },
+    )
+    expect(picker.region.get()?.countryName).toBe('United Kingdom')
+    expect(picker.region.get()?.rows.map((row) => row.timeZone)).toStrictEqual([
+      'Europe/London',
+    ])
+
+    languageSource.emit(
+      { languageId: 2, localeId: 21 },
+      {
+        languageId: 2,
+        languageCode: 'uk',
+        rtl: false,
+        localeId: 21,
+        localeCode: 'uk-UA',
+        formats: HILOS_DEFAULT_READER_FORMATS,
+      },
+    )
+    expect(picker.region.get()?.countryName).toBe('Ukraine')
+    expect(picker.region.get()?.rows.map((row) => row.timeZone)).toStrictEqual([
+      'Europe/Kyiv',
+      'Europe/Simferopol',
+    ])
   } finally {
+    languageSource.emit(null, null)
+    releaseChoice()
+    releaseTab()
+    hilosAvailableLanguages.clear()
     picker.dispose()
     deletion.dispose()
   }

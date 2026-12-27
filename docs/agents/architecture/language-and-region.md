@@ -570,8 +570,9 @@ These keys are pointers to later work, not implementation markers:
 - Editions on language addresses, `hreflang`, and prerendering chat by
   `Accept-Language` — HIL-130.
 - The week start of analytics — HIL-1402.
-- Suggestions of a country's time zones — undecided; see
-  [time-zones.md](time-zones.md).
+- A locale does not store a time zone; time-zone selection and the profile
+  picker's `Your region · <country>` group for an active chosen variant live in
+  [time-zones.md](time-zones.md#profile-time-zone-choice-and-preview).
 
 ## Anti-Patterns
 

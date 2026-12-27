@@ -23,6 +23,14 @@ export interface HilosProfileTimeZoneProps {
   picker: HilosTimeZonePicker
 }
 
+/** One rendered group of time zone choices in the window. */
+interface TimeZoneGroup {
+  readonly key: string
+  readonly heading: string | null
+  readonly rows: readonly HilosTimeZonePickerRow[]
+  readonly optionPrefix: string
+}
+
 /** Read the live session again before dispatch and before closing on success. */
 function available(): boolean {
   return hilosSignedIn.get() && hilosImpersonation.get() === null
@@ -47,10 +55,12 @@ export function HilosProfileTimeZone({
       automatic: computedSignal(() =>
         shown.get() ? picker.automatic.get() : null,
       ),
+      region: computedSignal(() => (shown.get() ? picker.region.get() : null)),
     }
   }, [picker])
   const rows = useSignal(preview.rows)
   const automatic = useSignal(preview.automatic)
+  const region = useSignal(preview.region)
   const signedIn = useSignal(hilosSignedIn)
   const impersonation = useSignal(hilosImpersonation)
   const allowed = signedIn && impersonation === null
@@ -75,6 +85,7 @@ export function HilosProfileTimeZone({
     opening.current++
     if (open && allowed) {
       clearError()
+      setSubmitted(null)
       picker.start()
       preview.shown.set(true)
     } else {
@@ -89,7 +100,10 @@ export function HilosProfileTimeZone({
     }
   }, [open, allowed, picker, preview, clearError])
 
-  async function choose(row: HilosTimeZonePickerRow): Promise<void> {
+  async function choose(
+    row: HilosTimeZonePickerRow,
+    buttonId: string,
+  ): Promise<void> {
     if (
       !current.current.open ||
       current.current.picker !== picker ||
@@ -103,12 +117,15 @@ export function HilosProfileTimeZone({
     sentFrom.current = opening.current
     // React state lags a render: lock dispatch before a second click this tick.
     sending.current = true
-    setSubmitted(row.timeZone)
+    setSubmitted(buttonId)
     let success: boolean
     try {
       success = await action.run(picker.pick(row.timeZone))
     } finally {
       sending.current = false
+      if (opening.current === sentFrom.current) {
+        setSubmitted(null)
+      }
     }
     if (
       success &&
@@ -120,9 +137,33 @@ export function HilosProfileTimeZone({
     }
   }
 
-  const groups = [
-    ...(automatic ? [{ heading: null, rows: [automatic] }] : []),
-    { heading: automatic ? 'All time zones' : 'Found', rows },
+  const groups: readonly TimeZoneGroup[] = [
+    ...(automatic
+      ? [
+          {
+            key: 'automatic',
+            heading: null,
+            rows: [automatic],
+            optionPrefix: 'profile-time-zone-option-',
+          },
+        ]
+      : []),
+    ...(region
+      ? [
+          {
+            key: 'region',
+            heading: `Your region · ${region.countryName}`,
+            rows: region.rows,
+            optionPrefix: 'profile-time-zone-region-option-',
+          },
+        ]
+      : []),
+    {
+      key: 'all',
+      heading: automatic ? 'All time zones' : 'Found',
+      rows,
+      optionPrefix: 'profile-time-zone-option-',
+    },
   ]
 
   return (
@@ -159,8 +200,8 @@ export function HilosProfileTimeZone({
           disabled={busy}
           onChange={(event) => picker.setQuery(event.target.value)}
         />
-        {groups.map((group, index) => (
-          <div key={index} className="mt-3">
+        {groups.map((group) => (
+          <div key={group.key} className="mt-3">
             {group.heading ? (
               <h6 className="small fw-semibold text-body-secondary mb-1">
                 {group.heading}
@@ -168,23 +209,23 @@ export function HilosProfileTimeZone({
             ) : null}
             <div className="list-group">
               {group.rows.map((row) => {
-                const pending = loading && submitted === row.timeZone
+                const buttonId =
+                  row.timeZone === null
+                    ? 'profile-time-zone-automatic'
+                    : `${group.optionPrefix}${row.timeZone}`
+                const pending = loading && submitted === buttonId
                 return (
                   <button
-                    key={row.timeZone ?? 'automatic'}
+                    key={buttonId}
                     type="button"
                     className={`list-group-item list-group-item-action d-flex align-items-center gap-2 position-relative${row.selected ? ' active' : ''}`}
                     aria-current={row.selected ? 'true' : undefined}
                     disabled={busy || !row.available}
                     aria-busy={
-                      busy && submitted === row.timeZone ? true : undefined
+                      busy && submitted === buttonId ? true : undefined
                     }
-                    data-id={
-                      row.timeZone === null
-                        ? 'profile-time-zone-automatic'
-                        : `profile-time-zone-option-${row.timeZone}`
-                    }
-                    onClick={() => void choose(row)}
+                    data-id={buttonId}
+                    onClick={() => void choose(row, buttonId)}
                   >
                     <span className="flex-grow-1 text-break">
                       {row.timeZone === null ? 'Automatic' : row.label}

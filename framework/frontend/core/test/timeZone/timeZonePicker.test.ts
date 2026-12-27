@@ -4,7 +4,23 @@ import {
   type ActionLifecycleSource,
 } from '../../src/connection/actionLifecycle.js'
 import { type HilosConnection } from '../../src/connection/HilosConnection.js'
+import { HILOS_DEFAULT_READER_FORMATS } from '../../src/format/readerDisplay.js'
+import {
+  bindAvailableLanguagesScope,
+  hilosAvailableLanguages,
+  SIGNAL_LANGUAGES_STATE,
+  type HilosAvailableLanguage,
+} from '../../src/language/availableLanguages.js'
+import {
+  bindLanguageChoiceState,
+  type HilosLanguageChoice,
+} from '../../src/language/languageChoiceState.js'
+import {
+  bindTabLanguageState,
+  type HilosTabLanguage,
+} from '../../src/language/tabLanguageState.js'
 import { type HilosProfilePageContext } from '../../src/profile/profileRoot.js'
+import { SIGNAL_HANDSHAKE_RESPONSE } from '../../src/protocol/constants.js'
 import { HilosPages } from '../../src/routing/hilosPages.js'
 import {
   type ActionSuccessSignal,
@@ -13,10 +29,11 @@ import {
 import { applyServerTime } from '../../src/session/serverClock.js'
 import { ScopeManager } from '../../src/state/ScopeManager.js'
 import { ingest } from '../../src/state/normalizer.js'
-import { subscribeSignal } from '../../src/state/signal.js'
+import { createSignal, subscribeSignal } from '../../src/state/signal.js'
 import {
   createHilosTimeZonePicker,
   type HilosTimeZonePicker,
+  type HilosTimeZonePickerRegion,
 } from '../../src/timeZone/timeZonePicker.js'
 import {
   bindTimeZoneState,
@@ -27,7 +44,10 @@ import {
 const resolved = new Intl.DateTimeFormat().resolvedOptions()
 let browserZone: string | undefined
 let windowEvents: EventTarget
-let pageEvents: EventTarget & { visibilityState: DocumentVisibilityState }
+let pageEvents: EventTarget & {
+  visibilityState: DocumentVisibilityState
+  documentElement: { setAttribute(name: string, value: string): void }
+}
 const disposers: (() => void)[] = []
 
 /** A session echo uses the real zone binding; actions use the real lifecycle. */
@@ -37,11 +57,32 @@ import {
 } from '../wireContract/sessionActionProof.js'
 import { readWireContract } from '../wireContract/wireContract.js'
 
+type CatalogEntry =
+  string | { readonly timeZone: string; readonly countryCode: unknown }
+
+function tabOf(
+  languageId: number,
+  languageCode: string,
+  localeId: number | null,
+  localeCode: string | null,
+): HilosTabLanguage {
+  return {
+    languageId,
+    languageCode,
+    rtl: false,
+    localeId,
+    localeCode,
+    formats: HILOS_DEFAULT_READER_FORMATS,
+  }
+}
+
 function setup(projectTimeZone = 'Asia/Tokyo') {
   const listeners = new Map<string, Set<(signal: never) => void>>()
   const source = {
+    state: 'connected' as const,
     projectTimeZone,
     sendAction: vi.fn(() => true),
+    subscribeToGroup: vi.fn(() => true),
     on(event: string, listener: (signal: never) => void): () => void {
       let set = listeners.get(event)
       if (!set) {
@@ -59,13 +100,37 @@ function setup(projectTimeZone = 'Asia/Tokyo') {
     for (const listener of listeners.get(event) ?? []) listener(signal as never)
   }
   const connection = source as unknown as HilosConnection
-  disposers.push(bindTimeZoneState(connection))
   const actions = new ActionLifecycle(source as ActionLifecycleSource)
+  const releaseTimeZone = bindTimeZoneState(connection)
+  const releaseChoice = bindLanguageChoiceState(connection, actions)
+  const releaseTab = bindTabLanguageState(connection)
+  hilosAvailableLanguages.clear()
+  bindAvailableLanguagesScope(
+    connection,
+    hilosAvailableLanguages,
+    createSignal<number | null>(1),
+  )
   const scopes = new ScopeManager()
-  const page = scopes.openPage('hilos_profile')
+  const page = scopes.openPage(HilosPages.PROFILE)
   const context: HilosProfilePageContext = { connection, actions, scopes }
   const picker = createHilosTimeZonePicker(context)
-  disposers.push(() => picker.dispose())
+  const emitLanguage = (
+    languageChoice: HilosLanguageChoice | null,
+    tabLanguage: HilosTabLanguage | null,
+  ): void => {
+    emit('projectSignal', {
+      type: SIGNAL_HANDSHAKE_RESPONSE,
+      data: { data: { languageChoice, tabLanguage } },
+    } as ProjectSignal)
+  }
+  disposers.push(() => {
+    picker.dispose()
+    emitLanguage(null, null)
+    releaseChoice()
+    releaseTab()
+    releaseTimeZone()
+    hilosAvailableLanguages.clear()
+  })
 
   return {
     picker,
@@ -73,23 +138,40 @@ function setup(projectTimeZone = 'Asia/Tokyo') {
     scopes,
     page,
     source,
-    catalog(zones: readonly string[]) {
+    catalog(zones: readonly CatalogEntry[]) {
       ingest(page, {
         lists: {
           profileTimeZones: {
             cleared: true,
-            items: zones.map((timeZone) => ({
-              itemKey: timeZone,
-              slots: { timeZone },
-            })),
+            items: zones.map((entry) =>
+              typeof entry === 'string'
+                ? {
+                    itemKey: entry,
+                    slots: { timeZone: entry, countryCode: null },
+                  }
+                : {
+                    itemKey: entry.timeZone,
+                    slots: {
+                      timeZone: entry.timeZone,
+                      countryCode: entry.countryCode,
+                    },
+                  },
+            ),
           },
         },
       })
     },
     choose(timeZone: string | null) {
       emit('projectSignal', {
-        type: 'handshake_response',
+        type: SIGNAL_HANDSHAKE_RESPONSE,
         data: { entities: { currentUser: { id: 1, timeZone } } },
+      } as ProjectSignal)
+    },
+    language: emitLanguage,
+    availableLanguages(languages: readonly HilosAvailableLanguage[]) {
+      emit('projectSignal', {
+        type: SIGNAL_LANGUAGES_STATE,
+        data: { languages },
       } as ProjectSignal)
     },
     success(requestId: string) {
@@ -123,6 +205,7 @@ beforeEach(() => {
   windowEvents = new EventTarget()
   pageEvents = Object.assign(new EventTarget(), {
     visibilityState: 'visible' as DocumentVisibilityState,
+    documentElement: { setAttribute: vi.fn() },
   })
   vi.stubGlobal(
     'addEventListener',
@@ -469,5 +552,381 @@ describe('one local minute clock', () => {
     expect(removeWindow).toHaveBeenCalledTimes(addWindow.mock.calls.length)
     expect(removePage).toHaveBeenCalledTimes(addPage.mock.calls.length)
     release()
+  })
+})
+
+describe('chosen region suggestions', () => {
+  const sampleLanguages: readonly HilosAvailableLanguage[] = [
+    {
+      id: 1,
+      code: 'en',
+      nativeName: 'English',
+      locales: [
+        { id: 10, code: 'en', countryCode: null, countryName: null },
+        {
+          id: 11,
+          code: 'en-GB',
+          countryCode: 'gb',
+          countryName: 'United Kingdom',
+        },
+        {
+          id: 12,
+          code: 'en-US',
+          countryCode: 'us',
+          countryName: 'United States',
+        },
+      ],
+    },
+    {
+      id: 2,
+      code: 'ru',
+      nativeName: 'Русский',
+      locales: [
+        { id: 20, code: 'ru', countryCode: null, countryName: null },
+        { id: 21, code: 'ru-UA', countryCode: 'ua', countryName: 'Ukraine' },
+      ],
+    },
+    {
+      id: 3,
+      code: 'de',
+      nativeName: 'Deutsch',
+      locales: [
+        { id: 31, code: 'de-DE', countryCode: 'de', countryName: 'Germany' },
+      ],
+    },
+  ]
+
+  const sampleCatalog: readonly CatalogEntry[] = [
+    { timeZone: 'UTC', countryCode: null },
+    { timeZone: 'Europe/London', countryCode: 'GB' },
+    { timeZone: 'America/New_York', countryCode: 'US' },
+    { timeZone: 'America/Chicago', countryCode: 'US' },
+    { timeZone: 'America/Los_Angeles', countryCode: 'US' },
+    { timeZone: 'Europe/Simferopol', countryCode: 'UA' },
+    { timeZone: 'Europe/Kyiv', countryCode: 'UA' },
+  ]
+
+  it('suggests one or several sorted country zones for an explicit active region', () => {
+    const { picker, catalog, availableLanguages, language, choose } = setup()
+    catalog(sampleCatalog)
+    availableLanguages(sampleLanguages)
+
+    language({ languageId: 1, localeId: 11 }, tabOf(1, 'en', 11, 'en-GB'))
+    expect(picker.region.get()).toEqual({
+      countryName: 'United Kingdom',
+      rows: [
+        {
+          timeZone: 'Europe/London',
+          label: 'Europe/London',
+          time: '00:00',
+          selected: false,
+          available: true,
+        },
+      ],
+    })
+
+    choose('Europe/London')
+    expect(picker.region.get()?.rows[0]?.selected).toBe(true)
+    expect(
+      picker.rows.get().find((row) => row.timeZone === 'Europe/London')
+        ?.selected,
+    ).toBe(true)
+
+    language({ languageId: 1, localeId: 12 }, tabOf(1, 'en', 12, 'en-US'))
+    expect(picker.region.get()).toEqual({
+      countryName: 'United States',
+      rows: [
+        {
+          timeZone: 'America/Chicago',
+          label: 'America/Chicago',
+          time: '18:00',
+          selected: false,
+          available: true,
+        },
+        {
+          timeZone: 'America/Los_Angeles',
+          label: 'America/Los_Angeles',
+          time: '16:00',
+          selected: false,
+          available: true,
+        },
+        {
+          timeZone: 'America/New_York',
+          label: 'America/New_York',
+          time: '19:00',
+          selected: false,
+          available: true,
+        },
+      ],
+    })
+
+    choose('America/New_York')
+    expect(picker.region.get()?.rows.map((row) => row.selected)).toEqual([
+      false,
+      false,
+      true,
+    ])
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it('hides region for automatic, language-only, countryless, inactive or empty choices', () => {
+    const { picker, catalog, availableLanguages, language } = setup()
+    catalog(sampleCatalog)
+
+    // Cold / I18N disabled: neither tab language nor available languages yet.
+    expect(picker.region.get()).toBeNull()
+
+    // Tab and choice arrived, but available languages list has not arrived yet.
+    language({ languageId: 1, localeId: 11 }, tabOf(1, 'en', 11, 'en-GB'))
+    expect(picker.region.get()).toBeNull()
+
+    // Once available languages arrive, the active choice resolves immediately.
+    availableLanguages(sampleLanguages)
+    expect(picker.region.get()?.countryName).toBe('United Kingdom')
+
+    // Missing tab language (I18N off or cold handshake) hides region.
+    language({ languageId: 1, localeId: 11 }, null)
+    expect(picker.region.get()).toBeNull()
+
+    // Automatic tab language and region (e.g. from IP or browser) never suggest.
+    language(null, tabOf(1, 'en', 11, 'en-GB'))
+    expect(picker.region.get()).toBeNull()
+
+    // Language chosen without a locale (even when tab resolved a country via ladder).
+    language({ languageId: 1, localeId: null }, tabOf(1, 'en', 11, 'en-GB'))
+    expect(picker.region.get()).toBeNull()
+
+    // Countryless locale explicitly chosen.
+    language({ languageId: 1, localeId: 10 }, tabOf(1, 'en', 10, 'en'))
+    expect(picker.region.get()).toBeNull()
+
+    // Stored choice disagrees with tab language (language address).
+    language({ languageId: 1, localeId: 11 }, tabOf(3, 'de', 31, 'de-DE'))
+    expect(picker.region.get()).toBeNull()
+
+    // Stored locale disabled/unavailable: tab fell back to countryless or another locale.
+    language({ languageId: 1, localeId: 11 }, tabOf(1, 'en', 10, 'en'))
+    expect(picker.region.get()).toBeNull()
+    language({ languageId: 1, localeId: 11 }, tabOf(1, 'en', 12, 'en-US'))
+    expect(picker.region.get()).toBeNull()
+
+    // Chosen country has no zones in the server catalog.
+    language({ languageId: 3, localeId: 31 }, tabOf(3, 'de', 31, 'de-DE'))
+    expect(picker.region.get()).toBeNull()
+
+    // Language missing from available languages list hides region.
+    availableLanguages([])
+    language({ languageId: 1, localeId: 11 }, tabOf(1, 'en', 11, 'en-GB'))
+    expect(picker.region.get()).toBeNull()
+
+    // Locale with empty countryCode or blank/missing countryName hides region.
+    availableLanguages([
+      {
+        id: 1,
+        code: 'en',
+        nativeName: 'English',
+        locales: [
+          {
+            id: 11,
+            code: 'en-GB',
+            countryCode: '',
+            countryName: 'United Kingdom',
+          },
+          { id: 12, code: 'en-GB', countryCode: 'gb', countryName: null },
+          { id: 13, code: 'en-GB', countryCode: 'gb', countryName: '' },
+          { id: 14, code: 'en-GB', countryCode: 'gb', countryName: '   ' },
+        ],
+      },
+    ])
+    for (const localeId of [11, 12, 13, 14]) {
+      language({ languageId: 1, localeId }, tabOf(1, 'en', localeId, 'en-GB'))
+      expect(picker.region.get()).toBeNull()
+    }
+  })
+
+  it('hides region while searching and restores it on clear including underscore spaces', () => {
+    const { picker, catalog, availableLanguages, language } = setup()
+    catalog(sampleCatalog)
+    availableLanguages(sampleLanguages)
+    language({ languageId: 1, localeId: 11 }, tabOf(1, 'en', 11, 'en-GB'))
+
+    expect(picker.region.get()?.countryName).toBe('United Kingdom')
+    picker.setQuery('london')
+    expect(picker.region.get()).toBeNull()
+    expect(names(picker)).toEqual(['Europe/London'])
+
+    picker.setQuery(' _ ')
+    expect(picker.region.get()?.countryName).toBe('United Kingdom')
+    expect(picker.region.get()?.rows.map((row) => row.timeZone)).toEqual([
+      'Europe/London',
+    ])
+
+    picker.setQuery('utc')
+    expect(picker.region.get()).toBeNull()
+
+    picker.setQuery('  ')
+    expect(picker.region.get()?.countryName).toBe('United Kingdom')
+
+    picker.setQuery('')
+    expect(picker.region.get()?.countryName).toBe('United Kingdom')
+  })
+
+  it('updates and hides live on handshake_response and hilos_languages_state', () => {
+    const { picker, catalog, availableLanguages, language } = setup()
+    catalog(sampleCatalog)
+    availableLanguages(sampleLanguages)
+
+    const seen: (HilosTimeZonePickerRegion | null)[] = []
+    const unsubscribe = subscribeSignal(picker.region, (value) => {
+      seen.push(value)
+    })
+
+    language({ languageId: 1, localeId: 11 }, tabOf(1, 'en', 11, 'en-GB'))
+    expect(picker.region.get()?.countryName).toBe('United Kingdom')
+
+    // Another device switches language choice to ru-UA.
+    language({ languageId: 2, localeId: 21 }, tabOf(2, 'ru', 21, 'ru-UA'))
+    expect(picker.region.get()?.countryName).toBe('Ukraine')
+    expect(picker.region.get()?.rows.map((row) => row.timeZone)).toEqual([
+      'Europe/Kyiv',
+      'Europe/Simferopol',
+    ])
+
+    // Live hilos_languages_state updates the country's display name.
+    availableLanguages([
+      {
+        id: 2,
+        code: 'ru',
+        nativeName: 'Русский',
+        locales: [
+          { id: 21, code: 'ru-UA', countryCode: 'ua', countryName: 'Ukraina' },
+        ],
+      },
+    ])
+    expect(picker.region.get()?.countryName).toBe('Ukraina')
+
+    // Live hilos_languages_state drops the chosen locale (country switched off).
+    availableLanguages([
+      {
+        id: 2,
+        code: 'ru',
+        nativeName: 'Русский',
+        locales: [{ id: 20, code: 'ru', countryCode: null, countryName: null }],
+      },
+    ])
+    expect(picker.region.get()).toBeNull()
+
+    // Restore available languages and clear choice via handshake_response.
+    availableLanguages(sampleLanguages)
+    expect(picker.region.get()?.countryName).toBe('Ukraine')
+    language(null, tabOf(2, 'ru', 21, 'ru-UA'))
+    expect(picker.region.get()).toBeNull()
+
+    expect(seen.map((entry) => entry?.countryName ?? null)).toEqual([
+      'United Kingdom',
+      null,
+      'Ukraine',
+      'Ukraina',
+      null,
+      'Ukraine',
+      null,
+    ])
+    unsubscribe()
+  })
+
+  it('excludes UTC, malformed countryCode slots and saved backward aliases from region', () => {
+    const { picker, catalog, availableLanguages, language, choose, page } =
+      setup()
+    availableLanguages(sampleLanguages)
+    catalog([
+      { timeZone: 'UTC', countryCode: null },
+      { timeZone: 'America/New_York', countryCode: 'US' },
+      { timeZone: 'Europe/London', countryCode: 'gb' },
+      { timeZone: 'Europe/Dublin', countryCode: 'GBR' },
+      { timeZone: 'Europe/Paris', countryCode: 'G1' },
+      { timeZone: 'Europe/Berlin', countryCode: ' GB ' },
+      { timeZone: 'Europe/Warsaw', countryCode: 42 },
+      { timeZone: 'Europe/Rome', countryCode: ['GB'] },
+      { timeZone: 'Europe/Madrid', countryCode: undefined },
+    ])
+
+    // Lowercase and invalid catalog countryCode values are ignored.
+    language({ languageId: 1, localeId: 11 }, tabOf(1, 'en', 11, 'en-GB'))
+    expect(picker.region.get()).toBeNull()
+
+    // Saved backward alias stays in All time zones, never guessed into region.
+    choose('US/Eastern')
+    language({ languageId: 1, localeId: 12 }, tabOf(1, 'en', 12, 'en-US'))
+    expect(names(picker)).toContain('US/Eastern')
+    expect(names(picker)).toContain('UTC')
+    expect(picker.region.get()?.rows.map((row) => row.timeZone)).toEqual([
+      'America/New_York',
+    ])
+    expect(picker.region.get()?.rows[0]?.selected).toBe(false)
+
+    // Duplicate item without a countryCode keeps the zone's valid countryCode.
+    catalog([{ timeZone: 'Europe/London', countryCode: 'GB' }])
+    ingest(page, {
+      lists: {
+        profileTimeZones: {
+          items: [
+            { itemKey: 'duplicate', slots: { timeZone: 'Europe/London' } },
+          ],
+        },
+      },
+    })
+    language({ languageId: 1, localeId: 11 }, tabOf(1, 'en', 11, 'en-GB'))
+    expect(picker.region.get()?.rows.map((row) => row.timeZone)).toEqual([
+      'Europe/London',
+    ])
+  })
+
+  it('keeps browser-unsupported country zones disabled in region and shares the minute clock', () => {
+    const { picker, catalog, availableLanguages, language } = setup()
+    availableLanguages(sampleLanguages)
+    catalog([
+      { timeZone: 'Europe/London', countryCode: 'GB' },
+      { timeZone: 'Unknown/Zone', countryCode: 'GB' },
+      { timeZone: 'UTC', countryCode: null },
+    ])
+    language({ languageId: 1, localeId: 11 }, tabOf(1, 'en', 11, 'en-GB'))
+
+    const now = vi
+      .spyOn(Date, 'now')
+      .mockReturnValue(Date.parse('2026-01-01T00:00:59.999Z'))
+    picker.start()
+    expect(picker.region.get()).toEqual({
+      countryName: 'United Kingdom',
+      rows: [
+        {
+          timeZone: 'Europe/London',
+          label: 'Europe/London',
+          time: '00:00',
+          selected: false,
+          available: true,
+        },
+        {
+          timeZone: 'Unknown/Zone',
+          label: 'Unknown/Zone',
+          time: null,
+          selected: false,
+          available: false,
+        },
+      ],
+    })
+    expect(picker.rows.get().map((row) => row.time)).toEqual([
+      '00:00',
+      '00:00',
+      null,
+    ])
+    expect(picker.automatic.get()?.time).toBe('01:00')
+    expect(now).toHaveBeenCalledTimes(1)
+
+    now.mockRestore()
+    vi.setSystemTime(new Date('2026-01-01T00:00:50Z'))
+    picker.start()
+    expect(picker.region.get()?.rows[0]?.time).toBe('00:00')
+    vi.advanceTimersByTime(10000)
+    expect(picker.region.get()?.rows[0]?.time).toBe('00:01')
   })
 })

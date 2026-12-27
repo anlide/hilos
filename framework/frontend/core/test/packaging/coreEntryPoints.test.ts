@@ -365,7 +365,11 @@ const accessLossValues = [
 const accessLossTypes = ['AccessLossReason']
 /** The profile picker is one shared base implementation and type owner. */
 const timeZonePickerValues = ['createHilosTimeZonePicker']
-const timeZonePickerTypes = ['HilosTimeZonePicker', 'HilosTimeZonePickerRow']
+const timeZonePickerTypes = [
+  'HilosTimeZonePicker',
+  'HilosTimeZonePickerRegion',
+  'HilosTimeZonePickerRow',
+]
 /** The staged profile head has one factory and type owner in base. */
 const profileHeadValues = ['createHilosProfileHeadStore']
 const profileHeadTypes = ['HilosProfileHeadStore']

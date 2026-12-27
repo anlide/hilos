@@ -19,6 +19,11 @@ import { Component, signal } from '@angular/core'
 import { By } from '@angular/platform-browser'
 import { TestBed, type ComponentFixture } from '@angular/core/testing'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import {
+  registerProfileTimeZoneRegionCases,
+  withProfileTimeZoneRegionState,
+  type WithProfileTimeZoneRegion,
+} from '../../test-support/profileTimeZoneRegionCases.js'
 import { HilosProfileTimeZone } from '../src/profile/HilosProfileTimeZone.js'
 import { bindTestTimeZone } from './timeZoneTestHarness.js'
 
@@ -153,6 +158,7 @@ function setup(own: string | null = 'Asia/Tokyo', intlAvailable = true) {
   const dispose = vi.spyOn(picker, 'dispose')
   const readRows = vi.spyOn(picker.rows, 'get')
   const readAutomatic = vi.spyOn(picker.automatic, 'get')
+  const readRegion = vi.spyOn(picker.region, 'get')
   releases.push(() => picker.dispose())
   fixture = TestBed.createComponent(TimeZoneRow)
   fixture.componentInstance.picker.set(picker)
@@ -168,6 +174,7 @@ function setup(own: string | null = 'Asia/Tokyo', intlAvailable = true) {
     dispose,
     readRows,
     readAutomatic,
+    readRegion,
     sendAction,
     handshake,
     catalog,
@@ -234,19 +241,23 @@ describe('HilosProfileTimeZone', () => {
     const idleTimers = vi.getTimerCount()
     expect(server.readRows).not.toHaveBeenCalled()
     expect(server.readAutomatic).not.toHaveBeenCalled()
+    expect(server.readRegion).not.toHaveBeenCalled()
     server.catalog(['UTC', 'Europe/Warsaw'])
     server.handshake('UTC')
     update()
     expect(server.readRows).not.toHaveBeenCalled()
     expect(server.readAutomatic).not.toHaveBeenCalled()
+    expect(server.readRegion).not.toHaveBeenCalled()
     await server.open()
     expect(option('UTC').getAttribute('aria-current')).toBe('true')
     expect(server.readRows).toHaveBeenCalled()
     expect(server.readAutomatic).toHaveBeenCalled()
+    expect(server.readRegion).toHaveBeenCalled()
     byId('profile-time-zone-close').click()
     await settle()
     server.readRows.mockClear()
     server.readAutomatic.mockClear()
+    server.readRegion.mockClear()
     server.catalog(['UTC', 'Asia/Tokyo'])
     server.handshake('Asia/Tokyo')
     vi.setSystemTime(new Date('2026-01-01T01:23:42Z'))
@@ -255,6 +266,7 @@ describe('HilosProfileTimeZone', () => {
     await settle()
     expect(server.readRows).not.toHaveBeenCalled()
     expect(server.readAutomatic).not.toHaveBeenCalled()
+    expect(server.readRegion).not.toHaveBeenCalled()
     expect(vi.getTimerCount()).toBe(idleTimers)
     await server.open()
     expect(option('Asia/Tokyo').getAttribute('aria-current')).toBe('true')
@@ -716,6 +728,7 @@ describe('HilosProfileTimeZone', () => {
     expect(option('Europe/London')).toBeDefined()
     server.readRows.mockClear()
     server.readAutomatic.mockClear()
+    server.readRegion.mockClear()
     server.catalog(['UTC'])
     server.picker.setQuery('old search')
     server.handshake('UTC')
@@ -723,6 +736,7 @@ describe('HilosProfileTimeZone', () => {
     update()
     expect(server.readRows).not.toHaveBeenCalled()
     expect(server.readAutomatic).not.toHaveBeenCalled()
+    expect(server.readRegion).not.toHaveBeenCalled()
     expect(search().value).toBe('')
     server.reply('success')
     await settle()
@@ -760,3 +774,55 @@ describe('HilosProfileTimeZone', () => {
     expect(document.activeElement).toBe(byId('time-zone-opener'))
   })
 })
+
+const withProfileTimeZoneRegion: WithProfileTimeZoneRegion = async (
+  input,
+  steps,
+) => {
+  await withProfileTimeZoneRegionState(input, async (server) => {
+    const componentFixture = TestBed.createComponent(TimeZoneRow)
+    componentFixture.componentInstance.picker.set(server.picker)
+    componentFixture.detectChanges()
+    try {
+      await steps({
+        server,
+        async open() {
+          byId('time-zone-opener').focus()
+          byId('time-zone-opener').click()
+          componentFixture.detectChanges()
+          await vi.advanceTimersByTimeAsync(0)
+          componentFixture.detectChanges()
+        },
+        async typeSearch(field, value) {
+          field.value = value
+          field.dispatchEvent(new Event('input', { bubbles: true }))
+          componentFixture.detectChanges()
+        },
+        async update(change) {
+          change()
+          componentFixture.detectChanges()
+          await vi.advanceTimersByTimeAsync(0)
+          componentFixture.detectChanges()
+        },
+        async settle() {
+          componentFixture.detectChanges()
+          await vi.advanceTimersByTimeAsync(0)
+          componentFixture.detectChanges()
+        },
+        async advance(milliseconds) {
+          await vi.advanceTimersByTimeAsync(milliseconds)
+          componentFixture.detectChanges()
+        },
+      })
+    } finally {
+      componentFixture.destroy()
+      TestBed.resetTestingModule()
+    }
+  })
+}
+
+registerProfileTimeZoneRegionCases(
+  'Angular',
+  { describe, it, expect },
+  withProfileTimeZoneRegion,
+)

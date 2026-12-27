@@ -19,6 +19,11 @@ import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { nextTick, onUnmounted, ref } from 'vue'
 
+import {
+  registerProfileTimeZoneRegionCases,
+  withProfileTimeZoneRegionState,
+  type WithProfileTimeZoneRegion,
+} from '../../../test-support/profileTimeZoneRegionCases.js'
 import HilosProfileTimeZone from './HilosProfileTimeZone.vue'
 
 const wrappers: VueWrapper[] = []
@@ -120,6 +125,7 @@ function setup(own: string | null = 'Asia/Tokyo', intlAvailable = true) {
   const dispose = vi.spyOn(picker, 'dispose')
   const readRows = vi.spyOn(picker.rows, 'get')
   const readAutomatic = vi.spyOn(picker.automatic, 'get')
+  const readRegion = vi.spyOn(picker.region, 'get')
   const shown = ref(false)
   const mounted = ref(true)
   const wrapper = mount(
@@ -147,6 +153,7 @@ function setup(own: string | null = 'Asia/Tokyo', intlAvailable = true) {
     dispose,
     readRows,
     readAutomatic,
+    readRegion,
     sendAction,
     handshake,
     catalog,
@@ -214,19 +221,23 @@ describe('HilosProfileTimeZone', () => {
     const idleTimers = vi.getTimerCount()
     expect(server.readRows).not.toHaveBeenCalled()
     expect(server.readAutomatic).not.toHaveBeenCalled()
+    expect(server.readRegion).not.toHaveBeenCalled()
     server.catalog(['UTC', 'Europe/Warsaw'])
     server.handshake('UTC')
     await nextTick()
     expect(server.readRows).not.toHaveBeenCalled()
     expect(server.readAutomatic).not.toHaveBeenCalled()
+    expect(server.readRegion).not.toHaveBeenCalled()
     await server.open()
     expect(option('UTC').getAttribute('aria-current')).toBe('true')
     expect(server.readRows).toHaveBeenCalled()
     expect(server.readAutomatic).toHaveBeenCalled()
+    expect(server.readRegion).toHaveBeenCalled()
     byId('profile-time-zone-close').click()
     await flushPromises()
     server.readRows.mockClear()
     server.readAutomatic.mockClear()
+    server.readRegion.mockClear()
     server.catalog(['UTC', 'Asia/Tokyo'])
     server.handshake('Asia/Tokyo')
     vi.setSystemTime(new Date('2026-01-01T01:23:42Z'))
@@ -235,6 +246,7 @@ describe('HilosProfileTimeZone', () => {
     await nextTick()
     expect(server.readRows).not.toHaveBeenCalled()
     expect(server.readAutomatic).not.toHaveBeenCalled()
+    expect(server.readRegion).not.toHaveBeenCalled()
     expect(vi.getTimerCount()).toBe(idleTimers)
     await server.open()
     expect(option('Asia/Tokyo').getAttribute('aria-current')).toBe('true')
@@ -673,3 +685,61 @@ describe('HilosProfileTimeZone', () => {
     expect(document.activeElement).toBe(byId('time-zone-opener'))
   })
 })
+
+const withProfileTimeZoneRegion: WithProfileTimeZoneRegion = async (
+  input,
+  steps,
+) => {
+  await withProfileTimeZoneRegionState(input, async (server) => {
+    const shown = ref(false)
+    const wrapper = mount(
+      {
+        components: { HilosProfileTimeZone },
+        setup() {
+          return { shown, picker: server.picker }
+        },
+        template:
+          '<button data-id="time-zone-opener" @click="shown = true">Change</button><HilosProfileTimeZone v-model="shown" :picker="picker" />',
+      },
+      { attachTo: document.body },
+    )
+    try {
+      await steps({
+        server,
+        async open() {
+          byId('time-zone-opener').focus()
+          byId('time-zone-opener').click()
+          await nextTick()
+          await nextTick()
+        },
+        async typeSearch(field, value) {
+          field.value = value
+          field.dispatchEvent(new Event('input', { bubbles: true }))
+          await nextTick()
+        },
+        async update(change) {
+          change()
+          await nextTick()
+          await nextTick()
+        },
+        async settle() {
+          await flushPromises()
+          await nextTick()
+        },
+        async advance(milliseconds) {
+          await vi.advanceTimersByTimeAsync(milliseconds)
+          await nextTick()
+        },
+      })
+    } finally {
+      wrapper.unmount()
+      await nextTick()
+    }
+  })
+}
+
+registerProfileTimeZoneRegionCases(
+  'Vue',
+  { describe, it, expect },
+  withProfileTimeZoneRegion,
+)

@@ -1785,5 +1785,6 @@ export { bindInteractionBlock } from '../dom/interactionBlock.js'
 export {
   createHilosTimeZonePicker,
   type HilosTimeZonePicker,
+  type HilosTimeZonePickerRegion,
   type HilosTimeZonePickerRow,
 } from '../timeZone/timeZonePicker.js'

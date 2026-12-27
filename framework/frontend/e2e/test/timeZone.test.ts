@@ -1,8 +1,12 @@
-import { describe, expect, it } from 'vitest'
+// @vitest-environment happy-dom
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { Expect, Page } from '@playwright/test'
 
+import { HilosPages } from '../../core/src/routing/hilosPages.js'
 import { createSocketFrameReader } from '../socket.js'
 import {
+  expectProfileTimeZone,
+  expectProfileTimeZoneCatalog,
   expectTimeZoneEnvironment,
   timeZoneContextOptions,
   zoneClearOfMidnight,
@@ -27,6 +31,109 @@ const environment = {
   browserTimeZone: 'America/New_York',
   projectTimeZone: 'Europe/Warsaw',
 }
+
+interface DomLocator {
+  readonly isDomLocator: true
+  nodes(): HTMLElement[]
+  count(): Promise<number>
+  isVisible(): Promise<boolean>
+  locator(selector: string): DomLocator
+  getByTestId(id: string | RegExp): DomLocator
+  evaluateAll<Result, Arg>(
+    fn: (elements: Element[], arg: Arg) => Result,
+    arg: Arg,
+  ): Promise<Result>
+}
+
+function queryByTestId(root: ParentNode, id: string | RegExp): HTMLElement[] {
+  const all = Array.from(root.querySelectorAll<HTMLElement>('[data-id]'))
+  return all.filter((element) => {
+    const value = element.getAttribute('data-id') ?? ''
+    return typeof id === 'string' ? value === id : id.test(value)
+  })
+}
+
+function makeLocator(readNodes: () => HTMLElement[]): DomLocator {
+  return {
+    isDomLocator: true,
+    nodes: readNodes,
+    async count() {
+      return readNodes().length
+    },
+    async isVisible() {
+      return readNodes().length > 0
+    },
+    locator(selector: string) {
+      return makeLocator(() =>
+        readNodes().flatMap((node) =>
+          Array.from(node.querySelectorAll<HTMLElement>(selector)),
+        ),
+      )
+    },
+    getByTestId(id: string | RegExp) {
+      return makeLocator(() =>
+        readNodes().flatMap((node) => queryByTestId(node, id)),
+      )
+    },
+    async evaluateAll<Result, Arg>(
+      fn: (elements: Element[], arg: Arg) => Result,
+      arg: Arg,
+    ): Promise<Result> {
+      return fn(readNodes(), arg)
+    },
+  }
+}
+
+function isDomLocator(value: unknown): value is DomLocator {
+  return (
+    value !== null &&
+    typeof value === 'object' &&
+    'isDomLocator' in value &&
+    value.isDomLocator === true
+  )
+}
+
+const domChecks = Object.assign(
+  (value: unknown, message?: string) => {
+    if (isDomLocator(value)) {
+      return {
+        toHaveText: async (expected: string) =>
+          expect(value.nodes()[0]?.textContent?.trim(), message).toBe(expected),
+        toHaveCount: async (expected: number) =>
+          expect(value.nodes(), message).toHaveLength(expected),
+        toHaveAttribute: async (name: string, expected: string) =>
+          expect(value.nodes()[0]?.getAttribute(name), message).toBe(expected),
+        toContainText: async (expected: string) =>
+          expect(value.nodes()[0]?.textContent, message).toContain(expected),
+        toBeEnabled: async () =>
+          expect(
+            (value.nodes()[0] as HTMLButtonElement | undefined)?.disabled,
+            message,
+          ).toBe(false),
+      }
+    }
+
+    return expect(value, message)
+  },
+  {
+    any: expect.any,
+    stringMatching: expect.stringMatching,
+    poll: (read: () => Promise<unknown> | unknown) => ({
+      toBe: async (wanted: unknown) => expect(await read()).toBe(wanted),
+      toEqual: async (wanted: unknown) => expect(await read()).toEqual(wanted),
+    }),
+  },
+) as unknown as Expect
+
+const domPage = {
+  getByTestId: (id: string | RegExp) =>
+    makeLocator(() => queryByTestId(document.body, id)),
+} as unknown as Page
+
+afterEach(() => {
+  document.body.replaceChildren()
+  vi.restoreAllMocks()
+})
 
 describe('timeZoneContextOptions', () => {
   it('sets the explicit zone and the light palette, keeping the transport and locale of the given options untouched', () => {
@@ -277,6 +384,256 @@ describe('expectTimeZoneEnvironment', () => {
         browser('America/New_York'),
         read(pageReply),
         environment,
+      ),
+    ).rejects.toThrow()
+  })
+})
+
+describe('expectProfileTimeZoneCatalog', () => {
+  const baseCatalog = [
+    { itemKey: 'UTC', slots: { timeZone: 'UTC', countryCode: null } },
+    {
+      itemKey: 'Europe/Warsaw',
+      slots: { timeZone: 'Europe/Warsaw', countryCode: 'PL' },
+    },
+    {
+      itemKey: 'Asia/Tokyo',
+      slots: { timeZone: 'Asia/Tokyo', countryCode: 'JP' },
+    },
+    {
+      itemKey: 'America/New_York',
+      slots: { timeZone: 'America/New_York', countryCode: 'US' },
+    },
+    {
+      itemKey: 'Europe/London',
+      slots: { timeZone: 'Europe/London', countryCode: 'GB' },
+    },
+  ]
+
+  const catalogFrames = (items: unknown[]) =>
+    read({
+      type: 'page_response',
+      data: {
+        page: HilosPages.PROFILE,
+        payload: {
+          lists: {
+            profileTimeZones: { cleared: true, items },
+          },
+        },
+      },
+    })
+
+  it('accepts a scalar catalog with countryCode null or ISO 3166-1 alpha-2 codes', async () => {
+    await expect(
+      expectProfileTimeZoneCatalog(domChecks, catalogFrames(baseCatalog)),
+    ).resolves.toBeUndefined()
+  })
+
+  it.each([
+    {
+      label: 'a missing countryCode slot',
+      items: [
+        ...baseCatalog.slice(0, 4),
+        { itemKey: 'Europe/London', slots: { timeZone: 'Europe/London' } },
+      ],
+    },
+    {
+      label: 'a lowercase countryCode',
+      items: [
+        ...baseCatalog.slice(0, 4),
+        {
+          itemKey: 'Europe/London',
+          slots: { timeZone: 'Europe/London', countryCode: 'gb' },
+        },
+      ],
+    },
+    {
+      label: 'a three-letter countryCode',
+      items: [
+        ...baseCatalog.slice(0, 4),
+        {
+          itemKey: 'Europe/London',
+          slots: { timeZone: 'Europe/London', countryCode: 'GBR' },
+        },
+      ],
+    },
+    {
+      label: 'a mismatched countryCode for Europe/Warsaw',
+      items: [
+        baseCatalog[0],
+        {
+          itemKey: 'Europe/Warsaw',
+          slots: { timeZone: 'Europe/Warsaw', countryCode: 'DE' },
+        },
+        ...baseCatalog.slice(2),
+      ],
+    },
+  ])('rejects $label', async ({ items }) => {
+    await expect(
+      expectProfileTimeZoneCatalog(domChecks, catalogFrames(items)),
+    ).rejects.toThrow()
+  })
+})
+
+describe('expectProfileTimeZone', () => {
+  function mountPickerModal(options: {
+    ownTimeZone: string | null
+    browserTimeZone: string
+    regionRows?: Array<{
+      timeZone: string
+      current?: boolean
+      live?: boolean
+      unavailable?: boolean
+      disabled?: boolean
+    }>
+    allRows?: Array<{
+      timeZone: string
+      current?: boolean
+    }>
+  }): void {
+    const regionButtons = (options.regionRows ?? [])
+      .map(
+        (row) => `<button
+          type="button"
+          data-id="profile-time-zone-region-option-${row.timeZone}"
+          ${row.current ? 'aria-current="true"' : ''}
+          ${row.disabled ? 'disabled' : ''}
+        >${row.timeZone}${row.unavailable ? ' Unavailable in this browser' : ''}${row.live ? '<span aria-live="polite">00:00</span>' : ''}</button>`,
+      )
+      .join('')
+    const allButtons = (
+      options.allRows ?? [
+        {
+          timeZone: 'Europe/London',
+          current: options.ownTimeZone === 'Europe/London',
+        },
+        {
+          timeZone: 'Asia/Tokyo',
+          current: options.ownTimeZone === 'Asia/Tokyo',
+        },
+      ]
+    )
+      .map(
+        (row) => `<button
+          type="button"
+          data-id="profile-time-zone-option-${row.timeZone}"
+          ${row.current ? 'aria-current="true"' : ''}
+        >${row.timeZone}</button>`,
+      )
+      .join('')
+    document.body.innerHTML = `
+      <div data-id="profile-time-zone">${options.ownTimeZone ?? `${options.browserTimeZone} · automatic`}</div>
+      <div data-id="profile-time-zone-modal">
+        <button
+          type="button"
+          data-id="profile-time-zone-automatic"
+          ${options.ownTimeZone === null ? 'aria-current="true"' : ''}
+        >Automatic ${options.browserTimeZone} — from this browser</button>
+        ${regionButtons}
+        ${allButtons}
+      </div>
+    `
+  }
+
+  it('accepts duplicate aria-current="true" marks when the selected zone also appears in Your region', async () => {
+    mountPickerModal({
+      ownTimeZone: 'Europe/London',
+      browserTimeZone: 'Europe/Warsaw',
+      regionRows: [{ timeZone: 'Europe/London', current: true }],
+    })
+    await expect(
+      expectProfileTimeZone(
+        domChecks,
+        domPage,
+        'Europe/London',
+        'Europe/Warsaw',
+      ),
+    ).resolves.toBeUndefined()
+  })
+
+  it('accepts a single aria-current="true" when Your region does not contain the selected zone', async () => {
+    mountPickerModal({
+      ownTimeZone: 'Europe/London',
+      browserTimeZone: 'Europe/Warsaw',
+      regionRows: [{ timeZone: 'Asia/Tokyo', current: false }],
+    })
+    await expect(
+      expectProfileTimeZone(
+        domChecks,
+        domPage,
+        'Europe/London',
+        'Europe/Warsaw',
+      ),
+    ).resolves.toBeUndefined()
+  })
+
+  it('rejects a visible Your region match missing aria-current="true"', async () => {
+    mountPickerModal({
+      ownTimeZone: 'Europe/London',
+      browserTimeZone: 'Europe/Warsaw',
+      regionRows: [{ timeZone: 'Europe/London', current: false }],
+    })
+    await expect(
+      expectProfileTimeZone(
+        domChecks,
+        domPage,
+        'Europe/London',
+        'Europe/Warsaw',
+      ),
+    ).rejects.toThrow()
+  })
+
+  it('rejects a Your region row that adds an aria-live clock or mismatches unavailable/disabled', async () => {
+    mountPickerModal({
+      ownTimeZone: 'Europe/London',
+      browserTimeZone: 'Europe/Warsaw',
+      regionRows: [{ timeZone: 'Europe/London', current: true, live: true }],
+    })
+    await expect(
+      expectProfileTimeZone(
+        domChecks,
+        domPage,
+        'Europe/London',
+        'Europe/Warsaw',
+      ),
+    ).rejects.toThrow()
+
+    mountPickerModal({
+      ownTimeZone: 'Europe/London',
+      browserTimeZone: 'Europe/Warsaw',
+      regionRows: [
+        {
+          timeZone: 'Europe/London',
+          current: true,
+          unavailable: true,
+          disabled: false,
+        },
+      ],
+    })
+    await expect(
+      expectProfileTimeZone(
+        domChecks,
+        domPage,
+        'Europe/London',
+        'Europe/Warsaw',
+      ),
+    ).rejects.toThrow()
+  })
+
+  it('rejects a lingering Your region match when selectedVisible is false', async () => {
+    mountPickerModal({
+      ownTimeZone: 'Europe/London',
+      browserTimeZone: 'Europe/Warsaw',
+      regionRows: [{ timeZone: 'Europe/London', current: false }],
+      allRows: [{ timeZone: 'Asia/Tokyo', current: false }],
+    })
+    await expect(
+      expectProfileTimeZone(
+        domChecks,
+        domPage,
+        'Europe/London',
+        'Europe/Warsaw',
+        false,
       ),
     ).rejects.toThrow()
   })

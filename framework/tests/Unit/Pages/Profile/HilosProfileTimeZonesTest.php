@@ -8,6 +8,7 @@ use DateTimeZone;
 use Hilos\Constants\HilosPageConstants;
 use Hilos\Core\Page\DTO\PagePayload;
 use Hilos\Core\Page\DTO\PageResponseSignalData;
+use Hilos\I18n\Country\IpCountryFile;
 use Hilos\Pages\Profile\HilosProfileTimeZones;
 use PHPUnit\Framework\TestCase;
 
@@ -28,10 +29,26 @@ final class HilosProfileTimeZonesTest extends TestCase
         $expected = array_unique([...DateTimeZone::listIdentifiers(DateTimeZone::ALL), 'UTC']);
         sort($expected, SORT_STRING);
         self::assertSame($expected, $identifiers);
+
+        $countryCodes = [];
         foreach ($catalog['items'] as $item) {
             self::assertIsString($item['itemKey']);
-            self::assertSame(['itemKey' => $item['itemKey'], 'slots' => ['timeZone' => $item['itemKey']]], $item);
+            $location = new DateTimeZone($item['itemKey'])->getLocation();
+            $rawCountry = is_array($location) ? ($location['country_code'] ?? null) : null;
+            $expectedCountry = is_string($rawCountry) && IpCountryFile::isCountryCode($rawCountry) ? $rawCountry : null;
+            self::assertSame(
+                [
+                    'itemKey' => $item['itemKey'],
+                    'slots' => ['timeZone' => $item['itemKey'], 'countryCode' => $expectedCountry],
+                ],
+                $item,
+            );
+            $countryCodes[$item['itemKey']] = $item['slots']['countryCode'];
         }
+
+        self::assertNull($countryCodes['UTC']);
+        self::assertSame('GB', $countryCodes['Europe/London']);
+        self::assertSame('US', $countryCodes['America/New_York']);
     }
 
     public function testTheCatalogSurvivesTheProductionPageEnvelopeAlongsideBrowserLists(): void
@@ -48,5 +65,6 @@ final class HilosProfileTimeZonesTest extends TestCase
         self::assertSame(['cleared' => true, 'items' => []], $wire['payload']['lists']['profileIdentities']);
         self::assertSame(['lists'], array_keys($wire['payload']));
         self::assertSame('timeZone', HilosProfileTimeZones::SLOT);
+        self::assertSame('countryCode', HilosProfileTimeZones::COUNTRY_CODE_SLOT);
     }
 }

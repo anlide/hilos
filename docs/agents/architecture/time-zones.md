@@ -698,14 +698,19 @@ The signed-in profile's ordinary `page_response` carries a cleared
 `data.payload.lists.profileTimeZones` snapshot.
 [`AbstractHilosProfilePage`](../../../framework/backend/Pages/AbstractHilosProfilePage.php)
 adds [`HilosProfileTimeZones`](../../../framework/backend/Pages/Profile/HilosProfileTimeZones.php),
-which sorts and deduplicates `DateTimeZone::ALL` plus UTC into scalar `itemKey`
-and `slots.timeZone` rows. Core reads the normalized list through
+which sorts and deduplicates `DateTimeZone::ALL` plus UTC on demand — with no
+static cache on the class — into scalar `itemKey` rows carrying `slots.timeZone`
+and `slots.countryCode` (`string | null`). Each row's `countryCode` comes from
+`DateTimeZone::getLocation()['country_code']` when
+[`IpCountryFile::isCountryCode()`](../../../framework/backend/I18n/Country/IpCountryFile.php)
+accepts it as an uppercase ISO 3166-1 alpha-2 code; `UTC` and any zone without a
+two-letter ISO code carry `null`. Core reads the normalized list through
 `context.scopes.pageListSignal('profileTimeZones')`; it adds no catalog request,
-companion signal, separate subscription or DB/RT object. It unions in the
-confirmed account zone so an alias already saved but absent from an older
-catalog remains selectable. The catalog does not fall back to a generated
-`Intl` list. The writer continues to validate exact `ALL_WITH_BC` identifiers
-as described above.
+companion signal, separate subscription or DB/RT object. For the full list, it
+unions in the confirmed account zone so an alias already saved but absent from
+an older catalog remains selectable, without guessing a country for it. The
+catalog does not fall back to a generated `Intl` list. The writer continues to
+validate exact `ALL_WITH_BC` identifiers as described above.
 
 The profile action [`hilos_time_zone_pick`](../../../framework/backend/Constants/HilosSignalConstants.php)
 carries only the required `timeZone` string or `null` in
@@ -718,7 +723,7 @@ success or new fan-out; the existing session echo supplies the selected mark
 across tabs.
 
 Core's [`createHilosTimeZonePicker()`](../../../framework/frontend/core/src/timeZone/timeZonePicker.ts)
-and its types are exported from
+and its types, including `HilosTimeZonePickerRegion`, are exported from
 [`@hilos/core/base`](../../../framework/frontend/core/src/base/index.ts). Search
 normalizes a copy, ignoring case and treating underscores as spaces; saved names
 remain exact. Selection follows the confirmed account value. Automatic is a separate
@@ -726,13 +731,55 @@ remain exact. Selection follows the confirmed account value. Automatic is a sepa
 it remains available when the browser cannot preview a clock. A named zone that
 `Intl` cannot format stays listed, displays `—` and `Unavailable in this
 browser`, and is disabled. A missing or old catalog does not produce a
-substitute list. The [Vue profile](../../../framework/frontend/vue/src/profile/HilosProfilePage.vue)
-puts Change before Theme and opens a [search modal](../../../framework/frontend/vue/src/profile/HilosProfileTimeZone.vue)
-with Automatic, All time zones/Found and empty states. A choice applies
-immediately. The modal locks its search, choices and every close path while an
-action is pending. A session echo moves the selected mark without closing the
-modal or clearing the query; a successful reply closes only the opening that
-sent it.
+substitute list.
+
+The picker's reactive `region` signal
+(`ReadonlySignal<HilosTimeZonePickerRegion | null>`) follows
+[`resolveProfileLanguage()`](../../../framework/frontend/core/src/profile/profileRoot.ts):
+it reads `hilosLanguageChoice`, `hilosTabLanguage` and
+`hilosAvailableLanguages.languages`, and resolves the choice in force on this
+tab through
+[`languageChoiceInForce()`](../../../framework/frontend/core/src/language/languageChoiceState.ts).
+It returns `{ countryName, rows }` only while the normalized search is empty,
+the person explicitly chose a regional variant (`localeId !== null`) that is in
+force on this tab, that locale carries a nonempty `countryCode` and
+`countryName`, and at least one server catalog row matches after uppercasing the
+lowercase `locale.countryCode` from `hilos_languages_state` to compare against
+`slots.countryCode`. It never takes an automatic tab language or region from the
+ladders (`Accept-Language` or connection IP), a language-only choice without a
+variant, or a stored choice not in force on this tab (such as on another
+language's address or while switched off). Only server catalog rows are matched,
+so `UTC` (`countryCode: null`) and a saved backward alias outside the server
+catalog never enter `region`; catalog zones of that country that `Intl` cannot
+format stay in `region.rows` disabled (`Unavailable in this browser` and `—`).
+
+The [Vue profile](../../../framework/frontend/vue/src/profile/HilosProfilePage.vue)
+and [search modal](../../../framework/frontend/vue/src/profile/HilosProfileTimeZone.vue),
+the [React profile](../../../framework/frontend/react/src/profile/HilosProfilePage.tsx)
+and [time-zone modal](../../../framework/frontend/react/src/profile/HilosProfileTimeZone.tsx),
+and the Angular [profile page](../../../framework/frontend/angular/src/profile/HilosProfilePage.ts)
+and internal [time-zone window](../../../framework/frontend/angular/src/profile/HilosProfileTimeZone.ts)
+put Change before Theme, read `picker.region` behind the same open-window gate
+as `picker.rows` and `picker.automatic` so a mounted, closed window wakes no
+preview work, and render `Your region · <country>` between `Automatic` and
+`All time zones` whenever `region` is non-null. The group renders in full inside
+the modal body's single scroll container, with no row truncation and no nested
+`max-height`. `All time zones` retains the full sorted list, and a confirmed
+account zone belonging to that country carries `aria-current="true"` in both
+groups. A nonempty normalized search hides `Automatic` and
+`Your region · <country>`, leaving `Found` or the empty state; clearing the
+search restores the grouped view. Picking from `Your region · <country>`
+dispatches the same `hilos_time_zone_pick` `{ timeZone }` action immediately,
+and pending `aria-busy` plus the deferred `profile-time-zone-loading` spinner
+bind to the pressed button's `data-id` (`profile-time-zone-region-option-<zone>`
+versus `profile-time-zone-option-<zone>` and `profile-time-zone-automatic`) so
+the spinner never duplicates onto the matching row in `All time zones`. Changing
+the language or variant choice — including switching to a language without a
+region, from this tab or another device — or switching off the chosen language,
+locale or country updates or hides the group reactively without a reload. The
+modal locks its search, choices and every close path while an action is pending.
+A session echo moves the selected mark without closing the modal or clearing the
+query; a successful reply closes only the opening that sent it.
 
 The Angular [profile page](../../../framework/frontend/angular/src/profile/HilosProfilePage.ts)
 mounts its internal [time-zone window](../../../framework/frontend/angular/src/profile/HilosProfileTimeZone.ts)
@@ -955,8 +1002,11 @@ commit, following [A Rule Written Ahead Of Its Code](../rule-authoring.md#a-rule
   of months and weekdays on a screen are English words of the core until the
   interface is translated (HIL-2280); see
   [The Formats A Reader Sees](language-and-region.md#the-formats-a-reader-sees).
-- Suggestions of a country's time zones remain undecided. A locale does not
-  store a time zone; see [languages and countries](languages-and-countries.md).
+- A locale does not store a time zone; see
+  [languages and countries](languages-and-countries.md), and see
+  [Profile Time Zone Choice And Preview](#profile-time-zone-choice-and-preview)
+  for how the profile picker groups a chosen variant's country time zones from
+  the server catalog.
 - Exact storage schemas, env keys and APIs belong to their implementation
   leaves. This rule declares no new DB/RT fields, signals, DTOs or routes; those
   changes still pass the contract gate.

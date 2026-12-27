@@ -20,6 +20,11 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import { HilosProfileTimeZone } from '../src/profile/HilosProfileTimeZone.js'
 import { turnThePage } from '../../test-support/pageTurnFixtures.js'
+import {
+  registerProfileTimeZoneRegionCases,
+  withProfileTimeZoneRegionState,
+  type WithProfileTimeZoneRegion,
+} from '../../test-support/profileTimeZoneRegionCases.js'
 
 const releases: (() => void)[] = []
 
@@ -144,6 +149,7 @@ function setup(
   const stop = vi.spyOn(picker, 'stop')
   const readRows = vi.spyOn(picker.rows, 'get')
   const readAutomatic = vi.spyOn(picker.automatic, 'get')
+  const readRegion = vi.spyOn(picker.region, 'get')
   const closed = vi.fn()
   let show: (value: boolean) => void = () => {}
   function Window() {
@@ -181,6 +187,7 @@ function setup(
     stop,
     readRows,
     readAutomatic,
+    readRegion,
     sendAction,
     closed,
     handshake,
@@ -543,15 +550,21 @@ describe('HilosProfileTimeZone', () => {
     const server = setup()
     expect(server.readRows).not.toHaveBeenCalled()
     expect(server.readAutomatic).not.toHaveBeenCalled()
+    expect(server.readRegion).not.toHaveBeenCalled()
     server.catalog(['UTC', 'Europe/Warsaw'])
     server.handshake('UTC')
     expect(server.readRows).not.toHaveBeenCalled()
     expect(server.readAutomatic).not.toHaveBeenCalled()
+    expect(server.readRegion).not.toHaveBeenCalled()
     server.open()
     expect(option('UTC').getAttribute('aria-current')).toBe('true')
+    expect(server.readRows).toHaveBeenCalled()
+    expect(server.readAutomatic).toHaveBeenCalled()
+    expect(server.readRegion).toHaveBeenCalled()
     fireEvent.click(byId('profile-time-zone-close'))
     server.readRows.mockClear()
     server.readAutomatic.mockClear()
+    server.readRegion.mockClear()
     server.catalog(['UTC', 'Asia/Tokyo'])
     server.handshake('Asia/Tokyo')
     vi.setSystemTime(new Date('2026-01-01T01:23:42Z'))
@@ -561,6 +574,7 @@ describe('HilosProfileTimeZone', () => {
     })
     expect(server.readRows).not.toHaveBeenCalled()
     expect(server.readAutomatic).not.toHaveBeenCalled()
+    expect(server.readRegion).not.toHaveBeenCalled()
     act(() => vi.advanceTimersByTime(0))
     expect(vi.getTimerCount()).toBe(0)
     server.open()
@@ -582,9 +596,11 @@ describe('HilosProfileTimeZone', () => {
     expect(vi.getTimerCount()).toBe(0)
     server.readRows.mockClear()
     server.readAutomatic.mockClear()
+    server.readRegion.mockClear()
     server.handshake('UTC')
     expect(server.readRows).not.toHaveBeenCalled()
     expect(server.readAutomatic).not.toHaveBeenCalled()
+    expect(server.readRegion).not.toHaveBeenCalled()
   })
 
   it('keeps live previews, search and a real choice working after StrictMode effect replay', async () => {
@@ -617,3 +633,64 @@ describe('HilosProfileTimeZone', () => {
     expect(vi.getTimerCount()).toBe(0)
   })
 })
+
+const withProfileTimeZoneRegion: WithProfileTimeZoneRegion = async (
+  input,
+  steps,
+) => {
+  await withProfileTimeZoneRegionState(input, async (server) => {
+    function Window() {
+      const [shown, setShown] = useState(false)
+      return (
+        <>
+          <button data-id="time-zone-opener" onClick={() => setShown(true)}>
+            Change
+          </button>
+          <HilosProfileTimeZone
+            open={shown}
+            picker={server.picker}
+            onClose={() => setShown(false)}
+          />
+        </>
+      )
+    }
+    const view = render(<Window />)
+    try {
+      await steps({
+        server,
+        async open() {
+          act(() => {
+            byId('time-zone-opener').focus()
+          })
+          fireEvent.click(byId('time-zone-opener'))
+        },
+        async typeSearch(field, value) {
+          fireEvent.change(field, { target: { value } })
+        },
+        async update(change) {
+          await act(async () => {
+            change()
+          })
+        },
+        async settle() {
+          await act(async () => {
+            await Promise.resolve()
+          })
+        },
+        async advance(milliseconds) {
+          await act(async () => {
+            await vi.advanceTimersByTimeAsync(milliseconds)
+          })
+        },
+      })
+    } finally {
+      view.unmount()
+    }
+  })
+}
+
+registerProfileTimeZoneRegionCases(
+  'React',
+  { describe, it, expect },
+  withProfileTimeZoneRegion,
+)
