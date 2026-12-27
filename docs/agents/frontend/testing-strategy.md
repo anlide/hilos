@@ -250,9 +250,9 @@ once — `framework/frontend/prerender/test/discovery-unrouted.test.ts:6`.
 
 ## End-to-end tests — Playwright, multi-context
 
-End-to-end uses **Playwright**, with **one** test driving **N** browser contexts
-against one live daemon. The multi-context shape is what makes the broadcast and
-cross-user features testable at all.
+End-to-end tests use **Playwright**. For broadcast and cross-user behavior,
+one product test drives several browser contexts against the same live daemon.
+An SDK component can also run on a static page with controlled inputs.
 
 ### Choose the scenario before adding coverage
 
@@ -276,10 +276,10 @@ and country lifecycle tests in
 named steps. Their independent live, identity and multi-tab scenarios remain
 separate tests. No test depends on a previous test completing successfully.
 
-Only after a new file is justified, apply "Which demo carries a spec" below
-to choose its home and load. This does not redistribute existing copies among
-the SDKs. A cosmetic change brings no new e2e test; use the assertion rules
-below when reviewing existing coverage too.
+Before choosing a demo, decide [where to prove geometry](#geometry--clipping-movement-and-blocked-actions).
+For a new demo spec, apply [Which demo carries a spec](#which-demo-carries-a-spec--the-server-check-travels-the-product-stays-home).
+This does not redistribute existing copies among the SDKs. A cosmetic change
+brings no new e2e test. Apply the assertion rules below to existing coverage too.
 
 ### What assertions prove — seven rules
 
@@ -290,9 +290,9 @@ The rules below say what to assert.
 
 1. **Function, not decoration.** Do not assert styling classes (`h4`, `bg-*`,
    `text-*`, `bi-*`, `.card`), computed colors or styling properties through
-   `toHaveCSS`. Browser geometry that proves an element fits or does not
-   overflow is functional coverage; use the shared geometry helpers. Unit and
-   component tests follow "Unit and component assertions" above too.
+   `toHaveCSS`. For a control that can be clipped, displaced or covered, use
+   [the geometry checks](#geometry--clipping-movement-and-blocked-actions).
+   Unit and component tests follow "Unit and component assertions" above too.
 2. **Keep behavior through a redraw.** Do not freeze either the old or the new
    layout: the presence or absence of a shared head, breadcrumbs, a tab row,
    the former child-page card grid or a card wrapper around a table is not an
@@ -334,12 +334,9 @@ The rules below say what to assert.
    - `tablist` count zero while ordinary navigation links remain live proves
      accessibility; an absent tab row merely proving a new layout does not.
      `aria-current` and following the links prove real navigation.
-   - `fitsInScrollport` proves fit; `overflow-wrap: break-word` prescribes a
-     styling choice. Geometry uses the toolbox and still runs at the configured
-     desktop width: it permits neither 375 px nor a width/dark-theme matrix.
-     The one exception is a component's geometry on its own stand, checked at
-     1440, 768 and 375 and never in the dark theme there either; see "Light
-     theme, desktop width" below.
+   - `fitsInScrollport` proves fit. `overflow-wrap: break-word` prescribes a
+     styling choice. Keep the viewport rules in
+     [Light theme, desktop width](#light-theme-desktop-width--no-dark-theme-and-no-narrow-screen).
    - The theme feature's own specs keep proof of the chosen mode, including
      the built first frame; the "Light theme, desktop width" exception below
      stays narrow. Other features do not gain palette checks.
@@ -358,21 +355,13 @@ The rules below say what to assert.
 
 ### Light theme, desktop width — no dark theme and no narrow screen
 
-Every e2e test runs in the light theme at the desktop viewport its config gives
-it (the owner's rule, 2026-10-21). A spec does not:
-
-- repeat a scenario in the dark theme, or loop a test over the two palettes;
-- check how a screen looks in the dark theme — its colors, its contrast;
-- narrow the viewport — no `setViewportSize` and no context `viewport` below
-  the desktop width of 1024 px (1024 itself is allowed), no loop over
-  widths — and so it does not check what only a narrow screen draws: cards in
-  place of rows, a row that scrolls sideways, a form that holds still on a
-  small screen.
-
-The narrow screen and the dark palette stay behavior of the product, described
-in its docs and mockups; e2e is not where they are proved. A doc or a research
-that asks for a check at 375 px or in both palettes does not override this
-section.
+Use the light theme and the configured desktop viewport by default
+(the owner's rule, 2026-10-21). Do not repeat a scenario across palettes
+or check dark colors or contrast. Keep `setViewportSize` and context
+`viewport` widths at or above 1024 px and do not loop over widths outside
+the geometry exception below. Leave checks of narrow-only product layouts,
+such as cards replacing rows, out of e2e. A request in a design or research
+document for 375 px or both palettes does not override these rules.
 
 The theme feature is the one place the dark theme appears: its own specs
 (`theme-*.spec.ts`, `appearance.spec.ts`, the cluster `theme.spec.ts`) choose
@@ -383,33 +372,27 @@ palettes to see it drawn twice, and they run at the desktop width too. The
 names above describe them; the checker below knows them by exact path, so a new
 file named like one of them is refused the dark theme like any other spec.
 
-A component's geometry on its own stand is the one place a spec narrows the
-screen. The stand is a page with no server behind it that mounts the real SDK
-component, and its spec proves only that nothing is cut off and nothing moves.
-It checks this at 1440, 768 and 375 — the three widths every screen of the
-design must survive (the design foundations, rule 2) — and may loop over those
-three; it runs in the light theme only. The checker knows such specs by exact
-path, as it knows the theme specs; the first is
-`demo/pmd/tests/e2e/tests/modal-geometry.spec.ts`, the stand of the modal. A new
-stand spec joins that list in the checker; a file named like one elsewhere gains
-nothing. Product e2e and every other spec keep the whole ban, a geometry check
-inside a product spec included: it runs at the desktop width with the rest of
-its spec. Why the stand is let through: it has no server and no scenario, so a
-width costs one page that opens in a second, not another pass over a server
-path (the owner's decision, 2026-11-10, P-846).
+The exception is for a dedicated [geometry spec of a real SDK component on its own stand](#geometry--clipping-movement-and-blocked-actions),
+with permission for its exact path. Run it at **1440, 768 and 375** in the
+light theme. It may loop over those widths. Today
+[`GEOMETRY_STAND_SPEC_PATHS`](../../../framework/frontend/codestyle/e2eDisplay.ts#L91-L101)
+permits these six paths.
 
-Checked automatically: `E2E-LIGHT-DESKTOP`
-(`framework/frontend/codestyle/e2eDisplay.ts`) reports, throughout
-`demo/*/tests/e2e`, a viewport width below 1024, a viewport width taken from a
-loop, and the dark theme chosen outside the theme specs; in a geometry stand
-spec it lets 768, 375 and a loop whose every width is 1440, 768 or 375 through,
-and reports any other narrow width, a loop with another or an unknown width,
-and the dark theme as anywhere. It judges only what the file proves, and its
-sites and blind spots are listed in
-[automated-checks.md](../code-style/automated-checks.md). This section is wider
-than the check: a narrow width or a width loop it cannot work out — a phone's
-device descriptor, a helper's result, arithmetic on a loop's variable — passes
-it silently and is still forbidden here.
+| SDK | Modal spec | Popup spec |
+|---|---|---|
+| Vue | [PMD modal](../../../demo/pmd/tests/e2e/tests/modal-geometry.spec.ts) | [PMD popup](../../../demo/pmd/tests/e2e/tests/popup-geometry.spec.ts) |
+| React | [Solar System Model modal](../../../demo/solar-system-model/tests/e2e/tests/modal-geometry.spec.ts) | [Ecommerce Shop popup](../../../demo/ecommerce-shop/tests/e2e/tests/popup-geometry.spec.ts) |
+| Angular | [Online Testing modal](../../../demo/online-testing/tests/e2e/tests/modal-geometry.spec.ts) | [Online Testing popup](../../../demo/online-testing/tests/e2e/tests/popup-geometry.spec.ts) |
+
+When an allowed spec moves, replace its old exact path in the allowlist with
+its new exact path in the same change. The same eligibility rule applies to
+table, date-time picker and accessibility coverage. Keep product, ordinary
+and shared specs at desktop width even when they include a geometry check.
+
+[`E2E-LIGHT-DESKTOP`](../code-style/automated-checks.md#e2e-light-desktop)
+checks settings it can resolve in a single file. The same rules apply when
+it cannot determine a width, for example from a phone descriptor, a helper
+or arithmetic on a loop variable.
 
 Why: a palette or a width multiplies a scenario without reaching a different
 server path. One leaf's 1440/375 × light/dark matrix grew chat-e2e from 180 to
@@ -531,6 +514,10 @@ just to run this helper.
 
 ### Which demo carries a spec — the server check travels, the product stays home
 
+For an SDK component in isolation, follow the
+[component stand migration map](#component-stand-migration-map).
+The load comparison below applies to new server specs.
+
 A spec whose screen only leads the scenario while what it checks is the
 **server** — the session, cookies, letters, database rows — may live in a demo
 of any view framework where its feature is switched on (the owner's rule,
@@ -619,7 +606,9 @@ and
 [`TableGeometryFixture.tsx`](../../../demo/solar-system-model/frontend/tests/tableGeometry/TableGeometryFixture.tsx).
 A donor whose accessibility checks still open the fixture builds it from that
 one source with its own dependencies into its own output, as chat does from
-PMD's and the shop from Solar's.
+PMD's and the shop from Solar's. For those consumers see
+[table stand checks](table-subscription.md#table-stand-checks).
+
 Each activation carries the required frontend wiring, fixtures, preparation and
 stand services with the consuming area. F-001 stays with Users, with its
 existing quarantine status; a transfer does not heal it.
@@ -908,8 +897,10 @@ and the re-check of an open admin and profile on sign-out. The view-only
 takeover test parked by the owner stays in chat's `impersonation-settings` —
 the write it is refused is a chat message.
 
-PMD currently carries the sixteen transferred framework specs: `table-geometry`;
-`profile`, `profile-data`, `profile-time-zone`, `profile-session-time-zone`,
+PMD currently carries the sixteen transferred specs. Its
+[`table-geometry`](#component-stand-migration-map) runs on the Vue SDK fixture.
+The framework feature specs are `profile`, `profile-data`, `profile-time-zone`,
+`profile-session-time-zone`,
 `profile-photo`, `rename-moderation`, `account-deletion`, `account-merge`,
 `second-factor-mail`, `security-center`, `analytics`,
 `analytics-browser-session`, `users`, `settings` and `appearance`. Its
@@ -975,8 +966,8 @@ Use **one line per file**. No line means the framework's spec; never write
   `moderation.spec.ts` carries no line in any kit. A cluster browser proof is
   the framework's as well: the stand's shape — its masters, Galera — picks the
   demo that carries it, not the line.
-- **stand:** the spec holds an emulator of the stand to its contract, with no
-  product taking part.
+- **stand:** the spec checks a stand emulator or a dedicated SDK fixture
+  without the product, as in [PMD's modal spec](../../../demo/pmd/tests/e2e/tests/modal-geometry.spec.ts).
 
 A file containing **whole tests of both sides** is mixed: cut it in two, with
 the framework half keeping the file name. One assertion of the other side
@@ -984,8 +975,21 @@ inside a test does not make a mixed spec.
 
 **Whenever you touch a spec, check its side.** If it is about the demo or the
 stand and has no line, add one. If its side changed, fix the line — remove it
-when it becomes a framework spec. If the sides mixed, cut the file. No guard
-holds the line; this rule does.
+when it becomes a framework spec. Apply the split rule above with the
+following transition for existing table stand coverage. Check ownership
+manually.
+
+Keep the current mixed groups in Chat and Ecommerce Shop `a11y.spec.ts`
+together until their table moves, including when editing a neighboring product
+case. Keep PMD's `table-geometry` in its current demo placement until the Vue
+table move. Follow [table stand checks](table-subscription.md#table-stand-checks)
+for the SDK groups whose registrations move. The product cases stay in the
+demo suites.
+
+- Chat's SDK reading group and PMD's `table-geometry` move with Vue's table
+  (not in the code yet — HIL-2930).
+- Ecommerce Shop's SDK reading and Tiles groups move with React's table
+  (not in the code yet — HIL-2936).
 
 The distinction matters because framework specs are read across Vue, React
 and Angular; a demo's own spec has nothing to compare there, and a stand spec
@@ -1000,10 +1004,12 @@ HIL-1324 and HIL-1325 moved their specs (run 0995, the test box, 2026-10-09),
 
 ## Backend state — clean runs and test-owned preconditions
 
-The full clean cycle resets the database and daemon **between runs**, including
-a pointed re-run; follow [Re-running tests and state between runs](../testing/selective.md#re-running-tests-and-state-between-runs).
-Within a suite, tests share the database and daemon. There is no full reset
-before every test and no per-test transaction rollback around the live daemon.
+For product tests the full clean cycle resets the database and daemon
+**between runs**, including a pointed re-run. Follow
+[Re-running tests and state between runs](../testing/selective.md#re-running-tests-and-state-between-runs).
+Within a demo suite, product tests share the database and daemon. There is
+no full reset before every test and no per-test transaction rollback around
+the live daemon.
 Each test owns its created preconditions and their cleanup, and must work
 without a neighboring test having passed. People are the one exception: the
 people a scenario makes, what it does around them and the admin rights it
@@ -1025,6 +1031,10 @@ identity and the single-h1 accessibility contract. This semantic lookup survives
 a head redraw and does not relax the stable-hook rule for actions.
 
 ## The shared toolbox — look there first, leave there what you grow
+
+Keep shared browser scenarios and measurements in `framework/frontend/e2e/`
+when a component stand moves. Use the [geometry helpers](#geometry--clipping-movement-and-blocked-actions)
+and [open the right kind of page](#opening-a-product-page-or-a-component-stand).
 
 Before creating, changing, moving, splitting or porting an e2e spec or helper:
 
@@ -1126,6 +1136,12 @@ The scripts folder is a vitest project, so the shared transport has its unit
 test beside it.
 
 ### Shared screen scenario registration
+
+For a component stand, keep the registration local to the runner. Pass its
+`test` and `expect` to the shared scenario as in
+[the popup spec](../../../demo/pmd/tests/e2e/tests/popup-geometry.spec.ts).
+Keep each case independent and preserve its fixtures and
+[original browser time zone](#explicit-browser-time-zones) across a move.
 
 For the screen exception in
 [Which demo carries a spec](#which-demo-carries-a-spec--the-server-check-travels-the-product-stays-home),
@@ -2346,77 +2362,147 @@ Every function takes the spec's `expect` first, then its `Page` — the frame
 checks their log and the count `log.sent` had before the step. The tests, their
 order and navigation stay in the demo spec.
 
-### Geometry — take a bookmark and ask whether it moved
+<a id="geometry--take-a-bookmark-and-ask-whether-it-moved"></a>
 
-Measure boxes through `watchTop(element)`, `watchHeight(element)` or
-`watchFirstRowTop(page)` from the shared toolbox. The first two take a Locator;
-the third reads the first table row's top relative to the table root in one
-pass, so scrolling the page cannot masquerade as a move inside the table.
+### Geometry — clipping, movement and blocked actions
 
-Each returns a `Watched` bookmark with an `unchanged()` method and a description
-of what it watches. Its constructor and readings are private: the spec keeps
-one bookmark and asks it to measure again, even when checking several later
-states. Do not compare bookmarks or take a second one for the same check.
+Name the **action → observable result → distinct failure** before choosing
+where to test. If controlled states of the real SDK component reproduce the
+failure without server logic, exercise it on the component's static stand.
+Keep data delivery, permissions, persistence, the subscription answer and
+behavior specific to a page in the product scenario. In a mixed test, keep
+the useful behavior and accessibility checks. Do not pin colors, classes,
+DOM order, a layout snapshot or absolute coordinates.
+
+Use the [shared geometry toolbox](../../../framework/frontend/e2e/geometry.ts).
+Keep raw box measurements out of specs and demo helpers.
+[`E2E-BOX-MEASURE`](../code-style/automated-checks.md#e2e-box-measure)
+reports direct `boundingBox()` and `getBoundingClientRect()` calls there.
+Exact counters, remaining scroll distance and document height measured with
+`scrollHeight`, `clientHeight` or `scrollTop` remain valid.
+
+The three fit checks and the `Watched` bookmarks below allow **up to and
+including one CSS pixel** for rounding. They measure once per call. The fit
+checks read target visibility, and `watchFirstRowTop` reads visibility of
+both the row and table root. `watchTop` and `watchHeight` fail when the target
+has no bounding box. Assert visibility explicitly when the action is expected
+to leave the bookmarked element visible. Wait for the state before measuring.
+Polling until the layout returns can hide a real displacement.
+Follow [Light theme, desktop width](#light-theme-desktop-width--no-dark-theme-and-no-narrow-screen)
+and the [stand build and migration instructions](#source-vs-build).
+
+#### Clipping
+
+Open the language menu at either edge of the screen. A visible menu can
+still lose its last item behind a clipping ancestor. Check that the entire
+short menu fits in the state produced by opening it, before any scroll
+that changes that state.
 
 ```ts
-const submitTop = await watchTop(page.getByTestId('auth-submit'))
-// Trigger the action and wait for the state the spec is proving.
-await submitTop.unchanged()
+await row.getByTestId('nav-language').press('ArrowDown')
+const popup = row.getByTestId('nav-language-menu')
+await expect(popup).toBeVisible()
+await fitsWithoutSidewaysScroll(popup)
+await fitsInScrollport(popup)
 ```
 
-`unchanged()` compares against the original reading with **one CSS pixel of
-slack**, inclusive. A repaint can round a box differently; a larger move fails
-with both readings and the bookmark's description. A missing box fails both
-when taking the bookmark and when checking it. Measurements are single reads,
-with no polling for the layout to return: wait for the expected state in the
-spec before measuring or checking, as for any other assertion.
+[The existing popup scenarios](../../../framework/frontend/e2e/popupGeometryScenarios.ts#L15-L65)
+show how to exercise both edges. Their fit check measures the position
+after `scrollIntoViewIfNeeded()`. For a long panel, exercise a scroll
+available to the user, such as a wheel scroll over the panel's scrollable
+body. Wait for the relevant control or line to come into view and check
+that it fits in the visible scrollport.
 
-Whether an element fits is asked through three checks, not bookmarks. Each
-reads the element once, with the same one pixel of slack, refuses an element
-that is not visible, and refuses with what it found:
+- `fitsInScrollport(element)` checks that the whole element fits inside the
+  visible scrollport. It intersects the viewport with the bounds of each
+  ancestor whose overflow is `auto`, `scroll`, `hidden` or `clip` on the
+  corresponding axis. For a fixed dialog that escapes an overflow ancestor, the
+  [Angular modal spec](../../../demo/online-testing/tests/e2e/tests/modal-geometry.spec.ts#L39-L49)
+  checks the browser's viewport intersection directly.
+- `fitsWithoutOverflow(element)` compares the element's own `scrollWidth`
+  with its `clientWidth` to catch horizontal overflow inside it.
+- `fitsWithoutSidewaysScroll(element)` checks for horizontal overflow on the
+  element, each ancestor whose `overflow-x` differs from `visible` and the
+  document's scrolling root. Hiding or clipping the excess also fails.
+  The error names the first offender and both widths.
 
-- `fitsInScrollport(element)` — the element is not cut off by the window or by
-  any ancestor that scrolls or clips it. Scroll it into view first.
-- `fitsWithoutOverflow(element)` — the element is not wider than itself: its
-  own content does not run out of it sideways.
-- `fitsWithoutSidewaysScroll(element)` — nothing from the element up to the
-  page scrolls or cuts sideways: the element itself, every ancestor whose
-  `overflow-x` is not `visible`, and the page's scrolling root. An ancestor that
-  hides or clips its overflow counts, since it cuts what it would scroll. The
-  refusal names the first offender by its tag and, when it has one, its
-  `data-id`, with both widths.
+#### Movement
 
-One more question has a helper, and it is not a bookmark: where one element
-lies over another. `overlapSpot(over, under)` returns the middle of the area the
-two share, as a click `position` on `under`, and refuses when they share none —
-for a spec proving that a click passes through something drawn over its target.
-Aim the click there: two boxes that share a strip along an edge leave the
-target's middle, where a plain click goes, uncovered (HIL-1097).
+Bookmark what must stay put, act, wait for the expected state, then call
+`unchanged()` on the original bookmark. In
+[the long modal](../../../framework/frontend/e2e/modalGeometryScenarios.ts#L185-L215)
+the end of the text starts outside the viewport. Bringing it into view
+must leave the heading and the footer's Close button in place. A check of
+the last line alone would miss the whole dialog scrolling away.
 
-**Never call `boundingBox()` or `getBoundingClientRect()` in a demo spec or its
-helpers.** `E2E-BOX-MEASURE` (`framework/frontend/codestyle/boxMeasure.ts`)
-reports direct calls throughout `demo/*/tests/e2e`, with no file exceptions.
-The shared toolbox owns those calls and lies outside that scan. Exact counters,
-remaining scroll distance and document height read through
-`scrollHeight` / `clientHeight` / `scrollTop` remain valid: this rule governs
-boxes, not every numeric assertion.
+```ts
+await expect(end).not.toBeInViewport()
+const headingTop = await watchTop(heading)
+const closeButtonTop = await watchTop(closeButton)
+```
 
-## Opening a page — `gotoPage`, never `goto`
+Scroll the modal body until the end of the output comes into view. Check
+the end of the text and the two controls in that state.
 
-A spec opens a page through **`gotoPage(expect, page, path)`** from the shared
-toolbox, which waits for the subscription's answer — the answer, not a good
-answer, since a page closed to a guest answers with a refusal and the specs that
-walk into one are asserting exactly that. Pass `PAGE_REFUSED` (or `PAGE_READY`) as the fourth
-argument only when the spec is about which answer came. **Never call Playwright's
-`goto` directly**; `E2E-PAGE-GOTO`
-(`framework/frontend/codestyle/e2eGoto.ts`) reports every direct call outside the
-`framework/frontend/e2e/page.ts` that owns the wrappers.
+```ts
+await fitsInScrollport(end)
+await expect(heading).toBeVisible()
+await expect(closeButton).toBeVisible()
+await headingTop.unchanged()
+await closeButtonTop.unchanged()
+```
 
-One address is not a page of the product, and `goto` is right for it: the screen of
-a stand resident, which a spec opens in the provider's place — the OAuth consent
-screen (HIL-923, [stand-services.md](../stand-services.md)). The gateway serves it,
-no subscription stands behind it, and `gotoPage` would wait for an answer that never
-comes. The checker lets such a call through when its address is **written from
+Use `watchTop(element)` for the top edge in the viewport, `watchHeight(element)`
+for vertical space and `watchFirstRowTop(page)` for the first row's distance
+from the table root. The last reads both edges together so a page scroll
+cannot look like motion inside the table. The bookmark keeps its readings
+private and reports its description and both values on a move. Reuse it for
+later states. Do not compare bookmarks or take a new baseline after the action.
+
+#### Blocked actions
+
+A visible rectangle does not prove a click can reach the button. In
+[PMD's G11](../../../demo/pmd/tests/e2e/tests/table-geometry.spec.ts#L252-L305),
+start `watchTableFirstLive` on the mounted empty table, append the first row
+and wait for the row and its layout. The watch's
+[`check()`](../../../framework/frontend/e2e/geometry.ts#L2196-L2208) verifies
+that each button fits horizontally within its cell, stays clear of neighboring
+state marks and is the hit target at its center, either directly or through a
+descendant. It also checks the sampled live frames for horizontal spill and
+overlap. A neighboring mark could otherwise intercept the click.
+
+Click Details, Restore and Delete normally with `clickSubmit` and check
+`geometry-actions` for each corresponding `a:details`, `a:restore` and
+`a:delete` entry. Separately focus the first action, use Tab between actions,
+check focus at each stop and activate each with Enter. Verify the second
+sequence in the action log too.
+
+When a click must pass **through** an overlay, use `overlapSpot(over, under)`
+as the click `position` on `under` and check the effect. It returns the center
+of the shared area and fails if there is none. A plain center click can miss
+an overlap along one edge (HIL-1097).
+
+<a id="opening-a-page--gotopage-never-goto"></a>
+
+## Opening a product page or a component stand
+
+Use the shared helper that waits for the page's own readiness signal.
+Do not call Playwright's `goto` in a spec for either kind of page.
+
+- **Product page.** [`gotoPage(expect, page, path)`](../../../framework/frontend/e2e/page.ts#L101-L114)
+  waits for the subscription answer, including a refusal. Pass `PAGE_REFUSED`
+  or `PAGE_READY` as the fourth argument only when the outcome matters.
+- **Static component stand.** [`openTableFixture(expect, page, path, readyId)`](../../../framework/frontend/e2e/table.ts#L467-L475)
+  waits for the fixture's readiness marker to become visible. There is no
+  page subscription. Use the existing built path including `index.html`
+  until the [matching move](#component-stand-migration-map). The same helper
+  opens [the date-time picker](../../../framework/frontend/e2e/dateTimePickerFieldScenarios.ts#L42-L47)
+  at `/__date_time_picker/index.html` with `date-time-picker-fixture`.
+
+The narrow exception for a direct call is a gateway screen such as OAuth
+consent (HIL-923, [stand-services.md](../stand-services.md)).
+[`E2E-PAGE-GOTO`](../code-style/automated-checks.md#e2e-page-goto)
+allows the call when its address is **written from
 `STAND_GATEWAY_URL`** imported from `framework/frontend/scripts/standGateway.mjs` —
 the base itself, a template opening with it, or a concatenation starting with it —
 and only then. It reads the address and not the file: the base hidden behind a
@@ -2424,8 +2510,8 @@ function call, placed further into the address, or declared by the spec itself i
 reported like any other `goto`, so a spec that opens a stand screen and a product
 page is still held to the rule for the second one.
 
-`goto` waits for the document and nothing else. The page behind it is a live
-subscription, and its answer — the payload, or a refusal the gate raises — comes
+On a product page, `goto` waits only for the document. The live
+subscription's answer — the payload, or a refusal the gate raises — comes
 one round trip later; until it lands the routed outlet holds the page back. A
 spec that navigated and asserted straight away was therefore racing the round
 trip: it passed while the DOM query outran the answer, and failed when it did
@@ -2723,19 +2809,64 @@ wait for one state, not a budget, and is not raised this way.
 
 ## Source vs build
 
-Unit tests run against **source**; e2e runs against the **built artifact** with a
-**booted daemon** — you test what you ship. The full environment and test matrix
-is in [build-and-docker.md](build-and-docker.md).
+Unit tests run against **source**. Browser tests exercise the **built
+artifact**. Rebuild after a frontend change. Product scenarios that use the
+backend require a running daemon. A static SDK stand needs only its built
+page and assets, even though today's demo cycle also starts the backend.
+See [build-and-docker.md](build-and-docker.md) for the environment.
+
+Today the demos build the component pages during `test:e2e-build` and run
+their specs through the demo's Playwright entry. For a single fixture, use
+[the demo cycle below](#running-the-whole-suite) in its current demo.
+Keep the [static entry helper](#opening-a-product-page-or-a-component-stand) and the
+demo's `index.html` address until that page moves.
+
+### Component stand migration map
+
+Each cell names the current demo and the move of **one page with its
+checks**. Remove the old entry, its build wiring and its test registration
+in the same change that accepts the page and its checks on the new stand.
+Keep other consumers working until their own move. Preserve disabled variants
+and their status, each case's original browser time zone, independence and
+[local registration](#shared-screen-scenario-registration).
+Keep shared scenarios and measurements in `framework/frontend/e2e/`.
+Update any [exact-path width permission](#light-theme-desktop-width--no-dark-theme-and-no-narrow-screen)
+in the same move. See [table stand checks](table-subscription.md#table-stand-checks)
+for the additional accessibility consumers and the separate sorting changes.
+
+| SDK | modal | popup | date-time-picker | table |
+|---|---|---|---|---|
+| vue | Move from `pmd` (not in the code yet — HIL-2927) | Move from `pmd` (not in the code yet — HIL-2928) | Move from `chat` (not in the code yet — HIL-2929) | Move from `pmd` (not in the code yet — HIL-2930) |
+| react | Move from `solar-system-model` (not in the code yet — HIL-2933) | Move from `ecommerce-shop` (not in the code yet — HIL-2934) | Move from `ecommerce-shop` (not in the code yet — HIL-2935) | Move from `solar-system-model` (not in the code yet — HIL-2936) |
+| angular | Move from `online-testing` (not in the code yet — HIL-2937) | Move from `online-testing` (not in the code yet — HIL-2938) | Move from `online-testing` (not in the code yet — HIL-2939) | Move from `online-testing` (not in the code yet — HIL-2940) |
+
+### Planned standalone build and run
+
+1. Start with the ready packages from the regular SDK build. One stand build
+   command consumes those packages and builds the pages of all three SDKs
+   from `framework/frontend/stands/{vue,react,angular}` into a common output
+   directory independently of the demos (not in the code yet — HIL-2923).
+2. A separate Docker project runs only a static HTTPS server and Playwright,
+   with access over the Docker network and local HTTPS (not in the code yet — HIL-2924).
+3. On that existing build, `framework/frontend/stands/e2e` runs the whole
+   suite or a selected file or scenario without a daemon, database, mail
+   service or gateway, and fails an empty selection (not in the code yet — HIL-2925).
+4. The catalog at `https://localhost:<port>/` and `https://stands.hilos/`
+   lists the built stands and links to `/<frontend>/<component>/`, where
+   direct entry and F5 load the page and its assets
+   (not in the code yet — HIL-2931).
+
+See [the full run](../testing/full-run.md#component-stands-in-the-graph)
+for the graph dependencies and when the checks become mandatory.
 
 ## Running the whole suite
 
-One root aggregate answers "is the whole frontend green": `composer run
-test:frontend:all`. It installs and builds the SDK, runs the SDK checks
-(typecheck, unit, lint, format), then for every demo runs the frontend
-typecheck, lint and format-check, the e2e package's lint and format-check,
-and then the full e2e cycle. The SDK build comes first because consumers resolve
-`@hilos/*` to the built `dist` ([sdk-packaging.md](sdk-packaging.md)), so the aggregate passes
-on a fresh clone. Run it at milestones and before handing a change over.
+Run `composer run test:frontend:all` at the root at milestones and before
+handing a change over. It selects the `frontend` tag and its dependencies in
+[the full graph](../testing/full-run.md#the-full-run--one-graph-a-bounded-number-of-lanes).
+The SDK install and build precede the SDK checks, demo frontend checks and
+the demos' configured browser runs. Consumers resolve `@hilos/*` to the
+built `dist` ([sdk-packaging.md](sdk-packaging.md)).
 
 The aggregate is **not** the inner loop — do not re-run the whole matrix per
 iteration. Day-to-day stays pointed: run one demo's full cycle pointed at the

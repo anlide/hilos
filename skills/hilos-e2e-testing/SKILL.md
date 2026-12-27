@@ -5,9 +5,11 @@ description: >
   edit, move, split or port specs and helpers, including Node-only network
   wrappers. Use when extending an entity scenario, preparing command fixtures
   and cleanup, distinguishing behavior from cosmetics, choosing a demo or
-  spec owner, reusing helpers, or adding selectors, input, submit, socket-state
-  assertions, themes or viewports to a Playwright test, or when a scenario
-  meets a timer (an expiry, a cooldown, a window, an interval, a heartbeat)
+  spec owner, checking geometry, clipping, movement or blocked actions,
+  moving an SDK component stand, reusing helpers, or adding selectors, input,
+  submit, socket-state assertions, themes or viewports to a Playwright test,
+  or when a scenario meets a timer (an expiry, a cooldown, a window, an
+  interval, a heartbeat)
   or reads a calendar period (today, this week), or a framework schedule can
   change what it checks.
   For which suites to run use $hilos-selective-testing; for how to run them
@@ -29,6 +31,11 @@ use `$hilos-testing-cli`.
   `docs/agents/frontend/testing-strategy.md`, "Choose the scenario before adding
   coverage" and "What assertions prove — seven rules", including the behavioral,
   accessibility and geometry exceptions.
+- Before choosing a demo or measuring a component, read
+  [Geometry — clipping, movement and blocked actions](../../docs/agents/frontend/testing-strategy.md#geometry--clipping-movement-and-blocked-actions).
+  For a stand move, start at [Source vs build](../../docs/agents/frontend/testing-strategy.md#source-vs-build)
+  and follow the [migration map](../../docs/agents/frontend/testing-strategy.md#component-stand-migration-map)
+  and [run dependencies](../../docs/agents/testing/full-run.md#component-stands-in-the-graph).
 - Before writing or reviewing literals in e2e specs or shared helpers:
   `docs/agents/code-style/magic-values.md`, "Tests".
 - Before a scenario proves a protection — a refusal, a validation, an escaping,
@@ -65,7 +72,7 @@ use `$hilos-testing-cli`.
 - Test-owned setup/cleanup, account preparation and how long a test's people live:
   `docs/agents/frontend/testing-strategy.md`, "Preconditions — test commands with
   owned cleanup" and "People and administrators as preconditions".
-- Clean cycles between runs, with shared DB/daemon inside a suite:
+- Clean cycles between demo runs, with product tests sharing the DB and daemon:
   `docs/agents/frontend/testing-strategy.md`, "Backend state"; re-run mechanics
   in `docs/agents/testing/selective.md`, "Re-running tests and state between runs".
 - Static quarantine tags and affected parameterized variants:
@@ -82,27 +89,35 @@ use `$hilos-testing-cli`.
    or independent behavioral boundary may need a new scenario; a ticket or CRUD
    command alone does not. A cosmetic change adds no e2e; read the canon's
    assertion rules and exceptions when reviewing mixed tests.
-2. Only after justifying a new file, choose its demo: a file that checks the server
-   goes to the least-loaded demo where its feature is on and its stand carries
-   the needed services — the shortest `check` + `php` + `e2e` chain in the
+2. Before choosing a demo, separate controlled SDK states on a component stand
+   from page data, permissions, persistence and subscription answers in the
+   product. A new server spec goes to the least-loaded demo where its
+   feature is on and its stand carries the needed services. Use the
+   shortest `check` + `php` + `e2e` chain in the
    summary of the latest green full run, not in `$demos` of
    `scripts/test-suite.php`. A new test in an existing spec goes into that
    spec. A spec of a screen stays with its view framework and area; a feature
    switched on only in chat leaves chat as the only candidate.
-3. Whenever you touch a spec, check whose it is: `demo` needs that demo's
-   product, `stand` checks an emulator without the product, and a framework
-   spec could travel by switching its feature on. Add or fix the single
+3. Whenever you touch a spec, [check its owner](../../docs/agents/frontend/testing-strategy.md#whose-a-spec-is--the-spec-owner-line).
+   `demo` needs that demo's product. `stand` covers an emulator or a dedicated
+   SDK fixture without the product. A framework spec could travel by switching
+   its feature on. Add or fix the single
    `// spec-owner: demo — <why>` or `// spec-owner: stand — <why>` line under
    the imports, above the header; a framework spec has no line. Whole tests
    of both sides in one file mean a split, with the framework half keeping
    the file name; one assertion of the other side does not.
-4. Run the test in the light theme at the desktop viewport its config gives
-   it: no dark-theme variant, no loop over palettes or widths, no narrowed
-   viewport, no check of what only a narrow screen draws. Only the theme
-   feature's own specs choose dark, to prove the pick; only a component's
-   geometry on its own stand runs at 1440, 768 and 375 and may loop over them,
-   in the light theme:
-   `docs/agents/frontend/testing-strategy.md`, "Light theme, desktop width".
+   Keep Chat's and Ecommerce Shop's mixed SDK and product groups in their
+   current `a11y.spec.ts` files through product edits until the Vue table move
+   (HIL-2930) and React table move (HIL-2936), respectively. Keep PMD's
+   `table-geometry` in PMD until HIL-2930. The linked rule identifies the
+   groups that move with the table. Product cases stay in the demo.
+4. Use the configured desktop viewport and light theme. Follow
+   [Light theme, desktop width](../../docs/agents/frontend/testing-strategy.md#light-theme-desktop-width--no-dark-theme-and-no-narrow-screen)
+   for the theme choice exception and the exact-path permission to run a
+   dedicated geometry spec of a real SDK component on its own stand at
+   1440, 768 and 375 in light mode. Replace the old exact path with the new
+   one on a move. Keep desktop width for product, ordinary and shared specs
+   that include geometry checks.
    Check the explicit, fixed browser time zone too; use the demo's authoring
    command for a new or replacement literal and preserve suitable saved roles:
    [Explicit browser time zones](../../docs/agents/frontend/testing-strategy.md#explicit-browser-time-zones).
@@ -142,9 +157,12 @@ use `$hilos-testing-cli`.
 11. After triggering an action, wait for it to **settle** — loading cleared, the
     surface/dialog closed on success, or the inline error shown — before asserting
     its result. Asserting through an in-flight action races the reply and flakes.
-12. Assert on **state that arrives over the socket**, not on fixed timeouts. A
-    timer the assertion depends on is brought to now by the feature's own
-    test-only command by default; a missing command is the leaf's contract work.
+12. Use [the right entry helper](../../docs/agents/frontend/testing-strategy.md#opening-a-product-page-or-a-component-stand).
+    For a live product page, use `gotoPage` and wait for state over the socket.
+    For a static stand, use `openTableFixture` and wait for the component state.
+    Do not substitute fixed timeouts. Bring a timer the assertion depends on
+    to now with the feature's own test-only command by default. A missing
+    command is the leaf's contract work.
     Follow the canonical [Time rules](../../docs/agents/frontend/testing-strategy.md#time--a-command-brings-the-moment-to-now)
     for setups without clock waiting, the temporary e2e exception and approval
     boundaries, including stand timer changes. Keep
@@ -160,12 +178,22 @@ use `$hilos-testing-cli`.
 14. When a toast raised by a previous step is only in the way, sweep the stack
     with `dismissToasts(page)` before the click it covers. A spec that is
     *about* a notice asserts on it instead and never sweeps.
-15. Measure geometry through the toolbox's `watchTop`, `watchHeight` or
-    `watchFirstRowTop`: keep the bookmark and call its `unchanged()` after
-    waiting for the expected state. Do not take or compare raw boxes.
-16. e2e runs the **built artifact** with a booted daemon — rebuild after a
-    frontend change before the spec exercises it, and reset before re-running a
-    data-mutating spec.
+15. Use the shared geometry toolbox. For [clipping](../../docs/agents/frontend/testing-strategy.md#clipping),
+    choose `fitsInScrollport`, `fitsWithoutOverflow` or `fitsWithoutSidewaysScroll`.
+    Measure a short menu immediately after opening it, before scrolling.
+    For a long panel, exercise a scroll available to the user and check the
+    needed target.
+    For [movement](../../docs/agents/frontend/testing-strategy.md#movement), take a
+    `watchTop`, `watchHeight` or `watchFirstRowTop` bookmark before acting.
+    Wait for the expected state and call `unchanged()` on the original bookmark.
+    Assert expected visibility explicitly when using `watchTop` or `watchHeight`. For
+    [blocked actions](../../docs/agents/frontend/testing-strategy.md#blocked-actions),
+    check reachability and the click's effect, then keyboard and focus.
+16. Rebuild the **artifact** after a frontend change. Run backend-dependent
+    product scenarios with a booted daemon and reset before re-running a
+    data-mutating spec. Static stands use the [current demo cycle](../../docs/agents/frontend/testing-strategy.md#running-the-whole-suite)
+    until their move. Preserve local `test`/`expect`, fixtures, original
+    browser zones and independent cases when moving them.
 17. A test whose own work outlives the base cap declares its own ceiling —
     `test.slow()` or a named factor over `test.info().timeout` — with the reason
     in a comment: `docs/agents/frontend/testing-strategy.md`, "A test longer than
@@ -204,16 +232,17 @@ use `$hilos-testing-cli`.
   The people a scenario makes, what it does around them and the admin rights it
   grants live until the clean cycle between runs: the test does not owe their
   cleanup, touches only its own people and does not rely on another test's.
-- Run every test in the light theme at the desktop width: do not narrow the
-  viewport and never repeat or check a screen in the dark theme. Only the theme
-  feature's own specs choose dark, to prove the pick; only a component's
-  geometry on its own stand runs at 1440, 768 and 375, in the light theme —
-  "Light theme, desktop width" in `docs/agents/frontend/testing-strategy.md`.
+- Keep light and desktop defaults. Only theme tests may prove the dark
+  choice. Only exact paths for dedicated geometry on a component's own stand
+  may use 1440, 768 and 375 as a set or loop over them, in light mode.
+  No directory or demo gets that permission.
 - Keep an explicit, fixed browser zone distinct from UTC and the project zone;
   draw new literals with the authoring command, never during test runs. Follow
   [Explicit browser time zones](../../docs/agents/frontend/testing-strategy.md#explicit-browser-time-zones).
 - A spec of a demo's own product or of the stand carries
   `// spec-owner: demo|stand — <why>`; a framework spec carries none.
+  Follow the table stand transition in the
+  [spec owner rule](../../docs/agents/frontend/testing-strategy.md#whose-a-spec-is--the-spec-owner-line).
 - Select actions by stable `data-id`; find the page h1 by role. Do not assert
   the hook itself or replace action hooks with text/position selectors.
 - Reuse both toolbox homes when creating or moving specs/helpers; put a missing
@@ -226,8 +255,8 @@ use `$hilos-testing-cli`.
   it to settle (success or error) first.
 - Never navigate a page the application is about to reload by itself — wait the
   reload out instead, and steer afterwards if a different address is wanted.
-- Never measure a box in a spec — take a bookmark from the toolbox and ask it
-  whether anything moved.
+- Never measure boxes in a spec. Use shared checks for fit and reachability
+  and shared bookmarks for movement.
 - Never lean on the host timeout factor, and never add a floor under it to cure
   one test.
 - Never raise a test's cap that was not already near it on the base, and never

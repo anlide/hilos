@@ -2301,6 +2301,14 @@ Everything inside the root keeps the `hilos-table-*` prefix:
   no `hilos-table-stale-cell`: the mark inside the cells of the lagging column is
   the page's to draw and the framework's to name for nobody (`D-051`).
 
+## Table stand checks
+
+Use the [geometry rule and examples](testing-strategy.md#geometry--clipping-movement-and-blocked-actions)
+to choose the failure and the measurement. Check the real renderer with
+controlled windows on the stand. Keep the product page's data, permissions,
+saved changes and subscription answers in its own scenarios. Keyboard
+operation and focus still need their own assertions.
+
 The shared e2e toolbox exports `TableGeometryProjection` (`wide | card | tiles`)
 and accepts it in `watchTableGeometry()` and `watchTableAllocation()`.
 `expectTableTilePictures()` checks decoded images and equal 4:3 image/empty
@@ -2312,8 +2320,8 @@ These helpers are re-exported from
 [`table.ts`](../../../framework/frontend/e2e/table.ts) finds a row's reading
 control in its table row, its card, or its tile.
 
-React's Tiles are proved on the synthetic `/__table_geometry/` fixture of the
-Solar System Model, which the ecommerce shop also builds from the same source.
+React's Tiles are proved on the Solar System Model's synthetic fixture at
+`/__table_geometry/index.html`. The ecommerce shop builds it from the same source.
 Its opt-in `geometry-tiles` control declares `views` and a picture column. The
 “React Tiles” group of
 [`table-geometry.spec.ts`](../../../demo/solar-system-model/tests/e2e/tests/table-geometry.spec.ts)
@@ -2342,6 +2350,28 @@ pictured tile through a removal, Apply, and a late completion, and releases only
 its own allocation;
 T03 opens a modal from a tile and checks the focus trap and the return of focus
 to the opener, its replacement, search, or the table root.
+
+Today `sendViewport` records the request in the
+[Vue](../../../demo/pmd/frontend/tests/tableGeometry/TableGeometryFixture.vue#L276-L278),
+[React](../../../demo/solar-system-model/frontend/tests/tableGeometry/TableGeometryFixture.tsx#L321)
+and [Angular](../../../demo/online-testing/frontend/tests/tableGeometry/TableGeometryFixture.ts#L1045-L1046)
+fixtures. The test controls delivery of the response. Open the built page
+with [`openTableFixture`](testing-strategy.md#opening-a-product-page-or-a-component-stand).
+
+Follow the [migration map](testing-strategy.md#component-stand-migration-map)
+for each table. Keep product cases in the demo accessibility suites.
+
+- Chat's [SDK reading checks](../../../demo/chat/tests/e2e/tests/a11y.spec.ts#L764-L945)
+  move with the Vue table (not in the code yet — HIL-2930).
+- The shop's [SDK reading](../../../demo/ecommerce-shop/tests/e2e/tests/a11y.spec.ts#L40)
+  and [Tiles checks](../../../demo/ecommerce-shop/tests/e2e/tests/a11y.spec.ts#L234)
+  move with the React table (not in the code yet — HIL-2936).
+
+| SDK | Planned response behavior on the table stand |
+|---|---|
+| Vue | The stand answers ordinary sort requests locally unless the test takes control before the first request, a choice that survives F5 (not in the code yet — HIL-2932) |
+| React | The stand answers ordinary sort requests locally unless the test takes control before the first request, a choice that survives F5 (not in the code yet — HIL-2936) |
+| Angular | The stand answers ordinary sort requests locally unless the test takes control before the first request, a choice that survives F5 (not in the code yet — HIL-2940) |
 
 ## Backend contract surface (the gate)
 

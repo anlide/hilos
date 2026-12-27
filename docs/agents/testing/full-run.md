@@ -50,20 +50,21 @@ with its factor — and what a test longer than its cap owes — is in
 
 The graph is where the safety lives, and two kinds of constraint carry it:
 
-- **an edge** — the frontend steps of a demo (`<demo>-check`, `<demo>-e2e`) depend
-  on `fe-build`, because every demo frontend prebuilds the **same**
-  `framework/frontend` workspace. Concurrency is safe only because a current SDK
-  makes those prebuilds skip. Do not delete that edge to free up a lane.
-  `<demo>-php` is backend-only and waits for nothing. A demo with a `build`
-  duration in `$demos` — binance-btc-tracker alone — builds its frontend in
-  `<demo>-build` (`test:e2e-build`); its `<demo>-e2e` depends on that step and runs
-  `test:e2e-prebuilt`, the full chain without the build, so nothing else in the
-  graph writes `frontend/dist` while its cluster browser serves it.
+- **an edge to the SDK build** — `fe-build` depends on `fe-install`.
+  `<demo>-check` and the ordinary `<demo>-e2e` cycle depend on `fe-build`
+  because demo prebuilds use the **same** `framework/frontend` workspace.
+  A current SDK makes those prebuilds skip. Do not delete that edge to free
+  up a lane. A demo with a `build` duration in `$demos` — binance-btc-tracker
+  alone — takes the edge through `<demo>-build` (`test:e2e-build`).
+  Its `<demo>-e2e` runs `test:e2e-prebuilt` so nothing else writes
+  `frontend/dist` while its cluster browser serves it. A demo without an
+  `e2e` duration has neither a build step nor a browser step.
 - **an edge to `<demo>-deps`** — every step that runs a demo's code (its check,
   php, build and e2e steps, its cluster scenarios, and `log-streams` on tasks)
   depends on `<demo>-deps`, the demo's counterpart of `framework-deps`:
   `test:install-deps` runs `composer install` of the demo's own lock in its test
-  CLI container. The run installs what it needs instead of trusting a `vendor/`
+  CLI container. The backend-only `<demo>-php` waits only for `<demo>-deps`.
+  The run installs what it needs instead of trusting a `vendor/`
   someone put into the working tree by hand — absent for a demo that arrived with
   the base, stale after a lock changed. The demo's `tests/.env` is tracked for the
   same reason, so no step has to create it.
@@ -72,14 +73,29 @@ The graph is where the safety lives, and two kinds of constraint carry it:
   same time, but a red one does not skip the others: `<demo>-php` is backend-only
   and keeps its own verdict when `<demo>-check` fails.
 
-**The built SDK packages — `fe-dist`.** Right after `fe-build`, one step checks what
-the build shipped: `test:dist` of `@hilos/vue`, `@hilos/react` and `@hilos/angular`
+<a id="component-stands-in-the-graph"></a>
+
+**Component stands in the graph.** Today each demo that carries SDK fixtures
+builds their pages and runs their Playwright checks inside `<demo>-e2e`.
+[PMD's `test:e2e-full`](../../../demo/pmd/composer.json) runs `test:e2e-build`
+before `test:e2e-up` starts the daemon and `test:e2e` runs the browser. See the
+[migration map and standalone run](../frontend/testing-strategy.md#component-stand-migration-map).
+
+The planned graph adds two separate steps in sequence after `fe-build`,
+first building the component stands and then running their browser checks,
+with no dependencies on demo steps (not in the code yet — HIL-2926).
+Both steps become mandatory with the first real page, the Vue modal
+(not in the code yet — HIL-2927).
+
+**The built SDK packages — `fe-dist`.** This step checks what `fe-build` shipped
+with `test:dist` of `@hilos/vue`, `@hilos/react` and `@hilos/angular`
 (`test/packaging.smoke.mjs` in each) and `test:dist:consumer` of `@hilos/angular`
 (`test/packaging.consumer.mjs`), a real Angular CLI AOT build over the finalized APF.
 The consumer compiles with the toolchain installed in `demo/online-testing/frontend`
-and has no install of its own, so the step depends on `online-testing-check`, which
-installs it; when that check is red, `fe-dist` is skipped and the run carries no
-packaging verdict. The step runs all four under `--- dist:` headers and fails at the
+and has no install of its own, so the step depends on both `fe-build` and
+`online-testing-check`, which installs it. When that check is red, `fe-dist`
+is skipped and the run carries no packaging verdict. The step runs all four
+under `--- dist:` headers and fails at the
 end, so one red check hides no other. `CI=1` turns the Angular disk cache off, and the
 consumer build leaves no root-owned `.angular/cache` in the demo. Its hint stays below
 90 s, which ranks it behind the integration catalog, into the free end of the run. A
