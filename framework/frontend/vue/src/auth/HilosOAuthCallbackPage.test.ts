@@ -16,7 +16,6 @@ import {
   HilosPages,
   OAUTH_REASON_ACCOUNT_BLOCKED,
   OAUTH_REASON_CONSENT_REQUIRED,
-  OAUTH_REASON_LINK_OK,
   OAUTH_REASON_REAUTH_REQUIRED,
   OAUTH_REASON_SECOND_FACTOR,
   OAUTH_RESULT_SIGNAL,
@@ -30,7 +29,6 @@ import {
   SIGNAL_TYPE_PAGE_SUBSCRIBE,
   SIGNAL_TYPE_PAGE_SUBSCRIPTION_ERROR,
 } from '@hilos/core/base'
-import { OAUTH_PROVIDER_BROWSER_VALUE } from '../../../core/src/auth/oauthLogin.js'
 import { SIGNAL_TYPE_ACTION_SUCCESS } from '../../../core/src/protocol/constants.js'
 import { consentTerms } from '../../../core/test/legal/consentFixture.js'
 import { Socket } from '../../../core/test/status/fixtures.js'
@@ -191,6 +189,21 @@ function setOpener(closed: boolean) {
   return postMessage
 }
 
+function acceptReturn(openerOrigin: string) {
+  const port = { postMessage: vi.fn(), close: vi.fn() }
+  const acceptance = new MessageEvent('message', {
+    origin: openerOrigin,
+    data: { type: 'hilos.oauth.accept', state: STATE },
+  })
+  Object.defineProperties(acceptance, {
+    source: { value: window.opener },
+    ports: { value: [port] },
+  })
+  window.dispatchEvent(acceptance)
+
+  return port
+}
+
 function frozenSession(world: ReturnType<typeof mountReturn>): void {
   const { data, entities } = layoutReconsentHandshake({
     frozen: true,
@@ -277,16 +290,7 @@ describe('HilosOAuthCallbackPage', () => {
         openerOrigin,
       )
 
-      const port = { postMessage: vi.fn(), close: vi.fn() }
-      const acceptance = new MessageEvent('message', {
-        origin: openerOrigin,
-        data: { type: 'hilos.oauth.accept', state: STATE },
-      })
-      Object.defineProperties(acceptance, {
-        source: { value: window.opener },
-        ports: { value: [port] },
-      })
-      window.dispatchEvent(acceptance)
+      const port = acceptReturn(openerOrigin)
       expect(port.postMessage).toHaveBeenCalledExactlyOnceWith({
         type: OAUTH_RETURN_MESSAGE_TYPE,
         code: CODE,
@@ -494,6 +498,39 @@ describe('HilosOAuthCallbackPage', () => {
     expect(world.actionsSent()).toEqual([AUTH_ACTION_OAUTH_RETURN_TARGET])
   })
 
+  it.each(['oauth_link_expired', undefined])(
+    'uses the target refusal code %s to decide whether to offer sign-in',
+    async (errorCode) => {
+      const postMessage = setOpener(false)
+      const world = await openReturn(undefined, 8)
+      const requestId = world.dispatch.mock.results[0].value!.requestId
+      const reason =
+        'Linking was not completed. Return to your original profile and try again.'
+      world.socket.emit('message', {
+        data: JSON.stringify({
+          type: SIGNAL_TYPE_ACTION_ERROR,
+          outcome: 'fail',
+          requestId,
+          data: {
+            action: AUTH_ACTION_OAUTH_RETURN_TARGET,
+            requestId,
+            reason,
+            errorCode,
+          },
+        }),
+      })
+      await flushPromises()
+
+      expect(world.wrapper.get('[role="alert"]').text()).toBe(reason)
+      expect(
+        world.wrapper.find('[data-id="auth-oauth-to-login"]').exists(),
+      ).toBe(errorCode === undefined)
+      expect(postMessage).not.toHaveBeenCalled()
+      expect(world.actionsSent()).toEqual([AUTH_ACTION_OAUTH_RETURN_TARGET])
+      expect(window.location.pathname).toBe(AUTH_OAUTH_CALLBACK_PATH)
+    },
+  )
+
   it('ignores a target reply after the callback page leaves', async () => {
     const postMessage = setOpener(false)
     const world = await openReturn()
@@ -512,35 +549,92 @@ describe('HilosOAuthCallbackPage', () => {
     expect(window.location.pathname).toBe('/')
   })
 
-  it('returns a completed same-origin profile link to the profile', async () => {
-    setOpener(true)
-    const world = await openReturn(undefined, 7)
-    const readProvider = vi.fn().mockReturnValueOnce(PROVIDER)
-    vi.stubGlobal('sessionStorage', {
-      getItem: readProvider,
-      removeItem: vi.fn(),
-    })
+  it('returns a profile link through the assigned port while another person owns the callback session', async () => {
+    const postMessage = setOpener(false)
+    const world = await openReturn(undefined, 8)
+    const openerOrigin = 'https://profile.test'
     world.answer(AUTH_ACTION_OAUTH_RETURN_TARGET, {
       ...RETURN_TARGET,
       mode: 'link',
-      openerOrigin: null,
+      openerOrigin,
+      sameSession: false,
     })
     await flushPromises()
-    expect(readProvider).toHaveBeenCalledWith(OAUTH_PROVIDER_BROWSER_VALUE.key)
-    expect(world.actionsSent()).toEqual([
-      AUTH_ACTION_OAUTH_RETURN_TARGET,
-      AUTH_ACTION_OAUTH_CALLBACK,
-    ])
-    world.answer(AUTH_ACTION_OAUTH_CALLBACK)
-    world.socket.push(OAUTH_RESULT_SIGNAL, {
-      acceptKey: 'return-window',
-      provider: PROVIDER,
-      reason: OAUTH_REASON_LINK_OK,
-      message: null,
+    expect(postMessage).toHaveBeenCalledExactlyOnceWith(
+      { type: 'hilos.oauth.ready' },
+      openerOrigin,
+    )
+    const port = acceptReturn(openerOrigin)
+    expect(port.postMessage).toHaveBeenCalledExactlyOnceWith({
+      type: OAUTH_RETURN_MESSAGE_TYPE,
+      code: CODE,
+      state: STATE,
+      error: '',
     })
+    expect(port.close).toHaveBeenCalledOnce()
+    expect(world.actionsSent()).toEqual([AUTH_ACTION_OAUTH_RETURN_TARGET])
+    expect(sessionUserId(world.context.scopes).get()).toBe(8)
+    expect(window.location.pathname).toBe(AUTH_OAUTH_CALLBACK_PATH)
+    expect(window.location.search).toBe('')
+  })
+
+  it.each(['closed opener', 'expired delivery'])(
+    'leaves a same-session link incomplete on %s',
+    async (ending) => {
+      const postMessage = setOpener(ending === 'closed opener')
+      const world = await openReturn(undefined, 7)
+      const readProvider = vi.fn().mockReturnValueOnce(PROVIDER)
+      vi.stubGlobal('sessionStorage', {
+        getItem: readProvider,
+        removeItem: vi.fn(),
+      })
+      world.answer(AUTH_ACTION_OAUTH_RETURN_TARGET, {
+        ...RETURN_TARGET,
+        mode: 'link',
+        validForMs: ending === 'closed opener' ? RETURN_TARGET.validForMs : 0,
+      })
+      await flushPromises()
+
+      expect(world.wrapper.get('[role="alert"]').text()).toBe(
+        'Linking was not completed. Return to your original profile and try again.',
+      )
+      expect(
+        world.wrapper.find('[data-id="auth-oauth-to-login"]').exists(),
+      ).toBe(false)
+      expect(postMessage).not.toHaveBeenCalled()
+      expect(readProvider).not.toHaveBeenCalled()
+      expect(world.actionsSent()).toEqual([AUTH_ACTION_OAUTH_RETURN_TARGET])
+      expect(window.location.pathname).toBe(AUTH_OAUTH_CALLBACK_PATH)
+    },
+  )
+
+  it('leaves the link incomplete when the deadline passes after the target reply', async () => {
+    const postMessage = setOpener(false)
+    const now = vi.spyOn(performance, 'now').mockReturnValue(0)
+    const world = await openReturn(undefined, 7)
+    world.answer(AUTH_ACTION_OAUTH_RETURN_TARGET, {
+      ...RETURN_TARGET,
+      mode: 'link',
+    })
+    await flushPromises()
+    expect(postMessage).toHaveBeenCalledExactlyOnceWith(
+      { type: 'hilos.oauth.ready' },
+      RETURN_TARGET.openerOrigin,
+    )
+
+    now.mockReturnValue(RETURN_TARGET.validForMs)
+    const port = acceptReturn(RETURN_TARGET.openerOrigin)
     await flushPromises()
 
-    expect(window.location.pathname).toBe(PROFILE_PATH)
+    expect(port.postMessage).not.toHaveBeenCalled()
+    expect(port.close).toHaveBeenCalledOnce()
+    expect(world.wrapper.get('[role="alert"]').text()).toBe(
+      'Linking was not completed. Return to your original profile and try again.',
+    )
+    expect(world.wrapper.find('[data-id="auth-oauth-to-login"]').exists()).toBe(
+      false,
+    )
+    expect(world.actionsSent()).toEqual([AUTH_ACTION_OAUTH_RETURN_TARGET])
   })
 
   it('restores a held second factor through the profile form', async () => {

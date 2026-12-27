@@ -1,5 +1,5 @@
-<!-- Core verifies the return and hands it to the originating window or finishes
-locally. This page presents refusals and routes local outcomes in the same document. -->
+<!-- Core hands the verified return to the originating window. Only sign-in can
+continue locally. A link needs the original profile even in a shared session. -->
 <script setup lang="ts">
 import { inject, onMounted, onUnmounted, ref } from 'vue'
 import {
@@ -33,6 +33,7 @@ const router = injectedRouter
 
 const status = ref<'verifying' | 'error'>('verifying')
 const message = ref('')
+const linkIncomplete = ref(false)
 
 const HOME_PATH = '/'
 const PROFILE_PATH = HILOS_PAGE_ROUTES[HilosPages.PROFILE]
@@ -52,6 +53,7 @@ onMounted(() => {
     if (outcome.kind === 'error') {
       status.value = 'error'
       message.value = outcome.message
+      linkIncomplete.value = outcome.intent === 'link'
 
       return
     }
@@ -105,6 +107,7 @@ function goToSignIn(): void {
         {{ message }}
       </div>
       <button
+        v-if="!linkIncomplete"
         type="button"
         class="btn btn-link p-0"
         data-id="auth-oauth-to-login"

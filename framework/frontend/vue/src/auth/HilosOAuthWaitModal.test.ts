@@ -6,11 +6,14 @@
 import { mount } from '@vue/test-utils'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
+  AUTH_ACTION_LINK_OAUTH_START,
+  AUTH_OAUTH_CALLBACK_PATH,
   cancelOAuthTrip,
   createHilosAuthContext,
   createOAuthLogin,
   ScopeManager,
   createSignal,
+  OAUTH_AUTHORIZE_SIGNAL,
   type ActionHandle,
   type ActionLifecycle,
   type AuthMethodEntry,
@@ -32,6 +35,7 @@ import HilosOAuthWaitModal from './HilosOAuthWaitModal.vue'
 function scopesWith(entries: readonly AuthMethodEntry[]): ScopeManager {
   const scopes = new ScopeManager()
   scopes.session.data.set('authMethods', entries)
+  scopes.session.data.set('currentUser', { type: 'user', id: '7' })
 
   return scopes
 }
@@ -56,6 +60,7 @@ function providerWindow(): Window {
 interface TripWorld {
   oauth: HilosOAuthLogin
   window: Window
+  readonly tripId: string
   emit(type: string, data: Record<string, unknown>): void
   unbind(): void
 }
@@ -79,13 +84,16 @@ function tripWorld(): TripWorld {
     },
   } as unknown as HilosConnection
 
+  let tripId = ''
   const actions = {
-    dispatch: () =>
-      ({
+    dispatch: (action: string, payload: { tripId: string }) => {
+      if (action === AUTH_ACTION_LINK_OAUTH_START) tripId = payload.tripId
+      return {
         requestId: 'req-1',
         loading: createSignal(false),
         done: Promise.resolve({}),
-      }) as unknown as ActionHandle,
+      } as unknown as ActionHandle
+    },
   } as unknown as ActionLifecycle
 
   const context = createHilosAuthContext({
@@ -106,6 +114,9 @@ function tripWorld(): TripWorld {
   return {
     oauth,
     window: opened,
+    get tripId() {
+      return tripId
+    },
     unbind,
     emit(type, data) {
       const signal = {
@@ -127,6 +138,18 @@ function tripWorld(): TripWorld {
  * @param world The world the trip runs in.
  */
 function courierReturns(world: TripWorld): void {
+  const url = new URL('https://github.test/login/oauth/authorize')
+  url.searchParams.set(
+    'redirect_uri',
+    new URL(AUTH_OAUTH_CALLBACK_PATH, window.location.origin).href,
+  )
+  url.searchParams.set('state', 'state-1')
+  world.emit(OAUTH_AUTHORIZE_SIGNAL, {
+    acceptKey: 'accept-1',
+    tripId: world.tripId,
+    provider: GITHUB,
+    authorizeUrl: url.href,
+  })
   const event = {
     data: {
       type: 'hilos.oauth.return',

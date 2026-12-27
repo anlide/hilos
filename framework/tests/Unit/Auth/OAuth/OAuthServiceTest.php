@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Unit\Auth\OAuth;
 
+use Hilos\Auth\OAuth\Exception\OAuthLinkStateExpiredException;
 use Hilos\Auth\OAuth\Exception\OAuthStateException;
 use Hilos\Auth\OAuth\Exception\OAuthUnknownProviderException;
 use Hilos\Auth\OAuth\GenericOAuthProvider;
@@ -140,10 +141,10 @@ final class OAuthServiceTest extends TestCase
     }
 
     /**
-     * A link-mode start binds link mode into the state, which the facade verifies back (HIL-401).
+     * A link start verifies for its owner and requires that owner at exchange.
      *
      * @throws RandomException When the CSPRNG cannot produce a nonce
-     * @throws OAuthStateException Never in the success path
+     * @throws OAuthStateException When the return no longer has a signed-in person
      * @throws EnvException When OAUTH_ENDPOINT_URL cannot be read
      */
     public function testBeginAuthorizationBindsLinkModeThatVerifiesBack(): void
@@ -154,11 +155,16 @@ final class OAuthServiceTest extends TestCase
             OAuthProviderPreset::GITHUB->value,
             self::SESSION,
             OAuthStateSigner::MODE_LINK,
+            self::OPENER_ORIGIN,
+            42,
         );
 
         $state = self::stateFromAuthorizeUrl($url);
-        self::assertSame(OAuthStateSigner::MODE_LINK, $service->verifyState($state, self::SESSION, OAuthProviderPreset::GITHUB->value));
-        self::assertNull(new OAuthStateSigner(self::SIGNING_SECRET)->read($state)->openerOrigin);
+        self::assertSame(OAuthStateSigner::MODE_LINK, $service->verifyState($state, self::SESSION, OAuthProviderPreset::GITHUB->value, 42));
+        self::assertSame(self::OPENER_ORIGIN, new OAuthStateSigner(self::SIGNING_SECRET)->read($state)->openerOrigin);
+
+        $this->expectException(OAuthStateException::class);
+        $service->verifyState($state, self::SESSION, OAuthProviderPreset::GITHUB->value);
     }
 
     /**
@@ -173,32 +179,72 @@ final class OAuthServiceTest extends TestCase
         $this->service()->beginAuthorization('oauth:nope', self::SESSION, openerOrigin: self::OPENER_ORIGIN);
     }
 
-    /** @return iterable<string, array{string, ?string}> Modes and addresses that cannot begin an attempt */
-    public static function invalidOpenerOrigins(): iterable
+    /** @return iterable<string, array{string, ?string, ?int}> Invalid combinations of mode, origin and owner */
+    public static function invalidAttempts(): iterable
     {
-        yield 'login without origin' => [OAuthStateSigner::MODE_LOGIN, null];
-        yield 'login with full page address' => [OAuthStateSigner::MODE_LOGIN, self::OPENER_ORIGIN . '/sign-in'];
-        yield 'login without configured port' => [OAuthStateSigner::MODE_LOGIN, 'https://login.example.test'];
-        yield 'login with noncanonical host spelling' => [OAuthStateSigner::MODE_LOGIN, 'https://LOGIN.example.test:8443'];
-        yield 'link with origin' => [OAuthStateSigner::MODE_LINK, self::OPENER_ORIGIN];
+        yield 'login without origin' => [OAuthStateSigner::MODE_LOGIN, null, null];
+        yield 'login with full page address' => [OAuthStateSigner::MODE_LOGIN, self::OPENER_ORIGIN . '/sign-in', null];
+        yield 'login without configured port' => [OAuthStateSigner::MODE_LOGIN, 'https://login.example.test', null];
+        yield 'login with noncanonical host spelling' => [OAuthStateSigner::MODE_LOGIN, 'https://LOGIN.example.test:8443', null];
+        yield 'link without origin' => [OAuthStateSigner::MODE_LINK, null, 42];
+        yield 'link without configured port' => [OAuthStateSigner::MODE_LINK, 'https://login.example.test', 42];
+        yield 'link without owner' => [OAuthStateSigner::MODE_LINK, self::OPENER_ORIGIN, null];
+        yield 'link without a signed-in person' => [OAuthStateSigner::MODE_LINK, self::OPENER_ORIGIN, 0];
+        yield 'unknown mode' => ['unknown', self::OPENER_ORIGIN, null];
     }
 
-    #[DataProvider('invalidOpenerOrigins')]
-    public function testStartRefusesAnInvalidOpenerOrigin(string $mode, ?string $origin): void
+    /**
+     * @param string $mode Requested mode
+     * @param ?string $origin Origin of the initiating tab
+     * @param ?int $linkUserId Person linking a provider
+     */
+    #[DataProvider('invalidAttempts')]
+    public function testStartRefusesAnInvalidAttempt(string $mode, ?string $origin, ?int $linkUserId): void
     {
         $this->expectException(OAuthStateException::class);
-        $this->service()->beginAuthorization(OAuthProviderPreset::GITHUB->value, self::SESSION, $mode, $origin);
+        $this->service()->beginAuthorization(OAuthProviderPreset::GITHUB->value, self::SESSION, $mode, $origin, $linkUserId);
     }
 
-    public function testExchangeRefusesAnOriginRemovedSinceStart(): void
+    /** @return iterable<string, array{string, ?int}> Attempts subject to the same installation address check */
+    public static function attemptModes(): iterable
+    {
+        yield 'login' => [OAuthStateSigner::MODE_LOGIN, null];
+        yield 'link' => [OAuthStateSigner::MODE_LINK, 42];
+    }
+
+    /**
+     * @param string $mode Attempt mode
+     * @param ?int $linkUserId Person linking a provider
+     */
+    #[DataProvider('attemptModes')]
+    public function testExchangeRefusesAnOriginRemovedSinceStart(string $mode, ?int $linkUserId): void
     {
         $service = $this->service();
         $provider = OAuthProviderPreset::GITHUB->value;
-        $state = self::stateFromAuthorizeUrl($service->beginAuthorization($provider, self::SESSION, openerOrigin: self::OPENER_ORIGIN));
+        $state = self::stateFromAuthorizeUrl($service->beginAuthorization($provider, self::SESSION, $mode, self::OPENER_ORIGIN, $linkUserId));
+        self::assertSame($mode, $service->verifyState($state, self::SESSION, $provider, $linkUserId));
         putenv(EnvConstants::HILOS_ORIGINS->name . '=' . self::PRIMARY_ORIGIN);
 
         $this->expectException(OAuthStateException::class);
-        $service->verifyState($state, self::SESSION, $provider);
+        $service->verifyState($state, self::SESSION, $provider, $linkUserId);
+    }
+
+    public function testExchangeRefusesAnExpiredLink(): void
+    {
+        $service = $this->service();
+        $provider = OAuthProviderPreset::GITHUB->value;
+        $linkUserId = 42;
+        $state = new OAuthStateSigner(self::SIGNING_SECRET)->issue(
+            self::SESSION,
+            -10,
+            OAuthStateSigner::MODE_LINK,
+            $provider,
+            self::OPENER_ORIGIN,
+            $linkUserId,
+        );
+
+        $this->expectException(OAuthLinkStateExpiredException::class);
+        $service->verifyState($state, self::SESSION, $provider, $linkUserId);
     }
 
     /**

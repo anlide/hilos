@@ -147,6 +147,7 @@ use Hilos\Auth\Method\EnabledAuthMethods;
 use Hilos\Auth\OAuth\Agent\AbstractOAuthAgent;
 use Hilos\Auth\OAuth\DTO\OAuthResultSignalData;
 use Hilos\Auth\OAuth\DTO\OAuthTripEndedSignalData;
+use Hilos\Auth\OAuth\Exception\OAuthLinkStateExpiredException;
 use Hilos\Auth\OAuth\OAuthService;
 use Hilos\Auth\SecondFactor\DTO\ProfileSecondFactorCodesRenewActionDTO;
 use Hilos\Auth\SecondFactor\DTO\ProfileSecondFactorCodesShowActionDTO;
@@ -2776,6 +2777,32 @@ abstract class AbstractUsersLibraryAgent extends AbstractAgent
     public function runningAction(): string
     {
         return $this->currentAction ?? throw new LogicException('No action is being dispatched');
+    }
+
+    /**
+     * Adds the expired-link code to the tracked refusal of an OAuth target read.
+     *
+     * @param string $acceptKey Connection requesting the action
+     * @param string $action Action that failed
+     * @param string $requestId Correlation id of the request
+     * @param Throwable $e Failure reported by the handler
+     * @param bool $detailAllowed Whether diagnostic details may be shown
+     * @throws InvalidArgumentException When the action-error signal cannot be named
+     */
+    public function sendActionFailure(
+        string $acceptKey,
+        string $action,
+        string $requestId,
+        Throwable $e,
+        bool $detailAllowed,
+    ): void {
+        if ($action === HilosSignalConstants::HILOS_OAUTH_RETURN_TARGET && $e instanceof OAuthLinkStateExpiredException) {
+            $this->sendActionFail($acceptKey, $action, $requestId, $e->getMessage(), $e::ERROR_CODE);
+
+            return;
+        }
+
+        parent::sendActionFailure($acceptKey, $action, $requestId, $e, $detailAllowed);
     }
 
     /**

@@ -22,6 +22,7 @@ use Hilos\Auth\OAuth\DTO\OAuthPendingLoginSignalData;
 use Hilos\Auth\OAuth\DTO\OAuthResultSignalData;
 use Hilos\Auth\OAuth\DTO\OAuthTripEndedSignalData;
 use Hilos\Auth\OAuth\DTO\OAuthTripOpenedSignalData;
+use Hilos\Auth\OAuth\Exception\OAuthLinkStateExpiredException;
 use Hilos\Auth\OAuth\Exception\OAuthStateException;
 use Hilos\Auth\OAuth\Exception\OAuthUnknownProviderException;
 use Hilos\Auth\OAuth\OAuthService;
@@ -56,9 +57,9 @@ use Throwable;
  * Signing in through a provider, and the account that ends up behind it (HIL-281, HIL-622).
  *
  * The ceremony is split across two processes and this group holds both ends of it while
- * owning neither round-trip. What is here costs nothing: minting an authorize URL, checking
- * the signed `state` a callback came back with, and - after the network is done - deciding
- * which account the provider's answer belongs to. The exchange itself lives in
+ * owning the provider round-trip. It mints the authorize URL, checks the signed `state`
+ * and the current session for a profile link, and decides which account the provider's
+ * answer belongs to after the network is done. The exchange itself lives in
  * {@see AbstractOAuthAgent}, because talking to a provider takes seconds and this process
  * answers every sign-in of the deployment.
  *
@@ -139,9 +140,9 @@ final class OAuthCommands extends AbstractLibraryCommands
      * @param OAuthCallbackActionDTO $dto Parsed callback payload (provider, code, state)
      * @throws ItemNotFoundForUpdateException When the acting connection has no session
      * @throws ValidationException When the provider is switched off, the project has no OAuth wiring, the provider is unknown,
-     *     the state is invalid, or a link-mode return is not confirmed
+     *     the state is invalid, or a link-mode return is no longer authorized by the stored session or confirmation
      * @throws InvalidArgumentException When the hand-off to the OAuth agent cannot be named or queued
-     * @throws HilosException When the provider registry, installation origins, sign-in method setting or confirmation cannot be read
+     * @throws HilosException When the OAuth configuration, stored session or confirmation cannot be read
      * @throws JsonException When a saved merge reservation is malformed
      */
     public function callbackOAuth(string $acceptKey, OAuthCallbackActionDTO $dto): void
@@ -152,20 +153,21 @@ final class OAuthCommands extends AbstractLibraryCommands
 
         $service = $this->oauthService();
         try {
-            $mode = $service->verifyState($dto->state, $acting->sessionToken, $dto->provider);
+            $mode = $service->verifyState($dto->state, $acting->sessionToken, $dto->provider, $acting->userId);
         } catch (OAuthUnknownProviderException | OAuthStateException) {
             throw new ValidationException(AuthMessages::OAUTH_VERIFICATION_FAILED);
         }
 
-        // The linked-to user is taken server-side from the live session, never from
-        // the client: a link-mode callback can only ever bind into its own account.
-        // A link state on an anonymous session is impossible (the start action is on
-        // the authenticated profile page) and is refused as a verification failure.
+        // Verification binds a link to this person even if the session changed hands without rotating.
         $linkUserId = 0;
         if ($mode === OAuthStateSigner::MODE_LINK) {
-            if ($acting->userId === null) {
+            // The stored binding can change before the connection update reaches this worker.
+            if ($acting->sessionId === null || $acting->userId === null
+                || !Hilos::$db->sessions->isStoredActiveForUser($acting->sessionId, $acting->userId, $acting->sessionToken)
+            ) {
                 throw new ValidationException(AuthMessages::OAUTH_VERIFICATION_FAILED);
             }
+
             $linkUserId = $acting->userId;
             AccountMergeAccess::requireProtectionChange($linkUserId);
             new StepUpGate()->require($acting->sessionToken, $linkUserId, StepUpOperationKey::ADD_SIGN_IN_METHOD);
@@ -207,6 +209,7 @@ final class OAuthCommands extends AbstractLibraryCommands
      * @param OAuthReturnTargetActionDTO $dto Provider state and origin of the callback page
      * @return OAuthReturnTargetReplyDTO Signed attempt details and the caller's session match
      * @throws ItemNotFoundForUpdateException When the acting connection has no session
+     * @throws OAuthLinkStateExpiredException When a verified profile link passed the current checks and is too old to deliver
      * @throws ValidationException When OAuth is unavailable, the attempt or callback origin is invalid, or the method is closed
      * @throws HilosException When the installation origins or sign-in method setting cannot be read
      */
@@ -218,11 +221,12 @@ final class OAuthCommands extends AbstractLibraryCommands
         }
 
         try {
-            $attempt = $this->oauthService()->readState($dto->state);
+            $attempt = $this->oauthService()->readReturnTargetState($dto->state, AuthMethodGate::assertProviderOpen(...));
+        } catch (OAuthLinkStateExpiredException $e) {
+            throw $e;
         } catch (OAuthUnknownProviderException | OAuthStateException) {
             throw new ValidationException(AuthMessages::OAUTH_VERIFICATION_FAILED);
         }
-        AuthMethodGate::assertProviderOpen($attempt->provider);
 
         // The signed expiry second is still valid. The deadline is the start of the next second.
         $deadlineMs = ($attempt->expires + 1) * TimeConstants::MS_PER_SECOND;

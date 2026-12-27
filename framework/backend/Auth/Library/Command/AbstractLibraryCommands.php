@@ -99,7 +99,7 @@ abstract class AbstractLibraryCommands
             throw new ItemNotFoundForUpdateException('User session not found');
         }
 
-        return new ActingSession($acceptKey, $connection->sessionToken, $connection->userId);
+        return new ActingSession($acceptKey, $connection->sessionToken, $connection->userId, $connection->sessionId);
     }
 
     /**

@@ -62,7 +62,7 @@
           "reply": {
             "mode": "link",
             "provider": "oauth:github",
-            "openerOrigin": null,
+            "openerOrigin": "http://localhost:3000",
             "sameSession": true,
             "validForMs": 590000
           }
@@ -80,6 +80,20 @@
           "action": "hilos_oauth_return_target",
           "requestId": "1",
           "reason": "OAuth verification failed"
+        },
+        "outcome": "fail",
+        "requestId": "1"
+      }
+    },
+    "expired-link": {
+      "from": "server",
+      "frame": {
+        "type": "action_error",
+        "data": {
+          "action": "hilos_oauth_return_target",
+          "requestId": "1",
+          "reason": "Linking was not completed. Return to your original profile and try again.",
+          "errorCode": "oauth_link_expired"
         },
         "outcome": "fail",
         "requestId": "1"

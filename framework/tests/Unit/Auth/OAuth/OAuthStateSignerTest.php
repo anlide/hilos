@@ -52,6 +52,8 @@ final class OAuthStateSignerTest extends TestCase
         self::assertSame(OAuthStateSigner::MODE_LOGIN, $data->mode);
         self::assertSame(OAuthProviderPreset::GITHUB->value, $data->provider);
         self::assertSame(self::ORIGIN, $data->openerOrigin);
+        self::assertNull($data->linkOwnerTag);
+        self::assertFalse($signer->matchesLinkOwner($data, 42));
         self::assertGreaterThanOrEqual($before + self::TTL_SECONDS, $data->expires);
         self::assertLessThanOrEqual(time() + self::TTL_SECONDS, $data->expires);
         self::assertMatchesRegularExpression('/^[a-f0-9]{32}$/', $data->nonce);
@@ -59,7 +61,7 @@ final class OAuthStateSignerTest extends TestCase
     }
 
     /**
-     * A link-mode state round-trips with an explicit null opener origin (HIL-401).
+     * A link identifies its owner with a different tag on each attempt.
      *
      * @throws RandomException When the CSPRNG cannot produce a nonce
      * @throws OAuthStateException Never in the success path
@@ -68,11 +70,41 @@ final class OAuthStateSignerTest extends TestCase
     {
         $signer = new OAuthStateSigner(self::SECRET);
 
-        $state = $signer->issue(self::SESSION, self::TTL_SECONDS, OAuthStateSigner::MODE_LINK, OAuthProviderPreset::GITHUB->value, null);
+        $provider = OAuthProviderPreset::GITHUB->value;
+        $state = $signer->issue(self::SESSION, self::TTL_SECONDS, OAuthStateSigner::MODE_LINK, $provider, self::ORIGIN, 42);
         $data = $signer->read($state);
 
         self::assertSame(OAuthStateSigner::MODE_LINK, $data->mode);
-        self::assertNull($data->openerOrigin);
+        self::assertSame(self::ORIGIN, $data->openerOrigin);
+        self::assertNotNull($data->linkOwnerTag);
+        self::assertTrue($signer->matchesLinkOwner($data, 42));
+        [$payload] = explode('.', $state, 2);
+        $decoded = base64_decode(strtr($payload, '-_', '+/'), true);
+        self::assertIsString($decoded);
+        self::assertSame([
+            'tag' => 'oauth-state',
+            'sessionHash' => ProtectedModeRuntime::hashSessionToken(self::SESSION),
+            'nonce' => $data->nonce,
+            'expires' => $data->expires,
+            'mode' => 'link',
+            'provider' => $provider,
+            'openerOrigin' => self::ORIGIN,
+            'linkOwnerTag' => $data->linkOwnerTag,
+        ], json_decode($decoded, true, flags: JSON_THROW_ON_ERROR));
+        $next = $signer->issue(self::SESSION, self::TTL_SECONDS, OAuthStateSigner::MODE_LINK, $provider, self::ORIGIN, 42);
+        self::assertNotSame($data->linkOwnerTag, $signer->read($next)->linkOwnerTag);
+    }
+
+    /** A session may change hands while the person is at the provider. */
+    public function testLinkOwnerMustStillBeSignedInOnTheSameSession(): void
+    {
+        $signer = new OAuthStateSigner(self::SECRET);
+        $state = $signer->issue(self::SESSION, self::TTL_SECONDS, OAuthStateSigner::MODE_LINK, OAuthProviderPreset::GITHUB->value, self::ORIGIN, 42);
+        $attempt = $signer->read($state);
+
+        self::assertTrue($attempt->matchesSession(self::SESSION));
+        self::assertFalse($signer->matchesLinkOwner($attempt, 43));
+        self::assertFalse($signer->matchesLinkOwner($attempt, null));
     }
 
     /**
@@ -120,17 +152,19 @@ final class OAuthStateSignerTest extends TestCase
     }
 
     /**
-     * A state whose expiry is in the past is rejected.
+     * A login whose expiry is in the past is rejected before the target availability check.
      *
      * @throws RandomException When the CSPRNG cannot produce a nonce
      */
-    public function testExpiredStateIsRejected(): void
+    public function testExpiredLoginIsRefusedBeforeCheckingTheTarget(): void
     {
         $signer = new OAuthStateSigner(self::SECRET);
         $state = self::issueLogin($signer, -10);
 
         $this->expectException(OAuthStateException::class);
-        $signer->read($state);
+        $signer->read($state, static function (): void {
+            self::fail('An expired login has no target to check');
+        });
     }
 
     /**

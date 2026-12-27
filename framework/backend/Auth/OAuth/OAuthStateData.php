@@ -15,7 +15,8 @@ final readonly class OAuthStateData
      * @param int $expires Unix timestamp in seconds when the attempt expires
      * @param string $mode Login or link
      * @param string $provider OAuth provider key bound to the attempt
-     * @param ?string $openerOrigin Origin of the browser that began login, or null for a link
+     * @param string $openerOrigin Origin of the tab that began the attempt
+     * @param ?string $linkOwnerTag Attempt-specific proof of the initiating person, absent for login
      */
     public function __construct(
         public string $sessionHash,
@@ -23,7 +24,8 @@ final readonly class OAuthStateData
         public int $expires,
         public string $mode,
         public string $provider,
-        public ?string $openerOrigin,
+        public string $openerOrigin,
+        public ?string $linkOwnerTag,
     ) {
     }
 

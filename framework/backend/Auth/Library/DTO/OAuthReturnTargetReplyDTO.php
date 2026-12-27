@@ -16,20 +16,20 @@ final class OAuthReturnTargetReplyDTO extends ActionReplyDTO
     /**
      * @param string $mode Signed attempt mode, login or link
      * @param string $provider Signed provider key
-     * @param ?string $openerOrigin Signed origin of the tab that began login, or null for a link
+     * @param string $openerOrigin Signed origin of the tab that began the attempt
      * @param bool $sameSession Whether the calling session began this attempt
      * @param int $validForMs Remaining lifetime in milliseconds
      */
     public function __construct(
         public readonly string $mode,
         public readonly string $provider,
-        public readonly ?string $openerOrigin,
+        public readonly string $openerOrigin,
         public readonly bool $sameSession,
         public readonly int $validForMs,
     ) {
     }
 
-    /** @return array{mode: string, provider: string, openerOrigin: ?string, sameSession: bool, validForMs: int} Reply payload */
+    /** @return array{mode: string, provider: string, openerOrigin: string, sameSession: bool, validForMs: int} Reply payload */
     public function toArray(): array
     {
         return [
@@ -58,7 +58,7 @@ final class OAuthReturnTargetReplyDTO extends ActionReplyDTO
         return new static(
             mode: $mode,
             provider: self::requireString($data, 'provider'),
-            openerOrigin: self::requireNullableString($data, 'openerOrigin'),
+            openerOrigin: self::requireString($data, 'openerOrigin'),
             sameSession: self::requireBool($data, 'sameSession'),
             validForMs: self::requireInt($data, 'validForMs'),
         );

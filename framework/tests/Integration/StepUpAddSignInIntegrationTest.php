@@ -9,6 +9,8 @@ use Hilos\Auth\Library\DTO\LinkOAuthStartActionDTO;
 use Hilos\Auth\Library\DTO\OAuthCallbackActionDTO;
 use Hilos\Auth\Library\DTO\PasskeyRegisterConfirmActionDTO;
 use Hilos\Auth\Library\DTO\PasskeyRegisterOptionsActionDTO;
+use Hilos\Auth\OAuth\DTO\OAuthAuthorizeSignalData;
+use Hilos\Auth\OAuth\DTO\OAuthPendingLoginSignalData;
 use Hilos\Auth\OAuth\GenericOAuthProvider;
 use Hilos\Auth\OAuth\OAuthAccountTokenSigner;
 use Hilos\Auth\OAuth\OAuthLinkTokenSigner;
@@ -34,14 +36,18 @@ use Hilos\Core\Router\SignalSource;
 use Hilos\Core\Router\SignalSourceInterface;
 use Hilos\Database\DatabaseException;
 use Hilos\Database\Identity\IdentityType;
-use Hilos\Environment\InstallationOrigins;
 use Hilos\Hilos;
 use Hilos\HilosException;
 use Hilos\Pages\AbstractHilosProfileSignInPage;
+use Hilos\Runtime\State\Item\HilosConnection;
+use Hilos\Runtime\State\Item\HilosSessionConnection;
+use Hilos\Runtime\State\Item\ProtectedModeRuntime;
 use Hilos\Socket\WebSocket\DTO\WebSocketActionSignalDTO;
 use Hilos\Tests\Fixtures\WireContract;
 use Hilos\Tests\Fixtures\WireContractCase;
 use Hilos\Tests\Fixtures\WireContractServer;
+use Hilos\Utils\Helpers\TimeHelper;
+use PHPUnit\Framework\Attributes\TestWith;
 use Random\RandomException;
 
 /**
@@ -66,11 +72,16 @@ final class StepUpAddSignInIntegrationTest extends ProfileIntegrationTestCase
     /** Lifetime of a provider state or link token; longer than any case. */
     private const int STATE_TTL_SECONDS = 600;
 
+    private const string PRIMARY_ORIGIN = 'https://app.example';
+    private const string OPENER_ORIGIN = 'http://localhost:3000';
     private const string TRIP_ID = 'trip-1138';
     private const string WIRE_TRIP_ID = '1';
     private const string WIRE_REQUEST_ID = '1';
+    private const string TRIP_KEY = '2a5c4e6d9f3b1a7c8e0d2f4b6a8c9d1e';
+    private const string ROTATED_TOKEN = 'aa000000000000000000000000001138';
 
     private OAuthService $oauth;
+    private string|false $previousOrigins;
 
     /**
      * @throws DatabaseException When a stub statement or seed fails
@@ -80,9 +91,11 @@ final class StepUpAddSignInIntegrationTest extends ProfileIntegrationTestCase
     {
         parent::setUp();
         putenv(EnvConstants::HILOS_WEBAUTHN_CHALLENGE_SECRET->name . '=' . self::CHALLENGE_SECRET);
+        $this->previousOrigins = getenv(EnvConstants::HILOS_ORIGINS->name);
+        putenv(EnvConstants::HILOS_ORIGINS->name . '=' . self::PRIMARY_ORIGIN . ',' . self::OPENER_ORIGIN);
         $this->oauth = new OAuthService(
             new OAuthProviderRegistry([new GenericOAuthProvider(
-                OAuthProviderPreset::GITHUB->config('client-1138', 'secret-1138', 'https://app.example/auth/callback'),
+                OAuthProviderPreset::GITHUB->config('client-1138', 'secret-1138', self::PRIMARY_ORIGIN . '/auth/callback'),
             )]),
             new OAuthStateSigner(self::OAUTH_SECRET),
             self::STATE_TTL_SECONDS,
@@ -93,6 +106,11 @@ final class StepUpAddSignInIntegrationTest extends ProfileIntegrationTestCase
         );
         $this->library->oauthService = $this->oauth;
         self::seedIdentity(self::USER_ID, IdentityType::MAGIC_LINK, self::EMAIL);
+        $session = Hilos::$db->sessions->findByToken(self::SESSION_TOKEN);
+        self::assertNotNull($session);
+        Hilos::$rt->sessionConnectionsSource()->get(self::ACCEPT_KEY)->applyDiff([
+            HilosSessionConnection::sessionId => (int)$session->id,
+        ]);
     }
 
     /**
@@ -101,6 +119,8 @@ final class StepUpAddSignInIntegrationTest extends ProfileIntegrationTestCase
     protected function tearDown(): void
     {
         putenv(EnvConstants::HILOS_WEBAUTHN_CHALLENGE_SECRET->name);
+        $name = EnvConstants::HILOS_ORIGINS->name;
+        putenv($this->previousOrigins === false ? $name : $name . '=' . $this->previousOrigins);
 
         parent::tearDown();
     }
@@ -148,7 +168,7 @@ final class StepUpAddSignInIntegrationTest extends ProfileIntegrationTestCase
     public function testStartingALinkWaitsForTheConfirmation(): void
     {
         $page = new StepUpAddSignInTestPage(new StepUpAddSignInTestAgent($this->oauth));
-        $dto = new LinkOAuthStartActionDTO(OAuthProviderPreset::GITHUB->value, self::TRIP_ID);
+        $dto = new LinkOAuthStartActionDTO(OAuthProviderPreset::GITHUB->value, self::TRIP_ID, self::OPENER_ORIGIN);
 
         try {
             $page->onAction(self::ACCEPT_KEY, HilosSignalConstants::HILOS_LINK_OAUTH_START, $dto);
@@ -161,6 +181,22 @@ final class StepUpAddSignInIntegrationTest extends ProfileIntegrationTestCase
         $this->confirmStepUp(StepUpOperationKey::ADD_SIGN_IN_METHOD);
         self::assertNull($page->onAction(self::ACCEPT_KEY, HilosSignalConstants::HILOS_LINK_OAUTH_START, $dto));
         self::assertContains(HilosSignalConstants::HILOS_OAUTH_AUTHORIZE, $this->queuedNames());
+    }
+
+    /** A profile opened on an address since removed from the installation needs a fresh start. */
+    public function testStartingALinkRequiresACurrentInstallationOrigin(): void
+    {
+        $this->confirmStepUp(StepUpOperationKey::ADD_SIGN_IN_METHOD);
+        putenv(EnvConstants::HILOS_ORIGINS->name . '=' . self::PRIMARY_ORIGIN);
+        $page = new StepUpAddSignInTestPage(new StepUpAddSignInTestAgent($this->oauth));
+        $dto = new LinkOAuthStartActionDTO(OAuthProviderPreset::GITHUB->value, self::TRIP_ID, self::OPENER_ORIGIN);
+        try {
+            $page->onAction(self::ACCEPT_KEY, HilosSignalConstants::HILOS_LINK_OAUTH_START, $dto);
+            self::fail('A removed origin cannot start a link');
+        } catch (ValidationException $exception) {
+            self::assertSame(AuthMessages::OAUTH_VERIFICATION_FAILED, $exception->getMessage());
+        }
+        self::assertNotContains(HilosSignalConstants::HILOS_OAUTH_AUTHORIZE, $this->queuedNames());
     }
 
     /**
@@ -176,7 +212,7 @@ final class StepUpAddSignInIntegrationTest extends ProfileIntegrationTestCase
         new StepUpAddSignInTestPage(new StepUpAddSignInTestAgent($this->oauth))->onAction(
             self::ANONYMOUS_ACCEPT_KEY,
             HilosSignalConstants::HILOS_LINK_OAUTH_START,
-            new LinkOAuthStartActionDTO(OAuthProviderPreset::GITHUB->value, self::TRIP_ID),
+            new LinkOAuthStartActionDTO(OAuthProviderPreset::GITHUB->value, self::TRIP_ID, self::OPENER_ORIGIN),
         );
     }
 
@@ -188,16 +224,90 @@ final class StepUpAddSignInIntegrationTest extends ProfileIntegrationTestCase
      */
     public function testALinkModeReturnAsksTheConfirmationAgain(): void
     {
-        $dto = $this->providerReturn(OAuthStateSigner::MODE_LINK);
-
-        $this->assertRefused(StepUpMessages::EXPIRED, HilosSignalConstants::HILOS_OAUTH_CALLBACK, $dto);
-        $names = $this->queuedNames();
-        self::assertNotContains(HilosSignalConstants::HILOS_OAUTH_PENDING, $names);
-        self::assertNotContains(HilosSignalConstants::HILOS_OAUTH_TRIP_OPENED, $names);
+        $dto = $this->confirmedLinkReturn();
+        Hilos::$db->stepUps->actions->confirm(
+            ProtectedModeRuntime::hashSessionToken(self::SESSION_TOKEN),
+            self::USER_ID,
+            StepUpOperationKey::ADD_SIGN_IN_METHOD,
+            TimeHelper::nowMs(),
+        );
+        $this->assertLinkRefused($dto, StepUpMessages::EXPIRED);
 
         $this->confirmStepUp(StepUpOperationKey::ADD_SIGN_IN_METHOD);
         $this->submit(HilosSignalConstants::HILOS_OAUTH_CALLBACK, $dto);
-        self::assertContains(HilosSignalConstants::HILOS_OAUTH_PENDING, $this->queuedNames());
+        $exchange = array_values(array_filter(
+            $this->drainSignals(),
+            static fn (SignalDTO $signal): bool => in_array($signal->signalName->getName(), [
+                HilosSignalConstants::HILOS_OAUTH_TRIP_OPENED,
+                HilosSignalConstants::HILOS_OAUTH_PENDING,
+            ], true),
+        ));
+        self::assertCount(2, $exchange);
+        self::assertSame(HilosSignalConstants::HILOS_OAUTH_TRIP_OPENED, $exchange[0]->signalName->getName());
+        self::assertSame(HilosSignalConstants::HILOS_OAUTH_PENDING, $exchange[1]->signalName->getName());
+        $pending = $exchange[1]->data->data;
+        self::assertInstanceOf(OAuthPendingLoginSignalData::class, $pending);
+        self::assertSame(OAuthStateSigner::MODE_LINK, $pending->mode);
+        self::assertSame(self::USER_ID, $pending->linkUserId);
+    }
+
+    /** A fresh confirmation for the next person cannot continue the previous person's link. */
+    public function testLinkReturnAfterTheSessionChangesHands(): void
+    {
+        $dto = $this->confirmedLinkReturn();
+        Hilos::$db->sessions->findByToken(self::SESSION_TOKEN)->actions->bindUser(self::OTHER_USER_ID);
+        $connection = Hilos::$rt->sessionConnectionsSource()->get(self::ACCEPT_KEY);
+        $connection->applyDiff([HilosConnection::userId => self::OTHER_USER_ID]);
+        self::assertSame(self::SESSION_TOKEN, $connection->sessionToken);
+        self::assertSame(self::OTHER_USER_ID, $connection->userId);
+        $this->confirmStepUp(StepUpOperationKey::ADD_SIGN_IN_METHOD, self::SESSION_TOKEN, self::OTHER_USER_ID);
+
+        $this->assertLinkRefused($dto, AuthMessages::OAUTH_VERIFICATION_FAILED);
+        self::assertSame([], self::rowsOf(self::OTHER_USER_ID));
+    }
+
+    /** The person's second browser has its own confirmation and its own session. */
+    public function testLinkReturnRequiresTheStartingSession(): void
+    {
+        $dto = $this->confirmedLinkReturn();
+        $this->confirmStepUp(StepUpOperationKey::ADD_SIGN_IN_METHOD, self::OTHER_SESSION_TOKEN);
+
+        $this->assertLinkRefused($dto, AuthMessages::OAUTH_VERIFICATION_FAILED, self::OTHER_ACCEPT_KEY);
+    }
+
+    /** A return after sign-out cannot start an exchange. */
+    public function testLinkReturnRequiresASignedInPerson(): void
+    {
+        $dto = $this->confirmedLinkReturn();
+        Hilos::$db->sessions->findByToken(self::SESSION_TOKEN)->actions->unbindUser();
+        Hilos::$rt->sessionConnectionsSource()->get(self::ACCEPT_KEY)->applyDiff([HilosConnection::userId => null]);
+
+        $this->assertLinkRefused($dto, AuthMessages::OAUTH_VERIFICATION_FAILED);
+    }
+
+    /** A provider return is refused even while the worker still sees the previous connection state. */
+    #[TestWith(['signed out'])]
+    #[TestWith(['rebound'])]
+    #[TestWith(['rotated'])]
+    #[TestWith(['expired'])]
+    #[TestWith(['removed'])]
+    public function testLinkReturnUsesTheCurrentStoredSession(string $change): void
+    {
+        $dto = $this->confirmedLinkReturn();
+        $session = Hilos::$db->sessions->findByToken(self::SESSION_TOKEN);
+        self::assertNotNull($session);
+        match ($change) {
+            'signed out' => $session->actions->rotateTokenAndUnbindUser(self::ROTATED_TOKEN),
+            'rebound' => $session->actions->bindUser(self::OTHER_USER_ID),
+            'rotated' => $session->actions->rotateTokenAndBindUser(self::ROTATED_TOKEN, self::USER_ID),
+            'expired' => $session->actions->expire(),
+            'removed' => $session->actions->delete(),
+        };
+        $connection = Hilos::$rt->sessionConnectionsSource()->get(self::ACCEPT_KEY);
+        self::assertSame(self::SESSION_TOKEN, $connection->sessionToken);
+        self::assertSame(self::USER_ID, $connection->userId);
+
+        $this->assertLinkRefused($dto, AuthMessages::OAUTH_VERIFICATION_FAILED);
     }
 
     /**
@@ -208,7 +318,15 @@ final class StepUpAddSignInIntegrationTest extends ProfileIntegrationTestCase
      */
     public function testALoginModeReturnAsksNoConfirmation(): void
     {
-        $this->submit(HilosSignalConstants::HILOS_OAUTH_CALLBACK, $this->providerReturn(OAuthStateSigner::MODE_LOGIN));
+        $provider = OAuthProviderPreset::GITHUB->value;
+        $state = new OAuthStateSigner(self::OAUTH_SECRET)->issue(
+            self::SESSION_TOKEN,
+            self::STATE_TTL_SECONDS,
+            OAuthStateSigner::MODE_LOGIN,
+            $provider,
+            self::PRIMARY_ORIGIN,
+        );
+        $this->submit(HilosSignalConstants::HILOS_OAUTH_CALLBACK, new OAuthCallbackActionDTO($provider, 'provider-code', $state, self::TRIP_KEY));
 
         self::assertContains(HilosSignalConstants::HILOS_OAUTH_PENDING, $this->queuedNames());
     }
@@ -219,7 +337,7 @@ final class StepUpAddSignInIntegrationTest extends ProfileIntegrationTestCase
         $factory = new HilosPageFactory(new StepUpAddSignInTestAgent($this->oauth), StepUpAddSignInWireProject::class);
         $router = new PageSignalRouter($factory, new ActionRouteConfig(StepUpAddSignInWireProject::getPageActionRoutes()));
         $action = HilosSignalConstants::HILOS_LINK_OAUTH_START;
-        $dto = new LinkOAuthStartActionDTO(OAuthProviderPreset::GITHUB->value, self::WIRE_TRIP_ID);
+        $dto = new LinkOAuthStartActionDTO(OAuthProviderPreset::GITHUB->value, self::WIRE_TRIP_ID, self::OPENER_ORIGIN);
         $request = new WebSocketActionSignalDTO(self::ACCEPT_KEY, $action, $dto->toArray(), self::WIRE_REQUEST_ID);
         $previousBrowser = Hilos::$browser;
         Hilos::$browser = new class extends BrowserContext {
@@ -266,6 +384,7 @@ final class StepUpAddSignInIntegrationTest extends ProfileIntegrationTestCase
         $dto = $factory->createActionPayloadDTO($request->action, $request->data);
         self::assertInstanceOf(LinkOAuthStartActionDTO::class, $dto);
         self::assertSame($expected->data, $dto->toArray());
+        self::assertSame(self::OPENER_ORIGIN, LinkOAuthStartActionDTO::fromArray($dto->toArray())->openerOrigin);
     }
 
     /**
@@ -289,29 +408,47 @@ final class StepUpAddSignInIntegrationTest extends ProfileIntegrationTestCase
         return WireContractServer::addressed($replies[0], self::ACCEPT_KEY);
     }
 
-    /**
-     * A return from the provider on a state this browser's signer issued in the given mode.
-     *
-     * @param string $mode Login or link mode (see OAuthStateSigner::MODE_*)
-     * @return OAuthCallbackActionDTO Callback payload the browser would submit
-     * @throws RandomException When the state nonce cannot be drawn
-     */
-    private function providerReturn(string $mode): OAuthCallbackActionDTO
+    /** @return OAuthCallbackActionDTO Return carrying the state issued by the confirmed profile action */
+    private function confirmedLinkReturn(): OAuthCallbackActionDTO
     {
-        $provider = OAuthProviderPreset::GITHUB->value;
-
-        return new OAuthCallbackActionDTO(
-            $provider,
-            'provider-code',
-            new OAuthStateSigner(self::OAUTH_SECRET)->issue(
-                self::SESSION_TOKEN,
-                self::STATE_TTL_SECONDS,
-                $mode,
-                $provider,
-                $mode === OAuthStateSigner::MODE_LOGIN ? InstallationOrigins::fromEnv()->primaryOrigin() : null,
-            ),
-            'trip-key-1138',
+        $this->confirmStepUp(StepUpOperationKey::ADD_SIGN_IN_METHOD);
+        $page = new StepUpAddSignInTestPage(new StepUpAddSignInTestAgent($this->oauth));
+        $page->onAction(
+            self::ACCEPT_KEY,
+            HilosSignalConstants::HILOS_LINK_OAUTH_START,
+            new LinkOAuthStartActionDTO(OAuthProviderPreset::GITHUB->value, self::TRIP_ID, self::OPENER_ORIGIN),
         );
+        $authorizations = array_values(array_filter(
+            $this->drainSignals(),
+            static fn (SignalDTO $signal): bool => $signal->signalName->getName() === HilosSignalConstants::HILOS_OAUTH_AUTHORIZE,
+        ));
+        self::assertCount(1, $authorizations);
+        $authorize = $authorizations[0]->data->data;
+        self::assertInstanceOf(OAuthAuthorizeSignalData::class, $authorize);
+        parse_str(parse_url($authorize->authorizeUrl, PHP_URL_QUERY), $params);
+        self::assertSame(self::OPENER_ORIGIN, $this->oauth->readState($params['state'])->openerOrigin);
+
+        return OAuthCallbackActionDTO::fromArray([
+            'provider' => $authorize->provider,
+            'code' => 'provider-code',
+            'state' => $params['state'],
+            'tripKey' => self::TRIP_KEY,
+        ]);
+    }
+
+    /**
+     * @param OAuthCallbackActionDTO $dto Return from the provider
+     * @param string $reason Expected refusal before opening the trip
+     * @param string $acceptKey Tab submitting the return
+     */
+    private function assertLinkRefused(OAuthCallbackActionDTO $dto, string $reason, string $acceptKey = self::ACCEPT_KEY): void
+    {
+        $this->assertRefused($reason, HilosSignalConstants::HILOS_OAUTH_CALLBACK, $dto, $acceptKey);
+        $names = $this->queuedNames();
+        self::assertNotContains(HilosSignalConstants::HILOS_OAUTH_PENDING, $names);
+        self::assertNotContains(HilosSignalConstants::HILOS_OAUTH_TRIP_OPENED, $names);
+        self::assertNotContains(HilosSignalConstants::HILOS_USER_IDENTITY_ADD, $names);
+        self::assertSame([[IdentityType::MAGIC_LINK, self::EMAIL, true]], self::rowsOf(self::USER_ID));
     }
 
     /**

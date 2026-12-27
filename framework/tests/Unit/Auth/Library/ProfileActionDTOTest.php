@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Hilos\Tests\Unit\Auth\Library;
 
 use Hilos\Auth\Library\DTO\LinkOAuthStartActionDTO;
+use Hilos\Auth\Library\DTO\OAuthReturnTargetReplyDTO;
 use Hilos\Auth\Library\DTO\ProfileAddPasswordConfirmActionDTO;
 use Hilos\Auth\Library\DTO\ProfileAddPasswordRequestActionDTO;
 use Hilos\Auth\Library\DTO\ProfileAddSmsConfirmActionDTO;
@@ -25,6 +26,8 @@ use Hilos\Auth\Library\DTO\ProfileChangePasswordCodeRequestActionDTO;
 use Hilos\Auth\Library\DTO\ProfileChangePasswordCodeConfirmActionDTO;
 use Hilos\Auth\Library\DTO\ProfileChangePasswordActionDTO;
 use Hilos\Auth\Library\DTO\ProfileUnlinkIdentityActionDTO;
+use Hilos\Auth\OAuth\OAuthProviderPreset;
+use Hilos\Auth\OAuth\OAuthStateSigner;
 use Hilos\Constants\HilosSignalConstants;
 use Hilos\Core\Exception\InvalidFormatException;
 use PHPUnit\Framework\TestCase;
@@ -361,13 +364,36 @@ final class ProfileActionDTOTest extends TestCase
     }
 
     /**
-     * The link start reads the provider and the trip id as sent.
+     * The link start preserves the provider, trip id and origin of the initiating tab.
      */
     public function testLinkOAuthStartRoundTrips(): void
     {
-        $dto = LinkOAuthStartActionDTO::fromArray(['provider' => 'oauth:github', 'tripId' => 'trip-1']);
+        $fields = ['provider' => 'oauth:github', 'tripId' => 'trip-1', 'openerOrigin' => 'https://profile.example:8443'];
+        $dto = LinkOAuthStartActionDTO::fromArray($fields);
 
-        $this->assertSame(['provider' => 'oauth:github', 'tripId' => 'trip-1'], $dto->toArray());
+        self::assertSame($fields, $dto->toArray());
+        self::assertEquals($dto, LinkOAuthStartActionDTO::fromArray($dto->toArray()));
+        self::assertSame([], LinkOAuthStartActionDTO::SECRET_FIELDS);
+    }
+
+    /** A tab opened before the address was required must start again. */
+    public function testLinkOAuthStartRequiresTheOpenerOrigin(): void
+    {
+        $this->expectException(InvalidFormatException::class);
+        LinkOAuthStartActionDTO::fromArray(['provider' => OAuthProviderPreset::GITHUB->value, 'tripId' => 'trip-1']);
+    }
+
+    /** A link reply from before the address was required cannot identify the initiating tab. */
+    public function testLinkReturnTargetRefusesANullOrigin(): void
+    {
+        $this->expectException(InvalidFormatException::class);
+        OAuthReturnTargetReplyDTO::fromArray([
+            'mode' => OAuthStateSigner::MODE_LINK,
+            'provider' => OAuthProviderPreset::GITHUB->value,
+            'openerOrigin' => null,
+            'sameSession' => true,
+            'validForMs' => 590000,
+        ]);
     }
 
     /**
@@ -404,7 +430,7 @@ final class ProfileActionDTOTest extends TestCase
         self::assertSame(HilosSignalConstants::PROFILE_CHANGE_PASSWORD_CODE_REQUEST, new ProfileChangePasswordCodeRequestActionDTO()->getAction());
         self::assertSame(HilosSignalConstants::PROFILE_CHANGE_PASSWORD_CODE_CONFIRM, new ProfileChangePasswordCodeConfirmActionDTO('c')->getAction());
         self::assertSame(HilosSignalConstants::PROFILE_CHANGE_PASSWORD, new ProfileChangePasswordActionDTO('p', true)->getAction());
-        $this->assertSame(HilosSignalConstants::HILOS_LINK_OAUTH_START, new LinkOAuthStartActionDTO('p', 't')->getAction());
+        $this->assertSame(HilosSignalConstants::HILOS_LINK_OAUTH_START, new LinkOAuthStartActionDTO('p', 't', 'https://example.test')->getAction());
     }
 
     /**

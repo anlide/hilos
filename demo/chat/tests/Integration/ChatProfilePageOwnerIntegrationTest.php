@@ -104,6 +104,7 @@ use Hilos\Database\Object\Item\User;
 use Hilos\Database\Object\Objects;
 use Hilos\Database\Pages\PageCatalogConstants;
 use Hilos\Database\Settings\Library\SettingsLibraryAgent;
+use Hilos\Environment\InstallationOrigins;
 use Hilos\Legal\LegalAgreementsProjector;
 use Hilos\Legal\LegalDocument;
 use Hilos\Legal\LegalSettings;
@@ -1246,7 +1247,7 @@ final class ChatProfilePageOwnerIntegrationTest extends ChatProfilePageOwnerEnvi
         self::assertTrue($authorize->acceptKey === self::FIRST, 'The link payload names the requesting tab');
         self::assertTrue($authorize->tripId === 'link-trip-after-proof', 'The link echoes the trip id');
         self::assertTrue($authorize->provider === $provider, 'The link names the requested provider');
-        self::assertLinkState($authorize, $robinToken, $provider);
+        self::assertLinkState($authorize, $robinToken, $provider, $robin);
     }
 
     /** After the handoff and confirmation, each provider refusal goes to the requesting tab. */
@@ -2395,12 +2396,13 @@ final class ChatProfilePageOwnerIntegrationTest extends ChatProfilePageOwnerEnvi
     private static function linkStartRequest(string $provider, string $requestId, string $tripId): SignalDTO
     {
         $action = HilosSignalConstants::HILOS_LINK_OAUTH_START;
+        $start = new LinkOAuthStartActionDTO($provider, $tripId, InstallationOrigins::fromEnv()->primaryOrigin());
 
         return new SignalDTO(
             new SignalSource(SignalSource::WEBSOCKET),
             new SignalType(SignalTypeConstants::ACTION),
             new SignalName($action),
-            new WebSocketActionSignalDTO(self::FIRST, $action, new LinkOAuthStartActionDTO($provider, $tripId)->toArray(), $requestId),
+            new WebSocketActionSignalDTO(self::FIRST, $action, $start->toArray(), $requestId),
         );
     }
 
@@ -2482,18 +2484,22 @@ final class ChatProfilePageOwnerIntegrationTest extends ChatProfilePageOwnerEnvi
      * @param OAuthAuthorizeSignalData $authorize Redirect yielded by the page
      * @param string $token Token of the session the state must open on return
      * @param string $providerKey Provider requested for linking
+     * @param int $userId Person who confirmed the link after the handoff
      */
     private static function assertLinkState(
         #[SensitiveParameter] OAuthAuthorizeSignalData $authorize,
         #[SensitiveParameter] string $token,
         string $providerKey,
+        int $userId,
     ): void {
         $query = parse_url($authorize->authorizeUrl, PHP_URL_QUERY);
         self::assertTrue(is_string($query), 'The provider link has a query');
         parse_str($query, $params);
         self::assertTrue(is_string($params['state'] ?? null), 'The provider link carries state');
         try {
-            $mode = ChatOAuthConfig::buildService()->verifyState($params['state'], $token, $providerKey);
+            $service = ChatOAuthConfig::buildService();
+            $mode = $service->verifyState($params['state'], $token, $providerKey, $userId);
+            self::assertSame(InstallationOrigins::fromEnv()->primaryOrigin(), $service->readState($params['state'])->openerOrigin);
         } catch (OAuthStateException) {
             self::fail('The provider link state must verify for the new session');
         }

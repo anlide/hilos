@@ -10,6 +10,7 @@ use Hilos\Auth\Library\DTO\LinkOAuthStartActionDTO;
 use Hilos\Auth\Method\AuthMethodGate;
 use Hilos\Auth\OAuth\Agent\AbstractOAuthAgent;
 use Hilos\Auth\OAuth\DTO\OAuthAuthorizeSignalData;
+use Hilos\Auth\OAuth\Exception\OAuthStateException;
 use Hilos\Auth\OAuth\Exception\OAuthUnknownProviderException;
 use Hilos\Auth\OAuth\OAuthService;
 use Hilos\Auth\OAuth\OAuthStateSigner;
@@ -86,10 +87,10 @@ abstract class AbstractHilosProfileSignInPage extends AbstractHilosProfileSectio
      * @throws AgentUnknownActionException When the action is not supported by this page
      * @throws InvalidActionPayloadException When the action payload does not match the action name
      * @throws ItemNotFoundForUpdateException When the connection has no session or is anonymous
-     * @throws ValidationException When the add is not confirmed, the provider is switched off, unknown, or the project wires no providers
+     * @throws ValidationException When the add is unconfirmed, the provider is unavailable or the opener origin is invalid
      * @throws InvalidArgumentException When the authorize-URL signal cannot be named or queued
      * @throws RandomException When minting the link state cannot draw from the CSPRNG
-     * @throws HilosException When the confirmation, the provider registry or the sign-in method setting cannot be read
+     * @throws HilosException When the confirmation, provider registry, sign-in setting or installation origins cannot be read
      */
     public function onAction(string $acceptKey, string $action, ActionPayloadDTO $dto): ?ActionReplyDTO
     {
@@ -127,25 +128,16 @@ abstract class AbstractHilosProfileSignInPage extends AbstractHilosProfileSectio
     /**
      * Begins linking an OAuth provider to the signed-in account (HIL-401).
      *
-     * The link-mode analog of the login start: authenticated (the whole profile page is an
-     * AUTHENTICATED surface), it mints a link-mode authorize URL whose signed `state` carries
-     * mode=link so the callback binds the identity to this session's user instead of
-     * resolving an account. The initiator's user id is not carried here - it is read from the
-     * session at callback time, so a client can never link into another account. A provider
-     * an administrator switched off is refused before the URL is minted, as the login start
-     * refuses it (HIL-427). The URL rides the OAUTH_AUTHORIZE signal to this tab (an action
-     * reply carries no domain payload); the browser navigates there.
-     *
-     * The add-a-way-in confirmation is asked first (HIL-1138), so a refusal is answered here and
-     * the browser never leaves for the provider.
+     * After confirmation, bind the initiating tab's origin and the connection's session and
+     * person into the link state. The authorize signal goes back to that tab alone.
      *
      * @param string $acceptKey Accept key of the tab that asked
-     * @param LinkOAuthStartActionDTO $dto Parsed link-start payload (provider, trip id)
+     * @param LinkOAuthStartActionDTO $dto Parsed link-start payload (provider, trip id, opener origin)
      * @throws ItemNotFoundForUpdateException When the connection has no session or is anonymous
-     * @throws ValidationException When the add is not confirmed, the provider is switched off, unknown, or the project wires no providers
+     * @throws ValidationException When the add is unconfirmed, the provider is unavailable or the opener origin is invalid
      * @throws InvalidArgumentException When the authorize-URL signal cannot be named or queued
      * @throws RandomException When the platform CSPRNG cannot produce a state nonce
-     * @throws HilosException When the confirmation, the provider registry or the sign-in method setting cannot be read
+     * @throws HilosException When the confirmation, provider registry, sign-in setting or installation origins cannot be read
      */
     private function handleLinkOAuthStart(string $acceptKey, LinkOAuthStartActionDTO $dto): void
     {
@@ -158,9 +150,17 @@ abstract class AbstractHilosProfileSignInPage extends AbstractHilosProfileSectio
 
         $service = $this->oauthService() ?? throw new ValidationException(AuthMessages::UNKNOWN_PROVIDER);
         try {
-            $authorizeUrl = $service->beginAuthorization($dto->provider, $connection->sessionToken, OAuthStateSigner::MODE_LINK);
+            $authorizeUrl = $service->beginAuthorization(
+                $dto->provider,
+                $connection->sessionToken,
+                OAuthStateSigner::MODE_LINK,
+                $dto->openerOrigin,
+                $connection->userId,
+            );
         } catch (OAuthUnknownProviderException) {
             throw new ValidationException(AuthMessages::UNKNOWN_PROVIDER);
+        } catch (OAuthStateException) {
+            throw new ValidationException(AuthMessages::OAUTH_VERIFICATION_FAILED);
         }
 
         $this->sendToUser(

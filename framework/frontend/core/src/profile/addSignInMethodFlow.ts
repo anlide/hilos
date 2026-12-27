@@ -412,7 +412,9 @@ export function createHilosProfileAddSignInFlow(
       // Listened to only once started: a trip still running from a closed
       // dialog ends inside this start, and that ending is not this trip's.
       const starting = oauth.startOAuthLink(key)
+      let ended = false
       const stopTrip = oauth.subscribeOAuthOutcome((outcome) => {
+        ended = true
         stopTrip()
         if (round !== started) {
           if (outcome.kind === 'error')
@@ -422,14 +424,13 @@ export function createHilosProfileAddSignInFlow(
         busy.set(false)
         provider.set(null)
         if (outcome.kind === 'error') refusal.set(outcome.message)
-        else if (outcome.kind === 'linked' || outcome.kind === 'reauth_pending')
-          finish()
+        else if (outcome.kind === 'linked') finish()
       })
       try {
         await starting
       } catch (error) {
         stopTrip()
-        if (round !== started) {
+        if (ended || round !== started) {
           hilosToasts.push(describeOAuthError(error), { severity: 'error' })
           return
         }

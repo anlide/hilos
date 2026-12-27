@@ -30,6 +30,8 @@ import {
   gotoAdmitted,
   gotoPage,
   PAGE_READY,
+  markDocument,
+  expectDocumentUnchanged,
   bindTestUser,
   cleanupFixtures,
   createTestUser,
@@ -46,6 +48,8 @@ import {
 import {
   AUTH_OAUTH_CALLBACK_PATH,
   DATA_EXPORT_DOWNLOAD_PATH,
+  HilosPages,
+  resolveHilosPath,
 } from '../../../../../framework/frontend/core/src/base/index.js'
 import { setAdmin } from '../../../../../framework/frontend/scripts/adminGrant.mjs'
 import { holdLegalRevision } from '../../../../../framework/frontend/scripts/legal.mjs'
@@ -864,6 +868,183 @@ test('OAuth return in Chat needs the original session when the asking tab closes
       origin: primary,
       pathname: '/profile',
     })
+  })
+})
+
+const signInPath = resolveHilosPath(HilosPages.PROFILE_SIGN_IN)
+
+async function expectPasswordOnlyProfile(
+  page: Page,
+  email: string,
+): Promise<void> {
+  await expectPageReady(expect, page)
+  await expect(page.getByTestId('profile-identity-email')).toHaveText(email)
+  const list = page.getByTestId('profile-identities-list')
+  await expect(list.getByTestId('profile-password-change')).toBeVisible()
+  await expect(list.getByTestId('profile-identity-item')).toHaveCount(1)
+  await expect(list).not.toContainText('GitHub')
+}
+
+async function prepareChatGitHubLink(page: Page, additional: string) {
+  const owner = await seedTestUser({ email: uniqueEmail() })
+  await bindTestUser(expect, page, owner, { origin: additional })
+  await gotoPage(expect, page, additional + signInPath, PAGE_READY)
+  await expectPasswordOnlyProfile(page, owner.email)
+  await markDocument(page)
+
+  await clickSubmit(expect, page.getByTestId('profile-sign-in-add'))
+  const password = page.getByTestId('step-up-password')
+  await expect(password).toBeVisible()
+  await typeInto(password, PASSWORD)
+  await clickSubmit(
+    expect,
+    page.getByTestId('profile-sign-in-add-step-up-confirm'),
+  )
+  const link = page.getByTestId('profile-oauth-link-oauth:github')
+  await expect(link).toBeEnabled()
+
+  async function openProvider(): Promise<Page> {
+    const popup = waitForProviderWindow(page)
+    await link.click()
+    const provider = await popup
+    await expect(page.getByTestId('auth-oauth-wait')).toBeVisible()
+    return provider
+  }
+
+  return { owner, link, openProvider }
+}
+
+test('links GitHub from an additional Chat address with a separate primary session', async ({
+  browser,
+  context,
+  page,
+}) => {
+  const { primary } = standAddresses()
+  const additional = await separateSessionAddress(browser)
+  const other = await seedTestUser({ email: uniqueEmail() })
+  const account = await declareOAuthAccount('github', {
+    email: uniqueEmail(),
+    login: 'casey-link',
+  })
+  const primaryPage = await context.newPage()
+  await bindTestUser(expect, primaryPage, other, { origin: primary })
+  await gotoPage(expect, primaryPage, primary + signInPath, PAGE_READY)
+  await expectPasswordOnlyProfile(primaryPage, other.email)
+
+  const { owner, link, openProvider } = await prepareChatGitHubLink(
+    page,
+    additional,
+  )
+
+  async function expectChoiceAgain(): Promise<void> {
+    await expect(page.getByTestId('auth-oauth-wait')).toHaveCount(0)
+    await expect(link).toBeVisible()
+    await expect(link).toBeEnabled()
+    await expect(page.getByTestId('profile-sign-in-add-error')).toHaveCount(0)
+    await expect(page.getByTestId('hilos-toast-error')).toHaveCount(0)
+    await expectPasswordOnlyProfile(page, owner.email)
+  }
+
+  await test.step('cancel closes the provider and restores the choice', async () => {
+    const provider = await openProvider()
+    await Promise.all([
+      provider.waitForEvent('close'),
+      page.getByTestId('auth-oauth-wait-cancel').click(),
+    ])
+    await expectChoiceAgain()
+  })
+
+  await test.step('denying consent returns quietly through the primary address', async () => {
+    const provider = await openProvider()
+    await Promise.all([
+      expectOAuthCallback(provider, primary),
+      provider.waitForEvent('close'),
+      denyConsent(provider),
+    ])
+    await expectChoiceAgain()
+  })
+
+  await test.step('consent adds one GitHub login to the original document', async () => {
+    const provider = await openProvider()
+    await chooseAccount(provider, account)
+    await Promise.all([
+      expectOAuthCallback(provider, primary),
+      provider.waitForEvent('close'),
+      confirmConsent(provider),
+    ])
+    await expect(page.getByTestId('auth-oauth-wait')).toHaveCount(0)
+    await expect(page.getByTestId('profile-sign-in-add-modal')).toHaveCount(0)
+    const rows = page.getByTestId('profile-identity-item')
+    const github = rows.filter({
+      has: page
+        .getByTestId('identity-type')
+        .and(page.getByText('GitHub', { exact: true })),
+    })
+    await expect(github).toHaveCount(1)
+    await expect(github.getByTestId('identity-identifier')).toHaveText(
+      account.login,
+    )
+    await expect(rows).toHaveCount(2)
+    await expect(rows.getByTestId('profile-password-change')).toBeVisible()
+    await expect(page.getByTestId('profile-identity-email')).toHaveText(
+      owner.email,
+    )
+    await expect(page).toHaveURL(additional + signInPath)
+    await expectDocumentUnchanged(expect, page)
+  })
+
+  await gotoPage(expect, primaryPage, primary + signInPath, PAGE_READY)
+  await expectPasswordOnlyProfile(primaryPage, other.email)
+})
+
+test('leaves GitHub unlinked when the Chat profile changes before OAuth return', async ({
+  browser,
+  context,
+  page,
+  cleanup,
+}) => {
+  const { primary } = standAddresses()
+  const additional = await separateSessionAddress(browser)
+  const other = await seedTestUser({ email: uniqueEmail() })
+  const account = await declareOAuthAccount('github', {
+    email: uniqueEmail(),
+    login: 'jordan-link',
+  })
+  const { owner, openProvider } = await prepareChatGitHubLink(page, additional)
+  const provider = await openProvider()
+
+  await test.step('switch accounts in another tab while GitHub is open', async () => {
+    const second = await context.newPage()
+    await gotoPage(expect, second, additional + signInPath, PAGE_READY)
+    await expectPasswordOnlyProfile(second, owner.email)
+    await logout(expect, second)
+    await expect(page.getByTestId('auth-surface')).toBeVisible()
+    await expect(second.getByTestId('auth-surface')).toBeVisible()
+    await login(expect, second, other.email, PASSWORD)
+    await expectPasswordOnlyProfile(page, other.email)
+    await expect(page.getByTestId('profile-sign-in-add-modal')).toHaveCount(0)
+  })
+
+  await chooseAccount(provider, account)
+  await Promise.all([
+    expectOAuthCallback(provider, primary),
+    provider.waitForEvent('close'),
+    confirmConsent(provider),
+  ])
+  const error = page.getByTestId('hilos-toast-error')
+  await expect(error).toBeVisible()
+  await expect(error).toHaveText('OAuth verification failed')
+  await expectDocumentUnchanged(expect, page)
+
+  await test.step('read both profiles again in independent sessions', async () => {
+    await gotoPage(expect, page, additional + signInPath, PAGE_READY)
+    await expectPasswordOnlyProfile(page, other.email)
+    const check = await browser.newContext()
+    cleanup.defer(() => check.close())
+    const ownerPage = await check.newPage()
+    await bindTestUser(expect, ownerPage, owner, { origin: additional })
+    await gotoPage(expect, ownerPage, additional + signInPath, PAGE_READY)
+    await expectPasswordOnlyProfile(ownerPage, owner.email)
   })
 })
 

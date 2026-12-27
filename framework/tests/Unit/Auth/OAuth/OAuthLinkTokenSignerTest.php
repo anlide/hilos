@@ -150,7 +150,8 @@ final class OAuthLinkTokenSignerTest extends TestCase
             600,
             OAuthStateSigner::MODE_LINK,
             OAuthProviderPreset::GITHUB->value,
-            null,
+            'https://profile.example.test',
+            42,
         );
 
         self::assertNull(new OAuthLinkTokenSigner(self::SECRET)->verify($stateToken));
