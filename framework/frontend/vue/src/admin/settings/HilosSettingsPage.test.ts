@@ -97,6 +97,7 @@ function slot(
 
 function seededContext(initial: SettingSlot[]): {
   context: HilosSettingsContext
+  windows: ReturnType<typeof createTableWindowServer>
   pushUpdate: (next: SettingSlot) => void
   pushRemove: (key: string) => void
   pushLeave: (next: SettingSlot) => void
@@ -202,6 +203,7 @@ function seededContext(initial: SettingSlot[]): {
       scopes,
       actions,
     },
+    windows,
     pushUpdate(next: SettingSlot): void {
       rows = rows.map((row) => (row.key === next.key ? next : row))
       for (const listener of deltaListeners) {
@@ -1942,6 +1944,89 @@ describe('HilosSettingsPage reset dialog', () => {
       toast.mockRestore()
       hilosToasts.clear()
     }
+  })
+
+  it('opens with the router search without showing a cold unfiltered window and clears it via the clear button', async () => {
+    const { context, windows } = seededContext([
+      slot({ key: 'site_name', valueSource: 'default', value: 'Hilos' }),
+      slot({
+        key: 'moderation.image.provider',
+        valueSource: 'override',
+        value: 'openai',
+        overrideValue: 'openai',
+      }),
+      slot({
+        key: 'moderation.text.provider',
+        valueSource: 'override',
+        value: 'claude',
+        overrideValue: 'claude',
+      }),
+    ])
+    windows.hold()
+
+    const currentSearch = createSignal('moderation.')
+    const replaceSearch = vi.fn((search: string) => {
+      currentSearch.set(search.trim() === '' ? '' : search)
+    })
+    const navigation: HilosRouter = {
+      ...router(SETTINGS_IDENTITY),
+      currentSearch,
+      replaceSearch,
+    }
+
+    const wrapper = await mountPage(context, navigation)
+
+    const searchInput = wrapper.get('[data-id="hilos-table-search"]')
+      .element as HTMLInputElement
+    expect(searchInput.value).toBe('moderation.')
+    // The cold unfiltered window `{}` arrived on mount and must not be rendered.
+    expect(wrapper.findAll('table [data-id^="hilos-table-row-"]')).toEqual([])
+    expect(wrapper.get('table').text()).not.toContain('site_name')
+    expect(windows.requests).toHaveLength(1)
+    expect(windows.requests[0]?.filter).toEqual({ search: 'moderation.' })
+    expect(replaceSearch).not.toHaveBeenCalled()
+
+    windows.answer()
+    await nextTick()
+
+    expect(searchInput.value).toBe('moderation.')
+    expect(
+      wrapper
+        .findAll('table [data-id^="hilos-table-row-"]')
+        .map((row) => row.attributes('data-id')),
+    ).toEqual([
+      'hilos-table-row-moderation.image.provider',
+      'hilos-table-row-moderation.text.provider',
+    ])
+    expect(wrapper.get('table').text()).not.toContain('site_name')
+    expect(replaceSearch).not.toHaveBeenCalled()
+
+    const clearButton = wrapper.get('[data-id="hilos-table-search-clear"]')
+    expect(clearButton.attributes('aria-label')).toBe('Clear search')
+    await clearButton.trigger('click')
+    await nextTick()
+
+    expect(replaceSearch).toHaveBeenCalledTimes(1)
+    expect(replaceSearch).toHaveBeenCalledWith('')
+    expect(windows.requests).toHaveLength(2)
+    expect(windows.requests[1]?.filter).toEqual({})
+
+    windows.answer()
+    await nextTick()
+
+    expect(searchInput.value).toBe('')
+    expect(wrapper.find('[data-id="hilos-table-search-clear"]').exists()).toBe(
+      false,
+    )
+    expect(
+      wrapper
+        .findAll('table [data-id^="hilos-table-row-"]')
+        .map((row) => row.attributes('data-id')),
+    ).toEqual([
+      'hilos-table-row-site_name',
+      'hilos-table-row-moderation.image.provider',
+      'hilos-table-row-moderation.text.provider',
+    ])
   })
 
   registerSettingsConfirmationCases({ expect, it, vi }, async (rows) => {

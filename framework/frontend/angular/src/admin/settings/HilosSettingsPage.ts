@@ -21,6 +21,7 @@ import {
   Component,
   computed,
   effect,
+  inject,
   input,
   signal,
   untracked,
@@ -51,6 +52,7 @@ import type {
 import {
   ConflictActions,
   ConflictHeader,
+  HILOS_ROUTER,
   HilosActionError,
   HilosActionReason,
   HilosAdminPage,
@@ -496,8 +498,10 @@ export class HilosSettingsPage {
     return this.hasCustom(row) ? null : row.resetDisabledReason
   }
 
+  private readonly router = inject(HILOS_ROUTER, { optional: true })
+
   protected readonly settings = computed(() =>
-    createHilosSettingsTable(this.context()),
+    createHilosSettingsTable(this.context(), this.router ?? undefined),
   )
   private readonly actions = computed(() =>
     createHilosSettingsActions(this.context()),

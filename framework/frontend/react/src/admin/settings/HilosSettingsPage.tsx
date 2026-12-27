@@ -17,7 +17,7 @@
 // closes on its `::success` reply (useTrackedAction, step 7.4); a failure surfaces
 // as a toast and leaves the dialog open with the entered value (toasts.md).
 // Bootstrap classes only (styling-rules.md).
-import { useEffect, useMemo, useState } from 'react'
+import { useContext, useEffect, useMemo, useState } from 'react'
 import {
   createSignal,
   HILOS_TABLE_ACTIONS_KEY,
@@ -50,6 +50,7 @@ import { HilosAdminPage } from '../../HilosAdminPage.js'
 import { HilosEditNotice } from '../../HilosEditNotice.js'
 import { useLookOnly } from '../../hilosLookOnly.js'
 import { HilosModal } from '../../HilosModal.js'
+import { HilosRouterContext } from '../../hilosRouterContext.js'
 import { HilosViewportTable } from '../../HilosViewportTable.js'
 import { LoadingButton } from '../../LoadingButton.js'
 import { useSignal } from '../../useSignal.js'
@@ -98,7 +99,11 @@ export function HilosSettingsPage({ context }: HilosSettingsPageProps) {
 
 function HilosSettingsContent({ context }: HilosSettingsPageProps) {
   const lookOnly = useLookOnly()
-  const settings = useMemo(() => createHilosSettingsTable(context), [context])
+  const router = useContext(HilosRouterContext)
+  const settings = useMemo(
+    () => createHilosSettingsTable(context, router ?? undefined),
+    [context, router],
+  )
   const actions = useMemo(() => createHilosSettingsActions(context), [context])
 
   // Edit dialog: one row's custom value (or a reset back to the catalog

@@ -296,7 +296,7 @@ describe('HilosProfileHead', () => {
     await head
       .get(`[data-id="hilos-page-tab-${HilosPages.PROFILE}"]`)
       .trigger('click')
-    expect(f.pushState).toHaveBeenCalledWith('/profile')
+    expect(f.pushState).toHaveBeenCalledWith('/profile', null)
     expect(f.router.currentRoute.get().page).toBe(HilosPages.PROFILE)
     expect(head.find('h1').exists()).toBe(false)
     f.answer()

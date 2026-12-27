@@ -589,6 +589,7 @@ const integrationsOverviewValues = [
 ]
 const integrationsServiceKeysValues = [
   'HILOS_INTEGRATIONS_SERVICE_KEYS_COPY',
+  'HILOS_MODEL_SERVICE_KEY_SETTINGS_SEARCH',
   'INTEGRATIONS_SERVICE_KEYS_DATA',
   'INTEGRATIONS_SERVICE_KEYS_TABLE',
   'INTEGRATIONS_SERVICE_KEY_SLOT',
@@ -599,6 +600,7 @@ const integrationsServiceKeysValues = [
   'SERVICE_KEY_SOURCE_FIELD',
   'createHilosIntegrationsServiceKeyActions',
   'createHilosIntegrationsServiceKeysTable',
+  'hilosServiceKeySectionSearch',
   'hilosServiceKeyValue',
   'integrationsServiceKeysDataSchema',
   'serviceKeyRowSchema',
@@ -1086,6 +1088,12 @@ describe('core public entries', () => {
     expectTypeOf<
       ReturnType<typeof import('@hilos/core/base').createHilosRouter>
     >().toEqualTypeOf<base.HilosRouter>()
+    expectTypeOf<
+      import('@hilos/core/base').HilosNavigationState
+    >().toEqualTypeOf<base.HilosNavigationState>()
+    expectTypeOf<
+      import('@hilos/core/admin/settings').HilosSettingsNavigation
+    >().toEqualTypeOf<settings.HilosSettingsNavigation>()
     expect(factory).toBeTypeOf('function')
   })
 

@@ -11,6 +11,7 @@ export {
   type SettingValueSource,
   type HilosSettingRow,
   type HilosSettingsContext,
+  type HilosSettingsNavigation,
   type HilosSettingsTable,
   type HilosSettingsActions,
 } from './hilosSettings.js'

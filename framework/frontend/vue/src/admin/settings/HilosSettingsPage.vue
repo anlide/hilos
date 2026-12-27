@@ -33,6 +33,7 @@ import { type Hideable, HilosPages } from '@hilos/core/base'
 import {
   computed,
   effectScope,
+  inject,
   onMounted,
   onScopeDispose,
   proxyRefs,
@@ -49,6 +50,7 @@ import HilosEditNotice from '../../HilosEditNotice.vue'
 import HilosModal from '../../HilosModal.vue'
 import HilosViewportTable from '../../HilosViewportTable.vue'
 import LoadingButton from '../../LoadingButton.vue'
+import { hilosRouterKey } from '../../hilosRouterKey.js'
 import { useSignal } from '../../useSignal.js'
 import { useTrackedAction } from '../../useTrackedAction.js'
 import HilosSettingValueCell from './HilosSettingValueCell.vue'
@@ -58,8 +60,10 @@ const props = defineProps<{
   context: HilosSettingsContext
 }>()
 
+const router = inject(hilosRouterKey, undefined)
+
 function bindContext(context: HilosSettingsContext) {
-  const settings = createHilosSettingsTable(context)
+  const settings = createHilosSettingsTable(context, router)
   const settingsTable = settings.controller
   const actions = createHilosSettingsActions(context)
   const editor = createHilosSettingEdit(settingsTable, actions)

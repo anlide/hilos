@@ -12,7 +12,7 @@ import { computed, inject } from 'vue'
 import { hilosRouterKey } from './hilosRouterKey.js'
 import { useSignal } from './useSignal.js'
 
-const props = defineProps<{ to: string }>()
+const props = defineProps<{ to: string; search?: string }>()
 
 const router = inject(hilosRouterKey, undefined)
 
@@ -39,7 +39,11 @@ function onClick(event: MouseEvent): void {
     return
   }
   event.preventDefault()
-  router.navigate(props.to)
+  if (props.search === undefined) {
+    router.navigate(props.to)
+  } else {
+    router.navigate(props.to, { search: props.search })
+  }
 }
 </script>
 

@@ -11,6 +11,7 @@ import {
   createHilosIntegrationsServiceKeyWindows,
   createHilosIntegrationsServiceKeysTable,
   HILOS_INTEGRATIONS_SERVICE_KEYS_COPY,
+  hilosServiceKeySectionSearch,
   hilosServiceKeyValue,
   SERVICE_KEY_LABEL_FIELD,
   SERVICE_KEY_SERVICE_FIELD,
@@ -84,7 +85,9 @@ interface ServiceKeysBinding {
           @if (row.sectionLabel !== null) {
             <div class="small" data-id="integrations-service-key-section">
               @if (sectionPath(row); as path) {
-                <a [hilosLink]="path">{{ row.sectionLabel }}</a>
+                <a [hilosLink]="path" [hilosLinkSearch]="sectionSearch(row)">{{
+                  row.sectionLabel
+                }}</a>
               } @else {
                 <span class="text-body-secondary">{{ row.sectionLabel }}</span>
               }
@@ -447,6 +450,10 @@ class HilosIntegrationsServiceKeys {
           row.sectionPage,
           row.sectionParams,
         )
+  }
+
+  protected sectionSearch(row: HilosServiceKeyRow): string | undefined {
+    return hilosServiceKeySectionSearch(row)
   }
 
   protected valueCell(row: HilosServiceKeyRow) {

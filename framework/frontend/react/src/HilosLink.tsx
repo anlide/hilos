@@ -20,6 +20,8 @@ export interface HilosLinkProps extends Omit<
 > {
   /** The target location pathname. */
   to: string
+  /** Optional table search text carried in browser history state. */
+  search?: string
   children?: ReactNode
 }
 
@@ -30,9 +32,15 @@ const NO_PATH = createSignal('')
 /**
  * An anchor that navigates in place through the provided {@link HilosRouter}.
  *
- * @param props The target path, link content, and pass-through anchor props.
+ * @param props The target path, optional navigation search, link content, and pass-through anchor props.
  */
-export function HilosLink({ to, children, onClick, ...rest }: HilosLinkProps) {
+export function HilosLink({
+  to,
+  search,
+  children,
+  onClick,
+  ...rest
+}: HilosLinkProps) {
   const router: HilosRouter | null = useContext(HilosRouterContext)
   const currentPath = useSignal(router?.currentPath ?? NO_PATH)
   const ariaCurrent = router && currentPath === to ? 'page' : undefined
@@ -53,7 +61,11 @@ export function HilosLink({ to, children, onClick, ...rest }: HilosLinkProps) {
       return
     }
     event.preventDefault()
-    router.navigate(to)
+    if (search === undefined) {
+      router.navigate(to)
+    } else {
+      router.navigate(to, { search })
+    }
   }
 
   return (

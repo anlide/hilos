@@ -2,9 +2,12 @@ import { describe, expect, it } from 'vitest'
 import {
   createHilosIntegrationsServiceKeyActions,
   createHilosIntegrationsServiceKeysTable,
+  HILOS_MODEL_SERVICE_KEY_SETTINGS_SEARCH,
+  hilosServiceKeySectionSearch,
   INTEGRATIONS_SERVICE_KEYS_DATA,
   integrationsServiceKeysDataSchema,
   serviceKeyRowSchema,
+  type HilosServiceKeyRow,
 } from '../../../src/admin/integrations/index.js'
 import { HilosConnection } from '../../../src/connection/HilosConnection.js'
 import {
@@ -103,6 +106,55 @@ describe('Integrations Service keys wire data', () => {
     ['route parameters sent as a list', { ...mailKey, sectionParams: [] }],
   ])('rejects a row with %s', (_description, row) => {
     expect(serviceKeyRowSchema.safeParse(row).success).toBe(false)
+  })
+})
+
+describe('hilosServiceKeySectionSearch', () => {
+  const settingsRow = (
+    code: string,
+    sectionPage: string | null = HilosPages.SETTINGS,
+  ): HilosServiceKeyRow => ({
+    ...outsideKey,
+    code,
+    sectionPage,
+    sectionLabel: sectionPage === HilosPages.SETTINGS ? 'Settings' : null,
+  })
+
+  it.each(['LLM_EXTERNAL_API_KEY', 'LLM_OPENAI_API_KEY', 'LLM_CLAUDE_API_KEY'])(
+    'returns moderation search for model key %s targeting Settings',
+    (code) => {
+      expect(HILOS_MODEL_SERVICE_KEY_SETTINGS_SEARCH).toBe('moderation.')
+      expect(hilosServiceKeySectionSearch(settingsRow(code))).toBe(
+        'moderation.',
+      )
+    },
+  )
+
+  it.each(['LLM_EXTERNAL_API_KEY', 'LLM_OPENAI_API_KEY', 'LLM_CLAUDE_API_KEY'])(
+    'returns undefined when model key %s does not target Settings',
+    (code) => {
+      expect(
+        hilosServiceKeySectionSearch(settingsRow(code, null)),
+      ).toBeUndefined()
+      expect(
+        hilosServiceKeySectionSearch(settingsRow(code, HilosPages.MODERATION)),
+      ).toBeUndefined()
+    },
+  )
+
+  it('returns undefined for other keys, including project keys targeting Settings', () => {
+    expect(
+      hilosServiceKeySectionSearch(settingsRow('PROJECT_SETTINGS_API_KEY')),
+    ).toBeUndefined()
+    expect(
+      hilosServiceKeySectionSearch(mailKey as HilosServiceKeyRow),
+    ).toBeUndefined()
+    expect(
+      hilosServiceKeySectionSearch(providerKey as HilosServiceKeyRow),
+    ).toBeUndefined()
+    expect(
+      hilosServiceKeySectionSearch(outsideKey as HilosServiceKeyRow),
+    ).toBeUndefined()
   })
 })
 

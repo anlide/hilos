@@ -3,6 +3,7 @@ import {
   createHilosIntegrationsServiceKeyWindows,
   createHilosIntegrationsServiceKeysTable,
   HILOS_INTEGRATIONS_SERVICE_KEYS_COPY,
+  hilosServiceKeySectionSearch,
   hilosServiceKeyValue,
   SERVICE_KEY_LABEL_FIELD,
   SERVICE_KEY_SERVICE_FIELD,
@@ -139,7 +140,12 @@ function ServiceKeysWindow({ window }: { window: ServiceKeysWindowBinding }) {
                     data-id="integrations-service-key-section"
                   >
                     {path ? (
-                      <HilosLink to={path}>{row.sectionLabel}</HilosLink>
+                      <HilosLink
+                        to={path}
+                        search={hilosServiceKeySectionSearch(row)}
+                      >
+                        {row.sectionLabel}
+                      </HilosLink>
                     ) : (
                       <span className="text-body-secondary">
                         {row.sectionLabel}

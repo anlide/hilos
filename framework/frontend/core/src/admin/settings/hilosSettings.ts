@@ -12,17 +12,22 @@
 // owns the rest.
 
 import { type Hideable } from '../../state/hiddenValue.js'
-import { type HilosConnection } from '../../connection/HilosConnection.js'
+import {
+  type HilosConnection,
+  type TableWindowContinuation,
+} from '../../connection/HilosConnection.js'
 import {
   ActionLifecycle,
   type ActionHandle,
 } from '../../connection/actionLifecycle.js'
 import { HilosPages } from '../../routing/hilosPages.js'
+import { type PageRouteMatch } from '../../routing/PageRouter.js'
 import {
   readHideableStringOrNull,
   readString,
 } from '../../state/fieldReaders.js'
 import { type ScopeManager } from '../../state/ScopeManager.js'
+import { subscribeSignal, type ReadonlySignal } from '../../state/signal.js'
 import { type TableRow } from '../../state/TableRowsStore.js'
 import { bindTableViewport } from '../../subscription/bindTableViewport.js'
 import {
@@ -129,6 +134,27 @@ export interface HilosSettingsContext {
   readonly scopes: ScopeManager
   /** The action lifecycle the add / update / delete / reset tracked actions dispatch over. */
   readonly actions: ActionLifecycle
+}
+
+/** Optional router slice that carries the Settings search query in history state. */
+export interface HilosSettingsNavigation {
+  /** Current matched route, used to scope history sync to the Settings page. */
+  readonly currentRoute?: ReadonlySignal<PageRouteMatch>
+  /** Search query carried by the active history entry. */
+  readonly currentSearch?: ReadonlySignal<string>
+  /**
+   * Update the current history entry's search query without re-subscribing.
+   *
+   * @param search The active Settings search text, or empty to clear it.
+   */
+  replaceSearch?(search: string): void
+  /**
+   * Listen for navigation leaving the current page so a departing Settings
+   * table releases its subscriptions before the next location is published.
+   *
+   * @param listener Called synchronously when navigation leaves the page.
+   */
+  onLeave?(listener: () => void): () => void
 }
 
 /** The settings mutation surface a settings view binds to. */
@@ -303,6 +329,82 @@ const SETTINGS_FRAME: HilosTableFrame = {
   },
 }
 
+function normalizeSettingsSearch(value: string | undefined): string {
+  return value !== undefined && value.trim() !== '' ? value : ''
+}
+
+function settingsSearchFilter(search: string): Record<string, unknown> {
+  return search === '' ? {} : { search }
+}
+
+function isSettingsRoute(
+  navigation: HilosSettingsNavigation | undefined,
+): boolean {
+  return (
+    navigation?.currentRoute === undefined ||
+    navigation.currentRoute.get().page === HilosPages.SETTINGS
+  )
+}
+
+/** Adapt a same-subscription continuation after this owner updated its history search. */
+class SettingsViewportController extends TableViewportController<HilosSettingRow> {
+  private restoring = false
+
+  constructor(
+    options: ConstructorParameters<
+      typeof TableViewportController<HilosSettingRow>
+    >[0],
+    private readonly navigation?: HilosSettingsNavigation,
+  ) {
+    super(options)
+  }
+
+  /** True while restoreWindow is adapting the opening filter before super.restoreWindow. */
+  get isRestoring(): boolean {
+    return this.restoring
+  }
+
+  /** Restore the original opening only when the retained search matches this route. */
+  override restoreWindow(continuation: TableWindowContinuation): void {
+    this.refuseInsideNotification('restoreWindow')
+    if (this.navigation === undefined) {
+      super.restoreWindow(continuation)
+      return
+    }
+    if (!isSettingsRoute(this.navigation)) return
+    if (this.navigation.currentSearch === undefined) {
+      super.restoreWindow(continuation)
+      return
+    }
+    const currentSearch =
+      typeof continuation.current.filter['search'] === 'string'
+        ? continuation.current.filter['search']
+        : ''
+    if (
+      currentSearch !==
+      normalizeSettingsSearch(this.navigation.currentSearch.get())
+    ) {
+      return
+    }
+
+    const seed = this.filter.get()
+    const openingSearch =
+      typeof continuation.opening.filter['search'] === 'string'
+        ? continuation.opening.filter['search']
+        : ''
+    this.restoring = true
+    try {
+      this.initializeFilter(settingsSearchFilter(openingSearch))
+      super.restoreWindow(continuation)
+      if (!this.windowControlsAvailable.get()) {
+        this.initializeFilter(seed)
+      }
+    } finally {
+      this.restoring = false
+    }
+  }
+}
+
 /**
  * The server-windowed controller for the Hilos settings table: search, sort, and
  * paging change the viewport descriptor sent over the connection, and the backend
@@ -312,37 +414,59 @@ const SETTINGS_FRAME: HilosTableFrame = {
  * `dispose` unbinds it (the view calls them on mount / unmount).
  *
  * @param context The project context (connection and scope stores).
+ * @param navigation Optional router slice for reading and updating history search.
  */
 export function createHilosSettingsTable(
   context: HilosSettingsContext,
+  navigation?: HilosSettingsNavigation,
 ): HilosSettingsTable {
-  const controller = new TableViewportController<HilosSettingRow>({
-    resolve: resolveHilosSettingRow,
-    sendViewport: (descriptor) =>
-      context.connection.sendTableViewport(
-        HilosPages.SETTINGS,
-        SETTINGS_TABLE,
-        descriptor,
+  const controller = new SettingsViewportController(
+    {
+      resolve: resolveHilosSettingRow,
+      sendViewport: (descriptor) =>
+        context.connection.sendTableViewport(
+          HilosPages.SETTINGS,
+          SETTINGS_TABLE,
+          descriptor,
+        ),
+      sendRendered: (rendered) =>
+        context.connection.sendTableRendered(
+          HilosPages.SETTINGS,
+          SETTINGS_TABLE,
+          rendered,
+        ),
+      sendFocus: (rowKey) =>
+        context.connection.sendTableRowFocus(
+          HilosPages.SETTINGS,
+          SETTINGS_TABLE,
+          rowKey,
+        ),
+      frame: SETTINGS_FRAME,
+    },
+    navigation,
+  )
+  const syncOpeningFilter = (): void => {
+    if (!isSettingsRoute(navigation)) return
+    controller.initializeFilter(
+      settingsSearchFilter(
+        normalizeSettingsSearch(navigation?.currentSearch?.get()),
       ),
-    sendRendered: (rendered) =>
-      context.connection.sendTableRendered(
-        HilosPages.SETTINGS,
-        SETTINGS_TABLE,
-        rendered,
-      ),
-    sendFocus: (rowKey) =>
-      context.connection.sendTableRowFocus(
-        HilosPages.SETTINGS,
-        SETTINGS_TABLE,
-        rowKey,
-      ),
-    frame: SETTINGS_FRAME,
-  })
+    )
+  }
+  syncOpeningFilter()
   const teardown: Array<() => void> = []
+  const dispose = (): void => {
+    for (const off of teardown.splice(0)) {
+      off()
+    }
+  }
 
   return {
     controller,
     start() {
+      if (teardown.length > 0) return
+      const scope = context.scopes.page()
+      syncOpeningFilter()
       teardown.push(
         bindTableViewport(
           context.connection,
@@ -351,12 +475,61 @@ export function createHilosSettingsTable(
           controller,
         ),
       )
-    },
-    dispose() {
-      for (const off of teardown.splice(0)) {
-        off()
+      if (navigation === undefined) return
+      if (context.scopes.page() !== scope) {
+        dispose()
+        return
+      }
+      const isActive = (): boolean =>
+        context.scopes.page() === scope && isSettingsRoute(navigation)
+
+      teardown.push(
+        subscribeSignal(controller.search, () => {
+          if (
+            controller.isRestoring ||
+            !controller.windowControlsAvailable.get() ||
+            !isActive()
+          ) {
+            return
+          }
+          const current = controller.search.get()
+          if (
+            navigation.currentSearch === undefined ||
+            normalizeSettingsSearch(navigation.currentSearch.get()) !== current
+          ) {
+            navigation.replaceSearch?.(current)
+          }
+        }),
+      )
+      if (navigation.currentSearch !== undefined) {
+        const currentSearch = navigation.currentSearch
+        teardown.push(
+          subscribeSignal(currentSearch, () => {
+            if (!isActive()) return
+            const next = normalizeSettingsSearch(currentSearch.get())
+            if (next === controller.search.get()) return
+            if (!controller.windowControlsAvailable.get()) {
+              controller.initializeFilter(settingsSearchFilter(next))
+            } else {
+              controller.setSearch(next)
+            }
+          }),
+        )
+      }
+      teardown.push(
+        subscribeSignal({ get: () => context.scopes.page() }, (current) => {
+          if (current !== scope) dispose()
+        }),
+      )
+      if (navigation.onLeave !== undefined) {
+        teardown.push(
+          navigation.onLeave(() => {
+            dispose()
+          }),
+        )
       }
     },
+    dispose,
   }
 }
 

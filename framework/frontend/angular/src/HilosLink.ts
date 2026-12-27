@@ -40,6 +40,9 @@ export class HilosLink {
    */
   readonly hilosLinkCurrent = input<'page' | null | undefined>(undefined)
 
+  /** Optional table search text carried in browser history state. */
+  readonly hilosLinkSearch = input<string | undefined>(undefined)
+
   private readonly router = inject(HILOS_ROUTER, { optional: true })
 
   // Unless the caller decided, mark the anchor aria-current="page" when it
@@ -79,6 +82,11 @@ export class HilosLink {
       return
     }
     event.preventDefault()
-    this.router.navigate(this.hilosLink())
+    const search = this.hilosLinkSearch()
+    if (search === undefined) {
+      this.router.navigate(this.hilosLink())
+    } else {
+      this.router.navigate(this.hilosLink(), { search })
+    }
   }
 }

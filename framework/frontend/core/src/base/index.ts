@@ -1256,6 +1256,7 @@ export {
 export {
   createHilosRouter,
   browserNavigationEnvironment,
+  type HilosNavigationState,
   type HilosRouter,
   type NavigablePages,
   type NavigationEnvironment,

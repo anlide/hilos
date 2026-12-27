@@ -1,3 +1,4 @@
+import type { Page } from '@playwright/test'
 import { expect, test as base } from '../test.js'
 
 import {
@@ -7,6 +8,7 @@ import {
   cleanupFixtures,
   clickSubmit,
   dismissToasts,
+  expectPageReady,
   expectServiceKeySource,
   expectTableTotal,
   gotoPage,
@@ -17,6 +19,8 @@ import {
   serviceKeyRow,
   showAnnouncedRows,
   shownByTestId,
+  tableRowKeys,
+  tableTotal,
   typeInto,
   watchClientDocument,
   watchSocketFrames,
@@ -395,5 +399,412 @@ test('sets, replaces and resets the OpenAI-compatible key on the live row', asyn
   await test.step('confirm reset and see the original source', async () => {
     await reset()
     overridePending = false
+  })
+})
+
+/**
+ * Observe the first Settings table rows painted after an in-place navigation
+ * to `/hilos/settings`, ignoring any departing page rows still leaving the DOM.
+ *
+ * @param page The page navigating to Settings.
+ */
+async function observeSettingsFirstRows(page: Page) {
+  const handle = await page.evaluateHandle(() => {
+    let firstWindowKeys: string[] | null = null
+    const seenOutsideModeration: string[] = []
+    const record = () => {
+      if (window.location.pathname !== '/hilos/settings') return
+      const heading = document.querySelector('h1')?.textContent?.trim()
+      if (heading !== 'Settings') return
+      const rows = [
+        ...document.querySelectorAll(
+          'tbody tr[data-id^="hilos-table-row-"]:not([data-id^="hilos-table-row-detail-"])',
+        ),
+      ]
+        .filter(
+          (element) =>
+            element.closest('[data-id="hilos-page-departure"]') === null &&
+            element.querySelector('[data-id^="integrations-service-key-"]') ===
+              null,
+        )
+        .map((element) =>
+          (element.getAttribute('data-id') ?? '').slice(
+            'hilos-table-row-'.length,
+          ),
+        )
+      if (rows.length === 0) return
+      if (firstWindowKeys === null) {
+        firstWindowKeys = rows
+      }
+      for (const key of rows) {
+        if (
+          !key.startsWith('moderation.') &&
+          !seenOutsideModeration.includes(key)
+        ) {
+          seenOutsideModeration.push(key)
+        }
+      }
+    }
+    const observer = new MutationObserver(record)
+    observer.observe(document.body, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ['data-id'],
+    })
+    record()
+    return {
+      read: () => ({ firstWindowKeys, seenOutsideModeration }),
+      stop: () => observer.disconnect(),
+    }
+  })
+
+  return {
+    read: () => handle.evaluate((watch) => watch.read()),
+    dispose: async () => {
+      await handle.evaluate((watch) => watch.stop())
+      await handle.dispose()
+    },
+  }
+}
+
+test('opens Settings filtered to moderation from model service keys without changing the URL', async ({
+  page,
+  cleanup,
+}) => {
+  const settingsPath = resolveHilosPath(HilosPages.SETTINGS)
+  const dashboardPath = resolveHilosPath(HilosPages.DASHBOARD)
+  const modelServiceKeys = [
+    'LLM_CLAUDE_API_KEY',
+    'LLM_OPENAI_API_KEY',
+    'LLM_EXTERNAL_API_KEY',
+  ] as const
+  const expectedModerationKeys = [
+    'moderation.check_timeout_sec',
+    'moderation.image.external_url',
+    'moderation.image.model',
+    'moderation.image.provider',
+    'moderation.image.timeout_sec',
+    'moderation.image.url',
+    'moderation.text.external_url',
+    'moderation.text.model',
+    'moderation.text.provider',
+    'moderation.text.timeout_sec',
+    'moderation.text.url',
+  ] as const
+  const expectedImageModerationKeys = [
+    'moderation.image.external_url',
+    'moderation.image.model',
+    'moderation.image.provider',
+    'moderation.image.timeout_sec',
+    'moderation.image.url',
+  ] as const
+  const secret = 'polls-model-link-secret'
+  const observedSecrets = ['stand-github-secret', secret]
+  const containsSecret = (text: string) =>
+    observedSecrets.some((value) => text.includes(value))
+
+  let incomingFrames = 0
+  let secretInIncomingFrame = false
+  const wire = watchSocketFrames(page, ({ raw }) => {
+    if (raw === undefined) return
+    incomingFrames++
+    secretInIncomingFrame ||= containsSecret(raw)
+  })
+  cleanup.defer(() => wire.stop())
+
+  const expectModerationWindow = async (
+    targetPage: Page,
+    query: string,
+    expectedKeys: readonly string[],
+    requiredVisibleKeys: readonly string[],
+  ) => {
+    await expect(targetPage).toHaveURL('/hilos/settings')
+    await expectPageReady(expect, targetPage)
+    await expect(targetPage.getByRole('heading', { level: 1 })).toHaveText(
+      'Settings',
+    )
+    await expect(targetPage.getByTestId('hilos-table-search')).toHaveValue(
+      query,
+    )
+    await expectTableTotal(expect, targetPage, expectedKeys.length)
+    await expect
+      .poll(async () => {
+        const keys = await tableRowKeys(targetPage)
+        return (
+          keys.length > 0 &&
+          keys.every((key) => expectedKeys.includes(key)) &&
+          requiredVisibleKeys.every((key) => keys.includes(key))
+        )
+      })
+      .toBe(true)
+    expect(await targetPage.evaluate(() => window.history.state)).toEqual({
+      search: query,
+    })
+  }
+
+  const expectFullSettingsWindow = async (
+    targetPage: Page,
+    expectedTotal: number,
+  ) => {
+    await expect(targetPage).toHaveURL('/hilos/settings')
+    await expectPageReady(expect, targetPage)
+    await expect(targetPage.getByRole('heading', { level: 1 })).toHaveText(
+      'Settings',
+    )
+    await expect(targetPage.getByTestId('hilos-table-search')).toHaveValue('')
+    await expect(
+      targetPage.getByTestId('hilos-table-search-clear'),
+    ).toHaveCount(0)
+    await expectTableTotal(expect, targetPage, expectedTotal)
+    await expect
+      .poll(async () =>
+        (await tableRowKeys(targetPage)).some(
+          (key) => !key.startsWith('moderation.'),
+        ),
+      )
+      .toBe(true)
+    expect(await targetPage.evaluate(() => window.history.state)).toBeNull()
+  }
+
+  await grantAdminToSelf(expect, page)
+
+  let fullTotal = 0
+  await test.step('direct entry and admin navigation open the full Settings catalog with empty search', async () => {
+    await gotoPage(expect, page, settingsPath)
+    await expect(page).toHaveURL('/hilos/settings')
+    await expect(page.getByRole('heading', { level: 1 })).toHaveText('Settings')
+    await expect(page.getByTestId('hilos-table-search')).toHaveValue('')
+    expect(await page.evaluate(() => window.history.state)).toBeNull()
+    fullTotal = await tableTotal(expect, page)
+    expect(fullTotal).toBeGreaterThan(expectedModerationKeys.length)
+    await expect
+      .poll(async () =>
+        (await tableRowKeys(page)).some(
+          (key) => !key.startsWith('moderation.'),
+        ),
+      )
+      .toBe(true)
+
+    await page.getByTestId('hilos-breadcrumb-hilos').click()
+    await expect(page).toHaveURL(dashboardPath)
+    await expectPageReady(expect, page)
+    await page.getByTestId(`dashboard-card-${HilosPages.SETTINGS}`).click()
+    await expectFullSettingsWindow(page, fullTotal)
+  })
+
+  const externalCode = 'LLM_EXTERNAL_API_KEY'
+  const modal = page.getByTestId('modal')
+  const keyboard = await page.context().newCDPSession(page)
+  cleanup.defer(() => keyboard.detach())
+  const resetExternalKey = async () => {
+    await dismissToasts(page)
+    await serviceKeyRow(page, externalCode)
+      .getByTestId('integrations-service-key-reset')
+      .click()
+    await clickSubmit(
+      expect,
+      modal.getByTestId('integrations-service-key-reset-confirm'),
+    )
+    await expect(modal).toHaveCount(0)
+    await expectServiceKeySource(expect, page, externalCode, 'Not set')
+  }
+
+  let overridePending = false
+  cleanup.defer(async () => {
+    if (!overridePending) return
+    await gotoPage(expect, page, SERVICE_KEYS_PATH)
+    const source = serviceKeyRow(page, externalCode).getByTestId(
+      'integrations-service-key-source',
+    )
+    await expect(source).toHaveText(/^\s*(Not set|Set here)\s*$/)
+    if ((await source.textContent())?.trim() === 'Set here') {
+      await resetExternalKey()
+    }
+  })
+
+  await test.step('sets a model key secret so leak checks cover a stored value', async () => {
+    await gotoPage(expect, page, SERVICE_KEYS_PATH)
+    await expectServiceKeySource(expect, page, externalCode, 'Not set')
+    await serviceKeyRow(page, externalCode)
+      .getByTestId('integrations-service-key-set')
+      .click()
+    const input = modal.getByTestId('integrations-service-key-input')
+    await expect
+      .poll(async () => (await input.inputValue()) === '', {
+        message: 'the model key editor opens with an empty draft',
+      })
+      .toBe(true)
+    await input.focus()
+    await keyboard.send('Input.insertText', { text: secret })
+    overridePending = true
+    await clickSubmit(
+      expect,
+      modal.getByTestId('integrations-service-key-submit'),
+    )
+    await expect(modal).toHaveCount(0)
+    await expectServiceKeySource(expect, page, externalCode, 'Set here')
+  })
+
+  const requiredModerationVisibleKeys = [
+    'moderation.text.provider',
+    'moderation.text.model',
+    'moderation.image.provider',
+    'moderation.image.model',
+  ] as const
+
+  const framesBeforeNavigation = incomingFrames
+
+  await test.step('each model service key opens Settings in place with moderation. from the first shown window', async () => {
+    const document = await watchClientDocument(page)
+    try {
+      for (const [index, code] of modelServiceKeys.entries()) {
+        const link = serviceKeyRow(page, code)
+          .getByTestId('integrations-service-key-section')
+          .getByRole('link', { name: 'Settings' })
+        await expect(link).toHaveAttribute('href', '/hilos/settings')
+
+        const firstRows = await observeSettingsFirstRows(page)
+        try {
+          await link.click()
+          await expectModerationWindow(
+            page,
+            'moderation.',
+            expectedModerationKeys,
+            requiredModerationVisibleKeys,
+          )
+          const observed = await firstRows.read()
+          expect(
+            observed.firstWindowKeys,
+            `${code} painted a Settings window`,
+          ).not.toBeNull()
+          expect(
+            observed.firstWindowKeys?.every((key) =>
+              key.startsWith('moderation.'),
+            ),
+            `${code} first shown window contains only moderation settings`,
+          ).toBe(true)
+          expect(
+            observed.seenOutsideModeration,
+            `${code} never painted non-moderation settings`,
+          ).toEqual([])
+        } finally {
+          await firstRows.dispose()
+        }
+
+        await document.unchanged()
+        expect(
+          containsSecret(await page.content()),
+          `secret in DOM after ${code} link`,
+        ).toBe(false)
+
+        if (index < modelServiceKeys.length - 1) {
+          await page.goBack()
+          await expect(page).toHaveURL(SERVICE_KEYS_PATH)
+          await expectPageReady(expect, page)
+          await expect(serviceKeyRow(page, code)).toBeVisible()
+          await document.unchanged()
+        }
+      }
+    } finally {
+      await document.dispose()
+    }
+  })
+
+  await test.step('keeps moderation. across reload and browser Back navigation', async () => {
+    await page.reload()
+    await expectModerationWindow(
+      page,
+      'moderation.',
+      expectedModerationKeys,
+      requiredModerationVisibleKeys,
+    )
+
+    await page.getByTestId('hilos-breadcrumb-hilos').click()
+    await expect(page).toHaveURL(dashboardPath)
+    await expectPageReady(expect, page)
+
+    await page.goBack()
+    await expectModerationWindow(
+      page,
+      'moderation.',
+      expectedModerationKeys,
+      requiredModerationVisibleKeys,
+    )
+  })
+
+  await test.step('editing and clearing the search persist across reload and Back', async () => {
+    await typeInto(page.getByTestId('hilos-table-search'), 'moderation.image.')
+    await expectModerationWindow(
+      page,
+      'moderation.image.',
+      expectedImageModerationKeys,
+      expectedImageModerationKeys,
+    )
+
+    await page.reload()
+    await expectModerationWindow(
+      page,
+      'moderation.image.',
+      expectedImageModerationKeys,
+      expectedImageModerationKeys,
+    )
+
+    await page.getByTestId('hilos-breadcrumb-hilos').click()
+    await expect(page).toHaveURL(dashboardPath)
+    await expectPageReady(expect, page)
+
+    await page.goBack()
+    await expectModerationWindow(
+      page,
+      'moderation.image.',
+      expectedImageModerationKeys,
+      expectedImageModerationKeys,
+    )
+
+    await page.getByTestId('hilos-table-search-clear').click()
+    await expectFullSettingsWindow(page, fullTotal)
+
+    await page.reload()
+    await expectFullSettingsWindow(page, fullTotal)
+
+    await page.getByTestId('hilos-breadcrumb-hilos').click()
+    await expect(page).toHaveURL(dashboardPath)
+    await expectPageReady(expect, page)
+
+    await page.goBack()
+    await expectFullSettingsWindow(page, fullTotal)
+  })
+
+  await test.step('opening a model key Settings link in a new tab shows the full catalog with empty search', async () => {
+    await gotoPage(expect, page, SERVICE_KEYS_PATH)
+    const link = serviceKeyRow(page, 'LLM_CLAUDE_API_KEY')
+      .getByTestId('integrations-service-key-section')
+      .getByRole('link', { name: 'Settings' })
+    await expect(link).toHaveAttribute('href', '/hilos/settings')
+
+    const [newTab] = await Promise.all([
+      page.context().waitForEvent('page'),
+      link.click({ modifiers: ['Control'] }),
+    ])
+    try {
+      await expectFullSettingsWindow(newTab, fullTotal)
+      expect(
+        containsSecret(await newTab.content()),
+        'secret in new tab DOM',
+      ).toBe(false)
+    } finally {
+      await newTab.close()
+    }
+  })
+
+  await test.step('resets the model key and confirms no secrets leaked on wire or DOM', async () => {
+    await resetExternalKey()
+    overridePending = false
+    expect(incomingFrames).toBeGreaterThan(framesBeforeNavigation)
+    expect(secretInIncomingFrame, 'secret in incoming WebSocket frames').toBe(
+      false,
+    )
+    expect(containsSecret(await page.content()), 'secret in DOM').toBe(false)
   })
 })

@@ -333,7 +333,7 @@ describe('HilosProfileHead under StrictMode', () => {
       byId(`hilos-page-tab-${PROJECT_PAGE}`)?.getAttribute('aria-current'),
     ).toBe('page')
     fireEvent.click(screen.getByRole('link', { name: 'Overview' }))
-    expect(f.pushState).toHaveBeenCalledWith('/profile')
+    expect(f.pushState).toHaveBeenCalledWith('/profile', null)
     expect(f.router.currentRoute.get().page).toBe(HilosPages.PROFILE)
     expect(screen.queryByRole('heading', { level: 1 })).toBeNull()
     f.answer()

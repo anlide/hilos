@@ -334,7 +334,7 @@ describe('HilosProfileHead', () => {
 
     byId(`hilos-page-tab-${HilosPages.PROFILE}`)!.click()
     update()
-    expect(f.pushState).toHaveBeenCalledWith('/profile')
+    expect(f.pushState).toHaveBeenCalledWith('/profile', null)
     expect(f.router.currentRoute.get().page).toBe(HilosPages.PROFILE)
     expect(pageHeading()).toBeNull()
     f.answer()

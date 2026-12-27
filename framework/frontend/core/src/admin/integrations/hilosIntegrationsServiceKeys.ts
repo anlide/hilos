@@ -198,6 +198,30 @@ export function hilosServiceKeyValue(
   }
 }
 
+/** Settings search query prefilled when following a model service key to Settings. */
+export const HILOS_MODEL_SERVICE_KEY_SETTINGS_SEARCH = 'moderation.'
+
+const MODEL_SERVICE_KEY_CODES: ReadonlySet<string> = new Set([
+  'LLM_EXTERNAL_API_KEY',
+  'LLM_OPENAI_API_KEY',
+  'LLM_CLAUDE_API_KEY',
+])
+
+/**
+ * Return the opening Settings search query for a model service key, or
+ * undefined for every other service key.
+ *
+ * @param row The validated service-key row.
+ */
+export function hilosServiceKeySectionSearch(
+  row: HilosServiceKeyRow,
+): string | undefined {
+  return row.sectionPage === HilosPages.SETTINGS &&
+    MODEL_SERVICE_KEY_CODES.has(row.code)
+    ? HILOS_MODEL_SERVICE_KEY_SETTINGS_SEARCH
+    : undefined
+}
+
 /** Project scopes, connection, and action lifecycle for the Service keys tab. */
 export interface HilosIntegrationsServiceKeysContext {
   readonly scopes: ScopeManager

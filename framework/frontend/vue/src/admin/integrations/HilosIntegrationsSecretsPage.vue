@@ -3,6 +3,7 @@ import {
   createHilosIntegrationsServiceKeyWindows,
   createHilosIntegrationsServiceKeysTable,
   HILOS_INTEGRATIONS_SERVICE_KEYS_COPY,
+  hilosServiceKeySectionSearch,
   hilosServiceKeyValue,
   type HilosIntegrationsServiceKeysContext,
   type HilosServiceKeyRow,
@@ -147,7 +148,13 @@ function valueCell(row: HilosServiceKeyRow) {
           data-id="integrations-service-key-section"
         >
           <template v-for="path in [sectionPath(row)]" :key="path ?? 'none'">
-            <HilosLink v-if="path" :to="path">{{ row.sectionLabel }}</HilosLink>
+            <HilosLink
+              v-if="path"
+              :to="path"
+              :search="hilosServiceKeySectionSearch(row)"
+            >
+              {{ row.sectionLabel }}
+            </HilosLink>
             <span v-else class="text-body-secondary">
               {{ row.sectionLabel }}
             </span>

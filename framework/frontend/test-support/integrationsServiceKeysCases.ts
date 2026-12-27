@@ -113,7 +113,12 @@ export function registerIntegrationsServiceKeysCases(
 
     async function open(
       rows: readonly HilosServiceKeyRow[],
-      { viewer = false, sectionMounted = true, daemonMounted = true } = {},
+      {
+        viewer = false,
+        sectionMounted = true,
+        daemonMounted = true,
+        settingsMounted = false,
+      } = {},
     ) {
       const backend = serviceKeysBackend(viewer)
       releases.push(backend.dispose)
@@ -127,6 +132,7 @@ export function registerIntegrationsServiceKeysCases(
         ...(daemonMounted
           ? { [HilosPages.DAEMON_ENV_MISMATCH]: () => null }
           : {}),
+        ...(settingsMounted ? { [HilosPages.SETTINGS]: () => null } : {}),
       })
       backend.answer(rows)
       const view = await mount(backend)
@@ -235,6 +241,97 @@ export function registerIntegrationsServiceKeysCases(
             params: { providerId: 'google' },
           })
         }
+      },
+    )
+
+    it.each([
+      {
+        code: 'LLM_CLAUDE_API_KEY',
+        label: 'Claude API key',
+        service: 'Anthropic Claude',
+      },
+      {
+        code: 'LLM_OPENAI_API_KEY',
+        label: 'OpenAI API key',
+        service: 'OpenAI',
+      },
+      {
+        code: 'LLM_EXTERNAL_API_KEY',
+        label: 'External model API key',
+        service: 'External model',
+      },
+    ] as const)(
+      'opens Settings with moderation search from model key $code without changing href',
+      async ({ code, label, service }) => {
+        const modelKey: HilosServiceKeyRow = {
+          code,
+          label,
+          service,
+          sectionPage: HilosPages.SETTINGS,
+          sectionParams: {},
+          sectionLabel: 'Settings',
+          section: HilosPages.SETTINGS,
+          source: 'env',
+          settable: true,
+        }
+        const { root, run, backend } = await open([modelKey], {
+          settingsMounted: true,
+        })
+        const navigate = vi.spyOn(backend.router, 'navigate')
+        const link = getByRole(row(root, code)!, 'link', { name: 'Settings' })
+        expect(link.getAttribute('href')).toBe('/hilos/settings')
+        expect(link.hasAttribute('search')).toBe(false)
+
+        await run(() => link.click())
+        expect(navigate.mock.calls).toStrictEqual([
+          ['/hilos/settings', { search: 'moderation.' }],
+        ])
+        expect(backend.router.currentPath.get()).toBe('/hilos/settings')
+        expect(backend.router.currentSearch?.get()).toBe('moderation.')
+      },
+    )
+
+    it.each([
+      {
+        name: 'ordinary key pointing to another section',
+        key: providerKey,
+        expectedHref: resolveHilosPath(HilosPages.SECURITY_OAUTH_PROVIDER, {
+          providerId: 'google',
+        })!,
+      },
+      {
+        name: 'project key pointing to Settings',
+        key: {
+          code: 'CUSTOM_PROJECT_KEY',
+          label: 'Custom project key',
+          service: 'Custom project service',
+          sectionPage: HilosPages.SETTINGS,
+          sectionParams: {},
+          sectionLabel: 'Settings',
+          section: HilosPages.SETTINGS,
+          source: 'env',
+          settable: true,
+        } satisfies HilosServiceKeyRow,
+        expectedHref: '/hilos/settings',
+      },
+    ])(
+      'navigates without search state for $name',
+      async ({ key, expectedHref }) => {
+        const { root, run, backend } = await open([key], {
+          sectionMounted: true,
+          settingsMounted: true,
+        })
+        const navigate = vi.spyOn(backend.router, 'navigate')
+        const link = getByRole(row(root, key.code)!, 'link', {
+          name: key.sectionLabel!,
+        })
+        expect(link.getAttribute('href')).toBe(expectedHref)
+        expect(link.hasAttribute('search')).toBe(false)
+
+        await run(() => link.click())
+        expect(navigate.mock.calls).toStrictEqual([[expectedHref]])
+        expect(backend.router.currentPath.get()).toBe(expectedHref)
+        expect(backend.router.currentSearch?.get()).toBe('')
       },
     )
 

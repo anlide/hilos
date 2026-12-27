@@ -12,16 +12,16 @@ import { HilosRouterContext } from '../src/hilosRouterContext.js'
 
 /** Rebuild anchor props so an earlier caller override cannot survive update. */
 async function mountLink(input: LinkInput): Promise<LinkView> {
-  const router = createLinkRouter()
+  const { router, navigations } = createLinkRouter()
   const host = document.body.appendChild(document.createElement('div'))
   const root = createRoot(host)
-  function draw({ to, current }: LinkInput): void {
+  function draw({ to, current, search }: LinkInput): void {
     const attrs =
       current === undefined ? {} : { 'aria-current': current ?? undefined }
     act(() =>
       root.render(
         <HilosRouterContext.Provider value={router}>
-          <HilosLink to={to} {...attrs}>
+          <HilosLink to={to} search={search} {...attrs}>
             Billing
           </HilosLink>
         </HilosRouterContext.Provider>,
@@ -32,6 +32,7 @@ async function mountLink(input: LinkInput): Promise<LinkView> {
     draw(input)
     return {
       root: host,
+      navigations,
       async update(value) {
         draw(value)
       },

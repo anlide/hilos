@@ -1,7 +1,9 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 
 import {
+  browserNavigationEnvironment,
   createHilosRouter,
+  type HilosNavigationState,
   type NavigablePages,
   type NavigationEnvironment,
 } from '../../src/routing/HilosRouter.js'
@@ -1354,5 +1356,379 @@ describe('createHilosRouter', () => {
     expect(pushCount()).toBe(0)
     expect(replaceCount()).toBe(5)
     expect(calls.length).toBe(afterStart + 2)
+  })
+})
+
+describe('navigation history state', () => {
+  const settingsRouter = createPageRouter(HILOS_ROUTE_DECLARATIONS)
+
+  function statefulEnvironment(initialPath: string, initialState?: unknown) {
+    let pathname = initialPath
+    let currentState: unknown = initialState ?? null
+    let popListener: (() => void) | null = null
+    const pushed: Array<{
+      pathname: string
+      state: HilosNavigationState | null | undefined
+    }> = []
+    const replaced: Array<{
+      pathname: string
+      state: HilosNavigationState | null | undefined
+    }> = []
+
+    const env: NavigationEnvironment = {
+      pathname: () => pathname,
+      state: () => currentState,
+      pushState: (next, state) => {
+        pathname = next
+        currentState = state ?? null
+        pushed.push({ pathname: next, state })
+      },
+      replaceState: (next, state) => {
+        pathname = next
+        currentState = state ?? null
+        replaced.push({ pathname: next, state })
+      },
+      onPopState: (listener) => {
+        popListener = listener
+        return () => {
+          popListener = null
+        }
+      },
+    }
+
+    return {
+      env,
+      pushed,
+      replaced,
+      pop: (nextPath: string, nextState: unknown = null) => {
+        pathname = nextPath
+        currentState = nextState
+        popListener?.()
+      },
+      setRawState: (nextState: unknown) => {
+        currentState = nextState
+      },
+    }
+  }
+
+  it('pushes normalized search state on navigate and strips blank or foreign fields', () => {
+    const { env, pushed } = statefulEnvironment('/hilos/integrations/secrets')
+    const { pages, calls } = fakePages()
+    const navigator = createHilosRouter(settingsRouter, pages, env)
+    navigator.start()
+
+    expect(navigator.currentSearch?.get()).toBe('')
+
+    navigator.navigate('/hilos/settings', {
+      search: 'moderation.',
+      token: 'hidden',
+    } as HilosNavigationState)
+
+    expect(env.pathname()).toBe('/hilos/settings')
+    expect(env.state?.()).toEqual({ search: 'moderation.' })
+    expect(pushed.at(-1)).toEqual({
+      pathname: '/hilos/settings',
+      state: { search: 'moderation.' },
+    })
+    expect(navigator.currentSearch?.get()).toBe('moderation.')
+    expect(calls.at(-1)).toEqual({ page: HilosPages.SETTINGS, params: {} })
+
+    navigator.navigate('/hilos/settings', { search: '   ' })
+    expect(env.state?.()).toBeNull()
+    expect(pushed.at(-1)).toEqual({ pathname: '/hilos/settings', state: null })
+    expect(navigator.currentSearch?.get()).toBe('')
+
+    navigator.navigate('/hilos/settings', { search: '' })
+    expect(env.state?.()).toBeNull()
+    expect(navigator.currentSearch?.get()).toBe('')
+
+    navigator.navigate('/hilos/settings', {
+      search: ' moderation. ',
+    })
+    expect(env.state?.()).toEqual({ search: ' moderation. ' })
+    expect(navigator.currentSearch?.get()).toBe(' moderation. ')
+    navigator.stop()
+  })
+
+  it('restores normalized search state at construction and start and drops invalid shapes', () => {
+    const { env, setRawState } = statefulEnvironment('/hilos/settings', {
+      search: 'moderation.',
+      extra: 'ignored',
+    })
+    const { pages } = fakePages()
+    const navigator = createHilosRouter(settingsRouter, pages, env)
+
+    expect(navigator.currentSearch?.get()).toBe('moderation.')
+
+    setRawState({ search: 'auth.', extra: 'ignored' })
+    navigator.start()
+    expect(navigator.currentSearch?.get()).toBe('auth.')
+    navigator.stop()
+
+    const invalidStates: readonly unknown[] = [
+      null,
+      undefined,
+      'moderation.',
+      42,
+      ['moderation.'],
+      Object.assign([], { search: 'moderation.' }),
+      Object.create({ search: 'moderation.' }),
+      {},
+      { search: '' },
+      { search: '   ' },
+      { search: 123 },
+      { other: 'moderation.' },
+    ]
+    for (const invalid of invalidStates) {
+      const invalidEnv = statefulEnvironment('/hilos/settings', invalid)
+      const invalidNav = createHilosRouter(
+        settingsRouter,
+        fakePages().pages,
+        invalidEnv.env,
+      )
+      expect(invalidNav.currentSearch?.get()).toBe('')
+      invalidNav.start()
+      expect(invalidNav.currentSearch?.get()).toBe('')
+      invalidNav.stop()
+    }
+  })
+
+  it('updates and clears search via replaceSearch without leaving or re-subscribing', () => {
+    const { env, pushed, replaced } = statefulEnvironment('/hilos/settings', {
+      search: 'moderation.',
+    })
+    const { pages, calls } = fakePages()
+    const navigator = createHilosRouter(settingsRouter, pages, env)
+    navigator.start()
+    let departures = 0
+    navigator.onLeave(() => {
+      departures += 1
+    })
+    const subscribesBefore = calls.length
+
+    navigator.replaceSearch?.('moderation.')
+    expect(replaced).toEqual([])
+
+    navigator.replaceSearch?.('auth.')
+    expect(replaced).toEqual([
+      { pathname: '/hilos/settings', state: { search: 'auth.' } },
+    ])
+    expect(navigator.currentSearch?.get()).toBe('auth.')
+    expect(env.state?.()).toEqual({ search: 'auth.' })
+
+    navigator.replaceSearch?.('   ')
+    expect(replaced).toEqual([
+      { pathname: '/hilos/settings', state: { search: 'auth.' } },
+      { pathname: '/hilos/settings', state: null },
+    ])
+    expect(navigator.currentSearch?.get()).toBe('')
+    expect(env.state?.()).toBeNull()
+
+    navigator.replaceSearch?.('')
+    expect(replaced).toHaveLength(2)
+    expect(pushed).toEqual([])
+    expect(departures).toBe(0)
+    expect(calls).toHaveLength(subscribesBefore)
+    navigator.stop()
+  })
+
+  it('re-applies on popstate when history search changes on the same path and ignores fragment-only pops', () => {
+    const { env, pop } = statefulEnvironment('/hilos/settings', {
+      search: 'moderation.',
+    })
+    const { pages, calls } = fakePages()
+    const navigator = createHilosRouter(settingsRouter, pages, env)
+    navigator.start()
+    let departures = 0
+    navigator.onLeave(() => {
+      departures += 1
+    })
+
+    // Same path and same normalized state (fragment navigation): no leave or re-subscribe.
+    pop('/hilos/settings', { search: 'moderation.', ignored: true })
+    expect(departures).toBe(0)
+    expect(calls).toHaveLength(1)
+
+    // Same path with cleared state: re-applies and updates currentSearch.
+    pop('/hilos/settings', null)
+    expect(departures).toBe(1)
+    expect(calls).toHaveLength(2)
+    expect(navigator.currentSearch?.get()).toBe('')
+
+    // Same path returning to search state: re-applies again.
+    pop('/hilos/settings', { search: 'moderation.' })
+    expect(departures).toBe(2)
+    expect(calls).toHaveLength(3)
+    expect(navigator.currentSearch?.get()).toBe('moderation.')
+
+    // Different search on the same path: re-applies.
+    pop('/hilos/settings', { search: 'auth.' })
+    expect(departures).toBe(3)
+    expect(calls).toHaveLength(4)
+    expect(navigator.currentSearch?.get()).toBe('auth.')
+
+    // Leaving to another page with null state.
+    pop('/hilos/integrations/secrets', null)
+    expect(departures).toBe(4)
+    expect(navigator.currentRoute.get().page).toBe(
+      HilosPages.INTEGRATIONS_SECRETS,
+    )
+    expect(navigator.currentSearch?.get()).toBe('')
+    navigator.stop()
+  })
+
+  it('keeps current search state on same-path popstate when the environment has no state reader', () => {
+    let pathname = '/hilos/integrations/secrets'
+    let popListener: (() => void) | null = null
+    const triggerPop = (nextPath: string) => {
+      pathname = nextPath
+      popListener?.()
+    }
+    const env: NavigationEnvironment = {
+      pathname: () => pathname,
+      pushState: (next) => {
+        pathname = next
+      },
+      replaceState: (next) => {
+        pathname = next
+      },
+      onPopState: (listener) => {
+        popListener = listener
+        return () => {
+          popListener = null
+        }
+      },
+    }
+    const { pages, calls } = fakePages()
+    const navigator = createHilosRouter(settingsRouter, pages, env)
+    navigator.start()
+    navigator.navigate('/hilos/settings', { search: 'moderation.' })
+    let departures = 0
+    navigator.onLeave(() => {
+      departures += 1
+    })
+    const subscribesBefore = calls.length
+
+    // Same-path popstate (e.g. fragment link) keeps state and subscription when env.state is absent.
+    triggerPop('/hilos/settings')
+    expect(departures).toBe(0)
+    expect(calls).toHaveLength(subscribesBefore)
+    expect(navigator.currentSearch?.get()).toBe('moderation.')
+
+    // Different-path popstate still leaves and clears state.
+    triggerPop('/hilos/integrations/secrets')
+    expect(departures).toBe(1)
+    expect(calls).toHaveLength(subscribesBefore + 1)
+    expect(navigator.currentRoute.get().page).toBe(
+      HilosPages.INTEGRATIONS_SECRETS,
+    )
+    expect(navigator.currentSearch?.get()).toBe('')
+    navigator.stop()
+  })
+
+  it('preserves search state across same-page replacePath and clears it across pages', () => {
+    const { env, replaced } = statefulEnvironment('/hilos/logs/view', {
+      search: 'worker.',
+    })
+    const { pages, calls } = fakePages()
+    const navigator = createHilosRouter(viewerRouter, pages, env)
+    navigator.start()
+    const subscribesBefore = calls.length
+
+    navigator.replacePath('/hilos/logs/view/node-2/live/worker-0.log')
+    expect(calls).toHaveLength(subscribesBefore)
+    expect(navigator.currentSearch?.get()).toBe('worker.')
+    expect(env.state?.()).toEqual({ search: 'worker.' })
+    expect(replaced.at(-1)).toEqual({
+      pathname: '/hilos/logs/view/node-2/live/worker-0.log',
+      state: { search: 'worker.' },
+    })
+
+    navigator.replacePath('/hilos')
+    expect(calls).toHaveLength(subscribesBefore + 1)
+    expect(navigator.currentSearch?.get()).toBe('')
+    expect(env.state?.()).toBeNull()
+    expect(replaced.at(-1)).toEqual({
+      pathname: '/hilos',
+      state: null,
+    })
+    navigator.stop()
+  })
+
+  it('restores search state on guarded replacePath rollback and reconcileHistory', () => {
+    const { env } = statefulEnvironment('/user/42', { search: 'moderation.' })
+    const { pages } = fakePages()
+    const navigator = createHilosRouter(router, pages, env)
+    navigator.start()
+    const originalReplace = env.replaceState
+    let live = true
+    env.replaceState = (path, state) => {
+      originalReplace(path, state)
+      if (path === '/user/43') {
+        live = false
+      }
+    }
+
+    navigator.replacePath('/user/43', () => live)
+
+    expect(env.pathname()).toBe('/user/42')
+    expect(env.state?.()).toEqual({ search: 'moderation.' })
+    expect(navigator.currentSearch?.get()).toBe('moderation.')
+    navigator.stop()
+  })
+
+  it('forwards history state through browserNavigationEnvironment', () => {
+    let historyState: unknown = { search: 'moderation.' }
+    const pushCalls: unknown[][] = []
+    const replaceCalls: unknown[][] = []
+    const listeners = new Set<() => void>()
+    vi.stubGlobal('window', {
+      location: { pathname: '/hilos/settings' },
+      history: {
+        get state() {
+          return historyState
+        },
+        pushState(state: unknown, unused: string, url: string) {
+          historyState = state
+          pushCalls.push([state, unused, url])
+        },
+        replaceState(state: unknown, unused: string, url: string) {
+          historyState = state
+          replaceCalls.push([state, unused, url])
+        },
+      },
+      addEventListener(_event: string, listener: () => void) {
+        listeners.add(listener)
+      },
+      removeEventListener(_event: string, listener: () => void) {
+        listeners.delete(listener)
+      },
+    })
+
+    try {
+      const env = browserNavigationEnvironment()
+      expect(env.pathname()).toBe('/hilos/settings')
+      expect(env.state?.()).toEqual({ search: 'moderation.' })
+
+      env.pushState('/hilos/settings', { search: 'auth.' })
+      env.pushState('/hilos')
+      env.replaceState('/hilos/settings', { search: 'moderation.' })
+      env.replaceState('/hilos/settings')
+
+      expect(pushCalls).toEqual([
+        [{ search: 'auth.' }, '', '/hilos/settings'],
+        [null, '', '/hilos'],
+      ])
+      expect(replaceCalls).toEqual([
+        [{ search: 'moderation.' }, '', '/hilos/settings'],
+        [null, '', '/hilos/settings'],
+      ])
+      const stop = env.onPopState(() => {})
+      expect(listeners.size).toBe(1)
+      stop()
+      expect(listeners.size).toBe(0)
+    } finally {
+      vi.unstubAllGlobals()
+    }
   })
 })

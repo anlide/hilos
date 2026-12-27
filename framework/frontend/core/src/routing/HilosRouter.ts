@@ -74,6 +74,17 @@ export interface NavigablePages extends PageRefusalReaction {
 }
 
 /**
+ * Browser history state the navigator carries alongside a pathname.
+ *
+ * Only non-empty search text is retained; every other property is dropped so
+ * history entries never store arbitrary payloads or secrets.
+ */
+export interface HilosNavigationState {
+  /** Opening search text carried by the history entry. */
+  readonly search?: string
+}
+
+/**
  * The browser binding the navigator needs, injected so the navigator stays
  * DOM-free in tests. {@link browserNavigationEnvironment} is the `window`-backed
  * default; a test passes a fake.
@@ -81,13 +92,23 @@ export interface NavigablePages extends PageRefusalReaction {
 export interface NavigationEnvironment {
   /** The current location pathname. */
   pathname(): string
-  /** Push a history entry for `pathname` without reloading the document. */
-  pushState(pathname: string): void
+  /** The current history entry's state, when the binding tracks one. */
+  state?(): unknown
+  /**
+   * Push a history entry for `pathname` without reloading the document.
+   *
+   * @param pathname The target location pathname.
+   * @param state The normalized navigation state for the entry, or null.
+   */
+  pushState(pathname: string, state?: HilosNavigationState | null): void
   /**
    * Replace the current history entry with `pathname`, without reloading the
    * document and without adding an entry to go back through.
+   *
+   * @param pathname The target location pathname.
+   * @param state The normalized navigation state for the entry, or null.
    */
-  replaceState(pathname: string): void
+  replaceState(pathname: string, state?: HilosNavigationState | null): void
   /**
    * Subscribe to back/forward navigations (the popstate event).
    *
@@ -102,6 +123,8 @@ export interface HilosRouter extends PageRefusalReaction {
   readonly currentRoute: ReadonlySignal<PageRouteMatch>
   /** The current location pathname; updates with the route on every navigation. */
   readonly currentPath: ReadonlySignal<string>
+  /** The search query carried by the current history entry, or empty when none. */
+  readonly currentSearch?: ReadonlySignal<string>
   /**
    * The current page's document title; updates with the route on every
    * navigation. The view binds it to `document.title` and announces it in a live
@@ -191,8 +214,16 @@ export interface HilosRouter extends PageRefusalReaction {
    * signal, and re-subscribe the page over the live socket.
    *
    * @param pathname The target location pathname.
+   * @param state Optional navigation state carried by the pushed history entry.
    */
-  navigate(pathname: string): void
+  navigate(pathname: string, state?: HilosNavigationState): void
+  /**
+   * Update the search query stored in the current history entry without
+   * leaving or re-subscribing the current page. Blank text clears the state.
+   *
+   * @param search The search query to keep in the current history entry.
+   */
+  replaceSearch?(search: string): void
   /**
    * Rewrite the current address to `pathname`, replacing the history entry
    * rather than pushing one. The same found page only publishes the new params
@@ -249,9 +280,40 @@ function sameRouteAddress(
   )
 }
 
+/**
+ * Normalize an arbitrary history state to the allowed navigation state shape,
+ * keeping only non-blank search text and dropping every other property.
+ *
+ * @param value Arbitrary state read from history or passed by a caller.
+ */
+function normalizeNavigationState(value: unknown): HilosNavigationState | null {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    return null
+  }
+  if (!Object.hasOwn(value, 'search')) {
+    return null
+  }
+  const search = (value as { search?: unknown }).search
+  return typeof search === 'string' && search.trim() !== '' ? { search } : null
+}
+
+/**
+ * Compare two normalized navigation states by their search query.
+ *
+ * @param left One normalized navigation state.
+ * @param right The other normalized navigation state.
+ */
+function sameNavigationState(
+  left: HilosNavigationState | null,
+  right: HilosNavigationState | null,
+): boolean {
+  return (left?.search ?? '') === (right?.search ?? '')
+}
+
 type RouterLocation = {
   pathname: string
   route: PageRouteMatch
+  state: HilosNavigationState | null
   /** An equivalent local rewrite carries the current publication's owner. */
   addressOwner: symbol
   pendingSubscription: symbol | null
@@ -291,11 +353,13 @@ export function createHilosRouter(
   const location = createSignal<RouterLocation>({
     pathname: initialPath,
     route: router.match(initialPath),
+    state: normalizeNavigationState(env.state?.()),
     addressOwner: Symbol(),
     pendingSubscription: null,
   })
   const currentRoute = computedSignal(() => location.get().route)
   const currentPath = computedSignal(() => location.get().pathname)
+  const currentSearch = computedSignal(() => location.get().state?.search ?? '')
   // The title is derived, not set in apply(): it recomputes from the route on
   // every navigation, so a single source feeds both document.title and the
   // page-change live region in the shell.
@@ -360,8 +424,15 @@ export function createHilosRouter(
   // navigation. Re-read the winner after each correction too.
   const reconcileHistory = (ownsMove?: () => boolean): void => {
     let winner = location.get()
-    while (env.pathname() !== winner.pathname) {
-      env.replaceState(winner.pathname)
+    while (
+      env.pathname() !== winner.pathname ||
+      (env.state !== undefined &&
+        !sameNavigationState(
+          normalizeNavigationState(env.state()),
+          winner.state,
+        ))
+    ) {
+      env.replaceState(winner.pathname, winner.state)
       if (ownsMove?.() === false) return
       const current = location.get()
       if (current === winner) return
@@ -408,12 +479,16 @@ export function createHilosRouter(
 
   // First tell listeners we are leaving, then publish and re-subscribe — shared
   // by start, navigate, and the popstate listener.
-  const apply = (pathname: string): void => {
+  const apply = (
+    pathname: string,
+    state: HilosNavigationState | null = null,
+  ): void => {
     announceLeave()
     const pendingSubscription = Symbol()
     location.set({
       pathname,
       route: router.match(pathname),
+      state,
       addressOwner: Symbol(),
       pendingSubscription,
     })
@@ -459,9 +534,11 @@ export function createHilosRouter(
     // A leave listener may have canonicalized the source before publication.
     const before = location.get()
     const localAddress = rewritesTarget ? localWrite.target : localWrite?.source
+    const nextState = pendingSubscription === null ? before.state : null
     const next: RouterLocation = {
       pathname,
       route,
+      state: nextState,
       addressOwner:
         localAddress?.addressOwner ??
         (isCurrent === undefined && sameRouteAddress(before.route, route)
@@ -513,7 +590,7 @@ export function createHilosRouter(
       // Record the address before the adapter can rewrite either endpoint.
       // A nested publication can win while this spelling still owns rollback.
       if (localWrite !== undefined) rememberMoveAddress(next)
-      env.replaceState(pathname)
+      env.replaceState(pathname, next.state)
 
       const restore = location.get()
       // A source-only rewrite wins as before. If the same owner also rewrote
@@ -551,9 +628,10 @@ export function createHilosRouter(
           (write === undefined ||
             restore.addressOwner === write.source.addressOwner))
       ) {
-        env.replaceState((write?.source ?? restore).pathname)
+        const fallback = write?.source ?? restore
+        env.replaceState(fallback.pathname, fallback.state)
         if (ownsPublishedLocation(location.get())) {
-          location.set(write?.source ?? restore)
+          location.set(fallback)
         }
       }
       if (isCurrent !== undefined) reconcileHistory()
@@ -576,6 +654,7 @@ export function createHilosRouter(
     [reactToPageRefusal]: pages[reactToPageRefusal]?.bind(pages),
     currentRoute,
     currentPath,
+    currentSearch,
     currentTitle,
     pageError: computedSignal<PageError | null>(() =>
       currentRoute.get().page === null
@@ -641,9 +720,19 @@ export function createHilosRouter(
       }
       pages.awaitPageAnswer()
     },
-    navigate: (pathname) => {
-      env.pushState(pathname)
-      apply(pathname)
+    navigate: (pathname, state) => {
+      const normalized = normalizeNavigationState(state)
+      env.pushState(pathname, normalized)
+      apply(pathname, normalized)
+    },
+    replaceSearch: (search) => {
+      const normalized = normalizeNavigationState({ search })
+      const current = location.get()
+      if (sameNavigationState(current.state, normalized)) return
+      env.replaceState(current.pathname, normalized)
+      if (location.get() === current) {
+        location.set({ ...current, state: normalized })
+      }
     },
     replacePath: (pathname, isCurrent) => {
       rewritePath(pathname, isCurrent)
@@ -655,11 +744,19 @@ export function createHilosRouter(
       }
     },
     start: () => {
-      apply(env.pathname())
+      apply(env.pathname(), normalizeNavigationState(env.state?.()))
       detachPopState = env.onPopState(() => {
         const pathname = env.pathname()
-        // Native fragment links also raise popstate; they keep the current page.
-        if (pathname !== currentPath.get()) apply(pathname)
+        const nextState =
+          env.state !== undefined ? normalizeNavigationState(env.state()) : null
+        // Native fragment links also raise popstate; they keep the current page and state.
+        if (
+          pathname !== currentPath.get() ||
+          (env.state !== undefined &&
+            !sameNavigationState(nextState, location.get().state))
+        ) {
+          apply(pathname, nextState)
+        }
       })
     },
     stop: () => {
@@ -679,11 +776,12 @@ export function createHilosRouter(
 export function browserNavigationEnvironment(): NavigationEnvironment {
   return {
     pathname: () => window.location.pathname,
-    pushState: (pathname) => {
-      window.history.pushState(null, '', pathname)
+    state: () => window.history.state,
+    pushState: (pathname, state) => {
+      window.history.pushState(state ?? null, '', pathname)
     },
-    replaceState: (pathname) => {
-      window.history.replaceState(null, '', pathname)
+    replaceState: (pathname, state) => {
+      window.history.replaceState(state ?? null, '', pathname)
     },
     onPopState: (listener) => {
       window.addEventListener('popstate', listener)

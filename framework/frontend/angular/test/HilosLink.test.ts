@@ -16,7 +16,10 @@ import { HILOS_ROUTER } from '../src/hilosRouterToken.js'
 @Component({
   selector: 'test-hilos-link-host',
   imports: [HilosLink],
-  template: `<a [hilosLink]="value().to" [hilosLinkCurrent]="value().current"
+  template: `<a
+    [hilosLink]="value().to"
+    [hilosLinkCurrent]="value().current"
+    [hilosLinkSearch]="value().search"
     >Billing</a
   >`,
 })
@@ -26,8 +29,9 @@ class HilosLinkHost {
 
 /** Mount a native anchor under the directive and destroy it before its host. */
 async function mountLink(input: LinkInput): Promise<LinkView> {
+  const { router, navigations } = createLinkRouter()
   TestBed.configureTestingModule({
-    providers: [{ provide: HILOS_ROUTER, useValue: createLinkRouter() }],
+    providers: [{ provide: HILOS_ROUTER, useValue: router }],
   })
   const fixture = TestBed.createComponent(HilosLinkHost)
   const root = fixture.nativeElement as HTMLElement
@@ -36,6 +40,7 @@ async function mountLink(input: LinkInput): Promise<LinkView> {
     fixture.detectChanges()
     return {
       root,
+      navigations,
       async update(input) {
         fixture.componentInstance.value.set(input)
         fixture.detectChanges()
