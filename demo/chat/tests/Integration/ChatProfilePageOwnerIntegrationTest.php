@@ -2336,7 +2336,7 @@ final class ChatProfilePageOwnerIntegrationTest extends ChatProfilePageOwnerEnvi
         $this->unsubscribe($ofFrozen, self::FIRST, ProfileAgreementsHistoryPage::PAGE);
         self::assertSame([], Hilos::$sr->getDestinations($request));
         self::assertSame($secondSubscription, Hilos::$sr->pageSubscription(self::SECOND));
-        self::assertSame($ofFrozen, $this->revisionTextDestination($unknownRevision, $frozenUser));
+        self::assertSame($ofFrozen, $this->revisionActionDestination($unknownRevision, $frozenUser));
         self::assertSame($otherAcceptances, self::legalAcceptanceSnapshot($otherUser));
         self::assertSame($frozenAcceptances, self::legalAcceptanceSnapshot($frozenUser));
     }
@@ -2378,7 +2378,7 @@ final class ChatProfilePageOwnerIntegrationTest extends ChatProfilePageOwnerEnvi
         self::assertNotSame($firstHistory[LegalAgreementsProjector::SECTION], $secondHistory[LegalAgreementsProjector::SECTION]);
         $this->assertServedBy(HilosAgentType::HILOS_USER, (string)$frozenUser, $page, self::SECOND);
 
-        self::assertSame($ofOther, $this->revisionTextDestination($request, $otherUser));
+        self::assertSame($ofOther, $this->revisionActionDestination($request, $otherUser));
         $secondSubscription = Hilos::$sr->pageSubscription(self::SECOND);
         $this->switchFirstSession($frozenSession, $frozenUser, $frozenToken);
         $this->handoff($ofOther, $ofFrozen, $page);
@@ -2417,11 +2417,11 @@ final class ChatProfilePageOwnerIntegrationTest extends ChatProfilePageOwnerEnvi
     }
 
     /**
-     * @param SignalDTO $request Revision text action received from the requesting tab
+     * @param SignalDTO $request Revision action received from the requesting tab
      * @param int $userId Person whose agent should receive the action
      * @return string Local agent id built from the project router's destination
      */
-    private function revisionTextDestination(SignalDTO $request, int $userId): string
+    private function revisionActionDestination(SignalDTO $request, int $userId): string
     {
         $destinations = Hilos::$sr->getDestinations($request);
         self::assertCount(1, $destinations);
@@ -2442,7 +2442,7 @@ final class ChatProfilePageOwnerIntegrationTest extends ChatProfilePageOwnerEnvi
      */
     private function sendRevisionText(SignalDTO $request, int $userId): array
     {
-        $this->receive(new DaemonAgentMessageDTO($this->revisionTextDestination($request, $userId), $request));
+        $this->receive(new DaemonAgentMessageDTO($this->revisionActionDestination($request, $userId), $request));
         $this->endTick();
 
         $frames = [
@@ -2545,6 +2545,324 @@ final class ChatProfilePageOwnerIntegrationTest extends ChatProfilePageOwnerEnvi
         }
 
         return $rows;
+    }
+
+    /** Compare follows the live history subscription and answers only the tab that chose the revision. */
+    public function testRevisionComparisonFollowsTheHistorySubscriptionAcrossSessionHandoff(): void
+    {
+        $page = ProfileAgreementsHistoryPage::PAGE;
+        $alex = self::person('Alex');
+        $robin = self::person('Robin');
+        $alexMark = ['revisionId' => '2026-10-01', 'acceptedAt' => 1767398400000];
+        $robinMark = ['revisionId' => '2026-09-17', 'acceptedAt' => 1767225600000];
+        self::seedLegalAcceptance($alex, LegalDocument::TERMS, $alexMark['revisionId'], $alexMark['acceptedAt']);
+        self::seedLegalAcceptance($robin, LegalDocument::TERMS, $robinMark['revisionId'], $robinMark['acceptedAt']);
+        self::assertTrue(AccountStandingResolver::isFrozen($robin));
+        $acceptancesBefore = self::storedRevisionAcceptances($alex, $robin);
+
+        [$alexSession, $alexToken] = $this->connectWithSession(self::FIRST, $alex);
+        [$robinSession, $robinToken] = $this->connectWithSession(self::SECOND, $robin);
+        self::assertNotSame($alexSession, $robinSession);
+        self::assertTrue($alexToken !== $robinToken, 'The tabs start on different session tokens');
+        $ofAlex = $this->startOwner($alex, $page);
+        $ofRobin = $this->startOwner($robin, $page);
+        $this->takeFrames();
+
+        $this->subscribe($ofAlex, self::FIRST, $page);
+        $alexHistory = $this->takeRevisionHistory(self::FIRST, $alex);
+        $this->subscribe($ofRobin, self::SECOND, $page);
+        $robinHistory = $this->takeRevisionHistory(self::SECOND, $robin);
+        self::assertSame([[$alexMark], []], array_column($alexHistory[LegalAgreementsProjector::SECTION]['documents'], 'accepted'));
+        self::assertSame([[$robinMark], []], array_column($robinHistory[LegalAgreementsProjector::SECTION]['documents'], 'accepted'));
+        $catalog = $alexHistory[LegalAgreementsProjector::REVISIONS_SECTION];
+        self::assertSame($catalog, $robinHistory[LegalAgreementsProjector::REVISIONS_SECTION]);
+        $revisions = array_column($catalog['documents'], 'revisions', 'document');
+        self::assertSame(
+            ['2026-09-17', '2026-09-27', '2026-10-01'],
+            array_slice(array_column($revisions[LegalDocument::TERMS->value], 'revisionId'), 0, 3),
+        );
+        self::assertSame(
+            ['2026-09-17', '2026-10-05'],
+            array_slice(array_column($revisions[LegalDocument::PRIVACY->value], 'revisionId'), 0, 2),
+        );
+
+        $latestTerms = self::expectedRevisionComparison(LegalDocument::TERMS, '2026-09-27', '2026-10-01', ['standard.availability']);
+        $this->assertRevisionComparisonSucceeds(
+            self::revisionComparisonRequest(self::FIRST, LegalDocument::TERMS->value, '2026-10-01', 'terms-before-handoff'),
+            $alex, $ofAlex, $latestTerms,
+        );
+
+        self::assertSame($robinHistory, $this->handoffHistoryForRevisionComparison($ofAlex, $ofRobin, $robinSession, $robin, $robinToken));
+
+        $this->assertRevisionComparisonSucceeds(
+            self::revisionComparisonRequest(self::FIRST, LegalDocument::TERMS->value, '2026-10-01', 'terms-after-handoff'),
+            $robin, $ofRobin, $latestTerms,
+        );
+        $this->assertRevisionComparisonSucceeds(
+            self::revisionComparisonRequest(self::FIRST, LegalDocument::TERMS->value, '2026-09-27', 'terms-wording'),
+            $robin, $ofRobin,
+            self::expectedRevisionComparison(LegalDocument::TERMS, '2026-09-17', '2026-09-27', ['standard.retention']),
+        );
+        $this->assertRevisionComparisonSucceeds(
+            self::revisionComparisonRequest(self::SECOND, LegalDocument::PRIVACY->value, '2026-10-05', 'privacy-analytics'),
+            $robin, $ofRobin,
+            self::expectedRevisionComparison(LegalDocument::PRIVACY, '2026-09-17', '2026-10-05', ['standard.deletion', 'standard.access_log']),
+        );
+
+        self::assertSame($acceptancesBefore, self::storedRevisionAcceptances($alex, $robin));
+    }
+
+    /** Compare refusals follow the requesting tab, and leaving History releases just that tab's route. */
+    public function testRevisionComparisonRefusalsFollowTheTabAndLeavingKeepsTheOtherSubscribed(): void
+    {
+        $page = ProfileAgreementsHistoryPage::PAGE;
+        $alex = self::person('Alex');
+        $robin = self::person('Robin');
+        $alexMark = ['revisionId' => '2026-10-01', 'acceptedAt' => 1767398400000];
+        $robinMark = ['revisionId' => '2026-09-17', 'acceptedAt' => 1767225600000];
+        self::seedLegalAcceptance($alex, LegalDocument::TERMS, $alexMark['revisionId'], $alexMark['acceptedAt']);
+        self::seedLegalAcceptance($robin, LegalDocument::TERMS, $robinMark['revisionId'], $robinMark['acceptedAt']);
+        self::assertTrue(AccountStandingResolver::isFrozen($robin));
+        $acceptancesBefore = self::storedRevisionAcceptances($alex, $robin);
+
+        [$alexSession, $alexToken] = $this->connectWithSession(self::FIRST, $alex);
+        [$robinSession, $robinToken] = $this->connectWithSession(self::SECOND, $robin);
+        self::assertNotSame($alexSession, $robinSession);
+        self::assertTrue($alexToken !== $robinToken, 'The tabs start on different session tokens');
+        $ofAlex = $this->startOwner($alex, $page);
+        $ofRobin = $this->startOwner($robin, $page);
+        $this->takeFrames();
+
+        $this->subscribe($ofAlex, self::FIRST, $page);
+        $alexHistory = $this->takeRevisionHistory(self::FIRST, $alex);
+        $this->subscribe($ofRobin, self::SECOND, $page);
+        $robinHistory = $this->takeRevisionHistory(self::SECOND, $robin);
+        self::assertSame([[$alexMark], []], array_column($alexHistory[LegalAgreementsProjector::SECTION]['documents'], 'accepted'));
+        self::assertSame([[$robinMark], []], array_column($robinHistory[LegalAgreementsProjector::SECTION]['documents'], 'accepted'));
+        $catalog = $robinHistory[LegalAgreementsProjector::REVISIONS_SECTION];
+        self::assertSame($catalog, $alexHistory[LegalAgreementsProjector::REVISIONS_SECTION]);
+        $revisions = array_column($catalog['documents'], 'revisions', 'document');
+        self::assertSame(
+            ['2026-09-17', '2026-09-27', '2026-10-01'],
+            array_slice(array_column($revisions[LegalDocument::TERMS->value], 'revisionId'), 0, 3),
+        );
+        $privacyRevisions = array_column($revisions[LegalDocument::PRIVACY->value], 'revisionId');
+        self::assertSame(['2026-09-17', '2026-10-05'], array_slice($privacyRevisions, 0, 2));
+        self::assertNotContains('2026-09-27', $privacyRevisions);
+
+        $this->assertRevisionComparisonSucceeds(
+            self::revisionComparisonRequest(self::FIRST, LegalDocument::TERMS->value, '2026-10-01', 'terms-before-leave-handoff'),
+            $alex, $ofAlex,
+            self::expectedRevisionComparison(LegalDocument::TERMS, '2026-09-27', '2026-10-01', ['standard.availability']),
+        );
+
+        self::assertSame($robinHistory, $this->handoffHistoryForRevisionComparison($ofAlex, $ofRobin, $robinSession, $robin, $robinToken));
+
+        $this->assertRevisionComparisonRefused(
+            self::revisionComparisonRequest(self::FIRST, LegalDocument::TERMS->value, '2026-09-17', 'terms-first-revision'),
+            $robin, $ofRobin, 'The first revision has nothing to compare with',
+        );
+        $this->assertRevisionComparisonRefused(
+            self::revisionComparisonRequest(self::SECOND, LegalDocument::PRIVACY->value, '2026-09-27', 'privacy-unknown-revision'),
+            $robin, $ofRobin, 'Unknown legal revision',
+        );
+        $this->assertRevisionComparisonRefused(
+            self::revisionComparisonRequest(self::FIRST, 'unknown', '2026-09-17', 'unknown-document'),
+            $robin, $ofRobin, 'Unknown legal document',
+        );
+
+        $this->assertServedBy(HilosAgentType::HILOS_USER, (string)$robin, $page, self::FIRST);
+        $kept = Hilos::$sr->pageSubscription(self::SECOND);
+        self::assertNotNull($kept);
+        $this->unsubscribe($ofRobin, self::FIRST, $page);
+        $this->endTick();
+        self::assertSame([], $this->takeFrames());
+        self::assertTrue($kept === Hilos::$sr->pageSubscription(self::SECOND), 'The second tab kept its subscription');
+
+        $afterLeaving = self::revisionComparisonRequest(self::FIRST, LegalDocument::TERMS->value, '2026-10-01', 'terms-after-leaving');
+        self::assertSame([], Hilos::$sr->getDestinations($afterLeaving));
+        self::assertTrue(Hilos::$sr->getNextQueuedSignal() === null, 'Resolving a comparison without a subscription queues no reply');
+
+        $this->assertRevisionComparisonSucceeds(
+            self::revisionComparisonRequest(self::SECOND, LegalDocument::PRIVACY->value, '2026-10-05', 'privacy-after-first-leaves'),
+            $robin, $ofRobin,
+            self::expectedRevisionComparison(LegalDocument::PRIVACY, '2026-09-17', '2026-10-05', ['standard.deletion', 'standard.access_log']),
+        );
+
+        self::assertSame($acceptancesBefore, self::storedRevisionAcceptances($alex, $robin));
+    }
+
+    /**
+     * @param int $firstUserId Person originally signed in on the first tab
+     * @param int $secondUserId Person signed in on the second tab
+     * @return list<array<string, mixed>> Both people's persisted legal marks in primary key order
+     */
+    private static function storedRevisionAcceptances(int $firstUserId, int $secondUserId): array
+    {
+        return Database::sql('SELECT * FROM hilos_legal_acceptance WHERE user_id IN (?, ?) ORDER BY id', [$firstUserId, $secondUserId])->rows();
+    }
+
+    /**
+     * @param string $tab Connection choosing a revision
+     * @param string $document Document key sent by the browser
+     * @param string $revisionId Revision selected in the tab
+     * @param string $requestId Id for the action outcome
+     * @return SignalDTO Action as received from the requesting tab
+     */
+    private static function revisionComparisonRequest(string $tab, string $document, string $revisionId, string $requestId): SignalDTO
+    {
+        $action = HilosSignalConstants::HILOS_LEGAL_REVISION_CHANGES;
+
+        return new SignalDTO(
+            new SignalSource(SignalSource::WEBSOCKET),
+            new SignalType(SignalTypeConstants::ACTION),
+            new SignalName($action),
+            new WebSocketActionSignalDTO($tab, $action, ['document' => $document, 'revisionId' => $revisionId], $requestId),
+        );
+    }
+
+    /**
+     * @param LegalDocument $document Document owning the two declared revisions
+     * @param string $fromRevisionId Expected predecessor id
+     * @param string $toRevisionId Expected selected revision id
+     * @param list<string> $clauseKeys Expected changed clauses in wire order
+     * @return array<string, mixed> Expected reply drawn from the two declarations and the given clause keys
+     */
+    private static function expectedRevisionComparison(
+        LegalDocument $document, string $fromRevisionId, string $toRevisionId, array $clauseKeys,
+    ): array {
+        $before = array_column(LegalWire::clauses(LegalCatalogResolver::compose($document, $fromRevisionId)), null, 'clauseKey');
+        $after = array_column(LegalWire::clauses(LegalCatalogResolver::compose($document, $toRevisionId)), null, 'clauseKey');
+        $sideFields = array_fill_keys(['source', 'statement', 'text', 'direction'], true);
+        $changes = [];
+        foreach ($clauseKeys as $clauseKey) {
+            $changes[] = [
+                'clauseKey' => $clauseKey,
+                'title' => $after[$clauseKey]['standardStatement'],
+                'kind' => 'changed',
+                'before' => array_intersect_key($before[$clauseKey], $sideFields),
+                'after' => array_intersect_key($after[$clauseKey], $sideFields),
+            ];
+        }
+
+        return ['document' => $document->value, 'fromRevisionId' => $fromRevisionId, 'toRevisionId' => $toRevisionId, 'changes' => $changes];
+    }
+
+    /**
+     * @param string $tab Connection awaiting its full History response
+     * @param int $userId Person whose agent should hold the subscription
+     * @return array<string, mixed> Agreement state and revision catalog from the response
+     */
+    private function takeRevisionHistory(string $tab, int $userId): array
+    {
+        $frames = $this->takeFrames();
+        self::assertSame([$tab], array_keys($frames));
+        $this->assertServedBy(HilosAgentType::HILOS_USER, (string)$userId, ProfileAgreementsHistoryPage::PAGE, $tab);
+
+        return self::revisionHistory($frames[$tab]);
+    }
+
+    /**
+     * @param string $previous Agent serving the first tab before the switch
+     * @param string $next Agent serving the second tab and taking over the first
+     * @param int $sessionId Session both tabs will share
+     * @param int $userId Person of that session
+     * @param string $token Token of that session
+     * @return array<string, mixed> Agreement state and revision catalog from the first tab's new response
+     */
+    private function handoffHistoryForRevisionComparison(
+        string $previous, string $next, int $sessionId, int $userId, #[SensitiveParameter] string $token,
+    ): array {
+        $secondSubscription = Hilos::$sr->pageSubscription(self::SECOND);
+        self::assertNotNull($secondSubscription);
+        $this->switchFirstSession($sessionId, $userId, $token);
+        $this->handoff($previous, $next, ProfileAgreementsHistoryPage::PAGE);
+        $this->endTick();
+        $history = $this->takeRevisionHistory(self::FIRST, $userId);
+        self::assertTrue($secondSubscription === Hilos::$sr->pageSubscription(self::SECOND), 'The second tab kept its subscription');
+        foreach ([self::FIRST, self::SECOND] as $tab) {
+            self::assertSame($userId, Hilos::$rt->connections[$tab]->userId);
+            self::assertSame($sessionId, Hilos::$rt->connections[$tab]->sessionId);
+            self::assertTrue($token === Hilos::$rt->connections[$tab]->sessionToken, 'Both tabs use the new session token');
+        }
+
+        return $history;
+    }
+
+    /**
+     * @param SignalDTO $request Compare action as received from the requesting tab
+     * @param int $userId Person whose agent the router must address
+     * @param string $owner Id of the expected serving agent
+     * @param string $outcomeSignal Name expected for the sole queued reply
+     * @return SignalDataInterface Payload restored through the worker-to-daemon wire format
+     */
+    private function revisionComparisonOutcome(SignalDTO $request, int $userId, string $owner, string $outcomeSignal): SignalDataInterface
+    {
+        self::assertInstanceOf(WebSocketActionSignalDTO::class, $request->data);
+        self::assertSame([], $this->takeFrames(), 'The history answers have already been read');
+        $agentId = $this->revisionActionDestination($request, $userId);
+        self::assertSame($owner, $agentId);
+        $this->receive(new DaemonAgentMessageDTO($agentId, $request));
+        $this->endTick();
+
+        $queued = [];
+        while (($signal = Hilos::$sr->getNextQueuedSignal()) !== null) {
+            $queued[] = $signal;
+        }
+        self::assertSame(
+            [$outcomeSignal => 1],
+            array_count_values(array_map(static fn (SignalDTO $signal): string => $signal->signalName->getName(), $queued)),
+            'The comparison queues a single outcome and no page frame',
+        );
+        $reply = SignalDTO::fromArray($queued[0]->toArray());
+        self::assertSame(SignalTypeConstants::WS_USER, $reply->signalType->getType());
+        self::assertSame($outcomeSignal, $reply->signalName->getName());
+        self::assertInstanceOf(WebSocketSignalData::class, $reply->data);
+        self::assertSame($request->data->acceptKey, $reply->data->targetAcceptKey);
+        self::assertNull($reply->data->targetGroup);
+        self::assertNull($reply->data->targetSessionTokenHash);
+
+        return $reply->data->data;
+    }
+
+    /**
+     * @param SignalDTO $request Compare action as received from the requesting tab
+     * @param int $userId Person whose agent the router must address
+     * @param string $owner Id of the expected serving agent
+     * @param array<string, mixed> $expectedReply Full expected comparison
+     */
+    private function assertRevisionComparisonSucceeds(SignalDTO $request, int $userId, string $owner, array $expectedReply): void
+    {
+        $success = $this->revisionComparisonOutcome($request, $userId, $owner, SignalConstants::ACTION_SUCCESS);
+        self::assertInstanceOf(WebSocketActionSignalDTO::class, $request->data);
+        self::assertInstanceOf(PageActionSuccessSignalData::class, $success);
+        self::assertSame('success', $success->getEnvelopeOutcome());
+        self::assertSame($request->data->requestId, $success->getEnvelopeRequestId());
+        self::assertSame([
+            'action' => HilosSignalConstants::HILOS_LEGAL_REVISION_CHANGES,
+            'requestId' => $request->data->requestId,
+            'reply' => $expectedReply,
+        ], $success->toArray());
+    }
+
+    /**
+     * @param SignalDTO $request Compare action as received from the requesting tab
+     * @param int $userId Person whose agent the router must address
+     * @param string $owner Id of the expected serving agent
+     * @param string $reason Person-facing refusal reason
+     */
+    private function assertRevisionComparisonRefused(SignalDTO $request, int $userId, string $owner, string $reason): void
+    {
+        $error = $this->revisionComparisonOutcome($request, $userId, $owner, SignalConstants::ACTION_ERROR);
+        self::assertInstanceOf(WebSocketActionSignalDTO::class, $request->data);
+        self::assertInstanceOf(PageActionErrorSignalData::class, $error);
+        self::assertSame('fail', $error->getEnvelopeOutcome());
+        self::assertSame($request->data->requestId, $error->getEnvelopeRequestId());
+        self::assertSame([
+            'action' => HilosSignalConstants::HILOS_LEGAL_REVISION_CHANGES,
+            'reason' => $reason,
+            'requestId' => $request->data->requestId,
+        ], $error->toArray());
     }
 
     /** @param int $userId Person whose confirmed email supplies a sign-in proof method */
