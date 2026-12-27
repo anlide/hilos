@@ -172,7 +172,6 @@ use Hilos\Auth\Verification\VerificationSweepSettings;
 use Hilos\Auth\Verification\VerificationSweeper;
 use Hilos\Auth\WebAuthn\WebAuthnRpIdResolver;
 use Hilos\Constants\CliCommands;
-use Hilos\Constants\ErrorConstants;
 use Hilos\Constants\EnvConstants;
 use Hilos\Constants\HilosAgentType;
 use Hilos\Constants\HilosSignalConstants;
@@ -224,6 +223,7 @@ use Hilos\Runtime\State\Item\HilosUpload;
 use Hilos\Runtime\State\Item\ProtectedModeRuntime;
 use Hilos\Auth\AccountDeletion\AccountDeletionMessages;
 use Hilos\Auth\AccountDeletion\AccountDeletionSettings;
+use Hilos\Core\Action\ActionFailureLog;
 use Hilos\Core\Action\ActionFailureReason;
 use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\Core\Action\ActionRefusal;
@@ -3897,11 +3897,10 @@ abstract class AbstractUsersLibraryAgent extends AbstractAgent
      * to the continuation, and then the action is answered as the dispatcher answers one: nothing
      * when the continuation handed the answer to the session holder, the success ack otherwise,
      * carrying what the continuation returned - the codes, the secret or the next screen a handler
-     * would have returned (HIL-1406). A continuation that breaks fails the action and leaves an
-     * error line, as a handler that breaks does. A refusal given as a closure is judged under the
-     * same guard (HIL-1903): one that breaks fails the action like a continuation that breaks, and
-     * one that comes to words refuses it as a refusal does, with no error line. An untracked action
-     * is told only of a failure, the way the dispatcher tells it.
+     * would have returned (HIL-1406). An exception from the continuation or the refusal closure
+     * fails the action and uses the dispatcher's log rule: routine refusals are INFO and server
+     * failures are ERROR with a stack trace. Refusal words returned normally add no log entry
+     * (HIL-1903). An untracked action is told only of a failure, the way the dispatcher tells it.
      *
      * @param HandoverAskInterface $ask The ask the agent answered, untouched
      * @param string|(Closure(): ?string)|null $refusal Words the action is refused in, or null when the agent wrote; a closure
@@ -3920,15 +3919,7 @@ abstract class AbstractUsersLibraryAgent extends AbstractAgent
                     $words = $refusal instanceof Closure ? $refusal() : $refusal;
                     $reply = $words === null ? $finish() : null;
                 } catch (Throwable $e) {
-                    Logger::error(
-                        "Action failed: host={$this->actionHostName()}, action={$ask->action}, "
-                            . 'exception=' . $e::class . ', message=' . $e->getMessage(),
-                        [
-                            ErrorConstants::CONTEXT_KEY_FILE => $e->getFile(),
-                            ErrorConstants::CONTEXT_KEY_LINE => $e->getLine(),
-                            ErrorConstants::CONTEXT_KEY_TRACE => $e->getTraceAsString(),
-                        ],
-                    );
+                    ActionFailureLog::write($this->actionHostName(), $ask->action, $ask->acceptKey, $e);
                     if ($ask->requestId === null) {
                         $this->refuseResumedAction($ask, ActionFailureReason::forClient($e));
                     } else {

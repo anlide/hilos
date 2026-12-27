@@ -72,6 +72,7 @@ use Hilos\Runtime\View\Context\RtContext;
 use Hilos\Runtime\View\Item\HilosUpload;
 use Hilos\Socket\WebSocket\DTO\WebSocketFrameBinarySignalDTO;
 use Hilos\TruthSource\RtTruthSourceRegistry;
+use Hilos\Utils\LogLevel;
 use Hilos\Utils\Logger;
 use PHPUnit\Framework\Attributes\TestWith;
 use PHPUnit\Framework\TestCase;
@@ -112,6 +113,9 @@ final class UploadsAgentIntegrationTest extends TestCase
 
     private string $previousAppClass = Hilos::class;
 
+    /** @var array<string, string|bool|LogLevel|null> Logger settings restored after each case */
+    private array $previousLogger = [];
+
     private string $tmpPath = '';
 
     private string $logPath = '';
@@ -131,6 +135,10 @@ final class UploadsAgentIntegrationTest extends TestCase
         $this->previousFs = Hilos::$fs;
         $this->previousBrowser = Hilos::$browser;
         $this->previousAppClass = Hilos::appClass();
+        foreach (['logFile', 'errorLogFile', 'showLogLevel'] as $setting) {
+            $this->previousLogger[$setting] = new ReflectionProperty(Logger::class, $setting)->getValue();
+        }
+        $this->previousLogger['writeLevel'] = Logger::writeLevel();
 
         $this->tmpPath = sys_get_temp_dir() . '/hilos-uploads-' . bin2hex(random_bytes(6));
         $this->logPath = $this->tmpPath . '-logs';
@@ -168,7 +176,9 @@ final class UploadsAgentIntegrationTest extends TestCase
         RtTruthSourceRegistry::unregisterDaemon(AdminViewModeRuntime::RT_ITEM);
         ExecutionContext::clear();
         SourceChangeBus::reset();
-        Logger::resetLogFile();
+        foreach ($this->previousLogger as $setting => $value) {
+            new ReflectionProperty(Logger::class, $setting)->setValue(null, $value);
+        }
 
         foreach ([$this->tmpPath, $this->logPath] as $directory) {
             foreach (glob($directory . '/*') ?: [] as $file) {
@@ -351,6 +361,45 @@ final class UploadsAgentIntegrationTest extends TestCase
                 self::assertNull(Hilos::$rt->hilosUploads->find(self::ADMIN, self::WIRE_UPLOAD_ID));
             },
         ]);
+    }
+
+    public function testOversizedUploadActionRepliesAndLogsOneOrdinaryRefusal(): void
+    {
+        $router = $this->uploadActionRouter();
+        $init = new UploadInitActionDTO(
+            UploadsTestHilos::OPEN,
+            self::WIRE_UPLOAD_ID,
+            'a.txt',
+            'text/plain',
+            UploadsTestOpenTarget::MAX_BYTES + 1,
+        );
+        $action = $init->getAction();
+        $requestId = '1';
+        $request = new WebSocketActionSignalDTO(self::GUEST, $action, $init->toArray(), $requestId);
+        $mainLog = $this->logPath . '/main.log';
+        $errorLog = $this->logPath . '/error.log';
+        touch($mainLog);
+        touch($errorLog);
+        Logger::setErrorLogFile($errorLog);
+        Logger::setWriteLevel(LogLevel::Info);
+        Logger::setShowLogLevel(true);
+        $mainOffset = strlen(file_get_contents($mainLog));
+        $reason = 'File is larger than the allowed size';
+
+        $reply = $this->dispatchUploadAction($router, $request, SignalConstants::ACTION_ERROR);
+
+        self::assertSame([
+            'type' => SignalConstants::ACTION_ERROR,
+            'data' => ['action' => $action, 'reason' => $reason, 'requestId' => $requestId],
+            'outcome' => 'fail',
+            'requestId' => $requestId,
+        ], json_decode($reply, true, flags: JSON_THROW_ON_ERROR));
+        self::assertNull(Hilos::$rt->hilosUploads->find(self::GUEST, self::WIRE_UPLOAD_ID));
+
+        $ordinary = substr(file_get_contents($mainLog), $mainOffset);
+        $message = "[INFO] Action refused: host={$this->agent->getId()}, action={$action}, exception=ValidationException, reason={$reason}";
+        self::assertMatchesRegularExpression('/\A\[[^\r\n\]]+\] ' . preg_quote($message, '/') . '\n\z/', $ordinary);
+        self::assertSame('', file_get_contents($errorLog));
     }
 
     public function testUploadCancelWireContract(): void

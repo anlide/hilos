@@ -31,6 +31,7 @@ use Hilos\Auth\SecondFactor\Totp;
 use Hilos\Auth\StepUp\StepUpMessages;
 use Hilos\Auth\StepUp\StepUpOperationKey;
 use Hilos\Constants\EnvConstants;
+use Hilos\Constants\ErrorConstants;
 use Hilos\Constants\HilosAgentType;
 use Hilos\Constants\HilosSignalConstants;
 use Hilos\Constants\SignalConstants;
@@ -99,7 +100,9 @@ use Hilos\Users\DTO\UserSecondFactorEnrollStartSignalData;
 use Hilos\Users\DTO\UserSecondFactorResetRemindDoneSignalData;
 use Hilos\Users\DTO\UserSecondFactorResetRemindSignalData;
 use Hilos\Utils\Helpers\TimeHelper;
+use Hilos\Utils\LogLevel;
 use Hilos\Utils\Logger;
+use ReflectionProperty;
 use Throwable;
 
 /**
@@ -493,7 +496,7 @@ final class SecondFactorResetIntegrationTest extends HilosSessionIntegrationTest
                 new ProfileSecondFactorEnrollStartActionDTO(null, false),
             );
         }
-        $log = $this->logged(fn () => $this->carryPersonFrames($this->library));
+        [$log] = $this->logged(fn () => $this->carryPersonFrames($this->library));
 
         $this->assertStringNotContainsString('Action failed', $log, 'Both committed owner starts return without a library failure');
         $acks = $this->acks();
@@ -505,6 +508,27 @@ final class SecondFactorResetIntegrationTest extends HilosSessionIntegrationTest
         $replacement = SecondFactorProfileReplyDTO::fromArray((array)$acks['start-b']->reply);
         $this->assertNotSame($started->authenticatorId, $replacement->authenticatorId);
         $this->assertSame([(int)$replacement->authenticatorId], $this->unfinishedIds());
+    }
+
+    public function testAValidationRefusalDuringResumeRepliesAndLogsOnceAtInfo(): void
+    {
+        $action = HilosSignalConstants::PROFILE_SECOND_FACTOR_ENROLL_START;
+        $reason = 'Enrollment is no longer available';
+        $this->drain();
+        $this->pressDeferred('start-a', $action, new ProfileSecondFactorEnrollStartActionDTO(null, false));
+        $this->library->commandsFailure = new ValidationException($reason);
+
+        [$log, $errors] = $this->logged(fn () => $this->carryPersonFrames($this->library));
+
+        $acks = $this->acks();
+        $this->assertSame(['start-a'], array_keys($acks));
+        $this->assertInstanceOf(PageActionErrorSignalData::class, $acks['start-a']);
+        $this->assertSame($reason, $acks['start-a']->reason);
+
+        $this->assertSame('', $errors);
+        $host = $this->library->getId();
+        $message = "[INFO] Action refused: host={$host}, action={$action}, exception=ValidationException, reason={$reason}";
+        $this->assertMatchesRegularExpression('/\A\[[^\r\n\]]+\] ' . preg_quote($message, '/') . '\n\z/', $log);
     }
 
     /**
@@ -522,12 +546,19 @@ final class SecondFactorResetIntegrationTest extends HilosSessionIntegrationTest
             HilosSignalConstants::PROFILE_SECOND_FACTOR_ENROLL_START,
             new ProfileSecondFactorEnrollStartActionDTO(null, false),
         );
-        $this->library->commandsFailure = new DatabaseException('connection lost to the second-factor table');
+        $failure = new DatabaseException('connection lost to the second-factor table');
+        $this->library->commandsFailure = $failure;
 
-        $log = $this->logged(fn () => $this->carryPersonFrames($this->library));
+        [$log, $errors] = $this->logged(fn () => $this->carryPersonFrames($this->library));
 
-        $this->assertStringContainsString('Action failed', $log);
+        $this->assertSame(1, substr_count($log, '[ERROR] Action failed'));
+        $this->assertSame(1, substr_count($errors, 'Action failed'));
         $this->assertStringContainsString('connection lost to the second-factor table', $log);
+        $this->assertStringContainsString(json_encode([
+            ErrorConstants::CONTEXT_KEY_FILE => $failure->getFile(),
+            ErrorConstants::CONTEXT_KEY_LINE => $failure->getLine(),
+            ErrorConstants::CONTEXT_KEY_TRACE => $failure->getTraceAsString(),
+        ], JSON_THROW_ON_ERROR), $errors);
         $acks = $this->acks();
         $this->assertSame(['start-a'], array_keys($acks));
         $this->assertInstanceOf(PageActionErrorSignalData::class, $acks['start-a']);
@@ -603,7 +634,7 @@ final class SecondFactorResetIntegrationTest extends HilosSessionIntegrationTest
             HilosSignalConstants::PROFILE_SECOND_FACTOR_CODES_RENEW,
             new ProfileSecondFactorCodesRenewActionDTO($first[0], true),
         );
-        $log = $this->logged(fn () => $this->carryPersonFrames($this->library));
+        [$log] = $this->logged(fn () => $this->carryPersonFrames($this->library));
 
         $this->assertStringNotContainsString('Action failed', $log, 'Both committed owner replacements return without a library failure');
         $acks = $this->acks();
@@ -636,7 +667,7 @@ final class SecondFactorResetIntegrationTest extends HilosSessionIntegrationTest
         TruthSourceRegistry::unregister(HilosDbContext::secondFactorBackupCodes, $agentId);
 
         $this->takeAgentErrors($agentId);
-        $log = $this->logged(function () use ($secret): void {
+        [$log, $errors] = $this->logged(function () use ($secret): void {
             try {
                 $this->profileReply(
                     HilosSignalConstants::PROFILE_SECOND_FACTOR_CODES_RENEW,
@@ -649,7 +680,8 @@ final class SecondFactorResetIntegrationTest extends HilosSessionIntegrationTest
         });
 
         $this->assertSame(1, substr_count($this->takeAgentErrors($agentId), 'Second factor of #' . self::USER_ID . ' failed:'));
-        $this->assertStringNotContainsString('Action failed', $log);
+        $this->assertDoesNotMatchRegularExpression('/Action (?:failed|refused)/', $log);
+        $this->assertStringNotContainsString('Action failed', $errors);
         $this->assertNotNull(Hilos::$db->secondFactorBackupCodes->findUnused(self::USER_ID, BackupCodeGenerator::normalize($codes[0])));
         $this->assertCount(SecondFactorSettings::DEFAULT_BACKUP_CODES, Hilos::$db->secondFactorBackupCodes->listByUser(self::USER_ID));
     }
@@ -670,7 +702,7 @@ final class SecondFactorResetIntegrationTest extends HilosSessionIntegrationTest
         );
 
         // The library has no creation claim; the personal owner commits the set in its own frame.
-        $log = $this->logged(fn () => ExecutionContext::run(
+        [$log] = $this->logged(fn () => ExecutionContext::run(
             new ExecutionFrame(agentId: $this->library->getId()),
             fn () => $this->carryPersonFrames($this->library),
         ));
@@ -1567,23 +1599,35 @@ final class SecondFactorResetIntegrationTest extends HilosSessionIntegrationTest
     }
 
     /**
-     * Runs a step with the log going to a file of its own, and reads back what the step logged.
+     * Captures both process log streams with level prefixes in the main stream.
      *
      * @param Closure(): void $step What to run
-     * @return string What the step wrote to the log
+     * @return array{string, string} Main log and error log
      * @throws HilosException When the step fails
      */
-    private function logged(Closure $step): string
+    private function logged(Closure $step): array
     {
         $logFile = (string)tempnam(sys_get_temp_dir(), 'hilos-second-factor-reset-log');
-        Logger::setLogFile($logFile);
+        $errorLogFile = (string)tempnam(sys_get_temp_dir(), 'hilos-second-factor-reset-error');
+        $settings = [];
+        foreach (['logFile', 'errorLogFile', 'showLogLevel', 'writeLevel'] as $name) {
+            $property = new ReflectionProperty(Logger::class, $name);
+            $settings[$name] = [$property, $property->getValue()];
+        }
         try {
+            Logger::setLogFile($logFile);
+            Logger::setErrorLogFile($errorLogFile);
+            Logger::setShowLogLevel(true);
+            Logger::setWriteLevel(LogLevel::Info);
             $step();
 
-            return (string)file_get_contents($logFile);
+            return [(string)file_get_contents($logFile), (string)file_get_contents($errorLogFile)];
         } finally {
-            Logger::resetLogFile();
+            foreach ($settings as [$property, $value]) {
+                $property->setValue(null, $value);
+            }
             unlink($logFile);
+            unlink($errorLogFile);
         }
     }
 

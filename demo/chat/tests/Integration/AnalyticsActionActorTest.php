@@ -43,6 +43,7 @@ use Hilos\Tests\Fixtures\FixtureCleanup;
 use Hilos\Tests\Unit\WebSocketClientTestProbe;
 use Hilos\TruthSource\RtTruthSourceRegistry;
 use Hilos\Utils\Helpers\RandomHelper;
+use Hilos\Utils\LogLevel;
 use Hilos\Utils\Logger;
 use ReflectionProperty;
 
@@ -95,9 +96,11 @@ final class AnalyticsActionActorTest extends IntegrationTestCase
         $this->seedPasswordAccount($email);
         $tab = $this->openTab();
         $action = $this->acceptAction($tab, HilosSignalConstants::HILOS_LOGIN, new LoginActionDTO($email, 'not the password')->toArray());
+        $usersLibrary = $this->usersLibrary();
+        $host = $usersLibrary->actionHostName();
 
-        $diagnostic = $this->captureActionTrace(function () use ($action): void {
-            $this->deliver($action, $this->usersLibrary());
+        $diagnostic = $this->captureActionTrace(function () use ($action, $usersLibrary): void {
+            $this->deliver($action, $usersLibrary);
             $this->deliverPersonAgentFrames();
             $this->deliverLibraryFrames($this->holder);
         });
@@ -113,15 +116,26 @@ final class AnalyticsActionActorTest extends IntegrationTestCase
         $this->assertActor($action, AnalyticsActionActorKind::Guest);
         self::assertSame([], $this->personEvents());
 
-        // Keep the captured trace out of PHPUnit's failure output.
-        self::assertTrue(str_contains($diagnostic, 'Action failed: host='), 'The action failure must be logged');
-        self::assertTrue(str_contains($diagnostic, 'message=' . AuthMessages::WRONG_PASSWORD), 'The log must record the expected failure');
-        self::assertTrue(str_contains($diagnostic, 'PageSignalRouter->dispatchAction('), 'The log must include the action trace');
-        self::assertTrue(str_contains($diagnostic, "'" . self::REQUEST_ID . "'"), 'PHP must print ordinary trace arguments');
-        self::assertFalse(str_contains($diagnostic, $this->actionKey), 'The trace must omit the full attempt key');
+        // Keep captured logs out of PHPUnit's failure output.
+        $refusalLines = array_values(array_filter(
+            explode("\n", trim($diagnostic)),
+            static fn (string $line): bool => str_contains($line, 'host=' . $host)
+                && str_contains($line, 'action=' . HilosSignalConstants::HILOS_LOGIN),
+        ));
+        self::assertCount(1, $refusalLines, 'The login owner and action must have one refusal log entry');
+        $expectedRefusal = '/^\\[[^]]+\\] \\[INFO\\] Action refused: host=' . preg_quote($host, '/') . ', action='
+            . preg_quote(HilosSignalConstants::HILOS_LOGIN, '/')
+            . ', exception=ValidationException, reason=' . preg_quote(AuthMessages::WRONG_PASSWORD, '/') . '$/';
+        self::assertTrue(
+            preg_match($expectedRefusal, $refusalLines[0]) === 1,
+            'The sole login refusal must match the complete INFO log contract',
+        );
+        self::assertFalse(str_contains($diagnostic, 'PageSignalRouter->dispatchAction('), 'The refusal must not include a stack trace');
+        self::assertFalse(str_contains($diagnostic, self::REQUEST_ID), 'The refusal must not include trace arguments');
+        self::assertFalse(str_contains($diagnostic, $this->actionKey), 'The log must omit the full attempt key');
         self::assertFalse(
             str_contains($diagnostic, substr($this->actionKey, 0, self::TRACE_STRING_LIMIT)),
-            'The trace must omit the truncated attempt key',
+            'The log must omit the truncated attempt key',
         );
     }
 
@@ -199,29 +213,34 @@ final class AnalyticsActionActorTest extends IntegrationTestCase
         $errorLog = new ReflectionProperty(Logger::class, 'errorLogFile');
         $previousMainLog = $mainLog->getValue();
         $previousErrorLog = $errorLog->getValue();
-        $previousIgnoreArgs = ini_get('zend.exception_ignore_args');
-        $previousStringLimit = ini_get('zend.exception_string_param_max_len');
-        self::assertIsString($previousIgnoreArgs);
-        self::assertIsString($previousStringLimit);
+        $previousWriteLevel = Logger::writeLevel();
+        $showLogLevel = new ReflectionProperty(Logger::class, 'showLogLevel');
+        $previousShowLogLevel = $showLogLevel->getValue();
         $logFile = tempnam(sys_get_temp_dir(), 'actor-action-');
+        $errorLogFile = tempnam(sys_get_temp_dir(), 'actor-action-error-');
         self::assertIsString($logFile);
+        self::assertIsString($errorLogFile);
 
         try {
-            self::assertNotFalse(ini_set('zend.exception_ignore_args', '0'));
-            self::assertNotFalse(ini_set('zend.exception_string_param_max_len', (string)self::TRACE_STRING_LIMIT));
+            Logger::setWriteLevel(LogLevel::Debug);
+            Logger::setShowLogLevel(true);
             Logger::setLogFile($logFile);
-            $errorLog->setValue(null, null);
+            Logger::setErrorLogFile($errorLogFile);
             $deliver();
             $diagnostic = file_get_contents($logFile);
+            $errorDiagnostic = file_get_contents($errorLogFile);
             self::assertIsString($diagnostic);
+            self::assertIsString($errorDiagnostic);
+            self::assertTrue($errorDiagnostic === '', 'The refusal must not be written to the error log');
 
             return $diagnostic;
         } finally {
             $mainLog->setValue(null, $previousMainLog);
             $errorLog->setValue(null, $previousErrorLog);
-            ini_set('zend.exception_ignore_args', $previousIgnoreArgs);
-            ini_set('zend.exception_string_param_max_len', $previousStringLimit);
+            Logger::setWriteLevel($previousWriteLevel);
+            Logger::setShowLogLevel($previousShowLogLevel);
             unlink($logFile);
+            unlink($errorLogFile);
         }
     }
 

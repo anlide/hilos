@@ -13,13 +13,13 @@ use Hilos\Auth\Impersonation\Takeover;
 use Hilos\Auth\Throttle\AuthThrottleSettings;
 use Hilos\Auth\Throttle\DTO\ThrottleVerdictSignalData;
 use Hilos\Auth\Throttle\ThrottleGate;
-use Hilos\Constants\ErrorConstants;
 use Hilos\Constants\HilosSignalConstants;
 use Hilos\Constants\HttpConstants;
 use Hilos\Constants\SignalConstants;
 use Hilos\Constants\SignalPayloadConstants;
 use Hilos\Constants\SignalTypeConstants;
 use Hilos\Constants\TimeConstants;
+use Hilos\Core\Action\ActionFailureLog;
 use Hilos\Core\Action\ActionFailureReason;
 use Hilos\Core\Action\ActionHostInterface;
 use Hilos\Core\Action\LookOnlyActions;
@@ -1741,39 +1741,7 @@ class PageSignalRouter
         ?string $requestId,
         Throwable $e,
     ): void {
-        if ($e instanceof ActionViewModeException) {
-            // A verdict, not a failure: nothing broke, a viewer pressed a button the mode
-            // closes. The overview of the logs collects ERROR lines - and a viewer is looking
-            // at exactly that page - so one line of INFO, with no trace to read.
-            Logger::info(
-                "Action refused in the admin view mode: host={$host->actionHostName()}, action={$action}, acceptKey={$acceptKey}",
-            );
-        } elseif ($e instanceof ActionImpersonationException) {
-            // A verdict for the same reason: an administrator inside someone else's account
-            // pressed a button the impersonation settings close there.
-            Logger::info(
-                "Action refused inside an impersonation: host={$host->actionHostName()}, action={$action}, "
-                    . "code={$e->errorCode}, acceptKey={$acceptKey}",
-            );
-        } elseif ($e instanceof ActionAccountFrozenException) {
-            Logger::info(
-                "Action refused to a frozen person: host={$host->actionHostName()}, action={$action}, acceptKey={$acceptKey}",
-            );
-        } else {
-            // The client is told an action failed, never why: the frontend shows a
-            // generic message and deliberately does not surface the backend reason.
-            // Without this log the failure exists nowhere on the server either, so
-            // a broken action is undiagnosable from the outside.
-            Logger::error(
-                "Action failed: host={$host->actionHostName()}, action={$action}, "
-                    . 'exception=' . $e::class . ', message=' . $e->getMessage(),
-                [
-                    ErrorConstants::CONTEXT_KEY_FILE => $e->getFile(),
-                    ErrorConstants::CONTEXT_KEY_LINE => $e->getLine(),
-                    ErrorConstants::CONTEXT_KEY_TRACE => $e->getTraceAsString(),
-                ],
-            );
-        }
+        ActionFailureLog::write($host->actionHostName(), $action, $acceptKey, $e);
 
         if ($requestId !== null) {
             // The failure's own text goes back only to a connection that proves an admin on
