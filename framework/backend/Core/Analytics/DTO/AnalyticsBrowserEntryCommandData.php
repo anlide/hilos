@@ -43,17 +43,13 @@ final class AnalyticsBrowserEntryCommandData extends BaseDTO implements SignalDa
         }
 
         foreach ($entryKeys as $entryKey) {
-            if (!is_string($entryKey) || AnalyticsBrowserEntry::fromJournal(
-                $entryKey,
-                $referrerDomain,
-                $utmSource,
-                $utmMedium,
-                $utmCampaign,
-                $utmTerm,
-                $utmContent,
-            ) === null) {
+            if (!AnalyticsBrowserEntry::isValidEntryKey($entryKey)) {
                 throw new InvalidFormatException('Invalid analytics browser entry probe');
             }
+        }
+
+        if (!AnalyticsBrowserEntry::isCanonicalSource($referrerDomain, $utmSource, $utmMedium, $utmCampaign, $utmTerm, $utmContent)) {
+            throw new InvalidFormatException('Invalid analytics browser entry probe');
         }
     }
 

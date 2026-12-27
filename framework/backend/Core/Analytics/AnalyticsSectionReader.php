@@ -118,11 +118,8 @@ final class AnalyticsSectionReader
             $index,
         );
 
-        $count = $row['change_count'] ?? null;
-        if (is_string($count) && (string)(int)$count === $count) {
-            $count = (int)$count;
-        }
-        if (!is_int($count) || $count < 0) {
+        $count = $this->probeCount($row['change_count'] ?? null);
+        if ($count === null) {
             throw new DatabaseRuntimeException('Analytics setting changes query returned an invalid aggregate');
         }
 
@@ -337,11 +334,8 @@ final class AnalyticsSectionReader
             $index,
         );
 
-        $count = $row['match_count'] ?? null;
-        if (is_string($count) && (string)(int)$count === $count) {
-            $count = (int)$count;
-        }
-        if (!is_int($count) || $count < 0 || $count > count($entryKeys)) {
+        $count = $this->probeCount($row['match_count'] ?? null);
+        if ($count === null || $count > count($entryKeys)) {
             throw new DatabaseRuntimeException('Analytics browser entry query returned an invalid aggregate');
         }
 
@@ -793,6 +787,19 @@ final class AnalyticsSectionReader
                   AND CAST(b.`user_identity_value` AS UNSIGNED) BETWEEN 1 AND ?
                   AND b.`first_seen_ts` <= ?' . $periodClause . '
                 GROUP BY `user_id`';
+    }
+
+    /**
+     * @param mixed $value SQL aggregate from a count probe
+     * @return ?int Nonnegative count or null for an invalid aggregate
+     */
+    private function probeCount(mixed $value): ?int
+    {
+        if (is_string($value) && (string)(int)$value === $value) {
+            $value = (int)$value;
+        }
+
+        return is_int($value) && $value >= 0 ? $value : null;
     }
 
     /**

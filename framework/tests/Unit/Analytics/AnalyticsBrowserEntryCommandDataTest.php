@@ -72,6 +72,7 @@ final class AnalyticsBrowserEntryCommandDataTest extends TestCase
         yield 'seventeen entries before counting repeats' => [['entryKeys' => array_fill(0, 17, self::PROBE['entryKeys'][0])] + self::PROBE];
         yield 'array with a missing list index' => [['entryKeys' => [1 => self::PROBE['entryKeys'][0]]] + self::PROBE];
         yield 'short key' => [['entryKeys' => ['abc']] + self::PROBE];
+        yield 'second key copied incompletely' => [['entryKeys' => [self::PROBE['entryKeys'][0], 'fedcba9876543210fedcba987654321']] + self::PROBE];
         yield 'uppercase key' => [['entryKeys' => [strtoupper(self::PROBE['entryKeys'][0])]] + self::PROBE];
         yield 'numeric key' => [['entryKeys' => [123]] + self::PROBE];
         yield 'omitted nullable field' => [array_diff_key(self::PROBE, ['utmTerm' => null])];

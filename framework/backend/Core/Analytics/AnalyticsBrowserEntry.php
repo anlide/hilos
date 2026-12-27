@@ -55,7 +55,7 @@ final readonly class AnalyticsBrowserEntry
         mixed $utmTerm = null,
         mixed $utmContent = null,
     ): ?self {
-        if (!is_string($entryKey) || preg_match(self::KEY_PATTERN, $entryKey) !== 1) {
+        if (!self::isValidEntryKey($entryKey)) {
             return null;
         }
 
@@ -93,18 +93,49 @@ final readonly class AnalyticsBrowserEntry
         ?string $utmTerm,
         ?string $utmContent,
     ): ?self {
-        if (preg_match(self::KEY_PATTERN, $entryKey) !== 1
-            || self::normalizeDomain($referrerDomain) !== $referrerDomain
-            || self::normalizeUtm($utmSource) !== $utmSource
-            || self::normalizeUtm($utmMedium) !== $utmMedium
-            || self::normalizeUtm($utmCampaign) !== $utmCampaign
-            || self::normalizeUtm($utmTerm) !== $utmTerm
-            || self::normalizeUtm($utmContent) !== $utmContent
+        if (!self::isValidEntryKey($entryKey)
+            || !self::isCanonicalSource($referrerDomain, $utmSource, $utmMedium, $utmCampaign, $utmTerm, $utmContent)
         ) {
             return null;
         }
 
         return new self($entryKey, $referrerDomain, $utmSource, $utmMedium, $utmCampaign, $utmTerm, $utmContent);
+    }
+
+    /**
+     * @internal
+     * @param mixed $value Candidate arrival key
+     * @return bool Whether the value is exactly 32 lowercase hexadecimal characters
+     */
+    public static function isValidEntryKey(mixed $value): bool
+    {
+        return is_string($value) && preg_match(self::KEY_PATTERN, $value) === 1;
+    }
+
+    /**
+     * @internal
+     * @param ?string $referrerDomain Expected referring domain
+     * @param ?string $utmSource Expected campaign source
+     * @param ?string $utmMedium Expected campaign medium
+     * @param ?string $utmCampaign Expected campaign name
+     * @param ?string $utmTerm Expected campaign term
+     * @param ?string $utmContent Expected campaign content
+     * @return bool Whether all source fields already match their canonical forms
+     */
+    public static function isCanonicalSource(
+        ?string $referrerDomain,
+        ?string $utmSource,
+        ?string $utmMedium,
+        ?string $utmCampaign,
+        ?string $utmTerm,
+        ?string $utmContent,
+    ): bool {
+        return self::normalizeDomain($referrerDomain) === $referrerDomain
+            && self::normalizeUtm($utmSource) === $utmSource
+            && self::normalizeUtm($utmMedium) === $utmMedium
+            && self::normalizeUtm($utmCampaign) === $utmCampaign
+            && self::normalizeUtm($utmTerm) === $utmTerm
+            && self::normalizeUtm($utmContent) === $utmContent;
     }
 
     /**
