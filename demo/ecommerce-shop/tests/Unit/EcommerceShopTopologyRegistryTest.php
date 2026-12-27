@@ -51,6 +51,7 @@ use Demo\EcommerceShop\Agents\Hilos\DemoHilosAgent;
 use Demo\EcommerceShop\Agents\Hilos\DemoHilosDaemonAgent;
 use Demo\EcommerceShop\Agents\Hilos\NotificationsLibraryAgent;
 use Demo\EcommerceShop\Agents\Hilos\SessionsLibraryAgent;
+use Demo\EcommerceShop\Agents\Hilos\SiteMcpAgent;
 use Demo\EcommerceShop\Agents\Hilos\UserAgent;
 use Demo\EcommerceShop\Auth\EcommerceShopAccountDataOwnerDirectory;
 use Hilos\Users\Agent\AbstractUserAgent;
@@ -91,6 +92,7 @@ use Demo\EcommerceShop\Core\Agent\Daemon\Hilos\DemoHilosAgentDaemon;
 use Demo\EcommerceShop\Core\Agent\Daemon\Hilos\DemoHilosDaemonAgentDaemon;
 use Demo\EcommerceShop\Core\Agent\Daemon\Hilos\NotificationsLibraryAgentDaemon;
 use Demo\EcommerceShop\Core\Agent\Daemon\Hilos\SessionsLibraryAgentDaemon;
+use Demo\EcommerceShop\Core\Agent\Daemon\Hilos\SiteMcpAgentDaemon;
 use Demo\EcommerceShop\Core\Agent\Daemon\Hilos\UserAgentDaemon;
 use Demo\EcommerceShop\Core\Agent\Daemon\Hilos\UsersLibraryAgentDaemon;
 use Demo\EcommerceShop\Core\Agent\Daemon\WarehousesLibraryAgentDaemon;
@@ -281,6 +283,7 @@ use Hilos\Core\Agent\Hilos\DaemonCollectorAgent;
 use Hilos\Core\Agent\Hilos\DaemonNodeAgent;
 use Hilos\Core\CLI\CliManager;
 use Hilos\Core\Feature\HilosFeature;
+use Hilos\Core\Topology\AgentHttpRouteRegistry;
 use Hilos\Copyright\CopyrightSettings;
 use Hilos\Database\ChangeLog\Archive\ChangeLogRetention;
 use Hilos\Database\ChangeLog\ChangeLogDatabase;
@@ -310,6 +313,16 @@ use Demo\EcommerceShop\Agents\Hilos\FilesLibraryAgent;
 use Demo\EcommerceShop\Core\Agent\Daemon\Hilos\FilesLibraryAgentDaemon;
 use Demo\EcommerceShop\Files\CatalogPictureUploadTarget;
 use Hilos\HilosException;
+use Hilos\Mcp\DTO\McpOperationReplySignalData;
+use Hilos\Mcp\McpAccess;
+use Hilos\Mcp\McpAddress;
+use Hilos\Mcp\McpCaller;
+use Hilos\Mcp\McpLevel;
+use Hilos\Mcp\McpOperationExecutor;
+use Hilos\Mcp\McpParameter;
+use Hilos\Mcp\McpParameterType;
+use Hilos\Mcp\McpSource;
+use Hilos\Mcp\Site\McpToolCatalog;
 use Hilos\Tables\Analytics\HilosAnalyticsActionsTable;
 use Hilos\Tables\Analytics\HilosAnalyticsBrowserSessionsTable;
 use Hilos\Tables\Analytics\HilosAnalyticsBrowserSessionListTable;
@@ -793,10 +806,58 @@ final class EcommerceShopTopologyRegistryTest extends TestCase
         ], EcommerceShopSettingsCatalog::getCatalog()[StatusSettingsCatalog::PUBLISH_DELAY_SECONDS]);
     }
 
-    /** Neither the shop nor the framework declares a Site MCP operation, so the shop's catalog is empty. */
-    public function testMcpOperationCatalogIsEmpty(): void
+    /** A guest can list and find the direct product read after the four Site services. */
+    public function testSiteMcpCatalogOffersOpenProductToGuests(): void
     {
-        self::assertSame([], iterator_to_array(Hilos::mcpOperationsOf(Hilos::class)));
+        $catalog = Hilos::mcpOperationsOf(Hilos::class);
+        $names = ['find_operation', 'run_read', 'run_change', 'run_delete', 'shop_open_product'];
+        self::assertSame($names, array_column(iterator_to_array($catalog), 'name'));
+
+        $operation = $catalog->find('shop_open_product');
+        self::assertNotNull($operation);
+        self::assertSame(McpSource::PROJECT, $operation->source);
+        self::assertSame('Open a product', $operation->title);
+        self::assertSame(
+            'Open a product by shop URL or /product/{slug}. '
+                . 'Returns name, kind, price in UAH kopecks (100 per hryvnia), description and current URL.',
+            $operation->description,
+        );
+        self::assertSame(McpAddress::SITE, $operation->address);
+        self::assertSame(McpAccess::GUEST, $operation->access);
+        self::assertSame(McpLevel::READ, $operation->level);
+        self::assertEquals([new McpParameter('url', McpParameterType::STRING, true)], $operation->parameters);
+        self::assertTrue($operation->direct);
+        self::assertSame(AgentType::PRODUCTS_LIBRARY, $operation->agentType);
+        self::assertSame([], $operation->widgets);
+
+        $guest = McpCaller::guest(McpAddress::SITE);
+        self::assertSame($names, array_column(McpToolCatalog::listTools($catalog, $guest)['tools'], 'name'));
+        self::assertSame(
+            ['shop_open_product'],
+            array_column(McpToolCatalog::findOperations($catalog, $guest, 'Open a product')['operations'], 'name'),
+        );
+    }
+
+    /** The Site pair inherits the marked POST, protocol headers and typed executor reply. */
+    public function testSiteMcpServerRoutes(): void
+    {
+        $site = HilosAgentType::HILOS_SITE_MCP;
+        $entry = Hilos::AGENTS[$site];
+        self::assertSame(SiteMcpAgent::class, AgentRegistry::workerClass($entry));
+        self::assertSame(SiteMcpAgentDaemon::class, AgentRegistry::daemonClass($entry));
+        self::assertFalse(AgentRegistry::requiresIndex($entry));
+        self::assertSame(AgentScope::CLUSTER, AgentRegistry::scope($entry));
+        self::assertSame(AgentPlacement::LEADER, AgentRegistry::placement($entry));
+        self::assertSame($site, Hilos::getHttpAgentRoutes()[HttpConstants::METHOD_POST]['/mcp']);
+        self::assertSame(['POST' => ['/mcp' => 'hilos_site_mcp']], Hilos::getMcpHttpAgentRoutes());
+        self::assertSame(
+            ['MCP-Protocol-Version', 'Mcp-Method', 'Mcp-Name'],
+            AgentHttpRouteRegistry::postHeaders(Hilos::AGENTS, $site, '/mcp'),
+        );
+        $reply = HilosSignalConstants::HILOS_SITE_MCP_REPLY;
+        self::assertSame($site, Hilos::getAgentSignalRoutes()[$reply]);
+        self::assertSame(McpOperationReplySignalData::class, Hilos::getAgentSignalDtoRoutes()[$reply]);
+        self::assertArrayNotHasKey(HilosSignalConstants::HILOS_MCP_OPERATION, Hilos::getAgentSignalRoutes());
     }
 
     /** Status requires its storage and all project-bound admin pages. */
@@ -1719,6 +1780,7 @@ final class EcommerceShopTopologyRegistryTest extends TestCase
             HilosAgentType::HILOS_ANALYTICS_WRITER,
             AgentType::HILOS_DAEMON,
             HilosAgentType::HILOS_DATA_EXPORT,
+            HilosAgentType::HILOS_SITE_MCP,
             HilosAgentType::HILOS_SESSIONS_LIBRARY,
             HilosAgentType::HILOS_USER,
             HilosAgentType::HILOS_USERS_LIBRARY,
@@ -1785,8 +1847,8 @@ final class EcommerceShopTopologyRegistryTest extends TestCase
     }
 
     /**
-     * The products library holds the products and their addresses whole. It reads categories and files
-     * and answers picture publications and fixture cleanup.
+     * The products library owns products and addresses, reads stock for Site MCP and handles
+     * picture publications and fixture cleanup.
      */
     public function testProductsLibraryPlacementOwnershipAndRoutes(): void
     {
@@ -1800,7 +1862,12 @@ final class EcommerceShopTopologyRegistryTest extends TestCase
         self::assertSame([EcommerceShopDbContext::products, EcommerceShopDbContext::productSlugs], array_keys($claims));
         self::assertSame(TruthSourceOperation::ALL, $claims[EcommerceShopDbContext::products]->asList());
         self::assertSame(TruthSourceOperation::ALL, $claims[EcommerceShopDbContext::productSlugs]->asList());
-        self::assertSame([EcommerceShopDbContext::categories, HilosDbContext::files], ProductsLibraryAgent::readDbCollections());
+        self::assertSame([
+            EcommerceShopDbContext::categories,
+            HilosDbContext::files,
+            EcommerceShopDbContext::productWarehouseStocks,
+        ], ProductsLibraryAgent::readDbCollections());
+        self::assertTrue(is_subclass_of(ProductsLibraryAgent::class, McpOperationExecutor::class));
         $signal = EcommerceShopSignalConstants::PRODUCT_PICTURE_PUBLISHED;
         self::assertSame(AgentType::PRODUCTS_LIBRARY, Hilos::getAgentSignalRoutes()[$signal]);
         self::assertSame(FilesPublishedSignalData::class, Hilos::getAgentSignalDtoRoutes()[$signal]);

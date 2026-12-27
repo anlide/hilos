@@ -10,7 +10,6 @@ use Demo\EcommerceShop\Browser\ProductPageBasis;
 use Demo\EcommerceShop\Constants\AgentType;
 use Demo\EcommerceShop\Constants\EcommerceShopSignalConstants;
 use Demo\EcommerceShop\Constants\PageConstants;
-use Demo\EcommerceShop\Constants\ProductAvailability;
 use Demo\EcommerceShop\Core\Router\DTO\CartAddProductSignalData;
 use Demo\EcommerceShop\Database\EcommerceShopDbContext;
 use Demo\EcommerceShop\Database\Entity\Item\Product as EntityProduct;
@@ -327,7 +326,7 @@ final class ProductPage extends AbstractPage
     {
         $address = ProductPageSubscribeParams::fromPageRouteParams($params);
         $reading = $this->agent instanceof ProductAgent ? $this->agent->reading() : null;
-        if ($reading === null || $reading->availability === ProductAvailability::NOT_PLACED) {
+        if ($reading === null || !$reading->isVisible()) {
             throw new PageResourceNotFoundException('Product not found.');
         }
         if ($reading->product->slug !== $address->slug) {

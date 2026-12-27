@@ -12,6 +12,7 @@ use Demo\EcommerceShop\Database\EcommerceShopDbContext;
 use Demo\EcommerceShop\Database\Entity\Item\Product as EntityProduct;
 use Demo\EcommerceShop\Files\CatalogPicturePublications;
 use Demo\EcommerceShop\Hilos;
+use Demo\EcommerceShop\ShopFront\ShopOpenProduct;
 use Hilos\Core\Agent\AbstractAgent;
 use Hilos\Core\Agent\Exception\AgentException;
 use Hilos\Core\Agent\Exception\AgentUnknownSignalException;
@@ -26,7 +27,14 @@ use Hilos\Core\TruthSource\TruthSourceOperation;
 use Hilos\Database\Context\HilosDbContext;
 use Hilos\Database\DatabaseException;
 use Hilos\Database\Object\Objects;
+use Hilos\Environment\Exception\EnvException;
+use Hilos\Environment\Exception\EnvInvalidValueException;
 use Hilos\Files\DTO\FilesPublishedSignalData;
+use Hilos\HilosException;
+use Hilos\Mcp\Exception\McpCallRefusedException;
+use Hilos\Mcp\McpAdmittedCall;
+use Hilos\Mcp\McpOperationExecutor;
+use Hilos\Mcp\McpOperationResult;
 use Hilos\Socket\Command\DTO\CommandReplyDTO;
 use Hilos\Socket\Command\DTO\CommandRequestDTO;
 use Throwable;
@@ -41,7 +49,7 @@ use Throwable;
  * holds the products and their addresses whole; everybody else reads one by key or queries the
  * database (docs/agents/architecture/entity-libraries.md).
  */
-final class ProductsLibraryAgent extends AbstractAgent
+final class ProductsLibraryAgent extends AbstractAgent implements McpOperationExecutor
 {
     /**
      * @var array<string, list<TruthSourceOperation>> The products and their addresses, both owned whole
@@ -52,12 +60,12 @@ final class ProductsLibraryAgent extends AbstractAgent
     ];
 
     /**
-     * @var list<string> The categories a product may be put in and the registry of published pictures.
-     *     Creation checks that the chosen category exists and the picture is a fresh publication.
+     * @var list<string> Categories and published pictures for product edits, warehouse stock for storefront visibility
      */
     public const array READS_DB = [
         EcommerceShopDbContext::categories,
         HilosDbContext::files,
+        EcommerceShopDbContext::productWarehouseStocks,
     ];
 
     public const string AGENT_TYPE = AgentType::PRODUCTS_LIBRARY;
@@ -109,6 +117,22 @@ final class ProductsLibraryAgent extends AbstractAgent
      */
     public function onStop(): void
     {
+    }
+
+    /**
+     * @param McpAdmittedCall $call Admitted product operation, direct or through run_read
+     * @return McpOperationResult Current storefront card
+     * @throws McpCallRefusedException When the address is invalid or names no visible product
+     * @throws EnvException When the installation environment cannot be read
+     * @throws EnvInvalidValueException When the installation origins are missing or invalid
+     * @throws HilosException When the catalog snapshot cannot be read
+     * @throws LogicException When the catalog read fails unexpectedly
+     */
+    public function executeMcp(McpAdmittedCall $call): McpOperationResult
+    {
+        return match ($call->operation->name) {
+            ShopOpenProduct::NAME => ShopOpenProduct::execute($call->arguments[ShopOpenProduct::URL]),
+        };
     }
 
     /**

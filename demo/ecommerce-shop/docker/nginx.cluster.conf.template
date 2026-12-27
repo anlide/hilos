@@ -168,6 +168,13 @@ http {
             proxy_set_header Host $http_host;
             proxy_set_header X-Real-IP $remote_addr;
         }
+        location = /mcp {
+            if ($hilos_stand_http = '') { return 421; }
+            proxy_pass http://$hilos_stand_http;
+            add_header X-Hilos-Stand-Master $upstream_addr always;
+            proxy_set_header Host $http_host;
+            proxy_set_header X-Real-IP $remote_addr;
+        }
         location ^~ /__hilos_data_export/ {
             internal;
             alias /stand-data/data_export/;

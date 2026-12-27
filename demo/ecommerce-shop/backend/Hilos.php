@@ -16,6 +16,7 @@ use Demo\EcommerceShop\Agents\Hilos\DemoHilosDaemonAgent;
 use Demo\EcommerceShop\Agents\Hilos\FilesLibraryAgent;
 use Demo\EcommerceShop\Agents\Hilos\NotificationsLibraryAgent;
 use Demo\EcommerceShop\Agents\Hilos\SessionsLibraryAgent;
+use Demo\EcommerceShop\Agents\Hilos\SiteMcpAgent;
 use Demo\EcommerceShop\Agents\Hilos\UserAgent;
 use Demo\EcommerceShop\Agents\Hilos\UsersLibraryAgent;
 use Demo\EcommerceShop\Agents\ProductAgent;
@@ -43,6 +44,7 @@ use Demo\EcommerceShop\Core\Agent\Daemon\Hilos\DemoHilosDaemonAgentDaemon;
 use Demo\EcommerceShop\Core\Agent\Daemon\Hilos\FilesLibraryAgentDaemon;
 use Demo\EcommerceShop\Core\Agent\Daemon\Hilos\NotificationsLibraryAgentDaemon;
 use Demo\EcommerceShop\Core\Agent\Daemon\Hilos\SessionsLibraryAgentDaemon;
+use Demo\EcommerceShop\Core\Agent\Daemon\Hilos\SiteMcpAgentDaemon;
 use Demo\EcommerceShop\Core\Agent\Daemon\Hilos\UserAgentDaemon;
 use Demo\EcommerceShop\Core\Agent\Daemon\Hilos\UsersLibraryAgentDaemon;
 use Demo\EcommerceShop\Core\Agent\Daemon\ProductAgentDaemon;
@@ -145,6 +147,7 @@ use Demo\EcommerceShop\Pages\CheckoutPage;
 use Demo\EcommerceShop\Pages\MainPage;
 use Demo\EcommerceShop\Pages\ProductPage;
 use Demo\EcommerceShop\Runtime\View\Context\EcommerceShopRtContext;
+use Demo\EcommerceShop\ShopFront\ShopOpenProduct;
 use Demo\EcommerceShop\Tables\Category\CategoriesTable;
 use Demo\EcommerceShop\Tables\EcommerceShopTableContext;
 use Demo\EcommerceShop\Tables\HilosUser\HilosUsersTable;
@@ -201,6 +204,11 @@ use Hilos\I18n\Library\I18nLibraryAgentDaemon;
 use Hilos\Hilos as HilosFacade;
 use Hilos\Mail\Delivery\MailDeliveryChannelAgent;
 use Hilos\Mail\Delivery\MailDeliveryChannelAgentDaemon;
+use Hilos\Mcp\McpAccess;
+use Hilos\Mcp\McpAddress;
+use Hilos\Mcp\McpLevel;
+use Hilos\Mcp\McpOperationKey;
+use Hilos\Mcp\McpParameterType;
 use Hilos\Runtime\State\Item\HilosProbeFleetStatus;
 use Hilos\Runtime\View\Context\RtContext;
 use Hilos\Tables\Analytics\HilosAnalyticsActionsTable;
@@ -307,6 +315,28 @@ final class Hilos extends HilosFacade
         HilosFeature::UPLOADS,
         HilosFeature::IMAGES,
         HilosFeature::CONTACTS,
+    ];
+
+    protected const array MCP_OPERATIONS = [
+        [
+            McpOperationKey::NAME => ShopOpenProduct::NAME,
+            McpOperationKey::TITLE => 'Open a product',
+            McpOperationKey::DESCRIPTION => 'Open a product by shop URL or /product/{slug}. '
+                . 'Returns name, kind, price in UAH kopecks (100 per hryvnia), description and current URL.',
+            McpOperationKey::ADDRESS => McpAddress::SITE->value,
+            McpOperationKey::ACCESS => McpAccess::GUEST->value,
+            McpOperationKey::LEVEL => McpLevel::READ->value,
+            McpOperationKey::PARAMETERS => [
+                [
+                    McpOperationKey::NAME => ShopOpenProduct::URL,
+                    McpOperationKey::TYPE => McpParameterType::STRING->value,
+                    McpOperationKey::REQUIRED => true,
+                ],
+            ],
+            McpOperationKey::DIRECT => true,
+            McpOperationKey::AGENT_TYPE => ProductsLibraryAgent::AGENT_TYPE,
+            McpOperationKey::WIDGETS => [],
+        ],
     ];
 
     /** A picture of a category or a product - the shop's one kind of upload (HIL-2155). */
@@ -509,6 +539,10 @@ final class Hilos extends HilosFacade
             AgentRegistryKey::WORKER => DataExportAgent::class,
             AgentRegistryKey::DAEMON => DataExportAgentDaemon::class,
             AgentRegistryKey::PLACEMENT => AgentPlacement::POLICY,
+        ],
+        HilosAgentType::HILOS_SITE_MCP => [
+            AgentRegistryKey::WORKER => SiteMcpAgent::class,
+            AgentRegistryKey::DAEMON => SiteMcpAgentDaemon::class,
         ],
         SessionsLibraryAgent::AGENT_TYPE => [
             AgentRegistryKey::WORKER => SessionsLibraryAgent::class,

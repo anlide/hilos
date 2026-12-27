@@ -180,6 +180,75 @@ test('a guest browses shop categories and sees a refusal for an unknown category
   })
 })
 
+test('Site MCP opens a guest product link without adding a viewer', async ({
+  page,
+  request,
+}) => {
+  const path = '/product/clay-pot-12-cm'
+  await gotoPage(expect, page, path, PAGE_READY)
+  await expect(page).toHaveURL(path)
+  const product = {
+    name: 'Clay pot 12 cm',
+    kind: 'stock',
+    price: 9500,
+    description:
+      'Unglazed terracotta, 12 cm across. It breathes, so the soil dries evenly.',
+    url: page.url(),
+  }
+  await expect(page.getByRole('heading', { level: 1 })).toHaveText(product.name)
+  await expect(page.getByText('Stock item', { exact: true })).toBeVisible()
+  await expect(page.getByTestId('shop-product-price')).toHaveText('₴95')
+  await expect(
+    page.getByText(product.description, { exact: true }),
+  ).toBeVisible()
+
+  const viewers = page
+    .getByTestId('product-viewer-count')
+    .filter({ visible: true })
+  const nobodyElse = 'Nobody else is looking at it now'
+  await expect(viewers).toHaveText(nobodyElse)
+
+  const id = 'open-product'
+  const version = '2026-07-28'
+  const method = 'tools/call'
+  const name = 'shop_open_product'
+  const response = await request.post('/mcp', {
+    headers: {
+      'MCP-Protocol-Version': version,
+      'Mcp-Method': method,
+      'Mcp-Name': name,
+    },
+    data: {
+      jsonrpc: '2.0',
+      id,
+      method,
+      params: {
+        name,
+        arguments: { url: product.url },
+        _meta: {
+          'io.modelcontextprotocol/protocolVersion': version,
+          'io.modelcontextprotocol/clientCapabilities': {},
+        },
+      },
+    },
+  })
+
+  expect(response.status()).toBe(200)
+  const reply = await response.json()
+  expect(reply).toEqual({
+    jsonrpc: '2.0',
+    id,
+    result: {
+      resultType: 'complete',
+      isError: false,
+      structuredContent: { value: product },
+      content: [{ type: 'text', text: expect.any(String) }],
+    },
+  })
+  expect(JSON.parse(reply.result.content[0].text)).toEqual({ value: product })
+  await expect(viewers).toHaveText(nobodyElse)
+})
+
 // Browser traces can include the guest's session cookie.
 const guestCartTest = test.extend({ trace: 'off' })
 

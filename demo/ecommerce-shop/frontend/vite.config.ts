@@ -81,6 +81,11 @@ export default defineConfig(({ mode, command, isSsrBuild }) => {
             env.VITE_DATA_EXPORT_TARGET ||
             'http://ecommerce-shop-daemon-local:8090',
         },
+        '^/mcp(?:[?]|$)': {
+          target:
+            env.VITE_DATA_EXPORT_TARGET ||
+            'http://ecommerce-shop-daemon-local:8090',
+        },
         // The WebAuthn related origins document, answered by the daemon.
         '/.well-known/webauthn': {
           target:

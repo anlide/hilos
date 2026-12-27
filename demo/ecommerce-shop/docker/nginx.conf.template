@@ -136,6 +136,11 @@ http {
             proxy_set_header Host $http_host;
             proxy_set_header X-Real-IP $remote_addr;
         }
+        location = /mcp {
+            proxy_pass http://${FRONTEND_HTML_UPSTREAM}:8090;
+            proxy_set_header Host $http_host;
+            proxy_set_header X-Real-IP $remote_addr;
+        }
         location ^~ /__hilos_data_export/ {
             internal;
             alias /data_export/;

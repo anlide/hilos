@@ -18,11 +18,9 @@ catalog](../../../framework/backend/Database/Pages/HilosPageCatalog.php#L721)
 describe admin pages. The daemon mounts the routes declared by registered
 agents through its [shared route registration](../../../framework/backend/Core/Daemon/DaemonManager.php#L1596)
 and marks declared [`MCP_HTTP_ROUTES`](../../../framework/backend/Core/Daemon/DaemonManager.php#L1604).
-The shop has no Site MCP endpoint in its current entry configuration.
-See the [local proxy map](../../../demo/ecommerce-shop/frontend/vite.config.ts#L70)
-and the [ordinary](../../../demo/ecommerce-shop/docker/nginx.conf.template#L34)
-and [cluster](../../../demo/ecommerce-shop/docker/nginx.cluster.conf.template#L62)
-HTTPS configurations.
+The [shop backend](../../../demo/ecommerce-shop/backend/Hilos.php#L543) registers
+the Site pair for `POST /mcp`. Proxy access is a
+[separate check](#1-what-is-at-this-product-link).
 
 1. Supply the same ordered `HILOS_ORIGINS` list to the build and every daemon
    node. Put the installation's primary public origin first. The list
@@ -46,18 +44,16 @@ HTTPS configurations.
    ([`installation-origins.json`](../../../framework/tests/Fixtures/installation-origins.json),
    [`InstallationOriginsTest`](../../../framework/tests/Unit/Environment/InstallationOriginsTest.php)).
 4. The client's external `Host` reaches the daemon with its port through the
-   local, ordinary and cluster proxies. The
-   [ordinary](../../../demo/ecommerce-shop/docker/nginx.conf.template) and
-   [cluster](../../../demo/ecommerce-shop/docker/nginx.cluster.conf.template)
-   nginx templates and the
-   [local file gateway](../../../demo/ecommerce-shop/docker/nginx.files-local.conf)
-   set `proxy_set_header Host $http_host;` in every proxied location, and the
-   [development proxy](../../../demo/ecommerce-shop/frontend/vite.config.ts)
-   leaves the header alone.
+   local, ordinary and cluster proxies. The shop's exact `POST /mcp` route is
+   connected at all three entries: [Vite](../../../demo/ecommerce-shop/frontend/vite.config.ts),
+   [ordinary nginx](../../../demo/ecommerce-shop/docker/nginx.conf.template) and
+   [cluster nginx](../../../demo/ecommerce-shop/docker/nginx.cluster.conf.template).
+   The nginx templates set `proxy_set_header Host $http_host;` in each proxied
+   location, and Vite leaves the header alone.
    [`DemoProxyHostGuardTest`](../../../framework/tests/Unit/Environment/DemoProxyHostGuardTest.php)
-   refuses any other form in the proxy files of the demos. These files have no
-   location for an MCP route: a project that mounts one proxies it with the same
-   header.
+   refuses any other Host form in the proxy files of the demos.
+   [`ShopMcpProxyTest`](../../../demo/ecommerce-shop/tests/Unit/ShopMcpProxyTest.php)
+   checks the exact MCP route and daemon target at each shop entry.
 
 ## Which Requests Reach Site?
 
@@ -114,6 +110,10 @@ as the worker and one of [`AbstractSiteMcpAgentDaemon`](../../../framework/backe
 as the daemon. The agent declares `POST /mcp` with its protocol headers and marks
 it as an MCP route. See the [fixture facade](../../../framework/tests/Fixtures/Mcp/SiteMcpFixtureHilos.php#L16)
 and [`SiteMcpTopologyTest`](../../../framework/tests/Unit/Mcp/SiteMcpTopologyTest.php).
+The shop's [worker](../../../demo/ecommerce-shop/backend/Agents/Hilos/SiteMcpAgent.php)
+and [daemon](../../../demo/ecommerce-shop/backend/Core/Agent/Daemon/Hilos/SiteMcpAgentDaemon.php)
+inherit these declarations. The [shop topology test](../../../demo/ecommerce-shop/tests/Unit/EcommerceShopTopologyRegistryTest.php#L842)
+checks the leader placement, POST route, MCP marker, three headers and typed reply route.
 
 For guest rights with a browser cookie in either exchange, see the
 [caller check](#from-a-tool-to-an-operation).
@@ -915,23 +915,50 @@ and the [old link after a rename](../../../demo/ecommerce-shop/tests/e2e/tests/s
 
 1. Check that the shop connects `POST /mcp` and offers the guest a frequent
    operation to open `/product/clay-pot-12-cm` directly by URL at each
-   entry point — [local](../../../demo/ecommerce-shop/frontend/vite.config.ts#L70),
-   [ordinary](../../../demo/ecommerce-shop/docker/nginx.conf.template#L34) and
-   [cluster](../../../demo/ecommerce-shop/docker/nginx.cluster.conf.template#L62) (not in the code yet — HIL-2732).
-2. [Admission](#admission) checks access and arguments the same way for every
-   operation. Check that the product operation admits a guest and takes the
-   link as its argument (not in the code yet — HIL-2732).
-3. Compare the executor's reply with the storefront for “Clay pot 12 cm”,
-   kind `stock`, price 95 ₴, description and current link (not in the code yet — HIL-2732).
-   Verify that a former link returns the current address and that an exact
-   current match takes precedence over history (not in the code yet — HIL-2732).
-   Check that the call creates no page subscription and adds no
-   [viewer](../../../demo/ecommerce-shop/backend/Pages/ProductPage.php#L204)
-   (not in the code yet — HIL-2732).
-4. A read [opens no change receipt](#the-change-receipt). Expect that of the product
-   operation too, with the product data unchanged (not in the code yet — HIL-2732).
-5. A direct call is [one fact](#what-analytics-counts). Check for one `ok` with the level
-   `read` per call of the product operation (not in the code yet — HIL-2732).
+   entry point. The [Vite proxy](../../../demo/ecommerce-shop/frontend/vite.config.ts#L84)
+   matches only `/mcp` with an optional query and uses the same HTTP daemon
+   target as `/_hilos/data-export`. The [ordinary nginx location](../../../demo/ecommerce-shop/docker/nginx.conf.template#L139)
+   sends the exact path to the configured daemon; the [cluster nginx location](../../../demo/ecommerce-shop/docker/nginx.cluster.conf.template#L171)
+   sends it to the selected HTTP node and returns 421 when no node is selected.
+   [`ShopMcpProxyTest`](../../../demo/ecommerce-shop/tests/Unit/ShopMcpProxyTest.php)
+   checks these three routes.
+2. The shop [declares](../../../demo/ecommerce-shop/backend/Hilos.php#L320)
+   `shop_open_product` as a direct Site guest read with one required string, `url`.
+   The [catalog test](../../../demo/ecommerce-shop/tests/Unit/EcommerceShopTopologyRegistryTest.php#L810)
+   finds it after the four services in `tools/list` and by title in `find_operation`.
+   Both [call forms](#tool-message-forms) accept the same link. For example, the
+   `tools/call` parameters for the clay pot are
+   `{"name":"shop_open_product","arguments":{"url":"/product/clay-pot-12-cm"}}`
+   or `{"name":"run_read","arguments":{"operation":"shop_open_product","params":{"url":"/product/clay-pot-12-cm"}}}`.
+   [Invalid links and argument maps](../../../demo/ecommerce-shop/tests/Integration/ShopOpenProductTest.php#L115)
+   give `invalid_parameters`.
+3. The [products library](../../../demo/ecommerce-shop/backend/Agents/ProductsLibraryAgent.php#L131)
+   runs [`ShopOpenProduct`](../../../demo/ecommerce-shop/backend/ShopFront/ShopOpenProduct.php#L31).
+   [`ShopProductUrl`](../../../demo/ecommerce-shop/backend/ShopFront/ShopProductUrl.php)
+   accepts a shop URL or a root-relative product path. Each call reads a fresh
+   storefront snapshot. The [rename test](../../../demo/ecommerce-shop/tests/Integration/ShopOpenProductTest.php#L53)
+   checks the new price and current absolute URL at both addresses, including
+   after a rename back. The operation reads the card without entering the
+   [page subscription that counts viewers](../../../demo/ecommerce-shop/backend/Pages/ProductPage.php#L211).
+4. A read [opens no change receipt](#the-change-receipt). The [shop integration
+   test](../../../demo/ecommerce-shop/tests/Integration/ShopOpenProductTest.php#L27)
+   checks the entire value for “Clay pot 12 cm” on both paths — `name`, `kind`
+   (`stock`), `price` (9500 kopecks), `description` and `url` on the primary
+   origin — and compares the stored product row before and after the calls.
+   The [guest e2e](../../../demo/ecommerce-shop/tests/e2e/tests/shop-front.spec.ts#L183)
+   sends the open page's URL to `POST /mcp` through the shop's nginx in a
+   separate HTTP context. It checks all five fields against the storefront
+   in both `structuredContent.value` and the JSON text of the 2026-07-28
+   reply. The page shows no other viewer before or after the call.
+5. For each successful `shop_open_product` call, Site hands analytics
+   [one fact](#what-analytics-counts) with level `read` and outcome `ok`.
+   [`McpCallObservation::finish()`](../../../framework/backend/Mcp/Site/McpCallObservation.php#L89)
+   reports the target [once](../../../framework/tests/Unit/Mcp/McpCallObservationTest.php#L63),
+   without the URL, arguments or reply. The
+   [guest HTTP test](../../../framework/tests/Integration/SiteMcpToolsIntegrationTest.php#L110)
+   checks this for a fixture read called directly and through `run_read`.
+   The [analytics test](../../../framework/tests/Unit/Mcp/SiteMcpAnalyticsTest.php#L102)
+   counts a preceding search separately.
 
 ### 2. How Many Are Left?
 
@@ -988,11 +1015,16 @@ The page subscription's 404 defines no MCP error code.
 
 1. [Admission](#admission) does not look for the object. A call for a missing one
    is admitted, and the fixture executor [answers `not_found`](../../../framework/tests/Integration/McpAdmissionIntegrationTest.php#L144).
-   Check that the product operation admits the guest with a well-formed link in
-   each case (not in the code yet — HIL-2732).
-2. Expect the executor to return the same “product not found” for an
-   unknown link and an unplaced unique piece, while the zero-stock clay
-   pot still has a visible card (not in the code yet — HIL-2732).
+   The [shop test](../../../demo/ecommerce-shop/tests/Integration/ShopOpenProductTest.php#L80)
+   admits a guest with an unknown link and with both links of an unplaced
+   unique piece, directly and through `run_read`.
+2. The executor checks the [storefront visibility rule](../../../demo/ecommerce-shop/backend/ShopFront/ProductReading.php#L97)
+   before building the current URL. Each missing case gives the same
+   `not_found` with “Product not found.” at the executor. The
+   [HTTP formatter](../../../framework/backend/Mcp/Protocol/McpToolReply.php#L140)
+   supplies the public message for that outcome. Both links return the card
+   after placement. The [stock item at zero](../../../demo/ecommerce-shop/tests/Integration/ShopOpenProductTest.php#L27)
+   stays visible.
 3. Check the same two missing results through the stock operation, a
    successful 0 for the visible pot and availability for the
    [unique orchid](../../../demo/ecommerce-shop/backend/Database/Migration/Seed/001_hilos_flowers.sql#L165)
@@ -1000,10 +1032,15 @@ The page subscription's 404 defines no MCP error code.
    (not in the code yet — HIL-2733).
 4. A read [opens no change receipt](#the-change-receipt), whatever it finds. Check for no
    write and no receipt in all four cases (not in the code yet — HIL-2733).
-5. A call for a missing object gives [one fact](#what-analytics-counts) with the outcome
-   `not_found` under the name of its operation. Check for one read fact with the actual
-   outcome per call of the product operation (not in the code yet — HIL-2732) and of the
-   stock operation (not in the code yet — HIL-2733).
+5. For a missing product, Site reports [one fact](#what-analytics-counts)
+   for `shop_open_product` at level `read` with outcome `not_found`.
+   [`McpCallObservation::outcomeOf()`](../../../framework/backend/Mcp/Site/McpCallObservation.php#L74)
+   [preserves the executor's refusal](../../../framework/tests/Unit/Mcp/McpCallObservationTest.php#L172).
+   The [missing record test](../../../framework/tests/Integration/SiteMcpToolsIntegrationTest.php#L224)
+   checks one `not_found` per call under the fixture operation's name and
+   level (`change`), directly and through `run_change`. Check for one read
+   fact with the actual outcome per call of the stock operation
+   (not in the code yet — HIL-2733).
 
 ### 4. Can A Caller Still Write After Finding A Tool?
 

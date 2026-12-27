@@ -50,8 +50,15 @@ abstract class ProductsLibraryEnvironment extends RollbackIntegrationTestCase
     protected function setUpInTransaction(): void
     {
         self::emptyCatalog();
+        $this->productsLibrary()->onStart();
+    }
+
+    /** @return ProductsLibraryAgent Library whose claim and execution frame are active for this case */
+    protected function productsLibrary(): ProductsLibraryAgent
+    {
         self::assertNotNull($this->library);
-        $this->library->onStart();
+
+        return $this->library;
     }
 
     /** Releases the library's claim and restores the caller after the harness rolls back. */

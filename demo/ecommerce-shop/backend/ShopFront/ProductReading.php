@@ -93,6 +93,12 @@ final readonly class ProductReading
         );
     }
 
+    /** @return bool Whether the product can be shown on the storefront */
+    public function isVisible(): bool
+    {
+        return $this->availability !== ProductAvailability::NOT_PLACED;
+    }
+
     /** @return string Compact comparison of the source values that draw the public card */
     public function fingerprint(): string
     {
