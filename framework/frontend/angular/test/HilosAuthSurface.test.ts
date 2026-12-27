@@ -43,6 +43,7 @@ import {
   createSignal,
   DEFAULT_DETECT_DEBOUNCE_MS,
   DEFAULT_SPINNER_DELAY_MS,
+  dropOAuthAccount,
   MAGIC_LINK_METHOD_KEY,
   OAUTH_AUTHORIZE_SIGNAL,
   OAUTH_RESULT_SIGNAL,
@@ -426,6 +427,9 @@ const GITHUB_PROVIDER = 'oauth:github'
  */
 const OAUTH_REASON_LOGIN_FAILED = 'oauth_login_failed'
 
+/** The address the provider vouches for in the held-consent cases. */
+const PROVIDER_EMAIL = 'new@example.test'
+
 /** What the trip says when a sign-in exchange failed (oauthLogin.ts). */
 const OAUTH_FAILED_MESSAGE = 'OAuth login failed. Please try again.'
 
@@ -606,6 +610,27 @@ function oauthTripWorld(): TripWorld {
   activeTrip = world
 
   return world
+}
+
+/**
+ * Finish a first provider sign-in while no form is open, so its proof waits in
+ * the tab for the form that comes next.
+ *
+ * @param world The trip world to ride.
+ */
+async function holdProviderConsent(world: TripWorld): Promise<void> {
+  const oauth = createOAuthLogin(world.context)
+  await oauth.startOAuthLogin(GITHUB_PROVIDER)
+  world.courier('')
+  world.emit(OAUTH_RESULT_SIGNAL, {
+    acceptKey: 'accept-1',
+    provider: GITHUB_PROVIDER,
+    reason: OAUTH_REASON_CONSENT_REQUIRED,
+    message: null,
+    email: PROVIDER_EMAIL,
+    accountToken: 'signed-account-token',
+  })
+  expect(oauth.peekOAuthAccount()?.email).toBe(PROVIDER_EMAIL)
 }
 
 /**
@@ -1173,6 +1198,102 @@ describe('HilosAuthSurface', () => {
       expect(createOAuthLogin(world.context).peekOAuthAccount()).toBeNull()
     },
   )
+
+  it('restores provider consent on a form opened after the exchange and drops it when the form leaves', async () => {
+    const world = oauthTripWorld()
+    await holdProviderConsent(world)
+    const fixture = mountSurface(world)
+    await flush(fixture)
+
+    expect(byId(fixture, 'auth-consent-provider')?.textContent?.trim()).toBe(
+      PROVIDER_EMAIL,
+    )
+    expect(window.open).toHaveBeenCalledOnce()
+
+    fixture.destroy()
+    expect(createOAuthLogin(world.context).peekOAuthAccount()).toBeNull()
+  })
+
+  it.each<
+    [
+      kind: string,
+      element: string,
+      arrange: (context: HilosAuthContext) => (() => void) | void,
+    ]
+  >([
+    [
+      'a second factor being waited for',
+      'auth-code',
+      ({ scopes }) =>
+        scopes.session.data.set(PENDING_AUTH_STEP_SLOT, {
+          identifier: null,
+          kind: null,
+          intent: 'login',
+          step: 'second_factor',
+          channel: null,
+          expiresAt: Date.now() + 600000,
+          code: null,
+          message: null,
+          secondFactor: { trustDeviceDays: 30, resetEffectiveAt: null },
+        }),
+    ],
+    [
+      'a session acknowledgement',
+      'auth-continue',
+      ({ scopes }) =>
+        scopes.session.data.set(PENDING_ACK_SLOT, SESSION_ACK_REGISTERED),
+    ],
+    [
+      'a closed account',
+      'auth-identifier',
+      ({ scopes }) =>
+        scopes.session.data.set('accountBlocked', {
+          identifier: PROVIDER_EMAIL,
+        }),
+    ],
+    [
+      'a signed-in person',
+      'auth-identifier',
+      ({ scopes }) =>
+        scopes.session.data.set('currentUser', { entityType: 'user', id: 7 }),
+    ],
+    [
+      'a link started by email',
+      'auth-link-prompt',
+      (context) => {
+        const oauth = createOAuthLogin(context)
+        const userId = createSignal<number | null>(null)
+        const stopReplay = oauth.bindOAuthLinkReplay(userId)
+        oauth.armOAuthLink('existing@example.test', 'link-proof')
+
+        return () => {
+          // A sign-in is what consumes the armed link.
+          userId.set(7)
+          stopReplay()
+        }
+      },
+    ],
+  ])('puts %s before provider consent', async (_kind, element, arrange) => {
+    const world = oauthTripWorld()
+    await holdProviderConsent(world)
+    const settle = arrange(world.context)
+    const dispatch = vi.spyOn(world.context.actions, 'dispatch')
+    const fixture = mountSurface(world)
+    try {
+      await flush(fixture)
+
+      expect(byId(fixture, element)).not.toBeNull()
+      expect(byId(fixture, 'auth-consent-provider')).toBeNull()
+      // Nor was the step entered and left again before the screen settled.
+      expect(dispatch.mock.calls.map(([action]) => action)).not.toContain(
+        AUTH_ACTION_LEGAL_CONSENT,
+      )
+    } finally {
+      fixture.destroy()
+      settle?.()
+      dropOAuthAccount()
+    }
+  })
 
   it('returns quietly when the person ends the trip', async () => {
     const world = oauthTripWorld()

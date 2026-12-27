@@ -49,7 +49,8 @@
 // while a document waits for a decision, the window it opens (raised by itself
 // on a sign-in in this tab), and, once the deadline has passed and the account
 // is frozen, the same screen in the content's place on every page the freeze
-// does not leave open — after the "Access closed" card, before the content.
+// does not leave open — after the "Access closed" card, before the content. An
+// OAuth return page that is all the content stays through it.
 // Styling is Bootstrap classes only and the
 // shell carries no CSS of its own (styling-rules.md); the status and admin
 // icons are Bootstrap Icons (`bi-*`). In a takeover that only looks the
@@ -66,6 +67,7 @@ import {
   Component,
   DestroyRef,
   ElementRef,
+  afterEveryRender,
   afterRenderEffect,
   viewChild,
   contentChild,
@@ -149,6 +151,7 @@ import { HilosMaintenance } from './HilosMaintenance.js'
 import { LoadingButton } from './LoadingButton.js'
 import { HilosToastHost } from './HilosToastHost.js'
 import type { HilosToastCorner } from './hilosToastCorner.js'
+import { HilosOAuthCallbackPage } from './auth/HilosOAuthCallbackPage.js'
 import { HilosOAuthWaitModal } from './auth/HilosOAuthWaitModal.js'
 import { HilosLanguageMenu } from './HilosLanguageMenu.js'
 import { HilosLanguageWindow } from './HilosLanguageWindow.js'
@@ -177,6 +180,30 @@ const CONN_VISUAL: Record<ConnectionState, ConnVisual> = {
   connecting: { icon: 'bi-arrow-repeat', color: 'text-success' },
   reconnecting: { icon: 'bi-arrow-repeat', color: 'text-warning' },
   disconnected: { icon: 'bi-exclamation-triangle-fill', color: 'text-danger' },
+}
+
+/**
+ * Whether an element is a direct child of the page area with no other element
+ * or text beside it; the comments Angular anchors its blocks on do not count.
+ *
+ * @param element The element asked about.
+ * @param area The page area, or undefined while the shell draws none.
+ * @returns True when the element is all the area shows.
+ */
+function isSoleContent(
+  element: HTMLElement,
+  area: HTMLElement | undefined,
+): boolean {
+  return (
+    area !== undefined &&
+    element.parentNode === area &&
+    Array.from(area.childNodes).every(
+      (node) =>
+        node === element ||
+        node.nodeType === Node.COMMENT_NODE ||
+        (node.nodeType === Node.TEXT_NODE && !node.textContent?.trim()),
+    )
+  )
 }
 
 /**
@@ -785,6 +812,11 @@ const CONN_VISUAL: Record<ConnectionState, ConnVisual> = {
 })
 export class HilosLayout {
   protected readonly pageTemplate = contentChild(HilosPageTemplate)
+  // Found by its type inside the page template, so a configured return path
+  // needs no declaration of its own.
+  private readonly oauthReturnPage = contentChild(HilosOAuthCallbackPage, {
+    read: ElementRef<HTMLElement>,
+  })
 
   /** The connection whose live state the shell indicator mirrors. */
   readonly connection = input.required<HilosConnection>()
@@ -1078,11 +1110,21 @@ export class HilosLayout {
       ? ''
       : formatHilosLegalReconsentBadge(due, this.reconsentNow())
   })
+  private readonly currentPath = this.router
+    ? hilosSignal(this.router.currentPath)
+    : signal('')
+  // The path on which the OAuth return page was last drawn with nothing beside
+  // it, or null. Such a page stays while its session turns frozen: the tab that
+  // started the attempt waits for it. The path is kept because the page leaves
+  // the query only after the shell has drawn: a departure has to raise the
+  // freeze screen at once, before the next page is created under it.
+  private readonly soleReturnPath = signal<string | null>(null)
   protected readonly frozenShown = computed(
     () =>
       !this.publicStatus() &&
       this.frozen() &&
-      !HILOS_FROZEN_OPEN_PAGES.includes(this.currentRoute().page ?? ''),
+      !HILOS_FROZEN_OPEN_PAGES.includes(this.currentRoute().page ?? '') &&
+      this.soleReturnPath() !== this.currentPath(),
   )
 
   constructor() {
@@ -1127,6 +1169,19 @@ export class HilosLayout {
           descriptionId: HILOS_CONNECTION_STATUS_TEXT_ID,
         }),
       )
+    })
+    // Every render, because what stands beside the return page is project
+    // content the shell has no signal for.
+    afterEveryRender({
+      read: () => {
+        const page = this.oauthReturnPage()?.nativeElement
+        this.soleReturnPath.set(
+          page !== undefined &&
+            isSoleContent(page, this.pageFieldset()?.nativeElement)
+            ? this.currentPath()
+            : null,
+        )
+      },
     })
     afterRenderEffect((onCleanup) => {
       const root = this.footer()?.nativeElement

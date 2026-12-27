@@ -116,7 +116,9 @@ The src root stays thin and the boot wiring lives in `src/app/bootstrap/`
   wrapper closing the project's `HilosAuthContext` over the framework
   `HilosAuthSurface`), together with any auth-route branches. The shell creates
   this view only when the page is allowed and destroys it under maintenance,
-  account blocking or legal freeze. A disconnection keeps the mounted view.
+  account blocking or legal freeze. An OAuth return page already on screen stays
+  through a legal freeze while it is the only content of `ng-template hilosPage`.
+  A disconnection keeps the mounted view.
   The existing public `/status` and legal-freeze page exceptions still apply.
 - State in components via `hilosSignal(…)` and `connectionStateSignal(connection)`
   from `@hilos/angular/base` — call them in an injection context (e.g. a component

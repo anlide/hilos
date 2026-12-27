@@ -74,12 +74,14 @@ import {
   oauthTripTitle,
   PASSWORD_METHOD_KEY,
   PASSWORD_MIN_LENGTH,
+  sessionAccountBlocked,
   sessionAuthMethods,
   sessionCodeDelivery,
   sessionPasskeyAllowsUnproven,
   sessionPendingAck,
   sessionPendingAuthStep,
   sessionSecondFactorPolicy,
+  sessionUserId,
   shouldLowerAckPanel,
   SMS_CODE_CHANNEL,
   TELEGRAM_CODE_CHANNEL,
@@ -2901,6 +2903,21 @@ export class HilosAuthSurface {
       if (patch !== null) {
         this.panelRaisedByAck = true
         auth.applyExternal(patch)
+      } else if (
+        this.pendingAuthStep().get() === null &&
+        // Read from core: the linkPrompt mirror would re-run the whole mount.
+        this.oauth().peekOAuthLink() === null &&
+        sessionAccountBlocked(context.scopes).get() === null &&
+        sessionUserId(context.scopes).get() === null
+      ) {
+        const account = this.oauth().peekOAuthAccount()
+        if (account !== null) {
+          auth.applyExternal({
+            step: 'consent',
+            intent: 'register',
+            methodKey: account.provider,
+          })
+        }
       }
 
       onCleanup(() => {

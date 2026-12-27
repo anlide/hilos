@@ -32,7 +32,15 @@ import {
   PAGE_REFUSED,
   gotoAuthReturn,
   gotoPage,
+  acceptTermsAsNewAccount,
+  chooseAccount,
+  confirmConsent,
+  denyConsent,
+  expectOAuthCallback,
+  separateSessionAddress,
+  waitForProviderWindow,
 } from '../../../../../framework/frontend/e2e/index.js'
+import { standAddresses } from '../../../../../framework/frontend/scripts/standAddresses.mjs'
 import { declareOAuthAccount } from '../../../../../framework/frontend/scripts/standOAuth.mjs'
 import {
   uniquePhone,
@@ -499,48 +507,86 @@ test('signs in by a phone code over every channel the demo registers', async ({
   })
 })
 
-// OAuth (HIL-281, HIL-633, HIL-924). The stand's provider emulator plays both
-// providers: the click opens its consent screen in a window of its own, the person
-// confirms the declared account, the provider sends that window back to the
-// callback, and it couriers the code to the page that started it and closes. The
-// leader-pinned OAuth agent exchanges the code and reads userinfo over HTTPS, then
-// resolves the (provider, subject) to a fresh account. Both providers are walked,
-// each with its own declared account — an id and an address no other test holds,
-// so the second sign-in is a plain one rather than cross-provider linking by
-// address (HIL-282). GitHub's step also proves the transport names a User-Agent:
-// the emulator's GitHub refuses userinfo with 403 without one, as the live one does.
-// The wait for the provider's window starts before the click, which opens it
-// synchronously.
+// OAuth (HIL-281, HIL-633, HIL-924, HIL-2828). The stand's provider emulator plays
+// both providers: the click opens its consent screen in a window of its own, the
+// person answers, and the provider sends that window back to the return page on the
+// primary address, the only one it knows. The return page hands the answer to the tab
+// that began the trip and changes nothing itself; that tab does the exchange and
+// closes the window. The leader-pinned OAuth agent exchanges the code and reads
+// userinfo over HTTPS, then resolves the (provider, subject) to a fresh account.
+//
+// GitHub is walked from an additional address whose session is not the primary
+// address's, so its window comes back as another visitor, with cookies of its own:
+// once refused, once granted. Google is walked on the primary address, which that
+// window has visited by then and must have left a guest. Each provider has its own
+// declared account — an id and an address no other test holds, so the second sign-in
+// is a plain one rather than cross-provider linking by address (HIL-282). GitHub's
+// trip also proves the transport names a User-Agent: the emulator's GitHub refuses
+// userinfo with 403 without one, as the live one does. The wait for the provider's
+// window starts before the click, which opens it synchronously.
 
 test('signs in through every OAuth provider the demo offers', async ({
+  browser,
   page,
 }) => {
-  await gotoPage(expect, page, '/')
-  await expect(page.getByTestId('conn-state')).toHaveText('connected')
+  const { primary } = standAddresses()
+  const additional = await separateSessionAddress(browser)
 
-  await test.step('GitHub', async () => {
+  async function openGitHub(): Promise<Page> {
+    const providerWindow = waitForProviderWindow(page)
+    await page.getByTestId('auth-icon-oauth-github').click()
+    return providerWindow
+  }
+
+  await test.step('GitHub: a refusal returns quietly to the form', async () => {
+    await gotoPage(expect, page, `${additional}/`)
+    await expect(page.getByTestId('conn-state')).toHaveText('connected')
+    await expect(page.getByTestId('self-user')).not.toBeEmpty()
     await expect(page.getByTestId('self-user-id')).toBeEmpty()
     await openSignIn(expect, page)
 
+    const providerWindow = await openGitHub()
+    await Promise.all([
+      expectOAuthCallback(expect, providerWindow, primary),
+      providerWindow.waitForEvent('close'),
+      denyConsent(providerWindow),
+    ])
+
+    await expect(page.getByTestId('auth-oauth-wait')).toHaveCount(0)
+    await expect(page.getByTestId('auth-identifier')).toBeVisible()
+    await expect(page.getByTestId('auth-error')).toHaveCount(0)
+    await expect(page.getByTestId('auth-notice')).toHaveCount(0)
+    await expect(page.getByTestId('self-user-id')).toBeEmpty()
+    await expect(page.getByTestId('nav-signin')).toHaveCount(1)
+  })
+
+  await test.step('GitHub: consent signs in the tab that began the trip', async () => {
     const account = await declareOAuthAccount('github', {
       email: uniqueEmail(),
     })
-    const signingIn = signUpAs(page, account)
-    await page.getByTestId('auth-icon-oauth-github').click()
-    await signingIn
+    const providerWindow = await openGitHub()
+    await chooseAccount(providerWindow, account)
+    await Promise.all([
+      expectOAuthCallback(expect, providerWindow, primary),
+      providerWindow.waitForEvent('close'),
+      confirmConsent(providerWindow),
+    ])
+    await acceptTermsAsNewAccount(page)
 
     // The upgrade is the whole outcome: the shell grows the signed-in region and
     // the identity line names an account this demo's users table now holds.
     await expect(page.getByTestId('nav-logout')).toBeVisible()
     await expect(page.getByTestId('self-user-id')).not.toBeEmpty()
     await expect(page.getByTestId('nav-signin')).toHaveCount(0)
-
-    // Each provider signs in its own account, so the second trip must start from a
-    // guest — on a signed session it would prove something else.
-    await logout(expect, page)
+    await expect(page).toHaveURL(`${additional}/`)
   })
 
   await test.step('Google', async () => {
+    // No sign-out in between: the primary address has a session of its own, and
+    // GitHub's return window, which landed there, signed nobody in.
+    await gotoPage(expect, page, `${primary}/`)
+    await expect(page.getByTestId('conn-state')).toHaveText('connected')
+    await expect(page.getByTestId('self-user')).not.toBeEmpty()
     await expect(page.getByTestId('self-user-id')).toBeEmpty()
     await openSignIn(expect, page)
 
