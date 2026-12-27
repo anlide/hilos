@@ -11,8 +11,8 @@ use JsonException;
 /**
  * Writes the HTTP answer to a client whose operation call has ended.
  *
- * An implementation keeps no state: one instance may wait with several calls at once and write their
- * answers in any order. It never names the connection, because the server addresses the answer itself.
+ * An implementation keeps no mutable state, so it can write answers in any order. It never names
+ * the connection, because the server addresses the answer itself.
  */
 interface McpOperationReplyFormatter
 {

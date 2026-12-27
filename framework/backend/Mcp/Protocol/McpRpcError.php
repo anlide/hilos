@@ -13,12 +13,17 @@ enum McpRpcError: int
     case INVALID_REQUEST = -32600;
     case METHOD_NOT_FOUND = -32601;
     case INVALID_PARAMS = -32602;
+    case INTERNAL_ERROR = -32603;
     case HEADER_MISMATCH = -32020;
     case UNSUPPORTED_PROTOCOL_VERSION = -32022;
 
     /** @return int Status of the HTTP response that carries the error */
     public function httpStatus(): int
     {
-        return $this === self::METHOD_NOT_FOUND ? HttpConstants::HTTP_NOT_FOUND : HttpConstants::HTTP_BAD_REQUEST;
+        return match ($this) {
+            self::METHOD_NOT_FOUND => HttpConstants::HTTP_NOT_FOUND,
+            self::INTERNAL_ERROR => HttpConstants::HTTP_INTERNAL_ERROR,
+            default => HttpConstants::HTTP_BAD_REQUEST,
+        };
     }
 }

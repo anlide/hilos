@@ -244,7 +244,9 @@ final class SiteMcpAnalyticsTest extends TestCase
         yield 'caller of the other address' => [
             $quote, ['amount' => 1], $quote, McpLevel::READ, AnalyticsMcpOutcome::ERROR, McpCaller::guest(McpAddress::ADMIN),
         ];
-        yield 'search without an answer here' => ['find_operation', [], 'find_operation', McpLevel::READ, AnalyticsMcpOutcome::ERROR];
+        yield 'search without an answer here' => [
+            'find_operation', ['query' => 'quote'], 'find_operation', McpLevel::READ, AnalyticsMcpOutcome::ERROR,
+        ];
     }
 
     /**
@@ -292,7 +294,7 @@ final class SiteMcpAnalyticsTest extends TestCase
             $this->ask($request);
             $statuses[] = $this->reply()->status;
         }
-        self::assertSame([200, 200, 202, 200, 404, 400, 400, 400, 400], $statuses);
+        self::assertSame([200, 200, 202, 200, 200, 400, 400, 400, 400], $statuses);
         self::assertSame([], $this->facts);
 
         $this->ask($call);
@@ -384,7 +386,7 @@ final class SiteMcpAnalyticsTest extends TestCase
     }
 }
 
-/** The delivery project with the search and one runner of Hilos and an operation of the admin address. */
+/** The delivery project with an additional operation of the admin address. */
 class McpAnalyticsHilos extends McpDeliveryFixtureHilos
 {
     protected const array MCP_OPERATIONS = [
@@ -401,16 +403,6 @@ class McpAnalyticsHilos extends McpDeliveryFixtureHilos
             McpOperationKey::AGENT_TYPE => McpDeliveryFixtureQuoteAgent::AGENT_TYPE,
         ],
     ];
-
-    /** @return list<array<string, mixed>> Service declarations */
-    protected static function frameworkMcpOperations(): array
-    {
-        return array_map(
-            static fn (string $name): array => [McpOperationKey::AGENT_TYPE => McpDeliveryFixtureQuoteAgent::AGENT_TYPE]
-                + McpTestOperations::service($name, McpLevel::READ),
-            ['find_operation', 'run_read'],
-        );
-    }
 }
 
 /** The same project with one operation declared twice. */

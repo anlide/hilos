@@ -23,13 +23,6 @@ final readonly class McpOperationDefinition
         McpOperationKey::AGENT_TYPE,
     ];
     private const array PARAMETER_FIELDS = [McpOperationKey::NAME, McpOperationKey::TYPE, McpOperationKey::REQUIRED];
-    private const string FIND_OPERATION = 'find_operation';
-    private const array SERVICE_LEVELS = [
-        self::FIND_OPERATION => McpLevel::READ,
-        'run_read' => McpLevel::READ,
-        'run_change' => McpLevel::CHANGE,
-        'run_delete' => McpLevel::DELETE,
-    ];
 
     /**
      * @param list<McpParameter> $parameters Parameters in declaration order
@@ -113,13 +106,13 @@ final readonly class McpOperationDefinition
     /** @return bool Whether this is one of the reserved Hilos operations that search for and run the others */
     public function isService(): bool
     {
-        return isset(self::SERVICE_LEVELS[$this->name]);
+        return McpServiceOperations::levelOf($this->name) !== null;
     }
 
     /** @return bool Whether this is one of the reserved Hilos operations that run another one */
     public function isRunner(): bool
     {
-        return $this->isService() && $this->name !== self::FIND_OPERATION;
+        return $this->isService() && $this->name !== McpServiceOperations::FIND_OPERATION;
     }
 
     /**
@@ -174,7 +167,7 @@ final readonly class McpOperationDefinition
         McpLevel $level,
         bool $direct,
     ): void {
-        $serviceLevel = self::SERVICE_LEVELS[$name] ?? null;
+        $serviceLevel = McpServiceOperations::levelOf($name);
         if ($serviceLevel !== null) {
             if ($source !== McpSource::HILOS) {
                 throw McpDeclarationException::forField(McpOperationKey::NAME, 'is reserved for a Hilos service operation.');

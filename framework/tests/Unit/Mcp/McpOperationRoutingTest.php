@@ -224,7 +224,13 @@ final class McpOperationRoutingTest extends TestCase
                     HilosAgentType::HILOS_SITE_MCP => [AgentRegistryKey::INDEXED => true] + parent::AGENTS[HilosAgentType::HILOS_SITE_MCP],
                 ] + parent::AGENTS;
             },
-            [$single],
+            [
+                'hilos[0] ("find_operation"): agentType "hilos_site_mcp" requires an index to select an agent instance.',
+                'hilos[1] ("run_read"): agentType "hilos_site_mcp" requires an index to select an agent instance.',
+                'hilos[2] ("run_change"): agentType "hilos_site_mcp" requires an index to select an agent instance.',
+                'hilos[3] ("run_delete"): agentType "hilos_site_mcp" requires an index to select an agent instance.',
+                $single,
+            ],
         ];
         yield 'server on every node' => [
             new class extends McpDeliveryFixtureHilos {
@@ -233,7 +239,13 @@ final class McpOperationRoutingTest extends TestCase
                         + parent::AGENTS[HilosAgentType::HILOS_SITE_MCP],
                 ] + parent::AGENTS;
             },
-            [$single],
+            [
+                'hilos[0] ("find_operation"): agentType "hilos_site_mcp" requires a node to select an agent instance.',
+                'hilos[1] ("run_read"): agentType "hilos_site_mcp" requires a node to select an agent instance.',
+                'hilos[2] ("run_change"): agentType "hilos_site_mcp" requires a node to select an agent instance.',
+                'hilos[3] ("run_delete"): agentType "hilos_site_mcp" requires a node to select an agent instance.',
+                $single,
+            ],
         ];
 
         yield 'server class that is no agent' => [

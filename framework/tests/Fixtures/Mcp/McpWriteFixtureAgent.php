@@ -91,7 +91,7 @@ final class McpWriteFixtureAgent extends AbstractAgent implements McpOperationEx
      * Performs an operation of the site; the inspection belongs to the admin and has no way here.
      *
      * @param McpAdmittedCall $call Call to perform
-     * @return McpOperationResult Records found, or null after a write
+     * @return McpOperationResult Matching records or their count for a read, null after a write
      */
     public function executeMcp(McpAdmittedCall $call): McpOperationResult
     {
@@ -100,6 +100,7 @@ final class McpWriteFixtureAgent extends AbstractAgent implements McpOperationEx
         $arguments = $call->arguments;
         $value = match ($call->operation->name) {
             McpWriteFixtureHilos::FIND => $this->find($arguments['label']),
+            McpWriteFixtureHilos::COUNT => count($this->find($arguments['label'])),
             McpWriteFixtureHilos::CHANGE => $this->change($arguments['id'], $arguments['label']),
             McpWriteFixtureHilos::DELETE => $this->delete($arguments['id']),
         };

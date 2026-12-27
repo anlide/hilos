@@ -103,13 +103,13 @@ one never reaches the agent. A `GET` or `DELETE` to the Site server's address th
 no route answers takes the same check, and one that passes it gets
 [405](#2025-11-25) instead of the protocol checks.
 [`HttpRouterMcpAddressTest`](../../../framework/tests/Unit/HttpRouterMcpAddressTest.php)
-checks all six decisions and this order, and [`SiteMcpHttpEntryTest`](../../../framework/tests/Unit/Socket/SiteMcpHttpEntryTest.php#L124)
+checks all six decisions and this order, and [`SiteMcpHttpEntryTest`](../../../framework/tests/Unit/Socket/SiteMcpHttpEntryTest.php#L140)
 checks the 421 response bytes at the Site entry. Wire the gate for every other
 HTTP route (not in the code yet — HIL-2832).
 
 A project turns the Site server on by registering one pair in its `AGENTS`
 under [`HilosAgentType::HILOS_SITE_MCP`](../../../framework/backend/Constants/HilosAgentType.php#L113),
-a concrete subclass of [`AbstractSiteMcpAgent`](../../../framework/backend/Mcp/Site/AbstractSiteMcpAgent.php#L65)
+a concrete subclass of [`AbstractSiteMcpAgent`](../../../framework/backend/Mcp/Site/AbstractSiteMcpAgent.php#L70)
 as the worker and one of [`AbstractSiteMcpAgentDaemon`](../../../framework/backend/Mcp/Site/AbstractSiteMcpAgentDaemon.php#L16)
 as the daemon. The agent declares `POST /mcp` with its protocol headers and marks
 it as an MCP route. See the [fixture facade](../../../framework/tests/Fixtures/Mcp/SiteMcpFixtureHilos.php#L16)
@@ -146,15 +146,14 @@ reaches the agent that owns the address. Keep all product reads and writes
    calls `onSignalHttpRequest()`. See the [parking](../../../framework/tests/Unit/Socket/HttpClientParkTest.php#L109)
    and [routing](../../../framework/tests/Unit/HttpSignalRoutingTest.php#L35) tests.
 4. **At the Site server agent.** An admitted `POST /mcp` reaches
-   [`AbstractSiteMcpAgent::onSignalHttpRequest()`](../../../framework/backend/Mcp/Site/AbstractSiteMcpAgent.php#L105)
-   for the [modern exchange](#2026-07-28) and for the
-   [legacy exchange](#2025-11-25) alike. The [entry test](../../../framework/tests/Unit/Socket/SiteMcpHttpEntryTest.php#L95)
-   covers the trip of a modern request, and of a
-   [whole legacy exchange](../../../framework/tests/Unit/Socket/SiteMcpHttpEntryTest.php#L143) on one connection,
-   from the request bytes to the response bytes in one process, without the worker hop.
-   Both exchanges use the [same operation catalog](#from-a-tool-to-an-operation)
-   for listing and calling tools (not in the code yet — HIL-2731).
-5. **From Site to the owner.** [`dispatchMcpOperation()`](../../../framework/backend/Mcp/Site/AbstractSiteMcpAgent.php#L212)
+   [`AbstractSiteMcpAgent::onSignalHttpRequest()`](../../../framework/backend/Mcp/Site/AbstractSiteMcpAgent.php#L109)
+   for both [POST exchanges](#two-post-exchanges). It establishes a Site guest,
+   takes the start time and parses the RPC message once. Discovery, initialization,
+   the [tool list](#tool-catalog) and search are answered at Site. The
+   [tool entry tests](../../../framework/tests/Unit/Socket/SiteMcpHttpEntryTest.php#L196)
+   carry both revisions from request bytes through the parked request to response
+   bytes in one process.
+5. **From Site to the owner.** [`dispatchMcpOperation()`](../../../framework/backend/Mcp/Site/AbstractSiteMcpAgent.php#L248)
    admits the call and sends it once as `hilos_mcp_operation`: the operation, the
    person's ID or none, the runner's level if any, and the arguments.
    [`SignalRouter`](../../../framework/backend/Core/Router/SignalRouter.php#L4466) takes this
@@ -167,19 +166,21 @@ reaches the agent that owns the address. Keep all product reads and writes
    A change or a deletion runs under one [change receipt](#the-change-receipt).
    With the server registered, the agent of every site operation implements
    [`McpOperationExecutor`](../../../framework/backend/Mcp/McpOperationExecutor.php), or the
-   [start is refused](../../../framework/tests/Unit/Mcp/McpOperationRoutingTest.php#L397).
+   [start is refused](../../../framework/tests/Unit/Mcp/McpOperationRoutingTest.php#L409).
    The tests hand calls to an executor in [the server's own
    worker](../../../framework/tests/Unit/Mcp/McpOperationWorkerTest.php#L129), in
    [another process](../../../framework/tests/Unit/Mcp/McpOperationWorkerTest.php#L163) and on
    [another node](../../../framework/tests/Unit/Mcp/McpPeerDeliveryTest.php#L185).
-   Start this step from a public `tools/call` (not in the code yet — HIL-2731).
+   The [public call tests](../../../framework/tests/Unit/Mcp/SiteMcpToolsHttpTest.php)
+   exercise the same handoff from `tools/call` and supply replies through the
+   agent signal handler.
 6. **Back to the caller.** The executor answers with `hilos_site_mcp_reply`.
-   [Site](../../../framework/backend/Mcp/Site/AbstractSiteMcpAgent.php#L133) takes the reply
+   [Site](../../../framework/backend/Mcp/Site/AbstractSiteMcpAgent.php#L129) takes the reply
    when its correlation ID, operation and sender match a waiting call, ends
-   [that wait alone](../../../framework/tests/Unit/Mcp/SiteMcpDeliveryTest.php#L260) and answers the
-   parked request on its origin node. Two calls
-   [completed in reverse order](../../../framework/tests/Unit/Mcp/McpPeerDeliveryTest.php#L185)
-   return to their own sockets on another node with their own JSON-RPC IDs.
+   that wait and answers the parked request on its origin node. Two public calls
+   [completed in reverse order](../../../framework/tests/Unit/Mcp/SiteMcpToolsHttpTest.php)
+   retain their own revisions and ID types. The [peer test](../../../framework/tests/Unit/Mcp/McpPeerDeliveryTest.php#L185)
+   exercises the return to each origin socket through the transport fixture.
 
 ### What The HTTP Return Already Proves
 
@@ -219,10 +220,12 @@ that waits for it, with one [status](../../../framework/backend/Mcp/McpOperation
 | `not_delivered` | The operation certainly did not run. Site did not send the call, for instance because reading the caller's rights failed. Or the [delivery ended](transport.md#the-outcome-a-sender-is-owed) as `not_delivered`, `expired` or refused with `no_agent`, `agent_stopped`, `start_refused`, `hold_full`, `busy` or `too_large`. Or the check at the executor failed in the same way, or the [change receipt](#the-change-receipt) could not be opened there |
 | `unknown` | The operation may have run. The send itself or the delivery failed in any other way, the operation or the packing of its result failed, or no reply came in time |
 
-A call that needs no executor, the search among them, ends at Site itself with the same
-statuses. [`answerMcpCallLocally()`](../../../framework/backend/Mcp/Site/AbstractSiteMcpAgent.php#L299)
-runs the work it is given, and a
-[failure of that work](../../../framework/tests/Unit/Mcp/SiteMcpAnalyticsTest.php#L185) is `unknown`.
+Search ends at Site. A failure during local work gives `unknown`, as the
+[local work tests](../../../framework/tests/Unit/Mcp/SiteMcpAnalyticsTest.php#L185)
+show. A catalog failure before a recognized call can start gives
+`not_delivered`. A tool list that cannot be built gives a JSON-RPC internal
+error without an operation status.
+[Public call tests](../../../framework/tests/Unit/Mcp/SiteMcpToolsHttpTest.php)
 
 Site sends each call once and never repeats it, whatever the status. The tests cover
 [each end of a delivery](../../../framework/tests/Unit/Mcp/SiteMcpDeliveryTest.php#L394) and
@@ -251,8 +254,7 @@ A failure right after a write is `unknown` too, and the
 The cross-node test runs real peer servers over connections that the test holds and
 cuts, with the masters' part between a worker and its peer server done by the test.
 A live run on the shop cluster is a [separate check](#scope-and-verification).
-Word these statuses for the client of a public `tools/call`
-(not in the code yet — HIL-2731).
+The [tool formatter](#tool-message-forms) gives these statuses their JSON-RPC forms.
 
 ## Two POST Exchanges
 
@@ -272,17 +274,15 @@ requires a server offering tools to advertise `tools`. This revision has no
 standalone GET stream or protocol session.
 
 At `POST /mcp` the server answers discovery with the
-[supported versions, server information and implemented capabilities](../../../framework/backend/Mcp/Site/AbstractSiteMcpAgent.php#L432).
+[supported versions, server information and implemented capabilities](../../../framework/backend/Mcp/Site/AbstractSiteMcpAgent.php#L593).
 It supports `2026-07-28` and `2025-11-25` and lists them in this order; the
 second one is spoken only in the [legacy exchange](#2025-11-25).
-It implements none of the capabilities, so `capabilities` is an empty object
-([`SiteMcpDiscoverTest`](../../../framework/tests/Unit/Mcp/SiteMcpDiscoverTest.php)). A client may
-start with any method, because the server judges each request on its own.
-A request for a method other than `server/discover` goes through the same checks
-and, when correct, gets HTTP 404 with JSON-RPC Method not found (`-32601`), which
-[the tests](../../../framework/tests/Unit/Mcp/SiteMcpRequestChecksTest.php#L223) show for `tools/list`
-and `tools/call` sent first. Serve both methods and advertise `tools`
-(not in the code yet — HIL-2731).
+Discovery advertises `"capabilities":{"tools":{}}`. The server judges each
+request on its own, so a client may begin with `tools/list` or `tools/call`.
+A valid request for a method outside these two and `server/discover` gets
+HTTP 404 with JSON-RPC Method not found (`-32601`).
+[Discovery](../../../framework/tests/Unit/Mcp/SiteMcpDiscoverTest.php),
+[request checks](../../../framework/tests/Unit/Mcp/SiteMcpRequestChecksTest.php)
 
 The protocol requires the version and client capabilities in
 [`params._meta`](https://modelcontextprotocol.io/specification/2026-07-28/basic/index#_meta).
@@ -305,7 +305,7 @@ or not one JSON-RPC request with a string or integer ID (`-32600`), both with
 HTTP 400. The first failed check is the answer. A request whose version header
 says `2025-11-25`, and `initialize` without that header, take the checks of the
 [legacy exchange](#2025-11-25) instead. A request refused here is
-[not tried](../../../framework/tests/Unit/Mcp/SiteMcpRequestChecksTest.php#L293) as a legacy one.
+[not tried](../../../framework/tests/Unit/Mcp/SiteMcpRequestChecksTest.php) as a legacy one.
 
 | Check on each modern RPC at Site | Expected comparison or response |
 |---|---|
@@ -342,7 +342,7 @@ and [compatibility with initialization-based versions](https://modelcontextproto
 2. The reply carries the server's information and actual capabilities, the same
    as in [discovery](#2026-07-28). Of the two supported revisions only
    `2025-11-25` uses initialization, so the reply
-   [selects it](../../../framework/backend/Mcp/Site/AbstractSiteMcpAgent.php#L450)
+   [selects it](../../../framework/backend/Mcp/Site/AbstractSiteMcpAgent.php#L610)
    whatever version the client proposed.
 3. A client unable to use the selected version should disconnect. After a
    successful negotiation it sends `notifications/initialized` without an ID and
@@ -353,7 +353,7 @@ and [compatibility with initialization-based versions](https://modelcontextproto
    With an ID it is a malformed message: HTTP 400 with `-32600`.
 4. The client continues with that header on every request and uses only the
    negotiated capabilities. The server
-   [remembers nothing](../../../framework/tests/Unit/Mcp/SiteMcpRequestChecksTest.php#L255)
+   [remembers nothing](../../../framework/tests/Unit/Mcp/SiteMcpRequestChecksTest.php)
    of the negotiation: it does not check that `initialize` came first, and a
    request without the header is checked as a modern one. It answers `ping` with an
    empty object and a correct request for a method this exchange does not have,
@@ -362,8 +362,8 @@ and [compatibility with initialization-based versions](https://modelcontextproto
    requires no modern headers or metadata here, but refuses a request with
    HTTP 400 and `-32020` when an `Mcp-Method`, an `Mcp-Name` of `tools/call` or a protocol
    version in `params._meta` that the client did send disagrees with it.
-   Compare the guest tools listed and called with those in the modern
-   exchange (not in the code yet — HIL-2731).
+   Both exchanges list the same guest tools and admit their calls with the
+   same rules. The reply uses the revision of the request.
 
 [`SiteMcpInitializeTest`](../../../framework/tests/Unit/Mcp/SiteMcpInitializeTest.php)
 checks these answers, their request IDs and the two exchanges mixed on one agent.
@@ -378,7 +378,7 @@ matches the method and the path, by a template too, answers instead of the 405.
 `HEAD` and the remaining methods without a route keep the ordinary 404, and so do
 `GET` and `DELETE` once a project route replaces `POST /mcp`.
 [`HttpRouterMcpAddressTest`](../../../framework/tests/Unit/HttpRouterMcpAddressTest.php#L208)
-checks these answers, and [`SiteMcpHttpEntryTest`](../../../framework/tests/Unit/Socket/SiteMcpHttpEntryTest.php#L172)
+checks these answers, and [`SiteMcpHttpEntryTest`](../../../framework/tests/Unit/Socket/SiteMcpHttpEntryTest.php#L247)
 checks the response bytes and the next `POST` on the same connection.
 
 ## From A Tool To An Operation
@@ -389,25 +389,27 @@ checks the response bytes and the next `POST` on the same connection.
    The catalog checks each parsed `agentType` against the selected facade's
    `AGENTS` registry for a single executor addressable by type. Startup reports
    catalog failures with the other topology errors before mounting DB and RT.
-2. **Tools.** Check `tools/list` for the frequent operations plus four
-   service tools — `find_operation`, `run_read`, `run_change` and `run_delete`
-   (not in the code yet — HIL-2731).
-3. **Target.** Compare a direct `tools/call`, where the named tool is the
-   operation, with a call where `params.name` is `run_read` and the target
-   is the read operation found through `find_operation` (not in the code yet — HIL-2731).
-   Check that the search returns operation descriptions and that each
-   runner invokes the selected operation at its own level (not in the code yet — HIL-2731).
-4. **Caller.** Server code builds the [caller](#admission) as a guest or as an
-   established person. No constructor takes a request, client metadata or tool
-   arguments. The tests compare a
-   [guest](../../../framework/tests/Integration/McpAdmissionIntegrationTest.php#L36),
-   a [person](../../../framework/tests/Integration/McpAdmissionIntegrationTest.php#L44)
-   and an [administrator](../../../framework/tests/Integration/McpAdmissionIntegrationTest.php#L105).
-   In both exchanges, verify that the public endpoint builds a guest with or
-   without a browser cookie (not in the code yet — HIL-2731).
-5. **Visibility.** The catalog [lists the operations](#admission) open to a
-   caller at the address now. Check that `tools/list` and the search results are
-   built from that list (not in the code yet — HIL-2731).
+2. **Tools.** The Site mount adds four [service declarations](#operation-declaration)
+   to the catalog. The [tool projection](#tool-catalog) lists them alongside
+   the visible frequent project operations.
+3. **Target.** The [call form](#tool-message-forms) reads the external tool name
+   and keeps its argument object. On a direct call the name identifies the
+   operation. A runner such as `run_read` names its target in `arguments.operation`.
+   The runner's declaration supplies its level. Target admission uses the
+   original `arguments.params` object, or an empty object when omitted.
+   A call can name its target without a preceding [search](#tool-catalog).
+4. **Caller.** The public Site entry always establishes a guest. In both
+   exchanges the router recognizes a freshly minted test cookie in its
+   parked analytics description. The agent receives a null session token
+   and no cookie header. Each request gives the same guest refusal and a
+   single fact with a null user ID, whether the cookie is sent or omitted.
+   A PHP fixture can call the common HTTP handler with a server-established
+   person and the same request bytes.
+   [Cookie check](../../../framework/tests/Unit/Socket/SiteMcpHttpEntryTest.php#L220),
+   [PHP fixture](../../../framework/tests/Fixtures/Mcp/SiteMcpHttpFixtureAgent.php)
+5. **Visibility.** Both [catalog results](#tool-catalog) use the
+   [operations visible now](#admission) at the caller's address and apply the
+   public Site guest rule.
 6. **Admission.** A direct call and a run of a target each have a
    [checked entry](#admission). Whatever a list showed before, the entry checks the
    operation at the caller's address, current access, level and arguments, and
@@ -417,17 +419,18 @@ checks the response bytes and the next `POST` on the same connection.
    executor receives [nothing but an admitted call](../../../framework/tests/Unit/Mcp/McpOperationWorkerTest.php#L325).
 
 The MCP tools specification distinguishes JSON-RPC protocol errors from
-execution errors in a tool result (`isError`). [Admission](#admission) names the
-application outcomes and does not choose between those two forms. The cases below
+execution errors in a tool result (`isError`). Site makes that distinction at
+the lookup of the external tool and at [admission](#admission). The cases below
 use the outcomes without fixing shop operation names or argument layouts.
 
 ### Operation Declaration
 
-The project facade declares its own entries in `protected const array MCP_OPERATIONS`.
-Hilos supplies framework entries through `protected static function frameworkMcpOperations(): array`,
-which returns permanent declarations from code. Both
-sources default to empty lists. Keep project declarations in `MCP_OPERATIONS` and
-leave framework names to Hilos.
+The project facade declares its own entries in `protected const array MCP_OPERATIONS`,
+which defaults to an empty list. The [framework factory](../../../framework/backend/Hilos.php)
+supplies four permanent declarations when the selected facade registers
+`HilosAgentType::HILOS_SITE_MCP` in `AGENTS`. Otherwise the default framework list
+is empty. Keep project declarations in `MCP_OPERATIONS` and leave framework names
+to Hilos.
 
 `Hilos::mcpOperations()` reads the active facade selected by `Hilos::appClass()`.
 `Hilos::mcpOperationsOf($hilosClass)` reads both declaration lists and `AGENTS`
@@ -458,10 +461,20 @@ their original text. `direct` is a boolean, `agentType` is a non-empty
 string, and `level` is `read`, `change` or `delete`.
 
 A `site` operation declares `guest` or `user` access. An `admin` operation
-declares `admin` access. The four names `find_operation`, `run_read`,
-`run_change` and `run_delete` are reserved for Hilos declarations with
-`both`, `guest` and `direct: true`, at levels `read`, `read`, `change`
-and `delete` respectively. All other names use `site` or `admin`.
+declares `admin` access. The [service declarations](../../../framework/backend/Mcp/McpServiceOperations.php)
+reserve these names and levels in catalog order. Each declares `both`,
+`guest` and `direct: true` and names `hilos_site_mcp` as its agent type.
+All other names use `site` or `admin`.
+
+| Name | Level | Required parameter | Optional parameter |
+|---|---|---|---|
+| `find_operation` | `read` | `query: string` | |
+| `run_read` | `read` | `operation: string` | `params: object` |
+| `run_change` | `change` | `operation: string` | `params: object` |
+| `run_delete` | `delete` | `operation: string` | `params: object` |
+
+The runner descriptions tell the caller to use the exact operation name from
+the search and explain that admission also checks access to the target.
 
 `parameters` is an ordered list of entries with exactly `name`, `type`
 and boolean `required`. A name must be non-empty UTF-8 with no surrounding
@@ -533,6 +546,128 @@ The facade tests cover an empty catalog, selection of active and named
 facades, and startup diagnostics for invalid executors and declarations.
 [McpOperationTopologyTest](../../../framework/tests/Unit/Mcp/McpOperationTopologyTest.php)
 
+[McpToolCatalogTest](../../../framework/tests/Unit/Mcp/McpToolCatalogTest.php)
+switches the active facade in both directions and checks that the named
+facade supplies its own service declarations. The
+[write fixture declaration test](../../../framework/tests/Unit/Mcp/McpWriteFixtureDeclarationTest.php)
+checks the four service entries followed by five project entries and their
+parameter order. The isolated fixture includes `fixture_record_count`,
+a direct guest read on `site` with a required string `label`. It counts the
+matches in the same [record agent](../../../framework/tests/Fixtures/Mcp/McpWriteFixtureAgent.php)
+that lists them for `fixture_record_find`, which is available through a runner.
+
+### Tool Catalog
+
+[`McpToolCatalog::listTools()`](../../../framework/backend/Mcp/Site/McpToolCatalog.php)
+builds the PHP result for `tools/list`. It returns `{"tools":[...]}` with the
+currently visible `direct: true` entries in declaration order. Each entry
+contains `name`, `title`, `description` and `inputSchema`.
+
+[`McpToolDescription::describe()`](../../../framework/backend/Mcp/Protocol/McpToolDescription.php)
+projects those fields from the definition. Its input schema describes an
+object with one `properties` entry per declared parameter using the declared
+type. The schema encodes `properties` as a JSON object, including an empty
+map and a map with a numeric property name. It encodes `required` as a list
+of names in parameter order, including an empty list, and sets
+`additionalProperties` to `false`.
+
+`McpToolCatalog::findOperations()` builds the PHP result for `find_operation`.
+It searches the visible subject operations, including frequent ones, and
+excludes services according to `isService()`. Unicode whitespace splits the
+query into words. Each word must occur as a case-insensitive UTF-8 substring
+of `name`, `title` or `description`. Each field can match a different word.
+Matching entries appear once in declaration order, with the same description
+and schema plus `level` and `direct`. An empty or whitespace-only query, or a
+query with no matches, gives `{"operations":[]}`.
+
+For example, searching for `остаток` with a deferred guest read declared as
+`inventory.stock` returns the following when it is the only match.
+
+```json
+{
+  "operations": [
+    {
+      "name": "inventory.stock",
+      "title": "Остаток товара",
+      "description": "Считает доступные единицы товара по коду.",
+      "level": "read",
+      "direct": false,
+      "inputSchema": {
+        "type": "object",
+        "properties": {"code": {"type": "string"}},
+        "required": ["code"],
+        "additionalProperties": false
+      }
+    }
+  ]
+}
+```
+
+Both builders use the caller's current [catalog visibility](#admission).
+[`passesGuestRestriction()`](../../../framework/backend/Mcp/Site/McpToolCatalog.php)
+also limits a public Site guest to services and subject operations declared
+with `access: guest` and `level: read`. It checks the supplied operation
+definition. Internal catalog visibility and other addresses keep their own
+access rules. The
+[`McpToolCatalogTest`](../../../framework/tests/Unit/Mcp/McpToolCatalogTest.php)
+checks both JSON shapes, word matching, declaration order, a change in the
+caller's rights and the exclusion of a guest change from both results.
+
+### Tool Message Forms
+
+The PHP entries below accept the parameters and revision already checked by
+[`McpRpcRequest`](../../../framework/backend/Mcp/Protocol/McpRpcRequest.php).
+They build one JSON-RPC reply with `Content-Type: application/json` and
+`Cache-Control: no-store`. The ID retains its integer or string type, including
+`0` and `"0"`. The registered POST uses these forms for both revisions.
+
+- [`McpToolList`](../../../framework/backend/Mcp/Protocol/McpToolList.php) checks
+  for the presence of `cursor` before listing. A supplied cursor gives HTTP 400
+  and `-32602`. The reply carries the whole catalog projection in `result.tools`
+  with no `nextCursor`. In 2026-07-28 it adds `resultType: "complete"`,
+  `ttlMs: 0` and `cacheScope: "private"`. In 2025-11-25 the result has just
+  `tools`, and the request may omit `params`. An internal list failure gives
+  HTTP 500 and `-32603` without `error.data`.
+  [Caching](https://modelcontextprotocol.io/specification/2026-07-28/server/utilities/caching),
+  [pagination](https://modelcontextprotocol.io/specification/2026-07-28/server/utilities/pagination)
+- [`McpToolCall`](../../../framework/backend/Mcp/Protocol/McpToolCall.php)
+  reads a string `name` and an optional object `arguments`. Omission gives an
+  empty object. Explicit `null` or a list in `arguments` gives HTTP 400 and
+  `-32602`. Argument values retain their JSON types for [admission](#admission).
+  The service declaration checks `query` for `find_operation`, and
+  `operation` and optional object `params` for a runner. Site admits and runs
+  search locally. The runner checks that a supplied `params` is a JSON object.
+  The original object goes to target admission, where the named map is
+  checked at the arguments step after the target name, access and level.
+  The [runner test](../../../framework/tests/Unit/Mcp/SiteMcpToolsHttpTest.php#L156)
+  checks this order with a parameter named `0` in both revisions.
+  Site answers an unknown or off-address external tool name with
+  HTTP 400 and `-32602`. A missing target inside a known runner or a missing
+  object at the executor gives `not_found` in a tool result with HTTP 200.
+- [`McpToolReply`](../../../framework/backend/Mcp/Protocol/McpToolReply.php)
+  uses the revision of the call. Success wraps the operation's JSON value in an
+  object such as `{"value":2.0}`. A search result is already an object such as
+  `{"operations":[]}`. HTTP 200 carries that object in `structuredContent`
+  and its JSON text in `content[0].text` with `type: "text"` and
+  `isError: false` on the result. A subject refusal uses the same form with
+  `isError: true` and the object `{"outcome":…,"errors":[…]}`. The formatter
+  keeps the names and error order from a local check of the declared parameters.
+  For refusals carried by executor replies it builds a safe explanation from
+  the outcome. Both successes and subject refusals in 2026-07-28 add
+  `resultType: "complete"`. Call results carry no cache hints.
+  [2026-07-28 tools](https://modelcontextprotocol.io/specification/2026-07-28/server/tools),
+  [2025-11-25 tools](https://modelcontextprotocol.io/specification/2025-11-25/server/tools)
+- A technical call failure gives HTTP 500 and `-32603`. In `error.data.status`,
+  `not_delivered` says the operation did not start and `unknown` says its
+  outcome is uncertain. The latter warns that repeating the call may repeat
+  its effects. If packing the reply after an action fails, Site sends the
+  `unknown` form with the original ID, correlation ID and origin node.
+
+[`SiteMcpToolsTest`](../../../framework/tests/Unit/Mcp/SiteMcpToolsTest.php)
+checks the forms directly. The [public call tests](../../../framework/tests/Unit/Mcp/SiteMcpToolsHttpTest.php)
+check local refusals, reversed replies and the technical responses through the
+production entry.
+
 ### Admission
 
 `McpCaller` says who calls and through which address. `McpCaller::guest($address)`
@@ -555,6 +690,12 @@ now, in declaration order. It takes those declared for the caller's address or
 for `both` whose `access` the caller's own covers. `admin` covers `user`, and both
 cover `guest`. One list asks for the access at most once, and only when an
 operation at that address requires more than `guest`.
+
+Site applies the [catalog's guest restriction](#tool-catalog) to the resolved
+subject operation at the access step, on direct calls and through runners.
+A guest gets `sign_in_required` for a known Site mutation even when its
+declaration says `guest`. This check precedes the target's level and arguments.
+[Public admission tests](../../../framework/tests/Unit/Mcp/SiteMcpToolsHttpTest.php)
 
 Two entries admit a call. `McpAdmittedCall::direct($catalog, $caller, $name, $arguments)`
 takes a call that names the operation itself.
@@ -581,7 +722,7 @@ throws `McpCallRefusedException` with the `outcome` and the list of `errors`.
 | Check | Case | Outcome |
 |---|---|---|
 | 1. Operation | No operation has that exact name, or its address is neither the caller's nor `both` | `not_found` |
-| 2. Access | The operation requires more than the caller has now, and the caller is a guest | `sign_in_required` |
+| 2. Access | The caller is a guest and the declaration requires a person, or a public Site guest asks for a subject mutation | `sign_in_required` |
 | 2. Access | The operation requires more than the caller has now, and the caller is a person | `forbidden` |
 | 3. Level | A direct call names an operation with `direct: false` | `wrong_level` |
 | 3. Level | A run names a service operation, or a target whose level is not the runner's | `wrong_level` |
@@ -589,8 +730,10 @@ throws `McpCallRefusedException` with the `outcome` and the list of `errors`.
 
 An operation of the other address gets the same answer as a missing one.
 
-Pass the arguments as a map of names to values, the way `json_decode()` returns
-an object with `associative: true`. Values are never converted.
+For an internal call, pass the arguments as a PHP map in the representation
+returned by `json_decode()` with `associative: true`. For a tool call, pass the
+`stdClass` from the [call form](#tool-message-forms) or the runner's original
+`params` object. Both go through the same declared-parameter checks.
 
 | Declared type | Accepted value |
 |---|---|
@@ -598,20 +741,23 @@ an object with `associative: true`. Values are never converted.
 | `integer` | An integer, not `2.0` and not `"2"` |
 | `number` | An integer or a fraction |
 | `boolean` | `true` or `false` |
-| `object` | An array other than a non-empty list |
+| `object` | In a PHP map, an array other than a non-empty list. In a JSON object, a `stdClass` whose keys still form a map when cast to an array |
 
 `null` fits no type, so leave an optional parameter out instead. A missing
 required parameter and a name outside the declaration are refused too. The refusal
 lists every mismatch at once, in declaration order of the parameters, followed by
 the undeclared names.
 
-A non-empty list in place of the map is refused with that one error. An object
-whose names run in order from `0` decodes to the same PHP array as a list and is
-refused as one. An empty list and an empty object also decode alike, and both
-count as a map without values.
+A non-empty PHP list in place of the map is refused with that one error. An
+object whose names run in order from `0` becomes a list when converted to a PHP
+array and is refused. At a declared JSON `object` parameter, `{}` passes and
+`[]` fails. Empty arrays in the internal PHP representation count as maps
+without values.
 
 An `McpAdmittedCall` carries the operation, which for a run is the target, the
-arguments as received and the caller. Its constructor is private, so holding one
+PHP argument map and the caller. JSON objects, including nested ones, become
+PHP maps after the argument checks. Scalars retain their types.
+Its constructor is private, so holding one
 proves that the call passed the checks. It stands for one call. The next call is
 checked again, so a right withdrawn in between refuses the very next call that
 needs it.
@@ -650,7 +796,10 @@ compare every field.
 | Agent | The executor. The [change log](change-log.md#the-receipt) replaces it with the agent that wrote when the write was handed on |
 | Source | `tool` and the operation's name for a direct call, `tool run_change` or `tool run_delete` for a run at that level |
 
-The receipt holds no arguments, no result and no request identifiers.
+The receipt holds no arguments, no result and no request identifiers. The
+[isolated HTTP check](#5-who-changed-and-then-deleted-the-test-row) compares
+the receipt and the stored row with the reply sent by the registered POST in
+both revisions.
 
 - **One operation, one receipt.** A change and the deletion after it have
   [two receipts](../../../framework/tests/Integration/McpOperationDeliveryIntegrationTest.php#L84), and every journal
@@ -684,11 +833,13 @@ For an early HTTP refusal before any tool call is recognized, trace only the
 HTTP accounting reached. A parser refusal can precede the router altogether.
 
 [Apart from that accounting](../../../framework/tests/Unit/Mcp/McpPeerDeliveryTest.php#L269), Site hands
-analytics one fact for each recognized tool call.
-[`McpCallObservation`](../../../framework/backend/Mcp/Site/McpCallObservation.php) starts when
-[Site takes the call](../../../framework/backend/Mcp/Site/AbstractSiteMcpAgent.php#L485)
-and ends once, when the answer is ready and not yet on its way to the connection, or when
-the server stops.
+analytics one fact for each `tools/call` that passes the outer request checks.
+Site takes the start time at HTTP entry. The
+[observation](../../../framework/backend/Mcp/Site/McpCallObservation.php) ends once
+when the answer is ready to send or when the server stops.
+The [HTTP integration test](../../../framework/tests/Integration/SiteMcpToolsIntegrationTest.php#L396)
+checks the same collector before returning the executor's reply to Site and
+after each scenario.
 
 - **What counts.** A search is a call, and so is a [refusal](../../../framework/tests/Unit/Mcp/SiteMcpAnalyticsTest.php#L260).
   A run is one call of its target. Only Site reports, so neither the runner nor the
@@ -706,15 +857,14 @@ the server stops.
   [client that left](../../../framework/tests/Unit/Mcp/McpPeerDeliveryTest.php#L269) does not change the outcome of its
   call. Calls that wait together
   [keep their own client, person and duration](../../../framework/tests/Unit/Mcp/SiteMcpDeliveryTest.php#L260).
-- **What does not.** Discovery, negotiation and a request refused before a call is recognized
-  give [no fact](../../../framework/tests/Unit/Mcp/SiteMcpAnalyticsTest.php#L277). Neither does a request
+- **What does not.** Discovery, negotiation, notifications, tool listing and
+  a request refused for its RPC form give
+  [no fact](../../../framework/tests/Unit/Mcp/SiteMcpAnalyticsTest.php#L277). Neither does a request
   [dropped](../../../framework/tests/Unit/Mcp/SiteMcpDeliveryTest.php#L282) because a call already waits under
   its correlation ID.
 - **When analytics fails.** The operation and the
   [answer](../../../framework/tests/Unit/Mcp/SiteMcpDeliveryTest.php#L566) do not depend on it. Site does not
   send the fact again and [journals the class of the failure alone](../../../framework/tests/Unit/Mcp/McpCallObservationTest.php#L179).
-
-Pass the public `tools/call` through these entries (not in the code yet — HIL-2731).
 
 The fact is an [`AnalyticsMcpCall`](../../../framework/backend/Core/Analytics/AnalyticsMcpCall.php)
 of eight fields. It holds no arguments, product URL, answer, changes, secrets or ID of the
@@ -722,7 +872,7 @@ request, and each unknown detail is `null` on its own.
 
 | Field | Value |
 |---|---|
-| `operation`, `level` | From the [declaration](#operation-declaration) of the operation, or of the target of a run, if the site offers it. A refused call keeps them. Both are `null` when there is [no such operation at the site](../../../framework/tests/Unit/Mcp/SiteMcpAnalyticsTest.php#L260), when a runner got no target, when the target is a service operation and when the declarations are invalid. The text the client sent is never put here |
+| `operation`, `level` | From the [declaration](#operation-declaration) of the operation, or of the target of a run, if the site offers it. A search has its own name and level `read`. A known Site target keeps its name and declared level even when the runner's arguments fail their schema. Both fields are `null` when the external tool or target is unknown or off-address, the runner has no usable target, the target is a service, or the catalog fails. [Attribution tests](../../../framework/tests/Unit/Mcp/SiteMcpToolsHttpTest.php) |
 | `outcome` | `ok`, one of the five [admission outcomes](#admission), or `error`. Everything technical is [one `error`](../../../framework/tests/Unit/Mcp/McpCallObservationTest.php#L172): `not_delivered`, `unknown`, an [answer that could not be written](../../../framework/tests/Unit/Mcp/SiteMcpDeliveryTest.php#L520) and a stop of the server |
 | `durationMs` | From the receipt at Site until the answer is ready, both by Site's own monotonic clock. It includes the admission, the trip to the executor and its work |
 | `clientName` | `name` of `clientInfo` in `params._meta` of [the same request](../../../framework/backend/Mcp/Site/McpCallContext.php#L36), as sent. `null` if it is absent, not a text, blank, longer than 255 characters, a URL or has [control characters](../../../framework/tests/Unit/Mcp/McpCallObservationTest.php#L115). A name told in `initialize` alone is not remembered |
@@ -744,6 +894,14 @@ Use the storefront as the reference for product answers. Its tests exercise
 the shop, independently of MCP. For the public cases start with an admitted
 address and either [POST exchange](#two-post-exchanges). The last case has
 its own test identity.
+
+The [fixture HTTP exchange](../../../framework/tests/Integration/SiteMcpToolsIntegrationTest.php#L297)
+runs discovery and self-contained requests with the 2026 headers, and runs
+`initialize` and `notifications/initialized` before tools in the 2025
+revision. It checks the numeric `0` and string `"0"` IDs, respectively, and
+the status and body of each response on the parked connection. The [tool reply
+checks](../../../framework/tests/Integration/SiteMcpToolsIntegrationTest.php#L353)
+compare both JSON representations and the revision-specific fields.
 
 ### 1. What Is At This Product Link?
 
@@ -777,6 +935,14 @@ and the [old link after a rename](../../../demo/ecommerce-shop/tests/e2e/tests/s
 
 ### 2. How Many Are Left?
 
+The [fixture HTTP read](../../../framework/tests/Integration/SiteMcpToolsIntegrationTest.php#L77)
+finds the list and count operations by words from their descriptions. For the
+same labels, the list through `run_read` has one record or is empty, and the
+count gives 1 or 0 both directly and through `run_read`. In each revision the
+test compares structured content and its text representation with a freshly
+minted test cookie and without one. Each search and read produces one fact at
+the collector, and the journal rows and receipts stay at their initial counts.
+
 [`storedUnitsOfProducts()`](../../../demo/ecommerce-shop/backend/Database/Object/Collection/ProductWarehouseStocks.php#L53)
 starts each sum at zero. The [warehouse rows](../../../demo/ecommerce-shop/backend/Database/Migration/Seed/001_hilos_flowers.sql#L310)
 give the clay pot 3 units and the [sand ceramic pot](../../../demo/ecommerce-shop/backend/Database/Migration/Seed/001_hilos_flowers.sql#L181)
@@ -787,9 +953,13 @@ and [checks the return to zero without reloading](../../../demo/ecommerce-shop/t
 
 1. As a guest, search with `find_operation` for `остаток` (“stock”) and
    expect a description of the stock operation, absent from the frequent
-   set (not in the code yet — HIL-2733).
-2. Expect a successful empty result when the search matches no operation
-   (not in the code yet — HIL-2731).
+   set. The [catalog example](#tool-catalog) shows this shape with an example
+   declaration. The shop supplies its stock operation separately
+   (not in the code yet — HIL-2733).
+2. An empty query gives a successful `{"operations":[]}` through both HTTP
+   exchanges. The catalog also returns that object when no operation matches.
+   [HTTP](../../../framework/tests/Unit/Socket/SiteMcpHttpEntryTest.php#L196),
+   [catalog](../../../framework/tests/Unit/Mcp/McpToolCatalogTest.php)
 3. [Admission](#admission) checks current access, level and arguments on every
    run of a target. Check this each time `run_read` selects the stock operation
    (not in the code yet — HIL-2733).
@@ -837,8 +1007,14 @@ The page subscription's 404 defines no MCP error code.
 
 ### 4. Can A Caller Still Write After Finding A Tool?
 
-1. Exercise direct calls where offered and both `run_change` and
-   `run_delete` against isolated test operations (not in the code yet — HIL-2731).
+1. The [HTTP refusal test](../../../framework/tests/Integration/SiteMcpToolsIntegrationTest.php#L158)
+   first finds a change as the trusted test person. A guest gets
+   `sign_in_required` through the direct tool and the runner, with and without
+   a browser cookie. The test checks that early refusals send nothing to the
+   owner and compares the stored record and the whole journal. An unknown
+   external tool gives RPC `-32602`. A known tool called for an absent record
+   reaches the owner and returns a tool result with `not_found`, leaving no
+   new journal entry or stored receipt.
 2. When the target requires more than the caller has, [admission](#admission)
    refuses a guest with [`sign_in_required`](../../../framework/tests/Integration/McpAdmissionIntegrationTest.php#L36)
    and a person with [`forbidden`](../../../framework/tests/Integration/McpAdmissionIntegrationTest.php#L105).
@@ -877,30 +1053,35 @@ The page subscription's 404 defines no MCP error code.
    so the change and the delete are checked separately. The test person changes the
    record by a [direct call](../../../framework/tests/Integration/McpAdmissionIntegrationTest.php#L44) and deletes it with a
    [run at the delete level](../../../framework/tests/Integration/McpAdmissionIntegrationTest.php#L57).
-3. Handed over by the Site agent, the declared executor
-   [performs both operations](../../../framework/tests/Integration/McpOperationDeliveryIntegrationTest.php#L84)
-   for the test person, and each reply answers its own POST. The test reads the row
-   after each step.
+3. The [HTTP mutation test](../../../framework/tests/Integration/SiteMcpToolsIntegrationTest.php#L119)
+   supplies the trusted person from PHP and uses the common HTTP handler. It
+   calls the change directly, calls it again through `run_change` with a
+   different label, then calls `run_delete`. Each reply carries `{"value":null}`.
+   It reads the row after both updates and verifies its absence after deletion.
+4. Each mutation adds one journal entry and one new `mcp` receipt, linked by
+   receipt ID. The [journal assertions](../../../framework/tests/Fixtures/Mcp/McpWriteFixtureEnvironment.php#L179)
+   check the target operation, the executor, the trusted person and the source.
+   Each mutation also gives one `ok` fact attributed to its target with its
+   declared level and the same person.
+5. The [post-write failure test](../../../framework/tests/Integration/SiteMcpToolsIntegrationTest.php#L229)
+   reads the changed row and its single new journal entry and receipt. The
+   answer is HTTP 500 with RPC `-32603` and `data.status: "unknown"`. Site
+   gives the collector one `error` fact and the operation runs once.
 
-| Check | Evidence before proceeding |
-|---|---|
-| `run_change` | Called directly, the declared executor [stores the changed value](../../../framework/tests/Integration/McpWriteFixtureIntegrationTest.php#L20). Through `run_change`, expect success and read back the changed value from the database before deletion (not in the code yet — HIL-2731) |
-| Change receipt | Every journal row for the change references the single `mcp` receipt of that operation, filled as in [The Change Receipt](#the-change-receipt): for a [direct call](../../../framework/tests/Integration/McpOperationDeliveryIntegrationTest.php#L84) and for a [run at the change level by another person](../../../framework/tests/Integration/McpOperationDeliveryIntegrationTest.php#L114) |
-| Change fact | A direct call handed over by Site gives [one `ok` with the level `change`](../../../framework/tests/Integration/McpOperationDeliveryIntegrationTest.php#L84), as [What Analytics Counts](#what-analytics-counts) says. Through the public `run_change`, expect the same fact for the target (not in the code yet — HIL-2731) |
-| `run_delete` | Called directly, the declared executor [removes the row](../../../framework/tests/Integration/McpWriteFixtureIntegrationTest.php#L30). Through `run_delete`, expect a separate successful reply and verify the row is absent from the database (not in the code yet — HIL-2731) |
-| Deletion receipt | Every journal row for the deletion references [its own single new `mcp` receipt](../../../framework/tests/Integration/McpOperationDeliveryIntegrationTest.php#L84), filled as in [The Change Receipt](#the-change-receipt) |
-| Deletion fact | A run at the delete level handed over by Site gives [one `ok` with the level `delete`](../../../framework/tests/Integration/McpOperationDeliveryIntegrationTest.php#L84) for the target. Through the public `run_delete`, expect the same fact (not in the code yet — HIL-2731) |
-
-Check cleanup after a normal run and after a run that fails after creating
-the test record. After each run, query the database by that run's original
-record identifier and verify absence before preparing the next test record.
-The [lifecycle test](../../../framework/tests/Integration/McpWriteFixtureLifecycleIntegrationTest.php#L28)
-does this over three runs in a row, the middle one failing.
+The [fixture cleanup](../../../framework/tests/Fixtures/Mcp/McpWriteFixtureEnvironment.php#L298)
+reads the database after rollback, before dropping its tables, and requires
+the record and its journal data to be gone. The
+[lifecycle test](../../../framework/tests/Integration/McpWriteFixtureLifecycleIntegrationTest.php#L28)
+also checks cleanup across three successive fixture runs, including a failed run.
 
 ## Scope And Verification
 
-This chapter covers HIL-2681 requirements 1–8, 15 and 16. The following
-claims need separate evidence.
+This chapter covers HIL-2681 requirements 1–8, 15 and 16. The HTTP fixture
+covers the registered route, operation delivery and the reply in one PHP
+process, with database effects observed inside the
+[rollback scope](../testing/integration-tests.md#what-the-test-proves) and
+facts observed at the collector's receiver. The following claims need separate
+evidence.
 
 - Client compatibility requires a live exchange recording the client,
   its version, the protocol revision and the result (not in the code yet — HIL-2734).

@@ -17,6 +17,8 @@ final class McpRpcMethod
 
     public const string PING = 'ping';
 
+    public const string TOOLS_LIST = 'tools/list';
+
     /** The method whose request also names its tool in the Mcp-Name header. */
     public const string TOOLS_CALL = 'tools/call';
 }

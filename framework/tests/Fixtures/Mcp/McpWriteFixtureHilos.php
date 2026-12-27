@@ -16,10 +16,10 @@ use Hilos\Mcp\McpOperationKey;
 use Hilos\Mcp\McpParameterType;
 
 /**
- * Test project with one record: anybody finds it, a signed-in person changes and deletes it on the
- * site, an administrator inspects it in the admin.
+ * Test project with one record. A guest can find or count it by label, a signed-in person can
+ * change or delete it on the site, and an administrator can inspect it in the admin catalog.
  *
- * The Site MCP server hands the first three to the record's agent; the inspection has no server here.
+ * The Site MCP server hands the site operations to the record's agent.
  *
  * Change and delete differ in direct on purpose: one may be called by its own name, the other only
  * through the common tool.
@@ -30,6 +30,7 @@ final class McpWriteFixtureHilos extends Hilos
     public const string DELETE = 'fixture_record_delete';
     public const string FIND = 'fixture_record_find';
     public const string INSPECT = 'fixture_record_inspect';
+    public const string COUNT = 'fixture_record_count';
 
     public const array AGENTS = [
         HilosAgentType::HILOS_SITE_MCP => [
@@ -94,6 +95,19 @@ final class McpWriteFixtureHilos extends Hilos
             McpOperationKey::LEVEL => McpLevel::READ->value,
             McpOperationKey::PARAMETERS => [
                 [McpOperationKey::NAME => 'id', McpOperationKey::TYPE => McpParameterType::INTEGER->value, McpOperationKey::REQUIRED => true],
+            ],
+            McpOperationKey::DIRECT => true,
+            McpOperationKey::AGENT_TYPE => McpWriteFixtureAgent::AGENT_TYPE,
+        ],
+        [
+            McpOperationKey::NAME => self::COUNT,
+            McpOperationKey::TITLE => 'Число записей с меткой',
+            McpOperationKey::DESCRIPTION => 'Считает записи с указанной меткой',
+            McpOperationKey::ADDRESS => McpAddress::SITE->value,
+            McpOperationKey::ACCESS => McpAccess::GUEST->value,
+            McpOperationKey::LEVEL => McpLevel::READ->value,
+            McpOperationKey::PARAMETERS => [
+                [McpOperationKey::NAME => 'label', McpOperationKey::TYPE => McpParameterType::STRING->value, McpOperationKey::REQUIRED => true],
             ],
             McpOperationKey::DIRECT => true,
             McpOperationKey::AGENT_TYPE => McpWriteFixtureAgent::AGENT_TYPE,

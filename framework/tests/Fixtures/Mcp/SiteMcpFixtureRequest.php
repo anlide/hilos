@@ -18,6 +18,7 @@ use Hilos\Mcp\Site\SiteMcpHttp;
 use Hilos\Socket\Http\DTO\HttpReplyDTO;
 use Hilos\Socket\Http\DTO\HttpRequestDTO;
 use PHPUnit\Framework\Assert;
+use ReflectionProperty;
 use stdClass;
 
 /**
@@ -98,7 +99,7 @@ final readonly class SiteMcpFixtureRequest
 
         return new self(
             [McpHttpHeader::PROTOCOL_VERSION => McpProtocolVersion::REVISION_2025_11_25],
-            json_encode($message, JSON_THROW_ON_ERROR),
+            json_encode($message, JSON_THROW_ON_ERROR | JSON_PRESERVE_ZERO_FRACTION),
         );
     }
 
@@ -192,7 +193,10 @@ final readonly class SiteMcpFixtureRequest
     public function answerFrom(AbstractSiteMcpAgent $agent): HttpReplyDTO
     {
         $request = $this->parked(str_repeat('c', 32));
-        $previous = Hilos::$sr;
+        $previousRouter = Hilos::$sr;
+        $previousApp = Hilos::appClass();
+        $binding = new ReflectionProperty(Hilos::class, 'appClass');
+        $binding->setValue(null, SiteMcpFixtureHilos::class);
         Hilos::$sr = new SignalRouter();
         try {
             $agent->onSignalHttpRequest($request, SignalSource::DAEMON, HttpConstants::METHOD_POST . ' ' . SiteMcpHttp::PATH);
@@ -205,7 +209,8 @@ final readonly class SiteMcpFixtureRequest
 
             return $signal->data;
         } finally {
-            Hilos::$sr = $previous;
+            Hilos::$sr = $previousRouter;
+            $binding->setValue(null, $previousApp);
         }
     }
 }

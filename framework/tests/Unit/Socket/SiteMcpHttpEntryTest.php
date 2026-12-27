@@ -5,15 +5,22 @@ declare(strict_types=1);
 namespace Hilos\Tests\Unit\Socket;
 
 use Hilos\API\Router\HttpRouter;
+use Hilos\API\Router\ParkedHttpRequest;
+use Hilos\Auth\Session\SessionCookieName;
+use Hilos\Auth\Session\SessionToken;
 use Hilos\Constants\EnvConstants;
 use Hilos\Constants\HttpConstants;
 use Hilos\Constants\SignalTypeConstants;
 use Hilos\Core\Analytics\AnalyticsCollector;
+use Hilos\Core\Analytics\AnalyticsMcpCall;
+use Hilos\Core\Analytics\AnalyticsMcpOutcome;
 use Hilos\Core\Router\SignalRouter;
 use Hilos\Core\Router\SignalSource;
 use Hilos\Core\Topology\AgentHttpRouteRegistry;
 use Hilos\Environment\EnvAccessor;
 use Hilos\Hilos;
+use Hilos\Mcp\McpLevel;
+use Hilos\Mcp\Protocol\McpProtocolVersion;
 use Hilos\Mcp\Protocol\McpRpcMethod;
 use Hilos\Mcp\Protocol\McpServerInfo;
 use Hilos\Mcp\Site\SiteMcpHttp;
@@ -21,11 +28,13 @@ use Hilos\Socket\Client\HttpClient;
 use Hilos\Socket\Http\DTO\HttpReplyDTO;
 use Hilos\Socket\Http\DTO\HttpRequestDTO;
 use Hilos\Socket\Server\HttpServer;
+use Hilos\Tests\Fixtures\Mcp\McpDeliveryFixtureHilos;
 use Hilos\Tests\Fixtures\Mcp\SiteMcpFixtureAgent;
 use Hilos\Tests\Fixtures\Mcp\SiteMcpFixtureHilos;
 use Hilos\Tests\Fixtures\Mcp\SiteMcpFixtureRequest;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
+use ReflectionProperty;
 use Socket;
 
 /**
@@ -42,6 +51,11 @@ final class SiteMcpHttpEntryTest extends TestCase
     private HttpServer $server;
 
     private HttpClient $client;
+
+    private SiteMcpFixtureAgent $agent;
+
+    /** @var class-string<Hilos> */
+    private string $previousApp;
 
     /** The end of the connection the MCP client holds */
     private Socket $peer;
@@ -64,6 +78,8 @@ final class SiteMcpHttpEntryTest extends TestCase
         $this->previousEnv = Hilos::$env;
         $this->previousSignalRouter = Hilos::$sr;
         $this->previousCollector = Hilos::$ac;
+        $this->previousApp = Hilos::appClass();
+        new ReflectionProperty(Hilos::class, 'appClass')->setValue(null, SiteMcpFixtureHilos::class);
         $this->previousOrigins = getenv(EnvConstants::HILOS_ORIGINS->name);
         Hilos::$env = new EnvAccessor();
         Hilos::$sr = new SignalRouter();
@@ -76,6 +92,7 @@ final class SiteMcpHttpEntryTest extends TestCase
         $this->server = new HttpServer('127.0.0.1', 0);
         $this->client = new HttpClient($this->sockets[0], server: $this->server);
         $this->client->setRouter(self::router());
+        $this->agent = new SiteMcpFixtureAgent();
     }
 
     protected function tearDown(): void
@@ -86,6 +103,7 @@ final class SiteMcpHttpEntryTest extends TestCase
         Hilos::$env = $this->previousEnv;
         Hilos::$sr = $this->previousSignalRouter;
         Hilos::$ac = $this->previousCollector;
+        new ReflectionProperty(Hilos::class, 'appClass')->setValue(null, $this->previousApp);
         $this->previousOrigins === false
             ? putenv(EnvConstants::HILOS_ORIGINS->name)
             : putenv(EnvConstants::HILOS_ORIGINS->name . '=' . $this->previousOrigins);
@@ -151,7 +169,7 @@ final class SiteMcpHttpEntryTest extends TestCase
         $this->letTheAgentAnswer();
         self::assertSame(
             self::jsonResponse(
-                '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-11-25","capabilities":{},'
+                '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{}},'
                 . '"serverInfo":{"name":"hilos","version":"' . McpServerInfo::describe()['version'] . '"}}}',
             ),
             $this->receive(),
@@ -167,6 +185,67 @@ final class SiteMcpHttpEntryTest extends TestCase
         $this->send($host + $ping->headers, $ping->body);
         $this->letTheAgentAnswer();
         self::assertSame(self::jsonResponse('{"jsonrpc":"2.0","id":2,"result":{}}'), $this->receive());
+    }
+
+    /** @return iterable<string, array{bool, int|string}> Revision and request ID on the wire */
+    public static function toolRevisions(): iterable
+    {
+        yield 'self-contained' => [true, 0];
+        yield 'negotiated' => [false, '0'];
+    }
+
+    #[DataProvider('toolRevisions')]
+    public function testTheToolListAndEmptySearchTravelOverHttp(bool $modern, int|string $id): void
+    {
+        $list = $modern
+            ? SiteMcpFixtureRequest::modern(McpRpcMethod::TOOLS_LIST, id: $id)
+            : SiteMcpFixtureRequest::negotiated(McpRpcMethod::TOOLS_LIST, id: $id);
+        $result = $this->exchangeToolMessage($list, $id);
+        self::assertSame(['find_operation', 'run_read', 'run_change', 'run_delete'], array_column($result['tools'], 'name'));
+        unset($result['tools']);
+        self::assertSame($modern ? ['resultType' => 'complete', 'ttlMs' => 0, 'cacheScope' => 'private'] : [], $result);
+
+        $search = self::toolRequest($modern, $id, 'find_operation', ['query' => '']);
+        self::assertSame(
+            [
+                'content' => [['type' => 'text', 'text' => '{"operations":[]}']],
+                'structuredContent' => ['operations' => []],
+                'isError' => false,
+            ] + ($modern ? ['resultType' => 'complete'] : []),
+            $this->exchangeToolMessage($search, $id),
+        );
+    }
+
+    #[DataProvider('toolRevisions')]
+    public function testBrowserCookiesDoNotSignInAnMcpCaller(bool $modern, int|string $id): void
+    {
+        new ReflectionProperty(Hilos::class, 'appClass')->setValue(null, McpDeliveryFixtureHilos::class);
+        $facts = [];
+        Hilos::$ac = new AnalyticsCollector(static function (AnalyticsMcpCall $call) use (&$facts): void {
+            $facts[] = $call;
+        });
+        $call = self::toolRequest($modern, $id, 'run_change', [
+            'operation' => McpDeliveryFixtureHilos::NOTE_CHANGE,
+            'params' => ['id' => 3, 'text' => 'Revised note'],
+        ]);
+        $content = ['outcome' => 'sign_in_required', 'errors' => ['Sign in to call this operation.']];
+        $expected = [
+            'content' => [['type' => 'text', 'text' => json_encode($content, JSON_THROW_ON_ERROR)]],
+            'structuredContent' => $content,
+            'isError' => true,
+        ] + ($modern ? ['resultType' => 'complete'] : []);
+        $token = SessionToken::mint();
+        $cookie = $call->withHeader(HttpConstants::HEADER_COOKIE, SessionCookieName::resolve() . '=' . $token);
+        self::assertSame($expected, $this->exchangeToolMessage($cookie, $id, $token));
+        self::assertCount(1, $facts);
+        self::assertSame($expected, $this->exchangeToolMessage($call, $id));
+        self::assertCount(2, $facts);
+        foreach ($facts as $fact) {
+            self::assertNull($fact->userId);
+            self::assertSame(McpDeliveryFixtureHilos::NOTE_CHANGE, $fact->operation);
+            self::assertSame(McpLevel::CHANGE, $fact->level);
+            self::assertSame(AnalyticsMcpOutcome::SIGN_IN_REQUIRED, $fact->outcome);
+        }
     }
 
     public function testAGetForAnEventStreamIsRefusedAndTheAgentIsNotAsked(): void
@@ -188,6 +267,42 @@ final class SiteMcpHttpEntryTest extends TestCase
         $this->send([HttpConstants::HEADER_HOST => 'example.org'] + $call->headers, $call->body);
         $this->letTheAgentAnswer();
         self::assertSame(self::discoveryResponse(), $this->receive(), 'the next POST is served on the same connection');
+    }
+
+    /** @param array<string, mixed> $arguments Arguments sent over HTTP */
+    private static function toolRequest(bool $modern, int|string $id, string $name, array $arguments): SiteMcpFixtureRequest
+    {
+        $params = ['name' => $name, 'arguments' => $arguments];
+
+        return $modern
+            ? SiteMcpFixtureRequest::modern(McpRpcMethod::TOOLS_CALL, $params, $id, McpProtocolVersion::REVISION_2026_07_28)
+            : SiteMcpFixtureRequest::negotiated(McpRpcMethod::TOOLS_CALL, $params, $id);
+    }
+
+    /**
+     * @param ?string $presentedToken When supplied, the token the router must recognize before parking
+     * @return array<string, mixed> Result carried by one complete HTTP response
+     */
+    private function exchangeToolMessage(SiteMcpFixtureRequest $message, int|string $id, ?string $presentedToken = null): array
+    {
+        $this->send([HttpConstants::HEADER_HOST => 'example.org'] + $message->headers, $message->body);
+        self::assertSame('', $this->receive());
+        if ($presentedToken !== null) {
+            $parked = new ReflectionProperty(HttpClient::class, 'parked')->getValue($this->client);
+            self::assertInstanceOf(ParkedHttpRequest::class, $parked);
+            self::assertSame($presentedToken, $parked->analytics?->sessionToken);
+        }
+        $this->letTheAgentAnswer();
+        $bytes = $this->receive();
+        [, $body] = explode("\r\n\r\n", $bytes, 2);
+        self::assertSame(self::jsonResponse($body), $bytes);
+        self::assertSame('', $this->receive());
+        $answer = json_decode($body, true, flags: JSON_THROW_ON_ERROR);
+        self::assertSame(['jsonrpc', 'id', 'result'], array_keys($answer));
+        self::assertSame('2.0', $answer['jsonrpc']);
+        self::assertSame($id, $answer['id']);
+
+        return $answer['result'];
     }
 
     /** @return HttpRouter Agent addresses and MCP marks of the fixture project, mounted in the daemon's order */
@@ -217,7 +332,7 @@ final class SiteMcpHttpEntryTest extends TestCase
     private static function discoveryResponse(): string
     {
         return self::jsonResponse(
-            '{"jsonrpc":"2.0","id":1,"result":{"resultType":"complete","supportedVersions":["2026-07-28","2025-11-25"],"capabilities":{},'
+            '{"jsonrpc":"2.0","id":1,"result":{"resultType":"complete","supportedVersions":["2026-07-28","2025-11-25"],"capabilities":{"tools":{}},'
             . '"ttlMs":3600000,"cacheScope":"public","_meta":{"io.modelcontextprotocol/serverInfo":{"name":"hilos","version":"'
             . McpServerInfo::describe()['version'] . '"}}}}',
         );
@@ -259,11 +374,14 @@ final class SiteMcpHttpEntryTest extends TestCase
         $asked = Hilos::$sr?->getNextQueuedSignal();
         self::assertSame(SignalTypeConstants::HTTP_REQUEST, $asked?->signalType->getType());
         self::assertInstanceOf(HttpRequestDTO::class, $asked->data);
-        (new SiteMcpFixtureAgent())->onSignalHttpRequest($asked->data, SignalSource::DAEMON, $asked->signalName->getName());
+        self::assertNull($asked->data->sessionToken);
+        self::assertArrayNotHasKey(strtolower(HttpConstants::HEADER_COOKIE), $asked->data->headers);
+        $this->agent->onSignalHttpRequest($asked->data, SignalSource::DAEMON, $asked->signalName->getName());
 
         $answered = Hilos::$sr?->getNextQueuedSignal();
         self::assertSame(SignalTypeConstants::HTTP_REPLY, $answered?->signalType->getType());
         self::assertInstanceOf(HttpReplyDTO::class, $answered->data);
+        self::assertSame($asked->data->correlationId, $answered->data->correlationId);
         self::assertNull(Hilos::$sr?->getNextQueuedSignal(), 'one request, one reply');
         $this->server->deliver($answered->signalName->getName(), $answered->data);
         $this->client->write();

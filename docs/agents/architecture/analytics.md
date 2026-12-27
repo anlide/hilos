@@ -268,8 +268,14 @@ With a valid token the browser and languages belong to the browser session, and
 these columns of the request row stay null. The collector puts no address into
 such a record.
 
-A `POST` that carries a [recognized Site MCP tool call](site-mcp.md#what-analytics-counts)
-gives analytics one more fact, separate from its `api_request`. It enters by
+A `POST /mcp` that reaches Site and passes the outer `tools/call` checks
+gives analytics one [call fact](site-mcp.md#what-analytics-counts) alongside
+the HTTP accounting. Site records the tool outcome and uses its own
+server-established caller, which is a guest at the public entry even when
+the incoming HTTP request carries a browser session cookie.
+Lists, negotiation and malformed RPC messages produce no call facts.
+The [HTTP entry test](../../../framework/tests/Unit/Socket/SiteMcpHttpEntryTest.php#L218)
+checks the received fact with and without a cookie. The fact enters by
 [`AnalyticsCollector::logMcpCall()`](../../../framework/backend/Core/Analytics/AnalyticsCollector.php#L235),
 which hands it to the receiver passed to the constructor and writes
 [no journal record](../../../framework/tests/Unit/Analytics/AnalyticsMcpCallTest.php#L99).

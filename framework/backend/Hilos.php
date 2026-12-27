@@ -96,6 +96,7 @@ use Hilos\Integrations\ServiceKey\ServiceKeyCatalogStub;
 use Hilos\Mail\HilosMailer;
 use Hilos\Mcp\Exception\McpDeclarationException;
 use Hilos\Mcp\McpOperationCatalog;
+use Hilos\Mcp\McpServiceOperations;
 use Hilos\Moderation\ModerationKind;
 use Hilos\Moderation\ModerationKindDirectory;
 use Hilos\Status\Exception\StatusComponentDeclarationException;
@@ -2098,13 +2099,13 @@ abstract class Hilos implements TruthSourceOwner
     }
 
     /**
-     * Supplies permanent framework declarations without reading application state.
+     * Supplies permanent framework declarations when this facade mounts Site MCP.
      *
      * @return list<array<string, mixed>> Framework Site MCP operation declarations in order
      */
     protected static function frameworkMcpOperations(): array
     {
-        return [];
+        return isset(static::AGENTS[HilosAgentType::HILOS_SITE_MCP]) ? McpServiceOperations::declarations() : [];
     }
 
     /**

@@ -16,10 +16,8 @@ use Hilos\Core\Router\DTO\SignalDTO;
 use Hilos\Core\Router\SignalName;
 use Hilos\Core\Router\SignalSource;
 use Hilos\Core\Router\SignalType;
-use Hilos\Database\ChangeLog\ChangeLogDatabase;
 use Hilos\Database\ChangeLog\JournalReceiptData;
 use Hilos\Database\ChangeLog\JournalReceiptScope;
-use Hilos\Database\Database;
 use Hilos\Database\DatabaseException;
 use Hilos\Hilos;
 use Hilos\Mcp\DTO\McpOperationRequestSignalData;
@@ -39,7 +37,6 @@ use Hilos\Tests\Fixtures\Mcp\McpDeliverySiteAgent;
 use Hilos\Tests\Fixtures\Mcp\McpDeliveryWorker;
 use Hilos\Tests\Fixtures\Mcp\McpWriteFixtureEnvironment;
 use Hilos\Tests\Fixtures\Mcp\McpWriteFixtureHilos;
-use Hilos\Tests\Fixtures\Mcp\McpWriteFixtureRecordEntity;
 use Hilos\Tests\Fixtures\Mcp\SiteMcpFixtureRequest;
 use PHPUnit\Framework\Attributes\DataProvider;
 
@@ -358,110 +355,6 @@ final class McpOperationDeliveryIntegrationTest extends McpWriteFixtureEnvironme
         }
 
         return $performed;
-    }
-
-    /**
-     * Requires the call to have added one entry of the record and one receipt, and nothing else.
-     *
-     * @param array{receipts: list<array<string, int|string|null>>, entries: list<array<string, int|string|null>>} $before Journal before the call
-     * @param string $mutation What happened to the record
-     * @param int $userId Person who called
-     * @param string $action Operation in the receipt
-     * @param string $source Source in the receipt
-     * @return int Id of the new receipt
-     */
-    private function assertWritten(array $before, string $mutation, int $userId, string $action, string $source): int
-    {
-        $after = $this->journaled();
-        $receiptId = array_last($after['receipts'])['id'];
-        self::assertSame(
-            [
-                'receipts' => [...$before['receipts'], [
-                    'id' => $receiptId,
-                    'actor_user_id' => $userId,
-                    'subject_user_id' => null,
-                    'session_id' => null,
-                    'channel' => 'mcp',
-                    'action' => $action,
-                    'agent' => 'fixture_record_agent',
-                    'source' => $source,
-                    'open_handovers' => 0,
-                ]],
-                'entries' => [...$before['entries'], [
-                    'mutation_type' => $mutation,
-                    'record_key' => "[{$this->recordId}]",
-                    'receipt_id' => $receiptId,
-                ]],
-            ],
-            $after,
-        );
-        self::assertNoReceiptIsOpen();
-
-        return $receiptId;
-    }
-
-    /**
-     * @param array{receipts: list<array<string, int|string|null>>, entries: list<array<string, int|string|null>>} $before Journal before the call
-     */
-    private function assertNothingWritten(array $before): void
-    {
-        self::assertSame($before, $this->journaled());
-        self::assertNoReceiptIsOpen();
-    }
-
-    /**
-     * @return array{receipts: list<array<string, int|string|null>>, entries: list<array<string, int|string|null>>}
-     *     Every receipt, whether it has entries or not, and every entry of the record's table
-     */
-    private function journaled(): array
-    {
-        $journal = ChangeLogDatabase::identifier(ChangeLogDatabase::configuredName());
-        $receipts = Database::sql(
-            'SELECT id, actor_user_id, subject_user_id, session_id, channel, action, agent, source, open_handovers'
-            . " FROM {$journal}.hilos_change_log_receipt ORDER BY id",
-        )->rows();
-
-        return [
-            'receipts' => self::withNumbers($receipts, 'id', 'actor_user_id', 'subject_user_id', 'session_id', 'open_handovers'),
-            'entries' => $this->journal(),
-        ];
-    }
-
-    /** @return list<array<string, int|string|null>> Entries of the record's table, with a receipt and without one, oldest first */
-    private function journal(): array
-    {
-        $journal = ChangeLogDatabase::identifier(ChangeLogDatabase::configuredName());
-
-        return self::withNumbers(Database::sql(
-            'SELECT entry.mutation_type, entry.record_key, entry.receipt_id'
-            . " FROM {$journal}.hilos_change_log entry"
-            . " JOIN {$journal}.hilos_change_log_table source ON source.id = entry.table_id"
-            . ' WHERE source.name = ? ORDER BY entry.id',
-            [McpWriteFixtureRecordEntity::_table],
-        )->rows(), 'receipt_id');
-    }
-
-    /**
-     * @param list<array<string, ?string>> $rows Rows as the connection returns them, with numbers as text
-     * @param string ...$columns Columns that hold a number or null
-     * @return list<array<string, int|string|null>> The same rows with those numbers restored
-     */
-    private static function withNumbers(array $rows, string ...$columns): array
-    {
-        return array_map(static function (array $row) use ($columns): array {
-            foreach ($columns as $column) {
-                $row[$column] = $row[$column] === null ? null : (int)$row[$column];
-            }
-
-            return $row;
-        }, $rows);
-    }
-
-    /** Requires the process and its connection to have left the receipt of the call. */
-    private static function assertNoReceiptIsOpen(): void
-    {
-        self::assertNull(JournalReceiptScope::currentId());
-        self::assertSame([['receipt_id' => null]], Database::sql('SELECT @hilos_receipt AS receipt_id')->rows());
     }
 
     /**

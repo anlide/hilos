@@ -56,7 +56,7 @@ final class SiteMcpInitializeTest extends TestCase
     public function testInitializeSelectsTheNegotiatedRevision(SiteMcpFixtureRequest $request, string $id): void
     {
         self::assertAnswered(
-            '{"jsonrpc":"2.0","id":' . $id . ',"result":{"protocolVersion":"2025-11-25","capabilities":{},'
+            '{"jsonrpc":"2.0","id":' . $id . ',"result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{}},'
             . '"serverInfo":{"name":"hilos","version":"' . McpServerInfo::describe()['version'] . '"}}}',
             $request->answerFrom(new SiteMcpFixtureAgent()),
         );
@@ -195,25 +195,53 @@ final class SiteMcpInitializeTest extends TestCase
         self::assertAnswered('{"jsonrpc":"2.0","id":' . $id . ',"result":{}}', $request->answerFrom(new SiteMcpFixtureAgent()));
     }
 
-    /** @return iterable<string, array{SiteMcpFixtureRequest}> Correct requests for methods the server does not have */
-    public static function requestsForAnUnknownMethod(): iterable
+    /** @return iterable<string, array{SiteMcpFixtureRequest}> List requests after negotiation */
+    public static function toolLists(): iterable
     {
-        $call = SiteMcpFixtureRequest::negotiated(McpRpcMethod::TOOLS_CALL, ['name' => 'найти_товар']);
-
-        yield 'tools/list' => [SiteMcpFixtureRequest::negotiated('tools/list')];
-        yield 'tools/list with params' => [SiteMcpFixtureRequest::negotiated('tools/list', ['cursor' => 'next'])];
-        yield 'tools/list with a name header' => [
-            SiteMcpFixtureRequest::negotiated('tools/list')->withHeader(McpHttpHeader::NAME, 'find_product'),
-        ];
-        yield 'tools/call' => [$call];
-        yield 'tools/call with the name in the Base64 form' => [
-            $call->withHeader(McpHttpHeader::NAME, '=?base64?' . base64_encode('найти_товар') . '?='),
+        yield 'no params' => [SiteMcpFixtureRequest::negotiated(McpRpcMethod::TOOLS_LIST)];
+        yield 'with a name header' => [
+            SiteMcpFixtureRequest::negotiated(McpRpcMethod::TOOLS_LIST)->withHeader(McpHttpHeader::NAME, 'find_product'),
         ];
     }
 
-    #[DataProvider('requestsForAnUnknownMethod')]
-    public function testACorrectRequestReachesTheLookupOfItsMethod(SiteMcpFixtureRequest $request): void
+    #[DataProvider('toolLists')]
+    public function testTheNegotiatedListContainsTools(SiteMcpFixtureRequest $request): void
     {
+        $reply = $request->answerFrom(new SiteMcpFixtureAgent());
+        self::assertSame(200, $reply->status);
+        $result = json_decode($reply->body, true, flags: JSON_THROW_ON_ERROR)['result'];
+        self::assertSame(['tools'], array_keys($result));
+        self::assertSame(['find_operation', 'run_read', 'run_change', 'run_delete'], array_column($result['tools'], 'name'));
+    }
+
+    public function testTheNegotiatedListRefusesACursor(): void
+    {
+        $request = SiteMcpFixtureRequest::negotiated(McpRpcMethod::TOOLS_LIST, ['cursor' => 'next']);
+        self::assertRefused(400, -32602, 1, $request->answerFrom(new SiteMcpFixtureAgent()));
+    }
+
+    /** @return iterable<string, array{SiteMcpFixtureRequest}> Calls with or without a matching name header */
+    public static function toolCalls(): iterable
+    {
+        $call = SiteMcpFixtureRequest::negotiated(McpRpcMethod::TOOLS_CALL, ['name' => 'find_operation', 'arguments' => ['query' => '']]);
+
+        yield 'without name header' => [$call];
+        yield 'with Base64 name header' => [$call->withHeader(McpHttpHeader::NAME, '=?base64?' . base64_encode('find_operation') . '?=')];
+    }
+
+    #[DataProvider('toolCalls')]
+    public function testTheNegotiatedCallReachesTheSearch(SiteMcpFixtureRequest $request): void
+    {
+        self::assertAnswered(
+            '{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"{\"operations\":[]}"}],'
+            . '"structuredContent":{"operations":[]},"isError":false}}',
+            $request->answerFrom(new SiteMcpFixtureAgent()),
+        );
+    }
+
+    public function testAnUnknownMethodInTheNegotiatedExchangeIsRefused(): void
+    {
+        $request = SiteMcpFixtureRequest::negotiated('resources/list');
         self::assertRefused(404, -32601, 1, $request->answerFrom(new SiteMcpFixtureAgent()));
     }
 
@@ -230,7 +258,7 @@ final class SiteMcpInitializeTest extends TestCase
         ];
         $alone = array_map(static fn(SiteMcpFixtureRequest $request): HttpReplyDTO => $request->answerFrom(new SiteMcpFixtureAgent()), $exchange);
 
-        self::assertSame([200, 200, 404, 202, 200, 200], array_column($alone, 'status'));
+        self::assertSame([200, 200, 200, 202, 200, 200], array_column($alone, 'status'));
         foreach ([$exchange, array_reverse($exchange, true)] as $order) {
             foreach ($order as $position => $request) {
                 self::assertEquals($alone[$position], $request->answerFrom($agent));

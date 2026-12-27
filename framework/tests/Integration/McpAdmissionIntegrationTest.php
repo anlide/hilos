@@ -33,11 +33,11 @@ final class McpAdmissionIntegrationTest extends McpWriteFixtureEnvironment
 
     private const string NEW_LABEL = 'New label';
 
-    public function testAGuestSeesOnlyTheFindAndIsAskedToSignInToChange(): void
+    public function testAGuestSeesFindAndCountAndIsAskedToSignInToChange(): void
     {
         $guest = McpCaller::guest(McpAddress::SITE);
 
-        self::assertSame([McpWriteFixtureHilos::FIND], self::visibleNames($guest));
+        self::assertSame([McpWriteFixtureHilos::FIND, McpWriteFixtureHilos::COUNT], self::visibleNames($guest));
         $this->assertRefused(McpOutcome::SIGN_IN_REQUIRED, fn () => $this->execute(self::changeCall($guest, $this->recordId)));
     }
 
@@ -46,7 +46,7 @@ final class McpAdmissionIntegrationTest extends McpWriteFixtureEnvironment
         $person = McpCaller::person(McpAddress::SITE, self::USER_ID);
 
         self::assertSame(
-            [McpWriteFixtureHilos::CHANGE, McpWriteFixtureHilos::DELETE, McpWriteFixtureHilos::FIND],
+            [McpWriteFixtureHilos::CHANGE, McpWriteFixtureHilos::DELETE, McpWriteFixtureHilos::FIND, McpWriteFixtureHilos::COUNT],
             self::visibleNames($person),
         );
         $this->execute(self::changeCall($person, $this->recordId));

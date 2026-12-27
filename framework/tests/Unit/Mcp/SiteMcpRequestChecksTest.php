@@ -209,20 +209,48 @@ final class SiteMcpRequestChecksTest extends TestCase
         self::assertSame($code, json_decode($reply->body, true, flags: JSON_THROW_ON_ERROR)['error']['code']);
     }
 
-    /** @return iterable<string, array{SiteMcpFixtureRequest}> Correct requests for methods the server does not have */
-    public static function requestsForAnUnknownMethod(): iterable
+    public function testTheToolListNeedsNoDiscovery(): void
     {
-        yield 'tools/list' => [SiteMcpFixtureRequest::modern('tools/list')];
-        yield 'tools/call' => [self::callTool('find_product')];
-        yield 'tools/call with the name in the Base64 form' => [
-            self::callTool('найти_товар')->withHeader(McpHttpHeader::NAME, '=?base64?' . base64_encode('найти_товар') . '?='),
-        ];
+        $reply = SiteMcpFixtureRequest::modern(McpRpcMethod::TOOLS_LIST)->answerFrom(new SiteMcpFixtureAgent());
+
+        self::assertSame(200, $reply->status);
+        self::assertSame(
+            ['find_operation', 'run_read', 'run_change', 'run_delete'],
+            array_column(json_decode($reply->body, true, flags: JSON_THROW_ON_ERROR)['result']['tools'], 'name'),
+        );
     }
 
-    #[DataProvider('requestsForAnUnknownMethod')]
-    public function testACorrectRequestNeedsNoDiscoveryBeforeItsMethodIsLookedUp(SiteMcpFixtureRequest $request): void
+    /** @return iterable<string, array{?string}> Optional encoded name header */
+    public static function toolNameHeaders(): iterable
     {
-        self::assertRefused(404, -32601, 1, $request->answerFrom(new SiteMcpFixtureAgent()));
+        yield 'plain name' => [null];
+        yield 'Base64 name' => ['=?base64?' . base64_encode('find_operation') . '?='];
+    }
+
+    #[DataProvider('toolNameHeaders')]
+    public function testTheToolCallNeedsNoDiscovery(?string $encoded): void
+    {
+        $request = SiteMcpFixtureRequest::modern(McpRpcMethod::TOOLS_CALL, [
+            'name' => 'find_operation',
+            'arguments' => ['query' => ''],
+        ]);
+        if ($encoded !== null) {
+            $request = $request->withHeader(McpHttpHeader::NAME, $encoded);
+        }
+        $reply = $request->answerFrom(new SiteMcpFixtureAgent());
+
+        self::assertSame(200, $reply->status);
+        self::assertSame(
+            ['operations' => []],
+            json_decode($reply->body, true, flags: JSON_THROW_ON_ERROR)['result']['structuredContent'],
+        );
+    }
+
+    public function testAnEncodedNameCanAgreeWithTheBodyAndStillBeUnknown(): void
+    {
+        $request = self::callTool('найти_товар')->withHeader(McpHttpHeader::NAME, '=?base64?' . base64_encode('найти_товар') . '?=');
+
+        self::assertRefused(400, -32602, 1, $request->answerFrom(new SiteMcpFixtureAgent()));
     }
 
     /** @return iterable<string, array{SiteMcpFixtureRequest}> Requests for a method only the other revision has */
