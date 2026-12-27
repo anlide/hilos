@@ -432,6 +432,33 @@ final class BrowserContextDeliveryErrorTest extends TestCase
     }
 
     /**
+     * A window failure outside browser fan-out still carries the ordinary subscription's socket
+     * opening token on its subscription_page_error envelope.
+     */
+    public function testAWindowGuardFailureOutsideFanOutCarriesItsSocketDeliveryId(): void
+    {
+        Hilos::$sr?->subscribeToPage(
+            DeliveryErrorContext::PAGE,
+            new WebSocketPageSubscribeSignalDTO('ak-1', DeliveryErrorContext::PAGE, deliveryId: 'ak-1:7'),
+        );
+        Hilos::$table = new DeliveryErrorWindowTableContext();
+        Hilos::$table->configure();
+
+        $delivered = new DeliveryErrorContext(broken: true)->sendTableWindow(
+            DeliveryErrorContext::PAGE,
+            'ak-1',
+            new TableViewportSubscription(tableKey: DeliveryErrorWindowTable::TABLE, limit: 10),
+        );
+
+        self::assertFalse($delivered);
+        $signal = Hilos::$sr?->getNextQueuedSignal();
+        self::assertNotNull($signal);
+        self::assertSame(SignalConstants::SUBSCRIPTION_PAGE_ERROR, $signal->signalName->getName());
+        self::assertSame('ak-1:7', $signal->meta[WebSocketPageSubscribeSignalDTO::DELIVERY_ID] ?? null);
+        self::assertSame(DeliveryErrorContext::PAGE, $signal->meta[WebSocketPageSubscribeSignalDTO::PAGE] ?? null);
+    }
+
+    /**
      * Records one change to row 1 and flushes it through a context in the requested state.
      *
      * A fresh context each time, because a worker's browser context memoizes the page config it

@@ -123,7 +123,7 @@ final class ProfileAgreementsPageTest extends IntegrationTestCase
         }
         self::assertCount(1, $answers);
         self::assertSame($pageClass::PAGE, $answers[0][PageResponseSignalData::page]);
-        self::assertSame(SecondFactorGroup::forUser($this->userId), $secondFactorMembership);
+        self::assertNull($secondFactorMembership);
         $sections = $answers[0][PageResponseSignalData::payload][PagePayload::data];
         if ($pageClass === ProfilePage::class) {
             // Overview keeps the common identity list and no longer projects legal summaries.
@@ -377,10 +377,7 @@ final class ProfileAgreementsPageTest extends IntegrationTestCase
                 }
             }
             self::assertNull($socket->router->groupSubscriptionName(self::ACCEPT_KEY, LegalAgreementsGroup::NAME));
-            self::assertSame(
-                SecondFactorGroup::forUser($this->userId),
-                $socket->router->groupSubscriptionName(self::ACCEPT_KEY, SecondFactorGroup::NAME),
-            );
+            self::assertNull($socket->router->groupSubscriptionName(self::ACCEPT_KEY, SecondFactorGroup::NAME));
         } finally {
             $socket->close();
         }

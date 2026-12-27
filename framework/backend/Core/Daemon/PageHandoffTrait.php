@@ -680,6 +680,7 @@ trait PageHandoffTrait
             $client->notePageDeliveryIdentityLost();
         }
         $client->expirePageDelivery($pending->page, $pending->deliveryId, $message);
+        Hilos::$sr?->leavePageScopedLocalGroup($pending->acceptKey, $pending->page, $pending->deliveryId);
     }
 
     /**

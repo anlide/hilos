@@ -4,12 +4,17 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Unit\Socket\WebSocket;
 
+use Hilos\Auth\SecondFactor\DTO\SecondFactorStateSignalData;
+use Hilos\Auth\SecondFactor\SecondFactorGroup;
 use Hilos\Tests\Fixtures\SignalDispatcherFixture;
 use Hilos\Tests\Fixtures\WireContract;
 use Hilos\Tests\Fixtures\WireContractCase;
 use Hilos\Tests\Unit\Cluster\Peer\PeerWaiterScenario;
 use Hilos\Tests\Unit\PerInstanceNodePage;
+use Hilos\Tests\Unit\PerInstanceTestDbContext;
 use Hilos\Tests\Unit\PerInstanceTestRouter;
+use Hilos\Tests\Unit\RosterConnection;
+use Hilos\Tests\Unit\RosterRtContext;
 use Closure;
 use Generator;
 use Hilos\Cluster\AgentSignalSink;
@@ -20,14 +25,19 @@ use Hilos\Cluster\Peer\DTO\PeerClientSignalDTO;
 use Hilos\Cluster\Peer\Session\PeerSessionEndReason;
 use Hilos\Cluster\Placement\PlacementId;
 use Hilos\Cluster\Placement\PlacementRecovery;
+use Hilos\Constants\HilosPageConstants;
+use Hilos\Constants\HilosSignalConstants;
 use Hilos\Constants\HttpConstants;
 use Hilos\Constants\SignalConstants;
 use Hilos\Constants\SignalTypeConstants;
 use Hilos\Core\Agent\Daemon\AgentDaemonInterface;
 use Hilos\Core\Agent\Daemon\AgentManagerDaemon;
 use Hilos\Core\Agent\Exception\AgentDaemonCreationFailedException;
+use Hilos\Core\Browser\Context\BrowserContext;
+use Hilos\Core\Browser\Context\ConnectionIdentity;
 use Hilos\Core\Daemon\AgentDeliveryOutcome;
 use Hilos\Core\Daemon\DaemonManager;
+use Hilos\Core\Daemon\PageHandoffIdentity;
 use Hilos\Core\Daemon\ParkedAgentSignal;
 use Hilos\Core\Daemon\CommandSignalCancellation;
 use Hilos\Core\Daemon\BrowserDeliveryTarget;
@@ -35,11 +45,18 @@ use Hilos\Core\Daemon\SignalDispatch;
 use Hilos\Core\Daemon\SignalDispatcher;
 use Hilos\Core\Daemon\SignalDispatchPhase;
 use Hilos\Core\EventLoop\EventLoop;
+use Hilos\Core\Page\AbstractPage;
+use Hilos\Core\Page\DTO\PageMovedSignalData;
+use Hilos\Core\Page\DTO\PagePayload;
+use Hilos\Core\Page\DTO\PageResponseSignalData;
 use Hilos\Core\Page\DTO\PageResubscribeSignalData;
+use Hilos\Core\Page\DTO\PageSubscriptionErrorSignalData;
+use Hilos\Core\Page\Exception\PageForbiddenException;
 use Hilos\Core\Router\Destination\WebSocketDestination;
 use Hilos\Core\Router\Destination\AgentDestination;
 use Hilos\Core\Router\Destination\RemoteAgentDestination;
 use Hilos\Core\Router\DTO\SignalDTO;
+use Hilos\Core\Router\GroupSubscription;
 use Hilos\Core\Router\SignalData;
 use Hilos\Core\Router\SignalName;
 use Hilos\Core\Router\SignalRouter;
@@ -50,13 +67,17 @@ use Hilos\Core\Router\SubscriptionRegistry;
 use Hilos\Core\Router\TableViewportSubscription;
 use Hilos\Core\Router\WebSocketSignalData;
 use Hilos\Core\Table\DTO\TableWindowSignalData;
+use Hilos\Database\Context\HilosDbContext;
 use Hilos\Environment\EnvAccessor;
 use Hilos\Files\Upload\UploadMemoryMaster;
 use Hilos\Hilos;
+use Hilos\Pages\AbstractHilosProfileSectionPage;
 use Hilos\ProtectedMode\DTO\ProtectedModeStateSignalData;
 use Hilos\Runtime\Row\RtRowArena;
 use Hilos\Runtime\RtRowValues;
+use Hilos\Runtime\RtStaleness;
 use Hilos\Runtime\Snapshot\RtWorkBudget;
+use Hilos\Runtime\State\Item\HilosConnection as StateHilosConnection;
 use Hilos\Socket\Client\Interface\WebSocketClientInterface;
 use Hilos\Socket\Client\WebSocketClient;
 use Hilos\Socket\Server\WebSocketServer;
@@ -86,6 +107,7 @@ use WeakReference;
 
 require_once __DIR__ . '/WebSocketClientDeliveryTest.php';
 require_once __DIR__ . '/../../SignalRouterPerInstancePageRoutingTest.php';
+require_once __DIR__ . '/../../ConnectionRosterReconcilerTest.php';
 
 /** The same immutable prepared frame must reach every recipient on every master delivery door. */
 final class DaemonManagerDeliveryTest extends TestCase
@@ -2587,6 +2609,515 @@ final class DaemonManagerDeliveryTest extends TestCase
         self::assertSame(0, $memory->inspect()['usedBytes']);
     }
 
+    public function testPageScopedSecondFactorBindsTwoConnectionsAndReleasesOnlyOnReplacementOrUnsubscribe(): void
+    {
+        $this->withPageScopedProfileRuntime(function (RosterRtContext $runtime): void {
+            $userId = 42;
+            $otherGroup = 'other_family';
+            $securityPage = HilosPageConstants::HILOS_PROFILE_SECURITY;
+            $this->manager->rtCopyConfirmation()->awaitPeers(true);
+            $this->manager->rtCopyConfirmation()->announce([$runtime::connections], [], null);
+
+            [$first, $firstBrowser] = $this->connectProfileBrowser($userId, $otherGroup);
+            [$second, $secondBrowser] = $this->connectProfileBrowser($userId, $otherGroup);
+
+            $firstSubscribe = $this->openProfilePage($first, $securityPage, ['userId' => 999]);
+            $secondSubscribe = $this->openProfilePage($second, $securityPage, ['userId' => 999]);
+
+            // A partial page_response without secondFactor and a full response missing DELIVERY_ID
+            // must neither activate membership nor substitute the socket's current token.
+            $this->deliver('worker', $this->pageResponseSignal(
+                $first->acceptKey,
+                $securityPage,
+                new PagePayload(data: ['userId' => 888, 'partial' => true]),
+                $firstSubscribe->deliveryId,
+            ));
+            self::assertSame([], $this->secondFactorDestinations($userId));
+
+            $fullPayload = new PagePayload(data: [
+                'userId' => 888,
+                AbstractHilosProfileSectionPage::SECOND_FACTOR_SECTION => $this->secondFactorSectionPayload(backupCodesLeft: 8),
+            ]);
+            $this->deliverFromWorkerIngress($this->pageResponseSignal($first->acceptKey, $securityPage, $fullPayload, null));
+            self::assertSame([], $this->secondFactorDestinations($userId));
+            $first->write();
+            $this->readBrowserBytes($firstBrowser);
+
+            $this->deliver('worker', $this->pageResponseSignal($first->acceptKey, $securityPage, $fullPayload, $firstSubscribe->deliveryId));
+            $this->completePageDelivery($first->acceptKey, $securityPage, $firstSubscribe->deliveryId);
+            $this->deliver('worker', $this->pageResponseSignal($second->acceptKey, $securityPage, $fullPayload, $secondSubscribe->deliveryId));
+            $this->completePageDelivery($second->acceptKey, $securityPage, $secondSubscribe->deliveryId);
+
+            $first->write();
+            $second->write();
+            self::assertStringContainsString(SignalTypeConstants::PAGE_RESPONSE, $this->readBrowserBytes($firstBrowser));
+            self::assertStringContainsString(SignalTypeConstants::PAGE_RESPONSE, $this->readBrowserBytes($secondBrowser));
+
+            self::assertSame([], $this->secondFactorDestinations(888));
+            self::assertSame([], $this->secondFactorDestinations(999));
+            $firstSubscription = $this->secondFactorGroupSubscription($userId, $first->acceptKey);
+            $secondSubscription = $this->secondFactorGroupSubscription($userId, $second->acceptKey);
+            self::assertNotNull($firstSubscription);
+            self::assertNotNull($secondSubscription);
+
+            // A tokenless worker refusal on an ordinary profile page must not adopt the socket's
+            // current opening token or release live membership.
+            $this->deliverFromWorkerIngress($this->pageSubscriptionErrorSignal($first->acceptKey, $securityPage, null));
+            self::assertSame($firstSubscription, $this->secondFactorGroupSubscription($userId, $first->acceptKey));
+            $first->write();
+            $this->readBrowserBytes($firstBrowser);
+
+            // A duplicate full answer in the same opening keeps the live membership instance intact.
+            $this->deliver('worker', $this->pageResponseSignal($first->acceptKey, $securityPage, $fullPayload, $firstSubscribe->deliveryId));
+            self::assertSame($firstSubscription, $this->secondFactorGroupSubscription($userId, $first->acceptKey));
+            $first->write();
+            self::assertStringContainsString(SignalTypeConstants::PAGE_RESPONSE, $this->readBrowserBytes($firstBrowser));
+
+            $this->dispatchSignalEnvelope($this->secondFactorStateSignal($userId, backupCodesLeft: 7));
+            $first->write();
+            $second->write();
+            $firstBytes = $this->readBrowserBytes($firstBrowser);
+            $secondBytes = $this->readBrowserBytes($secondBrowser);
+            self::assertStringContainsString(HilosSignalConstants::HILOS_SECOND_FACTOR_STATE, $firstBytes);
+            self::assertStringContainsString('"backupCodesLeft":7', $firstBytes);
+            self::assertStringContainsString(HilosSignalConstants::HILOS_SECOND_FACTOR_STATE, $secondBytes);
+            self::assertStringContainsString('"backupCodesLeft":7', $secondBytes);
+
+            // Replacing the page on the first connection releases only its second-factor group;
+            // a non-profile page carrying a secondFactor key must not re-bind it.
+            $replaceSubscribe = $this->openProfilePage($first, 'other');
+            $this->deliver('worker', $this->pageResponseSignal($first->acceptKey, 'other', $fullPayload, $replaceSubscribe->deliveryId));
+            $this->completePageDelivery($first->acceptKey, 'other', $replaceSubscribe->deliveryId);
+            $first->write();
+            self::assertStringContainsString(SignalTypeConstants::PAGE_RESPONSE, $this->readBrowserBytes($firstBrowser));
+
+            self::assertNull($this->secondFactorGroupSubscription($userId, $first->acceptKey));
+            self::assertSame($secondSubscription, $this->secondFactorGroupSubscription($userId, $second->acceptKey));
+
+            $this->dispatchSignalEnvelope($this->secondFactorStateSignal($userId, backupCodesLeft: 6));
+            $first->write();
+            $second->write();
+            self::assertSame('', $this->readBrowserBytes($firstBrowser));
+            self::assertStringContainsString('"backupCodesLeft":6', $this->readBrowserBytes($secondBrowser));
+
+            $this->dispatchSignalEnvelope($this->otherGroupSignal($otherGroup, 'still-live-after-replace'));
+            $first->write();
+            $second->write();
+            self::assertStringContainsString('still-live-after-replace', $this->readBrowserBytes($firstBrowser));
+            self::assertStringContainsString('still-live-after-replace', $this->readBrowserBytes($secondBrowser));
+
+            // Explicit page_unsubscribe on the second connection removes only its second-factor group.
+            $second->acceptJson(json_encode([
+                'type' => SignalTypeConstants::PAGE_UNSUBSCRIBE,
+                'page' => $securityPage,
+            ], JSON_THROW_ON_ERROR));
+            $this->drainMasterSignals();
+
+            self::assertSame([], $this->secondFactorDestinations($userId));
+            $this->dispatchSignalEnvelope($this->secondFactorStateSignal($userId, backupCodesLeft: 5));
+            $first->write();
+            $second->write();
+            self::assertSame('', $this->readBrowserBytes($firstBrowser));
+            self::assertSame('', $this->readBrowserBytes($secondBrowser));
+
+            $this->dispatchSignalEnvelope($this->otherGroupSignal($otherGroup, 'still-live-after-unsubscribe'));
+            $first->write();
+            $second->write();
+            self::assertStringContainsString('still-live-after-unsubscribe', $this->readBrowserBytes($firstBrowser));
+            self::assertStringContainsString('still-live-after-unsubscribe', $this->readBrowserBytes($secondBrowser));
+
+            // An identity-routed profile section carries its exact opening deliveryId and identity,
+            // refuses tokenless worker ingress without adopting the master's current token, and
+            // explicit unsubscribe releases only its page-scoped group.
+            $indexedPage = HilosPageConstants::HILOS_PROFILE;
+            $indexedSubscribe = $this->openProfilePage($second, $indexedPage);
+            self::assertSame($indexedSubscribe->deliveryId, Hilos::$sr->pageSubscription($second->acceptKey)?->deliveryId);
+            $this->deliverFromWorkerIngress($this->pageResponseSignal($second->acceptKey, $indexedPage, $fullPayload, null));
+            self::assertSame([], $this->secondFactorDestinations($userId));
+            $second->write();
+            $this->readBrowserBytes($secondBrowser);
+
+            $identity = PageHandoffIdentity::current($second->acceptKey);
+            self::assertNotNull($identity);
+            $this->deliver('worker', $this->pageResponseSignal(
+                $second->acceptKey,
+                $indexedPage,
+                $fullPayload,
+                $indexedSubscribe->deliveryId,
+                $identity,
+            ));
+            $this->completePageDelivery($second->acceptKey, $indexedPage, $indexedSubscribe->deliveryId);
+            $second->write();
+            self::assertStringContainsString(SignalTypeConstants::PAGE_RESPONSE, $this->readBrowserBytes($secondBrowser));
+            $indexedSubscription = $this->secondFactorGroupSubscription($userId, $second->acceptKey);
+            self::assertNotNull($indexedSubscription);
+
+            $this->deliverFromWorkerIngress($this->pageSubscriptionErrorSignal($second->acceptKey, $indexedPage, null));
+            self::assertSame($indexedSubscription, $this->secondFactorGroupSubscription($userId, $second->acceptKey));
+            $second->write();
+            $this->readBrowserBytes($secondBrowser);
+
+            $second->acceptJson(json_encode([
+                'type' => SignalTypeConstants::PAGE_UNSUBSCRIBE,
+                'page' => $indexedPage,
+            ], JSON_THROW_ON_ERROR));
+            $this->drainMasterSignals();
+            self::assertSame([], $this->secondFactorDestinations($userId));
+
+            // Connection close releases both the active page-scoped second-factor group and other families.
+            $reopenForClose = $this->openProfilePage($second, $securityPage);
+            $this->deliver('worker', $this->pageResponseSignal(
+                $second->acceptKey,
+                $securityPage,
+                $fullPayload,
+                $reopenForClose->deliveryId,
+            ));
+            $this->completePageDelivery($second->acceptKey, $securityPage, $reopenForClose->deliveryId);
+            $second->write();
+            self::assertStringContainsString(SignalTypeConstants::PAGE_RESPONSE, $this->readBrowserBytes($secondBrowser));
+            self::assertNotNull($this->secondFactorGroupSubscription($userId, $second->acceptKey));
+
+            $second->close();
+            $this->server->removeClient($second);
+            $this->dispatchSignalEnvelope(new SignalDTO(
+                new SignalSource(SignalSource::WEBSOCKET),
+                new SignalType(SignalTypeConstants::CONNECTION_CLOSE),
+                new SignalName(SignalTypeConstants::CONNECTION_CLOSE),
+                new WebSocketCloseSignalDTO($second->acceptKey),
+            ));
+            self::assertSame([], $this->secondFactorDestinations($userId));
+            $otherDestinations = Hilos::$sr->localClientDestinations($this->otherGroupSignal($otherGroup, 'still-live-after-close'));
+            self::assertCount(1, $otherDestinations);
+            self::assertInstanceOf(WebSocketDestination::class, $otherDestinations[0]);
+            self::assertSame($first->acceptKey, $otherDestinations[0]->acceptKey);
+            $this->dispatchSignalEnvelope($this->otherGroupSignal($otherGroup, 'still-live-after-close'));
+            $first->write();
+            self::assertStringContainsString('still-live-after-close', $this->readBrowserBytes($firstBrowser));
+            self::assertSame('', $this->readBrowserBytes($secondBrowser));
+        });
+    }
+
+    public function testPageScopedSecondFactorDropsStaleFramesAcrossQuickReopenAndKeepsOpeningOnParamUpdate(): void
+    {
+        $this->withPageScopedProfileRuntime(function (RosterRtContext $runtime): void {
+            $userId = 42;
+            $securityPage = HilosPageConstants::HILOS_PROFILE_SECURITY;
+            $this->manager->rtCopyConfirmation()->awaitPeers(true);
+            $this->manager->rtCopyConfirmation()->announce([$runtime::connections], [], null);
+
+            [$client, $clientBrowser] = $this->connectProfileBrowser($userId, 'other_family');
+            [$sibling, $siblingBrowser] = $this->connectProfileBrowser($userId, 'other_family');
+
+            $openingA = $this->openProfilePage($client, $securityPage, ['tab' => 'a']);
+            $siblingOpening = $this->openProfilePage($sibling, $securityPage);
+            $fullPayload = new PagePayload(data: [
+                AbstractHilosProfileSectionPage::SECOND_FACTOR_SECTION => $this->secondFactorSectionPayload(backupCodesLeft: 9),
+            ]);
+
+            $this->deliver('worker', $this->pageResponseSignal($client->acceptKey, $securityPage, $fullPayload, $openingA->deliveryId));
+            $this->completePageDelivery($client->acceptKey, $securityPage, $openingA->deliveryId);
+            $this->deliver('worker', $this->pageResponseSignal($sibling->acceptKey, $securityPage, $fullPayload, $siblingOpening->deliveryId));
+            $this->completePageDelivery($sibling->acceptKey, $securityPage, $siblingOpening->deliveryId);
+            $client->write();
+            $sibling->write();
+            self::assertStringContainsString(SignalTypeConstants::PAGE_RESPONSE, $this->readBrowserBytes($clientBrowser));
+            self::assertStringContainsString(SignalTypeConstants::PAGE_RESPONSE, $this->readBrowserBytes($siblingBrowser));
+
+            $openingASubscription = $this->secondFactorGroupSubscription($userId, $client->acceptKey);
+            $siblingSubscription = $this->secondFactorGroupSubscription($userId, $sibling->acceptKey);
+            self::assertNotNull($openingASubscription);
+            self::assertNotNull($siblingSubscription);
+
+            // An ordinary parameter update preserves the same opening token and live group membership.
+            $client->acceptJson(json_encode([
+                'type' => SignalTypeConstants::PAGE_UPDATE_SUBSCRIPTION,
+                'page' => $securityPage,
+                'params' => ['tab' => 'b'],
+            ], JSON_THROW_ON_ERROR));
+            $updateSignal = Hilos::$sr->getNextQueuedSignal();
+            self::assertNotNull($updateSignal);
+            $this->applyPageSubscriptionUpdate($updateSignal);
+
+            self::assertSame($openingA->deliveryId, Hilos::$sr->pageSubscription($client->acceptKey)?->openingToken());
+            self::assertSame(['tab' => 'b'], Hilos::$sr->pageSubscription($client->acceptKey)?->params);
+            self::assertSame($openingASubscription, $this->secondFactorGroupSubscription($userId, $client->acceptKey));
+
+            $this->dispatchSignalEnvelope($this->secondFactorStateSignal($userId, backupCodesLeft: 8));
+            $client->write();
+            $sibling->write();
+            self::assertStringContainsString('"backupCodesLeft":8', $this->readBrowserBytes($clientBrowser));
+            self::assertStringContainsString('"backupCodesLeft":8', $this->readBrowserBytes($siblingBrowser));
+
+            // Queue one group update on the socket before its first byte and capture a second
+            // mid-dispatch during the physical lookup, then leave and quickly reopen the same section.
+            $preparedBeforeStale = count($client->prepared);
+            $this->dispatchSignalEnvelope($this->secondFactorStateSignal($userId, backupCodesLeft: 7));
+            self::assertCount($preparedBeforeStale + 1, $client->prepared);
+            self::assertStringContainsString('"backupCodesLeft":7', $client->prepared[$preparedBeforeStale]->json);
+            $sibling->write();
+            self::assertStringContainsString('"backupCodesLeft":7', $this->readBrowserBytes($siblingBrowser));
+
+            $staleInFlight = $this->createDispatch($this->secondFactorStateSignal($userId, backupCodesLeft: 6));
+            while ($staleInFlight->physical === null) {
+                self::assertTrue($staleInFlight->hasWork());
+                $this->advanceDispatch($staleInFlight, 1);
+            }
+            $client->acceptJson(json_encode([
+                'type' => SignalTypeConstants::PAGE_UNSUBSCRIBE,
+                'page' => $securityPage,
+            ], JSON_THROW_ON_ERROR));
+            $this->drainMasterSignals();
+
+            $openingB = $this->openProfilePage($client, $securityPage);
+            self::assertNotSame($openingA->deliveryId, $openingB->deliveryId);
+            $this->deliver('worker', $this->pageResponseSignal($client->acceptKey, $securityPage, $fullPayload, $openingB->deliveryId));
+            $this->completePageDelivery($client->acceptKey, $securityPage, $openingB->deliveryId);
+
+            $openingBSubscription = $this->secondFactorGroupSubscription($userId, $client->acceptKey);
+            self::assertNotNull($openingBSubscription);
+            self::assertNotSame($openingASubscription, $openingBSubscription);
+
+            while ($staleInFlight->hasWork()) {
+                $this->advanceDispatch($staleInFlight, 64);
+            }
+            $client->write();
+            $sibling->write();
+            $reopenBytes = $this->readBrowserBytes($clientBrowser);
+            self::assertStringContainsString(SignalTypeConstants::PAGE_RESPONSE, $reopenBytes);
+            self::assertStringNotContainsString('"backupCodesLeft":7', $reopenBytes);
+            self::assertStringNotContainsString('"backupCodesLeft":6', $reopenBytes);
+            self::assertStringContainsString('"backupCodesLeft":6', $this->readBrowserBytes($siblingBrowser));
+
+            // A late refusal, master start refusal, or direct leave for the superseded opening cannot
+            // adopt opening B's token, reach the socket, or disturb opening B or the sibling tab.
+            $this->deliver('worker', $this->pageSubscriptionErrorSignal($client->acceptKey, $securityPage, $openingA->deliveryId));
+            new ReflectionMethod(DaemonManager::class, 'answerStartRefusedSubscription')->invoke(
+                $this->manager,
+                new SignalDTO(
+                    new SignalSource(SignalSource::WEBSOCKET),
+                    new SignalType(SignalTypeConstants::PAGE_SUBSCRIBE),
+                    new SignalName($securityPage),
+                    $openingA,
+                ),
+            );
+            $this->drainMasterSignals();
+            $client->write();
+            self::assertSame('', $this->readBrowserBytes($clientBrowser));
+            Hilos::$sr->leavePageScopedLocalGroup($client->acceptKey, $securityPage, $openingA->deliveryId);
+            self::assertSame($openingBSubscription, $this->secondFactorGroupSubscription($userId, $client->acceptKey));
+            self::assertSame($siblingSubscription, $this->secondFactorGroupSubscription($userId, $sibling->acceptKey));
+
+            $this->dispatchSignalEnvelope($this->secondFactorStateSignal($userId, backupCodesLeft: 4));
+            $client->write();
+            $sibling->write();
+            self::assertStringContainsString('"backupCodesLeft":4', $this->readBrowserBytes($clientBrowser));
+            self::assertStringContainsString('"backupCodesLeft":4', $this->readBrowserBytes($siblingBrowser));
+        });
+    }
+
+    public function testPageScopedSecondFactorRejectsUnconfirmedOrEndedResponsesRestoresAfterRefusalAndEnforcesGenerationCutoff(): void
+    {
+        $this->withPageScopedProfileRuntime(function (RosterRtContext $runtime, DeliveryTestProfileBrowser $browser): void {
+            $userId = 42;
+            $nextUserId = 99;
+            $securityPage = HilosPageConstants::HILOS_PROFILE_SECURITY;
+            $fullPayload = new PagePayload(data: [
+                AbstractHilosProfileSectionPage::SECOND_FACTOR_SECTION => $this->secondFactorSectionPayload(backupCodesLeft: 9),
+            ]);
+            $confirmation = $this->manager->rtCopyConfirmation();
+            $confirmation->awaitPeers(true);
+
+            [$client, $clientBrowser] = $this->connectProfileBrowser($userId, 'other_family');
+            $opening = $this->openProfilePage($client, $securityPage);
+
+            // Unconfirmed RT copy, pending browser identity, stale row, mismatched handoff identity,
+            // and subscription errors must not create group membership.
+            $this->deliver('worker', $this->pageResponseSignal($client->acceptKey, $securityPage, $fullPayload, $opening->deliveryId));
+            self::assertSame([], $this->secondFactorDestinations($userId));
+
+            $confirmation->announce([$runtime::connections], [], null);
+            $browser->pending[$client->acceptKey] = true;
+            $this->deliver('worker', $this->pageResponseSignal($client->acceptKey, $securityPage, $fullPayload, $opening->deliveryId));
+            self::assertSame([], $this->secondFactorDestinations($userId));
+            unset($browser->pending[$client->acceptKey]);
+
+            RtStaleness::mark($runtime::connections, [$client->acceptKey], 1.0);
+            $this->deliver('worker', $this->pageResponseSignal($client->acceptKey, $securityPage, $fullPayload, $opening->deliveryId));
+            self::assertSame([], $this->secondFactorDestinations($userId));
+            RtStaleness::clear($runtime::connections, [$client->acceptKey]);
+
+            $wrongIdentity = new PageHandoffIdentity($runtime::connections, $nextUserId, null);
+            $this->deliver('worker', $this->pageResponseSignal(
+                $client->acceptKey,
+                $securityPage,
+                $fullPayload,
+                $opening->deliveryId,
+                $wrongIdentity,
+            ));
+            self::assertSame([], $this->secondFactorDestinations($userId));
+
+            $this->deliver('worker', $this->pageSubscriptionErrorSignal($client->acceptKey, $securityPage, $opening->deliveryId));
+            self::assertSame([], $this->secondFactorDestinations($userId));
+
+            // An anonymous connection row in confirmed RT must not bind a second-factor group.
+            [$guestClient, $guestBrowser] = $this->connectProfileBrowser(null, 'other_family');
+            $guestOpening = $this->openProfilePage($guestClient, $securityPage);
+            $this->deliver('worker', $this->pageResponseSignal(
+                $guestClient->acceptKey,
+                $securityPage,
+                $fullPayload,
+                $guestOpening->deliveryId,
+            ));
+            $this->completePageDelivery($guestClient->acceptKey, $securityPage, $guestOpening->deliveryId);
+            $guestClient->write();
+            self::assertStringContainsString(SignalTypeConstants::PAGE_RESPONSE, $this->readBrowserBytes($guestBrowser));
+            self::assertNull(Hilos::$sr->groupSubscriptionName($guestClient->acceptKey, SecondFactorGroup::NAME));
+            self::assertSame([], $this->secondFactorDestinations($userId));
+
+            // A socket whose admission already returns Ended must not bind membership.
+            [$expiredClient, $expiredBrowser] = $this->connectProfileBrowser($userId, 'other_family');
+            $expiredOpening = $this->openProfilePage($expiredClient, $securityPage);
+            $expiredClient->expirePageDelivery($securityPage, $expiredOpening->deliveryId, null);
+            $this->deliver('worker', $this->pageResponseSignal(
+                $expiredClient->acceptKey,
+                $securityPage,
+                $fullPayload,
+                $expiredOpening->deliveryId,
+            ));
+            self::assertSame([], $this->secondFactorDestinations($userId));
+            $expiredClient->write();
+            self::assertSame('', $this->readBrowserBytes($expiredBrowser));
+
+            // Confirmed RT and an admitted full response establish membership and deliver updates.
+            $this->deliver('worker', $this->pageResponseSignal($client->acceptKey, $securityPage, $fullPayload, $opening->deliveryId));
+            $this->completePageDelivery($client->acceptKey, $securityPage, $opening->deliveryId);
+            $client->write();
+            self::assertStringContainsString(SignalTypeConstants::PAGE_RESPONSE, $this->readBrowserBytes($clientBrowser));
+
+            $this->dispatchSignalEnvelope($this->secondFactorStateSignal($userId, backupCodesLeft: 8));
+            $client->write();
+            self::assertStringContainsString('"backupCodesLeft":8', $this->readBrowserBytes($clientBrowser));
+
+            // A confirmed refusal for the exact opening drops a queued update before its first byte;
+            // a repeated refusal is idempotent and suppresses new updates until recovery.
+            $preparedBeforeRefusal = count($client->prepared);
+            $this->dispatchSignalEnvelope($this->secondFactorStateSignal($userId, backupCodesLeft: 7));
+            self::assertCount($preparedBeforeRefusal + 1, $client->prepared);
+            self::assertStringContainsString('"backupCodesLeft":7', $client->prepared[$preparedBeforeRefusal]->json);
+
+            $this->deliver('worker', $this->pageSubscriptionErrorSignal($client->acceptKey, $securityPage, $opening->deliveryId));
+            self::assertSame([], $this->secondFactorDestinations($userId));
+            $client->write();
+            $refusalBytes = $this->readBrowserBytes($clientBrowser);
+            self::assertStringContainsString(SignalConstants::SUBSCRIPTION_PAGE_ERROR, $refusalBytes);
+            self::assertStringNotContainsString('"backupCodesLeft":7', $refusalBytes);
+
+            $this->deliver('worker', $this->pageSubscriptionErrorSignal($client->acceptKey, $securityPage, $opening->deliveryId));
+            self::assertSame([], $this->secondFactorDestinations($userId));
+            $client->write();
+            self::assertStringContainsString(SignalConstants::SUBSCRIPTION_PAGE_ERROR, $this->readBrowserBytes($clientBrowser));
+
+            $this->dispatchSignalEnvelope($this->secondFactorStateSignal($userId, backupCodesLeft: 6));
+            $client->write();
+            self::assertSame('', $this->readBrowserBytes($clientBrowser));
+
+            // A valid full response on recovery with the same opening token restores updates.
+            $this->deliver('worker', $this->pageResponseSignal($client->acceptKey, $securityPage, $fullPayload, $opening->deliveryId));
+            $client->write();
+            self::assertStringContainsString(SignalTypeConstants::PAGE_RESPONSE, $this->readBrowserBytes($clientBrowser));
+            self::assertNotNull($this->secondFactorGroupSubscription($userId, $client->acceptKey));
+
+            $this->dispatchSignalEnvelope($this->secondFactorStateSignal($userId, backupCodesLeft: 5));
+            $client->write();
+            self::assertStringContainsString('"backupCodesLeft":5', $this->readBrowserBytes($clientBrowser));
+
+            // A confirmed page_moved for the same opening also releases membership, and recovery restores it.
+            $this->deliver('worker', new SignalDTO(
+                new SignalSource(SignalSource::WORKER),
+                new SignalType(SignalTypeConstants::WS_USER),
+                new SignalName(SignalConstants::PAGE_MOVED),
+                new WebSocketSignalData(
+                    new PageMovedSignalData($securityPage, [], 'other', []),
+                    targetAcceptKey: $client->acceptKey,
+                ),
+                [
+                    WebSocketPageSubscribeSignalDTO::PAGE => $securityPage,
+                    WebSocketPageSubscribeSignalDTO::DELIVERY_ID => $opening->deliveryId,
+                ],
+            ));
+            self::assertSame([], $this->secondFactorDestinations($userId));
+            $client->write();
+            self::assertStringContainsString(SignalConstants::PAGE_MOVED, $this->readBrowserBytes($clientBrowser));
+
+            $this->deliver('worker', $this->pageResponseSignal($client->acceptKey, $securityPage, $fullPayload, $opening->deliveryId));
+            $client->write();
+            self::assertStringContainsString(SignalTypeConstants::PAGE_RESPONSE, $this->readBrowserBytes($clientBrowser));
+            self::assertNotNull($this->secondFactorGroupSubscription($userId, $client->acceptKey));
+
+            // A master start refusal for the active ordinary opening carries its exact delivery token
+            // and releases membership until recovery restores it.
+            new ReflectionMethod(DaemonManager::class, 'answerStartRefusedSubscription')->invoke(
+                $this->manager,
+                new SignalDTO(
+                    new SignalSource(SignalSource::WEBSOCKET),
+                    new SignalType(SignalTypeConstants::PAGE_SUBSCRIBE),
+                    new SignalName($securityPage),
+                    $opening,
+                ),
+            );
+            $this->drainMasterSignals();
+            self::assertSame([], $this->secondFactorDestinations($userId));
+            $client->write();
+            self::assertStringContainsString(SignalConstants::SUBSCRIPTION_PAGE_ERROR, $this->readBrowserBytes($clientBrowser));
+
+            $this->deliver('worker', $this->pageResponseSignal($client->acceptKey, $securityPage, $fullPayload, $opening->deliveryId));
+            $client->write();
+            self::assertStringContainsString(SignalTypeConstants::PAGE_RESPONSE, $this->readBrowserBytes($clientBrowser));
+            self::assertNotNull($this->secondFactorGroupSubscription($userId, $client->acceptKey));
+
+            // Person change and generation cutoff independently cut off old-generation queued frames
+            // and refuse stale generation re-entry while allowing the confirmed next generation.
+            $preparedBeforeCutoff = count($client->prepared);
+            $this->dispatchSignalEnvelope($this->secondFactorStateSignal($userId, backupCodesLeft: 4));
+            self::assertCount($preparedBeforeCutoff + 1, $client->prepared);
+
+            $nextGeneration = StateHilosConnection::INITIAL_MEMBERSHIP_GENERATION + 1;
+            $runtime->connectionsSource()->get($client->acceptKey)->applyDiff([
+                StateHilosConnection::userId => $nextUserId,
+                StateHilosConnection::membershipGeneration => $nextGeneration,
+            ]);
+            $target = $this->server->clientTarget($client->acceptKey);
+            self::assertNotNull($target);
+            $this->manager->applyLocalGroupLeaveThrough($target, StateHilosConnection::INITIAL_MEMBERSHIP_GENERATION);
+
+            $client->write();
+            self::assertSame('', $this->readBrowserBytes($clientBrowser));
+            self::assertSame([], $this->secondFactorDestinations($userId));
+
+            Hilos::$sr->subscribePageScopedLocalGroup(
+                $target,
+                SecondFactorGroup::forUser($userId),
+                StateHilosConnection::INITIAL_MEMBERSHIP_GENERATION,
+                $securityPage,
+                $opening->deliveryId,
+            );
+            self::assertSame([], $this->secondFactorDestinations($userId));
+
+            $this->deliver('worker', $this->pageResponseSignal($client->acceptKey, $securityPage, $fullPayload, $opening->deliveryId));
+            $client->write();
+            self::assertStringContainsString(SignalTypeConstants::PAGE_RESPONSE, $this->readBrowserBytes($clientBrowser));
+            self::assertSame([], $this->secondFactorDestinations($userId));
+            self::assertNotNull($this->secondFactorGroupSubscription($nextUserId, $client->acceptKey));
+
+            $this->dispatchSignalEnvelope($this->secondFactorStateSignal($nextUserId, backupCodesLeft: 3));
+            $this->dispatchSignalEnvelope($this->secondFactorStateSignal($userId, backupCodesLeft: 2));
+            $client->write();
+            $nextUserBytes = $this->readBrowserBytes($clientBrowser);
+            self::assertStringContainsString('"backupCodesLeft":3', $nextUserBytes);
+            self::assertStringNotContainsString('"backupCodesLeft":2', $nextUserBytes);
+        });
+    }
+
     /** @param SignalRouter $router Physical input explicitly assigned to a fresh master */
     private function assignDeliveryReader(SignalRouter $router): DeliveryTestManager
     {
@@ -2646,6 +3177,358 @@ final class DaemonManagerDeliveryTest extends TestCase
         Hilos::$sr->subscribeToGroup($group, new WebSocketGroupSubscribeSignalDTO($client->acceptKey, $group), membershipGeneration: 0);
 
         return $client;
+    }
+
+    /**
+     * Mounts the page-scoped profile router, RT connection roster, and browser identity context for one test.
+     *
+     * @param Closure(RosterRtContext, DeliveryTestProfileBrowser): void $scenario Test body using the mounted globals
+     */
+    private function withPageScopedProfileRuntime(Closure $scenario): void
+    {
+        $previousRt = Hilos::$rt;
+        $previousBrowser = Hilos::$browser;
+        $previousRouter = Hilos::$sr;
+        $runtime = new RosterRtContext();
+        $runtime->configure();
+        $browser = new DeliveryTestProfileBrowser();
+        $router = new DeliveryTestProfileRouter();
+        Hilos::$rt = $runtime;
+        Hilos::$browser = $browser;
+        Hilos::initSignalRouter($router);
+        $router->setSubscriptionCleanup($this->manager->deliveryCleanup());
+        $workerServer = new ReflectionMethod(DaemonManager::class, 'findWorkerServer')->invoke($this->manager);
+        if ($workerServer instanceof WorkerServer) {
+            new ReflectionProperty(WorkerServer::class, 'agentManager')->setValue(
+                $workerServer,
+                $this->manager->getAgentManagerDaemon(),
+            );
+        }
+        $this->manager->getAgentManagerDaemon()->bindSignalDispatcher(SignalDispatcherFixture::owner($this->manager), $router);
+
+        try {
+            $scenario($runtime, $browser);
+        } finally {
+            RtStaleness::reset();
+            Hilos::$rt = $previousRt;
+            Hilos::$browser = $previousBrowser;
+            Hilos::$sr = $previousRouter;
+        }
+    }
+
+    /**
+     * Attaches a real socket pair, records its RT connection row, and joins one independent group family.
+     *
+     * @param ?int $userId Authenticated user id stored in the connection roster, or null for a guest
+     * @param string $otherGroup Independent group family kept alongside the page-scoped group
+     * @return array{DeliveryTestClient, PlainSocketTransport} Client socket and browser-side transport reader
+     */
+    private function connectProfileBrowser(?int $userId, string $otherGroup): array
+    {
+        $pair = [];
+        self::assertTrue(socket_create_pair(AF_UNIX, SOCK_STREAM, 0, $pair));
+        socket_set_nonblock($pair[0]);
+        socket_set_nonblock($pair[1]);
+        $client = new DeliveryTestClient($pair[0]);
+        $this->connections[] = [$client, $pair[1]];
+        $this->server->attach($client);
+        Hilos::$rt->connectionsSource()->add(RosterConnection::create($client->acceptKey, $userId));
+        Hilos::$sr->subscribeToGroup(
+            $otherGroup,
+            new WebSocketGroupSubscribeSignalDTO($client->acceptKey, $otherGroup),
+            membershipGeneration: StateHilosConnection::INITIAL_MEMBERSHIP_GENERATION,
+        );
+
+        return [$client, new PlainSocketTransport($pair[1])];
+    }
+
+    /**
+     * Drives a browser page_subscribe through the socket parser and master subscription update.
+     *
+     * @param DeliveryTestClient $client Subscribing socket
+     * @param string $page Target page key
+     * @param array<string, mixed> $params Optional route parameters
+     * @return WebSocketPageSubscribeSignalDTO Parsed subscribe signal carrying its socket-minted delivery id
+     */
+    private function openProfilePage(
+        DeliveryTestClient $client,
+        string $page,
+        array $params = [],
+    ): WebSocketPageSubscribeSignalDTO {
+        $frame = ['type' => SignalTypeConstants::PAGE_SUBSCRIBE, 'page' => $page];
+        if ($params !== []) {
+            $frame['params'] = $params;
+        }
+        $client->acceptJson(json_encode($frame, JSON_THROW_ON_ERROR));
+        $signal = Hilos::$sr->getNextQueuedSignal();
+        self::assertNotNull($signal);
+        self::assertInstanceOf(WebSocketPageSubscribeSignalDTO::class, $signal->data);
+        $this->applyPageSubscriptionUpdate($signal);
+
+        return $signal->data;
+    }
+
+    /**
+     * Applies one page subscription signal through DaemonManager::updateSubscriptions().
+     *
+     * @param SignalDTO $signal Queued page_subscribe or page_update_subscription signal
+     */
+    private function applyPageSubscriptionUpdate(SignalDTO $signal): void
+    {
+        new ReflectionMethod(DaemonManager::class, 'updateSubscriptions')->invoke(
+            $this->manager,
+            SignalDispatcherFixture::direct($signal),
+            $signal,
+        );
+    }
+
+    /**
+     * Queues and fully drains one signal through the master's dispatch loop.
+     *
+     * @param SignalDTO $signal Envelope to dispatch
+     */
+    private function dispatchSignalEnvelope(SignalDTO $signal): void
+    {
+        Hilos::$sr->queueSignalEnvelope($signal);
+        $this->drainMasterSignals();
+    }
+
+    /**
+     * Runs master dispatch portions until no queued or in-flight signal remains.
+     */
+    private function drainMasterSignals(): void
+    {
+        $dispatch = new ReflectionMethod(DaemonManager::class, 'dispatchSignals');
+        $hasRunnable = new ReflectionMethod(DaemonManager::class, 'hasRunnableSignalDispatch');
+        for ($portion = 0; $portion < 64; $portion++) {
+            $dispatch->invoke($this->manager);
+            if (!$hasRunnable->invoke($this->manager) && !Hilos::$sr->hasQueuedSignals()) {
+                return;
+            }
+        }
+        self::fail('Master signal dispatch did not settle within 64 portions');
+    }
+
+    /**
+     * Completes a pending page delivery on the exact opening token via worker IPC serialization.
+     *
+     * @param string $acceptKey Target browser socket
+     * @param string $page Completed page key
+     * @param string $deliveryId Exact opening token
+     */
+    private function completePageDelivery(string $acceptKey, string $page, string $deliveryId): void
+    {
+        $this->deliver('worker', new SignalDTO(
+            new SignalSource(SignalSource::AGENT),
+            new SignalType(SignalTypeConstants::WS_USER),
+            new SignalName(SignalConstants::DELIVERY_COMPLETE),
+            new WebSocketSignalData(new DeliveryCompleteSignalData($page, $deliveryId), targetAcceptKey: $acceptKey),
+        ));
+    }
+
+    /**
+     * Builds a page_response envelope with explicit opening metadata.
+     *
+     * @param string $acceptKey Target browser socket
+     * @param string $page Page key echoed on the response
+     * @param PagePayload $payload Page response payload
+     * @param ?string $deliveryId Exact opening token, or null to omit DELIVERY_ID
+     * @param ?PageHandoffIdentity $identity Optional handoff identity metadata
+     * @return SignalDTO Page response signal
+     */
+    private function pageResponseSignal(
+        string $acceptKey,
+        string $page,
+        PagePayload $payload,
+        ?string $deliveryId,
+        ?PageHandoffIdentity $identity = null,
+    ): SignalDTO {
+        $meta = [WebSocketPageSubscribeSignalDTO::PAGE => $page];
+        if ($deliveryId !== null) {
+            $meta[WebSocketPageSubscribeSignalDTO::DELIVERY_ID] = $deliveryId;
+        }
+        if ($identity !== null) {
+            $meta = [...$meta, ...$identity->toMeta()];
+        }
+
+        return new SignalDTO(
+            new SignalSource(SignalSource::WORKER),
+            new SignalType(SignalTypeConstants::WS_USER),
+            new SignalName(SignalTypeConstants::PAGE_RESPONSE),
+            new WebSocketSignalData(new PageResponseSignalData($page, $payload), targetAcceptKey: $acceptKey),
+            $meta,
+        );
+    }
+
+    /**
+     * Routes a worker IPC signal through SignalRouter::queueWorkerSignal() and drains master dispatch.
+     *
+     * @param SignalDTO $signal Worker-emitted envelope to roundtrip through WorkerAgentMessageDTO
+     */
+    private function deliverFromWorkerIngress(SignalDTO $signal): void
+    {
+        $restored = WorkerDTO::factoryWorkerDTO((new WorkerAgentMessageDTO('owner', $signal))->toJson());
+        self::assertInstanceOf(WorkerAgentMessageDTO::class, $restored);
+        Hilos::$sr->queueWorkerSignal($restored->signal, null);
+        $this->drainMasterSignals();
+    }
+
+    /**
+     * Builds a subscription_page_error envelope with optional opening token metadata.
+     *
+     * @param string $acceptKey Target browser socket
+     * @param string $page Refused page key
+     * @param ?string $deliveryId Exact opening token, or null to omit DELIVERY_ID
+     * @return SignalDTO Refusal signal
+     */
+    private function pageSubscriptionErrorSignal(string $acceptKey, string $page, ?string $deliveryId): SignalDTO
+    {
+        $meta = [WebSocketPageSubscribeSignalDTO::PAGE => $page];
+        if ($deliveryId !== null) {
+            $meta[WebSocketPageSubscribeSignalDTO::DELIVERY_ID] = $deliveryId;
+        }
+
+        return new SignalDTO(
+            new SignalSource(SignalSource::WORKER),
+            new SignalType(SignalTypeConstants::WS_USER),
+            new SignalName(SignalConstants::SUBSCRIPTION_PAGE_ERROR),
+            new WebSocketSignalData(
+                PageSubscriptionErrorSignalData::forStatus(
+                    $page,
+                    HttpConstants::HTTP_FORBIDDEN,
+                    PageForbiddenException::ERROR_CODE,
+                ),
+                targetAcceptKey: $acceptKey,
+            ),
+            $meta,
+        );
+    }
+
+    /**
+     * Builds a valid second-factor section array for a full profile page_response.
+     *
+     * @param int $backupCodesLeft Distinguishable backup code count
+     * @return array<string, mixed> Wire shape of the secondFactor section
+     */
+    private function secondFactorSectionPayload(int $backupCodesLeft): array
+    {
+        return $this->secondFactorStateDto($backupCodesLeft)->toArray();
+    }
+
+    /**
+     * Builds a WS_GROUP hilos_second_factor_state broadcast for one person.
+     *
+     * @param int $userId Person whose second-factor group is targeted
+     * @param int $backupCodesLeft Distinguishable backup code count
+     * @return SignalDTO Group broadcast signal
+     */
+    private function secondFactorStateSignal(int $userId, int $backupCodesLeft): SignalDTO
+    {
+        return new SignalDTO(
+            new SignalSource(SignalSource::AGENT),
+            new SignalType(SignalTypeConstants::WS_GROUP),
+            new SignalName(HilosSignalConstants::HILOS_SECOND_FACTOR_STATE),
+            new WebSocketSignalData(
+                $this->secondFactorStateDto($backupCodesLeft),
+                targetGroup: SecondFactorGroup::forUser($userId),
+            ),
+        );
+    }
+
+    /**
+     * Builds a SecondFactorStateSignalData fixture with a distinguishable backup code count.
+     *
+     * @param int $backupCodesLeft Unused backup code count
+     * @return SecondFactorStateSignalData Wire DTO
+     */
+    private function secondFactorStateDto(int $backupCodesLeft): SecondFactorStateSignalData
+    {
+        return new SecondFactorStateSignalData(
+            enabled: true,
+            authenticators: [],
+            backupCodesLeft: $backupCodesLeft,
+            backupCodesTotal: 10,
+            required: false,
+            resetWait: [
+                SecondFactorStateSignalData::days => 7,
+                SecondFactorStateSignalData::pendingDays => null,
+                SecondFactorStateSignalData::pendingFrom => null,
+                SecondFactorStateSignalData::defaultDays => 7,
+                SecondFactorStateSignalData::minDays => 1,
+                SecondFactorStateSignalData::maxDays => 30,
+            ],
+            reset: null,
+        );
+    }
+
+    /**
+     * Builds a WS_GROUP signal for an independent non-second-factor group family.
+     *
+     * @param string $group Independent group name
+     * @param string $marker Distinguishable marker text
+     * @return SignalDTO Group signal
+     */
+    private function otherGroupSignal(string $group, string $marker): SignalDTO
+    {
+        return new SignalDTO(
+            new SignalSource(SignalSource::AGENT),
+            new SignalType(SignalTypeConstants::WS_GROUP),
+            new SignalName('other_group_update'),
+            new WebSocketSignalData(new SignalData(['marker' => $marker]), targetGroup: $group),
+        );
+    }
+
+    /**
+     * Resolves live local WebSocket destinations for one person's second-factor group.
+     *
+     * @param int $userId Person whose group is inspected
+     * @return list<WebSocketDestination> Current live destinations
+     */
+    private function secondFactorDestinations(int $userId): array
+    {
+        $destinations = Hilos::$sr->localClientDestinations($this->secondFactorStateSignal($userId, backupCodesLeft: 0));
+        $result = [];
+        foreach ($destinations as $destination) {
+            if ($destination instanceof WebSocketDestination) {
+                $result[] = $destination;
+            }
+        }
+
+        return $result;
+    }
+
+    /**
+     * Returns the live GroupSubscription object bound for one connection on a person's second-factor group.
+     *
+     * @param int $userId Person whose group is inspected
+     * @param string $acceptKey Target socket accept key
+     * @return ?GroupSubscription Live subscription object, or null when absent
+     */
+    private function secondFactorGroupSubscription(int $userId, string $acceptKey): ?GroupSubscription
+    {
+        foreach ($this->secondFactorDestinations($userId) as $destination) {
+            if ($destination->acceptKey === $acceptKey && $destination->subscription instanceof GroupSubscription) {
+                return $destination->subscription;
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * Reads every byte currently available on the browser end of a socket pair.
+     *
+     * @param PlainSocketTransport $browser Browser-side transport reader
+     * @return string Concatenated raw WebSocket frame bytes
+     */
+    private function readBrowserBytes(PlainSocketTransport $browser): string
+    {
+        $bytes = '';
+        while (($chunk = $browser->read(65536)) !== false && $chunk !== '') {
+            $bytes .= $chunk;
+        }
+
+        return $bytes;
     }
 }
 
@@ -2740,5 +3623,63 @@ final class DeliveryTestAgentManager extends AgentManagerDaemon
     protected function createAgentDaemon(string $agentType, ?string $agentIndex): AgentDaemonInterface
     {
         throw new AgentDaemonCreationFailedException('no agents in transport tests');
+    }
+}
+
+final class DeliveryTestProfileSecurityPage extends AbstractHilosProfileSectionPage
+{
+}
+
+final class DeliveryTestIdentityProfilePage extends AbstractHilosProfileSectionPage
+{
+    public const string SUBSCRIPTION_AGENT_TYPE = self::PERSON_SUBSCRIPTION_AGENT_TYPE;
+
+    public const array SUBSCRIPTION_AGENT_INDEX = self::PERSON_SUBSCRIPTION_AGENT_INDEX;
+}
+
+final class DeliveryTestOtherPage extends AbstractPage
+{
+}
+
+final class DeliveryTestProfileHilos extends Hilos
+{
+    public const array PAGES = [
+        HilosPageConstants::HILOS_PROFILE_SECURITY => DeliveryTestProfileSecurityPage::class,
+        HilosPageConstants::HILOS_PROFILE => DeliveryTestIdentityProfilePage::class,
+        'other' => DeliveryTestOtherPage::class,
+    ];
+
+    protected static function createDb(): HilosDbContext
+    {
+        return new PerInstanceTestDbContext();
+    }
+}
+
+final class DeliveryTestProfileRouter extends SignalRouter
+{
+    public function usesPageScopedProfileSecondFactor(): bool
+    {
+        return true;
+    }
+
+    protected function hilosClass(): string
+    {
+        return DeliveryTestProfileHilos::class;
+    }
+}
+
+final class DeliveryTestProfileBrowser extends BrowserContext
+{
+    /** @var array<string, true> Connections temporarily reporting pending browser identity */
+    public array $pending = [];
+
+    protected function resolveConnectionIdentity(string $acceptKey): ConnectionIdentity
+    {
+        if (isset($this->pending[$acceptKey])) {
+            return ConnectionIdentity::pending();
+        }
+        $connection = Hilos::$rt?->connectionsRegistry()[$acceptKey] ?? null;
+
+        return $connection === null ? ConnectionIdentity::pending() : ConnectionIdentity::resolved($connection->userId);
     }
 }

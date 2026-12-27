@@ -105,7 +105,8 @@ final class HilosProfileEditingPagesWireContractTest extends ProfileEditingPages
         ]);
     }
 
-    public function testSendsTheProfileSecurityPageAnswer(): void
+    #[DataProvider('servingAgents')]
+    public function testSendsTheProfileSecurityPageAnswer(bool $servedByThePersonsAgent): void
     {
         ExecutionContext::run(new ExecutionFrame(agentId: self::FIXTURE_WRITER), function (): void {
             Hilos::$db->secondFactors->actions->startEnrolment($this->userId, 'Phone', Totp::newSecret())->actions->confirm('Phone');
@@ -113,7 +114,9 @@ final class HilosProfileEditingPagesWireContractTest extends ProfileEditingPages
         });
 
         WireContract::read('page/hilos_profile_security.json')->prove([
-            'enrolled-authenticator' => fn (WireContractCase $case) => $this->assertPageAnswer($case, ProfileEditingSecurityWirePage::class),
+            'enrolled-authenticator' => fn (WireContractCase $case) => $this->assertPageAnswer(
+                $case, ProfileEditingSecurityWirePage::class, $servedByThePersonsAgent,
+            ),
         ]);
     }
 

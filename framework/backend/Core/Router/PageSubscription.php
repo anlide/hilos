@@ -69,6 +69,16 @@ final class PageSubscription
     }
 
     /**
+     * Returns the socket opening token for this subscription, whether identity-routed or ordinary.
+     *
+     * @return ?string Opening token, or null when the registration carries none
+     */
+    public function openingToken(): ?string
+    {
+        return $this->deliveryId ?? $this->socketDeliveryId;
+    }
+
+    /**
      * Returns a copy of this subscription with $params merged over the current params.
      *
      * The bound address survives the merge: an update is a param change inside the same

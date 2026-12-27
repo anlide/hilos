@@ -78,6 +78,15 @@ final class SubscriptionRegistry
     /** @var array<string, array<string, GroupSubscription>> Membership incarnations keyed by accept key, then group */
     private array $groups = [];
 
+    /**
+     * @var array<string, array{group: string, page: string, openingId: string, subscription: GroupSubscription}>
+     *     Page-scoped local group membership bound to a connection's active page opening, keyed by accept key
+     *
+     * Stored beside the socket's page and group maps rather than in Hilos::$rt: only the socket master holding
+     * the connection writes or reads this binding (docs/agents/framework-first.md).
+     */
+    private array $pageScopedGroups = [];
+
     /** @var array<string, array<string, TableViewportSubscription>> Table viewports keyed by accept key, then table key */
     private array $tableViewports = [];
 
@@ -255,6 +264,7 @@ final class SubscriptionRegistry
 
         $this->forgetNodePage($acceptKey);
         $this->forgetServingPage($acceptKey);
+        $this->forgetPageScopedGroup($acceptKey);
         $generation = ++$this->subscriptionSequence;
         if (!isset($this->pages[$acceptKey])) {
             $this->pageSlots[$acceptKey] = $generation;
@@ -539,6 +549,10 @@ final class SubscriptionRegistry
             $this->groupNames[$acceptKey][$generation] = $group;
             $this->groupNameIndexes[$acceptKey]->add($generation);
         }
+        $bound = $this->pageScopedGroups[$acceptKey] ?? null;
+        if ($bound !== null && $bound['group'] === $group) {
+            unset($this->pageScopedGroups[$acceptKey]);
+        }
         $this->groupGenerations[$acceptKey][$group] = $generation;
         $this->groups[$acceptKey][$group] = new GroupSubscription($params, $membershipGeneration, $target, $groupOperationId);
         $this->groupRevisions[$acceptKey] = $generation;
@@ -763,6 +777,109 @@ final class SubscriptionRegistry
             $this->unsubscribeFromGroup($target->acceptKey, $group);
         }
         return $names === [] ? ConnectionOrderResult::Absent : ConnectionOrderResult::Applied;
+    }
+
+    /**
+     * Binds one local group membership to the connection's exact active page opening.
+     *
+     * A duplicate full answer for the same opening, group, socket and generation keeps the
+     * existing live membership intact instead of replacing it.
+     *
+     * @param BrowserDeliveryTarget $target Exact local socket address
+     * @param string $group Full group name to bind
+     * @param int $membershipGeneration Confirmed identity generation of the socket
+     * @param string $page Active page identifier
+     * @param string $openingId Exact opening token of the active page subscription
+     */
+    public function subscribePageScopedLocalGroup(
+        BrowserDeliveryTarget $target,
+        string $group,
+        int $membershipGeneration,
+        string $page,
+        string $openingId,
+    ): void {
+        $acceptKey = $target->acceptKey;
+        if ($acceptKey === '' || $group === '' || $page === '' || $openingId === ''
+            || !$this->admitsLocalGroupGeneration($target, $membershipGeneration)) {
+            return;
+        }
+        $currentPage = $this->pages[$acceptKey] ?? null;
+        if ($currentPage?->page !== $page || $currentPage->openingToken() !== $openingId) {
+            return;
+        }
+
+        $bound = $this->pageScopedGroups[$acceptKey] ?? null;
+        if ($bound !== null
+            && $bound['group'] === $group
+            && $bound['page'] === $page
+            && $bound['openingId'] === $openingId
+            && $bound['subscription']->target === $target
+            && $bound['subscription']->membershipGeneration === $membershipGeneration
+            && $this->isCurrentGroupSubscription($acceptKey, $group, $bound['subscription'])) {
+            return;
+        }
+
+        if ($bound !== null) {
+            $this->forgetPageScopedGroup($acceptKey);
+        }
+
+        $existing = $this->groups[$acceptKey][$group] ?? null;
+        if ($existing !== null && $membershipGeneration < $existing->membershipGeneration) {
+            return;
+        }
+
+        $this->invalidateGroupOperationBases($acceptKey, $group);
+        $generation = ++$this->subscriptionSequence;
+        if (!isset($this->groups[$acceptKey])) {
+            $this->groups[$acceptKey] = [];
+            $this->groupConnectionSlots[$acceptKey] = $generation;
+            $this->groupConnections[$generation] = $acceptKey;
+            $this->groupConnectionIndex->add($generation);
+            $this->groupNameIndexes[$acceptKey] = new SignalHoldIndex();
+        }
+        if (!isset($this->groups[$acceptKey][$group])) {
+            $this->groupNameSlots[$acceptKey][$group] = $generation;
+            $this->groupNames[$acceptKey][$generation] = $group;
+            $this->groupNameIndexes[$acceptKey]->add($generation);
+        }
+        $subscription = new GroupSubscription(
+            [],
+            $membershipGeneration,
+            $target,
+            pageScope: $page,
+            pageOpeningId: $openingId,
+        );
+        $this->groupGenerations[$acceptKey][$group] = $generation;
+        $this->groups[$acceptKey][$group] = $subscription;
+        $this->groupRevisions[$acceptKey] = $generation;
+        $this->pageScopedGroups[$acceptKey] = [
+            'group' => $group,
+            'page' => $page,
+            'openingId' => $openingId,
+            'subscription' => $subscription,
+        ];
+    }
+
+    /**
+     * Releases the page-scoped local group bound to one exact page opening.
+     *
+     * Idempotent when no membership is bound or when a newer opening is already active.
+     *
+     * @param string $acceptKey Connection whose page opening failed or was refused
+     * @param string $page Page identifier of the failed opening
+     * @param string $openingId Exact opening token of the failed opening
+     */
+    public function leavePageScopedGroupForOpening(string $acceptKey, string $page, string $openingId): void
+    {
+        if ($acceptKey === '' || $page === '' || $openingId === '') {
+            return;
+        }
+        $bound = $this->pageScopedGroups[$acceptKey] ?? null;
+        if ($bound === null || $bound['page'] !== $page || $bound['openingId'] !== $openingId) {
+            return;
+        }
+
+        $this->forgetPageScopedGroup($acceptKey);
     }
 
     /**
@@ -1005,8 +1122,13 @@ final class SubscriptionRegistry
     private function mergeGroupParams(string $acceptKey, string $group, GroupSubscription $subscription, array $params): void
     {
         $revision = ++$this->subscriptionSequence;
-        $this->groups[$acceptKey][$group] = $subscription->withMergedParams($params, $revision);
+        $updated = $subscription->withMergedParams($params, $revision);
+        $this->groups[$acceptKey][$group] = $updated;
         $this->groupRevisions[$acceptKey] = $revision;
+        $bound = $this->pageScopedGroups[$acceptKey] ?? null;
+        if ($bound !== null && $bound['group'] === $group && $bound['subscription'] === $subscription) {
+            $this->pageScopedGroups[$acceptKey]['subscription'] = $updated;
+        }
     }
 
     /**
@@ -1142,6 +1264,10 @@ final class SubscriptionRegistry
      */
     private function removeGroupMembership(string $acceptKey, string $group, bool $logicalChange = true): void
     {
+        $bound = $this->pageScopedGroups[$acceptKey] ?? null;
+        if ($bound !== null && $bound['group'] === $group && $bound['subscription'] === $this->groups[$acceptKey][$group]) {
+            unset($this->pageScopedGroups[$acceptKey]);
+        }
         $slot = $this->groupNameSlots[$acceptKey][$group];
         $this->groupNameIndexes[$acceptKey]->remove($slot);
         unset($this->groupNameSlots[$acceptKey][$group], $this->groupNames[$acceptKey][$slot],
@@ -1843,9 +1969,17 @@ final class SubscriptionRegistry
     public function isCurrentGroupSubscription(string $acceptKey, string $group, GroupSubscription $subscription): bool
     {
         $cutoff = $this->groupMembershipCutoffs[$acceptKey] ?? null;
-        return ($this->groups[$acceptKey][$group] ?? null) === $subscription
-            && ($cutoff === null || $subscription->membershipGeneration > $cutoff)
-            && ($subscription->target === null || $subscription->target->getClient() !== null);
+        if (($this->groups[$acceptKey][$group] ?? null) !== $subscription
+            || ($cutoff !== null && $subscription->membershipGeneration <= $cutoff)
+            || ($subscription->target !== null && $subscription->target->getClient() === null)) {
+            return false;
+        }
+        if ($subscription->pageScope !== null) {
+            $page = $this->pages[$acceptKey] ?? null;
+            return $page?->page === $subscription->pageScope && $page->openingToken() === $subscription->pageOpeningId;
+        }
+
+        return true;
     }
 
     /**
@@ -1881,7 +2015,7 @@ final class SubscriptionRegistry
         $this->groupConnectionIndex->remove($slot);
         unset($this->groups[$acceptKey], $this->groupConnectionSlots[$acceptKey], $this->groupConnections[$slot],
             $this->groupNameIndexes[$acceptKey], $this->groupNameSlots[$acceptKey], $this->groupNames[$acceptKey],
-            $this->groupGenerations[$acceptKey]);
+            $this->groupGenerations[$acceptKey], $this->pageScopedGroups[$acceptKey]);
         if (!$keepRevision) {
             unset($this->groupRevisions[$acceptKey]);
         }
@@ -1950,6 +2084,7 @@ final class SubscriptionRegistry
     private function forgetPageState(string $acceptKey): void
     {
         $this->forgetServingPage($acceptKey);
+        $this->forgetPageScopedGroup($acceptKey);
         $slot = $this->pageSlots[$acceptKey] ?? null;
         if ($slot !== null) {
             $this->pageIndex->remove($slot);
@@ -1967,6 +2102,23 @@ final class SubscriptionRegistry
             $this->tableFocus[$acceptKey], $this->pageDeliveryFailures[$acceptKey], $this->pageDeliveryFailurePayers[$acceptKey],
             $this->pageDeliveryFailureRemarks[$acceptKey], $this->pageResources[$acceptKey], $this->tableWindowDebts[$acceptKey]);
         $this->cleanup->retire($retired);
+    }
+
+    /**
+     * Releases the page-scoped group membership held for a connection if its exact incarnation is still live.
+     *
+     * @param string $acceptKey Connection whose page-scoped membership is ending
+     */
+    private function forgetPageScopedGroup(string $acceptKey): void
+    {
+        $bound = $this->pageScopedGroups[$acceptKey] ?? null;
+        if ($bound === null) {
+            return;
+        }
+        unset($this->pageScopedGroups[$acceptKey]);
+        if (($this->groups[$acceptKey][$bound['group']] ?? null) === $bound['subscription']) {
+            $this->unsubscribeFromGroup($acceptKey, $bound['group']);
+        }
     }
 
     /** @param string $acceptKey Subscription whose node-addressed incarnation ended */

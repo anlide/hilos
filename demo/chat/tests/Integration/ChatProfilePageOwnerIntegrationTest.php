@@ -1408,10 +1408,7 @@ final class ChatProfilePageOwnerIntegrationTest extends ChatProfilePageOwnerEnvi
 
         $initialFrames = $this->takeFrames();
         self::assertSame([self::FIRST, self::SECOND], array_keys($initialFrames));
-        self::assertSame([
-            self::FIRST => [SecondFactorGroup::forUser($userId)],
-            self::SECOND => [SecondFactorGroup::forUser($userId)],
-        ], $this->joins);
+        self::assertSame([], $this->joins);
         $expectedSecondFactor = SecondFactorStateProjector::stateFor($userId)->toArray();
 
         $expectedSelf = [
@@ -1763,8 +1760,8 @@ final class ChatProfilePageOwnerIntegrationTest extends ChatProfilePageOwnerEnvi
             self::assertSame(['Alex app'], array_column($alexPayload->data[ProfileDataPage::SECOND_FACTOR_SECTION]['authenticators'], 'label'));
             self::assertSame(1, $alexPayload->data[ProfileDataPage::SECOND_FACTOR_SECTION]['backupCodesLeft']);
             self::assertSame([$alexIdentity], self::identityIdsIn($alexPayload));
-            self::assertSame([SecondFactorGroup::forUser($alex), DataExportGroup::forUser($alex)], $this->joins[self::FIRST]);
-            self::assertSame(SecondFactorGroup::forUser($alex), $socket->router->groupSubscriptionName(self::FIRST, SecondFactorGroup::NAME));
+            self::assertSame([DataExportGroup::forUser($alex)], $this->joins[self::FIRST]);
+            self::assertNull($socket->router->groupSubscriptionName(self::FIRST, SecondFactorGroup::NAME));
             self::assertSame(DataExportGroup::forUser($alex), $socket->router->groupSubscriptionName(self::FIRST, DataExportGroup::NAME));
             $this->assertServedBy(HilosAgentType::HILOS_USER, (string)$alex, ProfileDataPage::PAGE, self::FIRST);
 
@@ -1891,7 +1888,7 @@ final class ChatProfilePageOwnerIntegrationTest extends ChatProfilePageOwnerEnvi
             777,
             self::profileDataPayload($handed[self::FIRST])->data[DataExportStateProjector::SECTION][DataExportStateSignalData::sizeBytes],
         );
-        self::assertSame([self::FIRST => [SecondFactorGroup::forUser($robin), DataExportGroup::forUser($robin)]], $this->joins);
+        self::assertSame([self::FIRST => [DataExportGroup::forUser($robin)]], $this->joins);
         $this->assertServedBy(HilosAgentType::HILOS_USER, (string)$robin, ProfileDataPage::PAGE, self::FIRST);
 
         $this->bindFirst(null);
@@ -1921,7 +1918,7 @@ final class ChatProfilePageOwnerIntegrationTest extends ChatProfilePageOwnerEnvi
             321,
             self::profileDataPayload($frozenFrames[self::FIRST])->data[DataExportStateProjector::SECTION][DataExportStateSignalData::sizeBytes],
         );
-        self::assertSame([self::FIRST => [SecondFactorGroup::forUser($frozen), DataExportGroup::forUser($frozen)]], $this->joins);
+        self::assertSame([self::FIRST => [DataExportGroup::forUser($frozen)]], $this->joins);
         $this->assertServedBy(HilosAgentType::HILOS_USER, (string)$frozen, ProfileDataPage::PAGE, self::FIRST);
     }
 
@@ -1950,7 +1947,7 @@ final class ChatProfilePageOwnerIntegrationTest extends ChatProfilePageOwnerEnvi
             222,
             self::profileDataPayload($representedFrames[self::SECOND])->data[DataExportStateProjector::SECTION][DataExportStateSignalData::sizeBytes],
         );
-        self::assertSame([self::SECOND => [SecondFactorGroup::forUser($represented), DataExportGroup::forUser($represented)]], $this->joins);
+        self::assertSame([self::SECOND => [DataExportGroup::forUser($represented)]], $this->joins);
         $this->assertServedBy(HilosAgentType::HILOS_USER, (string)$represented, ProfileDataPage::PAGE, self::SECOND);
     }
 
@@ -1980,7 +1977,7 @@ final class ChatProfilePageOwnerIntegrationTest extends ChatProfilePageOwnerEnvi
         $this->subscribe($owner, self::FIRST, ProfileAgreementsPage::PAGE);
         $firstInitial = $this->takeFrames();
         self::assertSame([self::FIRST], array_keys($firstInitial));
-        self::assertSame([self::FIRST => [SecondFactorGroup::forUser($userId)]], $this->joins);
+        self::assertSame([], $this->joins);
         $firstPayload = self::agreementsPayload($firstInitial[self::FIRST]);
         $today = LegalStandingResolver::today();
         self::assertSame(
@@ -2004,7 +2001,7 @@ final class ChatProfilePageOwnerIntegrationTest extends ChatProfilePageOwnerEnvi
         );
         $secondInitial = $this->takeFrames();
         self::assertSame([self::SECOND], array_keys($secondInitial));
-        self::assertSame([self::SECOND => [SecondFactorGroup::forUser($userId)]], $this->joins);
+        self::assertSame([], $this->joins);
         self::assertSame(
             $firstPayload->data[LegalAgreementsProjector::SECTION],
             self::agreementsPayload($secondInitial[self::SECOND])->data[LegalAgreementsProjector::SECTION],
@@ -2054,10 +2051,7 @@ final class ChatProfilePageOwnerIntegrationTest extends ChatProfilePageOwnerEnvi
 
         $updated = $this->takeFrames();
         self::assertSame([self::FIRST, self::SECOND], array_keys($updated));
-        self::assertSame([
-            self::FIRST => [SecondFactorGroup::forUser($userId)],
-            self::SECOND => [SecondFactorGroup::forUser($userId)],
-        ], $this->joins);
+        self::assertSame([], $this->joins);
 
         $afterToday = LegalStandingResolver::today();
         $expectedState = LegalAgreementsProjector::stateFor($userId, $afterToday)->toArray();
@@ -2125,7 +2119,7 @@ final class ChatProfilePageOwnerIntegrationTest extends ChatProfilePageOwnerEnvi
         $this->handoff($library, $ofFrozen, ProfileAgreementsPage::PAGE);
         $frozenFrames = $this->takeFrames();
         self::assertSame([self::FIRST], array_keys($frozenFrames));
-        self::assertSame([self::FIRST => [SecondFactorGroup::forUser($frozenUser)]], $this->joins);
+        self::assertSame([], $this->joins);
         $this->assertServedBy(HilosAgentType::HILOS_USER, (string)$frozenUser, ProfileAgreementsPage::PAGE);
 
         $frozenPayload = self::agreementsPayload($frozenFrames[self::FIRST]);
@@ -2142,7 +2136,7 @@ final class ChatProfilePageOwnerIntegrationTest extends ChatProfilePageOwnerEnvi
         $this->handoff($ofFrozen, $ofOther, ProfileAgreementsPage::PAGE);
         $otherFrames = $this->takeFrames();
         self::assertSame([self::FIRST], array_keys($otherFrames));
-        self::assertSame([self::FIRST => [SecondFactorGroup::forUser($otherUser)]], $this->joins);
+        self::assertSame([], $this->joins);
         $this->assertServedBy(HilosAgentType::HILOS_USER, (string)$otherUser, ProfileAgreementsPage::PAGE);
 
         $otherPayload = self::agreementsPayload($otherFrames[self::FIRST]);
@@ -2188,7 +2182,7 @@ final class ChatProfilePageOwnerIntegrationTest extends ChatProfilePageOwnerEnvi
         $this->subscribe($owner, self::FIRST, $page);
         $initial = $this->takeFrames();
         self::assertSame([self::FIRST], array_keys($initial));
-        self::assertSame([self::FIRST => [SecondFactorGroup::forUser($userId)]], $this->joins);
+        self::assertSame([], $this->joins);
         $history = self::revisionHistory($initial[self::FIRST]);
         $catalog = $history[LegalAgreementsProjector::REVISIONS_SECTION];
         self::assertSame(LegalAgreementsProjector::revisions(), $catalog);
@@ -2271,7 +2265,7 @@ final class ChatProfilePageOwnerIntegrationTest extends ChatProfilePageOwnerEnvi
         $this->handoff($library, $ofFrozen, $page);
         $frozen = $this->takeFrames();
         self::assertSame([self::FIRST], array_keys($frozen));
-        self::assertSame([self::FIRST => [SecondFactorGroup::forUser($frozenUser)]], $this->joins);
+        self::assertSame([], $this->joins);
         $this->assertServedBy(HilosAgentType::HILOS_USER, (string)$frozenUser, $page);
         $frozenHistory = self::revisionHistory($frozen[self::FIRST]);
         $frozenDocuments = $frozenHistory[LegalAgreementsProjector::SECTION]['documents'];
@@ -2282,7 +2276,7 @@ final class ChatProfilePageOwnerIntegrationTest extends ChatProfilePageOwnerEnvi
         $this->handoff($ofFrozen, $ofOther, $page);
         $other = $this->takeFrames();
         self::assertSame([self::FIRST], array_keys($other));
-        self::assertSame([self::FIRST => [SecondFactorGroup::forUser($otherUser)]], $this->joins);
+        self::assertSame([], $this->joins);
         $this->assertServedBy(HilosAgentType::HILOS_USER, (string)$otherUser, $page);
         $otherHistory = self::revisionHistory($other[self::FIRST]);
         $otherDocuments = $otherHistory[LegalAgreementsProjector::SECTION]['documents'];
@@ -2540,7 +2534,7 @@ final class ChatProfilePageOwnerIntegrationTest extends ChatProfilePageOwnerEnvi
     }
 
     /**
-     * The first tab was answered as this person by their own agent, and joined to this person's groups alone.
+     * The first tab was answered as this person by their own agent, and joined to this person's account-deletion group alone.
      *
      * @param int $userId Person the tab is signed in as
      * @param string $name Their name
@@ -2550,12 +2544,12 @@ final class ChatProfilePageOwnerIntegrationTest extends ChatProfilePageOwnerEnvi
         $frames = $this->takeFrames();
         self::assertSame([self::FIRST], array_keys($frames));
         self::assertSame([$userId, $name], self::personIn($frames[self::FIRST]));
-        self::assertSame([self::FIRST => [SecondFactorGroup::forUser($userId), AccountDeletionGroup::forUser($userId)]], $this->joins);
+        self::assertSame([self::FIRST => [AccountDeletionGroup::forUser($userId)]], $this->joins);
         $this->assertServedBy(HilosAgentType::HILOS_USER, (string)$userId);
     }
 
     /**
-     * The first tab was answered on Sessions by this person's agent, joined to their second-factor group alone.
+     * The first tab was answered on Sessions by this person's agent without emitting a worker-side group join.
      *
      * @param int $userId Person the tab is signed in as
      * @param string $name Their name
@@ -2567,7 +2561,7 @@ final class ChatProfilePageOwnerIntegrationTest extends ChatProfilePageOwnerEnvi
         self::assertSame([self::FIRST], array_keys($frames));
         self::assertSame([$userId, $name], self::personIn($frames[self::FIRST], ProfileSessionsPage::PAGE));
         self::assertSame([$sessionId], array_keys(self::durableSessionsById($frames[self::FIRST])));
-        self::assertSame([self::FIRST => [SecondFactorGroup::forUser($userId)]], $this->joins);
+        self::assertSame([], $this->joins);
         $this->assertServedBy(HilosAgentType::HILOS_USER, (string)$userId, ProfileSessionsPage::PAGE);
     }
 

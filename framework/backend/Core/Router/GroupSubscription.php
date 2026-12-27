@@ -15,6 +15,8 @@ final readonly class GroupSubscription
      * @param ?BrowserDeliveryTarget $target Exact locally owned address, absent in a legacy mirror
      * @param ?string $groupOperationId Exact join order that admitted this record
      * @param ?int $paramsRevision Sequence of the last parameter change, when updated since joining
+     * @param ?string $pageScope Page key this membership is bound to, absent for independent groups
+     * @param ?string $pageOpeningId Exact socket opening token this membership is bound to, absent for independent groups
      */
     public function __construct(
         public array $params,
@@ -22,6 +24,8 @@ final readonly class GroupSubscription
         public ?BrowserDeliveryTarget $target = null,
         public ?string $groupOperationId = null,
         public ?int $paramsRevision = null,
+        public ?string $pageScope = null,
+        public ?string $pageOpeningId = null,
     ) {
     }
 
@@ -32,6 +36,14 @@ final readonly class GroupSubscription
      */
     public function withMergedParams(array $params, int $paramsRevision): self
     {
-        return new self(array_merge($this->params, $params), $this->membershipGeneration, $this->target, $this->groupOperationId, $paramsRevision);
+        return new self(
+            array_merge($this->params, $params),
+            $this->membershipGeneration,
+            $this->target,
+            $this->groupOperationId,
+            $paramsRevision,
+            $this->pageScope,
+            $this->pageOpeningId,
+        );
     }
 }

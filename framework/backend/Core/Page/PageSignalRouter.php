@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Hilos\Core\Page;
 
+use Closure;
 use Hilos\API\Router\Exception\PageSubscriptionMismatchException;
 use Hilos\API\Router\Exception\PageSubscriptionNotFoundException;
 use Hilos\Auth\Impersonation\ImpersonationAccountAccess;
@@ -55,6 +56,7 @@ use Hilos\Core\Router\AgentSignalData;
 use Hilos\Core\Router\DTO\ActionPayloadDTO;
 use Hilos\Core\Router\DTO\PageSubscriptionProofAction;
 use Hilos\Core\Router\DTO\ActionReplyDTO;
+use Hilos\Core\Router\PageSubscription;
 use Hilos\Core\Router\SignalDataInterface;
 use Hilos\Core\Router\SignalName;
 use Hilos\Core\Router\SignalSource;
@@ -922,10 +924,10 @@ class PageSignalRouter
                 return;
             }
 
+            $subscription = Hilos::$sr?->pageSubscription($data->acceptKey);
             try {
                 $params = new PageRouteParams($this->mergedSubscriptionParams($data));
-                $previous = Hilos::$sr?->pageSubscription($data->acceptKey);
-                $previousParams = $previous?->params ?? [];
+                $previousParams = $subscription?->params ?? [];
                 PageAccessGate::assert($pageInstance::class, $data->acceptKey);
                 Hilos::$browser?->assertSubscriptionAccess($page, $data->acceptKey, $params);
                 $pageInstance->onUpdateSubscription($data->acceptKey, $params);
@@ -954,12 +956,16 @@ class PageSignalRouter
                 Logger::error(
                     "Page update subscription error: page={$page}, httpCode={$e->httpCode}, error={$e->errorCode}, message={$e->getMessage()}",
                 );
-                $this->sendSubscriptionError(
-                    $pageInstance->getAgent()->getAgentSignalSource(),
-                    $page,
+                $this->withOpeningAuthority(
                     $data->acceptKey,
-                    $e->httpCode,
-                    $e->errorCode,
+                    $subscription,
+                    fn () => $this->sendSubscriptionError(
+                        $pageInstance->getAgent()->getAgentSignalSource(),
+                        $page,
+                        $data->acceptKey,
+                        $e->httpCode,
+                        $e->errorCode,
+                    ),
                 );
             } catch (PageSubscriptionException $e) {
                 $this->releaseUnservedConnection($pageInstance, $data->acceptKey);
@@ -970,13 +976,17 @@ class PageSignalRouter
                     $mergedParams = $this->mergedSubscriptionParams($data);
                     if ($this->movesElsewhere($page, $mergedParams, $e)) {
                         Logger::info("Page moved: page={$page}, target={$e->targetPage}");
-                        $this->sendPageMoved(
-                            $pageInstance->getAgent()->getAgentSignalSource(),
-                            $page,
+                        $this->withOpeningAuthority(
                             $data->acceptKey,
-                            $mergedParams,
-                            $e->targetPage,
-                            $e->targetParams,
+                            $subscription,
+                            fn () => $this->sendPageMoved(
+                                $pageInstance->getAgent()->getAgentSignalSource(),
+                                $page,
+                                $data->acceptKey,
+                                $mergedParams,
+                                $e->targetPage,
+                                $e->targetParams,
+                            ),
                         );
 
                         return;
@@ -986,12 +996,16 @@ class PageSignalRouter
                         "Page update subscription error: page={$page}, httpCode={$broken->httpCode}, error={$broken->errorCode}, "
                         . "message={$broken->getMessage()}",
                     );
-                    $this->sendSubscriptionError(
-                        $pageInstance->getAgent()->getAgentSignalSource(),
-                        $page,
+                    $this->withOpeningAuthority(
                         $data->acceptKey,
-                        $broken->httpCode,
-                        $broken->errorCode,
+                        $subscription,
+                        fn () => $this->sendSubscriptionError(
+                            $pageInstance->getAgent()->getAgentSignalSource(),
+                            $page,
+                            $data->acceptKey,
+                            $broken->httpCode,
+                            $broken->errorCode,
+                        ),
                     );
 
                     return;
@@ -999,27 +1013,83 @@ class PageSignalRouter
                 Logger::info(
                     "Page update subscription error: page={$page}, httpCode={$e->httpCode}, error={$e->errorCode}, message={$e->getMessage()}",
                 );
-                $this->sendSubscriptionError(
-                    $pageInstance->getAgent()->getAgentSignalSource(),
-                    $page,
+                $this->withOpeningAuthority(
                     $data->acceptKey,
-                    $e->httpCode,
-                    $e->errorCode,
+                    $subscription,
+                    fn () => $this->sendSubscriptionError(
+                        $pageInstance->getAgent()->getAgentSignalSource(),
+                        $page,
+                        $data->acceptKey,
+                        $e->httpCode,
+                        $e->errorCode,
+                    ),
                 );
             } catch (Throwable $e) {
                 $this->releaseUnservedConnection($pageInstance, $data->acceptKey);
                 Logger::error("Unexpected page update subscription error: page={$page}, exception={$e->getMessage()}");
-                $this->sendSubscriptionError(
-                    $pageInstance->getAgent()->getAgentSignalSource(),
-                    $page,
+                $this->withOpeningAuthority(
                     $data->acceptKey,
-                    HttpConstants::HTTP_INTERNAL_ERROR,
-                    'internal_error',
+                    $subscription,
+                    fn () => $this->sendSubscriptionError(
+                        $pageInstance->getAgent()->getAgentSignalSource(),
+                        $page,
+                        $data->acceptKey,
+                        HttpConstants::HTTP_INTERNAL_ERROR,
+                        'internal_error',
+                    ),
                 );
             }
         } finally {
             $this->completePageDelivery($data->acceptKey, $page !== '' ? $page : ($data->page ?? $page), $data->deliveryId);
         }
+    }
+
+    /**
+     * Runs a refusal or move reply under the original page opening's authority when available.
+     *
+     * Follows an in-place replacement of the same opening (such as parameter merges via
+     * updatePageSubscription() or a same-serving bindPageAgent()) so a refusal after an update
+     * still passes isPageAnswerCurrent(), while keeping the pre-update snapshot on a leave, page
+     * change, or new opening so the stale refusal is dropped instead of adopting it.
+     *
+     * @param string $acceptKey Connection receiving the refusal or move
+     * @param ?PageSubscription $subscription Page opening captured before the update ran
+     * @param Closure(): void $send Sends the subscription error or page moved frame
+     */
+    private function withOpeningAuthority(string $acceptKey, ?PageSubscription $subscription, Closure $send): void
+    {
+        $router = Hilos::$sr;
+        if ($router === null || $subscription === null) {
+            $send();
+            return;
+        }
+
+        $current = $router->pageSubscription($acceptKey);
+        $authority = $this->isSameOpeningSubscription($subscription, $current) ? $current : $subscription;
+        $router->withPageAnswerAuthority(
+            new PageSubscriptionContext($router, $acceptKey, $authority),
+            $send,
+            $authority->admittedIdentity ?? $subscription->admittedIdentity,
+        );
+    }
+
+    /**
+     * Reports whether the live mirror record still belongs to the exact opening captured before an update.
+     *
+     * @param PageSubscription $original Page opening captured before onUpdateSubscription() ran
+     * @param ?PageSubscription $current Live mirror record when the refusal or move is being sent
+     * @return bool True when $current is the same opening, updated in place by parameter merge or same-serving bind
+     */
+    private function isSameOpeningSubscription(PageSubscription $original, ?PageSubscription $current): bool
+    {
+        if ($current === null) {
+            return false;
+        }
+        if (!$original->isSamePageReturnRegistration($current) && !$original->isSameServingRegistration($current)) {
+            return false;
+        }
+
+        return $current->admittedIdentity === null || $current->admittedIdentity == $original->admittedIdentity;
     }
 
     /**

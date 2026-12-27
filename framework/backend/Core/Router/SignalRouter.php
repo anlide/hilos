@@ -98,6 +98,7 @@ use Hilos\Mcp\McpAddress;
 use Hilos\Mcp\McpOperationCatalog;
 use Hilos\Moderation\DTO\ModerationVerdictSignalData;
 use Hilos\Moderation\ModerationKind;
+use Hilos\Pages\AbstractHilosProfileSectionPage;
 use Hilos\Runtime\Exception\Actions\RtActionsStateCollectionNullException;
 use Hilos\Runtime\Exception\Rt\RtCollectionNotReadableException;
 use Hilos\Runtime\State\Item\HilosClusterNode;
@@ -856,27 +857,33 @@ class SignalRouter
             if ($answerPage !== null && !$this->isPageAnswerCurrent($signalData->targetAcceptKey)) {
                 return;
             }
-            $authority = $this->pageAnswerAuthority?->acceptKey === $signalData->targetAcceptKey
-                ? $this->pageAnswerAuthority : null;
-            $subscription = $this->pageAnswerSubscription($signalData->targetAcceptKey);
-            // Resume and resend keep the authority of the ordinary socket registration they captured.
-            $deliveryId = $subscription?->deliveryId
-                ?? ($authority instanceof PageSubscriptionContext ? $authority->subscription?->socketDeliveryId : null);
             $activeAttempt = $this->pageAnswerAttempt;
-            if ($answerPage !== null && $deliveryId !== null && ($subscription?->page === $answerPage
-                || ($subscription instanceof WebSocketPageSubscribeSignalDTO && $subscription->page === null
-                    && $signalData->data instanceof PageResponseSignalData && $activeAttempt?->acceptKey === $signalData->targetAcceptKey
-                    && $activeAttempt->isClaimed() && $activeAttempt->matchesPage($answerPage)))) {
-                $meta[WebSocketPageSubscribeSignalDTO::DELIVERY_ID] = $deliveryId;
-                $meta[WebSocketPageSubscribeSignalDTO::PAGE] = $answerPage;
-                if ($authority !== null && $this->pageAnswerIdentity !== null) {
-                    $meta += $this->pageAnswerIdentity->toMeta();
-                }
-            } elseif ($answerPage === null && $tableRegistration !== null) {
-                $deliveryId = $tableRegistration->deliveryId ?? $tableRegistration->socketDeliveryId;
-                if ($deliveryId !== null) {
+            if ($receivedMeta === null && $this->incomingWorkerSignal === null) {
+                $authority = $this->pageAnswerAuthority?->acceptKey === $signalData->targetAcceptKey
+                    ? $this->pageAnswerAuthority : null;
+                $subscription = $this->pageAnswerSubscription($signalData->targetAcceptKey);
+                // Resume and resend keep the authority of the ordinary socket registration they captured.
+                $deliveryId = $subscription?->deliveryId
+                    ?? ($authority instanceof PageSubscriptionContext ? $authority->subscription?->socketDeliveryId : null)
+                    ?? ($answerPage !== null && $tableRegistration?->page === $answerPage
+                        ? $tableRegistration->socketDeliveryId : null)
+                    ?? ($answerPage !== null && $standalonePageResponse?->subscription?->page === $answerPage
+                        ? $standalonePageResponse->subscription->socketDeliveryId : null);
+                if ($answerPage !== null && $deliveryId !== null && ($subscription?->page === $answerPage
+                    || ($subscription instanceof WebSocketPageSubscribeSignalDTO && $subscription->page === null
+                        && $signalData->data instanceof PageResponseSignalData && $activeAttempt?->acceptKey === $signalData->targetAcceptKey
+                        && $activeAttempt->isClaimed() && $activeAttempt->matchesPage($answerPage)))) {
                     $meta[WebSocketPageSubscribeSignalDTO::DELIVERY_ID] = $deliveryId;
-                    $meta[WebSocketPageSubscribeSignalDTO::PAGE] = $tableRegistration->page;
+                    $meta[WebSocketPageSubscribeSignalDTO::PAGE] = $answerPage;
+                    if ($authority !== null && $this->pageAnswerIdentity !== null) {
+                        $meta += $this->pageAnswerIdentity->toMeta();
+                    }
+                } elseif ($answerPage === null && $tableRegistration !== null) {
+                    $deliveryId = $tableRegistration->deliveryId ?? $tableRegistration->socketDeliveryId;
+                    if ($deliveryId !== null) {
+                        $meta[WebSocketPageSubscribeSignalDTO::DELIVERY_ID] = $deliveryId;
+                        $meta[WebSocketPageSubscribeSignalDTO::PAGE] = $tableRegistration->page;
+                    }
                 }
             }
             if (!$isDeliveryComplete && $activeAttempt !== null && $activeAttempt->acceptKey === $signalData->targetAcceptKey) {
@@ -2573,6 +2580,37 @@ class SignalRouter
     }
 
     /**
+     * Binds one local group membership to the connection's exact active page opening.
+     *
+     * @param BrowserDeliveryTarget $target Exact local socket address
+     * @param string $group Full group name to bind
+     * @param int $generation Confirmed identity generation of the socket
+     * @param string $page Active page identifier
+     * @param string $openingId Exact opening token of the active page subscription
+     */
+    public function subscribePageScopedLocalGroup(
+        BrowserDeliveryTarget $target,
+        string $group,
+        int $generation,
+        string $page,
+        string $openingId,
+    ): void {
+        $this->subscriptions->subscribePageScopedLocalGroup($target, $group, $generation, $page, $openingId);
+    }
+
+    /**
+     * Releases the page-scoped local group bound to one exact page opening.
+     *
+     * @param string $acceptKey Connection whose page opening failed or was refused
+     * @param string $page Page identifier of the failed opening
+     * @param string $openingId Exact opening token of the failed opening
+     */
+    public function leavePageScopedLocalGroup(string $acceptKey, string $page, string $openingId): void
+    {
+        $this->subscriptions->leavePageScopedGroupForOpening($acceptKey, $page, $openingId);
+    }
+
+    /**
      * @param BrowserDeliveryTarget $target Exact original socket address
      * @param string $family Declared family to clear
      * @param int $generation Current identity generation
@@ -4047,6 +4085,31 @@ class SignalRouter
     public function servesPage(string $page): bool
     {
         return isset($this->hilosClass()::getPageRoutes()[$page]);
+    }
+
+    /**
+     * Reports whether profile sections bind their second-factor group to the open page at the socket master.
+     *
+     * Projects that leave this disabled keep the worker-issued second-factor group join on profile subscribe.
+     *
+     * @return bool True when profile second-factor membership is owned by the page opening on the socket master
+     */
+    public function usesPageScopedProfileSecondFactor(): bool
+    {
+        return false;
+    }
+
+    /**
+     * Reports whether a registered page key belongs to the shared profile section hierarchy.
+     *
+     * @param string $page Page key from a subscription answer
+     * @return bool True when the registered page class extends AbstractHilosProfileSectionPage
+     */
+    public function isProfileSectionPage(string $page): bool
+    {
+        $pageClass = $this->hilosClass()::PAGES[$page] ?? null;
+
+        return is_string($pageClass) && is_subclass_of($pageClass, AbstractHilosProfileSectionPage::class);
     }
 
     /**

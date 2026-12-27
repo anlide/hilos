@@ -298,13 +298,15 @@ and date to build `legalAgreementTexts`. Revision history pairs the person's
 marks with the shared `legalRevisions` catalog. The history tab's live
 subscription routes its text and comparison requests to the serving agent.
 
-Both chat pages leave `LegalAgreementsGroup` unjoined and inherit the common
-second-factor subscription. `ChatBrowserContext::observesOwnPageChange()`
-watches applied `legalAcceptances` facts for the current subscribed owner,
-including facts naming that owner in the previous row, collection clears
-and facts with no named owner. `BrowserContext` re-sends one complete
-`page_response` per affected active tab in the flush. The owner reloads the
-acceptances when the change invalidates their completeness in memory.
+Both chat pages leave `LegalAgreementsGroup` unjoined while still inheriting
+the common `secondFactor` snapshot from `AbstractHilosProfileSectionPage`,
+with `SecondFactorGroup` bound to the admitted page opening on the socket
+master in chat. `ChatBrowserContext::observesOwnPageChange()` watches applied
+`legalAcceptances` facts for the current subscribed owner, including facts
+naming that owner in the previous row, collection clears and facts with no
+named owner. `BrowserContext` re-sends one complete `page_response` per
+affected active tab in the flush. The owner reloads the acceptances when the
+change invalidates their completeness in memory.
 
 In the other demos' `/profile/agreements`, the shared-agent path keeps
 `LegalAgreementsProjector::stateFor()` and `textsFor()` and joins

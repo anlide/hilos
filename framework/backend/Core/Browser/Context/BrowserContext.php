@@ -780,7 +780,7 @@ abstract class BrowserContext
             if (!Hilos::$sr->hasPageDeliveryFailure($acceptKey)) {
                 Logger::error("Browser window skipped a broken declaration: page={$page}, error={$e->getMessage()}");
             }
-            $this->tellPageDeliveryFailed($context, fromFanOut: false);
+            $this->tellPageDeliveryFailed($context);
 
             return false;
         }
@@ -2308,7 +2308,7 @@ abstract class BrowserContext
                 return [];
             }
             $contained = $this->containedRefusalFailure($page, $acceptKey, $failure);
-            $this->tellPageDeliveryFailed($context, fromFanOut: false);
+            $this->tellPageDeliveryFailed($context);
 
             return $contained;
         }
@@ -2322,7 +2322,7 @@ abstract class BrowserContext
             $acceptKey,
             new LogicException("Browser could not move a renamed page nobody serves here: page={$page}, acceptKey={$acceptKey}"),
         );
-        $this->tellPageDeliveryFailed($context, fromFanOut: false);
+        $this->tellPageDeliveryFailed($context);
 
         return $contained;
     }
@@ -3299,7 +3299,7 @@ abstract class BrowserContext
 
                 return [];
             }
-            $this->tellPageDeliveryFailed($resolved, $fromFanOut);
+            $this->tellPageDeliveryFailed($resolved);
 
             return [new ContainedFailure(
                 WorkerTickUnit::BROWSER_SUBSCRIPTION,
@@ -3317,7 +3317,7 @@ abstract class BrowserContext
             $router->markPageDeliveryFailure($acceptKey);
         } elseif ($outcome === PageResendOutcome::Unserved) {
             Logger::error("Browser could not re-send a page nobody serves here: page={$page}, acceptKey={$acceptKey}");
-            $this->tellPageDeliveryFailed($resolved, $fromFanOut);
+            $this->tellPageDeliveryFailed($resolved);
         }
 
         return [];
@@ -3340,9 +3340,8 @@ abstract class BrowserContext
      * if the answer is canceled, both are dropped with it.
      *
      * @param PageSubscriptionContext $context Original address receiving the error
-     * @param bool $fromFanOut Whether to retain the original address until worker drain
      */
-    private function tellPageDeliveryFailed(PageSubscriptionContext $context, bool $fromFanOut = true): void
+    private function tellPageDeliveryFailed(PageSubscriptionContext $context): void
     {
         if (!$context->isCurrent()) {
             return;
@@ -3384,7 +3383,7 @@ abstract class BrowserContext
                     errorCode: self::DELIVERY_FAILURE_CODE,
                 ),
                 $acceptKey,
-                $fromFanOut || $payer !== null ? $context : null,
+                $context,
                 behind: $payer,
             );
         } catch (InvalidArgumentException $e) {

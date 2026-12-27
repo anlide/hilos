@@ -79,6 +79,7 @@ final class ProfileHeadPageTest extends IntegrationTestCase
         ProfilePage::class,
         ProfileSignInPage::class,
         ProfileSessionsPage::class,
+        ProfileSecurityPage::class,
         ProfileAgreementsPage::class,
         ProfileAgreementsHistoryPage::class,
         ProfileDataPage::class,
@@ -92,6 +93,7 @@ final class ProfileHeadPageTest extends IntegrationTestCase
     private array $joins = [];
     private ?GroupSocketFixture $socket = null;
     private bool $commonJoinPrecededHook = false;
+    private bool $hookRanAfterResponse = false;
 
     /** The existing Chat harness owns the handler and DB claims; this case adds its personal-factor fixture. */
     protected function setUp(): void
@@ -168,9 +170,8 @@ final class ProfileHeadPageTest extends IntegrationTestCase
         $items = $payload->lists[HilosProfileIdentitiesBrowserList::LIST][PagePayload::items];
         self::assertCount(1, $items);
         self::assertSame([$this->identityId], array_column($items[0][PagePayload::slots][HilosDbContext::identities], Identity::id));
-        self::assertSame(SecondFactorGroup::forUser($this->userId),
-            $this->socket->router->groupSubscriptionName(self::ACCEPT_KEY, SecondFactorGroup::NAME));
-        self::assertSame(1, count(array_keys($this->joins, SecondFactorGroup::forUser($this->userId), true)));
+        self::assertNull($this->socket->router->groupSubscriptionName(self::ACCEPT_KEY, SecondFactorGroup::NAME));
+        self::assertNotContains(SecondFactorGroup::forUser($this->userId), $this->joins);
         self::assertNotContains(SecondFactorGroup::forUser($this->foreignUserId), $this->joins);
         self::assertArrayHasKey(PageCatalogConstants::WIRE_PAGE_LABEL, $data);
         self::assertArrayHasKey(PageCatalogConstants::WIRE_PAGE_BREADCRUMB, $data);
@@ -265,30 +266,47 @@ final class ProfileHeadPageTest extends IntegrationTestCase
         self::assertSame(['items' => []], $payload->lists['projectList']);
         self::assertArrayHasKey(HilosProfileIdentitiesBrowserList::LIST, $payload->lists);
         self::assertSame(['projectTable' => ['rows' => []]], $payload->tables);
+        self::assertSame([], $this->joins);
+        self::assertNull($this->socket->router->groupSubscriptionName(self::ACCEPT_KEY, SecondFactorGroup::NAME));
+        self::assertTrue($this->hookRanAfterResponse);
+        self::assertFalse($this->commonJoinPrecededHook);
+
+        $legacyPayload = $this->subscribe($page, new SignalRouter());
+        self::assertSame(SecondFactorStateProjector::stateFor($this->userId)->toArray(), $legacyPayload->data[$page::SECOND_FACTOR_SECTION]);
+        self::assertSame('project body', $legacyPayload->data['project']);
+        self::assertTrue($this->hookRanAfterResponse);
         self::assertTrue($this->commonJoinPrecededHook);
-        self::assertSame(1, count(array_keys($this->joins, SecondFactorGroup::forUser($this->userId), true)));
+        self::assertSame([SecondFactorGroup::forUser($this->userId)], $this->joins);
+        self::assertSame(
+            SecondFactorGroup::forUser($this->userId),
+            $this->socket->router->groupSubscriptionName(self::ACCEPT_KEY, SecondFactorGroup::NAME),
+        );
     }
 
     /**
      * @param AbstractPage $page Real section or project-hook fixture
+     * @param ?SignalRouter $router Router to subscribe under; defaults to ChatSignalRouter
      * @return PagePayload The single complete page answer
      */
-    private function subscribe(AbstractPage $page): PagePayload
+    private function subscribe(AbstractPage $page, ?SignalRouter $router = null): PagePayload
     {
         $this->socket->open(self::ACCEPT_KEY);
-        Hilos::$sr = new ChatSignalRouter();
+        Hilos::$sr = $router ?? new ChatSignalRouter();
         Hilos::$sr->subscribeToPage($page::PAGE, new WebSocketPageSubscribeSignalDTO(self::ACCEPT_KEY, $page::PAGE));
         ExecutionContext::run(new ExecutionFrame(acceptKey: self::ACCEPT_KEY), function () use ($page): void {
             $page->onSubscribe(self::ACCEPT_KEY, new PageRouteParams(['userId' => (string)$this->foreignUserId]));
         });
         $answers = [];
         $this->joins = [];
+        $this->commonJoinPrecededHook = false;
+        $this->hookRanAfterResponse = false;
         while (($signal = Hilos::$sr->getNextQueuedSignal()) !== null) {
             if ($signal instanceof GroupOperationDispatch) {
                 self::assertSame(self::ACCEPT_KEY, $signal->acceptKey);
                 self::assertSame(ConnectionOrderResult::Applied, $this->socket->apply($signal)->groupResult);
                 $this->joins[] = $signal->operation->group;
             } elseif ($signal->signalName->getName() === ProfileHeadProjectHookPage::AFTER_RESPONSE) {
+                $this->hookRanAfterResponse = count($answers) === 1;
                 $this->commonJoinPrecededHook = $this->socket->router->groupSubscriptionName(self::ACCEPT_KEY, SecondFactorGroup::NAME)
                     === SecondFactorGroup::forUser($this->userId);
             } elseif ($signal->signalName->getName() === SignalTypeConstants::PAGE_RESPONSE) {

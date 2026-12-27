@@ -102,6 +102,9 @@ abstract class AbstractHilosProfileSectionPage extends AbstractPage
     /**
      * Joins the common live source before running the section's own after-response work.
      *
+     * When the router binds profile second-factor membership to the page opening at the socket master,
+     * the worker-side group join is skipped while the section's own after-response hook still runs.
+     *
      * @param string $acceptKey Subscribing connection
      * @param PageRouteParams $params Parameters passed to the section's after-response hook
      * @throws InvalidArgumentException When the group join cannot be named
@@ -114,7 +117,9 @@ abstract class AbstractHilosProfileSectionPage extends AbstractPage
             return;
         }
 
-        SecondFactorGroup::join($acceptKey, $userId, $this->getAgentSignalSource());
+        if (Hilos::$sr?->usesPageScopedProfileSecondFactor() !== true) {
+            SecondFactorGroup::join($acceptKey, $userId, $this->getAgentSignalSource());
+        }
         $this->onProfileSubscribeAfterResponse($acceptKey, $params);
     }
 

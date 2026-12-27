@@ -18,6 +18,7 @@ use Hilos\API\Router\Exception\PageSubscriptionMismatchException;
 use Hilos\API\Router\Exception\PageSubscriptionNotFoundException;
 use Hilos\API\Router\HttpRouter;
 use Hilos\AdminViewMode\AdminViewModeStartup;
+use Hilos\Auth\SecondFactor\SecondFactorGroup;
 use Hilos\Auth\Session\SessionCookieName;
 use Hilos\Auth\WebAuthn\WebAuthnRelatedOriginsHandler;
 use Hilos\Backup\BackupSchedule;
@@ -148,6 +149,8 @@ use Hilos\Core\Page\DTO\PageAccessReassessConnectionsSignalData;
 use Hilos\Core\Page\DTO\PageAccessReassessSessionSignalData;
 use Hilos\Core\Page\DTO\PageAccessReassessUserSignalData;
 use Hilos\Core\Page\DTO\PageActionErrorSignalData;
+use Hilos\Core\Page\DTO\PageMovedSignalData;
+use Hilos\Core\Page\DTO\PageResponseSignalData;
 use Hilos\Core\Page\DTO\PageResubscribeSignalData;
 use Hilos\Core\Page\DTO\PageSubscriptionErrorSignalData;
 use Hilos\Core\Page\PageAccessReassessment;
@@ -179,6 +182,7 @@ use Hilos\Core\Source\SourceChange;
 use Hilos\Core\Source\Interest\SourceReaderMap;
 use Hilos\Core\Topology\AgentHttpRouteRegistry;
 use Hilos\Files\Upload\UploadMemoryMaster;
+use Hilos\Pages\AbstractHilosProfileSectionPage;
 use Hilos\Socket\WebSocket\Delivery\DeliveryCleanup;
 use Hilos\Socket\WebSocket\Delivery\DeliverySettingsMirror;
 use Hilos\Socket\WebSocket\Delivery\DeliveryFrame;
@@ -12917,6 +12921,7 @@ abstract class DaemonManager extends BaseManager implements
                 try {
                     $scoped = $admission->deliveryId === null ? $frame->withPageScope($opening) : $frame;
                     if ($client->admitDeliveryFrame($scoped) !== BrowserDeliveryAdmission::Ended) {
+                        Hilos::$sr?->leavePageScopedLocalGroup($client->acceptKey, $admission->page, $opening);
                         $this->releaseRefusedPageHandoff($dispatch, $client);
                     }
                     break;
@@ -13442,7 +13447,7 @@ abstract class DaemonManager extends BaseManager implements
             signalName: new SignalName(SignalConstants::SUBSCRIPTION_PAGE_ERROR),
             signalData: $error,
         );
-        if ($data->deliveryId !== null && $errorCode === self::SUBSCRIPTION_NODE_UNREACHABLE_CODE) {
+        if ($data->deliveryId !== null) {
             Hilos::$sr->withPageAnswerAuthority(
                 new WebSocketPageSubscribeSignalDTO($data->acceptKey, $page, deliveryId: $data->deliveryId), $queueError,
             );
@@ -16376,12 +16381,16 @@ abstract class DaemonManager extends BaseManager implements
                 return;
             }
             $frame = $message;
+            $rerouteOpeningPage = null;
+            $rerouteOpeningId = null;
             if ($source instanceof PageRerouteRefusalSource) {
                 $registration = $source->currentRegistration($client->acceptKey);
                 if ($registration?->socketDeliveryId === null
                     || !$client->isCurrentPageSubscription($registration->page, $registration->socketDeliveryId)) {
                     return;
                 }
+                $rerouteOpeningPage = $registration->page;
+                $rerouteOpeningId = $registration->socketDeliveryId;
                 $frame = $message->withPageScope($registration->socketDeliveryId, $source);
             }
             if ($destination?->subscription instanceof GroupSubscription && $destination->subscription->target !== null) {
@@ -16403,6 +16412,10 @@ abstract class DaemonManager extends BaseManager implements
                         }
                         return;
                     }
+                } elseif ($this->isPageScopedSecondFactorSignal($signal)) {
+                    if ($client->admitDeliveryFrame($frame) === BrowserDeliveryAdmission::Ended) {
+                        return;
+                    }
                 } else {
                     $client->sendDeliveryFrame($frame);
                 }
@@ -16419,9 +16432,93 @@ abstract class DaemonManager extends BaseManager implements
                 $source->admitError();
             }
             if ($dispatch !== null) {
+                $this->applyPageScopedSecondFactorOutcome($target, $client, $dispatch, $rerouteOpeningPage, $rerouteOpeningId);
                 $this->releaseRefusedPageHandoff($dispatch, $client);
             }
             return;
+        }
+    }
+
+    /**
+     * Reports whether a signal may bind or release a page-scoped profile second-factor group.
+     *
+     * @param ?SignalDTO $signal Candidate signal about to enter a socket queue
+     * @return bool True when the router uses page-scoped profile second-factor membership and the signal carries a page answer or refusal
+     */
+    private function isPageScopedSecondFactorSignal(?SignalDTO $signal): bool
+    {
+        if (Hilos::$sr?->usesPageScopedProfileSecondFactor() !== true
+            || $signal === null
+            || $signal->signalType->getType() !== SignalTypeConstants::WS_USER
+            || !$signal->data instanceof WebSocketSignalData) {
+            return false;
+        }
+
+        $inner = $signal->data->data;
+
+        return $inner instanceof PageResponseSignalData
+            || $inner instanceof PageSubscriptionErrorSignalData
+            || $inner instanceof PageMovedSignalData;
+    }
+
+    /**
+     * Binds or releases the page-scoped profile second-factor group after an exact socket admits a page outcome.
+     *
+     * @param BrowserDeliveryTarget $target Exact socket target that admitted the frame
+     * @param WebSocketClient $client Live socket holding the page opening
+     * @param SignalDispatch $dispatch Dispatch carrying the admitted page answer or refusal
+     * @param ?string $rerouteOpeningPage Exact page captured by a reroute refusal source, if any
+     * @param ?string $rerouteOpeningId Exact opening token captured by a reroute refusal source, if any
+     */
+    private function applyPageScopedSecondFactorOutcome(
+        BrowserDeliveryTarget $target,
+        WebSocketClient $client,
+        SignalDispatch $dispatch,
+        ?string $rerouteOpeningPage = null,
+        ?string $rerouteOpeningId = null,
+    ): void {
+        $router = Hilos::$sr;
+        $signal = $dispatch->getSignal();
+        if ($router === null || !$router->usesPageScopedProfileSecondFactor()
+            || $signal === null || $signal->signalType->getType() !== SignalTypeConstants::WS_USER
+            || !$signal->data instanceof WebSocketSignalData
+            || $signal->data->targetAcceptKey !== $client->acceptKey) {
+            return;
+        }
+
+        $inner = $signal->data->data;
+        if ($inner instanceof PageResponseSignalData) {
+            if ($signal->signalName->getName() !== SignalTypeConstants::PAGE_RESPONSE) {
+                return;
+            }
+            $page = $signal->meta[WebSocketPageSubscribeSignalDTO::PAGE] ?? null;
+            $deliveryId = $signal->meta[WebSocketPageSubscribeSignalDTO::DELIVERY_ID] ?? null;
+            if (!is_string($page) || $page === '' || !is_string($deliveryId) || $deliveryId === ''
+                || $page !== $inner->pageKey
+                || !$router->isProfileSectionPage($page)
+                || !is_array($inner->payload->data[AbstractHilosProfileSectionPage::SECOND_FACTOR_SECTION] ?? null)) {
+                return;
+            }
+            $identity = PageHandoffIdentity::fromMeta($signal->meta);
+            if (!$client->isCurrentPageSubscription($page, $deliveryId) || !$client->hasCurrentPageDeliveryIdentity($identity)) {
+                return;
+            }
+            $confirmed = $this->readConfirmedLocalGroupIdentity($target, $identity);
+            if ($confirmed === null) {
+                return;
+            }
+            [$userId, $generation] = $confirmed;
+            $router->subscribePageScopedLocalGroup($target, SecondFactorGroup::forUser($userId), $generation, $page, $deliveryId);
+            return;
+        }
+
+        if ($inner instanceof PageSubscriptionErrorSignalData || $inner instanceof PageMovedSignalData) {
+            $page = $rerouteOpeningPage ?? ($signal->meta[WebSocketPageSubscribeSignalDTO::PAGE] ?? null);
+            $openingId = $rerouteOpeningId ?? ($signal->meta[WebSocketPageSubscribeSignalDTO::DELIVERY_ID] ?? null);
+            if (!is_string($page) || $page === '' || !is_string($openingId) || $openingId === '' || $page !== $inner->page) {
+                return;
+            }
+            $router->leavePageScopedLocalGroup($client->acceptKey, $page, $openingId);
         }
     }
 

@@ -1529,6 +1529,7 @@ final class ChatTopologyRegistryTest extends TestCase
                 ProfileSessionsPage::PAGE,
                 DaemonEnvPage::PAGE,
                 DaemonEnvOrphansPage::PAGE,
+                ProfileSecurityPage::PAGE,
                 ProfileAgreementsPage::PAGE,
                 ProfileAgreementsHistoryPage::PAGE,
                 ProfileDataPage::PAGE,
@@ -1540,6 +1541,7 @@ final class ChatTopologyRegistryTest extends TestCase
             ProfilePage::PAGE,
             ProfileSignInPage::PAGE,
             ProfileSessionsPage::PAGE,
+            ProfileSecurityPage::PAGE,
             ProfileAgreementsPage::PAGE,
             ProfileAgreementsHistoryPage::PAGE,
             ProfileDataPage::PAGE,
@@ -1555,6 +1557,8 @@ final class ChatTopologyRegistryTest extends TestCase
         $this->assertSame([], ProfileDataPage::READS_RT);
         $this->assertSame([], ProfileSessionsPage::ACTIONS);
         $this->assertSame([], ProfileSessionsPage::SIGNALS);
+        $this->assertSame([], ProfileSecurityPage::ACTIONS);
+        $this->assertSame([], ProfileSecurityPage::SIGNALS);
         $this->assertSame([], ProfileAgreementsPage::ACTIONS);
         $this->assertSame([], ProfileAgreementsPage::SIGNALS);
         $this->assertSame([], ProfileDataPage::ACTIONS);

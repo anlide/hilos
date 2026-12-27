@@ -39,6 +39,7 @@ use Hilos\Runtime\Snapshot\RtWorkBudget;
 use Hilos\Runtime\State\Item\HilosClusterNode as StateHilosClusterNode;
 use Hilos\Runtime\State\Item\HilosConnection as StateHilosConnection;
 use Hilos\Runtime\Stream\RtSyncStreamSnapshot;
+use Hilos\Runtime\View\Item\HilosSessionConnection as ViewHilosSessionConnection;
 use Hilos\Socket\Client\WorkerClient;
 use Hilos\Socket\WebSocket\DTO\WebSocketGroupSubscribeSignalDTO;
 use Hilos\Socket\WebSocket\DTO\WebSocketGroupUnsubscribeSignalDTO;
@@ -964,6 +965,63 @@ trait DaemonGroupOperationsTrait
     }
 
     /**
+     * Reads the authenticated person and membership generation from a confirmed connection row.
+     *
+     * @param BrowserDeliveryTarget $target Exact local socket address
+     * @param ?PageHandoffIdentity $expectedIdentity Identity carried by an identity-routed answer, when present
+     * @return ?array{int, int} Authenticated user id and confirmed membership generation, absent while unconfirmed or anonymous
+     */
+    private function readConfirmedLocalGroupIdentity(
+        BrowserDeliveryTarget $target,
+        ?PageHandoffIdentity $expectedIdentity = null,
+    ): ?array {
+        if ($target->getClient() === null) {
+            return null;
+        }
+        $acceptKey = $target->acceptKey;
+        $connections = Hilos::$rt?->connectionsRegistry();
+        $collection = $connections?->getCollectionName();
+        $confirmation = $this->rtCopyConfirmation();
+        if ($collection === null || !$confirmation->isRead($collection) || $confirmation->isAwaited($collection)
+            || RtStaleness::staleSince($collection, $acceptKey) !== null) {
+            return null;
+        }
+        try {
+            $connection = $connections[$acceptKey] ?? null;
+        } catch (RtCollectionNotReadableException | RtActionsStateCollectionNullException) {
+            return null;
+        }
+        if ($connection === null) {
+            return null;
+        }
+        $userId = $connection->userId;
+        if ($userId === null || $userId <= 0) {
+            return null;
+        }
+        if ($expectedIdentity !== null) {
+            if ($expectedIdentity->collectionKey !== $collection || $expectedIdentity->userId !== $userId) {
+                return null;
+            }
+            $sessionId = $connection instanceof ViewHilosSessionConnection ? $connection->sessionId : null;
+            if ($expectedIdentity->sessionId !== $sessionId) {
+                return null;
+            }
+        }
+        if (Hilos::$browser !== null) {
+            $browserIdentity = Hilos::$browser->connectionIdentity($acceptKey);
+            if ($browserIdentity->pending || $browserIdentity->userId !== $userId) {
+                return null;
+            }
+        }
+        $generation = $connection->membershipGeneration;
+        if (Hilos::$sr?->observeLocalGroupGeneration($target, $generation) !== $generation) {
+            return null;
+        }
+
+        return [$userId, $generation];
+    }
+
+    /**
      * @param BrowserDeliveryTarget $target Exact local address captured for this join
      * @param GroupJoinSignalData $join Admitted membership at a named identity generation
      */
@@ -1056,6 +1114,11 @@ trait DaemonGroupOperationsTrait
      */
     private function isCurrentGroupDelivery(BrowserDeliveryTarget $target, GroupSubscription $subscription): bool
     {
+        if ($subscription->pageScope !== null
+            && ($subscription->pageOpeningId === null
+                || $target->getClient()?->isCurrentPageSubscription($subscription->pageScope, $subscription->pageOpeningId) !== true)) {
+            return false;
+        }
         $generation = $this->currentLocalGroupGeneration($target);
         if ($subscription->target !== null) {
             return $subscription->target === $target && $subscription->membershipGeneration === $generation;
