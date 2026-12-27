@@ -5,7 +5,6 @@ declare(strict_types=1);
 namespace Hilos\Tests\Integration;
 
 use Closure;
-use Hilos\Auth\AccountOperation\AccountMergeAccess;
 use Hilos\Auth\AccountOperation\AccountMergeAdmission;
 use Hilos\Auth\AccountOperation\AccountMergeChoice;
 use Hilos\Auth\AccountOperation\AccountMergeDuty;

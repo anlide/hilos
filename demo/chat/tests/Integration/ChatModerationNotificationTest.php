@@ -6,8 +6,6 @@ namespace Demo\Chat\Tests\Integration;
 
 use Demo\Chat\Agents\ChatAgent;
 use Demo\Chat\Constants\ChatNotificationType;
-use Demo\Chat\Files\ChatAttachmentUploadTarget;
-use Demo\Chat\Constants\ChatSignalConstants;
 use Demo\Chat\Constants\ConnectionRuntimeConstants;
 use Demo\Chat\Core\Router\ChatSignalRouter;
 use Hilos\Constants\HilosSignalConstants;

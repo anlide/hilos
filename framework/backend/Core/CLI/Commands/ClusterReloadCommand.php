@@ -6,7 +6,6 @@ namespace Hilos\Core\CLI\Commands;
 
 use Hilos\Cluster\ClusterCommandConstants;
 use Hilos\Constants\CliCommands;
-use Hilos\Constants\CommandConstants;
 use Hilos\Constants\ExitCode;
 use Hilos\Environment\Exception\EnvException;
 

@@ -31,7 +31,6 @@ use Hilos\Database\Actions\Item\DbActions as ItemDbActions;
 use Hilos\Database\Context\HilosDbContext;
 use Hilos\Database\Filter\ColumnFilter;
 use Hilos\Database\Filter\FilterOperator;
-use Hilos\Database\Object\FilteredCollection;
 use Hilos\Database\Object\Item\Object_;
 use Hilos\Database\Object\Objects;
 use Hilos\Database\View\Collection\DbCollection;

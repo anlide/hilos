@@ -222,7 +222,7 @@ class HttpRouter
             $sessionToken,
             (string)$method,
             (string)$path,
-            is_array($route['params'] ?? null) ? $route['params'] : null,
+            null,
             $userAgent,
             $acceptLanguage,
             $clientIp,

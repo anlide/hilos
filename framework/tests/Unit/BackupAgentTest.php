@@ -37,7 +37,6 @@ use Hilos\Backup\Ship\BackupShipCommand;
 use Hilos\Backup\Ship\BackupShipEncryption;
 use Hilos\Backup\Ship\BackupShipTarget;
 use Hilos\Backup\Ship\LocalBackupShipper;
-use Hilos\Constants\CliCommands;
 use Hilos\Constants\EnvConstants;
 use Hilos\Constants\ExitCode;
 use Hilos\Constants\HilosSignalConstants;

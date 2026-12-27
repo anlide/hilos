@@ -11,7 +11,6 @@ use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\Core\Table\DTO\TableQueryDTO;
 use Hilos\Core\Table\DTO\TableSortDTO;
 use Hilos\Core\Table\DTO\TableSortOrderDTO;
-use Hilos\Core\Table\TableConstants;
 use Hilos\Database\ChangeLog\Section\ChangeLogReadCollection;
 use Hilos\Database\ChangeLog\Section\ChangeLogTableOwner;
 use Hilos\Database\ChangeLog\Section\ChangeLogTableSummary;

@@ -49,7 +49,6 @@ use Hilos\Core\TruthSource\TruthSourceRegistry;
 use Hilos\Database\Context\HilosDbContext;
 use Hilos\Database\Database;
 use Hilos\Hilos;
-use Hilos\HilosException;
 use Hilos\I18n\DTO\LocaleFormats;
 use Hilos\I18n\MeasurementSystem;
 use Hilos\I18n\Weekday;

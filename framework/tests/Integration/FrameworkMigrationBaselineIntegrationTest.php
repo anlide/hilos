@@ -11,7 +11,6 @@ use Hilos\Database\ChangeLog\ChangeLogDatabase;
 use Hilos\Database\Database;
 use Hilos\Database\DatabaseConnectionDefaults;
 use Hilos\Database\DatabaseException;
-use Hilos\Database\Entity\Item\Entity;
 use Hilos\Database\Migration;
 use Hilos\Database\Migration\FrameworkMigrationCatalog;
 use Hilos\Database\Migration\FrameworkMigrationInstaller;

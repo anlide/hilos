@@ -62,8 +62,6 @@ use Hilos\Socket\WebSocket\DTO\WebSocketPageSubscribeSignalDTO;
 use Hilos\Tables\Legal\HilosLegalAcceptanceTableRow;
 use Hilos\Tables\Legal\HilosLegalCheckTableRow;
 use Hilos\Tables\Legal\HilosLegalDocumentTableRow;
-use Hilos\Tables\Legal\HilosLegalRevisionTableRow;
-use Hilos\Tables\Legal\HilosLegalRevisionsTable;
 use Hilos\Tables\Legal\HilosLegalSettingsTableRow;
 use Hilos\TruthSource\RtTruthSourceRegistry;
 use JsonException;

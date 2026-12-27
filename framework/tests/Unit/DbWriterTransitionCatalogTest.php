@@ -8,7 +8,6 @@ use Composer\Autoload\ClassLoader;
 use Demo\Chat\Agents\Hilos\NotificationsLibraryAgent;
 use Demo\Chat\Agents\Hilos\SessionsLibraryAgent;
 use Demo\Chat\Agents\Hilos\UserAgent;
-use Demo\Chat\Agents\Hilos\UsersLibraryAgent;
 use Demo\Chat\Hilos as ChatHilos;
 use Hilos\Auth\Library\AbstractSessionsLibraryAgent;
 use Hilos\Auth\Library\AbstractUsersLibraryAgent;

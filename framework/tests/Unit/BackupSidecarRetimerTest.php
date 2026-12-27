@@ -5,7 +5,6 @@ declare(strict_types=1);
 namespace Hilos\Tests\Unit;
 
 use DateTimeImmutable;
-use Hilos\Backup\BackupConstants;
 use Hilos\Backup\BackupCreator;
 use Hilos\Backup\BackupJournalArchiveFileStatus;
 use Hilos\Backup\BackupJournalArchiveMeta;

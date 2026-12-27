@@ -4,9 +4,7 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Integration;
 
-use Hilos\Auth\AccountOperation\AccountMergeChoice;
 use Hilos\Auth\AccountOperation\AccountOperationCircle;
-use Hilos\Auth\AccountOperation\AccountOperationOutcome;
 use Hilos\Database\Entity\Item\AccountOperation as EntityAccountOperation;
 use Hilos\Database\Entity\Item\AccountOperationAssignment as EntityAccountOperationAssignment;
 use Hilos\Database\Entity\Item\AccountOperationResult as EntityAccountOperationResult;
@@ -15,7 +13,6 @@ use Hilos\Database\Entity\Item\UserMerge as EntityUserMerge;
 use Hilos\Database\Object\Item\AccountOperation as ObjectAccountOperation;
 use Hilos\Database\Object\Item\AccountOperationAssignment as ObjectAccountOperationAssignment;
 use Hilos\Database\Object\Item\AccountOperationResult as ObjectAccountOperationResult;
-use Hilos\Database\View\Item\AccountOperation;
 use Hilos\Users\AccountMergeAvailabilityResolver;
 use Hilos\Users\AccountMergeSourceChange;
 use Hilos\Core\Browser\DTO\BrowserPageSignalData;

@@ -4,7 +4,6 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Unit;
 
-use Generator;
 use Hilos\Cluster\ClientSignalSink;
 use Hilos\Cluster\Connections\ClusterClientLocation;
 use Hilos\Cluster\Connections\ConnectionOrderResult;

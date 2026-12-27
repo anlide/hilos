@@ -61,7 +61,6 @@ use Hilos\Pages\Legal\DTO\HilosLegalAcceptanceFiltersSignalData;
 use Hilos\Pages\Legal\LegalAdminAudience;
 use Hilos\Socket\WebSocket\DTO\WebSocketPageSubscribeSignalDTO;
 use Hilos\Tables\Legal\HilosLegalAcceptanceTableRow;
-use Hilos\Tables\Legal\HilosLegalRevisionsTable;
 use Hilos\TruthSource\RtTruthSourceRegistry;
 use ReflectionMethod;
 

@@ -23,7 +23,6 @@ use Hilos\AdminViewMode\HiddenValue;
 use Hilos\Auth\OAuth\OAuthSettingsCatalog;
 use Hilos\Constants\HilosSignalConstants;
 use Hilos\Constants\SignalTypeConstants;
-use Hilos\Core\Browser\DTO\BrowserPageSignalData;
 use Hilos\Core\Execution\ExecutionContext;
 use Hilos\Core\Execution\ExecutionFrame;
 use Hilos\Core\Page\AbstractPage;

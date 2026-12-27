@@ -80,7 +80,6 @@ use mysqli;
 use mysqli_sql_exception;
 use PHPUnit\Framework\Attributes\DataProvider;
 use ReflectionProperty;
-use Throwable;
 
 /**
  * Integration coverage for the restore engine against the live test database.

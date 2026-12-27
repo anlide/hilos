@@ -12,7 +12,6 @@ use Hilos\Database\Context\DbContext;
 use Hilos\Database\Context\HilosDbContext;
 use Hilos\Database\Entity\Collection\EntityCollection;
 use Hilos\Database\Entity\Item\Entity;
-use Hilos\Database\Exception\CollectionNotFoundException;
 use Hilos\Database\Object\Collection\ObjectCollection;
 use Hilos\Database\Object\FilteredCollection;
 use Hilos\Database\Object\Item\Object_;

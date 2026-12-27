@@ -5,7 +5,6 @@ declare(strict_types=1);
 namespace Hilos\Tests\Unit;
 
 use Closure;
-use Hilos\Core\Page\DTO\PagePayload;
 use Hilos\Core\Table\DTO\TableQueryDTO;
 
 use Hilos\Cluster\ClusterContext;

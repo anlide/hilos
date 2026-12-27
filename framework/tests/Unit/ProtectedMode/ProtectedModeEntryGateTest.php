@@ -24,7 +24,6 @@ use Hilos\ProtectedMode\ProtectedModeSwitch;
 use Hilos\Runtime\State\Item\ProtectedModeRuntime;
 use PHPUnit\Framework\TestCase;
 use ReflectionProperty;
-use Socket;
 use WeakReference;
 
 /**

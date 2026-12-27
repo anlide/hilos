@@ -6,7 +6,6 @@ namespace Demo\Chat\Tests\Integration;
 
 use DateTimeImmutable;
 use DateTimeZone;
-use Demo\Chat\Hilos;
 use Demo\Chat\Moderation\ChatModerationKindKey;
 use Hilos\Backup\Anonymization\LiveSchemaReader;
 use Hilos\Constants\TimeConstants;

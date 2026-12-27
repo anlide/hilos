@@ -36,7 +36,6 @@ use Hilos\Auth\AccountOperation\AccountOperationOwnerAddress;
 use Hilos\Auth\AccountOperation\AccountOperationOutcome;
 use Hilos\Constants\HilosAgentType;
 use Hilos\Database\Identity\PasswordFate;
-use Hilos\Database\View\Item\AccountOperation;
 use Hilos\Database\View\Item\AccountOperationAssignment;
 use Hilos\Auth\AccountOperation\AccountMergeDuty;
 use Hilos\Auth\AccountOperation\AccountMergeStage;

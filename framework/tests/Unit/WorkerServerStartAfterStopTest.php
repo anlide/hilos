@@ -25,7 +25,6 @@ use Hilos\Cluster\Placement\ClusterPlacement;
 use Hilos\Cluster\Peer\DTO\RtClaimRefusal;
 use Hilos\Cluster\Peer\DTO\PeerStopAgentDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlaceAgentDTO;
-use Hilos\Cluster\Peer\DTO\PeerAgentStatusDTO;
 use Hilos\Cluster\Peer\Topic\MembershipLeadership;
 use Hilos\Cluster\Placement\AgentLocationKind;
 use Hilos\Cluster\Placement\PlacementRecord;

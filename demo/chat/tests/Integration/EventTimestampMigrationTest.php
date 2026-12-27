@@ -5,10 +5,8 @@ declare(strict_types=1);
 namespace Demo\Chat\Tests\Integration;
 
 use Demo\Chat\Constants\ChatEventType;
-use Demo\Chat\Hilos;
 use Hilos\Database\Database;
 use Hilos\Database\Migration;
-use Hilos\Database\Schema\Schema;
 
 /** DDL stays outside rollback scopes; the migration level and every pre-existing moment are restored in finally. */
 final class EventTimestampMigrationTest extends ChatMigrationTestCase

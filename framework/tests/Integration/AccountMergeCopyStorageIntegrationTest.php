@@ -42,7 +42,6 @@ use Hilos\Database\DatabaseException;
 use Hilos\Database\DatabaseNames;
 use Hilos\Database\Entity\Item\AccountMergeCopy as EntityAccountMergeCopy;
 use Hilos\Database\Identity\PasswordFate;
-use Hilos\Database\View\Item\AccountMergeCopy;
 use Hilos\Database\View\Item\AccountOperationAssignment;
 use Hilos\Database\View\Item\AccountOperationResult;
 use Hilos\Hilos;

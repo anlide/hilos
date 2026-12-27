@@ -4,7 +4,6 @@ declare(strict_types=1);
 
 namespace Demo\Chat\Tests\Integration;
 
-use Demo\Chat\Agents\Hilos\NotificationsLibraryAgent;
 use Demo\Chat\Hilos;
 use Demo\Chat\Notification\ChatDeliveryChannelRegistry;
 use Hilos\Auth\SecurityNotice\SecurityNotificationType;

@@ -8,7 +8,6 @@ use Hilos\Constants\HilosAgentType;
 use Hilos\Constants\SignalTypeConstants;
 use Hilos\Core\Agent\AbstractAgent;
 use Hilos\Core\Agent\Config\AgentRegistryKey;
-use Hilos\Core\Agent\Daemon\AbstractAgentDaemon;
 use Hilos\Core\Feature\HilosFeature;
 use Hilos\Core\Page\AbstractPage;
 use Hilos\Core\Router\AgentSignalData;

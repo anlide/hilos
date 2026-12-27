@@ -8,7 +8,6 @@ use Hilos\Tests\Unit\Cluster\Placement\PlacementTopicsFixture;
 use Hilos\Cluster\Peer\Topic\HostedAgentsPicture;
 use Hilos\Core\Agent\Daemon\AgentStartSink;
 use Closure;
-use Generator;
 use Hilos\Cluster\ClusterContext;
 use Hilos\Cluster\Consensus\ClusterConsensusConfig;
 use Hilos\Cluster\Consensus\ClusterCoordinator;

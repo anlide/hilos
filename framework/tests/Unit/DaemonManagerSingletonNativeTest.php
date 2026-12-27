@@ -26,7 +26,6 @@ use Hilos\Core\Daemon\ContainedFailure;
 use Hilos\Core\Daemon\DaemonManager;
 use Hilos\Core\Daemon\Master\MasterFailureUnit;
 use Hilos\Core\EventLoop\EventLoop;
-use Hilos\Core\EventLoop\EventLoopTimer;
 use Hilos\Core\Feature\HilosFeature;
 use Hilos\Core\Router\DTO\SignalDTO;
 use Hilos\Core\Router\SignalName;

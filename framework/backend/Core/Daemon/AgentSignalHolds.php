@@ -9,7 +9,6 @@ use Hilos\Cluster\Peer\Request\PeerRequestReply;
 use Hilos\Cluster\Peer\Session\PeerNodeSession;
 use Generator;
 use Hilos\Cluster\Placement\PlacementRecovery;
-use Hilos\Constants\SignalTypeConstants;
 use Hilos\Core\Exception\LogicException;
 use Hilos\Socket\WebSocket\Delivery\DeliveryCleanup;
 use Throwable;

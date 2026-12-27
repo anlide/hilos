@@ -7,7 +7,6 @@ namespace Demo\Chat\Tests\Integration;
 use Closure;
 use DateTimeImmutable;
 use Demo\Chat\Agents\Hilos\DemoHilosChangeLogArchiverAgent;
-use Demo\Chat\Database\ChatDbContext;
 use Demo\Chat\Database\Database;
 use Demo\Chat\Hilos;
 use Demo\Chat\Moderation\ChatModerationKindKey;

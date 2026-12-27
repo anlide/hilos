@@ -16,7 +16,6 @@ use Hilos\Contacts\ContactsMoveDirection;
 use Hilos\Contacts\ContactsSettingsCatalog;
 use Hilos\Contacts\ContactType;
 use Hilos\Contacts\DTO\ContactsBlockMoveSignalData;
-use Hilos\Contacts\DTO\ContactsContactMoveSignalData;
 use Hilos\Contacts\Library\ContactsLibraryAgent;
 use Hilos\Core\Action\DTO\HandoverAnswerSignalData;
 use Hilos\Core\Agent\AbstractAgent;

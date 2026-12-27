@@ -6,7 +6,6 @@ namespace Hilos\Tests\Unit;
 
 use Hilos\Tests\Fixtures\SignalDispatcherFixture;
 use Closure;
-use Generator;
 use Hilos\Core\Agent\Daemon\AgentDaemonInterface;
 use Hilos\Core\Agent\Daemon\AgentManagerDaemon;
 use Hilos\Core\Agent\Exception\AgentDaemonCreationFailedException;

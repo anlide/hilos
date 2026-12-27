@@ -6,7 +6,6 @@ namespace Hilos\Core\Daemon;
 
 use Hilos\Core\EventLoop\Exception\EventLoopException;
 use Hilos\Socket\Client\CommandClient;
-use Hilos\Socket\Server\CommandServer;
 
 /**
  * AbandonedCommandSink - master-side seam the command channel reports a departed caller on.
