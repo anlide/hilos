@@ -1,16 +1,9 @@
-// The Angular peer of vue/src/admin/security/HilosSecurityOauthPage.test.ts:
-// the return-address edit modal on the shared row-edit helper (HIL-1134): it
-// holds the address row in focus, reloads a pristine modal when the address
-// changes elsewhere and says so, shows the conflict chrome without Merge on a
-// changed one and answers Keep mine / Take theirs, locks save as "Deleted" when
-// the row goes, and asks before discarding a changed draft. The ↺ resets the
-// address only through a confirm dialog (HIL-1147). In the admin view mode a
-// viewer sees the hidden mark in place of the address and of the modal's
-// input, with Save and Reset disabled; an admin on the node keeps both.
+// The Angular peer of the Vue and React OAuth page tests: Return address is
+// read-only, follows the server row and a replaced context, and hides only a
+// value the server marked hidden. Provider configuration links remain available.
 import { TestBed, type ComponentFixture } from '@angular/core/testing'
 import {
   ActionLifecycle,
-  HILOS_VIEW_MODE_STRIP_TEXT_ID,
   HilosPages,
   ScopeManager,
   bindAdminAccess,
@@ -30,7 +23,6 @@ import type { HilosSecurityOauthContext } from '@hilos/core/admin/security'
 import { createTableWindowServer } from '@hilos/core/testing'
 
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { registerOauthRedirectResetCases } from '../../test-support/oauthResetConfirmationCases.js'
 
 import { HilosSecurityOauthPage } from '../src/admin/security/HilosSecurityOauthPage.js'
 import { HILOS_ROUTER } from '../src/hilosRouterToken.js'
@@ -72,44 +64,31 @@ function router(resolveSecrets = true): HilosRouter {
 function redirectSlot(
   value: unknown,
   source?: string,
-  defaultValue: unknown = '',
-  defaultSource: 'env' | 'default' = 'default',
-  defaultSetState = defaultValue !== '',
 ): Record<string, unknown> {
   return {
     value,
     source: source ?? (value === '' ? 'default' : 'db'),
     setState: value !== '',
-    defaultValue,
-    defaultSource,
-    defaultSetState,
+    defaultValue: '',
+    defaultSource: 'default',
+    defaultSetState: false,
   }
 }
 
-function seededContext(initial: unknown): {
+function seededContext(
+  initial: unknown,
+  fallback: Record<string, unknown> = {},
+): {
   context: HilosSecurityOauthContext
-  pushUpdate: (
-    value: unknown,
-    source?: string,
-    defaultValue?: unknown,
-    defaultSource?: 'env' | 'default',
-    defaultSetState?: boolean,
-  ) => void
-  pushRemove: () => void
-  answer: (outcome: 'success' | 'fail', requestId?: string) => void
-  sent: Array<{
-    action: string
-    payload: Record<string, unknown>
-    requestId?: string
-  }>
+  pushUpdate: (value: unknown, source?: string) => void
+  sent: Array<{ action: string; payload: Record<string, unknown> }>
   focus: string[]
 } {
-  let rows = [redirectSlot(initial)]
+  let rows = [{ ...redirectSlot(initial), ...fallback }]
   const focus: string[] = []
   const scopes = new ScopeManager()
   scopes.openPage(HilosPages.SECURITY_OAUTH)
   const deltaListeners = new Set<(signal: { data: unknown }) => void>()
-  // The window server answers every window request with the rows standing then.
   const windows = createTableWindowServer({
     page: HilosPages.SECURITY_OAUTH,
     tables: {
@@ -181,35 +160,14 @@ function seededContext(initial: unknown): {
       return windows.connection.on(event, listener)
     },
   }
-  const sent: Array<{
-    action: string
-    payload: Record<string, unknown>
-    requestId?: string
-  }> = []
-  const replyListeners = new Map<
-    string,
-    Set<(signal: Record<string, unknown>) => void>
-  >()
+  const sent: Array<{ action: string; payload: Record<string, unknown> }> = []
   const actions = new ActionLifecycle({
-    sendAction: (
-      action: string,
-      payload: Record<string, unknown>,
-      requestId?: string,
-    ) => {
-      sent.push({ action, payload, requestId })
+    sendAction: (action: string, payload: Record<string, unknown>) => {
+      sent.push({ action, payload })
 
       return true
     },
-    on: (
-      event: string,
-      listener: (signal: Record<string, unknown>) => void,
-    ) => {
-      const listeners = replyListeners.get(event) ?? new Set()
-      listeners.add(listener)
-      replyListeners.set(event, listeners)
-
-      return () => listeners.delete(listener)
-    },
+    on: () => () => {},
   } as unknown as ConstructorParameters<typeof ActionLifecycle>[0])
 
   return {
@@ -219,44 +177,13 @@ function seededContext(initial: unknown): {
       scopes,
       actions,
     },
-    pushUpdate(
-      value: unknown,
-      source?: string,
-      defaultValue?: unknown,
-      defaultSource?: 'env' | 'default',
-      defaultSetState?: boolean,
-    ): void {
-      rows = [
-        redirectSlot(
-          value,
-          source,
-          defaultValue,
-          defaultSource,
-          defaultSetState,
-        ),
-      ]
+    pushUpdate(value: unknown, source?: string): void {
+      rows = [redirectSlot(value, source)]
       pushDelta({
         kind: 'row_updated',
         rowKey: ROW_KEY,
         row: { rowKey: ROW_KEY, slots: { redirect: rows[0] } },
       })
-    },
-    pushRemove(): void {
-      rows = []
-      pushDelta({ kind: 'row_removed', rowKey: ROW_KEY, reason: 'deleted' })
-    },
-    // Answer the named action (or the latest), the way the server replies to it.
-    answer(outcome: 'success' | 'fail', requestId?: string): void {
-      const last = sent[sent.length - 1]
-      const event = outcome === 'success' ? 'actionSuccess' : 'actionError'
-      for (const listener of replyListeners.get(event) ?? []) {
-        listener({
-          kind: event,
-          action: last?.action,
-          requestId: requestId ?? last?.requestId,
-          reason: 'The address refused the reset.',
-        })
-      }
     },
     sent,
     focus,
@@ -272,443 +199,115 @@ function el(
   )
 }
 
-function valueInput(fixture: ComponentFixture<unknown>): HTMLInputElement {
-  return el(fixture, 'hilos-oauth-redirect-input') as HTMLInputElement
-}
-
-function saveButton(fixture: ComponentFixture<unknown>): HTMLButtonElement {
-  return el(fixture, 'hilos-oauth-redirect-save') as HTMLButtonElement
-}
-
-function notice(fixture: ComponentFixture<unknown>): HTMLElement | null {
-  return el(fixture, 'hilos-oauth-redirect-edit-notice')
-}
-
-function typeDraft(fixture: ComponentFixture<unknown>, text: string): void {
-  const input = valueInput(fixture)
-  input.value = text
-  input.dispatchEvent(new Event('input', { bubbles: true }))
-  fixture.detectChanges()
-}
-
-/** Mount the page and open the modal on the seeded address. */
-function openModal(
+function mountPage(
   context: HilosSecurityOauthContext,
+  nav = router(),
 ): ComponentFixture<HilosSecurityOauthPage> {
   TestBed.configureTestingModule({
-    providers: [{ provide: HILOS_ROUTER, useValue: router() }],
+    providers: [{ provide: HILOS_ROUTER, useValue: nav }],
   })
   const fixture = TestBed.createComponent(HilosSecurityOauthPage)
   fixture.componentRef.setInput('context', context)
-  fixture.detectChanges()
-  el(fixture, 'hilos-oauth-redirect-edit')?.click()
   fixture.detectChanges()
 
   return fixture
 }
 
-describe('HilosSecurityOauthPage return-address modal', () => {
-  it('opens on the live value with save locked and the message line empty', () => {
-    const { context } = seededContext('https://a.example/cb')
-    const fixture = openModal(context)
+/** The Return address card, found by its stable value hook. */
+function addressCard(fixture: ComponentFixture<unknown>): HTMLElement {
+  return (fixture.nativeElement as HTMLElement).querySelector(
+    'section[aria-labelledby="hilos-oauth-redirect-heading"]',
+  )!
+}
 
-    expect(valueInput(fixture).value).toBe('https://a.example/cb')
-    expect(saveButton(fixture).disabled).toBe(true)
-    expect(notice(fixture)).toBeNull()
-    expect(el(fixture, 'hilos-oauth-redirect-edit-notice-idle')).not.toBeNull()
-  })
+/** The place in the card that shows the address, hidden mark or `Not set`. */
+function addressValue(fixture: ComponentFixture<unknown>): HTMLElement {
+  return el(fixture, 'hilos-oauth-redirect-value')!
+}
 
-  it('sends nothing on Enter while a conflict stands', () => {
-    const { context, pushUpdate, sent } = seededContext('https://a.example/cb')
-    const fixture = openModal(context)
-    typeDraft(fixture, 'https://mine.example/cb')
-    pushUpdate('https://b.example/cb')
-    fixture.detectChanges()
+function expectReadOnlyAddress(
+  fixture: ComponentFixture<unknown>,
+  sent: readonly { action: string; payload: Record<string, unknown> }[],
+  focus: readonly string[],
+): void {
+  const root = fixture.nativeElement as HTMLElement
+  const windows =
+    'dialog, [role="dialog"], [role="alertdialog"], [data-id="hilos-oauth-redirect-edit"], [data-id="hilos-oauth-redirect-reset"], [data-id="hilos-oauth-redirect-input"]'
+  expect(
+    addressCard(fixture).querySelectorAll(
+      'button, [role="button"], form, input, textarea, select, [contenteditable]',
+    ),
+  ).toHaveLength(0)
+  expect(root.querySelector(windows)).toBeNull()
+  expect(document.body.querySelector(windows)).toBeNull()
+  expect(sent).toEqual([])
+  expect(focus).toEqual([])
+}
 
-    valueInput(fixture).form?.dispatchEvent(
-      new Event('submit', { cancelable: true }),
-    )
-    fixture.detectChanges()
-
-    expect(sent).toHaveLength(0)
-    expect(el(fixture, 'conflict-badge')).not.toBeNull()
-  })
-
-  it('reloads a pristine edit when the address changes elsewhere and says so', () => {
-    const { context, pushUpdate } = seededContext('https://a.example/cb')
-    const fixture = openModal(context)
-
-    pushUpdate('https://b.example/cb')
-    fixture.detectChanges()
-
-    expect(valueInput(fixture).value).toBe('https://b.example/cb')
-    expect(el(fixture, 'conflict-badge')).toBeNull()
-    expect(notice(fixture)?.textContent).toContain('Updated just now')
-    expect(saveButton(fixture).disabled).toBe(true)
-  })
-
-  it('surfaces a conflict on a changed edit, without Merge, and Keep mine sends mine', () => {
-    const { context, pushUpdate, sent } = seededContext('https://a.example/cb')
-    const fixture = openModal(context)
-    typeDraft(fixture, 'https://mine.example/cb')
-
-    pushUpdate('')
-    fixture.detectChanges()
-
-    expect(el(fixture, 'conflict-badge')).not.toBeNull()
-    expect(notice(fixture)?.textContent).toContain('Changed elsewhere to "—"')
-    expect(el(fixture, 'conflict-merge')).toBeNull()
-    expect(saveButton(fixture).disabled).toBe(true)
-
-    el(fixture, 'conflict-accept-mine')?.click()
-    fixture.detectChanges()
-    expect(el(fixture, 'conflict-badge')).toBeNull()
-    expect(saveButton(fixture).disabled).toBe(false)
-
-    saveButton(fixture).click()
-    fixture.detectChanges()
-    expect(sent).toHaveLength(1)
-    expect(sent[0]?.action).toBe('security_oauth_redirect_set')
-    expect(sent[0]?.payload).toMatchObject({ value: 'https://mine.example/cb' })
-  })
-
-  it('Take theirs puts the live value in, says so, and locks save', () => {
-    const { context, pushUpdate } = seededContext('https://a.example/cb')
-    const fixture = openModal(context)
-    typeDraft(fixture, 'https://mine.example/cb')
-    pushUpdate('https://b.example/cb')
-    fixture.detectChanges()
-
-    el(fixture, 'conflict-accept-theirs')?.click()
-    fixture.detectChanges()
-
-    expect(valueInput(fixture).value).toBe('https://b.example/cb')
-    expect(notice(fixture)?.textContent).toContain('Updated just now')
-    expect(saveButton(fixture).disabled).toBe(true)
-  })
-
-  it('locks save as Deleted and keeps the draft when the row goes under the modal', () => {
-    const { context, pushRemove } = seededContext('https://a.example/cb')
-    const fixture = openModal(context)
-    typeDraft(fixture, 'https://mine.example/cb')
-    pushRemove()
-    fixture.detectChanges()
-
-    expect(notice(fixture)?.textContent).toContain('Deleted elsewhere')
-    expect(saveButton(fixture).disabled).toBe(true)
-    expect(saveButton(fixture).textContent?.trim()).toBe('Deleted')
-    expect(valueInput(fixture).value).toBe('https://mine.example/cb')
-  })
-
-  it('takes the row into focus on open, lets it go on close, and asks before discarding a changed draft', () => {
-    const { context, focus } = seededContext('https://a.example/cb')
-    const fixture = openModal(context)
-    expect(focus).toEqual([ROW_KEY])
-    typeDraft(fixture, 'https://mine.example/cb')
-
-    el(fixture, 'modal-close')?.click()
-    fixture.detectChanges()
-    expect(el(fixture, 'modal-confirm-discard')).not.toBeNull()
-
-    el(fixture, 'modal-confirm-discard')?.click()
-    fixture.detectChanges()
-    expect(el(fixture, 'modal')).toBeNull()
-    expect(focus).toEqual([ROW_KEY, ''])
-  })
-
-  it('sends the address trimmed of the spaces at its edges', () => {
-    const { context, sent } = seededContext('https://a.example/cb')
-    const fixture = openModal(context)
-    typeDraft(fixture, '  https://mine.example/cb  ')
-    saveButton(fixture).click()
-    fixture.detectChanges()
-    expect(sent).toHaveLength(1)
-    expect(sent[0]?.payload).toMatchObject({ value: 'https://mine.example/cb' })
-  })
-
-  it('closes a pristine edit on Save without a request', () => {
-    const { context, sent } = seededContext('https://a.example/cb')
-    const fixture = openModal(context)
-
-    valueInput(fixture).form?.dispatchEvent(
-      new Event('submit', { cancelable: true }),
-    )
-    fixture.detectChanges()
-
-    expect(sent).toHaveLength(0)
-    expect(el(fixture, 'modal')).toBeNull()
-  })
-
-  it('holds the edit and its draft through a refusal, then closes on success', async () => {
-    const world = seededContext('https://a.example/cb')
-    const fixture = openModal(world.context)
-    typeDraft(fixture, 'https://mine.example/cb')
-    const field = valueInput(fixture)
-    const modal = el(fixture, 'modal')!
-
-    saveButton(fixture).click()
-    fixture.detectChanges()
-
-    const close = el(fixture, 'modal-close') as HTMLButtonElement
-    const cancel = Array.from(
-      modal.querySelectorAll<HTMLButtonElement>('button'),
-    ).find((button) => button.textContent?.trim() === 'Cancel')!
-    expect(world.sent).toHaveLength(1)
-    expect(field.matches(':disabled')).toBe(true)
-    expect(valueInput(fixture)).toBe(field)
-    expect(field.value).toBe('https://mine.example/cb')
-    expect(close.disabled).toBe(true)
-    expect(cancel.disabled).toBe(true)
-
-    close.click()
-    cancel.click()
-    modal.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))
-    modal.click()
-    fixture.detectChanges()
-    expect(el(fixture, 'modal')).toBe(modal)
-    expect(el(fixture, 'modal-confirm')).toBeNull()
-
-    world.answer('fail')
-    await new Promise((resolve) => setTimeout(resolve, 0))
-    fixture.detectChanges()
-    expect(el(fixture, 'modal')).toBe(modal)
-    expect(valueInput(fixture)).toBe(field)
-    expect(field.value).toBe('https://mine.example/cb')
-    expect(field.matches(':disabled')).toBe(false)
-    expect(close.disabled).toBe(false)
-    expect(cancel.disabled).toBe(false)
-    expect(el(fixture, 'modal-confirm')).toBeNull()
-
-    saveButton(fixture).click()
-    fixture.detectChanges()
-    expect(world.sent).toHaveLength(2)
-    world.answer('success')
-    await new Promise((resolve) => setTimeout(resolve, 0))
-    fixture.detectChanges()
-    expect(el(fixture, 'modal')).toBeNull()
-  })
-})
-
-describe('HilosSecurityOauthPage return-address reset dialog', () => {
-  function mountPage(
-    context: HilosSecurityOauthContext,
-  ): ComponentFixture<HilosSecurityOauthPage> {
-    TestBed.configureTestingModule({
-      providers: [{ provide: HILOS_ROUTER, useValue: router() }],
+describe('HilosSecurityOauthPage return address', () => {
+  it('displays the effective database URL and its source, not the fallback', () => {
+    const address = 'https://app.example:8443/sign-in/return'
+    const seeded = seededContext(address, {
+      defaultValue: 'https://fallback.example/auth/callback',
+      defaultSource: 'env',
+      defaultSetState: true,
     })
-    const fixture = TestBed.createComponent(HilosSecurityOauthPage)
-    fixture.componentRef.setInput('context', context)
-    fixture.detectChanges()
+    const fixture = mountPage(seeded.context)
 
-    return fixture
-  }
-
-  function openReset(
-    context: HilosSecurityOauthContext,
-  ): ComponentFixture<HilosSecurityOauthPage> {
-    const fixture = mountPage(context)
-    el(fixture, 'hilos-oauth-redirect-reset')?.click()
-    fixture.detectChanges()
-
-    return fixture
-  }
-
-  function confirmButton(
-    fixture: ComponentFixture<unknown>,
-  ): HTMLButtonElement {
-    return el(
-      fixture,
-      'hilos-oauth-redirect-reset-confirm',
-    ) as HTMLButtonElement
-  }
-
-  function cancelButton(root: HTMLElement): HTMLButtonElement {
-    return Array.from(
-      root.querySelectorAll<HTMLButtonElement>('[data-id="modal"] button'),
-    ).find(
-      (button) => button.textContent?.trim() === 'Cancel',
-    ) as HTMLButtonElement
-  }
-
-  /** Answer the action and let the page take the reply. */
-  async function reply(
-    fixture: ComponentFixture<unknown>,
-    answer: (outcome: 'success' | 'fail') => void,
-    outcome: 'success' | 'fail',
-  ): Promise<void> {
-    answer(outcome)
-    await new Promise((resolve) => setTimeout(resolve, 0))
-    fixture.detectChanges()
-  }
-
-  registerOauthRedirectResetCases({ expect, it, vi }, async (initial) => {
-    const backend = seededContext(initial)
-    const fixture = mountPage(backend.context)
-    return {
-      root: fixture.nativeElement as HTMLElement,
-      async run(operation) {
-        operation()
-        await Promise.resolve()
-        await Promise.resolve()
-        fixture.detectChanges()
-      },
-      typeDraft: (value) => typeDraft(fixture, value),
-      async replaceContext(value) {
-        const next = seededContext(value)
-        fixture.componentRef.setInput('context', next.context)
-        fixture.detectChanges()
-        return next.focus
-      },
-      focus: backend.focus,
-      sent: backend.sent,
-      pushUpdate: backend.pushUpdate,
-      answer: (outcome, requestId) => backend.answer(outcome, requestId),
-      leave: () => backend.context.scopes.openPage(HilosPages.SECURITY),
-      revisit: () => backend.context.scopes.openPage(HilosPages.SECURITY_OAUTH),
-    }
+    expect(addressValue(fixture).textContent?.trim()).toBe(address)
+    expect(addressCard(fixture).textContent).toContain('Set in admin')
+    expect(addressCard(fixture).textContent).not.toContain('From env')
+    expectReadOnlyAddress(fixture, seeded.sent, seeded.focus)
   })
 
-  it('opens on ↺ with the row in focus and sends nothing', () => {
-    const { context, sent, focus } = seededContext('https://a.example/cb')
-    const fixture = openReset(context)
-    const reset = el(fixture, 'hilos-oauth-redirect-reset')
+  it('follows changes to the effective value and source, including an empty address', () => {
+    const seeded = seededContext('https://app.example/db-return')
+    const fixture = mountPage(seeded.context)
 
-    expect(reset?.getAttribute('title')).toBe('Reset to default')
-    expect(reset?.getAttribute('aria-label')).toBe('Reset to default')
-
-    expect(el(fixture, 'modal')?.textContent).toContain(
-      'Reset · Return address',
+    expect(addressValue(fixture).textContent?.trim()).toBe(
+      'https://app.example/db-return',
     )
-    expect(focus).toEqual([ROW_KEY])
-    expect(sent).toEqual([])
+    expect(addressCard(fixture).textContent).toContain('Set in admin')
+
+    const envAddress = 'https://app.example/env-return'
+    seeded.pushUpdate(envAddress, 'env')
+    fixture.detectChanges()
+
+    expect(addressValue(fixture).textContent?.trim()).toBe(envAddress)
+    expect(addressCard(fixture).textContent).toContain('From env')
+    expect(addressCard(fixture).textContent).not.toContain('Set in admin')
+    expectReadOnlyAddress(fixture, seeded.sent, seeded.focus)
+
+    seeded.pushUpdate('')
+    fixture.detectChanges()
+
+    expect(addressValue(fixture).textContent?.trim()).toBe('Not set')
+    expect(addressCard(fixture).textContent).toContain('Default')
+    expect(addressCard(fixture).textContent).not.toContain('From env')
+    expectReadOnlyAddress(fixture, seeded.sent, seeded.focus)
   })
 
-  it('shows the address now and where it goes back to', () => {
-    const { context } = seededContext('https://a.example/cb')
-    const fixture = openReset(context)
+  it('reads the new context and ignores late address updates from the old context', () => {
+    const old = seededContext('https://old.example/auth/callback')
+    const nextAddress = 'https://new.example/auth/callback'
+    const next = seededContext(nextAddress)
+    const fixture = mountPage(old.context)
 
-    expect(
-      el(fixture, 'hilos-oauth-redirect-reset-now')?.textContent?.trim(),
-    ).toBe('https://a.example/cb')
-    expect(
-      el(fixture, 'hilos-oauth-redirect-reset-default')
-        ?.textContent?.replace(/\s+/g, ' ')
-        .trim(),
-    ).toBe('— Default')
-  })
-
-  it('shows the resolved address and source and follows live fallback updates', () => {
-    const { context, pushUpdate } = seededContext('https://a.example/cb')
-    pushUpdate(
-      'https://a.example/cb',
-      'db',
-      'https://env.example/cb',
-      'env',
-      true,
+    expect(addressValue(fixture).textContent?.trim()).toBe(
+      'https://old.example/auth/callback',
     )
-    const fixture = openReset(context)
+    expectReadOnlyAddress(fixture, old.sent, old.focus)
 
-    expect(
-      el(fixture, 'hilos-oauth-redirect-reset-default')
-        ?.textContent?.replace(/\s+/g, ' ')
-        .trim(),
-    ).toBe('https://env.example/cb From env')
+    fixture.componentRef.setInput('context', next.context)
+    fixture.detectChanges()
+    expect(addressValue(fixture).textContent?.trim()).toBe(nextAddress)
 
-    pushUpdate('https://a.example/cb', 'db', '', 'default', false)
+    old.pushUpdate('https://late.example/auth/callback', 'env')
     fixture.detectChanges()
 
-    expect(
-      el(fixture, 'hilos-oauth-redirect-reset-default')
-        ?.textContent?.replace(/\s+/g, ' ')
-        .trim(),
-    ).toBe('— Default')
-  })
-
-  it('keeps a hidden fallback hidden when its set state is empty', () => {
-    const { context, pushUpdate } = seededContext('https://a.example/cb')
-    pushUpdate(
-      'https://a.example/cb',
-      'db',
-      { _hidden: true },
-      'default',
-      false,
-    )
-    const fixture = openReset(context)
-
-    expect(
-      el(fixture, 'hilos-oauth-redirect-reset-default')?.querySelector(
-        '[data-id="hilos-hidden"]',
-      ),
-    ).not.toBeNull()
-  })
-
-  it('Reset sends the reset and closes on success, letting the row go', async () => {
-    const { context, sent, focus, answer } = seededContext(
-      'https://a.example/cb',
-    )
-    const fixture = openReset(context)
-
-    confirmButton(fixture).click()
-    fixture.detectChanges()
-    expect(sent.map(({ action, payload }) => ({ action, payload }))).toEqual([
-      { action: 'security_oauth_redirect_reset', payload: {} },
-    ])
-
-    await reply(fixture, answer, 'success')
-    expect(el(fixture, 'modal')).toBeNull()
-    expect(focus).toEqual([ROW_KEY, ''])
-  })
-
-  it('Cancel sends nothing and lets the row go', () => {
-    const { context, sent, focus } = seededContext('https://a.example/cb')
-    const fixture = openReset(context)
-
-    cancelButton(fixture.nativeElement as HTMLElement).click()
-    fixture.detectChanges()
-
-    expect(el(fixture, 'modal')).toBeNull()
-    expect(sent).toEqual([])
-    expect(focus).toEqual([ROW_KEY, ''])
-  })
-
-  it('keeps the dialog open with the refusal on a failed reset', async () => {
-    const { context, answer } = seededContext('https://a.example/cb')
-    const fixture = openReset(context)
-
-    confirmButton(fixture).click()
-    fixture.detectChanges()
-    await reply(fixture, answer, 'fail')
-
-    expect(el(fixture, 'modal')).not.toBeNull()
-    expect(el(fixture, 'hilos-action-error')?.textContent).toContain(
-      'The address refused the reset.',
-    )
-  })
-
-  it('says a reset elsewhere and locks Reset', () => {
-    const { context, pushUpdate } = seededContext('https://a.example/cb')
-    const fixture = openReset(context)
-    expect(el(fixture, 'hilos-oauth-redirect-reset-gone')).toBeNull()
-
-    pushUpdate('https://env.example/cb', 'env')
-    fixture.detectChanges()
-
-    expect(
-      el(fixture, 'hilos-oauth-redirect-reset-gone')?.textContent?.trim(),
-    ).toBe('Already reset elsewhere.')
-    expect(
-      el(fixture, 'hilos-oauth-redirect-reset-now')?.textContent?.trim(),
-    ).toBe('https://env.example/cb')
-    expect(confirmButton(fixture).disabled).toBe(true)
-  })
-
-  it('locks ↺ while the address is not set in admin', () => {
-    const { context } = seededContext('')
-    const fixture = mountPage(context)
-
-    expect(
-      (el(fixture, 'hilos-oauth-redirect-reset') as HTMLButtonElement).disabled,
-    ).toBe(true)
+    expect(addressValue(fixture).textContent?.trim()).toBe(nextAddress)
+    expect(addressCard(fixture).textContent).toContain('Set in admin')
+    expectReadOnlyAddress(fixture, next.sent, next.focus)
   })
 })
 
@@ -756,115 +355,40 @@ describe('HilosSecurityOauthPage in the admin view mode', () => {
     }
   }
 
-  function mountPage(
-    context: HilosSecurityOauthContext,
-    nav = router(),
-  ): ComponentFixture<HilosSecurityOauthPage> {
-    TestBed.configureTestingModule({
-      providers: [{ provide: HILOS_ROUTER, useValue: nav }],
-    })
-    const fixture = TestBed.createComponent(HilosSecurityOauthPage)
-    fixture.componentRef.setInput('context', context)
-    fixture.detectChanges()
+  it('shows the server-provided hidden mark for a viewer without address controls', () => {
+    const seeded = seededContext({ _hidden: true })
+    bindSession(seeded.context.scopes).handshake(null, true)
+    const fixture = mountPage(seeded.context)
 
-    return fixture
-  }
-
-  function resetButton(fixture: ComponentFixture<unknown>): HTMLButtonElement {
-    return el(fixture, 'hilos-oauth-redirect-reset') as HTMLButtonElement
-  }
-
-  function confirmButton(
-    fixture: ComponentFixture<unknown>,
-  ): HTMLButtonElement {
-    return el(
-      fixture,
-      'hilos-oauth-redirect-reset-confirm',
-    ) as HTMLButtonElement
-  }
-
-  function cancelButton(
-    fixture: ComponentFixture<unknown>,
-  ): HTMLButtonElement | undefined {
-    return Array.from(
-      (
-        fixture.nativeElement as HTMLElement
-      ).querySelectorAll<HTMLButtonElement>('[data-id="modal"] button'),
-    ).find((button) => button.textContent?.trim() === 'Cancel')
-  }
-
-  it('a viewer opens return address edit, sees the hidden mark instead of an input, and closes via Cancel', () => {
-    const { context, sent } = seededContext({ _hidden: true })
-    bindSession(context.scopes).handshake(null, true)
-    const fixture = openModal(context)
-
-    expect(el(fixture, 'hilos-oauth-redirect-input')).toBeNull()
     expect(
-      el(fixture, 'modal')?.querySelector('[data-id="hilos-hidden"]'),
+      addressValue(fixture).querySelector('[data-id="hilos-hidden"]'),
     ).not.toBeNull()
-    expect(saveButton(fixture).disabled).toBe(true)
-
-    saveButton(fixture).click()
-    fixture.detectChanges()
-    expect(sent).toEqual([])
-
-    const cancel = cancelButton(fixture)
-    expect(cancel?.disabled).toBe(false)
-    cancel?.click()
-    fixture.detectChanges()
-
-    expect(el(fixture, 'modal')).toBeNull()
+    expectReadOnlyAddress(fixture, seeded.sent, seeded.focus)
   })
 
-  it('a viewer opens return address reset, finds confirm disabled, and closes via Cancel', () => {
-    const { context, sent } = seededContext({ _hidden: true })
-    bindSession(context.scopes).handshake(null, true)
-    const fixture = mountPage(context)
+  it('shows the full address read-only for an admin when view mode is enabled', () => {
+    const address = 'https://admin.example:8443/auth/callback'
+    const seeded = seededContext(address)
+    bindSession(seeded.context.scopes).handshake({ id: 1, admin: true }, true)
+    const fixture = mountPage(seeded.context)
 
-    expect(
-      (fixture.nativeElement as HTMLElement).querySelector(
-        'code[data-id="hilos-oauth-redirect-value"] [data-id="hilos-hidden"]',
-      ),
-    ).not.toBeNull()
-
-    expect(resetButton(fixture).disabled).toBe(false)
-    resetButton(fixture).click()
-    fixture.detectChanges()
-
-    expect(
-      el(fixture, 'hilos-oauth-redirect-reset-now')?.querySelector(
-        '[data-id="hilos-hidden"]',
-      ),
-    ).not.toBeNull()
-    expect(confirmButton(fixture).disabled).toBe(true)
-    expect(confirmButton(fixture).getAttribute('aria-describedby')).toContain(
-      HILOS_VIEW_MODE_STRIP_TEXT_ID,
-    )
-
-    confirmButton(fixture).click()
-    fixture.detectChanges()
-    expect(sent).toEqual([])
-
-    const cancel = cancelButton(fixture)
-    expect(cancel?.disabled).toBe(false)
-    cancel?.click()
-    fixture.detectChanges()
-
-    expect(el(fixture, 'modal')).toBeNull()
+    expect(addressValue(fixture).textContent?.trim()).toBe(address)
+    expectReadOnlyAddress(fixture, seeded.sent, seeded.focus)
   })
 
   it('a viewer sees the provider configure link in place', () => {
-    const { context } = seededContext('https://a.example/cb')
+    const { context } = seededContext('https://app.example/auth/callback')
     bindSession(context.scopes).handshake(null, true)
     const fixture = mountPage(context)
+    const root = fixture.nativeElement as HTMLElement
 
     expect(
-      (fixture.nativeElement as HTMLElement)
+      root
         .querySelector('[data-id="hilos-oauth-provider-open-oauth:github"]')
         ?.getAttribute('href'),
     ).toBe('/hilos/security/oauth/provider/github')
     expect(
-      (fixture.nativeElement as HTMLElement)
+      root
         .querySelector('[data-id="hilos-oauth-provider-open-oauth:google"]')
         ?.getAttribute('href'),
     ).toBe('/hilos/security/oauth/provider/google')
@@ -877,7 +401,9 @@ describe('HilosSecurityOauthPage in the admin view mode', () => {
   ])(
     'shows secret status to a viewer and links to Service keys when available (mounted=$mounted, resolves=$resolves)',
     ({ mounted, resolves }) => {
-      const { context, sent } = seededContext('https://a.example/cb')
+      const { context, sent } = seededContext(
+        'https://app.example/auth/callback',
+      )
       bindSession(context.scopes).handshake(null, true)
       const nav = router(resolves)
       const outlet = createPageViewState(nav)
@@ -919,26 +445,4 @@ describe('HilosSecurityOauthPage in the admin view mode', () => {
       expect(sent).toEqual([])
     },
   )
-
-  it('an admin on a node in the mode has Save and Reset active', () => {
-    const { context } = seededContext('https://a.example/cb')
-    bindSession(context.scopes).handshake({ id: 1, admin: true }, true)
-    const fixture = openModal(context)
-
-    typeDraft(fixture, 'https://mine.example/cb')
-    expect(saveButton(fixture).disabled).toBe(false)
-    expect(saveButton(fixture).getAttribute('aria-describedby')).toBeNull()
-
-    cancelButton(fixture)?.click()
-    fixture.detectChanges()
-
-    el(fixture, 'modal-confirm-discard')?.click()
-    fixture.detectChanges()
-
-    resetButton(fixture).click()
-    fixture.detectChanges()
-
-    expect(confirmButton(fixture).disabled).toBe(false)
-    expect(confirmButton(fixture).getAttribute('aria-describedby')).toBeNull()
-  })
 })

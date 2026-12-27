@@ -22,7 +22,7 @@ interface ProviderResetView extends OauthResetView {
 }
 
 interface ResetSubject {
-  readonly name: 'field' | 'redirect'
+  readonly name: 'field'
   readonly key: string
   readonly editId: string
   readonly resetId: string
@@ -30,16 +30,6 @@ interface ResetSubject {
   readonly fallback: string
   readonly refusal: string
 }
-
-const REDIRECT = {
-  name: 'redirect',
-  key: 'oauth_redirect_uri',
-  editId: 'hilos-oauth-redirect-edit',
-  resetId: 'hilos-oauth-redirect-reset',
-  initial: 'https://a.example/cb',
-  fallback: 'https://env.example/cb',
-  refusal: 'The address refused the reset.',
-} satisfies ResetSubject
 
 const FIELD = {
   name: 'field',
@@ -226,19 +216,6 @@ function registerCases(
       expect(focus).toEqual([subject.key, '', subject.key, ''])
     },
   )
-}
-
-/**
- * Run return-address confirmation scenarios against a real SDK page.
- *
- * @param runner The local Vitest instance.
- * @param mount The local backend fixture and view lifecycle.
- */
-export function registerOauthRedirectResetCases(
-  runner: Runner,
-  mount: (initial: string) => Promise<OauthResetView>,
-): void {
-  registerCases(runner, REDIRECT, mount)
 }
 
 /**
