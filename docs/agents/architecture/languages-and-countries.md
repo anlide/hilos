@@ -1,21 +1,26 @@
 # Architecture: Languages And Countries
 
-Read this before changing languages, countries, locales or their names: the
-five tables, the built-in catalog and its reflow, the default language from env,
-the switch that freezes a row, the lock on a name, deletion or section addresses.
-Read it too before switching the section on in a project.
+Read this before changing languages, countries, locales or their names,
+updating the reference, changing the default language or section addresses,
+or switching the section on in a project.
 
-This is the target architecture of HIL-70, written ahead of its code. Each
-marker names the leaf that makes that sentence true; that leaf clears it in
-the same commit, under [A Rule Written Ahead Of Its Code](../rule-authoring.md).
+Start with [The Reflow](#the-reflow) for the built-in catalog and
+[External Updates](#external-updates) for the rules on outside sources.
+In this architecture for HIL-70, each marker names the leaf responsible
+for implementing that rule and clearing its marker in the same commit under
+[A Rule Written Ahead Of Its Code](../rule-authoring.md).
 
 ## Words
 
 - **The reference** — the five tables below.
-- **The built-in catalog** — a constant in the framework sources.
-- **The reflow** — copying the built-in catalog into the tables at startup.
+- **The built-in catalog** — the reference data shipped in the framework sources.
+- **The reflow** — applying that catalog at startup when its fingerprint differs.
+- **An external attempt** — one identified run of a manual or scheduled
+  update from outside sources (not in the code yet — HIL-2952).
 - **A known row** — its code is in the built-in catalog.
-- **An own row** — its code is absent from the built-in catalog.
+- **An own row** — today, a row whose code is absent from the built-in catalog.
+- **An imported country** — a country added by an external update, distinct
+  from one added by a person (not in the code yet — HIL-2957).
 - **Switched on / switched off** — the row's `enabled` value.
 - **A locked name** — a name protected from reflow by `locked`.
 - **The i18n library** — the agent holding all five tables and the reflow record.
@@ -33,9 +38,12 @@ Language editions and other public product addresses resolve a language,
 country or locale by its immutable code. The five i18n admin detail URLs use
 the row's primary ID instead. Internal references and action targets carry the
 captured primary ID, under [entity references](../orm/entity-references.md).
-A switched-on row is frozen for everyone, both a person and the reflow. The
-editing sequence is **switch off → edit → switch on**. A name has a lock,
-not an on-switch. The rules and their implementing leaves are below.
+
+To edit a language, country or locale, **switch off → edit → switch on**.
+The switch freezes that row for people and for reflow. A name is a separate
+row with its own lock. See [The Lock On An Edited Name](#the-lock-on-an-edited-name)
+for manual edits and [Which Base Name Wins](#which-base-name-wins) for source
+priority.
 
 The owner's reason (2026-09-12): a switched-on row is live — people have the
 product open in that language, and it must not change underneath them.
@@ -101,9 +109,10 @@ selection and application belong to HIL-1528; see [time-zones.md](time-zones.md)
 
 ## One Library Holds The Reference
 
-One entity library, `hilos_i18n_library`, holds all five tables, and with them the
-one-row record of the last reflow, `hilos_i18n_reflow`.
-It also serves the section's pages.
+One entity library, `hilos_i18n_library`, owns all five tables and the
+single record in `hilos_i18n_reflow`. That table keeps only the last
+committed fingerprint for the startup check. It holds no history.
+The library also serves the section's pages.
 Like every library, it has `SCOPE = CLUSTER` and `PLACEMENT = POLICY`.
 See [entity libraries](entity-libraries.md) and [truth sources](truth-source.md).
 
@@ -125,6 +134,10 @@ surface writes them, the section, and the startup reflow is the library's own
 pass rather than a second writer. Their rows are few and cold. This is the
 judgment called for by the [instance-owner rule](instance-owners.md).
 
+For the handoff to this writer and the separate responsibility for recording
+attempts, see [One Attempt At A Time](#one-attempt-at-a-time) and
+[Progress And History](#progress-and-history).
+
 The rule for a library beside instance owners, “A library never edits a row it
 already wrote,” therefore does not apply here. `SettingsLibraryAgent`, the
 only writer of its collection, is the same case; see
@@ -138,10 +151,12 @@ language is decided by the agent that holds its socket, not by this library
 
 ## Known And Own Rows
 
-A row is known when its code is in the built-in catalog and own when it is not.
-There is no column for that distinction: ask the catalog by code. The reflow
-walks the catalog rather than the database, so own rows are unreachable by
-construction.
+Today the built-in catalog alone decides membership by code. For example,
+`Countries::cardSummary()` reports a country as own when the catalog lacks
+its code, and `Country::deleteReason()` checks the same catalog first.
+The reflow walks the catalog and cannot reach an own row. For how external
+imports handle a code already entered by hand, see
+[Countries, Currencies And Flags](#countries-currencies-and-flags).
 
 - Adding a known language prefills `native_name` and `rtl` from the catalog;
   the person may edit them before adding it.
@@ -162,10 +177,9 @@ construction.
 - A known locale pair arrives with all its formats and its first weekday from
   the catalog; the add window prefills them and allows each to be changed
   before saving.
-- Every known country arrives through reflow, and known countries cannot be
-  deleted, so adding a known country is unreachable: `CountriesActions::create()`
-  refuses its code with "Country '<code>' already exists."; all creation doors
-  receive that refusal.
+- Reflow adds missing known countries. Once a code is present,
+  `CountriesActions::create()` refuses a duplicate with
+  `Country '<code>' already exists.`
 - An unknown country is added after confirmation. The form distinguishes known
   and own codes without another request: the countries page response carries
   `builtInCountryCodes`, the 51 built-in codes. The server uses the same catalog
@@ -189,13 +203,15 @@ its own rule below.
 
 ## The Switch That Freezes A Row
 
-`enabled` belongs to a language, country or locale. Those rows have no lock:
-the switch protects them. A switched-off row is fully editable except for its
-code.
+`enabled` belongs to a language, country or locale. Its code stays immutable
+even while switched off. Switching on a country freezes its currency.
+The lock on a name of that country is independent of the switch on either
+the country or the writing language. See [External Updates](#external-updates)
+for how the two protections apply to imported data.
 
 The item actions of all three tables refuse edits of switched-on rows, whoever
-calls them. The section and reflow share that write door; switching on or off
-always remains available.
+calls them. The section and reflow use the same actions. Switching a row
+on or off has its own checks below.
 
 - The server refuses to edit a switched-on language (`LanguageActions::update()`);
   the language window shows its form disabled with the instruction to switch off,
@@ -299,28 +315,25 @@ reaches open tabs at once — see
 
 ## The Lock On An Edited Name
 
-`locked` belongs only to the two names tables. Names have no live on/off
-state, while the reflow supplies 2,550 country names.
+Only the two names tables have `locked`. Creating or editing a name by hand
+sets the lock, even for `""`. The lock protects the saved text from reflow
+and still lets a person edit or delete it. The catalog contains 2,550
+country names. Reflow fills missing bases and refreshes unlocked bases for
+the known languages present here.
 
-- Editing a language name sets its lock automatically; there is no separate
-  “pin” button.
-- Editing a country name sets its lock automatically, with no “pin” button.
-- The reflow writes only unlocked names.
+The names pages apply these deletion rules today.
 
-An empty string saved by a person is their value and is locked too. To give
-a name back to the catalog, delete it:
+- Deleting a base language name removes it and its locale overrides in one
+  transaction. Language translations are manual. The built-in catalog has
+  none to restore.
+- Deleting a base country name removes it and its locale overrides. Only a
+  pair available in the built-in catalog returns immediately, unlocked.
+  If either code is absent from the catalog, the pair stays without a base.
+- Deleting one override leaves the base and the other overrides alone.
+  The built-in catalog supplies no overrides.
 
-- Deleting a base language name carries away its locale overrides.
-- Deleting a base country name carries away its locale overrides.
-- A base name of a known country in a known language immediately returns
-  from the catalog as an unlocked row, through
-  `CountryNamesActions::takeFromCatalog()` — the reflow's own piece for one name.
-- A country name for an own country or in an own language disappears entirely.
-- A deleted language name does not return: the catalog has no language names.
-- Deleting a language-name override removes only that override, which never
-  returns because the catalog supplies no overrides.
-- Deleting a country-name override has the same effect: only that override
-  disappears and does not return.
+See [Which Base Name Wins](#which-base-name-wins) for the effect of an
+external source on refresh and deletion.
 
 The ADMIN language names page offers `hilos_i18n_language_name_add` and
 `hilos_i18n_language_name_update`. Both carry `languageId`, `inLanguageId`, required nullable `localeId`
@@ -382,11 +395,6 @@ and releases no announcements. The existing `delete()` keeps deletion without
 restoration for system calls and fixture cleanup. An override uses its own
 `delete()` and never calls the catalog.
 
-Immediate restoration of a known country's base name is the owner's decision
-of 2026-10-04; restoration by a later synchronization belongs to HIL-2283.
-Do not import hleb's lock that prohibited editing. The owner's experience with
-that design rejected it: the lock here protects a person's edit from reflow.
-
 ## The Built-In Catalog
 
 The catalog is five private array constants in
@@ -437,9 +445,12 @@ consumer checks that the suggested locale row exists before offering it.
 
 ## The Reflow
 
-At startup the library compares the catalog fingerprint with the one recorded
-in the database: a match causes no writes at all, the record included; a
-mismatch runs the reflow and records the new fingerprint.
+After provisioning the default language at startup, the library compares
+the built-in fingerprint with the one in the database. A match skips the
+entire reflow. A missing or different fingerprint triggers it. The built-in
+catalog has no update button or schedule. Reflow reads the framework's
+own data and makes no external request. For the distinction between a
+committed reflow and an external attempt, see [Progress And History](#progress-and-history).
 
 The recorded fingerprint is the one row of `hilos_i18n_reflow` (`id` always 1,
 held there by a `CHECK`), written by `I18nReflowsActions::record()` as the last
@@ -452,19 +463,16 @@ an orphan with a delete button, which would quietly trigger a reflow. The
 comparison is equality, not "newer": a fresh installation, a new framework, an
 older one rolled back to and a restored archive all reflow the same way.
 
-There is no timer: the catalog changes with the framework version, so the
-trigger is the version. There must be no window in which an edit silently
-disappears “sometime in the next day.” The reflow:
+Today the library applies the built-in catalog as follows.
 
-- creates missing known countries, switched off, with no default locale;
-- writes catalog base country names for each language already created, only
-  into unlocked rows;
-- refreshes switched-off known rows: a language's `native_name` and `rtl`, a
-  country's currency, a locale's formats — a country keeps its default locale;
-- leaves switched-on rows, locked names, locale overrides and own rows
-  untouched;
-- creates neither languages nor locales: a person adds those, with catalog
-  values prefilled.
+- Create missing known countries, switched off, with no default locale.
+- For each installed known language, fill missing base country names and
+  refresh unlocked ones even when the country or language is switched on.
+  Leave locked bases and locale overrides intact.
+- Refresh only switched-off known rows of the three parent tables. Restore
+  a language's `native_name` and `rtl`, a country's currency and a locale's
+  formats and first weekday. Keep the country's default locale.
+- Leave own rows untouched and create neither languages nor locales.
 
 The last rule is the owner's decision of 2026-10-04; hleb's reflow created
 everything. A fresh installation opens with 51 switched-off countries and
@@ -497,8 +505,231 @@ checks on binance-btc-tracker: one startup and committed reflow, no repeat after
 holder restart, another default language refused on both ends, and edits
 delivered between masters. Their checks and pointed commands are in
 [the cluster testing guide](../testing/cluster-stands.md#the-cluster-stands--six-demos-six-shapes).
-Manual reflow and its history belong to the languages and countries section in
-HIL-2283.
+
+## External Updates
+
+### Sources And Releases
+
+The [third-party notices](../../../THIRD_PARTY_NOTICES.md#unicode-cldr-country-currencies)
+cover the built-in currency codes derived from CLDR 48.2. The browser's
+[`countryFlag()`](../../../framework/frontend/core/src/language/countryFlag.ts)
+forms an emoji from a two-letter country code.
+
+- Use one published [Unicode CLDR JSON](https://github.com/unicode-org/cldr-json)
+  release per attempt for `core`, `localenames` and `numbers`, with addresses
+  fixed by the provider and no operator choice of URL or mixing of versions
+  (not in the code yet — HIL-108).
+- When adding or changing the CLDR distribution, record its source and version,
+  check that release's copyright and permission notice under the
+  [Unicode License v3](https://www.unicode.org/license.txt) and include it
+  with the data or in the accompanying documentation
+  (not in the code yet — HIL-108).
+- Fetch [flag-icons](https://github.com/lipis/flag-icons) at its own version
+  from provider-defined addresses outside the operator's control
+  (not in the code yet — HIL-2951).
+- Accept only verified flag images free of active content and external
+  references (not in the code yet — HIL-2951).
+- When adding or changing the flag distribution, record its source and
+  version, check that release's [MIT license](https://github.com/lipis/flag-icons/blob/main/LICENSE)
+  and keep its copyright and permission notice with the copies
+  (not in the code yet — HIL-2951).
+
+### Countries, Currencies And Flags
+
+- Take the unique codes in `territoryContainment.UN` plus `PS`, `VA`, `HK`
+  and `TW` (not in the code yet — HIL-2949).
+- Expect 197 countries in both CLDR
+  [48.2.0](https://github.com/unicode-org/cldr-json/tree/48.2.0) and
+  [49.1.0](https://github.com/unicode-org/cldr-json/tree/49.1.0), with
+  neither `GG` nor `AQ` (not in the code yet — HIL-2949).
+- With all 50 known languages, use 9,850 country names (197 × 50) and
+  2,450 language translations (50 × 49) as coverage checks only, without
+  requiring those totals on an installation (not in the code yet — HIL-2949).
+- For flags alone, use eligible codes of countries already present without
+  fetching translations again (not in the code yet — HIL-2949).
+
+For each country take the first legal tender in CLDR order whose validity
+period includes the run date, skipping `tender=false`
+(not in the code yet — HIL-2950). Use one symbol across languages for that
+same currency code, trying the English narrow symbol, the regular English
+symbol and finally the code itself (`IS` → `ISK` / `kr`, `AE` → `AED` / `AED`)
+(not in the code yet — HIL-2950). If no currency qualifies, report the
+country code and write no incomplete currency pair (not in the code yet — HIL-2950).
+
+- Add missing countries switched off, up to 146 additions to the 51 built-in
+  countries on the reference set without conflicts (not in the code yet — HIL-2957).
+- Update an existing currency only on a switched-off, source-managed country
+  where the write is allowed (not in the code yet — HIL-2957).
+- Preserve the country's ID, code, default locale and all its locales and
+  formats (not in the code yet — HIL-2957).
+- Keep imported countries distinct from own countries and refuse deletion
+  of an imported country on the server (not in the code yet — HIL-2957).
+- When a source code matches a manually added own country, keep that row's
+  origin, fields and rights and create no duplicate
+  (not in the code yet — HIL-2957).
+- Respect row protections when saving a verified flag, serve it locally
+  and retain the last usable image if its replacement fails
+  (not in the code yet — HIL-2958).
+
+For example, when importing `IS` with an eligible currency, keep an existing
+manual `IS` as an own country with its fields and rights
+(not in the code yet — HIL-2957). If the installation has no `IS` row, add it
+as a switched-off imported country (not in the code yet — HIL-2957).
+
+### Which Base Name Wins
+
+**Country names.** To choose the base to store for each country × writing
+language, take the first available value in this order — **manual value**
+(including a locked `""`) →
+**last successful CLDR value for this pair** → **built-in name**
+(not in the code yet — HIL-2960).
+
+Check the base lock at write time, independently of either parent's switch,
+so an edit saved during the download wins (not in the code yet — HIL-2960).
+Preserve locale overrides on ordinary updates (not in the code yet — HIL-2960).
+Own rows have no guarantee of automatic coverage (not in the code yet — HIL-2960).
+Apply the same priority when filling from the built-in catalog and when
+its fingerprint changes (not in the code yet — HIL-2961).
+
+On confirmed deletion of a base country name, release its lock and remove
+all the pair's locale overrides (not in the code yet — HIL-2960).
+Immediately restore an unlocked base from the last available CLDR name
+for the pair or, failing that, from the built-in name
+(not in the code yet — HIL-2960). If neither exists, leave the base absent
+until the pair arrives (not in the code yet — HIL-2960).
+A successful delivery fills that gap even from the same release, without
+recreating deleted overrides
+(not in the code yet — HIL-2960).
+
+For display selection and fallback labels, see
+[Country Names](language-and-region.md#country-names).
+
+**Language names.** Supply only base translations between two different
+known languages already installed, respecting manual locks and leaving
+locale overrides alone (not in the code yet — HIL-2959). Create no languages
+or locales and leave native names, writing direction, switches and formats
+unchanged (not in the code yet — HIL-2959). After deletion of a base
+translation, show the native name until the pair arrives again, even from
+the same release, and restore only the base (not in the code yet — HIL-2959).
+
+### One Attempt At A Time
+
+- Use one monopolistic agent per installation for manual and scheduled
+  updates, with an ID for each attempt and at most one active attempt
+  (not in the code yet — HIL-2952).
+- Keep the pages responsive and run the work without a child PHP process
+  (not in the code yet — HIL-2952).
+- By default schedule all groups every 36 hours (not in the code yet — HIL-2967).
+- By default refuse a repeat while busy, queue nothing and skip a missed
+  scheduled run until the next due time (not in the code yet — HIL-2956).
+- While busy with repeats enabled, keep one slot for a pending repeat and
+  refuse another manual request when that slot is occupied
+  (not in the code yet — HIL-2956).
+- When a scheduled run is due while busy with repeats enabled, use the free
+  slot for that run or fold the trigger into the pending repeat and keep its
+  accepted parameters (not in the code yet — HIL-2956).
+- Enable soft stops by default (not in the code yet — HIL-2956).
+  Accept a stop only for the active attempt's ID, stop at a safe boundary
+  and keep acknowledged work (not in the code yet — HIL-2956).
+- Have the server check administrator rights and whether each command is
+  valid now, refuse control to viewers and return acceptance or a reason for
+  refusal (not in the code yet — HIL-2963).
+- Require the server to validate a nonempty selection of supported groups
+  before accepting a request to start an update
+  (not in the code yet — HIL-2963).
+
+Create countries and update currencies only when the accepted selection
+includes **Countries with currencies** (not in the code yet — HIL-2957).
+Without that group, apply country names only to existing countries
+(not in the code yet — HIL-2960). If flags are selected without that group,
+use eligible codes of existing countries (not in the code yet — HIL-2949).
+
+The external update agent sends bounded, validated batches to the i18n
+library (not in the code yet — HIL-2962). Before writing, the library checks
+that the batch belongs to the active attempt and rechecks the write conditions
+(not in the code yet — HIL-2962). The library applies each batch once and
+acknowledges it by attempt and batch (not in the code yet — HIL-2962).
+The update agent discards late replies for an attempt that is no longer active
+(not in the code yet — HIL-2962).
+
+Report an outcome for each selected dataset (not in the code yet — HIL-2962).
+Count an omitted pair in a valid dataset as a skip and keep the pair's
+previous value (not in the code yet — HIL-2962). Reject an unavailable or
+corrupt dataset with a distinct outcome for each cause and keep that dataset's
+prior data (not in the code yet — HIL-2962). Finish with a partial result when
+some selected work was applied and some failed, distinct from full success
+(not in the code yet — HIL-2962).
+
+### Progress And History
+
+- Keep one database record per external attempt with its trigger, parameters,
+  source versions, times, outcome and exit code, including refusal, stop and
+  recovery after interruption (not in the code yet — HIL-2953).
+- Authority to write history grants no right to change the reference
+  (not in the code yet — HIL-2953).
+- Record a built-in history event only when a fingerprint change commits,
+  never on a match or rollback (not in the code yet — HIL-2961).
+- Keep that event separate from external attempts so that a reflow neither
+  counts as an attempt nor replaces the last external result
+  (not in the code yet — HIL-2961).
+- Report actual progress in RT by attempt, with the current stage and known
+  counts from the first run, a fraction when the total is known and an estimate
+  of time remaining based on comparable completed attempts
+  (not in the code yet — HIL-2954).
+- Rotate the live log separately from database history and exclude raw
+  responses and secrets (not in the code yet — HIL-2955).
+- Keep history indefinitely by default and, if a retention period is set,
+  remove only expired completed records, preserving the active attempt and
+  the built-in fingerprint (not in the code yet — HIL-2968).
+
+### Controls On Both Lists
+
+Make current and previous attempt parameters, progress, log and result
+available according to access rights on both lists, including on return to
+the page (not in the code yet — HIL-2969). Show a single history in which
+built-in catalog events are distinguishable from external attempts
+(not in the code yet — HIL-2970).
+
+| Vue surface | Behavior |
+|---|---|
+| Languages list | Show update status and controls according to access rights (not in the code yet — HIL-2971) |
+| Countries list | Show the same update status and controls, plus each country's origin and its flag or a fallback (not in the code yet — HIL-2972) |
+| Start | Open the same window from either list with **Names**, **Countries with currencies** and **Flags** all selected and require at least one group in the form (not in the code yet — HIL-2973) |
+| Repeat | Offer a repeat subject to the busy rule (not in the code yet — HIL-2974) |
+| Stop | Offer a soft stop and show the part already applied (not in the code yet — HIL-2975) |
+| Country name deletion confirmation | Explain the loss of overrides and which unlocked base returns immediately, if any, without promising recovery in 36 hours (not in the code yet — HIL-2976) |
+| Language translation deletion confirmation | Explain the loss of overrides and the native name until delivery, without promising recovery in 36 hours (not in the code yet — HIL-2977) |
+
+Match these behaviors in React (not in the code yet — HIL-2978).
+Match them in Angular (not in the code yet — HIL-2979).
+
+### Worked Examples
+
+1. **Repeat a release.** A second pass over the same countries creates no
+   duplicates (not in the code yet — HIL-2957). If a missing country name
+   is now supplied, the same release fills it once (not in the code yet — HIL-2960).
+2. **KR's stored Russian base.** The built-in name is “Южная Корея”. Save
+   the CLDR value “Республика Корея” as the unlocked base
+   (not in the code yet — HIL-2960). Changing the built-in entry and
+   reflowing preserves the stored base “Республика Корея”
+   (not in the code yet — HIL-2961). A manual `""` stays stored as a locked
+   base through the next external update (not in the code yet — HIL-2960).
+   The next fingerprint change also preserves that locked base
+   (not in the code yet — HIL-2961). Confirming deletion removes its locale
+   overrides and restores the available “Республика Корея” as an unlocked
+   base (not in the code yet — HIL-2960).
+3. **Switched-on country.** Its currency stays unchanged during import
+   (not in the code yet — HIL-2957). Its unlocked base name can take a new
+   translation in the same attempt (not in the code yet — HIL-2960).
+4. **Incomplete delivery.** Apply the valid names dataset, count the one
+   missing pair as a skip and keep its old value (not in the code yet — HIL-2962).
+   Reject the corrupt countries and currencies dataset and keep its previous
+   data (not in the code yet — HIL-2962). Reject the flags dataset as
+   unavailable (not in the code yet — HIL-2962).
+   A failed flag replacement leaves the last usable flag in service
+   (not in the code yet — HIL-2958). Report the three dataset outcomes
+   separately and finish the attempt with a partial result
+   (not in the code yet — HIL-2962).
 
 ## The Default Language
 
@@ -536,8 +767,10 @@ the default language is always there.
 ## Deleting
 
 The database refuses deletion while a locale references its language or country,
-or while a country selects the locale as its default. The deletion checks below
-will give those refusals their user-facing text.
+or while a country selects the locale as its default. The checks below describe
+the current reference. For the deletion boundary between imported countries and
+manually added own countries with a matching source code, see
+[Countries, Currencies And Flags](#countries-currencies-and-flags).
 
 - A language can be deleted only when it has no locales and no names written
   by a person, whether naming that language or written in it, and no account
@@ -575,8 +808,8 @@ will give those refusals their user-facing text.
 - Deleting a locale removes its formats and first weekday and leaves its
   language/country pair in the table. For that pair, the region ladder decides
   — see [The Region Ladder](language-and-region.md#the-region-ladder).
-- A known country is never deleted — reflow would bring it back; switch it
-  off instead.
+- The server refuses to delete a country whose code is in the built-in
+  catalog. Switch it off instead.
 - An own country can be deleted only while no locale or name references it
   — any locale, on or off, and any name row, including an empty base name or
   a locale override. The country's enabled state does not block deletion.
@@ -603,7 +836,8 @@ will give those refusals their user-facing text.
   closes only on success, and only then navigates from the card to the list. Any failure
   remains in the dialog. A viewer can open it, but cannot confirm deletion.
 
-For names, see *The Lock On An Edited Name*; for a chosen language,
+For names, see [The Lock On An Edited Name](#the-lock-on-an-edited-name)
+and [Which Base Name Wins](#which-base-name-wins). For a chosen language, see
 [Deleting A Chosen Language](language-and-region.md#deleting-a-chosen-language).
 A language referenced by a translation string — HIL-2280.
 
@@ -854,25 +1088,28 @@ Edits of the languages table reach every open tab through the ordinary
 edits of the countries table (HIL-1475).
 The columns are nonpersonal, so [admin view mode](admin-view-mode.md) shows
 the whole section without allowing the viewer to change anything.
-The country list uses names in the default language and falls back to the
-code when no name exists (HIL-1475). The header of the
-country card follows the same rule (HIL-1482).
+The country list and card header read the base in the installation's default
+language (HIL-1475 and HIL-1482). An empty base and an absent base both leave
+that lookup without a label. The list then shows the country code and the card
+header shows “Unnamed country” alongside the code. A saved empty manual base
+still exists as a locked row.
 Every success message of the section names its object the same way — a language
-by native name and code, a country by that name and code (the code alone without
-one), a name by whose and in which language, a correction and a locale by the
-locale code (HIL-1538).
-Names in the reader's language belong to HIL-2280.
+by native name and code, a country by its default-language base name and code
+(the code alone when the lookup yields no label), a name by whose and in which
+language, a correction and a locale by the locale code (HIL-1538).
+For lookup by the reader's language and region, see
+[Country Names](language-and-region.md#country-names).
 
 ## What This Page Does Not Decide
 
 The i18n library alone reads the reference to build the list every tab holds.
 The `hilos_languages` group delivers that list.
 
-These keys are pointers to later work, not implementation markers:
+Related rules and work outside this page include the following.
 
-- Translation — HIL-2280.
-- Synchronization with restcountries and flags — HIL-2283.
-- Manual reflow, its history, and synchronization in this section — HIL-2283.
+- [Interface Translations](language-and-region.md#interface-translations).
+- Multiple currencies per country — HIL-2915.
+- Country lookup by IP address — HIL-2625.
 - Time-zone selection and application — HIL-1528; see [time-zones.md](time-zones.md).
 - A working preview — HIL-2280.
 - Multilingual CMS content — HIL-129; SSG language editions — HIL-130.
@@ -889,12 +1126,14 @@ These keys are pointers to later work, not implementation markers:
   its primary ID and refuse if it disappeared. Language and country admin
   detail URLs also use that ID; code-based language-edition URLs continue to
   resolve codes at their public entry boundary.
-- **Wrong:** put reflow on a timer; compare fingerprints at startup when the
-  framework version changes.
-- **Wrong:** remove a name by saving an empty string; that saves a locked value.
-  Delete the name to give it back.
-- **Wrong:** add a second agent that writes these tables; the i18n library owns
-  the whole reference, including its reflow.
+- **Wrong** — give the built-in catalog a timer or an update button.
+  Compare fingerprints at startup as in [The Reflow](#the-reflow).
+- **Wrong** — treat a saved empty string as a missing name. It holds a lock.
+  Use deletion to release it.
+- **Wrong** — let reflow replace [the last CLDR name for a pair](#which-base-name-wins)
+  just because the base is unlocked (not in the code yet — HIL-2961).
+- **Wrong** — give a second agent write access to the reference.
+  The i18n library owns all five tables and the fingerprint.
 
 ## Related
 
