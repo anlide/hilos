@@ -49,6 +49,7 @@ use Hilos\Constants\HilosAgentType;
 use Hilos\Constants\HilosSignalConstants;
 use Hilos\Constants\HttpConstants;
 use Hilos\Constants\SignalConstants;
+use Hilos\Constants\SignalPayloadConstants;
 use Hilos\Constants\SignalTypeConstants;
 use Hilos\Constants\TimeConstants;
 use Hilos\Core\Agent\AgentManager;
@@ -106,9 +107,11 @@ use Hilos\Database\Pages\PageCatalogConstants;
 use Hilos\Database\Settings\Library\SettingsLibraryAgent;
 use Hilos\Environment\InstallationOrigins;
 use Hilos\Legal\LegalAgreementsProjector;
+use Hilos\Legal\LegalCatalogResolver;
 use Hilos\Legal\LegalDocument;
 use Hilos\Legal\LegalSettings;
 use Hilos\Legal\LegalStandingResolver;
+use Hilos\Legal\LegalWire;
 use Hilos\Pages\Profile\HilosProfileIdentitiesBrowserList;
 use Hilos\Runtime\Ordinary\RtOrdinaryAdmission;
 use Hilos\Runtime\State\Item\HilosUpload;
@@ -2286,6 +2289,262 @@ final class ChatProfilePageOwnerIntegrationTest extends ChatProfilePageOwnerEnvi
         $this->bindFirst(null);
         $this->handoff($ofOther, $library, $page);
         $this->assertRefusedGuest($page);
+    }
+
+    /** A revision opens through the new owner even while frozen, with the reply addressed to its requesting tab. */
+    public function testRevisionTextFollowsTheNewSessionAndRepliesOnlyToTheRequestingTab(): void
+    {
+        $request = self::revisionTextRequest(self::FIRST, LegalDocument::TERMS->value, '2026-09-27', 'open-terms-wording');
+        [$otherUser, $frozenUser] = $this->handoffRevisionHistory($request);
+
+        $otherAcceptances = self::legalAcceptanceSnapshot($otherUser);
+        $this->assertRevisionTextRead($request, $frozenUser, LegalDocument::TERMS, '2026-09-27');
+        $this->assertRevisionTextRead(
+            self::revisionTextRequest(self::FIRST, LegalDocument::TERMS->value, '2026-09-17', 'open-first-terms'),
+            $frozenUser,
+            LegalDocument::TERMS,
+            '2026-09-17',
+        );
+        $this->assertRevisionTextRead(
+            self::revisionTextRequest(self::SECOND, LegalDocument::PRIVACY->value, '2026-09-17', 'open-first-privacy'),
+            $frozenUser,
+            LegalDocument::PRIVACY,
+            '2026-09-17',
+        );
+        self::assertSame($otherAcceptances, self::legalAcceptanceSnapshot($otherUser), 'Opening revisions preserves the records of the former owner');
+    }
+
+    /** Each refusal goes to its requesting tab, and leaving History releases only that tab's action route. */
+    public function testRevisionTextRefusalsFollowTheRequestingTabUntilItLeavesHistory(): void
+    {
+        $revisionId = '2026-09-27';
+        $request = self::revisionTextRequest(self::FIRST, LegalDocument::TERMS->value, $revisionId, 'open-published-terms');
+        [$otherUser, $frozenUser, $ofFrozen] = $this->handoffRevisionHistory($request);
+        $otherAcceptances = self::legalAcceptanceSnapshot($otherUser);
+        $frozenAcceptances = self::legalAcceptanceSnapshot($frozenUser);
+
+        $this->assertRevisionTextRead($request, $frozenUser, LegalDocument::TERMS, $revisionId);
+        $this->assertRevisionTextRefused(
+            self::revisionTextRequest(self::FIRST, 'unknown-document', $revisionId, 'open-unknown-document'),
+            $frozenUser,
+            'Unknown legal document',
+        );
+        $unknownRevision = self::revisionTextRequest(self::SECOND, LegalDocument::PRIVACY->value, $revisionId, 'open-unknown-revision');
+        $this->assertRevisionTextRefused($unknownRevision, $frozenUser, 'Unknown legal revision');
+
+        $secondSubscription = Hilos::$sr->pageSubscription(self::SECOND);
+        $this->unsubscribe($ofFrozen, self::FIRST, ProfileAgreementsHistoryPage::PAGE);
+        self::assertSame([], Hilos::$sr->getDestinations($request));
+        self::assertSame($secondSubscription, Hilos::$sr->pageSubscription(self::SECOND));
+        self::assertSame($ofFrozen, $this->revisionTextDestination($unknownRevision, $frozenUser));
+        self::assertSame($otherAcceptances, self::legalAcceptanceSnapshot($otherUser));
+        self::assertSame($frozenAcceptances, self::legalAcceptanceSnapshot($frozenUser));
+    }
+
+    /**
+     * Opens History on two tabs and transfers the first tab to the frozen person's session.
+     *
+     * @param SignalDTO $request First tab's action used to check its route before the transfer
+     * @return array{int, int, string} Former person, frozen person, and the frozen person's agent id
+     */
+    private function handoffRevisionHistory(SignalDTO $request): array
+    {
+        $page = ProfileAgreementsHistoryPage::PAGE;
+        $otherUser = self::person('Alex');
+        $frozenUser = self::person('Robin');
+        $frozenMark = ['revisionId' => '2026-09-17', 'acceptedAt' => 1767225600000];
+        self::seedLegalAcceptance($otherUser, LegalDocument::TERMS, '2026-10-01', 1767398400000);
+        self::seedLegalAcceptance($otherUser, LegalDocument::PRIVACY, '2026-12-22', 1767398400000);
+        self::seedLegalAcceptance($frozenUser, LegalDocument::TERMS, $frozenMark['revisionId'], $frozenMark['acceptedAt']);
+
+        [$otherSession, $otherToken] = $this->connectWithSession(self::FIRST, $otherUser);
+        [$frozenSession, $frozenToken] = $this->connectWithSession(self::SECOND, $frozenUser);
+        self::assertNotSame($otherSession, $frozenSession);
+        self::assertTrue($otherToken !== $frozenToken, 'The tabs start on different session tokens');
+        $ofOther = $this->startOwner($otherUser, $page);
+        $ofFrozen = $this->startOwner($frozenUser, $page);
+        $this->takeFrames();
+
+        $this->subscribe($ofOther, self::FIRST, $page);
+        $first = $this->takeFrames();
+        self::assertSame([self::FIRST], array_keys($first));
+        $firstHistory = self::revisionHistory($first[self::FIRST]);
+        $this->subscribe($ofFrozen, self::SECOND, $page);
+        $second = $this->takeFrames();
+        self::assertSame([self::SECOND], array_keys($second));
+        $secondHistory = self::revisionHistory($second[self::SECOND]);
+        self::assertSame(LegalAgreementsProjector::revisions(), $secondHistory[LegalAgreementsProjector::REVISIONS_SECTION]);
+        self::assertSame([[$frozenMark], []], array_column($secondHistory[LegalAgreementsProjector::SECTION]['documents'], 'accepted'));
+        self::assertNotSame($firstHistory[LegalAgreementsProjector::SECTION], $secondHistory[LegalAgreementsProjector::SECTION]);
+        $this->assertServedBy(HilosAgentType::HILOS_USER, (string)$frozenUser, $page, self::SECOND);
+
+        self::assertSame($ofOther, $this->revisionTextDestination($request, $otherUser));
+        $secondSubscription = Hilos::$sr->pageSubscription(self::SECOND);
+        $this->switchFirstSession($frozenSession, $frozenUser, $frozenToken);
+        $this->handoff($ofOther, $ofFrozen, $page);
+        $handedOff = $this->takeFrames();
+        self::assertSame([self::FIRST], array_keys($handedOff));
+        self::assertSame($secondHistory, self::revisionHistory($handedOff[self::FIRST]));
+        $this->assertServedBy(HilosAgentType::HILOS_USER, (string)$frozenUser, $page);
+        self::assertSame($secondSubscription, Hilos::$sr->pageSubscription(self::SECOND));
+        foreach ([self::FIRST, self::SECOND] as $tab) {
+            self::assertSame($frozenUser, Hilos::$rt->connections[$tab]->userId);
+            self::assertSame($frozenSession, Hilos::$rt->connections[$tab]->sessionId);
+            self::assertTrue($frozenToken === Hilos::$rt->connections[$tab]->sessionToken, 'Both tabs use the new session token');
+        }
+        self::assertTrue(AccountStandingResolver::isFrozen($frozenUser));
+
+        return [$otherUser, $frozenUser, $ofFrozen];
+    }
+
+    /**
+     * @param string $tab Connection opening a revision
+     * @param string $document Requested document key
+     * @param string $revisionId Requested revision id
+     * @param string $requestId Id for the action outcome
+     * @return SignalDTO Action as received from the requesting tab
+     */
+    private static function revisionTextRequest(string $tab, string $document, string $revisionId, string $requestId): SignalDTO
+    {
+        $action = HilosSignalConstants::HILOS_LEGAL_REVISION_TEXT;
+
+        return new SignalDTO(
+            new SignalSource(SignalSource::WEBSOCKET),
+            new SignalType(SignalTypeConstants::ACTION),
+            new SignalName($action),
+            new WebSocketActionSignalDTO($tab, $action, ['document' => $document, 'revisionId' => $revisionId], $requestId),
+        );
+    }
+
+    /**
+     * @param SignalDTO $request Revision text action received from the requesting tab
+     * @param int $userId Person whose agent should receive the action
+     * @return string Local agent id built from the project router's destination
+     */
+    private function revisionTextDestination(SignalDTO $request, int $userId): string
+    {
+        $destinations = Hilos::$sr->getDestinations($request);
+        self::assertCount(1, $destinations);
+        [$destination] = $destinations;
+        self::assertInstanceOf(AgentDestination::class, $destination);
+        self::assertSame(HilosAgentType::HILOS_USER, $destination->agentType);
+        self::assertSame((string)$userId, $destination->agentIndex);
+        $agentId = $this->agents->buildAgentId($destination->agentType, $destination->agentIndex);
+        self::assertNotNull($agentId);
+
+        return $agentId;
+    }
+
+    /**
+     * @param SignalDTO $request Revision text action received from the requesting tab
+     * @param int $userId Person whose agent should receive the action
+     * @return array<string, list<SignalDTO>> Action outcomes and page responses from the whole queue, by signal name
+     */
+    private function sendRevisionText(SignalDTO $request, int $userId): array
+    {
+        $this->receive(new DaemonAgentMessageDTO($this->revisionTextDestination($request, $userId), $request));
+        $this->endTick();
+
+        $frames = [
+            SignalConstants::ACTION_SUCCESS => [],
+            SignalConstants::ACTION_ERROR => [],
+            SignalTypeConstants::PAGE_RESPONSE => [],
+        ];
+        while (($signal = Hilos::$sr->getNextQueuedSignal()) !== null) {
+            $name = $signal->signalName->getName();
+            if (array_key_exists($name, $frames)) {
+                $frames[$name][] = $signal;
+            }
+        }
+
+        return $frames;
+    }
+
+    /**
+     * @param SignalDTO $request Revision text action expected to succeed
+     * @param int $userId Person whose history is open
+     * @param LegalDocument $document Document whose published text should be returned
+     * @param string $revisionId Revision whose published text should be returned
+     */
+    private function assertRevisionTextRead(SignalDTO $request, int $userId, LegalDocument $document, string $revisionId): void
+    {
+        self::assertInstanceOf(WebSocketActionSignalDTO::class, $request->data);
+        $acceptances = self::legalAcceptanceSnapshot($userId);
+        $frames = $this->sendRevisionText($request, $userId);
+        self::assertSame([
+            SignalConstants::ACTION_SUCCESS => 1,
+            SignalConstants::ACTION_ERROR => 0,
+            SignalTypeConstants::PAGE_RESPONSE => 0,
+        ], array_map(count(...), $frames), 'Opening a revision sends one reply across both tabs');
+        self::assertSame($acceptances, self::legalAcceptanceSnapshot($userId), 'Opening a revision preserves the acceptance records');
+
+        [$success] = $frames[SignalConstants::ACTION_SUCCESS];
+        $expected = [
+            SignalPayloadConstants::FIELD_ACTION => HilosSignalConstants::HILOS_LEGAL_REVISION_TEXT,
+            SignalPayloadConstants::FIELD_REQUEST_ID => $request->data->requestId,
+            SignalPayloadConstants::FIELD_REPLY => [
+                'document' => $document->value,
+                'revisionId' => $revisionId,
+                'clauses' => LegalWire::clauses(LegalCatalogResolver::compose($document, $revisionId)),
+            ],
+        ];
+        foreach ([$success, SignalDTO::fromArray($success->toArray())] as $frame) {
+            self::assertSame(SignalConstants::ACTION_SUCCESS, $frame->signalName->getName());
+            self::assertSame(SignalTypeConstants::WS_USER, $frame->signalType->getType());
+            self::assertInstanceOf(WebSocketSignalData::class, $frame->data);
+            self::assertSame($request->data->acceptKey, $frame->data->targetAcceptKey);
+            self::assertNull($frame->data->targetGroup);
+            self::assertTrue($frame->data->targetSessionTokenHash === null, 'The reply has no session address');
+            self::assertInstanceOf(PageActionSuccessSignalData::class, $frame->data->data);
+            self::assertSame($expected, $frame->data->data->toArray());
+        }
+    }
+
+    /**
+     * @param SignalDTO $request Revision text action expected to be refused
+     * @param int $userId Person whose history is open
+     * @param string $reason Person-facing refusal reason
+     */
+    private function assertRevisionTextRefused(SignalDTO $request, int $userId, string $reason): void
+    {
+        self::assertInstanceOf(WebSocketActionSignalDTO::class, $request->data);
+        $frames = $this->sendRevisionText($request, $userId);
+        self::assertSame([
+            SignalConstants::ACTION_SUCCESS => 0,
+            SignalConstants::ACTION_ERROR => 1,
+            SignalTypeConstants::PAGE_RESPONSE => 0,
+        ], array_map(count(...), $frames), 'A refused revision sends one error across both tabs');
+
+        [$error] = $frames[SignalConstants::ACTION_ERROR];
+        $expected = [
+            SignalPayloadConstants::FIELD_ACTION => $request->data->action,
+            'reason' => $reason,
+            SignalPayloadConstants::FIELD_REQUEST_ID => $request->data->requestId,
+        ];
+        foreach ([$error, SignalDTO::fromArray($error->toArray())] as $frame) {
+            self::assertSame(SignalConstants::ACTION_ERROR, $frame->signalName->getName());
+            self::assertSame(SignalTypeConstants::WS_USER, $frame->signalType->getType());
+            self::assertInstanceOf(WebSocketSignalData::class, $frame->data);
+            self::assertSame($request->data->acceptKey, $frame->data->targetAcceptKey);
+            self::assertNull($frame->data->targetGroup);
+            self::assertTrue($frame->data->targetSessionTokenHash === null, 'The refusal has no session address');
+            self::assertInstanceOf(PageActionErrorSignalData::class, $frame->data->data);
+            self::assertSame($expected, $frame->data->data->toArray());
+        }
+    }
+
+    /**
+     * @param int $userId Person whose acceptances are read
+     * @return list<array{?int, string, string, int}> Acceptance rows in projection order
+     */
+    private static function legalAcceptanceSnapshot(int $userId): array
+    {
+        $rows = [];
+        foreach (Hilos::$db->legalAcceptances->ofUser($userId) as $acceptance) {
+            $rows[] = [$acceptance->id, $acceptance->document, $acceptance->revisionId, $acceptance->acceptedAt];
+        }
+
+        return $rows;
     }
 
     /** @param int $userId Person whose confirmed email supplies a sign-in proof method */

@@ -749,7 +749,7 @@ what landed and point any remaining promise at its implementing leaf.
 | HIL-2708 | Chat's [Revision history subscription](#what-a-subscription-reads) at the person's agent, with personal acceptance marks, the shared catalog and complete page resends on acceptance facts (built). |
 | HIL-2709 | Chat's Your data [subscription](#what-a-subscription-reads) at the person's agent, with the export agent still supplying copy state and updates (built). |
 | HIL-2710 | Chat integration tests cover the provider-link start after a session change, including provider refusals and replies addressed to the requesting tab (built). |
-| HIL-2711 | Cover `hilos_legal_revision_text` routing after a Revision history resubscription in chat (not in the code yet — HIL-2711). |
+| HIL-2711 | Chat integration tests cover `hilos_legal_revision_text` after a session handoff and Revision history resubscription, including a successful read while frozen and errors addressed to the requesting tab for an unknown document or a revision from another document. They also verify that unsubscribing one tab removes its action route and preserves the other tab's subscription and route to the same owner. |
 | HIL-2712 | Cover `hilos_legal_revision_changes` routing after a Revision history resubscription in chat (not in the code yet — HIL-2712). |
 | HIL-2713 | Move the registered profile pages in pmd, concert-tickets, polls and roblox-game-server (not in the code yet — HIL-2713). |
 | HIL-2714 | Complete the move in the remaining demos (not in the code yet — HIL-2714). |
