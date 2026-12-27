@@ -191,6 +191,9 @@ tabs; an empty caption omits that breadcrumb link. The owner's first tab is
 Overview. These terms describe distinct concepts; their implementation names
 are listed under Implementation Status And Binding Points.
 
+For translation of catalog text and its relationship to the live instance name,
+see [Interface Translations](language-and-region.md#interface-translations).
+
 Do not draw a chain of one link. The last link is text, never a link to itself.
 The application resolves addresses from page keys and route params. An
 intermediate link without an address remains text: do not substitute another

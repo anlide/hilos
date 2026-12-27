@@ -404,6 +404,9 @@ without a country its parts run day, month, year with `.` between them on a
 24-hour clock and its weeks start on Monday, and an open picker keeps them; see
 [The Formats A Reader Sees](../architecture/language-and-region.md#the-formats-a-reader-sees).
 
+For picker labels and the factors captured at opening, see
+[Interface Translations](../architecture/language-and-region.md#interface-translations).
+
 Reason templates substitute the five known slots `{time}`, `{date}`, `{zone}`,
 `{from}` and `{to}`; an unknown slot remains literal text. Visible date parts
 follow `dateOrder`; time parts follow the fixed order hour, minute, optional
@@ -520,9 +523,14 @@ declare const DEFAULT_DATE_TIME_PICKER_LABELS: Readonly<DateTimePickerLabels>
 
 `kind`, `count`, `timeZone`, `adapter`, `labels`, `minDate` and `maxDate` are
 instance configuration. A different meaning requires an explicit new instance,
-not reinterpretation of the old draft. Supplying invalid calendar dates for
-`minDate` or `maxDate`, or a reversed pair where `minDate > maxDate`, throws
-`RangeError`. Equal `minDate` and `maxDate` leave exactly that one day available.
+not reinterpretation of the old draft. For the planned live update of
+translated labels with the draft intact, see the open-picker example in
+[Interface Translations](../architecture/language-and-region.md#interface-translations)
+(not in the code yet — HIL-2999).
+
+Supplying invalid calendar dates for `minDate` or `maxDate`, or a reversed
+pair where `minDate > maxDate`, throws `RangeError`. Equal `minDate` and
+`maxDate` leave exactly that one day available.
 Only `start` is addressable in `single`; addressing `end` is a caller error.
 With no adapter supplied for `datetime`, use `createIntlDateTimeZoneAdapter()`.
 A date receives `today()` but no zone or adapter; a time receives no calendar,

@@ -475,6 +475,9 @@ application shell, not on any page. Moving data only one page renders into a
 group does not make it legal. The session handshake is outside the rule for the
 same kind of reason: it happens before any subscription exists.
 
+For page-specific translations and strings shared across pages, see
+[Interface Translations](../architecture/language-and-region.md#interface-translations).
+
 **The same rule holds inside a group** (HIL-721). One `GROUP_SUBSCRIBE` answers with
 everything its components need, in one `group_response`: the join IS the group's first
 render, so a follow-up action asking for content is the first forbidden shape one scope

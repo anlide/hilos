@@ -1,15 +1,17 @@
 # A Tab's Language And Region: Two Ladders And One Choice
 
 Read this before deciding which language and region a tab shows, storing or
-carrying a person's choice of them, formatting a date or a number for a reader,
-switching a language, locale or country off, reading the country of a
-connection, or choosing the language of a letter. For the reference itself —
-its tables, their one writer, the switch and the reflow — read
+carrying a person's choice, writing or reviewing
+[interface translations](#interface-translations), formatting dates or numbers,
+switching a language, locale or country off, reading the country of a connection,
+or choosing the language of a letter. For the reference itself — its tables,
+their one writer, the switch and the reflow — read
 [languages-and-countries.md](languages-and-countries.md).
 
-This page was written ahead of its code and now describes it. One sentence
-still ahead of the code names its leaf, HIL-2280; that leaf clears the marker
-in the same commit, under [A Rule Written Ahead Of Its Code](../rule-authoring.md#a-rule-written-ahead-of-its-code).
+Each rule ahead of the code names its implementing leaf. In the commit that
+lands the behavior, search all of `docs/` for that key, check the text against
+the code, clear only what landed and redirect any remainder under
+[A Rule Written Ahead Of Its Code](../rule-authoring.md#a-rule-written-ahead-of-its-code).
 
 ## Words
 
@@ -324,9 +326,12 @@ Editions on language addresses and `hreflang` — HIL-130.
   live while the library's node is up, subject to the
   [group membership lifetime](../signals/subscriptions.md#group-subscription).
 - The list uses each country's base English name and falls back to its code
-  when that name is missing. By the owner's decision of 2026-11-26, country
-  names will follow the tab's interface language, including regional overrides
-  when available (not in the code yet — HIL-2280).
+  when that name is missing. Under the owner's decision of 2026-11-26, read
+  the [country name](#country-names) in the reader's language, including a
+  matching regional override when available
+  (not in the code yet — HIL-2993).
+  Send each member of `hilos_languages` the list with that reader's names
+  (not in the code yet — HIL-2995).
 - The menu's suggestions come from the browser only, never from the country:
   the whole variant when it is available, otherwise the language without a
   region. The header menu reads them from `navigator.languages`
@@ -336,6 +341,271 @@ Editions on language addresses and `hreflang` — HIL-130.
   window.
 - The window's suggestions follow the same rule but keep the current language
   among them; a suggestion is marked only when it is exactly the tab's mark.
+
+## Interface Translations
+
+Start with [the server's answer for this connection](#what-every-tab-knows).
+Today a new answer can change `lang` and `dir` without a reload while the
+[Users column](../../../framework/frontend/core/src/admin/users/hilosUsers.ts)
+still says `Sessions`, the [header hint](../../../framework/frontend/core/src/session/signOut.ts)
+still says `Sign out` and [date words](#the-formats-a-reader-sees) stay English.
+The in-place examples use the main address. [On a language address](#on-a-language-address)
+the existing rules for moving to another host still apply.
+
+An I18N project requires a valid [default language](../../../framework/backend/I18n/DefaultLanguage.php)
+at startup. While that language has no row, or in a project without I18N,
+`tabLanguage` is null and the document keeps its attributes. If only the
+stored locale is missing, the tab still has a language and catalog formats.
+
+- Use the connection's active language for translation, without choosing a
+  language for the whole process or running the ladders again
+  (not in the code yet — HIL-2989).
+- Use a regional tag only for a variant of the active language, so a tab
+  showing `he` with countryless `en` formats or no stored locale starts at
+  base `he` (not in the code yet — HIL-2989).
+- With a null answer, keep the existing behavior without inferring a
+  translation language from the formats or the browser
+  (not in the code yet — HIL-2989).
+
+### Which Set Wins
+
+Ship two catalogs in code, one for the project and one for the framework,
+with shared keys agreeing on purpose, kind (simple string, counted phrase
+or word) and parameters (not in the code yet — HIL-105).
+Combine the string keys declared for the same group in both catalogs and
+let the page name the words it needs (not in the code yet — HIL-105).
+
+1. For **each declared key**, take the first complete set in the active
+   language, falling back to the default language and finally the key itself
+   (not in the code yet — HIL-107).
+2. Within each language try **project variant → project base → framework
+   variant → framework base**, skipping variants without a matching tag
+   (not in the code yet — HIL-107).
+3. Take all required forms from one source and tag, skipping an incomplete
+   set even when it contains the form needed now (not in the code yet — HIL-107).
+
+Assume a reader on `ru-RU`, default `en`, and only the candidates listed in
+each row. All are complete unless a gap is shown.
+
+| Candidates for one key | Winner and reason |
+|---|---|
+| Project `ru-RU` and `ru`, framework `ru-RU` | Project `ru-RU` wins within the first source (not in the code yet — HIL-107) |
+| Project `ru`, framework `ru-RU` | Project `ru` wins before the search reaches the framework (not in the code yet — HIL-107) |
+| Project `en`, framework `ru-RU` and `ru` | Framework `ru-RU` wins over its base while project `en` waits for fallback (not in the code yet — HIL-107) |
+| Project `ru` has `Активны {count} сессии` for 2 but no form for 5. Framework `ru` has all forms | Framework `ru` supplies the entire phrase even for 2 because the project set is incomplete (not in the code yet — HIL-107) |
+| Only project `en` and framework `en` | Project `en` wins after both sources miss Russian (not in the code yet — HIL-107) |
+| Neither language has a complete translation of the declared key `sessions` | Show `sessions` verbatim because both searches failed (not in the code yet — HIL-107) |
+
+### Words And Whole Phrases
+
+Ship the same CLDR rules for integer counts in PHP and the browser, with no
+separate forms for fractions or millions (not in the code yet — HIL-2988).
+Choose the form by the **winning tag**, including a regional or fallback tag
+(not in the code yet — HIL-110).
+
+| Input and complete set | Form or text |
+|---|---|
+| 0, framework `pt-BR` variant | Same form as 1 (not in the code yet — HIL-2988) |
+| 0, framework `pt-PT` variant | Same form as 2 (not in the code yet — HIL-2988) |
+| Same count, winning tag changes from `pt-BR` to `pt-PT` | `0 sessão` → `0 sessões` (not in the code yet — HIL-110) |
+| Russian reader, 21, fallback to project `en` | `21 sessions` by English rules (not in the code yet — HIL-110) |
+| Framework `ru` word in a heading or before a count | Heading form in both `Сессии` and `Сессии (2)` (not in the code yet — HIL-110) |
+| Same word for one item without a number | Form for 1, `сессия` (not in the code yet — HIL-110) |
+| Same word after the count in a cell | `0 сессий`, `1 сессия`, `2 сессии`, `5 сессий`, `21 сессия` (not in the code yet — HIL-110) |
+
+- Give a simple string one value and a counted phrase one declared numeric
+  parameter and **complete text for each form** (not in the code yet — HIL-110).
+- In the row [missing the form for 5](#which-set-wins), the framework `ru`
+  phrase for 2 is `Открыты {count} сессии` → `Открыты 2 сессии`, and the one
+  for 5 changes the verb too — `Открыто {count} сессий` → `Открыто 5 сессий`
+  (not in the code yet — HIL-110).
+- Preserve the declared substitution names in any order and insert values
+  as plain text (not in the code yet — HIL-110).
+- For `From {name} to {team}` translated as `Для {team} от {name}`,
+  `name` = `<Ada>` and `team` = `Core` give the literal text `Для Core от <Ada>`
+  (not in the code yet — HIL-110).
+- Refuse a translation that drops a declared name such as `{name}` or adds
+  an undeclared one such as `{role}` (not in the code yet — HIL-110).
+
+### From Users To Profile
+
+The [page head](page-head.md#catalog-and-breadcrumb) already follows the
+catalog tree. In an adopted breadcrumb an absent caption uses the title and
+an explicit empty caption omits the link.
+
+- Resolve each catalog entry's title, breadcrumb caption and lead together
+  from one source and tag, keeping the distinction between absent and empty
+  and the existing title where no translation is declared
+  (not in the code yet — HIL-2990).
+- Translate the captions along the existing tree without changing the links
+  and tabs this reader can use or replacing the
+  [live instance name](page-head.md#one-reply-and-live-name)
+  (not in the code yet — HIL-2990).
+- Send only the strings, words and permitted navigation the page needs with
+  its data in the first `page_response`, following the
+  [one-reply rule](../signals/subscriptions.md#one-subscription-answers-everything-the-page-renders)
+  with no second request for words (not in the code yet — HIL-2991).
+- A page without translation declarations keeps its existing text and
+  requires no translation data to render (not in the code yet — HIL-2991).
+- Apply the reader's visibility rules **before** substitution so a hidden
+  name cannot reappear in a sentence (not in the code yet — HIL-2991).
+- Acquire and release translations with the page scope
+  (not in the code yet — HIL-2997).
+- Deliver shared strings through an independent public
+  [group](../signals/subscriptions.md#group-subscription) `hilos_strings:<key>`,
+  open to guests and free of personal data (not in the code yet — HIL-2992).
+- Refuse an unknown group key and mark a group as used since startup only
+  after a successful subscription, retaining that fact until restart
+  (not in the code yet — HIL-2992).
+
+For Users → Profile on `ru-RU`, suppose the complete catalog sets for the
+Profile entry are project `ru` (title `Профиль`, explicit empty breadcrumb
+caption, lead `Управление аккаунтом`) and framework `ru-RU` (title
+`Личный кабинет`, caption `Кабинет`, lead `Настройки аккаунта`). The
+reader's permitted Profile data supplies the live name `Анна`. For the shared
+sign-out string, the sole candidate is the complete framework `ru` entry
+`Выйти`.
+
+- Leaving Users releases its set, including the session word
+  (not in the code yet — HIL-2997).
+- Profile's first `page_response` brings its own set with the Profile data
+  (not in the code yet — HIL-2991).
+- The Profile catalog identity uses `Профиль`, the empty caption and
+  `Управление аккаунтом`, all from project `ru` by the
+  [lookup order](#which-set-wins). The empty caption omits the crumb. The
+  existing catalog tree and link permissions determine the available tabs
+  (not in the code yet — HIL-2990).
+- The shared group supplies `Выйти` from framework `ru`. The shell keeps
+  that subscription across the move to Profile (not in the code yet — HIL-2992).
+
+On the connected Profile surface, the owner heading reads `Анна` from the
+permitted instance data. On the connected Shared header, the sign-out hint
+reads `Выйти` on both pages. See the Profile and Shared header rows of
+[First Screens In Each SDK](#first-screens-in-each-sdk) for the corresponding
+rendering.
+
+### Switching In Place
+
+For the sequence **en → ru → he → en**, assume all three languages are
+available, with complete framework base entries and no project or variant
+overrides. The examples leave each project's language selection unchanged.
+Apply the same lookup to any available language (not in the code yet — HIL-107).
+
+With Users navigation, the Users list and the Shared header connected,
+apply the supplied navigation title, session heading value and sign-out value
+with `lang` and `dir` under one decision (not in the code yet — HIL-2998).
+The Users and Shared header rows in
+[First Screens In Each SDK](#first-screens-in-each-sdk) cover the visible
+text and arrow.
+
+| Decision applied on Users | Supplied values from the framework base set for that decision, and document direction |
+|---|---|
+| `en` | `Users` · `Sessions` · `Sign out` · LTR (not in the code yet — HIL-2998) |
+| `ru` | `Пользователи` · `Сессии` · `Выйти` · LTR (not in the code yet — HIL-2998) |
+| `he` | `משתמשים` · `הפעלות` · `התנתקות` · RTL (not in the code yet — HIL-2998) |
+| Back to `en` | `Users` · `Sessions` · `Sign out` · LTR (not in the code yet — HIL-2998) |
+
+- For Users, prepare cell text with the word for every known count,
+  including zero, and `—` only for an unknown count
+  (not in the code yet — HIL-3001).
+- Preserve numeric sorting, the search query, filters and the current page
+  through the switch (not in the code yet — HIL-3001).
+- Refresh only current page and group subscribers when their language or
+  variant changes, skipping a full resend for an unchanged decision
+  (not in the code yet — HIL-2994).
+- If an account chooses `ru` with Users open on one node and Profile on
+  another, issue each tab's current page set from framework base `ru` and
+  issue the framework base `ru` shared set to both tabs' active group
+  subscriptions. An independent reader still on `en` keeps the supplied
+  framework base `en` sets (not in the code yet — HIL-2994).
+- With `en` as default and `ru` chosen, [switching Russian off](#switching-off)
+  supplies framework base `en` sets and restoring it supplies framework base
+  `ru` sets again without another choice (not in the code yet — HIL-2994).
+- On reconnect or a change of identity, serve the current connection and
+  its admitted subscriptions under the new reader's decision, dropping the
+  old recipients (not in the code yet — HIL-2994).
+- Apply the current page, navigation, shell groups, `lang` and `dir` together
+  without a reload or a frame mixing two decisions (not in the code yet — HIL-2998).
+- If the reader opens Profile during the switch, stop waiting for Users and
+  apply the current decision to Profile and the remaining groups
+  (not in the code yet — HIL-2998).
+- End the wait on refusal and ignore replies from an earlier page opening,
+  connection, identity or choice, even a late answer to the **first** `en`
+  in `en → ru → en` (not in the code yet — HIL-2998).
+
+### Country Names
+
+Today the language list uses base English names. The
+[country card](../../../framework/backend/Database/View/Collection/Countries.php)
+and [countries table](../../../framework/backend/Tables/I18n/HilosI18nCountriesTable.php)
+read base names in the default language.
+
+The language window already shows native language names, puts the countryless
+locale first and keeps the supplied order for the other variants, sorted by
+their displayed English country name or code. With the built-in names and
+`en`, `en-GB` and `en-US` all available, it shows `English` and lists `en`
+first, then `en-GB` (`United Kingdom`) and `en-US` (`United States`).
+
+- Read the [reference](languages-and-countries.md) for a nonempty override
+  for the reader's variant, then a nonempty base name in the reader's
+  language, stopping there even if the default language has a name
+  (not in the code yet — HIL-2993).
+- For a `ru-UA` reader looking at `en-GB`, a missing `ru-UA` override for
+  `gb` gives the `ru` base name `Великобритания` if present
+  (not in the code yet — HIL-2993).
+- Update the open country card and the available-language list for each
+  recipient in that recipient's language (not in the code yet — HIL-2995).
+- Order the chooser's country variants by the country name or code supplied
+  for that reader (not in the code yet — HIL-3000).
+- When both reader-specific names are missing, use the code as the chooser
+  and table display value and pair it with a localized “Unnamed country”
+  label for the card. Preserve the stored value and its origin
+  (not in the code yet — HIL-3000).
+- Search and sort the name column by the displayed name or substitute
+  code, recomputing the row's text, membership and position for that
+  reader whenever the displayed value changes
+  (not in the code yet — HIL-3002).
+
+### An Open Date Picker
+
+Today the [controller](../../../framework/frontend/core/src/primitives/dateTimePicker.ts)
+resolves control labels at creation. `setFactors()` changes display factors
+and leaves those labels in place. The
+[Status work window](../../../framework/frontend/core/src/admin/status/hilosStatusWorkActions.ts)
+takes the zone and [regional factors](#the-formats-a-reader-sees) on opening.
+
+Suppose March is open, the reader has typed `04` for the day in `DD.MM.YYYY`
+and the year is still empty. The picker uses a 24-hour clock and starts the
+week on Monday. Assume the framework has complete base texts for the date
+words and controls, with no overrides.
+
+- **Language alone** — when another tab of the account switches from English
+  to Russian, supply the open picker with month and weekday names and control
+  labels from framework `ru` (`March` → `Март`, `Monday` → `Понедельник`,
+  `Today` → `Сегодня`) immediately, preserving the typed parts, focus and
+  open month (not in the code yet — HIL-2999).
+- **Region changes too** — even if the new region uses `MM/DD/YYYY`, a
+  12-hour clock and Sunday first, keep the order, separators, clock, week
+  start and zone captured at opening so `04` still means day four
+  (not in the code yet — HIL-2999).
+- **Next opening** — take the current zone and the new region's factors,
+  with the month first and `/` between the parts in this example
+  (not in the code yet — HIL-2999).
+
+For the words visible in a connected picker, see the Open calendar row in
+[First Screens In Each SDK](#first-screens-in-each-sdk).
+
+### First Screens In Each SDK
+
+| Visible result | Vue | React | Angular |
+|---|---|---|---|
+| Localized sign-out hint, only the sign-out arrow mirrored in RTL | Shared header (not in the code yet — HIL-3003) | Shared header (not in the code yet — HIL-3010) | Shared header (not in the code yet — HIL-3017) |
+| Translated controls and reader-specific country names | Language window (not in the code yet — HIL-3004) | Language window (not in the code yet — HIL-3011) | Language window (not in the code yet — HIL-3018) |
+| Translated headings, search prompt and session counts | Users (not in the code yet — HIL-3005) | Users (not in the code yet — HIL-3012) | Users (not in the code yet — HIL-3019) |
+| Localized navigation and page text | Profile (not in the code yet — HIL-3006) | Profile (not in the code yet — HIL-3013) | Profile (not in the code yet — HIL-3020) |
+| Names or codes in the reader's search results and sort order | Countries (not in the code yet — HIL-3007) | Countries (not in the code yet — HIL-3014) | Countries (not in the code yet — HIL-3021) |
+| Name in the reader's language or code with a localized label | Country card (not in the code yet — HIL-3008) | Country card (not in the code yet — HIL-3015) | Country card (not in the code yet — HIL-3022) |
+| Translated names and controls with the draft intact | Open calendar (not in the code yet — HIL-3009) | Open calendar (not in the code yet — HIL-3016) | Open calendar (not in the code yet — HIL-3023) |
 
 ## The Formats A Reader Sees
 
@@ -389,12 +659,13 @@ off, so a stand's tab writes in the formats of the countryless `en` locale. An
 administrator's edit of a locale's formats reaches an open tab with that tab's
 next handshake response.
 
-The templates are numeric only, so every word inside a written date — the
-names of months and weekdays, `today`, `yesterday` and `tomorrow`, `AM` and
-`PM` — is an interface string: English, like the rest of the interface, until
-the interface is translated (HIL-2280). The words live in one module,
+The region supplies the numeric templates. Today the formatter and the
+picker share English month and weekday names and `AM` and `PM` from
 [`readerWords.ts`](../../../framework/frontend/core/src/format/readerWords.ts),
-which the formatter and the date picker both read.
+which also supplies the formatter's `today`, `yesterday` and `tomorrow`.
+Take those words from [interface translations](#interface-translations) and
+update them with the language, including in
+[an open picker](#an-open-date-picker) (not in the code yet — HIL-2999).
 
 `hilosTabPickerFactors()`, exported from `@hilos/core/base`, gives a date
 picker the order of the date parts and their separator from the region's date
@@ -562,11 +833,13 @@ retells this rule for the code that orders a send; this section is the canon.
 
 ## What This Page Does Not Decide
 
-These keys are pointers to later work, not implementation markers:
+For reading interface text see [Interface Translations](#interface-translations).
+The following keys point to separate work.
 
-- The region and the translation of letters — HIL-2281.
-- Translation of the interface and a preview of a switched-off language —
-  HIL-2280.
+- Manual catalog changes and their delivery — HIL-2920.
+- Translation editors — HIL-2679.
+- Audit and preview of a switched-off language — HIL-2680.
+- Action results, messages and the region and translation of letters — HIL-2281.
 - Editions on language addresses, `hreflang`, and prerendering chat by
   `Accept-Language` — HIL-130.
 - The week start of analytics — HIL-1402.
