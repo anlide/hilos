@@ -241,6 +241,7 @@ export {
   chooseAccount,
   confirmConsent,
   denyConsent,
+  expectOAuthCallback,
   signInAs,
   waitForProviderWindow,
 } from './standOAuthUser.js'

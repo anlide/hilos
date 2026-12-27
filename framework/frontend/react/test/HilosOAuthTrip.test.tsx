@@ -1,11 +1,5 @@
-// The React peer of vue/src/auth/HilosOAuthWaitModal.test.ts and
-// HilosOAuthCallbackPage.test.ts (HIL-633): the shell-mounted waiting modal, and
-// the callback route's two jobs.
-//
-// The one worth the most is the negative: opened as a trip's window, the callback
-// route dispatches NOTHING — it hands the return to the page that started the trip
-// and closes. Dispatching from there is the old behavior the ticket removed, and it
-// is invisible from the screen, so a test is the only place it can be held down.
+// The React peer of vue/src/auth/HilosOAuthWaitModal.test.ts (HIL-633): the
+// shell-mounted waiting modal over a real trip.
 import {
   cancelOAuthTrip,
   createHilosAuthContext,
@@ -15,17 +9,13 @@ import {
   type ActionHandle,
   type ActionLifecycle,
   type AuthMethodEntry,
-  type HilosAuthContext,
   type HilosConnection,
   type HilosOAuthLogin,
-  type HilosRouter,
 } from '@hilos/core/base'
 import { act, cleanup, fireEvent, render } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
-import { HilosOAuthCallbackPage } from '../src/auth/HilosOAuthCallbackPage.js'
 import { HilosOAuthWaitModal } from '../src/auth/HilosOAuthWaitModal.js'
-import { HilosRouterContext } from '../src/hilosRouterContext.js'
 
 /**
  * A scope manager holding the enabled sign-in methods, the way a handshake puts
@@ -54,14 +44,10 @@ function byId(id: string): HTMLElement | null {
   return document.querySelector<HTMLElement>(`[data-id="${id}"]`)
 }
 
-/** One test's world: the bound client, its window double, and what it dispatched. */
+/** One test's world: the bound client and its window double. */
 interface TripWorld {
   oauth: HilosOAuthLogin
-  context: HilosAuthContext
   window: { closed: boolean }
-  dispatched: string[]
-  navigated: string[]
-  router: HilosRouter
   unbind(): void
 }
 
@@ -72,8 +58,6 @@ interface TripWorld {
  * @returns The world the tests run trips in.
  */
 function tripWorld(): TripWorld {
-  const dispatched: string[] = []
-  const navigated: string[] = []
   const opened = {
     closed: false,
     close: (): void => {
@@ -87,9 +71,7 @@ function tripWorld(): TripWorld {
   } as unknown as HilosConnection
 
   const actions = {
-    dispatch: (action: string) => {
-      dispatched.push(action)
-
+    dispatch: () => {
       return {
         requestId: 'req-1',
         loading: createSignal(false),
@@ -114,29 +96,9 @@ function tripWorld(): TripWorld {
 
   return {
     oauth,
-    context,
     window: opened,
-    dispatched,
-    navigated,
-    router: {
-      navigate: (pathname: string) => navigated.push(pathname),
-    } as unknown as HilosRouter,
     unbind: oauth.bindOAuthTrip(),
   }
-}
-
-/**
- * Render the callback route with the router provided the way an app provides it.
- *
- * @param world The world the route dispatches and navigates through.
- * @returns The render result.
- */
-function renderCallback(world: TripWorld) {
-  return render(
-    <HilosRouterContext.Provider value={world.router}>
-      <HilosOAuthCallbackPage context={world.context} />
-    </HilosRouterContext.Provider>,
-  )
 }
 
 let active: TripWorld | null = null
@@ -147,8 +109,6 @@ afterEach(() => {
   active?.unbind()
   active = null
   vi.restoreAllMocks()
-  Reflect.deleteProperty(window, 'opener')
-  window.history.replaceState({}, '', '/')
 })
 
 describe('HilosOAuthWaitModal', () => {
@@ -190,45 +150,5 @@ describe('HilosOAuthWaitModal', () => {
 
     expect(world.window.closed).toBe(true)
     expect(world.oauth.trip.get()).toBeNull()
-  })
-})
-
-describe('HilosOAuthCallbackPage', () => {
-  it('couriers the return to its opener and closes, dispatching nothing', async () => {
-    window.history.replaceState({}, '', '/auth/callback?code=c-1&state=s-1')
-    const posted: unknown[] = []
-    Object.defineProperty(window, 'opener', {
-      configurable: true,
-      value: { postMessage: (message: unknown) => posted.push(message) },
-    })
-    const close = vi.spyOn(window, 'close').mockImplementation(() => undefined)
-    const world = tripWorld()
-    active = world
-
-    await act(async () => {
-      renderCallback(world)
-    })
-
-    expect(posted).toEqual([
-      { type: 'hilos.oauth.return', code: 'c-1', state: 's-1', error: '' },
-    ])
-    expect(close).toHaveBeenCalled()
-    expect(world.dispatched).toEqual([])
-    expect(world.navigated).toEqual([])
-  })
-
-  it('refuses a cold return that carries nothing to exchange', async () => {
-    window.history.replaceState({}, '', '/auth/callback')
-    const world = tripWorld()
-    active = world
-
-    await act(async () => {
-      renderCallback(world)
-    })
-
-    expect(world.dispatched).toEqual([])
-    expect(byId('auth-oauth-callback-error')?.textContent).toContain(
-      'invalid or incomplete',
-    )
   })
 })

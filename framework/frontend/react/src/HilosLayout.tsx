@@ -56,7 +56,8 @@
 // document waits for a decision, the window it opens (raised by itself on a
 // sign-in in this tab), and, once the deadline has passed and the account is
 // frozen, the same screen in the content's place on every page the freeze does
-// not leave open — after the "Access closed" card, before the content.
+// not leave open — after the "Access closed" card, before the content. An OAuth
+// return page standing alone in the content stays up instead.
 // Styling is Bootstrap classes only and
 // the shell carries no CSS of its own (styling-rules.md); the status and admin
 // icons are Bootstrap Icons (`bi-*`), shipped with the view layer
@@ -122,6 +123,7 @@ import {
   subscribeSignal,
 } from '@hilos/core/base'
 import {
+  isValidElement,
   useCallback,
   useContext,
   useEffect,
@@ -139,6 +141,7 @@ import { HilosMaintenance } from './HilosMaintenance.js'
 import { LoadingButton } from './LoadingButton.js'
 import { HilosToastHost } from './HilosToastHost.js'
 import type { HilosToastCorner } from './hilosToastCorner.js'
+import { HilosOAuthCallbackPage } from './auth/HilosOAuthCallbackPage.js'
 import { HilosOAuthWaitModal } from './auth/HilosOAuthWaitModal.js'
 import { HilosLanguageWindow } from './HilosLanguageWindow.js'
 import { HilosModal } from './HilosModal.js'
@@ -193,7 +196,10 @@ export interface HilosLayoutProps {
    * trial notice. Optional — omit it and the region carries only those.
    */
   banner?: ReactNode
-  /** The routed page content rendered in the shell body. */
+  /**
+   * The routed page content rendered in the shell body. HilosOAuthCallbackPage has
+   * to be the direct, only element here to stay up over the terms screen.
+   */
   children?: ReactNode
 }
 
@@ -656,6 +662,10 @@ export function HilosLayout({
     !publicStatus &&
     frozen &&
     !HILOS_FROZEN_OPEN_PAGES.includes(currentRoute.page ?? '')
+  // A provider's return finishes its hand-over even in a frozen session. The type
+  // names the page on whatever path a project configured for it.
+  const oauthReturnShown =
+    isValidElement(children) && children.type === HilosOAuthCallbackPage
   useEffect(() => {
     if (frozenShown) {
       void hilosLegalReconsent.load()
@@ -1007,7 +1017,7 @@ export function HilosLayout({
                     >
                       {accountBlocked !== null && !publicStatus ? (
                         <HilosAccountBlocked notice={accountBlocked} />
-                      ) : frozenShown ? (
+                      ) : frozenShown && !oauthReturnShown ? (
                         <div
                           className="row justify-content-center"
                           data-id="legal-frozen-screen"

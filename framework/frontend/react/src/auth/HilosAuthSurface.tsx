@@ -69,12 +69,14 @@ import {
   oauthTripTitle,
   PASSWORD_METHOD_KEY,
   PASSWORD_MIN_LENGTH,
+  sessionAccountBlocked,
   sessionAuthMethods,
   sessionCodeDelivery,
   sessionPasskeyAllowsUnproven,
   sessionPendingAck,
   sessionPendingAuthStep,
   sessionSecondFactorPolicy,
+  sessionUserId,
   shouldLowerAckPanel,
   SMS_CODE_CHANNEL,
   TELEGRAM_CODE_CHANNEL,
@@ -1170,6 +1172,8 @@ export function HilosAuthSurface({ context }: HilosAuthSurfaceProps) {
   // an ordinary mount never touches the wire, while a mount where the session
   // names the identifier step (a lost race) asks address detection, safe under
   // StrictMode because the second mount's reset() orphans the first reply (HIL-1027).
+  // Provider consent is the one step the cleanup would spend, so it waits a
+  // microtask and only the mount that stays enters it.
   useEffect(() => {
     /**
      * Whether a converge is about the identifier this surface is waiting on.
@@ -1334,7 +1338,33 @@ export function HilosAuthSurface({ context }: HilosAuthSurfaceProps) {
       auth.applyExternal(patch)
     }
 
+    // A provider trip may have ended on consent before this form opened. Leaving
+    // the consent step drops the provider's proof, so entering it at once would
+    // leave StrictMode's second mount nothing to show.
+    let left = false
+    queueMicrotask(() => {
+      if (
+        left ||
+        authAckToFlowPatch(pendingAck.get()) !== null ||
+        pendingAuthStep.get() !== null ||
+        oauth.peekOAuthLink() !== null ||
+        sessionAccountBlocked(context.scopes).get() !== null ||
+        sessionUserId(context.scopes).get() !== null
+      ) {
+        return
+      }
+      const account = oauth.peekOAuthAccount()
+      if (account !== null) {
+        auth.applyExternal({
+          step: 'consent',
+          intent: 'register',
+          methodKey: account.provider,
+        })
+      }
+    })
+
     return () => {
+      left = true
       auth.reset()
       stopWatchingChannels()
       stopRefreshingConsent()

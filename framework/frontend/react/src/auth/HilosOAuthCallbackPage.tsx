@@ -1,61 +1,46 @@
-// The OAuth callback relay (HIL-281, HIL-633), the React peer of
-// framework/frontend/vue/src/auth/HilosOAuthCallbackPage.vue. The provider brings a
-// browser window back to this static SPA route (/auth/callback?code=…&state=…), and
-// this view has exactly two jobs, depending on which window it is.
-//
-// COURIER — the usual one. The trip opened this window, so it has an opener: hand
-// the return over by postMessage and close. Nothing is dispatched from here, because
-// the daemon answers the exchange on the acceptKey of the connection that asked, and
-// the connection that must hear the answer is the one in the page the person never
-// left.
-//
-// COLD — no opener, which means the window that started the trip is gone (it was
-// closed while the person was at the provider, or somebody opened this URL
-// directly). Then this page is the only one left to finish in: the core runs the
-// exchange over this document's own connection and this view navigates on the
-// outcome. It is the only way to complete a link whose starting window is gone.
-//
-// The outcome itself is the core's to decide either way; what is left here is where
-// to go and what to say when it will not complete.
+// The page an OAuth provider returns a window to, the React peer of
+// framework/frontend/vue/src/auth/HilosOAuthCallbackPage.vue. Core finds the tab
+// that started the attempt and hands the return to it; that tab closes this
+// window. Only a sign-in whose tab is gone can continue here, in the same session.
+// A link always needs its original profile tab.
 // Bootstrap classes only, no CSS of its own (styling-rules.md).
-import { useContext, useEffect, useMemo, useRef, useState } from 'react'
+import { useContext, useEffect, useMemo, useState } from 'react'
 import {
   createOAuthLogin,
+  HILOS_PAGE_ROUTES,
+  HilosPages,
   OAUTH_RETURN_MESSAGE_TYPE,
+  relayOAuthReturn,
   type HilosAuthContext,
-  type OAuthReturnMessage,
 } from '@hilos/core/base'
 
 import { HilosRouterContext } from '../hilosRouterContext.js'
 
-// The home path a successful sign-in lands on; also the "back to sign-in" target,
-// where the auth surface shows for the still-anonymous session.
+// Where a finished sign-in lands, and a closed account with its card over the shell.
 const HOME_PATH = '/'
 
-// The profile path a successful account link (HIL-401) returns to: the link was
-// started there, the session is unchanged, and the new method now shows in the list.
-const PROFILE_PATH = '/profile'
+// The protected profile opens the sign-in form for a guest, on whatever step the
+// attempt left behind.
+const PROFILE_PATH = HILOS_PAGE_ROUTES[HilosPages.PROFILE]
 
 /** The column the relay stands in, the width the mockup gives it. */
 const MAX_WIDTH = { maxWidth: '24rem' }
 
 /** Props for {@link HilosOAuthCallbackPage}. */
 export interface HilosOAuthCallbackPageProps {
-  /** The project context the cold path dispatches over. */
+  /** The project context the return page dispatches over. */
   context: HilosAuthContext
 }
 
 /**
- * The route an OAuth provider brings a window back to: courier the return home, or
- * finish it here when there is no home left to courier it to.
+ * The route an OAuth provider brings a window back to: relay the return through
+ * core, then follow the outcome or show why the attempt did not finish.
  *
  * @param props The project's auth context.
  */
 export function HilosOAuthCallbackPage({
   context,
 }: HilosOAuthCallbackPageProps) {
-  // The framework OAuth client, bound to that context. The trip state it reads is
-  // the framework module's own, so a cold return here sees the stash the start left.
   const oauth = useMemo(() => createOAuthLogin(context), [context])
 
   const router = useContext(HilosRouterContext)
@@ -65,58 +50,46 @@ export function HilosOAuthCallbackPage({
     )
   }
 
-  // The relay outcome: `verifying` while the cold exchange is in flight, `error`
-  // once it fails. Every other ending navigates away, so it needs no visible state.
   const [status, setStatus] = useState<'verifying' | 'error'>('verifying')
   const [message, setMessage] = useState('')
+  const [linkIncomplete, setLinkIncomplete] = useState(false)
 
-  // The return is handed over — or exchanged — exactly once per mounted view: both
-  // spend the code, and React's development double-mount would otherwise do it
-  // twice.
-  const relayed = useRef(false)
-
+  // StrictMode's second mount starts a relay of its own. The first is stopped in
+  // the same tick, before core's asynchronous wait for the session lets it send.
   useEffect(() => {
     const params = new URLSearchParams(window.location.search)
-    const payload: OAuthReturnMessage = {
-      type: OAUTH_RETURN_MESSAGE_TYPE,
-      code: params.get('code') ?? '',
-      state: params.get('state') ?? '',
-      error: params.get('error') ?? '',
-    }
-    // A browser with no opener answers null; a DOM that never defines the property
-    // at all answers undefined, and both mean the same thing — nobody to hand this
-    // to.
-    const opener = (window.opener ?? null) as Window | null
-    if (opener !== null) {
-      if (!relayed.current) {
-        relayed.current = true
-        // Targeted at our own origin, so the message cannot be read by a document
-        // that merely happens to hold a handle on this window.
-        opener.postMessage(payload, window.location.origin)
-        window.close()
-      }
+    const codes = params.getAll('code')
+    const states = params.getAll('state')
+    const errors = params.getAll('error')
+    const singleResult = codes.length + errors.length === 1
 
-      return
-    }
-
-    // Armed before the resume, because a return with nothing to exchange is refused
-    // synchronously and would otherwise be answered to nobody.
+    // Core reports incomplete returns synchronously, so listen first.
     const unsubscribeOutcome = oauth.subscribeOAuthOutcome((outcome) => {
       if (outcome.kind === 'error') {
         setStatus('error')
         setMessage(outcome.message)
+        setLinkIncomplete(outcome.intent === 'link')
 
         return
       }
-      router.navigate(outcome.kind === 'linked' ? PROFILE_PATH : HOME_PATH)
+      router.navigate(
+        outcome.kind === 'signed_in' || outcome.kind === 'account_blocked'
+          ? HOME_PATH
+          : PROFILE_PATH,
+      )
     })
-    if (!relayed.current) {
-      relayed.current = true
-      oauth.resumeOAuthReturn(payload.code, payload.state, payload.error)
-    }
+    const stopRelay = relayOAuthReturn(context, {
+      type: OAUTH_RETURN_MESSAGE_TYPE,
+      code: singleResult ? (codes[0] ?? '') : '',
+      state: states.length === 1 ? states[0] : '',
+      error: singleResult ? (errors[0] ?? '') : '',
+    })
 
-    return unsubscribeOutcome
-  }, [oauth, router])
+    return () => {
+      unsubscribeOutcome()
+      stopRelay()
+    }
+  }, [context, oauth, router])
 
   return (
     <section
@@ -138,14 +111,16 @@ export function HilosOAuthCallbackPage({
           >
             {message}
           </div>
-          <button
-            type="button"
-            className="btn btn-link p-0"
-            data-id="auth-oauth-to-login"
-            onClick={() => router.navigate(HOME_PATH)}
-          >
-            Back to sign in
-          </button>
+          {!linkIncomplete && (
+            <button
+              type="button"
+              className="btn btn-link p-0"
+              data-id="auth-oauth-to-login"
+              onClick={() => router.navigate(PROFILE_PATH)}
+            >
+              Back to sign in
+            </button>
+          )}
         </>
       )}
     </section>

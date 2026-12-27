@@ -48,6 +48,7 @@ import {
   createSignal,
   DEFAULT_DETECT_DEBOUNCE_MS,
   DEFAULT_SPINNER_DELAY_MS,
+  dropOAuthAccount,
   MAGIC_LINK_METHOD_KEY,
   OAUTH_AUTHORIZE_SIGNAL,
   OAUTH_RESULT_SIGNAL,
@@ -71,6 +72,7 @@ import {
   type WebSocketLike,
 } from '@hilos/core/base'
 import { act, cleanup, fireEvent, render } from '@testing-library/react'
+import { StrictMode } from 'react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import { HilosAuthSurface } from '../src/auth/HilosAuthSurface.js'
@@ -134,6 +136,19 @@ const RESUMED_CODE_STEP = {
   resendAt: Date.now() + 60000,
   code: null,
   message: null,
+}
+
+/** The handshake node of a held sign-in: the code step, naming nobody. */
+const HELD_STEP = {
+  identifier: null,
+  kind: null,
+  intent: 'login',
+  step: 'second_factor',
+  channel: null,
+  expiresAt: Date.now() + 600000,
+  code: null,
+  message: null,
+  secondFactor: { trustDeviceDays: 30, resetEffectiveAt: null },
 }
 
 /**
@@ -766,6 +781,9 @@ const GITHUB_PROVIDER = 'oauth:github'
  */
 const OAUTH_REASON_LOGIN_FAILED = 'oauth_login_failed'
 
+/** The address the provider vouches for in the held-consent cases. */
+const PROVIDER_EMAIL = 'new@example.test'
+
 /** What the trip says when a sign-in exchange failed (oauthLogin.ts). */
 const OAUTH_FAILED_MESSAGE = 'OAuth login failed. Please try again.'
 
@@ -940,6 +958,26 @@ function oauthTripWorld(): TripWorld {
   activeTrip = world
 
   return world
+}
+
+/**
+ * Finish an OAuth exchange before a sign-in surface has mounted.
+ *
+ * @param world The trip world to run it in.
+ */
+async function holdProviderConsent(world: TripWorld): Promise<void> {
+  const oauth = createOAuthLogin(world.context)
+  await oauth.startOAuthLogin(GITHUB_PROVIDER)
+  world.courier('')
+  world.emit(OAUTH_RESULT_SIGNAL, {
+    acceptKey: 'accept-1',
+    provider: GITHUB_PROVIDER,
+    reason: OAUTH_REASON_CONSENT_REQUIRED,
+    message: null,
+    email: PROVIDER_EMAIL,
+    accountToken: 'signed-account-token',
+  })
+  expect(oauth.peekOAuthAccount()?.email).toBe(PROVIDER_EMAIL)
 }
 
 describe('HilosAuthSurface Continue waits for its subscription (HIL-1557)', () => {
@@ -2640,6 +2678,114 @@ describe('HilosAuthSurface', () => {
     },
   )
 
+  it('restores provider consent on a form opened after the exchange and drops it when the form leaves', async () => {
+    const world = oauthTripWorld()
+    await holdProviderConsent(world)
+    const open = vi.mocked(window.open)
+    const mounted = render(
+      <StrictMode>
+        <HilosAuthSurface context={world.context} />
+      </StrictMode>,
+    )
+    await flush()
+
+    expect(byId('auth-consent-provider')?.textContent).toBe(PROVIDER_EMAIL)
+    expect(open).toHaveBeenCalledOnce()
+
+    mounted.unmount()
+    expect(createOAuthLogin(world.context).peekOAuthAccount()).toBeNull()
+  })
+
+  it('starts no consent from a form that left in the tick it opened', async () => {
+    const world = oauthTripWorld()
+    await holdProviderConsent(world)
+    const dispatch = vi.spyOn(world.context.actions, 'dispatch')
+    try {
+      render(<HilosAuthSurface context={world.context} />).unmount()
+      await flush()
+      expect(dispatch).not.toHaveBeenCalled()
+
+      render(<HilosAuthSurface context={world.context} />)
+      await flush()
+      expect(dispatch.mock.calls.map(([action]) => action)).toEqual([
+        AUTH_ACTION_LEGAL_CONSENT,
+      ])
+    } finally {
+      cleanup()
+      dropOAuthAccount()
+    }
+  })
+
+  it.each<
+    [
+      kind: string,
+      element: string,
+      arrange: (context: HilosAuthContext) => (() => void) | void,
+    ]
+  >([
+    [
+      'a second factor being waited for',
+      'auth-code',
+      ({ scopes }) =>
+        scopes.session.data.set(PENDING_AUTH_STEP_SLOT, HELD_STEP),
+    ],
+    [
+      'a session acknowledgement',
+      'auth-continue',
+      ({ scopes }) =>
+        scopes.session.data.set(PENDING_ACK_SLOT, SESSION_ACK_REGISTERED),
+    ],
+    [
+      'a closed account',
+      'auth-identifier',
+      ({ scopes }) =>
+        scopes.session.data.set('accountBlocked', {
+          identifier: PROVIDER_EMAIL,
+        }),
+    ],
+    [
+      'a signed-in person',
+      'auth-identifier',
+      ({ scopes }) =>
+        scopes.session.data.set('currentUser', { entityType: 'user', id: 7 }),
+    ],
+    [
+      'a link started by email',
+      'auth-link-prompt',
+      (context) => {
+        const oauth = createOAuthLogin(context)
+        const userId = createSignal<number | null>(null)
+        const stopReplay = oauth.bindOAuthLinkReplay(userId)
+        oauth.armOAuthLink('existing@example.test', 'link-proof')
+
+        return () => {
+          // A sign-in is what consumes the armed link.
+          userId.set(7)
+          stopReplay()
+        }
+      },
+    ],
+  ])('puts %s before provider consent', async (_kind, element, arrange) => {
+    const world = oauthTripWorld()
+    await holdProviderConsent(world)
+    const settle = arrange(world.context)
+    try {
+      render(
+        <StrictMode>
+          <HilosAuthSurface context={world.context} />
+        </StrictMode>,
+      )
+      await flush()
+
+      expect(byId(element)).not.toBeNull()
+      expect(byId('auth-consent-provider')).toBeNull()
+    } finally {
+      cleanup()
+      settle?.()
+      dropOAuthAccount()
+    }
+  })
+
   it('returns quietly when the person ends the trip', async () => {
     const world = oauthTripWorld()
     render(<HilosAuthSurface context={world.context} />)
@@ -2689,19 +2835,6 @@ describe('HilosAuthSurface on a sign-in held on its second factor (HIL-494)', ()
   afterEach(() => {
     cleanup()
   })
-
-  /** The handshake node of a held sign-in: the code step, naming nobody. */
-  const HELD_STEP = {
-    identifier: null,
-    kind: null,
-    intent: 'login',
-    step: 'second_factor',
-    channel: null,
-    expiresAt: Date.now() + 600000,
-    code: null,
-    message: null,
-    secondFactor: { trustDeviceDays: 30, resetEffectiveAt: null },
-  }
 
   it('draws the code step restored by the handshake and sends the code as chosen', async () => {
     const { context, dispatched } = contextAnswering([PASSWORD_METHOD_KEY])

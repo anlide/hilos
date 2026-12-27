@@ -1,5 +1,6 @@
-import type { Page } from '@playwright/test'
+import type { Expect, Page } from '@playwright/test'
 
+import { AUTH_OAUTH_CALLBACK_PATH } from '../core/src/auth/authRoutes.js'
 import type { StandOAuthAccount } from '../scripts/standOAuth.mjs'
 
 // stub-oauth-user: the PERSON at the provider's window (HIL-923). The provider itself is
@@ -92,6 +93,34 @@ export async function denyConsent(providerWindow: Page): Promise<void> {
  */
 export async function abandonConsent(providerWindow: Page): Promise<void> {
   await providerWindow.close()
+}
+
+/**
+ * Wait for the provider to send its window back, and check the address it lands on: the
+ * product's return page on the installation's primary address, whichever address the trip
+ * began on.
+ *
+ * Start this before the person answers, in one `Promise.all` with the answer: the window
+ * may close as soon as it has handed the answer over.
+ *
+ * @param expect The calling spec's Playwright expect.
+ * @param providerWindow The provider's window, still on the consent screen.
+ * @param primary The stand's primary address, as `standAddresses` returns it.
+ */
+export async function expectOAuthCallback(
+  expect: Expect,
+  providerWindow: Page,
+  primary: string,
+): Promise<void> {
+  const frame = await providerWindow.waitForEvent(
+    'framenavigated',
+    (frame) => frame === providerWindow.mainFrame(),
+  )
+  const { origin, pathname } = new URL(frame.url())
+  expect({ origin, pathname }).toEqual({
+    origin: primary,
+    pathname: AUTH_OAUTH_CALLBACK_PATH,
+  })
 }
 
 /**

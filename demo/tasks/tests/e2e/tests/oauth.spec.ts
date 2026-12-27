@@ -2,14 +2,31 @@ import type { Page } from '@playwright/test'
 import { test, expect } from '../test.js'
 
 import {
+  PAGE_READY,
+  PASSWORD,
   uniqueEmail,
   abandonConsent,
+  acceptTermsAsNewAccount,
+  bindTestUser,
+  chooseAccount,
+  clickSubmit,
+  confirmConsent,
   denyConsent,
+  expectDocumentUnchanged,
+  expectOAuthCallback,
+  markDocument,
+  separateSessionAddress,
   signInAs,
   signUpAs,
+  typeInto,
   waitForProviderWindow,
   gotoPage,
 } from '../../../../../framework/frontend/e2e/index.js'
+import {
+  HilosPages,
+  resolveHilosPath,
+} from '../../../../../framework/frontend/core/src/base/index.js'
+import { standAddresses } from '../../../../../framework/frontend/scripts/standAddresses.mjs'
 import { dictateGatewayBehavior } from '../../../../../framework/frontend/scripts/standGateway.mjs'
 import {
   declareOAuthAccount,
@@ -17,55 +34,169 @@ import {
   type StandOAuthAccount,
   type StandOAuthProfile,
 } from '../../../../../framework/frontend/scripts/standOAuth.mjs'
+import { seedTestUser } from '../../../../../framework/frontend/scripts/testUser.mjs'
 
 test('signs in by OAuth provider redirect and callback (HIL-281)', async ({
+  browser,
   page,
 }) => {
-  // OAuth login drives mechanism B end to end through the stand's provider emulator
-  // (HIL-923, HIL-924): the click opens the provider's consent screen at its own
-  // address, the person picks the declared account and confirms, and the provider
-  // redirects that window back to /auth/callback with a real code. The monopolistic
-  // OAuth agent (a separate, leader-pinned process) exchanges the code for a token
-  // and reads userinfo over HTTPS, resolves the (provider, subject) to a fresh
-  // account after consent, and the bound session rides the current-user fan-out
-  // (HIL-161) that signs the visitor in. This is the login-path e2e that was missing while the
-  // callback handed the pending op to the agent through a never-synced runtime
-  // collection — the copy the agent read stayed empty.
+  // The whole trip through the stand's provider emulator (HIL-923, HIL-924), begun on
+  // an additional address whose session is not the primary address's. The provider only
+  // knows the return page on the primary address, so its window comes back as another
+  // visitor: it hands the answer to the tab that began the trip and changes nothing
+  // itself, and that tab does the exchange and closes the window (HIL-2827).
   //
-  // Quarantined as HIL-281 while the first sign-in after a fresh daemon hung. A
-  // frame for an agent still starting now waits for it in the master (HIL-629),
-  // and this flow was taken off quarantine on the first run against a fresh stand.
-  //
-  // The account is declared fresh — an id and an address no other test holds — so
-  // the sign-in asks for consent before minting an account instead of resolving
-  // somebody else's or landing in linking by address (HIL-282).
-  const account = await declareOAuthAccount('google', {
-    email: uniqueEmail(),
-  })
+  // On the server the OAuth agent (a separate, leader-pinned process) exchanges the code
+  // and reads userinfo over HTTPS, and the fresh account appears after consent to the
+  // terms. The account is declared fresh — an id and an address no other test holds — so
+  // the sign-in neither resolves somebody else's nor lands in linking by address
+  // (HIL-282).
+  const { primary } = standAddresses()
+  const additional = await separateSessionAddress(browser)
+  const email = uniqueEmail()
+  const name = 'Morgan Return'
+  const account = await declareOAuthAccount('google', { email, name })
 
-  await gotoPage(expect, page, '/profile')
+  async function openProvider(): Promise<Page> {
+    // Armed before the click: the click handler opens the window synchronously.
+    const providerWindow = waitForProviderWindow(page)
+    await page.getByTestId('auth-icon-oauth-google').click()
+    return providerWindow
+  }
+
+  await gotoPage(expect, page, `${additional}/profile`)
   await expect(page.getByTestId('auth-surface')).toBeVisible()
   await expect(page.getByTestId('profile-name')).toHaveCount(0)
 
-  // The trip runs in a window of its own (HIL-633): the provider sends that window
-  // back to /auth/callback, it couriers the code home and closes, and THIS page
-  // does the exchange — so the sign-in lands in place, on the gated page it
-  // started from, and the address never leaves it. The wait for that window starts
-  // BEFORE the click: the click handler opens it synchronously, and a wait begun
-  // after the click would miss the event.
-  const signingIn = signUpAs(page, account)
-  await page.getByTestId('auth-icon-oauth-google').click()
-  await signingIn
-  await expect(page.getByTestId('profile-name')).toBeVisible()
-  await expect(page.getByTestId('auth-surface')).toHaveCount(0)
-  await expect(page.getByTestId('auth-oauth-wait')).toHaveCount(0)
-  expect(new URL(page.url()).pathname).toBe('/profile')
+  await test.step('a refusal at the provider returns quietly to the form', async () => {
+    const providerWindow = await openProvider()
+    await Promise.all([
+      expectOAuthCallback(expect, providerWindow, primary),
+      providerWindow.waitForEvent('close'),
+      denyConsent(providerWindow),
+    ])
 
-  // The upgraded session persists: the gated profile now resolves in place, with the
-  // OAuth identity bound to the freshly created account.
-  await gotoPage(expect, page, '/profile')
-  await expect(page.getByTestId('profile-name')).toBeVisible()
+    await expect(page.getByTestId('auth-oauth-wait')).toHaveCount(0)
+    await expect(page.getByTestId('auth-identifier')).toBeVisible()
+    await expect(page.getByTestId('auth-error')).toHaveCount(0)
+    await expect(page.getByTestId('auth-notice')).toHaveCount(0)
+    await expect(page.getByTestId('profile-name')).toHaveCount(0)
+  })
+
+  await test.step('consent signs the person in on the address they began on', async () => {
+    const providerWindow = await openProvider()
+    await chooseAccount(providerWindow, account)
+    await Promise.all([
+      expectOAuthCallback(expect, providerWindow, primary),
+      providerWindow.waitForEvent('close'),
+      confirmConsent(providerWindow),
+    ])
+
+    await expect(page.getByTestId('auth-consent-provider')).toHaveText(email)
+    await acceptTermsAsNewAccount(page)
+    await expect(page.getByTestId('profile-name')).toHaveText(name)
+    await expect(page.getByTestId('auth-surface')).toHaveCount(0)
+    await expect(page.getByTestId('auth-oauth-wait')).toHaveCount(0)
+    await expect(page).toHaveURL(`${additional}/profile`)
+  })
+
+  // The session persists: a new document opens the gated profile at once.
+  await gotoPage(expect, page, `${additional}/profile`)
+  await expect(page.getByTestId('profile-name')).toHaveText(name)
   await expect(page.getByTestId('auth-surface')).toHaveCount(0)
+})
+
+const signInPath = resolveHilosPath(HilosPages.PROFILE_SIGN_IN)
+
+/**
+ * The person's ways to sign in are the password they were seeded with and nothing else.
+ *
+ * @param page The product's page, standing on the ways to sign in.
+ * @param email The address the person was seeded with.
+ */
+async function expectPasswordOnlyProfile(
+  page: Page,
+  email: string,
+): Promise<void> {
+  await expect(page.getByTestId('profile-identity-email')).toHaveText(email)
+  const rows = page.getByTestId('profile-identity-item')
+  await expect(rows).toHaveCount(1)
+  await expect(rows.getByTestId('profile-password-change')).toBeVisible()
+}
+
+// The return window opens on the primary address, where somebody else is signed in: a
+// link made by that window's own session would land on the wrong person.
+test('links GitHub from an additional address while another person is signed in on the primary one', async ({
+  browser,
+  context,
+  page,
+}) => {
+  const { primary } = standAddresses()
+  const additional = await separateSessionAddress(browser)
+  const owner = await seedTestUser({ email: uniqueEmail() })
+  const other = await seedTestUser({ email: uniqueEmail() })
+  const account = await declareOAuthAccount('github', {
+    email: uniqueEmail(),
+    login: 'casey-link',
+  })
+
+  const primaryPage = await context.newPage()
+  await bindTestUser(expect, primaryPage, other, { origin: primary })
+  await gotoPage(expect, primaryPage, primary + signInPath, PAGE_READY)
+  await expectPasswordOnlyProfile(primaryPage, other.email)
+
+  await bindTestUser(expect, page, owner, { origin: additional })
+  await gotoPage(expect, page, additional + signInPath, PAGE_READY)
+  await expectPasswordOnlyProfile(page, owner.email)
+  await markDocument(page)
+
+  await test.step('the password opens the choice of a way to add', async () => {
+    await clickSubmit(expect, page.getByTestId('profile-sign-in-add'))
+    await typeInto(page.getByTestId('step-up-password'), PASSWORD)
+    await clickSubmit(
+      expect,
+      page.getByTestId('profile-sign-in-add-step-up-confirm'),
+    )
+    await expect(
+      page.getByTestId('profile-oauth-link-oauth:github'),
+    ).toBeEnabled()
+  })
+
+  await test.step('consent adds one GitHub login to the document that asked', async () => {
+    const popup = waitForProviderWindow(page)
+    await page.getByTestId('profile-oauth-link-oauth:github').click()
+    const providerWindow = await popup
+    await chooseAccount(providerWindow, account)
+    await Promise.all([
+      expectOAuthCallback(expect, providerWindow, primary),
+      providerWindow.waitForEvent('close'),
+      confirmConsent(providerWindow),
+    ])
+
+    await expect(page.getByTestId('auth-oauth-wait')).toHaveCount(0)
+    await expect(page.getByTestId('profile-sign-in-add-modal')).toHaveCount(0)
+    const rows = page.getByTestId('profile-identity-item')
+    const github = rows.filter({
+      has: page
+        .getByTestId('identity-type')
+        .and(page.getByText('GitHub', { exact: true })),
+    })
+    await expect(github).toHaveCount(1)
+    await expect(github.getByTestId('identity-identifier')).toHaveText(
+      account.login,
+    )
+    await expect(rows).toHaveCount(2)
+    await expect(page.getByTestId('profile-identity-email')).toHaveText(
+      owner.email,
+    )
+    await expect(page).toHaveURL(additional + signInPath)
+    await expectDocumentUnchanged(expect, page)
+  })
+
+  await test.step('the person on the primary address gained nothing', async () => {
+    await gotoPage(expect, primaryPage, primary + signInPath, PAGE_READY)
+    await expectPasswordOnlyProfile(primaryPage, other.email)
+  })
 })
 
 /** What a sign-in the provider failed says, whichever way it failed (oauthLogin.ts). */

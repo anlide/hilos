@@ -42,11 +42,11 @@ import {
   chooseAccount,
   confirmConsent,
   denyConsent,
+  expectOAuthCallback,
   type TestCleanup,
   waitForProviderWindow,
 } from '../../../../../framework/frontend/e2e/index.js'
 import {
-  AUTH_OAUTH_CALLBACK_PATH,
   DATA_EXPORT_DOWNLOAD_PATH,
   HilosPages,
   resolveHilosPath,
@@ -687,21 +687,6 @@ test('finishes a sign-in letter ordered on the additional address: the link on t
   })
 })
 
-async function expectOAuthCallback(
-  providerWindow: Page,
-  primary: string,
-): Promise<void> {
-  const frame = await providerWindow.waitForEvent(
-    'framenavigated',
-    (frame) => frame === providerWindow.mainFrame(),
-  )
-  const { origin, pathname } = new URL(frame.url())
-  expect({ origin, pathname }).toEqual({
-    origin: primary,
-    pathname: AUTH_OAUTH_CALLBACK_PATH,
-  })
-}
-
 test('OAuth return in Chat reaches its own tab while another tab waits', async ({
   browser,
   page,
@@ -728,7 +713,7 @@ test('OAuth return in Chat reaches its own tab while another tab waits', async (
   await test.step('the additional tab receives its account and resumes its profile', async () => {
     await chooseAccount(additionalProvider, account)
     await Promise.all([
-      expectOAuthCallback(additionalProvider, primary),
+      expectOAuthCallback(expect, additionalProvider, primary),
       additionalProvider.waitForEvent('close'),
       confirmConsent(additionalProvider),
     ])
@@ -749,7 +734,7 @@ test('OAuth return in Chat reaches its own tab while another tab waits', async (
     ).toBeVisible()
     expect(primaryProvider.isClosed()).toBe(false)
     await Promise.all([
-      expectOAuthCallback(primaryProvider, primary),
+      expectOAuthCallback(expect, primaryProvider, primary),
       primaryProvider.waitForEvent('close'),
       denyConsent(primaryProvider),
     ])
@@ -794,7 +779,7 @@ test('OAuth return in Chat reaches the asking tab through a separate frozen sess
   const provider = await popup
   await chooseAccount(provider, account)
   await Promise.all([
-    expectOAuthCallback(provider, primary),
+    expectOAuthCallback(expect, provider, primary),
     provider.waitForEvent('close'),
     confirmConsent(provider),
   ])
@@ -828,7 +813,7 @@ test('OAuth return in Chat needs the original session when the asking tab closes
     await chooseAccount(provider, account)
     await page.close()
     await Promise.all([
-      expectOAuthCallback(provider, primary),
+      expectOAuthCallback(expect, provider, primary),
       confirmConsent(provider),
     ])
 
@@ -854,7 +839,7 @@ test('OAuth return in Chat needs the original session when the asking tab closes
     await chooseAccount(provider, account)
     await primaryPage.close()
     await Promise.all([
-      expectOAuthCallback(provider, primary),
+      expectOAuthCallback(expect, provider, primary),
       confirmConsent(provider),
     ])
 
@@ -957,7 +942,7 @@ test('links GitHub from an additional Chat address with a separate primary sessi
   await test.step('denying consent returns quietly through the primary address', async () => {
     const provider = await openProvider()
     await Promise.all([
-      expectOAuthCallback(provider, primary),
+      expectOAuthCallback(expect, provider, primary),
       provider.waitForEvent('close'),
       denyConsent(provider),
     ])
@@ -968,7 +953,7 @@ test('links GitHub from an additional Chat address with a separate primary sessi
     const provider = await openProvider()
     await chooseAccount(provider, account)
     await Promise.all([
-      expectOAuthCallback(provider, primary),
+      expectOAuthCallback(expect, provider, primary),
       provider.waitForEvent('close'),
       confirmConsent(provider),
     ])
@@ -1027,7 +1012,7 @@ test('leaves GitHub unlinked when the Chat profile changes before OAuth return',
 
   await chooseAccount(provider, account)
   await Promise.all([
-    expectOAuthCallback(provider, primary),
+    expectOAuthCallback(expect, provider, primary),
     provider.waitForEvent('close'),
     confirmConsent(provider),
   ])
