@@ -80,6 +80,8 @@ use Hilos\Database\Pages\PageCatalogResolver;
 use Hilos\Database\Schema\SetOwnershipGuard;
 use Hilos\Database\Schema\SetTree;
 use Hilos\Hilos;
+use Hilos\I18n\Exception\TranslationCatalogException;
+use Hilos\I18n\Exception\TranslationDeclarationException;
 use Hilos\Integrations\ServiceKey\ServiceKeyCatalogValidator;
 use Hilos\Mcp\DTO\McpOperationReplySignalData;
 use Hilos\Mcp\Exception\McpDeclarationException;
@@ -259,6 +261,14 @@ final class TopologyValidator
         }
         $this->validateMcpOperationRequestRoute($hilosClass::getAgentSignalRoutes(), $hilosClass::getPageSignalRoutes(), $errors);
         $this->validateSiteMcpServer($agents, $mcpOperations, $errors);
+        try {
+            // Startup only asks whether the catalog can be assembled; a reader assembles its own.
+            Hilos::translationCatalogOf($hilosClass);
+        } catch (TranslationDeclarationException $exception) {
+            $errors = [...$errors, ...$exception->errors];
+        } catch (TranslationCatalogException $exception) {
+            $errors[] = $exception->getMessage();
+        }
 
         if ($errors !== []) {
             throw InvalidTopologyException::forErrors($hilosClass, $errors);

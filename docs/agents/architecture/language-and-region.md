@@ -369,11 +369,16 @@ stored locale is missing, the tab still has a language and catalog formats.
 
 ### Which Set Wins
 
-Ship two catalogs in code, one for the project and one for the framework,
-with shared keys agreeing on purpose, kind (simple string, counted phrase
-or word) and parameters (not in the code yet — HIL-105).
-Combine the string keys declared for the same group in both catalogs and
-let the page name the words it needs (not in the code yet — HIL-105).
+Declare interface texts in code, in two catalogs: the framework's
+[`HilosTranslationCatalog`](../../../framework/backend/I18n/Translation/HilosTranslationCatalog.php)
+and the project's own, a `CatalogProviderInterface` class that its facade
+names in `TRANSLATION_CATALOG`; null means the project adds nothing.
+Strings that both declare for one group or one page combine. So do the lists
+of words a page needs, and either catalog may declare a listed word.
+Redeclare a framework string with the same kind (simple string or counted
+phrase), the same parameter names in any order and the same `number`, the
+parameter that picks the form. Words live apart, under `entities`, so a word
+and a string never meet.
 
 1. For **each declared key**, take the first complete set in the active
    language, falling back to the default language and finally the key itself
@@ -395,6 +400,57 @@ each row. All are complete unless a gap is shown.
 | Project `ru` has `Активны {count} сессии` for 2 but no form for 5. Framework `ru` has all forms | Framework `ru` supplies the entire phrase even for 2 because the project set is incomplete (not in the code yet — HIL-107) |
 | Only project `en` and framework `en` | Project `en` wins after both sources miss Russian (not in the code yet — HIL-107) |
 | Neither language has a complete translation of the declared key `sessions` | Show `sessions` verbatim because both searches failed (not in the code yet — HIL-107) |
+
+With `HilosFeature::I18N`, startup checks that the declarations are well
+formed and agree, not how complete the translation is. Without the feature
+there is no catalog: `Hilos::translationCatalog()` answers null and asks no
+provider.
+
+- A malformed or contradictory declaration, or a provider class that cannot
+  be read, refuses the start. Topology validation lists it with its other
+  errors, naming `TRANSLATION_CATALOG`, the source (`framework` or `project`)
+  and the place.
+- Give a new group a `purpose`, a note for the translator. A project adding
+  to a framework group may leave it out; each source keeps its own note, and
+  the two are not compared.
+- Each text stays under its source and its tag as written. A field or plural
+  form left out is not filled from another tag or source, and an empty
+  breadcrumb differs from an absent one.
+- Declaring a text switches nothing on: it registers no page and no
+  subscription and puts nothing on a screen. The catalog picks no winner
+  between sources or tags; that is the lookup order above.
+
+A project that words the built-in sign-out its own way and adds a counted
+phrase to the same group:
+
+```php
+final class ShopTranslationCatalog implements CatalogProviderInterface
+{
+    public static function getCatalog(): array
+    {
+        return [
+            TranslationKey::GROUPS => [
+                'layout' => [
+                    TranslationKey::STRINGS => [
+                        'menu_logout' => [TranslationKey::TEXT => ['en' => 'Log out']],
+                        'unread_total' => [
+                            TranslationKey::PARAMS => ['count'],
+                            TranslationKey::NUMBER => 'count',
+                            TranslationKey::TEXT => ['en' => [
+                                TranslationKey::ONE => '[[:count]] unread message',
+                                TranslationKey::OTHER => '[[:count]] unread messages',
+                            ]],
+                        ],
+                    ],
+                ],
+            ],
+        ];
+    }
+}
+```
+
+The catalog stores a substitution such as `[[:count]]` as written; `{count}`
+in the examples on this page stands in its place.
 
 ### Words And Whole Phrases
 

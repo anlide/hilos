@@ -91,7 +91,13 @@ use Hilos\Files\Upload\AbstractUploadTarget;
 use Hilos\Files\Upload\ProfilePhotoUploadTarget;
 use Hilos\Fs\Context\FsContext;
 use Hilos\I18n\AvailableLanguagesAudience;
+use Hilos\I18n\Exception\TranslationCatalogException;
+use Hilos\I18n\Exception\TranslationDeclarationException;
 use Hilos\I18n\TabLanguageReassessment;
+use Hilos\I18n\Translation\HilosTranslationCatalog;
+use Hilos\I18n\Translation\TranslationCatalog;
+use Hilos\I18n\Translation\TranslationDeclarationPath;
+use Hilos\I18n\Translation\TranslationSource;
 use Hilos\Integrations\ServiceKey\ServiceKeyCatalogStub;
 use Hilos\Mail\HilosMailer;
 use Hilos\Mcp\Exception\McpDeclarationException;
@@ -193,6 +199,16 @@ abstract class Hilos implements TruthSourceOwner
      * @var ?class-string<LegalCatalogProviderInterface>
      */
     protected const ?string LEGAL_CATALOG = null;
+
+    /**
+     * Optional translation catalog provider class: the project's own interface texts.
+     *
+     * Read only in a project that declares {@see HilosFeature::I18N}. The framework ships its
+     * texts in {@see HilosTranslationCatalog}, so null means the project adds none of its own.
+     *
+     * @var ?class-string<CatalogProviderInterface>
+     */
+    protected const ?string TRANSLATION_CATALOG = null;
 
     /**
      * Delivery-channel registry class (HIL-196).
@@ -885,6 +901,40 @@ abstract class Hilos implements TruthSourceOwner
             $hilosClass::frameworkMcpOperations(),
             $hilosClass::MCP_OPERATIONS,
             $hilosClass::AGENTS,
+        );
+    }
+
+    /**
+     * SCAFFOLD: no production caller yet; choosing the translation reads the catalog first (HIL-107).
+     *
+     * @return TranslationCatalog|null Running project's interface texts, or null without {@see HilosFeature::I18N}
+     * @throws TranslationCatalogException When the project's catalog provider cannot be read
+     * @throws TranslationDeclarationException When a declaration is malformed or contradicts the framework's
+     */
+    public static function translationCatalog(): ?TranslationCatalog
+    {
+        return static::translationCatalogOf(static::appClass());
+    }
+
+    /**
+     * Assembles the framework's texts with those of the named facade, asking no provider without the feature.
+     *
+     * @param class-string<Hilos> $hilosClass Facade whose declarations are being read
+     * @return TranslationCatalog|null Texts of both sources, or null when the facade does not declare {@see HilosFeature::I18N}
+     * @throws TranslationCatalogException When the project's catalog provider cannot be read
+     * @throws TranslationDeclarationException When a declaration is malformed or contradicts the framework's
+     */
+    public static function translationCatalogOf(string $hilosClass): ?TranslationCatalog
+    {
+        if (!in_array(HilosFeature::I18N, static::featuresOf($hilosClass), true)) {
+            return null;
+        }
+
+        $provider = $hilosClass::TRANSLATION_CATALOG;
+
+        return TranslationCatalog::fromDeclarations(
+            HilosTranslationCatalog::getCatalog(),
+            $provider === null ? [] : self::projectTranslations($provider),
         );
     }
 
@@ -2233,4 +2283,25 @@ abstract class Hilos implements TruthSourceOwner
         return null;
     }
 
+    /**
+     * @param string $provider Provider class the project names in TRANSLATION_CATALOG
+     * @return array<string, array<string, mixed>> Raw project declaration
+     * @throws TranslationCatalogException When the class does not exist, is no catalog provider or cannot be asked statically
+     */
+    private static function projectTranslations(string $provider): array
+    {
+        $reason = match (true) {
+            !class_exists($provider) => 'does not exist.',
+            !is_subclass_of($provider, CatalogProviderInterface::class) => 'must implement ' . CatalogProviderInterface::class . '.',
+            !is_callable([$provider, 'getCatalog']) => 'must implement getCatalog(), which is asked without an instance.',
+            default => null,
+        };
+        if ($reason !== null) {
+            throw new TranslationCatalogException(
+                TranslationDeclarationPath::root(TranslationSource::PROJECT)->error("class \"{$provider}\" {$reason}"),
+            );
+        }
+
+        return $provider::getCatalog();
+    }
 }
