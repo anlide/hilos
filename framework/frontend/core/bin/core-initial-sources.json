@@ -73,6 +73,8 @@
   "src/language/availableLanguages.ts",
   "src/language/browserLanguages.ts",
   "src/language/countryFlag.ts",
+  "src/language/integerFormRules.ts",
+  "src/language/integerForms.ts",
   "src/language/languageAddresses.ts",
   "src/language/languageChoiceState.ts",
   "src/language/languageMenu.ts",

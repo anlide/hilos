@@ -176,6 +176,7 @@ const languageMenuTypes = [
   'HilosLanguageMenuRow',
   'HilosLanguageSuggestion',
 ]
+const integerFormValues = ['integerFormsFor', 'selectIntegerForm'] as const
 const languageWindowValues = [
   'chooseInLanguageWindow',
   'closeLanguageWindow',
@@ -1665,6 +1666,9 @@ describe('core public entries', () => {
     for (const name of languageMenuValues) {
       expect(base, name).toHaveProperty(name)
     }
+    for (const name of integerFormValues) {
+      expect(base[name], name).toBeTypeOf('function')
+    }
     for (const name of languageWindowValues) {
       expect(base, name).toHaveProperty(name)
     }
@@ -2011,6 +2015,11 @@ describe('core public entries', () => {
     expect(baseExports.get('countryFlag'), 'countryFlag').toBe(
       countryFlagExports.get('countryFlag'),
     )
+    const integerFormExports = exportsOf('language/integerForms.ts')
+    for (const name of [...integerFormValues, 'IntegerForm']) {
+      expect(baseExports.get(name), name).toBeDefined()
+      expect(baseExports.get(name), name).toBe(integerFormExports.get(name))
+    }
     const languageMenuExports = exportsOf('language/languageMenu.ts')
     for (const name of [
       'formatHilosLanguageLabel',

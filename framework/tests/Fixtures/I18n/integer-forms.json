@@ -1,0 +1,308 @@
+[
+  {
+    "tags": [
+      "af", "an", "asa", "ast", "az", "bal", "bem", "bez", "bg", "bg-BG", "brx", "ca", "ce",
+      "cgg", "chr", "ckb", "da", "da-DK", "de", "de-AT", "de-CH", "de-DE", "de-LI", "dv", "ee",
+      "el", "el-CY", "el-GR", "en", "en-AU", "en-CA", "en-GB", "en-HK", "en-IE", "en-IL",
+      "en-IN", "en-MY", "en-NG", "en-NZ", "en-PH", "en-SG", "en-US", "en-ZA", "en-ZZ", "eo",
+      "es", "es-AR", "es-CL", "es-CO", "es-ES", "es-MX", "es-PE", "es-VE", "et", "et-EE", "eu",
+      "fi", "fi-FI", "fo", "fur", "fy", "gl", "gsw", "ha", "haw", "hu", "hu-HU", "ia", "ie",
+      "io", "it", "it-CH", "it-IT", "jgo", "jmc", "ka", "kaj", "kcg", "kk", "kkj", "kl", "ks",
+      "ksb", "ku", "ky", "lb", "lg", "lij", "lld", "mas", "mgo", "ml", "ml-IN", "mn", "mr",
+      "mr-IN", "nah", "nb", "nd", "ne", "nl", "nl-BE", "nl-NL", "nl-SR", "nn", "nnh", "no",
+      "no-NO", "nr", "ny", "nyn", "om", "or", "os", "pap", "ps", "pt-PT", "rm", "rof", "rwk",
+      "saq", "sc", "scn", "sd", "sdh", "seh", "sn", "so", "sq", "ss", "ssy", "st", "sv", "sv-FI",
+      "sv-SE", "sw", "sw-KE", "sw-TZ", "sw-UG", "syr", "ta", "ta-IN", "ta-LK", "ta-SG", "te",
+      "te-IN", "teo", "tig", "tk", "tn", "tr", "tr-TR", "ts", "ug", "ur", "ur-IN", "ur-PK", "uz",
+      "ve", "vec", "vo", "vun", "wae", "xh", "xog", "yi"
+    ],
+    "categories": ["one", "other"],
+    "samples": [
+      [-9007199254740991, "other"], [-1000000, "other"], [-2, "other"], [-1, "one"],
+      [0, "other"], [1, "one"], [2, "other"], [5, "other"], [11, "other"], [21, "other"],
+      [101, "other"], [999999, "other"], [1000000, "other"], [1000001, "other"],
+      [2000000, "other"], [9007199254740991, "other"]
+    ]
+  },
+  {
+    "tags": [
+      "ak", "am", "am-ET", "as", "bho", "bn", "bn-BD", "bn-IN", "csw", "doi", "fa", "fa-AF",
+      "fa-IR", "fa-TJ", "ff", "fr", "fr-BE", "fr-CA", "fr-CH", "fr-CI", "fr-DZ", "fr-FR",
+      "fr-LU", "fr-MA", "fr-SN", "gu", "guw", "hi", "hi-FJ", "hi-IN", "hi-NP", "hy", "kab", "kn",
+      "kn-IN", "kok", "ln", "mg", "nso", "pa", "pa-IN", "pa-PK", "pcm", "pt", "pt-AO", "pt-BR",
+      "pt-CV", "pt-MZ", "si", "ti", "wa", "zu", "zu-ZA"
+    ],
+    "categories": ["one", "other"],
+    "samples": [
+      [-1000000, "other"], [-1, "one"], [0, "one"], [1, "one"], [2, "other"], [5, "other"],
+      [11, "other"], [101, "other"], [999999, "other"], [1000000, "other"], [1000001, "other"],
+      [2000000, "other"]
+    ]
+  },
+  {
+    "tags": [
+      "ar", "ar-AE", "ar-DZ", "ar-EG", "ar-IQ", "ar-JO", "ar-KW", "ar-LB", "ar-MA", "ar-SA",
+      "ars"
+    ],
+    "categories": ["zero", "one", "two", "few", "many", "other"],
+    "samples": [
+      [-3, "few"], [0, "zero"], [1, "one"], [2, "two"], [3, "few"], [5, "few"], [10, "few"],
+      [11, "many"], [21, "many"], [99, "many"], [100, "other"], [101, "other"], [102, "other"],
+      [103, "few"], [110, "few"], [111, "many"], [200, "other"]
+    ]
+  },
+  {
+    "tags": [
+      "be", "ru", "ru-BY", "ru-KG", "ru-KZ", "ru-MD", "ru-RU", "ru-UA", "uk", "uk-UA"
+    ],
+    "categories": ["one", "few", "many"],
+    "samples": [
+      [-9007199254740991, "one"], [-1000000, "many"], [-22, "few"], [-21, "one"], [-11, "many"],
+      [0, "many"], [1, "one"], [2, "few"], [4, "few"], [5, "many"], [10, "many"], [11, "many"],
+      [12, "many"], [13, "many"], [14, "many"], [15, "many"], [21, "one"], [22, "few"],
+      [24, "few"], [25, "many"], [101, "one"], [102, "few"], [111, "many"], [999999, "many"],
+      [1000000, "many"], [1000001, "one"], [2000000, "many"], [9007199254740991, "one"]
+    ]
+  },
+  {
+    "tags": [
+      "blo", "cv", "ksh", "lag"
+    ],
+    "categories": ["zero", "one", "other"],
+    "samples": [
+      [-1, "one"], [0, "zero"], [1, "one"], [2, "other"], [10, "other"], [101, "other"]
+    ]
+  },
+  {
+    "tags": [
+      "bm", "bo", "dz", "hnj", "id", "id-ID", "ig", "ii", "ja", "ja-JP", "jbo", "jv", "jw",
+      "kde", "kea", "km", "ko", "ko-KR", "lkt", "lo", "ms", "my", "my-MM", "nqo", "osa", "qzz",
+      "qzz-ZZ", "sah", "ses", "sg", "su", "th", "th-TH", "to", "tpi", "und", "vi", "vi-VN", "wo",
+      "yo", "yo-BJ", "yo-NG", "yue", "zh", "zh-CN", "zh-HK", "zh-SG", "zh-TW"
+    ],
+    "categories": ["other"],
+    "samples": [
+      [-1, "other"], [0, "other"], [1, "other"], [2, "other"], [5, "other"], [11, "other"],
+      [21, "other"], [101, "other"], [1000000, "other"]
+    ]
+  },
+  {
+    "tags": [
+      "br"
+    ],
+    "categories": ["one", "two", "few", "other"],
+    "samples": [
+      [-1000000, "other"], [-21, "one"], [0, "other"], [1, "one"], [2, "two"], [3, "few"],
+      [4, "few"], [5, "other"], [9, "few"], [11, "other"], [12, "other"], [13, "other"],
+      [19, "other"], [21, "one"], [22, "two"], [23, "few"], [69, "few"], [71, "other"],
+      [72, "other"], [73, "other"], [81, "one"], [82, "two"], [91, "other"], [92, "other"],
+      [94, "other"], [99, "other"], [999999, "other"], [1000000, "other"], [1000001, "one"],
+      [2000000, "other"]
+    ]
+  },
+  {
+    "tags": [
+      "bs", "hr", "hr-HR", "sh", "sr", "sr-BA", "sr-ME", "sr-RS"
+    ],
+    "categories": ["one", "few", "other"],
+    "samples": [
+      [-22, "few"], [0, "other"], [1, "one"], [2, "few"], [4, "few"], [5, "other"],
+      [11, "other"], [12, "other"], [14, "other"], [15, "other"], [21, "one"], [22, "few"],
+      [24, "few"], [25, "other"], [101, "one"]
+    ]
+  },
+  {
+    "tags": [
+      "ceb", "fil", "tl"
+    ],
+    "categories": ["one", "other"],
+    "samples": [
+      [-16, "other"], [0, "one"], [1, "one"], [2, "one"], [3, "one"], [4, "other"], [5, "one"],
+      [6, "other"], [7, "one"], [8, "one"], [9, "other"], [10, "one"], [14, "other"],
+      [21, "one"], [24, "other"], [100, "one"]
+    ]
+  },
+  {
+    "tags": [
+      "cs", "cs-CZ", "sk", "sk-SK"
+    ],
+    "categories": ["one", "few", "other"],
+    "samples": [
+      [-4, "few"], [0, "other"], [1, "one"], [2, "few"], [3, "few"], [4, "few"], [5, "other"],
+      [11, "other"], [21, "other"], [101, "other"]
+    ]
+  },
+  {
+    "tags": [
+      "cy"
+    ],
+    "categories": ["zero", "one", "two", "few", "many", "other"],
+    "samples": [
+      [-6, "many"], [0, "zero"], [1, "one"], [2, "two"], [3, "few"], [4, "other"], [5, "other"],
+      [6, "many"], [7, "other"], [11, "other"], [21, "other"], [101, "other"]
+    ]
+  },
+  {
+    "tags": [
+      "dsb", "hsb", "sl", "sl-SI"
+    ],
+    "categories": ["one", "two", "few", "other"],
+    "samples": [
+      [-102, "two"], [0, "other"], [1, "one"], [2, "two"], [3, "few"], [4, "few"], [5, "other"],
+      [11, "other"], [21, "other"], [100, "other"], [101, "one"], [102, "two"], [103, "few"],
+      [104, "few"], [105, "other"]
+    ]
+  },
+  {
+    "tags": [
+      "ga"
+    ],
+    "categories": ["one", "two", "few", "many", "other"],
+    "samples": [
+      [-6, "few"], [0, "other"], [1, "one"], [2, "two"], [3, "few"], [6, "few"], [7, "many"],
+      [10, "many"], [11, "other"], [21, "other"]
+    ]
+  },
+  {
+    "tags": [
+      "gd"
+    ],
+    "categories": ["one", "two", "few", "other"],
+    "samples": [
+      [-11, "one"], [0, "other"], [1, "one"], [2, "two"], [3, "few"], [10, "few"], [11, "one"],
+      [12, "two"], [13, "few"], [19, "few"], [20, "other"], [21, "other"], [101, "other"]
+    ]
+  },
+  {
+    "tags": [
+      "gv"
+    ],
+    "categories": ["one", "two", "few", "other"],
+    "samples": [
+      [-40, "few"], [0, "few"], [1, "one"], [2, "two"], [3, "other"], [5, "other"], [11, "one"],
+      [12, "two"], [19, "other"], [20, "few"], [21, "one"], [22, "two"], [23, "other"],
+      [40, "few"], [60, "few"], [80, "few"], [99, "other"], [100, "few"], [120, "few"]
+    ]
+  },
+  {
+    "tags": [
+      "he", "he-IL", "iu", "naq", "sat", "se", "sma", "smi", "smj", "smn", "sms"
+    ],
+    "categories": ["one", "two", "other"],
+    "samples": [
+      [-2, "two"], [0, "other"], [1, "one"], [2, "two"], [3, "other"], [5, "other"],
+      [11, "other"], [21, "other"], [101, "other"]
+    ]
+  },
+  {
+    "tags": [
+      "is", "mk"
+    ],
+    "categories": ["one", "other"],
+    "samples": [
+      [-21, "one"], [0, "other"], [1, "one"], [2, "other"], [5, "other"], [11, "other"],
+      [21, "one"], [101, "one"], [111, "other"]
+    ]
+  },
+  {
+    "tags": [
+      "kw"
+    ],
+    "categories": ["zero", "one", "two", "few", "many", "other"],
+    "samples": [
+      [-1100000, "two"], [0, "zero"], [1, "one"], [2, "two"], [3, "few"], [4, "other"],
+      [5, "other"], [11, "other"], [12, "other"], [21, "many"], [22, "two"], [23, "few"],
+      [41, "many"], [42, "two"], [43, "few"], [61, "many"], [62, "two"], [63, "few"],
+      [81, "many"], [82, "two"], [83, "few"], [100, "other"], [101, "many"], [999, "other"],
+      [1000, "two"], [1001, "many"], [20000, "two"], [21000, "other"], [40000, "two"],
+      [41000, "other"], [60000, "two"], [80000, "two"], [99000, "other"], [100000, "two"],
+      [999999, "other"], [1000000, "other"], [1000001, "many"], [1001000, "two"],
+      [1100000, "two"], [2000000, "other"]
+    ]
+  },
+  {
+    "tags": [
+      "lt", "lt-LT"
+    ],
+    "categories": ["one", "few", "other"],
+    "samples": [
+      [-29, "few"], [0, "other"], [1, "one"], [2, "few"], [5, "few"], [9, "few"], [10, "other"],
+      [11, "other"], [12, "other"], [19, "other"], [20, "other"], [21, "one"], [22, "few"],
+      [29, "few"], [30, "other"], [101, "one"], [111, "other"]
+    ]
+  },
+  {
+    "tags": [
+      "lv", "lv-LV", "prg"
+    ],
+    "categories": ["zero", "one", "other"],
+    "samples": [
+      [-11, "zero"], [0, "zero"], [1, "one"], [2, "other"], [5, "other"], [9, "other"],
+      [10, "zero"], [11, "zero"], [12, "zero"], [19, "zero"], [20, "zero"], [21, "one"],
+      [22, "other"], [101, "one"], [111, "zero"]
+    ]
+  },
+  {
+    "tags": [
+      "mo", "ro", "ro-MD", "ro-RO"
+    ],
+    "categories": ["one", "few", "other"],
+    "samples": [
+      [-119, "few"], [0, "few"], [1, "one"], [2, "few"], [5, "few"], [11, "few"], [19, "few"],
+      [20, "other"], [21, "other"], [100, "other"], [101, "few"], [119, "few"], [120, "other"]
+    ]
+  },
+  {
+    "tags": [
+      "mt"
+    ],
+    "categories": ["one", "two", "few", "many", "other"],
+    "samples": [
+      [-119, "many"], [0, "few"], [1, "one"], [2, "two"], [3, "few"], [10, "few"], [11, "many"],
+      [19, "many"], [20, "other"], [21, "other"], [100, "other"], [101, "other"], [102, "other"],
+      [103, "few"], [111, "many"], [119, "many"], [120, "other"]
+    ]
+  },
+  {
+    "tags": [
+      "pl", "pl-PL"
+    ],
+    "categories": ["one", "few", "many"],
+    "samples": [
+      [-1, "one"], [0, "many"], [1, "one"], [2, "few"], [4, "few"], [5, "many"], [11, "many"],
+      [12, "many"], [14, "many"], [15, "many"], [21, "many"], [22, "few"], [24, "few"],
+      [25, "many"], [101, "many"]
+    ]
+  },
+  {
+    "tags": [
+      "sgs"
+    ],
+    "categories": ["one", "two", "few", "other"],
+    "samples": [
+      [-22, "few"], [0, "other"], [1, "one"], [2, "two"], [3, "few"], [5, "few"], [9, "few"],
+      [10, "other"], [11, "other"], [12, "other"], [19, "other"], [20, "other"], [21, "one"],
+      [22, "few"], [29, "few"], [30, "other"], [101, "one"]
+    ]
+  },
+  {
+    "tags": [
+      "shi"
+    ],
+    "categories": ["one", "few", "other"],
+    "samples": [
+      [-10, "few"], [0, "one"], [1, "one"], [2, "few"], [5, "few"], [10, "few"], [11, "other"],
+      [21, "other"], [101, "other"]
+    ]
+  },
+  {
+    "tags": [
+      "tzm"
+    ],
+    "categories": ["one", "other"],
+    "samples": [
+      [-11, "one"], [0, "one"], [1, "one"], [2, "other"], [5, "other"], [10, "other"],
+      [11, "one"], [21, "one"], [99, "one"], [100, "other"], [101, "other"]
+    ]
+  }
+]

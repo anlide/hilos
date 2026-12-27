@@ -399,14 +399,14 @@ each row. All are complete unless a gap is shown.
 ### Words And Whole Phrases
 
 Ship the same CLDR rules for integer counts in PHP and the browser, with no
-separate forms for fractions or millions (not in the code yet — HIL-2988).
+separate forms for fractions or millions.
 Choose the form by the **winning tag**, including a regional or fallback tag
 (not in the code yet — HIL-110).
 
 | Input and complete set | Form or text |
 |---|---|
-| 0, framework `pt-BR` variant | Same form as 1 (not in the code yet — HIL-2988) |
-| 0, framework `pt-PT` variant | Same form as 2 (not in the code yet — HIL-2988) |
+| 0, framework `pt-BR` variant | Same form as 1 |
+| 0, framework `pt-PT` variant | Same form as 2 |
 | Same count, winning tag changes from `pt-BR` to `pt-PT` | `0 sessão` → `0 sessões` (not in the code yet — HIL-110) |
 | Russian reader, 21, fallback to project `en` | `21 sessions` by English rules (not in the code yet — HIL-110) |
 | Framework `ru` word in a heading or before a count | Heading form in both `Сессии` and `Сессии (2)` (not in the code yet — HIL-110) |

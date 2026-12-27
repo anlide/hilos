@@ -443,6 +443,11 @@ export {
 } from '../language/browserLanguages.js'
 export { countryFlag } from '../language/countryFlag.js'
 export {
+  integerFormsFor,
+  selectIntegerForm,
+  type IntegerForm,
+} from '../language/integerForms.js'
+export {
   formatHilosLanguageLabel,
   hilosLanguageMenu,
   LANGUAGE_MENU_COPY,
