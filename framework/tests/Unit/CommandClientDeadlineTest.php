@@ -4,10 +4,25 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Unit;
 
+use Closure;
 use Hilos\Cluster\ClusterContext;
+use Hilos\Cluster\ClusterLeaderCommands;
+use Hilos\Cluster\Consensus\ClusterConsensusConfig;
+use Hilos\Cluster\Consensus\ClusterCoordinator;
+use Hilos\Cluster\NodeIdentity;
+use Hilos\Cluster\NodeRole;
+use Hilos\Cluster\NullLeadershipObserver;
 use Hilos\Cluster\Peer\DTO\PeerCommandReplyDTO;
 use Hilos\Cluster\Peer\DTO\PeerDTO;
+use Hilos\Cluster\Peer\DTO\PeerPlacementModeDTO;
+use Hilos\Cluster\Peer\DTO\PeerPlacementModeStatusDTO;
 use Hilos\Cluster\Peer\DTO\PeerSignalDTO;
+use Hilos\Cluster\Peer\Request\PeerRequestOutcome;
+use Hilos\Cluster\Placement\NodePlacementMode;
+use Hilos\Cluster\Placement\NodePlacementModeControl;
+use Hilos\Cluster\Placement\NodePlacementModeMesh;
+use Hilos\Socket\DeliveryOutcome;
+use Hilos\Tests\Unit\Cluster\Peer\ScriptedPeerNetwork;
 use Hilos\Tests\Unit\Fixtures\PageAgentRestartTestManager;
 use Hilos\Core\Router\SignalName;
 use Hilos\Core\Router\SignalType;
@@ -17,6 +32,7 @@ use PHPUnit\Framework\Attributes\TestWith;
 use Hilos\Constants\CliCommands;
 use Hilos\Constants\CommandChannelWindows;
 use Hilos\Constants\CommandConstants;
+use Hilos\Constants\EnvConstants;
 use Hilos\Constants\TimeConstants;
 use Hilos\Core\Daemon\AbandonedCommandSink;
 use Hilos\Core\Daemon\AgentRestartDoor;
@@ -27,6 +43,7 @@ use Hilos\Core\Daemon\DaemonNodeReportTestDoor;
 use Hilos\Core\Daemon\TestOrmForgetDoor;
 use Hilos\Core\EventLoop\EventLoop;
 use Hilos\Core\EventLoop\EventLoopTimer;
+use Hilos\Core\EventLoop\Exception\EventLoopException;
 use Hilos\Core\Router\DTO\SignalDTO;
 use Hilos\Core\Router\SignalRouter;
 use Hilos\Environment\EnvAccessor;
@@ -35,9 +52,11 @@ use Hilos\Socket\Client\CommandClient;
 use Hilos\Socket\Command\DTO\CommandReplyDTO;
 use Hilos\Socket\Command\DTO\CommandRequestDTO;
 use Hilos\Socket\Server\CommandServer;
+use Hilos\Tests\Fixtures\TimerRegistrationFixture;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use ReflectionProperty;
+use RuntimeException;
 use Socket;
 
 /** Native due-now deadlines exercise the guarded client portion without waiting for expiry. */
@@ -282,6 +301,219 @@ final class CommandClientDeadlineTest extends TestCase
         self::assertFalse($this->loop->hasReadyWork());
     }
 
+    public function testSynchronousCordonHoldsBeforeTheOutcomeAndReleasesItsBufferedPing(): void
+    {
+        putenv('APP_ENV=production');
+        [$client, , $console] = $this->client();
+        $mesh = $this->createMock(NodePlacementModeMesh::class);
+        $mesh->expects(self::once())->method('applyPlacementModeOrder')->willReturnCallback(
+            function (PeerPlacementModeDTO $order, Closure $complete) use ($client): void {
+                self::assertNotNull($this->deadline($client));
+                self::assertSame($this->deadline($client), $this->timer($client)->getDeadline());
+                Hilos::$cluster->registry()->withdrawPlacementStatement('a');
+                $complete(new PeerRequestOutcome(DeliveryOutcome::Done, reply: new PeerPlacementModeStatusDTO($order->mode, $order->revision)));
+            },
+        );
+        $this->withCordonLeader($mesh, function () use ($client, $console): void {
+            $this->send($console, new CommandRequestDTO('cordon', CliCommands::CLUSTER_CORDON, [CommandConstants::FIELD_NODE_ID => 'a']));
+            $this->send($console, new CommandRequestDTO('ping', CommandConstants::COMMAND_PING));
+            $this->poll();
+            self::assertEquals([
+                CommandReplyDTO::ok('cordon', ['nodeId' => 'a', 'result' => 'applied', 'mode' => 'open', 'revision' => 0, 'confirmed' => false]),
+                CommandReplyDTO::ok('ping'),
+            ], $this->replies($console));
+            self::assertNull($this->deadline($client));
+            self::assertNull($this->timer($client)->getDeadline());
+            self::assertNull(Hilos::$sr->getNextQueuedSignal());
+        });
+    }
+
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function testLateCordonCannotAnswerAReusedCorrelationAfterExpiryOrDisconnect(bool $timeout): void
+    {
+        [$first, $server, $firstConsole] = $this->client();
+        [$second, , $secondConsole] = $this->client($server);
+        $mesh = $this->createMock(NodePlacementModeMesh::class);
+        $pending = [];
+        $mesh->expects(self::exactly(2))->method('orderPlacementMode')->willReturnCallback(
+            static function (string $nodeId, PeerPlacementModeDTO $order, Closure $complete) use (&$pending): void {
+                $pending[$nodeId] = $complete;
+            },
+        );
+        $this->withCordonLeader($mesh, function () use ($first, $firstConsole, $second, $secondConsole, $timeout, &$pending): void {
+            $this->send($firstConsole, new CommandRequestDTO('retry', CliCommands::CLUSTER_CORDON, [CommandConstants::FIELD_NODE_ID => 's']));
+            $this->poll();
+            self::assertArrayHasKey('s', $pending);
+            self::assertSame([], $this->replies($firstConsole));
+            self::assertNotNull($this->deadline($first));
+            if ($timeout) {
+                $this->send($firstConsole, new CommandRequestDTO('ping', CommandConstants::COMMAND_PING));
+                $this->makeDue($first);
+                $this->poll();
+                self::assertEquals([
+                    CommandReplyDTO::ok('retry', ['nodeId' => 's', 'result' => 'unknown', 'mode' => null, 'revision' => null, 'confirmed' => false]),
+                    CommandReplyDTO::ok('ping'),
+                ], $this->replies($firstConsole));
+            } else {
+                $socket = $first->getSocket();
+                $this->sockets = array_filter($this->sockets, static fn (Socket $entry): bool => $entry !== $socket);
+                $first->close();
+                self::assertSame([], $this->replies($firstConsole));
+            }
+            self::assertNull($this->deadline($first));
+
+            $this->send($secondConsole, new CommandRequestDTO('retry', CliCommands::CLUSTER_CORDON, [CommandConstants::FIELD_NODE_ID => 't']));
+            $this->poll();
+            self::assertArrayHasKey('t', $pending);
+            $pending['s'](new PeerRequestOutcome(DeliveryOutcome::Done, reply: new PeerPlacementModeStatusDTO(NodePlacementMode::Blocked, 1)));
+            $this->poll();
+            self::assertSame([], $this->replies($firstConsole));
+            self::assertSame([], $this->replies($secondConsole));
+            self::assertNotNull($this->deadline($second));
+
+            $pending['t'](new PeerRequestOutcome(DeliveryOutcome::Refused));
+            $this->poll();
+            self::assertEquals([
+                CommandReplyDTO::error('retry', 'Node t: node_refused (placement open, revision 0)'),
+            ], $this->replies($secondConsole));
+            self::assertNull($this->deadline($second));
+            self::assertNull(Hilos::$sr->getNextQueuedSignal());
+        });
+    }
+
+    public function testCordonReportsUnknownWhenTheTargetCompletesWithoutItsPlacementStatus(): void
+    {
+        [$client, , $console] = $this->client();
+        $mesh = $this->createMock(NodePlacementModeMesh::class);
+        $pending = null;
+        $mesh->expects(self::once())->method('orderPlacementMode')->with('s')->willReturnCallback(
+            static function (string $nodeId, PeerPlacementModeDTO $order, Closure $complete) use (&$pending): void {
+                $pending = $complete;
+            },
+        );
+        $this->withCordonLeader($mesh, function () use ($client, $console, &$pending): void {
+            $this->send($console, new CommandRequestDTO('cordon', CliCommands::CLUSTER_CORDON, [CommandConstants::FIELD_NODE_ID => 's']));
+            $this->poll();
+            self::assertInstanceOf(Closure::class, $pending);
+            self::assertNotNull($this->deadline($client));
+            self::assertSame([], $this->replies($console));
+
+            $pending(new PeerRequestOutcome(DeliveryOutcome::Done));
+            $this->poll();
+            self::assertEquals([
+                CommandReplyDTO::ok('cordon', ['nodeId' => 's', 'result' => 'unknown', 'mode' => 'open', 'revision' => 0, 'confirmed' => true]),
+            ], $this->replies($console));
+            self::assertNull($this->deadline($client));
+            self::assertNull($this->timer($client)->getDeadline());
+        });
+    }
+
+    public function testCordonReportsUnknownWhenTheLocalOrderCanHaveRunBeforeAThrow(): void
+    {
+        [$client, , $console] = $this->client();
+        $mesh = $this->createMock(NodePlacementModeMesh::class);
+        $mesh->expects(self::once())->method('applyPlacementModeOrder')->willReturnCallback(
+            static function (PeerPlacementModeDTO $order, Closure $complete): void {
+                $complete(new PeerRequestOutcome(DeliveryOutcome::Done, reply: new PeerPlacementModeStatusDTO($order->mode, $order->revision)));
+                throw new RuntimeException('Could not finish publishing the mode');
+            },
+        );
+        $this->withCordonLeader($mesh, function () use ($client, $console): void {
+            $this->send($console, new CommandRequestDTO('cordon', CliCommands::CLUSTER_CORDON, [CommandConstants::FIELD_NODE_ID => 'a']));
+            $this->send($console, new CommandRequestDTO('ping', CommandConstants::COMMAND_PING));
+            $this->poll();
+            self::assertEquals([
+                CommandReplyDTO::ok('cordon', ['nodeId' => 'a', 'result' => 'unknown', 'mode' => null, 'revision' => null, 'confirmed' => false]),
+                CommandReplyDTO::ok('ping'),
+            ], $this->replies($console));
+            self::assertNull($this->deadline($client));
+        });
+    }
+
+    public function testCordonPropagatesFailureToArmTheHoldBeforeApplyingTheOrder(): void
+    {
+        [$client, , $console] = $this->client();
+        $mesh = $this->createMock(NodePlacementModeMesh::class);
+        $mesh->expects(self::never())->method('applyPlacementModeOrder');
+        $failure = new RuntimeException('Native timer registration unavailable');
+        $loop = TimerRegistrationFixture::loop(static function () use ($failure): never {
+            throw $failure;
+        });
+        $this->timer($client)->close();
+        new ReflectionProperty(CommandClient::class, 'heldTimer')->setValue(
+            $client,
+            $loop->createTimer(static fn () => self::fail('A failed timer cannot wake the client')),
+        );
+        try {
+            $this->withCordonLeader($mesh, function () use ($client, $console, $failure): void {
+                $this->send($console, new CommandRequestDTO('cordon', CliCommands::CLUSTER_CORDON, [CommandConstants::FIELD_NODE_ID => 'a']));
+                try {
+                    $this->poll();
+                    self::fail('Arming the command deadline must fail the client portion');
+                } catch (EventLoopException $caught) {
+                    self::assertSame($failure, $caught->getPrevious());
+                }
+                $client->write();
+                self::assertSame([], $this->replies($console));
+            });
+        } finally {
+            $client->detachEventLoop();
+            $loop->close();
+        }
+    }
+
+    /** @param array<string, mixed> $payload Arguments entered by the operator */
+    #[TestWith([[]])]
+    #[TestWith([[CommandConstants::FIELD_NODE_ID => 42]])]
+    #[TestWith([[CommandConstants::FIELD_NODE_ID => '  ']])]
+    public function testCordonRefusesAMissingOrInvalidNodeId(array $payload): void
+    {
+        [, , $console] = $this->client();
+        $this->send($console, new CommandRequestDTO('cordon', CliCommands::CLUSTER_CORDON, $payload));
+        $this->send($console, new CommandRequestDTO('ping', CommandConstants::COMMAND_PING));
+        $this->poll();
+        self::assertEquals([
+            CommandReplyDTO::error('cordon', 'Node id is missing or invalid (invalid_node_id)'),
+            CommandReplyDTO::ok('ping'),
+        ], $this->replies($console));
+        self::assertNull(Hilos::$sr->getNextQueuedSignal());
+    }
+
+    public function testStandaloneCordonRefusesAValidTarget(): void
+    {
+        $flag = EnvConstants::CLUSTER_ENABLED->name;
+        $previous = getenv($flag);
+        putenv($flag . '=false');
+        Hilos::$cluster = new ClusterContext();
+        try {
+            [, , $console] = $this->client();
+            $this->send($console, new CommandRequestDTO('cordon', CliCommands::CLUSTER_CORDON, [CommandConstants::FIELD_NODE_ID => 's']));
+            $this->poll();
+            self::assertEquals([CommandReplyDTO::error('cordon', 'Node s: cluster_disabled')], $this->replies($console));
+            self::assertNull(Hilos::$sr->getNextQueuedSignal());
+        } finally {
+            putenv($previous === false ? $flag : $flag . '=' . $previous);
+        }
+    }
+
+    public function testCordonRefusesWhileTheClusterCommandEntryIsStarting(): void
+    {
+        $network = new ScriptedPeerNetwork();
+        try {
+            $network->addNode('s', NodeRole::Slave, router: Hilos::$sr);
+            $network->within('s', function (): void {
+                [, , $console] = $this->client();
+                $this->send($console, new CommandRequestDTO('cordon', CliCommands::CLUSTER_CORDON, [CommandConstants::FIELD_NODE_ID => 's']));
+                $this->poll();
+                self::assertEquals([CommandReplyDTO::error('cordon', 'Node s: no_leader')], $this->replies($console));
+                self::assertNull(Hilos::$sr->getNextQueuedSignal());
+            });
+        } finally {
+            $network->close();
+        }
+    }
+
     public function testDisconnectCancelsAnActivatedDeadlineAndCannotReattach(): void
     {
         [$client, $server, $peer] = $this->client();
@@ -332,6 +564,37 @@ final class CommandClientDeadlineTest extends TestCase
         Hilos::$cluster = $this->previousCluster;
         putenv($this->previousAppEnv === false ? 'APP_ENV' : 'APP_ENV=' . $this->previousAppEnv);
         putenv($this->previousReadSize === false ? 'SOCKET_READ_BUFFER_SIZE' : 'SOCKET_READ_BUFFER_SIZE=' . $this->previousReadSize);
+    }
+
+    /** @param NodePlacementModeMesh $mesh Destination of the leader's placement mode orders
+     * @param Closure(): void $exercise Socket test in the leader's process context
+     */
+    private function withCordonLeader(NodePlacementModeMesh $mesh, Closure $exercise): void
+    {
+        $network = new ScriptedPeerNetwork();
+        try {
+            $network->addNode('a', router: Hilos::$sr);
+            $server = $network->server('a');
+            $network->within('a', static function () use ($server, $mesh, $exercise): void {
+                $cluster = Hilos::$cluster;
+                $coordinator = new ClusterCoordinator(new ClusterConsensusConfig('a', ['a'], 1, 1000, 1000, 100), $server,
+                    new NullLeadershipObserver());
+                $cluster->registerLeadership($coordinator);
+                $coordinator->tick(1000.0);
+                $coordinator->tick(1002.0);
+                foreach (['s', 't'] as $nodeId) {
+                    $cluster->registry()->recordPeer(NodeIdentity::of($nodeId, $nodeId, NodeRole::Slave, []), 1.0);
+                }
+                foreach (['a', 's', 't'] as $nodeId) {
+                    $cluster->registry()->notePlacementMode($nodeId, NodePlacementMode::Open, 0, 1.0);
+                }
+                $control = new NodePlacementModeControl('a', $mesh);
+                $cluster->registerLeaderCommands(new ClusterLeaderCommands($cluster, 'a', $server, $control));
+                $exercise();
+            });
+        } finally {
+            $network->close();
+        }
     }
 
     /**

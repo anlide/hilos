@@ -5,13 +5,24 @@ declare(strict_types=1);
 namespace Hilos\Tests\Unit\Cluster\Peer;
 
 use Closure;
+use Hilos\Cluster\ClusterLeaderCommandEnd;
 use Hilos\Cluster\ClusterNode;
 use Hilos\Cluster\Consensus\ClusterConsensusConfig;
 use Hilos\Cluster\Consensus\ClusterCoordinator;
+use Hilos\Cluster\LeadershipTerm;
 use Hilos\Cluster\LeadershipObserver;
 use Hilos\Cluster\MembershipObserver;
 use Hilos\Cluster\NodeRole;
+use Hilos\Cluster\Peer\DTO\PeerLeaderCommandDTO;
+use Hilos\Cluster\Peer\DTO\PeerPlacementModeDTO;
+use Hilos\Cluster\Peer\DTO\PeerPongDTO;
+use Hilos\Cluster\Peer\DTO\PeerRequestOutcomeDTO;
+use Hilos\Cluster\Peer\PeerFrameDelivery;
+use Hilos\Cluster\Peer\PeerLink;
+use Hilos\Cluster\Peer\PeerSendAdmission;
 use Hilos\Cluster\Peer\PeerServer;
+use Hilos\Cluster\Peer\Request\PeerRequestWire;
+use Hilos\Cluster\Peer\Session\PeerSession;
 use Hilos\Cluster\Peer\Topic\MembershipLeadership;
 use Hilos\Cluster\Peer\Topic\MembershipTopic;
 use Hilos\Cluster\Placement\ClusterPlacement;
@@ -25,12 +36,23 @@ use Hilos\Cluster\Placement\PlacementRecord;
 use Hilos\Cluster\Placement\PlacementRefusal;
 use Hilos\Cluster\Placement\PlacementRefusalCode;
 use Hilos\Cluster\Placement\PlacementState;
+use Hilos\Constants\CliCommands;
+use Hilos\Constants\CommandConstants;
 use Hilos\Constants\TimeConstants;
 use Hilos\Core\EventLoop\EventLoop;
 use Hilos\Hilos;
+use Hilos\ProtectedMode\ProtectedModeCoordinator;
+use Hilos\Socket\Client\CommandClient;
+use Hilos\Socket\Command\DTO\CommandReplyDTO;
+use Hilos\Socket\Command\DTO\CommandRequestDTO;
+use Hilos\Socket\Server\CommandServer;
 use Hilos\Tests\Unit\Cluster\Placement\NativePlacementExecutor;
+use Hilos\Utils\Helpers\TimeHelper;
+use PHPUnit\Framework\Attributes\TestWith;
 use PHPUnit\Framework\TestCase;
+use Random\RandomException;
 use ReflectionProperty;
+use Socket;
 
 /**
  * What a placement block does to work, over real peer servers and registries (HIL-2778).
@@ -50,6 +72,8 @@ final class PlacementBlockNetworkTest extends TestCase
 
     private ScriptedPeerNetwork $network;
 
+    private ScriptedPeerPipe $targetLink;
+
     private string $root = '';
 
     /** @var array<string, ClusterPlacement> Placement of each node, in its current incarnation */
@@ -63,6 +87,11 @@ final class PlacementBlockNetworkTest extends TestCase
 
     private ?EventLoop $loop = null;
 
+    private ?int $requestNowMs = null;
+
+    /** @var list<array{CommandClient, Socket}> Open command socket pairs */
+    private array $consoles = [];
+
     protected function setUp(): void
     {
         $this->root = (string)tempnam(sys_get_temp_dir(), 'hilos-placement-block-network');
@@ -73,6 +102,10 @@ final class PlacementBlockNetworkTest extends TestCase
     protected function tearDown(): void
     {
         try {
+            foreach ($this->consoles as [$client, $console]) {
+                $client->close();
+                socket_close($console);
+            }
             if ($this->loop !== null) {
                 $server = $this->network->server('a');
                 $this->network->within('a', static fn () => $server->detachEventLoop());
@@ -100,6 +133,345 @@ final class PlacementBlockNetworkTest extends TestCase
         self::assertSame([['render', '2']], $this->executors['t']->executed);
         $this->assertRuns('a', '1', 's');
         $this->assertRuns('a', '2', 't');
+    }
+
+    public function testForwardedCordonReturnsTheSameResultAsTheLeadersConfirmedRepeat(): void
+    {
+        $pipe = $this->cordonNetwork();
+        self::assertSame('s', $this->place('a', '1'));
+
+        $forwarded = $this->sendCordon('t', ' s ');
+        self::assertSame([], $forwarded());
+        $this->network->run();
+        self::assertContains(PeerLeaderCommandDTO::MESSAGE_TYPE, array_map(ScriptedPeerTransport::frameType(...), $pipe->deliveredFrames('t')));
+        $reply = self::assertCordonResult($forwarded(), 's', 'applied', 'blocked', 1, true);
+        self::assertSame('t', $this->place('a', '2'));
+        self::assertSame([['render', '1']], $this->executors['s']->executed);
+        self::assertSame([['render', '2']], $this->executors['t']->executed);
+        $this->assertRuns('a', '1', 's');
+        $this->assertRuns('a', '2', 't');
+
+        $orders = $this->placementOrders();
+        self::assertCount(1, $orders);
+        $repeat = $this->sendCordon('t', 's');
+        $this->network->run();
+        self::assertEquals([$reply], $repeat());
+        self::assertSame($orders, $this->placementOrders());
+    }
+
+    #[TestWith(['a'])]
+    #[TestWith(['s'])]
+    public function testCordonCanTargetTheNodeThatAcceptedTheCommand(string $nodeId): void
+    {
+        $this->cordonNetwork();
+        $replies = $this->sendCordon($nodeId, $nodeId);
+        if ($nodeId === 's') {
+            self::assertSame([], $replies());
+            $this->network->run();
+        }
+        self::assertCordonResult($replies(), $nodeId, 'applied', 'blocked', 1, true);
+        self::assertSame(NodePlacementReading::Blocked, $this->reading('a', $nodeId));
+        $this->network->run();
+        self::assertSame([], $replies());
+    }
+
+    #[TestWith(['a'])]
+    #[TestWith(['t'])]
+    public function testCordonPropagatesAnEntropyRefusalAfterApplyingTheBlock(string $origin): void
+    {
+        $pipe = $this->cordonNetwork();
+        $leader = $this->network->server('a');
+        $link = array_find($leader->getClients(), static fn (PeerLink $link): bool => $link->remoteIdentity()?->nodeId === 's');
+        self::assertInstanceOf(PeerLink::class, $link);
+        $neighbor = $link->nodeSession();
+        self::assertNotNull($neighbor);
+        $failure = new RandomException('Entropy unavailable while retiring a peer session');
+        $pending = $failure;
+        $freeze = $this->createStub(ProtectedModeCoordinator::class);
+        $freeze->method('onFreezeTopicChanged')->willReturnCallback(static function (bool $windowChanged, bool $revoked) use (
+            $neighbor, &$pending,
+        ): void {
+            if ($revoked && $neighbor->session->endReason() !== null && $pending !== null) {
+                [$raised, $pending] = [$pending, null];
+                throw $raised;
+            }
+        });
+        $this->network->within('a', static function () use ($leader, $neighbor, $freeze): void {
+            $leader->registerProtectedMode($freeze);
+            // The mode announcement overflows this neighbor's resend window.
+            $frame = new PeerPongDTO();
+            $packed = str_pad($frame->toJson(), PeerSession::RESEND_LIMIT_BYTES);
+            self::assertSame(PeerSendAdmission::Accepted, $neighbor->session->send($packed, $frame->getType()));
+            self::assertSame(PeerSendAdmission::Accepted, $neighbor->session->send($packed, $frame->getType()));
+        });
+
+        [$client, $replies] = $this->openCordon($origin, 'a');
+        $raised = null;
+        try {
+            $this->network->within($origin, $client->read(...));
+            $this->network->run();
+        } catch (RandomException $caught) {
+            $raised = $caught;
+        }
+
+        self::assertNull($pending, 'Publishing the block reached the failing session retirement');
+        self::assertSame(NodePlacementMode::Blocked, $this->network->within('a', static fn () => Hilos::$cluster->localPlacementMode()->mode));
+        self::assertSame($failure, $raised);
+        $this->network->run();
+        $frameTypes = array_map(ScriptedPeerTransport::frameType(...), $pipe->deliveredFrames('a'));
+        self::assertNotContains(PeerRequestOutcomeDTO::MESSAGE_TYPE, $frameTypes);
+        self::assertSame([], $replies());
+    }
+
+    public function testTheLeaderDecidesAnUnknownTargetAndAnIsolatedSlaveHasNoLeader(): void
+    {
+        $pipe = $this->cordonNetwork();
+        $answers = $this->sendCordon('t', 'S');
+        self::assertSame([], $answers());
+        $this->network->run();
+        self::assertCordonRefusal($answers(), 'Node S: unknown_node');
+        self::assertSame(NodePlacementReading::Open, $this->reading('a', 's'));
+
+        $pipe->cut();
+        $this->network->run();
+        $this->network->outlast('t', 'a');
+        self::assertCordonRefusal(($this->sendCordon('t', 's'))(), 'Node s: no_leader');
+    }
+
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function testCordonUsesItsWireDeadlineForEnteringTheLeader(bool $atDeadline): void
+    {
+        $this->requestNowMs = 100_000;
+        $pipe = $this->cordonNetwork();
+        $deadline = $this->requestNowMs + 500;
+        $pipe->hold('t');
+        $answers = [];
+        $this->cordon('t', 's', $answers, $deadline);
+        $this->network->run();
+        self::assertSame([], $answers);
+
+        $this->requestNowMs = $atDeadline ? $deadline : $deadline - 1;
+        $pipe->release('t');
+        $this->network->run();
+        $requests = array_values(array_filter($pipe->deliveredFrames('t'),
+            static fn (string $line): bool => ScriptedPeerTransport::frameType($line) === PeerLeaderCommandDTO::MESSAGE_TYPE));
+        self::assertCount(1, $requests);
+        self::assertSame($deadline, json_decode($requests[0], true, flags: JSON_THROW_ON_ERROR)[PeerRequestWire::FIELD_DEADLINE_AT_MS]);
+        if ($atDeadline) {
+            self::assertSame([ClusterLeaderCommandEnd::Expired], $answers);
+            self::assertSame(NodePlacementReading::Open, $this->reading('a', 's'));
+        } else {
+            self::assertEquals([new NodePlacementModeOutcome(NodePlacementModeResult::Applied, null, NodePlacementMode::Blocked, 1, true)], $answers);
+            self::assertSame(NodePlacementReading::Blocked, $this->reading('a', 's'));
+        }
+    }
+
+    public function testTheFormerLeaderRefusesCordonBeforeChangingTheNode(): void
+    {
+        $pipe = $this->cordonNetwork();
+        $pipe->hold('t');
+        $answers = $this->sendCordon('t', 's');
+        $this->network->run();
+        self::assertSame([], $answers());
+        $this->network->within('a', static function (): void {
+            $coordinator = Hilos::$cluster->leadership();
+            self::assertInstanceOf(ClusterCoordinator::class, $coordinator);
+            $coordinator->noteTermSeen($coordinator->term() + 1, 'b');
+        });
+        $pipe->release('t');
+        $this->network->run();
+
+        self::assertCordonRefusal($answers(), 'Node s: not_leader');
+        self::assertSame(NodePlacementReading::Open, $this->reading('a', 's'));
+    }
+
+    public function testCordonReachesTheLeaderDuringTheLossOfItsQuorum(): void
+    {
+        $voters = ['a', 't'];
+        $this->master('a', voters: $voters);
+        $this->master('t', voters: $voters);
+        $this->slave('s');
+        $this->network->link('s', 'a');
+        $voterLink = $this->network->link('t', 'a');
+        $this->network->run();
+        $this->elect('a');
+        $this->network->within('a', $this->network->server('a')->bindLeaderCommands(...));
+        $this->events['a']->onLostQuorum = function (): void {
+            $leadership = Hilos::$cluster->leadership();
+            self::assertTrue($leadership->amLeader());
+            self::assertFalse($leadership->hasQuorum());
+            self::assertCordonRefusal(($this->sendCordon('a', 's'))(), 'Node s: no_quorum (placement open, revision 0)');
+        };
+
+        $voterLink->cut();
+        $this->network->run();
+        $this->network->outlast('a', 't');
+        self::assertFalse($this->network->within('a', static fn (): bool => Hilos::$cluster->leadership()->amLeader()));
+        self::assertCordonRefusal(($this->sendCordon('a', 's'))(), 'Node s: no_leader');
+        self::assertSame(NodePlacementReading::Open, $this->reading('a', 's'));
+        self::assertCount(2, $this->consoles);
+    }
+
+    public function testCordonThatNeverReachedTheLeaderReturnsNotDelivered(): void
+    {
+        $pipe = $this->cordonNetwork();
+        $pipe->cut();
+        $this->network->run();
+        $answers = $this->sendCordon('t', 's');
+        self::assertSame([], $answers());
+        $this->network->outlast('t', 'a');
+        $this->network->run();
+        self::assertCordonRefusal($answers(), 'Node s: not_delivered');
+        self::assertSame(NodePlacementReading::Open, $this->reading('a', 's'));
+    }
+
+    public function testCordonExpiredBeforeTheLeaderEnteredTheDecision(): void
+    {
+        $pipe = $this->cordonNetwork();
+        $pipe->hold('t');
+        $this->requestNowMs = TimeHelper::nowMs();
+        $deadline = $this->requestNowMs + PeerFrameDelivery::DEFAULT_REQUEST_DEADLINE_MS;
+        $answers = $this->sendCordon('t', 's');
+        $this->network->run();
+        self::assertSame([], $answers());
+
+        $this->requestNowMs = $deadline;
+        $pipe->release('t');
+        $this->network->run();
+        self::assertCordonRefusal($answers(), 'Node s: expired');
+        self::assertSame(NodePlacementReading::Open, $this->reading('a', 's'));
+        $frames = array_values(array_filter($pipe->deliveredFrames('t'),
+            static fn (string $line): bool => ScriptedPeerTransport::frameType($line) === PeerLeaderCommandDTO::MESSAGE_TYPE));
+        self::assertCount(1, $frames);
+        $wire = json_decode($frames[0], true, flags: JSON_THROW_ON_ERROR);
+        self::assertSame($deadline, $wire[PeerRequestWire::FIELD_DEADLINE_AT_MS]);
+    }
+
+    public function testCordonReportsBusyUntilTheOrderEndsAndRequiresACurrentModeStatement(): void
+    {
+        $this->cordonNetwork();
+        $this->targetLink->hold('a');
+        $answers = $this->sendCordon('t', 's');
+        $this->network->run();
+        self::assertSame([], $answers());
+
+        $busy = $this->sendCordon('t', 's');
+        $this->network->run();
+        self::assertCordonRefusal($busy(), 'Node s: busy (placement open, revision 0)');
+
+        $this->targetLink->release('a');
+        $this->network->run();
+        self::assertCordonResult($answers(), 's', 'applied', 'blocked', 1, true);
+
+        $this->targetLink->cut();
+        $this->network->run();
+        $this->network->outlast('a', 's');
+        $this->network->run();
+        $withoutStatement = $this->sendCordon('t', 's');
+        $this->network->run();
+        self::assertCordonRefusal($withoutStatement(), 'Node s: mode_unconfirmed');
+    }
+
+    public function testCordonWithALostConfirmationCanBeRepeatedWithoutAnotherOrder(): void
+    {
+        $pipe = $this->cordonNetwork();
+        $pipe->hold('a');
+        $answers = $this->sendCordon('t', 's');
+        $this->network->run();
+        self::assertSame(NodePlacementReading::Blocked, $this->reading('a', 's'));
+        self::assertSame([], $answers());
+
+        $pipe->cut();
+        $this->network->run();
+        $this->network->outlast('t', 'a');
+        $this->network->run();
+        self::assertCordonResult($answers(), 's', 'unknown', null, null, false);
+        $orders = $this->placementOrders();
+        self::assertCount(1, $orders);
+        $this->network->link('t', 'a');
+        $this->network->run();
+        $repeat = $this->sendCordon('t', 's');
+        $this->network->run();
+        self::assertCordonResult($repeat(), 's', 'applied', 'blocked', 1, true);
+        self::assertSame($orders, $this->placementOrders());
+    }
+
+    public function testAnAuthorityLostBeforeCordonAdmissionIsReportedAsNotLeader(): void
+    {
+        $pipe = $this->cordonNetwork();
+        $request = $this->network->within('t', static function (): PeerLeaderCommandDTO {
+            $leadership = Hilos::$cluster->leadership();
+            self::assertInstanceOf(LeadershipTerm::class, $leadership);
+            self::assertSame('a', $leadership->leaderId());
+            return new PeerLeaderCommandDTO('s', $leadership->term());
+        });
+        $this->master('b');
+        $this->network->link('t', 'b');
+        $this->elect('b');
+        $server = $this->network->server('t');
+        $answers = [];
+        $this->network->within('t', static function () use ($server, $request, &$answers): void {
+            self::assertSame('b', Hilos::$cluster->leadership()->leaderId());
+            $server->forwardCordon(
+                'a',
+                $request,
+                $server->requestTimeMs() + PeerFrameDelivery::DEFAULT_REQUEST_DEADLINE_MS,
+                static function (NodePlacementModeOutcome|ClusterLeaderCommandEnd $outcome) use (&$answers): void {
+                    $answers[] = $outcome;
+                },
+            );
+        });
+        $this->network->run();
+        self::assertSame([ClusterLeaderCommandEnd::NotLeader], $answers);
+        self::assertNotContains(PeerLeaderCommandDTO::MESSAGE_TYPE, array_map(ScriptedPeerTransport::frameType(...), $pipe->deliveredFrames('t')));
+        self::assertSame(NodePlacementReading::Open, $this->reading('a', 's'));
+    }
+
+    #[TestWith(['resume'])]
+    #[TestWith(['lost'])]
+    #[TestWith(['late'])]
+    #[TestWith(['new_term'])]
+    public function testCordonConfirmationUsesItsOriginalSessionDeadlineAndTerm(string $returnPath): void
+    {
+        $this->requestNowMs = 100_000;
+        $pipe = $this->cordonNetwork();
+        $deadline = $this->requestNowMs + 500;
+        $pipe->hold('a');
+        $answers = [];
+        $this->cordon('t', 's', $answers, $deadline);
+        $this->network->run();
+        self::assertSame(NodePlacementReading::Blocked, $this->reading('a', 's'));
+        self::assertSame([], $answers);
+
+        if ($returnPath === 'late') {
+            $this->requestNowMs = $deadline;
+            $pipe->release('a');
+        } elseif ($returnPath === 'new_term') {
+            $this->master('b');
+            $this->network->link('t', 'b');
+            $this->elect('b');
+            self::assertSame('b', $this->network->within('t', static fn (): ?string => Hilos::$cluster->leadership()->leaderId()));
+            $pipe->release('a');
+        } else {
+            $pipe->cut();
+            $this->network->run();
+            if ($returnPath === 'lost') {
+                $this->network->outlast('t', 'a');
+            } else {
+                $this->network->link('t', 'a');
+            }
+        }
+        $this->network->run();
+        if ($returnPath === 'resume') {
+            self::assertEquals([new NodePlacementModeOutcome(NodePlacementModeResult::Applied, null, NodePlacementMode::Blocked, 1, true)], $answers);
+        } else {
+            self::assertSame([ClusterLeaderCommandEnd::Unknown], $answers);
+            if ($returnPath === 'late' || $returnPath === 'new_term') {
+                self::assertContains(PeerRequestOutcomeDTO::MESSAGE_TYPE,
+                    array_map(ScriptedPeerTransport::frameType(...), $pipe->deliveredFrames('a')));
+            }
+        }
     }
 
     /** The leader places before it hears that its order of the block was carried out, so the block meets the work on the node. */
@@ -326,32 +698,54 @@ final class PlacementBlockNetworkTest extends TestCase
     }
 
     /** Leaves 'a' leading 's' and 't', both open and with nothing placed on them. */
-    private function leaderWithTwoSlaves(): void
+    /** @return ScriptedPeerPipe Link from the second slave to the leader */
+    private function leaderWithTwoSlaves(): ScriptedPeerPipe
     {
         $this->master('a');
         $this->elect('a');
         $this->slave('s', ['slots=100']);
         $this->slave('t', ['slots=10']);
-        $this->network->link('s', 'a');
-        $this->network->link('t', 'a');
+        $this->targetLink = $this->network->link('s', 'a');
+        $pipe = $this->network->link('t', 'a');
         $this->network->run();
         $this->pass('a');
+        return $pipe;
+    }
+
+    /** @return list<string> Mode orders from the leader to s that reached the target link */
+    private function placementOrders(): array
+    {
+        return array_values(array_filter($this->targetLink->deliveredFrames('a'),
+            static fn (string $line): bool => ScriptedPeerTransport::frameType($line) === PeerPlacementModeDTO::MESSAGE_TYPE));
+    }
+
+    /** @return ScriptedPeerPipe Link from the command origin to the leader, with the daemon's command entry installed on all nodes */
+    private function cordonNetwork(): ScriptedPeerPipe
+    {
+        $pipe = $this->leaderWithTwoSlaves();
+        foreach (['a', 's', 't'] as $nodeId) {
+            $this->network->within($nodeId, $this->network->server($nodeId)->bindLeaderCommands(...));
+        }
+        return $pipe;
     }
 
     /**
-     * Adds a master with a consensus over itself alone, which does not lead yet.
+     * Adds a master which does not lead yet.
      *
      * @param string $nodeId Node to add
      * @param list<string> $capabilities Tags it advertises
+     * @param list<string> $voters Master set for the election, empty for an election over itself alone
      */
-    private function master(string $nodeId, array $capabilities = []): void
+    private function master(string $nodeId, array $capabilities = [], array $voters = []): void
     {
         $this->node($nodeId, NodeRole::Master, $capabilities);
         $server = $this->network->server($nodeId);
         $this->events[$nodeId] = new PlacementEvents($this->placements[$nodeId]);
         $events = $this->events[$nodeId];
-        $this->network->within($nodeId, static function () use ($nodeId, $server, $events): void {
-            $coordinator = new ClusterCoordinator(new ClusterConsensusConfig($nodeId, [$nodeId], 1, 1000, 1000, 100), $server, $events);
+        $voters = $voters ?: [$nodeId];
+        $this->network->within($nodeId, static function () use ($nodeId, $server, $events, $voters): void {
+            $config = new ClusterConsensusConfig($nodeId, $voters, intdiv(count($voters), 2) + 1, 1000, 1000, 100);
+            $coordinator = new ClusterCoordinator($config, $server, $events);
             Closure::bind(static function () use ($server, $coordinator): void {
                 $server->coordinator = $coordinator;
             }, null, PeerServer::class)();
@@ -381,7 +775,14 @@ final class PlacementBlockNetworkTest extends TestCase
         $directory = $this->root . '/' . $nodeId;
         mkdir($directory, recursive: true);
         file_put_contents($directory . '/daemon.log', '');
-        $this->network->addNode($nodeId, $role, $capabilities, logFile: $directory . '/daemon.log', stateDirectory: $directory);
+        $this->network->addNode(
+            $nodeId,
+            $role,
+            $capabilities,
+            requestNowMs: fn (): int => $this->requestNowMs ?? TimeHelper::nowMs(),
+            logFile: $directory . '/daemon.log',
+            stateDirectory: $directory,
+        );
         $this->host($nodeId);
     }
 
@@ -420,9 +821,9 @@ final class PlacementBlockNetworkTest extends TestCase
             }
             $coordinator->tick(1000.0);
             $coordinator->tick(1002.0);
-            self::assertSame($nodeId, $coordinator->leaderId());
         });
         $this->network->run();
+        self::assertSame($nodeId, $this->network->within($nodeId, static fn (): ?string => Hilos::$cluster->leadership()->leaderId()));
     }
 
     /**
@@ -452,6 +853,79 @@ final class PlacementBlockNetworkTest extends TestCase
         $this->network->run();
 
         return $chosen;
+    }
+
+    /**
+     * @param string $origin Node accepting the command socket
+     * @param string $nodeId Target as entered by the operator
+     * @return Closure(): list<CommandReplyDTO> Reads the available replies from that socket
+     */
+    private function sendCordon(string $origin, string $nodeId): Closure
+    {
+        [$client, $replies] = $this->openCordon($origin, $nodeId);
+        $this->network->within($origin, $client->read(...));
+        return $replies;
+    }
+
+    /**
+     * @param string $origin Node accepting the command socket
+     * @param string $nodeId Target as entered by the operator
+     * @return array{CommandClient, Closure(): list<CommandReplyDTO>} Receiving client and its console reader
+     */
+    private function openCordon(string $origin, string $nodeId): array
+    {
+        $pair = [];
+        self::assertTrue(socket_create_pair(AF_UNIX, SOCK_STREAM, 0, $pair));
+        [$socket, $console] = $pair;
+        self::assertTrue(socket_set_nonblock($socket));
+        self::assertTrue(socket_set_nonblock($console));
+        $client = new CommandClient($socket, new CommandServer('127.0.0.1', 0));
+        $this->consoles[] = [$client, $console];
+        $request = new CommandRequestDTO('cordon', CliCommands::CLUSTER_CORDON, [CommandConstants::FIELD_NODE_ID => $nodeId]);
+        $line = $request->toJson() . "\n";
+        self::assertSame(strlen($line), socket_write($console, $line));
+
+        return [$client, function () use ($origin, $client, $console): array {
+            $this->network->within($origin, $client->write(...));
+            $bytes = '';
+            // warning-suppressed: a nonblocking console may have no reply yet
+            while (($chunk = @socket_read($console, 65_536)) !== false && $chunk !== '') {
+                $bytes .= $chunk;
+            }
+            socket_clear_error($console);
+            return array_map(CommandReplyDTO::fromJson(...), array_values(array_filter(explode("\n", $bytes))));
+        }];
+    }
+
+    /**
+     * @param list<CommandReplyDTO> $replies Replies read from the originating console
+     * @param string $nodeId Target in the reply
+     * @param string $result Expected result code
+     * @param ?string $mode Last mode reported by the leader
+     * @param ?int $revision Last revision reported by the leader
+     * @param bool $confirmed Whether the leader has confirmation of those readings
+     * @return CommandReplyDTO The sole reply, for comparison with a repeat
+     */
+    private static function assertCordonResult(
+        array $replies, string $nodeId, string $result, ?string $mode, ?int $revision, bool $confirmed,
+    ): CommandReplyDTO {
+        self::assertCount(1, $replies);
+        self::assertEquals(CommandReplyDTO::ok('cordon', [
+            'nodeId' => $nodeId,
+            'result' => $result,
+            'mode' => $mode,
+            'revision' => $revision,
+            'confirmed' => $confirmed,
+        ]), $replies[0]);
+        return $replies[0];
+    }
+
+    /** @param list<CommandReplyDTO> $replies Replies read from the originating console
+     * @param string $message Expected refusal including the node and reason
+     */
+    private static function assertCordonRefusal(array $replies, string $message): void
+    {
+        self::assertEquals([CommandReplyDTO::error('cordon', $message)], $replies);
     }
 
     /**
@@ -488,6 +962,28 @@ final class PlacementBlockNetworkTest extends TestCase
             Hilos::$cluster->placementModeControl()->change($nodeId, $mode, static function (NodePlacementModeOutcome $outcome) use (&$told): void {
                 $told[] = $outcome;
             });
+        });
+    }
+
+    /**
+     * @param string $origin Node accepting the command
+     * @param string $nodeId Node to cordon
+     * @param list<NodePlacementModeOutcome|ClusterLeaderCommandEnd> $answers Receives each terminal callback
+     * @param ?int $deadlineAtMs Absolute upper limit for entering the decision
+     */
+    private function cordon(string $origin, string $nodeId, array &$answers, ?int $deadlineAtMs = null): void
+    {
+        $server = $this->network->server($origin);
+        $this->network->within($origin, static function () use ($server, $nodeId, &$answers, $deadlineAtMs): void {
+            $commands = Hilos::$cluster->leaderCommands();
+            self::assertNotNull($commands);
+            $commands->cordon(
+                $nodeId,
+                $deadlineAtMs ?? $server->requestTimeMs() + PeerFrameDelivery::DEFAULT_REQUEST_DEADLINE_MS,
+                static function (NodePlacementModeOutcome|ClusterLeaderCommandEnd $outcome) use (&$answers): void {
+                    $answers[] = $outcome;
+                },
+            );
         });
     }
 
@@ -600,6 +1096,9 @@ final class PlacementEvents implements LeadershipObserver, MembershipObserver
     /** @var ?Closure(): void Runs inside the report of a join, before placement hears of it */
     public ?Closure $onJoined = null;
 
+    /** @var ?Closure(): void Runs while quorum is lost and the coordinator still leads */
+    public ?Closure $onLostQuorum = null;
+
     public function __construct(private readonly ClusterPlacement $placement)
     {
     }
@@ -620,6 +1119,7 @@ final class PlacementEvents implements LeadershipObserver, MembershipObserver
 
     public function onQuorumLost(): void
     {
+        $this->onLostQuorum?->__invoke();
     }
 
     /** @param ClusterNode $node Node that joined */

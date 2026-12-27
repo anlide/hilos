@@ -16,6 +16,7 @@ use Hilos\Socket\DeliveryRefusal;
 use Hilos\Socket\DeliveryRefusalReason;
 use Hilos\Utils\Helpers\TimeHelper;
 use Hilos\Utils\Logger;
+use Random\RandomException;
 use Throwable;
 use WeakMap;
 
@@ -349,6 +350,28 @@ final class PeerRequestReply
         }
         if ($publishOnReturn) {
             $this->returned();
+        }
+    }
+
+    /**
+     * Discards the prepared reply before transferring an entropy failure to the master.
+     *
+     * @param Closure(self): void $handler Executes the leader's command
+     * @throws RandomException When executing the command cannot obtain entropy
+     */
+    public function handleLeaderCommand(Closure $handler): void
+    {
+        $entropyFailure = null;
+        $this->handle(static function (self $reply) use ($handler, &$entropyFailure): void {
+            try {
+                $handler($reply);
+            } catch (RandomException $failure) {
+                $entropyFailure = $failure;
+                $reply->finishReply();
+            }
+        });
+        if ($entropyFailure !== null) {
+            throw $entropyFailure;
         }
     }
 

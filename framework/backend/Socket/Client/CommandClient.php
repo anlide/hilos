@@ -6,6 +6,12 @@ namespace Hilos\Socket\Client;
 
 use Closure;
 use Hilos\Cluster\ClusterCommandConstants;
+use Hilos\Cluster\ClusterLeaderCommandEnd;
+use Hilos\Cluster\Exception\ClusterConfigurationException;
+use Hilos\Cluster\Exception\ClusterDisabledException;
+use Hilos\Cluster\Peer\PeerFrameDelivery;
+use Hilos\Cluster\Placement\NodePlacementModeOutcome;
+use Hilos\Cluster\Placement\NodePlacementModeResult;
 use Hilos\Constants\AgentConstants;
 use Hilos\Constants\CliCommands;
 use Hilos\Constants\CommandChannelWindows;
@@ -42,6 +48,7 @@ use Hilos\Socket\Server\CommandServer;
 use Hilos\Socket\SocketException;
 use Hilos\Socket\Exception\SocketTlsHandshakeException;
 use Hilos\Socket\WebSocket\Liveness\WebSocketLivenessMoment;
+use Hilos\Utils\Helpers\TimeHelper;
 use Hilos\Utils\Logger;
 use Random\RandomException;
 use Throwable;
@@ -55,10 +62,8 @@ use Throwable;
  * attempt id and reaches its owning agent as a COMMAND_REQUEST. The daemon writes
  * the agent's COMMAND_REPLY back here through {@see writeReply()} once it arrives.
  * A held request that gets no reply within {@see CommandChannelWindows::CHANNEL_HELD_SECONDS}
- * is failed. That is the OUTERMOST of the channel's three nested windows, and nothing is meant
- * to reach it: the agent inside refuses with a reason long before, and the side that asked
- * gives up between the two. What comes out of here is a wordless "Command timed out", which
- * is the least informative thing the channel can say and therefore its last resort.
+ * reaches the channel's outermost window. The channel answers "Command timed out" for
+ * ordinary requests and an unknown outcome for cordon, whose decision can outlive the socket.
  *
  * Ahead of all of that stands the test-only gate: this is the only place a
  * {@see CommandRequestDTO} enters the backend, so it is the only place from which a
@@ -71,10 +76,13 @@ class CommandClient extends AbstractClient implements CommandClientInterface
     /** @var CommandServer Owning server holding the held-request registry */
     private CommandServer $server;
 
-    /** @var ?string Correlation id of the request held awaiting an agent reply, or null when not held */
+    /** @var ?string Correlation id of the held request, or null when not held */
     private ?string $heldCorrelationId = null;
 
     private ?string $heldAttemptId = null;
+
+    /** @var ?string Target to name if the held cordon expires */
+    private ?string $heldCordonNodeId = null;
 
     /** @var float Monotonic seconds when the held request began */
     private float $heldSince = 0.0;
@@ -126,7 +134,7 @@ class CommandClient extends AbstractClient implements CommandClientInterface
     }
 
     /**
-     * Write an agent reply to the held connection and clear the held state.
+     * Write a reply to the held connection and clear the held state.
      *
      * Says how long the round trip took, because that is the one number that separates the two
      * ways this channel goes wrong: an agent that answered late and an agent that never answered
@@ -142,6 +150,7 @@ class CommandClient extends AbstractClient implements CommandClientInterface
         $wasHeld = $this->heldCorrelationId !== null;
         $this->heldCorrelationId = null;
         $this->heldAttemptId = null;
+        $this->heldCordonNodeId = null;
         $this->heldCommand = '';
         $this->heldDeadline = null;
         $this->heldTimer?->armAt(null);
@@ -171,7 +180,9 @@ class CommandClient extends AbstractClient implements CommandClientInterface
             // routed to neither answered nor refused inside its own window.
             Logger::warning("Command channel: gave up holding {$this->traceOfHeldRequest()}");
             $this->abandonHeldRequest($correlationId);
-            $this->writeReply(CommandReplyDTO::error($correlationId, 'Command timed out'));
+            $this->writeReply($this->heldCordonNodeId === null
+                ? CommandReplyDTO::error($correlationId, 'Command timed out')
+                : self::cordonReply($correlationId, $this->heldCordonNodeId, ClusterLeaderCommandEnd::Unknown));
         }
     }
 
@@ -193,6 +204,7 @@ class CommandClient extends AbstractClient implements CommandClientInterface
             $this->abandonHeldRequest($this->heldCorrelationId);
             $this->heldAttemptId = null;
             $this->heldCorrelationId = null;
+            $this->heldCordonNodeId = null;
             $this->heldCommand = '';
             $this->heldDeadline = null;
         }
@@ -204,11 +216,12 @@ class CommandClient extends AbstractClient implements CommandClientInterface
      * @throws SocketException When the read buffer or JSON depth exceeds limits
      * @throws HilosException When a decoded command line refuses to become a DTO at all
      * @throws InvalidArgumentException When the parked request carries a command that cannot be named
-     * @throws RandomException When a cron pause, command parking or probe release cannot obtain entropy
+     * @throws RandomException When a cron pause, command parking, cordon or probe release cannot obtain entropy
+     * @throws EventLoopException When a held command's native deadline cannot be armed or released
      */
     protected function processReadBuffer(): void
     {
-        // While a request is parked awaiting an agent reply, do not parse more.
+        // While a request is parked awaiting a reply, do not parse more.
         if ($this->heldCorrelationId !== null) {
             return;
         }
@@ -608,6 +621,15 @@ class CommandClient extends AbstractClient implements CommandClientInterface
                 return;
             }
 
+            if ($request->command === CliCommands::CLUSTER_CORDON) {
+                $refusal = $this->startCordon($request);
+                if ($refusal === null) {
+                    return;
+                }
+                $this->queueWrite($refusal->toJson() . "\n");
+                continue;
+            }
+
             // Publish the exact socket address before the FIFO can wake a reader.
             $nodeId = Hilos::$cluster?->isEnabled() === true ? Hilos::$cluster->localNodeId() : null;
             $attemptId = CommandReplyOrigins::issueAttempt($nodeId);
@@ -624,6 +646,109 @@ class CommandClient extends AbstractClient implements CommandClientInterface
 
             return;
         }
+    }
+
+    /**
+     * Holds the caller before entering the leader's decision, which may answer inline.
+     *
+     * @param CommandRequestDTO $request Operator request naming the target node
+     * @return ?CommandReplyDTO Refusal before parking, or null once the attempt owns the reply
+     * @throws ClusterDisabledException When the local node identity is unavailable outside a cluster
+     * @throws ClusterConfigurationException When the local node identity cannot be read
+     * @throws EnvException When a cluster env value cannot be read
+     * @throws RandomException When parking or executing cordon cannot obtain entropy
+     * @throws EventLoopException When a native deadline cannot be armed or released
+     */
+    private function startCordon(CommandRequestDTO $request): ?CommandReplyDTO
+    {
+        $correlationId = $request->correlationId;
+        $nodeId = $request->payload[CommandConstants::FIELD_NODE_ID] ?? null;
+        $nodeId = is_string($nodeId) ? trim($nodeId) : null;
+        if ($nodeId === null || $nodeId === '') {
+            return CommandReplyDTO::error($correlationId, 'Node id is missing or invalid (invalid_node_id)');
+        }
+
+        if (Hilos::$cluster?->isEnabled() !== true) {
+            return CommandReplyDTO::error($correlationId, "Node {$nodeId}: cluster_disabled");
+        }
+        $commands = Hilos::$cluster->leaderCommands();
+        if ($commands === null) {
+            return self::cordonReply($correlationId, $nodeId, ClusterLeaderCommandEnd::NoLeader);
+        }
+
+        $deadlineAtMs = TimeHelper::nowMs() + PeerFrameDelivery::DEFAULT_REQUEST_DEADLINE_MS;
+        $attemptId = CommandReplyOrigins::issueAttempt(Hilos::$cluster->localNodeId());
+        $request = $request->forAttempt($attemptId);
+        $server = $this->server;
+        $deliver = static fn (NodePlacementModeOutcome|ClusterLeaderCommandEnd $outcome) =>
+            $server->deliverAttempt($attemptId, self::cordonReply($correlationId, $nodeId, $outcome));
+        $starting = true;
+        $finished = null;
+        $onOutcome = static function (NodePlacementModeOutcome|ClusterLeaderCommandEnd $outcome) use (
+            $deliver, &$starting, &$finished,
+        ): void {
+            if ($finished !== null) {
+                return;
+            }
+            $finished = $outcome;
+            if (!$starting) {
+                $deliver($outcome);
+            }
+        };
+
+        $server->holdAttempt($attemptId, $this);
+        $this->heldCordonNodeId = $nodeId;
+        $this->hold($request);
+        try {
+            $commands->cordon($nodeId, $deadlineAtMs, $onOutcome);
+        } catch (RandomException | EventLoopException $failure) {
+            // The client I/O guard owns cleanup. Keep inline and later outcomes off this socket.
+            throw $failure;
+        } catch (Throwable $failure) {
+            Logger::error("Command channel: cordon for node {$nodeId} #{$correlationId}: {$failure->getMessage()}");
+            $finished = ClusterLeaderCommandEnd::Unknown;
+        }
+        // Local execution can report a write from a finally block and still throw.
+        $starting = false;
+        if ($finished !== null) {
+            $deliver($finished);
+        }
+
+        return null;
+    }
+
+    /**
+     * @param string $correlationId Operator's socket correlation
+     * @param string $nodeId Validated target node id
+     * @param NodePlacementModeOutcome|ClusterLeaderCommandEnd $outcome End of the operation or its delivery
+     * @return CommandReplyDTO Terminal result for the command socket
+     */
+    private static function cordonReply(
+        string $correlationId,
+        string $nodeId,
+        NodePlacementModeOutcome|ClusterLeaderCommandEnd $outcome,
+    ): CommandReplyDTO {
+        $placement = $outcome instanceof NodePlacementModeOutcome ? $outcome : null;
+        $refusal = match (true) {
+            $placement !== null => $placement->refusal?->value,
+            $outcome === ClusterLeaderCommandEnd::Unknown => null,
+            default => $outcome->value,
+        };
+        if ($refusal !== null) {
+            $message = "Node {$nodeId}: {$refusal}";
+            if ($placement?->confirmed === true) {
+                $message .= " (placement {$placement->mode->value}, revision {$placement->revision})";
+            }
+            return CommandReplyDTO::error($correlationId, $message);
+        }
+
+        return CommandReplyDTO::ok($correlationId, [
+            ClusterCommandConstants::FIELD_NODE_ID => $nodeId,
+            ClusterCommandConstants::FIELD_RESULT => ($placement?->result ?? NodePlacementModeResult::Unknown)->value,
+            ClusterCommandConstants::FIELD_MODE => $placement?->mode?->value,
+            ClusterCommandConstants::FIELD_REVISION => $placement?->revision,
+            ClusterCommandConstants::FIELD_CONFIRMED => $placement?->confirmed ?? false,
+        ]);
     }
 
     /**

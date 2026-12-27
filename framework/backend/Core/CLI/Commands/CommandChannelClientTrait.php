@@ -20,7 +20,7 @@ use Hilos\Utils\Helpers\RandomHelper;
 use Throwable;
 
 /**
- * The {@see AsyncCommandClient} round-trip a CLI command uses to drive a running agent.
+ * The {@see AsyncCommandClient} round-trip a CLI command uses to reach the running daemon.
  *
  * A trait rather than a base class because the two callers cannot share an ancestor: the
  * test-only family ({@see AbstractCommandChannelTestCommand}) must keep extending
@@ -61,13 +61,19 @@ trait CommandChannelClientTrait
     ): CommandChannelResult {
         $host = Hilos::$env[EnvConstants::HILOS_DAEMON_HOST]->string();
         $port = Hilos::$env[EnvConstants::COMMAND_PORT]->int();
-        if (($command === CliCommands::ANALYTICS_TEST_SESSIONLESS_REQUEST || $command === CliCommands::ANALYTICS_TEST_SETTING_CHANGES)
-            && ($port <= 0 || $port > self::MAX_TCP_PORT)) {
+        if ($command === CliCommands::CLUSTER_CORDON && !self::isCommandHost($host)) {
+            throw new EnvInvalidValueException('HILOS_DAEMON_HOST must contain a host name or IP address');
+        }
+        if (in_array($command, [
+            CliCommands::ANALYTICS_TEST_SESSIONLESS_REQUEST,
+            CliCommands::ANALYTICS_TEST_SETTING_CHANGES,
+            CliCommands::CLUSTER_CORDON,
+        ], true) && ($port <= 0 || $port > self::MAX_TCP_PORT)) {
             throw new EnvInvalidValueException('COMMAND_PORT is outside the TCP port range');
         }
         $address = "{$host}:{$port}";
 
-        $client = new AsyncCommandClient($host, $port);
+        $client = $this->createCommandClient($host, $port);
         $request = new CommandRequestDTO(
             correlationId: RandomHelper::hex(8),
             command: $command,
@@ -76,6 +82,9 @@ trait CommandChannelClientTrait
 
         try {
             $client->startRequest($request);
+            if ($request->command === CliCommands::CLUSTER_CORDON) {
+                $client->failOnReplyEof();
+            }
 
             $startedAtMs = microtime(true) * TimeConstants::MS_PER_SECOND;
             $budgetMs = ($waitSeconds ?? CommandChannelWindows::CALLER_WAIT_SECONDS) * TimeConstants::MS_PER_SECOND;
@@ -88,13 +97,28 @@ trait CommandChannelClientTrait
                 usleep(CommandConstants::POLL_INTERVAL_US);
             }
 
-            return CommandChannelResult::replied($client->consumeResult(), $address);
+            $reply = $client->consumeResult();
+            if ($request->command === CliCommands::CLUSTER_CORDON && $reply->correlationId !== $request->correlationId) {
+                return CommandChannelResult::unmatchedReply($address);
+            }
+
+            return CommandChannelResult::replied($reply, $address);
         } catch (Throwable) {
             // Every way the socket can fail - refused, reset, unparseable - says the same thing to
             // the operator: the channel is not there. What it is NOT is a daemon that heard the
             // command and stayed silent, and that is the distinction the two texts exist for.
             return CommandChannelResult::unreachable($address);
         }
+    }
+
+    /**
+     * @param string $host Daemon command host
+     * @param int $port Daemon command port
+     * @return AsyncCommandClient Client for one round-trip
+     */
+    protected function createCommandClient(string $host, int $port): AsyncCommandClient
+    {
+        return new AsyncCommandClient($host, $port);
     }
 
     /**
@@ -119,6 +143,7 @@ trait CommandChannelClientTrait
 
         return match ($result->failure) {
             CommandChannelFailure::TIMEOUT => "The daemon did not answer {$command} within {$seconds}s",
+            CommandChannelFailure::UNMATCHED_REPLY => "The daemon reply did not match the {$command} request",
             default => "Cannot reach the daemon command channel at {$result->address}",
         };
     }
@@ -208,5 +233,26 @@ trait CommandChannelClientTrait
     protected function writeToStandardError(string $text): void
     {
         fwrite(STDERR, $text . "\n");
+    }
+
+    /**
+     * @param string $host Host supplied separately from the port
+     * @return bool Whether the value is a host name, IPv4 address, or bracketed IPv6 address with an optional zone
+     */
+    private static function isCommandHost(string $host): bool
+    {
+        if (preg_match('/\A[\p{L}\p{N}_-]+(?:\.[\p{L}\p{N}_-]+)*\.?\z/u', $host) === 1) {
+            return true;
+        }
+
+        if (str_starts_with($host, '[') && str_ends_with($host, ']')) {
+            $host = substr($host, 1, -1);
+        } else {
+            return false;
+        }
+        $parts = explode('%', $host, 2);
+
+        return filter_var($parts[0], FILTER_VALIDATE_IP, FILTER_FLAG_IPV6) !== false
+            && (!isset($parts[1]) || preg_match('/\A[a-z0-9_.-]+\z/i', $parts[1]) === 1);
     }
 }

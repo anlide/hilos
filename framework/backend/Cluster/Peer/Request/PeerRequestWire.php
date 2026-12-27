@@ -7,6 +7,7 @@ namespace Hilos\Cluster\Peer\Request;
 use Hilos\Cluster\Exception\PeerTransportException;
 use Hilos\Cluster\Peer\DTO\PeerAgentRestartDTO;
 use Hilos\Cluster\Peer\DTO\PeerDTO;
+use Hilos\Cluster\Peer\DTO\PeerLeaderCommandDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlaceAgentDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlacementModeDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlacementRequestDTO;
@@ -54,7 +55,7 @@ final readonly class PeerRequestWire
     {
         return $type === PeerPlacementRequestDTO::MESSAGE_TYPE || $type === PeerAgentRestartDTO::MESSAGE_TYPE
             || $type === PeerStopAgentDTO::MESSAGE_TYPE || $type === PeerPlaceAgentDTO::MESSAGE_TYPE
-            || $type === PeerPlacementModeDTO::MESSAGE_TYPE
+            || $type === PeerPlacementModeDTO::MESSAGE_TYPE || $type === PeerLeaderCommandDTO::MESSAGE_TYPE
             || $type === PeerProtectedModeEnableDTO::MESSAGE_TYPE || $type === PeerProtectedModeDisableDTO::MESSAGE_TYPE;
     }
 

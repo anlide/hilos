@@ -29,4 +29,10 @@ final readonly class NodePlacementModeOutcome
         public bool $confirmed,
     ) {
     }
+
+    /** @return bool Whether the leader refused before ordering any change for this command */
+    public function refusedBeforeOrder(): bool
+    {
+        return $this->result === NodePlacementModeResult::Refused && $this->refusal !== NodePlacementModeRefusal::NodeRefused;
+    }
 }

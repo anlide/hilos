@@ -34,6 +34,7 @@ use Hilos\Core\CLI\Commands\ChangeLogGenerateCommand;
 use Hilos\Core\CLI\Commands\ChangeLogTestAgeCommand;
 use Hilos\Core\CLI\Commands\ChangeLogTestBatchesCommand;
 use Hilos\Core\CLI\Commands\ChangeLogTestForgetCommand;
+use Hilos\Core\CLI\Commands\ClusterCordonCommand;
 use Hilos\Core\CLI\Commands\ClusterReloadCommand;
 use Hilos\Core\CLI\Commands\ClusterTestAgentCancelCommand;
 use Hilos\Core\CLI\Commands\ClusterTestAgentPlaceCommand;
@@ -230,6 +231,7 @@ class CliManager
         $this->commands[CliCommands::DAEMON_MONITOR] = new MonitorCommand();
         $this->commands[CliCommands::DAEMON_PING] = new PingCommand();
         $this->commands[CliCommands::AGENT_RESTART] = new AgentRestartCommand();
+        $this->commands[CliCommands::CLUSTER_CORDON] = new ClusterCordonCommand();
         $this->commands[CliCommands::CLUSTER_NODES] = new ClusterNodesCommand();
         $this->commands[CliCommands::CLUSTER_RELOAD] = new ClusterReloadCommand();
         $this->commands[CliCommands::CLUSTER_TLS_CA] = new ClusterTlsCaCommand();

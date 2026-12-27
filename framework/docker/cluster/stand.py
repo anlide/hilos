@@ -44,6 +44,7 @@ containers (StandRefused), in one line naming the service and what it lacks.
 """
 
 import json
+import posixpath
 import shlex
 import subprocess
 from dataclasses import dataclass
@@ -55,6 +56,8 @@ BLOCK = "x-hilos-cluster"
 # DAEMON_LOG_FILE in the demo's .env.example says so.
 LOG_TARGET = "/var/log/hilos"
 DAEMON_LOG = "daemon.log"
+# Where the stand's CLI mounts the common root of all node logs for test cleanup.
+TEST_LOG_TARGET = "/hilos-test-logs"
 # The label a stand puts on the service of its database, and the value that says so; the same
 # label every demo stand carries for the tooling that asks a stand for its database.
 DATABASE_LABEL = "hilos.role"
@@ -192,6 +195,11 @@ class Stand:
     database_proxy: str | None = None
     e2e: E2e | None = None
     database_voters: tuple = ()
+    # Keep the resolved mount declaration so fresh-run preparation can check its origin and mode.
+    cli_log_mount: dict | None = None
+    # Other CLI mount destinations that fresh test cleanup must check for overlap.
+    cli_other_mount_targets: tuple[str, ...] = ()
+    cli_inherits_mounts: bool = False
 
     @property
     def database_servers(self):
@@ -260,8 +268,18 @@ def stand_from_config(shown, compose, config):
     cli = block.get("cli")
     if cli not in services:
         raise StandRefused(f"{shown}: {BLOCK}.cli names {cli}, which is not a service")
+    cli_spec = services[cli]
     project = config.get("name")
-    cli_container = services[cli].get("container_name") or f"{project}-{cli}-1"
+    cli_container = cli_spec.get("container_name") or f"{project}-{cli}-1"
+    cli_volumes = [volume for volume in cli_spec.get("volumes") or []
+                   if isinstance(volume, dict) and volume.get("target")]
+    cli_log_mount = next((volume for volume in cli_volumes if volume["target"] == TEST_LOG_TARGET), None)
+    cli_other_mount_targets = [volume["target"] for volume in cli_volumes if volume is not cli_log_mount]
+    cli_other_mount_targets.extend(mount.partition(":")[0] for mount in cli_spec.get("tmpfs") or [])
+    for section, base in (("configs", "/"), ("secrets", "/run/secrets")):
+        cli_other_mount_targets.extend(
+            posixpath.join(base, mount.get("target") or mount["source"])
+            for mount in cli_spec.get(section) or [] if isinstance(mount, dict))
 
     nodes = {}
     network_keys = set()
@@ -300,7 +318,7 @@ def stand_from_config(shown, compose, config):
         network=network,
         cli_service=cli,
         cli_container=cli_container,
-        cli_profiles=tuple(services[cli].get("profiles") or ()),
+        cli_profiles=tuple(cli_spec.get("profiles") or ()),
         entry=entry,
         members=members,
         masters=[node_id for node_id, node in members.items() if node.role == ROLE_MASTER],
@@ -314,6 +332,9 @@ def stand_from_config(shown, compose, config):
         database_proxy=_database_proxy(shown, project, services),
         e2e=_e2e(shown, project, block.get("e2e"), services, entry),
         database_voters=_database_voters(shown, project, services, database_members, network_keys),
+        cli_log_mount=cli_log_mount,
+        cli_other_mount_targets=tuple(cli_other_mount_targets),
+        cli_inherits_mounts=bool(cli_spec.get("volumes_from")),
     )
 
 

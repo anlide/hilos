@@ -40,8 +40,9 @@ use Hilos\Core\Daemon\TestOrmForgetDoor;
  * protocol. Registered like any other server via
  * {@see DaemonManager::registerServer()}.
  *
- * Agent commands park their {@see CommandClient} under a master-issued attempt until
- * {@see deliverAttempt()} answers it. Master-owned commands use {@see deliver()}.
+ * Agent commands and cordon park their {@see CommandClient} under a master-issued
+ * attempt until {@see deliverAttempt()} answers it. Other master-owned commands can
+ * park by correlation and use {@see deliver()}.
  *
  * @extends AbstractServer<CommandClientInterface>
  */
@@ -150,7 +151,7 @@ class CommandServer extends AbstractServer
 
     /**
      * @param string $attemptId Master-issued parking identity
-     * @param CommandClient $client Socket waiting for its agent
+     * @param CommandClient $client Socket waiting for this attempt's reply
      * @return LocalRequestSource Address retained by the request and its original FIFO
      */
     public function holdAttempt(string $attemptId, CommandClient $client): LocalRequestSource
@@ -161,8 +162,8 @@ class CommandServer extends AbstractServer
     }
 
     /**
-     * @param string $attemptId Parking identity obtained before enqueue
-     * @param CommandReplyDTO $reply Agent answer on the original external correlation
+     * @param string $attemptId Parking identity obtained before dispatch
+     * @param CommandReplyDTO $reply Answer on the original external correlation
      * @throws EventLoopException When the socket deadline cannot be released
      */
     public function deliverAttempt(string $attemptId, CommandReplyDTO $reply): void

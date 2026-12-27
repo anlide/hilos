@@ -1685,7 +1685,7 @@ implementation responsible for that rule.
 
 | Operation | Requester → decision maker and conditions | Completion, refusal and safe retry |
 |---|---|---|
-| **Block new placements** | Operator → current leader with quorum (not in the code yet — HIL-2788). The leader blocks only a node whose own statement of its mode it holds on the current session, and refuses otherwise | Read back that node's confirmed mode before retrying, expecting a block on success and the prior mode on refusal |
+| **Block new placements** | `php cli.php cluster:cordon <nodeId>` uses the closed command port. The current leader decides with quorum and requires the target's own mode statement on its current session | Success reports the confirmed block and its revision. If the outcome is unknown and the block is still needed, repeat the same command manually. A confirmed block returns its existing revision |
 | **Drain** | Operator → current leader with quorum, even for a first request on a node that still allows new placements (not in the code yet — HIL-2780). The leader allows at most one active drain per node, and an accepted drain establishes or keeps the placement block before any moves (not in the code yet — HIL-2780). Administrator → same operation after confirmation (not in the code yet — HIL-2798) | After a lost reply or a leader change, repeat the same request with the current leader to check the original drain for completion with no moves left, partial progress, refusal to begin or a still unknown outcome (not in the code yet — HIL-2780). The repeat returns the original drain's confirmed outcome once known, even after completion, without starting a second drain (not in the code yet — HIL-2780) |
 | **Lift the block** | Operator → current leader with quorum, without silently cancelling an active drain (not in the code yet — HIL-2789) | Verify the block is lifted on the same node and confirm a previously drained master's return to the shared browser entrance separately (not in the code yet — HIL-2789). On conflict with an active drain, read back both the placement mode and the drain outcome before retrying (not in the code yet — HIL-2789) |
 | **Admit a node** | Operator → current leader with quorum (not in the code yet — HIL-2791). The leader accepts a node only after the node's normal startup and peer handshake, over its own working link with it (`NodeAdmissionControl::admit()`) | An acceptance names the start it is for: compare it with the node's current one before retrying. On a refusal correct the prerequisite it names. After `pending` ask again |
@@ -1880,7 +1880,17 @@ environments.
 
 **Operator commands**
 
-- Block new placements (not in the code yet — HIL-2788).
+- `php cli.php cluster:cordon <nodeId>` blocks new placements through the
+  [closed command port](command-server.md#cordon-at-the-command-port), including
+  in production. Access comes from the port, and the current leader decides
+  with quorum. Use the exact node id, including its case. A confirmed block
+  prints `Node s1: placement blocked (revision 7)` on stdout and exits 0.
+  A refusal, unknown outcome or applied block with an unconfirmed mode is
+  reported on stderr with exit code 1. The CLI waits up to 15 seconds.
+  Disconnecting leaves accepted work running. If the outcome is unknown and
+  the block is still needed, repeat the command manually with the same id.
+  The current leader checks the mode again and returns an already confirmed
+  block at its existing revision.
 - Lift the block (not in the code yet — HIL-2789).
 - Drain a node (not in the code yet — HIL-2790).
 - Admit a prepared node (not in the code yet — HIL-2791).

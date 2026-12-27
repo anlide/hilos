@@ -21,16 +21,17 @@ cluster.py prints it for a person. The commands only a person runs (up, down, st
 print as they go.
 
 Ordinary up prepares shared outputs with logged nodes stopped, then builds and recreates the
-default services; up, down and restart preserve saved protected mode, and only down with volumes
-wipes the database. Test startup opens
-recognized freezes through existing owner commands before fleet readiness. Browser-test log
-cleanup runs separately with nodes stopped, preserving every freeze store and .gitkeep.
+default services; up, down and restart preserve saved protected and placement modes, and only
+down with volumes wipes the database. Fresh test startup resets saved placement with nodes
+stopped. Browser startup does this as part of log cleanup, preserving every freeze store and
+.gitkeep. Tests open recognized freezes through existing owner commands before fleet readiness.
 """
 
 import csv
 import json
 import os
 import pathlib
+import posixpath
 import re
 import shlex
 import subprocess
@@ -40,7 +41,7 @@ import time
 from collections import namedtuple
 from concurrent.futures import ThreadPoolExecutor
 
-from stand import StandRefused, resolved_config
+from stand import TEST_LOG_TARGET, StandRefused, resolved_config
 
 Outcome = namedtuple("Outcome", "code out err")
 
@@ -86,17 +87,49 @@ def _logged_nodes(stand):
     return [*stand.members.values(), *([stand.stranger] if stand.stranger is not None else [])]
 
 
+def _test_log_root(stand):
+    """The host log root belonging to this demo's cluster stand."""
+    return stand.demo_dir.resolve() / "data/logs-cluster"
+
+
+def _require_cli_log_bind(stand):
+    """Check the selected CLI's resolved mounts before preparing fresh test outputs."""
+    if stand.cli_inherits_mounts:
+        raise StandRefused(f"{stand.compose}: CLI service {stand.cli_service} uses volumes_from, "
+                           "which fresh test cleanup does not support")
+    root = _test_log_root(stand)
+    mount = stand.cli_log_mount
+    if mount is None:
+        actual = f"missing mount at {TEST_LOG_TARGET}"
+    else:
+        source = mount.get("source")
+        kind = mount.get("type")
+        read_only = mount.get("read_only", False)
+        if kind == "bind" and not read_only and source and pathlib.Path(source) == root:
+            target_root = pathlib.PurePosixPath(TEST_LOG_TARGET)
+            for target in stand.cli_other_mount_targets:
+                path = pathlib.PurePosixPath(posixpath.normpath("/" + target.lstrip("/")))
+                if path.is_relative_to(target_root):
+                    raise StandRefused(f"{stand.compose}: CLI service {stand.cli_service} needs a writable bind "
+                                       f"{root} -> {TEST_LOG_TARGET}, but has another mount at {target}")
+            return
+        access = "read-only" if read_only else "read-write"
+        actual = f"{access} {kind} mount {source or '(no source)'} -> {TEST_LOG_TARGET}"
+    raise StandRefused(f"{stand.compose}: CLI service {stand.cli_service} needs a writable bind "
+                       f"{root} -> {TEST_LOG_TARGET}, found {actual}")
+
+
 def _test_log_directories(stand):
     """Map node log sources to the explicit CLI log-root bind before any cleanup.
 
     Only strict descendants of the demo's data/logs-cluster root are reachable.
     Refuse traversal and symlink ancestors instead of normalizing an unsafe source.
     """
-    root = stand.demo_dir.resolve() / "data/logs-cluster"
+    root = _test_log_root(stand)
     paths = []
     for node in _logged_nodes(stand):
         source = node.log_dir.absolute()
-        if ".." in source.parts or any(parent.is_symlink() for parent in (source, *source.parents)):
+        if ".." in source.parts or any(path.is_symlink() for path in (*reversed(source.parents), source)):
             raise StandRefused(f"{stand.project}: node {node.id} has an unsafe log source: {node.log_dir}")
         try:
             inside = source.relative_to(root)
@@ -105,7 +138,7 @@ def _test_log_directories(stand):
                                f"{root}, which the cli log-root bind cannot reach") from None
         if not inside.parts:
             raise StandRefused(f"{stand.project}: node {node.id} logs to the shared log root")
-        paths.append(f"/hilos-test-logs/{inside.as_posix()}")
+        paths.append(f"{TEST_LOG_TARGET}/{inside.as_posix()}")
     return paths
 
 
@@ -123,43 +156,69 @@ def _prepare_test_outputs(stand):
         return running.code
     if live:
         raise StandRefused(f"test output preparation needs stopped nodes: {', '.join(sorted(live))}")
-    script = '''export HILOS_TEST_WRITE_DIRS="$HILOS_TEST_WRITE_DIRS /hilos-test-logs"
+    script = f'''export HILOS_TEST_WRITE_DIRS="$HILOS_TEST_WRITE_DIRS {TEST_LOG_TARGET}"
 exec sh /hilos/framework/docker/test-writer-entrypoint.sh true
 '''
     return compose(stand, *_cli_profiles(stand), "run", "--build", "--rm", "--no-deps",
                    "--entrypoint", "sh", stand.cli_service, "-eu", "-c", script, capture=False)
 
 
-def clear_test_logs(stand):
-    """Prepare and clear old browser-test logs with every node stopped.
-
-    Keep .gitkeep and every protected-mode.state.json* file, including unfinished stores.
-    Validate all paths before deleting any file; find never follows symlinks out of a log tree.
-    """
+def _clean_test_logs(stand, cleanup):
+    """Run the selected cleanup as the test writer after checking every node and log path."""
     directories = _test_log_directories(stand)
+    _require_cli_log_bind(stand)
     code = _prepare_test_outputs(stand)
     if code != 0:
         return code
     script = '''set -eu
 for directory do
-    if [ -e "$directory" ] && [ ! -d "$directory" ]; then
-        echo "test log path is not a directory: $directory" >&2; exit 1
-    fi
-    parent=$directory
-    while [ "$parent" != / ]; do
-        if [ -L "$parent" ]; then
-            echo "test log path crosses a symlink: $directory" >&2; exit 1
+    rest=${directory#/}
+    path=
+    while [ -n "$rest" ]; do
+        path=$path/${rest%%/*}
+        if [ -L "$path" ]; then
+            echo "test log path crosses a symlink: $path" >&2
+            exit 1
         fi
-        parent=$(dirname "$parent")
+        if [ -e "$path" ] && [ ! -d "$path" ]; then
+            echo "test log path is not a directory: $path" >&2
+            exit 1
+        fi
+        case "$rest" in
+            */*) rest=${rest#*/} ;;
+            *) rest= ;;
+        esac
     done
 done
-mkdir -p "$@"
+placement_state=placement-mode.state.json
+for directory do
+    for path in "$directory/$placement_state" "$directory/$placement_state.tmp"; do
+        if [ ! -L "$path" ] && [ -d "$path" ]; then
+            echo "test placement path is a directory: $path" >&2
+            exit 1
+        fi
+    done
+done
+''' + cleanup
+    return compose(stand, *_cli_profiles(stand), "run", "--build", "--rm", "--no-deps",
+                   stand.cli_service, "sh", "-c", script, "cluster-test-log-reset",
+                   *directories, capture=False)
+
+
+def reset_test_placement(stand):
+    """Reset the saved mode and revision in each stopped node's log root for a fresh scenario run."""
+    return _clean_test_logs(stand, '''for directory do
+    rm -f -- "$directory/$placement_state" "$directory/$placement_state.tmp"
+done
+''')
+
+
+def clear_test_logs(stand):
+    """Clear old browser logs and saved placement while keeping .gitkeep and every freeze store."""
+    return _clean_test_logs(stand, '''mkdir -p "$@"
 find "$@" -depth -mindepth 1 ! -type d ! -name .gitkeep ! -name 'protected-mode.state.json*' -delete
 find "$@" -depth -mindepth 1 -type d ! -name .gitkeep ! -name 'protected-mode.state.json*' -empty -delete
-'''
-    return compose(stand, *_cli_profiles(stand), "run", "--build", "--rm", "--no-deps",
-                   stand.cli_service, "sh", "-c", script, "cluster-e2e-log-reset",
-                   *directories, capture=False)
+''')
 
 
 def up(stand, prog):

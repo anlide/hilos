@@ -85,8 +85,6 @@ final class NodePlacementModeControl
      * An entropy refusal takes no answer away. The one met while the leader's own mode is announced is
      * thrown after the caller was told, because the mode has changed by then and the node has to stop.
      *
-     * SCAFFOLD: no caller yet - the command that reaches the leader from any node calls here (HIL-2788).
-     *
      * @param string $nodeId Node whose placement mode to change
      * @param NodePlacementMode $mode Mode the node is to be in
      * @param Closure(NodePlacementModeOutcome): void $onOutcome Told how the command ended
@@ -359,7 +357,7 @@ final class NodePlacementModeControl
             $onOutcome(self::outcome($registry, $nodeId, NodePlacementModeResult::Applied, null));
             return;
         }
-        if ($outcome->outcome === DeliveryOutcome::Done || $outcome->outcome === DeliveryOutcome::Refused) {
+        if ($outcome->outcome === DeliveryOutcome::Refused || ($outcome->outcome === DeliveryOutcome::Done && $answered)) {
             $said = match (true) {
                 $outcome->reason !== null => $outcome->reason->value,
                 $answered => "it is {$status->mode->value}, revision {$status->revision}",
@@ -370,7 +368,8 @@ final class NodePlacementModeControl
             return;
         }
 
-        Logger::warning("Placement mode: the order of {$ordered} to node '{$nodeId}' ended {$outcome->outcome->value}, its result is unknown");
+        $ended = $outcome->outcome === DeliveryOutcome::Done ? 'without placement status' : $outcome->outcome->value;
+        Logger::warning("Placement mode: the order of {$ordered} to node '{$nodeId}' ended {$ended}, its result is unknown");
         $onOutcome(self::outcome($registry, $nodeId, NodePlacementModeResult::Unknown, null));
     }
 

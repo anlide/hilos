@@ -249,8 +249,8 @@ final class NodePlacementModeControlTest extends TestCase
         'the node is past the ordered revision',
     )]
     #[TestWith(
-        [DeliveryOutcome::Done, null, null, NodePlacementModeResult::Refused,
-            "WARNING: Placement mode: node 'b' refused the order of blocked, revision 4, term 7: it answered with no state"],
+        [DeliveryOutcome::Done, null, null, NodePlacementModeResult::Unknown,
+            "WARNING: Placement mode: the order of blocked, revision 4, term 7 to node 'b' ended without placement status, its result is unknown"],
         'the answer names no state',
     )]
     #[TestWith(

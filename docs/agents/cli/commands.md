@@ -117,7 +117,25 @@ archive directory.
 | `daemon:monitor` | `daemon` | Live monitoring of daemon (continuous blocking watch — use `daemon:status` for a one-shot check, not for an AI agent) |
 | `daemon:ping` | `daemon` | Probe the command channel itself |
 | `agent:restart <agentId> [--node=<nodeId>]` | `daemon` | Stop one running agent and start the same instance again; the daemon reports the result |
+| `cluster:cordon <nodeId>` | `daemon` | Ask the current cluster leader to block new placements on one node through the [closed command port](../architecture/command-server.md#cordon-at-the-command-port); running work stays in place |
 | `help` | `cli-read` | List available commands — runs while the server is still down |
+
+`cluster:cordon` prints `Node <nodeId>: placement blocked (revision <revision>)` on
+stdout and exits 0 only for a correlated reply with exactly the expected placement-result
+fields, for the requested node, with `result` `applied`, `confirmed` true, mode `blocked`
+and an integer revision of at least 1. A daemon `error` reply with one nonempty message
+is reported as a refusal on stderr with exit 1. An applied reply with `confirmed: false`
+and otherwise valid mode and revision
+reports `Node <nodeId>: placement block applied, placement mode unconfirmed`; malformed
+or other unexpected replies report `Node <nodeId>: placement outcome unknown`, also with
+exit 1. A mismatched reply correlation gets its own channel diagnostic and the placement
+outcome remains unknown (exit 1). Missing or blank node id, an extra
+argument or an option exits 2; missing or invalid command-channel configuration exits 3.
+The CLI waits up to 15 seconds. If the outcome is unknown and the block is still needed,
+repeat the command manually with the same node id; the CLI does not retry automatically.
+Disconnecting does not cancel accepted work, and the current leader checks the mode again
+and returns the existing revision for an already confirmed block. See
+[the operator command description](../architecture/daemon-lifecycle.md#r4-operator-and-administrator-actions).
 
 ## Account and session commands
 
@@ -897,7 +915,9 @@ Marked today: `db:framework:baseline` and `db:framework:pull` (write versioned s
 without reading a database),
 `db:wait` (its poll *is* the connect, and it has to run before the server
 answers), `agent:restart` (the master coordinates the stop and start over its command
-socket, and the CLI process has no database work), `test:orm:forget` (only the addressed
+socket, and the CLI process has no database work), `cluster:cordon` (the CLI asks the
+cluster leader over the command socket and does no database work),
+`test:orm:forget` (only the addressed
 live process forgets ORM state; see [the test-only canon](../testing/orm-forgetting.md#forgetting-loaded-orm-state)),
 `test:stand:reset`, `test:files:reset`, `test:logs:reset`, `test:backup:reset`,
 `test:db:reset` (when `ANALYTICS` or `CHANGE_LOG` is declared, it initializes

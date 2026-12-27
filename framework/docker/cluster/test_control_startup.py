@@ -5,11 +5,12 @@ import json
 import subprocess
 import tempfile
 import unittest
-from contextlib import ExitStack, redirect_stdout
+from contextlib import ExitStack, redirect_stderr, redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import call, patch
+from unittest.mock import Mock, call, patch
 
+import cluster
 import control
 import scenarios
 from stand import Stand, StandRefused
@@ -80,11 +81,15 @@ class SharedOutputStartupTest(unittest.TestCase):
                 self.assertEqual(3, compose.call_count)
 
     def test_restart_keeps_ordinary_down_then_prepared_up_without_wiping_stores(self):
+        state = self.stand.stranger.log_dir / "placement-mode.state.json"
+        state.parent.mkdir(parents=True)
+        state.write_text("saved placement")
         with patch.object(control, "compose", side_effect=[0, control.Outcome(0, "", ""),
                                                            control.Outcome(0, "", ""), 0, 0]) as compose:
             self.assertEqual(0, control.restart(self.stand, "cluster"))
         self.assertEqual(call(self.stand, "--profile", "*", "down", capture=False), compose.call_args_list[0])
         self.assertEqual(5, compose.call_count)
+        self.assertEqual("saved placement", state.read_text())
         with patch.object(control, "compose", return_value=19) as compose:
             self.assertEqual(19, control.restart(self.stand, "cluster"))
         compose.assert_called_once_with(self.stand, "--profile", "*", "down", capture=False)
@@ -99,6 +104,111 @@ class SharedOutputStartupTest(unittest.TestCase):
                 self.assertIn("      HILOS_TEST_OWN_DIRS: /hilos-test-logs\n", tooling)
                 self.assertNotIn("HILOS_TEST_WRITE_DIRS: /app/data /app/vendor /hilos-test-logs", tooling)
                 self.assertIn('    command: ["sleep", "infinity"]', tooling)
+
+
+class FreshTestStartupTest(unittest.TestCase):
+    def setUp(self):
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        self.demo = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+        self.bundle = self.demo / "frontend/dist/index.html"
+        self.bundle.parent.mkdir(parents=True)
+        self.bundle.touch()
+        self.stand = SimpleNamespace(project="example", demo_dir=self.demo, compose=self.demo / "compose.yml",
+                                     scenarios=[1], members={}, masters=[], slaves=[],
+                                     e2e=SimpleNamespace(capabilities=set()))
+        self.stages = Mock()
+        for name in ("down", "reset_test_placement", "clear_test_logs", "up", "ensure_open_for_tests", "up_e2e"):
+            stage = getattr(self.stages, name)
+            stage.return_value = 0
+            stack.enter_context(patch.object(control, name, stage))
+        stack.enter_context(patch.object(cluster.browser, "run", self.stages.browser))
+        stack.enter_context(patch.object(cluster.browser, "list_tests", self.stages.list_tests))
+        stack.enter_context(patch.object(scenarios, "unmet_need", return_value=None))
+        stack.enter_context(redirect_stdout(io.StringIO()))
+        stack.enter_context(redirect_stderr(io.StringIO()))
+
+    def test_scenario_start_resets_once_even_when_the_selected_scenario_retries(self):
+        attempt = self.stages.attempt
+        scenario = scenarios.Scenario("1 sample", attempt, scenarios.Need())
+        with patch.object(scenarios, "SCENARIOS", [scenario]), patch.object(scenarios, "SCENARIO_RETRIES", 1), \
+                patch.object(scenarios, "bind"), patch.object(scenarios, "wait_converge"):
+            for args in ([], ["1"]):
+                with self.subTest(args=args):
+                    self.stages.reset_mock()
+                    attempt.side_effect = [scenarios.ScenarioTimeout("try again"), "pass"]
+                    self.assertEqual(0, cluster.run_scenarios(self.stand, args, "cluster"))
+                    self.assertEqual([
+                        call.down(self.stand, volumes=True),
+                        call.reset_test_placement(self.stand),
+                        call.up(self.stand, "cluster"),
+                        call.ensure_open_for_tests(self.stand, scenarios.CONVERGE_TIMEOUT),
+                        call.attempt(),
+                        call.attempt(),
+                    ], self.stages.mock_calls)
+
+    def test_browser_start_clears_once_and_passes_repeat_to_the_existing_runner(self):
+        args = ["--project=live", "--repeat-each=3"]
+        self.stages.browser.return_value = 0
+        self.assertEqual(0, cluster.run_e2e(self.stand, args, "cluster"))
+        self.assertEqual([
+            call.down(self.stand, volumes=True),
+            call.clear_test_logs(self.stand),
+            call.up(self.stand, "cluster"),
+            call.ensure_open_for_tests(self.stand, scenarios.CONVERGE_TIMEOUT),
+            call.up_e2e(self.stand),
+            call.browser(self.stand, args),
+        ], self.stages.mock_calls)
+
+    def test_failed_down_or_cleanup_stops_both_fresh_runs(self):
+        for run, cleanup in ((cluster.run_scenarios, "reset_test_placement"),
+                             (cluster.run_e2e, "clear_test_logs")):
+            for failure in ("down", cleanup):
+                with self.subTest(run=run.__name__, failure=failure):
+                    self.stages.reset_mock()
+                    failed = getattr(self.stages, failure)
+                    failed.return_value = 23
+                    try:
+                        self.assertEqual(1, run(self.stand, [], "cluster"))
+                    finally:
+                        failed.return_value = 0
+                    expected = [call.down(self.stand, volumes=True)]
+                    if failure == cleanup:
+                        expected.append(getattr(call, cleanup)(self.stand))
+                    self.assertEqual(expected, self.stages.mock_calls)
+
+    def test_refused_log_preparation_stops_both_fresh_runs_after_down(self):
+        for run, cleanup in ((cluster.run_scenarios, "reset_test_placement"),
+                             (cluster.run_e2e, "clear_test_logs")):
+            with self.subTest(run=run.__name__):
+                self.stages.reset_mock()
+                stage = getattr(self.stages, cleanup)
+                stage.side_effect = StandRefused("wrong CLI log root")
+                with self.assertRaisesRegex(StandRefused, "wrong CLI log root"):
+                    run(self.stand, [], "cluster")
+                self.assertEqual([call.down(self.stand, volumes=True), getattr(call, cleanup)(self.stand)],
+                                 self.stages.mock_calls)
+
+    def test_list_and_preflight_refusals_do_not_reset_the_stand(self):
+        self.bundle.unlink()
+        args = ["--list", "--project=live"]
+        self.stages.list_tests.return_value = 0
+        self.assertEqual(0, cluster.run_e2e(self.stand, args, "cluster"))
+        self.assertEqual([call.list_tests(self.stand, args)], self.stages.mock_calls)
+        self.stages.reset_mock()
+
+        with self.assertRaisesRegex(StandRefused, "no index.html"):
+            cluster.run_e2e(self.stand, [], "cluster")
+        with self.assertRaisesRegex(StandRefused, "does not declare daemon"):
+            cluster.run_e2e(self.stand, ["--daemon"], "cluster")
+        with self.assertRaisesRegex(StandRefused, "scenario 2 is not one"):
+            cluster.run_scenarios(self.stand, ["2"], "cluster")
+        scenario = SimpleNamespace(number=1, name="1 sample")
+        with patch.object(scenarios, "SCENARIOS", [scenario]), \
+                patch.object(scenarios, "unmet_need", return_value="it needs a stranger"):
+            with self.assertRaisesRegex(StandRefused, "it needs a stranger"):
+                cluster.run_scenarios(self.stand, ["1"], "cluster")
+        self.assertEqual([], self.stages.mock_calls)
 
 
 class SavedFreezeStartupTest(unittest.TestCase):

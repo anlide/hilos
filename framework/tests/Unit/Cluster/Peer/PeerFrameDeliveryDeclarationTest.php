@@ -11,6 +11,8 @@ use Hilos\Cluster\Peer\DTO\PeerClientSignalDTO;
 use Hilos\Cluster\Peer\DTO\PeerCommandReplyDTO;
 use Hilos\Cluster\Peer\DTO\PeerDTO;
 use Hilos\Cluster\Peer\DTO\PeerDbSyncDTO;
+use Hilos\Cluster\Peer\DTO\PeerLeaderCommandDTO;
+use Hilos\Cluster\Peer\DTO\PeerLeaderCommandResultDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlaceAgentDTO;
 use Hilos\Cluster\Peer\DTO\PeerStopAgentDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlacementModeDTO;
@@ -37,6 +39,8 @@ use Hilos\Cluster\Peer\Topic\RtClaimRefusalsPicture;
 use Hilos\Cluster\Peer\Topic\RtClaimsChange;
 use Hilos\Cluster\Peer\Topic\RtClaimsPicture;
 use Hilos\Cluster\Placement\NodePlacementMode;
+use Hilos\Cluster\Placement\NodePlacementModeOutcome;
+use Hilos\Cluster\Placement\NodePlacementModeResult;
 use Hilos\Constants\SignalTypeConstants;
 use Hilos\Core\Router\DTO\SignalDTO;
 use Hilos\Core\Router\SignalData;
@@ -86,7 +90,7 @@ final class PeerFrameDeliveryDeclarationTest extends TestCase
             ++$count;
         }
 
-        self::assertSame(47, $count, 'Concrete peer frame count changed');
+        self::assertSame(49, $count, 'Concrete peer frame count changed');
     }
 
     /**
@@ -144,6 +148,10 @@ final class PeerFrameDeliveryDeclarationTest extends TestCase
         $removed = new ConnectionsApplied('node-a', 'start-a', 2);
         $status = PeerAgentStatusDTO::started('reader', '1', 1);
         $verdict = PeerPlacementVerdictDTO::placed('reader', '1', 'node-b')->withAuthorityTerm(2);
+        $leaderCommandResult = new PeerLeaderCommandResultDTO(
+            new PeerLeaderCommandDTO('node-b', 2),
+            new NodePlacementModeOutcome(NodePlacementModeResult::Applied, null, NodePlacementMode::Blocked, 3, true),
+        );
         $upload = new PeerSignalDTO('a', 'b', 'reader', null,
             self::signal(SignalTypeConstants::FRAME_BINARY, [SignalDelivery::META_KEY => SignalDelivery::Unconfirmed->value]),
             new UploadMemoryReservationData('window', 'portion', 1));
@@ -189,6 +197,10 @@ final class PeerFrameDeliveryDeclarationTest extends TestCase
             ],
             'placement mode reply' => [
                 new PeerRequestOutcomeDTO(1, DeliveryOutcome::Done, reply: new PeerPlacementModeStatusDTO(NodePlacementMode::Blocked, 3)),
+                new PeerFrameDelivery(DeliveryClass::Reliable, PeerLane::Control, afterWrites: false, orderGroups: [PeerOrderGroup::Placement]),
+            ],
+            'leader command reply' => [
+                new PeerRequestOutcomeDTO(1, DeliveryOutcome::Done, reply: $leaderCommandResult),
                 new PeerFrameDelivery(DeliveryClass::Reliable, PeerLane::Control, afterWrites: false, orderGroups: [PeerOrderGroup::Placement]),
             ],
             'upload reservation' => [

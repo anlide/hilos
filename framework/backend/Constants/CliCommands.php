@@ -48,6 +48,9 @@ final class CliCommands
     /** @var string Command: List the cluster nodes the daemon knows about */
     public const string CLUSTER_NODES = 'cluster:nodes';
 
+    /** @var string Command: Block new placements on a cluster node */
+    public const string CLUSTER_CORDON = 'cluster:cordon';
+
     /** @var string Command: Reload cluster config and re-announce the local node */
     public const string CLUSTER_RELOAD = 'cluster:reload';
 

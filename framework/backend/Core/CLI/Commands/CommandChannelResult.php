@@ -65,4 +65,13 @@ final readonly class CommandChannelResult
     {
         return new self(null, CommandChannelFailure::TIMEOUT, $address);
     }
+
+    /**
+     * @param string $address host:port the round-trip was addressed to
+     * @return self Result without a reply correlated to this request
+     */
+    public static function unmatchedReply(string $address): self
+    {
+        return new self(null, CommandChannelFailure::UNMATCHED_REPLY, $address);
+    }
 }

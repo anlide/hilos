@@ -29,6 +29,8 @@ use Hilos\Socket\Transport\BrowserSignalJsonShape;
  * and placement-view topics publish each node's facts and the leader's routing picture.
  * {@see PeerPlacementModeDTO} orders a node to open or block itself for new placed work, and
  * {@see PeerPlacementModeStatusDTO} is the nested reply naming the mode the node is in.
+ * {@see PeerLeaderCommandDTO} carries the operator's cordon request to the leader, with
+ * {@see PeerLeaderCommandResultDTO} as its nested reply.
  * {@see PeerPlacementRequestDTO} asks the leader to place an agent somebody just addressed, and the verdict
  * frame
  * ({@see PeerPlacementVerdictDTO}) is the leader's answer to that ask; the signal-forward frame
@@ -140,6 +142,8 @@ abstract class PeerDTO extends BaseDTO
             PeerPlacementModeDTO::MESSAGE_TYPE => PeerPlacementModeDTO::fromArray($data),
             PeerPlacementModeStatusDTO::MESSAGE_TYPE => PeerPlacementModeStatusDTO::fromArray($data),
             PeerPlacementRequestDTO::MESSAGE_TYPE => PeerPlacementRequestDTO::fromArray($data),
+            PeerLeaderCommandDTO::MESSAGE_TYPE => PeerLeaderCommandDTO::fromArray($data),
+            PeerLeaderCommandResultDTO::MESSAGE_TYPE => PeerLeaderCommandResultDTO::fromArray($data),
             PeerAgentRestartDTO::MESSAGE_TYPE => PeerAgentRestartDTO::fromArray($data),
             PeerPlacementVerdictDTO::MESSAGE_TYPE => PeerPlacementVerdictDTO::fromArray($data),
             PeerRequestOutcomeDTO::MESSAGE_TYPE => PeerRequestOutcomeDTO::fromArray($data, $json),

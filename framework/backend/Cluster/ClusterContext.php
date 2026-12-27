@@ -125,6 +125,9 @@ final class ClusterContext
     /** @var ?NodePlacementModeControl Command of the leader that changes the placement mode of a node, once registered */
     private ?NodePlacementModeControl $placementModeControl = null;
 
+    /** @var ?ClusterLeaderCommands Entry to the current leader, registered by the peer transport at start */
+    private ?ClusterLeaderCommands $leaderCommands = null;
+
     /** @var ?NodeAdmissionControl Command of the leader that admits a prepared node, once registered */
     private ?NodeAdmissionControl $nodeAdmissionControl = null;
 
@@ -649,6 +652,18 @@ final class ClusterContext
     public function placementModeControl(): ?NodePlacementModeControl
     {
         return $this->placementModeControl;
+    }
+
+    /** @param ClusterLeaderCommands $commands Local entry for commands addressed to the leader */
+    public function registerLeaderCommands(ClusterLeaderCommands $commands): void
+    {
+        $this->leaderCommands = $commands;
+    }
+
+    /** @return ?ClusterLeaderCommands Entry to the current leader, or null until the peer transport installs it */
+    public function leaderCommands(): ?ClusterLeaderCommands
+    {
+        return $this->leaderCommands;
     }
 
     /**

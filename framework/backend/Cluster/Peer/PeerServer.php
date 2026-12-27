@@ -43,6 +43,8 @@ use Hilos\Cluster\AgentSignalMesh;
 use Hilos\Cluster\ClientMesh;
 use Hilos\Cluster\ClientSignalSink;
 use Hilos\Cluster\ClusterCommandConstants;
+use Hilos\Cluster\ClusterLeaderCommandEnd;
+use Hilos\Cluster\ClusterLeaderCommands;
 use Hilos\Cluster\ClusterNode;
 use Hilos\Cluster\ClusterRegistry;
 use Hilos\Cluster\Clock\ClusterClock;
@@ -51,6 +53,7 @@ use Hilos\Cluster\Consensus\ClusterCoordinator;
 use Hilos\Cluster\Consensus\ConsensusInspection;
 use Hilos\Cluster\Consensus\ConsensusMesh;
 use Hilos\Cluster\Exception\ClusterConfigurationException;
+use Hilos\Cluster\Exception\ClusterDisabledException;
 use Hilos\Cluster\Exception\ClusterException;
 use Hilos\Cluster\LocalNodeAnnouncer;
 use Hilos\Cluster\NodeIdentity;
@@ -134,6 +137,8 @@ use Hilos\Cluster\Peer\Topic\RtClaimsPicture;
 use Hilos\Cluster\RtClaimSink;
 use Hilos\Cluster\Peer\DTO\PeerHeartbeatDTO;
 use Hilos\Cluster\Peer\DTO\PeerHttpReplyDTO;
+use Hilos\Cluster\Peer\DTO\PeerLeaderCommandDTO;
+use Hilos\Cluster\Peer\DTO\PeerLeaderCommandResultDTO;
 use Hilos\Cluster\Peer\DTO\PeerNodeEntry;
 use Hilos\Cluster\Peer\DTO\PeerPlaceAgentDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlacementModeDTO;
@@ -157,6 +162,7 @@ use Hilos\Cluster\Placement\ClusterPlacement;
 use Hilos\Cluster\Placement\NodeCapacities;
 use Hilos\Cluster\Placement\NodePlacementModeControl;
 use Hilos\Cluster\Placement\NodePlacementModeMesh;
+use Hilos\Cluster\Placement\NodePlacementModeOutcome;
 use Hilos\Cluster\Placement\NodePlacementModeState;
 use Hilos\Cluster\Placement\NodePlacementModeStore;
 use Hilos\Cluster\Placement\NodePlacementReading;
@@ -975,8 +981,7 @@ final class PeerServer extends AbstractTlsServer implements
         // hooks; a node that never mounted the runtime item simply writes nothing.
         if (Hilos::$cluster !== null) {
             $this->bindNodeAdmission();
-            // Every clustered node carries the command: the leader orders through it, any other node refuses.
-            Hilos::$cluster->registerPlacementModeControl(new NodePlacementModeControl($this->localIdentity->nodeId, $this));
+            $this->bindLeaderCommands();
             $this->reportProtectedModeFreshness(false);
             $protectedMode = new ClusterProtectedMode(
                 $this->localIdentity->nodeId,
@@ -1017,6 +1022,22 @@ final class PeerServer extends AbstractTlsServer implements
     {
         Hilos::$cluster?->registerLocalStart($this->localStart);
         Hilos::$cluster?->registerNodeAdmissionControl(new NodeAdmissionControl($this->localIdentity->nodeId, $this));
+    }
+
+    /**
+     * Installs the placement mode control and the route to the current leader after leadership is registered.
+     *
+     * @internal Also used by scripted peers that start without a listener.
+     */
+    public function bindLeaderCommands(): void
+    {
+        $cluster = Hilos::$cluster;
+        if ($cluster === null) {
+            return;
+        }
+        $control = new NodePlacementModeControl($this->localIdentity->nodeId, $this);
+        $cluster->registerPlacementModeControl($control);
+        $cluster->registerLeaderCommands(new ClusterLeaderCommands($cluster, $this->localIdentity->nodeId, $this, $control));
     }
 
     /**
@@ -4357,6 +4378,49 @@ final class PeerServer extends AbstractTlsServer implements
     }
 
     /**
+     * Answers in the accepting session after the placement mode control settles the command.
+     *
+     * @param PeerNodeSession $held Authenticated source generation
+     * @param PeerLeaderCommandDTO $frame Cordon addressed to this node in a specific term
+     * @param PeerRequestReply $reply Reply on the requesting session
+     * @throws PeerTransportException When the request has no deadline or the reply is invalid
+     * @throws ClusterDisabledException When cluster mode is disabled
+     * @throws ClusterConfigurationException When the node config is missing or invalid
+     * @throws EnvException When a cluster env value cannot be read
+     * @throws RandomException When the peer transport cannot obtain entropy
+     */
+    private function onLeaderCommandReceived(PeerNodeSession $held, PeerLeaderCommandDTO $frame, PeerRequestReply $reply): void
+    {
+        $deadlineAtMs = $reply->deadlineAtMs ?? throw new PeerTransportException('Leader command has no deadline');
+        $commands = Hilos::$cluster?->leaderCommands();
+        if ($commands === null) {
+            $reply->refuse(DeliveryRefusalReason::NotLeader);
+            return;
+        }
+
+        $reply->defer();
+        $commands->executeCordon(
+            $frame,
+            $deadlineAtMs,
+            function (NodePlacementModeOutcome|ClusterLeaderCommandEnd $outcome) use ($held, $frame, $reply, $deadlineAtMs): void {
+                if (!$this->isCurrentPeerSession($held)) {
+                    return;
+                }
+                match (true) {
+                    $outcome instanceof NodePlacementModeOutcome => $reply->done(
+                        new PeerLeaderCommandResultDTO($frame, $outcome),
+                        $outcome->refusedBeforeOrder() ? null : fn (): bool => $this->requestTimeMs() < $deadlineAtMs
+                            && $this->leadsCordonTerm($frame->authorityTerm),
+                    ),
+                    $outcome === ClusterLeaderCommandEnd::Expired => $reply->expired(),
+                    $outcome === ClusterLeaderCommandEnd::NotLeader => $reply->refuse(DeliveryRefusalReason::NotLeader),
+                    default => $reply->unknown(),
+                };
+            },
+        );
+    }
+
+    /**
      * Carries out a placement mode order of the leader and answers with the mode this node is in.
      *
      * A node that prepares to stop, a node without placement and a sender that is not the leader of
@@ -4470,6 +4534,82 @@ final class PeerServer extends AbstractTlsServer implements
             $onOutcome,
             fn (): bool => !$this->preparingShutdown && $held !== null && $this->isCurrentPeerSession($held) && $mayAdmit(),
         );
+    }
+
+    /**
+     * @internal Sends cordon to the one selected leader on the session chosen here.
+     *
+     * @param string $leaderId Leader selected by the caller
+     * @param PeerLeaderCommandDTO $frame Cordon and the authority term that was selected
+     * @param int $deadlineAtMs Caller's absolute UTC upper limit for entering the decision
+     * @param Closure(NodePlacementModeOutcome|ClusterLeaderCommandEnd): void $onOutcome Told once on a later master turn
+     * @throws RandomException When session lookup or peer request admission cannot obtain entropy
+     */
+    public function forwardCordon(string $leaderId, PeerLeaderCommandDTO $frame, int $deadlineAtMs, Closure $onOutcome): void
+    {
+        $held = $this->sessionForAdmission($leaderId);
+        if ($this->deliveryNodeId === $leaderId && $this->deliverySession !== $held) {
+            $held = null;
+        }
+        $admissionEnd = ClusterLeaderCommandEnd::NotDelivered;
+        $sentWire = null;
+        $sameAuthority = static function () use ($leaderId, $frame): bool {
+            $leadership = Hilos::$cluster?->leadership();
+            return $leadership instanceof LeadershipTerm && $leadership->leaderId() === $leaderId
+                && $leadership->term() === $frame->authorityTerm;
+        };
+        $this->sendRequest(
+            $held,
+            $frame,
+            function (PeerRequestOutcome $result) use ($held, $frame, $sameAuthority, $onOutcome, &$admissionEnd, &$sentWire): void {
+                $reply = $result->reply;
+                $onOutcome(match (true) {
+                    $result->outcome === DeliveryOutcome::NotDelivered => $admissionEnd,
+                    $result->outcome === DeliveryOutcome::Expired => ClusterLeaderCommandEnd::Expired,
+                    $result->outcome === DeliveryOutcome::Refused && $result->reason === DeliveryRefusalReason::NotLeader =>
+                        ClusterLeaderCommandEnd::NotLeader,
+                    $result->outcome === DeliveryOutcome::Done && $reply instanceof PeerLeaderCommandResultDTO && $reply->matchesRequest($frame)
+                        && ($reply->outcome->refusedBeforeOrder() || ($held !== null && $this->isCurrentPeerSession($held)
+                            && $sentWire !== null && $this->requestTimeMs() < $sentWire->deadlineAtMs && $sameAuthority())) => $reply->outcome,
+                    default => ClusterLeaderCommandEnd::Unknown,
+                });
+            },
+            function (PeerRequestWire $wire, PeerPendingRequest $pending) use ($held, $frame, $sameAuthority, &$admissionEnd, &$sentWire): bool {
+                $sentWire = $wire;
+                return $this->sendPackedToSession(
+                    $held,
+                    $frame,
+                    $wire->line($frame),
+                    mayAdmit: function () use ($held, $wire, $sameAuthority, &$admissionEnd): bool {
+                        if (!$sameAuthority()) {
+                            $admissionEnd = ClusterLeaderCommandEnd::NotLeader;
+                            return false;
+                        }
+                        if ($this->requestTimeMs() >= $wire->deadlineAtMs) {
+                            $admissionEnd = ClusterLeaderCommandEnd::Expired;
+                            return false;
+                        }
+                        return !$this->preparingShutdown && $this->isCurrentPeerSession($held);
+                    },
+                    request: $pending,
+                ) !== PeerSendAdmission::Refused;
+            },
+            deadlineAtMs: $deadlineAtMs,
+        );
+    }
+
+    /**
+     * @internal Tests local cordon authority before a decision and before confirming its effect.
+     *
+     * @param int $term Term addressed by the command
+     * @return bool Whether this node can answer as leader of that term
+     * @throws EnvException When a cluster env value cannot be read
+     */
+    public function leadsCordonTerm(int $term): bool
+    {
+        $leadership = Hilos::$cluster?->leadership();
+        return !$this->preparingShutdown && $leadership instanceof LeadershipTerm && $leadership->amLeader()
+            && $leadership->leaderId() === $this->localIdentity->nodeId && $leadership->term() === $term;
     }
 
     /**
@@ -5275,11 +5415,11 @@ final class PeerServer extends AbstractTlsServer implements
             $this->workingFreezeSession($held->nodeId) === $held ? $held : null,
             $frame,
             $onOutcome,
-            fn (string $line, PeerPendingRequest $request): bool =>
+            fn (PeerRequestWire $wire, PeerPendingRequest $request): bool =>
                 $this->sendPackedToSession(
                     $held,
                     $frame,
-                    $line,
+                    $wire->line($frame),
                     mayAdmit: function () use ($held, $term): bool {
                         try {
                             return !$this->preparingShutdown && $this->freezeSession($held->nodeId) === $held
@@ -5921,8 +6061,9 @@ final class PeerServer extends AbstractTlsServer implements
         }
         $this->sendRequest(
             $session, $frame, $onOutcome,
-            fn (string $line, PeerPendingRequest $request): bool =>
-                $this->sendPackedToSession($session, $frame, $line, $mayAdmit, $request, $positionAssigned) !== PeerSendAdmission::Refused,
+            fn (PeerRequestWire $wire, PeerPendingRequest $request): bool => $this->sendPackedToSession(
+                $session, $frame, $wire->line($frame), $mayAdmit, $request, $positionAssigned,
+            ) !== PeerSendAdmission::Refused,
             $onOpened,
             $onSettled,
             onWorking: $onWorking,
@@ -5934,7 +6075,7 @@ final class PeerServer extends AbstractTlsServer implements
      * @param ?PeerNodeSession $session Exact destination selected at admission
      * @param PeerDTO $frame Request payload
      * @param Closure(PeerRequestOutcome): void $onOutcome Called once on a later master turn
-     * @param Closure(string, PeerPendingRequest): bool $send Admits the packed request in its transport turn
+     * @param Closure(PeerRequestWire, PeerPendingRequest): bool $send Packs and admits the exact request in its transport turn
      * @param ?Closure(?string, int): void $onOpened Test probe observation of the opened request
      * @param ?Closure(PeerRequestOutcome, bool): void $onSettled Test probe observation of the completed callback
      * @param ?int $deadlineAtMs Caller's absolute deadline, which can only shorten the transport deadline
@@ -5973,7 +6114,7 @@ final class PeerServer extends AbstractTlsServer implements
             } finally {
                 $onOpened?->__invoke($session->id, $request->id);
             }
-            if (!$this->requests->isOpen($session, $request) || ($wire !== null && $send($wire->line($frame), $request))) {
+            if (!$this->requests->isOpen($session, $request) || ($wire !== null && $send($wire, $request))) {
                 return;
             }
         } catch (Throwable $failure) {
@@ -5999,8 +6140,11 @@ final class PeerServer extends AbstractTlsServer implements
         $this->requests->refuseAdmission($session, $request);
     }
 
-    /** @return int Current UTC milliseconds on this node */
-    private function requestTimeMs(): int
+    /**
+     * @internal Shares the peer request clock with the local cordon decision.
+     * @return int Current UTC milliseconds on this node
+     */
+    public function requestTimeMs(): int
     {
         return $this->requestNowMs === null ? TimeHelper::nowMs() : ($this->requestNowMs)();
     }
@@ -6064,6 +6208,9 @@ final class PeerServer extends AbstractTlsServer implements
             $frame instanceof PeerPlacementModeDTO => $this->onPlacementModeReceived(
                 $held, $frame, $reply ?? throw new PeerTransportException('Placement mode order has no request'),
             ),
+            $frame instanceof PeerLeaderCommandDTO => $this->onLeaderCommandReceived(
+                $held, $frame, $reply ?? throw new PeerTransportException('Leader command has no request'),
+            ),
             $frame instanceof PeerTopicResyncDTO => $this->onPlacementTopicResyncReceived($held, $frame),
             $frame instanceof PeerPlacementRequestDTO => $this->onPlacementRequestReceived($held, $frame, $reply),
             $frame instanceof PeerAgentRestartDTO => $this->onAgentRestartReceived($held, $frame, $reply),
@@ -6086,6 +6233,10 @@ final class PeerServer extends AbstractTlsServer implements
         };
         if ($reply === null) {
             $handle(null);
+        } elseif ($frame instanceof PeerLeaderCommandDTO) {
+            if (!$this->expireIncomingRequestIfDue($reply)) {
+                $reply->handleLeaderCommand($handle);
+            }
         } else {
             $this->handleRequest($reply, $handle, $signal);
         }
@@ -6160,11 +6311,10 @@ final class PeerServer extends AbstractTlsServer implements
      */
     public function handleRequest(PeerRequestReply $reply, Closure $handle, bool $signal = false): void
     {
-        $deadline = $reply->deadlineAtMs;
-        if ($deadline !== null && $this->signalDeadlines->isDue($deadline)) {
-            $reply->expireBeforeHandler();
+        if ($this->expireIncomingRequestIfDue($reply)) {
             return;
         }
+        $deadline = $reply->deadlineAtMs;
         $reply->handle(function (PeerRequestReply $reply) use ($deadline, $handle, $signal): void {
             if ($signal && $deadline !== null) {
                 $reply->watchSignal($this->signalDeadlines, $deadline);
@@ -6173,6 +6323,21 @@ final class PeerServer extends AbstractTlsServer implements
                 $handle($reply);
             }
         });
+    }
+
+    /**
+     * @param PeerRequestReply $reply Request about to enter its handler
+     * @return bool Whether expiry ended the request before dispatch
+     */
+    private function expireIncomingRequestIfDue(PeerRequestReply $reply): bool
+    {
+        $deadline = $reply->deadlineAtMs;
+        if ($deadline === null || !$this->signalDeadlines->isDue($deadline)) {
+            return false;
+        }
+
+        $reply->expireBeforeHandler();
+        return true;
     }
 
     /** @return PeerSignalDeadlines Deadline owner shared by incoming request holds and signal dispatch */
@@ -8532,8 +8697,8 @@ final class PeerServer extends AbstractTlsServer implements
                         ? $this->hostedRefusalStopRoute($session) : null;
                     $outcome($result, $retryRoute);
                 },
-                fn (string $line, PeerPendingRequest $request): bool => $this->sendPackedToSession(
-                    $session, $stop, $line, mayAdmit: $current, request: $request, positionAssigned: $admitted,
+                fn (PeerRequestWire $wire, PeerPendingRequest $request): bool => $this->sendPackedToSession(
+                    $session, $stop, $wire->line($stop), mayAdmit: $current, request: $request, positionAssigned: $admitted,
                 ) !== PeerSendAdmission::Refused,
             );
         };

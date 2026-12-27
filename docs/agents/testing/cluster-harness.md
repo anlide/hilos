@@ -119,8 +119,9 @@ database data.
 services with current code; it does not build every optional profile. The first
 optional `e2e` or `stranger` startup builds its own services. `restart` performs
 ordinary `down` followed by `up`. Ordinary `up`, `down` and `restart` retain both
-databases and protected-mode stores, including a saved manual maintenance window.
-They do not clear logs or open a freeze. The demo aliases include
+databases, protected-mode stores and saved placement modes with their revisions,
+including a saved manual maintenance window or a placement block. They do not
+clear logs or open a freeze. The demo aliases include
 `test:cluster:restart`, `test:cluster:inspect -- m1`,
 `test:cluster:logs -- m1` (follow; Ctrl-C stops it) and
 `test:cluster:client -- m1 test:cluster:inspect`.
@@ -192,11 +193,37 @@ slots, that puts a probe on each however unevenly they are loaded, as long as th
 busiest still has a slot free. If a node is left without a started pinned probe
 all the same, `prepare` fails with the leader's picture and asks for no ballast.
 
-Every new `scenarios` or `e2e` invocation, pointed or unpointed, checks its
-prerequisites before one `down --volumes` and a fresh `up`. There is no further
-global database reset between scenarios, retries or browser phases, and no
-`--keep-db` mode. This test boundary deliberately discards accumulated fixtures;
-it is separate from the ordinary lifecycle that preserves them.
+Every new `scenarios` invocation validates its selection and prerequisites
+before `down --volumes`. Every fresh `e2e` run checks the stand's browser
+declaration, phase selection and frontend build before that same teardown.
+Playwright validates its arguments and test plan after startup.
+After a successful teardown, the harness checks in the resolved Compose model
+that the selected CLI has a writable bind from the demo's `data/logs-cluster`
+to `/hilos-test-logs`. Before preparing output permissions, both cleanups
+refuse a non-empty `volumes_from` because inherited mount destinations are
+absent from the CLI's direct mount declarations. They also refuse any other
+declared mount at or below `/hilos-test-logs`. Every declared node's log path,
+including `stranger`'s, must be strictly inside that host root, and the
+stopped-node check covers all profiles. Inside the CLI, both
+cleanups check every node log path and its ancestors for directory shape
+and symlinks before checking both exact placement paths at each node root.
+A directory at either placement path refuses the fresh start before any log
+entry is deleted. An absent file is valid and a symlink is removed as a
+directory entry without following its target. An I/O error during deletion
+can still leave a partial cleanup.
+
+The harness resets each node's saved placement mode and revision while no
+leader is live. A path or output-preparation failure aborts before `up`,
+opening the saved freeze or running a test. The scenario reset removes only
+`placement-mode.state.json` and `placement-mode.state.json.tmp` from the root of
+each node's log directory. Other logs, nested directories, `.gitkeep` and all
+`protected-mode.state.json*` stores stay. The browser reset is part of its
+existing recursive log cleanup, described below. Ordinary `up`, `down` and
+`restart`, `e2e --list`, and retries or later phases inside a run preserve the
+saved placement mode and revision. There is no further global database reset
+between scenarios, retries or browser phases, and no `--keep-db` mode. This test
+boundary deliberately discards accumulated fixtures; it is separate from the
+ordinary lifecycle that preserves them.
 
 Before fleet/browser readiness, test startup inspects every master's protected
 mode and opens a recognized saved operation through its recorded initiator:
@@ -494,11 +521,14 @@ frames and socket/document recovery proof are Playwright attachments under
 tagged scenario; the harness prints restoration/convergence too.
 The scenario and browser
 steps share a group because both reset the same compose project (HIL-1232).
-Before the browser stand starts, a fresh CLI image clears its stopped nodes'
-log directories, including rotation archives, while retaining `.gitkeep` and
+After `down --volumes` and before the browser stand's fresh `up`, the existing
+CLI cleanup runs once. It checks the CLI bind, stopped nodes' log paths and
+root placement paths, then recursively clears the log directories, including
+rotation archives and both placement state files. It retains `.gitkeep` and
 every `protected-mode.state.json*` store, including unfinished `.tmp` files.
-Ordinary `up` does not run this cleanup. Save a failed run's logs before
-starting another. The Binance cluster step copies `data/logs-cluster/<node>/` to
+A cleanup or path-check failure refuses the fresh start. Save a failed run's
+logs before starting another. The Binance cluster step
+copies `data/logs-cluster/<node>/` to
 `artifacts/binance-btc-tracker-cluster-e2e/nodes/<node>/`, and the Roblox-game-server
 cluster step copies it to `artifacts/roblox-game-server-cluster-e2e/nodes/<node>/`
 at every verdict, before teardown. Live logs and this run's archive and staging

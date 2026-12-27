@@ -49,6 +49,9 @@ class AsyncCommandClient implements TickDrivenIo
     /** @var string Reply buffer */
     private string $responseBuffer = '';
 
+    /** @var bool Whether EOF before a complete reply fails the current request */
+    private bool $failOnReplyEof = false;
+
     /** @var ?CommandReplyDTO Last completed reply */
     private ?CommandReplyDTO $lastReply = null;
 
@@ -115,10 +118,16 @@ class AsyncCommandClient implements TickDrivenIo
         $this->state = AsyncCommandState::CONNECTING;
     }
 
+    /** Treats EOF before a complete reply as a read failure for the current request. */
+    public function failOnReplyEof(): void
+    {
+        $this->failOnReplyEof = true;
+    }
+
     /**
      * Advances the state machine one step.
      *
-     * @throws SocketException When an underlying socket operation fails
+     * @throws SocketException When a socket operation fails or the request requires a complete reply and reaches EOF early
      * @throws InvalidJsonException When the reply line does not decode as JSON
      * @throws NonArrayPayloadException When the reply line decodes into something other than an array
      * @throws InvalidFormatException When the reply is missing a field the DTO cannot be built without
@@ -188,6 +197,7 @@ class AsyncCommandClient implements TickDrivenIo
         $this->state = AsyncCommandState::DONE;
         $this->pendingWrite = '';
         $this->responseBuffer = '';
+        $this->failOnReplyEof = false;
         $this->lastReply = null;
         $this->hasNewResult = false;
     }
@@ -253,7 +263,7 @@ class AsyncCommandClient implements TickDrivenIo
     /**
      * Processes non-blocking reply reads, completing on the first full line.
      *
-     * @throws SocketException When select or read fails
+     * @throws SocketException When select or read fails, including EOF before a full line if enabled
      */
     private function processReceiving(): void
     {
@@ -296,6 +306,13 @@ class AsyncCommandClient implements TickDrivenIo
             $this->hasNewResult = true;
             $this->closeSocket();
             $this->state = AsyncCommandState::DONE;
+
+            return;
+        }
+
+        if ($this->failOnReplyEof && $this->runStreamOperation(fn(): bool => feof($this->socket), $warning)) {
+            $this->reset();
+            throw new SocketReadException(0, $warning ?? 'Command channel closed before a complete reply');
         }
     }
 

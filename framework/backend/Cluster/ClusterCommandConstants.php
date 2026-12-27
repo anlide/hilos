@@ -4,11 +4,13 @@ declare(strict_types=1);
 
 namespace Hilos\Cluster;
 
+use Hilos\Constants\CommandConstants;
+
 /**
  * Wire keys for the cluster command-channel payloads.
  *
  * The CLI client and the daemon share these keys for the `cluster:nodes`,
- * `cluster:reload` and `test:cluster:inspect` replies.
+ * `cluster:reload`, `cluster:cordon` and `test:cluster:inspect` replies.
  */
 final class ClusterCommandConstants
 {
@@ -24,8 +26,20 @@ final class ClusterCommandConstants
     /** @var string Reply key: list of node rows the daemon knows about */
     public const string FIELD_NODES = 'nodes';
 
-    /** @var string Node-row key: node id */
-    public const string FIELD_NODE_ID = 'nodeId';
+    /** @var string Node-row and cordon reply key: node id */
+    public const string FIELD_NODE_ID = CommandConstants::FIELD_NODE_ID;
+
+    /** @var string Cordon reply key: how the command ended */
+    public const string FIELD_RESULT = 'result';
+
+    /** @var string Cordon reply key: last known placement mode */
+    public const string FIELD_MODE = 'mode';
+
+    /** @var string Cordon reply key: last known placement mode revision */
+    public const string FIELD_REVISION = 'revision';
+
+    /** @var string Cordon reply key: whether the node stated the mode on its current session */
+    public const string FIELD_CONFIRMED = 'confirmed';
 
     /** @var string Node-row key: readable node name */
     public const string FIELD_NODE_NAME = 'name';

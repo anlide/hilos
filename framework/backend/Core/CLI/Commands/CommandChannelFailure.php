@@ -19,4 +19,7 @@ enum CommandChannelFailure: string
 
     /** The channel was reached, but no reply arrived inside the wait budget. */
     case TIMEOUT = 'timeout';
+
+    /** The reply's correlation id belongs to a different request. */
+    case UNMATCHED_REPLY = 'unmatched_reply';
 }
