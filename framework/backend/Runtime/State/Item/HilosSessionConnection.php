@@ -30,9 +30,9 @@ use Hilos\HilosException;
  * and localeId stays null when the region ladder ends below every stored locale.
  *
  * Beside them it keeps what the tab's browser asked for (HIL-2309): browserLanguages, the tags of its
- * Accept-Language in their stored form, written by the same call when the tab connects. A frame that
- * reaches the tab later carries no header for it, so its ladders are decided again from this list. It
- * stays null when the browser named nothing usable and without the I18N feature.
+ * Accept-Language in their stored form, written by the same call when the tab connects. Once the row has
+ * reached the sessions library, a later frame carries no header for the tab, so its ladders are decided
+ * again from this list. It stays null when the browser named nothing usable and without the I18N feature.
  *
  * It keeps the country of the tab's connection too (HIL-2311): connectionCountry, the ISO 3166-1 alpha-2
  * code the handshake frame brought, written by the same call when the tab connects and read by every

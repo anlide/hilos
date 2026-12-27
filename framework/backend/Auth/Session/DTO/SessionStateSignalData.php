@@ -7,6 +7,7 @@ namespace Hilos\Auth\Session\DTO;
 use Hilos\Auth\Code\DTO\CodeSendReplyDTO;
 use Hilos\Auth\Flow\AuthFlowOutcome;
 use Hilos\Auth\Library\AbstractSessionsLibraryAgent;
+use Hilos\Auth\Session\AbstractSessionConnectionsAgent;
 use Hilos\Auth\Session\SessionAck;
 use Hilos\Auth\Session\SessionAccessLossReason;
 use Hilos\BaseDTO;
@@ -29,9 +30,12 @@ use Hilos\Socket\WebSocket\DTO\HandshakeResponseSignalData;
  * It names a LIST of sockets rather than one, because the mechanics behind it are
  * per-session: signing out, marking an ack and clearing it bring every live socket of one
  * session to a single state. A handshake names its own socket. The library builds the
- * list for restatements from its copy of the project's connection rows, and may know
- * none. The project also resolves sockets by the session token through its own register
- * and returns immediately when it finds none.
+ * list for restatements from its copy of the project's connection rows and from the tabs
+ * it accepted whose rows have not reached it yet, and may know none. Such a tab is always
+ * named alone (HIL-3030): the shared connection owner ({@see AbstractSessionConnectionsAgent})
+ * registers a row only from a frame that names one socket and answers no action. The project
+ * also resolves sockets by the session token through its own register and returns immediately
+ * when it finds none.
  *
  * A restatement sent after an admin grant or revoke carries {@see self::$reassessUserPages}.
  * The person's pages need a new verdict even when all connection identities stay the same.
@@ -57,7 +61,10 @@ use Hilos\Socket\WebSocket\DTO\HandshakeResponseSignalData;
  * {@see self::$acceptLanguage} travels here (HIL-2309) because only the library sees the headers of a
  * connection - the handshake is addressed to it - while the language a tab shows is decided by the
  * project. It is sent raw: the project reads it. The header belongs to one socket, so a frame carrying
- * it names one socket, like a frame with a ticket; every frame but the handshake carries none.
+ * it names one socket, like a frame with a ticket. The handshake frame carries it, and so does every
+ * later frame to that socket until its connection row reaches the library (HIL-3030): the shared
+ * connection owner may register the row from any of them that answers no action. The two values below
+ * travel the same way.
  *
  * {@see self::$connectionCountry} travels here (HIL-2311) as a code, not as an address: only the
  * library sees the address of a connection - the handshake is addressed to it - and it keeps that
@@ -106,11 +113,11 @@ final class SessionStateSignalData extends BaseDTO implements SignalDataInterfac
      *     the session acts as, or null when it is anonymous
      * @param ?string $accessLossReason Live reason access was lost, or null when this frame reports no loss
      * @param ?string $acceptLanguage Accept-Language header of the socket that connected, as its browser sent it;
-     *     only on the handshake frame, null on every other
+     *     on its handshake frame and the frames sent before its row arrives, null on every other
      * @param ?string $connectionCountry Country of the socket that connected, ISO 3166-1 alpha-2 in upper case ('UA');
-     *     only on the handshake frame, null on every other and when the country is unknown
+     *     on the same frames, null on every other and when the country is unknown
      * @param ?string $pageOrigin Origin header of the socket that connected - the address of its page - as its
-     *     browser sent it; only on the handshake frame, null on every other
+     *     browser sent it; on the same frames, null on every other
      * @param bool $reassessUserPages Whether this restatement follows a write to the user's admin rights
      * @throws InvalidArgumentException When a frame that answers, hands over a ticket or carries a browser header, a
      *     connection country or a page address names multiple sockets, the connection country is not two uppercase
@@ -259,6 +266,46 @@ final class SessionStateSignalData extends BaseDTO implements SignalDataInterfac
             acceptLanguage: $this->acceptLanguage,
             connectionCountry: $this->connectionCountry,
             pageOrigin: $this->pageOrigin,
+            reassessUserPages: $this->reassessUserPages,
+        );
+    }
+
+    /**
+     * Returns the same frame addressed to other sockets (HIL-3030).
+     *
+     * The three values describe one socket and fill only what the frame does not carry already.
+     *
+     * @param list<string> $acceptKeys Sockets the frame names instead of its own
+     * @param ?string $acceptLanguage Accept-Language header of the one socket named, or null for none
+     * @param ?string $connectionCountry Country of that socket's connection, ISO 3166-1 alpha-2, or null when it is unknown
+     * @param ?string $pageOrigin Origin header of that socket, or null for none
+     * @return self The same frame for those sockets
+     * @throws InvalidArgumentException When a frame that answers, hands over a ticket or carries a browser header, a
+     *     connection country or a page address names multiple sockets, or the connection country is not two uppercase letters
+     */
+    public function addressedTo(
+        array $acceptKeys,
+        ?string $acceptLanguage = null,
+        ?string $connectionCountry = null,
+        ?string $pageOrigin = null,
+    ): self {
+        return new self(
+            accessLossReason: $this->accessLossReason,
+            sessionToken: $this->sessionToken,
+            sessionId: $this->sessionId,
+            userId: $this->userId,
+            acceptKeys: $acceptKeys,
+            pendingAck: $this->pendingAck,
+            pendingAuthStep: $this->pendingAuthStep,
+            rotationTicket: $this->rotationTicket,
+            requestId: $this->requestId,
+            action: $this->action,
+            outcome: $this->outcome,
+            accountBlocked: $this->accountBlocked,
+            accountStanding: $this->accountStanding,
+            acceptLanguage: $this->acceptLanguage ?? $acceptLanguage,
+            connectionCountry: $this->connectionCountry ?? $connectionCountry,
+            pageOrigin: $this->pageOrigin ?? $pageOrigin,
             reassessUserPages: $this->reassessUserPages,
         );
     }

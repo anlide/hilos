@@ -594,6 +594,13 @@ with that id and the same user and token. A null session id is eligible only for
 a guest. If no eligible connection remains, the owner returns before resolving
 identity, writing RT state or reassessing pages.
 
+The session library takes the accept keys from its copy of the connection rows
+and from its own memory of tabs whose handshake it accepted and whose row has not
+reached that copy yet (`ConnectingTabs`, kept for 60 seconds at most). It names a
+remembered tab in a frame of its own, so an identity change that overtakes the
+tab's first frame still registers the row; after a sign-in on a new token that
+frame makes the tab a guest of the token the session has left.
+
 The shared owner writes each accepted connection identity before sending its
 `handshake_response`. When a response waits on group changes, the owner waits for
 the applicable group confirmations and checks that the same connection incarnation

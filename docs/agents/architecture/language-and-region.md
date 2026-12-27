@@ -106,7 +106,10 @@ synonyms, the region the subtag after it or after an optional script, at most
 16 tags. The tab's connection row remembers the list as `browserLanguages`, and
 every later frame takes it from there, the frames that reach every tab of a
 session included; a browser whose language changed reaches an open tab when
-that tab reconnects.
+that tab reconnects. Until that row has reached the library, its frames to the
+tab repeat the header, and the country and the `Origin` described below with it:
+the shared connection owner, `AbstractSessionConnectionsAgent`, may register the
+row from any of them that answers no action.
 
 ## The Region Ladder
 

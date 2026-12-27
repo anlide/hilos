@@ -33,7 +33,11 @@ use Hilos\Core\Router\WebSocketSignalData;
 use Hilos\Core\Source\Interest\SourceConsumer;
 use Hilos\Core\Source\Interest\SourceInterestRegistry;
 use Hilos\Core\Source\SourceChangeBus;
+use Hilos\Core\Source\Subscriber\OutboundRtSyncSubscriber;
 use Hilos\Core\Source\Subscriber\ViewCacheSubscriber;
+use Hilos\Core\Sync\DTO\RtSyncCreatedSignalData;
+use Hilos\Core\Sync\DTO\RtSyncDeletedSignalData;
+use Hilos\Core\Sync\DTO\RtSyncUpdatedSignalData;
 use Hilos\Core\TruthSource\OwnershipDeclaration;
 use Hilos\Core\TruthSource\TruthSourceOperation;
 use Hilos\Core\TruthSource\TruthSourceRegistry;
@@ -349,6 +353,11 @@ final class ThemeAccountSessionIntegrationTest extends HilosSessionIntegrationTe
         $frames = $this->carryFrames();
         $this->assertHandshakePicks($frames, null);
         $this->assertSilentSuccess($frames, 'repeat-reset', self::TAB_C, HilosSignalConstants::HILOS_THEME_PICK);
+        ExecutionContext::run(new ExecutionFrame(agentId: $this->host->getId()), static function (): void {
+            foreach ([self::TAB_A, self::TAB_C] as $acceptKey) {
+                Hilos::$rt->themeConnections[$acceptKey]->actions->unregister();
+            }
+        });
         $this->handshake(self::TAB_A, self::TOKEN_A);
         $this->handshake(self::TAB_C, self::TOKEN_B);
         $this->assertHandshakePicks($this->carryFrames(), null);
@@ -586,6 +595,7 @@ final class ThemeAccountSessionIntegrationTest extends HilosSessionIntegrationTe
         Hilos::$rt->bindStateCollectionNames();
         SourceChangeBus::reset();
         SourceChangeBus::subscribe(new ViewCacheSubscriber());
+        SourceChangeBus::subscribe(new OutboundRtSyncSubscriber());
         $this->users = new ThemeAccountSessionTestUsersLibrary();
         $this->sessions = new ThemeAccountSessionTestSessionsLibrary();
         $this->host = new ThemeAccountSessionTestHost();
@@ -703,6 +713,7 @@ final class ThemeAccountSessionIntegrationTest extends HilosSessionIntegrationTe
         while (($queued = Hilos::$sr->getNextQueuedSignal()) !== null) {
             $frames[] = $queued;
             $signal = SignalDTO::fromArray($queued->toArray());
+            $this->announceRow($queued);
             if ($signal->signalType->getType() !== SignalTypeConstants::AGENT_SIGNAL) {
                 continue;
             }
@@ -726,6 +737,26 @@ final class ThemeAccountSessionIntegrationTest extends HilosSessionIntegrationTe
         }
 
         return $frames;
+    }
+
+    /**
+     * Tells the sessions library a runtime row changed, as its worker does once its copy holds the change:
+     * the library remembers a tab from its handshake until the tab's row arrives (HIL-3030).
+     *
+     * @param SignalDTO $signal Carried signal; one that announces no row is ignored
+     */
+    private function announceRow(SignalDTO $signal): void
+    {
+        $change = $signal->data;
+        ExecutionContext::run(new ExecutionFrame(agentId: $this->sessions->getId()), fn () => match (true) {
+            $change instanceof RtSyncCreatedSignalData
+                => $this->sessions->onSignalRtSyncCreated($change, SignalSource::RT, SignalConstants::RT_SYNC_CREATED),
+            $change instanceof RtSyncUpdatedSignalData
+                => $this->sessions->onSignalRtSyncUpdated($change, SignalSource::RT, SignalConstants::RT_SYNC_UPDATED),
+            $change instanceof RtSyncDeletedSignalData
+                => $this->sessions->onSignalRtSyncDeleted($change, SignalSource::RT, SignalConstants::RT_SYNC_DELETED),
+            default => null,
+        });
     }
 
     /**

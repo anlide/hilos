@@ -39,6 +39,7 @@ use Hilos\Runtime\State\Item\ProtectedModeRuntime;
 use Hilos\Runtime\View\Item\HilosProfileNameChange;
 use Hilos\Runtime\View\Item\HilosModerationCheck;
 use Hilos\Core\Sync\DTO\RtSyncCreatedSignalData;
+use Hilos\Core\Sync\DTO\RtSyncDeletedSignalData;
 use Hilos\Core\Sync\DTO\RtSyncUpdatedSignalData;
 use Hilos\Auth\Session\DTO\SessionRebindSignalData;
 use Hilos\Auth\Session\DTO\ProfileNameStateSignalData;
@@ -406,6 +407,9 @@ abstract class IntegrationTestCase extends TestCase
      * produced. Frames an agent queues while handling one are picked up by the same loop,
      * which is what carries a login across both hops in a single call.
      *
+     * The library is told of every connection row the run changed ({@see self::relayConnectionRow()}),
+     * and the announcement goes back on the queue with the rest.
+     *
      * What comes back is where the surface is sent next - the outcome the state frame
      * carried and the project answered the action with. A command that answered for itself
      * returns it from the dispatch instead and this is null; a case that can be reached
@@ -427,6 +431,11 @@ abstract class IntegrationTestCase extends TestCase
             $name = $signal->signalName->getName();
             $data = $signal->data;
             if (!$data instanceof AgentSignalData) {
+                if (($data instanceof RtSyncCreatedSignalData || $data instanceof RtSyncUpdatedSignalData
+                        || $data instanceof RtSyncDeletedSignalData)
+                    && $data->collectionKey === ChatRtContext::connections) {
+                    $this->relayConnectionRow($data);
+                }
                 $rest[] = $signal;
 
                 continue;
@@ -459,6 +468,33 @@ abstract class IntegrationTestCase extends TestCase
         $this->restoreQueuedSignals($rest);
 
         return $outcome;
+    }
+
+    /**
+     * Tells the sessions library a runtime row changed, as its worker does once its copy holds the change.
+     *
+     * The library remembers a tab from its handshake until the tab's row arrives (HIL-3030). A case has
+     * one process and no worker to announce the row, so without this the library would go on naming
+     * tabs whose rows have long come and gone. A case that built no library has nobody to tell.
+     *
+     * @param RtSyncCreatedSignalData|RtSyncUpdatedSignalData|RtSyncDeletedSignalData $change Announced change
+     * @throws HilosException When the library's handler fails
+     */
+    protected function relayConnectionRow(RtSyncCreatedSignalData|RtSyncUpdatedSignalData|RtSyncDeletedSignalData $change): void
+    {
+        $library = $this->sessionsLibrary;
+        if ($library === null) {
+            return;
+        }
+
+        $this->underAgent($library, static fn () => match (true) {
+            $change instanceof RtSyncCreatedSignalData
+                => $library->onSignalRtSyncCreated($change, SignalSource::RT, SignalConstants::RT_SYNC_CREATED),
+            $change instanceof RtSyncUpdatedSignalData
+                => $library->onSignalRtSyncUpdated($change, SignalSource::RT, SignalConstants::RT_SYNC_UPDATED),
+            $change instanceof RtSyncDeletedSignalData
+                => $library->onSignalRtSyncDeleted($change, SignalSource::RT, SignalConstants::RT_SYNC_DELETED),
+        });
     }
 
     /**

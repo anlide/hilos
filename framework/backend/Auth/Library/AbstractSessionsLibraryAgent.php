@@ -96,6 +96,9 @@ use Hilos\Core\Execution\ExecutionContext;
 use Hilos\Core\Action\ActionFailureReason;
 use Hilos\Core\Sync\DTO\DbSyncUpdatedSignalData;
 use Hilos\Core\Sync\DTO\DbSyncDeletedSignalData;
+use Hilos\Core\Sync\DTO\RtSyncCreatedSignalData;
+use Hilos\Core\Sync\DTO\RtSyncDeletedSignalData;
+use Hilos\Core\Sync\DTO\RtSyncUpdatedSignalData;
 use Hilos\Database\Entity\Item\Session as EntitySession;
 use Hilos\Auth\StepUp\StepUpMessages;
 use Hilos\Users\ProfileNameRefusal;
@@ -132,6 +135,7 @@ use Hilos\Auth\SecondFactor\SecondFactorGate;
 use Hilos\Auth\SecondFactor\SecondFactorPendingMode;
 use Hilos\Auth\SecondFactor\SecondFactorPolicy;
 use Hilos\Auth\SecurityNotice\SecurityNotifier;
+use Hilos\Auth\Session\AbstractSessionConnectionsAgent;
 use Hilos\Auth\Session\BrowserTimeZone;
 use Hilos\Auth\Session\DTO\AccountBlockChangedSignalData;
 use Hilos\Auth\Session\DTO\BrowserEraseActionDTO;
@@ -885,6 +889,13 @@ abstract class AbstractSessionsLibraryAgent extends AbstractAgent
     private ?AccountMergeCommandWaits $accountMergeCommandWaits = null;
 
     /**
+     * Tabs whose handshake this holder accepted and whose connection row has not reached it yet (HIL-3030).
+     * Not in Hilos::$rt: this instance alone writes and reads it, for the moments until the row, which
+     * the project owns, arrives. A replaced holder starts with none.
+     */
+    private ?ConnectingTabs $connectingTabs = null;
+
+    /**
      * The results of the holder's account operation steps are keyed by its full id, the owner
      * their assignment names (HIL-1943); any other set is the base's refusal.
      *
@@ -1114,6 +1125,45 @@ abstract class AbstractSessionsLibraryAgent extends AbstractAgent
         $change = Hilos::$rt->hilosProfileNameChanges[StateProtectedModeRuntime::hashSessionToken($token)];
         if ($change !== null && $change->staleSince() === null) {
             $this->forgetProfileNameChange($token);
+        }
+    }
+
+    /**
+     * Lets a connecting tab go once its connection row has arrived (HIL-3030). Unrelated collections are ignored.
+     *
+     * @param RtSyncCreatedSignalData $data Created runtime row
+     * @param string $source Signal source (unused)
+     * @param string $name Signal name (unused)
+     */
+    public function onSignalRtSyncCreated(RtSyncCreatedSignalData $data, string $source, string $name): void
+    {
+        $this->noteConnectionRow($data->collectionKey, $data->stateId);
+    }
+
+    /**
+     * Lets a connecting tab go once its connection row has moved onto the token it was last told (HIL-3030).
+     * Unrelated collections are ignored.
+     *
+     * @param RtSyncUpdatedSignalData $data Updated runtime row
+     * @param string $source Signal source (unused)
+     * @param string $name Signal name (unused)
+     */
+    public function onSignalRtSyncUpdated(RtSyncUpdatedSignalData $data, string $source, string $name): void
+    {
+        $this->noteConnectionRow($data->collectionKey, $data->stateId);
+    }
+
+    /**
+     * Forgets a connecting tab whose connection row is gone (HIL-3030). Unrelated collections are ignored.
+     *
+     * @param RtSyncDeletedSignalData $data Deleted runtime row
+     * @param string $source Signal source (unused)
+     * @param string $name Signal name (unused)
+     */
+    public function onSignalRtSyncDeleted(RtSyncDeletedSignalData $data, string $source, string $name): void
+    {
+        if ($data->collectionKey === Hilos::$rt?->sessionConnectionsSource()?->getCollectionName()) {
+            $this->connectingTabs()->forget($data->stateId);
         }
     }
 
@@ -1604,6 +1654,11 @@ abstract class AbstractSessionsLibraryAgent extends AbstractAgent
      * The library reads no language out of it - the project's agent reads the language of the address -
      * and a missing or malformed header never refuses the handshake.
      *
+     * The library remembers the tab from here until its connection row arrives (HIL-3030), so an
+     * identity change of the session in between reaches it too. It is remembered only after the
+     * session is resolved: a session found expired or blocked here tells its siblings before this
+     * tab's own frame, and the tab is not a sibling of itself.
+     *
      * @param WebSocketHandshakeSignalDTO $data Accept key and the daemon-resolved session token
      * @param string $source Framework signal source identifier (unused)
      * @param string $name Framework signal name (unused)
@@ -1646,6 +1701,19 @@ abstract class AbstractSessionsLibraryAgent extends AbstractAgent
             $session->actions->releasePendingSecondFactor();
         }
 
+        $acceptLanguage = HttpHeaderHelper::get($data->headers, HttpConstants::HEADER_ACCEPT_LANGUAGE);
+        $connectionCountry = $this->ipCountryFile()->countryOf($data->clientIp);
+        $pageOrigin = HttpHeaderHelper::get($data->headers, HttpConstants::HEADER_ORIGIN);
+        if (Hilos::$rt?->sessionConnectionsSource() !== null) {
+            $this->connectingTabs()->accept(
+                $data->acceptKey,
+                $session->token,
+                $acceptLanguage,
+                $connectionCountry,
+                $pageOrigin,
+                microtime(true),
+            );
+        }
         $this->publishSessionState(new SessionStateSignalData(
             sessionToken: $session->token,
             sessionId: $session->id,
@@ -1654,9 +1722,9 @@ abstract class AbstractSessionsLibraryAgent extends AbstractAgent
             pendingAck: $this->sessionPendingAck($session),
             pendingAuthStep: $pendingAuthStep,
             rotationTicket: $resolved->rotationTicket,
-            acceptLanguage: HttpHeaderHelper::get($data->headers, HttpConstants::HEADER_ACCEPT_LANGUAGE),
-            connectionCountry: $this->ipCountryFile()->countryOf($data->clientIp),
-            pageOrigin: HttpHeaderHelper::get($data->headers, HttpConstants::HEADER_ORIGIN),
+            acceptLanguage: $acceptLanguage,
+            connectionCountry: $connectionCountry,
+            pageOrigin: $pageOrigin,
         ));
         $sessionTokenHash = StateProtectedModeRuntime::hashSessionToken($session->token);
         $this->publishSessionToasts($sessionTokenHash);
@@ -1694,6 +1762,9 @@ abstract class AbstractSessionsLibraryAgent extends AbstractAgent
      * dropped frame would leave the action with no answer at all. Every call inside a transaction
      * today answers none.
      *
+     * One call may leave as several frames ({@see self::sendSessionState()}, HIL-3030): the card and
+     * the standing are stamped once, before the split.
+     *
      * @param SessionStateSignalData $state What the session is now, and whom to answer
      * @throws InvalidArgumentException When the frame cannot be named or queued outside a transaction; inside one the
      *     failure surfaces at its commit, as an AnnouncementFailedException held to the end of the handler
@@ -1707,10 +1778,107 @@ abstract class AbstractSessionsLibraryAgent extends AbstractAgent
             $this->publishedStanding[$state->userId] ??= $standing;
         }
         $frame = $state->withAccountBlocked($card)->withAccountStanding($standing?->toArray());
-        Database::afterCommit(fn () => $this->sendToAgent(HilosSignalConstants::HILOS_SESSION_STATE, $frame));
+        Database::afterCommit(fn () => $this->sendSessionState($frame));
         if ($state->requestId !== null) {
             $this->deferActionReply();
         }
+    }
+
+    /**
+     * Sends a stamped frame, naming every tab still waiting for its connection row alone (HIL-3030).
+     *
+     * The shared connection owner ({@see AbstractSessionConnectionsAgent}) registers a tab's row only
+     * from a frame that names it alone and answers no action, and only while the frame still tells the
+     * truth about the session. The first frame of a connecting tab may have stopped doing so, and then
+     * this one brings the row into being: hence the tab's own three values on it, which the row keeps.
+     * The other sockets share one frame. The token is noted together with the send, so a rolled-back
+     * write changes nothing here.
+     *
+     * @param SessionStateSignalData $frame Frame stamped with the card and the standing
+     * @throws InvalidArgumentException When a frame cannot be named or queued
+     */
+    private function sendSessionState(SessionStateSignalData $frame): void
+    {
+        $now = microtime(true);
+        $registered = [];
+        foreach ($frame->acceptKeys as $acceptKey) {
+            $tab = $this->connectingTabs()->find($acceptKey, $now);
+            if ($tab === null) {
+                $registered[] = $acceptKey;
+
+                continue;
+            }
+
+            $this->sendToAgent(HilosSignalConstants::HILOS_SESSION_STATE, $frame->addressedTo(
+                [$acceptKey],
+                $tab->acceptLanguage,
+                $tab->connectionCountry,
+                $tab->pageOrigin,
+            ));
+            $this->connectingTabs()->told($acceptKey, $frame->sessionToken);
+        }
+        if ($registered !== [] || $frame->acceptKeys === []) {
+            $this->sendToAgent(HilosSignalConstants::HILOS_SESSION_STATE, $frame->addressedTo($registered));
+        }
+    }
+
+    /**
+     * Answers the tabs still connecting on a token the session has just left as guests of it (HIL-3030).
+     *
+     * A sign-in tells the session's other tabs nothing: they stay as they are until they are dropped.
+     * A tab without a row has nothing to stay as - the first frame of its handshake names a session
+     * that has moved on, and the project does not apply it - so it would wait for its handshake
+     * response until the drop. It is told what it is on that token, nobody, and gets no person here
+     * for the reason its registered neighbors get none ({@see self::authenticateSession()}).
+     *
+     * @param string $sessionToken Token the session has left
+     * @param list<string> $acceptKeys Tabs of that token to be dropped after the cookie exchange
+     * @throws InvalidArgumentException When the state frame cannot be named
+     * @throws HilosException When the frame's card cannot be read
+     */
+    private function answerConnectingTabsAsGuests(string $sessionToken, array $acceptKeys): void
+    {
+        $now = microtime(true);
+        foreach ($acceptKeys as $acceptKey) {
+            if ($this->connectingTabs()->find($acceptKey, $now) === null) {
+                continue;
+            }
+
+            $this->publishSessionState(new SessionStateSignalData(
+                sessionToken: $sessionToken,
+                sessionId: null,
+                userId: null,
+                acceptKeys: [$acceptKey],
+            ));
+        }
+    }
+
+    /**
+     * Lets a connecting tab go when its connection row names the token it was last told (HIL-3030).
+     *
+     * The token is read off this process's copy of the row, which the worker has already brought up
+     * to date, and not off the announcement: a diff names only the fields that changed.
+     *
+     * @param string $collectionKey Runtime collection the announcement is about
+     * @param string $stateId Key of the row it is about
+     */
+    private function noteConnectionRow(string $collectionKey, string $stateId): void
+    {
+        $connections = Hilos::$rt?->sessionConnectionsSource();
+        if ($connections === null || $connections->getCollectionName() !== $collectionKey) {
+            return;
+        }
+
+        $sessionToken = $connections->get($stateId)?->sessionToken;
+        if ($sessionToken !== null) {
+            $this->connectingTabs()->rowArrived($stateId, $sessionToken);
+        }
+    }
+
+    /** @return ConnectingTabs Accepted tabs without a row, private to this holder process */
+    private function connectingTabs(): ConnectingTabs
+    {
+        return $this->connectingTabs ??= new ConnectingTabs();
     }
 
     /**
@@ -2194,6 +2362,12 @@ abstract class AbstractSessionsLibraryAgent extends AbstractAgent
      * that stage — or which keeps none — has no connections to re-point, and gets
      * the empty list that says exactly that.
      *
+     * The registry is not the whole answer (HIL-3030): a tab whose handshake was accepted
+     * has no row until the project applies its first frame and the row travels back. Such
+     * tabs are added from this library's own memory, behind the registered ones. Where the
+     * two disagree the memory wins, because it holds the token the tab was told last: a row
+     * still on an earlier token is not listed under it.
+     *
      * @param string $sessionToken Session cookie token
      * @return list<string> Accept keys of the token's live connections (empty for an unknown token)
      */
@@ -2204,7 +2378,16 @@ abstract class AbstractSessionsLibraryAgent extends AbstractAgent
             return [];
         }
 
-        return array_keys($connections->findAllBySessionToken($sessionToken));
+        $now = microtime(true);
+        $acceptKeys = [];
+        foreach (array_keys($connections->findAllBySessionToken($sessionToken)) as $acceptKey) {
+            $tab = $this->connectingTabs()->find($acceptKey, $now);
+            if ($tab === null || $tab->sessionToken === $sessionToken) {
+                $acceptKeys[] = $acceptKey;
+            }
+        }
+
+        return array_values(array_unique([...$acceptKeys, ...$this->connectingTabs()->acceptKeysOf($sessionToken, $now)]));
     }
 
     /**
@@ -3058,10 +3241,11 @@ abstract class AbstractSessionsLibraryAgent extends AbstractAgent
      * the ticket rides this connection's handshake frame - a second frame answering the same tab
      * would give it two states at once. The token rotates for the reason a sign-in rotates it
      * (HIL-582): the card may have been raised by a refused sign-in on a planted cookie. Live
-     * siblings on the old token are dropped after the exchange and come back signed in. A failed
-     * mint keeps the card and the old token - a sign-in on a token that was never rotated is not
-     * allowed - and the next handshake tries again. A merged account leaves an anonymous session
-     * with no card to return to.
+     * siblings on the old token are dropped after the exchange and come back signed in; one still
+     * without a connection row is answered as a guest first (HIL-3030). A failed mint keeps the
+     * card and the old token - a sign-in on a token that was never rotated is not allowed - and the
+     * next handshake tries again. A merged account leaves an anonymous session with no card to
+     * return to.
      *
      * @param Session $session Anonymous session holding the card
      * @param string $sessionToken Token the browser presented
@@ -3098,6 +3282,7 @@ abstract class AbstractSessionsLibraryAgent extends AbstractAgent
         Hilos::$ac?->renameBrowserSession($sessionToken, $newToken);
         Hilos::$ac?->identifyBrowserSessionUser($newToken, $userId);
         $this->registerRotation($ticket, $newToken, $liveKeys);
+        $this->answerConnectingTabsAsGuests($sessionToken, $liveKeys);
         $this->logAccountBlockLifted($userId, [$session->id], [], []);
         $this->recordSessionPersonEvent($session, $newToken, $userId, AnalyticsPersonEvent::SIGN_IN);
 
@@ -3121,7 +3306,9 @@ abstract class AbstractSessionsLibraryAgent extends AbstractAgent
      * authenticated, where every live connection of the session used to be: without
      * that, an attacker who had planted the cookie did not even need the cookie back -
      * opening a socket with the planted token beforehand and waiting was enough, since
-     * the victim's login would have promoted his socket too.
+     * the victim's login would have promoted his socket too. A tab of the old token that has
+     * no connection row yet is answered as a guest of that token and dropped with the rest
+     * (HIL-3030, {@see self::answerConnectingTabsAsGuests()}).
      *
      * The rotation is announced but not delivered here, and since HIL-710 not even sent
      * here: the row is registered by this library and the ticket rides the state frame to
@@ -3132,11 +3319,11 @@ abstract class AbstractSessionsLibraryAgent extends AbstractAgent
      * A caller with no initiating connection passes null and gets no rotation - there is
      * no channel to deliver the ticket on, and nothing to rotate away from, since a token
      * nobody was handed was never planted. That path keeps the old behavior whole: it
-     * authenticates EVERY live connection of the session, because without a rotation they
-     * all still belong to it, and the impersonation CLI acting on somebody else's session
-     * must reach the tabs that session actually has. The parameter is required so that
-     * saying "no initiator" is deliberate: a silent default would put the hole back for
-     * every future caller that forgot.
+     * authenticates EVERY live connection of the session, a tab still waiting for its
+     * connection row included, because without a rotation they all still belong to it, and
+     * the impersonation CLI acting on somebody else's session must reach the tabs that
+     * session actually has. The parameter is required so that saying "no initiator" is
+     * deliberate: a silent default would put the hole back for every future caller that forgot.
      *
      * The ack a flow just earned is written on the session row and stated in the same step
      * (HIL-710, HIL-875). The write lands on a row this library owns, which is what lets it
@@ -3304,6 +3491,9 @@ abstract class AbstractSessionsLibraryAgent extends AbstractAgent
             action: $action,
             outcome: $outcome,
         ));
+        // Behind the frame above: a project may apply a frame to every row of its token, and the row
+        // of the tab signing in leaves the old token only by that tab's own frame.
+        $this->answerConnectingTabsAsGuests($sessionToken, $keysToDrop);
         if ($recordPersonSignIn) {
             $this->recordSessionPersonEvent($session, $liveToken, $userId, AnalyticsPersonEvent::SIGN_IN);
         }

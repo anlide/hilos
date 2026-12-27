@@ -34,8 +34,12 @@ use Hilos\Core\Router\WebSocketSignalData;
 use Hilos\Core\Source\Interest\SourceConsumer;
 use Hilos\Core\Source\Interest\SourceInterestRegistry;
 use Hilos\Core\Source\SourceChangeBus;
+use Hilos\Core\Source\Subscriber\OutboundRtSyncSubscriber;
 use Hilos\Core\Source\Subscriber\ViewCacheSubscriber;
 use Hilos\Core\Sync\DTO\DbSyncUpdatedSignalData;
+use Hilos\Core\Sync\DTO\RtSyncCreatedSignalData;
+use Hilos\Core\Sync\DTO\RtSyncDeletedSignalData;
+use Hilos\Core\Sync\DTO\RtSyncUpdatedSignalData;
 use Hilos\Core\TruthSource\Exception\WriteNotAllowedException;
 use Hilos\Core\TruthSource\OwnershipDeclaration;
 use Hilos\Core\TruthSource\TruthSourceOperation;
@@ -457,6 +461,7 @@ final class BrowserTimeZoneSessionIntegrationTest extends HilosSessionIntegratio
         AccountStandingResolver::forgetAll();
         SourceChangeBus::reset();
         SourceChangeBus::subscribe(new ViewCacheSubscriber());
+        SourceChangeBus::subscribe(new OutboundRtSyncSubscriber());
         $this->users = new BrowserTimeZoneSessionTestUsersLibrary();
         $this->sessions = new BrowserTimeZoneSessionTestSessionsLibrary();
         $this->host = new BrowserTimeZoneSessionTestHost();
@@ -551,6 +556,7 @@ final class BrowserTimeZoneSessionIntegrationTest extends HilosSessionIntegratio
     {
         $frames = [];
         while (($queued = Hilos::$sr->getNextQueuedSignal()) !== null) {
+            $this->announceRow($queued);
             $frames[] = SignalDTO::fromArray($queued->toArray());
         }
 
@@ -595,6 +601,26 @@ final class BrowserTimeZoneSessionIntegrationTest extends HilosSessionIntegratio
         }
 
         return $frames;
+    }
+
+    /**
+     * Tells the sessions library a runtime row changed, as its worker does once its copy holds the change:
+     * the library remembers a tab from its handshake until the tab's row arrives (HIL-3030).
+     *
+     * @param SignalDTO $signal Carried signal; one that announces no row is ignored
+     */
+    private function announceRow(SignalDTO $signal): void
+    {
+        $change = $signal->data;
+        ExecutionContext::run(new ExecutionFrame(agentId: $this->sessions->getId()), fn () => match (true) {
+            $change instanceof RtSyncCreatedSignalData
+                => $this->sessions->onSignalRtSyncCreated($change, SignalSource::RT, SignalConstants::RT_SYNC_CREATED),
+            $change instanceof RtSyncUpdatedSignalData
+                => $this->sessions->onSignalRtSyncUpdated($change, SignalSource::RT, SignalConstants::RT_SYNC_UPDATED),
+            $change instanceof RtSyncDeletedSignalData
+                => $this->sessions->onSignalRtSyncDeleted($change, SignalSource::RT, SignalConstants::RT_SYNC_DELETED),
+            default => null,
+        });
     }
 
     /**

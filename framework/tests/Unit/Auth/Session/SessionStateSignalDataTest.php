@@ -493,6 +493,7 @@ final class SessionStateSignalDataTest extends TestCase
                 $frame->withAccountBlocked(null),
                 $frame->withAccountStanding(null),
                 $frame->withAccessLossReason(null),
+                $frame->addressedTo($keys),
             ];
             foreach ($copies as $copy) {
                 self::assertSame($country, $copy->connectionCountry);
@@ -503,6 +504,42 @@ final class SessionStateSignalDataTest extends TestCase
             unset($payload[SessionStateSignalData::connectionCountry]);
             self::assertNull(SessionStateSignalData::fromArray($payload)->connectionCountry);
         }
+    }
+
+    public function testAFrameAddressedToOneSocketTakesItsThreeValuesAndKeepsTheOnesItCarries(): void
+    {
+        $restated = new SessionStateSignalData('token', 17, 41, ['socket-a', 'socket-b']);
+        $handshake = new SessionStateSignalData(
+            sessionToken: 'token',
+            sessionId: 17,
+            userId: 41,
+            acceptKeys: ['socket-a'],
+            acceptLanguage: 'de',
+            connectionCountry: 'DE',
+            pageOrigin: 'https://de.example.test',
+        );
+
+        $filled = $restated->addressedTo(['socket-b'], 'uk-UA,uk;q=0.9', 'UA', 'https://uk.example.test');
+        $kept = $handshake->addressedTo(['socket-b'], 'uk-UA,uk;q=0.9', 'UA', 'https://uk.example.test');
+
+        self::assertEquals(new SessionStateSignalData(
+            sessionToken: 'token',
+            sessionId: 17,
+            userId: 41,
+            acceptKeys: ['socket-b'],
+            acceptLanguage: 'uk-UA,uk;q=0.9',
+            connectionCountry: 'UA',
+            pageOrigin: 'https://uk.example.test',
+        ), $filled);
+        self::assertEquals(new SessionStateSignalData(
+            sessionToken: 'token',
+            sessionId: 17,
+            userId: 41,
+            acceptKeys: ['socket-b'],
+            acceptLanguage: 'de',
+            connectionCountry: 'DE',
+            pageOrigin: 'https://de.example.test',
+        ), $kept);
     }
 
     public function testFrameWithAConnectionCountryAndMultipleSocketsIsRefused(): void

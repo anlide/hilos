@@ -14,6 +14,7 @@ use Hilos\Constants\EnvConstants;
 use Hilos\Constants\HilosAgentType;
 use Hilos\Constants\HilosSignalConstants;
 use Hilos\Constants\HttpConstants;
+use Hilos\Constants\SignalConstants;
 use Hilos\Constants\SignalTypeConstants;
 use Hilos\Core\Agent\AbstractAgent;
 use Hilos\Core\Agent\Config\AgentRegistryKey;
@@ -32,6 +33,9 @@ use Hilos\Core\Source\Interest\SourceConsumer;
 use Hilos\Core\Source\Interest\SourceInterestRegistry;
 use Hilos\Core\Source\SourceChangeBus;
 use Hilos\Core\Source\Subscriber\ViewCacheSubscriber;
+use Hilos\Core\Sync\DTO\RtSyncCreatedSignalData;
+use Hilos\Core\Sync\DTO\RtSyncDeletedSignalData;
+use Hilos\Core\Sync\DTO\RtSyncUpdatedSignalData;
 use Hilos\Core\TruthSource\OwnershipDeclaration;
 use Hilos\Core\TruthSource\TruthSourceOperation;
 use Hilos\Core\TruthSource\TruthSourceRegistry;
@@ -708,6 +712,7 @@ final class TabLanguageSwitchIntegrationTest extends HilosSessionIntegrationTest
         while (($queued = Hilos::$sr->getNextQueuedSignal()) !== null) {
             $signal = SignalDTO::fromArray($queued->toArray());
             $frames[] = $signal;
+            $this->announceRow($queued);
             if ($signal->signalType->getType() !== SignalTypeConstants::AGENT_SIGNAL) {
                 continue;
             }
@@ -726,6 +731,26 @@ final class TabLanguageSwitchIntegrationTest extends HilosSessionIntegrationTest
         }
 
         return $frames;
+    }
+
+    /**
+     * Tells the sessions library a runtime row changed, as its worker does once its copy holds the change:
+     * the library remembers a tab from its handshake until the tab's row arrives (HIL-3030).
+     *
+     * @param SignalDTO $signal Carried signal; one that announces no row is ignored
+     */
+    private function announceRow(SignalDTO $signal): void
+    {
+        $change = $signal->data;
+        ExecutionContext::run(new ExecutionFrame(agentId: $this->sessions->getId()), fn () => match (true) {
+            $change instanceof RtSyncCreatedSignalData
+                => $this->sessions->onSignalRtSyncCreated($change, SignalSource::RT, SignalConstants::RT_SYNC_CREATED),
+            $change instanceof RtSyncUpdatedSignalData
+                => $this->sessions->onSignalRtSyncUpdated($change, SignalSource::RT, SignalConstants::RT_SYNC_UPDATED),
+            $change instanceof RtSyncDeletedSignalData
+                => $this->sessions->onSignalRtSyncDeleted($change, SignalSource::RT, SignalConstants::RT_SYNC_DELETED),
+            default => null,
+        });
     }
 
     /**
