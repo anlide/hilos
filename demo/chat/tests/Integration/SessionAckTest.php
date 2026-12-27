@@ -17,21 +17,29 @@ use Hilos\Auth\Library\DTO\ConfirmRegisterActionDTO;
 use Hilos\Auth\Library\DTO\RegisterActionDTO;
 use Hilos\Auth\Library\DTO\RequestPasswordResetActionDTO;
 use Demo\Chat\Runtime\View\Context\ChatRtContext;
+use Hilos\Auth\Session\AbstractSessionConnectionsAgent;
 use Hilos\Auth\Session\DTO\DismissSessionAckActionDTO;
+use Hilos\Auth\Session\DTO\LogoutActionDTO;
+use Hilos\Auth\Session\DTO\SessionRotateSignalData;
 use Hilos\Auth\Session\DTO\SessionStateSignalData;
 use Hilos\Auth\Session\SessionAck;
+use Hilos\Auth\Session\SessionStateApplication;
+use Hilos\Auth\Session\SessionStateTarget;
+use Hilos\Cluster\Connections\ConnectionOrderResult;
 use Hilos\Constants\EnvConstants;
 use Hilos\Constants\HilosSignalConstants;
 use Hilos\Constants\SignalConstants;
 use Hilos\Constants\SignalTypeConstants;
 use Hilos\Core\Daemon\WorkerManager;
 use Hilos\Core\Execution\ExecutionContext;
+use Hilos\Core\Group\GroupOperationDispatch;
 use Hilos\Core\Http\RequestQueryParams;
 use Hilos\Core\Page\DTO\PageAccessReassessConnectionsSignalData;
 use Hilos\Core\Page\DTO\PageAccessReassessUserSignalData;
 use Hilos\Core\Page\DTO\PageActionErrorSignalData;
 use Hilos\Core\Page\DTO\PageActionSuccessSignalData;
 use Hilos\Core\Router\AgentSignalData;
+use Hilos\Core\Router\DTO\ActionPayloadDTO;
 use Hilos\Core\Router\DTO\SignalDTO;
 use Hilos\Core\Router\SignalSource;
 use Hilos\Core\Router\WebSocketSignalData;
@@ -59,6 +67,7 @@ use Hilos\Runtime\State\Item\HilosCodeSendAttempt as StateHilosCodeSendAttempt;
 use Hilos\Runtime\State\Item\RegistrationWaiter as StateRegistrationWaiter;
 use PHPUnit\Framework\Attributes\DataProvider;
 use ReflectionMethod;
+use ReflectionProperty;
 
 /**
  * Integration tests for the success ack an auth flow leaves behind (HIL-422, HIL-875).
@@ -470,6 +479,8 @@ final class SessionAckTest extends IntegrationTestCase
             $this->assertNull($siblingFrames[0]->pendingAck);
 
             $this->deliverLibraryFrames($agent);
+            $this->confirmGuestSessionHandshakes('ack-tracked-a', 'ack-tracked-b');
+            $agent->onTick();
 
             $successReplies = [];
             while (($signal = Hilos::$sr?->getNextQueuedSignal()) !== null) {
@@ -554,6 +565,7 @@ final class SessionAckTest extends IntegrationTestCase
                     $tick = new ReflectionMethod(WorkerManager::class, 'tickAgents');
                     for ($turn = 0; $turn < 4; $turn++) {
                         $tick->invoke($worker);
+                        $this->confirmGuestSessionHandshakes($first, $second);
                     }
 
                     $this->collectDismissEffects($effects);
@@ -597,30 +609,258 @@ final class SessionAckTest extends IntegrationTestCase
         }
     }
 
+    /** A full tab still gets its state and ticket, while a second tab can finish its own action. */
+    public function testSessionReplyBudgetIsLocalToEachTab(): void
+    {
+        $agent = $this->bootAgent();
+        $first = 'ack-full-tab';
+        $second = 'ack-independent-tab';
+        $token = $this->openSession($agent, $first);
+        $session = $this->sessionOf($first);
+        Hilos::$rt->connections[$first]->actions->unregister();
+        Hilos::$rt->connections->actions->register($first, null, $token);
+        $userId = (int)Hilos::$db->users->actions->createWithName('Independent tab person')->id;
+        $otherSession = $this->openModerationSession($userId);
+        Hilos::$rt->connections->actions->register($second, $userId, $otherSession->token, $otherSession->id);
+        try {
+            $session->actions->holdPendingAck(SessionAck::SIGNED_IN);
+            $this->withSessionWorker($agent, [$first, $second], function (ChatWorkerManager $worker, string $agentId) use (
+                $first, $second, $token, $session, $otherSession,
+            ): void {
+                $this->drainSignals();
+                $owner = new ReflectionProperty(WorkerManager::class, 'agentManager')->getValue($worker)->getAgent($agentId);
+                self::assertInstanceOf(ChatAgent::class, $owner);
+                $ids = $this->fillPendingSessionReplies($owner, $first, $token, $session->id);
+                $this->fillSessionWorkerOrdinaryQueue($agentId);
+                $deliver = fn (AgentSignalData $frame) =>
+                    $this->sendWorkerSignal($worker, $agentId, HilosSignalConstants::HILOS_SESSION_STATE, $frame);
+                $initiators = new ReflectionProperty(AbstractSessionConnectionsAgent::class, 'sessionStateInitiators');
+                $replies = new ReflectionProperty(AbstractSessionConnectionsAgent::class, 'sessionStateReplies');
+                $targets = new ReflectionProperty(AbstractSessionConnectionsAgent::class, 'sessionStateTargets');
+                $eighth = 'eighth-dismiss';
+                $deliver(new AgentSignalData(new SessionStateSignalData($token, $session->id, null, [$first],
+                    requestId: $eighth, action: HilosSignalConstants::HILOS_DISMISS_SESSION_ACK)));
+                $ids[] = $eighth;
+                self::assertSame($ids, array_keys($initiators->getValue($owner)[$first]));
+                $orders = [];
+                self::assertSame([], $this->takeSessionReplyEffects($orders));
+                self::assertSame([], $orders);
+
+                $effects = [];
+                $dismiss = $this->requestSessionActionFrames(
+                    $first, 'dismiss-at-capacity', HilosSignalConstants::HILOS_DISMISS_SESSION_ACK, new DismissSessionAckActionDTO(), $effects,
+                );
+                self::assertCount(1, $dismiss);
+                $refused = $dismiss[0]->data;
+                self::assertInstanceOf(SessionStateSignalData::class, $refused);
+                $ticketAtCapacity = 'ticket-at-capacity';
+                $refused = new AgentSignalData(new SessionStateSignalData($refused->sessionToken, $refused->sessionId, $refused->userId,
+                    $refused->acceptKeys, rotationTicket: $ticketAtCapacity, requestId: $refused->requestId, action: $refused->action));
+                $deliver($refused);
+                $this->collectDismissEffects($effects);
+                self::assertCount(1, $effects);
+                self::assertSame(SignalConstants::ACTION_ERROR, $effects[0]->signalName->getName());
+                self::assertInstanceOf(WebSocketSignalData::class, $effects[0]->data);
+                self::assertSame($first, $effects[0]->data->targetAcceptKey);
+                $error = $effects[0]->data->data;
+                self::assertInstanceOf(PageActionErrorSignalData::class, $error);
+                self::assertSame(HilosSignalConstants::HILOS_DISMISS_SESSION_ACK, $error->action);
+                self::assertSame('dismiss-at-capacity', $error->requestId);
+                self::assertSame("Too many requests in this tab. We couldn't confirm the result.", $error->reason);
+                self::assertNull($error->errorCode);
+                self::assertNull($error->retryAfter);
+                self::assertNull($session->pendingAck);
+
+                self::assertSame($ids, array_keys($initiators->getValue($owner)[$first]));
+                self::assertSame($ids, array_values(array_map(
+                    static fn (SessionStateApplication $application): ?string => $application->frame->requestId,
+                    $replies->getValue($owner),
+                )));
+                self::assertNull($targets->getValue($owner)[$first]->application->frame->requestId);
+                $deliver(new AgentSignalData(new SessionStateSignalData($token, $session->id, null, [$first])));
+                $freshTarget = $targets->getValue($owner)[$first];
+                $deliver($refused);
+                self::assertSame($freshTarget, $targets->getValue($owner)[$first]);
+                self::assertSame([], $this->takeSessionReplyEffects($orders));
+                self::assertSame([], $orders);
+
+                RtOrdinaryAdmission::consumeBy(null);
+                RtOrdinaryAdmission::handOnCommitted();
+                $tick = new ReflectionMethod(WorkerManager::class, 'tickAgents');
+                $tick->invoke($worker);
+                $orders = [];
+                self::assertSame([[ChatSignalConstants::HANDSHAKE_RESPONSE, $first, null]], $this->takeSessionReplyEffects($orders));
+                self::assertSame($session->id, Hilos::$rt->connections[$first]->sessionId);
+                self::assertSame($token, Hilos::$rt->connections[$first]->sessionToken);
+
+                $effects = [];
+                $logout = $this->requestSessionActionFrames(
+                    $second, 'independent-logout', HilosSignalConstants::HILOS_LOGOUT, new LogoutActionDTO(), $effects,
+                );
+                self::assertCount(1, $logout);
+                $ticket = $logout[0]->data->rotationTicket;
+                self::assertNotNull($ticket);
+                $deliver($logout[0]);
+                self::assertSame([[ChatSignalConstants::HANDSHAKE_RESPONSE, $second, null]], $this->takeSessionReplyEffects($orders));
+                self::assertSame($ids, array_keys($initiators->getValue($owner)[$first]));
+                self::assertSame(['independent-logout'], array_keys($initiators->getValue($owner)[$second]));
+                self::assertSame($otherSession->id, Hilos::$rt->connections[$second]->sessionId);
+                self::assertNull(Hilos::$rt->connections[$second]->userId);
+                self::assertSame($logout[0]->data->sessionToken, Hilos::$rt->connections[$second]->sessionToken);
+
+                ($orders[$second]->complete)(ConnectionOrderResult::Absent, null);
+                $tick->invoke($worker);
+                self::assertSame([
+                    [HilosSignalConstants::HILOS_SESSION_ROTATE, $second, $ticket],
+                    [SignalConstants::PAGE_ACCESS_REASSESS_CONNECTIONS, $second],
+                    [SignalConstants::ACTION_SUCCESS, $second, HilosSignalConstants::HILOS_LOGOUT, 'independent-logout'],
+                ], $this->takeSessionReplyEffects($orders));
+
+                ($orders[$first]->complete)(ConnectionOrderResult::Absent, null);
+                $tick->invoke($worker);
+                $expected = [];
+                foreach ($ids as $id) {
+                    $expected[] = [SignalConstants::PAGE_ACCESS_REASSESS_CONNECTIONS, $first];
+                    $expected[] = [SignalConstants::ACTION_SUCCESS, $first, HilosSignalConstants::HILOS_DISMISS_SESSION_ACK, $id];
+                }
+                $expected[] = [HilosSignalConstants::HILOS_SESSION_ROTATE, $first, $ticketAtCapacity];
+                $expected[] = [SignalConstants::PAGE_ACCESS_REASSESS_CONNECTIONS, $first];
+                $expected[] = [SignalConstants::PAGE_ACCESS_REASSESS_CONNECTIONS, $first];
+                self::assertSame($expected, $this->takeSessionReplyEffects($orders));
+                self::assertSame([], $initiators->getValue($owner));
+                self::assertSame([], $replies->getValue($owner));
+
+                $effects = [];
+                $dismiss = $this->requestSessionActionFrames(
+                    $first, 'dismiss-after-confirmation', HilosSignalConstants::HILOS_DISMISS_SESSION_ACK, new DismissSessionAckActionDTO(), $effects,
+                );
+                self::assertCount(1, $dismiss);
+                $orders = [];
+                $deliver($dismiss[0]);
+                self::assertSame([[ChatSignalConstants::HANDSHAKE_RESPONSE, $first, null]], $this->takeSessionReplyEffects($orders));
+                ($orders[$first]->complete)(ConnectionOrderResult::Absent, null);
+                $tick->invoke($worker);
+                self::assertSame([
+                    [SignalConstants::PAGE_ACCESS_REASSESS_CONNECTIONS, $first],
+                    [SignalConstants::ACTION_SUCCESS, $first, HilosSignalConstants::HILOS_DISMISS_SESSION_ACK, 'dismiss-after-confirmation'],
+                ], $this->takeSessionReplyEffects($orders));
+                self::assertSame([], $initiators->getValue($owner));
+                self::assertSame([], $replies->getValue($owner));
+            });
+        } finally {
+            $this->cleanUp();
+            $this->forgetModerationSessions();
+            Hilos::$db->users[$userId]->actions->delete();
+        }
+    }
+
     /**
+     * Seeds seven already admitted replies on one ordinary visit without dispatching
+     * the fixture's prior actions.
+     *
+     * @param ChatAgent $owner Worker-local connection owner
+     * @param string $acceptKey Tab awaiting the visit
+     * @param string $token Current session token
+     * @param int $sessionId Current session id
+     * @return list<string> Request ids of the admitted replies, in completion order
+     */
+    private function fillPendingSessionReplies(ChatAgent $owner, string $acceptKey, string $token, int $sessionId): array
+    {
+        $connection = Hilos::$rt->connections[$acceptKey];
+        $projection = new SessionStateApplication(new SessionStateSignalData($token, $sessionId, null, [$acceptKey]), 1);
+        $target = new SessionStateTarget($projection, $connection);
+        $waiting = [];
+        $replies = [];
+        for ($index = 1; $index < 8; $index++) {
+            $requestId = 'waiting-dismiss-' . $index;
+            $application = new SessionStateApplication(new SessionStateSignalData(
+                $token, $sessionId, null, [$acceptKey], requestId: $requestId, action: HilosSignalConstants::HILOS_DISMISS_SESSION_ACK,
+            ), 0);
+            $application->initiator = $target->visit;
+            $replies[spl_object_id($application)] = $waiting[$requestId] = $application;
+        }
+        new ReflectionProperty(AbstractSessionConnectionsAgent::class, 'sessionStateTargets')->setValue($owner, [$acceptKey => $target]);
+        new ReflectionProperty(AbstractSessionConnectionsAgent::class, 'sessionStateReplies')->setValue($owner, $replies);
+        new ReflectionProperty(AbstractSessionConnectionsAgent::class, 'sessionStateInitiators')->setValue($owner, [$acceptKey => $waiting]);
+
+        return array_keys($waiting);
+    }
+
+    /**
+     * @param array<string, GroupOperationDispatch> $orders Captured group confirmations by socket
+     * @return list<list<string|null>> Ordered effects with their browser coordinates and result
+     */
+    private function takeSessionReplyEffects(array &$orders): array
+    {
+        $effects = [];
+        while (($signal = Hilos::$sr->getNextQueuedSignal()) !== null) {
+            $name = $signal->signalName->getName();
+            $data = $signal->data;
+            if ($signal instanceof GroupOperationDispatch && $signal->socketReplies !== null) {
+                self::assertArrayNotHasKey($signal->acceptKey, $orders);
+                $orders[$signal->acceptKey] = $signal;
+            } elseif ($data instanceof PageAccessReassessConnectionsSignalData) {
+                $effects[] = [$name, ...$data->acceptKeys];
+            } elseif ($data instanceof WebSocketSignalData) {
+                $payload = $data->data;
+                $effect = match (true) {
+                    $payload instanceof SessionRotateSignalData => [$name, $data->targetAcceptKey, $payload->ticket],
+                    $payload instanceof HandshakeResponseSignalData => [$name, $data->targetAcceptKey, $payload->pendingAck],
+                    $payload instanceof PageActionSuccessSignalData, $payload instanceof PageActionErrorSignalData =>
+                        [$name, $data->targetAcceptKey, $payload->action, $payload->requestId],
+                    default => null,
+                };
+                if ($effect !== null) {
+                    $effects[] = $effect;
+                }
+            }
+        }
+
+        return $effects;
+    }
+
+    /**
+     * @param string $acceptKey Tab dispatching the dismissal
+     * @param string $requestId Original request correlation
      * @param list<SignalDTO> $effects Chat output already in the queue when the library ran
      * @return list<AgentSignalData> The library's sibling projection and tracked answer
      */
     private function requestDismissFrames(string $acceptKey, string $requestId, array &$effects): array
     {
-        $library = $this->sessionsLibrary();
-        $this->underAgent($library, static function () use ($library, $acceptKey, $requestId): void {
-            $library->beginActionDispatch($requestId);
-            try {
-                $library->onAgentAction($acceptKey, HilosSignalConstants::HILOS_DISMISS_SESSION_ACK, new DismissSessionAckActionDTO());
-                self::assertTrue($library->actionReplyDeferred());
-            } finally {
-                $library->endActionDispatch();
-            }
-        });
-
-        $frames = $this->collectDismissEffects($effects);
+        $frames = $this->requestSessionActionFrames(
+            $acceptKey, $requestId, HilosSignalConstants::HILOS_DISMISS_SESSION_ACK, new DismissSessionAckActionDTO(), $effects,
+        );
         self::assertCount(2, $frames);
         self::assertNull($frames[0]->data->requestId);
         self::assertSame($requestId, $frames[1]->data->requestId);
         self::assertSame([$acceptKey], $frames[1]->data->acceptKeys);
 
         return $frames;
+    }
+
+    /**
+     * @param string $acceptKey Tab dispatching the action
+     * @param string $requestId Original request correlation
+     * @param string $action Session library action
+     * @param ActionPayloadDTO $payload Action input
+     * @param list<SignalDTO> $effects Chat output already in the queue when the library ran
+     * @return list<AgentSignalData> Frames emitted by the session library
+     */
+    private function requestSessionActionFrames(
+        string $acceptKey, string $requestId, string $action, ActionPayloadDTO $payload, array &$effects,
+    ): array {
+        $library = $this->sessionsLibrary();
+        $this->underAgent($library, static function () use ($library, $acceptKey, $requestId, $action, $payload): void {
+            $library->beginActionDispatch($requestId);
+            try {
+                $library->onAgentAction($acceptKey, $action, $payload);
+                self::assertTrue($library->actionReplyDeferred());
+            } finally {
+                $library->endActionDispatch();
+            }
+        });
+
+        return $this->collectDismissEffects($effects);
     }
 
     /**

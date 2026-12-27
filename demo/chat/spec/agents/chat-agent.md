@@ -8,7 +8,15 @@ through this agent. Uploads belong to the framework uploads agent.
 
 ## Responsibilities
 
-- **Handshake**: authenticate session token, create `Connection` RT state, send `HANDSHAKE_RESPONSE`, broadcast runtime presence changes.
+- **Session handshake**: the framework sessions library validates the session and
+  publishes the `hilos_session_state` agent signal. `ChatAgent::onSignalAgent()`
+  hands the frame to the inherited
+  `AbstractSessionConnectionsAgent::applySessionState()`. Before target
+  installation, Chat captures affected checks and invalidates changing composers,
+  removing their old publication permission. After installing targets, it releases
+  upload holds and settles old moderation checks. `sessionVisitIsReady()` keeps a
+  visit waiting while a mandatory composer-clear RT write remains owed. The shared
+  owner writes connection identity and sends the browser `handshake_response`.
 - **Message moderation**: opens the first shared check, applies fresh framework verdicts, and checks attached images one at a time under the first check's deadline.
 - **Attachment publication**: receives the registry's `chat_attachments_published` answer, writes the approved event and binds its files. Binary WS frames go to the framework uploads agent.
 - **Bot lifecycle**: handles generated bot messages and chat-visible bot events.
@@ -59,14 +67,23 @@ through this agent. Uploads belong to the framework uploads agent.
 
 | Signal | Handler |
 |---|---|
-| `WS_HANDSHAKE` | `onSignalHandshake()` - auth, register connection |
 | `WS_CLOSE` | `onSignalConnectionClose()` - unregister connection (its uploads are the uploads agent's to remove) |
 | `PAGE_SUBSCRIBE(main)` | `MainPage::onSubscribe()` - send initial state |
 | `WS_ACTION(message)` | `MainPage::onAction()` - text and/or complete uploads named by client id |
+| `AGENT_SIGNAL(hilos_session_state)` | `onSignalAgent()` -> inherited `AbstractSessionConnectionsAgent::applySessionState()` |
 | `HILOS_MODERATION_VERDICT` | `onSignalAgent()` -> apply the current shared check and continue or finish the composer |
 | `AGENT_SIGNAL(chat_attachments_published)` | `onSignalAgent()` -> write the approved message with its files |
 | `AGENT_SIGNAL(bot_message)` | Publish generated bot message |
 | `DB_SYNC_*` | `onSignalDbSync*()` - keep local cache in sync |
+
+The shared owner waits for applicable group confirmations before releasing frame
+effects. It sends a rotation ticket to the initiating connection, queues the page
+reassessment, then relays any action reply to that same connection. At most eight
+addressed action replies can be pending for one tab. When the frame would add a
+ninth, the owner refuses that reply and still applies the accepted identity and
+rotation ticket. An exact repeat of a pending ticket alone leaves the latest
+projection in place. The worker checks the confirmed visit again when sending
+the ticket and action reply over IPC.
 
 ## Rate Limiting
 

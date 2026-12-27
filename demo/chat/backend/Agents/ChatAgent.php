@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Demo\Chat\Agents;
 
+use Closure;
 use Demo\Chat\Auth\ChatErasureRenameFeed;
 use Demo\Chat\CLI\DTO\SendPauseEndCommandData;
 use Demo\Chat\CLI\DTO\SubmissionObserveCommandData;
@@ -71,19 +72,16 @@ use Hilos\Auth\AccountOperation\AccountMergePart;
 use Hilos\Auth\AccountOperation\AccountMergeProjectOwner;
 use Hilos\Auth\AccountOperation\AccountMergeProjectStep;
 use Hilos\Auth\AccountOperation\AccountOperationKind;
-use Hilos\Auth\Session\DTO\SessionRotateSignalData;
+use Hilos\Auth\Session\AbstractSessionConnectionsAgent;
 use Hilos\Auth\Session\DTO\SessionStateSignalData;
 use Hilos\Constants\HilosSignalConstants;
-use Hilos\Core\Agent\AbstractAgent;
 use Hilos\Core\Agent\Exception\AgentUnknownSignalException;
 use Hilos\Core\Agent\Exception\InvalidAgentSignalPayloadException;
 use Hilos\Core\Exception\InvalidArgumentException;
 use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\Core\Exception\LogicException;
 use LogicException as NativeLogicException;
-use Hilos\Core\Page\PageAccessReassessment;
 use Hilos\Core\Router\AgentSignalData;
-use Hilos\Core\Router\DTO\RelayedActionReplyDTO;
 use Hilos\Core\Router\SignalDataInterface;
 use Hilos\Core\Router\SignalSource;
 use Hilos\Core\Source\Interest\SourceInterestRegistry;
@@ -94,7 +92,7 @@ use Hilos\Core\TruthSource\TruthSourceOperation;
 use Hilos\HilosException;
 use Hilos\Socket\Command\DTO\CommandReplyDTO;
 use Hilos\Socket\Command\DTO\CommandRequestDTO;
-use Hilos\Socket\WebSocket\DTO\WebSocketCloseSignalDTO;
+use Hilos\Runtime\View\Item\HilosSessionConnection;
 use Hilos\Users\AccountErasure;
 use JsonException;
 
@@ -117,7 +115,7 @@ use JsonException;
  * Its erasure part removes a person's feed rows, and its prepared merge part transfers message
  * authorship. It refuses to write a message after the author's erasure begins or merge commits.
  */
-final class ChatAgent extends AbstractAgent implements AccountErasureProjectOwner, AccountMergeProjectOwner
+final class ChatAgent extends AbstractSessionConnectionsAgent implements AccountErasureProjectOwner, AccountMergeProjectOwner
 {
     /**
      * The room and everything written into it: the events, their messages, who joined, and what
@@ -208,7 +206,6 @@ final class ChatAgent extends AbstractAgent implements AccountErasureProjectOwne
     private const int MODERATION_CANDIDATES_PER_TICK = 16;
     private const int MODERATION_RETRY_MS = TimeConstants::MS_PER_SECOND;
     private const array MESSAGE_CHECK_KINDS = [ChatModerationKindKey::MESSAGE, ChatModerationKindKey::MESSAGE_PICTURE];
-    private const int SESSION_STATE_VISITS_PER_TICK = 16;
 
     /** @var ?SplPriorityQueue<array{int, int}, array{MessageModerationDeadline, int}> Due work in deadline and insertion order */
     private ?SplPriorityQueue $moderationDue = null;
@@ -222,15 +219,6 @@ final class ChatAgent extends AbstractAgent implements AccountErasureProjectOwne
     private ?Generator $moderationRecovery = null;
 
     private bool $moderationRecovered = false;
-
-    /** @var array<string, SessionStateTarget> One unfinished transition per address, in visit order */
-    private array $sessionStateTargets = [];
-
-    /** @var array<int, SessionStateApplication> Frames whose socket visits ended before their final effects */
-    private array $sessionStateReplies = [];
-
-    /** @var array<string, array<int|string, SessionStateApplication>> Pending replies per initiating address */
-    private array $sessionStateInitiators = [];
 
     /**
      * History clear waiting for unlink answers; lost on restart on purpose, the next cron starts
@@ -331,12 +319,11 @@ final class ChatAgent extends AbstractAgent implements AccountErasureProjectOwne
      * Checks and accepted publications outlive the worker. Recovery and due work each
      * advance in short portions, even when an ordinary RT write has to wait for room.
      *
-     * @throws HilosException When an accepted session state cannot be read or announced
+     * @throws HilosException When moderation recovery cannot read or settle its work
      */
-    public function onTick(): void
+    protected function beforeSessionStateTick(): void
     {
         $this->sweepMessageModeration(TimeHelper::nowMs());
-        $this->continueSessionStates();
     }
 
     /**
@@ -471,35 +458,26 @@ final class ChatAgent extends AbstractAgent implements AccountErasureProjectOwne
     }
 
     /**
-     * Unregister the WebSocket connection; its uploads are removed by the uploads agent.
+     * Settles Chat moderation for the addressed connection before the owner unregisters it.
      *
-     * The summary is emitted after every close so online session counters update
-     * when a user still has other active tabs.
-     *
-     * @param WebSocketCloseSignalDTO $data Closed WebSocket connection
-     * @param string $source Framework signal source identifier (unused)
-     * @param string $name Framework signal name (unused)
+     * @param string $acceptKey Closed WebSocket connection
+     * @param ?Connection $connection Last row for the closed browser
      * @throws HilosException On runtime cleanup failure
      */
-    public function onSignalConnectionClose(WebSocketCloseSignalDTO $data, string $source, string $name): void
+    protected function beforeSessionConnectionUnregister(string $acceptKey, ?HilosSessionConnection $connection): void
     {
-        $this->invalidateSessionStateInitiator($data->acceptKey);
-        $this->cancelSessionStateTarget($data->acceptKey);
-        $connection = Hilos::$rt->connections[$data->acceptKey];
         try {
             $holdId = $connection?->outboundPublicationHoldId;
             if (!$connection?->isPublicationClearOwed()) {
-                $this->settleMessageUploadHold($data->acceptKey, $holdId, UploadHoldOutcome::RELEASED);
+                $this->settleMessageUploadHold($acceptKey, $holdId, UploadHoldOutcome::RELEASED);
             }
             if ($connection !== null) {
                 $this->forgetScheduledModeration($this->deadlineOfPublication($connection));
             }
-            $this->forgetMessageChecks($data->acceptKey, publicationHoldId: $holdId);
+            $this->forgetMessageChecks($acceptKey, publicationHoldId: $holdId);
         } catch (Throwable $failure) {
             $this->logAgentError('Cannot clean up moderation for a closed connection: ' . $failure->getMessage());
             throw $failure;
-        } finally {
-            $connection?->actions->unregister();
         }
     }
 
@@ -514,12 +492,9 @@ final class ChatAgent extends AbstractAgent implements AccountErasureProjectOwne
      *
      * @throws HilosException On database or runtime cleanup failure
      */
-    public function onStop(): void
+    protected function onSessionConnectionsStop(): void
     {
         $this->moderationRecovery = null;
-        $this->sessionStateTargets = [];
-        $this->sessionStateReplies = [];
-        $this->sessionStateInitiators = [];
         Hilos::$db->events->actions->addChatStopped();
         Hilos::$rt->userStates->actions->clear();
     }
@@ -979,51 +954,23 @@ final class ChatAgent extends AbstractAgent implements AccountErasureProjectOwne
      */
     public function isComposerIdentityChanging(Connection $connection): bool
     {
-        $target = $this->sessionStateTargets[$connection->acceptKey] ?? null;
-
-        return $target !== null && $target->changesComposer() && $target->stillAddresses($connection);
+        return $this->hasPendingSessionComposerChange($connection);
     }
 
     /**
-     * Accepts a committed frame and invalidates all of its old composers before any ordinary write.
+     * Captures the old checks before any composer is invalidated.
      *
-     * @param SessionStateSignalData $frame Current identity and the original reply coordinates
-     * @throws HilosException When an owner read, cleanup or signal is refused
+     * @param array<string, Connection> $changingComposers Live rows changing session or author
+     * @return ?Closure(Closure): void Preparation around installing the new targets
+     * @throws HilosException When an old check, hold or composer cannot be read or settled
      */
-    private function applySessionState(SessionStateSignalData $frame): void
+    protected function prepareSessionState(array $changingComposers): ?Closure
     {
-        $connections = [];
-        $initiator = $frame->initiatorAcceptKey();
-        // The library's first handshake names one socket and never answers an action.
-        $couldBeFirstHandshake = count($frame->acceptKeys) === 1
-            && $frame->requestId === null && $frame->action === null && $frame->outcome === null;
-        $acceptKeys = Hilos::$rt->connections->acceptKeysForSessionFrame($frame->acceptKeys, $frame->sessionToken);
-        foreach ($acceptKeys as $acceptKey) {
-            $connection = Hilos::$rt->connections[$acceptKey];
-            if (($connection === null && (!$couldBeFirstHandshake || $acceptKey !== $initiator))
-                || $this->composerUnknown($connection) || $connection?->isUnregisterOwed()
-                || ($connection?->sessionId !== null
-                    && ($frame->sessionId === null || $frame->sessionId < $connection->sessionId))) {
-                continue;
-            }
-            $connections[$acceptKey] = $connection;
+        if ($changingComposers === []) {
+            return null;
         }
-        if ($connections === [] || !$this->sessionFrameIsCurrent($frame)) {
-            return;
-        }
-
-        $application = new SessionStateApplication($frame, count($connections));
-        $targets = [];
         $checks = [];
-        foreach ($connections as $acceptKey => $connection) {
-            $pending = $this->sessionStateTargets[$acceptKey] ?? null;
-            $target = $pending?->canReplaceWith($frame, $connection)
-                ? new SessionStateTarget($application, $connection, $pending->visit)
-                : new SessionStateTarget($application, $connection);
-            $targets[$acceptKey] = $target;
-            if ($connection === null || !$target->changesComposer()) {
-                continue;
-            }
+        foreach ($changingComposers as $acceptKey => $connection) {
             $holdId = $connection->outboundPublicationHoldId;
             if ($connection->userId !== null && Hilos::hasFeature(HilosFeature::MODERATION)
                 && SourceInterestRegistry::isReady(SourceChange::KIND_RT, HilosModerationCheck::RT_COLLECTION)) {
@@ -1035,346 +982,58 @@ final class ChatAgent extends AbstractAgent implements AccountErasureProjectOwne
                 }
             }
         }
-        if ($frame->requestId !== null && $initiator !== null && isset($targets[$initiator])) {
-            $previous = $this->sessionStateInitiators[$initiator][$application->replyKey()] ?? null;
-            if ($previous !== null && $targets[$initiator]->servesReplyAt($previous->initiator)
-                && $previous->frame->toArray() === $frame->toArray()) {
-                return;
-            }
-        }
-
-        $releasedHolds = [];
-        foreach ($targets as $acceptKey => $target) {
-            $connection = $connections[$acceptKey];
-            if ($connection !== null && $target->changesComposer()) {
+        return function (Closure $installTargets) use ($changingComposers, $checks): void {
+            $releasedHolds = [];
+            foreach ($changingComposers as $acceptKey => $connection) {
                 $releasedHolds[$acceptKey] = $this->invalidateMessageComposer($connection);
             }
-        }
-        $firstVisit = null;
-        foreach ($targets as $acceptKey => $target) {
-            $connection = $connections[$acceptKey];
-            if ($connection === null) {
-                $firstVisit = $target;
-                continue;
+            $installTargets();
+            foreach ($releasedHolds as $acceptKey => $holdId) {
+                $this->settleMessageUploadHold((string)$acceptKey, $holdId, UploadHoldOutcome::RELEASED);
             }
-            $pending = $this->sessionStateTargets[$acceptKey] ?? null;
-            if ($pending !== null && $pending->visit === $target->visit) {
-                unset($this->sessionStateTargets[$acceptKey]);
-                $this->sessionStateTargetEnded($pending->application);
-            } elseif ($pending !== null || $target->changesIdentity()) {
-                $this->invalidateSessionStateInitiator((string)$acceptKey);
-                $this->cancelSessionStateTarget((string)$acceptKey);
+            foreach ($checks as [$check, $holdId]) {
+                $this->watchMessageCheck($check, TimeHelper::nowMs());
+                try {
+                    $this->forgetExactMessageCheck($check, $holdId);
+                } catch (RtWriteBackpressureException) {
+                    // The bounded moderation sweep can remove this exact old request later.
+                }
             }
-            if ((string)$acceptKey === $initiator) {
-                $this->rememberSessionStateInitiator($initiator, $target);
-            }
-            $this->sessionStateTargets[$acceptKey] = $target;
-        }
-        foreach ($releasedHolds as $acceptKey => $holdId) {
-            $this->settleMessageUploadHold((string)$acceptKey, $holdId, UploadHoldOutcome::RELEASED);
-        }
-        foreach ($checks as [$check, $holdId]) {
-            $this->watchMessageCheck($check, TimeHelper::nowMs());
-            try {
-                $this->forgetExactMessageCheck($check, $holdId);
-            } catch (RtWriteBackpressureException) {
-                // The bounded moderation sweep can remove this exact old request later.
-            }
-        }
-        $targetBudget = self::SESSION_STATE_VISITS_PER_TICK;
-        if ($firstVisit !== null && $initiator !== null) {
-            $this->rememberSessionStateInitiator($initiator, $firstVisit);
-            $this->trySessionStateVisit($initiator, $firstVisit, retry: false);
-            $targetBudget--;
-        }
-        $this->continueSessionStates($targetBudget);
+        };
     }
 
     /**
-     * @param SessionStateSignalData $frame Session reported by the library
-     * @return bool Whether its persisted author and token still match
-     * @throws HilosException When the session row cannot be read
+     * @param ?Connection $connection Row read for this session state, if present
+     * @return bool Whether Chat has a fresh fact about the composer
      */
-    private function sessionFrameIsCurrent(SessionStateSignalData $frame): bool
+    protected function sessionConnectionIsKnown(?HilosSessionConnection $connection): bool
     {
-        return $frame->sessionId === null ? $frame->userId === null
-            : Hilos::$db->sessions->matchesStoredIdentity($frame->sessionId, $frame->userId, $frame->sessionToken);
-    }
-
-    /** @param string $acceptKey Closed or superseded address */
-    private function cancelSessionStateTarget(string $acceptKey): void
-    {
-        $target = $this->sessionStateTargets[$acceptKey] ?? null;
-        if ($target !== null) {
-            unset($this->sessionStateTargets[$acceptKey]);
-            $target->visit->ended = true;
-            $this->sessionStateTargetEnded($target->application);
-        }
-    }
-
-    /** @param SessionStateApplication $application Frame whose socket visit ended */
-    private function sessionStateTargetEnded(SessionStateApplication $application): void
-    {
-        if (--$application->remaining !== 0) {
-            return;
-        }
-        if ($application->refused || ($application->applied === [] && $application->initiator === null)) {
-            $this->forgetSessionStateInitiator($application);
-            return;
-        }
-        $this->sessionStateReplies[spl_object_id($application)] = $application;
+        return !$this->composerUnknown($connection);
     }
 
     /**
-     * @param string $acceptKey Named initiator of the frame
-     * @param SessionStateTarget $target Exact handshake awaited by this reply
+     * @param ?Connection $connection Live row awaiting the identity write, if present
+     * @return bool Whether the old composer's publication cleanup allows a new identity
      */
-    private function rememberSessionStateInitiator(string $acceptKey, SessionStateTarget $target): void
+    protected function sessionVisitIsReady(?HilosSessionConnection $connection): bool
     {
-        $application = $target->application;
-        $frame = $application->frame;
-        if ($frame->rotationTicket === null && $frame->requestId === null) {
-            return;
-        }
-        $key = $application->replyKey();
-        $waiting = ($this->sessionStateInitiators[$acceptKey][$key] ?? null)?->initiator;
-        if ($target->servesReplyAt($waiting)) {
-            return;
-        }
-        $application->initiator = $target->visit;
-        $this->sessionStateInitiators[$acceptKey][$key] = $application;
-    }
-
-    /** @param string $acceptKey Closed socket or socket that accepted a newer identity */
-    private function invalidateSessionStateInitiator(string $acceptKey): void
-    {
-        foreach ($this->sessionStateInitiators[$acceptKey] ?? [] as $application) {
-            $application->initiator = null;
-        }
-        unset($this->sessionStateInitiators[$acceptKey]);
-    }
-
-    /** @param SessionStateApplication $application Frame that no longer has pending reply work */
-    private function forgetSessionStateInitiator(SessionStateApplication $application): void
-    {
-        $acceptKey = $application->frame->initiatorAcceptKey();
-        if ($acceptKey !== null) {
-            $key = $application->replyKey();
-            if (($this->sessionStateInitiators[$acceptKey][$key] ?? null) !== $application) {
-                return;
-            }
-            unset($this->sessionStateInitiators[$acceptKey][$key]);
-            if (($this->sessionStateInitiators[$acceptKey] ?? []) === []) {
-                unset($this->sessionStateInitiators[$acceptKey]);
-            }
-        }
+        return !$connection?->isPublicationClearOwed();
     }
 
     /**
-     * Visits only a portion of the owner's pending work. A visit that still needs space goes
-     * behind the other addresses, so a full FIFO cannot pin the tick on one socket.
-     *
-     * @param int $targetBudget Socket visits left after any first registration attempt
-     * @throws HilosException When a non-retryable owner read, write or reply fails
+     * @param int $userId Person whose identity the handshake will show
+     * @throws HilosException When the author's runtime row cannot be prepared
+     * @throws NativeLogicException When the item factory rejects the author's row
      */
-    private function continueSessionStates(int $targetBudget = self::SESSION_STATE_VISITS_PER_TICK): void
+    protected function prepareSessionHandshake(int $userId): void
     {
-        $visits = min(count($this->sessionStateTargets), $targetBudget);
-        for ($visit = 0; $visit < $visits; $visit++) {
-            $acceptKey = array_key_first($this->sessionStateTargets);
-            $target = $this->sessionStateTargets[$acceptKey];
-            unset($this->sessionStateTargets[$acceptKey]);
-            $this->trySessionStateVisit((string)$acceptKey, $target, retry: true);
-        }
-
-        $replies = min(count($this->sessionStateReplies), self::SESSION_STATE_VISITS_PER_TICK);
-        for ($visit = 0; $visit < $replies; $visit++) {
-            $id = array_key_first($this->sessionStateReplies);
-            $application = $this->sessionStateReplies[$id];
-            unset($this->sessionStateReplies[$id]);
-            if ($application->initiator?->ended === false) {
-                $this->sessionStateReplies[$id] = $application;
-                continue;
-            }
-            $this->finishSessionState($application);
-        }
+        Hilos::$rt->userStates->actions->ensure($userId);
     }
 
-    /**
-     * @param string $acceptKey Address being visited
-     * @param SessionStateTarget $target Original socket and pending frame
-     * @param bool $retry Whether this exact socket was already registered when the frame arrived
-     * @throws HilosException When a non-retryable read, write or handshake fails
-     */
-    private function trySessionStateVisit(string $acceptKey, SessionStateTarget $target, bool $retry): void
+    /** @return string Chat's handshake response signal name */
+    protected function sessionHandshakeSignalName(): string
     {
-        try {
-            $waiting = $this->visitSessionState($acceptKey, $target);
-        } catch (RtWriteBackpressureException) {
-            $waiting = $target;
-        } catch (Throwable $failure) {
-            $target->application->refused = true;
-            $target->visit->ended = true;
-            $this->sessionStateTargetEnded($target->application);
-            throw $failure;
-        }
-        // A singleton frame alone cannot prove an unregistered socket still exists after this handler.
-        if ($waiting !== null && $retry) {
-            $this->sessionStateTargets[$acceptKey] = $waiting;
-            return;
-        }
-        $target->visit->ended = true;
-        $this->sessionStateTargetEnded($target->application);
-    }
-
-    /**
-     * @param string $acceptKey Address being visited
-     * @param SessionStateTarget $target Original socket and pending frame
-     * @return ?SessionStateTarget Work still waiting for an eligible visit, if any
-     * @throws HilosException When an owner read, write or signal fails
-     */
-    private function visitSessionState(string $acceptKey, SessionStateTarget $target): ?SessionStateTarget
-    {
-        $application = $target->application;
-        $frame = $application->frame;
-        if ($application->refused || !$this->sessionFrameIsCurrent($frame)) {
-            $application->refused = true;
-            return null;
-        }
-        $connection = Hilos::$rt->connections[$acceptKey];
-        if (!$target->stillAddresses($connection) || $connection?->isUnregisterOwed()) {
-            return null;
-        }
-        if ($this->composerUnknown($connection) || $connection?->isPublicationClearOwed()) {
-            return $target;
-        }
-        if ($application->identity === null) {
-            if ($frame->userId !== null) {
-                Hilos::$rt->userStates->actions->ensure($frame->userId);
-            }
-            $identity = $this->handshakeIdentity($frame);
-            if ($identity->selfId !== $frame->userId) {
-                // The identity projection still uses a session mirror that can lag the committed row.
-                return $target;
-            }
-            $application->identity = $identity;
-        }
-
-        if ($connection === null) {
-            Hilos::$rt->connections->actions->register($acceptKey, $frame->userId, $frame->sessionToken, $frame->sessionId);
-            $connection = Hilos::$rt->connections[$acceptKey];
-            if ($frame->userId !== null) {
-                Hilos::$ac?->identifyBrowserSessionUser($frame->sessionToken, $frame->userId);
-            }
-        } else {
-            $connection->actions->applySessionIdentity($frame->sessionId, $frame->userId, $frame->sessionToken);
-        }
-        $this->sendHandshakeResponse(ChatSignalConstants::HANDSHAKE_RESPONSE, $acceptKey, $application->identity, $frame);
-        $application->applied[$acceptKey] = true;
-        $target->visit->connection = $connection;
-
-        return null;
-    }
-
-    /**
-     * Sends the ordered effects of the frame after its applicable handshakes.
-     *
-     * @param SessionStateApplication $application Frame whose visits have finished
-     * @throws HilosException When a reply, reassessment or its current basis cannot be read or queued
-     */
-    private function finishSessionState(SessionStateApplication $application): void
-    {
-        $this->forgetSessionStateInitiator($application);
-        $frame = $application->frame;
-        if (($application->applied === [] && $application->initiator?->connection === null) || !$this->sessionFrameIsCurrent($frame)) {
-            return;
-        }
-
-        $initiator = $frame->initiatorAcceptKey();
-        $connection = Hilos::$rt->connections[$initiator];
-        $canAnswer = $connection !== null && $application->initiator?->connection?->sameIncarnation($connection)
-            && !$this->composerUnknown($connection) && !$connection->isUnregisterOwed()
-            && $connection->sessionId === $frame->sessionId && $connection->sessionToken === $frame->sessionToken
-            && $connection->userId === $frame->userId;
-        $applied = $application->applied;
-        if ($canAnswer) {
-            $applied[$initiator] = true;
-            $this->handOverRotationTicket($frame);
-        }
-        if ($applied === []) {
-            return;
-        }
-
-        // The guest no longer has the identity under which its page was last assessed.
-        if ($frame->userId !== null) {
-            PageAccessReassessment::forUser($frame->userId);
-        } else {
-            PageAccessReassessment::forConnections(array_values(array_intersect($frame->acceptKeys, array_keys($applied))));
-        }
-
-        if ($canAnswer) {
-            $this->answerLibraryAction($frame);
-        }
-    }
-
-    /**
-     * Hands a browser its rotated-cookie ticket after sign-in, sign-out, remote session
-     * termination or replacement of a dead cookie (HIL-582, HIL-1126).
-     *
-     * Sent from this project rather than from the library that minted it, so that it leaves
-     * behind the identity above: the browser reconnects the moment it holds the ticket, and a
-     * ticket overtaking the response would drop the socket before it learned who it had
-     * become. A frame carrying a ticket names exactly one socket, its rightful holder.
-     *
-     * @param SessionStateSignalData $frame Session state that may carry a rotation
-     * @throws InvalidArgumentException When the rotation signal cannot be named
-     */
-    private function handOverRotationTicket(SessionStateSignalData $frame): void
-    {
-        $ticket = $frame->rotationTicket;
-        $acceptKey = $frame->initiatorAcceptKey();
-        if ($ticket === null || $acceptKey === null) {
-            return;
-        }
-
-        $this->sendToUser(
-            HilosSignalConstants::HILOS_SESSION_ROTATE,
-            $acceptKey,
-            new SessionRotateSignalData($ticket),
-        );
-    }
-
-    /**
-     * Answers the sign-in action the frame finished, when somebody is waiting on it.
-     *
-     * The library deferred its own ack so that the answer would leave from behind the
-     * identity it announces (HIL-622), and since the split that identity is sent from here -
-     * so the answer is sent from here too. Nothing is sent for a frame carrying no request
-     * id: an OAuth login was acked as "accepted, working on it" the moment the browser was
-     * sent off to the provider.
-     *
-     * The reply goes on exactly as the library serialized it ({@see RelayedActionReplyDTO}): a
-     * sign-in outcome, or the code-send reply of a profile window (HIL-1186), which is not one.
-     *
-     * @param SessionStateSignalData $frame Session state that may end a tracked action
-     * @throws InvalidArgumentException When the reply signal cannot be named
-     */
-    private function answerLibraryAction(SessionStateSignalData $frame): void
-    {
-        $action = $frame->action;
-        $requestId = $frame->requestId;
-        $acceptKey = $frame->initiatorAcceptKey();
-        if ($action === null || $requestId === null || $acceptKey === null) {
-            return;
-        }
-
-        $outcome = $frame->outcome;
-        $this->sendActionSuccess(
-            $acceptKey,
-            $action,
-            $requestId,
-            $outcome === null ? null : new RelayedActionReplyDTO($outcome),
-        );
+        return ChatSignalConstants::HANDSHAKE_RESPONSE;
     }
 
     /**

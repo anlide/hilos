@@ -42,9 +42,18 @@ A successor uses them to expire the same attempt after importing the snapshot.
 
 ## Lifecycle
 
-- **Created**: `ConnectionsActions::register(acceptKey, userId)` in `ChatAgent::onSignalHandshake()`.
-- **Updated**: `ChatAgent` sets composer fields during message admission and result handling.
-- The socket close always calls `unregister()`, including when check cleanup is delayed. Startup reconciles the imported connections against the socket roster. A row awaiting mandatory removal cannot receive a publication or be rebound.
+- **Created**: an eligible session frame naming one unregistered address and
+  carrying no request id, action or outcome calls
+  `ChatRtContext::connections.actions->register(acceptKey, userId, sessionToken, sessionId)`
+  directly. A supplied session id requires a matching stored row. A null id
+  is eligible only for a guest.
+- **Updated**: for an existing eligible row, `applySessionIdentity()` writes the
+  accepted session id, user id and token in one ordinary RT update; unchanged
+  fields produce no write. The membership generation advances in that write when
+  the person changes or the owner requests an explicit reset. Old group memberships
+  are removed after the write commits. Chat also sets composer fields during
+  message admission and result handling.
+- A later frame can visit the same eligible live row. Socket close still calls `unregister()`, including when check cleanup is delayed. Startup reconciles imported connections against the socket roster. A row awaiting mandatory removal cannot receive a publication or be rebound.
 
 Uploads have not lived on this row since HIL-144: the uploads agent keeps them per connection and removes them once the connection is gone.
 

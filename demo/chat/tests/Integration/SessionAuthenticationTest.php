@@ -458,6 +458,8 @@ final class SessionAuthenticationTest extends IntegrationTestCase
 
         try {
             $this->deliverHandshake($agent, $this->handshake('dead-ak', $token, [SessionCookieName::resolve() => $token]));
+            $this->confirmGuestSessionHandshakes('dead-ak');
+            $agent->onTick();
 
             $newToken = $this->rotatedToken();
             $this->assertNotSame($token, $newToken);
@@ -492,6 +494,8 @@ final class SessionAuthenticationTest extends IntegrationTestCase
             $this->assertNotNull(Hilos::$db->sessions->findByToken($token));
             $this->assertNull(Hilos::$db->sessions->findByToken($token)->userId);
             $this->assertSame($token, Hilos::$rt->connections['ticket-ak']->sessionToken);
+            $this->confirmGuestSessionHandshakes('ticket-ak');
+            $agent->onTick();
             $this->assertNull($this->rotation());
             $this->assertSame([], $this->rotationRecipients());
         } finally {
@@ -563,6 +567,8 @@ final class SessionAuthenticationTest extends IntegrationTestCase
 
         try {
             $this->deliverHandshake($agent, $this->handshake('arriving-ak', $token, [SessionCookieName::resolve() => $token]));
+            $this->confirmGuestSessionHandshakes('old-ak', 'arriving-ak');
+            $agent->onTick();
 
             $newToken = $this->rotatedToken();
             $this->assertNotSame($token, $newToken);

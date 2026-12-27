@@ -27,6 +27,7 @@ use Hilos\Core\Execution\ExecutionContext;
 use Hilos\Core\Execution\ExecutionFrame;
 use Hilos\Core\Feature\Definition\AuthFeature;
 use Hilos\Core\Feature\HilosFeature;
+use Hilos\Core\Group\DTO\GroupLeaveAllSignalData;
 use Hilos\Core\Router\AgentSignalData;
 use Hilos\Core\Router\Destination\AgentDestination;
 use Hilos\Core\Router\DTO\SignalDTO;
@@ -37,6 +38,7 @@ use Hilos\Core\Source\Interest\SourceConsumer;
 use Hilos\Core\Source\Interest\SourceInterestRegistry;
 use Hilos\Core\Source\SourceChangeBus;
 use Hilos\Core\Source\Subscriber\ViewCacheSubscriber;
+use Hilos\Core\Sync\DTO\RtSyncUpdatedSignalData;
 use Hilos\Core\TruthSource\OwnershipDeclaration;
 use Hilos\Core\TruthSource\TruthSourceKeys;
 use Hilos\Core\TruthSource\TruthSourceOperation;
@@ -67,7 +69,7 @@ use Hilos\Runtime\State\Item\HilosSessionConnection as StateSessionConnection;
 use Hilos\Runtime\State\Item\RegistrationWaiter as StateRegistrationWaiter;
 use Hilos\Runtime\State\Item\RtState;
 use Hilos\Runtime\View\Actions\Collection\HilosSessionConnectionsActions;
-use Hilos\Runtime\View\Actions\Item\HilosConnectionActions;
+use Hilos\Runtime\View\Actions\Item\HilosSessionConnectionActions;
 use Hilos\Runtime\View\Collection\HilosSessionConnections;
 use Hilos\Runtime\View\Context\RtContext;
 use Hilos\Runtime\View\Item\HilosSessionConnection;
@@ -208,6 +210,51 @@ final class HandshakeResponseIntegrationTest extends HilosSessionIntegrationTest
                 $case->assertSent(WireContractServer::frame($this->handshakeResponse(self::TAB_ADMIN, self::TOKEN_ADMIN)));
             },
         ]);
+    }
+
+    /** Moving a guest socket to a person's session queues one identity diff followed by a cutoff for the previous generation. */
+    public function testAppliesAnotherSessionIdentityWithOneRuntimeUpdate(): void
+    {
+        $guestSession = Hilos::$db->sessions->findByToken(self::TOKEN_GUEST);
+        $personSession = Hilos::$db->sessions->findByToken(self::TOKEN_PERSON);
+        self::assertNotNull($guestSession);
+        self::assertNotNull($personSession);
+        self::assertNotSame($guestSession->id, $personSession->id);
+        self::assertNotSame($guestSession->token, $personSession->token);
+        self::assertNull($guestSession->userId);
+        self::assertSame(self::PERSON, $personSession->userId);
+
+        $owner = new ExecutionFrame(agentId: $this->host->getId());
+        $connection = ExecutionContext::run(
+            $owner,
+            static fn () => Hilos::$rt->handshakeResponseConnections->actions->register(
+                self::TAB_GUEST, $guestSession->userId, $guestSession->token, $guestSession->id,
+            ),
+        );
+        self::assertInstanceOf(HandshakeResponseTestConnection::class, $connection);
+        $previousGeneration = $connection->membershipGeneration;
+        $this->carryFrames();
+
+        ExecutionContext::run(
+            $owner,
+            static fn () => $connection->actions->applySessionIdentity($personSession->id, $personSession->userId, $personSession->token),
+        );
+
+        $events = $this->carryFrames();
+        self::assertCount(2, $events);
+        [$update, $leave] = [$events[0]->data, $events[1]->data];
+        self::assertInstanceOf(RtSyncUpdatedSignalData::class, $update);
+        self::assertSame(HandshakeResponseTestRuntime::handshakeResponseConnections, $update->collectionKey);
+        self::assertSame(self::TAB_GUEST, $update->stateId);
+        self::assertEquals([
+            StateSessionConnection::sessionId => $personSession->id,
+            StateSessionConnection::sessionToken => $personSession->token,
+            StateSessionConnection::userId => $personSession->userId,
+            StateSessionConnection::membershipGeneration => $previousGeneration + 1,
+        ], $update->rowValues()->toNative());
+        self::assertInstanceOf(GroupLeaveAllSignalData::class, $leave);
+        self::assertSame([self::TAB_GUEST], $leave->acceptKeys);
+        self::assertSame($previousGeneration, $leave->throughMembershipGeneration);
     }
 
     /** @throws HilosException When the schema or fixture setup fails */
@@ -550,6 +597,12 @@ final class HandshakeResponseTestConnectionStates extends StateSessionConnection
 /** Session-stage row with an empty project half. */
 final class HandshakeResponseTestConnectionState extends StateSessionConnection
 {
+    /** @return string Collection key carried by fixture RT sync updates */
+    public static function getRtCollectionKey(): string
+    {
+        return HandshakeResponseTestRuntime::handshakeResponseConnections;
+    }
+
     /** The fixture adds no project defaults. */
     protected function initOwn(): Generator
     {
@@ -592,7 +645,10 @@ final class HandshakeResponseTestConnections extends HilosSessionConnections
     }
 }
 
-/** @extends HilosSessionConnection<HandshakeResponseTestConnectionState> */
+/**
+ * @extends HilosSessionConnection<HandshakeResponseTestConnectionState>
+ * @property-read HandshakeResponseTestConnectionActions $actions Fixture connection writes
+ */
 final class HandshakeResponseTestConnection extends HilosSessionConnection
 {
 }
@@ -607,7 +663,7 @@ final class HandshakeResponseTestConnectionsActions extends HilosSessionConnecti
 }
 
 /** Connection changes and removal use the inherited guarded item actions. */
-final class HandshakeResponseTestConnectionActions extends HilosConnectionActions
+final class HandshakeResponseTestConnectionActions extends HilosSessionConnectionActions
 {
 }
 

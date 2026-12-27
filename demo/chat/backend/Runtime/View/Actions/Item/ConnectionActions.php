@@ -10,7 +10,7 @@ use Demo\Chat\Runtime\View\Item\Connection as RuntimeConnection;
 use Hilos\Runtime\Exception\Actions\RtActionsCollectionNameNullException;
 use Hilos\Runtime\Exception\TruthSource\RtTruthSourceWriteNotAllowedException;
 use Hilos\Runtime\Ordinary\RtOrdinaryAdmission;
-use Hilos\Runtime\View\Actions\Item\HilosConnectionActions;
+use Hilos\Runtime\View\Actions\Item\HilosSessionConnectionActions;
 use Hilos\HilosException;
 use Hilos\Core\Exception\InvalidArgumentException;
 use Hilos\Runtime\Exception\RtWriteBackpressureException;
@@ -18,14 +18,14 @@ use Hilos\Runtime\Exception\RtWriteBackpressureException;
 /**
  * Write operations for a single connection (RtItem), mirroring DB item actions pattern.
  *
- * Closing a socket and re-pointing its user are the framework's own writes; what
- * is left here is chat's own moderation state for this socket. Its uploads are the
- * framework uploads agent's, which also removes them when the socket goes (HIL-144).
+ * The framework handles socket removal and session identity. Chat adds writes for
+ * its per-socket moderation state. The framework uploads agent owns the uploads
+ * and removes them when the socket goes (HIL-144).
  *
- * @extends HilosConnectionActions<RuntimeConnection>
+ * @extends HilosSessionConnectionActions<RuntimeConnection>
  * @property-read StateConnection $state
  */
-final class ConnectionActions extends HilosConnectionActions
+final class ConnectionActions extends HilosSessionConnectionActions
 {
     /**
      * Start a connection-local outbound moderation state for a message and the files it carries.
@@ -139,26 +139,10 @@ final class ConnectionActions extends HilosConnectionActions
     }
 
     /**
-     * Applies the accepted session identity in one ordinary reservation.
+     * Leaves the row alone while a publication clear or socket removal is owed.
      *
-     * @param ?int $sessionId Current session row id
-     * @param ?int $userId Current browser user
-     * @param string $token Current session token
-     * @throws HilosException When the runtime write or a group announcement is refused
-     */
-    public function applySessionIdentity(?int $sessionId, ?int $userId, string $token): void
-    {
-        $this->writeConnectionIdentity([
-            StateConnection::sessionId => $sessionId,
-            StateConnection::sessionToken => $token,
-            StateConnection::userId => $userId,
-        ], $this->state->userId !== $userId);
-    }
-
-    /**
      * @param bool $probablyOffline Latest socket liveness observation
      * @throws HilosException When the runtime write is refused
-     * @see HilosConnectionActions::setProbablyOffline()
      */
     public function setProbablyOffline(bool $probablyOffline): void
     {

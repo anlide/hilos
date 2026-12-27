@@ -2,12 +2,12 @@
 
 declare(strict_types=1);
 
-namespace Demo\Chat\Agents;
+namespace Hilos\Auth\Session;
 
-use Demo\Chat\Runtime\View\Item\Connection;
 use Hilos\Auth\Session\DTO\SessionStateSignalData;
+use Hilos\Runtime\View\Item\HilosSessionConnection;
 
-/** A socket and its identity at the moment Chat accepted a SessionState. */
+/** A socket and its identity at the moment the connection owner accepted a SessionState. */
 final readonly class SessionStateTarget
 {
     private ?int $sessionId;
@@ -16,12 +16,12 @@ final readonly class SessionStateTarget
 
     /**
      * @param SessionStateApplication $application The accepted frame's remaining effects
-     * @param ?Connection $connection The original socket row, if already registered
+     * @param ?HilosSessionConnection $connection The original socket row, if already registered
      * @param SessionStateVisit $visit Result awaited by replies to this socket
      */
     public function __construct(
         public SessionStateApplication $application,
-        private ?Connection $connection,
+        private ?HilosSessionConnection $connection,
         public SessionStateVisit $visit = new SessionStateVisit(),
     ) {
         $this->sessionId = $connection?->sessionId;
@@ -43,10 +43,10 @@ final readonly class SessionStateTarget
 
     /**
      * @param SessionStateSignalData $frame New projection for the address
-     * @param ?Connection $current Current socket row
+     * @param ?HilosSessionConnection $current Current socket row
      * @return bool Whether the new projection can complete the same handshake obligation
      */
-    public function canReplaceWith(SessionStateSignalData $frame, ?Connection $current): bool
+    public function canReplaceWith(SessionStateSignalData $frame, ?HilosSessionConnection $current): bool
     {
         $previous = $this->application->frame;
         return $this->stillAddresses($current) && $previous->sessionId === $frame->sessionId
@@ -55,18 +55,19 @@ final readonly class SessionStateTarget
 
     /**
      * @param ?SessionStateVisit $visit Handshake awaited by a pending reply at this address
-     * @return bool Whether that reply belongs to the same pending visit or already greeted row
+     * @return bool Whether the same visit or a still applicable earlier handshake can serve the reply
      */
     public function servesReplyAt(?SessionStateVisit $visit): bool
     {
-        return $visit === $this->visit || ($this->connection !== null && $visit?->connection?->sameIncarnation($this->connection));
+        return $visit === $this->visit || ($visit?->handshakeConfirmation() !== false
+            && $visit?->matchesConnection($this->connection, $this->application->frame));
     }
 
     /**
-     * @param ?Connection $current Connection read by the owner for this visit
+     * @param ?HilosSessionConnection $current Connection read by the owner for this visit
      * @return bool Whether the accepted target still addresses the same row and identity
      */
-    public function stillAddresses(?Connection $current): bool
+    public function stillAddresses(?HilosSessionConnection $current): bool
     {
         if ($current === null) {
             return $this->connection === null;

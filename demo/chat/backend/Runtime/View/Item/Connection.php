@@ -54,23 +54,6 @@ final class Connection extends HilosSessionConnection
         parent::__construct($state);
     }
 
-    /**
-     * @return bool Whether this worker knows the socket is gone and owes removal of this row
-     */
-    public function isUnregisterOwed(): bool
-    {
-        return RtOrdinaryAdmission::owesRemoval(ChatRtContext::connections, $this->_state);
-    }
-
-    /**
-     * @param Connection $current Connection read again from the owner collection
-     * @return bool Whether both views wrap the same live backing row
-     */
-    public function sameIncarnation(self $current): bool
-    {
-        return $this->_state === $current->_state;
-    }
-
     /** @return bool Whether the previous composer's clear is owed */
     public function isPublicationClearOwed(): bool
     {

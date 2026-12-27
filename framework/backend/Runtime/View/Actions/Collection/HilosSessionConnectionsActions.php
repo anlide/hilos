@@ -15,6 +15,7 @@ use Hilos\Runtime\Exception\Actions\RtActionsStateClassException;
 use Hilos\Runtime\Exception\Actions\RtActionsStateCollectionNullException;
 use Hilos\Runtime\Exception\TruthSource\RtTruthSourceWriteNotAllowedException;
 use Hilos\Runtime\State\Item\HilosSessionConnection as StateHilosSessionConnection;
+use Hilos\Runtime\View\Actions\Item\HilosSessionConnectionActions;
 use Hilos\Runtime\View\Collection\HilosSessionConnections;
 use Hilos\Runtime\View\Item\HilosConnection;
 use LogicException;
@@ -24,16 +25,10 @@ use Hilos\Runtime\Exception\RtWriteBackpressureException;
 /**
  * Write API for the connections runtime collection — the session stage (HIL-509).
  *
- * Three writes differ from {@see HilosConnectionsActions}: the row a socket opens with also
- * names the session it belongs to by token and row id, a row can be moved onto a renamed
- * session (HIL-582), and a row remembers the language and the region its tab was last told
- * (HIL-109).
- * Another used to mark the row with the ack its surface owed the person (HIL-422). That mark
- * moved to the session row in HIL-875, because what it announces is about the account and a
- * socket is the wrong lifetime for it: the socket dies under a person who has not read it,
- * and it survives a person who has stopped being one. There is still no session-stage item
- * actions class beside this one, because every one of these writes is addressed by accept key
- * rather than held per row.
+ * The collection registers a socket with its initial session reference. It also
+ * exposes accept-key writes for token rotation (HIL-582) and tab language (HIL-109).
+ * Projects using session-stage item actions apply the accepted identity to a live
+ * row through {@see HilosSessionConnectionActions::applySessionIdentity()}.
  *
  * @template TItem of HilosSessionConnection
  * @template TCollection of HilosSessionConnections
@@ -42,7 +37,7 @@ use Hilos\Runtime\Exception\RtWriteBackpressureException;
 abstract class HilosSessionConnectionsActions extends HilosConnectionsActions
 {
     /**
-     * Adds a connection row for a new socket of a session.
+     * Registers a new socket with its initial session id, token and user.
      *
      * @param string $acceptKey WebSocket accept key (connection id)
      * @param ?int $userId Authenticated user id, or null for an anonymous session
@@ -77,13 +72,11 @@ abstract class HilosSessionConnectionsActions extends HilosConnectionsActions
     }
 
     /**
-     * Moves one live connection onto the token and row id its session now carries (HIL-582).
+     * Applies a session reference by accept key on the token-rotation path (HIL-582).
      *
-     * The narrow companion to the rule the row states: a socket that changes session is
-     * a new row, and that has not changed. What this covers is the other case — the
-     * session did not change, its secret name did, because the login rotated the token
-     * out from under a value someone may have known. The socket stays with the session
-     * it always belonged to.
+     * This write covers projects that apply the rotated token and bind the user separately.
+     * For one write of the full accepted identity on a loaded row, use the session-stage
+     * item action.
      *
      * Called for the connection that initiated the login and no other. The session's
      * remaining sockets are not re-pointed: they are dropped once the browser holds the

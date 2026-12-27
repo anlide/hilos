@@ -6,6 +6,7 @@ namespace Hilos\Runtime\View\Item;
 
 use Hilos\Runtime\Exception\Item\RtItemActionsClassException;
 use Hilos\Runtime\Exception\Item\RtItemPropertyNotFoundException;
+use Hilos\Runtime\Ordinary\RtOrdinaryAdmission;
 use Hilos\Runtime\State\Item\HilosSessionConnection as StateHilosSessionConnection;
 use Hilos\HilosException;
 
@@ -29,6 +30,25 @@ use Hilos\HilosException;
  */
 abstract class HilosSessionConnection extends HilosConnection
 {
+    /**
+     * @return bool Whether this worker owes removal of this exact row from its collection
+     */
+    public function isUnregisterOwed(): bool
+    {
+        $collectionName = $this->getCollection()?->getCollectionName();
+
+        return $collectionName !== null && RtOrdinaryAdmission::owesRemoval($collectionName, $this->_state);
+    }
+
+    /**
+     * @param HilosSessionConnection $current Connection read again from the owner collection
+     * @return bool Whether both views wrap the same live backing row
+     */
+    public function sameIncarnation(self $current): bool
+    {
+        return $this->_state === $current->_state;
+    }
+
     /**
      * Adds the session-stage fields to the base ones of {@see HilosConnection::__get()}.
      *

@@ -19,11 +19,9 @@ use Hilos\Runtime\Exception\RtWriteBackpressureException;
 /**
  * Write operations for a single connection (HIL-509).
  *
- * The three writes a live socket takes: it closes, the user behind it changes, and
- * it falls silent or is heard from again (HIL-1566). All are on the presence stage,
- * because the session token is written when the row is created and never after — so
- * there is no session-stage twin of this class. A project subclasses this and adds
- * its own per-socket writes.
+ * The presence stage handles socket removal, user binding and liveness (HIL-1566).
+ * Projects that apply an accepted session to an existing socket can extend
+ * {@see HilosSessionConnectionActions} to write its session id, token and user together.
  *
  * @template TItem of HilosConnection
  * @extends RtActions<TItem, StateHilosConnection>

@@ -24,8 +24,11 @@ use Demo\Chat\Runtime\View\Context\ChatRtContext;
 use Hilos\Auth\Flow\AuthFlowOutcome;
 use Hilos\Auth\Library\DTO\ProfileNameSetActionDTO;
 use Hilos\Auth\StepUp\StepUpOperationKey;
+use Hilos\Cluster\Connections\ConnectionOrderResult;
+use Hilos\Cluster\Peer\Topic\ConnectionsOrderKind;
 use Hilos\Constants\HilosAgentType;
 use Hilos\Constants\SignalConstants;
+use Hilos\Core\Group\GroupOperationDispatch;
 use Hilos\Core\Http\RequestQueryParams;
 use Hilos\Core\Router\SignalSource;
 use Hilos\Core\Source\Interest\SourceConsumer;
@@ -64,6 +67,7 @@ use Hilos\Database\Migration;
 use Hilos\Database\Context\HilosDbContext;
 use Hilos\Database\View\Item\File;
 use Hilos\Database\View\Item\Session;
+use Hilos\DataExport\DataExportGroup;
 use Hilos\Files\FileVisibility;
 use Hilos\Core\Exception\LogicException;
 use Hilos\Tests\Fixtures\FixtureCleanup;
@@ -455,6 +459,26 @@ abstract class IntegrationTestCase extends TestCase
         $this->restoreQueuedSignals($rest);
 
         return $outcome;
+    }
+
+    /**
+     * Completes the guest handshakes for sockets without an export membership in this fixture.
+     *
+     * @param string ...$acceptKeys Addresses whose group outcomes the fixture is delivering
+     */
+    protected function confirmGuestSessionHandshakes(string ...$acceptKeys): void
+    {
+        $rest = [];
+        while (($signal = Hilos::$sr->getNextQueuedSignal()) !== null) {
+            if ($signal instanceof GroupOperationDispatch && $signal->socketReplies !== null
+                && $signal->operation->kind === ConnectionsOrderKind::LeaveGroupFamily
+                && $signal->operation->family === DataExportGroup::NAME && in_array($signal->acceptKey, $acceptKeys, true)) {
+                $signal->complete?->__invoke(ConnectionOrderResult::Absent, null);
+            } else {
+                $rest[] = $signal;
+            }
+        }
+        $this->restoreQueuedSignals($rest);
     }
 
     /**

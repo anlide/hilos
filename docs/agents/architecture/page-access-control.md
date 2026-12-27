@@ -576,31 +576,36 @@ one rather than a payload carrying either, because they are two different
 questions and a merged shape would make every receiving worker first establish
 which of the two it is holding.
 
-**The seam is one frame, `hilos_session_state`,** and the project handler that
-applies it — `ChatAgent::applySessionState()` and its twin in every other project.
-Since HIL-710 the session itself belongs to `AbstractSessionsLibraryAgent`, which
-runs in a process of its own and cannot write the connection rows: it concludes
-what the session has become and says so in that one frame, whatever brought it
-about — the shell sign-out, the session-expiry drop, the account-merge force-logout,
-the recovery drop of the other sessions. So all four still behave identically, but
-through one frame rather than through one method, and the announcement is made by
-the project because the rows it is judged against are the project's.
+**The seam is one frame, `hilos_session_state`,** published by the session library
+through its after-commit path and applied by the owner of the project's
+connection rows. `AbstractSessionsLibraryAgent` resolves the stored session but
+cannot write those project rows. Chat handles the frame in
+`ChatAgent::onSignalAgent()` and hands it to
+`AbstractSessionConnectionsAgent::applySessionState()`; the other demos still apply
+the frame in project handlers of their own.
 
-Before resolving identity, the project asks its connection register for the keys
-named by the frame plus any other sockets it already knows for that session. A
-replacement socket can therefore receive the new identity even when the holder's
-connection copy has not learned its key yet. If the register returns no keys, the
-handler exits immediately: it does not resolve or send an identity, write connection
-state to RT, or reassess pages. A dormant stored session costs the project no page
-sweep.
+Before resolving identity, the connection owner combines the frame's accept keys
+with any other sockets its own register currently knows for the frame's session
+token. An address without a registered row is eligible only when the frame names
+that address alone and carries no request id, action or outcome. The owner skips
+a row the project cannot trust yet, one awaiting unregister, and one already
+naming a newer session than the frame. A session id requires an existing DB row
+with that id and the same user and token. A null session id is eligible only for
+a guest. If no eligible connection remains, the owner returns before resolving
+identity, writing RT state or reassessing pages.
 
-**A project writes that handler once and never announces anything again.** Inside
-it the announcement is queued ONCE after the loop over the frame's accept keys, not
-per connection (the frame already reaches every worker), and AFTER the runtime
-writes rather than before: both travel one FIFO, so every worker applies "this
-connection belongs to nobody" before it re-judges. The same handler picks the other
-criterion when the frame names a user — a sign-in ADDS the identity, so
-`forUser($userId)` is the one that matches there.
+The shared owner writes each accepted connection identity before sending its
+`handshake_response`. When a response waits on group changes, the owner waits for
+the applicable group confirmations and checks that the same connection incarnation
+and membership generation still carry the frame. It then queues one page
+reassessment for the frame: `forUser($userId)` when it names a person, or
+`forConnections(...)` when it names no user, using only frame-named accept keys
+whose visits actually applied. An extra socket found in the project register does
+not by itself cause a guest page sweep. Runtime writes precede the reassessment
+announcement on the worker's signal queue. A rotation ticket goes before the
+reassessment and an action reply after it. At worker IPC, each addressed effect
+still requires the confirmed visit's original row, session identity and
+membership generation, with no pending removal of the row.
 
 **A phase change of the node is the third trigger, and it names a SESSION** (HIL-911).
 Nothing about the person moves when protected mode opens its verification window, but
