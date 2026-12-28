@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Demo\EcommerceShop\Tests\Integration;
 
 use Closure;
+use Demo\EcommerceShop\Agents\EcommerceShopAgent;
 use Demo\EcommerceShop\Agents\GuestCartsLibraryAgent;
 use Demo\EcommerceShop\Agents\ProductAgent;
 use Demo\EcommerceShop\Constants\AgentType;
@@ -22,7 +23,10 @@ use Demo\EcommerceShop\Pages\DTO\ProductAddToCartActionDTO;
 use Demo\EcommerceShop\Pages\DTO\ProductPageSubscribeParams;
 use Demo\EcommerceShop\Pages\ProductPage;
 use Demo\EcommerceShop\Runtime\View\Context\EcommerceShopRtContext;
+use Hilos\Auth\Session\DTO\SessionRebindSignalData;
+use Hilos\Auth\Session\DTO\SessionStateSignalData;
 use Hilos\Auth\Session\SessionToken;
+use Hilos\Constants\HilosSignalConstants;
 use Hilos\Constants\HttpConstants;
 use Hilos\Constants\SignalConstants;
 use Hilos\Constants\SignalTypeConstants;
@@ -32,6 +36,7 @@ use Hilos\Core\Browser\Context\BrowserContext;
 use Hilos\Core\Daemon\WorkerManager;
 use Hilos\Core\Execution\ExecutionContext;
 use Hilos\Core\Execution\ExecutionFrame;
+use Hilos\Core\Http\RequestQueryParams;
 use Hilos\Core\Page\DTO\PageActionErrorSignalData;
 use Hilos\Core\Page\DTO\PageActionSuccessSignalData;
 use Hilos\Core\Page\DTO\PagePayload;
@@ -59,6 +64,7 @@ use Hilos\Database\DatabaseConnectionDefaults;
 use Hilos\Database\DatabaseException;
 use Hilos\Runtime\RtStaleness;
 use Hilos\Socket\WebSocket\DTO\WebSocketActionSignalDTO;
+use Hilos\Socket\WebSocket\DTO\WebSocketHandshakeSignalDTO;
 use Hilos\Socket\WebSocket\DTO\WebSocketPageSubscribeSignalDTO;
 use Hilos\Socket\WebSocket\DTO\WebSocketPageUnsubscribeSignalDTO;
 use Hilos\Socket\Worker\DTO\AgentStartDTO;
@@ -83,6 +89,7 @@ final class ProductCartActionTest extends IntegrationTestCase
 
     private const string CLICKER = 'cart-add-clicker';
     private const string OTHER_TAB = 'cart-add-other';
+    private const string CONNECTING_TAB = 'cart-add-connecting';
     private const string CONNECTIONS_OWNER = 'cart-add-connections';
     private const string UNIQUE_SLUG = 'morning-meadow';
     private const string STOCK_SLUG = 'small-bunch-of-chamomile';
@@ -130,7 +137,7 @@ final class ProductCartActionTest extends IntegrationTestCase
                 ExecutionContext::run(new ExecutionFrame(), fn () => $this->worker->handleDaemonMessage(new AgentStopDTO($agentId)));
             }
             ExecutionContext::run(new ExecutionFrame(agentId: self::CONNECTIONS_OWNER), static function (): void {
-                foreach ([self::CLICKER, self::OTHER_TAB] as $acceptKey) {
+                foreach ([self::CLICKER, self::OTHER_TAB, self::CONNECTING_TAB] as $acceptKey) {
                     Hilos::$rt->connections[$acceptKey]?->actions->unregister();
                     SourceInterestRegistry::releaseConsumer(SourceConsumer::page($acceptKey));
                 }
@@ -142,6 +149,7 @@ final class ProductCartActionTest extends IntegrationTestCase
                 Database::sqlRun('DELETE FROM hilos_session WHERE id = ?', [$sessionId]);
             }
             foreach ($this->userIds as $userId) {
+                Database::sqlRun('DELETE FROM hilos_access_log WHERE user_id = ?', [$userId]);
                 Database::sqlRun('DELETE FROM user_product_cart WHERE user_id = ?', [$userId]);
                 Database::sqlRun('DELETE FROM user_voucher_cart WHERE user_id = ?', [$userId]);
                 Database::sqlRun('DELETE FROM hilos_user WHERE id = ?', [$userId]);
@@ -443,6 +451,89 @@ final class ProductCartActionTest extends IntegrationTestCase
         $this->deliver($agent, $frame);
         $this->assertFailure($this->onlyReply(), 'page-replaced-in-flight', 'This product is no longer available on this page.');
         self::assertSame([], self::accountQuantities($replacementId));
+    }
+
+    /**
+     * One tab signs in while a neighbor of its session stays open and a third tab is still connecting.
+     * The library tells the tab that signed in first, and the connecting one as a guest of the token the
+     * session has left; the connections agent receives the three frames in the order they were queued.
+     */
+    public function testAnAddWaitsForTheSignInFrameAndTheConnectingTabsGuestFrameLeavesTheSignInAlone(): void
+    {
+        $sessionId = $this->session();
+        $userId = $this->person();
+        $token = Hilos::$db->sessions[$sessionId]->token;
+        $this->connect(self::CLICKER, $sessionId);
+        $this->connect(self::OTHER_TAB, $sessionId);
+        $productId = $this->subscribe(self::CLICKER, self::STOCK_SLUG);
+        $library = $this->sessionsLibrary();
+        $connecting = new WebSocketHandshakeSignalDTO(
+            headers: [],
+            acceptKey: self::CONNECTING_TAB,
+            cookies: [],
+            clientIp: '127.0.0.1',
+            queryParams: RequestQueryParams::empty(),
+            sessionToken: $token,
+        );
+        $signIn = new AgentSignalData(new SessionRebindSignalData($token, $userId, initiatorAcceptKey: self::CLICKER));
+        $this->drainSignals();
+        $this->underAgent($library, static fn () => $library->onSignalHandshake($connecting, '', ''));
+        $this->underAgent($library, static fn () => $library->onSignalAgent($signIn, '', HilosSignalConstants::HILOS_SESSION_REBIND));
+        $frames = [];
+        while (($signal = Hilos::$sr->getNextQueuedSignal()) !== null) {
+            if ($signal->data instanceof AgentSignalData && $signal->data->data instanceof SessionStateSignalData) {
+                $frames[] = $signal->data->data;
+            }
+        }
+        $rotated = Hilos::$db->sessions[$sessionId]->token;
+        try {
+            self::assertNotSame($token, $rotated);
+            self::assertSame(
+                [[$token, [self::CONNECTING_TAB], null], [$rotated, [self::CLICKER], $userId], [$token, [self::CONNECTING_TAB], null]],
+                array_map(
+                    static fn (SessionStateSignalData $frame): array => [$frame->sessionToken, $frame->acceptKeys, $frame->userId],
+                    $frames,
+                ),
+            );
+
+            $this->sendClick($productId, 'before-sign-in-frame');
+            $this->assertFailure($this->onlyReply(), 'before-sign-in-frame', 'Your cart is not ready. Please try again.');
+            self::assertSame([], self::guestQuantities($sessionId));
+            self::assertSame([], self::accountQuantities($userId));
+
+            $shop = new EcommerceShopAgent();
+            foreach ($frames as $frame) {
+                ExecutionContext::run(new ExecutionFrame(agentId: self::CONNECTIONS_OWNER), static fn () => $shop->onSignalAgent(
+                    new AgentSignalData($frame),
+                    '',
+                    HilosSignalConstants::HILOS_SESSION_STATE,
+                ));
+            }
+            $identities = [];
+            foreach ([self::CLICKER, self::OTHER_TAB, self::CONNECTING_TAB] as $acceptKey) {
+                $connection = Hilos::$rt->connections[$acceptKey];
+                $identities[$acceptKey] = [$connection?->userId, $connection?->sessionId, $connection?->sessionToken];
+            }
+            self::assertSame([
+                self::CLICKER => [$userId, $sessionId, $rotated],
+                self::OTHER_TAB => [null, $sessionId, $token],
+                self::CONNECTING_TAB => [null, null, $token],
+            ], $identities);
+
+            $owner = $this->personAgent($userId);
+            $this->drainSignals();
+            [$states, $reply] = $this->complete($this->submit($productId, 'after-sign-in-frame'), $owner);
+            $this->assertSuccess($reply, 'after-sign-in-frame');
+            self::assertSame([self::cartState(CartGroup::forUser($userId), $userId, $productId, 1, null)], $states);
+            self::assertSame([1], self::accountQuantities($userId));
+            self::assertSame([], self::guestQuantities($sessionId));
+        } finally {
+            $this->underAgent($library, static function (): void {
+                foreach (Hilos::$rt->hilosSessionRotations as $rotation) {
+                    Hilos::$rt->hilosSessionRotations->actions->forget($rotation->ticket);
+                }
+            });
+        }
     }
 
     /** @return array<string, array{bool}> Whether the stored session switches to another account */

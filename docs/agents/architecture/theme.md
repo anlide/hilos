@@ -100,11 +100,13 @@ other element. A subtree pinned to one mode is a pinned color by another name.
   After a successful write or a conditional skip, the owner asks for the existing
   `hilos_user_sessions_restate`. The sessions library publishes session state for
   every open session of that person found in the shared RT connection roster.
-  The project builds `handshake_response` for each addressed socket, whose
-  `entities.currentUser.themePick` and `themePickInitialized` read the stored
-  pair. The router resolves sockets on another node as remote clients, and the
-  daemon forwards their frames over the existing peer channel. A stranger's
-  session receives nothing, including on another master (HIL-1443).
+  The shared owner of the project's connection rows
+  (`AbstractSessionConnectionsAgent`) sends each addressed socket a
+  `handshake_response`, whose `entities.currentUser.themePick` and
+  `themePickInitialized` read the stored pair. The router resolves sockets on
+  another node as remote clients, and the daemon forwards their frames over the
+  existing peer channel. A stranger's session receives nothing, including on
+  another master (HIL-1443).
 - **The browser copy:** on every valid handshake, a non-null
   `currentUser.themePick` paired with a boolean `themePickInitialized` becomes
   the tab's choice and is written under

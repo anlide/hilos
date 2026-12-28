@@ -19,35 +19,6 @@ use Hilos\Runtime\View\Collection\HilosSessionConnections;
 final class SessionStateRecipients
 {
     /**
-     * A direct project handler owes a tracked cancellation its answer even after rotation.
-     * A frame that can register a named address must match storage before it reaches token peers.
-     *
-     * @param ActionHostInterface $owner Project agent delivering the reply
-     * @param SessionStateSignalData $frame State or action result reported by the library
-     * @param HilosSessionConnections $connections The owner's current registry
-     * @return list<string> Sockets to update, empty for an action result alone, a stale opening or no eligible sockets
-     * @throws HilosException When the registry, stored session or reply cannot be processed
-     */
-    public static function beginProjectDelivery(
-        ActionHostInterface $owner,
-        SessionStateSignalData $frame,
-        HilosSessionConnections $connections,
-    ): array {
-        if (self::isAddressedOnly($frame) && ($frame->requestId !== null || $frame->action !== null || $frame->outcome !== null)) {
-            self::answerAction($owner, $frame);
-            return [];
-        }
-
-        if ($frame->sessionId !== null
-            && array_any($frame->acceptKeys, static fn (string $key): bool => !isset($connections[$key]))
-            && !self::isCurrent($frame)) {
-            return [];
-        }
-
-        return self::acceptKeys($frame, $connections);
-    }
-
-    /**
      * @param ActionHostInterface $owner Project agent delivering the reply
      * @param SessionStateSignalData $frame Library result with the original caller's correlation
      * @throws InvalidArgumentException When the reply signal cannot be named
@@ -101,7 +72,7 @@ final class SessionStateRecipients
      * @param ?int $sessionId Session id currently recorded for this socket, or null when it has none
      * @return bool Whether the guest answer can still be applied; ordinary frames keep their recipient's own checks
      */
-    public static function canApply(SessionStateSignalData $frame, ?int $sessionId): bool
+    private static function canApply(SessionStateSignalData $frame, ?int $sessionId): bool
     {
         return $sessionId === null || !self::isAddressedOnly($frame);
     }

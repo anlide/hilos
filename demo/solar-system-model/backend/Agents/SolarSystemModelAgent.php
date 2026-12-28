@@ -6,30 +6,26 @@ namespace Demo\SolarSystemModel\Agents;
 
 use Demo\SolarSystemModel\Constants\AgentType;
 use Demo\SolarSystemModel\Constants\SolarSystemModelSignalConstants;
-use Demo\SolarSystemModel\Hilos;
 use Demo\SolarSystemModel\Runtime\View\Context\SolarSystemModelRtContext;
-use Hilos\Auth\Session\DTO\SessionRotateSignalData;
+use Hilos\Auth\Session\AbstractSessionConnectionsAgent;
 use Hilos\Auth\Session\DTO\SessionStateSignalData;
-use Hilos\Auth\Session\SessionStateRecipients;
 use Hilos\Constants\HilosSignalConstants;
-use Hilos\Core\Agent\AbstractAgent;
 use Hilos\Core\Agent\Exception\AgentUnknownSignalException;
 use Hilos\Core\Agent\Exception\InvalidAgentSignalPayloadException;
 use Hilos\Core\Exception\InvalidArgumentException;
-use LogicException as NativeLogicException;
-use Hilos\Core\Page\PageAccessReassessment;
 use Hilos\Core\Router\AgentSignalData;
 use Hilos\Core\Router\SignalSource;
 use Hilos\Core\TruthSource\TruthSourceOperation;
 use Hilos\HilosException;
-use Hilos\Socket\WebSocket\DTO\WebSocketCloseSignalDTO;
+use LogicException as NativeLogicException;
 
 /**
- * Owns Solar System Model's connections and applies the framework session-state frames.
+ * Owns Solar System Model's connections and receives the framework session-state frames.
  *
- * Connection writes precede identity delivery, page reassessment and the deferred action reply.
+ * The frame is applied by the framework's connection owner ({@see AbstractSessionConnectionsAgent}):
+ * the row, the handshake and what follows it are its work, and this demo adds nothing of its own.
  */
-final class SolarSystemModelAgent extends AbstractAgent
+final class SolarSystemModelAgent extends AbstractSessionConnectionsAgent
 {
     /** @var array<string, list<TruthSourceOperation>> Who is on the wire */
     public const array OWNS_RT = [SolarSystemModelRtContext::connections => TruthSourceOperation::BY_KIND];
@@ -75,114 +71,9 @@ final class SolarSystemModelAgent extends AbstractAgent
         }
     }
 
-    /**
-     * Unregisters the closed WebSocket connection from runtime presence.
-     *
-     * @param WebSocketCloseSignalDTO $data Closed WebSocket connection
-     * @param string $source Framework signal source identifier (unused)
-     * @param string $name Framework signal name (unused)
-     * @throws HilosException On runtime cleanup failure
-     */
-    public function onSignalConnectionClose(WebSocketCloseSignalDTO $data, string $source, string $name): void
+    /** @return string This demo's handshake response signal name */
+    protected function sessionHandshakeSignalName(): string
     {
-        Hilos::$rt->connections[$data->acceptKey]?->actions->unregister();
-    }
-
-    /** Connection rows survive agent restarts; the framework reconciles them with live sockets. */
-    public function onStop(): void
-    {
-    }
-
-    /**
-     * Applies a session frame before reassessing its browsers and answering its action.
-     *
-     * @param SessionStateSignalData $frame What the session is now, and whom to answer
-     * @throws InvalidArgumentException When a signal of the answer cannot be named
-     * @throws HilosException On database or runtime failure
-     * @throws NativeLogicException When the runtime item factory rejects a connection
-     */
-    private function applySessionState(SessionStateSignalData $frame): void
-    {
-        $acceptKeys = SessionStateRecipients::beginProjectDelivery($this, $frame, Hilos::$rt->connections);
-        if ($acceptKeys === []) {
-            return;
-        }
-
-        $userId = $frame->userId;
-        // All recipients of a frame share its handshake identity.
-        $identity = $this->handshakeIdentity($frame);
-
-        foreach ($acceptKeys as $acceptKey) {
-            $this->settleConnection($acceptKey, $frame);
-            $this->sendHandshakeResponse(SolarSystemModelSignalConstants::HANDSHAKE_RESPONSE, $acceptKey, $identity, $frame);
-        }
-
-        $this->handOverRotationTicket($frame);
-
-        // Whatever page these browsers had open was answered for whoever they were a moment
-        // ago (HIL-652). A bind can ask by user, because the identity has just appeared; a
-        // sign-out has to ask by connection, because the identity it would ask under is the
-        // one being erased.
-        if ($userId !== null) {
-            PageAccessReassessment::forUser($userId);
-        } else {
-            PageAccessReassessment::forConnections($frame->acceptKeys);
-        }
-
-        SessionStateRecipients::answerAction($this, $frame);
-    }
-
-    /**
-     * Registers or updates the live connection only when the session frame changes it.
-     *
-     * @param string $acceptKey Accept key of the connection being brought up to date
-     * @param SessionStateSignalData $frame What the session is now
-     * @throws HilosException On runtime failure
-     * @throws InvalidArgumentException When the queued runtime-sync signal cannot be named
-     * @throws NativeLogicException When the runtime item factory rejects a connection
-     */
-    private function settleConnection(string $acceptKey, SessionStateSignalData $frame): void
-    {
-        $connection = Hilos::$rt->connections[$acceptKey] ?? null;
-        if ($connection === null) {
-            Hilos::$rt->connections->actions->register(
-                $acceptKey,
-                $frame->userId,
-                $frame->sessionToken,
-                $frame->sessionId,
-            );
-        } else {
-            if ($connection->sessionToken !== $frame->sessionToken || $connection->sessionId !== $frame->sessionId) {
-                Hilos::$rt->connections->actions->repointSessionToken(
-                    $acceptKey,
-                    $frame->sessionToken,
-                    $frame->sessionId,
-                );
-            }
-            if ($connection->userId !== $frame->userId) {
-                $connection->actions->bindUser($frame->userId);
-            }
-        }
-    }
-
-    /**
-     * Sends the rotated-cookie ticket after identity delivery.
-     *
-     * @param SessionStateSignalData $frame Session state that may carry a rotation
-     * @throws InvalidArgumentException When the rotation signal cannot be named
-     */
-    private function handOverRotationTicket(SessionStateSignalData $frame): void
-    {
-        $ticket = $frame->rotationTicket;
-        $acceptKey = $frame->initiatorAcceptKey();
-        if ($ticket === null || $acceptKey === null) {
-            return;
-        }
-
-        $this->sendToUser(
-            HilosSignalConstants::HILOS_SESSION_ROTATE,
-            $acceptKey,
-            new SessionRotateSignalData($ticket),
-        );
+        return SolarSystemModelSignalConstants::HANDSHAKE_RESPONSE;
     }
 }

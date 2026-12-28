@@ -17,6 +17,9 @@ final class SessionStateVisit
     /** @var ?HilosSessionConnection Socket row that received the session write */
     public ?HilosSessionConnection $connection = null;
 
+    /** @var bool Whether that write replaced the session or the author of a row that existed before it */
+    public bool $changedComposer = false;
+
     private ?int $generation = null;
     private ?bool $confirmed = null;
 

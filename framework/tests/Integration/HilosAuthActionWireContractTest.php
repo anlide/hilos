@@ -2126,7 +2126,7 @@ final class HilosAuthActionWireContractTest extends HilosSessionIntegrationTestC
     private function carryFrames(): array
     {
         $frames = [];
-        while (($queued = Hilos::$sr->getNextQueuedSignal()) !== null) {
+        while (($queued = self::nextSessionSignal($this->recipient)) !== null) {
             $frames[] = $queued;
             $name = $queued->signalName->getName();
             if (in_array($name, [

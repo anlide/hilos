@@ -29,6 +29,7 @@ use Hilos\Runtime\View\Item\HilosSessionConnection;
 use Hilos\Socket\WebSocket\DTO\WebSocketCloseSignalDTO;
 use LogicException as NativeLogicException;
 use Throwable;
+use WeakReference;
 
 /**
  * Applies session-library frames on the project's represented connection registry.
@@ -55,6 +56,13 @@ abstract class AbstractSessionConnectionsAgent extends AbstractAgent
     private array $sessionStateTickets = [];
 
     /**
+     * @var array<string, list<WeakReference<Closure>>> Guards of the replies queued but not yet out of this worker, by address.
+     *      A guard lives as long as the router or the worker's RT turn holds its reply. These are unfinished
+     *      sends of this instance that no other process reads, so they stay here and not in Hilos::$rt.
+     */
+    private array $sessionStateLeavingReplies = [];
+
+    /**
      * Advances project cleanup before taking the next portions of visits and replies.
      *
      * @throws HilosException When project work or an accepted session state fails
@@ -63,6 +71,7 @@ abstract class AbstractSessionConnectionsAgent extends AbstractAgent
     final public function onTick(): void
     {
         $this->beforeSessionStateTick();
+        $this->forgetDepartedReplies();
         $this->continueSessionStates();
     }
 
@@ -78,6 +87,7 @@ abstract class AbstractSessionConnectionsAgent extends AbstractAgent
     {
         $this->invalidateSessionStateInitiator($data->acceptKey);
         $this->cancelSessionStateTarget($data->acceptKey);
+        unset($this->sessionStateLeavingReplies[$data->acceptKey]);
         $registry = Hilos::$rt?->sessionConnectionsRegistry();
         $connection = $registry === null ? null : $registry[$data->acceptKey];
         try {
@@ -98,6 +108,7 @@ abstract class AbstractSessionConnectionsAgent extends AbstractAgent
         $this->sessionStateReplies = [];
         $this->sessionStateInitiators = [];
         $this->sessionStateTickets = [];
+        $this->sessionStateLeavingReplies = [];
         $this->onSessionConnectionsStop();
     }
 
@@ -148,10 +159,15 @@ abstract class AbstractSessionConnectionsAgent extends AbstractAgent
     }
 
     /**
+     * Asked on every attempt of a visit, so a project that starts work here starts it once and answers
+     * false until that work has ended.
+     *
      * @param ?HilosSessionConnection $connection Live row awaiting the identity write, if present
-     * @return bool Whether project cleanup allows the session write
+     * @param SessionStateSignalData $frame Accepted session state the visit is about to write
+     * @return bool Whether project work allows the session write
+     * @throws HilosException When the project cannot read or start what the write waits for
      */
-    protected function sessionVisitIsReady(?HilosSessionConnection $connection): bool
+    protected function sessionVisitIsReady(?HilosSessionConnection $connection, SessionStateSignalData $frame): bool
     {
         return true;
     }
@@ -173,6 +189,48 @@ abstract class AbstractSessionConnectionsAgent extends AbstractAgent
     protected function resetSessionMemberships(HilosSessionConnection $connection, SessionStateSignalData $frame): bool
     {
         return false;
+    }
+
+    /**
+     * Runs once per visit, after its session write succeeded and before the handshake is sent.
+     *
+     * @param string $acceptKey Address whose row now carries the frame's identity
+     * @param SessionStateSignalData $frame Accepted session state the visit wrote
+     * @throws HilosException When the project cannot send or settle what precedes the handshake
+     */
+    protected function beforeSessionHandshake(string $acceptKey, SessionStateSignalData $frame): void
+    {
+    }
+
+    /**
+     * Runs once the handshake of a visit is confirmed, behind that confirmation. A refused handshake does
+     * not reach the project, and the frame's remaining effects do not wait for what the project starts here.
+     *
+     * @param string $acceptKey Address whose handshake was confirmed
+     * @param SessionStateSignalData $frame Accepted session state the visit wrote
+     * @throws HilosException When the project cannot start what follows the handshake
+     */
+    protected function afterSessionHandshake(string $acceptKey, SessionStateSignalData $frame): void
+    {
+    }
+
+    /**
+     * Announces the page access reassessment of a finished frame, between its rotation ticket and its
+     * action reply. By default a person's frame reaches every tab of that person, and an anonymous frame
+     * reaches the tabs it names.
+     *
+     * @param SessionStateSignalData $frame Session state whose handshakes are confirmed
+     * @param list<string> $applied Addresses with a confirmed handshake for this frame
+     * @param list<string> $changedComposers Those of them whose existing row changed session or author on this frame
+     * @throws InvalidArgumentException When the announcement cannot be named
+     */
+    protected function reassessSessionPages(SessionStateSignalData $frame, array $applied, array $changedComposers): void
+    {
+        if ($frame->userId !== null) {
+            PageAccessReassessment::forUser($frame->userId);
+        } else {
+            PageAccessReassessment::forConnections(array_values(array_intersect($frame->acceptKeys, $applied)));
+        }
     }
 
     /**
@@ -215,6 +273,11 @@ abstract class AbstractSessionConnectionsAgent extends AbstractAgent
                 continue;
             }
             $connections[$acceptKey] = $connection;
+        }
+        if ($connections === [] && $frame->sessionId === null && $frame->userId === null) {
+            // The library may answer an action after its token stopped naming anybody: with no tab to update, only the answer is owed.
+            SessionStateRecipients::answerAction($this, $frame);
+            return;
         }
         if ($connections === [] || !SessionStateRecipients::isCurrent($frame)) {
             return;
@@ -325,6 +388,9 @@ abstract class AbstractSessionConnectionsAgent extends AbstractAgent
     }
 
     /**
+     * Admits the frame's ticket and reply. A tab's limit counts a reply until it has left the worker, not
+     * only until this agent has queued it.
+     *
      * @param string $acceptKey Named initiator of the frame
      * @param SessionStateTarget $target Exact handshake awaited by this reply
      * @throws InvalidArgumentException When the refusal or the retained projection cannot be formed
@@ -352,7 +418,8 @@ abstract class AbstractSessionConnectionsAgent extends AbstractAgent
 
         $requestId = $frame->requestId;
         $keepReply = $requestId !== null && !isset($this->sessionStateInitiators[$acceptKey][$requestId]);
-        if ($keepReply && count($this->sessionStateInitiators[$acceptKey] ?? []) >= self::SESSION_STATE_REPLIES_PER_TAB) {
+        $pendingReplies = count($this->sessionStateInitiators[$acceptKey] ?? []) + count($this->leavingReplies($acceptKey));
+        if ($keepReply && $pendingReplies >= self::SESSION_STATE_REPLIES_PER_TAB) {
             $keepReply = false;
             if ($frame->action !== null) {
                 $this->sendActionFail($acceptKey, $frame->action, $requestId, "Too many requests in this tab. We couldn't confirm the result.");
@@ -369,6 +436,35 @@ abstract class AbstractSessionConnectionsAgent extends AbstractAgent
         if ($keepReply) {
             $this->sessionStateInitiators[$acceptKey][$requestId] = $application;
             $application->initiator = $target->visit;
+        }
+    }
+
+    /**
+     * @param string $acceptKey Original address of the replies
+     * @return list<WeakReference<Closure>> Guards of its replies that have not left the worker yet
+     */
+    private function leavingReplies(string $acceptKey): array
+    {
+        return array_values(array_filter(
+            $this->sessionStateLeavingReplies[$acceptKey] ?? [],
+            static fn (WeakReference $guard): bool => $guard->get() !== null,
+        ));
+    }
+
+    /**
+     * Drops the spent references of a portion of addresses. The limit reads the guards themselves, so a
+     * place is free as soon as its reply is out, before this visit.
+     */
+    private function forgetDepartedReplies(): void
+    {
+        $visits = min(count($this->sessionStateLeavingReplies), self::SESSION_STATE_REPLIES_PER_TICK);
+        for ($visit = 0; $visit < $visits; $visit++) {
+            $acceptKey = array_key_first($this->sessionStateLeavingReplies);
+            $leaving = $this->leavingReplies((string)$acceptKey);
+            unset($this->sessionStateLeavingReplies[$acceptKey]);
+            if ($leaving !== []) {
+                $this->sessionStateLeavingReplies[$acceptKey] = $leaving;
+            }
         }
     }
 
@@ -518,7 +614,7 @@ abstract class AbstractSessionConnectionsAgent extends AbstractAgent
         if (!$target->stillAddresses($connection) || $connection?->isUnregisterOwed()) {
             return null;
         }
-        if (!$this->sessionConnectionIsKnown($connection) || !$this->sessionVisitIsReady($connection)) {
+        if (!$this->sessionConnectionIsKnown($connection) || !$this->sessionVisitIsReady($connection, $frame)) {
             return $target;
         }
         if ($application->identity === null) {
@@ -546,10 +642,19 @@ abstract class AbstractSessionConnectionsAgent extends AbstractAgent
                 $frame->sessionId, $frame->userId, $frame->sessionToken, $this->resetSessionMemberships($connection, $frame),
             );
             $target->visit->connection = $connection;
+            $target->visit->changedComposer = $target->changesComposer();
         }
+        $this->beforeSessionHandshake($acceptKey, $frame);
+        // The visit holds its confirmation weakly, so this continuation keeps it for as long as it is owed.
+        $confirm = $target->visit->awaitHandshake($connection->membershipGeneration);
         $this->sendHandshakeResponse(
             $this->sessionHandshakeSignalName(), $acceptKey, $application->identity, $frame,
-            $target->visit->awaitHandshake($connection->membershipGeneration),
+            function (bool $applied) use ($confirm, $acceptKey, $frame): void {
+                $confirm($applied);
+                if ($applied) {
+                    $this->afterSessionHandshake($acceptKey, $frame);
+                }
+            },
         );
         $application->applied[$acceptKey] = $target->visit;
 
@@ -560,7 +665,7 @@ abstract class AbstractSessionConnectionsAgent extends AbstractAgent
      * Finds the still applicable visits whose handshakes allow their effects to leave.
      *
      * @param SessionStateApplication $application Frame whose visits are being completed
-     * @return ?array<string, true> Confirmed addresses, or null while an applicable visit is waiting
+     * @return ?array<string, SessionStateVisit> Confirmed addresses and their visits, or null while an applicable visit is waiting
      * @throws HilosException When a live connection or retained projection cannot be read
      */
     private function confirmedSessionStateAddresses(SessionStateApplication $application): ?array
@@ -602,7 +707,7 @@ abstract class AbstractSessionConnectionsAgent extends AbstractAgent
             if ($confirmation === null) {
                 $waiting = true;
             } elseif ($confirmation) {
-                $confirmed[$acceptKey] = true;
+                $confirmed[$acceptKey] = $visit;
             } else {
                 unset($application->applied[$acceptKey]);
                 if ((string)$acceptKey === $initiator) {
@@ -615,10 +720,12 @@ abstract class AbstractSessionConnectionsAgent extends AbstractAgent
     }
 
     /**
-     * Sends the ordered effects of the frame after its applicable handshakes.
+     * Sends the ordered effects of the frame after its applicable handshakes: the rotation ticket, the
+     * access reassessment, the action reply. The reassessment waits for the worker's RT writes, so the
+     * reply takes a turn behind them as well and never leaves the worker first.
      *
      * @param SessionStateApplication $application Frame whose visits have finished
-     * @param array<string, true> $applied Current addresses with confirmed handshakes
+     * @param array<string, SessionStateVisit> $applied Current addresses with confirmed handshakes, and their visits
      * @throws HilosException When the persisted identity or a final effect cannot be read or queued
      */
     private function finishSessionState(SessionStateApplication $application, array $applied): void
@@ -646,11 +753,11 @@ abstract class AbstractSessionConnectionsAgent extends AbstractAgent
             };
             $this->handOverRotationTicket($frame, $initiator, $current);
         }
-        if ($frame->userId !== null) {
-            PageAccessReassessment::forUser($frame->userId);
-        } else {
-            PageAccessReassessment::forConnections(array_values(array_intersect($frame->acceptKeys, array_keys($applied))));
-        }
+        $this->reassessSessionPages(
+            $frame,
+            array_map(strval(...), array_keys($applied)),
+            array_map(strval(...), array_keys(array_filter($applied, static fn (SessionStateVisit $visit): bool => $visit->changedComposer))),
+        );
         if ($current !== null) {
             $this->answerLibraryAction($frame, $initiator, $current);
         }
@@ -694,6 +801,9 @@ abstract class AbstractSessionConnectionsAgent extends AbstractAgent
      * The reply goes on exactly as the library serialized it ({@see RelayedActionReplyDTO}): a
      * sign-in outcome, or the code-send reply of a profile window (HIL-1186), which is not one.
      *
+     * It has a guard of its own over the visit's: the ticket holds the visit's guard too, and the tab's
+     * limit needs to know when this reply alone has left the worker.
+     *
      * @param SessionStateSignalData $frame Session state that may end a tracked action
      * @param string $acceptKey Original action initiator
      * @param Closure(): bool $current Whether the confirmed visit still applies
@@ -709,11 +819,14 @@ abstract class AbstractSessionConnectionsAgent extends AbstractAgent
 
         $outcome = $frame->outcome;
         $reply = $outcome === null ? null : new RelayedActionReplyDTO($outcome);
+        $guard = static fn (): bool => $current();
+        $this->sessionStateLeavingReplies[$acceptKey] = [...$this->leavingReplies($acceptKey), WeakReference::create($guard)];
         $this->queueSessionStateEffect(
             SignalConstants::ACTION_SUCCESS,
             $acceptKey,
             new PageActionSuccessSignalData($action, $requestId, reply: $reply?->toArray()),
-            $current,
+            $guard,
+            inRtTurn: true,
         );
     }
 
@@ -722,16 +835,19 @@ abstract class AbstractSessionConnectionsAgent extends AbstractAgent
      * @param string $acceptKey Original socket address
      * @param SignalDataInterface $data Ticket or action success payload
      * @param Closure(): bool $current Whether the confirmed visit still applies
+     * @param bool $inRtTurn Whether the effect leaves the worker behind the RT writes streamed before it
      * @throws InvalidArgumentException When the signal cannot be named
      */
-    private function queueSessionStateEffect(string $name, string $acceptKey, SignalDataInterface $data, Closure $current): void
-    {
+    private function queueSessionStateEffect(
+        string $name, string $acceptKey, SignalDataInterface $data, Closure $current, bool $inRtTurn = false,
+    ): void {
         Hilos::$sr->queueGuardedSignal(
             $this->getAgentSignalSource(),
             new SignalType(SignalTypeConstants::WS_USER),
             new SignalName($name),
             new WebSocketSignalData($data, targetAcceptKey: $acceptKey),
             $current,
+            inRtTurn: $inRtTurn,
         );
     }
 }

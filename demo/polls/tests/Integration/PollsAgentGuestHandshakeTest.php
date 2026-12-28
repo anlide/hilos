@@ -6,15 +6,22 @@ namespace Demo\Polls\Tests\Integration;
 
 use Demo\Polls\Agents\PollsAgent;
 use Demo\Polls\Constants\PollsSignalConstants;
+use Demo\Polls\Core\Router\DTO\GuestIdentitySignalData;
 use Demo\Polls\Database\Object\Collection\Guests as ObjectGuests;
 use Demo\Polls\Database\PollsDbContext;
 use Demo\Polls\Hilos;
 use Demo\Polls\Runtime\View\Context\PollsRtContext;
+use Hilos\Auth\Session\DTO\SessionStateSignalData;
+use Hilos\Constants\HilosSignalConstants;
 use Hilos\Core\Http\RequestQueryParams;
+use Hilos\Core\Router\AgentSignalData;
 use Hilos\Core\Router\SignalRouter;
 use Hilos\Core\Router\WebSocketSignalData;
 use Hilos\Core\TruthSource\TruthSourceKeys;
 use Hilos\HilosException;
+use Hilos\Runtime\Ordinary\RtOrdinaryAdmission;
+use Hilos\Runtime\Ordinary\RtOrdinaryQueue;
+use Hilos\Runtime\Row\RtRowArena;
 use Hilos\Socket\WebSocket\DTO\WebSocketHandshakeSignalDTO;
 use Hilos\Tests\Fixtures\WireContract;
 use Hilos\Tests\Fixtures\WireContractCase;
@@ -154,15 +161,74 @@ final class PollsAgentGuestHandshakeTest extends IntegrationTestCase
     }
 
     /**
+     * A frame the worker has no room for waits at the owner of the rows, name and all: the visitor is
+     * named and greeted once, when the whole identity has been written.
+     *
+     * @throws HilosException On database or runtime failure
+     */
+    public function testARefusedIdentityWriteNamesTheGuestOnceItSucceeds(): void
+    {
+        $acceptKey = 'polls-guest-ak-busy';
+        $token = RandomHelper::hex(16);
+        $agent = new PollsAgent();
+        $this->handshake($token, $acceptKey, $agent);
+        $connection = Hilos::$rt->connections[$acceptKey];
+        self::assertNotNull($connection);
+        $sessionId = $connection->sessionId;
+        self::assertNotNull($sessionId);
+        $replacement = Hilos::$db->sessions->actions->createAnonymous(RandomHelper::hex(16));
+        $this->drainSignals();
+
+        $queue = new RtOrdinaryQueue(RtRowArena::process(), maxOperations: 1);
+        RtOrdinaryAdmission::bindSourceQueue($queue);
+        $held = $queue->reserve(1);
+        try {
+            $agent->onSignalAgent(
+                new AgentSignalData(new SessionStateSignalData($replacement->token, $replacement->id, null, [$acceptKey])),
+                '',
+                HilosSignalConstants::HILOS_SESSION_STATE,
+            );
+            $agent->onTick();
+            self::assertSame([$sessionId, $token], [$connection->sessionId, $connection->sessionToken]);
+            self::assertNull($this->guests()->findBySessionToken($replacement->token), 'No guest is named for an identity not written');
+            self::assertNull(Hilos::$sr->getNextQueuedSignal());
+        } finally {
+            $queue->cancel($held);
+            RtOrdinaryAdmission::reset();
+        }
+
+        $agent->onTick();
+        $agent->onTick();
+
+        self::assertSame(
+            [null, $replacement->id, $replacement->token],
+            [$connection->userId, $connection->sessionId, $connection->sessionToken],
+        );
+        $told = [];
+        while (($signal = Hilos::$sr->getNextQueuedSignal()) !== null) {
+            if ($signal->data instanceof WebSocketSignalData && $signal->data->targetAcceptKey === $acceptKey) {
+                $told[] = [$signal->signalName->getName(), $signal->data->data];
+            }
+        }
+        self::assertSame(
+            [PollsSignalConstants::GUEST_IDENTITY, PollsSignalConstants::HANDSHAKE_RESPONSE],
+            array_column($told, 0),
+        );
+        self::assertInstanceOf(GuestIdentitySignalData::class, $told[0][1]);
+        self::assertSame($this->guests()->findBySessionToken($replacement->token)?->name, $told[0][1]->name);
+    }
+
+    /**
      * Drives one handshake, the way the daemon does once it has resolved the token.
      *
      * @param string $sessionToken Session token the handshake carries
      * @param string $acceptKey Accept key of the socket shaking hands
+     * @param PollsAgent $agent Agent that holds the sockets
      * @throws HilosException On database or runtime failure
      */
-    private function handshake(string $sessionToken, string $acceptKey): void
+    private function handshake(string $sessionToken, string $acceptKey, PollsAgent $agent = new PollsAgent()): void
     {
-        $this->deliverHandshake(new PollsAgent(), new WebSocketHandshakeSignalDTO(
+        $this->deliverHandshake($agent, new WebSocketHandshakeSignalDTO(
             headers: [],
             acceptKey: $acceptKey,
             cookies: [],

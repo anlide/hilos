@@ -1013,9 +1013,10 @@ final class ChatAgent extends AbstractSessionConnectionsAgent implements Account
 
     /**
      * @param ?Connection $connection Live row awaiting the identity write, if present
+     * @param SessionStateSignalData $frame Accepted session state the visit is about to write (unused)
      * @return bool Whether the old composer's publication cleanup allows a new identity
      */
-    protected function sessionVisitIsReady(?HilosSessionConnection $connection): bool
+    protected function sessionVisitIsReady(?HilosSessionConnection $connection, SessionStateSignalData $frame): bool
     {
         return !$connection?->isPublicationClearOwed();
     }

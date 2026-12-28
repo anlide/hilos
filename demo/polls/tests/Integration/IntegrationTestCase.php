@@ -372,7 +372,7 @@ abstract class IntegrationTestCase extends TestCase
      * @return TReturn Whatever the handler returned
      * @throws HilosException When the handler fails
      */
-    private function underAgent(AgentInterface $agent, callable $dispatch): mixed
+    protected function underAgent(AgentInterface $agent, callable $dispatch): mixed
     {
         $previous = ExecutionContext::currentAgentId();
         ExecutionContext::setCurrentAgentId($agent->getId());

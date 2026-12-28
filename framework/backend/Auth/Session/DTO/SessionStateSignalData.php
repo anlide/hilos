@@ -35,7 +35,8 @@ use Hilos\Socket\WebSocket\DTO\HandshakeResponseSignalData;
  * named alone (HIL-3030): the shared connection owner ({@see AbstractSessionConnectionsAgent})
  * registers a row only from a frame that names one socket and answers no action. The project
  * also resolves sockets by the session token through its own register and returns immediately
- * when it finds none.
+ * when it finds none, having first answered the action, if any, of a frame that names neither a
+ * session nor a person.
  *
  * A restatement sent after an admin grant or revoke carries {@see self::$reassessUserPages}.
  * The person's pages need a new verdict even when all connection identities stay the same.

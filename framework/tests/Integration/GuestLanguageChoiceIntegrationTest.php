@@ -295,7 +295,10 @@ final class GuestLanguageChoiceIntegrationTest extends HilosSessionIntegrationTe
                 self::assertNotNull($request);
                 ExecutionContext::run(
                     new ExecutionFrame(agentId: $this->host->getId()),
-                    static fn () => Hilos::$rt->connections->actions->repointSessionToken(self::TAB_A, '', null),
+                    static function (): void {
+                        $tab = Hilos::$rt->connections[self::TAB_A];
+                        $tab->actions->applySessionIdentity(null, $tab->userId, '');
+                    },
                 );
                 self::assertNotNull(Hilos::$rt->connections[self::TAB_A]);
                 self::assertSame('', Hilos::$rt->connections[self::TAB_A]->sessionToken);
@@ -712,7 +715,7 @@ final class GuestLanguageChoiceIntegrationTest extends HilosSessionIntegrationTe
     private function carryFrames(): array
     {
         $frames = [];
-        while (($queued = Hilos::$sr->getNextQueuedSignal()) !== null) {
+        while (($queued = self::nextSessionSignal($this->host)) !== null) {
             $frame = $queued->toArray();
             $signal = SignalDTO::fromArray($frame);
             $frames[] = $queued;

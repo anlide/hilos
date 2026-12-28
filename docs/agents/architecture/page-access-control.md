@@ -504,16 +504,17 @@ person reloaded. Re-deciding closes that (HIL-621).
 
 **The announcement is part of the operation.** The sweep is started where the
 user's tabs are TOLD who they now are, next to the handshake re-send that already
-tells them what they may now show — the project's handler of the
-`hilos_session_state` frame, described in full below. A rights change gets there
-the way every other identity change does: `AbstractSessionsLibraryAgent` answers
-the grant command, has the person's agent write the flag (HIL-1404), and on its
-answer restates that person's sessions (`announceAdminGrant`). The connection
-copy supplies its known session tokens first, with their existing accept keys;
-then every unexpired session row for the person is added if it was not already
-named. A stored session with no sockets in that copy still gets a frame, with
-`acceptKeys: []`. So a project mounting the framework grant gets the re-decision
-by inheritance and has no call site of its own to start (HIL-729).
+tells them what they may now show — the shared owner of the project's connection
+rows, which applies the `hilos_session_state` frame the project hands it, described
+in full below. A rights change gets there the way every other identity change does:
+`AbstractSessionsLibraryAgent` answers the grant command, has the person's agent
+write the flag (HIL-1404), and on its answer restates that person's sessions
+(`announceAdminGrant`). The connection copy supplies its known session tokens first,
+with their existing accept keys; then every unexpired session row for the person is
+added if it was not already named. A stored session with no sockets in that copy
+still gets a frame, with `acceptKeys: []`. So a project mounting the framework grant
+gets the re-decision by inheritance: it hands the frame over and has no call site of
+its own to start (HIL-729).
 
 `PageAccessReassessment::forUser($userId)` queues one `page_access_reassess_user`
 announcement naming that person and returns. Each worker of the cluster then runs
@@ -579,41 +580,44 @@ which of the two it is holding.
 **The seam is one frame, `hilos_session_state`,** published by the session library
 through its after-commit path and applied by the owner of the project's
 connection rows. `AbstractSessionsLibraryAgent` resolves the stored session but
-cannot write those project rows. Chat handles the frame in
-`ChatAgent::onSignalAgent()` and hands it to
-`AbstractSessionConnectionsAgent::applySessionState()`; the other demos still apply
-the frame in project handlers of their own.
+cannot write those project rows. A project's connection owner extends
+`AbstractSessionConnectionsAgent`, takes the frame in its own `onSignalAgent()`
+and hands it to the inherited `applySessionState()`.
 
-For ordinary frames the connection owner keeps the named accept keys in order
-and appends the other sockets its register knows for the session token. If a
-frame with a session id names a socket without a row, project handlers first
-check the id, user and token against the stored session. A stale opening stops
-before it reaches any socket or starts cart work. In the shop, a first
-registration also needs a fresh check when the socket's turn begins. A guest
-turn that starts immediately can use the guest cart read for that check.
+For an ordinary frame the connection owner takes the named accept keys in order,
+then the other sockets its register knows for the session token. A frame with
+neither a session id nor a user id never reaches other sockets by token
+(`SessionStateRecipients::acceptKeys()`).
 
-Two replies on a token the session has left carry a null session id and user id.
-Neither reaches other sockets by token.
+The owner checks the id, user and token of every frame with a session id against
+the stored session: when it accepts the frame, on each visit to a socket, and
+again before the frame's final effects (`SessionStateRecipients::isCurrent()`).
+Before each write it also checks that the socket's row is still the one it
+accepted the frame for, with the same identity
+(`SessionStateTarget::stillAddresses()`). A stale opening names a socket without
+a row and no longer matches the stored session: it reaches no socket, and in the
+shop it does not wake the saved guest cart transfer either.
 
-- A connecting guest's frame carries no request id, action or outcome. It
+A socket without a registered row is eligible only when the frame names that
+address alone and carries no request id, action or outcome. The owner skips a row
+the project cannot trust yet, one awaiting unregister, and one already naming a
+newer session than the frame.
+
+Two kinds of frame carry a null session id and user id:
+
+- **A connecting guest's frame** carries no request id, action or outcome. It
   reaches the named tab while its row has no session id or does not yet exist.
-  The shop checks the row again when the frame's turn begins. The tab's browser
-  inputs can be absent.
-- When a cancellation reaches the library after rotation, the project handlers
-  can still answer the original action. They relay its action name, request id
-  and outcome to the initiating socket through the ordinary action reply.
-  This ends processing without a connection write, handshake, group change,
-  ticket or page reassessment. For an action with current session state, the
-  reply still follows the initiator's handshake and any rotation ticket.
+  The tab's browser inputs can be absent.
+- **A frame that answers an action** is sent when the token names nobody any
+  more, and not only after a cancellation. A tab whose eligible row has no session
+  id takes the ordinary path: the guest handshake, the reassessment, then the
+  reply. When no eligible socket is left, the owner sends the initiating socket
+  the ordinary action reply alone, with its action name, request id and outcome.
+  There is no connection write, handshake, group change, ticket or page
+  reassessment.
 
-Chat's shared owner applies its own checks to replies as well as state. It
-accepts an address without a registered row only when the
-frame names that address alone and carries no request id, action or outcome.
-It skips a row the project cannot trust yet, one awaiting unregister, and one
-already naming a newer session than the frame. A session id requires an
-existing DB row with that id and the same user and token. If no eligible
-connection remains, the shared owner returns before resolving identity, writing
-RT state or reassessing pages.
+In every other case with no eligible connection left, the owner returns before
+resolving identity, writing RT state or reassessing pages.
 
 The session library takes the accept keys from its copy of the connection rows
 and from its own memory of tabs whose handshake it accepted and whose row has not
@@ -625,15 +629,22 @@ frame makes the tab a guest of the token the session has left.
 The shared owner writes each accepted connection identity before sending its
 `handshake_response`. When a response waits on group changes, the owner waits for
 the applicable group confirmations and checks that the same connection incarnation
-and membership generation still carry the frame. It then queues one page
-reassessment for the frame: `forUser($userId)` when it names a person, or
-`forConnections(...)` when it names no user, using only frame-named accept keys
-whose visits actually applied. An extra socket found in the project register does
-not by itself cause a guest page sweep. Runtime writes precede the reassessment
-announcement on the worker's signal queue. A rotation ticket goes before the
-reassessment and an action reply after it. At worker IPC, each addressed effect
-still requires the confirmed visit's original row, session identity and
-membership generation, with no pending removal of the row.
+and membership generation still carry the frame. It then queues the page
+reassessment of the frame through `reassessSessionPages()`. By default that is
+`forUser($userId)` when the frame names a person, or `forConnections(...)` when it
+names no user, using only frame-named accept keys whose visits actually applied: an
+extra socket found in the project register does not by itself cause a guest page
+sweep. A project may override the choice, as the shop does.
+
+The order is the identity, the rotation ticket when there is one, the reassessment
+request, the action reply. Runtime writes precede the reassessment request on the
+worker's signal queue, and the reply never leaves the worker before that request. It
+does not wait for the reassessment to finish on any node. A tab may have eight
+replies pending, and one counts until it has left the worker; an action past them is
+answered with a failure. A reply sent alone, with no eligible socket left, does not
+count towards that limit. At worker IPC, each addressed effect of a visit still
+requires the confirmed visit's original row, session identity and membership
+generation, with no pending removal of the row.
 
 **A phase change of the node is the third trigger, and it names a SESSION** (HIL-911).
 Nothing about the person moves when protected mode opens its verification window, but

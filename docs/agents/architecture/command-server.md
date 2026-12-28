@@ -375,9 +375,10 @@ knows why the id is one he has never seen (HIL-700).
 It routes to the **sessions library** (`hilos_sessions_library`), where the grant
 now lands too: the operation ends in a session bind, and the session row is the
 library's. That is also why no reconnect is needed — the bind ends in a
-`hilos_session_state` frame, and the project handler on the far side of it
-re-points the session's live sockets and re-sends them the handshake response, so
-the admin entry appears in the open tab.
+`hilos_session_state` frame, and the shared owner of the project's connection rows
+on the far side of it (`AbstractSessionConnectionsAgent`) re-points the session's
+live sockets and re-sends them the handshake response, so the admin entry appears
+in the open tab.
 
 **Every project that registers the library answers this command, and answers it
 the same way,** because the mount stands on the abstract class (`AGENT_COMMANDS`)

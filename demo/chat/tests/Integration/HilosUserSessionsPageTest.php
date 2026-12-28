@@ -339,11 +339,8 @@ final class HilosUserSessionsPageTest extends IntegrationTestCase
      */
     public function testATabMovedToAnotherSessionOrPersonFollowsWithoutAReload(): void
     {
-        Hilos::$rt->connections->actions->repointSessionToken(
-            self::LAPTOP_SECOND_KEY,
-            Hilos::$db->sessions[$this->idleSessionId]->token,
-            $this->idleSessionId,
-        );
+        $moved = Hilos::$rt->connections[self::LAPTOP_SECOND_KEY];
+        $moved->actions->applySessionIdentity($this->idleSessionId, $moved->userId, Hilos::$db->sessions[$this->idleSessionId]->token);
         $this->forwardRtSync(ChatRtContext::connections);
 
         $sent = $this->sentList(self::ADMIN_KEY);

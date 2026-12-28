@@ -4,7 +4,6 @@ declare(strict_types=1);
 
 namespace Demo\EcommerceShop\Agents;
 
-use Closure;
 use Demo\EcommerceShop\Agents\Hilos\SessionsLibraryAgent;
 use Demo\EcommerceShop\Constants\AgentType;
 use Demo\EcommerceShop\Constants\EcommerceShopSignalConstants;
@@ -14,7 +13,7 @@ use Demo\EcommerceShop\Core\Router\DTO\GuestCartTransferWakeSignalData;
 use Demo\EcommerceShop\Groups\CartGroup;
 use Demo\EcommerceShop\Hilos;
 use Demo\EcommerceShop\Runtime\View\Context\EcommerceShopRtContext;
-use Hilos\Auth\Session\DTO\SessionRotateSignalData;
+use Hilos\Auth\Session\AbstractSessionConnectionsAgent;
 use Hilos\Auth\Session\DTO\SessionStateSignalData;
 use Hilos\Auth\Session\SessionStateRecipients;
 use Hilos\Cluster\Connections\ConnectionOrderResult;
@@ -22,23 +21,18 @@ use Hilos\Cluster\Peer\Topic\ConnectionsGroupOperation;
 use Hilos\Cluster\Peer\Topic\ConnectionsOrderKind;
 use Hilos\Constants\CliCommands;
 use Hilos\Constants\HilosSignalConstants;
-use Hilos\Core\Agent\AbstractAgent;
 use Hilos\Core\Agent\Exception\AgentUnknownSignalException;
 use Hilos\Core\Agent\Exception\InvalidAgentSignalPayloadException;
 use Hilos\Core\Exception\InvalidArgumentException;
 use Hilos\Core\Group\GroupMembership;
-use LogicException as NativeLogicException;
 use Hilos\Core\Page\PageAccessReassessment;
 use Hilos\Core\Router\AgentSignalData;
 use Hilos\Core\Router\SignalSource;
 use Hilos\Core\TruthSource\TruthSourceOperation;
 use Hilos\Database\Context\HilosDbContext;
-use Hilos\Database\Database;
 use Hilos\HilosException;
-use Hilos\Socket\WebSocket\DTO\HandshakeResponseSignalData;
-use Hilos\Socket\WebSocket\DTO\WebSocketCloseSignalDTO;
-use SplQueue;
-use Throwable;
+use Hilos\Runtime\View\Item\HilosSessionConnection;
+use LogicException as NativeLogicException;
 
 /**
  * Monopolistic ecommerce-shop worker that owns the main page subscription and the
@@ -50,10 +44,17 @@ use Throwable;
  * an anonymous session and stays nameless - the demo sends no guest identity, and the one thing
  * of its own on a session row is the guest's cart, held by {@see GuestCartsLibraryAgent}; an
  * account is created by signing up or minted by {@see CliCommands::ADMIN_CREATE}.
- * The name the home page shows is the session's own, so this agent holds no person rows,
- * and it puts each socket in its cart's group ({@see CartGroup}).
+ * The name the home page shows is the session's own, so this agent holds no person rows.
+ *
+ * The frame is applied by the framework's connection owner ({@see AbstractSessionConnectionsAgent}):
+ * one write of the row, the handshake, the rotation ticket, the page reassessment and the action
+ * reply, with a write the runtime refuses carried to a later tick. What this demo adds is the cart:
+ * a tab whose identity stays is first compared with the cart group its session holds now, each tab
+ * joins that group ({@see CartGroup}) behind its handshake, and the cart's owner is asked to tell
+ * the group the cart. The saved guest cart transfer is woken by every frame naming a session row,
+ * also when no tab of the session is left. Only an opening whose session has moved on wakes nothing.
  */
-final class EcommerceShopAgent extends AbstractAgent
+final class EcommerceShopAgent extends AbstractSessionConnectionsAgent
 {
     /** @var array<string, list<TruthSourceOperation>> Who is on the wire */
     public const array OWNS_RT = [EcommerceShopRtContext::connections => TruthSourceOperation::BY_KIND];
@@ -71,367 +72,26 @@ final class EcommerceShopAgent extends AbstractAgent
         HilosSignalConstants::HILOS_SESSION_STATE => SessionStateSignalData::class,
     ];
 
-    /** @var array<string, SplQueue<EcommerceShopSessionTurn>> One queue of session frames per connection owned by this agent */
-    private array $sessionTurns = [];
-
     /**
-     * Says out loud what the sessions library concluded about one session (HIL-710).
-     *
-     * The project half of the seam, and the ONE handler behind every ending a session can
-     * reach here: a handshake, and the operator's admin:create binding an account to a live
-     * browser. It replaces what used to be four hooks of the session-host trait
-     * (`onSignalHandshake`, `bindConnectionUser`, `markConnectionAck` and the response signal
-     * name), and it can be one handler precisely because the library states the session's
-     * whole state rather than the change it made.
-     *
-     * THE ORDER IS THE MECHANISM: the connection rows are written first, so that everything
-     * read against them - the page re-decision above all - sees who the socket belongs to
-     * now; the identity follows, stamped by the framework with the server clock; each socket
-     * is then put in the group of the cart it holds now. A change of person or replacement
-     * of an anonymous session ends the old memberships before the identity is sent. The cart's
-     * owner is asked to tell the group the cart, behind every join. The initiating socket
-     * receives the rotation ticket and action reply behind its own handshake and join
-     * (HIL-622). The saved transfer can wake after the frame settles even if every tab closed.
-     *
-     * @param SessionStateSignalData $frame What the session is now, and whom to answer
-     * @throws InvalidArgumentException When a signal of the answer cannot be named
-     * @throws HilosException On database or runtime failure
+     * @var array<string, EcommerceShopCartComparison> Latest cart comparison asked for a tab whose identity stays, by address.
+     *      One lives from its request to the visit that reads it, inside this instance, and no other process
+     *      reads it, so it stays here and not in Hilos::$rt.
      */
-    private function applySessionState(SessionStateSignalData $frame): void
-    {
-        $acceptKeys = SessionStateRecipients::beginProjectDelivery($this, $frame, Hilos::$rt->connections);
-        if ($acceptKeys === []) {
-            // A saved transfer can resume even when the frame names no sockets.
-            if ($frame->acceptKeys === []) {
-                $this->wakeCartTransfer($frame);
-            }
-            return;
-        }
-
-        $userId = $frame->userId;
-        $sessionId = $frame->sessionId;
-        $guestCart = null;
-        $cartGroup = null;
-        if ($userId !== null) {
-            $cartGroup = CartGroup::forUser($userId);
-        } elseif ($sessionId !== null) {
-            $cartEpoch = Hilos::$db->sessions->activeGuestCartEpoch($sessionId, $frame->sessionToken);
-            if ($cartEpoch === null) {
-                $this->wakeCartTransfer($frame);
-                return;
-            }
-            $guestCart = new GuestCartSendSignalData($sessionId, $cartEpoch);
-            $cartGroup = CartGroup::forSession($guestCart->sessionId, $guestCart->cartEpoch);
-        }
-
-        // All recipients of a frame share its handshake identity.
-        $identity = $this->handshakeIdentity($frame);
-
-        $remaining = count($acceptKeys);
-        $applied = false;
-        $canWake = false;
-        $initiator = $frame->initiatorAcceptKey();
-        $changedConnections = [];
-        $markIdentityChange = static function (string $acceptKey) use (&$changedConnections): void {
-            $changedConnections[] = $acceptKey;
-        };
-        $finishFrame = function (string $acceptKey, ?bool $settled) use (
-            $frame, $userId, $guestCart, $initiator, &$remaining, &$applied, &$canWake, &$changedConnections,
-        ): void {
-            $applied = $applied || $settled === true;
-            $canWake = $canWake || $settled !== null;
-            $last = --$remaining === 0;
-            $answer = $settled === true && $acceptKey === $initiator;
-
-            try {
-                if ($answer) {
-                    $this->handOverRotationTicket($frame);
-                }
-                // One publication follows every join so the latest member receives it too.
-                if ($last && $applied) {
-                    // A new socket reads its verdict on first subscribe. Identity changes
-                    // affect the sockets that changed, while a rights change reaches the user.
-                    if ($frame->reassessUserPages && $userId !== null) {
-                        PageAccessReassessment::forUser($userId);
-                    } else {
-                        PageAccessReassessment::forConnections($changedConnections);
-                    }
-                    $this->askForCart($userId, $guestCart);
-                }
-                if ($answer) {
-                    SessionStateRecipients::answerAction($this, $frame);
-                }
-            } finally {
-                if ($last && $canWake) {
-                    $this->wakeCartTransfer($frame);
-                }
-            }
-        };
-
-        foreach ($acceptKeys as $acceptKey) {
-            $queue = $this->sessionTurns[$acceptKey] ??= new SplQueue();
-            // The guest cart read also checked the stored identity for a turn that starts now.
-            $guestChecked = $guestCart !== null && $queue->isEmpty();
-            $queue->enqueue(new EcommerceShopSessionTurn(
-                fn (Closure $current, Closure $finish) => $this->compareSessionCart(
-                    $acceptKey, $frame, $identity, $cartGroup, $guestChecked, $markIdentityChange, $current, $finish,
-                ),
-                static fn (?bool $settled) => $finishFrame($acceptKey, $settled),
-            ));
-            if ($queue->count() === 1) {
-                $this->startSessionTurn($acceptKey, $queue);
-            }
-        }
-    }
+    private array $cartComparisons = [];
 
     /**
-     * @param string $acceptKey Original client connection
-     * @param SplQueue<EcommerceShopSessionTurn> $queue Frame order for this connection
-     * @throws Throwable When the admitted operation or its continuation fails
+     * @var array<string, AccountCartSendSignalData|GuestCartSendSignalData> Carts to ask their owners for on the next tick,
+     *      by cart group. One lives from a join receipt to the next tick of this instance, and no other
+     *      process reads it, so it stays here and not in Hilos::$rt.
      */
-    private function startSessionTurn(string $acceptKey, SplQueue $queue): void
-    {
-        $turn = $queue->bottom();
-        $current = fn (): bool => ($this->sessionTurns[$acceptKey] ?? null) === $queue
-            && !$queue->isEmpty() && $queue->bottom() === $turn;
-        $finish = function (?bool $settled) use ($acceptKey, $queue, $turn, $current): void {
-            if (!$current()) {
-                return;
-            }
-            $queue->dequeue();
-            if ($queue->isEmpty()) {
-                unset($this->sessionTurns[$acceptKey]);
-            }
-            try {
-                ($turn->finish)($settled);
-            } finally {
-                if (!$queue->isEmpty()) {
-                    $this->startSessionTurn($acceptKey, $queue);
-                }
-            }
-        };
-        try {
-            ($turn->start)($current, $finish);
-        } catch (Throwable $failure) {
-            $finish(false);
-            throw $failure;
-        }
-    }
+    private array $cartRequests = [];
 
     /**
-     * @param string $acceptKey Original socket connection
-     * @param SessionStateSignalData $frame Original session frame awaiting settlement
-     * @param HandshakeResponseSignalData $identity Handshake identity selected for the frame
-     * @param ?string $cartGroup Desired cart selection
-     * @param bool $guestChecked Whether this turn starts with a fresh guest cart read
-     * @param Closure(string): void $markIdentityChange Records a live socket whose identity was changed by this frame
-     * @param Closure(): bool $current Whether the original frame still owns this turn
-     * @param Closure(?bool): void $finish Releases the turn, with null for a refused identity write
-     * @throws HilosException When the socket row, the operation or its subsequent writes fail
-     */
-    private function compareSessionCart(
-        string $acceptKey, SessionStateSignalData $frame, HandshakeResponseSignalData $identity,
-        ?string $cartGroup, bool $guestChecked, Closure $markIdentityChange, Closure $current, Closure $finish,
-    ): void {
-        $connection = Hilos::$rt->connections[$acceptKey] ?? null;
-        if (!SessionStateRecipients::canApply($frame, $connection?->sessionId)
-            || ($connection === null && $frame->sessionId !== null && !$guestChecked && !SessionStateRecipients::isCurrent($frame))) {
-            $finish(null);
-            return;
-        }
-
-        $identityChanged = $connection !== null && ($connection->userId !== $frame->userId
-            || ($frame->userId === null && $connection->sessionId !== $frame->sessionId));
-
-        $apply = function (bool $reset) use (
-            $acceptKey, $frame, $identity, $cartGroup, $identityChanged, $markIdentityChange, $current, $finish,
-        ): void {
-            try {
-                $this->settleConnection($acceptKey, $frame, $reset);
-            } catch (Throwable $failure) {
-                $finish(null);
-                throw $failure;
-            }
-            if ($identityChanged) {
-                $markIdentityChange($acceptKey);
-            }
-            try {
-                $this->sendHandshakeResponse(
-                    EcommerceShopSignalConstants::HANDSHAKE_RESPONSE, $acceptKey, $identity, $frame,
-                    function (bool $handshakeQueued) use ($acceptKey, $cartGroup, $current, $finish): void {
-                        if (!$current()) {
-                            return;
-                        }
-                        if (!$handshakeQueued || $cartGroup === null) {
-                            $finish($handshakeQueued);
-                            return;
-                        }
-                        try {
-                            GroupMembership::join(
-                                $acceptKey, $cartGroup, $this->getAgentSignalSource(), CartGroup::NAME,
-                                static fn (?ConnectionOrderResult $result) => $finish($result === ConnectionOrderResult::Applied),
-                            );
-                        } catch (Throwable $failure) {
-                            $finish(false);
-                            throw $failure;
-                        }
-                    },
-                );
-            } catch (Throwable $failure) {
-                $finish(false);
-                throw $failure;
-            }
-        };
-        if ($connection === null || $identityChanged) {
-            $apply($identityChanged);
-            return;
-        }
-
-        $generation = $connection->membershipGeneration;
-        $sessionId = $connection->sessionId;
-        $token = $connection->sessionToken;
-        GroupMembership::request(
-            $acceptKey, $this->getAgentSignalSource(),
-            new ConnectionsGroupOperation(ConnectionsOrderKind::CompareGroupFamily, $generation, $cartGroup, family: CartGroup::NAME),
-            static function (?ConnectionOrderResult $result) use (
-                $current, $finish, $apply, $acceptKey, $generation, $frame, $sessionId, $token,
-            ): void {
-                if (!$current()) {
-                    return;
-                }
-                $connection = Hilos::$rt->connections[$acceptKey] ?? null;
-                if ($connection === null || GroupMembership::generation($acceptKey) !== $generation || $connection->userId !== $frame->userId
-                    || $connection->sessionId !== $sessionId || $connection->sessionToken !== $token
-                    || ($result !== ConnectionOrderResult::Same && $result !== ConnectionOrderResult::Empty
-                        && $result !== ConnectionOrderResult::Different)) {
-                    $finish(false);
-                    return;
-                }
-                $apply($result === ConnectionOrderResult::Different);
-            },
-            $current,
-        );
-    }
-
-    /**
-     * @param SessionStateSignalData $frame Session whose guest cart transfer may resume
-     * @throws InvalidArgumentException When the wake signal cannot be named
-     */
-    private function wakeCartTransfer(SessionStateSignalData $frame): void
-    {
-        if ($frame->sessionId !== null) {
-            $this->sendToAgent(
-                EcommerceShopSignalConstants::GUEST_CART_TRANSFER_WAKE,
-                new GuestCartTransferWakeSignalData($frame->sessionId),
-            );
-        }
-    }
-
-    /**
-     * Brings one live connection row to the state the frame states.
+     * Routes the session state frame this agent owns, and wakes the saved guest cart transfer behind it.
      *
-     * A socket the collection does not hold yet is a HANDSHAKE and nothing else: every other
-     * frame names sockets the library read out of this very collection. Each write happens
-     * only where it changes something - a row written is a row synced to every reader of it,
-     * and a frame that merely restates an unchanged session has no business telling the rest
-     * of the node that the connections moved.
-     *
-     * @param string $acceptKey Accept key of the connection being brought up to date
-     * @param SessionStateSignalData $frame What the session is now
-     * @param bool $resetMemberships Whether the previous identity or cart requires the shared cutoff
-     * @throws HilosException On runtime failure
-     * @throws InvalidArgumentException When the runtime sync or group leave cannot be named
-     */
-    private function settleConnection(string $acceptKey, SessionStateSignalData $frame, bool $resetMemberships): void
-    {
-        $connection = Hilos::$rt->connections[$acceptKey] ?? null;
-        if ($connection === null) {
-            Hilos::$rt->connections->actions->register(
-                $acceptKey,
-                $frame->userId,
-                $frame->sessionToken,
-                $frame->sessionId,
-            );
-            return;
-        }
-
-        $sessionChanged = $connection->sessionId !== $frame->sessionId;
-        $repoint = $sessionChanged || $connection->sessionToken !== $frame->sessionToken;
-        $bind = $connection->userId !== $frame->userId || $resetMemberships;
-
-        $apply = static function () use ($acceptKey, $frame, $connection, $repoint, $bind, $resetMemberships): void {
-            if ($repoint) {
-                Hilos::$rt->connections->actions->repointSessionToken($acceptKey, $frame->sessionToken, $frame->sessionId);
-            }
-            if ($bind) {
-                $connection->actions->bindUser($frame->userId, $resetMemberships);
-            }
-        };
-        $transaction = Database::runtimeTransactionLevel();
-        if (!$repoint || !$bind || ($transaction !== null && $transaction->testScope === null)) {
-            $apply();
-            return;
-        }
-
-        // If the generation write is refused, the old session must still be there on retry.
-        Database::transactionStart();
-        try {
-            $apply();
-            Database::transactionCommit();
-        } catch (Throwable $failure) {
-            Database::transactionRollbackSilent();
-            throw $failure;
-        }
-    }
-
-    /**
-     * Hands a browser its rotated-cookie ticket after sign-in, sign-out, remote session
-     * termination or replacement of a dead cookie (HIL-582, HIL-1126).
-     *
-     * Sent from here so that it leaves behind the identity above: receiving the ticket
-     * immediately reconnects its one holder, so the browser must learn its identity first.
-     *
-     * @param SessionStateSignalData $frame Session state that may carry a rotation
-     * @throws InvalidArgumentException When the rotation signal cannot be named
-     */
-    private function handOverRotationTicket(SessionStateSignalData $frame): void
-    {
-        $ticket = $frame->rotationTicket;
-        $acceptKey = $frame->initiatorAcceptKey();
-        if ($ticket === null || $acceptKey === null) {
-            return;
-        }
-
-        $this->sendToUser(
-            HilosSignalConstants::HILOS_SESSION_ROTATE,
-            $acceptKey,
-            new SessionRotateSignalData($ticket),
-        );
-    }
-
-    /**
-     * Asks the owner of the cart the session holds now to tell its group the whole cart.
-     *
-     * The owner sends it, not this agent: the owner is the one writer of the cart's rows, and a
-     * snapshot sent from here would not be ordered against the ones it sends after each change.
-     * The person's agent answers for a signed-in session, the guest carts library for any
-     * other; a frame naming neither a person nor a session row asks nobody.
-     *
-     * @param ?int $userId Signed-in cart owner
-     * @param ?GuestCartSendSignalData $guestCart Guest cart joined by the connections
-     * @throws InvalidArgumentException When the request signal cannot be named
-     */
-    private function askForCart(?int $userId, ?GuestCartSendSignalData $guestCart): void
-    {
-        if ($userId !== null) {
-            $this->sendToAgent(EcommerceShopSignalConstants::ACCOUNT_CART_SEND, new AccountCartSendSignalData($userId));
-        } elseif ($guestCart !== null) {
-            $this->sendToAgent(EcommerceShopSignalConstants::GUEST_CART_SEND, $guestCart);
-        }
-    }
-
-    /**
-     * Routes the session state frame this agent owns.
+     * The transfer is woken whatever became of the frame - applied, waiting for a later tick, refused or
+     * left without a tab: its record is the transfer's own and tells the cart group the cart itself. Only an
+     * opening whose session has moved on wakes nothing: the frame of the session's present state does.
      *
      * @param AgentSignalData $data Agent signal wrapper with the inner payload to dispatch
      * @param string $sender Sender in full - source, then agent type, then index, as {@see SignalSource::describe()} spells it (unused)
@@ -451,7 +111,11 @@ final class EcommerceShopAgent extends AbstractAgent
                     throw new InvalidAgentSignalPayloadException($name, SessionStateSignalData::class, $state);
                 }
 
-                $this->applySessionState($state);
+                try {
+                    $this->applySessionState($state);
+                } finally {
+                    $this->wakeCartTransfer($state);
+                }
                 return;
 
             default:
@@ -459,31 +123,224 @@ final class EcommerceShopAgent extends AbstractAgent
         }
     }
 
-    /**
-     * Unregisters the closed WebSocket connection from runtime presence.
-     *
-     * @param WebSocketCloseSignalDTO $data Closed WebSocket connection
-     * @param string $source Framework signal source identifier (unused)
-     * @param string $name Framework signal name (unused)
-     * @throws HilosException On runtime cleanup failure
-     */
-    public function onSignalConnectionClose(WebSocketCloseSignalDTO $data, string $source, string $name): void
+    /** @return string The shop's handshake response signal name */
+    protected function sessionHandshakeSignalName(): string
     {
-        $queue = $this->sessionTurns[$data->acceptKey] ?? [];
-        unset($this->sessionTurns[$data->acceptKey]);
-        Hilos::$rt->connections[$data->acceptKey]?->actions->unregister();
-        foreach ($queue as $turn) {
-            ($turn->finish)(false);
+        return EcommerceShopSignalConstants::HANDSHAKE_RESPONSE;
+    }
+
+    /**
+     * Asks each cart's owner once for the joins confirmed since the previous tick.
+     *
+     * The owner sends the cart, not this agent: the owner is the one writer of the cart's rows, and a
+     * snapshot sent from here would not be ordered against the ones it sends after each change.
+     *
+     * @throws InvalidArgumentException When a request signal cannot be named
+     */
+    protected function beforeSessionStateTick(): void
+    {
+        foreach ($this->cartRequests as $cartGroup => $cart) {
+            unset($this->cartRequests[$cartGroup]);
+            $this->askForCart($cart);
         }
     }
 
     /**
-     * Retires the session frames owned by this agent instance. The connection rows outlive it
-     * and are reconciled against the master's socket roster when the agent returns.
+     * @param string $acceptKey Closed WebSocket connection
+     * @param ?HilosSessionConnection $connection Last row for the closed browser (unused)
      */
-    public function onStop(): void
+    protected function beforeSessionConnectionUnregister(string $acceptKey, ?HilosSessionConnection $connection): void
     {
-        $this->sessionTurns = [];
+        unset($this->cartComparisons[$acceptKey]);
     }
 
+    /**
+     * Drops the comparisons and cart requests of the stopped instance. The connection rows outlive it
+     * and are reconciled against the master's socket roster when the agent returns.
+     */
+    protected function onSessionConnectionsStop(): void
+    {
+        $this->cartComparisons = [];
+        $this->cartRequests = [];
+    }
+
+    /**
+     * Holds the write of a tab whose person and guest session stay until the socket's node has compared
+     * its cart group with the one the session holds now.
+     *
+     * One request per tab and wanted group: an attempt that finds the same group asked on the row's
+     * generation waits for that answer, and another wanted group asks again and leaves the earlier
+     * answer without a reader. A change of person or of guest session resets the memberships by itself,
+     * so nothing is compared for it, nor for a tab that has no row yet.
+     *
+     * @param ?HilosSessionConnection $connection Live row awaiting the identity write, if present
+     * @param SessionStateSignalData $frame Accepted session state the visit is about to write
+     * @return bool Whether the write needs no comparison or its comparison has been answered
+     * @throws HilosException When the session's cart cannot be read or the comparison cannot be requested
+     */
+    protected function sessionVisitIsReady(?HilosSessionConnection $connection, SessionStateSignalData $frame): bool
+    {
+        if ($connection === null || $connection->userId !== $frame->userId
+            || ($frame->userId === null && $connection->sessionId !== $frame->sessionId)) {
+            return true;
+        }
+
+        $acceptKey = $connection->acceptKey;
+        $cart = $this->cartOf($frame);
+        $cartGroup = $cart === null ? null : self::cartGroupOf($cart);
+        $generation = $connection->membershipGeneration;
+        $comparison = $this->cartComparisons[$acceptKey] ?? null;
+        if ($comparison === null || $comparison->cartGroup !== $cartGroup || $comparison->generation !== $generation) {
+            $comparison = new EcommerceShopCartComparison($cartGroup, $generation);
+            $this->cartComparisons[$acceptKey] = $comparison;
+            GroupMembership::request(
+                $acceptKey, $this->getAgentSignalSource(),
+                new ConnectionsGroupOperation(ConnectionsOrderKind::CompareGroupFamily, $generation, $cartGroup, family: CartGroup::NAME),
+                static function (?ConnectionOrderResult $result) use ($comparison): void {
+                    $comparison->outcome = $result;
+                    $comparison->answered = true;
+                },
+                fn (): bool => ($this->cartComparisons[$acceptKey] ?? null) === $comparison,
+            );
+        }
+
+        return $comparison->answered;
+    }
+
+    /**
+     * @param HilosSessionConnection $connection Live row about to change
+     * @param SessionStateSignalData $frame Accepted session state
+     * @return bool Whether the guest session is replaced or the tab holds another cart than the session does now
+     */
+    protected function resetSessionMemberships(HilosSessionConnection $connection, SessionStateSignalData $frame): bool
+    {
+        return ($frame->userId === null && $connection->sessionId !== $frame->sessionId)
+            || ($this->cartComparisons[$connection->acceptKey] ?? null)?->outcome === ConnectionOrderResult::Different;
+    }
+
+    /**
+     * Forgets the tab's comparison only now: a refused write is attempted again, and still needs its answer.
+     *
+     * @param string $acceptKey Address whose row now carries the frame's identity
+     * @param SessionStateSignalData $frame Accepted session state the visit wrote (unused)
+     */
+    protected function beforeSessionHandshake(string $acceptKey, SessionStateSignalData $frame): void
+    {
+        unset($this->cartComparisons[$acceptKey]);
+    }
+
+    /**
+     * Puts the tab in the group of the cart its session holds now, and notes that cart for its owner
+     * once the socket's node confirms the join. A session that holds no cart joins nothing.
+     *
+     * @param string $acceptKey Address whose handshake was confirmed
+     * @param SessionStateSignalData $frame Accepted session state the visit wrote
+     * @throws HilosException When the session's cart cannot be read
+     * @throws InvalidArgumentException When the join cannot be named
+     */
+    protected function afterSessionHandshake(string $acceptKey, SessionStateSignalData $frame): void
+    {
+        $cart = $this->cartOf($frame);
+        if ($cart === null) {
+            return;
+        }
+
+        $cartGroup = self::cartGroupOf($cart);
+        GroupMembership::join(
+            $acceptKey, $cartGroup, $this->getAgentSignalSource(), CartGroup::NAME,
+            function (?ConnectionOrderResult $result) use ($cartGroup, $cart): void {
+                if ($result === ConnectionOrderResult::Applied) {
+                    $this->cartRequests[$cartGroup] = $cart;
+                }
+            },
+        );
+    }
+
+    /**
+     * A change of rights reaches every tab of the person. Otherwise only the tabs whose identity changed
+     * are decided again: a new tab reads its verdict on its first subscribe.
+     *
+     * @param SessionStateSignalData $frame Session state whose handshakes are confirmed
+     * @param list<string> $applied Addresses with a confirmed handshake for this frame (unused)
+     * @param list<string> $changedComposers Those of them whose existing row changed session or author on this frame
+     * @throws InvalidArgumentException When the announcement cannot be named
+     */
+    protected function reassessSessionPages(SessionStateSignalData $frame, array $applied, array $changedComposers): void
+    {
+        if ($frame->reassessUserPages && $frame->userId !== null) {
+            PageAccessReassessment::forUser($frame->userId);
+        } else {
+            PageAccessReassessment::forConnections($changedComposers);
+        }
+    }
+
+    /**
+     * @param AccountCartSendSignalData|GuestCartSendSignalData $cart Cart of a person or of a guest session
+     * @return string Group its tabs join
+     */
+    private static function cartGroupOf(AccountCartSendSignalData|GuestCartSendSignalData $cart): string
+    {
+        return $cart instanceof AccountCartSendSignalData
+            ? CartGroup::forUser($cart->userId)
+            : CartGroup::forSession($cart->sessionId, $cart->cartEpoch);
+    }
+
+    /**
+     * Names the cart the frame's session holds now: the person's for a signed-in session, the guest
+     * cart of its current epoch for any other. The epoch is read at the call, not carried by the frame.
+     *
+     * @param SessionStateSignalData $frame Session state naming the person or the session row
+     * @return AccountCartSendSignalData|GuestCartSendSignalData|null Request for that cart, or null for a frame
+     *     naming neither a person nor a stored guest session
+     * @throws HilosException When the session row cannot be read
+     */
+    private function cartOf(SessionStateSignalData $frame): AccountCartSendSignalData|GuestCartSendSignalData|null
+    {
+        if ($frame->userId !== null) {
+            return new AccountCartSendSignalData($frame->userId);
+        }
+        if ($frame->sessionId === null) {
+            return null;
+        }
+        $cartEpoch = Hilos::$db->sessions->activeGuestCartEpoch($frame->sessionId, $frame->sessionToken);
+
+        return $cartEpoch === null ? null : new GuestCartSendSignalData($frame->sessionId, $cartEpoch);
+    }
+
+    /**
+     * @param SessionStateSignalData $frame Session whose guest cart transfer may resume
+     * @throws HilosException When the stored session of a tab without a row cannot be read
+     * @throws InvalidArgumentException When the wake signal cannot be named
+     */
+    private function wakeCartTransfer(SessionStateSignalData $frame): void
+    {
+        // An opening whose session moved on before its tab got a row starts no cart work.
+        if ($frame->sessionId === null
+            || (array_any($frame->acceptKeys, static fn (string $key): bool => !isset(Hilos::$rt->connections[$key]))
+                && !SessionStateRecipients::isCurrent($frame))) {
+            return;
+        }
+
+        $this->sendToAgent(
+            EcommerceShopSignalConstants::GUEST_CART_TRANSFER_WAKE,
+            new GuestCartTransferWakeSignalData($frame->sessionId),
+        );
+    }
+
+    /**
+     * Asks the owner of a cart to tell its group the whole cart: the person's agent for an account,
+     * the guest carts library for a guest session.
+     *
+     * @param AccountCartSendSignalData|GuestCartSendSignalData $cart Cart joined by the tabs
+     * @throws InvalidArgumentException When the request signal cannot be named
+     */
+    private function askForCart(AccountCartSendSignalData|GuestCartSendSignalData $cart): void
+    {
+        $this->sendToAgent(
+            $cart instanceof AccountCartSendSignalData
+                ? EcommerceShopSignalConstants::ACCOUNT_CART_SEND
+                : EcommerceShopSignalConstants::GUEST_CART_SEND,
+            $cart,
+        );
+    }
 }

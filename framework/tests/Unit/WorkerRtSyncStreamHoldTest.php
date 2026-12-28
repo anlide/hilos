@@ -119,6 +119,7 @@ use Hilos\Socket\Worker\DTO\WorkerDbSyncClearedMessageDTO;
 use Hilos\Socket\Worker\DTO\WorkerDbSyncCreatedMessageDTO;
 use Hilos\Socket\Worker\DTO\WorkerDbSyncDeletedMessageDTO;
 use Hilos\Socket\Worker\DTO\WorkerDbSyncUpdatedMessageDTO;
+use Hilos\Socket\Worker\DTO\WorkerPageAccessReassessConnectionsMessageDTO;
 use Hilos\Socket\Worker\DTO\WorkerRtSourceReleasedDTO;
 use Hilos\Socket\Worker\DTO\WorkerRtSnapshotRequestDTO;
 use Hilos\Socket\Worker\DTO\WorkerRtStalenessMessageDTO;
@@ -952,6 +953,47 @@ final class WorkerRtSyncStreamHoldTest extends TestCase
         $this->assertSame(['part 0', 'answer accept-2', 'final part 1', 'handshake accept-1', 'ticket accept-1', 'part 0',
             'answer accept-1', 'final part 1'], $manager->client->written(),
             'The response and the ticket behind it leave behind the write\'s last part, the other socket\'s answer at once');
+        $this->assertSame([], $manager->failures);
+    }
+
+    /**
+     * The writing end, an answer whose agent asked for a turn of its own, to a socket nothing holds: the
+     * answer leaves only behind the write's last part and the access re-decision queued before it, and the
+     * socket's next answer behind it. An answer to the same socket that asked for nothing leaves at once
+     * while the socket is still free.
+     */
+    public function testAnAnswerThatAskedForATurnWaitsForTheWriteThoughNothingHoldsItsSocket(): void
+    {
+        $manager = new WorkerRtSyncStreamHoldTestWriter(new RtSyncCreatedSignalData(self::COLLECTION, 'row-1',
+            ['blob' => str_repeat('x', RtSyncStreamFrame::MAX_PART_BYTES)]), 6, [
+            1 => static function (WorkerRtSyncStreamHoldTestWriter $writer): void {
+                $writer->client->answering = false;
+                WorkerRtSyncStreamHoldTestWriter::answerSocket('answer', 'accept-1', new SystemSignalDTO('answer'));
+                PageAccessReassessment::forConnections(['accept-1']);
+                Hilos::$sr->queueGuardedSignal(
+                    new SignalSource(SignalSource::AGENT, WorkerRtSyncStreamHoldTestAgent::AGENT_TYPE),
+                    new SignalType(SignalTypeConstants::WS_USER),
+                    new SignalName('reply'),
+                    new WebSocketSignalData(new SystemSignalDTO('reply'), 'accept-1'),
+                    static fn (): bool => true,
+                    inRtTurn: true,
+                );
+                WorkerRtSyncStreamHoldTestWriter::answerSocket('next', 'accept-1', new SystemSignalDTO('next'));
+            },
+            2 => static function (WorkerRtSyncStreamHoldTestWriter $writer): void {
+                $writer->client->answer();
+            },
+        ]);
+
+        try {
+            $manager->run();
+        } finally {
+            $manager->unbindRtPass();
+        }
+
+        $this->assertSame(['part 0', 'answer accept-1', 'final part 1', WorkerPageAccessReassessConnectionsMessageDTO::class,
+            'reply accept-1', 'next accept-1'], $manager->client->written(),
+            'The answer that asked for a turn leaves behind the write and the re-decision, the one before it at once');
         $this->assertSame([], $manager->failures);
     }
 

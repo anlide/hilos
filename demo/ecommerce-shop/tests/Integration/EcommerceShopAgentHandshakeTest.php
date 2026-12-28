@@ -61,7 +61,6 @@ use Hilos\Core\TruthSource\TruthSourceKeys;
 use Hilos\Database\Entity\Item\User as UserEntity;
 use Hilos\HilosException;
 use Hilos\I18n\I18nTestCommandConstants;
-use Hilos\Runtime\Exception\RtWriteBackpressureException;
 use Hilos\Runtime\Ordinary\RtOrdinaryAdmission;
 use Hilos\Runtime\Ordinary\RtOrdinaryQueue;
 use Hilos\Runtime\Row\RtRowArena;
@@ -87,7 +86,8 @@ use PHPUnit\Framework\Attributes\TestWith;
  * connection row and the handshake response. A visitor gets no account and no name; a
  * session that carries an account binds its socket to that account and says who it is.
  * Every socket is put in the group of the cart it holds now, and the cart's owner is asked
- * to tell it. Membership is read at the socket master and the request at the worker queue.
+ * to tell it on the agent's next tick. Membership is read at the socket master and the request
+ * at the worker queue.
  *
  * Requires the test DB reset (composer run test:db-reset).
  */
@@ -720,6 +720,7 @@ final class EcommerceShopAgentHandshakeTest extends IntegrationTestCase
         $this->handshake($token, $new, consumeReceipts: false);
         $heldJoin = null;
         $hello = null;
+        $reassessments = [];
         while (($signal = Hilos::$sr->takeNextQueuedSignal()) !== null) {
             if ($signal instanceof GroupOperationDispatch) {
                 if ($signal->acceptKey === $existing && $signal->operation->family === CartGroup::NAME) {
@@ -734,10 +735,14 @@ final class EcommerceShopAgentHandshakeTest extends IntegrationTestCase
             } elseif ($signal->data instanceof WebSocketSignalData && $signal->data->targetAcceptKey === $new
                 && $signal->data->data instanceof HandshakeResponseSignalData) {
                 $hello = $signal->data->data;
+            } elseif ($signal->data instanceof PageAccessReassessConnectionsSignalData
+                || $signal->data instanceof PageAccessReassessUserSignalData) {
+                $reassessments[] = $signal;
             } else {
                 self::assertNotSame(EcommerceShopSignalConstants::ACCOUNT_CART_SEND, $signal->signalName->getName());
             }
         }
+        self::assertCount(1, $reassessments, 'The changed socket is decided again without waiting for its cart join');
         self::assertInstanceOf(HandshakeResponseSignalData::class, $hello);
         self::assertSame((int)$admin->id, $hello->selfId);
         self::assertInstanceOf(GroupOperationDispatch::class, $heldJoin);
@@ -746,9 +751,13 @@ final class EcommerceShopAgentHandshakeTest extends IntegrationTestCase
         self::assertSame(CartGroup::forUser((int)$admin->id), $this->socket->router->groupSubscriptionName($new, CartGroup::NAME));
 
         $this->subscribeToPlacement($pages, $new);
-        $firstReplies = $this->fullPageReplyTargets($this->takeSignals());
+        $whileHeld = $this->takeSignals();
+        $firstReplies = $this->fullPageReplyTargets($whileHeld);
         self::assertSame([$new], $firstReplies);
         self::assertSame(DaemonPlacementPage::PAGE, Hilos::$sr->pageSubscription($new)?->page);
+        self::assertCount(1, array_filter(
+            $whileHeld, static fn (SignalDTO $signal): bool => $signal->signalName->getName() === EcommerceShopSignalConstants::ACCOUNT_CART_SEND,
+        ), 'The cart of the new tab is asked for while the existing one still waits to join');
 
         $receipt = $this->socket->apply($heldJoin);
         self::assertSame(ConnectionOrderResult::Applied, $receipt->groupResult);
@@ -758,7 +767,10 @@ final class EcommerceShopAgentHandshakeTest extends IntegrationTestCase
             $signals, static fn (SignalDTO $signal): bool => $signal->signalName->getName() === EcommerceShopSignalConstants::ACCOUNT_CART_SEND,
         ));
 
-        self::assertSame([$new, $existing], [...$firstReplies, ...$this->reassessedPlacementReplies($pages, $signals)]);
+        self::assertSame(
+            [$new, $existing],
+            [...$firstReplies, ...$this->reassessedPlacementReplies($pages, [...$reassessments, ...$signals])],
+        );
     }
 
     /**
@@ -781,6 +793,10 @@ final class EcommerceShopAgentHandshakeTest extends IntegrationTestCase
         $handshake = Hilos::$sr->takeNextQueuedSignal();
         self::assertInstanceOf(SignalDTO::class, $handshake);
         self::assertSame(EcommerceShopSignalConstants::HANDSHAKE_RESPONSE, $handshake->signalName->getName());
+        self::assertSame(
+            EcommerceShopSignalConstants::GUEST_CART_TRANSFER_WAKE,
+            Hilos::$sr->takeNextQueuedSignal()?->signalName->getName(),
+        );
         self::assertNull(Hilos::$sr->takeNextQueuedSignal(), 'The cart join waits for the handshake family receipt.');
         $receipt = $this->socket->apply($export);
         self::assertNotNull($export->complete);
@@ -839,6 +855,7 @@ final class EcommerceShopAgentHandshakeTest extends IntegrationTestCase
 
         $otherJoin = null;
         $sent = [];
+        $wakes = 0;
         while (($signal = Hilos::$sr->takeNextQueuedSignal()) !== null) {
             if ($signal instanceof GroupOperationDispatch && $signal->acceptKey === $other) {
                 self::assertNull($otherJoin);
@@ -852,6 +869,11 @@ final class EcommerceShopAgentHandshakeTest extends IntegrationTestCase
                 $this->socket->cutoff($signal->data);
             } elseif ($signal->data instanceof WebSocketSignalData && $signal->data->targetAcceptKey === $initiator) {
                 $sent[] = $signal->signalName->getName();
+            } elseif ($signal->data instanceof PageAccessReassessConnectionsSignalData) {
+                self::assertSame([$initiator, $other], $signal->data->acceptKeys);
+                $sent[] = $signal->signalName->getName();
+            } elseif ($signal->signalName->getName() === EcommerceShopSignalConstants::GUEST_CART_TRANSFER_WAKE) {
+                $wakes++;
             } else {
                 self::assertNotSame(EcommerceShopSignalConstants::ACCOUNT_CART_SEND, $signal->signalName->getName());
             }
@@ -861,8 +883,10 @@ final class EcommerceShopAgentHandshakeTest extends IntegrationTestCase
         self::assertSame($group, $this->socket->router->groupSubscriptionName($initiator, CartGroup::NAME));
         self::assertNull($this->socket->router->groupSubscriptionName($other, CartGroup::NAME));
         self::assertSame([
-            EcommerceShopSignalConstants::HANDSHAKE_RESPONSE, HilosSignalConstants::HILOS_SESSION_ROTATE, SignalConstants::ACTION_SUCCESS,
+            EcommerceShopSignalConstants::HANDSHAKE_RESPONSE, HilosSignalConstants::HILOS_SESSION_ROTATE,
+            SignalTypeConstants::PAGE_ACCESS_REASSESS_CONNECTIONS, SignalConstants::ACTION_SUCCESS,
         ], $sent);
+        self::assertSame(1, $wakes);
 
         self::assertInstanceOf(GroupOperationDispatch::class, $otherJoin);
         $receipt = $this->socket->apply($otherJoin);
@@ -870,14 +894,10 @@ final class EcommerceShopAgentHandshakeTest extends IntegrationTestCase
         ($otherJoin->complete)($receipt->groupResult, $receipt->groupOperationId);
         ($otherJoin->complete)($receipt->groupResult, $receipt->groupOperationId);
         self::assertSame($group, $this->socket->router->groupSubscriptionName($other, CartGroup::NAME));
-        $signals = $this->takeSignals();
-        $names = array_map(static fn (SignalDTO $signal): string => $signal->signalName->getName(), $signals);
-        self::assertSame([
-            SignalTypeConstants::PAGE_ACCESS_REASSESS_CONNECTIONS, EcommerceShopSignalConstants::ACCOUNT_CART_SEND,
-            EcommerceShopSignalConstants::GUEST_CART_TRANSFER_WAKE,
-        ], $names);
-        self::assertInstanceOf(PageAccessReassessConnectionsSignalData::class, $signals[0]->data);
-        self::assertSame([$initiator, $other], $signals[0]->data->acceptKeys);
+        self::assertSame(
+            [EcommerceShopSignalConstants::ACCOUNT_CART_SEND],
+            array_map(static fn (SignalDTO $signal): string => $signal->signalName->getName(), $this->takeSignals()),
+        );
     }
 
     /**
@@ -1033,21 +1053,40 @@ final class EcommerceShopAgentHandshakeTest extends IntegrationTestCase
         $frame = new SessionStateSignalData($replacement->token, $replacement->id, null, [$acceptKey], rotationTicket: 'replacement-ticket');
         $this->drainSignals();
 
-        RtOrdinaryAdmission::bindSourceQueue(new RtOrdinaryQueue(RtRowArena::process(), maxOperations: 1));
+        $queue = new RtOrdinaryQueue(RtRowArena::process(), maxOperations: 1);
+        RtOrdinaryAdmission::bindSourceQueue($queue);
+        $held = $queue->reserve(1);
         try {
-            $this->sessionState($frame);
-            self::fail('the worker has room for only the first of the two runtime writes');
-        } catch (RtWriteBackpressureException) {
+            // The worker has no room for the identity write: the frame waits at the owner of the rows.
+            $this->sessionState($frame, consumeReceipts: false);
             self::assertSame($sessionId, $connection->sessionId);
             self::assertSame($token, $connection->sessionToken);
             self::assertSame(0, $connection->membershipGeneration);
             self::assertSame($otherGroup, $this->socket->router->groupSubscriptionName($acceptKey, $otherGroup));
+            self::assertSame(
+                EcommerceShopSignalConstants::GUEST_CART_TRANSFER_WAKE,
+                Hilos::$sr->getNextQueuedSignal()?->signalName->getName(),
+            );
             self::assertNull(Hilos::$sr->getNextQueuedSignal());
         } finally {
+            $queue->cancel($held);
             RtOrdinaryAdmission::reset();
         }
 
-        $this->sessionState($frame);
+        $finished = [];
+        foreach ($this->takeSignals() as $signal) {
+            $name = $signal->signalName->getName();
+            if ($signal instanceof GroupOperationDispatch ? $signal->operation->family === CartGroup::NAME : in_array($name, [
+                EcommerceShopSignalConstants::HANDSHAKE_RESPONSE, HilosSignalConstants::HILOS_SESSION_ROTATE,
+                EcommerceShopSignalConstants::GUEST_CART_SEND,
+            ], true)) {
+                $finished[] = $name;
+            }
+        }
+        self::assertSame([
+            EcommerceShopSignalConstants::HANDSHAKE_RESPONSE, SignalTypeConstants::GROUP_OPERATION,
+            HilosSignalConstants::HILOS_SESSION_ROTATE, EcommerceShopSignalConstants::GUEST_CART_SEND,
+        ], $finished);
         self::assertSame($replacement->id, $connection->sessionId);
         self::assertSame(1, $connection->membershipGeneration);
         self::assertNull($this->socket->router->groupSubscriptionName($acceptKey, $otherGroup));
@@ -1140,23 +1179,179 @@ final class EcommerceShopAgentHandshakeTest extends IntegrationTestCase
 
         Database::sqlRun('UPDATE hilos_session SET cart_epoch = 2 WHERE id = ?', [$sessionId]);
         $this->sessionState($frame, consumeReceipts: false);
-        self::assertNull(Hilos::$sr->takeNextQueuedSignal());
+        $latest = null;
+        while (($signal = Hilos::$sr->takeNextQueuedSignal()) !== null) {
+            if ($signal instanceof GroupOperationDispatch) {
+                self::assertNull($latest, 'The cart the session holds now is compared once');
+                $latest = $signal;
+            } else {
+                self::assertSame(EcommerceShopSignalConstants::GUEST_CART_TRANSFER_WAKE, $signal->signalName->getName());
+            }
+        }
+        self::assertInstanceOf(GroupOperationDispatch::class, $latest);
+        self::assertSame(ConnectionsOrderKind::CompareGroupFamily, $latest->operation->kind);
+        self::assertSame(CartGroup::forSession($sessionId, 2), $latest->operation->group);
+        self::assertSame([false, true], [($compare->current)(), ($latest->current)()]);
         self::assertSame(0, $connection->membershipGeneration);
 
         ($compare->complete)($oldReceipt->groupResult, $oldReceipt->groupOperationId);
+        $this->agent->onTick();
+        self::assertNull(Hilos::$sr->takeNextQueuedSignal(), 'The answer about the earlier cart reaches no visit');
+        self::assertSame(0, $connection->membershipGeneration);
+
+        $receipt = $this->socket->apply($latest);
+        self::assertSame(ConnectionOrderResult::Different, $receipt->groupResult);
+        ($latest->complete)($receipt->groupResult, $receipt->groupOperationId);
+        self::assertEquals(
+            [[EcommerceShopSignalConstants::GUEST_CART_SEND, new GuestCartSendSignalData($sessionId, 2)]],
+            $this->cartAsks(),
+        );
         self::assertSame(1, $connection->membershipGeneration);
-        $asks = $this->cartAsks();
-        self::assertEquals([
-            [EcommerceShopSignalConstants::GUEST_CART_SEND, new GuestCartSendSignalData($sessionId, 1)],
-            [EcommerceShopSignalConstants::GUEST_CART_SEND, new GuestCartSendSignalData($sessionId, 2)],
-        ], $asks);
-        self::assertSame(2, $connection->membershipGeneration);
+        self::assertFalse(($latest->current)(), 'The visit took its comparison with it');
 
         ($compare->complete)($oldReceipt->groupResult, $oldReceipt->groupOperationId);
-        self::assertNull(Hilos::$sr->takeNextQueuedSignal(), 'The late result cannot queue another greeting, join or cart read');
-        self::assertSame([], $this->cartAsks());
-        self::assertSame(2, $connection->membershipGeneration);
+        ($latest->complete)($receipt->groupResult, $receipt->groupOperationId);
+        self::assertSame([], $this->takeSignals(), 'A late result cannot queue another greeting, join or cart read');
+        self::assertSame(1, $connection->membershipGeneration);
         self::assertSame(CartGroup::forSession($sessionId, 2), $this->socket->router->groupSubscriptionName($acceptKey, CartGroup::NAME));
+    }
+
+    public function testAComparisonAnsweredForAnEarlierGenerationIsAskedAgain(): void
+    {
+        $acceptKey = 'ecommerce-shop-earlier-generation-ak';
+        $token = RandomHelper::hex(16);
+        $this->handshake($token, $acceptKey);
+        $this->drainSignals();
+        $connection = Hilos::$rt->connections[$acceptKey];
+        $sessionId = $connection->sessionId;
+        self::assertNotNull($sessionId);
+
+        Database::sqlRun('UPDATE hilos_session SET cart_epoch = 1 WHERE id = ?', [$sessionId]);
+        $this->sessionState(new SessionStateSignalData($token, $sessionId, null, [$acceptKey]), consumeReceipts: false);
+        $earlier = Hilos::$sr->takeNextQueuedSignal();
+        self::assertInstanceOf(GroupOperationDispatch::class, $earlier);
+        $receipt = $this->socket->apply($earlier);
+        self::assertSame(ConnectionOrderResult::Different, $receipt->groupResult);
+
+        // Another write ends the tab's memberships before the answer is read.
+        $connection->actions->applySessionIdentity($sessionId, null, $token, resetMemberships: true);
+        ($earlier->complete)($receipt->groupResult, $receipt->groupOperationId);
+        $this->drainSignals();
+
+        self::assertSame(1, $connection->membershipGeneration, 'The answer about the ended memberships resets nothing');
+        self::assertSame(CartGroup::forSession($sessionId, 1), $this->socket->router->groupSubscriptionName($acceptKey, CartGroup::NAME));
+    }
+
+    /** Without an answer the tab keeps its memberships, is greeted and joins its cart; nobody compares again. */
+    public function testAComparisonTheSocketsNodeDoesNotAnswerKeepsMembershipsAndIsNotAskedAgain(): void
+    {
+        $acceptKey = 'ecommerce-shop-unanswered-comparison-ak';
+        $token = RandomHelper::hex(16);
+        $this->handshake($token, $acceptKey);
+        $otherGroup = 'unanswered-comparison-fixture';
+        GroupMembership::join($acceptKey, $otherGroup, $this->agent->getAgentSignalSource());
+        $this->drainSignals();
+        $connection = Hilos::$rt->connections[$acceptKey];
+        $sessionId = $connection->sessionId;
+        self::assertNotNull($sessionId);
+
+        $this->sessionState(new SessionStateSignalData($token, $sessionId, null, [$acceptKey]), consumeReceipts: false);
+        $comparison = Hilos::$sr->takeNextQueuedSignal();
+        self::assertInstanceOf(GroupOperationDispatch::class, $comparison);
+        self::assertSame(ConnectionsOrderKind::CompareGroupFamily, $comparison->operation->kind);
+        self::assertNotNull($comparison->complete);
+        ($comparison->complete)(null, null);
+
+        $greetings = 0;
+        $cartOperations = [];
+        foreach ($this->takeSignals() as $signal) {
+            self::assertNotInstanceOf(GroupLeaveAllSignalData::class, $signal->data);
+            if ($signal->signalName->getName() === EcommerceShopSignalConstants::HANDSHAKE_RESPONSE) {
+                self::assertInstanceOf(WebSocketSignalData::class, $signal->data);
+                self::assertSame($acceptKey, $signal->data->targetAcceptKey);
+                $greetings++;
+            } elseif ($signal instanceof GroupOperationDispatch && $signal->operation->family === CartGroup::NAME) {
+                $cartOperations[] = [$signal->operation->kind, $signal->operation->group];
+            }
+        }
+        self::assertSame(1, $greetings);
+        self::assertSame([[ConnectionsOrderKind::JoinGroup, CartGroup::forSession($sessionId, 0)]], $cartOperations);
+        self::assertSame(0, $connection->membershipGeneration);
+        self::assertSame($otherGroup, $this->socket->router->groupSubscriptionName($acceptKey, $otherGroup));
+    }
+
+    public function testAJoinTheSocketsNodeDoesNotApplyAsksNobody(): void
+    {
+        $acceptKey = 'ecommerce-shop-cart-gone-ak';
+        $token = RandomHelper::hex(16);
+        $session = Hilos::$db->sessions->actions->createAnonymous($token);
+        $userId = (int)Hilos::$db->users->actions->registerAdmin()->id;
+        $session->actions->bindUser($userId);
+
+        // The socket's node holds no such socket: the row is registered and its join finds nothing to join.
+        $this->agent->onSignalAgent(
+            new AgentSignalData(new SessionStateSignalData($token, $session->id, $userId, [$acceptKey])),
+            '',
+            HilosSignalConstants::HILOS_SESSION_STATE,
+        );
+        $results = [];
+        while (($signal = Hilos::$sr->takeNextQueuedSignal()) !== null) {
+            if ($signal instanceof GroupOperationDispatch && $signal->operation->family === CartGroup::NAME) {
+                $receipt = $this->socket->apply($signal);
+                ($signal->complete)($receipt->groupResult, $receipt->groupOperationId);
+                $results[] = [$signal->operation->kind, $signal->operation->group, $receipt->groupResult];
+            }
+        }
+
+        self::assertSame([[ConnectionsOrderKind::JoinGroup, CartGroup::forUser($userId), ConnectionOrderResult::Absent]], $results);
+        self::assertSame([], $this->cartAsks());
+    }
+
+    public function testAHandshakeTheSocketsNodeDoesNotAnswerJoinsNoCart(): void
+    {
+        $acceptKey = 'ecommerce-shop-cart-unanswered-ak';
+        $this->handshake(RandomHelper::hex(16), $acceptKey, consumeReceipts: false);
+        self::assertNotNull(Hilos::$rt->connections[$acceptKey]?->sessionId);
+
+        while (($export = Hilos::$sr->takeNextQueuedSignal()) !== null && !$export instanceof GroupOperationDispatch) {
+            self::assertNotSame(EcommerceShopSignalConstants::HANDSHAKE_RESPONSE, $export->signalName->getName());
+        }
+        self::assertInstanceOf(GroupOperationDispatch::class, $export);
+        self::assertSame(ConnectionsOrderKind::LeaveGroupFamily, $export->operation->kind);
+        self::assertNotNull($export->complete);
+        ($export->complete)(null, null);
+
+        foreach ($this->takeSignals() as $signal) {
+            self::assertNotInstanceOf(GroupOperationDispatch::class, $signal);
+            self::assertNotSame(EcommerceShopSignalConstants::GUEST_CART_SEND, $signal->signalName->getName());
+        }
+        self::assertNull($this->socket->router->groupSubscriptionName($acceptKey, CartGroup::NAME));
+    }
+
+    public function testStoppingTheAgentDropsItsComparisonsAndCartRequests(): void
+    {
+        $waiting = 'ecommerce-shop-stop-waiting-ak';
+        $joined = 'ecommerce-shop-stop-joined-ak';
+        $token = RandomHelper::hex(16);
+        $this->handshake($token, $waiting);
+        $this->drainSignals();
+        $sessionId = Hilos::$rt->connections[$waiting]?->sessionId;
+        self::assertNotNull($sessionId);
+
+        // One tab's join is confirmed and its cart not yet asked for; the other waits for its comparison.
+        $this->handshake(RandomHelper::hex(16), $joined, consumeReceipts: false);
+        $this->socket->drain();
+        self::assertNotNull($this->socket->router->groupSubscriptionName($joined, CartGroup::NAME));
+        $this->sessionState(new SessionStateSignalData($token, $sessionId, null, [$waiting]), consumeReceipts: false);
+        $comparison = Hilos::$sr->takeNextQueuedSignal();
+        self::assertInstanceOf(GroupOperationDispatch::class, $comparison);
+        self::assertSame(ConnectionsOrderKind::CompareGroupFamily, $comparison->operation->kind);
+        self::assertTrue(($comparison->current)());
+
+        $this->agent->onStop();
+
+        self::assertFalse(($comparison->current)());
+        self::assertSame([], $this->cartAsks());
     }
 
     /**
@@ -1173,23 +1368,23 @@ final class EcommerceShopAgentHandshakeTest extends IntegrationTestCase
         self::assertSame([], $this->cartAsks());
     }
 
-    public function testADelayedGuestAnswerLeavesTheSessionInstalledByThePreviousTurnInPlace(): void
+    public function testADelayedGuestAnswerLeavesTheSessionInstalledByThePreviousFrameInPlace(): void
     {
         $acceptKey = 'queued-guest-tab';
         $guest = new SessionStateSignalData(RandomHelper::hex(16), null, null, [$acceptKey]);
-        $this->sessionState($guest, consumeReceipts: false);
+        $this->sessionState($guest);
         $connection = Hilos::$rt->connections[$acceptKey];
         self::assertNotNull($connection);
         self::assertNull($connection->sessionId);
 
-        // The guest handshake is waiting for its receipt, so the two subsequent frames wait behind it.
         $confirmed = Hilos::$db->sessions->actions->createAnonymous(RandomHelper::hex(16));
         $this->sessionState(
             new SessionStateSignalData($confirmed->token, $confirmed->id, null, [$acceptKey]),
             consumeReceipts: false,
         );
+        self::assertSame($confirmed->id, $connection->sessionId);
         $this->sessionState($guest, consumeReceipts: false);
-        self::assertNull($connection->sessionId, 'Both frames are queued before the confirmed session is installed');
+        self::assertSame($confirmed->id, $connection->sessionId, 'The delayed guest answer finds the session installed');
 
         $handshakes = array_filter(
             $this->takeSignals(),
@@ -1334,14 +1529,42 @@ final class EcommerceShopAgentHandshakeTest extends IntegrationTestCase
         }
         $this->agent->onSignalAgent(new AgentSignalData($frame), '', HilosSignalConstants::HILOS_SESSION_STATE);
         if ($consumeReceipts) {
-            array_push($this->signals, ...$this->socket->drain());
+            $this->settle();
+        }
+    }
+
+    /**
+     * Runs the worker queue to its end in passes, the way a worker does: the agent ticks, everything the
+     * pass queued leaves together, and the socket master's receipts for it come back before the next tick.
+     */
+    private function settle(): void
+    {
+        while (true) {
+            $this->agent->onTick();
+            $pass = [];
+            while (($signal = Hilos::$sr->takeNextQueuedSignal()) !== null) {
+                $pass[] = $signal;
+            }
+            if ($pass === []) {
+                return;
+            }
+            foreach ($pass as $signal) {
+                $this->signals[] = $signal;
+                if ($signal instanceof GroupOperationDispatch) {
+                    $receipt = $this->socket->apply($signal);
+                    $signal->complete?->__invoke($receipt->groupResult, $receipt->groupOperationId);
+                } elseif ($signal->data instanceof GroupLeaveAllSignalData) {
+                    $this->socket->cutoff($signal->data);
+                }
+            }
         }
     }
 
     /** @return list<SignalDTO> Application signals and the group operations that ordered them */
     private function takeSignals(): array
     {
-        $signals = [...$this->signals, ...$this->socket->drain()];
+        $this->settle();
+        $signals = $this->signals;
         $this->signals = [];
         return $signals;
     }
@@ -1365,7 +1588,7 @@ final class EcommerceShopAgentHandshakeTest extends IntegrationTestCase
     }
 
     /**
-     * Drains the queue and returns the asks the connections agent sent to the carts' owners, in order.
+     * Runs the queue to its end and returns the asks the connections agent sent to the carts' owners, in order.
      *
      * @return list<array{string, SignalDataInterface}> Each ask's signal name and payload
      */
@@ -1404,7 +1627,7 @@ final class EcommerceShopAgentHandshakeTest extends IntegrationTestCase
             sessionToken: $sessionToken,
         ));
         if ($consumeReceipts) {
-            array_push($this->signals, ...$this->socket->drain());
+            $this->settle();
         }
     }
 }

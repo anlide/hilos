@@ -182,8 +182,7 @@ final class ProductViewersTest extends ProductViewersEnvironment
         self::assertSame(1, $this->aggregate());
 
         // The total stays at one. Only the departed identity's own tab sees one other viewer.
-        $this->asConnectionOwner(static fn () => Hilos::$rt->connections->actions->repointSessionToken(self::SECOND, 'waiting', null));
-        $this->asConnectionOwner(static fn () => Hilos::$rt->connections[self::SECOND]->actions->bindUser(null));
+        $this->asConnectionOwner(static fn () => Hilos::$rt->connections[self::SECOND]->actions->applySessionIdentity(null, null, 'waiting'));
         $this->deliverUserBinding(self::SECOND, null, $firstUser);
         $this->assertReplies([self::SECOND => [1, false]]);
         self::assertSame(1, $this->aggregate());

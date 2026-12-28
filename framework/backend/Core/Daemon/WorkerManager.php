@@ -2567,7 +2567,10 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
      * well, so the master never reads an agent restarted here as started ahead of its old instance's
      * stop; and an answer to a socket whose handshake response waits goes behind that response, so the
      * browser never reads the rotation ticket or the answer to its sign-in ahead of who it is
-     * ({@see self::orderKeyOf()}). Every other frame is written at once, as on a peer link ({@see PeerLink::sendFrame()}):
+     * ({@see self::orderKeyOf()}). An answer whose producer asked for a turn of its own
+     * ({@see SignalRouter::leavesInRtTurn()}) waits also when its socket is free, and the next answers to
+     * that socket wait behind it ({@see self::deferSocketSignal()}).
+     * Every other frame is written at once, as on a peer link ({@see PeerLink::sendFrame()}):
      * the other lifecycle reports, HTTP replies, the other answers to browsers and the control frames.
      * Behind a tail of one agent's writes they waited for seconds, and a node's protected-mode entry
      * with them (HIL-2056). The stream's own frames do not come here. A worker leaving writes the
@@ -2690,8 +2693,8 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
      * Names what a frame of this worker keeps its order with while a frame naming the same waits for its
      * turn ({@see self::sendToDaemon()}): the agent whose start or stop it reports
      * ({@see self::lifecycleAgentIdOf()}), or the socket an answer to one browser is addressed to - the
-     * response to its handshake, and the rotation ticket, the answer to its sign-in and whatever else the
-     * agent sends that socket behind it.
+     * response to its handshake or an answer that asked for a turn of its own
+     * ({@see SignalRouter::leavesInRtTurn()}), and whatever else is sent to that socket behind it.
      *
      * @param WorkerDTO|array<string, mixed> $message Frame to write, as a DTO or a message array
      * @return ?string What the frame keeps its order with, or null when no order key applies
@@ -7335,7 +7338,7 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
             ) {
                 $orderKey = self::ORDER_OF_SOCKET . $signal->data->targetAcceptKey;
                 $deferredTurn = $this->rtSyncStream !== null
-                    && isset($this->waitingInTurn[$orderKey])
+                    && (isset($this->waitingInTurn[$orderKey]) || $router->leavesInRtTurn($signal))
                     && !($signal->data->data instanceof HandshakeResponseSignalData);
             }
             if ($deferredTurn) {
@@ -7639,14 +7642,17 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
     }
 
     /**
-     * Defers a socket-addressed browser signal behind the RT stream turn already holding that socket.
+     * Gives a socket-addressed browser signal its turn in the RT stream: behind the turn already holding
+     * that socket, or, when its producer asked for one ({@see SignalRouter::leavesInRtTurn()}), behind the
+     * writes streamed before it. The socket's next answers wait behind it. With nothing ahead, the frame
+     * is written at once.
      *
      * A page answer attempt takes one outgoing turn for its entire frame sequence so its
      * decision, consequences, and FIFO frames run atomically when the turn arrives.
      *
      * @param SignalRouter $router Router that owns the signal and its page answer state
-     * @param SignalDTO $signal Dequeued WS_USER signal addressed to a socket waiting in turn
-     * @param string $orderKey Socket order key holding this signal in turn
+     * @param SignalDTO $signal Dequeued WS_USER signal whose socket waits in turn, or which asked for a turn itself
+     * @param string $orderKey Socket order key this signal waits under
      * @throws InvalidFormatException When a probed envelope has invalid assignment fields
      */
     private function deferSocketSignal(SignalRouter $router, SignalDTO $signal, string $orderKey): void

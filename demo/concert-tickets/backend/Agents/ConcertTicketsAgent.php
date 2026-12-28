@@ -7,24 +7,19 @@ namespace Demo\ConcertTickets\Agents;
 use Demo\ConcertTickets\Agents\Hilos\SessionsLibraryAgent;
 use Demo\ConcertTickets\Constants\AgentType;
 use Demo\ConcertTickets\Constants\ConcertTicketsSignalConstants;
-use Demo\ConcertTickets\Hilos;
 use Demo\ConcertTickets\Runtime\View\Context\ConcertTicketsRtContext;
-use Hilos\Auth\Session\DTO\SessionRotateSignalData;
+use Hilos\Auth\Session\AbstractSessionConnectionsAgent;
 use Hilos\Auth\Session\DTO\SessionStateSignalData;
-use Hilos\Auth\Session\SessionStateRecipients;
 use Hilos\Constants\CliCommands;
 use Hilos\Constants\HilosSignalConstants;
-use Hilos\Core\Agent\AbstractAgent;
 use Hilos\Core\Agent\Exception\AgentUnknownSignalException;
 use Hilos\Core\Agent\Exception\InvalidAgentSignalPayloadException;
 use Hilos\Core\Exception\InvalidArgumentException;
-use LogicException as NativeLogicException;
-use Hilos\Core\Page\PageAccessReassessment;
 use Hilos\Core\Router\AgentSignalData;
 use Hilos\Core\Router\SignalSource;
 use Hilos\Core\TruthSource\TruthSourceOperation;
 use Hilos\HilosException;
-use Hilos\Socket\WebSocket\DTO\WebSocketCloseSignalDTO;
+use LogicException as NativeLogicException;
 
 /**
  * Monopolistic concert-tickets worker that owns the main page subscription and the
@@ -36,8 +31,11 @@ use Hilos\Socket\WebSocket\DTO\WebSocketCloseSignalDTO;
  * an anonymous session and stays nameless - the demo keeps no guest table and sends no guest
  * identity; an account is created by signing up or minted by {@see CliCommands::ADMIN_CREATE}.
  * The name the home page shows is the session's own, so this agent holds no person rows.
+ *
+ * The frame is applied by the framework's connection owner ({@see AbstractSessionConnectionsAgent}):
+ * the row, the handshake and what follows it are its work, and this demo adds nothing of its own.
  */
-final class ConcertTicketsAgent extends AbstractAgent
+final class ConcertTicketsAgent extends AbstractSessionConnectionsAgent
 {
     /** @var array<string, list<TruthSourceOperation>> Who is on the wire */
     public const array OWNS_RT = [ConcertTicketsRtContext::connections => TruthSourceOperation::BY_KIND];
@@ -83,142 +81,9 @@ final class ConcertTicketsAgent extends AbstractAgent
         }
     }
 
-    /**
-     * Unregisters the closed WebSocket connection from runtime presence.
-     *
-     * @param WebSocketCloseSignalDTO $data Closed WebSocket connection
-     * @param string $source Framework signal source identifier (unused)
-     * @param string $name Framework signal name (unused)
-     * @throws HilosException On runtime cleanup failure
-     */
-    public function onSignalConnectionClose(WebSocketCloseSignalDTO $data, string $source, string $name): void
+    /** @return string This demo's handshake response signal name */
+    protected function sessionHandshakeSignalName(): string
     {
-        Hilos::$rt->connections[$data->acceptKey]?->actions->unregister();
-    }
-
-    /**
-     * Nothing to clean up on shutdown: this agent owns no runtime state of its own.
-     *
-     * It used to empty the connections here, and that was the defect (HIL-664): who is on the
-     * wire is the truth of the node holding the sockets, not of the agent, and a stop closes no
-     * socket. The rows outlive the agent now, and the sockets that died while it was down are
-     * struck against the master's roster when it comes back.
-     */
-    public function onStop(): void
-    {
-    }
-
-
-    /**
-     * Says out loud what the sessions library concluded about one session (HIL-710).
-     *
-     * The project half of the seam, and the ONE handler behind every ending a session can
-     * reach here: a handshake, and the operator's admin:create binding an account to a live
-     * browser. It replaces what used to be four hooks of the session-host trait
-     * (`onSignalHandshake`, `bindConnectionUser`, `markConnectionAck` and the response signal
-     * name), and it can be one handler precisely because the library states the session's
-     * whole state rather than the change it made.
-     *
-     * THE ORDER IS THE MECHANISM: the connection rows are written first, so that everything
-     * read against them - the page re-decision above all - sees who the socket belongs to
-     * now; the identity follows, stamped by the framework with the server clock; and the
-     * action that was waiting is answered last, behind the identity it announces (HIL-622).
-     *
-     * @param SessionStateSignalData $frame What the session is now, and whom to answer
-     * @throws InvalidArgumentException When a signal of the answer cannot be named
-     * @throws HilosException On database or runtime failure
-     */
-    private function applySessionState(SessionStateSignalData $frame): void
-    {
-        $acceptKeys = SessionStateRecipients::beginProjectDelivery($this, $frame, Hilos::$rt->connections);
-        if ($acceptKeys === []) {
-            return;
-        }
-
-        $userId = $frame->userId;
-        // All recipients of a frame share its handshake identity.
-        $identity = $this->handshakeIdentity($frame);
-
-        foreach ($acceptKeys as $acceptKey) {
-            $this->settleConnection($acceptKey, $frame);
-            $this->sendHandshakeResponse(ConcertTicketsSignalConstants::HANDSHAKE_RESPONSE, $acceptKey, $identity, $frame);
-        }
-
-        $this->handOverRotationTicket($frame);
-
-        // Whatever page these browsers had open was answered for whoever they were a moment
-        // ago (HIL-652). A bind can ask by user, because the identity has just appeared; a
-        // sign-out has to ask by connection, because the identity it would ask under is the
-        // one being erased.
-        if ($userId !== null) {
-            PageAccessReassessment::forUser($userId);
-        } else {
-            PageAccessReassessment::forConnections($frame->acceptKeys);
-        }
-
-        SessionStateRecipients::answerAction($this, $frame);
-    }
-
-    /**
-     * Brings one live connection row to the state the frame states.
-     *
-     * A socket the collection does not hold yet is a HANDSHAKE and nothing else: every other
-     * frame names sockets the library read out of this very collection. Each write happens
-     * only where it changes something - a row written is a row synced to every reader of it,
-     * and a frame that merely restates an unchanged session has no business telling the rest
-     * of the node that the connections moved.
-     *
-     * @param string $acceptKey Accept key of the connection being brought up to date
-     * @param SessionStateSignalData $frame What the session is now
-     * @throws HilosException On runtime failure
-     * @throws InvalidArgumentException When the queued runtime-sync signal cannot be named
-     */
-    private function settleConnection(string $acceptKey, SessionStateSignalData $frame): void
-    {
-        $connection = Hilos::$rt->connections[$acceptKey] ?? null;
-        if ($connection === null) {
-            Hilos::$rt->connections->actions->register(
-                $acceptKey,
-                $frame->userId,
-                $frame->sessionToken,
-                $frame->sessionId,
-            );
-        } else {
-            if ($connection->sessionToken !== $frame->sessionToken || $connection->sessionId !== $frame->sessionId) {
-                Hilos::$rt->connections->actions->repointSessionToken(
-                    $acceptKey,
-                    $frame->sessionToken,
-                    $frame->sessionId,
-                );
-            }
-            if ($connection->userId !== $frame->userId) {
-                $connection->actions->bindUser($frame->userId);
-            }
-        }
-    }
-
-    /**
-     * Hands a browser its rotated-cookie ticket after sign-in, sign-out, remote session
-     * termination or replacement of a dead cookie (HIL-582, HIL-1126).
-     *
-     * Sent from here so that it leaves behind the identity above: receiving the ticket
-     * immediately reconnects its one holder, so the browser must learn its identity first.
-     *
-     * @param SessionStateSignalData $frame Session state that may carry a rotation
-     * @throws InvalidArgumentException When the rotation signal cannot be named
-     */
-    private function handOverRotationTicket(SessionStateSignalData $frame): void
-    {
-        $ticket = $frame->rotationTicket;
-        $acceptKey = $frame->initiatorAcceptKey();
-        if ($ticket === null || $acceptKey === null) {
-            return;
-        }
-
-        $this->sendToUser(
-            HilosSignalConstants::HILOS_SESSION_ROTATE,
-            $acceptKey,
-            new SessionRotateSignalData($ticket),
-        );
+        return ConcertTicketsSignalConstants::HANDSHAKE_RESPONSE;
     }
 }

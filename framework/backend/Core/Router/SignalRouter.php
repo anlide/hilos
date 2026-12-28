@@ -297,6 +297,9 @@ class SignalRouter
     /** @var WeakMap<SignalDTO, (Closure(): bool)|DeferredGroupSocketReplies> Authority of locally queued effects */
     private WeakMap $signalGuards;
 
+    /** @var WeakMap<SignalDTO, true> Locally queued effects that take a turn of their own behind the worker's RT writes */
+    private WeakMap $rtTurnSignals;
+
     /** @var WeakMap<SignalDTO, PageAnswerAttempt> Attempt whose consequences wait for this queued main frame to leave */
     private WeakMap $pageAnswerExits;
 
@@ -367,6 +370,7 @@ class SignalRouter
         $this->workerReceipts = new WeakMap();
         $this->waitingReaders = new WeakMap();
         $this->signalGuards = new WeakMap();
+        $this->rtTurnSignals = new WeakMap();
         $this->pageAnswerExits = new WeakMap();
         $this->pageAnswerCompanions = new WeakMap();
         $this->standalonePageResponses = new WeakMap();
@@ -793,6 +797,7 @@ class SignalRouter
      * @param ?PageSubscription $tableRegistration Original page registration of an addressed table frame
      * @param ?PageSubscriptionContext $standalonePageResponse Address of a full response outside an attempt
      * @param ?DeferredGroupSocketReplies $groupReplies Exact family receipt of the handshake being queued
+     * @param bool $inRtTurn Whether the frame takes a turn of its own behind the RT writes streamed before it
      * @throws InvalidArgumentException When the signal name is empty
      */
     private function enqueueSignal(
@@ -806,6 +811,7 @@ class SignalRouter
         ?PageSubscription $tableRegistration = null,
         ?PageSubscriptionContext $standalonePageResponse = null,
         ?DeferredGroupSocketReplies $groupReplies = null,
+        bool $inRtTurn = false,
     ): void {
         $commandAttemptId = match ($signalType->getType()) {
             SignalTypeConstants::COMMAND_REQUEST => $signalData instanceof CommandRequestDTO ? $signalData->commandAttemptId : null,
@@ -927,6 +933,9 @@ class SignalRouter
             $localSend = $this->numberAgentSend($signal, $localSender, $localSendId);
         }
         $queued = $this->enqueueEnvelope($signal, $localSend, $current ?? $groupReplies);
+        if ($inRtTurn) {
+            $this->rtTurnSignals[$queued] = true;
+        }
         if ($attempt !== null && $attemptOutcome !== null) {
             $this->acceptPageAnswerFrame($attempt, $attemptOutcome, $queued);
         } elseif ($companionAttempt !== null) {
@@ -1392,6 +1401,8 @@ class SignalRouter
      * @param SignalDataInterface $data Signal payload
      * @param Closure(): bool $current Whether the effect is still authorized at delivery
      * @param ?PageSubscription $tableRegistration Original page registration of an addressed table frame
+     * @param bool $inRtTurn Whether an answer to one socket leaves the worker behind the RT writes streamed before it,
+     *        and behind the frames waiting for those writes, also when nothing holds the socket itself
      * @throws InvalidArgumentException When the signal name is empty
      */
     public function queueGuardedSignal(
@@ -1401,8 +1412,18 @@ class SignalRouter
         SignalDataInterface $data,
         Closure $current,
         ?PageSubscription $tableRegistration = null,
+        bool $inRtTurn = false,
     ): void {
-        $this->enqueueSignal($source, $type, $name, $data, $current, tableRegistration: $tableRegistration);
+        $this->enqueueSignal($source, $type, $name, $data, $current, tableRegistration: $tableRegistration, inRtTurn: $inRtTurn);
+    }
+
+    /**
+     * @param SignalDTO $signal Original signal taken from this queue
+     * @return bool Whether its producer asked for a turn behind the RT writes streamed before it
+     */
+    public function leavesInRtTurn(SignalDTO $signal): bool
+    {
+        return isset($this->rtTurnSignals[$signal]);
     }
 
     /**

@@ -80,16 +80,18 @@ are told who their person now is: `PageAccessReassessment::forUser()` queues one
 `page_access_reassess_user` announcement and returns; each worker of the node
 then runs `PageAccessReassessment::sweepThisWorker()` over its own live page
 subscriptions and queues one `page_access_reassess` frame per page that person
-has open there. Its one call site is the project's, and a grant reaches it the way
-every other identity change does: `AbstractSessionsLibraryAgent` has the
-person's agent write the flag and, on its answer, restates each live session of
-that person (HIL-729, HIL-1404).
+has open there. For an identity change it is called by the shared owner of the
+project's connection rows, `AbstractSessionConnectionsAgent`, in
+`reassessSessionPages()`, and a grant reaches it the way every other identity
+change does: `AbstractSessionsLibraryAgent` has the person's agent write the flag
+and, on its answer, restates each live session of that person (HIL-729, HIL-1404).
 A session losing its person is the same obligation with the other criterion:
 `forConnections()` / `sweepThisWorkerConnections()` name the accept keys instead,
 because the identity the first pair matches on is precisely what signing out
 removes. The one seam every way of losing it passes through is the
-`hilos_session_state` frame the sessions library ends it in, and the project
-handler of that frame is where both criteria are chosen between. A third criterion,
+`hilos_session_state` frame the sessions library ends it in, and that same
+`reassessSessionPages()` is where both criteria are chosen between; a project may
+override the choice, as the shop does. A third criterion,
 `forSession()`, serves a move of the node rather than of the person: the verification
 window of protected mode answers the operator's open pages again, because the backup page
 built its reopen block from the phase it was answered under (HIL-911). Described in

@@ -824,9 +824,10 @@ The choice is read by the same rule the handshake response reads it by
 ([`TabLanguageChoice`](../../../framework/backend/I18n/TabLanguageChoice.php)).
 The tabs whose outcome differs from what their row keeps are named in one
 `hilos_tab_sessions_restate` frame, `{acceptKeys}`, to the sessions library,
-which restates the sessions of those tabs; the project answers each of them
-with a new `handshake_response` and writes the row in it. A write that moves
-nobody sends nothing, and several writes before one tick send one frame.
+which restates the sessions of those tabs; the shared owner of the project's
+connection rows (`AbstractSessionConnectionsAgent`) answers each of them with a
+new `handshake_response` and writes the row in it. A write that moves nobody
+sends nothing, and several writes before one tick send one frame.
 
 A new rung of either ladder owes this pass its input: what a tab's row does not
 remember, the pass cannot see. Such a rung keeps its input on the row beside

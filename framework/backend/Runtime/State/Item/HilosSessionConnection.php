@@ -13,6 +13,7 @@ use Hilos\Runtime\RtRowWriter;
 use Hilos\Runtime\Snapshot\RtWork;
 use Hilos\Runtime\Snapshot\RtWorkDriver;
 use Hilos\Runtime\View\Actions\Collection\HilosSessionConnectionsActions;
+use Hilos\Runtime\View\Actions\Item\HilosSessionConnectionActions;
 use LogicException;
 use Throwable;
 use Hilos\HilosException;
@@ -20,9 +21,9 @@ use Hilos\HilosException;
 /**
  * Session stage of a connection: sessionToken and database sessionId follow presence.
  *
- * Login rotation keeps the socket identity and repoints its token through
- * HilosSessionConnectionsActions::repointSessionToken(). A different session gets
- * a new connection row. Project hooks always run after both framework stages.
+ * A socket keeps its row when its session state changes: the session id, the token and the
+ * person are written at once through HilosSessionConnectionActions::applySessionIdentity().
+ * Project hooks always run after both framework stages.
  *
  * The stage also carries the language and the region the tab shows (HIL-109): languageId and
  * localeId, written through HilosSessionConnectionsActions::setTabLanguage() where the handshake

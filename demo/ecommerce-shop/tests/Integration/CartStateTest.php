@@ -621,7 +621,8 @@ final class CartStateTest extends IntegrationTestCase
         $addressed = self::cartStepSignal('account-no-session', $lineId, CartStepQuantityActionDTO::ACCOUNT, CartLineRules::STEP_DOWN);
         self::assertEquals([new AgentDestination($owner->getType(), $owner->getIndex())], Hilos::$sr->getDestinations($addressed));
         ExecutionContext::run(new ExecutionFrame(), static function () use ($sessionId): void {
-            Hilos::$rt->connections->actions->repointSessionToken(self::FIRST_TAB, Hilos::$db->sessions[$sessionId]->token, null);
+            $tab = Hilos::$rt->connections[self::FIRST_TAB];
+            $tab->actions->applySessionIdentity(null, $tab->userId, Hilos::$db->sessions[$sessionId]->token);
         });
         self::assertSame($userId, Hilos::$rt->connections[self::FIRST_TAB]?->userId);
         self::assertNull(Hilos::$rt->connections[self::FIRST_TAB]?->sessionId);
@@ -2488,7 +2489,8 @@ final class CartStateTest extends IntegrationTestCase
         self::assertSame($voucher->id, UserVoucherCart::getById($userB)?->voucher_id);
 
         ExecutionContext::run(new ExecutionFrame(), static function () use ($token, $sessionB): void {
-            Hilos::$rt->connections->actions->repointSessionToken(self::FIRST_TAB, $token, $sessionB);
+            $tab = Hilos::$rt->connections[self::FIRST_TAB];
+            $tab->actions->applySessionIdentity($sessionB, $tab->userId, $token);
         });
         $this->drainSignals();
         $this->cartWorker->resendPage(CartPage::PAGE, self::FIRST_TAB, []);
@@ -2927,8 +2929,7 @@ final class CartStateTest extends IntegrationTestCase
     {
         $token = Hilos::$db->sessions[$sessionId]->token;
         ExecutionContext::run(new ExecutionFrame(), static function () use ($sessionId, $userId, $token): void {
-            Hilos::$rt->connections->actions->repointSessionToken(self::FIRST_TAB, $token, $sessionId);
-            Hilos::$rt->connections[self::FIRST_TAB]->actions->bindUser($userId);
+            Hilos::$rt->connections[self::FIRST_TAB]->actions->applySessionIdentity($sessionId, $userId, $token);
         });
         $this->drainSignals();
     }

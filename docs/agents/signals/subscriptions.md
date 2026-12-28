@@ -194,15 +194,16 @@ PAGE_UNSUBSCRIBE
 ```
 
 **A group membership does not outlive the person behind the connection (HIL-1284).**
-Writing a new person on a connection — `HilosConnectionActions::bindUser()` with a
-user id other than the one it held: sign-out, sign-in, the start and end of an
-impersonation from the browser or the CLI, a block — ends EVERY group membership of
-that connection through its previous `membershipGeneration`. S applies the
-cutoff for the socket. A fresh higher generation observed in RT also retires
-all earlier entries and prepared operations, including operations on an absent
-name and operations superseded by a newer membership. Later generations survive
-the cutoff. Writing the same person again without another group reset leaves
-the groups alone.
+Writing a new person on a connection — the accepted session identity through
+`HilosSessionConnectionActions::applySessionIdentity()`, or the person alone through
+`HilosConnectionActions::bindUser()`, with a user id other than the one it held:
+sign-out, sign-in, the start and end of an impersonation from the browser or the CLI,
+a block — ends EVERY group membership of that connection through its previous
+`membershipGeneration`. S applies the cutoff for the socket. A fresh higher
+generation observed in RT also retires all earlier entries and prepared operations,
+including operations on an absent name and operations superseded by a newer
+membership. Later generations survive the cutoff. Writing the same person again
+without another group reset leaves the groups alone.
 
 The connection is let back in by whoever normally joins it. The notification
 bell asks for the new person's group, and a page can join from

@@ -20,21 +20,26 @@ use Hilos\Constants\SignalConstants;
 use Hilos\Constants\SignalTypeConstants;
 use Hilos\Core\Daemon\WorkerManager;
 use Hilos\Core\Group\GroupOperationDispatch;
+use Hilos\Core\Page\DTO\PageActionErrorSignalData;
 use Hilos\Core\Page\DTO\PageActionSuccessSignalData;
 use Hilos\Core\Page\DTO\PageAccessReassessUserSignalData;
 use Hilos\Core\Router\AgentSignalData;
+use Hilos\Core\Router\DTO\SignalDTO;
 use Hilos\Core\Router\SignalSource;
 use Hilos\Core\Router\WebSocketSignalData;
+use Hilos\Core\Sync\DTO\RtSyncCreatedSignalData;
 use Hilos\Core\TruthSource\TruthSourceKeys;
 use Hilos\Runtime\Ordinary\RtOrdinaryAdmission;
 use Hilos\Runtime\Snapshot\RtWorkBudget;
 use Hilos\Runtime\Stream\RtSyncStreamChannel;
 use Hilos\Socket\WebSocket\DTO\HandshakeResponseSignalData;
 use Hilos\Socket\WebSocket\DTO\WebSocketCloseSignalDTO;
+use Hilos\Socket\Worker\DTO\GroupOperationResultDTO;
 use Hilos\Socket\Worker\DTO\WorkerAgentMessageDTO;
 use Hilos\Socket\Worker\DTO\WorkerPageAccessReassessConnectionsMessageDTO;
 use Hilos\Socket\Worker\WorkerDaemonClient;
 use Hilos\Socket\Worker\WorkerDTO;
+use Hilos\Socket\Worker\WorkerGroupWait;
 use Hilos\TruthSource\RtTruthSourceRegistry;
 use Hilos\Users\DTO\UserSessionsRestateSignalData;
 use PHPUnit\Framework\Attributes\DataProvider;
@@ -48,6 +53,7 @@ final class ChatSessionFrameWithoutSocketTest extends IntegrationTestCase
 
     private const string SESSION_TOKEN = 'aaaabbbbccccddddeeeeffff11112222';
     private const string ACCEPT_KEY = 'session-frame-socket';
+    private const string SIBLING_KEY = 'session-frame-sibling';
 
     private ChatAgent $agent;
     private int $userId;
@@ -172,6 +178,63 @@ final class ChatSessionFrameWithoutSocketTest extends IntegrationTestCase
             }
         }
         self::assertSame([ChatSignalConstants::HANDSHAKE_RESPONSE, 'guest-request'], $effects);
+    }
+
+    /** @return iterable<string, array{bool}> Whether the tab that asked still has its row, which names the session */
+    public static function tabOfALeftToken(): iterable
+    {
+        yield 'its row names the session' => [true];
+        yield 'it has no row' => [false];
+    }
+
+    /**
+     * An action finished after the session left the token is answered to its tab, and nothing else happens to that tab.
+     *
+     * @param bool $registered Whether the tab has a row naming the session
+     */
+    #[DataProvider('tabOfALeftToken')]
+    public function testAnActionOnALeftTokenIsAnsweredWithoutTouchingItsTab(bool $registered): void
+    {
+        if ($registered) {
+            Hilos::$rt->connections->actions->register(self::ACCEPT_KEY, $this->userId, self::SESSION_TOKEN, $this->sessionId);
+        }
+        $generation = Hilos::$rt->connections[self::ACCEPT_KEY]?->membershipGeneration;
+        $library = $this->sessionsLibrary();
+        $this->underAgent($library, fn () => Hilos::$db->sessions[$this->sessionId]->actions->rotateTokenAndUnbindUser(SessionToken::mint()));
+        self::assertNull(Hilos::$db->sessions->findByToken(self::SESSION_TOKEN));
+        $this->drainSignals();
+
+        $this->deliverChatSignal($this->agent, HilosSignalConstants::HILOS_SESSION_STATE,
+            new SessionStateSignalData(self::SESSION_TOKEN, null, null, [self::ACCEPT_KEY],
+                requestId: 'late-request', action: HilosSignalConstants::HILOS_DISMISS_ACCOUNT_BLOCKED));
+        $this->agent->onTick();
+
+        $signals = [];
+        while (($signal = Hilos::$sr->getNextQueuedSignal()) !== null) {
+            $signals[] = $signal;
+        }
+        // The whole queue, so a handshake, a group order or a row write would show here too.
+        self::assertSame(
+            [SignalConstants::ACTION_SUCCESS],
+            array_map(static fn (SignalDTO $signal): string => $signal->signalName->getName(), $signals),
+        );
+        self::assertInstanceOf(WebSocketSignalData::class, $signals[0]->data);
+        self::assertSame(self::ACCEPT_KEY, $signals[0]->data->targetAcceptKey);
+        $reply = $signals[0]->data->data;
+        self::assertInstanceOf(PageActionSuccessSignalData::class, $reply);
+        self::assertSame(HilosSignalConstants::HILOS_DISMISS_ACCOUNT_BLOCKED, $reply->action);
+        self::assertSame('late-request', $reply->requestId);
+
+        $connection = Hilos::$rt->connections[self::ACCEPT_KEY];
+        if (!$registered) {
+            self::assertNull($connection);
+            return;
+        }
+        self::assertNotNull($connection);
+        self::assertSame(
+            [$this->sessionId, $this->userId, self::SESSION_TOKEN, $generation],
+            [$connection->sessionId, $connection->userId, $connection->sessionToken, $connection->membershipGeneration],
+        );
     }
 
     /** @return iterable<string, array{bool, ?ConnectionOrderResult, bool}> Socket closure, the eventual receipt and ticket replacement */
@@ -353,7 +416,7 @@ final class ChatSessionFrameWithoutSocketTest extends IntegrationTestCase
                 $tick->invoke($worker);
                 $this->confirmGuestSessionHandshakes(self::ACCEPT_KEY);
                 $tick->invoke($worker);
-                $this->assertNoSessionStateWork($worker, $agentId);
+                $this->assertNoPendingSessionStates($worker, $agentId);
 
                 $client = new SessionEffectIpcRecorder();
                 new ReflectionProperty(WorkerManager::class, 'daemonClient')->setValue($worker, $client);
@@ -395,11 +458,215 @@ final class ChatSessionFrameWithoutSocketTest extends IntegrationTestCase
                     $expected[] = [SignalConstants::PAGE_ACCESS_REASSESS_CONNECTIONS, [self::ACCEPT_KEY]];
                 }
                 self::assertSame($expected, $client->effects);
+                $tick->invoke($worker);
+                $this->assertNoLeavingSessionReplies($worker, $agentId);
                 $this->drainSignals();
             });
         } finally {
             $guest->actions->delete();
         }
+    }
+
+    /** @return iterable<string, array{bool}> Whether the initiating tab closes while its reply waits for the turn */
+    public static function replyBehindAccessReassessment(): iterable
+    {
+        yield 'the initiating tab stays open' => [false];
+        yield 'the initiating tab closes before the turn' => [true];
+    }
+
+    /**
+     * The reply that ends a session frame leaves the worker behind the access reassessment of the same
+     * frame, also when the identity of its tab left long ago and the reassessment waits for an RT write.
+     *
+     * @param bool $close Whether the initiating tab closes while its reply waits for the turn
+     */
+    #[DataProvider('replyBehindAccessReassessment')]
+    public function testTheReplyLeavesTheWorkerBehindTheAccessReassessmentOfItsFrame(bool $close): void
+    {
+        $token = SessionToken::mint();
+        $guest = Hilos::$db->sessions->actions->createAnonymous($token);
+        Hilos::$rt->connections->actions->register(self::ACCEPT_KEY, null, $token);
+        Hilos::$rt->connections->actions->register(self::SIBLING_KEY, null, $token);
+        try {
+            $this->withSessionWorker($this->agent, [self::ACCEPT_KEY, self::SIBLING_KEY], function (
+                ChatWorkerManager $worker, string $agentId,
+            ) use ($guest, $token, $close): void {
+                $this->drainSignals();
+                $hold = false;
+                [$client, $stream] = $this->recordSessionEffects($worker, $hold);
+                $ticket = 'ordered-ticket';
+                $request = 'ordered-request';
+                $action = HilosSignalConstants::HILOS_DISMISS_ACCOUNT_BLOCKED;
+                $outcome = ['cleared' => true];
+                $this->sendWorkerSignal($worker, $agentId, HilosSignalConstants::HILOS_SESSION_STATE, new AgentSignalData(
+                    new SessionStateSignalData($token, $guest->id, null, [self::ACCEPT_KEY],
+                        rotationTicket: $ticket, requestId: $request, action: $action, outcome: $outcome),
+                ));
+                $this->letSessionEffectsLeave($worker, $stream);
+                $this->deliverFamilyReceipt($worker, $client, self::ACCEPT_KEY);
+                $tick = new ReflectionMethod(WorkerManager::class, 'tickAgents');
+                $tick->invoke($worker);
+                $this->letSessionEffectsLeave($worker, $stream);
+                $identity = [ChatSignalConstants::HANDSHAKE_RESPONSE, self::ACCEPT_KEY, null];
+                self::assertSame([$identity], $client->effects, 'The identity of the initiating tab is out; its frame waits for the sibling');
+
+                $hold = true;
+                $this->occupyRtStream($stream);
+                $this->deliverFamilyReceipt($worker, $client, self::SIBLING_KEY);
+                $tick->invoke($worker);
+                $this->letSessionEffectsLeave($worker, $stream);
+                $rotation = [HilosSignalConstants::HILOS_SESSION_ROTATE, self::ACCEPT_KEY, $ticket];
+                self::assertSame([$identity, $rotation], $client->effects,
+                    'Only the ticket leaves before the RT write: the reply waits behind the access reassessment of its frame');
+
+                if ($close) {
+                    $this->sendWorkerSignal($worker, $agentId, SignalTypeConstants::CONNECTION_CLOSE, new WebSocketCloseSignalDTO(self::ACCEPT_KEY),
+                        SignalTypeConstants::CONNECTION_CLOSE, SignalSource::WEBSOCKET);
+                    self::assertNull(Hilos::$rt->connections[self::ACCEPT_KEY]);
+                }
+                $hold = false;
+                $this->letSessionEffectsLeave($worker, $stream);
+                $expected = [
+                    $identity,
+                    $rotation,
+                    [ChatSignalConstants::HANDSHAKE_RESPONSE, self::SIBLING_KEY, null],
+                    [SignalConstants::PAGE_ACCESS_REASSESS_CONNECTIONS, [self::ACCEPT_KEY]],
+                ];
+                if (!$close) {
+                    $expected[] = [SignalConstants::ACTION_SUCCESS, self::ACCEPT_KEY, $action, $request, $outcome];
+                }
+                self::assertSame($expected, $client->effects);
+                $tick->invoke($worker);
+                $this->assertNoSessionStateWork($worker, $agentId);
+                $this->drainSignals();
+            });
+        } finally {
+            $guest->actions->delete();
+        }
+    }
+
+    /**
+     * A tab's limit of eight pending replies counts a reply until it has left the worker: while eight
+     * wait behind an RT write the ninth request meets the refusal, and once they are out the tab has room.
+     */
+    public function testTheTabReplyLimitCountsRepliesUntilTheyLeaveTheWorker(): void
+    {
+        $token = SessionToken::mint();
+        $guest = Hilos::$db->sessions->actions->createAnonymous($token);
+        Hilos::$rt->connections->actions->register(self::ACCEPT_KEY, null, $token);
+        try {
+            $this->withSessionWorker($this->agent, [self::ACCEPT_KEY], function (ChatWorkerManager $worker, string $agentId) use (
+                $guest, $token,
+            ): void {
+                $this->drainSignals();
+                $hold = false;
+                [$client, $stream] = $this->recordSessionEffects($worker, $hold);
+                $this->fillSessionWorkerOrdinaryQueue($agentId);
+                $action = HilosSignalConstants::HILOS_DISMISS_ACCOUNT_BLOCKED;
+                $ask = fn (string $requestId) => $this->sendWorkerSignal($worker, $agentId, HilosSignalConstants::HILOS_SESSION_STATE,
+                    new AgentSignalData(new SessionStateSignalData($token, $guest->id, null, [self::ACCEPT_KEY],
+                        requestId: $requestId, action: $action)));
+                $waiting = ['first', 'second', 'third', 'fourth', 'fifth', 'sixth', 'seventh', 'eighth'];
+                foreach ($waiting as $requestId) {
+                    $ask($requestId);
+                }
+                RtOrdinaryAdmission::consumeBy(null);
+                RtOrdinaryAdmission::handOnCommitted();
+                $tick = new ReflectionMethod(WorkerManager::class, 'tickAgents');
+                $tick->invoke($worker);
+                $this->letSessionEffectsLeave($worker, $stream);
+
+                $hold = true;
+                $this->occupyRtStream($stream);
+                $this->deliverFamilyReceipt($worker, $client, self::ACCEPT_KEY);
+                $tick->invoke($worker);
+                $this->letSessionEffectsLeave($worker, $stream);
+                self::assertSame([], $client->effects, 'The identity and the eight replies behind it wait for the RT write');
+                self::assertContains(9, new ReflectionProperty(WorkerManager::class, 'waitingInTurn')->getValue($worker));
+
+                $ask('ninth');
+                $this->letSessionEffectsLeave($worker, $stream);
+                $hold = false;
+                $this->letSessionEffectsLeave($worker, $stream);
+                $expected = [[ChatSignalConstants::HANDSHAKE_RESPONSE, self::ACCEPT_KEY, null]];
+                foreach ($waiting as $requestId) {
+                    $expected[] = [SignalConstants::PAGE_ACCESS_REASSESS_CONNECTIONS, [self::ACCEPT_KEY]];
+                    $expected[] = [SignalConstants::ACTION_SUCCESS, self::ACCEPT_KEY, $action, $requestId, null];
+                }
+                $expected[] = [
+                    SignalConstants::ACTION_ERROR, self::ACCEPT_KEY, $action, 'ninth',
+                    "Too many requests in this tab. We couldn't confirm the result.",
+                ];
+                self::assertSame($expected, $client->effects,
+                    'The eight replies leave in order, and the ninth request met the refusal while they waited');
+
+                // The refused frame still restated the identity; its own handshake ends before the next request.
+                $this->deliverFamilyReceipt($worker, $client, self::ACCEPT_KEY);
+                $tick->invoke($worker);
+                $this->letSessionEffectsLeave($worker, $stream);
+                $ask('tenth');
+                $this->letSessionEffectsLeave($worker, $stream);
+                $this->deliverFamilyReceipt($worker, $client, self::ACCEPT_KEY);
+                $tick->invoke($worker);
+                $this->letSessionEffectsLeave($worker, $stream);
+                self::assertSame([
+                    [ChatSignalConstants::HANDSHAKE_RESPONSE, self::ACCEPT_KEY, null],
+                    [SignalConstants::PAGE_ACCESS_REASSESS_CONNECTIONS, [self::ACCEPT_KEY]],
+                    [ChatSignalConstants::HANDSHAKE_RESPONSE, self::ACCEPT_KEY, null],
+                    [SignalConstants::PAGE_ACCESS_REASSESS_CONNECTIONS, [self::ACCEPT_KEY]],
+                    [SignalConstants::ACTION_SUCCESS, self::ACCEPT_KEY, $action, 'tenth', null],
+                ], array_slice($client->effects, count($expected)), 'Once the eight replies are out, the tab has room for a request again');
+                $tick->invoke($worker);
+                $this->assertNoSessionStateWork($worker, $agentId);
+                $this->drainSignals();
+            });
+        } finally {
+            $guest->actions->delete();
+        }
+    }
+
+    /**
+     * Puts the recording IPC and an RT stream with a held writer under the worker.
+     *
+     * @param ChatWorkerManager $worker Worker of the session owner
+     * @param bool $hold Whether the stream's writer has no slot; the case lowers it to let the turn pass
+     * @return array{SessionEffectIpcRecorder, RtSyncStreamChannel} IPC boundary and the worker's RT stream
+     */
+    private function recordSessionEffects(ChatWorkerManager $worker, bool &$hold): array
+    {
+        $client = new SessionEffectIpcRecorder();
+        new ReflectionProperty(WorkerManager::class, 'daemonClient')->setValue($worker, $client);
+        $stream = new RtSyncStreamChannel(
+            static fn () => null,
+            static fn () => null,
+            hasWriteSlot: static function () use (&$hold): bool {
+                return !$hold;
+            },
+        );
+        new ReflectionProperty(WorkerManager::class, 'rtSyncStream')->setValue($worker, $stream);
+
+        return [$client, $stream];
+    }
+
+    /** Leaves an RT write of this worker on the stream: a frame that goes in the stream's turn waits behind it. */
+    private function occupyRtStream(RtSyncStreamChannel $stream): void
+    {
+        $stream->send(new RtSyncCreatedSignalData(ChatRtContext::connections, 'session-frame-bystander', ['acceptKey' => 'session-frame-bystander']));
+    }
+
+    /** Hands the worker's queued frames to its IPC and lets the RT stream write what its writer has a slot for. */
+    private function letSessionEffectsLeave(ChatWorkerManager $worker, RtSyncStreamChannel $stream): void
+    {
+        new ReflectionMethod(WorkerManager::class, 'dispatchQueuedSignalsToDaemon')->invoke($worker);
+        while ($stream->pump(new RtWorkBudget())) {
+        }
+    }
+
+    /** Delivers the master's receipt for the oldest family order the guest handshake of one socket waits for. */
+    private function deliverFamilyReceipt(ChatWorkerManager $worker, SessionEffectIpcRecorder $client, string $acceptKey): void
+    {
+        self::assertNotEmpty($client->familyAttempts[$acceptKey] ?? []);
+        $worker->handleDaemonMessage(new GroupOperationResultDTO(array_shift($client->familyAttempts[$acceptKey]), ConnectionOrderResult::Absent));
     }
 
     /**
@@ -506,12 +773,38 @@ final class ChatSessionFrameWithoutSocketTest extends IntegrationTestCase
         );
     }
 
+    /** The agent holds nothing of any frame: no unfinished state, and no reply still on its way out of the worker. */
     private function assertNoSessionStateWork(ChatWorkerManager $worker, string $agentId): void
+    {
+        $this->assertNoPendingSessionStates($worker, $agentId);
+        $this->assertNoLeavingSessionReplies($worker, $agentId);
+    }
+
+    /** The agent has finished every frame; the effects it queued may still be in the worker. */
+    private function assertNoPendingSessionStates(ChatWorkerManager $worker, string $agentId): void
+    {
+        $this->assertSessionStateQueuesEmpty(
+            $worker, $agentId, ['sessionStateTargets', 'sessionStateReplies', 'sessionStateInitiators', 'sessionStateTickets'],
+        );
+    }
+
+    /** The agent keeps no reference to a reply that has yet to leave the worker; a departed one is dropped on its next tick. */
+    private function assertNoLeavingSessionReplies(ChatWorkerManager $worker, string $agentId): void
+    {
+        $this->assertSessionStateQueuesEmpty($worker, $agentId, ['sessionStateLeavingReplies']);
+    }
+
+    /**
+     * @param ChatWorkerManager $worker Worker of the session owner
+     * @param string $agentId Session owner's agent id
+     * @param list<string> $properties Private queues of the shared owner expected to be empty
+     */
+    private function assertSessionStateQueuesEmpty(ChatWorkerManager $worker, string $agentId, array $properties): void
     {
         $manager = new ReflectionProperty(WorkerManager::class, 'agentManager')->getValue($worker);
         $owner = $manager->getAgent($agentId);
         self::assertInstanceOf(ChatAgent::class, $owner);
-        foreach (['sessionStateTargets', 'sessionStateReplies', 'sessionStateInitiators', 'sessionStateTickets'] as $property) {
+        foreach ($properties as $property) {
             self::assertSame([], new ReflectionProperty(AbstractSessionConnectionsAgent::class, $property)->getValue($owner), $property);
         }
     }
@@ -523,6 +816,9 @@ final class SessionEffectIpcRecorder extends WorkerDaemonClient
     /** @var list<list<mixed>> Restored session effects in the order written */
     public array $effects = [];
 
+    /** @var array<string, list<string>> Family orders awaiting the master's receipt, by socket */
+    public array $familyAttempts = [];
+
     public function __construct()
     {
     }
@@ -530,6 +826,21 @@ final class SessionEffectIpcRecorder extends WorkerDaemonClient
     public function isConnected(): bool
     {
         return true;
+    }
+
+    /**
+     * @param string $requestId Request id of the family order
+     * @param WorkerGroupWait $wait Continuation of the worker that asked
+     * @return bool Whether this IPC took the request
+     */
+    public function awaitGroupAttempt(string $requestId, WorkerGroupWait $wait): bool
+    {
+        $taken = parent::awaitGroupAttempt($requestId, $wait);
+        if ($taken) {
+            $this->familyAttempts[$wait->acceptKey][] = $requestId;
+        }
+
+        return $taken;
     }
 
     /** @param WorkerDTO|array<string, mixed> $data Frame written by the worker */
@@ -549,6 +860,7 @@ final class SessionEffectIpcRecorder extends WorkerDaemonClient
                 $payload instanceof HandshakeResponseSignalData => [$payload->pendingAck],
                 $payload instanceof SessionRotateSignalData => [$payload->ticket],
                 $payload instanceof PageActionSuccessSignalData => [$payload->action, $payload->requestId, $payload->reply],
+                $payload instanceof PageActionErrorSignalData => [$payload->action, $payload->requestId, $payload->reason],
                 default => [],
             }];
         }

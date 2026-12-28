@@ -25,10 +25,9 @@ use Hilos\Runtime\Exception\RtWriteBackpressureException;
 /**
  * Write API for the connections runtime collection — the session stage (HIL-509).
  *
- * The collection registers a socket with its initial session reference. It also
- * exposes accept-key writes for token rotation (HIL-582) and tab language (HIL-109).
- * Projects using session-stage item actions apply the accepted identity to a live
- * row through {@see HilosSessionConnectionActions::applySessionIdentity()}.
+ * The collection registers a socket with its initial session reference and writes
+ * a tab's language by accept key (HIL-109). The accepted identity goes onto a live
+ * row through its own actions, {@see HilosSessionConnectionActions::applySessionIdentity()}.
  *
  * @template TItem of HilosSessionConnection
  * @template TCollection of HilosSessionConnections
@@ -72,46 +71,6 @@ abstract class HilosSessionConnectionsActions extends HilosConnectionsActions
     }
 
     /**
-     * Applies a session reference by accept key on the token-rotation path (HIL-582).
-     *
-     * This write covers projects that apply the rotated token and bind the user separately.
-     * For one write of the full accepted identity on a loaded row, use the session-stage
-     * item action.
-     *
-     * Called for the connection that initiated the login and no other. The session's
-     * remaining sockets are not re-pointed: they are dropped once the browser holds the
-     * new cookie, and they come back naming the rotated session themselves.
-     *
-     * A connection this collection does not hold is a silent no-op — the socket died
-     * between the login and this write, which is exactly the outcome a dead socket
-     * should have.
-     *
-     * @param string $acceptKey Accept key of the connection to re-point
-     * @param string $newToken Session token the row now belongs to
-     * @param ?int $sessionId Database session row id the connection now belongs to
-     *
-     * @throws RtActionsCollectionNameNullException When the collection name is unavailable
-     * @throws RtActionsStateCollectionNullException When the runtime state collection is unavailable
-     * @throws RtTruthSourceWriteNotAllowedException When the caller is not the truth source
-     * @throws InvalidArgumentException When the queued RT-sync signal cannot be named
-     * @throws HilosException Whatever the project's read of its own connection fields raises
-     */
-    public function repointSessionToken(string $acceptKey, string $newToken, ?int $sessionId): void
-    {
-        $this->ensureCanWrite();
-
-        $state = $this->getStateCollection()->get($acceptKey);
-        if ($state === null) {
-            return;
-        }
-
-        $this->applyDiffToState($state, [
-            StateHilosSessionConnection::sessionToken => $newToken,
-            StateHilosSessionConnection::sessionId => $sessionId,
-        ]);
-    }
-
-    /**
      * Writes the language and the region one tab was told on its handshake response (HIL-109),
      * together with what its ladders were decided from: what its browser asked for (HIL-2309), the
      * country of its connection (HIL-2311) and the language of the address of its page (HIL-2313),
@@ -123,8 +82,8 @@ abstract class HilosSessionConnectionsActions extends HilosConnectionsActions
      * state, a sign-in that leaves the language where it was - leaves the row alone, because a
      * row written is a row synced to every reader of it.
      *
-     * A connection this collection does not hold is a silent no-op, as for
-     * {@see repointSessionToken()}: the socket died before its response was stamped.
+     * A connection this collection does not hold is a silent no-op: the socket died
+     * before its response was stamped.
      *
      * @param string $acceptKey Accept key of the tab's connection
      * @param TabLadderInputs $inputs Browser languages, connection country and language of the page's address

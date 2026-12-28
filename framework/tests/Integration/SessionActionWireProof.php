@@ -7,6 +7,8 @@ namespace Hilos\Tests\Integration;
 use Composer\Autoload\ClassLoader;
 use Demo\OnlineTesting\Agents\OnlineTestingAgent;
 use Demo\OnlineTesting\Runtime\View\Context\OnlineTestingRtContext;
+use Hilos\Cluster\Connections\ConnectionOrderResult;
+use Hilos\Cluster\Peer\Topic\ConnectionsOrderKind;
 use Hilos\Constants\HilosSignalConstants;
 use Hilos\Constants\SignalPayloadConstants;
 use Hilos\Core\Agent\AbstractAgent;
@@ -14,6 +16,7 @@ use Hilos\Core\Browser\Context\BrowserContext;
 use Hilos\Core\Browser\Context\ConnectionIdentity;
 use Hilos\Core\Execution\ExecutionContext;
 use Hilos\Core\Execution\ExecutionFrame;
+use Hilos\Core\Group\GroupOperationDispatch;
 use Hilos\Core\Page\ActionRouteConfig;
 use Hilos\Core\Page\HilosPageFactory;
 use Hilos\Core\Page\PageSignalRouter;
@@ -205,7 +208,7 @@ trait SessionActionWireProof
     private function carrySessionWireQueue(?OnlineTestingAgent $recipient = null): array
     {
         $frames = [];
-        while (($queued = Hilos::$sr->getNextQueuedSignal()) !== null) {
+        while (($queued = self::nextSessionSignal($recipient)) !== null) {
             $frames[] = $queued;
             if ($queued->signalName->getName() !== HilosSignalConstants::HILOS_SESSION_STATE
                 || $recipient === null
@@ -227,6 +230,33 @@ trait SessionActionWireProof
         }
 
         return $frames;
+    }
+
+    /**
+     * Takes the next queued signal the way the worker of the agent that holds the sockets would meet it.
+     *
+     * The ticket and the action reply of a session frame leave behind its confirmed handshakes. A signed-in
+     * tab's handshake is confirmed as it is queued, so they follow it in the call that applied the frame. A
+     * guest's waits for the receipt of the export group, and they leave on the tick the agent gets once the
+     * queue has run empty. A tab shown the "Access closed" card joins that group, any other guest leaves it,
+     * and here never held it.
+     *
+     * @param ?AbstractAgent $holder Agent that holds the sockets, or null when the carrier has none
+     * @return ?SignalDTO Next signal, or null when the tick queued nothing either
+     */
+    private static function nextSessionSignal(?AbstractAgent $holder): ?SignalDTO
+    {
+        $signal = Hilos::$sr->getNextQueuedSignal();
+        if ($signal === null && $holder !== null) {
+            ExecutionContext::run(new ExecutionFrame(agentId: $holder->getId()), static fn () => $holder->onTick());
+            $signal = Hilos::$sr->getNextQueuedSignal();
+        }
+        if ($signal instanceof GroupOperationDispatch && $signal->socketReplies !== null) {
+            $joins = $signal->operation->kind === ConnectionsOrderKind::JoinGroup;
+            $signal->complete?->__invoke($joins ? ConnectionOrderResult::Applied : ConnectionOrderResult::Absent, null);
+        }
+
+        return $signal;
     }
 
     /**

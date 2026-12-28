@@ -2760,9 +2760,10 @@ abstract class AbstractSessionsLibraryAgent extends AbstractAgent
      * reload, and until then a fresh administrator is shown no way in. Saying it out loud
      * needs the person's sockets and the session behind each of them, which is exactly what
      * this library holds - so the flag is followed by one state frame per unexpired session, the
-     * same frame every other ending of a session travels on. The project's own handler
-     * re-sends the identity from it and re-asks its open pages the access question
-     * ({@see PageAccessReassessment}), once per frame, as it already does for a sign-in.
+     * same frame every other ending of a session travels on. The shared connection owner
+     * ({@see AbstractSessionConnectionsAgent}) re-sends the identity from it and re-asks the
+     * open pages the access question ({@see PageAccessReassessment}), once per frame, as it
+     * already does for a sign-in.
      *
      * That announcement can no longer eat the reply (HIL-849). It used to stand outside any
      * try with the ok reply behind it, so a failure in it left the operator with a written
@@ -2886,8 +2887,8 @@ abstract class AbstractSessionsLibraryAgent extends AbstractAgent
      * Restates every unexpired session of one user, so their open tabs learn the flag changed.
      *
      * A restatement rather than a change: the frame carries the session as it is now, and
-     * the project handler on the other end re-sends the identity and re-decides the pages
-     * from it. Nothing about the session itself moved, which is why no rotation is named and
+     * the shared connection owner on the other end re-sends the identity and re-decides the
+     * pages from it. Nothing about the session itself moved, which is why no rotation is named and
      * no action is answered - what the frame does carry is the ack the session is holding,
      * because a response that left it out would clear an announcement the person has not read
      * yet (HIL-422). Since HIL-875 that ack is a field of the session row, so the row behind

@@ -48,8 +48,8 @@ use PHPUnit\Framework\TestCase;
  *
  * A write that lands is ANNOUNCED, and the announcement is what moving the route bought: one
  * session state frame per known open or unexpired stored session of the person, ahead of the
- * reply. The project handler re-sends the identity and re-decides the open pages - the same
- * frame and the same handler a sign-in travels through. The refusing branches read their reply
+ * reply. The shared connection owner re-sends the identity and re-decides the open pages - the same
+ * frame and the same owner a sign-in travels through. The refusing branches read their reply
  * straight off the queue, which is what pins that nothing was announced for a write that never
  * happened.
  *
