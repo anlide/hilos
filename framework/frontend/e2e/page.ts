@@ -26,21 +26,39 @@ const PAGE_STATE = 'hilos-page-state'
 const SETTLED = /^(ready|error)$/
 
 /**
- * Wait until the routed outlet reports the state named.
+ * The pauses between two readings of the outlet's state, in milliseconds; the
+ * last one repeats until the budget runs out. Playwright's own locator assertion
+ * has no such setting: after 270 ms it next looks at 770 ms, and a page that
+ * settled in between held its test for the rest of that gap.
+ */
+const PAGE_STATE_INTERVALS = [20, 50, 100]
+
+/**
+ * Wait until the routed outlet reports a settled state.
+ *
+ * The attribute is read through the locator, so a document replaced between two
+ * readings is waited out, and two outlets at once are an error.
  *
  * @param expect The calling spec's Playwright expect.
  * @param page The Playwright page.
- * @param state The settled state to wait for: `ready` or `error`.
+ * @param expected The settled state to require, or undefined for either.
+ * @param timeout Budget in milliseconds, or undefined for the runner's expect budget.
  */
-async function expectPageState(
+async function waitForPageState(
   expect: Expect,
   page: Page,
-  state: string,
+  expected?: PageOutcome,
+  timeout?: number,
 ): Promise<void> {
-  await expect(page.getByTestId(PAGE_STATE)).toHaveAttribute(
-    'data-state',
-    state,
+  const state = expect.poll(
+    () => page.getByTestId(PAGE_STATE).getAttribute('data-state'),
+    {
+      timeout,
+      intervals: PAGE_STATE_INTERVALS,
+      message: `${PAGE_STATE} settled on ${expected ?? `${PAGE_READY} or ${PAGE_REFUSED}`}`,
+    },
   )
+  await (expected === undefined ? state.toMatch(SETTLED) : state.toBe(expected))
 }
 
 /**
@@ -66,7 +84,7 @@ export async function expectPageReady(
   expect: Expect,
   page: Page,
 ): Promise<void> {
-  await expectPageState(expect, page, PAGE_READY)
+  await waitForPageState(expect, page, PAGE_READY)
 }
 
 /**
@@ -80,7 +98,7 @@ export async function expectPageRefused(
   expect: Expect,
   page: Page,
 ): Promise<void> {
-  await expectPageState(expect, page, PAGE_REFUSED)
+  await waitForPageState(expect, page, PAGE_REFUSED)
 }
 
 /**
@@ -106,11 +124,7 @@ export async function gotoPage(
   timeout?: number,
 ): Promise<void> {
   await page.goto(path)
-  await expect(page.getByTestId(PAGE_STATE)).toHaveAttribute(
-    'data-state',
-    expected ?? SETTLED,
-    { timeout },
-  )
+  await waitForPageState(expect, page, expected, timeout)
 }
 
 /**
@@ -187,10 +201,7 @@ export async function navigateByHistory(
     window.dispatchEvent(new PopStateEvent('popstate'))
   }, path)
   await expect(page).toHaveURL(path)
-  await expect(page.getByTestId(PAGE_STATE)).toHaveAttribute(
-    'data-state',
-    expected ?? SETTLED,
-  )
+  await waitForPageState(expect, page, expected)
 }
 
 /**

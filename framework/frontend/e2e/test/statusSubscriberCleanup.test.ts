@@ -29,7 +29,9 @@ describe('reserved Status subscriber cleanup', () => {
               : selected,
           ),
         getAttribute: async () =>
-          `hilos-status-subscriber-email-${selected[0].id}`,
+          id === 'hilos-page-state'
+            ? 'ready'
+            : `hilos-status-subscriber-email-${selected[0].id}`,
         fill: async () => {},
         pressSequentially: async (search: string) => {
           const request = {
@@ -111,7 +113,6 @@ describe('reserved Status subscriber cleanup', () => {
               toBeVisible() {},
               toBeEnabled() {},
               toBeHidden() {},
-              toHaveAttribute() {},
               toContainText: (text: string) =>
                 expect(`#${target}`).toContain(text),
               toHaveCount: (count: number) =>
@@ -126,7 +127,10 @@ describe('reserved Status subscriber cleanup', () => {
           }
           return expect(value)
         },
-        { poll: (read: () => unknown) => expect(read()) },
+        {
+          poll: (read: () => unknown) =>
+            expect(Promise.resolve().then(read)).resolves,
+        },
       ) as unknown as Expect
       await removeStatusSubscribersIfAny(check, admin, [email])
       expect(removed).toEqual(ownExists ? [7] : [])

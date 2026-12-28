@@ -2489,7 +2489,7 @@ an overlap along one edge (HIL-1097).
 Use the shared helper that waits for the page's own readiness signal.
 Do not call Playwright's `goto` in a spec for either kind of page.
 
-- **Product page.** [`gotoPage(expect, page, path)`](../../../framework/frontend/e2e/page.ts#L101-L114)
+- **Product page.** [`gotoPage(expect, page, path)`](../../../framework/frontend/e2e/page.ts#L119-L128)
   waits for the subscription answer, including a refusal. Pass `PAGE_REFUSED`
   or `PAGE_READY` as the fourth argument only when the outcome matters.
 - **Static component stand.** [`openTableFixture(expect, page, path, readyId)`](../../../framework/frontend/e2e/table.ts#L467-L475)
@@ -2518,7 +2518,7 @@ trip: it passed while the DOM query outran the answer, and failed when it did
 not. That failure reads as a flaky element, which is why such a race can sit in a
 suite for days being retried instead of being fixed. The wrappers wait on the
 outlet's own state (`hilos-page-state`: `loading` → `ready` or `error`), so the
-spec resumes exactly when the page is settled and a refusal is reported as a
+spec resumes within 100 ms of the page settling and a refusal is reported as a
 refusal rather than as a missing element.
 
 While that answer is in flight, a still copy of the departing page occupies its
