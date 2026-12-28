@@ -545,7 +545,10 @@ Before updating an existing ordinary MariaDB data
 directory, run its repeatable root provisioning script. Provisioning
 creates a missing database and grants access without clearing existing data.
 It uses the same `MYSQL_DATABASE`, `MYSQL_USER` and `MYSQL_ROOT_PASSWORD`; no
-journal-specific environment keys are needed. From the repository root, chat is:
+journal-specific environment keys are needed. First run `up -d` for the MariaDB
+service from the new release: a container created before the script was mounted
+does not have it, and `up -d` recreates the container with the mount on the same
+data directory. From the repository root, chat is:
 
 ```bash
 docker compose -f demo/chat/docker/docker-compose.local.yml exec mysql-local \

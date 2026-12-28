@@ -753,25 +753,67 @@ Run all commands from `demo/hilos-website`:
 
 This procedure preserves an existing installation's owner account, database
 rows, settings, contacts, analytics, and persistent files across a release
-change. End-to-end upgrade validation on an isolated populated installation
-carrying the six new operational sections is tracked in `HIL-2694` and has not
-been executed yet — do not treat the rollout upgrade as verified until that
-rehearsal passes.
+change. It was rehearsed end to end on 2026-12-28 on an isolated populated
+installation (`HIL-2694`), from release
+`45783313f73b84fc3ec3331d323c6c3896b919c5` to release
+`ec4cc50c77bac36903776586c59b575215a4dee7`:
+
+- Started without the companion Change Log database, the new release refused to
+  run, named that database in its log, and applied no migration.
+- After the upgrade and again after a second start, every row of every earlier
+  table kept its primary key and its earlier values, apart from the last visit,
+  session expiry, and closing times that a start or a returning browser moves.
+  Media and data export files kept their checksums, and the chosen past
+  Analytics sessions stayed the same.
+- The existing administrator signed in with the same password, an unknown
+  address was refused, and the six operational sections showed this
+  installation's own data. A Full backup passed `backup:verify`.
+
+The rehearsal did not cover restoring or deleting a backup, a file copy of the
+MariaDB directory, an external MariaDB server, delivery through a real mail
+relay, mail to Status subscribers, confirming the takeout of rotated logs, or
+restarting an agent from the Daemon section.
 
 1. **Record control facts and take an independent backup before touching code
    or containers.** Sign in at `/hilos` as the existing administrator and note
    baseline values to verify after the upgrade: working owner sign-in and
    closed registration, Settings (`/hilos/settings`, including
    `contacts.intro_line`), Contacts (`/hilos/contacts` and public `/contacts`),
-   Analytics visit/session totals (`/hilos/analytics`), recent `email` delivery
-   journal rows, and files under `HILOS_DATA_ROOT` (`media/hilos.mp4` on
-   `/video` when present, `analytics_journal/`, `data_export/`, `logs-prod/`,
-   `status/` when the running release already has the Status section, and
-   `change_log_archive/` when it already has the Change Log section).
-   Take an **independent host-level backup** of MariaDB (consistent SQL dump or
-   stopped-service copy of `${HILOS_DATA_ROOT}/mysql`), all directories under
-   `HILOS_DATA_ROOT`, `docker/.env`, and `.env`. Keep this pre-upgrade safety
-   copy independent of the site's Backups section.
+   the numeric IDs and contents of several past Analytics browser sessions
+   (`/hilos/analytics/browser-session/{browserSessionId}`) whose browsers will
+   not return during the upgrade, recent `email` delivery journal rows, and
+   files under `HILOS_DATA_ROOT` (`media/hilos.mp4` on `/video` when present,
+   `data_export/`, `logs-prod/`, `status/` when the running release already has
+   the Status section, and `change_log_archive/` when it already has the
+   Change Log section).
+
+   Then stop the application and nginx from the running release's
+   `demo/hilos-website`, and leave MariaDB running. The site stays closed until
+   step 4. Without this stop the application writes while the copy is taken and
+   loses its connection when step 3 recreates the MariaDB container.
+
+   ```bash
+   docker compose -p <environment> -f docker/docker-compose.prod.yml \
+     stop hilos-website-prod hilos-website-frontend-prod
+   ```
+
+   After the stop, note the name of the `.jsonl` file left under
+   `analytics_journal/`. The stop itself creates it, and it waits there for the
+   next start to load it.
+
+   Take an **independent host-level backup** of MariaDB, every other directory
+   under `HILOS_DATA_ROOT`, `docker/.env`, and `.env`. Keep this pre-upgrade
+   safety copy independent of the site's Backups section. Copy MariaDB in one
+   of two ways:
+   - **Consistent SQL dump.** Take it from the running MariaDB.
+   - **File copy of `${HILOS_DATA_ROOT}/mysql`.** Stop MariaDB for the time of
+     the copy, because files copied from a running server are not consistent.
+     Step 3 starts it again.
+
+     ```bash
+     docker compose -p <environment> -f docker/docker-compose.prod.yml \
+       stop hilos-website-mysql-prod
+     ```
 2. **Preserve environment, project time zone, data, and volume mounts when
    switching code.** Keep the same `-p <environment>`, the same external
    `HILOS_DATA_ROOT` path, the same `docker/.env` (database credentials,
@@ -916,6 +958,12 @@ docker compose -p <environment> -f docker/docker-compose.prod.yml \
   php backend/Bootstrap/cli.php db:migration:status
 ```
 
+The daemon answers only after the startup migrations finish. Until then
+`daemon:status` prints `OFFLINE`, also with exit code `0`, and
+`db:migration:status` can still report `PENDING`. Repeat `daemon:status` until
+it prints `ONLINE`, then read the migration report. If the daemon does not come
+up, read the log of `hilos-website-prod`: a refused start names its cause there.
+
 `MigrationStatusCommand`
 (`framework/backend/Core/CLI/Commands/MigrationStatusCommand.php`) returns exit
 code `0` (`ExitCode::SUCCESS`) even when its report prints
@@ -940,6 +988,14 @@ restart):**
   with registration closed, and preserves Settings (`/hilos/settings`),
   Contacts (`/hilos/contacts`), Analytics (`/hilos/analytics`), the `email`
   delivery journal, and persistent files under `HILOS_DATA_ROOT`.
+- Analytics keeps the past browser sessions recorded before the upgrade: open
+  the same IDs at `/hilos/analytics/browser-session/{browserSessionId}` after
+  each start and compare their contents. The current counters on
+  `/hilos/analytics` depend on the selected window and the time of reading, so
+  a changed total is no loss and an equal one is no proof. A file in
+  `analytics_journal/` is removed once it is loaded. Instead of the directory,
+  check that `hilos_analytics_journal_file` has one row with the file name noted
+  after the stop: every stop leaves such a file, and the next start loads it.
 - Owner verification codes leave through the configured `MAIL_*` relay (verify
   receipt through the relay or inbox, since Auth codes use direct raw sends
   without writing delivery-journal rows), while
@@ -1041,6 +1097,19 @@ HTTP `200`, because nginx falls back to `/index.html` for unmounted paths):**
 Before starting the production daemon, create `${HILOS_DATA_ROOT}/backup`
 with mode `0700` and give ownership to the runtime user of
 `hilos-website-prod`. Ensure `hilos-website-cli-prod` can read and write it.
+Both images run as the same user, so creating the directory through the CLI
+service, once its image is built, sets the owner and checks the access:
+
+```bash
+docker compose -p <environment> -f docker/docker-compose.prod.yml \
+  --profile composer run --rm hilos-website-cli-prod sh -ec '
+    install -d -m 0700 /app/data/backup
+    touch /app/data/backup/.check
+    rm /app/data/backup/.check
+    stat -c "%a %U %n" /app/data/backup
+  '
+```
+
 Both services mount the same root at `/app/data` and use `/app/data/backup`
 by default. Keep the directory outside all nginx mounts and mappings.
 The test daemon and CLI share the separate `data/test` root.
