@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Hilos\Cluster\Peer\Request;
 
+use Hilos\Cluster\Peer\DTO\PeerVisitClaimDTO;
 use Hilos\Cluster\Exception\PeerTransportException;
 use Hilos\Cluster\Peer\DTO\PeerAgentRestartDTO;
 use Hilos\Cluster\Peer\DTO\PeerDTO;
@@ -55,6 +56,7 @@ final readonly class PeerRequestWire
     public static function isApplicationRequest(mixed $type): bool
     {
         return $type === PeerPlacementRequestDTO::MESSAGE_TYPE || $type === PeerAgentRestartDTO::MESSAGE_TYPE
+            || $type === PeerVisitClaimDTO::MESSAGE_TYPE
             || $type === PeerStopAgentDTO::MESSAGE_TYPE || $type === PeerPlaceAgentDTO::MESSAGE_TYPE
             || $type === PeerPlacementModeDTO::MESSAGE_TYPE || $type === PeerLeaderCommandDTO::MESSAGE_TYPE
             || $type === PeerNodeDrainDTO::MESSAGE_TYPE

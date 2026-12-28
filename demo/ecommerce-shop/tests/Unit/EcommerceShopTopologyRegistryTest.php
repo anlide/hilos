@@ -37,6 +37,8 @@ use Demo\EcommerceShop\Pages\Hilos\Analytics\PeoplePage;
 use Demo\EcommerceShop\Pages\Hilos\Analytics\PersonPage;
 use Hilos\Core\Analytics\AnalyticsJournalAgent;
 use Hilos\Core\Analytics\AnalyticsJournalAgentDaemon;
+use Hilos\Core\Analytics\AnalyticsVisitsAgent;
+use Hilos\Core\Analytics\AnalyticsVisitsAgentDaemon;
 use Hilos\Core\Analytics\AnalyticsWriterAgent;
 use Hilos\Core\Analytics\AnalyticsWriterAgentDaemon;
 use Hilos\Core\Analytics\DTO\AnalyticsJournalAppendSignalData;
@@ -1782,6 +1784,22 @@ final class EcommerceShopTopologyRegistryTest extends TestCase
         }
     }
 
+    public function testVisitsRunInOnePolicyPlacedWorker(): void
+    {
+        $type = HilosAgentType::HILOS_ANALYTICS_VISITS;
+        self::assertSame([
+            AgentRegistryKey::WORKER => AnalyticsVisitsAgent::class,
+            AgentRegistryKey::DAEMON => AnalyticsVisitsAgentDaemon::class,
+            AgentRegistryKey::SCOPE => AgentScope::CLUSTER,
+            AgentRegistryKey::PLACEMENT => AgentPlacement::POLICY,
+        ], Hilos::AGENTS[$type]);
+        self::assertInstanceOf(AnalyticsVisitsAgent::class, TopologyAgentFactory::createWorker(Hilos::class, $type, null));
+        $daemon = TopologyAgentFactory::createDaemon(Hilos::class, $type, null);
+        self::assertInstanceOf(AnalyticsVisitsAgentDaemon::class, $daemon);
+        self::assertTrue($daemon->requiresMonopolisticProcess());
+        self::assertSame($type, Hilos::getAgentSignalRoutes()[HilosSignalConstants::ANALYTICS_VISITS_CHANGED]);
+    }
+
     public function testAgentRegistryIsTheAppItsCatalogLibrariesTheIndexSignInTheAdminSectionsTheFilesAndTheClusterProbes(): void
     {
         $this->assertSame([
@@ -1799,6 +1817,7 @@ final class EcommerceShopTopologyRegistryTest extends TestCase
             AgentType::HILOS_CHANGE_LOG_ARCHIVER,
             HilosAgentType::HILOS_ANALYTICS_JOURNAL,
             HilosAgentType::HILOS_ANALYTICS_WRITER,
+            HilosAgentType::HILOS_ANALYTICS_VISITS,
             AgentType::HILOS_DAEMON,
             HilosAgentType::HILOS_DATA_EXPORT,
             HilosAgentType::HILOS_SITE_MCP,

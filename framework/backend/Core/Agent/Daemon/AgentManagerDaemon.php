@@ -120,6 +120,9 @@ abstract class AgentManagerDaemon implements ReHydrateBarrierSink
     /** @var ?string Agent that announced the swap on this node; null when another node announced it */
     private ?string $reHydrateInitiator = null;
 
+    /** Backup announcement that owns the open round's local reply. */
+    private ?string $rehydrateId = null;
+
     /** @var ?string Node that announced the swap to this one; null when this node announced it itself */
     private ?string $reHydrateReplyToNodeId = null;
 
@@ -818,15 +821,16 @@ abstract class AgentManagerDaemon implements ReHydrateBarrierSink
      * still named in the payload, because it is the one waiting for the verdict (HIL-436).
      *
      * @param ?string $agentId Agent that awaits the barrier's verdict, null when nobody does
+     * @param ?string $rehydrateId Backup announcement awaiting the local reply
      * @throws InvalidArgumentException When the signal name or the queued signal is malformed
      */
-    public function handleWorkerDbReHydrate(?string $agentId): void
+    public function handleWorkerDbReHydrate(?string $agentId, ?string $rehydrateId = null): void
     {
         Hilos::$sr->queueSignal(
             signalSource: new SignalSource(SignalSource::DB),
             signalType: new SignalType(SignalTypeConstants::DB_REHYDRATE),
             signalName: new SignalName(SignalConstants::DB_REHYDRATE),
-            signalData: new DbReHydrateSignalData($agentId),
+            signalData: new DbReHydrateSignalData($agentId, rehydrateId: $rehydrateId),
         );
     }
 
@@ -844,6 +848,7 @@ abstract class AgentManagerDaemon implements ReHydrateBarrierSink
      * @param ?int $replyToRound Round number that node opened its own round under, null when this node did
      * @param list<string> $participants Participant labels, from {@see ReHydrateRound}'s factories
      * @param float $deadline Original absolute monotonic seconds on the process's hrtime scale
+     * @param ?string $rehydrateId Local announcement id to return with this round's verdict
      * @return int Number the round just opened answers under
      */
     public function openReHydrateRound(
@@ -852,6 +857,7 @@ abstract class AgentManagerDaemon implements ReHydrateBarrierSink
         ?int $replyToRound,
         array $participants,
         float $deadline,
+        ?string $rehydrateId = null,
     ): int {
         $number = $this->reHydrateNextRound++;
 
@@ -860,6 +866,7 @@ abstract class AgentManagerDaemon implements ReHydrateBarrierSink
 
         $this->reHydrateRound = $round;
         $this->reHydrateInitiator = $agentId;
+        $this->rehydrateId = $rehydrateId;
         $this->reHydrateReplyToNodeId = $replyToNodeId;
         $this->reHydrateReplyToRound = $replyToRound;
         $this->reHydrateDispatchingRound = null;
@@ -876,12 +883,18 @@ abstract class AgentManagerDaemon implements ReHydrateBarrierSink
      * @param ?string $replyToNodeId Remote initiator node
      * @param ?int $replyToRound Remote round, absent for local initiation
      * @param float $deadline Original absolute monotonic deadline
+     * @param ?string $rehydrateId Local announcement id to bind before delivery
      * @return int Exact round owned by this finite dispatch
      */
-    public function beginReHydrateDispatch(?string $agentId, ?string $replyToNodeId, ?int $replyToRound, float $deadline): int
-    {
+    public function beginReHydrateDispatch(
+        ?string $agentId,
+        ?string $replyToNodeId,
+        ?int $replyToRound,
+        float $deadline,
+        ?string $rehydrateId = null,
+    ): int {
         $number = $this->openReHydrateRound($agentId, $replyToNodeId, $replyToRound,
-            [ReHydrateRound::daemonParticipant()], $deadline);
+            [ReHydrateRound::daemonParticipant()], $deadline, $rehydrateId);
         $this->reHydrateDispatchingRound = $number;
         return $number;
     }
@@ -948,23 +961,7 @@ abstract class AgentManagerDaemon implements ReHydrateBarrierSink
             return null;
         }
 
-        $verdict = new ReHydrateVerdict(
-            $this->reHydrateInitiator,
-            $this->reHydrateReplyToNodeId,
-            false,
-            [sprintf(self::REHYDRATE_SUPERSEDED_PROBLEM, $round->round())],
-            $this->reHydrateReplyToRound,
-        );
-
-        $this->reHydrateRound = null;
-        $this->reHydrateInitiator = null;
-        $this->reHydrateReplyToNodeId = null;
-        $this->reHydrateReplyToRound = null;
-        $this->reHydrateDispatchingRound = null;
-        $this->reHydrateFinishedParticipants = [];
-        $this->reHydrateWake?->__invoke();
-
-        return $verdict;
+        return $this->closeReHydrateRound(false, [sprintf(self::REHYDRATE_SUPERSEDED_PROBLEM, $round->round())]);
     }
 
     /**
@@ -1144,22 +1141,37 @@ abstract class AgentManagerDaemon implements ReHydrateBarrierSink
             return null;
         }
 
-        $agentId = $this->reHydrateInitiator;
-        $replyToNodeId = $this->reHydrateReplyToNodeId;
-        $replyToRound = $this->reHydrateReplyToRound;
+        return $this->closeReHydrateRound($round->isComplete(), $round->problems());
+    }
+
+    /**
+     * Capture the reply before a wake or a superseding dispatch can install another round.
+     *
+     * @param bool $complete Whether the whole round confirmed
+     * @param list<string> $problems Failures or the reason for supersession
+     * @return ReHydrateVerdict Terminal result addressed to the closing round's initiator
+     */
+    private function closeReHydrateRound(bool $complete, array $problems): ReHydrateVerdict
+    {
+        $verdict = new ReHydrateVerdict(
+            $this->reHydrateInitiator,
+            $this->reHydrateReplyToNodeId,
+            $complete,
+            $problems,
+            $this->reHydrateReplyToRound,
+            $this->rehydrateId,
+        );
+
         $this->reHydrateRound = null;
         $this->reHydrateInitiator = null;
+        $this->rehydrateId = null;
         $this->reHydrateReplyToNodeId = null;
         $this->reHydrateReplyToRound = null;
+        $this->reHydrateDispatchingRound = null;
+        $this->reHydrateFinishedParticipants = [];
         $this->reHydrateWake?->__invoke();
 
-        return new ReHydrateVerdict(
-            $agentId,
-            $replyToNodeId,
-            $round->isComplete(),
-            $round->problems(),
-            $replyToRound,
-        );
+        return $verdict;
     }
 
     /**

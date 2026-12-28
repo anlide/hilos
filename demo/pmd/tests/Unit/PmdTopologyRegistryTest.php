@@ -53,6 +53,8 @@ use Hilos\Core\Agent\Config\AgentPlacement;
 use Hilos\Core\Agent\Config\AgentRegistryKey;
 use Hilos\Core\Agent\Config\AgentScope;
 use Hilos\Core\Agent\TopologyAgentFactory;
+use Hilos\Core\Analytics\AnalyticsVisitsAgent;
+use Hilos\Core\Analytics\AnalyticsVisitsAgentDaemon;
 use Hilos\Core\Agent\Daemon\AbstractAgentDaemon;
 use Hilos\Core\Agent\Daemon\DaemonCollectorAgentDaemon;
 use Hilos\Core\Agent\Daemon\DaemonNodeAgentDaemon;
@@ -220,6 +222,22 @@ final class PmdTopologyRegistryTest extends TestCase
             self::assertTrue(new ReflectionClass($daemonClass)->isInstantiable());
             self::assertSame($agentType, $workerClass::AGENT_TYPE);
         }
+    }
+
+    public function testVisitsRunInOnePolicyPlacedWorker(): void
+    {
+        $type = HilosAgentType::HILOS_ANALYTICS_VISITS;
+        self::assertSame([
+            AgentRegistryKey::WORKER => AnalyticsVisitsAgent::class,
+            AgentRegistryKey::DAEMON => AnalyticsVisitsAgentDaemon::class,
+            AgentRegistryKey::SCOPE => AgentScope::CLUSTER,
+            AgentRegistryKey::PLACEMENT => AgentPlacement::POLICY,
+        ], Hilos::AGENTS[$type]);
+        self::assertInstanceOf(AnalyticsVisitsAgent::class, TopologyAgentFactory::createWorker(Hilos::class, $type, null));
+        $daemon = TopologyAgentFactory::createDaemon(Hilos::class, $type, null);
+        self::assertInstanceOf(AnalyticsVisitsAgentDaemon::class, $daemon);
+        self::assertTrue($daemon->requiresMonopolisticProcess());
+        self::assertSame($type, Hilos::getAgentSignalRoutes()[HilosSignalConstants::ANALYTICS_VISITS_CHANGED]);
     }
 
     public function testIntegrationsUsesTheDaemonDataAgentsWithoutTheDaemonSection(): void

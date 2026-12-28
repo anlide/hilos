@@ -9,6 +9,7 @@ use Hilos\Backup\Agent\BackupAgent;
 use Hilos\Backup\Agent\BackupRunKind;
 use Hilos\Backup\Agent\DTO\BackupRestoreProgressSignalData;
 use Hilos\Backup\Agent\DTO\BackupRestoreSignalData;
+use Hilos\Backup\Agent\DTO\BackupVisitCheckSignalData;
 use Hilos\Backup\BackupConstants;
 use Hilos\Backup\BackupJournalArchiveFileStatus;
 use Hilos\Backup\BackupJournalArchiveMeta;
@@ -32,11 +33,23 @@ use Hilos\Constants\EnvConstants;
 use Hilos\Constants\ExitCode;
 use Hilos\Constants\HilosSignalConstants;
 use Hilos\Constants\SignalTypeConstants;
+use Hilos\Core\Analytics\AnalyticsVisitsAgent;
+use Hilos\Core\Analytics\DTO\AnalyticsVisitsRestoreCheckedSignalData;
+use Hilos\Core\Analytics\VisitRestore;
+use Hilos\Core\Analytics\VisitRestoreResult;
+use Hilos\Core\Exception\InvalidArgumentException;
 use Hilos\Core\Feature\Definition\BackupFeature;
 use Hilos\Core\Process;
 use Hilos\Core\Router\AgentSignalData;
+use Hilos\Core\Router\DTO\SignalDTO;
+use Hilos\Core\Router\SignalDataInterface;
+use Hilos\Core\Router\SignalNameInterface;
 use Hilos\Core\Router\SignalRouter;
+use Hilos\Core\Router\SignalSource;
+use Hilos\Core\Router\SignalSourceInterface;
+use Hilos\Core\Router\SignalTypeInterface;
 use Hilos\Core\Router\WebSocketSignalData;
+use Hilos\Core\Sync\DTO\DbReHydrateSignalData;
 use Hilos\Core\Sync\DTO\RtSyncUpdatedSignalData;
 use Hilos\Database\ChangeLog\Archive\ChangeLogBatchState;
 use Hilos\Database\Context\DbContext;
@@ -283,16 +296,43 @@ final class BackupAgentRestoreBarrierTest extends TestCase
             $agent = $this->admittedRestore();
             $this->endRestoreChild($agent, $childExitCode);
 
-            $signals = $this->queuedSignalTypes();
-            $this->assertContains(SignalTypeConstants::DB_REHYDRATE, $signals);
-            $this->assertNotContains(SignalTypeConstants::PROTECTED_MODE_VERIFY, $signals);
+            $id = $this->takeRehydrateId();
             $this->assertSame(RestorePhase::REHYDRATING->value, $this->restoreRow()->phase);
 
             $problem = 'worker #2: fixture database is unavailable';
-            $agent->onDbReHydrateComplete(new DbReHydrateOutcome(false, [$problem]));
+            $agent->onDbReHydrateComplete(new DbReHydrateOutcome(false, [$problem], $id));
             $this->assertNotContains(SignalTypeConstants::PROTECTED_MODE_VERIFY, $this->queuedSignalTypes());
             $this->assertStringContainsString($problem, (string)$this->restoreRow()->failureReason);
         }
+    }
+
+    public function testAnAnnouncementFailureClearsTheWaitAndKeepsTheNodeShut(): void
+    {
+        Hilos::$sr = $router = new class extends SignalRouter {
+            public ?string $failedId = null;
+
+            public function queueSignal(
+                SignalSourceInterface $signalSource,
+                SignalTypeInterface $signalType,
+                SignalNameInterface $signalName,
+                SignalDataInterface $signalData,
+            ): void {
+                if ($signalData instanceof DbReHydrateSignalData) {
+                    $this->failedId = $signalData->rehydrateId;
+                    throw new InvalidArgumentException('Cannot queue announcement');
+                }
+                parent::queueSignal($signalSource, $signalType, $signalName, $signalData);
+            }
+        };
+        $agent = $this->admittedRestore();
+        $this->endRestoreChild($agent, ExitCode::SUCCESS);
+
+        self::assertNotNull($router->failedId);
+        self::assertFalse($this->restoreRow()->running);
+        self::assertSame(BackupStatus::ERROR->value, $this->restoreRow()->outcome);
+        self::assertSame(['backup agent: announcement failed: Cannot queue announcement'], $this->restoreRow()->rehydrateProblems);
+        self::assertFalse(Closure::bind(fn () => $this->awaitingRehydrate(), $agent, BackupAgent::class)());
+        self::assertNotContains(SignalTypeConstants::PROTECTED_MODE_VERIFY, $this->queuedSignalTypes());
     }
 
     public function testTheVerificationWindowIsNotAskedForBeforeTheBarrierAnswers(): void
@@ -373,11 +413,11 @@ final class BackupAgentRestoreBarrierTest extends TestCase
         )($agent, $child);
 
         self::assertEquals($omissions, $reported);
-        self::assertContains(SignalTypeConstants::DB_REHYDRATE, $this->queuedSignalTypes());
+        $id = $this->takeRehydrateId();
         self::assertTrue($this->restoreRow()->databaseTouched);
         self::assertSame(RestorePhase::REHYDRATING->value, $this->restoreRow()->phase);
 
-        $agent->onDbReHydrateComplete(new DbReHydrateOutcome(true, []));
+        $agent->onDbReHydrateComplete(new DbReHydrateOutcome(true, [], $id));
 
         self::assertSame(($exited ? BackupStatus::SUCCESS : BackupStatus::ERROR)->value, $this->restoreRow()->outcome);
         self::assertSame($exited ? null : 'timed out after 1s', $this->restoreRow()->failureReason);
@@ -387,14 +427,143 @@ final class BackupAgentRestoreBarrierTest extends TestCase
     {
         $agent = $this->admittedRestore();
         $this->endRestoreChild($agent, ExitCode::SUCCESS);
-        $this->queuedSignalTypes();
+        $id = $this->takeRehydrateId();
 
-        $agent->onDbReHydrateComplete(new DbReHydrateOutcome(true, []));
+        $agent->onDbReHydrateComplete(new DbReHydrateOutcome(true, [], $id));
 
         $this->assertContains(SignalTypeConstants::PROTECTED_MODE_VERIFY, $this->queuedSignalTypes());
         $this->assertSame(BackupStatus::SUCCESS->value, $this->restoreRow()->outcome);
         $this->assertTrue($this->restoreRow()->rehydrateComplete);
         $this->assertFalse($this->restoreRow()->running);
+    }
+
+    /** @return iterable<string, array{bool}> Outcomes still in transit when the replacement starts */
+    public static function lateVerdicts(): iterable
+    {
+        yield 'earlier round completed' => [true];
+        yield 'earlier round superseded' => [false];
+    }
+
+    /** @param bool $complete Whether the previous instance's round closed successfully */
+    #[DataProvider('lateVerdicts')]
+    public function testTheReplacementRestoringTheSameArchiveIgnoresThePreviousVerdict(bool $complete): void
+    {
+        [$previous, $first, , $previousId] = $this->restoreAwaitingVerdict(ExitCode::SUCCESS);
+        $late = new DbReHydrateOutcome($complete, $complete ? [] : ['round 1 superseded'], $previousId);
+        $previous->onStop();
+        $this->queuedSignalTypes();
+        $this->freeze(StateProtectedModeRuntime::PHASE_INACTIVE);
+
+        [$replacement, $round, , $id] = $this->restoreAwaitingVerdict(ExitCode::SUCCESS);
+        self::assertNotSame($first->freezeAttemptId, $round->freezeAttemptId);
+        self::assertNotSame($previousId, $id);
+        self::assertNotSame($round->freezeAttemptId, $id);
+
+        foreach ([$late, new DbReHydrateOutcome($complete, $late->problems)] as $unrelated) {
+            $replacement->onDbReHydrateComplete($unrelated);
+            self::assertTrue($this->restoreRow()->running);
+            self::assertSame(RestorePhase::REHYDRATING->value, $this->restoreRow()->phase);
+            self::assertSame([], $this->queuedSignalTypes());
+            $this->assertVisitAnswer($replacement, $round, VisitRestoreResult::Unknown);
+        }
+
+        $replacement->onDbReHydrateComplete(new DbReHydrateOutcome(true, [], $id));
+        self::assertContains(SignalTypeConstants::PROTECTED_MODE_VERIFY, $this->queuedSignalTypes());
+        self::assertSame(BackupStatus::SUCCESS->value, $this->restoreRow()->outcome);
+        $this->assertVisitAnswer($replacement, $round, VisitRestoreResult::Restored);
+        $this->assertVisitAnswer($replacement, $first, VisitRestoreResult::Unknown);
+    }
+
+    /** @return iterable<string, array{?int, bool, bool, VisitRestoreResult}> Child, barrier and generation at completion */
+    public static function visitOutcomes(): iterable
+    {
+        yield 'installed' => [ExitCode::SUCCESS, true, true, VisitRestoreResult::Restored];
+        yield 'intact' => [BackupConstants::RESTORE_EXIT_DATABASE_INTACT, true, true, VisitRestoreResult::Untouched];
+        yield 'failed with an open window' => [ExitCode::ERROR, true, true, VisitRestoreResult::Unknown];
+        yield 'stopped' => [null, true, true, VisitRestoreResult::Unknown];
+        yield 'incomplete' => [ExitCode::SUCCESS, false, true, VisitRestoreResult::Unknown];
+        yield 'another generation' => [ExitCode::SUCCESS, true, false, VisitRestoreResult::Unknown];
+    }
+
+    /**
+     * @param ?int $exit Child exit fact
+     * @param bool $complete Whether the reread completed
+     * @param bool $sameGeneration Whether the same freeze still holds
+     * @param VisitRestoreResult $expected Result available to the dispatched worker
+     */
+    #[DataProvider('visitOutcomes')]
+    public function testTheVisitResultBelongsToTheInitiatingRun(?int $exit, bool $complete, bool $sameGeneration, VisitRestoreResult $expected): void
+    {
+        [$agent, $round, $enable, $id] = $this->restoreAwaitingVerdict($exit);
+        if (!$sameGeneration) {
+            $this->freeze(StateProtectedModeRuntime::PHASE_ACTIVE, $enable, new FreezeGeneration()->nextId());
+        }
+        $agent->onDbReHydrateComplete(new DbReHydrateOutcome($complete, $complete ? [] : ['worker #2: timeout'], $id));
+        self::assertSame($complete, in_array(SignalTypeConstants::PROTECTED_MODE_VERIFY, $this->queuedSignalTypes(), true));
+        $this->freeze(StateProtectedModeRuntime::PHASE_INACTIVE);
+        $this->assertVisitAnswer($agent, $round, $expected);
+        $this->assertVisitAnswer($agent, new VisitRestore($round->freezeAttemptId, 'other'), VisitRestoreResult::Unknown);
+        $this->assertVisitAnswer($agent, new VisitRestore(str_repeat('b', 32), $round->freezeId), VisitRestoreResult::Unknown);
+        $this->assertVisitAnswer(new BackupAgent(), $round, VisitRestoreResult::Unknown);
+        $this->assertVisitAnswer($agent, $round, $expected);
+
+        [$again] = $this->requestRestore($agent);
+        self::assertNotSame($round->freezeAttemptId, $again->freezeAttemptId);
+        $this->assertVisitAnswer($agent, $round, VisitRestoreResult::Unknown);
+    }
+
+    /**
+     * @param ?int $exit Child exit fact
+     * @return array{BackupAgent, VisitRestore, ProtectedModeEnableSignalData, string} Instance, freeze, request and announcement id
+     */
+    private function restoreAwaitingVerdict(?int $exit): array
+    {
+        Hilos::$env = $environment = new BackupAgentRestoreBarrierTestEnv(clusterEnabled: true);
+        $agent = new BackupAgent();
+        [$enable, $request] = $this->requestRestore($agent);
+        $round = new VisitRestore($enable->freezeAttemptId, new FreezeGeneration()->nextId());
+        $this->freeze(StateProtectedModeRuntime::PHASE_ACTIVE, $enable, $round->freezeId);
+        $this->assertVisitAnswer($agent, $round, VisitRestoreResult::Unknown);
+
+        // Interrupt the real continuation at its first CLI read, then supply the child exit without spawning one.
+        $environment->beforeLaunch = new RuntimeException('Child exit supplied by the fixture');
+        try {
+            $agent->deliverProtectedModeOutcome($request, new ProtectedModeRequestOutcome(DeliveryOutcome::Done, freezeId: $round->freezeId));
+            self::fail('The matched freeze must reach the launch');
+        } catch (RuntimeException $interrupted) {
+            self::assertSame($environment->beforeLaunch, $interrupted);
+        }
+        $environment->beforeLaunch = null;
+        $this->endRestoreChild($agent, $exit);
+        $id = $this->takeRehydrateId();
+        $this->assertVisitAnswer($agent, $round, VisitRestoreResult::Unknown);
+
+        return [$agent, $round, $enable, $id];
+    }
+
+    /**
+     * @param BackupAgent $agent Initiator receiving the check
+     * @param VisitRestore $round Coordinates the worker retained across the lift
+     * @param VisitRestoreResult $expected Current decision
+     */
+    private function assertVisitAnswer(BackupAgent $agent, VisitRestore $round, VisitRestoreResult $expected): void
+    {
+        $claim = str_repeat('ac', 16);
+        $check = new BackupVisitCheckSignalData($claim, $round);
+        new AnalyticsVisitsAgent()->sendToAgent(HilosSignalConstants::BACKUP_AGENT_VISIT_CHECK, $check);
+        $ask = SignalDTO::fromArray(Hilos::$sr->getNextQueuedSignal()->toArray());
+        self::assertSame('backup_agent_visit_check', $ask->signalName->getName());
+        self::assertInstanceOf(AgentSignalData::class, $ask->data);
+        self::assertEquals($check, $ask->data->data);
+        $fields = ['claimId' => $claim, 'freezeAttemptId' => $round->freezeAttemptId, 'freezeId' => $round->freezeId];
+        self::assertSame($fields, $ask->data->data->toArray());
+        $agent->onSignalAgent($ask->data, SignalSource::describe($ask->signalSource), $ask->signalName->getName());
+        $answer = SignalDTO::fromArray(Hilos::$sr->getNextQueuedSignal()->toArray());
+        self::assertSame('analytics_visits_restore_checked', $answer->signalName->getName());
+        self::assertInstanceOf(AgentSignalData::class, $answer->data);
+        self::assertEquals(new AnalyticsVisitsRestoreCheckedSignalData($claim, $round, $expected), $answer->data->data);
+        self::assertSame($fields + ['result' => $expected->value], $answer->data->data->toArray());
+        self::assertNull(Hilos::$sr->getNextQueuedSignal());
     }
 
     /** @return iterable<string, array{?BackupScope, bool}> Index row at admission and whether the child reports its copy */
@@ -473,7 +642,7 @@ final class BackupAgentRestoreBarrierTest extends TestCase
                     ? BackupProgressMarker::restoreOmissionsStatement(BackupJournalArchiveMonthOmission::listOf($journalArchive))
                     : null,
             );
-            $agent->onDbReHydrateComplete(new DbReHydrateOutcome(true, []));
+            $agent->onDbReHydrateComplete(new DbReHydrateOutcome(true, [], $this->takeRehydrateId()));
 
             $batch = DeferredNotificationQueue::take();
             $this->assertNotNull($batch);
@@ -499,9 +668,9 @@ final class BackupAgentRestoreBarrierTest extends TestCase
     {
         $agent = $this->admittedRestore();
         $this->endRestoreChild($agent, ExitCode::SUCCESS);
-        $this->queuedSignalTypes();
+        $id = $this->takeRehydrateId();
 
-        $agent->onDbReHydrateComplete(new DbReHydrateOutcome(false, ['worker #2: timeout']));
+        $agent->onDbReHydrateComplete(new DbReHydrateOutcome(false, ['worker #2: timeout'], $id));
 
         $this->assertNotContains(
             SignalTypeConstants::PROTECTED_MODE_VERIFY,
@@ -520,7 +689,7 @@ final class BackupAgentRestoreBarrierTest extends TestCase
         $agent = $this->admittedRestore();
         $this->endRestoreChild($agent, ExitCode::SUCCESS);
 
-        $agent->onDbReHydrateComplete(new DbReHydrateOutcome(false, ['node-b: timeout']));
+        $agent->onDbReHydrateComplete(new DbReHydrateOutcome(false, ['node-b: timeout'], $this->takeRehydrateId()));
 
         $this->assertSame(BackupStatus::ERROR->value, $this->restoreRow()->outcome);
         $this->assertStringContainsString('node-b: timeout', (string)$this->restoreRow()->failureReason);
@@ -532,9 +701,9 @@ final class BackupAgentRestoreBarrierTest extends TestCase
         // (HIL-481); what the barrier decides is whether it may be moved on at all.
         $agent = $this->admittedRestore();
         $this->endRestoreChild($agent, ExitCode::ERROR);
-        $this->queuedSignalTypes();
+        $id = $this->takeRehydrateId();
 
-        $agent->onDbReHydrateComplete(new DbReHydrateOutcome(true, []));
+        $agent->onDbReHydrateComplete(new DbReHydrateOutcome(true, [], $id));
 
         $this->assertContains(SignalTypeConstants::PROTECTED_MODE_VERIFY, $this->queuedSignalTypes());
         $this->assertSame(BackupStatus::ERROR->value, $this->restoreRow()->outcome);
@@ -546,10 +715,11 @@ final class BackupAgentRestoreBarrierTest extends TestCase
         // create slot into a second child.
         $agent = $this->admittedRestore();
         $this->endRestoreChild($agent, ExitCode::SUCCESS);
-        $agent->onDbReHydrateComplete(new DbReHydrateOutcome(true, []));
+        $id = $this->takeRehydrateId();
+        $agent->onDbReHydrateComplete(new DbReHydrateOutcome(true, [], $id));
         $this->queuedSignalTypes();
 
-        $agent->onDbReHydrateComplete(new DbReHydrateOutcome(false, ['worker #2: timeout']));
+        $agent->onDbReHydrateComplete(new DbReHydrateOutcome(false, ['worker #2: timeout'], $id));
 
         $this->assertNotContains(SignalTypeConstants::PROTECTED_MODE_VERIFY, $this->queuedSignalTypes());
         $this->assertSame(BackupStatus::SUCCESS->value, $this->restoreRow()->outcome);
@@ -562,10 +732,11 @@ final class BackupAgentRestoreBarrierTest extends TestCase
         // own shutdown. A verdict landing after that shutdown must not re-finish the run.
         $agent = $this->admittedRestore();
         $this->endRestoreChild($agent, ExitCode::SUCCESS);
+        $id = $this->takeRehydrateId();
         $agent->onStop();
         $this->queuedSignalTypes();
 
-        $agent->onDbReHydrateComplete(new DbReHydrateOutcome(true, []));
+        $agent->onDbReHydrateComplete(new DbReHydrateOutcome(true, [], $id));
 
         $this->assertNotContains(SignalTypeConstants::PROTECTED_MODE_VERIFY, $this->queuedSignalTypes());
         $this->assertSame(BackupStatus::ERROR->value, $this->restoreRow()->outcome);
@@ -669,6 +840,7 @@ final class BackupAgentRestoreBarrierTest extends TestCase
             $agent->deliverProtectedModeOutcome($request, new ProtectedModeRequestOutcome(DeliveryOutcome::Unknown));
             $agent->onTick();
             $this->assertSame([], $this->queuedSignalTypes());
+            $this->assertVisitAnswer($agent, new VisitRestore($enable->freezeAttemptId, $generation), VisitRestoreResult::Untouched);
             $this->assertSame($failure, $this->restoreRow()->failureReason);
             $this->assertSame(StateProtectedModeRuntime::PHASE_ACTIVATING, Hilos::$rt->hilosProtectedModeRuntime->phase);
         } finally {
@@ -766,6 +938,8 @@ final class BackupAgentRestoreBarrierTest extends TestCase
         $this->assertContainsOnlyPreImportProgress($this->queuedSignalTypes());
         $agent->deliverProtectedModeOutcome($retryRequest, $ready);
         $this->assertSame([], $this->queuedSignalTypes());
+        $this->assertVisitAnswer($agent, new VisitRestore($retry->freezeAttemptId, null), VisitRestoreResult::Untouched);
+        $this->assertVisitAnswer($agent, new VisitRestore($first->freezeAttemptId, null), VisitRestoreResult::Unknown);
     }
 
     public function testAWaitTheDaemonHasNotAnsweredYetSurvivesAnyNumberOfTicks(): void
@@ -1011,6 +1185,29 @@ final class BackupAgentRestoreBarrierTest extends TestCase
         $end($agent, $exitCode, $scope, $stdout);
     }
 
+    /** @return string The single announcement from this child, before any verification request */
+    private function takeRehydrateId(): string
+    {
+        $id = null;
+        $signals = [];
+        while (($signal = Hilos::$sr->getNextQueuedSignal()) !== null) {
+            $signals[] = $signal->signalType->getType();
+            if ($signal->signalType->getType() === SignalTypeConstants::DB_REHYDRATE) {
+                self::assertNull($id);
+                self::assertInstanceOf(DbReHydrateSignalData::class, $signal->data);
+                self::assertSame(BackupAgent::AGENT_TYPE, $signal->data->agentId);
+                $id = $signal->data->rehydrateId;
+                self::assertNotNull($id);
+            }
+        }
+        self::assertContains(SignalTypeConstants::DB_REHYDRATE, $signals);
+        self::assertNotContains(SignalTypeConstants::PROTECTED_MODE_VERIFY, $signals);
+        self::assertNotNull($id);
+        self::assertMatchesRegularExpression('/\A[0-9a-f]{32}\z/', $id);
+
+        return $id;
+    }
+
     /**
      * Drains the queue and names what the agent asked for since the last drain.
      *
@@ -1209,6 +1406,8 @@ final class BackupAgentRestoreBarrierTestEnv extends EnvAccessor
 {
     public bool $refuseLaunch = false;
 
+    public ?RuntimeException $beforeLaunch = null;
+
     /**
      * @param string $backupDir Backup and deferred notice directory
      * @param bool $clusterEnabled Whether to require the local node and a generation
@@ -1232,6 +1431,9 @@ final class BackupAgentRestoreBarrierTestEnv extends EnvAccessor
      */
     public function effectiveValueFor(string $key): mixed
     {
+        if ($key === EnvConstants::BACKUP_CLI_ENTRY->name && $this->beforeLaunch !== null) {
+            throw $this->beforeLaunch;
+        }
         if ($key === EnvConstants::BACKUP_CLI_ENTRY->name && $this->refuseLaunch) {
             throw new EnvException('unit refusal before child construction');
         }

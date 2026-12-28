@@ -29,12 +29,8 @@ use Hilos\Database\MigrationClaim;
  *   a daemon ({@see AdminViewModeStartup}), before any agent exists.
  *   **`hilos_database_marker`** is created there as well, and is written by the start of a
  *   daemon in a cluster ({@see DatabaseMarker}), before the peer port opens.
- * - **The analytics tables** are append-only facts and their dictionaries, written in
- *   bulk on the hot path.
- *
- * Whether any analytics table gets an Entity is an Analytics Phase-2 question, HIL-1402;
- * its standing decision is ORM only over aggregate tables, with raw facts staying on raw
- * SQL. Until then, the tables are declared here rather than passing unnoticed.
+ * - **Analytics sources** include raw facts, their dictionaries and visit input marks.
+ *   The visit result tables have Entities. AnalyticsTables joins both groups for installation.
  *
  * Names are spelled out one by one, never matched by a `hilos_analytics_*` prefix: a
  * prefix rule would also wave through a table nobody meant to ship, which is exactly
@@ -46,6 +42,8 @@ use Hilos\Database\MigrationClaim;
  */
 final class FrameworkTablesWithoutEntity implements TablesWithoutEntityProvider
 {
+    public const string VISIT_INPUT = 'hilos_analytics_visit_input';
+
     /**
      * Returns the framework tables that no Entity maps, in the form the audit subtracts.
      *
@@ -98,6 +96,7 @@ final class FrameworkTablesWithoutEntity implements TablesWithoutEntityProvider
             'hilos_analytics_loss' => ['from_ts', 'to_ts'],
             'hilos_analytics_setting_change' => ['changed_ts'],
             'hilos_analytics_ws_run_end' => ['ended_by_ts'],
+            self::VISIT_INPUT => [],
             MigrationClaim::TABLE => ['claimed_at'],
             AdminViewModeLatchTable::TABLE => ['closed_at'],
             DatabaseMarker::TABLE => ['written_at'],
@@ -111,7 +110,7 @@ final class FrameworkTablesWithoutEntity implements TablesWithoutEntityProvider
     }
 
     /**
-     * @return list<string> Analytics tables from the existing verdict, excluding migration bootstrap tables
+     * @return list<string> Analytics sources outside the ORM in stub creation order
      */
     public static function analyticsTables(): array
     {
@@ -134,12 +133,9 @@ final class FrameworkTablesWithoutEntity implements TablesWithoutEntityProvider
      * migrated database; a table a project does not create on a given database is simply
      * never seen by the gates, so the framework may classify everything it ships.
      *
-     * Analytics is classified per column, not per table. Purging it whole is not
-     * available: its name and dictionary tables are RESTRICT parents of the fact tables,
-     * and the compatibility gate refuses a purge held back by such a key. So the
-     * identifying columns are named one by one - tokens hashed, addresses nulled, free
-     * text masked - and the two tables whose payload is a NOT NULL `json` column are
-     * purged instead, which their all-SET NULL incoming keys allow.
+     * The compatibility gate refuses to purge a dictionary with incoming RESTRICT keys.
+     * Its identifying columns need individual strategies. Tables such as visit input
+     * can be emptied whole because no such key holds their rows in place.
      *
      * @return array<string, array<string, AnonymizationStrategy>|AnonymizationStrategy> Table name to its
      *     per-column strategies, or to {@see AnonymizationStrategy::PURGE} for a table emptied whole
@@ -215,6 +211,7 @@ final class FrameworkTablesWithoutEntity implements TablesWithoutEntityProvider
             'hilos_analytics_loss' => [],
             'hilos_analytics_setting_change' => [],
             'hilos_analytics_ws_run_end' => [],
+            self::VISIT_INPUT => AnonymizationStrategy::PURGE,
         ];
     }
 
@@ -228,7 +225,7 @@ final class FrameworkTablesWithoutEntity implements TablesWithoutEntityProvider
      * framework's own writing say nothing about a person on their own; what an analytics
      * fact knows about one it knows through the dictionary rows named in {@see self::pii()}.
      *
-     * The two purged tables name none: no row of them survives a restore.
+     * Purged tables name no columns here. An anonymized restore empties them.
      *
      * @return array<string, list<string>> Table name to its non-personal columns
      */
@@ -399,6 +396,7 @@ final class FrameworkTablesWithoutEntity implements TablesWithoutEntityProvider
             'hilos_analytics_setting_change' => ['id', 'change_key', 'setting_key', 'operation', 'changed_ts'],
             // The same verdict as the connection's: a machine, the random name of one launch and a service moment.
             'hilos_analytics_ws_run_end' => ['id', 'node_id', 'run_key', 'ended_by_ts'],
+            self::VISIT_INPUT => [],
         ];
     }
 }

@@ -5,11 +5,13 @@ declare(strict_types=1);
 namespace Hilos\ProtectedMode;
 
 use Generator;
+use Hilos\Cluster\Peer\Topic\FreezeIntent;
 use Hilos\Cluster\Peer\Topic\FreezePreparedDescriptor;
 use Hilos\Cluster\Peer\Topic\FreezeReleaseEvidence;
 use Hilos\Cluster\Peer\Topic\FreezeWindow;
 use Hilos\Database\DTO\ReHydrateVerdict;
 use Hilos\Runtime\RtPreparedDraft;
+use WeakReference;
 
 /** One local application attempt, with a lifetime independent of its freeze generation. */
 final class ProtectedModeCatchUpWork
@@ -29,9 +31,13 @@ final class ProtectedModeCatchUpWork
     /** @var ?Generator<int, int, mixed, bool> Exact release of the locally occupied generation */
     public ?Generator $releaseProof = null;
 
-    public ?FreezeReleaseEvidence $refreezeEvidence = null;
+    /** @var ?WeakReference<FreezeIntent|FreezeReleaseEvidence> Exact restore close, or shared release evidence for other transitions */
+    public ?WeakReference $refreezeSource = null;
 
-    /** @var ?Generator<int, int, mixed, bool> Proof that the local roster may continue under a full refreeze */
+    /** @var ?array{WeakReference, ?WeakReference} Mounted row and generation from which this proof started */
+    public ?array $refreezeBasis = null;
+
+    /** @var ?Generator<int, int, mixed, RefreezeProof> Relationship of the installed and incoming full freezes */
     public ?Generator $refreezeProof = null;
 
     /** Accepted immutable window that selected the right currently being written. */
@@ -58,6 +64,11 @@ final class ProtectedModeCatchUpWork
 
     /** Whether the opening notice has considered the initiating session. */
     public bool $windowInitiatorConsidered = false;
+
+    /** @param ?FreezeIntent $promotionSource Original publication selected before reissuing the target in this term */
+    public function __construct(public readonly ?FreezeIntent $promotionSource = null)
+    {
+    }
 
     /**
      * Records only the first result for this attempt.

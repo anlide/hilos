@@ -8,13 +8,20 @@ use Hilos\Constants\HilosSignalConstants;
 use Hilos\Constants\SignalConstants;
 use Hilos\Cluster\NodeRole;
 use Hilos\Core\Analytics\AnalyticsJournalRecord;
+use Hilos\Core\Analytics\AnalyticsVisitInput;
 use Hilos\Core\Analytics\AnalyticsWriterAgent;
 use Hilos\Core\Analytics\DTO\AnalyticsJournalLoadedSignalData;
 use Hilos\Core\Analytics\DTO\AnalyticsJournalPortionSignalData;
 use Hilos\Core\Analytics\DTO\AnalyticsJournalReadSignalData;
 use Hilos\Core\Analytics\DTO\AnalyticsJournalReadySignalData;
+use Hilos\Core\Analytics\DTO\AnalyticsVisitsChangedSignalData;
+use Hilos\Core\Exception\InvalidArgumentException;
 use Hilos\Core\Router\AgentSignalData;
+use Hilos\Core\Router\SignalDataInterface;
+use Hilos\Core\Router\SignalNameInterface;
 use Hilos\Core\Router\SignalRouter;
+use Hilos\Core\Router\SignalSourceInterface;
+use Hilos\Core\Router\SignalTypeInterface;
 use Hilos\Database\Database;
 use Hilos\Database\DatabaseException;
 use Hilos\Hilos;
@@ -191,6 +198,61 @@ final class AnalyticsWriterAgentIntegrationTest extends AnalyticsSchemaIntegrati
 
         $this->assertLoaded(self::FILE);
         $this->assertSame([['0']], $this->rows('SELECT COUNT(*) FROM `hilos_analytics_worker_session`'));
+    }
+
+    public function testOnlyNewWorkWakesVisitsAfterConfirmationEvenIfTheNoticeCannotBeQueued(): void
+    {
+        Hilos::$sr = $router = new class extends SignalRouter {
+            public bool $refuseNotice = false;
+            public bool $insideTransaction = false;
+
+            public function queueSignal(
+                SignalSourceInterface $signalSource,
+                SignalTypeInterface $signalType,
+                SignalNameInterface $signalName,
+                SignalDataInterface $signalData,
+            ): void {
+                if ($signalName->getName() === HilosSignalConstants::ANALYTICS_VISITS_CHANGED) {
+                    $this->insideTransaction = Database::hasOpenTransactions();
+                    if ($this->refuseNotice) {
+                        throw new InvalidArgumentException('Cannot queue test notice');
+                    }
+                }
+                parent::queueSignal($signalSource, $signalType, $signalName, $signalData);
+            }
+        };
+        $writer = $this->startedWriter();
+        $lastId = 0;
+        foreach ([self::FILE, self::SECOND_FILE] as $file) {
+            $lines = [
+                $this->line(AnalyticsJournalRecord::wsConnectionAttach($file, 'one', null, null, self::T0)),
+                $this->line(AnalyticsJournalRecord::wsConnectionAttach('other-' . $file, 'two', null, null, self::T0)),
+            ];
+            $writer->step(self::T0);
+            $this->assertRead('', 0);
+            $writer->applyPortion($this->portion($file, 0, 90, $lines, true), self::T0);
+            $receipt = $this->nextFrame(HilosSignalConstants::ANALYTICS_JOURNAL_LOADED);
+            self::assertSame($file, $receipt->file);
+            $id = AnalyticsVisitInput::latestId();
+            self::assertGreaterThan($lastId, $id);
+            self::assertFalse($router->insideTransaction);
+            if ($router->refuseNotice) {
+                self::assertSame(1, substr_count($this->agentLog(), 'Cannot queue test notice'));
+            } else {
+                $notice = $this->nextFrame(HilosSignalConstants::ANALYTICS_VISITS_CHANGED);
+                self::assertInstanceOf(AnalyticsVisitsChangedSignalData::class, $notice);
+                self::assertSame($id, $notice->inputId);
+            }
+            $this->assertNothingSent();
+            $writer->step(self::T0);
+            $this->assertRead('', 0);
+            $writer->applyPortion($this->portion($file, 0, 90, $lines, true), self::T0);
+            $this->assertLoaded($file);
+            self::assertSame($id, AnalyticsVisitInput::latestId());
+            $lastId = $id;
+            $router->refuseNotice = true;
+        }
+        self::assertSame([['2']], $this->rows('SELECT COUNT(*) FROM hilos_analytics_journal_file'));
     }
 
     /**

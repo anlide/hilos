@@ -303,6 +303,8 @@ use ReflectionProperty;
 use ReflectionClass;
 use Hilos\Core\Agent\Daemon\StatusAgentDaemon;
 use Hilos\Core\Agent\TopologyAgentFactory;
+use Hilos\Core\Analytics\AnalyticsVisitsAgent;
+use Hilos\Core\Analytics\AnalyticsVisitsAgentDaemon;
 use Hilos\Core\Feature\FeatureRegistry;
 use Hilos\Database\Migration\FrameworkSchemaCatalog;
 use Hilos\Database\Settings\Validation\NonNegativeIntegerRule;
@@ -1670,6 +1672,7 @@ final class ChatTopologyRegistryTest extends TestCase
             HilosAgentType::HILOS_DAEMON_COLLECTOR,
             HilosAgentType::HILOS_STATUS,
             HilosAgentType::HILOS_ANALYTICS_WRITER,
+            HilosAgentType::HILOS_ANALYTICS_VISITS,
             HilosAgentType::HILOS_AUTH_THROTTLE,
             HilosAgentType::HILOS_AUTH_CODE,
         ], array_keys(Hilos::AGENTS));
@@ -1682,6 +1685,22 @@ final class ChatTopologyRegistryTest extends TestCase
             $this->assertNotNull($workerClass);
             $this->assertSame($agentType, $workerClass::AGENT_TYPE);
         }
+    }
+
+    public function testVisitsRunInOnePolicyPlacedWorker(): void
+    {
+        $type = HilosAgentType::HILOS_ANALYTICS_VISITS;
+        self::assertSame([
+            AgentRegistryKey::WORKER => AnalyticsVisitsAgent::class,
+            AgentRegistryKey::DAEMON => AnalyticsVisitsAgentDaemon::class,
+            AgentRegistryKey::SCOPE => AgentScope::CLUSTER,
+            AgentRegistryKey::PLACEMENT => AgentPlacement::POLICY,
+        ], Hilos::AGENTS[$type]);
+        self::assertInstanceOf(AnalyticsVisitsAgent::class, TopologyAgentFactory::createWorker(Hilos::class, $type, null));
+        $daemon = TopologyAgentFactory::createDaemon(Hilos::class, $type, null);
+        self::assertInstanceOf(AnalyticsVisitsAgentDaemon::class, $daemon);
+        self::assertTrue($daemon->requiresMonopolisticProcess());
+        self::assertSame($type, Hilos::getAgentSignalRoutes()[HilosSignalConstants::ANALYTICS_VISITS_CHANGED]);
     }
 
     /**
@@ -1756,6 +1775,7 @@ final class ChatTopologyRegistryTest extends TestCase
             HilosAgentType::HILOS_DAEMON_COLLECTOR,
             HilosAgentType::HILOS_STATUS,
             HilosAgentType::HILOS_ANALYTICS_WRITER,
+            HilosAgentType::HILOS_ANALYTICS_VISITS,
             AgentType::HILOS_AUTH_THROTTLE,
         ], $policyPlaced);
     }

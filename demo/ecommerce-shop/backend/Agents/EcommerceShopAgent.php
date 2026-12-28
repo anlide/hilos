@@ -16,6 +16,7 @@ use Demo\EcommerceShop\Hilos;
 use Demo\EcommerceShop\Runtime\View\Context\EcommerceShopRtContext;
 use Hilos\Auth\Session\DTO\SessionRotateSignalData;
 use Hilos\Auth\Session\DTO\SessionStateSignalData;
+use Hilos\Auth\Session\SessionStateRecipients;
 use Hilos\Cluster\Connections\ConnectionOrderResult;
 use Hilos\Cluster\Peer\Topic\ConnectionsGroupOperation;
 use Hilos\Cluster\Peer\Topic\ConnectionsOrderKind;
@@ -29,7 +30,6 @@ use Hilos\Core\Group\GroupMembership;
 use LogicException as NativeLogicException;
 use Hilos\Core\Page\PageAccessReassessment;
 use Hilos\Core\Router\AgentSignalData;
-use Hilos\Core\Router\DTO\RelayedActionReplyDTO;
 use Hilos\Core\Router\SignalSource;
 use Hilos\Core\TruthSource\TruthSourceOperation;
 use Hilos\Database\Context\HilosDbContext;
@@ -99,9 +99,12 @@ final class EcommerceShopAgent extends AbstractAgent
      */
     private function applySessionState(SessionStateSignalData $frame): void
     {
-        $acceptKeys = Hilos::$rt->connections->acceptKeysForSessionFrame($frame->acceptKeys, $frame->sessionToken);
+        $acceptKeys = SessionStateRecipients::beginProjectDelivery($this, $frame, Hilos::$rt->connections);
         if ($acceptKeys === []) {
-            $this->wakeCartTransfer($frame);
+            // A saved transfer can resume even when the frame names no sockets.
+            if ($frame->acceptKeys === []) {
+                $this->wakeCartTransfer($frame);
+            }
             return;
         }
 
@@ -121,9 +124,7 @@ final class EcommerceShopAgent extends AbstractAgent
             $cartGroup = CartGroup::forSession($guestCart->sessionId, $guestCart->cartEpoch);
         }
 
-        // One identity for the whole frame: every socket it reaches belongs to the one session
-        // it is about - the ones it names and the rest of the session's, which only this
-        // register knows of yet.
+        // All recipients of a frame share its handshake identity.
         $identity = $this->handshakeIdentity($frame);
 
         $remaining = count($acceptKeys);
@@ -158,7 +159,7 @@ final class EcommerceShopAgent extends AbstractAgent
                     $this->askForCart($userId, $guestCart);
                 }
                 if ($answer) {
-                    $this->answerLibraryAction($frame);
+                    SessionStateRecipients::answerAction($this, $frame);
                 }
             } finally {
                 if ($last && $canWake) {
@@ -169,9 +170,11 @@ final class EcommerceShopAgent extends AbstractAgent
 
         foreach ($acceptKeys as $acceptKey) {
             $queue = $this->sessionTurns[$acceptKey] ??= new SplQueue();
+            // The guest cart read also checked the stored identity for a turn that starts now.
+            $guestChecked = $guestCart !== null && $queue->isEmpty();
             $queue->enqueue(new EcommerceShopSessionTurn(
                 fn (Closure $current, Closure $finish) => $this->compareSessionCart(
-                    $acceptKey, $frame, $identity, $cartGroup, $markIdentityChange, $current, $finish,
+                    $acceptKey, $frame, $identity, $cartGroup, $guestChecked, $markIdentityChange, $current, $finish,
                 ),
                 static fn (?bool $settled) => $finishFrame($acceptKey, $settled),
             ));
@@ -220,6 +223,7 @@ final class EcommerceShopAgent extends AbstractAgent
      * @param SessionStateSignalData $frame Original session frame awaiting settlement
      * @param HandshakeResponseSignalData $identity Handshake identity selected for the frame
      * @param ?string $cartGroup Desired cart selection
+     * @param bool $guestChecked Whether this turn starts with a fresh guest cart read
      * @param Closure(string): void $markIdentityChange Records a live socket whose identity was changed by this frame
      * @param Closure(): bool $current Whether the original frame still owns this turn
      * @param Closure(?bool): void $finish Releases the turn, with null for a refused identity write
@@ -227,9 +231,15 @@ final class EcommerceShopAgent extends AbstractAgent
      */
     private function compareSessionCart(
         string $acceptKey, SessionStateSignalData $frame, HandshakeResponseSignalData $identity,
-        ?string $cartGroup, Closure $markIdentityChange, Closure $current, Closure $finish,
+        ?string $cartGroup, bool $guestChecked, Closure $markIdentityChange, Closure $current, Closure $finish,
     ): void {
         $connection = Hilos::$rt->connections[$acceptKey] ?? null;
+        if (!SessionStateRecipients::canApply($frame, $connection?->sessionId)
+            || ($connection === null && $frame->sessionId !== null && !$guestChecked && !SessionStateRecipients::isCurrent($frame))) {
+            $finish(null);
+            return;
+        }
+
         $identityChanged = $connection !== null && ($connection->userId !== $frame->userId
             || ($frame->userId === null && $connection->sessionId !== $frame->sessionId));
 
@@ -418,37 +428,6 @@ final class EcommerceShopAgent extends AbstractAgent
         } elseif ($guestCart !== null) {
             $this->sendToAgent(EcommerceShopSignalConstants::GUEST_CART_SEND, $guestCart);
         }
-    }
-
-    /**
-     * Answers the action the frame finished, when somebody is waiting on it.
-     *
-     * The library deferred its own ack so that the answer would leave from behind the
-     * identity it announces (HIL-622), and since the split that identity is sent from here -
-     * so the answer is sent from here too.
-     *
-     * The reply goes on exactly as the library serialized it ({@see RelayedActionReplyDTO}): a
-     * sign-in outcome, or the code-send reply of a profile window (HIL-1186), which is not one.
-     *
-     * @param SessionStateSignalData $frame Session state that may end a tracked action
-     * @throws InvalidArgumentException When the reply signal cannot be named
-     */
-    private function answerLibraryAction(SessionStateSignalData $frame): void
-    {
-        $action = $frame->action;
-        $requestId = $frame->requestId;
-        $acceptKey = $frame->initiatorAcceptKey();
-        if ($action === null || $requestId === null || $acceptKey === null) {
-            return;
-        }
-
-        $outcome = $frame->outcome;
-        $this->sendActionSuccess(
-            $acceptKey,
-            $action,
-            $requestId,
-            $outcome === null ? null : new RelayedActionReplyDTO($outcome),
-        );
     }
 
     /**

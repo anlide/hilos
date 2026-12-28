@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Hilos\Cluster\Peer;
 
+use Hilos\Cluster\Peer\DTO\PeerVisitClaimDTO;
 use Hilos\Cluster\Peer\Request\PeerRequestReply;
 use Hilos\Cluster\Peer\DTO\PeerFreezePartDTO;
 use Hilos\Cluster\Peer\DTO\PeerRequestOutcomeDTO;
@@ -363,6 +364,9 @@ final class PeerLink extends AbstractClient
      */
     private static function agentIdsOf(PeerDTO $frame): array
     {
+        if ($frame instanceof PeerVisitClaimDTO) {
+            return [$frame->claim->agentId];
+        }
         if ($frame instanceof PeerRequestOutcomeDTO) {
             return match (true) {
                 $frame->reply !== null => self::agentIdsOf($frame->reply),

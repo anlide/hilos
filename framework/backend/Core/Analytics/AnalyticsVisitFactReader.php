@@ -7,6 +7,7 @@ namespace Hilos\Core\Analytics;
 use Closure;
 use Hilos\Core\Exception\InvalidArgumentException;
 use Hilos\Database\Database;
+use Hilos\Database\DatabaseConnectionDefaults;
 use Hilos\Database\DatabaseException;
 
 /**
@@ -14,8 +15,6 @@ use Hilos\Database\DatabaseException;
  *
  * Each stream has its own cursor. The caller assembles a consistent snapshot of
  * all three streams and the connection evidence before calculation.
- *
- * SCAFFOLD: not wired yet — HIL-2748 reads the snapshot for visit recalculation.
  */
 final class AnalyticsVisitFactReader
 {
@@ -33,7 +32,7 @@ final class AnalyticsVisitFactReader
      */
     public function boundaries(int $browserSessionId, int $afterId = 0, int $limit = self::MAX_PAGE_ROWS): AnalyticsVisitFactPage
     {
-        Database::sql(
+        $rows = Database::sql(
             'SELECT `id`, `created_ts`, `event_kind`, `session_id`, `user_id`, `subject_user_id`
              FROM `hilos_analytics_person_event`
              WHERE `browser_session_id` = ? AND `id` > ? AND `event_kind` IN (?, ?, ?, ?)
@@ -46,9 +45,10 @@ final class AnalyticsVisitFactReader
                 AnalyticsVisitEventKind::TakeoverStart->value,
                 AnalyticsVisitEventKind::TakeoverStop->value,
             ],
-        );
+            index: DatabaseConnectionDefaults::PRIMARY_INDEX,
+        )->rows();
 
-        return $this->page(Database::rows(), static fn (array $row): AnalyticsVisitFact => AnalyticsVisitFact::boundary(
+        return $this->page($rows, static fn (array $row): AnalyticsVisitFact => AnalyticsVisitFact::boundary(
             $browserSessionId,
             (int)$row['created_ts'],
             AnalyticsVisitEventKind::from($row['event_kind']),
@@ -69,7 +69,7 @@ final class AnalyticsVisitFactReader
      */
     public function actions(int $browserSessionId, int $afterId = 0, int $limit = self::MAX_PAGE_ROWS): AnalyticsVisitFactPage
     {
-        Database::sql(
+        $rows = Database::sql(
             'SELECT a.`id`, a.`created_ts`, LOWER(HEX(a.`action_key`)) AS `action_key`,
                     n.`name` AS `action_name`, LOWER(HEX(a.`page_key`)) AS `page_key`, p.`page_name`,
                     e.`actor_kind`, e.`user_id`, e.`subject_user_id`,
@@ -83,9 +83,10 @@ final class AnalyticsVisitFactReader
              WHERE c.`browser_session_id` = ? AND a.`id` > ?
              ORDER BY a.`id` LIMIT ' . max(1, min($limit, self::MAX_PAGE_ROWS)),
             [$browserSessionId, $afterId],
-        );
+            index: DatabaseConnectionDefaults::PRIMARY_INDEX,
+        )->rows();
 
-        return $this->page(Database::rows(), fn (array $row): AnalyticsVisitFact => $this->actionFact($browserSessionId, $row));
+        return $this->page($rows, fn (array $row): AnalyticsVisitFact => $this->actionFact($browserSessionId, $row));
     }
 
     /**
@@ -100,7 +101,7 @@ final class AnalyticsVisitFactReader
      */
     public function views(int $browserSessionId, int $afterId = 0, int $limit = self::MAX_PAGE_ROWS): AnalyticsVisitFactPage
     {
-        Database::sql(
+        $rows = Database::sql(
             'SELECT v.`id`, v.`created_ts`, LOWER(HEX(v.`page_key`)) AS `page_key`, v.`view_no`,
                     LOWER(HEX(v.`page_opening_key`)) AS `page_opening_key`, v.`page_view_kind`, p.`page_name`,
                     c.`node_id` IS NOT NULL AS `is_connection_opening_proven`
@@ -111,9 +112,10 @@ final class AnalyticsVisitFactReader
              WHERE c.`browser_session_id` = ? AND v.`id` > ?
              ORDER BY v.`id` LIMIT ' . max(1, min($limit, self::MAX_PAGE_ROWS)),
             [$browserSessionId, $afterId],
-        );
+            index: DatabaseConnectionDefaults::PRIMARY_INDEX,
+        )->rows();
 
-        return $this->page(Database::rows(), static fn (array $row): AnalyticsVisitFact => AnalyticsVisitFact::view(
+        return $this->page($rows, static fn (array $row): AnalyticsVisitFact => AnalyticsVisitFact::view(
             $browserSessionId,
             (int)$row['created_ts'],
             match ($row['page_view_kind']) {

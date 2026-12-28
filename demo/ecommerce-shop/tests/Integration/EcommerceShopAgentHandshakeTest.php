@@ -14,10 +14,20 @@ use Demo\EcommerceShop\Groups\CartGroup;
 use Demo\EcommerceShop\Hilos;
 use Demo\EcommerceShop\Pages\Hilos\Daemon\DaemonPlacementPage;
 use Demo\EcommerceShop\Runtime\View\Context\EcommerceShopRtContext;
+use Hilos\Auth\Flow\AuthFlowIntent;
+use Hilos\Auth\Flow\AuthFlowOutcome;
+use Hilos\Auth\Flow\AuthFlowStep;
+use Hilos\Auth\Library\DTO\CancelRegistrationActionDTO;
+use Hilos\Auth\Library\DTO\CancelSecondFactorActionDTO;
+use Hilos\Auth\SecondFactor\SecondFactorPendingMode;
 use Hilos\Auth\Session\DTO\LogoutActionDTO;
+use Hilos\Auth\Session\DTO\SessionRebindSignalData;
+use Hilos\Auth\Session\DTO\SessionRotateSignalData;
 use Hilos\Auth\Session\DTO\SessionStateSignalData;
 use Hilos\Auth\Session\SessionAck;
+use Hilos\Auth\Session\SessionStateRecipients;
 use Hilos\Constants\CliCommands;
+use Hilos\Constants\EnvConstants;
 use Hilos\Constants\HilosSignalConstants;
 use Hilos\Constants\HttpConstants;
 use Hilos\Constants\SignalConstants;
@@ -34,6 +44,7 @@ use Hilos\Core\Http\RequestQueryParams;
 use Hilos\Core\Page\ActionRouteConfig;
 use Hilos\Core\Page\DTO\PageAccessReassessConnectionsSignalData;
 use Hilos\Core\Page\DTO\PageAccessReassessUserSignalData;
+use Hilos\Core\Page\DTO\PageActionSuccessSignalData;
 use Hilos\Core\Page\DTO\PageResponseSignalData;
 use Hilos\Core\Page\DTO\PageSubscriptionErrorSignalData;
 use Hilos\Core\Page\HilosPageFactory;
@@ -49,6 +60,7 @@ use Hilos\Core\Sync\DTO\DbSyncUpdatedSignalData;
 use Hilos\Core\TruthSource\TruthSourceKeys;
 use Hilos\Database\Entity\Item\User as UserEntity;
 use Hilos\HilosException;
+use Hilos\I18n\I18nTestCommandConstants;
 use Hilos\Runtime\Exception\RtWriteBackpressureException;
 use Hilos\Runtime\Ordinary\RtOrdinaryAdmission;
 use Hilos\Runtime\Ordinary\RtOrdinaryQueue;
@@ -64,6 +76,7 @@ use Hilos\Users\AdminCommandConstants;
 use Hilos\Users\DTO\UserAdminCommandDoneSignalData;
 use Hilos\Users\DTO\UserAdminCommandSignalData;
 use Hilos\Utils\Helpers\RandomHelper;
+use Hilos\Utils\Helpers\TimeHelper;
 use PHPUnit\Framework\Attributes\TestWith;
 
 /**
@@ -173,6 +186,285 @@ final class EcommerceShopAgentHandshakeTest extends IntegrationTestCase
         self::assertNotNull($response);
         self::assertSame((int)$admin->id, $response->selfId);
         self::assertSame($admin->name, $response->selfName);
+    }
+
+    public function testSigningInAnswersTheConnectingGuestWithoutChangingTheRegisteredNeighbor(): void
+    {
+        $initiator = 'sign-in-tab';
+        $neighbor = 'registered-guest-tab';
+        $connecting = 'connecting-guest-tab';
+        $token = RandomHelper::hex(16);
+        $this->handshake($token, $initiator);
+        $this->handshake($token, $neighbor);
+
+        $neighborRow = Hilos::$rt->connections[$neighbor];
+        self::assertNotNull($neighborRow);
+        $guestSessionId = $neighborRow->sessionId;
+        self::assertNotNull($guestSessionId);
+        $guestGeneration = $neighborRow->membershipGeneration;
+        $cart = CartGroup::forSession($guestSessionId, 0);
+        $group = 'registered-guest-membership';
+        GroupMembership::join($neighbor, $group, $this->agent->getAgentSignalSource());
+        $this->drainSignals();
+        self::assertSame($group, $this->socket->router->groupSubscriptionName($neighbor, $group));
+        self::assertSame($cart, $this->socket->router->groupSubscriptionName($neighbor, CartGroup::NAME));
+
+        $person = Hilos::$db->users->actions->registerAdmin();
+        $library = $this->sessionsLibrary();
+        $origin = 'https://de.example.org';
+        $language = 'uk-UA,uk;q=0.9';
+        $country = 'UA';
+        $this->underAgent($library, static fn () => $library->onSignalCommand(
+            new CommandRequestDTO('connecting-tab-country', CliCommands::I18N_TEST_CONNECTION_COUNTRY, [
+                I18nTestCommandConstants::FIELD_COUNTRY => $country,
+            ]),
+            '',
+            '',
+        ));
+        $this->drainSignals();
+        $this->socket->open($connecting);
+        $handshake = new WebSocketHandshakeSignalDTO(
+            headers: [HttpConstants::HEADER_ACCEPT_LANGUAGE => $language, HttpConstants::HEADER_ORIGIN => $origin],
+            acceptKey: $connecting,
+            cookies: [],
+            clientIp: '127.0.0.1',
+            sessionToken: $token,
+        );
+        $this->underAgent($library, static fn () => $library->onSignalHandshake($handshake, '', ''));
+        $opening = $this->takeSessionFrames();
+        self::assertCount(1, $opening);
+        self::assertNull(Hilos::$rt->connections[$connecting]);
+
+        $rebind = new SessionRebindSignalData(sessionToken: $token, userId: (int)$person->id, initiatorAcceptKey: $initiator);
+        $this->underAgent($library, static fn () => $library->onSignalAgent(
+            new AgentSignalData($rebind), '', HilosSignalConstants::HILOS_SESSION_REBIND,
+        ));
+        $signIn = $this->takeSessionFrames();
+        self::assertCount(2, $signIn);
+        $bound = $signIn[0]->data->data;
+        $guest = $signIn[1]->data->data;
+        self::assertSame([$initiator], $bound->acceptKeys);
+        self::assertSame((int)$person->id, $bound->userId);
+        self::assertNotSame($token, $bound->sessionToken);
+        self::assertNotNull($bound->rotationTicket);
+        $rotation = Hilos::$rt->hilosSessionRotations[$bound->rotationTicket];
+        self::assertNotNull($rotation);
+        self::assertSame($bound->sessionToken, $rotation->sessionToken);
+        self::assertSame([$neighbor, $connecting], $rotation->acceptKeysToDrop);
+        self::assertSame(
+            [[$connecting], $token, null, null, $language, $country, $origin],
+            [$guest->acceptKeys, $guest->sessionToken, $guest->sessionId, $guest->userId,
+                $guest->acceptLanguage, $guest->connectionCountry, $guest->pageOrigin],
+        );
+
+        $hosts = EnvConstants::HILOS_LANGUAGE_HOSTS->name;
+        $mainHost = EnvConstants::HILOS_LANGUAGE_MAIN_HOST->name;
+        $previousHosts = getenv($hosts);
+        $previousMainHost = getenv($mainHost);
+        putenv($hosts . '=de=de.example.org');
+        putenv($mainHost . '=example.org');
+        try {
+            foreach ([...$opening, ...$signIn] as $signal) {
+                Hilos::$sr->queueSignalEnvelope($signal);
+            }
+            $this->deliverLibraryFrames($this->agent);
+            $signals = $this->takeSignals();
+        } finally {
+            putenv($previousHosts === false ? $hosts : $hosts . '=' . $previousHosts);
+            putenv($previousMainHost === false ? $mainHost : $mainHost . '=' . $previousMainHost);
+            Hilos::$rt->hilosSessionRotations->actions->forget($bound->rotationTicket);
+        }
+
+        self::assertSame(
+            [$guestSessionId, $guestGeneration],
+            [$neighborRow->sessionId, $neighborRow->membershipGeneration],
+            'Signing in another tab preserves the registered guest session and memberships until the drop',
+        );
+        self::assertNull($neighborRow->userId);
+        self::assertSame($token, $neighborRow->sessionToken);
+        self::assertSame($group, $this->socket->router->groupSubscriptionName($neighbor, $group));
+        self::assertSame($cart, $this->socket->router->groupSubscriptionName($neighbor, CartGroup::NAME));
+
+        $connectingRow = Hilos::$rt->connections[$connecting];
+        self::assertNotNull($connectingRow);
+        self::assertSame($token, $connectingRow->sessionToken);
+        self::assertNull($connectingRow->sessionId);
+        self::assertNull($connectingRow->userId);
+        self::assertSame('uk-UA,uk', $connectingRow->browserLanguages);
+        self::assertSame($country, $connectingRow->connectionCountry);
+        self::assertSame('de', $connectingRow->addressLanguage);
+        self::assertNull($this->socket->router->groupSubscriptionName($connecting, CartGroup::NAME));
+        self::assertSame($bound->sessionToken, Hilos::$rt->connections[$initiator]->sessionToken);
+        self::assertSame($bound->sessionId, Hilos::$rt->connections[$initiator]->sessionId);
+        self::assertSame((int)$person->id, Hilos::$rt->connections[$initiator]->userId);
+
+        $responses = [];
+        $tickets = [];
+        foreach ($signals as $signal) {
+            if ($signal->data instanceof PageAccessReassessConnectionsSignalData) {
+                self::assertNotContains($neighbor, $signal->data->acceptKeys);
+            }
+            if ($signal->data instanceof WebSocketSignalData) {
+                $answer = $signal->data->data;
+                if ($answer instanceof HandshakeResponseSignalData) {
+                    $responses[] = [$signal->data->targetAcceptKey, $answer->selfId];
+                } elseif ($answer instanceof SessionRotateSignalData) {
+                    $tickets[] = [$signal->data->targetAcceptKey, $answer->ticket];
+                }
+            }
+        }
+        self::assertSame([[$initiator, (int)$person->id], [$connecting, null]], $responses);
+        self::assertSame([[$initiator, $bound->rotationTicket]], $tickets);
+    }
+
+    /** A first handshake delayed past token rotation must leave both the new tab and its neighbor alone. */
+    public function testTheFirstAccountFrameNeedsTheStoredTokenBeforeJoiningTheCart(): void
+    {
+        $tab = 'connecting-account';
+        $neighbor = 'registered-account';
+        $token = RandomHelper::hex(16);
+        $userId = (int)Hilos::$db->users->actions->registerAdmin()->id;
+        $session = Hilos::$db->sessions->actions->createAnonymous($token);
+        $session->actions->bindUser($userId);
+        $this->handshake($token, $neighbor);
+        $this->drainSignals();
+        $cart = CartGroup::forUser($userId);
+
+        $library = $this->sessionsLibrary();
+        $this->socket->open($tab);
+        $this->underAgent($library, static fn () => $library->onSignalHandshake(
+            new WebSocketHandshakeSignalDTO(headers: [], acceptKey: $tab, cookies: [], clientIp: '127.0.0.1', sessionToken: $token),
+            '', '',
+        ));
+        $opening = $this->takeSessionFrames();
+        self::assertCount(1, $opening);
+        $frame = $opening[0]->data->data;
+        self::assertSame([$tab], $frame->acceptKeys);
+        self::assertSame($session->id, $frame->sessionId);
+        self::assertSame($userId, $frame->userId);
+        self::assertSame($token, $frame->sessionToken);
+        $newToken = RandomHelper::hex(16);
+        $session->actions->rotateTokenAndBindUser($newToken, $userId);
+        $this->drainSignals();
+        self::assertTrue(Hilos::$db->sessions->matchesStoredIdentity($session->id, $userId, $newToken));
+        self::assertNull(Hilos::$rt->connections[$tab]?->toArray());
+        $neighborRow = Hilos::$rt->connections[$neighbor]->toArray();
+        self::assertSame($token, Hilos::$rt->connections[$neighbor]->sessionToken);
+        self::assertSame($session->id, Hilos::$rt->connections[$neighbor]->sessionId);
+        self::assertSame($cart, $this->socket->router->groupSubscriptionName($neighbor, CartGroup::NAME));
+
+        Hilos::$sr->queueSignalEnvelope($opening[0]);
+        $this->deliverLibraryFrames($this->agent);
+        self::assertSame([], array_map(
+            static fn (SignalDTO $signal): string => $signal->signalName->getName(),
+            $this->takeSignals(),
+        ), 'The delayed opening sends neither tab a greeting and produces no cart, page or runtime work.');
+        self::assertNull(Hilos::$rt->connections[$tab]?->toArray());
+        self::assertNull($this->socket->router->groupSubscriptionName($tab, CartGroup::NAME));
+        self::assertSame($neighborRow, Hilos::$rt->connections[$neighbor]->toArray());
+        self::assertSame($cart, $this->socket->router->groupSubscriptionName($neighbor, CartGroup::NAME));
+
+        $this->handshake($newToken, $tab);
+        self::assertSame($userId, $this->lastHandshakeResponseFor($tab)?->selfId);
+        self::assertSame($newToken, Hilos::$rt->connections[$tab]->sessionToken);
+        self::assertSame($cart, $this->socket->router->groupSubscriptionName($tab, CartGroup::NAME));
+    }
+
+    /**
+     * The cancellation leaves the users library before another tab signs in and reaches the sessions library afterwards.
+     *
+     * @param bool $registration Whether the browser is leaving registration or the second factor
+     */
+    #[TestWith([true])]
+    #[TestWith([false])]
+    public function testCancellationAfterRotationAnswersOnlyTheWaitingTab(bool $registration): void
+    {
+        $signingIn = 'signing-in';
+        $waiting = 'cancel-wait';
+        $neighbor = 'other-guest';
+        $requestId = 'cancel-request';
+        $token = RandomHelper::hex(16);
+        $this->handshake($token, $signingIn);
+        $this->handshake($token, $waiting);
+        $this->handshake($token, $neighbor);
+        $session = Hilos::$db->sessions->findByToken($token);
+        self::assertNotNull($session);
+        $sessionId = $session->id;
+        self::assertNotNull($sessionId);
+        $userId = (int)Hilos::$db->users->actions->registerAdmin()->id;
+        if ($registration) {
+            $session->actions->holdPendingRegistration('guest@example.org');
+            $cancel = new CancelRegistrationActionDTO();
+            $signalName = HilosSignalConstants::HILOS_AUTH_REGISTRATION_CANCELED;
+            $outcome = AuthFlowOutcome::moveTo(AuthFlowStep::IDENTIFIER, AuthFlowIntent::REGISTER)->toArray();
+        } else {
+            $session->actions->holdPendingSecondFactor($userId, SecondFactorPendingMode::VERIFY, TimeHelper::nowMs() + 60000, null);
+            $cancel = new CancelSecondFactorActionDTO();
+            $signalName = HilosSignalConstants::HILOS_AUTH_SECOND_FACTOR_CANCEL;
+            $outcome = null;
+        }
+        $users = $this->usersLibrary();
+        $this->drainSignals();
+        $this->underAgent($users, static function () use ($users, $waiting, $requestId, $cancel): void {
+            $users->beginActionDispatch($requestId);
+            try {
+                $users->onAgentAction($waiting, $cancel->getAction(), $cancel);
+                self::assertTrue($users->actionReplyDeferred());
+            } finally {
+                $users->endActionDispatch();
+            }
+        });
+        $pending = array_values(array_filter(
+            $this->takeSignals(),
+            static fn (SignalDTO $signal): bool => $signal->signalName->getName() === $signalName,
+        ));
+        self::assertCount(1, $pending);
+        $library = $this->sessionsLibrary();
+        $this->underAgent($library, static fn () => $library->onSignalAgent(
+            new AgentSignalData(new SessionRebindSignalData($token, $userId, initiatorAcceptKey: $signingIn)),
+            '', HilosSignalConstants::HILOS_SESSION_REBIND,
+        ));
+        $this->deliverLibraryFrames($this->agent);
+        $tickets = array_values(array_filter(
+            $this->takeSignals(),
+            static fn (SignalDTO $signal): bool => $signal->data instanceof WebSocketSignalData
+                && $signal->data->data instanceof SessionRotateSignalData,
+        ));
+        self::assertCount(1, $tickets);
+        $ticket = $tickets[0]->data->data->ticket;
+        try {
+            self::assertSame([$waiting, $neighbor], Hilos::$rt->hilosSessionRotations[$ticket]->acceptKeysToDrop);
+            self::assertNull(Hilos::$db->sessions->findByToken($token));
+            $cart = CartGroup::forSession($sessionId, 0);
+            $before = [];
+            foreach ([$waiting, $neighbor] as $tab) {
+                self::assertSame($sessionId, Hilos::$rt->connections[$tab]->sessionId);
+                self::assertSame($token, Hilos::$rt->connections[$tab]->sessionToken);
+                self::assertSame($cart, $this->socket->router->groupSubscriptionName($tab, CartGroup::NAME));
+                $before[$tab] = Hilos::$rt->connections[$tab]->toArray();
+            }
+
+            $this->underAgent($library, static fn () => $library->onSignalAgent($pending[0]->data, '', $signalName));
+            $frames = $this->takeSessionFrames();
+            self::assertCount(1, $frames);
+            $frame = $frames[0]->data->data;
+            self::assertSame([[$waiting], null, null, $token], [$frame->acceptKeys, $frame->sessionId, $frame->userId, $frame->sessionToken]);
+            self::assertSame([$cancel->getAction(), $requestId, $outcome], [$frame->action, $frame->requestId, $frame->outcome]);
+            Hilos::$sr->queueSignalEnvelope($frames[0]);
+            $this->deliverLibraryFrames($this->agent);
+            $signals = $this->takeSignals();
+            self::assertCount(1, $signals);
+            self::assertSame(SignalConstants::ACTION_SUCCESS, $signals[0]->signalName->getName());
+            self::assertInstanceOf(WebSocketSignalData::class, $signals[0]->data);
+            self::assertSame($waiting, $signals[0]->data->targetAcceptKey);
+            self::assertEquals(new PageActionSuccessSignalData($cancel->getAction(), $requestId, reply: $outcome), $signals[0]->data->data);
+            foreach ($before as $tab => $row) {
+                self::assertSame($row, Hilos::$rt->connections[$tab]->toArray());
+                self::assertSame($cart, $this->socket->router->groupSubscriptionName($tab, CartGroup::NAME));
+            }
+        } finally {
+            Hilos::$rt->hilosSessionRotations->actions->forget($ticket);
+        }
     }
 
     public function testAnAdminGrantReassessesTheReplacementSocketMissingFromTheLibraryCopy(): void
@@ -879,6 +1171,51 @@ final class EcommerceShopAgentHandshakeTest extends IntegrationTestCase
         self::assertNotNull(Hilos::$rt->connections['ecommerce-shop-cart-none-ak'] ?? null, 'The frame reached the socket');
         self::assertNull($this->socket->router->groupSubscriptionName('ecommerce-shop-cart-none-ak', CartGroup::NAME));
         self::assertSame([], $this->cartAsks());
+    }
+
+    public function testADelayedGuestAnswerLeavesTheSessionInstalledByThePreviousTurnInPlace(): void
+    {
+        $acceptKey = 'queued-guest-tab';
+        $guest = new SessionStateSignalData(RandomHelper::hex(16), null, null, [$acceptKey]);
+        $this->sessionState($guest, consumeReceipts: false);
+        $connection = Hilos::$rt->connections[$acceptKey];
+        self::assertNotNull($connection);
+        self::assertNull($connection->sessionId);
+
+        // The guest handshake is waiting for its receipt, so the two subsequent frames wait behind it.
+        $confirmed = Hilos::$db->sessions->actions->createAnonymous(RandomHelper::hex(16));
+        $this->sessionState(
+            new SessionStateSignalData($confirmed->token, $confirmed->id, null, [$acceptKey]),
+            consumeReceipts: false,
+        );
+        $this->sessionState($guest, consumeReceipts: false);
+        self::assertNull($connection->sessionId, 'Both frames are queued before the confirmed session is installed');
+
+        $handshakes = array_filter(
+            $this->takeSignals(),
+            static fn (SignalDTO $signal): bool => $signal->data instanceof WebSocketSignalData
+                && $signal->data->targetAcceptKey === $acceptKey
+                && $signal->data->data instanceof HandshakeResponseSignalData,
+        );
+        self::assertSame($confirmed->id, $connection->sessionId);
+        self::assertSame($confirmed->token, $connection->sessionToken);
+        self::assertSame(1, $connection->membershipGeneration);
+        self::assertSame(
+            CartGroup::forSession($confirmed->id, 0),
+            $this->socket->router->groupSubscriptionName($acceptKey, CartGroup::NAME),
+        );
+        self::assertCount(2, $handshakes);
+        self::assertSame([], SessionStateRecipients::acceptKeys($guest, Hilos::$rt->connections));
+    }
+
+    /** @return list<SignalDTO> Session state envelopes the library sent, in queue order */
+    private function takeSessionFrames(): array
+    {
+        return array_values(array_filter(
+            $this->takeSignals(),
+            static fn (SignalDTO $signal): bool => $signal->data instanceof AgentSignalData
+                && $signal->data->data instanceof SessionStateSignalData,
+        ));
     }
 
     /**

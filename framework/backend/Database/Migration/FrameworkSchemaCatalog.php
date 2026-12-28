@@ -22,12 +22,13 @@ use Hilos\Database\Entity\Item\ChangeLogChange;
 use Hilos\Database\Entity\Item\ChangeLogValue;
 use Hilos\Database\Entity\Item\ChangeLogBatch;
 use Hilos\Database\Schema\ChangeLogArchiveTablesWithoutEntity;
-use Hilos\Database\Schema\FrameworkTablesWithoutEntity;
+use Hilos\Database\Schema\AnalyticsTables;
 use Hilos\Hilos;
 
 /** Schema metadata only: no facade initialization, database reads or runtime mounting. */
 class FrameworkSchemaCatalog
 {
+    public const string ANALYTICS = 'analytics';
     public const string CHANGE_LOG = 'change_log';
 
     /** @var list<string> Tables of the aggregate journal schema unit, in creation order */
@@ -225,8 +226,8 @@ class FrameworkSchemaCatalog
             $this->tableUnit('contact_block', 'hilos_contact_block'),
             $this->tableUnit('contact', 'hilos_contact', ['contact_block']),
             new FrameworkSchemaUnit(
-                'analytics',
-                FrameworkTablesWithoutEntity::analyticsTables(),
+                self::ANALYTICS,
+                AnalyticsTables::tables(),
                 __DIR__ . '/Stub/create_hilos_analytics.sql',
                 __DIR__ . '/Stub/create_hilos_analytics_down.sql',
             ),

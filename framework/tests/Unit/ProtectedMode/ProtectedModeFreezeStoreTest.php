@@ -4,11 +4,14 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Unit\ProtectedMode;
 
+use Hilos\Backup\Agent\BackupAgent;
 use Hilos\Cluster\ClusterContext;
 use Hilos\Constants\EnvConstants;
 use Hilos\Core\Agent\Daemon\AgentManagerDaemon;
+use Hilos\Core\Analytics\VisitRestore;
 use Hilos\Core\EventLoop\EventLoop;
 use Hilos\Core\Exception\InvalidFormatException;
+use Hilos\Core\Feature\HilosFeature;
 use Hilos\Environment\EnvAccessor;
 use Hilos\Hilos;
 use Hilos\HilosException;
@@ -27,6 +30,7 @@ use Hilos\ProtectedMode\ProtectedModeClientNotifier;
 use Hilos\ProtectedMode\ProtectedModeFreezeStore;
 use Hilos\ProtectedMode\ProtectedModeInitiatorRelay;
 use Hilos\ProtectedMode\StandaloneProtectedMode;
+use Hilos\ProtectedMode\VisitRestoreMark;
 use Hilos\Runtime\Exception\Actions\RtActionsCollectionNameNullException;
 use Hilos\Runtime\Exception\TruthSource\RtTruthSourceWriteNotAllowedException;
 use Hilos\Runtime\Ordinary\RtOrdinaryAdmission;
@@ -339,7 +343,7 @@ final class ProtectedModeFreezeStoreTest extends TestCase
         $row->actions->admitPreparedCircle(count($circle), RtRowValues::fromNative($circle));
 
         $original = file_get_contents($this->freezeFile());
-        $work = DaemonProtectedModeExecutor::prepareFreezeWrite($row->actions->prepareDeactivating());
+        $work = $executor->prepareFreezeWrite($row->actions->prepareDeactivating());
         $steps = $bytes = 0;
         while ($work->valid()) {
             $budget = new RtWorkBudget(FreezeDispatchBudget::STEPS, FreezeDispatchBudget::BYTES);
@@ -573,6 +577,130 @@ final class ProtectedModeFreezeStoreTest extends TestCase
         $executor->enterInactive();
 
         $this->assertFileDoesNotExist($this->freezeFile());
+    }
+
+    /** @param bool $analytics Whether this project has a visit writer */
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function testBothFreezeWritesCarryTheVisitAttemptOnlyWithAnalytics(bool $analytics): void
+    {
+        $previous = Hilos::appClass();
+        try {
+            if ($analytics) {
+                new ReflectionProperty(Hilos::class, 'appClass')->setValue(null, FreezeStoreAnalyticsHilos::class);
+            }
+            $executor = $this->executorOnAMountedNode();
+            $view = Hilos::$rt->hilosProtectedModeRuntime;
+            $round = new VisitRestore(str_repeat('a', 32), null);
+            $freeze = new ProtectedModeQuiesceData(BackupAgent::RESTORE_OPERATION, BackupAgent::AGENT_TYPE, null, null,
+                self::INITIATOR_SESSION_HASH, null, $round->freezeAttemptId);
+            $work = $executor->prepareFreezeWrite($view->actions->prepareFreezeActivation($freeze, 'operator'));
+            foreach ($work as $_) {
+            }
+            $prepared = $work->getReturn();
+            self::assertTrue($prepared->isCurrent($view));
+            self::assertFileDoesNotExist($this->freezeFile());
+            $executor->enterActivating($freeze, 'operator', $prepared);
+            $extra = $analytics ? ['visitRestore' => $round->toArray()] : [];
+            self::assertSame(['version' => 2, 'row' => $view->toFreezeFileRow()] + $extra, $this->savedDocument());
+            self::assertFalse($prepared->isCurrent($view));
+            $executor->enterActive();
+            self::assertSame(['version' => 2, 'row' => $view->toFreezeFileRow()] + $extra, $this->savedDocument());
+            $executor->enterInactive();
+            if (!$analytics) {
+                self::assertFileDoesNotExist($this->freezeFile());
+            }
+        } finally {
+            new ReflectionProperty(Hilos::class, 'appClass')->setValue(null, $previous);
+        }
+    }
+
+    /** A later ordinary freeze carries the same check without bringing back window membership. */
+    public function testLiftAndTheNextOrdinaryFreezeKeepOnlyTheVisitAttemptOnAnOpenNode(): void
+    {
+        $previous = Hilos::appClass();
+        try {
+            new ReflectionProperty(Hilos::class, 'appClass')->setValue(null, FreezeStoreAnalyticsHilos::class);
+            $executor = $this->executorOnAMountedNode();
+            $round = new VisitRestore(str_repeat('b', 32), null);
+            $executor->enterActivating(new ProtectedModeQuiesceData(
+                BackupAgent::RESTORE_OPERATION, BackupAgent::AGENT_TYPE, null, null, self::INITIATOR_SESSION_HASH, null, $round->freezeAttemptId,
+            ), 'operator');
+            $executor->enterActive();
+            $executor->enterVerifying();
+            $view = Hilos::$rt->hilosProtectedModeRuntime;
+            $view->actions->issuePass('pass');
+            $view->actions->admitSession('admitted');
+            $view->actions->admitPreparedCircle(1, RtRowValues::fromNative(['circle']));
+            $executor->enterDeactivating();
+            self::assertSame(['admitted'], $this->savedDocument()['row'][StateProtectedModeRuntime::admittedSessionTokenHashes]);
+            $executor->enterInactive();
+            $open = ['version' => 2, 'row' => [
+                StateProtectedModeRuntime::phase => StateProtectedModeRuntime::PHASE_INACTIVE,
+                StateProtectedModeRuntime::passHashes => [],
+                StateProtectedModeRuntime::admittedSessionTokenHashes => [],
+                StateProtectedModeRuntime::circleSessionTokenHashes => [],
+                StateProtectedModeRuntime::circleNamedCount => 0,
+                StateProtectedModeRuntime::enteredFromBrowser => false,
+            ], 'visitRestore' => $round->toArray()];
+            self::assertFileExists($this->freezeFile());
+            self::assertSame($open, $this->savedDocument());
+            $this->mountNode();
+            $store = new ProtectedModeFreezeStore();
+            self::assertSame(StateProtectedModeRuntime::PHASE_INACTIVE, $store->load()->phase);
+            $executor = new DaemonProtectedModeExecutor($store);
+            $executor->enterActivating($this->freeze(), null);
+            self::assertSame($round->toArray(), $this->savedDocument()['visitRestore']);
+            $executor->enterInactive();
+            self::assertSame($open, $this->savedDocument());
+            self::assertSame(StateProtectedModeRuntime::PHASE_INACTIVE, $this->persistedPhase());
+        } finally {
+            new ReflectionProperty(Hilos::class, 'appClass')->setValue(null, $previous);
+        }
+    }
+
+    /** A prepared ordinary phase can lose its file basis independently of its live RT row. */
+    public function testThePreparedFileRequiresTheOriginalVisitCheckAndTheOriginalPhase(): void
+    {
+        $previous = Hilos::appClass();
+        try {
+            new ReflectionProperty(Hilos::class, 'appClass')->setValue(null, FreezeStoreAnalyticsHilos::class);
+            $this->mountNode();
+            $store = new ProtectedModeFreezeStore();
+            $executor = new DaemonProtectedModeExecutor($store);
+            $store->recordVisitRestore(new VisitRestoreMark(new VisitRestore(str_repeat('a', 32), null)));
+            $executor->enterActivating($this->freeze(), null);
+            $view = Hilos::$rt->hilosProtectedModeRuntime;
+            $work = $executor->prepareFreezeWrite($view->actions->prepareActive());
+            foreach ($work as $_) {
+            }
+            $old = $work->getReturn();
+            self::assertTrue($old->isCurrent($view));
+            $replacement = new VisitRestore(str_repeat('b', 32), null);
+            $store->recordVisitRestore(new VisitRestoreMark($replacement));
+            self::assertTrue($old->draft->isCurrent());
+            self::assertFalse($old->isCurrent($view));
+            $work = $executor->prepareFreezeWrite($view->actions->prepareActive());
+            foreach ($work as $_) {
+            }
+            $current = $work->getReturn();
+            self::assertTrue($current->isCurrent($view));
+            $executor->enterActive($current);
+            self::assertFalse($current->isCurrent($view));
+            self::assertSame($replacement->toArray(), $this->savedDocument()['visitRestore']);
+            $executor->enterInactive();
+            $executor->enterActivating(new ProtectedModeQuiesceData(BackupAgent::RESTORE_OPERATION, BackupAgent::AGENT_TYPE, null, null, null), null);
+            self::assertNotNull($store->visitRestore);
+            self::assertNull($store->visitRestore->round, 'A missing attempt outside a verification window is unidentified.');
+        } finally {
+            new ReflectionProperty(Hilos::class, 'appClass')->setValue(null, $previous);
+        }
+    }
+
+    /** @return array<string, mixed> Complete v2 file as published */
+    private function savedDocument(): array
+    {
+        return json_decode(file_get_contents($this->freezeFile()), true, flags: JSON_THROW_ON_ERROR);
     }
 
     /**
@@ -1108,4 +1236,10 @@ final class FreezeStoreTestRtContext extends RtContext
     public function configure(): void
     {
     }
+}
+
+/** Project whose node has a visit writer to check on restart. */
+abstract class FreezeStoreAnalyticsHilos extends Hilos
+{
+    protected const array FEATURES = [HilosFeature::ANALYTICS];
 }

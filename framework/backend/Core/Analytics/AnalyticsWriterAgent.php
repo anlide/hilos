@@ -14,14 +14,16 @@ use Hilos\Core\Analytics\DTO\AnalyticsJournalLoadedSignalData;
 use Hilos\Core\Analytics\DTO\AnalyticsJournalPortionSignalData;
 use Hilos\Core\Analytics\DTO\AnalyticsJournalReadSignalData;
 use Hilos\Core\Analytics\DTO\AnalyticsJournalReadySignalData;
+use Hilos\Core\Analytics\DTO\AnalyticsVisitsChangedSignalData;
 use Hilos\Core\Exception\InvalidArgumentException;
 use Hilos\Core\Router\AgentSignalData;
 use Hilos\Hilos;
 use Hilos\HilosException;
 use Hilos\Runtime\State\Item\HilosClusterNode;
+use Throwable;
 
 /**
- * The one writer of analytics tables, wherever policy places it in the cluster (HIL-1155).
+ * The one writer of raw analytics facts, wherever policy places it in the cluster (HIL-1155).
  *
  * Its worker receives the node register before start. Every online node is initially waiting;
  * later a ready notice or a changed online register row makes it waiting. It reads one whole file
@@ -305,6 +307,15 @@ final class AnalyticsWriterAgent extends AbstractAgent
             HilosSignalConstants::ANALYTICS_JOURNAL_LOADED,
             new AnalyticsJournalLoadedSignalData(nodeId: $node, file: $file),
         );
+
+        if ($outcome->visitInputId !== null) {
+            try {
+                $this->sendToAgent(HilosSignalConstants::ANALYTICS_VISITS_CHANGED, new AnalyticsVisitsChangedSignalData($outcome->visitInputId));
+            } catch (Throwable $failure) {
+                // The receipt and marks are durable. The periodic pass also discovers this input.
+                $this->logAgentError("Cannot announce visit input {$outcome->visitInputId}: {$failure->getMessage()}");
+            }
+        }
     }
 
     /**

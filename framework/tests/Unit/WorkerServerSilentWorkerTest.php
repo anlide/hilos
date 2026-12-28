@@ -365,7 +365,7 @@ final class WorkerServerSilentWorkerTest extends TestCase
             try {
                 $this->pump();
                 $replacement->write();
-                self::assertStringContainsString((new AgentStartDTO('node_replica'))->toJson() . "\n", socket_read($peer, 8192));
+                self::assertStringContainsString((new AgentStartDTO('node_replica', startSequence: 2))->toJson() . "\n", socket_read($peer, 8192));
                 self::assertSame($replacement, $this->roster->getAgent('node_replica')?->getWorkerClient());
                 self::assertSame(1, $this->server->workerRestarts24h());
             } finally {
@@ -513,7 +513,7 @@ final class WorkerServerSilentWorkerTest extends TestCase
             self::assertSame([spl_object_id($this->client) => 1, spl_object_id($replacement) => 2], $this->server->registrationSnapshot());
             $this->pump();
             $replacement->write();
-            self::assertSame((new WorkerRegisteredDTO(2, false))->toJson() . "\n" . (new AgentStartDTO('waiting'))->toJson() . "\n",
+            self::assertSame((new WorkerRegisteredDTO(2, false))->toJson() . "\n" . (new AgentStartDTO('waiting', startSequence: 1))->toJson() . "\n",
                 socket_read($peer, 8192));
             $round = $this->roster->openReHydrateRound(null, null, null, [ReHydrateRound::workerParticipant(2)], 300);
             socket_write($peer, (new WorkerSourceInterestDTO([], ['records'], 1))->toJson() . "\n"
@@ -1819,7 +1819,7 @@ final class WorkerServerSilentWorkerTest extends TestCase
             $this->pump();
             $master->dispatch();
             $replacement->write();
-            self::assertSame((new AgentStartDTO('healthy'))->toJson() . "\n", socket_read($peer, 8192));
+            self::assertSame((new AgentStartDTO('healthy', startSequence: 2))->toJson() . "\n", socket_read($peer, 8192));
             socket_write($peer, (new WorkerAgentStartedDTO('healthy', 'healthy'))->toJson() . "\n");
             $replacement->read();
             $master->dispatch();
@@ -5848,7 +5848,7 @@ final class WorkerServerSilentWorkerTest extends TestCase
         try {
             $this->pump();
             $replacement->write();
-            self::assertStringContainsString((new AgentStartDTO('node_replica'))->toJson() . "\n", socket_read($peer, 8192));
+            self::assertStringContainsString((new AgentStartDTO('node_replica', startSequence: 2))->toJson() . "\n", socket_read($peer, 8192));
             self::assertSame($replacement, $this->roster->getAgent('node_replica')?->getWorkerClient());
         } finally {
             $replacement->close();

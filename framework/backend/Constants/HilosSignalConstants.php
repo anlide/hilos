@@ -3326,6 +3326,9 @@ final class HilosSignalConstants
      */
     public const string BACKUP_AGENT_RESTORE = 'backup_agent_restore';
 
+    /** Visits asks Backup about the database replacement on its dispatch. */
+    public const string BACKUP_AGENT_VISIT_CHECK = 'backup_agent_visit_check';
+
     /**
      * Sessions library → BackupAgent: the batch of deferred logins is mine now (HIL-846).
      *
@@ -3577,6 +3580,12 @@ final class HilosSignalConstants
      * {@see AnalyticsJournalReadySignalData}.
      */
     public const string ANALYTICS_JOURNAL_READY = 'analytics_journal_ready';
+
+    /** The journal writer has committed new input for the visits singleton. */
+    public const string ANALYTICS_VISITS_CHANGED = 'analytics_visits_changed';
+
+    /** Backup answers the visits singleton for one pending claim. */
+    public const string ANALYTICS_VISITS_RESTORE_CHECKED = 'analytics_visits_restore_checked';
 
     // ── Hilos logs admin: the node that owns the files → the cluster log aggregator (agent signal) ──
     /**

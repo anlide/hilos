@@ -584,15 +584,36 @@ cannot write those project rows. Chat handles the frame in
 `AbstractSessionConnectionsAgent::applySessionState()`; the other demos still apply
 the frame in project handlers of their own.
 
-Before resolving identity, the connection owner combines the frame's accept keys
-with any other sockets its own register currently knows for the frame's session
-token. An address without a registered row is eligible only when the frame names
-that address alone and carries no request id, action or outcome. The owner skips
-a row the project cannot trust yet, one awaiting unregister, and one already
-naming a newer session than the frame. A session id requires an existing DB row
-with that id and the same user and token. A null session id is eligible only for
-a guest. If no eligible connection remains, the owner returns before resolving
-identity, writing RT state or reassessing pages.
+For ordinary frames the connection owner keeps the named accept keys in order
+and appends the other sockets its register knows for the session token. If a
+frame with a session id names a socket without a row, project handlers first
+check the id, user and token against the stored session. A stale opening stops
+before it reaches any socket or starts cart work. In the shop, a first
+registration also needs a fresh check when the socket's turn begins. A guest
+turn that starts immediately can use the guest cart read for that check.
+
+Two replies on a token the session has left carry a null session id and user id.
+Neither reaches other sockets by token.
+
+- A connecting guest's frame carries no request id, action or outcome. It
+  reaches the named tab while its row has no session id or does not yet exist.
+  The shop checks the row again when the frame's turn begins. The tab's browser
+  inputs can be absent.
+- When a cancellation reaches the library after rotation, the project handlers
+  can still answer the original action. They relay its action name, request id
+  and outcome to the initiating socket through the ordinary action reply.
+  This ends processing without a connection write, handshake, group change,
+  ticket or page reassessment. For an action with current session state, the
+  reply still follows the initiator's handshake and any rotation ticket.
+
+Chat's shared owner applies its own checks to replies as well as state. It
+accepts an address without a registered row only when the
+frame names that address alone and carries no request id, action or outcome.
+It skips a row the project cannot trust yet, one awaiting unregister, and one
+already naming a newer session than the frame. A session id requires an
+existing DB row with that id and the same user and token. If no eligible
+connection remains, the shared owner returns before resolving identity, writing
+RT state or reassessing pages.
 
 The session library takes the accept keys from its copy of the connection rows
 and from its own memory of tabs whose handshake it accepted and whose row has not

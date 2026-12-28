@@ -52,10 +52,11 @@ final class AnalyticsCollector
     /** @var int Random bytes of a session key; its hex is twice as long */
     private const int SESSION_KEY_BYTES = 16;
 
-    /** @var list<string> Journal and writer agents, which the journal does not record */
+    /** @var list<string> The journal and both writers are excluded from collection */
     private const array UNRECORDED_AGENT_TYPES = [
         HilosAgentType::HILOS_ANALYTICS_JOURNAL,
         HilosAgentType::HILOS_ANALYTICS_WRITER,
+        HilosAgentType::HILOS_ANALYTICS_VISITS,
     ];
 
     private readonly AnalyticsJournalOutbox $outbox;

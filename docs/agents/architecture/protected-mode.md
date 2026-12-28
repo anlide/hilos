@@ -302,6 +302,13 @@ as soon as the round reaches it and publishes a new one before acknowledging.
 The master discards its snapshot in memory and leaves catalog verification to
 the workers.
 
+Backup draws a fresh [`rehydrateId`](transport.md#the-master-worker-channel)
+for each announcement, including after a failed import. It accepts the first
+verdict carrying the id it still awaits. A late success or refusal from a
+previous instance leaves the current restore waiting, even when both runs
+used the same archive. The freeze attempt and generation still identify
+the restore for visit handover.
+
 An unclosed barrier keeps the node in the full freeze. A worker reports the
 catalog failure through the same negative acknowledgement as a collection
 failure, and the restore result names the process and its reason. A manual
@@ -309,6 +316,22 @@ failure, and the restore result names the process and its reason. A manual
 participant confirms, `completeRestore()` carries sessions over after a
 successful child and asks for `requestProtectedModeVerify()` even if the child
 failed elsewhere.
+
+For [visit writer handover](analytics.md#visit-writer-handover), the initiating
+Backup instance retains the result of its last accepted attempt through run
+cleanup. The next accepted restore replaces it, even for the same archive.
+`restored` requires the matching active full freeze, a successful child that
+touched the database and a completed reread under that same freeze. A child
+that stopped before writing can establish `untouched` after the reread.
+An import that never started can establish it when the initiator identifies
+the exact freeze. Missing evidence, a failed import that may have written,
+an incomplete reread or loss of the initiating instance gives `unknown`.
+Neither the verification window nor the archive's status identifies this
+outcome. Backup leaves the visit head to the admitted writer. The writer
+records the attempt and generation on PRIMARY when it installs the owner
+after `restored` or `untouched`. A later start carrying that exact pair
+can follow ordinary handover without the initiator. Another attempt on
+the same archive needs its own result.
 
 Four properties generalize to whatever destructive operation comes next:
 
@@ -451,6 +474,20 @@ A direct window uses `verifying` even while its barrier is open. It waits for
 the leader's own installed direct window and each selected peer's installed
 direct window.
 
+For a full restore with analytics, the master records the attempt and
+generation for `WorkerServer` when the descriptor takes effect, before
+walking the roster. A standalone generation is null. A follower that
+installs a new descriptor over a completed stop updates the check then too.
+Starting a new stop walk retires any [visit installation result](transport.md#the-master-worker-channel)
+held for placement confirmation, even if the lift overtakes the walk.
+The restore check survives the loss of that result.
+The walk waits for each outstanding visit execution, including a
+worker detached before the walk. Its stop report must arrive on the original
+link and the master must hand on the preceding streamed writes. Observed
+exit of that exact process also ends the wait. Sending a stop, losing IPC
+or releasing a worker slot leaves the wait in place. The last completion
+wakes the ordinary roster work to notify the switch once.
+
 An initiator on a follower sends enable only while it has a working route to
 the leader and a current term. It records the exact leader session and term.
 The leader can refuse before publishing a target. One sent enable reserves the
@@ -565,7 +602,27 @@ tokens in clear and local accept keys stay outside the topic.
 Refreeze from a full verification window begins a new full generation and
 revokes the previous generation's codes, admissions, photograph and progress
 authority. The new barrier waits for the local stops. A direct window refuses
-refreeze.
+refreeze. A local operator close of the current restore window keeps the
+original visit check pending or settled as it was. A new import supplies
+its own attempt.
+
+A follower can reuse a completed stop across several released generations
+of the same operation and initiator. A follower that opened the earlier
+window must stop again. In either case, keeping the visit check on a close
+without an attempt requires the very next ordinal from the same issuer.
+The publication carrying that close must explicitly release the installed
+generation in the term in which this master observed it. A gap can hide
+another import.
+
+The observation belongs to the mounted row, generation and attempt.
+After a restart the file supplies the check but carries no observation.
+When the current leader sends the same open window, the follower confirms
+it after the required local reread and records the observation as it
+reports the applied phase. This needs no descriptor or file write.
+Receiving a close first leaves the link to the earlier import unknown.
+When the link is unknown, both file writers record an explicit null
+`visitRestore`. The check still holds the visit writer after lift and
+restart. Other agents resume normally.
 
 An occupied generation lifts only on explicit release evidence. New cluster
 IDs are `f1:<issuer>:<ordinal>`, with one random issuer and increasing
@@ -585,9 +642,9 @@ uses the ordinary protocol limits. A node without release evidence
 stays closed and logs the generation. When a single intent retires
 the old generation and installs a new one, the node stays under protected
 mode through the transition. A restored full row still needs local database
-catch-up before it can give way to a direct window. A lift removes the freeze
-file and requests any full roster resume after the terminal RT write takes
-effect. A deferred write checks the same authority and target again. The
+catch-up before it can give way to a direct window. After the terminal RT write
+takes effect, a lift clears the occupied descriptor on disk and then requests
+any full roster resume. A deferred write checks the same authority and target again. The
 announcement and `inactive` fact follow the write and any required roster
 completion, and the fact carries the ID that was removed.
 
@@ -824,10 +881,10 @@ automatically, the human path out has to actually work.
   mid-restore would come back open. Each node's master therefore writes its own
   row to `protected-mode.state.json` beside `DAEMON_LOG_FILE` on every phase
   change (`ProtectedModeFreezeStore`, published through a temp file so a crash
-  cannot leave a torn one) and removes it when the phase reaches inactive.
+  cannot leave a torn one). A lift deletes the file when there is no visit check.
   `DaemonManager::boot()` reads it after registering the truth source and before
   any server binds, so the first handshake after the restart is already locked
-  out. **A file that is there and cannot be read or parsed refuses the startup**
+  out under a standing full freeze. **An unreadable file, version or base row refuses startup**
   with the reason named — reading a damaged freeze as "no freeze" opens the node
   on the strength of a parse failure. A missing file is the ordinary startup.
   Every accept key is dropped: it was minted on a 101 that died with the daemon.
@@ -861,11 +918,32 @@ automatically, the human path out has to actually work.
   the daemon; a direct window comes back with its one circle photograph spent,
   so a repeat enable is answered ready without a new circle. A row naming no
   operation or initiator is not adopted.
+- **Visit check.** With analytics enabled, the version 2 file keeps the
+  latest restore's `visitRestore` beside `version` and `row`. Its
+  `freezeAttemptId` and `freezeId` are the coordinates for
+  [visit handover](analytics.md#visit-writer-handover). Both file writers
+  carry them through later phases and ordinary freezes. Prepared bytes
+  depend on the original RT row and the original visit check. A successful
+  installation clears the master's pending check in memory. The file keeps the
+  coordinates for the next master, and the head on PRIMARY records acceptance.
+  At lift the file keeps just the version, the check and an `inactive` row
+  with empty pass, admission and circle lists, zero named verifiers and
+  `enteredFromBrowser` false. The next boot leaves the node open.
+  Bootstrap restores the check before agent startup, even when adoption
+  involves no stop walk. Without the extra key an occupied restore supplies
+  its own coordinates. A malformed check or disagreement with a recorded
+  attempt holds the visit writer alone. The file retains an explicit null
+  check when the coordinates cannot be established.
 - **Leader change.** A promotion can read the operation and initiator from
   the local row and authorize their explicit disable. A target that this
   process already accepted under the former leader can supply evidence for
   recovery. The successor checks the local effect before publishing the
-  target in its own term. A completed full barrier provides its own proof
+  target in its own term. When a close was accepted before the election
+  and still awaits local application, the new term authorizes the effect.
+  The visit check uses the term and release evidence of the original
+  publication selected for recovery. A release found only in the combined
+  history cannot establish that the close continued the same import.
+  A completed full barrier provides its own proof
   of closure. For an open direct window, the fixed selection comes from
   the accepted target and the successor waits for its own installed window
   and matching applied facts from the exact sessions of the selected nodes.

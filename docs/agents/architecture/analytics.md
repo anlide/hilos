@@ -14,16 +14,19 @@ those raw tables. Any agent may read them.**
 Source processes send batches to the **journal agent of their node**. The
 journal agent appends batches to its local journal, and the cluster's writer
 loads ready files from the nodes wherever the writer is placed. The writer
-commits the loaded facts, accounted losses and file receipt [in one transaction](#loading).
+commits the facts, losses, file receipt and [visit input marks](#visit-input-marks)
+[in one transaction](#loading).
 Receiving a batch alone leaves database delivery and coverage unconfirmed.
 The [journal ceiling and write failures](#the-ceiling-and-the-account-of-losses),
 [freeze](#the-freeze) and [accepted crash losses](#settled--do-not-reopen) still apply.
 
-On 04.10.2026 the owner opened the reading side: the admin section reads the raw
-tables with raw SQL. Entities over analytics are a Phase-2 question (HIL-1402):
-«Мы же это решили отложить до фазы два» — "We decided to put that off until phase
-two". A change another subsystem needs in these tables goes through the writer,
-never around it.
+The admin section reads the source tables with raw SQL. The cluster writer
+uses raw SQL for the facts and their visit input marks. The same schema unit
+contains six ORM collections for the [calculated result](#visit-storage).
+The [visits agent](#visit-writer-handover) claims those collections separately.
+After admission it runs the [publisher](#publishing-a-generation) in its own
+worker. The [builder](#reading-visit-inputs) calculates one group at a time.
+The publisher stages groups and switches the whole generation.
 
 The four leaves below built the [current Phase 1 collection chain](#the-chain). See
 [Collection and Storage](#collection-and-storage) for what reaches the tables
@@ -48,6 +51,8 @@ every process, including master ── Hilos::$ac ──► AnalyticsJournalOutb
         ◄──(analytics_journal_read / _portion with passedOver / _loaded / _ready)──►
         AnalyticsWriterAgent (one per cluster) ── AnalyticsJournalLoader
             ── AnalyticsStore ──► hilos_analytics_* tables, including hilos_analytics_loss
+            ──(analytics_visits_changed after file confirmation)──►
+            AnalyticsVisitsAgent (one per cluster) ── AnalyticsVisitPublisher
 ```
 
 - **The source** is `AnalyticsCollector` (`Hilos::$ac`) in every process. Its
@@ -93,11 +98,15 @@ every process, including master ── Hilos::$ac ──► AnalyticsJournalOutb
   node for five seconds, doubling up to a minute, then retries its same file
   before any later file of that node. Quiet nodes cost no polling frames. The
   writer carries counts of omitted long lines across the portions of one file.
+- **The visits agent** (`AnalyticsVisitsAgent`) runs once per cluster in a
+  separate monopolistic worker placed by policy. It reads committed changes
+  and revisits [connection evidence](#browser-visits) even without a new file.
+  The source writer can proceed with its next file during this calculation.
 
-Turning it on is `HilosFeature::ANALYTICS`: it requires the section reader agent,
-its base page, the node journal agent and the cluster writer. The framework starts
-the collector in every process of the project, `Hilos::initAnalytics()`
-refuses a project without the feature, and the start refuses the feature without
+`HilosFeature::ANALYTICS` requires the section reader agent, its base page,
+the node journal agent and both cluster writers. The framework starts the
+collector in every process of the project. `Hilos::initAnalytics()` refuses
+a project without the feature. Startup refuses the feature without
 an `analytics_journal` directory ([filesystem.md](filesystem.md)) or the
 `AnalyticsSettingsCatalog` fragment in its settings catalog. The current Privacy
 revision must declare a deviation from `standard.deletion` before the collector
@@ -107,10 +116,9 @@ collects, how long it keeps it, and what remains after account deletion.
 The admin analytics section comes with this same case, with no case of its own;
 see [The Admin Section](#the-admin-section). The section opens in Vue, React and
 Angular.
-The demos with accounts that declare it are chat, binance-btc-tracker, pmd,
-ecommerce-shop, tasks, solar-system-model, online-testing, polls, preferans
-and hilos-website. The owner, 04.10.2026: «Аналитику включить во всех 6 demo» —
-"Turn analytics on in all six demos".
+The demos that declare it are binance-btc-tracker, chat, concert-tickets,
+ecommerce-shop, file-gallery-manager, hilos-website, online-testing, pmd,
+polls, preferans, roblox-game-server, solar-system-model and tasks.
 
 ## The Directory
 
@@ -400,7 +408,8 @@ Keep stored IP addresses off the analytics screen
 (see [What the screen never shows](#what-the-screen-never-shows)).
 
 - **Account deletion** removes the person's access log. Analytics retains
-  the numeric user id, events and addresses.
+  the numeric user id, events and addresses. The erasure catalog classifies
+  visit snapshots, records, events, anchors and holds as retained traces.
 - **[Personal export](data-export.md#building-and-restarting)** with analytics
   enabled selects `person_event` rows by the authenticated actor's `user_id`,
   including accounts merged into the requester even indirectly. A shared
@@ -413,11 +422,13 @@ Keep stored IP addresses off the analytics screen
   selected `person_event` rows, and a view creates none.
   An actor-evidence row confirms an accepted attempt; it does not attribute an
   archive row. Attempts and their actor evidence stay out. A takeover action
-  belongs to the authenticated administrator for export. The target's copy does
-  not include it on the basis of the takeover. The copy omits the `actionKey`
-  and `pageKey` fields and their values, as well as the action body.
+  belongs to the authenticated administrator for export. The administrator's
+  archive row carries the target separately as `subjectUserId`. Only the actor
+  and merge history select the rows, so the takeover adds nothing to the
+  target's copy. The copy omits the `actionKey` and `pageKey` fields and their
+  values, as well as the action body.
   Guest activity, another person's activity and HTTP requests without a session
-  stay out.
+  stay out. The export does not read visit storage.
 - **[Anonymized restore](backup-anonymization.md)** nulls the addresses of
   connections and HTTP requests, masks User-Agent and language strings, hashes
   session tokens, aliases and connection keys, and removes
@@ -430,6 +441,14 @@ Keep stored IP addresses off the analytics screen
   `hilos_analytics_setting_change` and `hilos_analytics_ws_run_end` hold nothing
   personal and are kept as they are. So are the node, the launch key and the
   moments of a connection: a restored connection still finds the end of its launch.
+  Restore empties the visit input table, including its guard, and removes all
+  snapshots, records, events, anchors and holds. The first new [input mark](#visit-input-marks)
+  or the next publication check restores the guard. Restore keeps the visit
+  head, including the next visit number. The head alone cannot establish that
+  a generation survived. After the purge the reader returns `unavailable`
+  for a previously ready head without its marker. The next writer walks the
+  surviving sessions from the beginning and allocates from the retained
+  counter. A fresh marker makes the result readable again.
 
 When adding fields, [classify them](backup-anonymization.md#adding-a-table-or-a-column)
 and provide compatible anonymization in the same schema change.
@@ -616,23 +635,26 @@ records name — the worker first, then the agents — so a batch lost on the wa
 loses only its own events, and no later event of the same agent is orphaned. A
 session just opened is described in the next batch even if nothing happens in it.
 
-**The journal does not write about itself.** The sessions of the journal and writer
-agents and the signals delivered to them are not recorded: every batch would
-otherwise produce a record of itself.
+**The journal does not write about itself.** The collector skips the agent
+sessions of the journal, source writer and visits agent and the signals
+delivered to them. Otherwise each batch could produce a record of itself.
 
 ## Loading
 
-`AnalyticsJournalLoader` loads one file in one transaction
-([../orm/transactions.md](../orm/transactions.md)): the records in order, the facts
-in multi-row inserts of up to 500, then the mark in `hilos_analytics_journal_file`
-(`node_id` — the effective node ID on every installation — and `file_name`, unique),
-then the commit. An older standalone ready file may still have `node: ''` in its
+`AnalyticsJournalLoader` loads one file in one [transaction](../orm/transactions.md)
+on the primary database. It applies the records in order, flushes buffered facts
+in portions of up to 500, records losses and inserts the receipt in
+`hilos_analytics_journal_file`. The pair of effective `node_id` and `file_name`
+is unique. The loader writes the [visit input marks](#visit-input-marks) with
+that receipt's id before committing.
+An older standalone ready file may still have `node: ''` in its
 header; the loader reads it without rewriting it and also checks an old empty-ID
 receipt before loading it again. A file already marked is only confirmed again: a
-lost confirmation or a writer that moved writes nothing twice. A database failure
-rolls back the file's changes and receipt together. The same writer or its
-replacement can retry the file. Journal loading and writing SQL lives in
-`AnalyticsStore`; section SELECTs live in
+lost confirmation or a writer that moved writes nothing twice. If two writers
+pass the receipt check, the unique key rejects the second insert. A database
+failure rolls back the file's changes, receipt and marks together. The same
+writer or its replacement can retry the file. `AnalyticsStore` writes the
+raw facts and stages one `AnalyticsVisitInputBatch` per file. Section SELECTs live in
 `AnalyticsSectionReader`, personal-export reads in `AnalyticsPersonExportReader`,
 connection evidence in `AnalyticsWsConnectionReader`, and visit input facts in
 `AnalyticsVisitFactReader`.
@@ -783,6 +805,45 @@ connection evidence in `AnalyticsWsConnectionReader`, and visit input facts in
 - The numbers the store learns inside the transaction enter its cache only at the
   commit: a number born in a rolled-back transaction never names a row later.
 
+### Visit input marks
+
+The cluster writer collects distinct changes across all fact portions of a file.
+It uses the affected rows of individual writes and checks which connections
+advance their presence and which pages change parameters under lock. After the
+final flush it resolves outstanding connection, subscription and actor keys
+in groups of up to 500. A view can precede its subscription, actor evidence can
+precede its attempt, and both can precede attachment. A missing link leaves the
+fact stored. The later opening, attempt or attachment supplies its own change.
+
+Each mark in `hilos_analytics_visit_input` carries the receipt id and one reason.
+The source keys stay out of the table.
+
+| Kind | References and cause |
+|---|---|
+| `session` | One browser session id for a change to the session, its identity, personal events, connections, subscriptions, views, attempts or actor evidence. A token rotation in place keeps this id. |
+| `merge` | The old id captured before deletion and the id of the surviving session. Successive merges keep each pair. |
+| `move` | The previous and new session ids of a connection reassigned between live sessions. |
+| `run` | The id of a new or corrected launch end. Loading it reads no list of connections. |
+
+On the first resolved change, `AnalyticsVisitInputBatch::lockGuard()` inserts
+or locks the row with id 1 on the primary connection. The transaction holds
+that lock before any mark gets an id and through commit or rollback. A second
+writer cannot publish a higher id while a lower one is uncommitted. Ids can
+have gaps. The guard itself carries no receipt and counts as no work.
+
+The batch writes up to 500 marks per insert. Commit and rollback both discard
+the batch. After commit, `AnalyticsJournalLoadOutcome::visitInputId` gives the
+last id written for this receipt. A file without marks and a replay of an
+accepted file both return null for this field. Loading reads no visit history.
+
+The writer queues `analytics_journal_loaded` for the node first. With a new
+mark it then sends `analytics_visits_changed` to `hilos_analytics_visits`
+without a node or index. `AnalyticsVisitsChangedSignalData` carries one
+integer `inputId` greater than 1. A send failure is logged. It causes no
+repeat of the file or its confirmation. The notice only wakes the agent.
+The [next pass](#publishing-a-generation) captures its own cutoff on PRIMARY
+and finds retained work even if a notice was lost.
+
 ## Across Nodes
 
 Files of **one** node load in their numbered order. Between nodes there is no
@@ -867,8 +928,20 @@ events a source emits and add no loss row.
 
 ## The Freeze
 
-Both agents are in the roster and the freeze stops them like any other agent. The
-journal agent, stopped by the freeze, throws the node's whole journal away and
+The freeze stops the journal agent and both writers through the ordinary
+roster. Stop discards the visits agent's pending admission, installed right,
+pass and wake state. Its replacement reads the current database after admission.
+Before a restore, the master also waits for [physical stop evidence](protected-mode.md#the-freeze-topic-and-the-barrier)
+for visit writers that have already lost their worker connection. Otherwise
+an archive could bring back a head that still matches a running writer.
+
+The master keeps the last local restore coordinates in the
+[version 2 freeze file](protected-mode.md#the-freeze-survives-a-restart-and-a-leader-change).
+Closing a verification window without another import preserves the existing
+visit check. Another restore replaces it, including a second import of the
+same archive. A lift clears the window data and keeps the coordinates.
+
+The journal agent, stopped by the freeze, throws the node's whole journal away and
 leaves one ready file with its `restore` count and closed loss episodes; the
 writer starts again with empty caches. The collector is in no roster and answers
 the freeze itself, in the master as in workers: while the node's row silences the
@@ -941,6 +1014,134 @@ reads browser sessions. The [personal export](data-export.md#building-and-restar
 already selects person events by actor, including accounts merged into the
 requester. The rules below concern the visit calculation and admin reads only.
 
+### Visit storage
+
+The `analytics` schema unit installs the `hilos_analytics_visit_*` tables
+together on the primary database. The migration seeds just one row,
+`input.id = 1` with `kind = guard`. The other input columns are nullable
+references to journal files, browser sessions and launch ends. These source
+references and the account ids in the result have no foreign keys.
+
+With `HilosFeature::ANALYTICS`, `Hilos::$db` mounts six collections by
+primary key. Each bounded read returns fresh rows. A previously returned
+item retains its snapshot.
+
+| Collection | Stored data |
+|---|---|
+| `analyticsVisitHeads` | The row with id 1 holds the owner's identity, last accepted restore, rule, attempt, generations, cutoff and next visit number. Schema installation leaves it absent. |
+| `analyticsVisitSnapshots` | A browser session's version and flags, including a version with no visits. A null session id denotes a marker for the whole generation. |
+| `analyticsVisitRecords` | Visits by snapshot and visit number, with participant, time bounds, end kind and counts. |
+| `analyticsVisitEvents` | Source coordinates and position within a visit, preserving order at equal timestamps. |
+| `analyticsVisitAnchors` | One row per visit record and contributing connection, including connections with no event. Each new row stores the connection's first and last proven milliseconds within that visit. |
+| `analyticsVisitHolds` | One witness per row for a visit number and its participant in a snapshot. A witness is a connection interval or an action, view or boundary occurrence key. |
+
+The evidence migration leaves both restore ids and both anchor bounds null
+on existing rows. New anchors keep the [clipped interval](#presence-in-one-browser-session)
+in signed Unix milliseconds. Zero denotes the epoch. Equal bounds record
+a single instant.
+
+Deleting a snapshot cascades to its holds and records and from each record
+to its events and anchors. The unique session and generation pair allows multiple
+null session ids. The publisher checks for an existing marker while it
+holds the head lock. A lookup refuses duplicate markers.
+
+Switching off analytics leaves installed tables in place. With backup enabled,
+the PII registry reads the same Entity declarations for unmounted visit tables
+on the primary schema without mounting collections or activating the writer.
+A mounted class on that schema takes precedence even if it lacks a declaration.
+The [coverage checks](backup-anonymization.md) still report that omission.
+
+### Visit writer handover
+
+`AnalyticsVisitStart::prepareClaim()` reads head 1 on PRIMARY outside a
+transaction. The pending claim keeps the observed `owner_epoch`, `owner_key`
+and last accepted restore, or the fact that the head was absent. Each
+request gets a fresh claim id. A retry before confirmation retires the
+previous id. The wait holds no lock.
+
+In ordinary handover the [dispatch number](transport.md#the-master-worker-channel)
+must increase within one launch of the dispatching master. The head records that launch in
+`master_start`, a technical label of 16 lowercase hex digits. An upgraded head
+has null there until a transfer. Numbers from different launches are unordered.
+
+For an existing cluster head, `AnalyticsVisitClaim::requireNewPlace()` asks
+for a fresh Place if the launch changed, the old label is absent, or the
+placement neither matches nor advances the previous order. A standalone
+start needs no Place. Adopting a live worker under a new leader issues
+no new start.
+
+`AnalyticsVisitAuthority::acquire()` consumes the matching admission once.
+The start message alone grants no write. The unindexed `AnalyticsVisitsAgent`
+runs in a dedicated worker when registered with cluster scope and policy
+placement. Its [startup report](worker-lifecycle.md#agent-management-in-worker)
+precedes the request. The worker keeps the observation private and asks the
+master to [confirm this dispatch](transport.md#the-master-worker-channel).
+A timely `done` on that IPC lets the original agent attempt installation
+once. It takes `freshPlace` from the confirmed request.
+
+When a start carries `visitRestore`, the worker compares both coordinates with
+`restore_attempt_id` and `restore_freeze_id` in the observed head. The
+freeze id matches byte for byte and is null on a standalone node. An
+exact match follows the ordinary dispatch and Place rules without asking
+Backup, even on another node after the initiating instance has stopped.
+
+For a round the head has yet to accept, the worker sends
+`backup_agent_visit_check` with its `claimId` and the captured
+`freezeAttemptId` and `freezeId`. It accepts `analytics_visits_restore_checked`
+only for those three values and the live wait.
+The [initiator's result](protected-mode.md#the-freeze-is-also-the-window-for-repairing-what-the-operation-broke)
+determines how it checks the dispatch against the observed head.
+Backup matches its own reread verdict by `rehydrateId` before recording a
+completed reread. Both visit messages omit that id. A new Backup instance
+cannot confirm its predecessor's reread.
+
+- `restored` permits a new ordering history. The worker uses that decision
+  for the request and for the one installation on confirmation.
+- `untouched` preserves the usual ordering and fresh Place requirements.
+- `unknown` keeps the worker waiting. After loss or expiry the next
+  observation decides whether a check is still needed. A previous reply
+  cannot authorize the new claim.
+
+Both positive results still require a live master confirmation. The worker
+checks the same local Backup reply before requesting admission and when
+consuming it. The installation transaction records both coordinates with
+the new owner. A start without a round retains the accepted pair, including
+two nulls before the first acceptance.
+
+- If the head was absent, try one insert with owner epoch 1, phase `waiting`,
+  attempt 1, rule version 1, the presence calculator's reconnect window,
+  build generation 0 and next visit number 1.
+  A losing insert ends the attempt without taking over the winner's row.
+- Otherwise read the head again with `SELECT FOR UPDATE` on PRIMARY and
+  require the epoch, key and both restore fields observed before either
+  request. Advance the epoch by one and replace the instance key and
+  dispatch fields. The basis, attempt, publication, build and number
+  allocation survive the transfer.
+- A deadlock ends the attempt. If the connection drops during commit,
+  read the head back on PRIMARY. The proposed key, epoch and both restore
+  fields must match. The worker issues no second write.
+
+The worker reports whether installation succeeded in `worker_visit_settled`.
+The host keeps the [installation result](transport.md#the-master-worker-channel)
+while a new leader confirms placement. Timely success clears this master's
+wait in memory once the same execution and order are confirmed. A failed
+or expired installation keeps the restore pair for the replacement. The
+replacement observes the head again and asks for its own admission.
+On restart the master again supplies the saved pair, even when the node
+is open. The worker checks PRIMARY as above. The file grants no write
+permission and carries no Backup verdict.
+The agent retains a successful `AnalyticsVisitAuthority` until stop or a
+write refusal. A lost installation needs a new dispatch. The master never
+reads the visit head.
+
+Inside the caller's PRIMARY transaction, `lockForNewAttempt()` checks the
+instance label and epoch on a fresh locked head. Use that row to decide
+what attempt to start. For work already calculated, `lockForBuild()` also
+checks the captured attempt and build generation. The lock lasts through
+the caller's commit or rollback. The publisher takes this second lock
+before writing a group, cleaning up, recording failure or switching the
+publication. A refusal ends the pass.
+
 ### Reading visit inputs
 
 `AnalyticsVisitFactReader` takes the row id of a browser session after token
@@ -974,9 +1175,26 @@ connection row has a node id. Facts on a row with a temporary opening time
 remain in the read with that flag clear. The presence calculator derives
 presence from the separate connection evidence.
 
-Production recalculation will collect one consistent snapshot of these streams
-and the connection evidence, then repeat the read when the snapshot changes
-(not in the code yet — HIL-2748).
+`AnalyticsVisitInput::capture()` fixes the last committed mark
+above the guard, or zero. Pass null for a full rebuild including sessions
+up to the captured upper id, even those with no marks. An incremental walk
+starts after the accepted mark. The walk expands a launch by connection id
+and includes published versions due for a liveness or coverage check.
+Candidates can repeat across pages. A move links both sessions for one
+replacement. A merge chain contributes its former ids and one survivor.
+
+`AnalyticsVisitBuild::calculate()` takes a candidate id and the captured input
+bounds. In one primary [snapshot](../orm/transactions.md#named-transaction-entry-point)
+it reads the latest visible mark, resolves the group and reads the comparison
+versions, their witnesses and all pages of connections and facts. Starting
+at either end, follow merges through the cutoff, moves since the previous
+cutoff and numbers held in common. Repeat from newly reached sessions,
+including absorbed ids. Both ends of a hold link must be session versions
+visible at the published generation. This keeps the sides of an accepted
+move together while they still share a held number.
+
+The observed mark can exceed the pass cutoff. Neither proves time coverage.
+The publisher checks for later moves and merges under the input guard.
 
 ### Presence in one browser session
 
@@ -986,16 +1204,18 @@ the evidence of the whole session at once, every page of the reader below togeth
 the pages follow connection ids, not time, so a page calculated alone can give a wrong
 answer. With it goes the inclusive moment through which every event is settled, or
 null when that is unknown. The calculation reads no database, runtime state or clock
-and stores nothing, and nothing in production calls it yet.
+and keeps no state between calls.
 
 A presence span knows no participant and keeps the separate parts between its returns.
 `AnalyticsVisitCalculator::calculate()` takes the whole presence timeline and the visit
 facts of the same resolved browser session in any input order. It refuses a fact from
 another session, even when no opening is proven. Its in-memory result contains the
 proven visit parts with ordered events and counts, plus the source facts retained
-at session level with their reasons. The production caller collects both inputs,
-calculates presence, then calculates and publishes visits
-(not in the code yet — HIL-2748).
+at session level with their reasons. After the snapshot closes, the builder
+calculates presence and visits for each surviving session. It keeps the
+connection intervals clipped at participant changes, including intervals
+without activity. Disputed parts leave the history marked undecided and
+receive no number or proposed record.
 
 1. After [token rotations](#loading) have been resolved, calculate presence
    within one logical browser session at a time.
@@ -1163,35 +1383,122 @@ after commit.
 
 ### Corrections and visit numbers
 
-[Loading](#loading) commits a file and its receipt together. Replaying an
-already marked file supplies no new facts. The [losses](#settled--do-not-reopen)
+[Loading](#loading) commits a file, its receipt and its [input marks](#visit-input-marks)
+together. Replaying an accepted file supplies no new facts or marks.
+The [losses](#settled--do-not-reopen)
 still apply.
 
-- After commit, recalculate affected sessions in portions from the recorded
-  facts without rewriting them or stopping ingestion (not in the code yet — HIL-2748).
-- Cover both old and new boundaries when a late close, another tab, better
-  evidence or a token merge changes the history (not in the code yet — HIL-2748).
-- Publish visits, events, links, counts, applied rule and cutoff together as
-  one [calculated result](calculated-results.md#calculation-basis-travels-with-the-result)
-  (not in the code yet — HIL-2748).
-- During ordinary rebuilding serve at most the last whole result on a still
-  valid basis, keeping unfinished portions invisible (not in the code yet — HIL-2748).
-- Distinguish waiting for the first result, unavailability after invalidation,
-  failure and a ready result with zero visits (not in the code yet — HIL-2748).
-- If a build fails before publication, discard unfinished work and rebuild
-  from committed facts to the same content as a clean calculation
-  (not in the code yet — HIL-2748).
-- Preserve the current basis and attempt across restart and
-  [handover](calculated-results.md#superseded-work-and-cluster), preventing
-  the former owner or a superseded attempt from publishing rows, progress
-  or readiness (not in the code yet — HIL-2748).
+`AnalyticsVisitNumberMatcher` compares the whole group with both visible
+and held numbers, including both sides of a move and former session ids
+after a merge. Disputed parts take part in this comparison.
+Any of three kinds of evidence can link a calculated part to a published number.
+
+- The stored and newly calculated intervals of the same connection overlap
+  for a positive duration. A missing bound leaves the old anchor unusable.
+  Neither the whole visit nor the connection's latest raw row can supply
+  that bound.
+- Both contributions are points on the same connection at the same instant
+  with the same proven participant. A confirmed guest qualifies. For a
+  takeover both the administrator and the target must match. An unknown
+  participant, intervals that merely touch, and a point on a longer interval
+  supply no such proof.
+- The two visits share an attempt key, a subscription key and view number,
+  or an identity boundary tuple with its occurrence. This evidence still
+  counts when the old anchors lack bounds.
+
+Several links between the same pair count once. A definite visit keeps its
+number only when it matches exactly one old number and no other part matches
+that number. A new part that never had a number can join that visit.
+
+While a boundary remains undecided, omit the affected parts, including a
+match on the other side of a move that still depends on the decision.
+They consume no number and produce no visit record or event. The session
+versions carry the old number and its original witnesses in
+`analyticsVisitHolds`. Keep the participant from the numbered record,
+including an unknown participant, and store each distinct witness once
+per session. Event witnesses contain just the complete source key. When
+a live interval shrinks to its opening during a dispute, that opening
+can delay reuse of the number even if a moved tab still matches it.
+The point alone cannot prove a match. Both histories keep their original
+witnesses under the same number so they can be compared together after
+the move passes the input cutoff and cleanup removes the older versions.
+
+Recheck those witnesses on each comparison, even after cleanup, a change
+of owner or a liveness change without a new file. A unique match restores
+the number. A proven split or merge retires the replaced numbers, including
+held ones. The builder counts the fresh numbers needed across the group.
+
+### Publishing a generation
+
+Run `AnalyticsVisitPublisher::start()` with the installed right. It locks
+the head on PRIMARY, advances the build generation and sets phase
+`building`. A changed rule version or reconnect window also advances the
+attempt at that commit, including on a return to a previous rule. The
+project zone plays no part. The former generation stays available for
+comparison. Its marker no longer qualifies for the new attempt.
+
+For a usable publication, `publishedMarker()` requires the same attempt, a
+cutoff and a single visible marker starting at the published generation,
+with that cutoff and all flags clear. Without it, start from the beginning.
+An accepted zero starts an incremental walk. Capture the input cutoff
+outside the head lock. Supply time coverage explicitly, leaving it null
+without proof. Advancing coverage revisits provisional ends. Losing
+coverage requires a full walk because closed visits may become provisional.
+
+Call `step()` again on `More` or `Published`. Start another pass on
+`Restart`. Stop on `Finished`. The cursor lives in this writer alone.
+
+1. Before calculating, remove versions newer than the published generation
+   and reopen versions closed by an abandoned build. Take up to 500 rows
+   per cleanup transaction, removing events and anchors before records
+   and holds before snapshots. Leave the generation and number counters
+   advanced.
+2. Calculate one connected group outside the write transaction. Inside it,
+   check the previous version ids, reserve the required numbers from
+   `next_visit_no`, store the histories with their holds and close the previous versions
+   at the build generation. The collection actions insert up to 500 rows
+   per statement. A surviving session gets a version even with zero visits.
+   An absorbed session gets no replacement or redirect. The new versions
+   identify a group already processed on an earlier page.
+3. Exhaust the candidate pages, including empty launch pages. Check the
+   number of staged histories before taking the final locks. With the head
+   locked, recheck the marker used for an incremental pass. Losing it
+   requires a restart from the beginning with a new generation. Take
+   the [input guard](#visit-input-marks) and check for moves
+   and merges beyond the cutoff with a current read. Either requires a
+   fresh pass covering both sides. Other new input waits for the next pass.
+4. Commit the new marker, closure of the previous marker, generation,
+   attempt, cutoff, coverage and phase `ready` together. A liveness check
+   alone with identical histories keeps the publication unchanged. This
+   requires the same visit numbers, record fields, events, both bounds
+   of every connection anchor and the complete set of held witnesses.
+   A request for a fresh number always changes
+   the history. After a lost switch reply, verify the head and marker
+   together in a fresh primary snapshot. A failed build can leave a prior
+   whole publication on the same basis. Retire closed versions in bounded
+   steps after the switch, preserving the versions visible at the published
+   generation.
+
+On the first eligible tick after [admission](#visit-writer-handover), the
+agent starts a pass with the default rule and reconnect window and null
+time coverage. Each eligible tick performs either the start or one step
+under its own [long operation](../agent-system/monopolistic-agent.md#timing-in-a-dedicated-worker).
+The original worker link and instance must still be current and the freeze
+must allow writes. A restart uses the same authority on the next tick.
+
+Notices received during calculation or cleanup coalesce into one further
+pass. With no pending notice the agent waits five seconds after completion
+before checking again. A notice ends this idle wait early. There is no
+database read on an idle tick. A failed pass loses its cursor and retries
+from PRIMARY after five seconds even if more notices arrive. The agent logs
+a changed failure once. A write refusal ends this instance's work permanently.
 
 | Change to published visits | Number after publication |
 |---|---|
-| Replay, restart, token rotation alone, corrected time or another event in the same visit | Keep its number (not in the code yet — HIL-2748) |
-| One visit splits | Give **every** part a fresh number, including the first (not in the code yet — HIL-2748) |
-| Two or more visits merge, including after resolving tokens | Give the combined visit a fresh number even if it restores an earlier interval (not in the code yet — HIL-2748) |
-| Either split or merge | Retire all replaced numbers forever and leave unrelated visits untouched (not in the code yet — HIL-2748) |
+| Replay, restart, token rotation alone, corrected time or another event in the same visit | Keep its number |
+| One visit splits | Give **every** part a fresh number, including the first |
+| Two or more visits merge, including after resolving tokens | Give the combined visit a fresh number even if it restores an earlier interval |
+| Either split or merge | Retire all replaced numbers forever and leave unrelated visits untouched |
 
 - In the ready result a retired number has no match and no successor lookup
   (not in the code yet — HIL-2749).
@@ -1200,6 +1507,42 @@ still apply.
 - Return 404 for a retired or unknown visit number once ready, without
   redirecting or treating a pending calculation as a missing visit
   (not in the code yet — HIL-2753).
+
+### Reading a publication
+
+`AnalyticsVisitPublicationReader::read()` reads the whole publication or one
+browser session by id. Each call opens a fresh PRIMARY
+[snapshot](../orm/transactions.md#named-transaction-entry-point). It reads
+the head and checks `publishedMarker()` there. A ready read finishes all
+pages of the selected versions, records, events and anchors in that snapshot.
+Holds are internal to the builder and publisher. For published generation P
+a session version starts at or before P and has no end or an exclusive end
+above P. Unchanged histories can span several publications.
+
+- Read `state` separately from the writer's `phase`. Without a usable marker,
+  a failed build returns `failed`, a head with a published generation returns
+  `unavailable`, and the reader otherwise returns `waiting`. A changed attempt
+  or a lost marker can make the previous publication unusable.
+- With a valid marker ordinary rebuilding and even a failed replacement
+  leave the last whole result `ready` on its own rule, gap, attempt and
+  generation. Its accepted input id can be zero. A session's observed
+  input id can be higher. Time coverage stays null without explicit proof.
+- Check [input marks](#visit-input-marks) in the same snapshot with a
+  nonlocking read. A move or merge above the accepted cutoff makes the
+  connected histories and the whole publication `unavailable` until
+  replacement. Follow merges in both directions through former ids.
+  An independent session remains readable. Ordinary later marks do not
+  block the previous result.
+- Only a ready answer supplies rows. Versions and record lists are keyed
+  by browser session id. An empty version has an empty list. An absent
+  session has no entry. Records follow visit number order. For each
+  record id the events follow stored position from 1 and the anchors
+  follow connection id. Identity boundary occurrences start at 0.
+- Check `incomplete` for gaps in evidence. If any selected version is
+  `undecided`, the proven visits remain readable and `visitCount` is null.
+  A ready, decided result with no visits has count zero.
+- Holds are private to the writer. They supply no reader rows, links,
+  totals or personal export data.
 
 ### Reading visits
 
@@ -1293,7 +1636,7 @@ already gives 404 on a new subscription.
 
 - The session has 1 span 23:50–00:10. With Ivan's identity established, it is
   1 visit by Ivan **VSP**.
-- The visit keeps its number across this session row merge (not in the code yet — HIL-2748).
+- The visit keeps its number across this session row merge.
 - Each day includes that same visit once (not in the code yet — HIL-2749).
 - **S** on the Vue visit page opens the surviving session (not in the code yet — HIL-2759).
 
@@ -1345,9 +1688,9 @@ reconnects until 10:10, with no other tab unless specified.
 - While the 10:00:30 split is undecided, keep the browser-session number **S**
   as the known address, but do not link either hypothetical visit branch
   (not in the code yet — HIL-2749).
-- A previous whole result may be served during rebuilding only while its basis
-  remains valid; the first build after this return is not such a prior result
-  (not in the code yet — HIL-2748).
+- During the first build the reader waits for publication. Once published,
+  this disputed history has no number for either branch and no exact visit
+  count. The later proof at 09:59:40 settles the count at one.
 - A separate action with no actor proof remains session-only for that reason;
   the uncertain visit boundary does not change that rule
   (not in the code yet — HIL-2758).
@@ -1357,9 +1700,9 @@ are illustrative and imply no sequence.
 
 | Evidence at publication | Visits and links |
 |---|---|
-| Assume a single visit already published as #41 | 1 visit by Ivan, #41 09:00–10:10 **VSP** (not in the code yet — HIL-2748) |
-| A late close at 10:00 proves a 60 001 ms gap before the next opening | 2 visits by Ivan **VSP** — #42 09:00–10:00 and #43 10:01:00.001–10:10 (not in the code yet — HIL-2748) |
-| A late tab spans 09:59–10:01, leaving a 1 ms gap | 1 visit by Ivan, #44 09:00–10:10 **VSP** (not in the code yet — HIL-2748) |
+| Assume a single visit already published as #41 | 1 visit by Ivan, #41 09:00–10:10 **VSP** |
+| A late close at 10:00 proves a 60 001 ms gap before the next opening | 2 visits by Ivan **VSP** — #42 09:00–10:00 and #43 10:01:00.001–10:10 |
+| A late tab spans 09:59–10:01, leaving a 1 ms gap | 1 visit by Ivan, #44 09:00–10:10 **VSP** |
 
 - Proven actions at 09:30 and 10:05 both link to #41 initially, then to #42
   and #43 respectively, then both to #44 (not in the code yet — HIL-2750).
@@ -1367,8 +1710,8 @@ are illustrative and imply no sequence.
   and #43 all give 404 (not in the code yet — HIL-2753).
 - With the bridging tab loaded first, a file replay, a crash before
   publication or a change of owner, compare the final interval, actor,
-  events, counts and links with a clean calculation, allowing different
-  fresh numbers for different publication histories (not in the code yet — HIL-2748).
+  events, counts, links and incompleteness with a clean calculation.
+  Different publication histories can allocate different fresh numbers.
 
 ## Visit Cube
 
@@ -1380,9 +1723,8 @@ to visits. They specify no schema, locking mechanism or callable API.
 
 ### From published visits to summaries
 
-- One owner [publishes visits](#corrections-and-visit-numbers) together
-  with their events, links, counts, applied rule and cutoff
-  (not in the code yet — HIL-2748).
+- One owner [publishes visits](#publishing-a-generation) together
+  with their events, links, counts, applied rule and cutoff.
 - Run one **cube agent** per cluster in its own process as the sole writer
   of the cube, its progress and readiness (not in the code yet — HIL-2847).
 - Read the published [Browser Visits](#browser-visits) result as it stands,
@@ -1841,8 +2183,8 @@ behavior; the first-snapshot reader-zone Overview below remains today's code.
   numeric id breaking ties. Windows open at 25 and cap at 50. Aggregate totals
   are capped at 500 with a probe row to report whether the ceiling was exceeded;
   facets exclude the current Period facet while retaining the captured context.
-- For this list, `AnalyticsSectionReader` remains the raw read boundary; the
-  analytics tables are not mounted in the analytics ORM.
+- For this list, `AnalyticsSectionReader` reads raw browser session facts
+  outside the ORM.
   `AnalyticsSectionReader::browserSessionPeriodSnapshot()` builds one Browser
   sessions table response.
   Its single non-locking SQL statement reads the selected window, bounded total
@@ -1899,8 +2241,8 @@ Reports, cubes, retention and live updates are outside Phase 1 (HIL-1402).
 
 ### The reader and the facts it reads
 
-`AnalyticsSectionReader` provides bounded, typed reads of the analytics tables
-through raw SQL: no Entity maps these tables. It returns a nullable session
+`AnalyticsSectionReader` provides bounded, typed reads of raw analytics
+facts through SQL. It returns a nullable session
 summary by numeric id and key-anchored windows of actions, browser sessions and
 people grouped from browser sessions.
 Actions open in `(created_ts, id)` ascending order, sessions in
@@ -1914,10 +2256,10 @@ table-total ceiling. Counts for session summaries cover only connections
 already attached to the selected sessions. These bounds apply to detail reads
 and the People list, not the three overview aggregates.
 
-`AnalyticsSectionReader::overviewSnapshot()` reads those aggregates with one
-parameterized `SELECT` from `hilos_analytics_browser_session`. Analytics
-collections are not mounted in `HilosDbContext` yet, so this raw query remains
-the narrow read path. TODO: replace it when the analytics reading model lands.
+`AnalyticsSectionReader::overviewSnapshot()` counts raw browser sessions with
+one parameterized `SELECT` from `hilos_analytics_browser_session`. The five
+[visit collections](#visit-storage) mounted in `HilosDbContext` under
+`ANALYTICS` hold a separate publication of calculated visits.
 Each count includes a session whose closed `[first_seen_ts, last_seen_ts]` interval
 intersects the corresponding closed `[periodStart, asOfTs]` interval; touching
 either boundary counts. A session contributes once per period, guests and signed
@@ -2026,7 +2368,7 @@ only `count`, including zero. A read failure returns
 `browser` is a short browser/version and operating-system label, not a raw
 User-Agent excerpt of 160 characters. An unrecognized User-Agent falls back to
 its first 60 characters; an absent one is null.
-Keep SQL in the analytics data layer, `framework/backend/Core/Analytics/`,
+Keep raw source SQL in the analytics data layer, `framework/backend/Core/Analytics/`,
 never in a page or table ([../orm/db-collection.md](../orm/db-collection.md)).
 The master and the collector never read the analytics tables.
 

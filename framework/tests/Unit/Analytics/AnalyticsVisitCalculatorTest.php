@@ -6,6 +6,7 @@ namespace Hilos\Tests\Unit\Analytics;
 
 use Hilos\Core\Analytics\AnalyticsActionActorKind;
 use Hilos\Core\Analytics\AnalyticsPresenceCalculator;
+use Hilos\Core\Analytics\AnalyticsPresenceSegment;
 use Hilos\Core\Analytics\AnalyticsPresenceTimeline;
 use Hilos\Core\Analytics\AnalyticsVisit;
 use Hilos\Core\Analytics\AnalyticsVisitBoundary;
@@ -1144,6 +1145,23 @@ final class AnalyticsVisitCalculatorTest extends TestCase
             $first,
             $open,
         );
+    }
+
+    /** A zero-length guest interval is inside the spanning tab alone. */
+    public function testInstantGuestHasNoAnchorFromTabsThatOnlyTouchTheCut(): void
+    {
+        $parts = iterator_to_array((new AnalyticsVisitCalculator())->calculate(
+            self::presence(null, self::closed(1, 0, 30), self::closed(2, 0, 10), self::closed(3, 10, 30)),
+            self::boundary(0, AnalyticsVisitEventKind::SignIn),
+            self::boundary(10, AnalyticsVisitEventKind::SignOut),
+            self::boundary(10, AnalyticsVisitEventKind::SignIn, self::OTHER),
+            self::action(10, self::guest()),
+        ));
+        self::assertCount(3, $parts);
+        self::assertEquals(self::guest(), $parts[1]->participant);
+        self::assertEquals([new AnalyticsPresenceSegment(1, 10, 10)], $parts[1]->segments);
+        self::assertSame([1, 2], array_column($parts[0]->segments, 'connectionId'));
+        self::assertSame([1, 3], array_column($parts[2]->segments, 'connectionId'));
     }
 
     public function testEqualMomentsCanProveARealZeroLengthVisit(): void

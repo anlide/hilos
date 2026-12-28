@@ -5,8 +5,11 @@ declare(strict_types=1);
 namespace Hilos\Tests\Unit\Socket\Worker;
 
 use Hilos\Constants\AgentConstants;
+use Hilos\Constants\HilosAgentType;
 use Hilos\Constants\SignalTypeConstants;
 use Hilos\Constants\WorkerConstants;
+use Hilos\Core\Exception\InvalidFormatException;
+use Hilos\Core\Sync\DTO\DbReHydrateSignalData;
 use Hilos\Socket\Worker\DTO\DbReHydrateCompleteDTO;
 use Hilos\Socket\Worker\DTO\WorkerDbReHydratedDTO;
 use Hilos\Socket\Worker\DTO\WorkerDbReHydrateMessageDTO;
@@ -73,6 +76,72 @@ final class DbReHydrateFrameTest extends TestCase
             'The agent announces before any round exists; the daemon mints the number when it opens one',
         );
         $this->assertSame(0, WorkerDbReHydrateMessageDTO::fromArray([])->round);
+    }
+
+    public function testUnmarkedAnnouncementsAndVerdictsKeepTheirExactWireForms(): void
+    {
+        $request = new WorkerDbReHydrateMessageDTO(self::ANNOUNCER);
+        $reply = new DbReHydrateCompleteDTO(self::ANNOUNCER, true);
+
+        self::assertSame('{"type":"db_rehydrate","agentId":"backup:0","round":0}', $request->toJson());
+        self::assertSame('{"type":"db_rehydrate_complete","agentId":"backup:0","complete":true,"problems":[]}', $reply->toJson());
+        self::assertNull(WorkerDbReHydrateMessageDTO::fromArray($request->toArray())->rehydrateId);
+        self::assertNull(DbReHydrateCompleteDTO::fromArray($reply->toArray())->rehydrateId);
+    }
+
+    public function testTheAnnouncementAndItsVerdictKeepTheSameIdAcrossIpc(): void
+    {
+        $agent = HilosAgentType::HILOS_BACKUP;
+        $id = '0123456789abcdef0123456789abcdef';
+        $request = new WorkerDbReHydrateMessageDTO($agent, rehydrateId: $id);
+        $reply = new DbReHydrateCompleteDTO($agent, false, ['timeout'], $id);
+        self::assertSame(['type' => 'db_rehydrate', 'agentId' => $agent, 'round' => 0, 'rehydrateId' => $id], $request->toArray());
+        self::assertSame([
+            'type' => 'db_rehydrate_complete',
+            'agentId' => $agent,
+            'complete' => false,
+            'problems' => ['timeout'],
+            'rehydrateId' => $id,
+        ], $reply->toArray());
+        foreach ([$request, $reply] as $frame) {
+            $restored = WorkerDTO::factoryWorkerDTO($frame->toJson());
+            self::assertSame($frame::class, $restored::class);
+            self::assertSame($id, $restored->rehydrateId);
+            self::assertEquals($frame, $restored);
+            self::assertEquals($frame, $frame::fromArray($frame->toArray()));
+        }
+    }
+
+    public function testAnExplicitAnnouncementIdMustBeLowercaseHexAndLocalToBackup(): void
+    {
+        $agent = HilosAgentType::HILOS_BACKUP;
+        $signal = new DbReHydrateSignalData($agent);
+        $request = new WorkerDbReHydrateMessageDTO($agent);
+        $reply = new DbReHydrateCompleteDTO($agent, true);
+        foreach ([$signal, $request, $reply] as $frame) {
+            foreach ([null, 12, '', str_repeat('a', 31), str_repeat('a', 33), str_repeat('A', 32), str_repeat('x', 32)] as $id) {
+                $this->assertInvalidAnnouncement($frame, $id);
+            }
+        }
+
+        $id = str_repeat('a', 32);
+        $this->assertInvalidAnnouncement(new WorkerDbReHydrateMessageDTO($agent, self::ROUND), $id);
+        $this->assertInvalidAnnouncement(new DbReHydrateSignalData(null, 'node-a', self::ROUND), $id);
+        $this->assertInvalidAnnouncement(new DbReHydrateCompleteDTO(self::ANNOUNCER, false), $id);
+    }
+
+    /**
+     * @param DbReHydrateSignalData|WorkerDTO $frame Original unmarked message
+     * @param mixed $id Value supplied under the optional key
+     */
+    private function assertInvalidAnnouncement(DbReHydrateSignalData|WorkerDTO $frame, mixed $id): void
+    {
+        try {
+            $frame::fromArray($frame->toArray() + ['rehydrateId' => $id]);
+            self::fail('An explicit invalid id cannot be read as an unmarked call');
+        } catch (InvalidFormatException $failure) {
+            self::assertStringContainsString('rehydrateId', $failure->getMessage());
+        }
     }
 
     public function testAWorkerAnswerSurvivesTheRoundTripOnBothOutcomes(): void

@@ -28,6 +28,7 @@ use Hilos\Runtime\Exception\RtBaseException;
 use Hilos\Runtime\Exception\TruthSource\RtTruthSourceWriteNotAllowedException;
 use Hilos\Runtime\State\Item\ProtectedModeRuntime as StateProtectedModeRuntime;
 use Hilos\Runtime\View\Item\ProtectedModeRuntime;
+use Hilos\Socket\Server\WorkerServer;
 use Hilos\Socket\Worker\WorkerCircleWork;
 use Hilos\Utils\Logger;
 use JsonException;
@@ -66,22 +67,25 @@ use Throwable;
  * when the first pass lands, addressed only to whoever the freeze still holds, so a verifier
  * already looking at the stub gets the field without touching anything.
  *
- * Every phase this class writes is also left on disk through {@see ProtectedModeFreezeStore}, and
- * the lift removes it: the row is memory only, so a daemon restarted under a freeze would otherwise
- * come back open over a database its restore never finished (HIL-482).
+ * Every phase this class writes is also left on disk through {@see ProtectedModeFreezeStore}.
+ * The lift clears the occupied row and retains the node's last visit check, if any.
  */
 final class DaemonProtectedModeExecutor implements ProtectedModeExecutor
 {
+    private readonly ProtectedModeFreezeStore $store;
+
     /**
-     * @param ProtectedModeFreezeStore $store Where the freeze is left for a daemon that restarts under it
+     * @param ?ProtectedModeFreezeStore $store Explicit file state, defaulting to this master's bootstrap store
      * @param ?WorkerCircleWork $circleWork The standalone master's owner of photograph effects
      * @param ?Closure(Closure, Closure): void $afterLiftProjection Peer owner of the deferred direct-window notice
      */
     public function __construct(
-        private readonly ProtectedModeFreezeStore $store = new ProtectedModeFreezeStore(),
+        ?ProtectedModeFreezeStore $store = null,
         private readonly ?WorkerCircleWork $circleWork = null,
         private readonly ?Closure $afterLiftProjection = null,
     ) {
+        $freezer = Hilos::$cluster?->protectedModeAgentFreezer();
+        $this->store = $store ?? ($freezer instanceof WorkerServer ? $freezer->protectedModeFreezeStore() : new ProtectedModeFreezeStore());
     }
 
     /**
@@ -125,9 +129,12 @@ final class DaemonProtectedModeExecutor implements ProtectedModeExecutor
         if ($view === null) {
             return;
         }
-        $view->actions->importLocalFreeze($target, $prepared instanceof PreparedFreezeWrite ? $prepared->draft : $prepared);
+        $write = $prepared instanceof PreparedFreezeWrite ? $prepared : null;
+        $mark = $write === null && $target?->entryMode === StateProtectedModeRuntime::ENTRY_MODE_FREEZE
+            ? VisitRestoreMark::forTransition($this->store->visitRestore, $view, $target->descriptor, $target) : null;
+        $view->actions->importLocalFreeze($target, $write?->draft ?? $prepared);
         if ($target !== null) {
-            $this->persistFreeze($view, $prepared instanceof PreparedFreezeWrite ? $prepared : null);
+            $this->persistFreeze($view, $write, $mark);
         }
     }
 
@@ -151,6 +158,7 @@ final class DaemonProtectedModeExecutor implements ProtectedModeExecutor
      * @param ?string $initiatorAcceptKey Accept key recorded when the leader freezes itself, admitted once the
      *                                    verification window opens and not before; null on a follower
      * @param RtPreparedDraft|PreparedFreezeWrite|null $prepared Checked RT transition and optional prepared v2 payload
+     * @param ?LocalFreezeState $import Catch-up decision, absent for a locally issued round
      * @throws RtActionsCollectionNameNullException When collection name is unavailable
      * @throws RtTruthSourceWriteNotAllowedException When this node's master is not the truth source
      * @throws EventLoopException When a live restart caller deadline cannot be armed or canceled
@@ -159,21 +167,27 @@ final class DaemonProtectedModeExecutor implements ProtectedModeExecutor
         ProtectedModeQuiesceData $freeze,
         ?string $initiatorAcceptKey,
         RtPreparedDraft|PreparedFreezeWrite|null $prepared = null,
+        ?LocalFreezeState $import = null,
     ): void {
         $view = $this->runtimeView();
         if ($view === null) {
             return;
         }
 
-        $view->actions->enterActivating($freeze, $initiatorAcceptKey, $prepared instanceof PreparedFreezeWrite ? $prepared->draft : $prepared);
-        $this->persistFreeze($view, $prepared instanceof PreparedFreezeWrite ? $prepared : null);
+        $write = $prepared instanceof PreparedFreezeWrite ? $prepared : null;
+        $mark = $write === null ? VisitRestoreMark::forTransition($this->store->visitRestore, $view, $freeze, $import) : null;
+        $view->actions->enterActivating($freeze, $initiatorAcceptKey, $write?->draft ?? $prepared);
+        $this->persistFreeze($view, $write, $mark);
 
         // Stop this node's own agents so no application work runs against the destructive
         // operation, leaving the initiator agent running to carry it out (HIL-267 slice 7a).
-        Hilos::$cluster?->protectedModeAgentFreezer()?->stopAgentsForProtectedMode(
-            $freeze->initiatorAgentType,
-            $freeze->initiatorAgentIndex === null ? null : (string)$freeze->initiatorAgentIndex,
-        );
+        $freezer = Hilos::$cluster?->protectedModeAgentFreezer();
+        $index = $freeze->initiatorAgentIndex === null ? null : (string)$freeze->initiatorAgentIndex;
+        if ($freezer instanceof WorkerServer && $this->store->visitRestore !== null) {
+            $freezer->stopAgentsForProtectedMode($freeze->initiatorAgentType, $index, $this->store->visitRestore);
+        } else {
+            $freezer?->stopAgentsForProtectedMode($freeze->initiatorAgentType, $index);
+        }
 
         // Tell the connections that were already open: the lockdown is total from this phase on,
         // so this is the earliest honest moment. Installing the leader's active target later
@@ -548,7 +562,7 @@ final class DaemonProtectedModeExecutor implements ProtectedModeExecutor
         $directWindow = $view->entryMode === StateProtectedModeRuntime::ENTRY_MODE_VERIFICATION_WINDOW;
 
         $view->actions->enterInactive($canLift, function () use ($directWindow, $onApplied): void {
-            // A crash before this deletion still restores the last occupied phase from disk.
+            // A crash before this cleanup still restores the last occupied phase from disk.
             $this->forgetPersistedFreeze();
             $onApplied?->__invoke();
             if (!$directWindow) {
@@ -607,17 +621,21 @@ final class DaemonProtectedModeExecutor implements ProtectedModeExecutor
 
     /**
      * @param Generator<int, RtWork, int, ?RtPreparedDraft> $transition Original item action's RT preparation
+     * @param ?LocalFreezeState $import Local proof accompanying a descriptor import
      * @return Generator<int, int, mixed, ?PreparedFreezeWrite> Same transition and its prepared v2 bytes
      */
-    public static function prepareFreezeWrite(Generator $transition): Generator
+    public function prepareFreezeWrite(Generator $transition, ?LocalFreezeState $import = null): Generator
     {
+        $previous = $this->store->visitRestore;
         $draft = yield from WorkerCircleWork::paidRtSteps($transition);
-        if ($draft === null || !$draft->draft instanceof StateProtectedModeRuntime || !$draft->isCurrent()) {
+        if ($draft === null || !$draft->draft instanceof StateProtectedModeRuntime || !$draft->owner instanceof StateProtectedModeRuntime
+            || !$draft->isCurrent() || $previous !== $this->store->visitRestore) {
             return null;
         }
-        $payload = yield from ProtectedModeFreezeStore::prepare($draft->draft);
+        $next = yield from VisitRestoreMark::prepare($previous, $draft->owner, $draft->draft, $import);
+        $payload = yield from ProtectedModeFreezeStore::prepare($draft->draft, $next);
 
-        return new PreparedFreezeWrite($draft, $payload);
+        return new PreparedFreezeWrite($draft, $payload, $this->store, $previous, $next);
     }
 
     /**
@@ -635,9 +653,23 @@ final class DaemonProtectedModeExecutor implements ProtectedModeExecutor
      *
      * @param ProtectedModeRuntime $view Runtime singleton carrying the row just written
      * @param ?PreparedFreezeWrite $prepared Bytes prepared against this exact transition
+     * @param ?VisitRestoreMark $mark Check computed before a synchronous descriptor write
      */
-    private function persistFreeze(ProtectedModeRuntime $view, ?PreparedFreezeWrite $prepared): void
+    private function persistFreeze(ProtectedModeRuntime $view, ?PreparedFreezeWrite $prepared, ?VisitRestoreMark $mark = null): void
     {
+        if ($prepared !== null) {
+            if (!$prepared->belongsTo($this->store)) {
+                return;
+            }
+            $mark = $prepared->next;
+        }
+        if ($mark !== null && $mark !== $this->store->visitRestore) {
+            $this->store->recordVisitRestore($mark);
+            $freezer = Hilos::$cluster?->protectedModeAgentFreezer();
+            if ($freezer instanceof WorkerServer) {
+                $freezer->expectVisitRestore($mark);
+            }
+        }
         try {
             if ($prepared === null) {
                 $this->store->save($view->toFreezeFileRow());
@@ -653,7 +685,7 @@ final class DaemonProtectedModeExecutor implements ProtectedModeExecutor
     }
 
     /**
-     * Removes the freeze left on disk, so a restart brings back an open node.
+     * Clears the freeze on disk, so a restart brings back an open node.
      *
      * Failure is logged rather than raised, as in {@see persistFreeze()} - and it errs the other
      * way: a file that outlives its freeze makes the next startup restore a freeze nobody is under,
@@ -663,9 +695,9 @@ final class DaemonProtectedModeExecutor implements ProtectedModeExecutor
     {
         try {
             $this->store->forget();
-        } catch (EnvException|FileDeleteException $e) {
+        } catch (EnvException|FileDeleteException|FileMoveException|FileWriteException|JsonException $e) {
             Logger::error(
-                'Protected mode: the lifted freeze could not be removed from disk, a restart would '
+                'Protected mode: the lifted freeze could not be cleared on disk, a restart would '
                 . "bring it back: {$e->getMessage()}",
             );
         }

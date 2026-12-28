@@ -1378,7 +1378,7 @@ final class StandaloneProtectedMode implements ProtectedModeSwitch
         yield 0;
         try {
             while ($current() && !($expired = $isExpired())) {
-                $work = DaemonProtectedModeExecutor::prepareFreezeWrite($prepare($view));
+                $work = $this->executor->prepareFreezeWrite($prepare($view));
                 while ($work->valid()) {
                     yield $work->current();
                     if (!$current() || ($expired = $isExpired())) {

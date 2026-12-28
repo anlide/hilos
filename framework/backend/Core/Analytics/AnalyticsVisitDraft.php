@@ -25,6 +25,9 @@ final class AnalyticsVisitDraft
     private bool $hasEarlierEnd = false;
     private ?int $earlierEnd = null;
 
+    /** @var list<AnalyticsPresenceSegment> Source intervals inside the visit's identity cuts */
+    public array $segments = [];
+
     /** @var list<AnalyticsVisitFact> Source facts with proven membership */
     public array $facts = [];
 
@@ -109,6 +112,7 @@ final class AnalyticsVisitDraft
         $this->end = $this->endedTs !== null || $next->end === AnalyticsVisitEnd::LIVE
             ? $next->end
             : AnalyticsVisitEnd::UNCERTAIN;
+        array_push($this->segments, ...$next->segments);
         foreach ($next->facts as $fact) {
             $this->facts[] = $fact;
         }

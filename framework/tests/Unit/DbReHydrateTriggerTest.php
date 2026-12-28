@@ -4,9 +4,12 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Unit;
 
+use Closure;
+use Hilos\Backup\Agent\BackupAgent;
 use Hilos\Constants\AgentConstants;
 use Hilos\Constants\SignalTypeConstants;
 use Hilos\Core\Agent\AbstractAgent;
+use Hilos\Core\Router\DTO\SignalDTO;
 use Hilos\Core\Router\SignalRouter;
 use Hilos\Core\Router\SignalSource;
 use Hilos\Core\Sync\DTO\DbReHydrateSignalData;
@@ -18,8 +21,7 @@ use PHPUnit\Framework\TestCase;
  *
  * An agent that has just replaced the database under the node cannot reach the other processes
  * itself; it queues a worker-drained signal its own daemon turns into a frame. These cases pin
- * what it queues - the signal type the daemon and the workers already dispatch on, and a payload
- * that names nothing but the announcer, because the event names no collection and no row.
+ * the signal type and the two local forms, with and without Backup's announcement id.
  *
  * The announcer is not decoration (HIL-436): the daemon opens a barrier over the swap and has to
  * send its verdict back to exactly the agent that is waiting for it.
@@ -61,6 +63,27 @@ final class DbReHydrateTriggerTest extends TestCase
             . ' a round of its own to answer under',
         );
         $this->assertNull(Hilos::$sr->getNextQueuedSignal(), 'Exactly one signal is queued');
+    }
+
+    public function testBackupKeepsItsAnnouncementIdAcrossTheSignalRoundTrip(): void
+    {
+        $id = str_repeat('af', 16);
+        Closure::bind(fn () => $this->announceDbReHydrate($id), new BackupAgent(), AbstractAgent::class)();
+        $signal = SignalDTO::fromArray(Hilos::$sr->getNextQueuedSignal()->toArray());
+
+        self::assertSame(SignalTypeConstants::DB_REHYDRATE, $signal->signalType->getType());
+        self::assertSame(SignalTypeConstants::DB_REHYDRATE, $signal->signalName->getName());
+        self::assertSame(SignalSource::AGENT, $signal->signalSource->getSource());
+        self::assertSame(BackupAgent::AGENT_TYPE, $signal->signalSource->getType());
+        self::assertInstanceOf(DbReHydrateSignalData::class, $signal->data);
+        self::assertSame($id, $signal->data->rehydrateId);
+        self::assertSame([
+            'agentId' => BackupAgent::AGENT_TYPE,
+            'replyToNodeId' => null,
+            'replyToRound' => null,
+            'rehydrateId' => $id,
+        ], $signal->data->toArray());
+        self::assertNull(Hilos::$sr->getNextQueuedSignal());
     }
 
     public function testTheAnnouncementNamesTheAgentThatNoticedTheSwap(): void

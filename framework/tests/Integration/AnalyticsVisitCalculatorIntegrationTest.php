@@ -682,8 +682,11 @@ final class AnalyticsVisitCalculatorIntegrationTest extends AnalyticsSchemaInteg
         foreach ($timeline as $visit) {
             $this->assertFieldNames($visit, [
                 'participant', 'startedTs', 'lastPresentTs', 'endedByTs', 'endedTs', 'end', 'boundary', 'hasUndecidedSuccessor',
-                'incomplete', 'participantUndecided', 'viewCount', 'actionCount', "\0" . AnalyticsVisit::class . "\0events",
+                'incomplete', 'participantUndecided', 'viewCount', 'actionCount', 'segments', "\0" . AnalyticsVisit::class . "\0events",
             ]);
+            foreach ($visit->segments as $segment) {
+                $this->assertFieldNames($segment, ['connectionId', 'startedTs', 'lastPresentTs']);
+            }
             $this->assertParticipantFields($visit->participant);
             foreach ($visit as $event) {
                 $this->assertFieldNames($event, ['fact', 'sourceKey', 'occurrence', 'positionInMillisecond']);

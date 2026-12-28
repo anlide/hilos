@@ -7660,8 +7660,8 @@ abstract class DaemonManager extends BaseManager implements
                 $originNodeId,
             ),
             // The one sync-family frame with no collection to unwrap: the database was replaced
-            // (HIL-479), and all the signal names is the agent waiting to hear that everybody
-            // re-read it (HIL-436). The round number is the caller's rather than the signal's:
+            // (HIL-479). Workers receive the agent name and round, leaving the announcement id
+            // on this master for the reply. The round number is the caller's rather than the signal's:
             // it is minted when the barrier opens, which happens one step above this call, and
             // it is what tells this announcement's answers from the previous one's (HIL-694).
             SignalConstants::DB_REHYDRATE => new WorkerDbReHydrateMessageDTO(
@@ -14378,7 +14378,8 @@ abstract class DaemonManager extends BaseManager implements
         $this->reHydrateContinuationRound = null;
         $round = $this->agentManagerDaemon->beginReHydrateDispatch($announcement->agentId,
             $announcement->replyToNodeId, $announcement->replyToRound,
-            hrtime(true) / TimeConstants::NS_PER_MILLISECOND / TimeConstants::MS_PER_SECOND + $this->reHydrateTimeoutSeconds());
+            hrtime(true) / TimeConstants::NS_PER_MILLISECOND / TimeConstants::MS_PER_SECOND + $this->reHydrateTimeoutSeconds(),
+            $announcement->rehydrateId);
         $this->reHydrateContinuation = $onComplete;
         $this->reHydrateContinuationRound = $onComplete === null ? null : $round;
         try {
@@ -14584,7 +14585,7 @@ abstract class DaemonManager extends BaseManager implements
         }
 
         $this->findWorkerServer()?->deliverDbReHydrateComplete(
-            new DbReHydrateCompleteDTO($verdict->agentId, $verdict->complete, $verdict->problems),
+            new DbReHydrateCompleteDTO($verdict->agentId, $verdict->complete, $verdict->problems, $verdict->rehydrateId),
         );
     }
 
@@ -20167,7 +20168,12 @@ abstract class DaemonManager extends BaseManager implements
             return;
         }
 
-        $row = new ProtectedModeFreezeStore()->load();
+        $workers = $this->findWorkerServer();
+        $store = $workers?->protectedModeFreezeStore() ?? new ProtectedModeFreezeStore();
+        $row = $store->load();
+        if ($store->visitRestore !== null) {
+            $workers?->expectVisitRestore($store->visitRestore);
+        }
         if ($row === null || $row->phase === StateProtectedModeRuntime::PHASE_INACTIVE) {
             return;
         }

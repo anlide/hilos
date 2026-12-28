@@ -187,6 +187,9 @@ final class ClusterProtectedMode implements
     /** Latest checked decision and explicit releases retained across authority changes. */
     private ?FreezeIntent $knownIntent = null;
 
+    /** Publication that supplied the retained target, before local release histories were combined. */
+    private ?FreezeIntent $knownTargetSource = null;
+
     /** @var SplQueue<FreezeDecisionPreparation> Fully accepted decisions awaiting local history reconciliation */
     private SplQueue $acceptedDecisions;
 
@@ -216,7 +219,7 @@ final class ClusterProtectedMode implements
 
     /** Inherited decision awaiting this leader's local effect before publication. */
     private ?FreezeIntent $promotionIntent = null;
-    /** @var ?Generator<int, int, mixed, FreezeTarget|false|null> Proof retained before it may become this term's target */
+    /** @var ?Generator<int, int, mixed, array{FreezeTarget, FreezeIntent}|false|null> Inherited target and its source publication */
     private ?Generator $promotionProof = null;
     private ?int $promotionProofTerm = null;
 
@@ -239,6 +242,15 @@ final class ClusterProtectedMode implements
 
     /** Local row identity that still carries the prepared native generation. */
     private ?RtRowValues $installedGeneration = null;
+
+    /** The last descriptor installed or confirmed on this master, including a match after restart. */
+    private ?FreezePreparedDescriptor $observedDescriptor = null;
+
+    /** A returning issuer can have consecutive ordinals on either side of another leader's import. */
+    private ?int $observedTerm = null;
+
+    /** @var ?array{WeakReference, ?WeakReference} Mounted row and generation of that observation */
+    private ?array $observedBasis = null;
 
     /** @var ?WeakReference<object> Immutable RT root of a read generation */
     private ?WeakReference $readGenerationRoot = null;
@@ -2996,7 +3008,7 @@ final class ClusterProtectedMode implements
         $this->publishLeaderTarget($round->release?->getReturn()->releases, $round->preparedDescriptor);
         $intent = $this->leaderIntent;
         if ($intent?->target?->descriptor === $freeze && $this->ownsIntent($intent)) {
-            $this->recordInstalledDescriptor($intent->target, $this->runtimeView());
+            $this->recordInstalledDescriptor($intent->target, $this->runtimeView(), $intent->term);
             $ready = $direct || $this->rosterStopped;
             $this->publishApplied($ready ? $freeze->freezeId : null,
                 $direct ? StateProtectedModeRuntime::PHASE_VERIFYING : StateProtectedModeRuntime::PHASE_ACTIVATING, $ready);
@@ -3086,6 +3098,7 @@ final class ClusterProtectedMode implements
      * @param ProtectedModeQuiesceData $freeze Generation that will own the stopped roster
      * @param ?string $initiatorAcceptKey Local accept key if carried into the new generation
      * @param RtPreparedDraft|PreparedFreezeWrite|null $prepared Checked activation prepared within the dispatch budget
+     * @param ?LocalFreezeState $import Catch-up decision, absent for a locally issued round
      * @throws RtActionsCollectionNameNullException When the protected-mode row is unavailable
      * @throws RtTruthSourceWriteNotAllowedException When this master cannot write the row
      * @throws RtWriteBackpressureException When activation was refused before writing RT
@@ -3093,13 +3106,18 @@ final class ClusterProtectedMode implements
      */
     private function startRosterStop(
         ProtectedModeQuiesceData $freeze, ?string $initiatorAcceptKey, RtPreparedDraft|PreparedFreezeWrite|null $prepared = null,
+        ?LocalFreezeState $import = null,
     ): void
     {
         $wasStopped = $this->rosterStopped;
         $this->rosterStopping = true;
         $this->rosterStopped = false;
         try {
-            $this->executor->enterActivating($freeze, $initiatorAcceptKey, $prepared);
+            if ($this->executor instanceof DaemonProtectedModeExecutor) {
+                $this->executor->enterActivating($freeze, $initiatorAcceptKey, $prepared, $import);
+            } else {
+                $this->executor->enterActivating($freeze, $initiatorAcceptKey, $prepared);
+            }
         } catch (RtWriteBackpressureException $failure) {
             $this->rosterStopping = false;
             $this->rosterStopped = $wasStopped;
@@ -3681,10 +3699,12 @@ final class ClusterProtectedMode implements
      * @param FreezeIntent $intent Locally taken or checked while the source held authority
      * @param ?FreezeBarrierRoster $ownRoster Locally selected participants, or null for a received intent
      * @param bool $releasedPrevious Explicit terminal evidence for the preceding target
+     * @param ?FreezeIntent $source Original publication when reconciliation supplied the history
      * @throws PeerTransportException When the combined release evidence is invalid
      */
-    private function rememberDecision(FreezeIntent $intent, ?FreezeBarrierRoster $ownRoster, bool $releasedPrevious = false): void
-    {
+    private function rememberDecision(
+        FreezeIntent $intent, ?FreezeBarrierRoster $ownRoster, bool $releasedPrevious = false, ?FreezeIntent $source = null,
+    ): void {
         $previous = $this->knownIntent;
         FreezePayloadRetirement::bind($intent->releases, $this->deferFreezeRelease);
         $intent->target?->deferWindowRelease($this->deferFreezeRelease);
@@ -3696,6 +3716,7 @@ final class ClusterProtectedMode implements
         }
         $this->knownIntent = $intent;
         $target = $intent->target;
+        $this->knownTargetSource = $target === null ? null : ($source ?? $intent);
         $this->ownedOpenFullRoster = $target?->entryMode === StateProtectedModeRuntime::ENTRY_MODE_FREEZE
             && !$target->barrierClosed ? $ownRoster : null;
         if ($this->ownedOpenFullRoster === null || $this->lateFullPeers?->generation !== $target->descriptor->freezeId) {
@@ -3816,13 +3837,14 @@ final class ClusterProtectedMode implements
 
     /**
      * @param int $term Current leader term
-     * @return Generator<int, int, mixed, FreezeTarget|false|null> Paid proof, with false when its inputs changed
+     * @return Generator<int, int, mixed, array{FreezeTarget, FreezeIntent}|false|null> Target and source, or false if the inputs changed
      * @throws PeerTransportException When the inherited target is invalid
      */
     private function promotionTarget(int $term): Generator
     {
         yield 0;
         $known = $this->knownIntent;
+        $source = $this->knownTargetSource;
         $target = $known?->target;
         $view = $this->runtimeView();
         if ($target === null || $view === null || $known->term >= $term) {
@@ -3854,7 +3876,7 @@ final class ClusterProtectedMode implements
                     return null;
                 }
                 $released = yield from $known->releases->provesRelease($generation);
-                if (!$released && !(yield from $this->proveRefreeze($view, $target, $known->releases))) {
+                if (!$released && (yield from $this->proveRefreeze($view, $target, $known->releases)) === RefreezeProof::Unrelated) {
                     return $isCurrent() ? null : false;
                 }
             }
@@ -3864,17 +3886,17 @@ final class ClusterProtectedMode implements
         }
         $target = $target->withWindow($target->window, null, $target->progressPositions);
         if ($target->barrierClosed || $target->entryMode === StateProtectedModeRuntime::ENTRY_MODE_VERIFICATION_WINDOW) {
-            return $target;
+            return [$target, $source];
         }
         // A follower's copy cannot certify the last version of a roster that could still grow.
         if ($this->ownedOpenFullRoster === null) {
             Logger::warning("Protected mode: node '{$this->selfNodeId}' cannot prove the full barrier roster for '{$target->descriptor->freezeId}'");
             return null;
         }
-        return new FreezeTarget(
+        return [new FreezeTarget(
             $target->phase, $target->entryMode, false, $this->ownedOpenFullRoster, $target->preparedDescriptor, null,
             progressSeen: $target->progressPositions,
-        );
+        ), $source];
     }
 
     /**
@@ -3899,7 +3921,7 @@ final class ClusterProtectedMode implements
             $this->noteSlaveSyncChanged();
             return;
         }
-        if ($this->promotionIntent?->term !== $term) {
+        if ($this->promotionIntent?->term !== $term || $this->slaveSyncLocalWork?->promotionSource !== $this->knownTargetSource) {
             if ($this->promotionProof === null || $this->promotionProofTerm !== $term) {
                 $this->promotionProof = $this->promotionTarget($term);
                 $this->promotionProofTerm = $term;
@@ -3916,13 +3938,14 @@ final class ClusterProtectedMode implements
                 return;
             }
             $this->promotionProof = null;
-            $target = $proof->getReturn();
-            if ($target === false || !$this->holdsFreezeTerm($term)) {
+            $selection = $proof->getReturn();
+            if ($selection === false || !$this->holdsFreezeTerm($term)) {
                 $this->noteSlaveSyncChanged();
                 return;
             }
+            [$target, $source] = $selection ?? [null, null];
             $this->promotionIntent = $this->newIntent($term, $target);
-            $this->replaceLocalCatchUpWork(new ProtectedModeCatchUpWork());
+            $this->replaceLocalCatchUpWork(new ProtectedModeCatchUpWork($source));
         }
         $intent = $this->promotionIntent;
         $target = $intent->target;
@@ -5291,7 +5314,8 @@ final class ClusterProtectedMode implements
             return false;
         }
         if ($held === null) {
-            return ($intent === $this->leaderIntent || $intent === $this->promotionIntent) && $this->holdsFreezeTerm($intent->term);
+            return ($intent === $this->leaderIntent || ($intent === $this->promotionIntent && $work->promotionSource === $this->knownTargetSource))
+                && $this->holdsFreezeTerm($intent->term);
         }
         return $this->acceptedSession === $held && $this->acceptedIntent === $intent && $this->readAuthority($held) === $intent;
     }
@@ -5527,7 +5551,7 @@ final class ClusterProtectedMode implements
                 if ($continued === null) {
                     return;
                 }
-                if (!$continued) {
+                if ($continued === RefreezeProof::Unrelated) {
                     $this->noteUnknownRelease($generation);
                     return;
                 }
@@ -5603,7 +5627,7 @@ final class ClusterProtectedMode implements
                 }
                 [$remembered, $releasedPrevious, $targetReleased] = $work->walk->getReturn();
                 $this->reconciledTargetReleased = $targetReleased;
-                $this->rememberDecision($remembered, null, $releasedPrevious);
+                $this->rememberDecision($remembered, null, $releasedPrevious, $intent);
             }
             $this->acceptedDecisions->dequeue();
         }
@@ -5674,16 +5698,20 @@ final class ClusterProtectedMode implements
      * @param FreezeIntent $intent Decision carrying evidence across issuers
      * @param int $remaining Unspent local catch-up steps
      * @param ?RtWorkBudget $budget Shared freeze allowance
-     * @return ?bool Exact continuation verdict, or null while reconciliation is pending
+     * @return ?RefreezeProof Exact continuation verdict, or null while reconciliation is pending
      * @throws InvalidArgumentException Never: cursor costs are nonnegative
      */
     private function advanceRefreezeProof(
         ProtectedModeCatchUpWork $work, ProtectedModeRuntime $view, FreezeTarget $target, FreezeIntent $intent,
         int &$remaining, ?RtWorkBudget $budget,
-    ): ?bool {
-        if ($work->refreezeEvidence !== $intent->releases) {
-            $work->refreezeEvidence = $intent->releases;
-            $work->refreezeProof = $this->proveRefreeze($view, $target, $intent->releases);
+    ): ?RefreezeProof {
+        $basis = $view->freezeGenerationBasis();
+        $source = VisitRestoreMark::needsContinuityProof($target->descriptor) ? ($work->promotionSource ?? $intent) : $intent->releases;
+        if ($work->refreezeSource?->get() !== $source || $work->refreezeBasis !== $basis) {
+            $work->phaseDraft = null;
+            $work->refreezeBasis = $basis;
+            $work->refreezeSource = WeakReference::create($source);
+            $work->refreezeProof = $this->proveRefreeze($view, $target, $intent->releases, $work->promotionSource?->releases);
         }
         self::advanceWalk($work->refreezeProof, $remaining, $budget);
         if ($work->refreezeProof->valid()) {
@@ -5698,32 +5726,46 @@ final class ClusterProtectedMode implements
      * @param ProtectedModeRuntime $view Local row with the earlier generation
      * @param FreezeTarget $target Proposed next round
      * @param FreezeReleaseEvidence $releases Accepted evidence across issuers
-     * @return Generator<int, int, mixed, bool> Exact continuation of the same full freeze operation and initiator
+     * @param ?FreezeReleaseEvidence $original Releases accompanying the inherited target before reconciliation
+     * @return Generator<int, int, mixed, RefreezeProof> Operation continuity and any immediate release proven for visits
      */
-    private function proveRefreeze(ProtectedModeRuntime $view, FreezeTarget $target, FreezeReleaseEvidence $releases): Generator
-    {
+    private function proveRefreeze(
+        ProtectedModeRuntime $view, FreezeTarget $target, FreezeReleaseEvidence $releases, ?FreezeReleaseEvidence $original = null,
+    ): Generator {
         yield 0;
         $old = yield from $this->prepareRuntimeGeneration($view);
         $next = $target->descriptor;
         if ($old === null || $view->entryMode !== StateProtectedModeRuntime::ENTRY_MODE_FREEZE
             || $target->entryMode !== $view->entryMode || $view->initiatorAgentIndex !== $next->initiatorAgentIndex
             || (yield from FreezeScannedText::equal($old, $next->freezeId))) {
-            return false;
+            return RefreezeProof::Unrelated;
         }
         [$agent, $node] = $view->watchdogInitiatorValues();
         if (!(yield from $this->matchesRuntimeText($view->operationValue(), $next->operation))
             || !(yield from $this->matchesRuntimeText($agent, $next->initiatorAgentType))
             || !(yield from $this->matchesRuntimeText($node, $next->initiatorNodeId))) {
-            return false;
+            return RefreezeProof::Unrelated;
         }
-        if (yield from $releases->provesRelease($old)) {
-            return true;
+        $released = yield from $releases->provesRelease($old);
+        if ($released && !VisitRestoreMark::needsContinuityProof($next)) {
+            return RefreezeProof::SameOperation;
         }
         $before = yield from FreezeGeneration::parsePrepared($old);
         $after = yield from FreezeGeneration::parsePrepared($next->freezeId);
-
-        return $before !== null && $after !== null && $before['ordinal'] < $after['ordinal']
+        $ordered = $before !== null && $after !== null && $before['ordinal'] < $after['ordinal']
             && (yield from FreezeScannedText::equal($before['issuer'], $after['issuer']));
+        if ($released && $ordered && $after['ordinal'] - $before['ordinal'] === 1) {
+            // An empty publication can add a release to history without ever naming this replacement.
+            $observed = $this->observedDescriptor?->value;
+            if ($observed?->operation === $next->operation && $observed->initiatorAgentType === $next->initiatorAgentType
+                && $observed->initiatorAgentIndex === $next->initiatorAgentIndex
+                && (yield from $this->matchesRuntimeText($node, $observed->initiatorNodeId))
+                && ($original === null || $original === $releases || (yield from $original->provesRelease($old)))) {
+                return RefreezeProof::ReleasedPredecessor;
+            }
+        }
+
+        return $released || $ordered ? RefreezeProof::SameOperation : RefreezeProof::Unrelated;
     }
 
     /**
@@ -5766,21 +5808,32 @@ final class ClusterProtectedMode implements
         $next = $target->descriptor->freezeId;
         $full = $target->entryMode === StateProtectedModeRuntime::ENTRY_MODE_FREEZE;
         $verifying = $target->phase === StateProtectedModeRuntime::PHASE_VERIFYING;
+        $source = $work->promotionSource ?? $intent;
         $sameWindow = $same && $view->phase === StateProtectedModeRuntime::PHASE_VERIFYING && $verifying;
         $preparePhase = $budget !== null && ($this->executor instanceof DaemonProtectedModeExecutor || $target->preparedDescriptor->hasLongText());
+        $continuesRestore = false;
         $retainsRoster = $this->rosterStopped && $same;
-        if ($full && $this->rosterStopped && !$same) {
-            $retainsRoster = $this->advanceRefreezeProof($work, $view, $target, $intent, $remaining, $budget);
-            if ($retainsRoster === null) {
+        $closingWindow = $view->phase === StateProtectedModeRuntime::PHASE_VERIFYING
+            && VisitRestoreMark::needsContinuityProof($target->descriptor);
+        if ($full && !$same && ($this->rosterStopped || $closingWindow)) {
+            $proof = $this->advanceRefreezeProof($work, $view, $target, $intent, $remaining, $budget);
+            if ($proof === null) {
                 return;
             }
+            $retainsRoster = $this->rosterStopped && $proof !== RefreezeProof::Unrelated;
+            $continuesRestore = $proof === RefreezeProof::ReleasedPredecessor && $this->observedTerm === $source->term
+                && $this->observedBasis === $view->freezeGenerationBasis()
+                && $this->observedDescriptor->value->freezeAttemptId === $view->freezeAttemptId;
         }
         if ($full && !$sameWindow && !$retainsRoster) {
             try {
                 $acceptKey = $same ? $view->initiatorAcceptKey : null;
+                $local = new LocalFreezeState(
+                    $target->descriptor, $target->entryMode, StateProtectedModeRuntime::PHASE_ACTIVATING, $continuesRestore,
+                );
                 $prepared = null;
                 if ($preparePhase) {
-                    $work->phaseDraft ??= $this->preparePhaseWrite($view->actions->prepareFreezeActivation($target->descriptor, $acceptKey));
+                    $work->phaseDraft ??= $this->preparePhaseWrite($view->actions->prepareFreezeActivation($local->descriptor, $acceptKey), $local);
                     $prepared = $this->advancePhaseDraft($work, $remaining, $budget);
                     if ($prepared === null) {
                         return;
@@ -5789,8 +5842,8 @@ final class ClusterProtectedMode implements
                 if (!$this->isLocalWorkCurrent($held, $intent, $work)) {
                     return;
                 }
-                $this->startRosterStop($target->descriptor, $acceptKey, $prepared);
-                $this->recordInstalledDescriptor($target, $view);
+                $this->startRosterStop($target->descriptor, $acceptKey, $prepared, $local);
+                $this->recordInstalledDescriptor($target, $view, $source->term);
                 $work->phaseDraft = null;
             } catch (RtWriteBackpressureException) {
                 $this->parkLocalRtWrite($work);
@@ -5817,12 +5870,13 @@ final class ClusterProtectedMode implements
         if (!$this->isLocalWorkCurrent($held, $intent, $work)) {
             return;
         }
+        $matchesRow = $same && $view->phase === $installPhase && $view->freezeAttemptId === $target->descriptor->freezeAttemptId;
         try {
-            if (!$same || $view->phase !== $installPhase || $view->freezeAttemptId !== $target->descriptor->freezeAttemptId) {
-                $local = new LocalFreezeState($target->descriptor, $target->entryMode, $installPhase);
+            if (!$matchesRow) {
+                $local = new LocalFreezeState($target->descriptor, $target->entryMode, $installPhase, $continuesRestore);
                 $prepared = null;
                 if ($preparePhase) {
-                    $work->phaseDraft ??= $this->preparePhaseWrite($view->actions->prepareFreezeImport($local));
+                    $work->phaseDraft ??= $this->preparePhaseWrite($view->actions->prepareFreezeImport($local), $local);
                     $prepared = $this->advancePhaseDraft($work, $remaining, $budget);
                     if ($prepared === null) {
                         return;
@@ -5832,7 +5886,7 @@ final class ClusterProtectedMode implements
                     return;
                 }
                 $this->executor->importLocalFreeze($local, $prepared);
-                $this->recordInstalledDescriptor($target, $view);
+                $this->recordInstalledDescriptor($target, $view, $source->term);
                 $work->phaseDraft = null;
             }
             if (!$this->isLocalWorkCurrent($held, $intent, $work)
@@ -5884,6 +5938,9 @@ final class ClusterProtectedMode implements
                 return;
             }
             $this->localLiftGeneration = null;
+            if ($matchesRow && $full && $view->phase === $target->phase) {
+                $this->observeDescriptor($target, $view, $source->term);
+            }
             $this->publishApplied($next, $target->phase, !$full || (!$verifying && $this->rosterStopped));
             if ($held !== null) {
                 $this->refreshLocalFreshness();
@@ -5925,12 +5982,13 @@ final class ClusterProtectedMode implements
 
     /**
      * @param Generator<int, RtWork, int, ?RtPreparedDraft> $transition Scoped RT action
+     * @param ?LocalFreezeState $import Local proof accompanying a descriptor import
      * @return Generator<int, int, mixed, RtPreparedDraft|PreparedFreezeWrite|null> Prepared local transition
      */
-    private function preparePhaseWrite(Generator $transition): Generator
+    private function preparePhaseWrite(Generator $transition, ?LocalFreezeState $import = null): Generator
     {
         return $this->executor instanceof DaemonProtectedModeExecutor
-            ? DaemonProtectedModeExecutor::prepareFreezeWrite($transition)
+            ? $this->executor->prepareFreezeWrite($transition, $import)
             : FreezeWindowLocalHashes::payRt($transition);
     }
 
@@ -6864,6 +6922,9 @@ final class ClusterProtectedMode implements
             $this->localLiftGeneration = null;
             $this->installedDescriptor = null;
             $this->installedGeneration = null;
+            $this->observedDescriptor = null;
+            $this->observedTerm = null;
+            $this->observedBasis = null;
             $this->readGeneration = null;
             $this->readGenerationRoot = null;
             $this->initiatorCheck = null;
@@ -7187,11 +7248,34 @@ final class ClusterProtectedMode implements
     /**
      * @param FreezeTarget $target Descriptor just published by a local runtime action
      * @param ?ProtectedModeRuntime $view Local row whose immutable identity carries the descriptor
+     * @param int $term Term of the original decision
      */
-    private function recordInstalledDescriptor(FreezeTarget $target, ?ProtectedModeRuntime $view): void
+    private function recordInstalledDescriptor(FreezeTarget $target, ?ProtectedModeRuntime $view, int $term): void
     {
         $this->installedDescriptor = $target->preparedDescriptor;
         $this->installedGeneration = $view?->generationValue();
+        if ($view !== null) {
+            $this->observeDescriptor($target, $view, $term);
+        }
+    }
+
+    /**
+     * A confirmed match after bootstrap counts for visits without replacing the cache of actual RT writes.
+     *
+     * @param FreezeTarget $target Locally installed or confirmed target
+     * @param ProtectedModeRuntime $view Row checked by this application
+     * @param int $term Term of the publication that supplied the descriptor
+     */
+    private function observeDescriptor(FreezeTarget $target, ProtectedModeRuntime $view, int $term): void
+    {
+        if ($this->runtimeView()?->getState() !== $view->getState() || $view->entryMode !== $target->entryMode
+            || $view->freezeAttemptId !== $target->descriptor->freezeAttemptId
+            || $this->installedGenerationMatches($view, $target->preparedDescriptor) !== true) {
+            return;
+        }
+        $this->observedBasis = $view->freezeGenerationBasis();
+        $this->observedDescriptor = $target->preparedDescriptor;
+        $this->observedTerm = $term;
     }
 
     /**

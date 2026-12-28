@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Unit;
 
+use Hilos\Core\Analytics\VisitRestore;
 use Hilos\Cluster\Placement\PlacementId;
 use Hilos\Tests\Fixtures\SignalDispatcherFixture;
 use Closure;
@@ -462,7 +463,7 @@ final class WorkerServerQueueEventLoopTest extends TestCase
 
         $this->send($peer, new WorkerRegisterDTO(8, false, 1));
         $this->pump();
-        self::assertSame([new WorkerRegisteredDTO(8, false)->toArray(), new AgentStartDTO('regular')->toArray()],
+        self::assertSame([new WorkerRegisteredDTO(8, false)->toArray(), new AgentStartDTO('regular', startSequence: 1)->toArray()],
             $this->peerFrames($peer));
         self::assertSame([], $this->waits());
         self::assertNull($this->timer()->getDeadline());
@@ -534,7 +535,7 @@ final class WorkerServerQueueEventLoopTest extends TestCase
         $before = $process->ticks;
         $this->send($monoPeer, new WorkerRegisterDTO(8, true, 1));
         $this->pump();
-        self::assertSame([new WorkerRegisteredDTO(8, true)->toArray(), new AgentStartDTO('mono_a')->toArray()],
+        self::assertSame([new WorkerRegisteredDTO(8, true)->toArray(), new AgentStartDTO('mono_a', startSequence: 1)->toArray()],
             $this->peerFrames($monoPeer));
         self::assertSame($mono, $this->agents->getAgent('mono_a')->getWorkerClient());
         self::assertTrue($this->server->isAgentAwaitingWorker('mono_b'));
@@ -545,13 +546,13 @@ final class WorkerServerQueueEventLoopTest extends TestCase
         [$plain, $plainPeer] = $this->acceptedWorker();
         $this->send($plainPeer, new WorkerRegisterDTO(9, false, 1));
         $this->pump();
-        self::assertSame([new WorkerRegisteredDTO(9, false)->toArray(), new AgentStartDTO('regular')->toArray()],
+        self::assertSame([new WorkerRegisteredDTO(9, false)->toArray(), new AgentStartDTO('regular', startSequence: 2)->toArray()],
             $this->peerFrames($plainPeer));
         self::assertSame($plain, $this->agents->getAgent('regular')->getWorkerClient());
         self::assertTrue($this->server->isAgentAwaitingWorker('mono_b'));
         $this->send($monoPeer, new WorkerAgentStoppedDTO('mono_a'));
         $this->pump();
-        self::assertSame([new AgentStartDTO('mono_b')->toArray()], $this->peerFrames($monoPeer));
+        self::assertSame([new AgentStartDTO('mono_b', startSequence: 3)->toArray()], $this->peerFrames($monoPeer));
         self::assertSame($mono, $this->agents->getAgent('mono_b')->getWorkerClient());
         self::assertSame([], $this->waits());
         self::assertSame(2, $this->server->workerOrders);
@@ -572,7 +573,7 @@ final class WorkerServerQueueEventLoopTest extends TestCase
         self::assertContains($preferred, $this->server->getClients());
         new ReflectionMethod(WorkerServer::class, 'startAgentInternal')->invoke($this->server, 'regular', null, false, 8);
         self::assertSame([], $this->frames($preferred));
-        self::assertSame([new AgentStartDTO('regular')->toArray()], $this->frames($live));
+        self::assertSame([new AgentStartDTO('regular', startSequence: 1)->toArray()], $this->frames($live));
         self::assertSame($live, $this->agents->getAgent('regular')->getWorkerClient());
         self::assertSame(0, $this->server->placedWorkerId('regular', null));
     }
@@ -1699,15 +1700,21 @@ final class QueueLoopWorkerClient extends WorkerClient
      * @param string $agentType Type whose real start frame is appended before the test callback
      * @param ?string $agentIndex Instance addressed, null for a singleton
      * @param list<string> $liveAcceptKeys Browser identities carried by the real start
+     * @param ?PlacementId $placementId Managed order passed to the link
+     * @param ?int $startSequence Master dispatch number passed to the link
+     * @param ?string $masterStart Launch label for visits
+     * @param ?VisitRestore $visitRestore Pending restore round
      */
     public function sendAgentStart(
         string $agentType,
         ?string $agentIndex = null,
         array $liveAcceptKeys = [],
         ?PlacementId $placementId = null,
-    ): void
-    {
-        parent::sendAgentStart($agentType, $agentIndex, $liveAcceptKeys);
+        ?int $startSequence = null,
+        ?string $masterStart = null,
+        ?VisitRestore $visitRestore = null,
+    ): void {
+        parent::sendAgentStart($agentType, $agentIndex, $liveAcceptKeys, $placementId, $startSequence, $masterStart, $visitRestore);
         ($this->afterStart)?->__invoke();
     }
 }

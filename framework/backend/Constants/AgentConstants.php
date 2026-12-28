@@ -12,8 +12,20 @@ final class AgentConstants
     /** @var string Agent unique identifier field key */
     public const string FIELD_AGENT_ID = 'agentId';
 
+    /** @var string One Backup announcement and its terminal verdict */
+    public const string FIELD_REHYDRATE_ID = 'rehydrateId';
+
     /** @var string Accept keys of the node's live sockets, carried by the agent-start frame (HIL-664) */
     public const string FIELD_LIVE_ACCEPT_KEYS = 'liveAcceptKeys';
+
+    /** @var string Managed placement order for this start */
+    public const string FIELD_PLACEMENT_ID = 'placementId';
+
+    /** @var string Start number assigned by the sending master */
+    public const string FIELD_START_SEQUENCE = 'startSequence';
+
+    public const string FIELD_MASTER_START = 'masterStart';
+    public const string FIELD_VISIT_RESTORE = 'visitRestore';
 
     /** @var string Agent type field key */
     public const string FIELD_AGENT_TYPE = 'agentType';

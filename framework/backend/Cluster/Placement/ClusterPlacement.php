@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace Hilos\Cluster\Placement;
 
+use Hilos\Cluster\Peer\DTO\PeerVisitClaimDTO;
+use Hilos\Core\Analytics\VisitClaimData;
 use Hilos\Cluster\Peer\Request\PeerRequestOutcome;
 use Hilos\Cluster\Peer\Request\PeerRequestReply;
 use Hilos\Socket\DeliveryOutcome;
@@ -187,6 +189,8 @@ final class ClusterPlacement implements WorkerPlacement
 
     /** @var PlacementMesh Outbound port to reach nodes and read their advertised capabilities */
     private PlacementMesh $mesh;
+
+    private ?VisitPlace $visitPlace = null;
 
     /** @var PlacementExecutor Local port to launch, stop, and describe agents on this node */
     private PlacementExecutor $executor;
@@ -2008,6 +2012,16 @@ final class ClusterPlacement implements WorkerPlacement
             $selection->restart?->drain?->offered($order);
         }
         try {
+            $onIssued = null;
+            if ($agentId === HilosAgentType::HILOS_ANALYTICS_VISITS) {
+                $recipient = ($this->placementViewSource)?->__invoke($nodeId);
+                $onIssued = function () use ($recipient, $nodeId, $placementId, $generation): void {
+                    if ($recipient !== null && $generation === $this->authorityGeneration
+                        && ($this->placementViewSource)($nodeId) === $recipient) {
+                        $this->visitPlace = new VisitPlace($placementId, $generation, $nodeId, $recipient->remoteStart, $recipient->id);
+                    }
+                };
+            }
             $this->mesh->request($nodeId, new PeerPlaceAgentDTO($agentType, $agentIndex, $placementId, $restores),
                 function (PeerRequestOutcome $outcome) use (
                     $submission, $namedRestartTarget, $selection, &$handlingOutcome, &$openingSelection,
@@ -2016,7 +2030,7 @@ final class ClusterPlacement implements WorkerPlacement
                     $this->retireNamedHostedDemand($selection);
                     $this->onPlaceOutcome($submission, $outcome, $namedRestartTarget, $openingSelection);
                     $handlingOutcome = false;
-                }, $mayAdmit);
+                }, $mayAdmit, $onIssued);
         } catch (Throwable $e) {
             if ($handlingOutcome) {
                 throw $e;
@@ -4471,6 +4485,151 @@ final class ClusterPlacement implements WorkerPlacement
     }
 
     /**
+     * @internal A repeat on a retained placement cannot inherit the first dispatch's proof.
+     * @param PlacementId $order Order attached to the worker start
+     * @param int $sequence Outgoing start number
+     */
+    public function bindVisitDispatch(PlacementId $order, int $sequence): void
+    {
+        $proof = $this->visitPlace;
+        if ($proof !== null && $proof->nodeId === $this->selfNodeId && $proof->generation === $this->authorityGeneration
+            && $order->equals($proof->order)) {
+            $proof->dispatch ??= $sequence;
+        }
+    }
+
+    /**
+     * An earlier view may trail the local start. A successor can adopt this worker under its original order.
+     *
+     * @internal
+     * @param PlacementId $order Order of the admitted visit execution
+     * @return bool Whether the local worker survives without a confirmed cancellation or replacement
+     */
+    public function retainsVisitOrder(PlacementId $order): bool
+    {
+        $type = HilosAgentType::HILOS_ANALYTICS_VISITS;
+        $local = $this->hosted[$type] ?? null;
+        if (!$local?->workerStarted || !$order->equals($local->placementId)) {
+            return false;
+        }
+        $record = $this->confirmedPlacementRecord($type);
+        return $record === null || $record->placementId?->precedes($order) === true
+            || ($order->equals($record->placementId) && $record->nodeId === $this->selfNodeId && $record->state->hostsAgent());
+    }
+
+    /**
+     * @internal The worker link supplies the same check for peer admission and the first IPC byte.
+     * @param VisitClaimData $claim Dispatch confirmed on this host
+     * @param PeerRequestReply $reply Local worker outcome
+     * @param Closure(): bool $current Original IPC and worker execution
+     * @throws LogicException When a resource declaration is invalid
+     * @throws HilosException When leadership, placement or the peer frame is unavailable
+     * @throws RandomException When the transport cannot obtain entropy
+     */
+    public function requestVisitClaim(VisitClaimData $claim, PeerRequestReply $reply, Closure $current): void
+    {
+        [$leader, $term] = $this->onDemandAuthority();
+        $order = $claim->placementId;
+        if ($leader === null || $term === null || $order === null || !$current()
+            || !$order->equals($this->confirmedLocalWorkerOrder($claim->agentId)) || $claim->masterStart !== Hilos::$cluster?->localStart()) {
+            $reply->refuse(DeliveryRefusalReason::StartRefused);
+            return;
+        }
+        if ($reply->nowMs() >= $reply->deadlineAtMs) {
+            $reply->expired();
+            return;
+        }
+        if ($leader === $this->selfNodeId) {
+            $this->confirmVisitClaim($claim, $term, null, $reply, $current);
+            return;
+        }
+
+        $session = ($this->placementViewSource)?->__invoke($leader);
+        if ($session?->writer() === null || !$this->acceptsLeaderCommand($leader, $term)) {
+            $reply->notDelivered();
+            return;
+        }
+        $generation = $this->authorityGeneration;
+        $live = fn (): bool => $generation === $this->authorityGeneration && $current()
+            && $reply->nowMs() < $reply->deadlineAtMs && $session->writer() !== null
+            && ($this->placementViewSource)($leader) === $session && $this->acceptsLeaderCommand($leader, $term)
+            && $order->equals($this->confirmedLocalWorkerOrder($claim->agentId));
+        $frame = new PeerVisitClaimDTO($claim, $term, $reply->deadlineAtMs);
+        $reply->defer();
+        $this->mesh->request($leader, $frame, function (PeerRequestOutcome $outcome) use ($claim, $reply, $session, $live): void {
+            if ($outcome->outcome !== DeliveryOutcome::Done) {
+                $reply->relay($outcome);
+                return;
+            }
+            if ($outcome->reply !== null || !$live()) {
+                $reply->unknown();
+                return;
+            }
+            $proof = $this->visitPlace;
+            if ($claim->requireNewPlace && ($proof?->dispatch !== $claim->startSequence
+                || !$proof->matches($claim, $this->authorityGeneration, $this->selfNodeId, $session->id))) {
+                // The issuer still has its evidence, but this host lost the acceptance.
+                $reply->refuse(DeliveryRefusalReason::StartRefused);
+                $this->stopRejectedLocalStart($claim->agentId, null, $claim->placementId);
+                $this->requirePlacement($claim->agentId, null);
+                return;
+            }
+            $reply->done(mayAdmit: fn (): bool => $live() && (!$claim->requireNewPlace || $this->visitPlace === $proof));
+        }, $live);
+    }
+
+    /**
+     * @internal Local and remote hosts ask the same leader. A missing issuance can only trigger a new Place.
+     * @param VisitClaimData $claim Reported dispatch
+     * @param int $term Authority named by the requester
+     * @param ?PeerNodeSession $source Exact incoming session, null on the leader itself
+     * @param PeerRequestReply $reply Outcome on the originating channel
+     * @param Closure(): bool $current Physical channel still allowed to receive a success
+     * @throws HilosException When issuing the replacement order or sending the reply fails
+     * @throws RandomException When ordering a placement cannot obtain entropy
+     * @throws LogicException When a resource declaration is invalid
+     */
+    public function confirmVisitClaim(
+        VisitClaimData $claim, int $term, ?PeerNodeSession $source, PeerRequestReply $reply, Closure $current,
+    ): void {
+        $node = $source?->nodeId ?? $this->selfNodeId;
+        $generation = $this->authorityGeneration;
+        $live = function () use ($claim, $term, $source, $reply, $current, $node, $generation): bool {
+            $authority = Hilos::$cluster?->leadership();
+            return $generation === $this->authorityGeneration && $this->isLeader && $term === $this->leaderTerm
+                && $authority instanceof LeadershipTerm && $authority->term() === $term && $authority->amLeader()
+                && $authority->hasQuorum() && $authority->leaderId() === $this->selfNodeId
+                && $current() && $reply->nowMs() < $reply->deadlineAtMs
+                && Hilos::$rt?->hilosProtectedModeRuntime?->silencesUnstoppedWriters() !== true
+                && ($source === null
+                    ? Hilos::$cluster->localStart() === $claim->masterStart
+                    : $source->remoteStart === $claim->masterStart && $source->writer() !== null
+                        && ($this->placementViewSource)?->__invoke($node) === $source)
+                && $claim->placementId?->equals($this->confirmedWorkerOrder($claim->agentId, $node)) === true;
+        };
+        if (!$live()) {
+            $reply->refuse(DeliveryRefusalReason::NotLeader);
+            return;
+        }
+        $proof = $this->visitPlace;
+        if ($claim->requireNewPlace) {
+            $issued = $proof?->matches($claim, $generation, $node, $source?->id);
+            if ($issued && $source !== null) {
+                // The remote dispatch number first reaches the issuer with the claim.
+                $proof->dispatch ??= $claim->startSequence;
+            }
+            if (!$issued || $proof->dispatch !== $claim->startSequence) {
+                $reply->refuse(DeliveryRefusalReason::StartRefused);
+                if (!$issued || $proof->dispatch === null || $proof->dispatch < $claim->startSequence) {
+                    $this->placeAgentOnNode($claim->agentId, null, $node);
+                }
+                return;
+            }
+        }
+        $reply->done(mayAdmit: fn (): bool => $live() && (!$claim->requireNewPlace || $this->visitPlace === $proof));
+    }
+
+    /**
      * @param string $agentId Addressed agent
      * @param string $nodeId Destination proved by placement recovery
      * @return ?PlacementId Order that confirmed the worker's start on that node
@@ -5088,6 +5247,12 @@ final class ClusterPlacement implements WorkerPlacement
             $this->localDrainWorking->put($agentId);
             $this->publishHostedRecord($order);
             $this->trackedPlacementRecovery($agentId)?->noteLocalOrder($placementId);
+            if ($agentId === HilosAgentType::HILOS_ANALYTICS_VISITS) {
+                $source = ($this->placementViewSource)?->__invoke($fromNodeId);
+                $start = Hilos::$cluster?->localStart();
+                $this->visitPlace = $source === null || $start === null ? null
+                    : new VisitPlace($placementId, $generation, $this->selfNodeId, $start, $source->id);
+            }
             $workerId = $this->executor->executePlacement($agentType, $agentIndex);
         } catch (Throwable $e) {
             if ($generation !== $this->authorityGeneration || ($this->placementAttempts[$agentId] ?? null) !== $attempt) {
@@ -7784,6 +7949,10 @@ final class ClusterPlacement implements WorkerPlacement
         if ($this->selfFenceDeadline !== null && $nodeId === $this->placingLeaderId && $term === $this->placingAuthorityTerm
             && $this->placementTime() < $this->selfFenceDeadline) {
             $this->disarmIsolation($nodeId);
+            // The same leader and term can restore confirmation without a new view or membership change.
+            if (($this->hosted[HilosAgentType::HILOS_ANALYTICS_VISITS] ?? null)?->workerStarted) {
+                $this->holdWake?->__invoke(HilosAgentType::HILOS_ANALYTICS_VISITS);
+            }
         }
     }
 
@@ -13455,6 +13624,10 @@ final class ClusterPlacement implements WorkerPlacement
             $this->hostedPlacement->localAdmissions[$agentId] = $placementId;
         }
         try {
+            if ($agentId === HilosAgentType::HILOS_ANALYTICS_VISITS) {
+                $start = Hilos::$cluster?->localStart();
+                $this->visitPlace = $start === null ? null : new VisitPlace($placementId, $generation, $this->selfNodeId, $start, null);
+            }
             $workerId = $this->executor->executePlacement($agentType, $agentIndex, immediateStartSink: $immediateStartSink);
         } catch (Throwable $e) {
             if ($this->ownsLocalOrder($record, $selection)) {

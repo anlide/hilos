@@ -193,6 +193,7 @@ final class FrameworkMigrationBaselineTest extends TestCase
         $this->assertStringContainsString('DROP FOREIGN KEY IF EXISTS `fk_country_default_locale`', $pair->downSql);
     }
 
+    /** A fresh baseline embeds both complete aggregates in dependency order. */
     public function testAnalyticsAndJournalKeepWholeAggregatesTokensAndExistingDownRefusalsInOnePair(): void
     {
         $project = $this->project('aggregates', BaselineAggregatesHilos::class);
@@ -218,7 +219,7 @@ final class FrameworkMigrationBaselineTest extends TestCase
             $this->body($pair->downSql),
         );
         $this->assertSame(1, $this->schema->unit('change_log')->connection);
-        $this->assertSame(33, substr_count($this->stub('analytics'), 'CREATE TABLE'));
+        $this->assertSame(40, substr_count($this->stub('analytics'), 'CREATE TABLE'));
         $this->assertSame(8, substr_count($this->stub('change_log'), 'CREATE TABLE'));
         $this->assertStringContainsString('{{change_log_database}}', $pair->upSql);
         $this->assertStringContainsString('DELIMITER $$', $pair->downSql);

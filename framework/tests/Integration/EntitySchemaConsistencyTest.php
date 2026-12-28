@@ -18,6 +18,7 @@ use Hilos\Database\DatabaseException;
 use Hilos\Database\Entity\Item\Entity;
 use Hilos\Database\Exception\DatabaseConnectionException;
 use Hilos\Database\Exception\SqlConnection\CantConnectToMysqlServerException;
+use Hilos\Database\Schema\AnalyticsTables;
 use Hilos\Database\Schema\EntitySchemaAudit;
 use Hilos\Environment\Exception\EnvException;
 use Hilos\Hilos;
@@ -160,9 +161,13 @@ final class EntitySchemaConsistencyTest extends FrameworkIntegrationTestCase
             // The real down stub checks all six tables and uses DELIMITER for its history guard.
             $runJournal->invoke(null, $journalSql);
         }
-        $entities = self::stubEntitiesInDependencyOrder();
-        foreach ($down ? array_reverse($entities) : $entities as $entityClass) {
-            Database::sqlRun(file_get_contents(self::stubPath($entityClass, $down)));
+        // Several entities can share an aggregate stub with its own internal FK order.
+        $paths = [];
+        foreach (self::stubEntitiesInDependencyOrder() as $entityClass) {
+            $paths[self::stubPath($entityClass, $down)] = true;
+        }
+        foreach (array_keys($down ? array_reverse($paths) : $paths) as $path) {
+            Database::sqlRun(file_get_contents($path));
         }
         if (!$down) {
             $runJournal->invoke(null, $journalSql);
@@ -275,6 +280,10 @@ final class EntitySchemaConsistencyTest extends FrameworkIntegrationTestCase
             return $down ? $unit->downPath : $unit->upPath;
         }
         $table = $entityClass::_table;
+        if (in_array($table, AnalyticsTables::tables(), true)) {
+            $unit = new FrameworkSchemaCatalog()->unit(FrameworkSchemaCatalog::ANALYTICS);
+            return $down ? $unit->downPath : $unit->upPath;
+        }
         // external-boundary: the neutral element of the name being built — the up file carries no suffix
         $suffix = $down ? '_down' : '';
         return dirname(__DIR__, 2) . "/backend/Database/Migration/Stub/create_{$table}{$suffix}.sql";

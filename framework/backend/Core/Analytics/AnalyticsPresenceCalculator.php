@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace Hilos\Core\Analytics;
 
+use Generator;
+
 /**
  * Derives the presence of one browser session from the evidence about its connections.
  *
@@ -15,7 +17,7 @@ namespace Hilos\Core\Analytics;
 final class AnalyticsPresenceCalculator
 {
     /** Longest gap after the last disconnect that a return still continues, inclusive. */
-    private const int RECONNECT_WINDOW_MS = 60_000;
+    public const int RECONNECT_WINDOW_MS = 60_000;
 
     /**
      * Combines overlapping connections, then joins the returns within the reconnect window.
@@ -23,9 +25,6 @@ final class AnalyticsPresenceCalculator
      * The evidence is the whole session as one consistent reading, one entry per connection in any
      * order: {@see AnalyticsWsConnectionReader::forSession()} pages by connection id, not by time, so
      * a page alone can give a wrong answer. It carries no session id: the caller answers for whose it is.
-     *
-     * SCAFFOLD: not wired yet — HIL-2748 reads the connection evidence and visit facts from one snapshot,
-     * then passes this presence timeline and the facts to {@see AnalyticsVisitCalculator::calculate()}.
      *
      * @param int $browserSessionId Row number of the resolved browser session
      * @param ?int $coveredThroughTs Inclusive moment through which every event is settled, or null when unknown
@@ -45,26 +44,17 @@ final class AnalyticsPresenceCalculator
                 continue;
             }
             $incomplete = $incomplete || $connection->incomplete;
-            $tabs[] = $this->tab($connection, $connection->openedTs);
+            $tabs[] = $connection;
         }
-        usort($tabs, static fn (AnalyticsPresencePart $a, AnalyticsPresencePart $b): int => $a->startedTs <=> $b->startedTs);
-
-        $parts = [];
-        foreach ($tabs as $tab) {
-            $last = array_key_last($parts);
-            if ($last !== null && ($parts[$last]->live || $tab->startedTs <= $parts[$last]->lastPresentTs)) {
-                $parts[$last] = $this->combine($parts[$last], $tab);
-            } else {
-                $parts[] = $tab;
-            }
-        }
+        usort($tabs, static fn (AnalyticsWsConnectionEvidence $a, AnalyticsWsConnectionEvidence $b): int =>
+            ($a->openedTs <=> $b->openedTs) ?: ($a->connectionId <=> $b->connectionId));
 
         $spans = [];
         $boundary = AnalyticsPresenceBoundary::FIRST;
         $preceding = null;
         $whole = null;
         $spanParts = [];
-        foreach ($parts as $part) {
+        foreach ($this->parts($tabs) as $part) {
             // Moments are compared by their difference: a sum loses precision at the edge of the integer range.
             if ($whole !== null && $part->startedTs - $whole->lastPresentTs > self::RECONNECT_WINDOW_MS) {
                 $spans[] = $this->span($whole, $boundary, self::classifyEnd($whole, true, $coveredThroughTs), ...$spanParts);
@@ -113,6 +103,42 @@ final class AnalyticsPresenceCalculator
                 => AnalyticsPresenceEnd::CLOSED,
             default => AnalyticsPresenceEnd::PROVISIONAL,
         };
+    }
+
+    /**
+     * Keep each tab's own bounds alongside the union. A live tab spans subsequent proven
+     * moments in its part. An uncertain tail contributes only through its last proof.
+     *
+     * @param list<AnalyticsWsConnectionEvidence> $tabs Proven openings in time order
+     * @return Generator<int, AnalyticsPresencePart> Continuous parts with their source intervals
+     */
+    private function parts(array $tabs): Generator
+    {
+        $next = 0;
+        while (isset($tabs[$next])) {
+            $first = $next;
+            $bounds = $this->tab($tabs[$next], $tabs[$next]->openedTs);
+            $ends = [$next => $bounds->lastPresentTs];
+            ++$next;
+            while (isset($tabs[$next]) && ($bounds->live || $tabs[$next]->openedTs <= $bounds->lastPresentTs)) {
+                $tab = $this->tab($tabs[$next], $tabs[$next]->openedTs);
+                $ends[$next++] = $tab->lastPresentTs;
+                $bounds = $this->combine($bounds, $tab);
+            }
+
+            $segments = [];
+            for ($i = $first; $i < $next; ++$i) {
+                $segments[] = new AnalyticsPresenceSegment(
+                    $tabs[$i]->connectionId,
+                    $tabs[$i]->openedTs,
+                    $tabs[$i]->state === AnalyticsWsConnectionState::Live ? $bounds->lastPresentTs : $ends[$i],
+                );
+            }
+            yield new AnalyticsPresencePart(
+                $bounds->startedTs, $bounds->lastPresentTs, $bounds->endedByTs, $bounds->closedTs,
+                $bounds->live, $bounds->incomplete, $segments,
+            );
+        }
     }
 
     /**

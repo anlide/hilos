@@ -147,6 +147,7 @@ use Hilos\Backup\Agent\DTO\BackupDeleteSignalData;
 use Hilos\Backup\Agent\DTO\BackupJournalSnapshotPreparedSignalData;
 use Hilos\Backup\Agent\DTO\BackupRestoreSignalData;
 use Hilos\Backup\Agent\DTO\BackupSetKeepSignalData;
+use Hilos\Backup\Agent\DTO\BackupVisitCheckSignalData;
 use Hilos\Backup\Agent\DTO\ChangeLogArchiverPrepareBackupSignalData;
 use Hilos\Backup\Agent\DTO\DeferredNoticesSentSignalData;
 use Hilos\Backup\Agent\DTO\DeferredSessionsCarriedSignalData;
@@ -189,6 +190,7 @@ use Hilos\Core\Agent\Hilos\DaemonCollectorAgent;
 use Hilos\Core\Agent\Hilos\DaemonNodeAgent;
 use Hilos\Core\Analytics\AnalyticsCommandConstants;
 use Hilos\Core\Analytics\AnalyticsJournalAgent;
+use Hilos\Core\Analytics\AnalyticsVisitsAgent;
 use Hilos\Core\Analytics\AnalyticsWriterAgent;
 use Hilos\Core\Analytics\DTO\AnalyticsBrowserEntryCommandData;
 use Hilos\Core\Analytics\DTO\AnalyticsJournalAppendSignalData;
@@ -198,6 +200,8 @@ use Hilos\Core\Analytics\DTO\AnalyticsJournalReadSignalData;
 use Hilos\Core\Analytics\DTO\AnalyticsJournalReadySignalData;
 use Hilos\Core\Analytics\DTO\AnalyticsSessionlessRequestCommandData;
 use Hilos\Core\Analytics\DTO\AnalyticsSettingChangesCommandData;
+use Hilos\Core\Analytics\DTO\AnalyticsVisitsChangedSignalData;
+use Hilos\Core\Analytics\DTO\AnalyticsVisitsRestoreCheckedSignalData;
 use Hilos\Core\Topology\AgentActionRouteRegistry;
 use Hilos\Core\Topology\AgentCommandRouteRegistry;
 use Hilos\Core\Topology\AgentHttpRouteRegistry;
@@ -650,6 +654,7 @@ final class FrameworkAgentRouteMapTest extends TestCase
                 HilosSignalConstants::BACKUP_AGENT_DELETE => [BackupDeleteSignalData::class],
                 HilosSignalConstants::BACKUP_AGENT_SET_KEEP => [BackupSetKeepSignalData::class],
                 HilosSignalConstants::BACKUP_AGENT_RESTORE => [BackupRestoreSignalData::class],
+                HilosSignalConstants::BACKUP_AGENT_VISIT_CHECK => [BackupVisitCheckSignalData::class],
                 HilosSignalConstants::MAINTENANCE_AGENT_RESTORE_CONTROL => [MaintenanceRestoreControlSignalData::class],
                 HilosSignalConstants::BACKUP_AGENT_SESSIONS_CARRIED => [DeferredSessionsCarriedSignalData::class],
                 HilosSignalConstants::BACKUP_AGENT_NOTICES_SENT => [DeferredNoticesSentSignalData::class],
@@ -813,6 +818,12 @@ final class FrameworkAgentRouteMapTest extends TestCase
             'signals' => [
                 HilosSignalConstants::ANALYTICS_JOURNAL_PORTION => [AnalyticsJournalPortionSignalData::class],
                 HilosSignalConstants::ANALYTICS_JOURNAL_READY => [AnalyticsJournalReadySignalData::class],
+            ],
+        ],
+        AnalyticsVisitsAgent::class => [
+            'signals' => [
+                HilosSignalConstants::ANALYTICS_VISITS_CHANGED => [AnalyticsVisitsChangedSignalData::class],
+                HilosSignalConstants::ANALYTICS_VISITS_RESTORE_CHECKED => [AnalyticsVisitsRestoreCheckedSignalData::class],
             ],
         ],
         AbstractDataExportAgent::class => [

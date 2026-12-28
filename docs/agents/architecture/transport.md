@@ -535,7 +535,7 @@ its session.
 
 **Protocol version.** Both `peer_hello` and `peer_welcome` carry
 `protocolVersion`. The receiver requires exact equality with
-`PeerProtocol::VERSION` (currently `65`) before activating the link. Version 47
+`PeerProtocol::VERSION` (currently `66`) before activating the link. Version 47
 introduced the two placement topics and their repair frame. Version 48 added
 the receiver-side after-write mark on marked control. Version 49 made protected-mode enable and
 disable numbered requests, with ready nested in the enable outcome; enable can
@@ -566,11 +566,13 @@ the reason codes `placement_blocked` and `placement_mode_unknown`. Version 62
 lets `peer_place_agent` name the order it restores on its source.
 Version 63 adds `peer_leader_command` for cordon and its nested
 `peer_leader_command_result` reply. Version 64 adds the join variant to
-that request and reply. Version 65 adds the numbered `peer_node_drain`
-request and its nested `peer_node_drain_status` reply. A drain's planned
-`peer_stop_agent` carries a `drain` condition, and its source can refuse
-admission with `drain_mismatch`.
-Upgrade all nodes together for the new version.
+that request and reply. Version 65 adds the numbered `peer_node_drain` request
+and its nested `peer_node_drain_status` reply. A drain's planned `peer_stop_agent`
+carries the confirmed record coordinates in its `drain` condition, and its source
+can refuse admission with `drain_mismatch`. Version 66 retains the drain exchange
+and requires a host to confirm its worker order with the leader using
+`peer_visit_claim` before installing the visit writer.
+Upgrade all nodes in the cluster together to the same protocol version.
 
 **Exact page release.** The receiving master remembers the opening
 at peer ingress, including the socket publisher and its process start. An
@@ -1189,9 +1191,9 @@ lets it conclude something different:
 On the peer channel, the request carries `requestId` and `deadlineAtMs`.
 The recipient sends `peer_request_outcome` with the same `requestId`. The
 `peer_place_agent`, `peer_stop_agent`, `peer_agent_restart`,
-`peer_placement_mode`, `peer_node_drain` and `peer_leader_command` frames
-are numbered requests with a deadline. The cordon and join variants of
-`peer_leader_command` use the same request envelope. A
+`peer_placement_mode`, `peer_visit_claim`, `peer_node_drain` and
+`peer_leader_command` frames are numbered requests with a deadline. The cordon
+and join variants of `peer_leader_command` use the same request envelope. A
 `peer_place_agent` `done` carries the initial `started` or `failed` status for
 that exact order. The order that returns the agent of a failed planned move to
 its source names in `restores` the order that node stopped; any other order
@@ -1697,11 +1699,32 @@ not restore that authority. Thaws follow the relevant RT work in the stream,
 and a revocation cancels a thaw still queued for the earlier confirmation.
 A worker's own held row remains stale until its repair snapshot applies.
 
-**Lifecycle orders.** A repeat start reports `agent_started` once the
-instance has completed startup, including its RT registration. A repeat that
+**Lifecycle orders.** The master assigns a positive `startSequence` when it
+dispatches `agent_start` to the selected worker. A request still waiting or
+refused before dispatch consumes no number. The count spans this master's
+worker links. Different links can deliver in a different order. A new master
+starts its own count.
+
+A managed start also carries its `placementId`. The leader named there issued
+the order and can be on another node. Either field can be absent on input.
+The worker keeps the frame through source waits and gives its metadata to
+[a new PlacementAware instance](worker-lifecycle.md#agent-management-in-worker).
+
+Only the unindexed `hilos_analytics_visits` start can carry `masterStart`
+and `visitRestore`. The former is the host's 16-digit lowercase hex launch
+label, registered by its peer server or drawn once by its standalone master.
+The latter names a 32-digit lowercase hex `freezeAttemptId` and a `freezeId`
+that is null on a standalone start. The master also sends this pair after
+loading a [saved visit check](protected-mode.md#the-freeze-survives-a-restart-and-a-leader-change).
+It identifies the import attempt even if closing the window has since
+changed the barrier generation. Both keys are optional. A start without
+a launch label cannot request [visit admission](analytics.md#visit-writer-handover).
+
+A repeat start reports `agent_started` once the instance has completed
+startup, including its RT registration. A repeat that
 arrives during startup awaits the original start's report. A refused first
-start reports `agent_start_failed`. If startup fails after the instance
-takes its claims, the worker exits through ordinary cleanup and the master
+start reports `agent_start_failed`. If startup fails after claims and
+placement binding, the worker exits through ordinary cleanup and the master
 settles the wait on link loss. An exception in `onStart()` itself is logged
 and startup continues (HIL-1040). A repeat start report settles the wait
 only on the connection that hosts the started instance.
@@ -1715,6 +1738,51 @@ only the expectation of the old report on that IPC, until it arrives or the
 link closes. That report and any repeat leave the replacement's roster and
 waits intact. A spontaneous stop has no `stopId`.
 The order to discard retained restart mirrors has no stop report.
+
+**Database reread.** Backup adds `rehydrateId` to its local signal and
+the worker's `db_rehydrate` announcement with `round=0`. It encodes 16
+random bytes as 32 lowercase hex digits. The master keeps it with the
+round's return address and echoes it in `db_rehydrate_complete` on success,
+failure, expiry or supersession. An unmarked exchange omits the key in
+both directions. The workers receive the positive round number without
+this id. Worker acknowledgements and both peer frames also omit it.
+
+**Visit admission.** After `agent_started`, `worker_visit_claim` names the
+dispatch by `agentId`, `masterStart`, `startSequence` and, in a cluster,
+`placementId`. It carries a fresh `claimId`, `requireNewPlace`, a positive
+IPC `requestId` and an absolute UTC `deadlineAtMs` five seconds out. The
+master checks the linked, started execution and the freeze gate. Standalone
+requires cluster mode off and no order.
+
+In a cluster the host checks its confirmed local worker order. A remote
+leader receives `peer_visit_claim` with the same dispatch, claim and
+placement requirement, the current `authorityTerm`, a peer request number
+and a deadline capped by the IPC deadline. The session identifies the host
+and its launch. The worker keeps the [observed head and any Backup reply](analytics.md#visit-writer-handover)
+locally. Both claim frames carry the resulting `requireNewPlace` flag.
+The leader checks quorum, term and the confirmed worker
+order on that host. A local leader makes the same decision directly.
+A fresh Place requires evidence of issuance and acceptance for this launch
+and order. Adoption and a repeat dispatch cannot supply it. Missing evidence
+can trigger another placement. The leader rechecks the grant at numbering
+and the host rechecks the session, authority and order when accepting `done`
+and before writing it to the worker. A peer success carries no typed reply.
+
+`visit_claim_outcome` echoes `agentId`, `requestId` and `claimId` with one
+of the five delivery outcomes. Only a timely `done` can start installation.
+Its first IPC byte starts a separate five-second settlement wait.
+`worker_visit_settled` names `agentId`, `claimId` and `installed`. The first
+matching report settles that wait. Installation counts as successful only
+when the report carries `installed=true` and arrives before the deadline.
+Expiry counts as failure even if a success arrives before the timer runs.
+
+If placement confirmation lapses, the host keeps that result on the original
+IPC for the same instance, `masterStart`, `startSequence`, `placementId`,
+`claimId` and freeze epoch. A placement change wakes the link to recheck
+the order. A successor can confirm the original order. Success then settles
+the restore check and failure calls for one ordinary restart with a new
+dispatch. A stop, replacement, new freeze or IPC loss retires the result.
+A disconnected worker goes through ordinary POLICY recovery.
 
 **The pulse and the allowance.** After 10 seconds without a frame the master
 asks the worker for a pong. It keeps one question outstanding. Any complete
@@ -2472,6 +2540,7 @@ The ordinary session ACK covers the numbered position.
 | `peer_stop_agent` | a numbered request with a deadline. `done` carries `stopped` after worker and RT writes finish. A `planned` one can be `refused/busy` with `until`. A drain source Stop carries `drain` and can be `refused/drain_mismatch` before admission. A fresh session replays only outstanding exact Stops | `request` | `control` | yes | `agent`, `placement` | today |
 | `peer_agent_restart` | a numbered request with a deadline. `done` means handoff and leaves after the agent's published hosted facts, and the command result follows in `peer_command_reply` | `request` | `control` | no | `agent`, `placement` | today |
 | `peer_agent_status` | only the typed reply to Place or Stop inside `peer_request_outcome` | `request` reply, carried by reliable `peer_request_outcome` | `control` | yes | `agent` | Place and Stop handlers |
+| `peer_visit_claim` | confirms the host's worker order under the named term. `done` has no reply body | `request` | `control` | no | `agent` | today |
 | `peer_placement_request` | after an outcome without a valid placement reply, the address pauses for 5 s; a placement fact wakes it sooner | `request`, through the peer request mechanism | `control` | no | `agent` | today |
 | `peer_request_outcome` | one outcome for one request; `done` may carry a typed control-lane reply | `reliable` | `control` | from the reply | from the reply | today |
 | `peer_request_working` | carries the live signal request's `requestId` and the declared `until` while the terminal outcome is still owed | `reliable` | `control` | no | — | today |
@@ -2653,6 +2722,10 @@ connection, or dropped by its receiver. **Today** says what follows.
 | `agent_stopped` | lost with the worker: the master records the agent as died with its worker, not as stopped | `request` — the outcome of `agent_stop` | today |
 | `rt_source_registered` | lost with the worker: the master releases the worker's RT sources by itself | `reliable` | today |
 | `rt_source_released` | as `rt_source_registered` | `reliable` | today |
+| **Visit admission, both directions** | | | |
+| `worker_visit_claim` | asks for admission on the exact IPC after startup | `request` | today |
+| `visit_claim_outcome` | the master answers the worker on the original connection | `reliable` | today |
+| `worker_visit_settled` | reports installation on the original connection | `reliable` | today |
 | **Signals to agents, master to worker** | | | |
 | `daemon_agent_message` | for a confirmed delivery, first byte accepted and no report before close gives `unknown`; an unwritten confirmed signal goes through local recovery. An unconfirmed signal keeps its address position until the first byte, has no `deliveryId` or outcome, and is not replayed to a replacement worker connection | `request` for a confirmed agent signal | today |
 | `daemon_agent_signal_outcome` | lost with the sender's worker connection | `reliable` | carries the original `sendId`, `agentId`, `signalName` and one of `done`, `refused`, `expired`, `not_delivered` or `unknown`. Only `refused` has a reason and only `busy` has `until`. The master omits `addressee` only for an unrouted `refused/no_agent` or a `not_delivered` before address resolution |

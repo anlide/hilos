@@ -205,7 +205,7 @@ abstract class AbstractSessionConnectionsAgent extends AbstractAgent
         // The library's first handshake names one socket and never answers an action.
         $couldBeFirstHandshake = count($frame->acceptKeys) === 1
             && $frame->requestId === null && $frame->action === null && $frame->outcome === null;
-        $acceptKeys = $registry->acceptKeysForSessionFrame($frame->acceptKeys, $frame->sessionToken);
+        $acceptKeys = SessionStateRecipients::acceptKeys($frame, $registry);
         foreach ($acceptKeys as $acceptKey) {
             $connection = $registry[$acceptKey];
             if (($connection === null && (!$couldBeFirstHandshake || $acceptKey !== $initiator))
@@ -216,7 +216,7 @@ abstract class AbstractSessionConnectionsAgent extends AbstractAgent
             }
             $connections[$acceptKey] = $connection;
         }
-        if ($connections === [] || !$this->sessionFrameIsCurrent($frame)) {
+        if ($connections === [] || !SessionStateRecipients::isCurrent($frame)) {
             return;
         }
 
@@ -292,17 +292,6 @@ abstract class AbstractSessionConnectionsAgent extends AbstractAgent
         $ticket = $frame->rotationTicket === null ? null : ($this->sessionStateTickets[$acceptKey] ?? null);
 
         return $ticket !== null && $target->servesReplyAt($ticket->initiator) && $ticket->repeatsTicketFrame($frame);
-    }
-
-    /**
-     * @param SessionStateSignalData $frame Session reported by the library
-     * @return bool Whether its persisted author and token still match
-     * @throws HilosException When the session row cannot be read
-     */
-    private function sessionFrameIsCurrent(SessionStateSignalData $frame): bool
-    {
-        return $frame->sessionId === null ? $frame->userId === null
-            : Hilos::$db->sessions->matchesStoredIdentity($frame->sessionId, $frame->userId, $frame->sessionToken);
     }
 
     /**
@@ -512,7 +501,7 @@ abstract class AbstractSessionConnectionsAgent extends AbstractAgent
     {
         $application = $target->application;
         $frame = $application->frame;
-        if ($application->refused || !$this->sessionFrameIsCurrent($frame)) {
+        if ($application->refused || !SessionStateRecipients::isCurrent($frame)) {
             $application->refused = true;
             $this->forgetSessionStateInitiator($application);
             return null;
@@ -635,7 +624,7 @@ abstract class AbstractSessionConnectionsAgent extends AbstractAgent
     private function finishSessionState(SessionStateApplication $application, array $applied): void
     {
         $frame = $application->frame;
-        if ($applied === [] || !$this->sessionFrameIsCurrent($frame)) {
+        if ($applied === [] || !SessionStateRecipients::isCurrent($frame)) {
             return;
         }
 

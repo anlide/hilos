@@ -22,6 +22,7 @@ use Hilos\Backup\Agent\DTO\BackupJournalSnapshotPreparedSignalData;
 use Hilos\Backup\Agent\DTO\BackupRestoreProgressSignalData;
 use Hilos\Backup\Agent\DTO\BackupRestoreSignalData;
 use Hilos\Backup\Agent\DTO\BackupSetKeepSignalData;
+use Hilos\Backup\Agent\DTO\BackupVisitCheckSignalData;
 use Hilos\Backup\Agent\DTO\ChangeLogArchiverPrepareBackupSignalData;
 use Hilos\Backup\Agent\DTO\DeferredNoticesSentSignalData;
 use Hilos\Backup\Agent\DTO\DeferredSessionsCarriedSignalData;
@@ -83,6 +84,9 @@ use Hilos\Core\Agent\Exception\AgentUnknownSignalException;
 use Hilos\Core\Agent\Exception\InvalidAgentSignalPayloadException;
 use Hilos\Core\Agent\ProtectedModeOperatorTrait;
 use Hilos\Core\Agent\ProtectedModeTestDriverTrait;
+use Hilos\Core\Analytics\DTO\AnalyticsVisitsRestoreCheckedSignalData;
+use Hilos\Core\Analytics\VisitRestore;
+use Hilos\Core\Analytics\VisitRestoreResult;
 use Hilos\Core\EventLoop\Exception\EventLoopException;
 use Hilos\Core\Exception\InvalidArgumentException;
 use Hilos\Core\Exception\InvalidFormatException;
@@ -225,8 +229,8 @@ final class BackupAgent extends AbstractAgent implements DeferredQueueHandoverSi
     /**
      * Page → agent routes for the list-page actions (HIL-333, restore HIL-276),
      * the maintenance restore controls (HIL-1679), the two receipts the libraries send back
-     * for a deferred restore batch (HIL-846), and the archive owner's answer about the journal
-     * snapshot of a full copy (HIL-2393). Each is a singleton signal (the agent is
+     * for a deferred restore batch (HIL-846), the visits check and the archive owner's answer
+     * about the journal snapshot of a full copy (HIL-2393). Each is a singleton signal (the agent is
      * monopolistic), so each maps straight to its payload DTO.
      */
     public const array AGENT_SIGNALS = [
@@ -234,6 +238,7 @@ final class BackupAgent extends AbstractAgent implements DeferredQueueHandoverSi
         HilosSignalConstants::BACKUP_AGENT_DELETE => BackupDeleteSignalData::class,
         HilosSignalConstants::BACKUP_AGENT_SET_KEEP => BackupSetKeepSignalData::class,
         HilosSignalConstants::BACKUP_AGENT_RESTORE => BackupRestoreSignalData::class,
+        HilosSignalConstants::BACKUP_AGENT_VISIT_CHECK => BackupVisitCheckSignalData::class,
         HilosSignalConstants::MAINTENANCE_AGENT_RESTORE_CONTROL => MaintenanceRestoreControlSignalData::class,
         HilosSignalConstants::BACKUP_AGENT_SESSIONS_CARRIED => DeferredSessionsCarriedSignalData::class,
         HilosSignalConstants::BACKUP_AGENT_NOTICES_SENT => DeferredNoticesSentSignalData::class,
@@ -325,6 +330,9 @@ final class BackupAgent extends AbstractAgent implements DeferredQueueHandoverSi
 
     /** Bytes of entropy distinguishing repeated restores of the same archive. */
     private const int RESTORE_FREEZE_ATTEMPT_BYTES = 16;
+
+    /** Bytes distinguishing announcements across instances. Only collision resistance matters here. */
+    private const int REHYDRATE_ID_BYTES = 16;
 
     /**
      * @var string Where the "your backup is ready" card leads (HIL-768)
@@ -468,6 +476,13 @@ final class BackupAgent extends AbstractAgent implements DeferredQueueHandoverSi
     /** Attempt entitled to start the child on a valid ready outcome, or null once that right ends. */
     private ?string $pendingRestoreFreezeAttemptId = null;
 
+    /** Only this initiator can answer after resetRun(), until it accepts another restore. */
+    private ?VisitRestore $visitRestore = null;
+    private VisitRestoreResult $visitRestoreResult = VisitRestoreResult::Unknown;
+
+    /** A closed launch may first observe its own generation during conditional release. */
+    private ?string $unstartedVisitAttempt = null;
+
     /**
      * @var array<string, string> Archive ID by closed attempt whose freeze may still appear.
      *     Only this instance can act on its waits. The master-owned RT row carries the shared evidence.
@@ -537,25 +552,22 @@ final class BackupAgent extends AbstractAgent implements DeferredQueueHandoverSi
     private ?array $pendingCarryover = null;
 
     /**
-     * Whether a re-hydrate barrier this agent opened is still unanswered.
+     * Id of the one unanswered announcement from this instance, independent of the freeze attempt.
      *
      * The wait outlives a tick, so the run's finalization is split around it: the child is over,
      * but the restore is not, and nothing may be let back in until every process has re-read the
      * database that was just put underneath them (HIL-436).
      *
-     * A flag and not a deadline of its own (HIL-694). There used to be a second timer here, on
-     * top of the daemon's, and two timers over one barrier is what let a verdict belonging to a
-     * finished restore land on the one after it: this agent gave up first, started the next
-     * restore, and the late verdict closed that one's wait. The daemon's round bounds the wait
-     * and always answers - on a verdict, on its own deadline, or on the announcement that
-     * supersedes the round - so the second timer only ever bounded the case where the answer was
-     * lost on the way. That case is now loud instead: every step of the delivery that used to
-     * return in silence writes an error naming the agent it could not reach.
+     * The daemon owns the only deadline (HIL-694). It routes the verdict by agent name,
+     * which a replacement can already be using when the old round ends.
      */
-    private bool $awaitingRehydrate = false;
+    private ?string $pendingRehydrateId = null;
 
     /** Whether the restore child of the pending barrier exited cleanly; meaningless when none is open. */
     private bool $rehydrateChildSucceeded = false;
+
+    /** The child's own write verdict, independent of the archive and the restore status row. */
+    private ?bool $rehydrateDatabaseTouched = null;
 
     /** Why that child failed, or null when it did not; meaningless when no barrier is open. */
     private ?string $rehydrateFailureDetail = null;
@@ -879,6 +891,10 @@ final class BackupAgent extends AbstractAgent implements DeferredQueueHandoverSi
                 $this->clearRuntime();
             });
         } finally {
+            $this->pendingRehydrateId = null;
+            $this->visitRestore = null;
+            $this->unstartedVisitAttempt = null;
+            $this->visitRestoreResult = VisitRestoreResult::Unknown;
             $this->cronOrigin = null;
             $this->finishCronAttempt();
         }
@@ -1675,6 +1691,9 @@ final class BackupAgent extends AbstractAgent implements DeferredQueueHandoverSi
 
         $attemptId = RandomHelper::hex(self::RESTORE_FREEZE_ATTEMPT_BYTES);
         $this->restoreView()?->actions->markRunning($id, $scope, $this->restoreEstimate($id, $scope));
+        $this->visitRestore = null;
+        $this->unstartedVisitAttempt = null;
+        $this->visitRestoreResult = VisitRestoreResult::Unknown;
         $this->pendingRestoreId = $id;
         $this->pendingRestoreFreezeAttemptId = $attemptId;
         $this->pendingRestoreScope = $scope;
@@ -1888,6 +1907,20 @@ final class BackupAgent extends AbstractAgent implements DeferredQueueHandoverSi
                 }
 
                 $this->handleRestoreSignal($restore);
+
+                return;
+
+            case HilosSignalConstants::BACKUP_AGENT_VISIT_CHECK:
+                $check = $data->data;
+                if (!$check instanceof BackupVisitCheckSignalData) {
+                    throw new InvalidAgentSignalPayloadException($name, BackupVisitCheckSignalData::class, $check);
+                }
+
+                $this->sendToAgent(HilosSignalConstants::ANALYTICS_VISITS_RESTORE_CHECKED, new AnalyticsVisitsRestoreCheckedSignalData(
+                    $check->claimId,
+                    $check->restore,
+                    $check->restore->equals($this->visitRestore) ? $this->visitRestoreResult : VisitRestoreResult::Unknown,
+                ));
 
                 return;
 
@@ -2233,6 +2266,7 @@ final class BackupAgent extends AbstractAgent implements DeferredQueueHandoverSi
             return;
         }
 
+        $this->visitRestore = new VisitRestore($attemptId, $outcome->freezeId);
         $this->startRestoreImport();
     }
 
@@ -3843,6 +3877,11 @@ final class BackupAgent extends AbstractAgent implements DeferredQueueHandoverSi
 
         $id = $this->restoreFreezeCleanup[$attemptId];
         unset($this->restoreFreezeCleanup[$attemptId]);
+        if ($this->unstartedVisitAttempt === $attemptId) {
+            $this->visitRestore = new VisitRestore($attemptId, $freeze->freezeId);
+            $this->visitRestoreResult = VisitRestoreResult::Untouched;
+            $this->unstartedVisitAttempt = null;
+        }
         try {
             $this->requestProtectedModeDisable(
                 expectedFreezeAttemptId: $attemptId,
@@ -4048,7 +4087,7 @@ final class BackupAgent extends AbstractAgent implements DeferredQueueHandoverSi
      */
     private function awaitingRehydrate(): bool
     {
-        return $this->awaitingRehydrate;
+        return $this->pendingRehydrateId !== null;
     }
 
     /**
@@ -4104,7 +4143,8 @@ final class BackupAgent extends AbstractAgent implements DeferredQueueHandoverSi
         }
 
         $this->rehydrateChildSucceeded = $success;
-        $this->awaitingRehydrate = true;
+        $this->rehydrateDatabaseTouched = $databaseTouched;
+        $this->pendingRehydrateId = RandomHelper::hex(self::REHYDRATE_ID_BYTES);
 
         $view = $this->restoreView();
         $view?->actions->markDatabaseTouched($databaseTouched);
@@ -4118,7 +4158,7 @@ final class BackupAgent extends AbstractAgent implements DeferredQueueHandoverSi
         $this->childProcess = null;
 
         try {
-            $this->announceDbReHydrate();
+            $this->announceDbReHydrate($this->pendingRehydrateId);
         } catch (InvalidArgumentException $e) {
             $this->logAgentError("Restore {$id} could not announce the database replacement: {$e->getMessage()}");
             $this->completeRestore(false, ['backup agent: announcement failed: ' . $e->getMessage()]);
@@ -4142,8 +4182,12 @@ final class BackupAgent extends AbstractAgent implements DeferredQueueHandoverSi
         if ($id === null) {
             return;
         }
+        if ($this->visitRestore !== null && $this->visitRestore->freezeAttemptId === $attemptId) {
+            $this->visitRestoreResult = VisitRestoreResult::Untouched;
+        }
         if ($observeFreeze && $attemptId !== null) {
             $this->restoreFreezeCleanup[$attemptId] = $id;
+            $this->unstartedVisitAttempt = $attemptId;
         }
 
         $detail = BackupConstants::RESTORE_IMPORT_NOT_STARTED . ' ' . $reason;
@@ -4187,13 +4231,29 @@ final class BackupAgent extends AbstractAgent implements DeferredQueueHandoverSi
      */
     private function completeRestore(bool $complete, array $problems): void
     {
-        $this->awaitingRehydrate = false;
+        $this->pendingRehydrateId = null;
 
         $id = $this->currentBackupId;
         if ($id === null) {
             $this->logAgentError('Restore re-hydration finished with no backup in progress');
 
             return;
+        }
+
+        if ($complete && $this->visitRestore !== null) {
+            try {
+                $freeze = $this->observedRestoreFreeze();
+                if ($freeze?->phase === StateProtectedModeRuntime::PHASE_ACTIVE
+                    && $freeze->freezeAttemptId === $this->visitRestore->freezeAttemptId && $freeze->freezeId === $this->visitRestore->freezeId) {
+                    $this->visitRestoreResult = match (true) {
+                        $this->rehydrateDatabaseTouched === false => VisitRestoreResult::Untouched,
+                        $this->rehydrateChildSucceeded && $this->rehydrateDatabaseTouched => VisitRestoreResult::Restored,
+                        default => VisitRestoreResult::Unknown,
+                    };
+                }
+            } catch (HilosException $failure) {
+                $this->logAgentWarning("Cannot confirm visit restore: {$failure->getMessage()}");
+            }
         }
 
         $view = $this->restoreView();
@@ -4381,9 +4441,8 @@ final class BackupAgent extends AbstractAgent implements DeferredQueueHandoverSi
     /**
      * Receives the aggregated verdict of the re-hydrate barrier this agent opened (HIL-436).
      *
-     * A verdict arriving with no barrier open is dropped: the wait was already closed - by an
-     * earlier verdict, or by {@see onStop()} - and re-finishing a run that is over would report an
-     * outcome twice and drain the pending create slot into a second child.
+     * Only the first answer to this instance's pending announcement can finish the run.
+     * An earlier instance can have restored the very same archive.
      *
      * @param DbReHydrateOutcome $outcome Whether every process re-read, and who did not
      * @throws EnvException When a backup env value is missing or cannot be read as its type
@@ -4394,7 +4453,7 @@ final class BackupAgent extends AbstractAgent implements DeferredQueueHandoverSi
      */
     public function onDbReHydrateComplete(DbReHydrateOutcome $outcome): void
     {
-        if (!$this->awaitingRehydrate()) {
+        if ($this->pendingRehydrateId === null || $outcome->rehydrateId !== $this->pendingRehydrateId) {
             return;
         }
 
@@ -4806,8 +4865,9 @@ final class BackupAgent extends AbstractAgent implements DeferredQueueHandoverSi
         $this->pendingRestoreInitiatorIdentities = null;
         $this->pendingRestoreJournalArchiveOmissions = [];
         $this->pendingCarryover = null;
-        $this->awaitingRehydrate = false;
+        $this->pendingRehydrateId = null;
         $this->rehydrateChildSucceeded = false;
+        $this->rehydrateDatabaseTouched = null;
         $this->rehydrateFailureDetail = null;
     }
 

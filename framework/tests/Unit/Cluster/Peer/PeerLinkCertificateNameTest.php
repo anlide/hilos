@@ -211,6 +211,8 @@ final class PeerLinkCertificateNameTest extends TestCase
     #[TestWith([true, 50], 'v50 complete handshake')]
     #[TestWith([true, 53, true], 'v53 two-frame resume')]
     #[TestWith([true, 54, true], 'v54 complete handshake')]
+    #[TestWith([true, 64, true], 'v64 complete handshake')]
+    #[TestWith([true, 65, true], 'v65 complete handshake')]
     public function testPreviousProtocolHelloAndWelcomeAreRefusedBeforeRegistration(bool $withSession, int $version, bool $withLimits = false): void
     {
         $reason = $withSession
@@ -220,6 +222,9 @@ final class PeerLinkCertificateNameTest extends TestCase
             [$near, $far] = $this->makeSocketPair();
             $server = $this->server();
             $link = $this->link($near, dialer: $dialer, transport: new NamedPeerTestTransport($near, self::REMOTE_NODE), server: $server);
+            if ($dialer && $withSession && $withLimits) {
+                $link->startHandshake();
+            }
             $wire = [
                 'type' => $dialer ? PeerWelcomeDTO::MESSAGE_TYPE : PeerHelloDTO::MESSAGE_TYPE,
                 'protocolVersion' => $version,
@@ -251,6 +256,42 @@ final class PeerLinkCertificateNameTest extends TestCase
             $this->assertSame($reason, $server->lastHandshakeRefusal(self::REMOTE_NODE), 'An admission of the node can tell why');
         }
         $this->assertSame(2, substr_count($this->log(), "Peer link dropped: {$reason}\n"));
+    }
+
+    /** @param bool $dialer Whether the local node sends hello and receives welcome */
+    #[TestWith([false], 'acceptor receives hello')]
+    #[TestWith([true], 'dialer receives welcome')]
+    public function testCurrentProtocolRegistersThePeerAtItsAdvertisedAddress(bool $dialer): void
+    {
+        [$near, $far] = $this->makeSocketPair();
+        $server = $this->server();
+        $link = $this->link($near, $dialer, new NamedPeerTestTransport($near, self::REMOTE_NODE), $server);
+        $address = new PeerAddress('10.0.0.2', 8095);
+        $handshake = $this->readLocalHandshake($link, $far, $dialer, $address);
+        $this->assertSame(66, $handshake->protocolVersion);
+
+        if ($dialer) {
+            $this->deliver($far, new PeerWelcomeDTO(
+                PeerProtocol::VERSION,
+                self::REMOTE_NODE,
+                'Node ' . self::REMOTE_NODE,
+                NodeRole::Master,
+                [],
+                PeerTestMarkers::onWire(),
+                PeerTestStart::SAME,
+                PeerTestLimits::onWire(),
+                keepNew: true,
+                address: $address,
+                session: PeerTestSession::fresh(),
+            ));
+            $link->read();
+        }
+
+        $this->assertFalse($link->shouldClose());
+        $this->assertSame(self::REMOTE_NODE, $link->remoteIdentity()?->nodeId);
+        $node = Hilos::$cluster->registry()->node(self::REMOTE_NODE);
+        $this->assertTrue($node?->online);
+        $this->assertEquals($address, $node->address);
     }
 
     public function testAHelloNamingTheCertifiedNodeCompletesTheHandshake(): void
@@ -437,14 +478,15 @@ final class PeerLinkCertificateNameTest extends TestCase
      * @param PeerLink $link Link of the node whose environment was reloaded
      * @param Socket $far Far end receiving its serialized handshake
      * @param bool $dialer Whether to start hello or deliver the peer's hello
+     * @param ?PeerAddress $remoteAddress Address advertised by the incoming hello
      * @return PeerHelloDTO|PeerWelcomeDTO Handshake decoded from the socket
      */
-    private function readLocalHandshake(PeerLink $link, Socket $far, bool $dialer): PeerHelloDTO|PeerWelcomeDTO
+    private function readLocalHandshake(PeerLink $link, Socket $far, bool $dialer, ?PeerAddress $remoteAddress = null): PeerHelloDTO|PeerWelcomeDTO
     {
         if ($dialer) {
             $link->startHandshake();
         } else {
-            $this->deliver($far, $this->hello(self::REMOTE_NODE));
+            $this->deliver($far, $this->hello(self::REMOTE_NODE, $remoteAddress));
             $link->read();
         }
         $link->write();
@@ -529,9 +571,10 @@ final class PeerLinkCertificateNameTest extends TestCase
 
     /**
      * @param string $nodeId Node id the hello introduces
+     * @param ?PeerAddress $address Address the hello advertises
      * @return PeerHelloDTO Hello of that node
      */
-    private function hello(string $nodeId): PeerHelloDTO
+    private function hello(string $nodeId, ?PeerAddress $address = null): PeerHelloDTO
     {
         return new PeerHelloDTO(
             PeerProtocol::VERSION,
@@ -542,7 +585,7 @@ final class PeerLinkCertificateNameTest extends TestCase
             PeerTestMarkers::onWire(),
             PeerTestStart::SAME,
             PeerTestLimits::onWire(),
-            null,
+            $address,
         );
     }
 

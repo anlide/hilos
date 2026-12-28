@@ -4,6 +4,9 @@ declare(strict_types=1);
 
 namespace Hilos\Socket\Worker;
 
+use Hilos\Socket\Worker\DTO\WorkerVisitSettledDTO;
+use Hilos\Socket\Worker\DTO\VisitClaimOutcomeDTO;
+use Hilos\Socket\Worker\DTO\WorkerVisitClaimDTO;
 use Hilos\BaseDTO;
 use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\Core\Exception\InvalidJsonException;
@@ -173,6 +176,9 @@ abstract class WorkerDTO extends BaseDTO
             WorkerConstants::MESSAGE_DAEMON_AGENT_SIGNAL_OUTCOME => DaemonAgentSignalOutcomeDTO::fromArray($data),
             DaemonWorkerSignalDTO::MESSAGE_TYPE => DaemonWorkerSignalDTO::fromArray($data),
             WorkerRegisteredDTO::MESSAGE_TYPE => WorkerRegisteredDTO::fromArray($data),
+            WorkerVisitClaimDTO::MESSAGE_TYPE => WorkerVisitClaimDTO::fromArray($data),
+            VisitClaimOutcomeDTO::MESSAGE_TYPE => VisitClaimOutcomeDTO::fromArray($data),
+            WorkerVisitSettledDTO::MESSAGE_TYPE => WorkerVisitSettledDTO::fromArray($data),
             AgentStartDTO::MESSAGE_TYPE => AgentStartDTO::fromArray($data),
             AgentStopDTO::MESSAGE_TYPE => AgentStopDTO::fromArray($data),
             ProtectedModeRequestOutcomeDTO::MESSAGE_TYPE => ProtectedModeRequestOutcomeDTO::fromArray($data),

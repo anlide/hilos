@@ -33,6 +33,7 @@ final readonly class AnalyticsVisit implements IteratorAggregate
      * @param bool $participantUndecided Whether the participant evidence is inconsistent
      * @param ?int $viewCount Attributed opens and changes, or null when the participant or visit boundary is disputed
      * @param ?int $actionCount Attributed attempts, or null when the participant or visit boundary is disputed
+     * @param list<AnalyticsPresenceSegment> $segments Contributing intervals clipped at identity changes
      * @param AnalyticsVisitEvent ...$events Attributed events in source time order
      */
     public function __construct(
@@ -48,6 +49,7 @@ final readonly class AnalyticsVisit implements IteratorAggregate
         public bool $participantUndecided,
         public ?int $viewCount,
         public ?int $actionCount,
+        public array $segments,
         AnalyticsVisitEvent ...$events,
     ) {
         $this->events = $events;

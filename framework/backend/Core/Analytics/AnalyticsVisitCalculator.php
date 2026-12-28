@@ -13,9 +13,6 @@ final class AnalyticsVisitCalculator
     /**
      * Uses one complete, consistent snapshot after browser session tokens have been resolved.
      *
-     * SCAFFOLD: not wired yet — HIL-2748 collects connection evidence and visit facts, calculates
-     * presence with {@see AnalyticsPresenceCalculator::calculate()} and passes both inputs here.
-     *
      * @param AnalyticsPresenceTimeline $presence Proven presence of the resolved browser session
      * @param AnalyticsVisitFact ...$facts Facts of that session in any order
      * @return AnalyticsVisitTimeline Visit parts and source facts outside their events
@@ -55,7 +52,10 @@ final class AnalyticsVisitCalculator
                     $unassigned,
                     $transitions,
                 );
+                $nextSegment = 0;
+                $active = [];
                 foreach ($parts as $draft) {
+                    $this->attachSegments($part, $draft, $nextSegment, $active);
                     $this->append($drafts, $draft, $relation, $ambiguousGap);
                     $relation = AnalyticsPresenceBoundary::SEPARATE;
                     $ambiguousGap = false;
@@ -473,6 +473,37 @@ final class AnalyticsVisitCalculator
     }
 
     /**
+     * Sweep the cuts before joining returns. A tab ending at a cut supplies no interval
+     * on the arriving side. A point inside one context still records its origin.
+     *
+     * @param AnalyticsPresencePart $part Continuous presence
+     * @param AnalyticsVisitDraft $draft One identity interval in this part
+     * @param int $next First opening still ahead
+     * @param array<int, AnalyticsPresenceSegment> $active Tabs reaching this interval
+     */
+    private function attachSegments(AnalyticsPresencePart $part, AnalyticsVisitDraft $draft, int &$next, array &$active): void
+    {
+        while (isset($part->segments[$next]) && $part->segments[$next]->startedTs <= $draft->lastPresentTs) {
+            $active[] = $part->segments[$next++];
+        }
+        foreach ($active as $index => $segment) {
+            $start = max($segment->startedTs, $draft->startedTs);
+            $end = min($segment->lastPresentTs, $draft->lastPresentTs);
+            $instantTab = $segment->startedTs === $segment->lastPresentTs
+                && ($start > $draft->startedTs || $start === $part->startedTs)
+                && ($end < $draft->lastPresentTs || $end === $part->lastPresentTs);
+            $instantVisit = $draft->startedTs === $draft->lastPresentTs
+                && $segment->startedTs < $start && $segment->lastPresentTs > $end;
+            if ($start < $end || ($start === $end && ($instantTab || $instantVisit))) {
+                $draft->segments[] = new AnalyticsPresenceSegment($segment->connectionId, $start, $end);
+            }
+            if ($segment->lastPresentTs <= $draft->lastPresentTs) {
+                unset($active[$index]);
+            }
+        }
+    }
+
+    /**
      * @param list<AnalyticsVisitDraft> $drafts Visit parts in source time order
      * @param AnalyticsVisitDraft $draft Next proven part
      * @param ?AnalyticsPresenceBoundary $relation Null for a return inside the same presence span
@@ -609,6 +640,7 @@ final class AnalyticsVisitCalculator
             $draft->participantUndecided,
             $views,
             $actions,
+            $draft->segments,
             ...$events,
         );
     }

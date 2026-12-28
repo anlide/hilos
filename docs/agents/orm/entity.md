@@ -193,8 +193,10 @@ The audit runs in **both directions**, and the second one is what a hand-written
 cannot give. `EntitySchemaAudit::auditTableCoverage()` asks the opposite question: every
 `BASE TABLE` of the live schema must be the table of an audited Entity, or a table
 declared to have none. The framework declares its own in
-`Hilos\Database\Schema\FrameworkTablesWithoutEntity` — `migration` and the analytics
-tables live outside the ORM. Framework Entities map the six journal tables and the
+`Hilos\Database\Schema\FrameworkTablesWithoutEntity`. These include `migration`,
+the raw analytics facts and the visit input marks. The five
+[visit result tables](../architecture/analytics.md#visit-storage) have Entities
+and share the analytics stub pair. Framework Entities map the six journal tables and the
 batch table in the built-in `change_log` binding (schema index 1, row connection 0).
 Their full collection chains mount under `HilosDbContext` only when `CHANGE_LOG` is enabled.
 Their exact collection, Entity, and table names are listed in

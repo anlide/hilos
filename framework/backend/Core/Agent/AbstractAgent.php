@@ -1549,15 +1549,16 @@ abstract class AbstractAgent implements AgentInterface, PageAgentInterface, Acti
     /**
      * Announces the replacement so every worker, including this agent's worker, can answer the round.
      *
+     * @param ?string $rehydrateId Backup's local announcement id, echoed with the verdict
      * @throws InvalidArgumentException When the signal name or the queued signal is malformed
      */
-    protected function announceDbReHydrate(): void
+    protected function announceDbReHydrate(?string $rehydrateId = null): void
     {
         Hilos::$sr->queueSignal(
             signalSource: $this->getAgentSignalSource(),
             signalType: new SignalType(SignalTypeConstants::DB_REHYDRATE),
             signalName: new SignalName(SignalTypeConstants::DB_REHYDRATE),
-            signalData: new DbReHydrateSignalData($this->getId()),
+            signalData: new DbReHydrateSignalData($this->getId(), rehydrateId: $rehydrateId),
         );
     }
 

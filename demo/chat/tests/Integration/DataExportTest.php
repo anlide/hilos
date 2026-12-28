@@ -9,6 +9,7 @@ use DateTimeZone;
 use Demo\Chat\Agents\Hilos\DataExportAgent;
 use Demo\Chat\Core\Router\ChatSignalRouter;
 use Demo\Chat\Hilos;
+use Demo\Chat\Tests\Fixtures\VisitPublicationFixture;
 use Hilos\Constants\EnvConstants;
 use Hilos\Constants\TimeConstants;
 use Hilos\Core\Analytics\AnalyticsActionActor;
@@ -33,12 +34,15 @@ use JsonException;
 use PharData;
 use PHPUnit\Framework\Attributes\DataProvider;
 use RecursiveIteratorIterator;
+use Throwable;
 
 /** The project seam includes only the author's messages and the rename target's history. */
 final class DataExportTest extends IntegrationTestCase
 {
     /** Analytics tables written by the fixture, children before their parents. */
     private const array ANALYTICS_CLEANUP_ORDER = [
+        'hilos_analytics_visit_anchor', 'hilos_analytics_visit_event', 'hilos_analytics_visit_record',
+        'hilos_analytics_visit_snapshot', 'hilos_analytics_visit_head', 'hilos_analytics_visit_input',
         'hilos_analytics_setting_change', 'hilos_analytics_browser_entry', 'hilos_analytics_user_action_actor',
         'hilos_analytics_user_action', 'hilos_analytics_page_session', 'hilos_analytics_ws_connection', 'hilos_analytics_ws_run_end',
         'hilos_analytics_person_event', 'hilos_analytics_api_request', 'hilos_analytics_browser_session',
@@ -80,7 +84,7 @@ final class DataExportTest extends IntegrationTestCase
         $this->previousFs = Hilos::$fs;
         Hilos::$fs = new ChatExportTestFs($this->directory);
         Hilos::$fs->configure();
-        // AnalyticsStore's tables have no mounted DbCollection; retain pre-existing dictionary rows.
+        // Retain the input guard and pre-existing source and dictionary rows.
         foreach (self::ANALYTICS_CLEANUP_ORDER as $table) {
             Database::sql('SELECT COALESCE(MAX(`id`), 0) AS `id` FROM `' . $table . '`');
             $this->analyticsBaseline[$table] = (int)Database::field('id');
@@ -181,10 +185,9 @@ final class DataExportTest extends IntegrationTestCase
     }
 
     /**
-     * The last user of a shared browser does not own the earlier actor's facts, whichever zone the
-     * copy is written in: the zone changes only the notation of the analytics and project sections.
-     * What the master's launch left about the tabs of that browser belongs to neither of them, and a
-     * page view names nobody: the guest's, the one after the sign-in and the one whose opening never came.
+     * Checks each archive's complete index and numbered parts. The shared browser supplies events
+     * for distinct actors and Alice's merged accounts. The selected zone governs the timestamp
+     * notation of the analytics and project sections.
      *
      * @param string $mode Exact server text policy
      * @param string $zone Zone the policy gives Alice
@@ -197,6 +200,7 @@ final class DataExportTest extends IntegrationTestCase
     {
         $aliceId = $this->createUser('Alice');
         $bobId = $this->createUser('Bob');
+        $adminId = $this->createUser('Administrator');
         $foldedId = $this->createUser('Folded');
         $olderId = $this->createUser('Older');
         Hilos::$db->users[$aliceId]->actions->setTimeZone('Europe/Warsaw');
@@ -209,7 +213,7 @@ final class DataExportTest extends IntegrationTestCase
 
         $store = new AnalyticsStore();
         $browserToken = 'shared-browser-' . bin2hex(random_bytes(8));
-        $sessionId = $store->ensureBrowserSession($browserToken, null, null, self::EVENT_MOMENT_MS - 1);
+        $sessionId = $store->ensureBrowserSession($browserToken, null, null, self::EVENT_MOMENT_MS - 600_000);
         $guestSource = $this->storeBrowserEntry($store, $sessionId, 'guest-arrival', self::EVENT_MOMENT_MS - 1);
         $launch = $this->storeEndedLaunch($store, $sessionId, self::EVENT_MOMENT_MS + 600_000);
         $store->setBrowserSessionIdentity($browserToken, 'user_id', (string)$aliceId, self::EVENT_MOMENT_MS);
@@ -244,15 +248,19 @@ final class DataExportTest extends IntegrationTestCase
         $bobSource = $this->storeBrowserEntry($store, $sessionId, 'bob-arrival', self::EVENT_MOMENT_MS + 504);
         $attemptMarkers = $this->storeActionAttempts($store, $sessionId, $aliceId, $bobId, $aliceActionKey, $bobActionKey);
         $viewMarkers = $this->storePageViews($store, $sessionId);
+        $visitMarkers = $this->publishEarlierVisits($store, $browserToken, $sessionId, $aliceId, $bobId, $olderId, $foldedId, $adminId);
 
         $agent = $this->agent = new DataExportAgent();
         $this->startAgent($agent);
-        $this->withZoneEnvironment($mode, 'Pacific/Auckland', static function () use ($agent, $aliceId, $bobId): void {
-            ExecutionContext::run(new ExecutionFrame(agentId: $agent->getId()), static function () use ($agent, $aliceId, $bobId): void {
-                Hilos::$db->dataExports->actions->order($aliceId, self::ORDERED_AT);
-                Hilos::$db->dataExports->actions->order($bobId, self::ORDERED_AT);
-                $agent->onTick();
-                $agent->onTick();
+        $people = [$aliceId, $bobId, $adminId];
+        $this->withZoneEnvironment($mode, 'Pacific/Auckland', static function () use ($agent, $people): void {
+            ExecutionContext::run(new ExecutionFrame(agentId: $agent->getId()), static function () use ($agent, $people): void {
+                foreach ($people as $person) {
+                    Hilos::$db->dataExports->actions->order($person, self::ORDERED_AT);
+                }
+                foreach ($people as $person) {
+                    $agent->onTick();
+                }
             });
         });
 
@@ -263,12 +271,10 @@ final class DataExportTest extends IntegrationTestCase
         self::assertSame($zone, $alice->timeZone);
         $aliceArchive = new PharData($this->directory . '/exports/' . $alice->storedName);
         $bobArchive = new PharData($this->directory . '/exports/' . $bob->storedName);
-        $aliceIndex = json_decode($aliceArchive['analytics_person.json']->getContent(), true, flags: JSON_THROW_ON_ERROR);
-        self::assertSame(['schemaVersion' => 1, 'attribution' => 'authenticated_event_actor', 'parts' => 2], $aliceIndex);
-        $first = json_decode($aliceArchive['analytics_person_000001.json']->getContent(), true, flags: JSON_THROW_ON_ERROR);
-        $second = json_decode($aliceArchive['analytics_person_000002.json']->getContent(), true, flags: JSON_THROW_ON_ERROR);
-        self::assertCount(500, $first);
-        self::assertCount(2, $second);
+        [$first, $second] = self::readAnalyticsParts($aliceArchive, [
+            'analytics_person_000001.json' => 500,
+            'analytics_person_000002.json' => 2,
+        ]);
         self::assertSame(array_fill(0, 500, 'alice_action'), array_column($first, 'name'));
         self::assertSame('alice_last_action', $second[0]['name']);
         self::assertSame('chat', $second[1]['page']);
@@ -283,27 +289,32 @@ final class DataExportTest extends IntegrationTestCase
         self::assertStringNotContainsString('shared-browser', $aliceArchive['analytics_person_000001.json']->getContent());
         self::assertStringNotContainsString('bob_action', $aliceArchive['analytics_person_000002.json']->getContent());
 
-        $bobIndex = json_decode($bobArchive['analytics_person.json']->getContent(), true, flags: JSON_THROW_ON_ERROR);
-        self::assertSame(1, $bobIndex['parts']);
-        $bobPart = json_decode($bobArchive['analytics_person_000001.json']->getContent(), true, flags: JSON_THROW_ON_ERROR);
-        self::assertCount(1, $bobPart);
+        [$bobPart] = self::readAnalyticsParts($bobArchive, ['analytics_person_000001.json' => 1]);
         self::assertSame('bob_action', $bobPart[0]['name']);
         self::assertSame($aliceId, $bobPart[0]['subjectUserId']);
         self::assertStringNotContainsString('alice_action', $bobArchive['analytics_person_000001.json']->getContent());
-        foreach ([$second[0], $bobPart[0]] as $linkedAction) {
+        $admin = Hilos::$db->dataExports->ofUser($adminId);
+        self::assertSame(DataExportState::READY, $admin?->state);
+        $adminArchive = new PharData($this->directory . '/exports/' . $admin->storedName);
+        [$adminPart] = self::readAnalyticsParts($adminArchive, ['analytics_person_000001.json' => 1]);
+        self::assertSame(['admin_action', $aliceId], [$adminPart[0]['name'], $adminPart[0]['subjectUserId']]);
+        foreach ([$second[0], $bobPart[0], $adminPart[0]] as $linkedAction) {
             self::assertNull($linkedAction['page']);
             self::assertNull($linkedAction['params']);
         }
-        foreach ([...$first, ...$second, ...$bobPart] as $event) {
+        foreach ([...$first, ...$second, ...$bobPart, ...$adminPart] as $event) {
             self::assertSame(
                 ['at', 'kind', 'name', 'page', 'params', 'address', 'sessionId', 'browserSessionId', 'subjectUserId'],
                 array_keys($event),
             );
         }
-        foreach ([$aliceArchive, $bobArchive] as $archive) {
+        foreach ([$aliceArchive, $bobArchive, $adminArchive] as $archive) {
             foreach (new RecursiveIteratorIterator($archive) as $file) {
                 $contents = $file->getContent();
-                foreach ([...$guestSource, ...$bobSource, ...$launch, ...$attemptMarkers, ...$viewMarkers] as $marker) {
+                if ($archive !== $adminArchive) {
+                    self::assertStringNotContainsString('admin_action', $contents, $file->getFilename());
+                }
+                foreach ([...$guestSource, ...$bobSource, ...$launch, ...$attemptMarkers, ...$viewMarkers, ...$visitMarkers] as $marker) {
                     self::assertStringNotContainsStringIgnoringCase($marker, $contents, $file->getFilename());
                 }
                 foreach ([
@@ -315,6 +326,8 @@ final class DataExportTest extends IntegrationTestCase
                     'actionKey', 'action_key', 'pageKey', 'page_key', 'pageSessionId', 'page_session_id',
                     'pageOpeningKey', 'page_opening_key', 'pageViewKind', 'page_view_kind', 'viewNo', 'view_no',
                     'actorKind', 'actor_kind', 'userActionId', 'user_action_id',
+                    'visitNo', 'visit_no', 'participantKind', 'participant_kind', 'snapshotId', 'snapshot_id',
+                    'ownerKey', 'owner_key', 'throughInputId', 'through_input_id', 'publishedGeneration', 'published_generation',
                     'payload', 'payloadJson', 'payload_json', 'payloadJsonId', 'payload_json_id', 'body',
                 ] as $field) {
                     self::assertStringNotContainsString('"' . $field . '"', $contents, $file->getFilename());
@@ -464,6 +477,98 @@ final class DataExportTest extends IntegrationTestCase
         self::assertSame($expected, array_values($stored));
 
         return $expected;
+    }
+
+    /**
+     * Checks the index and the archive entries independently before reading the numbered parts.
+     *
+     * @param PharData $archive The person's completed archive
+     * @param array<string, int> $expectedParts Numbered filenames and their row counts in part order
+     * @return list<list<array<string, mixed>>> Event rows in each numbered part
+     * @throws JsonException When the index or a part contains invalid JSON
+     */
+    private static function readAnalyticsParts(PharData $archive, array $expectedParts): array
+    {
+        $index = json_decode($archive['analytics_person.json']->getContent(), true, flags: JSON_THROW_ON_ERROR);
+        self::assertSame(['schemaVersion' => 1, 'attribution' => 'authenticated_event_actor', 'parts' => count($expectedParts)], $index);
+
+        $filenames = [];
+        foreach (new RecursiveIteratorIterator($archive) as $file) {
+            if (fnmatch('analytics_person_*.json', $file->getFilename())) {
+                $filenames[] = $file->getFilename();
+            }
+        }
+        self::assertSame(array_keys($expectedParts), $filenames);
+
+        $parts = [];
+        foreach ($filenames as $filename) {
+            $part = json_decode($archive[$filename]->getContent(), true, flags: JSON_THROW_ON_ERROR);
+            self::assertCount($expectedParts[$filename], $part, $filename);
+            $parts[] = $part;
+        }
+        return $parts;
+    }
+
+    /**
+     * Publishes visits on the shared browser with a view and an unconfirmed attempt in each.
+     * The administrator's takeover also records a personal event.
+     *
+     * @param AnalyticsStore $store Analytics fixture writer
+     * @param string $token Shared browser token for the personal event
+     * @param int $sessionId Browser session shared by the visits
+     * @param int $aliceId Account receiving the merged history and targeted by the takeover
+     * @param int $bobId Account using the same browser
+     * @param int $olderId Earlier account merged through the folded account
+     * @param int $foldedId Account merged directly into Alice
+     * @param int $adminId Actor of the takeover
+     * @return list<string> Visit-only names and technical keys excluded from all copies
+     * @throws Throwable When the fixture facts or their publication cannot be prepared or verified
+     */
+    private function publishEarlierVisits(
+        AnalyticsStore $store, string $token, int $sessionId, int $aliceId, int $bobId, int $olderId, int $foldedId, int $adminId,
+    ): array {
+        $actors = [
+            [AnalyticsActionActorKind::Guest, null, null],
+            [AnalyticsActionActorKind::Account, $olderId, null],
+            [AnalyticsActionActorKind::Account, $foldedId, null],
+            [AnalyticsActionActorKind::Account, $aliceId, null],
+            [AnalyticsActionActorKind::Account, $bobId, null],
+            [AnalyticsActionActorKind::Takeover, $adminId, $aliceId],
+        ];
+        $markers = [$token, 'visit_only_page', 'visit_only_action', 'visit_unconfirmed'];
+        $keys = [];
+        foreach ($actors as $index => [$kind, $person, $target]) {
+            $ts = self::EVENT_MOMENT_MS - 600_000 + $index * 90_000;
+            [$tab, $page, $opening, $key, $unknown] = array_map(static fn (): string => bin2hex(random_bytes(16)), range(1, 5));
+            array_push($markers, $tab, $page, $opening, $key, $unknown);
+            $keys[] = $key;
+            $store->openWsConnection($tab, null, $ts, 'west');
+            $store->attachWsConnection($tab, $sessionId, $ts);
+            $store->openPageSession('west', $page, $tab, 'visit_only_page', null, $ts + 1,
+                new AnalyticsPageView($opening, AnalyticsPageViewKind::Open, 0));
+            $store->insertUserAction('west', $unknown, $tab, $page, 'visit_unconfirmed', null, $ts + 2);
+            $name = $person === $adminId ? 'admin_action' : 'visit_only_action';
+            $store->insertUserAction('west', $key, $tab, $page, $name, null, $ts + 3);
+            $store->insertActionActor(new AnalyticsActionActor($key, $kind, $person, $target, $ts + 3));
+            if ($person === $adminId) {
+                $store->insertPersonEvent(new AnalyticsPersonEvent(
+                    $token, $adminId, $aliceId, 14, AnalyticsPersonEvent::ACTION, $name, null, null, null, $ts + 3, $key,
+                ));
+            }
+            $store->closeWsConnection($tab, $ts + 4, 'west');
+        }
+        $store->flushFacts();
+        $result = VisitPublicationFixture::publish();
+        foreach ($actors as $index => [$kind, $person, $target]) {
+            $visit = $result->records[$sessionId][$index];
+            self::assertSame([$kind->value, $person, $target, 1, 1], [
+                $visit->participantKind, $visit->userId, $visit->subjectUserId, $visit->viewCount, $visit->actionCount,
+            ]);
+            $events = $result->events[$visit->id];
+            self::assertCount(2, $events);
+            self::assertSame(['visit_only_page', $keys[$index]], [$events[0]->pageName, $events[1]->actionKey]);
+        }
+        return $markers;
     }
 
     /**

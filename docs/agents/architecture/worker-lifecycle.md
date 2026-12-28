@@ -72,7 +72,37 @@ manager’s database rereads run under the ordinary 60-second silence limit. See
 
 ## Agent management in worker
 
-- `AgentManager::startAgent(type, index)` — creates agent, calls `onStart()`
+- `WorkerManager` waits for sources, creates the agent through
+  `AgentManager::createAndAddAgent()` and registers its claims. For a new
+  `PlacementAware` instance it then calls `bindPlacement()` before `onStart()`.
+  A binding failure follows the claim refusal path, including removal of
+  the instance and `agent_start_failed`. A repeat start leaves the live
+  instance's original binding intact.
+- `WorkerManager` delivers a database reread verdict to the instance currently
+  hosted under the announcing agent's name. Backup checks the
+  [announcement id](transport.md#the-master-worker-channel) before finishing
+  the restore. Completion, announcement failure, run cleanup and stop clear
+  that wait. A new instance starts without it.
+- For `AnalyticsVisitsAgent`, `onStart()` schedules the first attempt.
+  The worker attaches the original IPC after queuing `agent_started`.
+  The agent waits for at most one [visit claim](transport.md#the-master-worker-channel)
+  at a time. A [restore check](analytics.md#visit-writer-handover) precedes
+  that request if the dispatch carries a round absent from the head on
+  PRIMARY. A lost check expires after five seconds. The next eligible tick
+  replaces the observation and claim id.
+  The original instance consumes a timely master confirmation in
+  its own execution context. Stop clears both waits and any installed right.
+- The master keeps a pending [restore round](protected-mode.md#the-freeze-topic-and-the-barrier)
+  across a lift, replay and worker replacement. It checks the current
+  placement and original link again at settlement. When placement is
+  uncertain, the link keeps the result until the order is confirmed or
+  superseded. Once the same order is confirmed, a timely `installed=true`
+  for that dispatch clears its matched restore wait in memory. Failure or
+  expiry on a confirmed execution starts one
+  replacement through the ordinary stop and start path. A new master
+  loads the [saved check](protected-mode.md#the-freeze-survives-a-restart-and-a-leader-change)
+  before its first dispatch. An unidentified restore blocks visit replay.
+  An ordinary lift preserves dispatch order.
 - Agent stop messages call `onStop()`, unregister DB/RT truth sources in
   `finally`, then remove the agent from the map
 - Each tick: iterate agents → call `agent->onTick()`

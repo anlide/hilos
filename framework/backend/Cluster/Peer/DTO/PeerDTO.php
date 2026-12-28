@@ -146,6 +146,7 @@ abstract class PeerDTO extends BaseDTO
             PeerPlacementRequestDTO::MESSAGE_TYPE => PeerPlacementRequestDTO::fromArray($data),
             PeerLeaderCommandDTO::MESSAGE_TYPE => PeerLeaderCommandDTO::fromArray($data),
             PeerLeaderCommandResultDTO::MESSAGE_TYPE => PeerLeaderCommandResultDTO::fromArray($data),
+            PeerVisitClaimDTO::MESSAGE_TYPE => PeerVisitClaimDTO::fromArray($data),
             PeerAgentRestartDTO::MESSAGE_TYPE => PeerAgentRestartDTO::fromArray($data),
             PeerPlacementVerdictDTO::MESSAGE_TYPE => PeerPlacementVerdictDTO::fromArray($data),
             PeerRequestOutcomeDTO::MESSAGE_TYPE => PeerRequestOutcomeDTO::fromArray($data, $json),

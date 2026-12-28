@@ -86,6 +86,7 @@ final class AccountErasureParticipantCatalogTest extends TestCase
         }
     }
 
+    /** Each mounted collection belongs either to one participant or to one explicit exemption. */
     public function testEveryMountedFrameworkCollectionIsCoveredOrExemptExactlyOnce(): void
     {
         AccountErasureCatalogEveryFeatureHilos::initBrowser();
@@ -102,9 +103,19 @@ final class AccountErasureParticipantCatalogTest extends TestCase
         }
         $declared = [...$covered, ...array_keys(AccountErasureParticipantCatalog::EXEMPT)];
 
-        self::assertCount(63, $mounted);
+        self::assertCount(69, $mounted);
         self::assertCount(22, $covered);
-        self::assertCount(41, AccountErasureParticipantCatalog::EXEMPT);
+        self::assertCount(47, AccountErasureParticipantCatalog::EXEMPT);
+        self::assertSame(AccountErasureExemption::NotPersonal, AccountErasureParticipantCatalog::EXEMPT[HilosDbContext::analyticsVisitHeads]);
+        foreach ([
+            HilosDbContext::analyticsVisitSnapshots,
+            HilosDbContext::analyticsVisitRecords,
+            HilosDbContext::analyticsVisitEvents,
+            HilosDbContext::analyticsVisitAnchors,
+            HilosDbContext::analyticsVisitHolds,
+        ] as $key) {
+            self::assertSame(AccountErasureExemption::Trace, AccountErasureParticipantCatalog::EXEMPT[$key]);
+        }
         foreach ($mounted as $key) {
             self::assertSame(1, count(array_keys($declared, $key, true)), "Collection [{$key}] is covered or exempt exactly once");
         }
@@ -219,7 +230,7 @@ final class AccountErasureCatalogDbContext extends HilosDbContext
 /** Every feature that mounts framework collections of its own. */
 abstract class AccountErasureCatalogEveryFeatureHilos extends Hilos
 {
-    protected const array FEATURES = [HilosFeature::CHANGE_LOG, HilosFeature::STATUS, HilosFeature::CONTACTS];
+    protected const array FEATURES = [HilosFeature::CHANGE_LOG, HilosFeature::STATUS, HilosFeature::CONTACTS, HilosFeature::ANALYTICS];
 }
 
 /** A project with two owners and two exempt collections of its own. */

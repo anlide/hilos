@@ -60,6 +60,8 @@ use Hilos\Contacts\Library\ContactsLibraryAgent;
 use Hilos\Contacts\Library\ContactsLibraryAgentDaemon;
 use Hilos\Core\Action\DTO\HandoverAnswerSignalData;
 use Hilos\Core\Agent\TopologyAgentFactory;
+use Hilos\Core\Analytics\AnalyticsVisitsAgent;
+use Hilos\Core\Analytics\AnalyticsVisitsAgentDaemon;
 use Hilos\Core\Feature\Definition\ContactsFeature;
 use Hilos\Core\Feature\FeatureRegistry;
 use Hilos\Core\Page\HilosPageFactory;
@@ -403,6 +405,22 @@ final class SolarSystemModelTopologyRegistryTest extends TestCase
             self::assertTrue(new ReflectionClass($daemonClass)->isInstantiable());
             self::assertSame($agentType, $workerClass::AGENT_TYPE);
         }
+    }
+
+    public function testVisitsRunInOnePolicyPlacedWorker(): void
+    {
+        $type = HilosAgentType::HILOS_ANALYTICS_VISITS;
+        self::assertSame([
+            AgentRegistryKey::WORKER => AnalyticsVisitsAgent::class,
+            AgentRegistryKey::DAEMON => AnalyticsVisitsAgentDaemon::class,
+            AgentRegistryKey::SCOPE => AgentScope::CLUSTER,
+            AgentRegistryKey::PLACEMENT => AgentPlacement::POLICY,
+        ], Hilos::AGENTS[$type]);
+        self::assertInstanceOf(AnalyticsVisitsAgent::class, TopologyAgentFactory::createWorker(Hilos::class, $type, null));
+        $daemon = TopologyAgentFactory::createDaemon(Hilos::class, $type, null);
+        self::assertInstanceOf(AnalyticsVisitsAgentDaemon::class, $daemon);
+        self::assertTrue($daemon->requiresMonopolisticProcess());
+        self::assertSame($type, Hilos::getAgentSignalRoutes()[HilosSignalConstants::ANALYTICS_VISITS_CHANGED]);
     }
 
     /** Server tables are concrete; browser tables, lists and data retain their declared keys. */

@@ -22,6 +22,7 @@ use Hilos\Core\Agent\AgentManager;
 use Hilos\Core\Daemon\WorkerManager;
 use Hilos\Core\Execution\ExecutionContext;
 use Hilos\Core\Router\SignalRouter;
+use Hilos\Core\Sync\DTO\DbReHydrateSignalData;
 use Hilos\Core\TruthSource\TruthSourceOperation;
 use Hilos\Database\DTO\DbReHydrateOutcome;
 use Hilos\Database\Database;
@@ -193,7 +194,7 @@ final class BackupAgentRestoreCarryOverIntegrationTest extends HilosSessionInteg
             'Handed over here, the logins would be applied in a node still holding caches of the database that is gone',
         );
 
-        $agent->onDbReHydrateComplete(new DbReHydrateOutcome(true, []));
+        $this->completeReread($agent);
         $this->assertNull(
             self::sessionRow(self::TOKEN),
             'The supervisor stopped writing this table: the rows belong to the sessions library now (HIL-771)',
@@ -219,7 +220,7 @@ final class BackupAgentRestoreCarryOverIntegrationTest extends HilosSessionInteg
         $this->swapDatabase();
 
         $this->endRestoreChild($agent, ExitCode::ERROR);
-        $agent->onDbReHydrateComplete(new DbReHydrateOutcome(true, []));
+        $this->completeReread($agent);
 
         $this->assertSame(
             [],
@@ -239,7 +240,7 @@ final class BackupAgentRestoreCarryOverIntegrationTest extends HilosSessionInteg
         $this->swapDatabase();
 
         $this->endRestoreChild($agent, ExitCode::SUCCESS);
-        $agent->onDbReHydrateComplete(new DbReHydrateOutcome(true, []));
+        $this->completeReread($agent);
 
         $letters = self::takeLetters();
         $draft = self::letterTo($letters, self::NEW_USER_ID);
@@ -262,7 +263,7 @@ final class BackupAgentRestoreCarryOverIntegrationTest extends HilosSessionInteg
         $this->swapDatabase();
 
         $this->endRestoreChild($agent, ExitCode::ERROR);
-        $agent->onDbReHydrateComplete(new DbReHydrateOutcome(true, []));
+        $this->completeReread($agent);
 
         $draft = self::letterTo(self::takeLetters(), self::NEW_USER_ID);
         $this->assertNotNull($draft, 'A restore that failed is exactly the one nobody may find out about by chance');
@@ -513,6 +514,23 @@ final class BackupAgentRestoreCarryOverIntegrationTest extends HilosSessionInteg
         );
 
         $end($agent, $exitCode);
+    }
+
+    /** @param BackupAgent $agent Owner of the child that just announced the replacement */
+    private function completeReread(BackupAgent $agent): void
+    {
+        $id = null;
+        while (($signal = Hilos::$sr->getNextQueuedSignal()) !== null) {
+            if ($signal->data instanceof DbReHydrateSignalData) {
+                self::assertNull($id);
+                self::assertSame($agent->getId(), $signal->data->agentId);
+                $id = $signal->data->rehydrateId;
+                self::assertNotNull($id);
+            }
+        }
+        self::assertNotNull($id);
+        $agent->onDbReHydrateComplete(new DbReHydrateOutcome(true, [], $id));
+        self::assertTrue($this->restoreRow()->rehydrateComplete);
     }
 
     /**

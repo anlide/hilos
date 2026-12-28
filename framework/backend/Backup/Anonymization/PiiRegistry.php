@@ -8,6 +8,7 @@ use Hilos\Backup\BackupConstants;
 use Hilos\Backup\BackupTableResolver;
 use Hilos\Backup\Exception\AnonymizationConfigException;
 use Hilos\Backup\Exception\BackupException;
+use Hilos\Core\Feature\HilosFeature;
 use Hilos\Database\ChangeLog\ChangeLogDatabase;
 use Hilos\Database\Context\DbContext;
 use Hilos\Database\DatabaseConnectionDefaults;
@@ -15,6 +16,7 @@ use Hilos\Database\DatabaseNames;
 use Hilos\Database\Entity\Item\Entity;
 use Hilos\Database\Exception\InvalidMountedCollectionException;
 use Hilos\Database\Exception\NamedDatabaseException;
+use Hilos\Database\Schema\AnalyticsTables;
 use Hilos\Database\Schema\ChangeLogArchiveTablesWithoutEntity;
 use Hilos\Database\Schema\FrameworkTablesWithoutEntity;
 use Hilos\Database\Schema\TablesWithoutEntityProvider;
@@ -194,25 +196,33 @@ final class PiiRegistry
     }
 
     /**
-     * Names the Entity classes of the mounted collections that carry a verdict.
+     * Disabling analytics leaves installed visits on PRIMARY. Use the same Entity declarations
+     * for those tables unless a mounted class already represents the table on that schema.
      *
      * A collection whose Entity declares no `_pii` is not an error here: an unclassified
      * table is refused by the coverage gate, which can name it, rather than by a walk that
      * only knows it found nothing.
      *
-     * @return list<class-string<Entity>> Entity classes declaring a verdict, in registration order
+     * @return list<class-string<Entity>> Mounted verdicts in registration order, then unmounted visits
      * @throws InvalidMountedCollectionException When a mounted collection resolves to no table class
+     * @throws NamedDatabaseException When a visit table's schema cannot be resolved
      */
     private static function classifiedEntities(): array
     {
+        $unmounted = Hilos::hasFeature(HilosFeature::BACKUP) && !Hilos::hasFeature(HilosFeature::ANALYTICS)
+            ? AnalyticsTables::VISIT_ENTITIES
+            : [];
         $entityClasses = [];
         foreach (Hilos::$db?->getMountedEntities() ?? [] as $entityClass) {
+            if (isset($unmounted[$entityClass::_table]) && $entityClass::getDatabase()->schemaIndex === DatabaseConnectionDefaults::PRIMARY_INDEX) {
+                unset($unmounted[$entityClass::_table]);
+            }
             if (defined("{$entityClass}::" . Entity::META_PII)) {
                 $entityClasses[] = $entityClass;
             }
         }
 
-        return $entityClasses;
+        return [...$entityClasses, ...array_values($unmounted)];
     }
 
     /**

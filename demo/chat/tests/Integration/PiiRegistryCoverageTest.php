@@ -4,6 +4,11 @@ declare(strict_types=1);
 
 namespace Demo\Chat\Tests\Integration;
 
+use Demo\Chat\Backup\BackupCatalog;
+use Demo\Chat\Database\ChatDbContext;
+use Demo\Chat\Hilos;
+use Demo\Chat\Tests\Fixtures\ChatDatabasePair;
+use Demo\Chat\Tests\Fixtures\VisitPublicationFixture;
 use Hilos\Utils\Helpers\TimeHelper;
 
 use Hilos\Backup\Anonymization\AnonymizationCompatibilityValidator;
@@ -16,10 +21,27 @@ use Hilos\Backup\Anonymization\PiiRegistry;
 use Hilos\Backup\BackupConstants;
 use Hilos\Backup\Exception\AnonymizationConfigException;
 use Hilos\Backup\Exception\UnclassifiedLiveSchemaException;
+use Hilos\Core\Analytics\AnalyticsActionActorKind;
+use Hilos\Core\Analytics\AnalyticsJournalLoader;
+use Hilos\Core\Analytics\AnalyticsJournalRecord;
+use Hilos\Core\Analytics\AnalyticsPersonEvent;
+use Hilos\Core\Analytics\AnalyticsStore;
+use Hilos\Core\Analytics\AnalyticsVisitHoldPlan;
+use Hilos\Core\Analytics\AnalyticsVisitParticipant;
+use Hilos\Core\Analytics\AnalyticsVisitPublicationReader;
+use Hilos\Core\Feature\HilosFeature;
+use Hilos\Database\Context\HilosDbContext;
 use Hilos\Database\Database;
 use Hilos\Database\ChangeLog\ChangeLogDatabase;
+use Hilos\Database\ChangeLog\JournalTriggerInstaller;
 use Hilos\Database\DatabaseException;
+use Hilos\Database\DatabaseNames;
+use Hilos\Database\Entity\Item\AnalyticsVisitHead;
+use Hilos\Database\Entity\Item\Entity;
 use Hilos\Database\SqlParamCollection;
+use Hilos\Hilos as HilosFacade;
+use Hilos\Tests\Fixtures\FixtureCleanup;
+use Hilos\Tests\Fixtures\TriggerCatalog;
 use Hilos\Utils\Helpers\RandomHelper;
 
 /**
@@ -34,8 +56,8 @@ use Hilos\Utils\Helpers\RandomHelper;
  * second no gate can see, because it is the database's opinion of an `UPDATE`, so the last
  * case builds the whole pass and runs it.
  *
- * Runs on top of the test database raised by composer run test:db-reset; it neither
- * creates nor drops schema, reads information_schema, and rolls back everything it writes.
+ * The shared test database cases roll back their writes. The visit cases use
+ * disposable pairs of databases with the project's migrations.
  */
 final class PiiRegistryCoverageTest extends IntegrationTestCase
 {
@@ -124,6 +146,69 @@ final class PiiRegistryCoverageTest extends IntegrationTestCase
         AnonymizationStartupGuard::assertLiveSchemaClassified();
 
         $this->expectNotToPerformAssertions();
+    }
+
+    /** Installed visit tables still need coverage after the project switches off analytics. */
+    public function testBackupCoversInstalledVisitsWithoutAnalytics(): void
+    {
+        $pair = new ChatDatabasePair();
+        $facade = Hilos::appClass();
+        $browser = Hilos::$browser;
+        try {
+            $pair->open();
+            $pair->migrateProject();
+            BackupWithoutAnalyticsHilos::initBrowser();
+            self::assertTrue(HilosFacade::hasFeature(HilosFeature::BACKUP));
+            self::assertFalse(HilosFacade::hasFeature(HilosFeature::ANALYTICS));
+            Hilos::$db = new ChatDbContext();
+            Hilos::$db->configure();
+            $mounted = Hilos::$db->getMountedEntities();
+            $schemas = LiveSchemaReader::read(self::CONNECTION_INDEX);
+            AnonymizationStartupGuard::assertLiveSchemaClassified();
+            $registry = PiiRegistry::collect();
+            AnonymizationCoverageValidator::validateArchiveTables($registry, [self::CONNECTION_INDEX => array_keys($schemas)]);
+            AnonymizationCompatibilityValidator::validate($registry, self::CONNECTION_INDEX, $schemas, self::maxPrimaryKey(...));
+            $tables = [
+                'hilos_analytics_visit_head', 'hilos_analytics_visit_snapshot', 'hilos_analytics_visit_record',
+                'hilos_analytics_visit_event', 'hilos_analytics_visit_anchor', 'hilos_analytics_visit_hold',
+            ];
+            $mountedTables = array_map(static fn (string $entity): string => $entity::_table, $mounted);
+            foreach ($tables as $table) {
+                self::assertArrayHasKey($table, $schemas);
+                self::assertNotContains($table, $mountedTables);
+                self::assertSame($table !== AnalyticsVisitHead::_table, $registry->isPurged(self::CONNECTION_INDEX, $table));
+                self::assertNull($registry->strategiesFor(ChangeLogDatabase::CONNECTION_INDEX, $table));
+            }
+            self::assertSame([], $registry->strategiesFor(self::CONNECTION_INDEX, AnalyticsVisitHead::_table));
+            self::assertSame(AnalyticsVisitHead::_columns, $registry->notPersonalColumns(self::CONNECTION_INDEX, AnalyticsVisitHead::_table));
+            self::assertTrue($registry->isPurged(self::CONNECTION_INDEX, 'hilos_analytics_visit_input'));
+            self::assertSame($mounted, Hilos::$db->getMountedEntities());
+
+            // A project mount takes precedence even if its author forgot the verdict.
+            $context = $this->createStub(HilosDbContext::class);
+            $context->method('getMountedEntities')->willReturn($mounted + [
+                'projectHead' => UnclassifiedVisitHead::class,
+                'journalAnchor' => JournalVisitAnchor::class,
+            ]);
+            Hilos::$db = $context;
+            $registry = PiiRegistry::collect();
+            self::assertTrue($registry->isPurged(self::CONNECTION_INDEX, JournalVisitAnchor::_table));
+            self::assertNull($registry->strategiesFor(ChangeLogDatabase::CONNECTION_INDEX, JournalVisitAnchor::_table));
+            self::assertNull($registry->strategiesFor(self::CONNECTION_INDEX, AnalyticsVisitHead::_table));
+            $this->expectException(UnclassifiedLiveSchemaException::class);
+            $this->expectExceptionMessage('connection 0: tables carry no PII verdict: hilos_analytics_visit_head');
+            AnonymizationStartupGuard::assertLiveSchemaClassified();
+        } finally {
+            FixtureCleanup::run(
+                static function () use ($facade, $browser): void {
+                    $facade::initBrowser($browser);
+                    if ($browser === null) {
+                        $facade::resetBrowser();
+                    }
+                },
+                $pair->close(...),
+            );
+        }
     }
 
     /** The retired table retains exactly its historical verdict, on the primary connection alone. */
@@ -341,6 +426,86 @@ final class PiiRegistryCoverageTest extends IntegrationTestCase
             $this->assertSame($end, Database::sql($readEnd, [$endId])->row());
         } finally {
             Database::transactionRollback();
+        }
+    }
+
+    /** A surviving head cannot make a purged generation readable or release an issued number. */
+    public function testAnonymizationRemovesPublishedVisitsAndRebuildKeepsTheNumberSequence(): void
+    {
+        $pair = new ChatDatabasePair();
+        try {
+            $pair->open();
+            $pair->migrateProject();
+            JournalTriggerInstaller::apply();
+            $moment = 1766500000123;
+            $lines = array_map(AnalyticsJournalRecord::encode(...), [
+                AnalyticsJournalRecord::wsConnectionOpen('tab', null, $moment),
+                AnalyticsJournalRecord::wsConnectionAttach('tab', 'browser', null, null, $moment),
+                AnalyticsJournalRecord::personEvent(new AnalyticsPersonEvent(
+                    'browser', 27, null, 8, AnalyticsPersonEvent::SIGN_IN, null, null, null, null, $moment,
+                )),
+                AnalyticsJournalRecord::wsConnectionClose('tab', $moment + 100),
+            ]);
+            $file = new AnalyticsJournalLoader(new AnalyticsStore())->load('west', 'visit', $lines);
+            self::assertNotNull($file->visitInputId);
+            $before = VisitPublicationFixture::publish();
+            self::assertSame($file->visitInputId, $before->throughInputId);
+            self::assertSame(1, $before->visitCount);
+            $record = $before->records[1][0];
+            self::assertSame(27, $record->userId);
+            self::assertSame('sign_in', $before->events[$record->id][0]->kind);
+            self::assertCount(1, $before->anchors[$record->id]);
+            $participant = AnalyticsVisitParticipant::tryCreate(AnalyticsActionActorKind::Account, $record->userId, null);
+            self::assertNotNull($participant);
+            $key = "boundary:{$moment}:sign_in:8:27::0";
+            VisitPublicationFixture::stageHolds($record->snapshotId, new AnalyticsVisitHoldPlan($record->visitNo, $participant, $key));
+            $holds = iterator_to_array(Hilos::$db->analyticsVisitHolds->forSnapshot($record->snapshotId));
+            self::assertCount(1, $holds);
+            self::assertSame([$record->visitNo, $record->participantKind, 27, null, $key], [
+                $holds[0]->visitNo, $holds[0]->participantKind, $holds[0]->userId, $holds[0]->subjectUserId, $holds[0]->sourceKey,
+            ]);
+            $head = Hilos::$db->analyticsVisitHeads[1];
+            self::assertSame($record->visitNo + 1, $head->nextVisitNo);
+            self::assertNotNull(Hilos::$db->analyticsVisitSnapshots->publishedMarker($head));
+            $readHead = 'SELECT * FROM hilos_analytics_visit_head WHERE id = 1';
+            $original = Database::sql($readHead)->row();
+            $guard = 'SELECT kind FROM hilos_analytics_visit_input WHERE id = 1';
+            self::assertSame('guard', Database::sql($guard)->field('kind'));
+            $tables = [
+                'hilos_analytics_visit_input', 'hilos_analytics_visit_snapshot', 'hilos_analytics_visit_record',
+                'hilos_analytics_visit_event', 'hilos_analytics_visit_anchor', 'hilos_analytics_visit_hold',
+            ];
+            $registry = PiiRegistry::collect();
+            foreach ($tables as $table) {
+                self::assertTrue($registry->isPurged(self::CONNECTION_INDEX, $table));
+                self::assertNotEmpty(Database::sql("SELECT id FROM `{$table}`")->rows());
+            }
+            // An imported backup has no triggers until the anonymization pass has finished.
+            TriggerCatalog::replace([]);
+            foreach (self::passStatements() as $statement) {
+                Database::sqlRun($statement);
+            }
+            foreach ($tables as $table) {
+                self::assertSame([], Database::sql("SELECT id FROM `{$table}`")->rows(), $table);
+            }
+            self::assertFalse(isset(Hilos::$db->analyticsVisitHolds[$holds[0]->id]));
+            self::assertSame($original, Database::sql($readHead)->row());
+            $missing = new AnalyticsVisitPublicationReader()->read();
+            self::assertSame(['unavailable', null, null], [$missing->state, $missing->records, $missing->visitCount]);
+            JournalTriggerInstaller::apply();
+            $rebuilt = VisitPublicationFixture::publish(2);
+            self::assertSame('guard', Database::sql($guard)->field('kind'));
+            self::assertSame(0, $rebuilt->throughInputId);
+            self::assertGreaterThan($before->publishedGeneration, $rebuilt->publishedGeneration);
+            self::assertSame(1, $rebuilt->visitCount);
+            self::assertCount(0, Hilos::$db->analyticsVisitHolds);
+            $next = $rebuilt->records[1][0];
+            self::assertSame([$head->nextVisitNo, 'unknown', null, []], [
+                $next->visitNo, $next->participantKind, $next->userId, $rebuilt->events[$next->id],
+            ]);
+            self::assertSame($next->visitNo + 1, Hilos::$db->analyticsVisitHeads[1]->nextVisitNo);
+        } finally {
+            $pair->close();
         }
     }
 
@@ -675,4 +840,24 @@ final class PiiRegistryCoverageTest extends IntegrationTestCase
 
         return $name === null ? null : (string)$name;
     }
+}
+
+/** Keep Chat's backup catalog and the other feature switches used by its database context. */
+abstract class BackupWithoutAnalyticsHilos extends HilosFacade
+{
+    protected const ?string BACKUP_CATALOG = BackupCatalog::class;
+    protected const array FEATURES = [HilosFeature::BACKUP, HilosFeature::CHANGE_LOG, HilosFeature::STATUS, HilosFeature::CONTACTS];
+}
+
+/** Project mount with no personal-data declaration. */
+final class UnclassifiedVisitHead extends Entity
+{
+    public const string _table = AnalyticsVisitHead::_table;
+}
+
+/** A same-named table in the journal shares the row connection but has a different schema. */
+final class JournalVisitAnchor extends Entity
+{
+    public const string _database = DatabaseNames::CHANGE_LOG;
+    public const string _table = 'hilos_analytics_visit_anchor';
 }

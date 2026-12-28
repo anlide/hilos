@@ -637,7 +637,11 @@ final class AnalyticsJournalOutboxTest extends TestCase
     {
         $collector = new AnalyticsCollector();
         $collector->openWorkerSession(self::WORKER_INDEX, true);
-        foreach ([HilosAgentType::HILOS_ANALYTICS_JOURNAL, HilosAgentType::HILOS_ANALYTICS_WRITER] as $type) {
+        foreach ([
+            HilosAgentType::HILOS_ANALYTICS_JOURNAL,
+            HilosAgentType::HILOS_ANALYTICS_WRITER,
+            HilosAgentType::HILOS_ANALYTICS_VISITS,
+        ] as $type) {
             $collector->openAgentSession($type, null);
             $collector->logAgentSystemSignal($type, null, 'hil_1154_system', null);
             $collector->logApiAgentAction(self::API_REQUEST_KEY, $type, null, HilosSignalConstants::ANALYTICS_JOURNAL_APPEND, null);

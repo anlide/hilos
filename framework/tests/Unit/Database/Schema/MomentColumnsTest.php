@@ -8,6 +8,8 @@ use Hilos\AdminViewMode\AdminViewModeLatchTable;
 use Hilos\Backup\Anonymization\AnonymizationStrategy;
 use Hilos\Database\Database;
 use Hilos\Database\DatabaseMarker;
+use Hilos\Database\Entity\Item\AnalyticsVisitAnchor;
+use Hilos\Database\Entity\Item\AnalyticsVisitHold;
 use Hilos\Database\Entity\Item\AuthBlock;
 use Hilos\Database\Entity\Item\Entity;
 use Hilos\Database\Entity\Item\Identity;
@@ -491,6 +493,16 @@ final class MomentColumnsTest extends TestCase
         self::assertSame([], FrameworkTablesWithoutEntity::piiNotPersonal()['hilos_analytics_page_view']);
         self::assertSame(AnonymizationStrategy::PURGE, FrameworkTablesWithoutEntity::pii()['hilos_analytics_browser_entry']);
         self::assertSame([], FrameworkTablesWithoutEntity::piiNotPersonal()['hilos_analytics_browser_entry']);
+        self::assertSame([], $moments['hilos_analytics_visit_input']);
+        self::assertSame(AnonymizationStrategy::PURGE, FrameworkTablesWithoutEntity::pii()['hilos_analytics_visit_input']);
+        self::assertSame([], FrameworkTablesWithoutEntity::piiNotPersonal()['hilos_analytics_visit_input']);
+        foreach ([AnalyticsVisitAnchor::class, AnalyticsVisitHold::class] as $entity) {
+            self::assertArrayNotHasKey($entity::_table, $moments);
+            self::assertEquals([
+                'started_ts' => new MomentColumn('started_ts', true, true),
+                'last_present_ts' => new MomentColumn('last_present_ts', true, true),
+            ], MomentColumns::forEntity($entity));
+        }
         self::assertSame(['from_ts', 'to_ts'], array_keys($moments['hilos_analytics_loss']));
         self::assertSame(['opened_ts', 'closed_ts', 'last_present_ts'], array_keys($moments['hilos_analytics_ws_connection']));
         self::assertSame([], FrameworkTablesWithoutEntity::pii()['hilos_analytics_ws_run_end']);

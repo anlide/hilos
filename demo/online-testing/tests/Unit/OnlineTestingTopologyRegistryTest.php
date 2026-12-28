@@ -54,6 +54,8 @@ use Demo\OnlineTesting\Pages\Hilos\Analytics\PeoplePage;
 use Demo\OnlineTesting\Pages\Hilos\Analytics\PersonPage;
 use Hilos\Core\Analytics\AnalyticsJournalAgent;
 use Hilos\Core\Analytics\AnalyticsJournalAgentDaemon;
+use Hilos\Core\Analytics\AnalyticsVisitsAgent;
+use Hilos\Core\Analytics\AnalyticsVisitsAgentDaemon;
 use Hilos\Core\Analytics\AnalyticsWriterAgent;
 use Hilos\Core\Analytics\AnalyticsWriterAgentDaemon;
 use Hilos\Core\Analytics\DTO\AnalyticsJournalAppendSignalData;
@@ -1238,6 +1240,22 @@ final class OnlineTestingTopologyRegistryTest extends TestCase
         }
     }
 
+    public function testVisitsRunInOnePolicyPlacedWorker(): void
+    {
+        $type = HilosAgentType::HILOS_ANALYTICS_VISITS;
+        self::assertSame([
+            AgentRegistryKey::WORKER => AnalyticsVisitsAgent::class,
+            AgentRegistryKey::DAEMON => AnalyticsVisitsAgentDaemon::class,
+            AgentRegistryKey::SCOPE => AgentScope::CLUSTER,
+            AgentRegistryKey::PLACEMENT => AgentPlacement::POLICY,
+        ], Hilos::AGENTS[$type]);
+        self::assertInstanceOf(AnalyticsVisitsAgent::class, TopologyAgentFactory::createWorker(Hilos::class, $type, null));
+        $daemon = TopologyAgentFactory::createDaemon(Hilos::class, $type, null);
+        self::assertInstanceOf(AnalyticsVisitsAgentDaemon::class, $daemon);
+        self::assertTrue($daemon->requiresMonopolisticProcess());
+        self::assertSame($type, Hilos::getAgentSignalRoutes()[HilosSignalConstants::ANALYTICS_VISITS_CHANGED]);
+    }
+
     public function testAgentRegistryIncludesTheAdminSectionsAndTheClusterProbes(): void
     {
         $this->assertSame([
@@ -1248,6 +1266,7 @@ final class OnlineTestingTopologyRegistryTest extends TestCase
             AgentType::HILOS_ANALYTICS,
             HilosAgentType::HILOS_ANALYTICS_JOURNAL,
             HilosAgentType::HILOS_ANALYTICS_WRITER,
+            HilosAgentType::HILOS_ANALYTICS_VISITS,
             AgentType::HILOS_DAEMON,
             AgentType::HILOS_LOGS,
             HilosAgentType::HILOS_DATA_EXPORT,

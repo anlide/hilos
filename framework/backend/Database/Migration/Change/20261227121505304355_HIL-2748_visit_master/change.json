@@ -1,0 +1,19 @@
+{
+    "format": 1,
+    "id": "20261227121505304355_HIL-2748_visit_master",
+    "parts": [
+        {
+            "unit": "analytics",
+            "up": "analytics.sql",
+            "down": "analytics_down.sql",
+            "requires": [
+                {
+                    "changeId": "20261227022138731023_HIL-2748_visit_publication",
+                    "unit": "analytics"
+                }
+            ],
+            "afterStubUpSha256": "726ad6b8437d98f4b2386553d10857f1350ffc57a4167f4a6ead2a48ad0b70fa",
+            "afterStubDownSha256": "80d8f0380eb306d6b1cd40cb4506aefb97f47e75fea2b91a2c4d774dca5072fe"
+        }
+    ]
+}

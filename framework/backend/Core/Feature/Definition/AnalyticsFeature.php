@@ -10,7 +10,7 @@ use Hilos\Core\Analytics\AnalyticsSettingsCatalog;
 use Hilos\Core\Feature\FeatureDefinition;
 use Hilos\Core\Feature\FeatureRequirements;
 use Hilos\Core\Feature\HilosFeature;
-use Hilos\Database\Schema\FrameworkTablesWithoutEntity;
+use Hilos\Database\Schema\AnalyticsTables;
 use Hilos\Fs\Context\FsContext;
 use Hilos\Pages\AbstractHilosAnalyticsPage;
 use Hilos\Tables\Analytics\HilosAnalyticsActionsTable;
@@ -37,7 +37,7 @@ final class AnalyticsFeature extends FeatureDefinition
     }
 
     /**
-     * @return FeatureRequirements The section page, tables and reader, both journal agents, and the settings fragment
+     * @return FeatureRequirements The section, journal, source writer, visit publisher and settings fragment
      */
     public function requirements(): FeatureRequirements
     {
@@ -47,10 +47,11 @@ final class AnalyticsFeature extends FeatureDefinition
                 HilosAgentType::HILOS_ANALYTICS,
                 HilosAgentType::HILOS_ANALYTICS_JOURNAL,
                 HilosAgentType::HILOS_ANALYTICS_WRITER,
+                HilosAgentType::HILOS_ANALYTICS_VISITS,
             ],
             requiredCatalogFragments: [AnalyticsSettingsCatalog::class],
             requiredTables: [HilosAnalyticsActionsTable::class, HilosAnalyticsBrowserSessionsTable::class],
-            requiredDbTables: FrameworkTablesWithoutEntity::analyticsTables(),
+            requiredDbTables: AnalyticsTables::tables(),
         );
     }
 }

@@ -357,6 +357,12 @@ final class ClusterContext
         }
     }
 
+    /** @return ?string Launch label registered by the peer server on this master */
+    public function localStart(): ?string
+    {
+        return $this->localStart;
+    }
+
     /**
      * Returns the local node's leadership seam.
      *

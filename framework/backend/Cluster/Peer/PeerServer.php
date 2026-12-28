@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Hilos\Cluster\Peer;
 
+use Hilos\Cluster\Peer\DTO\PeerVisitClaimDTO;
 use Hilos\Socket\DeliveryOutcome;
 use Hilos\Socket\DeliveryRefusalReason;
 use Hilos\Utils\Helpers\TimeHelper;
@@ -4383,6 +4384,24 @@ final class PeerServer extends AbstractTlsServer implements
     }
 
     /**
+     * @param PeerNodeSession $held Session that supplied the host and launch
+     * @param PeerVisitClaimDTO $frame Numbered visit request
+     * @param PeerRequestReply $reply Reply on that session
+     * @throws HilosException When the replacement placement cannot be issued
+     * @throws RandomException When ordering a placement cannot obtain entropy
+     * @throws LogicException When a resource declaration is invalid
+     */
+    private function onVisitClaimReceived(PeerNodeSession $held, PeerVisitClaimDTO $frame, PeerRequestReply $reply): void
+    {
+        if ($this->preparingShutdown || $this->placement === null || $held->remoteStart !== $frame->claim->masterStart) {
+            $reply->refuse(DeliveryRefusalReason::StartRefused);
+            return;
+        }
+        $this->placement->confirmVisitClaim($frame->claim, $frame->authorityTerm, $held, $reply,
+            fn (): bool => !$this->preparingShutdown && $this->isCurrentPeerSession($held));
+    }
+
+    /**
      * Routes a received stop-agent request to the placement coordinator to stop locally.
      *
      * @param PeerNodeSession $held Authenticated source generation
@@ -6260,6 +6279,7 @@ final class PeerServer extends AbstractTlsServer implements
             ) !== PeerSendAdmission::Refused,
             $onOpened,
             $onSettled,
+            deadlineAtMs: $frame instanceof PeerVisitClaimDTO ? $frame->deadlineAtMs : null,
             onWorking: $onWorking,
         );
         return $session?->id;
@@ -6397,6 +6417,9 @@ final class PeerServer extends AbstractTlsServer implements
         $handle = fn (?PeerRequestReply $reply) => match (true) {
             $frame instanceof PeerTopicSnapshotDTO => $this->onTopicSnapshotReceived($held, $frame),
             $frame instanceof PeerTopicChangeDTO => $this->onTopicChangeReceived($held, $frame),
+            $frame instanceof PeerVisitClaimDTO => $this->onVisitClaimReceived(
+                $held, $frame, $reply ?? throw new PeerTransportException('Visit claim has no request'),
+            ),
             $frame instanceof PeerPlaceAgentDTO => $this->onPlaceAgentReceived($held, $frame, $reply),
             $frame instanceof PeerStopAgentDTO => $this->onStopAgentReceived($held, $frame, $reply),
             $frame instanceof PeerPlacementModeDTO => $this->onPlacementModeReceived(

@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Hilos\Tests\Unit;
 
 use Closure;
+use Hilos\Constants\HilosAgentType;
 use Hilos\Core\Agent\AbstractAgent;
 use Hilos\Core\Agent\AgentInterface;
 use Hilos\Core\Agent\AgentManager;
@@ -31,7 +32,9 @@ use Hilos\Socket\Worker\WorkerDaemonClient;
 use Hilos\Socket\Worker\WorkerDTO;
 use Hilos\Utils\Logger;
 use Hilos\Tests\Fixtures\TriggerSourceState;
+use PHPUnit\Framework\Attributes\TestWith;
 use PHPUnit\Framework\TestCase;
+use ReflectionMethod;
 use ReflectionProperty;
 use RuntimeException;
 
@@ -245,18 +248,24 @@ final class WorkerManagerDbReHydrateAckTest extends TestCase
         }
     }
 
-    public function testTheVerdictReachesTheAgentThatAnnouncedTheSwap(): void
+    /** @param ?string $id The initiating call may omit the id */
+    #[TestWith([null])]
+    #[TestWith(['0123456789abcdef0123456789abcdef'])]
+    public function testTheVerdictReachesTheAgentThatAnnouncedTheSwap(?string $id): void
     {
         $manager = new WorkerManagerDbReHydrateAckTestManager();
         $agent = $manager->hostAgent();
 
-        $manager->handleDaemonMessage(new DbReHydrateCompleteDTO(
+        $reply = new DbReHydrateCompleteDTO(
             WorkerManagerDbReHydrateAckTestAgent::AGENT_TYPE,
             false,
             ['worker #2: timeout'],
-        ));
+            $id,
+        );
+        $manager->handleDaemonMessage(WorkerDTO::factoryWorkerDTO($reply->toJson()));
 
         $this->assertNotNull($agent->outcome);
+        $this->assertSame($id, $agent->outcome->rehydrateId);
         $this->assertFalse($agent->outcome->complete);
         $this->assertSame(['worker #2: timeout'], $agent->outcome->problems);
     }
@@ -351,6 +360,23 @@ final class WorkerManagerDbReHydrateAckTestManager extends WorkerManager
     }
 
     /**
+     * @param string $id Announcement id supplied by the initiating instance
+     * @return WorkerDbReHydrateMessageDTO Frame handed to the daemon link
+     */
+    public function announceReplacement(string $id): WorkerDbReHydrateMessageDTO
+    {
+        $agent = $this->hostAgent();
+        Closure::bind(fn () => $this->announceDbReHydrate($id), $agent, AbstractAgent::class)();
+        new ReflectionMethod(WorkerManager::class, 'dispatchQueuedSignalsToDaemon')->invoke($this);
+        $frames = $this->recorder->sent;
+        if (count($frames) !== 1 || !$frames[0] instanceof WorkerDbReHydrateMessageDTO) {
+            throw new RuntimeException('Expected one worker announcement.');
+        }
+
+        return $frames[0];
+    }
+
+    /**
      * @return WorkerDbReHydratedDTO The one re-hydrate answer this worker sent
      */
     public function singleAnswer(): WorkerDbReHydratedDTO
@@ -391,7 +417,7 @@ final class WorkerManagerDbReHydrateAckTestAgentManager extends AgentManager
 final class WorkerManagerDbReHydrateAckTestAgent extends AbstractAgent
 {
     /** @var string Agent type identifier */
-    public const string AGENT_TYPE = 'unit_db_rehydrate_ack';
+    public const string AGENT_TYPE = HilosAgentType::HILOS_BACKUP;
 
     /** The verdict this agent received, or null while it has received none */
     public ?DbReHydrateOutcome $outcome = null;

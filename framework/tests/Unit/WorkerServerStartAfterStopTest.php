@@ -4,6 +4,28 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Unit;
 
+use Hilos\Backup\Agent\BackupAgent;
+use Hilos\Constants\EnvConstants;
+use Hilos\Core\Agent\AgentId;
+use Hilos\Core\Daemon\AgentDeclarationDuty;
+use Hilos\Core\Daemon\AgentLossSink;
+use Hilos\Core\Agent\Config\AgentScope;
+use Hilos\Core\Analytics\AnalyticsVisitsAgent;
+use Hilos\Core\Analytics\AnalyticsVisitsAgentDaemon;
+use Hilos\Core\Analytics\VisitClaimData;
+use Hilos\Core\Feature\HilosFeature;
+use Hilos\Environment\EnvAccessor;
+use Hilos\Core\EventLoop\EventLoop;
+use Hilos\ProtectedMode\ProtectedModeFreezeStore;
+use Hilos\ProtectedMode\ProtectedModeSwitch;
+use Hilos\ProtectedMode\VisitRestoreMark;
+use Hilos\Socket\DeliveryOutcome;
+use Hilos\Socket\Worker\DTO\VisitClaimOutcomeDTO;
+use Hilos\Socket\Worker\DTO\WorkerVisitClaimDTO;
+use Hilos\Socket\Worker\DTO\WorkerVisitSettledDTO;
+use Hilos\Utils\Helpers\TimeHelper;
+use PHPUnit\Framework\Attributes\TestWith;
+use Hilos\Core\Analytics\VisitRestore;
 use Hilos\Cluster\Peer\DTO\PeerPlacedAgentEntry;
 use Hilos\Cluster\Peer\DTO\PeerTopicChangeDTO;
 use Hilos\Cluster\Peer\DTO\PeerTopicSnapshotDTO;
@@ -34,6 +56,8 @@ use Hilos\Core\Process;
 use Hilos\Cluster\Placement\PlacementId;
 use Closure;
 use Hilos\Cluster\ClusterContext;
+use Hilos\Cluster\Leadership;
+use Hilos\Cluster\LeadershipTerm;
 use Hilos\Cluster\PendingLeadership;
 use Hilos\Constants\AgentConstants;
 use Hilos\Constants\HilosAgentType;
@@ -46,18 +70,34 @@ use Hilos\Runtime\Stream\RtSyncStreamOperation;
 use Hilos\Runtime\Stream\RtSyncStreamSettle;
 use Hilos\Runtime\View\Context\RtContext;
 use Hilos\Core\Router\DTO\SignalDTO;
+use Hilos\Core\Agent\AbstractAgent;
+use Hilos\Core\Agent\AgentInterface;
+use Hilos\Core\Agent\AgentManager;
+use Hilos\Core\Agent\PlacementAware;
+use Hilos\Core\Agent\TopologyAgentFactory;
 use Hilos\Core\Agent\Daemon\AbstractAgentDaemon;
 use Hilos\Core\Agent\Daemon\AgentDaemonInterface;
 use Hilos\Core\Agent\Daemon\AgentManagerDaemon;
 use Hilos\Core\Agent\Daemon\AgentStartSink;
 use Hilos\Core\Agent\DTO\AgentMessageDTOInterface;
 use Hilos\Core\Daemon\DaemonManager;
+use Hilos\Core\Daemon\LiveConnectionRoster;
+use Hilos\Core\Daemon\WorkerManager;
+use Hilos\Core\Exception\InvalidFormatException;
+use Hilos\Core\Execution\ExecutionContext;
+use Hilos\Core\Execution\ExecutionFrame;
 use Hilos\Core\Router\SignalRouter;
 use Hilos\Hilos;
+use Hilos\Socket\Client\AbstractClient;
 use Hilos\Socket\Client\WorkerClient;
 use Hilos\Socket\Server\AwaitingStopReportStart;
 use Hilos\Socket\Server\WorkerServer;
+use Hilos\Socket\Transport\SocketTransportInterface;
+use Hilos\Socket\Worker\DTO\AgentStartDTO;
+use Hilos\Socket\Worker\DTO\AgentStopDTO;
 use Hilos\Socket\Worker\DTO\WorkerAgentStoppedDTO;
+use Hilos\Socket\Worker\WorkerDaemonClient;
+use Hilos\Socket\Worker\WorkerDTO;
 use Hilos\Utils\LogLevel;
 use Hilos\Utils\Logger;
 use LogicException;
@@ -90,6 +130,8 @@ final class WorkerServerStartAfterStopTest extends TestCase
 
     private ?SignalRouter $previousRouter;
 
+    private ?EnvAccessor $previousEnv;
+
     private ?ClusterContext $previousCluster;
 
     protected function setUp(): void
@@ -98,6 +140,7 @@ final class WorkerServerStartAfterStopTest extends TestCase
         $this->previousRt = Hilos::$rt;
         $this->previousRouter = Hilos::$sr;
         $this->previousCluster = Hilos::$cluster;
+        $this->previousEnv = Hilos::$env;
         new ReflectionProperty(Hilos::class, 'appClass')->setValue(null, StartAfterStopTestHilos::class);
         Hilos::$cluster = null;
         Hilos::$rt = null;
@@ -110,6 +153,7 @@ final class WorkerServerStartAfterStopTest extends TestCase
         Hilos::$rt = $this->previousRt;
         Hilos::$sr = $this->previousRouter;
         Hilos::$cluster = $this->previousCluster;
+        Hilos::$env = $this->previousEnv;
 
         parent::tearDown();
     }
@@ -246,6 +290,837 @@ final class WorkerServerStartAfterStopTest extends TestCase
         $awaiting = new ReflectionProperty(WorkerServer::class, 'agentsAwaitingStopReport')->getValue($server);
         $this->assertInstanceOf(AwaitingStopReportStart::class, $awaiting[self::AGENT_TYPE]);
         $this->assertTrue($awaiting[self::AGENT_TYPE]->placedByLeader);
+    }
+
+    /** A follower sends its own registered launch and the leader's exact order through the worker start. */
+    public function testTheVisitDispatchUsesTheHostLaunchOnAPlacedWorker(): void
+    {
+        $enabled = getenv(EnvConstants::CLUSTER_ENABLED->name);
+        try {
+            putenv('CLUSTER_ENABLED=true');
+            Hilos::$env = new EnvAccessor();
+            Hilos::$cluster = new ClusterContext();
+            Hilos::$cluster->registerLocalStart('abcdef0123456789');
+            Hilos::$cluster->registerLeadership(new MembershipLeadership());
+            $this->observeMaster('leader', 7);
+            [$server, $manager, $link] = $this->serverWithWorker();
+            $link->setIsMonopolistic(true);
+            $mesh = new FakePlacementMesh(['follower' => ['slots=10']], linked: ['leader']);
+            $placement = new ClusterPlacement('follower', $mesh, $server);
+            Hilos::$cluster->registerPlacement($placement);
+            $topics = new PlacementTopicsFixture('follower', $placement, rejoinStops: true);
+            $topics->subscribe('leader');
+            $order = new PlacementId('leader', 7, 4);
+            $type = AnalyticsVisitsAgent::AGENT_TYPE;
+            $mesh->receivePlaceRequest($placement, 'leader', new PeerPlaceAgentDTO($type, null, $order));
+            self::assertCount(1, $link->sent);
+            $start = WorkerDTO::factoryWorkerDTO($link->sent[0]);
+            self::assertInstanceOf(AgentStartDTO::class, $start);
+            self::assertSame('abcdef0123456789', $start->masterStart);
+            self::assertSame(1, $start->startSequence);
+            self::assertTrue($order->equals($start->placementId));
+            self::assertNull($placement->confirmedLocalWorkerOrder($type));
+            $link->acceptFrame(new WorkerAgentStartedDTO($type, $type));
+            self::assertTrue($manager->isAgentStarted($type));
+            self::assertTrue($order->equals($placement->confirmedLocalWorkerOrder($type)));
+            $link->acceptFrame(new WorkerVisitClaimDTO(
+                new VisitClaimData($type, $start->masterStart, 1, str_repeat('ac', 16), $order, false), 1, TimeHelper::nowMs() + 5000,
+            ));
+            // The fake placement port has no transport session to the elected leader.
+            self::assertSame(DeliveryOutcome::NotDelivered, WorkerDTO::factoryWorkerDTO($link->sent[1])->outcome);
+
+            $round = new VisitRestore(str_repeat('b', 32), 'generation');
+            $this->restoreFreeze($server, $round);
+            $server->rosterStepPublic();
+            $stop = WorkerDTO::factoryWorkerDTO($link->sent[2]);
+            $link->acceptFrame(WorkerAgentStoppedDTO::forOrder($type, $stop->stopId));
+            $server->rosterStepPublic();
+            $this->lift($server);
+            $server->rosterStepPublic();
+            $again = WorkerDTO::factoryWorkerDTO($link->sent[3]);
+            self::assertEquals($round, $again->visitRestore);
+            self::assertTrue($order->equals($again->placementId));
+            self::assertSame($start->masterStart, $again->masterStart);
+            self::assertSame(2, $again->startSequence);
+            $link->acceptFrame(new WorkerAgentStartedDTO($type, $type));
+            self::assertTrue($order->equals($placement->confirmedLocalWorkerOrder($type)));
+
+            // A later restore without a cluster generation cannot reuse this round or fall back to an ordinary start.
+            $this->restoreFreeze($server, new VisitRestore(str_repeat('c', 32), null));
+            $server->rosterStepPublic();
+            $stop = WorkerDTO::factoryWorkerDTO($link->sent[4]);
+            $link->acceptFrame(WorkerAgentStoppedDTO::forOrder($type, $stop->stopId));
+            $server->rosterStepPublic();
+            $this->lift($server);
+            $server->rosterStepPublic();
+            self::assertCount(5, $link->sent);
+            self::assertFalse($manager->hasAgent($type));
+        } finally {
+            putenv($enabled === false ? 'CLUSTER_ENABLED' : 'CLUSTER_ENABLED=' . $enabled);
+        }
+    }
+
+    /**
+     * The grant, report and adoption can all occur within one stand tick.
+     *
+     * @param ?bool $installed First worker answer, absent when the timer wins
+     * @param bool $expired Whether the original installation deadline has passed
+     */
+    #[TestWith([false, false])]
+    #[TestWith([null, true])]
+    #[TestWith([true, true])]
+    #[TestWith([true, false])]
+    public function testVisitSettlementFollowsTheAdoptedOrder(?bool $installed, bool $expired): void
+    {
+        $this->withVisitHandover(function (
+            StartAfterStopTestWorkerServer $server, StartAfterStopTestWorkerClient $link, AgentStartDTO $start,
+            VisitClaimOutcomeDTO $grant, ClusterPlacement $placement, EventLoop $loop,
+        ) use ($installed, $expired): void {
+            $type = $start->agentId;
+            $pending = new ReflectionProperty(WorkerServer::class, 'visitRestore');
+            $link->acceptFrame(new WorkerVisitSettledDTO($type, str_repeat('b', 32), true));
+            if ($expired) {
+                $link->now += 5.0;
+            }
+            if ($installed === null) {
+                $link->onTick();
+            } else {
+                $link->acceptFrame(new WorkerVisitSettledDTO($type, $grant->claimId, $installed));
+            }
+            $link->acceptFrame(new WorkerVisitSettledDTO($type, $grant->claimId, !$installed));
+            $link->now += 6.0;
+            $link->onTick();
+            $link->acceptFrame($this->visitRequest($start, 2));
+            self::assertCount(1, $link->sent);
+            $link->acceptFrame(new WorkerVisitSettledDTO($type, $grant->claimId, true));
+            self::assertSame([], $link->stoppedAgents);
+            self::assertEquals($start->visitRestore, $pending->getValue($server));
+            self::assertFalse($loop->hasReadyWork());
+
+            $this->publishVisitOrder($placement, $start->placementId, 1);
+            self::assertTrue($start->placementId->equals($placement->confirmedLocalWorkerOrder($type)));
+            self::assertTrue($loop->hasReadyWork());
+            $loop->tick();
+            $placement->onMembershipLeadershipChanged();
+            self::assertFalse($loop->hasReadyWork());
+            if ($installed && !$expired) {
+                self::assertNull($pending->getValue($server));
+                self::assertSame([], $link->stoppedAgents);
+                self::assertCount(1, $link->sent);
+                return;
+            }
+            self::assertSame([[$type, null]], $link->stoppedAgents);
+            self::assertNull($placement->confirmedLocalWorkerOrder($type));
+            self::assertCount(2, $link->sent);
+            $stop = WorkerDTO::factoryWorkerDTO($link->sent[1]);
+            self::assertInstanceOf(AgentStopDTO::class, $stop);
+            $link->acceptFrame(WorkerAgentStoppedDTO::forOrder($type, $stop->stopId));
+            $server->advancePublic();
+            self::assertCount(3, $link->sent);
+            $next = WorkerDTO::factoryWorkerDTO($link->sent[2]);
+            self::assertSame(2, $next->startSequence);
+            self::assertSame($start->masterStart, $next->masterStart);
+            self::assertTrue($start->placementId->equals($next->placementId));
+            self::assertEquals($start->visitRestore, $next->visitRestore);
+            $link->acceptFrame(new WorkerAgentStartedDTO($type, $type));
+            $link->acceptFrame(new WorkerVisitSettledDTO($type, $grant->claimId, true));
+            $placement->onMembershipLeadershipChanged();
+            $loop->tick();
+            self::assertSame([[$type, null]], $link->stoppedAgents);
+            self::assertEquals($start->visitRestore, $pending->getValue($server));
+        });
+    }
+
+    /**
+     * @param ?bool $installed Whether success or loss was retained, null for expiry
+     * @param bool $local Whether the successor changed the order on this very host
+     */
+    #[TestWith([false, true])]
+    #[TestWith([null, true])]
+    #[TestWith([null, false])]
+    #[TestWith([true, true])]
+    public function testVisitSettlementCannotReturnWithASupersededOrder(?bool $installed, bool $local): void
+    {
+        $this->withVisitHandover(function (
+            StartAfterStopTestWorkerServer $server, StartAfterStopTestWorkerClient $link, AgentStartDTO $start,
+            VisitClaimOutcomeDTO $grant, ClusterPlacement $placement, EventLoop $loop,
+        ) use ($installed, $local): void {
+            if ($installed !== null) {
+                $link->acceptFrame(new WorkerVisitSettledDTO($start->agentId, $grant->claimId, $installed));
+            } elseif ($local) {
+                $link->now += 5.0;
+                $link->onTick();
+            }
+            $this->publishVisitOrder($placement, $start->placementId, 1);
+            $this->publishVisitOrder($placement, new PlacementId('successor', 8, 1), 2, $local ? 'host' : 'other');
+            self::assertNull($placement->confirmedLocalWorkerOrder($start->agentId));
+            // Both changes precede the worker link's next turn.
+            $this->publishVisitOrder($placement, $start->placementId, 3);
+            self::assertTrue($start->placementId->equals($placement->confirmedLocalWorkerOrder($start->agentId)));
+            if ($installed === null && !$local) {
+                // The replacement also retires a grant whose timer has yet to fire.
+                $link->now += 5.0;
+                $link->onTick();
+            }
+            $loop->tick();
+            $link->acceptFrame(new WorkerVisitSettledDTO($start->agentId, $grant->claimId, true));
+            self::assertCount(1, $link->sent);
+            self::assertSame([], $link->stoppedAgents);
+            self::assertEquals($start->visitRestore, new ReflectionProperty(WorkerServer::class, 'visitRestore')->getValue($server));
+            self::assertFalse($loop->hasReadyWork());
+        });
+    }
+
+    /** A placement wake can lose its authority before the worker gets its turn. */
+    public function testVisitSettlementWaitsAgainUntilThePlacingLeaderReturns(): void
+    {
+        $this->withVisitHandover(function (
+            StartAfterStopTestWorkerServer $server, StartAfterStopTestWorkerClient $link, AgentStartDTO $start,
+            VisitClaimOutcomeDTO $grant, ClusterPlacement $placement, EventLoop $loop,
+        ): void {
+            $type = $start->agentId;
+            $link->acceptFrame(new WorkerVisitSettledDTO($type, $grant->claimId, false));
+            $this->publishVisitOrder($placement, $start->placementId, 1);
+            self::assertTrue($loop->hasReadyWork());
+            new ReflectionProperty(ClusterPlacement::class, 'tickNow')->setValue($placement, 1000.0);
+            $placement->noteNodeOffline('successor', 1000.0);
+            $loop->tick();
+            self::assertSame([], $link->stoppedAgents);
+            self::assertFalse($loop->hasReadyWork());
+            $placement->noteNodeOnline('successor', 1000.0);
+            self::assertNull($placement->confirmedLocalWorkerOrder($type));
+            self::assertFalse($loop->hasReadyWork());
+            $placement->onPlacingLeaderReturn('successor', 8);
+            self::assertTrue($start->placementId->equals($placement->confirmedLocalWorkerOrder($type)));
+            $loop->tick();
+            self::assertSame([[$type, null]], $link->stoppedAgents);
+            self::assertTrue($server->isAgentAwaitingStopReport($type));
+        });
+    }
+
+    /** @param bool $freeze Whether a new roster round or IPC loss retires the queued success */
+    #[TestWith([true])]
+    #[TestWith([false])]
+    public function testVisitSettlementCannotCrossAFreezeOrLinkLoss(bool $freeze): void
+    {
+        $this->withVisitHandover(function (
+            StartAfterStopTestWorkerServer $server, StartAfterStopTestWorkerClient $link, AgentStartDTO $start,
+            VisitClaimOutcomeDTO $grant, ClusterPlacement $placement, EventLoop $loop,
+        ) use ($freeze): void {
+            $link->acceptFrame(new WorkerVisitSettledDTO($start->agentId, $grant->claimId, true));
+            $this->publishVisitOrder($placement, $start->placementId, 1);
+            self::assertTrue($loop->hasReadyWork());
+            if ($freeze) {
+                // Lift before the first roster portion, leaving the same execution and restore round.
+                $this->close($server);
+                $this->lift($server);
+            } else {
+                $link->retireIncomingAgentSends();
+            }
+            self::assertNull(new ReflectionProperty(WorkerClient::class, 'visitDispatch')->getValue($link));
+            $loop->tick();
+            self::assertEquals($start->visitRestore, new ReflectionProperty(WorkerServer::class, 'visitRestore')->getValue($server));
+            self::assertSame([], $link->stoppedAgents);
+            self::assertFalse($loop->hasReadyWork());
+        });
+    }
+
+    /**
+     * @param Closure(StartAfterStopTestWorkerServer, StartAfterStopTestWorkerClient, AgentStartDTO, VisitClaimOutcomeDTO,
+     *     ClusterPlacement, EventLoop): void $run Settlement during the successor's placement rebuild
+     */
+    private function withVisitHandover(Closure $run): void
+    {
+        $enabled = getenv(EnvConstants::CLUSTER_ENABLED->name);
+        $loop = new EventLoop();
+        try {
+            putenv('CLUSTER_ENABLED=true');
+            Hilos::$env = new EnvAccessor();
+            Hilos::$cluster = new ClusterContext();
+            Hilos::$cluster->registerLocalStart('abcdef0123456789');
+            $leader = $this->createStubForIntersectionOfInterfaces([Leadership::class, LeadershipTerm::class]);
+            $leader->method('amLeader')->willReturn(true);
+            $leader->method('hasQuorum')->willReturn(true);
+            $leader->method('leaderId')->willReturn('host');
+            $leader->method('term')->willReturn(7);
+            Hilos::$cluster->registerLeadership($leader);
+            $this->mountProtectedMode();
+            [$server, $manager, $link] = $this->serverWithWorker();
+            $link->setIsMonopolistic(true);
+            $link->now = 1000.0;
+            $placement = new ClusterPlacement('host', new FakePlacementMesh(['host' => ['slots=10']], online: ['host']), $server);
+            Hilos::$cluster->registerPlacement($placement);
+            new PlacementTopicsFixture('host', $placement, rejoinStops: true);
+            $master = new StartAfterStopTestDaemonManager();
+            $master->registerServer($server);
+            new ReflectionMethod(DaemonManager::class, 'bindParkedSignalOwners')->invoke($master);
+            $placement->onBecameLeader(1000.0, 7);
+            $round = new VisitRestore(str_repeat('a', 32), 'generation');
+            $server->expectVisitRestore(new VisitRestoreMark($round));
+            $type = AnalyticsVisitsAgent::AGENT_TYPE;
+            $placement->placeAgentOnNode($type, null, 'host');
+            self::assertCount(1, $link->sent);
+            $start = WorkerDTO::factoryWorkerDTO($link->sent[0]);
+            self::assertEquals($round, $start->visitRestore);
+            $link->acceptFrame(new WorkerAgentStartedDTO($type, $type));
+            self::assertTrue($manager->isAgentStarted($type));
+            $link->acceptFrame($this->visitRequest($start, 1));
+            $grant = $link->writeOutcome();
+            self::assertSame(DeliveryOutcome::Done, $grant->outcome);
+            new ReflectionProperty(AbstractClient::class, 'readyWork')->setValue($link, $loop->createReadyWork($link->onTick(...)));
+            $placement->onLostLeadership();
+            $this->observeMaster('successor', 8);
+            PlacementTopicsFixture::recognize($placement, 'successor', 8);
+            self::assertTrue($start->placementId->equals($placement->localPlacementId($type)));
+            self::assertNull($placement->confirmedLocalWorkerOrder($type));
+            $run($server, $link, $start, $grant, $placement, $loop);
+        } finally {
+            $loop->close();
+            putenv($enabled === false ? 'CLUSTER_ENABLED' : 'CLUSTER_ENABLED=' . $enabled);
+        }
+    }
+
+    /**
+     * @param ClusterPlacement $placement Former leader still hosting the worker
+     * @param PlacementId $order Order confirmed by the successor
+     * @param int $revision Complete view revision
+     * @param string $node Host in this revision
+     */
+    private function publishVisitOrder(ClusterPlacement $placement, PlacementId $order, int $revision, string $node = 'host'): void
+    {
+        $type = AnalyticsVisitsAgent::AGENT_TYPE;
+        $record = new PlacementRecord($type, null, $node, PlacementState::Started, placementId: $order, workerStarted: true);
+        PlacementTopicsFixture::receiveView($placement, 'successor', new PlacementView(
+            'successor', [$node => [new PeerPlacedAgentEntry($type, null)]], new PlacementSnapshot('successor', 8, $revision, [$record]),
+        ));
+    }
+
+    /** A repeated settlement cannot act on the replacement. Both launches own their own dispatch scale. */
+    public function testVisitDispatchSurvivesOnlyUntilItsExactSettlement(): void
+    {
+        [$server, $manager, $link, $first] = $this->visitServer();
+        $type = AnalyticsVisitsAgent::AGENT_TYPE;
+        self::assertMatchesRegularExpression('/^[0-9a-f]{16}$/D', $first->masterStart);
+        self::assertSame(1, $first->startSequence);
+        self::assertFalse($manager->isAgentStarted($type));
+        $link->acceptFrame($this->visitRequest($first, 1));
+        self::assertSame(DeliveryOutcome::Refused, WorkerDTO::factoryWorkerDTO($link->sent[1])->outcome);
+        $link->acceptFrame(new WorkerAgentStartedDTO($type, $type));
+        self::assertTrue($manager->isAgentStarted($type));
+
+        $other = $server->addWorker(self::OTHER_WORKER);
+        $request = $this->visitRequest($first, 2);
+        $other->acceptFrame($request);
+        self::assertSame(DeliveryOutcome::Refused, WorkerDTO::factoryWorkerDTO($other->sent[0])->outcome);
+        $link->acceptFrame($request);
+        $answer = $link->writeOutcome();
+        self::assertEquals(new VisitClaimOutcomeDTO($type, $request->claim->claimId, 2, DeliveryOutcome::Done), $answer);
+        $lost = new WorkerVisitSettledDTO($type, $answer->claimId, false);
+        $other->acceptFrame($lost);
+        self::assertSame([], $link->stoppedAgents);
+        $link->acceptFrame($lost);
+        self::assertSame([[$type, null]], $link->stoppedAgents);
+        $stop = WorkerDTO::factoryWorkerDTO($link->sent[2]);
+        self::assertInstanceOf(AgentStopDTO::class, $stop);
+        $link->acceptFrame(WorkerAgentStoppedDTO::forOrder($type, $stop->stopId));
+        $server->advancePublic();
+        $second = WorkerDTO::factoryWorkerDTO($link->sent[3]);
+        self::assertSame($first->masterStart, $second->masterStart);
+        self::assertSame(2, $second->startSequence);
+        $link->acceptFrame(new WorkerAgentStartedDTO($type, $type));
+        $link->acceptFrame($this->visitRequest($first, 3));
+        self::assertSame(DeliveryOutcome::Refused, WorkerDTO::factoryWorkerDTO($link->sent[4])->outcome);
+        $link->acceptFrame($this->visitRequest($second, 4));
+        $next = $link->writeOutcome();
+        self::assertSame(DeliveryOutcome::Done, $next->outcome);
+        $link->acceptFrame($lost);
+        $link->acceptFrame(new WorkerVisitSettledDTO($type, $next->claimId, true));
+        $link->acceptFrame(new WorkerVisitSettledDTO($type, $next->claimId, false));
+        self::assertSame([[$type, null]], $link->stoppedAgents);
+        self::assertTrue($manager->isAgentStarted($type));
+
+        [, , , $cold] = $this->visitServer();
+        self::assertNotSame($first->masterStart, $cold->masterStart);
+        self::assertSame(1, $cold->startSequence);
+    }
+
+    /** @param bool $report Whether a late installed answer or the timer observes expiry first */
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function testTheVisitInstallDeadlineIsFixedByTheFirstByte(bool $report): void
+    {
+        [, , $link, $start] = $this->visitServer();
+        $type = $start->agentId;
+        $link->acceptFrame(new WorkerAgentStartedDTO($type, $type));
+        $link->acceptFrame($this->visitRequest($start, 1, true));
+        self::assertSame(DeliveryOutcome::Expired, WorkerDTO::factoryWorkerDTO($link->sent[1])->outcome);
+        $request = $this->visitRequest($start, 2);
+        $link->acceptFrame($request);
+        $dispatch = new ReflectionProperty(WorkerClient::class, 'visitDispatch')->getValue($link);
+        self::assertNull($dispatch->settleBy);
+        $before = $link->pulseNow();
+        $answer = $link->writeOutcome();
+        self::assertSame(DeliveryOutcome::Done, $answer->outcome);
+        $deadline = $dispatch->settleBy;
+        self::assertGreaterThanOrEqual($before + 5.0, $deadline);
+        self::assertLessThanOrEqual($link->pulseNow() + 5.0, $deadline);
+        $link->acceptFrame($request);
+        $link->acceptFrame($this->visitRequest($start, 3));
+        self::assertSame($deadline, $dispatch->settleBy);
+        $dispatch->settleBy = $link->pulseNow();
+        $settled = new WorkerVisitSettledDTO($type, $answer->claimId, true);
+        if ($report) {
+            $link->acceptFrame($settled);
+        } else {
+            $link->onTick();
+        }
+        self::assertSame([[$type, null]], $link->stoppedAgents);
+        $link->acceptFrame($settled);
+        $link->onTick();
+        self::assertCount(1, $link->stoppedAgents);
+    }
+
+    /** @param bool $restoring Whether the grant lost with the link belongs to a pending restore */
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function testVisitLossHandsTheAddressBackToPolicyAfterIssuance(bool $restoring): void
+    {
+        $round = $restoring ? new VisitRestore(str_repeat('e', 32), null) : null;
+        [$server, $manager, $link, $start] = $this->visitServer($round);
+        self::assertEquals($round, $start->visitRestore);
+        $type = $start->agentId;
+        $link->acceptFrame(new WorkerAgentStartedDTO($type, $type));
+        $link->acceptFrame($this->visitRequest($start, 1));
+        $answer = $link->writeOutcome();
+        self::assertSame(DeliveryOutcome::Done, $answer->outcome);
+        $duty = new AgentDeclarationDuty(5.0);
+        $duty->replaceTargets([$type => new AgentId($type)]);
+        $duty->reconcile($server, true);
+        $duty->dispatch();
+        self::assertFalse($duty->hasReadyWork());
+        $loss = $this->createMock(AgentLossSink::class);
+        $loss->expects(self::once())->method('reportAgentsLostWithWorker')->with(self::ORIGINAL_WORKER, true, [$type])
+            ->willReturnCallback(static fn () => $duty->noteChanged($type));
+        $manager->registerAgentLossSink($loss);
+        $other = $server->addWorker(self::OTHER_WORKER);
+        $other->setIsMonopolistic(true);
+        new ReflectionMethod(WorkerClient::class, 'onClose')->invoke($link);
+        self::assertTrue($duty->hasReadyWork());
+        $duty->dispatch();
+        self::assertCount(1, $other->sent);
+        $next = WorkerDTO::factoryWorkerDTO($other->sent[0]);
+        self::assertSame(2, $next->startSequence);
+        self::assertSame($start->masterStart, $next->masterStart);
+        self::assertEquals($round, $next->visitRestore);
+        $other->acceptFrame(new WorkerAgentStartedDTO($type, $type));
+        $other->acceptFrame(new WorkerVisitSettledDTO($type, $answer->claimId, false));
+        $duty->dispatch();
+        self::assertCount(1, $other->sent);
+        self::assertTrue($manager->isAgentStarted($type));
+    }
+
+    /** A sent stop, a different report and a real report ahead of the last write are all too early. */
+    public function testTheRestoreWalkSleepsUntilTheExactStopAndItsStreamedWrites(): void
+    {
+        [$server, $manager, $link, $start] = $this->visitServer();
+        $type = $start->agentId;
+        $link->acceptFrame(new WorkerAgentStartedDTO($type, $type));
+        $link->acceptFrame($this->visitRequest($start, 1));
+        $grant = $link->writeOutcome();
+        $link->acceptFrame(new WorkerVisitSettledDTO($type, $grant->claimId, true));
+
+        $loop = new EventLoop();
+        $completed = 0;
+        $switch = $this->createMock(ProtectedModeSwitch::class);
+        $switch->expects(self::once())->method('onRosterStopped')->willReturnCallback(static function () use (&$completed): void {
+            ++$completed;
+        });
+        Hilos::$cluster->registerProtectedMode($switch);
+        new ReflectionProperty(WorkerServer::class, 'protectedModeRosterWork')->setValue(
+            $server, $loop->createReadyWork($server->rosterStepPublic(...)),
+        );
+        try {
+            $round = new VisitRestore(str_repeat('a', 32), null);
+            $this->restoreFreeze($server, $round);
+            self::assertTrue($loop->hasReadyWork());
+            $loop->tick();
+            $stop = WorkerDTO::factoryWorkerDTO($link->sent[1]);
+            self::assertInstanceOf(AgentStopDTO::class, $stop);
+            self::assertFalse($manager->hasAgent($type));
+            self::assertSame(0, $completed);
+            self::assertFalse($loop->hasReadyWork());
+            $link->acceptFrame(WorkerAgentStoppedDTO::forOrder($type, $stop->stopId + 1));
+            $link->acceptFrame(new WorkerAgentStoppedDTO($type));
+            self::assertTrue($link->awaitsStopReport($type));
+            $this->queueOldWrite($manager, static function (bool $applied): void {
+                self::assertTrue($applied);
+            });
+            $link->acceptFrame(WorkerAgentStoppedDTO::forOrder($type, $stop->stopId));
+            self::assertFalse($link->awaitsStopReport($type));
+            self::assertSame(0, $completed);
+            self::assertFalse($loop->hasReadyWork());
+            $this->settleOldWrite();
+            self::assertTrue($loop->hasReadyWork());
+            $loop->tick();
+            self::assertSame(1, $completed);
+            $link->acceptFrame(WorkerAgentStoppedDTO::forOrder($type, $stop->stopId));
+            self::assertFalse($loop->hasReadyWork());
+
+            $this->mountProtectedMode();
+            $server->resumeAgentsForProtectedMode();
+            $loop->tick();
+            self::assertEquals($round, WorkerDTO::factoryWorkerDTO($link->sent[2])->visitRestore);
+        } finally {
+            $loop->close();
+        }
+    }
+
+    /** @param bool $retired Whether the worker had detached and its slot had been reused before the freeze */
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function testAVisitProcessOutlivingItsLinkStillBlocksTheImport(bool $retired): void
+    {
+        Hilos::$cluster = new ClusterContext();
+        Hilos::$env = new EnvAccessor();
+        [$server, $manager, $link] = $this->serverWithWorker();
+        $link->setIsMonopolistic(true);
+        new ReflectionProperty(AbstractClient::class, 'transport')->setValue($link, $this->createStub(SocketTransportInterface::class));
+        $process = $this->createStub(Process::class);
+        $running = true;
+        $process->method('getStatus')->willReturnCallback(static function () use (&$running): array {
+            return [Process::STATUS_RUNNING => $running];
+        });
+        $process->method('hasExited')->willReturnCallback(static function () use (&$running): bool {
+            return !$running;
+        });
+        $process->method('isInFlight')->willReturnCallback(static function () use (&$running): bool {
+            return $running;
+        });
+        $key = WorkerConstants::TYPE_MONOPOLISTIC . WorkerConstants::KEY_SEPARATOR . self::ORIGINAL_WORKER;
+        $slot = [
+            WorkerConstants::FIELD_WORKER_PROCESS => $process,
+            WorkerConstants::FIELD_WORKER_TYPE => WorkerConstants::TYPE_MONOPOLISTIC,
+            WorkerConstants::FIELD_WORKER_INDEX => self::ORIGINAL_WORKER,
+        ];
+        new ReflectionProperty(WorkerServer::class, 'workers')->setValue($server, [$key => $slot]);
+        new ReflectionProperty(WorkerServer::class, 'cachedLogDirectory')->setValue($server, '/tmp');
+        $server->noteWorkerRegistered($link);
+        $type = AnalyticsVisitsAgent::AGENT_TYPE;
+        $server->ensureAgentUp($type, null);
+        $link->acceptFrame(new WorkerAgentStartedDTO($type, $type));
+        self::assertTrue($manager->isAgentStarted($type));
+        $switch = $this->createMock(ProtectedModeSwitch::class);
+        $switch->expects(self::once())->method('onRosterStopped')->willReturnCallback(static function () use (&$running): void {
+            self::assertFalse($running);
+        });
+        Hilos::$cluster->registerProtectedMode($switch);
+        $round = new VisitRestore(str_repeat('d', 32), null);
+        if (!$retired) {
+            $this->restoreFreeze($server, $round);
+            $server->rosterStepPublic();
+            self::assertTrue($link->awaitsStopReport($type));
+        }
+        new ReflectionMethod(WorkerClient::class, 'onClose')->invoke($link);
+        $server->disconnectWorker(self::ORIGINAL_WORKER);
+        self::assertFalse($manager->hasAgent($type));
+        if ($retired) {
+            new ReflectionMethod(WorkerServer::class, 'retireWorker')->invoke($server, $key, $slot);
+            $replacement = $server->addWorker(self::ORIGINAL_WORKER);
+            $replacement->setIsMonopolistic(true);
+            $server->ensureAgentUp($type, null);
+            $replacement->acceptFrame(new WorkerAgentStartedDTO($type, $type));
+            $this->restoreFreeze($server, $round);
+            $server->rosterStepPublic();
+            $stop = WorkerDTO::factoryWorkerDTO($replacement->sent[1]);
+            $replacement->acceptFrame(WorkerAgentStoppedDTO::forOrder($type, $stop->stopId));
+        }
+        $sweep = new ReflectionMethod(WorkerServer::class, 'tickWorkerProcesses');
+        $sweep->invoke($server);
+        $server->rosterStepPublic();
+        $running = false;
+        $sweep->invoke($server);
+        $server->rosterStepPublic();
+        $server->rosterStepPublic();
+    }
+
+    /** @param bool $timeout Whether the deadline or a negative result ends the first installation */
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function testTheFirstDispatchAfterAnInactiveRestartKeepsTheRoundThroughReplacement(bool $timeout): void
+    {
+        $directory = tempnam(sys_get_temp_dir(), 'visit-start');
+        unlink($directory);
+        mkdir($directory);
+        $log = getenv(EnvConstants::DAEMON_LOG_FILE->name);
+        $file = $directory . '/' . ProtectedModeFreezeStore::FILE_NAME;
+        try {
+            putenv(EnvConstants::DAEMON_LOG_FILE->name . '=' . $directory . '/daemon.log');
+            Hilos::$env = new EnvAccessor();
+            Hilos::$cluster = new ClusterContext();
+            new ReflectionProperty(Hilos::class, 'appClass')->setValue(null, StartAfterStopAnalyticsHilos::class);
+            $round = new VisitRestore(str_repeat('d', 32), null);
+            $store = new ProtectedModeFreezeStore();
+            $store->recordVisitRestore(new VisitRestoreMark($round));
+            $store->forget();
+            $original = file_get_contents($file);
+            $this->mountProtectedMode();
+            $master = new StartAfterStopTestDaemonManager();
+            [$server, , $link] = $this->serverWithWorker();
+            $master->registerServer($server);
+            new ReflectionMethod(DaemonManager::class, 'restoreProtectedModeFreeze')->invoke($master);
+            $link->setIsMonopolistic(true);
+            $type = AnalyticsVisitsAgent::AGENT_TYPE;
+            $server->ensureAgentUp($type, null);
+            $start = WorkerDTO::factoryWorkerDTO($link->sent[0]);
+            self::assertEquals($round, $start->visitRestore);
+            self::assertSame(1, $start->startSequence);
+            $link->acceptFrame(new WorkerAgentStartedDTO($type, $type));
+            $link->acceptFrame($this->visitRequest($start, 1));
+            $first = $link->writeOutcome();
+            self::assertSame(DeliveryOutcome::Done, $first->outcome);
+            if ($timeout) {
+                new ReflectionProperty(WorkerClient::class, 'visitDispatch')->getValue($link)->settleBy = $link->pulseNow();
+                $link->onTick();
+            } else {
+                $link->acceptFrame(new WorkerVisitSettledDTO($type, $first->claimId, false));
+            }
+            $link->acceptFrame(WorkerAgentStoppedDTO::forOrder($type, WorkerDTO::factoryWorkerDTO($link->sent[1])->stopId));
+            $server->advancePublic();
+            $next = WorkerDTO::factoryWorkerDTO($link->sent[2]);
+            self::assertSame(2, $next->startSequence);
+            self::assertEquals($round, $next->visitRestore);
+            $link->acceptFrame(new WorkerAgentStartedDTO($type, $type));
+            $link->acceptFrame($this->visitRequest($next, 2));
+            $current = $link->writeOutcome();
+            self::assertSame(DeliveryOutcome::Done, $current->outcome);
+            $pending = new ReflectionProperty(WorkerServer::class, 'visitRestore');
+            $link->acceptFrame(new WorkerVisitSettledDTO($type, $first->claimId, true));
+            self::assertEquals($round, $pending->getValue($server));
+            $link->acceptFrame(new WorkerVisitSettledDTO($type, $current->claimId, true));
+            self::assertNull($pending->getValue($server));
+            self::assertSame($original, file_get_contents($file));
+        } finally {
+            if (is_file($file)) {
+                unlink($file);
+            }
+            rmdir($directory);
+            putenv($log === false ? 'DAEMON_LOG_FILE' : 'DAEMON_LOG_FILE=' . $log);
+        }
+    }
+
+    /** A replay survives failure, a newer round supersedes it and only timely success consumes that round. */
+    public function testVisitRestoreFollowsDispatchUntilAnExactInstallation(): void
+    {
+        [$server, , $link, $start] = $this->visitServer();
+        $type = $start->agentId;
+        $link->acceptFrame(new WorkerAgentStartedDTO($type, $type));
+        $first = new VisitRestore(str_repeat('a', 32), null);
+        $second = new VisitRestore(str_repeat('b', 32), null);
+        $this->restoreFreeze($server, $first);
+        $server->rosterStepPublic();
+        $link->acceptFrame(WorkerAgentStoppedDTO::forOrder($type, WorkerDTO::factoryWorkerDTO($link->sent[1])->stopId));
+        $server->rosterStepPublic();
+        $this->lift($server);
+        $server->rosterStepPublic();
+        $replay = WorkerDTO::factoryWorkerDTO($link->sent[2]);
+        self::assertEquals($first, $replay->visitRestore);
+        $link->acceptFrame(new WorkerAgentStartedDTO($type, $type));
+        $link->acceptFrame($this->visitRequest($replay, 1));
+        $late = $link->writeOutcome();
+        self::assertSame(DeliveryOutcome::Done, $late->outcome);
+        new ReflectionProperty(WorkerClient::class, 'visitDispatch')->getValue($link)->settleBy = $link->pulseNow();
+        $link->acceptFrame(new WorkerVisitSettledDTO($type, $late->claimId, true));
+        $link->acceptFrame(WorkerAgentStoppedDTO::forOrder($type, WorkerDTO::factoryWorkerDTO($link->sent[3])->stopId));
+        $server->advancePublic();
+        $replacement = WorkerDTO::factoryWorkerDTO($link->sent[4]);
+        self::assertEquals($first, $replacement->visitRestore);
+        $link->acceptFrame(new WorkerAgentStartedDTO($type, $type));
+        $link->acceptFrame($this->visitRequest($replacement, 2));
+        $old = $link->writeOutcome();
+        self::assertSame(DeliveryOutcome::Done, $old->outcome);
+        $this->restoreFreeze($server, $second);
+        $link->acceptFrame(new WorkerVisitSettledDTO($type, $old->claimId, true));
+        $server->rosterStepPublic();
+        $link->acceptFrame(WorkerAgentStoppedDTO::forOrder($type, WorkerDTO::factoryWorkerDTO($link->sent[5])->stopId));
+        $server->rosterStepPublic();
+        $this->lift($server);
+        $server->rosterStepPublic();
+        $next = WorkerDTO::factoryWorkerDTO($link->sent[6]);
+        self::assertEquals($second, $next->visitRestore);
+        $link->acceptFrame(new WorkerAgentStartedDTO($type, $type));
+        $link->acceptFrame($this->visitRequest($next, 3));
+        $current = $link->writeOutcome();
+        self::assertSame(DeliveryOutcome::Done, $current->outcome);
+        $link->acceptFrame(new WorkerVisitSettledDTO($type, $old->claimId, true));
+        $link->acceptFrame(new WorkerVisitSettledDTO($type, $current->claimId, true));
+        $this->mountProtectedMode();
+        $this->close($server);
+        $server->rosterStepPublic();
+        $link->acceptFrame(WorkerAgentStoppedDTO::forOrder($type, WorkerDTO::factoryWorkerDTO($link->sent[7])->stopId));
+        $this->lift($server);
+        $server->rosterStepPublic();
+        $ordinary = WorkerDTO::factoryWorkerDTO($link->sent[8]);
+        self::assertNull($ordinary->visitRestore);
+        self::assertSame($start->masterStart, $ordinary->masterStart);
+        self::assertSame(5, $ordinary->startSequence);
+    }
+
+    /**
+     * @param StartAfterStopTestWorkerServer $server Node receiving the freeze
+     * @param VisitRestore $round Exact attempt and generation
+     */
+    private function restoreFreeze(StartAfterStopTestWorkerServer $server, VisitRestore $round): void
+    {
+        $this->mountProtectedMode();
+        RtSyncApplicator::applyUpdated(new RtSyncUpdatedSignalData(
+            ProtectedModeRuntime::RT_ITEM, ProtectedModeRuntime::ID, [
+                ProtectedModeRuntime::phase => ProtectedModeRuntime::PHASE_ACTIVATING,
+                ProtectedModeRuntime::entryMode => ProtectedModeRuntime::ENTRY_MODE_FREEZE,
+                ProtectedModeRuntime::operation => BackupAgent::RESTORE_OPERATION,
+                ProtectedModeRuntime::initiatorAgentType => BackupAgent::AGENT_TYPE,
+                ProtectedModeRuntime::freezeAttemptId => $round->freezeAttemptId,
+                ProtectedModeRuntime::freezeId => $round->freezeId,
+            ],
+        ), false);
+        $server->stopAgentsForProtectedMode(BackupAgent::AGENT_TYPE, null);
+    }
+
+    /** A positive decision queued before the full freeze must change at its actual IPC turn. */
+    public function testFreezeRevokesAnUnwrittenVisitOutcome(): void
+    {
+        [$server, , $link, $start] = $this->visitServer();
+        $this->mountProtectedMode();
+        $link->acceptFrame(new WorkerAgentStartedDTO($start->agentId, $start->agentId));
+        $link->acceptFrame($this->visitRequest($start, 1));
+        self::assertSame(DeliveryOutcome::Done, $link->peekOutcome()->outcome);
+        $this->close($server);
+        $this->lift($server);
+        self::assertSame(DeliveryOutcome::Unknown, $link->writeOutcome()->outcome);
+        self::assertSame([], $link->stoppedAgents);
+    }
+
+    /**
+     * @param ?VisitRestore $round Restore completed before taking a seat
+     * @return array{StartAfterStopTestWorkerServer, StartAfterStopTestAgentManagerDaemon, StartAfterStopTestWorkerClient, AgentStartDTO} Dispatch
+     */
+    private function visitServer(?VisitRestore $round = null): array
+    {
+        Hilos::$cluster = new ClusterContext();
+        Hilos::$env ??= new EnvAccessor();
+        self::assertFalse(Hilos::$cluster->isEnabled());
+        [$server, $manager, $link] = $this->serverWithWorker();
+        $link->setIsMonopolistic(true);
+        if ($round !== null) {
+            $this->restoreFreeze($server, $round);
+            $server->rosterStepPublic();
+            $this->lift($server);
+            $server->rosterStepPublic();
+        }
+        $server->ensureAgentUp(AnalyticsVisitsAgent::AGENT_TYPE, null);
+        self::assertCount(1, $link->sent);
+        $start = WorkerDTO::factoryWorkerDTO($link->sent[0]);
+        self::assertInstanceOf(AgentStartDTO::class, $start);
+        self::assertSame(AnalyticsVisitsAgent::AGENT_TYPE, $start->agentId);
+        return [$server, $manager, $link, $start];
+    }
+
+    /**
+     * @param AgentStartDTO $start Original dispatch
+     * @param int $number Attempt number
+     * @param bool $expired Whether the request reached its deadline
+     * @return WorkerVisitClaimDTO Serialized through the same link as the startup report
+     */
+    private function visitRequest(AgentStartDTO $start, int $number, bool $expired = false): WorkerVisitClaimDTO
+    {
+        return new WorkerVisitClaimDTO(
+            new VisitClaimData(
+                $start->agentId, $start->masterStart, $start->startSequence, str_repeat((string)$number, 32), $start->placementId, false,
+            ),
+            $number, TimeHelper::nowMs() + ($expired ? 0 : 5000),
+        );
+    }
+
+    /** Restarting the same placement on another link advances the master's number once. */
+    public function testPlacementAndDispatchNumberReachEachNewInstanceBeforeItsStartHook(): void
+    {
+        [$server, $manager, $original, $placement, , $order] = $this->managedAgent();
+        $worker = $this->receivingWorker($original);
+        self::assertCount(1, $original->sent);
+        $first = WorkerDTO::factoryWorkerDTO($original->sent[0]);
+        self::assertInstanceOf(AgentStartDTO::class, $first);
+        self::assertTrue($order->equals($first->placementId));
+        self::assertSame(1, $first->startSequence);
+        $agent = $worker->start($first);
+        self::assertSame([[$first->placementId, 1]], $agent->starts);
+        self::assertTrue($manager->isAgentStarted(self::AGENT_TYPE));
+
+        $repeat = new AgentStartDTO(self::AGENT_TYPE, placementId: new PlacementId('leader', 7, 9), startSequence: 11);
+        self::assertSame($agent, $worker->start($repeat));
+        self::assertSame([[$first->placementId, 1]], $agent->bindings);
+        self::assertSame([[$first->placementId, 1]], $agent->starts);
+
+        $roster = $this->createStub(LiveConnectionRoster::class);
+        $roster->method('liveAcceptKeys')->willReturn(['still-open']);
+        $server->setLiveConnectionRoster($roster);
+        $placement->beginInPlaceRestart(self::AGENT_TYPE, null);
+        $server->restartAgentHere(self::AGENT_TYPE, null, true);
+        $other = $server->addWorker(self::OTHER_WORKER);
+        $server->advancePublic();
+        self::assertTrue($server->isAgentAwaitingStopReport(self::AGENT_TYPE));
+        self::assertCount(2, $original->sent);
+        self::assertInstanceOf(AgentStopDTO::class, WorkerDTO::factoryWorkerDTO($original->sent[1]));
+        self::assertSame([], $other->sent);
+
+        $server->disconnectWorker(self::ORIGINAL_WORKER);
+        $server->advancePublic();
+        self::assertCount(1, $other->sent);
+        $next = WorkerDTO::factoryWorkerDTO($other->sent[0]);
+        self::assertInstanceOf(AgentStartDTO::class, $next);
+        self::assertSame(['still-open'], $next->liveAcceptKeys);
+        self::assertTrue($order->equals($next->placementId));
+        self::assertSame(2, $next->startSequence);
+        $replacement = $this->receivingWorker($other)->start($next);
+        self::assertNotSame($agent, $replacement);
+        self::assertSame([[$next->placementId, 2]], $replacement->starts);
+        self::assertTrue($manager->isAgentStarted(self::AGENT_TYPE));
+        self::assertSame(self::OTHER_WORKER, $manager->getAgentWorkerId(self::AGENT_TYPE));
+    }
+
+    /** A missing field and a field sent as null have different meanings on this link. */
+    public function testOlderStartsAndIndependentOptionalFieldsRoundTripButInvalidValuesAreRefused(): void
+    {
+        $early = [WorkerDTO::TYPE => AgentStartDTO::MESSAGE_TYPE, AgentConstants::FIELD_AGENT_ID => self::AGENT_TYPE];
+        $canonical = $early + [AgentConstants::FIELD_LIVE_ACCEPT_KEYS => []];
+        self::assertSame($canonical, AgentStartDTO::fromArray($early)->toArray());
+        self::assertSame($canonical, AgentStartDTO::fromArray($early + [AgentConstants::FIELD_LIVE_ACCEPT_KEYS => null])->toArray());
+
+        $old = $early + [AgentConstants::FIELD_LIVE_ACCEPT_KEYS => ['open']];
+        self::assertSame($old, AgentStartDTO::fromArray($early + [AgentConstants::FIELD_LIVE_ACCEPT_KEYS => [null, '', 'open']])->toArray());
+        $order = ['leaderNodeId' => 'placing-node', 'term' => 0, 'sequence' => 5];
+        foreach ([[], ['placementId' => $order], ['startSequence' => 8], ['placementId' => $order, 'startSequence' => 8]] as $fields) {
+            $start = WorkerDTO::factoryWorkerDTO(json_encode($old + $fields, JSON_THROW_ON_ERROR));
+            self::assertInstanceOf(AgentStartDTO::class, $start);
+            self::assertSame($old + $fields, $start->toArray());
+            self::assertEquals($start, AgentStartDTO::fromArray($start->toArray()));
+            $worker = new StartAfterStopTestWorker(self::ORIGINAL_WORKER, $this->createStub(WorkerDaemonClient::class));
+            self::assertSame([[$start->placementId, $start->startSequence]], $worker->start($start)->starts);
+        }
+
+        foreach ([
+            AgentConstants::FIELD_LIVE_ACCEPT_KEYS => ['open'],
+            'placementId' => [null, 'placing-node', [], ['term' => -1] + $order, ['sequence' => 0] + $order, ['leaderNodeId' => ' '] + $order],
+            'startSequence' => [null, '8', 1.5, false, 0, -1],
+        ] as $key => $mistakes) {
+            foreach ($mistakes as $value) {
+                $json = json_encode([$key => $value] + $old, JSON_THROW_ON_ERROR);
+                try {
+                    WorkerDTO::factoryWorkerDTO($json);
+                    self::fail('Accepted malformed start ' . $json);
+                } catch (InvalidFormatException $failure) {
+                    self::assertNotSame('', $failure->getMessage());
+                }
+            }
+        }
     }
 
     public function testRestartRefusesWhenTheOldRosterRecordCannotBeStopped(): void
@@ -1169,6 +2044,23 @@ final class WorkerServerStartAfterStopTest extends TestCase
     }
 
     /**
+     * @param StartAfterStopTestWorkerClient $link Selected IPC on the master
+     * @return StartAfterStopTestWorker Worker returning its start report to the same link
+     */
+    private function receivingWorker(StartAfterStopTestWorkerClient $link): StartAfterStopTestWorker
+    {
+        $client = $this->createStub(WorkerDaemonClient::class);
+        $client->method('isConnected')->willReturn(true);
+        $client->method('send')->willReturnCallback(static function (WorkerDTO|array $frame) use ($link): void {
+            $line = WorkerDaemonClient::encodeLine($frame);
+            if (WorkerDTO::factoryWorkerDTO($line) instanceof WorkerAgentStartedDTO) {
+                new ReflectionMethod(WorkerClient::class, 'processMessage')->invoke($link, $line);
+            }
+        });
+        return new StartAfterStopTestWorker($link->getWorkerIndex(), $client);
+    }
+
+    /**
      * @param StartAfterStopTestWorkerServer $server Real owner of both replay waits
      * @param StartAfterStopTestWorkerClient $worker Worker whose earlier stop was still pending
      */
@@ -1404,6 +2296,9 @@ final class StartAfterStopTestWorkerServer extends WorkerServer
 
 final class StartAfterStopTestWorkerClient extends WorkerClient
 {
+    /** @var list<string> Serialized frames after the link's ordering queue */
+    public array $sent = [];
+
     /** @var list<string> Agent types this worker was told to start */
     public array $startedAgentTypes = [];
 
@@ -1416,21 +2311,35 @@ final class StartAfterStopTestWorkerClient extends WorkerClient
     /** @var ?Closure(string, ?string): void Observation at the actual send, after recording its identity */
     public ?Closure $onAgentStart = null;
 
+    public ?float $now = null;
+
+    /** @return float Controlled monotonic receipt time during leadership handover */
+    public function pulseNow(): float
+    {
+        return $this->now ?? parent::pulseNow();
+    }
+
     /**
      * @param string $agentType Agent type actually sent to this worker
      * @param ?string $agentIndex Instance actually sent, or null for the singleton
-     * @param list<string> $liveAcceptKeys Unused browser roster
+     * @param list<string> $liveAcceptKeys Browser roster passed to the link
+     * @param ?PlacementId $placementId Managed order passed to the link
+     * @param ?int $startSequence Master dispatch number passed to the link
+     * @param ?string $masterStart Launch label for visits
+     * @param ?VisitRestore $visitRestore Pending restore round
      */
     public function sendAgentStart(
         string $agentType,
         ?string $agentIndex = null,
         array $liveAcceptKeys = [],
         ?PlacementId $placementId = null,
-    ): void
-    {
+        ?int $startSequence = null,
+        ?string $masterStart = null,
+        ?VisitRestore $visitRestore = null,
+    ): void {
         $this->startedAgentTypes[] = $agentType;
         $this->startedAgents[] = [$agentType, $agentIndex];
-        parent::sendAgentStart($agentType, $agentIndex, $liveAcceptKeys, $placementId);
+        parent::sendAgentStart($agentType, $agentIndex, $liveAcceptKeys, $placementId, $startSequence, $masterStart, $visitRestore);
         $this->onAgentStart?->__invoke($agentType, $agentIndex);
     }
 
@@ -1447,8 +2356,31 @@ final class StartAfterStopTestWorkerClient extends WorkerClient
         parent::sendAgentStop($agentType, $agentIndex, $keepPageMirrors);
     }
 
+    /** @param string $message Complete IPC frame without the line delimiter */
     public function send(string $message): void
     {
+        $this->sent[] = $message;
+    }
+
+    /** @param WorkerDTO $frame Report on this link */
+    public function acceptFrame(WorkerDTO $frame): void
+    {
+        new ReflectionMethod(WorkerClient::class, 'processMessage')->invoke($this, $frame->toJson());
+    }
+
+    /** @return VisitClaimOutcomeDTO Original queued answer, before any first byte */
+    public function peekOutcome(): VisitClaimOutcomeDTO
+    {
+        return WorkerDTO::factoryWorkerDTO($this->writeBuffer);
+    }
+
+    /** @return VisitClaimOutcomeDTO Answer actually accepted by the IPC writer */
+    public function writeOutcome(): VisitClaimOutcomeDTO
+    {
+        $line = $this->bytesToWrite();
+        $this->onTransportWrite(strlen($line), 0);
+        $this->consumeWrittenBytes(strlen($line));
+        return WorkerDTO::factoryWorkerDTO($line);
     }
 
     public function reportStarted(): void
@@ -1492,6 +2424,9 @@ final class StartAfterStopTestAgentManagerDaemon extends AgentManagerDaemon
      */
     protected function createAgentDaemon(string $agentType, ?string $agentIndex): AgentDaemonInterface
     {
+        if ($agentType === AnalyticsVisitsAgent::AGENT_TYPE) {
+            return TopologyAgentFactory::createDaemon(StartAfterStopTestHilos::class, $agentType, $agentIndex);
+        }
         return new StartAfterStopTestAgentDaemon($agentIndex);
     }
 }
@@ -1519,8 +2454,103 @@ final class StartAfterStopTestAgentDaemon extends AbstractAgentDaemon
 abstract class StartAfterStopTestHilos extends Hilos
 {
     public const array AGENTS = [
-        StartAfterStopTestAgentDaemon::AGENT_TYPE => [AgentRegistryKey::PLACEMENT => AgentPlacement::POLICY],
+        AnalyticsVisitsAgent::AGENT_TYPE => [
+            AgentRegistryKey::SCOPE => AgentScope::CLUSTER,
+            AgentRegistryKey::PLACEMENT => AgentPlacement::POLICY,
+            AgentRegistryKey::WORKER => AnalyticsVisitsAgent::class,
+            AgentRegistryKey::DAEMON => AnalyticsVisitsAgentDaemon::class,
+        ],
+        StartAfterStopTestAgentDaemon::AGENT_TYPE => [
+            AgentRegistryKey::PLACEMENT => AgentPlacement::POLICY,
+            AgentRegistryKey::WORKER => StartAfterStopTestAgent::class,
+        ],
     ];
+}
+
+/** The declared feature makes a saved restore relevant to the master at bootstrap. */
+abstract class StartAfterStopAnalyticsHilos extends StartAfterStopTestHilos
+{
+    protected const array FEATURES = [HilosFeature::ANALYTICS];
+}
+
+final class StartAfterStopTestWorker extends WorkerManager
+{
+    /**
+     * @param int $index Slot chosen by the master
+     * @param WorkerDaemonClient $client Return path for the worker's reports
+     */
+    public function __construct(int $index, WorkerDaemonClient $client)
+    {
+        parent::__construct($index);
+        $this->daemonClient = $client;
+    }
+
+    /**
+     * @param AgentStartDTO $frame Start received on this link
+     * @return StartAfterStopTestAgent Instance retained by the worker
+     */
+    public function start(AgentStartDTO $frame): StartAfterStopTestAgent
+    {
+        ExecutionContext::run(new ExecutionFrame(), fn () => $this->handleDaemonMessage($frame));
+        return $this->agentManager->getAgent($frame->agentId);
+    }
+
+    /** @return SignalRouter Worker-local signal queue */
+    protected function createSignalRouter(): SignalRouter
+    {
+        return new SignalRouter();
+    }
+
+    /** @return AgentManager Factory using the test application's registry */
+    protected function createAgentManager(): AgentManager
+    {
+        return new class extends AgentManager {
+            /**
+             * @param string $agentType Registered worker type
+             * @param ?string $agentIndex Instance index
+             * @return AgentInterface Fresh instance for this start
+             */
+            protected function createAgent(string $agentType, ?string $agentIndex): AgentInterface
+            {
+                return TopologyAgentFactory::createWorker(StartAfterStopTestHilos::class, $agentType, $agentIndex);
+            }
+        };
+    }
+}
+
+final class StartAfterStopTestAgent extends AbstractAgent implements PlacementAware
+{
+    public const string AGENT_TYPE = StartAfterStopTestAgentDaemon::AGENT_TYPE;
+
+    /** @var list<array{?PlacementId, ?int}> Orders supplied to this instance */
+    public array $bindings = [];
+
+    /** @var list<array{?PlacementId, ?int}|null> Last binding visible at each hook entry */
+    public array $starts = [];
+
+    /**
+     * @param ?PlacementId $placementId Order read from the start
+     * @param ?int $startSequence Dispatch number on that order
+     * @param ?string $masterStart Launch label for visits
+     * @param ?VisitRestore $visitRestore Pending restore round
+     */
+    public function bindPlacement(
+        ?PlacementId $placementId, ?int $startSequence, ?string $masterStart = null, ?VisitRestore $visitRestore = null,
+    ): void
+    {
+        $this->bindings[] = [$placementId, $startSequence];
+    }
+
+    /** Record what the hook can see before a duplicate start arrives. */
+    public function onStart(): void
+    {
+        $this->starts[] = array_last($this->bindings);
+    }
+
+    /** This fixture holds no resources. */
+    public function onStop(): void
+    {
+    }
 }
 
 final class StartAfterStopTestDaemonManager extends DaemonManager

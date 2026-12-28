@@ -51,6 +51,8 @@ use Demo\Polls\Pages\Hilos\Analytics\PeoplePage;
 use Demo\Polls\Pages\Hilos\Analytics\PersonPage;
 use Hilos\Core\Analytics\AnalyticsJournalAgent;
 use Hilos\Core\Analytics\AnalyticsJournalAgentDaemon;
+use Hilos\Core\Analytics\AnalyticsVisitsAgent;
+use Hilos\Core\Analytics\AnalyticsVisitsAgentDaemon;
 use Hilos\Core\Analytics\AnalyticsWriterAgent;
 use Hilos\Core\Analytics\AnalyticsWriterAgentDaemon;
 use Hilos\Core\Analytics\DTO\AnalyticsJournalAppendSignalData;
@@ -1419,6 +1421,22 @@ final class PollsTopologyRegistryTest extends TestCase
         }
     }
 
+    public function testVisitsRunInOnePolicyPlacedWorker(): void
+    {
+        $type = HilosAgentType::HILOS_ANALYTICS_VISITS;
+        self::assertSame([
+            AgentRegistryKey::WORKER => AnalyticsVisitsAgent::class,
+            AgentRegistryKey::DAEMON => AnalyticsVisitsAgentDaemon::class,
+            AgentRegistryKey::SCOPE => AgentScope::CLUSTER,
+            AgentRegistryKey::PLACEMENT => AgentPlacement::POLICY,
+        ], Hilos::AGENTS[$type]);
+        self::assertInstanceOf(AnalyticsVisitsAgent::class, TopologyAgentFactory::createWorker(Hilos::class, $type, null));
+        $daemon = TopologyAgentFactory::createDaemon(Hilos::class, $type, null);
+        self::assertInstanceOf(AnalyticsVisitsAgentDaemon::class, $daemon);
+        self::assertTrue($daemon->requiresMonopolisticProcess());
+        self::assertSame($type, Hilos::getAgentSignalRoutes()[HilosSignalConstants::ANALYTICS_VISITS_CHANGED]);
+    }
+
     /** Every registered agent type in declaration order. */
     public function testAgentRegistryContainsExactlyTheExpectedTypes(): void
     {
@@ -1443,6 +1461,7 @@ final class PollsTopologyRegistryTest extends TestCase
             HilosAgentType::HILOS_ANALYTICS,
             HilosAgentType::HILOS_ANALYTICS_JOURNAL,
             HilosAgentType::HILOS_ANALYTICS_WRITER,
+            HilosAgentType::HILOS_ANALYTICS_VISITS,
             HilosAgentType::HILOS_DAEMON,
             HilosAgentType::HILOS_LOGS,
             HilosAgentType::HILOS_LEGAL,

@@ -583,8 +583,8 @@ final class ClusterProtectedModeTest extends TestCase
                 $freeze->withFreezeAttemptId(null),
                 $target->entryMode,
                 $target->phase,
-                new FreezeWindow([], [], null),
             ));
+            self::assertNull($view->freezeAttemptId);
 
             $this->executor->calls = [];
             $this->mesh->disconnect($held);

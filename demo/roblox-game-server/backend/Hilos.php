@@ -133,6 +133,8 @@ use Hilos\Core\Browser\Context\BrowserContext;
 use Hilos\Core\CLI\Commands\TestOnlyCommand;
 use Hilos\Core\Analytics\AnalyticsJournalAgent;
 use Hilos\Core\Analytics\AnalyticsJournalAgentDaemon;
+use Hilos\Core\Analytics\AnalyticsVisitsAgent;
+use Hilos\Core\Analytics\AnalyticsVisitsAgentDaemon;
 use Hilos\Core\Analytics\AnalyticsWriterAgent;
 use Hilos\Core\Analytics\AnalyticsWriterAgentDaemon;
 use Hilos\Core\Feature\HilosFeature;
@@ -389,6 +391,12 @@ class Hilos extends HilosFacade
         AnalyticsWriterAgent::AGENT_TYPE => [
             AgentRegistryKey::WORKER => AnalyticsWriterAgent::class,
             AgentRegistryKey::DAEMON => AnalyticsWriterAgentDaemon::class,
+            AgentRegistryKey::PLACEMENT => AgentPlacement::POLICY,
+        ],
+        AnalyticsVisitsAgent::AGENT_TYPE => [
+            AgentRegistryKey::WORKER => AnalyticsVisitsAgent::class,
+            AgentRegistryKey::DAEMON => AnalyticsVisitsAgentDaemon::class,
+            AgentRegistryKey::SCOPE => AgentScope::CLUSTER,
             AgentRegistryKey::PLACEMENT => AgentPlacement::POLICY,
         ],
         DemoHilosDaemonAgent::AGENT_TYPE => [

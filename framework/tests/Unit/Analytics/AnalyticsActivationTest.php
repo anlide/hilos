@@ -7,6 +7,7 @@ namespace Hilos\Tests\Unit\Analytics;
 use Hilos\Constants\CliCommands;
 use Hilos\Constants\CommandConstants;
 use Hilos\Constants\HilosAgentType;
+use Hilos\Constants\HilosSignalConstants;
 use Hilos\Core\Agent\Config\AgentRegistryKey;
 use Hilos\Core\Agent\Exception\InvalidCommandPayloadException;
 use Hilos\Core\Agent\Hilos\AbstractHilosAnalyticsAgent;
@@ -14,6 +15,8 @@ use Hilos\Core\Analytics\AnalyticsCollector;
 use Hilos\Core\Analytics\AnalyticsCommandConstants;
 use Hilos\Core\Analytics\AnalyticsSectionReader;
 use Hilos\Core\Analytics\AnalyticsSettingsCatalog;
+use Hilos\Core\Analytics\AnalyticsVisitsAgent;
+use Hilos\Core\Analytics\AnalyticsVisitsAgentDaemon;
 use Hilos\Core\Analytics\DTO\AnalyticsSessionlessRequestCommandData;
 use Hilos\Core\Analytics\DTO\AnalyticsSettingChangesCommandData;
 use Hilos\Core\Exception\InvalidFormatException;
@@ -22,6 +25,8 @@ use Hilos\Core\Feature\Exception\IncompleteFeatureActivationException;
 use Hilos\Core\Feature\FeatureRegistry;
 use Hilos\Core\Feature\HilosFeature;
 use Hilos\Core\Router\SignalRouter;
+use Hilos\Core\TruthSource\TruthSourceOperation;
+use Hilos\Database\Context\HilosDbContext;
 use Hilos\Fs\Context\FsContext;
 use Hilos\Fs\DirectoryScope;
 use Hilos\Hilos;
@@ -42,7 +47,7 @@ use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 
 /**
- * Turning analytics on: the feature owes the section and both journal agents,
+ * Turning analytics on requires the section, the journal and both writers,
  * and the start refuses missing journal storage or privacy declaration.
  */
 final class AnalyticsActivationTest extends TestCase
@@ -66,7 +71,7 @@ final class AnalyticsActivationTest extends TestCase
 
         self::assertSame(
             [HilosAgentType::HILOS_ANALYTICS, HilosAgentType::HILOS_ANALYTICS_JOURNAL,
-                HilosAgentType::HILOS_ANALYTICS_WRITER],
+                HilosAgentType::HILOS_ANALYTICS_WRITER, HilosAgentType::HILOS_ANALYTICS_VISITS],
             $requirements->requiredAgents,
         );
         self::assertSame([AbstractHilosAnalyticsPage::class], $requirements->requiredPages);
@@ -84,6 +89,44 @@ final class AnalyticsActivationTest extends TestCase
         $this->expectException(IncompleteFeatureActivationException::class);
         $this->expectExceptionMessage('agent ' . HilosAgentType::HILOS_ANALYTICS . ' is not registered in AGENTS');
         AnalyticsActivationHilos::validateFeatureActivation();
+    }
+
+    public function testAnalyticsRequiresTheVisitWriter(): void
+    {
+        $this->expectException(IncompleteFeatureActivationException::class);
+        $this->expectExceptionMessage('agent hilos_analytics_visits is not registered in AGENTS');
+        AnalyticsActivationHilos::validateFeatureActivation();
+    }
+
+    /** The active facade controls mounting and delivery independently of the installed schema. */
+    public function testWithoutAnalyticsTheVisitCollectionsAndRoutesAreAbsentAndTheWriterIsRefused(): void
+    {
+        Hilos::initBrowser();
+        self::assertFalse(Hilos::hasFeature(HilosFeature::ANALYTICS));
+        $db = new class extends HilosDbContext {};
+        $db->configure();
+        $mounted = array_map(static fn (string $class): string => $class::COLLECTION_KEY, $db->getObjectCollectionClasses());
+        self::assertSame([
+            HilosDbContext::analyticsVisitHeads,
+            HilosDbContext::analyticsVisitSnapshots,
+            HilosDbContext::analyticsVisitRecords,
+            HilosDbContext::analyticsVisitEvents,
+            HilosDbContext::analyticsVisitAnchors,
+            HilosDbContext::analyticsVisitHolds,
+        ], array_keys(AnalyticsVisitsAgent::OWNS_DB));
+        self::assertSame(
+            [TruthSourceOperation::Add, TruthSourceOperation::Remove],
+            AnalyticsVisitsAgent::OWNS_DB[HilosDbContext::analyticsVisitHolds],
+        );
+        foreach (array_keys(AnalyticsVisitsAgent::OWNS_DB) as $key) {
+            self::assertNotContains($key, $mounted);
+        }
+        self::assertArrayNotHasKey(HilosAgentType::HILOS_ANALYTICS_VISITS, Hilos::AGENTS);
+        self::assertArrayNotHasKey(HilosSignalConstants::ANALYTICS_VISITS_CHANGED, Hilos::getAgentSignalRoutes());
+        self::assertArrayNotHasKey(HilosSignalConstants::ANALYTICS_VISITS_RESTORE_CHECKED, Hilos::getAgentSignalRoutes());
+        $this->expectException(IncompleteFeatureActivationException::class);
+        $this->expectExceptionMessage('AGENTS registers hilos_analytics_visits but HilosFeature::ANALYTICS is not declared in FEATURES');
+        AnalyticsVisitsOnlyHilos::validateFeatureActivation();
     }
 
     /** @throws IncompleteFeatureActivationException When an undeclared section page is registered */
@@ -449,6 +492,17 @@ abstract class AnalyticsActivationHilos extends Hilos
     {
         static::refuseAnalyticsWithoutPrivacyDeclaration();
     }
+}
+
+/** A visit writer alone cannot activate analytics. */
+abstract class AnalyticsVisitsOnlyHilos extends Hilos
+{
+    public const array AGENTS = [
+        AnalyticsVisitsAgent::AGENT_TYPE => [
+            AgentRegistryKey::WORKER => AnalyticsVisitsAgent::class,
+            AgentRegistryKey::DAEMON => AnalyticsVisitsAgentDaemon::class,
+        ],
+    ];
 }
 
 /** Minimal section page registered in the wrong feature state. */

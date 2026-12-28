@@ -49,6 +49,20 @@ final class AnalyticsPresenceCalculatorTest extends TestCase
         );
     }
 
+    /** The live tab spans later proof, the unknown tab stops at its own last presence. */
+    public function testCombinedPartKeepsTheProofOfEachOpening(): void
+    {
+        $timeline = (new AnalyticsPresenceCalculator())->calculate(
+            self::SESSION_ID, null,
+            self::closed(4, 20, 30), self::unknown(3, 0, 12), self::unopened(1, 10), self::live(2, 0, 5),
+        );
+        $parts = iterator_to_array(iterator_to_array($timeline)[0]);
+        self::assertCount(1, $parts);
+        self::assertSame([2, 3, 4], array_column($parts[0]->segments, 'connectionId'));
+        self::assertSame([0, 0, 20], array_column($parts[0]->segments, 'startedTs'));
+        self::assertSame([30, 12, 30], array_column($parts[0]->segments, 'lastPresentTs'));
+    }
+
     public function testOverlappingNestedAndTouchingConnectionsAreOnePart(): void
     {
         $nine = self::MIDNIGHT + 540 * self::MINUTE;

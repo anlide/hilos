@@ -7,10 +7,20 @@ namespace Demo\OnlineTesting\Tests\Integration;
 use Demo\OnlineTesting\Agents\OnlineTestingAgent;
 use Demo\OnlineTesting\Hilos;
 use Demo\OnlineTesting\Runtime\View\Context\OnlineTestingRtContext;
+use Hilos\Auth\Session\DTO\SessionRebindSignalData;
+use Hilos\Auth\Session\DTO\SessionStateSignalData;
+use Hilos\Constants\CliCommands;
+use Hilos\Constants\EnvConstants;
+use Hilos\Constants\HilosSignalConstants;
+use Hilos\Constants\HttpConstants;
 use Hilos\Core\Http\RequestQueryParams;
+use Hilos\Core\Router\AgentSignalData;
+use Hilos\Core\Router\DTO\SignalDTO;
 use Hilos\Core\Router\SignalRouter;
 use Hilos\Core\TruthSource\TruthSourceKeys;
 use Hilos\HilosException;
+use Hilos\I18n\I18nTestCommandConstants;
+use Hilos\Socket\Command\DTO\CommandRequestDTO;
 use Hilos\Socket\WebSocket\DTO\WebSocketHandshakeSignalDTO;
 use Hilos\TruthSource\RtTruthSourceRegistry;
 use Hilos\Utils\Helpers\RandomHelper;
@@ -104,6 +114,102 @@ final class OnlineTestingAgentHandshakeTest extends IntegrationTestCase
         self::assertNotNull($response);
         self::assertSame((int)$admin->id, $response->selfId);
         self::assertSame($admin->name, $response->selfName);
+    }
+
+    /** A sign-in overtakes the first frame of a third tab while its neighbor already has a guest row. */
+    public function testTheFirstFrameOnTheOldTokenLeavesTheConnectingTabForItsGuestAnswer(): void
+    {
+        $initiator = 'sign-in-tab';
+        $neighbor = 'registered-tab';
+        $connecting = 'connecting-tab';
+        $token = RandomHelper::hex(16);
+        $this->handshake($token, $initiator);
+        $this->handshake($token, $neighbor);
+        $neighborRow = Hilos::$rt->connections[$neighbor];
+        self::assertNotNull($neighborRow);
+        $sessionId = $neighborRow->sessionId;
+        self::assertNotNull($sessionId);
+        $before = $neighborRow->toArray();
+        $userId = (int)Hilos::$db->users->actions->registerAdmin()->id;
+        $library = $this->sessionsLibrary();
+        $this->underAgent($library, static fn () => $library->onSignalCommand(
+            new CommandRequestDTO('connecting-country', CliCommands::I18N_TEST_CONNECTION_COUNTRY, [
+                I18nTestCommandConstants::FIELD_COUNTRY => 'UA',
+            ]),
+            '', '',
+        ));
+        $this->drainSignals();
+        $handshake = new WebSocketHandshakeSignalDTO(
+            headers: [HttpConstants::HEADER_ACCEPT_LANGUAGE => 'uk-UA,uk;q=0.9', HttpConstants::HEADER_ORIGIN => 'https://de.example.org'],
+            acceptKey: $connecting,
+            cookies: [],
+            clientIp: '127.0.0.1',
+            sessionToken: $token,
+        );
+        $this->underAgent($library, static fn () => $library->onSignalHandshake($handshake, '', ''));
+        $opening = $this->takeSessionFrames();
+        self::assertCount(1, $opening);
+        $first = $opening[0]->data->data;
+        self::assertSame([[$connecting], $sessionId, null, $token], [$first->acceptKeys, $first->sessionId, $first->userId, $first->sessionToken]);
+        self::assertNull(Hilos::$rt->connections[$connecting]);
+
+        $this->underAgent($library, static fn () => $library->onSignalAgent(
+            new AgentSignalData(new SessionRebindSignalData($token, $userId, initiatorAcceptKey: $initiator)),
+            '', HilosSignalConstants::HILOS_SESSION_REBIND,
+        ));
+        $signIn = $this->takeSessionFrames();
+        self::assertCount(2, $signIn);
+        $bound = $signIn[0]->data->data;
+        $guest = $signIn[1]->data->data;
+        self::assertNotNull($bound->rotationTicket);
+        $hosts = EnvConstants::HILOS_LANGUAGE_HOSTS->name;
+        $mainHost = EnvConstants::HILOS_LANGUAGE_MAIN_HOST->name;
+        $previousHosts = getenv($hosts);
+        $previousMainHost = getenv($mainHost);
+        putenv($hosts . '=de=de.example.org');
+        putenv($mainHost . '=example.org');
+        try {
+            self::assertSame([$initiator], $bound->acceptKeys);
+            self::assertNotSame($token, $bound->sessionToken);
+            self::assertTrue(Hilos::$db->sessions->matchesStoredIdentity($sessionId, $userId, $bound->sessionToken));
+            self::assertSame([[$connecting], null, null, $token], [$guest->acceptKeys, $guest->sessionId, $guest->userId, $guest->sessionToken]);
+            $holder = new OnlineTestingAgent();
+            Hilos::$sr->queueSignalEnvelope($opening[0]);
+            $this->deliverLibraryFrames($holder);
+            self::assertNull(Hilos::$rt->connections[$connecting]?->toArray(), 'The old token no longer represents the stored session');
+            self::assertNull($this->lastHandshakeResponseFor($connecting));
+
+            foreach ($signIn as $signal) {
+                Hilos::$sr->queueSignalEnvelope($signal);
+            }
+            $this->deliverLibraryFrames($holder);
+            $response = $this->lastHandshakeResponseFor($connecting);
+            self::assertNotNull($response);
+            self::assertNull($response->selfId);
+            $row = Hilos::$rt->connections[$connecting];
+            self::assertNotNull($row);
+            self::assertSame([null, null, $token], [$row->sessionId, $row->userId, $row->sessionToken]);
+            self::assertSame(['uk-UA,uk', 'UA', 'de'], [$row->browserLanguages, $row->connectionCountry, $row->addressLanguage]);
+            self::assertSame($before, Hilos::$rt->connections[$neighbor]->toArray());
+            self::assertSame($bound->sessionToken, Hilos::$rt->connections[$initiator]->sessionToken);
+            self::assertSame($userId, Hilos::$rt->connections[$initiator]->userId);
+        } finally {
+            putenv($previousHosts === false ? $hosts : $hosts . '=' . $previousHosts);
+            putenv($previousMainHost === false ? $mainHost : $mainHost . '=' . $previousMainHost);
+            Hilos::$rt->hilosSessionRotations->actions->forget($bound->rotationTicket);
+        }
+    }
+
+    /** @return list<SignalDTO> Session state envelopes in the order the library sent them */
+    private function takeSessionFrames(): array
+    {
+        $frames = [];
+        while (($signal = Hilos::$sr->getNextQueuedSignal()) !== null) {
+            if ($signal->data instanceof AgentSignalData && $signal->data->data instanceof SessionStateSignalData) {
+                $frames[] = $signal;
+            }
+        }
+        return $frames;
     }
 
     /**

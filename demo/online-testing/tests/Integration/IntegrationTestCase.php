@@ -10,8 +10,10 @@ use Demo\OnlineTesting\Agents\Hilos\UsersLibraryAgent;
 use Demo\OnlineTesting\Agents\OnlineTestingAgent;
 use Demo\OnlineTesting\Database\Database;
 use Demo\OnlineTesting\Hilos;
+use Demo\OnlineTesting\Runtime\View\Context\OnlineTestingRtContext;
 use Hilos\TruthSource\RtTruthSourceRegistry;
 use Hilos\Auth\Session\DTO\SessionStateSignalData;
+use Hilos\Constants\SignalConstants;
 use Hilos\Core\Agent\AbstractAgent;
 use Hilos\Core\Agent\AgentInterface;
 use Hilos\Core\Agent\Exception\AgentUnknownSignalException;
@@ -21,7 +23,11 @@ use Hilos\Core\Execution\ExecutionContext;
 use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\Core\Router\AgentSignalData;
 use Hilos\Core\Router\DTO\SignalDTO;
+use Hilos\Core\Router\SignalSource;
 use Hilos\Core\Router\WebSocketSignalData;
+use Hilos\Core\Sync\DTO\RtSyncCreatedSignalData;
+use Hilos\Core\Sync\DTO\RtSyncDeletedSignalData;
+use Hilos\Core\Sync\DTO\RtSyncUpdatedSignalData;
 use Hilos\Core\TruthSource\OwnershipDeclaration;
 use Hilos\Core\TruthSource\TruthSourceKeys;
 use Hilos\Core\TruthSource\TruthSourceRegistry;
@@ -152,13 +158,40 @@ abstract class IntegrationTestCase extends TestCase
 
                 continue;
             }
+            if (($data instanceof RtSyncCreatedSignalData || $data instanceof RtSyncUpdatedSignalData
+                    || $data instanceof RtSyncDeletedSignalData)
+                && $data->collectionKey === OnlineTestingRtContext::connections) {
+                $this->relayConnectionRow($data);
+            }
 
             $rest[] = $signal;
         }
 
         foreach ($rest as $signal) {
-            Hilos::$sr?->queueSignal($signal->signalSource, $signal->signalType, $signal->signalName, $signal->data);
+            Hilos::$sr?->queueSignalEnvelope($signal);
         }
+    }
+
+    /**
+     * Tells the sessions library a connection row changed, as its worker does once its copy holds the change.
+     *
+     * The library remembers a tab from its handshake until the tab's row arrives (HIL-3030). A case has
+     * one process and no worker to announce the row.
+     *
+     * @param RtSyncCreatedSignalData|RtSyncUpdatedSignalData|RtSyncDeletedSignalData $change Announced change
+     * @throws HilosException When the library's handler fails
+     */
+    private function relayConnectionRow(RtSyncCreatedSignalData|RtSyncUpdatedSignalData|RtSyncDeletedSignalData $change): void
+    {
+        $library = $this->sessionsLibrary();
+        $this->underAgent($library, static fn () => match (true) {
+            $change instanceof RtSyncCreatedSignalData
+                => $library->onSignalRtSyncCreated($change, SignalSource::RT, SignalConstants::RT_SYNC_CREATED),
+            $change instanceof RtSyncUpdatedSignalData
+                => $library->onSignalRtSyncUpdated($change, SignalSource::RT, SignalConstants::RT_SYNC_UPDATED),
+            $change instanceof RtSyncDeletedSignalData
+                => $library->onSignalRtSyncDeleted($change, SignalSource::RT, SignalConstants::RT_SYNC_DELETED),
+        });
     }
 
     /**
@@ -299,7 +332,7 @@ abstract class IntegrationTestCase extends TestCase
      * @return TReturn Whatever the handler returned
      * @throws HilosException When the handler fails
      */
-    private function underAgent(AgentInterface $agent, callable $dispatch): mixed
+    protected function underAgent(AgentInterface $agent, callable $dispatch): mixed
     {
         $previous = ExecutionContext::currentAgentId();
         ExecutionContext::setCurrentAgentId($agent->getId());

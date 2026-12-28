@@ -13,11 +13,13 @@ final readonly class LocalFreezeState
      * @param ProtectedModeQuiesceData $descriptor Operation, initiator and freeze generation
      * @param string $entryMode Full freeze or direct window
      * @param string $phase Phase earned by the local effects
+     * @param bool $continuesRestore Whether this decision closes the installed restore's own window
      */
     public function __construct(
         public ProtectedModeQuiesceData $descriptor,
         public string $entryMode,
         public string $phase,
+        public bool $continuesRestore = false,
     ) {
     }
 }

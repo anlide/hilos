@@ -78,6 +78,24 @@ use Hilos\Database\View\Collection\SecondFactorTrusts as DbCollectionSecondFacto
 use Hilos\Database\View\Collection\SecondFactorTrustRestrictions as DbCollectionSecondFactorTrustRestrictions;
 use Hilos\Database\View\Collection\Sessions as DbCollectionSessions;
 use Hilos\Database\View\Collection\Settings as DbCollectionSettings;
+use Hilos\Database\View\Collection\AnalyticsVisitHeads as DbCollectionAnalyticsVisitHeads;
+use Hilos\Database\Actions\Collection\AnalyticsVisitHeadsActions;
+use Hilos\Database\Actions\Item\AnalyticsVisitHeadActions;
+use Hilos\Database\View\Collection\AnalyticsVisitSnapshots as DbCollectionAnalyticsVisitSnapshots;
+use Hilos\Database\Actions\Collection\AnalyticsVisitSnapshotsActions;
+use Hilos\Database\Actions\Item\AnalyticsVisitSnapshotActions;
+use Hilos\Database\View\Collection\AnalyticsVisitRecords as DbCollectionAnalyticsVisitRecords;
+use Hilos\Database\Actions\Collection\AnalyticsVisitRecordsActions;
+use Hilos\Database\Actions\Item\AnalyticsVisitRecordActions;
+use Hilos\Database\View\Collection\AnalyticsVisitEvents as DbCollectionAnalyticsVisitEvents;
+use Hilos\Database\Actions\Collection\AnalyticsVisitEventsActions;
+use Hilos\Database\Actions\Item\AnalyticsVisitEventActions;
+use Hilos\Database\View\Collection\AnalyticsVisitAnchors as DbCollectionAnalyticsVisitAnchors;
+use Hilos\Database\Actions\Collection\AnalyticsVisitAnchorsActions;
+use Hilos\Database\Actions\Item\AnalyticsVisitAnchorActions;
+use Hilos\Database\View\Collection\AnalyticsVisitHolds as DbCollectionAnalyticsVisitHolds;
+use Hilos\Database\Actions\Collection\AnalyticsVisitHoldsActions;
+use Hilos\Database\Actions\Item\AnalyticsVisitHoldActions;
 use Hilos\Database\View\Collection\StatusIncidents as DbCollectionStatusIncidents;
 use Hilos\Database\View\Collection\StatusIncidentUpdates as DbCollectionStatusIncidentUpdates;
 use Hilos\Database\View\Collection\StatusSubscribers as DbCollectionStatusSubscribers;
@@ -249,6 +267,12 @@ use Hilos\Database\Exception\InvalidMountedCollectionException;
  * @property-read DbCollectionChangeLogChanges $changeLogChanges
  * @property-read DbCollectionChangeLogValues $changeLogValues
  * @property-read DbCollectionChangeLogBatches $changeLogBatches
+ * @property-read DbCollectionAnalyticsVisitHeads $analyticsVisitHeads Mounted only for ANALYTICS
+ * @property-read DbCollectionAnalyticsVisitSnapshots $analyticsVisitSnapshots Mounted only for ANALYTICS
+ * @property-read DbCollectionAnalyticsVisitRecords $analyticsVisitRecords Mounted only for ANALYTICS
+ * @property-read DbCollectionAnalyticsVisitEvents $analyticsVisitEvents Mounted only for ANALYTICS
+ * @property-read DbCollectionAnalyticsVisitAnchors $analyticsVisitAnchors Mounted only for ANALYTICS
+ * @property-read DbCollectionAnalyticsVisitHolds $analyticsVisitHolds Mounted only for ANALYTICS
  * @property-read DbCollectionStatusIncidents $statusIncidents Status candidates and durable history, mounted only for STATUS
  * @property-read DbCollectionStatusIncidentUpdates $statusIncidentUpdates Immutable Status timeline, mounted only for STATUS
  * @property-read DbCollectionStatusSubscribers $statusSubscribers Independent Status email subscriptions, mounted only for STATUS
@@ -273,6 +297,12 @@ abstract class HilosDbContext extends DbContext
     public const string settings = 'settings';
     public const string setting = 'setting';
     public const string identities = 'identities';
+    public const string analyticsVisitHeads = 'analyticsVisitHeads';
+    public const string analyticsVisitSnapshots = 'analyticsVisitSnapshots';
+    public const string analyticsVisitRecords = 'analyticsVisitRecords';
+    public const string analyticsVisitEvents = 'analyticsVisitEvents';
+    public const string analyticsVisitAnchors = 'analyticsVisitAnchors';
+    public const string analyticsVisitHolds = 'analyticsVisitHolds';
     public const string statusIncidents = 'statusIncidents';
     public const string statusIncidentUpdates = 'statusIncidentUpdates';
     public const string statusSubscribers = 'statusSubscribers';
@@ -779,6 +809,51 @@ abstract class HilosDbContext extends DbContext
                 DbCollectionChangeLogBatches::class,
                 ChangeLogBatchesActions::class,
                 ChangeLogBatchActions::class,
+            );
+        }
+
+        if (Hilos::hasFeature(HilosFeature::ANALYTICS)) {
+            $this->mountFramework(
+                self::analyticsVisitHeads,
+                Objects::LAZY_STRATEGY_KEY,
+                DbCollectionAnalyticsVisitHeads::class,
+                AnalyticsVisitHeadsActions::class,
+                AnalyticsVisitHeadActions::class,
+            );
+            $this->mountFramework(
+                self::analyticsVisitSnapshots,
+                Objects::LAZY_STRATEGY_KEY,
+                DbCollectionAnalyticsVisitSnapshots::class,
+                AnalyticsVisitSnapshotsActions::class,
+                AnalyticsVisitSnapshotActions::class,
+            );
+            $this->mountFramework(
+                self::analyticsVisitRecords,
+                Objects::LAZY_STRATEGY_KEY,
+                DbCollectionAnalyticsVisitRecords::class,
+                AnalyticsVisitRecordsActions::class,
+                AnalyticsVisitRecordActions::class,
+            );
+            $this->mountFramework(
+                self::analyticsVisitEvents,
+                Objects::LAZY_STRATEGY_KEY,
+                DbCollectionAnalyticsVisitEvents::class,
+                AnalyticsVisitEventsActions::class,
+                AnalyticsVisitEventActions::class,
+            );
+            $this->mountFramework(
+                self::analyticsVisitAnchors,
+                Objects::LAZY_STRATEGY_KEY,
+                DbCollectionAnalyticsVisitAnchors::class,
+                AnalyticsVisitAnchorsActions::class,
+                AnalyticsVisitAnchorActions::class,
+            );
+            $this->mountFramework(
+                self::analyticsVisitHolds,
+                Objects::LAZY_STRATEGY_KEY,
+                DbCollectionAnalyticsVisitHolds::class,
+                AnalyticsVisitHoldsActions::class,
+                AnalyticsVisitHoldActions::class,
             );
         }
 

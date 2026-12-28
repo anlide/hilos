@@ -132,13 +132,14 @@ final class DaemonManagerDbReHydrateBarrierTest extends TestCase
         $daemon = new DaemonManagerDbReHydrateBarrierTestManager(1);
         $daemon->connectPeers($server);
 
-        $daemon->announce(self::INITIATOR);
+        $daemon->announce(self::INITIATOR, str_repeat('b', 32));
         $round = $daemon->currentRound();
         foreach ([$master, $slave] as $pair) {
             $frames = $this->protectedModePeerFrames($pair);
             $this->assertCount(1, $frames);
             $this->assertInstanceOf(PeerDbReHydrateDTO::class, $frames[0]);
             $this->assertSame($round, $frames[0]->round);
+            self::assertArrayNotHasKey(AgentConstants::FIELD_REHYDRATE_ID, $frames[0]->toArray());
         }
         $server->onDbReHydratedReceived($master[0], new PeerDbReHydratedDTO('master', $round, true, []));
         $daemon->workerAnswers(1, ok: true);
@@ -763,16 +764,33 @@ final class DaemonManagerDbReHydrateBarrierTest extends TestCase
 
     public function testTheVerdictGoesToTheAnnouncingAgentOnceEveryProcessHasAnswered(): void
     {
-        $daemon = new DaemonManagerDbReHydrateBarrierTestManager(1);
-        $daemon->announce(self::INITIATOR);
+        $id = str_repeat('c1', 16);
+        $announcement = new WorkerManagerDbReHydrateAckTestManager()->announceReplacement($id);
+        self::assertSame(0, $announcement->round);
+        self::assertSame($id, $announcement->rehydrateId);
+        $daemon = new DaemonManagerDbReHydrateBarrierTestManager();
+        [$client, $peer] = $this->connectWorker($daemon);
+        try {
+            $this->registerWorker($client, $peer, 1);
+            socket_write($peer, $announcement->toJson() . "\n");
+            $client->read();
+            $daemon->drainAnnouncements();
+            $round = $daemon->currentRound();
+            self::assertGreaterThan(0, $round);
+            $answer = $this->answerDeliveredAnnouncement($client, $peer, true);
+            self::assertSame($round, $answer->round);
+            self::assertArrayNotHasKey(AgentConstants::FIELD_REHYDRATE_ID, $answer->toArray());
+            $daemon->tickBarrier();
 
-        $daemon->workerAnswers(1, ok: true);
-        $daemon->tickBarrier();
-
-        $verdict = $daemon->singleVerdict();
-        $this->assertSame(self::INITIATOR, $verdict->agentId);
-        $this->assertTrue($verdict->complete);
-        $this->assertSame([], $verdict->problems);
+            $verdict = $daemon->singleVerdict();
+            $this->assertSame(self::INITIATOR, $verdict->agentId);
+            $this->assertTrue($verdict->complete);
+            $this->assertSame([], $verdict->problems);
+            self::assertSame($id, $verdict->rehydrateId);
+        } finally {
+            $client->close();
+            socket_close($peer);
+        }
     }
 
     public function testASettledBarrierIsReportedOnceAndNotOnEveryFollowingTick(): void
@@ -792,12 +810,14 @@ final class DaemonManagerDbReHydrateBarrierTest extends TestCase
     public function testAWorkerThatCouldNotReReadKeepsTheNodeClosedAndIsNamed(): void
     {
         $daemon = new DaemonManagerDbReHydrateBarrierTestManager(1);
-        $daemon->announce(self::INITIATOR);
+        $id = str_repeat('c2', 16);
+        $daemon->announce(self::INITIATOR, $id);
 
         $daemon->workerAnswers(1, ok: false, error: 'table hilos_users is missing');
         $daemon->tickBarrier();
 
         $verdict = $daemon->singleVerdict();
+        self::assertSame($id, $verdict->rehydrateId);
         $this->assertFalse($verdict->complete, 'One process holding stale caches is enough to keep the node shut');
         $this->assertSame(['worker #1: read failed: table hilos_users is missing'], $verdict->problems);
     }
@@ -806,12 +826,14 @@ final class DaemonManagerDbReHydrateBarrierTest extends TestCase
     {
         putenv(EnvConstants::HILOS_DB_REHYDRATE_TIMEOUT->name . '=0');
         $daemon = new DaemonManagerDbReHydrateBarrierTestManager(1, 2);
-        $daemon->announce(self::INITIATOR);
+        $id = str_repeat('c3', 16);
+        $daemon->announce(self::INITIATOR, $id);
 
         $daemon->workerAnswers(1, ok: true);
         $daemon->tickBarrier();
 
         $verdict = $daemon->singleVerdict();
+        self::assertSame($id, $verdict->rehydrateId);
         $this->assertFalse($verdict->complete, 'Silence is not a confirmation');
         $this->assertSame(['worker #2: timeout'], $verdict->problems);
     }
@@ -1154,6 +1176,7 @@ final class DaemonManagerDbReHydrateBarrierTest extends TestCase
         self::assertSame((new WorkerRegisteredDTO(1, false))->toJson(), $lines[0]);
         $announcement = WorkerDTO::factoryWorkerDTO($lines[1]);
         self::assertInstanceOf(WorkerDbReHydrateMessageDTO::class, $announcement);
+        self::assertArrayNotHasKey(AgentConstants::FIELD_REHYDRATE_ID, json_decode($lines[1], true));
         $db = Hilos::$db;
         $router = Hilos::$sr;
         try {
@@ -1693,12 +1716,15 @@ final class DaemonManagerDbReHydrateBarrierTest extends TestCase
         // The abandoned round used to be left to the initiator's own deadline, and that deadline
         // is gone (HIL-694): nothing else would ever end its wait, so the round leaves loudly.
         $daemon = new DaemonManagerDbReHydrateBarrierTestManager(1);
-        $daemon->announce(self::INITIATOR);
+        $first = str_repeat('a', 32);
+        $second = str_repeat('b', 32);
+        $daemon->announce(self::INITIATOR, $first);
         $abandoned = $daemon->currentRound();
 
-        $daemon->announce(self::INITIATOR);
+        $daemon->announce(self::INITIATOR, $second);
 
         $verdict = $daemon->singleVerdict();
+        self::assertSame($first, $verdict->rehydrateId);
         $this->assertSame(self::INITIATOR, $verdict->agentId);
         $this->assertFalse($verdict->complete, 'A round nobody finished did not close');
         $this->assertSame(
@@ -1706,6 +1732,11 @@ final class DaemonManagerDbReHydrateBarrierTest extends TestCase
             $verdict->problems,
             'The operator reads which round was dropped and why',
         );
+        $daemon->workerAnswers(1, ok: true);
+        $daemon->tickBarrier();
+        self::assertCount(2, $daemon->workerServer->verdicts);
+        self::assertTrue($daemon->workerServer->verdicts[1]->complete);
+        self::assertSame($second, $daemon->workerServer->verdicts[1]->rehydrateId);
     }
 
     public function testTheSupersessionNamesBothRoundsAndWhoWasRefused(): void
@@ -1905,11 +1936,13 @@ final class DaemonManagerDbReHydrateBarrierTestManager extends DaemonManager
      * Announces on this node that the database underneath it was replaced.
      *
      * @param string $agentId Agent that replaced it and awaits the verdict
+     * @param ?string $rehydrateId Optional Backup announcement id
      * @throws AgentException When routing the announcement fails
      */
-    public function announce(string $agentId): void
+    public function announce(string $agentId, ?string $rehydrateId = null): void
     {
-        $this->queueAnnouncement($agentId, null);
+        $this->agentManagerDaemon->handleWorkerDbReHydrate($agentId, $rehydrateId);
+        $this->drainAnnouncements();
     }
 
     /**

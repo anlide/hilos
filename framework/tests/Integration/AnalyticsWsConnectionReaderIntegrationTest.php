@@ -11,6 +11,9 @@ use Hilos\Core\Analytics\AnalyticsCollector;
 use Hilos\Core\Analytics\AnalyticsJournalLoader;
 use Hilos\Core\Analytics\AnalyticsJournalRecord;
 use Hilos\Core\Analytics\AnalyticsStore;
+use Hilos\Core\Analytics\AnalyticsVisitBuild;
+use Hilos\Core\Analytics\AnalyticsVisitEnd;
+use Hilos\Core\Analytics\AnalyticsVisitInput;
 use Hilos\Core\Analytics\AnalyticsWsConnectionEvidence;
 use Hilos\Core\Analytics\AnalyticsWsConnectionReader;
 use Hilos\Core\Analytics\AnalyticsWsConnectionState;
@@ -123,10 +126,23 @@ final class AnalyticsWsConnectionReaderIntegrationTest extends AnalyticsSchemaIn
         $this->assertSame([self::TAB => self::LIVE_FACTS, self::CONTROL_TAB => self::LIVE_FACTS], $this->facts());
         $this->assertSame($stored, $this->storedConnections());
 
+        $sessionId = $this->sessionId(self::TOKEN);
+        $input = AnalyticsVisitInput::capture(0);
+        $builder = new AnalyticsVisitBuild();
+        $live = $builder->calculate($input, $sessionId, 0);
+        self::assertTrue($live->histories[$sessionId]->needsLiveness);
+        self::assertSame(AnalyticsVisitEnd::LIVE, $live->histories[$sessionId]->visits[0]->visit->end);
+        self::assertSame(array_map(intval(...), array_column($stored, 'id')), array_keys($live->histories[$sessionId]->visits[0]->anchors));
+
         // A process without a runtime has no current snapshot to prove a life with.
         Hilos::$rt = null;
         $unknown = [self::OPENED_TS, self::OPENED_TS, null, null, AnalyticsWsConnectionState::Unknown, true];
         $this->assertSame([self::TAB => $unknown, self::CONTROL_TAB => $unknown], $this->facts());
+        $lost = $builder->calculate($input, $sessionId, 0);
+        self::assertSame($live->observedInputId, $lost->observedInputId);
+        self::assertTrue($lost->histories[$sessionId]->needsLiveness);
+        self::assertSame(AnalyticsVisitEnd::UNCERTAIN, $lost->histories[$sessionId]->visits[0]->visit->end);
+        self::assertSame($stored, $this->storedConnections());
     }
 
     /**

@@ -22,6 +22,7 @@ use Hilos\Database\Migration\FrameworkSchemaCatalog;
 use Hilos\Database\Migration\FrameworkMigrationCatalog;
 use Hilos\Database\Migration\FrameworkMigrationOrigin;
 use Hilos\Database\Migration\FrameworkSchemaUnit;
+use Hilos\Database\Schema\AnalyticsTables;
 use Hilos\Database\Schema\FrameworkTablesWithoutEntity;
 use Hilos\Hilos;
 use Hilos\Runtime\View\Context\RtContext;
@@ -259,12 +260,25 @@ final class FrameworkMigrationCatalogTest extends TestCase
         $this->assertSame(['country', 'language', 'locale'], $byKey['country_name']->dependencies);
     }
 
-    public function testAnalyticsRequirementKeepsAll33TablesInOneAggregate(): void
+    /** The same aggregate covers raw facts and every visit Entity. */
+    public function testAnalyticsRequirementKeepsAll40TablesInOneAggregate(): void
     {
-        $tables = FrameworkTablesWithoutEntity::analyticsTables();
-        $this->assertCount(33, $tables);
+        $sources = FrameworkTablesWithoutEntity::analyticsTables();
+        $this->assertCount(34, $sources);
+        $this->assertCount(38, FrameworkTablesWithoutEntity::tables());
+        $this->assertContains('hilos_analytics_visit_input', $sources);
+        $tables = AnalyticsTables::tables();
+        $this->assertCount(40, $tables);
+        $this->assertSame([
+            ...$sources,
+            'hilos_analytics_visit_head',
+            'hilos_analytics_visit_snapshot',
+            'hilos_analytics_visit_record',
+            'hilos_analytics_visit_event',
+            'hilos_analytics_visit_anchor',
+            'hilos_analytics_visit_hold',
+        ], $tables);
         $this->assertSame($tables, new AnalyticsFeature()->requirements()->requiredDbTables);
-        $this->assertCount(37, FrameworkTablesWithoutEntity::tables());
         $this->assertContains('hilos_analytics_browser_entry', $tables);
         $this->assertContains('hilos_analytics_setting_change', $tables);
         $this->assertContains('hilos_analytics_ws_run_end', $tables);
@@ -289,7 +303,7 @@ final class FrameworkMigrationCatalogTest extends TestCase
 
     public function testEveryAnalyticsTableRequirementResolvesToTheSameUnit(): void
     {
-        foreach (FrameworkTablesWithoutEntity::analyticsTables() as $table) {
+        foreach (AnalyticsTables::tables() as $table) {
             $units = $this->catalogForRequirements(new FeatureRequirements(requiredDbTables: [$table]))
                 ->selectedUnits(SchemaSettingsHilos::class);
 

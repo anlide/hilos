@@ -6,6 +6,8 @@ namespace Hilos\Socket\Worker\DTO;
 
 use Hilos\Constants\AgentConstants;
 use Hilos\Constants\WorkerConstants;
+use Hilos\Core\Exception\InvalidFormatException;
+use Hilos\Core\Sync\DTO\DbReHydrateSignalData;
 use Hilos\Core\Agent\AbstractAgent;
 use Hilos\Database\ReHydrateRound;
 use Hilos\Socket\DeliveryClass;
@@ -38,11 +40,13 @@ class DbReHydrateCompleteDTO extends WorkerDTO
      * @param ?string $agentId Initiator agent to notify, null when the swap was announced by nobody
      * @param bool $complete Whether the barrier closed with every participant confirming
      * @param list<string> $problems One line per participant that failed or went quiet
+     * @param ?string $rehydrateId Correlation id of Backup's local announcement
      */
     public function __construct(
         public readonly ?string $agentId,
         public readonly bool $complete,
         public readonly array $problems = [],
+        public readonly ?string $rehydrateId = null,
     ) {
     }
 
@@ -71,12 +75,17 @@ class DbReHydrateCompleteDTO extends WorkerDTO
      */
     public function toArray(): array
     {
-        return [
+        $fields = [
             self::TYPE => self::MESSAGE_TYPE,
             AgentConstants::FIELD_AGENT_ID => $this->agentId,
             self::FIELD_COMPLETE => $this->complete,
             self::FIELD_PROBLEMS => $this->problems,
         ];
+        if ($this->rehydrateId !== null) {
+            $fields[AgentConstants::FIELD_REHYDRATE_ID] = $this->rehydrateId;
+        }
+
+        return $fields;
     }
 
     /**
@@ -85,8 +94,9 @@ class DbReHydrateCompleteDTO extends WorkerDTO
      * Reads as "not complete" when the verdict did not survive the wire, for the same fail-closed
      * reason the round itself has: an unreadable answer is not a confirmation.
      *
-     * @param array<string, mixed> $data Source data (agentId, complete, problems)
+     * @param array<string, mixed> $data Source data with optional local announcement id
      * @return static DTO instance
+     * @throws InvalidFormatException When an explicit announcement id is malformed or misplaced
      */
     public static function fromArray(array $data): static
     {
@@ -97,6 +107,7 @@ class DbReHydrateCompleteDTO extends WorkerDTO
             agentId: $agentId === null ? null : (string)$agentId,
             complete: (bool)($data[self::FIELD_COMPLETE] ?? false),
             problems: is_array($problems) ? array_values(array_map(strval(...), $problems)) : [],
+            rehydrateId: DbReHydrateSignalData::readRehydrateId($data, true),
         );
     }
 }

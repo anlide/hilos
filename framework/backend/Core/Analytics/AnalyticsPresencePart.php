@@ -19,6 +19,7 @@ final readonly class AnalyticsPresencePart
      * @param ?int $closedTs Exact last disconnect, or null when it is not known
      * @param bool $live Whether a tab is still connected
      * @param bool $incomplete Whether the history of any of its connections is incomplete
+     * @param list<AnalyticsPresenceSegment> $segments Source intervals by opening, empty for an aggregate used only for bounds
      */
     public function __construct(
         public int $startedTs,
@@ -27,6 +28,7 @@ final readonly class AnalyticsPresencePart
         public ?int $closedTs,
         public bool $live,
         public bool $incomplete,
+        public array $segments = [],
     ) {
     }
 }

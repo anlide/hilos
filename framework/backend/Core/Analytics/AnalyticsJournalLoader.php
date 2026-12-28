@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Hilos\Core\Analytics;
 
 use Hilos\Database\Database;
+use Hilos\Database\DatabaseConnectionDefaults;
 use Hilos\Database\DatabaseException;
 use Hilos\HilosException;
 
@@ -12,7 +13,7 @@ use Hilos\HilosException;
  * Loads one ready journal file into the analytics tables, whole and once.
  *
  * The file is one transaction: its records are applied in order, the file is remembered in
- * `hilos_analytics_journal_file` and the transaction commits; a failure rolls everything back,
+ * `hilos_analytics_journal_file` and its visit inputs commit with it. A failure rolls everything back,
  * and the same file is loaded again later from its first line. Remembering the file in the
  * same transaction as its rows is what makes a repeated load - a lost confirmation, a writer
  * that moved - write nothing: the second load finds the file remembered and stops there.
@@ -295,6 +296,25 @@ final class AnalyticsJournalLoader
      */
     public function load(string $nodeId, string $fileName, array $lines, int $passedOver = 0): AnalyticsJournalLoadOutcome
     {
+        $previousIndex = Database::getCurrentIndex();
+        Database::useConnection(DatabaseConnectionDefaults::PRIMARY_INDEX);
+        try {
+            return $this->loadOnPrimary($nodeId, $fileName, $lines, $passedOver);
+        } finally {
+            Database::useConnection($previousIndex);
+        }
+    }
+
+    /**
+     * @param string $nodeId Effective node id
+     * @param string $fileName Ready file name
+     * @param list<string> $lines Journal lines in file order
+     * @param int $passedOver Oversized lines omitted by the journal reader
+     * @return AnalyticsJournalLoadOutcome Committed changes or an earlier receipt
+     * @throws HilosException When the database refuses the load
+     */
+    private function loadOnPrimary(string $nodeId, string $fileName, array $lines, int $passedOver): AnalyticsJournalLoadOutcome
+    {
         if ($this->store->isFileLoaded($nodeId, $fileName)) {
             return AnalyticsJournalLoadOutcome::alreadyLoaded();
         }
@@ -311,7 +331,7 @@ final class AnalyticsJournalLoader
             return AnalyticsJournalLoadOutcome::alreadyLoaded();
         }
 
-        Database::transactionStart();
+        Database::transactionStart(DatabaseConnectionDefaults::PRIMARY_INDEX);
         $this->store->beginStaging();
         try {
             $recordCount = 0;
@@ -357,18 +377,19 @@ final class AnalyticsJournalLoader
             if ($passedOver > 0) {
                 $this->store->insertLoss($nodeId, AnalyticsLossReason::LINE_TOO_LONG->value, $passedOver, $fromTs, $toTs);
             }
-            $this->store->markFileLoaded($nodeId, $fileName, $recordCount, $loadedTs);
-            Database::transactionCommit();
+            $fileId = $this->store->markFileLoaded($nodeId, $fileName, $recordCount, $loadedTs);
+            $visitInputId = $this->store->writeVisitInputs($fileId);
+            Database::transactionCommit(DatabaseConnectionDefaults::PRIMARY_INDEX);
         } catch (HilosException $failure) {
             // First, so a rollback that fails in its turn cannot leave numbers of rows that never were.
             $this->store->discardStaging();
-            Database::transactionRollback();
+            Database::transactionRollback(DatabaseConnectionDefaults::PRIMARY_INDEX);
             throw $failure;
         }
 
         $this->store->commitStaging();
 
-        return new AnalyticsJournalLoadOutcome(false, $recordCount, $skipped);
+        return new AnalyticsJournalLoadOutcome(false, $recordCount, $skipped, $visitInputId);
     }
 
     /**

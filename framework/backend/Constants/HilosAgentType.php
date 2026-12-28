@@ -127,6 +127,8 @@ final class HilosAgentType
     /** @var string Hilos analytics writer agent (cluster-wide monopolistic loader of journal files into the analytics tables) */
     public const string HILOS_ANALYTICS_WRITER = 'hilos_analytics_writer';
 
+    public const string HILOS_ANALYTICS_VISITS = 'hilos_analytics_visits';
+
     /** @var string Cluster probe: member of the placed fleet of synthetic workers, one row of the fleet statuses each */
     public const string HILOS_PROBE_FLEET = 'hilos_probe_fleet';
 

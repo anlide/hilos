@@ -27,6 +27,7 @@ final readonly class ReHydrateVerdict
      * @param bool $complete Whether every participant answered, and answered positively
      * @param list<string> $problems One line per participant that failed or went quiet
      * @param ?int $replyToRound Round number of the announcing node, or null when this node announced it
+     * @param ?string $rehydrateId Local Backup announcement answered by this verdict
      */
     public function __construct(
         public ?string $agentId,
@@ -34,6 +35,7 @@ final readonly class ReHydrateVerdict
         public bool $complete,
         public array $problems,
         public ?int $replyToRound = null,
+        public ?string $rehydrateId = null,
     ) {
     }
 }

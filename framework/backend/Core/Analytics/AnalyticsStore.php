@@ -9,12 +9,11 @@ use Hilos\Database\DatabaseException;
 use Hilos\Utils\Logger;
 
 /**
- * The home of journal load and write SQL for the analytics tables.
+ * The cluster writer's store for raw analytics facts.
  *
- * This subsystem deliberately bypasses the Hilos ORM and issues raw `Database::sql()`
- * statements. It is high-frequency telemetry whose shape the row-oriented ORM does not serve
- * well: dictionary tables deduplicated by SHA-1 hash via `INSERT IGNORE`, and fact rows
- * accumulated in memory then written in multi-row inserts.
+ * The raw tables and their visit inputs have no ORM entities. The writer uses `Database::sql()`
+ * to deduplicate dictionary entries by SHA-1 hash via `INSERT IGNORE` and to write facts and
+ * visit inputs in multi-row inserts. The calculated visits have their own ORM collections.
  *
  * The admin section's bounded SELECTs live in {@see AnalyticsSectionReader}; personal
  * export reads live in {@see AnalyticsPersonExportReader}; what is proven about a connection
@@ -60,6 +59,9 @@ final class AnalyticsStore
     /** @var ?AnalyticsIdCache The cache as it stood before the open transaction; null when none is staged */
     private ?AnalyticsIdCache $committedCache = null;
 
+    /** @var ?AnalyticsVisitInputBatch Changes across fact flushes of the staged file */
+    private ?AnalyticsVisitInputBatch $visitInputs = null;
+
     /** @var array<string, list<array<string, int|string|null>>> Fact rows waiting for {@see self::flushFacts()}, by table */
     private array $facts = [];
 
@@ -91,6 +93,7 @@ final class AnalyticsStore
     {
         $this->discardStaging();
         $this->committedCache = clone $this->cache;
+        $this->visitInputs = new AnalyticsVisitInputBatch();
     }
 
     /**
@@ -99,6 +102,7 @@ final class AnalyticsStore
     public function commitStaging(): void
     {
         $this->committedCache = null;
+        $this->visitInputs = null;
     }
 
     /**
@@ -111,6 +115,7 @@ final class AnalyticsStore
             $this->committedCache = null;
         }
 
+        $this->visitInputs = null;
         $this->facts = [];
         $this->pageViews = [];
         $this->unsettledPages = [];
@@ -278,6 +283,7 @@ final class AnalyticsStore
             );
 
             $id = Database::lastInsertId();
+            $this->markChangedSession($id);
             $this->cache->browserSessions[$resolvedToken] = new BrowserSessionState($id, $userAgentId, $acceptLanguageId);
             $this->cache->browserSessions[$sessionToken] = $this->cache->browserSessions[$resolvedToken];
 
@@ -318,6 +324,7 @@ final class AnalyticsStore
             'UPDATE `hilos_analytics_browser_session` SET ' . implode(', ', $updates) . ' WHERE `id` = ?',
             $params,
         );
+        $this->markChangedSession($existing->id);
 
         $this->cache->browserSessions[$resolvedToken] = new BrowserSessionState(
             $existing->id,
@@ -348,6 +355,7 @@ final class AnalyticsStore
              WHERE `id` = ?',
             [$type, $value, $ts, $browserSessionId],
         );
+        $this->markChangedSession($browserSessionId);
     }
 
     /**
@@ -386,6 +394,7 @@ final class AnalyticsStore
                  WHERE `id` = ?',
                 [$resolvedNewToken, $ts, $old->id],
             );
+            $this->markChangedSession($old->id);
             $this->cache->browserSessions[$oldToken] = $old;
             $this->cache->browserSessions[$resolvedNewToken] = $old;
             return BrowserSessionRename::RENAMED;
@@ -428,6 +437,7 @@ final class AnalyticsStore
             'hilos_analytics_browser_session_user_agent_change', 'hilos_analytics_browser_session_accept_language_change'] as $table) {
             Database::sql("UPDATE `{$table}` SET `browser_session_id` = ? WHERE `browser_session_id` = ?", [$new->id, $old->id]);
         }
+        $this->visitInputs?->merge($old->id, $new->id);
         Database::sql('DELETE FROM `hilos_analytics_browser_session` WHERE `id` = ?', [$old->id]);
 
         $merged = new BrowserSessionState($new->id,
@@ -482,6 +492,9 @@ final class AnalyticsStore
         );
 
         $id = Database::lastInsertId();
+        if (Database::affectedRows() > 0) {
+            $this->visitInputs?->connection($acceptKey);
+        }
         $this->cache->wsConnections[$acceptKey] = new WsConnectionState($id, $ip->ipv4, $ip->ipv6Hex);
     }
 
@@ -496,10 +509,14 @@ final class AnalyticsStore
      * @param string $acceptKey WebSocket accept key
      * @param int $browserSessionId Browser session the connection belongs to
      * @param int $ts Moment of the attachment, in milliseconds
-     * @throws DatabaseException When the upsert fails
+     * @throws DatabaseException When the attachment lookup, upsert or guard fails
      */
     public function attachWsConnection(string $acceptKey, int $browserSessionId, int $ts): void
     {
+        $oldId = Database::sql(
+            'SELECT `browser_session_id` FROM `hilos_analytics_ws_connection` WHERE `accept_key` = ? FOR UPDATE',
+            [$acceptKey],
+        )->field('browser_session_id');
         Database::sql(
             'INSERT INTO `hilos_analytics_ws_connection`
                 (`browser_session_id`, `accept_key`, `opened_ipv4`, `opened_ipv6`, `opened_ts`, `closed_ts`)
@@ -507,6 +524,13 @@ final class AnalyticsStore
              ON DUPLICATE KEY UPDATE `browser_session_id` = VALUES(`browser_session_id`)',
             [$browserSessionId, $acceptKey, $ts],
         );
+        if (Database::affectedRows() > 0) {
+            if ($oldId === null) {
+                $this->visitInputs?->session($browserSessionId);
+            } else {
+                $this->visitInputs?->move((int)$oldId, $browserSessionId);
+            }
+        }
     }
 
     /**
@@ -598,6 +622,9 @@ final class AnalyticsStore
              ON DUPLICATE KEY UPDATE `closed_ts` = IF(COALESCE(`node_id` = ?, TRUE), VALUES(`closed_ts`), `closed_ts`)',
             [$acceptKey, $ts, $ts, $nodeId],
         );
+        if (Database::affectedRows() > 0) {
+            $this->visitInputs?->connection($acceptKey);
+        }
     }
 
     /**
@@ -609,16 +636,19 @@ final class AnalyticsStore
      * @param string $nodeId Node the launch ran on
      * @param string $runKey Key of the master launch in hex
      * @param int $ts Moment by which the launch had ended, in milliseconds
-     * @throws DatabaseException When the upsert fails
+     * @throws DatabaseException When the upsert or guard fails
      */
     public function recordWsRunEnd(string $nodeId, string $runKey, int $ts): void
     {
         Database::sql(
             'INSERT INTO `hilos_analytics_ws_run_end` (`node_id`, `run_key`, `ended_by_ts`)
              VALUES (?, UNHEX(?), ?)
-             ON DUPLICATE KEY UPDATE `ended_by_ts` = LEAST(`ended_by_ts`, VALUES(`ended_by_ts`))',
+             ON DUPLICATE KEY UPDATE `id` = LAST_INSERT_ID(`id`), `ended_by_ts` = LEAST(`ended_by_ts`, VALUES(`ended_by_ts`))',
             [$nodeId, $runKey, $ts],
         );
+        if (Database::affectedRows() > 0) {
+            $this->visitInputs?->run(Database::lastInsertId());
+        }
     }
 
     /**
@@ -698,7 +728,8 @@ final class AnalyticsStore
         );
         $id = Database::lastInsertId();
         // A no-op upsert returns the stored id. Check the source pair before counting a repeat.
-        if (Database::affectedRows() === 1 || Database::sql(
+        $inserted = Database::affectedRows() === 1;
+        if ($inserted || Database::sql(
             'SELECT `id` FROM `hilos_analytics_page_session` WHERE `id` = ? AND `ws_connection_id` = ? AND `opened_ts` = ?',
             [$id, $connectionId, $ts],
         )->row() !== null) {
@@ -711,6 +742,9 @@ final class AnalyticsStore
              WHERE p.`id` = ? AND a.`page_session_id` IS NULL',
             [$id],
         );
+        if ($inserted || Database::affectedRows() > 0) {
+            $this->visitInputs?->page($key);
+        }
         $this->cache->pageSessions[$key] = $id;
         if ($view !== null) {
             $this->unsettledPages[$key] = true;
@@ -741,6 +775,9 @@ final class AnalyticsStore
         }
         Database::sql('UPDATE `hilos_analytics_page_session` SET `page_params_id` = ? WHERE `id` = ?',
             [$this->ensurePageParams($params, $ts), $id]);
+        if (Database::affectedRows() > 0) {
+            $this->visitInputs?->page($key);
+        }
     }
 
     /**
@@ -755,6 +792,9 @@ final class AnalyticsStore
              WHERE `session_key` = UNHEX(?) AND `closed_ts` IS NULL',
             [$ts, $key],
         );
+        if (Database::affectedRows() > 0) {
+            $this->visitInputs?->page($key);
+        }
     }
 
     /**
@@ -796,7 +836,11 @@ final class AnalyticsStore
                 $this->ensurePayloadJson($payload, $ts), $ts],
         );
         $id = Database::lastInsertId();
-        if (Database::affectedRows() === 1 || Database::sql(
+        $inserted = Database::affectedRows() === 1;
+        if ($inserted) {
+            $this->visitInputs?->connection($acceptKey);
+        }
+        if ($inserted || Database::sql(
             'SELECT `id` FROM `hilos_analytics_user_action` WHERE `id` = ? AND `ws_connection_id` = ? AND `created_ts` = ?',
             [$id, $connectionId, $ts],
         )->row() !== null) {
@@ -830,6 +874,9 @@ final class AnalyticsStore
                  `created_ts` = LEAST(`created_ts`, VALUES(`created_ts`))',
             [$actor->actionKey, $actor->actorKind->value, $actor->userId, $actor->subjectUserId, $actor->ts, 'conflict'],
         );
+        if (Database::affectedRows() > 0) {
+            $this->visitInputs?->actor($actor->actionKey);
+        }
     }
 
     /**
@@ -857,6 +904,9 @@ final class AnalyticsStore
             [$event->userId, $event->subjectUserId, $event->sessionId, $browserSessionId, $event->eventKind,
                 $actionNameId, $pageId, $pageParamsId, $ip->ipv4, $ip->ipv6Hex, $event->ts, $event->actionKey],
         );
+        if ($browserSessionId !== null) {
+            $this->markChangedSession($browserSessionId);
+        }
     }
 
     /**
@@ -1153,15 +1203,28 @@ final class AnalyticsStore
      * @param string $fileName Name of the ready journal file
      * @param int $recordCount Records the file carried, its header aside
      * @param int $ts Moment of the load, in milliseconds
+     * @return int New file receipt id
      * @throws DatabaseException When the insert fails, a second load of the same file among the causes
      */
-    public function markFileLoaded(string $nodeId, string $fileName, int $recordCount, int $ts): void
+    public function markFileLoaded(string $nodeId, string $fileName, int $recordCount, int $ts): int
     {
         Database::sql(
             'INSERT INTO `hilos_analytics_journal_file` (`node_id`, `file_name`, `record_count`, `loaded_ts`)
              VALUES (?, ?, ?, ?)',
             [$nodeId, $fileName, $recordCount, $ts],
         );
+
+        return Database::lastInsertId();
+    }
+
+    /**
+     * @param int $fileId Receipt written after the final fact flush
+     * @return ?int Last visit input of the staged file, or null when none was written
+     * @throws DatabaseException When a lookup or write fails
+     */
+    public function writeVisitInputs(int $fileId): ?int
+    {
+        return $this->visitInputs?->write($fileId);
     }
 
     /**
@@ -1181,6 +1244,17 @@ final class AnalyticsStore
              VALUES (?, ?, ?, ?, ?)',
             [$nodeId, $reason, $events, $fromTs, $toTs],
         );
+    }
+
+    /**
+     * @param int $id Browser session of the immediately preceding write
+     * @throws DatabaseException When the change count or guard is unavailable
+     */
+    private function markChangedSession(int $id): void
+    {
+        if (Database::affectedRows() > 0) {
+            $this->visitInputs?->session($id);
+        }
     }
 
     /**
@@ -1204,6 +1278,9 @@ final class AnalyticsStore
              WHERE `accept_key` = ? AND `node_id` = ? AND COALESCE(`run_key` = UNHEX(?), TRUE)',
             [$runKey, $ts, $acceptKey, $nodeId, $runKey],
         );
+        if (Database::affectedRows() > 0) {
+            $this->visitInputs?->connection($acceptKey);
+        }
     }
 
     /**
@@ -1231,7 +1308,7 @@ final class AnalyticsStore
      * Writes page views; a view already stored under its page and number stays as it is.
      *
      * @param non-empty-list<list<int|string|null>> $views Page key, number, opening key, kind, parameters id and moment of each view
-     * @throws DatabaseException When the insert fails
+     * @throws DatabaseException When the insert or the lookup of new views fails
      */
     private function insertPageViews(array $views): void
     {
@@ -1242,6 +1319,32 @@ final class AnalyticsStore
              ON DUPLICATE KEY UPDATE `id` = `id`',
             array_merge(...$views),
         );
+        $inserted = Database::affectedRows();
+        if ($this->visitInputs === null || $inserted === 0) {
+            return;
+        }
+
+        if ($inserted === count($views)) {
+            foreach ($views as [$pageKey]) {
+                $this->visitInputs->page($pageKey);
+            }
+            return;
+        }
+
+        // A mixed portion can contain repeats on other sessions. Restrict the read to the
+        // supplied pairs and the ids starting at the first new row, allowing gaps between ids.
+        $params = [Database::lastInsertId()];
+        foreach ($views as [$pageKey, $number]) {
+            array_push($params, $pageKey, $number);
+        }
+        $newPages = Database::sql(
+            'SELECT DISTINCT LOWER(HEX(`page_key`)) AS `page_key` FROM `hilos_analytics_page_view`
+             WHERE `id` >= ? AND (`page_key`, `view_no`) IN (' . implode(', ', array_fill(0, count($views), '(UNHEX(?), ?)')) . ')',
+            $params,
+        )->rows();
+        foreach ($newPages as $row) {
+            $this->visitInputs->page($row['page_key']);
+        }
     }
 
     /**
@@ -1250,20 +1353,35 @@ final class AnalyticsStore
      * A page without a view keeps the parameters it was opened with, and a view whose page is not loaded waits for it.
      *
      * @param non-empty-list<int|string> $pageKeys Page session keys
-     * @throws DatabaseException When the update fails
+     * @throws DatabaseException When the lookup or update fails
      */
     private function settlePageParams(array $pageKeys): void
     {
-        Database::sql(
-            'UPDATE `hilos_analytics_page_session` p
+        $changes = Database::sql(
+            'SELECT p.`id`, LOWER(HEX(p.`session_key`)) AS `page_key`, v.`page_params_id`
+             FROM `hilos_analytics_page_session` p
              JOIN (
                  SELECT `page_key`, MAX(`view_no`) AS `view_no` FROM `hilos_analytics_page_view`
                  WHERE `page_key` IN (' . implode(', ', array_fill(0, count($pageKeys), 'UNHEX(?)')) . ')
                  GROUP BY `page_key`
              ) latest ON latest.`page_key` = p.`session_key`
              JOIN `hilos_analytics_page_view` v ON v.`page_key` = latest.`page_key` AND v.`view_no` = latest.`view_no`
-             SET p.`page_params_id` = v.`page_params_id`',
+             WHERE NOT (p.`page_params_id` <=> v.`page_params_id`) FOR UPDATE',
             $pageKeys,
+        )->rows();
+        if ($changes === []) {
+            return;
+        }
+
+        $cases = [];
+        foreach ($changes as $row) {
+            array_push($cases, $row['id'], $row['page_params_id']);
+            $this->visitInputs?->page($row['page_key']);
+        }
+        Database::sql(
+            'UPDATE `hilos_analytics_page_session` SET `page_params_id` = CASE `id`' . str_repeat(' WHEN ? THEN ?', count($changes)) . ' END
+             WHERE `id` IN (' . implode(', ', array_fill(0, count($changes), '?')) . ')',
+            [...$cases, ...array_column($changes, 'id')],
         );
     }
 
@@ -1332,7 +1450,7 @@ final class AnalyticsStore
      *
      * @param string $nodeId Node whose master saw the events
      * @param array<int|string, int> $moments Latest moment by accept key
-     * @throws DatabaseException When the update fails
+     * @throws DatabaseException When the lookup, update or guard fails
      */
     private function raisePresence(string $nodeId, array $moments): void
     {
@@ -1342,10 +1460,26 @@ final class AnalyticsStore
             array_push($cases, $acceptKey, $moments[$acceptKey]);
         }
 
+        $latest = 'CASE `accept_key`' . str_repeat(' WHEN ? THEN ?', count($moments)) . ' END';
+        $source = ' WHERE `node_id` = ? AND `accept_key` IN (' . implode(', ', array_fill(0, count($moments), '?')) . ')';
+        if ($this->visitInputs !== null) {
+            $changes = Database::sql(
+                'SELECT `browser_session_id` FROM `hilos_analytics_ws_connection`' . $source . ' AND `last_present_ts` < ' . $latest . ' FOR UPDATE',
+                [$nodeId, ...$acceptKeys, ...$cases],
+            )->rows();
+            if ($changes === []) {
+                return;
+            }
+            foreach ($changes as $row) {
+                if ($row['browser_session_id'] !== null) {
+                    $this->visitInputs->session((int)$row['browser_session_id']);
+                }
+            }
+        }
+
         Database::sql(
             'UPDATE `hilos_analytics_ws_connection`
-             SET `last_present_ts` = GREATEST(`last_present_ts`, CASE `accept_key`' . str_repeat(' WHEN ? THEN ?', count($moments)) . ' END)
-             WHERE `node_id` = ? AND `accept_key` IN (' . implode(', ', array_fill(0, count($moments), '?')) . ')',
+             SET `last_present_ts` = GREATEST(`last_present_ts`, ' . $latest . ')' . $source,
             [...$cases, $nodeId, ...$acceptKeys],
         );
     }

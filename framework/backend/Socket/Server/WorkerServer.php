@@ -4,6 +4,10 @@ declare(strict_types=1);
 
 namespace Hilos\Socket\Server;
 
+use Hilos\Backup\Agent\BackupAgent;
+use Hilos\Core\Analytics\VisitRestore;
+use Hilos\Socket\Client\WorkerVisitDispatch;
+use Hilos\Utils\Helpers\RandomHelper;
 use Hilos\Core\Daemon\ActionRequestSource;
 use Hilos\Core\Daemon\AgentSignalHolds;
 use Hilos\Core\Daemon\DirectSignalDecision;
@@ -32,7 +36,9 @@ use Hilos\Runtime\Snapshot\RtWorkBudget;
 use Hilos\ProtectedMode\FreezeDispatchBudget;
 use Hilos\ProtectedMode\FrozenAgentPlacement;
 use Hilos\ProtectedMode\ProtectedModeAgentFreezer;
+use Hilos\ProtectedMode\ProtectedModeFreezeStore;
 use Hilos\ProtectedMode\ProtectedModeSwitch;
+use Hilos\ProtectedMode\VisitRestoreMark;
 use Hilos\Cluster\Placement\ResourceProfile;
 use Hilos\Cluster\Probe\ClusterProbe;
 use Hilos\Constants\AgentConstants;
@@ -175,6 +181,8 @@ abstract class WorkerServer extends AbstractServer implements
     /** Initial local confirmed-signal allowance, in Unix epoch milliseconds from admission. */
     private const int AGENT_DELIVERY_TIMEOUT_MS = 30_000;
 
+    private const int VISIT_START_BYTES = 8;
+
     /** Maximum worker wait probes visited in one portion. */
     private const int WORKER_WAITS_PER_PORTION = 64;
 
@@ -249,6 +257,23 @@ abstract class WorkerServer extends AbstractServer implements
     private ?AgentSignalHolds $agentSignalHolds = null;
 
     private int $agentDeliverySequence = 0;
+
+    /** Counts starts dispatched to any worker of this master, including restarts under the same placement. */
+    private int $agentStartSequence = 0;
+
+    private ?string $standaloneVisitStart = null;
+
+    /** @var array<int, int> Visit dispatch still capable of writing, keyed by process identity, even after IPC loss */
+    private array $visitExecutions = [];
+
+    /** The roster owes physical stops only for a database replacement. */
+    private bool $stoppingForRestore = false;
+
+    private ?ProtectedModeFreezeStore $freezeStore = null;
+
+    /** A required round with no coordinates closes visit replay until a known replacement. */
+    private bool $visitRestoreRequired = false;
+    private ?VisitRestore $visitRestore = null;
 
     /** Orders both classes of signal independently of the numbers a worker can report. */
     private int $agentAddressSequence = 0;
@@ -1300,7 +1325,7 @@ abstract class WorkerServer extends AbstractServer implements
                 }
             }
         });
-        if ($this->protectedModeStopInitiator !== null || $this->protectedModeResumeQueue !== null) {
+        if ($this->protectedModeRosterRunnable()) {
             $this->protectedModeRosterWork->markReady();
         }
         $this->protectedModeSourceBinding ??= new ProtectedModeSourceBinding();
@@ -2201,6 +2226,10 @@ abstract class WorkerServer extends AbstractServer implements
         ) {
             // Retain it for the next real exit notification, without spinning on a failed pipe.
             $process->detachEventLoop();
+        } finally {
+            if ($process->hasExited()) {
+                $this->endVisitExecution($id);
+            }
         }
     }
 
@@ -2232,6 +2261,7 @@ abstract class WorkerServer extends AbstractServer implements
 
         $link = $this->processLinks[spl_object_id($process)] ?? null;
         if (!$status[Process::STATUS_RUNNING]) {
+            $this->endVisitExecution(spl_object_id($process));
             if ($link?->silenceWatch()->killAt() !== null) {
                 $link->silenceWatch()->markKilled();
             }
@@ -2986,6 +3016,11 @@ abstract class WorkerServer extends AbstractServer implements
         if ($protectedModeReplay && $placement !== null && $this->isPolicyPlacement($agentType) && $placementId === null) {
             return;
         }
+        $visits = $agentId === HilosAgentType::HILOS_ANALYTICS_VISITS;
+        if ($visits && $this->visitRestoreRequired
+            && ($this->visitRestore === null || ($this->visitRestore->freezeId === null) !== ($placementId === null))) {
+            return;
+        }
 
         // Check if agent already exists and is linked
         $agentExisted = $this->agentManager->hasAgent($agentId);
@@ -3192,6 +3227,17 @@ abstract class WorkerServer extends AbstractServer implements
             return;
         }
 
+        $masterStart = null;
+        if ($visits && Hilos::$cluster !== null) {
+            try {
+                $masterStart = Hilos::$cluster->isEnabled()
+                    ? Hilos::$cluster->localStart()
+                    : ($this->standaloneVisitStart ??= RandomHelper::secureHex(self::VISIT_START_BYTES));
+            } catch (RandomException $failure) {
+                throw new InvalidFormatException('Cannot label the visit dispatch', previous: $failure);
+            }
+        }
+
         // Update agent daemon mapping with actual worker info
         $this->agentManager->removeAgent($agentId);
         $this->agentManager->addAgent($agentId, $agentDaemon, $workerClient->getWorkerIndex(), $workerClient->isMonopolistic());
@@ -3203,7 +3249,20 @@ abstract class WorkerServer extends AbstractServer implements
         // Send agent_start with live keys from this node's sockets and the cluster index:
         // the agent coming up may strike rows left by tabs that closed while it was down,
         // but must keep rows for browsers attached to another master (HIL-664, HIL-1304).
-        $workerClient->sendAgentStart($agentType, $agentIndex, $this->liveConnectionRoster?->liveAcceptKeys() ?? [], $placementId);
+        $liveAcceptKeys = $this->liveConnectionRoster?->liveAcceptKeys() ?? [];
+        $startSequence = ++$this->agentStartSequence;
+        if ($masterStart !== null && $placementId !== null) {
+            $placement?->bindVisitDispatch($placementId, $startSequence);
+        }
+        $workerClient->sendAgentStart(
+            $agentType,
+            $agentIndex,
+            $liveAcceptKeys,
+            $placementId,
+            $startSequence,
+            $masterStart,
+            $visits ? $this->visitRestore : null,
+        );
         if ($placementId !== null && $this->agentHoldWake !== null) {
             $this->signalPlacementOrders[$agentId] = $placementId;
         }
@@ -3576,6 +3635,95 @@ abstract class WorkerServer extends AbstractServer implements
             $this->reportWaitEndedWithoutStart($agentId, $failure->getMessage(), recovery: $recovery);
         }
         $this->reportContainedFailure(new ContainedFailure(MasterFailureUnit::AGENT_START, $agentId, $failure));
+    }
+
+    /**
+     * @internal Keep physical lifetime separate from admission, the roster and the reusable worker slot.
+     * @param WorkerClient $client Original link, the only one that can report this stop
+     * @param int $sequence Exact visit start
+     * @return Closure(): void Release after the report's preceding writes have been handed on
+     */
+    public function trackVisitExecution(WorkerClient $client, int $sequence): Closure
+    {
+        $key = $this->buildWorkerKey($client->isMonopolistic(), $client->getWorkerIndex());
+        $process = $this->workers[$key][WorkerConstants::FIELD_WORKER_PROCESS] ?? null;
+        // A link without an observed process can prove a stop only through its own report.
+        $id = $process !== null && ($this->processLinks[spl_object_id($process)] ?? null) === $client
+            ? spl_object_id($process) : -$sequence;
+        $this->visitExecutions[$id] = $sequence;
+        return function () use ($id, $sequence): void {
+            if (($this->visitExecutions[$id] ?? null) === $sequence) {
+                $this->endVisitExecution($id);
+            }
+        };
+    }
+
+    /** @return ProtectedModeFreezeStore This master's file state, shared by bootstrap and the local phase executor */
+    public function protectedModeFreezeStore(): ProtectedModeFreezeStore
+    {
+        return $this->freezeStore ??= new ProtectedModeFreezeStore();
+    }
+
+    /**
+     * Bootstrap and a descriptor installed without a new walk also owe this check.
+     *
+     * @param VisitRestoreMark $mark Newly installed restore, possibly unidentified
+     */
+    public function expectVisitRestore(VisitRestoreMark $mark): void
+    {
+        $this->visitRestoreRequired = true;
+        $this->visitRestore = $mark->round;
+    }
+
+    /**
+     * @internal Called only on a timely installed report for the current placement and IPC.
+     * @param WorkerVisitDispatch $dispatch Dispatch that installed the new writer
+     */
+    public function settleVisitRestore(WorkerVisitDispatch $dispatch): void
+    {
+        if ($dispatch->restore !== null && $dispatch->restore === $this->visitRestore) {
+            $this->visitRestore = null;
+            $this->visitRestoreRequired = false;
+        }
+    }
+
+    /** @return int Roster epoch captured by a visit claim through its final settlement */
+    public function visitClaimEpoch(): int
+    {
+        return $this->protectedModeRosterEpoch;
+    }
+
+    /**
+     * @internal Placement confirmation is checked separately before acting on this execution.
+     * @param WorkerClient $client Original IPC
+     * @param WorkerVisitDispatch $dispatch Execution linked to that worker
+     * @return bool Whether the local claim still belongs to this launch and roster round
+     * @throws EnvException When the cluster mode cannot be read
+     */
+    public function retainsVisitExecution(WorkerClient $client, WorkerVisitDispatch $dispatch): bool
+    {
+        if ($dispatch->claimEpoch !== $this->protectedModeRosterEpoch || $this->preparingShutdown || $this->queuesStopping
+            || $dispatch->restore !== $this->visitRestore || ($this->visitRestoreRequired && $dispatch->restore === null)
+            || ($this->registeredClients[spl_object_id($client)] ?? null) !== $client->getWorkerIndex()
+            || Hilos::$cluster === null || !$this->allowsPlacementRecovery(HilosAgentType::HILOS_ANALYTICS_VISITS, null)) {
+            return false;
+        }
+        if (!Hilos::$cluster->isEnabled()) {
+            return $dispatch->placementId === null && $this->standaloneVisitStart === $dispatch->masterStart;
+        }
+        return $dispatch->masterStart === Hilos::$cluster->localStart() && $dispatch->placementId !== null
+            && Hilos::$cluster->placement()?->retainsVisitOrder($dispatch->placementId) === true;
+    }
+
+    /** Sample supersession before another placement fact can overtake this one. */
+    private function wakeVisitSettlement(): void
+    {
+        if ($this->visitExecutions !== []) {
+            $agent = $this->agentManager->getAgent(HilosAgentType::HILOS_ANALYTICS_VISITS);
+            if ($agent?->hasWorkerClient()) {
+                $agent->getWorkerClient()->noteVisitPlacementChanged();
+            }
+        }
     }
 
     /**
@@ -5033,6 +5181,9 @@ abstract class WorkerServer extends AbstractServer implements
     public function wakePlacementWaits(?string $agentId = null, ?int $fact = null): void
     {
         $fact ??= Hilos::$cluster?->placement()?->captureOnDemandFact($agentId);
+        if ($agentId === null || $agentId === HilosAgentType::HILOS_ANALYTICS_VISITS) {
+            $this->wakeVisitSettlement();
+        }
         if ($agentId !== null) {
             $recovery = $this->agentRecoveries[$agentId] ?? null;
             if ($recovery !== null) {
@@ -5732,11 +5883,14 @@ abstract class WorkerServer extends AbstractServer implements
      *
      * @param string $initiatorAgentType Initiator agent type left running
      * @param ?string $initiatorAgentIndex Initiator agent index, or null for a singleton initiator
+     * @param ?VisitRestoreMark $recorded Visit check installed by the phase executor before this walk
      */
-    public function stopAgentsForProtectedMode(string $initiatorAgentType, ?string $initiatorAgentIndex): void
+    public function stopAgentsForProtectedMode(string $initiatorAgentType, ?string $initiatorAgentIndex, ?VisitRestoreMark $recorded = null): void
     {
         ++$this->protectedModeRosterEpoch;
+        $this->wakeVisitSettlement();
         $this->protectedModeRosterWork?->cancel();
+        $this->captureVisitRestore($initiatorAgentType, $initiatorAgentIndex, $recorded);
         $this->protectedModeStoppedAgents = array_merge(
             $this->protectedModeStoppedAgents,
             $this->protectedModeResumeQueue ?? [],
@@ -5755,6 +5909,58 @@ abstract class WorkerServer extends AbstractServer implements
         $this->protectedModeWalkAgents = 0;
         $this->protectedModeRosterWork?->markReady();
         $this->noteProtectedModeDiagnosticsChanged();
+    }
+
+    /**
+     * The executor installs the full freeze before asking for the walk. Null means this process
+     * holds no runtime state. An ordinary walk neither creates nor consumes a replacement.
+     *
+     * @param string $initiatorAgentType Agent kept alive by this walk
+     * @param ?string $initiatorAgentIndex Its instance index
+     * @param ?VisitRestoreMark $recorded Check derived from both sides of the RT transition
+     */
+    private function captureVisitRestore(string $initiatorAgentType, ?string $initiatorAgentIndex, ?VisitRestoreMark $recorded): void
+    {
+        $freeze = Hilos::$rt?->hilosProtectedModeRuntime;
+        $this->stoppingForRestore = $freeze?->operation === BackupAgent::RESTORE_OPERATION
+            || ($initiatorAgentType === HilosAgentType::HILOS_BACKUP && $freeze?->operation === null);
+        if (!$this->stoppingForRestore) {
+            return;
+        }
+        if ($freeze?->operation !== BackupAgent::RESTORE_OPERATION
+            || $initiatorAgentType !== HilosAgentType::HILOS_BACKUP || $initiatorAgentIndex !== null
+            || $freeze->initiatorAgentType !== $initiatorAgentType || $freeze->initiatorAgentIndex !== null
+            || $freeze->entryMode !== StateProtectedModeRuntime::ENTRY_MODE_FREEZE || !$freeze->silencesUnstoppedWriters()) {
+            $this->expectVisitRestore(new VisitRestoreMark(null));
+            return;
+        }
+        // The phase executor saw the previous verification window and retained its settled or pending check.
+        if ($recorded !== null && $recorded === $this->freezeStore?->visitRestore) {
+            return;
+        }
+        $this->expectVisitRestore(VisitRestoreMark::forNode($freeze->freezeAttemptId, $freeze->freezeId));
+    }
+
+    /** @return bool Whether a roster portion can advance without a further report or process exit */
+    private function protectedModeRosterRunnable(): bool
+    {
+        if ($this->protectedModeStopInitiator === null) {
+            return $this->protectedModeResumeQueue !== null;
+        }
+        return $this->protectedModeStopPreparation !== null || $this->protectedModeStopQueue !== []
+            || !$this->stoppingForRestore || $this->visitExecutions === [];
+    }
+
+    /** @param int $id Original process whose exit or ordered stop is established */
+    private function endVisitExecution(int $id): void
+    {
+        if (!isset($this->visitExecutions[$id])) {
+            return;
+        }
+        unset($this->visitExecutions[$id]);
+        if ($this->stoppingForRestore && $this->visitExecutions === []) {
+            $this->protectedModeRosterWork?->markReady();
+        }
     }
 
     /**
@@ -5965,6 +6171,7 @@ abstract class WorkerServer extends AbstractServer implements
         $this->protectedModeStopQueue = [];
         $this->protectedModeStopPreparation = null;
         $this->protectedModeStopInitiator = null;
+        $this->stoppingForRestore = false;
 
         // A lift over an unfinished lift - the window opened and the mode lifted before the window's
         // replay was done - keeps what the first had not asked for yet, in front of anything new.
@@ -6050,7 +6257,7 @@ abstract class WorkerServer extends AbstractServer implements
     protected function advanceProtectedModeRoster(): void
     {
         $this->protectedModeRosterWork?->cancel();
-        if ($this->protectedModeStopInitiator === null && $this->protectedModeResumeQueue === null) {
+        if (!$this->protectedModeRosterRunnable()) {
             return;
         }
         $epoch = $this->protectedModeRosterEpoch;
@@ -6066,7 +6273,7 @@ abstract class WorkerServer extends AbstractServer implements
         } finally {
             if ($this->protectedModeRosterEpoch === $epoch) {
                 $this->noteProtectedModeDiagnosticsChanged();
-                if ($this->protectedModeStopInitiator !== null || $this->protectedModeResumeQueue !== null) {
+                if ($this->protectedModeRosterRunnable()) {
                     $this->protectedModeRosterWork?->markReady();
                 }
             }
@@ -6124,10 +6331,12 @@ abstract class WorkerServer extends AbstractServer implements
             }
         }
 
-        if ($this->protectedModeRosterEpoch !== $epoch || $this->protectedModeStopQueue !== []) {
+        if ($this->protectedModeRosterEpoch !== $epoch || $this->protectedModeStopQueue !== []
+            || ($this->stoppingForRestore && $this->visitExecutions !== [])) {
             return;
         }
 
+        $this->stoppingForRestore = false;
         $this->protectedModeStopInitiator = null;
         $this->protectedModeRosterWork?->cancel();
         $this->noteProtectedModeDiagnosticsChanged();

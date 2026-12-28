@@ -13,11 +13,13 @@ final readonly class AnalyticsJournalLoadOutcome
      * @param bool $alreadyLoaded True when an earlier load had remembered the file and nothing was written now
      * @param int $recordCount Records the file carried, its header aside; 0 when it was already loaded
      * @param array<string, int> $skipped Records passed over, by {@see AnalyticsJournalSkip} value; only reasons that occurred
+     * @param ?int $visitInputId Last visit input committed by this load, or null when it added none
      */
     public function __construct(
         public bool $alreadyLoaded,
         public int $recordCount,
         public array $skipped,
+        public ?int $visitInputId = null,
     ) {
     }
 

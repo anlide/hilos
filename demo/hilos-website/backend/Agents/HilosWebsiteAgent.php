@@ -11,6 +11,7 @@ use Demo\HilosWebsite\Hilos;
 use Demo\HilosWebsite\Runtime\View\Context\HilosWebsiteRtContext;
 use Hilos\Auth\Session\DTO\SessionRotateSignalData;
 use Hilos\Auth\Session\DTO\SessionStateSignalData;
+use Hilos\Auth\Session\SessionStateRecipients;
 use Hilos\Constants\CliCommands;
 use Hilos\Constants\HilosSignalConstants;
 use Hilos\Core\Agent\AbstractAgent;
@@ -20,7 +21,6 @@ use Hilos\Core\Exception\InvalidArgumentException;
 use LogicException as NativeLogicException;
 use Hilos\Core\Page\PageAccessReassessment;
 use Hilos\Core\Router\AgentSignalData;
-use Hilos\Core\Router\DTO\RelayedActionReplyDTO;
 use Hilos\Core\Router\SignalSource;
 use Hilos\Core\TruthSource\TruthSourceOperation;
 use Hilos\HilosException;
@@ -131,15 +131,13 @@ final class HilosWebsiteAgent extends AbstractAgent
      */
     private function applySessionState(SessionStateSignalData $frame): void
     {
-        $acceptKeys = Hilos::$rt->connections->acceptKeysForSessionFrame($frame->acceptKeys, $frame->sessionToken);
+        $acceptKeys = SessionStateRecipients::beginProjectDelivery($this, $frame, Hilos::$rt->connections);
         if ($acceptKeys === []) {
             return;
         }
 
         $userId = $frame->userId;
-        // One identity for the whole frame: every socket it reaches belongs to the one session
-        // it is about - the ones it names and the rest of the session's, which only this
-        // register knows of yet.
+        // All recipients of a frame share its handshake identity.
         $identity = $this->handshakeIdentity($frame);
 
         foreach ($acceptKeys as $acceptKey) {
@@ -159,7 +157,7 @@ final class HilosWebsiteAgent extends AbstractAgent
             PageAccessReassessment::forConnections($frame->acceptKeys);
         }
 
-        $this->answerLibraryAction($frame);
+        SessionStateRecipients::answerAction($this, $frame);
     }
 
     /**
@@ -222,37 +220,6 @@ final class HilosWebsiteAgent extends AbstractAgent
             HilosSignalConstants::HILOS_SESSION_ROTATE,
             $acceptKey,
             new SessionRotateSignalData($ticket),
-        );
-    }
-
-    /**
-     * Answers the action the frame finished, when somebody is waiting on it.
-     *
-     * The library deferred its own ack so that the answer would leave from behind the
-     * identity it announces (HIL-622), and since the split that identity is sent from here -
-     * so the answer is sent from here too.
-     *
-     * The reply goes on exactly as the library serialized it ({@see RelayedActionReplyDTO}): a
-     * sign-in outcome, or the code-send reply of a profile window (HIL-1186), which is not one.
-     *
-     * @param SessionStateSignalData $frame Session state that may end a tracked action
-     * @throws InvalidArgumentException When the reply signal cannot be named
-     */
-    private function answerLibraryAction(SessionStateSignalData $frame): void
-    {
-        $action = $frame->action;
-        $requestId = $frame->requestId;
-        $acceptKey = $frame->initiatorAcceptKey();
-        if ($action === null || $requestId === null || $acceptKey === null) {
-            return;
-        }
-
-        $outcome = $frame->outcome;
-        $this->sendActionSuccess(
-            $acceptKey,
-            $action,
-            $requestId,
-            $outcome === null ? null : new RelayedActionReplyDTO($outcome),
         );
     }
 }

@@ -22,10 +22,12 @@ final readonly class DbReHydrateOutcome
     /**
      * @param bool $complete Whether every participant answered, and answered positively
      * @param list<string> $problems One line per participant that failed or went quiet
+     * @param ?string $rehydrateId Local Backup announcement answered by this verdict
      */
     public function __construct(
         public bool $complete,
         public array $problems = [],
+        public ?string $rehydrateId = null,
     ) {
     }
 }

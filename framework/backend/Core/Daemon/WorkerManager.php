@@ -4,6 +4,11 @@ declare(strict_types=1);
 
 namespace Hilos\Core\Daemon;
 
+use Hilos\Core\Analytics\AnalyticsVisitsAgent;
+use Hilos\Core\Analytics\VisitClaimData;
+use Hilos\Socket\Worker\DTO\VisitClaimOutcomeDTO;
+use Hilos\Socket\Worker\DTO\WorkerVisitClaimDTO;
+use Hilos\Socket\Worker\DTO\WorkerVisitSettledDTO;
 use Closure;
 use ErrorException;
 use Hilos\Cluster\Connections\ConnectionOrderResult;
@@ -75,6 +80,7 @@ use Hilos\Runtime\DTO\RtStalenessSignalData;
 use Hilos\Runtime\Exception\TruthSource\RtTruthSourceWriteNotAllowedException;
 use Hilos\Runtime\RtSyncApplicator;
 use Hilos\Core\Agent\AgentManager;
+use Hilos\Core\Agent\PlacementAware;
 use Hilos\Core\Agent\SentSignalOutcome;
 use Hilos\Core\Router\AgentSignalData;
 use Hilos\Core\Router\SignalDelivery;
@@ -476,6 +482,8 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
 
     /** @var array<int, array{WeakReference<AbstractAgent>, ProtectedModeAgentRequest, WorkerDaemonClient, ?string}> */
     private array $protectedModeRequests = [];
+
+    private int $visitRequestSequence = 0;
 
     /** Generation queued in the signal router before the IPC takes its numbered turn. */
     private ?string $circleAwaitingDispatch = null;
@@ -1165,6 +1173,15 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
                 $this->handleAgentStop($data);
                 break;
 
+            case WorkerConstants::MESSAGE_VISIT_CLAIM_OUTCOME:
+                if ($data instanceof VisitClaimOutcomeDTO) {
+                    $agent = $this->agentManager->getAgent($data->agentId);
+                    if ($agent instanceof AnalyticsVisitsAgent && isset($this->agentsWithCompletedStart[$agent])) {
+                        ExecutionContext::run(new ExecutionFrame(agentId: $data->agentId), fn () => $agent->receiveClaimOutcome($data));
+                    }
+                }
+                break;
+
             case WorkerConstants::MESSAGE_PROTECTED_MODE_REQUEST_OUTCOME:
                 if (!$data instanceof ProtectedModeRequestOutcomeDTO) {
                     Logger::error("handleProtectedModeOutcome - unexpected type: " . get_class($data));
@@ -1651,7 +1668,7 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
         $agentType = $parsed->type;
         $agentIndex = $parsed->index;
 
-        // A start that refuses up to and including its claims leaves nothing on this worker, and
+        // A start that refuses up to and including placement binding leaves nothing on this worker, and
         // the master is told so before the failure travels on to the loop's containment: it wrote
         // its own record of the agent before this worker did anything, and holds every frame
         // addressed to the agent until one of the two reports arrives (HIL-629). The start hook
@@ -1702,6 +1719,9 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
             // the hook has returned.
             try {
                 OwnershipDeclaration::claimAll($agent);
+                if ($agent instanceof PlacementAware) {
+                    $agent->bindPlacement($data->placementId, $data->startSequence, $data->masterStart, $data->visitRestore);
+                }
             } catch (Throwable $refusal) {
                 // Half the claims may already stand, and the agent is in the manager since
                 // createAndAddAgent() above: without this the worker would hold an agent nobody ever
@@ -1787,6 +1807,20 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
         }
 
         $this->agentsWithCompletedStart[$agent] = true;
+        if ($agent instanceof AnalyticsVisitsAgent && $agentId === AnalyticsVisitsAgent::AGENT_TYPE && $this->daemonClient !== null) {
+            $client = $this->daemonClient;
+            $current = fn (): bool => !$this->shouldExit && $this->daemonClient === $client && $client->isConnected()
+                && $this->agentManager->getAgent($agentId) === $agent;
+            $agent->afterStartReport(
+                $current,
+                fn (VisitClaimData $claim, int $deadline): WorkerVisitClaimDTO =>
+                    new WorkerVisitClaimDTO($claim, ++$this->visitRequestSequence, $deadline),
+                function (WorkerVisitClaimDTO|WorkerVisitSettledDTO $frame) use ($current, $agent): void {
+                    $this->sendToDaemon($frame, static fn (): bool => $current()
+                        && (!$frame instanceof WorkerVisitClaimDTO || $agent->awaitsClaim($frame)));
+                },
+            );
+        }
         Logger::info("Agent '{$agentId}' started");
         Logger::logAgentInfo($agentId, "Agent started on worker [workerIndex={$this->workerIndex}]");
     }
@@ -2308,7 +2342,7 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
             return;
         }
 
-        $agent->onDbReHydrateComplete(new DbReHydrateOutcome($data->complete, $data->problems));
+        $agent->onDbReHydrateComplete(new DbReHydrateOutcome($data->complete, $data->problems, $data->rehydrateId));
     }
 
     /**
@@ -2648,6 +2682,7 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
             || $message instanceof WorkerGroupLeaveAllDTO
             || ($message instanceof WorkerGroupJoinDTO && $message->data->requestId !== null)
             || $message instanceof WorkerDbSyncMessageInterface || $message instanceof WorkerDbSyncClearedMessageDTO
+            || $message instanceof WorkerVisitClaimDTO
             || $message instanceof WorkerProtectedModeWindowRequestDTO;
     }
 
@@ -2690,7 +2725,10 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
      */
     private static function lifecycleAgentIdOf(WorkerDTO|array $message): ?string
     {
-        if ($message instanceof WorkerAgentStartFailedDTO) {
+        if ($message instanceof WorkerVisitClaimDTO) {
+            return $message->claim->agentId;
+        }
+        if ($message instanceof WorkerAgentStartFailedDTO || $message instanceof WorkerVisitSettledDTO) {
             return $message->agentId;
         }
         if (!is_array($message)) {
@@ -2926,7 +2964,8 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
             return $this->heldForRtSyncStream !== [] && !$message->frame->isAnswer();
         }
         if ($message instanceof DaemonAgentMessageDTO || $message instanceof DaemonAgentSignalOutcomeDTO
-            || $message instanceof ProtectedModeRequestOutcomeDTO || $message instanceof GroupOperationResultDTO
+            || $message instanceof ProtectedModeRequestOutcomeDTO || $message instanceof VisitClaimOutcomeDTO
+            || $message instanceof GroupOperationResultDTO
             || $message instanceof WorkerPageAccessReassessMessageDTO
             || $message instanceof WorkerPageAccessReassessConnectionsMessageDTO || $message instanceof AgentStartDTO
             || $message instanceof WorkerDbSyncMessageInterface || $message instanceof WorkerDbSyncClearedMessageDTO
@@ -5445,7 +5484,7 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
     {
         if ($data instanceof AgentStartDTO || $data instanceof AgentStopDTO || $data instanceof DaemonAgentMessageDTO
             || $data instanceof DaemonAgentSignalOutcomeDTO
-            || $data instanceof ProtectedModeRequestOutcomeDTO
+            || $data instanceof ProtectedModeRequestOutcomeDTO || $data instanceof VisitClaimOutcomeDTO
             || $data instanceof DbReHydrateCompleteDTO) {
             return $data->agentId;
         }
@@ -7400,14 +7439,11 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
                 continue;
             }
 
-            // The re-hydrate announcement carries no collection to unwrap, so it takes its own
-            // branch rather than a null-carrying entry in the map above. The emitting worker has
-            // already re-read its own collections (HIL-479), so nothing is applied or fanned out
-            // locally here - the frame is purely for the other processes, and its one field says
-            // which agent is waiting to hear back from them (HIL-436).
+            // The master opens the round and includes the announcing worker in the reread.
+            // Keep Backup's announcement id on this first leg so the verdict can identify its wait.
             if ($signalType === SignalTypeConstants::DB_REHYDRATE) {
                 if ($signal->data instanceof DbReHydrateSignalData) {
-                    $this->sendToDaemon(new WorkerDbReHydrateMessageDTO($signal->data->agentId));
+                    $this->sendToDaemon(new WorkerDbReHydrateMessageDTO($signal->data->agentId, rehydrateId: $signal->data->rehydrateId));
                 } else {
                     Logger::error('dispatchQueuedSignalsToDaemon - re-hydrate carries invalid data: ' . get_class($signal->data));
                 }

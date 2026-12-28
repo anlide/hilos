@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Hilos\Core\Analytics;
 
 use Hilos\Database\Database;
+use Hilos\Database\DatabaseConnectionDefaults;
 use Hilos\Database\DatabaseException;
 use Hilos\Hilos;
 use Hilos\Runtime\Exception\Actions\RtActionsStateCollectionNullException;
@@ -39,16 +40,17 @@ final class AnalyticsWsConnectionReader
      */
     public function forSession(int $browserSessionId, int $afterId = 0, int $limit = self::MAX_PAGE_ROWS): array
     {
-        Database::sql(
+        $rows = Database::sql(
             'SELECT c.`id`, c.`accept_key`, c.`node_id`, c.`opened_ts`, c.`last_present_ts`, c.`closed_ts`, e.`ended_by_ts`
              FROM `hilos_analytics_ws_connection` c
              LEFT JOIN `hilos_analytics_ws_run_end` e ON e.`node_id` = c.`node_id` AND e.`run_key` = c.`run_key`
              WHERE c.`browser_session_id` = ? AND c.`id` > ?
              ORDER BY c.`id` LIMIT ' . max(1, min($limit, self::MAX_PAGE_ROWS)),
             [$browserSessionId, $afterId],
-        );
+            index: DatabaseConnectionDefaults::PRIMARY_INDEX,
+        )->rows();
 
-        return array_map($this->evidence(...), Database::rows());
+        return array_map($this->evidence(...), $rows);
     }
 
     /**

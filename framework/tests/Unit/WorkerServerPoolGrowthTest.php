@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Unit;
 
+use Hilos\Core\Analytics\VisitRestore;
 use Hilos\Cluster\Placement\PlacementRecovery;
 use Hilos\Cluster\Placement\PlacementId;
 use Hilos\Cluster\ClusterContext;
@@ -896,14 +897,20 @@ final class PoolGrowthTestWorkerClient extends WorkerClient
      * @param string $agentType Agent type to start
      * @param ?string $agentIndex Agent index to start
      * @param list<string> $liveAcceptKeys Accept keys of the node's live sockets; unused here
+     * @param ?PlacementId $placementId Unused placement order
+     * @param ?int $startSequence Unused dispatch number
+     * @param ?string $masterStart Launch label for visits
+     * @param ?VisitRestore $visitRestore Pending restore round
      */
     public function sendAgentStart(
         string $agentType,
         ?string $agentIndex = null,
         array $liveAcceptKeys = [],
         ?PlacementId $placementId = null,
-    ): void
-    {
+        ?int $startSequence = null,
+        ?string $masterStart = null,
+        ?VisitRestore $visitRestore = null,
+    ): void {
         $this->startedAgentTypes[] = $agentType;
         $this->startedAgentIndexes[] = $agentIndex;
     }

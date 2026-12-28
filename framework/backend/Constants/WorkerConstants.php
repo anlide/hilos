@@ -92,6 +92,8 @@ final class WorkerConstants
     /** @var string Agent start signal */
     public const string MESSAGE_AGENT_START = 'agent_start';
 
+    public const string MESSAGE_VISIT_CLAIM_OUTCOME = 'visit_claim_outcome';
+
     /** @var string Agent stop signal */
     public const string MESSAGE_AGENT_STOP = 'agent_stop';
 
@@ -206,6 +208,9 @@ final class WorkerConstants
 
     /** @var string Agent started notification */
     public const string MESSAGE_AGENT_STARTED = 'agent_started';
+
+    public const string MESSAGE_WORKER_VISIT_CLAIM = 'worker_visit_claim';
+    public const string MESSAGE_WORKER_VISIT_SETTLED = 'worker_visit_settled';
 
     /** @var string Worker -> daemon: an agent's start did not finish, and no agent_started will follow (HIL-629) */
     public const string MESSAGE_AGENT_START_FAILED = 'agent_start_failed';

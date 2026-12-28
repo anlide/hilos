@@ -92,11 +92,12 @@ namespace Hilos\Cluster\Peer;
  * 65 — peer_node_drain addresses a source's drain record, with peer_node_drain_status nested in the outcome.
  *      A drain's planned peer_stop_agent carries the confirmed record coordinates in drain.
  *      The source refuses stale admission as drain_mismatch (HIL-2780).
+ * 66 — peer_visit_claim confirms the host's worker order with the leader before the visit writer can install (HIL-2748).
  */
 final class PeerProtocol
 {
     /** @var int Current peer wire-protocol version */
-    public const int VERSION = 65;
+    public const int VERSION = 66;
 
     /**
      * Reports whether a remote-declared protocol version can share this channel.

@@ -4,6 +4,11 @@ declare(strict_types=1);
 
 namespace Hilos\Socket\Client;
 
+use Hilos\Constants\HilosAgentType;
+use Hilos\Socket\Worker\DTO\VisitClaimOutcomeDTO;
+use Hilos\Socket\Worker\DTO\WorkerVisitClaimDTO;
+use Hilos\Socket\Worker\DTO\WorkerVisitSettledDTO;
+use Hilos\Core\Analytics\VisitRestore;
 use Hilos\Cluster\Placement\PlacementId;
 use Hilos\Cluster\Peer\Session\PeerAfterHold;
 use Hilos\Core\Daemon\MaintenanceSubscribeHold;
@@ -283,6 +288,13 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
     /** @var array<string, ?PlacementId> Outstanding starts sent on this exact connection */
     private array $startsAwaitingReport = [];
 
+    private ?WorkerVisitDispatch $visitDispatch = null;
+    private ?EventLoopTimer $visitTimer = null;
+    private int $lastVisitRequest = 0;
+
+    /** @var ?Closure(): void Physical stop proof survives settlement and sending the stop order */
+    private ?Closure $visitStopped = null;
+
     /** The production master supplies the same pool sink to both transport servers. */
     private ?UploadMemoryPoolSink $uploadMemoryPoolSink = null;
 
@@ -439,6 +451,11 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
         }
 
         $this->circleLoop = $loop;
+        if ($this->visitDispatch?->settleBy !== null) {
+            $this->armVisitTimer($this->visitDispatch);
+        } elseif ($this->visitDispatch?->placementReady) {
+            $this->markReady();
+        }
         $this->nativeWindowIpc = $this->nativeWindowIpc || $this->workerServer->circleWork()->transportLoop() === $loop;
         if ($this->nativeWindowIpc && $this->windowInput === null) {
             $this->windowInput = new WorkerWindowInput($this->workerServer->circleWork());
@@ -467,6 +484,8 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
     public function detachEventLoop(): void
     {
         $this->circleLoop = null;
+        $this->visitTimer?->close();
+        $this->visitTimer = null;
         $this->registrationTimer?->close();
         $this->registrationTimer = null;
         $this->registrationDue = false;
@@ -614,6 +633,7 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
     public function retireIncomingAgentSends(): void
     {
         $this->linkClosed = true;
+        $this->retireVisitDispatch();
         try {
             $this->retireWindowRequests();
         } finally {
@@ -902,6 +922,8 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
             $workerDTO instanceof WorkerDeliverySettingsDTO => $this->handleWorkerDeliverySettingsMessage($workerDTO),
             $workerDTO instanceof WorkerUploadConsumedDTO => $this->handleWorkerUploadConsumedMessage($workerDTO),
             $workerDTO instanceof WorkerAgentStartedDTO => $this->handleAgentStartedMessage($workerDTO),
+            $workerDTO instanceof WorkerVisitClaimDTO => $this->handleVisitClaim($workerDTO),
+            $workerDTO instanceof WorkerVisitSettledDTO => $this->handleVisitSettled($workerDTO),
             $workerDTO instanceof WorkerAgentStartFailedDTO => $this->handleAgentStartFailedMessage($workerDTO),
             $workerDTO instanceof WorkerAgentStoppedDTO => $this->handleAgentStoppedMessage($workerDTO),
             $workerDTO instanceof WorkerAgentMessageDTO => $this->handleAgentMessageMessage($workerDTO),
@@ -1082,6 +1104,7 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
             || $workerDTO instanceof WorkerPageAccessReassessMessageDTO
             || $workerDTO instanceof WorkerPageAccessReassessConnectionsMessageDTO || $workerDTO instanceof WorkerTestCronFiredDTO
             || $workerDTO instanceof WorkerDbSyncMessageInterface || $workerDTO instanceof WorkerDbSyncClearedMessageDTO
+            || $workerDTO instanceof WorkerVisitClaimDTO
             || $workerDTO instanceof WorkerProtectedModeWindowRequestDTO || $workerDTO instanceof WorkerProtectedModeRequestDTO
             || $workerDTO instanceof WorkerGroupLeaveAllDTO || $workerDTO instanceof WorkerGroupOperationDTO
             || ($workerDTO instanceof WorkerGroupJoinDTO && $workerDTO->data->requestId !== null)
@@ -1131,6 +1154,12 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
      */
     private static function lifecycleAgentIdOf(WorkerDTO $workerDTO): ?string
     {
+        if ($workerDTO instanceof WorkerVisitClaimDTO) {
+            return $workerDTO->claim->agentId;
+        }
+        if ($workerDTO instanceof WorkerVisitSettledDTO) {
+            return $workerDTO->agentId;
+        }
         if ($workerDTO instanceof WorkerAgentStartedDTO || $workerDTO instanceof WorkerAgentStartFailedDTO
             || $workerDTO instanceof WorkerAgentStoppedDTO) {
             return $workerDTO->agentId;
@@ -1349,6 +1378,9 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
         }
 
         if ($this->agentManager->isAgentStarted($agentId)) {
+            if ($agentId === HilosAgentType::HILOS_ANALYTICS_VISITS && $agent !== null && $this->visitDispatch?->execution === $agent) {
+                $this->visitDispatch->reported = true;
+            }
             $this->workerServer->wakeAgentRecovery($agentId);
         }
 
@@ -1372,6 +1404,11 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
         $agent = $this->agentManager->getAgent($agentId);
         $pending = array_key_exists($agentId, $this->startsAwaitingReport);
         $placementId = $this->startsAwaitingReport[$agentId] ?? null;
+        if ($pending && $agentId === HilosAgentType::HILOS_ANALYTICS_VISITS) {
+            // A refused start created no writer.
+            $this->confirmVisitStopped();
+            $this->retireVisitDispatch();
+        }
         unset($this->startsAwaitingReport[$agentId]);
         $mirrors = $this->restartPageMirrors[$agentId] ?? null;
         if ($pending && $mirrors !== null) {
@@ -1433,6 +1470,11 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
         $agent = $this->agentManager->getAgent($agentId);
         $awaited = $this->awaitsStopReport($agentId);
         $expectedStop = $this->stopsAwaitingReport[$agentId] ?? null;
+        if ($agentId === HilosAgentType::HILOS_ANALYTICS_VISITS && $stopId === null
+            && ($awaited || $agent?->hasWorkerClient() !== true || $agent->getWorkerClient() !== $this)) {
+            // A spontaneous stop can name the linked instance, never an outstanding numbered order.
+            return;
+        }
         $discarding = $expectedStop === null ? null : ($this->discardingRestartPageMirrors[$agentId][$expectedStop] ?? null);
         $mirrors = $this->restartPageMirrors[$agentId] ?? $discarding;
         $retired = false;
@@ -1452,6 +1494,10 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
         $stopping = $expectedStop === null
             ? ($agent?->hasWorkerClient() === true && $agent->getWorkerClient() === $this ? $agent : null)
             : ($this->groupOwnersAwaitingStop[$expectedStop] ?? null);
+        if ($agentId === HilosAgentType::HILOS_ANALYTICS_VISITS) {
+            $this->confirmVisitStopped();
+            $this->retireVisitDispatch();
+        }
         unset($this->stopsAwaitingReport[$agentId], $this->startsAwaitingReport[$agentId]);
         if ($expectedStop !== null) {
             unset($this->groupOwnersAwaitingStop[$expectedStop]);
@@ -1552,7 +1598,7 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
      */
     private function handleWorkerDbReHydrateMessage(WorkerDbReHydrateMessageDTO $dto): void
     {
-        $this->agentManager->handleWorkerDbReHydrate($dto->agentId);
+        $this->agentManager->handleWorkerDbReHydrate($dto->agentId, $dto->rehydrateId);
     }
 
     /**
@@ -2267,6 +2313,216 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
             throw new InvalidFormatException('Agent restart request requires a registered worker');
         }
         $this->workerServer->getPageAgentRestartDoor()->requestPageAgentRestart($dto->data);
+    }
+
+    /**
+     * @param WorkerVisitDispatch $dispatch Original instance on this link
+     * @return bool Whether the local execution still owns this claim
+     */
+    private function currentVisitDispatch(WorkerVisitDispatch $dispatch): bool
+    {
+        $agentId = HilosAgentType::HILOS_ANALYTICS_VISITS;
+        if ($this->visitDispatch !== $dispatch || !$dispatch->reported || !$this->isRegistered() || $this->isDeparting()
+            || !$this->agentManager->isAgentStarted($agentId) || $this->agentManager->getAgent($agentId) !== $dispatch->execution
+            || !$dispatch->execution->hasWorkerClient() || $this->awaitsStopReport($agentId)) {
+            return false;
+        }
+        try {
+            return $dispatch->execution->getWorkerClient() === $this && $this->workerServer->retainsVisitExecution($this, $dispatch);
+        } catch (HilosException $failure) {
+            Logger::warning("Visit start unavailable: {$failure->getMessage()}");
+            return false;
+        }
+    }
+
+    /**
+     * @param WorkerVisitDispatch $dispatch Locally current execution
+     * @return bool Whether the order is confirmed now or the master runs standalone
+     */
+    private function confirmedVisitDispatch(WorkerVisitDispatch $dispatch): bool
+    {
+        return $dispatch->placementId === null
+            || $dispatch->placementId->equals(Hilos::$cluster->placement()?->confirmedLocalWorkerOrder(HilosAgentType::HILOS_ANALYTICS_VISITS));
+    }
+
+    /**
+     * @param WorkerVisitClaimDTO $request Numbered observation on this link
+     * @throws InvalidFormatException When the outcome cannot be addressed
+     */
+    private function handleVisitClaim(WorkerVisitClaimDTO $request): void
+    {
+        $dispatch = $this->visitDispatch;
+        $claim = $request->claim;
+        $now = TimeHelper::nowMs();
+        if ($request->requestId <= $this->lastVisitRequest || $dispatch?->hasGrant()) {
+            return;
+        }
+        $this->lastVisitRequest = $request->requestId;
+        if ($now >= $request->deadlineAtMs || $dispatch === null
+            || $dispatch->masterStart !== $claim->masterStart || $dispatch->startSequence !== $claim->startSequence
+            || !($dispatch->placementId?->equals($claim->placementId) ?? $claim->placementId === null)
+            || ($dispatch->request !== null && $now < $dispatch->request->deadlineAtMs)) {
+            $this->sendInTurn(new VisitClaimOutcomeDTO(
+                $claim->agentId, $claim->claimId, $request->requestId,
+                $now >= $request->deadlineAtMs ? DeliveryOutcome::Expired : DeliveryOutcome::Refused,
+            )->toJson(), $claim->agentId);
+            return;
+        }
+
+        $dispatch->request = $request;
+        $dispatch->claimEpoch = $this->workerServer->visitClaimEpoch();
+        $current = fn (): bool => $dispatch->request === $request && !$dispatch->hasGrant()
+            && $this->currentVisitDispatch($dispatch) && $this->confirmedVisitDispatch($dispatch);
+        $reply = new PeerRequestReply(function (PeerRequestOutcome $outcome, ?Closure $mayAdmit = null) use ($dispatch, $request, $current): void {
+            if ($dispatch->request !== $request || $this->visitDispatch !== $dispatch) {
+                return;
+            }
+            $this->sendVisitOutcome($dispatch, $request, $outcome->outcome, $current, $mayAdmit);
+        }, deadlineAtMs: $request->deadlineAtMs);
+        $reply->handle(function (PeerRequestReply $reply) use ($claim, $current): void {
+            if ($reply->nowMs() >= $reply->deadlineAtMs) {
+                $reply->expired();
+            } elseif (!$current()) {
+                $reply->refuse(DeliveryRefusalReason::StartRefused);
+            } elseif ($claim->placementId === null) {
+                $reply->done();
+            } else {
+                Hilos::$cluster->placement()->requestVisitClaim($claim, $reply, $current);
+            }
+        });
+    }
+
+    /**
+     * @param WorkerVisitDispatch $dispatch Host execution
+     * @param WorkerVisitClaimDTO $request Claim behind the answer
+     * @param DeliveryOutcome $outcome Terminal answer
+     * @param Closure(): bool $current Exact live worker and request
+     * @param ?Closure(): bool $mayAdmit Original placement and authority
+     * @throws InvalidFormatException When the outcome cannot be addressed
+     */
+    private function sendVisitOutcome(
+        WorkerVisitDispatch $dispatch, WorkerVisitClaimDTO $request, DeliveryOutcome $outcome, Closure $current, ?Closure $mayAdmit,
+    ): void {
+        $claim = $request->claim;
+        $line = static fn (DeliveryOutcome $answer): string =>
+            new VisitClaimOutcomeDTO($claim->agentId, $claim->claimId, $request->requestId, $answer)->toJson();
+        if ($outcome !== DeliveryOutcome::Done || TimeHelper::nowMs() >= $request->deadlineAtMs) {
+            $dispatch->request = null;
+            $this->sendInTurn($line(TimeHelper::nowMs() >= $request->deadlineAtMs ? DeliveryOutcome::Expired : $outcome), $claim->agentId);
+            return;
+        }
+
+        $permit = static function () use ($request, $current, $mayAdmit): bool {
+            try {
+                return TimeHelper::nowMs() < $request->deadlineAtMs && $current() && ($mayAdmit === null || $mayAdmit());
+            } catch (Throwable $failure) {
+                Logger::warning("Visit confirmation lost: {$failure->getMessage()}");
+                return false;
+            }
+        };
+        $this->writeInAgentTurn($claim->agentId, function () use ($line, $permit, $request, $dispatch): void {
+            $this->queueInTurnWrite(
+                $line(DeliveryOutcome::Done), $permit,
+                revokedMessage: $line(DeliveryOutcome::Unknown),
+                onStarted: function () use ($dispatch, $request): void {
+                    if ($this->visitDispatch === $dispatch && $dispatch->request === $request && !$dispatch->hasGrant()) {
+                        $dispatch->settleBy = $this->pulseNow() + WorkerVisitDispatch::INSTALL_SECONDS;
+                        $this->armVisitTimer($dispatch);
+                    }
+                },
+                onRevoked: static function () use ($dispatch, $request): void {
+                    if ($dispatch->request === $request) {
+                        $dispatch->request = null;
+                    }
+                },
+            );
+        });
+    }
+
+    /**
+     * @param WorkerVisitDispatch $dispatch Admission whose first byte left the IPC writer
+     * @throws EventLoopException When the settlement deadline cannot be armed
+     */
+    private function armVisitTimer(WorkerVisitDispatch $dispatch): void
+    {
+        $this->visitTimer ??= $this->circleLoop?->createTimer(fn () => $this->markReady());
+        $this->visitTimer?->armAt($dispatch->settleBy);
+    }
+
+    /**
+     * @param WorkerVisitSettledDTO $report Result of one installation
+     * @throws HilosException When replacing the worker execution fails
+     */
+    private function handleVisitSettled(WorkerVisitSettledDTO $report): void
+    {
+        $dispatch = $this->visitDispatch;
+        if ($dispatch?->settleBy !== null && $dispatch->request?->claim->claimId === $report->claimId) {
+            $this->finishVisitDispatch($dispatch, $report->installed && $this->pulseNow() < $dispatch->settleBy);
+        }
+    }
+
+    /**
+     * @param WorkerVisitDispatch $dispatch Execution whose settlement wait ended
+     * @param bool $installed Timely confirmation of the write
+     * @throws HilosException When replacing the worker execution fails
+     */
+    private function finishVisitDispatch(WorkerVisitDispatch $dispatch, bool $installed): void
+    {
+        $dispatch->settleBy = null;
+        $dispatch->installed = $installed;
+        $this->visitTimer?->close();
+        $this->visitTimer = null;
+        $this->applyVisitSettlement($dispatch);
+    }
+
+    /**
+     * @param WorkerVisitDispatch $dispatch Original claim with a fixed result
+     * @throws HilosException When replacing the worker execution fails
+     */
+    private function applyVisitSettlement(WorkerVisitDispatch $dispatch): void
+    {
+        $dispatch->placementReady = false;
+        if (!$this->currentVisitDispatch($dispatch)) {
+            $this->retireVisitDispatch();
+            return;
+        }
+        if (!$this->confirmedVisitDispatch($dispatch)) {
+            return;
+        }
+        $this->retireVisitDispatch();
+        if ($dispatch->installed) {
+            $this->workerServer->settleVisitRestore($dispatch);
+        } else {
+            $type = HilosAgentType::HILOS_ANALYTICS_VISITS;
+            if ($dispatch->placementId !== null) {
+                Hilos::$cluster->placement()->suspendLocalPlacement($type, $dispatch->placementId);
+            }
+            try {
+                $this->workerServer->restartAgentHere($type, null, $dispatch->placementId !== null);
+            } catch (NativeLogicException $failure) {
+                // A roster which failed to stop this execution must lose the worker before another start.
+                Logger::error("Visit replacement failed: {$failure->getMessage()}");
+                $this->markShouldClose();
+            }
+        }
+    }
+
+    /** Only an actual report crosses this barrier. The ordinary lost-link completion cannot do it. */
+    private function confirmVisitStopped(): void
+    {
+        $stopped = $this->visitStopped;
+        $this->visitStopped = null;
+        if ($stopped !== null) {
+            $this->agentManager->afterStreamedWrites($stopped);
+        }
+    }
+
+    /** Invalidate queued replies before any stop, replacement or loss can act on the roster. */
+    private function retireVisitDispatch(): void
+    {
+        $this->visitDispatch = null;
+        $this->visitTimer?->close();
+        $this->visitTimer = null;
     }
 
     /** @param WorkerProtectedModeEnableDTO $dto Request from this exact worker connection */
@@ -4027,12 +4283,19 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
      * @param ?string $agentIndex Agent index (optional)
      * @param list<string> $liveAcceptKeys Accept keys of the node's live sockets, for the roster reconcile (HIL-664)
      * @param ?PlacementId $placementId Managed order tied to the resulting report on this link
+     * @param ?int $startSequence Positive dispatch number assigned by the master
+     * @param ?string $masterStart Launch label for visits
+     * @param ?VisitRestore $visitRestore Pending restore round
+     * @throws InvalidFormatException When a dispatch or restore coordinate is invalid
      */
     public function sendAgentStart(
         string $agentType,
         ?string $agentIndex = null,
         array $liveAcceptKeys = [],
         ?PlacementId $placementId = null,
+        ?int $startSequence = null,
+        ?string $masterStart = null,
+        ?VisitRestore $visitRestore = null,
     ): void {
         // external-boundary: the neutral element of the agent id — a singleton is the bare type
         $agentId = $agentType . ($agentIndex !== null ? ":{$agentIndex}" : '');
@@ -4042,6 +4305,10 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
         $dto = new AgentStartDTO(
             agentId: $agentId,
             liveAcceptKeys: $liveAcceptKeys,
+            placementId: $placementId,
+            startSequence: $startSequence,
+            masterStart: $masterStart,
+            visitRestore: $visitRestore,
         );
 
         $mirrors = $this->restartPageMirrors[$agentId] ?? null;
@@ -4049,6 +4316,14 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
             $mirrors->omittedOpenings = array_diff_key($mirrors->stoppedOpenings ?? [], array_fill_keys($dto->liveAcceptKeys, true));
         }
         $this->startsAwaitingReport[$agentId] = $placementId;
+        if ($agentId === HilosAgentType::HILOS_ANALYTICS_VISITS) {
+            $this->retireVisitDispatch();
+            $execution = $this->agentManager->getAgent($agentId);
+            if ($execution !== null && $masterStart !== null && $startSequence !== null) {
+                $this->visitDispatch = new WorkerVisitDispatch($execution, $masterStart, $startSequence, $placementId, $visitRestore);
+                $this->visitStopped = $this->workerServer->trackVisitExecution($this, $startSequence);
+            }
+        }
         $this->sendInTurn($dto->toJson(), $agentId);
     }
 
@@ -4064,6 +4339,9 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
     {
         // external-boundary: the neutral element of the agent id — a singleton is the bare type
         $agentId = $agentType . ($agentIndex !== null ? ":{$agentIndex}" : '');
+        if ($agentId === HilosAgentType::HILOS_ANALYTICS_VISITS) {
+            $this->retireVisitDispatch();
+        }
         $this->agentDeliveries?->refuseRecovery($agentId);
         $stopId = $this->stopsAwaitingReport[$agentId] ??= ++$this->stopSequence;
         $execution = $this->agentManager->getAgent($agentId);
@@ -4365,6 +4643,21 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
         return hrtime(true) / TimeConstants::NS_PER_MILLISECOND / TimeConstants::MS_PER_SECOND;
     }
 
+    /** @internal Retire a superseded grant immediately. Leave the effect to this link's guarded turn. */
+    public function noteVisitPlacementChanged(): void
+    {
+        $dispatch = $this->visitDispatch;
+        if (!$dispatch?->hasGrant()) {
+            return;
+        }
+        if (!$this->currentVisitDispatch($dispatch)) {
+            $this->retireVisitDispatch();
+        } elseif ($dispatch->installed !== null && $this->confirmedVisitDispatch($dispatch)) {
+            $dispatch->placementReady = true;
+            $this->markReady();
+        }
+    }
+
     /** @return int Wall clock at first receipt of a declaration, in Unix microseconds */
     protected function pulseEpochUs(): int
     {
@@ -4457,6 +4750,12 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
             return;
         }
         if ($this->isRegistered) {
+            $dispatch = $this->visitDispatch;
+            if ($dispatch?->settleBy !== null && $this->pulseNow() >= $dispatch->settleBy) {
+                $this->finishVisitDispatch($dispatch, false);
+            } elseif ($dispatch?->placementReady) {
+                $this->applyVisitSettlement($dispatch);
+            }
             if ($this->pulseDue || $this->pulseTimer === null) {
                 $this->advancePulse();
             }
@@ -4542,6 +4841,9 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
         }
         $this->rosterClosed = true;
         $this->linkClosed = true;
+        // The ordinary loss report re-arms POLICY placement behind this link's streamed writes.
+        $this->retireVisitDispatch();
+        $this->visitStopped = null;
         $this->peerPageOpenings = [];
         if ($this->groupAttemptSlots !== []) {
             $this->workerServer->noteGroupAttemptDebt($this, false);
