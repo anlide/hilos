@@ -59,7 +59,7 @@ abstract class AbstractHilosProfileNotificationsPage extends AbstractHilosProfil
      * @param SourceChange $change Committed source fact
      * @return bool Whether to consider re-sending the affected person's page
      */
-    public static function observesAddressChange(SourceChange $change): bool
+    public static function observesPersonChange(SourceChange $change): bool
     {
         if (!$change->isDb()) {
             return false;

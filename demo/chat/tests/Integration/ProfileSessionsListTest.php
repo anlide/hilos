@@ -372,10 +372,8 @@ final class ProfileSessionsListTest extends IntegrationTestCase
             $payload[PagePayload::data][AbstractHilosProfileSecurityPage::SECOND_FACTOR_SECTION],
         );
         $this->socket->drain();
-        self::assertSame(
-            SecondFactorGroup::forUser($userId),
-            $this->socket->router->groupSubscriptionName(self::ACCEPT_KEY, SecondFactorGroup::NAME),
-        );
+        // The page stands at its person's agent: the socket master binds this group to the opening, and the worker does not join it.
+        self::assertNull($this->socket->router->groupSubscriptionName(self::ACCEPT_KEY, SecondFactorGroup::NAME));
     }
 
     public function testProfilePageKeepsDeletionWithoutSectionSummaries(): void

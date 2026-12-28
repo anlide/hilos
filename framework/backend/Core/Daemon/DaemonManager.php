@@ -16440,22 +16440,24 @@ abstract class DaemonManager extends BaseManager implements
      * Reports whether a signal may bind or release a page-scoped profile second-factor group.
      *
      * @param ?SignalDTO $signal Candidate signal about to enter a socket queue
-     * @return bool True when the router uses page-scoped profile second-factor membership and the signal carries a page answer or refusal
+     * @return bool Whether the signal carries the answer, refusal or move of a profile page served by its person
      */
     private function isPageScopedSecondFactorSignal(?SignalDTO $signal): bool
     {
-        if (Hilos::$sr?->usesPageScopedProfileSecondFactor() !== true
-            || $signal === null
+        if ($signal === null
             || $signal->signalType->getType() !== SignalTypeConstants::WS_USER
             || !$signal->data instanceof WebSocketSignalData) {
             return false;
         }
 
         $inner = $signal->data->data;
+        $page = match (true) {
+            $inner instanceof PageResponseSignalData => $inner->pageKey,
+            $inner instanceof PageSubscriptionErrorSignalData, $inner instanceof PageMovedSignalData => $inner->page,
+            default => null,
+        };
 
-        return $inner instanceof PageResponseSignalData
-            || $inner instanceof PageSubscriptionErrorSignalData
-            || $inner instanceof PageMovedSignalData;
+        return $page !== null && Hilos::$sr?->isPersonProfilePage($page) === true;
     }
 
     /**
@@ -16476,8 +16478,8 @@ abstract class DaemonManager extends BaseManager implements
     ): void {
         $router = Hilos::$sr;
         $signal = $dispatch->getSignal();
-        if ($router === null || !$router->usesPageScopedProfileSecondFactor()
-            || $signal === null || $signal->signalType->getType() !== SignalTypeConstants::WS_USER
+        if ($router === null || $signal === null
+            || $signal->signalType->getType() !== SignalTypeConstants::WS_USER
             || !$signal->data instanceof WebSocketSignalData
             || $signal->data->targetAcceptKey !== $client->acceptKey) {
             return;
@@ -16492,7 +16494,7 @@ abstract class DaemonManager extends BaseManager implements
             $deliveryId = $signal->meta[WebSocketPageSubscribeSignalDTO::DELIVERY_ID] ?? null;
             if (!is_string($page) || $page === '' || !is_string($deliveryId) || $deliveryId === ''
                 || $page !== $inner->pageKey
-                || !$router->isProfileSectionPage($page)
+                || !$router->isPersonProfilePage($page)
                 || !is_array($inner->payload->data[AbstractHilosProfileSectionPage::SECOND_FACTOR_SECTION] ?? null)) {
                 return;
             }
@@ -16512,7 +16514,8 @@ abstract class DaemonManager extends BaseManager implements
         if ($inner instanceof PageSubscriptionErrorSignalData || $inner instanceof PageMovedSignalData) {
             $page = $rerouteOpeningPage ?? ($signal->meta[WebSocketPageSubscribeSignalDTO::PAGE] ?? null);
             $openingId = $rerouteOpeningId ?? ($signal->meta[WebSocketPageSubscribeSignalDTO::DELIVERY_ID] ?? null);
-            if (!is_string($page) || $page === '' || !is_string($openingId) || $openingId === '' || $page !== $inner->page) {
+            if (!is_string($page) || $page === '' || !is_string($openingId) || $openingId === '' || $page !== $inner->page
+                || !$router->isPersonProfilePage($page)) {
                 return;
             }
             $router->leavePageScopedLocalGroup($client->acceptKey, $page, $openingId);
@@ -16709,6 +16712,17 @@ abstract class DaemonManager extends BaseManager implements
                 // at the agent of the page it left - a live page dead with nothing to notice it.
                 $subscription = Hilos::$sr->pageSubscription($signal->data->acceptKey);
                 if ($subscription?->page !== $reassessedPage) {
+                    // A page served by its type needs no record to be routed. For a tab on another node
+                    // the record is on that node, and the frame goes to the agent here or nowhere.
+                    if (Hilos::$sr->pageAgentIndexRoute($reassessedPage) !== null) {
+                        $address = $this->resolvePageAgentAddress($reassessedPage, $signal->data->acceptKey, $signal->data->params);
+                        $agent = Hilos::$sr->pageAgentForRemoteConnection($signal->data->acceptKey, $reassessedPage, $address);
+                        $workerServer = $this->findWorkerServer();
+                        if ($agent !== null && $workerServer !== null) {
+                            $this->deliverLocalSignalAgent($dispatch, $workerServer, $agent, $signal);
+                        }
+                        $dispatch->cancel();
+                    }
                     return;
                 }
                 if (Hilos::$sr->pageAgentIndexRoute($reassessedPage)?->source?->followsConnectionIdentity() === true) {

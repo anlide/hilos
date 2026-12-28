@@ -659,12 +659,29 @@ by-user criterion of a rights change, unchanged. The pages a freeze closes get t
 On each node the announcement follows everything that its sender sent earlier on the
 same peer link. A rights write by a third node may arrive by another link, so its
 causal lead over the announcement is not ordered by that channel; the reader has the
-same guarantee as any other read of a remote replica. One known limit remains:
-a per-instance page (`PageAgentIndexRoute`) open on another master is re-decided on
-the page agent's node, where there is no bound connection entry; the frame is dropped
-with "has no destination". No demo declares such a page.
+same guarantee as any other read of a remote replica.
 
-**A re-decision is not a re-subscribe.** The frame never passes through
+**A tab on another node is re-judged by the agent that serves it.** The bound record
+of a per-instance page (`PageAgentIndexRoute`) is kept by the master holding the
+socket, while the mirror the sweep walks is in a worker of the agent's node. The
+master of that node has no record for such a connection, so it resolves the agent by
+the rule that addressed the subscribe: the route param, or the person behind the
+connection in its own runtime copy. It hands the frame to that agent and never to
+another node. The answer goes to the tab the way any page answer does, under the
+token of the page's opening, so the socket master releases with a refusal, and binds
+again with the next whole answer, what belongs to that opening. The profile pages
+[served by their person](instance-owners.md#what-a-subscription-reads) and the shop's
+product, cart and checkout are such pages.
+
+The frame is dropped without an error line when nobody on the node can answer it: the
+address leads to another node or to the page's fallback agent, or the person is not
+known there yet. So is the frame of a connection of this node with no record of the
+page: that tab has left it. A guest's page served by the fallback agent, like the
+shop's cart, is therefore not re-judged by the sweep while its tab is on another node.
+A change of the person behind the connection does not depend on the sweep: for a page
+that follows the connection's identity the socket master queues the re-decision itself.
+
+**A re-decision is not a re-subscribe.** The frame has its own branch in
 `DaemonManager::updateSubscriptions`, because a real re-subscribe carries three
 side effects that have no place here: the registry entry would be rewritten, the
 connection's table viewports would be dropped ("a (re)subscribe reloads the page"),

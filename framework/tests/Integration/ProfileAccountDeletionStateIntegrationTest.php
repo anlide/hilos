@@ -297,7 +297,10 @@ final class ProfileAccountDeletionStateIntegrationTest extends ProfileIntegratio
     }
 
     /**
-     * Subscribes a tab: one whole answer, then the joins of the tab's person to both groups of the root.
+     * Subscribes a tab: one whole answer, then the joins of the tab's person to the groups of the root.
+     *
+     * A shared agent joins both groups; the person's own agent leaves the second-factor one to the socket
+     * master, which binds it to the page opening.
      *
      * @param class-string<AbstractHilosProfilePage> $pageClass Page to subscribe to
      * @param PageAgentInterface $agent Agent serving it
@@ -313,7 +316,11 @@ final class ProfileAccountDeletionStateIntegrationTest extends ProfileIntegratio
         );
 
         $payload = self::answerPayload(Hilos::$sr?->getNextQueuedSignal(), $tab);
-        foreach ([SecondFactorGroup::forUser($userId), AccountDeletionGroup::forUser($userId)] as $group) {
+        $joinedGroups = match ($pageClass) {
+            ProfileDeletionPage::class => [AccountDeletionGroup::forUser($userId)],
+            ProfileDeletionSharedPage::class => [SecondFactorGroup::forUser($userId), AccountDeletionGroup::forUser($userId)],
+        };
+        foreach ($joinedGroups as $group) {
             $join = Hilos::$sr?->getNextQueuedSignal();
             self::assertInstanceOf(GroupOperationDispatch::class, $join);
             self::assertSame([$tab, $group], [$join->acceptKey, $join->operation->group]);

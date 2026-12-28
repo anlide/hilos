@@ -19,16 +19,6 @@ use Hilos\Core\Router\SignalRouter;
 final class ChatSignalRouter extends SignalRouter
 {
     /**
-     * Binds profile second-factor group membership to each open profile page on the socket master.
-     *
-     * @return bool Always true for Chat
-     */
-    public function usesPageScopedProfileSecondFactor(): bool
-    {
-        return true;
-    }
-
-    /**
      * Returns chat project facade for topology registry reads.
      *
      * @return class-string<Hilos> Chat project facade class

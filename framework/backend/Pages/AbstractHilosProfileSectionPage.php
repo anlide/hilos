@@ -18,6 +18,7 @@ use Hilos\Core\Page\Exception\PageConflictException;
 use Hilos\Core\Page\PageAccessLevel;
 use Hilos\Core\Page\PageReach;
 use Hilos\Core\Page\PageRouteParams;
+use Hilos\Core\Source\SourceChange;
 use Hilos\Database\Context\HilosDbContext;
 use Hilos\Hilos;
 use Hilos\HilosException;
@@ -60,6 +61,32 @@ abstract class AbstractHilosProfileSectionPage extends AbstractPage
     ];
 
     /**
+     * Reports whether this section's own address names the person behind the connection.
+     *
+     * The address alone switches the section over: its live full answers, its second-factor membership and
+     * the groups it stays out of all follow from this one answer.
+     *
+     * @return bool Whether the section is served by the agent of the person behind the connection
+     */
+    final public static function servedByPerson(): bool
+    {
+        return (static::SUBSCRIPTION_AGENT_INDEX[PageAgentIndexKey::SOURCE] ?? null) === PageAgentIndexSource::SESSION_USER;
+    }
+
+    /**
+     * Reports whether a committed fact can change the section's full answer beyond what its lists and groups deliver.
+     *
+     * Asked only of a section served by its person; whose fact it is, the browser context settles.
+     *
+     * @param SourceChange $change Committed source fact
+     * @return bool Whether to consider re-sending the affected person's page, never by default
+     */
+    public static function observesPersonChange(SourceChange $change): bool
+    {
+        return false;
+    }
+
+    /**
      * Keeps the common snapshot authoritative even when a project contributes its own body.
      *
      * A section that follows the person behind the connection is answered by that person's agent
@@ -78,7 +105,7 @@ abstract class AbstractHilosProfileSectionPage extends AbstractPage
             return null;
         }
         if (
-            (static::SUBSCRIPTION_AGENT_INDEX[PageAgentIndexKey::SOURCE] ?? null) === PageAgentIndexSource::SESSION_USER
+            static::servedByPerson()
             && (!$this->agent instanceof AbstractUserAgent || $this->agent->getIndex() !== (string)$userId)
         ) {
             throw new PageConflictException('The profile owner is not available at this agent');
@@ -104,8 +131,8 @@ abstract class AbstractHilosProfileSectionPage extends AbstractPage
     /**
      * Joins the common live source before running the section's own after-response work.
      *
-     * When the router binds profile second-factor membership to the page opening at the socket master,
-     * the worker-side group join is skipped while the section's own after-response hook still runs.
+     * The socket master binds the second-factor group of a section served by its person to the page opening,
+     * so the worker joins it only for a section at a shared agent. The section's own hook runs for both.
      *
      * @param string $acceptKey Subscribing connection
      * @param PageRouteParams $params Parameters passed to the section's after-response hook
@@ -119,7 +146,7 @@ abstract class AbstractHilosProfileSectionPage extends AbstractPage
             return;
         }
 
-        if (Hilos::$sr?->usesPageScopedProfileSecondFactor() !== true) {
+        if (!static::servedByPerson()) {
             SecondFactorGroup::join($acceptKey, $userId, $this->getAgentSignalSource());
         }
         $this->onProfileSubscribeAfterResponse($acceptKey, $params);

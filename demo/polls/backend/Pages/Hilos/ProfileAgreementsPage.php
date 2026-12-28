@@ -4,11 +4,21 @@ declare(strict_types=1);
 
 namespace Demo\Polls\Pages\Hilos;
 
-use Demo\Polls\Constants\AgentType;
+use Demo\Polls\Agents\Hilos\UserAgent;
+use Demo\Polls\Agents\Hilos\UsersLibraryAgent;
 use Hilos\Pages\AbstractHilosProfileAgreementsPage;
 
-/** Binds the personal legal section to the polls subscription owner. */
+/**
+ * Polls binding of the framework current-user legal agreements page.
+ *
+ * Served by the person's own agent, which projects both legal sections from its retained acceptance
+ * memory; a guest is refused at the users library.
+ *
+ * @property UserAgent|UsersLibraryAgent $agent
+ */
 final class ProfileAgreementsPage extends AbstractHilosProfileAgreementsPage
 {
-    public const string SUBSCRIPTION_AGENT_TYPE = AgentType::POLLS;
+    public const string SUBSCRIPTION_AGENT_TYPE = self::PERSON_SUBSCRIPTION_AGENT_TYPE;
+
+    public const array SUBSCRIPTION_AGENT_INDEX = self::PERSON_SUBSCRIPTION_AGENT_INDEX;
 }

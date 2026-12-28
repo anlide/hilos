@@ -4,15 +4,22 @@ declare(strict_types=1);
 
 namespace Demo\Polls\Pages\Hilos;
 
-use Demo\Polls\Constants\AgentType;
+use Demo\Polls\Agents\Hilos\UserAgent;
+use Demo\Polls\Agents\Hilos\UsersLibraryAgent;
 use Hilos\Pages\AbstractHilosProfilePage;
 
 /**
- * Polls demo binding of the framework's profile root (HIL-1169).
+ * Polls binding of the framework current-user profile page.
  *
- * Binds the agent serving the framework's account and shared profile payload.
+ * Served by the person's own agent, which answers the account deletion state from its memory;
+ * a guest is refused at the users library.
+ * Account writes remain on the users library; the profile is a reading surface.
+ *
+ * @property UserAgent|UsersLibraryAgent $agent
  */
 final class ProfilePage extends AbstractHilosProfilePage
 {
-    public const string SUBSCRIPTION_AGENT_TYPE = AgentType::POLLS;
+    public const string SUBSCRIPTION_AGENT_TYPE = self::PERSON_SUBSCRIPTION_AGENT_TYPE;
+
+    public const array SUBSCRIPTION_AGENT_INDEX = self::PERSON_SUBSCRIPTION_AGENT_INDEX;
 }

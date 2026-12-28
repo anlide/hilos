@@ -6,7 +6,6 @@ namespace Demo\Chat\Pages\Hilos;
 
 use Demo\Chat\Agents\Hilos\UserAgent;
 use Demo\Chat\Agents\Hilos\UsersLibraryAgent;
-use Hilos\Core\Page\PageRouteParams;
 use Hilos\Pages\AbstractHilosProfileAgreementsPage;
 
 /**
@@ -23,14 +22,4 @@ final class ProfileAgreementsPage extends AbstractHilosProfileAgreementsPage
     public const string SUBSCRIPTION_AGENT_TYPE = self::PERSON_SUBSCRIPTION_AGENT_TYPE;
 
     public const array SUBSCRIPTION_AGENT_INDEX = self::PERSON_SUBSCRIPTION_AGENT_INDEX;
-
-    /**
-     * Leaves the staleness group unjoined: this page receives complete answers on acceptance facts.
-     *
-     * @param string $acceptKey Subscribing connection
-     * @param PageRouteParams $params Route parameters, unused
-     */
-    protected function onProfileSubscribeAfterResponse(string $acceptKey, PageRouteParams $params): void
-    {
-    }
 }

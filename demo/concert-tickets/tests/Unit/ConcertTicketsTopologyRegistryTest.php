@@ -343,8 +343,8 @@ final class ConcertTicketsTopologyRegistryTest extends TestCase
     public function testEveryProfileSectionBindsTheIdentityList(): void
     {
         self::assertSame(ProfilePage::class, Hilos::PAGES[ProfilePage::PAGE]);
-        self::assertSame(AgentType::CONCERT_TICKETS, ProfilePage::SUBSCRIPTION_AGENT_TYPE);
-        self::assertSame(AgentType::CONCERT_TICKETS, Hilos::getPageRoutes()[ProfilePage::PAGE]);
+        self::assertSame(HilosAgentType::HILOS_USER, ProfilePage::SUBSCRIPTION_AGENT_TYPE);
+        self::assertSame(HilosAgentType::HILOS_USER, Hilos::getPageRoutes()[ProfilePage::PAGE]);
         self::assertSame(
             HilosProfileIdentitiesBrowserList::class,
             Hilos::BROWSER_LISTS[HilosProfileIdentitiesBrowserList::LIST],
@@ -1515,11 +1515,41 @@ final class ConcertTicketsTopologyRegistryTest extends TestCase
         }
     }
 
-    /** The Daemon environment pages name the node whose replica serves them. */
-    public function testOnlyDaemonEnvironmentPageUsesNodeAddressedSubscription(): void
+    /**
+     * The profile pages name the person behind the connection, and the Daemon environment pages
+     * name the node whose replica serves them.
+     */
+    public function testOnlyListedProfileAndDaemonEnvironmentPagesNameAnInstance(): void
     {
         $routes = Hilos::getPageAgentIndexRoutes();
-        $this->assertSame([DaemonEnvPage::PAGE, DaemonEnvOrphansPage::PAGE], array_keys($routes));
+        $this->assertSame(
+            [
+                DaemonEnvPage::PAGE,
+                DaemonEnvOrphansPage::PAGE,
+                ProfileNotificationsPage::PAGE,
+                ProfilePage::PAGE,
+                ProfileSignInPage::PAGE,
+                ProfileSessionsPage::PAGE,
+                ProfileSecurityPage::PAGE,
+                ProfileAgreementsPage::PAGE,
+                ProfileDataPage::PAGE,
+            ],
+            array_keys($routes),
+        );
+        foreach ([
+            ProfileNotificationsPage::PAGE,
+            ProfilePage::PAGE,
+            ProfileSignInPage::PAGE,
+            ProfileSessionsPage::PAGE,
+            ProfileSecurityPage::PAGE,
+            ProfileAgreementsPage::PAGE,
+            ProfileDataPage::PAGE,
+        ] as $page) {
+            $this->assertSame(HilosAgentType::HILOS_USER, Hilos::getPageRoutes()[$page]);
+            $this->assertSame('session_user', $routes[$page]->source->value);
+            $this->assertNull($routes[$page]->param);
+            $this->assertSame(HilosAgentType::HILOS_USERS_LIBRARY, $routes[$page]->fallbackAgentType);
+        }
         foreach ([DaemonEnvPage::PAGE, DaemonEnvOrphansPage::PAGE] as $page) {
             $this->assertSame('node_param', $routes[$page]->source->value);
             $this->assertSame('nodeId', $routes[$page]->param);
@@ -1537,7 +1567,7 @@ final class ConcertTicketsTopologyRegistryTest extends TestCase
             ProfileDataPage::class,
         ] as $page) {
             $this->assertSame($page, Hilos::PAGES[$page::PAGE]);
-            $this->assertSame(AgentType::CONCERT_TICKETS, $page::SUBSCRIPTION_AGENT_TYPE);
+            $this->assertSame(HilosAgentType::HILOS_USER, $page::SUBSCRIPTION_AGENT_TYPE);
         }
         $this->assertArrayNotHasKey(HilosPageConstants::HILOS_PROFILE_AGREEMENTS_HISTORY, Hilos::PAGES);
 
@@ -1571,6 +1601,10 @@ final class ConcertTicketsTopologyRegistryTest extends TestCase
         $this->assertSame(
             ProfileSignInPage::PAGE,
             Hilos::getPageActionRoutes()[HilosSignalConstants::HILOS_LINK_OAUTH_START],
+        );
+        $this->assertSame(
+            HilosAgentType::HILOS_USER,
+            Hilos::getActionAgentRoutes()[HilosSignalConstants::HILOS_LINK_OAUTH_START],
         );
     }
 

@@ -1018,9 +1018,11 @@ and `secondFactor` snapshot with the page's `buildProfilePagePayload()`
 contribution through `PagePayload::over()`. The required
 `HilosProfileIdentitiesBrowserList` supplies `profileIdentities` in that same
 initial `page_response`. Its final `onSubscribeAfterResponse()` joins the
-existing `SecondFactorGroup` before calling the protected
-`onProfileSubscribeAfterResponse()` hook, so project overrides keep the common
-snapshot and membership. The Security page does not build a second copy of the
+existing `SecondFactorGroup` for a section at a shared agent, while the socket
+master binds that group to the opening of a section served by its person
+([What a subscription reads](instance-owners.md#what-a-subscription-reads)); it
+then calls the protected `onProfileSubscribeAfterResponse()` hook, so project
+overrides keep the common snapshot and membership. The Security page does not build a second copy of the
 second-factor state. These hooks add no action request, signal, DTO, or response
 envelope.
 

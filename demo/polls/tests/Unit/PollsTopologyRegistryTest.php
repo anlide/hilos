@@ -1339,11 +1339,41 @@ final class PollsTopologyRegistryTest extends TestCase
         $this->assertSame(array_keys(Hilos::PAGES), array_keys(Hilos::getPageRoutes()));
     }
 
-    /** The Daemon environment page names the node whose replica serves it. */
-    public function testOnlyDaemonEnvironmentPageUsesNodeAddressedSubscription(): void
+    /**
+     * The profile pages name the person behind the connection, and the Daemon environment pages
+     * name the node whose replica serves them.
+     */
+    public function testOnlyListedProfileAndDaemonEnvironmentPagesNameAnInstance(): void
     {
         $routes = Hilos::getPageAgentIndexRoutes();
-        $this->assertSame([DaemonEnvPage::PAGE, DaemonEnvOrphansPage::PAGE], array_keys($routes));
+        $this->assertSame(
+            [
+                DaemonEnvPage::PAGE,
+                DaemonEnvOrphansPage::PAGE,
+                ProfilePage::PAGE,
+                ProfileSignInPage::PAGE,
+                ProfileSessionsPage::PAGE,
+                ProfileSecurityPage::PAGE,
+                ProfileAgreementsPage::PAGE,
+                ProfileAgreementsHistoryPage::PAGE,
+                ProfileDataPage::PAGE,
+            ],
+            array_keys($routes),
+        );
+        foreach ([
+            ProfilePage::PAGE,
+            ProfileSignInPage::PAGE,
+            ProfileSessionsPage::PAGE,
+            ProfileSecurityPage::PAGE,
+            ProfileAgreementsPage::PAGE,
+            ProfileAgreementsHistoryPage::PAGE,
+            ProfileDataPage::PAGE,
+        ] as $page) {
+            $this->assertSame(HilosAgentType::HILOS_USER, Hilos::getPageRoutes()[$page]);
+            $this->assertSame('session_user', $routes[$page]->source->value);
+            $this->assertNull($routes[$page]->param);
+            $this->assertSame(HilosAgentType::HILOS_USERS_LIBRARY, $routes[$page]->fallbackAgentType);
+        }
         foreach ([DaemonEnvPage::PAGE, DaemonEnvOrphansPage::PAGE] as $page) {
             $this->assertSame('node_param', $routes[$page]->source->value);
             $this->assertSame('nodeId', $routes[$page]->param);
@@ -1948,7 +1978,7 @@ final class PollsTopologyRegistryTest extends TestCase
         }
     }
 
-    /** Profile sections are bound to the polls agent with their browser lists and data. */
+    /** Profile sections are bound to the agent of their person with their browser lists and data. */
     public function testProfileSectionsAreActivated(): void
     {
         foreach ([
@@ -1958,7 +1988,7 @@ final class PollsTopologyRegistryTest extends TestCase
             ProfileAgreementsHistoryPage::class,
         ] as $page) {
             $this->assertSame($page, Hilos::PAGES[$page::PAGE]);
-            $this->assertSame(AgentType::POLLS, $page::SUBSCRIPTION_AGENT_TYPE);
+            $this->assertSame(HilosAgentType::HILOS_USER, $page::SUBSCRIPTION_AGENT_TYPE);
         }
 
         $this->assertSame(
@@ -2016,6 +2046,13 @@ final class PollsTopologyRegistryTest extends TestCase
             ProfileAgreementsHistoryPage::PAGE,
             Hilos::getPageActionRoutes()[HilosSignalConstants::HILOS_LEGAL_REVISION_CHANGES],
         );
+        foreach ([
+            HilosSignalConstants::HILOS_LINK_OAUTH_START,
+            HilosSignalConstants::HILOS_LEGAL_REVISION_TEXT,
+            HilosSignalConstants::HILOS_LEGAL_REVISION_CHANGES,
+        ] as $action) {
+            $this->assertSame(HilosAgentType::HILOS_USER, Hilos::getActionAgentRoutes()[$action]);
+        }
     }
 
     /** Pins the Daemon feature, six page routes and all three agent placements. */

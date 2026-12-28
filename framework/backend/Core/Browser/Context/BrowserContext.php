@@ -7,6 +7,7 @@ namespace Hilos\Core\Browser\Context;
 use Hilos\Auth\Impersonation\ImpersonationSettings;
 use Hilos\Auth\Impersonation\Takeover;
 use Hilos\Auth\Session\SessionCarrier;
+use Hilos\Constants\HilosAgentType;
 use Hilos\Constants\HilosPageConstants;
 use Hilos\Constants\HttpConstants;
 use Hilos\Constants\SignalConstants;
@@ -68,6 +69,7 @@ use Hilos\Core\Page\PageResource;
 use Hilos\Core\Page\PageRouteParams;
 use Hilos\Core\Page\PageSignalRouter;
 use Hilos\Pages\AbstractHilosI18nPage;
+use Hilos\Pages\AbstractHilosProfileSectionPage;
 use Hilos\Pages\ChangeLog\AbstractHilosChangeLogDashboardPage;
 use Hilos\Pages\Contacts\AbstractHilosContactsPage;
 use Hilos\Pages\Contacts\AbstractHilosPublicContactsPage;
@@ -132,6 +134,7 @@ use Hilos\Database\Exception\View\Item\PropertyNotFoundException;
 use Hilos\Database\Object\Exception\ObjectGetIdStringNotImplementedException;
 use Hilos\I18n\Browser\CountryCardBrowserData;
 use Hilos\I18n\Browser\LanguageCardBrowserData;
+use Hilos\Database\Object\Item\Identity as ObjectIdentity;
 use Hilos\Database\Object\Item\SecondFactor as ObjectSecondFactor;
 use Hilos\Database\Settings\Exception\SettingException;
 use Hilos\Database\View\Collection\DbCollection;
@@ -149,6 +152,7 @@ use Hilos\Runtime\View\DTO\HilosUserPresenceSummary;
 use Hilos\Tables\Users\HilosMergeCandidatesTable;
 use Hilos\Tables\Users\HilosUserDetailBrowserTable;
 use Hilos\Tables\Users\HilosUserTableRow;
+use Hilos\Users\Agent\UserProfileMemory;
 use Hilos\Utils\Helpers\TimeHelper;
 use Hilos\Utils\Logger;
 use Throwable;
@@ -1972,6 +1976,94 @@ abstract class BrowserContext
     }
 
     /**
+     * Selects the open profile section whose person a committed fact concerns.
+     *
+     * Only a registered section served by the agent of the person behind the connection is considered, and only
+     * while its subscription still stands at the agent of the person the connection names now. A clear, and a fact
+     * whose owner stays unknown, answer true: the section is rebuilt rather than left stale. Asked beside
+     * {@see self::observesOwnPageChange()}, so a project that overrides that hook without its parent loses nothing here.
+     *
+     * @param string $page Page name from the subscription mirror
+     * @param string $acceptKey Subscriber connection whose session and serving agent must agree
+     * @param SourceChange $change Grouped DB or RT fact
+     * @return bool Whether this person's subscription needs a new full answer
+     * @throws DatabaseException When resolving the owner of an address update fails in storage
+     * @throws InvalidArgumentException When a loaded address row does not match its collection
+     * @throws LogicException When an address collection lacks its configured class links
+     * @throws RtActionsStateCollectionNullException When runtime connection state is unavailable
+     * @throws RtCollectionNotReadableException When the runtime connections collection is unreadable
+     */
+    private function observesPersonPageChange(string $page, string $acceptKey, SourceChange $change): bool
+    {
+        $pageClass = $this->hilosClass::PAGES[$page] ?? null;
+        if (!is_string($pageClass) || !is_subclass_of($pageClass, AbstractHilosProfileSectionPage::class)
+            || !$pageClass::servedByPerson() || !$pageClass::observesPersonChange($change)
+        ) {
+            return false;
+        }
+
+        $subscription = Hilos::$sr?->pageSubscription($acceptKey);
+        if ($subscription?->page !== $page) {
+            return false;
+        }
+
+        $connection = Hilos::$rt?->sessionConnectionsRegistry()[$acceptKey] ?? null;
+        if ($connection === null || $connection->staleSince() !== null || $connection->userId === null) {
+            return false;
+        }
+
+        $userId = $connection->userId;
+        if ($subscription->agentType !== HilosAgentType::HILOS_USER || $subscription->agentIndex !== (string)$userId) {
+            return false;
+        }
+
+        if ($change->mutationType === TableMutationType::Clear) {
+            return true;
+        }
+
+        $people = UserProfileMemory::peopleNamed($change->row, $change->previous);
+        if ($people !== []) {
+            return in_array($userId, $people, true);
+        }
+
+        $addressOwner = $change->mutationType === TableMutationType::Update ? self::notificationAddressOwner($change) : null;
+
+        return $addressOwner === null || $addressOwner === $userId;
+    }
+
+    /**
+     * Resolves the owner omitted by an address update that carries no ownership edit.
+     * The keyed lookup reuses the loaded ORM row and can load a cold key for routing.
+     *
+     * @param SourceChange $change Significant update with no named owner
+     * @return ?int Current owner of the identity or push subscription, or null when the fact must be handled conservatively
+     * @throws DatabaseException When the keyed lookup fails in storage
+     * @throws InvalidArgumentException When a loaded address row does not match its collection
+     * @throws LogicException When an address collection lacks its configured class links
+     */
+    private static function notificationAddressOwner(SourceChange $change): ?int
+    {
+        $id = (int)$change->sourceId;
+        $fields = $change->row + $change->previous;
+        if ($id <= 0 || (string)$id !== $change->sourceId
+            || array_key_exists(UserProfileMemory::PERSON_COLUMN, $fields)
+            || array_key_exists(ObjectIdentity::userId, $fields)
+        ) {
+            return null;
+        }
+
+        try {
+            return match ($change->sourceKey) {
+                HilosDbContext::identities => (Hilos::$db?->identities[$id] ?? null)?->userId,
+                HilosDbContext::pushSubscriptions => (Hilos::$db?->pushSubscriptions[$id] ?? null)?->userId,
+                default => null,
+            };
+        } catch (CollectionNotFoundException|DbCollectionNotReadableException) {
+            return null;
+        }
+    }
+
+    /**
      * Refuses open pages whose row a raw change of this flush deleted, before grouping hides it.
      *
      * Walks the subscription mirror and each connection's page resource, not every account.
@@ -3438,7 +3530,8 @@ abstract class BrowserContext
             return;
         }
 
-        $observed = $this->observesOwnPageChange($page, $acceptKey, $change);
+        $observed = $this->observesOwnPageChange($page, $acceptKey, $change)
+            || $this->observesPersonPageChange($page, $acceptKey, $change);
         if (!$this->isFanOutCurrent($acceptKey)) {
             return;
         }

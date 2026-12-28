@@ -151,13 +151,17 @@ facades.
 
 ### Profile Page Registrations
 
-The framework profile has nine page types. Chat's Overview, Ways to sign in,
-Notifications, Security, Sessions, Devices, Agreements, Revision history and Your data are
-served by the person's own agent. These pages index by the current connection's person with
-`SUBSCRIPTION_AGENT_INDEX` set to `SESSION_USER`, with the users library as the
-fallback; the library refuses a guest with 401 because there is no person
-instance to address. Every other current profile page subscription uses its
-demo's shared agent type and has no per-person `SUBSCRIPTION_AGENT_INDEX`.
+The framework profile has nine page types. Every profile page registered in chat,
+pmd, concert-tickets, polls and roblox-game-server is served by the person's own
+agent: 35 of the 61 subscriptions below. Each of these pages names
+`PERSON_SUBSCRIPTION_AGENT_TYPE` and `PERSON_SUBSCRIPTION_AGENT_INDEX` of
+`AbstractHilosProfileSectionPage` as its own `SUBSCRIPTION_AGENT_TYPE` and
+`SUBSCRIPTION_AGENT_INDEX`. The index follows the current connection's person
+(`SESSION_USER`), with the users library as the fallback; the library refuses a
+guest with 401 because there is no person instance to address. The profile pages
+of the remaining eight demos use their demo's shared agent type and have no
+per-person `SUBSCRIPTION_AGENT_INDEX`. That address is the whole switch; what
+follows from it is in [What a subscription reads](architecture/instance-owners.md#what-a-subscription-reads).
 Each demo registers its personal `UserAgent` separately; the counts below cover
 only registered profile page subscriptions. The table counts only profile-page
 `SelfConnectionBrowserData` bindings, even where a demo uses that data on other
@@ -166,10 +170,10 @@ pages. These 13 demo registrations total 61 profile page subscriptions.
 | Demo | Registered profile pages | Count | `SelfConnectionBrowserData` pages | Planned move to the person's agent |
 |---|---|---:|---|---|
 | chat | Overview; Ways to sign in; Notifications; Sessions; Devices; Security; Agreements; Revision history; Your data | 9 | Overview; Sessions | Overview (built, HIL-2701)<br>Ways to sign in (built, HIL-2702)<br>Security (built, HIL-2703)<br>Sessions (built, HIL-2704)<br>Notifications (built, HIL-2705)<br>Devices (built, HIL-2706)<br>Agreements (built, HIL-2707)<br>Revision history (built, HIL-2708)<br>Your data (built, HIL-2709) |
-| pmd | Overview; Ways to sign in; Notifications; Sessions; Devices; Security; Agreements; Your data | 8 | Overview; Sessions | Move each listed page subscription (not in the code yet — HIL-2713) |
-| concert-tickets | Overview; Ways to sign in; Notifications; Sessions; Security; Agreements; Your data | 7 | Overview; Sessions | Move each listed page subscription (not in the code yet — HIL-2713) |
-| polls | Overview; Ways to sign in; Sessions; Security; Agreements; Revision history; Your data | 7 | Overview; Sessions | Move each listed page subscription (not in the code yet — HIL-2713) |
-| roblox-game-server | Overview; Notifications; Sessions; Your data | 4 | Overview; Sessions | Move each listed page subscription (not in the code yet — HIL-2713) |
+| pmd | Overview; Ways to sign in; Notifications; Sessions; Devices; Security; Agreements; Your data | 8 | Overview; Sessions | Each listed page subscription (built, HIL-2713) |
+| concert-tickets | Overview; Ways to sign in; Notifications; Sessions; Security; Agreements; Your data | 7 | Overview; Sessions | Each listed page subscription (built, HIL-2713) |
+| polls | Overview; Ways to sign in; Sessions; Security; Agreements; Revision history; Your data | 7 | Overview; Sessions | Each listed page subscription (built, HIL-2713) |
+| roblox-game-server | Overview; Notifications; Sessions; Your data | 4 | Overview; Sessions | Each listed page subscription (built, HIL-2713) |
 | binance-btc-tracker | Overview; Notifications; Your data | 3 | — | Move each listed page subscription (not in the code yet — HIL-2714) |
 | ecommerce-shop | Overview; Notifications; Your data | 3 | — | Move each listed page subscription (not in the code yet — HIL-2714) |
 | file-gallery-manager | Overview; Notifications; Your data | 3 | — | Move each listed page subscription (not in the code yet — HIL-2714) |
@@ -184,7 +188,7 @@ All 61 current profile subscriptions have the required list registered in
 `SelfConnectionBrowserData` also carries `User::name`; concert-tickets and polls
 bind only its RT connection data. The full move of all 61 profile subscriptions
 lands with HIL-2714 (not in the code yet — HIL-2714). The read, update and
-release rule and the per-page chat actions remain in
+release rule and the per-page actions remain in
 [instance-owner memory](architecture/instance-owners.md#memory).
 
 ## Page Catalog And Head

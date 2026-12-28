@@ -15,7 +15,6 @@ use Demo\Chat\Core\Router\DTO\BotMessageSignalData;
 use Demo\Chat\Moderation\ChatModerationKindKey;
 use Hilos\Files\DTO\FilesPublishedSignalData;
 use Hilos\Core\Router\SignalData;
-use Hilos\Core\Router\SignalRouter;
 use Hilos\Moderation\DTO\ModerationVerdictSignalData;
 use Hilos\Moderation\ModerationKindKey;
 use Hilos\Constants\HilosSignalConstants;
@@ -438,13 +437,11 @@ final class ChatSignalRouterTest extends TestCase
         $this->assertSame([], $destinations);
     }
 
-    public function testUsesPageScopedProfileSecondFactorOverridesFrameworkDefault(): void
+    public function testAProfilePageIsKnownAsItsPersonsAndAnOrdinaryPageIsNot(): void
     {
-        $chatRouter = new ChatSignalRouter();
+        $router = new ChatSignalRouter();
 
-        self::assertTrue($chatRouter->usesPageScopedProfileSecondFactor());
-        self::assertFalse(new SignalRouter()->usesPageScopedProfileSecondFactor());
-        self::assertTrue($chatRouter->isProfileSectionPage(HilosPageConstants::HILOS_PROFILE_SECURITY));
-        self::assertFalse($chatRouter->isProfileSectionPage(PageConstants::BOT));
+        self::assertTrue($router->isPersonProfilePage(HilosPageConstants::HILOS_PROFILE_SECURITY));
+        self::assertFalse($router->isPersonProfilePage(PageConstants::BOT));
     }
 }

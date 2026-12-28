@@ -4073,6 +4073,37 @@ class SignalRouter
     }
 
     /**
+     * Names the agent of this node that serves a per-instance page to a connection held by another node.
+     *
+     * The subscription record lives on the master holding the socket, so a re-decision a worker here
+     * built from its mirror finds none, and {@see DaemonManager} resolves the address by the rule that
+     * addressed the subscribe. Null means nobody here can answer, and that is not an error: this node
+     * holds the connection and its tab has left the page, the address leads to another node or to the
+     * page's fallback agent, or the person behind the connection is not known here yet.
+     *
+     * @param string $acceptKey Connection whose page is re-judged
+     * @param string $page Per-instance page being re-judged
+     * @param ?PageAgentAddress $address Address the page's rule resolves to for that connection
+     * @return ?AgentDestination Agent running on this node, or null when the re-decision has no addressee here
+     * @throws EnvException When the placement lookup reads cluster configuration and it is invalid
+     */
+    public function pageAgentForRemoteConnection(string $acceptKey, string $page, ?PageAgentAddress $address): ?AgentDestination
+    {
+        // The fallback agent and a person not known yet are both named without an instance.
+        if ($address === null || ($address->agentIndex === null && $address->agentNode === null)
+            || Hilos::$cluster?->clientLocation()?->nodeFor($acceptKey) === null) {
+            return null;
+        }
+
+        $agent = $this->pageServingAgent(
+            new PageSubscription($page, [], $address->agentType, $address->agentIndex, $address->agentNode),
+        );
+        $destination = $agent === null ? null : $this->placeAgentDestination($agent);
+
+        return $destination instanceof AgentDestination ? $destination : null;
+    }
+
+    /**
      * Reports whether the project registered a page class that serves this key.
      *
      * Dashboard and child cards ask the same question as subscription routing. The
@@ -4088,28 +4119,19 @@ class SignalRouter
     }
 
     /**
-     * Reports whether profile sections bind their second-factor group to the open page at the socket master.
+     * Reports whether a registered page key is a profile section served by the agent of the person behind the connection.
      *
-     * Projects that leave this disabled keep the worker-issued second-factor group join on profile subscribe.
+     * The socket master binds the second-factor group of such a page to its opening; a profile section left
+     * at a shared agent keeps the join its worker issues on subscribe.
      *
-     * @return bool True when profile second-factor membership is owned by the page opening on the socket master
+     * @param string $page Page key from a subscription answer, refusal or move
+     * @return bool Whether the registered page is a profile section addressed to its person
      */
-    public function usesPageScopedProfileSecondFactor(): bool
-    {
-        return false;
-    }
-
-    /**
-     * Reports whether a registered page key belongs to the shared profile section hierarchy.
-     *
-     * @param string $page Page key from a subscription answer
-     * @return bool True when the registered page class extends AbstractHilosProfileSectionPage
-     */
-    public function isProfileSectionPage(string $page): bool
+    public function isPersonProfilePage(string $page): bool
     {
         $pageClass = $this->hilosClass()::PAGES[$page] ?? null;
 
-        return is_string($pageClass) && is_subclass_of($pageClass, AbstractHilosProfileSectionPage::class);
+        return is_string($pageClass) && is_subclass_of($pageClass, AbstractHilosProfileSectionPage::class) && $pageClass::servedByPerson();
     }
 
     /**

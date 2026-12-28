@@ -260,29 +260,24 @@ final class ProfileHeadPageTest extends IntegrationTestCase
         self::assertSame(['projectTable' => ['rows' => []]], $contribution->tables);
         self::assertSame(['projectWindow' => ['rows' => []]], $contribution->windows);
         self::assertSame(['projectRefusal' => ['errorCode' => 'forbidden']], $contribution->refusedWindows);
-        $payload = $this->subscribe($page);
-        self::assertSame(SecondFactorStateProjector::stateFor($this->userId)->toArray(), $payload->data[$page::SECOND_FACTOR_SECTION]);
-        self::assertSame(Hilos::hasFeature(HilosFeature::PROFILE_PHOTO), $payload->data[$page::PROFILE_PHOTO_SECTION]);
-        self::assertSame('project body', $payload->data['project']);
-        self::assertSame(['entity' => ['id' => 1]], $payload->entities);
-        self::assertSame(['items' => []], $payload->lists['projectList']);
-        self::assertArrayHasKey(HilosProfileIdentitiesBrowserList::LIST, $payload->lists);
-        self::assertSame(['projectTable' => ['rows' => []]], $payload->tables);
-        self::assertSame([], $this->joins);
-        self::assertNull($this->socket->router->groupSubscriptionName(self::ACCEPT_KEY, SecondFactorGroup::NAME));
-        self::assertTrue($this->hookRanAfterResponse);
-        self::assertFalse($this->commonJoinPrecededHook);
-
-        $legacyPayload = $this->subscribe($page, new SignalRouter());
-        self::assertSame(SecondFactorStateProjector::stateFor($this->userId)->toArray(), $legacyPayload->data[$page::SECOND_FACTOR_SECTION]);
-        self::assertSame('project body', $legacyPayload->data['project']);
-        self::assertTrue($this->hookRanAfterResponse);
-        self::assertTrue($this->commonJoinPrecededHook);
-        self::assertSame([SecondFactorGroup::forUser($this->userId)], $this->joins);
-        self::assertSame(
-            SecondFactorGroup::forUser($this->userId),
-            $this->socket->router->groupSubscriptionName(self::ACCEPT_KEY, SecondFactorGroup::NAME),
-        );
+        // The fixture page stands at the shared chat agent, so its worker joins the group under either router.
+        foreach ([new ChatSignalRouter(), new SignalRouter()] as $router) {
+            $payload = $this->subscribe($page, $router);
+            self::assertSame(SecondFactorStateProjector::stateFor($this->userId)->toArray(), $payload->data[$page::SECOND_FACTOR_SECTION]);
+            self::assertSame(Hilos::hasFeature(HilosFeature::PROFILE_PHOTO), $payload->data[$page::PROFILE_PHOTO_SECTION]);
+            self::assertSame('project body', $payload->data['project']);
+            self::assertSame(['entity' => ['id' => 1]], $payload->entities);
+            self::assertSame(['items' => []], $payload->lists['projectList']);
+            self::assertArrayHasKey(HilosProfileIdentitiesBrowserList::LIST, $payload->lists);
+            self::assertSame(['projectTable' => ['rows' => []]], $payload->tables);
+            self::assertTrue($this->hookRanAfterResponse);
+            self::assertTrue($this->commonJoinPrecededHook);
+            self::assertSame([SecondFactorGroup::forUser($this->userId)], $this->joins);
+            self::assertSame(
+                SecondFactorGroup::forUser($this->userId),
+                $this->socket->router->groupSubscriptionName(self::ACCEPT_KEY, SecondFactorGroup::NAME),
+            );
+        }
     }
 
     /**

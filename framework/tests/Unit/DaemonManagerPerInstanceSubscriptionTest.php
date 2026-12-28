@@ -11,8 +11,12 @@ use Generator;
 use Hilos\Cluster\AgentSignalMesh;
 use Hilos\Cluster\ClusterContext;
 use Hilos\Cluster\ClusterNode;
+use Hilos\Cluster\Connections\ClusterAcceptKey;
+use Hilos\Cluster\Connections\ClusterClientLocation;
 use Hilos\Cluster\NodeIdentity;
 use Hilos\Cluster\NodeRole;
+use Hilos\Cluster\Placement\AgentLocation;
+use Hilos\Cluster\WorkerPlacement;
 use Hilos\Constants\SignalConstants;
 use Hilos\Constants\SignalTypeConstants;
 use Hilos\Core\Agent\AbstractAgent;
@@ -39,7 +43,9 @@ use Hilos\Core\Page\AbstractPage;
 use Hilos\Core\Page\AbstractPageFactory;
 use Hilos\Core\Page\ActionRouteConfig;
 use Hilos\Core\Page\DTO\PageResponseSignalData;
+use Hilos\Core\Page\Exception\PageAccountFrozenException;
 use Hilos\Core\Page\PageAccessReassessment;
+use Hilos\Core\Page\PageRouteParams;
 use Hilos\Core\Page\PageSignalRouter;
 use Hilos\Core\Router\PageSubscription;
 use Hilos\Core\Router\Destination\AgentAddressedDestination;
@@ -69,6 +75,7 @@ use Hilos\Socket\WebSocket\DTO\WebSocketPageUnsubscribeSignalDTO;
 use Hilos\Socket\WebSocket\DTO\WebSocketPageUpdateSubscriptionSignalDTO;
 use Hilos\Socket\Worker\DTO\DaemonAgentMessageDTO;
 use Hilos\Socket\Worker\WorkerDTO;
+use Hilos\Utils\Logger;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use ReflectionClass;
@@ -613,6 +620,112 @@ final class DaemonManagerPerInstanceSubscriptionTest extends TestCase
         $this->assertSame(PerInstanceChatPage::SUBSCRIPTION_AGENT_TYPE, $subscription->agentType);
         $this->assertSame('42', $subscription->agentIndex);
         $this->assertSame([], $manager->deliveries());
+    }
+
+    /** @return iterable<string, array{string, array<string, string>, string}> Page, params and the agent of this node they name */
+    public static function remoteTabPages(): iterable
+    {
+        yield 'the person behind the connection' => [PerInstanceProfilePage::PAGE, [], PerInstanceProfilePage::SUBSCRIPTION_AGENT_TYPE . ':7'];
+        yield 'a route param' => [PerInstanceChatPage::PAGE, ['chatId' => '42'], PerInstanceChatPage::SUBSCRIPTION_AGENT_TYPE . ':42'];
+        yield 'a node param' => [PerInstanceNodePage::PAGE, ['nodeId' => 'node-A'], PerInstanceNodePage::SUBSCRIPTION_AGENT_TYPE];
+    }
+
+    /**
+     * The tab is connected to another node, so this master holds no record of its page. The worker's
+     * mirror does, and the frame built from it goes back to the agent that keeps the page here.
+     *
+     * @param string $page Page open in the tab
+     * @param array<string, string> $params Params its subscription holds
+     * @param string $agent Address the frame is handed to
+     */
+    #[DataProvider('remoteTabPages')]
+    public function testAReDecisionOfATabOnAnotherNodeGoesToTheAgentServingItHere(string $page, array $params, string $agent): void
+    {
+        $manager = $this->clusterManager();
+
+        $this->queueReDecision(self::keyMintedBy('node-B'), $page, $params);
+        $manager->drainQueue();
+
+        $this->assertSame([SignalTypeConstants::PAGE_ACCESS_REASSESS . '@' . $agent], $manager->deliveries());
+    }
+
+    /** @return iterable<string, array{string, ?int, bool}> Node holding the tab, person behind it, whether the agent runs elsewhere */
+    public static function reDecisionsWithNobodyToAnswer(): iterable
+    {
+        yield 'a tab of this node that left the page' => ['node-A', 7, false];
+        yield 'an agent running on another node' => ['node-B', 7, true];
+        yield 'a guest served by the fallback agent' => ['node-B', null, false];
+    }
+
+    /**
+     * @param string $node Node the tab is connected to
+     * @param ?int $userId Person behind the connection, or null for a guest
+     * @param bool $agentElsewhere Whether the person's agent runs on another node
+     */
+    #[DataProvider('reDecisionsWithNobodyToAnswer')]
+    public function testAReDecisionNobodyHereCanAnswerIsDroppedWithoutAnError(string $node, ?int $userId, bool $agentElsewhere): void
+    {
+        $manager = $this->clusterManager();
+        Hilos::$browser->identity = ConnectionIdentity::resolved($userId);
+        if ($agentElsewhere) {
+            Hilos::$cluster->registerWorkerPlacement(new class implements WorkerPlacement {
+                public function locate(string $agentType, ?string $agentIndex): AgentLocation
+                {
+                    return AgentLocation::onNode('node-B');
+                }
+            });
+        }
+        $logFile = (string) tempnam(sys_get_temp_dir(), 'hilos-re-decision-log');
+        Logger::setLogFile($logFile);
+        try {
+            $this->queueReDecision(self::keyMintedBy($node), PerInstanceProfilePage::PAGE, []);
+            $manager->drainQueue();
+
+            $this->assertSame([], $manager->addressed());
+            $this->assertSame([], $manager->deliveries());
+            $this->assertSame('', file_get_contents($logFile));
+        } finally {
+            new ReflectionProperty(Logger::class, 'logFile')->setValue(null, null);
+            unlink($logFile);
+        }
+    }
+
+    /**
+     * The socket master releases and binds what belongs to the opening by its token, so both answers
+     * to a tab on another node have to name the opening the worker's mirror was registered for.
+     */
+    public function testBothAnswersOfAReDecisionForATabOnAnotherNodeNameItsOpening(): void
+    {
+        $manager = $this->clusterManager();
+        $master = Hilos::$sr;
+        $acceptKey = self::keyMintedBy('node-B');
+        $page = PerInstancePublicIdentityPage::PAGE;
+        $opening = $acceptKey . ':1';
+        $frozen = true;
+        $worker = new PerInstanceIdentityTestWorker(1, new PerInstanceIdentityTestAgent('7'));
+        Hilos::$sr = $master;
+        $worker->pageRouterFor = static function (AgentInterface $agent) use (&$frozen): PageSignalRouter {
+            return new PageSignalRouter(new PerInstanceFrozenTestPageFactory($agent, static function () use (&$frozen): bool {
+                return $frozen;
+            }), new ActionRouteConfig());
+        };
+        $worker->router->subscribeToPage($page, new WebSocketPageSubscribeSignalDTO($acceptKey, $page, deliveryId: $opening));
+        $worker->router->bindPageAgent($acceptKey, $page, PerInstancePublicIdentityPage::SUBSCRIPTION_AGENT_TYPE, '7');
+        $manager->observeWorkerMessages(static fn (DaemonAgentMessageDTO $message) => $worker->deliver($message));
+
+        foreach ([SignalConstants::SUBSCRIPTION_PAGE_ERROR, SignalTypeConstants::PAGE_RESPONSE] as $answerName) {
+            $worker->queueConnectionReassessmentOn($master, $acceptKey);
+            $manager->drainQueue();
+
+            $answer = $worker->router->getNextQueuedSignal();
+            $this->assertSame($answerName, $answer?->signalName->getName());
+            $this->assertInstanceOf(WebSocketSignalData::class, $answer->data);
+            $this->assertSame($acceptKey, $answer->data->targetAcceptKey);
+            $this->assertSame($page, $answer->meta[WebSocketPageSubscribeSignalDTO::PAGE] ?? null);
+            $this->assertSame($opening, $answer->meta[WebSocketPageSubscribeSignalDTO::DELIVERY_ID] ?? null);
+            $this->assertNull($worker->router->getNextQueuedSignal());
+            $frozen = false;
+        }
     }
 
     public function testASubscriptionWaitsForTheIdentityAndIsServedByThePersonsInstanceOnceItArrives(): void
@@ -1199,6 +1312,43 @@ final class DaemonManagerPerInstanceSubscriptionTest extends TestCase
         return $manager;
     }
 
+    /** @return PerInstanceMasterTestManager Master of node-A in a cluster, telling its own connections from foreign ones */
+    private function clusterManager(): PerInstanceMasterTestManager
+    {
+        $this->enableCluster();
+        Hilos::$cluster->registerClientLocation(new ClusterClientLocation('node-A'));
+        $manager = $this->manager();
+        Hilos::$browser->identity = ConnectionIdentity::resolved(7);
+
+        return $manager;
+    }
+
+    /**
+     * @param string $node Node that accepted the connection
+     * @return string Connection key naming that node
+     */
+    private static function keyMintedBy(string $node): string
+    {
+        return ClusterAcceptKey::compose($node, str_repeat('k', ClusterAcceptKey::RANDOM_LENGTH));
+    }
+
+    /**
+     * Queues the frame a worker of this node builds from its subscription mirror.
+     *
+     * @param string $acceptKey Connection holding the page
+     * @param string $page Page being re-judged
+     * @param array<string, string> $params Params of its subscription
+     */
+    private function queueReDecision(string $acceptKey, string $page, array $params): void
+    {
+        Hilos::$sr->queueSignal(
+            new SignalSource(SignalSource::WORKER),
+            new SignalType(SignalTypeConstants::PAGE_ACCESS_REASSESS),
+            new SignalName($page),
+            new WebSocketPageSubscribeSignalDTO($acceptKey, $page, $params),
+        );
+    }
+
     private function enableCluster(): void
     {
         putenv('CLUSTER_ENABLED=true');
@@ -1592,6 +1742,45 @@ final class PerInstanceIdentityTestPageFactory extends AbstractPageFactory
     public function hasPage(string $pageName): bool
     {
         return $pageName === PerInstancePublicIdentityPage::PAGE || $pageName === PerInstanceAuthenticatedIdentityPage::PAGE;
+    }
+}
+
+/** @extends AbstractPageFactory<AbstractAgent> */
+final class PerInstanceFrozenTestPageFactory extends AbstractPageFactory
+{
+    /**
+     * @param AbstractAgent $agent Agent serving the page
+     * @param Closure(): bool $frozen Whether the person is frozen at the moment of the answer
+     */
+    public function __construct(AbstractAgent $agent, private readonly Closure $frozen)
+    {
+        parent::__construct($agent);
+    }
+
+    protected function createPage(string $pageName): AbstractPage
+    {
+        return new class($this->agent, $this->frozen) extends PerInstancePublicIdentityPage {
+            /**
+             * @param AbstractAgent $agent Agent serving the page
+             * @param Closure(): bool $frozen Whether the person is frozen at the moment of the answer
+             */
+            public function __construct(AbstractAgent $agent, private readonly Closure $frozen)
+            {
+                parent::__construct($agent);
+            }
+
+            protected function onSubscribeBeforeResponse(string $acceptKey, PageRouteParams $params): void
+            {
+                if (($this->frozen)()) {
+                    throw new PageAccountFrozenException();
+                }
+            }
+        };
+    }
+
+    public function hasPage(string $pageName): bool
+    {
+        return $pageName === PerInstancePublicIdentityPage::PAGE;
     }
 }
 

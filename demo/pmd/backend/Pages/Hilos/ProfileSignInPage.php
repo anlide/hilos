@@ -4,9 +4,9 @@ declare(strict_types=1);
 
 namespace Demo\Pmd\Pages\Hilos;
 
-use Demo\Pmd\Agents\PmdAgent;
+use Demo\Pmd\Agents\Hilos\UserAgent;
+use Demo\Pmd\Agents\Hilos\UsersLibraryAgent;
 use Demo\Pmd\Auth\PmdOAuthConfig;
-use Demo\Pmd\Constants\AgentType;
 use Hilos\Auth\OAuth\OAuthService;
 use Hilos\HilosException;
 use Hilos\Pages\AbstractHilosProfileSignInPage;
@@ -18,11 +18,15 @@ use Hilos\Pages\AbstractHilosProfileSignInPage;
  * this page draws are among what its link start reads, so the page declares no list of
  * its own - one here would replace the parent's rather than add to it.
  *
- * @property PmdAgent $agent
+ * Served by the person's own agent; a guest is refused at the users library.
+ *
+ * @property UserAgent|UsersLibraryAgent $agent
  */
 final class ProfileSignInPage extends AbstractHilosProfileSignInPage
 {
-    public const string SUBSCRIPTION_AGENT_TYPE = AgentType::PMD;
+    public const string SUBSCRIPTION_AGENT_TYPE = self::PERSON_SUBSCRIPTION_AGENT_TYPE;
+
+    public const array SUBSCRIPTION_AGENT_INDEX = self::PERSON_SUBSCRIPTION_AGENT_INDEX;
 
     /**
      * Shares the users library's provider wiring, so link start and return use the same signer.

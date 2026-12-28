@@ -152,10 +152,10 @@ declaration; the two shapes, the reason and the price of each are in
 
 The person's agent declares the index, idle window, row claim and child-set
 claims (HIL-630), and takes the frames of the edits that have moved to it
-(HIL-1404). The shop's `CheckoutPage` and chat's profile
-[Overview, Ways to sign in, Notifications, Security, Sessions, Devices, Agreements, Revision history and Your data](#what-a-subscription-reads)
-address the person's agent.
-Every other registered profile page still goes to its project's shared agent.
+(HIL-1404). The shop's `CheckoutPage` and every registered
+[profile page](#what-a-subscription-reads) of chat, pmd, concert-tickets, polls
+and roblox-game-server address the person's agent.
+The profile pages of the other demos still go to their project's shared agent.
 
 - The agent index is the instance id. The first frame addressed to it raises
   it, and `AgentRegistryKey::IDLE_TIMEOUT` lets it stop when idle. Follow
@@ -410,15 +410,32 @@ account and one whose erasure has begun are refused in the same words as an edit
 
 ### What a subscription reads
 
-The person's own agent serves chat's Overview, Ways to sign in, Notifications,
-Security, Sessions, Devices, Agreements, Revision history and Your data. The shared
-agents of the demos serve the remaining registered profile pages. A section moves to
-the person's agent by naming
+The person's own agent serves every profile page that chat, pmd, concert-tickets,
+polls and roblox-game-server register. The shared agents of the other demos serve
+theirs. A section moves to the person's agent by naming
 `PERSON_SUBSCRIPTION_AGENT_TYPE` and
 `PERSON_SUBSCRIPTION_AGENT_INDEX` as its own `SUBSCRIPTION_AGENT_TYPE` and
 `SUBSCRIPTION_AGENT_INDEX`: the address is the person behind the connection,
 and the users library refuses a guest. Such a section answers 409 at any other
 agent before it reads anything of the person.
+
+The address is the only switch. `AbstractHilosProfileSectionPage::servedByPerson()`
+reads it, and a project adds no flag, router override or browser context hook of
+its own. Besides that refusal, three things follow for a section served by its
+person:
+
+- **Second factor.** The socket master binds `SecondFactorGroup` to the page
+  opening; at a shared agent the worker joins the group.
+- **Live full answers.** A committed fact the section names in
+  `observesPersonChange()` re-sends the whole page to that person's open tabs:
+  `legalAcceptances` for Agreements and Revision history, addresses and push
+  devices for Notifications, nothing by default. Whose fact it is, the private
+  `BrowserContext::observesPersonPageChange()` settles. It is asked beside
+  `observesOwnPageChange()`, so a project that overrides that hook without its
+  parent loses no profile update.
+- **Legal group.** Agreements and Revision history stay out of
+  `LegalAgreementsGroup`; only a section at a shared agent joins it.
+
 [`AbstractHilosProfileSectionPage`](page-head.md#profile-subscription-and-head-api)
 offers both constants. It requires `AUTHENTICATED` and adds the project's
 `profilePhoto` flag and `secondFactor` to the section's own data.
@@ -441,20 +458,17 @@ person's agent. An update published to `SecondFactorGroup` is built by
 `stateFor()`, while `PROFILE_SECOND_FACTOR_*` commands remain on the users
 library, so an answer and an update share one computation.
 
-Membership in `SecondFactorGroup` depends on
-`SignalRouter::usesPageScopedProfileSecondFactor()` (default `false`). When
-`false` (every demo other than chat),
-`AbstractHilosProfileSectionPage::onSubscribeAfterResponse()` issues the
-worker-side `SecondFactorGroup::join()` after the answer. When `true`
-(`ChatSignalRouter::usesPageScopedProfileSecondFactor()` in chat, covering
-every registered `AbstractHilosProfileSectionPage` subclass there),
-`AbstractHilosProfileSectionPage::onSubscribeAfterResponse()` skips that
-worker-side join while still calling `onProfileSubscribeAfterResponse()` (so
-section groups such as `AccountDeletionGroup`, `LegalAgreementsGroup` and
-`DataExportGroup` keep their own joins). Instead, the socket master binds
+Membership in `SecondFactorGroup` follows the section's address. For a section
+at a shared agent `AbstractHilosProfileSectionPage::onSubscribeAfterResponse()`
+issues the worker-side `SecondFactorGroup::join()` after the answer. For a
+section served by its person it skips that worker-side join while still calling
+`onProfileSubscribeAfterResponse()` (so the Overview joins
+`AccountDeletionGroup` and Your data joins `DataExportGroup` as before).
+Instead, the socket master, which recognizes such a page by
+`SignalRouter::isPersonProfilePage()`, binds
 `SecondFactorGroup::forUser($userId)` in its local `SubscriptionRegistry` to
 that exact page opening after the socket admits a complete `page_response` for
-a registered profile section carrying the `secondFactor` array, with a matching
+such a section carrying the `secondFactor` array, with a matching
 opening token (`DELIVERY_ID`), live page-delivery identity, and a confirmed RT
 connection row and `membershipGeneration` (`readConfirmedLocalGroupIdentity()`).
 A partial response without `secondFactor`, a missing opening token or an
@@ -519,22 +533,24 @@ the exact current page opening and the live membership and generation
   `legalAgreements`. `legalRevisions` comes from the shared catalog. A history
   page at the shared agent takes its marks through `stateFor()` and joins
   `LegalAgreementsGroup`.
-- Chat's Agreements and Revision history leave `LegalAgreementsGroup`
-  unjoined through `onProfileSubscribeAfterResponse()`.
-  `ChatBrowserContext::observesOwnPageChange()` watches applied
-  `legalAcceptances` changes naming the subscribed owner in the new or previous
-  row, as well as a clear or a fact without a named owner. The worker applies
-  any acceptance-memory invalidation before `BrowserContext::resendPageWhole()`
-  produces one complete `page_response` per affected active subscription in the flush.
+- Agreements and Revision history the person's agent serves leave
+  `LegalAgreementsGroup` unjoined in `onProfileSubscribeAfterResponse()`.
+  Their `observesPersonChange()` names `legalAcceptances`, and
+  `BrowserContext::observesPersonPageChange()` picks the changes naming the
+  subscribed owner in the new or previous row, as well as a clear or a fact
+  without a named owner. The worker applies any acceptance-memory invalidation
+  before `BrowserContext::resendPageWhole()` produces one complete
+  `page_response` per affected active subscription in the flush.
 - On a Notifications page the person's agent serves, the first answer and each
   full resend take notification preferences and addresses from that person's
   memory. The projector builds the available channels and their settings.
   `AbstractHilosProfileNotificationsPage::addressSectionCard()` supplies the
-  sign-in link when the project serves that section. Chat's browser context
-  re-sends the complete page for committed identity creation, deletion or
-  transfer, changes to identity type, verification or identifier, and
-  push-subscription creation, deletion or transfer or a change to `goneAt`.
-  It matches the row and previous row to the current subscription's person
+  sign-in link when the project serves that section. The page's
+  `observesPersonChange()` names the facts that re-send it whole: committed
+  identity creation, deletion or transfer, changes to identity type, verification
+  or identifier, and push-subscription creation, deletion or transfer or a change
+  to `goneAt`. `BrowserContext::observesPersonPageChange()` matches the row and
+  previous row to the current subscription's person
   with `UserProfileMemory::peopleNamed()` (`user_id` or `userId`). Both named owners
   qualify on a transfer. For an update that omits ownership fields, the context
   reads the owner by primary key in the typed identity or push-subscription
@@ -557,25 +573,28 @@ the exact current page opening and the live membership and generation
   agent fails the page whole. A committed creation, expiry, renewal or removal
   of a device reaches each open Devices tab of that person as a `page_response`
   carrying the `profileDevices` list alone. The channel state, `hasAddress` of
-  push included, comes with a complete answer: chat's Devices screen reads it
-  from there and does not apply `notification_preferences_changed`.
+  push included, comes with a complete answer: the Devices screens of chat and
+  pmd read it from there and do not apply `notification_preferences_changed`.
 
-Changing a read source does not reroute a page. The last column says what each
-chat subscription takes from the person's agent and names its leaf. See
+Changing a read source does not reroute a page. In the table, a section served by
+its person is one whose address names the person's agent; the same section at a
+shared agent keeps the collection reads and the worker-side groups. The last
+column says what a section takes from the person's agent and names the leaf that
+moved it first, in chat; the other four demos moved with HIL-2713. See
 [app topology](../app-topology.md) for project bindings. The
 [release rule](#releasing-one-connection) applies to every row.
 
-| Section | Source today | Updates today | Planned move in chat |
+| Section | Source today | Updates today | At the person's agent |
 |---|---|---|---|
-| Overview | Name where bound, `accountDeletions`, shared time zone list; in chat the name and the deletion state come from the memory of the person's agent | `selfConnection` for name changes, `AccountDeletionGroup` for deletion state | Name and deletion state from memory, each tab with its own connection (built, HIL-2701). |
-| Ways to sign in | Common `profileIdentities` list, project providers; in chat the list takes identities and credentials from the person's agent | List follows identity and credential changes, including labels | Sign-in methods and passkeys from memory (built, HIL-2702). |
-| Security | Common `secondFactor` snapshot; in chat it comes from the memory of the person's agent | `SecondFactorGroup` (bound to the open profile page on the socket master in chat) | Common `secondFactor` state from memory without a second copy or moving `PROFILE_SECOND_FACTOR_*` commands, with page-scoped `SecondFactorGroup` membership in chat (built, HIL-2703). |
-| Sessions | Name where bound, DB sessions, RT tabs, current session by connection; in chat the name comes from the memory of the person's agent while DB sessions and RT tabs stay with their sources | `selfConnection` and DB/RT changes to `profileSessions` | Name from memory alongside common section state, keeping DB session and RT tab sources intact (built, HIL-2704). |
-| Notifications | Preferences and addresses from the person's memory in chat. The projector checks available channels and settings, and the page supplies the optional sign-in link from the project catalog | The existing `notification_preferences_changed` group signal updates channel switches. A committed identity or push-subscription fact affecting the open subscription causes a full `page_response` rebuild from memory and project state | Preferences and addresses from the person's agent. The notification library forwards `profile_notification_channel_set` to that agent, which writes the preference and sends the per-person channel map. |
-| Devices | DB push subscriptions including expired rows, notification channel state; in chat the devices, preferences and addresses come from the memory of the person's agent | `profileDevices` list changes; the channel state comes with a complete `page_response` | Personal subscriptions from memory alongside channel state (built, HIL-2706). |
-| Agreements | DB acceptances, catalog and date at reply time; in chat the acceptances come from the memory of the person's agent | `LegalAgreementsGroup` updates state, and a change of held or current revision triggers a full refresh of state and texts together; in chat the page leaves `LegalAgreementsGroup` unjoined and re-sends the complete `page_response` on committed `legalAcceptances` DB-sync facts | Apply the current catalog and date to acceptances in memory, with complete page resends on acceptance facts (built, HIL-2707). |
-| Revision history | Personal acceptance marks on shared published revisions. Chat reads the marks from the person's agent's memory. | Chat re-sends the complete `page_response` on acceptance facts. Shared-agent pages update marks through `LegalAgreementsGroup`. Text and comparison are on demand. | Read marks from memory against the shared history and re-send on acceptance facts (built, HIL-2708). |
-| Your data | Export agent's `dataExports` row for this person or its absence; in chat the person's agent serves the page, taking the common sections from memory and still reading `dataExports` | `DataExportGroup` reports readiness and other changes for that person | Served by the person's agent, with the export agent still supplying copy state and updates (built, HIL-2709). |
+| Overview | Name where bound, `accountDeletions`, shared time zone list; served by its person, the name and the deletion state come from the memory of the person's agent | `selfConnection` for name changes, `AccountDeletionGroup` for deletion state | Name and deletion state from memory, each tab with its own connection (built, HIL-2701). |
+| Ways to sign in | Common `profileIdentities` list, project providers; served by its person, the list takes identities and credentials from the person's agent | List follows identity and credential changes, including labels | Sign-in methods and passkeys from memory (built, HIL-2702). |
+| Security | Common `secondFactor` snapshot; served by its person, it comes from the memory of the person's agent | `SecondFactorGroup`, bound to the open page on the socket master when the section is served by its person, joined by the worker at a shared agent | Common `secondFactor` state from memory without a second copy or moving `PROFILE_SECOND_FACTOR_*` commands, with page-scoped `SecondFactorGroup` membership (built, HIL-2703). |
+| Sessions | Name where bound, DB sessions, RT tabs, current session by connection; served by its person, the name comes from the memory of the person's agent while DB sessions and RT tabs stay with their sources | `selfConnection` and DB/RT changes to `profileSessions` | Name from memory alongside common section state, keeping DB session and RT tab sources intact (built, HIL-2704). |
+| Notifications | Preferences and addresses, from the person's memory when the section is served by its person. The projector checks available channels and settings, and the page supplies the optional sign-in link from the project catalog | The existing `notification_preferences_changed` group signal updates channel switches. Served by its person, a committed identity or push-subscription fact affecting the open subscription causes a full `page_response` rebuild from memory and project state | Preferences and addresses from the person's agent (built, HIL-2705). The notification library forwards `profile_notification_channel_set` to that agent, which writes the preference and sends the per-person channel map. |
+| Devices | DB push subscriptions including expired rows, notification channel state; served by its person, the devices, preferences and addresses come from the memory of the person's agent | `profileDevices` list changes; the channel state comes with a complete `page_response` | Personal subscriptions from memory alongside channel state (built, HIL-2706). |
+| Agreements | DB acceptances, catalog and date at reply time; served by its person, the acceptances come from the memory of the person's agent | Served by its person, the complete `page_response` is re-sent on committed `legalAcceptances` DB-sync facts. At a shared agent `LegalAgreementsGroup` updates state, and a change of held or current revision triggers a full refresh of state and texts together | Apply the current catalog and date to acceptances in memory, with complete page resends on acceptance facts (built, HIL-2707). |
+| Revision history | Personal acceptance marks on shared published revisions; served by its person, the marks come from the memory of the person's agent | Served by its person, the complete `page_response` is re-sent on acceptance facts. At a shared agent the marks follow `LegalAgreementsGroup`. Text and comparison are on demand | Read marks from memory against the shared history and re-send on acceptance facts (built, HIL-2708). |
+| Your data | Export agent's `dataExports` row for this person or its absence; served by its person, the page takes the common sections from memory and still reads `dataExports` | `DataExportGroup` reports readiness and other changes for that person | Served by the person's agent, with the export agent still supplying copy state and updates (built, HIL-2709). |
 
 ### Releasing one connection
 
@@ -603,14 +622,13 @@ answer, the socket checks the current page delivery, its live registration
 and the connection's page-handoff identity. These checks limit late answers
 from the previous opening independently of remote worker cleanup.
 Checking continued updates in an open profile
-during a move is (not in the code yet — HIL-2716). Chat's Overview (HIL-2701),
-Ways to sign in (HIL-2702), Security (HIL-2703), Sessions (HIL-2704),
-Notifications (HIL-2705), Devices (HIL-2706), Agreements (HIL-2707),
-Revision history (HIL-2708) and Your data (HIL-2709)
-use this subscription route. An indexed page action needs a live subscription
-to that page. In chat, `hilos_link_oauth_start` uses that subscription to
-reach the agent serving Ways to sign in. The revision text and comparison
-actions reach the agent serving Revision history the same way.
+during a move is (not in the code yet — HIL-2716). Every profile page served by
+its person uses this subscription route: chat's nine (HIL-2701 to HIL-2709) and
+the 26 of pmd, concert-tickets, polls and roblox-game-server (HIL-2713).
+An indexed page action needs a live subscription to that page.
+`hilos_link_oauth_start` uses that subscription to reach the agent serving Ways
+to sign in. The revision text and comparison actions reach the agent serving
+Revision history the same way.
 
 When the release reaches the serving worker, release only the old page's
 resources for this connection. Leave other tabs subscribed.
@@ -624,10 +642,9 @@ resources for this connection. Leave other tabs subscribed.
   `onDeliveryFailure` and keeps the subscription mirror and last resource
   link for a full retry. An initial failure uses `onUnsubscribe`.
 
-Navigation does not imply leaving all groups. In chat, where
-`ChatSignalRouter::usesPageScopedProfileSecondFactor()` is enabled, the
-page-scoped `SecondFactorGroup` membership bound to an open profile section
-ends on replacement, explicit leave, connection close, or an admitted refusal,
+Navigation does not imply leaving all groups. The page-scoped
+`SecondFactorGroup` membership bound to the opening of a profile section served
+by its person ends on replacement, explicit leave, connection close, or an admitted refusal,
 move or handoff expiry for that exact opening, leaving other group families,
 other tabs and any newer opening intact. A change of person ends the
 connection's old memberships. Closing one tab does not stop the personal
@@ -789,7 +806,7 @@ what landed and point any remaining promise at its implementing leaf.
 | HIL-2710 | Chat integration tests cover the provider-link start after a session change, including provider refusals and replies addressed to the requesting tab (built). |
 | HIL-2711 | Chat integration tests cover `hilos_legal_revision_text` after a session handoff and Revision history resubscription, including a successful read while frozen and errors addressed to the requesting tab for an unknown document or a revision from another document. They also verify that unsubscribing one tab removes its action route and preserves the other tab's subscription and route to the same owner. |
 | HIL-2712 | Chat integration tests cover `hilos_legal_revision_changes` across a Revision history resubscription, with results and refusals sent only to the requesting tab. Leaving History releases that tab's Compare route while the other tab can still compare (built). |
-| HIL-2713 | Move the registered profile pages in pmd, concert-tickets, polls and roblox-game-server (not in the code yet — HIL-2713). |
+| HIL-2713 | The 26 registered profile pages of pmd, concert-tickets, polls and roblox-game-server at the person's agent, and the [rule of the person's address](#what-a-subscription-reads) in the framework instead of chat's own overrides (built). |
 | HIL-2714 | Complete the move in the remaining demos (not in the code yet — HIL-2714). |
 | HIL-2715 | Browser checks for the profile move (not in the code yet — HIL-2715). |
 | HIL-2716 | Check that an open profile keeps receiving updates after moving between nodes (not in the code yet — HIL-2716). |

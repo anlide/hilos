@@ -4,9 +4,11 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Unit\Pages\Profile;
 
+use Hilos\Auth\SecondFactor\SecondFactorGroup;
 use Hilos\Constants\HilosAgentType;
 use Hilos\Core\Browser\Context\BrowserContext;
 use Hilos\Core\Exception\ValidationException;
+use Hilos\Core\Group\GroupOperationDispatch;
 use Hilos\Core\Page\Config\PageAgentIndexKey;
 use Hilos\Core\Page\Config\PageAgentIndexSource;
 use Hilos\Core\Page\DTO\PagePayload;
@@ -16,12 +18,14 @@ use Hilos\Core\Page\PageAgentInterface;
 use Hilos\Core\Page\PageReach;
 use Hilos\Core\Page\PageRouteParams;
 use Hilos\Core\Router\SignalRouter;
+use Hilos\Core\Source\SourceChange;
 use Hilos\Database\Context\HilosDbContext;
 use Hilos\Database\Entity\Item\LegalAcceptance as EntityLegalAcceptance;
 use Hilos\Database\Object\Item\LegalAcceptance as ObjectLegalAcceptance;
 use Hilos\Database\View\Collection\LegalAcceptances;
 use Hilos\Database\View\Item\LegalAcceptance;
 use Hilos\Hilos;
+use Hilos\Legal\LegalAgreementsGroup;
 use Hilos\Legal\LegalAgreementsProjector;
 use Hilos\Legal\LegalCatalogProviderInterface;
 use Hilos\Legal\LegalDocument;
@@ -40,9 +44,14 @@ use Hilos\Pages\AbstractHilosProfileSecurityPage;
 use Hilos\Pages\AbstractHilosProfileSessionsPage;
 use Hilos\Pages\AbstractHilosProfileSignInPage;
 use Hilos\Pages\Profile\HilosProfileIdentitiesBrowserList;
+use Hilos\Tests\Unit\RosterConnection;
+use Hilos\Tests\Unit\RosterRtContext;
 use Hilos\Users\Agent\AbstractUserAgent;
+use Hilos\Users\Agent\UserProfileMemory;
 use PHPUnit\Framework\TestCase;
 use ReflectionMethod;
+
+require_once __DIR__ . '/../../ConnectionRosterReconcilerTest.php';
 
 /** The common profile contract cannot be bypassed by a section or a project body hook. */
 final class HilosProfileSectionPageTest extends TestCase
@@ -143,6 +152,73 @@ final class HilosProfileSectionPageTest extends TestCase
             Hilos::$browser = $previousBrowser;
             Hilos::$sr = $previousRouter;
         }
+    }
+
+    /** The section's own address alone decides whether its worker joins the second-factor and the agreements group. */
+    public function testOnlyASectionAtASharedAgentJoinsItsGroupsAtTheWorker(): void
+    {
+        self::assertFalse(AbstractHilosProfileAgreementsPage::servedByPerson());
+        $previousBrowser = Hilos::$browser;
+        $previousRouter = Hilos::$sr;
+        $previousRt = Hilos::$rt;
+        try {
+            Hilos::$browser = $this->createMock(BrowserContext::class);
+            Hilos::$browser->method('resolveActionUserId')->willReturn(41);
+            Hilos::$rt = new RosterRtContext();
+            Hilos::$rt->configure();
+            Hilos::$rt->connectionsSource()->add(RosterConnection::create('tab', 41));
+            $shared = $this->createMock(PageAgentInterface::class);
+            $personal = new ProfileSectionTestUserAgent('41');
+            $workerJoins = [SecondFactorGroup::forUser(41), LegalAgreementsGroup::forUser(41)];
+            foreach ([
+                [new ProfileAgreementsSharedTestPage($shared), false, $workerJoins],
+                [new ProfileAgreementsHistoryTestPage($shared), false, $workerJoins],
+                [new ProfileAgreementsMovedTestPage($personal), true, []],
+                [new ProfileAgreementsHistoryMovedTestPage($personal), true, []],
+            ] as [$page, $servedByPerson, $expectedJoins]) {
+                Hilos::$sr = new SignalRouter();
+                self::assertSame($servedByPerson, $page::servedByPerson());
+                new ReflectionMethod($page, 'onSubscribeAfterResponse')->invoke($page, 'tab', new PageRouteParams([]));
+                $joins = [];
+                while (($signal = Hilos::$sr->takeNextQueuedSignal()) !== null) {
+                    self::assertInstanceOf(GroupOperationDispatch::class, $signal);
+                    $joins[] = $signal->operation->group;
+                }
+                self::assertSame($expectedJoins, $joins, $page::class);
+            }
+        } finally {
+            Hilos::$browser = $previousBrowser;
+            Hilos::$sr = $previousRouter;
+            Hilos::$rt = $previousRt;
+        }
+    }
+
+    /** Acceptances change the two agreements sections, addresses the notifications one, and no other section is re-sent by a fact. */
+    public function testEachSectionNamesTheFactsThatChangeItsFullAnswer(): void
+    {
+        $accepted = SourceChange::dbCreated(HilosDbContext::legalAcceptances, '1', [UserProfileMemory::PERSON_COLUMN => 41]);
+        $addressAdded = SourceChange::dbCreated(HilosDbContext::identities, '1', [UserProfileMemory::PERSON_COLUMN => 41]);
+        $factorAdded = SourceChange::dbCreated(HilosDbContext::secondFactors, '1', [UserProfileMemory::PERSON_COLUMN => 41]);
+        foreach ([
+            [AbstractHilosProfileAgreementsPage::class, [true, false, false]],
+            [AbstractHilosProfileAgreementsHistoryPage::class, [true, false, false]],
+            [AbstractHilosProfileNotificationsPage::class, [false, true, false]],
+            [AbstractHilosProfilePage::class, [false, false, false]],
+            [AbstractHilosProfileSignInPage::class, [false, false, false]],
+            [AbstractHilosProfileSessionsPage::class, [false, false, false]],
+            [AbstractHilosProfileDevicesPage::class, [false, false, false]],
+            [AbstractHilosProfileSecurityPage::class, [false, false, false]],
+            [AbstractHilosProfileDataPage::class, [false, false, false]],
+        ] as [$page, $expected]) {
+            self::assertSame($expected, [
+                $page::observesPersonChange($accepted),
+                $page::observesPersonChange($addressAdded),
+                $page::observesPersonChange($factorAdded),
+            ], $page);
+        }
+        self::assertFalse(AbstractHilosProfileAgreementsPage::observesPersonChange(
+            SourceChange::rtCreated(HilosDbContext::legalAcceptances, '1', []),
+        ));
     }
 
     /** Agreements on the person's agent builds both sections from one owner read without DB fallback; a shared agent keeps the wrappers. */
@@ -505,6 +581,13 @@ final class ProfileAgreementsHistoryTestPage extends AbstractHilosProfileAgreeme
     {
         return $this->buildProfilePagePayload($acceptKey, new PageRouteParams([]));
     }
+}
+
+/** History section routed to the person's own agent. */
+final class ProfileAgreementsHistoryMovedTestPage extends AbstractHilosProfileAgreementsHistoryPage
+{
+    public const string SUBSCRIPTION_AGENT_TYPE = self::PERSON_SUBSCRIPTION_AGENT_TYPE;
+    public const array SUBSCRIPTION_AGENT_INDEX = self::PERSON_SUBSCRIPTION_AGENT_INDEX;
 }
 
 /** Terms and Privacy share a revision id, and current Terms can differ from the accepted revision. */

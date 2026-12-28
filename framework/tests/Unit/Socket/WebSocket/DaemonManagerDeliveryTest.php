@@ -6,6 +6,7 @@ namespace Hilos\Tests\Unit\Socket\WebSocket;
 
 use Hilos\Auth\SecondFactor\DTO\SecondFactorStateSignalData;
 use Hilos\Auth\SecondFactor\SecondFactorGroup;
+use Hilos\Core\Group\DTO\GroupJoinSignalData;
 use Hilos\Tests\Fixtures\SignalDispatcherFixture;
 use Hilos\Tests\Fixtures\WireContract;
 use Hilos\Tests\Fixtures\WireContractCase;
@@ -2659,7 +2660,7 @@ final class DaemonManagerDeliveryTest extends TestCase
             self::assertNotNull($firstSubscription);
             self::assertNotNull($secondSubscription);
 
-            // A tokenless worker refusal on an ordinary profile page must not adopt the socket's
+            // A tokenless worker refusal on a profile page must not adopt the socket's
             // current opening token or release live membership.
             $this->deliverFromWorkerIngress($this->pageSubscriptionErrorSignal($first->acceptKey, $securityPage, null));
             self::assertSame($firstSubscription, $this->secondFactorGroupSubscription($userId, $first->acceptKey));
@@ -2725,7 +2726,7 @@ final class DaemonManagerDeliveryTest extends TestCase
             self::assertStringContainsString('still-live-after-unsubscribe', $this->readBrowserBytes($firstBrowser));
             self::assertStringContainsString('still-live-after-unsubscribe', $this->readBrowserBytes($secondBrowser));
 
-            // An identity-routed profile section carries its exact opening deliveryId and identity,
+            // Another profile section carries its exact opening deliveryId and identity,
             // refuses tokenless worker ingress without adopting the master's current token, and
             // explicit unsubscribe releases only its page-scoped group.
             $indexedPage = HilosPageConstants::HILOS_PROFILE;
@@ -3053,7 +3054,7 @@ final class DaemonManagerDeliveryTest extends TestCase
             self::assertStringContainsString(SignalTypeConstants::PAGE_RESPONSE, $this->readBrowserBytes($clientBrowser));
             self::assertNotNull($this->secondFactorGroupSubscription($userId, $client->acceptKey));
 
-            // A master start refusal for the active ordinary opening carries its exact delivery token
+            // A master start refusal for the active opening carries its exact delivery token
             // and releases membership until recovery restores it.
             new ReflectionMethod(DaemonManager::class, 'answerStartRefusedSubscription')->invoke(
                 $this->manager,
@@ -3114,6 +3115,72 @@ final class DaemonManagerDeliveryTest extends TestCase
             $nextUserBytes = $this->readBrowserBytes($clientBrowser);
             self::assertStringContainsString('"backupCodesLeft":3', $nextUserBytes);
             self::assertStringNotContainsString('"backupCodesLeft":2', $nextUserBytes);
+        });
+    }
+
+    /** The person's agent answers from another node: its refusal releases the group, its next whole answer binds it again. */
+    public function testPageScopedSecondFactorFollowsTheAnswersOfAnAgentOnAnotherNode(): void
+    {
+        $this->withPageScopedProfileRuntime(function (RosterRtContext $runtime): void {
+            $userId = 42;
+            $securityPage = HilosPageConstants::HILOS_PROFILE_SECURITY;
+            $this->manager->rtCopyConfirmation()->awaitPeers(true);
+            $this->manager->rtCopyConfirmation()->announce([$runtime::connections], [], null);
+            [$client] = $this->connectProfileBrowser($userId, 'other_family');
+            $opening = $this->openProfilePage($client, $securityPage);
+            $whole = $this->pageResponseSignal($client->acceptKey, $securityPage, new PagePayload(data: [
+                AbstractHilosProfileSectionPage::SECOND_FACTOR_SECTION => $this->secondFactorSectionPayload(backupCodesLeft: 9),
+            ]), $opening->deliveryId);
+
+            $this->deliver('peer', $whole);
+            self::assertNotNull($this->secondFactorGroupSubscription($userId, $client->acceptKey));
+
+            $this->deliver('peer', $this->pageSubscriptionErrorSignal($client->acceptKey, $securityPage, $opening->deliveryId));
+            self::assertNull($this->secondFactorGroupSubscription($userId, $client->acceptKey));
+
+            $this->deliver('peer', $whole);
+            self::assertNotNull($this->secondFactorGroupSubscription($userId, $client->acceptKey));
+        });
+    }
+
+    /** The worker keeps the second-factor group of a section at a shared agent: no answer binds it, no refusal releases it. */
+    public function testAProfilePageAtASharedAgentLeavesTheSecondFactorGroupToItsWorker(): void
+    {
+        $this->withPageScopedProfileRuntime(function (RosterRtContext $runtime): void {
+            $userId = 42;
+            $sharedPage = HilosPageConstants::HILOS_PROFILE_SIGN_IN;
+            $this->manager->rtCopyConfirmation()->awaitPeers(true);
+            $this->manager->rtCopyConfirmation()->announce([$runtime::connections], [], null);
+            [$client, $clientBrowser] = $this->connectProfileBrowser($userId, 'other_family');
+
+            $opening = $this->openProfilePage($client, $sharedPage);
+            $this->deliver('worker', $this->pageResponseSignal(
+                $client->acceptKey,
+                $sharedPage,
+                new PagePayload(data: [
+                    AbstractHilosProfileSectionPage::SECOND_FACTOR_SECTION => $this->secondFactorSectionPayload(backupCodesLeft: 9),
+                ]),
+                $opening->deliveryId,
+            ));
+            $this->completePageDelivery($client->acceptKey, $sharedPage, $opening->deliveryId);
+            $client->write();
+            self::assertStringContainsString(SignalTypeConstants::PAGE_RESPONSE, $this->readBrowserBytes($clientBrowser));
+            self::assertSame([], $this->secondFactorDestinations($userId));
+
+            $group = SecondFactorGroup::forUser($userId);
+            $target = $this->server->clientTarget($client->acceptKey);
+            self::assertNotNull($target);
+            $this->manager->applyLocalGroupJoin($target, new GroupJoinSignalData(
+                $group,
+                $client->acceptKey,
+                membershipGeneration: StateHilosConnection::INITIAL_MEMBERSHIP_GENERATION,
+            ));
+            $workerJoin = $this->secondFactorGroupSubscription($userId, $client->acceptKey);
+            self::assertNotNull($workerJoin);
+            $this->deliver('worker', $this->pageSubscriptionErrorSignal($client->acceptKey, $sharedPage, $opening->deliveryId));
+            $client->write();
+            self::assertStringContainsString(SignalConstants::SUBSCRIPTION_PAGE_ERROR, $this->readBrowserBytes($clientBrowser));
+            self::assertSame($workerJoin, $this->secondFactorGroupSubscription($userId, $client->acceptKey));
         });
     }
 
@@ -3627,6 +3694,14 @@ final class DeliveryTestAgentManager extends AgentManagerDaemon
 
 final class DeliveryTestProfileSecurityPage extends AbstractHilosProfileSectionPage
 {
+    public const string SUBSCRIPTION_AGENT_TYPE = self::PERSON_SUBSCRIPTION_AGENT_TYPE;
+
+    public const array SUBSCRIPTION_AGENT_INDEX = self::PERSON_SUBSCRIPTION_AGENT_INDEX;
+}
+
+/** A profile section its project left at a shared agent. */
+final class DeliveryTestSharedProfilePage extends AbstractHilosProfileSectionPage
+{
 }
 
 final class DeliveryTestIdentityProfilePage extends AbstractHilosProfileSectionPage
@@ -3645,6 +3720,7 @@ final class DeliveryTestProfileHilos extends Hilos
     public const array PAGES = [
         HilosPageConstants::HILOS_PROFILE_SECURITY => DeliveryTestProfileSecurityPage::class,
         HilosPageConstants::HILOS_PROFILE => DeliveryTestIdentityProfilePage::class,
+        HilosPageConstants::HILOS_PROFILE_SIGN_IN => DeliveryTestSharedProfilePage::class,
         'other' => DeliveryTestOtherPage::class,
     ];
 
@@ -3656,11 +3732,6 @@ final class DeliveryTestProfileHilos extends Hilos
 
 final class DeliveryTestProfileRouter extends SignalRouter
 {
-    public function usesPageScopedProfileSecondFactor(): bool
-    {
-        return true;
-    }
-
     protected function hilosClass(): string
     {
         return DeliveryTestProfileHilos::class;

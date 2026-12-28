@@ -336,7 +336,7 @@ final class RobloxGameServerTopologyRegistryTest extends TestCase
         self::assertSame(AgentType::ROBLOX_GAME_SERVER, Hilos::getPageRoutes()[MainPage::PAGE]);
     }
 
-    /** Profile sections carry identities; the root and sessions page also carry their own connection. */
+    /** Profile sections go to their person's agent and carry identities; the root and sessions page also carry their own connection. */
     public function testProfileCarriersAreRegisteredAndBoundToTheirConsumers(): void
     {
         self::assertSame(SelfConnectionBrowserData::class, Hilos::BROWSER_DATA[SelfConnectionBrowserData::DATA]);
@@ -347,9 +347,13 @@ final class RobloxGameServerTopologyRegistryTest extends TestCase
                 Hilos::PAGE_DATA[$page][SelfConnectionBrowserData::DATA],
             );
         }
+        $routes = Hilos::getPageAgentIndexRoutes();
         foreach ([ProfilePage::class, ProfileNotificationsPage::class, ProfileSessionsPage::class, ProfileDataPage::class] as $pageClass) {
             self::assertSame($pageClass, Hilos::PAGES[$pageClass::PAGE]);
-            self::assertSame(AgentType::ROBLOX_GAME_SERVER, Hilos::getPageRoutes()[$pageClass::PAGE]);
+            self::assertSame(HilosAgentType::HILOS_USER, Hilos::getPageRoutes()[$pageClass::PAGE]);
+            self::assertSame('session_user', $routes[$pageClass::PAGE]->source->value);
+            self::assertNull($routes[$pageClass::PAGE]->param);
+            self::assertSame(HilosAgentType::HILOS_USERS_LIBRARY, $routes[$pageClass::PAGE]->fallbackAgentType);
             self::assertSame(
                 HilosProfileIdentitiesBrowserList::BINDING,
                 Hilos::PAGE_LISTS[$pageClass::PAGE][HilosProfileIdentitiesBrowserList::LIST],

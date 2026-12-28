@@ -296,7 +296,7 @@ final class PmdTopologyRegistryTest extends TestCase
         );
         foreach ([ProfileDevicesPage::class, ProfileAgreementsPage::class] as $pageClass) {
             self::assertSame($pageClass, Hilos::PAGES[$pageClass::PAGE]);
-            self::assertSame(AgentType::PMD, Hilos::getPageRoutes()[$pageClass::PAGE]);
+            self::assertSame(HilosAgentType::HILOS_USER, Hilos::getPageRoutes()[$pageClass::PAGE]);
         }
 
         foreach ([
@@ -314,6 +314,31 @@ final class PmdTopologyRegistryTest extends TestCase
                 Hilos::PAGE_LISTS[$page][HilosProfileIdentitiesBrowserList::LIST],
             );
         }
+    }
+
+    /** Every profile page goes to the agent of the person behind the tab, and the link start follows its page there. */
+    public function testProfilePagesNameThePersonBehindTheConnection(): void
+    {
+        $routes = Hilos::getPageAgentIndexRoutes();
+        foreach ([
+            ProfileNotificationsPage::PAGE,
+            ProfilePage::PAGE,
+            ProfileSignInPage::PAGE,
+            ProfileSecurityPage::PAGE,
+            ProfileSessionsPage::PAGE,
+            ProfileDevicesPage::PAGE,
+            ProfileDataPage::PAGE,
+            ProfileAgreementsPage::PAGE,
+        ] as $page) {
+            self::assertSame(HilosAgentType::HILOS_USER, Hilos::getPageRoutes()[$page]);
+            self::assertSame('session_user', $routes[$page]->source->value);
+            self::assertNull($routes[$page]->param);
+            self::assertSame(HilosAgentType::HILOS_USERS_LIBRARY, $routes[$page]->fallbackAgentType);
+        }
+        self::assertSame(
+            HilosAgentType::HILOS_USER,
+            Hilos::getActionAgentRoutes()[HilosSignalConstants::HILOS_LINK_OAUTH_START],
+        );
     }
 
     /** The real page bindings subscribe to committed names, durable sessions, devices and live connections. */
