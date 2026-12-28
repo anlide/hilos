@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Hilos\Cluster;
 
+use Hilos\Cluster\Placement\NodeCapacities;
 use Hilos\Cluster\Placement\NodePlacementMode;
 use Hilos\Cluster\Placement\NodePlacementModeState;
 use Hilos\Cluster\Placement\NodePlacementReading;
@@ -44,6 +45,11 @@ final class ClusterRegistry
 
     /** @var int Monotonic change counter, bumped on every membership mutation */
     private int $version = 0;
+
+    private int $placementVersion = 0;
+
+    /** @var array<string, int> Count of changes to each node's effective placement facts */
+    private array $placementVersions = [];
 
     /**
      * Records the local node as an online member in the placement mode it is in.
@@ -165,8 +171,7 @@ final class ClusterRegistry
             return false;
         }
 
-        $this->nodes[$nodeId] = $node->asOffline($now);
-        $this->version++;
+        $this->storeNode($node->asOffline($now), false);
 
         return true;
     }
@@ -250,6 +255,15 @@ final class ClusterRegistry
     public function snapshot(): array
     {
         return array_values($this->nodes);
+    }
+
+    /**
+     * @param ?string $nodeId Address whose placement facts are read, or null for all addresses
+     * @return int Change count for online membership, effective advertisement and confirmed mode
+     */
+    public function placementVersion(?string $nodeId = null): int
+    {
+        return $nodeId === null ? $this->placementVersion : ($this->placementVersions[$nodeId] ?? 0);
     }
 
     /** @return iterable<string> Known ids, including offline nodes, bounded at this call */
@@ -349,6 +363,15 @@ final class ClusterRegistry
     {
         if ($isNew) {
             $this->nodeOrder[] = $node->nodeId;
+        }
+        $old = $this->nodes[$node->nodeId] ?? null;
+        if ($node->online !== ($old?->online ?? false) || ($node->online
+            && (($node->capabilities !== $old->capabilities
+                && !NodeCapacities::fromTags($node->capabilities)->sameAdvertisementAs(NodeCapacities::fromTags($old->capabilities)))
+                || $node->placementConfirmed() !== $old->placementConfirmed()
+                || ($node->placementConfirmed() && $node->placementMode !== $old->placementMode)))) {
+            ++$this->placementVersion;
+            $this->placementVersions[$node->nodeId] = ($this->placementVersions[$node->nodeId] ?? 0) + 1;
         }
         $this->nodes[$node->nodeId] = $node;
         ++$this->version;

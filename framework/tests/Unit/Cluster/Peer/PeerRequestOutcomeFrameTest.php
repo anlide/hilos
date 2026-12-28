@@ -62,6 +62,7 @@ final class PeerRequestOutcomeFrameTest extends TestCase
             'agent_stopped' => DeliveryRefusalReason::AgentStopped,
             'start_refused' => DeliveryRefusalReason::StartRefused,
             'hold_full' => DeliveryRefusalReason::HoldFull,
+            'drain_mismatch' => DeliveryRefusalReason::DrainMismatch,
             'page_connection_closed' => DeliveryRefusalReason::PageConnectionClosed,
             'too_large' => DeliveryRefusalReason::TooLarge,
         ] as $wire => $reason) {

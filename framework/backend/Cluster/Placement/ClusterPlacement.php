@@ -23,7 +23,10 @@ use Hilos\Core\EventLoop\ReadyWork;
 use Hilos\Runtime\Exception\Actions\RtActionsStateCollectionNullException;
 use Hilos\Runtime\Exception\Rt\RtCollectionNotReadableException;
 use Hilos\Core\Exception\InvalidFormatException;
+use Hilos\Cluster\ClusterRegistry;
 use Hilos\Cluster\Consensus\ConsensusInspection;
+use Hilos\Cluster\Exception\ClusterConfigurationException;
+use Hilos\Cluster\Exception\ClusterDisabledException;
 use Hilos\Cluster\Exception\PeerTransportException;
 use Hilos\Cluster\Exception\PlacementCapabilityException;
 use Hilos\Cluster\Exception\PlacementRetryRegistrationException;
@@ -67,6 +70,7 @@ use Hilos\Hilos;
 use Hilos\HilosException;
 use Hilos\Utils\Helpers\RandomHelper;
 use Hilos\Utils\Logger;
+use InvalidArgumentException;
 use LogicException;
 use Random\RandomException;
 use Throwable;
@@ -205,8 +209,14 @@ final class ClusterPlacement implements WorkerPlacement
     /** @var PlacementRegistry Leader-side soft-state view of every placement, cluster-wide */
     private PlacementRegistry $registry;
 
+    private ?NodeDrainControl $drains = null;
+    private ?NodeDrainSource $drainSource = null;
+
     /** @var array<string, PlacementRecord> Agents this node currently hosts, keyed by agent id */
     private array $hosted = [];
+
+    private PlacementAddressIndex $localDrainWorking;
+    private PlacementAddressIndex $localDrainPublished;
 
     /** @var array<string, HostedAgentFact> Local facts that may outlive the executor's slot through a stop */
     private array $hostedFacts = [];
@@ -304,6 +314,15 @@ final class ClusterPlacement implements WorkerPlacement
      *     `stopping` the failed order whose stop it waits for first
      */
     private array $restartsElsewhere = [];
+
+    /** @var array<string, DrainRestartSearch> Destination work owed by accepted drain stops */
+    private array $drainRestartSearches = [];
+
+    /** @var array<string, DrainStopReplay> Addressed Stop rechecks ready for the guarded drain phase */
+    private array $drainStopReplays = [];
+
+    /** @var array<string, DrainStopReplay> Rechecks waiting for a source's drain timer */
+    private array $waitingDrainStopReplays = [];
 
     /** @var array<string, array<int, true>> In-place restarts sent to the agent's remote host and still unanswered, by agent id */
     private array $forwardedRestarts = [];
@@ -458,6 +477,9 @@ final class ClusterPlacement implements WorkerPlacement
     /** @var int Last observed release of a live registry reservation */
     private int $capacityReleaseRevision = 0;
 
+    /** @var array<string, PlacementTimer> Drain deadlines still owed a native handle */
+    private array $drainRegistrations = [];
+
     /** @var ?float Supplied tick time for all work inside that pass; null outside a tick */
     private ?float $tickNow = null;
 
@@ -609,14 +631,23 @@ final class ClusterPlacement implements WorkerPlacement
         $this->failoverGraceSec = $failoverGraceMs / TimeConstants::MS_PER_SECOND;
         $this->slaveWorkGraceSec = $slaveWorkGraceMs / TimeConstants::MS_PER_SECOND;
         $this->policy = $policy ?? new BestFitPlacementPolicy();
-        $this->registry = new PlacementRegistry(function (?string $agentId): void {
+        $this->localDrainWorking = new PlacementAddressIndex($this->peerCleanup);
+        $this->localDrainPublished = new PlacementAddressIndex($this->peerCleanup);
+        $this->registry = new PlacementRegistry(function (?string $agentId, ?PlacementRecord $released = null): void {
             $this->noteRegistryChanged($agentId);
+            // Returning moves would otherwise wake one another on the same temporary destination slot.
+            if ($released?->nodeId !== null && $this->drains !== null && !isset($this->restartsElsewhere[$released->agentId()]['intent']->drain)
+                && $this->mesh->nodePlacementReading($released->nodeId) === NodePlacementReading::Open) {
+                $this->drains->destinationChanged($released->nodeId);
+            }
             if ($agentId !== null) {
+                $this->drains?->changed($agentId);
                 $this->updatePlacementRecovery($agentId, $this->registry->get($agentId));
                 $this->pageMirrorWake?->__invoke($agentId, null);
             }
             $this->holdWake?->__invoke($agentId);
-        });
+        }, fn (string $nodeId): bool => $this->drains === null || $this->mesh->nodePlacementReading($nodeId) === NodePlacementReading::Open,
+            $this->peerCleanup);
     }
 
     /**
@@ -671,6 +702,7 @@ final class ClusterPlacement implements WorkerPlacement
         $this->viewDirtyThrough = null;
         $this->hostedPlacement?->resetViewWait();
         $this->retryRegistrations = [];
+        $this->drainRegistrations = [];
         foreach ($this->timers as $timers) {
             foreach ($timers as $timer) {
                 $timer->handle?->close();
@@ -732,6 +764,7 @@ final class ClusterPlacement implements WorkerPlacement
      */
     public function reconcileAuthority(): void
     {
+        $this->drains?->reconcile($this->isLeader ? $this->leaderTerm : null);
         if ($this->placementViewTopic === null) {
             return;
         }
@@ -960,6 +993,655 @@ final class ClusterPlacement implements WorkerPlacement
     }
 
     /**
+     * @param NodeDrainControl $control Term-local work, serviced after ordinary placement
+     * @param NodeDrainSource $source Owner of the local process record
+     */
+    public function bindNodeDrain(NodeDrainControl $control, NodeDrainSource $source): void
+    {
+        $this->drains = $control;
+        $this->drainSource = $source;
+        $control->reconcile($this->isLeader ? $this->leaderTerm : null);
+    }
+
+    /** Queue the existing guarded placement phase. */
+    public function wakeDrain(): void
+    {
+        $this->markPlacementReady();
+    }
+
+    /**
+     * @param string $nodeId Blocked source with a temporary obstacle
+     * @throws EventLoopException When the native poll or another registration fails
+     */
+    public function waitForDrain(string $nodeId): void
+    {
+        if (!isset($this->timers[PlacementDuty::Drain->value][$nodeId])) {
+            $this->armTimer(PlacementDuty::Drain, $nodeId, $this->placementTime() + self::PLACEMENT_RETRY_INTERVAL_SEC);
+        }
+    }
+
+    /** @param ?string $nodeId Retiring source, or null when the leader loses authority */
+    public function cancelDrainWait(?string $nodeId = null): void
+    {
+        if ($nodeId === null) {
+            $this->clearTimers(PlacementDuty::Drain);
+        } else {
+            $this->cancelTimer(PlacementDuty::Drain, $nodeId);
+        }
+    }
+
+    /**
+     * @param string $nodeId Node in the initial membership walk
+     * @return ?list<string> Advertised tags used to recognize a subsequent change
+     */
+    public function drainDestinationTags(string $nodeId): ?array
+    {
+        return $this->mesh->nodeCapabilities($nodeId);
+    }
+
+    /**
+     * @param string $target Node offering room to the established drains
+     * @return Generator<int, null, void, ?array{PlacementCandidate, DrainPlacementFit}> Addressed candidate and its read basis
+     * @throws HilosException When a held agent's placement profile cannot be built
+     * @throws LogicException When a declared cost is invalid
+     */
+    public function drainDestinationOffer(string $target): Generator
+    {
+        do {
+            yield;
+            $revision = $this->registry->reservationRevision($target);
+            if ($this->mesh->nodePlacementReading($target) !== NodePlacementReading::Open
+                || ($tags = $this->mesh->nodeCapabilities($target)) === null) {
+                return null;
+            }
+            $live = yield from $this->walkPlacementReservations(null, [$target => true], drain: true);
+            $records = $live[$target] ?? [];
+            unset($live[$target]);
+            try {
+                yield;
+                $candidate = yield from $this->walkPlacementCandidate($target, $tags, $records);
+                $fit = new DrainPlacementFit($target, $tags, $revision);
+            } finally {
+                $this->retireDrainArray($records);
+            }
+        } while (!$this->drainFitIsCurrent($fit));
+        return [$candidate, $fit];
+    }
+
+    /**
+     * @param NodeDrainEntry $entry Address still running on its source
+     * @param PlacementCandidate $candidate Capacity found for the node offering room
+     * @param DrainPlacementFit $fit Facts behind the offer
+     * @return bool Whether this offer fits the address under the ordinary placement gate
+     * @throws HilosException When the agent's placement profile cannot be built
+     * @throws LogicException When a declared cost is invalid
+     */
+    public function acceptsDrainOffer(NodeDrainEntry $entry, PlacementCandidate $candidate, DrainPlacementFit $fit): bool
+    {
+        return $candidate->accepts(
+            $this->executor->requiredCapabilities($entry->agentType, $entry->agentIndex),
+            $this->placementCost($entry->agentType, $entry->agentIndex),
+        ) && $this->drainFitIsCurrent($fit);
+    }
+
+    /**
+     * @param NodeDrainEntry $entry Address still running on its source
+     * @param array<string, true> $excluded Nodes tried before a confirmed return
+     * @param iterable<string> $nodeIds Known membership bounded at the start of this check, in registry order
+     * @return Generator<int, null, void, bool> Portioned reservation, membership and fit checks
+     * @throws HilosException When an agent's placement profile cannot be built
+     * @throws LogicException When a declared cost is invalid
+     * @throws ClusterDisabledException When the cluster registry is disabled
+     * @throws ClusterConfigurationException When node configuration is invalid
+     * @throws EnvException When a cluster setting cannot be read
+     */
+    public function checkDrainDestinations(NodeDrainEntry $entry, array $excluded, iterable $nodeIds): Generator
+    {
+        yield;
+        $required = $this->executor->requiredCapabilities($entry->agentType, $entry->agentIndex);
+        $cost = $this->placementCost($entry->agentType, $entry->agentIndex);
+        $reservationCut = $this->registry->reservationRevision();
+        $live = yield from $this->walkPlacementReservations($entry->agentId(), drain: true);
+        $records = $candidates = [];
+        try {
+            $bestFit = $this->policy instanceof BestFitPlacementPolicy;
+            $members = Hilos::$cluster->registry();
+            foreach ($nodeIds as $nodeId) {
+                if ($nodeId !== $entry->nodeId && !isset($excluded[$nodeId]) && ($tags = $this->mesh->nodeCapabilities($nodeId)) !== null) {
+                    $revision = $this->registry->reservationRevision($nodeId);
+                    $membership = $members->placementVersion($nodeId);
+                    $records = $live[$nodeId] ?? [];
+                    unset($live[$nodeId]);
+                    $candidate = yield from $this->walkPlacementCandidate($nodeId, $tags, $records);
+                    $this->retireDrainArray($records);
+                    if ($bestFit) {
+                        yield;
+                        if ($revision > $reservationCut || $revision !== $this->registry->reservationRevision($nodeId)
+                            || $membership !== $members->placementVersion($nodeId)) {
+                            $offer = yield from $this->drainDestinationOffer($nodeId);
+                            if ($offer !== null && $offer[0]->accepts($required, $cost)) {
+                                return true;
+                            }
+                        } elseif ($candidate->accepts($required, $cost)
+                            && $this->mesh->nodePlacementReading($nodeId) === NodePlacementReading::Open) {
+                            return true;
+                        }
+                    } else {
+                        $candidates[$nodeId] = $candidate;
+                    }
+                }
+                yield;
+            }
+            if ($bestFit) {
+                return false;
+            }
+            // A project policy receives the complete candidate map in ordinary placement order.
+            return $this->policy->selectNode($required, $cost, $candidates) !== null;
+        } finally {
+            $this->retireDrainArray($records);
+            $this->retireDrainArray($candidates);
+            $this->retireDrainReservations($live);
+        }
+    }
+
+    /**
+     * @param NodeDrainEntry $entry Source order whose first destination is being chosen
+     * @param array<string, true> $excluded Nodes tried before a confirmed return
+     * @return ?DrainPlacementSearch Bounded selection for the built-in policy
+     * @throws ClusterDisabledException When the cluster registry is disabled
+     * @throws ClusterConfigurationException When node configuration is invalid
+     * @throws EnvException When a cluster setting cannot be read
+     * @throws AgentDaemonCreationFailedException When a placement profile cannot be built
+     * @throws HilosException When a project factory fails while building a profile
+     * @throws LogicException When a declared cost is invalid
+     */
+    public function selectDrainDestination(NodeDrainEntry $entry, array $excluded): ?DrainPlacementSearch
+    {
+        return $this->policy instanceof BestFitPlacementPolicy
+            ? $this->drainPlacementSearch($entry->agentType, $entry->agentIndex, $entry->nodeId, $excluded) : null;
+    }
+
+    /**
+     * @param string $agentType Address being placed
+     * @param ?string $agentIndex Indexed instance, if any
+     * @param string $source Source excluded from the move
+     * @param array<string, true> $excluded Targets excluded from this move
+     * @param bool $diagnose Whether the fallback owes ordinary placement a no-fit diagnosis
+     * @param ?string $namedTarget First destination rechecked after the old stop settled
+     * @param bool $returning Whether to prepare the narrow return gate for the source alone
+     * @return DrainPlacementSearch Walk with a freshness check independent of its binding
+     * @throws ClusterDisabledException When the cluster registry is disabled
+     * @throws ClusterConfigurationException When node configuration is invalid
+     * @throws EnvException When a cluster setting cannot be read
+     */
+    private function drainPlacementSearch(
+        string $agentType,
+        ?string $agentIndex,
+        string $source,
+        array $excluded,
+        bool $diagnose = false,
+        ?string $namedTarget = null,
+        bool $returning = false,
+    ): DrainPlacementSearch {
+        $members = Hilos::$cluster->registry();
+        $excluded[$source] = true;
+        $revision = function () use ($members, $namedTarget, $excluded, $returning): int {
+            if ($namedTarget !== null) {
+                return ($returning ? 0 : $members->placementVersion($namedTarget)) + $this->registry->reservationRevision($namedTarget);
+            }
+            $current = $members->placementVersion() + $this->registry->reservationChanges();
+            foreach ($excluded as $nodeId => $unused) {
+                $current -= $members->placementVersion((string)$nodeId) + $this->registry->reservationChanges((string)$nodeId);
+            }
+            return $current;
+        };
+        $steps = $this->walkDrainPlacement(
+            $this->policy, $agentType, $agentIndex, $source, $excluded, $members, $revision, $diagnose, $namedTarget, $returning,
+        );
+        return new DrainPlacementSearch($steps, $revision, fn (DrainPlacementChoice $choice): bool =>
+            ($choice->fit === null || $this->drainFitIsCurrent($choice->fit))
+            && ($choice->returnFit === null || $this->drainFitIsCurrent($choice->returnFit)));
+    }
+
+    /**
+     * @param BestFitPlacementPolicy $policy Built-in ranking shared with ordinary placement
+     * @param string $agentType Address being placed
+     * @param ?string $agentIndex Indexed instance, if any
+     * @param string $source Source excluded from selection
+     * @param array<string, true> $excluded Destinations excluded from this move, including the source
+     * @param ClusterRegistry $members Owner of the online roster and advertisements
+     * @param Closure(): int $revision Current revision of related placement facts
+     * @param bool $diagnose Whether to collect the ordinary no-fit diagnosis
+     * @param ?string $namedTarget First destination rechecked after Stop, if any
+     * @param bool $returning Whether to prepare the narrow return gate for the source alone
+     * @return Generator<int, ?DrainPlacementChoice> Decision keyed by revision, with one paid step before each visit
+     * @throws HilosException When an agent's placement profile cannot be built
+     * @throws LogicException When a declared cost is invalid
+     */
+    private function walkDrainPlacement(
+        BestFitPlacementPolicy $policy,
+        string $agentType,
+        ?string $agentIndex,
+        string $source,
+        array $excluded,
+        ClusterRegistry $members,
+        Closure $revision,
+        bool $diagnose,
+        ?string $namedTarget,
+        bool $returning,
+    ): Generator {
+        yield;
+        $required = $this->executor->requiredCapabilities($agentType, $agentIndex);
+        $cost = $this->placementCost($agentType, $agentIndex);
+        $agentId = $this->agentId($agentType, $agentIndex);
+        if ($returning) {
+            while (true) {
+                $basis = $revision();
+                $fit = yield from $this->walkDrainReturn($agentId, $source);
+                yield $basis => new DrainPlacementChoice(null, returnFit: $fit);
+            }
+        }
+
+        $candidates = $ids = $order = $offsets = $winners = $refusals = $nextIds = $lexical = $orderedRefusals = [];
+        $force = null;
+        try {
+            while (true) {
+                $basis = $revision();
+                $nextIds = [];
+                $dirty = count($order);
+                $orderChanged = false;
+                foreach ($namedTarget === null ? $members->knownNodeIds() : [$namedTarget] as $nodeId) {
+                    yield;
+                    if (isset($excluded[$nodeId])) {
+                        continue;
+                    }
+                    $membership = $members->placementVersion($nodeId);
+                    $reservation = $this->registry->reservationRevision($nodeId);
+                    $old = $candidates[$nodeId] ?? null;
+                    if ($nodeId === $force || $old === null || $old['membership'] !== $membership || $old['reservation'] !== $reservation) {
+                        $tags = $this->mesh->nodeCapabilities($nodeId);
+                        $candidate = $tags === null ? null : yield from $this->walkDrainCandidate($agentId, $nodeId, $tags);
+                        $candidates[$nodeId] = [
+                            'membership' => $membership, 'reservation' => $reservation, 'tags' => $tags, 'candidate' => $candidate,
+                        ];
+                        $dirty = min($dirty, $offsets[$nodeId] ?? $dirty);
+                    }
+                    if ($candidates[$nodeId]['candidate'] !== null) {
+                        // Match array_keys() on the ordinary candidate map, including numeric keys.
+                        $key = array_key_first([$nodeId => true]);
+                        $orderChanged = $orderChanged || ($ids[count($nextIds)] ?? null) !== $key;
+                        $nextIds[] = $key;
+                    }
+                }
+                $force = null;
+                if ($orderChanged || count($ids) !== count($nextIds)) {
+                    $this->retireDrainArray($ids);
+                    $this->retireDrainArray($order);
+                    $this->retireDrainArray($offsets);
+                    $this->retireDrainArray($winners);
+                    $this->retireDrainArray($refusals);
+                    $ids = $nextIds;
+                    $offsets = $winners = $refusals = [];
+                    $order = yield from new PlacementNodeOrder($ids, retire: $this->retireDrainArray(...))->prepare();
+                    $dirty = 0;
+                } else {
+                    $this->retireDrainArray($nextIds);
+                }
+                $nextIds = [];
+
+                $chosen = $winners[$dirty - 1] ?? null;
+                for ($i = $dirty, $count = count($order); $i < $count; ++$i) {
+                    yield;
+                    $id = $ids[$order[$i]];
+                    $offsets[$id] = $i;
+                    $candidate = $candidates[$id]['candidate'];
+                    $refusal = $candidate->refusal($required, $cost);
+                    if ($refusal === null) {
+                        $chosen = $policy->prefer($candidate, $chosen, $cost);
+                    }
+                    $refusals[$id] = $refusal;
+                    $winners[$i] = $chosen;
+                }
+                if ($chosen !== null) {
+                    ['reservation' => $reservation, 'tags' => $tags] = $candidates[$chosen->nodeId];
+                    $fit = new DrainPlacementFit($chosen->nodeId, $tags, $reservation);
+                    yield $basis => new DrainPlacementChoice($fit);
+                    if (!$this->drainFitIsCurrent($fit)) {
+                        $force = $fit->nodeId;
+                    }
+                    continue;
+                }
+                if (!$diagnose) {
+                    yield $basis => new DrainPlacementChoice(null);
+                    continue;
+                }
+                $orderedRefusals = [];
+                $lexical = yield from new PlacementNodeOrder($ids, lexical: true, retire: $this->retireDrainArray(...))->prepare();
+                foreach ($lexical as $position) {
+                    yield;
+                    $orderedRefusals[] = $refusals[$ids[$position]];
+                }
+                $this->retireDrainArray($lexical);
+                $returnFit = yield from $this->walkDrainReturn($agentId, $source);
+                $failure = $this->placementFitRefusal(
+                    $agentType, $agentIndex, $orderedRefusals === [] ? [PlacementRefusal::noOnlineNodes()] : $orderedRefusals,
+                );
+                $orderedRefusals = [];
+                yield $basis => new DrainPlacementChoice(null, $failure, $returnFit);
+            }
+        } finally {
+            $this->retireDrainArray($orderedRefusals);
+            $this->retireDrainArray($nextIds);
+            $this->retireDrainArray($lexical);
+            $this->retireDrainArray($candidates);
+            $this->retireDrainArray($ids);
+            $this->retireDrainArray($order);
+            $this->retireDrainArray($offsets);
+            $this->retireDrainArray($winners);
+            $this->retireDrainArray($refusals);
+        }
+    }
+
+    /**
+     * @param string $agentId Address whose own reservation is excluded
+     * @param string $nodeId Candidate whose reservation set is read
+     * @param list<string> $tags Current advertised tags and capacities
+     * @param bool $returns Whether the exact source may receive its returning work despite the block
+     * @return Generator<int, null, void, PlacementCandidate> Candidate after charging each live reservation
+     * @throws HilosException When a held agent's placement profile cannot be built
+     * @throws LogicException When a declared cost is invalid
+     */
+    private function walkDrainCandidate(string $agentId, string $nodeId, array $tags, bool $returns = false): Generator
+    {
+        $held = $records = $positions = $order = [];
+        try {
+            $insertionOrder = true;
+            $last = null;
+            foreach ($this->registry->walk($nodeId) as $record) {
+                yield;
+                if ($record === null || $record->agentId() === $agentId) {
+                    continue;
+                }
+                $position = $this->registry->position($record->agentId());
+                if ($position === null) {
+                    continue;
+                }
+                $insertionOrder = $insertionOrder && ($last === null || $last < $position);
+                $last = $position;
+                $positions[] = $position;
+                $records[] = $record;
+            }
+            $count = count($records);
+            if (!$insertionOrder) {
+                // A reservation that changed hosts keeps its original order in the ordinary registry.
+                $order = yield from new PlacementNodeOrder($positions, retire: $this->retireDrainArray(...))->prepare();
+            }
+            for ($i = 0; $i < $count; ++$i) {
+                yield;
+                $index = $order[$i] ?? $i;
+                $this->addPlacementCost($held, $records[$index]);
+                unset($records[$index]);
+            }
+        } finally {
+            $this->retireDrainArray($positions);
+            $this->retireDrainArray($records);
+            $this->retireDrainArray($order);
+        }
+        return new PlacementCandidate(
+            $nodeId, NodeCapacities::fromTags($tags), $held, $count, $this->isLeader && $nodeId === $this->selfNodeId,
+            $returns ? NodePlacementReading::Open : $this->mesh->nodePlacementReading($nodeId),
+        );
+    }
+
+    /**
+     * @param string $agentId Address whose own reservation is excluded
+     * @param string $source Source eligible for the narrow return
+     * @return Generator<int, null, void, DrainPlacementFit> Candidate retaining the facts for the return gate
+     * @throws HilosException When a held agent's placement profile cannot be built
+     * @throws LogicException When a declared cost is invalid
+     */
+    private function walkDrainReturn(string $agentId, string $source): Generator
+    {
+        yield;
+        $tags = $this->mesh->nodeCapabilities($source);
+        $reservation = $this->registry->reservationRevision($source);
+        $candidate = yield from $this->walkDrainCandidate($agentId, $source, $tags ?? [], returns: true);
+        return new DrainPlacementFit($source, $tags, $reservation, $candidate);
+    }
+
+    /** @param array $items Finished or abandoned walk data, released on the existing cleanup lane */
+    private function retireDrainArray(array &$items): void
+    {
+        if ($items !== []) {
+            $retired = $items;
+            $items = [];
+            $this->peerCleanup->discard(static function () use (&$retired): bool {
+                unset($retired[array_key_first($retired)]);
+                return $retired !== [];
+            });
+        }
+    }
+
+    /**
+     * @param DrainPlacementFit $fit Destination with paid fit evidence
+     * @return bool Whether it still fits without rereading other nodes or reservations
+     */
+    public function drainFitIsCurrent(DrainPlacementFit $fit): bool
+    {
+        return $this->registry->reservationRevision($fit->nodeId) === $fit->reservationRevision && $this->drainFitFactsHold($fit);
+    }
+
+    /**
+     * @param DrainPlacementFit $fit Capacity evidence already checked at its reservation boundary
+     * @return bool Whether the node's applicable mode and advertisement still agree
+     */
+    private function drainFitFactsHold(DrainPlacementFit $fit): bool
+    {
+        if ($fit->returnCandidate === null && $this->mesh->nodePlacementReading($fit->nodeId) !== NodePlacementReading::Open) {
+            return false;
+        }
+        $tags = $this->mesh->nodeCapabilities($fit->nodeId);
+        return $tags === $fit->tags || ($tags !== null && $fit->tags !== null
+            && NodeCapacities::fromTags($tags)->sameAdvertisementAs(NodeCapacities::fromTags($fit->tags)));
+    }
+
+    /**
+     * @param DrainPlacementFit $fit Fit calculated before the provisional order
+     * @param int $revision Expected node revision including that provisional order
+     * @return bool Whether the fit still permits admitting the exact order
+     */
+    private function drainFitAllowsAdmission(DrainPlacementFit $fit, int $revision): bool
+    {
+        return $this->drainFitFactsHold($fit) && $this->registry->reservationRevision($fit->nodeId) === $revision;
+    }
+
+    /** @return Generator<int, ?PlacementRecord> Bounded local admissions and facts retained through worker and write settlement */
+    public function localDrainRecords(): Generator
+    {
+        $working = $this->localDrainWorking->addresses();
+        $published = $this->localDrainPublished->addresses();
+        $workingIndex = $this->localDrainWorking;
+        return (function () use ($working, $published, $workingIndex): Generator {
+            foreach ($working as $id) {
+                if ($workingIndex !== $this->localDrainWorking) {
+                    break;
+                }
+                yield $id === null ? null : ($this->hosted[$id] ?? null);
+            }
+            foreach ($published as $id) {
+                yield $id === null ? null : ($this->hostedFacts[$id]->record ?? null);
+            }
+        })();
+    }
+
+    /**
+     * @param NodeDrainEntry $entry Source evidence after a local observation or remote update
+     * @return bool Whether any local work at this address is settled and accounted for in the remainder
+     */
+    public function accountsForLocalDrain(NodeDrainEntry $entry): bool
+    {
+        return !isset($this->hosted[$entry->agentId()]) || ($entry->state === NodeDrainEntry::REMAINING && $this->confirmsDrainOrder($entry));
+    }
+
+    /**
+     * @param NodeDrainEntry $entry Source order the leader asks to move
+     * @return bool Whether the executor and the published fact still agree on that worker
+     */
+    public function confirmsDrainOrder(NodeDrainEntry $entry): bool
+    {
+        $id = $entry->agentId();
+        $working = $this->hosted[$id] ?? null;
+        return $entry->nodeId === $this->selfNodeId && $working?->workerStarted && $working->placementId?->equals($entry->placementId)
+            && ($this->hostedFacts[$id]->record ?? null) === $working && !$this->hasPendingLocalStop($id) && !isset($this->hostedStops[$id]);
+    }
+
+    /** @return bool Whether a local order or a retained publication still prevents settlement */
+    public function localDrainInFlight(): bool
+    {
+        return $this->localStops !== [] || $this->hostedStops !== [] || $this->localPlaceReplies !== []
+            || $this->isolatedHostedFacts !== [] || count($this->hosted) !== count($this->hostedFacts);
+    }
+
+    /**
+     * @param string $nodeId Source whose positive hosted facts supplement the registry
+     * @return Generator<int, PlacementRecord|PeerPlacedAgentEntry|null> One step per reservation or indexed address
+     */
+    public function drainRecords(string $nodeId): Generator
+    {
+        $records = $this->registry->walk();
+        $basis = $this->hostedPlacement;
+        $indexed = $basis?->drainAddresses($nodeId);
+        return (static function () use ($records, $basis, $indexed, $nodeId): Generator {
+            foreach ($records as $record) {
+                yield $record?->nodeId === $nodeId && ($record->state->hostsAgent() || $record->state === PlacementState::Stopped)
+                    ? $record : null;
+            }
+            if ($indexed !== null) {
+                foreach ($indexed as $id) {
+                    yield $id === null ? null : $basis->entry($id, $nodeId);
+                }
+            }
+        })();
+    }
+
+    /**
+     * @param string $nodeId Source being examined
+     * @return bool Whether the leader has finished importing the source picture and inherited decisions
+     */
+    public function hasDrainPicture(string $nodeId): bool
+    {
+        $basis = $this->hostedPlacement;
+        return $basis !== null && !$this->buildingHostedPlacement && $basis->recoveryWork === null
+            && ($nodeId === $this->selfNodeId || $basis->picture($nodeId) !== null);
+    }
+
+    /**
+     * @param string $nodeId Source node
+     * @param string $agentId Address being reconciled
+     * @param ?bool $awaitsCleanup Result of the built-in drain's cleanup check, absent for the ordinary path
+     * @return bool Whether the address still owes placement evidence
+     */
+    public function drainOrderPending(string $nodeId, string $agentId, ?bool $awaitsCleanup = null): bool
+    {
+        $basis = $this->hostedPlacement;
+        $record = $this->registry->get($agentId);
+        return $basis === null || $basis->hasPendingAddressEvidence($nodeId, $agentId)
+            || ($record?->nodeId !== null && $record->nodeId !== $nodeId && $basis->hasPendingAddressEvidence($record->nodeId, $agentId))
+            || ($record?->state->hostsAgent() && !$this->hasLiveHostedPlacement($record, requireFact: true))
+            || $basis->source($nodeId, $agentId)?->holdsHostedFact($agentId)
+            || $this->hasUnfinishedOperation($basis, $agentId, $awaitsCleanup);
+    }
+
+    /**
+     * @internal
+     * @param string $agentId Address whose earlier cleanup Stops may hold a move
+     * @param ?DrainHostedProof $proof Exact pass's previously examined cleanup evidence
+     * @param int $budget Steps left in the drain portion
+     * @param Closure(): bool $bound Whether the guarded pass still owns its binding
+     * @return ?DrainHostedProof Current cleanup check, absent if there are no duties to walk
+     */
+    public function advanceDrainCleanup(string $agentId, ?DrainHostedProof $proof, int &$budget, Closure $bound): ?DrainHostedProof
+    {
+        $basis = $this->hostedPlacement;
+        if ($basis === null || !$this->policy instanceof BestFitPlacementPolicy || !isset($this->cleanupStops[$agentId])) {
+            return null;
+        }
+        $proof ??= $basis->beginDrainCleanup($agentId);
+        if ($proof === null) {
+            return null;
+        }
+        if ($proof->blocked !== null) {
+            $proof->dirty[$proof->blocked] = true;
+            $proof->blocked = null;
+        }
+        while ($budget > 0 && !$proof->isClear() && $bound() && $this->hostedPlacement === $basis) {
+            --$budget;
+            $nodeId = $proof->nextHost();
+            $stop = $nodeId === null ? null : ($this->cleanupStops[$agentId][$nodeId] ?? null);
+            if ($stop !== null && $this->strayCopyHolds($basis, $agentId, $nodeId, $stop)) {
+                $proof->blocked = $nodeId;
+                break;
+            }
+        }
+        return $proof;
+    }
+
+    /**
+     * @internal
+     * @param string $agentId Address about to continue its drain
+     * @param ?DrainHostedProof $proof Cleanup evidence already checked by the guarded pass
+     * @return ?bool Whether cleanup still holds this built-in drain, absent for a project policy
+     */
+    public function drainAwaitsCleanup(string $agentId, ?DrainHostedProof $proof): ?bool
+    {
+        return $this->policy instanceof BestFitPlacementPolicy
+            ? isset($this->cleanupStops[$agentId]) && $proof?->isClear() !== true : null;
+    }
+
+    /**
+     * @param NodeDrainEntry $moving Exact source order still outstanding in the source record
+     * @param ?bool $awaitsCleanup Result of the built-in drain's cleanup check, absent for the ordinary path
+     * @return ?NodeDrainEntry Next conditional update, absent while the order or its successor is uncertain
+     * @throws InvalidArgumentException When the resolved evidence is inconsistent
+     */
+    public function drainResolution(NodeDrainEntry $moving, ?bool $awaitsCleanup = null): ?NodeDrainEntry
+    {
+        $id = $moving->agentId();
+        $source = $moving->nodeId;
+        $previous = $moving->placementId;
+        $record = $this->registry->get($id);
+        if ($moving->state !== NodeDrainEntry::MOVING || $record?->placementId === null
+            || !$this->hasDrainPicture($source) || $this->drainOrderPending($source, $id, $awaitsCleanup)
+            || (!$previous->equals($record->placementId) && !$previous->precedes($record->placementId))) {
+            return null;
+        }
+        $host = $record->nodeId;
+        $order = $record->placementId;
+        $copies = count($this->hostedPlacement->sources($id)) + (int)isset($this->hostedFacts[$id]);
+        if ($copies !== ($record->state->hostsAgent() ? 1 : 0)) {
+            return null;
+        }
+        if ($record->state === PlacementState::Stopped && $host === null) {
+            return new NodeDrainEntry($moving->agentType, $moving->agentIndex, $order, NodeDrainEntry::WITHDRAWN, null, NodeDrainEntry::CANCELED);
+        }
+        if ($record->state === PlacementState::Refused) {
+            return new NodeDrainEntry($moving->agentType, $moving->agentIndex, $previous, NodeDrainEntry::REMAINING, null, NodeDrainEntry::REFUSED);
+        }
+        if ($this->isWaiting($record) && isset($this->retryAt[$id])) {
+            return new NodeDrainEntry($moving->agentType, $moving->agentIndex, $previous, NodeDrainEntry::REMAINING, null, NodeDrainEntry::WAITING);
+        }
+        if ($host === null || !$this->hasConfirmedState($id, $awaitsCleanup) || !$order->equals($this->confirmedWorkerOrder($id, $host))) {
+            return null;
+        }
+        if ($previous->equals($order)) {
+            return $host === $source ? $moving : null;
+        }
+        return $host === $source
+            ? new NodeDrainEntry($moving->agentType, $moving->agentIndex, $order, NodeDrainEntry::REMAINING, $host, NodeDrainEntry::RETURNED)
+            : new NodeDrainEntry($moving->agentType, $moving->agentIndex, $order, NodeDrainEntry::MOVED, $host);
+    }
+
+    /**
      * Reads the latest complete original or the retained copy used for recovery.
      *
      * @return ?PlacementSnapshot Complete registry, or null while no complete snapshot can be offered
@@ -1141,6 +1823,8 @@ final class ClusterPlacement implements WorkerPlacement
      * @param ?PlacementSelection $selection Basis and result shared with the selecting caller
      * @param ?PlacementVerdictSink $immediateVerdict Local recipient while the issuing ask is still on the stack
      * @param ?PlacementId $restores Order the node stopped for a planned move that now returns the agent to it; a peer hears it in the frame
+     * @param ?DrainPlacementFit $fit Fit already established by a bounded drain walk
+     * @param ?DrainPlacementSearch $search Whole decision that must still hold when its winner reserves capacity
      * @throws HilosException When the agent, placement gate, transport or native registration fails
      * @throws LogicException When a resource declaration is invalid
      */
@@ -1155,6 +1839,8 @@ final class ClusterPlacement implements WorkerPlacement
         ?PlacementSelection $selection = null,
         ?PlacementVerdictSink $immediateVerdict = null,
         ?PlacementId $restores = null,
+        ?DrainPlacementFit $fit = null,
+        ?DrainPlacementSearch $search = null,
     ): void {
         $agentId = $this->agentId($agentType, $agentIndex);
         $selection ??= $this->placementSelection($agentId);
@@ -1178,6 +1864,9 @@ final class ClusterPlacement implements WorkerPlacement
             $this->afterStopTargets[$agentId] = new PlacementRecord($agentType, $agentIndex, $nodeId, PlacementState::Placing);
             return;
         }
+        if ($fit !== null && $this->usesDrainHostedProof($selection)) {
+            $selection->drainHostedTarget = $nodeId;
+        }
         if (!$editingMove && $this->hostedPlacementHolds($selection)) {
             return;
         }
@@ -1191,7 +1880,14 @@ final class ClusterPlacement implements WorkerPlacement
         }
         $returns = $this->returnsPlannedMove($agentId) && $this->restartsElsewhere[$agentId]['intent'] === $selection->restart;
         try {
-            $this->requirePlacementFit($agentType, $agentIndex, $nodeId, $returns);
+            if ($fit === null) {
+                $this->requirePlacementFit($agentType, $agentIndex, $nodeId, $returns);
+            } elseif ($fit->returnCandidate !== null) {
+                if (!$returns || !$this->drainFitIsCurrent($fit)) {
+                    return;
+                }
+                $this->requireCandidateFit($fit->returnCandidate, $agentType, $agentIndex);
+            }
         } catch (PlacementCapabilityException $e) {
             if ($this->hostedPlacementHolds($selection)) {
                 return;
@@ -1226,7 +1922,9 @@ final class ClusterPlacement implements WorkerPlacement
             }
             return;
         }
-        if ($this->hostedPlacementHolds($selection)) {
+        if ($this->hostedPlacementHolds($selection)
+            || ($fit !== null && ($fit->nodeId !== $nodeId || !$this->drainFitIsCurrent($fit)))
+            || $search?->isCurrent() === false) {
             return;
         }
         if ($managed && ($previous->nodeId !== $nodeId || isset($this->failoverDeadlines[$agentId]))) {
@@ -1235,7 +1933,7 @@ final class ClusterPlacement implements WorkerPlacement
         }
         $failover = $this->timers[PlacementDuty::Failover->value][$agentId] ?? null;
         if ($nodeId === $this->selfNodeId) {
-            $this->placeLocally($agentType, $agentIndex, $immediateStartSink, $onAttemptFailure, $selection, $immediateVerdict);
+            $this->placeLocally($agentType, $agentIndex, $immediateStartSink, $onAttemptFailure, $selection, $immediateVerdict, $fit);
             if ($this->selectedHostedRecord($selection)?->nodeId === $nodeId) {
                 $this->callOffFailoverOf($agentId, $nodeId, $failover);
             }
@@ -1263,6 +1961,9 @@ final class ClusterPlacement implements WorkerPlacement
             $this->trackPlacementContinuation($selection);
         }
         $selection->noteOrder($order, $attempt);
+        // The fit omits this address. Allow its own reservation to change the node's revision once.
+        $admissionRevision = $previous?->nodeId === $nodeId && $previous->state->hostsAgent()
+            ? $this->registry->reservationRevision($nodeId) : $this->registry->reservationRevision() + 1;
         $this->registry->put($order);
         if (!$this->isPendingPeerOrder($submission) || ($this->peerStops[$agentId] ?? null)?->matches($order)) {
             return;
@@ -1299,10 +2000,13 @@ final class ClusterPlacement implements WorkerPlacement
             $selection->restoreFailover = null;
             $selection->failover = null;
         } else {
-            $mayAdmit = fn (): bool => $this->admitHostedPlace($submission, $selection);
+            $mayAdmit = fn (): bool => $this->admitHostedPlace($submission, $selection, $fit, $admissionRevision);
         }
         $openingSelection = $selection;
         $handlingOutcome = false;
+        if ($restores === null) {
+            $selection->restart?->drain?->offered($order);
+        }
         try {
             $this->mesh->request($nodeId, new PeerPlaceAgentDTO($agentType, $agentIndex, $placementId, $restores),
                 function (PeerRequestOutcome $outcome) use (
@@ -1363,6 +2067,9 @@ final class ClusterPlacement implements WorkerPlacement
         }
         unset($this->pendingPeerPlacements[$agentId]);
         $generation = $submission->generation;
+        if ($this->isRestartAssignment($order)) {
+            $this->restartsElsewhere[$agentId]['intent']->drain?->answered($order, $outcome);
+        }
 
         if ($outcome->outcome === DeliveryOutcome::Done) {
             $status = $outcome->reply;
@@ -1781,11 +2488,13 @@ final class ClusterPlacement implements WorkerPlacement
         try {
             $required = $this->executor->requiredCapabilities($agentType, $agentIndex);
             $cost = $this->placementCost($agentType, $agentIndex);
-            $target = $this->pickBestNode($agentType, $agentIndex, $required, $cost, $excludeNodeId);
+            $excluded = $selection->restart?->drain?->excluded ?? [];
+            $target = $this->pickBestNode($agentType, $agentIndex, $required, $cost, $excludeNodeId, $excluded);
             if (!$this->continuesPlacementSelection($selection)) {
                 return null;
             }
-            $failure = $target === null ? $this->noFittingNode($agentType, $agentIndex, $required, $cost, $excludeNodeId) : null;
+            $failure = $target === null || isset($excluded[$target])
+                ? $this->noFittingNode($agentType, $agentIndex, $required, $cost, $excludeNodeId, $excluded) : null;
         } catch (Throwable $e) {
             if ($e instanceof EventLoopPollException || ($e instanceof EventLoopException && $onAttemptFailure === null)) {
                 throw $e;
@@ -1907,6 +2616,9 @@ final class ClusterPlacement implements WorkerPlacement
      */
     private function continuesPlacementSelection(PlacementSelection $selection): bool
     {
+        if ($selection->restart?->drain?->mayContinue() === false) {
+            return false;
+        }
         if ($selection->continuation === null) {
             return $this->ownsPlacementSelection($selection);
         }
@@ -2004,13 +2716,25 @@ final class ClusterPlacement implements WorkerPlacement
      */
     public function moveVerdict(string $agentType, ?string $agentIndex): MoveVerdict
     {
+        return $this->drainMoveVerdict($agentType, $agentIndex, null);
+    }
+
+    /**
+     * @internal
+     * @param string $agentType Agent type
+     * @param ?string $agentIndex Indexed address, when required
+     * @param ?bool $awaitsCleanup Result of the built-in drain's cleanup check, absent for the ordinary path
+     * @return MoveVerdict Current obstacles to the move of the original worker
+     */
+    public function drainMoveVerdict(string $agentType, ?string $agentIndex, ?bool $awaitsCleanup): MoveVerdict
+    {
         $registryEntry = Hilos::appClass()::AGENTS[$agentType] ?? null;
         $obstacle = match (true) {
             $registryEntry === null => MoveObstacle::StateUnknown,
             AgentRegistry::scope($registryEntry) === AgentScope::NODE => MoveObstacle::NodeDuty,
             AgentRegistry::placement($registryEntry) === AgentPlacement::LEADER => MoveObstacle::LeaderDuty,
             AgentRegistry::pinned($registryEntry) => MoveObstacle::Pinned,
-            !$this->hasConfirmedState($this->agentId($agentType, $agentIndex)) => MoveObstacle::StateUnknown,
+            !$this->hasConfirmedState($this->agentId($agentType, $agentIndex), $awaitsCleanup) => MoveObstacle::StateUnknown,
             default => null,
         };
 
@@ -2039,6 +2763,9 @@ final class ClusterPlacement implements WorkerPlacement
      * @param string $agentType Agent type
      * @param ?string $agentIndex Agent index
      * @param Closure(MoveEnd): void $ended Told once how a started move ended; it can run before this call returns
+     * @param ?NodeDrainMove $drain Source order and permissions for a drain, including any previously tried destinations
+     * @param ?DrainPlacementChoice $choice Decision already paid for by a built-in drain
+     * @param ?Closure(): bool $current Whether the drain's selection basis and running binding still hold
      * @return MoveVerdict Allowed when the move has started, otherwise what stands in the way
      * @throws AgentDaemonCreationFailedException When an agent's placement profile cannot be built
      * @throws HilosException When the project factory cannot describe an agent
@@ -2047,22 +2774,33 @@ final class ClusterPlacement implements WorkerPlacement
      * @throws RtActionsStateCollectionNullException When the cluster registry is unavailable
      * @throws EventLoopException When a live restart caller deadline cannot be armed or canceled
      */
-    public function movePlanned(string $agentType, ?string $agentIndex, Closure $ended): MoveVerdict
-    {
-        $verdict = $this->moveVerdict($agentType, $agentIndex);
+    public function movePlanned(
+        string $agentType,
+        ?string $agentIndex,
+        Closure $ended,
+        ?NodeDrainMove $drain = null,
+        ?DrainPlacementChoice $choice = null,
+        ?Closure $current = null,
+    ): MoveVerdict {
+        $cleanup = $drain?->cleanupCurrent;
+        $verdict = $this->drainMoveVerdict($agentType, $agentIndex, $cleanup === null ? null : !$cleanup());
         if (!$verdict->isAllowed()) {
             return $verdict;
         }
         $hostNodeId = $this->registry->get($this->agentId($agentType, $agentIndex))->nodeId;
         // Asking why no node fits would overwrite the last refusal of an agent that keeps running.
-        $targetNodeId = $this->pickBestNode(
+        $targetNodeId = $choice !== null ? $choice->fit?->nodeId : $this->pickBestNode(
             $agentType,
             $agentIndex,
             $this->executor->requiredCapabilities($agentType, $agentIndex),
             $this->placementCost($agentType, $agentIndex),
             $hostNodeId,
+            $drain?->excluded ?? [],
         );
-        if ($targetNodeId === null) {
+        if ($current !== null && !$current()) {
+            return new MoveVerdict(MoveObstacle::StateUnknown, $verdict->singleWriter);
+        }
+        if ($targetNodeId === null || isset($drain?->excluded[$targetNodeId])) {
             return new MoveVerdict(MoveObstacle::NoDestination, $verdict->singleWriter);
         }
         if ($hostNodeId === $this->selfNodeId) {
@@ -2071,7 +2809,16 @@ final class ClusterPlacement implements WorkerPlacement
                 return new MoveVerdict(MoveObstacle::Busy, $verdict->singleWriter, $busyUntilMs);
             }
         }
-        $this->restartElsewhere($agentType, $agentIndex, $hostNodeId, $targetNodeId, ended: $ended);
+        // The policy and executor can reenter placement before the stop.
+        if ($drain !== null && (!$drain->mayStop() || $drain->source->nodeId !== $hostNodeId
+            || !$drain->source->placementId->equals($this->confirmedWorkerOrder($this->agentId($agentType, $agentIndex), $hostNodeId))
+            || !$this->hasConfirmedState($this->agentId($agentType, $agentIndex), $cleanup === null ? null : !$cleanup()))) {
+            return new MoveVerdict(MoveObstacle::StateUnknown, $verdict->singleWriter);
+        }
+        if ($current !== null && !$current()) {
+            return new MoveVerdict(MoveObstacle::StateUnknown, $verdict->singleWriter);
+        }
+        $this->restartElsewhere($agentType, $agentIndex, $hostNodeId, $targetNodeId, ended: $ended, drain: $drain);
 
         return $verdict;
     }
@@ -2418,6 +3165,7 @@ final class ClusterPlacement implements WorkerPlacement
      * @param bool $direct Whether placement demand initiated the move without a restart caller
      * @param ?Closure(?string, ?string): void $reply Completion scoped to the operator's original live run
      * @param ?Closure(MoveEnd): void $ended Marks a planned move and hears its end in place of $reply
+     * @param ?NodeDrainMove $drain Exact drain attempt, if this restart belongs to one
      * @throws InvalidFormatException When a tracked delivery has an invalid completion address
      * @throws RtActionsStateCollectionNullException When the cluster registry is unavailable
      * @throws EventLoopException When a live restart caller deadline cannot be armed or canceled
@@ -2430,15 +3178,23 @@ final class ClusterPlacement implements WorkerPlacement
         bool $direct = false,
         ?Closure $reply = null,
         ?Closure $ended = null,
+        ?NodeDrainMove $drain = null,
     ): void {
         $agentId = $this->agentId($agentType, $agentIndex);
         $order = $this->registry->get($agentId);
         if ($direct && $order?->state === PlacementState::Refused) {
             return;
         }
+        if ($drain !== null && ($order?->nodeId !== $hostNodeId || $order->state !== PlacementState::Started
+            || !$drain->source->placementId->equals($order->placementId))) {
+            if ($ended !== null) {
+                $this->interruptPlannedMove($agentId, $ended, self::PLACEMENT_SUPERSEDED_REASON);
+            }
+            return;
+        }
         $displaced = $this->restartsElsewhere[$agentId]['intent'] ?? null;
         $intent = $ended === null ? new PlacementRestartIntent($reply)
-            : new PlacementRestartIntent($this->plannedMoveReply($agentId, $ended), $ended);
+            : new PlacementRestartIntent($this->plannedMoveReply($agentId, $ended), $ended, $drain);
         $this->restartsElsewhere[$agentId] = [
             'host' => $hostNodeId, 'target' => $targetNodeId, 'placing' => false, 'returning' => null, 'stopping' => null,
             'order' => $order?->placementId, 'direct' => $direct, 'assignment' => null, 'rejoin' => null,
@@ -2484,7 +3240,29 @@ final class ClusterPlacement implements WorkerPlacement
             }
             : null;
         try {
-            $this->revokeOnNode($agentType, $agentIndex, $hostNodeId, $stopped, planned: $intent->ended !== null);
+            $drain = $intent->drain;
+            if ($hostNodeId === $this->selfNodeId && $drain?->cleanupCurrent !== null) {
+                $admitted = false;
+                $this->revokeLocalPlacement($agentType, $agentIndex, $order?->placementId, $stopped,
+                    cancelRecovery: true, admitted: static function () use (&$admitted): void {
+                        $admitted = true;
+                    }, planned: true, mayRevoke: fn (): bool => $drain->mayStop(checkWorker: false)
+                        && ($this->restartsElsewhere[$agentId]['intent'] ?? null) === $intent && $this->registry->get($agentId) === $order
+                        && $drain->source->placementId->equals($this->hosted[$agentId]->placementId ?? null)
+                        && $drain->source->placementId->equals($this->hostedFacts[$agentId]->record->placementId ?? null));
+                if (!$admitted && ($this->restartsElsewhere[$agentId]['intent'] ?? null) === $intent) {
+                    unset($this->restartsElsewhere[$agentId]);
+                    try {
+                        $this->placeOnDemand($agentType, $agentIndex);
+                    } finally {
+                        $this->endPlannedMove($agentId, $intent->ended, new MoveEnd(MoveOutcome::Interrupted,
+                            reason: NodeDrainMove::DESTINATION_CHANGED));
+                    }
+                }
+                return;
+            }
+            $this->revokeOnNode($agentType, $agentIndex, $hostNodeId, $stopped, planned: $intent->ended !== null,
+                drain: $drain?->stopCondition);
         } catch (Throwable $failure) {
             if (!$direct && ($this->restartsElsewhere[$agentId]['intent'] ?? null) === $intent) {
                 unset($this->restartsElsewhere[$agentId]);
@@ -2737,6 +3515,7 @@ final class ClusterPlacement implements WorkerPlacement
      * @param ?PlacementRecord $expectedHosted Local instance captured before publishing the imported stop
      * @param ?Closure(): void $localStopAdmitted Marks handoff to the local executor
      * @param bool $planned Whether a peer host may refuse the stop while its worker is busy
+     * @param ?NodeDrainStopCondition $drain Confirmed condition for stopping the remote drain source
      * @throws InvalidFormatException When a tracked stop completion address is invalid
      * @throws EventLoopException When the executor cannot arm the stop deadline
      */
@@ -2750,6 +3529,7 @@ final class ClusterPlacement implements WorkerPlacement
         ?PlacementRecord $expectedHosted = null,
         ?Closure $localStopAdmitted = null,
         bool $planned = false,
+        ?NodeDrainStopCondition $drain = null,
     ): void
     {
         if ($nodeId === $this->selfNodeId) {
@@ -2757,13 +3537,13 @@ final class ClusterPlacement implements WorkerPlacement
             $order = $cancellation === null ? ($this->hosted[$agentId] ?? null) : $expectedHosted;
             $this->revokeLocalPlacement(
                 $agentType, $agentIndex, $order?->placementId, $stopped, $immediateStartSink,
-                cancelRecovery: true, cancellation: $cancellation, admitted: $localStopAdmitted,
+                cancelRecovery: true, cancellation: $cancellation, admitted: $localStopAdmitted, planned: $planned,
             );
 
             return;
         }
 
-        $this->revokePeerPlacement($agentType, $agentIndex, $nodeId, planned: $planned);
+        $this->revokePeerPlacement($agentType, $agentIndex, $nodeId, planned: $planned, drain: $drain);
     }
 
     /**
@@ -2779,7 +3559,8 @@ final class ClusterPlacement implements WorkerPlacement
      *     Route tied to the refusal picture, when used
      * @param bool $dependsOnRefusal Whether this entry requires the refusal publication's route
      * @param bool $planned Whether the host may refuse the stop while its worker is busy
-     * @param ?Closure(PeerRequestOutcome): void $failedOrderStopped Hears how the stop of the failed order ended
+     * @param ?Closure(PeerRequestOutcome, PeerStopAgentDTO): void $failedOrderStopped Hears how the stop of the failed order ended
+     * @param ?NodeDrainStopCondition $drain Confirmed condition for stopping the drain source
      */
     private function revokePeerPlacement(
         string $agentType,
@@ -2791,6 +3572,7 @@ final class ClusterPlacement implements WorkerPlacement
         bool $dependsOnRefusal = false,
         bool $planned = false,
         ?Closure $failedOrderStopped = null,
+        ?NodeDrainStopCondition $drain = null,
     ): void
     {
         if ($failedOrder !== null) {
@@ -2813,7 +3595,7 @@ final class ClusterPlacement implements WorkerPlacement
             if ($stop !== null) {
                 $this->unindexStop($agentId, $stop);
             }
-            $stop = new PlacementStop($nodeId, $this->newStop($agentType, $agentIndex, $id, $planned));
+            $stop = new PlacementStop($nodeId, $this->newStop($agentType, $agentIndex, $id, $planned, $drain));
             $this->peerStops[$agentId] = $stop;
             $this->noteRegistryChanged($agentId);
         }
@@ -2855,23 +3637,47 @@ final class ClusterPlacement implements WorkerPlacement
             return;
         }
 
+        $restart = $this->restartsElsewhere[$agentId] ?? null;
+        $intent = $stop->order->drain === null ? null : ($restart['intent'] ?? null);
+        $drain = $intent?->drain;
+        if ($stop->order->drain !== null && $drain?->stopCondition !== $stop->order->drain) {
+            return;
+        }
+        $replay = $drain !== null && $stop->unsettledDrainSends > 0 && $session !== null;
+        $fit = $stop->replayFit ?? $drain?->fit;
+        if ($replay) {
+            if ($session->remoteStart !== $stop->order->drain->start || !$drain->mayContinue()) {
+                return;
+            }
+            if (!$this->canReplayDrainStop($stop, $fit)) {
+                $this->queueDrainStopReplay($agentId, $stop, $intent, $session, $sendRefusedStop);
+                return;
+            }
+            unset($this->drainStopReplays[$agentId], $this->waitingDrainStopReplays[$stop->nodeId]);
+        }
+
         $generation = $this->authorityGeneration;
         $placementAttempt = $this->placementAttempts[$agentId] ?? null;
         $stop->sendAttempt = $attempt = ++$this->peerStopSendSequence;
         $stop->sent = $positioned = false;
         $settled = false;
-        $ownsDuty = function () use ($agentId, $stop, $generation, $refused, $session, $placementAttempt): bool {
+        $ownsDuty = function () use ($agentId, $stop, $generation, $refused, $session, $placementAttempt, $intent): bool {
             $record = $this->registry->get($agentId);
             return $this->isCurrentPass($generation) && $this->ownsLocalPlacementAuthority()
                 && $stop->order->authorityTerm === $this->leaderTerm && ($this->peerStops[$agentId] ?? null) === $stop
                 && $stop->matches($record) && ($refused === null || $record === $refused)
+                && ($intent === null || ($this->restartsElsewhere[$agentId]['intent'] ?? null) === $intent)
                 && ($session === null || ($this->placementAttempts[$agentId] ?? null) === $placementAttempt);
         };
         $mayAdmit = fn (): bool => $ownsDuty() && $stop->sendAttempt === $attempt
+            && ($drain === null || ($replay
+                ? $stop->unsettledDrainSends > 0 && $drain->mayContinue() && $this->canReplayDrainStop($stop, $fit)
+                : $drain->mayStop()))
             && ($session === null || ($session->announcedLeaves === $leaves && $this->ownsHostedStop($agentId, $stop, $session)))
             && ($sendRefusedStop !== null || !$stop->dependsOnRefusal);
         $outcome = function (PeerRequestOutcome $outcome, ?Closure $retryRoute = null) use (
-            $agentId, $stop, $attempt, $ownsDuty, $mayAdmit, $sendRefusedStop, $session, $leaves, &$positioned, &$settled,
+            $agentId, $stop, $attempt, $ownsDuty, $mayAdmit, $sendRefusedStop, $session, $leaves, $drain, $intent, $replay, $fit,
+            &$positioned, &$settled,
         ): void {
             if ($settled) {
                 return;
@@ -2879,6 +3685,14 @@ final class ClusterPlacement implements WorkerPlacement
             $settled = true;
             if (!$ownsDuty()) {
                 return;
+            }
+            // A transport failure can leave an earlier send with an unknown admission.
+            if ($positioned && $stop->order->drain !== null && match ($outcome->outcome) {
+                DeliveryOutcome::NotDelivered, DeliveryOutcome::Expired => true,
+                DeliveryOutcome::Refused => in_array($outcome->reason, [DeliveryRefusalReason::Busy, DeliveryRefusalReason::DrainMismatch], true),
+                DeliveryOutcome::Done, DeliveryOutcome::Unknown => false,
+            }) {
+                --$stop->unsettledDrainSends;
             }
             if ($outcome->outcome === DeliveryOutcome::Done && ($session === null || $positioned)) {
                 $this->applyStopReply($stop, $outcome, $session);
@@ -2889,6 +3703,15 @@ final class ClusterPlacement implements WorkerPlacement
             }
             if ($outcome->outcome === DeliveryOutcome::NotDelivered || $outcome->outcome === DeliveryOutcome::Expired) {
                 $stop->sent = false;
+                if ($stop->unsettledDrainSends === 0 && ($replay || $drain?->destinationIsCurrent() === false)) {
+                    $this->callOffPlannedMove($stop, new MoveEnd(MoveOutcome::Interrupted, reason: NodeDrainMove::DESTINATION_CHANGED));
+                    return;
+                }
+                if ($replay && $stop->unsettledDrainSends > 0 && !$this->canReplayDrainStop($stop, $fit)
+                    && $session->announcedLeaves === $leaves && $this->ownsHostedStop($agentId, $stop, $session)) {
+                    $this->queueDrainStopReplay($agentId, $stop, $intent, $session, $sendRefusedStop);
+                    return;
+                }
                 if ($outcome->outcome !== DeliveryOutcome::Expired) {
                     return;
                 }
@@ -2905,8 +3728,17 @@ final class ClusterPlacement implements WorkerPlacement
             } elseif ($outcome->reason === DeliveryRefusalReason::NotLeader) {
                 // A later refusal publication may offer its own Stop after this definite refusal.
                 $stop->ordinaryPositionedLeaves = null;
+            } elseif ($outcome->reason === DeliveryRefusalReason::DrainMismatch && $positioned && $stop->unsettledDrainSends === 0
+                && $drain !== null && $drain->stopCondition === $stop->order->drain
+                && ($this->restartsElsewhere[$agentId]['intent']->drain ?? null) === $drain
+                && ($session === null || ($session->announcedLeaves === $leaves && $this->ownsHostedStop($agentId, $stop, $session)))) {
+                $this->callOffPlannedMove($stop, new MoveEnd(MoveOutcome::Interrupted, reason: DeliveryRefusalReason::DrainMismatch->value));
             } elseif ($outcome->reason === DeliveryRefusalReason::Busy && $stop->order->planned) {
-                $this->callOffPlannedMove($stop, $outcome->until);
+                if ($stop->unsettledDrainSends === 0) {
+                    $this->callOffPlannedMove($stop, new MoveEnd(
+                        MoveOutcome::CalledOff, $stop->nodeId, obstacle: MoveObstacle::Busy, busyUntilMs: $outcome->until,
+                    ));
+                }
             } elseif ($outcome->reason === DeliveryRefusalReason::HandlerFailed) {
                 Logger::warning("Stop of '{$agentId}' failed on '{$stop->nodeId}'");
             }
@@ -2914,6 +3746,9 @@ final class ClusterPlacement implements WorkerPlacement
         $admitted = static function () use ($stop, $mayAdmit, $sessionRef, $sendRefusedStop, $leaves, &$positioned): void {
             if ($mayAdmit()) {
                 $stop->sent = $positioned = true;
+                if ($stop->order->drain !== null) {
+                    ++$stop->unsettledDrainSends;
+                }
                 $stop->ordinaryPositionedLeaves = $sendRefusedStop === null ? $leaves : null;
                 if ($sessionRef !== null && $stop->positionedSession !== $sessionRef) {
                     $stop->previousPositionedSession = $stop->positionedSession;
@@ -2930,15 +3765,145 @@ final class ClusterPlacement implements WorkerPlacement
     }
 
     /**
+     * @param PlacementStop $stop Exact obligation with a drain condition
+     * @param ?DrainPlacementFit $fit Last paid proof for its selected destination
+     * @return bool Whether a first admission has a suitable target, or the source can only resolve the old Stop
+     */
+    private function canReplayDrainStop(PlacementStop $stop, ?DrainPlacementFit $fit): bool
+    {
+        return ($fit !== null && $this->drainFitIsCurrent($fit))
+            || ($this->drains?->blockWasReplaced($stop->nodeId, $stop->order->drain) ?? false);
+    }
+
+    /**
+     * @param string $agentId Address whose exact Stop still needs a result
+     * @param PlacementStop $stop Numbered obligation retained by placement
+     * @param PlacementRestartIntent $intent Original restart that will continue after Stop
+     * @param PeerNodeSession $session Current session of the same source process
+     * @param ?Closure $route Admission tied to a refusal publication, when required
+     */
+    private function queueDrainStopReplay(
+        string $agentId, PlacementStop $stop, PlacementRestartIntent $intent, PeerNodeSession $session, ?Closure $route,
+    ): void {
+        $this->drainStopReplays[$agentId] = new DrainStopReplay($stop, $intent, $session, $session->announcedLeaves, $route);
+        unset($this->waitingDrainStopReplays[$stop->nodeId]);
+        $this->wakeDrain();
+    }
+
+    /**
+     * @param int $budget Steps reserved for exact Stop rechecks
+     * @param Closure(): bool $bound Whether the guarded drain portion still owns its binding
+     * @throws EventLoopException When the next check or request cannot register its deadline
+     * @throws RandomException When peer admission cannot obtain entropy
+     */
+    private function advanceDrainStopReplays(int $budget, Closure $bound): void
+    {
+        foreach (array_slice($this->drainStopReplays, 0, $budget, true) as $agentId => $work) {
+            if ($budget <= 0 || !$bound()) {
+                return;
+            }
+            --$budget;
+            $agentId = (string)$agentId;
+            if (($this->drainStopReplays[$agentId] ?? null) !== $work) {
+                continue;
+            }
+            $stop = $work->stop;
+            $current = function () use ($agentId, $work, $stop): bool {
+                return ($this->drainStopReplays[$agentId] ?? null) === $work
+                    && ($this->restartsElsewhere[$agentId]['intent'] ?? null) === $work->intent
+                    && $stop->unsettledDrainSends > 0 && $work->intent->drain->mayContinue()
+                    && $work->session->announcedLeaves === $work->leaves && $this->ownsHostedStop($agentId, $stop, $work->session);
+            };
+            if (!$current()) {
+                unset($this->drainStopReplays[$agentId]);
+                continue;
+            }
+            if ($this->canReplayDrainStop($stop, $stop->replayFit ?? $work->intent->drain->fit)) {
+                $this->requestStop($agentId, $stop, $work->route);
+                continue;
+            }
+            $target = $this->restartsElsewhere[$agentId]['target'];
+            $tags = $this->mesh->nodeCapabilities($target);
+            if ($tags === null || $this->mesh->nodePlacementReading($target) !== NodePlacementReading::Open) {
+                $this->waitForDrainStopReplay($agentId, $work);
+                continue;
+            }
+            try {
+                if ($work->search === null) {
+                    $revision = fn (): int => $this->registry->reservationRevision($target);
+                    $steps = $this->walkDrainStopFit($work->intent->drain->source, $target, $revision);
+                    $work->search = new DrainPlacementSearch($steps, $revision,
+                        fn (DrainPlacementChoice $choice): bool => $choice->fit === null || $this->drainFitIsCurrent($choice->fit));
+                }
+                $choice = $work->search->advance($budget, fn (): bool => $bound() && $current());
+            } catch (EventLoopException $failure) {
+                $work->search = null;
+                throw $failure;
+            } catch (Throwable $failure) {
+                Logger::warning("Could not recheck the destination of Stop for '{$agentId}': {$failure->getMessage()}");
+                $choice = new DrainPlacementChoice(null);
+                $work->search = null;
+            }
+            if (!$bound() || !$current()) {
+                continue;
+            }
+            if ($choice === null || $work->search?->isCurrent() === false) {
+                unset($this->drainStopReplays[$agentId]);
+                $this->drainStopReplays[$agentId] = $work;
+            } elseif ($choice->fit === null) {
+                $this->waitForDrainStopReplay($agentId, $work);
+            } else {
+                unset($this->drainStopReplays[$agentId]);
+                $stop->replayFit = $choice->fit;
+                $this->requestStop($agentId, $stop, $work->route);
+            }
+        }
+    }
+
+    /**
+     * @param NodeDrainEntry $entry Source order whose Stop could first be admitted by a replay
+     * @param string $target Original destination to recheck
+     * @param Closure(): int $revision Current target reservation revision
+     * @return Generator<int, ?DrainPlacementChoice> Verified fit for the original destination
+     * @throws HilosException When an agent's placement profile cannot be built
+     * @throws LogicException When a declared cost is invalid
+     */
+    private function walkDrainStopFit(NodeDrainEntry $entry, string $target, Closure $revision): Generator
+    {
+        while (true) {
+            $offer = yield from $this->drainDestinationOffer($target);
+            yield;
+            $basis = $revision();
+            if ($offer === null) {
+                yield $basis => new DrainPlacementChoice(null);
+            } elseif ($this->drainFitIsCurrent($offer[1])) {
+                yield $basis => new DrainPlacementChoice($this->acceptsDrainOffer($entry, ...$offer) ? $offer[1] : null);
+            }
+        }
+    }
+
+    /**
+     * @param string $agentId Address whose Stop still needs proof
+     * @param DrainStopReplay $work Recheck unable to prove the destination fits
+     * @throws EventLoopException When the drain wait cannot be armed
+     */
+    private function waitForDrainStopReplay(string $agentId, DrainStopReplay $work): void
+    {
+        $this->waitForDrain($work->stop->nodeId);
+        $this->waitingDrainStopReplays[$work->stop->nodeId] = $work;
+        unset($this->drainStopReplays[$agentId]);
+    }
+
+    /**
      * The agent never left its host, so its record stands as it was. Demand that came while the
      * Stop was out could not be offered that host and gets its answer now.
      *
      * @param PlacementStop $stop Current planned Stop its host refused
-     * @param ?int $untilMs Declared end of the host's long operation (UTC, epoch ms)
+     * @param MoveEnd $end Why the host refused this move before stopping the worker
      * @throws EventLoopException When the resumed demand cannot arm a deadline
      * @throws Throwable When the move's caller or the resumed demand raises
      */
-    private function callOffPlannedMove(PlacementStop $stop, ?int $untilMs): void
+    private function callOffPlannedMove(PlacementStop $stop, MoveEnd $end): void
     {
         $order = $stop->order;
         $agentId = $this->agentId($order->agentType, $order->agentIndex);
@@ -2949,9 +3914,7 @@ final class ClusterPlacement implements WorkerPlacement
             $this->placeOnDemand($order->agentType, $order->agentIndex);
         } finally {
             if ($ended !== null) {
-                $this->endPlannedMove($agentId, $ended, new MoveEnd(
-                    MoveOutcome::CalledOff, $stop->nodeId, obstacle: MoveObstacle::Busy, busyUntilMs: $untilMs,
-                ));
+                $this->endPlannedMove($agentId, $ended, $end);
             }
         }
     }
@@ -2987,7 +3950,7 @@ final class ClusterPlacement implements WorkerPlacement
      * @param ?string $agentIndex Agent index
      * @param ?PlacementId $id Identity reported by that host
      * @param ?PeerNodeSession $source Exact session that still reports the stray copy
-     * @param ?Closure(PeerRequestOutcome): void $answered Hears the outcome of a stop that follows no session
+     * @param ?Closure(PeerRequestOutcome, PeerStopAgentDTO): void $answered Hears the outcome and exact stop that follows no session
      */
     private function sendStop(
         string $nodeId, string $agentType, ?string $agentIndex, ?PlacementId $id, ?PeerNodeSession $source = null, ?Closure $answered = null,
@@ -2998,10 +3961,15 @@ final class ClusterPlacement implements WorkerPlacement
         if ($stop === null || !$stop->matches($id)) {
             $stop = new HostedCleanupStop($this->newStop($agentType, $agentIndex, $id));
             $this->cleanupStops[$agentId][$nodeId] = $stop;
+            $this->hostedPlacement?->noteCleanupStop($agentId, $nodeId, true);
         }
 
         if ($source === null) {
-            $this->mesh->request($nodeId, $stop->order, $answered ?? static function (PeerRequestOutcome $outcome): void {});
+            $this->mesh->request(
+                $nodeId, $stop->order, static function (PeerRequestOutcome $outcome) use ($answered, $stop): void {
+                    $answered?->__invoke($outcome, $stop->order);
+                },
+            );
             return;
         }
         $basis = $this->hostedPlacement;
@@ -3096,6 +4064,7 @@ final class ClusterPlacement implements WorkerPlacement
     private function forgetCleanupStop(string $agentId, string $nodeId): void
     {
         unset($this->cleanupStops[$agentId][$nodeId]);
+        $this->hostedPlacement?->noteCleanupStop($agentId, $nodeId, false);
         if (($this->cleanupStops[$agentId] ?? []) === []) {
             unset($this->cleanupStops[$agentId]);
         }
@@ -3106,11 +4075,13 @@ final class ClusterPlacement implements WorkerPlacement
      * @param ?string $agentIndex Agent index
      * @param ?PlacementId $id Assignment named by the stop
      * @param bool $planned Whether the host may refuse it while its worker is busy
+     * @param ?NodeDrainStopCondition $drain Source record authorizing this planned stop
      * @return PeerStopAgentDTO Fresh command in this authority
      */
-    private function newStop(string $agentType, ?string $agentIndex, ?PlacementId $id, bool $planned = false): PeerStopAgentDTO
-    {
-        return new PeerStopAgentDTO($agentType, $agentIndex, $this->leaderTerm, RandomHelper::hex(self::STOP_ID_BYTES), $id, $planned);
+    private function newStop(
+        string $agentType, ?string $agentIndex, ?PlacementId $id, bool $planned = false, ?NodeDrainStopCondition $drain = null,
+    ): PeerStopAgentDTO {
+        return new PeerStopAgentDTO($agentType, $agentIndex, $this->leaderTerm, RandomHelper::hex(self::STOP_ID_BYTES), $id, $planned, $drain);
     }
 
     /**
@@ -3122,6 +4093,8 @@ final class ClusterPlacement implements WorkerPlacement
      * @param bool $cancelRecovery Whether the revocation is terminal for this order
      * @param ?PlacementSelection $cancellation Exact imported stop whose worker has not been reached yet
      * @param ?Closure(): void $admitted Marks handoff to the executor
+     * @param bool $planned Whether the completed stop can settle a drain move
+     * @param ?Closure(): bool $mayRevoke Whether the local drain still owns the Stop at the executor boundary
      * @throws InvalidFormatException When a tracked stop completion address is invalid
      * @throws EventLoopException When the executor cannot arm the stop deadline
      */
@@ -3134,19 +4107,27 @@ final class ClusterPlacement implements WorkerPlacement
         bool $cancelRecovery = false,
         ?PlacementSelection $cancellation = null,
         ?Closure $admitted = null,
+        bool $planned = false,
+        ?Closure $mayRevoke = null,
     ): void {
         $agentId = $this->agentId($agentType, $agentIndex);
         $hosted = $this->hosted[$agentId] ?? null;
+        if ($this->drainSource !== null && $placementId?->equals($hosted?->placementId)) {
+            $stopped = $this->drainSource->afterStop($hosted, $stopped, $planned);
+        }
         if ($admitted !== null && $cancelRecovery) {
             // A wake can fail before the executor accepts the stop.
             $this->cancelPlacementRecovery($agentId);
             $cancelRecovery = false;
         }
-        $settle = $this->trackLocalStop($agentId, $cancellation === null ? $stopped : null);
+        $settle = $this->trackLocalStop($agentId, $cancellation === null && $mayRevoke === null ? $stopped : null);
         $failure = null;
         try {
             if ($placementId !== null) {
-                if ($cancellation === null) {
+                if ($mayRevoke !== null) {
+                    // Finish any reply port before the final guard while the original worker is still tracked.
+                    $this->takeLocalPlaceReply($agentId, $placementId)?->refuse(DeliveryRefusalReason::NotLeader);
+                } elseif ($cancellation === null) {
                     $this->discardLocalStart($agentId, $placementId);
                 } else {
                     // A replacement in either port still needs the old worker as its predecessor.
@@ -3176,15 +4157,19 @@ final class ClusterPlacement implements WorkerPlacement
             $failure ??= $raised;
         }
         try {
-            if ($cancellation !== null && !$this->ownsImportedLocalStop($cancellation, $hosted)) {
+            if ($mayRevoke !== null && !$mayRevoke()) {
+                $settle(false);
+            } elseif ($cancellation !== null && !$this->ownsImportedLocalStop($cancellation, $hosted)) {
                 // This hold never reached a worker and carries no Stop completion fact.
                 $settle(false);
             } else {
-                if ($cancellation !== null) {
+                if ($mayRevoke !== null && $placementId !== null) {
+                    $this->discardLocalStart($agentId, $placementId);
+                } elseif ($cancellation !== null) {
                     $this->forgetHosted($agentId);
-                    if ($stopped !== null) {
-                        $this->localStops[$agentId]['facts'][] = $stopped;
-                    }
+                }
+                if (($cancellation !== null || $mayRevoke !== null) && $stopped !== null) {
+                    $this->localStops[$agentId]['facts'][] = $stopped;
                 }
                 $admitted?->__invoke();
                 $this->executor->revokePlacement($agentType, $agentIndex, $settle, $immediateStartSink);
@@ -4100,6 +5085,7 @@ final class ClusterPlacement implements WorkerPlacement
                 return;
             }
             $this->hosted[$agentId] = $order;
+            $this->localDrainWorking->put($agentId);
             $this->publishHostedRecord($order);
             $this->trackedPlacementRecovery($agentId)?->noteLocalOrder($placementId);
             $workerId = $this->executor->executePlacement($agentType, $agentIndex);
@@ -4133,6 +5119,7 @@ final class ClusterPlacement implements WorkerPlacement
                 );
                 unset($this->isolatedHostedFacts[$agentId]);
                 $this->hosted[$agentId] = $order;
+                $this->localDrainWorking->put($agentId);
                 $this->trackedPlacementRecovery($agentId)?->noteLocalOrder($placementId);
                 $this->executor->revokePlacement($agentType, $agentIndex, $finished);
                 return;
@@ -4325,8 +5312,17 @@ final class ClusterPlacement implements WorkerPlacement
             $pending->await($reply, $placingGeneration);
             return;
         }
-        if (($this->receivedStops[$agentId] ?? null)?->matches($fromNodeId, $frame)) {
+        $received = $this->receivedStops[$agentId] ?? null;
+        if ($received?->matches($fromNodeId, $frame)) {
             $reply->done($frame->stoppedStatus());
+            return;
+        }
+        if ($pending?->sharesId($fromNodeId, $frame) || $received?->sharesId($fromNodeId, $frame)) {
+            $reply->refuse(DeliveryRefusalReason::HandlerFailed);
+            return;
+        }
+        if ($frame->drain !== null && !($this->drainSource?->admitsStop($frame) ?? false)) {
+            $reply->refuse(DeliveryRefusalReason::DrainMismatch);
             return;
         }
         $localOrder = $this->localPlacementId($agentId);
@@ -4390,7 +5386,8 @@ final class ClusterPlacement implements WorkerPlacement
             return;
         }
 
-        $this->revokeLocalPlacement($frame->agentType, $frame->agentIndex, $localOrder, $answer, cancelRecovery: !$remoteReplacement);
+        $this->revokeLocalPlacement($frame->agentType, $frame->agentIndex, $localOrder, $answer,
+            cancelRecovery: !$remoteReplacement, planned: $frame->planned);
     }
 
     /**
@@ -4792,8 +5789,14 @@ final class ClusterPlacement implements WorkerPlacement
             $selection->restart = $restart['intent'];
             $this->trackPlacementContinuation($selection);
             if (!$grace?->restartFallback) {
+                if ($restart['intent']->drain !== null && $this->policy instanceof BestFitPlacementPolicy) {
+                    $this->placeFirstDrainAssignment($agentType, $agentIndex, $selection, $restart['target'], $restart['intent']->drain->fit);
+                    return;
+                }
                 try {
-                    $this->placeOnNamedNode($agentType, $agentIndex, $restart['target'], null, null, namedRestartTarget: true, selection: $selection);
+                    $this->placeOnNamedNode(
+                        $agentType, $agentIndex, $restart['target'], null, null, namedRestartTarget: true, selection: $selection,
+                    );
                 } catch (Throwable) {
                     // A local refusal before accepting the order leaves the move eligible for fallback.
                 }
@@ -4845,36 +5848,71 @@ final class ClusterPlacement implements WorkerPlacement
      * @param string $agentType Agent whose named replacement could not be admitted
      * @param ?string $agentIndex Agent index
      * @param PlacementSelection $selection Result and original operator of the named selection
+     * @param ?DrainPlacementChoice $choice Already evaluated fallback, when the drain's built-in selection finished
+     * @param ?DrainPlacementSearch $search Freshness of that fallback decision
      * @throws EventLoopException When the restart caller deadline cannot be canceled, or the return of a planned move cannot arm a retry
      */
-    private function placeRestartFallback(string $agentType, ?string $agentIndex, PlacementSelection $selection): void
-    {
+    private function placeRestartFallback(
+        string $agentType,
+        ?string $agentIndex,
+        PlacementSelection $selection,
+        ?DrainPlacementChoice $choice = null,
+        ?DrainPlacementSearch $search = null,
+    ): void {
         $agentId = $selection->agentId;
         if (!$this->restartStillNeedsAssignment($selection) || $this->returnsPlannedMove($agentId)) {
             return;
         }
         $selection->restartFallback = true;
+        if ($choice?->fit === null) {
+            $selection->drainHostedTarget = null;
+        }
         $intent = $selection->restart;
         $planned = $intent->ended !== null;
+        if ($choice === null && $intent->drain !== null && $this->policy instanceof BestFitPlacementPolicy
+            && $this->continuesPlacementSelection($selection)) {
+            $this->queueDrainRestart($agentType, $agentIndex, $selection);
+            return;
+        }
         if ($this->hostedPlacement !== null) {
             if ($planned) {
                 $this->hostedPlacement->takeDemand($agentId);
             }
-            $selection->resumeHostedPlacement = $planned
+            $selection->resumeHostedPlacement = $planned && $choice === null
                 ? fn () => $this->continuePlannedMove($agentType, $agentIndex, $intent)
-                : fn () => $this->placeRestartFallback($agentType, $agentIndex, $selection);
+                : fn () => $this->placeRestartFallback($agentType, $agentIndex, $selection, $choice, $search);
         }
         if ($this->continuesPlacementSelection($selection)) {
             try {
-                // The policy never puts the agent of a planned move back on its source: only the return does.
-                $this->placeOnBestFitNode($agentType, $agentIndex, selection: $selection,
-                    excludeNodeId: $planned ? $this->restartsElsewhere[$agentId]['host'] : '');
+                if ($choice === null) {
+                    // The policy never puts the agent of a planned move back on its source: only the return does.
+                    $this->placeOnBestFitNode($agentType, $agentIndex, selection: $selection,
+                        excludeNodeId: $planned ? $this->restartsElsewhere[$agentId]['host'] : '');
+                } elseif ($choice->fit !== null) {
+                    $this->placeOnNamedNode(
+                        $agentType, $agentIndex, $choice->fit->nodeId, null, null, selection: $selection, fit: $choice->fit, search: $search,
+                    );
+                } elseif ($choice->fault !== null && !$this->hostedPlacementHolds($selection)) {
+                    $this->recordFailure(null, $this->failedAttempt($agentType, $agentIndex, $choice->fault),
+                        attemptFailure: $choice->fault, selection: $selection);
+                } elseif (!$this->hostedPlacementHolds($selection) && ($search === null || $search->isCurrent()) && $choice->failure !== null) {
+                    $this->recordSelectionRefusal($selection, $choice->failure);
+                    if ($selection->diagnosis === $choice->failure) {
+                        $this->queuePlacementDiagnosis($agentId);
+                    }
+                }
             } catch (Throwable) {
                 // The ordinary placement path retains the diagnosis.
             }
         }
         if ($this->hostedPlacement?->isWaiting($agentId)) {
             $this->recordHeldMove($agentType, $agentIndex, $selection);
+            return;
+        }
+        if ($search !== null && $this->restartStillNeedsAssignment($selection) && $this->continuesPlacementSelection($selection)
+            && (!$search->isCurrent() || ($choice->fit !== null && !$this->drainFitIsCurrent($choice->fit)))) {
+            $this->queueDrainRestart($agentType, $agentIndex, $selection);
+            $this->drainRestartSearches[$agentId]->search ??= $search;
             return;
         }
         if ($this->restartStillNeedsAssignment($selection)
@@ -4884,7 +5922,7 @@ final class ClusterPlacement implements WorkerPlacement
                 return;
             }
             if (!$superseded && $selection->restart->ended !== null) {
-                $this->beginMoveReturn($agentType, $agentIndex, 'no capable node is available');
+                $this->beginMoveReturn($agentType, $agentIndex, 'no capable node is available', fit: $choice?->returnFit);
                 return;
             }
             unset($this->restartsElsewhere[$agentId]);
@@ -4897,6 +5935,145 @@ final class ClusterPlacement implements WorkerPlacement
             } finally {
                 $this->answerSelectionDiagnosis($selection);
             }
+        }
+    }
+
+    /**
+     * @param string $agentType Address still owed an assignment by an accepted Stop
+     * @param ?string $agentIndex Indexed instance, if any
+     * @param PlacementSelection $selection Exact restart continuation, including the settled Stop
+     * @param ?string $namedTarget First destination whose fit expired during Stop settlement
+     * @param bool $returning Whether the source is being rechecked for the narrow return
+     */
+    private function queueDrainRestart(
+        string $agentType, ?string $agentIndex, PlacementSelection $selection, ?string $namedTarget = null, bool $returning = false,
+    ): void {
+        $id = $selection->agentId;
+        if (($this->drainRestartSearches[$id]->selection->restart ?? null) === $selection->restart) {
+            return;
+        }
+        $this->drainRestartSearches[$id] = new DrainRestartSearch($selection, $agentType, $agentIndex, $namedTarget, $returning);
+        $this->recordHeldMove($agentType, $agentIndex, $selection);
+        $this->wakeDrain();
+    }
+
+    /**
+     * @param int $budget Steps reserved for accepted drain restarts this turn
+     * @param Closure(): bool $bound Whether this portion still owns its binding
+     * @throws HilosException When checking or continuing a restart fails
+     * @throws LogicException When a declared cost is invalid
+     */
+    private function advanceDrainRestarts(int $budget, Closure $bound): void
+    {
+        foreach (array_slice($this->drainRestartSearches, 0, $budget, true) as $id => $work) {
+            if ($budget <= 0 || !$bound()) {
+                break;
+            }
+            if (($this->drainRestartSearches[$id] ?? null) !== $work) {
+                continue;
+            }
+            $selection = $work->selection;
+            $intent = $selection->restart;
+            if ($this->plannedMoveWithoutOrder((string)$id) !== $intent || $this->returnsPlannedMove((string)$id) !== $work->returning
+                || !$intent->drain->mayContinue()) {
+                --$budget;
+                unset($this->drainRestartSearches[$id]);
+                continue;
+            }
+            if (!$this->continuesPlacementSelection($selection)) {
+                --$budget;
+                unset($this->drainRestartSearches[$id]);
+                if (!$work->returning) {
+                    $this->placeRestartFallback($work->agentType, $work->agentIndex, $selection, new DrainPlacementChoice(null));
+                } elseif (!$selection->transferredFailover && $this->ownsLocalPlacementAuthority()) {
+                    unset($this->restartsElsewhere[$id]);
+                    $this->replyToInterruptedRestart($work->agentType, $work->agentIndex, self::PLACEMENT_SUPERSEDED_REASON, $intent);
+                }
+                continue;
+            }
+            try {
+                $work->search ??= $this->drainPlacementSearch(
+                    $work->agentType, $work->agentIndex, $this->restartsElsewhere[$id]['host'], $intent->drain->excluded,
+                    diagnose: $work->namedTarget === null, namedTarget: $work->namedTarget, returning: $work->returning,
+                );
+                $choice = $work->search->advance($budget, $bound);
+            } catch (EventLoopException $failure) {
+                $work->search = null;
+                throw $failure;
+            } catch (Throwable $failure) {
+                $work->search = null;
+                $choice = new DrainPlacementChoice(null, fault: $failure);
+            }
+            if (($this->drainRestartSearches[$id] ?? null) !== $work || !$bound()) {
+                break;
+            }
+            unset($this->drainRestartSearches[$id]);
+            if ($choice === null || $work->search?->isCurrent() === false || ($choice->fit !== null && !$this->drainFitIsCurrent($choice->fit))) {
+                $this->drainRestartSearches[$id] = $work;
+                continue;
+            }
+            if ($work->returning) {
+                if ($choice->returnFit !== null) {
+                    $this->orderMoveReturn($work->agentType, $work->agentIndex, $selection, $choice->returnFit);
+                    if ($this->hostedPlacement !== null) {
+                        $budget = $this->advanceDrainHostedAdmissions($this->hostedPlacement, $budget, $bound);
+                    }
+                } elseif ($this->continuesPlacementSelection($selection)) {
+                    $this->failMoveReturn($work->agentType, $work->agentIndex, $choice->fault?->getMessage());
+                }
+                continue;
+            }
+            if ($work->namedTarget === null) {
+                $this->placeRestartFallback($work->agentType, $work->agentIndex, $selection, $choice, $work->search);
+                continue;
+            }
+            if ($choice->fit !== null) {
+                $this->placeFirstDrainAssignment($work->agentType, $work->agentIndex, $selection, $work->namedTarget, $choice->fit);
+            } else {
+                $this->placeRestartFallback($work->agentType, $work->agentIndex, $selection);
+            }
+        }
+    }
+
+    /**
+     * @param string $agentType Address whose source Stop settled
+     * @param ?string $agentIndex Indexed instance, if any
+     * @param PlacementSelection $selection Continuation that still owns the first assignment
+     * @param string $target Named destination of the stopped move
+     * @param ?DrainPlacementFit $fit Paid evidence for the first destination
+     * @throws EventLoopException When the fallback cannot arm its retry
+     */
+    private function placeFirstDrainAssignment(
+        string $agentType, ?string $agentIndex, PlacementSelection $selection, string $target, ?DrainPlacementFit $fit,
+    ): void {
+        if ($this->plannedMoveWithoutOrder($selection->agentId) !== $selection->restart
+            || $this->returnsPlannedMove($selection->agentId) || !$this->continuesPlacementSelection($selection)
+            || !$selection->restart->drain->mayContinue()) {
+            return;
+        }
+        if ($fit === null || !$this->drainFitIsCurrent($fit)) {
+            $this->queueDrainRestart($agentType, $agentIndex, $selection, $target);
+            return;
+        }
+        if ($this->hostedPlacement !== null) {
+            $selection->resumeHostedPlacement = fn () => $this->placeFirstDrainAssignment($agentType, $agentIndex, $selection, $target, $fit);
+        }
+        try {
+            $this->placeOnNamedNode($agentType, $agentIndex, $target, null, null, namedRestartTarget: true, selection: $selection, fit: $fit);
+        } catch (EventLoopPollException $failure) {
+            throw $failure;
+        } catch (Throwable) {
+            // The first destination refused synchronously. The fallback still owns the address.
+        }
+        if (!$this->restartStillNeedsAssignment($selection) || $this->returnsPlannedMove($selection->agentId)) {
+            return;
+        }
+        if ($this->hostedPlacement?->isWaiting($selection->agentId)) {
+            $this->recordHeldMove($agentType, $agentIndex, $selection);
+        } elseif ($this->continuesPlacementSelection($selection) && !$this->drainFitIsCurrent($fit)) {
+            $this->queueDrainRestart($agentType, $agentIndex, $selection, $target);
+        } else {
+            $this->placeRestartFallback($agentType, $agentIndex, $selection);
         }
     }
 
@@ -5005,10 +6182,19 @@ final class ClusterPlacement implements WorkerPlacement
         $agentId = $order->agentId();
         $move = $this->restartsElsewhere[$agentId];
         $intent = $move['intent'];
+        if ($intent->drain?->mayContinue() === false) {
+            unset($this->restartsElsewhere[$agentId]);
+            $this->replyToInterruptedRestart($order->agentType, $order->agentIndex, self::PLACEMENT_SUPERSEDED_REASON, $intent);
+            $this->drains?->changed($agentId);
+            return;
+        }
         if ($failure !== null && !$superseded && $intent->ended !== null && $move['returning'] === null) {
             // The first proven failure of a planned move is not its end: the agent goes back to its source.
             $this->beginMoveReturn($order->agentType, $order->agentIndex, $failure, $unstopped ? $order : null);
             return;
+        }
+        if ($failure === null && $intent->drain !== null) {
+            $intent->drain->confirmed = $order->placementId;
         }
         unset($this->restartsElsewhere[$agentId]);
         if ($failure !== null && $superseded) {
@@ -5150,28 +6336,36 @@ final class ClusterPlacement implements WorkerPlacement
      * @param ?string $agentIndex Agent index
      * @param string $reason Why the start elsewhere failed
      * @param ?PlacementRecord $unstopped Failed order that has to be stopped before the agent goes back
+     * @param ?DrainPlacementFit $fit Source candidate prepared by the no-fit selection
      * @throws EventLoopException When native polling fails or the waiting record of a failed return cannot arm its retry
      */
-    private function beginMoveReturn(string $agentType, ?string $agentIndex, string $reason, ?PlacementRecord $unstopped = null): void
-    {
+    private function beginMoveReturn(
+        string $agentType, ?string $agentIndex, string $reason, ?PlacementRecord $unstopped = null, ?DrainPlacementFit $fit = null,
+    ): void {
         $agentId = $this->agentId($agentType, $agentIndex);
         $move = $this->restartsElsewhere[$agentId];
         $move['returning'] = trim($reason) === '' ? self::PLACEMENT_FAILURE_WITHOUT_REASON : $reason;
         $move['stopping'] = $unstopped?->placementId;
+        if ($move['intent']->drain !== null) {
+            $move['intent']->drain->cleanup = $unstopped;
+        }
+        if ($move['intent']->drain !== null && $this->policy instanceof BestFitPlacementPolicy) {
+            $move['intent']->drain->returnCapacityRevision = $this->capacityReleaseRevision;
+        }
         $move['target'] = $move['host'];
         $move['assignment'] = null;
         $move['rejoin'] = null;
         $this->restartsElsewhere[$agentId] = $move;
         Logger::info("Planned move of '{$agentId}' failed, the agent goes back to '{$move['host']}': {$move['returning']}");
         if ($unstopped === null) {
-            $this->orderMoveReturn($agentType, $agentIndex);
+            $this->orderMoveReturn($agentType, $agentIndex, fit: $fit);
             return;
         }
         $intent = $move['intent'];
         try {
             $this->revokePeerPlacement($agentType, $agentIndex, $unstopped->nodeId, failedOrder: $unstopped->placementId,
-                failedOrderStopped: function (PeerRequestOutcome $outcome) use ($unstopped, $intent): void {
-                    $this->settleMoveReturnStop($unstopped, $intent, $outcome);
+                failedOrderStopped: function (PeerRequestOutcome $outcome, PeerStopAgentDTO $stop) use ($unstopped, $intent): void {
+                    $this->settleMoveReturnStop($unstopped, $intent, $stop, $outcome);
                 });
         } catch (EventLoopPollException $raised) {
             throw $raised;
@@ -5187,18 +6381,27 @@ final class ClusterPlacement implements WorkerPlacement
     /**
      * @param PlacementRecord $failed Order of the move whose handler failed
      * @param PlacementRestartIntent $intent Move that waits for the stop of that order
+     * @param PeerStopAgentDTO $stop Exact command sent to clean up the failed order
      * @param PeerRequestOutcome $outcome How the stop ended on the submitting session
      * @throws EventLoopException When native polling fails or the waiting record of a failed return cannot arm its retry
      */
-    private function settleMoveReturnStop(PlacementRecord $failed, PlacementRestartIntent $intent, PeerRequestOutcome $outcome): void
-    {
+    private function settleMoveReturnStop(
+        PlacementRecord $failed, PlacementRestartIntent $intent, PeerStopAgentDTO $stop, PeerRequestOutcome $outcome,
+    ): void {
         $agentId = $failed->agentId();
         $move = $this->restartsElsewhere[$agentId] ?? null;
         if ($move === null || $move['intent'] !== $intent || !$failed->placementId->equals($move['stopping'])) {
             return;
         }
         $this->restartsElsewhere[$agentId]['stopping'] = null;
-        if ($outcome->outcome === DeliveryOutcome::Done) {
+        $status = $outcome->reply;
+        if ($outcome->outcome === DeliveryOutcome::Done && $status instanceof PeerAgentStatusDTO
+            && $status->state === PlacementState::Stopped && $status->stopId === $stop->stopId
+            && $status->authorityTerm === $stop->authorityTerm && $status->agentType === $failed->agentType
+            && $status->agentIndex === $failed->agentIndex && $status->answersOrder($failed->placementId)) {
+            if ($intent->drain !== null) {
+                $intent->drain->cleanup = null;
+            }
             $this->orderMoveReturn($failed->agentType, $failed->agentIndex);
         } else {
             // A copy may still run under the failed order, so the agent is started nowhere on the move's account.
@@ -5220,15 +6423,17 @@ final class ClusterPlacement implements WorkerPlacement
      * @param string $agentType Agent type
      * @param ?string $agentIndex Agent index
      * @param ?PlacementSelection $selection Empty address left by the stop of another copy, when the caller holds one
+     * @param ?DrainPlacementFit $fit Source candidate prepared by the no-fit selection
      * @throws EventLoopException When native polling fails or the waiting record of a failed return cannot arm its retry
      */
-    private function orderMoveReturn(string $agentType, ?string $agentIndex, ?PlacementSelection $selection = null): void
-    {
+    private function orderMoveReturn(
+        string $agentType, ?string $agentIndex, ?PlacementSelection $selection = null, ?DrainPlacementFit $fit = null,
+    ): void {
         $agentId = $this->agentId($agentType, $agentIndex);
         $move = $this->restartsElsewhere[$agentId] ?? null;
         $record = $this->registry->get($agentId);
         if ($move === null || $move['returning'] === null || $move['stopping'] !== null || $this->isRestartAssignment($record)
-            || !$this->isLeader || !$this->ownsLocalPlacementAuthority()) {
+            || !$this->isLeader || !$this->ownsLocalPlacementAuthority() || $move['intent']->drain?->mayContinue() === false) {
             return;
         }
         if ($record?->state === PlacementState::Stopped && $record->nodeId !== null) {
@@ -5243,12 +6448,20 @@ final class ClusterPlacement implements WorkerPlacement
         $selection ??= $this->placementSelection($agentId, $this->bindingGeneration);
         $selection->restart = $intent;
         $this->trackPlacementContinuation($selection);
+        if ($intent->drain !== null && $this->policy instanceof BestFitPlacementPolicy
+            && ($fit === null || !$this->drainFitIsCurrent($fit))) {
+            $this->queueDrainRestart($agentType, $agentIndex, $selection, $move['host'], returning: true);
+            return;
+        }
         if ($this->hostedPlacement !== null) {
-            $selection->resumeHostedPlacement = fn () => $this->orderMoveReturn($agentType, $agentIndex);
+            $selection->resumeHostedPlacement = fn () => $this->orderMoveReturn($agentType, $agentIndex,
+                $this->usesDrainHostedProof($selection) && $this->continuesPlacementSelection($selection) ? $selection : null, $fit);
         }
         $refused = false;
         try {
-            $this->placeOnNamedNode($agentType, $agentIndex, $move['host'], null, null, selection: $selection, restores: $move['order']);
+            $this->placeOnNamedNode(
+                $agentType, $agentIndex, $move['host'], null, null, selection: $selection, restores: $move['order'], fit: $fit,
+            );
         } catch (EventLoopPollException $raised) {
             throw $raised;
         } catch (Throwable $raised) {
@@ -5260,6 +6473,10 @@ final class ClusterPlacement implements WorkerPlacement
         }
         if (!$refused && $this->hostedPlacement?->isWaiting($agentId)) {
             $this->recordHeldMove($agentType, $agentIndex, $selection);
+            return;
+        }
+        if (!$refused && $fit !== null && !$this->drainFitIsCurrent($fit) && $this->continuesPlacementSelection($selection)) {
+            $this->queueDrainRestart($agentType, $agentIndex, $selection, $move['host'], returning: true);
             return;
         }
         $this->failMoveReturn($agentType, $agentIndex);
@@ -5301,7 +6518,8 @@ final class ClusterPlacement implements WorkerPlacement
     private function failMoveReturn(string $agentType, ?string $agentIndex, ?string $reason = null, bool $guarded = false): void
     {
         $agentId = $this->agentId($agentType, $agentIndex);
-        $ended = $this->restartsElsewhere[$agentId]['intent']->ended;
+        $intent = $this->restartsElsewhere[$agentId]['intent'];
+        $ended = $intent->ended;
         $host = $this->restartsElsewhere[$agentId]['host'];
         unset($this->restartsElsewhere[$agentId]);
         $record = $this->registry->get($agentId);
@@ -5313,6 +6531,13 @@ final class ClusterPlacement implements WorkerPlacement
         try {
             if ($waiting && $record?->reason !== $told) {
                 $this->recordFailure($record?->nodeId, new PlacementRefusalSnapshot($agentType, $agentIndex, $told, []));
+            } elseif ($record?->state === PlacementState::Unplaced && $intent->drain?->returnCapacityRevision !== null
+                && $this->registry->capacityReleaseRevision() > $intent->drain->returnCapacityRevision) {
+                // A capacity event consumed during the narrow return is still available to the ordinary retry.
+                $now = $this->placementTime();
+                $this->retryAt[$agentId] = $now;
+                $this->retryTriggers[$agentId] = self::RETRY_CAPACITY_RELEASED;
+                $this->armTimer(PlacementDuty::Retry, $agentId, $now);
             }
         } finally {
             $this->queuePlacementDiagnosis($agentId);
@@ -6163,10 +7388,11 @@ final class ClusterPlacement implements WorkerPlacement
      */
     public function onBecameLeader(float $now, int $term = 0): void
     {
+        $this->drains?->retire();
         $this->rememberHostedAuthority();
         $this->viewDirtyThrough = null;
         $this->hostedPlacement?->clearStopRemovals();
-        $this->hostedPlacement = $this->hostedAgentsTopic === null ? null : new HostedPlacementBasis();
+        $this->hostedPlacement = $this->hostedAgentsTopic === null ? null : new HostedPlacementBasis($this->peerCleanup);
         $this->buildingHostedPlacement = $this->hostedPlacement !== null;
         if ($this->hostedPlacement !== null && $this->previousHostedTerm === $term - 1) {
             $this->hostedPlacement->localAdmissions = $this->previousLocalAdmissions;
@@ -6190,6 +7416,7 @@ final class ClusterPlacement implements WorkerPlacement
         $this->isLeader = true;
         ++$this->pageMirrorAuthorityEpoch;
         $this->leaderTerm = $term;
+        $this->drains?->reconcile($term);
         $this->placingAuthorityTerm = $term;
         $this->placingAuthorityNodeId = $this->selfNodeId;
         $this->snapshotRevisionOffset = 0;
@@ -6265,6 +7492,7 @@ final class ClusterPlacement implements WorkerPlacement
      */
     public function onLostLeadership(): void
     {
+        $this->drains?->retire();
         if ($this->isLeader) {
             $this->retainedSnapshot = $this->placementSnapshot() ?? $this->retainedSnapshot;
             ++$this->authorityGeneration;
@@ -6283,6 +7511,7 @@ final class ClusterPlacement implements WorkerPlacement
         $this->registry->clear();
         $moves = $this->restartsElsewhere;
         $this->restartsElsewhere = [];
+        $this->drainRestartSearches = [];
         $this->restartsInPlace = [];
         $this->forwardedRestarts = [];
         $this->failoverDeadlines = [];
@@ -6503,8 +7732,9 @@ final class ClusterPlacement implements WorkerPlacement
         $departure = $this->offlineDepartures[$nodeId] ?? null;
         unset($this->offlineDepartures[$nodeId]);
         $basis = $this->hostedPlacement;
+        $newHost = $departure !== null || ($basis !== null && $nodeId !== $this->selfNodeId && !isset($basis->possibleHosts[$nodeId]));
         if ($basis !== null && $nodeId !== $this->selfNodeId) {
-            $basis->possibleHosts[$nodeId] = true;
+            $basis->rememberHost((string)$nodeId);
             if ($departure !== null) {
                 $this->cancelTimer(PlacementDuty::HostedDeparture, $nodeId);
             }
@@ -6521,6 +7751,7 @@ final class ClusterPlacement implements WorkerPlacement
         }
         if ($this->isLeader && !isset($this->offlineDepartures[$nodeId])) {
             $this->wakeUnplaced($now, self::RETRY_NODE_ONLINE);
+            $this->drains?->destinationOnline($nodeId, $this->mesh->nodeCapabilities($nodeId), $newHost);
         }
     }
 
@@ -6538,6 +7769,7 @@ final class ClusterPlacement implements WorkerPlacement
     {
         if ($this->isLeader) {
             $this->wakeUnplaced($now, self::RETRY_PLACEMENT_OPEN);
+            $this->drains?->destinationOnline($nodeId, $this->mesh->nodeCapabilities($nodeId), true);
         }
     }
 
@@ -6745,9 +7977,14 @@ final class ClusterPlacement implements WorkerPlacement
     private function hasRunnableTimers(): bool
     {
         return $this->retryRegistrations !== []
+            || $this->drainRegistrations !== []
+            || ($this->readyTimers[PlacementDuty::Drain->value] ?? []) !== []
+            || (!$this->buildingHostedPlacement && $this->hostedPlacement?->recoveryWork === null
+                && ($this->drains?->hasReadyWork() || $this->drainRestartSearches !== [] || $this->drainStopReplays !== []
+                    || ($this->hostedPlacement?->drainAdmissions ?? []) !== [] || ($this->hostedPlacement?->drainReadyCleanups ?? []) !== []))
             || ($this->readyTimers[PlacementDuty::SelfFence->value] ?? []) !== []
             || ($this->readyTimers[PlacementDuty::HostedDeparture->value] ?? []) !== []
-            || (!$this->buildingHostedPlacement && (($this->hostedPlacement?->ready ?? []) !== []
+            || (!$this->buildingHostedPlacement && (($this->hostedPlacement?->ordinaryReadyCount() ?? 0) > 0
                 || $this->hostedPlacement?->recoveryWork !== null || $this->hostedPlacement?->hasPictureWork()))
             || ($this->hostedStops === [] && $this->hostedSnapshotWaits !== [])
             || ($this->readyTimers[PlacementDuty::Failover->value] ?? []) !== []
@@ -6806,6 +8043,13 @@ final class ClusterPlacement implements WorkerPlacement
         try {
             $this->bindTimer($duty, $key, $timer, $selection);
         } catch (EventLoopException $failure) {
+            if ($duty === PlacementDuty::Drain && !$failure instanceof EventLoopPollException
+                && !$failure instanceof PlacementRetryRegistrationException
+                && ($this->timers[$duty->value][$key] ?? null) === $timer && $timer->handle === null) {
+                $this->drainRegistrations[$key] = $timer;
+                $this->markPlacementReady();
+                return null;
+            }
             if ($selection === null || $failure instanceof EventLoopPollException || $failure instanceof PlacementRetryRegistrationException) {
                 throw $failure;
             }
@@ -6916,7 +8160,7 @@ final class ClusterPlacement implements WorkerPlacement
             $placement = $owner->get();
             $timer = $request->get();
             if ($placement !== null && $timer !== null && $placement->bindingGeneration === $generation
-                && ($duty !== PlacementDuty::Retry || $placement->authorityGeneration === $authority)
+                && (($duty !== PlacementDuty::Retry && $duty !== PlacementDuty::Drain) || $placement->authorityGeneration === $authority)
                 && ($placement->timers[$duty->value][$key] ?? null) === $timer) {
                 $placement->readyTimers[$duty->value][$key] = $timer;
                 $placement->markPlacementReady();
@@ -6977,6 +8221,8 @@ final class ClusterPlacement implements WorkerPlacement
     {
         if ($duty === PlacementDuty::Retry) {
             unset($this->retryRegistrations[$key]);
+        } elseif ($duty === PlacementDuty::Drain) {
+            unset($this->drainRegistrations[$key]);
         }
         ($this->timers[$duty->value][$key] ?? null)?->handle?->close();
         unset($this->timers[$duty->value][$key], $this->readyTimers[$duty->value][$key]);
@@ -6984,7 +8230,7 @@ final class ClusterPlacement implements WorkerPlacement
 
     private function clearLeaderTimers(): void
     {
-        foreach ([PlacementDuty::Failover, PlacementDuty::Retry, PlacementDuty::HostedDeparture] as $duty) {
+        foreach ([PlacementDuty::Failover, PlacementDuty::Retry, PlacementDuty::HostedDeparture, PlacementDuty::Drain] as $duty) {
             $this->clearTimers($duty);
         }
         $this->capacityWakeAt = null;
@@ -6997,6 +8243,8 @@ final class ClusterPlacement implements WorkerPlacement
     {
         if ($duty === PlacementDuty::Retry) {
             $this->retryRegistrations = [];
+        } elseif ($duty === PlacementDuty::Drain) {
+            $this->drainRegistrations = [];
         }
         foreach ($this->timers[$duty->value] ?? [] as $timer) {
             $timer->handle?->close();
@@ -7311,9 +8559,11 @@ final class ClusterPlacement implements WorkerPlacement
      * @throws RtActionsStateCollectionNullException When the cluster registry is unavailable
      * @throws RtCollectionNotReadableException When the restart reply cannot read the runtime roster
      * @throws InvalidFormatException When an addressed stop cannot report completion
+     * @throws RandomException When a drain request cannot obtain entropy
      */
     private function advancePlacement(float $now, bool $native = false): void
     {
+        $this->drains?->reconcile($this->isLeader ? $this->leaderTerm : null);
         $generation = $this->authorityGeneration;
         $binding = $this->bindingGeneration;
         if ($native) {
@@ -7395,6 +8645,89 @@ final class ClusterPlacement implements WorkerPlacement
         }
 
         $this->publishPlacementView();
+        if ($this->drainSource === null || !$this->isCurrentPass($generation, $binding)) {
+            return;
+        }
+        $budget = $this->drainSource->advance(self::SCHEDULING_PORTION_SIZE);
+        if ($budget > 0 && $this->isLeader && !$this->buildingHostedPlacement && $this->hostedPlacement?->recoveryWork === null
+            && $this->isCurrentPass($generation, $binding)) {
+            $this->advanceDrains($budget, $now, $native, $generation, $binding);
+        }
+    }
+
+    /**
+     * Manual deadlines are in arm order, each the same interval from a monotonic observation.
+     * Native callbacks only mark the exact wait ready. Leave room for the execution queue.
+     *
+     * @param int $budget Steps left after local collection
+     * @param float $now Current placement time
+     * @param bool $native Whether the loop owns the deadlines
+     * @param int $generation Original placement authority
+     * @param int $binding Original event loop binding
+     * @throws EventLoopException When a retained registration or placement fails
+     * @throws RandomException When a drain request cannot obtain entropy
+     */
+    private function advanceDrains(int $budget, float $now, bool $native, int $generation, int $binding): void
+    {
+        $duty = PlacementDuty::Drain;
+        if ($native && ($key = array_key_first($this->drainRegistrations)) !== null) {
+            $timer = $this->drainRegistrations[$key];
+            if ($timer->at <= $now) {
+                $this->readyTimers[$duty->value][$key] = $timer;
+            } else {
+                $this->bindTimer($duty, (string)$key, $timer, null);
+            }
+            if (!$this->isCurrentPass($generation, $binding)) {
+                return;
+            }
+            unset($this->drainRegistrations[$key]);
+            --$budget;
+        }
+        while ($budget > intdiv(self::SCHEDULING_PORTION_SIZE, 2)) {
+            $key = array_key_first($native ? ($this->readyTimers[$duty->value] ?? []) : ($this->timers[$duty->value] ?? []));
+            if ($key === null || $this->timers[$duty->value][$key]->at > $now) {
+                break;
+            }
+            $this->cancelTimer($duty, (string)$key);
+            $this->drains->retry((string)$key);
+            $work = $this->waitingDrainStopReplays[$key] ?? null;
+            if ($work !== null) {
+                unset($this->waitingDrainStopReplays[$key]);
+                $order = $work->stop->order;
+                $this->drainStopReplays[$this->agentId($order->agentType, $order->agentIndex)] = $work;
+            }
+            --$budget;
+        }
+        $bound = fn (): bool => $this->isCurrentPass($generation, $binding);
+        $basis = $this->hostedPlacement;
+        $hostedBudget = $basis === null || ($basis->drainAdmissions === [] && $basis->drainReadyCleanups === []) ? 0
+            : ($this->drains->hasReadyWork() || $this->drainRestartSearches !== [] || $this->drainStopReplays !== []
+                ? intdiv($budget, 2) : $budget);
+        if ($hostedBudget > 0) {
+            $cleanupBudget = $basis->drainReadyCleanups === [] ? 0
+                : ($basis->drainAdmissions === [] ? $hostedBudget : intdiv($hostedBudget + 1, 2));
+            $spent = $cleanupBudget - $this->advanceDrainReadyCleanups($basis, $cleanupBudget, $generation, $binding, $bound);
+            $left = $this->advanceDrainHostedAdmissions($basis, $hostedBudget - $spent, $bound);
+            $budget -= $hostedBudget - $left;
+        }
+        if (!$bound()) {
+            return;
+        }
+        $restartBudget = $this->drainRestartSearches === [] && $this->drainStopReplays === [] ? 0
+            : ($this->drains->hasReadyWork() ? intdiv($budget, 2) : $budget);
+        if ($budget > $restartBudget) {
+            $this->drains->advance($this->leaderTerm, $budget - $restartBudget, $bound);
+        }
+        if ($restartBudget > 0 && $bound()) {
+            $replayBudget = $this->drainStopReplays === [] ? 0
+                : ($this->drainRestartSearches === [] ? $restartBudget : intdiv($restartBudget + 1, 2));
+            if ($replayBudget > 0) {
+                $this->advanceDrainStopReplays($replayBudget, $bound);
+            }
+            if ($restartBudget > $replayBudget && $bound()) {
+                $this->advanceDrainRestarts($restartBudget - $replayBudget, $bound);
+            }
+        }
     }
 
     /**
@@ -7648,6 +8981,8 @@ final class ClusterPlacement implements WorkerPlacement
     public function retireStopOrders(bool $terminal = false): void
     {
         $this->hostedStopDuties = [];
+        $this->drainStopReplays = [];
+        $this->waitingDrainStopReplays = [];
         $this->hostedPlacement?->clearStopRemovals();
         if ($terminal) {
             $this->hostedStopSessions = [];
@@ -7662,6 +8997,10 @@ final class ClusterPlacement implements WorkerPlacement
     private function unindexStop(string $agentId, PlacementStop $stop): void
     {
         unset($this->hostedStopDuties[$stop->nodeId][$agentId]);
+        unset($this->drainStopReplays[$agentId]);
+        if (($this->waitingDrainStopReplays[$stop->nodeId]->stop ?? null) === $stop) {
+            unset($this->waitingDrainStopReplays[$stop->nodeId]);
+        }
         $this->hostedPlacement?->forgetStopRemoval($agentId, $stop);
         if (($this->hostedStopDuties[$stop->nodeId] ?? null) === []) {
             unset($this->hostedStopDuties[$stop->nodeId]);
@@ -8165,8 +9504,8 @@ final class ClusterPlacement implements WorkerPlacement
                 $this->cancelTimer(PlacementDuty::Retry, $agentId);
                 continue;
             }
-            if ($this->returnsPlannedMove($agentId)) {
-                // The move puts the agent back itself; a return that fails renews this retry.
+            if ($this->returnsPlannedMove($agentId) || isset($this->drainRestartSearches[$agentId])) {
+                // The accepted move owns the next order and renews ordinary retry if it cannot place.
                 continue;
             }
             if ($deadline === null || $now < $deadline) {
@@ -8428,6 +9767,7 @@ final class ClusterPlacement implements WorkerPlacement
      * @param list<string> $required Capability tags the agent needs
      * @param ResourceProfile $cost Resource cost of the agent
      * @param string $excludeNodeId Node id to skip: the lost host or the source of a planned move, or '' to exclude none
+     * @param array<string, true> $excluded Nodes tried before a drain retry
      * @return ?string Chosen node id, or null when no online node is a fit
      * @throws AgentDaemonCreationFailedException When a live placement's daemon cannot be built to read its cost
      * @throws HilosException Whatever the project's agent-daemon factory raises
@@ -8439,11 +9779,12 @@ final class ClusterPlacement implements WorkerPlacement
         array $required,
         ResourceProfile $cost,
         string $excludeNodeId,
+        array $excluded = [],
     ): ?string {
         return $this->policy->selectNode(
             $required,
             $cost,
-            $this->placementCandidates($this->agentId($agentType, $agentIndex), $this->onlineNodeIdsExcept($excludeNodeId)),
+            $this->placementCandidates($this->agentId($agentType, $agentIndex), $this->onlineNodeIdsExcept($excludeNodeId, $excluded)),
         );
     }
 
@@ -8451,13 +9792,14 @@ final class ClusterPlacement implements WorkerPlacement
      * Returns the online nodes a placement may choose from: every one but the excluded node.
      *
      * @param string $excludeNodeId Node id to skip: the lost host or the source of a planned move, or '' to exclude none
+     * @param array<string, true> $excluded Nodes tried before a drain retry
      * @return list<string> Online node ids
      */
-    private function onlineNodeIdsExcept(string $excludeNodeId): array
+    private function onlineNodeIdsExcept(string $excludeNodeId, array $excluded = []): array
     {
         return array_values(array_filter(
             $this->mesh->onlineNodeIds(),
-            static fn(string $nodeId): bool => $nodeId !== $excludeNodeId,
+            static fn(string $nodeId): bool => $nodeId !== $excludeNodeId && !isset($excluded[$nodeId]),
         ));
     }
 
@@ -8475,6 +9817,7 @@ final class ClusterPlacement implements WorkerPlacement
      * @param list<string> $required Capability tags the agent needs
      * @param ResourceProfile $cost Resource cost of the agent
      * @param string $excludeNodeId Node id to skip: the lost host or the source of a planned move, or '' to exclude none
+     * @param array<string, true> $excluded Nodes tried before a drain retry
      * @return list<PlacementRefusal> Refusals ordered by node id; empty when the policy declined a node that fits
      * @throws AgentDaemonCreationFailedException When a live placement's daemon cannot be built to read its cost
      * @throws HilosException Whatever the project's agent-daemon factory raises
@@ -8486,8 +9829,9 @@ final class ClusterPlacement implements WorkerPlacement
         array $required,
         ResourceProfile $cost,
         string $excludeNodeId,
+        array $excluded = [],
     ): array {
-        $online = $this->onlineNodeIdsExcept($excludeNodeId);
+        $online = $this->onlineNodeIdsExcept($excludeNodeId, $excluded);
         if ($online === []) {
             return [PlacementRefusal::noOnlineNodes()];
         }
@@ -8518,6 +9862,7 @@ final class ClusterPlacement implements WorkerPlacement
      * @param list<string> $required Capability tags the agent needs
      * @param ResourceProfile $cost Resource cost of the agent
      * @param string $excludeNodeId Node id to skip: the lost host or the source of a planned move, or '' to exclude none
+     * @param array<string, true> $excluded Nodes tried before a drain retry
      * @return PlacementRefusalSnapshot Why no node took the agent
      * @throws AgentDaemonCreationFailedException When a live placement's daemon cannot be built to read its cost
      * @throws HilosException Whatever the project's agent-daemon factory raises
@@ -8529,8 +9874,20 @@ final class ClusterPlacement implements WorkerPlacement
         array $required,
         ResourceProfile $cost,
         string $excludeNodeId,
+        array $excluded = [],
     ): PlacementRefusalSnapshot {
-        $refusals = $this->collectPlacementRefusals($agentType, $agentIndex, $required, $cost, $excludeNodeId);
+        return $this->placementFitRefusal($agentType, $agentIndex,
+            $this->collectPlacementRefusals($agentType, $agentIndex, $required, $cost, $excludeNodeId, $excluded));
+    }
+
+    /**
+     * @param string $agentType Address being placed
+     * @param ?string $agentIndex Indexed instance, if any
+     * @param list<PlacementRefusal> $refusals Already ordered reasons each candidate was ineligible
+     * @return PlacementRefusalSnapshot Ordinary diagnosis from either selection path
+     */
+    private function placementFitRefusal(string $agentType, ?string $agentIndex, array $refusals): PlacementRefusalSnapshot
+    {
         if ($refusals === []) {
             $reason = 'the placement policy declined every node that fits the agent';
         } elseif ($refusals[0]->reasonCode === PlacementRefusalCode::NoOnlineNodes) {
@@ -8726,31 +10083,111 @@ final class ClusterPlacement implements WorkerPlacement
      */
     private function placementCandidates(string $placedAgentId, array $nodeIds, bool $returns = false): array
     {
-        $live = array_fill_keys($nodeIds, []);
-        foreach ($this->registry->all() as $record) {
-            if (!$record->state->hostsAgent()
-                || $record->nodeId === null
-                || !isset($live[$record->nodeId])
-                || $record->agentId() === $placedAgentId) {
-                continue;
-            }
-
-            $live[$record->nodeId][] = $record;
+        $walk = $this->walkPlacementCandidates($placedAgentId, $nodeIds, $returns);
+        foreach ($walk as $step) {
+            // Ordinary placement consumes the same calculation in one call.
         }
+        return $walk->getReturn();
+    }
 
+    /**
+     * Yield before each registry visit, including entries without a reservation on these nodes.
+     * The next steps build each candidate in caller order, charging each held cost once.
+     *
+     * @param ?string $placedAgentId Address whose own reservation is excluded, if any
+     * @param list<string> $nodeIds Nodes being considered, in ordinary placement order
+     * @param bool $returns Whether the exact source may receive its returning work despite the block
+     * @return Generator<int, null, void, array<string, PlacementCandidate>> Candidates keyed by node id
+     * @throws HilosException When a held agent's placement profile cannot be built
+     * @throws LogicException When a declared cost is invalid
+     */
+    private function walkPlacementCandidates(?string $placedAgentId, array $nodeIds, bool $returns = false): Generator
+    {
+        if ($nodeIds === []) {
+            return [];
+        }
+        $live = yield from $this->walkPlacementReservations($placedAgentId, array_fill_keys($nodeIds, true));
         $candidates = [];
         foreach ($nodeIds as $nodeId) {
-            $candidates[$nodeId] = new PlacementCandidate(
-                $nodeId,
-                NodeCapacities::fromTags($this->mesh->nodeCapabilities($nodeId) ?? []),
-                $this->heldBy($live[$nodeId]),
-                count($live[$nodeId]),
-                $this->isLeader && $nodeId === $this->selfNodeId,
-                $returns ? NodePlacementReading::Open : $this->mesh->nodePlacementReading($nodeId),
+            yield;
+            $candidates[$nodeId] = yield from $this->walkPlacementCandidate(
+                $nodeId, $this->mesh->nodeCapabilities($nodeId) ?? [], $live[$nodeId] ?? [], $returns,
             );
         }
 
         return $candidates;
+    }
+
+    /**
+     * Groups live reservations by host, allocating a bucket only when a record belongs there.
+     *
+     * @param ?string $placedAgentId Address whose own reservation is excluded, if any
+     * @param ?array<string, true> $nodes Host restriction, or null to group every live reservation
+     * @param bool $drain Whether a suspended drain owns the temporary buckets
+     * @return Generator<int, null, void, array<string, list<PlacementRecord>>> Reservations keyed by host
+     */
+    private function walkPlacementReservations(?string $placedAgentId, ?array $nodes = null, bool $drain = false): Generator
+    {
+        $live = [];
+        try {
+            yield;
+            foreach ($this->registry->walk() as $record) {
+                $nodeId = $record?->nodeId;
+                if ($nodeId !== null && ($nodes === null || isset($nodes[$nodeId]))
+                    && $record->state->hostsAgent() && $record->agentId() !== $placedAgentId) {
+                    $live[$nodeId][] = $record;
+                }
+                yield;
+            }
+            $result = $live;
+            $live = [];
+            return $result;
+        } finally {
+            if ($drain) {
+                $this->retireDrainReservations($live);
+            }
+        }
+    }
+
+    /** @param array<string, list<PlacementRecord>> $buckets Unused reservations of a completed or abandoned drain walk */
+    private function retireDrainReservations(array &$buckets): void
+    {
+        if ($buckets === []) {
+            return;
+        }
+        $retired = $buckets;
+        $buckets = [];
+        $this->peerCleanup->discard(static function () use (&$retired): bool {
+            $nodeId = array_key_last($retired);
+            array_pop($retired[$nodeId]);
+            if ($retired[$nodeId] === []) {
+                unset($retired[$nodeId]);
+            }
+            return $retired !== [];
+        });
+    }
+
+    /**
+     * @param string $nodeId Candidate host
+     * @param list<string> $tags Current advertised tags and capacities
+     * @param list<PlacementRecord> $live Live reservations on that host
+     * @param bool $returns Whether the exact source may receive its returning work despite the block
+     * @return Generator<int, null, void, PlacementCandidate> Candidate after charging each held profile
+     * @throws HilosException When a held agent's placement profile cannot be built
+     * @throws LogicException When a declared cost is invalid
+     */
+    private function walkPlacementCandidate(string $nodeId, array $tags, array $live, bool $returns = false): Generator
+    {
+        $capacities = NodeCapacities::fromTags($tags);
+        $held = [];
+        foreach ($live as $record) {
+            yield;
+            $this->addPlacementCost($held, $record);
+        }
+        return new PlacementCandidate(
+            $nodeId, $capacities, $held, count($live), $this->isLeader && $nodeId === $this->selfNodeId,
+            $returns ? NodePlacementReading::Open : $this->mesh->nodePlacementReading($nodeId),
+        );
     }
 
     /**
@@ -8800,12 +10237,23 @@ final class ClusterPlacement implements WorkerPlacement
     {
         $held = [];
         foreach ($records as $record) {
-            foreach ($this->placementCost($record->agentType, $record->agentIndex)->costs as $key => $amount) {
-                $held[$key] = ($held[$key] ?? 0.0) + $amount;
-            }
+            $this->addPlacementCost($held, $record);
         }
 
         return $held;
+    }
+
+    /**
+     * @param array<string, float> $held Used capacity by resource on one node
+     * @param PlacementRecord $record One live reservation
+     * @throws HilosException When the agent's placement profile cannot be built
+     * @throws LogicException When a declared cost is invalid
+     */
+    private function addPlacementCost(array &$held, PlacementRecord $record): void
+    {
+        foreach ($this->placementCost($record->agentType, $record->agentIndex)->costs as $key => $amount) {
+            $held[$key] = ($held[$key] ?? 0.0) + $amount;
+        }
     }
 
     /**
@@ -8849,6 +10297,7 @@ final class ClusterPlacement implements WorkerPlacement
         Logger::warning("Self-fence: {$cause}, stopping {$this->placedCount()} placed agent(s)");
         $hosted = $this->hosted;
         $this->hosted = [];
+        $this->localDrainWorking = new PlacementAddressIndex($this->peerCleanup);
         $this->isolatedHostedFacts = [];
         $this->placingLeaderId = null;
         ++$this->authorityGeneration;
@@ -8920,6 +10369,15 @@ final class ClusterPlacement implements WorkerPlacement
         $this->hostedPlacementSources = $sources;
         $this->hostedRefusalRoute = $refusalRoute;
         $this->hostedPlacementIdentity = $identity;
+    }
+
+    /**
+     * @internal
+     * @param string $nodeId Node whose live transport identity or eligibility as a picture source changed
+     */
+    public function noteHostedHolderChange(string $nodeId): void
+    {
+        $this->hostedPlacement?->noteHolderChange($nodeId);
     }
 
     /**
@@ -9007,6 +10465,9 @@ final class ClusterPlacement implements WorkerPlacement
         }
 
         $address = $change->agentKey();
+        if ($address !== null) {
+            $basis->noteAddressEvidence($address, $held->nodeId);
+        }
         $upsert = $value instanceof PeerPlacedAgentEntry;
         $previousEntry = $address === null ? null : ($previous?->entriesByOrderKey()[$address] ?? null);
         $entry = $address === null ? null : ($picture->entriesByOrderKey()[$address] ?? null);
@@ -9063,6 +10524,9 @@ final class ClusterPlacement implements WorkerPlacement
             }
         }
         $basis->observeChange($held, $picture, $hostedAddress, $upsert && isset($this->cleanupStops[$address][$held->nodeId]));
+        if ($hostedAddress !== null) {
+            $this->drains?->changed($hostedAddress, $liveSource && $upsert && $entry?->workerStarted ? $entry->placementId : null);
+        }
         if ($basis->ready !== [] || $basis->hasPictureWork()) {
             $this->markPlacementReady();
         }
@@ -9185,6 +10649,7 @@ final class ClusterPlacement implements WorkerPlacement
                         continue;
                     }
                     unset($basis->snapshotWork[$nodeId]);
+                    $this->drains?->pictureReceived($held->nodeId);
                     $basis->wakeNode($held->nodeId);
                     $this->placementViewRoutesDirty = $this->placementViewTopic !== null;
                     continue;
@@ -9248,6 +10713,7 @@ final class ClusterPlacement implements WorkerPlacement
                         return;
                     }
                     $basis->finishAddress($work, $agentId, $entry);
+                    $this->drains?->changed($agentId, $hasSnapshotEvidence && $entry?->workerStarted ? $entry->placementId : null);
                     unset($work->removals[$agentId]);
                     $removedStop = $work->stopRemovals->take($agentId, $entry);
                     if ($liveSource) {
@@ -9295,7 +10761,9 @@ final class ClusterPlacement implements WorkerPlacement
     {
         $record = $this->registry->get($agentId);
         if ($record?->nodeId === $held->nodeId && $this->isRestartAssignment($record) && !$this->hostedRecoveryHolds($basis, $agentId)) {
-            $this->applyHostedAddress($basis, $agentId);
+            if (!$this->defersDrainReadyCleanup($basis, $agentId)) {
+                $this->applyHostedAddress($basis, $agentId);
+            }
         }
     }
 
@@ -9402,6 +10870,7 @@ final class ClusterPlacement implements WorkerPlacement
     private function observeIdleHostedRemoval(string $nodeId, HostedAgentRemoval $removal): void
     {
         $agentId = $this->agentId($removal->agentType, $removal->agentIndex);
+        $this->drains?->cleanupStopped($agentId, $nodeId, $removal->placementId);
         $record = $this->registry->get($agentId);
         if (isset($this->peerStops[$agentId]) || ($record?->placementId === null && $removal->placementId !== null)) {
             return;
@@ -9442,7 +10911,7 @@ final class ClusterPlacement implements WorkerPlacement
             if ($held === null || $held->announcedLeave || $held->session->endReason() !== null) {
                 continue;
             }
-            $basis->possibleHosts[$held->nodeId] = true;
+            $basis->rememberHost($held->nodeId);
             $picture = $held->placementTopic(PeerTopicName::HostedAgents)?->freshPicture();
             if ($picture instanceof HostedAgentsPicture) {
                 $this->stageHostedSnapshot($basis, $held, $picture, null, true);
@@ -9457,7 +10926,7 @@ final class ClusterPlacement implements WorkerPlacement
         foreach ($this->offlineDepartures as $nodeId => $departure) {
             $deadline = $departure->since + $this->failoverGraceSec;
             if ($nodeId !== $this->selfNodeId && $deadline > $now) {
-                $basis->possibleHosts[$nodeId] = true;
+                $basis->rememberHost((string)$nodeId);
                 $this->armTimer(PlacementDuty::HostedDeparture, (string)$nodeId, $deadline);
             }
         }
@@ -9699,23 +11168,21 @@ final class ClusterPlacement implements WorkerPlacement
     /**
      * @param HostedPlacementBasis $basis Current term
      * @param string $agentId Address whose usable evidence or history changed
+     * @param bool $cleanupsChecked Whether the guarded drain portion has already reconciled the address's cleanups
      * @throws EventLoopException When an addressed stop or replacement deadline cannot be registered
      * @throws InvalidFormatException When an inherited cancellation cannot address completion
      * @throws RtActionsStateCollectionNullException When a restart reply cannot read the cluster registry
      * @throws RtCollectionNotReadableException When a restart reply cannot read the runtime roster
      * @throws PeerTransportException When a placement verdict cannot enter the peer session
      */
-    private function applyHostedAddress(HostedPlacementBasis $basis, string $agentId): void
+    private function applyHostedAddress(HostedPlacementBasis $basis, string $agentId, bool $cleanupsChecked = false): void
     {
         if ($this->hostedPlacement !== $basis || !$this->ownsLocalPlacementAuthority()) {
             return;
         }
-        foreach ($this->cleanupStops[$agentId] ?? [] as $nodeId => $stop) {
-            if ($basis->picture((string)$nodeId, $agentId) !== null) {
-                $entry = $basis->entry($agentId, (string)$nodeId);
-                if ($entry === null || !$stop->matches($entry->placementId)) {
-                    $this->forgetCleanupStop($agentId, (string)$nodeId);
-                }
+        if (!$cleanupsChecked) {
+            foreach ($this->cleanupStops[$agentId] ?? [] as $nodeId => $stop) {
+                $this->reconcileCleanup($basis, $agentId, (string)$nodeId, $stop);
             }
         }
         $own = $this->hostedFacts[$agentId] ?? null;
@@ -10091,9 +11558,10 @@ final class ClusterPlacement implements WorkerPlacement
      * fact may be waiting on the session behind other frames.
      *
      * @param string $agentId Address a planned move would release
+     * @param ?bool $awaitsCleanup Result of the built-in drain's cleanup check, absent for the ordinary path
      * @return bool Whether this leader's record is a running copy its host confirms, with nothing unfinished around it
      */
-    private function hasConfirmedState(string $agentId): bool
+    private function hasConfirmedState(string $agentId, ?bool $awaitsCleanup = null): bool
     {
         $basis = $this->hostedPlacement;
         if ($basis === null || !$this->ownsLocalPlacementAuthority()) {
@@ -10104,7 +11572,7 @@ final class ClusterPlacement implements WorkerPlacement
         return $record?->state === PlacementState::Started && $record->workerStarted
             && $this->hasLiveHostedPlacement($record, requireFact: true)
             && $basis->source($record->nodeId, $agentId)?->holdsHostedFact($agentId) !== true
-            && !$this->hasUnfinishedOperation($basis, $agentId);
+            && !$this->hasUnfinishedOperation($basis, $agentId, $awaitsCleanup);
     }
 
     /**
@@ -10115,15 +11583,16 @@ final class ClusterPlacement implements WorkerPlacement
      *
      * @param HostedPlacementBasis $basis Current term's hosted evidence
      * @param string $agentId Address being judged
+     * @param ?bool $awaitsCleanup Result of the built-in drain's cleanup check, absent for the ordinary path
      * @return bool Whether a move, restart, stop, failover or unapplied evidence still concerns it
      */
-    private function hasUnfinishedOperation(HostedPlacementBasis $basis, string $agentId): bool
+    private function hasUnfinishedOperation(HostedPlacementBasis $basis, string $agentId, ?bool $awaitsCleanup = null): bool
     {
         return isset($this->restartsElsewhere[$agentId]) || isset($this->restartsInPlace[$agentId])
             || isset($this->forwardedRestarts[$agentId]) || isset($this->peerStops[$agentId]) || isset($this->failoverDeadlines[$agentId])
             || $this->hasPendingLocalStop($agentId) || isset($this->hostedStops[$agentId])
             || $this->hostedRecoveryHolds($basis, $agentId) || $basis->isWaiting($agentId) || isset($basis->ready[$agentId])
-            || $this->awaitsStrayCopy($basis, $agentId);
+            || ($awaitsCleanup ?? $this->awaitsStrayCopy($basis, $agentId));
     }
 
     /**
@@ -10137,21 +11606,28 @@ final class ClusterPlacement implements WorkerPlacement
     private function awaitsStrayCopy(HostedPlacementBasis $basis, string $agentId): bool
     {
         foreach ($this->cleanupStops[$agentId] ?? [] as $nodeId => $stop) {
-            $nodeId = (string)$nodeId;
-            if (isset($this->offlineDepartures[$nodeId])) {
-                // Past the departure grace the isolated host has fenced its placed work.
-                if (isset($this->timers[PlacementDuty::HostedDeparture->value][$nodeId])) {
-                    return true;
-                }
-                continue;
-            }
-            $entry = $basis->entry($agentId, $nodeId);
-            if ($basis->picture($nodeId, $agentId) === null || ($entry !== null && $stop->matches($entry->placementId))) {
+            if ($this->strayCopyHolds($basis, $agentId, (string)$nodeId, $stop)) {
                 return true;
             }
         }
-
         return false;
+    }
+
+    /**
+     * @param HostedPlacementBasis $basis Current holder evidence
+     * @param string $agentId Address held while cleaning up another copy
+     * @param string $nodeId Host to which this exact cleanup was sent
+     * @param HostedCleanupStop $stop Exact cleanup duty
+     * @return bool Whether the host can still be running the order named in the cleanup
+     */
+    private function strayCopyHolds(HostedPlacementBasis $basis, string $agentId, string $nodeId, HostedCleanupStop $stop): bool
+    {
+        if (isset($this->offlineDepartures[$nodeId])) {
+            // Past the departure grace the isolated host has fenced its placed work.
+            return isset($this->timers[PlacementDuty::HostedDeparture->value][$nodeId]);
+        }
+        $entry = $basis->entry($agentId, $nodeId);
+        return $basis->picture($nodeId, $agentId) === null || ($entry !== null && $stop->matches($entry->placementId));
     }
 
     /**
@@ -10187,6 +11663,18 @@ final class ClusterPlacement implements WorkerPlacement
             && !($selection->record?->nodeId === $this->selfNodeId && $this->hasLiveHostedPlacement($selection->record))) {
             $held = true;
         }
+        if ($this->usesDrainHostedProof($selection)) {
+            $proof = $this->drainHostedProof($basis, $selection);
+            $old = $proof->inherited;
+            $held = $held || isset($basis->drainReadyCleanups[$agentId]) || ($this->peerStops[$agentId] ?? null)?->matches($selection->record)
+                || ($old !== null && $selection->record === $old && !$this->hasLiveHostedPlacement($old)
+                    && !isset($this->offlineDepartures[$old->nodeId]) && isset($basis->ready[$agentId]));
+            if (!$held && $proof->isClear()) {
+                return false;
+            }
+            $this->holdDrainHostedAdmission($basis, $selection, $proof, $held);
+            return true;
+        }
         $addressSources = $basis->sources($agentId);
         $possibleHosts = $localAdmission
             ? $addressSources + $basis->pendingSources($agentId)
@@ -10202,45 +11690,12 @@ final class ClusterPlacement implements WorkerPlacement
             $held = true;
         }
         foreach ($possibleHosts as $nodeId => $possible) {
-            $picture = $basis->picture((string)$nodeId, $agentId);
-            $entry = $basis->entry($agentId, (string)$nodeId);
-            $record = $selection->record;
-            $previous = $selection->previousHostedRecord;
-            if ($record === $selection->issued && $previous?->nodeId === $record?->nodeId) {
-                $record = $previous;
+            $blocked = $this->hostedHolderBlocks($basis, $selection, (string)$nodeId, $localAdmission, $fixedRequirements);
+            if ($blocked === null) {
+                // The daemon factory is a project port. Read the authority and evidence again after it returns.
+                return $this->hostedPlacementHolds($selection, $this->fixedHostedRequirements($agentId));
             }
-            if (isset($this->offlineDepartures[$nodeId])) {
-                if ($selection->failover?->nodeId === (string)$nodeId
-                    && $selection->failover->departure === $this->offlineDepartures[$nodeId]) {
-                    continue;
-                }
-                if (isset($this->timers[PlacementDuty::HostedDeparture->value][$nodeId])
-                    || ($old?->nodeId === (string)$nodeId && isset($this->failoverDeadlines[$agentId])
-                        && $selection->failover === null)) {
-                    $nodes[$nodeId] = true;
-                }
-            } elseif ($picture === null) {
-                if (!$localAdmission && !isset($addressSources[$nodeId]) && $old?->nodeId !== (string)$nodeId
-                    && $record?->nodeId !== (string)$nodeId && $previous?->nodeId !== (string)$nodeId
-                    && ($basis->historicalRecords[$agentId]->nodeId ?? null) !== (string)$nodeId
-                    && !$basis->hasPendingAddressEvidence((string)$nodeId, $agentId)
-                    && $this->hostedPlacementIdentity !== null && $this->executor instanceof PlacementCapabilityRequirements) {
-                    if ($fixedRequirements === null) {
-                        $address = AgentId::fromId($agentId);
-                        $requirements = $this->agentId($address->type, $address->index) === $agentId
-                            ? $this->executor->fixedRequiredCapabilities($address->type, $address->index) : [];
-                        // The daemon factory is a project port. Read the authority and evidence again after it returns.
-                        return $this->hostedPlacementHolds($selection, $requirements);
-                    }
-                    $identity = $fixedRequirements === [] ? null : ($this->hostedPlacementIdentity)((string)$nodeId, $agentId);
-                    if ($identity !== null && array_diff($fixedRequirements, $identity->capabilities) !== []) {
-                        continue;
-                    }
-                }
-                $nodes[$nodeId] = true;
-            } elseif ($entry !== null && !($record?->nodeId === (string)$nodeId
-                && ($entry->placementId?->equals($record->placementId) ?? $record->placementId === null)
-                && $this->hasLiveHostedPlacement($record))) {
+            if ($blocked) {
                 $nodes[$nodeId] = true;
             }
         }
@@ -10262,6 +11717,274 @@ final class ClusterPlacement implements WorkerPlacement
             }
         }
         return true;
+    }
+
+    /**
+     * @param PlacementSelection $selection Demand at the placement admission boundary
+     * @return bool Whether the exact drain continuation uses the built-in policy
+     */
+    private function usesDrainHostedProof(PlacementSelection $selection): bool
+    {
+        return $selection->restart?->drain !== null && $this->policy instanceof BestFitPlacementPolicy;
+    }
+
+    /**
+     * @param HostedPlacementBasis $basis Owner of the current hosted picture
+     * @param PlacementSelection $selection Exact continuation against that picture
+     * @return DrainHostedProof The pending evidence with changes to the selection marked for recheck
+     */
+    private function drainHostedProof(HostedPlacementBasis $basis, PlacementSelection $selection): DrainHostedProof
+    {
+        $id = $selection->agentId;
+        $local = isset($basis->localAdmissions[$id]);
+        $proof = $selection->drainHostedProof;
+        if ($proof === null || $proof->localAdmission !== $local) {
+            $proof = $selection->drainHostedProof = $basis->beginDrainProof($id, $local);
+        }
+        $record = $selection->record === $selection->issued ? $selection->previousHostedRecord : $selection->record;
+        $previous = $selection->previousHostedRecord;
+        $old = $basis->inherited[$id] ?? null;
+        $historical = $basis->historicalRecords[$id] ?? null;
+        foreach ([[$proof->record, $record], [$proof->previous, $previous], [$proof->inherited, $old], [$proof->historical, $historical]]
+            as [$before, $after]) {
+            if ($before !== $after) {
+                foreach ([$before?->nodeId, $after?->nodeId] as $node) {
+                    if ($node !== null && $node !== $this->selfNodeId) {
+                        $proof->dirty[$node] = true;
+                    }
+                }
+            }
+        }
+        $target = $selection->drainHostedTarget;
+        if ($proof->target !== $target) {
+            foreach ([$proof->target, $target] as $node) {
+                if ($node !== null && $node !== $this->selfNodeId) {
+                    $proof->dirty[$node] = true;
+                }
+            }
+        }
+        $proof->record = $record;
+        $proof->previous = $previous;
+        $proof->inherited = $old;
+        $proof->historical = $historical;
+        $proof->target = $target;
+        return $proof;
+    }
+
+    /**
+     * @param HostedPlacementBasis $basis Owner of this drain's evidence
+     * @param PlacementSelection $selection Exact continuation waiting at the gate
+     * @param DrainHostedProof $proof Current holder check
+     * @param bool $held Whether a local or addressed operation still holds the address
+     */
+    private function holdDrainHostedAdmission(
+        HostedPlacementBasis $basis, PlacementSelection $selection, DrainHostedProof $proof, bool $held,
+    ): void {
+        $id = $selection->agentId;
+        if ($selection->resumeHostedPlacement === null) {
+            return;
+        }
+        $node = $proof->blocked;
+        if ($node === null && !$held) {
+            $this->queueDrainHostedAdmission($basis, $selection);
+        } else {
+            $basis->parkDrainProof($proof);
+            $basis->wait($id, $node === null ? [] : [$node => true], function () use ($basis, $selection): void {
+                $this->queueDrainHostedAdmission($basis, $selection);
+            }, $selection);
+        }
+    }
+
+    /**
+     * @param HostedPlacementBasis $basis Owner of the hosted wait and ready queue
+     * @param PlacementSelection $selection Continuation to run in the next drain portion
+     */
+    private function queueDrainHostedAdmission(HostedPlacementBasis $basis, PlacementSelection $selection): void
+    {
+        $id = $selection->agentId;
+        if ($this->hostedPlacement !== $basis || !$this->restartStillNeedsAssignment($selection)) {
+            return;
+        }
+        $basis->drainAdmissions[$id] = $selection;
+        $basis->wait($id, [], function () use ($basis, $selection): void {
+            $this->queueDrainHostedAdmission($basis, $selection);
+        }, $selection);
+        $this->wakeDrain();
+    }
+
+    /**
+     * @param HostedPlacementBasis $basis Current hosted evidence
+     * @param int $budget Steps left in the drain portion
+     * @param Closure(): bool $bound Whether the drain may continue in this pass
+     * @return int Steps left for the other drain duties
+     * @throws EventLoopException When the resumed placement cannot register its deadline
+     */
+    private function advanceDrainHostedAdmissions(HostedPlacementBasis $basis, int $budget, Closure $bound): int
+    {
+        foreach (array_slice($basis->drainAdmissions, 0, $budget, true) as $id => $selection) {
+            if ($budget <= 0 || !$bound() || $this->hostedPlacement !== $basis) {
+                break;
+            }
+            if (($basis->drainAdmissions[$id] ?? null) !== $selection) {
+                continue;
+            }
+            unset($basis->drainAdmissions[$id]);
+            --$budget;
+            if (isset($basis->drainReadyCleanups[$id])) {
+                $basis->drainAdmissions[$id] = $selection;
+                continue;
+            }
+            if ($this->plannedMoveWithoutOrder((string)$id) !== $selection->restart || !$this->continuesPlacementSelection($selection)) {
+                // Let the move's own resume entry settle a superseded selection.
+                $this->resumeDrainHostedAdmission($basis, $selection);
+                $selection->drainHostedProof = null;
+                continue;
+            }
+            $proof = $this->drainHostedProof($basis, $selection);
+            $basis->resumeDrainProof($proof);
+            if ($proof->blocked !== null) {
+                $proof->dirty[$proof->blocked] = true;
+                $proof->blocked = null;
+            }
+            $this->advanceDrainHostedProof($basis, $selection, $proof, $budget, $bound);
+            if (!$bound() || $this->hostedPlacement !== $basis || ($proof->blocked === null && !$proof->isClear())) {
+                $this->queueDrainHostedAdmission($basis, $selection);
+                continue;
+            }
+            $this->resumeDrainHostedAdmission($basis, $selection);
+        }
+        return $budget;
+    }
+
+    /**
+     * @param HostedPlacementBasis $basis Current hosted wait owner
+     * @param PlacementSelection $selection Exact placement duty about to re-enter its original placement path
+     * @throws EventLoopException When resuming the selected placement cannot register its deadline
+     */
+    private function resumeDrainHostedAdmission(HostedPlacementBasis $basis, PlacementSelection $selection): void
+    {
+        if (isset($basis->drainAdmissions[$selection->agentId])) {
+            return;
+        }
+        $basis->takeDemand($selection->agentId, $selection);
+        try {
+            $selection->resumeHostedPlacement?->__invoke();
+        } catch (PlacementRetryRegistrationException $failure) {
+            $this->answerRetryRegistrationFailure($selection->agentId, $failure);
+        } catch (EventLoopException $failure) {
+            $this->queueDrainHostedAdmission($basis, $selection);
+            throw $failure;
+        } catch (Throwable $failure) {
+            Logger::warning("Held placement of '{$selection->agentId}' failed: {$failure->getMessage()}");
+        }
+    }
+
+    /**
+     * @param HostedPlacementBasis $basis Current holder inventory and change journal
+     * @param PlacementSelection $selection Exact demand its facts answer
+     * @param DrainHostedProof $proof Current cursor and work owed ahead of it
+     * @param int $budget Steps left in the drain portion
+     * @param Closure(): bool $bound Whether this pass still owns its binding
+     */
+    private function advanceDrainHostedProof(
+        HostedPlacementBasis $basis, PlacementSelection $selection, DrainHostedProof $proof, int &$budget, Closure $bound,
+    ): void {
+        while ($budget > 0 && $bound() && $this->hostedPlacement === $basis) {
+            --$budget;
+            $node = $proof->nextHost();
+            if ($node !== null && $this->drainHolderBlocks($basis, $proof, $selection, (string)$node)) {
+                $proof->blocked = $node;
+                return;
+            }
+            if ($proof->isClear()) {
+                return;
+            }
+        }
+    }
+
+    /**
+     * @param HostedPlacementBasis $basis Owner of the current hosted evidence
+     * @param DrainHostedProof $proof Admission context against which a holder is checked
+     * @param PlacementSelection $selection Exact selection including any accepted departure
+     * @param string $nodeId One possible holder from the live inventory or its changes
+     * @return bool Whether this node can still hold a former copy of the address
+     */
+    private function drainHolderBlocks(
+        HostedPlacementBasis $basis, DrainHostedProof $proof, PlacementSelection $selection, string $nodeId,
+    ): bool {
+        $id = $selection->agentId;
+        $source = $basis->hasSource($id, $nodeId);
+        $old = $proof->inherited;
+        if ($nodeId === $this->selfNodeId || (!$source && $old?->nodeId !== $nodeId
+            && ($proof->localAdmission ? !$basis->hasPendingSource($id, $nodeId) : !isset($basis->possibleHosts[$nodeId])))) {
+            return false;
+        }
+        $blocked = $this->hostedHolderBlocks($basis, $selection, $nodeId, $proof->localAdmission, $proof->requirements, $proof);
+        if ($blocked === null) {
+            $proof->requirements = $this->fixedHostedRequirements($id);
+            // The project port can publish new evidence or replace the selection on the same stack.
+            $proof->dirty[$nodeId] = true;
+        }
+        return $blocked === true;
+    }
+
+    /**
+     * @param HostedPlacementBasis $basis Owner of the current hosted evidence
+     * @param PlacementSelection $selection Demand that must exclude this holder
+     * @param string $nodeId One possible holder of the address
+     * @param bool $localAdmission Whether the address already excluded silent peers
+     * @param ?list<string> $requirements Fixed requirements already read from the project port
+     * @param ?DrainHostedProof $proof Bounded admission, including the target before its provisional order exists
+     * @return ?bool Whether the node blocks admission, absent while fixed requirements still need to be read
+     */
+    private function hostedHolderBlocks(
+        HostedPlacementBasis $basis, PlacementSelection $selection, string $nodeId, bool $localAdmission,
+        ?array $requirements, ?DrainHostedProof $proof = null,
+    ): ?bool {
+        $id = $selection->agentId;
+        $old = $basis->inherited[$id] ?? null;
+        $departure = $this->offlineDepartures[$nodeId] ?? null;
+        if ($departure !== null) {
+            return !($selection->failover?->nodeId === $nodeId && $selection->failover->departure === $departure)
+                && (isset($this->timers[PlacementDuty::HostedDeparture->value][$nodeId])
+                    || ($old?->nodeId === $nodeId && isset($this->failoverDeadlines[$id]) && $selection->failover === null));
+        }
+        $record = $selection->record;
+        $previous = $selection->previousHostedRecord;
+        if ($record === $selection->issued && ($proof !== null || $previous?->nodeId === $record?->nodeId)) {
+            $record = $previous;
+        }
+        if ($basis->picture($nodeId, $id) !== null) {
+            $entry = $basis->entry($id, $nodeId);
+            return $entry !== null && !($record?->nodeId === $nodeId
+                && ($entry->placementId?->equals($record->placementId) ?? $record->placementId === null)
+                && $this->hasLiveHostedPlacement($record));
+        }
+        if ($localAdmission || $basis->hasSource($id, $nodeId) || $old?->nodeId === $nodeId || $record?->nodeId === $nodeId
+            || $previous?->nodeId === $nodeId || ($basis->historicalRecords[$id]->nodeId ?? null) === $nodeId || $proof?->target === $nodeId
+            || $basis->hasPendingAddressEvidence($nodeId, $id) || $this->hostedPlacementIdentity === null
+            || !$this->executor instanceof PlacementCapabilityRequirements) {
+            return true;
+        }
+        if ($requirements === null) {
+            return null;
+        }
+        $identity = $requirements === [] ? null : ($this->hostedPlacementIdentity)($nodeId, $id);
+        if ($identity !== null && array_diff($requirements, $identity->capabilities) !== []) {
+            return false;
+        }
+        return true;
+    }
+
+    /**
+     * @param string $agentId Address whose silent holders may be excluded by fixed capability requirements
+     * @return list<string> Immutable requirements from the project's agent declaration
+     */
+    private function fixedHostedRequirements(string $agentId): array
+    {
+        $address = AgentId::fromId($agentId);
+        return $this->executor instanceof PlacementCapabilityRequirements && $this->agentId($address->type, $address->index) === $agentId
+            ? $this->executor->fixedRequiredCapabilities($address->type, $address->index) : [];
     }
 
     /**
@@ -10302,28 +12025,144 @@ final class ClusterPlacement implements WorkerPlacement
             }
         }
         $basis->advanceWakes(self::SCHEDULING_PORTION_SIZE);
-        foreach (array_slice($basis->ready, 0, self::SCHEDULING_PORTION_SIZE, true) as $agentId => $ready) {
+        $readyCount = min($basis->ordinaryReadyCount(), self::SCHEDULING_PORTION_SIZE);
+        for ($i = 0; $i < $readyCount; ++$i) {
             if ($this->hostedPlacement !== $basis || !$this->isCurrentPass($generation, $binding)) {
                 return;
             }
-            $agentId = (string)$agentId;
-            unset($basis->ready[$agentId]);
-            if ($this->hostedRecoveryHolds($basis, $agentId)) {
+            $agentId = $basis->takeOrdinaryReady();
+            if ($agentId === null) {
+                break;
+            }
+            if (!$this->defersDrainReadyCleanup($basis, $agentId)) {
+                $this->deliverHostedReadyAddress($basis, $agentId, $generation, $binding);
+            }
+        }
+    }
+
+    /**
+     * @param HostedPlacementBasis $basis Current term collecting addressed wakes
+     * @param string $agentId Address with new facts to apply
+     * @return bool Whether the exact drain still needs a portion of cleanup reconciliation before applying the facts
+     */
+    private function defersDrainReadyCleanup(HostedPlacementBasis $basis, string $agentId): bool
+    {
+        $owner = $this->drainCleanupOwner($agentId);
+        if ($owner === null) {
+            return false;
+        }
+        $proof = $basis->beginDrainCleanup($agentId, ready: true);
+        if ($proof === null) {
+            return false;
+        }
+        $basis->deferReadyAddress($agentId, $owner, $proof);
+        $this->wakeDrain();
+        return true;
+    }
+
+    /**
+     * @param string $agentId Address whose ready fact may still owe a cleanup check
+     * @return PlacementRestartIntent|NodeDrainEntry|null Exact current drain owner of that address
+     */
+    private function drainCleanupOwner(string $agentId): PlacementRestartIntent|NodeDrainEntry|null
+    {
+        if (!isset($this->cleanupStops[$agentId]) || !$this->policy instanceof BestFitPlacementPolicy) {
+            return null;
+        }
+        $intent = $this->restartsElsewhere[$agentId]['intent'] ?? null;
+        if ($intent?->drain !== null) {
+            return $intent;
+        }
+        $record = $this->registry->get($agentId);
+        return $record?->state->hostsAgent() ? $this->drains?->cleanupEntry($record) : null;
+    }
+
+    /**
+     * @param HostedPlacementBasis $basis Current term's addressed cleanup work
+     * @param int $budget Steps left for applying drain wakes
+     * @param int $generation Current placement authority
+     * @param int $binding Current event-loop binding
+     * @param Closure(): bool $bound Whether the guarded pass still owns its binding
+     * @return int Steps left in the reserved drain portion
+     * @throws EventLoopException When the addressed wake cannot be delivered against the current event loop
+     */
+    private function advanceDrainReadyCleanups(HostedPlacementBasis $basis, int $budget, int $generation, int $binding, Closure $bound): int
+    {
+        foreach (array_slice($basis->drainReadyCleanups, 0, $budget, true) as $agentId => $work) {
+            if ($budget <= 0 || !$bound()) {
+                break;
+            }
+            if (($basis->drainReadyCleanups[$agentId] ?? null) !== $work) {
                 continue;
             }
-            $this->placementViewRoutesDirty = $this->placementViewTopic !== null;
-            $this->applyHostedAddress($basis, $agentId);
-            if ($this->hostedPlacement === $basis && $this->isCurrentPass($generation, $binding)
-                && !$this->hostedRecoveryHolds($basis, $agentId)) {
-                try {
-                    $basis->takeDemand($agentId)?->__invoke();
-                } catch (PlacementRetryRegistrationException $failure) {
-                    $this->answerRetryRegistrationFailure($agentId, $failure);
-                } catch (EventLoopException $failure) {
-                    throw $failure;
-                } catch (Throwable $failure) {
-                    Logger::warning("Held placement of '{$agentId}' failed: {$failure->getMessage()}");
+            unset($basis->drainReadyCleanups[$agentId]);
+            --$budget;
+            [$owner, $proof] = $work;
+            if ($this->drainCleanupOwner((string)$agentId) !== $owner) {
+                $basis->returnReadyAddress((string)$agentId);
+                continue;
+            }
+            while ($budget > 0 && !$proof->isClear() && isset($this->cleanupStops[$agentId])) {
+                --$budget;
+                $nodeId = $proof->nextHost();
+                $stop = $nodeId === null ? null : ($this->cleanupStops[$agentId][$nodeId] ?? null);
+                if ($stop !== null) {
+                    $this->reconcileCleanup($basis, (string)$agentId, $nodeId, $stop);
                 }
+            }
+            if ($proof->isClear() || !isset($this->cleanupStops[$agentId])) {
+                $this->deliverHostedReadyAddress($basis, (string)$agentId, $generation, $binding, cleanupsChecked: true);
+            } else {
+                $basis->drainReadyCleanups[$agentId] = $work;
+            }
+        }
+        return $budget;
+    }
+
+    /**
+     * @param HostedPlacementBasis $basis Owner of the addressed wake
+     * @param string $agentId Address receiving current facts or a resumed demand
+     * @param int $generation Current placement authority
+     * @param int $binding Current event-loop binding
+     * @param bool $cleanupsChecked Whether prior cleanup records already received their bounded turn
+     * @throws EventLoopException When a resumed placement cannot register its deadline
+     */
+    private function deliverHostedReadyAddress(
+        HostedPlacementBasis $basis, string $agentId, int $generation, int $binding, bool $cleanupsChecked = false,
+    ): void {
+        $basis->takeReadyAddress($agentId);
+        if ($this->hostedRecoveryHolds($basis, $agentId)) {
+            return;
+        }
+        $this->placementViewRoutesDirty = $this->placementViewTopic !== null;
+        $this->applyHostedAddress($basis, $agentId, $cleanupsChecked);
+        $this->drains?->changed($agentId);
+        if ($this->hostedPlacement !== $basis || !$this->isCurrentPass($generation, $binding) || $this->hostedRecoveryHolds($basis, $agentId)) {
+            return;
+        }
+        try {
+            $basis->takeDemand($agentId)?->__invoke();
+        } catch (PlacementRetryRegistrationException $failure) {
+            $this->answerRetryRegistrationFailure($agentId, $failure);
+        } catch (EventLoopException $failure) {
+            throw $failure;
+        } catch (Throwable $failure) {
+            Logger::warning("Held placement of '{$agentId}' failed: {$failure->getMessage()}");
+        }
+    }
+
+    /**
+     * @param HostedPlacementBasis $basis Owner of the cleanup's latest usable picture
+     * @param string $agentId Address whose copy the cleanup names
+     * @param string $nodeId Former holder of the copy
+     * @param HostedCleanupStop $stop Exact cleanup being reconciled
+     */
+    private function reconcileCleanup(HostedPlacementBasis $basis, string $agentId, string $nodeId, HostedCleanupStop $stop): void
+    {
+        if ($basis->picture($nodeId, $agentId) !== null) {
+            $entry = $basis->entry($agentId, $nodeId);
+            if ($entry === null || !$stop->matches($entry->placementId)) {
+                $this->forgetCleanupStop($agentId, $nodeId);
             }
         }
     }
@@ -10342,19 +12181,29 @@ final class ClusterPlacement implements WorkerPlacement
     /**
      * @param PendingPeerPlacement $submission Order waiting to enter its numbered peer session
      * @param PlacementSelection $selection Original demand and exact placement basis
+     * @param ?DrainPlacementFit $fit Fit found before reserving this address
+     * @param int $admissionRevision Target reservation revision including the pending order itself
      * @return bool Whether that order can still take its place in the session
      * @throws EventLoopException When this turn must restore a renewed failover deadline
      */
-    private function admitHostedPlace(PendingPeerPlacement $submission, PlacementSelection $selection): bool
-    {
-        if (!$this->isPendingPeerOrder($submission)) {
+    private function admitHostedPlace(
+        PendingPeerPlacement $submission, PlacementSelection $selection, ?DrainPlacementFit $fit, int $admissionRevision,
+    ): bool {
+        if (!$this->isPendingPeerOrder($submission) || $selection->restart?->drain?->mayContinue() === false) {
             return false;
         }
-        if ($this->hostedPlacementHolds($selection)) {
+        if (($fit !== null && !$this->drainFitAllowsAdmission($fit, $admissionRevision)) || $this->hostedPlacementHolds($selection)) {
             $this->withdrawUnadmittedHostedPlace($submission, $selection);
             return false;
         }
+        if (!$this->isPendingPeerOrder($submission)) {
+            return false;
+        }
         $submission->admitted = true;
+        if ($fit !== null) {
+            $selection->resumeHostedPlacement = null;
+        }
+        $selection->drainHostedProof = null;
         $selection->restoreFailover = null;
         $selection->failover = null;
         unset($this->hostedPlacement->localAdmissions[$selection->agentId], $this->hostedPlacement->historicalRecords[$selection->agentId]);
@@ -10386,11 +12235,19 @@ final class ClusterPlacement implements WorkerPlacement
                 $basis->inherit($selection->agentId, $record);
             }
             $intent = $selection->restart;
+            $intent?->drain?->withdrawn($submission->order);
             if ($basis !== null && $intent?->ended !== null && $this->plannedMoveWithoutOrder($selection->agentId) === $intent) {
                 $order = $submission->order;
                 $this->recordHeldMove($order->agentType, $order->agentIndex, $selection);
-                $basis->wait($selection->agentId, [], fn () => $this->continuePlannedMove($order->agentType, $order->agentIndex, $intent));
-                $basis->queueReadyAddress($selection->agentId);
+                $resume = $intent->drain !== null ? $selection->resumeHostedPlacement : null;
+                if ($resume !== null && $this->usesDrainHostedProof($selection)) {
+                    $basis->takeDemand($selection->agentId);
+                    $this->queueDrainHostedAdmission($basis, $selection);
+                } else {
+                    $basis->wait($selection->agentId, [],
+                        $resume ?? fn () => $this->continuePlannedMove($order->agentType, $order->agentIndex, $intent));
+                    $basis->queueReadyAddress($selection->agentId);
+                }
             }
         }
     }
@@ -10438,6 +12295,7 @@ final class ClusterPlacement implements WorkerPlacement
         ?string $keptPageMirrorGeneration = null,
     ): void {
         unset($this->isolatedHostedFacts[$record->agentId()]);
+        $this->drainSource?->observe($record);
         $generation = $execution !== null && $record->workerStarted && $record->placementId !== null
             ? $keptPageMirrorGeneration ?? RandomHelper::hex(self::PAGE_MIRROR_GENERATION_BYTES) : null;
         $fact = new HostedAgentFact($record, $generation);
@@ -10475,10 +12333,12 @@ final class ClusterPlacement implements WorkerPlacement
             return;
         }
         $this->hostedFacts[$agentId] = $fact;
+        $this->localDrainPublished->put($agentId);
+        $this->drainSource?->observe($record);
         $this->publishHostedChange($fact->entry);
         if (($this->hostedFacts[$agentId] ?? null) === $fact) {
             $this->pageMirrorWake?->__invoke($agentId, null);
-            $this->wakeHostedPlacement($agentId);
+            $this->wakeHostedPlacement($agentId, $record->workerStarted ? $record->placementId : null);
         }
     }
 
@@ -10492,6 +12352,8 @@ final class ClusterPlacement implements WorkerPlacement
         string $agentId, ?Closure $afterWrites = null, ?HostedAgentFailure $failure = null, ?Closure $afterSettled = null,
     ): void {
         unset($this->hosted[$agentId], $this->isolatedHostedFacts[$agentId]);
+        $this->localDrainWorking->forget($agentId);
+        $this->drainSource?->released($agentId);
         if ($afterWrites !== null) {
             $finished = $this->holdHostedRemoval($agentId, ++$this->stopSequence, $failure, $afterSettled);
             $afterWrites(static fn () => $finished());
@@ -10624,14 +12486,19 @@ final class ClusterPlacement implements WorkerPlacement
             return;
         }
         unset($this->hostedFacts[$agentId]);
+        $this->localDrainPublished->forget($agentId);
         $this->pageMirrorWake?->__invoke($agentId, null);
         $this->wakeHostedPlacement($agentId);
         $this->publishHostedChange(new HostedAgentRemoval($fact->agentType, $fact->agentIndex, $fact->placementId));
     }
 
-    /** @param string $agentId Address changed by a local transition */
-    private function wakeHostedPlacement(string $agentId): void
+    /**
+     * @param string $agentId Address changed by a local transition
+     * @param ?PlacementId $worker Order confirmed behind the local write barrier
+     */
+    private function wakeHostedPlacement(string $agentId, ?PlacementId $worker = null): void
     {
+        $this->drains?->changed($agentId, $worker);
         $this->hostedPlacement?->wake($agentId);
         if (isset($this->hostedPlacement?->ready[$agentId])) {
             $this->markPlacementReady();
@@ -10645,6 +12512,7 @@ final class ClusterPlacement implements WorkerPlacement
         $agentId = $key->agentKey();
         if ($key->placementId->equals($this->hostedFacts[$agentId]->record->placementId ?? null)) {
             unset($this->hostedFacts[$agentId]);
+            $this->localDrainPublished->forget($agentId);
             $this->pageMirrorWake?->__invoke($agentId, null);
         }
         $this->hostedFailures[$key->orderKey()] = $failure;
@@ -11496,6 +13364,7 @@ final class ClusterPlacement implements WorkerPlacement
      * @param ?Closure(Throwable, bool, ?PlacementSelection=): void $onAttemptFailure Disposition for a failed local placement attempt
      * @param PlacementSelection $selection Selection that issues and tracks the exact local order
      * @param ?PlacementVerdictSink $immediateVerdict Local recipient while the issuing ask is still on the stack
+     * @param ?DrainPlacementFit $fit Paid fit of the local drain assignment
      * @throws AgentDaemonCreationFailedException When the agent daemon cannot be built
      * @throws NoSuitableWorkerException When no worker is available to host it
      * @throws AgentNotLinkedToWorkerException When the agent did not link to a worker
@@ -11509,9 +13378,13 @@ final class ClusterPlacement implements WorkerPlacement
         ?Closure $onAttemptFailure,
         PlacementSelection $selection,
         ?PlacementVerdictSink $immediateVerdict,
+        ?DrainPlacementFit $fit = null,
     ): void {
         $agentId = $this->agentId($agentType, $agentIndex);
         $previous = $this->registry->get($agentId);
+        if ($this->usesDrainHostedProof($selection)) {
+            $selection->previousHostedRecord = $previous;
+        }
         $selection->previousHostedOrder = $this->hostedPlacement?->orders[$agentId] ?? null;
         $placementId = $this->issuePlacementId();
         $record = new PlacementRecord($agentType, $agentIndex, $this->selfNodeId, PlacementState::Placing, placementId: $placementId);
@@ -11530,11 +13403,14 @@ final class ClusterPlacement implements WorkerPlacement
             $this->trackPlacementContinuation($selection);
         }
         $this->hosted[$agentId] = $record;
+        $this->localDrainWorking->put($agentId);
         $usingHostedTopics = $this->hostedPlacement !== null;
         if (!$usingHostedTopics) {
             $this->publishHostedRecord($record);
         }
         $selection->noteOrder($record, $attempt);
+        $revision = $previous?->nodeId === $this->selfNodeId && $previous->state->hostsAgent()
+            ? $this->registry->reservationRevision($this->selfNodeId) : $this->registry->reservationRevision() + 1;
         $this->registry->put($record);
         if (!$this->ownsLocalOrder($record, $selection)) {
             return;
@@ -11545,13 +13421,18 @@ final class ClusterPlacement implements WorkerPlacement
                 return;
             }
         }
-        if ($this->hostedPlacementHolds($selection)) {
+        if (($fit !== null && !$this->drainFitAllowsAdmission($fit, $revision)) || $this->hostedPlacementHolds($selection)) {
             if ($this->ownsLocalOrder($record, $selection)) {
                 $this->forgetHosted($agentId);
                 $this->restoreHostedAdmission($selection, $record, $previous);
+                $selection->restart?->drain?->withdrawn($record);
+                if ($this->hostedPlacement !== null && $this->usesDrainHostedProof($selection)) {
+                    $this->queueDrainHostedAdmission($this->hostedPlacement, $selection);
+                }
             }
             return;
         }
+        $selection->drainHostedProof = null;
         $previous = $previous?->nodeId === $this->selfNodeId ? null : $previous;
         $currentOrder = $selection->continuation === null
             ? $this->ownsSelectionAttempt($selection) : $this->continuesPlacementSelection($selection);

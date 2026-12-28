@@ -20,6 +20,7 @@ final readonly class NodePlacementModeOutcome
      * @param ?NodePlacementMode $mode Last mode the registry knows of the node, null for a node it has no record of
      * @param ?int $revision Highest revision the node has stated, null for a node the registry has no record of
      * @param bool $confirmed Whether the node states that mode on its current session
+     * @param bool $orderNotHandled Whether transport proved the node could not start handling the order
      */
     public function __construct(
         public NodePlacementModeResult $result,
@@ -27,6 +28,7 @@ final readonly class NodePlacementModeOutcome
         public ?NodePlacementMode $mode,
         public ?int $revision,
         public bool $confirmed,
+        public bool $orderNotHandled = false,
     ) {
     }
 

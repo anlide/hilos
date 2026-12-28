@@ -11,4 +11,5 @@ enum PlacementDuty: int
     case Retry = 2;
     case HostedDeparture = 3;
     case SelfFence = 4;
+    case Drain = 5;
 }

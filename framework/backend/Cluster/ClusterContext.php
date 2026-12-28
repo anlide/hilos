@@ -21,6 +21,7 @@ use Hilos\Cluster\Peer\FullMeshConnectionPolicy;
 use Hilos\Cluster\Peer\PeerServer;
 use Hilos\Cluster\Placement\BestFitPlacementPolicy;
 use Hilos\Cluster\Placement\ClusterPlacement;
+use Hilos\Cluster\Placement\NodeDrainControl;
 use Hilos\Cluster\Placement\NodePlacementModeControl;
 use Hilos\Cluster\Placement\NodePlacementModeState;
 use Hilos\Cluster\Placement\NullPlacementObserver;
@@ -124,6 +125,8 @@ final class ClusterContext
 
     /** @var ?NodePlacementModeControl Command of the leader that changes the placement mode of a node, once registered */
     private ?NodePlacementModeControl $placementModeControl = null;
+
+    private ?NodeDrainControl $nodeDrainControl = null;
 
     /** @var ?ClusterLeaderCommands Entry to the current leader, registered by the peer transport at start */
     private ?ClusterLeaderCommands $leaderCommands = null;
@@ -309,6 +312,9 @@ final class ClusterContext
     public function registerLocalPlacementMode(NodePlacementModeState $state): void
     {
         $this->localPlacementMode = $state;
+        if ($this->localStart !== null) {
+            $this->nodeDrainControl?->confirmLocalContext($this->localStart, $state);
+        }
         if ($this->registry === null || $this->identity === null
             || !$this->registry->seedLocal($this->identity, $state, microtime(true), $this->localStart)) {
             return;
@@ -345,6 +351,7 @@ final class ClusterContext
     public function registerLocalStart(string $start): void
     {
         $this->localStart = $start;
+        $this->nodeDrainControl?->confirmLocalContext($start, $this->localPlacementMode());
         if ($this->registry !== null && $this->identity !== null) {
             $this->registry->seedLocal($this->identity, $this->localPlacementMode(), microtime(true), $start);
         }
@@ -652,6 +659,21 @@ final class ClusterContext
     public function placementModeControl(): ?NodePlacementModeControl
     {
         return $this->placementModeControl;
+    }
+
+    /** @param NodeDrainControl $control Internal drain entry for this process */
+    public function registerNodeDrainControl(NodeDrainControl $control): void
+    {
+        $this->nodeDrainControl = $control;
+        if ($this->localStart !== null) {
+            $control->confirmLocalContext($this->localStart, $this->localPlacementMode());
+        }
+    }
+
+    /** @return ?NodeDrainControl Internal drain entry, null without clustered placement */
+    public function nodeDrainControl(): ?NodeDrainControl
+    {
+        return $this->nodeDrainControl;
     }
 
     /** @param ClusterLeaderCommands $commands Local entry for commands addressed to the leader */

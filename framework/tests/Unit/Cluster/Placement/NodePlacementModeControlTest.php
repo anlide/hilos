@@ -276,7 +276,11 @@ final class NodePlacementModeControlTest extends TestCase
         $this->mesh->answer(0, new PeerRequestOutcome($delivery, $reason, $mode === null ? null : new PeerPlacementModeStatusDTO($mode, 9)));
 
         $refusal = $result === NodePlacementModeResult::Refused ? NodePlacementModeRefusal::NodeRefused : null;
-        self::assertEquals([new NodePlacementModeOutcome($result, $refusal, NodePlacementMode::Open, self::REVISION, true)], $this->told);
+        $orderNotHandled = in_array($delivery, [DeliveryOutcome::NotDelivered, DeliveryOutcome::Expired], true);
+        self::assertEquals(
+            [new NodePlacementModeOutcome($result, $refusal, NodePlacementMode::Open, self::REVISION, true, $orderNotHandled)],
+            $this->told,
+        );
         self::assertStringContainsString($line, $this->writtenLog());
     }
 

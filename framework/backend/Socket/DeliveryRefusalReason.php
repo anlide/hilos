@@ -14,6 +14,7 @@ enum DeliveryRefusalReason: string
     case StartRefused = 'start_refused';
     case HoldFull = 'hold_full';
     case Busy = 'busy';
+    case DrainMismatch = 'drain_mismatch';
     case PageConnectionClosed = 'page_connection_closed';
     case TooLarge = 'too_large';
     case FreezeConflict = 'freeze_conflict';

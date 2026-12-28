@@ -5,6 +5,8 @@ declare(strict_types=1);
 namespace Hilos\Tests\Unit\Cluster\Placement;
 
 use Hilos\Cluster\Peer\DTO\PeerTopicSnapshotDTO;
+use Hilos\Cluster\Peer\DTO\PeerNodeDrainDTO;
+use Hilos\Cluster\Peer\Topic\HostedAgentsChange;
 use Hilos\Cluster\Peer\Topic\HostedAgentsPicture;
 use Hilos\Cluster\Peer\Topic\PeerTopicName;
 use Hilos\Cluster\Peer\Topic\PlacementView;
@@ -64,6 +66,8 @@ use WeakReference;
 /** Actual native deadlines and guarded portions; no production span is waited out. */
 final class ClusterPlacementEventLoopTest extends TestCase
 {
+    use NodeDrainFixture;
+
     private EventLoop $loop;
 
     /** @var list<ClusterPlacement> Owners detached before native base cleanup */
@@ -888,6 +892,145 @@ final class ClusterPlacementEventLoopTest extends TestCase
         $this->assertSame($before + 2, $topics->original->currentVersion());
         $this->assertSame([], $topics->original->snapshot()->picture->view->placementSnapshot->records);
         $this->assertNull($this->timer($placement, PlacementDuty::Retry, 'render:69'));
+    }
+
+    /** A later destination can wake the tail, but the next stop still needs the preceding receipt. */
+    public function testDrainKeepsItsPortionsAndSleepsWhileTheSourceOwesAnAnswer(): void
+    {
+        $this->setUpDrain();
+        $this->owner($this->leader);
+        for ($index = 1; $index <= 40; ++$index) {
+            $this->local('plain', (string)$index);
+        }
+        $this->mesh->placementReadings['b'] = $this->mesh->placementReadings['c'] = NodePlacementReading::Blocked;
+        $this->block();
+        $now = hrtime(true) / 1e9 + 60.0;
+        new ReflectionProperty($this->leader, 'tickNow')->setValue($this->leader, $now);
+        $this->leader->attachEventLoop($this->loop);
+        $this->begin();
+        $this->leader->dispatchReady();
+        self::assertSame(32, $this->report()->total);
+        self::assertTrue($this->leader->hasReadyWork());
+        $this->dispatchDrain();
+        $partial = $this->report();
+        self::assertSame(['partial', 40, 0], [$partial->status, $partial->total, $partial->moved]);
+        self::assertSame(array_fill(0, 40, 'no_destination'), array_column($partial->remaining, 'reason'));
+        self::assertSame($now + 5.0, $this->timer($this->leader, PlacementDuty::Drain, 'a')->at);
+        self::assertNull($this->timer($this->leader, PlacementDuty::Retry, 'plain:1'));
+
+        $this->mesh->placementReadings['b'] = NodePlacementReading::Open;
+        $this->leader->notePlacementOpen('b', $now);
+        $this->leader->dispatchReady();
+        self::assertTrue($this->leader->hasReadyWork());
+        $this->dispatchDrain();
+        self::assertSame([['plain', '1']], $this->executor->revoked);
+        $first = $this->starts()[0][1];
+        $receipt = null;
+        $this->onWrite = static function (PeerNodeDrainDTO $request, Closure $answer) use (&$receipt): void {
+            if ($request->entry?->state === 'moved') {
+                $receipt = $answer;
+            } else {
+                $answer();
+            }
+        };
+        $this->topics->change('b', new HostedAgentsChange(
+            new PeerPlacedAgentEntry('plain', '1', $first->placementId, PlacementState::Started, workerStarted: true),
+        ));
+        $this->dispatchDrain();
+        self::assertInstanceOf(Closure::class, $receipt);
+        self::assertSame(1, $this->report()->moved);
+        $this->mesh->placementReadings['c'] = NodePlacementReading::Open;
+        $this->leader->noteNodeOnline('c', $now);
+        $this->dispatchDrain();
+        self::assertCount(1, $this->starts());
+        $receipt();
+        self::assertCount(1, $this->executor->revoked);
+        $this->dispatchDrain();
+        self::assertSame([['plain', '1'], ['plain', '2']], $this->executor->revoked);
+        self::assertCount(2, $this->starts());
+        $this->onWrite = null;
+        for ($index = 2; $index <= 40; ++$index) {
+            self::assertCount($index, $this->starts());
+            [$node, $start] = $this->starts()[$index - 1];
+            self::assertSame((string)$index, $start->agentIndex);
+            $this->topics->change($node, new HostedAgentsChange(
+                new PeerPlacedAgentEntry('plain', (string)$index, $start->placementId, PlacementState::Started, workerStarted: true),
+            ));
+            $this->dispatchDrain();
+        }
+        self::assertSame(['complete', 40, []], [$this->report()->status, $this->report()->moved, $this->report()->remaining]);
+        self::assertCount(40, $this->executor->revoked);
+        self::assertNull($this->timer($this->leader, PlacementDuty::Drain, 'a'));
+    }
+
+    /** @param bool $manual Whether the due retry runs on a supplied tick or a native notification */
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function testDrainRetainsItsDeadlineAcrossRegistrationFailureAndRebinding(bool $manual): void
+    {
+        $this->setUpDrain();
+        $this->owner($this->leader);
+        $this->local('busy');
+        $this->local('pinned');
+        $this->executor->busyUntilMs = 456;
+        $this->block();
+        $now = hrtime(true) / 1e9 - 60.0;
+        $clock = new ReflectionProperty($this->leader, 'tickNow');
+        $clock->setValue($this->leader, $now);
+        $arms = 0;
+        $first = $this->registrationLoop(1, $arms);
+        $this->leader->attachEventLoop($first);
+        $this->begin();
+        $this->dispatchDrain();
+        self::assertSame(2, $arms);
+        $wait = $this->timer($this->leader, PlacementDuty::Drain, 'a');
+        self::assertSame($now + 5.0, $wait->handle->getDeadline());
+        $old = new ReflectionProperty(EventLoopTimer::class, 'callback')->getValue($wait->handle);
+        $this->leader->detachEventLoop();
+        self::assertNull($wait->handle);
+        $clock->setValue($this->leader, $now + 4.0);
+        $this->leader->attachEventLoop($this->loop);
+        $this->dispatchDrain();
+        $old();
+        self::assertFalse($this->leader->hasReadyWork());
+        self::assertSame($now + 5.0, $wait->handle->getDeadline());
+        $before = $this->report();
+        self::assertSame(['busy', 'pinned'], array_column($before->remaining, 'reason'));
+        $this->leader->tick($now + 4.99);
+        self::assertEquals($before, $this->report());
+        $clock->setValue($this->leader, $wait->at);
+        if ($manual) {
+            $this->leader->tick($wait->at);
+        } else {
+            $this->loop->tick();
+            self::assertTrue($this->leader->hasReadyWork());
+            self::assertEquals($before, $this->report());
+        }
+        $this->dispatchDrain();
+        $after = $this->report();
+        self::assertSame($before->version + 3, $after->version);
+        self::assertSame(['busy', 'pinned'], array_column($after->remaining, 'reason'));
+        self::assertSame([], $this->executor->revoked);
+        $again = $this->timer($this->leader, PlacementDuty::Drain, 'a');
+        self::assertSame($now + 10.0, $again->at);
+        $retired = new ReflectionProperty(EventLoopTimer::class, 'callback')->getValue($again->handle);
+        $this->leadership->quorum = false;
+        $this->leader->reconcileAuthority();
+        self::assertNull($this->timer($this->leader, PlacementDuty::Drain, 'a'));
+        $this->leadership->quorum = true;
+        $this->leader->reconcileAuthority();
+        $this->dispatchDrain();
+        $retired();
+        self::assertFalse($this->leader->hasReadyWork());
+        self::assertNotSame($again, $this->timer($this->leader, PlacementDuty::Drain, 'a'));
+        self::assertEquals($after, $this->report());
+        $this->executor->busyUntilMs = null;
+        $clock->setValue($this->leader, $again->at);
+        $this->leader->tick($again->at);
+        $this->dispatchDrain();
+        self::assertSame([['busy', null]], $this->executor->revoked);
+        self::assertCount(1, $this->starts());
+        self::assertNull($this->timer($this->leader, PlacementDuty::Drain, 'a'));
     }
 
     public function testDetachRebindRetainsDueAndRejectsAnEscapedOldCallback(): void
@@ -2136,9 +2279,20 @@ final class ClusterPlacementEventLoopTest extends TestCase
         foreach ($this->registrationLoops as $loop) {
             $loop->close();
         }
+        if (isset($this->network)) {
+            $this->tearDownDrain();
+        }
         $this->loop->cleanup();
         Logger::resetLogFile();
         parent::tearDown();
+    }
+
+    private function dispatchDrain(): void
+    {
+        for ($pass = 0; $pass < 200 && $this->leader->hasReadyWork(); ++$pass) {
+            $this->leader->dispatchReady();
+        }
+        self::assertFalse($this->leader->hasReadyWork());
     }
 
     /** @return array{ClusterPlacement, NativePlacementMesh, NativePlacementExecutor, ?PlacementTopicsFixture} Leader and isolated ports */

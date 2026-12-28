@@ -88,12 +88,13 @@ final class NodePlacementModeControl
      * @param string $nodeId Node whose placement mode to change
      * @param NodePlacementMode $mode Mode the node is to be in
      * @param Closure(NodePlacementModeOutcome): void $onOutcome Told how the command ended
+     * @param ?Closure(): bool $mayAdmit Additional permission for a change bound to an exact source start
      * @throws ClusterDisabledException When cluster mode is disabled
      * @throws ClusterConfigurationException When the node config is missing or invalid
      * @throws EnvException When a cluster env value cannot be read
      * @throws RandomException When the order, or the announcement of the leader's own mode, cannot obtain entropy
      */
-    public function change(string $nodeId, NodePlacementMode $mode, Closure $onOutcome): void
+    public function change(string $nodeId, NodePlacementMode $mode, Closure $onOutcome, ?Closure $mayAdmit = null): void
     {
         $registry = Hilos::$cluster->registry();
         $term = $this->leadingTerm();
@@ -121,11 +122,15 @@ final class NodePlacementModeControl
         $order = new PeerPlacementModeDTO($mode, $node->placementRevision + 1, $term);
         $onEnded = fn (PeerRequestOutcome $outcome) => $this->settle($registry, $nodeId, $order, $outcome, $onOutcome);
         if ($nodeId === $this->localNodeId) {
+            if ($mayAdmit !== null && !$mayAdmit()) {
+                $onEnded(new PeerRequestOutcome(DeliveryOutcome::NotDelivered));
+                return;
+            }
             $this->mesh->applyPlacementModeOrder($order, $onEnded);
             return;
         }
 
-        $this->send($nodeId, $order, $onEnded, fn (): bool => $this->stillLeads($term));
+        $this->send($nodeId, $order, $onEnded, fn (): bool => $this->stillLeads($term) && ($mayAdmit === null || $mayAdmit()));
     }
 
     /**
@@ -370,7 +375,8 @@ final class NodePlacementModeControl
 
         $ended = $outcome->outcome === DeliveryOutcome::Done ? 'without placement status' : $outcome->outcome->value;
         Logger::warning("Placement mode: the order of {$ordered} to node '{$nodeId}' ended {$ended}, its result is unknown");
-        $onOutcome(self::outcome($registry, $nodeId, NodePlacementModeResult::Unknown, null));
+        $onOutcome(self::outcome($registry, $nodeId, NodePlacementModeResult::Unknown, null,
+            in_array($outcome->outcome, [DeliveryOutcome::NotDelivered, DeliveryOutcome::Expired], true)));
     }
 
     /**
@@ -378,15 +384,17 @@ final class NodePlacementModeControl
      * @param string $nodeId Node the command was for
      * @param NodePlacementModeResult $result How the command ended
      * @param ?NodePlacementModeRefusal $refusal Why it was refused, null unless the result is a refusal
+     * @param bool $orderNotHandled Whether the order could not reach its handler
      * @return NodePlacementModeOutcome The end of the command with what the registry holds of the node now
      */
     private static function outcome(
         ClusterRegistry $registry, string $nodeId, NodePlacementModeResult $result, ?NodePlacementModeRefusal $refusal,
+        bool $orderNotHandled = false,
     ): NodePlacementModeOutcome {
         $node = $registry->node($nodeId);
 
         return new NodePlacementModeOutcome(
-            $result, $refusal, $node?->placementMode, $node?->placementRevision, $node?->placementConfirmed() === true,
+            $result, $refusal, $node?->placementMode, $node?->placementRevision, $node?->placementConfirmed() === true, $orderNotHandled,
         );
     }
 }

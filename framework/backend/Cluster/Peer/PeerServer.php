@@ -140,6 +140,8 @@ use Hilos\Cluster\Peer\DTO\PeerHeartbeatDTO;
 use Hilos\Cluster\Peer\DTO\PeerHttpReplyDTO;
 use Hilos\Cluster\Peer\DTO\PeerLeaderCommandDTO;
 use Hilos\Cluster\Peer\DTO\PeerLeaderCommandResultDTO;
+use Hilos\Cluster\Peer\DTO\PeerNodeDrainDTO;
+use Hilos\Cluster\Peer\DTO\PeerNodeDrainStatusDTO;
 use Hilos\Cluster\Peer\DTO\PeerNodeEntry;
 use Hilos\Cluster\Peer\DTO\PeerPlaceAgentDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlacementModeDTO;
@@ -161,6 +163,11 @@ use Hilos\Cluster\Peer\DTO\PeerVoteReplyDTO;
 use Hilos\Cluster\Placement\AgentLocation;
 use Hilos\Cluster\Placement\ClusterPlacement;
 use Hilos\Cluster\Placement\NodeCapacities;
+use Hilos\Cluster\Placement\NodeDrainControl;
+use Hilos\Cluster\Placement\NodeDrainMesh;
+use Hilos\Cluster\Placement\NodeDrainSource;
+use Hilos\Cluster\Placement\NodeDrainState;
+use Hilos\Cluster\Placement\NodePlacementMode;
 use Hilos\Cluster\Placement\NodePlacementModeControl;
 use Hilos\Cluster\Placement\NodePlacementModeMesh;
 use Hilos\Cluster\Placement\NodePlacementModeOutcome;
@@ -325,6 +332,7 @@ final class PeerServer extends AbstractTlsServer implements
     ConsensusMesh,
     PlacementMesh,
     NodePlacementModeMesh,
+    NodeDrainMesh,
     NodeAdmissionMesh,
     ProtectedModeMesh,
     RtClaimMesh,
@@ -558,6 +566,8 @@ final class PeerServer extends AbstractTlsServer implements
 
     /** @var ?ClusterPlacement Agent-placement coordinator, built at start on any clustered node; null when no worker executor is registered */
     private ?ClusterPlacement $placement = null;
+
+    private ?NodeDrainSource $drainSource = null;
 
     /** Exact native owner, independent of the replaceable facade placement slot. */
     private ?ClusterPlacement $boundPlacement = null;
@@ -1040,6 +1050,14 @@ final class PeerServer extends AbstractTlsServer implements
         $control = new NodePlacementModeControl($this->localIdentity->nodeId, $this);
         $cluster->registerPlacementModeControl($control);
         $cluster->registerLeaderCommands(new ClusterLeaderCommands($cluster, $this->localIdentity->nodeId, $this, $control));
+        if ($this->placement !== null) {
+            $nodeId = $this->localIdentity->nodeId;
+            $state = new NodeDrainState($nodeId, Hilos::appClass()::AGENTS);
+            $this->drainSource = new NodeDrainSource($nodeId, $state, $this->sessionResendWindowBytes, placement: $this->placement);
+            $drains = new NodeDrainControl($nodeId, $control, $this, $state, $this->placement);
+            $this->placement->bindNodeDrain($drains, $this->drainSource);
+            $cluster->registerNodeDrainControl($drains);
+        }
     }
 
     /**
@@ -2267,6 +2285,7 @@ final class PeerServer extends AbstractTlsServer implements
         $leaveCount = $held?->announcedLeaves;
         if ($restoringLeave && $held !== null) {
             $held->announcedLeave = false;
+            $this->hostedStopPlacement?->noteHostedHolderChange($held->nodeId);
             $this->queueSourceInterest($held, null);
             if (!$this->isCurrentPeerSession($held) || $held->announcedLeaves !== $leaveCount) {
                 return;
@@ -2774,6 +2793,9 @@ final class PeerServer extends AbstractTlsServer implements
         if ($this->isCurrentPeerSession($held, $link)) {
             try {
                 $held->duringWorkingActivation(fn () => $this->handOverWorkingLink($link, $remote, $held, $entry), $this->dialLoop !== null);
+                if ($this->isCurrentPeerSession($held, $link)) {
+                    Hilos::$cluster?->nodeDrainControl()?->sourceChanged($held->nodeId);
+                }
             } catch (HilosException | RandomException $failure) {
                 throw $failure;
             } catch (Throwable $failure) {
@@ -2968,6 +2990,7 @@ final class PeerServer extends AbstractTlsServer implements
     private function applySession(PeerLink $link, string $nodeId, string $start, PeerSessionPlan $plan): bool
     {
         $held = $this->sessions[$nodeId] ?? null;
+        $this->hostedStopPlacement?->noteHostedHolderChange($nodeId);
         if ($plan->resume) {
             $previouslyWritten = $held->session->writtenThrough();
             if (!$held->attachTo($link, $plan->peerReceivedThrough)) {
@@ -4035,6 +4058,7 @@ final class PeerServer extends AbstractTlsServer implements
         if ($changed) {
             $this->notifyRecordChanged($registry, $held->nodeId);
             $this->wakePlacementOnceOpen($held->nodeId, $before);
+            Hilos::$cluster?->nodeDrainControl()?->sourceChanged($held->nodeId);
         }
     }
 
@@ -4310,6 +4334,7 @@ final class PeerServer extends AbstractTlsServer implements
     {
         $held->announcedLeave = true;
         $held->announcedLeaves++;
+        $this->hostedStopPlacement?->noteHostedHolderChange($held->nodeId);
         $this->nodeReaderMap->release($held->nodeId);
         $this->discardRtClaimRefusalOrders($held);
         Hilos::$cluster?->clientConnections()?->forgetNode($held->nodeId);
@@ -4671,6 +4696,122 @@ final class PeerServer extends AbstractTlsServer implements
         $held = $this->sessions[$nodeId] ?? null;
 
         return $held !== null && $this->isCurrentPeerSession($held) ? $held : null;
+    }
+
+    /**
+     * @param string $nodeId Drain source
+     * @return ?string Start of the local process or the current working peer
+     */
+    public function drainStart(string $nodeId): ?string
+    {
+        if ($this->preparingShutdown || $this->drainSource === null) {
+            return null;
+        }
+        if ($nodeId === $this->localIdentity->nodeId) {
+            return $this->localStart;
+        }
+        $held = $this->sessions[$nodeId] ?? null;
+        return $held !== null && !$held->announcedLeave && $this->isCurrentPeerSession($held) && $this->hasActiveRoute($nodeId)
+            ? $held->remoteStart : null;
+    }
+
+    /**
+     * @param string $nodeId Drain source
+     * @param PeerNodeDrainDTO $request Exact operation and block
+     * @param Closure(PeerRequestOutcome): void $reply Outcome, possibly inline on this node
+     * @param Closure(): bool $mayAdmit Confirmation by the leader of the term, majority and source facts
+     * @throws RandomException When request admission cannot obtain entropy
+     */
+    public function requestDrain(string $nodeId, PeerNodeDrainDTO $request, Closure $reply, Closure $mayAdmit): void
+    {
+        if (!$mayAdmit() || $this->drainStart($nodeId) !== $request->start) {
+            $reply(new PeerRequestOutcome(DeliveryOutcome::NotDelivered));
+            return;
+        }
+        if ($nodeId === $this->localIdentity->nodeId) {
+            $apply = function () use ($request, $reply, $mayAdmit): void {
+                if (!$mayAdmit() || !$this->acceptsDrain($request, null)) {
+                    $reply(new PeerRequestOutcome(DeliveryOutcome::NotDelivered));
+                    return;
+                }
+                $reply($this->drainSource->apply($request));
+            };
+            if ($request->action === PeerNodeDrainDTO::READ && $this->drainSource?->collecting()) {
+                $this->drainSource->afterCollection($apply);
+                return;
+            }
+            if ($request->cursor === 0 || $this->dialLoop === null) {
+                $apply();
+                return;
+            }
+            $work = $this->dialLoop->createReadyWork(static function () use ($apply, &$work): void {
+                $work->close();
+                $apply();
+            });
+            $work->markReady();
+            return;
+        }
+
+        $held = $this->sessions[$nodeId];
+        $current = fn (): bool => $this->isCurrentPeerSession($held) && $this->drainStart($nodeId) === $request->start && $mayAdmit();
+        $this->request($nodeId, $request, static function (PeerRequestOutcome $outcome) use ($reply, $request, $current): void {
+            $answer = $outcome->reply;
+            if ($outcome->outcome === DeliveryOutcome::Done
+                && (!$current() || !$answer instanceof PeerNodeDrainStatusDTO || !$answer->matchesRequest($request))) {
+                $outcome = new PeerRequestOutcome(DeliveryOutcome::Unknown);
+            }
+            $reply($outcome);
+        }, $current);
+    }
+
+    /**
+     * @param PeerNodeSession $held Session that supplied the request
+     * @param PeerNodeDrainDTO $request Leader's operation
+     * @param PeerRequestReply $reply Answer on that session
+     * @throws PeerTransportException When the reply cannot carry the source status
+     */
+    private function onNodeDrainReceived(PeerNodeSession $held, PeerNodeDrainDTO $request, PeerRequestReply $reply): void
+    {
+        if (!$this->acceptsDrain($request, $held)) {
+            $reply->refuse(DeliveryRefusalReason::NotLeader);
+            return;
+        }
+        if ($request->action === PeerNodeDrainDTO::READ && $this->drainSource->collecting()) {
+            $withdraw = $this->drainSource->afterCollection(function () use ($held, $request, $reply): void {
+                if ($reply->isDeferredInSession() && !$this->expireIncomingRequestIfDue($reply)) {
+                    $reply->handle(fn () => $this->onNodeDrainReceived($held, $request, $reply), resume: true);
+                }
+            });
+            $reply->defer($withdraw);
+            return;
+        }
+        $outcome = $this->drainSource->apply($request);
+        if ($outcome->reason !== null) {
+            $reply->refuse($outcome->reason);
+        } elseif ($outcome->outcome === DeliveryOutcome::Done) {
+            $reply->done($outcome->reply, fn (): bool => $this->acceptsDrain($request, $held)
+                && $this->drainSource->stillCurrent($outcome->reply));
+        } else {
+            $reply->unknown();
+        }
+    }
+
+    private function acceptsDrain(PeerNodeDrainDTO $request, ?PeerNodeSession $held): bool
+    {
+        $mode = Hilos::$cluster?->localPlacementMode();
+        if ($this->preparingShutdown || $this->drainSource === null || $request->start !== $this->localStart
+            || $mode?->mode !== NodePlacementMode::Blocked || $mode->revision !== $request->revision) {
+            return false;
+        }
+        if ($held !== null) {
+            return !$held->announcedLeave && $this->isCurrentPeerSession($held) && $this->hasActiveRoute($held->nodeId)
+                && $this->placement?->acceptsLeaderCommand($held->nodeId, $request->authorityTerm) === true;
+        }
+        try {
+            return $this->leadsCommandTerm($request->authorityTerm) && Hilos::$cluster->leadership()->hasQuorum();
+        } catch (EnvException) {
+            return false;
+        }
     }
 
     /**
@@ -5658,6 +5799,7 @@ final class PeerServer extends AbstractTlsServer implements
     {
         if (($this->activeLinks[$nodeId] ?? null) !== $link) {
             $this->activeLinks[$nodeId] = $link;
+            $this->hostedStopPlacement?->noteHostedHolderChange($nodeId);
             unset($this->protectedModeNodeReports[$nodeId]);
             ++$this->protectedModeRouteRevision;
             $this->nodeReportWake?->markReady();
@@ -5679,6 +5821,9 @@ final class PeerServer extends AbstractTlsServer implements
      */
     public function onWorkingFreezeWriterLost(?PeerNodeSession $held): void
     {
+        if ($held !== null) {
+            $this->hostedStopPlacement?->noteHostedHolderChange($held->nodeId);
+        }
         $slot = $held === null ? null : ($this->sessionSlots[$held] ?? null);
         if ($slot === null || $this->sessionIndex === null) {
             return;
@@ -5701,6 +5846,7 @@ final class PeerServer extends AbstractTlsServer implements
         $this->onWorkingFreezeWriterLost(($this->activeLinks[$nodeId] ?? null)?->nodeSession());
         ++$this->protectedModeRouteRevision;
         unset($this->activeLinks[$nodeId]);
+        Hilos::$cluster?->nodeDrainControl()?->sourceChanged($nodeId);
         unset($this->protectedModeNodeReports[$nodeId]);
         $this->nodeReportWake?->markReady();
         $this->protectedMode?->onFreezeTopicChanged();
@@ -6255,6 +6401,9 @@ final class PeerServer extends AbstractTlsServer implements
             $frame instanceof PeerStopAgentDTO => $this->onStopAgentReceived($held, $frame, $reply),
             $frame instanceof PeerPlacementModeDTO => $this->onPlacementModeReceived(
                 $held, $frame, $reply ?? throw new PeerTransportException('Placement mode order has no request'),
+            ),
+            $frame instanceof PeerNodeDrainDTO => $this->onNodeDrainReceived(
+                $held, $frame, $reply ?? throw new PeerTransportException('Drain operation has no request'),
             ),
             $frame instanceof PeerLeaderCommandDTO => $this->onLeaderCommandReceived(
                 $held, $frame, $reply ?? throw new PeerTransportException('Leader command has no request'),
@@ -11716,18 +11865,8 @@ final class PeerServer extends AbstractTlsServer implements
      */
     public function nodeCapabilities(string $nodeId): ?array
     {
-        $registry = $this->registry();
-        if ($registry === null) {
-            return null;
-        }
-
-        foreach ($registry->snapshot() as $node) {
-            if ($node->nodeId === $nodeId && $node->online) {
-                return $node->capabilities;
-            }
-        }
-
-        return null;
+        $node = $this->registry()?->node($nodeId);
+        return $node?->online ? $node->capabilities : null;
     }
 
     /**

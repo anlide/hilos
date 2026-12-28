@@ -27,11 +27,21 @@ final class ReceivedPlacementStop
     /**
      * @param string $nodeId Leader repeating the stop
      * @param PeerStopAgentDTO $order Incoming command for the same address
-     * @return bool Whether both commands name this exact stop
+     * @return bool Whether the sender reused this stop's identifier in the same term
+     */
+    public function sharesId(string $nodeId, PeerStopAgentDTO $order): bool
+    {
+        return $this->nodeId === $nodeId && $this->order->stopId === $order->stopId && $this->order->authorityTerm === $order->authorityTerm;
+    }
+
+    /**
+     * @param string $nodeId Leader repeating the stop
+     * @param PeerStopAgentDTO $order Incoming command for the same address
+     * @return bool Whether both commands name this exact stop with the same admission conditions
      */
     public function matches(string $nodeId, PeerStopAgentDTO $order): bool
     {
-        return $this->nodeId === $nodeId && $this->order->stopId === $order->stopId && $this->order->authorityTerm === $order->authorityTerm
+        return $this->sharesId($nodeId, $order) && $this->order->planned === $order->planned && $this->order->drain == $order->drain
             && ($order->placementId === null ? $this->order->placementId === null : $order->placementId->equals($this->order->placementId));
     }
 

@@ -15,6 +15,8 @@ use Hilos\Cluster\Peer\DTO\PeerDTO;
 use Hilos\Cluster\Peer\DTO\PeerDbSyncDTO;
 use Hilos\Cluster\Peer\DTO\PeerLeaderCommandDTO;
 use Hilos\Cluster\Peer\DTO\PeerLeaderCommandResultDTO;
+use Hilos\Cluster\Peer\DTO\PeerNodeDrainDTO;
+use Hilos\Cluster\Peer\DTO\PeerNodeDrainStatusDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlaceAgentDTO;
 use Hilos\Cluster\Peer\DTO\PeerStopAgentDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlacementModeDTO;
@@ -69,6 +71,7 @@ final class PeerFrameDeliveryDeclarationTest extends TestCase
             PeerAgentStatusDTO::class,
             PeerCommandReplyDTO::class,
             PeerDbSyncDTO::class,
+            PeerNodeDrainDTO::class,
             PeerPlaceAgentDTO::class,
             PeerPlacementModeDTO::class,
             PeerStopAgentDTO::class,
@@ -93,7 +96,7 @@ final class PeerFrameDeliveryDeclarationTest extends TestCase
             ++$count;
         }
 
-        self::assertSame(49, $count, 'Concrete peer frame count changed');
+        self::assertSame(51, $count, 'Concrete peer frame count changed');
     }
 
     /**
@@ -204,6 +207,10 @@ final class PeerFrameDeliveryDeclarationTest extends TestCase
             ],
             'placement mode reply' => [
                 new PeerRequestOutcomeDTO(1, DeliveryOutcome::Done, reply: new PeerPlacementModeStatusDTO(NodePlacementMode::Blocked, 3)),
+                new PeerFrameDelivery(DeliveryClass::Reliable, PeerLane::Control, afterWrites: false, orderGroups: [PeerOrderGroup::Placement]),
+            ],
+            'drain reply' => [
+                new PeerRequestOutcomeDTO(1, DeliveryOutcome::Done, reply: new PeerNodeDrainStatusDTO('start', 3, 0, 'none')),
                 new PeerFrameDelivery(DeliveryClass::Reliable, PeerLane::Control, afterWrites: false, orderGroups: [PeerOrderGroup::Placement]),
             ],
             'leader command reply' => [

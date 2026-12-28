@@ -8,6 +8,7 @@ use Hilos\Cluster\Placement\BestFitPlacementPolicy;
 use Hilos\Cluster\Placement\NodeCapacities;
 use Hilos\Cluster\Placement\NodePlacementReading;
 use Hilos\Cluster\Placement\PlacementCandidate;
+use Hilos\Cluster\Placement\PlacementNodeOrder;
 use Hilos\Cluster\Placement\ResourceProfile;
 use PHPUnit\Framework\TestCase;
 
@@ -253,6 +254,50 @@ final class BestFitPlacementPolicyTest extends TestCase
             $this->candidate('node-b', ['cpu=4', 'slots=4']),
             $this->candidate('node-a', ['cpu=4', 'slots=4']),
         )));
+    }
+
+    public function testThePortionedOrderRetainsBestFitWithChainedLoadTies(): void
+    {
+        $cost = ResourceProfile::none();
+        $candidates = $this->candidates(
+            $this->candidate('node-c', ['slots=9.99999985', 'cpu=8']),
+            $this->candidate('node-a', ['slots=10', 'cpu=2']),
+            $this->candidate('node-b', ['slots=9.999999925', 'cpu=4']),
+        );
+        for ($i = 20; $i > 0; --$i) {
+            $candidates["empty-$i"] = $this->candidate("empty-$i", []);
+        }
+        $ids = array_keys($candidates);
+        $ranking = new PlacementNodeOrder($ids)->prepare();
+        foreach ($ranking as $step) {
+            // Each visit can wait for a later placement turn.
+        }
+        $winner = null;
+        foreach ($ranking->getReturn() as $position) {
+            $candidate = $candidates[$ids[$position]];
+            if ($candidate->accepts([], $cost)) {
+                $winner = $this->policy->prefer($candidate, $winner, $cost);
+            }
+        }
+        self::assertSame('node-c', $winner?->nodeId);
+        self::assertSame($this->policy->selectNode([], $cost, $candidates), $winner->nodeId);
+    }
+
+    public function testThePortionedOrderMatchesTheRuntimeSortForMixedNodeIds(): void
+    {
+        $ids = [2, '1a', 10, '02', '2e0', 'node-1'];
+        for ($i = 1100; $i > 0; --$i) {
+            $ids[] = $i % 2 === 0 ? $i + 10 : "node-$i";
+        }
+        $synchronous = $ids;
+        sort($synchronous);
+        $ranking = new PlacementNodeOrder($ids)->prepare();
+        $steps = 0;
+        foreach ($ranking as $step) {
+            ++$steps;
+        }
+        self::assertGreaterThan(count($ids) * 2, $steps, 'Order preparation and partition visits are paid separately');
+        self::assertSame($synchronous, array_map(static fn (int $position): int|string => $ids[$position], $ranking->getReturn()));
     }
 
     /**

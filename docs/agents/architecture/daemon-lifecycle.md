@@ -1606,7 +1606,7 @@ An operator's restart, a cancellation, a refused RT claim and the cleanup of a
 stray copy never ask. They stop the agent of a busy worker once the operation
 returns, and they do so even when a planned stop of the same agent is still out.
 
-Nothing in production starts a planned move yet. The move picks its target
+An explicit drain starts planned moves. The move picks its target
 itself, by the rules of best fit among the nodes other than the host, before it
 stops the agent. Once it has started, its caller hears exactly one end. An order
 with an unclear outcome starts no second copy, and a start proven to have failed
@@ -1686,10 +1686,41 @@ implementation responsible for that rule.
 | Operation | Requester → decision maker and conditions | Completion, refusal and safe retry |
 |---|---|---|
 | **Block new placements** | `php cli.php cluster:cordon <nodeId>` uses the closed command port. The current leader decides with quorum and requires the target's own mode statement on its current session | Success reports the confirmed block and its revision. If the outcome is unknown and the block is still needed, repeat the same command manually. A confirmed block returns its existing revision |
-| **Drain** | Operator → current leader with quorum, even for a first request on a node that still allows new placements (not in the code yet — HIL-2780). The leader allows at most one active drain per node, and an accepted drain establishes or keeps the placement block before any moves (not in the code yet — HIL-2780). Administrator → same operation after confirmation (not in the code yet — HIL-2798) | After a lost reply or a leader change, repeat the same request with the current leader to check the original drain for completion with no moves left, partial progress, refusal to begin or a still unknown outcome (not in the code yet — HIL-2780). The repeat returns the original drain's confirmed outcome once known, even after completion, without starting a second drain (not in the code yet — HIL-2780) |
+| **Drain** | The internal `NodeDrainControl::request()` is an explicit request to the current leader with a majority. The leader uses the placement mode control and waits for the source to confirm the drain. Operator command (not in the code yet — HIL-2790). Administrator confirmation (not in the code yet — HIL-2798) | Read the original record with `status()`, passing the source start and block revision together. Repeating a request for an existing drain under the same block returns its recorded progress or outcome when known. A successor reconciles outstanding orders before continuing |
 | **Lift the block** | Operator → current leader with quorum, without silently cancelling an active drain (not in the code yet — HIL-2789) | Verify the block is lifted on the same node and confirm a previously drained master's return to the shared browser entrance separately (not in the code yet — HIL-2789). On conflict with an active drain, read back both the placement mode and the drain outcome before retrying (not in the code yet — HIL-2789) |
 | **Admit a node** | `php cli.php cluster:join <nodeId>` on the closed command port of any node reaches the current leader. Acceptance requires quorum and a completed handshake with a working link for a remote target | Compare the node id and accepted start with the target's current run. Correct a refused prerequisite before retrying. Repeat manually after `pending` or `unknown` |
 | **Change one vote** | Operator → current leader with a majority at each step, adding one ready candidate or removing one voter (not in the code yet — HIL-2784) | Reject competing changes (not in the code yet — HIL-2784). Before starting another change, verify the confirmed outcome of this same transition and the corresponding voter set and majority threshold with the current leader holding quorum (not in the code yet — HIL-2784). A refusal leaves the previously accepted voter set in force (not in the code yet — HIL-2784) |
+
+**Drain admission.** While the leader has a majority, requests received
+during the same admission share one result. The leader checks that the
+source's confirmed mode and start match its direct route, or its local
+process when draining itself. It calls
+`NodePlacementModeControl::change()` to apply `blocked` and rechecks authority,
+majority, start, mode and revision at admission of the mode order. After an
+`Applied` result it also needs a confirmed block at the expected revision on
+the same process. With a pre-existing block it reads the source first and
+sends `begin` only if no record exists. A confirmed block can stand alone.
+The leader needs a source acknowledgement of `begin` or readback of its
+record to establish that a drain began. Each call gets one report, possibly
+inline, without waiting for all the transfers.
+
+A proven refusal to begin returns `refused` with `not_leader`, `no_quorum`,
+`unknown_node`, `mode_unconfirmed`, `busy` or `node_refused`. This includes a
+mode or begin order proved undelivered or expired before handling. Loss of
+the sender's wait after possible delivery leaves the result uncertain.
+The leader reads the same source after an uncertain result if it can confirm
+the key. That read can find an existing drain or confirm its absence (`none`,
+version 0). Without proof it returns `unknown`. The placement block can stay
+in force in either case. A report of `unknown` or `refused` keeps the requested
+`nodeId`, the current `start` if known, and `mode` and `revision` if confirmed.
+An unconfirmed mode gives null `mode` and `revision` and false `confirmed`.
+An unknown start gives null `start`. The drain version, counts and lists are
+null for both outcomes. Only `refused` carries a top-level reason.
+
+`status()` only reads. Use it with both coordinates to recover an earlier
+result. If that key no longer matches, the reply is `unknown` and can still
+show the current mode. A new `request()` expresses intent for the current
+process and can begin a drain if there is no record under its confirmed block.
 
 **Placement block.** A node's placement mode is `open` or `blocked`, with a
 revision that orders its changes, 0 until the first one. The node owns the
@@ -1793,22 +1824,183 @@ reconnection or an unchanged account, or use the gap threshold from
 [Browser Visits](analytics.md#browser-visits) to decide a drain
 (not in the code yet — HIL-2781).
 
-**Draining work.** On an explicit request, establish or keep the block and
-move one agent at a time for that node (not in the code yet — HIL-2780).
-[The leader's verdict](#what-the-cluster-can-prove-today) names `NODE` duties
-that stay local and `LEADER` duties that follow leadership apart from
-`POLICY` work. For that work it says before each move whether the agent is
-pinned and whether its state is confirmed, and marks an agent that writes
-collections. Its host refuses the planned stop of a busy one. Leave a move that
-meets an obstacle pending (not in the code yet — HIL-2780).
+**Draining work.** The source process owns one versioned record for its
+node id, process start and block revision, including the final result.
+Opening the node, replacing the revision or restarting the process retires
+that record. Reconnecting the same process preserves it. The leader owns
+execution of the pass and keeps a copy it can check against the source.
+Different sources can advance independently.
 
-Find an eligible destination before stopping the agent on its old host,
-counting its reservation once and leaving it running if no destination fits.
-Wait for the old instance and its RT writes to settle before starting the
-replacement, then count the move only on exact worker confirmation at the
-destination.
-Even a complete drain leaves the server running with its vote intact and
-cannot by itself authorize shutdown (not in the code yet — HIL-2780).
+The source includes local admissions and the hosting facts it retains
+through a stop. The leader reads that record in pages and adds reservations
+and hosted addresses in portions. These inventory walks have an insertion
+cutoff and read live records at their positions. An addressed update still
+reports a later admission or a retained fact while a walk is open. Removing
+an address from the inventory does not settle its outstanding work.
+When a walk is dropped, the peer cleanup owner releases its chain of removed
+positions in portions.
+A start admitted before the block can
+still finish. The drain is `in_progress` during collection. Count each
+`POLICY` address (type and index) once, including pinned agents. The begin
+acknowledgement confirms the block, process start, version and status.
+Counts and entry lists are null in the first acknowledgement and in an
+empty `in_progress` read. The counts for a reported inventory balance as
+`total = moved + count(remaining) + count(withdrawn)`. The `remaining` list
+contains `pending`, `moving` and `remaining` entries. Reasons for `remaining`
+are `pinned`, `busy`, `state_unknown`, `no_destination`, `returned`, `waiting`,
+`interrupted` and `refused`. Each entry identifies the address, state,
+known placement order and confirmed holder when available.
+A confirmed cancellation appears in `withdrawn` with state `withdrawn`, reason
+`canceled` and a null holder. The report lists the declared `NODE` agent types
+in `nodeDuties` and the declared leader-hosted types in `leaderDuties` only
+when the source is the current leader.
+A declaration of writes to collections leaves an agent eligible for a move.
+
+The leader records one `moving` address per source with its exact placement
+order. It waits for the source to confirm that write. The
+[move](#what-the-cluster-can-prove-today) then ranks destinations. It rechecks
+authority, majority, the source key, the record version and the worker before
+issuing the planned stop. The built-in policy keeps each read contribution
+with its host's advertisement, mode and reservation facts. A changed
+contribution rebuilds that host's input and starts the ordered fold at the
+first affected position. A change to the set of online candidates can require
+a new sort. Reservations of excluded nodes have no weight in this decision.
+The leader still checks their hosting evidence when it may owe an old copy
+of the same address.
+
+A remote stop carries the planned mark, the exact placement
+order and the start, block revision and record version confirmed by that
+write. The source matches them to its current moving entry and live worker
+before admitting the stop. A later return of another agent can advance the
+record version while the same worker is still moving. If the source refuses
+the stop as `drain_mismatch` and there is no earlier uncertain admission, the
+leader releases the target reservation, rereads the same live source and
+block, confirms moving again and chooses a destination for a new stop.
+For a local source using the built-in policy, the executor boundary checks
+that the source version and cleanup evidence still permit the Stop.
+The replacement order follows settlement of the old work and its writes.
+The accepted move owns the first assignment, fallback and narrow return.
+The built-in policy checks possible former holders and earlier cleanup Stops
+in the guarded drain portion. A ready address that owes this cleanup keeps
+its publication ticket while the ordinary hosted queue advances. If the
+drain loses the address, the ordinary queue takes its current evidence.
+A sleeping assignment keeps its addressed dependencies and lets go of the
+holder change journal. On wake it checks the blocking holder again. A change
+to the whole holder picture while it slept calls for a fresh portioned walk.
+The wake can use an applicable fit for the same phase. The leader checks
+that the evidence still applies before starting
+a local Place or numbering a remote Place. Changed evidence leaves unfinished
+checks queued in the same portion. A return still names the stopped order
+and may go back to the blocked source after any failed copy is settled.
+When the leader learns of an opening or a newer record version it stops
+issuing from the old basis. Transport retries keep the same exact stop and
+drain coordinates. After an uncertain admission and a fresh session of
+the same source process, the leader checks the existing target's live fit
+at replay. The first Stop needs the fresh decision from the full selection.
+Changed target facts send the replay through a portioned check of that
+target. A target that cannot take the work leaves the debt outstanding.
+Under the issuing authority, an accepted stop still
+settles with its writes and goes through ordinary placement, including the
+return or the handoff to ordinary retry. An exact repeat can receive that
+result after the source has opened. An unknown stop outcome keeps the
+address and the source's queue waiting for proof.
+The leader counts `moved` once the destination worker confirms
+the exact replacement order on another node and the source records the
+result. The source must confirm the update before the leader advances to the
+next address. A busy worker, a pinned agent or a confirmed handoff to
+ordinary placement retry can release the next address. Ordinary placement
+then owns the waiting order. While cleanup of a failed destination remains
+uncertain, the address stays `moving` and holds its source. A late removal of
+that exact order or a worker confirmation from ordinary placement can settle
+it in the same pass.
+
+Losing leadership or quorum retires the leader's pass, including its
+outstanding callbacks. The source keeps its record even when it was the
+leader. On election or quorum return the leader checks blocked nodes in
+portions, including itself. A direct connection or a placement statement
+prompts a check of that node. The leader needs a confirmed block and a
+working route to the same process. After an uncertain update it reads
+the record again. A new process needs a new explicit request.
+
+Recovery reads one version through the last page before acting. For an
+outstanding `moving` entry the source remembers the planned stop of the
+exact order once its final writes have settled. The leader checks live
+hosting evidence for the original order and the worker's confirmation of
+its replacement. A missing registry entry, an elapsed deadline, a stale
+reply or a different start alone gives no proof of a move. A confirmed
+cancellation or handoff to ordinary retry can also release the next address
+once recorded at the source. A placement in `Refused` settles as
+`remaining/refused` when the exact predecessor's stop is complete and no
+copy or unfinished operation remains. If the original worker still runs and
+placement has no unresolved operation there, the source must confirm that
+exact order again before a new stop. An interrupted move is reconciled with current
+placement facts, respecting cancellations and placements in `Refused`.
+
+`returned` records a worker-confirmed return to the source. One additional
+move in a later pass, after the other addresses, requires live evidence that
+both destination orders went unaccepted and that the worker confirmed its
+return. Both orders may have gone to the same node. Exclude every tried
+destination from the extra move's selection and fallback. Without another
+eligible node the worker stays on the source. A failed start after admission
+does not supply a decline. A recovered `returned` entry carries no history of
+declined targets, so there is no extra attempt based on that entry alone.
+A return from the extra move does not schedule another round. Repeating
+the request, releasing the move's own reservation, a timer or an election
+alone does not reopen it. The next independent offer can use any eligible
+node after a confirmed extra return. The currency of the offer and the
+capacity it describes are separate facts. The leader checks the node's
+current advertisement, confirmed open mode and reservations before acting
+on the offer or using a positive preliminary fit. A version change before Stop admission
+leaves the extra move and its exclusions due when the same leader reads the
+same moving entry for the exact order under the same source start and block.
+The leader must get a fresh moving confirmation before issuing the Stop.
+
+An explicitly begun drain can resume under the same confirmed block when
+a join, return, opening or released reservation offers a suitable destination
+or fresh hosting facts resolve an obstacle. A write to a `partial` record puts
+it back in `in_progress`. A confirmed return read from the source waits for
+an offer newer than the obstacle. When writing a worker-confirmed return,
+the leader can queue an independent offer that arrives before the exact
+write receipt. It waits for that receipt before considering another move.
+An available host's reannouncement with the same parsed capability flags and
+resource amounts does not make a new offer.
+The leader reads an offered node by id, walks the reservations once and
+shares that capacity check across the waiting addresses. The retry precheck
+keeps a cursor bounded by the known membership at its start and reads each
+node's current advertisement when it reaches that id. Skipped nodes spend
+their membership step too. New offers can prompt another check for a waiting
+address. Each visited reservation record, held cost, node and fit check
+takes a step. For best-fit placement, one eligible candidate answers the
+precheck, with its open mode read again at the fit decision. After the
+`moving` confirmation, the built-in policy uses the same ranking as ordinary
+placement and pays for preparing the order as well as evaluating each
+candidate. A change to membership or live reservations makes the walk
+recheck its inputs. Before the stop and before the replacement is offered,
+the leader can check the chosen node's advertisement, mode and reservations
+by address. A stale named destination gets a portioned fit check after
+the predecessor and its writes have settled.
+After a proven declined assignment, the restart owns the second selection.
+Its walk prepares the ordinary refusal details if no node fits and can
+carry the source candidate into the narrow return. Opening the source
+ends new moves and an accepted stop still belongs to that restart under
+the same issuing authority. Project policies receive the entire online
+candidate map in a single call under the existing policy contract.
+The guarded placement pass advances the drain after ordinary placement
+work. Local collection, source passes, Stop replay rechecks and accepted
+restart selections share up to 32 steps and retain unfinished work for later turns. A drain
+waiting only on pinned agents sleeps. `busy` and `no_destination` use a
+separate drain timer at five-second intervals or longer. The holder checks
+busy work again, even when the reported `busyUntilMs` has passed. Manual
+`tick` and the native loop process that same wait. Rebinding preserves the
+deadline and unfinished scans and invalidates the old callback. Loss of authority cancels the
+leader's waits, which can be rebuilt from the source record.
+
+The source confirms the end of collection and settlement on the version
+being finished. Pending or moving entries keep the pass `in_progress`.
+A settled pass with a reason for every remaining address reports `partial`,
+even with zero moves. Only a proven empty remainder with no orders in flight gives
+`complete`, including zero moves out of zero. Even a complete drain
+leaves the block, server and vote in place and cannot authorize shutdown.
 
 **Admission and votes.** A prepared node comes in by its own startup and peer
 handshake, with no restart of its peers. Run [`php cli.php cluster:join <nodeId>`](command-server.md#join-at-the-command-port)
@@ -1863,13 +2055,17 @@ intermediate thresholds, is in [Changing The Voter Set](voter-set-change.md).
 
 | Observation | Next step and evidence |
 |---|---|
-| 17 of 20 `POLICY` agents moved | Keep the drain open and report partial progress with each remaining agent and reason, for example `A` pinned to this host, `B` busy and `C` waiting for a slot (not in the code yet — HIL-2780) |
-| A slot opens while the drain and block still hold | Let the same drain resume without a second request and verify that `C` started on its target before counting the eighteenth move (not in the code yet — HIL-2780) |
-| A slot opens with only a block | Verify that no drain is active (not in the code yet — HIL-2780). With the block still in force, let ordinary retries for pending placements use eligible hosts, leaving running agents in place even at 9/1 or when a new or returning node offers room |
+| An explicitly begun drain finds no work | The source confirms collection is complete and no orders are in flight. The result is `complete` with zero moves out of zero |
+| 17 of 20 `POLICY` agents moved | The `partial` report lists all three remaining addresses, for example `A` with `pinned`, `B` with `busy` and `C` with `no_destination` |
+| A suitable slot opens for `C` while the block still holds | The same drain resumes under the same start and revision with just the original request. The first confirmed update changes `partial` to `in_progress`. The count reaches 18 after the target worker confirms `C` and the source records the move. The next `partial` still lists `A` and `B` |
+| A slot opens with only a block | The drain status is `none`. At 9/1 the nine running agents and the one on the other node keep their placements. Ordinary retries can use eligible hosts |
+| The stop is called off because the worker is busy | Leave the address on its holder with `busy`. Check with that holder again when new evidence or the drain timer prompts a retry |
 | Source instance stopped, target reports failure | Verify the failure covers the exact order and rules out a live copy before ordering just that agent back to its source, leaving it in ordinary retry with a reason if the return is impossible. A blocked source takes it back too: only its placement mode is waived, and only for the copy that node itself stopped by a planned stop |
 | Start reply lost | Launch no second copy anywhere, including the source, while awaiting a matching worker confirmation, proof of failure or ordinary recovery after session loss |
-| Leader changes with a majority | Read the same drain's progress from the successor and reconcile confirmed moves and any outstanding order before continuing, ignoring superseded replies (not in the code yet — HIL-2780) |
-| Majority lost between moves | Issue no further move until a leader has a majority again and has reconciled the drain and actual hosts (not in the code yet — HIL-2780) |
+| Leader changes with a majority | Read the same drain's progress from the successor and reconcile confirmed moves and any outstanding order before continuing, ignoring superseded replies |
+| Majority lost between moves | Issue no further move. When the majority returns, even in the same term, read the source record and reconcile the actual hosts before continuing |
+| Direct connection returns to the same process | Read the same keyed record over the working route and reconcile outstanding work before resuming |
+| Source opens or restarts | A read with the old start and revision returns `unknown`. A restart preserves the on-disk mode, and a drain for the new process requires a fresh explicit request |
 | Admission retried, first answer arrives late | Compare the accepted id and start with the node's current ones and ignore an answer about an earlier run (`NodeAdmissionOutcome::matchesAccepted()`). A retry or a return keeps the node's one registry entry and does not lift its block |
 | Vote change retried, first answer arrives late | While the outcome of this transition is unknown, start no other change and send the same command again with the same identifier: the leader reports on the change, carries it out, or refuses it when the voter set number has moved on, as in [R8](voter-set-change.md#r8-recognizing-a-repeated-command) (not in the code yet — HIL-2784). Apply the retried change at most once and discard a late reply from an earlier transition even if the voter or threshold matches (not in the code yet — HIL-2784) |
 

@@ -28,6 +28,7 @@ use Hilos\Cluster\Peer\Topic\PlacementViewPicture;
 use Hilos\Cluster\Peer\Topic\RtClaimRefusalsPicture;
 use Hilos\Cluster\Peer\DTO\PeerStopAgentDTO;
 use Hilos\Cluster\Peer\PeerProtocol;
+use Hilos\Cluster\Placement\NodeDrainStopCondition;
 use Hilos\Cluster\Placement\PlacementSnapshot;
 use Hilos\Cluster\Placement\PlacementRecord;
 use Hilos\Cluster\Placement\PlacementRefusal;
@@ -549,9 +550,39 @@ final class PeerPlacementDTOTest extends TestCase
 
         self::assertTrue($planned->toArray()['planned']);
         self::assertArrayNotHasKey('planned', $ordinary->toArray());
+        self::assertArrayNotHasKey('drain', $planned->toArray());
+        self::assertArrayNotHasKey('drain', $ordinary->toArray());
         self::assertEquals($planned, PeerDTO::fromWire($planned->toJson()));
         self::assertEquals($ordinary, PeerDTO::fromWire($ordinary->toJson()));
         self::assertFalse(PeerStopAgentDTO::fromArray(['planned' => false] + $ordinary->toArray())->planned);
+    }
+
+    public function testDrainStopRoundTripsTheConfirmedRecordCoordinates(): void
+    {
+        $id = new PlacementId('leader', 7, 1);
+        $stop = new PeerStopAgentDTO('render', '9', 8, 'stop', $id, planned: true, drain: new NodeDrainStopCondition('process', 2, 5));
+
+        self::assertSame(['start' => 'process', 'revision' => 2, 'version' => 5], $stop->toArray()['drain']);
+        self::assertEquals($stop, PeerDTO::fromWire($stop->toJson()));
+    }
+
+    /**
+     * @param array<string, mixed> $condition Coordinates supplied by the caller
+     * @param bool $planned Whether the caller marked the stop as planned
+     * @param bool $withPlacement Whether the caller supplied an exact order
+     */
+    #[TestWith([['start' => 'process', 'revision' => 2], true, true])]
+    #[TestWith([['start' => 'process', 'revision' => 2, 'version' => '5'], true, true])]
+    #[TestWith([['start' => '', 'revision' => 2, 'version' => 5], true, true])]
+    #[TestWith([['start' => 'process', 'revision' => 0, 'version' => 5], true, true])]
+    #[TestWith([['start' => 'process', 'revision' => 2, 'version' => 0], true, true])]
+    #[TestWith([['start' => 'process', 'revision' => 2, 'version' => 5], false, true])]
+    #[TestWith([['start' => 'process', 'revision' => 2, 'version' => 5], true, false])]
+    public function testDrainStopRequiresACompleteConditionOnAPlannedExactOrder(array $condition, bool $planned, bool $withPlacement): void
+    {
+        $stop = new PeerStopAgentDTO('render', '9', 8, 'stop', $withPlacement ? new PlacementId('leader', 7, 1) : null, $planned);
+        $this->expectException(PeerTransportException::class);
+        PeerStopAgentDTO::fromArray($stop->toArray() + ['drain' => $condition]);
     }
 
     /** @return iterable<string, array{PeerDTO, string, mixed}> Invalid new coordinates and incompatible combinations */

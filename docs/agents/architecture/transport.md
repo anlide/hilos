@@ -535,7 +535,7 @@ its session.
 
 **Protocol version.** Both `peer_hello` and `peer_welcome` carry
 `protocolVersion`. The receiver requires exact equality with
-`PeerProtocol::VERSION` (currently `64`) before activating the link. Version 47
+`PeerProtocol::VERSION` (currently `65`) before activating the link. Version 47
 introduced the two placement topics and their repair frame. Version 48 added
 the receiver-side after-write mark on marked control. Version 49 made protected-mode enable and
 disable numbered requests, with ready nested in the enable outcome; enable can
@@ -566,7 +566,10 @@ the reason codes `placement_blocked` and `placement_mode_unknown`. Version 62
 lets `peer_place_agent` name the order it restores on its source.
 Version 63 adds `peer_leader_command` for cordon and its nested
 `peer_leader_command_result` reply. Version 64 adds the join variant to
-that request and reply.
+that request and reply. Version 65 adds the numbered `peer_node_drain`
+request and its nested `peer_node_drain_status` reply. A drain's planned
+`peer_stop_agent` carries a `drain` condition, and its source can refuse
+admission with `drain_mismatch`.
 Upgrade all nodes together for the new version.
 
 **Exact page release.** The receiving master remembers the opening
@@ -1185,9 +1188,10 @@ lets it conclude something different:
 
 On the peer channel, the request carries `requestId` and `deadlineAtMs`.
 The recipient sends `peer_request_outcome` with the same `requestId`. The
-`peer_place_agent`, `peer_stop_agent`, `peer_agent_restart` and
-`peer_placement_mode` frames are numbered requests with a deadline. The
-cordon and join variants of `peer_leader_command` use the same request envelope. A
+`peer_place_agent`, `peer_stop_agent`, `peer_agent_restart`,
+`peer_placement_mode`, `peer_node_drain` and `peer_leader_command` frames
+are numbered requests with a deadline. The cordon and join variants of
+`peer_leader_command` use the same request envelope. A
 `peer_place_agent` `done` carries the initial `started` or `failed` status for
 that exact order. The order that returns the agent of a failed planned move to
 its source names in `restores` the order that node stopped; any other order
@@ -1195,7 +1199,10 @@ omits the key. A
 `peer_stop_agent` `done` carries `stopped` after the worker and its RT writes
 have finished. A stop marked `planned: true` can instead return `refused` with
 `busy` and `until`, and then the agent keeps running there. Any other stop
-omits the key. Both statuses use `peer_agent_status` only as the typed
+omits the planned mark. Only a drain's planned stop of the source carries
+`drain`. If that condition fails before admission, the source replies
+`refused/drain_mismatch` without `until` or `reply`. Both placement and stop
+statuses use `peer_agent_status` only as the typed
 `reply` of `peer_request_outcome`. Later hosting facts travel in
 `hosted_agents`. A restart's `done` means the handler accepted the handoff.
 It leaves after the `hosted_agents` facts the host has published for that agent
@@ -1215,6 +1222,54 @@ through the freeze topic. A confirmed agent signal can return all
 five outcomes. Its refusal carries `reason` and, for `busy`, the worker's
 `until` in UTC epoch milliseconds. Other signal outcomes carry only the
 request ID and outcome.
+
+The leader with a majority addresses `peer_node_drain` to the process holding
+a confirmed placement block. The live direct session supplies the source node
+id. The request names its process and block with `start` and positive
+`revision`. Those three facts form the record key. The separate
+`authorityTerm` must match the authority the source recognizes. The sender
+checks its authority and the source facts before admission and when matching
+the reply. The source checks the session, authority and block before applying
+the operation, and checks them and the record version again before admitting
+a successful reply.
+A remote read deferred during collection keeps its original session and
+deadline. On release the source checks that deadline before reading a page
+and answers `expired` if it is due. Ending the session removes the wait.
+A local request applies the same operation after checking local leadership
+and the block.
+
+The `action` is `read`, `begin`, `put` or `finish`. Only `put` carries
+a non-null `entry`. A block alone leaves the record absent. A `begin` at
+`version` zero creates the record or confirms the existing one. Both `put`
+and `finish` require the current positive version and advance it on success.
+The `cursor` is zero outside a read continuation. To accept `finish`, the
+source needs local proof of completed collection and settled orders at that
+version. Pending and moving entries must be resolved before `finish` can
+settle the pass.
+
+The reply `peer_node_drain_status` appears only in `reply` of a `done`
+`peer_request_outcome` for the original request on its session. It carries the
+same `start` and `revision`, the resulting `version` and a `status` of `none`,
+`in_progress`, `partial` or `complete`. Version zero means `none`. The first
+read sends zero for both `version` and `cursor`. A continuation sends the
+first page's version and the preceding page's `nextCursor`. A null
+`nextCursor` ends the list. Mutation replies carry empty `entries` and a
+null cursor. A `begin` acknowledgement establishes the intent and record
+version. A read page carries the recorded entries. A `partial` page
+contains only entries with settled outcomes, including reasons for the
+remaining addresses. A `complete` page can carry moved and withdrawn entries.
+
+A read page carries up to 64 entries. The source checks a 2 ms budget before
+adding entries after the first. It budgets for the entire numbered outcome,
+including the request ID, session prefix and cursor. The page has a byte
+limit of 64 KiB or the source's resend window, whichever is smaller. If the
+first entry of a page cannot fit, the read returns `too_large`. The source
+retains the entry and requires it to fit before confirming completion.
+Read through the last page of one version before acting on the list. On a
+version conflict, refusal or uncertain read, discard the incomplete list and
+allow one read attempt from the start under the same key. An uncertain
+`begin`, `put` or `finish` is resolved by reading the same source record
+before deciding whether any further action is warranted.
 
 The `peer_leader_command` payload carries `command` (`cluster:cordon` or
 `cluster:join`), a nonempty `nodeId` and a nonnegative integer `authorityTerm`.
@@ -1437,6 +1492,7 @@ node as a correlated error.
 | `start_refused` | the agent had to be started for the message, and its start was refused, failed or was lost with its worker | returned through local and peer delivery |
 | `hold_full` | the master already holds `AGENT_SIGNAL_HOLD_MAX_PER_AGENT` (default 1,000) frames for this address before their first worker byte | returned through local and peer delivery |
 | `busy`, with `until` | the addressed worker's current declaration gives an `until` at or after the unwritten signal's deadline; or a planned `peer_stop_agent` finds any declaration open on its agent's worker, whatever the `until` | returned through local and peer delivery; the stop's, by its host |
+| `drain_mismatch` | a new drain Stop no longer matches the source's live process, block, active record version, moving address or exact running order | returned by the source before stopping any work |
 | `not_leader` | a placement request reaches a node that is not leader for its term or is unavailable; a place/stop host is shutting down, rejects the command's authority/term, or has lost authority for accepted work; an in-place restart sender differs from the host's known leader (restart carries no term) | today |
 | `handler_failed` | the handler threw, or the worker received an agent signal without its required wrapper | returned through local and peer delivery |
 | `page_connection_closed` | closing a page connection removed the signal from its source wait before its handler could run | returned through local and peer delivery |
@@ -2196,6 +2252,30 @@ recognized leader in its `authorityTerm`. Membership on slaves and
 authenticated consensus heartbeats on masters establish the current
 authority.
 
+Drain requests and replies use the Control lane and the Placement ordering
+group. The request's after-write mark orders its handling behind preceding
+writes. Proof of the drained worker's stop and final writes comes from the
+Stop path below. The drain's remote Stop names the placement order and the
+authority term and carries `drain: {start, revision, version}`. The start
+is a nonempty string, and the revision and version are positive integers.
+The leader uses the version returned when the source confirmed the moving
+write. That field requires a planned mark and a placement ID. Planned moves
+outside drain, failed destination cleanup and ordinary Stops omit it.
+The source checks the condition against its own active record and exact live
+worker before admitting a new Stop or answering that the work is absent.
+A current refusal with no earlier uncertain admission releases the target
+reservation. The same leader rereads the same process and block and confirms
+the moving order again before choosing a destination and issuing a new Stop.
+While a previous admission is uncertain the address and the source's queue
+wait for evidence. Once an exact Stop completes, the ordinary
+placement continuation uses the issuing authority and the address's
+placement facts, even if the source has since opened. The leader checks the
+destination worker's confirmation of its replacement order before asking
+the source to record the move result. The next address waits for the
+numbered reply confirming that write, including while the leader still
+has a majority. If cleanup of a failed destination has an uncertain outcome,
+the same holder's later removal can account for the exact failed order.
+
 A winning heartbeat can arrive before that master's numbered non-leading
 campaign announcement. A follower master keeps the authority established by
 the heartbeat when this announcement has the same term and withdraws no
@@ -2204,8 +2284,22 @@ still fences placement in Membership version order.
 
 For Stop, the leader keeps an address-specific debt for the exact host,
 `stopId` and `placementId`. On a fresh session it replays only the still
-owned, unsettled debt as an ordinary `peer_stop_agent` request with a new
-request ID and deadline and the same stop and placement IDs. Once the refusal for an address has a numbered position, its dependent Stop
+owned, unsettled debt as a `peer_stop_agent` request with a new request ID
+and deadline and the same stop and placement IDs and drain condition, when
+present. After the ordinary session, deadline and authority checks, a repeat
+of an accepted exact Stop joins its wait or gets the completed result even
+after a version change or opening. Reusing the identifier with different
+conditions is refused before execution or acknowledgement.
+For a drain Stop whose admission is still uncertain, replay binds to a
+fresh session of the same source process. The leader checks the named
+destination's confirmed mode, advertisement and reservations at numbering.
+An unrelated membership change leaves that addressed evidence usable.
+A change to the destination's facts feeds the guarded, portioned drain
+check before replay can make a new Stop possible. An unavailable destination
+leaves the original debt pending for a causal result or renewed fit. A
+confirmed later mode revision on the same source precludes first admission
+under the old block. In that case the replay can ask for the old result.
+Once the refusal for an address has a numbered position, its dependent Stop
 follows that frame and waits for its own terminal RT prefix. The host can reuse the existing
 local stop. It returns `done(stopped)` and withdraws the hosted fact behind one
 wait: the worker is gone, its RT writes are handed on and every live node
@@ -2375,7 +2469,7 @@ The ordinary session ACK covers the numbered position.
 | `peer_topic_resync` | requests the current snapshot for `hosted_agents` or `placement_view` on the exact live session | `reliable` | `control` | no | — | placement topic reader |
 | **Placement** | | | | | | |
 | `peer_place_agent` | a numbered request with a deadline. `done` carries the first `started` or `failed` status for its exact order. `restores` names the stopped order a planned move returns | `request` | `control` | yes | `agent`, `placement` | today |
-| `peer_stop_agent` | a numbered request with a deadline. `done` carries `stopped` after worker and RT writes finish. A `planned` one can be `refused/busy` with `until`. A fresh session replays only outstanding exact Stops | `request` | `control` | yes | `agent`, `placement` | today |
+| `peer_stop_agent` | a numbered request with a deadline. `done` carries `stopped` after worker and RT writes finish. A `planned` one can be `refused/busy` with `until`. A drain source Stop carries `drain` and can be `refused/drain_mismatch` before admission. A fresh session replays only outstanding exact Stops | `request` | `control` | yes | `agent`, `placement` | today |
 | `peer_agent_restart` | a numbered request with a deadline. `done` means handoff and leaves after the agent's published hosted facts, and the command result follows in `peer_command_reply` | `request` | `control` | no | `agent`, `placement` | today |
 | `peer_agent_status` | only the typed reply to Place or Stop inside `peer_request_outcome` | `request` reply, carried by reliable `peer_request_outcome` | `control` | yes | `agent` | Place and Stop handlers |
 | `peer_placement_request` | after an outcome without a valid placement reply, the address pauses for 5 s; a placement fact wakes it sooner | `request`, through the peer request mechanism | `control` | no | `agent` | today |
@@ -2384,6 +2478,8 @@ The ordinary session ACK covers the numbered position.
 | `peer_placement_verdict` | returned as the typed reply to `peer_placement_request` | `request` reply, carried by reliable `peer_request_outcome` | `control` | no | `agent` | today |
 | `peer_placement_mode` | a numbered request with a deadline: the leader's order of a node's placement mode. Without an answer the leader reports the result as unknown and does not repeat the order | `request` | `control` | yes | `placement` | today |
 | `peer_placement_mode_status` | only the typed reply to `peer_placement_mode` inside `peer_request_outcome` | `request` reply, carried by reliable `peer_request_outcome` | `control` | no | `placement` | today |
+| `peer_node_drain` | numbered request with a deadline to read, begin, update or finish the receiving process's drain at a specific block revision | `request` | `control` | yes | `placement` | today |
+| `peer_node_drain_status` | typed reply to `peer_node_drain` inside a `done` outcome | `request` reply, carried by reliable `peer_request_outcome` | `control` | no | `placement` | today |
 | `peer_leader_command` | numbered cordon or join request addressed to the leader for a specific term | `request` | `control` | no | `placement` | today |
 | `peer_leader_command_result` | placement or admission result inside a `done` outcome for `peer_leader_command` | `request` reply, carried by reliable `peer_request_outcome` | `control` | no | `placement` | today |
 | **Signals, replies, connections and uploads** | | | | | | |

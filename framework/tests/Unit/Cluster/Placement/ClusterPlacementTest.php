@@ -5050,6 +5050,12 @@ final class FakePlacementMesh implements PlacementMesh
     /** @var list<string> Currently-online node ids */
     public array $online;
 
+    /** @var list<string> Addresses read through the capability port */
+    public array $capabilityReads = [];
+
+    /** Number of rows returned by full online-roster reads */
+    public int $onlineRowsRead = 0;
+
     /** Whether a wait for RT answers is held until {@see self::releaseRtWritesAnswered()} instead of ending at once */
     public bool $holdRtWritesAnswered = false;
 
@@ -5102,6 +5108,7 @@ final class FakePlacementMesh implements PlacementMesh
 
     public function nodeCapabilities(string $nodeId): ?array
     {
+        $this->capabilityReads[] = $nodeId;
         return $this->capabilities[$nodeId] ?? null;
     }
 
@@ -5112,6 +5119,7 @@ final class FakePlacementMesh implements PlacementMesh
 
     public function onlineNodeIds(): array
     {
+        $this->onlineRowsRead += count($this->online);
         return $this->online;
     }
 
@@ -5182,6 +5190,9 @@ final class FakePlacementExecutor implements PlacementExecutor
     /** Declared end of the long operation on every agent's worker (UTC, epoch ms), or null when nothing is declared */
     public ?int $busyUntilMs = null;
 
+    /** Cost reads made by placement selection. */
+    public int $profileReads = 0;
+
     /** @var ResourceProfile Resource profile every agent type reports */
     private readonly ResourceProfile $profile;
 
@@ -5205,6 +5216,7 @@ final class FakePlacementExecutor implements PlacementExecutor
 
     public function placementProfile(string $agentType, ?string $agentIndex): ResourceProfile
     {
+        ++$this->profileReads;
         return $this->profile;
     }
 

@@ -18,6 +18,12 @@ final class PlacementStop
     /** Advances for each submission of this duty. */
     public int $sendAttempt = 0;
 
+    /** Positioned drain requests without proof that they ended before admission. */
+    public int $unsettledDrainSends = 0;
+
+    /** Addressed fit renewed for an exact retry, without reranking the cluster. */
+    public ?DrainPlacementFit $replayFit = null;
+
     /** Local position at which this duty entered the current host index. */
     public int $indexedSequence = 0;
 

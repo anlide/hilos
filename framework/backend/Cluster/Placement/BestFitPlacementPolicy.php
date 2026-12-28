@@ -49,7 +49,6 @@ final class BestFitPlacementPolicy implements PlacementPolicy
     public function selectNode(array $requiredTags, ResourceProfile $cost, array $candidates): ?string
     {
         $chosen = null;
-        $chosenLoad = 0.0;
 
         $nodeIds = array_keys($candidates);
         sort($nodeIds);
@@ -59,14 +58,23 @@ final class BestFitPlacementPolicy implements PlacementPolicy
                 continue;
             }
 
-            $load = $candidate->loadAfter($cost);
-            if ($chosen === null || $this->ranksAbove($candidate, $load, $chosen, $chosenLoad)) {
-                $chosen = $candidate;
-                $chosenLoad = $load;
-            }
+            $chosen = $this->prefer($candidate, $chosen, $cost);
         }
 
         return $chosen?->nodeId;
+    }
+
+    /**
+     * @internal Used after the common gate by both synchronous and portioned selection.
+     * @param PlacementCandidate $candidate Next eligible node in policy order
+     * @param ?PlacementCandidate $chosen Eligible winner of the preceding comparisons
+     * @param ResourceProfile $cost Effective placement cost
+     * @return PlacementCandidate Winner through this comparison
+     */
+    public function prefer(PlacementCandidate $candidate, ?PlacementCandidate $chosen, ResourceProfile $cost): PlacementCandidate
+    {
+        return $chosen === null || $this->ranksAbove($candidate, $candidate->loadAfter($cost), $chosen, $chosen->loadAfter($cost))
+            ? $candidate : $chosen;
     }
 
     /**

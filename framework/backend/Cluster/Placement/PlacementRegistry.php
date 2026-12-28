@@ -5,6 +5,8 @@ declare(strict_types=1);
 namespace Hilos\Cluster\Placement;
 
 use Closure;
+use Generator;
+use Hilos\Cluster\Peer\PeerCleanup;
 
 /**
  * Leader-side soft-state map of hosted, waiting and explicitly canceled agents, keyed by id.
@@ -22,15 +24,39 @@ final class PlacementRegistry
     /** @var array<string, PlacementRecord> Hosted, waiting and canceled agents keyed by agent id */
     private array $records = [];
 
+    private PlacementAddressIndex $addresses;
+
+    /** @var array<string, PlacementAddressIndex> Live reservation addresses by host */
+    private array $reservations = [];
+
     /** Changes to the tracked placement view, checked without walking its records. */
     private int $revision = 0;
 
     /** Releases of live reservations, independent of revisions to failure diagnoses. */
     private int $capacityReleaseRevision = 0;
 
-    /** @param ?Closure(?string): void $changed Actual address change, null for a reset or released capacity */
-    public function __construct(private readonly ?Closure $changed = null)
-    {
+    /** Changes to which addresses reserve room, independent of status and diagnosis edits. */
+    private int $reservationRevision = 0;
+
+    /** @var array<string, int> Last change to a host's set of live reservations */
+    private array $hostReservationRevisions = [];
+
+    private int $reservationChanges = 0;
+
+    /** @var array<string, int> Number of changes on a host, usable to subtract excluded hosts from a decision */
+    private array $hostReservationChanges = [];
+
+    /**
+     * @param ?Closure(?string, ?PlacementRecord=): void $changed Address, or null for a reset or release with its former reservation
+     * @param ?Closure(string): bool $ranksReservations Whether reservations on this host affect a new destination decision
+     * @param ?PeerCleanup $release Master cleanup owner for abandoned walks
+     */
+    public function __construct(
+        private readonly ?Closure $changed = null,
+        private readonly ?Closure $ranksReservations = null,
+        private readonly ?PeerCleanup $release = null,
+    ) {
+        $this->addresses = new PlacementAddressIndex($release);
     }
 
     /**
@@ -55,10 +81,12 @@ final class PlacementRegistry
             $this->capacityReleaseRevision++;
         }
         $this->records[$id] = $record;
+        $this->addresses->put($id);
         $this->revision++;
+        $this->noteReservationChange($old, $record);
         ($this->changed)?->__invoke($id);
         if ($capacityReleased) {
-            ($this->changed)?->__invoke(null);
+            ($this->changed)?->__invoke(null, $old);
         }
     }
 
@@ -82,6 +110,7 @@ final class PlacementRegistry
         }
         if ($replacement === null) {
             unset($this->records[$id]);
+            $this->addresses->forget($id);
         } else {
             $this->records[$id] = $replacement;
         }
@@ -89,9 +118,10 @@ final class PlacementRegistry
             $this->capacityReleaseRevision++;
         }
         $this->revision++;
+        $this->noteReservationChange($order, $replacement);
         ($this->changed)?->__invoke($id);
         if ($reservationLost) {
-            ($this->changed)?->__invoke(null);
+            ($this->changed)?->__invoke(null, $order);
         }
     }
 
@@ -111,10 +141,12 @@ final class PlacementRegistry
             $this->capacityReleaseRevision++;
         }
         unset($this->records[$agentId]);
+        $this->addresses->forget($agentId);
         $this->revision++;
+        $this->noteReservationChange($old, null);
         ($this->changed)?->__invoke($agentId);
         if ($capacityReleased) {
-            ($this->changed)?->__invoke(null);
+            ($this->changed)?->__invoke(null, $old);
         }
     }
 
@@ -127,6 +159,44 @@ final class PlacementRegistry
     public function get(string $agentId): ?PlacementRecord
     {
         return $this->records[$agentId] ?? null;
+    }
+
+    /**
+     * @param ?string $host Read only live reservations of this host, or all records in registry order
+     * @return Generator<int, ?PlacementRecord> Live records at the positions admitted to the walk
+     */
+    public function walk(?string $host = null): Generator
+    {
+        $addresses = $this->addresses;
+        $index = $host === null ? $addresses : ($this->reservations[$host] ?? null);
+        $walk = $index?->addresses();
+        return (function () use ($addresses, $walk, $host): Generator {
+            if ($walk === null) {
+                return;
+            }
+            foreach ($walk as $id) {
+                if ($this->addresses !== $addresses) {
+                    return;
+                }
+                $record = $id === null ? null : $this->get($id);
+                yield $host === null || $record?->nodeId === $host ? $record : null;
+            }
+        })();
+    }
+
+    /**
+     * @param string $address Record in the leader registry
+     * @return ?int Insertion position in the ordinary candidate walk
+     */
+    public function position(string $address): ?int
+    {
+        return $this->addresses->position($address);
+    }
+
+    /** @return array<string, PlacementRecord> Current map in registry order */
+    public function byAddress(): array
+    {
+        return $this->records;
     }
 
     /**
@@ -154,9 +224,68 @@ final class PlacementRegistry
                 break;
             }
         }
-        $this->records = [];
+        $this->records = $this->reservations = [];
+        $this->addresses = new PlacementAddressIndex($this->release);
         $this->revision++;
+        $this->reservationRevision++;
+        $this->hostReservationRevisions = [];
+        ++$this->reservationChanges;
         ($this->changed)?->__invoke(null);
+    }
+
+    /**
+     * @param ?string $nodeId One host to check, or null for the full selection basis
+     * @return int Revision of the live reservation set at that scope
+     */
+    public function reservationRevision(?string $nodeId = null): int
+    {
+        return $nodeId === null ? $this->reservationRevision : ($this->hostReservationRevisions[$nodeId] ?? 0);
+    }
+
+    /**
+     * @param ?PlacementRecord $previous Reservation before the registry change
+     * @param ?PlacementRecord $replacement Reservation after the registry change
+     */
+    private function noteReservationChange(?PlacementRecord $previous, ?PlacementRecord $replacement): void
+    {
+        $from = $previous?->state->hostsAgent() ? $previous->nodeId : null;
+        $to = $replacement?->state->hostsAgent() ? $replacement->nodeId : null;
+        if ($from === $to) {
+            return;
+        }
+        ++$this->reservationRevision;
+        if ($from !== null) {
+            $this->reservations[$from]->forget($previous->agentId());
+            if ($this->reservations[$from]->isEmpty()) {
+                unset($this->reservations[$from]);
+            }
+            $this->hostReservationRevisions[$from] = $this->reservationRevision;
+            $this->noteHostReservationChange($from);
+        }
+        if ($to !== null) {
+            $this->reservations[$to] ??= new PlacementAddressIndex($this->release);
+            $this->reservations[$to]->put($replacement->agentId());
+            $this->hostReservationRevisions[$to] = $this->reservationRevision;
+            $this->noteHostReservationChange($to);
+        }
+    }
+
+    /**
+     * @param ?string $nodeId Count changes to this host, or across all hosts
+     * @return int Monotonic count of changes that could affect the ranking at the time they were made
+     */
+    public function reservationChanges(?string $nodeId = null): int
+    {
+        return $nodeId === null ? $this->reservationChanges : ($this->hostReservationChanges[$nodeId] ?? 0);
+    }
+
+    /** @param string $nodeId Host whose live set changed */
+    private function noteHostReservationChange(string $nodeId): void
+    {
+        if ($this->ranksReservations === null || ($this->ranksReservations)($nodeId)) {
+            ++$this->reservationChanges;
+            $this->hostReservationChanges[$nodeId] = ($this->hostReservationChanges[$nodeId] ?? 0) + 1;
+        }
     }
 
     /** @return int Revision of this leader-side view */

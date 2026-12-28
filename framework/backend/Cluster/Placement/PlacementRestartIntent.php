@@ -13,8 +13,12 @@ final readonly class PlacementRestartIntent
      * @param ?Closure(?string, ?string): void $reply Completion for the original operator, when supplied; a planned move
      *     reads its own end out of it
      * @param ?Closure(MoveEnd): void $ended Caller of a planned move, told once how it ended; null for any other restart
+     * @param ?NodeDrainMove $drain Evidence retained across the picks and the narrow return of a drain move
      */
-    public function __construct(public ?Closure $reply, public ?Closure $ended = null)
-    {
+    public function __construct(
+        public ?Closure $reply,
+        public ?Closure $ended = null,
+        public ?NodeDrainMove $drain = null,
+    ) {
     }
 }

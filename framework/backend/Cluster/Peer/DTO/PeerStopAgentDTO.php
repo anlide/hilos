@@ -8,8 +8,10 @@ use Hilos\Cluster\Exception\PeerTransportException;
 use Hilos\Cluster\Peer\PeerFrameDelivery;
 use Hilos\Cluster\Peer\PeerLane;
 use Hilos\Cluster\Peer\PeerOrderGroup;
+use Hilos\Cluster\Placement\NodeDrainStopCondition;
 use Hilos\Cluster\Placement\PlacementId;
 use Hilos\Cluster\Placement\PlacementRecord;
+use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\Socket\DeliveryClass;
 
 /**
@@ -20,6 +22,7 @@ use Hilos\Socket\DeliveryClass;
  * rebalance is a stop followed by a place; the rebalance policy itself is HIL-182 / HIL-183.
  * A planned stop is the one the host may refuse as busy, while the agent's worker has a long
  * operation declared; every other stop is carried out whatever the worker does.
+ * A drain source Stop also requires the moving record that authorized it.
  */
 final class PeerStopAgentDTO extends PeerDTO
 {
@@ -41,6 +44,9 @@ final class PeerStopAgentDTO extends PeerDTO
     /** @var string Payload key: the mark of a planned stop, present only on one */
     public const string FIELD_PLANNED = 'planned';
 
+    /** @var string Payload key: the moving record confirmed by a drain source */
+    public const string FIELD_DRAIN = 'drain';
+
     /**
      * @param string $agentType Agent type to stop
      * @param ?string $agentIndex Agent index, or null for a singleton agent
@@ -48,6 +54,7 @@ final class PeerStopAgentDTO extends PeerDTO
      * @param string $stopId Correlation of this logical stop
      * @param ?PlacementId $placementId Assignment to stop, absent for an ordinary agent
      * @param bool $planned Whether the host refuses the stop while the agent's worker is busy
+     * @param ?NodeDrainStopCondition $drain Confirmed coordinates for the source Stop of a drain
      */
     public function __construct(
         public readonly string $agentType,
@@ -56,6 +63,7 @@ final class PeerStopAgentDTO extends PeerDTO
         public readonly string $stopId,
         public readonly ?PlacementId $placementId = null,
         public readonly bool $planned = false,
+        public readonly ?NodeDrainStopCondition $drain = null,
     ) {
     }
 
@@ -102,7 +110,12 @@ final class PeerStopAgentDTO extends PeerDTO
             self::FIELD_AUTHORITY_TERM => $this->authorityTerm,
             self::FIELD_STOP_ID => $this->stopId,
         ] + ($this->placementId === null ? [] : [self::FIELD_PLACEMENT_ID => $this->placementId->toArray()])
-            + ($this->planned ? [self::FIELD_PLANNED => true] : []);
+            + ($this->planned ? [self::FIELD_PLANNED => true] : [])
+            + ($this->drain === null ? [] : [self::FIELD_DRAIN => [
+                PeerNodeDrainDTO::FIELD_START => $this->drain->start,
+                PeerNodeDrainDTO::FIELD_REVISION => $this->drain->revision,
+                PeerNodeDrainDTO::FIELD_VERSION => $this->drain->version,
+            ]]);
     }
 
     /**
@@ -110,7 +123,7 @@ final class PeerStopAgentDTO extends PeerDTO
      *
      * @param array<string, mixed> $data Frame payload
      * @return static Restored frame
-     * @throws PeerTransportException When the agent address, authority, correlation or planned mark is malformed
+     * @throws PeerTransportException When the address, authority, correlation, planned mark or drain condition is malformed
      */
     public static function fromArray(array $data): static
     {
@@ -127,13 +140,35 @@ final class PeerStopAgentDTO extends PeerDTO
             }
         }
 
+        $placementId = array_key_exists(self::FIELD_PLACEMENT_ID, $data) ? PlacementId::fromWire($data[self::FIELD_PLACEMENT_ID]) : null;
+        $drain = null;
+        if (array_key_exists(self::FIELD_DRAIN, $data)) {
+            if (!$planned || $placementId === null) {
+                throw new PeerTransportException('A drain Stop requires a planned stop of an exact placement');
+            }
+            try {
+                $fields = self::requireArray($data, self::FIELD_DRAIN);
+                if (count($fields) !== 3) {
+                    throw new PeerTransportException('Invalid drain Stop condition fields');
+                }
+                $drain = new NodeDrainStopCondition(
+                    self::requireString($fields, PeerNodeDrainDTO::FIELD_START),
+                    self::requireInt($fields, PeerNodeDrainDTO::FIELD_REVISION),
+                    self::requireInt($fields, PeerNodeDrainDTO::FIELD_VERSION),
+                );
+            } catch (InvalidFormatException $failure) {
+                throw new PeerTransportException('Malformed drain Stop condition', previous: $failure);
+            }
+        }
+
         return new static(
             $agentType,
             PeerPlacedAgentEntry::readAgentIndex($data[self::FIELD_AGENT_INDEX] ?? null),
             self::readAuthorityTerm($data),
             self::readCorrelationId($data, self::FIELD_STOP_ID),
-            array_key_exists(self::FIELD_PLACEMENT_ID, $data) ? PlacementId::fromWire($data[self::FIELD_PLACEMENT_ID]) : null,
+            $placementId,
             $planned,
+            $drain,
         );
     }
 }

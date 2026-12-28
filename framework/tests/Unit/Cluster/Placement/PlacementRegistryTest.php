@@ -4,12 +4,17 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Unit\Cluster\Placement;
 
+use Hilos\Cluster\Peer\PeerCleanup;
+use Hilos\Cluster\Placement\HostedPlacementBasis;
 use Hilos\Cluster\Placement\PlacementId;
 use Hilos\Cluster\Placement\PlacementRecord;
 use Hilos\Cluster\Placement\PlacementRefusal;
 use Hilos\Cluster\Placement\PlacementRegistry;
 use Hilos\Cluster\Placement\PlacementState;
+use PHPUnit\Framework\Attributes\TestWith;
 use PHPUnit\Framework\TestCase;
+use ReflectionProperty;
+use WeakReference;
 
 /**
  * Unit tests for the leader's placement view and its revision (HIL-447): a record replaces the one
@@ -36,6 +41,229 @@ final class PlacementRegistryTest extends TestCase
         $registry->clear();
         $registry->clear();
         self::assertSame(['worker:7', 'worker:7', null, 'worker:7', null], $facts);
+    }
+
+    public function testAHeldInventoryReadsLiveRecordsThroughItsOriginalTail(): void
+    {
+        $registry = new PlacementRegistry();
+        for ($i = 0; $i < 80; ++$i) {
+            $registry->put(new PlacementRecord('worker', (string)$i, 'host', PlacementState::Placing));
+        }
+        $walk = $registry->walk();
+        self::assertSame('worker:0', $walk->current()->agentId());
+        $registry->forget('worker:1');
+        $registry->put(new PlacementRecord('worker', '1', 'other', PlacementState::Started));
+        $registry->put(new PlacementRecord('worker', '2', 'other', PlacementState::Started));
+        $registry->put(new PlacementRecord('worker', '80', 'host', PlacementState::Started));
+
+        $removed = [];
+        for ($i = 40; $i < 80; ++$i) {
+            $removed[] = WeakReference::create($registry->get("worker:$i"));
+            $registry->forget("worker:$i");
+        }
+        foreach ($removed as $reference) {
+            self::assertNull($reference->get(), 'The held inventory does not retain the removed registry records');
+        }
+
+        $walk->next();
+        self::assertSame($registry->get('worker:2'), $walk->current());
+        $seen = 1;
+        for (; $walk->valid(); $walk->next()) {
+            self::assertNotContains($walk->current()?->agentId(), ['worker:1', 'worker:80']);
+            ++$seen;
+        }
+        self::assertSame(39, $seen);
+
+        $held = $registry->walk('host');
+        $held->current();
+        $registry->clear();
+        $registry->put(new PlacementRecord('worker', '0', 'host', PlacementState::Started));
+        $held->next();
+        self::assertFalse($held->valid(), 'The next generation cannot inherit the old positions');
+        self::assertSame([$registry->get('worker:0')], iterator_to_array($registry->walk('host')));
+    }
+
+    public function testDroppingAWalkDoesNotReleaseItsRemovedTailOnTheCallerStack(): void
+    {
+        $cleanup = new PeerCleanup();
+        $registry = new PlacementRegistry(release: $cleanup);
+        for ($i = 0; $i < 160; ++$i) {
+            $registry->put(new PlacementRecord('worker', (string)$i, 'host', PlacementState::Started));
+        }
+        $index = new ReflectionProperty($registry, 'addresses')->getValue($registry);
+        $positions = array_map(WeakReference::create(...), new ReflectionProperty($index, 'positions')->getValue($index));
+        $walk = $registry->walk();
+        $continuing = $registry->walk();
+        self::assertSame('worker:0', $walk->current()->agentId());
+        self::assertSame('worker:0', $continuing->current()->agentId());
+        for ($i = 0; $i < 159; ++$i) {
+            $registry->forget("worker:$i");
+        }
+        $registry->put(new PlacementRecord('worker', '1', 'host', PlacementState::Started));
+        self::assertNull($registry->get('worker:0'));
+        self::assertNotNull($positions['worker:0']->get());
+        self::assertNotNull($positions['worker:158']->get());
+        unset($walk);
+
+        $visited = 1;
+        $remaining = [];
+        for ($continuing->next(); $continuing->valid(); $continuing->next()) {
+            if (($record = $continuing->current()) !== null) {
+                $remaining[] = $record->agentId();
+            }
+            ++$visited;
+        }
+        self::assertSame(160, $visited);
+        self::assertSame(['worker:159'], $remaining);
+        $live = static fn (): int => count(array_filter($positions, static fn (WeakReference $ref): bool => $ref->get() !== null));
+        self::assertSame(160, $live(), 'The abandoned walk gave disposal to the peer cleanup owner');
+        self::assertTrue($cleanup->hasPending());
+        $cleanup->advance();
+        self::assertSame(160 - PeerCleanup::STEPS_PER_TURN, $live());
+        $cleanup->advance();
+        $cleanup->advance();
+        self::assertSame(1, $live());
+        self::assertFalse($cleanup->hasPending());
+    }
+
+    /** @param bool $readAhead Whether the live proof consumes the later facts before cleanup runs */
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function testParkedHolderProofReleasesOnlyItsSurrenderedPrefix(bool $readAhead): void
+    {
+        $cleanup = new PeerCleanup();
+        $basis = new HostedPlacementBasis($cleanup);
+        $journal = new ReflectionProperty($basis, 'holderJournal');
+        $waiting = $basis->beginDrainProof('plain', false);
+        $prefix = [WeakReference::create($journal->getValue($basis)->tail)];
+        for ($i = 1; $i < PeerCleanup::STEPS_PER_TURN; ++$i) {
+            $basis->noteHolderChange($i % 2 === 0 ? 'quiet' : 'quiet-other');
+            $prefix[] = WeakReference::create($journal->getValue($basis)->tail);
+        }
+        $continuing = $basis->beginDrainProof('worker:7', false);
+        $basis->noteAddressEvidence('plain', 'former');
+        self::assertSame('former', $waiting->nextHost());
+        $basis->parkDrainProof($waiting);
+        self::assertTrue($waiting->isParked());
+        self::assertTrue($cleanup->hasPending());
+        $originalRelease = WeakReference::create(new ReflectionProperty($cleanup, 'work')->getValue($cleanup)->bottom());
+
+        // The newest prefix position gets a newer fact before any new position is appended.
+        $basis->noteHolderChange('quiet-other');
+        self::assertSame($prefix[array_key_last($prefix)]->get(), $journal->getValue($basis)->tail);
+        $expected = ['quiet-other'];
+        $suffix = [];
+        for ($i = 0; $i < 2 * PeerCleanup::STEPS_PER_TURN; ++$i) {
+            $expected[] = $i % 2 === 0 ? 'quiet' : 'quiet-other';
+            $basis->noteHolderChange($expected[array_key_last($expected)]);
+            $suffix[] = WeakReference::create($journal->getValue($basis)->tail);
+        }
+        $live = static fn (array $refs): int => count(array_filter($refs, static fn (WeakReference $ref): bool => $ref->get() !== null));
+        $read = static function () use ($continuing, $expected): void {
+            $facts = [];
+            for ($i = 0; $i < count($expected); ++$i) {
+                $facts[] = $continuing->nextHost();
+            }
+            self::assertSame($expected, $facts);
+            self::assertNull($continuing->nextHost());
+            self::assertTrue($continuing->isClear());
+        };
+
+        if ($readAhead) {
+            $read();
+        }
+        self::assertSame(PeerCleanup::STEPS_PER_TURN, $live($prefix));
+        self::assertSame(count($suffix), $live($suffix));
+        $cleanup->advance();
+        self::assertSame($readAhead ? 0 : 1, $live($prefix));
+        self::assertSame(count($suffix), $live($suffix));
+        self::assertNull($originalRelease->get(), 'Later work uses a separate continuation');
+        if ($readAhead) {
+            self::assertTrue($cleanup->hasPending());
+            $cleanup->advance();
+            self::assertSame(count($suffix) - PeerCleanup::STEPS_PER_TURN, $live($suffix));
+            $cleanup->advance();
+        } else {
+            self::assertFalse($cleanup->hasPending(), 'The retired reader cannot spend another turn on later changes');
+            $read();
+        }
+        self::assertSame(0, $live($prefix));
+        self::assertSame(1, $live($suffix));
+        self::assertFalse($cleanup->hasPending());
+    }
+
+    public function testTheLastHolderReaderReleasesAnOldJournalAfterTheBasisIsGone(): void
+    {
+        $cleanup = new PeerCleanup();
+        $basis = new HostedPlacementBasis($cleanup);
+        $journal = new ReflectionProperty($basis, 'holderJournal');
+        $parked = $basis->beginDrainProof('plain', false);
+        $continuing = $basis->beginDrainProof('worker:7', false);
+        $old = [WeakReference::create($journal->getValue($basis)->tail)];
+        for ($i = 0; $i < PeerCleanup::STEPS_PER_TURN; ++$i) {
+            $basis->noteHolderChange($i % 2 === 0 ? 'quiet' : 'quiet-other');
+            $old[] = WeakReference::create($journal->getValue($basis)->tail);
+        }
+        $basis->parkDrainProof($parked);
+        self::assertFalse($cleanup->hasPending(), 'The continuing reader still owns the original path');
+        $owner = WeakReference::create($basis);
+        unset($basis, $parked);
+        self::assertNull($owner->get());
+        self::assertSame('quiet', $continuing->nextHost());
+        self::assertNull($old[0]->get());
+        unset($continuing);
+        self::assertTrue($cleanup->hasPending());
+        self::assertNotNull($old[array_key_last($old)]->get());
+        $cleanup->advance();
+        foreach ($old as $position) {
+            self::assertNull($position->get());
+        }
+        self::assertFalse($cleanup->hasPending());
+    }
+
+    public function testWakingAHeldProofKeepsItsPrefixOnlyInTheCheckedRevision(): void
+    {
+        $cleanup = new PeerCleanup();
+        $basis = new HostedPlacementBasis($cleanup);
+        $basis->rememberHost('former');
+        $basis->rememberHost('quiet');
+        $proof = $basis->beginDrainProof('plain', false);
+        $journal = new ReflectionProperty($basis, 'holderJournal');
+        $first = WeakReference::create($journal->getValue($basis)->tail);
+        self::assertSame('former', $proof->nextHost());
+        $basis->parkDrainProof($proof);
+        $basis->parkDrainProof($proof);
+        self::assertNull($first->get());
+        $basis->resumeDrainProof($proof);
+        $basis->resumeDrainProof($proof);
+        self::assertSame('quiet', $proof->nextHost());
+        $basis->noteHolderChange('quiet');
+        self::assertSame('quiet', $proof->nextHost());
+        $basis->noteHolderChange('quiet');
+        $basis->parkDrainProof($proof);
+        self::assertNull($journal->getValue($basis)->tail);
+        $basis->resumeDrainProof($proof);
+        self::assertSame('former', $proof->nextHost(), 'An unread version of the same tail invalidates the prefix');
+
+        $basis->parkDrainProof($proof);
+        $basis->rememberHost('new');
+        $basis->resumeDrainProof($proof);
+        self::assertSame(['former', 'quiet', 'new', null], [
+            $proof->nextHost(), $proof->nextHost(), $proof->nextHost(), $proof->nextHost(),
+        ]);
+        self::assertTrue($proof->isClear());
+
+        $basis->noteHolderChange('former');
+        $oldTail = WeakReference::create($journal->getValue($basis)->tail);
+        $basis->parkDrainProof($proof);
+        self::assertTrue($cleanup->hasPending());
+        $basis->resumeDrainProof($proof);
+        $basis->noteHolderChange('quiet');
+        $cleanup->advance();
+        self::assertNull($oldTail->get());
+        self::assertFalse($cleanup->hasPending());
+        self::assertSame('quiet', $proof->nextHost());
+        self::assertSame('former', $proof->nextHost());
     }
 
     public function testAFailureForAnotherReasonReplacesTheFirst(): void

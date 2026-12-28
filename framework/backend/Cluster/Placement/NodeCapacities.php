@@ -81,6 +81,18 @@ final class NodeCapacities
     }
 
     /**
+     * Compares parsed advertisements by resource amounts and capability presence.
+     *
+     * @param self $other Another advertisement from the same host
+     * @return bool Whether both advertisements describe the same capacities and tags
+     */
+    public function sameAdvertisementAs(self $other): bool
+    {
+        return $this->capacities == $other->capacities
+            && array_fill_keys($this->tags, true) == array_fill_keys($other->tags, true);
+    }
+
+    /**
      * Reports whether the node advertises a boolean capability tag.
      *
      * @param string $tag Capability tag to test

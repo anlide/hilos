@@ -45,6 +45,10 @@ final class PlacementSelection
     /** @var ?Closure(): void Re-enters placement at the demand's guarded entry point */
     public ?Closure $resumeHostedPlacement = null;
 
+    /** Holder evidence retained by this exact built-in drain assignment. */
+    public ?DrainHostedProof $drainHostedProof = null;
+    public ?string $drainHostedTarget = null;
+
     /** Operator move that owns the named and fallback selections. */
     public ?PlacementRestartIntent $restart = null;
 
