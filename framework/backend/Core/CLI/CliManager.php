@@ -101,6 +101,7 @@ use Hilos\Core\CLI\Commands\I18nTestCountryOffCommand;
 use Hilos\Core\CLI\Commands\I18nTestConnectionCountryCommand;
 use Hilos\Core\CLI\Commands\I18nTestCountryOnCommand;
 use Hilos\Core\CLI\Commands\I18nTestCountrySetCommand;
+use Hilos\Core\CLI\Commands\I18nTestCatalogDueCommand;
 use Hilos\Core\CLI\Commands\I18nTestLanguageOnCommand;
 use Hilos\Core\CLI\Commands\I18nTestLanguageOffCommand;
 use Hilos\Core\CLI\Commands\I18nTestLanguageDeleteCommand;
@@ -341,6 +342,7 @@ class CliManager
         $this->commands[CliCommands::I18N_TEST_COUNTRY_ON] = new I18nTestCountryOnCommand();
         $this->commands[CliCommands::I18N_TEST_CONNECTION_COUNTRY] = new I18nTestConnectionCountryCommand();
         $this->commands[CliCommands::I18N_TEST_COUNTRY_SET] = new I18nTestCountrySetCommand();
+        $this->commands[CliCommands::I18N_TEST_CATALOG_DUE] = new I18nTestCatalogDueCommand();
         $this->commands[CliCommands::CONTACTS_TEST_BLOCK_CREATE] = new ContactsTestBlockCreateCommand();
         $this->commands[CliCommands::CONTACTS_TEST_BLOCK_CLEAR] = new ContactsTestBlockClearCommand();
         $this->commands[CliCommands::CONTACTS_TEST_CONTACT_CREATE] = new ContactsTestContactCreateCommand();

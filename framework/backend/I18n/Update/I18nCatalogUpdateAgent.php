@@ -4,10 +4,16 @@ declare(strict_types=1);
 
 namespace Hilos\I18n\Update;
 
+use Hilos\Constants\CliCommands;
 use Hilos\Constants\HilosAgentType;
 use Hilos\Core\Agent\Hilos\AbstractHilosAgent;
+use Hilos\Core\Exception\InvalidArgumentException;
 use Hilos\HilosException;
+use Hilos\I18n\I18nTestCommandConstants;
+use Hilos\Socket\Command\DTO\CommandReplyDTO;
+use Hilos\Socket\Command\DTO\CommandRequestDTO;
 use Hilos\Utils\Helpers\RandomHelper;
+use Hilos\Utils\Helpers\TimeHelper;
 use Throwable;
 
 /**
@@ -22,6 +28,9 @@ use Throwable;
 final class I18nCatalogUpdateAgent extends AbstractHilosAgent
 {
     public const string AGENT_TYPE = HilosAgentType::HILOS_I18N_CATALOG_UPDATE;
+
+    /** The test-only command that brings this agent's due moment to now. */
+    public const array AGENT_COMMANDS = [CliCommands::I18N_TEST_CATALOG_DUE];
 
     /**
      * Random bytes behind the id of one attempt, 32 hex digits.
@@ -78,7 +87,7 @@ final class I18nCatalogUpdateAgent extends AbstractHilosAgent
     }
 
     /**
-     * SCAFFOLD: no production caller yet — the schedule (HIL-2967) and its test command (HIL-2964) read it.
+     * SCAFFOLD: no production caller yet — the schedule (HIL-2967) reads it.
      *
      * @return ?int Moment the next scheduled update is due, epoch milliseconds, or null until one is set
      */
@@ -90,13 +99,53 @@ final class I18nCatalogUpdateAgent extends AbstractHilosAgent
     /**
      * Sets the due moment, whether or not an attempt is under way; reaching the moment starts nothing here.
      *
-     * SCAFFOLD: no production caller yet — the schedule (HIL-2967) and its test command (HIL-2964) move it.
+     * SCAFFOLD: no production caller yet — the schedule (HIL-2967) moves it.
      *
      * @param int $nextDueAt Moment the next scheduled update is due, epoch milliseconds
      */
     public function moveNextDueAt(int $nextDueAt): void
     {
         $this->nextDueAt = $nextDueAt;
+    }
+
+    /**
+     * Answers the test-only command that brings this agent's due moment to now.
+     *
+     * A missing or future moment moves to now. One that has already arrived stays, so a later
+     * call does not postpone it. The attempt under way is left as it is.
+     *
+     * @param CommandRequestDTO $data Command request and its arguments
+     * @param string $source Signal source (unused)
+     * @param string $name Signal name (unused)
+     * @throws InvalidArgumentException When the reply cannot be named
+     */
+    public function onSignalCommand(CommandRequestDTO $data, string $source, string $name): void
+    {
+        if ($data->command !== CliCommands::I18N_TEST_CATALOG_DUE) {
+            $this->replyToCommand(CommandReplyDTO::error($data->correlationId, "Unknown command: {$data->command}"));
+
+            return;
+        }
+
+        if ($data->payload !== []) {
+            $this->replyToCommand(CommandReplyDTO::error(
+                $data->correlationId,
+                CliCommands::I18N_TEST_CATALOG_DUE . ' takes no arguments',
+            ));
+
+            return;
+        }
+
+        $previousDueAt = $this->nextDueAt();
+        $nowMs = TimeHelper::nowMs();
+        if ($previousDueAt === null || $previousDueAt > $nowMs) {
+            $this->moveNextDueAt($nowMs);
+        }
+
+        $this->replyToCommand(CommandReplyDTO::ok($data->correlationId, [
+            I18nTestCommandConstants::FIELD_PREVIOUS_DUE_AT => $previousDueAt,
+            I18nTestCommandConstants::FIELD_NEXT_DUE_AT => $this->nextDueAt(),
+        ]));
     }
 
     /**

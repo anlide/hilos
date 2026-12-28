@@ -10,7 +10,8 @@ use Hilos\Constants\CliCommands;
  * Payload and reply keys of the i18n test commands.
  *
  * {@see CliCommands::I18N_TEST_CONNECTION_COUNTRY} is answered by the sessions library,
- * which looks up a connection's country. The other names are answered by the i18n library.
+ * which looks up a connection's country. {@see CliCommands::I18N_TEST_CATALOG_DUE} is
+ * answered by the catalog update agent. The other names are answered by the i18n library.
  * {@see self::FIELD_DEFAULT_LOCALE} is a key of {@see CliCommands::I18N_TEST_COUNTRY_SET}.
  */
 final class I18nTestCommandConstants
@@ -29,6 +30,12 @@ final class I18nTestCommandConstants
 
     /** @var string Request and reply key of test:i18n:country:set: the default locale, null when none */
     public const string FIELD_DEFAULT_LOCALE = 'defaultLocale';
+
+    /** @var string Reply key of test:i18n:catalog:due: the due moment before the command, epoch milliseconds, or null */
+    public const string FIELD_PREVIOUS_DUE_AT = 'previousDueAt';
+
+    /** @var string Reply key of test:i18n:catalog:due: the due moment after the command, epoch milliseconds */
+    public const string FIELD_NEXT_DUE_AT = 'nextDueAt';
 
     public const string FIELD_ID = 'id';
     public const string FIELD_NATIVE_NAME = 'nativeName';

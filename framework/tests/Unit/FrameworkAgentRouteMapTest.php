@@ -243,6 +243,7 @@ use Hilos\Files\Upload\DTO\UploadOwnerCheckSignalData;
 use Hilos\Files\Upload\DTO\UploadPublishSignalData;
 use Hilos\Files\Upload\UploadsAgent;
 use Hilos\I18n\Library\I18nLibraryAgent;
+use Hilos\I18n\Update\I18nCatalogUpdateAgent;
 use Hilos\Legal\Export\LegalAcceptancesExportHttp;
 use Hilos\Log\DTO\ClusterLogIndexPortionSignalData;
 use Hilos\Log\DTO\LogsFollowStartSignalData;
@@ -898,6 +899,11 @@ final class FrameworkAgentRouteMapTest extends TestCase
                 CliCommands::I18N_TEST_COUNTRY_NAMES_CLEAR => [],
                 CliCommands::I18N_TEST_EXAMPLE_INSTALL => [],
                 CliCommands::I18N_TEST_EXAMPLE_CLEAR => [],
+            ],
+        ],
+        I18nCatalogUpdateAgent::class => [
+            'commands' => [
+                CliCommands::I18N_TEST_CATALOG_DUE => [],
             ],
         ],
         LogAggregatorAgent::class => [

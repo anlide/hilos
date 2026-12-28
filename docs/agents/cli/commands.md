@@ -265,6 +265,28 @@ to run unless `APP_ENV` is non-production (same guard as `Seed::isProduction`). 
 is the marker: a reader sees `extends TestOnlyCommand` and knows the command must never run
 on prod. Subclasses implement `run()`.
 
+### Catalog update due moment
+
+| Command | Site | Description |
+|---|---|---|
+| `test:i18n:catalog:due` | `daemon` | Bring the catalog update agent's due moment to now |
+
+```text
+test:i18n:catalog:due
+```
+
+The command takes no arguments or options. It is available in `test`, `dev` and
+`local`. The CLI sends an empty request to the catalog update agent and prints
+the reply; it does not start an update. Success prints one JSON line:
+`{"previousDueAt":null,"nextDueAt":1761899999000}`. Both values are epoch
+milliseconds. `previousDueAt` is the due moment before the command, or `null`
+when none was set. `nextDueAt` is the due moment after the command. A missing
+or future moment moves to now; one that has already arrived stays, so a later
+call returns both moments equal to that same `nextDueAt` while the due moment
+stays. An extra argument prints `Usage: test:i18n:catalog:due` and
+exits 2. A refused environment, a missing owner, a dropped or timed-out reply,
+or an invalid success reply exits 1. Missing channel configuration exits 3.
+
 **The socket refuses a test-only command too, and a handler must not repeat it** (HIL-566).
 The CLI class guards the CLI process, but a stray caller does not use the CLI: the command
 socket authenticates nobody and the routes exist in every project. So `CommandClient` asks
@@ -897,6 +919,8 @@ Daemon node report and a cron rule's run have theirs in
 [Daemon node report and cron firing commands](#daemon-node-report-and-cron-firing-commands).
 The change log journal's months have theirs in
 [Change log aging command](#change-log-aging-command).
+The catalog update agent's due moment has its own in
+[Catalog update due moment](#catalog-update-due-moment).
 Running a rule once is not a time machine: `test:cron:fire` serves every cron rule, yet it runs
 the one rule now by its ordinary path without changing its expression. A reported `nextRunAt`
 is calculated from that expression at the report time and may advance as time passes without a
@@ -1005,6 +1029,8 @@ then the personal owner removes later rows; the library checks the result before
 the agent that answers them, so the CLI process itself has nothing to read or write),
 `test:i18n:connection-country <country|none>` (the sessions library answers it and holds the
 substitute in the country lookup object, so the CLI process itself has nothing to read or write),
+`test:i18n:catalog:due` (the catalog update agent answers it and holds the due moment,
+so the CLI process itself has nothing to read or write),
 `test:connection:liveness` (the master answers it out of memory, from the browser sockets
 it holds, and the flag it may cause is written by the owner of the connections collection,
 so the CLI process has nothing to read or write either — HIL-1860),

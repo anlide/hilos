@@ -484,6 +484,14 @@ final class CliCommands
     /** Channel-only teardown of the i18n example by the codes its install replied; never exposed by a terminal command. */
     public const string I18N_TEST_EXAMPLE_CLEAR = 'test:i18n:example:clear';
 
+    /**
+     * Bring the catalog update agent's due moment to now (test-only).
+     *
+     * The catalog update agent holds that moment and answers this command. A missing or future
+     * moment moves to now; one that has already arrived stays.
+     */
+    public const string I18N_TEST_CATALOG_DUE = 'test:i18n:catalog:due';
+
     /** Create a contact block fixture through the live contacts library (test-only). */
     public const string CONTACTS_TEST_BLOCK_CREATE = 'test:contacts:block:create';
 
