@@ -494,6 +494,17 @@ abstract class Hilos implements TruthSourceOwner
      */
     private static string $appClass = self::class;
 
+    /**
+     * Assembled interface texts, kept per facade class.
+     *
+     * They follow from declarations in code alone, so the answer holds for the whole life of the process
+     * and has no writer to hear from: that is why it stands here and not in {@see Hilos::$rt}. Keyed
+     * by the facade because topology validation asks for a named one, which need not be the running one.
+     *
+     * @var array<class-string<Hilos>, TranslationCatalog> Catalogs of the facades that declare the feature
+     */
+    private static array $translationCatalogs = [];
+
     /** @var ?EnvAccessor Catalog-backed environment accessor */
     public static ?EnvAccessor $env = null;
 
@@ -905,7 +916,7 @@ abstract class Hilos implements TruthSourceOwner
     }
 
     /**
-     * SCAFFOLD: no production caller yet; reading a text by its key asks for the catalog first (HIL-110).
+     * SCAFFOLD: no production caller yet; reading in the language of a connection asks for the catalog first (HIL-2989).
      *
      * @return TranslationCatalog|null Running project's interface texts, or null without {@see HilosFeature::I18N}
      * @throws TranslationCatalogException When the project's catalog provider cannot be read
@@ -917,7 +928,9 @@ abstract class Hilos implements TruthSourceOwner
     }
 
     /**
-     * Assembles the framework's texts with those of the named facade, asking no provider without the feature.
+     * Joins the framework's texts with those of the named facade, asking no provider without the feature.
+     *
+     * A catalog is assembled once per facade; one that was refused is not kept and is asked again.
      *
      * @param class-string<Hilos> $hilosClass Facade whose declarations are being read
      * @return TranslationCatalog|null Texts of both sources, or null when the facade does not declare {@see HilosFeature::I18N}
@@ -932,7 +945,7 @@ abstract class Hilos implements TruthSourceOwner
 
         $provider = $hilosClass::TRANSLATION_CATALOG;
 
-        return TranslationCatalog::fromDeclarations(
+        return self::$translationCatalogs[$hilosClass] ??= TranslationCatalog::fromDeclarations(
             HilosTranslationCatalog::getCatalog(),
             $provider === null ? [] : self::projectTranslations($provider),
         );

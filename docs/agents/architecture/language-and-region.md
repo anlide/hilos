@@ -385,7 +385,7 @@ and a string never meet.
 
 1. For **each declared key**, take the first complete set in the active
    language, falling back to the default language. When neither has one, there
-   is no winner; show the key itself (not in the code yet — HIL-110).
+   is no winner; show the key itself.
 2. Within each language try **project variant → project base → framework
    variant → framework base**, skipping variants without a matching tag.
    The fallback to the default language tries its base tag alone.
@@ -393,8 +393,9 @@ and a string never meet.
    set even when it contains the form needed now.
 
 [`TranslationResolver`](../../../framework/backend/I18n/Translation/TranslationResolver.php)
-applies them to one page, word or string. No screen shows its choice today;
-reading a text by its key calls it first (not in the code yet — HIL-110).
+applies them to one page, word or string, and
+[`TranslationReader`](../../../framework/backend/I18n/Translation/TranslationReader.php)
+asks it for a word or a string by key. No screen shows its choice today.
 A set is complete when no field it needs is absent or blank: a word needs its
 heading and every plural form of the set's own tag, a counted phrase every
 such form, a simple string its text, a page only its heading. The result keeps
@@ -411,7 +412,7 @@ each row. All are complete unless a gap is shown.
 | Project `en`, framework `ru-RU` and `ru` | Framework `ru-RU` wins over its base while project `en` waits for fallback |
 | Project `ru` has `Активны {count} сессии` for 2 but no form for 5. Framework `ru` has all forms | Framework `ru` supplies the entire phrase even for 2 because the project set is incomplete |
 | Only project `en` and framework `en` | Project `en` wins after both sources miss Russian |
-| Neither language has a complete translation of the declared key `sessions` | No winner because both searches failed. Show `sessions` verbatim (not in the code yet — HIL-110) |
+| Neither language has a complete translation of the declared key `sessions` | No winner because both searches failed. Show `sessions` verbatim |
 
 With `HilosFeature::I18N`, startup checks that the declarations are well
 formed and agree, not how complete the translation is. Without the feature
@@ -422,6 +423,9 @@ provider.
   be read, refuses the start. Topology validation lists it with its other
   errors, naming `TRANSLATION_CATALOG`, the source (`framework` or `project`)
   and the place.
+- A text that loses a declared name, uses an undeclared one or leaves a `[[:`
+  unclosed refuses the start too. Each plural form is checked on its own, for
+  the counted name as well; a blank text is a gap and is not checked.
 - Give a new group a `purpose`, a note for the translator. A project adding
   to a framework group may leave it out; each source keeps its own note, and
   the two are not compared.
@@ -468,32 +472,45 @@ in the examples on this page stands in its place.
 
 Ship the same CLDR rules for integer counts in PHP and the browser, with no
 separate forms for fractions or millions.
-Choose the form by the **winning tag**, including a regional or fallback tag
-(not in the code yet — HIL-110).
+Choose the form by the **winning tag**, including a regional or fallback tag.
 
 | Input and complete set | Form or text |
 |---|---|
 | 0, framework `pt-BR` variant | Same form as 1 |
 | 0, framework `pt-PT` variant | Same form as 2 |
-| Same count, winning tag changes from `pt-BR` to `pt-PT` | `0 sessão` → `0 sessões` (not in the code yet — HIL-110) |
-| Russian reader, 21, fallback to project `en` | `21 sessions` by English rules (not in the code yet — HIL-110) |
-| Framework `ru` word in a heading or before a count | Heading form in both `Сессии` and `Сессии (2)` (not in the code yet — HIL-110) |
-| Same word for one item without a number | Form for 1, `сессия` (not in the code yet — HIL-110) |
-| Same word after the count in a cell | `0 сессий`, `1 сессия`, `2 сессии`, `5 сессий`, `21 сессия` (not in the code yet — HIL-110) |
+| Same count, winning tag changes from `pt-BR` to `pt-PT` | `0 sessão` → `0 sessões` |
+| Russian reader, 21, fallback to project `en` | `21 sessions` by English rules |
+| Framework `ru` word in a heading or before a count | Heading form in both `Сессии` and `Сессии (2)` |
+| Same word for one item without a number | Form for 1, `сессия` |
+| Same word after the count in a cell | `0 сессий`, `1 сессия`, `2 сессии`, `5 сессий`, `21 сессия` |
 
 - Give a simple string one value and a counted phrase one declared numeric
-  parameter and **complete text for each form** (not in the code yet — HIL-110).
+  parameter and **complete text for each form**.
 - In the row [missing the form for 5](#which-set-wins), the framework `ru`
   phrase for 2 is `Открыты {count} сессии` → `Открыты 2 сессии`, and the one
-  for 5 changes the verb too — `Открыто {count} сессий` → `Открыто 5 сессий`
-  (not in the code yet — HIL-110).
+  for 5 changes the verb too — `Открыто {count} сессий` → `Открыто 5 сессий`.
 - Preserve the declared substitution names in any order and insert values
-  as plain text (not in the code yet — HIL-110).
+  as plain text.
 - For `From {name} to {team}` translated as `Для {team} от {name}`,
-  `name` = `<Ada>` and `team` = `Core` give the literal text `Для Core от <Ada>`
-  (not in the code yet — HIL-110).
+  `name` = `<Ada>` and `team` = `Core` give the literal text `Для Core от <Ada>`.
 - Refuse a translation that drops a declared name such as `{name}` or adds
-  an undeclared one such as `{role}` (not in the code yet — HIL-110).
+  an undeclared one such as `{role}`; [startup](#which-set-wins) does.
+
+`TranslationReader` refuses an address no catalog declares and answers with a
+record for the browser. Without a translation all of it but `key`, `params` and
+`number` is null; a counted phrase has a map of forms as its `text`:
+
+```json
+{"key": "blocked_since", "tag": "ru", "params": ["date"], "number": null, "text": "Заблокирован с [[:date]]"}
+{"key": "session", "tag": "ru", "title": "Сессии", "forms": {"one": "сессия", "few": "сессии", "many": "сессий"}}
+```
+
+Both sides show a record alike, through its own methods in PHP and through
+[`translatedText.ts`](../../../framework/frontend/core/src/language/translatedText.ts)
+in the browser, where no page calls it yet. Pass values as ready text and the
+count apart: `1 234` is shown, 1234 picks the form. Names that differ from
+`params`, a counted phrase without a count and a simple string with one are
+refused, translated or not.
 
 ### From Users To Profile
 

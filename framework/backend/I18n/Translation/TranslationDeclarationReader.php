@@ -8,7 +8,8 @@ namespace Hilos\I18n\Translation;
  * Reads one source's raw declaration into typed records and collects everything wrong with its form.
  *
  * A gap in the translation is not an error: an empty or absent map of texts or strings, a field or
- * a plural form left out, an empty text and an unknown tag are all kept as declared.
+ * a plural form left out, an empty text and an unknown tag are all kept as declared. A text that is
+ * there has to use exactly the names its string declares.
  *
  * @internal Used by TranslationCatalog.
  */
@@ -188,12 +189,19 @@ final class TranslationDeclarationReader
                 ->error(TranslationDeclarationPath::quoted($number) . ' is not one of the declared params.');
         }
 
+        // Against names or a number refused above every text would repeat the same mistake.
+        $names = count($this->errors) === $errorsBefore ? $params : null;
         $texts = [];
         foreach ($this->readMapField($entry, TranslationKey::TEXT, $path) as $tag => $value) {
             $textPath = $path->field(TranslationKey::TEXT)->entry($tag);
             if ($counted) {
-                $texts[$tag] = new TranslationForms($this->readTexts($value, TranslationKey::FORMS, $textPath));
+                $forms = $this->readTexts($value, TranslationKey::FORMS, $textPath);
+                foreach ($forms as $form => $text) {
+                    $this->checkNames($text, $names, $textPath->entry($form));
+                }
+                $texts[$tag] = new TranslationForms($forms);
             } elseif (is_string($value)) {
+                $this->checkNames($value, $names, $textPath);
                 $texts[$tag] = $value;
             } else {
                 $this->errors[] = $textPath->error('must be a string: only a string with a number has plural forms.');
@@ -223,6 +231,22 @@ final class TranslationDeclarationReader
         }
 
         return count($this->errors) === $errorsBefore ? $params : null;
+    }
+
+    /**
+     * A blank text is a gap in the translation and loses nothing.
+     *
+     * @param list<string>|null $names Declared substitution names, or null when the declaration of the string was refused
+     */
+    private function checkNames(string $text, ?array $names, TranslationDeclarationPath $path): void
+    {
+        if ($names === null || trim($text) === '') {
+            return;
+        }
+
+        foreach (TranslationPlaceholders::problems($text, $names) as $problem) {
+            $this->errors[] = $path->error($problem);
+        }
     }
 
     /** @return list<string> Non-empty names from the list; whatever else it holds is reported */

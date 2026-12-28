@@ -448,6 +448,16 @@ export {
   type IntegerForm,
 } from '../language/integerForms.js'
 export {
+  renderTranslatedString,
+  translatedNounForCount,
+  translatedNounHeading,
+  translatedNounSchema,
+  translatedNounSingle,
+  translatedStringSchema,
+  type HilosTranslatedNoun,
+  type HilosTranslatedString,
+} from '../language/translatedText.js'
+export {
   formatHilosLanguageLabel,
   hilosLanguageMenu,
   LANGUAGE_MENU_COPY,

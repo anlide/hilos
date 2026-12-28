@@ -1,0 +1,540 @@
+{
+  "nouns": [
+    {
+      "case": "Russian word has its own form for one, few and many",
+      "framework": {
+        "entities": {
+          "session": {
+            "en": {"title": "Sessions", "one": "session", "other": "sessions"},
+            "ru": {"title": "Сессии", "one": "сессия", "few": "сессии", "many": "сессий"}
+          }
+        }
+      },
+      "project": {},
+      "tags": {"language": "ru", "variant": null, "defaultLanguage": "en"},
+      "address": {"noun": "session"},
+      "sent": {
+        "key": "session",
+        "tag": "ru",
+        "title": "Сессии",
+        "forms": {"one": "сессия", "few": "сессии", "many": "сессий"}
+      },
+      "shown": {
+        "heading": "Сессии",
+        "single": "сессия",
+        "counts": [[0, "сессий"], [1, "сессия"], [2, "сессии"], [5, "сессий"], [21, "сессия"]]
+      }
+    },
+    {
+      "case": "Hebrew word has its own form for two",
+      "framework": {
+        "entities": {
+          "hour": {
+            "en": {"title": "Hours", "one": "hour", "other": "hours"},
+            "he": {"title": "מספר שעות", "one": "שעה", "two": "שעתיים", "other": "שעות"}
+          }
+        }
+      },
+      "project": {},
+      "tags": {"language": "he", "variant": null, "defaultLanguage": "en"},
+      "address": {"noun": "hour"},
+      "sent": {
+        "key": "hour",
+        "tag": "he",
+        "title": "מספר שעות",
+        "forms": {"one": "שעה", "two": "שעתיים", "other": "שעות"}
+      },
+      "shown": {
+        "heading": "מספר שעות",
+        "single": "שעה",
+        "counts": [[0, "שעות"], [1, "שעה"], [2, "שעתיים"], [5, "שעות"]]
+      }
+    },
+    {
+      "case": "Russian reader gets the default English word by English rules",
+      "framework": {
+        "entities": {
+          "session": {
+            "en": {"title": "Sessions", "one": "session", "other": "sessions"},
+            "ru": {"title": "Сессии", "one": "сессия", "few": "сессии"}
+          }
+        }
+      },
+      "project": {},
+      "tags": {"language": "ru", "variant": "ru-RU", "defaultLanguage": "en"},
+      "address": {"noun": "session"},
+      "sent": {
+        "key": "session",
+        "tag": "en",
+        "title": "Sessions",
+        "forms": {"one": "session", "other": "sessions"}
+      },
+      "shown": {
+        "heading": "Sessions",
+        "single": "session",
+        "counts": [[1, "session"], [21, "sessions"]]
+      }
+    },
+    {
+      "case": "zero takes the form of one in Brazilian Portuguese",
+      "framework": {
+        "entities": {
+          "session": {
+            "pt-BR": {"title": "Sessões", "one": "sessão", "other": "sessões"},
+            "pt-PT": {"title": "Sessões", "one": "sessão", "other": "sessões"}
+          }
+        }
+      },
+      "project": {},
+      "tags": {"language": "pt", "variant": "pt-BR", "defaultLanguage": "en"},
+      "address": {"noun": "session"},
+      "sent": {
+        "key": "session",
+        "tag": "pt-BR",
+        "title": "Sessões",
+        "forms": {"one": "sessão", "other": "sessões"}
+      },
+      "shown": {
+        "heading": "Sessões",
+        "single": "sessão",
+        "counts": [[0, "sessão"], [1, "sessão"], [2, "sessões"]]
+      }
+    },
+    {
+      "case": "zero takes the form of two in European Portuguese",
+      "framework": {
+        "entities": {
+          "session": {
+            "pt-BR": {"title": "Sessões", "one": "sessão", "other": "sessões"},
+            "pt-PT": {"title": "Sessões", "one": "sessão", "other": "sessões"}
+          }
+        }
+      },
+      "project": {},
+      "tags": {"language": "pt", "variant": "pt-PT", "defaultLanguage": "en"},
+      "address": {"noun": "session"},
+      "sent": {
+        "key": "session",
+        "tag": "pt-PT",
+        "title": "Sessões",
+        "forms": {"one": "sessão", "other": "sessões"}
+      },
+      "shown": {
+        "heading": "Sessões",
+        "single": "sessão",
+        "counts": [[0, "sessões"], [1, "sessão"], [2, "sessões"]]
+      }
+    },
+    {
+      "case": "word of a language without plural forms has one form for every count",
+      "framework": {
+        "entities": {
+          "session": {
+            "ja": {"title": "セッション一覧", "one": "使わない形", "other": "セッション"}
+          }
+        }
+      },
+      "project": {},
+      "tags": {"language": "ja", "variant": null, "defaultLanguage": "en"},
+      "address": {"noun": "session"},
+      "sent": {
+        "key": "session",
+        "tag": "ja",
+        "title": "セッション一覧",
+        "forms": {"other": "セッション"}
+      },
+      "shown": {
+        "heading": "セッション一覧",
+        "single": "セッション",
+        "counts": [[0, "セッション"], [1, "セッション"], [5, "セッション"]]
+      }
+    },
+    {
+      "case": "word without a translation shows as its key",
+      "framework": {
+        "entities": {
+          "session": {
+            "en": {"title": "Sessions", "one": "session"},
+            "he": {"title": "הפעלות", "one": "הפעלה", "two": "הפעלות", "other": "הפעלות"}
+          }
+        }
+      },
+      "project": {},
+      "tags": {"language": "ru", "variant": null, "defaultLanguage": "en"},
+      "address": {"noun": "session"},
+      "sent": {"key": "session", "tag": null, "title": null, "forms": null},
+      "shown": {
+        "heading": "session",
+        "single": "session",
+        "counts": [[0, "session"], [1, "session"], [5, "session"]]
+      }
+    }
+  ],
+  "strings": [
+    {
+      "case": "Russian phrase is chosen whole by its count",
+      "framework": {
+        "groups": {
+          "layout": {
+            "purpose": "Application shell.",
+            "strings": {
+              "unread_total": {
+                "params": ["count"],
+                "number": "count",
+                "text": {
+                  "en": {"one": "[[:count]] unread message", "other": "[[:count]] unread messages"}
+                }
+              }
+            }
+          }
+        }
+      },
+      "project": {
+        "groups": {
+          "layout": {
+            "strings": {
+              "unread_total": {
+                "params": ["count"],
+                "number": "count",
+                "text": {
+                  "ru": {
+                    "other": "[[:count]] непрочитанного сообщения",
+                    "many": "[[:count]] непрочитанных сообщений",
+                    "few": "[[:count]] непрочитанных сообщения",
+                    "one": "[[:count]] непрочитанное сообщение"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "tags": {"language": "ru", "variant": null, "defaultLanguage": "en"},
+      "address": {"group": "layout", "string": "unread_total"},
+      "sent": {
+        "key": "unread_total",
+        "tag": "ru",
+        "params": ["count"],
+        "number": "count",
+        "text": {
+          "one": "[[:count]] непрочитанное сообщение",
+          "few": "[[:count]] непрочитанных сообщения",
+          "many": "[[:count]] непрочитанных сообщений"
+        }
+      },
+      "shown": [
+        {"values": {"count": "0"}, "count": 0, "text": "0 непрочитанных сообщений"},
+        {"values": {"count": "1"}, "count": 1, "text": "1 непрочитанное сообщение"},
+        {"values": {"count": "2"}, "count": 2, "text": "2 непрочитанных сообщения"},
+        {"values": {"count": "5"}, "count": 5, "text": "5 непрочитанных сообщений"},
+        {"values": {"count": "21"}, "count": 21, "text": "21 непрочитанное сообщение"},
+        {"values": {"count": "1 234"}, "count": 1234, "text": "1 234 непрочитанных сообщения"},
+        {"values": {"count": "99+"}, "count": 120, "text": "99+ непрочитанных сообщений"}
+      ],
+      "refused": [
+        {"values": {"count": "5"}, "count": null, "words": "unread_total: a counted phrase needs a count."},
+        {"values": {}, "count": 5, "words": "unread_total: no value for \"count\"."},
+        {"values": {}, "count": null, "words": "unread_total: no value for \"count\"."},
+        {
+          "values": {"count": "5", "team": "Core"},
+          "count": null,
+          "words": "unread_total: a value for the undeclared \"team\"."
+        }
+      ]
+    },
+    {
+      "case": "Russian reader gets the default English phrase by English rules",
+      "framework": {
+        "groups": {
+          "layout": {
+            "purpose": "Application shell.",
+            "strings": {
+              "unread_total": {
+                "params": ["count"],
+                "number": "count",
+                "text": {
+                  "en": {"one": "[[:count]] unread message", "other": "[[:count]] unread messages"}
+                }
+              }
+            }
+          }
+        }
+      },
+      "project": {},
+      "tags": {"language": "ru", "variant": "ru-RU", "defaultLanguage": "en"},
+      "address": {"group": "layout", "string": "unread_total"},
+      "sent": {
+        "key": "unread_total",
+        "tag": "en",
+        "params": ["count"],
+        "number": "count",
+        "text": {"one": "[[:count]] unread message", "other": "[[:count]] unread messages"}
+      },
+      "shown": [
+        {"values": {"count": "1"}, "count": 1, "text": "1 unread message"},
+        {"values": {"count": "21"}, "count": 21, "text": "21 unread messages"}
+      ],
+      "refused": []
+    },
+    {
+      "case": "page string takes a ready date",
+      "framework": {
+        "pages": {
+          "hilos_users": {
+            "strings": {
+              "blocked_since": {
+                "params": ["date"],
+                "text": {"en": "Blocked since [[:date]]", "ru": "Заблокирован с [[:date]]"}
+              }
+            }
+          }
+        }
+      },
+      "project": {},
+      "tags": {"language": "ru", "variant": null, "defaultLanguage": "en"},
+      "address": {"page": "hilos_users", "string": "blocked_since"},
+      "sent": {
+        "key": "blocked_since",
+        "tag": "ru",
+        "params": ["date"],
+        "number": null,
+        "text": "Заблокирован с [[:date]]"
+      },
+      "shown": [
+        {"values": {"date": "12.05.2026"}, "count": null, "text": "Заблокирован с 12.05.2026"}
+      ],
+      "refused": [
+        {"values": {"date": "12.05.2026"}, "count": 1, "words": "blocked_since: a simple string takes no count."},
+        {"values": {}, "count": 1, "words": "blocked_since: no value for \"date\"."}
+      ]
+    },
+    {
+      "case": "translation puts the names in another order",
+      "framework": {
+        "pages": {
+          "hilos_users": {
+            "strings": {
+              "transfer": {
+                "params": ["name", "team"],
+                "text": {
+                  "en": "From [[:name]] to [[:team]]",
+                  "ru": "Для [[:team]] от [[:name]]"
+                }
+              }
+            }
+          }
+        }
+      },
+      "project": {},
+      "tags": {"language": "ru", "variant": null, "defaultLanguage": "en"},
+      "address": {"page": "hilos_users", "string": "transfer"},
+      "sent": {
+        "key": "transfer",
+        "tag": "ru",
+        "params": ["name", "team"],
+        "number": null,
+        "text": "Для [[:team]] от [[:name]]"
+      },
+      "shown": [
+        {"values": {"name": "<Ada>", "team": "Core"}, "count": null, "text": "Для Core от <Ada>"},
+        {"values": {"team": "[[:name]]", "name": "[[:team]]"}, "count": null, "text": "Для [[:name]] от [[:team]]"},
+        {"values": {"name": "A$$B", "team": "$& $1"}, "count": null, "text": "Для $& $1 от A$$B"},
+        {"values": {"name": "", "team": "Core"}, "count": null, "text": "Для Core от "}
+      ],
+      "refused": [
+        {"values": {"team": "Core"}, "count": null, "words": "transfer: no value for \"name\"."},
+        {"values": {}, "count": null, "words": "transfer: no value for \"name\", \"team\"."},
+        {
+          "values": {"name": "Ada", "team": "Core", "role": "admin"},
+          "count": null,
+          "words": "transfer: a value for the undeclared \"role\"."
+        },
+        {
+          "values": {"name": "Ada", "role": "admin", "crew": "Core"},
+          "count": 2,
+          "words": "transfer: no value for \"team\"; a value for the undeclared \"role\", \"crew\"."
+        }
+      ]
+    },
+    {
+      "case": "repeated name gets its value in every place",
+      "framework": {
+        "groups": {
+          "layout": {
+            "purpose": "Application shell.",
+            "strings": {
+              "welcome": {
+                "params": ["name"],
+                "text": {
+                  "en": "Hello, [[:name]]!",
+                  "ru": "Здравствуйте, [[:name]]! Не [[:name]]? Войдите заново."
+                }
+              }
+            }
+          }
+        }
+      },
+      "project": {},
+      "tags": {"language": "ru", "variant": null, "defaultLanguage": "en"},
+      "address": {"group": "layout", "string": "welcome"},
+      "sent": {
+        "key": "welcome",
+        "tag": "ru",
+        "params": ["name"],
+        "number": null,
+        "text": "Здравствуйте, [[:name]]! Не [[:name]]? Войдите заново."
+      },
+      "shown": [
+        {"values": {"name": "Ада"}, "count": null, "text": "Здравствуйте, Ада! Не Ада? Войдите заново."}
+      ],
+      "refused": []
+    },
+    {
+      "case": "names written as numbers stay names",
+      "framework": {
+        "groups": {
+          "layout": {
+            "purpose": "Application shell.",
+            "strings": {
+              "page_of": {
+                "params": ["1", "2"],
+                "text": {"en": "Page [[:1]] of [[:2]]"}
+              }
+            }
+          }
+        }
+      },
+      "project": {},
+      "tags": {"language": "en", "variant": null, "defaultLanguage": "en"},
+      "address": {"group": "layout", "string": "page_of"},
+      "sent": {
+        "key": "page_of",
+        "tag": "en",
+        "params": ["1", "2"],
+        "number": null,
+        "text": "Page [[:1]] of [[:2]]"
+      },
+      "shown": [
+        {"values": {"1": "3", "2": "10"}, "count": null, "text": "Page 3 of 10"}
+      ],
+      "refused": [
+        {
+          "values": {"1": "3", "3": "10"},
+          "count": null,
+          "words": "page_of: no value for \"2\"; a value for the undeclared \"3\"."
+        }
+      ]
+    },
+    {
+      "case": "string without names takes no values",
+      "framework": {
+        "groups": {
+          "layout": {
+            "purpose": "Application shell.",
+            "strings": {
+              "menu_logout": {"text": {"en": "Sign out"}}
+            }
+          }
+        }
+      },
+      "project": {
+        "groups": {
+          "layout": {
+            "strings": {
+              "menu_logout": {"text": {"en": "Log out"}}
+            }
+          }
+        }
+      },
+      "tags": {"language": "en", "variant": null, "defaultLanguage": "en"},
+      "address": {"group": "layout", "string": "menu_logout"},
+      "sent": {
+        "key": "menu_logout",
+        "tag": "en",
+        "params": [],
+        "number": null,
+        "text": "Log out"
+      },
+      "shown": [
+        {"values": {}, "count": null, "text": "Log out"}
+      ],
+      "refused": [
+        {
+          "values": {"name": "Ada"},
+          "count": null,
+          "words": "menu_logout: a value for the undeclared \"name\"."
+        }
+      ]
+    },
+    {
+      "case": "phrase without a translation shows its key and still judges the values",
+      "framework": {
+        "groups": {
+          "layout": {
+            "purpose": "Application shell.",
+            "strings": {
+              "unread_total": {
+                "params": ["count"],
+                "number": "count",
+                "text": {
+                  "en": {"one": "[[:count]] unread message"},
+                  "ru": {"one": "[[:count]] непрочитанное сообщение", "few": "", "many": " "}
+                }
+              }
+            }
+          }
+        }
+      },
+      "project": {},
+      "tags": {"language": "ru", "variant": null, "defaultLanguage": "en"},
+      "address": {"group": "layout", "string": "unread_total"},
+      "sent": {
+        "key": "unread_total",
+        "tag": null,
+        "params": ["count"],
+        "number": "count",
+        "text": null
+      },
+      "shown": [
+        {"values": {"count": "1"}, "count": 1, "text": "unread_total"},
+        {"values": {"count": "5"}, "count": 5, "text": "unread_total"}
+      ],
+      "refused": [
+        {"values": {}, "count": 5, "words": "unread_total: no value for \"count\"."},
+        {"values": {"count": "5"}, "count": null, "words": "unread_total: a counted phrase needs a count."}
+      ]
+    },
+    {
+      "case": "simple string without a translation shows its key and still judges the values",
+      "framework": {
+        "pages": {
+          "hilos_users": {
+            "strings": {
+              "blocked_since": {
+                "params": ["date"],
+                "text": {"en": "", "he": "חסום מאז [[:date]]"}
+              }
+            }
+          }
+        }
+      },
+      "project": {},
+      "tags": {"language": "ru", "variant": null, "defaultLanguage": "en"},
+      "address": {"page": "hilos_users", "string": "blocked_since"},
+      "sent": {
+        "key": "blocked_since",
+        "tag": null,
+        "params": ["date"],
+        "number": null,
+        "text": null
+      },
+      "shown": [
+        {"values": {"date": "12.05.2026"}, "count": null, "text": "blocked_since"}
+      ],
+      "refused": [
+        {"values": {}, "count": null, "words": "blocked_since: no value for \"date\"."},
+        {"values": {"date": "12.05.2026"}, "count": 1, "words": "blocked_since: a simple string takes no count."}
+      ]
+    }
+  ]
+}

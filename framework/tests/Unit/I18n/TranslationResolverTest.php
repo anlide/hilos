@@ -147,8 +147,7 @@ final class TranslationResolverTest extends TestCase
             'number' => 'count',
             'text' => ['ru' => $forms],
         ]);
-        $completeForms = ['one' => 'сеанс', 'few' => 'сеанса', 'many' => 'сеансов'];
-        $completeWord = $word(['title' => 'Сеансы'] + $completeForms);
+        $completeWord = $word(['title' => 'Сеансы', 'one' => 'сеанс', 'few' => 'сеанса', 'many' => 'сеансов']);
 
         yield 'word without a heading' => [
             $word(['one' => 'сессия', 'few' => 'сессии', 'many' => 'сессий']),
@@ -166,8 +165,8 @@ final class TranslationResolverTest extends TestCase
             ['many'],
         ];
         yield 'phrase without one form' => [
-            $phrase(['one' => 'сессия', 'few' => 'сессии']),
-            $phrase($completeForms),
+            $phrase(['one' => '[[:count]] сессия', 'few' => '[[:count]] сессии']),
+            $phrase(['one' => '[[:count]] сеанс', 'few' => '[[:count]] сеанса', 'many' => '[[:count]] сеансов']),
             ['many'],
         ];
         yield 'empty simple string' => [

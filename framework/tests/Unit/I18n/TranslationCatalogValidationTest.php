@@ -48,7 +48,7 @@ final class TranslationCatalogValidationTest extends TestCase
         ];
         yield 'name added' => [
             self::SIMPLE,
-            array_replace(self::SIMPLE, ['params' => ['name', 'team']]),
+            ['params' => ['name', 'team'], 'text' => ['en' => 'Hello, [[:name]] of [[:team]]']],
             ['.params: the framework declares the names ["name"], the project ["name","team"].'],
         ];
         yield 'kind and names both differ' => [
@@ -194,6 +194,81 @@ final class TranslationCatalogValidationTest extends TestCase
                 $refusals,
             ));
         }
+    }
+
+    /** @return iterable<string, array{array<string, mixed>, list<string>}> String declaration and refusals after its place */
+    public static function textsAtOddsWithTheirNames(): iterable
+    {
+        $phrase = static fn(array $text): array => ['params' => ['count', 'name'], 'number' => 'count', 'text' => $text];
+        yield 'declared name misspelled' => [
+            ['params' => ['date'], 'text' => ['en' => 'Blocked since [[:date]]', 'ru' => 'Заблокирован с [[:dat]]']],
+            [
+                '.text["ru"]: loses the declared name "date".',
+                '.text["ru"]: uses the undeclared name "dat".',
+            ],
+        ];
+        yield 'name used and none declared' => [
+            ['text' => ['en' => 'Hello, [[:name]] and [[:name]]']],
+            ['.text["en"]: uses the undeclared name "name".'],
+        ];
+        yield 'names of another case and with spaces are other names' => [
+            ['params' => ['name'], 'text' => ['en' => 'Hello, [[:Name]] or [[: name ]] or [[:name]]']],
+            [
+                '.text["en"]: uses the undeclared name "Name".',
+                '.text["en"]: uses the undeclared name " name ".',
+            ],
+        ];
+        yield 'closing brackets forgotten' => [
+            ['params' => ['name', 'team'], 'text' => ['en' => 'From [[:name]] to [[:team]']],
+            [
+                '.text["en"]: loses the declared name "team".',
+                '.text["en"]: leaves "[[:" unclosed.',
+            ],
+        ];
+        yield 'opening left beside a name that is there' => [
+            ['params' => ['name'], 'text' => ['en' => 'Hello, [[:name]] [[:']],
+            ['.text["en"]: leaves "[[:" unclosed.'],
+        ];
+        yield 'only one form of a phrase loses the number' => [
+            $phrase(['en' => ['one' => 'One message from [[:name]]', 'other' => '[[:count]] messages from [[:name]]']]),
+            ['.text["en"]["one"]: loses the declared name "count".'],
+        ];
+        yield 'forms of two languages are wrong each in its own way' => [
+            $phrase([
+                'en' => ['one' => '[[:count]] from [[:name]]', 'other' => '[[:count]] from [[:team]]'],
+                'ru' => ['few' => '[[:count]] от [[:name]]', 'many' => '[[:count]] от [[:name'],
+            ]),
+            [
+                '.text["en"]["other"]: loses the declared name "name".',
+                '.text["en"]["other"]: uses the undeclared name "team".',
+                '.text["ru"]["many"]: loses the declared name "name".',
+                '.text["ru"]["many"]: leaves "[[:" unclosed.',
+            ],
+        ];
+        yield 'misspelled field of names is not reported again by the texts' => [
+            ['param' => ['name'], 'text' => ['en' => 'Hello, [[:name]]']],
+            [': unknown field "param", expected params, number, text.'],
+        ];
+    }
+
+    /**
+     * @param array<string, mixed> $string Declaration of the string
+     * @param list<string> $refusals Diagnostics after the place of the string
+     */
+    #[DataProvider('textsAtOddsWithTheirNames')]
+    public function testTextThatLosesOrAddsANameIsRefusedInEitherSource(array $string, array $refusals): void
+    {
+        $page = ['pages' => ['hilos_users' => ['strings' => ['line' => $string]]]];
+        self::assertRefused($page, [], array_map(
+            static fn(string $refusal): string => 'TRANSLATION_CATALOG framework.pages["hilos_users"].strings["line"]' . $refusal,
+            $refusals,
+        ));
+
+        $group = ['groups' => ['layout' => ['purpose' => 'Shell.', 'strings' => ['line' => $string]]]];
+        self::assertRefused([], $group, array_map(
+            static fn(string $refusal): string => 'TRANSLATION_CATALOG project.groups["layout"].strings["line"]' . $refusal,
+            $refusals,
+        ));
     }
 
     /** @return iterable<string, array{array<mixed>, array<mixed>, list<string>}> Both declarations and the refusals */

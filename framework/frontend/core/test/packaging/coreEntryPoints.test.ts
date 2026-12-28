@@ -177,6 +177,15 @@ const languageMenuTypes = [
   'HilosLanguageSuggestion',
 ]
 const integerFormValues = ['integerFormsFor', 'selectIntegerForm'] as const
+const translatedTextValues = [
+  'renderTranslatedString',
+  'translatedNounForCount',
+  'translatedNounHeading',
+  'translatedNounSchema',
+  'translatedNounSingle',
+  'translatedStringSchema',
+]
+const translatedTextTypes = ['HilosTranslatedNoun', 'HilosTranslatedString']
 const languageWindowValues = [
   'chooseInLanguageWindow',
   'closeLanguageWindow',
@@ -1669,6 +1678,9 @@ describe('core public entries', () => {
     for (const name of integerFormValues) {
       expect(base[name], name).toBeTypeOf('function')
     }
+    for (const name of translatedTextValues) {
+      expect(base, name).toHaveProperty(name)
+    }
     for (const name of languageWindowValues) {
       expect(base, name).toHaveProperty(name)
     }
@@ -2019,6 +2031,11 @@ describe('core public entries', () => {
     for (const name of [...integerFormValues, 'IntegerForm']) {
       expect(baseExports.get(name), name).toBeDefined()
       expect(baseExports.get(name), name).toBe(integerFormExports.get(name))
+    }
+    const translatedTextExports = exportsOf('language/translatedText.ts')
+    for (const name of [...translatedTextValues, ...translatedTextTypes]) {
+      expect(baseExports.get(name), name).toBeDefined()
+      expect(baseExports.get(name), name).toBe(translatedTextExports.get(name))
     }
     const languageMenuExports = exportsOf('language/languageMenu.ts')
     for (const name of [

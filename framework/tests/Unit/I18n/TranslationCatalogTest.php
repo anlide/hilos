@@ -185,6 +185,12 @@ final class TranslationCatalogTest extends TestCase
             ['count', 'name'],
             'count',
         ];
+        yield 'name in brackets of its own and a name used twice' => [
+            ['params' => ['name'], 'text' => ['en' => '[[[:name]][:]']],
+            ['params' => ['name'], 'text' => ['en' => '[[:name]], is that you, [[:name]]?']],
+            ['name'],
+            null,
+        ];
         yield 'names left out and declared empty' => [
             ['text' => ['en' => 'Sign out']],
             ['params' => [], 'text' => ['en' => 'Log out']],
@@ -245,7 +251,16 @@ final class TranslationCatalogTest extends TestCase
         array $projectVariant,
         array $frameworkBase,
     ): void {
-        $phrase = static fn(array $texts): array => ['params' => ['count'], 'number' => 'count', 'text' => $texts];
+        // A phrase names its count in every form that is not empty.
+        $counted = static fn(array $forms): array => array_map(
+            static fn(string $text): string => $text === '' ? '' : "[[:count]] {$text}",
+            $forms,
+        );
+        $phrase = static fn(array $texts): array => [
+            'params' => ['count'],
+            'number' => 'count',
+            'text' => array_map($counted, $texts),
+        ];
         $catalog = TranslationCatalog::fromDeclarations([
             'entities' => ['session' => ['ru' => ['title' => 'сеансы'] + $frameworkBase]],
             'groups' => ['layout' => ['purpose' => 'Shell.', 'strings' => ['open' => $phrase(['ru' => $frameworkBase])]]],
@@ -263,9 +278,9 @@ final class TranslationCatalogTest extends TestCase
         ] as [$source, $tag, $title, $forms]) {
             self::assertSame($title, $noun->text($source, $tag)->title);
             self::assertSame($forms, $noun->text($source, $tag)->forms->toArray());
-            self::assertSame($forms, $string->text($source, $tag)->toArray());
+            self::assertSame($counted($forms), $string->text($source, $tag)->toArray());
             foreach (['zero', 'one', 'two', 'few', 'many', 'other'] as $form) {
-                self::assertSame($forms[$form] ?? null, $string->text($source, $tag)->find($form));
+                self::assertSame($counted($forms)[$form] ?? null, $string->text($source, $tag)->find($form));
             }
         }
         self::assertNull($noun->text(TranslationSource::FRAMEWORK, 'ru-RU'));

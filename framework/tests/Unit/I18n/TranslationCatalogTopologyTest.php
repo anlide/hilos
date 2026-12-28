@@ -14,6 +14,7 @@ use Hilos\Database\Pages\PageCatalogConstants;
 use Hilos\Database\Pages\PageCatalogProviderInterface;
 use Hilos\Database\Pages\PageCatalogResolver;
 use Hilos\Hilos;
+use Hilos\I18n\Exception\TranslationDeclarationException;
 use Hilos\I18n\Translation\TranslationCatalog;
 use Hilos\I18n\Translation\TranslationForms;
 use Hilos\I18n\Translation\TranslationSource;
@@ -131,6 +132,31 @@ final class TranslationCatalogTopologyTest extends TestCase
         // A named facade is judged by its own declarations even while the running one is broken.
         TranslationTopologyConflictHilos::initBrowser();
         TranslationTopologyInboxHilos::validateTopology();
+    }
+
+    public function testCatalogIsAssembledOncePerFacade(): void
+    {
+        CountedFixtureTranslations::$asked = 0;
+        TranslationTopologyCountedHilos::validateTopology();
+        $catalog = Hilos::translationCatalogOf(TranslationTopologyCountedHilos::class);
+        TranslationTopologyCountedHilos::initBrowser();
+
+        self::assertSame($catalog, Hilos::translationCatalog());
+        self::assertSame(1, CountedFixtureTranslations::$asked);
+
+        // Another facade with the same provider has a catalog of its own.
+        self::assertNotSame($catalog, Hilos::translationCatalogOf(TranslationTopologyCountedTwinHilos::class));
+        self::assertSame(2, CountedFixtureTranslations::$asked);
+
+        // A refusal is not kept: the declaration is read and refused again.
+        foreach ([1, 2] as $attempt) {
+            try {
+                Hilos::translationCatalogOf(TranslationTopologyConflictHilos::class);
+                self::fail("Attempt {$attempt} was accepted.");
+            } catch (TranslationDeclarationException $exception) {
+                self::assertCount(3, $exception->errors);
+            }
+        }
     }
 
     /** @return iterable<string, array{TranslationTopologyBrokenPageHilos, list<string>}> Facades with unusable translations */
@@ -260,6 +286,16 @@ final class TranslationTopologyInboxHilos extends TranslationTopologyHilos
     protected const ?string TRANSLATION_CATALOG = InboxFixtureTranslations::class;
 }
 
+final class TranslationTopologyCountedHilos extends TranslationTopologyHilos
+{
+    protected const ?string TRANSLATION_CATALOG = CountedFixtureTranslations::class;
+}
+
+final class TranslationTopologyCountedTwinHilos extends TranslationTopologyHilos
+{
+    protected const ?string TRANSLATION_CATALOG = CountedFixtureTranslations::class;
+}
+
 final class TranslationTopologyWithoutI18nHilos extends TranslationTopologyHilos
 {
     protected const array FEATURES = [];
@@ -335,6 +371,20 @@ final class InboxFixtureTranslations implements CatalogProviderInterface
                 ],
             ],
         ];
+    }
+}
+
+/** Counts how many times it was asked. */
+final class CountedFixtureTranslations implements CatalogProviderInterface
+{
+    public static int $asked = 0;
+
+    /** @return array<string, array<string, mixed>> Empty project declaration */
+    public static function getCatalog(): array
+    {
+        self::$asked++;
+
+        return [];
     }
 }
 

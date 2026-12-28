@@ -262,7 +262,7 @@ final class TopologyValidator
         $this->validateMcpOperationRequestRoute($hilosClass::getAgentSignalRoutes(), $hilosClass::getPageSignalRoutes(), $errors);
         $this->validateSiteMcpServer($agents, $mcpOperations, $errors);
         try {
-            // Startup only asks whether the catalog can be assembled; a reader assembles its own.
+            // Startup only asks whether the catalog can be assembled; the facade keeps it for the readers.
             Hilos::translationCatalogOf($hilosClass);
         } catch (TranslationDeclarationException $exception) {
             $errors = [...$errors, ...$exception->errors];

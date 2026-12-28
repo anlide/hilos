@@ -81,6 +81,7 @@
   "src/language/languageWindow.ts",
   "src/language/localeFormats.ts",
   "src/language/tabLanguageState.ts",
+  "src/language/translatedText.ts",
   "src/layout.ts",
   "src/legal/legalAgreements.ts",
   "src/legal/legalConsent.ts",

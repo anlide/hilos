@@ -42,10 +42,10 @@ final class TranslationKey
     /** @var string Group: note for the translator on where the strings are used */
     public const string PURPOSE = 'purpose';
 
-    /** @var string String: list of the substitution names its texts may use */
+    /** @var string String: list of the substitution names, all of which every text of it uses */
     public const string PARAMS = 'params';
 
-    /** @var string String: the one parameter whose value selects the plural form */
+    /** @var string String: the one parameter whose count selects the plural form */
     public const string NUMBER = 'number';
 
     /** @var string Word: its form in a heading, outside the plural forms */

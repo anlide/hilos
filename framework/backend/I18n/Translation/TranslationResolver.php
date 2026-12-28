@@ -6,7 +6,6 @@ namespace Hilos\I18n\Translation;
 
 use Closure;
 use Hilos\Core\Exception\InvalidArgumentException;
-use Hilos\I18n\IntegerForms;
 
 /**
  * Chooses one complete translation for one page, word or string of the catalog.
@@ -14,8 +13,6 @@ use Hilos\I18n\IntegerForms;
  * The active language is searched before the default one, within a language the project before the
  * framework, within a catalog the variant before the base tag. The winner supplies every field: a
  * field it lacks is never taken from another source or tag.
- *
- * SCAFFOLD: no production caller yet; reading a text by its key calls it first (HIL-110).
  */
 final class TranslationResolver
 {
@@ -24,6 +21,8 @@ final class TranslationResolver
 
     /**
      * A page needs its heading alone; the breadcrumb and the lead stay as declared, absent or empty.
+     *
+     * SCAFFOLD: no production caller yet; page titles and breadcrumbs ask it first (HIL-2990).
      *
      * @param TranslationPage $page Page of the catalog
      * @param TranslationTags $tags Tags to search
@@ -53,7 +52,7 @@ final class TranslationResolver
             $tags,
             static fn(TranslationNounText $text, string $tag): array => [
                 TranslationKey::TITLE => $text->title,
-                ...self::requiredForms($text->forms, $tag),
+                ...$text->forms->neededOn($tag),
             ],
         );
     }
@@ -72,7 +71,7 @@ final class TranslationResolver
             $string,
             $tags,
             $string->isCounted()
-                ? self::requiredForms(...)
+                ? static fn(TranslationForms $forms, string $tag): array => $forms->neededOn($tag)
                 : static fn(string $text): array => [TranslationKey::TEXT => $text],
         );
     }
@@ -111,21 +110,5 @@ final class TranslationResolver
         }
 
         return new TranslationResolution($translation->key, null, $skipped);
-    }
-
-    /**
-     * @param TranslationForms $forms Declared forms
-     * @param string $tag Tag they are declared on
-     * @return array<string, string|null> Text of each form the tag needs, in CLDR order
-     * @throws InvalidArgumentException When the tag is not canonical
-     */
-    private static function requiredForms(TranslationForms $forms, string $tag): array
-    {
-        $required = [];
-        foreach (IntegerForms::forms($tag) as $form) {
-            $required[$form->value] = $forms->find($form->value);
-        }
-
-        return $required;
     }
 }

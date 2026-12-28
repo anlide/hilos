@@ -11,8 +11,6 @@ use Hilos\I18n\Exception\TranslationDeclarationException;
  *
  * The catalog joins the keys of both sources and keeps every text under its own source and tag. It
  * does not choose between them and does not judge whether a translation is complete.
- *
- * SCAFFOLD: the readers have no production caller yet; reading a text by its key calls them first (HIL-110).
  */
 final readonly class TranslationCatalog
 {
@@ -41,8 +39,9 @@ final readonly class TranslationCatalog
      * @param array<mixed> $framework Raw framework declaration
      * @param array<mixed> $project Raw project declaration
      * @return self Catalog of both sources, what the framework declares first
-     * @throws TranslationDeclarationException When a declaration is malformed, the project redeclares a string
-     *     incompatibly, a page names an undeclared word, or a new group has no purpose
+     * @throws TranslationDeclarationException When a declaration is malformed, a text and its string disagree on the
+     *     substitution names, the project redeclares a string incompatibly, a page names an undeclared word, or a new
+     *     group has no purpose
      */
     public static function fromDeclarations(array $framework, array $project): self
     {
@@ -95,19 +94,31 @@ final readonly class TranslationCatalog
         return $this->groups[$key] ?? null;
     }
 
-    /** @return list<TranslationPage> Pages of the framework, then those only the project declares */
+    /**
+     * SCAFFOLD: no production caller yet; the list of translation gaps walks it first (HIL-2680).
+     *
+     * @return list<TranslationPage> Pages of the framework, then those only the project declares
+     */
     public function pages(): array
     {
         return array_values($this->pages);
     }
 
-    /** @return list<TranslationNoun> Words of the framework, then those only the project declares */
+    /**
+     * SCAFFOLD: no production caller yet; the list of translation gaps walks it first (HIL-2680).
+     *
+     * @return list<TranslationNoun> Words of the framework, then those only the project declares
+     */
     public function nouns(): array
     {
         return array_values($this->nouns);
     }
 
-    /** @return list<TranslationGroup> Groups of the framework, then those only the project declares */
+    /**
+     * SCAFFOLD: no production caller yet; the list of translation gaps walks it first (HIL-2680).
+     *
+     * @return list<TranslationGroup> Groups of the framework, then those only the project declares
+     */
     public function groups(): array
     {
         return array_values($this->groups);
