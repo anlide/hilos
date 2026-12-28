@@ -14,8 +14,6 @@ use Hilos\I18n\Exception\UndeclaredTranslationException;
  *
  * The language comes from the caller, never from the process. A record carries the set the lookup
  * chose, or no text at all when no candidate is complete; the catalog it came from is left out.
- *
- * SCAFFOLD: no production caller yet; reading in the language of a connection builds it first (HIL-2989).
  */
 final readonly class TranslationReader
 {

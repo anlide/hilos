@@ -360,15 +360,18 @@ at startup. While that language has no row, or in a project without I18N,
 `tabLanguage` is null and the document keeps its attributes. If only the
 stored locale is missing, the tab still has a language and catalog formats.
 
-- Use the connection's active language for translation, without choosing a
-  language for the whole process or running the ladders again
-  (not in the code yet — HIL-2989).
-- Use a regional tag only for a variant of the active language, so a tab
-  showing `he` with countryless `en` formats or no stored locale starts at
-  base `he` (not in the code yet — HIL-2989).
-- With a null answer, keep the existing behavior without inferring a
-  translation language from the formats or the browser
-  (not in the code yet — HIL-2989).
+Call [`TabTranslations::forConnection($acceptKey)`](../../../framework/backend/I18n/Translation/TabTranslations.php)
+to read interface texts using the language and locale recorded on the
+recipient's connection row. The result holds the catalog, tags and reader
+for one response. Call again for the next response.
+
+The reader uses a regional tag when the stored locale belongs to the active
+language and has a country ID. A tab showing `he` with countryless `en` formats
+or no stored locale starts at base `he`.
+
+The call returns null when I18N is off, the connection row or its language ID
+is missing, or the active or default language row is missing. Keep the
+ordinary response when the call returns null.
 
 ### Which Set Wins
 

@@ -11,6 +11,7 @@ use Hilos\Auth\Session\DTO\SessionStateSignalData;
 use Hilos\Constants\CliCommands;
 use Hilos\Constants\CommandConstants;
 use Hilos\Constants\EnvConstants;
+use Hilos\Constants\HilosPageConstants;
 use Hilos\Constants\HttpConstants;
 use Hilos\Constants\HilosSignalConstants;
 use Hilos\Constants\SignalConstants;
@@ -19,6 +20,7 @@ use Hilos\Core\Agent\AbstractAgent;
 use Hilos\Core\Agent\Config\AgentRegistryKey;
 use Hilos\Core\Agent\Exception\AgentUnknownSignalException;
 use Hilos\Core\Agent\Exception\InvalidAgentSignalPayloadException;
+use Hilos\Core\Catalog\CatalogProviderInterface;
 use Hilos\Core\Execution\ExecutionContext;
 use Hilos\Core\Execution\ExecutionFrame;
 use Hilos\Core\Feature\HilosFeature;
@@ -49,10 +51,13 @@ use Hilos\Hilos;
 use Hilos\HilosException;
 use Hilos\I18n\Country\IpCountryFile;
 use Hilos\I18n\DTO\LocaleFormats;
+use Hilos\I18n\DTO\TabLadderInputs;
 use Hilos\I18n\I18nTestCommandConstants;
 use Hilos\I18n\DTO\TabLanguage;
 use Hilos\I18n\DTO\TabLanguageAddresses;
 use Hilos\I18n\MeasurementSystem;
+use Hilos\I18n\Translation\TabTranslations;
+use Hilos\I18n\Translation\TranslationKey;
 use Hilos\I18n\Weekday;
 use Hilos\Runtime\Ordinary\RtOrdinaryAdmission;
 use Hilos\Runtime\Ordinary\RtOrdinaryQueue;
@@ -106,6 +111,7 @@ final class TabLanguageHandshakeIntegrationTest extends HilosSessionIntegrationT
     private const string TAB_GUEST = 'tab-language-guest';
     private const string TAB_PERSON = 'tab-language-person';
     private const string TAB_PERSON_SECOND = 'tab-language-person-second';
+    private const string TAB_PERSON_RECONNECTED = 'tab-language-person-reconnected';
     private const string ADDRESS_JP = '2001:218::1';
     private const string ADDRESS_GB = '81.2.69.160';
     private const string LANGUAGE_HOSTS = 'de=de.example.org,ru=ru.example.org';
@@ -205,19 +211,32 @@ final class TabLanguageHandshakeIntegrationTest extends HilosSessionIntegrationT
     public function testAProjectWithoutI18nIsToldNullAndTheRowStaysEmpty(): void
     {
         $this->seedLanguage('es', 'Español', false);
+        [$russian, $russianLocale] = $this->seedLanguage('ru', 'Русский', false);
+        $decidedPair = [$russian->id, $russianLocale->id];
+
+        $this->handshake(self::TAB_PERSON_SECOND, self::TOKEN_PERSON, 'ru');
+        $this->assertHandshakeLanguagePairs($this->carryFrames(), [self::TAB_PERSON_SECOND => $decidedPair]);
+        self::assertLogoutTranslation(self::TAB_PERSON_SECOND, 'ru', 'Выйти');
+
         new ReflectionProperty(Hilos::class, 'appClass')->setValue(null, TabLanguageHandshakeWithoutI18nTestHilos::class);
 
         $this->handshake(self::TAB_GUEST, self::TOKEN_GUEST, 'es', self::ADDRESS_JP, self::ORIGIN_DE);
         $this->handshake(self::TAB_PERSON, self::TOKEN_PERSON, 'es-MX,es;q=0.9', self::ADDRESS_GB, self::ORIGIN_DE);
         $frames = $this->carryFrames();
 
-        $this->assertToldNull($frames, [self::TAB_GUEST, self::TAB_PERSON]);
+        $this->assertToldNull($frames, [self::TAB_GUEST, self::TAB_PERSON, self::TAB_PERSON_SECOND], [
+            self::TAB_PERSON_SECOND => $decidedPair,
+        ]);
         self::assertSame([], $this->languageWrites($frames));
         foreach ([self::TAB_GUEST, self::TAB_PERSON] as $acceptKey) {
+            self::assertNull(TabTranslations::forConnection($acceptKey));
             self::assertNull(Hilos::$rt->tabLanguageConnections[$acceptKey]->browserLanguages);
             self::assertNull(Hilos::$rt->tabLanguageConnections[$acceptKey]->connectionCountry);
             self::assertNull(Hilos::$rt->tabLanguageConnections[$acceptKey]->addressLanguage);
         }
+        self::assertNull(TabTranslations::forConnection(self::TAB_PERSON_SECOND));
+        self::assertSame($decidedPair, self::connectionLanguagePair(self::TAB_PERSON_SECOND));
+        self::assertSame([], $this->carryFrames(), 'Reading translations queues no writes');
     }
 
     /**
@@ -279,6 +298,233 @@ final class TabLanguageHandshakeIntegrationTest extends HilosSessionIntegrationT
 
         $this->assertTabsKeepTheirBrowserLanguage($restated, $expected);
         self::assertSame([], $this->languageWrites($restated));
+    }
+
+    public function testTranslationsFollowEachTabOfTheSameSessionWithoutWritingItsLanguage(): void
+    {
+        $this->seedLanguage('es', 'Español', false);
+        [$russian, $russianLocale] = $this->seedLanguage('ru', 'Русский', false);
+        [$hebrew, $hebrewLocale] = $this->seedLanguage('he', 'עברית', true);
+
+        $this->handshake(self::TAB_PERSON, self::TOKEN_PERSON, 'ru');
+        $this->assertHandshakeLanguagePairs($this->carryFrames(), [self::TAB_PERSON => [$russian->id, $russianLocale->id]]);
+        $this->handshake(self::TAB_PERSON_SECOND, self::TOKEN_PERSON, 'he');
+        $this->assertHandshakeLanguagePairs($this->carryFrames(), [
+            self::TAB_PERSON_SECOND => [$hebrew->id, $hebrewLocale->id],
+            self::TAB_PERSON => [$russian->id, $russianLocale->id],
+        ]);
+
+        $before = [
+            self::TAB_PERSON => self::connectionLanguagePair(self::TAB_PERSON),
+            self::TAB_PERSON_SECOND => self::connectionLanguagePair(self::TAB_PERSON_SECOND),
+        ];
+        $readings = [
+            [self::TAB_PERSON, 'ru', 'Выйти', 'Поиск пользователей…', 'Сессии'],
+            [self::TAB_PERSON_SECOND, 'he', 'התנתקות', 'חיפוש משתמשים…', 'הפעלות'],
+            [self::TAB_PERSON, 'ru', 'Выйти', 'Поиск пользователей…', 'Сессии'],
+        ];
+        foreach ($readings as [$acceptKey, $tag, $logoutText, $searchText, $sessionTitle]) {
+            $translations = TabTranslations::forConnection($acceptKey);
+            self::assertNotNull($translations);
+            self::assertSame([[$tag], ['es']], $translations->tags->byLanguage(), $acceptKey);
+
+            $logout = $translations->reader->groupString('layout', 'menu_logout');
+            $search = $translations->reader->pageString(HilosPageConstants::HILOS_USERS, 'search_placeholder');
+            $session = $translations->reader->noun('session');
+            self::assertSame([$tag, $logoutText], [$logout->tag, $logout->text], $acceptKey);
+            self::assertSame([$tag, $searchText], [$search->tag, $search->text], $acceptKey);
+            self::assertSame([$tag, $sessionTitle], [$session->tag, $session->title], $acceptKey);
+        }
+
+        foreach ($before as $acceptKey => $pair) {
+            self::assertSame($pair, self::connectionLanguagePair($acceptKey));
+        }
+        self::assertSame([], $this->carryFrames(), 'Reading translations queues no writes');
+    }
+
+    public function testTranslationsUseTheEnglishVariantOfEachTab(): void
+    {
+        putenv(EnvConstants::HILOS_DEFAULT_LANGUAGE->name . '=en');
+        [$english] = $this->seedLanguage('en', 'English', false);
+        $british = $this->seedCountry('gb', $english);
+        $american = $this->seedCountry('us', $english);
+
+        $this->handshake(self::TAB_PERSON, self::TOKEN_PERSON, 'en-GB');
+        $this->assertHandshakeLanguagePairs($this->carryFrames(), [self::TAB_PERSON => [$english->id, $british->id]]);
+        $this->handshake(self::TAB_PERSON_SECOND, self::TOKEN_PERSON, 'en-US');
+        $this->assertHandshakeLanguagePairs($this->carryFrames(), [
+            self::TAB_PERSON_SECOND => [$english->id, $american->id],
+            self::TAB_PERSON => [$english->id, $british->id],
+        ]);
+
+        $readings = [
+            [self::TAB_PERSON, 'en-GB', 'Hello from Britain'],
+            [self::TAB_PERSON_SECOND, 'en-US', 'Hello from America'],
+            [self::TAB_PERSON, 'en-GB', 'Hello from Britain'],
+        ];
+        foreach ($readings as [$acceptKey, $variant, $greetingText]) {
+            self::assertNull(Hilos::$rt->tabLanguageConnections[$acceptKey]->connectionCountry);
+            $translations = TabTranslations::forConnection($acceptKey);
+            self::assertNotNull($translations);
+            self::assertSame([[$variant, 'en']], $translations->tags->byLanguage(), $acceptKey);
+
+            $greeting = $translations->reader->groupString('layout', 'regional_greeting');
+            self::assertSame([$variant, $greetingText], [$greeting->tag, $greeting->text], $acceptKey);
+        }
+    }
+
+    public function testGuestTranslationsKeepHebrewWithEnglishFormats(): void
+    {
+        putenv(EnvConstants::HILOS_DEFAULT_LANGUAGE->name . '=en');
+        [$english, $englishLocale] = $this->seedLanguage('en', 'English', false);
+        $british = $this->seedCountry('gb', $english);
+        $hebrew = ExecutionContext::run(new ExecutionFrame(agentId: self::REFERENCE_OWNER), static function (): Language {
+            $language = Hilos::$db->languages->actions->create('he', 'עברית', true);
+            $language->actions->switchOn();
+
+            return $language;
+        });
+
+        $this->handshake(self::TAB_GUEST, self::TOKEN_GUEST, 'he');
+        $this->assertHandshakeLanguagePairs($this->carryFrames(), [self::TAB_GUEST => [$hebrew->id, $englishLocale->id]]);
+        $countryless = TabTranslations::forConnection(self::TAB_GUEST);
+        self::assertNotNull($countryless);
+        self::assertSame([['he'], ['en']], $countryless->tags->byLanguage());
+        $logout = $countryless->reader->groupString('layout', 'menu_logout');
+        self::assertSame(['he', 'התנתקות'], [$logout->tag, $logout->text]);
+
+        ExecutionContext::run(
+            new ExecutionFrame(agentId: $this->host->getId()),
+            static fn () => Hilos::$rt->tabLanguageConnections->actions->setTabLanguage(
+                self::TAB_GUEST,
+                TabLadderInputs::fromRow(Hilos::$rt->tabLanguageConnections[self::TAB_GUEST]),
+                $hebrew->id,
+                $british->id,
+            ),
+        );
+        self::assertSame([$hebrew->id, $british->id], self::connectionLanguagePair(self::TAB_GUEST));
+        $regional = TabTranslations::forConnection(self::TAB_GUEST);
+        self::assertNotNull($regional);
+        self::assertSame([['he'], ['en']], $regional->tags->byLanguage());
+        $logout = $regional->reader->groupString('layout', 'menu_logout');
+        self::assertSame(['he', 'התנתקות'], [$logout->tag, $logout->text]);
+    }
+
+    /** A decided language still supplies texts when the guest has no stored formats. */
+    public function testGuestWithoutALocaleReadsBaseAndDefaultTranslations(): void
+    {
+        $hebrew = ExecutionContext::run(new ExecutionFrame(agentId: self::REFERENCE_OWNER), static function (): Language {
+            Hilos::$db->languages->actions->create('es', 'Español', false)->actions->switchOn();
+            $language = Hilos::$db->languages->actions->create('he', 'עברית', true);
+            $language->actions->switchOn();
+
+            return $language;
+        });
+
+        $this->handshake(self::TAB_GUEST, self::TOKEN_GUEST, 'he');
+        $this->assertHandshakeLanguagePairs($this->carryFrames(), [self::TAB_GUEST => [$hebrew->id, null]]);
+
+        $translations = TabTranslations::forConnection(self::TAB_GUEST);
+        self::assertNotNull($translations);
+        $logout = $translations->reader->groupString('layout', 'menu_logout');
+        self::assertSame(['he', 'התנתקות'], [$logout->tag, $logout->text]);
+        $spanish = $translations->reader->groupString('layout', 'spanish_only');
+        self::assertSame(['es', 'Solo en español'], [$spanish->tag, $spanish->text]);
+        $untranslated = $translations->reader->groupString('layout', 'regional_greeting');
+        self::assertNull($untranslated->tag);
+        self::assertNull($untranslated->text);
+        self::assertSame('regional_greeting', $untranslated->render());
+    }
+
+    /** A fresh read follows the language each connection was just told. */
+    public function testTranslationsFollowAChangedDecisionAndAReconnectedTab(): void
+    {
+        $this->seedLanguage('es', 'Español', false);
+        [$russian, $russianLocale] = $this->seedLanguage('ru', 'Русский', false);
+        [$english, $englishLocale] = $this->seedLanguage('en', 'English', false);
+        [$hebrew, $hebrewLocale] = $this->seedLanguage('he', 'עברית', true);
+
+        $this->handshake(self::TAB_PERSON, self::TOKEN_PERSON, 'ru');
+        $this->assertHandshakeLanguagePairs($this->carryFrames(), [self::TAB_PERSON => [$russian->id, $russianLocale->id]]);
+        self::assertLogoutTranslation(self::TAB_PERSON, 'ru', 'Выйти');
+
+        $this->handshake(self::TAB_PERSON_SECOND, self::TOKEN_PERSON, 'en');
+        $this->assertHandshakeLanguagePairs($this->carryFrames(), [
+            self::TAB_PERSON_SECOND => [$english->id, $englishLocale->id],
+            self::TAB_PERSON => [$russian->id, $russianLocale->id],
+        ]);
+        self::assertLogoutTranslation(self::TAB_PERSON_SECOND, 'en', 'Sign out');
+        self::assertLogoutTranslation(self::TAB_PERSON, 'ru', 'Выйти');
+
+        $this->handshake(self::TAB_PERSON, self::TOKEN_PERSON, 'he');
+        $this->assertHandshakeLanguagePairs($this->carryFrames(), [
+            self::TAB_PERSON => [$hebrew->id, $hebrewLocale->id],
+            self::TAB_PERSON_SECOND => [$english->id, $englishLocale->id],
+        ]);
+        self::assertLogoutTranslation(self::TAB_PERSON, 'he', 'התנתקות');
+        self::assertLogoutTranslation(self::TAB_PERSON_SECOND, 'en', 'Sign out');
+
+        ExecutionContext::run(
+            new ExecutionFrame(agentId: $this->host->getId()),
+            static fn () => Hilos::$rt->tabLanguageConnections[self::TAB_PERSON]->actions->unregister(),
+        );
+        self::assertFalse(isset(Hilos::$rt->tabLanguageConnections[self::TAB_PERSON]));
+        self::assertNull(TabTranslations::forConnection(self::TAB_PERSON));
+
+        $this->handshake(self::TAB_PERSON_RECONNECTED, self::TOKEN_PERSON, 'ru');
+        $this->assertHandshakeLanguagePairs($this->carryFrames(), [
+            self::TAB_PERSON_RECONNECTED => [$russian->id, $russianLocale->id],
+            self::TAB_PERSON_SECOND => [$english->id, $englishLocale->id],
+        ]);
+        self::assertLogoutTranslation(self::TAB_PERSON_RECONNECTED, 'ru', 'Выйти');
+        self::assertLogoutTranslation(self::TAB_PERSON_SECOND, 'en', 'Sign out');
+        self::assertNull(TabTranslations::forConnection(self::TAB_PERSON));
+    }
+
+    /** The reader uses the base tag with a missing locale and requires both language rows. */
+    public function testTranslationsRequireBothLanguageRowsButTolerateAMissingLocaleRow(): void
+    {
+        $this->seedLanguage('es', 'Español', false);
+        [$english] = $this->seedLanguage('en', 'English', false);
+        $british = $this->seedCountry('gb', $english);
+
+        $this->handshake(self::TAB_GUEST, self::TOKEN_GUEST, 'en-GB');
+        $this->assertHandshakeLanguagePairs($this->carryFrames(), [self::TAB_GUEST => [$english->id, $british->id]]);
+
+        $inputs = TabLadderInputs::fromRow(Hilos::$rt->tabLanguageConnections[self::TAB_GUEST]);
+        $storePair = function (int $languageId, int $localeId) use ($inputs): void {
+            ExecutionContext::run(
+                new ExecutionFrame(agentId: $this->host->getId()),
+                static fn () => Hilos::$rt->tabLanguageConnections->actions->setTabLanguage(
+                    self::TAB_GUEST, $inputs, $languageId, $localeId,
+                ),
+            );
+            self::assertSame([$languageId, $localeId], self::connectionLanguagePair(self::TAB_GUEST));
+        };
+
+        $missingLocaleId = $british->id + 1;
+        self::assertFalse(isset(Hilos::$db->locales[$missingLocaleId]));
+        $storePair($english->id, $missingLocaleId);
+        $translations = TabTranslations::forConnection(self::TAB_GUEST);
+        self::assertNotNull($translations);
+        $greeting = $translations->reader->groupString('layout', 'regional_greeting');
+        self::assertSame(['en', 'Hello'], [$greeting->tag, $greeting->text]);
+
+        $missingLanguageId = $english->id + 1;
+        self::assertFalse(isset(Hilos::$db->languages[$missingLanguageId]));
+        $storePair($missingLanguageId, $british->id);
+        self::assertNull(TabTranslations::forConnection(self::TAB_GUEST));
+
+        $storePair($english->id, $british->id);
+        $restored = TabTranslations::forConnection(self::TAB_GUEST);
+        self::assertNotNull($restored);
+        $greeting = $restored->reader->groupString('layout', 'regional_greeting');
+        self::assertSame(['en-GB', 'Hello from Britain'], [$greeting->tag, $greeting->text]);
+
+        putenv(EnvConstants::HILOS_DEFAULT_LANGUAGE->name . '=de');
+        self::assertFalse(isset(Hilos::$db->languages['de']));
+        self::assertNull(TabTranslations::forConnection(self::TAB_GUEST));
+        self::assertSame([$english->id, $british->id], self::connectionLanguagePair(self::TAB_GUEST));
     }
 
     /**
@@ -559,9 +805,22 @@ final class TabLanguageHandshakeIntegrationTest extends HilosSessionIntegrationT
     /** @throws HilosException When a handshake or a delivery hop fails */
     public function testATabBeforeTheDefaultLanguageHasARowIsToldNull(): void
     {
+        $this->seedLanguage('en', 'English', false);
         $this->handshake(self::TAB_GUEST, self::TOKEN_GUEST);
+        $frames = $this->carryFrames();
 
-        $this->assertToldNull($this->carryFrames(), [self::TAB_GUEST]);
+        $this->assertToldNull($frames, [self::TAB_GUEST]);
+        self::assertSame([], $this->languageWrites($frames));
+        self::assertNull(TabTranslations::forConnection(self::TAB_GUEST));
+        self::assertSame([], $this->carryFrames(), 'Reading translations queues no writes');
+
+        [$spanish, $spanishLocale] = $this->seedLanguage('es', 'Español', false);
+        $this->handshake(self::TAB_GUEST, self::TOKEN_GUEST);
+        $this->assertHandshakeLanguagePairs($this->carryFrames(), [self::TAB_GUEST => [$spanish->id, $spanishLocale->id]]);
+        $translations = TabTranslations::forConnection(self::TAB_GUEST);
+        self::assertNotNull($translations);
+        $text = $translations->reader->groupString('layout', 'spanish_only');
+        self::assertSame(['es', 'Solo en español'], [$text->tag, $text->text]);
     }
 
     /** @throws HilosException When the reference, a handshake or a delivery hop fails */
@@ -746,6 +1005,55 @@ final class TabLanguageHandshakeIntegrationTest extends HilosSessionIntegrationT
         self::assertArrayHasKey(HandshakeResponseSignalData::tabLanguage, $section, 'The key is written on every response');
 
         return $section[HandshakeResponseSignalData::tabLanguage];
+    }
+
+    /**
+     * @param list<SignalDTO> $frames Observed queue
+     * @param array<string, array{int, ?int}> $expected Language and locale ids by tab, in delivery order
+     */
+    private function assertHandshakeLanguagePairs(array $frames, array $expected): void
+    {
+        $handshakes = $this->handshakeFrames($frames);
+        self::assertSame(array_keys($expected), array_map(
+            static fn (WebSocketSignalData $frame): ?string => $frame->targetAcceptKey,
+            $handshakes,
+        ));
+        foreach ($handshakes as $frame) {
+            $acceptKey = $frame->targetAcceptKey;
+            self::assertNotNull($acceptKey);
+            $tabLanguage = self::tabLanguageOf($frame);
+            self::assertNotNull($tabLanguage, $acceptKey);
+            $stored = self::connectionLanguagePair($acceptKey);
+            self::assertSame($expected[$acceptKey], $stored, $acceptKey);
+            self::assertSame([$tabLanguage[TabLanguage::languageId], $tabLanguage[TabLanguage::localeId]], $stored, $acceptKey);
+        }
+    }
+
+    /**
+     * @param string $acceptKey Key of the connected tab
+     * @return array{?int, ?int} Language and locale ids recorded on its row
+     */
+    private static function connectionLanguagePair(string $acceptKey): array
+    {
+        $row = Hilos::$rt->tabLanguageConnections[$acceptKey];
+        self::assertNotNull($row, $acceptKey);
+
+        return [$row->languageId, $row->localeId];
+    }
+
+    /**
+     * Checks the sign-out label with a fresh context for the delivered reply.
+     *
+     * @param string $acceptKey Reply recipient
+     * @param string $tag Expected language tag
+     * @param string $text Expected sign-out label
+     */
+    private static function assertLogoutTranslation(string $acceptKey, string $tag, string $text): void
+    {
+        $translations = TabTranslations::forConnection($acceptKey);
+        self::assertNotNull($translations, $acceptKey);
+        $logout = $translations->reader->groupString('layout', 'menu_logout');
+        self::assertSame([$tag, $text], [$logout->tag, $logout->text], $acceptKey);
     }
 
     /**
@@ -1161,12 +1469,38 @@ abstract class TabLanguageHandshakeTestHilos extends Hilos
     ];
 
     protected const array FEATURES = [HilosFeature::I18N];
+    protected const ?string TRANSLATION_CATALOG = TabLanguageHandshakeTestCatalog::class;
 }
 
 /** The same fixture project without the I18N feature. */
 abstract class TabLanguageHandshakeWithoutI18nTestHilos extends TabLanguageHandshakeTestHilos
 {
     protected const array FEATURES = [];
+}
+
+/** Additional layout strings for connection-scoped translation reads. */
+final class TabLanguageHandshakeTestCatalog implements CatalogProviderInterface
+{
+    /** @return array<string, array<string, mixed>> Fixture project declaration */
+    public static function getCatalog(): array
+    {
+        return [
+            TranslationKey::GROUPS => [
+                'layout' => [
+                    TranslationKey::STRINGS => [
+                        'regional_greeting' => [
+                            TranslationKey::TEXT => [
+                                'en-GB' => 'Hello from Britain',
+                                'en-US' => 'Hello from America',
+                                'en' => 'Hello',
+                            ],
+                        ],
+                        'spanish_only' => [TranslationKey::TEXT => ['es' => 'Solo en español']],
+                    ],
+                ],
+            ],
+        ];
+    }
 }
 
 /** Uses ordinary topology resolution against the fixture project registry. */
