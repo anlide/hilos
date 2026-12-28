@@ -12,9 +12,9 @@ use Hilos\Notification\Delivery\DeliveryChannelRegistry;
 /**
  * HilosWebsiteDeliveryChannelRegistry - delivery-channel registry for the official site.
  *
- * Registers the email channel ({@see MailDeliveryChannel}) and nothing else. The site sends no
- * notifications of its own; the channel is here because {@see MailDeliveryChannelAgent} - the agent
- * the codes of a password reset and of an added password leave by - proves the rows it writes by
+ * Registers the email channel ({@see MailDeliveryChannel}) and nothing else. The channel carries the
+ * site's notifications, and {@see MailDeliveryChannelAgent} - the agent the codes of a password
+ * reset and of an added password leave by - stands on it too: the agent proves the rows it writes by
  * the one descriptor routed to it, and the topology check refuses the agent without one.
  */
 final class HilosWebsiteDeliveryChannelRegistry extends DeliveryChannelRegistry

@@ -9,7 +9,7 @@ use Hilos\Database\Pages\HilosPageCatalog;
 use Hilos\Database\Pages\PageCatalogConstants;
 use Hilos\Database\Pages\PageCatalogProviderInterface;
 
-/** Logs, Change Log, Analytics Browser Session and Person head adoption for the hilos-website demo. */
+/** Logs, Change Log, Backup, Analytics Browser Session and Person head adoption for the hilos-website demo. */
 final class PageCatalog implements PageCatalogProviderInterface
 {
     /**

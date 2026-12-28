@@ -191,7 +191,7 @@ use Hilos\Pages\Profile\HilosProfileIdentitiesBrowserList;
  *
  * The official Hilos site: a public home page and the author's contacts, and behind /hilos
  * the owner's account with the profile, settings, Contacts, Analytics, Logs, Change Log, Daemon,
- * Status and the delivery journal of its email channel.
+ * Status, Maintenance, Backup and the delivery journal of its email channel.
  * Registration is closed - the one account is handed out by admin:create.
  *
  * Usage:

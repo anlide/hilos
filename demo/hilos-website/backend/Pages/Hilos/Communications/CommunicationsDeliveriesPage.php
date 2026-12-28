@@ -10,7 +10,8 @@ use Hilos\Pages\Communications\AbstractHilosCommunicationsDeliveriesPage;
 /**
  * CommunicationsDeliveriesPage - the delivery journal of the site's email channel.
  *
- * It stays empty: the site sends no notifications, and its codes are a raw send that writes no row.
+ * Its rows come from the notifications the site sends; the codes and the letters to Status
+ * subscribers are a raw send that writes no row.
  */
 final class CommunicationsDeliveriesPage extends AbstractHilosCommunicationsDeliveriesPage
 {

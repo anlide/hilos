@@ -43,8 +43,9 @@ use Hilos\Status\StatusSettingsCatalog;
  * declared defaults.
  *
  * The email channel is switched on by default, as in every demo. The switch gates only the
- * notifications {@see NotificationDispatcher} sends - the site sends none, and its codes leave past
- * it - but with it off the head of the delivery journal would call the channel disabled.
+ * notifications {@see NotificationDispatcher} sends - the codes and the letters to Status
+ * subscribers leave past it - and with it off the head of the delivery journal would call the
+ * channel disabled.
  *
  * The intro line of Contacts keeps the framework's type, rule and visibility and gets the site's
  * own default: the line the author's contacts carried before they moved into the section.

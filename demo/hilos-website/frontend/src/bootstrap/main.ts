@@ -26,9 +26,9 @@ const hilosRouter = bootHilos({
   router,
   pageTitles,
   appName,
-  // No notification center: the site's notifications only carry its codes by
-  // mail, and the header has no bell to fill. No page payload carries an entity
-  // slot either, so no pageEntityTypes.
+  // No notification center: the header has no bell to fill, and the site's
+  // notifications arrive by mail. No page payload carries an entity slot
+  // either, so no pageEntityTypes.
 })
 
 // The auth gate (HIL-165): resume a 401'd page and close the sign-in modal when

@@ -69,7 +69,7 @@ const props = defineProps<{ authGate: AuthGate }>()
 // section, the framework admin defaults (hilosAdminViews, of which only the
 // dashboard is served by this backend), and then exactly the other pages the
 // backend serves (Hilos.php PAGES): the Analytics, Settings, Logs, Daemon,
-// Status, Maintenance, Change Log and Contacts sections and the delivery
+// Status, Maintenance, Backup, Change Log and Contacts sections and the delivery
 // journal — mapped by the site itself, because those pages need the project's
 // context and hilosAdminViews leaves them out — the profile pages, the public
 // Contacts page the header links to, and the footer pages whose text is this site's.

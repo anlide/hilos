@@ -13,9 +13,8 @@ use Hilos\Core\Page\PageReach;
 /**
  * MainPage - The home page of the hilos-website demo.
  *
- * Declares no actions or signals: today the home is one heading with the name of the framework,
- * and nothing on it comes from the page. What it says about Hilos, the demo catalog and the video
- * arrive with a leaf of their own (HIL-2186).
+ * Declares no actions, signals or data: the whole text lives in the frontend, so the subscription
+ * only tells the client the page exists.
  *
  * @property HilosWebsiteAgent $agent
  */
