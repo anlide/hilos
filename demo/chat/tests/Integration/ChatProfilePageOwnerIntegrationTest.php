@@ -9,6 +9,7 @@ use Demo\Chat\Agents\Hilos\DemoHilosAgent;
 use Demo\Chat\Agents\Hilos\UsersLibraryAgent;
 use Demo\Chat\Auth\ChatOAuthConfig;
 use Demo\Chat\Browser\Data\SelfConnectionBrowserData;
+use Demo\Chat\Browser\List\ProfileDevicesBrowserList;
 use Demo\Chat\Browser\List\ProfileSessionsBrowserList;
 use Demo\Chat\Constants\ChatEnvConstants;
 use Demo\Chat\Core\Router\ChatSignalRouter;
@@ -18,6 +19,7 @@ use Demo\Chat\Hilos;
 use Demo\Chat\Pages\Hilos\ProfileAgreementsHistoryPage;
 use Demo\Chat\Pages\Hilos\ProfileAgreementsPage;
 use Demo\Chat\Pages\Hilos\ProfileDataPage;
+use Demo\Chat\Pages\Hilos\ProfileDevicesPage;
 use Demo\Chat\Pages\Hilos\ProfileNotificationsPage;
 use Demo\Chat\Pages\Hilos\ProfilePage;
 use Demo\Chat\Pages\Hilos\ProfileSessionsPage;
@@ -87,6 +89,7 @@ use Hilos\Database\Identity\IdentityType;
 use Hilos\Database\Object\Item\Identity;
 use Hilos\Database\Object\Item\NotificationPreference;
 use Hilos\Database\Object\Item\PasskeyCredential;
+use Hilos\Database\Object\Item\PushSubscription;
 use Hilos\Database\Object\Item\Session;
 use Hilos\Database\Object\Item\User;
 use Hilos\Database\Pages\PageCatalogConstants;
@@ -135,7 +138,7 @@ abstract class ChatProfilePageOwnerEnvironment extends RollbackIntegrationTestCa
 
 /**
  * The migrated profile pages of chat are served by the agent of the person behind the tab, and by
- * the users library for a guest (HIL-2701, HIL-2704, HIL-2705, HIL-2709).
+ * the users library for a guest (HIL-2701, HIL-2704, HIL-2705, HIL-2706, HIL-2709).
  *
  * Every frame goes through the production chat worker, and the agents are the ones each page's route names.
  */
@@ -148,6 +151,10 @@ final class ChatProfilePageOwnerIntegrationTest extends ChatProfilePageOwnerEnvi
     private const int EXPORT_FINISHED_AT = 1790503260000;
     /** 2026-10-04T10:01:00Z in epoch milliseconds. */
     private const int EXPORT_EXPIRES_AT = 1791108060000;
+    /** 2026-09-28T10:00:00Z in epoch milliseconds. */
+    private const int DEVICE_EXPIRED_AT = 1790589600000;
+    /** 2026-09-29T10:00:00Z in epoch milliseconds. */
+    private const int DEVICE_EXPIRED_LATER_AT = 1790676000000;
 
     /** A guest is refused at the users library: nobody's agent is started for the page, and the tab joins no group. */
     public function testAGuestIsRefusedAtTheUsersLibrary(): void
@@ -1326,16 +1333,7 @@ final class ChatProfilePageOwnerIntegrationTest extends ChatProfilePageOwnerEnvi
         $owner = $this->startOwner($userId, $page);
         $foreignOwner = $this->startOwner($foreignUserId, $page);
         $notifications = $this->startAgent(HilosAgentType::HILOS_NOTIFICATIONS_LIBRARY);
-        $settings = $this->startAgent(HilosAgentType::HILOS_SETTINGS_LIBRARY);
-        ExecutionContext::run(new ExecutionFrame(agentId: $settings), static function (): void {
-            $key = new PushDeliveryChannel()->enabledSettingKey();
-            $setting = Hilos::$db->settings[$key] ?? null;
-            if ($setting === null) {
-                Hilos::$db->settings->actions->add($key, true, Hilos::$setting->catalog());
-            } else {
-                $setting->actions->updateValue(true);
-            }
-        });
+        $this->enablePushChannel();
 
         $unverified = 'unconfirmed@example.test';
         $address = 'alex@example.test';
@@ -1546,6 +1544,163 @@ final class ChatProfilePageOwnerIntegrationTest extends ChatProfilePageOwnerEnvi
     }
 
     /**
+     * Both Devices tabs of a person get each device change as the device list alone, and another person's tab gets none.
+     * The channel state travels with a complete answer, so the push address is judged on those.
+     */
+    public function testDevicesFollowTheOwnerAsListsAndKeepTheChannelStateForFullAnswers(): void
+    {
+        $page = ProfileDevicesPage::PAGE;
+        $userId = self::person('Alex');
+        $foreignUserId = self::person('Robin');
+        $this->connect(self::FIRST, $userId);
+        $this->connect(self::SECOND, $userId);
+        $this->connect(self::FOREIGN_TAB, $foreignUserId);
+        $owner = $this->startOwner($userId, $page);
+        $foreignOwner = $this->startOwner($foreignUserId, $page);
+        $notifications = $this->startAgent(HilosAgentType::HILOS_NOTIFICATIONS_LIBRARY);
+        $this->enablePushChannel();
+        $active = self::createPushDevice($notifications, $userId, 'https://push.example.test/active');
+        $expired = self::createPushDevice($notifications, $userId, 'https://push.example.test/expired');
+        $foreign = self::createPushDevice($notifications, $foreignUserId, 'https://push.example.test/foreign');
+        self::storeDeviceExpiry($expired, self::DEVICE_EXPIRED_AT);
+        $this->hearDeviceExpiry($expired, self::DEVICE_EXPIRED_AT);
+        $this->takeFrames();
+
+        $this->subscribe($owner, self::FIRST, $page);
+        $opened = $this->notificationSectionAnswers($page, self::FIRST)[self::FIRST];
+        $this->assertServedBy(HilosAgentType::HILOS_USER, (string)$userId, $page);
+        self::assertSame([$active => null, $expired => self::DEVICE_EXPIRED_AT], self::goneAtByDevice($opened));
+        self::assertNotificationAddress($opened, PushDeliveryChannel::NAME, true);
+
+        self::assertSame(0, self::selectsOf(fn () => $this->subscribe($owner, self::SECOND, $page)), 'The second tab is answered from memory');
+        $second = $this->notificationSectionAnswers($page, self::SECOND)[self::SECOND];
+        self::assertSame([$opened->data, $opened->lists], [$second->data, $second->lists]);
+
+        $this->subscribe($foreignOwner, self::FOREIGN_TAB, $page);
+        self::assertSame(
+            [$foreign => null],
+            self::goneAtByDevice($this->notificationSectionAnswers($page, self::FOREIGN_TAB)[self::FOREIGN_TAB]),
+        );
+
+        $deviceSetReads = self::selectsOf(static fn () => Hilos::$db->pushSubscriptions->whereColumnIs(PushSubscription::userId, $userId));
+        self::assertGreaterThan(0, $deviceSetReads);
+
+        $added = self::createPushDevice($notifications, $userId, 'https://push.example.test/added');
+        self::assertSame($deviceSetReads, self::selectsOf(fn () => $this->hearDeviceCreated($added)), 'A new device rereads the device set alone');
+        $this->assertDeviceLists(
+            [$active => null, $expired => self::DEVICE_EXPIRED_AT, $added => null],
+            self::FIRST, self::SECOND,
+        );
+
+        // The fact carries the gone moment and no owner: the worker finds the person by the device row it holds.
+        self::storeDeviceExpiry($active, self::DEVICE_EXPIRED_LATER_AT);
+        self::assertSame(0, self::selectsOf(
+            fn () => $this->hearDeviceExpiry($active, self::DEVICE_EXPIRED_LATER_AT),
+        ), 'An expired device rereads nothing');
+        $this->assertDeviceLists(
+            [$active => self::DEVICE_EXPIRED_LATER_AT, $expired => self::DEVICE_EXPIRED_AT, $added => null],
+            self::FIRST, self::SECOND,
+        );
+
+        $this->renewDevice($owner, $userId, $expired);
+        $this->assertDeviceLists(
+            [$active => self::DEVICE_EXPIRED_LATER_AT, $expired => null, $added => null],
+            self::FIRST, self::SECOND,
+        );
+
+        $removed = self::removeDevice($owner, $userId, $added);
+        self::assertSame($deviceSetReads, self::selectsOf(
+            fn () => $this->hearDeviceDeleted($added, $removed),
+        ), 'A removed device rereads the device set alone');
+        $this->assertDeviceLists([$active => self::DEVICE_EXPIRED_LATER_AT, $expired => null], self::FIRST, self::SECOND);
+        $this->hearDeviceDeleted($expired, self::removeDevice($owner, $userId, $expired));
+        $onlyExpired = [$active => self::DEVICE_EXPIRED_LATER_AT];
+        $this->assertDeviceLists($onlyExpired, self::FIRST, self::SECOND);
+
+        self::assertSame(0, self::selectsOf(static fn () => Hilos::$browser->resendPageWhole($page, self::FIRST)), 'A full resend is warm');
+        $resent = $this->notificationSectionAnswers($page, self::FIRST)[self::FIRST];
+        self::assertSame($onlyExpired, self::goneAtByDevice($resent));
+        self::assertNotificationAddress($resent, PushDeliveryChannel::NAME, false);
+
+        $this->unsubscribe($owner, self::SECOND, $page);
+        $this->subscribe($owner, self::SECOND, $page);
+        $reopened = $this->notificationSectionAnswers($page, self::SECOND)[self::SECOND];
+        self::assertSame([$resent->data, $resent->lists], [$reopened->data, $reopened->lists]);
+
+        $this->unsubscribe($owner, self::FIRST, $page);
+        $this->renewDevice($owner, $userId, $active);
+        $this->assertDeviceLists([$active => null], self::SECOND);
+
+        // The other person's tab stayed silent above while it was listening: a device of its own reaches it, and it alone.
+        $foreignAdded = self::createPushDevice($notifications, $foreignUserId, 'https://push.example.test/foreign-added');
+        $this->hearDeviceCreated($foreignAdded);
+        $this->assertDeviceLists([$foreign => null, $foreignAdded => null], self::FOREIGN_TAB);
+    }
+
+    /**
+     * Devices refuses a guest at the users library. Signing in, changing the account and signing out hand the open page
+     * to the next owner with that person's devices, and a device of the person before reaches the tab no more.
+     */
+    public function testDevicesOpenPageFollowsThePersonOfItsTab(): void
+    {
+        $page = ProfileDevicesPage::PAGE;
+        $alex = self::person('Alex');
+        $robin = self::person('Robin');
+        $this->connect(self::FIRST, null);
+        $library = $this->startOwner(null, $page);
+        self::assertSame(HilosAgentType::HILOS_USERS_LIBRARY, $library);
+        $this->takeFrames();
+        $this->subscribe($library, self::FIRST, $page);
+        $this->assertRefusedGuest($page);
+        self::assertSame([$library], array_keys($this->agents->getAgents()));
+
+        $ofAlex = $this->startOwner($alex, $page);
+        $ofRobin = $this->startOwner($robin, $page);
+        $notifications = $this->startAgent(HilosAgentType::HILOS_NOTIFICATIONS_LIBRARY);
+        $alexDevice = self::createPushDevice($notifications, $alex, 'https://push.example.test/alex');
+        $robinDevice = self::createPushDevice($notifications, $robin, 'https://push.example.test/robin');
+
+        $this->bindFirst($alex);
+        $this->handoff($library, $ofAlex, $page);
+        self::assertSame([$alexDevice => null], self::goneAtByDevice($this->notificationSectionAnswers($page, self::FIRST)[self::FIRST]));
+        $this->assertServedBy(HilosAgentType::HILOS_USER, (string)$alex, $page);
+        self::storeDeviceExpiry($alexDevice, self::DEVICE_EXPIRED_AT);
+        $this->hearDeviceExpiry($alexDevice, self::DEVICE_EXPIRED_AT);
+        $this->assertDeviceLists([$alexDevice => self::DEVICE_EXPIRED_AT], self::FIRST);
+
+        $this->bindFirst($robin);
+        $this->handoff($ofAlex, $ofRobin, $page);
+        self::assertSame([$robinDevice => null], self::goneAtByDevice($this->notificationSectionAnswers($page, self::FIRST)[self::FIRST]));
+        $this->assertServedBy(HilosAgentType::HILOS_USER, (string)$robin, $page);
+        $this->renewDevice($ofAlex, $alex, $alexDevice);
+        self::assertSame([], $this->takeFrames(), 'The person before is heard no more');
+        self::storeDeviceExpiry($robinDevice, self::DEVICE_EXPIRED_LATER_AT);
+        $this->hearDeviceExpiry($robinDevice, self::DEVICE_EXPIRED_LATER_AT);
+        $this->assertDeviceLists([$robinDevice => self::DEVICE_EXPIRED_LATER_AT], self::FIRST);
+
+        $this->bindFirst(null);
+        $this->handoff($ofRobin, $library, $page);
+        $this->assertRefusedGuest($page);
+        $this->renewDevice($ofRobin, $robin, $robinDevice);
+        self::assertSame([], $this->takeFrames(), 'Nobody is heard after the sign-out');
+    }
+
+    /** Switches the push channel of the installation on through the settings library. */
+    private function enablePushChannel(): void
+    {
+        $settings = $this->startAgent(HilosAgentType::HILOS_SETTINGS_LIBRARY);
+        ExecutionContext::run(new ExecutionFrame(agentId: $settings), static function (): void {
+            $key = new PushDeliveryChannel()->enabledSettingKey();
+            $setting = Hilos::$db->settings[$key] ?? null;
+            if ($setting === null) {
+                Hilos::$db->settings->actions->add($key, true, Hilos::$setting->catalog());
+            } else {
+                $setting->actions->updateValue(true);
+            }
+        });
+    }
+
+    /**
      * @param string $library Notifications library allowed to create the device
      * @param int $userId Owner of the new device
      * @param string $endpoint Device endpoint
@@ -1561,6 +1716,140 @@ final class ChatProfilePageOwnerIntegrationTest extends ChatProfilePageOwnerEnvi
         self::assertNotNull($device);
 
         return $device->subscriptionId;
+    }
+
+    /**
+     * Delivers the creation of a stored device to the worker and ends its tick.
+     *
+     * @param int $device Created device id
+     */
+    private function hearDeviceCreated(int $device): void
+    {
+        $this->receive(new WorkerDbSyncCreatedMessageDTO(new DbSyncCreatedSignalData(
+            HilosDbContext::pushSubscriptions, (string)$device, Hilos::$db->pushSubscriptions[$device]->toArray(),
+        )));
+        $this->endTick();
+    }
+
+    /**
+     * @param int $device Device another worker's delivery found gone
+     * @param int $goneAt Gone moment in epoch milliseconds
+     */
+    private static function storeDeviceExpiry(int $device, int $goneAt): void
+    {
+        Database::sql('UPDATE hilos_push_subscription SET gone_at = ? WHERE id = ?', [$goneAt, $device]);
+    }
+
+    /**
+     * Delivers the expiry of a device as its writer sends it, with the changed column alone, and ends the worker's tick.
+     *
+     * @param int $device Expired device id
+     * @param int $goneAt Stored gone moment in epoch milliseconds
+     */
+    private function hearDeviceExpiry(int $device, int $goneAt): void
+    {
+        $this->receive(new WorkerDbSyncUpdatedMessageDTO(new DbSyncUpdatedSignalData(
+            HilosDbContext::pushSubscriptions,
+            (string)$device,
+            [EntityPushSubscription::gone_at => $goneAt],
+            previous: [EntityPushSubscription::gone_at => null],
+        )));
+        $this->endTick();
+    }
+
+    /**
+     * Renews an expired device through its owner, delivers the fact to the worker and ends its tick.
+     *
+     * @param string $owner Personal agent of the device's person
+     * @param int $userId Person holding the device
+     * @param int $device Expired device id
+     */
+    private function renewDevice(string $owner, int $userId, int $device): void
+    {
+        $subscription = Hilos::$db->pushSubscriptions[$device];
+        $goneAt = $subscription->goneAt;
+        self::assertNotNull($goneAt);
+        self::assertTrue(ExecutionContext::run(new ExecutionFrame(agentId: $owner), static fn () => $subscription->actions->renewOwned(
+            $userId, $subscription->endpoint, $subscription->p256dh, $subscription->auth, $subscription->userAgent,
+        )));
+        $this->receive(new WorkerDbSyncUpdatedMessageDTO(new DbSyncUpdatedSignalData(
+            HilosDbContext::pushSubscriptions,
+            (string)$device,
+            [EntityPushSubscription::gone_at => null, EntityPushSubscription::revision => $subscription->revision],
+            previous: [EntityPushSubscription::gone_at => $goneAt],
+        )));
+        $this->endTick();
+    }
+
+    /**
+     * @param string $owner Personal agent of the device's person
+     * @param int $userId Person holding the device
+     * @param int $device Device to remove from storage
+     * @return array<string, mixed> Its last row, as the deletion fact carries it
+     */
+    private static function removeDevice(string $owner, int $userId, int $device): array
+    {
+        $row = Hilos::$db->pushSubscriptions[$device]->toArray();
+        self::assertTrue(ExecutionContext::run(
+            new ExecutionFrame(agentId: $owner),
+            static fn () => Hilos::$db->pushSubscriptions->actions->removeOwned($userId, $device),
+        ));
+
+        return $row;
+    }
+
+    /**
+     * Delivers the deletion of a device to the worker and ends its tick.
+     *
+     * @param int $device Removed device id
+     * @param array<string, mixed> $row Its last row
+     */
+    private function hearDeviceDeleted(int $device, array $row): void
+    {
+        $this->receive(new WorkerDbSyncDeletedMessageDTO(new DbSyncDeletedSignalData(HilosDbContext::pushSubscriptions, (string)$device, $row)));
+        $this->endTick();
+    }
+
+    /**
+     * Each named tab, and no other, was sent one frame of the Devices page holding the device list and nothing else of the page.
+     *
+     * @param array<int, ?int> $goneAt Expected gone moment by device id, in list order
+     * @param string ...$tabs Tabs expecting the list, in the order of sending
+     */
+    private function assertDeviceLists(array $goneAt, string ...$tabs): void
+    {
+        $frames = $this->takeFrames();
+        self::assertSame($tabs, array_keys($frames));
+        foreach ($frames as $frame) {
+            self::assertInstanceOf(PageResponseSignalData::class, $frame);
+            self::assertSame(ProfileDevicesPage::PAGE, $frame->pageKey);
+            $payload = PageResponseSignalData::fromArray($frame->toArray())->payload;
+            self::assertSame([], $payload->data, 'A device fact re-sends no full answer');
+            self::assertSame([ProfileDevicesBrowserList::LIST], array_keys($payload->lists));
+            self::assertSame($goneAt, self::goneAtByDevice($payload));
+        }
+    }
+
+    /**
+     * @param PagePayload $payload Restored Devices payload, a full answer or a list update
+     * @return array<int, ?int> Gone moment by device id, in list order
+     */
+    private static function goneAtByDevice(PagePayload $payload): array
+    {
+        $items = $payload->lists[ProfileDevicesBrowserList::LIST][PagePayload::items];
+        self::assertCount(1, $items);
+        $devices = $items[0][PagePayload::slots][HilosDbContext::pushSubscriptions];
+        foreach ($devices as $device) {
+            self::assertSame([
+                PushSubscription::id,
+                PushSubscription::deviceName,
+                PushSubscription::endpointHash,
+                PushSubscription::createdAt,
+                PushSubscription::goneAt,
+            ], array_keys($device));
+        }
+
+        return array_column($devices, PushSubscription::goneAt, PushSubscription::id);
     }
 
     /**

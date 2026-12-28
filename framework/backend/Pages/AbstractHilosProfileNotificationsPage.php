@@ -20,8 +20,6 @@ use Hilos\Database\Pages\PageCatalogConstants;
 use Hilos\Database\Pages\PageCatalogResolver;
 use Hilos\Hilos;
 use Hilos\HilosException;
-use Hilos\Notification\NotificationChannelPreferenceProjector;
-use Hilos\Users\Agent\AbstractUserAgent;
 use Hilos\Users\Agent\UserProfileMemory;
 
 /**
@@ -104,15 +102,8 @@ abstract class AbstractHilosProfileNotificationsPage extends AbstractHilosProfil
             return null;
         }
 
-        $preferences = $this->agent instanceof AbstractUserAgent
-            ? $this->agent->profileNotificationPreferences($userId)
-            : new NotificationChannelPreferenceProjector()->sectionData($userId);
-        if ($preferences === null) {
-            throw new PageConflictException('The profile owner is not available at this agent');
-        }
-
         return new PagePayload(data: [
-            self::NOTIFICATION_SECTION => $preferences->toArray(),
+            self::NOTIFICATION_SECTION => $this->notificationPreferencesOf($userId)->toArray(),
             self::ADDRESS_SECTION => self::addressSectionCard(),
         ]);
     }

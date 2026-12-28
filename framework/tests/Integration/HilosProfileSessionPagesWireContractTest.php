@@ -17,19 +17,28 @@ use Hilos\Database\Context\HilosDbContext;
 use Hilos\Database\Schema\Schema;
 use Hilos\Database\Settings\SettingsAccessor;
 use Hilos\Hilos;
+use Hilos\Notification\Delivery\AbstractDeliveryChannel;
+use Hilos\Notification\Delivery\ChannelSettingsCatalog;
+use Hilos\Notification\Delivery\DeliveryChannelRegistry;
+use Hilos\Notification\Delivery\DeliveryChannelSettings;
 use Hilos\Pages\AbstractHilosProfileDevicesPage;
 use Hilos\Pages\AbstractHilosProfileSectionPage;
 use Hilos\Pages\AbstractHilosProfileSessionsPage;
+use Hilos\Push\Delivery\PushDeliveryChannel;
 use Hilos\Testing\IntegrationTest;
 use Hilos\Tests\Fixtures\WireContract;
 use Hilos\Tests\Fixtures\WireContractCase;
+use Hilos\Tests\Unit\Fixtures\IdentityTestBrowser;
 
 /** Mounts the profile projection's framework tables before the rollback scope starts. */
 abstract class ProfileSessionPagesWireEnvironment extends StubTablesRollbackEnvironment
 {
-    protected const string FACTOR_WRITER = 'profile-factor-test';
+    protected const string PROFILE_WRITER = 'profile-wire-test';
 
     private const array TABLES = [
+        'hilos_identity',
+        'hilos_notification_preference',
+        'hilos_push_subscription',
         'hilos_account_merge_fence',
         'hilos_second_factor',
         'hilos_second_factor_backup_code',
@@ -52,16 +61,16 @@ abstract class ProfileSessionPagesWireEnvironment extends StubTablesRollbackEnvi
         $this->createStubTables(...self::TABLES);
         Schema::reset();
         Schema::initialize();
-        Hilos::$setting = null;
-        foreach ([HilosDbContext::secondFactors, HilosDbContext::secondFactorBackupCodes] as $collection) {
-            TruthSourceRegistry::register($collection, TruthSourceKeys::all(), self::FACTOR_WRITER);
+        Hilos::$setting = new SettingsAccessor(ChannelSettingsCatalog::class);
+        foreach ([HilosDbContext::secondFactors, HilosDbContext::secondFactorBackupCodes, HilosDbContext::pushSubscriptions] as $collection) {
+            TruthSourceRegistry::register($collection, TruthSourceKeys::all(), self::PROFILE_WRITER);
         }
     }
 
     protected function releaseIntegrationEnvironment(): void
     {
         try {
-            TruthSourceRegistry::unregisterAgent(self::FACTOR_WRITER);
+            TruthSourceRegistry::unregisterAgent(self::PROFILE_WRITER);
         } finally {
             try {
                 parent::releaseIntegrationEnvironment();
@@ -103,9 +112,19 @@ final class HilosProfileSessionPagesWireContractTest extends ProfileSessionPages
         ]);
     }
 
-    /** Stores two people, one with an enrolled authenticator and a backup code. */
+    /**
+     * Enables push with its public key and stores two people: one with a push device, the other with an
+     * enrolled authenticator and a backup code.
+     */
     protected function setUpInTransaction(): void
     {
+        ProfileSessionPagesWireApp::initBrowser(new IdentityTestBrowser(null, false));
+        Hilos::$db->settings->actions->add(new PushDeliveryChannel()->enabledSettingKey(), true, Hilos::$setting->catalog());
+        Hilos::$db->settings->actions->add(
+            DeliveryChannelSettings::fieldKey(PushDeliveryChannel::NAME, PushDeliveryChannel::FIELD_VAPID_PUBLIC),
+            'profile-devices-vapid-public',
+            Hilos::$setting->catalog(),
+        );
         $withoutFactor = Hilos::$db->users->actions->createWithName('Alex')->id;
         $withFactor = Hilos::$db->users->actions->createWithName('Sam')->id;
         self::assertNotNull($withoutFactor);
@@ -113,7 +132,14 @@ final class HilosProfileSessionPagesWireContractTest extends ProfileSessionPages
         $this->withoutFactor = $withoutFactor;
         $this->withFactor = $withFactor;
 
-        ExecutionContext::run(new ExecutionFrame(agentId: self::FACTOR_WRITER), static function () use ($withFactor): void {
+        ExecutionContext::run(new ExecutionFrame(agentId: self::PROFILE_WRITER), static function () use ($withoutFactor, $withFactor): void {
+            Hilos::$db->pushSubscriptions->actions->subscribe(
+                $withoutFactor,
+                'https://push.example.test/alex',
+                'client-key',
+                'client-auth',
+                userAgent: null,
+            );
             Hilos::$db->secondFactors->actions->startEnrolment($withFactor, 'Phone', Totp::newSecret())->actions->confirm('Phone');
             Hilos::$db->secondFactorBackupCodes->actions->issueSet($withFactor, ['abcdefghjk']);
         });
@@ -145,6 +171,16 @@ abstract class ProfileSessionPagesWireApp extends Hilos
     ];
 
     protected const array FEATURES = [HilosFeature::PROFILE_PHOTO];
+    protected const string NOTIFICATION_CHANNEL_REGISTRY = ProfileSessionPagesWireChannels::class;
+}
+
+final class ProfileSessionPagesWireChannels extends DeliveryChannelRegistry
+{
+    /** @return array<string, AbstractDeliveryChannel> The push channel alone */
+    protected static function channels(): array
+    {
+        return [PushDeliveryChannel::NAME => new PushDeliveryChannel()];
+    }
 }
 
 final class ProfileSessionsWirePage extends AbstractHilosProfileSessionsPage

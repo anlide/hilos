@@ -21,6 +21,8 @@ use Hilos\Core\Page\PageRouteParams;
 use Hilos\Database\Context\HilosDbContext;
 use Hilos\Hilos;
 use Hilos\HilosException;
+use Hilos\Notification\DTO\NotificationPreferencesSectionData;
+use Hilos\Notification\NotificationChannelPreferenceProjector;
 use Hilos\Pages\Profile\HilosProfileIdentitiesBrowserList;
 use Hilos\Users\Agent\AbstractUserAgent;
 
@@ -130,6 +132,25 @@ abstract class AbstractHilosProfileSectionPage extends AbstractPage
      */
     protected function onProfileSubscribeAfterResponse(string $acceptKey, PageRouteParams $params): void
     {
+    }
+
+    /**
+     * Takes the notification section from the memory of the person's own agent when that agent serves
+     * the page, and from the collections at a shared agent. A refusal of the person's agent is the
+     * page's refusal: nothing is read around it.
+     *
+     * @param int $userId Person behind the subscribing connection
+     * @return NotificationPreferencesSectionData The person's notification section
+     * @throws PageConflictException When the serving personal agent does not own the person
+     * @throws HilosException When admission is refused or a preference, address or setting cannot be read
+     */
+    protected function notificationPreferencesOf(int $userId): NotificationPreferencesSectionData
+    {
+        $preferences = $this->agent instanceof AbstractUserAgent
+            ? $this->agent->profileNotificationPreferences($userId)
+            : new NotificationChannelPreferenceProjector()->sectionData($userId);
+
+        return $preferences ?? throw new PageConflictException('The profile owner is not available at this agent');
     }
 
     /**

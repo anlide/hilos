@@ -25,6 +25,20 @@
                 },
                 "reset": null
               },
+              "notificationPreferences": {
+                "userId": 1,
+                "channels": [
+                  {
+                    "channel": "push",
+                    "label": "Push",
+                    "allowed": true,
+                    "hasAddress": true,
+                    "address": null,
+                    "config": { "vapid_public": "profile-devices-vapid-public" }
+                  }
+                ],
+                "mandatoryNote": true
+              },
               "pageLabel": "Devices",
               "pageLead": "Where push notifications are delivered. Not the same as sessions.",
               "pageBreadcrumb": [{ "page": "hilos_profile", "label": "Profile" }],
@@ -74,6 +88,20 @@
                   "maxDays": 30
                 },
                 "reset": null
+              },
+              "notificationPreferences": {
+                "userId": 2,
+                "channels": [
+                  {
+                    "channel": "push",
+                    "label": "Push",
+                    "allowed": true,
+                    "hasAddress": false,
+                    "address": null,
+                    "config": { "vapid_public": "profile-devices-vapid-public" }
+                  }
+                ],
+                "mandatoryNote": true
               },
               "pageLabel": "Devices",
               "pageLead": "Where push notifications are delivered. Not the same as sessions.",

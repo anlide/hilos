@@ -68,18 +68,21 @@ use Hilos\Database\Exception\View\Collection\ItemNotFoundException;
 use Hilos\Database\Identity\IdentityType;
 use Hilos\Database\Object\Item\Identity as ObjectIdentity;
 use Hilos\Database\Object\Item\PasskeyCredential as ObjectPasskeyCredential;
+use Hilos\Database\Object\Item\PushSubscription as ObjectPushSubscription;
 use Hilos\Database\Object\Item\User as ObjectUser;
 use Hilos\Database\View\Collection\AccountDeletions;
 use Hilos\Database\View\Collection\AccountOperationAssignments;
 use Hilos\Database\View\Collection\DbCollection;
 use Hilos\Database\View\Collection\Identities;
 use Hilos\Database\View\Collection\PasskeyCredentials;
+use Hilos\Database\View\Collection\PushSubscriptions;
 use Hilos\Database\View\Collection\UserMerges;
 use Hilos\Database\View\Collection\Users;
 use Hilos\Database\View\Item\AccountDeletion;
 use Hilos\Database\View\Item\DbItem;
 use Hilos\Database\View\Item\Identity;
 use Hilos\Database\View\Item\PasskeyCredential;
+use Hilos\Database\View\Item\PushSubscription;
 use Hilos\Database\View\Item\User;
 use Hilos\Hilos;
 use Hilos\HilosException;
@@ -102,6 +105,7 @@ final class AbstractUserAgentTest extends TestCase
     private const array OWNED_SOURCES = [
         [HilosDbContext::identities, ObjectIdentity::userId],
         [HilosDbContext::passkeyCredentials, ObjectPasskeyCredential::userId],
+        [HilosDbContext::pushSubscriptions, ObjectPushSubscription::userId],
         [HilosDbContext::users, ObjectUser::id],
     ];
 
@@ -865,7 +869,7 @@ final class AbstractUserAgentTest extends TestCase
         }
     }
 
-    /** Each set is read at its first question and answered from the memory afterwards; the admission is asked once for all three. */
+    /** Each set is read at its first question and answered from the memory afterwards; the admission is asked once for all of them. */
     public function testAnswersForItsPersonsSourcesFromTheProfileMemory(): void
     {
         $previousDb = Hilos::$db;
@@ -884,6 +888,11 @@ final class AbstractUserAgentTest extends TestCase
             );
             self::assertSame(['passkeyCredentials'], $reads->exchangeArray([]));
             self::assertSame(
+                ['81'],
+                $idsOf($agent->ownedSourceItems(HilosDbContext::pushSubscriptions, ObjectPushSubscription::userId, '42')),
+            );
+            self::assertSame(['pushSubscriptions'], $reads->exchangeArray([]));
+            self::assertSame(
                 [$agent->readProfileMemory()->user()],
                 $agent->ownedSourceItems(HilosDbContext::users, ObjectUser::id, '42'),
             );
@@ -892,6 +901,10 @@ final class AbstractUserAgentTest extends TestCase
             self::assertSame(
                 ['71'],
                 $idsOf($agent->ownedSourceItems(HilosDbContext::passkeyCredentials, ObjectPasskeyCredential::userId, 42)),
+            );
+            self::assertSame(
+                ['81'],
+                $idsOf($agent->ownedSourceItems(HilosDbContext::pushSubscriptions, ObjectPushSubscription::userId, 42)),
             );
             self::assertSame([], $reads->getArrayCopy(), 'Neither the person\'s row nor a repeated question reads anything');
         } finally {
@@ -913,6 +926,7 @@ final class AbstractUserAgentTest extends TestCase
                 'another collection of the person' => [HilosDbContext::secondFactors, ObjectIdentity::userId],
                 'a sign-in method by its own id' => [HilosDbContext::identities, ObjectIdentity::id],
                 'a passkey by its own id' => [HilosDbContext::passkeyCredentials, ObjectPasskeyCredential::id],
+                'a push device by its own id' => [HilosDbContext::pushSubscriptions, ObjectPushSubscription::id],
                 'the person by another column' => [HilosDbContext::users, ObjectUser::name],
             ] as $case => [$collectionKey, $joinColumn]) {
                 self::assertNull($agent->ownedSourceItems($collectionKey, $joinColumn, 42), $case);
@@ -1001,9 +1015,9 @@ final class AbstractUserAgentTest extends TestCase
 
     /**
      * @param ArrayObject<int, string> $reads Filled with what the agent looks up: the finishing, the admission's
-     *     last step, the sign-in methods, the passkeys
+     *     last step, the sign-in methods, the passkeys, the push devices
      * @param array<string, DbCollection> $replaced Collections standing in for the described ones, by key
-     * @return HilosDbContext Person 42 with sign-in method 91 and passkey 71, neither merged nor being erased
+     * @return HilosDbContext Person 42 with sign-in method 91, passkey 71 and push device 81, neither merged nor being erased
      */
     private function profileDb(ArrayObject $reads, array $replaced = []): HilosDbContext
     {
@@ -1040,6 +1054,15 @@ final class AbstractUserAgentTest extends TestCase
 
             return $passkeys::fromSingleItem($passkey);
         });
+        $device = $this->createStub(PushSubscription::class);
+        $device->method('getIdString')->willReturn('81');
+        $device->method('__get')->willReturnMap([['id', 81], ['userId', 42]]);
+        $devices = $this->createPartialMock(PushSubscriptions::class, ['whereColumnIs']);
+        $devices->method('whereColumnIs')->willReturnCallback(static function () use ($devices, $device, $reads): PushSubscriptions {
+            $reads[] = 'pushSubscriptions';
+
+            return $devices::fromSingleItem($device);
+        });
         $collections = $replaced + [
             HilosDbContext::users => $users,
             HilosDbContext::userMerges => $this->createStub(UserMerges::class),
@@ -1047,6 +1070,7 @@ final class AbstractUserAgentTest extends TestCase
             HilosDbContext::accountOperationAssignments => $assignments,
             HilosDbContext::identities => $identities,
             HilosDbContext::passkeyCredentials => $passkeys,
+            HilosDbContext::pushSubscriptions => $devices,
         ];
         $db = $this->getMockBuilder(HilosDbContext::class)->onlyMethods(['__get'])->getMock();
         $db->method('__get')->willReturnCallback(static fn (string $key): mixed => $collections[$key]);

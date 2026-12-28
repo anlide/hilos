@@ -115,6 +115,7 @@ use Hilos\Database\Exception\View\Collection\ItemNotFoundException;
 use Hilos\Database\Identity\IdentityType;
 use Hilos\Database\Object\Item\Identity as ObjectIdentity;
 use Hilos\Database\Object\Item\PasskeyCredential as ObjectPasskeyCredential;
+use Hilos\Database\Object\Item\PushSubscription as ObjectPushSubscription;
 use Hilos\Database\Object\Item\User as ObjectUser;
 use Hilos\Database\Settings\Exception\SettingException;
 use Hilos\Database\View\Collection\Identities;
@@ -257,10 +258,11 @@ use Throwable;
  * without an answer; their refusals go to this agent's log. Ordinary identity additions are
  * created here from caller-verified material; new-account creation remains at the users library.
  * Creating an enrolment, a set of backup codes or a removal stays with its existing library.
- * To a page it serves the agent hands over the person's ways of signing in, passkeys and own row
- * from its {@see UserProfileMemory} ({@see ownedSourceItems()}, HIL-2699), the second-factor
- * section computed from the same memory ({@see profileSecondFactorState()}, HIL-2700), the
- * account deletion state chosen from it ({@see profileAccountDeletionState()}, HIL-2701), and the
+ * To a page it serves the agent hands over the person's ways of signing in, passkeys, push devices
+ * and own row from its {@see UserProfileMemory} ({@see ownedSourceItems()}, HIL-2699), the
+ * second-factor section computed from the same memory ({@see profileSecondFactorState()}, HIL-2700),
+ * the account deletion state chosen from it ({@see profileAccountDeletionState()}, HIL-2701), the
+ * notification section built from it ({@see profileNotificationPreferences()}, HIL-2705), and the
  * legal acceptances retained in it ({@see profileLegalAcceptances()}, HIL-2707).
  *
  * The agent follows the state of its person (HIL-1939). Open: every frame is served. Erasure
@@ -648,7 +650,7 @@ abstract class AbstractUserAgent extends AbstractAgent implements BrowserSourceO
     }
 
     /**
-     * Answers for the person's ways of signing in, passkeys and own row from the profile memory.
+     * Answers for the person's ways of signing in, passkeys, push devices and own row from the profile memory.
      *
      * Whose rows are asked for is settled first: another person's rows, another collection and
      * another column are null, with no memory built and no admission asked. A refusal of the
@@ -671,6 +673,7 @@ abstract class AbstractUserAgent extends AbstractAgent implements BrowserSourceO
             return match ([$collectionKey, $joinColumn]) {
                 [HilosDbContext::identities, ObjectIdentity::userId] => $this->profileMemory()->identities(),
                 [HilosDbContext::passkeyCredentials, ObjectPasskeyCredential::userId] => $this->profileMemory()->passkeyCredentials(),
+                [HilosDbContext::pushSubscriptions, ObjectPushSubscription::userId] => $this->profileMemory()->pushSubscriptions(),
                 [HilosDbContext::users, ObjectUser::id] => [$this->profileMemory()->user()],
                 default => null,
             };

@@ -4,7 +4,6 @@ declare(strict_types=1);
 
 namespace Demo\Chat\Tests\Integration;
 
-use Demo\Chat\Agents\ChatAgent;
 use Demo\Chat\Agents\Hilos\UserAgent;
 use Demo\Chat\Browser\Data\SelfConnectionBrowserData;
 use Demo\Chat\Browser\List\ProfileDevicesBrowserList;
@@ -287,8 +286,8 @@ final class ProfileSessionsListTest extends IntegrationTestCase
 
         ExecutionContext::run(
             new ExecutionFrame(acceptKey: self::ACCEPT_KEY),
-            static function (): void {
-                new ProfileDevicesPage(new ChatAgent())->onSubscribe(self::ACCEPT_KEY, new PageRouteParams([]));
+            static function () use ($userId): void {
+                new ProfileDevicesPage(new UserAgent((string)$userId))->onSubscribe(self::ACCEPT_KEY, new PageRouteParams([]));
             },
         );
 

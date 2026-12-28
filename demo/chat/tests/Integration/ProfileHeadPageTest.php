@@ -80,6 +80,7 @@ final class ProfileHeadPageTest extends IntegrationTestCase
         ProfileSignInPage::class,
         ProfileNotificationsPage::class,
         ProfileSessionsPage::class,
+        ProfileDevicesPage::class,
         ProfileSecurityPage::class,
         ProfileAgreementsPage::class,
         ProfileAgreementsHistoryPage::class,

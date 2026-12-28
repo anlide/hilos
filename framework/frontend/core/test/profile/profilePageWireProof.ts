@@ -6,6 +6,7 @@ import {
 } from '../../src/profile/secondFactor.js'
 import { pageIdentity } from '../../src/routing/hilosPageIdentity.js'
 import { HilosPages } from '../../src/routing/hilosPages.js'
+import { type ScopeManager } from '../../src/state/ScopeManager.js'
 import { type WireContractCase } from '../wireContract/wireContract.js'
 import { openWirePage } from '../wireContract/wireSocket.js'
 
@@ -16,6 +17,7 @@ import { openWirePage } from '../wireContract/wireSocket.js'
  * @param label Expected heading after the response.
  * @param lead Expected description after the response.
  * @param hasFactor Whether the answer carries an enrolled app and a backup code.
+ * @param readOwnSections Reads what the page's answer carries beyond the shared data.
  * @returns Browser proof for one server response.
  */
 export function profilePageWireProof(
@@ -23,6 +25,7 @@ export function profilePageWireProof(
   label: string,
   lead: string,
   hasFactor: boolean,
+  readOwnSections: (scopes: ScopeManager) => void = () => undefined,
 ): (contractCase: WireContractCase) => void {
   return ({ text }) => {
     const { scopes, deliver, close } = openWirePage(page, {}, { kind: 'page' })
@@ -78,6 +81,7 @@ export function profilePageWireProof(
           { page: HilosPages.PROFILE_DEVICES, label: 'Devices' },
         ],
       })
+      readOwnSections(scopes)
     } finally {
       close()
     }

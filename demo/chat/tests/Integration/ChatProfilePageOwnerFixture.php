@@ -938,12 +938,22 @@ trait ChatProfilePageOwnerFixture
      */
     protected function notificationAnswers(string ...$tabs): array
     {
+        return $this->notificationSectionAnswers(ProfileNotificationsPage::PAGE, ...$tabs);
+    }
+
+    /**
+     * @param string $page Page whose full answer carries the notification section
+     * @param string ...$tabs Tabs expecting one full answer each
+     * @return array<string, PagePayload> Wire-roundtripped full answers of that page
+     */
+    protected function notificationSectionAnswers(string $page, string ...$tabs): array
+    {
         $frames = $this->takeFrames();
         self::assertSame($tabs, array_keys($frames));
 
-        return array_map(static function (PageResponseSignalData|PageSubscriptionErrorSignalData $frame): PagePayload {
+        return array_map(static function (PageResponseSignalData|PageSubscriptionErrorSignalData $frame) use ($page): PagePayload {
             self::assertInstanceOf(PageResponseSignalData::class, $frame);
-            self::assertSame(ProfileNotificationsPage::PAGE, $frame->pageKey);
+            self::assertSame($page, $frame->pageKey);
             $payload = PageResponseSignalData::fromArray($frame->toArray())->payload;
             self::assertArrayHasKey(ProfileNotificationsPage::NOTIFICATION_SECTION, $payload->data);
 
@@ -952,7 +962,7 @@ trait ChatProfilePageOwnerFixture
     }
 
     /**
-     * @param PagePayload $payload Full notification page answer
+     * @param PagePayload $payload Full answer carrying the notification section
      * @param string $channel Channel name
      * @return array<string, mixed> Channel row from the answer
      */
@@ -969,7 +979,7 @@ trait ChatProfilePageOwnerFixture
     }
 
     /**
-     * @param PagePayload $payload Full notification page answer
+     * @param PagePayload $payload Full answer carrying the notification section
      * @param string $channel Channel name
      * @param bool $hasAddress Whether the channel can deliver
      * @param ?string $address Display address, when the channel has one

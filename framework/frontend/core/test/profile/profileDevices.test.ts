@@ -8,14 +8,17 @@ import {
   createSignal,
   HILOS_PROFILE_DEVICE_REMOVE_COPY,
   hilosProfileDeviceKind,
+  notificationPreferencesSectionSchema,
   profilePushChannel,
   PROFILE_DEVICE_REMOVE_ACTION,
+  PROFILE_NOTIFICATION_PREFERENCES_SECTION,
   resolveHilosProfileDevices,
   type ActionHandle,
   type HilosProfileDevice,
   type HilosProfileDeviceKind,
 } from '../../src/base/index.js'
 import { HilosPages } from '../../src/routing/hilosPages.js'
+import { type ScopeManager } from '../../src/state/ScopeManager.js'
 import { deferred, Socket } from '../status/fixtures.js'
 import { readWireContract } from '../wireContract/wireContract.js'
 import { profilePageWireProof } from './profilePageWireProof.js'
@@ -26,9 +29,41 @@ describe('profile devices', () => {
     const label = 'Devices'
     const lead =
       'Where push notifications are delivered. Not the same as sessions.'
+    const readsPushChannel =
+      (userId: number, hasAddress: boolean) => (scopes: ScopeManager) => {
+        const section = notificationPreferencesSectionSchema.parse(
+          scopes.pageDataSignal(PROFILE_NOTIFICATION_PREFERENCES_SECTION).get(),
+        )
+        expect(section.userId).toBe(userId)
+        expect(section.mandatoryNote).toBe(true)
+        expect(
+          section.channels.map((row) => [
+            row.channel,
+            row.allowed,
+            row.hasAddress,
+          ]),
+        ).toStrictEqual([['push', true, hasAddress]])
+        expect(profilePushChannel(section.channels)).toStrictEqual({
+          channel: 'push',
+          label: 'Push',
+          vapidPublicKey: 'profile-devices-vapid-public',
+        })
+      }
     await readWireContract('page/hilos_profile_devices.json').prove({
-      'without-factor': profilePageWireProof(page, label, lead, false),
-      'with-factor': profilePageWireProof(page, label, lead, true),
+      'without-factor': profilePageWireProof(
+        page,
+        label,
+        lead,
+        false,
+        readsPushChannel(1, true),
+      ),
+      'with-factor': profilePageWireProof(
+        page,
+        label,
+        lead,
+        true,
+        readsPushChannel(2, false),
+      ),
     })
   })
 
