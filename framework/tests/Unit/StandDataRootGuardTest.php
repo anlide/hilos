@@ -16,10 +16,11 @@ require_once __DIR__ . '/../../../scripts/stand-registry.php';
  * every archive without a ready row. Ordinary stands bind data/test; cluster stands use named
  * volumes. The existing isolation pass covers every demo registry row and cluster aggregate.
  *
- * The ownership pass also covers framework/frontend tools, restricted to the effective test profile
- * in a shared compose file. Every demo needs its data/.gitignore parent. A writable clone bind needs
- * the common writer entrypoint, a writable /app or /hilos owner root and explicit output directories.
- * Read-only clone readers, including root PHPUnit with container-local storage, need no writer.
+ * The ownership pass also covers framework/frontend tools and the component stands, restricted to the
+ * effective test profile in a shared compose file. Every demo needs its data/.gitignore parent.
+ * A writable clone bind needs the common writer entrypoint, a writable /app or /hilos owner root and
+ * explicit output directories. Read-only clone readers, including root PHPUnit with container-local
+ * storage, need no writer.
  * Runtime tests, rather than this text guard, prove the process identity and repair of old outputs.
  *
  * The small reader follows one level of extends, including same-file references, and declared
@@ -337,14 +338,18 @@ final class StandDataRootGuardTest extends TestCase
         $this->assertGreaterThan(0, count($this->standVerdicts()), 'no service mounting the project was found - the reader stopped seeing them');
     }
 
-    /** All registry rows enter ownership coverage, including the two shared tool stands and twelve demo projects. */
+    /** All registry rows enter ownership coverage, including the three shared tool stands and thirteen demo projects. */
     public function testOwnershipCoversTheRegistryAndDemoDataMarkers(): void
     {
         $problems = array_values(array_filter($this->standVerdicts(true)));
         $this->assertSame([], $problems, implode(PHP_EOL, $problems));
         $this->assertCount(13, array_unique(array_column($this->demoStands(), 'cwd')));
 
-        foreach (['framework' => 'hilos-deps-test', 'frontend' => 'hilos-frontend-cli'] as $id => $writer) {
+        foreach ([
+            'framework' => 'hilos-deps-test',
+            'frontend' => 'hilos-frontend-cli',
+            'component-stands' => 'component-stands-e2e-runner',
+        ] as $id => $writer) {
             $stand = standById($this->repositoryRoot(), $id);
             $this->assertNotNull($stand);
             $path = $stand['composeFile'];
@@ -522,7 +527,7 @@ final class StandDataRootGuardTest extends TestCase
      * The verdict on every service of the demo stands that mounts the project or that the guard
      * cannot read.
      *
-     * @param bool $ownership Include framework/frontend writers and demo data-parent markers
+     * @param bool $ownership Include framework/frontend and component stands writers and demo data-parent markers
      * @return list<?string> One sentence per failure, null per service that holds the rule
      */
     private function standVerdicts(bool $ownership = false): array

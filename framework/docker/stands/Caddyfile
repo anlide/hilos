@@ -1,0 +1,37 @@
+# Static HTTPS server of the SDK component pages.
+#
+# Serves the build in framework/frontend/stands/dist to the browser of a test
+# instance and, through docker-compose.stands.local.yml, to a person's browser.
+{
+	# Nothing reconfigures a running server.
+	admin off
+	# HTTPS only: no listener on port 80.
+	auto_https disable_redirects
+	# Nothing inside the container has to trust the CA.
+	skip_install_trust
+	servers {
+		# No HTTP/3: it advertises port 443 to the browser, and behind a
+		# published port that is somebody else's address.
+		protocols h1 h2
+	}
+	pki {
+		ca local {
+			# Has to outlive the certificates it signs.
+			intermediate_lifetime 8760h
+		}
+	}
+}
+
+https://localhost, https://stands.hilos {
+	tls {
+		issuer internal {
+			# The default is 12 hours, and a browser would ask to accept a new
+			# certificate twice a day.
+			lifetime 8640h
+		}
+	}
+	root * /srv/frontend/stands/dist
+	# The browser checks every answer, so a new build shows after a reload.
+	header Cache-Control no-cache
+	file_server
+}

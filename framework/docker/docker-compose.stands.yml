@@ -1,0 +1,78 @@
+# The component stands: a static HTTPS server over the built SDK component pages,
+# and the browser that tests them.
+#
+# A compose project of its own, for the reason docker-compose.frontend.yml gives:
+# a `down` reaches everything inside its project and nothing outside it. There is
+# no daemon, database, mail service or gateway here - the pages are files.
+#
+# The project declares no network, so it takes no subnet and no octet of
+# scripts/stand-instance.php: the server sits on Docker's built-in bridge and the
+# browser joins the server's own network.
+#
+# No port is published. The server for viewing by hand is another project,
+# docker-compose.stands.local.yml.
+
+name: hilos-component-stands${HILOS_STAND_SUFFIX:-}
+
+services:
+  # Starting the browser starts this server, and it stays up for the next run.
+  component-stands-server:
+    cpu_shares: ${HILOS_STAND_CPU_SHARES:-0}
+    image: caddy:2.11.9-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
+    container_name: hilos-component-stands-server${HILOS_STAND_SUFFIX:-}
+    network_mode: bridge
+    volumes:
+      - ./stands/Caddyfile:/etc/caddy/Caddyfile:ro
+      # The parent of the build output, not the output itself: Docker would create
+      # a missing stands/dist as root, and a replaced one would stay the old
+      # directory for a running container.
+      - ../frontend:/srv/frontend:ro
+    # Ready means it answers over HTTPS with any status: before the first build
+    # that answer is 404.
+    healthcheck:
+      test: ["CMD-SHELL", "wget -S --no-check-certificate -O /dev/null https://localhost/ 2>&1 | grep -q HTTP/"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+      start_period: 3s
+
+  # The official image ships the browsers - its version tag MUST match
+  # `@playwright/test` of the suite, otherwise Playwright cannot locate its
+  # browser executables.
+  component-stands-e2e-runner:
+    cpu_shares: ${HILOS_STAND_CPU_SHARES:-0}
+    image: mcr.microsoft.com/playwright:v1.64.1-noble@sha256:2f05f8a734509a7b3f26a912639488ee08f58a7b292d14d62271bcff9038768f
+    container_name: hilos-component-stands-e2e-runner${HILOS_STAND_SUFFIX:-}
+    profiles:
+      - e2e
+    # The server's network is the browser's, so https://localhost/ is the server
+    # in every instance.
+    network_mode: "service:component-stands-server"
+    depends_on:
+      component-stands-server:
+        condition: service_healthy
+    # The browser's scratch lives in memory: chromium runs with
+    # --disable-dev-shm-usage, so its shared memory and profile churn land in /tmp.
+    tmpfs:
+      - /tmp
+    volumes:
+      - ../..:/hilos
+    working_dir: /hilos/framework/frontend/stands/e2e
+    entrypoint: [sh, /hilos/framework/docker/test-writer-entrypoint.sh]
+    command: ["node"]
+    environment:
+      HILOS_TEST_OWNER_ROOT: /hilos
+      HILOS_TEST_WRITE_DIRS: >-
+        /hilos/framework/frontend/stands/e2e/node_modules
+        /hilos/framework/frontend/stands/e2e/test-results
+        /hilos/framework/frontend/stands/e2e/playwright-report
+      HOME: /tmp
+      BASE_URL: https://localhost
+      CI: "1"
+      NPM_CONFIG_UPDATE_NOTIFIER: "false"
+      # A factor pinned by hand for every Playwright cap. Empty means "no
+      # override" and leaves the suite on the host heuristic.
+      HILOS_E2E_TIMEOUT_SCALE: ${HILOS_E2E_TIMEOUT_SCALE:-}
+    # A crashing browser must not drop a core file into the bind-mounted project.
+    ulimits:
+      core: 0

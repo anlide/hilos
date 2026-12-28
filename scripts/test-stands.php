@@ -63,6 +63,16 @@ return [
         'holdsDatabase' => false,
     ],
     [
+        'id' => 'component-stands',
+        'cwd' => '.',
+        'composeFile' => 'framework/docker/docker-compose.stands.yml',
+        'project' => 'hilos-component-stands' . standInstanceSuffix(),
+        'mode' => 'project',
+        'profiles' => [],
+        'networks' => [],
+        'holdsDatabase' => false,
+    ],
+    [
         'id' => 'chat',
         'cwd' => 'demo/chat',
         'composeFile' => 'docker/docker-compose.test.yml',

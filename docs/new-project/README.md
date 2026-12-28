@@ -281,6 +281,7 @@ registry of taken host ports:
 | chat local | 33060 | 8090/8091/8092 (+8093 legacy) | 8025 (dev 8028) | https 443 | 5173 | 10.196 |
 | chat test | 33061 | 8095/8096/8097 | — | http 8086 / https 8446 | — | 10.186 |
 | framework test | 33062 | — | — | — | — | 10.189 |
+| component stands local | — | — | — | https 8449 | — | — |
 | tasks local | 33063 | 8098/8099/8100 | 8026 (dev 8029) | https 444 | 5174 | 10.197 |
 | tasks test | 33064 | 8101/8102/8103 | — | http 8087 / https 8447 | — | 10.187 |
 | polls local | 33065 | 8104/8105/8106 | 8027 (dev 8030) | https 8445 | 5175 | 10.198 |
@@ -314,8 +315,9 @@ registry of taken host ports:
 | retired five-node stand — 10.185 stays unassigned (HIL-1218) | — | — | — | — | — | 10.185 |
 
 Every number comes from the stack's own compose file — the `${…:-N}` defaults
-of `demo/<demo>/docker/docker-compose.{local,dev,test}.yml` and of
-`framework/docker/docker-compose.yml` — and the subnet from the same files
+of `demo/<demo>/docker/docker-compose.{local,dev,test}.yml`, of
+`framework/docker/docker-compose.yml` and of
+`framework/docker/docker-compose.stands.local.yml` — and the subnet from the same files
 (`DOCKER_NETWORK_SUBNET`, `DOCKER_TEST_NETWORK_SUBNET`). Local nginx publishes
 https only; Mailpit is published by the local and dev stacks. A row whose
 Stack cell carries a marker is reserved for that activation; its compose

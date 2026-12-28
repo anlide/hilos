@@ -23,6 +23,19 @@ opens its own block rather than extending an old one.
 to this, and a stack with a `docker/docker-compose.cluster.yml` needs its row in
 `scripts/test-stands.php`.
 
+**A stand without a network of its own.** A stand that needs no fixed address takes
+no subnet and no octet. The component stands,
+[`framework/docker/docker-compose.stands.yml`](../../../framework/docker/docker-compose.stands.yml),
+declare no network: the static HTTPS server sits on Docker's built-in bridge
+(`network_mode: bridge`), and the browser joins the server's network
+(`network_mode: "service:component-stands-server"`), so in every instance
+`https://localhost/` is that instance's own server. The test project publishes no
+host port. The port belongs to a separate local project,
+`framework/docker/docker-compose.stands.local.yml`, which a person opens in a
+browser. That project has no row in `scripts/test-stands.php`, so no test teardown
+stops it, and `framework/tests/Unit/StandTeardownTest.php` keeps its name apart from
+every project of the registry.
+
 **CPU weight of a stand.** Every stand service reads `cpu_shares` from
 `HILOS_STAND_CPU_SHARES`; unset, it is `0`, which docker reads as its own default.
 A check run beside a full run on another instance lowers it, so the full run keeps

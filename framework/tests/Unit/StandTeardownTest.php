@@ -132,6 +132,38 @@ final class StandTeardownTest extends TestCase
         $this->assertSame('framework/docker/docker-compose.frontend.yml', $byId['frontend']['composeFile']);
     }
 
+    /** The component stands are one whole project, and nobody asks it for a database it does not have. */
+    public function testTheComponentStandsAreAProjectWithoutADatabase(): void
+    {
+        $byId = array_column(self::standsOfInstance(false), null, 'id');
+        $this->assertArrayHasKey('component-stands', $byId);
+        $this->assertSame('hilos-component-stands', $byId['component-stands']['project']);
+        $this->assertSame('project', $byId['component-stands']['mode']);
+        $this->assertSame('framework/docker/docker-compose.stands.yml', $byId['component-stands']['composeFile']);
+        $this->assertFalse($byId['component-stands']['holdsDatabase']);
+    }
+
+    /**
+     * The component stands server a person keeps open belongs to no instance. Renamed to a
+     * project of the registry, it would be taken down with the tests of that instance.
+     * The name is read as raw text, so a variable or quotes must not pass as a name of its own.
+     */
+    public function testTheLocalComponentStandsServerIsNotATestStand(): void
+    {
+        $compose = file_get_contents(__DIR__ . '/../../docker/docker-compose.stands.local.yml');
+        $this->assertIsString($compose);
+        $this->assertSame(1, preg_match('/^name: ([a-z0-9-]+)$/m', $compose, $name), 'the local project name must be literal');
+
+        $projects = array_column(self::standsOfInstance(false), 'project');
+        for ($instance = STAND_INSTANCE_MIN; $instance <= STAND_INSTANCE_MAX; $instance++) {
+            $suffix = standInstanceEnvironment($instance)[STAND_INSTANCE_SUFFIX_VAR];
+            $projects = array_merge($projects, array_column(self::standsOfInstance($suffix), 'project'));
+            $this->assertContains('hilos-component-stands' . $suffix, $projects);
+        }
+
+        $this->assertNotContains($name[1], $projects);
+    }
+
     /** A demo stand goes down as a whole project, orphans included. */
     public function testDropsADemoStandAsAWholeProject(): void
     {

@@ -2846,8 +2846,16 @@ for the additional accessibility consumers and the separate sorting changes.
    command consumes those packages and builds the pages of all three SDKs
    from `framework/frontend/stands/{vue,react,angular}` into a common output
    directory independently of the demos (not in the code yet — HIL-2923).
-2. A separate Docker project runs only a static HTTPS server and Playwright,
-   with access over the Docker network and local HTTPS (not in the code yet — HIL-2924).
+2. A separate Docker project, `framework/docker/docker-compose.stands.yml`,
+   runs only a static HTTPS server over `framework/frontend/stands/dist` and a
+   Playwright container in the server's own network. Starting that container
+   starts the server and waits until it answers; the address inside Docker is
+   `https://localhost/`. To view the pages by hand, `composer run component-stands:up`
+   starts the same server as a project of its own at `https://localhost:8449/`,
+   on loopback by default, and `composer run component-stands:down` stops it.
+   `composer run test:component-stands:down` takes the test project down and
+   leaves that one running. See
+   [A stand without a network of its own](../testing/stand-compose.md).
 3. On that existing build, `framework/frontend/stands/e2e` runs the whole
    suite or a selected file or scenario without a daemon, database, mail
    service or gateway, and fails an empty selection (not in the code yet — HIL-2925).

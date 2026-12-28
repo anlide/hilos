@@ -1,0 +1,16 @@
+# The component stands for a person's browser: the server of
+# docker-compose.stands.yml, published on this machine's loopback by default.
+#
+# A project of its own and not a row of scripts/test-stands.php, so no test
+# teardown stops it. One per machine: the name carries no instance suffix, and it
+# serves the build of the checkout it was started from.
+
+name: hilos-component-stands-local
+
+services:
+  component-stands-server:
+    extends: {file: docker-compose.stands.yml, service: component-stands-server}
+    container_name: hilos-component-stands-server-local
+    ports:
+      - "${HILOS_BIND_HOST:-127.0.0.1}:${COMPONENT_STANDS_HTTPS_PORT:-8449}:443"
+    restart: unless-stopped
