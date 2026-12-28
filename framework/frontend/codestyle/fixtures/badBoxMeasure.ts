@@ -1,6 +1,6 @@
 // Deliberately broken measurements: direct, inside evaluate, and hidden in a
 // helper. Two calls on one line still owe two reports. Only the fixture test
-// reads this file; it sits outside the demo roots the guard scans.
+// reads this file; it sits outside the e2e roots the guard scans.
 import type { Locator } from '@playwright/test'
 
 /** A spec reaching for the box itself. */

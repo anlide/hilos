@@ -3,13 +3,20 @@
 // which runs every rule of this project against one baseline — a rule holding a
 // repository assertion of its own would be a second guard, and the baseline is
 // one file.
-import { readFileSync } from 'node:fs'
+import {
+  mkdtempSync,
+  mkdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs'
+import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 import { expect, it } from 'vitest'
 
-import { checkSource } from './e2eGoto.js'
+import { checkRepository, checkSource } from './e2eGoto.js'
 
 /** framework/frontend/codestyle → framework/frontend → framework → the repository. */
 const REPOSITORY_ROOT = join(
@@ -24,8 +31,9 @@ const FIXTURES = 'framework/frontend/codestyle/fixtures'
 
 /** The tail every report line carries, kept in one place so a test reads short. */
 const REASON =
-  ' — a spec opens a page through gotoPage(), not through goto(), which waits' +
-  " for the document and not for the subscription's answer" +
+  ' — a spec opens a product page through gotoPage() and a component stand' +
+  ' through openTableFixture(), not through goto(), which waits for the document' +
+  " and not for the page's own readiness" +
   ' (see docs/agents/frontend/testing-strategy.md)'
 
 /**
@@ -115,4 +123,37 @@ it('does not take a same-named constant from anywhere else for the stand base', 
         'await page.goto(`${STAND_GATEWAY_URL}/oauth/github/authorize`)\n',
     ),
   ).toEqual([`E2E-PAGE-GOTO ${spec}:2${REASON}`])
+})
+
+it('scans every demo and the stands including helpers, leaving the wrappers, stand pages and dependencies out', () => {
+  const repositoryRoot = mkdtempSync(join(tmpdir(), 'hilos-e2e-goto-'))
+  const scanned = [
+    'demo/chat/tests/e2e/helpers/product.ts',
+    'demo/chat/tests/e2e/tests/about.spec.ts',
+    'demo/tasks/tests/e2e/tests/about.spec.ts',
+    'framework/frontend/stands/e2e/helpers/stand.ts',
+    'framework/frontend/stands/e2e/tests/modal.spec.ts',
+  ]
+  const excluded = [
+    'framework/frontend/e2e/page.ts',
+    'framework/frontend/e2e/table.ts',
+    'demo/chat/tests/e2e/node_modules/library/index.ts',
+    'demo/chat/frontend/src/open.ts',
+    'framework/frontend/stands/vue/modal.ts',
+  ]
+
+  try {
+    expect(checkRepository(repositoryRoot)).toEqual([])
+    mkdirSync(join(repositoryRoot, 'demo/without-e2e'), { recursive: true })
+    for (const path of [...scanned, ...excluded]) {
+      const full = join(repositoryRoot, path)
+      mkdirSync(dirname(full), { recursive: true })
+      writeFileSync(full, 'await page.goto(path)\n')
+    }
+    expect(checkRepository(repositoryRoot)).toEqual(
+      scanned.map((path) => `E2E-PAGE-GOTO ${path}:1${REASON}`),
+    )
+  } finally {
+    rmSync(repositoryRoot, { recursive: true, force: true })
+  }
 })

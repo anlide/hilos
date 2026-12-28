@@ -8,7 +8,7 @@
 // pages or people, over heights alone, over palettes kept as data or a palette
 // list without dark, and one that reaches a width only through a call, an import
 // or options that may hold no viewport. Only the fixture test reads this file;
-// it sits outside the demo roots the guard scans.
+// it sits outside the e2e roots the guard scans.
 import { defineConfig, devices, test } from '@playwright/test'
 import type { Browser, Expect, Page } from '@playwright/test'
 

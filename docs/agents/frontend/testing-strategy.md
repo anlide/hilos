@@ -375,7 +375,7 @@ file named like one of them is refused the dark theme like any other spec.
 The exception is for a dedicated [geometry spec of a real SDK component on its own stand](#geometry--clipping-movement-and-blocked-actions),
 with permission for its exact path. Run it at **1440, 768 and 375** in the
 light theme. It may loop over those widths. Today
-[`GEOMETRY_STAND_SPEC_PATHS`](../../../framework/frontend/codestyle/e2eDisplay.ts#L91-L101)
+[`GEOMETRY_STAND_SPEC_PATHS`](../../../framework/frontend/codestyle/e2eDisplay.ts#L95-L105)
 permits these six paths.
 
 | SDK | Modal spec | Popup spec |
@@ -2375,7 +2375,8 @@ the useful behavior and accessibility checks. Do not pin colors, classes,
 DOM order, a layout snapshot or absolute coordinates.
 
 Use the [shared geometry toolbox](../../../framework/frontend/e2e/geometry.ts).
-Keep raw box measurements out of specs and demo helpers.
+Keep raw box measurements out of specs and their helpers, in the demos and in
+`framework/frontend/stands/e2e`.
 [`E2E-BOX-MEASURE`](../code-style/automated-checks.md#e2e-box-measure)
 reports direct `boundingBox()` and `getBoundingClientRect()` calls there.
 Exact counters, remaining scroll distance and document height measured with

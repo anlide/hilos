@@ -2,7 +2,8 @@
 // docs/agents/frontend/testing-strategy.md: an e2e spec runs in the light theme
 // at the desktop width its config gives it. A narrow screen or the dark palette
 // repeats a scenario without reaching another server path, and the full run pays
-// for it in minutes.
+// for it in minutes. Every e2e root of e2eRoots.ts is judged, the demos' and the
+// component stands', and with them the shared guest-theme scenario.
 //
 // The screen is read where a spec sets it and nowhere else: setViewportSize();
 // the `viewport` and `colorScheme` of newContext(), newPage() and test.use(),
@@ -39,10 +40,12 @@
 // exact path too, these widths are not below the desktop, and a loop over widths
 // is no width loop when every width it proves is one of them. Any other width, a
 // loop with another or an unknown width, and dark are refused there as anywhere.
-import { type Dirent, existsSync, readdirSync, readFileSync } from 'node:fs'
-import { join, relative, sep } from 'node:path'
+import { existsSync, readFileSync } from 'node:fs'
+import { join } from 'node:path'
 
 import ts from 'typescript'
+
+import { scannedE2eFiles } from './e2eRoots.js'
 
 /** Rule id, listed once in automated-checks.md. */
 export const E2E_LIGHT_DESKTOP_RULE_ID = 'E2E-LIGHT-DESKTOP'
@@ -54,7 +57,7 @@ const DOC =
 /** The narrowest viewport width a spec may set: the desktop width, itself allowed. */
 const DESKTOP_MIN_WIDTH = 1024
 
-/** The shared guest-theme scenario is scanned alongside its local demo entries. */
+/** The shared guest-theme scenario, scanned alongside the e2e roots. */
 const GUEST_THEME_SCENARIOS = 'framework/frontend/e2e/themeGuestScenarios.ts'
 
 /**
@@ -86,9 +89,10 @@ const THEME_SPEC_PATHS = [
  * The specs that check a component's geometry on its own stand (HIL-2092), the
  * one place a spec may set the widths of the stand and loop over them. Exact
  * paths: a file of the same name in another demo or another directory is not
- * one of them.
+ * one of them. A spec that moves has its path here replaced in the same change,
+ * so that the address it left keeps no permission.
  */
-const GEOMETRY_STAND_SPEC_PATHS = [
+export const GEOMETRY_STAND_SPEC_PATHS = [
   'demo/pmd/tests/e2e/tests/modal-geometry.spec.ts',
   'demo/solar-system-model/tests/e2e/tests/modal-geometry.spec.ts',
   'demo/online-testing/tests/e2e/tests/modal-geometry.spec.ts',
@@ -163,18 +167,6 @@ const LOOP_METHODS = ['forEach', 'map']
  * options nest a few levels; the bound is what ends a pathological one.
  */
 const READ_DEPTH_LIMIT = 32
-
-/** Where the demos live; each one's e2e root is scanned. */
-const DEMO_DIRECTORY = 'demo'
-
-/** E2E root inside a demo, appended to that demo's own directory. */
-const DEMO_E2E_ROOT = 'tests/e2e'
-
-/** Extension of the files this checker reads. */
-const SOURCE_EXTENSION = '.ts'
-
-/** Never walked: a dependency tree is not this repository's code. */
-const SKIPPED_DIRECTORY = 'node_modules'
 
 /**
  * What this file proves an expression evaluates to. `values` lists every value
@@ -260,9 +252,14 @@ const START: Trail = { consts: new Set(), depth: 0 }
  *
  * @param relativePath Path of the file from the repository root, as it appears in the report
  * @param source Contents of the file
+ * @param geometryStandPaths Exact paths of the geometry stand specs
  * @returns One finished report line per offending site
  */
-export function checkSource(relativePath: string, source: string): string[] {
+export function checkSource(
+  relativePath: string,
+  source: string,
+  geometryStandPaths: readonly string[] = GEOMETRY_STAND_SPEC_PATHS,
+): string[] {
   const sourceFile = ts.createSourceFile(
     relativePath,
     source,
@@ -270,7 +267,7 @@ export function checkSource(relativePath: string, source: string): string[] {
     true,
   )
   const darkAllowed = THEME_SPEC_PATHS.includes(relativePath)
-  const standWidths = GEOMETRY_STAND_SPEC_PATHS.includes(relativePath)
+  const standWidths = geometryStandPaths.includes(relativePath)
   const sites = new Map<ts.Node, Set<string>>()
 
   const visit = (node: ts.Node): void => {
@@ -299,28 +296,29 @@ export function checkSource(relativePath: string, source: string): string[] {
 }
 
 /**
- * Reports every narrowed or darkened screen in the demos' e2e roots and the
- * shared guest-theme scenario, in path order.
+ * Reports every narrowed or darkened screen in the e2e roots and the shared
+ * guest-theme scenario, in path order.
  *
  * @param repositoryRoot Absolute path of the repository root
+ * @param geometryStandPaths Exact paths of the geometry stand specs
  * @returns One finished report line per offending site
  */
-export function checkRepository(repositoryRoot: string): string[] {
+export function checkRepository(
+  repositoryRoot: string,
+  geometryStandPaths: readonly string[] = GEOMETRY_STAND_SPEC_PATHS,
+): string[] {
   const lines: string[] = []
-
-  for (const root of scannedRoots(repositoryRoot)) {
-    for (const file of typeScriptFiles(join(repositoryRoot, root))) {
-      const relativePath = relative(repositoryRoot, file).split(sep).join('/')
-      lines.push(...checkSource(relativePath, readFileSync(file, 'utf8')))
-    }
+  const files = scannedE2eFiles(repositoryRoot)
+  if (existsSync(join(repositoryRoot, GUEST_THEME_SCENARIOS))) {
+    files.push(GUEST_THEME_SCENARIOS)
   }
 
-  const guestThemeScenarios = join(repositoryRoot, GUEST_THEME_SCENARIOS)
-  if (existsSync(guestThemeScenarios)) {
+  for (const relativePath of files.sort()) {
     lines.push(
       ...checkSource(
-        GUEST_THEME_SCENARIOS,
-        readFileSync(guestThemeScenarios, 'utf8'),
+        relativePath,
+        readFileSync(join(repositoryRoot, relativePath), 'utf8'),
+        geometryStandPaths,
       ),
     )
   }
@@ -1132,56 +1130,5 @@ function report(
   return (
     `${E2E_LIGHT_DESKTOP_RULE_ID} ${relativePath}:${line} — ${listed}` +
     ` (see ${DOC})`
-  )
-}
-
-/**
- * @param repositoryRoot Absolute path of the repository root
- * @returns Scanned roots, relative to it, in name order
- */
-function scannedRoots(repositoryRoot: string): string[] {
-  const demoDirectory = join(repositoryRoot, DEMO_DIRECTORY)
-  if (!existsSync(demoDirectory)) {
-    return []
-  }
-
-  return entriesOf(demoDirectory)
-    .filter((entry) => entry.isDirectory())
-    .map((entry) => `${DEMO_DIRECTORY}/${entry.name}/${DEMO_E2E_ROOT}`)
-    .filter((root) => existsSync(join(repositoryRoot, root)))
-}
-
-/**
- * @param directory Absolute path of the directory to walk
- * @returns Absolute paths of the TypeScript files below it, in name order
- */
-function typeScriptFiles(directory: string): string[] {
-  const files: string[] = []
-
-  for (const entry of entriesOf(directory)) {
-    if (entry.name === SKIPPED_DIRECTORY) {
-      continue
-    }
-    const full = join(directory, entry.name)
-    if (entry.isDirectory()) {
-      files.push(...typeScriptFiles(full))
-    } else if (entry.name.endsWith(SOURCE_EXTENSION)) {
-      files.push(full)
-    }
-  }
-
-  return files
-}
-
-/**
- * The listing is sorted here rather than taken in the order the file system
- * hands it over, so that the report reads the same on every machine.
- *
- * @param directory Absolute path of a directory
- * @returns Its entries, by name
- */
-function entriesOf(directory: string): Dirent[] {
-  return readdirSync(directory, { withFileTypes: true }).sort((left, right) =>
-    left.name < right.name ? -1 : 1,
   )
 }

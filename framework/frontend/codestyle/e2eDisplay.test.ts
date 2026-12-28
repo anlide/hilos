@@ -2,8 +2,11 @@
 // written here under real demo paths, since the theme specs and the geometry
 // stand specs are named by path.
 // The real e2e roots are judged by guard.test.ts against the shared baseline,
-// never by a second guard.
+// never by a second guard. Of those roots this file asks one thing, whether each
+// permitted geometry path names a file: that judges the list, not the style, and
+// reads no baseline.
 import {
+  existsSync,
   mkdtempSync,
   mkdirSync,
   readFileSync,
@@ -16,7 +19,11 @@ import { fileURLToPath } from 'node:url'
 
 import { expect, it } from 'vitest'
 
-import { checkRepository, checkSource } from './e2eDisplay.js'
+import {
+  checkRepository,
+  checkSource,
+  GEOMETRY_STAND_SPEC_PATHS,
+} from './e2eDisplay.js'
 
 /** framework/frontend/codestyle → framework/frontend → framework → the repository. */
 const REPOSITORY_ROOT = join(
@@ -249,6 +256,8 @@ it('refuses the screens of the stand in a geometry file the list does not name',
     'demo/pmd/tests/e2e/tests/table-geometry.spec.ts',
     // The stand spec, by its name, in another demo.
     'demo/chat/tests/e2e/tests/modal-geometry.spec.ts',
+    // A table's stand spec, which is checked at the desktop width alone.
+    'framework/frontend/stands/e2e/tests/vue-table.spec.ts',
   ]
 
   for (const path of lookAlikes) {
@@ -287,6 +296,62 @@ it('refuses dark in the geometry stand spec, where its screens pass', () => {
   }
 })
 
+it('permits the six listed geometry paths and no other', () => {
+  expect(GEOMETRY_STAND_SPEC_PATHS).toEqual(GEOMETRY_STANDS)
+})
+
+it('permits no geometry path without a file, which any new file of that name would inherit', () => {
+  expect(
+    GEOMETRY_STAND_SPEC_PATHS.filter(
+      (path) => !existsSync(join(REPOSITORY_ROOT, path)),
+    ),
+  ).toEqual([])
+})
+
+it('moves the permission of a geometry stand spec with its path, leaving none at the old address or beside the new one', () => {
+  const repositoryRoot = mkdtempSync(join(tmpdir(), 'hilos-e2e-move-'))
+  const inDemo = 'demo/pmd/tests/e2e/tests/modal-geometry.spec.ts'
+  const neighbor =
+    'framework/frontend/stands/e2e/tests/react-modal-geometry.spec.ts'
+  const inStands =
+    'framework/frontend/stands/e2e/tests/vue-modal-geometry.spec.ts'
+  const refused = (path: string): string[] => [
+    `E2E-LIGHT-DESKTOP ${path}:8${NARROW_LOOP}`,
+    `E2E-LIGHT-DESKTOP ${path}:11${NARROW}`,
+  ]
+
+  try {
+    for (const path of [inDemo, neighbor, inStands]) {
+      const full = join(repositoryRoot, path)
+      mkdirSync(dirname(full), { recursive: true })
+      writeFileSync(full, STAND_SCREENS)
+    }
+    expect(checkRepository(repositoryRoot, [inDemo])).toEqual([
+      ...refused(neighbor),
+      ...refused(inStands),
+    ])
+    expect(checkRepository(repositoryRoot, [inStands])).toEqual([
+      ...refused(inDemo),
+      ...refused(neighbor),
+    ])
+  } finally {
+    rmSync(repositoryRoot, { recursive: true, force: true })
+  }
+})
+
+it('refuses dark and any other width at a permitted address in the stands', () => {
+  const path = 'framework/frontend/stands/e2e/tests/vue-modal-geometry.spec.ts'
+  const otherWidth = 'await page.setViewportSize({ width: 320, height: 568 })\n'
+
+  expect(checkSource(path, STAND_SCREENS, [path])).toEqual([])
+  expect(checkSource(path, screensLoop('dark'), [path])).toEqual([
+    `E2E-LIGHT-DESKTOP ${path}:8${DARK}`,
+  ])
+  expect(checkSource(path, otherWidth, [path])).toEqual([
+    `E2E-LIGHT-DESKTOP ${path}:1${NARROW}`,
+  ])
+})
+
 it('reads the dark the privacy sweep seeds as stored data, and exempts nothing else there', () => {
   const path = 'demo/polls/tests/e2e/tests/privacy-erase.spec.ts'
   const seeded =
@@ -303,7 +368,7 @@ it('reads the dark the privacy sweep seeds as stored data, and exempts nothing e
   ).toEqual([`E2E-LIGHT-DESKTOP ${path}:7${DARK}`])
 })
 
-it('scans every demo e2e root and the shared guest-theme scenario, and nothing else', () => {
+it('scans every demo e2e root, the stands and the shared guest-theme scenario, and nothing else', () => {
   const repositoryRoot = mkdtempSync(join(tmpdir(), 'hilos-e2e-display-'))
   const scanned = [
     'demo/binance-btc-tracker/tests/e2e/cluster/live/size.spec.ts',
@@ -313,6 +378,8 @@ it('scans every demo e2e root and the shared guest-theme scenario, and nothing e
     'demo/chat/tests/e2e/tests/room.spec.ts',
     'demo/tasks/tests/e2e/global-setup.ts',
     'framework/frontend/e2e/themeGuestScenarios.ts',
+    'framework/frontend/stands/e2e/playwright.config.ts',
+    'framework/frontend/stands/e2e/tests/modal.spec.ts',
   ]
   const excluded = [
     'framework/frontend/e2e/theme.ts',
@@ -320,6 +387,7 @@ it('scans every demo e2e root and the shared guest-theme scenario, and nothing e
     'demo/chat/tests/e2e/node_modules/library/index.ts',
     'demo/chat/frontend/src/screen.ts',
     'demo/chat/frontend/vue/test/Screen.test.ts',
+    'framework/frontend/stands/vue/modal.ts',
   ]
 
   try {

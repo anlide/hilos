@@ -7,7 +7,7 @@
 // const, an object, a spread, a member, a pattern and an index; loops over the
 // palettes hand dark on. One site with two reasons owes one line, two sites on
 // one line owe two. Only the fixture test reads this file; it sits outside the
-// demo roots the guard scans, and its path is no theme spec, so its dark is
+// e2e roots the guard scans, and its path is no theme spec, so its dark is
 // refused too.
 import { defineConfig, devices, test } from '@playwright/test'
 import type { Browser, Expect, Page, ViewportSize } from '@playwright/test'
