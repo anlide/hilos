@@ -806,12 +806,12 @@ final class EcommerceShopTopologyRegistryTest extends TestCase
         ], EcommerceShopSettingsCatalog::getCatalog()[StatusSettingsCatalog::PUBLISH_DELAY_SECONDS]);
     }
 
-    /** A guest can list and find the direct product read after the four Site services. */
-    public function testSiteMcpCatalogOffersOpenProductToGuests(): void
+    /** Two product reads follow the four Site services; a guest finds both and sees only the direct one in the short list. */
+    public function testSiteMcpCatalogOffersTheProductReadsToGuests(): void
     {
         $catalog = Hilos::mcpOperationsOf(Hilos::class);
-        $names = ['find_operation', 'run_read', 'run_change', 'run_delete', 'shop_open_product'];
-        self::assertSame($names, array_column(iterator_to_array($catalog), 'name'));
+        $listed = ['find_operation', 'run_read', 'run_change', 'run_delete', 'shop_open_product'];
+        self::assertSame([...$listed, 'shop_check_availability'], array_column(iterator_to_array($catalog), 'name'));
 
         $operation = $catalog->find('shop_open_product');
         self::assertNotNull($operation);
@@ -830,11 +830,32 @@ final class EcommerceShopTopologyRegistryTest extends TestCase
         self::assertSame(AgentType::PRODUCTS_LIBRARY, $operation->agentType);
         self::assertSame([], $operation->widgets);
 
+        $availability = $catalog->find('shop_check_availability');
+        self::assertNotNull($availability);
+        self::assertSame(McpSource::PROJECT, $availability->source);
+        self::assertSame('Check availability', $availability->title);
+        self::assertSame(
+            'Check current stock (остаток) by shop URL or /product/{slug}. '
+                . 'Returns total units for stock items or availability for a unique piece.',
+            $availability->description,
+        );
+        self::assertSame(McpAddress::SITE, $availability->address);
+        self::assertSame(McpAccess::GUEST, $availability->access);
+        self::assertSame(McpLevel::READ, $availability->level);
+        self::assertEquals([new McpParameter('url', McpParameterType::STRING, true)], $availability->parameters);
+        self::assertFalse($availability->direct);
+        self::assertSame(AgentType::PRODUCTS_LIBRARY, $availability->agentType);
+        self::assertSame([], $availability->widgets);
+
         $guest = McpCaller::guest(McpAddress::SITE);
-        self::assertSame($names, array_column(McpToolCatalog::listTools($catalog, $guest)['tools'], 'name'));
+        self::assertSame($listed, array_column(McpToolCatalog::listTools($catalog, $guest)['tools'], 'name'));
         self::assertSame(
             ['shop_open_product'],
             array_column(McpToolCatalog::findOperations($catalog, $guest, 'Open a product')['operations'], 'name'),
+        );
+        self::assertSame(
+            ['shop_check_availability'],
+            array_column(McpToolCatalog::findOperations($catalog, $guest, 'остаток')['operations'], 'name'),
         );
     }
 

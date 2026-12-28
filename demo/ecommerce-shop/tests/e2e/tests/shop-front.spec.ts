@@ -1,5 +1,6 @@
 import { test as base, expect } from '../test.js'
 import { deferGuestCartAddCleanup } from '../helpers/guestCart.js'
+import { createShopMcpClient } from '../helpers/shopMcp.js'
 import { PAGE_PRODUCT } from '../../../frontend/src/pages/keys.js'
 import { SIGNAL_TYPE_ACTION_SUCCESS } from '../../../../../framework/frontend/core/src/protocol/constants.js'
 import {
@@ -180,7 +181,7 @@ test('a guest browses shop categories and sees a refusal for an unknown category
   })
 })
 
-test('Site MCP opens a guest product link without adding a viewer', async ({
+test('Site MCP opens a guest product link and tells how many are left without adding a viewer', async ({
   page,
   request,
 }) => {
@@ -208,44 +209,37 @@ test('Site MCP opens a guest product link without adding a viewer', async ({
   const nobodyElse = 'Nobody else is looking at it now'
   await expect(viewers).toHaveText(nobodyElse)
 
-  const id = 'open-product'
-  const version = '2026-07-28'
-  const method = 'tools/call'
-  const name = 'shop_open_product'
-  const response = await request.post('/mcp', {
-    headers: {
-      'MCP-Protocol-Version': version,
-      'Mcp-Method': method,
-      'Mcp-Name': name,
-    },
-    data: {
-      jsonrpc: '2.0',
-      id,
-      method,
-      params: {
-        name,
-        arguments: { url: product.url },
-        _meta: {
-          'io.modelcontextprotocol/protocolVersion': version,
-          'io.modelcontextprotocol/clientCapabilities': {},
-        },
-      },
-    },
+  const mcp = createShopMcpClient(expect, request)
+  await test.step('open the product by the link of the guest page', async () => {
+    expect(
+      await mcp.callTool('shop_open_product', { url: product.url }),
+    ).toEqual({ isError: false, structuredContent: { value: product } })
   })
 
-  expect(response.status()).toBe(200)
-  const reply = await response.json()
-  expect(reply).toEqual({
-    jsonrpc: '2.0',
-    id,
-    result: {
-      resultType: 'complete',
+  await test.step('tell how many are left at the same link', async () => {
+    expect(
+      await mcp.runRead('shop_check_availability', { url: product.url }),
+    ).toEqual({
       isError: false,
-      structuredContent: { value: product },
-      content: [{ type: 'text', text: expect.any(String) }],
-    },
+      structuredContent: { value: { kind: 'stock', units: 3 } },
+    })
   })
-  expect(JSON.parse(reply.result.content[0].text)).toEqual({ value: product })
+
+  await test.step('add up two warehouses and tell an empty stock from a free unique piece', async () => {
+    const free = { kind: 'unique', availability: 'free' }
+    for (const [url, value] of [
+      ['/product/ceramic-pot-18-cm-sand', { kind: 'stock', units: 42 }],
+      ['/product/orchid-fertilizer-250-ml', { kind: 'stock', units: 0 }],
+      ['/product/monstera-deliciosa-80-cm', free],
+      ['/product/phalaenopsis-white-2-spikes', free],
+    ] as const) {
+      expect(
+        await mcp.runRead('shop_check_availability', { url }),
+        url,
+      ).toEqual({ isError: false, structuredContent: { value } })
+    }
+  })
+
   await expect(viewers).toHaveText(nobodyElse)
 })
 

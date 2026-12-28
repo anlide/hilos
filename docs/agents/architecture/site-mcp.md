@@ -18,7 +18,7 @@ catalog](../../../framework/backend/Database/Pages/HilosPageCatalog.php#L721)
 describe admin pages. The daemon mounts the routes declared by registered
 agents through its [shared route registration](../../../framework/backend/Core/Daemon/DaemonManager.php#L1596)
 and marks declared [`MCP_HTTP_ROUTES`](../../../framework/backend/Core/Daemon/DaemonManager.php#L1604).
-The [shop backend](../../../demo/ecommerce-shop/backend/Hilos.php#L543) registers
+The [shop backend](../../../demo/ecommerce-shop/backend/Hilos.php#L563) registers
 the Site pair for `POST /mcp`. Proxy access is a
 [separate check](#1-what-is-at-this-product-link).
 
@@ -112,7 +112,7 @@ it as an MCP route. See the [fixture facade](../../../framework/tests/Fixtures/M
 and [`SiteMcpTopologyTest`](../../../framework/tests/Unit/Mcp/SiteMcpTopologyTest.php).
 The shop's [worker](../../../demo/ecommerce-shop/backend/Agents/Hilos/SiteMcpAgent.php)
 and [daemon](../../../demo/ecommerce-shop/backend/Core/Agent/Daemon/Hilos/SiteMcpAgentDaemon.php)
-inherit these declarations. The [shop topology test](../../../demo/ecommerce-shop/tests/Unit/EcommerceShopTopologyRegistryTest.php#L842)
+inherit these declarations. The [shop topology test](../../../demo/ecommerce-shop/tests/Unit/EcommerceShopTopologyRegistryTest.php#L863)
 checks the leader placement, POST route, MCP marker, three headers and typed reply route.
 
 For guest rights with a browser cookie in either exchange, see the
@@ -421,7 +421,8 @@ checks the response bytes and the next `POST` on the same connection.
 The MCP tools specification distinguishes JSON-RPC protocol errors from
 execution errors in a tool result (`isError`). Site makes that distinction at
 the lookup of the external tool and at [admission](#admission). The cases below
-use the outcomes without fixing shop operation names or argument layouts.
+name the shop's two reads, `shop_open_product` and `shop_check_availability`,
+and their one argument, `url`.
 
 ### Operation Declaration
 
@@ -911,7 +912,7 @@ costs 9500 kopecks, or 95 ₴ ([100 kopecks per hryvnia](../../../demo/ecommerce
 [`ProductReading::atAddress()`](../../../demo/ecommerce-shop/backend/ShopFront/ProductReading.php#L53)
 looks up the exact current slug before consulting history. See the [page's
 move and card test](../../../demo/ecommerce-shop/tests/Integration/ProductPageTest.php#L1589)
-and the [old link after a rename](../../../demo/ecommerce-shop/tests/e2e/tests/shop-front-live.spec.ts#L293).
+and the [old link after a rename](../../../demo/ecommerce-shop/tests/e2e/tests/shop-front-live.spec.ts#L345).
 
 1. Check that the shop connects `POST /mcp` and offers the guest a frequent
    operation to open `/product/clay-pot-12-cm` directly by URL at each
@@ -922,7 +923,7 @@ and the [old link after a rename](../../../demo/ecommerce-shop/tests/e2e/tests/s
    sends it to the selected HTTP node and returns 421 when no node is selected.
    [`ShopMcpProxyTest`](../../../demo/ecommerce-shop/tests/Unit/ShopMcpProxyTest.php)
    checks these three routes.
-2. The shop [declares](../../../demo/ecommerce-shop/backend/Hilos.php#L320)
+2. The shop [declares](../../../demo/ecommerce-shop/backend/Hilos.php#L321)
    `shop_open_product` as a direct Site guest read with one required string, `url`.
    The [catalog test](../../../demo/ecommerce-shop/tests/Unit/EcommerceShopTopologyRegistryTest.php#L810)
    finds it after the four services in `tools/list` and by title in `find_operation`.
@@ -932,8 +933,8 @@ and the [old link after a rename](../../../demo/ecommerce-shop/tests/e2e/tests/s
    or `{"name":"run_read","arguments":{"operation":"shop_open_product","params":{"url":"/product/clay-pot-12-cm"}}}`.
    [Invalid links and argument maps](../../../demo/ecommerce-shop/tests/Integration/ShopOpenProductTest.php#L115)
    give `invalid_parameters`.
-3. The [products library](../../../demo/ecommerce-shop/backend/Agents/ProductsLibraryAgent.php#L131)
-   runs [`ShopOpenProduct`](../../../demo/ecommerce-shop/backend/ShopFront/ShopOpenProduct.php#L31).
+3. The [products library](../../../demo/ecommerce-shop/backend/Agents/ProductsLibraryAgent.php#L132)
+   runs [`ShopOpenProduct`](../../../demo/ecommerce-shop/backend/ShopFront/ShopOpenProduct.php#L30).
    [`ShopProductUrl`](../../../demo/ecommerce-shop/backend/ShopFront/ShopProductUrl.php)
    accepts a shop URL or a root-relative product path. Each call reads a fresh
    storefront snapshot. The [rename test](../../../demo/ecommerce-shop/tests/Integration/ShopOpenProductTest.php#L53)
@@ -945,7 +946,7 @@ and the [old link after a rename](../../../demo/ecommerce-shop/tests/e2e/tests/s
    checks the entire value for “Clay pot 12 cm” on both paths — `name`, `kind`
    (`stock`), `price` (9500 kopecks), `description` and `url` on the primary
    origin — and compares the stored product row before and after the calls.
-   The [guest e2e](../../../demo/ecommerce-shop/tests/e2e/tests/shop-front.spec.ts#L183)
+   The [guest e2e](../../../demo/ecommerce-shop/tests/e2e/tests/shop-front.spec.ts#L184)
    sends the open page's URL to `POST /mcp` through the shop's nginx in a
    separate HTTP context. It checks all five fields against the storefront
    in both `structuredContent.value` and the JSON text of the 2026-07-28
@@ -974,34 +975,51 @@ the collector, and the journal rows and receipts stay at their initial counts.
 starts each sum at zero. The [warehouse rows](../../../demo/ecommerce-shop/backend/Database/Migration/Seed/001_hilos_flowers.sql#L310)
 give the clay pot 3 units and the [sand ceramic pot](../../../demo/ecommerce-shop/backend/Database/Migration/Seed/001_hilos_flowers.sql#L181)
 30 + 12 = 42. The [next reading](../../../demo/ecommerce-shop/tests/Integration/ProductAgentReadingTest.php#L166)
-picks up edits. On its [own product](../../../demo/ecommerce-shop/tests/e2e/tests/shop-front-live.spec.ts#L69),
-the browser test [sets three units](../../../demo/ecommerce-shop/tests/e2e/tests/shop-front-live.spec.ts#L244)
-and [checks the return to zero without reloading](../../../demo/ecommerce-shop/tests/e2e/tests/shop-front-live.spec.ts#L261).
+picks up edits. On its [own product](../../../demo/ecommerce-shop/tests/e2e/tests/shop-front-live.spec.ts#L70),
+the browser test [sets three units](../../../demo/ecommerce-shop/tests/e2e/tests/shop-front-live.spec.ts#L294)
+and [checks the return to zero without reloading](../../../demo/ecommerce-shop/tests/e2e/tests/shop-front-live.spec.ts#L312).
 
 1. As a guest, search with `find_operation` for `остаток` (“stock”) and
    expect a description of the stock operation, absent from the frequent
    set. The [catalog example](#tool-catalog) shows this shape with an example
-   declaration. The shop supplies its stock operation separately
-   (not in the code yet — HIL-2733).
+   declaration. The shop [declares](../../../demo/ecommerce-shop/backend/Hilos.php#L342)
+   `shop_check_availability` as a Site guest read with `direct: false` and one
+   required string, `url`. The [catalog test](../../../demo/ecommerce-shop/tests/Unit/EcommerceShopTopologyRegistryTest.php#L810)
+   gets it as the only match for this word and does not see it in `tools/list`.
 2. An empty query gives a successful `{"operations":[]}` through both HTTP
    exchanges. The catalog also returns that object when no operation matches.
    [HTTP](../../../framework/tests/Unit/Socket/SiteMcpHttpEntryTest.php#L196),
    [catalog](../../../framework/tests/Unit/Mcp/McpToolCatalogTest.php)
 3. [Admission](#admission) checks current access, level and arguments on every
-   run of a target. Check this each time `run_read` selects the stock operation
-   (not in the code yet — HIL-2733).
-4. Ask the owner for the clay pot's stock through `run_read` with that
-   same URL and verify 3 → 0 on a fresh call without reconnecting after
-   another interface changes the test stock (not in the code yet — HIL-2733).
-   Restore the fixture and check `/product/ceramic-pot-18-cm-sand` for
-   42 units across two warehouses (not in the code yet — HIL-2733).
-5. A read [opens no change receipt](#the-change-receipt). Verify that the search and the
-   stock operation leave the database and the receipts unchanged
-   (not in the code yet — HIL-2733).
+   run of a target. For the stock operation the [shop
+   test](../../../demo/ecommerce-shop/tests/Integration/ShopCheckAvailabilityTest.php#L100)
+   gets `wrong_level` by its own name, through `run_change` and through
+   `run_delete`, and `invalid_parameters` for a missing or mistyped `url` and
+   for an undeclared name. An empty link or a category path passes admission,
+   and the executor refuses it as `invalid_parameters`.
+4. The [stock test](../../../demo/ecommerce-shop/tests/Integration/ShopCheckAvailabilityTest.php#L52)
+   gives 42 for 30 + 12 units in two warehouses and 0 on the next call once
+   their rows are gone, at the former and the current address of its own product.
+   The browser test [finds the operation](../../../demo/ecommerce-shop/tests/e2e/tests/shop-front-live.spec.ts#L229)
+   by `остаток` and takes its name from the answer. After the administrator
+   [sets three units](../../../demo/ecommerce-shop/tests/e2e/tests/shop-front-live.spec.ts#L294)
+   of the temporary product and [returns them to zero](../../../demo/ecommerce-shop/tests/e2e/tests/shop-front-live.spec.ts#L312),
+   one fresh `run_read` each time gives 3 and then 0 for the same URL,
+   without a new search or reconnecting. The shared clay pot is only read: the
+   [guest e2e](../../../demo/ecommerce-shop/tests/e2e/tests/shop-front.spec.ts#L219)
+   gets 3 for the link of its open page and
+   [42 units across two warehouses](../../../demo/ecommerce-shop/tests/e2e/tests/shop-front.spec.ts#L228)
+   for `/product/ceramic-pot-18-cm-sand`.
+5. A read [opens no change receipt](#the-change-receipt). The [Site server
+   test](../../../demo/ecommerce-shop/tests/Integration/ShopCheckAvailabilityTest.php#L134)
+   finds the products, their stock, the whole journal and its receipts
+   unchanged after the search and four calls of the stock operation.
 6. A search followed by one read gives
    [two facts](../../../framework/tests/Unit/Mcp/SiteMcpAnalyticsTest.php#L102), one for the search
-   and one for the target, and each further call gives one more. Check these facts
-   for the stock operation (not in the code yet — HIL-2733).
+   and one for the target, and each further call gives one more. The [Site server
+   test](../../../demo/ecommerce-shop/tests/Integration/ShopCheckAvailabilityTest.php#L134)
+   takes one fact for the search and one for each call of
+   `shop_check_availability`, all at level `read`.
 
 ### 3. Is The Product Missing Or Out Of Stock?
 
@@ -1025,22 +1043,35 @@ The page subscription's 404 defines no MCP error code.
    supplies the public message for that outcome. Both links return the card
    after placement. The [stock item at zero](../../../demo/ecommerce-shop/tests/Integration/ShopOpenProductTest.php#L27)
    stays visible.
-3. Check the same two missing results through the stock operation, a
-   successful 0 for the visible pot and availability for the
+3. The stock operation [looks the product up the same
+   way](../../../demo/ecommerce-shop/backend/ShopFront/ShopVisibleProduct.php#L28).
+   Its [test](../../../demo/ecommerce-shop/tests/Integration/ShopCheckAvailabilityTest.php#L75)
+   gets the same `not_found` for an unknown link and for both links of an
+   unplaced piece, and `{"kind":"unique","availability":"free"}` at those two
+   links after placement. A [visible stock item with no warehouse
+   rows](../../../demo/ecommerce-shop/tests/Integration/ShopCheckAvailabilityTest.php#L52)
+   gives a successful 0. Through `POST /mcp` the [admin
+   e2e](../../../demo/ecommerce-shop/tests/e2e/tests/admin-products.spec.ts#L223)
+   takes the address of an unplaced piece from the administrator's page and gets
+   the answer an unknown product gets. The [guest
+   e2e](../../../demo/ecommerce-shop/tests/e2e/tests/shop-front.spec.ts#L228)
+   gets `free` for the seeded
    [unique orchid](../../../demo/ecommerce-shop/backend/Database/Migration/Seed/001_hilos_flowers.sql#L165)
-   [placed in a warehouse](../../../demo/ecommerce-shop/backend/Database/Migration/Seed/001_hilos_flowers.sql#L305)
-   (not in the code yet — HIL-2733).
-4. A read [opens no change receipt](#the-change-receipt), whatever it finds. Check for no
-   write and no receipt in all four cases (not in the code yet — HIL-2733).
+   [placed in a warehouse](../../../demo/ecommerce-shop/backend/Database/Migration/Seed/001_hilos_flowers.sql#L305).
+4. A read [opens no change receipt](#the-change-receipt), whatever it finds. The [Site
+   server test](../../../demo/ecommerce-shop/tests/Integration/ShopCheckAvailabilityTest.php#L134)
+   finds no write and no receipt after all four cases: a stock item at zero, a
+   free piece, an unplaced piece and an unknown link.
 5. For a missing product, Site reports [one fact](#what-analytics-counts)
    for `shop_open_product` at level `read` with outcome `not_found`.
    [`McpCallObservation::outcomeOf()`](../../../framework/backend/Mcp/Site/McpCallObservation.php#L74)
    [preserves the executor's refusal](../../../framework/tests/Unit/Mcp/McpCallObservationTest.php#L172).
    The [missing record test](../../../framework/tests/Integration/SiteMcpToolsIntegrationTest.php#L224)
    checks one `not_found` per call under the fixture operation's name and
-   level (`change`), directly and through `run_change`. Check for one read
-   fact with the actual outcome per call of the stock operation
-   (not in the code yet — HIL-2733).
+   level (`change`), directly and through `run_change`. Each call of the stock
+   operation gives [one read fact](../../../demo/ecommerce-shop/tests/Integration/ShopCheckAvailabilityTest.php#L134)
+   with the actual outcome: `ok` for 0 and for a free piece, `not_found` for an
+   unplaced piece and for an unknown link.
 
 ### 4. Can A Caller Still Write After Finding A Tool?
 

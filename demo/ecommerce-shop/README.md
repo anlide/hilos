@@ -25,6 +25,10 @@ React. See `docs/new-project/README.md` to start a project from it.
   Guests can pass a storefront link to `shop_open_product` at `POST /mcp`.
   It returns the product's name, kind, price in kopecks, description and
   current URL without adding a viewer to the page.
+- **Check availability over [Site MCP](../../docs/agents/architecture/site-mcp.md#2-how-many-are-left)**.
+  Guests find `shop_check_availability` with `find_operation` and run it
+  through `run_read` with a storefront link. It returns a stock item's total
+  units, zero included, or says that a unique piece is free.
 - **Checkout page** at `/checkout` for a signed-in person: the cart's lines,
   voucher and total — the cart's own numbers — and delivery to a parcel locker,
   live as the cart and the catalog change; "Pay" stands grayed out until payment
@@ -97,7 +101,7 @@ registry of files stay the framework's.
   order and in the list of orders.
 - **Shop administration**: warehouses, categories, products and their stock,
   vouchers and orders.
-- **Your AI** will also support shop search and availability checks over MCP.
+- **Your AI** will also support shop search over MCP.
 
 ### The catalog
 

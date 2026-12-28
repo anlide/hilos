@@ -12,6 +12,7 @@ use Demo\EcommerceShop\Database\EcommerceShopDbContext;
 use Demo\EcommerceShop\Database\Entity\Item\Product as EntityProduct;
 use Demo\EcommerceShop\Files\CatalogPicturePublications;
 use Demo\EcommerceShop\Hilos;
+use Demo\EcommerceShop\ShopFront\ShopCheckAvailability;
 use Demo\EcommerceShop\ShopFront\ShopOpenProduct;
 use Hilos\Core\Agent\AbstractAgent;
 use Hilos\Core\Agent\Exception\AgentException;
@@ -60,7 +61,7 @@ final class ProductsLibraryAgent extends AbstractAgent implements McpOperationEx
     ];
 
     /**
-     * @var list<string> Categories and published pictures for product edits, warehouse stock for storefront visibility
+     * @var list<string> Categories and published pictures for product edits, warehouse stock for storefront visibility and count
      */
     public const array READS_DB = [
         EcommerceShopDbContext::categories,
@@ -121,7 +122,7 @@ final class ProductsLibraryAgent extends AbstractAgent implements McpOperationEx
 
     /**
      * @param McpAdmittedCall $call Admitted product operation, direct or through run_read
-     * @return McpOperationResult Current storefront card
+     * @return McpOperationResult Current storefront card or how much of the product there is to sell
      * @throws McpCallRefusedException When the address is invalid or names no visible product
      * @throws EnvException When the installation environment cannot be read
      * @throws EnvInvalidValueException When the installation origins are missing or invalid
@@ -132,6 +133,7 @@ final class ProductsLibraryAgent extends AbstractAgent implements McpOperationEx
     {
         return match ($call->operation->name) {
             ShopOpenProduct::NAME => ShopOpenProduct::execute($call->arguments[ShopOpenProduct::URL]),
+            ShopCheckAvailability::NAME => ShopCheckAvailability::execute($call->arguments[ShopCheckAvailability::URL]),
         };
     }
 

@@ -11,6 +11,7 @@ import {
   withStockPage,
 } from '../helpers/catalogProducts.js'
 import { bindGuestCartItem } from '../helpers/guestCart.js'
+import { createShopMcpClient } from '../helpers/shopMcp.js'
 import { moneyFieldLabel } from '../../../frontend/src/money/money.js'
 import {
   PAGE_ADMIN_PRODUCT,
@@ -69,6 +70,7 @@ const guestCartTest = test.extend({ trace: 'off' })
 test('a guest sees live price, stock, and address changes on a product', async ({
   browser,
   page,
+  request,
   cleanup,
 }) => {
   const name = `e2e product ${randomBytes(6).toString('hex')}`
@@ -221,6 +223,54 @@ test('a guest sees live price, stock, and address changes on a product', async (
       return path
     })
 
+  const mcp = createShopMcpClient(expect, request)
+  const productUrl = guest.url()
+  const stockOperation =
+    await test.step('find the stock operation that the short tool list leaves out', async () => {
+      expect(await mcp.listToolNames()).toEqual([
+        'find_operation',
+        'run_read',
+        'run_change',
+        'run_delete',
+        'shop_open_product',
+      ])
+
+      const found = await mcp.callTool('find_operation', { query: 'остаток' })
+      expect(found).toEqual({
+        isError: false,
+        structuredContent: {
+          operations: [
+            {
+              name: expect.any(String),
+              title: 'Check availability',
+              description:
+                'Check current stock (остаток) by shop URL or /product/{slug}. ' +
+                'Returns total units for stock items or availability for a unique piece.',
+              inputSchema: {
+                type: 'object',
+                properties: { url: { type: 'string' } },
+                required: ['url'],
+                additionalProperties: false,
+              },
+              level: 'read',
+              direct: false,
+            },
+          ],
+        },
+      })
+      const [operation] = found.structuredContent.operations as [
+        { name: string },
+      ]
+      return operation.name
+    })
+  // One call per change: a stale answer must fail here, not be waited out.
+  const expectUnitsLeft = async (units: number) => {
+    expect(await mcp.runRead(stockOperation, { url: productUrl })).toEqual({
+      isError: false,
+      structuredContent: { value: { kind: 'stock', units } },
+    })
+  }
+
   await test.step('change only the price and see the exact amount in the open product', async () => {
     const dialog = page.getByRole('dialog', {
       name: 'Edit product',
@@ -254,6 +304,7 @@ test('a guest sees live price, stock, and address changes on a product', async (
     await setStock(expect, page, stockUnits)
 
     await expect(availability).toHaveText('Only 3 left')
+    await expectUnitsLeft(3)
     await expect(guest).toHaveURL(productPath)
     await expectDocumentUnchanged(expect, guest)
   })
@@ -263,6 +314,7 @@ test('a guest sees live price, stock, and address changes on a product', async (
     stockWrite = undefined
 
     await expect(availability).toHaveText('Out of stock')
+    await expectUnitsLeft(0)
     await expect(price).toHaveText('₴2,100.50')
     await expect(heading).toHaveText(name)
     await expect(guest).toHaveURL(productPath)

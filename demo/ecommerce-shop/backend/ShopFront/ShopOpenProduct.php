@@ -11,7 +11,6 @@ use Hilos\Environment\Exception\EnvInvalidValueException;
 use Hilos\HilosException;
 use Hilos\Mcp\Exception\McpCallRefusedException;
 use Hilos\Mcp\McpOperationResult;
-use Hilos\Mcp\McpOutcome;
 
 /** Opens a public product by its current or former storefront address. */
 final class ShopOpenProduct
@@ -30,25 +29,14 @@ final class ShopOpenProduct
      */
     public static function execute(string $url): McpOperationResult
     {
-        $addresses = ShopProductUrl::fromEnv();
-        $slug = $addresses->parseSlug($url);
-        if ($slug === null) {
-            throw new McpCallRefusedException(McpOutcome::INVALID_PARAMETERS, ['Expected a shop URL or /product/{slug}.']);
-        }
-
-        $reading = ProductReading::atAddress($slug);
-        if ($reading === null || !$reading->isVisible()) {
-            throw new McpCallRefusedException(McpOutcome::NOT_FOUND, ['Product not found.']);
-        }
-
-        $product = $reading->product;
+        $product = ShopVisibleProduct::atUrl($url)->product;
 
         return new McpOperationResult([
             EntityProduct::name => $product->name,
             EntityProduct::kind => $product->kind->value,
             EntityProduct::price => $product->price,
             EntityProduct::description => $product->description,
-            self::URL => $addresses->currentUrl($product->slug),
+            self::URL => ShopProductUrl::fromEnv()->currentUrl($product->slug),
         ]);
     }
 }

@@ -4,11 +4,15 @@ import type { Page } from '@playwright/test'
 
 import { test as base, expect } from '../test.js'
 import { drawCatalogPicture } from '../helpers/catalogPictures.js'
+import { createShopMcpClient } from '../helpers/shopMcp.js'
+import { ADMIN_PRODUCT_DATA } from '../../../frontend/src/catalog/adminProductCard.js'
 import { moneyFieldLabel } from '../../../frontend/src/money/money.js'
+import { PAGE_ADMIN_PRODUCT } from '../../../frontend/src/pages/keys.js'
 import {
   SIGNAL_TYPE_ACTION,
   SIGNAL_TYPE_ACTION_ERROR,
   SIGNAL_TYPE_ACTION_SUCCESS,
+  SIGNAL_TYPE_PAGE_RESPONSE,
 } from '../../../../../framework/frontend/core/src/protocol/constants.js'
 import { UPLOAD_ACTION_INIT } from '../../../../../framework/frontend/core/src/uploads/uploadProtocol.js'
 import {
@@ -49,10 +53,13 @@ const command = createStandCommandChannel({ timeoutMs: 5_000 })
 
 test('shop.products-add: both product kinds can be added with pictures and a second tab can show the new row', async ({
   page,
+  request,
   cleanup,
 }) => {
   const uniqueName = `e2e product ${randomBytes(6).toString('hex')}`
   const stockName = `e2e product ${randomBytes(6).toString('hex')}`
+  const delivery = watchDeliveryFrames(page)
+  cleanup.defer(() => delivery.stop())
   cleanup.defer(() => command(PRODUCT_DELETE_COMMAND, { name: uniqueName }))
   cleanup.defer(() => command(PRODUCT_DELETE_COMMAND, { name: stockName }))
 
@@ -213,12 +220,51 @@ test('shop.products-add: both product kinds can be added with pictures and a sec
     await expectDocumentUnchanged(expect, second)
   })
 
-  await test.step('editing the price on Overview updates the same unique piece in the open list', async () => {
+  await test.step('a piece without a warehouse has no shop link, and Site MCP answers a guest as for an unknown product', async () => {
     await uniqueRow.getByRole('link', { name: `Open ${uniqueName}` }).click()
     await expect(page.getByRole('heading', { level: 1 })).toHaveText(uniqueName)
     const shopLink = page.getByRole('link', { name: 'See in the shop' })
     await expect(shopLink).toHaveCount(0)
 
+    // Only the admin's own answer names the address the shop keeps hidden.
+    const openedProduct = () =>
+      delivery.packets
+        .flatMap(({ frames }) => frames)
+        .map(({ wire }) => deliveryObject(wire))
+        .filter(({ type }) => type === SIGNAL_TYPE_PAGE_RESPONSE)
+        .map(({ data }) => deliveryObject(data))
+        .filter((data) => data.page === PAGE_ADMIN_PRODUCT)
+        .map(({ payload }) =>
+          deliveryObject(
+            deliveryObject(deliveryObject(payload).data)[ADMIN_PRODUCT_DATA],
+          ),
+        )
+        .find(({ name }) => name === uniqueName)
+    await expect
+      .poll(openedProduct, { message: `Overview answer for ${uniqueName}` })
+      .toBeDefined()
+    const { slug } = openedProduct()!
+    expect(slug).toMatch(/^[a-z0-9-]+$/)
+
+    const mcp = createShopMcpClient(expect, request)
+    const hidden = await mcp.runRead('shop_check_availability', {
+      url: `/product/${String(slug)}`,
+    })
+    expect(hidden).toEqual({
+      isError: true,
+      structuredContent: {
+        outcome: 'not_found',
+        errors: ['The requested operation or object was not found.'],
+      },
+    })
+    expect(
+      await mcp.runRead('shop_check_availability', {
+        url: '/product/unknown-product',
+      }),
+    ).toEqual(hidden)
+  })
+
+  await test.step('editing the price on Overview updates the same unique piece in the open list', async () => {
     await page.getByTestId('admin-product-edit-open').click()
     const edit = page.getByRole('dialog', { name: 'Edit product' })
     await typeInto(

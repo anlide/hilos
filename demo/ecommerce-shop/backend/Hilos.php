@@ -147,6 +147,7 @@ use Demo\EcommerceShop\Pages\CheckoutPage;
 use Demo\EcommerceShop\Pages\MainPage;
 use Demo\EcommerceShop\Pages\ProductPage;
 use Demo\EcommerceShop\Runtime\View\Context\EcommerceShopRtContext;
+use Demo\EcommerceShop\ShopFront\ShopCheckAvailability;
 use Demo\EcommerceShop\ShopFront\ShopOpenProduct;
 use Demo\EcommerceShop\Tables\Category\CategoriesTable;
 use Demo\EcommerceShop\Tables\EcommerceShopTableContext;
@@ -334,6 +335,25 @@ final class Hilos extends HilosFacade
                 ],
             ],
             McpOperationKey::DIRECT => true,
+            McpOperationKey::AGENT_TYPE => ProductsLibraryAgent::AGENT_TYPE,
+            McpOperationKey::WIDGETS => [],
+        ],
+        [
+            McpOperationKey::NAME => ShopCheckAvailability::NAME,
+            McpOperationKey::TITLE => 'Check availability',
+            McpOperationKey::DESCRIPTION => 'Check current stock (остаток) by shop URL or /product/{slug}. '
+                . 'Returns total units for stock items or availability for a unique piece.',
+            McpOperationKey::ADDRESS => McpAddress::SITE->value,
+            McpOperationKey::ACCESS => McpAccess::GUEST->value,
+            McpOperationKey::LEVEL => McpLevel::READ->value,
+            McpOperationKey::PARAMETERS => [
+                [
+                    McpOperationKey::NAME => ShopCheckAvailability::URL,
+                    McpOperationKey::TYPE => McpParameterType::STRING->value,
+                    McpOperationKey::REQUIRED => true,
+                ],
+            ],
+            McpOperationKey::DIRECT => false,
             McpOperationKey::AGENT_TYPE => ProductsLibraryAgent::AGENT_TYPE,
             McpOperationKey::WIDGETS => [],
         ],
