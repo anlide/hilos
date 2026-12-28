@@ -67,6 +67,22 @@ interface FileRead {
   failure?: string
 }
 
+/** One tracked status-file GET tied to the main-frame document that started it. */
+interface TrackedRead {
+  read: FileRead
+  documentId: number
+}
+
+/** One in-flight response body capture that navigation or page close can abandon. */
+interface PendingRead {
+  done: Promise<void>
+  abandon: (reason: string) => void
+}
+
+const ABANDONED_ON_NAVIGATION =
+  'Response body abandoned after main-frame navigation'
+const ABANDONED_ON_CLOSE = 'Response body abandoned after page close'
+
 /** A coherent HTTP pair whose heartbeat the mounted DOM actually displays. */
 export interface DisplayedStatusPair extends PublicStatusPair {
   displayedAt: number
@@ -83,13 +99,20 @@ export function watchPublicStatus(page: Page) {
   const reads: [FileRead[], FileRead[]] = [[], []]
   const attempts: [FileRead, FileRead][] = []
   let openStatus: FileRead | null = null
-  const requests = new Map<Request, FileRead>()
-  const pending = new Set<Promise<void>>()
+  let documentId = 0
+  let isClosed = false
+  const requests = new Map<Request, TrackedRead>()
+  const pending = new Set<PendingRead>()
   const displayed: DisplayedStatusPair[] = []
   const isMainFrame = (frame: Frame | undefined): boolean =>
     typeof page.mainFrame === 'function'
       ? frame === undefined || frame === page.mainFrame()
       : (frame?.parentFrame?.() ?? null) === null
+  const abandonPending = (reason: string) => {
+    for (const entry of [...pending]) {
+      entry.abandon(reason)
+    }
+  }
   const requested = (request: Request) => {
     if (!isMainFrame(request.frame?.())) return
     if (request.isNavigationRequest?.() === true) {
@@ -101,7 +124,7 @@ export function watchPublicStatus(page: Page) {
     if (kind < 0 || request.method() !== 'GET') return
     const read: FileRead = { path, requestedAt: performance.now() }
     reads[kind].push(read)
-    requests.set(request, read)
+    requests.set(request, { read, documentId })
     if (kind === 0) {
       openStatus = read
     } else if (openStatus !== null) {
@@ -110,31 +133,76 @@ export function watchPublicStatus(page: Page) {
     }
   }
   const responded = (response: Response) => {
-    const read = requests.get(response.request())
-    if (!read) return
-    const done = (async () => {
-      read.status = response.status()
-      read.headers = response.headers()
+    const tracked = requests.get(response.request())
+    if (!tracked) return
+    const { read, documentId: requestDocumentId } = tracked
+    read.status = response.status()
+    read.headers = response.headers()
+    if (isClosed) {
+      read.failure ??= ABANDONED_ON_CLOSE
+      return
+    }
+    if (requestDocumentId !== documentId) {
+      read.failure ??= ABANDONED_ON_NAVIGATION
+      return
+    }
+    let settled = false
+    let resolveDone!: () => void
+    const done = new Promise<void>((resolve) => {
+      resolveDone = resolve
+    })
+    const entry: PendingRead = {
+      done,
+      abandon(reason: string) {
+        settled = true
+        read.failure ??= reason
+        pending.delete(entry)
+        resolveDone()
+      },
+    }
+    pending.add(entry)
+    void (async () => {
       try {
         const body = await response.text()
+        if (settled) return
         // Navigation can discard Chromium's response resource before capture.
         // Keep that failure in the log without claiming the body was read.
         read.completedAt = performance.now()
         read.body = JSON.parse(body)
       } catch (error) {
+        if (settled) return
         read.failure = String(error)
+      } finally {
+        if (!settled) {
+          settled = true
+          pending.delete(entry)
+          resolveDone()
+        }
       }
     })()
-    pending.add(done)
-    void done.finally(() => pending.delete(done))
   }
   const failed = (request: Request) => {
-    const read = requests.get(request)
-    if (read) read.failure = request.failure()?.errorText ?? 'Request failed'
+    const tracked = requests.get(request)
+    if (tracked) {
+      tracked.read.failure ??= request.failure()?.errorText ?? 'Request failed'
+    }
+  }
+  const navigated = (frame: Frame) => {
+    if (!isMainFrame(frame)) return
+    documentId += 1
+    openStatus = null
+    abandonPending(ABANDONED_ON_NAVIGATION)
+  }
+  const closed = () => {
+    isClosed = true
+    openStatus = null
+    abandonPending(ABANDONED_ON_CLOSE)
   }
   page.on('request', requested)
   page.on('response', responded)
   page.on('requestfailed', failed)
+  page.on('framenavigated', navigated)
+  page.on('close', closed)
   return {
     wire,
     reads,
@@ -166,8 +234,13 @@ export function watchPublicStatus(page: Page) {
       page.off('requestfailed', failed)
       wire.stop()
       openStatus = null
-      await Promise.all(pending)
-      requests.clear()
+      try {
+        await Promise.all(Array.from(pending, (entry) => entry.done))
+      } finally {
+        page.off('framenavigated', navigated)
+        page.off('close', closed)
+        requests.clear()
+      }
     },
   }
 }

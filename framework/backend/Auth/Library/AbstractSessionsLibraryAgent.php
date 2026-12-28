@@ -1647,7 +1647,9 @@ abstract class AbstractSessionsLibraryAgent extends AbstractAgent
      * the handshake, and leaves as a code on the frame, for the connected socket alone
      * ({@see SessionStateSignalData::$connectionCountry}): the address stays with the library. The
      * lookup's file is read once in this process, and a new one after a restart
-     * ({@see IpCountryFile::countryOf()}); an unknown country is null and never refuses the handshake.
+     * ({@see IpCountryFile::countryOf()}); when the browser's time zone for this connection names a
+     * different known country (HIL-2917), the IP country is dropped to null. An unknown or dropped
+     * country is null and never refuses the handshake.
      *
      * The address of the page leaves raw too (HIL-2313): the browser names it in the Origin header, and
      * the frame carries that header for the connected socket alone ({@see SessionStateSignalData::$pageOrigin}).
@@ -1689,9 +1691,8 @@ abstract class AbstractSessionsLibraryAgent extends AbstractAgent
             $session->actions->setDeviceName($deviceName);
         }
         $this->keepConnectionAddress($session, $data->clientIp);
-        $session->actions->setBrowserTimeZone(
-            BrowserTimeZone::normalize($data->queryParams->getString(BrowserTimeZone::QUERY_PARAM)),
-        );
+        $browserTimeZone = BrowserTimeZone::normalize($data->queryParams->getString(BrowserTimeZone::QUERY_PARAM));
+        $session->actions->setBrowserTimeZone($browserTimeZone);
         $this->reportBrowserTimeZone($session);
         $this->parkPendingAuthStep($data->acceptKey, $session);
 
@@ -1702,7 +1703,7 @@ abstract class AbstractSessionsLibraryAgent extends AbstractAgent
         }
 
         $acceptLanguage = HttpHeaderHelper::get($data->headers, HttpConstants::HEADER_ACCEPT_LANGUAGE);
-        $connectionCountry = $this->ipCountryFile()->countryOf($data->clientIp);
+        $connectionCountry = $this->connectionCountryForHandshake($data->clientIp, $browserTimeZone);
         $pageOrigin = HttpHeaderHelper::get($data->headers, HttpConstants::HEADER_ORIGIN);
         if (Hilos::$rt?->sessionConnectionsSource() !== null) {
             $this->connectingTabs()->accept(
@@ -6611,6 +6612,33 @@ abstract class AbstractSessionsLibraryAgent extends AbstractAgent
     private function ipCountryFile(): IpCountryFile
     {
         return $this->ipCountryFile ??= new IpCountryFile();
+    }
+
+    /**
+     * Resolves the connection country for a handshake, dropping it when the IP country and the
+     * browser time zone's country are both known and differ (HIL-2917).
+     *
+     * Uses only the normalized browser time zone of this connection; an unknown IP country or a
+     * missing or countryless time zone never refuses the handshake and never synthesizes a country
+     * from the time zone.
+     *
+     * @param ?string $clientIp Client address from the transport, or null when absent
+     * @param ?string $browserTimeZone Normalized browser time zone of this connection, or null
+     * @return ?string ISO 3166-1 alpha-2 country code for the connection, or null when unknown or skipped
+     */
+    private function connectionCountryForHandshake(?string $clientIp, ?string $browserTimeZone): ?string
+    {
+        $ipCountry = $this->ipCountryFile()->countryOf($clientIp);
+        if ($ipCountry === null) {
+            return null;
+        }
+
+        $timeZoneCountry = BrowserTimeZone::countryCode($browserTimeZone);
+        if ($timeZoneCountry !== null && $timeZoneCountry !== $ipCountry) {
+            return null;
+        }
+
+        return $ipCountry;
     }
 
     /**

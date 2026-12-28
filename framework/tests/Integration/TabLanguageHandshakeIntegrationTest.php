@@ -7,6 +7,7 @@ namespace Hilos\Tests\Integration;
 use Closure;
 use Generator;
 use Hilos\Auth\Library\AbstractSessionsLibraryAgent;
+use Hilos\Auth\Session\BrowserTimeZone;
 use Hilos\Auth\Session\DTO\SessionStateSignalData;
 use Hilos\Constants\CliCommands;
 use Hilos\Constants\CommandConstants;
@@ -24,6 +25,7 @@ use Hilos\Core\Catalog\CatalogProviderInterface;
 use Hilos\Core\Execution\ExecutionContext;
 use Hilos\Core\Execution\ExecutionFrame;
 use Hilos\Core\Feature\HilosFeature;
+use Hilos\Core\Http\RequestQueryParams;
 use Hilos\Core\Router\AgentSignalData;
 use Hilos\Core\Router\DTO\SignalDTO;
 use Hilos\Core\Router\Destination\AgentDestination;
@@ -103,6 +105,8 @@ use ReflectionProperty;
  */
 final class TabLanguageHandshakeIntegrationTest extends HilosSessionIntegrationTestCase
 {
+    use PersonAgentFrames;
+
     private const array TABLES = ['hilos_language', 'hilos_country', 'hilos_locale'];
     private const string REFERENCE_OWNER = 'test-agent:tab-language-reference';
     private const int PERSON = 7;
@@ -906,6 +910,301 @@ final class TabLanguageHandshakeIntegrationTest extends HilosSessionIntegrationT
         self::assertStringNotContainsString(self::LOG_LINE, $journal, 'The ladder decided; only the write was refused');
     }
 
+    /**
+     * When the IP country and the browser time zone's country are both known and differ, the IP
+     * country is dropped to null and skipped on both the language and region ladders (HIL-2917).
+     */
+    public function testMismatchedBrowserTimeZoneSkipsIpCountryOnLanguageAndRegionLadders(): void
+    {
+        putenv(EnvConstants::HILOS_DEFAULT_LANGUAGE->name . '=en');
+        [$english, $englishLocale] = $this->seedLanguage('en', 'English', false);
+        [$german] = $this->seedLanguage('de', 'Deutsch', false);
+        $austria = $this->seedCountry('at', $german);
+        $this->connectionCountryCommand([I18nTestCommandConstants::FIELD_COUNTRY => 'AT']);
+
+        $this->handshake(self::TAB_GUEST, self::TOKEN_GUEST, 'ja', browserTimeZone: 'Asia/Tokyo');
+        $mismatch = $this->carryFrames();
+
+        $mismatchFrame = $this->handshakeFrameFor($mismatch, self::TAB_GUEST);
+        $mismatchTabLanguage = self::tabLanguageOf($mismatchFrame);
+        self::assertSame($english->id, $mismatchTabLanguage[TabLanguage::languageId]);
+        self::assertSame($englishLocale->id, $mismatchTabLanguage[TabLanguage::localeId]);
+        self::assertSame('en', $mismatchTabLanguage[TabLanguage::localeCode]);
+        $guestRow = Hilos::$rt->tabLanguageConnections[self::TAB_GUEST];
+        self::assertNull($guestRow->connectionCountry);
+        self::assertSame($english->id, $guestRow->languageId);
+        self::assertSame($englishLocale->id, $guestRow->localeId);
+        self::assertSame('Asia/Tokyo', Hilos::$db->sessions->findByToken(self::TOKEN_GUEST)?->browserTimeZone);
+
+        $this->handshake('tab-guest-backward-alias', self::TOKEN_GUEST, 'ja', browserTimeZone: 'Asia/Calcutta');
+        $aliasMismatch = $this->carryFrames();
+
+        $aliasFrame = $this->handshakeFrameFor($aliasMismatch, 'tab-guest-backward-alias');
+        $aliasTabLanguage = self::tabLanguageOf($aliasFrame);
+        self::assertSame($english->id, $aliasTabLanguage[TabLanguage::languageId]);
+        self::assertSame($englishLocale->id, $aliasTabLanguage[TabLanguage::localeId]);
+        self::assertSame('en', $aliasTabLanguage[TabLanguage::localeCode]);
+        $aliasRow = Hilos::$rt->tabLanguageConnections['tab-guest-backward-alias'];
+        self::assertNull($aliasRow->connectionCountry);
+        self::assertSame($english->id, $aliasRow->languageId);
+        self::assertSame($englishLocale->id, $aliasRow->localeId);
+        self::assertSame('Asia/Calcutta', Hilos::$db->sessions->findByToken(self::TOKEN_GUEST)?->browserTimeZone);
+
+        $this->handshake(self::TAB_PERSON, self::TOKEN_PERSON, 'ja', browserTimeZone: 'Europe/Vienna');
+        $match = $this->carryFrames();
+
+        $matchFrame = $this->handshakeFrameFor($match, self::TAB_PERSON);
+        $matchTabLanguage = self::tabLanguageOf($matchFrame);
+        self::assertSame($german->id, $matchTabLanguage[TabLanguage::languageId]);
+        self::assertSame($austria->id, $matchTabLanguage[TabLanguage::localeId]);
+        self::assertSame('de-AT', $matchTabLanguage[TabLanguage::localeCode]);
+        $personRow = Hilos::$rt->tabLanguageConnections[self::TAB_PERSON];
+        self::assertSame('AT', $personRow->connectionCountry);
+        self::assertSame($german->id, $personRow->languageId);
+        self::assertSame($austria->id, $personRow->localeId);
+        self::assertSame('Europe/Vienna', Hilos::$db->sessions->findByToken(self::TOKEN_PERSON)?->browserTimeZone);
+    }
+
+    /**
+     * A country mismatch skips IP on the region ladder for both automatic language picks and a
+     * language-only choice, while an explicitly chosen available variant keeps its priority.
+     */
+    public function testMismatchedBrowserTimeZoneSkipsIpCountryOnRegionLadderAndPreservesExplicitChoice(): void
+    {
+        putenv(EnvConstants::HILOS_DEFAULT_LANGUAGE->name . '=en');
+        [$english] = $this->seedLanguage('en', 'English', false);
+        $enGb = $this->seedCountry('gb', $english);
+        $enUs = $this->seedCountry('us', $english);
+        $this->connectionCountryCommand([I18nTestCommandConstants::FIELD_COUNTRY => 'US']);
+
+        $this->handshake('tab-guest-region-mismatch', self::TOKEN_GUEST, 'en-GB', browserTimeZone: 'Europe/London');
+        $guestMismatch = $this->carryFrames();
+        $guestMismatchLanguage = self::tabLanguageOf($this->handshakeFrameFor($guestMismatch, 'tab-guest-region-mismatch'));
+        self::assertSame($english->id, $guestMismatchLanguage[TabLanguage::languageId]);
+        self::assertSame($enGb->id, $guestMismatchLanguage[TabLanguage::localeId]);
+        self::assertSame('en-GB', $guestMismatchLanguage[TabLanguage::localeCode]);
+        self::assertNull(Hilos::$rt->tabLanguageConnections['tab-guest-region-mismatch']->connectionCountry);
+
+        $this->handshake('tab-guest-region-match', self::TOKEN_GUEST, 'en-GB', browserTimeZone: 'America/New_York');
+        $guestMatch = $this->carryFrames();
+        $guestMatchLanguage = self::tabLanguageOf($this->handshakeFrameFor($guestMatch, 'tab-guest-region-match'));
+        self::assertSame($english->id, $guestMatchLanguage[TabLanguage::languageId]);
+        self::assertSame($enUs->id, $guestMatchLanguage[TabLanguage::localeId]);
+        self::assertSame('en-US', $guestMatchLanguage[TabLanguage::localeCode]);
+        self::assertSame('US', Hilos::$rt->tabLanguageConnections['tab-guest-region-match']->connectionCountry);
+
+        $this->asPerson(self::PERSON, static function () use ($english): void {
+            Hilos::$db->users[self::PERSON]->actions->setLanguage($english->id, null);
+        });
+        $this->carryFrames();
+
+        $this->handshake(self::TAB_PERSON, self::TOKEN_PERSON, 'en-GB', browserTimeZone: 'Europe/London');
+        $chosenLanguageMismatch = $this->carryFrames();
+        $chosenMismatch = self::tabLanguageOf($this->handshakeFrameFor($chosenLanguageMismatch, self::TAB_PERSON));
+        self::assertSame($english->id, $chosenMismatch[TabLanguage::languageId]);
+        self::assertSame($enGb->id, $chosenMismatch[TabLanguage::localeId]);
+        self::assertSame('en-GB', $chosenMismatch[TabLanguage::localeCode]);
+        self::assertNull(Hilos::$rt->tabLanguageConnections[self::TAB_PERSON]->connectionCountry);
+
+        $this->handshake(self::TAB_PERSON_SECOND, self::TOKEN_PERSON, 'en-GB', browserTimeZone: 'America/New_York');
+        $chosenLanguageMatch = $this->carryFrames();
+        $chosenMatch = self::tabLanguageOf($this->handshakeFrameFor($chosenLanguageMatch, self::TAB_PERSON_SECOND));
+        self::assertSame($english->id, $chosenMatch[TabLanguage::languageId]);
+        self::assertSame($enUs->id, $chosenMatch[TabLanguage::localeId]);
+        self::assertSame('en-US', $chosenMatch[TabLanguage::localeCode]);
+        self::assertSame('US', Hilos::$rt->tabLanguageConnections[self::TAB_PERSON_SECOND]->connectionCountry);
+
+        $this->asPerson(self::PERSON, static function () use ($english, $enUs): void {
+            Hilos::$db->users[self::PERSON]->actions->setLanguage($english->id, $enUs->id);
+        });
+        $this->carryFrames();
+
+        $this->handshake('tab-person-explicit-variant', self::TOKEN_PERSON, 'en-GB', browserTimeZone: 'Europe/London');
+        $explicitVariant = $this->carryFrames();
+        $explicitLanguage = self::tabLanguageOf($this->handshakeFrameFor($explicitVariant, 'tab-person-explicit-variant'));
+        self::assertSame($english->id, $explicitLanguage[TabLanguage::languageId]);
+        self::assertSame($enUs->id, $explicitLanguage[TabLanguage::localeId]);
+        self::assertSame('en-US', $explicitLanguage[TabLanguage::localeCode]);
+        self::assertNull(Hilos::$rt->tabLanguageConnections['tab-person-explicit-variant']->connectionCountry);
+    }
+
+    /**
+     * Missing, invalid, countryless and multi-country browser time zones preserve the IP country,
+     * while an unknown IP stays null even when the browser time zone belongs to a known country.
+     */
+    public function testUnknownTimeZoneCountryKeepsIpCountryAndUnknownIpStaysNullWithKnownTimeZone(): void
+    {
+        putenv(EnvConstants::HILOS_DEFAULT_LANGUAGE->name . '=en');
+        [$english, $englishLocale] = $this->seedLanguage('en', 'English', false);
+        [$japanese] = $this->seedLanguage('ja', '日本語', false);
+        $japan = $this->seedCountry('jp', $japanese);
+        [$german] = $this->seedLanguage('de', 'Deutsch', false);
+        $this->seedCountry('at', $german);
+
+        foreach ([null, 'Mars/Olympus_Mons', 'UTC', 'Etc/GMT-3', 'GMT', 'CET'] as $index => $timeZone) {
+            $acceptKey = "tab-unknown-tz-{$index}";
+            $this->handshake($acceptKey, self::TOKEN_GUEST, 'fr', self::ADDRESS_JP, browserTimeZone: $timeZone);
+            $frames = $this->carryFrames();
+            $tabLanguage = self::tabLanguageOf($this->handshakeFrameFor($frames, $acceptKey));
+
+            self::assertSame($japanese->id, $tabLanguage[TabLanguage::languageId]);
+            self::assertSame($japan->id, $tabLanguage[TabLanguage::localeId]);
+            self::assertSame('ja-JP', $tabLanguage[TabLanguage::localeCode]);
+            self::assertSame('JP', Hilos::$rt->tabLanguageConnections[$acceptKey]->connectionCountry);
+        }
+
+        foreach ([null, '10.0.0.1'] as $index => $unknownIp) {
+            $acceptKey = "tab-unknown-ip-{$index}";
+            $this->handshake($acceptKey, self::TOKEN_GUEST, 'fr', $unknownIp, browserTimeZone: 'Europe/Vienna');
+            $frames = $this->carryFrames();
+            $tabLanguage = self::tabLanguageOf($this->handshakeFrameFor($frames, $acceptKey));
+
+            self::assertSame($english->id, $tabLanguage[TabLanguage::languageId]);
+            self::assertSame($englishLocale->id, $tabLanguage[TabLanguage::localeId]);
+            self::assertSame('en', $tabLanguage[TabLanguage::localeCode]);
+            self::assertNull(Hilos::$rt->tabLanguageConnections[$acceptKey]->connectionCountry);
+        }
+    }
+
+    /**
+     * Country matching compares ISO 3166-1 alpha-2 codes, not UTC offsets: an Austrian IP with
+     * Europe/Berlin (same CET/CEST offset, different country DE) skips the IP country.
+     */
+    public function testConnectionCountryComparesIsoCountryCodesRatherThanUtcOffsets(): void
+    {
+        putenv(EnvConstants::HILOS_DEFAULT_LANGUAGE->name . '=en');
+        [$english, $englishLocale] = $this->seedLanguage('en', 'English', false);
+        [$german] = $this->seedLanguage('de', 'Deutsch', false);
+        $austria = $this->seedCountry('at', $german);
+        $this->seedCountry('de', $german);
+        $this->connectionCountryCommand([I18nTestCommandConstants::FIELD_COUNTRY => 'AT']);
+
+        $this->handshake(self::TAB_GUEST, self::TOKEN_GUEST, 'fr', browserTimeZone: 'Europe/Berlin');
+        $differentCountry = $this->carryFrames();
+        $differentLanguage = self::tabLanguageOf($this->handshakeFrameFor($differentCountry, self::TAB_GUEST));
+        self::assertSame($english->id, $differentLanguage[TabLanguage::languageId]);
+        self::assertSame($englishLocale->id, $differentLanguage[TabLanguage::localeId]);
+        self::assertNull(Hilos::$rt->tabLanguageConnections[self::TAB_GUEST]->connectionCountry);
+
+        $this->handshake(self::TAB_PERSON, self::TOKEN_PERSON, 'fr', browserTimeZone: 'Europe/Vienna');
+        $sameCountry = $this->carryFrames();
+        $sameLanguage = self::tabLanguageOf($this->handshakeFrameFor($sameCountry, self::TAB_PERSON));
+        self::assertSame($german->id, $sameLanguage[TabLanguage::languageId]);
+        self::assertSame($austria->id, $sameLanguage[TabLanguage::localeId]);
+        self::assertSame('de-AT', $sameLanguage[TabLanguage::localeCode]);
+        self::assertSame('AT', Hilos::$rt->tabLanguageConnections[self::TAB_PERSON]->connectionCountry);
+    }
+
+    /**
+     * Each connection keeps its own decision across sibling tabs and restatements, and neither the
+     * previous session zone nor the account's profile time zone substitutes for the current handshake.
+     */
+    public function testConnectionCountryIsBoundPerConnectionAndIgnoresPreviousSessionAndProfileTimeZone(): void
+    {
+        putenv(EnvConstants::HILOS_DEFAULT_LANGUAGE->name . '=en');
+        [$english, $englishLocale] = $this->seedLanguage('en', 'English', false);
+        [$german] = $this->seedLanguage('de', 'Deutsch', false);
+        $austria = $this->seedCountry('at', $german);
+        $this->asPerson(self::PERSON, static function (): void {
+            Hilos::$db->users[self::PERSON]->actions->setTimeZone('Asia/Tokyo');
+        });
+        $this->carryFrames();
+        $this->connectionCountryCommand([I18nTestCommandConstants::FIELD_COUNTRY => 'AT']);
+
+        $this->handshake(self::TAB_PERSON, self::TOKEN_PERSON, 'ja', browserTimeZone: 'Europe/Vienna');
+        $this->carryFrames();
+        self::assertSame('AT', Hilos::$rt->tabLanguageConnections[self::TAB_PERSON]->connectionCountry);
+        self::assertSame($german->id, Hilos::$rt->tabLanguageConnections[self::TAB_PERSON]->languageId);
+        self::assertSame($austria->id, Hilos::$rt->tabLanguageConnections[self::TAB_PERSON]->localeId);
+        self::assertSame('Europe/Vienna', Hilos::$db->sessions->findByToken(self::TOKEN_PERSON)?->browserTimeZone);
+
+        $expected = [
+            self::TAB_PERSON => [$german->id, 'AT'],
+            self::TAB_PERSON_SECOND => [$english->id, null],
+        ];
+        $this->handshake(self::TAB_PERSON_SECOND, self::TOKEN_PERSON, 'ja', browserTimeZone: 'Asia/Tokyo');
+        $second = $this->carryFrames();
+
+        $this->assertTabsKeepTheirCountry($second, $expected);
+        self::assertSame(
+            $austria->id,
+            self::tabLanguageOf($this->handshakeFrameFor($second, self::TAB_PERSON))[TabLanguage::localeId],
+        );
+        self::assertSame(
+            $englishLocale->id,
+            self::tabLanguageOf($this->handshakeFrameFor($second, self::TAB_PERSON_SECOND))[TabLanguage::localeId],
+        );
+        $writes = $this->languageWrites($second);
+        self::assertCount(1, $writes, 'Only the connecting tab is written');
+        self::assertSame(self::TAB_PERSON_SECOND, $writes[0]->stateId);
+        self::assertArrayNotHasKey(StateSessionConnection::connectionCountry, $writes[0]->row);
+        self::assertSame('Asia/Tokyo', Hilos::$db->sessions->findByToken(self::TOKEN_PERSON)?->browserTimeZone);
+        self::assertSame('Asia/Tokyo', Hilos::$db->users[self::PERSON]->lastBrowserTimeZone);
+
+        $restated = $this->restate(self::TOKEN_PERSON, [self::TAB_PERSON, self::TAB_PERSON_SECOND]);
+        $this->assertTabsKeepTheirCountry($restated, $expected);
+        self::assertSame(
+            $austria->id,
+            self::tabLanguageOf($this->handshakeFrameFor($restated, self::TAB_PERSON))[TabLanguage::localeId],
+        );
+        self::assertSame(
+            $englishLocale->id,
+            self::tabLanguageOf($this->handshakeFrameFor($restated, self::TAB_PERSON_SECOND))[TabLanguage::localeId],
+        );
+        self::assertSame([], $this->languageWrites($restated));
+
+        // A new connection without a browser time zone keeps IP AT despite Asia/Tokyo on the
+        // previous session row, on last_browser_time_zone, and on the account's profile time_zone.
+        $this->handshake('tab-person-without-tz', self::TOKEN_PERSON, 'ja', browserTimeZone: null);
+        $withoutTz = $this->carryFrames();
+
+        $withoutTzLanguage = self::tabLanguageOf($this->handshakeFrameFor($withoutTz, 'tab-person-without-tz'));
+        self::assertSame($german->id, $withoutTzLanguage[TabLanguage::languageId]);
+        self::assertSame($austria->id, $withoutTzLanguage[TabLanguage::localeId]);
+        self::assertSame('de-AT', $withoutTzLanguage[TabLanguage::localeCode]);
+        self::assertSame('AT', Hilos::$rt->tabLanguageConnections['tab-person-without-tz']->connectionCountry);
+        self::assertNull(Hilos::$db->sessions->findByToken(self::TOKEN_PERSON)?->browserTimeZone);
+        self::assertSame('Asia/Tokyo', Hilos::$db->users[self::PERSON]->lastBrowserTimeZone);
+        self::assertSame('Asia/Tokyo', Hilos::$db->users[self::PERSON]->timeZone);
+    }
+
+    /**
+     * On a language address, the address keeps priority on the language ladder even when a
+     * browser time zone mismatch drops the IP country on the region ladder.
+     */
+    public function testLanguageAddressKeepsLanguagePriorityWhileMismatchedTimeZoneSkipsIpOnRegion(): void
+    {
+        putenv(EnvConstants::HILOS_DEFAULT_LANGUAGE->name . '=en');
+        $this->seedLanguage('en', 'English', false);
+        [$german] = $this->seedLanguage('de', 'Deutsch', false);
+        $deAt = $this->seedCountry('at', $german);
+        $deDe = $this->seedCountry('de', $german);
+        $this->connectionCountryCommand([I18nTestCommandConstants::FIELD_COUNTRY => 'AT']);
+
+        $this->handshake(self::TAB_GUEST, self::TOKEN_GUEST, 'de-DE', origin: self::ORIGIN_DE, browserTimeZone: 'Asia/Tokyo');
+        $mismatch = $this->carryFrames();
+        $mismatchFrame = $this->handshakeFrameFor($mismatch, self::TAB_GUEST);
+        $mismatchLanguage = self::tabLanguageOf($mismatchFrame);
+
+        self::assertSame($german->id, $mismatchLanguage[TabLanguage::languageId]);
+        self::assertSame($deDe->id, $mismatchLanguage[TabLanguage::localeId]);
+        self::assertSame('de-DE', $mismatchLanguage[TabLanguage::localeCode]);
+        self::assertSame(self::LANGUAGE_ADDRESSES, self::languageAddressesOf($mismatchFrame));
+        self::assertNull(Hilos::$rt->tabLanguageConnections[self::TAB_GUEST]->connectionCountry);
+        self::assertSame('de', Hilos::$rt->tabLanguageConnections[self::TAB_GUEST]->addressLanguage);
+
+        $this->handshake(self::TAB_PERSON, self::TOKEN_PERSON, 'de-DE', origin: self::ORIGIN_DE, browserTimeZone: 'Europe/Vienna');
+        $match = $this->carryFrames();
+        $matchFrame = $this->handshakeFrameFor($match, self::TAB_PERSON);
+        $matchLanguage = self::tabLanguageOf($matchFrame);
+
+        self::assertSame($german->id, $matchLanguage[TabLanguage::languageId]);
+        self::assertSame($deAt->id, $matchLanguage[TabLanguage::localeId]);
+        self::assertSame('de-AT', $matchLanguage[TabLanguage::localeCode]);
+        self::assertSame(self::LANGUAGE_ADDRESSES, self::languageAddressesOf($matchFrame));
+        self::assertSame('AT', Hilos::$rt->tabLanguageConnections[self::TAB_PERSON]->connectionCountry);
+    }
+
     /** @throws HilosException When the schema or fixture setup fails */
     protected function setUp(): void
     {
@@ -958,6 +1257,7 @@ final class TabLanguageHandshakeIntegrationTest extends HilosSessionIntegrationT
     /** @throws HilosException When the parent schema teardown fails */
     protected function tearDown(): void
     {
+        $this->releasePersonAgents();
         foreach ([$this->sessions, $this->host] as $agent) {
             TruthSourceRegistry::unregisterAgent($agent->getId());
             RtTruthSourceRegistry::unregisterAgent($agent->getId());
@@ -1270,6 +1570,7 @@ final class TabLanguageHandshakeIntegrationTest extends HilosSessionIntegrationT
      * @param ?string $clientIp Address the transport saw the connection come from, or null when it saw none
      * @param ?string $origin What the browser sent in Origin - the address of the page - or null when it sent no header
      * @param ?string $host What the browser sent in Host - the address of the socket - or null when it sent no header
+     * @param ?string $browserTimeZone What the browser sent in browserTimeZone, or null when it sent none
      */
     private function handshake(
         string $acceptKey,
@@ -1278,17 +1579,22 @@ final class TabLanguageHandshakeIntegrationTest extends HilosSessionIntegrationT
         ?string $clientIp = null,
         ?string $origin = null,
         ?string $host = null,
+        ?string $browserTimeZone = null,
     ): void {
         $headers = array_filter([
             strtolower(HttpConstants::HEADER_ACCEPT_LANGUAGE) => $acceptLanguage,
             strtolower(HttpConstants::HEADER_ORIGIN) => $origin,
             strtolower(HttpConstants::HEADER_HOST) => $host,
         ], static fn (?string $value): bool => $value !== null);
+        $path = $browserTimeZone === null
+            ? '/ws'
+            : '/ws?' . BrowserTimeZone::QUERY_PARAM . '=' . rawurlencode($browserTimeZone);
         $handshake = WebSocketHandshakeSignalDTO::fromArray(new WebSocketHandshakeSignalDTO(
             headers: $headers,
             acceptKey: $acceptKey,
             cookies: [],
             clientIp: $clientIp,
+            queryParams: RequestQueryParams::fromPath($path),
             sessionToken: $token,
         )->toArray());
         ExecutionContext::run(
@@ -1311,6 +1617,10 @@ final class TabLanguageHandshakeIntegrationTest extends HilosSessionIntegrationT
             self::assertCount(1, $destinations);
             self::assertInstanceOf(AgentDestination::class, $destinations[0]);
             self::assertInstanceOf(AgentSignalData::class, $signal->data);
+            if ($destinations[0]->agentType === IntegrationUserAgent::AGENT_TYPE) {
+                $this->deliverToPerson($signal);
+                continue;
+            }
             $agent = match ($destinations[0]->agentType) {
                 TabLanguageHandshakeTestSessionsLibrary::AGENT_TYPE => $this->sessions,
                 TabLanguageHandshakeTestHost::AGENT_TYPE => $this->host,
@@ -1322,6 +1632,22 @@ final class TabLanguageHandshakeIntegrationTest extends HilosSessionIntegrationT
         }
 
         return $frames;
+    }
+
+    /**
+     * @param list<SignalDTO> $frames Observed queue
+     * @param string $acceptKey Tab whose stamped handshake reply is expected
+     * @return WebSocketSignalData The single stamped handshake reply addressed to that tab
+     */
+    private function handshakeFrameFor(array $frames, string $acceptKey): WebSocketSignalData
+    {
+        $matched = array_values(array_filter(
+            $this->handshakeFrames($frames),
+            static fn (WebSocketSignalData $frame): bool => $frame->targetAcceptKey === $acceptKey,
+        ));
+        self::assertCount(1, $matched, "Expected one handshake response for {$acceptKey}");
+
+        return $matched[0];
     }
 
     /**
@@ -1465,6 +1791,10 @@ abstract class TabLanguageHandshakeTestHilos extends Hilos
 {
     public const array AGENTS = [
         TabLanguageHandshakeTestSessionsLibrary::AGENT_TYPE => [AgentRegistryKey::WORKER => TabLanguageHandshakeTestSessionsLibrary::class],
+        IntegrationUserAgent::AGENT_TYPE => [
+            AgentRegistryKey::WORKER => IntegrationUserAgent::class,
+            AgentRegistryKey::INDEXED => true,
+        ],
         TabLanguageHandshakeTestHost::AGENT_TYPE => [AgentRegistryKey::WORKER => TabLanguageHandshakeTestHost::class],
     ];
 

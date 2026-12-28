@@ -41,7 +41,14 @@ describe('public Status body capture completion', () => {
     expect(read.body).toEqual({ revision: 'captured' })
     expect(read.completedAt).toEqual(expect.any(Number))
     expect(read.failure).toBeUndefined()
-    for (const event of ['request', 'response', 'requestfailed', 'websocket'])
+    for (const event of [
+      'request',
+      'response',
+      'requestfailed',
+      'framenavigated',
+      'close',
+      'websocket',
+    ])
       expect(page.listenerCount(event)).toBe(0)
   })
 
@@ -177,7 +184,13 @@ function observeReader() {
       frame: () => frame,
     } as unknown as Request)
   }
-  return { page, mainFrame, log, start, navigate }
+  const frameNavigated = (frame: Frame = mainFrame) => {
+    page.emit('framenavigated', frame)
+  }
+  const close = () => {
+    page.emit('close')
+  }
+  return { page, mainFrame, log, start, navigate, frameNavigated, close }
 }
 
 describe('public Status read attempt pairing', () => {
@@ -366,6 +379,267 @@ describe('public Status read attempt pairing', () => {
         aliveAt: 2004,
       },
     ])
+  })
+})
+
+describe('public Status document navigation and page close', () => {
+  it('abandons unsettled and late old-document bodies on main-frame navigation while draining the new document on stop', async () => {
+    const { page, log, start, frameNavigated } = observeReader()
+
+    // Old document: status body never settles, while its companion heartbeat completes.
+    const oldStatus = start(0)
+    const oldHeartbeat = start(1)
+    oldStatus.respondAsync(() => new Promise<string>(() => {}))
+    oldHeartbeat.respond(buildHeartbeatBody('rev-old', 1000))
+
+    // Old document: a request whose response arrives only after navigation.
+    const lateOldStatus = start(0)
+
+    // Old document: a lone completed status must not pair across framenavigated
+    // even when no navigation request preceded it.
+    const oldLoneStatus = start(0)
+    oldLoneStatus.respond(buildStatusBody('rev-old', { generatedAt: 1000 }))
+    await Promise.resolve()
+
+    frameNavigated()
+
+    const abandonedRead = log.reads[0][0]!
+    expect(abandonedRead.status).toBe(200)
+    expect(abandonedRead.failure).toBe(
+      'Response body abandoned after main-frame navigation',
+    )
+    expect(abandonedRead.completedAt).toBeUndefined()
+    expect(abandonedRead.body).toBeUndefined()
+
+    // Late response for the replaced document records status/headers/failure without hanging stop().
+    lateOldStatus.respondAsync(() => new Promise<string>(() => {}))
+    const lateRead = log.reads[0][1]!
+    expect(lateRead.status).toBe(200)
+    expect(lateRead.headers).toEqual({ 'cache-control': 'no-store' })
+    expect(lateRead.failure).toBe(
+      'Response body abandoned after main-frame navigation',
+    )
+    expect(lateRead.completedAt).toBeUndefined()
+    expect(lateRead.body).toBeUndefined()
+
+    // A lone heartbeat on the new document cannot pair with the old document's open status.
+    start(1).respond(buildHeartbeatBody('rev-old', 1001))
+
+    // Live responses of the new document must still drain on stop() and form a valid pair.
+    const newStatus = start(0)
+    const newHeartbeat = start(1)
+    const newStatusBody = Promise.withResolvers<string>()
+    const newHeartbeatBody = Promise.withResolvers<string>()
+    newStatus.respondAsync(() => newStatusBody.promise)
+    newHeartbeat.respondAsync(() => newHeartbeatBody.promise)
+
+    let stopResolved = false
+    const stopped = log.stop().then(() => {
+      stopResolved = true
+    })
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(stopResolved).toBe(false)
+
+    newStatusBody.resolve(
+      JSON.stringify(buildStatusBody('rev-new', { generatedAt: 2000 })),
+    )
+    newHeartbeatBody.resolve(
+      JSON.stringify(buildHeartbeatBody('rev-new', 2000)),
+    )
+    await stopped
+
+    expect(abandonedRead.completedAt).toBeUndefined()
+    expect(abandonedRead.body).toBeUndefined()
+    expect(
+      log.pairs().map((pair) => ({
+        revision: pair.status.revision,
+        aliveAt: pair.heartbeat.aliveAt,
+      })),
+    ).toEqual([{ revision: 'rev-new', aliveAt: 2000 }])
+    for (const event of [
+      'request',
+      'response',
+      'requestfailed',
+      'framenavigated',
+      'close',
+      'websocket',
+    ])
+      expect(page.listenerCount(event)).toBe(0)
+  })
+
+  it('ignores late rejection, late resolution, and late requestfailed for abandoned reads without unhandled rejections', async () => {
+    const unhandled: unknown[] = []
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason)
+    }
+    process.on('unhandledRejection', onUnhandled)
+    try {
+      const { log, start, frameNavigated } = observeReader()
+
+      const rejectedStatus = start(0)
+      const rejectedBody = Promise.withResolvers<string>()
+      rejectedStatus.respondAsync(() => rejectedBody.promise)
+
+      const resolvedStatus = start(0)
+      const resolvedBody = Promise.withResolvers<string>()
+      resolvedStatus.respondAsync(() => resolvedBody.promise)
+
+      // A read that already failed before navigation preserves its original failure.
+      const failedBeforeNav = start(0)
+      failedBeforeNav.respondAsync(() => new Promise<string>(() => {}))
+      failedBeforeNav.fail('net::ERR_INCOMPLETE_CHUNKED_ENCODING')
+
+      frameNavigated()
+
+      const rejectedRead = log.reads[0][0]!
+      const resolvedRead = log.reads[0][1]!
+      const preFailedRead = log.reads[0][2]!
+      expect(rejectedRead.failure).toBe(
+        'Response body abandoned after main-frame navigation',
+      )
+      expect(resolvedRead.failure).toBe(
+        'Response body abandoned after main-frame navigation',
+      )
+      expect(preFailedRead.failure).toBe('net::ERR_INCOMPLETE_CHUNKED_ENCODING')
+
+      rejectedBody.reject(
+        new Error('Target page, context or browser has been closed'),
+      )
+      rejectedStatus.fail('net::ERR_ABORTED')
+      resolvedBody.resolve(
+        JSON.stringify(buildStatusBody('rev-late', { generatedAt: 1500 })),
+      )
+      await new Promise<void>((resolve) => setTimeout(resolve, 0))
+      await log.stop()
+
+      expect(unhandled).toEqual([])
+      expect(rejectedRead.failure).toBe(
+        'Response body abandoned after main-frame navigation',
+      )
+      expect(rejectedRead.completedAt).toBeUndefined()
+      expect(rejectedRead.body).toBeUndefined()
+      expect(resolvedRead.failure).toBe(
+        'Response body abandoned after main-frame navigation',
+      )
+      expect(resolvedRead.completedAt).toBeUndefined()
+      expect(resolvedRead.body).toBeUndefined()
+      expect(preFailedRead.failure).toBe('net::ERR_INCOMPLETE_CHUNKED_ENCODING')
+      expect(preFailedRead.completedAt).toBeUndefined()
+      expect(log.pairs()).toEqual([])
+    } finally {
+      process.off('unhandledRejection', onUnhandled)
+    }
+  })
+
+  it('keeps pending main-frame reads and open attempts intact across subframe navigation', async () => {
+    const { mainFrame, log, start, frameNavigated } = observeReader()
+    const subframe = { parentFrame: () => mainFrame } as unknown as Frame
+
+    const status = start(0)
+    const statusBody = Promise.withResolvers<string>()
+    status.respondAsync(() => statusBody.promise)
+
+    frameNavigated(subframe)
+
+    const statusRead = log.reads[0][0]!
+    expect(statusRead.failure).toBeUndefined()
+    expect(statusRead.completedAt).toBeUndefined()
+
+    const heartbeat = start(1)
+    const heartbeatBody = Promise.withResolvers<string>()
+    heartbeat.respondAsync(() => heartbeatBody.promise)
+
+    let stopResolved = false
+    const stopped = log.stop().then(() => {
+      stopResolved = true
+    })
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(stopResolved).toBe(false)
+
+    statusBody.resolve(
+      JSON.stringify(buildStatusBody('rev-subframe', { generatedAt: 3000 })),
+    )
+    heartbeatBody.resolve(
+      JSON.stringify(buildHeartbeatBody('rev-subframe', 3000)),
+    )
+    await stopped
+
+    expect(statusRead.failure).toBeUndefined()
+    expect(statusRead.completedAt).toEqual(expect.any(Number))
+    expect(
+      log.pairs().map((pair) => ({
+        revision: pair.status.revision,
+        aliveAt: pair.heartbeat.aliveAt,
+      })),
+    ).toEqual([{ revision: 'rev-subframe', aliveAt: 3000 }])
+  })
+
+  it('abandons unsettled and late responses on page close without blocking stop', async () => {
+    const { page, log, start, close } = observeReader()
+
+    const inFlight = start(0)
+    const lateRequest = start(1)
+    inFlight.respondAsync(() => new Promise<string>(() => {}))
+
+    close()
+
+    const inFlightRead = log.reads[0][0]!
+    expect(inFlightRead.status).toBe(200)
+    expect(inFlightRead.failure).toBe(
+      'Response body abandoned after page close',
+    )
+    expect(inFlightRead.completedAt).toBeUndefined()
+    expect(inFlightRead.body).toBeUndefined()
+
+    lateRequest.respondAsync(() => new Promise<string>(() => {}))
+    const lateRead = log.reads[1][0]!
+    expect(lateRead.status).toBe(200)
+    expect(lateRead.headers).toEqual({ 'cache-control': 'no-store' })
+    expect(lateRead.failure).toBe('Response body abandoned after page close')
+    expect(lateRead.completedAt).toBeUndefined()
+    expect(lateRead.body).toBeUndefined()
+
+    await log.stop()
+
+    expect(log.pairs()).toEqual([])
+    for (const event of [
+      'request',
+      'response',
+      'requestfailed',
+      'framenavigated',
+      'close',
+      'websocket',
+    ])
+      expect(page.listenerCount(event)).toBe(0)
+  })
+
+  it('unblocks stop if the page closes while draining a pending response', async () => {
+    const { page, log, start, close } = observeReader()
+
+    const inFlight = start(0)
+    inFlight.respondAsync(() => new Promise<string>(() => {}))
+
+    const stopped = log.stop()
+    await Promise.resolve()
+    close()
+    await stopped
+
+    const read = log.reads[0][0]!
+    expect(read.status).toBe(200)
+    expect(read.failure).toBe('Response body abandoned after page close')
+    expect(read.completedAt).toBeUndefined()
+    expect(read.body).toBeUndefined()
+    for (const event of [
+      'request',
+      'response',
+      'requestfailed',
+      'framenavigated',
+      'close',
+      'websocket',
+    ])
+      expect(page.listenerCount(event)).toBe(0)
   })
 })
 

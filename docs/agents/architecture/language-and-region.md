@@ -850,43 +850,85 @@ refusal's words, the order of the reasons and what the removal itself checks:
 
 The address of a connection is what `resolveClientIp()` in
 [`AbstractClient`](../../../framework/backend/Socket/Client/AbstractClient.php)
-answers under `HILOS_TRUSTED_PROXIES`. That part is in the code.
+answers under `HILOS_TRUSTED_PROXIES`.
 
-- The country of an address comes from an IP-to-country database file in the
-  MMDB format — DB-IP Lite Country or GeoLite2 Country. The lookup is
-  `countryOf()` of
+- The IP country comes from an IP-to-country database file in the MMDB format —
+  DB-IP Lite Country or GeoLite2 Country. The lookup is `countryOf()` of
   [`IpCountryFile`](../../../framework/backend/I18n/Country/IpCountryFile.php):
-  an ISO 3166-1 alpha-2 code, or `null` when the country is unknown.
+  an uppercase ISO 3166-1 alpha-2 code, or `null` when the country is unknown.
 - The operator puts that file, named `country.mmdb`, into the installation's
   country directory: the logical `$fs` directory `ip_country`
   (`FsContext::IP_COUNTRY`) registered `CLUSTER` (see
   [Node Or Cluster](filesystem.md#node-or-cluster)), whose path the environment
   value `HILOS_IP_COUNTRY_DIR` can override.
-- With no file, or with no such address in the file, the country is unknown
+- With no file, or with no such address in the file, the IP country is unknown
   and nothing fails.
 
-The stand has no file. An end-to-end test names the country the stand's new
+The stand has no file. An end-to-end test names the IP country the stand's new
 connections arrive from with `test:i18n:connection-country <country|none>`: the
 lookup answers that command past the file, and `none` clears the substitute.
-The command is test-only.
+The command is test-only; the browser time-zone check below still runs against
+that substituted IP country.
 
-- A file that cannot be read leaves one line in the log, and the country is
-  unknown.
+- A file that cannot be read leaves one line in the log, and the IP country is
+  unknown until the daemon restarts.
 - By the owner's decision of 2026-11-26, a new file is seen after the daemon
   restarts and is not picked up on the fly.
-- A rung takes the country as given and does not know where it came from.
-- An unknown country silently skips the rung, behind a VPN the country is the
-  exit's, and the country never feeds a suggestion.
+- At every handshake, for a guest and a signed-in person alike,
+  `connectionCountryForHandshake()` in
+  [`AbstractSessionsLibraryAgent`](../../../framework/backend/Auth/Library/AbstractSessionsLibraryAgent.php)
+  compares the IP country with the country of the browser time zone reported on
+  that connection (`browserTimeZone`, normalized by
+  [`BrowserTimeZone`](../../../framework/backend/Auth/Session/BrowserTimeZone.php)).
+  When both countries are known ISO 3166-1 alpha-2 codes and differ, it drops
+  the IP country to `null`, silently skipping the country rung on both the
+  language ladder and the region ladder (owner's decision, 2026-12-12).
+- When the two countries match, or when the browser time zone is absent,
+  unusable, or has no single country — countryless zones such as `UTC`, `GMT`,
+  and `Etc/*`, and multi-country POSIX or legacy names such as `CET`, `EET`,
+  `EST`, `GB-Eire`, and `W-SU` — the IP country stands; an unknown IP country
+  stays `null`.
+- `BrowserTimeZone::countryCode()` reads canonical single-country identifiers
+  from PHP's tzdb location metadata and resolves unambiguous single-country
+  historical IANA names (`BACKWARD_CANONICAL`, such as `Asia/Calcutta`,
+  `Europe/Kiev`, `Asia/Saigon`, `US/Pacific`) to the country of their canonical
+  zone without rewriting the time-zone name stored on the session or person
+  ([What The Browser Reports And The Person Keeps](time-zones.md#what-the-browser-reports-and-the-person-keeps)).
+- Compare only ISO 3166-1 alpha-2 country codes, never UTC offsets. Do not
+  derive a connection country from the browser time zone when the IP country is
+  unknown, do not assign or store a VPN flag, and do not substitute the
+  account's `time_zone`, `last_browser_time_zone`, `HILOS_PROJECT_TIME_ZONE`,
+  or a previous session's zone for the zone of the connecting socket. Storing
+  `hilos_session.browser_time_zone`, `hilos_user.last_browser_time_zone`, and
+  the connection address does not change, and neither a time zone nor a country
+  ever refuses a handshake.
+- A mismatch without a VPN — traveling while the device keeps its home time
+  zone, or using a neighboring country's zone — skips the IP country the same
+  way; that is the accepted price.
+- A rung takes `connectionCountry` as given and does not know where it came
+  from. `null` — whether the IP country is unknown or was dropped on a
+  time-zone mismatch — silently skips the country rung on both ladders; the
+  order of the other rungs, manual choices, and suggestions do not change, and
+  the country never feeds a suggestion.
 
-The sessions library looks the country up at the handshake — `countryOf()` of
-the address the transport handed it, `WebSocketHandshakeSignalDTO::$clientIp` —
-and sends it as a code in the state frame,
-`SessionStateSignalData::$connectionCountry`, for the one socket that
-connected; the address never leaves the library. The tab's connection row
-remembers the country as `connectionCountry`, and every later frame takes it
-from there, so a move or a VPN reaches an open tab when that tab reconnects.
-The default locale of the country gives its language even when that locale is
-itself switched off.
+The sessions library computes that filtered country once at the handshake — from
+`WebSocketHandshakeSignalDTO::$clientIp` and this socket's normalized
+`browserTimeZone` — remembers it for the still-connecting tab in
+[`ConnectingTabs`](../../../framework/backend/Auth/Library/ConnectingTabs.php),
+and sends it as a code (or `null`) in
+[`SessionStateSignalData::$connectionCountry`](../../../framework/backend/Auth/Session/DTO/SessionStateSignalData.php)
+for the one socket that connected; the address never leaves the library. Until
+that tab's connection row has reached the library, its later frames to the tab
+repeat the same already-filtered `connectionCountry` from `ConnectingTabs`
+(`null` included), so whichever action-less frame
+[`AbstractSessionConnectionsAgent`](../../../framework/backend/Auth/Session/AbstractSessionConnectionsAgent.php)
+registers the row from records that value. Once registered, the tab's connection
+row remembers it as `connectionCountry`, and every later frame takes it from
+there; every new connection or reconnection gets a fresh `acceptKey` and row and
+checks the IP country against the new socket's `browserTimeZone` again, so a
+move, a VPN, or a changed browser time zone reaches an open tab when that tab
+reconnects. The default locale of the country gives its language even when that
+locale is itself switched off.
 
 How the file is kept fresh is not decided.
 
