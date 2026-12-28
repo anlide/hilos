@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace Hilos\I18n\Translation;
 
+use Hilos\I18n\IntegerForm;
+
 /**
  * Field names of a translation catalog declaration.
  *
@@ -50,22 +52,22 @@ final class TranslationKey
     public const string TITLE = 'title';
 
     /** @var string Plural form: zero */
-    public const string ZERO = 'zero';
+    public const string ZERO = IntegerForm::ZERO->value;
 
     /** @var string Plural form: one */
-    public const string ONE = 'one';
+    public const string ONE = IntegerForm::ONE->value;
 
     /** @var string Plural form: two */
-    public const string TWO = 'two';
+    public const string TWO = IntegerForm::TWO->value;
 
     /** @var string Plural form: few */
-    public const string FEW = 'few';
+    public const string FEW = IntegerForm::FEW->value;
 
     /** @var string Plural form: many */
-    public const string MANY = 'many';
+    public const string MANY = IntegerForm::MANY->value;
 
     /** @var string Plural form: other */
-    public const string OTHER = 'other';
+    public const string OTHER = IntegerForm::OTHER->value;
 
     /** @var list<string> Every plural form a declaration may name; which of them a language needs is not decided here */
     public const array FORMS = [

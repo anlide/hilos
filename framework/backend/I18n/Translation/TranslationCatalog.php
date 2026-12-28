@@ -12,7 +12,7 @@ use Hilos\I18n\Exception\TranslationDeclarationException;
  * The catalog joins the keys of both sources and keeps every text under its own source and tag. It
  * does not choose between them and does not judge whether a translation is complete.
  *
- * SCAFFOLD: the readers have no production caller yet; choosing the translation reads them first (HIL-107).
+ * SCAFFOLD: the readers have no production caller yet; reading a text by its key calls them first (HIL-110).
  */
 final readonly class TranslationCatalog
 {

@@ -905,7 +905,7 @@ abstract class Hilos implements TruthSourceOwner
     }
 
     /**
-     * SCAFFOLD: no production caller yet; choosing the translation reads the catalog first (HIL-107).
+     * SCAFFOLD: no production caller yet; reading a text by its key asks for the catalog first (HIL-110).
      *
      * @return TranslationCatalog|null Running project's interface texts, or null without {@see HilosFeature::I18N}
      * @throws TranslationCatalogException When the project's catalog provider cannot be read

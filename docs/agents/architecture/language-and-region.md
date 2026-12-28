@@ -384,25 +384,34 @@ parameter that picks the form. Words live apart, under `entities`, so a word
 and a string never meet.
 
 1. For **each declared key**, take the first complete set in the active
-   language, falling back to the default language and finally the key itself
-   (not in the code yet — HIL-107).
+   language, falling back to the default language. When neither has one, there
+   is no winner; show the key itself (not in the code yet — HIL-110).
 2. Within each language try **project variant → project base → framework
-   variant → framework base**, skipping variants without a matching tag
-   (not in the code yet — HIL-107).
+   variant → framework base**, skipping variants without a matching tag.
+   The fallback to the default language tries its base tag alone.
 3. Take all required forms from one source and tag, skipping an incomplete
-   set even when it contains the form needed now (not in the code yet — HIL-107).
+   set even when it contains the form needed now.
+
+[`TranslationResolver`](../../../framework/backend/I18n/Translation/TranslationResolver.php)
+applies them to one page, word or string. No screen shows its choice today;
+reading a text by its key calls it first (not in the code yet — HIL-110).
+A set is complete when no field it needs is absent or blank: a word needs its
+heading and every plural form of the set's own tag, a counted phrase every
+such form, a simple string its text, a page only its heading. The result keeps
+the key, the winner and each candidate passed over before it, with its source,
+its tag and the reason: the tag is undeclared, or the set lacks named fields.
 
 Assume a reader on `ru-RU`, default `en`, and only the candidates listed in
 each row. All are complete unless a gap is shown.
 
 | Candidates for one key | Winner and reason |
 |---|---|
-| Project `ru-RU` and `ru`, framework `ru-RU` | Project `ru-RU` wins within the first source (not in the code yet — HIL-107) |
-| Project `ru`, framework `ru-RU` | Project `ru` wins before the search reaches the framework (not in the code yet — HIL-107) |
-| Project `en`, framework `ru-RU` and `ru` | Framework `ru-RU` wins over its base while project `en` waits for fallback (not in the code yet — HIL-107) |
-| Project `ru` has `Активны {count} сессии` for 2 but no form for 5. Framework `ru` has all forms | Framework `ru` supplies the entire phrase even for 2 because the project set is incomplete (not in the code yet — HIL-107) |
-| Only project `en` and framework `en` | Project `en` wins after both sources miss Russian (not in the code yet — HIL-107) |
-| Neither language has a complete translation of the declared key `sessions` | Show `sessions` verbatim because both searches failed (not in the code yet — HIL-107) |
+| Project `ru-RU` and `ru`, framework `ru-RU` | Project `ru-RU` wins within the first source |
+| Project `ru`, framework `ru-RU` | Project `ru` wins before the search reaches the framework |
+| Project `en`, framework `ru-RU` and `ru` | Framework `ru-RU` wins over its base while project `en` waits for fallback |
+| Project `ru` has `Активны {count} сессии` for 2 but no form for 5. Framework `ru` has all forms | Framework `ru` supplies the entire phrase even for 2 because the project set is incomplete |
+| Only project `en` and framework `en` | Project `en` wins after both sources miss Russian |
+| Neither language has a complete translation of the declared key `sessions` | No winner because both searches failed. Show `sessions` verbatim (not in the code yet — HIL-110) |
 
 With `HilosFeature::I18N`, startup checks that the declarations are well
 formed and agree, not how complete the translation is. Without the feature
@@ -548,7 +557,7 @@ rendering.
 For the sequence **en → ru → he → en**, assume all three languages are
 available, with complete framework base entries and no project or variant
 overrides. The examples leave each project's language selection unchanged.
-Apply the same lookup to any available language (not in the code yet — HIL-107).
+The [lookup](#which-set-wins) is the same for any available language.
 
 With Users navigation, the Users list and the Shared header connected,
 apply the supplied navigation title, session heading value and sign-out value
