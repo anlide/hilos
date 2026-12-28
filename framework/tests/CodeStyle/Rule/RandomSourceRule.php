@@ -77,6 +77,7 @@ final class RandomSourceRule implements CodeStyleRule
         'Database/DatabaseMarker.php',
         'Fs/ClusterDirectoryMarker.php',
         'Fs/FsTmpDirectory.php',
+        'I18n/Update/I18nCatalogUpdateAgent.php',
         'ProtectedMode/ClusterProtectedMode.php',
         'Runtime/Stream/RtSyncStreamChannel.php',
         'Agents/BotAgent.php',

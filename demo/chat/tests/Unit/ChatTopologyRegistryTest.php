@@ -266,6 +266,8 @@ use Hilos\Tables\I18n\HilosI18nCountriesTable;
 use Hilos\Tables\I18n\HilosI18nLanguageLocalesTable;
 use Hilos\Tables\I18n\HilosI18nLanguagesTable;
 use Hilos\I18n\Library\I18nLibraryAgentDaemon;
+use Hilos\I18n\Update\I18nCatalogUpdateAgent;
+use Hilos\I18n\Update\I18nCatalogUpdateAgentDaemon;
 use Hilos\Pages\Contacts\AbstractHilosContactsPage;
 use Hilos\Pages\Contacts\AbstractHilosPublicContactsPage;
 use Hilos\Pages\Contacts\DTO\HilosContactsBlockAddActionDTO;
@@ -1640,6 +1642,7 @@ final class ChatTopologyRegistryTest extends TestCase
             HilosAgentType::HILOS_IMAGES,
             HilosAgentType::HILOS_SETTINGS_LIBRARY,
             HilosAgentType::HILOS_I18N_LIBRARY,
+            HilosAgentType::HILOS_I18N_CATALOG_UPDATE,
             HilosAgentType::HILOS_MODERATION_RULES_LIBRARY,
             HilosAgentType::HILOS_CONTACTS_LIBRARY,
             HilosAgentType::HILOS_MODERATOR,
@@ -1721,7 +1724,8 @@ final class ChatTopologyRegistryTest extends TestCase
         // hand, the i18n reference has one writer, and so do the moderation rules, and the checks
         // of everything people publish go through one moderator. The uploads and images agents are placed the same
         // way, beside the files library they hand files to through the cluster's tmp, on whatever
-        // node each lands. The backup agent owns a directory on one node's disk, so it has to stay
+        // node each lands. The catalog update agent is placed so that the cluster carries one attempt
+        // at a time, on any node. The backup agent owns a directory on one node's disk, so it has to stay
         // with it: following
         // leadership would move it on every master restart to a node whose directory holds none
         // of its archives. The aggregator is placed so that one holder of the merged log picture
@@ -1740,6 +1744,7 @@ final class ChatTopologyRegistryTest extends TestCase
             HilosAgentType::HILOS_IMAGES,
             HilosAgentType::HILOS_SETTINGS_LIBRARY,
             HilosAgentType::HILOS_I18N_LIBRARY,
+            HilosAgentType::HILOS_I18N_CATALOG_UPDATE,
             HilosAgentType::HILOS_MODERATION_RULES_LIBRARY,
             HilosAgentType::HILOS_CONTACTS_LIBRARY,
             HilosAgentType::HILOS_MODERATOR,
@@ -1941,6 +1946,37 @@ final class ChatTopologyRegistryTest extends TestCase
         $this->assertSame(AgentScope::CLUSTER, AgentRegistry::scope($entry));
         $this->assertSame(AgentPlacement::POLICY, AgentRegistry::placement($entry));
         $this->assertTrue((new I18nLibraryAgentDaemon())->requiresMonopolisticProcess());
+    }
+
+    /**
+     * The outside updates run in one framework agent beside the library: placed once for the cluster,
+     * in a worker of its own, and holding no claim over anything the library writes.
+     */
+    public function testCatalogUpdatesRunInOneWorkerOfTheirOwnWithoutOwningTheReference(): void
+    {
+        $type = HilosAgentType::HILOS_I18N_CATALOG_UPDATE;
+        $entry = Hilos::AGENTS[$type];
+        self::assertSame([
+            AgentRegistryKey::WORKER => I18nCatalogUpdateAgent::class,
+            AgentRegistryKey::DAEMON => I18nCatalogUpdateAgentDaemon::class,
+            AgentRegistryKey::PLACEMENT => AgentPlacement::POLICY,
+        ], $entry);
+        self::assertSame(AgentScope::CLUSTER, AgentRegistry::scope($entry));
+        self::assertSame(AgentPlacement::POLICY, AgentRegistry::placement($entry));
+        self::assertFalse(AgentRegistry::requiresIndex($entry));
+        self::assertNull(AgentRegistry::idleTimeout($entry));
+
+        $worker = TopologyAgentFactory::createWorker(Hilos::class, $type, null);
+        self::assertSame(I18nCatalogUpdateAgent::class, $worker::class);
+        self::assertSame('hilos_i18n_catalog_update', $worker->getId());
+        $daemon = TopologyAgentFactory::createDaemon(Hilos::class, $type, null);
+        self::assertSame(I18nCatalogUpdateAgentDaemon::class, $daemon::class);
+        self::assertSame('hilos_i18n_catalog_update', $daemon->getId());
+        self::assertTrue($daemon->requiresMonopolisticProcess());
+
+        self::assertSame([], OwnershipDeclaration::dbCollectionsOf($worker::class));
+        self::assertSame([], OwnershipDeclaration::dbRowCollectionsOf($worker::class));
+        self::assertSame([], OwnershipDeclaration::dbSetCollectionsOf($worker::class));
     }
 
     public function testPageSubscriptionOwnersAreDeclaredByPageClasses(): void

@@ -278,6 +278,8 @@ use Hilos\I18n\Browser\CountryCardBrowserData;
 use Hilos\I18n\Browser\LanguageCardBrowserData;
 use Hilos\I18n\Library\I18nLibraryAgent;
 use Hilos\I18n\Library\I18nLibraryAgentDaemon;
+use Hilos\I18n\Update\I18nCatalogUpdateAgent;
+use Hilos\I18n\Update\I18nCatalogUpdateAgentDaemon;
 use Hilos\Hilos as HilosFacade;
 use Hilos\HilosException;
 use Hilos\Log\LogAggregatorAgent;
@@ -624,6 +626,11 @@ final class Hilos extends HilosFacade
         I18nLibraryAgent::AGENT_TYPE => [
             AgentRegistryKey::WORKER => I18nLibraryAgent::class,
             AgentRegistryKey::DAEMON => I18nLibraryAgentDaemon::class,
+            AgentRegistryKey::PLACEMENT => AgentPlacement::POLICY,
+        ],
+        I18nCatalogUpdateAgent::AGENT_TYPE => [
+            AgentRegistryKey::WORKER => I18nCatalogUpdateAgent::class,
+            AgentRegistryKey::DAEMON => I18nCatalogUpdateAgentDaemon::class,
             AgentRegistryKey::PLACEMENT => AgentPlacement::POLICY,
         ],
         ModerationRulesLibraryAgent::AGENT_TYPE => [

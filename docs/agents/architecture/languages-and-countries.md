@@ -15,8 +15,9 @@ for implementing that rule and clearing its marker in the same commit under
 - **The reference** — the five tables below.
 - **The built-in catalog** — the reference data shipped in the framework sources.
 - **The reflow** — applying that catalog at startup when its fingerprint differs.
-- **An external attempt** — one identified run of a manual or scheduled
-  update from outside sources (not in the code yet — HIL-2952).
+- **An external attempt** — one run of an update from outside sources, under
+  an ID of its own, from the moment the update agent accepts the request until
+  the run ends.
 - **A known row** — its code is in the built-in catalog.
 - **An own row** — today, a row whose code is absent from the built-in catalog.
 - **An imported country** — a country added by an external update, distinct
@@ -614,11 +615,23 @@ the same release, and restore only the base (not in the code yet — HIL-2959).
 
 ### One Attempt At A Time
 
-- Use one monopolistic agent per installation for manual and scheduled
-  updates, with an ID for each attempt and at most one active attempt
-  (not in the code yet — HIL-2952).
-- Keep the pages responsive and run the work without a child PHP process
-  (not in the code yet — HIL-2952).
+- Run an external update only through the update agent,
+  [`I18nCatalogUpdateAgent`](../../../framework/backend/I18n/Update/I18nCatalogUpdateAgent.php).
+  It gives each accepted attempt a random ID, holds at most one active attempt
+  and requires a monopolistic worker.
+- Register it in `Hilos::AGENTS` as an unindexed pair with `PLACEMENT = POLICY`
+  and the default `SCOPE = CLUSTER`. The leader then places one instance for
+  the whole installation; add no start of your own.
+- Send it the manual updates (not in the code yet — HIL-2963) and the scheduled
+  ones (not in the code yet — HIL-2967).
+- Cut the work of an attempt into steps under 0.1 seconds that never wait. The
+  agent takes at most one step per tick, without a child PHP process.
+- Supply the work that fetches and applies the data
+  (not in the code yet — HIL-2962).
+- Leave the section's pages and their edits to the i18n library. The library
+  and the update agent each require a monopolistic worker, so a step never holds
+  the worker that serves the pages, and an edit goes through while an attempt
+  runs.
 - By default schedule all groups every 36 hours (not in the code yet — HIL-2967).
 - By default refuse a repeat while busy, queue nothing and skip a missed
   scheduled run until the next due time (not in the code yet — HIL-2956).
@@ -964,6 +977,10 @@ The project:
 
 `I18nFeature` declares the group requirement, and `FeatureActivationValidator`
 checks it at startup.
+
+The update agent of [One Attempt At A Time](#one-attempt-at-a-time) is not a
+requirement of `I18nFeature`: the section switches on without it. Of the demos,
+only `chat` registers it.
 
 On 2026-10-07, HIL-1470 activated the feature, library agent, server pages
 and migrations in `chat`, `tasks`, `polls`, `ecommerce-shop`,

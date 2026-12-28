@@ -34,10 +34,10 @@ final class ProbePingSignalDataTest extends TestCase
         new ProbePingSignalData(index: '1', token: 's1-cut', holdMs: -1);
     }
 
-    public function testAHoldOverThirtySecondsIsRefused(): void
+    public function testAHoldOverSixtySecondsIsRefused(): void
     {
         $this->expectException(InvalidFormatException::class);
 
-        new ProbePingSignalData(index: '1', token: 's1-cut', holdMs: 30_001);
+        new ProbePingSignalData(index: '1', token: 's1-cut', holdMs: 60_001);
     }
 }

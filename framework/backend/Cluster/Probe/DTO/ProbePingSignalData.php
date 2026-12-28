@@ -15,7 +15,7 @@ final class ProbePingSignalData extends BaseDTO implements SignalDataInterface
     public const string token = 'token';
     public const string holdMs = 'holdMs';
 
-    public const int MAX_HOLD_MS = 30_000;
+    public const int MAX_HOLD_MS = 60_000;
 
     /**
      * @param string $index Index of the placed addressee

@@ -94,6 +94,9 @@ final class HilosAgentType
     /** Cluster library owning the language, country and locale reference. */
     public const string HILOS_I18N_LIBRARY = 'hilos_i18n_library';
 
+    /** Monopolistic runner of the external updates of languages and countries, one attempt at a time. */
+    public const string HILOS_I18N_CATALOG_UPDATE = 'hilos_i18n_catalog_update';
+
     /** Cluster library owning administrators' own moderation rules of every kind. */
     public const string HILOS_MODERATION_RULES_LIBRARY = 'hilos_moderation_rules_library';
 

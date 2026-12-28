@@ -4069,7 +4069,7 @@ def scenario_62_session_and_outcome_guarantees():
         term = views[leader]["term"]
         container = container_id(host)
         assert container, f"could not read container id for {host}"
-        token = send_ping(leader, hold_ms=20000)
+        token = send_ping(leader, hold_ms=60000)
         taken = wait_probe(host, addressee, PROBE_PING_TAKEN, token)
         identity = wait_probe(host, addressee, PROBE_PING_WORKER, token)
         process = control.WorkerProcess(host, container, int(identity["index"]), int(identity["pid"]), int(identity["birth"]))
@@ -4084,6 +4084,8 @@ def scenario_62_session_and_outcome_guarantees():
             f"worker exit evidence for {token} does not match {process}: {death}"
         request_not_before = probe_event_time(death["requestNotBeforeUs"])
         request_before = probe_event_time(death["requestBeforeUs"])
+        assert not probe_matches(host, addressee, PROBE_PING_FINISHED_HOLD, token), \
+            f"worker death order for {token}: the worker was killed too late, the hold finished before it died"
         outcome = ping_outcome(leader, token, ("unknown", None))
         unknown_at = probe_event_time(outcome["epoch_us"])
         journal = node_log_since(host, mark)
@@ -4099,8 +4101,6 @@ def scenario_62_session_and_outcome_guarantees():
         loss_at = log_time(losses[0])
         assert_probe_worker_death_order(token, log_time(taken["stamp"]), request_not_before,
                                        request_before, loss_at, unknown_at)
-        assert not probe_matches(host, addressee, PROBE_PING_FINISHED_HOLD, token), \
-            f"worker death order for {token}: the hold finished before the worker died"
         views = inspect_all(pair)
         assert_same_leader(views, leader, term)
         for node, peer in pair.items():
