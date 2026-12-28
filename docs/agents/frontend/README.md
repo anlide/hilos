@@ -47,7 +47,7 @@ document.
 | the page's theme — what decides it, where a person's pick lives, the script that sets it before the app loads, the two live settings | [../architecture/theme.md](../architecture/theme.md) |
 | accessibility — WCAG 2.1 AA: the four pillars, the app-shell a11y layer, the ARIA / heading / use-of-color patterns, and what Bootstrap covers | [accessibility.md](accessibility.md) |
 | tests — vitest across the monorepo, Playwright multi-context, [backend state and test-owned preconditions](testing-strategy.md#backend-state--clean-runs-and-test-owned-preconditions), stable-id selectors, the shared e2e toolbox | [testing-strategy.md](testing-strategy.md) |
-| the build, the dev / unit / e2e / prod matrix, Docker dev, the Windows-Docker HMR spike | [build-and-docker.md](build-and-docker.md) |
+| the build, the dev / unit / e2e / prod matrix, Docker dev, the Windows-Docker HMR spike; building the component stands or adding a stand page | [build-and-docker.md](build-and-docker.md) |
 
 When a change touches more than one surface, read every matching document
 before editing.
@@ -111,8 +111,8 @@ before editing.
 - [testing-strategy.md](testing-strategy.md) — the unit and end-to-end strategy, the three e2e
   categories, and the shared toolbox in `framework/frontend/e2e/` a spec looks in
   first and grows as it goes.
-- [build-and-docker.md](build-and-docker.md) — the build, the environment and test matrix, and the
-  Windows-Docker dev-server research.
+- [build-and-docker.md](build-and-docker.md) — the build, the environment and test matrix, the
+  component stands build, and the Windows-Docker dev-server research.
 
 ## Working Rule
 

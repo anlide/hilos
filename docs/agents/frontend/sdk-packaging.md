@@ -27,11 +27,15 @@ workspaces) with **conditional exports** resolves both:
 - a build condition resolves to `dist` — consumers and the IDE get the built,
   typed package.
 
-The workspace contains only the SDK packages — the agnostic core and the view
-layers. Demos and end-projects (including the React / Angular conformance demos,
-[multiframework-core.md](multiframework-core.md)) are **consumers**, never
-members: each lives in its own project and pulls the SDK (a local `file:`
-dependency in dev, the vendored tarball when shipping). The `development`
+The workspace contains the SDK packages — the agnostic core, the view layers and
+`@hilos/prerender` — and one member that is not a package of the SDK: the
+component stands, `framework/frontend/stands`, test pages of single SDK
+components ([build-and-docker.md](build-and-docker.md#building-the-component-stands)).
+The stands do not ship: `npm run pack` names the SDK packages one by one and
+leaves them out. Demos and end-projects (including the React / Angular
+conformance demos, [multiframework-core.md](multiframework-core.md)) are
+**consumers**, never members: each lives in its own project and pulls the SDK (a
+local `file:` dependency in dev, the vendored tarball when shipping). The `development`
 dev-link is what lets a Vite consumer's bundler resolve the SDK to `src` for HMR
 while the two are developed together; the current Angular demo setup reaches a
 dev-source / prod-dist split through explicit tsconfig `paths`, because
@@ -175,12 +179,14 @@ package in those two fields. Today the families are:
 | Tooling | `@angular/build`, `@angular/cli`, `@angular/ssr` | `22.2.5` |
 
 Today there are three roots: the SDK workspace `framework/frontend`, whose
-Angular entries live in `framework/frontend/angular/package.json`, and the
-consumers `demo/polls/frontend` and `demo/online-testing/frontend`. The SDK
-declares compiler, compiler-cli and platform-browser; the consumers declare the
-framework and tooling packages listed above. Each existing entry uses its
-family's exact version, with no caret or tilde. Do not add an otherwise unneeded
-package just to complete a family. A new project's frontend
+Angular entries live in its own `package.json`, in `angular/package.json` and in
+`stands/package.json`, and the consumers `demo/polls/frontend` and
+`demo/online-testing/frontend`. The SDK declares compiler, compiler-cli and
+platform-browser; the component stands declare those three with common, core,
+build and cli; the consumers declare the framework and tooling packages listed
+above. Each existing entry uses its family's exact version, with no caret or
+tilde. Do not add an otherwise unneeded package just to complete a family. A new
+project's frontend
 ([docs/new-project/README.md](../../new-project/README.md), *Project layout*)
 joins the rule with its first Angular entry.
 

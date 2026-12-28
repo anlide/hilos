@@ -1,0 +1,9 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    // The types come from the SDK's dist, the same artifact the page bundles.
+    "customConditions": [],
+    "jsx": "react-jsx"
+  },
+  "include": ["./*/**/*.ts", "./*/**/*.tsx"]
+}

@@ -8,7 +8,8 @@
     "angular",
     "react",
     "vue",
-    "prerender"
+    "prerender",
+    "stands"
   ],
   "scripts": {
     "check": "npm run check --workspaces --if-present",
@@ -24,7 +25,8 @@
     "build:vue": "npm run build -w @hilos/core -w @hilos/vue -w @hilos/prerender",
     "build:react": "npm run build -w @hilos/core -w @hilos/react -w @hilos/prerender",
     "build:angular": "npm run build -w @hilos/core -w @hilos/angular -w @hilos/prerender",
-    "pack": "npm run build && mkdir -p dist-pack && npm pack --workspaces --pack-destination ./dist-pack"
+    "build:stands": "node scripts/build-component-stands.mjs",
+    "pack": "npm run build && mkdir -p dist-pack && npm pack -w @hilos/core -w @hilos/angular -w @hilos/react -w @hilos/vue -w @hilos/prerender --pack-destination ./dist-pack"
   },
   "devDependencies": {
     "@angular/compiler": "22.2.4",

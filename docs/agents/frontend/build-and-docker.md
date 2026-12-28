@@ -587,6 +587,83 @@ dependency is the consumer's concern: the Angular demo lists `@vue/reactivity`
 under `allowedCommonJsDependencies` to accept its CommonJS entry without an
 optimization-bailout warning. The Vite demos handle it through their own bundler.
 
+## Building the component stands
+
+A component stand is a page that shows one SDK component with no product and no
+backend behind it. The pages of all three view layers live in
+`framework/frontend/stands/{vue,react,angular}/<component>/` and are built by one
+command, with no demo installed or built:
+
+```
+composer run test:framework:frontend:install
+composer run test:framework:frontend:build
+composer run test:framework:frontend:stands:build
+```
+
+The last one is `npm run build:stands` (`scripts/build-component-stands.mjs`). It
+does not build the SDK: the pages consume the `dist` of core, Vue, React and
+Angular, and when `sdkDistStale` calls one of them stale the command refuses,
+naming the package and the reason. Each page is type-checked against that same
+`dist`, Angular templates included, so a wrong prop fails the build.
+
+The view layers build in the order Vue, React, Angular, and one that fails does
+not stop the next: the command ends with code 1 and names what failed —
+`vue`, `react`, or the page, `angular/<component>`.
+
+**Judge a build by its exit code.** `stands/dist` is emptied before the first view
+layer builds, and `stands/dist/pages.json` is written last, after every page is
+built and carries the first-frame theme script. A build that broke halfway
+therefore leaves no list. A refusal before the build — a stale SDK, or a page
+declared wrong — touches nothing, so the previous `dist` and its list stay in
+place. The `dist` directory itself stays; only its contents are removed. The stand
+server (`framework/docker/docker-compose.stands.yml`) mounts `framework/frontend`,
+and a new build shows after a reload, without a restart.
+
+`pages.json` lists the pages in build order, by name within a view layer; `path`
+is the page's address under `dist`:
+
+```json
+{"pages":[{"sdk":"vue","component":"modal","path":"/vue/modal/"}]}
+```
+
+### Adding a stand page
+
+Create the folder `stands/<vue|react|angular>/<component>/`; its name is the name
+in the address. It needs an `index.html` and the entry that page loads. Take the
+dependencies from `stands/package.json`, not from a demo.
+
+- **Vue and React** need nothing else. One `vite.config.ts` and one
+  `tsconfig.json` per view layer cover every folder; a page has neither.
+- **Angular** declares the page twice, because the CLI builds only what
+  `angular.json` names. The folder also holds a `tsconfig.json`:
+
+  ```json
+  {
+    "extends": "../tsconfig.json",
+    "files": ["main.ts"]
+  }
+  ```
+
+  and `configurations` in `stands/angular/angular.json` gets an entry with the
+  folder's name:
+
+  ```json
+  "modal": {
+    "browser": "modal/main.ts",
+    "index": "modal/index.html",
+    "tsConfig": "modal/tsconfig.json",
+    "outputPath": { "base": "../dist/angular/modal", "browser": "" }
+  }
+  ```
+
+The command refuses before it builds anything, and names the page at fault, when:
+
+- a folder has no `index.html` — so a folder of shared helpers cannot stand beside
+  the pages; only `node_modules`, `dist` and dot-folders are passed over;
+- an Angular folder has no entry in `configurations`, or an entry has no folder.
+
+It refuses in the same way when no view layer has a page at all.
+
 ## What the build actually costs
 
 Measured 2026-07-27, each step alone in its own container on an otherwise idle

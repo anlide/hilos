@@ -41,6 +41,8 @@ services:
         /hilos/framework/frontend/angular/.vite /hilos/framework/frontend/angular/.angular
         /hilos/framework/frontend/prerender/node_modules /hilos/framework/frontend/prerender/dist
         /hilos/framework/frontend/prerender/.vite /hilos/framework/frontend/prerender/.angular
+        /hilos/framework/frontend/stands/node_modules /hilos/framework/frontend/stands/dist
+        /hilos/framework/frontend/stands/angular/.angular
         /hilos/framework/frontend/scripts/node_modules /hilos/framework/frontend/codestyle/node_modules
       HOME: /tmp
       # Silence npm's update-notifier; the version is pinned by the image.

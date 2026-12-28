@@ -2842,10 +2842,13 @@ for the additional accessibility consumers and the separate sorting changes.
 
 ### Planned standalone build and run
 
-1. Start with the ready packages from the regular SDK build. One stand build
-   command consumes those packages and builds the pages of all three SDKs
-   from `framework/frontend/stands/{vue,react,angular}` into a common output
-   directory independently of the demos (not in the code yet — HIL-2923).
+1. Start with the ready packages from the regular SDK build.
+   `composer run test:framework:frontend:stands:build` consumes those packages
+   and builds the pages of all three SDKs from
+   `framework/frontend/stands/{vue,react,angular}` into the common output
+   directory `framework/frontend/stands/dist`, independently of the demos. A
+   build that succeeded leaves the list of its pages there in `pages.json`; see
+   [Building the component stands](build-and-docker.md#building-the-component-stands).
 2. A separate Docker project, `framework/docker/docker-compose.stands.yml`,
    runs only a static HTTPS server over `framework/frontend/stands/dist` and a
    Playwright container in the server's own network. Starting that container

@@ -72,6 +72,7 @@
         "test:framework:all": "@php scripts/run-test-suite.php framework-php",
         "test:framework:frontend:install": "docker compose -f framework/docker/docker-compose.frontend.yml run --rm hilos-frontend-cli node scripts/npm-install-if-stale.mjs --ci",
         "test:framework:frontend:build": "docker compose -f framework/docker/docker-compose.frontend.yml run --rm hilos-frontend-cli npm run build",
+        "test:framework:frontend:stands:build": "docker compose -f framework/docker/docker-compose.frontend.yml run --rm hilos-frontend-cli npm run build:stands",
         "test:framework:frontend:check": "docker compose -f framework/docker/docker-compose.frontend.yml run --rm hilos-frontend-cli npm run check",
         "test:framework:frontend:unit": "docker compose -f framework/docker/docker-compose.frontend.yml run --rm hilos-frontend-cli npm run test",
         "test:framework:frontend:quarantine": "docker compose -f framework/docker/docker-compose.frontend.yml run --rm hilos-frontend-cli npm run test:quarantine",

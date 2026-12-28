@@ -24,10 +24,10 @@ For example, append `npm install` or `npm run build` as `<command>`.
 
 ## Angular versions
 
-Every npm root that carries Angular — this workspace through
-`angular/package.json`, `demo/polls/frontend` and `demo/online-testing/frontend`
-today — declares exact `@angular/*` versions in `dependencies` /
-`devDependencies` within two families:
+Every npm root that carries Angular — this workspace through its own
+`package.json`, `angular/package.json` and `stands/package.json`,
+`demo/polls/frontend` and `demo/online-testing/frontend` today — declares exact
+`@angular/*` versions in `dependencies` / `devDependencies` within two families:
 
 - Framework: common, compiler, compiler-cli, core, platform-browser,
   platform-server and router at `22.2.4`.
@@ -60,7 +60,8 @@ for `@hilos/angular`) notices (HIL-848). Follow
 | `npm run build:vue` | build `@hilos/core` + `@hilos/vue` + `@hilos/prerender` only |
 | `npm run build:react` | build `@hilos/core` + `@hilos/react` + `@hilos/prerender` only |
 | `npm run build:angular` | build `@hilos/core` + `@hilos/angular` + `@hilos/prerender` only |
-| `npm run pack` | build, then `npm pack` each package into `dist-pack/` |
+| `npm run build:stands` | build the component stands, `stands/{vue,react,angular}/<component>`, against the built SDK into `stands/dist/`, and list the pages in `stands/dist/pages.json` |
+| `npm run pack` | build, then `npm pack` each SDK package into `dist-pack/`; the component stands are not published |
 
 The per-view scripts are what a demo's `prebuild` hook calls, so building one
 demo never builds a view layer it does not consume — see
@@ -87,7 +88,7 @@ covers the whole SDK; the build tsconfigs exclude test files, so nothing
 test-related reaches `dist/`.
 
 From the repo root every step has a Composer wrapper —
-`composer run test:framework:frontend:<install|build|check|unit|lint|format-check>`
+`composer run test:framework:frontend:<install|build|stands:build|check|unit|lint|format-check>`
 — and `composer run test:framework:frontend` aggregates the checks.
 `composer run test:frontend:all` goes further: the SDK suite plus every demo's
 app typecheck and full e2e cycle, building the SDK first so the demos' `dist`
@@ -136,7 +137,7 @@ See [build proof and configuration](../../docs/agents/frontend/build-and-docker.
 ## Distribution (a Composer-vendored tarball)
 
 Distribution is Composer-only for v1 — no public npm publish. `npm run pack`
-produces a `.tgz` per package under `dist-pack/`; a release step ships those
+produces a `.tgz` per SDK package under `dist-pack/`; a release step ships those
 tarballs inside the Composer package, and a consumer references each as a `file:`
 dependency into `vendor/`. Every package manager extracts a tarball as a copy,
 never a symlink. The only recurring consumer step is `npm install` after a

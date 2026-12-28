@@ -12,7 +12,7 @@ import pluginVue from 'eslint-plugin-vue'
 import configPrettier from 'eslint-config-prettier'
 
 export default tseslint.config(
-  { ignores: ['**/dist/**', '**/dist-pack/**'] },
+  { ignores: ['**/dist/**', '**/dist-pack/**', '**/.angular/**'] },
   js.configs.recommended,
   // As of PhpStorm 2026.1, the IDE type inspection falsely flags the next line —
   // it rejects typescript-eslint's CompatibleConfigArray for config()'s parameter,
@@ -21,10 +21,11 @@ export default tseslint.config(
   // eslint-plugin-vue ships some Vue-idiom rules unscoped (e.g.
   // prefer-import-from-vue, which is exactly wrong for the agnostic core — it
   // imports the standalone @vue/reactivity and must never import vue). Confine
-  // those to the Vue adapter package; entries the plugin already scopes to
-  // *.vue files override the default with their own pattern.
+  // those to the Vue adapter package and the Vue component stands; entries the
+  // plugin already scopes to *.vue files override the default with their own
+  // pattern.
   ...pluginVue.configs['flat/recommended'].map((config) => ({
-    files: ['vue/**'],
+    files: ['vue/**', 'stands/vue/**'],
     ...config,
   })),
   {
