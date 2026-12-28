@@ -62,7 +62,6 @@ use Hilos\Pages\Legal\AbstractHilosLegalSettingsPage;
 use Hilos\Pages\Logs\AbstractHilosLogsSettingsPage;
 use Hilos\Pages\Maintenance\AbstractHilosMaintenancePage;
 use Hilos\Pages\Security\AbstractHilosSecurityImpersonationPage;
-use Hilos\Pages\Security\AbstractHilosSecurityOAuthPage;
 use Hilos\Pages\Security\AbstractHilosSecuritySignInMethodsPage;
 use Hilos\Pages\Security\AbstractHilosSecurityStepUpPage;
 use Hilos\Pages\Security\AbstractHilosSecurityTwoFactorPage;
@@ -392,11 +391,6 @@ final class AgentSignalPayloadGuardTest extends TestCase
                 HilosSignalConstants::HILOS_STEP_UP_OPERATIONS_WRITE_DONE,
                 HandoverAnswerSignalData::class,
             ],
-            'HILOS_OAUTH_REDIRECT_WRITE_DONE' => [
-                PayloadGuardHilosSecurityOAuthPage::class,
-                HilosSignalConstants::HILOS_OAUTH_REDIRECT_WRITE_DONE,
-                HandoverAnswerSignalData::class,
-            ],
             'HILOS_IMPERSONATION_SETTING_WRITE_DONE' => [
                 PayloadGuardHilosSecurityImpersonationPage::class,
                 HilosSignalConstants::HILOS_IMPERSONATION_SETTING_WRITE_DONE,
@@ -637,10 +631,6 @@ final class PayloadGuardHilosLogsSettingsPage extends AbstractHilosLogsSettingsP
 }
 
 final class PayloadGuardHilosSecurityStepUpPage extends AbstractHilosSecurityStepUpPage
-{
-}
-
-final class PayloadGuardHilosSecurityOAuthPage extends AbstractHilosSecurityOAuthPage
 {
 }
 

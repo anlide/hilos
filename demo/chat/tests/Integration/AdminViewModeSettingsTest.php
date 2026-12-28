@@ -20,7 +20,7 @@ use Demo\Chat\Pages\Hilos\SettingsPage;
 use Demo\Chat\Runtime\View\Context\ChatRtContext;
 use Demo\Chat\Tables\ChatTableContext;
 use Hilos\AdminViewMode\HiddenValue;
-use Hilos\Auth\OAuth\OAuthSettingsCatalog;
+use Hilos\Auth\OAuth\OAuthConfigResolver;
 use Hilos\Constants\HilosSignalConstants;
 use Hilos\Constants\SignalTypeConstants;
 use Hilos\Core\Execution\ExecutionContext;
@@ -73,7 +73,9 @@ final class AdminViewModeSettingsTest extends IntegrationTestCase
 
     private const string TOKEN_SETTING_OVERRIDE = 'viewer-must-not-see-7f3c';
     private const string TOKEN_ORPHAN_SETTING = 'orphan-secret-must-not-leak';
-    private const string TOKEN_OAUTH_REDIRECT = 'https://oauth.example.com/callback';
+
+    /** The callback on the first origin the test stand declares in HILOS_ORIGINS. */
+    private const string OAUTH_RETURN_ADDRESS = 'https://chat-nginx-test/auth/callback';
 
     private const string OVERRIDE_SETTING_KEY = SettingsCatalogConstants::STUB_KEY_EXAMPLE_STRING;
     private const string ORPHAN_SETTING_KEY = 'chat.test.orphan.setting';
@@ -118,7 +120,6 @@ final class AdminViewModeSettingsTest extends IntegrationTestCase
                 self::TOKEN_ORPHAN_SETTING,
                 $catalog,
             );
-            Hilos::$db->settings->actions->add(OAuthSettingsCatalog::REDIRECT_URI_KEY, self::TOKEN_OAUTH_REDIRECT, $catalog);
         });
     }
 
@@ -150,10 +151,9 @@ final class AdminViewModeSettingsTest extends IntegrationTestCase
      */
     private function cleanSettings(): void
     {
-        Database::sqlRun('DELETE FROM hilos_setting WHERE `key` IN (?, ?, ?)', [
+        Database::sqlRun('DELETE FROM hilos_setting WHERE `key` IN (?, ?)', [
             self::OVERRIDE_SETTING_KEY,
             self::ORPHAN_SETTING_KEY,
-            OAuthSettingsCatalog::REDIRECT_URI_KEY,
         ]);
         Hilos::$db->reHydrateCollection(HilosDbContext::settings);
     }
@@ -334,10 +334,10 @@ final class AdminViewModeSettingsTest extends IntegrationTestCase
             $redirectRows = $this->window($oauthFrames, ChatTableContext::hilosSecurityOauthRedirect)[TableWindowSignalData::rows];
             self::assertCount(1, $redirectRows);
             $redirectSlot = self::rowSlot($redirectRows[0]);
-            self::assertSame(OAuthSettingsCatalog::REDIRECT_URI_KEY, $redirectSlot[HilosSecurityOAuthRedirectTableRow::rowKey]);
+            self::assertSame(OAuthConfigResolver::REDIRECT_URI_FIELD, $redirectSlot[HilosSecurityOAuthRedirectTableRow::rowKey]);
             self::assertFalse(HiddenValue::isMark($redirectSlot[HilosSecurityOAuthRedirectTableRow::source]));
             self::assertFalse(HiddenValue::isMark($redirectSlot[HilosSecurityOAuthRedirectTableRow::setState]));
-            self::assertSame(self::TOKEN_OAUTH_REDIRECT, $redirectSlot[HilosSecurityOAuthRedirectTableRow::value]);
+            self::assertSame(self::OAUTH_RETURN_ADDRESS, $redirectSlot[HilosSecurityOAuthRedirectTableRow::value]);
 
             $providerRows = $this->window($oauthFrames, ChatTableContext::hilosSecurityOauthProviders)[TableWindowSignalData::rows];
             self::assertNotEmpty($providerRows);
@@ -410,7 +410,7 @@ final class AdminViewModeSettingsTest extends IntegrationTestCase
             $json = json_encode(self::payloads($allViewerFrames), JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES);
             self::assertStringNotContainsString(self::TOKEN_SETTING_OVERRIDE, $json);
             self::assertStringNotContainsString(self::TOKEN_ORPHAN_SETTING, $json);
-            self::assertStringContainsString(self::TOKEN_OAUTH_REDIRECT, $json);
+            self::assertStringContainsString(self::OAUTH_RETURN_ADDRESS, $json);
         }
     }
 
@@ -455,7 +455,7 @@ final class AdminViewModeSettingsTest extends IntegrationTestCase
         self::assertStringNotContainsString(HiddenValue::KEY, $json);
         self::assertStringContainsString(self::TOKEN_SETTING_OVERRIDE, $json);
         self::assertStringContainsString(self::TOKEN_ORPHAN_SETTING, $json);
-        self::assertStringContainsString(self::TOKEN_OAUTH_REDIRECT, $json);
+        self::assertStringContainsString(self::OAUTH_RETURN_ADDRESS, $json);
 
         $logsFrameIndex = array_search(HilosSignalConstants::SUBSCRIPTION_PAGE_HILOS_LOGS_SETTINGS, array_column($allAdminFrames, 'name'), true);
         self::assertIsInt($logsFrameIndex);

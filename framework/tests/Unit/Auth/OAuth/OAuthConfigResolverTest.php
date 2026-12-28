@@ -25,8 +25,9 @@ use PHPUnit\Framework\TestCase;
  *
  * Covers what needs no stored row: an env value wins over the recipe, an empty env value
  * says nothing and the recipe answers, the client secret is reported by source and state
- * and never by value, a provider with an incomplete pair builds no configuration, and the
- * registry keeps the directory's order. The stored layer - a row in hilos_oauth_provider
+ * and never by value, a provider with an incomplete pair builds no configuration, the
+ * registry keeps the directory's order, and the return address is the callback on the
+ * primary origin of HILOS_ORIGINS. The stored layer - a row in hilos_oauth_provider
  * winning over env - needs a database and is proved by the integration case beside the
  * collection ({@see OAuthProviderConfigIntegrationTest}).
  *
@@ -40,9 +41,6 @@ final class OAuthConfigResolverTest extends TestCase
 
     /** Env variable standing in for a provider's client secret. */
     public const EnvConstants CLIENT_SECRET_ENV = EnvConstants::MAIL_SMTP_PASSWORD;
-
-    /** Env variable standing in for the shared return address. */
-    public const EnvConstants REDIRECT_ENV = EnvConstants::MAIL_FROM_NAME;
 
     /** Key of the hand-built provider the directory below declares. */
     public const string HAND_BUILT_KEY = 'oauth:acme';
@@ -63,7 +61,7 @@ final class OAuthConfigResolverTest extends TestCase
 
     protected function tearDown(): void
     {
-        foreach ([self::CLIENT_ID_ENV, self::CLIENT_SECRET_ENV, self::REDIRECT_ENV] as $key) {
+        foreach ([self::CLIENT_ID_ENV, self::CLIENT_SECRET_ENV] as $key) {
             putenv($key->name);
         }
         Hilos::$env = $this->previousEnv;
@@ -129,9 +127,11 @@ final class OAuthConfigResolverTest extends TestCase
         self::assertFalse($resolved->isSet);
     }
 
+    /** An incomplete pair answers before the return address is read, so a missing HILOS_ORIGINS does not matter. */
     public function testProviderWithoutItsSecretBuildsNoConfiguration(): void
     {
         putenv(self::CLIENT_ID_ENV->name . '=env-client');
+        putenv(EnvConstants::HILOS_ORIGINS->name);
 
         self::assertNull($this->resolver()->providerConfig(self::github()));
     }
@@ -140,7 +140,7 @@ final class OAuthConfigResolverTest extends TestCase
     {
         putenv(self::CLIENT_ID_ENV->name . '=env-client');
         putenv(self::CLIENT_SECRET_ENV->name . '=env-secret');
-        putenv(self::REDIRECT_ENV->name . '=https://app.example/auth/callback');
+        putenv(EnvConstants::HILOS_ORIGINS->name . '=https://app.example');
 
         $config = $this->resolver()->providerConfig(self::github());
 
@@ -164,24 +164,38 @@ final class OAuthConfigResolverTest extends TestCase
         self::assertSame([self::HAND_BUILT_KEY, OAuthProviderPreset::GITHUB->value], $registry->keys());
     }
 
-    public function testReturnAddressComesFromTheEnvTheDirectoryNames(): void
+    /** The address is the callback on the first declared origin, port included, on the card and in the exchange alike. */
+    public function testReturnAddressIsTheCallbackOnThePrimaryOrigin(): void
     {
-        putenv(self::REDIRECT_ENV->name . '=https://app.example/auth/callback');
+        putenv(self::CLIENT_ID_ENV->name . '=env-client');
+        putenv(self::CLIENT_SECRET_ENV->name . '=env-secret');
+        putenv(EnvConstants::HILOS_ORIGINS->name . '=https://app.example:8443,https://second.example');
 
         $resolved = $this->resolver()->resolveRedirectUri();
 
         self::assertSame(OAuthConfigResolver::REDIRECT_URI_FIELD, $resolved->field);
         self::assertSame(OAuthConfigSource::ENV, $resolved->source);
-        self::assertSame('https://app.example/auth/callback', $resolved->value);
+        self::assertSame('https://app.example:8443/auth/callback', $resolved->value);
+        self::assertTrue($resolved->isSet);
+        self::assertSame('https://app.example:8443/auth/callback', $this->resolver()->providerConfig(self::github())?->redirectUri);
     }
 
-    public function testReturnAddressSetNowhereIsEmpty(): void
+    /** A reused resolver follows the current list of origins rather than remembering an address. */
+    public function testAReusedResolverFollowsTheReorderedOrigins(): void
     {
-        $resolved = $this->resolver()->resolveRedirectUri();
+        putenv(self::CLIENT_ID_ENV->name . '=env-client');
+        putenv(self::CLIENT_SECRET_ENV->name . '=env-secret');
+        $resolver = $this->resolver();
 
-        self::assertSame(OAuthConfigSource::DEFAULT, $resolved->source);
-        self::assertSame('', $resolved->value);
-        self::assertFalse($resolved->isSet);
+        foreach ([
+            ['https://app.example:8443,https://second.example', 'https://app.example:8443/auth/callback'],
+            ['https://second.example,https://app.example:8443', 'https://second.example/auth/callback'],
+        ] as [$origins, $address]) {
+            putenv(EnvConstants::HILOS_ORIGINS->name . '=' . $origins);
+
+            self::assertSame($address, $resolver->resolveRedirectUri()->value);
+            self::assertSame($address, $resolver->providerConfig(self::github())?->redirectUri);
+        }
     }
 
     /** Credential previews expose the client id and only the secret's state. */
@@ -248,29 +262,6 @@ final class OAuthConfigResolverTest extends TestCase
         }
     }
 
-    /** A reused resolver follows the current env facade rather than remembering an address. */
-    public function testDefaultRedirectReaderRechecksEnvAndHandlesMissingFacade(): void
-    {
-        $resolver = $this->resolver();
-        foreach (['https://env.example/callback', ''] as $value) {
-            putenv(self::REDIRECT_ENV->name . '=' . $value);
-            Hilos::$env = new EnvAccessor(EnvCatalogStub::class);
-
-            $resolved = $resolver->resolveDefaultRedirectUri();
-
-            self::assertSame(OAuthConfigResolver::REDIRECT_URI_FIELD, $resolved->field);
-            self::assertSame($value === '' ? OAuthConfigSource::DEFAULT : OAuthConfigSource::ENV, $resolved->source);
-            self::assertSame($value, $resolved->value);
-            self::assertSame($value !== '', $resolved->isSet);
-        }
-
-        Hilos::$env = null;
-        $resolved = $resolver->resolveDefaultRedirectUri();
-        self::assertSame(OAuthConfigSource::DEFAULT, $resolved->source);
-        self::assertSame('', $resolved->value);
-        self::assertFalse($resolved->isSet);
-    }
-
     /**
      * @return OAuthConfigResolver Resolver over the directory below
      */
@@ -332,13 +323,5 @@ final class ResolverTestOAuthProviderDirectory extends OAuthProviderDirectory
             OAuthProviderPreset::GITHUB->value => OAuthConfigResolverTest::github(),
             OAuthProviderPreset::GOOGLE->value => OAuthProviderDescriptor::fromPreset(OAuthProviderPreset::GOOGLE, 'Google'),
         ]);
-    }
-
-    /**
-     * @return EnvConstants Env variable standing in for the shared return address
-     */
-    public static function redirectUriEnvKey(): EnvConstants
-    {
-        return OAuthConfigResolverTest::REDIRECT_ENV;
     }
 }

@@ -44,10 +44,6 @@ final class ConcertTicketsEnvCatalog implements CatalogProviderInterface
             ),
             ConcertTicketsEnvConstants::OAUTH_GITHUB_CLIENT_ID => self::stringEntry(''),
             ConcertTicketsEnvConstants::OAUTH_GITHUB_CLIENT_SECRET => self::stringEntry('', sensitive: true),
-            ConcertTicketsEnvConstants::OAUTH_REDIRECT_URI => self::stringEntry(
-                '/auth/callback',
-                emptyIsMissing: true,
-            ),
         ]);
     }
 

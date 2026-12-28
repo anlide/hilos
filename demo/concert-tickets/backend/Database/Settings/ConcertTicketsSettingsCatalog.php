@@ -8,7 +8,6 @@ use Demo\ConcertTickets\Notification\ConcertTicketsDeliveryChannelRegistry;
 use Hilos\Auth\AccountDeletion\AccountDeletionSettingsCatalog;
 use Hilos\Auth\Impersonation\ImpersonationSettingsCatalog;
 use Hilos\Auth\Method\AuthMethodSettingsCatalog;
-use Hilos\Auth\OAuth\OAuthSettingsCatalog;
 use Hilos\Auth\SecondFactor\SecondFactorSettingsCatalog;
 use Hilos\Auth\StepUp\StepUpSettingsCatalog;
 use Hilos\Auth\Verification\VerificationSweepSettingsCatalog;
@@ -69,7 +68,6 @@ final class ConcertTicketsSettingsCatalog implements CatalogProviderInterface
             LogSettingsCatalog::getCatalog(),
             ThemeSettingsCatalog::getCatalog(),
             AnalyticsSettingsCatalog::getCatalog(),
-            OAuthSettingsCatalog::getCatalog(),
             AuthMethodSettingsCatalog::getCatalog(),
             SecondFactorSettingsCatalog::getCatalog(),
             StepUpSettingsCatalog::getCatalog(),

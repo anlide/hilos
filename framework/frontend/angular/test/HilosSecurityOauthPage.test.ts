@@ -29,7 +29,7 @@ import { HILOS_ROUTER } from '../src/hilosRouterToken.js'
 
 const REDIRECT_TABLE = 'hilosSecurityOauthRedirect'
 const PROVIDERS_TABLE = 'hilosSecurityOauthProviders'
-const ROW_KEY = 'oauth_redirect_uri'
+const ROW_KEY = 'redirect_uri'
 
 function router(resolveSecrets = true): HilosRouter {
   const paths = createAppPageRouter({})
@@ -69,22 +69,16 @@ function redirectSlot(
     value,
     source: source ?? (value === '' ? 'default' : 'db'),
     setState: value !== '',
-    defaultValue: '',
-    defaultSource: 'default',
-    defaultSetState: false,
   }
 }
 
-function seededContext(
-  initial: unknown,
-  fallback: Record<string, unknown> = {},
-): {
+function seededContext(initial: unknown): {
   context: HilosSecurityOauthContext
   pushUpdate: (value: unknown, source?: string) => void
   sent: Array<{ action: string; payload: Record<string, unknown> }>
   focus: string[]
 } {
-  let rows = [{ ...redirectSlot(initial), ...fallback }]
+  let rows = [redirectSlot(initial)]
   const focus: string[] = []
   const scopes = new ScopeManager()
   scopes.openPage(HilosPages.SECURITY_OAUTH)
@@ -245,13 +239,9 @@ function expectReadOnlyAddress(
 }
 
 describe('HilosSecurityOauthPage return address', () => {
-  it('displays the effective database URL and its source, not the fallback', () => {
+  it('displays the effective database URL and its source', () => {
     const address = 'https://app.example:8443/sign-in/return'
-    const seeded = seededContext(address, {
-      defaultValue: 'https://fallback.example/auth/callback',
-      defaultSource: 'env',
-      defaultSetState: true,
-    })
+    const seeded = seededContext(address)
     const fixture = mountPage(seeded.context)
 
     expect(addressValue(fixture).textContent?.trim()).toBe(address)

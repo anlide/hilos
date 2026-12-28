@@ -36,16 +36,13 @@
               "hilosSecurityOauthRedirect": {
                 "rows": [
                   {
-                    "rowKey": "oauth_redirect_uri",
+                    "rowKey": "redirect_uri",
                     "slots": {
                       "redirect": {
-                        "rowKey": "oauth_redirect_uri",
+                        "rowKey": "redirect_uri",
                         "value": "https://app.example/auth/callback",
-                        "source": "db",
-                        "setState": true,
-                        "defaultValue": "",
-                        "defaultSource": "default",
-                        "defaultSetState": false
+                        "source": "env",
+                        "setState": true
                       }
                     }
                   }
@@ -58,10 +55,10 @@
                 "hasRowsBefore": false,
                 "hasRowsAfter": false,
                 "firstAnchor": {
-                  "rowKey": "oauth_redirect_uri"
+                  "rowKey": "redirect_uri"
                 },
                 "lastAnchor": {
-                  "rowKey": "oauth_redirect_uri"
+                  "rowKey": "redirect_uri"
                 },
                 "rowsBefore": 0
               },

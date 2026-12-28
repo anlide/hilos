@@ -5,10 +5,8 @@
 // on where each flow resumes.
 //
 // These routes bypass page subscriptions. Each dispatches the action and reports
-// the result or navigates onward. Magic sign-in and second-factor cancel links
-// open on the primary installation origin, the first entry of HILOS_ORIGINS.
-// Deployments with a custom OAuth callback path configure the backend redirect
-// and register the matching frontend route.
+// the result or navigates onward. All three open on the primary installation
+// origin, the first entry of HILOS_ORIGINS.
 
 /**
  * Where a magic-link email lands: this path on the installation's primary
@@ -18,8 +16,9 @@
 export const AUTH_MAGIC_LINK_PATH = '/auth/magic'
 
 /**
- * Where an OAuth provider redirects back to (the path a project's
- * `OAUTH_REDIRECT_URI` ends in; the demos default to `/auth/callback`).
+ * Where an OAuth provider redirects back to: this path on the installation's
+ * primary address, the first entry of `HILOS_ORIGINS`. The backend holds the
+ * same path as `OAuthConfigResolver::CALLBACK_PATH`.
  */
 export const AUTH_OAUTH_CALLBACK_PATH = '/auth/callback'
 

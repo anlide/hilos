@@ -1,15 +1,10 @@
-// Covers what is the OAuth windows' own over the row-edit session (HIL-1279):
-// the return address kept as typed and sent trimmed, the dash for an empty
-// address elsewhere; the provider field opened with its current value and sent
-// as typed, and the dash for an empty value elsewhere.
+// Covers what is the OAuth window's own over the row-edit session (HIL-1279):
+// the provider field opened with its current value and sent as typed, and the
+// dash for an empty value elsewhere.
 import { describe, expect, it, vi } from 'vitest'
-import {
-  createHilosOauthProviderFieldEdit,
-  createHilosOauthRedirectEdit,
-} from '../../../src/admin/security/hilosSecurityOauthEdit.js'
+import { createHilosOauthProviderFieldEdit } from '../../../src/admin/security/hilosSecurityOauthEdit.js'
 import {
   type HilosOAuthFieldRow,
-  type HilosOAuthRedirectRow,
   type HilosSecurityOauthActions,
 } from '../../../src/admin/security/hilosSecurityOauth.js'
 import { type ActionHandle } from '../../../src/connection/actionLifecycle.js'
@@ -34,10 +29,6 @@ function controllerOf<R extends { key: string }>(rows: R[]) {
 function actionsSpy() {
   const sent: unknown[][] = []
   const actions = {
-    sendRedirectSet: (...args: unknown[]) => (
-      sent.push(['redirect', ...args]),
-      {} as ActionHandle
-    ),
     sendProviderSet: (...args: unknown[]) => (
       sent.push(['provider', ...args]),
       {} as ActionHandle
@@ -46,40 +37,6 @@ function actionsSpy() {
 
   return { sent, actions }
 }
-
-const address: HilosOAuthRedirectRow = {
-  key: 'auth.oauth.redirect',
-  value: 'https://a.example/back',
-  source: 'db',
-  setState: true,
-  defaultValue: '',
-  defaultSource: 'default',
-  defaultSetState: false,
-}
-
-describe('OAuth return-address window', () => {
-  it('keeps the address as typed in the draft and sends it trimmed', async () => {
-    const { controller } = controllerOf([address])
-    const { sent, actions } = actionsSpy()
-    const edit = createHilosOauthRedirectEdit(controller, actions)
-    edit.start()
-    edit.open(address.key)
-    edit.patchForm({ text: ' https://b.example/back ' })
-    expect(edit.state.get().dirty).toBe(true)
-    await edit.save(vi.fn(() => Promise.resolve(true)))
-    expect(sent).toEqual([['redirect', 'https://b.example/back']])
-  })
-
-  it('says a dash for an address emptied elsewhere', () => {
-    const { controller, focused } = controllerOf([address])
-    const edit = createHilosOauthRedirectEdit(controller, actionsSpy().actions)
-    edit.start()
-    edit.open(address.key)
-    edit.patchForm({ text: 'https://b.example/back' })
-    focused.set({ ...address, value: '' })
-    expect(edit.noticeText.get()).toBe('Changed elsewhere to "—".')
-  })
-})
 
 const clientId: HilosOAuthFieldRow = {
   key: 'google.client_id',

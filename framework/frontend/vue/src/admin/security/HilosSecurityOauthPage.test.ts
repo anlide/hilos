@@ -28,7 +28,7 @@ import { hilosRouterKey } from '../../hilosRouterKey.js'
 
 const REDIRECT_TABLE = 'hilosSecurityOauthRedirect'
 const PROVIDERS_TABLE = 'hilosSecurityOauthProviders'
-const ROW_KEY = 'oauth_redirect_uri'
+const ROW_KEY = 'redirect_uri'
 
 function router(
   scopes: ScopeManager,
@@ -95,15 +95,11 @@ function redirectSlot(
     value,
     source: source ?? (value === '' ? 'default' : 'db'),
     setState: value !== '',
-    defaultValue: '',
-    defaultSource: 'default',
-    defaultSetState: false,
   }
 }
 
 function seededContext(
   initial: unknown,
-  fallback: Record<string, unknown> = {},
   providerOverrides: Record<string, Record<string, unknown>> = {},
 ): {
   context: HilosSecurityOauthContext
@@ -115,7 +111,7 @@ function seededContext(
   }>
   focus: string[]
 } {
-  let rows = [{ ...redirectSlot(initial), ...fallback }]
+  let rows = [redirectSlot(initial)]
   const focus: string[] = []
   const scopes = new ScopeManager()
   scopes.openPage(HilosPages.SECURITY_OAUTH)
@@ -303,11 +299,7 @@ function cellText(cell: DOMWrapper<Element>): string {
 describe('HilosSecurityOauthPage return address', () => {
   it('displays the effective database URL and its source above the named providers table', async () => {
     const address = 'https://app.example:8443/sign-in/return'
-    const seeded = seededContext(address, {
-      defaultValue: 'https://fallback.example/auth/callback',
-      defaultSource: 'env',
-      defaultSetState: true,
-    })
+    const seeded = seededContext(address)
     const wrapper = await mountPage(seeded.context)
     const card = wrapper.get(RETURN_ADDRESS_CARD)
 
@@ -397,17 +389,13 @@ async function mountProviders(
 
 describe('HilosSecurityOauthPage provider secret links', () => {
   it('shows Set and Not set with in Integrations links and navigates without sending an action', async () => {
-    const { context, sent } = seededContext(
-      'https://a.example/cb',
-      {},
-      {
-        'oauth:google': {
-          secretSet: false,
-          configured: false,
-          missingFields: 1,
-        },
+    const { context, sent } = seededContext('https://a.example/cb', {
+      'oauth:google': {
+        secretSet: false,
+        configured: false,
+        missingFields: 1,
       },
-    )
+    })
     const nav = router(context.scopes)
     const wrapper = await mountProviders(context, nav)
     const rows = wrapper.findAll('table tbody tr')
@@ -463,17 +451,13 @@ describe('HilosSecurityOauthPage provider secret links', () => {
   })
 
   it('keeps Set and Not set without links when Service keys is not mounted', async () => {
-    const { context, sent } = seededContext(
-      'https://a.example/cb',
-      {},
-      {
-        'oauth:google': {
-          secretSet: false,
-          configured: false,
-          missingFields: 1,
-        },
+    const { context, sent } = seededContext('https://a.example/cb', {
+      'oauth:google': {
+        secretSet: false,
+        configured: false,
+        missingFields: 1,
       },
-    )
+    })
     const nav = router(context.scopes)
     expect(nav.resolvePath(HilosPages.INTEGRATIONS_SECRETS)).toBe(
       '/hilos/integrations/secrets',
@@ -585,17 +569,13 @@ describe('HilosSecurityOauthPage in the admin view mode', () => {
   })
 
   it('a viewer sees secret status and can follow the in Integrations link without sending an action', async () => {
-    const { context, sent } = seededContext(
-      'https://a.example/cb',
-      {},
-      {
-        'oauth:google': {
-          secretSet: false,
-          configured: false,
-          missingFields: 1,
-        },
+    const { context, sent } = seededContext('https://a.example/cb', {
+      'oauth:google': {
+        secretSet: false,
+        configured: false,
+        missingFields: 1,
       },
-    )
+    })
     bindSession(context.scopes).handshake(null, true)
     const nav = router(context.scopes)
     const wrapper = await mountProviders(context, nav)

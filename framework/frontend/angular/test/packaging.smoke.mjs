@@ -189,11 +189,7 @@ for (const [section, names] of [
   ],
   [
     coreSecurity,
-    [
-      'HILOS_OAUTH_RESET_COPY',
-      'createHilosOauthRedirectReset',
-      'createHilosOauthProviderFieldReset',
-    ],
+    ['HILOS_OAUTH_RESET_COPY', 'createHilosOauthProviderFieldReset'],
   ],
   [
     coreCommunications,

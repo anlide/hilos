@@ -10,19 +10,22 @@ use Hilos\Core\Exception\LogicException;
 use Hilos\Database\Context\HilosDbContext;
 use Hilos\Database\DatabaseException;
 use Hilos\Database\Object\Collection\OAuthProviders;
-use Hilos\Database\Settings\Exception\SettingException;
 use Hilos\Database\View\Item\OAuthProvider;
 use Hilos\Environment\Exception\EnvException;
+use Hilos\Environment\InstallationOrigins;
 use Hilos\Hilos;
 
 /**
  * OAuthConfigResolver - resolves what an OAuth provider actually runs on (HIL-286).
  *
- * The one place the precedence of an OAuth provider's data lives: what the administrator
+ * The one place the precedence of an OAuth provider's fields lives: what the administrator
  * entered (the provider's row in hilos_oauth_provider) on top of the env value on top of
  * the recipe's own value. The admin screens read it to show which layer won, and every
  * caller that builds a provider registry reads it to build one, so the screen and the
  * sign-in never disagree about the credentials in force.
+ *
+ * The address every provider redirects back to has no layers: it is {@see CALLBACK_PATH} on
+ * the installation's primary address, the first entry of HILOS_ORIGINS, its port included.
  *
  * The client secret is resolved to its source and its set/not-set state only
  * ({@see resolve()}); the one method that hands its value out builds the configuration
@@ -39,6 +42,9 @@ final class OAuthConfigResolver
 {
     /** Field name the shared return address resolves under. */
     public const string REDIRECT_URI_FIELD = 'redirect_uri';
+
+    /** Path every provider redirects back to; AUTH_OAUTH_CALLBACK_PATH on the frontend. */
+    public const string CALLBACK_PATH = '/auth/callback';
 
     /**
      * @param ?class-string<OAuthProviderDirectory> $directoryClass Directory to read, or null for the project's own
@@ -100,32 +106,12 @@ final class OAuthConfigResolver
     /**
      * Resolves the shared return address every provider redirects back to.
      *
-     * The admin setting ({@see OAuthSettingsCatalog::REDIRECT_URI_KEY}) when a non-empty one
-     * is persisted, then the env variable the directory names, then empty.
-     *
-     * @return ResolvedOAuthConfig Effective return address and its source
-     * @throws DatabaseException When the persisted settings lookup fails
-     * @throws SettingException When the settings catalog metadata or value is invalid
-     * @throws EnvException When the env variable value is invalid for its type
-     * @throws LogicException When the settings collection classes are misconfigured
-     * @throws InvalidArgumentException When the settings lookup is given an invalid query
+     * @return ResolvedOAuthConfig Return address on the primary origin, always set and always from env
+     * @throws EnvException When HILOS_ORIGINS or APP_ENV cannot be read, or HILOS_ORIGINS is invalid
      */
     public function resolveRedirectUri(): ResolvedOAuthConfig
     {
-        [$source, $value] = $this->pickRedirectUri();
-
-        return new ResolvedOAuthConfig(self::REDIRECT_URI_FIELD, $source, $value, $value !== '');
-    }
-
-    /**
-     * Resolves the return address below the persisted setting without reading or changing it.
-     *
-     * @return ResolvedOAuthConfig Env return address or an empty default
-     * @throws EnvException When the env catalog metadata or value is invalid
-     */
-    public function resolveDefaultRedirectUri(): ResolvedOAuthConfig
-    {
-        return $this->layered(self::REDIRECT_URI_FIELD, null, $this->directoryClass()::redirectUriEnvKey(), '');
+        return new ResolvedOAuthConfig(self::REDIRECT_URI_FIELD, OAuthConfigSource::ENV, self::redirectUri(), true);
     }
 
     /**
@@ -137,9 +123,8 @@ final class OAuthConfigResolver
      *
      * @param OAuthProviderDescriptor $descriptor Provider to build
      * @return ?OAuthProviderConfig Effective configuration, or null when the client pair is incomplete
-     * @throws DatabaseException When the provider's row or the return-address setting cannot be read
-     * @throws SettingException When the settings catalog metadata or value is invalid
-     * @throws EnvException When an env value is invalid for its type, or a preset's endpoint base cannot be read
+     * @throws DatabaseException When the provider's row cannot be read
+     * @throws EnvException When an env value is invalid for its type, or a preset's endpoint base or HILOS_ORIGINS cannot be read
      * @throws LogicException When the collection classes are misconfigured or the descriptor has no recipe
      * @throws InvalidArgumentException When a row lookup is given an invalid query
      */
@@ -154,7 +139,6 @@ final class OAuthConfigResolver
             return null;
         }
         [, $scope] = $this->pick($row?->scope, null, $recipe->scope);
-        [, $redirectUri] = $this->pickRedirectUri();
 
         return new OAuthProviderConfig(
             key: $recipe->key,
@@ -164,7 +148,7 @@ final class OAuthConfigResolver
             tokenUrl: $recipe->tokenUrl,
             userInfoUrl: $recipe->userInfoUrl,
             scope: $scope,
-            redirectUri: $redirectUri,
+            redirectUri: self::redirectUri(),
             subjectKey: $recipe->subjectKey,
             emailKey: $recipe->emailKey,
             nameKey: $recipe->nameKey,
@@ -175,9 +159,8 @@ final class OAuthConfigResolver
      * Builds the registry of every declared provider that can sign someone in, in directory order.
      *
      * @return OAuthProviderRegistry Providers keyed by provider key, in sign-in order
-     * @throws DatabaseException When a provider's row or the return-address setting cannot be read
-     * @throws SettingException When the settings catalog metadata or value is invalid
-     * @throws EnvException When an env value is invalid for its type, or a preset's endpoint base cannot be read
+     * @throws DatabaseException When a provider's row cannot be read
+     * @throws EnvException When an env value is invalid for its type, or a preset's endpoint base or HILOS_ORIGINS cannot be read
      * @throws LogicException When the collection classes are misconfigured or a descriptor has no recipe
      * @throws InvalidArgumentException When a row lookup is given an invalid query
      */
@@ -269,29 +252,14 @@ final class OAuthConfigResolver
     }
 
     /**
-     * Picks the layer the shared return address comes from, and the address.
+     * Builds the return address on the first validated origin in HILOS_ORIGINS.
      *
-     * @return array{0: OAuthConfigSource, 1: string} Winning layer and its value
-     * @throws DatabaseException When the persisted settings lookup fails
-     * @throws SettingException When the settings catalog metadata or value is invalid
-     * @throws EnvException When the env variable value is invalid for its type
-     * @throws LogicException When the settings collection classes are misconfigured
-     * @throws InvalidArgumentException When the settings lookup is given an invalid query
+     * @return string Absolute return address
+     * @throws EnvException When HILOS_ORIGINS or APP_ENV cannot be read, or HILOS_ORIGINS is invalid
      */
-    private function pickRedirectUri(): array
+    private static function redirectUri(): string
     {
-        $settingKey = OAuthSettingsCatalog::REDIRECT_URI_KEY;
-        $stored = null;
-        if (Hilos::$setting !== null
-            && Hilos::$db instanceof HilosDbContext
-            && isset(Hilos::$db->settings[$settingKey])
-            && Hilos::$db->settings[$settingKey]->value !== null) {
-            $stored = Hilos::$setting[$settingKey]->string();
-        }
-
-        // An empty stored address says nothing, as an empty stored client id does: the general
-        // settings screen can save one, and it must not shadow the address env carries.
-        return $this->pick($stored, $this->directoryClass()::redirectUriEnvKey(), '');
+        return InstallationOrigins::fromEnv()->primaryOrigin() . self::CALLBACK_PATH;
     }
 
     /**

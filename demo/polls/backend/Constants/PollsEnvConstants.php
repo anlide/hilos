@@ -34,14 +34,4 @@ final class PollsEnvConstants
 
     /** Google OAuth client secret (env-only). Empty leaves Google out. */
     public const string OAUTH_GOOGLE_CLIENT_SECRET = 'OAUTH_GOOGLE_CLIENT_SECRET';
-
-    /**
-     * SPA callback URL every provider redirects back to after authorization.
-     *
-     * One key for all of them, not one per provider: the address belongs to this
-     * application, which has a single `/auth/callback` route, and which provider
-     * is coming back is read from the browser's own sessionStorage rather than
-     * from the address it lands on.
-     */
-    public const string OAUTH_REDIRECT_URI = 'OAUTH_REDIRECT_URI';
 }

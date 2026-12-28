@@ -44,14 +44,4 @@ final class TasksOAuthProviderDirectory extends OAuthProviderDirectory
 
         return self::withIntegrationsTestProvider($providers);
     }
-
-    /**
-     * The env variable carrying the SPA callback when an administrator has entered none.
-     *
-     * @return string Env variable name
-     */
-    public static function redirectUriEnvKey(): string
-    {
-        return TasksEnvConstants::OAUTH_REDIRECT_URI;
-    }
 }

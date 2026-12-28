@@ -9,16 +9,19 @@ import {
   addVirtualAuthenticator,
   addressMoveFixtures,
   type AddressMove,
+  chooseAccount,
   cleanupFixtures,
   clickSubmit,
+  confirmConsent,
   createTestUser,
+  expectOAuthCallback,
   gotoPage,
   logout,
-  signInAs,
   signUpAs,
   type TestCleanup,
   typeInto,
   uniqueEmail,
+  waitForProviderWindow,
 } from '../../../../../framework/frontend/e2e/index.js'
 import { resolveHilosPath } from '../../../../../framework/frontend/core/src/routing/hilosAdmin.js'
 import { HilosPages } from '../../../../../framework/frontend/core/src/routing/hilosPages.js'
@@ -179,9 +182,16 @@ test('people keep their accounts when the installation moves to another primary 
   await test.step('the provider signs the same person in on the new primary address', async () => {
     await gotoPage(expect, page, `${primary}/profile`)
     await expect(page.getByTestId('auth-surface')).toBeVisible()
-    const signingIn = signInAs(page, account)
+    const opening = waitForProviderWindow(page)
     await page.getByTestId('auth-icon-oauth-google').click()
-    await signingIn
+    const providerWindow = await opening
+    await chooseAccount(providerWindow, account)
+    // A return to the former address would sign the person in just as well
+    // (HIL-2827), so only the address itself shows that the callback moved.
+    await Promise.all([
+      expectOAuthCallback(expect, providerWindow, primary),
+      confirmConsent(providerWindow),
+    ])
     await expect(page.getByTestId('profile-name')).toHaveText(name)
     expect(new URL(page.url()).origin).toBe(primary)
   })

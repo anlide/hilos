@@ -1,100 +1,22 @@
-// The OAuth pages' edit windows over the core row-edit session
-// (conflict/rowEditSession.ts): the shared return address on the providers page
-// (HilosSecurityOauthPage) and one field of one provider on its configuration
-// page (HilosSecurityOauthProviderPage), in the three view layers. What is each
-// window's own and the same in every view layer lives here: the address kept as
-// typed and sent trimmed, the words about the other side, and the sends.
+// The OAuth provider page's edit window over the core row-edit session
+// (conflict/rowEditSession.ts): one field of one provider on its configuration
+// page (HilosSecurityOauthProviderPage), in the three view layers. What is the
+// window's own and the same in every view layer lives here: the words about the
+// other side and the send.
 import {
   createHilosRowEdit,
   hilosTableRowEditSource,
   type HilosTrackedRowEdit,
 } from '../../conflict/rowEditSession.js'
-import {
-  HIDDEN_VALUE,
-  isHiddenValue,
-  type Hideable,
-} from '../../state/hiddenValue.js'
 import { type TableViewportController } from '../../table/TableViewportController.js'
-import { hiddenAsWord } from '../../state/viewMode.js'
 import {
   type HilosOAuthFieldRow,
-  type HilosOAuthRedirectRow,
   type HilosSecurityOauthActions,
 } from './hilosSecurityOauth.js'
-
-/** The one field the return-address window edits. */
-export interface HilosOauthRedirectEditFields {
-  value: Hideable<string>
-}
-
-/** The return-address window's form: the address as typed. */
-export interface HilosOauthRedirectEditForm {
-  /** True on a row hidden from a viewer of the admin view mode: no input. */
-  hidden: boolean
-  /** The address as typed; trimmed only when sent. */
-  text: string
-}
 
 /** The one field a provider field's window edits. */
 export interface HilosOauthProviderFieldEditFields {
   value: string
-}
-
-/**
- * Create the return-address window over the one-row address table; the view
- * opens it by the key of that row.
- *
- * @param controller The address table whose row the window edits.
- * @param actions The OAuth writes.
- */
-export function createHilosOauthRedirectEdit(
-  controller: TableViewportController<HilosOAuthRedirectRow>,
-  actions: HilosSecurityOauthActions,
-): HilosTrackedRowEdit<
-  HilosOAuthRedirectRow,
-  HilosOauthRedirectEditFields,
-  HilosOauthRedirectEditForm
-> {
-  const edit = createHilosRowEdit<
-    HilosOAuthRedirectRow,
-    HilosOauthRedirectEditFields,
-    HilosOauthRedirectEditForm
-  >(
-    hilosTableRowEditSource(controller, (row) => row.key),
-    {
-      initial: { hidden: false, text: '' },
-      fields: (row) => ({ value: row.value }),
-      form: (row) =>
-        isHiddenValue(row.value)
-          ? { hidden: true, text: '' }
-          : { hidden: false, text: row.value },
-      // The draft is the address as typed: a space at its edge is a change the
-      // person sees, and the send trims it.
-      draft: (form) => ({ value: form.hidden ? HIDDEN_VALUE : form.text }),
-      take: (form, taken) =>
-        taken.value === undefined || isHiddenValue(taken.value)
-          ? form
-          : { ...form, text: taken.value },
-      notice: {
-        conflict: (_state, live) =>
-          live === undefined
-            ? ''
-            : `Changed elsewhere to "${isHiddenValue(live.value) ? hiddenAsWord(live.value) : live.value === '' ? '—' : live.value}".`,
-      },
-    },
-  )
-
-  return {
-    ...edit,
-    // A hidden draft is never dirty, so it never reaches here; the type alone
-    // does not know that.
-    save: (run) =>
-      edit.save((draft) =>
-        isHiddenValue(draft.value)
-          ? Promise.resolve(false)
-          : run(actions.sendRedirectSet(draft.value.trim())),
-      ),
-  }
 }
 
 /**

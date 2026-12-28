@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Integration;
 
+use Hilos\Auth\OAuth\GenericOAuthProvider;
 use Hilos\Auth\OAuth\OAuthConfigField;
 use Hilos\Auth\OAuth\OAuthConfigResolver;
 use Hilos\Auth\OAuth\OAuthConfigSource;
@@ -11,7 +12,6 @@ use Hilos\Auth\OAuth\OAuthProviderConfig;
 use Hilos\Auth\OAuth\OAuthProviderDescriptor;
 use Hilos\Auth\OAuth\OAuthProviderDirectory;
 use Hilos\Auth\OAuth\OAuthProviderPreset;
-use Hilos\Auth\OAuth\OAuthSettingsCatalog;
 use Hilos\Constants\EnvConstants;
 use Hilos\Constants\SignalConstants;
 use Hilos\Core\Router\DTO\SignalDTO;
@@ -32,6 +32,7 @@ use Hilos\Database\DbSyncApplicator;
 use Hilos\Database\Entity\Item\OAuthProvider as EntityOAuthProvider;
 use Hilos\Database\Object\Item\OAuthProvider as ObjectOAuthProvider;
 use Hilos\Database\Settings\SettingsAccessor;
+use Hilos\Database\Settings\SettingsCatalogStub;
 use Hilos\Database\SqlParam;
 use Hilos\Database\SqlParamCollection;
 use Hilos\Database\View\Item\OAuthProvider;
@@ -41,6 +42,8 @@ use Hilos\Hilos;
 use Hilos\HilosException;
 use Hilos\Tables\Security\HilosSecurityOAuthProviderFieldsTable;
 use Hilos\Tables\Security\HilosSecurityOAuthProviderFieldsTableRow;
+use Hilos\Tables\Security\HilosSecurityOAuthRedirectTable;
+use Hilos\Tables\Security\HilosSecurityOAuthRedirectTableRow;
 use Hilos\Utils\Helpers\TimeHelper;
 use PHPUnit\Framework\Attributes\DataProvider;
 
@@ -53,7 +56,8 @@ use PHPUnit\Framework\Attributes\DataProvider;
  * state, and only the configuration the exchange runs on carries its value. Because no
  * mapped column moves when it is written, the write is announced with an empty diff through
  * both ORM sync paths (db_sync_updated signal and source bus), so the admin screen drawn off
- * the row redraws across processes.
+ * the row redraws across processes. The return address has no stored layer: it is the callback
+ * on the first origin of HILOS_ORIGINS, whatever an earlier version left stored.
  */
 final class OAuthProviderConfigIntegrationTest extends FrameworkIntegrationTestCase
 {
@@ -69,14 +73,14 @@ final class OAuthProviderConfigIntegrationTest extends FrameworkIntegrationTestC
     /** Env variable standing in for the provider's client secret. */
     public const EnvConstants CLIENT_SECRET_ENV = EnvConstants::MAIL_SMTP_PASSWORD;
 
-    /** Env variable standing in for the shared return address. */
-    public const EnvConstants REDIRECT_ENV = EnvConstants::MAIL_FROM_NAME;
-
     /** A provider key whose row is written behind the collection's back. */
     private const string UNHELD_PROVIDER_KEY = 'oauth:acme';
 
-    /** The return address the env carries in this case. */
-    private const string ENV_REDIRECT = 'https://env.example/auth/callback';
+    /** Setting key an earlier version stored the return address under. */
+    private const string LEFTOVER_SETTING = 'oauth_redirect_uri';
+
+    /** Env variable an earlier version read the return address from. */
+    private const string LEFTOVER_ENV = 'OAUTH_REDIRECT_URI';
 
     private ?DbContext $previousDb = null;
 
@@ -100,7 +104,6 @@ final class OAuthProviderConfigIntegrationTest extends FrameworkIntegrationTestC
         self::runStubs(down: false);
 
         TruthSourceRegistry::register(HilosDbContext::oauthProviders, TruthSourceKeys::all(), self::WRITER_ID);
-        TruthSourceRegistry::register(HilosDbContext::settings, TruthSourceKeys::all(), self::WRITER_ID);
 
         $this->previousDb = Hilos::$db;
         $this->previousEnv = Hilos::$env;
@@ -111,12 +114,11 @@ final class OAuthProviderConfigIntegrationTest extends FrameworkIntegrationTestC
         $db->configure();
         Hilos::$db = $db;
         Hilos::$env = new EnvAccessor(EnvCatalogStub::class);
-        Hilos::$setting = new SettingsAccessor(OAuthSettingsCatalog::class);
+        Hilos::$setting = new SettingsAccessor(SettingsCatalogStub::class);
         Hilos::$sr = new SignalRouter();
 
         putenv(self::CLIENT_ID_ENV->name . '=env-client');
         putenv(self::CLIENT_SECRET_ENV->name . '=env-secret');
-        putenv(self::REDIRECT_ENV->name . '=' . self::ENV_REDIRECT);
 
         SourceChangeBus::reset();
         $announced = &$this->announced;
@@ -143,9 +145,7 @@ final class OAuthProviderConfigIntegrationTest extends FrameworkIntegrationTestC
         SourceChangeBus::reset();
         putenv(self::CLIENT_ID_ENV->name);
         putenv(self::CLIENT_SECRET_ENV->name);
-        putenv(self::REDIRECT_ENV->name);
         TruthSourceRegistry::unregister(HilosDbContext::oauthProviders, self::WRITER_ID);
-        TruthSourceRegistry::unregister(HilosDbContext::settings, self::WRITER_ID);
 
         Hilos::$sr = $this->previousSignalRouter;
         Hilos::$env = $this->previousEnv;
@@ -432,26 +432,6 @@ final class OAuthProviderConfigIntegrationTest extends FrameworkIntegrationTestC
         $this->assertTrue($mutationAfterReset->row->defaultSetState);
     }
 
-    public function testAStoredReturnAddressWinsOverEnv(): void
-    {
-        $this->storeReturnAddress('https://admin.example/auth/callback');
-
-        $resolved = $this->resolver()->resolveRedirectUri();
-
-        $this->assertSame(OAuthConfigSource::DB, $resolved->source);
-        $this->assertSame('https://admin.example/auth/callback', $resolved->value);
-    }
-
-    public function testAnEmptyStoredReturnAddressFallsBackToEnv(): void
-    {
-        $this->storeReturnAddress('');
-
-        $resolved = $this->resolver()->resolveRedirectUri();
-
-        $this->assertSame(OAuthConfigSource::ENV, $resolved->source);
-        $this->assertSame(self::ENV_REDIRECT, $resolved->value);
-    }
-
     /**
      * @param OAuthConfigField $field Stored field to preview and reset
      * @param bool $useEnv Whether the credential env pair is populated
@@ -586,90 +566,67 @@ final class OAuthProviderConfigIntegrationTest extends FrameworkIntegrationTestC
     }
 
     /**
-     * @param bool $useEnv Whether the return-address env value is populated
-     * @param string $value Expected return address below the override
-     */
-    #[DataProvider('defaultRedirectCases')]
-    public function testDefaultRedirectPreviewLeavesOverrideIntactAndMatchesItsReset(bool $useEnv, string $value): void
-    {
-        if (!$useEnv) {
-            putenv(self::REDIRECT_ENV->name . '=');
-        }
-        $this->storeReturnAddress('https://admin.example/auth/callback');
-        $stored = Database::sql('SELECT `value` FROM `hilos_setting` WHERE `key` = ?', [OAuthSettingsCatalog::REDIRECT_URI_KEY])->rows();
-        self::assertSame([['value' => 'https://admin.example/auth/callback']], $stored);
-        $this->announced = [];
-        $this->drainQueuedSignals();
-
-        $preview = $this->resolver()->resolveDefaultRedirectUri();
-
-        self::assertSame(OAuthConfigResolver::REDIRECT_URI_FIELD, $preview->field);
-        self::assertSame($useEnv ? OAuthConfigSource::ENV : OAuthConfigSource::DEFAULT, $preview->source);
-        self::assertSame($value, $preview->value);
-        self::assertSame($useEnv, $preview->isSet);
-        self::assertSame(
-            $stored,
-            Database::sql('SELECT `value` FROM `hilos_setting` WHERE `key` = ?', [OAuthSettingsCatalog::REDIRECT_URI_KEY])->rows(),
-        );
-        self::assertSame([], $this->announced);
-        self::assertSame([], $this->drainQueuedSignals());
-        self::assertSame(OAuthConfigSource::DB, $this->resolver()->resolveRedirectUri()->source);
-
-        Hilos::$db->settings[OAuthSettingsCatalog::REDIRECT_URI_KEY]->actions->delete();
-
-        self::assertArrayNotHasKey(OAuthSettingsCatalog::REDIRECT_URI_KEY, Hilos::$db->settings);
-        self::assertEquals($preview, $this->resolver()->resolveRedirectUri());
-    }
-
-    /**
-     * @return array<string, array{bool, string}> Populated and empty return-address env cases
-     */
-    public static function defaultRedirectCases(): array
-    {
-        return ['env' => [true, self::ENV_REDIRECT], 'empty default' => [false, '']];
-    }
-
-    /**
      * @throws HilosException When the fixture row or the configuration cannot be read
      */
-    public function testAbsentProviderAndAbsentRedirectOverrideKeepEnvConfiguration(): void
+    public function testAnAbsentProviderRowKeepsEnvConfiguration(): void
     {
         self::assertArrayNotHasKey(OAuthProviderPreset::GITHUB->value, Hilos::$db->oauthProviders);
-        self::assertArrayNotHasKey(OAuthSettingsCatalog::REDIRECT_URI_KEY, Hilos::$db->settings);
 
         $config = $this->resolver()->providerConfig(self::github());
         self::assertNotNull($config);
         self::assertSame('env-client', $config->clientId);
         self::assertSame('env-secret', $config->clientSecret);
-        self::assertSame(self::ENV_REDIRECT, $config->redirectUri);
     }
 
     /**
-     * @throws HilosException When the fixture row or the configuration cannot be read
-     */
-    public function testANullRedirectOverrideKeepsEnvConfiguration(): void
-    {
-        Database::sqlRun(
-            'INSERT INTO `hilos_setting` (`key`, `value`) VALUES (?, NULL)',
-            [OAuthSettingsCatalog::REDIRECT_URI_KEY],
-        );
-        self::assertArrayHasKey(OAuthSettingsCatalog::REDIRECT_URI_KEY, Hilos::$db->settings);
-        self::assertNull(Hilos::$db->settings[OAuthSettingsCatalog::REDIRECT_URI_KEY]->value);
-
-        $resolved = $this->resolver()->resolveRedirectUri();
-        self::assertSame(OAuthConfigSource::ENV, $resolved->source);
-        self::assertSame(self::ENV_REDIRECT, $resolved->value);
-    }
-
-    /**
-     * Stores the return address the way the general settings screen would.
+     * The return address follows the first origin of HILOS_ORIGINS alone: an address an earlier version
+     * stored in hilos_setting or left in the environment decides nothing, and the stored rows stay as they were.
      *
-     * @param string $value Address to store, empty included
-     * @throws HilosException When the settings row cannot be written
+     * @throws HilosException When a fixture row or the configuration cannot be read
      */
-    private function storeReturnAddress(string $value): void
+    public function testTheReturnAddressFollowsThePrimaryOriginBesideLeftoverOverrides(): void
     {
-        Hilos::$db->settings->actions->add(OAuthSettingsCatalog::REDIRECT_URI_KEY, $value, OAuthSettingsCatalog::getCatalog());
+        $row = $this->row();
+        $row->actions->updateClientId('admin-client');
+        $row->actions->writeClientSecret('admin-secret');
+        Database::sqlRun(
+            'INSERT INTO `hilos_setting` (`key`, `value`) VALUES (?, ?)',
+            [self::LEFTOVER_SETTING, 'https://stored.example/auth/callback'],
+        );
+        self::assertSame('https://stored.example/auth/callback', Hilos::$db->settings[self::LEFTOVER_SETTING]->value);
+        putenv(self::LEFTOVER_ENV . '=https://env.example/auth/callback');
+        $storedSetting = Database::sql('SELECT * FROM `hilos_setting` WHERE `key` = ?', [self::LEFTOVER_SETTING])->rows();
+        $storedProvider = Database::sql('SELECT * FROM `hilos_oauth_provider` WHERE `id` = ?', [$row->id])->rows();
+
+        foreach ([
+            ['https://app.example:8443,https://second.example', 'https://app.example:8443/auth/callback'],
+            ['https://second.example,https://app.example:8443', 'https://second.example/auth/callback'],
+        ] as [$origins, $address]) {
+            putenv(EnvConstants::HILOS_ORIGINS->name . '=' . $origins);
+
+            $provider = $this->resolver()->registry()->get(OAuthProviderPreset::GITHUB->value);
+            self::assertInstanceOf(GenericOAuthProvider::class, $provider);
+            parse_str((string)parse_url($provider->buildAuthorizeUrl('state-1'), PHP_URL_QUERY), $authorize);
+            self::assertSame('admin-client', $authorize['client_id']);
+            self::assertSame($address, $authorize['redirect_uri']);
+            parse_str((string)$provider->buildTokenRequest('the-code')->body, $exchange);
+            self::assertSame('admin-secret', $exchange['client_secret']);
+            self::assertSame($address, $exchange['redirect_uri']);
+
+            $rows = new HilosSecurityOAuthRedirectTable()->getFullSnapshot()->rows;
+            self::assertCount(1, $rows);
+            self::assertInstanceOf(HilosSecurityOAuthRedirectTableRow::class, $rows[0]);
+            self::assertSame($address, $rows[0]->value);
+        }
+
+        self::assertSame(
+            $storedSetting,
+            Database::sql('SELECT * FROM `hilos_setting` WHERE `key` = ?', [self::LEFTOVER_SETTING])->rows(),
+        );
+        self::assertSame(
+            $storedProvider,
+            Database::sql('SELECT * FROM `hilos_oauth_provider` WHERE `id` = ?', [$row->id])->rows(),
+        );
     }
 
     /**
@@ -844,13 +801,5 @@ final class OAuthProviderConfigTestDirectory extends OAuthProviderDirectory
         return array_replace(parent::providers(), [
             OAuthProviderPreset::GITHUB->value => OAuthProviderConfigIntegrationTest::github(),
         ]);
-    }
-
-    /**
-     * @return EnvConstants Env variable standing in for the shared return address
-     */
-    public static function redirectUriEnvKey(): EnvConstants
-    {
-        return OAuthProviderConfigIntegrationTest::REDIRECT_ENV;
     }
 }

@@ -36,14 +36,4 @@ final class ConcertTicketsOAuthProviderDirectory extends OAuthProviderDirectory
             ),
         ]);
     }
-
-    /**
-     * The env variable carrying the SPA callback when an administrator has entered none.
-     *
-     * @return string Env variable name
-     */
-    public static function redirectUriEnvKey(): string
-    {
-        return ConcertTicketsEnvConstants::OAUTH_REDIRECT_URI;
-    }
 }

@@ -5,11 +5,10 @@ declare(strict_types=1);
 namespace Hilos\Tests\Unit\Tables\Security;
 
 use Hilos\Auth\OAuth\OAuthConfigField;
+use Hilos\Auth\OAuth\OAuthConfigResolver;
 use Hilos\Auth\OAuth\OAuthConfigSource;
 use Hilos\Auth\OAuth\OAuthProviderDescriptor;
-use Hilos\Auth\OAuth\OAuthProviderDirectory;
 use Hilos\Auth\OAuth\OAuthProviderPreset;
-use Hilos\Auth\OAuth\OAuthSettingsCatalog;
 use Hilos\Constants\EnvConstants;
 use Hilos\Core\Source\SourceChange;
 use Hilos\Core\Table\DTO\TableQueryDTO;
@@ -29,7 +28,6 @@ use Hilos\Tables\Security\HilosSecurityOAuthProvidersTableRow;
 use Hilos\Tables\Security\HilosSecurityOAuthRedirectTable;
 use Hilos\Tables\Security\HilosSecurityOAuthRedirectTableRow;
 use PHPUnit\Framework\TestCase;
-use ReflectionProperty;
 
 /**
  * Unit tests for the three OAuth admin tables (HIL-286).
@@ -37,8 +35,8 @@ use ReflectionProperty;
  * The provider directory is bound by test subclasses through the tables' seam; with no
  * database every provider stands on env and its recipe. The assertions cover the row
  * projection from the directory and the resolver, that the client secret's value is in no
- * payload even when one is in force, the narrowing to one provider, and which change of
- * the provider rows redraws which row.
+ * payload even when one is in force, the narrowing to one provider, which change of the
+ * provider rows redraws which row, and the return address computed from HILOS_ORIGINS.
  */
 final class HilosSecurityOAuthTablesTest extends TestCase
 {
@@ -199,28 +197,6 @@ final class HilosSecurityOAuthTablesTest extends TestCase
         }
     }
 
-    public function testReturnAddressEnvFallbackTravelsInSnapshotAndMutation(): void
-    {
-        $appClass = Hilos::appClass();
-        new ReflectionProperty(Hilos::class, 'appClass')->setValue(null, OAuthTablesTestHilos::class);
-        putenv(EnvConstants::MAIL_FROM_NAME->name . '=https://env.example/callback');
-        try {
-            Hilos::$env = new EnvAccessor(EnvCatalogStub::class);
-            $row = new HilosSecurityOAuthRedirectTable()->getFullSnapshot()->rows[0];
-            self::assertSame('https://env.example/callback', $row->defaultValue);
-            self::assertSame(OAuthConfigSource::ENV->value, $row->defaultSource);
-            self::assertTrue($row->defaultSetState);
-            $mutation = new HilosSecurityOAuthRedirectTable()->buildMutationForSourceEvent(
-                SourceChange::dbCreated(HilosDbContext::settings, '9', [ObjectSetting::key => OAuthSettingsCatalog::REDIRECT_URI_KEY]),
-            );
-            self::assertNotNull($mutation);
-            self::assertSame($row->toArray(), $mutation->row->toArray());
-        } finally {
-            putenv(EnvConstants::MAIL_FROM_NAME->name);
-            new ReflectionProperty(Hilos::class, 'appClass')->setValue(null, $appClass);
-        }
-    }
-
     public function testTheProviderFilterNarrowsBothTablesToOneProvider(): void
     {
         $query = new TableQueryDTO(filter: [HilosSecurityOAuthProvidersTable::FILTER_PROVIDER => OAuthProviderPreset::GITHUB->value]);
@@ -307,30 +283,21 @@ final class HilosSecurityOAuthTablesTest extends TestCase
         self::assertNull(new HilosSecurityOAuthRedirectTable()->buildMutationForSourceEvent($change));
     }
 
-    public function testTheReturnAddressTableHasItsOneRow(): void
+    public function testTheReturnAddressTableHasItsOneComputedRow(): void
     {
+        putenv(EnvConstants::HILOS_ORIGINS->name . '=https://app.example:8443,https://second.example');
+
         $rows = new HilosSecurityOAuthRedirectTable()->getFullSnapshot()->rows;
 
         self::assertCount(1, $rows);
         self::assertInstanceOf(HilosSecurityOAuthRedirectTableRow::class, $rows[0]);
-        self::assertSame(OAuthSettingsCatalog::REDIRECT_URI_KEY, $rows[0]->rowKey);
-        self::assertSame(OAuthConfigSource::DEFAULT->value, $rows[0]->source);
-        self::assertFalse($rows[0]->setState);
-        self::assertSame('', $rows[0]->defaultValue);
-        self::assertSame(OAuthConfigSource::DEFAULT->value, $rows[0]->defaultSource);
-        self::assertFalse($rows[0]->defaultSetState);
+        self::assertSame([
+            HilosSecurityOAuthRedirectTableRow::rowKey => OAuthConfigResolver::REDIRECT_URI_FIELD,
+            HilosSecurityOAuthRedirectTableRow::value => 'https://app.example:8443/auth/callback',
+            HilosSecurityOAuthRedirectTableRow::source => OAuthConfigSource::ENV->value,
+            HilosSecurityOAuthRedirectTableRow::setState => true,
+        ], $rows[0]->toArray());
         self::assertSame($rows[0]->toArray(), HilosSecurityOAuthRedirectTableRow::fromArray($rows[0]->toArray())->toArray());
-    }
-
-    public function testAChangeOfTheReturnAddressSettingRedrawsItsRow(): void
-    {
-        $change = SourceChange::dbCreated(HilosDbContext::settings, '9', [ObjectSetting::key => OAuthSettingsCatalog::REDIRECT_URI_KEY]);
-
-        $mutation = new HilosSecurityOAuthRedirectTable()->buildMutationForSourceEvent($change);
-
-        self::assertNotNull($mutation);
-        self::assertSame(OAuthSettingsCatalog::REDIRECT_URI_KEY, $mutation->rowKey);
-        self::assertSame(new HilosSecurityOAuthRedirectTable()->getFullSnapshot()->rows[0]->toArray(), $mutation->row->toArray());
     }
 
     /**
@@ -416,21 +383,5 @@ final class HilosSecurityOAuthTablesTest extends TestCase
             ),
             OAuthProviderPreset::GOOGLE->value => OAuthProviderDescriptor::fromPreset(OAuthProviderPreset::GOOGLE, 'Google'),
         ];
-    }
-}
-
-/** Binds the return-address env source for row projection tests. */
-abstract class OAuthTablesTestHilos extends Hilos
-{
-    public const string OAUTH_PROVIDER_DIRECTORY = OAuthTablesTestDirectory::class;
-}
-
-/** Directory whose return address uses a framework catalog env key. */
-final class OAuthTablesTestDirectory extends OAuthProviderDirectory
-{
-    /** @return EnvConstants Env key of the test return address */
-    public static function redirectUriEnvKey(): EnvConstants
-    {
-        return EnvConstants::MAIL_FROM_NAME;
     }
 }

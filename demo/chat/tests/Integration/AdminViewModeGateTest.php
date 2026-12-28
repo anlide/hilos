@@ -194,8 +194,6 @@ final class AdminViewModeGateTest extends IntegrationTestCase
         'security_impersonation_switch_set',
         'security_oauth_provider_reset',
         'security_oauth_provider_set',
-        'security_oauth_redirect_reset',
-        'security_oauth_redirect_set',
         'security_passkey_unproven_set',
         'security_sign_in_method_set',
         'security_step_up_operation_set',

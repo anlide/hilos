@@ -196,9 +196,9 @@ live row, the step applied as it arrives, the choice at a conflict, the one
 line of notice, the one verdict "can save", and the one door of the send. A
 framework window takes its own factory beside its module —
 `createHilosSettingEdit`, `createHilosChannelFieldEdit`,
-`createHilosTwoFactorSettingEdit`, `createHilosOauthRedirectEdit`,
-`createHilosOauthProviderFieldEdit`, `createHilosImpersonationScopeEdit`,
-`createHilosUserRenameEdit`, `createHilosLegalSettingEdit` — holding what is
+`createHilosTwoFactorSettingEdit`, `createHilosOauthProviderFieldEdit`,
+`createHilosImpersonationScopeEdit`, `createHilosUserRenameEdit`,
+`createHilosLegalSettingEdit` — holding what is
 the window's own and the same in every view layer; a project window takes
 `createHilosRowEdit` directly (the chat's bot window). Nobody assembles a
 window from the pure merge functions: the linter refuses their value import in

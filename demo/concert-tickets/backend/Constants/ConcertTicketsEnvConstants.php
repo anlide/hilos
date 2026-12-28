@@ -28,14 +28,4 @@ final class ConcertTicketsEnvConstants
 
     /** GitHub OAuth client secret (env-only). Empty leaves GitHub out. */
     public const string OAUTH_GITHUB_CLIENT_SECRET = 'OAUTH_GITHUB_CLIENT_SECRET';
-
-    /**
-     * SPA callback URL the provider redirects back to after authorization.
-     *
-     * One key for every provider, not one per provider: the address belongs to this
-     * application, which has a single `/auth/callback` route, and which provider
-     * is coming back is read from the browser's own sessionStorage rather than
-     * from the address it lands on.
-     */
-    public const string OAUTH_REDIRECT_URI = 'OAUTH_REDIRECT_URI';
 }

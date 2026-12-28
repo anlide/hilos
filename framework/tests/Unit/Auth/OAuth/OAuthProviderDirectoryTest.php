@@ -24,7 +24,6 @@ final class OAuthProviderDirectoryTest extends TestCase
     public function testTheFrameworkBaseDeclaresNoProvider(): void
     {
         self::assertSame([], EmptyTestOAuthProviderDirectory::all());
-        self::assertNull(EmptyTestOAuthProviderDirectory::redirectUriEnvKey());
     }
 
     public function testProvidersComeBackInTheOrderTheProjectWroteThem(): void

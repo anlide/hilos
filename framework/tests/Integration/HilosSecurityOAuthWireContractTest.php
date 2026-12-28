@@ -8,12 +8,11 @@ use Hilos\Auth\OAuth\OAuthConfigField;
 use Hilos\Auth\OAuth\OAuthProviderDescriptor;
 use Hilos\Auth\OAuth\OAuthProviderDirectory;
 use Hilos\Auth\OAuth\OAuthProviderPreset;
-use Hilos\Auth\OAuth\OAuthSettingsCatalog;
+use Hilos\Constants\EnvConstants;
 use Hilos\Constants\HilosAgentType;
 use Hilos\Constants\HilosPageRouteParams;
 use Hilos\Constants\HilosSignalConstants;
 use Hilos\Constants\SignalConstants;
-use Hilos\Constants\SignalTypeConstants;
 use Hilos\Core\Catalog\CatalogProviderInterface;
 use Hilos\Core\Execution\ExecutionContext;
 use Hilos\Core\Page\ActionRouteConfig;
@@ -22,29 +21,23 @@ use Hilos\Core\Page\PageAgentInterface;
 use Hilos\Core\Page\PageRouteParams;
 use Hilos\Core\Page\PageSignalRouter;
 use Hilos\Core\Page\SignalRouteConfig;
-use Hilos\Core\Router\AgentSignalData;
 use Hilos\Core\Router\DTO\ActionPayloadDTO;
 use Hilos\Core\Router\SignalSource;
 use Hilos\Core\Table\Context\TableContext;
 use Hilos\Core\TruthSource\TruthSourceKeys;
 use Hilos\Core\TruthSource\TruthSourceRegistry;
 use Hilos\Database\Context\HilosDbContext;
-use Hilos\Database\Settings\Library\SettingsLibraryAgent;
-use Hilos\Database\Settings\SettingsAccessor;
 use Hilos\Database\Settings\SettingsCatalogStub;
 use Hilos\Hilos;
 use Hilos\Pages\Security\AbstractHilosSecurityOAuthPage;
 use Hilos\Pages\Security\AbstractHilosSecurityOAuthProviderPage;
 use Hilos\Pages\Security\DTO\HilosOAuthProviderResetActionDTO;
 use Hilos\Pages\Security\DTO\HilosOAuthProviderSetActionDTO;
-use Hilos\Pages\Security\DTO\HilosOAuthRedirectResetActionDTO;
-use Hilos\Pages\Security\DTO\HilosOAuthRedirectSetActionDTO;
 use Hilos\Socket\WebSocket\DTO\WebSocketActionSignalDTO;
 use Hilos\Socket\WebSocket\DTO\WebSocketPageSubscribeSignalDTO;
 use Hilos\Tables\Security\HilosSecurityOAuthProviderFieldsTable;
 use Hilos\Tables\Security\HilosSecurityOAuthProvidersTable;
 use Hilos\Tables\Security\HilosSecurityOAuthRedirectTable;
-use Hilos\Tables\Settings\HilosSettingsTable;
 use Hilos\Testing\IntegrationTest;
 use Hilos\Tests\Fixtures\WireContract;
 use Hilos\Tests\Fixtures\WireContractCase;
@@ -73,7 +66,7 @@ abstract class OAuthWireEnvironment extends AdminSettingsWireEnvironment
     /** @return class-string<CatalogProviderInterface> Settings catalog of the section */
     protected function settingsCatalog(): string
     {
-        return OAuthSettingsCatalog::class;
+        return SettingsCatalogStub::class;
     }
 
     /** @return TableContext The OAuth browser tables */
@@ -90,45 +83,7 @@ final class HilosSecurityOAuthWireContractTest extends OAuthWireEnvironment
 
     private const string REQUEST_ID = '1';
 
-    private const string REDIRECT = 'https://app.example/auth/callback';
-
     private const string CLIENT_ID = 'wire-client';
-
-    public function testOAuthRedirectSetWireContract(): void
-    {
-        $action = HilosSignalConstants::SECURITY_OAUTH_REDIRECT_SET;
-        $payload = ['value' => self::REDIRECT];
-        WireContract::read('action/security_oauth_redirect_set.json')->prove([
-            'request' => fn (WireContractCase $case) => $this->assertRequest($case, $action, HilosOAuthRedirectSetActionDTO::class, $payload),
-            'saved' => fn (WireContractCase $case) => $case->assertSent(
-                $this->actionAnswer($action, $payload, HilosSignalConstants::HILOS_SETTING_WRITE),
-            ),
-            'refused' => fn (WireContractCase $case) => $case->assertSent($this->actionAnswer($action, ['value' => 'auth/callback'])),
-        ]);
-    }
-
-    public function testOAuthRedirectResetWireContract(): void
-    {
-        $action = HilosSignalConstants::SECURITY_OAUTH_REDIRECT_RESET;
-        WireContract::read('action/security_oauth_redirect_reset.json')->prove([
-            'request' => fn (WireContractCase $case) => $this->assertRequest($case, $action, HilosOAuthRedirectResetActionDTO::class, []),
-            'reset' => function (WireContractCase $case) use ($action): void {
-                $this->storeRedirect();
-                $case->assertSent($this->actionAnswer($action, [], HilosSignalConstants::HILOS_SETTING_RESET));
-            },
-            'refused' => function (WireContractCase $case) use ($action): void {
-                $this->storeRedirect();
-                // The override survived a catalog change, so the library has no default for it.
-                $catalog = Hilos::$setting;
-                Hilos::$setting = new SettingsAccessor(SettingsCatalogStub::class);
-                try {
-                    $case->assertSent($this->actionAnswer($action, [], HilosSignalConstants::HILOS_SETTING_RESET));
-                } finally {
-                    Hilos::$setting = $catalog;
-                }
-            },
-        ]);
-    }
 
     public function testOAuthProviderSetWireContract(): void
     {
@@ -163,7 +118,7 @@ final class HilosSecurityOAuthWireContractTest extends OAuthWireEnvironment
 
     public function testOAuthOverviewPageWireContract(): void
     {
-        $this->storeRedirect();
+        putenv(EnvConstants::HILOS_ORIGINS->name . '=https://app.example');
         $this->storeProviderClientId();
         WireContract::read('page/hilos_security_oauth.json')->prove([
             'subscribed' => fn (WireContractCase $case) => $case->assertSent($this->pageAnswer(OAuthWireOverview::PAGE, [])),
@@ -203,40 +158,21 @@ final class HilosSecurityOAuthWireContractTest extends OAuthWireEnvironment
     /**
      * @param string $action Action sent as the first tracked request
      * @param array<string, string> $payload Data sent by the administrator
-     * @param ?string $settingSignal Expected handover to the settings library for a deferred action
      * @return string Encoded action answer addressed to that administrator
      */
-    private function actionAnswer(string $action, array $payload, ?string $settingSignal = null): string
+    private function actionAnswer(string $action, array $payload): string
     {
-        $actions = array_fill_keys(array_keys(OAuthWireOverview::ACTIONS), OAuthWireOverview::PAGE)
-            + array_fill_keys(array_keys(OAuthWireProvider::ACTIONS), OAuthWireProvider::PAGE);
-        $reply = HilosSignalConstants::HILOS_OAUTH_REDIRECT_WRITE_DONE;
         $router = new PageSignalRouter(
             $this->pageFactory(),
-            new ActionRouteConfig($actions),
-            new SignalRouteConfig([SignalTypeConstants::AGENT_SIGNAL => [$reply => OAuthWireOverview::PAGE]]),
+            new ActionRouteConfig(array_fill_keys(array_keys(OAuthWireProvider::ACTIONS), OAuthWireProvider::PAGE)),
+            new SignalRouteConfig(),
         );
         $router->dispatchAction(new WebSocketActionSignalDTO(self::ACCEPT_KEY, $action, $payload, self::REQUEST_ID), 'websocket');
 
-        $libraryAnswered = false;
         while (($signal = Hilos::$sr->getNextQueuedSignal()) !== null) {
-            $name = $signal->signalName->getName();
-            switch ($name) {
-                case HilosSignalConstants::HILOS_SETTING_WRITE:
-                case HilosSignalConstants::HILOS_SETTING_RESET:
-                    self::assertSame($settingSignal, $name);
-                    self::assertInstanceOf(AgentSignalData::class, $signal->data);
-                    new SettingsLibraryAgent()->onSignalAgent($signal->data, 'oauth-wire-index', $name);
-                    break;
-                case $reply:
-                    self::assertInstanceOf(AgentSignalData::class, $signal->data);
-                    $router->dispatchAgentSignal($signal->data, HilosAgentType::HILOS_SETTINGS_LIBRARY, $name);
-                    $libraryAnswered = true;
-                    break;
+            switch ($signal->signalName->getName()) {
                 case SignalConstants::ACTION_SUCCESS:
                 case SignalConstants::ACTION_ERROR:
-                    self::assertSame($settingSignal !== null, $libraryAnswered);
-
                     return WireContractServer::addressed($signal, self::ACCEPT_KEY);
             }
         }
@@ -267,11 +203,6 @@ final class HilosSecurityOAuthWireContractTest extends OAuthWireEnvironment
         $agent->method('getAgentSignalSource')->willReturn(new SignalSource(SignalSource::AGENT, HilosAgentType::HILOS_INDEX));
 
         return new HilosPageFactory($agent, OAuthWireApp::class);
-    }
-
-    private function storeRedirect(): void
-    {
-        Hilos::$table->get(HilosSettingsTable::TABLE)->actions->add(OAuthSettingsCatalog::REDIRECT_URI_KEY, self::REDIRECT);
     }
 
     private function storeProviderClientId(): void
@@ -324,7 +255,6 @@ final class OAuthWireTables extends TableContext
 {
     public function configure(): void
     {
-        $this->register(HilosSettingsTable::TABLE, new HilosSettingsTable());
         foreach (OAuthWireApp::BROWSER_TABLES as $name => $table) {
             $this->register($name, new $table());
         }

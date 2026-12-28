@@ -42,10 +42,6 @@ final class PollsEnvCatalog implements CatalogProviderInterface
             PollsEnvConstants::OAUTH_GITHUB_CLIENT_SECRET => self::stringEntry('', sensitive: true),
             PollsEnvConstants::OAUTH_GOOGLE_CLIENT_ID => self::stringEntry(''),
             PollsEnvConstants::OAUTH_GOOGLE_CLIENT_SECRET => self::stringEntry('', sensitive: true),
-            PollsEnvConstants::OAUTH_REDIRECT_URI => self::stringEntry(
-                '/auth/callback',
-                emptyIsMissing: true,
-            ),
         ]);
     }
 

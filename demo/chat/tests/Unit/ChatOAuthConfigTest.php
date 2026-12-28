@@ -32,7 +32,7 @@ use PHPUnit\Framework\TestCase;
 final class ChatOAuthConfigTest extends TestCase
 {
     private const string EMULATOR_URL = 'https://stand-gateway:18000/oauth';
-    private const string REDIRECT_URI = 'https://chat-nginx-test/auth/callback';
+    private const string ORIGINS = 'https://chat-nginx-test,https://chat.test';
 
     private ?EnvAccessor $previousEnv = null;
 
@@ -48,7 +48,7 @@ final class ChatOAuthConfigTest extends TestCase
 
         self::setClientPairs('', '');
         putenv(EnvConstants::OAUTH_ENDPOINT_URL->name . '=');
-        putenv(ChatEnvConstants::OAUTH_REDIRECT_URI . '=' . self::REDIRECT_URI);
+        putenv(EnvConstants::HILOS_ORIGINS->name . '=' . self::ORIGINS);
     }
 
     protected function tearDown(): void
@@ -82,7 +82,8 @@ final class ChatOAuthConfigTest extends TestCase
     }
 
     /**
-     * Filled pairs build a real provider per preset, in icon order, aimed at the emulator.
+     * Filled pairs build a real provider per preset, in icon order, aimed at the emulator and
+     * sending the browser back to the callback on the first declared origin.
      */
     public function testFilledCredentialsBuildRealProvidersOnTheEmulator(): void
     {
@@ -99,10 +100,10 @@ final class ChatOAuthConfigTest extends TestCase
         foreach (['github' => OAuthProviderPreset::GITHUB, 'google' => OAuthProviderPreset::GOOGLE] as $profile => $preset) {
             $provider = $registry->get($preset->value);
             self::assertInstanceOf(GenericOAuthProvider::class, $provider);
-            self::assertStringStartsWith(
-                self::EMULATOR_URL . '/' . $profile . '/authorize?',
-                $provider->buildAuthorizeUrl('state-1'),
-            );
+            $authorizeUrl = $provider->buildAuthorizeUrl('state-1');
+            self::assertStringStartsWith(self::EMULATOR_URL . '/' . $profile . '/authorize?', $authorizeUrl);
+            parse_str((string) parse_url($authorizeUrl, PHP_URL_QUERY), $query);
+            self::assertSame('https://chat-nginx-test/auth/callback', $query['redirect_uri']);
         }
     }
 
@@ -144,7 +145,7 @@ final class ChatOAuthConfigTest extends TestCase
             ChatEnvConstants::OAUTH_GITHUB_CLIENT_SECRET,
             ChatEnvConstants::OAUTH_GOOGLE_CLIENT_ID,
             ChatEnvConstants::OAUTH_GOOGLE_CLIENT_SECRET,
-            ChatEnvConstants::OAUTH_REDIRECT_URI,
+            EnvConstants::HILOS_ORIGINS->name,
             EnvConstants::OAUTH_ENDPOINT_URL->name,
         ];
     }

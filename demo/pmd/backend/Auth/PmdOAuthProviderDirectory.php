@@ -42,14 +42,4 @@ final class PmdOAuthProviderDirectory extends OAuthProviderDirectory
             ),
         ]);
     }
-
-    /**
-     * The env variable carrying the SPA callback when an administrator has entered none.
-     *
-     * @return string Env variable name
-     */
-    public static function redirectUriEnvKey(): string
-    {
-        return PmdEnvConstants::OAUTH_REDIRECT_URI;
-    }
 }

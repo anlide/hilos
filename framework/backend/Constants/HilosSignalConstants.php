@@ -1564,12 +1564,6 @@ final class HilosSignalConstants
     /** Client → server: take one field of one OAuth provider back to its env/recipe value. */
     public const string SECURITY_OAUTH_PROVIDER_RESET = 'security_oauth_provider_reset';
 
-    /** Client → server: write the shared OAuth return address. Owned by the providers list page. */
-    public const string SECURITY_OAUTH_REDIRECT_SET = 'security_oauth_redirect_set';
-
-    /** Client → server: take the shared OAuth return address back to its env value. */
-    public const string SECURITY_OAUTH_REDIRECT_RESET = 'security_oauth_redirect_reset';
-
     // ── Hilos security admin: sign-in methods action (client → server, HIL-427) ──
     /**
      * Client → server: switch one sign-in method on or off.
@@ -3268,14 +3262,6 @@ final class HilosSignalConstants
      * {@see HandoverAnswerSignalData}.
      */
     public const string HILOS_CHANNEL_SETTING_WRITE_DONE = 'hilos_channel_setting_write_done';
-
-    /**
-     * Settings library → OAuth providers page: the return-address write it forwarded is done (HIL-286).
-     *
-     * A name of that page's own for the same reason as {@see HILOS_CHANNEL_SETTING_WRITE_DONE}:
-     * the map of page-owned signals holds one entry per name.
-     */
-    public const string HILOS_OAUTH_REDIRECT_WRITE_DONE = 'hilos_oauth_redirect_write_done';
 
     /**
      * Settings library → sign-in methods page: the method-list write it forwarded is done (HIL-427).

@@ -280,13 +280,8 @@ describe('resolveHilosOAuthFieldRow', () => {
       const field = resolveHilosOAuthFieldRow(
         slotRow('k', 'field', { defaultSource, defaultSetState: false }),
       )
-      const redirect = resolveHilosOAuthRedirectRow(
-        slotRow('k', 'redirect', { defaultSource, defaultSetState: false }),
-      )
       expect(field.defaultSource).toBe('default')
-      expect(redirect.defaultSource).toBe('default')
       expect(field.defaultSetState).toBe(false)
-      expect(redirect.defaultSetState).toBe(false)
     },
   )
 
@@ -306,45 +301,35 @@ describe('resolveHilosOAuthFieldRow', () => {
 describe('resolveHilosOAuthRedirectRow', () => {
   it('maps the one return-address row', () => {
     const row = resolveHilosOAuthRedirectRow(
-      slotRow('oauth_redirect_uri', 'redirect', {
+      slotRow('redirect_uri', 'redirect', {
         value: 'https://app.example/auth/callback',
         source: 'env',
         setState: true,
-        defaultValue: '',
-        defaultSource: 'default',
-        defaultSetState: false,
       }),
     )
 
     expect(row).toEqual({
-      key: 'oauth_redirect_uri',
+      key: 'redirect_uri',
       value: 'https://app.example/auth/callback',
       source: 'env',
       setState: true,
-      defaultValue: '',
-      defaultSource: 'default',
-      defaultSetState: false,
     })
   })
 
   it('preserves a hidden mark on the return-address value', () => {
     const row = resolveHilosOAuthRedirectRow(
-      slotRow('oauth_redirect_uri', 'redirect', {
+      slotRow('redirect_uri', 'redirect', {
         value: { _hidden: true },
         source: 'env',
         setState: true,
-        defaultValue: { _hidden: true },
-        defaultSource: 'default',
-        defaultSetState: false,
       }),
     )
 
     expect(row.value).toBe(HIDDEN_VALUE)
-    expect(row.defaultValue).toBe(HIDDEN_VALUE)
   })
 })
 
-describe('row focus on the tables a dialog edits over', () => {
+describe('row focus on the table a dialog edits over', () => {
   type Focus = { page: string; tableKey: string; rowKey: string }
 
   /** A context whose connection records every row-focus frame it is asked to send. */
@@ -362,77 +347,6 @@ describe('row focus on the tables a dialog edits over', () => {
       actions: {} as unknown as ActionLifecycle,
     }
   }
-
-  it('hands the return-address row into focus to the dialog over it, and lets it go with an empty key', () => {
-    const focus: Focus[] = []
-    const redirect = createHilosOAuthRedirect(focusContext(focus))
-    expect(redirect.controller.frame.declaration?.columns).toEqual([])
-    redirect.controller.ingestSubscriptionWindow(
-      [
-        slotRow('oauth_redirect_uri', 'redirect', {
-          value: 'https://app.example/auth/callback',
-          source: 'db',
-          setState: true,
-          defaultValue: '',
-          defaultSource: 'default',
-          defaultSetState: false,
-        }),
-      ],
-      1,
-      true,
-      null,
-      null,
-      10,
-      undefined,
-      {},
-      [],
-    )
-
-    expect(redirect.controller.focusRow('oauth_redirect_uri')?.value).toBe(
-      'https://app.example/auth/callback',
-    )
-    expect(redirect.controller.focusedRow.get()).toMatchObject({
-      defaultValue: '',
-      defaultSource: 'default',
-      defaultSetState: false,
-    })
-    redirect.controller.ingestDelta({
-      kind: 'row_updated',
-      rowKey: 'oauth_redirect_uri',
-      row: slotRow('oauth_redirect_uri', 'redirect', {
-        value: 'updated',
-        source: 'db',
-        setState: true,
-        defaultValue: 'env-fallback',
-        defaultSource: 'env',
-        defaultSetState: true,
-      }),
-    })
-    expect(redirect.controller.focusedRow.get()).toMatchObject({
-      defaultValue: 'env-fallback',
-      defaultSource: 'env',
-      defaultSetState: true,
-    })
-    expect(redirect.controller.rows.get()[0]?.row).toMatchObject({
-      defaultValue: 'env-fallback',
-      defaultSource: 'env',
-      defaultSetState: true,
-    })
-    redirect.controller.releaseFocus()
-
-    expect(focus).toEqual([
-      {
-        page: 'hilos_security_oauth',
-        tableKey: 'hilosSecurityOauthRedirect',
-        rowKey: 'oauth_redirect_uri',
-      },
-      {
-        page: 'hilos_security_oauth',
-        tableKey: 'hilosSecurityOauthRedirect',
-        rowKey: '',
-      },
-    ])
-  })
 
   it('hands a provider field row into focus to the dialog over it, and lets it go with an empty key', () => {
     const focus: Focus[] = []
@@ -531,7 +445,6 @@ describe('row focus on the tables a dialog edits over', () => {
   })
 })
 
-const redirect = 'https://app.example/auth/callback'
 const providerKey = hilosOAuthProviderKey('github')
 const clientId = 'wire-client'
 
@@ -578,31 +491,6 @@ async function proveOAuthAction(
 }
 
 describe('OAuth wire contracts', () => {
-  it('saves the shared return address and reads the outcome', async () => {
-    await proveOAuthAction(
-      readWireContract('action/security_oauth_redirect_set.json'),
-      (actions) => actions.sendRedirectSet(redirect),
-      'security_oauth_redirect_set',
-      'saved',
-      { message: 'OAuth return address saved.', reply: undefined },
-      'The return address must be an absolute http or https URL.',
-    )
-  })
-
-  it('resets the shared return address and reads the outcome', async () => {
-    await proveOAuthAction(
-      readWireContract('action/security_oauth_redirect_reset.json'),
-      (actions) => actions.sendRedirectReset(),
-      'security_oauth_redirect_reset',
-      'reset',
-      {
-        message: 'OAuth return address is back to its default.',
-        reply: undefined,
-      },
-      "Setting 'oauth_redirect_uri' is an orphan and has no catalog default to reset to",
-    )
-  })
-
   it('saves a client ID and reads the stored source in the reply', async () => {
     await proveOAuthAction(
       readWireContract('action/security_oauth_provider_set.json'),
@@ -660,9 +548,15 @@ describe('OAuth wire contracts', () => {
 
           expect(scopes.page()).toBe(scope)
           expect(pages.pageIdentity.get()?.label).toBe('OAuth providers')
-          expect(
-            address.controller.rows.get().map(({ row }) => row),
-          ).toMatchObject([{ value: redirect, source: 'db' }])
+          expect(address.controller.frame.declaration?.columns).toEqual([])
+          expect(address.controller.rows.get().map(({ row }) => row)).toEqual([
+            {
+              key: 'redirect_uri',
+              value: 'https://app.example/auth/callback',
+              source: 'env',
+              setState: true,
+            },
+          ])
           expect(
             providers.controller.rows.get().map(({ row }) => row),
           ).toMatchObject([

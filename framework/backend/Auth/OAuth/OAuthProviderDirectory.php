@@ -50,20 +50,6 @@ abstract class OAuthProviderDirectory
     }
 
     /**
-     * The env variable carrying the shared return address when the administrator has not entered one.
-     *
-     * The return address is one for the whole application, not one per provider, so it is
-     * declared here rather than on a descriptor. Null means the project reads it from
-     * nowhere but the admin setting.
-     *
-     * @return EnvConstants|string|null Env variable name, or null for none
-     */
-    public static function redirectUriEnvKey(): EnvConstants|string|null
-    {
-        return null;
-    }
-
-    /**
      * Returns every declared provider descriptor keyed by its own key, in sign-in order.
      *
      * Keyed by the descriptor rather than by the map it came from, so a key typed twice in

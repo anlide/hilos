@@ -22,8 +22,6 @@ use Hilos\Tables\Communications\HilosCommunicationsChannelsTable;
 use Hilos\Tables\Communications\HilosCommunicationsChannelsTableRow;
 use Hilos\Tables\Security\HilosSecurityOAuthProviderFieldsTable;
 use Hilos\Tables\Security\HilosSecurityOAuthProviderFieldsTableRow;
-use Hilos\Tables\Security\HilosSecurityOAuthRedirectTable;
-use Hilos\Tables\Security\HilosSecurityOAuthRedirectTableRow;
 use Hilos\Tables\Security\HilosSecuritySignInMethodsTable;
 use Hilos\Tables\Security\HilosSecuritySignInMethodsTableRow;
 use Hilos\Tables\Security\HilosSecurityStepUpTable;
@@ -74,42 +72,27 @@ final class SettingOriginFieldsTest extends TestCase
         );
     }
 
-    public function testChannelAndRedirectFallbacksFollowTheSameSettingVerdictAsCurrentValues(): void
+    public function testChannelFallbackFollowsTheSameSettingVerdictAsTheCurrentValue(): void
     {
-        $cases = [
-            [new HilosCommunicationsChannelFieldsTable(), [
-                HilosCommunicationsChannelFieldsTableRow::rowKey => 'notifications.channel.mail.host',
-                HilosCommunicationsChannelFieldsTableRow::value => 'stored.example',
-                HilosCommunicationsChannelFieldsTableRow::defaultValue => 'env.example',
-                HilosCommunicationsChannelFieldsTableRow::defaultValueSource => 'env',
-                HilosCommunicationsChannelFieldsTableRow::resetDisabledReason => null,
-            ], HilosCommunicationsChannelFieldsTableRow::defaultValueSource],
-            [new HilosSecurityOAuthRedirectTable(), [
-                HilosSecurityOAuthRedirectTableRow::rowKey => 'oauth_redirect_uri',
-                HilosSecurityOAuthRedirectTableRow::value => 'https://stored.example/callback',
-                HilosSecurityOAuthRedirectTableRow::defaultValue => '',
-                HilosSecurityOAuthRedirectTableRow::defaultSource => 'default',
-                HilosSecurityOAuthRedirectTableRow::defaultSetState => false,
-            ], HilosSecurityOAuthRedirectTableRow::defaultSource],
+        $fields = new HilosCommunicationsChannelFieldsTable()->wireFields();
+        $row = [
+            HilosCommunicationsChannelFieldsTableRow::rowKey => 'notifications.channel.mail.host',
+            HilosCommunicationsChannelFieldsTableRow::value => 'stored.example',
+            HilosCommunicationsChannelFieldsTableRow::defaultValue => 'env.example',
+            HilosCommunicationsChannelFieldsTableRow::defaultValueSource => 'env',
+            HilosCommunicationsChannelFieldsTableRow::resetDisabledReason => null,
         ];
-        foreach ($cases as [$table, $row, $sourceKey]) {
-            foreach ([false, true] as $shown) {
-                $masked = ViewerFields::hide(
-                    $row,
-                    $table->wireFields(),
-                    self::columnsShown(),
-                    static fn(string $key): bool => $shown && $key === $row['rowKey'],
-                );
-                self::assertSame($shown ? $row['value'] : HiddenValue::mark(), $masked['value']);
-                self::assertSame($shown ? $row['defaultValue'] : HiddenValue::mark(), $masked['defaultValue']);
-                self::assertSame($row[$sourceKey], $masked[$sourceKey]);
-                if (array_key_exists('resetDisabledReason', $row)) {
-                    self::assertSame($shown ? null : HiddenValue::mark(), $masked['resetDisabledReason']);
-                }
-                if (array_key_exists('defaultSetState', $row)) {
-                    self::assertFalse($masked['defaultSetState']);
-                }
-            }
+        foreach ([false, true] as $shown) {
+            $masked = ViewerFields::hide(
+                $row,
+                $fields,
+                self::columnsShown(),
+                static fn(string $key): bool => $shown && $key === $row[HilosCommunicationsChannelFieldsTableRow::rowKey],
+            );
+            self::assertSame($shown ? 'stored.example' : HiddenValue::mark(), $masked[HilosCommunicationsChannelFieldsTableRow::value]);
+            self::assertSame($shown ? 'env.example' : HiddenValue::mark(), $masked[HilosCommunicationsChannelFieldsTableRow::defaultValue]);
+            self::assertSame('env', $masked[HilosCommunicationsChannelFieldsTableRow::defaultValueSource]);
+            self::assertSame($shown ? null : HiddenValue::mark(), $masked[HilosCommunicationsChannelFieldsTableRow::resetDisabledReason]);
         }
     }
 

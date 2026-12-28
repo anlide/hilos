@@ -45,7 +45,6 @@ final class EnvCatalogMetadataTest extends TestCase
         foreach ([
             ChatEnvConstants::OAUTH_GITHUB_CLIENT_ID,
             ChatEnvConstants::OAUTH_GOOGLE_CLIENT_ID,
-            ChatEnvConstants::OAUTH_REDIRECT_URI,
         ] as $key) {
             $this->assertFalse($env->sensitiveFor($key), $key);
         }

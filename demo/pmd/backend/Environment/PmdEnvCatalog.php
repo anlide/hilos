@@ -31,10 +31,6 @@ final class PmdEnvCatalog implements CatalogProviderInterface
             PmdEnvConstants::OAUTH_GITHUB_CLIENT_SECRET => self::stringEntry('', sensitive: true),
             PmdEnvConstants::OAUTH_GOOGLE_CLIENT_ID => self::stringEntry(''),
             PmdEnvConstants::OAUTH_GOOGLE_CLIENT_SECRET => self::stringEntry('', sensitive: true),
-            PmdEnvConstants::OAUTH_REDIRECT_URI => self::stringEntry(
-                '/auth/callback',
-                emptyIsMissing: true,
-            ),
         ]);
     }
 

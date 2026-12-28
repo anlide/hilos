@@ -240,11 +240,10 @@ try {
     const confirmationTypes: [
       Same<ReturnType<typeof coreSettings.createHilosSettingDelete>, coreSettings.HilosSettingDelete>,
       Same<ReturnType<typeof coreSettings.createHilosSettingReset>, coreSettings.HilosSettingReset>,
-      Same<ReturnType<typeof coreSecurity.createHilosOauthRedirectReset>, coreSecurity.HilosOauthRedirectReset>,
       Same<ReturnType<typeof coreSecurity.createHilosOauthProviderFieldReset>, coreSecurity.HilosOauthProviderFieldReset>,
       Same<ReturnType<typeof coreCommunications.createHilosChannelFieldReset>, coreCommunications.HilosChannelFieldReset>,
       Same<ReturnType<typeof coreCommunications.createHilosChannelFrameReset>, coreCommunications.HilosChannelFrameReset>,
-    ] = [true, true, true, true, true, true]
+    ] = [true, true, true, true, true]
     const statusContext: Same<ReturnType<HilosStatusPage['context']>, HilosStatusContext> = true
     const publicConnection: Same<ReturnType<PublicStatusPage['connection']>, HilosConnection> = true
     const publicActions: Same<ReturnType<PublicStatusPage['actions']>, ActionLifecycle> = true
@@ -290,11 +289,9 @@ try {
         'createHilosSettingDelete',
         'createHilosSettingReset',
       ].map((name) => `coreSettings.${name} !== undefined`),
-      ...[
-        'HILOS_OAUTH_RESET_COPY',
-        'createHilosOauthRedirectReset',
-        'createHilosOauthProviderFieldReset',
-      ].map((name) => `coreSecurity.${name} !== undefined`),
+      ...['HILOS_OAUTH_RESET_COPY', 'createHilosOauthProviderFieldReset'].map(
+        (name) => `coreSecurity.${name} !== undefined`,
+      ),
       ...[
         'HILOS_COMMUNICATIONS_RESET_COPY',
         'createHilosChannelFieldReset',

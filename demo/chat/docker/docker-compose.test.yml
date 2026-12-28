@@ -240,12 +240,12 @@ services:
       # https is kept, because the emulator speaks the TLS a real provider speaks (HIL-921).
       # GitHub has a synthetic environment pair. Google starts with a Client ID and
       # gets its secret through Integrations for the reset-without-default scenario.
-      # The provider emulator requires an absolute callback with a scheme and host.
+      # The callback has no variable of its own: it is /auth/callback on the first
+      # address of HILOS_ORIGINS, absolute as the provider emulator requires.
       - OAUTH_ENDPOINT_URL=https://stand-gateway:18000/oauth
       - OAUTH_GITHUB_CLIENT_ID=stand-github-client
       - OAUTH_GITHUB_CLIENT_SECRET=stand-github-secret
       - OAUTH_GOOGLE_CLIENT_ID=stand-google-client
-      - OAUTH_REDIRECT_URI=https://chat-nginx-test/auth/callback
       # The gateway answers over TLS with the stand's own certificate (HIL-921), and the
       # daemon verifies it the way it verifies a provider in production: the trust comes
       # from the environment, not from a switch in the client. OpenSSL reads this file
@@ -418,7 +418,6 @@ services:
       - OAUTH_GITHUB_CLIENT_SECRET=stand-github-secret
       - OAUTH_GOOGLE_CLIENT_ID=stand-google-client
       - OAUTH_GOOGLE_CLIENT_SECRET=stand-google-secret
-      - OAUTH_REDIRECT_URI=https://chat-nginx-test/auth/callback
     profiles:
       - cli
     depends_on:

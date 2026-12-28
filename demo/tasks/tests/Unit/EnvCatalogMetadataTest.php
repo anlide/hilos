@@ -60,7 +60,6 @@ final class EnvCatalogMetadataTest extends TestCase
         foreach ([
             TasksEnvConstants::OAUTH_GITHUB_CLIENT_ID,
             TasksEnvConstants::OAUTH_GOOGLE_CLIENT_ID,
-            TasksEnvConstants::OAUTH_REDIRECT_URI,
             TasksEnvConstants::TASKS_FILES_PUBLISHED_DIR,
         ] as $key) {
             $this->assertFalse($env->sensitiveFor($key), $key);

@@ -49,10 +49,6 @@ final class TasksEnvCatalog implements CatalogProviderInterface
             TasksEnvConstants::OAUTH_GITHUB_CLIENT_SECRET => self::stringEntry('', sensitive: true),
             TasksEnvConstants::OAUTH_GOOGLE_CLIENT_ID => self::stringEntry(''),
             TasksEnvConstants::OAUTH_GOOGLE_CLIENT_SECRET => self::stringEntry('', sensitive: true),
-            TasksEnvConstants::OAUTH_REDIRECT_URI => self::stringEntry(
-                '/auth/callback',
-                emptyIsMissing: true,
-            ),
             EnvConstants::BACKUP_DIR->name => self::stringEntry(self::defaultBackupDir(), emptyIsMissing: true),
             EnvConstants::BACKUP_ENABLED->name => self::boolEntry(true, emptyIsMissing: true),
             EnvConstants::BACKUP_CLI_ENTRY->name => self::stringEntry(

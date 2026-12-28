@@ -31,10 +31,6 @@ final class SolarSystemModelEnvCatalog implements CatalogProviderInterface
             SolarSystemModelEnvConstants::OAUTH_GITHUB_CLIENT_SECRET => self::stringEntry('', sensitive: true),
             SolarSystemModelEnvConstants::OAUTH_GOOGLE_CLIENT_ID => self::stringEntry(''),
             SolarSystemModelEnvConstants::OAUTH_GOOGLE_CLIENT_SECRET => self::stringEntry('', sensitive: true),
-            SolarSystemModelEnvConstants::OAUTH_REDIRECT_URI => self::stringEntry(
-                '/auth/callback',
-                emptyIsMissing: true,
-            ),
         ]);
     }
 

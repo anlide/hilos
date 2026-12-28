@@ -1,9 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import {
   createHilosOauthProviderFieldReset,
-  createHilosOauthRedirectReset,
   type HilosOAuthFieldRow,
-  type HilosOAuthRedirectRow,
 } from '../../../src/admin/security/index.js'
 import { HilosPages } from '../../../src/routing/hilosPages.js'
 import { createSignal } from '../../../src/state/signal.js'
@@ -12,16 +10,6 @@ import {
   describeResetWindow,
   focusTable,
 } from '../resetWindowHarness.js'
-
-const address: HilosOAuthRedirectRow = {
-  key: 'auth.oauth.redirect',
-  value: 'https://a.example/back',
-  source: 'db',
-  setState: true,
-  defaultValue: '',
-  defaultSource: 'default',
-  defaultSetState: false,
-}
 
 const field: HilosOAuthFieldRow = {
   key: 'google.client_id',
@@ -38,20 +26,6 @@ const field: HilosOAuthFieldRow = {
   defaultSetState: false,
   resetDisabledReason: null,
 }
-
-describeResetWindow('OAuth return-address reset', {
-  page: HilosPages.SECURITY_OAUTH,
-  key: address.key,
-  initial: address,
-  edited: { ...address, value: 'https://b.example/back' },
-  fallback: { ...address, value: '', source: 'default', setState: false },
-  copy: 'Already reset elsewhere.',
-  args: [],
-  create: (context, live) =>
-    createHilosOauthRedirectReset(context, focusTable(live), {
-      sendRedirectReset: context.send,
-    }),
-})
 
 describeResetWindow('OAuth provider field reset', {
   page: HilosPages.SECURITY_OAUTH_PROVIDER,

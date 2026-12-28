@@ -42,14 +42,4 @@ final class SolarSystemModelOAuthProviderDirectory extends OAuthProviderDirector
             ),
         ]);
     }
-
-    /**
-     * The env variable carrying the SPA callback when an administrator has entered none.
-     *
-     * @return string Env variable name
-     */
-    public static function redirectUriEnvKey(): string
-    {
-        return SolarSystemModelEnvConstants::OAUTH_REDIRECT_URI;
-    }
 }

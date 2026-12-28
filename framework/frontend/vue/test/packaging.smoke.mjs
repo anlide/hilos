@@ -431,7 +431,6 @@ try {
               ].map((key) => `coreSettings.${key} !== undefined`),
               ...[
                 'HILOS_OAUTH_RESET_COPY',
-                'createHilosOauthRedirectReset',
                 'createHilosOauthProviderFieldReset',
               ].map((key) => `coreSecurity.${key} !== undefined`),
               ...[

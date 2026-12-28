@@ -123,20 +123,14 @@ export interface HilosOAuthFieldRow {
 
 /** The one row of the return-address table. */
 export interface HilosOAuthRedirectRow {
-  /** The row key: the setting key of the address. */
+  /** The row key: the field name of the address. */
   readonly key: string
-  /** Effective return address; empty when none is set anywhere. */
+  /** The return address: the callback path on the installation's primary address. */
   readonly value: Hideable<string>
-  /** Where the address comes from. */
+  /** Where the address comes from; the server derives it from env. */
   readonly source: OAuthValueSource
-  /** Whether the address is non-empty. */
+  /** Whether the address is set. */
   readonly setState: boolean
-  /** Return address without the persisted override; empty when env has none. */
-  readonly defaultValue: Hideable<string>
-  /** Where the fallback value comes from. */
-  readonly defaultSource: Exclude<OAuthValueSource, 'db'>
-  /** Whether the fallback value is non-empty. */
-  readonly defaultSetState: boolean
 }
 
 // Wire keys: the three framework tables, their inline row slots, and the action
@@ -149,8 +143,6 @@ const REDIRECT_TABLE = 'hilosSecurityOauthRedirect'
 const REDIRECT_SLOT = 'redirect'
 const PROVIDER_SET_ACTION = 'security_oauth_provider_set'
 const PROVIDER_RESET_ACTION = 'security_oauth_provider_reset'
-const REDIRECT_SET_ACTION = 'security_oauth_redirect_set'
-const REDIRECT_RESET_ACTION = 'security_oauth_redirect_reset'
 /**
  * Filter-map key narrowing the provider tables to one provider — the backend
  * `HilosSecurityOAuthProvidersTable::FILTER_PROVIDER`, preset from the route.
@@ -197,15 +189,6 @@ export interface HilosSecurityOauthActions {
    * which is kept in Integrations.
    */
   sendProviderReset(providerKey: string, field: string): ActionHandle
-  /**
-   * Store the shared return address, as a tracked action. Anything but an
-   * absolute http(s) URL returns on the action's `::fail`.
-   *
-   * @param value The new address.
-   */
-  sendRedirectSet(value: string): ActionHandle
-  /** Take the shared return address back to its env value, as a tracked action. */
-  sendRedirectReset(): ActionHandle
 }
 
 /** Read a row slot as an inline record, or undefined when it is not one. */
@@ -260,9 +243,6 @@ const HilosOAuthRedirectRowKey = {
   value: 'value',
   source: 'source',
   setState: 'setState',
-  defaultValue: 'defaultValue',
-  defaultSource: 'defaultSource',
-  defaultSetState: 'defaultSetState',
 } as const
 
 /**
@@ -352,18 +332,6 @@ export function resolveHilosOAuthRedirectRow(
     value: readHideableString(slot, HilosOAuthRedirectRowKey.value),
     source: toValueSource(slot[HilosOAuthRedirectRowKey.source]),
     setState: readBoolean(slot, HilosOAuthRedirectRowKey.setState),
-    defaultValue: readHideableString(
-      slot,
-      HilosOAuthRedirectRowKey.defaultValue,
-    ),
-    defaultSource:
-      slot[HilosOAuthRedirectRowKey.defaultSource] === 'env'
-        ? 'env'
-        : 'default',
-    defaultSetState: readBoolean(
-      slot,
-      HilosOAuthRedirectRowKey.defaultSetState,
-    ),
   }
 }
 
@@ -694,12 +662,6 @@ export function createHilosSecurityOauthActions(
         providerKey,
         field,
       })
-    },
-    sendRedirectSet(value) {
-      return context.actions.dispatch(REDIRECT_SET_ACTION, { value })
-    },
-    sendRedirectReset() {
-      return context.actions.dispatch(REDIRECT_RESET_ACTION, {})
     },
   }
 }
