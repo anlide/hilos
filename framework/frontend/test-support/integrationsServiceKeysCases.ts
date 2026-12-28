@@ -689,7 +689,9 @@ export function registerIntegrationsServiceKeysCases(
         ['Set', 'Set here'],
         ['Not set', 'Not set'],
       ])
-      expect(confirmReset().getAttribute('aria-busy')).toBe('true')
+      expect(part(modal, 'reset-confirm')?.getAttribute('aria-busy')).toBe(
+        'true',
+      )
       expect(part(modal, 'reset-notice')).toBeNull()
       expect(part(modal, 'reset-notice-slot')).toBe(notice)
 
