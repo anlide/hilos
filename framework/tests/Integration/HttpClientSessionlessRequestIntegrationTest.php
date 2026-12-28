@@ -5,6 +5,8 @@ declare(strict_types=1);
 namespace Hilos\Tests\Integration;
 
 use Hilos\API\Router\HttpRouter;
+use Hilos\Auth\Session\SessionCookieName;
+use Hilos\Auth\Session\SessionToken;
 use Hilos\Auth\WebAuthn\WebAuthnRelatedOriginsHandler;
 use Hilos\Constants\EnvConstants;
 use Hilos\Constants\HttpConstants;
@@ -18,6 +20,7 @@ use Socket;
 
 /**
  * An HTTP request that names no session, from the bytes on the socket to its analytics row (HIL-2663).
+ * A request refused for its address is recorded the same way, whatever session it names (HIL-2832).
  *
  * Nothing between the two ends is replaced: the request arrives over a real loopback connection whose
  * peer is configured as the trusted proxy, and its journal is loaded the way the writer loads a file.
@@ -128,6 +131,41 @@ final class HttpClientSessionlessRequestIntegrationTest extends AnalyticsSchemaI
         $this->assertEquals([[
             'path' => '/.well-known/webauthn',
             'status_code' => 200,
+            'browser_session_id' => null,
+        ]], Database::rows());
+        Database::sql('SELECT COUNT(*) AS `sessions` FROM `hilos_analytics_browser_session`');
+        $this->assertEquals([['sessions' => 0]], Database::rows());
+    }
+
+    /**
+     * @throws HilosException When the request cannot be answered or its journal cannot be loaded
+     */
+    public function testARequestStillSentToTheFormerDomainIsRecordedAndOpensNoSession(): void
+    {
+        $previousOrigins = getenv(EnvConstants::HILOS_ORIGINS->name);
+        putenv(EnvConstants::HILOS_ORIGINS->name . '=https://www.example.org');
+        try {
+            [$accepted, $proxy] = $this->loopbackPair();
+            $router = new HttpRouter(installationAddressRequired: true);
+            $router->addRoute(HttpConstants::METHOD_GET, self::PATH, static fn (): array => ['ok' => true]);
+            $client = new HttpClient($accepted);
+            $client->setRouter($router);
+            $request = 'GET ' . self::PATH . " HTTP/1.1\r\nHost: old.example.org\r\n"
+                . 'Cookie: ' . SessionCookieName::resolve() . '=' . SessionToken::mint() . "\r\n\r\n";
+
+            $this->assertSame(strlen($request), socket_write($proxy, $request));
+            $client->read();
+            $response = (string)socket_read($proxy, self::PEER_READ_BYTES);
+        } finally {
+            putenv(EnvConstants::HILOS_ORIGINS->name . ($previousOrigins === false ? '' : '=' . $previousOrigins));
+        }
+
+        $this->assertStringStartsWith('HTTP/1.1 421 Misdirected Request', $response);
+        $this->assertSame([], $this->loadJournal(Hilos::$ac)->skipped);
+        Database::sql('SELECT `path`, `status_code`, `browser_session_id` FROM `hilos_analytics_api_request`');
+        $this->assertEquals([[
+            'path' => self::PATH,
+            'status_code' => 421,
             'browser_session_id' => null,
         ]], Database::rows());
         Database::sql('SELECT COUNT(*) AS `sessions` FROM `hilos_analytics_browser_session`');

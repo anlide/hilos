@@ -375,6 +375,7 @@ guestTest(
     const sendRequest = (node: string) =>
       sendAnalyticsSessionlessRequest({
         nodeIp: stand.nodeIps[node],
+        host: new URL(stand.baseURL).host,
         port: HTTP_STATUS_PORT,
       })
     const request = await guestTest.step(

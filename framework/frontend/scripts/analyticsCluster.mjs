@@ -15,14 +15,19 @@ const HTTP_PROBE_TIMEOUT_MS = 5000
 /**
  * Send one guest GET to the stand node and capture the proof needed to read it.
  *
+ * The connection goes to the node itself, past the proxy. The daemon answers only
+ * requests that name an address from HILOS_ORIGINS, so `Host` carries that name.
+ *
  * @param {object} options
  * @param {string} options.nodeIp IPv4 address of the selected node.
+ * @param {string} options.host `Host` of the request: an address from the stand's HILOS_ORIGINS.
  * @param {number} options.port The node's direct HTTP port.
  * @param {number} [options.timeoutMs] Total time allowed for the response headers.
  * @returns {Promise<SessionlessRequestProbe>}
  */
 export async function sendAnalyticsSessionlessRequest({
   nodeIp,
+  host,
   port,
   timeoutMs = HTTP_PROBE_TIMEOUT_MS,
 }) {
@@ -38,6 +43,7 @@ export async function sendAnalyticsSessionlessRequest({
     method: 'GET',
     agent: false,
     headers: {
+      Host: host,
       'User-Agent': 'HilosTest/1.0',
       'Accept-Language': 'en-US,en;q=0.8',
     },

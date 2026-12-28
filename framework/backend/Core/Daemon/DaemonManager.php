@@ -1530,7 +1530,8 @@ abstract class DaemonManager extends BaseManager implements
      * Composes the daemon from its declarative hooks before the main loop runs.
      *
      * Called once by {@see DaemonApplication} after the facade is initialized: it
-     * registers the servers from {@see createServers()}, builds the HTTP router with a
+     * registers the servers from {@see createServers()}, builds the HTTP router - it answers only
+     * requests sent to an address listed in HILOS_ORIGINS - with a
      * default GET / hint ({@see RootInfoHandler}), the WebAuthn related origins document in a
      * project with sign-in ({@see WebAuthnRelatedOriginsHandler}), the addresses registered agents declare to
      * answer ({@see AbstractAgent::AGENT_HTTP_ROUTES}), marking those declared in
@@ -1575,7 +1576,7 @@ abstract class DaemonManager extends BaseManager implements
             $this->registerServer($server);
         }
 
-        $router = new HttpRouter();
+        $router = new HttpRouter(installationAddressRequired: true);
         $router->addRoute(HttpConstants::METHOD_GET, HttpConstants::PATH_ROOT, new RootInfoHandler());
         // Unconditional, like the root hint that advertises it: the hint promises /status on every
         // daemon, so a project that forgot to declare the route used to break that promise. Ahead

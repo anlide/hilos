@@ -21,7 +21,7 @@ name: hilos-concert-tickets-local
 
 # Resolve once from Compose inputs, before loading the daemon env_file.
 x-local-origins: &local-origins
-  "HILOS_ORIGINS=${HILOS_ORIGINS:-http://localhost:${FRONTEND_DEV_PORT:-5184},https://localhost:${NGINX_HTTPS_PORT:-8276}}"
+  "HILOS_ORIGINS=${HILOS_ORIGINS:-http://localhost:${FRONTEND_DEV_PORT:-5184},https://localhost:${NGINX_HTTPS_PORT:-8276},http://localhost:${HTTP_STATUS_HOST_PORT:-8270},http://localhost:${WEBSOCKET_HOST_PORT:-8272}}"
 
 services:
   # MySQL: inside the network use concert-tickets-mysql-local:3306. From host

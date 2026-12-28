@@ -149,7 +149,7 @@ final class WebAuthnRelatedOriginsHandlerTest extends TestCase
 
     public function testBootServesTheDocumentInAProjectWithSignInUnlessTheProjectAnswersItself(): void
     {
-        $request = self::request(HttpConstants::METHOD_GET, self::PATH);
+        $request = self::request(HttpConstants::METHOD_GET, self::PATH, [HttpConstants::HEADER_HOST => 'example.org']);
 
         $signIn = $this->bootedRouter(RelatedOriginsSignInHilos::class, [])->route($request);
         self::assertIsArray($signIn);

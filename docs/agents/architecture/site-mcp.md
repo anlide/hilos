@@ -10,14 +10,17 @@ per-feature settings, see the
 
 [`HILOS_ORIGINS`](../../../framework/backend/Constants/EnvConstants.php#L351)
 is declared in [`EnvCatalogStub`](../../../framework/backend/Environment/EnvCatalogStub.php#L282)
-as a required cluster-wide string alongside the separate entries for
+as a required cluster-wide string. The
 [language hosts and their main host](../../../framework/backend/Constants/EnvConstants.php#L360)
-and [WebAuthn origins](../../../framework/backend/Constants/EnvConstants.php#L847)
-that those subsystems still read until their own cutovers. The [MCP entries in the page
+keep separate entries, and in a project with `HilosFeature::I18N` the daemon's start
+[checks them against the list](../../../framework/backend/I18n/LanguageAddresses.php#L170).
+WebAuthn has no entry for its origins and
+[takes them from the list](../../../framework/backend/Auth/WebAuthn/WebAuthnConfig.php#L67).
+The [MCP entries in the page
 catalog](../../../framework/backend/Database/Pages/HilosPageCatalog.php#L721)
 describe admin pages. The daemon mounts the routes declared by registered
-agents through its [shared route registration](../../../framework/backend/Core/Daemon/DaemonManager.php#L1596)
-and marks declared [`MCP_HTTP_ROUTES`](../../../framework/backend/Core/Daemon/DaemonManager.php#L1604).
+agents through its [shared route registration](../../../framework/backend/Core/Daemon/DaemonManager.php#L1598)
+and marks declared [`MCP_HTTP_ROUTES`](../../../framework/backend/Core/Daemon/DaemonManager.php#L1606).
 The [shop backend](../../../demo/ecommerce-shop/backend/Hilos.php#L563) registers
 the Site pair for `POST /mcp`. Proxy access is a
 [separate check](#1-what-is-at-this-product-link).
@@ -25,10 +28,9 @@ the Site pair for `POST /mcp`. Proxy access is a
 1. Supply the same ordered `HILOS_ORIGINS` list to the build and every daemon
    node. Put the installation's primary public origin first. The list
    travels as environment configuration. A Site MCP endpoint exists where
-   the project [registers the server](#which-requests-reach-site), and the
-   daemon checks each request to it against the list. The shared HTTP
-   entrance makes the same check for every other route
-   (not in the code yet — HIL-2832).
+   the project [registers the server](#which-requests-reach-site). The
+   daemon checks each HTTP request against the list, to that endpoint and to
+   any other address alike.
 2. [`DaemonApplication::run()`](../../../framework/backend/Core/Daemon/DaemonApplication.php#L110)
    and [`InstallationOrigins::assertConfigured()`](../../../framework/backend/Environment/InstallationOrigins.php#L139)
    verify at startup (before log-root claim, log files, or socket creation)
@@ -61,13 +63,13 @@ Both [2026 Streamable HTTP](https://modelcontextprotocol.io/specification/2026-0
 and [2025 Streamable HTTP](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports)
 require HTTP 403 for an invalid `Origin` supplied to the MCP endpoint.
 The earlier check that the request addresses this installation, and its
-421 response, are Hilos policy. A mounted MCP route follows it. Every other
-HTTP route follows it too (not in the code yet — HIL-2832).
+421 response, are Hilos policy for every HTTP request, an address without a
+route included.
 
 Check the shared HTTP policy against that one list using an ordinary
-address configuration mistake, and verify that the MCP exception applies
-only to a registered MCP endpoint, leaving every other route unchanged
-even if its path is `/mcp` (not in the code yet — HIL-2832).
+address configuration mistake. The 403 applies only to a registered MCP
+endpoint. Any other route answers an invalid `Origin` with 421,
+[even if its path is `/mcp`](../../../framework/tests/Unit/HttpRouterMcpAddressTest.php#L197).
 
 | External `Host` on registered `POST /mcp` | `Origin` | Expected result at the HTTP entry |
 |---|---|---|
@@ -87,21 +89,23 @@ and mounted MCP route marking
 [`AgentHttpRouteRegistry::mcpRoutes()`](../../../framework/backend/Core/Topology/AgentHttpRouteRegistry.php#L68),
 [`Hilos::getMcpHttpAgentRoutes()`](../../../framework/backend/Hilos.php#L1135),
 [`TopologyValidator::validateAgentMcpHttpRoutes()`](../../../framework/backend/Core/Topology/TopologyValidator.php#L3725),
-[`HttpRouter::markMcpRoute()`](../../../framework/backend/API/Router/HttpRouter.php#L162) /
-[`isMcpRoute()`](../../../framework/backend/API/Router/HttpRouter.php#L177),
-[`DaemonManager::boot()`](../../../framework/backend/Core/Daemon/DaemonManager.php#L1604),
-covered by [`HttpRouterTrafficTest`](../../../framework/tests/Unit/HttpRouterTrafficTest.php#L156),
+[`HttpRouter::markMcpRoute()`](../../../framework/backend/API/Router/HttpRouter.php#L169) /
+[`isMcpRoute()`](../../../framework/backend/API/Router/HttpRouter.php#L184),
+[`DaemonManager::boot()`](../../../framework/backend/Core/Daemon/DaemonManager.php#L1606),
+covered by [`HttpRouterTrafficTest`](../../../framework/tests/Unit/HttpRouterTrafficTest.php#L183),
 [`AgentHttpRouteRegistryTest`](../../../framework/tests/Unit/AgentHttpRouteRegistryTest.php#L56),
 and [`TopologyValidatorTest`](../../../framework/tests/Unit/TopologyValidatorTest.php#L574))
-are in the code. [`HttpRouter::route()`](../../../framework/backend/API/Router/HttpRouter.php#L244)
-applies them to a mounted MCP route before parking the request, so a refused
-one never reaches the agent. A `GET` or `DELETE` to the Site server's address that
+are in the code. [`HttpRouter::route()`](../../../framework/backend/API/Router/HttpRouter.php#L233)
+applies them to every request before a handler, an agent or the 404 of an address
+without a route answers it, so a refused one never reaches the agent. The daemon
+[always requires the check](../../../framework/backend/Core/Daemon/DaemonManager.php#L1579), and a mounted
+MCP route differs only in its 403. A `GET` or `DELETE` to the Site server's address that
 no route answers takes the same check, and one that passes it gets
 [405](#2025-11-25) instead of the protocol checks.
 [`HttpRouterMcpAddressTest`](../../../framework/tests/Unit/HttpRouterMcpAddressTest.php)
-checks all six decisions and this order, and [`SiteMcpHttpEntryTest`](../../../framework/tests/Unit/Socket/SiteMcpHttpEntryTest.php#L140)
-checks the 421 response bytes at the Site entry. Wire the gate for every other
-HTTP route (not in the code yet — HIL-2832).
+checks all six decisions and this order, [`SiteMcpHttpEntryTest`](../../../framework/tests/Unit/Socket/SiteMcpHttpEntryTest.php#L142)
+checks the 421 response bytes at the Site entry, and [`HttpRouterTrafficTest`](../../../framework/tests/Unit/HttpRouterTrafficTest.php#L247)
+checks the refusal at the other addresses.
 
 A project turns the Site server on by registering one pair in its `AGENTS`
 under [`HilosAgentType::HILOS_SITE_MCP`](../../../framework/backend/Constants/HilosAgentType.php#L113),
@@ -127,23 +131,23 @@ Follow one product read from the socket. The [existing HTTP trip](agent-http-rou
 reaches the agent that owns the address. Keep all product reads and writes
 [out of the master](../antipatterns/heavy-work-in-master.md).
 
-1. **Receive the bytes.** [`HttpClient::processReadBuffer()`](../../../framework/backend/Socket/Client/HttpClient.php#L235)
+1. **Receive the bytes.** [`HttpClient::processReadBuffer()`](../../../framework/backend/Socket/Client/HttpClient.php#L239)
    waits for the declared body before routing. The [request bounds](agent-http-routes.md#what-the-request-carries)
    apply before the router selects a handler.
 2. **Shared POST delivery.** The agent declares a POST path with its own
    [list of header names](agent-http-routes.md#declaring-an-address).
-   [`HttpRouter::route()`](../../../framework/backend/API/Router/HttpRouter.php#L206)
+   [`HttpRouter::route()`](../../../framework/backend/API/Router/HttpRouter.php#L218)
    parks the original body bytes and the selected headers with a null session token,
-   on an MCP route once the [address check](#which-requests-reach-site) admits the request.
+   once the [address check](#which-requests-reach-site) admits the request.
    The [DTO roundtrip](../../../framework/tests/Unit/Socket/HttpAgentRouteDtoTest.php#L209)
    checks the bytes and header map across worker messages and the peer DTO.
    The [GET download](../../../framework/backend/Files/Library/AbstractFilesLibraryAgent.php#L127)
    uses the GET request fields and the same return path.
-3. **Hold the connection.** [`HttpClient::park()`](../../../framework/backend/Socket/Client/HttpClient.php#L431)
+3. **Hold the connection.** [`HttpClient::park()`](../../../framework/backend/Socket/Client/HttpClient.php#L435)
    registers the hold by correlation ID before queuing `http_request`.
    [`SignalRouter`](../../../framework/backend/Core/Router/SignalRouter.php#L3864)
    selects the declaring agent by method and path. The [worker](../../../framework/backend/Core/Daemon/WorkerManager.php#L4148)
-   calls `onSignalHttpRequest()`. See the [parking](../../../framework/tests/Unit/Socket/HttpClientParkTest.php#L109)
+   calls `onSignalHttpRequest()`. See the [parking](../../../framework/tests/Unit/Socket/HttpClientParkTest.php#L122)
    and [routing](../../../framework/tests/Unit/HttpSignalRoutingTest.php#L35) tests.
 4. **At the Site server agent.** An admitted `POST /mcp` reaches
    [`AbstractSiteMcpAgent::onSignalHttpRequest()`](../../../framework/backend/Mcp/Site/AbstractSiteMcpAgent.php#L109)
@@ -189,23 +193,23 @@ queues `http_reply` by correlation ID. [Routing](../../../framework/backend/Core
 picks the local connection or the origin node. For a remote origin the
 [dispatcher](../../../framework/backend/Core/Daemon/SignalDispatcher.php#L1440)
 sends [`peer_http_reply`](../../../framework/backend/Cluster/Peer/PeerServer.php#L9758)
-back to the [origin master](../../../framework/backend/Core/Daemon/DaemonManager.php#L12951).
+back to the [origin master](../../../framework/backend/Core/Daemon/DaemonManager.php#L12954).
 [`HttpServer::deliver()`](../../../framework/backend/Socket/Server/HttpServer.php#L124)
-releases the hold before [`writeReply()`](../../../framework/backend/Socket/Client/HttpClient.php#L458).
+releases the hold before [`writeReply()`](../../../framework/backend/Socket/Client/HttpClient.php#L462).
 The tests check the [destination node](../../../framework/tests/Unit/Cluster/Peer/PeerServerClientDeliveryTest.php#L930)
-and [status, headers and body](../../../framework/tests/Unit/Socket/HttpClientParkTest.php#L135).
+and [status, headers and body](../../../framework/tests/Unit/Socket/HttpClientParkTest.php#L148).
 
-- **Before handoff.** The master can [refuse a parked HTTP request](../../../framework/backend/Core/Daemon/DaemonManager.php#L13996)
+- **Before handoff.** The master can [refuse a parked HTTP request](../../../framework/backend/Core/Daemon/DaemonManager.php#L13999)
   with 503, for instance [without an agent](../../../framework/tests/Unit/DaemonManagerCommandRefusalTest.php#L365).
   When a peer session ends, [proven non-delivery](transport.md#the-outcome-a-sender-is-owed)
-  also [queues 503](../../../framework/backend/Core/Daemon/DaemonManager.php#L13287)
+  also [queues 503](../../../framework/backend/Core/Daemon/DaemonManager.php#L13290)
   if no link writer ever took the request.
 - **After handoff.** A [peer reply](transport.md#delivery-class-of-every-message)
   can wait across a cut within the same session. If the session ends after
   handoff, the outcome can be `unknown` and the caller can time out even
   though the work ran.
-- **Client gone.** [Closing a parked connection](../../../framework/backend/Socket/Client/HttpClient.php#L669)
-  abandons the hold. A [late reply](../../../framework/tests/Unit/Socket/HttpClientParkTest.php#L395)
+- **Client gone.** [Closing a parked connection](../../../framework/backend/Socket/Client/HttpClient.php#L673)
+  abandons the hold. A [late reply](../../../framework/tests/Unit/Socket/HttpClientParkTest.php#L457)
   finds nobody to answer.
 
 ### How A Call Ends
@@ -371,7 +375,7 @@ checks these answers, their request IDs and the two exchanges mixed on one agent
 The server opens no SSE stream and issues no `MCP-Session-Id`. A `GET` asking for
 `text/event-stream` and a `DELETE` get HTTP 405 with an empty body, the answer the
 transport gives a server without a stream or sessions to end. The
-[router](../../../framework/backend/API/Router/HttpRouter.php#L317) sends it itself, after the
+[router](../../../framework/backend/API/Router/HttpRouter.php#L332) sends it itself, after the
 [address check](#which-requests-reach-site), and the agent is not asked. `Allow` lists
 `POST` and any other method the project serves at that path. A project route that
 matches the method and the path, by a template too, answers instead of the 405.
@@ -824,12 +828,12 @@ both revisions.
 
 ## What Analytics Counts
 
-The [router](../../../framework/backend/API/Router/HttpRouter.php#L221) starts
+The [router](../../../framework/backend/API/Router/HttpRouter.php#L235) starts
 ordinary HTTP accounting. The [collector](../../../framework/backend/Core/Analytics/AnalyticsCollector.php#L675)
 ignores request parameters and [finishes](../../../framework/backend/Core/Analytics/AnalyticsCollector.php#L698)
 an [`api_request`](analytics.md#the-records) with status and duration. For a
-parked request this happens on [reply](../../../framework/backend/Socket/Client/HttpClient.php#L467)
-or on [departure with a null status](../../../framework/backend/Socket/Client/HttpClient.php#L682).
+parked request this happens on [reply](../../../framework/backend/Socket/Client/HttpClient.php#L471)
+or on [departure with a null status](../../../framework/backend/Socket/Client/HttpClient.php#L686).
 For an early HTTP refusal before any tool call is recognized, trace only the
 HTTP accounting reached. A parser refusal can precede the router altogether.
 

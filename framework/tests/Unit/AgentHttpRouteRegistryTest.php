@@ -113,6 +113,8 @@ final class AgentHttpRouteRegistryTest extends TestCase
         $previousAnalytics = Hilos::$ac;
         $backupFlag = EnvConstants::BACKUP_ENABLED->name;
         $previousBackup = getenv($backupFlag);
+        $originsKey = EnvConstants::HILOS_ORIGINS->name;
+        $previousOrigins = getenv($originsKey);
         try {
             $binding->setValue(null, HttpRouteRegistryHilos::class);
             Hilos::$env = new EnvAccessor();
@@ -120,6 +122,7 @@ final class AgentHttpRouteRegistryTest extends TestCase
             Hilos::$cluster = null;
             Hilos::$ac = null;
             putenv($backupFlag . '=false');
+            putenv($originsKey . '=https://example.org');
 
             $daemon->boot(new DaemonContext(__DIR__, __DIR__));
             self::assertInstanceOf(HttpRouter::class, $router);
@@ -127,7 +130,12 @@ final class AgentHttpRouteRegistryTest extends TestCase
             $request = [
                 HttpConstants::REQUEST_KEY_METHOD => HttpConstants::METHOD_POST,
                 HttpConstants::REQUEST_KEY_BODY => "\x00\xff",
-                HttpConstants::REQUEST_KEY_HEADERS => ['X-Label' => 'download label', '01' => 'status label', 0 => 'zero'],
+                HttpConstants::REQUEST_KEY_HEADERS => [
+                    HttpConstants::HEADER_HOST => 'example.org',
+                    'X-Label' => 'download label',
+                    '01' => 'status label',
+                    0 => 'zero',
+                ],
             ];
             $download = $router->route($request + [HttpConstants::REQUEST_KEY_PATH => '/_test/download']);
             self::assertInstanceOf(ParkedHttpRequest::class, $download);
@@ -147,6 +155,7 @@ final class AgentHttpRouteRegistryTest extends TestCase
             $get = $router->route([
                 HttpConstants::REQUEST_KEY_METHOD => HttpConstants::METHOD_GET,
                 HttpConstants::REQUEST_KEY_PATH => '/_test/download',
+                HttpConstants::REQUEST_KEY_HEADERS => [HttpConstants::HEADER_HOST => 'example.org'],
             ]);
             self::assertInstanceOf(ParkedHttpRequest::class, $get);
             self::assertSame(HttpConstants::METHOD_GET, $get->request->method);
@@ -163,6 +172,84 @@ final class AgentHttpRouteRegistryTest extends TestCase
             Hilos::$cluster = $previousCluster;
             Hilos::$ac = $previousAnalytics;
             putenv($previousBackup === false ? $backupFlag : $backupFlag . '=' . $previousBackup);
+            putenv($previousOrigins === false ? $originsKey : $originsKey . '=' . $previousOrigins);
+        }
+    }
+
+    public function testBootAnswersOnlyAtTheAddressesOfTheInstallation(): void
+    {
+        $handled = 0;
+        $daemon = $this->getMockBuilder(DaemonManager::class)
+            ->disableOriginalConstructor()
+            ->onlyMethods(['createSignalRouter', 'createAgentManagerDaemon', 'httpRoutes', 'registerHttpRouter'])
+            ->getMock();
+        $daemon->method('httpRoutes')->willReturn([
+            [HttpConstants::METHOD_GET, '/_test/catalog', static function () use (&$handled): string {
+                $handled++;
+
+                return 'Project catalog';
+            }],
+        ]);
+        $router = null;
+        $daemon->expects(self::once())->method('registerHttpRouter')->willReturnCallback(
+            static function (HttpRouter $mountedRouter) use (&$router): void {
+                $router = $mountedRouter;
+            },
+        );
+
+        $binding = new ReflectionProperty(Hilos::class, 'appClass');
+        $previousApp = Hilos::appClass();
+        $previousEnv = Hilos::$env;
+        $previousRt = Hilos::$rt;
+        $previousCluster = Hilos::$cluster;
+        $previousAnalytics = Hilos::$ac;
+        $backupFlag = EnvConstants::BACKUP_ENABLED->name;
+        $previousBackup = getenv($backupFlag);
+        $originsKey = EnvConstants::HILOS_ORIGINS->name;
+        $previousOrigins = getenv($originsKey);
+        try {
+            $binding->setValue(null, HttpRouteRegistryHilos::class);
+            Hilos::$env = new EnvAccessor();
+            Hilos::$rt = null;
+            Hilos::$cluster = null;
+            Hilos::$ac = null;
+            putenv($backupFlag . '=false');
+            putenv($originsKey . '=https://example.org');
+
+            $daemon->boot(new DaemonContext(__DIR__, __DIR__));
+            self::assertInstanceOf(HttpRouter::class, $router);
+
+            $request = static fn (string $path, string $host): array => [
+                HttpConstants::REQUEST_KEY_METHOD => HttpConstants::METHOD_GET,
+                HttpConstants::REQUEST_KEY_PATH => $path,
+                HttpConstants::REQUEST_KEY_HEADERS => [HttpConstants::HEADER_HOST => $host],
+            ];
+            foreach (['/', '/status', '/_test/download', '/_test/catalog', '/_test/unknown'] as $path) {
+                self::assertSame(
+                    [
+                        'status' => 421,
+                        'headers' => ['Content-Type' => 'application/json', 'Cache-Control' => 'no-store'],
+                        'body' => '{"error":"Misdirected Request"}',
+                    ],
+                    $router->route($request($path, 'old.example.org')),
+                    "{$path} asked for at the former domain, left out of HILOS_ORIGINS",
+                );
+            }
+            self::assertSame(0, $handled);
+
+            self::assertInstanceOf(ParkedHttpRequest::class, $router->route($request('/_test/download', 'example.org')));
+            $catalog = $router->route($request('/_test/catalog', 'example.org'));
+            self::assertIsArray($catalog);
+            self::assertSame('Project catalog', $catalog[HttpConstants::RESPONSE_KEY_BODY]);
+            self::assertSame(1, $handled);
+        } finally {
+            $binding->setValue(null, $previousApp);
+            Hilos::$env = $previousEnv;
+            Hilos::$rt = $previousRt;
+            Hilos::$cluster = $previousCluster;
+            Hilos::$ac = $previousAnalytics;
+            putenv($previousBackup === false ? $backupFlag : $backupFlag . '=' . $previousBackup);
+            putenv($previousOrigins === false ? $originsKey : $originsKey . '=' . $previousOrigins);
         }
     }
 
@@ -250,6 +337,7 @@ final class AgentHttpRouteRegistryTest extends TestCase
             $overridden = $routerWithOverride->route([
                 HttpConstants::REQUEST_KEY_METHOD => HttpConstants::METHOD_POST,
                 HttpConstants::REQUEST_KEY_PATH => '/_test/mcp-admin',
+                HttpConstants::REQUEST_KEY_HEADERS => [HttpConstants::HEADER_HOST => 'example.org'],
             ]);
             self::assertIsArray($overridden);
             self::assertSame('Project MCP override', $overridden[HttpConstants::RESPONSE_KEY_BODY]);

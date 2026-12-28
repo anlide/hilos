@@ -592,10 +592,10 @@ Operational boundaries for passkeys during and after a move:
   admission as an application or WebSocket origin. The chat test stand runs the
   same proxy (`demo/chat/tests/e2e/former-webauthn-rp.conf`).
 
-  Re-verify `GET /.well-known/webauthn` through the former domain's proxy after
-  HTTP `421` host/origin refusal enforcement is turned on (not in the code yet — HIL-2832)
-  so the forwarded request still lands on an allowed entrance and returns `200`
-  `application/json`.
+  The daemon checks this request like every other: a proxy that leaves the former
+  domain in `Host` gets `421`. Re-verify `GET /.well-known/webauthn` through the
+  former domain's proxy after each update of the daemon, so the forwarded request
+  still lands on an allowed entrance and returns `200` `application/json`.
 - **Exact origin matching.** For account creation, profile enrollment, sign-in
   and action confirmation, list each browser origin in `HILOS_ORIGINS`,
   including language addresses. Parsing the list removes duplicates and default
@@ -706,13 +706,14 @@ Build and verification rules:
 
 ## Proxy configuration before enforcement
 
-Prepare reverse proxies, internal file gateways, and local development proxies
-**before** HTTP and WebSocket host/origin enforcement is turned on, so every
-proxied HTTP request and `/ws` upgrade reaches the daemon with the visitor's
-public `Host` (including any non-standard port) and client-supplied `Origin`
-intact. The nginx templates, file gateways, and development proxies of the demos
-forward both headers this way. The proxies of your project and the web server in
-front of them owe the same.
+The daemon already refuses HTTP requests by `Host` and `Origin`, and
+[nothing turns that off](#final-stage-http-and-websocket-hostorigin-enforcement).
+Configure reverse proxies, internal file gateways, and local development proxies
+**before** they carry traffic, so every proxied HTTP request and `/ws` upgrade
+reaches the daemon with the visitor's public `Host` (including any non-standard
+port) and client-supplied `Origin` intact. The nginx templates, file gateways,
+and development proxies of the demos forward both headers this way. The proxies
+of your project and the web server in front of them owe the same.
 
 Header-forwarding and boundary rules:
 
@@ -735,6 +736,9 @@ Header-forwarding and boundary rules:
   harness opens `/ws` this way: `entry_upgrade()` in
   `framework/docker/cluster/control.py` connects to the IP address of the entry
   and sends the entry's name, which the stand lists in `HILOS_ORIGINS`.
+- **Monitoring and probes that call the daemon directly do the same:** Connect
+  to the node by any address and send an address from `HILOS_ORIGINS` in `Host`.
+  A request with any other `Host` gets `421`, `GET /status` included.
 - **Never widen `HILOS_ORIGINS` with internal service addresses:**
   Each entry in `HILOS_ORIGINS` is an entrance from the browser's network.
   Do not add internal probe, peer, upstream, database, SMTP, emulator, or
@@ -783,28 +787,30 @@ Header-forwarding and boundary rules:
 ## Final stage: HTTP and WebSocket host/origin enforcement
 
 Supply the same ordered list to the frontend build and every daemon node.
-Turn on HTTP and WebSocket host/origin refusals **last** (`InstallationOrigins`
-startup validation is already active): after the link, auth, and build reader
-changes listed above, and once every proxy in front of the daemon forwards the
-external `Host` with its port and `Origin`, as the
-[demo proxies](#proxy-configuration-before-enforcement) do.
 
-Today only a mounted MCP route has this check. When the project mounts `POST /mcp`
-([Site MCP](../agents/architecture/site-mcp.md#which-requests-reach-site)),
-`HttpRouter::route()` (`framework/backend/API/Router/HttpRouter.php`) refuses
-requests to it whose `Host` or `Origin` falls outside `HILOS_ORIGINS`
-(`framework/tests/Unit/HttpRouterMcpAddressTest.php`), so the proxy in front of
-that route has to preserve both headers from the start. A `GET` or `DELETE` to
-`/mcp` that no route of the project answers takes the same check first, and only
-a request that passes it gets HTTP `405 Method Not Allowed`. For every other request
-neither `HttpClient::processSingleHttpRequest()`
-(`framework/backend/Socket/Client/HttpClient.php`) nor
-`WebSocketClient::handleHandshake()`
-(`framework/backend/Socket/Client/WebSocketClient.php`) makes such a check. Once
-final-stage enforcement lands:
+**HTTP refusals are on in every daemon and have no switch.** The daemon builds its
+router with the check required (`DaemonManager::boot()`), so every proxy in front
+of it has to forward the external `Host` with its port and `Origin` from the start,
+as the [demo proxies](#proxy-configuration-before-enforcement) do.
+`HttpRouter::route()` (`framework/backend/API/Router/HttpRouter.php`) finds the
+route and compares both headers with `HILOS_ORIGINS` before anything answers: a
+handler of the framework or the project, an agent, or the `404` of an address
+without a route (`framework/tests/Unit/HttpRouterTrafficTest.php`). A `GET` or
+`DELETE` to a mounted [Site MCP](../agents/architecture/site-mcp.md#which-requests-reach-site)
+address that no route of the project answers takes the check first too, and only a
+request that passes it gets HTTP `405 Method Not Allowed`
+(`framework/tests/Unit/HttpRouterMcpAddressTest.php`). A request that cannot be
+read never reaches the router and keeps its `400`, `411`, `413` or `431`.
+
+**The WebSocket upgrade is not checked yet:** `WebSocketClient::handleHandshake()`
+(`framework/backend/Socket/Client/WebSocketClient.php`) compares neither header
+with the list. Its refusals turn on last, so prepare the proxies of `/ws` the
+same way. The two checks:
 
 - **HTTP requests** check `Host` and any present `Origin` against
-  `HILOS_ORIGINS` on every request before route dispatch or agent parking (not in the code yet — HIL-2832).
+  `HILOS_ORIGINS` on every request, each following one on a kept connection
+  included, before a handler runs or the request is parked for an agent. A
+  refusal leaves the connection open under the ordinary keep-alive rules.
 - **WebSocket upgrades** check `Host` and any present `Origin` against
   `HILOS_ORIGINS` during the HTTP handshake before sending
   `101 Switching Protocols`, minting or rotating a session token, or creating a
@@ -816,20 +822,22 @@ final-stage enforcement lands:
 
 In the table and the rules below it, a mounted `POST /mcp` stands also for a `GET`
 or `DELETE` to that address without a route of its own. When a project route
-matches such a request, it is one of the other HTTP routes.
+matches such a request, it is one of the other HTTP routes. An address without a
+route follows the rows of the other HTTP routes, and a request that passes the
+gate there gets `404`.
 
 | Surface and route | Incoming `Host` | Incoming `Origin` | Daemon response / next step |
 |---|---|---|---|
-| Mounted `POST /mcp` | Unrecognized — not in `HILOS_ORIGINS` (even when `Origin` is also unrecognized) | Absent, allowed, or unrecognized | Refused immediately with HTTP `421 Misdirected Request` before agent parking; `Host` takes priority over `Origin` |
-| HTTP routes other than a mounted `POST /mcp` | Unrecognized — not in `HILOS_ORIGINS` (even when `Origin` is also unrecognized) | Absent, allowed, or unrecognized | Refused immediately with HTTP `421 Misdirected Request` before route handling; `Host` takes priority over `Origin` (not in the code yet — HIL-2832) |
+| Mounted `POST /mcp` | Absent or unrecognized — not in `HILOS_ORIGINS` (even when `Origin` is also unrecognized) | Absent, allowed, or unrecognized | Refused immediately with HTTP `421 Misdirected Request` before agent parking; `Host` takes priority over `Origin` |
+| HTTP routes other than a mounted `POST /mcp` | Absent or unrecognized — not in `HILOS_ORIGINS` (even when `Origin` is also unrecognized) | Absent, allowed, or unrecognized | Refused immediately with HTTP `421 Misdirected Request` before route handling; `Host` takes priority over `Origin` |
 | WebSocket upgrade (`/ws`) | Unrecognized — not in `HILOS_ORIGINS` (even when `Origin` is also unrecognized) | Absent, allowed, or unrecognized | Refused on the HTTP handshake with `421 Misdirected Request` before `101 Switching Protocols` and session creation; no WebSocket refusal frame (not in the code yet — HIL-2833) |
-| HTTP routes other than a mounted `POST /mcp` | Allowed by `HILOS_ORIGINS` | Present, not in `HILOS_ORIGINS` | Refused immediately with HTTP `421 Misdirected Request` before route handling (not in the code yet — HIL-2832) |
+| HTTP routes other than a mounted `POST /mcp` | Allowed by `HILOS_ORIGINS` | Present, not in `HILOS_ORIGINS` | Refused immediately with HTTP `421 Misdirected Request` before route handling |
 | Opt-in `POST /mcp` route when mounted by the project | Allowed by `HILOS_ORIGINS` | Present, not in `HILOS_ORIGINS` | Narrow exception: refused with HTTP `403 Forbidden` instead of `421` (applies only when the project mounts `POST /mcp`) |
 | WebSocket upgrade (`/ws`) | Allowed by `HILOS_ORIGINS` | Present, not in `HILOS_ORIGINS` | Refused on the HTTP handshake with `421 Misdirected Request` before `101 Switching Protocols` and session creation; no WebSocket refusal frame (not in the code yet — HIL-2833) |
 | Mounted `POST /mcp` | Allowed by `HILOS_ORIGINS` | Absent, or present and matching the same or another entry in `HILOS_ORIGINS` | Passes the host/origin gate (`Host` check suffices when `Origin` is omitted) and proceeds to the MCP protocol checks; `200` is not guaranteed. A `GET` or `DELETE` without a route of its own gets `405` here |
-| HTTP routes other than a mounted `POST /mcp` (including `GET /.well-known/webauthn`) | Allowed by `HILOS_ORIGINS` | Absent | Passes the host/origin gate (`Host` check suffices when `Origin` is omitted) and proceeds to ordinary route, method, and authorization checks; `200` is not guaranteed (not in the code yet — HIL-2832) |
+| HTTP routes other than a mounted `POST /mcp` (including `GET /.well-known/webauthn`) | Allowed by `HILOS_ORIGINS` | Absent | Passes the host/origin gate (`Host` check suffices when `Origin` is omitted) and proceeds to ordinary route, method, and authorization checks; `200` is not guaranteed |
 | WebSocket upgrade (`/ws`) | Allowed by `HILOS_ORIGINS` | Absent | Passes the host/origin gate (`Host` check suffices when `Origin` is omitted) and proceeds to ordinary WebSocket upgrade and protected-mode checks; `101` is not guaranteed (not in the code yet — HIL-2833) |
-| HTTP routes other than a mounted `POST /mcp` | Allowed by `HILOS_ORIGINS` | Present, matches the same or another entry in `HILOS_ORIGINS` | Passes the host/origin gate and proceeds to ordinary route, method, and authorization checks; `200` is not guaranteed (not in the code yet — HIL-2832) |
+| HTTP routes other than a mounted `POST /mcp` | Allowed by `HILOS_ORIGINS` | Present, matches the same or another entry in `HILOS_ORIGINS` | Passes the host/origin gate and proceeds to ordinary route, method, and authorization checks; `200` is not guaranteed |
 | WebSocket upgrade (`/ws`) | Allowed by `HILOS_ORIGINS` (for example, `ws.example.org:8443`) | Present, matches the same or another entry in `HILOS_ORIGINS` (for example, `https://de.example.org` in Walkthrough 2) | Passes the host/origin gate and proceeds to ordinary WebSocket upgrade, session, and protected-mode checks; `101` is not guaranteed (not in the code yet — HIL-2833) |
 
 Key rules when reading or testing these responses:
@@ -837,7 +845,7 @@ Key rules when reading or testing these responses:
 - **`Host` takes priority over `Origin`:** On a mounted `POST /mcp`, an
   unrecognized `Host` returns `421` rather than `403` even when `Origin` is also
   invalid. On every other HTTP route, an unrecognized `Host` likewise returns
-  `421` even when `Origin` is also invalid (not in the code yet — HIL-2832).
+  `421` even when `Origin` is also invalid.
   On `/ws` upgrades, an unrecognized `Host` likewise returns `421` on the HTTP
   handshake before `101` even when `Origin` is also invalid (not in the code yet — HIL-2833).
 - **Narrow `403` exception on `POST /mcp` only when mounted:** When a project
@@ -850,17 +858,16 @@ Key rules when reading or testing these responses:
   `Origin` matches another — as in Walkthrough 2, where a page on
   `https://de.example.org` opens `/ws` with `Origin: https://de.example.org` and
   `Host: ws.example.org:8443` (not in the code yet — HIL-2833). A cross-origin
-  request between two entries of `HILOS_ORIGINS` that sends both headers likewise
-  passes the gate on a mounted `POST /mcp`, and on every other HTTP route
-  (not in the code yet — HIL-2832).
+  request between two entries of `HILOS_ORIGINS` that sends both headers
+  passes the gate on a mounted `POST /mcp` and on every other HTTP route.
 - **Passing the gate does not guarantee `200` or `101`:** An allowed `Host`
   with an absent or allowed `Origin` only clears the host/origin check. The
   request still has to satisfy normal route existence, HTTP method, payload
   limits, session or bearer authentication, WebSocket upgrade headers, and
   protected-mode admission.
-- **Re-verify `GET /.well-known/webauthn` after enabling `421`:** On an
+- **Re-verify `GET /.well-known/webauthn` after an update:** On an
   installation that migrated away from its passkey `rpId` domain, test
-  `GET /.well-known/webauthn` on the `rpId` domain again once HTTP `421`
-  enforcement is active (not in the code yet — HIL-2832) to confirm that the
-  former domain's proxy forwards that single path to an allowed entrance and
-  still returns `200` `application/json`.
+  `GET /.well-known/webauthn` on the `rpId` domain again after each update of the
+  daemon to confirm that the former domain's proxy forwards that single path to
+  an allowed entrance and still returns `200` `application/json`. A `421` there
+  means the proxy sends a `Host` outside the list.

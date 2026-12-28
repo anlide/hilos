@@ -49,10 +49,13 @@ before `httpRoutes()`, taking each POST header list from its registered
 owner. Agent paths match literally, including dots. A project route
 on the same method and path replaces the agent route and its header
 selection. An unmatched method and path gets the ordinary 404, including
-`HEAD` when the project has no handler for it. The one exception is an
-unmatched `GET` or `DELETE` at the address of a mounted Site MCP server: the
-router checks its `Host` and `Origin` and answers 405
-([Site MCP](site-mcp.md#2025-11-25)).
+`HEAD` when the project has no handler for it. The router checks `Host` and
+`Origin` first there too, so a request that does not name the installation gets
+[421](../../new-project/installation-addresses.md#http-and-websocket-response-summary)
+instead. The one exception is an unmatched `GET` or `DELETE` at the address of a
+mounted Site MCP server: there a foreign `Origin` under a `Host` of the
+installation gets 403 rather than 421, and once the address check passes, the
+router answers 405 ([Site MCP](site-mcp.md#2025-11-25)).
 
 ## What The Request Carries
 
@@ -81,9 +84,9 @@ with fixed reasons.
 
 1. `HttpRouter::route()` matches an agent's address and, instead of a response,
    returns a `ParkedHttpRequest` carrying the request DTO with a fresh
-   correlation ID. An address marked as MCP parks only a request that names the
-   installation. The router itself refuses a `Host` or `Origin` outside
-   `HILOS_ORIGINS` ([Site MCP](site-mcp.md#which-requests-reach-site)).
+   correlation ID. Only a request that names the installation is parked. The
+   router itself refuses a `Host` or `Origin` outside `HILOS_ORIGINS`, at an agent's
+   address as at any other ([responses](../../new-project/installation-addresses.md#http-and-websocket-response-summary)).
 2. `HttpClient` holds itself in its `HttpServer` under the correlation id,
    queues `http_request` (source DAEMON, name `"<METHOD> <path>"`) and parses no
    further request of that connection — a pipelined one waits in the buffer.

@@ -276,6 +276,12 @@ With a valid token the browser and languages belong to the browser session, and
 these columns of the request row stay null. The collector puts no address into
 such a record.
 
+A request the router refuses for its `Host` or `Origin`
+([421 or 403](../../new-project/installation-addresses.md#http-and-websocket-response-summary))
+is one `api_request` with that status and no token, even when the request brought
+one. Its row keeps the client details itself, and loading it opens no browser
+session.
+
 A `POST /mcp` that reaches Site and passes the outer `tools/call` checks
 gives analytics one [call fact](site-mcp.md#what-analytics-counts) alongside
 the HTTP accounting. Site records the tool outcome and uses its own
@@ -292,11 +298,12 @@ Collect, store and report these facts (not in the code yet — HIL-2346).
 
 For a test probe, generate a `probeId` from 16 random bytes as lowercase hex
 and send one `GET /_hilos-test/analytics/<probeId>` with `User-Agent: HilosTest/1.0`
-and `Accept-Language: en-US,en;q=0.8`. Omit the token, cookies, query, body and
-`X-Real-IP`. The path has no registered route. The router returns 404 and
-records the path with its own request key. Use a direct HTTP connection to the
-chosen node on the stand network and take the source address from the local
-end of that connection.
+and `Accept-Language: en-US,en;q=0.8`. Name an address from `HILOS_ORIGINS` in
+`Host`: any other gets 421 instead of the 404 below. Omit the token, cookies,
+query, body and `X-Real-IP`. The path has no registered route. The router
+returns 404 and records the path with its own request key. Use a direct HTTP
+connection to the chosen node on the stand network and take the source address
+from the local end of that connection.
 
 The analytics agent looks for that exact path in the loaded rows. It expects
 lowercase hex SHA-256 of the 32 ASCII bytes of `probeId`, a zero byte and the

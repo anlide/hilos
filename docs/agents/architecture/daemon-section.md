@@ -203,9 +203,12 @@ showing those ordinary values without a pause marker. See
 
 The master counts each completed HTTP request on its registered method and path,
 including a route template rather than a raw address. Unmatched addresses and
-refusals before route selection share one `unrouted` line. An answer with status
-500–599 is a server error. A request lasting more than 1000 milliseconds is slow;
-`slowestMs` is the longest duration, or null when no request was counted.
+refusals before route selection share one `unrouted` line. A request refused for
+its [`Host` or `Origin`](../../new-project/installation-addresses.md#http-and-websocket-response-summary)
+counts on the route it was sent to, or in `unrouted` when it has none. An answer
+with status 500–599 is a server error. A request lasting more than 1000
+milliseconds is slow; `slowestMs` is the longest duration, or null when no
+request was counted.
 
 Each route keeps 24 hourly cells: the current hour and the 23 before it. The
 master counts an agent address when its parked request ends. If the browser leaves

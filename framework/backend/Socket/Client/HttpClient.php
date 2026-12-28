@@ -48,10 +48,14 @@ use Random\RandomException;
  * the client decodes neither a form nor JSON. A chunked body and a body above
  * {@see self::MAX_REQUEST_BODY_BYTES} are refused before any route is chosen.
  *
- * A request to an address an agent answers is parked rather than answered: the client holds
- * itself in its {@see HttpServer} under the request's correlation id, hands the request to the
- * agent as an HTTP_REQUEST signal and reads no further request of the connection until
+ * A request the router parks for the agent that answers its address gets no response yet: the
+ * client holds itself in its {@see HttpServer} under the request's correlation id, hands the request
+ * to the agent as an HTTP_REQUEST signal and reads no further request of the connection until
  * {@see writeReply()} writes the agent's answer (docs/agents/architecture/agent-http-routes.md).
+ *
+ * The daemon's router refuses a request sent to an address outside HILOS_ORIGINS. Such a refusal
+ * is a response like any other: it does not close a keep-alive connection by itself, and the next
+ * request on the connection is checked again.
  */
 class HttpClient extends AbstractClient implements HttpClientInterface
 {

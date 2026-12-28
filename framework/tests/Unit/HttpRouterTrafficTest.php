@@ -6,25 +6,52 @@ namespace Hilos\Tests\Unit;
 
 use Hilos\API\Router\HttpRouteTally;
 use Hilos\API\Router\HttpRouter;
-use Hilos\Constants\AppEnv;
+use Hilos\API\Router\ParkedHttpRequest;
+use Hilos\Constants\EnvConstants;
 use Hilos\Constants\HttpConstants;
 use Hilos\Core\Exception\LogicException;
+use Hilos\Environment\EnvAccessor;
 use Hilos\Environment\Exception\EnvException;
-use Hilos\Environment\InstallationOrigins;
 use Hilos\Hilos;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use RuntimeException;
 
-/** Router accounting uses the registered path, including a template, for each handler outcome. */
+/**
+ * Router accounting uses the registered path, including a template, for each outcome: a handler's answer
+ * and the refusal of a request sent to an address outside the installation.
+ *
+ * The installation is https://example.org and https://shop.example.org. It moved there from
+ * old.example.org, and the mistaken requests come from what still names the former domain.
+ */
 final class HttpRouterTrafficTest extends TestCase
 {
-    /** @throws EnvException When the router's test env cannot be loaded */
+    private const array MISDIRECTED = [
+        'status' => 421,
+        'headers' => ['Content-Type' => 'application/json', 'Cache-Control' => 'no-store'],
+        'body' => '{"error":"Misdirected Request"}',
+    ];
+
+    private ?EnvAccessor $previousEnv = null;
+
+    private string|false $previousOrigins = false;
+
     protected function setUp(): void
     {
         parent::setUp();
-        if (Hilos::$env === null) {
-            Hilos::initEnv(dirname(__DIR__, 2));
-        }
+        $this->previousEnv = Hilos::$env;
+        $this->previousOrigins = getenv(EnvConstants::HILOS_ORIGINS->name);
+        Hilos::$env = new EnvAccessor();
+        putenv(EnvConstants::HILOS_ORIGINS->name . '=https://example.org,https://shop.example.org');
+    }
+
+    protected function tearDown(): void
+    {
+        Hilos::$env = $this->previousEnv;
+        $this->previousOrigins === false
+            ? putenv(EnvConstants::HILOS_ORIGINS->name)
+            : putenv(EnvConstants::HILOS_ORIGINS->name . '=' . $this->previousOrigins);
+        parent::tearDown();
     }
 
     /** @throws EnvException When the router cannot read the session cookie name */
@@ -155,60 +182,160 @@ final class HttpRouterTrafficTest extends TestCase
 
     public function testMarkedMcpRouteDiffersFromOrdinaryMcpPathInOriginRefusalStatus(): void
     {
-        $origins = InstallationOrigins::parse('https://example.org', AppEnv::PROD);
-
-        $mcpRouter = new HttpRouter();
+        $mcpRouter = new HttpRouter(installationAddressRequired: true);
         $mcpRouter->addAgentRoute(HttpConstants::METHOD_POST, '/mcp', 'site_mcp_agent');
         $mcpRouter->markMcpRoute(HttpConstants::METHOD_POST, '/mcp');
 
-        $ordinaryRouter = new HttpRouter();
+        $ordinaryRouter = new HttpRouter(installationAddressRequired: true);
         $ordinaryRouter->addRoute(HttpConstants::METHOD_POST, '/mcp', static fn (): array => ['ok' => true]);
 
-        $markedMcp = $mcpRouter->isMcpRoute(HttpConstants::METHOD_POST, '/mcp');
-        $ordinaryMcp = $ordinaryRouter->isMcpRoute(HttpConstants::METHOD_POST, '/mcp');
-        self::assertTrue($markedMcp);
-        self::assertFalse($ordinaryMcp);
+        $formerPage = self::request('/mcp', HttpConstants::METHOD_POST, self::headers('example.org', 'https://old.example.org'));
+        self::assertSame(
+            [
+                'status' => 403,
+                'headers' => ['Content-Type' => 'application/json', 'Cache-Control' => 'no-store'],
+                'body' => '{"error":"Forbidden"}',
+            ],
+            $mcpRouter->route($formerPage),
+        );
+        self::assertSame(self::MISDIRECTED, $ordinaryRouter->route($formerPage));
 
-        self::assertSame(
-            HttpConstants::HTTP_FORBIDDEN,
-            $origins->httpRefusalStatus('example.org', 'https://other.example.org', $markedMcp),
-        );
-        self::assertSame(
-            HttpConstants::HTTP_MISDIRECTED_REQUEST,
-            $origins->httpRefusalStatus('example.org', 'https://other.example.org', $ordinaryMcp),
-        );
-        self::assertSame(
-            HttpConstants::HTTP_MISDIRECTED_REQUEST,
-            $origins->httpRefusalStatus('other.example.org', 'https://other.example.org', $markedMcp),
-        );
-        self::assertSame(
-            HttpConstants::HTTP_MISDIRECTED_REQUEST,
-            $origins->httpRefusalStatus('other.example.org', 'https://other.example.org', $ordinaryMcp),
-        );
-        self::assertSame(
-            HttpConstants::HTTP_MISDIRECTED_REQUEST,
-            $origins->httpRefusalStatus('other.example.org', null, $markedMcp),
-        );
-        self::assertSame(
-            HttpConstants::HTTP_MISDIRECTED_REQUEST,
-            $origins->httpRefusalStatus('other.example.org', null, $ordinaryMcp),
-        );
-        self::assertNull($origins->httpRefusalStatus('example.org', 'https://example.org', $markedMcp));
-        self::assertNull($origins->httpRefusalStatus('example.org', 'https://example.org', $ordinaryMcp));
-        self::assertNull($origins->httpRefusalStatus('example.org', null, $markedMcp));
-        self::assertNull($origins->httpRefusalStatus('example.org', null, $ordinaryMcp));
+        foreach ([null, 'https://old.example.org'] as $origin) {
+            $formerHost = self::request('/mcp', HttpConstants::METHOD_POST, self::headers('old.example.org', $origin));
+            self::assertSame(self::MISDIRECTED, $mcpRouter->route($formerHost));
+            self::assertSame(self::MISDIRECTED, $ordinaryRouter->route($formerHost));
+        }
+
+        foreach ([null, 'https://example.org'] as $origin) {
+            $own = self::request('/mcp', HttpConstants::METHOD_POST, self::headers('example.org', $origin));
+            self::assertInstanceOf(ParkedHttpRequest::class, $mcpRouter->route($own));
+            $answer = $ordinaryRouter->route($own);
+            self::assertIsArray($answer);
+            self::assertSame(200, $answer[HttpConstants::RESPONSE_KEY_STATUS]);
+        }
+    }
+
+    /** @return iterable<string, array{string, string, ?string, array<string, string>}> Method, path, the registered path that counts it, headers */
+    public static function mistakenRequests(): iterable
+    {
+        $mistakes = [
+            'client still set up for the former domain' => self::headers('old.example.org', null),
+            'probe that names no Host' => [],
+            'page left on the former domain' => self::headers('example.org', 'https://old.example.org'),
+        ];
+        $addresses = [
+            'handler' => [HttpConstants::METHOD_GET, '/status', '/status'],
+            'handler of a template' => [HttpConstants::METHOD_GET, '/user/42', '/user/{id}'],
+            'agent, GET' => [HttpConstants::METHOD_GET, '/agent', '/agent'],
+            'agent, POST' => [HttpConstants::METHOD_POST, '/agent', '/agent'],
+            'address without a route' => [HttpConstants::METHOD_GET, '/invented', null],
+        ];
+        foreach ($mistakes as $mistake => $headers) {
+            foreach ($addresses as $address => [$method, $path, $countedAt]) {
+                yield "{$mistake}: {$address}" => [$method, $path, $countedAt, $headers];
+            }
+        }
+    }
+
+    /**
+     * @param string $method HTTP method
+     * @param string $path Request path
+     * @param ?string $countedAt Registered path the refusal is counted at; null for the unrouted line
+     * @param array<string, string> $headers Request headers
+     */
+    #[DataProvider('mistakenRequests')]
+    public function testARequestToAMistakenAddressIsRefusedAndCountedWhereItWasSent(
+        string $method,
+        string $path,
+        ?string $countedAt,
+        array $headers,
+    ): void {
+        $handled = 0;
+        $router = self::installationRouter($handled);
+
+        self::assertSame(self::MISDIRECTED, $router->route(self::request($path, $method, $headers)));
+
+        self::assertSame(0, $handled, 'no handler ran');
+        $now = time();
+        $refused = new HttpRouteTally(1, 0, 0, 0);
+        $untouched = new HttpRouteTally(0, 0, 0, null);
+        if ($countedAt !== null) {
+            self::assertEquals($refused, $router->traffic()->tally($method, $countedAt, $now));
+        }
+        self::assertEquals($countedAt === null ? $refused : $untouched, $router->traffic()->unroutedTally($now));
+    }
+
+    /** @return iterable<string, array{?string}> Origin beside the installation's own Host */
+    public static function listedOrigins(): iterable
+    {
+        yield 'program, which sends no Origin' => [null];
+        yield 'page of the same address' => ['https://example.org'];
+        yield 'page of another address on the list' => ['https://shop.example.org'];
+    }
+
+    #[DataProvider('listedOrigins')]
+    public function testARequestToAnAddressOfTheInstallationIsAnsweredAsBefore(?string $origin): void
+    {
+        $handled = 0;
+        $router = self::installationRouter($handled);
+        $headers = self::headers('example.org', $origin);
+
+        foreach (['/status' => 200, '/user/42' => 200, '/invented' => 404] as $path => $status) {
+            $response = $router->route(self::request($path, headers: $headers));
+            self::assertIsArray($response, $path);
+            self::assertSame($status, $response[HttpConstants::RESPONSE_KEY_STATUS], $path);
+        }
+        self::assertSame(2, $handled);
+
+        foreach ([HttpConstants::METHOD_GET, HttpConstants::METHOD_POST] as $method) {
+            $parked = $router->route(self::request('/agent', $method, $headers));
+            self::assertInstanceOf(ParkedHttpRequest::class, $parked, $method);
+            self::assertSame($method, $parked->request->method);
+        }
+    }
+
+    /**
+     * @param int $handled Runs of the handlers, counted by reference
+     * @return HttpRouter Router that answers only at the addresses of the installation
+     */
+    private static function installationRouter(int &$handled): HttpRouter
+    {
+        $handler = static function () use (&$handled): array {
+            $handled++;
+
+            return ['ok' => true];
+        };
+        $router = new HttpRouter(installationAddressRequired: true);
+        $router->addRoute(HttpConstants::METHOD_GET, '/status', $handler);
+        $router->addRoute(HttpConstants::METHOD_GET, '/user/{id}', $handler);
+        $router->addAgentRoute(HttpConstants::METHOD_GET, '/agent', 'fixture_agent');
+        $router->addAgentRoute(HttpConstants::METHOD_POST, '/agent', 'fixture_agent');
+
+        return $router;
+    }
+
+    /**
+     * @param string $host Host the client was set up with
+     * @param ?string $origin Origin of the page that sends the request; null for a program
+     * @return array<string, string> Request headers
+     */
+    private static function headers(string $host, ?string $origin): array
+    {
+        return [HttpConstants::HEADER_HOST => $host] + ($origin === null ? [] : [HttpConstants::HEADER_ORIGIN => $origin]);
     }
 
     /**
      * @param string $path Raw HTTP request path
+     * @param string $method HTTP method
+     * @param array<string, string> $headers Request headers
      * @return array<string, mixed> Request shape for the router
      */
-    private static function request(string $path): array
+    private static function request(string $path, string $method = HttpConstants::METHOD_GET, array $headers = []): array
     {
         return [
-            HttpConstants::REQUEST_KEY_METHOD => HttpConstants::METHOD_GET,
+            HttpConstants::REQUEST_KEY_METHOD => $method,
             HttpConstants::REQUEST_KEY_PATH => $path,
-            HttpConstants::REQUEST_KEY_HEADERS => [],
+            HttpConstants::REQUEST_KEY_HEADERS => $headers,
         ];
     }
 }

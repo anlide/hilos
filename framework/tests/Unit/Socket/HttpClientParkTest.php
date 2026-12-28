@@ -6,6 +6,7 @@ namespace Hilos\Tests\Unit\Socket;
 
 use Hilos\API\Router\HttpRouter;
 use Hilos\API\Router\ParkedHttpRequest;
+use Hilos\Constants\EnvConstants;
 use Hilos\Constants\HttpConstants;
 use Hilos\Constants\HilosHttpHeaders;
 use Hilos\Constants\HilosSignalConstants;
@@ -63,6 +64,11 @@ final class HttpClientParkTest extends TestCase
     /** Inclusive byte ceiling for input waiting behind the first request. */
     private const int RETAINED_INPUT_LIMIT = 1_081_344;
 
+    /** Whole refusal of a request sent to an address outside the installation */
+    private const string MISDIRECTED = "HTTP/1.1 421 Misdirected Request\r\nContent-Type: application/json\r\n"
+        . "Cache-Control: no-store\r\nConnection: keep-alive\r\nContent-Length: 31\r\n\r\n"
+        . '{"error":"Misdirected Request"}';
+
     /** @var list<Socket> Sockets closed after each test */
     private array $sockets = [];
 
@@ -70,6 +76,8 @@ final class HttpClientParkTest extends TestCase
     private ?SignalRouter $previousRouter = null;
 
     private ?AnalyticsCollector $previousCollector = null;
+
+    private string|false $previousOrigins = false;
 
     /**
      * Restores the env facade and puts a fresh signal router in place to catch what the client queues.
@@ -87,6 +95,8 @@ final class HttpClientParkTest extends TestCase
         $this->previousCollector = Hilos::$ac;
         Hilos::$sr = new SignalRouter();
         Hilos::$ac = new AnalyticsCollector();
+        $this->previousOrigins = getenv(EnvConstants::HILOS_ORIGINS->name);
+        putenv(EnvConstants::HILOS_ORIGINS->name . '=https://example.org');
     }
 
     protected function tearDown(): void
@@ -97,6 +107,9 @@ final class HttpClientParkTest extends TestCase
         $this->sockets = [];
         Hilos::$sr = $this->previousRouter;
         Hilos::$ac = $this->previousCollector;
+        $this->previousOrigins === false
+            ? putenv(EnvConstants::HILOS_ORIGINS->name)
+            : putenv(EnvConstants::HILOS_ORIGINS->name . '=' . $this->previousOrigins);
 
         parent::tearDown();
     }
@@ -217,6 +230,55 @@ final class HttpClientParkTest extends TestCase
         $client->read();
 
         $this->assertSame([HttpConstants::HTTP_NOT_FOUND, HttpConstants::HTTP_OK], $this->statuses($this->receive($peer)));
+    }
+
+    public function testAClientCorrectedFromTheFormerDomainIsParkedOnTheSameConnection(): void
+    {
+        $server = new HttpServer('127.0.0.1', 0);
+        [$client, $peer] = $this->connect($server, $this->router(installationAddressRequired: true));
+
+        $this->send($peer, $this->get(self::AGENT_PATH, host: 'old.example.org'));
+        $client->read();
+        $client->write();
+
+        self::assertSame(self::MISDIRECTED, $this->receive($peer));
+        self::assertNull(Hilos::$sr->getNextQueuedSignal(), 'no request left for the agent');
+        self::assertFalse($client->shouldClose());
+
+        $this->send($peer, $this->get(self::AGENT_PATH, host: 'example.org'));
+        $client->read();
+        $client->write();
+
+        self::assertSame('', $this->receive($peer), 'nothing is answered before the agent replies');
+        $request = $this->takeRequest();
+        self::assertNotNull($server->heldRequestSource($request->correlationId));
+        $server->deliver($request->correlationId, HttpReplyDTO::response($request, HttpConstants::HTTP_OK, [], 'report ready'));
+        $client->write();
+        self::assertSame(
+            "HTTP/1.1 200 OK\r\nConnection: keep-alive\r\nContent-Length: 12\r\n\r\nreport ready",
+            $this->receive($peer),
+        );
+    }
+
+    public function testARequestForTheFormerDomainIsRefusedOnAConnectionThatWasServed(): void
+    {
+        $server = new HttpServer('127.0.0.1', 0);
+        [$client, $peer] = $this->connect($server, $this->router(installationAddressRequired: true));
+
+        $this->send($peer, $this->get(self::AGENT_PATH, host: 'example.org'));
+        $client->read();
+        $request = $this->takeRequest();
+        $server->deliver($request->correlationId, HttpReplyDTO::response($request, HttpConstants::HTTP_OK, [], 'report ready'));
+        $client->write();
+        self::assertSame([HttpConstants::HTTP_OK], $this->statuses($this->receive($peer)));
+
+        $this->send($peer, $this->get(self::AGENT_PATH, host: 'old.example.org'));
+        $client->read();
+        $client->write();
+
+        self::assertSame(self::MISDIRECTED, $this->receive($peer));
+        self::assertNull(Hilos::$sr->getNextQueuedSignal(), 'no request left for the agent');
+        self::assertFalse($client->shouldClose());
     }
 
     public function testAPostAtTheBodyLimitParksOnlyAfterTheLastByteArrives(): void
@@ -809,14 +871,15 @@ final class HttpClientParkTest extends TestCase
     }
 
     /**
-     * The router the daemon builds: one address an agent answers, one a handler does.
+     * One address an agent answers, one a handler does.
      *
+     * @param bool $installationAddressRequired Whether it answers only at https://example.org, as the daemon's does
      * @return HttpRouter Router fixture
      * @throws EnvException When the router cannot read the session cookie name
      */
-    private function router(): HttpRouter
+    private function router(bool $installationAddressRequired = false): HttpRouter
     {
-        $router = new HttpRouter();
+        $router = new HttpRouter($installationAddressRequired);
         $router->addAgentRoute(HttpConstants::METHOD_GET, self::AGENT_PATH, self::AGENT_TYPE);
         $router->addAgentRoute(HttpConstants::METHOD_POST, self::AGENT_PATH, self::AGENT_TYPE, ['X-Label', 'X-Empty', '0']);
         $router->addRoute(HttpConstants::METHOD_GET, self::HANDLER_PATH, static fn (): array => ['echo' => 'ok']);
@@ -846,11 +909,12 @@ final class HttpClientParkTest extends TestCase
      *
      * @param string $target Path and query string
      * @param string $extraHeaders Header lines to add, each ending in CRLF
+     * @param string $host Host the client was set up with
      * @return string Raw request
      */
-    private function get(string $target, string $extraHeaders = ''): string
+    private function get(string $target, string $extraHeaders = '', string $host = 'daemon'): string
     {
-        return "GET {$target} HTTP/1.1\r\nHost: daemon\r\n{$extraHeaders}\r\n";
+        return "GET {$target} HTTP/1.1\r\nHost: {$host}\r\n{$extraHeaders}\r\n";
     }
 
     /**

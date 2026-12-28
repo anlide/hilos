@@ -13,12 +13,18 @@ import { createCommandChannel } from './commandChannel.mjs'
 
 const NODE_IP = '192.0.2.40'
 const LOCAL_IP = '192.0.2.23'
+const ENTRY_HOST = 'entry.test:8443'
 const PROBE = {
   probeId: '0123456789abcdef0123456789abcdef',
   expectedIpSha256:
     '0779c688f4d14106e7520d8ae3a60ff5be277a1240390c963457f070e8678942',
 }
-const HTTP_OPTIONS = { nodeIp: NODE_IP, port: 8090, timeoutMs: 100 }
+const HTTP_OPTIONS = {
+  nodeIp: NODE_IP,
+  host: ENTRY_HOST,
+  port: 8090,
+  timeoutMs: 100,
+}
 
 afterEach(() => {
   vi.useRealTimers()
@@ -77,6 +83,7 @@ it('sends one direct guest GET and hashes the local IPv4 bytes from its socket',
     method: 'GET',
     agent: false,
     headers: {
+      Host: ENTRY_HOST,
       'User-Agent': 'HilosTest/1.0',
       'Accept-Language': 'en-US,en;q=0.8',
     },

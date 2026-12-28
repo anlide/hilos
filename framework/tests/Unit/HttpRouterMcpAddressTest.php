@@ -23,6 +23,7 @@ use PHPUnit\Framework\TestCase;
 /**
  * The address check of a mounted MCP route: which requests its agent gets and which the router refuses.
  * At the Site server's address the router also refuses a GET and a DELETE no route of the project answers.
+ * The other routes of the installation refuse the same mistakes, a foreign Origin with 421 instead of 403.
  *
  * The installation is https://example.org. The mistakes are those of a site that moved there from
  * old.example.org: a program, a page or the list itself still names the former domain.
@@ -30,6 +31,12 @@ use PHPUnit\Framework\TestCase;
 final class HttpRouterMcpAddressTest extends TestCase
 {
     private const string PROJECT_PATH = '/_project/catalog';
+
+    private const array MISDIRECTED = [
+        'status' => 421,
+        'headers' => ['Content-Type' => 'application/json', 'Cache-Control' => 'no-store'],
+        'body' => '{"error":"Misdirected Request"}',
+    ];
 
     private ?EnvAccessor $previousEnv = null;
 
@@ -70,7 +77,7 @@ final class HttpRouterMcpAddressTest extends TestCase
         yield 'site opened at a domain left out of HILOS_ORIGINS' => ['old.example.org', 'https://old.example.org'];
     }
 
-    /** @return iterable<string, array{string, ?string}> Every Host and Origin the MCP route refuses here */
+    /** @return iterable<string, array{string, ?string}> Every Host and Origin the installation refuses here */
     public static function mistakenAddresses(): iterable
     {
         yield from self::formerHosts();
@@ -98,11 +105,7 @@ final class HttpRouterMcpAddressTest extends TestCase
     public function testARequestToAHostOutsideTheListIsMisdirected(string $host, ?string $origin): void
     {
         self::assertSame(
-            [
-                'status' => 421,
-                'headers' => ['Content-Type' => 'application/json', 'Cache-Control' => 'no-store'],
-                'body' => '{"error":"Misdirected Request"}',
-            ],
+            self::MISDIRECTED,
             self::router()->route(self::request(HttpConstants::METHOD_POST, SiteMcpHttp::PATH, $host, $origin)),
         );
     }
@@ -168,41 +171,38 @@ final class HttpRouterMcpAddressTest extends TestCase
     }
 
     #[DataProvider('mistakenAddresses')]
-    public function testAHandlerAnswersWhateverTheAddress(string $host, ?string $origin): void
+    public function testAHandlerDoesNotAnswerAtAMistakenAddress(string $host, ?string $origin): void
     {
-        $response = self::router()->route(
-            self::request(HttpConstants::METHOD_GET, HttpConstants::PATH_ROOT, $host, $origin),
+        self::assertSame(
+            self::MISDIRECTED,
+            self::router()->route(self::request(HttpConstants::METHOD_GET, HttpConstants::PATH_ROOT, $host, $origin)),
         );
-
-        self::assertIsArray($response);
-        self::assertSame(200, $response[HttpConstants::RESPONSE_KEY_STATUS]);
-        self::assertSame('{"answeredBy":"handler"}', $response[HttpConstants::RESPONSE_KEY_BODY]);
     }
 
     #[DataProvider('mistakenAddresses')]
-    public function testAnUnmarkedAgentRouteParksWhateverTheAddress(string $host, ?string $origin): void
+    public function testAnUnmarkedAgentRouteDoesNotParkAMistakenAddress(string $host, ?string $origin): void
     {
         $router = self::router();
 
         foreach ([HttpConstants::METHOD_GET, HttpConstants::METHOD_POST] as $method) {
-            $parked = $router->route(self::request($method, self::PROJECT_PATH, $host, $origin));
-
-            self::assertInstanceOf(ParkedHttpRequest::class, $parked, $method);
-            self::assertSame($method, $parked->request->method);
+            self::assertSame(
+                self::MISDIRECTED,
+                $router->route(self::request($method, self::PROJECT_PATH, $host, $origin)),
+                $method,
+            );
         }
     }
 
     #[DataProvider('mistakenAddresses')]
-    public function testAProjectRouteInPlaceOfTheMcpOneAnswersWhateverTheAddress(string $host, ?string $origin): void
+    public function testAProjectRouteInPlaceOfTheMcpOneIsMisdirectedLikeAnyOther(string $host, ?string $origin): void
     {
         $router = self::router();
         $router->addRoute(HttpConstants::METHOD_POST, SiteMcpHttp::PATH, static fn (): array => ['answeredBy' => 'project']);
 
-        $response = $router->route(self::request(HttpConstants::METHOD_POST, SiteMcpHttp::PATH, $host, $origin));
-
-        self::assertIsArray($response);
-        self::assertSame(200, $response[HttpConstants::RESPONSE_KEY_STATUS]);
-        self::assertSame('{"answeredBy":"project"}', $response[HttpConstants::RESPONSE_KEY_BODY]);
+        self::assertSame(
+            self::MISDIRECTED,
+            $router->route(self::request(HttpConstants::METHOD_POST, SiteMcpHttp::PATH, $host, $origin)),
+        );
     }
 
     public function testAGetAndADeleteToTheSiteServerAreToldToUsePost(): void
@@ -294,7 +294,7 @@ final class HttpRouterMcpAddressTest extends TestCase
             return ['answeredBy' => 'project'];
         });
 
-        $answer = $router->route(self::request(HttpConstants::METHOD_DELETE, SiteMcpHttp::PATH, 'old.example.org', null));
+        $answer = $router->route(self::request(HttpConstants::METHOD_DELETE, SiteMcpHttp::PATH, 'example.org', null));
 
         self::assertIsArray($answer);
         self::assertSame(200, $answer[HttpConstants::RESPONSE_KEY_STATUS]);
@@ -306,10 +306,10 @@ final class HttpRouterMcpAddressTest extends TestCase
         self::assertSame(1, $handled, 'listing the methods runs no handler');
     }
 
-    /** @return HttpRouter A mounted MCP route beside an ordinary handler and another agent's addresses */
+    /** @return HttpRouter The installation's router: a mounted MCP route beside an ordinary handler and another agent's addresses */
     private static function router(): HttpRouter
     {
-        $router = new HttpRouter();
+        $router = new HttpRouter(installationAddressRequired: true);
         $router->addRoute(HttpConstants::METHOD_GET, HttpConstants::PATH_ROOT, static fn (): array => ['answeredBy' => 'handler']);
         $router->addAgentRoute(HttpConstants::METHOD_GET, self::PROJECT_PATH, 'project_agent');
         $router->addAgentRoute(HttpConstants::METHOD_POST, self::PROJECT_PATH, 'project_agent');

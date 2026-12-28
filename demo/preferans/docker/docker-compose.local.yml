@@ -21,7 +21,7 @@ name: hilos-preferans-local
 
 # Resolve once from Compose inputs, before loading the daemon env_file.
 x-local-origins: &local-origins
-  "HILOS_ORIGINS=${HILOS_ORIGINS:-http://localhost:${FRONTEND_DEV_PORT:-5183},https://localhost:${NGINX_HTTPS_PORT:-8256}}"
+  "HILOS_ORIGINS=${HILOS_ORIGINS:-http://localhost:${FRONTEND_DEV_PORT:-5183},https://localhost:${NGINX_HTTPS_PORT:-8256},http://localhost:${HTTP_STATUS_HOST_PORT:-8250},http://localhost:${WEBSOCKET_HOST_PORT:-8252}}"
 
 services:
   # MySQL: inside the network use preferans-mysql-local:3306. From host
