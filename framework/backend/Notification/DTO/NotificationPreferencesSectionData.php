@@ -17,6 +17,9 @@ namespace Hilos\Notification\DTO;
  */
 final class NotificationPreferencesSectionData
 {
+    /** Person whose preferences the section describes. */
+    public const string userId = 'userId';
+
     /** Payload key: the per-channel rows. */
     public const string channels = 'channels';
 
@@ -24,10 +27,12 @@ final class NotificationPreferencesSectionData
     public const string mandatoryNote = 'mandatoryNote';
 
     /**
+     * @param positive-int $userId Recipient of the projection
      * @param list<NotificationChannelState> $channels Channel rows over globally enabled channels
      * @param bool $mandatoryNote Whether the project declares any mandatory notification type
      */
     public function __construct(
+        public readonly int $userId,
         public readonly array $channels,
         public readonly bool $mandatoryNote,
     ) {
@@ -39,6 +44,7 @@ final class NotificationPreferencesSectionData
     public function toArray(): array
     {
         return [
+            self::userId => $this->userId,
             self::channels => array_map(
                 static fn (NotificationChannelState $state): array => $state->toArray(),
                 $this->channels,

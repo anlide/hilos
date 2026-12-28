@@ -1,15 +1,34 @@
-import { type HilosConnection } from '../../src/connection/HilosConnection.js'
+import { DEFAULT_RECONNECT_OPTIONS } from '../../src/connection/backoff.js'
 import { createHilosConnection } from '../../src/connection/createHilosConnection.js'
 import { createHilosProfileHeadStore } from '../../src/profile/profileHead.js'
+import { HILOS_PROFILE_IDENTITIES_LIST } from '../../src/profile/profileIdentities.js'
 import {
   PROFILE_SECOND_FACTOR_SECTION,
   readHilosSecondFactorState,
 } from '../../src/profile/secondFactor.js'
-import { type ProjectSignal } from '../../src/protocol/parseSignal.js'
+import {
+  SIGNAL_HANDSHAKE_RESPONSE,
+  SIGNAL_TYPE_ACTION_SUCCESS,
+  SIGNAL_TYPE_HANDSHAKE,
+  SIGNAL_TYPE_PAGE_RESPONSE,
+  SIGNAL_TYPE_PAGE_SUBSCRIBE,
+  SIGNAL_TYPE_PAGE_SUBSCRIPTION_ERROR,
+  SIGNAL_TYPE_SESSION_ROTATE,
+} from '../../src/protocol/constants.js'
+import { type HilosRouter } from '../../src/routing/HilosRouter.js'
 import { pageIdentity } from '../../src/routing/hilosPageIdentity.js'
 import { HilosPages } from '../../src/routing/hilosPages.js'
+import { bindPageTurn } from '../../src/routing/pageTurn.js'
+import {
+  bindSessionScope,
+  sessionUserId,
+} from '../../src/session/sessionScope.js'
 import { ScopeManager } from '../../src/state/ScopeManager.js'
-import { notificationChannelIcon } from '../../src/base/index.js'
+import {
+  hilosNotificationPreferencesSnapshot,
+  notificationChannelIcon,
+  profilePushChannel,
+} from '../../src/base/index.js'
 import { describe, expect, it, vi } from 'vitest'
 import { bindPageScope } from '../../src/subscription/bindPageScope.js'
 import { Socket } from '../status/fixtures.js'
@@ -19,6 +38,7 @@ import {
   startHilosNotificationPreferences,
   describeHilosNotificationChannels,
   hilosNotificationAddressSection,
+  NOTIFICATION_ACTION_CHANNEL_SET,
   NOTIFICATION_SIGNAL_PREFERENCES_CHANGED,
   notificationPreferencesSectionSchema,
   PROFILE_NOTIFICATION_PREFERENCES_SECTION,
@@ -26,13 +46,82 @@ import {
 } from '../../src/notifications/notificationPreferences.js'
 
 /** A two-channel section: email (allowed, addressed) and sms (muted, no address). */
-function sampleSection(): HilosNotificationPreferencesSection {
+function sampleSection(userId = 1): HilosNotificationPreferencesSection {
   return {
+    userId,
     channels: [
       { channel: 'email', label: 'Email', allowed: true, hasAddress: true },
       { channel: 'sms', label: 'SMS', allowed: false, hasAddress: false },
     ],
     mandatoryNote: true,
+  }
+}
+
+/** Bind the session and the page in the same order as the shell. */
+function bindPreferencesPage(webSocketFactory: () => Socket) {
+  const { connection, actions } = createHilosConnection({
+    url: 'ws://test/ws',
+    webSocketFactory,
+    onSessionRotate: () => {},
+  })
+  const scopes = new ScopeManager()
+  bindSessionScope(connection, scopes)
+  const pages = bindPageScope(connection, scopes)
+  const router = { onLeave: () => () => {} } as unknown as HilosRouter
+  const stopTurns = bindPageTurn(router, scopes, connection)
+  const stopSession = connection.on('projectSignal', (signal) => {
+    if (signal.type === SIGNAL_HANDSHAKE_RESPONSE) pages.releaseOnSession()
+  })
+  const store = createHilosNotificationPreferencesStore()
+  const stopPreferences = startHilosNotificationPreferences(
+    { connection, scopes },
+    store,
+  )
+  connection.connect()
+  const page = HilosPages.PROFILE_NOTIFICATIONS
+  pages.subscribe(page)
+
+  return {
+    scopes,
+    connection,
+    actions,
+    store,
+    stopPreferences,
+    pages,
+    snapshot: hilosNotificationPreferencesSnapshot(scopes),
+    session(socket: Socket, id: number): void {
+      socket.push(SIGNAL_HANDSHAKE_RESPONSE, {
+        data: { accessLossReason: null, accountStanding: null },
+        entities: { currentUser: { id } },
+      })
+      expect(sessionUserId(scopes).get()).toBe(id)
+    },
+    answer(
+      socket: Socket,
+      person: number,
+      section?: HilosNotificationPreferencesSection,
+    ): void {
+      socket.push(SIGNAL_TYPE_PAGE_RESPONSE, {
+        page,
+        payload: {
+          data: section && {
+            [PROFILE_NOTIFICATION_PREFERENCES_SECTION]: section,
+          },
+          lists: {
+            [HILOS_PROFILE_IDENTITIES_LIST]: {
+              items: [{ itemKey: person, slots: {} }],
+            },
+          },
+        },
+      })
+    },
+    stop(): void {
+      stopPreferences()
+      stopSession()
+      stopTurns()
+      pages.unsubscribe()
+      connection.close()
+    },
   }
 }
 
@@ -143,6 +232,7 @@ describe('notification preferences store', () => {
 
   it('parses a wire section payload with the exported schema', () => {
     const parsed = notificationPreferencesSectionSchema.parse({
+      userId: 1,
       channels: [
         { channel: 'email', label: 'Email', allowed: true, hasAddress: true },
       ],
@@ -157,8 +247,21 @@ describe('notification preferences store', () => {
     expect(parsed.mandatoryNote).toBe(false)
   })
 
+  it.each([undefined, null, 0, -1, 1.5, '1'])(
+    'requires a positive integer owner instead of %j',
+    (userId) => {
+      expect(
+        notificationPreferencesSectionSchema.safeParse({
+          ...sampleSection(),
+          userId,
+        }).success,
+      ).toBe(false)
+    },
+  )
+
   it('parses optional address metadata, including a null address', () => {
     const parsed = notificationPreferencesSectionSchema.parse({
+      userId: 1,
       channels: [
         {
           channel: 'email',
@@ -179,6 +282,7 @@ describe('notification preferences store', () => {
     'preserves a legacy icon %j as an extra channel field',
     (icon) => {
       const parsed = notificationPreferencesSectionSchema.parse({
+        userId: 1,
         channels: [
           {
             channel: 'email',
@@ -198,6 +302,7 @@ describe('notification preferences store', () => {
   it('rejects non-string non-null address metadata', () => {
     expect(
       notificationPreferencesSectionSchema.safeParse({
+        userId: 1,
         channels: [
           {
             channel: 'email',
@@ -215,6 +320,7 @@ describe('notification preferences store', () => {
   it('preserves metadata through section application and changed-map updates', () => {
     const store = createHilosNotificationPreferencesStore()
     const section = notificationPreferencesSectionSchema.parse({
+      userId: 1,
       channels: [
         {
           channel: 'email',
@@ -243,6 +349,7 @@ describe('notification preferences store', () => {
 
   it('parses a channel row carrying frontend opt-in config', () => {
     const parsed = notificationPreferencesSectionSchema.parse({
+      userId: 1,
       channels: [
         {
           channel: 'push',
@@ -261,35 +368,25 @@ describe('notification preferences store', () => {
 
 describe('notification preferences page binding', () => {
   it('binds the profile notifications response from its wire contract', async () => {
-    function assertPage(text: string, address: string | null) {
+    function assertPage(text: string, userId: number, address: string | null) {
       const socket = new Socket()
-      const { connection, actions } = createHilosConnection({
-        url: 'ws://test/ws',
-        webSocketFactory: () => socket,
-      })
-      const scopes = new ScopeManager()
-      const pages = bindPageScope(connection, scopes)
-      const head = createHilosProfileHeadStore({ connection, scopes, actions })
+      const binding = bindPreferencesPage(() => socket)
+      const { scopes, store, session, snapshot, stop } = binding
+      const head = createHilosProfileHeadStore(binding)
       const photoSection = scopes.pageDataSignal('profilePhoto')
       const secondFactorSection = scopes.pageDataSignal(
         PROFILE_SECOND_FACTOR_SECTION,
-      )
-      const store = createHilosNotificationPreferencesStore()
-      const stop = startHilosNotificationPreferences(
-        { connection, scopes },
-        store,
       )
       const addressSection = hilosNotificationAddressSection(scopes)
       const identity = pageIdentity(scopes)
       const page = HilosPages.PROFILE_NOTIFICATIONS
 
       try {
-        connection.connect()
         socket.emit('open')
-        pages.releaseOnSession()
-        pages.subscribe(page)
+        session(socket, userId)
         socket.emit('message', { data: text })
 
+        expect(snapshot.get()?.userId).toBe(userId)
         expect(scopes.page()?.key).toBe(page)
         expect(photoSection.get()).toBe(false)
         expect(head.photoEnabled.get()).toBe(false)
@@ -343,37 +440,26 @@ describe('notification preferences page binding', () => {
         })
       } finally {
         stop()
-        pages.unsubscribe()
-        connection.close()
       }
     }
 
     await readWireContract('page/hilos_profile_notifications.json').prove({
-      'with-email': ({ text }) => assertPage(text, 'person@example.test'),
-      'without-email': ({ text }) => assertPage(text, null),
+      'with-email': ({ text }) => assertPage(text, 1, 'person@example.test'),
+      'without-email': ({ text }) => assertPage(text, 2, null),
     })
   })
 
   it('delivers both changed channel maps from their wire contract', async () => {
     const socket = new Socket()
-    const { connection } = createHilosConnection({
-      url: 'ws://test/ws',
-      webSocketFactory: () => socket,
-    })
-    const scopes = new ScopeManager()
-    const page = scopes.openPage(HilosPages.PROFILE_NOTIFICATIONS)
-    page.data.set(PROFILE_NOTIFICATION_PREFERENCES_SECTION, sampleSection())
-    const store = createHilosNotificationPreferencesStore()
-    const stop = startHilosNotificationPreferences(
-      { connection, scopes },
-      store,
+    const { connection, store, session, answer, stop } = bindPreferencesPage(
+      () => socket,
     )
     const received = vi.fn()
-    connection.on('projectSignal', received)
-    connection.connect()
-    socket.emit('open')
-
     try {
+      socket.emit('open')
+      session(socket, 1)
+      answer(socket, 1, sampleSection())
+      connection.on('projectSignal', received)
       await readWireContract(
         'frame/notification_preferences_changed.json',
       ).prove({
@@ -390,10 +476,10 @@ describe('notification preferences page binding', () => {
           expect(store.pending.get().has('email')).toBe(false)
         },
         'no-addresses': ({ text }) => {
-          received.mockClear()
           const section = sampleSection()
           section.channels[0].hasAddress = false
-          page.data.set(PROFILE_NOTIFICATION_PREFERENCES_SECTION, section)
+          answer(socket, 1, section)
+          received.mockClear()
           store.markPending('email')
           socket.emit('message', { data: text })
           expect(received).toHaveBeenCalledExactlyOnceWith(
@@ -408,9 +494,228 @@ describe('notification preferences page binding', () => {
       })
     } finally {
       stop()
-      connection.close()
     }
   })
+
+  it('mounts after both profile keys arrived and waits for a fresh section on return', () => {
+    const socket = new Socket()
+    const binding = bindPreferencesPage(() => socket)
+    const { scopes, store, session, answer, stopPreferences, stop } = binding
+    stopPreferences()
+    const section = sampleSection(2)
+    section.channels[0].address = 'second@example.test'
+
+    try {
+      socket.emit('open')
+      session(socket, 1)
+      answer(socket, 1, sampleSection())
+      session(socket, 2)
+      answer(socket, 2)
+      answer(socket, 2, section)
+      expect(
+        scopes.pageListSignal(HILOS_PROFILE_IDENTITIES_LIST).get(),
+      ).toHaveLength(2)
+
+      const unmount = startHilosNotificationPreferences(binding, store)
+      try {
+        expect(store.channels.get()).toEqual(section.channels)
+        session(socket, 1)
+        expect(store.channels.get()).toEqual([])
+        session(socket, 2)
+        expect(store.channels.get()).toEqual([])
+        answer(socket, 2)
+        expect(store.channels.get()).toEqual([])
+        answer(socket, 2, section)
+        expect(store.channels.get()).toEqual(section.channels)
+      } finally {
+        unmount()
+      }
+    } finally {
+      stop()
+    }
+  })
+
+  it('retires the section through account changes without a mounted reader', () => {
+    const socket = new Socket()
+    const binding = bindPreferencesPage(() => socket)
+    const { session, answer, snapshot, store, stopPreferences, stop } = binding
+    try {
+      socket.emit('open')
+      session(socket, 1)
+      answer(socket, 1, sampleSection())
+      expect(snapshot.get()).toEqual(sampleSection())
+      stopPreferences()
+      session(socket, 2)
+      session(socket, 1)
+      const unmount = startHilosNotificationPreferences(binding, store)
+      try {
+        expect(snapshot.get()).toBeNull()
+        expect(store.channels.get()).toEqual([])
+        answer(socket, 1, sampleSection())
+        expect(store.channels.get()).toEqual(sampleSection().channels)
+        socket.push(SIGNAL_HANDSHAKE_RESPONSE, {
+          data: { accessLossReason: null, accountStanding: null },
+          entities: { currentUser: null },
+        })
+        expect(snapshot.get()).toBeNull()
+        expect(store.channels.get()).toEqual([])
+        session(socket, 1)
+        expect(snapshot.get()).toBeNull()
+      } finally {
+        unmount()
+      }
+    } finally {
+      stop()
+    }
+  })
+
+  it('keeps an email toggle pending across a full response for the same subscription', () => {
+    const socket = new Socket()
+    const { store, session, answer, stop } = bindPreferencesPage(() => socket)
+    const section = sampleSection()
+    const email = section.channels[0]
+    email.address = 'person@example.test'
+
+    try {
+      socket.emit('open')
+      session(socket, 1)
+      answer(socket, 1, section)
+      expect(store.channels.get()[0].address).toBe('person@example.test')
+
+      store.markPending('email')
+      session(socket, 1)
+      answer(socket, 1)
+      socket.push(SIGNAL_TYPE_ACTION_SUCCESS, {
+        action: NOTIFICATION_ACTION_CHANNEL_SET,
+      })
+      expect(store.pending.get().has('email')).toBe(true)
+      email.address = 'new@example.test'
+      email.allowed = false
+      section.channels[1].hasAddress = true
+      section.mandatoryNote = false
+      answer(socket, 1, section)
+
+      expect(store.channels.get()).toEqual(section.channels)
+      expect(store.mandatoryNote.get()).toBe(false)
+      expect(store.pending.get().has('email')).toBe(true)
+
+      socket.push(NOTIFICATION_SIGNAL_PREFERENCES_CHANGED, {
+        channels: { email: true },
+      })
+      expect(store.channels.get()[0]).toEqual({ ...email, allowed: true })
+      expect(store.pending.get().has('email')).toBe(false)
+    } finally {
+      stop()
+    }
+  })
+
+  it('settles an unanswered toggle when the same page is subscribed on a new socket', () => {
+    vi.useFakeTimers()
+    const first = new Socket()
+    const second = new Socket()
+    const createSocket = vi
+      .fn()
+      .mockReturnValueOnce(first)
+      .mockReturnValueOnce(second)
+    const { connection, scopes, store, session, answer, snapshot, stop } =
+      bindPreferencesPage(createSocket)
+
+    try {
+      first.emit('open')
+      session(first, 1)
+      expect(first.send).toHaveBeenCalledExactlyOnceWith(
+        expect.stringContaining(SIGNAL_TYPE_PAGE_SUBSCRIBE),
+      )
+      const section = sampleSection()
+      answer(first, 1, section)
+      const scope = scopes.page()
+      store.markPending('email')
+
+      first.emit('close')
+      expect(connection.state).toBe('reconnecting')
+      expect(store.pending.get().size).toBe(0)
+      expect(store.channels.get()).toEqual([])
+      expect(snapshot.get()).toBeNull()
+      vi.advanceTimersByTime(DEFAULT_RECONNECT_OPTIONS.baseDelayMs)
+      expect(createSocket).toHaveBeenCalledTimes(2)
+      second.emit('open')
+      expect(connection.state).toBe('connected')
+      expect(second.send).not.toHaveBeenCalled()
+      session(second, 1)
+      expect(store.channels.get()).toEqual([])
+      expect(snapshot.get()).toBeNull()
+      expect(second.send).toHaveBeenCalledExactlyOnceWith(
+        expect.stringContaining(SIGNAL_TYPE_PAGE_SUBSCRIBE),
+      )
+      section.channels[0].allowed = false
+      section.channels[0].address = 'restored@example.test'
+      section.mandatoryNote = false
+      answer(second, 1, section)
+
+      expect(scopes.page()).toBe(scope)
+      expect(store.channels.get()).toEqual(section.channels)
+      expect(store.mandatoryNote.get()).toBe(false)
+      expect(store.pending.get().has('email')).toBe(false)
+    } finally {
+      stop()
+      vi.useRealTimers()
+    }
+  })
+
+  it.each(['before', 'after'] as const)(
+    'settles the previous account toggle when the session answer arrives %s the page response',
+    (order) => {
+      const socket = new Socket()
+      const { scopes, store, session, answer, snapshot, stop } =
+        bindPreferencesPage(() => socket)
+
+      try {
+        socket.emit('open')
+        session(socket, 1)
+        const section = sampleSection()
+        answer(socket, 1, section)
+        expect(store.channels.get()).toEqual(section.channels)
+        const scope = scopes.page()
+        store.markPending('email')
+
+        section.userId = 2
+        section.channels[0].address = 'another@example.test'
+        section.channels[0].allowed = false
+        section.mandatoryNote = false
+        if (order === 'before') {
+          session(socket, 2)
+          expect(
+            store.channels
+              .get()
+              .some(
+                (row) =>
+                  row.hasAddress && !store.pending.get().has(row.channel),
+              ),
+          ).toBe(false)
+          answer(socket, 2)
+          socket.push(SIGNAL_TYPE_ACTION_SUCCESS, {
+            action: NOTIFICATION_ACTION_CHANNEL_SET,
+          })
+          expect(snapshot.get()).toBeNull()
+          expect(store.channels.get()).toEqual([])
+        }
+        answer(socket, 2, section)
+        if (order === 'after') {
+          expect(snapshot.get()).toBeNull()
+          expect(store.channels.get()).toEqual([])
+          session(socket, 2)
+        }
+
+        expect(scopes.page()).toBe(scope)
+        expect(snapshot.get()).toEqual(section)
+        expect(store.channels.get()).toEqual(section.channels)
+        expect(store.mandatoryNote.get()).toBe(false)
+        expect(store.pending.get().has('email')).toBe(false)
+      } finally {
+        stop()
+      }
+    },
+  )
 
   it.each([
     { channels: [false] },
@@ -438,85 +743,212 @@ describe('notification preferences page binding', () => {
     }
   })
 
-  it('takes the initial section, follows changes and stops cleanly', () => {
-    const listeners = new Set<(signal: ProjectSignal) => void>()
-    const scopes = new ScopeManager()
-    const page = scopes.openPage('hilos_profile_notifications')
-    page.data.set('notificationPreferences', sampleSection())
-    const store = createHilosNotificationPreferencesStore()
-    const stop = startHilosNotificationPreferences(
-      {
-        scopes,
-        connection: {
-          on: (_: string, handler: (signal: ProjectSignal) => void) => {
-            listeners.add(handler)
-            return () => listeners.delete(handler)
-          },
-        } as unknown as HilosConnection,
-      },
-      store,
-    )
-    expect(describeHilosNotificationChannels(store.channels.get())).toBe(
-      'Email is on',
-    )
-    for (const handler of listeners)
-      handler({
-        kind: 'project',
-        type: 'notification_preferences_changed',
-        data: { channels: { email: false } },
-      } as ProjectSignal)
-    expect(describeHilosNotificationChannels(store.channels.get())).toBe(
-      'All channels are off',
-    )
-    page.data.set('notificationPreferences', sampleSection())
-    expect(store.channels.get()[0].allowed).toBe(true)
-    stop()
-    expect(listeners.size).toBe(0)
-    expect(store.channels.get()).toEqual([])
-    page.data.set('notificationPreferences', sampleSection())
-    expect(store.channels.get()).toEqual([])
+  it('keeps the accepted snapshot for another mount and releases the previous listeners', () => {
+    const socket = new Socket()
+    const binding = bindPreferencesPage(() => socket)
+    const { store, answer, session, stop, stopPreferences, snapshot } = binding
+    try {
+      socket.emit('open')
+      session(socket, 1)
+      const section = sampleSection()
+      answer(socket, 1, section)
+      expect(describeHilosNotificationChannels(store.channels.get())).toBe(
+        'Email is on',
+      )
+      socket.push(NOTIFICATION_SIGNAL_PREFERENCES_CHANGED, {
+        channels: { email: false },
+      })
+      expect(describeHilosNotificationChannels(store.channels.get())).toBe(
+        'All channels are off',
+      )
+      section.channels[0].address = 'new@example.test'
+      answer(socket, 1, section)
+      expect(store.channels.get()).toEqual(section.channels)
+      store.markPending('email')
+      stopPreferences()
+      expect(store.channels.get()).toEqual([])
+      expect(store.pending.get().size).toBe(0)
+      expect(snapshot.get()).toEqual(section)
+
+      const remounted = createHilosNotificationPreferencesStore()
+      remounted.markPending('email')
+      const unmount = startHilosNotificationPreferences(binding, remounted)
+      try {
+        expect(remounted.channels.get()).toEqual(section.channels)
+        expect(remounted.pending.get().size).toBe(0)
+        store.markPending('email')
+        socket.push(NOTIFICATION_SIGNAL_PREFERENCES_CHANGED, {
+          channels: { email: false },
+        })
+        expect(remounted.channels.get()[0].allowed).toBe(false)
+        expect(store.pending.get().has('email')).toBe(true)
+        answer(socket, 1, section)
+        expect(store.channels.get()).toEqual([])
+        expect(remounted.channels.get()).toEqual(section.channels)
+      } finally {
+        unmount()
+      }
+    } finally {
+      stop()
+    }
   })
 
-  it('applies updated metadata from the existing page data binding', () => {
-    const listeners = new Set<(signal: ProjectSignal) => void>()
-    const scopes = new ScopeManager()
-    const page = scopes.openPage('hilos_profile_notifications')
-    const store = createHilosNotificationPreferencesStore()
-    const stop = startHilosNotificationPreferences(
-      {
-        scopes,
-        connection: {
-          on: (_: string, handler: (signal: ProjectSignal) => void) => {
-            listeners.add(handler)
-            return () => listeners.delete(handler)
+  it('publishes only a section applied by the active page binding', () => {
+    const socket = new Socket()
+    const { connection, scopes, session, answer, snapshot, stop } =
+      bindPreferencesPage(() => socket)
+    const page = HilosPages.PROFILE_NOTIFICATIONS
+    try {
+      socket.emit('open')
+      session(socket, 1)
+      answer(socket, 1, sampleSection())
+      expect(snapshot.get()).toEqual(sampleSection())
+
+      let omit = true
+      const replacement = bindPageScope(connection, scopes, {
+        pageResponseMatchers: new Map([
+          [
+            page,
+            () =>
+              omit
+                ? { omitData: [PROFILE_NOTIFICATION_PREFERENCES_SECTION] }
+                : true,
+          ],
+        ]),
+      })
+      try {
+        expect(snapshot.get()).toBeNull()
+        replacement.subscribe(page)
+        answer(socket, 1, sampleSection())
+        expect(snapshot.get()).toBeNull()
+        omit = false
+        answer(socket, 1, sampleSection())
+        expect(snapshot.get()).toEqual(sampleSection())
+        socket.push(SIGNAL_TYPE_PAGE_RESPONSE, {
+          page,
+          payload: {
+            data: {
+              [PROFILE_NOTIFICATION_PREFERENCES_SECTION]: {
+                channels: [],
+                mandatoryNote: false,
+              },
+            },
           },
-        } as unknown as HilosConnection,
-      },
-      store,
-    )
-
-    page.data.set('notificationPreferences', {
-      channels: [
-        {
-          channel: 'email',
-          label: 'Email',
-          allowed: true,
-          hasAddress: true,
-          address: 'new@example.test',
-        },
-      ],
-      mandatoryNote: false,
-    })
-
-    expect(store.channels.get()[0]).toEqual({
-      channel: 'email',
-      label: 'Email',
-      allowed: true,
-      hasAddress: true,
-      address: 'new@example.test',
-    })
-    stop()
+        })
+        expect(snapshot.get()).toBeNull()
+      } finally {
+        replacement.unsubscribe()
+      }
+    } finally {
+      stop()
+    }
   })
+
+  it('distinguishes no answer, a push channel, an empty section and a refused page', () => {
+    const socket = new Socket()
+    const { pages, snapshot, store, session, answer, stop } =
+      bindPreferencesPage(() => socket)
+    const page = HilosPages.PROFILE_NOTIFICATIONS
+    try {
+      socket.emit('open')
+      session(socket, 1)
+      answer(socket, 1)
+      expect(snapshot.get()).toBeNull()
+      const section = sampleSection()
+      section.channels.push({
+        channel: 'push',
+        label: 'Push',
+        allowed: true,
+        hasAddress: true,
+        config: { vapid_public: 'public' },
+      })
+      answer(socket, 1, section)
+      expect(profilePushChannel(snapshot.get()!.channels)?.vapidPublicKey).toBe(
+        'public',
+      )
+      store.markPending('email')
+      pages.subscribe(page)
+      expect(snapshot.get()).toBeNull()
+      expect(store.channels.get()).toEqual([])
+      expect(store.pending.get().size).toBe(0)
+      expect(store.mandatoryNote.get()).toBe(false)
+      const empty = { userId: 1, channels: [], mandatoryNote: false }
+      answer(socket, 1, empty)
+      expect(snapshot.get()).toEqual(empty)
+      expect(profilePushChannel(snapshot.get()!.channels)).toBeNull()
+      answer(socket, 1, sampleSection())
+      expect(store.channels.get()).toEqual(sampleSection().channels)
+      store.markPending('email')
+      socket.push(SIGNAL_TYPE_PAGE_SUBSCRIPTION_ERROR, {
+        page,
+        httpCode: 403,
+        errorCode: 'denied',
+        title: 'Forbidden',
+        message: 'Access denied',
+      })
+      expect(snapshot.get()).toBeNull()
+      expect(store.channels.get()).toEqual([])
+      expect(store.pending.get().size).toBe(0)
+      answer(socket, 1)
+      expect(snapshot.get()).toBeNull()
+      answer(socket, 1, section)
+      expect(snapshot.get()).toEqual(section)
+      store.markPending('email')
+      pages.unsubscribe()
+      expect(snapshot.get()).toBeNull()
+      expect(store.channels.get()).toEqual([])
+      expect(store.pending.get().size).toBe(0)
+      expect(store.mandatoryNote.get()).toBe(false)
+    } finally {
+      stop()
+    }
+  })
+
+  it('ends a pending toggle on rotation even while the socket waits for an action reply', () => {
+    const first = new Socket()
+    const second = new Socket()
+    const { connection, snapshot, store, session, answer, stop } =
+      bindPreferencesPage(
+        vi.fn().mockReturnValueOnce(first).mockReturnValueOnce(second),
+      )
+    try {
+      first.emit('open')
+      first.push(SIGNAL_TYPE_HANDSHAKE, {
+        build: 'dev',
+        sessionCookieName: 'session',
+      })
+      session(first, 1)
+      answer(first, 1, sampleSection())
+      store.markPending('email')
+      connection.sendAction(
+        NOTIFICATION_ACTION_CHANNEL_SET,
+        { channel: 'email', enabled: false },
+        'toggle',
+      )
+      first.push(SIGNAL_TYPE_SESSION_ROTATE, {
+        ticket: 'a1b2c3d4e5f60718293a4b5c6d7e8f90',
+      })
+      expect(connection.state).toBe('connected')
+      expect(store.pending.get().size).toBe(0)
+      first.emit('message', {
+        data: JSON.stringify({
+          type: SIGNAL_TYPE_ACTION_SUCCESS,
+          data: { action: NOTIFICATION_ACTION_CHANNEL_SET },
+          requestId: 'toggle',
+          outcome: 'success',
+        }),
+      })
+      expect(snapshot.get()).toBeNull()
+      second.emit('open')
+      session(second, 1)
+      expect(snapshot.get()).toBeNull()
+      answer(second, 1, sampleSection())
+      expect(snapshot.get()).toEqual(sampleSection())
+    } finally {
+      stop()
+    }
+  })
+
   it('joins the enabled channel labels and excludes channels with no address', () => {
     expect(
       describeHilosNotificationChannels([

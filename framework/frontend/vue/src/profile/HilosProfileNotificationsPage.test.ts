@@ -1,45 +1,107 @@
 import {
-  ActionLifecycle,
+  HILOS_PROFILE_IDENTITIES_LIST,
+  HilosPages,
+  SIGNAL_HANDSHAKE_RESPONSE,
+  SIGNAL_TYPE_PAGE_RESPONSE,
+  bindPageScope,
+  bindPageTurn,
+  bindSessionScope,
+  createHilosConnection,
   createSignal,
   ScopeManager,
   hilosNotificationPreferences,
-  type HilosConnection,
   type HilosRouter,
 } from '@hilos/core/base'
 import { flushPromises, mount } from '@vue/test-utils'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, onTestFinished } from 'vitest'
+import { markRaw } from 'vue'
+import { Socket } from '../../../core/test/status/fixtures.js'
 import { hilosRouterKey } from '../hilosRouterKey.js'
 import { profileSectionFixture } from '../../../core/test/profile/profileSectionFixture.js'
 import HilosProfileNotificationsPage from './HilosProfileNotificationsPage.vue'
 
-const actions = new ActionLifecycle({
-  sendAction: () => true,
-  on: () => () => {},
-})
+function openNotifications(
+  mandatoryNote: boolean,
+  includeAddressSection = false,
+) {
+  const socket = new Socket()
+  const { connection, actions, actionErrors } = createHilosConnection({
+    url: 'ws://test/ws',
+    webSocketFactory: () => socket,
+  })
+  const userId = 1
+  const scopes = new ScopeManager()
+  bindSessionScope(connection, scopes)
+  const pages = bindPageScope(connection, scopes)
+  const stopTurns = bindPageTurn(
+    { onLeave: () => () => {} } as unknown as HilosRouter,
+    scopes,
+    connection,
+  )
+  const stopSession = connection.on('projectSignal', (signal) => {
+    if (signal.type === SIGNAL_HANDSHAKE_RESPONSE) pages.releaseOnSession()
+  })
+  onTestFinished(() => {
+    stopSession()
+    stopTurns()
+    actionErrors.dispose()
+    pages.unsubscribe()
+    connection.close()
+  })
+  connection.connect()
+  pages.subscribe(HilosPages.PROFILE_NOTIFICATIONS)
+  socket.emit('open')
+  socket.push(SIGNAL_HANDSHAKE_RESPONSE, {
+    data: { accessLossReason: null, accountStanding: null },
+    entities: { currentUser: { id: userId, name: 'Ann Lee' } },
+  })
+  socket.push(SIGNAL_TYPE_PAGE_RESPONSE, {
+    page: HilosPages.PROFILE_NOTIFICATIONS,
+    payload: {
+      data: {
+        notificationPreferences: {
+          userId,
+          channels: [
+            {
+              channel: 'email',
+              label: 'Email',
+              allowed: true,
+              hasAddress: false,
+            },
+          ],
+          mandatoryNote,
+        },
+        addressSection: includeAddressSection
+          ? {
+              page: HilosPages.PROFILE_SIGN_IN,
+              label: 'Ways to sign in',
+              lead: '',
+            }
+          : null,
+      },
+      lists: {
+        [HILOS_PROFILE_IDENTITIES_LIST]: {
+          items: [{ itemKey: userId, slots: {} }],
+        },
+      },
+    },
+  })
+  // Keep the scope identity shared by the wire binding and the mounted view.
+  return markRaw({ connection, scopes, actions })
+}
 
 describe('profile notifications page', () => {
   it('renders channels from the subscription and releases them on unmount', async () => {
-    const scopes = new ScopeManager()
-    scopes
-      .openPage('hilos_profile_notifications')
-      .data.set('notificationPreferences', {
-        channels: [
-          {
-            channel: 'email',
-            label: 'Email',
-            allowed: true,
-            hasAddress: false,
-          },
-        ],
-        mandatoryNote: true,
-      })
-    const connection = { on: () => () => {} } as unknown as HilosConnection
+    const context = openNotifications(true)
     const wrapper = mount(HilosProfileNotificationsPage, {
-      props: { context: { connection, scopes, actions } },
+      props: { context },
       global: {
         provide: {
           [hilosRouterKey as symbol]: {
-            ...profileSectionFixture(scopes, 'hilos_profile_notifications'),
+            ...profileSectionFixture(
+              context.scopes,
+              HilosPages.PROFILE_NOTIFICATIONS,
+            ),
             resolvePath: () => undefined,
           },
         },
@@ -58,29 +120,19 @@ describe('profile notifications page', () => {
   })
 
   it('links the no-address hint to the section the answer names, through the router', async () => {
-    const scopes = new ScopeManager()
-    const page = scopes.openPage('hilos_profile_notifications')
-    page.data.set('notificationPreferences', {
-      channels: [
-        { channel: 'email', label: 'Email', allowed: true, hasAddress: false },
-      ],
-      mandatoryNote: false,
-    })
-    page.data.set('addressSection', {
-      page: 'hilos_profile_sign_in',
-      label: 'Ways to sign in',
-      lead: '',
-    })
-    const connection = { on: () => () => {} } as unknown as HilosConnection
+    const context = openNotifications(false, true)
     const router = {
-      ...profileSectionFixture(scopes, 'hilos_profile_notifications'),
+      ...profileSectionFixture(
+        context.scopes,
+        HilosPages.PROFILE_NOTIFICATIONS,
+      ),
       currentPath: createSignal('/profile/notifications'),
       resolvePath: (key: string) =>
-        key === 'hilos_profile_sign_in' ? '/profile/sign-in' : undefined,
+        key === HilosPages.PROFILE_SIGN_IN ? '/profile/sign-in' : undefined,
       navigate: () => {},
     } as unknown as HilosRouter
     const linked = mount(HilosProfileNotificationsPage, {
-      props: { context: { connection, scopes, actions } },
+      props: { context },
       global: {
         provide: { [hilosRouterKey as symbol]: router },
       },
@@ -94,11 +146,11 @@ describe('profile notifications page', () => {
     linked.unmount()
 
     const plain = mount(HilosProfileNotificationsPage, {
-      props: { context: { connection, scopes, actions } },
+      props: { context },
       global: {
         provide: {
           [hilosRouterKey as symbol]: {
-            ...profileSectionFixture(scopes, 'hilos_profile_notifications'),
+            ...router,
             resolvePath: () => undefined,
           },
         },

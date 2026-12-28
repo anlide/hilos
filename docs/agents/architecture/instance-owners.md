@@ -153,7 +153,7 @@ declaration; the two shapes, the reason and the price of each are in
 The person's agent declares the index, idle window, row claim and child-set
 claims (HIL-630), and takes the frames of the edits that have moved to it
 (HIL-1404). The shop's `CheckoutPage` and chat's profile
-[Overview, Ways to sign in, Security, Sessions, Agreements, Revision history and Your data](#what-a-subscription-reads)
+[Overview, Ways to sign in, Notifications, Security, Sessions, Agreements, Revision history and Your data](#what-a-subscription-reads)
 address the person's agent.
 Every other registered profile page still goes to its project's shared agent.
 
@@ -410,10 +410,11 @@ account and one whose erasure has begun are refused in the same words as an edit
 
 ### What a subscription reads
 
-The person's own agent serves chat's Overview, Ways to sign in, Security,
-Sessions, Agreements, Revision history and Your data. The shared agents of the
-demos serve the remaining registered profile pages. A section moves to the
-person's agent by naming `PERSON_SUBSCRIPTION_AGENT_TYPE` and
+The person's own agent serves chat's Overview, Ways to sign in, Notifications,
+Security, Sessions, Agreements, Revision history and Your data. The shared agents of
+the demos serve the remaining registered profile pages. A section moves to
+the person's agent by naming
+`PERSON_SUBSCRIPTION_AGENT_TYPE` and
 `PERSON_SUBSCRIPTION_AGENT_INDEX` as its own `SUBSCRIPTION_AGENT_TYPE` and
 `SUBSCRIPTION_AGENT_INDEX`: the address is the person behind the connection,
 and the users library refuses a guest. Such a section answers 409 at any other
@@ -523,6 +524,29 @@ the exact current page opening and the live membership and generation
   row, as well as a clear or a fact without a named owner. The worker applies
   any acceptance-memory invalidation before `BrowserContext::resendPageWhole()`
   produces one complete `page_response` per affected active subscription in the flush.
+- On a Notifications page the person's agent serves, the first answer and each
+  full resend take notification preferences and addresses from that person's
+  memory. The projector builds the available channels and their settings.
+  `AbstractHilosProfileNotificationsPage::addressSectionCard()` supplies the
+  sign-in link when the project serves that section. Chat's browser context
+  re-sends the complete page for committed identity creation, deletion or
+  transfer, changes to identity type, verification or identifier, and
+  push-subscription creation, deletion or transfer or a change to `goneAt`.
+  It matches the row and previous row to the current subscription's person
+  with `UserProfileMemory::peopleNamed()` (`user_id` or `userId`). Both named owners
+  qualify on a transfer. For an update that omits ownership fields, the context
+  reads the owner by primary key in the typed identity or push-subscription
+  collection. A loaded row answers in memory, and a cold key can load one row
+  to determine the recipients. A fact with known owners refreshes their
+  subscriptions only. A clear or a fact whose owner cannot be resolved,
+  including a missing row or unavailable collection, can refresh each current
+  subscription from its own serving agent. A storage error in the lookup
+  follows the page fan-out failure and recovery path. The saved
+  `profile_notification_channel_set` action stays at the notification library,
+  which forwards the write to the person's agent. The agent writes the
+  preference and sends the existing `notification_preferences_changed` channel
+  map to the person's group. The map updates the channel switches. A full
+  answer projects the preferences again from memory.
 
 Changing a read source does not reroute a page. The last column says what each
 chat subscription takes from the person's agent and names its leaf. See
@@ -535,7 +559,7 @@ chat subscription takes from the person's agent and names its leaf. See
 | Ways to sign in | Common `profileIdentities` list, project providers; in chat the list takes identities and credentials from the person's agent | List follows identity and credential changes, including labels | Sign-in methods and passkeys from memory (built, HIL-2702). |
 | Security | Common `secondFactor` snapshot; in chat it comes from the memory of the person's agent | `SecondFactorGroup` (bound to the open profile page on the socket master in chat) | Common `secondFactor` state from memory without a second copy or moving `PROFILE_SECOND_FACTOR_*` commands, with page-scoped `SecondFactorGroup` membership in chat (built, HIL-2703). |
 | Sessions | Name where bound, DB sessions, RT tabs, current session by connection; in chat the name comes from the memory of the person's agent while DB sessions and RT tabs stay with their sources | `selfConnection` and DB/RT changes to `profileSessions` | Name from memory alongside common section state, keeping DB session and RT tab sources intact (built, HIL-2704). |
-| Notifications | DB preferences and addresses, project channels, settings and optional sign-in link | `address` and `hasAddress` in the section snapshot; `allowed` updates through the per-person preference map and `NotificationGroup` | Read preferences and addresses from memory, checking channel availability and the link against the project. Refresh an open section's displayed address and `hasAddress` after a confirmed address change in another tab (not in the code yet — HIL-2705). |
+| Notifications | Preferences and addresses from the person's memory in chat. The projector checks available channels and settings, and the page supplies the optional sign-in link from the project catalog | The existing `notification_preferences_changed` group signal updates channel switches. A committed identity or push-subscription fact affecting the open subscription causes a full `page_response` rebuild from memory and project state | Preferences and addresses from the person's agent. The notification library forwards `profile_notification_channel_set` to that agent, which writes the preference and sends the per-person channel map. |
 | Devices | DB push subscriptions including expired rows, notification channel state | `profileDevices` list changes and `NotificationGroup` preference updates | Read personal subscriptions from memory alongside channel state (not in the code yet — HIL-2706). |
 | Agreements | DB acceptances, catalog and date at reply time; in chat the acceptances come from the memory of the person's agent | `LegalAgreementsGroup` updates state, and a change of held or current revision triggers a full refresh of state and texts together; in chat the page leaves `LegalAgreementsGroup` unjoined and re-sends the complete `page_response` on committed `legalAcceptances` DB-sync facts | Apply the current catalog and date to acceptances in memory, with complete page resends on acceptance facts (built, HIL-2707). |
 | Revision history | Personal acceptance marks on shared published revisions. Chat reads the marks from the person's agent's memory. | Chat re-sends the complete `page_response` on acceptance facts. Shared-agent pages update marks through `LegalAgreementsGroup`. Text and comparison are on demand. | Read marks from memory against the shared history and re-send on acceptance facts (built, HIL-2708). |
@@ -569,7 +593,8 @@ from the previous opening independently of remote worker cleanup.
 Checking continued updates in an open profile
 during a move is (not in the code yet — HIL-2716). Chat's Overview (HIL-2701),
 Ways to sign in (HIL-2702), Security (HIL-2703), Sessions (HIL-2704),
-Agreements (HIL-2707), Revision history (HIL-2708) and Your data (HIL-2709)
+Notifications (HIL-2705), Agreements (HIL-2707), Revision history (HIL-2708)
+and Your data (HIL-2709)
 use this subscription route. An indexed page action needs a live subscription
 to that page. In chat, `hilos_link_oauth_start` uses that subscription to
 reach the agent serving Ways to sign in. The revision text and comparison

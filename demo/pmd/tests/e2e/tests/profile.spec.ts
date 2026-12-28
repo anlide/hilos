@@ -1,5 +1,17 @@
-import type { Page } from '@playwright/test'
+import type { Page, WebSocketRoute } from '@playwright/test'
 import { test, expect } from '../test.js'
+import { HilosPages } from '../../../../../framework/frontend/core/src/routing/hilosPages.js'
+import { resolveHilosPath } from '../../../../../framework/frontend/core/src/routing/hilosAdmin.js'
+import {
+  SIGNAL_HANDSHAKE_RESPONSE,
+  SIGNAL_TYPE_ACTION,
+  SIGNAL_TYPE_ACTION_SUCCESS,
+  SIGNAL_TYPE_PAGE_RESPONSE,
+  SIGNAL_TYPE_SIGNAL_BATCH,
+} from '../../../../../framework/frontend/core/src/protocol/constants.js'
+import { PUSH_ACTION_SUBSCRIBE } from '../../../../../framework/frontend/core/src/notifications/pushSubscription.js'
+import { isApplicationSocket } from '../../../../../framework/frontend/e2e/socket.js'
+import { createStandCommandChannel } from '../../../../../framework/frontend/scripts/standCommand.mjs'
 import {
   PASSWORD,
   clickSubmit,
@@ -7,6 +19,14 @@ import {
   gotoPage,
   expectPageReady,
   createTestUser,
+  createSocketFrameReader,
+  deliveryObject as object,
+  expectDocumentUnchanged,
+  grantAdminToSelf,
+  holdPageReply,
+  markDocument,
+  sessionToken,
+  type SocketFrame,
 } from '../../../../../framework/frontend/e2e/index.js'
 
 import {
@@ -116,6 +136,246 @@ test('navigates the named profile and its native sections without reloading', as
     await expect(page.getByRole('heading', { level: 1 })).toHaveText(name)
   })
 })
+
+// PMD registers email only. Populate durable devices through the normal global
+// subscribe action on a setup tab of each account, without changing its channels.
+async function registerDevice(page: Page, endpoint: string, userAgent: string) {
+  const requestId = 'register-device'
+  let reply: unknown
+  let server: WebSocketRoute | undefined
+  await page.routeWebSocket(isApplicationSocket, (client) => {
+    server = client.connectToServer()
+    const read = createSocketFrameReader(1)
+    server.onMessage((message) => {
+      client.send(message)
+      for (const { wire } of read(message)) {
+        const frame = object(wire)
+        if (frame.requestId === requestId) reply = frame
+      }
+    })
+  })
+  await gotoPage(expect, page, '/')
+  if (!server) throw new Error('Missing device registration socket')
+  server.send(
+    JSON.stringify({
+      type: SIGNAL_TYPE_ACTION,
+      action: PUSH_ACTION_SUBSCRIBE,
+      requestId,
+      data: { endpoint, userAgent, p256dh: 'p256dh-key', auth: 'auth-secret' },
+    }),
+  )
+  await expect
+    .poll(() => reply)
+    .toMatchObject({
+      type: SIGNAL_TYPE_ACTION_SUCCESS,
+      data: { action: PUSH_ACTION_SUBSCRIBE },
+    })
+}
+
+function sessionOwner({ wire }: SocketFrame) {
+  const frame = object(wire)
+  if (frame.type !== SIGNAL_HANDSHAKE_RESPONSE) return
+  return object(object(object(frame.data).entities).currentUser).id
+}
+
+function deviceSection({ wire }: SocketFrame) {
+  const frame = object(wire)
+  const data = object(frame.data)
+  if (
+    frame.type !== SIGNAL_TYPE_PAGE_RESPONSE ||
+    data.page !== HilosPages.PROFILE_DEVICES
+  )
+    return
+  return object(object(object(data.payload).data).notificationPreferences)
+}
+
+// Let a full Devices answer through while holding just the session of the
+// restored administrator, including when both travel in one physical batch.
+async function holdRestoredSession(page: Page, admin: number) {
+  const frames: SocketFrame[] = []
+  const forwarded: SocketFrame[] = []
+  let armed = false
+  let sockets = 0
+  const held: Array<() => void> = []
+  await page.routeWebSocket(isApplicationSocket, (client) => {
+    const server = client.connectToServer()
+    const read = createSocketFrameReader(++sockets)
+    const sent = createSocketFrameReader(sockets)
+    let closed = false
+    client.onClose((code, reason) => {
+      closed = true
+      void server.close({ code, reason })
+    })
+    function forward(message: string | Buffer) {
+      if (closed) return
+      client.send(message)
+      forwarded.push(...sent(message))
+    }
+    server.onMessage((message) => {
+      const decoded = read(message)
+      frames.push(...decoded)
+      const sessions = decoded.filter((frame) => sessionOwner(frame) === admin)
+      if (!armed || !sessions.length || typeof message !== 'string')
+        return forward(message)
+      const outer = object(JSON.parse(message))
+      const part = (items: SocketFrame[]) =>
+        outer.type === SIGNAL_TYPE_SIGNAL_BATCH
+          ? JSON.stringify({
+              ...outer,
+              data: {
+                ...object(outer.data),
+                frames: items.map(({ wire }) => wire),
+              },
+            })
+          : message
+      held.push(() => forward(part(sessions)))
+      const rest = decoded.filter((frame) => !sessions.includes(frame))
+      if (rest.length) forward(part(rest))
+    })
+  })
+  function release() {
+    armed = false
+    for (const send of held.splice(0)) send()
+  }
+  return {
+    frames,
+    forwarded,
+    arm() {
+      armed = true
+    },
+    release,
+    dispose: release,
+  }
+}
+
+for (const first of ['session', 'page'] as const) {
+  test(`Devices waits for its owner with the ${first} answer first`, async ({
+    page,
+    browser,
+    context,
+    baseURL,
+    ignoreHTTPSErrors,
+    timezoneId,
+  }) => {
+    const command = createStandCommandChannel({ timeoutMs: 5_000 })
+    const setup = await context.newPage()
+    const admin = await grantAdminToSelf(expect, setup)
+    const token = await sessionToken(setup)
+    const endpoint = `https://push.example.test/device/${admin}`
+    await registerDevice(setup, endpoint, 'Mozilla/5.0 (Linux) Firefox/130.0')
+    await setup.close()
+    const other = await browser.newContext({
+      baseURL,
+      ignoreHTTPSErrors,
+      timezoneId,
+    })
+    try {
+      const tab = await other.newPage()
+      const user = await createTestUser(expect, tab)
+      await registerDevice(
+        tab,
+        `https://push.example.test/device/${user.userId}`,
+        'Mozilla/5.0 (iPhone) Safari/605.1',
+      )
+      await command('impersonate:start', {
+        sessionToken: token,
+        targetUserId: user.userId,
+      })
+      // Supply the browser's local subscription on the self-signed stand.
+      // Permission and service-worker registration both require trusted TLS.
+      await page.addInitScript((endpoint) => {
+        Object.defineProperty(Notification, 'permission', { value: 'granted' })
+        Object.defineProperty(navigator.serviceWorker, 'register', {
+          value: async () => ({
+            pushManager: {
+              getSubscription: async () => ({ endpoint, getKey: () => null }),
+            },
+          }),
+        })
+      }, endpoint)
+      const gate =
+        first === 'session'
+          ? await holdPageReply(page, HilosPages.PROFILE_DEVICES, {
+              initiallyArmed: false,
+              passSession: true,
+            })
+          : await holdRestoredSession(page, admin)
+      try {
+        await gotoPage(
+          expect,
+          page,
+          resolveHilosPath(HilosPages.PROFILE_DEVICES),
+        )
+        const rows = page.getByTestId('profile-device-row')
+        const remove = page.getByTestId('profile-device-remove')
+        const confirm = page.getByTestId('profile-device-remove-confirm')
+        const push = page.getByTestId(
+          'hilos-notification-preference-toggle-push',
+        )
+        const banner = page.getByTestId('impersonation-banner')
+        await expect(banner).toBeVisible()
+        await expect(rows).toHaveCount(1)
+        await expect(rows).toContainText('Safari on iPhone')
+        await expect(remove).toBeEnabled()
+        await clickSubmit(expect, remove)
+        await expect(confirm).toBeEnabled()
+        await markDocument(page)
+        const initial = gate.forwarded.find(
+          (frame) => deviceSection(frame)?.userId === user.userId,
+        )
+        expect(initial).toBeDefined()
+        const onSocket = (frame: SocketFrame) =>
+          frame.socket === initial?.socket
+        const hasSession = (frames: SocketFrame[]) =>
+          frames.some(
+            (frame) => onSocket(frame) && sessionOwner(frame) === admin,
+          )
+        const hasPage = (frames: SocketFrame[]) =>
+          frames.some(
+            (frame) =>
+              onSocket(frame) && deviceSection(frame)?.userId === admin,
+          )
+        gate.arm()
+        await command('impersonate:stop', { sessionToken: token })
+        await expect
+          .poll(() => [hasSession(gate.frames), hasPage(gate.frames)])
+          .toEqual([true, true])
+        expect([hasSession(gate.forwarded), hasPage(gate.forwarded)]).toEqual([
+          first === 'session',
+          first === 'page',
+        ])
+        await expect(banner).toBeVisible({ visible: first === 'page' })
+        await expect(confirm).toHaveCount(0)
+        await expect(remove).toHaveCount(0)
+        await expect(push).toHaveCount(0)
+        await expect(rows).toHaveCount(0)
+        await expectDocumentUnchanged(expect, page)
+        gate.release()
+        expect([hasSession(gate.forwarded), hasPage(gate.forwarded)]).toEqual([
+          true,
+          true,
+        ])
+        await expect(banner).toBeHidden()
+        await expect(rows).toHaveCount(1)
+        await expect(rows).toContainText('Firefox on Linux')
+        await expect(rows.getByTestId('profile-device-this')).toBeVisible()
+        await expect(push).toHaveCount(0)
+        await expect(confirm).toHaveCount(0)
+        await expect(remove).toBeEnabled()
+        await clickSubmit(expect, remove)
+        await clickSubmit(expect, confirm)
+        await expect(confirm).toHaveCount(0)
+        await expect(rows).toHaveCount(0)
+        await expect(page.getByTestId('profile-devices')).toBeVisible()
+        await expectDocumentUnchanged(expect, page)
+      } finally {
+        gate.dispose()
+      }
+    } finally {
+      await other.close()
+    }
+  })
+}
 
 test('renames the current user through the edit modal', async ({ page }) => {
   await createTestUser(expect, page)

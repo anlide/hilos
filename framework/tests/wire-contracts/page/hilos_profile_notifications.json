@@ -19,6 +19,7 @@
                 "reset": null
               },
               "notificationPreferences": {
+                "userId": 1,
                 "channels": [{ "channel": "email", "label": "Email", "allowed": true, "hasAddress": true, "address": "person@example.test" }],
                 "mandatoryNote": true
               },
@@ -64,6 +65,7 @@
                 "reset": null
               },
               "notificationPreferences": {
+                "userId": 2,
                 "channels": [{ "channel": "email", "label": "Email", "allowed": true, "hasAddress": false, "address": null }],
                 "mandatoryNote": true
               },

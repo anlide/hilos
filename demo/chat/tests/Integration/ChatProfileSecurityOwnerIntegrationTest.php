@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Demo\Chat\Tests\Integration;
 
+use Closure;
 use Demo\Chat\Constants\AgentType;
 use Demo\Chat\Core\Daemon\ChatAgentManagerDaemon;
 use Demo\Chat\Core\Daemon\ChatWorkerManager;
@@ -16,13 +17,16 @@ use Demo\Chat\Pages\MainPage;
 use Demo\Chat\Runtime\View\Context\ChatRtContext;
 use Demo\Chat\Tests\Fixtures\ChatDatabaseReader;
 use Demo\Chat\Tests\Fixtures\ChatPageRuntime;
+use Hilos\Auth\Library\AbstractSessionsLibraryAgent;
 use Hilos\Auth\SecondFactor\DTO\ProfileSecondFactorResetWaitSetActionDTO;
 use Hilos\Auth\SecondFactor\DTO\SecondFactorStateSignalData;
 use Hilos\Auth\SecondFactor\SecondFactorGroup;
 use Hilos\Auth\SecondFactor\SecondFactorSettings;
 use Hilos\Auth\SecondFactor\SecondFactorStateProjector;
+use Hilos\Auth\Session\SessionCookieName;
 use Hilos\Auth\Session\SessionToken;
 use Hilos\Auth\WebAuthn\PasskeyAlgorithm;
+use Hilos\Cluster\Peer\Topic\ConnectionsOrderKind;
 use Hilos\Constants\HilosAgentType;
 use Hilos\Constants\HilosSignalConstants;
 use Hilos\Constants\HttpConstants;
@@ -55,6 +59,9 @@ use Hilos\Core\Router\SignalType;
 use Hilos\Core\Router\WebSocketSignalData;
 use Hilos\Core\Source\Interest\SourceInterestRegistry;
 use Hilos\Core\Sync\DTO\DbSyncUpdatedSignalData;
+use Hilos\Core\Sync\DTO\RtSyncCreatedSignalData;
+use Hilos\Core\Sync\DTO\RtSyncDeletedSignalData;
+use Hilos\Core\Sync\DTO\RtSyncUpdatedSignalData;
 use Hilos\Core\TruthSource\TruthSourceKeys;
 use Hilos\Core\TruthSource\TruthSourceRegistry;
 use Hilos\Database\Context\HilosDbContext;
@@ -94,9 +101,9 @@ use Socket;
 
 /**
  * Bridges the production chat socket master and chat worker over real AF_UNIX WebSocket pairs
- * and serialized worker IPC so page-scoped second-factor binding and live group frames run end to end.
+ * and serialized worker IPC so identity changes and page delivery run end to end.
  */
-abstract class ChatProfileSecurityOwnerEnvironment extends RollbackIntegrationTestCase
+trait ChatProfileSocketBridge
 {
     protected const string GUEST_TAB = 'chat-security-guest';
     protected const string TAB_ONE = 'chat-security-tab-one';
@@ -127,7 +134,7 @@ abstract class ChatProfileSecurityOwnerEnvironment extends RollbackIntegrationTe
     private array $previousInterest = [];
 
     /** Mounts the production chat worker alongside a real socket master with ChatSignalRouter. */
-    protected function prepareIntegrationEnvironment(): void
+    protected function openSocketBridge(): void
     {
         $this->databaseReader = new ChatDatabaseReader();
         $this->databaseReader->open();
@@ -171,15 +178,15 @@ abstract class ChatProfileSecurityOwnerEnvironment extends RollbackIntegrationTe
         $this->workerGroupJoins = [];
     }
 
-    /** Starts the chat room agent and users library inside the rollback scope. */
-    protected function setUpInTransaction(): void
+    /** Starts the chat room agent and users library for the socket bridge. */
+    protected function startChatAndUsersLibrary(): void
     {
         $this->startAgent(AgentType::CHAT);
         $this->startAgent(HilosAgentType::HILOS_USERS_LIBRARY);
     }
 
     /** Closes every browser socket, retires master native owners, and restores process globals. */
-    protected function releaseIntegrationEnvironment(): void
+    protected function closeSocketBridge(): void
     {
         FixtureCleanup::run(
             fn () => $this->closeMasterAndSockets(),
@@ -312,6 +319,43 @@ abstract class ChatProfileSecurityOwnerEnvironment extends RollbackIntegrationTe
             );
         }
 
+        $this->attachBrowserSocket($tab);
+
+        return $sessionId;
+    }
+
+    /**
+     * Queues the framework handshake on a newly upgraded socket, before a worker registers its RT row.
+     *
+     * @param string $tab Socket accept key
+     * @param string $token Session token resolved at the upgrade
+     * @param bool $hasCookie Whether the browser already presented the session cookie
+     */
+    protected function handshakeBrowser(string $tab, string $token, bool $hasCookie = true): void
+    {
+        $client = $this->attachBrowserSocket($tab);
+        $this->inMaster(static fn () => $client->acceptHandshake($token, $hasCookie));
+    }
+
+    /** @param string $tab Socket accept key of the browser that disconnects */
+    protected function closeBrowser(string $tab): void
+    {
+        [$client, $peer] = $this->sockets[$tab];
+        unset($this->sockets[$tab]);
+        try {
+            $this->inMaster(fn () => $this->socketServer->dropClient($client));
+        } finally {
+            socket_close($peer);
+        }
+        $this->pump();
+    }
+
+    /**
+     * @param string $tab Socket accept key
+     * @return ChatProfileSecurityTestClient Attached client at the master end of the socket pair
+     */
+    private function attachBrowserSocket(string $tab): ChatProfileSecurityTestClient
+    {
         $pair = [];
         self::assertTrue(socket_create_pair(AF_UNIX, SOCK_STREAM, 0, $pair));
         foreach ($pair as $socket) {
@@ -321,7 +365,7 @@ abstract class ChatProfileSecurityOwnerEnvironment extends RollbackIntegrationTe
         $this->socketServer->attach($client);
         $this->sockets[$tab] = [$client, $pair[1]];
 
-        return $sessionId;
+        return $client;
     }
 
     /**
@@ -362,6 +406,18 @@ abstract class ChatProfileSecurityOwnerEnvironment extends RollbackIntegrationTe
      */
     protected function sendBrowserAction(string $tab, string $action, array $data, string $requestId): void
     {
+        $this->queueBrowserAction($tab, $action, $data, $requestId);
+        $this->pump();
+    }
+
+    /**
+     * @param string $tab Submitting browser socket
+     * @param string $action Wire action name
+     * @param array<string, mixed> $data Action payload data
+     * @param string $requestId Client correlation id
+     */
+    protected function queueBrowserAction(string $tab, string $action, array $data, string $requestId): void
+    {
         $client = $this->sockets[$tab][0];
         $frame = [
             'type' => SignalTypeConstants::ACTION,
@@ -370,7 +426,6 @@ abstract class ChatProfileSecurityOwnerEnvironment extends RollbackIntegrationTe
             'requestId' => $requestId,
         ];
         $this->inMaster(static fn () => $client->acceptJson(json_encode($frame, JSON_THROW_ON_ERROR)));
-        $this->pump();
     }
 
     /**
@@ -615,8 +670,10 @@ abstract class ChatProfileSecurityOwnerEnvironment extends RollbackIntegrationTe
 
     /**
      * Runs the master and worker dispatch loops in lockstep until all IPC and signal queues settle.
+     *
+     * @param ?Closure(list<DaemonAgentMessageDTO>): list<DaemonAgentMessageDTO> $schedule Optional controlled delivery of queued worker frames
      */
-    protected function pump(): void
+    protected function pump(?Closure $schedule = null): void
     {
         for ($round = 0; $round < 64; $round++) {
             $progressed = false;
@@ -628,6 +685,7 @@ abstract class ChatProfileSecurityOwnerEnvironment extends RollbackIntegrationTe
             $requests = $this->workerServer->takeRequests();
             if ($requests !== []) {
                 $progressed = true;
+                $requests = $schedule === null ? $requests : $schedule($requests);
                 $this->inWorker(function () use ($requests): void {
                     foreach ($requests as $request) {
                         ExecutionContext::run(
@@ -643,6 +701,17 @@ abstract class ChatProfileSecurityOwnerEnvironment extends RollbackIntegrationTe
                 while (($signal = $this->workerRouter->getNextQueuedSignal()) !== null) {
                     if (!$this->workerRouter->isSignalApplicable($signal)) {
                         continue;
+                    }
+                    if ($signal instanceof GroupOperationDispatch && $signal->socketReplies !== null
+                        && $signal->operation->kind === ConnectionsOrderKind::LeaveGroupFamily) {
+                        $this->confirmHandshakeGroupLeave($signal);
+                        continue;
+                    }
+                    $data = $signal->data;
+                    if (($data instanceof RtSyncCreatedSignalData || $data instanceof RtSyncUpdatedSignalData
+                            || $data instanceof RtSyncDeletedSignalData)
+                        && $data->collectionKey === ChatRtContext::connections) {
+                        $this->announceConnectionRow($data);
                     }
                     $queued[] = $signal;
                 }
@@ -692,6 +761,46 @@ abstract class ChatProfileSecurityOwnerEnvironment extends RollbackIntegrationTe
         }
 
         self::fail('Master-worker bridge did not settle within 64 rounds');
+    }
+
+    /**
+     * Notifies the local sessions library once the worker's copy holds the connection change.
+     *
+     * @param RtSyncCreatedSignalData|RtSyncUpdatedSignalData|RtSyncDeletedSignalData $change Queued connection change
+     */
+    private function announceConnectionRow(
+        RtSyncCreatedSignalData|RtSyncUpdatedSignalData|RtSyncDeletedSignalData $change,
+    ): void {
+        $libraryId = $this->agents->buildAgentId(HilosAgentType::HILOS_SESSIONS_LIBRARY, null);
+        $library = $libraryId === null ? null : $this->agents->getAgent($libraryId);
+        if (!$library instanceof AbstractSessionsLibraryAgent) {
+            return;
+        }
+
+        ExecutionContext::run(new ExecutionFrame(agentId: $library->getId()), static fn () => match (true) {
+            $change instanceof RtSyncCreatedSignalData
+                => $library->onSignalRtSyncCreated($change, SignalSource::RT, SignalConstants::RT_SYNC_CREATED),
+            $change instanceof RtSyncUpdatedSignalData
+                => $library->onSignalRtSyncUpdated($change, SignalSource::RT, SignalConstants::RT_SYNC_UPDATED),
+            $change instanceof RtSyncDeletedSignalData
+                => $library->onSignalRtSyncDeleted($change, SignalSource::RT, SignalConstants::RT_SYNC_DELETED),
+        });
+    }
+
+    /** @param GroupOperationDispatch $signal Family leave that the guest handshake waits for */
+    private function confirmHandshakeGroupLeave(GroupOperationDispatch $signal): void
+    {
+        $operation = $signal->operation;
+        $result = $this->inMaster(function () use ($signal, $operation) {
+            $target = $this->socketServer->clientTarget($signal->acceptKey);
+            self::assertNotNull($target);
+            self::assertSame($operation->membershipGeneration, $this->master->currentLocalGroupGeneration($target));
+            foreach ($this->masterRouter->finishLocalGroupRetirement($target) as $_) {
+            }
+
+            return $this->masterRouter->leaveLocalGroupFamily($target, $operation->family, $operation->membershipGeneration);
+        });
+        $signal->complete?->__invoke($result, null);
     }
 
     /**
@@ -813,6 +922,27 @@ abstract class ChatProfileSecurityOwnerEnvironment extends RollbackIntegrationTe
         }
 
         return $logical;
+    }
+}
+
+/** Owns the rollback lifecycle of the Chat profile security cases. */
+abstract class ChatProfileSecurityOwnerEnvironment extends RollbackIntegrationTestCase
+{
+    use ChatProfileSocketBridge;
+
+    protected function prepareIntegrationEnvironment(): void
+    {
+        $this->openSocketBridge();
+    }
+
+    protected function setUpInTransaction(): void
+    {
+        $this->startChatAndUsersLibrary();
+    }
+
+    protected function releaseIntegrationEnvironment(): void
+    {
+        $this->closeSocketBridge();
     }
 }
 
@@ -1218,6 +1348,18 @@ final class ChatProfileSecurityTestClient extends WebSocketClient
     public function acceptJson(string $json): void
     {
         $this->onFrame($json);
+    }
+
+    /**
+     * @param string $token Session token resolved by the WebSocket upgrade
+     * @param bool $hasCookie Whether the request carried the session cookie
+     */
+    public function acceptHandshake(string $token, bool $hasCookie): void
+    {
+        $cookies = $hasCookie ? [SessionCookieName::resolve() => $token] : [];
+        $this->handleHandshakeInternal(
+            [], $this->acceptKey, $cookies, '127.0.0.1', RequestQueryParams::empty(), $token,
+        );
     }
 
     /** @return int Deterministic test clock in milliseconds */

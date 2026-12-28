@@ -8,15 +8,22 @@ use Demo\Chat\Core\Router\DTO\SelfConnectionSignalData;
 use Demo\Chat\Hilos;
 use Demo\Chat\Pages\Hilos\ProfileAgreementsHistoryPage;
 use Demo\Chat\Pages\Hilos\ProfileAgreementsPage;
+use Demo\Chat\Pages\Hilos\ProfileNotificationsPage;
 use Demo\Chat\Tables\ChatTableContext;
 use Hilos\Constants\HilosAgentType;
 use Hilos\Core\Browser\Context\BrowserContext;
 use Hilos\Core\Browser\Context\ConnectionIdentity;
+use Hilos\Core\Exception\InvalidArgumentException;
+use Hilos\Core\Exception\LogicException;
 use Hilos\Core\Page\Exception\PageInternalErrorException;
 use Hilos\Core\Router\TableViewportSubscription;
 use Hilos\Core\Source\SourceChange;
 use Hilos\Core\Table\Mutation\TableMutationType;
 use Hilos\Database\Context\HilosDbContext;
+use Hilos\Database\DatabaseException;
+use Hilos\Database\Exception\CollectionNotFoundException;
+use Hilos\Database\Exception\DbCollectionNotReadableException;
+use Hilos\Database\Object\Item\Identity;
 use Hilos\HilosException;
 use Hilos\Runtime\Exception\Rt\RtCollectionNotFoundException;
 use Hilos\Runtime\Exception\Actions\RtActionsStateCollectionNullException;
@@ -134,22 +141,27 @@ final class ChatBrowserContext extends BrowserContext
     }
 
     /**
-     * Refreshes the agreements or revision history page when an acceptance fact may change its owner's state.
+     * Selects personal pages whose legal acceptances or notification addresses may have changed.
      *
      * @param string $page Page name from the subscription mirror
      * @param string $acceptKey Subscriber connection whose session and serving agent must agree
      * @param SourceChange $change Grouped DB or RT fact
-     * @return bool Whether the page needs a new full answer
+     * @return bool Whether this owner's subscription needs a new full answer
+     * @throws DatabaseException When resolving the owner of an address update fails in storage
+     * @throws InvalidArgumentException When a loaded address row does not match its collection
+     * @throws LogicException When an address collection lacks its configured class links
      * @throws RtActionsStateCollectionNullException When runtime connection state is unavailable
      * @throws RtCollectionNotReadableException When the runtime connections collection is unreadable
      */
     protected function observesOwnPageChange(string $page, string $acceptKey, SourceChange $change): bool
     {
-        if (
-            ($page !== ProfileAgreementsPage::PAGE && $page !== ProfileAgreementsHistoryPage::PAGE)
-            || !$change->isDb()
-            || $change->sourceKey !== HilosDbContext::legalAcceptances
-        ) {
+        $affectsPage = match ($page) {
+            ProfileAgreementsPage::PAGE,
+            ProfileAgreementsHistoryPage::PAGE => $change->isDb() && $change->sourceKey === HilosDbContext::legalAcceptances,
+            ProfileNotificationsPage::PAGE => ProfileNotificationsPage::observesAddressChange($change),
+            default => false,
+        };
+        if (!$affectsPage) {
             return false;
         }
 
@@ -181,8 +193,49 @@ final class ChatBrowserContext extends BrowserContext
         }
 
         $people = UserProfileMemory::peopleNamed($change->row, $change->previous);
+        if ($people !== []) {
+            return in_array($userId, $people, true);
+        }
 
-        return $people === [] || in_array($userId, $people, true);
+        if ($page === ProfileNotificationsPage::PAGE && $change->mutationType === TableMutationType::Update) {
+            $addressOwner = self::notificationAddressOwner($change);
+
+            return $addressOwner === null || $addressOwner === $userId;
+        }
+
+        return true;
+    }
+
+    /**
+     * Resolves the owner omitted by an address update that carries no ownership edit.
+     * The keyed lookup reuses the loaded ORM row and can load a cold key for routing.
+     *
+     * @param SourceChange $change Significant identity or push-subscription update with no named owner
+     * @return ?int Current row owner, or null when the fact must be handled conservatively
+     * @throws DatabaseException When the keyed lookup fails in storage
+     * @throws InvalidArgumentException When a loaded address row does not match its collection
+     * @throws LogicException When an address collection lacks its configured class links
+     */
+    private static function notificationAddressOwner(SourceChange $change): ?int
+    {
+        $id = (int)$change->sourceId;
+        $fields = $change->row + $change->previous;
+        if ($id <= 0 || (string)$id !== $change->sourceId
+            || array_key_exists(UserProfileMemory::PERSON_COLUMN, $fields)
+            || array_key_exists(Identity::userId, $fields)
+        ) {
+            return null;
+        }
+
+        try {
+            return match ($change->sourceKey) {
+                HilosDbContext::identities => (Hilos::$db?->identities[$id] ?? null)?->userId,
+                HilosDbContext::pushSubscriptions => (Hilos::$db?->pushSubscriptions[$id] ?? null)?->userId,
+                default => null,
+            };
+        } catch (CollectionNotFoundException|DbCollectionNotReadableException) {
+            return null;
+        }
     }
 
     /**

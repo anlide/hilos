@@ -3,7 +3,7 @@ import {
   createHilosProfileDeviceActions,
   createHilosProfileSessionActions,
   endableProfileSessionCount,
-  hilosNotificationPreferences,
+  hilosNotificationPreferencesSnapshot,
   hilosPushSubscription,
   profilePushChannel,
   PROFILE_SESSION_TAB_ACCEPT_KEY_FIELD,
@@ -93,24 +93,32 @@ export const profileSessionActions = createHilosProfileSessionActions({
   actions,
 })
 
-/** Current page's push devices, matched to this browser by endpoint fingerprint. */
-export const profileDevices = computedSignal(() =>
-  resolveHilosProfileDevices(
-    deviceItems.get().flatMap((item) =>
-      references(item.slots[PUSH_SUBSCRIPTIONS_SLOT]).flatMap((reference) => {
-        const subscription = PushSubscriptions.signal(reference).get()
+const preferences = hilosNotificationPreferencesSnapshot(scopes)
 
-        return subscription === undefined ? [] : [{ ...subscription }]
-      }),
+/** Keep the devices and the browser action on the same confirmed account. */
+export const profileDevices = computedSignal(() => {
+  const section = preferences.get()
+  if (!section) return null
+
+  const owner = deviceItems
+    .get()
+    .find((item) => item.itemKey === String(section.userId))
+  const rows = references(owner?.slots[PUSH_SUBSCRIPTIONS_SLOT]).flatMap(
+    (reference) => {
+      const subscription = PushSubscriptions.signal(reference).get()
+      return subscription === undefined ? [] : [{ ...subscription }]
+    },
+  )
+
+  return {
+    userId: section.userId,
+    devices: resolveHilosProfileDevices(
+      rows,
+      hilosPushSubscription.endpointHash.get(),
     ),
-    hilosPushSubscription.endpointHash.get(),
-  ),
-)
-
-/** Enabled push channel and its public key, or null when push is unavailable. */
-export const profileDevicePushChannel = computedSignal(() =>
-  profilePushChannel(hilosNotificationPreferences.channels.get()),
-)
+    pushChannel: profilePushChannel(section.channels),
+  }
+})
 
 /** Tracked remove action shared by the profile devices page and SDK block. */
 export const profileDeviceActions = createHilosProfileDeviceActions({ actions })

@@ -43,6 +43,7 @@ use Hilos\Database\Pages\HilosPageCatalog;
 use Hilos\Database\Pages\PageCatalogConstants;
 use Hilos\Legal\LegalAgreementsGroup;
 use Hilos\Legal\LegalAgreementsProjector;
+use Hilos\Notification\DTO\NotificationPreferencesSectionData;
 use Hilos\Notification\NotificationChannelPreferenceProjector;
 use Hilos\Pages\AbstractHilosProfileNotificationsPage;
 use Hilos\Pages\AbstractHilosProfileSecurityPage;
@@ -295,10 +296,9 @@ final class ProfileSessionsListTest extends IntegrationTestCase
             ProfileDevicesPage::PAGE,
             AbstractHilosProfileNotificationsPage::NOTIFICATION_SECTION,
         );
-        self::assertSame(
-            new NotificationChannelPreferenceProjector()->sectionData($userId)->toArray(),
-            $payload[PagePayload::data][AbstractHilosProfileNotificationsPage::NOTIFICATION_SECTION],
-        );
+        $section = $payload[PagePayload::data][AbstractHilosProfileNotificationsPage::NOTIFICATION_SECTION];
+        self::assertSame($userId, $section[NotificationPreferencesSectionData::userId]);
+        self::assertSame(new NotificationChannelPreferenceProjector()->sectionData($userId)->toArray(), $section);
     }
 
     public function testNotificationsPageCarriesNotificationPreferencesOnFirstResponse(): void
@@ -308,8 +308,8 @@ final class ProfileSessionsListTest extends IntegrationTestCase
 
         ExecutionContext::run(
             new ExecutionFrame(acceptKey: self::ACCEPT_KEY),
-            static function (): void {
-                new ProfileNotificationsPage(new ChatAgent())->onSubscribe(self::ACCEPT_KEY, new PageRouteParams([]));
+            static function () use ($userId): void {
+                new ProfileNotificationsPage(new UserAgent((string)$userId))->onSubscribe(self::ACCEPT_KEY, new PageRouteParams([]));
             },
         );
 
@@ -317,21 +317,20 @@ final class ProfileSessionsListTest extends IntegrationTestCase
             ProfileNotificationsPage::PAGE,
             AbstractHilosProfileNotificationsPage::NOTIFICATION_SECTION,
         );
-        self::assertSame(
-            new NotificationChannelPreferenceProjector()->sectionData($userId)->toArray(),
-            $payload[PagePayload::data][AbstractHilosProfileNotificationsPage::NOTIFICATION_SECTION],
-        );
+        $section = $payload[PagePayload::data][AbstractHilosProfileNotificationsPage::NOTIFICATION_SECTION];
+        self::assertSame($userId, $section[NotificationPreferencesSectionData::userId]);
+        self::assertSame(new NotificationChannelPreferenceProjector()->sectionData($userId)->toArray(), $section);
     }
 
     public function testNotificationsPageNamesTheSignInSectionForAnAddress(): void
     {
-        $this->createUserWithTwoSessions();
+        [$userId] = $this->createUserWithTwoSessions();
         Hilos::$sr = new ChatSignalRouter();
 
         ExecutionContext::run(
             new ExecutionFrame(acceptKey: self::ACCEPT_KEY),
-            static function (): void {
-                new ProfileNotificationsPage(new ChatAgent())->onSubscribe(self::ACCEPT_KEY, new PageRouteParams([]));
+            static function () use ($userId): void {
+                new ProfileNotificationsPage(new UserAgent((string)$userId))->onSubscribe(self::ACCEPT_KEY, new PageRouteParams([]));
             },
         );
 

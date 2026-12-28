@@ -8,21 +8,27 @@ use Hilos\Constants\HilosPageConstants;
 use Hilos\Constants\HilosSignalConstants;
 use Hilos\Core\Browser\Config\BrowserConfigKey;
 use Hilos\Core\Page\DTO\PagePayload;
+use Hilos\Core\Page\Exception\PageConflictException;
 use Hilos\Core\Page\PageRouteParams;
+use Hilos\Core\Source\SourceChange;
+use Hilos\Core\Table\Mutation\TableMutationType;
 use Hilos\Database\Context\HilosDbContext;
-use Hilos\Database\DatabaseException;
-use Hilos\Database\Exception\DbCollectionNotReadableException;
+use Hilos\Database\Entity\Item\PushSubscription as EntityPushSubscription;
+use Hilos\Database\Object\Item\Identity;
+use Hilos\Database\Object\Item\PushSubscription;
 use Hilos\Database\Pages\PageCatalogConstants;
 use Hilos\Database\Pages\PageCatalogResolver;
-use Hilos\Database\Settings\Exception\SettingException;
 use Hilos\Hilos;
+use Hilos\HilosException;
 use Hilos\Notification\NotificationChannelPreferenceProjector;
+use Hilos\Users\Agent\AbstractUserAgent;
+use Hilos\Users\Agent\UserProfileMemory;
 
 /**
- * The current user's notification channels, served by the project's agent (HIL-493).
+ * The current user's notification channels, served by their agent or the project's shared agent.
  *
- * The first response carries the preferences and channel addresses. Later changes travel on
- * the person's notification group, which the application shell already subscribes to.
+ * Full responses carry preferences and channel addresses. Toggle changes travel on the person's
+ * notification group, which the application shell already subscribes to.
  */
 abstract class AbstractHilosProfileNotificationsPage extends AbstractHilosProfileSectionPage
 {
@@ -49,12 +55,47 @@ abstract class AbstractHilosProfileNotificationsPage extends AbstractHilosProfil
     ];
 
     /**
+     * Reports whether a committed fact can change the addresses in a full notification snapshot.
+     * Updates can carry a diff or an admitted snapshot with its previous values.
+     *
+     * @param SourceChange $change Committed source fact
+     * @return bool Whether to consider re-sending the affected person's page
+     */
+    public static function observesAddressChange(SourceChange $change): bool
+    {
+        if (!$change->isDb()) {
+            return false;
+        }
+
+        $fields = match ($change->sourceKey) {
+            HilosDbContext::identities => [Identity::type, Identity::verified, Identity::identifier],
+            HilosDbContext::pushSubscriptions => [EntityPushSubscription::gone_at, PushSubscription::goneAt],
+            default => [],
+        };
+        if ($fields === []) {
+            return false;
+        }
+        if ($change->mutationType !== TableMutationType::Update || $change->row === []) {
+            return true;
+        }
+
+        $row = $change->row;
+        $previous = $change->previous;
+        foreach ([...$fields, UserProfileMemory::PERSON_COLUMN, Identity::userId] as $field) {
+            if (array_key_exists($field, $row) && (!array_key_exists($field, $previous) || $row[$field] !== $previous[$field])) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
      * @param string $acceptKey WebSocket accept key of the subscribing connection
      * @param PageRouteParams $params Route params (unused; the page has none)
      * @return ?PagePayload Notification preferences, or null outside a signed-in session
-     * @throws DatabaseException When a preference or address lookup query fails
-     * @throws SettingException When a channel's enablement key cannot be read
-     * @throws DbCollectionNotReadableException When the preferences collection is not readable here
+     * @throws PageConflictException When the serving personal agent does not own the signed-in person
+     * @throws HilosException When admission is refused or a preference, address or setting cannot be read
      */
     protected function buildProfilePagePayload(string $acceptKey, PageRouteParams $params): ?PagePayload
     {
@@ -63,8 +104,15 @@ abstract class AbstractHilosProfileNotificationsPage extends AbstractHilosProfil
             return null;
         }
 
+        $preferences = $this->agent instanceof AbstractUserAgent
+            ? $this->agent->profileNotificationPreferences($userId)
+            : new NotificationChannelPreferenceProjector()->sectionData($userId);
+        if ($preferences === null) {
+            throw new PageConflictException('The profile owner is not available at this agent');
+        }
+
         return new PagePayload(data: [
-            self::NOTIFICATION_SECTION => new NotificationChannelPreferenceProjector()->sectionData($userId)->toArray(),
+            self::NOTIFICATION_SECTION => $preferences->toArray(),
             self::ADDRESS_SECTION => self::addressSectionCard(),
         ]);
     }

@@ -113,6 +113,7 @@ final class MailDeliveryChannelTest extends TestCase
         ];
 
         self::assertSame([
+            'userId' => 7,
             'channels' => [
                 [
                     'channel' => 'push',

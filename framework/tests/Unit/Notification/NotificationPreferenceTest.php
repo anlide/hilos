@@ -160,6 +160,7 @@ final class NotificationPreferenceTest extends TestCase
     public function testSectionDataSerializesChannelsAndMandatoryNote(): void
     {
         $section = new NotificationPreferencesSectionData(
+            37,
             [
                 new NotificationChannelState(
                     channel: 'email',
@@ -174,6 +175,7 @@ final class NotificationPreferenceTest extends TestCase
         );
 
         self::assertSame([
+            NotificationPreferencesSectionData::userId => 37,
             NotificationPreferencesSectionData::channels => [
                 [
                     NotificationChannelState::channel => 'email',
@@ -196,9 +198,10 @@ final class NotificationPreferenceTest extends TestCase
 
     public function testSectionDataSerializesEmptyChannelList(): void
     {
-        $section = new NotificationPreferencesSectionData([], mandatoryNote: false);
+        $section = new NotificationPreferencesSectionData(51, [], mandatoryNote: false);
 
         self::assertSame([
+            NotificationPreferencesSectionData::userId => 51,
             NotificationPreferencesSectionData::channels => [],
             NotificationPreferencesSectionData::mandatoryNote => false,
         ], $section->toArray());

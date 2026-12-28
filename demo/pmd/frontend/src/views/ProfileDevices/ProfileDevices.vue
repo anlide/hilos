@@ -1,6 +1,4 @@
 <script setup lang="ts">
-import { onMounted, onUnmounted } from 'vue'
-import { startHilosNotificationPreferences } from '@hilos/core/base'
 import {
   HilosProfileHead,
   HilosProfileDevices,
@@ -11,24 +9,11 @@ import { actions, connection } from '../../bootstrap/connection.js'
 import { scopes } from '../../bootstrap/session.js'
 
 import { profileDeviceActions } from './profileDevicesActions.js'
-import {
-  profileDevicePushChannel,
-  profileDevices,
-} from './profileDevicesPage.js'
+import { profileDevices } from './profileDevicesPage.js'
 
 defineOptions({ name: 'ProfileDevicesPage' })
 
-const devices = useSignal(profileDevices)
-const pushChannel = useSignal(profileDevicePushChannel)
-let stopPreferences: (() => void) | null = null
-
-onMounted(() => {
-  stopPreferences = startHilosNotificationPreferences({ connection, scopes })
-})
-onUnmounted(() => {
-  stopPreferences?.()
-})
-
+const snapshot = useSignal(profileDevices)
 const context = { connection, scopes, actions }
 </script>
 
@@ -36,10 +21,12 @@ const context = { connection, scopes, actions }
   <section>
     <HilosProfileHead :context="context" />
     <HilosProfileDevices
-      :devices="devices"
+      v-if="snapshot"
+      :key="snapshot.userId"
+      :devices="snapshot.devices"
       :actions="profileDeviceActions"
       :connection="connection"
-      :push-channel="pushChannel"
+      :push-channel="snapshot.pushChannel"
     />
   </section>
 </template>

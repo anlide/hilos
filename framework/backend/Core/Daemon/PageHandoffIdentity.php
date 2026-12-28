@@ -93,7 +93,9 @@ final readonly class PageHandoffIdentity
         }
 
         $sessionId = $row instanceof HilosSessionConnection ? $row->sessionId : null;
-        if ($row instanceof HilosSessionConnection && ($sessionId === null || $sessionId <= 0)) {
+        // A confirmed guest on the previous socket after a sign-in may have no session row.
+        if ($row instanceof HilosSessionConnection
+            && ($sessionId === null ? $identity->userId !== null : $sessionId <= 0)) {
             return null;
         }
 

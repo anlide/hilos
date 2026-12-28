@@ -129,6 +129,7 @@ use Hilos\Hilos;
 use Hilos\HilosException;
 use Hilos\Legal\LegalDocument;
 use Hilos\Notification\DTO\NotificationPreferencesChangedSignalData;
+use Hilos\Notification\DTO\NotificationPreferencesSectionData;
 use Hilos\Notification\DTO\NotificationReadSignalData;
 use Hilos\Notification\Library\AbstractNotificationsLibraryAgent;
 use Hilos\Notification\NotificationChannelPreferenceProjector;
@@ -721,6 +722,27 @@ abstract class AbstractUserAgent extends AbstractAgent implements BrowserSourceO
 
         try {
             return AccountDeletionStateProjector::fromProfile($this->profileMemory());
+        } catch (JsonException $failure) {
+            throw new InvalidJsonException('Saved merge proofs of the person must contain valid JSON.', previous: $failure);
+        }
+    }
+
+    /**
+     * Answers the person's notification section from the profile memory after admission.
+     *
+     * @param int $userId Person whose notification section the page shows
+     * @return ?NotificationPreferencesSectionData Current section, or null when the id names another person
+     * @throws InvalidJsonException When the preparation proofs of an unresolved merge cannot be decoded
+     * @throws HilosException When admission is refused or a preference, address or setting cannot be read
+     */
+    public function profileNotificationPreferences(int $userId): ?NotificationPreferencesSectionData
+    {
+        if ($userId !== $this->userId) {
+            return null;
+        }
+
+        try {
+            return new NotificationChannelPreferenceProjector()->fromProfile($this->profileMemory());
         } catch (JsonException $failure) {
             throw new InvalidJsonException('Saved merge proofs of the person must contain valid JSON.', previous: $failure);
         }

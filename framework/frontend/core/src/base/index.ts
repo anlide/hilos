@@ -667,6 +667,7 @@ export {
 } from '../language/availableLanguages.js'
 export {
   createHilosNotificationPreferencesStore,
+  hilosNotificationPreferencesSnapshot,
   startHilosNotificationPreferences,
   describeHilosNotificationChannels,
   PROFILE_NOTIFICATION_PREFERENCES_SECTION,

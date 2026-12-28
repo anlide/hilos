@@ -11,6 +11,11 @@ import {
   pageDeliveryAdmissions,
 } from '../connection/HilosConnection.js'
 import {
+  bindNotificationPreferencesSnapshot,
+  PROFILE_NOTIFICATION_PREFERENCES_SECTION,
+} from '../notifications/notificationPreferences.js'
+import {
+  SIGNAL_HANDSHAKE_RESPONSE,
   SIGNAL_TYPE_PAGE_MOVED,
   SIGNAL_TYPE_PAGE_RESPONSE,
   SIGNAL_TYPE_PAGE_SUBSCRIPTION_ERROR,
@@ -101,15 +106,21 @@ export function bindPageScope(
     address: (page, params) =>
       pages[capturePageDelivery](page, { kind: 'address', params }),
   })
-  const stop = connection.on('projectSignal', (signal) => {
+  const preferences = bindNotificationPreferencesSnapshot(connection, scopes)
+  const stopSignals = connection.on('projectSignal', (signal) => {
     if (pageSubscriptions.get(connection)?.pages !== pages) return
     const admission = admittedPageDeliveries.get(signal)
     const isLive = admission?.isLive
-    if (signal.type === SIGNAL_TYPE_PAGE_RESPONSE) {
+    if (signal.type === SIGNAL_HANDSHAKE_RESPONSE) {
+      if (isProjectSignalFromCurrentSocket(signal)) preferences.session()
+    } else if (signal.type === SIGNAL_TYPE_PAGE_RESPONSE) {
       // Validated against pageResponseSchema at the parse boundary; this cast
       // is the declared typed selector for that schema's output.
       const response = signal.data as PageResponseWire
-      pages[ingestAdmittedPageResponse](
+      const scope = scopes.page()
+      const section =
+        response.payload?.data?.[PROFILE_NOTIFICATION_PREFERENCES_SECTION]
+      const accepted = pages[ingestAdmittedPageResponse](
         response.page,
         response.payload ?? {},
         options,
@@ -117,6 +128,17 @@ export function bindPageScope(
         admission?.omitData,
         response.pageSubscriptionProof,
       )
+      if (
+        accepted &&
+        section !== undefined &&
+        isLive?.() &&
+        isProjectSignalFromCurrentSocket(signal) &&
+        scope === scopes.page() &&
+        scope?.data.signal(PROFILE_NOTIFICATION_PREFERENCES_SECTION).get() ===
+          section
+      ) {
+        preferences.accept(section)
+      }
     } else if (signal.type === SIGNAL_TYPE_PAGE_SUBSCRIPTION_ERROR) {
       // Validated against pageSubscriptionErrorSchema at the parse boundary;
       // the typed selector for that schema's output.
@@ -138,7 +160,13 @@ export function bindPageScope(
       )
     }
   })
-  pageSubscriptions.set(connection, { pages, stop })
+  pageSubscriptions.set(connection, {
+    pages,
+    stop() {
+      stopSignals()
+      preferences.stop()
+    },
+  })
   if (previous) {
     connection.forgetPageFrames()
     previous.pages[detachPageSubscription]()

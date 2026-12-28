@@ -1526,6 +1526,7 @@ final class ChatTopologyRegistryTest extends TestCase
             [
                 ProfilePage::PAGE,
                 ProfileSignInPage::PAGE,
+                ProfileNotificationsPage::PAGE,
                 ProfileSessionsPage::PAGE,
                 DaemonEnvPage::PAGE,
                 DaemonEnvOrphansPage::PAGE,
@@ -1540,6 +1541,7 @@ final class ChatTopologyRegistryTest extends TestCase
         foreach ([
             ProfilePage::PAGE,
             ProfileSignInPage::PAGE,
+            ProfileNotificationsPage::PAGE,
             ProfileSessionsPage::PAGE,
             ProfileSecurityPage::PAGE,
             ProfileAgreementsPage::PAGE,

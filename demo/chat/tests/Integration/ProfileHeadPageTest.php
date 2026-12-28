@@ -78,6 +78,7 @@ final class ProfileHeadPageTest extends IntegrationTestCase
     private const array PERSON_OWNED_PAGES = [
         ProfilePage::class,
         ProfileSignInPage::class,
+        ProfileNotificationsPage::class,
         ProfileSessionsPage::class,
         ProfileSecurityPage::class,
         ProfileAgreementsPage::class,

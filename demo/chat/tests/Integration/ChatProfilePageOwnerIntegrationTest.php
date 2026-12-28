@@ -4,29 +4,26 @@ declare(strict_types=1);
 
 namespace Demo\Chat\Tests\Integration;
 
+
 use Demo\Chat\Agents\Hilos\DemoHilosAgent;
 use Demo\Chat\Agents\Hilos\UsersLibraryAgent;
 use Demo\Chat\Auth\ChatOAuthConfig;
 use Demo\Chat\Browser\Data\SelfConnectionBrowserData;
 use Demo\Chat\Browser\List\ProfileSessionsBrowserList;
 use Demo\Chat\Constants\ChatEnvConstants;
-use Demo\Chat\Constants\ConnectionRuntimeConstants;
-use Demo\Chat\Core\Daemon\ChatWorkerManager;
 use Demo\Chat\Core\Router\ChatSignalRouter;
 use Demo\Chat\Core\Router\DTO\SelfConnectionSignalData;
 use Demo\Chat\Database\ChatDbContext;
-use Demo\Chat\Files\ChatAttachmentUploadTarget;
 use Demo\Chat\Hilos;
 use Demo\Chat\Pages\Hilos\ProfileAgreementsHistoryPage;
 use Demo\Chat\Pages\Hilos\ProfileAgreementsPage;
 use Demo\Chat\Pages\Hilos\ProfileDataPage;
+use Demo\Chat\Pages\Hilos\ProfileNotificationsPage;
 use Demo\Chat\Pages\Hilos\ProfilePage;
 use Demo\Chat\Pages\Hilos\ProfileSessionsPage;
 use Demo\Chat\Pages\Hilos\ProfileSignInPage;
 use Demo\Chat\Runtime\State\Item\Connection;
 use Demo\Chat\Runtime\View\Context\ChatRtContext;
-use Demo\Chat\Tests\Fixtures\ChatDatabaseReader;
-use Demo\Chat\Tests\Fixtures\ChatPageRuntime;
 use Hilos\Auth\AccountDeletion\AccountDeletionGroup;
 use Hilos\Auth\Impersonation\Takeover;
 use Hilos\Auth\Library\Command\AuthMessages;
@@ -40,7 +37,6 @@ use Hilos\Auth\OAuth\OAuthProviderPreset;
 use Hilos\Auth\OAuth\OAuthStateSigner;
 use Hilos\Auth\SecondFactor\SecondFactorGroup;
 use Hilos\Auth\SecondFactor\SecondFactorStateProjector;
-use Hilos\Auth\Session\SessionToken;
 use Hilos\Auth\StepUp\StepUpMessages;
 use Hilos\Auth\StepUp\StepUpOperationKey;
 use Hilos\Auth\StepUp\StepUpSettings;
@@ -52,13 +48,9 @@ use Hilos\Constants\SignalConstants;
 use Hilos\Constants\SignalPayloadConstants;
 use Hilos\Constants\SignalTypeConstants;
 use Hilos\Constants\TimeConstants;
-use Hilos\Core\Agent\AgentManager;
-use Hilos\Core\Daemon\PageHandoffIdentity;
-use Hilos\Core\Daemon\WorkerManager;
 use Hilos\Core\Execution\ExecutionContext;
 use Hilos\Core\Execution\ExecutionFrame;
 use Hilos\Core\Feature\HilosFeature;
-use Hilos\Core\Group\GroupOperationDispatch;
 use Hilos\Core\Page\DTO\PageActionErrorSignalData;
 use Hilos\Core\Page\DTO\PageActionSuccessSignalData;
 use Hilos\Core\Page\DTO\PagePayload;
@@ -79,32 +71,30 @@ use Hilos\Core\Source\Interest\SourceConsumer;
 use Hilos\Core\Source\Interest\SourceInterestRegistry;
 use Hilos\Core\Source\SourceChange;
 use Hilos\Core\Sync\DTO\DbSyncCreatedSignalData;
+use Hilos\Core\Sync\DTO\DbSyncDeletedSignalData;
 use Hilos\Core\Sync\DTO\DbSyncUpdatedSignalData;
-use Hilos\Core\Sync\DTO\RtSyncCreatedSignalData;
-use Hilos\Core\Sync\DTO\RtSyncDeletedSignalData;
-use Hilos\Core\Sync\DTO\RtSyncSignalDataInterface;
 use Hilos\Core\TruthSource\TruthSourceKeys;
 use Hilos\Core\TruthSource\TruthSourceOperation;
 use Hilos\Core\TruthSource\TruthSourceOperations;
 use Hilos\Core\TruthSource\TruthSourceRegistry;
+use Hilos\Database\Context\HilosDbContext;
+use Hilos\Database\Database;
+use Hilos\Database\DbSyncAdmission;
+use Hilos\Database\Entity\Item\Identity as EntityIdentity;
+use Hilos\Database\Entity\Item\PushSubscription as EntityPushSubscription;
+use Hilos\Database\Entity\Item\Session as EntitySession;
+use Hilos\Database\Identity\IdentityType;
+use Hilos\Database\Object\Item\Identity;
+use Hilos\Database\Object\Item\NotificationPreference;
+use Hilos\Database\Object\Item\PasskeyCredential;
+use Hilos\Database\Object\Item\Session;
+use Hilos\Database\Object\Item\User;
+use Hilos\Database\Pages\PageCatalogConstants;
+use Hilos\Database\View\Item\Identity as IdentityItem;
 use Hilos\DataExport\DataExportGroup;
 use Hilos\DataExport\DataExportState;
 use Hilos\DataExport\DataExportStateProjector;
 use Hilos\DataExport\DTO\DataExportStateSignalData;
-use Hilos\Database\Context\HilosDbContext;
-use Hilos\Database\Database;
-use Hilos\Database\DbSyncAdmission;
-use Hilos\Database\Entity\Item\DataExport as EntityDataExport;
-use Hilos\Database\Entity\Item\LegalAcceptance as EntityLegalAcceptance;
-use Hilos\Database\Entity\Item\Session as EntitySession;
-use Hilos\Database\Identity\IdentityType;
-use Hilos\Database\Object\Item\Identity;
-use Hilos\Database\Object\Item\PasskeyCredential;
-use Hilos\Database\Object\Item\Session;
-use Hilos\Database\Object\Item\User;
-use Hilos\Database\Object\Objects;
-use Hilos\Database\Pages\PageCatalogConstants;
-use Hilos\Database\Settings\Library\SettingsLibraryAgent;
 use Hilos\Environment\InstallationOrigins;
 use Hilos\Legal\LegalAgreementsProjector;
 use Hilos\Legal\LegalCatalogResolver;
@@ -112,879 +102,40 @@ use Hilos\Legal\LegalDocument;
 use Hilos\Legal\LegalSettings;
 use Hilos\Legal\LegalStandingResolver;
 use Hilos\Legal\LegalWire;
+use Hilos\Mail\Delivery\MailDeliveryChannel;
+use Hilos\Notification\DTO\NotificationChannelPreferenceActionDTO;
+use Hilos\Notification\DTO\NotificationChannelState;
+use Hilos\Notification\DTO\NotificationPreferencesChangedSignalData;
+use Hilos\Notification\NotificationChannelPreferenceProjector;
+use Hilos\Notification\NotificationGroup;
+use Hilos\Notification\NotificationSignalName;
 use Hilos\Pages\Profile\HilosProfileIdentitiesBrowserList;
-use Hilos\Runtime\Ordinary\RtOrdinaryAdmission;
+use Hilos\Push\Delivery\PushDeliveryChannel;
 use Hilos\Runtime\State\Item\HilosUpload;
 use Hilos\Runtime\State\Item\ProtectedModeRuntime;
-use Hilos\Runtime\Stream\RtSyncStreamChannel;
-use Hilos\Runtime\Stream\RtSyncStreamFrame;
 use Hilos\Socket\WebSocket\DTO\WebSocketActionSignalDTO;
-use Hilos\Socket\WebSocket\DTO\WebSocketPageSubscribeSignalDTO;
-use Hilos\Socket\WebSocket\DTO\WebSocketPageUnsubscribeSignalDTO;
-use Hilos\Socket\Worker\DTO\AgentStartDTO;
+use Hilos\Socket\WebSocket\DTO\WebSocketGroupSubscribeSignalDTO;
 use Hilos\Socket\Worker\DTO\DaemonAgentMessageDTO;
 use Hilos\Socket\Worker\DTO\WorkerDbSyncCreatedMessageDTO;
+use Hilos\Socket\Worker\DTO\WorkerDbSyncDeletedMessageDTO;
 use Hilos\Socket\Worker\DTO\WorkerDbSyncUpdatedMessageDTO;
-use Hilos\Socket\Worker\DTO\WorkerRtSyncStreamDTO;
-use Hilos\Socket\Worker\DTO\WorkerSourceInterestDTO;
-use Hilos\Socket\Worker\WorkerDaemonClient;
-use Hilos\Socket\Worker\WorkerDTO;
 use Hilos\Testing\IntegrationTest;
 use Hilos\Testing\RollbackIntegrationTestCase;
-use Hilos\Tests\Fixtures\FixtureCleanup;
 use Hilos\Tests\Fixtures\GroupSocketFixture;
-use Hilos\TruthSource\RtTruthSourceRegistry;
 use Hilos\Users\AccountStandingResolver;
 use Hilos\Users\Agent\AbstractUserAgent;
 use Hilos\Utils\Helpers\TimeHelper;
-use ReflectionMethod;
-use ReflectionProperty;
 use SensitiveParameter;
 
-/** The production chat worker over a runtime of the case's own; its agents are started by the master's frame. */
+/** Mounts the profile worker around the cases managed by the rollback harness. */
 abstract class ChatProfilePageOwnerEnvironment extends RollbackIntegrationTestCase
 {
-    protected const string FIRST = 'chat-profile-owner-first';
-    protected const string SECOND = 'chat-profile-owner-second';
-    protected const string EXTRA_TAB = 'chat-profile-owner-extra';
-    protected const string FOREIGN_TAB = 'chat-profile-owner-foreign';
-
-    /** Writes the connections and the uploads the way their owners do on other workers. */
-    private const string RUNTIME_WRITER = 'chat-profile-owner-runtime';
-
-    /**
-     * Most RT passes one streamed fact is given under a loaded box.
-     *
-     * A pass stops at its wall-clock budget, and under load one pass may finish
-     * only a single retirement round at an eighth of the default allowance, so
-     * clearing the shared arena backlog takes up to 512 passes.
-     *
-     * @var int Round count of that bound, so a stuck debt still fails the test
-     */
-    private const int MAX_OWED_RT_PASSES = 512;
-
-    protected AgentManager $agents;
-
-    /** @var array<string, list<string>> Groups each tab was put into by the frames last taken */
-    protected array $joins = [];
-
-    private ?ChatDatabaseReader $databaseReader = null;
-    private ?ChatPageRuntime $runtime = null;
-    private ChatWorkerManager $worker;
-    private ?RtSyncStreamChannel $masterRtStream = null;
-
-    /** @var list<string> Tabs registered in this case so AgentStartDTO treats them as live sockets */
-    private array $connectedTabs = [];
-
-    /** @var list<array{ReflectionProperty, array<string, mixed>}> Reader interest of the process before the case */
-    private array $previousInterest = [];
-
-    /** Mounts a worker that has declared its process-wide reads and holds no agent yet. */
-    protected function prepareIntegrationEnvironment(): void
-    {
-        $this->databaseReader = new ChatDatabaseReader();
-        $this->databaseReader->open();
-        Hilos::$db->forgetLoadedDataForTest();
-        AccountStandingResolver::forgetAll();
-        RtOrdinaryAdmission::reset();
-        $this->runtime = new ChatPageRuntime();
-        // The claims other cases left stand for agents this worker does not run; the runtime fixture puts them back.
-        foreach ([TruthSourceRegistry::class, RtTruthSourceRegistry::class] as $registry) {
-            new ReflectionProperty($registry, 'sources')->setValue(null, []);
-        }
-        foreach (['states', 'byConsumer'] as $name) {
-            $property = new ReflectionProperty(SourceInterestRegistry::class, $name);
-            $this->previousInterest[] = [$property, $property->getValue()];
-            $property->setValue(null, []);
-        }
-        $this->runtime->open(self::RUNTIME_WRITER, new ChatSignalRouter(), self::RUNTIME_WRITER, adminView: false);
-        ExecutionContext::setCurrentAgentId(null);
-        RtTruthSourceRegistry::register(HilosUpload::RT_COLLECTION, TruthSourceKeys::all(), self::RUNTIME_WRITER);
-        Hilos::$db->declareProcessWideReads();
-        Hilos::$rt->declareProcessWideReads();
-
-        $this->worker = new ChatWorkerManager(1);
-        $this->agents = new ReflectionProperty(WorkerManager::class, 'agentManager')->getValue($this->worker);
-        Hilos::$browser->bindPageResender($this->worker);
-        Hilos::$browser->bindSourceOwnerLocator($this->worker);
-    }
-
-    /** Returns the process to the state other cases expect. */
-    protected function releaseIntegrationEnvironment(): void
-    {
-        $this->masterRtStream = null;
-        $this->connectedTabs = [];
-        FixtureCleanup::run(
-            static fn () => RtOrdinaryAdmission::reset(),
-            static fn () => AccountStandingResolver::forgetAll(),
-            static fn () => SourceInterestRegistry::readsWhatItMounts(),
-            function (): void {
-                foreach ($this->previousInterest as [$property, $value]) {
-                    $property->setValue(null, $value);
-                }
-            },
-            fn () => $this->runtime?->close(),
-            fn () => $this->databaseReader?->restore(),
-        );
-    }
-
-    /**
-     * Starts the agent the page's own route names for a connection.
-     *
-     * @param ?int $userId Person behind the connection, or null for a guest
-     * @param string $page Page whose route names the owner
-     * @return string Id of the started agent
-     */
-    protected function startOwner(?int $userId, string $page = ProfilePage::PAGE): string
-    {
-        $agentId = $userId === null
-            ? $this->agents->buildAgentId(Hilos::getPageAgentIndexRoutes()[$page]->fallbackAgentType, null)
-            : $this->agents->buildAgentId(Hilos::getPageRoutes()[$page], (string)$userId);
-        self::assertNotNull($agentId);
-        $this->receive(new AgentStartDTO($agentId, array_values(array_unique([self::FIRST, self::SECOND, ...$this->connectedTabs]))));
-        self::assertTrue($this->agents->hasAgent($agentId));
-
-        return $agentId;
-    }
-
-    /**
-     * @param string $agentId Agent the subscription is addressed to
-     * @param string $tab Subscribing connection
-     * @param string $page Subscribed page key
-     */
-    protected function subscribe(string $agentId, string $tab, string $page = ProfilePage::PAGE): void
-    {
-        $this->deliver(
-            $agentId, SignalTypeConstants::PAGE_SUBSCRIBE,
-            new WebSocketPageSubscribeSignalDTO($tab, $page),
-            SignalSource::WEBSOCKET,
-            page: $page,
-        );
-    }
-
-    /**
-     * @param string $agentId Agent serving the tab
-     * @param string $tab Connection leaving the page
-     * @param string $page Left page key
-     */
-    protected function unsubscribe(string $agentId, string $tab, string $page = ProfilePage::PAGE): void
-    {
-        $this->deliver($agentId, SignalTypeConstants::PAGE_UNSUBSCRIBE, new WebSocketPageUnsubscribeSignalDTO($tab), page: $page);
-        $this->assertReleased($tab);
-    }
-
-    /**
-     * Moves the first tab between owners the way the master does after its person changed.
-     *
-     * @param string $previous Agent the master releases
-     * @param string $next Agent it asks to answer instead
-     * @param string $page Page being handed off
-     */
-    protected function handoff(string $previous, string $next, string $page = ProfilePage::PAGE): void
-    {
-        self::assertNotNull(Hilos::$sr->pageSubscription(self::FIRST));
-        $this->unsubscribe($previous, self::FIRST, $page);
-        $identity = PageHandoffIdentity::current(self::FIRST);
-        self::assertNotNull($identity);
-        $this->deliver(
-            $next, SignalTypeConstants::PAGE_ACCESS_REASSESS,
-            new WebSocketPageSubscribeSignalDTO(self::FIRST, $page),
-            meta: $identity->toMeta(),
-            page: $page,
-        );
-    }
-
-    /**
-     * Delivers a rename another worker wrote and ends the tick of this one.
-     *
-     * @param int $userId Person renamed
-     * @param string $name New name
-     */
-    protected function rename(int $userId, string $name): void
-    {
-        self::storeName($userId, $name);
-        $this->hearRename($userId, $name);
-        $this->endTick();
-    }
-
-    /**
-     * @param int $userId Person another worker renames
-     * @param string $name New name
-     */
-    protected static function storeName(int $userId, string $name): void
-    {
-        Database::sql('UPDATE hilos_user SET name = ? WHERE id = ?', [$name, $userId]);
-    }
-
-    /**
-     * @param int $userId Person renamed by another worker
-     * @param string $name New name
-     */
-    protected function hearRename(int $userId, string $name): void
-    {
-        $this->receive(new WorkerDbSyncUpdatedMessageDTO(new DbSyncUpdatedSignalData(HilosDbContext::users, (string)$userId, [User::name => $name])));
-    }
-
-    /** Sends the open pages what the worker heard, as the end of its tick does. */
-    protected function endTick(): void
-    {
-        self::assertSame([], ExecutionContext::run(new ExecutionFrame(), static fn (): array => Hilos::$browser->flushToSignalRouter()));
-    }
-
-    /**
-     * From here on the worker reads only what a master sends it: what is declared so far has arrived but for one copy,
-     * and what is declared later is reported to the returned master and waited for.
-     *
-     * @param string $late RT collection whose copy is still on its way
-     * @return ChatProfileOwnerMaster Master recording the worker's reports
-     */
-    protected function connectToMaster(string $late): ChatProfileOwnerMaster
-    {
-        $master = new ChatProfileOwnerMaster();
-        self::markArrived(
-            SourceInterestRegistry::collections(SourceChange::KIND_RT),
-            SourceInterestRegistry::collections(SourceChange::KIND_DB),
-            $late,
-        );
-        new ReflectionProperty(WorkerManager::class, 'daemonClient')->setValue($this->worker, $master);
-        SourceInterestRegistry::readsWhatIsDelivered();
-
-        return $master;
-    }
-
-    /**
-     * Sends the worker what it reported and handles the frames that waited for nothing else.
-     *
-     * @param WorkerSourceInterestDTO $report Collections the worker reads
-     * @param ?string $late RT collection whose copy is still on its way, or null when all of them arrive
-     */
-    protected function answerReport(WorkerSourceInterestDTO $report, ?string $late = null): void
-    {
-        self::markArrived($report->rtCollections, $report->dbCollections, $late);
-        // A pass of the worker's loop: it clears the execution context behind every frame, so it stands in no frame of the case.
-        new ReflectionMethod(WorkerManager::class, 'releaseParkedFrames')->invoke($this->worker, microtime(true));
-    }
-
-    /**
-     * @param string $tab Connection to open
-     * @param ?int $userId Person signed in on it, or null for a guest
-     * @param ?int $impersonatorUserId Administrator behind a takeover, or null for an ordinary session
-     * @return int Its session
-     */
-    protected function connect(string $tab, ?int $userId, ?int $impersonatorUserId = null): int
-    {
-        return $this->connectWithSession($tab, $userId, impersonatorUserId: $impersonatorUserId)[0];
-    }
-
-    /**
-     * Inserts a durable session with explicit metadata and registers one live tab on it.
-     *
-     * @param string $tab Connection to open
-     * @param ?int $userId Person signed in on it, or null for a guest
-     * @param ?string $deviceName Session device label
-     * @param ?string $browserTimeZone Browser IANA time zone
-     * @param ?int $createdAt Creation moment in UTC ms, or now when null
-     * @param ?int $lastSeenAt Last-seen moment in UTC ms, or creation moment when null
-     * @param ?int $expiresAt Expiry moment in UTC ms, or null for no expiry
-     * @param ?int $impersonatorUserId Administrator behind a takeover, or null for an ordinary session
-     * @return array{0: int, 1: string} Session id and cookie token
-     */
-    protected function connectWithSession(
-        string $tab,
-        ?int $userId,
-        ?string $deviceName = null,
-        ?string $browserTimeZone = null,
-        ?int $createdAt = null,
-        ?int $lastSeenAt = null,
-        ?int $expiresAt = null,
-        ?int $impersonatorUserId = null,
-    ): array {
-        $token = SessionToken::mint();
-        $created = $createdAt ?? TimeHelper::nowMs();
-        $lastSeen = $lastSeenAt ?? $created;
-        Database::sql(
-            'INSERT INTO hilos_session (token, created_at, last_seen_at, expires_at, user_id, device_name, browser_time_zone, impersonator_user_id)'
-            . ' VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
-            [$token, $created, $lastSeen, $expiresAt, $userId, $deviceName, $browserTimeZone, $impersonatorUserId],
-        );
-        $sessionId = Database::lastInsertId();
-        $this->runtime?->registerConnection($tab, $userId, $token, $sessionId);
-        $this->connectedTabs[] = $tab;
-
-        return [$sessionId, $token];
-    }
-
-    /**
-     * Delivers a live RT connection creation from another worker through the real worker stream and flushes open pages.
-     *
-     * @param string $tab Newly opened tab accept key
-     * @param int $userId Signed-in person
-     * @param string $token Session token
-     * @param int $sessionId Existing durable session id
-     * @return array<string, mixed> Full connection row streamed into the worker
-     */
-    protected function openLiveTab(string $tab, int $userId, string $token, int $sessionId): array
-    {
-        $row = Connection::create($tab, $userId, $token, $sessionId)->toArray();
-        $this->connectedTabs[] = $tab;
-        $this->streamRtSync(new RtSyncCreatedSignalData(ChatRtContext::connections, $tab, $row));
-        $this->endTick();
-
-        return $row;
-    }
-
-    /**
-     * Delivers a live RT connection removal from another worker through the real worker stream and flushes open pages.
-     *
-     * @param string $tab Closed tab accept key
-     * @param array<string, mixed> $previousRow Full connection row before closure
-     */
-    protected function closeLiveTab(string $tab, array $previousRow): void
-    {
-        $this->connectedTabs = array_values(array_filter(
-            $this->connectedTabs,
-            static fn (string $existing): bool => $existing !== $tab,
-        ));
-        $this->streamRtSync(new RtSyncDeletedSignalData(ChatRtContext::connections, $tab, $previousRow));
-        $this->endTick();
-    }
-
-    /**
-     * Delivers a DB sync update of a durable session from another worker and flushes open pages.
-     *
-     * @param int $sessionId Updated session id
-     * @param array<string, mixed> $row Updated session fields
-     * @param array<string, mixed> $previous Previous values of changed fields
-     */
-    protected function hearSessionUpdate(int $sessionId, array $row, array $previous = []): void
-    {
-        $this->receive(new WorkerDbSyncUpdatedMessageDTO(
-            new DbSyncUpdatedSignalData(ChatDbContext::sessions, (string)$sessionId, $row, previous: $previous),
-        ));
-        $this->endTick();
-    }
-
-    /**
-     * Delivers a committed legal acceptance creation fact to the worker and flushes open pages.
-     *
-     * @param int $acceptanceId Created legal acceptance primary key
-     * @param int $userId Person who accepted the revision
-     * @param string $document Accepted document key
-     * @param string $revisionId Accepted revision id
-     * @param int $acceptedAt Acceptance moment in UTC milliseconds
-     */
-    protected function hearLegalAcceptanceCreated(
-        int $acceptanceId,
-        int $userId,
-        string $document,
-        string $revisionId,
-        int $acceptedAt,
-    ): void {
-        $this->receive(new WorkerDbSyncCreatedMessageDTO(new DbSyncCreatedSignalData(
-            HilosDbContext::legalAcceptances,
-            (string)$acceptanceId,
-            [
-                EntityLegalAcceptance::id => $acceptanceId,
-                EntityLegalAcceptance::user_id => $userId,
-                EntityLegalAcceptance::document => $document,
-                EntityLegalAcceptance::revision_id => $revisionId,
-                EntityLegalAcceptance::accepted_at => $acceptedAt,
-            ],
-        )));
-        $this->endTick();
-    }
-
-    /**
-     * Inserts one legal acceptance row before agents load the person's acceptance set.
-     *
-     * @param int $userId Person holding the revision
-     * @param LegalDocument $document Declared legal document
-     * @param string $revisionId Declared revision id
-     * @param int $acceptedAt Acceptance moment in UTC milliseconds
-     */
-    protected static function seedLegalAcceptance(
-        int $userId,
-        LegalDocument $document,
-        string $revisionId,
-        int $acceptedAt,
-    ): void {
-        Database::sql(
-            'INSERT INTO hilos_legal_acceptance (user_id, document, revision_id, accepted_at) VALUES (?, ?, ?, ?)',
-            [$userId, $document->value, $revisionId, $acceptedAt],
-        );
-    }
-
-    /**
-     * Seeds sign-in methods, passkey credential, second-factor app, backup code and wait setting for one person.
-     *
-     * @param int $userId Person to seed facts for
-     * @param string $appLabel Authenticator label
-     * @return array{0: int, 1: int, 2: int} OAuth identity id, passkey identity id, and passkey credential id
-     */
-    protected static function seedProfileFacts(int $userId, string $appLabel = 'Own app'): array
-    {
-        $now = TimeHelper::nowMs();
-        Database::sql(
-            'INSERT INTO hilos_identity (user_id, type, identifier, provider, verified, created_at, updated_at)'
-            . " VALUES (?, 'oauth', ?, 'github', 1, ?, ?)",
-            [$userId, 'github:sessions-' . $userId, $now, $now],
-        );
-        $oauthIdentityId = Database::lastInsertId();
-        $credentialId = 'cred-sessions-' . $userId;
-        Database::sql(
-            'INSERT INTO hilos_identity (user_id, type, identifier, verified, created_at, updated_at)'
-            . " VALUES (?, 'passkey', ?, 1, ?, ?)",
-            [$userId, $credentialId, $now, $now],
-        );
-        $passkeyIdentityId = Database::lastInsertId();
-        Database::sql(
-            'INSERT INTO hilos_passkey_credential'
-            . ' (identity_id, user_id, credential_id, public_key, algorithm, sign_count, user_handle, label, created_at)'
-            . ' VALUES (?, ?, ?, ?, -7, 0, ?, ?, ?)',
-            [$passkeyIdentityId, $userId, $credentialId, '-----BEGIN PUBLIC KEY-----', 'handle-' . $userId, 'Laptop key', $now],
-        );
-        $credentialRowId = Database::lastInsertId();
-        Database::sql(
-            'INSERT INTO hilos_second_factor (user_id, label, secret, confirmed_at, created_at)'
-            . " VALUES (?, ?, 'JBSWY3DPEHPK3PXP', ?, ?)",
-            [$userId, $appLabel, $now, $now],
-        );
-        Database::sql(
-            'INSERT INTO hilos_second_factor_backup_code (user_id, code, created_at) VALUES (?, ?, ?), (?, ?, ?)',
-            [$userId, 'codea' . $userId, $now, $userId, 'codeb' . $userId, $now],
-        );
-        Database::sql(
-            'INSERT INTO hilos_second_factor_setting (user_id, reset_wait_days, updated_at) VALUES (?, 10, ?)',
-            [$userId, $now],
-        );
-
-        return [$oauthIdentityId, $passkeyIdentityId, $credentialRowId];
-    }
-
-    /** @param ?int $userId Person the first tab's session now belongs to, or null after a sign-out */
-    protected function bindFirst(?int $userId): void
-    {
-        $sessionId = Hilos::$rt->connections[self::FIRST]->sessionId;
-        $previousUserId = Hilos::$rt->connections[self::FIRST]->userId;
-        Database::sql('UPDATE hilos_session SET user_id = ? WHERE id = ?', [$userId, $sessionId]);
-        $this->receive(new WorkerDbSyncUpdatedMessageDTO(new DbSyncUpdatedSignalData(
-            ChatDbContext::sessions,
-            (string)$sessionId,
-            [EntitySession::user_id => $userId],
-            previous: [EntitySession::user_id => $previousUserId],
-        )));
-        self::asRuntimeWriter(static fn () => Hilos::$rt->connections[self::FIRST]->actions->bindUser($userId));
-        $this->endTick();
-        $this->takeFrames();
-    }
-
-    /**
-     * @param int $sessionId Existing session the first tab is switching to
-     * @param int $userId Person signed in on that session
-     * @param string $token Token of that session
-     */
-    protected function switchFirstSession(int $sessionId, int $userId, #[SensitiveParameter] string $token): void
-    {
-        self::asRuntimeWriter(static fn () => Hilos::$rt->connections[self::FIRST]->actions->applySessionIdentity(
-            $sessionId, $userId, $token,
-        ));
-        $this->endTick();
-        $this->takeFrames();
-    }
-
-    /**
-     * @param string $key Catalog setting to arrange for this case
-     * @param string $value Value the application reads during the case
-     */
-    protected static function setSignInSetting(string $key, string $value): void
-    {
-        $owner = new SettingsLibraryAgent()->getId();
-        TruthSourceRegistry::register(
-            HilosDbContext::settings,
-            TruthSourceKeys::all(),
-            $owner,
-            TruthSourceOperations::of(TruthSourceOperation::Add, TruthSourceOperation::Update),
-        );
-        ExecutionContext::run(new ExecutionFrame(agentId: $owner), static function () use ($key, $value): void {
-            $setting = Hilos::$db->settings[$key] ?? null;
-            if ($setting === null) {
-                Hilos::$db->settings->actions->add($key, $value, Hilos::$setting->catalog());
-            } else {
-                $setting->actions->updateValue($value);
-            }
-        });
-    }
-
-    /**
-     * Leaves a tab with a draft whose last attachment was refused as a picture.
-     *
-     * @param string $tab Connection holding the draft
-     * @param int $userId Person behind it
-     * @param string $text Draft's text
-     * @param string ...$filenames Its attachments, in order
-     */
-    protected static function refuseLastPicture(string $tab, int $userId, string $text, string ...$filenames): void
-    {
-        self::asRuntimeWriter(static function () use ($tab, $userId, $text, $filenames): void {
-            foreach ($filenames as $filename) {
-                Hilos::$rt->hilosUploads->actions->open(
-                    $tab, "upload of {$filename}", ChatAttachmentUploadTarget::NAME, $userId, $filename, 'image/png', 1, "unused {$filename}",
-                );
-            }
-            $uploads = array_map(static fn (string $filename): string => "upload of {$filename}", $filenames);
-            Hilos::$rt->connections[$tab]->actions->startOutboundModeration($text, $uploads);
-            Hilos::$rt->connections[$tab]->actions->failOutboundModeration(
-                ConnectionRuntimeConstants::OUTBOUND_MODERATION_PHASE_REJECTED, 'violence', $uploads[array_key_last($uploads)],
-            );
-        });
-    }
-
-    /**
-     * @param string $name Display name
-     * @param bool $admin Whether the person holds administrator rights
-     * @return int Id of the new person
-     */
-    protected static function person(string $name, bool $admin = false): int
-    {
-        Database::sql('INSERT INTO hilos_user (name, admin, block) VALUES (?, ?, 0)', [$name, $admin ? 1 : 0]);
-
-        return Database::lastInsertId();
-    }
-
-    /**
-     * Seeds one confirmed sign-in method, one confirmed authenticator and one backup code outside this worker.
-     *
-     * @param int $userId Owner of the profile rows
-     * @param string $identifier Unique OAuth subject
-     * @param string $authenticatorLabel Confirmed authenticator label
-     * @param string $backupCode Unused backup code
-     * @param int $createdAt Moment in epoch milliseconds
-     * @return int Inserted identity id
-     */
-    protected static function seedProfileMethods(
-        int $userId,
-        string $identifier,
-        string $authenticatorLabel,
-        string $backupCode,
-        int $createdAt,
-    ): int {
-        Database::sql(
-            'INSERT INTO hilos_identity (user_id, type, identifier, provider, verified, created_at, updated_at) '
-                . 'VALUES (?, ?, ?, ?, 1, ?, ?)',
-            [$userId, IdentityType::OAUTH, $identifier, 'github', $createdAt, $createdAt],
-        );
-        $identityId = Database::lastInsertId();
-        Database::sql(
-            'INSERT INTO hilos_second_factor (user_id, label, secret, confirmed_at, created_at) VALUES (?, ?, ?, ?, ?)',
-            [$userId, $authenticatorLabel, 'JBSWY3DPEHPK3PXP', $createdAt, $createdAt],
-        );
-        Database::sql(
-            'INSERT INTO hilos_second_factor_backup_code (user_id, code, created_at) VALUES (?, ?, ?)',
-            [$userId, $backupCode, $createdAt],
-        );
-
-        return $identityId;
-    }
-
-    /**
-     * @param int $userId Owner of the export request
-     * @param int $requestedAt Request moment in epoch milliseconds
-     * @return int Inserted export id
-     */
-    protected static function storePreparingExport(int $userId, int $requestedAt): int
-    {
-        Database::sql(
-            'INSERT INTO hilos_data_export (user_id, state, requested_at) VALUES (?, ?, ?)',
-            [$userId, DataExportState::PREPARING, $requestedAt],
-        );
-
-        return Database::lastInsertId();
-    }
-
-    /**
-     * @param int $userId Owner of the ready copy
-     * @param int $requestedAt Request moment in epoch milliseconds
-     * @param int $finishedAt Completion moment in epoch milliseconds
-     * @param int $expiresAt Expiry moment in epoch milliseconds
-     * @param string $storedName Stored archive file name
-     * @param int $sizeBytes Archive size in bytes
-     * @return int Inserted export id
-     */
-    protected static function storeReadyExport(
-        int $userId,
-        int $requestedAt,
-        int $finishedAt,
-        int $expiresAt,
-        string $storedName,
-        int $sizeBytes,
-    ): int {
-        Database::sql(
-            'INSERT INTO hilos_data_export (user_id, state, requested_at, finished_at, expires_at, stored_name, size_bytes, time_zone) '
-                . 'VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
-            [$userId, DataExportState::READY, $requestedAt, $finishedAt, $expiresAt, $storedName, $sizeBytes, 'UTC'],
-        );
-
-        return Database::lastInsertId();
-    }
-
-    /**
-     * @param int $exportId Existing export row id
-     * @param int $finishedAt Completion moment in epoch milliseconds
-     * @param int $expiresAt Expiry moment in epoch milliseconds
-     * @param string $storedName Stored archive file name
-     * @param int $sizeBytes Archive size in bytes
-     */
-    protected static function finishExportInDatabase(
-        int $exportId,
-        int $finishedAt,
-        int $expiresAt,
-        string $storedName,
-        int $sizeBytes,
-    ): void {
-        Database::sql(
-            'UPDATE hilos_data_export SET state = ?, finished_at = ?, expires_at = ?, stored_name = ?, size_bytes = ?, time_zone = ? '
-                . 'WHERE id = ?',
-            [DataExportState::READY, $finishedAt, $expiresAt, $storedName, $sizeBytes, 'UTC', $exportId],
-        );
-    }
-
-    /**
-     * Delivers DB_SYNC_CREATED for a preparing export written by the data export worker.
-     *
-     * @param int $exportId Inserted export row id
-     * @param int $userId Owner of the export
-     * @param int $requestedAt Request moment in epoch milliseconds
-     */
-    protected function hearDataExportCreated(int $exportId, int $userId, int $requestedAt): void
-    {
-        $this->receive(new WorkerDbSyncCreatedMessageDTO(new DbSyncCreatedSignalData(
-            HilosDbContext::dataExports,
-            (string)$exportId,
-            [
-                EntityDataExport::id => $exportId,
-                EntityDataExport::user_id => $userId,
-                EntityDataExport::state => DataExportState::PREPARING,
-                EntityDataExport::requested_at => $requestedAt,
-                EntityDataExport::finished_at => null,
-                EntityDataExport::expires_at => null,
-                EntityDataExport::stored_name => null,
-                EntityDataExport::size_bytes => null,
-                EntityDataExport::time_zone => null,
-            ],
-        )));
-    }
-
-    /**
-     * Delivers DB_SYNC_UPDATED for an export finished ready by the data export worker.
-     *
-     * @param int $exportId Existing export row id
-     * @param int $finishedAt Completion moment in epoch milliseconds
-     * @param int $expiresAt Expiry moment in epoch milliseconds
-     * @param string $storedName Stored archive file name
-     * @param int $sizeBytes Archive size in bytes
-     */
-    protected function hearDataExportReady(
-        int $exportId,
-        int $finishedAt,
-        int $expiresAt,
-        string $storedName,
-        int $sizeBytes,
-    ): void {
-        $this->receive(new WorkerDbSyncUpdatedMessageDTO(new DbSyncUpdatedSignalData(
-            HilosDbContext::dataExports,
-            (string)$exportId,
-            [
-                EntityDataExport::state => DataExportState::READY,
-                EntityDataExport::finished_at => $finishedAt,
-                EntityDataExport::expires_at => $expiresAt,
-                EntityDataExport::stored_name => $storedName,
-                EntityDataExport::size_bytes => $sizeBytes,
-                EntityDataExport::time_zone => 'UTC',
-            ],
-        )));
-    }
-
-    /**
-     * @param int $userId Person whose erasure has begun
-     * @param int $nowMs Current moment in epoch milliseconds
-     */
-    protected static function startAccountErasure(int $userId, int $nowMs): void
-    {
-        Database::sql(
-            'INSERT INTO hilos_account_deletion (user_id, requested_at, effective_at, started_at) VALUES (?, ?, ?, ?)',
-            [$userId, $nowMs, $nowMs, $nowMs],
-        );
-    }
-
-    /**
-     * @param int $userId Folded account id
-     * @param int $survivorUserId Survivor account id
-     * @param int $mergedAt Merge moment in epoch milliseconds
-     */
-    protected static function markAccountMerged(int $userId, int $survivorUserId, int $mergedAt): void
-    {
-        Database::sql(
-            'INSERT INTO hilos_user_merge (user_id, survivor_user_id, merged_at) VALUES (?, ?, ?)',
-            [$userId, $survivorUserId, $mergedAt],
-        );
-    }
-
-    /**
-     * Accepts only the superseded first chat terms revision so the person's standing is frozen.
-     *
-     * @param int $userId Person to freeze on lapsed terms
-     * @param int $acceptedAt Acceptance moment in epoch milliseconds
-     */
-    protected static function freezeOnPreviousTerms(int $userId, int $acceptedAt): void
-    {
-        Database::sql(
-            'INSERT INTO hilos_legal_acceptance (user_id, document, revision_id, accepted_at) VALUES (?, ?, ?, ?)',
-            [$userId, LegalDocument::TERMS->value, '2026-09-17', $acceptedAt],
-        );
-        AccountStandingResolver::forgetAll();
-    }
-
-    /** @return list<int|string> Export row ids currently held in this worker's ORM cache */
-    protected static function cachedDataExportIds(): array
-    {
-        $collection = Hilos::$db->getObjectCollection(HilosDbContext::dataExports);
-        self::assertInstanceOf(Objects::class, $collection);
-
-        return array_keys(new ReflectionProperty(Objects::class, 'objects')->getValue($collection));
-    }
-
-    /**
-     * @param ?GroupSocketFixture $socket Optional socket master to apply queued group joins to
-     * @return array<string, PageResponseSignalData|PageSubscriptionErrorSignalData> The one page frame each tab was sent, in the order of sending
-     */
-    protected function takeFrames(?GroupSocketFixture $socket = null): array
-    {
-        $this->joins = [];
-        $frames = [];
-        while (($signal = Hilos::$sr->getNextQueuedSignal()) !== null) {
-            if ($signal instanceof GroupOperationDispatch) {
-                $socket?->apply($signal);
-                $this->joins[$signal->acceptKey][] = $signal->operation->group;
-                continue;
-            }
-            $frame = $signal->data instanceof WebSocketSignalData ? $signal->data->data : null;
-            if ($frame instanceof PageResponseSignalData || $frame instanceof PageSubscriptionErrorSignalData) {
-                $tab = $signal->data->targetAcceptKey;
-                self::assertNotNull($tab);
-                self::assertArrayNotHasKey($tab, $frames, 'One frame for a tab');
-                $frames[$tab] = $frame;
-            }
-        }
-
-        return $frames;
-    }
-
-    /**
-     * Counts the SELECT statements of some work. The rollback scope asks for the session's SQL mode before every statement,
-     * and that question is a SELECT too, so the count is taken off what counting alone costs, and zero means no statement at all.
-     *
-     * @param callable(): mixed $work Work to measure
-     * @return int Zero when it made no statement, more otherwise
-     */
-    protected static function selectsOf(callable $work): int
-    {
-        $idle = self::selectCount();
-        $before = self::selectCount();
-        $work();
-
-        return self::selectCount() - $before - ($before - $idle);
-    }
-
-    /** @return int SELECT statements made on the test connection so far */
-    private static function selectCount(): int
-    {
-        return (int)Database::sql("SHOW SESSION STATUS LIKE 'Com_select'")->firstRow()['Value'];
-    }
-
-    /** @param string $tab Connection that must hold neither a subscription nor any source of its page */
-    private function assertReleased(string $tab): void
-    {
-        self::assertNull(Hilos::$sr->pageSubscription($tab));
-        foreach ([SourceChange::KIND_DB, SourceChange::KIND_RT] as $kind) {
-            self::assertSame([], SourceInterestRegistry::collectionsOfConsumer(SourceConsumer::page($tab), $kind));
-        }
-    }
-
-    /**
-     * @param string $agentId Agent addressed by the master
-     * @param string $type Page signal type
-     * @param SignalDataInterface $payload Page request
-     * @param string $source Logical source of the request
-     * @param array<string, int|string> $meta Handoff metadata
-     * @param string $page Subscribed page key
-     */
-    private function deliver(
-        string $agentId,
-        string $type,
-        SignalDataInterface $payload,
-        string $source = SignalSource::DAEMON,
-        array $meta = [],
-        string $page = ProfilePage::PAGE,
-    ): void {
-        $this->receive(new DaemonAgentMessageDTO($agentId, new SignalDTO(
-            new SignalSource($source), new SignalType($type), new SignalName($page), $payload, $meta,
-        )));
-    }
-
-    /**
-     * Streams one RT sync fact from the master and drains every RT pass the worker still owes.
-     *
-     * @param RtSyncSignalDataInterface $signalData RT sync fact streamed from the master
-     */
-    private function streamRtSync(RtSyncSignalDataInterface $signalData): void
-    {
-        $this->masterRtStream ??= new RtSyncStreamChannel(
-            fn (RtSyncStreamFrame $frame) => $this->receive(new WorkerRtSyncStreamDTO($frame)),
-            static fn (): null => null,
-        );
-        $this->masterRtStream->send($signalData);
-
-        $pass = new ReflectionMethod(WorkerManager::class, 'runRtPass');
-        $owes = new ReflectionMethod(WorkerManager::class, 'hasRtPassWork');
-        for ($passes = 0; $passes < self::MAX_OWED_RT_PASSES && $owes->invoke($this->worker); $passes++) {
-            ExecutionContext::run(new ExecutionFrame(), fn () => $pass->invoke($this->worker));
-        }
-        self::assertFalse($owes->invoke($this->worker), 'The RT passes the worker owed are run');
-    }
-
-    /** @param WorkerDTO $message Frame of the master, handled outside any agent */
-    protected function receive(WorkerDTO $message): void
-    {
-        ExecutionContext::run(new ExecutionFrame(), fn () => $this->worker->handleDaemonMessage($message));
-    }
-
-    /**
-     * @param list<string> $rtCollections RT collections whose state arrived
-     * @param list<string> $dbCollections DB collections whose word arrived
-     * @param ?string $late RT collection to leave out
-     */
-    private static function markArrived(array $rtCollections, array $dbCollections, ?string $late): void
-    {
-        foreach ([
-            SourceChange::KIND_RT => array_diff($rtCollections, [$late]),
-            SourceChange::KIND_DB => $dbCollections,
-        ] as $kind => $collectionKeys) {
-            foreach ($collectionKeys as $collectionKey) {
-                SourceInterestRegistry::markReady($kind, $collectionKey);
-            }
-        }
-    }
-
-    /** @param callable(): mixed $write Runtime write of an owner outside this worker */
-    private static function asRuntimeWriter(callable $write): void
-    {
-        ExecutionContext::run(new ExecutionFrame(agentId: self::RUNTIME_WRITER), $write);
-    }
+    use ChatProfilePageOwnerFixture;
 }
 
 /**
  * The migrated profile pages of chat are served by the agent of the person behind the tab, and by
- * the users library for a guest (HIL-2701, HIL-2704, HIL-2709).
+ * the users library for a guest (HIL-2701, HIL-2704, HIL-2705, HIL-2709).
  *
  * Every frame goes through the production chat worker, and the agents are the ones each page's route names.
  */
@@ -2163,6 +1314,269 @@ final class ChatProfilePageOwnerIntegrationTest extends ChatProfilePageOwnerEnvi
         $this->assertRefusedGuest(ProfileAgreementsPage::PAGE);
     }
 
+    /** Open notification tabs receive full answers after address and device facts are applied by the worker. */
+    public function testNotificationsRefreshAddressesAndPushOnActiveTabsAndReuseWarmMemory(): void
+    {
+        $page = ProfileNotificationsPage::PAGE;
+        $userId = self::person('Alex');
+        $foreignUserId = self::person('Robin');
+        $this->connect(self::FIRST, $userId);
+        $this->connect(self::SECOND, $userId);
+        $this->connect(self::FOREIGN_TAB, $foreignUserId);
+        $owner = $this->startOwner($userId, $page);
+        $foreignOwner = $this->startOwner($foreignUserId, $page);
+        $notifications = $this->startAgent(HilosAgentType::HILOS_NOTIFICATIONS_LIBRARY);
+        $settings = $this->startAgent(HilosAgentType::HILOS_SETTINGS_LIBRARY);
+        ExecutionContext::run(new ExecutionFrame(agentId: $settings), static function (): void {
+            $key = new PushDeliveryChannel()->enabledSettingKey();
+            $setting = Hilos::$db->settings[$key] ?? null;
+            if ($setting === null) {
+                Hilos::$db->settings->actions->add($key, true, Hilos::$setting->catalog());
+            } else {
+                $setting->actions->updateValue(true);
+            }
+        });
+
+        $unverified = 'unconfirmed@example.test';
+        $address = 'alex@example.test';
+        $controlAddress = 'robin@example.test';
+        $identity = ExecutionContext::run(new ExecutionFrame(agentId: $owner), static function () use ($userId, $unverified): IdentityItem {
+            Hilos::$db->identities->createSmsIdentity($userId, '+12025550123');
+
+            return Hilos::$db->identities->createPasswordIdentity($userId, $unverified, 'Local test password');
+        });
+        $identityId = $identity->id;
+        self::assertNotNull($identityId);
+        ExecutionContext::run(
+            new ExecutionFrame(agentId: $foreignOwner),
+            static fn () => Hilos::$db->identities->createMagicLinkIdentity($foreignUserId, $controlAddress),
+        );
+        $expiredDevice = self::createPushDevice($notifications, $userId, 'https://push.example.test/expired');
+        self::assertTrue(ExecutionContext::run(
+            new ExecutionFrame(agentId: $owner),
+            static fn () => Hilos::$db->pushSubscriptions->actions->markGoneOwned($userId, $expiredDevice, EntityPushSubscription::INITIAL_REVISION),
+        ));
+        $this->takeFrames();
+
+        $this->subscribe($owner, self::FIRST, $page);
+        $first = $this->notificationAnswers(self::FIRST)[self::FIRST];
+        $this->assertServedBy(HilosAgentType::HILOS_USER, (string)$userId, $page);
+        self::assertSame(
+            new NotificationChannelPreferenceProjector()->sectionData($userId)->toArray(),
+            $first->data[ProfileNotificationsPage::NOTIFICATION_SECTION],
+        );
+        self::assertSame(ProfileSignInPage::PAGE, $first->data[ProfileNotificationsPage::ADDRESS_SECTION][PageCatalogConstants::WIRE_CHILD_PAGE]);
+        self::assertArrayHasKey(ProfileNotificationsPage::SECOND_FACTOR_SECTION, $first->data);
+        self::assertArrayHasKey(ProfileNotificationsPage::PROFILE_PHOTO_SECTION, $first->data);
+        self::assertNotificationAddress($first, MailDeliveryChannel::NAME, false);
+        self::assertNotificationAddress($first, PushDeliveryChannel::NAME, false);
+
+        self::assertSame(0, self::selectsOf(fn () => $this->subscribe($owner, self::SECOND, $page)));
+        self::assertSame($first->data, $this->notificationAnswers(self::SECOND)[self::SECOND]->data);
+
+        $this->subscribe($foreignOwner, self::FOREIGN_TAB, $page);
+        $foreign = $this->notificationAnswers(self::FOREIGN_TAB)[self::FOREIGN_TAB];
+        self::assertNotificationAddress($foreign, MailDeliveryChannel::NAME, true, $controlAddress);
+
+        // The rollback fixture feeds the committed facts through the same worker entry as a remote write.
+        ExecutionContext::run(new ExecutionFrame(agentId: $owner), static fn () => $identity->markVerified());
+        $this->receive(new WorkerDbSyncUpdatedMessageDTO(new DbSyncUpdatedSignalData(
+            HilosDbContext::identities,
+            (string)$identityId,
+            [EntityIdentity::verified => true],
+            previous: [EntityIdentity::verified => false],
+        )));
+        $this->endTick();
+        foreach ($this->notificationAnswers(self::FIRST, self::SECOND) as $answer) {
+            self::assertNotificationAddress($answer, MailDeliveryChannel::NAME, true, $unverified);
+        }
+
+        self::assertSame(1, ExecutionContext::run(
+            new ExecutionFrame(agentId: $owner),
+            static fn () => Hilos::$db->identities->changeEmail($userId, $unverified, $address),
+        ));
+        $this->receive(new WorkerDbSyncUpdatedMessageDTO(new DbSyncUpdatedSignalData(
+            HilosDbContext::identities,
+            (string)$identityId,
+            [EntityIdentity::identifier => $address],
+            previous: [EntityIdentity::identifier => $unverified],
+        )));
+        $this->endTick();
+        foreach ($this->notificationAnswers(self::FIRST, self::SECOND) as $answer) {
+            self::assertNotificationAddress($answer, MailDeliveryChannel::NAME, true, $address);
+        }
+
+        $endpoint = 'https://push.example.test/active';
+        $device = self::createPushDevice($notifications, $userId, $endpoint);
+        $this->receive(new WorkerDbSyncCreatedMessageDTO(new DbSyncCreatedSignalData(
+            HilosDbContext::pushSubscriptions, (string)$device, Hilos::$db->pushSubscriptions[$device]->toArray(),
+        )));
+        $this->endTick();
+        foreach ($this->notificationAnswers(self::FIRST, self::SECOND) as $answer) {
+            self::assertNotificationAddress($answer, PushDeliveryChannel::NAME, true);
+        }
+
+        $subscription = Hilos::$db->pushSubscriptions[$device];
+        self::assertTrue(ExecutionContext::run(
+            new ExecutionFrame(agentId: $owner),
+            static fn () => $subscription->actions->renewOwned($userId, $endpoint, $subscription->p256dh, $subscription->auth, 'Test browser'),
+        ));
+        $this->receive(new WorkerDbSyncUpdatedMessageDTO(new DbSyncUpdatedSignalData(
+            HilosDbContext::pushSubscriptions, (string)$device, [EntityPushSubscription::user_agent => $subscription->userAgent],
+        )));
+        $this->endTick();
+        self::assertSame([], $this->takeFrames(), 'Device metadata leaves the notification address unchanged');
+
+        self::assertTrue(ExecutionContext::run(
+            new ExecutionFrame(agentId: $owner),
+            static fn () => Hilos::$db->pushSubscriptions->actions->markGoneOwned($userId, $device, $subscription->revision),
+        ));
+        $this->receive(new WorkerDbSyncUpdatedMessageDTO(new DbSyncUpdatedSignalData(
+            HilosDbContext::pushSubscriptions,
+            (string)$device,
+            [EntityPushSubscription::gone_at => $subscription->goneAt],
+            previous: [EntityPushSubscription::gone_at => null],
+        )));
+        $this->endTick();
+        foreach ($this->notificationAnswers(self::FIRST, self::SECOND) as $answer) {
+            self::assertNotificationAddress($answer, PushDeliveryChannel::NAME, false);
+        }
+
+        $this->unsubscribe($owner, self::SECOND, $page);
+
+        // Both deletions name their owner. Only the remaining tab of that owner gets a full answer for the pass.
+        $deletedIdentity = $identity->toArray();
+        $deletedDevice = Hilos::$db->pushSubscriptions[$device]->toArray();
+        ExecutionContext::run(new ExecutionFrame(agentId: $owner), static function () use ($userId, $identityId, $device): void {
+            Hilos::$db->identities->deleteIdentity($userId, $identityId);
+            self::assertTrue(Hilos::$db->pushSubscriptions->actions->removeOwned($userId, $device));
+        });
+        $this->receive(new WorkerDbSyncDeletedMessageDTO(new DbSyncDeletedSignalData(
+            HilosDbContext::identities, (string)$identityId, $deletedIdentity,
+        )));
+        $this->receive(new WorkerDbSyncDeletedMessageDTO(new DbSyncDeletedSignalData(
+            HilosDbContext::pushSubscriptions, (string)$device, $deletedDevice,
+        )));
+        $this->endTick();
+        $updated = $this->notificationAnswers(self::FIRST)[self::FIRST];
+        self::assertNotificationAddress($updated, MailDeliveryChannel::NAME, false);
+        self::assertNotificationAddress($updated, PushDeliveryChannel::NAME, false);
+
+        self::assertSame(0, self::selectsOf(static fn () => Hilos::$browser->resendPageWhole($page, self::FIRST)));
+        self::assertSame($updated->data, $this->notificationAnswers(self::FIRST)[self::FIRST]->data);
+        self::assertSame(0, self::selectsOf(fn () => $this->subscribe($owner, self::SECOND, $page)));
+        self::assertSame($updated->data, $this->notificationAnswers(self::SECOND)[self::SECOND]->data);
+    }
+
+    /** The regular channel action answers its caller once, updates both tabs, and leaves a matching full snapshot. */
+    public function testNotificationsToggleCorrelatesTheReplyAndUpdatesBothTabsAndTheFullSnapshot(): void
+    {
+        $page = ProfileNotificationsPage::PAGE;
+        $userId = self::person('Alex');
+        $this->connect(self::FIRST, $userId);
+        $this->connect(self::SECOND, $userId);
+        $owner = $this->startOwner($userId, $page);
+        $library = $this->startAgent(HilosAgentType::HILOS_NOTIFICATIONS_LIBRARY);
+        ExecutionContext::run(
+            new ExecutionFrame(agentId: $owner),
+            static fn () => Hilos::$db->identities->createMagicLinkIdentity($userId, 'alex@example.test'),
+        );
+        $this->takeFrames();
+
+        $group = NotificationGroup::forUser($userId);
+        foreach ([self::FIRST, self::SECOND] as $tab) {
+            $this->subscribe($owner, $tab, $page);
+            $first = $this->notificationAnswers($tab)[$tab];
+            self::assertTrue(self::notificationChannel($first, MailDeliveryChannel::NAME)[NotificationChannelState::allowed]);
+            Hilos::$sr->subscribeToGroup(
+                $group, new WebSocketGroupSubscribeSignalDTO($tab, $group), membershipGeneration: Hilos::$rt->connections[$tab]->membershipGeneration,
+            );
+        }
+
+        $requestId = 'mute-email';
+        $toggle = new NotificationChannelPreferenceActionDTO(MailDeliveryChannel::NAME, false);
+        $this->deliverNotificationSignal(new SignalDTO(
+            new SignalSource(SignalSource::WEBSOCKET),
+            new SignalType(SignalTypeConstants::ACTION),
+            new SignalName($toggle->getAction()),
+            new WebSocketActionSignalDTO(self::FIRST, $toggle->getAction(), $toggle->toArray(), $requestId),
+        ), $library);
+        $ask = Hilos::$sr->getNextQueuedSignal();
+        self::assertInstanceOf(SignalDTO::class, $ask);
+        self::assertSame(HilosSignalConstants::HILOS_USER_NOTIFICATION_CHANNEL_SET, $ask->signalName->getName());
+        self::assertNull(Hilos::$sr->getNextQueuedSignal(), 'The library waits for the personal owner');
+        $this->deliverNotificationSignal($ask, $owner);
+
+        $changed = Hilos::$sr->getNextQueuedSignal();
+        self::assertInstanceOf(SignalDTO::class, $changed);
+        self::assertSame(NotificationSignalName::PREFERENCES_CHANGED, $changed->signalName->getName());
+        self::assertInstanceOf(WebSocketSignalData::class, $changed->data);
+        self::assertInstanceOf(NotificationPreferencesChangedSignalData::class, $changed->data->data);
+        self::assertSame([MailDeliveryChannel::NAME => false], $changed->data->data->channels);
+        $recipients = [];
+        foreach (Hilos::$sr->localClientCandidates($changed) as $destination) {
+            self::assertInstanceOf(WebSocketDestination::class, $destination);
+            self::assertSame($group, $destination->group);
+            $recipients[] = $destination->acceptKey;
+        }
+        self::assertSame([self::FIRST, self::SECOND], $recipients);
+
+        $handover = Hilos::$sr->getNextQueuedSignal();
+        self::assertInstanceOf(SignalDTO::class, $handover);
+        self::assertSame(HilosSignalConstants::HILOS_USER_NOTIFICATION_WRITE_DONE, $handover->signalName->getName());
+        $this->deliverNotificationSignal($handover, $library);
+        $preference = Hilos::$db->notificationPreferences->whereColumnIs(NotificationPreference::userId, $userId)->first();
+        self::assertNotNull($preference?->id);
+        $this->receive(new WorkerDbSyncCreatedMessageDTO(new DbSyncCreatedSignalData(
+            HilosDbContext::notificationPreferences, (string)$preference->id, $preference->toArray(),
+        )));
+        $this->endTick();
+        $reply = Hilos::$sr->getNextQueuedSignal();
+        self::assertInstanceOf(SignalDTO::class, $reply);
+        self::assertSame(SignalConstants::ACTION_SUCCESS, $reply->signalName->getName());
+        self::assertInstanceOf(WebSocketSignalData::class, $reply->data);
+        self::assertSame(self::FIRST, $reply->data->targetAcceptKey);
+        self::assertInstanceOf(PageActionSuccessSignalData::class, $reply->data->data);
+        self::assertSame([$toggle->getAction(), $requestId], [$reply->data->data->action, $reply->data->data->requestId]);
+        self::assertNull(Hilos::$sr->getNextQueuedSignal());
+
+        Hilos::$browser->resendPageWhole($page, self::SECOND);
+        $updated = $this->notificationAnswers(self::SECOND)[self::SECOND];
+        self::assertFalse(self::notificationChannel($updated, MailDeliveryChannel::NAME)[NotificationChannelState::allowed]);
+    }
+
+    /**
+     * @param string $library Notifications library allowed to create the device
+     * @param int $userId Owner of the new device
+     * @param string $endpoint Device endpoint
+     * @return int Persisted device id
+     */
+    private static function createPushDevice(string $library, int $userId, string $endpoint): int
+    {
+        ExecutionContext::run(
+            new ExecutionFrame(agentId: $library),
+            static fn () => Hilos::$db->pushSubscriptions->actions->subscribe($userId, $endpoint, 'browser-key', 'browser-auth', null),
+        );
+        $device = Hilos::$db->pushSubscriptions->readIdentityByEndpoint($endpoint);
+        self::assertNotNull($device);
+
+        return $device->subscriptionId;
+    }
+
+    /**
+     * @param SignalDTO $signal Browser action or agent handover to route through the worker
+     * @param string $expectedAgent Worker agent the ordinary route should name
+     */
+    private function deliverNotificationSignal(SignalDTO $signal, string $expectedAgent): void
+    {
+        $destinations = new ChatSignalRouter()->getDestinations($signal);
+        self::assertCount(1, $destinations);
+        self::assertInstanceOf(AgentDestination::class, $destinations[0]);
+        $agentId = $this->agents->buildAgentId($destinations[0]->agentType, $destinations[0]->agentIndex);
+        self::assertSame($expectedAgent, $agentId);
+        $this->receive(new DaemonAgentMessageDTO($agentId, $signal));
+    }
+
     public function testRevisionHistoryResendsToActiveOwnerTabsAndReusesRebuiltMemory(): void
     {
         $page = ProfileAgreementsHistoryPage::PAGE;
@@ -3312,32 +2726,5 @@ final class ChatProfilePageOwnerIntegrationTest extends ChatProfilePageOwnerEnvi
         $item = self::sessionsPayload($frame)->lists[ProfileSessionsBrowserList::LIST][PagePayload::items][0];
 
         return array_column($item[PagePayload::slots][ChatRtContext::connections], null, SelfConnectionSignalData::acceptKey);
-    }
-}
-
-/** A master that is always connected and keeps what the worker sends it. */
-final class ChatProfileOwnerMaster extends WorkerDaemonClient
-{
-    /** @var list<WorkerSourceInterestDTO> Reports of what the worker reads, in order */
-    private array $reports = [];
-
-    /** @param WorkerDTO|array<string, mixed> $data Frame of the worker */
-    public function send(WorkerDTO|array $data): void
-    {
-        if ($data instanceof WorkerSourceInterestDTO) {
-            $this->reports[] = $data;
-        }
-    }
-
-    /** @return bool Always true: the link of the case never drops */
-    public function isConnected(): bool
-    {
-        return true;
-    }
-
-    /** @return WorkerSourceInterestDTO What the worker last said it reads */
-    public function lastReport(): WorkerSourceInterestDTO
-    {
-        return $this->reports[array_key_last($this->reports)];
     }
 }

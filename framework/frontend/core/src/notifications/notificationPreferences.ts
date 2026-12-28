@@ -3,7 +3,13 @@
 // notification group. The shared store never makes an optimistic toggle.
 import { z } from 'zod'
 import { type HilosPageCrumb } from '../routing/hilosPageIdentity.js'
-import { type HilosConnection } from '../connection/HilosConnection.js'
+import { hilosPageTurn } from '../routing/pageTurn.js'
+import {
+  hasCurrentSessionAnswer,
+  isProjectSignalFromCurrentSocket,
+  type HilosConnection,
+} from '../connection/HilosConnection.js'
+import { sessionUserId } from '../session/sessionScope.js'
 import { type ScopeManager } from '../state/ScopeManager.js'
 import {
   computedSignal,
@@ -80,6 +86,7 @@ export type HilosNotificationChannelState = z.infer<typeof channelStateSchema>
  * to render the always-on line when the project declares any mandatory type.
  */
 export const notificationPreferencesSectionSchema = z.looseObject({
+  userId: z.number().int().positive(),
   channels: z.array(channelStateSchema),
   mandatoryNote: z.boolean(),
 })
@@ -125,12 +132,18 @@ export interface HilosNotificationPreferencesStore {
   /** The channels whose toggle is mid-flight, so the view shows a per-row loader. */
   readonly pending: ReadonlySignal<ReadonlySet<string>>
   /**
-   * Replace the section from a fresh subscription payload (the authoritative
-   * snapshot). Clears any pending toggles — the snapshot settles them all.
+   * Apply an authoritative section snapshot. Clears pending toggles by default.
    *
    * @param section The section rows plus the mandatory note.
+   * @param options Keep pending toggles when refreshing the current subscription.
    */
-  applySection(section: HilosNotificationPreferencesSection): void
+  applySection(
+    section: Pick<
+      HilosNotificationPreferencesSection,
+      'channels' | 'mandatoryNote'
+    >,
+    options?: { readonly preservePending?: boolean },
+  ): void
   /**
    * Apply a live changed map: set each listed channel's `allowed` to the map value
    * and settle its pending toggle. Channels absent from the map (e.g. a no-address
@@ -150,8 +163,7 @@ export interface HilosNotificationPreferencesStore {
   markPending(channel: string): void
   /**
    * Clear a channel's pending toggle without changing its state — the view calls
-   * this when the action send fails or is rejected, so a settled snapshot never
-   * arrives to clear it.
+   * this when the action send fails or is rejected.
    *
    * @param channel The channel whose toggle to settle.
    */
@@ -188,10 +200,10 @@ export function createHilosNotificationPreferencesStore(): HilosNotificationPref
     channels,
     mandatoryNote,
     pending,
-    applySection(section) {
+    applySection(section, { preservePending = false } = {}) {
       channels.set(section.channels)
       mandatoryNote.set(section.mandatoryNote)
-      pending.set(new Set())
+      if (!preservePending) pending.set(new Set())
     },
     applyChangedMap(changed) {
       channels.set(
@@ -291,8 +303,98 @@ export interface HilosProfileNotificationsContext {
   readonly scopes: ScopeManager
 }
 
+type ConfirmedSection = HilosNotificationPreferencesSection | null
+
+const confirmedSections = new WeakMap<
+  ScopeManager,
+  WritableSignal<ConfirmedSection>
+>()
+
+function confirmedSection(
+  scopes: ScopeManager,
+): WritableSignal<ConfirmedSection> {
+  let section = confirmedSections.get(scopes)
+  if (!section) {
+    section = createSignal<ConfirmedSection>(null)
+    confirmedSections.set(scopes, section)
+  }
+  return section
+}
+
+/**
+ * The accepted section for the current page and signed-in person. A confirmed
+ * section can have no channels. Null means the page cannot offer actions yet.
+ *
+ * @param scopes The tab's scope manager.
+ */
+export function hilosNotificationPreferencesSnapshot(
+  scopes: ScopeManager,
+): ReadonlySignal<ConfirmedSection> {
+  return confirmedSection(scopes)
+}
+
+/**
+ * Keep the page answer across view mounts. Only an admitted delivery can
+ * supply a candidate, and only this socket's session can confirm it.
+ *
+ * @param connection The page subscription's connection.
+ * @param scopes The scopes bound to that connection.
+ */
+export function bindNotificationPreferencesSnapshot(
+  connection: HilosConnection,
+  scopes: ScopeManager,
+) {
+  const confirmed = confirmedSection(scopes)
+  const person = sessionUserId(scopes)
+  let owner = hasCurrentSessionAnswer(connection) ? person.get() : null
+  let candidate: ConfirmedSection = null
+
+  function clear(): void {
+    candidate = null
+    confirmed.set(null)
+  }
+
+  function publish(): void {
+    confirmed.set(candidate?.userId === owner ? candidate : null)
+  }
+
+  const stopPage = subscribeSignal(
+    computedSignal(() => scopes.page()),
+    clear,
+  )
+  const stopState = connection.on('state', (state) => {
+    if (state !== 'connected') {
+      owner = null
+      clear()
+    }
+  })
+
+  return {
+    session(): void {
+      const next = person.get()
+      // Keep a page that arrived ahead of this session. Retire the old
+      // person's section even if that person returns before another answer.
+      if (next !== owner && candidate?.userId !== next) candidate = null
+      owner = next
+      publish()
+    },
+    accept(raw: unknown): void {
+      const parsed = notificationPreferencesSectionSchema.safeParse(raw)
+      candidate = parsed.success ? parsed.data : null
+      publish()
+    },
+    stop(): void {
+      stopPage()
+      stopState()
+      clear()
+    },
+  }
+}
+
 /**
  * Feed the preference store from one page's initial answer and live changes.
+ * Match its snapshot's profile owner to the current session before publishing it.
+ * End a toggle's wait when its socket or session ends, even if the scope survives.
  *
  * @param context The page's connection and scope manager.
  * @param store The store to feed, defaulting to the shared preferences store.
@@ -302,17 +404,25 @@ export function startHilosNotificationPreferences(
   context: HilosProfileNotificationsContext,
   store: HilosNotificationPreferencesStore = hilosNotificationPreferences,
 ): () => void {
-  const section = context.scopes.pageDataSignal(
-    PROFILE_NOTIFICATION_PREFERENCES_SECTION,
-  )
-  function applySection(raw: unknown): void {
-    const parsed = notificationPreferencesSectionSchema.safeParse(raw)
-    if (parsed.success) store.applySection(parsed.data)
+  const source = hilosNotificationPreferencesSnapshot(context.scopes)
+  let displayed: ConfirmedSection = null
+  function apply(section: ConfirmedSection): void {
+    const preservePending = displayed?.userId === section?.userId
+    displayed = section
+    if (section) store.applySection(section, { preservePending })
+    else store.clear()
   }
-  applySection(section.get())
-  const stopSection = subscribeSignal(section, applySection)
+  apply(source.get())
+  const stopSection = subscribeSignal(source, apply)
+  const stopTurns = subscribeSignal(hilosPageTurn, () => {
+    for (const channel of store.pending.get()) store.clearPending(channel)
+  })
   const stopChanged = context.connection.on('projectSignal', (signal) => {
-    if (signal.type === NOTIFICATION_SIGNAL_PREFERENCES_CHANGED) {
+    if (
+      signal.type === NOTIFICATION_SIGNAL_PREFERENCES_CHANGED &&
+      isProjectSignalFromCurrentSocket(signal) &&
+      source.get()
+    ) {
       store.applyChangedMap(
         (signal.data as HilosNotificationPreferencesChanged).channels,
       )
@@ -320,6 +430,7 @@ export function startHilosNotificationPreferences(
   })
   return () => {
     stopSection()
+    stopTurns()
     stopChanged()
     store.clear()
   }
