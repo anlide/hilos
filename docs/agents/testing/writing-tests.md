@@ -47,8 +47,9 @@ a time-based test may wait on.
   text can stay untouched:** the test exists for the code, not the other way round.
   A closed vulnerability is the one defect that gets no reproducing test — see
   [A protection is tested without attacking it](#a-protection-is-tested-without-attacking-it).
-- A green new test is not yet a useful one: name the line whose removal turns it red —
-  see [A green test is not yet a proof](#a-green-test-is-not-yet-a-proof).
+- Before choosing a fixture, trace the behavior you promise to the assertion
+  that would fail if it broke. See
+  [A green test is not yet a proof](#a-green-test-is-not-yet-a-proof).
 - **A second process inside a unit test is the last step of that ladder.** The
   ladder is [A cross-process defect is an e2e defect first](selective.md#a-cross-process-defect-is-an-e2e-defect-first): e2e first, the
   stand gateway when the missing participant is an external service, a second
@@ -130,15 +131,25 @@ a time-based test may wait on.
 
 ## A green test is not yet a proof
 
-This section holds for every new or changed test — PHP unit and integration,
-TypeScript unit and component, e2e.
+When planning, writing or reviewing a PHP, TypeScript or end-to-end test,
+start from the behavior the change must deliver or preserve. For each claim,
+trace one example from input to observation.
 
-**For every branch, guard and fallback the change adds, name the test that turns
-red when that line is removed.** If there is none, the branch is not covered,
-whatever the color of the suite. The cheapest way to find out is to break the
-line while developing, watch the test go red and put the line back. Breaking it
-is a working step, not a gate — the verdict on a change still comes from one full
-run; answering the question is not optional.
+- **Where does the decision happen?** Enter before it. Passing an already
+  parsed DTO skips the parser. Calling the agent directly skips worker dispatch.
+- **What would go wrong on this path?** Pick an input that distinguishes that
+  failure from a similar one. A missing table can prove how a query error is
+  reported. To prove what happens on reconnect, exercise a lost connection.
+- **Who could tell, and when?** Assert what that consumer receives at that
+  point. Check assembled text in the response and callback state inside the
+  callback. If the claim is about a particular attempt, tie the observation
+  to that attempt.
+
+**For every branch, guard and fallback the change adds, name the test that
+turns red when that line is removed.** If the example bypasses the decision
+or the assertion still passes, the claim remains unproved. Answer the
+question even when the test came from a plan. Temporarily breaking the line
+and restoring it is optional. The verdict still comes from one full run.
 
 A test that stays green on a broken line usually has one of four shapes:
 
@@ -152,9 +163,13 @@ A test that stays green on a broken line usually has one of four shapes:
    is green when the pass never ran; "the row is gone" is green on a table page
    that never held it. Assert the presence first in the same place — the same
    search, page or queue — or assert that the pass ran.
-3. **A comparison looser than the claim.** A substring accepts `today, 11:30:05`
-   for `today, 11:30`; a partial match accepts a message delivered twice. Compare
-   the whole value, and the count where a repeat is a defect.
+3. **A comparison looser than the claim.** Before counting a reply as success,
+   check it against the receiver's contract, using its schema where available.
+   Validate required fields, types and ranges on each side before comparing
+   readings. Two snapshots can agree on an invalid election term. Compare
+   the whole promised value and, where repeats matter, the count. To prove
+   links and values survived a load, check the linked keys and the values
+   that must stay unchanged afterwards. A row count can hide both errors.
 4. **A result another cause also produces.** A choice kept "without a reload" is
    there after a reload too. Assert the cause beside the result: `markDocument`
    and `expectDocumentUnchanged` in `framework/frontend/e2e/page.ts`.

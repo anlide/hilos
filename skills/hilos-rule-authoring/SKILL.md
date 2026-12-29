@@ -43,9 +43,11 @@ skill wrappers. Start with `agents.md`, then read
 10. When a rule touches DB entity shape, RT item shape, signal DTO payloads, or
     routes, preserve the contract approval gate and stop before implementation
     changes to those surfaces.
-11. Before the commit, check every added or edited sentence against the code that
-    decides it, a sentence dictated by the plan included; see "A Sentence Is
-    Checked Against Its Code" in `docs/agents/rule-authoring.md`.
+11. When drafting a claim or example, use “A Sentence Is Checked Against Its
+    Code” in `docs/agents/rule-authoring.md` for current and planned behavior.
+    Before committing, recheck every added or edited sentence against the
+    code, including wording from the task. Check future claims against the
+    agreed contract as well.
 12. When a change lands behavior a doc marks `(not in the code yet — HIL-<n>)`,
     grep `docs/` for that key, correct the sentence and clear the marker in the
     same commit; see "A Rule Written Ahead Of Its Code" in

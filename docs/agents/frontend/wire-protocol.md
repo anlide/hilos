@@ -232,6 +232,10 @@ belongs to the current socket: opening or closing a socket clears it, and that
 socket's welcome sets it. This capability does not override the server's live
 protected-mode admission check or the collector's separate freeze check.
 
+When changing what the client can send after a welcome, check the
+[order of updates and notifications](core-and-connection.md#the-one-exception-a-node-frozen-for-a-destructive-operation)
+starting with the first `buildMismatch` listener.
+
 ### Browser analytics entry (FE→BE)
 
 `analytics_entry` is a browser-to-server text frame with these seven fields in
@@ -857,15 +861,16 @@ in [The Raw-Byte Pool](../architecture/uploads.md#the-raw-byte-pool).
 
 A build timestamp lives in `.env` (`HILOS_BUILD_TIMESTAMP`, `dev` when unset),
 is bumped at build time, and is carried in the `handshake` welcome frame — the
-first frame the server sends on every connection. The SPA compares it on every
-connect and reconnect; on mismatch it forces a page refresh to load the new
-build. There is one global
-build-version, not a per-message-type version — this handles a long-lived
-no-refresh SPA outliving a backend redeploy.
+first frame the server sends on every connection. The SPA compares it on
+every connect and reconnect. On mismatch, `createHilosConnection` defaults to
+a full-page reload. One build version covers all message types so a long-lived
+tab can detect a backend redeploy.
 
-A stale build is not the only thing that forces a reload: a node leaving
-protected mode forces one too, for a different reason and on a different frame
-(see [core-and-connection.md](core-and-connection.md)).
+A single welcome can report both a build mismatch and the end of protected
+mode after a disconnect. If a custom `onBuildMismatch` replaces the socket,
+preserve the
+[lift notification](core-and-connection.md#the-one-exception-a-node-frozen-for-a-destructive-operation)
+when the new socket's welcome confirms the lift.
 
 With a modal open and an unsaved draft, the refresh is not yanked out from under
 the edit. The user keeps editing; a yellow warning by Save signals that a new

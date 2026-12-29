@@ -293,6 +293,18 @@ other than `SELECT` or `SHOW` leaves a warning with the query template, never it
 parameter values. Inside a transaction, the rule below applies instead: the lost
 link is not reopened after `BEGIN`.
 
+**When the current read must fail on the first lost connection**, scope that
+synchronous read to `Database::withoutReconnectRetries($read, $index)` on the
+physical connection the query uses. For SQL on the current index, pass
+`Database::getCurrentIndex()`. Let the failure reach the caller as a read
+error. A later successful read could describe a different state.
+
+On that index the driver skips the reconnect delay and replay of the failed
+statement. A new statement in such a scope may still open an empty slot once
+if the usual connection and transaction rules allow it. The scope restores
+the previous policy on exit. Explicit `Database::connect()` calls keep their
+own policy.
+
 ## The edges
 
 - **A commit with no open transaction** is refused with

@@ -79,8 +79,17 @@ one code is standing, so the field has something it could take.
 | a new tab of the same profile | the maintenance stub, held the same way |
 | a tab opened *before* the mode was entered | the maintenance stub, and without being reloaded to it — the push that raises the stub skips nobody |
 | the verification window opening | the ordinary application, for the browser that started the operation, for every member of the circle photographed at the freeze, and for any browser holding a code: a frame of its own reaches that session, so every tab of it leaves the stub at once and none of them needs an F5. The page behind the stub is answered too — by the server for a page it already held, and by the tab itself for a page subscribe the freeze refused: `PageSubscription` sends it when the mode stops holding the connection; the notification bell joins its group again at the same moment, refused or not, because nothing on the server answers a group a second time (HIL-1079) |
-| a reconnect | the same answer the first socket got: the welcome frame is computed per connection, on every connection |
-| the mode lifting | a full-page reload |
+| a reconnect | a fresh welcome with the state for this connection, which can include a lift the tab missed while offline |
+| the mode lifting | a full-page reload by default |
+
+**Apply the welcome's send permissions before notifying listeners.** Set
+`analyticsEnabled` and the protected-mode status before emitting
+`buildMismatch`. If a listener replaces the socket, stop delivering that
+welcome. Otherwise, compare the mode with the last status published to
+listeners and publish any change before `handshake`. This lets the next
+welcome announce a lift applied but never published on the old socket.
+For a separate `protectedMode` push, publish even an unchanged status and
+use it for subsequent welcome comparisons.
 
 **The reload on the way out is full, and that is not cosmetic.** A page is sent
 its data snapshot exactly once, in reply to `page_subscribe`; everything after

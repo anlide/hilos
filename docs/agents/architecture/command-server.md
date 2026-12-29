@@ -281,6 +281,16 @@ followed by the values of those payload fields separated by spaces. By default, 
 source carries only the command name. The value that the command writes is never declared
 as an address.
 
+Check a read command's guarantees along its whole path.
+
+- If it must fail on the first lost database connection, check the reader's
+  [reconnect policy](../orm/transactions.md#a-connection-lost-outside-a-transaction).
+  The driver can replay a single `SELECT`.
+- If it must make no database writes, check how `WorkerManager` dispatches it
+  with Change Log enabled. Omitting `ADDRESS` leaves the command name in
+  [the receipt](change-log.md#the-receipt) when the worker opens one. Even a
+  receipt deleted on return required a write before the handler ran.
+
 Handle it on that agent and always reply (ok or error), on every path:
 
 

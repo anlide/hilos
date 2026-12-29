@@ -159,14 +159,21 @@ Before the commit, open the code that decides each sentence and compare:
    number, a list of callers, fields or cases. Search the tree for what it
    covers. When something is missing, or another file can extend the list, write
    the criterion instead of the list.
-2. **A condition** — *when the variant is available*, *for both ladders*. Read
-   the branch and write its condition, not a wider one. Check a sentence carried
-   over from a neighboring module, or restating another document, as if it were
-   new: there it was true of something else.
-3. **The present tense.** It says the code does this today. Behavior another
-   leaf will land carries the marker of the next section — in an anti-pattern,
-   an example and a table row too. A plan that named no leaf for it left a gap:
-   name the gap in the hand-over instead of dropping the marker.
+2. **A condition.** Trace the claim from the caller through the deciding
+   branch to the recipient. Include any prerequisite the caller must supply
+   and any later check that can change the outcome. Vary one condition.
+   Would the sentence predict the right result in both cases? For “first” or
+   “once”, name what starts the count again. For example, a row can be created
+   again after a reset that deletes it. Check copied text against its new
+   context just as you would a new sentence.
+3. **Present or planned?** Use the present tense for what the code does today.
+   When another leaf will land the behavior, start from the agreed contract
+   and check each example against the parts already in place. Carry the
+   deciding conditions into the example. For instance, distinguish a new
+   arrival from another delivery of the same arrival and say which keeps the
+   key. Mark future behavior as described below, even in an anti-pattern,
+   example or table row. If the plan names no implementing leaf, report the
+   gap in the hand-over instead of dropping the marker.
 
 The change that makes an old sentence false corrects it in the same commit.
 After removing a test, renaming a symbol or changing a count, search `docs/` and
