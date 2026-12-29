@@ -125,20 +125,6 @@ NGINX_TEST_HTTPS_PORT=0 docker compose --env-file docker/.env \
 Omit the first `--env-file` when `docker/.env` is absent. The Hilos website
 test stack has no published browser HTTPS port and supplies only its test origin.
 
-## Rollout across upcoming changes
-
-`HILOS_ORIGINS` is required in the environment catalog (`EnvCatalogStub`) and
-validated at daemon startup (`InstallationOrigins::assertConfigured()`). Keep the
-per-feature keys listed under *Available in this version* set alongside the list
-until their readers switch as described below.
-
-Every statement, table row, or example caption in this chapter that describes
-behavior not yet in the codebase carries `(not in the code yet — HIL-<n>)`
-naming the change that implements it. Markers always appear in prose or captions
-outside copyable configuration blocks so snippets stay clean to copy. Each
-implementing change verifies the wording against the code and removes its own
-marker in the same commit.
-
 ## Walkthrough 1: Single-origin site
 
 The simplest production or staging deployment serves HTML pages, HTTP endpoints,
@@ -318,139 +304,186 @@ carries strict boundaries:
   `SameSite=Strict` cookies on cross-site WebSocket connections, so independent
   sites always keep separate sessions.
 
-## Walkthrough 3: Changing the primary origin and staging copies
+<a id="walkthrough-3-changing-the-primary-origin-and-staging-copies"></a>
+## Walkthrough 3: Updating, moving, and making a staging copy
 
-Moving an existing installation to a new primary public address is a different
-operation from standing up an independent staging copy of its database. Keep the
-two cases separate so a migration preserves existing user credentials while an
-isolated copy never inherits production domains.
+### First update on the existing address
 
-### Same installation vs. an isolated staging copy
+1. Keep the installation's database, persistent application files, public
+   address and `APP_ENV`. Set `HILOS_ORIGINS=https://old.example.org` in this
+   single-origin example. Pass the same complete, ordered list to the first
+   frontend build and every daemon. For a multi-origin installation, keep
+   every public entrance still in use, including language and WebSocket
+   origins. Check the
+   [proxy configuration](#proxy-configuration-before-enforcement) before
+   routing traffic to the new release.
+2. Remove the following keys from the **new** deployment's configuration
+   before its first build and start.
 
-When migrating the **same installation** (or rehearsing that exact primary-origin
-change on a staging mirror of the cutover procedure), update the first entry of
-`HILOS_ORIGINS` from the previous primary origin to the new full origin,
-including any non-standard port. Keep the existing language settings if they
-pass the
-[startup check for language addresses](#language-hosts-vs-the-primary-origin)
-with the proposed list. This includes installations with no language hosts
-configured. A single origin also passes the check when its host matches
-`HILOS_LANGUAGE_MAIN_HOST` and `HILOS_LANGUAGE_HOSTS` is empty. If a language
-host moves, update the corresponding language setting and apply it with the
-new list at startup.
+   | Retired key | Address used by the new release |
+   |---|---|
+   | `HILOS_SITE_ORIGIN` | First origin for prerender and static SEO |
+   | `HILOS_WEBAUTHN_ORIGIN` | Full list for allowed passkey origins |
+   | `OAUTH_REDIRECT_URI` | First origin plus `/auth/callback` |
+   | `HILOS_MAGIC_LINK_URL` | First origin plus `/auth/magic` |
+   | `HILOS_SECOND_FACTOR_CANCEL_URL` | First origin plus `/auth/second-factor/cancel` |
+   | `HILOS_STATUS_URL` | First origin plus `/status` |
 
-In this I18N example, the primary origin and the main language host move
-together. `HILOS_LANGUAGE_HOSTS` is empty throughout.
+   Keep the provider's existing settings, credentials and account links. A
+   saved `oauth_redirect_uri` row can stay in the database, where Settings
+   lists it outside the catalog. If the computed callback differs from the
+   address registered with an enabled provider, register the complete new
+   callback before deploying. Before the update, record the provider, client
+   ID, scope and key source shown in the admin for each enabled provider.
+   Record only the source indicator for the key. Keep the key value private.
+
+   **Temporary exception for existing passkeys.** If the installation already
+   has passkeys and has yet to record their relying-party domain, supply the
+   previous bare domain in `HILOS_WEBAUTHN_RP_ID` before the first start. The
+   domain can be a parent of the public host. Keep the variable through any
+   failed start until the record is confirmed.
+3. Prepare the new build before the cutover. For this single-installation
+   sequence, stop the old application and every process that can write to its
+   database before changing application or proxy mounts. Keep the existing
+   database, change journal and persistent application files. Publish the new
+   frontend files and start the updated daemon against that same database so
+   its normal migrations run. Confirm the schema is current and, when passkeys
+   are enabled, check the single
+   `hilos_webauthn_rp` row for the expected `rp_id` and `environment`. Once
+   those fields match the existing passkey domain and environment, remove
+   `HILOS_WEBAUTHN_RP_ID` and restart the daemon with the resulting
+   configuration. Confirm that the row still holds the same values. Route
+   visitor traffic to the new release only after the page and required agents
+   are ready.
+4. Open the existing HTTPS address in a browser. Check for the welcome
+   (`handshake` on `/ws`) and wait for the page to become ready. From a
+   signed-out tab, check that an existing passkey opens its original profile.
+   In the admin, confirm that each recorded provider, client ID, scope and key
+   source is unchanged. Start a fresh OAuth sign-in using an existing provider
+   link. In the authorization request, check the provider endpoint, client ID,
+   scope and the callback shown in the admin. Verify that sign-in opens the
+   existing profile. Check links in newly generated messages and the static
+   files served by the proxy against the
+   [expected outputs](#subsystem-transition-and-expected-outputs).
+
+### Subsequent move of the same installation
+
+Keep the existing database, application data, `APP_ENV`, and recorded passkey
+domain. Reorder the list so the new public address comes first. This example
+keeps the previous public address open as a secondary entrance. If the site
+uses language hosts, align them with the proposed list before starting, including
+the main host when the per-language mapping is empty. Each origin used by a
+separate language host needs the main host and every language host on its
+scheme and port. See the [language address startup check](#language-hosts-vs-the-primary-origin).
 
 ```dotenv
-HILOS_ORIGINS=https://old.example.org
-HILOS_LANGUAGE_MAIN_HOST=old.example.org
+HILOS_ORIGINS=https://new.example.net:8443,https://old.example.org
 ```
 
-Start the same installation with both new values.
+1. Provision DNS, TLS and proxy routing. Keep normal application routing on the
+   listed browser entrances. Their proxies forward the external `Host` with
+   its port and any incoming `Origin`. Keep HTTPS on the recorded passkey
+   domain. If it is a separate, unlisted domain used only for passkeys, follow
+   the [proxy rule for the Related Origins document](#former-rpid-domain-proxy).
+   Before cutover, register `https://new.example.net:8443/auth/callback` with
+   every enabled provider. Record the provider, client ID, scope and key source
+   shown in the admin for each enabled provider. Record only the source
+   indicator for the key. Keep the key value private.
+2. Build and publish fresh static files with the new list and recreate every
+   daemon container with exactly that list and the matching language settings.
+   Outside Compose, restart each daemon with the updated environment.
+3. Wait for a WebSocket welcome and a ready page on each retained browser
+   entrance. Verify that the saved passkey domain and environment are unchanged.
+   Fetch `GET /.well-known/webauthn` over HTTPS on the passkey domain and check
+   that `origins` contains both entries in the order shown above, including
+   `:8443` on the first. In a browser that supports Related Origin Requests,
+   start as a guest at the new address and use an existing key to open its
+   original profile. Confirm the browser can fetch that document.
+4. In the admin, confirm that each recorded provider, client ID, scope and key
+   source is unchanged. Start a fresh OAuth sign-in from the secondary address.
+   In the authorization request, check the provider endpoint, client ID, scope
+   and the callback shown in the admin. Check that the popup actually returns
+   to that callback, the exchange succeeds, the waiting screen closes, and the
+   original tab opens the existing profile. Begin again any unfinished sign-in
+   or linking attempt that started before the callback switch, even if the
+   OAuth state format stayed the same.
+5. Check newly generated email links against the full primary address,
+   including the second-factor removal cancellation and Status links when
+   enabled. From the secondary address, request a sign-in link for one
+   verification profile and a code for a different verification profile. Open
+   the link on the primary address and enter the separately issued code in its
+   original secondary tab. Wait for both successful sign-ins, session rotation
+   and new WebSocket welcomes. Confirm that each tab reaches its expected
+   profile and that independent browser sessions remain separate. Fetch
+   `robots.txt` and `sitemap.xml` through HTTPS and compare them with the new
+   build, including the `Sitemap` line and every `<loc>` scheme, host, port and
+   path.
 
-```dotenv
-HILOS_ORIGINS=https://new.example.net:8443
-HILOS_LANGUAGE_MAIN_HOST=new.example.net
-```
+### Separate staging copy
 
-This removes `https://old.example.org` from `HILOS_ORIGINS`. The installation
-keeps its saved `rpId` of `old.example.org`. The former domain can serve just
-[`/.well-known/webauthn`](#former-rpid-domain-proxy) over HTTPS.
+1. Before the first staging start, either make the copy's
+   `HILOS_LANGUAGE_MAIN_HOST` and `HILOS_LANGUAGE_HOSTS` agree with its
+   `HILOS_ORIGINS` list or remove those language-host bindings for this
+   single-entry example. `HILOS_LANGUAGE_MAIN_HOST` must still be listed in
+   `HILOS_ORIGINS` even when `HILOS_LANGUAGE_HOSTS` is empty. Follow the existing
+   [language address startup check](#language-hosts-vs-the-primary-origin).
+   After the updated source has recorded its passkey domain, pause its writes
+   and take the data and journal snapshot at the same point. Restore the
+   [data database and its change journal](../agents/architecture/change-log.md#backup-and-restore)
+   together into an empty, separate database instance. Use synthetic data for
+   this rehearsal and preserve its passkey records. An anonymizing restore
+   clears those records. Copy any required application files separately.
+   Confirm the source domain and environment are present in the restored data
+   before the first staging start.
+2. Give the copy a distinct recognized environment, its own network, database,
+   directories, frontend build and public address. This example assumes the
+   source runs in an environment other than `staging`. An unrecognized
+   `APP_ENV` resolves to `prod`. Isolate mail and provider endpoints
+   before opening the copy. Use a test inbox and provider emulator for a
+   synthetic rehearsal, with external delivery disabled.
 
-When running an **independent staging copy** — including a staging environment
-loaded from a separate copy of the production database — treat it as its own
-installation with its own environment, its own public origins, and its own
-passkey relying-party domain (`rpId`). The copy takes that domain by itself: the
-record names the environment it was made in, and in another environment the
-first start replaces it with the host of the copy's own first `HILOS_ORIGINS`
-entry. Passkeys carried over in the copy answer to the production domain and do
-not sign in there. Give the copy an `APP_ENV` that names another environment.
-Hilos tells apart `prod`, `staging`, `dev`, `local` and `test`, under those names
-or their synonyms (`production`, `stg`, `ci` and the like), and any name it does
-not recognize counts as `prod`. So the copy needs one of these other than `prod`:
-in the source's environment it counts as the same installation and keeps the
-production domain.
-To rehearse a primary-origin change on the copy, start it on its old list first,
-so that it has a domain on record to keep.
+   ```dotenv
+   APP_ENV=staging
+   HILOS_ORIGINS=https://staging.example.org
+   ```
+3. Build, deploy and start with the copy's own list. On startup the users
+   library replaces the copied domain record with the host of the first
+   staging origin and its environment. Verify the single
+   `hilos_webauthn_rp` row, the HTTPS Related Origins document with just the
+   staging origin, the computed OAuth callback, newly issued links, and the
+   served static files. Repeat those checks after a restart. Passkeys remain
+   scoped to the domain under which they were registered. Use separate staging
+   credentials. Finally, confirm the source still has its original domain
+   record and environment, its chosen primary address, and its existing profile.
 
-An independent staging copy has its own list.
+### What the Tasks rehearsal covered
 
-```dotenv
-HILOS_ORIGINS=https://staging.example.org
-```
-
-During a primary-origin migration, **do not** recreate the installation from
-scratch, **do not** edit database rows by hand, and **do not** delete all
-registered passkeys at once.
-
-### Primary-origin migration sequence
-
-Use the following order when moving an existing installation from
-`https://old.example.org` to `https://new.example.net:8443`:
-
-1. **Prepare before switching:**
-   - **Check language addresses.** Check `HILOS_LANGUAGE_MAIN_HOST` and
-     `HILOS_LANGUAGE_HOSTS` against the proposed `HILOS_ORIGINS` before
-     switching. If the main language host is moving, prepare its new bare host
-     name in `HILOS_LANGUAGE_MAIN_HOST` and apply it with the new list at
-     startup, as in the
-     [same-installation example](#same-installation-vs-an-isolated-staging-copy).
-     Include the intended main host even when `HILOS_LANGUAGE_HOSTS` is empty.
-     If separate language hosts are configured, include each of them too. For
-     each origin used by a separate language host, list the main host and every
-     language host on that origin's scheme and port. For example, switching from
-     `https://de.example.net:8443` to the main host
-     `new.example.net` requires `https://new.example.net:8443`. A missing
-     destination fails the [daemon's startup check](#language-hosts-vs-the-primary-origin).
-   - **Find the passkey domain (`rpId`).** Read `rp_id` and `environment` in
-     `hilos_webauthn_rp`. The domain may be a parent such as `example.org`
-     even when the old primary host was `old.example.org`. If this move also
-     upgrades an installation with passkeys and no record yet, keep
-     `HILOS_WEBAUTHN_RP_ID` set to the old domain until you verify the record
-     in the intended environment ([Passkeys (WebAuthn)](#passkeys-webauthn)).
-   - **Prepare domains, HTTPS, and reverse proxies:** Provision DNS, TLS
-     certificates, and reverse proxy routing for `https://new.example.net:8443`.
-     Keep HTTPS active on the `rpId` domain so its reverse proxy can forward the
-     single path `GET /.well-known/webauthn` to an allowed entrance of the
-     installation ([example](#former-rpid-domain-proxy)).
-   - **Pre-register the new OAuth callback URL:** The callback moves together
-     with the primary origin. Register the complete new callback address —
-     including the port, `https://new.example.net:8443/auth/callback` — with
-     every enabled OAuth provider before changing the primary origin.
-   - **Drop the former OAuth callback overrides:** A non-empty
-     `oauth_redirect_uri` setting saved by an earlier version is not read; it
-     stays in the database and is visible in Settings. Remove
-     `OAUTH_REDIRECT_URI` from the environment: it is not read either
-     ([OAuth callbacks](#oauth-callbacks-and-provider-settings)).
-2. **Rebuild, redeploy, and update all nodes:**
-   - Pass the full `HILOS_ORIGINS` list starting with `https://new.example.net:8443`
-     to the frontend build, **rebuild and redeploy the static files**, and
-     recreate **every daemon container** with that same list and the matching
-     language host configuration. Outside Compose, restart each daemon with
-     the updated process environment.
-   - **Restarting daemon nodes without rebuilding and redeploying static files
-     does not fix already-emitted build outputs** (`robots.txt`, `sitemap.xml`,
-     prerendered `canonical` tags, or bundled client configuration).
-3. **Verify full URLs (including port) after cutover:**
-   - Check the resulting URLs and documents across every subsystem against the
-     full new primary origin `https://new.example.net:8443` (including `:8443`),
-     comparing them with the transition tables below — including
-     `https://new.example.net:8443/auth/magic?email=user%40example.org&token=<magic-token>`,
-     `https://new.example.net:8443/auth/second-factor/cancel?token=<cancel-token>`,
-     `https://new.example.net:8443/auth/callback`,
-     `https://new.example.net:8443/sitemap.xml` in Vue/React prerender and
-     Angular static builds, and `GET /.well-known/webauthn` on the `rpId` domain.
-   - End-to-end verification of the live primary-origin update procedure across
-     an installation is tracked separately (not in the code yet — HIL-2839).
+The full continuous Tasks rehearsal on the previous target snapshot upgraded
+one installation in place from schema 142 to 152, moved its primary address to an
+HTTPS origin with an explicit port, and started and restarted a separate
+staging copy. It checked
+the original profiles, the retained passkey domain, the staging record,
+generated links, and the served static files. During the move, the first
+listed origin supplied the generated addresses even with stale address
+overrides present. A separate fresh-build check covered WebSocket
+readiness on both addresses, a new OAuth attempt with an existing link, and
+sign-in by a delivered code through session rotation. That short check was
+performed on the newer base. The rehearsal used headless Chromium with a
+virtual authenticator, a GitHub emulator and Mailpit as a local message
+receiver. An intermediate OAuth attempt reached the callback and timed out
+awaiting the profile; the cause was not established. Later attempts completed.
+Physical authenticators,
+other browsers, provider registration and external mail delivery are outside
+this evidence. Each phase ran with the Tasks React build on a standalone
+daemon.
 
 ## Subsystem transition and expected outputs
 
-The tables and notes below map each address-dependent subsystem from its active
-source today to its target behavior when the installation's primary (first)
-entry in `HILOS_ORIGINS` is `https://new.example.net:8443`. Every expected URL
-preserves the full primary origin including its explicit `:8443` port; markers
-in `<angle-brackets>` and `user%40example.org` are synthetic placeholders.
+The tables and notes below show the address each subsystem uses when the
+installation's primary (first) entry in `HILOS_ORIGINS` is
+`https://new.example.net:8443`. Every expected URL preserves the full primary
+origin including its explicit `:8443` port. The angle-bracketed values and
+`user%40example.org` are placeholders.
 
 ### Emails and verification links
 
@@ -491,8 +524,8 @@ Path, parameter, and session rules:
 | Passkey surface | Active source today | Transition and retirement | Expected behavior for `HILOS_ORIGINS=https://new.example.net:8443` |
 |---|---|---|---|
 | Relying-party ID (`rpId`) | The one row of `hilos_webauthn_rp`: the domain and the environment (`APP_ENV`) it was recorded in (`WebAuthnRpIdResolver`, read by `WebAuthnConfig::fromEnv()`, bound via `SHA-256(rpId)`) | Active; recorded from the host of the first `HILOS_ORIGINS` entry and kept when the list changes. `HILOS_WEBAUTHN_RP_ID` has left the environment catalog and is read only for an installation that has passkeys and no record yet | Migrated installation keeps its recorded `rpId` (for example, `old.example.org`); a staging copy with an `APP_ENV` of its own records the host of its own first entry (for example, `staging.example.org`) |
-| Related Origin Requests document | `HILOS_ORIGINS` — `GET /.well-known/webauthn`, answered by the daemon of a project with `HilosFeature::AUTH` (`WebAuthnRelatedOriginsHandler`) | Active; public, needs no session, and reads the list on every request. It has to be reachable over HTTPS on the `rpId` domain | `200` `application/json` returning `{"origins":["https://new.example.net:8443"]}`, forwarded by the `rpId` domain's proxy for that path alone |
-| Allowed ceremony origins | `WebAuthnConfig::isAllowedOrigin()` matches `clientDataJSON.origin` exactly against the canonical entries of `HILOS_ORIGINS` | Remove `HILOS_WEBAUTHN_ORIGIN`. Its value has no effect, even when still set. | The server accepts `https://new.example.net:8443` as the ceremony origin. Keeping `old.example.org` as the `rpId` grants no access from the old origin. |
+| Related Origin Requests document | `HILOS_ORIGINS` — `GET /.well-known/webauthn`, answered by the daemon of a project with `HilosFeature::AUTH` (`WebAuthnRelatedOriginsHandler`) | Active; public, needs no session, and reads the list on every request. It has to be reachable over HTTPS on the `rpId` domain | `200` `application/json` returning `{"origins":["https://new.example.net:8443"]}`. A separate, unlisted `rpId` domain follows the [document-only proxy rule](#former-rpid-domain-proxy). |
+| Allowed ceremony origins | `WebAuthnConfig::isAllowedOrigin()` matches `clientDataJSON.origin` exactly against the canonical entries of `HILOS_ORIGINS` | Remove `HILOS_WEBAUTHN_ORIGIN`. Its value has no effect, even when still set. | The server accepts `https://new.example.net:8443` as the ceremony origin. Retaining `https://old.example.org` as a browser entrance requires its own entry in the list. |
 
 Operational boundaries for passkeys during and after a move:
 
@@ -560,20 +593,24 @@ Operational boundaries for passkeys during and after a move:
   ```
 
   <a id="former-rpid-domain-proxy"></a>When the installation has moved away from
-  the `rpId` host, keep HTTPS on the former domain and configure its reverse proxy
-  to forward **only** that exact path (`/.well-known/webauthn`) to an allowed
-  entrance of the installation. For nginx, with `old.example.org` as the former
-  domain:
+  its `rpId` host, keep HTTPS on that former domain if passkey browsers still
+  need the document. Use this rule only when the former `rpId` domain is a
+  separate domain that does not serve a browser entrance to the application.
+  Configure its reverse proxy to forward **only** that exact path
+  (`/.well-known/webauthn`) to an allowed entrance of the installation. For
+  nginx, with `rp.example.org` as a separate former `rpId` domain and
+  `new.example.net:8443` as an allowed entrance:
 
   ```nginx
   server {
       listen 443 ssl;
-      server_name old.example.org;
+      server_name rp.example.org;
 
-      ssl_certificate     /etc/nginx/ssl/old.example.org.pem;
-      ssl_certificate_key /etc/nginx/ssl/old.example.org.key;
+      ssl_certificate     /etc/nginx/ssl/rp.example.org.pem;
+      ssl_certificate_key /etc/nginx/ssl/rp.example.org.key;
 
       location = /.well-known/webauthn {
+          if ($request_method != GET) { return 405; }
           proxy_pass https://new.example.net:8443;
           proxy_ssl_server_name on;
           proxy_set_header Host new.example.net:8443;
@@ -586,16 +623,18 @@ Operational boundaries for passkeys during and after a move:
   }
   ```
 
-  `Host` names the allowed entrance here, port included, instead of passing on
-  the former domain. The former domain itself stays out of `HILOS_ORIGINS`:
-  serving `/.well-known/webauthn` on it does **not** grant the old domain general
-  admission as an application or WebSocket origin. The chat test stand runs the
-  same proxy (`demo/chat/tests/e2e/former-webauthn-rp.conf`).
-
-  The daemon checks this request like every other: a proxy that leaves the former
-  domain in `Host` gets `421`. Re-verify `GET /.well-known/webauthn` through the
-  former domain's proxy after each update of the daemon, so the forwarded request
-  still lands on an allowed entrance and returns `200` `application/json`.
+  Keep the separate `rp.example.org` domain out of `HILOS_ORIGINS` when it
+  serves only the document. For this document request, set `Host` to the
+  allowed upstream entrance, including its port. A retained browser entrance
+  stays in the list, routes the application normally, and forwards the
+  visitor's original `Host` with its port and any incoming `Origin`.
+  See the [chat test stand proxy](../../demo/chat/tests/e2e/former-webauthn-rp.conf),
+  which also forwards that single path with an allowed `Host`.
+  A missing or unlisted `Host` causes `421`. For a `421` response, check that
+  the daemon received a listed `Host`, including its port where applicable,
+  and that any `Origin` it received is also on the list. After each daemon
+  update, [re-verify the document](#http-and-websocket-response-summary)
+  through the proxy.
 - **Exact origin matching.** For account creation, profile enrollment, sign-in
   and action confirmation, list each browser origin in `HILOS_ORIGINS`,
   including language addresses. Parsing the list removes duplicates and default
@@ -618,12 +657,11 @@ first entry of `HILOS_ORIGINS`, its port included. The daemon computes it in
 request and in the code exchange. Register that same URL with the provider.
 No setting and no other environment variable changes it.
 
-Earlier versions took the callback from the `oauth_redirect_uri` setting or the
-`OAUTH_REDIRECT_URI` environment variable. Neither is read now. A saved setting
-stays in the database: Settings lists it as a key outside the catalog, and an
-administrator can delete it there. Remove the variable from the environment. If
-either named another address, register the computed one with every enabled
-provider before upgrading.
+Remove the former `OAUTH_REDIRECT_URI` variable from the new deployment. A
+saved `oauth_redirect_uri` row can stay in the database as a key outside the
+Settings catalog. Keep the provider configuration and existing account links.
+If the computed URL changes, register the complete new callback with every
+enabled provider before upgrading or moving.
 
 Vue, React and Angular OAuth sign-in already support a callback on another
 configured origin from the one where sign-in started, including when those
@@ -633,7 +671,9 @@ return is delivered, the return window continues through the ordinary form only
 when it has the original session. With a separate session, it shows an
 unfinished sign-in and `Back to sign in`; the attempt is not handed to another
 session. After upgrading from a version that used the previous OAuth state
-format, start any unfinished attempt from that version again. Existing sessions
+format, start any unfinished attempt from that version again. After changing
+the callback, restart any unfinished sign-in or linking attempt started before
+the switch, even if the OAuth state format stayed the same. Existing sessions
 and account links continue to work.
 
 OAuth separates **where the provider redirects** from **where the user's attempt
@@ -708,23 +748,27 @@ Build and verification rules:
 
 The daemon refuses HTTP requests and WebSocket upgrades by `Host` and `Origin`, and
 [nothing turns that off](#final-stage-http-and-websocket-hostorigin-enforcement).
-Configure reverse proxies, internal file gateways, and local development proxies
-**before** they carry traffic, so every proxied HTTP request and `/ws` upgrade
-reaches the daemon with the visitor's public `Host` (including any non-standard
-port) and client-supplied `Origin` intact. The nginx templates, file gateways,
-and development proxies of the demos forward both headers this way. The proxies
-of your project and the web server in front of them owe the same.
+Before carrying traffic on browser entrances listed in `HILOS_ORIGINS`, configure
+reverse proxies, internal file gateways, and local development proxies to preserve
+the public `Host` (including any non-standard port) and any incoming `Origin`
+on proxied HTTP requests and `/ws` upgrades. The demos forward both headers
+this way. A separate, unlisted passkey `rpId` domain follows the
+[document-only proxy rule](#former-rpid-domain-proxy).
 
 Header-forwarding and boundary rules:
 
-- **Preserve external `Host` (with port) and incoming `Origin` everywhere:**
-  Forward the external `Host` header — keeping its explicit `:port` whenever the
-  public origin uses a non-standard port — and pass through any incoming
-  `Origin` header unchanged in every location that proxies to the daemon: the
+- **Preserve external `Host` (with port) and incoming `Origin` on browser
+  entrances:** Forward the external `Host` header — keeping its explicit `:port`
+  whenever the public origin uses a non-standard port — and pass through any
+  incoming `Origin` header unchanged in every location that proxies to the
+  daemon: the
   `/ws` upgrade, `/_hilos/file`, `/_hilos/data-export`,
   `/_hilos/legal-acceptances-export`, `/.well-known/webauthn`, and any HTTP route
-  of your project. A demo proxies only those of the named paths it serves. A route
-  beyond them needs a location of its own with the same header. The demos' nginx
+  of your project. This applies when the request uses a listed browser
+  entrance. A separate, unlisted passkey `rpId` domain follows the
+  [document-only proxy rule](#former-rpid-domain-proxy). A demo proxies only
+  those of the named paths it serves. An additional route needs a location of
+  its own with the same headers. The demos' nginx
   keeps `/.well-known` out of the trailing-slash redirect and answers every path
   there other than `/.well-known/webauthn` with `404` instead of the application
   shell. Development proxies and internal file-serving
@@ -744,9 +788,9 @@ Header-forwarding and boundary rules:
   Do not add internal probe, peer, upstream, database, SMTP, emulator, or
   command-channel addresses. This includes loopback proxy targets and
   internal Docker service addresses such as `http://chat-local:8090`,
-  `http://chat-local:8092`, and `http://chat-files-local`. A proxy that forwards
-  `Host` as it came needs none of them in the list.
-- **Forward `Host` the way the demo proxies do:**
+  `http://chat-local:8092`, and `http://chat-files-local`.
+- **Demo proxy settings for listed browser entrances:** For a separate, unlisted
+  passkey `rpId` domain, use the [document-only proxy rule](#former-rpid-domain-proxy).
   - **Nginx (`demo/chat/docker/nginx.conf.template`):** Every proxied location
     (`/.well-known/webauthn`, `/_hilos/data-export`,
     `/_hilos/legal-acceptances-export`, `/ws`, and `/_hilos/file`, as well as
@@ -774,11 +818,14 @@ Header-forwarding and boundary rules:
     bare-string entry it does not notice. It reads files and sends no request,
     and it does not see the proxies of your project: compare there the `Host` a
     browser sent with the one the daemon received.
-- **Narrow forwarding on a former `rpId` domain:** When a migrated installation
-  serves `GET /.well-known/webauthn` on its previous passkey `rpId` domain, the
-  reverse proxy on that former domain forwards **only** that exact path to an
-  allowed entrance of the installation, so the daemon receives an allowed `Host`
-  without admitting the retired domain as a general HTTP or WebSocket origin.
+- **Narrow forwarding on a separate, unlisted former `rpId` domain:** When a
+  migrated installation serves `GET /.well-known/webauthn` on a separate
+  domain used only for its previous passkey `rpId`, use the
+  [document-only proxy rule](#former-rpid-domain-proxy). Forward **only** that
+  exact path to an allowed entrance, setting `Host` to that entrance with its
+  port. A retained browser entrance stays in the list and keeps its usual
+  application routing, forwarding the external `Host` with its port and any
+  incoming `Origin`.
 - **Project-owned web-server and domain duties:** DNS records, TLS certificates,
   virtual-host `server_name` blocks, `www` vs. bare-domain canonicalization,
   HTTP-to-HTTPS or host-to-host redirects, and web-server static or error pages
@@ -788,10 +835,13 @@ Header-forwarding and boundary rules:
 
 Supply the same ordered list to the frontend build and every daemon node.
 
-**The refusals are on in every daemon and have no switch.** Every proxy in front
-of the daemon has to forward the external `Host` with its port and `Origin` from
-the start, as the [demo proxies](#proxy-configuration-before-enforcement) do. Both
-entrances check `Host` and any present `Origin` against `HILOS_ORIGINS`:
+**The refusals are on in every daemon and have no switch.** For browser entrances
+listed in `HILOS_ORIGINS`, proxies forward the external `Host` with its port and
+any incoming `Origin` from the start, as the
+[demo proxies](#proxy-configuration-before-enforcement) do. A separate, unlisted
+passkey `rpId` domain follows the [document-only proxy rule](#former-rpid-domain-proxy).
+The daemon checks `Host` and any present `Origin` against `HILOS_ORIGINS` in
+both the HTTP router and the WebSocket handshake.
 
 - **HTTP requests.** The daemon builds its router with the check required
   (`DaemonManager::boot()`). `HttpRouter::route()`
@@ -890,9 +940,13 @@ Key rules when reading or testing these responses:
   request still has to satisfy normal route existence, HTTP method, payload
   limits, session or bearer authentication, WebSocket upgrade headers, and
   protected-mode admission.
-- **Re-verify `GET /.well-known/webauthn` after an update:** On an
-  installation that migrated away from its passkey `rpId` domain, test
-  `GET /.well-known/webauthn` on the `rpId` domain again after each update of the
-  daemon to confirm that the former domain's proxy forwards that single path to
-  an allowed entrance and still returns `200` `application/json`. A `421` there
-  means the proxy sends a `Host` outside the list.
+- **Re-verify `GET /.well-known/webauthn` after an update:** After each daemon
+  update, fetch the document over HTTPS on the recorded `rpId` domain and
+  confirm it returns `200` `application/json`. If that domain is a listed
+  browser entrance, keep normal application routing and forward the external
+  `Host` with its port and any incoming `Origin`. If it is a separate, unlisted
+  passkey domain, use the [document-only proxy rule](#former-rpid-domain-proxy)
+  and confirm the document is forwarded with the allowed entrance's `Host`,
+  including its port. A missing or unlisted `Host` causes `421`. For a `421`
+  response, check that the daemon received a listed `Host`, including its port
+  where applicable, and that any `Origin` it received is also on the list.
