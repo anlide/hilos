@@ -33,6 +33,8 @@ class AnalyticsVisitRecord extends Object_
     public const string ENTITY_CLASS = EntityAnalyticsVisitRecord::class;
     public const string OBJECT_COLLECTION_CLASS = ObjectAnalyticsVisitRecords::class;
     public const string UNKNOWN_PARTICIPANT = 'unknown';
+    public const string END_LIVE = 'live';
+    public const string END_UNCERTAIN = 'uncertain';
 
     public const string id = 'id';
     public const string snapshotId = 'snapshotId';
@@ -70,10 +72,10 @@ class AnalyticsVisitRecord extends Object_
         $row->endedByTs = $visit->endedByTs;
         $row->endedTs = $visit->endedTs;
         $row->endKind = match ($visit->end) {
-            AnalyticsVisitEnd::LIVE => 'live',
+            AnalyticsVisitEnd::LIVE => self::END_LIVE,
             AnalyticsVisitEnd::PROVISIONAL => 'provisional',
             AnalyticsVisitEnd::CLOSED => 'closed',
-            AnalyticsVisitEnd::UNCERTAIN => 'uncertain',
+            AnalyticsVisitEnd::UNCERTAIN => self::END_UNCERTAIN,
             AnalyticsVisitEnd::IDENTITY_CHANGE => 'identity',
         };
         $row->incomplete = $visit->incomplete;

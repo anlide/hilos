@@ -9,11 +9,13 @@ use Hilos\Core\Analytics\DTO\AnalyticsBrowserEntryCommandData;
 use Hilos\Core\Analytics\DTO\AnalyticsSessionlessRequestCommandData;
 use Hilos\Core\Analytics\DTO\AnalyticsSettingChangesCommandData;
 use Hilos\Core\Exception\InvalidArgumentException;
+use Hilos\Core\Exception\ValidationException;
 use Hilos\Core\Table\TableAnchorDirection;
 use Hilos\Core\Table\TableConstants;
 use Hilos\Database\Database;
+use Hilos\Database\DatabaseConnectionDefaults;
 use Hilos\Database\Exception\DatabaseRuntimeException;
-use Hilos\Database\SqlSortDirection;
+use Hilos\Database\Object\AnalyticsWindowSql;
 use Hilos\Hilos;
 use Hilos\HilosException;
 use Throwable;
@@ -124,6 +126,77 @@ final class AnalyticsSectionReader
         }
 
         return $count;
+    }
+
+    /**
+     * SCAFFOLD: visit pages will consume this lookup in HIL-2753–2755.
+     *
+     * @param int $visitNo Current visit number
+     * @return AnalyticsVisitDetail Availability and any matching visit
+     * @throws Throwable When the publication or browser lookup fails
+     */
+    public function visit(int $visitNo): AnalyticsVisitDetail
+    {
+        return new AnalyticsVisitPublicationReader()->readVisit($visitNo, self::visitBrowser(...));
+    }
+
+    /**
+     * SCAFFOLD: the visit page and event table will consume this window in HIL-2753–2755.
+     *
+     * @internal
+     * @param int $visitNo Current visit number
+     * @param AnalyticsWindowOrder $order Source time and position, their reverse, or position alone
+     * @param ?AnalyticsWindowAnchor $anchor Complete key in the chosen order, or null for an edge
+     * @param TableAnchorDirection $direction Side of the anchor to read
+     * @param int $limit Requested rows, capped at MAX_PAGE_ROWS, with the table default for a nonpositive request
+     * @param ?int $pageIndex Zero-based numbered page, or null for a window without a page number
+     * @return AnalyticsVisitEventSnapshot Publication state, visit card, event window and its metadata
+     * @throws InvalidArgumentException When a numbered page accompanies an anchor or a time anchor has no moment
+     * @throws Throwable When the publication, visit or event window cannot be read
+     */
+    public function visitEventSnapshot(
+        int $visitNo,
+        AnalyticsWindowOrder $order,
+        ?AnalyticsWindowAnchor $anchor,
+        TableAnchorDirection $direction,
+        int $limit,
+        ?int $pageIndex,
+    ): AnalyticsVisitEventSnapshot {
+        return new AnalyticsVisitPublicationReader()->readVisitEvents(
+            $visitNo, $order, $anchor, $direction, $this->boundedLimit($limit) ?: TableConstants::DEFAULT_WINDOW_SIZE,
+            $pageIndex, self::visitBrowser(...),
+        );
+    }
+
+    /**
+     * SCAFFOLD: the visits page and table will consume this window in HIL-2753–2754.
+     *
+     * @internal
+     * @param AnalyticsPeriodFilter $filter Reader's calendar context and selected period
+     * @param AnalyticsWindowOrder $order Last presence order, its reverse, or visit number order
+     * @param ?AnalyticsWindowAnchor $anchor Complete key within the chosen period and order, or null for an edge
+     * @param TableAnchorDirection $direction Side of the anchor to read
+     * @param int $limit Requested rows, capped at MAX_PAGE_ROWS, with the table default for a nonpositive request
+     * @param ?int $pageIndex Zero-based numbered page, or null for a window without a page number
+     * @param int $asOfTs Shared inclusive cutoff in epoch milliseconds
+     * @return AnalyticsVisitListSnapshot Publication state, proven visits, totals and position
+     * @throws ValidationException When the context starts after the cutoff
+     * @throws InvalidArgumentException When a numbered page accompanies an anchor or a time anchor has no moment
+     * @throws Throwable When the publication or window cannot be read
+     */
+    public function visitPeriodSnapshot(
+        AnalyticsPeriodFilter $filter,
+        AnalyticsWindowOrder $order,
+        ?AnalyticsWindowAnchor $anchor,
+        TableAnchorDirection $direction,
+        int $limit,
+        ?int $pageIndex,
+        int $asOfTs,
+    ): AnalyticsVisitListSnapshot {
+        return new AnalyticsVisitPublicationReader()->readPeriods(
+            $filter, $order, $anchor, $direction, $this->boundedLimit($limit) ?: TableConstants::DEFAULT_WINDOW_SIZE,
+            $pageIndex, $asOfTs, self::visitBrowsers(...),
+        );
     }
 
     /**
@@ -932,21 +1005,7 @@ final class AnalyticsSectionReader
         TableAnchorDirection $direction,
         array &$params,
     ): string {
-        if ($anchor === null) {
-            return '';
-        }
-        $descending = ($order === AnalyticsWindowOrder::TIME_DESC) === ($direction === TableAnchorDirection::After);
-        $operator = $descending ? '<' : '>';
-        if ($order === AnalyticsWindowOrder::NUMBER) {
-            $params[] = $anchor->id;
-            return " AND {$idColumn} {$operator} ?";
-        }
-        if ($anchor->moment === null) {
-            throw new InvalidArgumentException('Analytics time anchor requires a source moment');
-        }
-        array_push($params, $anchor->moment, $anchor->moment, $anchor->id);
-
-        return " AND ({$momentColumn} {$operator} ? OR ({$momentColumn} = ? AND {$idColumn} {$operator} ?))";
+        return AnalyticsWindowSql::anchorClause($momentColumn, $idColumn, $order, $anchor, $direction, $params);
     }
 
     /**
@@ -962,11 +1021,7 @@ final class AnalyticsSectionReader
         AnalyticsWindowOrder $order,
         TableAnchorDirection $direction,
     ): string {
-        $descending = ($order === AnalyticsWindowOrder::TIME_DESC) === ($direction === TableAnchorDirection::After);
-        $sqlDirection = $descending ? SqlSortDirection::DESC : SqlSortDirection::ASC;
-
-        return $order === AnalyticsWindowOrder::NUMBER
-            ? "{$idColumn} {$sqlDirection}" : "{$momentColumn} {$sqlDirection}, {$idColumn} {$sqlDirection}";
+        return AnalyticsWindowSql::orderBy($momentColumn, $idColumn, $order, $direction);
     }
 
     /**
@@ -1029,6 +1084,43 @@ final class AnalyticsSectionReader
         );
 
         return (int)Database::field('total_count');
+    }
+
+    /**
+     * @param int $browserSessionId Session of the selected visit in the PRIMARY snapshot
+     * @return ?array{browser: ?string} Recognized label for an existing session, or null for a missing session
+     * @throws HilosException When the raw analytics read fails
+     */
+    private static function visitBrowser(int $browserSessionId): ?array
+    {
+        $labels = self::visitBrowsers([$browserSessionId]);
+        return array_key_exists($browserSessionId, $labels) ? ['browser' => $labels[$browserSessionId]] : null;
+    }
+
+    /**
+     * @param list<int> $browserSessionIds Sessions of the selected visits in the PRIMARY snapshot
+     * @return array<int, ?string> Recognized labels by existing session id, with null labels for unknown browsers
+     * @throws HilosException When the raw analytics read fails
+     */
+    private static function visitBrowsers(array $browserSessionIds): array
+    {
+        if ($browserSessionIds === []) {
+            return [];
+        }
+        $placeholders = implode(', ', array_fill(0, count($browserSessionIds), '?'));
+        $rows = Database::sql(
+            'SELECT b.id, u.value AS user_agent
+             FROM hilos_analytics_browser_session b
+             LEFT JOIN hilos_analytics_user_agent u ON u.id = b.current_user_agent_id
+             WHERE b.id IN (' . $placeholders . ')',
+            $browserSessionIds,
+            index: DatabaseConnectionDefaults::PRIMARY_INDEX,
+        )->rows();
+        $labels = [];
+        foreach ($rows as $row) {
+            $labels[(int)$row['id']] = $row['user_agent'] === null ? null : AnalyticsBrowserLabel::recognizedFromUserAgent($row['user_agent']);
+        }
+        return $labels;
     }
 
     /**

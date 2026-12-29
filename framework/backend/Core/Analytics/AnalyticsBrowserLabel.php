@@ -38,21 +38,41 @@ final class AnalyticsBrowserLabel
      */
     public static function fromUserAgent(string $userAgent): string
     {
-        $parts = [];
+        return self::recognizedFromUserAgent($userAgent)
+            ?? self::system($userAgent)
+            ?? mb_substr(trim($userAgent), 0, self::FALLBACK_MAX_CHARS);
+    }
+
+    /**
+     * @param string $userAgent Raw current user-agent string
+     * @return ?string Known browser with any recognized major version and system
+     */
+    public static function recognizedFromUserAgent(string $userAgent): ?string
+    {
         foreach (self::BROWSER_PATTERNS as $pattern => $browser) {
             if (preg_match($pattern, $userAgent, $matches) === 1) {
                 $version = $matches[1] ?? null;
-                $parts[] = $version === null ? $browser : $browser . ' ' . $version;
-                break;
-            }
-        }
-        foreach (self::SYSTEM_TOKENS as $token => $system) {
-            if (str_contains($userAgent, $token)) {
-                $parts[] = $system;
-                break;
+                $label = $version === null ? $browser : $browser . ' ' . $version;
+                $system = self::system($userAgent);
+                return $system === null ? $label : $label . self::PART_SEPARATOR . $system;
             }
         }
 
-        return $parts === [] ? mb_substr(trim($userAgent), 0, self::FALLBACK_MAX_CHARS) : implode(self::PART_SEPARATOR, $parts);
+        return null;
+    }
+
+    /**
+     * @param string $userAgent Raw current user-agent string
+     * @return ?string First recognized operating system
+     */
+    private static function system(string $userAgent): ?string
+    {
+        foreach (self::SYSTEM_TOKENS as $token => $system) {
+            if (str_contains($userAgent, $token)) {
+                return $system;
+            }
+        }
+
+        return null;
     }
 }

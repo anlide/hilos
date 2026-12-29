@@ -13,16 +13,22 @@ use Hilos\Core\Analytics\AnalyticsJournalRecord;
 use Hilos\Core\Analytics\AnalyticsPageView;
 use Hilos\Core\Analytics\AnalyticsPageViewKind;
 use Hilos\Core\Analytics\AnalyticsPersonEvent;
+use Hilos\Core\Analytics\AnalyticsSectionReader;
 use Hilos\Core\Analytics\AnalyticsStore;
+use Hilos\Core\Analytics\AnalyticsVisitCount;
+use Hilos\Core\Analytics\AnalyticsVisitEventSnapshot;
 use Hilos\Core\Analytics\AnalyticsVisitInput;
 use Hilos\Core\Analytics\AnalyticsVisitInputBatch;
 use Hilos\Core\Analytics\AnalyticsVisitPublication;
 use Hilos\Core\Analytics\AnalyticsVisitPublicationReader;
 use Hilos\Core\Analytics\AnalyticsVisitPublisher;
 use Hilos\Core\Analytics\AnalyticsVisitStep;
+use Hilos\Core\Analytics\AnalyticsWindowOrder;
 use Hilos\Core\Exception\ValidationException;
 use Hilos\Core\Execution\ExecutionContext;
 use Hilos\Core\Execution\ExecutionFrame;
+use Hilos\Core\Table\TableAnchorDirection;
+use Hilos\Core\Table\TableConstants;
 use Hilos\Core\TruthSource\TruthSourceKeys;
 use Hilos\Database\Context\HilosDbContext;
 use Hilos\Database\Database;
@@ -650,6 +656,7 @@ final class AnalyticsVisitPublicationIntegrationTest extends AnalyticsVisitWrite
         self::withLiveTab(static function (): void {
             $writer = self::writer();
             $reader = new AnalyticsVisitPublicationReader();
+            $section = new AnalyticsSectionReader();
             $cutoff = self::load('two-tabs', [
                 AnalyticsJournalRecord::wsConnectionOpen('tab', null, 0),
                 AnalyticsJournalRecord::wsConnectionAttach('tab', 'first', null, null, 0),
@@ -659,6 +666,7 @@ final class AnalyticsVisitPublicationIntegrationTest extends AnalyticsVisitWrite
             $live = $reader->read();
             self::assertSame([[1, 0, 0, null, 'live', []]], self::visits($live, 1));
             self::assertSame([90_000, 90_000], self::column($live->anchors[$live->records[1][0]->id], 'lastPresentTs'));
+            self::assertSame(1, $section->visit(1)->visit?->visitNo);
 
             Hilos::$rt->connectionsRegistry()['tab']->actions->setProbablyOffline(true);
             $loss = AnalyticsVisitPublisher::start($writer);
@@ -678,6 +686,7 @@ final class AnalyticsVisitPublicationIntegrationTest extends AnalyticsVisitWrite
                 $holds[0]->visitNo, $holds[0]->participantKind, $holds[0]->userId, $holds[0]->subjectUserId,
                 $holds[0]->connectionId, $holds[0]->startedTs, $holds[0]->lastPresentTs, $holds[0]->sourceKey,
             ]);
+            self::assertVisitNumberUnavailable($section, 1);
 
             Hilos::$db = new class extends HilosDbContext {};
             Hilos::$db->configure();
@@ -694,6 +703,15 @@ final class AnalyticsVisitPublicationIntegrationTest extends AnalyticsVisitWrite
             self::assertSame(self::content($live), self::content($again));
             self::assertSame(2, Hilos::$db->analyticsVisitHeads[1]->nextVisitNo);
             self::assertSame([], Database::sql('SELECT id FROM hilos_analytics_visit_hold', index: self::PEER)->rows());
+            $restored = $section->visit(1);
+            self::assertSame([AnalyticsVisitPublication::READY, 1, 1], [
+                $restored->publication->state, $restored->publication->visitCount, $restored->visit?->visitNo,
+            ]);
+            $events = self::visitEventSnapshot($section, 1);
+            self::assertSame(AnalyticsVisitPublication::READY, $events->publication->state);
+            self::assertEquals($restored->visit, $events->visit);
+            self::assertEquals(new AnalyticsVisitCount(0, true), $events->total);
+            self::assertSame([[], 0], [$events->events, $events->rowsBefore]);
         });
     }
 
@@ -754,13 +772,25 @@ final class AnalyticsVisitPublicationIntegrationTest extends AnalyticsVisitWrite
                 self::assertSame([$session], $accepted->group($session)->sessions);
                 self::assertSame([2, 3], $accepted->group($session, $moved->publishedGeneration)->sessions);
             }
+            $section = new AnalyticsSectionReader();
+            self::assertVisitNumberUnavailable($section, 41);
+            self::assertVisitNumberAbsent($section, 999);
 
             $close = self::load('close', [AnalyticsJournalRecord::wsConnectionClose('tab', 40_000)]);
             $pass = AnalyticsVisitPublisher::start(self::writer(2));
             self::assertSame(AnalyticsVisitStep::More, $pass->step());
             self::assertSame([2, 3], Hilos::$db->analyticsVisitSnapshots->stagedSessions(4, 0));
             self::assertNull($reader->read(3)->visitCount);
-            self::complete($pass);
+            do {
+                $step = $pass->step();
+                self::assertFalse(Database::hasOpenTransactions());
+            } while ($step === AnalyticsVisitStep::More);
+            self::assertSame(AnalyticsVisitStep::Published, $step);
+            // The closed versions still contain holds until cleanup.
+            $closedHolds = iterator_to_array(Hilos::$db->analyticsVisitHolds->forSnapshot($moved->snapshots[2]->id));
+            self::assertSame([41], self::column($closedHolds, 'visitNo'));
+            self::assertVisitNumberAbsent($section, 41);
+            self::complete($pass, false);
             $split = $reader->read();
             self::assertSame([$close, 4, 4, 3, false], [
                 $split->throughInputId, $split->snapshots[2]->fromGeneration, $split->snapshots[3]->fromGeneration,
@@ -1025,6 +1055,47 @@ final class AnalyticsVisitPublicationIntegrationTest extends AnalyticsVisitWrite
             $answer->incomplete, $answer->undecided, $answer->visitCount,
             $answer->snapshots, $answer->records, $answer->events, $answer->anchors,
         ]);
+    }
+
+    /**
+     * @param AnalyticsSectionReader $reader Section read entry point
+     * @param int $visitNo Held visit number
+     */
+    private static function assertVisitNumberUnavailable(AnalyticsSectionReader $reader, int $visitNo): void
+    {
+        $detail = $reader->visit($visitNo);
+        $events = self::visitEventSnapshot($reader, $visitNo);
+        self::assertWithheld($detail->publication, AnalyticsVisitPublication::UNAVAILABLE, AnalyticsVisitPublisher::READY);
+        self::assertWithheld($events->publication, AnalyticsVisitPublication::UNAVAILABLE, AnalyticsVisitPublisher::READY);
+        self::assertNull($detail->visit);
+        self::assertSame([null, [], null, null], [$events->visit, $events->events, $events->total, $events->rowsBefore]);
+    }
+
+    /**
+     * @param AnalyticsSectionReader $reader Section read entry point
+     * @param int $visitNo Unknown or retired number
+     */
+    private static function assertVisitNumberAbsent(AnalyticsSectionReader $reader, int $visitNo): void
+    {
+        $detail = $reader->visit($visitNo);
+        $events = self::visitEventSnapshot($reader, $visitNo);
+        foreach ([$detail->publication, $events->publication] as $answer) {
+            self::assertSame([AnalyticsVisitPublication::READY, false, 0], [$answer->state, $answer->undecided, $answer->visitCount]);
+        }
+        self::assertNull($detail->visit);
+        self::assertSame([null, [], null, null], [$events->visit, $events->events, $events->total, $events->rowsBefore]);
+    }
+
+    /**
+     * @param AnalyticsSectionReader $reader Section read entry point
+     * @param int $visitNo Number to resolve
+     * @return AnalyticsVisitEventSnapshot First numbered event page and its card
+     */
+    private static function visitEventSnapshot(AnalyticsSectionReader $reader, int $visitNo): AnalyticsVisitEventSnapshot
+    {
+        return $reader->visitEventSnapshot(
+            $visitNo, AnalyticsWindowOrder::TIME_ASC, null, TableAnchorDirection::After, TableConstants::DEFAULT_WINDOW_SIZE, 0,
+        );
     }
 
     /**

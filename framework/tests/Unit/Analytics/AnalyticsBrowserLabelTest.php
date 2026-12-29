@@ -46,4 +46,19 @@ final class AnalyticsBrowserLabelTest extends TestCase
         self::assertSame('Odd browser', AnalyticsBrowserLabel::fromUserAgent('  Odd browser  '));
         self::assertSame('', AnalyticsBrowserLabel::fromUserAgent('  '));
     }
+
+    public function testRecognizedLabelUsesOnlyKnownParts(): void
+    {
+        $agent = 'Test extension (Linux; Android 14) Chrome/124.0 SamsungBrowser/26.2 Extra product';
+        self::assertSame('Samsung Internet 26 · Android', AnalyticsBrowserLabel::recognizedFromUserAgent($agent));
+    }
+
+    public function testUnknownBrowserKeepsTheFallbackOnlyForLegacyLabels(): void
+    {
+        $agent = '  Unknown browser ' . str_repeat('x', 70) . '  ';
+        self::assertNull(AnalyticsBrowserLabel::recognizedFromUserAgent($agent));
+        self::assertSame('Unknown browser ' . str_repeat('x', 44), AnalyticsBrowserLabel::fromUserAgent($agent));
+        self::assertNull(AnalyticsBrowserLabel::recognizedFromUserAgent('Windows NT 10.0'));
+        self::assertSame('Windows', AnalyticsBrowserLabel::fromUserAgent('Windows NT 10.0'));
+    }
 }

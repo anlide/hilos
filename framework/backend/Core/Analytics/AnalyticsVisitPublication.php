@@ -64,18 +64,51 @@ final readonly class AnalyticsVisitPublication
 
     /**
      * @param ?AnalyticsVisitHead $head Current head, absent before installation
-     * @param bool $pendingTransfer A transfer blocks this request despite a valid marker
+     * @param bool $blocked A valid marker exists but the requested history cannot be served
      * @return self Current work without publication coordinates, rows or count
      */
-    public static function withheld(?AnalyticsVisitHead $head, bool $pendingTransfer = false): self
+    public static function withheld(?AnalyticsVisitHead $head, bool $blocked = false): self
     {
         $state = match (true) {
-            $pendingTransfer => self::UNAVAILABLE,
+            $blocked => self::UNAVAILABLE,
             $head?->phase === AnalyticsVisitPublisher::FAILED => self::FAILED,
             $head?->publishedGeneration !== null => self::UNAVAILABLE,
             default => self::WAITING,
         };
         return new self($state, $head);
+    }
+
+    /**
+     * @param AnalyticsVisitHead $head Head verified against its marker in the same snapshot
+     * @param ?AnalyticsVisitSnapshot $version Version containing the requested number, if found
+     * @return self Publication coordinates and flags for the card lookup
+     */
+    public static function forVisit(AnalyticsVisitHead $head, ?AnalyticsVisitSnapshot $version): self
+    {
+        return new self(
+            self::READY,
+            $head,
+            $head->publishedGeneration,
+            $head->throughInputId,
+            $head->coveredThroughTs,
+            $version?->incomplete ?? false,
+            $version?->undecided ?? false,
+            $version?->undecided ? null : (int)($version !== null),
+        );
+    }
+
+    /**
+     * @param AnalyticsVisitHead $head Head verified against its marker in the same snapshot
+     * @param bool $incomplete Missing connection evidence or unproven period membership
+     * @param bool $undecided Visible histories omit visits without a proven placement
+     * @return self Publication coordinates and flags for a bounded period read
+     */
+    public static function forPeriods(AnalyticsVisitHead $head, bool $incomplete, bool $undecided): self
+    {
+        return new self(
+            self::READY, $head, $head->publishedGeneration, $head->throughInputId, $head->coveredThroughTs,
+            $incomplete, $undecided,
+        );
     }
 
     /**

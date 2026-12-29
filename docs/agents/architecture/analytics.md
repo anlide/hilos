@@ -1385,8 +1385,8 @@ after commit.
   millisecond. Merge attributed events by source time and position to recover
   the common order.
 - Determine membership before assigning positions.
-- Reverse the entire sequence for the opposite direction, including ties
-  across window boundaries (not in the code yet — HIL-2749).
+- The visit event read reverses the entire published sequence for the opposite
+  direction, including ties across window boundaries.
 
 ### Corrections and visit numbers
 
@@ -1507,8 +1507,8 @@ a changed failure once. A write refusal ends this instance's work permanently.
 | Two or more visits merge, including after resolving tokens | Give the combined visit a fresh number even if it restores an earlier interval |
 | Either split or merge | Retire all replaced numbers forever and leave unrelated visits untouched |
 
-- In the ready result a retired number has no match and no successor lookup
-  (not in the code yet — HIL-2749).
+- A ready card lookup for a retired or unknown number returns no visit and
+  supplies no successor number.
 - Recompute each proven action's link from its own evidence against the
   corrected visits (not in the code yet — HIL-2750).
 - Return 404 for a retired or unknown visit number once ready, without
@@ -1548,22 +1548,98 @@ above P. Unchanged histories can span several publications.
 - Check `incomplete` for gaps in evidence. If any selected version is
   `undecided`, the proven visits remain readable and `visitCount` is null.
   A ready, decided result with no visits has count zero.
-- Holds are private to the writer. They supply no reader rows, links,
+- Hold witnesses stay in storage. They supply no reader rows, links,
   totals or personal export data.
+
+### Reading a visit card
+
+`AnalyticsSectionReader::visit()` uses the publication reader's PRIMARY
+snapshot and marker check. It resolves the visit number independently of
+any period, using only records in session versions visible at the accepted
+generation. The publication state accompanies the card. Pending transfers
+withhold a card from the affected group. For a number without a visible
+record, the reader checks for pending transfers and then tests whether any
+session version visible at the accepted generation carries a hold for that
+number. A hold makes the card unavailable while the number is retained,
+including after a transfer has been accepted. A subsequent publication
+that restores the record makes the same number readable again. With no
+pending transfer or visible hold, a retired or unknown number returns a
+ready result with an exact visit count of zero. A missing source session
+makes the card unavailable and read failures propagate to the caller.
+
+The card carries the current visit and browser-session numbers, the stored
+participant kind, actor and takeover target numbers, and the published
+boundaries, end kind and incompleteness. Guest and unknown participants
+remain distinct. An account number survives deletion of the account. In a
+takeover the actor is the administrator and the subject is the target.
+The view and action counts come from the visit record and cover the whole
+visit. In the same snapshot, the reader takes the session's current
+user-agent and derives a short label from recognized browser, version and
+system tokens. A missing or unrecognized browser gives a null label.
+
+### Reading visit events
+
+`AnalyticsSectionReader::visitEventSnapshot()` resolves the current number
+under the card's availability rules. In the same PRIMARY snapshot it reads
+only the matching record version's events, total and window position. An
+existing visit with zero events has a card and an exact zero. A held number
+produces an unavailable result. A ready miss and an unavailable result both
+have an empty event window with no card, total or position. Event rows carry
+the published position starting at 1, source moment, kind and any page and
+action names.
+
+The timeline starts in ascending source time and position. The reverse turns
+both keys, and number order compares positions alone. Time anchors carry
+both keys. A window excludes its anchor and returns the nearest rows in the
+chosen order. Without an anchor, After reads from the start and Before reads
+from the end. Use a fresh edge when changing the order.
+
+Windows default to 25 rows and return at most 50. Counts are exact through
+500. Above 500 the total is capped and traversal uses anchors. Numbered
+pages and window positions require an exact total. An exact page past the
+end returns an empty window at the end. Each request resolves the number
+again and, if the number is still current, sees new events once they are
+published. During an ordinary build, the request can read the previous usable
+publication while its calculation basis remains valid. Each response uses
+one version's rows.
 
 ### Reading visits
 
-- Use the reader's calendar through one common cutoff for Today (default),
-  This hour, This week starting Monday and Any time (not in the code yet — HIL-2749).
-- Count a visit once per period it intersects, even if it only touches a
-  boundary (not in the code yet — HIL-2749).
-- Count an open visit through the confirmed cutoff without using that cutoff
-  to invent an end for an incomplete visit (not in the code yet — HIL-2749).
-- Start with visits in order of most recent activity and events in order of
-  earliest source time (not in the code yet — HIL-2749).
-- Open windows of 25 rows, report table totals exactly through 500 and then
-  as `500+`, and pick up newly published events on the next window request
-  (not in the code yet — HIL-2749).
+`AnalyticsSectionReader::visitPeriodSnapshot()` reads the accepted generation,
+its flags, the window, all four totals and its position in one PRIMARY
+snapshot. The window uses the same visit fields as the card and reads the
+current browser labels for its sessions in one batch. A missing source
+session in the window makes the result unavailable. Before the reader's
+calendar arrives, the result has no publication or totals and needs no
+database read. A complete context without a selected period means Any time.
+The Visits page opens on Today (not in the code yet — HIL-2754).
+
+- This hour, Today and This week use the reader's hour, midnight and Monday
+  starts with one common request cutoff. Each visit counts once per period it
+  intersects, including guests and visits that only touch either boundary.
+  Any time includes every published visit that has started by the cutoff.
+- For a closed, provisional or identity end, use the exact published end.
+  For a live visit, the last presence can be extended by published time coverage
+  through the request cutoff. An uncertain departure uses the last known
+  presence and any published upper bound on the departure.
+- A possible intersection without proof leaves that period's total unknown.
+  Proven intersections still belong to the period. An undecided version can
+  omit visits whose periods are unknown, so it leaves all four totals unknown.
+  Pending transfers withhold the publication from the whole-list read.
+- Count each period independently, exactly through 500 and capped at 500
+  with exactness false above that. Unknown totals have no number. The selected
+  total comes from the same four counts.
+- The initial visit order is descending last proven presence and visit number.
+  The reverse turns both keys. Number order compares visit numbers alone.
+  Each anchor excludes its own key. A window before an anchor takes the nearest
+  rows and returns them in the chosen order. Without an anchor, After reads
+  from the start and Before reads from the end. Use a fresh edge when changing
+  the filter or order.
+- Windows default to 25 rows and return at most 50. Position and numbered pages
+  require an exact selected total. At an unknown total or above 500, continue
+  from an anchor. An exact page past the end returns an empty window at the end.
+  Each request reads the current accepted publication.
+- Display overflow as `500+` on the Visits page (not in the code yet — HIL-2754).
 - Include a person in People only if they have at least one own visit that
   intersects the selected period; count only their own visits in that period
   and take their last activity from those visits, excluding guests and leaving
@@ -1591,10 +1667,12 @@ above P. Unchanged histories can span several publications.
 
 ### Links in the examples
 
-The examples use the following shorthand for proposed admin links.
+The examples use the following shorthand for addresses and proposed admin links.
 
-- **V** opens the visit and **S** the browser session by their current
-  numbers (not in the code yet — HIL-2749).
+- **V** and **S** are the current visit and browser-session numbers supplied
+  by the card lookup and the internal visit list. The visit page and its
+  navigation use these addresses
+  (not in the code yet — HIL-2753, HIL-2759).
 - **P** opens the confirmed actor's history, giving **VS** for a guest and
   **VSP** for a person (not in the code yet — HIL-2750).
 - **VSP** during a takeover leads to the administrator's history, with the
@@ -1617,8 +1695,9 @@ The examples use the following shorthand for proposed admin links.
 
 Each case uses one logical browser session. Times omit zero seconds and
 milliseconds. Letters apply to each visit in the row unless stated otherwise.
-They describe links in the published history (not in the code yet — HIL-2749,
-HIL-2750). Guest examples assume evidence that establishes the guest participant.
+They describe addresses in the published history. Person history links still
+depend on HIL-2750. Guest examples assume evidence that establishes the guest
+participant.
 
 **Two tabs and the last disconnect**
 
@@ -1639,12 +1718,15 @@ ends at 10:10.
 **Midnight and token rotation.** Ivan keeps a tab connected without actions
 from 23:50 to 00:10. Rotation at 00:00 merges two rows of the same browser
 session. The [vanished session number](#numbers-order-delay-and-volume)
-already gives 404 on a new subscription.
+already gives 404 on a new subscription. Before the transfer, one published
+visit by Ivan corresponds to this interval. It matches the sole resulting
+visit one-to-one.
 
 - The session has 1 span 23:50–00:10. With Ivan's identity established, it is
   1 visit by Ivan **VSP**.
 - The visit keeps its number across this session row merge.
-- Each day includes that same visit once (not in the code yet — HIL-2749).
+- After the transfer is published, both daily selections include the visit
+  once, with the same current number.
 - **S** on the Vue visit page opens the surviving session (not in the code yet — HIL-2759).
 
 **A shared browser**
@@ -1692,9 +1774,8 @@ reconnects until 10:10, with no other tab unless specified.
 | 10:00:30 | With possible ends from 09:59 to 10:00, a close before 09:59:30.000 would separate the return: 09:00 to that close and 10:00:30–10:10. A close at or after 09:59:30.000 would continue the presence, 09:00–10:10. While both outcomes fit the evidence, the boundary between 09:00–unknown and 10:00:30–10:10 is undecided. So is whether Ivan made 1 visit or 2. If later evidence moves the lower bound to 09:59:40, the possible gap is 30–50 seconds. That confirms 1 span 09:00–10:10, marked incomplete because the first connection's exact end is unknown. It is 1 visit by Ivan **VSP** |
 | 10:01:00.001 with a second tab live on another node 09:58–10:02 | 1 span 09:00–10:10 despite the incomplete first connection, marked incomplete. It is 1 visit by Ivan **VSP** |
 
-- While the 10:00:30 split is undecided, keep the browser-session number **S**
-  as the known address, but do not link either hypothetical visit branch
-  (not in the code yet — HIL-2749).
+- While the 10:00:30 split is undecided, **S** is the known address. The
+  publication supplies no current visit number for either hypothetical branch.
 - During the first build the reader waits for publication. Once published,
   this disputed history has no number for either branch and no exact visit
   count. The later proof at 09:59:40 settles the count at one.
