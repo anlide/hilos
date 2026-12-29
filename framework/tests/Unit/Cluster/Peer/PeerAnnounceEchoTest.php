@@ -18,7 +18,6 @@ use Hilos\Environment\EnvAccessor;
 use Hilos\Hilos;
 use PHPUnit\Framework\TestCase;
 use ReflectionMethod;
-use ReflectionProperty;
 use RuntimeException;
 use Socket;
 

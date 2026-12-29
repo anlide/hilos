@@ -33,8 +33,6 @@ use Hilos\Cluster\Peer\PeerServer;
 use Hilos\Cluster\Peer\Session\PeerNodeSession;
 use Hilos\Cluster\Peer\Session\PeerSessionEndReason;
 use Hilos\Cluster\Peer\Session\PeerSessionWire;
-use Hilos\Cluster\Placement\ClusterPlacement;
-use Hilos\Cluster\Placement\PlacementExecutor;
 use Hilos\Cluster\RtClaimSink;
 use Hilos\Cluster\RtSyncSink;
 use Hilos\Constants\EnvConstants;

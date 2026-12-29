@@ -110,7 +110,6 @@ use Hilos\Runtime\Stream\RtSyncStreamChannel;
 use Hilos\Runtime\Stream\RtSyncStreamFrame;
 use Hilos\Runtime\Stream\RtSyncStreamSettle;
 use Hilos\Runtime\View\Item\ProtectedModeRuntime as ProtectedModeView;
-use Hilos\Socket\Client\AbstractClient;
 use Hilos\Socket\WebSocket\DTO\WebSocketActionSignalDTO;
 use Hilos\Socket\Worker\WorkerCircleWork;
 use Hilos\Tests\Unit\Cluster\Placement\FakePlacementExecutor;

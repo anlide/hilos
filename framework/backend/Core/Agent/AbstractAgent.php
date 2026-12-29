@@ -75,7 +75,6 @@ use Hilos\DaemonSection\DaemonCronRuleReport;
 use Hilos\DaemonSection\DTO\DaemonAgentCronSignalData;
 use Hilos\Environment\EnvAccessor;
 use Hilos\Environment\Exception\EnvException;
-use Hilos\Environment\Exception\EnvInvalidValueException;
 use Hilos\Files\HilosFiles;
 use Hilos\Files\Upload\ProfilePhotoUploadTarget;
 use Hilos\Hilos;

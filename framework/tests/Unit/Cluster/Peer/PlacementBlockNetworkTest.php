@@ -35,7 +35,6 @@ use Hilos\Cluster\Placement\NodePlacementMode;
 use Hilos\Cluster\Placement\NodePlacementModeControl;
 use Hilos\Cluster\Placement\NodePlacementModeOutcome;
 use Hilos\Cluster\Placement\NodePlacementModeResult;
-use Hilos\Cluster\Placement\NodePlacementModeStore;
 use Hilos\Cluster\Placement\NodePlacementReading;
 use Hilos\Cluster\Placement\PlacementRecord;
 use Hilos\Cluster\Placement\PlacementRefusal;

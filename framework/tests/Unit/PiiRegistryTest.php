@@ -9,7 +9,6 @@ use Hilos\Backup\Anonymization\PiiRegistry;
 use Hilos\Backup\BackupConstants;
 use Hilos\Backup\Exception\AnonymizationConfigException;
 use Hilos\Core\Catalog\CatalogProviderInterface;
-use Hilos\Database\Context\DbContext;
 use Hilos\Database\Context\HilosDbContext;
 use Hilos\Database\DatabaseConnectionDefaults;
 use Hilos\Database\Entity\Item\Entity;

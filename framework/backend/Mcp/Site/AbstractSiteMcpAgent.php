@@ -31,7 +31,6 @@ use Hilos\Mcp\McpLevel;
 use Hilos\Mcp\McpOperationCatalog;
 use Hilos\Mcp\McpOperationDefinition;
 use Hilos\Mcp\McpOperationErrorMask;
-use Hilos\Mcp\McpOutcome;
 use Hilos\Mcp\McpServiceOperations;
 use Hilos\Mcp\Protocol\McpHttpHeader;
 use Hilos\Mcp\Protocol\McpInitializedNotification;

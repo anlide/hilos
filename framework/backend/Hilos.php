@@ -53,7 +53,6 @@ use Hilos\Core\Topology\PageSignalRouteRegistry;
 use Hilos\Core\Topology\TopologyValidator;
 use Hilos\Core\TruthSource\DbWriterTransitionCatalog;
 use Hilos\Core\TruthSource\DbWriterTransitionState;
-use Hilos\Core\TruthSource\SharedOwnersKey;
 use Hilos\Core\TruthSource\TruthSourceOperations;
 use Hilos\Core\TruthSource\TruthSourceOwner;
 use Hilos\Database\Context\HilosDbContext;

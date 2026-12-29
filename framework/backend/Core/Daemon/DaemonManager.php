@@ -78,7 +78,6 @@ use Hilos\Cluster\Placement\NodePlacementMode;
 use Hilos\Cluster\Placement\PageMirrorBasis;
 use Hilos\Cluster\Peer\Session\PeerUploadActionReply;
 use Hilos\Cluster\Placement\BestFitPlacementPolicy;
-use Hilos\Cluster\Placement\ClusterPlacement;
 use Hilos\Cluster\Placement\PlacementExecutor;
 use Hilos\Cluster\Placement\PlacementObserver;
 use Hilos\Cluster\Placement\PlacementRestartSink;

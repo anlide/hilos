@@ -9,7 +9,6 @@ use Hilos\API\Router\HttpRouter;
 use Hilos\Auth\Session\SessionCookieName;
 use Hilos\Auth\Session\SessionToken;
 use Hilos\Constants\EnvConstants;
-use Hilos\Constants\HilosAgentType;
 use Hilos\Constants\HilosSignalConstants;
 use Hilos\Constants\HttpConstants;
 use Hilos\Constants\SignalTypeConstants;

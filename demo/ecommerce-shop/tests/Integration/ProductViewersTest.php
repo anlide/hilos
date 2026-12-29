@@ -13,7 +13,6 @@ use Demo\EcommerceShop\Database\View\Item\Product;
 use Demo\EcommerceShop\Hilos;
 use Demo\EcommerceShop\Pages\DTO\ProductPageSubscribeParams;
 use Demo\EcommerceShop\Pages\ProductPage;
-use Demo\EcommerceShop\Runtime\State\Item\ProductViewerCount;
 use Demo\EcommerceShop\Runtime\View\Context\EcommerceShopRtContext;
 use Hilos\Constants\HttpConstants;
 use Hilos\Constants\SignalTypeConstants;

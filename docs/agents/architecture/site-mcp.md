@@ -19,8 +19,8 @@ WebAuthn has no entry for its origins and
 The [MCP entries in the page
 catalog](../../../framework/backend/Database/Pages/HilosPageCatalog.php#L721)
 describe admin pages. The daemon mounts the routes declared by registered
-agents through its [shared route registration](../../../framework/backend/Core/Daemon/DaemonManager.php#L1598)
-and marks declared [`MCP_HTTP_ROUTES`](../../../framework/backend/Core/Daemon/DaemonManager.php#L1606).
+agents through its [shared route registration](../../../framework/backend/Core/Daemon/DaemonManager.php#L1597)
+and marks declared [`MCP_HTTP_ROUTES`](../../../framework/backend/Core/Daemon/DaemonManager.php#L1607).
 The [shop backend](../../../demo/ecommerce-shop/backend/Hilos.php#L563) registers
 the Site pair for `POST /mcp`. Proxy access is a
 [separate check](#1-what-is-at-this-product-link).
@@ -85,20 +85,20 @@ The shared `Host`/`Origin` comparison and `421`/`403` status selection
 [`HttpConstants::HTTP_MISDIRECTED_REQUEST`](../../../framework/backend/Constants/HttpConstants.php#L84),
 [`InstallationOriginsTest`](../../../framework/tests/Unit/Environment/InstallationOriginsTest.php))
 and mounted MCP route marking
-([`AbstractAgent::MCP_HTTP_ROUTES`](../../../framework/backend/Core/Agent/AbstractAgent.php#L288),
+([`AbstractAgent::MCP_HTTP_ROUTES`](../../../framework/backend/Core/Agent/AbstractAgent.php#L287),
 [`AgentHttpRouteRegistry::mcpRoutes()`](../../../framework/backend/Core/Topology/AgentHttpRouteRegistry.php#L68),
-[`Hilos::getMcpHttpAgentRoutes()`](../../../framework/backend/Hilos.php#L1135),
+[`Hilos::getMcpHttpAgentRoutes()`](../../../framework/backend/Hilos.php#L1196),
 [`TopologyValidator::validateAgentMcpHttpRoutes()`](../../../framework/backend/Core/Topology/TopologyValidator.php#L3725),
 [`HttpRouter::markMcpRoute()`](../../../framework/backend/API/Router/HttpRouter.php#L169) /
 [`isMcpRoute()`](../../../framework/backend/API/Router/HttpRouter.php#L184),
-[`DaemonManager::boot()`](../../../framework/backend/Core/Daemon/DaemonManager.php#L1606),
+[`DaemonManager::boot()`](../../../framework/backend/Core/Daemon/DaemonManager.php#L1607),
 covered by [`HttpRouterTrafficTest`](../../../framework/tests/Unit/HttpRouterTrafficTest.php#L183),
 [`AgentHttpRouteRegistryTest`](../../../framework/tests/Unit/AgentHttpRouteRegistryTest.php#L56),
 and [`TopologyValidatorTest`](../../../framework/tests/Unit/TopologyValidatorTest.php#L574))
 are in the code. [`HttpRouter::route()`](../../../framework/backend/API/Router/HttpRouter.php#L233)
 applies them to every request before a handler, an agent or the 404 of an address
 without a route answers it, so a refused one never reaches the agent. The daemon
-[always requires the check](../../../framework/backend/Core/Daemon/DaemonManager.php#L1579), and a mounted
+[always requires the check](../../../framework/backend/Core/Daemon/DaemonManager.php#L1578), and a mounted
 MCP route differs only in its 403. A `GET` or `DELETE` to the Site server's address that
 no route answers takes the same check, and one that passes it gets
 [405](#2025-11-25) instead of the protocol checks.
@@ -109,7 +109,7 @@ checks the refusal at the other addresses.
 
 A project turns the Site server on by registering one pair in its `AGENTS`
 under [`HilosAgentType::HILOS_SITE_MCP`](../../../framework/backend/Constants/HilosAgentType.php#L113),
-a concrete subclass of [`AbstractSiteMcpAgent`](../../../framework/backend/Mcp/Site/AbstractSiteMcpAgent.php#L70)
+a concrete subclass of [`AbstractSiteMcpAgent`](../../../framework/backend/Mcp/Site/AbstractSiteMcpAgent.php#L69)
 as the worker and one of [`AbstractSiteMcpAgentDaemon`](../../../framework/backend/Mcp/Site/AbstractSiteMcpAgentDaemon.php#L16)
 as the daemon. The agent declares `POST /mcp` with its protocol headers and marks
 it as an MCP route. See the [fixture facade](../../../framework/tests/Fixtures/Mcp/SiteMcpFixtureHilos.php#L16)
@@ -150,14 +150,14 @@ reaches the agent that owns the address. Keep all product reads and writes
    calls `onSignalHttpRequest()`. See the [parking](../../../framework/tests/Unit/Socket/HttpClientParkTest.php#L122)
    and [routing](../../../framework/tests/Unit/HttpSignalRoutingTest.php#L35) tests.
 4. **At the Site server agent.** An admitted `POST /mcp` reaches
-   [`AbstractSiteMcpAgent::onSignalHttpRequest()`](../../../framework/backend/Mcp/Site/AbstractSiteMcpAgent.php#L109)
+   [`AbstractSiteMcpAgent::onSignalHttpRequest()`](../../../framework/backend/Mcp/Site/AbstractSiteMcpAgent.php#L108)
    for both [POST exchanges](#two-post-exchanges). It establishes a Site guest,
    takes the start time and parses the RPC message once. Discovery, initialization,
    the [tool list](#tool-catalog) and search are answered at Site. The
    [tool entry tests](../../../framework/tests/Unit/Socket/SiteMcpHttpEntryTest.php#L196)
    carry both revisions from request bytes through the parked request to response
    bytes in one process.
-5. **From Site to the owner.** [`dispatchMcpOperation()`](../../../framework/backend/Mcp/Site/AbstractSiteMcpAgent.php#L248)
+5. **From Site to the owner.** [`dispatchMcpOperation()`](../../../framework/backend/Mcp/Site/AbstractSiteMcpAgent.php#L247)
    admits the call and sends it once as `hilos_mcp_operation`: the operation, the
    person's ID or none, the runner's level if any, and the arguments.
    [`SignalRouter`](../../../framework/backend/Core/Router/SignalRouter.php#L4466) takes this
@@ -179,7 +179,7 @@ reaches the agent that owns the address. Keep all product reads and writes
    exercise the same handoff from `tools/call` and supply replies through the
    agent signal handler.
 6. **Back to the caller.** The executor answers with `hilos_site_mcp_reply`.
-   [Site](../../../framework/backend/Mcp/Site/AbstractSiteMcpAgent.php#L129) takes the reply
+   [Site](../../../framework/backend/Mcp/Site/AbstractSiteMcpAgent.php#L128) takes the reply
    when its correlation ID, operation and sender match a waiting call, ends
    that wait and answers the parked request on its origin node. Two public calls
    [completed in reverse order](../../../framework/tests/Unit/Mcp/SiteMcpToolsHttpTest.php)
@@ -188,21 +188,21 @@ reaches the agent that owns the address. Keep all product reads and writes
 
 ### What The HTTP Return Already Proves
 
-[`replyToHttpRequest()`](../../../framework/backend/Core/Agent/AbstractAgent.php#L928)
+[`replyToHttpRequest()`](../../../framework/backend/Core/Agent/AbstractAgent.php#L927)
 queues `http_reply` by correlation ID. [Routing](../../../framework/backend/Core/Router/SignalRouter.php#L3873)
 picks the local connection or the origin node. For a remote origin the
 [dispatcher](../../../framework/backend/Core/Daemon/SignalDispatcher.php#L1440)
 sends [`peer_http_reply`](../../../framework/backend/Cluster/Peer/PeerServer.php#L9758)
-back to the [origin master](../../../framework/backend/Core/Daemon/DaemonManager.php#L12954).
+back to the [origin master](../../../framework/backend/Core/Daemon/DaemonManager.php#L12953).
 [`HttpServer::deliver()`](../../../framework/backend/Socket/Server/HttpServer.php#L124)
 releases the hold before [`writeReply()`](../../../framework/backend/Socket/Client/HttpClient.php#L462).
 The tests check the [destination node](../../../framework/tests/Unit/Cluster/Peer/PeerServerClientDeliveryTest.php#L930)
 and [status, headers and body](../../../framework/tests/Unit/Socket/HttpClientParkTest.php#L148).
 
-- **Before handoff.** The master can [refuse a parked HTTP request](../../../framework/backend/Core/Daemon/DaemonManager.php#L13999)
+- **Before handoff.** The master can [refuse a parked HTTP request](../../../framework/backend/Core/Daemon/DaemonManager.php#L13998)
   with 503, for instance [without an agent](../../../framework/tests/Unit/DaemonManagerCommandRefusalTest.php#L365).
   When a peer session ends, [proven non-delivery](transport.md#the-outcome-a-sender-is-owed)
-  also [queues 503](../../../framework/backend/Core/Daemon/DaemonManager.php#L13290)
+  also [queues 503](../../../framework/backend/Core/Daemon/DaemonManager.php#L13292)
   if no link writer ever took the request.
 - **After handoff.** A [peer reply](transport.md#delivery-class-of-every-message)
   can wait across a cut within the same session. If the session ends after
@@ -278,7 +278,7 @@ requires a server offering tools to advertise `tools`. This revision has no
 standalone GET stream or protocol session.
 
 At `POST /mcp` the server answers discovery with the
-[supported versions, server information and implemented capabilities](../../../framework/backend/Mcp/Site/AbstractSiteMcpAgent.php#L577).
+[supported versions, server information and implemented capabilities](../../../framework/backend/Mcp/Site/AbstractSiteMcpAgent.php#L576).
 It supports `2026-07-28` and `2025-11-25` and lists them in this order; the
 second one is spoken only in the [legacy exchange](#2025-11-25).
 Discovery advertises `"capabilities":{"tools":{}}`. The server judges each
@@ -346,7 +346,7 @@ and [compatibility with initialization-based versions](https://modelcontextproto
 2. The reply carries the server's information and actual capabilities, the same
    as in [discovery](#2026-07-28). Of the two supported revisions only
    `2025-11-25` uses initialization, so the reply
-   [selects it](../../../framework/backend/Mcp/Site/AbstractSiteMcpAgent.php#L594)
+   [selects it](../../../framework/backend/Mcp/Site/AbstractSiteMcpAgent.php#L593)
    whatever version the client proposed.
 3. A client unable to use the selected version should disconnect. After a
    successful negotiation it sends `notifications/initialized` without an ID and
@@ -842,7 +842,7 @@ analytics one fact for each `tools/call` that passes the outer request checks.
 Site takes the start time at HTTP entry. The
 [observation](../../../framework/backend/Mcp/Site/McpCallObservation.php) ends once
 when the answer is ready to send or when the server stops.
-The [HTTP integration test](../../../framework/tests/Integration/SiteMcpToolsIntegrationTest.php#L396)
+The [HTTP integration test](../../../framework/tests/Integration/SiteMcpToolsIntegrationTest.php#L404)
 checks the same collector before returning the executor's reply to Site and
 after each scenario.
 
@@ -900,12 +900,12 @@ the shop, independently of MCP. For the public cases start with an admitted
 address and either [POST exchange](#two-post-exchanges). The last case has
 its own test identity.
 
-The [fixture HTTP exchange](../../../framework/tests/Integration/SiteMcpToolsIntegrationTest.php#L297)
+The [fixture HTTP exchange](../../../framework/tests/Integration/SiteMcpToolsIntegrationTest.php#L305)
 runs discovery and self-contained requests with the 2026 headers, and runs
 `initialize` and `notifications/initialized` before tools in the 2025
 revision. It checks the numeric `0` and string `"0"` IDs, respectively, and
 the status and body of each response on the parked connection. The [tool reply
-checks](../../../framework/tests/Integration/SiteMcpToolsIntegrationTest.php#L353)
+checks](../../../framework/tests/Integration/SiteMcpToolsIntegrationTest.php#L372)
 compare both JSON representations and the revision-specific fields.
 
 ### 1. What Is At This Product Link?
@@ -915,7 +915,7 @@ costs 9500 kopecks, or 95 ₴ ([100 kopecks per hryvnia](../../../demo/ecommerce
 [displayed as ₴95](../../../demo/ecommerce-shop/frontend/src/money/money.ts#L47)).
 [`ProductReading::atAddress()`](../../../demo/ecommerce-shop/backend/ShopFront/ProductReading.php#L53)
 looks up the exact current slug before consulting history. See the [page's
-move and card test](../../../demo/ecommerce-shop/tests/Integration/ProductPageTest.php#L1589)
+move and card test](../../../demo/ecommerce-shop/tests/Integration/ProductPageTest.php#L1588)
 and the [old link after a rename](../../../demo/ecommerce-shop/tests/e2e/tests/shop-front-live.spec.ts#L345).
 
 1. Check that the shop connects `POST /mcp` and offers the guest a frequent
@@ -960,14 +960,14 @@ and the [old link after a rename](../../../demo/ecommerce-shop/tests/e2e/tests/s
    [`McpCallObservation::finish()`](../../../framework/backend/Mcp/Site/McpCallObservation.php#L89)
    reports the target [once](../../../framework/tests/Unit/Mcp/McpCallObservationTest.php#L63),
    without the URL, arguments or reply. The
-   [guest HTTP test](../../../framework/tests/Integration/SiteMcpToolsIntegrationTest.php#L110)
+   [guest HTTP test](../../../framework/tests/Integration/SiteMcpToolsIntegrationTest.php#L108)
    checks this for a fixture read called directly and through `run_read`.
    The [analytics test](../../../framework/tests/Unit/Mcp/SiteMcpAnalyticsTest.php#L102)
    counts a preceding search separately.
 
 ### 2. How Many Are Left?
 
-The [fixture HTTP read](../../../framework/tests/Integration/SiteMcpToolsIntegrationTest.php#L77)
+The [fixture HTTP read](../../../framework/tests/Integration/SiteMcpToolsIntegrationTest.php#L76)
 finds the list and count operations by words from their descriptions. For the
 same labels, the list through `run_read` has one record or is empty, and the
 count gives 1 or 0 both directly and through `run_read`. In each revision the
@@ -1031,7 +1031,7 @@ and [checks the return to zero without reloading](../../../demo/ecommerce-shop/t
 distinguishes stock at zero from a unique piece without a warehouse.
 [`ProductPage::requireReading()`](../../../demo/ecommerce-shop/backend/Pages/ProductPage.php#L326)
 rejects a missing or unplaced product before considering a move. Compare
-the [same page refusal](../../../demo/ecommerce-shop/tests/Integration/ProductPageTest.php#L1617)
+the [same page refusal](../../../demo/ecommerce-shop/tests/Integration/ProductPageTest.php#L1616)
 with [first placement](../../../demo/ecommerce-shop/tests/Integration/ProductAgentReadingTest.php#L248).
 The page subscription's 404 defines no MCP error code.
 
@@ -1070,7 +1070,7 @@ The page subscription's 404 defines no MCP error code.
    for `shop_open_product` at level `read` with outcome `not_found`.
    [`McpCallObservation::outcomeOf()`](../../../framework/backend/Mcp/Site/McpCallObservation.php#L74)
    [preserves the executor's refusal](../../../framework/tests/Unit/Mcp/McpCallObservationTest.php#L172).
-   The [missing record test](../../../framework/tests/Integration/SiteMcpToolsIntegrationTest.php#L224)
+   The [missing record test](../../../framework/tests/Integration/SiteMcpToolsIntegrationTest.php#L223)
    checks one `not_found` per call under the fixture operation's name and
    level (`change`), directly and through `run_change`. Each call of the stock
    operation gives [one read fact](../../../demo/ecommerce-shop/tests/Integration/ShopCheckAvailabilityTest.php#L134)
@@ -1079,7 +1079,7 @@ The page subscription's 404 defines no MCP error code.
 
 ### 4. Can A Caller Still Write After Finding A Tool?
 
-1. The [HTTP refusal test](../../../framework/tests/Integration/SiteMcpToolsIntegrationTest.php#L158)
+1. The [HTTP refusal test](../../../framework/tests/Integration/SiteMcpToolsIntegrationTest.php#L166)
    first finds a change as the trusted test person. A guest gets
    `sign_in_required` through the direct tool and the runner, with and without
    a browser cookie. The test checks that early refusals send nothing to the
@@ -1125,7 +1125,7 @@ The page subscription's 404 defines no MCP error code.
    so the change and the delete are checked separately. The test person changes the
    record by a [direct call](../../../framework/tests/Integration/McpAdmissionIntegrationTest.php#L44) and deletes it with a
    [run at the delete level](../../../framework/tests/Integration/McpAdmissionIntegrationTest.php#L57).
-3. The [HTTP mutation test](../../../framework/tests/Integration/SiteMcpToolsIntegrationTest.php#L119)
+3. The [HTTP mutation test](../../../framework/tests/Integration/SiteMcpToolsIntegrationTest.php#L127)
    supplies the trusted person from PHP and uses the common HTTP handler. It
    calls the change directly, calls it again through `run_change` with a
    different label, then calls `run_delete`. Each reply carries `{"value":null}`.
@@ -1135,7 +1135,7 @@ The page subscription's 404 defines no MCP error code.
    check the target operation, the executor, the trusted person and the source.
    Each mutation also gives one `ok` fact attributed to its target with its
    declared level and the same person.
-5. The [post-write failure test](../../../framework/tests/Integration/SiteMcpToolsIntegrationTest.php#L229)
+5. The [post-write failure test](../../../framework/tests/Integration/SiteMcpToolsIntegrationTest.php#L237)
    reads the changed row and its single new journal entry and receipt. The
    answer is HTTP 500 with RPC `-32603` and `data.status: "unknown"`. Site
    gives the collector one `error` fact and the operation runs once.
