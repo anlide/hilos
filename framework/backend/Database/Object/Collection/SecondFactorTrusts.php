@@ -10,7 +10,6 @@ use Hilos\Core\TruthSource\Exception\CreateNotAllowedException;
 use Hilos\Core\TruthSource\Exception\WriteNotAllowedException;
 use Hilos\Constants\TimeConstants;
 use Hilos\Database\Context\HilosDbContext;
-use Hilos\Database\Database;
 use Hilos\Database\DatabaseException;
 use Hilos\Database\Entity\Collection\SecondFactorTrusts as EntitySecondFactorTrusts;
 use Hilos\Database\Entity\Collection\EntityCollection;

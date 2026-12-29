@@ -24,7 +24,6 @@ use Hilos\Core\Exception\InvalidArgumentException;
 use Hilos\Core\Exception\ItemNotFoundForUpdateException;
 use Hilos\Core\Exception\ValidationException;
 use Hilos\Core\Exception\ValueTooShortException;
-use Hilos\Database\Identity\IdentityType;
 use Hilos\Database\Object\Collection\Identities;
 use Hilos\Database\Verification\VerificationType;
 use Hilos\Fs\FsException;

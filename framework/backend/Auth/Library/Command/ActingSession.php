@@ -4,8 +4,6 @@ declare(strict_types=1);
 
 namespace Hilos\Auth\Library\Command;
 
-use Hilos\Auth\Library\AbstractUsersLibraryAgent;
-
 /**
  * The browser a sign-in command is acting for, resolved once at the top of it (HIL-622).
  *

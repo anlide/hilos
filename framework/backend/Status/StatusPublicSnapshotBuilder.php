@@ -12,7 +12,6 @@ use Hilos\Constants\TimeConstants;
 use Hilos\Database\View\Collection\StatusIncidents;
 use Hilos\Database\View\Collection\StatusIncidentUpdates;
 use Hilos\Database\View\Collection\StatusWorks;
-use Hilos\Database\View\Collection\StatusMaintenancePeriods;
 use Hilos\Database\View\Collection\StatusSilencePeriods;
 use Hilos\Hilos;
 use Hilos\HilosException;

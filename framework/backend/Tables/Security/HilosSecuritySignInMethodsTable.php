@@ -26,7 +26,6 @@ use Hilos\Core\Table\Mutation\TableMutationType;
 use Hilos\Core\Table\Row\AbstractTableRow;
 use Hilos\Database\Context\HilosDbContext;
 use Hilos\Database\DatabaseException;
-use Hilos\Database\Object\Item\Setting as ObjectSetting;
 use Hilos\Database\Settings\Exception\SettingException;
 use Hilos\Hilos;
 
