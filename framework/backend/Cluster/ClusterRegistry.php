@@ -21,7 +21,8 @@ use Hilos\Cluster\Placement\NodePlacementReading;
  * neighbour's gossip lies here offline, with its membership current, until this
  * node's own handshake with it (HIL-1059). The placement mode of a node is taken from
  * that node alone, and the node's statement of it holds for the session that carried
- * it: the mode outlives the session, the confirmation does not. The start of a node is taken
+ * it: the mode outlives the session, the confirmation does not. The state of a node's browser entrance is its own
+ * word as well and does not outlive the session at all. The start of a node is taken
  * first-hand only, from this master's own handshake with it, and the registry remembers the last
  * two different ones across departures, so a return of the same run is told from a restart.
  * `version()` bumps on every change so a future master->browser projection (HIL-337) can detect updates and
@@ -55,7 +56,7 @@ final class ClusterRegistry
      * Records the local node as an online member in the placement mode it is in.
      *
      * The local node needs no session to state its mode, so its record is always confirmed. A repeated
-     * call takes the new identity, the new mode and the new start.
+     * call takes the new identity, the new mode and the new start, and keeps the browser entrance recorded.
      *
      * @param NodeIdentity $self Local node identity
      * @param NodePlacementModeState $placement Placement mode the local node is in
@@ -67,7 +68,8 @@ final class ClusterRegistry
     {
         $existing = $this->nodes[$self->nodeId] ?? null;
         $incoming = $this->observedRecord($self, true, $now, $start)
-            ->withPlacement($placement->mode, $placement->revision, $placement, $now);
+            ->withPlacement($placement->mode, $placement->revision, $placement, $now)
+            ->withBrowserEntrance($existing?->browserEntrance);
 
         if ($existing !== null && !self::isMeaningfulChange($existing, $incoming) && !self::isPlacementChange($existing, $incoming)) {
             return false;
@@ -97,8 +99,8 @@ final class ClusterRegistry
      * node itself. Gossip about a node goes through {@see mergeMembership()} instead,
      * which never touches liveness. A change of name, role, capabilities, address, online
      * status, or start counts; a repeated identical record does not. `lastSeen` alone is never a
-     * meaningful change. What an online node stated about its placement mode is kept: this method
-     * cannot tell a new session from the one that carried the statement.
+     * meaningful change. What an online node stated about its placement mode and its browser entrance is
+     * kept: this method cannot tell a new session from the one that carried the statement.
      *
      * @param NodeIdentity $node Node identity to upsert
      * @param bool $online Whether the node is currently online
@@ -115,7 +117,7 @@ final class ClusterRegistry
             return false;
         }
 
-        $record = $existing === null ? $incoming : self::keepPlacement($existing, $incoming);
+        $record = $existing === null ? $incoming : self::keepOwnWord($existing, $incoming);
         $this->storeNode($online ? $record : $record->asOffline($now), $existing === null);
 
         return true;
@@ -127,8 +129,8 @@ final class ClusterRegistry
      * An unknown node is recorded offline - known, not yet seen - with `lastSeen` set to
      * the moment this node learned of it. A known node takes the new name, role, capabilities
      * or address and keeps the `online` and `lastSeen` it had: liveness is taken only
-     * from this node's own link (HIL-1059). Its placement mode is not touched either: gossip
-     * does not carry it. Nor are its starts: a neighbour's word about a start is not first-hand.
+     * from this node's own link (HIL-1059). Its placement mode and browser entrance are not touched either:
+     * gossip does not carry them. Nor are its starts: a neighbour's word about a start is not first-hand.
      * A repeated identical record changes nothing, so membership gossip converges instead of
      * echoing forever.
      *
@@ -148,7 +150,7 @@ final class ClusterRegistry
             return false;
         }
 
-        $this->storeNode($existing === null ? $incoming : self::keepPlacement($existing, $incoming), $existing === null);
+        $this->storeNode($existing === null ? $incoming : self::keepOwnWord($existing, $incoming), $existing === null);
 
         return true;
     }
@@ -156,9 +158,9 @@ final class ClusterRegistry
     /**
      * Marks a known node offline; no-op when it is unknown or already offline.
      *
-     * The node's statement of its placement mode goes with it. A node already offline may still
-     * hold one, from a session that ended before its handshake completed: see
-     * {@see withdrawPlacementStatement()}.
+     * The node's statement of its placement mode and the state of its browser entrance go with it. A node
+     * already offline may still hold them, from a session that ended before its handshake completed: see
+     * {@see withdrawPlacementStatement()} and {@see noteBrowserEntrance()}.
      *
      * @param string $nodeId Node id that went offline
      * @param float $now Current microtime
@@ -218,6 +220,28 @@ final class ClusterRegistry
         }
 
         return $this->storePlacement($node, $node->withPlacement($node->placementMode, $node->placementRevision, null, $node->lastSeen));
+    }
+
+    /**
+     * Takes the state a node names for its own browser entrance on its current session, or drops it.
+     *
+     * Placement does not depend on it, so {@see placementVersion()} stays as it is. The caller answers for the
+     * state being the node's own and for its session being the current one.
+     *
+     * @param string $nodeId Node whose entrance it is
+     * @param ?BrowserEntranceState $state State the node names, null when it has no entrance or its word no longer counts
+     * @return bool True when the record changed; false for an unknown node and for a repeated state
+     */
+    public function noteBrowserEntrance(string $nodeId, ?BrowserEntranceState $state): bool
+    {
+        $node = $this->nodes[$nodeId] ?? null;
+        if ($node === null || $node->browserEntrance === $state) {
+            return false;
+        }
+
+        $this->storeNode($node->withBrowserEntrance($state), false);
+
+        return true;
     }
 
     /**
@@ -336,7 +360,7 @@ final class ClusterRegistry
      * @param bool $online Whether the node is online by this observation
      * @param float $now Current microtime
      * @param ?string $start Start the observation names, null when it names none
-     * @return ClusterNode Record with the starts known now and no word about the placement mode
+     * @return ClusterNode Record with the starts known now and no word about the placement mode or the browser entrance
      */
     private function observedRecord(NodeIdentity $node, bool $online, float $now, ?string $start): ClusterNode
     {
@@ -395,17 +419,17 @@ final class ClusterRegistry
 
     /**
      * @param ClusterNode $existing Current node record
-     * @param ClusterNode $incoming Record built from an identity, which knows nothing of the placement mode
-     * @return ClusterNode Incoming record with the placement mode known before it
+     * @param ClusterNode $incoming Record built from an identity, which knows nothing the node said about itself
+     * @return ClusterNode Incoming record with the placement mode and the browser entrance known before it
      */
-    private static function keepPlacement(ClusterNode $existing, ClusterNode $incoming): ClusterNode
+    private static function keepOwnWord(ClusterNode $existing, ClusterNode $incoming): ClusterNode
     {
         return $incoming->withPlacement(
             $existing->placementMode,
             $existing->placementRevision,
             $existing->placementStatement(),
             $incoming->lastSeen,
-        );
+        )->withBrowserEntrance($existing->browserEntrance);
     }
 
     /**

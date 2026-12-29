@@ -322,6 +322,12 @@ final class ClusterClientLocation implements ClientLocation
         return self::asKeyList($this->announcedLocal);
     }
 
+    /** @return int Number of accept keys this node has announced to the mesh, without walking them */
+    public function announcedLocalCount(): int
+    {
+        return count($this->announcedLocal);
+    }
+
     /**
      * Diffs this node's current browser connections against what it last announced.
      *

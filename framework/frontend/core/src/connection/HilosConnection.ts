@@ -44,6 +44,7 @@ import {
   parseSignalValue,
   type ActionErrorSignal,
   type ActionSuccessSignal,
+  type ConnectionMoveSignal,
   type HandshakeSignal,
   type PageResubscribeSignal,
   type ParsedSignal,
@@ -668,8 +669,8 @@ export class HilosConnection {
   /**
    * Correlation ids of the tracked actions this socket has sent and not seen answered.
    * The transport's own count of what is still on the wire — the reply lifecycle keeps
-   * its own richer record, but a rotation has to know whether the socket may be dropped
-   * yet, and only the socket knows that.
+   * its own richer record, but a held reconnect has to know whether the socket may be
+   * dropped yet, and only the socket knows that.
    */
   private readonly awaitedReplies = new Set<string>()
 
@@ -689,9 +690,10 @@ export class HilosConnection {
     string,
     TableWindowRegistration
   >()
-  /** A rotation held back until the wire is quiet, and the timer that stops holding it. */
-  private heldRotation: SessionRotation | null = null
-  private heldRotationTimer: ReturnType<typeof setTimeout> | null = null
+  /** What the reconnect held back until the wire is quiet is for; `null` while none is held. */
+  private heldReconnect: 'rotation' | 'move' | null = null
+  /** Runs out a move's random delay, then the longest wait of the held reconnect. */
+  private heldReconnectTimer: ReturnType<typeof setTimeout> | null = null
   /** Synchronous deliveries still dispatching on this connection instance. */
   private deliveryDepth = 0
   private protectedModeStatus: ProtectedModeStatus = PROTECTED_MODE_INACTIVE
@@ -1161,7 +1163,7 @@ export class HilosConnection {
   /** Close for good: cancels reconnect, stops keepalive, `disconnected`. */
   close(): void {
     this.generation += 1
-    this.clearHeldRotation()
+    this.clearHeldReconnect()
     this.clearReconnectTimer()
     this.stopKeepalive()
     this.closeSocket()
@@ -1712,7 +1714,7 @@ export class HilosConnection {
     // Bump the generation so the sibling close/error event of the same dead
     // socket cannot double-schedule a reconnect.
     this.generation += 1
-    this.clearHeldRotation()
+    this.clearHeldReconnect()
     this.stopKeepalive()
     this.closeSocket()
     this.setState('reconnecting')
@@ -1744,7 +1746,7 @@ export class HilosConnection {
     } finally {
       this.deliveryDepth -= 1
       if (this.awaitedReplies.size === 0) {
-        this.releaseRotation()
+        this.releaseHeldReconnect()
       }
     }
   }
@@ -1777,6 +1779,9 @@ export class HilosConnection {
       case 'sessionRotate':
         this.handleSessionRotate(signal)
         break
+      case 'connectionMove':
+        this.handleConnectionMove(signal)
+        break
       case 'pageResubscribe': {
         const binding = pageDeliveryAdmissions.get(this)
         const owner = binding?.address(signal.data.page, signal.data.params)
@@ -1793,7 +1798,7 @@ export class HilosConnection {
       }
       case 'actionSuccess':
         // Delivered first, noted second: noting it can be the arrival a held
-        // rotation was waiting for, and that reconnect fails every action still
+        // reconnect was waiting for, and that reconnect fails every action still
         // in flight — including this one, whose answer is right here.
         this.emitter.emit('actionSuccess', signal)
         if (generation === this.generation) {
@@ -2198,14 +2203,43 @@ export class HilosConnection {
     const generation = this.generation
     this.emitter.emit('sessionRotate', rotation)
     if (generation === this.generation) {
-      this.holdRotationUntilQuiet(rotation)
+      this.holdReconnectUntilQuiet('rotation', ROTATION_REPLY_GRACE_MS)
     }
   }
 
   /**
-   * Reconnect for the rotation, but not while a tracked action is still unanswered.
+   * The master is leaving the shared entrance and asks this tab to reconnect, which the
+   * entrance turns into another master.
    *
-   * The login that caused the rotation IS such an action, and its reply is behind this
+   * The move starts after a random delay, the one the first retry of a dropped socket
+   * gets: every tab of that master hears the request at once. Until the delay ends the
+   * tab works as usual, and an action sent meanwhile is waited for like an earlier one.
+   * The delay is no retry, so it leaves the attempt counter and the dragging mark alone.
+   *
+   * A reconnect already delayed or waiting on this socket is the move, whatever asked
+   * for it, so the request adds nothing then.
+   */
+  private handleConnectionMove(signal: ConnectionMoveSignal): void {
+    if (this.heldReconnectTimer !== null) {
+      return
+    }
+    const generation = this.generation
+    this.heldReconnectTimer = setTimeout(
+      () => {
+        this.heldReconnectTimer = null
+        this.ifCurrent(generation, () =>
+          this.holdReconnectUntilQuiet('move', signal.waitMs),
+        )
+      },
+      computeBackoffDelay(0, this.reconnectOptions, this.random),
+    )
+  }
+
+  /**
+   * Reconnect for a rotation or a move, but not while a tracked action is still
+   * unanswered.
+   *
+   * The login that caused a rotation IS such an action, and its reply is behind this
    * signal on the same wire: the seam announces the rotation from inside the handler,
    * the framework sends the reply once the handler returns. Dropping the socket the
    * moment the signal lands therefore throws away the answer to the very click that
@@ -2213,48 +2247,62 @@ export class HilosConnection {
    * hoping the reply arrives in the same batch of frames would be a race decided by
    * TCP; waiting for the ids the socket is actually owed is not.
    *
-   * The grace timer is the other half: a reply that never comes must not strand the
+   * The timer is the other half: a reply that never comes must not strand the
    * ticket until it expires, after which the browser would hold a cookie naming a
-   * session that has moved. When it fires the reconnect happens regardless, and the
-   * unanswered action fails the way any dropped action does.
+   * session that has moved, nor keep the tab on a master that is leaving. When it fires
+   * the reconnect happens regardless, and the unanswered action fails the way any
+   * dropped action does. It starts even when no reply is owed: a delivery still
+   * dispatching keeps the reconnect back, and a listener of a later frame in it can send
+   * an action of its own.
+   *
+   * One socket is replaced once. A rotation takes over a move at either stage, delay or
+   * wait, and brings its own limit; a rotation already held keeps the limit it has.
+   *
+   * @param reason What the reconnect is for.
+   * @param limitMs Longest wait for the outstanding replies, in milliseconds.
    */
-  private holdRotationUntilQuiet(rotation: SessionRotation): void {
-    this.heldRotation = rotation
-    if (this.awaitedReplies.size === 0) {
-      this.releaseRotation()
-
+  private holdReconnectUntilQuiet(
+    reason: 'rotation' | 'move',
+    limitMs: number,
+  ): void {
+    if (this.heldReconnect === 'rotation') {
       return
     }
+    this.clearHeldReconnectTimer()
+    this.heldReconnect = reason
     const generation = this.generation
-    this.heldRotationTimer = setTimeout(() => {
-      this.heldRotationTimer = null
-      this.ifCurrent(generation, () => this.releaseRotation())
-    }, ROTATION_REPLY_GRACE_MS)
+    this.heldReconnectTimer = setTimeout(() => {
+      this.heldReconnectTimer = null
+      this.ifCurrent(generation, () => this.releaseHeldReconnect())
+    }, limitMs)
+    if (this.awaitedReplies.size === 0) {
+      this.releaseHeldReconnect()
+    }
   }
 
-  /** Notes a reply the socket was owed, and releases a rotation the last one was holding. */
+  /** Notes a reply the socket was owed, and releases the reconnect the last one was holding. */
   private replyArrived(requestId: string | undefined): void {
     if (requestId === undefined) {
       return
     }
     this.awaitedReplies.delete(requestId)
-    if (this.awaitedReplies.size === 0 && this.heldRotation !== null) {
-      this.releaseRotation()
+    if (this.awaitedReplies.size === 0 && this.heldReconnect !== null) {
+      this.releaseHeldReconnect()
     }
   }
 
   /** Reconnect only after the outermost synchronous delivery has dispatched its tail. */
-  private releaseRotation(): void {
-    if (this.heldRotation === null || this.deliveryDepth > 0) {
+  private releaseHeldReconnect(): void {
+    if (this.heldReconnect === null || this.deliveryDepth > 0) {
       return
     }
-    this.heldRotation = null
+    this.heldReconnect = null
     this.reconnectNow()
   }
 
   /** Drops the current socket and opens the next one without waiting out a backoff delay. */
   private reconnectNow(): void {
-    this.clearHeldRotation()
+    this.clearHeldReconnect()
     // Bumped before the close, not only by openSocket() after it: a socket that reports
     // its close synchronously would otherwise still be current, and its handler would
     // schedule a second, delayed reconnect on top of the one opening here.
@@ -2418,13 +2466,17 @@ export class HilosConnection {
     }
   }
 
-  /** Forgets what the socket was owed, and any rotation waiting on it. */
-  private clearHeldRotation(): void {
+  /** Forgets what the socket was owed, and any reconnect delayed or waiting on it. */
+  private clearHeldReconnect(): void {
     this.awaitedReplies.clear()
-    this.heldRotation = null
-    if (this.heldRotationTimer !== null) {
-      clearTimeout(this.heldRotationTimer)
-      this.heldRotationTimer = null
+    this.heldReconnect = null
+    this.clearHeldReconnectTimer()
+  }
+
+  private clearHeldReconnectTimer(): void {
+    if (this.heldReconnectTimer !== null) {
+      clearTimeout(this.heldReconnectTimer)
+      this.heldReconnectTimer = null
     }
   }
 

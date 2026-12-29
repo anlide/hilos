@@ -7,6 +7,7 @@ import type { ZodType } from 'zod'
 import {
   SIGNAL_TYPE_ACTION_ERROR,
   SIGNAL_TYPE_ACTION_SUCCESS,
+  SIGNAL_TYPE_CONNECTION_MOVE,
   SIGNAL_TYPE_HANDSHAKE,
   SIGNAL_TYPE_SIGNAL_BATCH,
   SIGNAL_TYPE_PAGE_RESUBSCRIBE,
@@ -44,6 +45,7 @@ import {
   tableBulkReportSignalDataSchema,
   tableViewportOwnCreateSignalDataSchema,
   sessionRotateSignalDataSchema,
+  connectionMoveSignalDataSchema,
   pageResubscribeSignalDataSchema,
   type PageResubscribeSignalData,
   type SignalEnvelope,
@@ -102,6 +104,12 @@ export type ParsedSignal =
   | {
       kind: 'sessionRotate'
       ticket: string
+      envelope: SignalEnvelope
+    }
+  | {
+      kind: 'connectionMove'
+      /** Longest wait for outstanding replies before the reconnect, in milliseconds. */
+      waitMs: number
       envelope: SignalEnvelope
     }
   | {
@@ -204,6 +212,10 @@ export type SessionRotateSignal = Extract<
   ParsedSignal,
   { kind: 'sessionRotate' }
 >
+export type ConnectionMoveSignal = Extract<
+  ParsedSignal,
+  { kind: 'connectionMove' }
+>
 export type ProtectedModeSignal = Extract<
   ParsedSignal,
   { kind: 'protectedMode' }
@@ -281,7 +293,7 @@ export type ParseResult =
  * Parse one raw WebSocket frame into a typed signal.
  *
  * Framework signal types (`handshake`, `protected_mode`, `hilos_session_rotate`,
- * `action_success`, `action_error`) are
+ * `connection_move`, `action_success`, `action_error`) are
  * owned by the core and parse to their own kind ahead of any project schema —
  * the two action replies surfacing the envelope's `requestId` for correlation.
  * A `type` with a
@@ -411,6 +423,31 @@ export function parseSignalValue(
         signal: {
           kind: 'sessionRotate',
           ticket: data.data.ticket,
+          envelope: envelope.data,
+        },
+      }
+    }
+
+    case SIGNAL_TYPE_CONNECTION_MOVE: {
+      // Rejected like the rotation above: this frame IS the message, and a limit made up
+      // here would hide a server that sent none. The socket stays open either way.
+      const data = connectionMoveSignalDataSchema.safeParse(envelope.data.data)
+      if (!data.success) {
+        return {
+          ok: false,
+          failure: {
+            kind: 'invalid-signal-data',
+            type: SIGNAL_TYPE_CONNECTION_MOVE,
+            message: data.error.message,
+          },
+        }
+      }
+
+      return {
+        ok: true,
+        signal: {
+          kind: 'connectionMove',
+          waitMs: data.data.waitMs,
           envelope: envelope.data,
         },
       }

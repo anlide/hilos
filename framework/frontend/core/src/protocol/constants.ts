@@ -22,6 +22,9 @@ export const SIGNAL_TYPE_SIGNAL_BATCH = 'signal_batch'
 /** Server frame `type` announcing the protected-mode state (PHP `SignalTypeConstants::PROTECTED_MODE`). */
 export const SIGNAL_TYPE_PROTECTED_MODE = 'protected_mode'
 
+/** Server frame `type` asking this tab to reconnect through the shared entrance (PHP `SignalTypeConstants::CONNECTION_MOVE`). */
+export const SIGNAL_TYPE_CONNECTION_MOVE = 'connection_move'
+
 /**
  * Server frame `type` saying whether anything this connection's page reads is a
  * frozen replica (PHP `SignalTypeConstants::RT_STALENESS`).

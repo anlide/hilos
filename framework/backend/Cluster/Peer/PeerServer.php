@@ -725,6 +725,7 @@ final class PeerServer extends AbstractTlsServer implements
             static fn (PeerNodeSession $held): bool => $server->get()?->isCurrentPeerSession($held) ?? false,
             static fn (PeerNodeSession $held, PeerTopicSnapshotDTO|PeerTopicChangeDTO $frame, string $json): bool =>
                 $server->get()?->sendMembershipFrame($held, $frame, $json) === PeerSendAdmission::Accepted,
+            Hilos::$cluster?->localBrowserEntrance(),
         );
         $this->uploadActionReplies = new WeakMap();
         $this->positionedFreezeIntents = new WeakMap();
@@ -2756,6 +2757,8 @@ final class PeerServer extends AbstractTlsServer implements
                 unset($this->rtClaimRefusalsTopics[$held->nodeId]);
                 Hilos::$cluster?->rtClaimSink()?->forgetRemoteRtClaims($held->nodeId, newStart: true);
             }
+            // A state named after this server was built and before its start had nobody to announce it.
+            $this->announceBrowserEntrance();
             $this->membershipTopic->subscribe($held);
             if (!$this->isCurrentPeerSession($held, $link)) {
                 return;
@@ -4034,14 +4037,16 @@ final class PeerServer extends AbstractTlsServer implements
     }
 
     /**
-     * Brings what the registry holds as the node's own statement of its placement mode in line with
-     * the picture of its current session.
+     * Brings what the registry holds as the node's own word - the statement of its placement mode and the
+     * state of its browser entrance - in line with the picture of its current session.
      *
-     * The statement goes when that session has nothing to rely on: no snapshot yet, a gap in the
-     * versions - the lost change may have been the mode - or an announced leave. A node that comes
-     * back after its leave on the same session sends no second snapshot, so the statement returns
+     * Both go when that session has nothing to rely on: no snapshot yet, a gap in the
+     * versions - the lost change may have been either of them - or an announced leave. A node that comes
+     * back after its leave on the same session sends no second snapshot, so both return
      * from the picture already held. The end of the session is not told here ({@see self::departNode()}).
      * A statement that makes the node open to new placed work also wakes the work that waits for a node.
+     * The entrance alone wakes neither placement nor the node roster, which do not depend on it: only the drain
+     * control hears of its change.
      *
      * @param PeerNodeSession $held Session of the node; one that is no longer current changes nothing
      */
@@ -4053,6 +4058,9 @@ final class PeerServer extends AbstractTlsServer implements
         }
         $stated = $held->announcedLeave ? null : $this->membershipTopic->freshPlacementOf($held);
         $before = $registry->placementReading($held->nodeId);
+        $entrance = $registry->noteBrowserEntrance(
+            $held->nodeId, $held->announcedLeave ? null : $this->membershipTopic->freshBrowserEntranceOf($held),
+        );
         $changed = $stated === null
             ? $registry->withdrawPlacementStatement($held->nodeId)
             : $registry->notePlacementMode($held->nodeId, $stated->mode, $stated->revision, microtime(true));
@@ -4060,6 +4068,9 @@ final class PeerServer extends AbstractTlsServer implements
             $this->notifyRecordChanged($registry, $held->nodeId);
             $this->wakePlacementOnceOpen($held->nodeId, $before);
             Hilos::$cluster?->nodeDrainControl()?->sourceChanged($held->nodeId);
+        }
+        if ($entrance) {
+            Hilos::$cluster?->nodeDrainControl()?->browserEntranceChanged($held->nodeId);
         }
     }
 
@@ -4352,6 +4363,8 @@ final class PeerServer extends AbstractTlsServer implements
                 $this->reconcilePeerDial(ClusterNode::fromIdentity($identity, false, $now));
                 $this->wakeNodeDials($held->nodeId);
                 $this->notifyLeft($identity, $now);
+                // Going offline dropped the node's browser entrance, and the alignment below finds nothing left to change.
+                Hilos::$cluster?->nodeDrainControl()?->browserEntranceChanged($held->nodeId);
             }
             // A node that leaves before its handshake completed is offline here already, and still holds its statement.
             $this->alignPlacementStatement($held);
@@ -5926,9 +5939,15 @@ final class PeerServer extends AbstractTlsServer implements
             $notify(fn () => $this->coordinator?->noteMembershipChanged());
             $notify(fn () => $this->reconcilePeerDial(ClusterNode::fromIdentity($remote, false, $now)));
             $notify(fn () => $this->notifyLeft($remote, $now));
-        } elseif ($registry->withdrawPlacementStatement($remote->nodeId)) {
+            $notify(static fn () => Hilos::$cluster?->nodeDrainControl()?->browserEntranceChanged($remote->nodeId));
+        } else {
             // The session ended before its handshake completed, so the node was never online on it.
-            $notify(fn () => $this->notifyRecordChanged($registry, $remote->nodeId));
+            if ($registry->noteBrowserEntrance($remote->nodeId, null)) {
+                $notify(static fn () => Hilos::$cluster?->nodeDrainControl()?->browserEntranceChanged($remote->nodeId));
+            }
+            if ($registry->withdrawPlacementStatement($remote->nodeId)) {
+                $notify(fn () => $this->notifyRecordChanged($registry, $remote->nodeId));
+            }
         }
 
         // Fast-path leader-loss: the end of the node's session marks it offline at once, so
@@ -6073,6 +6092,30 @@ final class PeerServer extends AbstractTlsServer implements
             if ($node->nodeId === $this->localIdentity->nodeId) {
                 $this->membershipTopic->recordLocal(PeerNodeEntry::fromNode($node, $this->localStart));
                 return;
+            }
+        }
+    }
+
+    /**
+     * Publishes the state this node's browser entrance is in. A state already published is not published again,
+     * and a node without an entrance publishes none.
+     *
+     * Every failure is written to the log, and only an entropy refusal goes on to the caller.
+     *
+     * @throws RandomException When the end of a recipient's session cannot obtain entropy
+     */
+    public function announceBrowserEntrance(): void
+    {
+        $state = Hilos::$cluster?->localBrowserEntrance();
+        if ($state === null) {
+            return;
+        }
+        try {
+            $this->membershipTopic->publishBrowserEntrance($state);
+        } catch (ClusterException | RandomException $failure) {
+            Logger::warning("Browser entrance: could not announce the state {$state->value} to the peers: {$failure->getMessage()}");
+            if ($failure instanceof RandomException) {
+                throw $failure;
             }
         }
     }

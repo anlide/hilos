@@ -4,12 +4,14 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Unit\Cluster\Peer\Topic;
 
+use Hilos\Cluster\BrowserEntranceState;
 use Hilos\Cluster\NodeRole;
 use Hilos\Cluster\Peer\DTO\PeerNodeEntry;
 use Hilos\Cluster\Peer\DTO\PeerTopicSnapshotDTO;
 use Hilos\Cluster\Peer\PeerAddress;
 use Hilos\Cluster\Peer\PeerServer;
 use Hilos\Cluster\Peer\Session\PeerNodeSession;
+use Hilos\Cluster\Peer\Topic\MembershipBrowserEntrance;
 use Hilos\Cluster\Peer\Topic\MembershipLeadershipClaim;
 use Hilos\Cluster\Peer\Topic\MembershipLeaving;
 use Hilos\Cluster\Peer\Topic\MembershipPicture;
@@ -108,6 +110,66 @@ final class MembershipTopicTest extends TestCase
         self::assertEquals(new MembershipLeadershipClaim(1, true), $picture->leadership);
         self::assertEquals(new MembershipLeaving('b'), $picture->leaving);
         self::assertEquals(new MembershipPlacement(NodePlacementMode::Open, 4), $picture->placement);
+    }
+
+    /** The state named by then opens the picture, and only another state moves it on. */
+    public function testPublishesOnlyChangesOfItsBrowserEntrance(): void
+    {
+        $local = new PeerNodeEntry('a', 'A', NodeRole::Master, [], null);
+        $closed = static fn (): bool => false;
+        $silent = new MembershipTopic($local, NodePlacementModeState::initial(), $closed, $closed);
+        self::assertNull($silent->publisher->snapshot()->picture->browserEntrance);
+
+        $topic = new MembershipTopic($local, NodePlacementModeState::initial(), $closed, $closed, BrowserEntranceState::Starting);
+        $snapshot = $topic->publisher->snapshot();
+        self::assertSame(1, $snapshot->version);
+        self::assertEquals(new MembershipBrowserEntrance(BrowserEntranceState::Starting), $snapshot->picture->browserEntrance);
+        foreach ([
+            [BrowserEntranceState::Starting, 1],
+            [BrowserEntranceState::Open, 2],
+            [BrowserEntranceState::Open, 2],
+            [BrowserEntranceState::Leaving, 3],
+            [BrowserEntranceState::Closed, 4],
+            [BrowserEntranceState::Open, 5],
+        ] as [$state, $version]) {
+            $topic->publishBrowserEntrance($state);
+            $snapshot = $topic->publisher->snapshot();
+            self::assertSame($version, $snapshot->version);
+            self::assertEquals(new MembershipBrowserEntrance($state), $snapshot->picture->browserEntrance);
+        }
+    }
+
+    /** Each fact replaces only itself, in both directions. */
+    public function testOtherMembershipChangesKeepTheBrowserEntrance(): void
+    {
+        $local = new PeerNodeEntry('a', 'A', NodeRole::Master, [], null);
+        $topic = new MembershipTopic(
+            $local, NodePlacementModeState::initial(), static fn (): bool => true, static fn (): bool => false, BrowserEntranceState::Leaving,
+        );
+        $server = new PeerServer('127.0.0.1', 0, $local->toIdentity(), [], PeerTestTls::unread(), PeerTestMarkers::shared());
+        $neighbor = new PeerNodeSession($server, 'b', 'first', 'start', static function (): void {});
+        $renamed = new PeerNodeEntry('a', 'Renamed', NodeRole::Master, [], null);
+        $added = new PeerNodeEntry('b', 'B', NodeRole::Slave, [], null, 'start');
+        foreach ([
+            static fn () => $topic->recordLocal($renamed),
+            static fn () => $topic->recordFirstHand($neighbor, $added),
+            static fn () => $topic->publishLeadership(1, true),
+            static fn () => $topic->publishPlacement(NodePlacementMode::Blocked, 3),
+            static fn () => $topic->publishLeaving('b'),
+        ] as $index => $publish) {
+            $publish();
+            $snapshot = $topic->publisher->snapshot();
+            self::assertSame($index + 2, $snapshot->version);
+            self::assertEquals(new MembershipBrowserEntrance(BrowserEntranceState::Leaving), $snapshot->picture->browserEntrance);
+        }
+
+        $topic->publishBrowserEntrance(BrowserEntranceState::Closed);
+        $picture = $topic->publisher->snapshot()->picture;
+        self::assertEquals([$renamed, $added], $picture->nodes);
+        self::assertEquals(new MembershipLeadershipClaim(1, true), $picture->leadership);
+        self::assertEquals(new MembershipLeaving('b'), $picture->leaving);
+        self::assertEquals(new MembershipPlacement(NodePlacementMode::Blocked, 3), $picture->placement);
+        self::assertEquals(new MembershipBrowserEntrance(BrowserEntranceState::Closed), $picture->browserEntrance);
     }
 
     /** A peer's copy can include a neighbor that has never described itself to the local publisher. */

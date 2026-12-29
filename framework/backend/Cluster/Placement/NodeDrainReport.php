@@ -22,6 +22,7 @@ final readonly class NodeDrainReport
     public const string MODE_UNCONFIRMED = 'mode_unconfirmed';
     public const string BUSY = 'busy';
     public const string NODE_REFUSED = 'node_refused';
+    public const string NO_BROWSER_ENTRANCE = 'no_browser_entrance';
 
     /**
      * @param string $nodeId Requested source node
@@ -38,6 +39,9 @@ final readonly class NodeDrainReport
      * @param ?list<NodeDrainEntry> $withdrawn Confirmed cancellations, when known
      * @param ?list<string> $nodeDuties Per-node agent types, when known
      * @param ?list<string> $leaderDuties Leader-hosted types if the source leads, when known
+     * @param ?string $browserEntrance State the source names for its browser entrance, null for a node without one,
+     *                                 while its word is missing, and in a refusal or an unknown outcome
+     * @param ?int $browsers Browser connections the source still holds, 0 for none; null whenever the entrance is null
      */
     public function __construct(
         public string $nodeId,
@@ -54,6 +58,8 @@ final readonly class NodeDrainReport
         public ?array $withdrawn,
         public ?array $nodeDuties,
         public ?array $leaderDuties,
+        public ?string $browserEntrance,
+        public ?int $browsers,
     ) {
     }
 
@@ -66,7 +72,7 @@ final readonly class NodeDrainReport
     public static function unknown(string $nodeId, ?string $start = null, ?NodePlacementModeState $mode = null): self
     {
         return new self($nodeId, $start, $mode?->mode->value, $mode?->revision, $mode !== null,
-            null, self::UNKNOWN, null, null, null, null, null, null, null);
+            null, self::UNKNOWN, null, null, null, null, null, null, null, null, null);
     }
 
     /**
@@ -86,11 +92,11 @@ final readonly class NodeDrainReport
         ?NodePlacementModeState $mode = null,
     ): self {
         if (!in_array($reason, [self::NOT_LEADER, self::NO_QUORUM, self::UNKNOWN_NODE, self::MODE_UNCONFIRMED,
-            self::BUSY, self::NODE_REFUSED], true)) {
+            self::BUSY, self::NODE_REFUSED, self::NO_BROWSER_ENTRANCE], true)) {
             throw new InvalidArgumentException('Invalid drain admission refusal');
         }
 
         return new self($nodeId, $start, $mode?->mode->value, $mode?->revision, $mode !== null,
-            null, self::REFUSED, $reason, null, null, null, null, null, null);
+            null, self::REFUSED, $reason, null, null, null, null, null, null, null, null);
     }
 }

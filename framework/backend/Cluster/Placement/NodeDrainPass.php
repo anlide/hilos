@@ -24,6 +24,10 @@ final class NodeDrainPass
 
     public ?NodeDrainEntry $recovering = null;
     public bool $awaitingPicture = false;
+
+    /** Whether the finish waits for the browsers still connected to the source's closed entrance. */
+    public bool $awaitingBrowsers = false;
+
     public ?NodeDrainEntry $starting = null;
     public ?DrainPlacementSearch $selecting = null;
     public ?string $cleanupAddress = null;

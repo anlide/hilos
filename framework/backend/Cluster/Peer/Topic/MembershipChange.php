@@ -18,10 +18,14 @@ final class MembershipChange extends BaseDTO implements PeerTopicChange
     public const string KIND_LEADERSHIP = 'leadership';
     public const string KIND_LEAVING = 'leaving';
     public const string KIND_PLACEMENT = 'placement';
+    public const string KIND_BROWSER_ENTRANCE = 'browser_entrance';
 
-    /** @param PeerNodeEntry|MembershipLeadershipClaim|MembershipLeaving|MembershipPlacement $value New value of the fact */
-    public function __construct(public readonly PeerNodeEntry|MembershipLeadershipClaim|MembershipLeaving|MembershipPlacement $value)
-    {
+    /**
+     * @param PeerNodeEntry|MembershipLeadershipClaim|MembershipLeaving|MembershipPlacement|MembershipBrowserEntrance $value New value of the fact
+     */
+    public function __construct(
+        public readonly PeerNodeEntry|MembershipLeadershipClaim|MembershipLeaving|MembershipPlacement|MembershipBrowserEntrance $value,
+    ) {
     }
 
     /** @return array<string, mixed> Change tagged with the kind of fact it carries */
@@ -32,6 +36,7 @@ final class MembershipChange extends BaseDTO implements PeerTopicChange
             $this->value instanceof MembershipLeadershipClaim => [self::FIELD_KIND => self::KIND_LEADERSHIP] + $this->value->toArray(),
             $this->value instanceof MembershipLeaving => [self::FIELD_KIND => self::KIND_LEAVING] + $this->value->toArray(),
             $this->value instanceof MembershipPlacement => [self::FIELD_KIND => self::KIND_PLACEMENT] + $this->value->toArray(),
+            $this->value instanceof MembershipBrowserEntrance => [self::FIELD_KIND => self::KIND_BROWSER_ENTRANCE] + $this->value->toArray(),
         };
     }
 
@@ -48,6 +53,7 @@ final class MembershipChange extends BaseDTO implements PeerTopicChange
                 self::KIND_LEADERSHIP => MembershipLeadershipClaim::fromArray($data),
                 self::KIND_LEAVING => MembershipLeaving::fromArray($data),
                 self::KIND_PLACEMENT => MembershipPlacement::fromArray($data),
+                self::KIND_BROWSER_ENTRANCE => MembershipBrowserEntrance::fromArray($data),
                 default => throw new PeerTransportException('Unknown membership change kind'),
             });
         } catch (InvalidFormatException $e) {

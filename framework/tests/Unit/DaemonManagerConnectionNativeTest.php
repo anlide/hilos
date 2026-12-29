@@ -7,6 +7,7 @@ namespace Hilos\Tests\Unit;
 use Hilos\Tests\Fixtures\SignalDispatcherFixture;
 use Closure;
 use Generator;
+use Hilos\Cluster\BrowserEntranceState;
 use Hilos\Cluster\ClientMesh;
 use Hilos\Cluster\ClusterContext;
 use Hilos\Cluster\Connections\ClusterClientLocation;
@@ -586,6 +587,21 @@ final class DaemonManagerConnectionNativeTest extends TestCase
             new ConnectionsChange([], ['a']),
         ], $this->peer->frames);
         self::assertFalse($this->invoke('hasRunnableConnectionChanges'));
+    }
+
+    /** The last socket of a leaving entrance may never have had a key, so the pass itself names the entrance closed (HIL-2781). */
+    public function testThePassNamesALeavingEntranceClosedOnceItsLastSocketIsGone(): void
+    {
+        Hilos::$cluster->registerBrowserEntrance($this->manager);
+        Hilos::$cluster->noteBrowserEntrance(BrowserEntranceState::Leaving);
+        [$client] = $this->open();
+        $this->pass();
+        self::assertSame('', $client->acceptKey);
+        self::assertSame(BrowserEntranceState::Leaving, Hilos::$cluster->localBrowserEntrance());
+
+        $this->server->dropClient($client);
+        $this->pass();
+        self::assertSame(BrowserEntranceState::Closed, Hilos::$cluster->localBrowserEntrance());
     }
 
     protected function setUp(): void

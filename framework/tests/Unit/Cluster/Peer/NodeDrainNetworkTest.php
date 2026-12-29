@@ -5,6 +5,8 @@ declare(strict_types=1);
 namespace Hilos\Tests\Unit\Cluster\Peer;
 
 use Closure;
+use Hilos\Cluster\BrowserEntrance;
+use Hilos\Cluster\BrowserEntranceState;
 use Hilos\Cluster\Consensus\ClusterConsensusConfig;
 use Hilos\Cluster\Consensus\ClusterCoordinator;
 use Hilos\Cluster\NodeRole;
@@ -20,10 +22,12 @@ use Hilos\Cluster\Peer\DTO\PeerStopAgentDTO;
 use Hilos\Cluster\Peer\PeerServer;
 use Hilos\Cluster\Peer\Request\PeerRequestOutcome;
 use Hilos\Cluster\Peer\Request\PeerRequestWire;
+use Hilos\Cluster\Peer\Session\PeerNodeSession;
 use Hilos\Cluster\Peer\Session\PeerSessionWire;
 use Hilos\Cluster\Peer\Topic\MembershipLeadership;
 use Hilos\Cluster\Placement\ClusterPlacement;
 use Hilos\Cluster\Placement\MoveEnd;
+use Hilos\Cluster\Placement\NodeDrainControl;
 use Hilos\Cluster\Placement\NodeDrainEntry;
 use Hilos\Cluster\Placement\NodeDrainReport;
 use Hilos\Cluster\Placement\NodeDrainSource;
@@ -1072,6 +1076,250 @@ final class NodeDrainNetworkTest extends TestCase
         $this->network->within('a', fn () => Hilos::$cluster->nodeDrainControl()->status('m', $this->answer(...)));
         $this->network->run();
         self::assertSame('complete', $this->reports[1]->status);
+    }
+
+    /** The source keeps its browsers through the whole drain: the pass sleeps, and the finish follows their leaving. */
+    public function testTheDrainIsCompleteOnlyAfterTheBrowsersLeftTheSource(): void
+    {
+        $this->advance(3);
+        $entrance = $this->entrance('s', BrowserEntranceState::Leaving);
+        $this->openEntrance('a');
+        $this->beginDrain();
+        self::assertSame(['withdraw'], $entrance->calls);
+        self::assertSame('leaving', $this->entranceSeenBy('a', 's'));
+        $this->advance(8);
+        self::assertNotContains('finish', $this->operations());
+        $this->beginDrain();
+        self::assertSame(['withdraw'], $entrance->calls, 'A repeated begin leaves the entrance alone');
+        self::assertSame(['in_progress', 'leaving'], [end($this->reports)->status, end($this->reports)->browserEntrance]);
+
+        $this->network->within('s', static fn () => Hilos::$cluster->noteBrowserEntrance(BrowserEntranceState::Closed));
+        $this->network->run();
+        $this->advance(6);
+        self::assertSame('closed', $this->assertComplete('a', 0)->browserEntrance);
+        self::assertSame(1, count(array_keys($this->operations(), 'finish', true)));
+        self::assertSame(['withdraw'], $entrance->calls);
+    }
+
+    /** The leader held a stale word, so the source itself refused the finish. Its closed entrance reopens the pass. */
+    public function testAFinishRefusedForLeavingBrowsersIsSentAgainAfterTheyLeft(): void
+    {
+        $this->advance(3);
+        $this->entrance('s', BrowserEntranceState::Leaving);
+        $this->openEntrance('a');
+        $this->beginDrain();
+        $this->network->within('a', static fn () => Hilos::$cluster->registry()->noteBrowserEntrance('s', BrowserEntranceState::Open));
+        $this->advance(12);
+        self::assertSame(1, count(array_keys($this->operations(), 'finish', true)));
+        self::assertSame('in_progress', $this->progressOf('a')->status);
+
+        $this->network->within('s', static fn () => Hilos::$cluster->noteBrowserEntrance(BrowserEntranceState::Closed));
+        $this->network->run();
+        $this->advance(8);
+        $this->assertComplete('a', 0);
+        self::assertSame(2, count(array_keys($this->operations(), 'finish', true)));
+    }
+
+    /** The word that browsers are leaving crosses the finish on the wire, so the pass sleeps on a finish refused once. */
+    public function testAFinishThatCrossedTheWordOfLeavingBrowsersIsSentAgainAfterTheyLeft(): void
+    {
+        $this->advance(3);
+        $this->entrance('s', null);
+        $this->openEntrance('a');
+        $this->beginDrain();
+        $receiver = $this->pipe->endFor('s');
+        $record = $receiver->onFrameRead;
+        $receiver->onFrameRead = static function (string $line) use ($record): void {
+            $record($line);
+            if (ScriptedPeerTransport::frameType($line) === PeerNodeDrainDTO::MESSAGE_TYPE
+                && json_decode($line, true)[PeerNodeDrainDTO::FIELD_ACTION] === PeerNodeDrainDTO::FINISH
+                && Hilos::$cluster->localBrowserEntrance() === BrowserEntranceState::Open) {
+                Hilos::$cluster->noteBrowserEntrance(BrowserEntranceState::Leaving);
+            }
+        };
+        $this->advance(12);
+        self::assertSame(['blocked', 'begin', 'read', 'finish', 'read'], $this->operations(), 'The refused finish is read back and not repeated');
+        self::assertSame('leaving', $this->entranceSeenBy('a', 's'));
+        self::assertSame('in_progress', $this->progressOf('a')->status);
+
+        $this->network->within('s', static fn () => Hilos::$cluster->noteBrowserEntrance(BrowserEntranceState::Closed));
+        $this->network->run();
+        $this->advance(8);
+        self::assertSame('closed', $this->assertComplete('a', 0)->browserEntrance);
+        self::assertSame(2, count(array_keys($this->operations(), 'finish', true)));
+    }
+
+    /** The entrance is closed exactly while the drain record lives: a cordon alone never touches it. */
+    public function testLiftingTheBlockOpensTheEntranceOfABegunDrain(): void
+    {
+        $this->advance(3);
+        $entrance = $this->entrance('s', BrowserEntranceState::Leaving);
+        $this->openEntrance('a');
+        $this->beginDrain();
+        self::assertSame(['withdraw'], $entrance->calls);
+        $this->changeSourceMode(NodePlacementMode::Open);
+        self::assertSame(['withdraw', 'restore'], $entrance->calls);
+        self::assertSame('open', $this->entranceSeenBy('a', 's'));
+        self::assertSame('none', $this->progressOf('a')->status);
+
+        $this->changeSourceMode(NodePlacementMode::Blocked);
+        $this->changeSourceMode(NodePlacementMode::Open);
+        self::assertSame(['withdraw', 'restore'], $entrance->calls);
+
+        $this->beginDrain();
+        self::assertSame(['withdraw', 'restore', 'withdraw'], $entrance->calls);
+    }
+
+    /** The source leads its own closing, so a leader elected meanwhile reads the entrance in the source's message. */
+    public function testANewLeaderKnowsTheEntranceOfTheSourceFromItsOwnMessage(): void
+    {
+        $successor = $this->prepareElection();
+        $this->entrance('s', BrowserEntranceState::Leaving);
+        $this->openEntrance('a');
+        $this->network->within('a', fn () => Hilos::$cluster->nodeDrainControl()->request('s', $this->answer(...)));
+        self::assertSame('no_browser_entrance', end($this->reports)->reason, 'The blocked leader has yet to read its own record');
+        $this->advance(3);
+        $this->beginDrain();
+        $this->advance(8);
+        $this->electSuccessor();
+        $this->advance(10);
+        self::assertSame('leaving', $this->entranceSeenBy('b', 's'));
+        self::assertSame(['in_progress', 'leaving'], [$this->progressOf('b')->status, end($this->reports)->browserEntrance]);
+        $finishes = fn (ScriptedPeerPipe $pipe, string $leader): array => array_keys(
+            array_column($this->delivered($pipe, $leader, PeerNodeDrainDTO::class), 'action'), 'finish', true,
+        );
+        self::assertSame([], $finishes($successor, 'b'));
+
+        $this->network->within('s', static fn () => Hilos::$cluster->noteBrowserEntrance(BrowserEntranceState::Closed));
+        $this->network->run();
+        $this->advance(8);
+        self::assertSame('closed', $this->assertComplete('b', 0)->browserEntrance);
+        self::assertCount(1, $finishes($successor, 'b'));
+        self::assertSame([], $finishes($this->pipe, 'a'));
+    }
+
+    /** A source that has begun still names its entrance open for a moment, and its drain already counts. */
+    public function testARunningDrainIsNoReplacementAndTheLossOfTheLastEntranceIsLoggedOncePerLoss(): void
+    {
+        $this->add('m', NodeRole::Master);
+        $link = $this->network->link('m', 'a');
+        $this->network->run();
+        $this->network->within('a', static fn () => Hilos::$cluster->leadership()->tick(1002.2));
+        $this->network->run();
+        $this->entrance('m', null);
+        $this->openEntrance('a');
+        $this->advance(3);
+        $request = function (string $node): NodeDrainReport {
+            $this->network->within('a', fn () => Hilos::$cluster->nodeDrainControl()->request($node, $this->answer(...)));
+            $this->network->run();
+            return end($this->reports);
+        };
+        self::assertSame('in_progress', $request('m')->status);
+        self::assertSame('open', $this->entranceSeenBy('a', 'm'));
+        // The leader has checked the source by now: of all that keeps 'm' from replacing 'a', only the open pass is left.
+        $this->advance(1);
+        $control = $this->network->within('a', static fn (): NodeDrainControl => Hilos::$cluster->nodeDrainControl());
+        $held = static fn (string $field): mixed => new ReflectionProperty(NodeDrainControl::class, $field)->getValue($control);
+        self::assertSame([['m'], [], [], null], [array_keys($held('passes')), $held('waiting'), $held('sources'), $held('scan')]);
+        self::assertSame('open', $this->entranceSeenBy('a', 'm'));
+        $refused = $request('a');
+        self::assertSame(['a', 'refused', 'no_browser_entrance', 'open'], [$refused->nodeId, $refused->status, $refused->reason, $refused->mode]);
+
+        $name = function (BrowserEntranceState $state): void {
+            $this->network->within('a', static fn () => Hilos::$cluster->noteBrowserEntrance($state));
+            $this->network->run();
+        };
+        $name(BrowserEntranceState::Closed);
+        self::assertSame(0, $this->entranceLossesLogged());
+        $link->cut();
+        $this->network->run();
+        $this->network->outlast('a', 'm');
+        self::assertSame(1, $this->entranceLossesLogged(), 'The departure of the node with the last open entrance is a loss');
+        $name(BrowserEntranceState::Leaving);
+        self::assertSame(1, $this->entranceLossesLogged());
+        $name(BrowserEntranceState::Open);
+        $name(BrowserEntranceState::Closed);
+        self::assertSame(2, $this->entranceLossesLogged());
+    }
+
+    /** A planned departure takes the entrance at the word of the leaving master, while its session is still alive. */
+    public function testTheAnnouncedLeaveOfTheMasterWithTheLastOpenEntranceIsALossForARunningDrain(): void
+    {
+        $this->add('m', NodeRole::Master);
+        $this->network->link('m', 'a');
+        $this->network->run();
+        $this->entrance('s', BrowserEntranceState::Leaving);
+        $this->openEntrance('m');
+        $this->advance(3);
+        $this->beginDrain();
+        self::assertSame(['leaving', 'open'], [$this->entranceSeenBy('a', 's'), $this->entranceSeenBy('a', 'm')]);
+        self::assertSame(0, $this->entranceLossesLogged());
+
+        $leaving = $this->network->server('m');
+        $this->network->within('m', static fn () => $leaving->prepareShutdown());
+        $this->network->run();
+        $held = Closure::bind(fn (): PeerNodeSession => $this->sessions['m'], $this->network->server('a'), PeerServer::class)();
+        self::assertTrue($held->announcedLeave, 'The session outlives the announcement');
+        self::assertNull($held->session->endReason());
+        self::assertNull($this->entranceSeenBy('a', 'm'));
+        self::assertSame(1, $this->entranceLossesLogged());
+        self::assertSame('leaving', $this->entranceSeenBy('a', 's'), 'The leader leaves the entrances as they are');
+    }
+
+    /**
+     * @param string $node Node that gets a browser entrance behind the port
+     * @param ?BrowserEntranceState $withdrawn State the entrance names when it is withdrawn, null for no word yet
+     * @return object{calls: list<string>} Stand-in for the master behind the port, with the calls it took
+     */
+    private function entrance(string $node, ?BrowserEntranceState $withdrawn): object
+    {
+        $entrance = new class ($withdrawn) implements BrowserEntrance {
+            /** @var list<string> Calls in order */
+            public array $calls = [];
+
+            public function __construct(private readonly ?BrowserEntranceState $withdrawn)
+            {
+            }
+
+            public function withdraw(): void
+            {
+                $this->calls[] = 'withdraw';
+                if ($this->withdrawn !== null) {
+                    Hilos::$cluster->noteBrowserEntrance($this->withdrawn);
+                }
+            }
+
+            public function restore(): void
+            {
+                $this->calls[] = 'restore';
+                Hilos::$cluster->noteBrowserEntrance(BrowserEntranceState::Open);
+            }
+        };
+        $this->network->within($node, static fn () => Hilos::$cluster->registerBrowserEntrance($entrance));
+        $this->openEntrance($node);
+        return $entrance;
+    }
+
+    /** @param string $node Scripted peer, which starts without the listener that registers its announcer */
+    private function openEntrance(string $node): void
+    {
+        $server = $this->network->server($node);
+        $this->network->within($node, static function () use ($server): void {
+            Hilos::$cluster->registerLocalAnnouncer($server);
+            Hilos::$cluster->noteBrowserEntrance(BrowserEntranceState::Open);
+        });
+        $this->network->run();
+    }
+
+    private function entranceSeenBy(string $observer, string $node): ?string
+    {
+        return $this->network->within($observer, static fn (): ?string => Hilos::$cluster->registry()->node($node)?->browserEntrance?->value);
+    }
+
+    /** @return int Lines node 'a' wrote about the loss of the last open browser entrance */
+    private function entranceLossesLogged(): int
+    {
+        return substr_count((string)file_get_contents($this->root . '/a/daemon.log'), 'No master takes browsers');
     }
 
     private function add(string $id, NodeRole $role): void

@@ -243,6 +243,7 @@ final class ClusterClientLocationTest extends TestCase
         $index->diffLocal(['ak-2', 'ak-3']);
 
         $this->assertSame(['ak-2', 'ak-3'], $index->announcedLocalKeys());
+        $this->assertSame(2, $index->announcedLocalCount());
     }
 
     /**

@@ -6,11 +6,13 @@ namespace Hilos\Cluster\Placement;
 
 use Closure;
 use Generator;
+use Hilos\Cluster\BrowserEntranceState;
 use Hilos\Cluster\ClusterNode;
 use Hilos\Cluster\Consensus\ClusterCoordinator;
 use Hilos\Cluster\Exception\ClusterException;
 use Hilos\Cluster\Exception\PeerTransportException;
 use Hilos\Cluster\LeadershipTerm;
+use Hilos\Cluster\NodeRole;
 use Hilos\Cluster\Peer\DTO\PeerNodeDrainDTO;
 use Hilos\Cluster\Peer\DTO\PeerNodeDrainStatusDTO;
 use Hilos\Cluster\Peer\Request\PeerRequestOutcome;
@@ -72,6 +74,9 @@ final class NodeDrainControl
 
     /** @var ?Generator<int, ?EventLoopException> Target load, then its waiting addresses */
     private ?Generator $checking = null;
+
+    /** Whether this leader wrote the line for the present loss of the last open browser entrance. */
+    private bool $entrancesLost = false;
 
     /**
      * @param string $localNodeId Node running this control
@@ -147,7 +152,9 @@ final class NodeDrainControl
 
         $node = $this->node($nodeId);
         $term = $this->leadingTerm();
-        $reason = $this->preflight($term, $node);
+        // A blocked node may already hold a drain. Its record answers a repeat, and a begin still owed is checked there.
+        $reason = $this->preflight($term, $node)
+            ?? ($node->placementMode === NodePlacementMode::Blocked ? null : $this->entranceRefusal($node));
         if ($reason !== null) {
             $done($this->refused($nodeId, $reason));
             return;
@@ -161,9 +168,11 @@ final class NodeDrainControl
                     $this->afterBlock($node, $term, $mode, $generation, $denied, $done);
                 },
                 function () use ($nodeId, $term, $node, $generation, &$denied): bool {
-                    if ($generation === $this->generation
+                    $target = $this->node($nodeId);
+                    if ($generation === $this->generation && $target !== null
                         && $this->current($nodeId, $term, $node->start, $node->placementRevision, $node->placementMode)) {
-                        return true;
+                        $denied = $this->entranceRefusal($target);
+                        return $denied === null;
                     }
                     $denied = $this->admissionRefusal($nodeId, $term, $node->start, $node->placementRevision, $node->placementMode);
                     return false;
@@ -278,6 +287,27 @@ final class NodeDrainControl
             $pass->awaitingPicture = false;
             $this->schedule($pass);
         }
+    }
+
+    /**
+     * A source that names its entrance closed releases the finish that waited for its browsers. A node without a
+     * pass is checked like any changed source: a finish the source refused while its browsers were leaving
+     * dropped the pass, and only this word brings it back.
+     *
+     * @param string $nodeId Node whose browser entrance changed state, or whose word about it was lost
+     */
+    public function browserEntranceChanged(string $nodeId): void
+    {
+        $pass = $this->passes[$nodeId] ?? null;
+        if ($pass === null) {
+            $this->sourceChanged($nodeId);
+        } elseif ($pass->awaitingBrowsers) {
+            $pass->awaitingBrowsers = false;
+            // The source may have refused this very finish for the browsers that have left now.
+            $pass->awaitChange = false;
+            $this->schedule($pass);
+        }
+        $this->noteLostEntrances();
     }
 
     /**
@@ -461,10 +491,13 @@ final class NodeDrainControl
                         $this->placement->waitForDrain($pass->nodeId);
                     }
                 } elseif ($pass->held === []) {
-                    if ($this->placement->hasDrainPicture($pass->nodeId)) {
-                        $this->write($pass);
-                    } else {
+                    if (!$this->placement->hasDrainPicture($pass->nodeId)) {
                         $pass->awaitingPicture = true;
+                    } elseif ($this->node($pass->nodeId)?->browserEntrance === BrowserEntranceState::Leaving) {
+                        // The drain is not over while browsers are connected to the source: its next word wakes the pass.
+                        $pass->awaitingBrowsers = true;
+                    } else {
+                        $this->write($pass);
                     }
                 }
             } catch (EventLoopException $failure) {
@@ -708,7 +741,7 @@ final class NodeDrainControl
     private function schedule(NodeDrainPass $pass): void
     {
         if (($this->passes[$pass->nodeId] ?? null) === $pass && !isset($this->afterHeartbeat[$pass->nodeId])
-            && !$pass->awaitingPicture && $pass->request === null
+            && !$pass->awaitingPicture && !$pass->awaitingBrowsers && $pass->request === null
             && ($pass->move === null || $pass->end !== null || $pass->recovering !== null)) {
             $this->ready[$pass->nodeId] = $pass;
             $this->placement->wakeDrain();
@@ -1345,6 +1378,82 @@ final class NodeDrainControl
     }
 
     /**
+     * The last browser entrance is not drained away. The rule holds while the target names its entrance starting
+     * or open: a worker node has none, and a drain has already closed one named leaving or closed. Another master
+     * replaces the target when it is online, itself says that it takes browsers and, unless it is this leader
+     * itself, has a working link with this leader on the start the registry holds. While the link is cut the
+     * registry keeps its last word, and a later one about a block or a closed entrance cannot arrive, so its mode
+     * does not matter here. A master whose drain this leader is admitting or running is no replacement, so two
+     * drains at once cannot take the last entrance. Neither is a blocked one queued for a check, nor any blocked
+     * one until the walk that follows an election has ended: an earlier leader may have begun its drain, with the
+     * word about its closed entrance still on its way.
+     *
+     * @param ClusterNode $target Node asked to drain, as the registry holds it now
+     * @return ?string The refusal reason when the target holds the last entrance
+     */
+    private function entranceRefusal(ClusterNode $target): ?string
+    {
+        if ($target->browserEntrance !== BrowserEntranceState::Starting && $target->browserEntrance !== BrowserEntranceState::Open) {
+            return null;
+        }
+        try {
+            foreach (Hilos::$cluster->registry()->visitNodes() as $node) {
+                $id = $node->nodeId;
+                if ($id !== $target->nodeId && self::takesBrowsers($node) && !isset($this->waiting[$id]) && !isset($this->passes[$id])
+                    && $this->mesh->drainStart($id) === $node->start
+                    && !($node->placementMode === NodePlacementMode::Blocked && ($this->scan !== null || isset($this->sources[$id])))) {
+                    return null;
+                }
+            }
+        } catch (ClusterException|EnvException) {
+            // A registry that cannot be read names no replacement.
+        }
+        return NodeDrainReport::NO_BROWSER_ENTRANCE;
+    }
+
+    /**
+     * @param ClusterNode $node Any known node
+     * @return bool Whether it is a master on the line that itself says it takes browsers
+     */
+    private static function takesBrowsers(ClusterNode $node): bool
+    {
+        return $node->role === NodeRole::Master && $node->online && $node->browserEntrance === BrowserEntranceState::Open;
+    }
+
+    /**
+     * Writes one error line when no online master names its browser entrance open and some node names one leaving
+     * or closed. The line names those nodes and not the cause: a drain may keep the port closed, or a lifted one
+     * may have found it busy. The leader changes no entrance by itself. The next line follows only after an
+     * entrance was open again or none was left closed.
+     * A node that does not lead writes none, and a leader elected into the loss writes its line at the next
+     * change of an entrance.
+     */
+    private function noteLostEntrances(): void
+    {
+        $closed = [];
+        try {
+            foreach (Hilos::$cluster->registry()->visitNodes() as $node) {
+                if (self::takesBrowsers($node)) {
+                    $this->entrancesLost = false;
+                    return;
+                }
+                if ($node->browserEntrance === BrowserEntranceState::Leaving || $node->browserEntrance === BrowserEntranceState::Closed) {
+                    $closed[] = "'{$node->nodeId}'";
+                }
+            }
+        } catch (ClusterException|EnvException) {
+            return;
+        }
+        if ($closed === []) {
+            $this->entrancesLost = false;
+        } elseif (!$this->entrancesLost && $this->leadingTerm() !== null) {
+            $this->entrancesLost = true;
+            Logger::error('No master takes browsers: the browser entrance is closed on ' . implode(', ', $closed)
+                . ' and open on no other node');
+        }
+    }
+
+    /**
      * @param ClusterNode $target Source observed before the block
      * @param int $term Original leadership term
      * @param NodePlacementModeOutcome $mode Order result and latest mode statement
@@ -1411,6 +1520,13 @@ final class NodeDrainControl
      */
     private function begin(string $nodeId, int $term, string $start, int $revision, Closure $reply): void
     {
+        $target = $this->node($nodeId);
+        $refusal = $target === null ? null : $this->entranceRefusal($target);
+        if ($refusal !== null) {
+            // The entrance was lost after the block. The block stays, and the refusal reports it as confirmed.
+            $reply($this->refused($nodeId, $refusal));
+            return;
+        }
         $admitted = function (NodeDrainReport $report) use ($reply, $term): void {
             $this->start($report, $term);
             if ($report->status === NodeDrainReport::UNKNOWN) {
@@ -1447,8 +1563,10 @@ final class NodeDrainControl
                 $this->read($nodeId, $term, $start, $revision, $admitted);
             },
             function () use ($nodeId, $term, $start, $revision, $current, &$denied): bool {
-                if ($current()) {
-                    return true;
+                $target = $this->node($nodeId);
+                if ($target !== null && $current()) {
+                    $denied = $this->entranceRefusal($target);
+                    return $denied === null;
                 }
                 $denied = $this->admissionRefusal($nodeId, $term, $start, $revision);
                 return false;
@@ -1516,8 +1634,24 @@ final class NodeDrainControl
     private function report(
         string $nodeId, string $start, NodePlacementModeState $mode, int $version, string $status, NodeDrainSnapshot $snapshot,
     ): NodeDrainReport {
+        $entrance = $this->node($nodeId)?->browserEntrance;
         return $snapshot->report($nodeId, $start, $mode, $version, $status,
-            $this->local->nodeDuties, $nodeId === $this->localNodeId ? $this->local->leaderDuties : []);
+            $this->local->nodeDuties, $nodeId === $this->localNodeId ? $this->local->leaderDuties : [],
+            $entrance, $entrance === null ? null : $this->browsers($nodeId));
+    }
+
+    /**
+     * @param string $nodeId Master with a browser entrance
+     * @return int Browser connections it holds as the mesh was told, 0 for a node the connection index does not list
+     */
+    private function browsers(string $nodeId): int
+    {
+        $connections = Hilos::$cluster?->clientConnections();
+        if ($connections === null) {
+            return 0;
+        }
+        // The index lists the other nodes. This node's own connections are the ones it announced to them.
+        return $nodeId === $this->localNodeId ? $connections->announcedLocalCount() : ($connections->countsByNode()[$nodeId] ?? 0);
     }
 
     private function current(

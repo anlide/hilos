@@ -19,8 +19,8 @@ WebAuthn has no entry for its origins and
 The [MCP entries in the page
 catalog](../../../framework/backend/Database/Pages/HilosPageCatalog.php#L721)
 describe admin pages. The daemon mounts the routes declared by registered
-agents through its [shared route registration](../../../framework/backend/Core/Daemon/DaemonManager.php#L1597)
-and marks declared [`MCP_HTTP_ROUTES`](../../../framework/backend/Core/Daemon/DaemonManager.php#L1607).
+agents through its [shared route registration](../../../framework/backend/Core/Daemon/DaemonManager.php#L1600)
+and marks declared [`MCP_HTTP_ROUTES`](../../../framework/backend/Core/Daemon/DaemonManager.php#L1610).
 The [shop backend](../../../demo/ecommerce-shop/backend/Hilos.php#L571) registers
 the Site pair for `POST /mcp`. Proxy access is a
 [separate check](#1-what-is-at-this-product-link).
@@ -91,14 +91,14 @@ and mounted MCP route marking
 [`TopologyValidator::validateAgentMcpHttpRoutes()`](../../../framework/backend/Core/Topology/TopologyValidator.php#L3725),
 [`HttpRouter::markMcpRoute()`](../../../framework/backend/API/Router/HttpRouter.php#L169) /
 [`isMcpRoute()`](../../../framework/backend/API/Router/HttpRouter.php#L184),
-[`DaemonManager::boot()`](../../../framework/backend/Core/Daemon/DaemonManager.php#L1607),
+[`DaemonManager::boot()`](../../../framework/backend/Core/Daemon/DaemonManager.php#L1610),
 covered by [`HttpRouterTrafficTest`](../../../framework/tests/Unit/HttpRouterTrafficTest.php#L183),
 [`AgentHttpRouteRegistryTest`](../../../framework/tests/Unit/AgentHttpRouteRegistryTest.php#L56),
 and [`TopologyValidatorTest`](../../../framework/tests/Unit/TopologyValidatorTest.php#L574))
 are in the code. [`HttpRouter::route()`](../../../framework/backend/API/Router/HttpRouter.php#L233)
 applies them to every request before a handler, an agent or the 404 of an address
 without a route answers it, so a refused one never reaches the agent. The daemon
-[always requires the check](../../../framework/backend/Core/Daemon/DaemonManager.php#L1578), and a mounted
+[always requires the check](../../../framework/backend/Core/Daemon/DaemonManager.php#L1581), and a mounted
 MCP route differs only in its 403. A `GET` or `DELETE` to the Site server's address that
 no route answers takes the same check, and one that passes it gets
 [405](#2025-11-25) instead of the protocol checks.
@@ -193,16 +193,16 @@ queues `http_reply` by correlation ID. [Routing](../../../framework/backend/Core
 picks the local connection or the origin node. For a remote origin the
 [dispatcher](../../../framework/backend/Core/Daemon/SignalDispatcher.php#L1440)
 sends [`peer_http_reply`](../../../framework/backend/Cluster/Peer/PeerServer.php#L9758)
-back to the [origin master](../../../framework/backend/Core/Daemon/DaemonManager.php#L12953).
+back to the [origin master](../../../framework/backend/Core/Daemon/DaemonManager.php#L12931).
 [`HttpServer::deliver()`](../../../framework/backend/Socket/Server/HttpServer.php#L124)
 releases the hold before [`writeReply()`](../../../framework/backend/Socket/Client/HttpClient.php#L462).
 The tests check the [destination node](../../../framework/tests/Unit/Cluster/Peer/PeerServerClientDeliveryTest.php#L930)
 and [status, headers and body](../../../framework/tests/Unit/Socket/HttpClientParkTest.php#L148).
 
-- **Before handoff.** The master can [refuse a parked HTTP request](../../../framework/backend/Core/Daemon/DaemonManager.php#L13998)
+- **Before handoff.** The master can [refuse a parked HTTP request](../../../framework/backend/Core/Daemon/DaemonManager.php#L13976)
   with 503, for instance [without an agent](../../../framework/tests/Unit/DaemonManagerCommandRefusalTest.php#L365).
   When a peer session ends, [proven non-delivery](transport.md#the-outcome-a-sender-is-owed)
-  also [queues 503](../../../framework/backend/Core/Daemon/DaemonManager.php#L13292)
+  also [queues 503](../../../framework/backend/Core/Daemon/DaemonManager.php#L13270)
   if no link writer ever took the request.
 - **After handoff.** A [peer reply](transport.md#delivery-class-of-every-message)
   can wait across a cut within the same session. If the session ends after

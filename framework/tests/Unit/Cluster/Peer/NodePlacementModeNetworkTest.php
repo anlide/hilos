@@ -8,6 +8,7 @@ use Closure;
 use Hilos\Cluster\ClusterNode;
 use Hilos\Cluster\Consensus\ClusterConsensusConfig;
 use Hilos\Cluster\Consensus\ClusterCoordinator;
+use Hilos\Cluster\BrowserEntranceState;
 use Hilos\Cluster\Exception\ClusterException;
 use Hilos\Cluster\NodeRole;
 use Hilos\Cluster\NullLeadershipObserver;
@@ -224,6 +225,41 @@ final class NodePlacementModeNetworkTest extends TestCase
         self::assertSame($failure instanceof RandomException ? $failure : null, $raised);
         self::assertSame(1, preg_match_all(
             "/WARNING: Placement mode: this node is blocked, revision 1, and could not announce it to its peers: .*{$failure->getMessage()}\n/",
+            $this->writtenLog('a'),
+        ));
+    }
+
+    /**
+     * The state of the browser entrance goes out the same way (HIL-2781): the node is in it whatever the peers heard.
+     *
+     * @param ClusterException|RandomException $failure What the end of a neighbor's session raises
+     */
+    #[DataProvider('failuresOfTheAnnouncement')]
+    public function testANodeThatCannotAnnounceItsBrowserEntranceIsInItAllTheSame(ClusterException|RandomException $failure): void
+    {
+        $this->lead('a');
+        $this->network->link('s', 'a');
+        $this->network->run();
+        $this->failAnnouncement('a', 's', $failure);
+        $server = $this->network->server('a');
+        $raised = null;
+
+        try {
+            $this->network->within('a', static function () use ($server): void {
+                Hilos::$cluster->registerLocalAnnouncer($server);
+                Hilos::$cluster->noteBrowserEntrance(BrowserEntranceState::Leaving);
+            });
+        } catch (RandomException $fatal) {
+            $raised = $fatal;
+        }
+
+        self::assertSame($failure instanceof RandomException ? $failure : null, $raised);
+        self::assertSame(
+            BrowserEntranceState::Leaving,
+            $this->network->within('a', static fn (): ?BrowserEntranceState => Hilos::$cluster->registry()->node('a')?->browserEntrance),
+        );
+        self::assertSame(1, preg_match_all(
+            "/WARNING: Browser entrance: could not announce the state leaving to the peers: .*{$failure->getMessage()}\n/",
             $this->writtenLog('a'),
         ));
     }

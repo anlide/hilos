@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Unit\Cluster;
 
+use Hilos\Cluster\BrowserEntranceState;
 use Hilos\Cluster\ClusterNode;
 use Hilos\Cluster\ClusterRegistry;
 use Hilos\Cluster\NodeIdentity;
@@ -428,6 +429,51 @@ final class ClusterRegistryTest extends TestCase
 
         $this->assertSame('Renamed', $this->findNode($registry, 'node-b')->name);
         $this->assertStarts($registry, 'start-2', 'start-1');
+    }
+
+    public function testABrowserEntranceHoldsUntilTheNodeGoesOfflineAndIsNoFactOfPlacement(): void
+    {
+        $registry = new ClusterRegistry();
+        $this->assertFalse($registry->noteBrowserEntrance('node-b', BrowserEntranceState::Open), 'An unknown node has no record to carry it');
+        $peer = NodeIdentity::of('node-b', 'Node node-b', NodeRole::Master, []);
+        $registry->mergeMembership($peer, 100.0);
+        // The first picture of a session can come before its handshake completes.
+        $this->assertTrue($registry->noteBrowserEntrance('node-b', BrowserEntranceState::Starting));
+        $registry->recordPeer($peer, 101.0, 'start-1');
+        $this->assertSame(BrowserEntranceState::Starting, $this->findNode($registry, 'node-b')->browserEntrance);
+
+        $version = $registry->version();
+        $placementVersion = $registry->placementVersion();
+        $this->assertTrue($registry->noteBrowserEntrance('node-b', BrowserEntranceState::Open));
+        $this->assertFalse($registry->noteBrowserEntrance('node-b', BrowserEntranceState::Open));
+        $this->assertSame($version + 1, $registry->version());
+        $this->assertSame($placementVersion, $registry->placementVersion());
+        $this->assertSame(101.0, $this->findNode($registry, 'node-b')->lastSeen);
+
+        $registry->notePlacementMode('node-b', NodePlacementMode::Blocked, 4, 102.0);
+        $registry->mergeMembership(NodeIdentity::of('node-b', 'Renamed', NodeRole::Master, ['gpu-local']), 103.0);
+        $registry->withdrawPlacementStatement('node-b');
+        $this->assertSame('Renamed', $this->findNode($registry, 'node-b')->name);
+        $this->assertSame(BrowserEntranceState::Open, $this->findNode($registry, 'node-b')->browserEntrance);
+
+        $registry->markOffline('node-b', 110.0);
+        $this->assertNull($this->findNode($registry, 'node-b')->browserEntrance);
+        $registry->recordPeer($peer, 120.0, 'start-1');
+        $this->assertNull($this->findNode($registry, 'node-b')->browserEntrance, 'A return alone says nothing of the entrance');
+    }
+
+    public function testTheLocalNodeKeepsItsBrowserEntranceAcrossSeeds(): void
+    {
+        $registry = new ClusterRegistry();
+        $self = NodeIdentity::of('node-a', 'Node node-a', NodeRole::Master, []);
+        $registry->seedLocal($self, NodePlacementModeState::initial(), 100.0);
+        $registry->noteBrowserEntrance('node-a', BrowserEntranceState::Open);
+
+        $this->assertTrue($registry->seedLocal($self, new NodePlacementModeState(NodePlacementMode::Blocked, 4), 101.0, 'local-start'));
+
+        $node = $this->findNode($registry, 'node-a');
+        $this->assertSame([NodePlacementMode::Blocked, 'local-start'], [$node->placementMode, $node->start]);
+        $this->assertSame(BrowserEntranceState::Open, $node->browserEntrance);
     }
 
     /**

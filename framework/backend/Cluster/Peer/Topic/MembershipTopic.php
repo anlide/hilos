@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Hilos\Cluster\Peer\Topic;
 
 use Closure;
+use Hilos\Cluster\BrowserEntranceState;
 use Hilos\Cluster\Exception\ClusterException;
 use Hilos\Cluster\NodeRole;
 use Hilos\Cluster\Peer\DTO\PeerNodeEntry;
@@ -31,17 +32,25 @@ final class MembershipTopic
      * @param NodePlacementModeState $placement Placement mode the local node starts in
      * @param Closure(PeerNodeSession): bool $isCurrent Checks the peer server's live session for this owner
      * @param Closure(PeerNodeSession, PeerTopicSnapshotDTO|PeerTopicChangeDTO, string): bool $send Admits a publication to its exact session
+     * @param ?BrowserEntranceState $browserEntrance State of the local browser entrance named so far, null for none
      */
     public function __construct(
         PeerNodeEntry $local,
         NodePlacementModeState $placement,
         private readonly Closure $isCurrent,
         Closure $send,
+        ?BrowserEntranceState $browserEntrance = null,
     ) {
         $this->localNodeId = $local->nodeId;
         $this->firstHand = [$local->nodeId => $local];
         $leadership = $local->role === NodeRole::Master ? new MembershipLeadershipClaim(0, false) : null;
-        $picture = new MembershipPicture([$local], $leadership, null, new MembershipPlacement($placement->mode, $placement->revision));
+        $picture = new MembershipPicture(
+            [$local],
+            $leadership,
+            null,
+            new MembershipPlacement($placement->mode, $placement->revision),
+            $browserEntrance === null ? null : new MembershipBrowserEntrance($browserEntrance),
+        );
         $this->publisher = new PeerTopicPublisher(PeerTopicName::Membership, $picture, $send);
     }
 
@@ -125,6 +134,19 @@ final class MembershipTopic
         return $picture instanceof MembershipPicture ? $picture->placement : null;
     }
 
+    /**
+     * @param PeerNodeSession $owner Session of the node that names the state of its browser entrance
+     * @return ?BrowserEntranceState What the node named on this very session, null for a node without an entrance and
+     *                               while its copy is missing or stale
+     */
+    public function freshBrowserEntranceOf(PeerNodeSession $owner): ?BrowserEntranceState
+    {
+        $copy = $this->copies[$owner->nodeId] ?? null;
+        $picture = $copy?->isFreshFor($owner) === true ? $copy->picture : null;
+
+        return $picture instanceof MembershipPicture ? $picture->browserEntrance?->state : null;
+    }
+
     /** @param PeerNodeSession $source Session whose membership copy is to be retired by the transport */
     public function markStale(PeerNodeSession $source): void
     {
@@ -191,6 +213,23 @@ final class MembershipTopic
             return;
         }
         $this->publish(new MembershipChange(new MembershipPlacement($mode, $revision)));
+    }
+
+    /**
+     * A state already in the picture is not published again.
+     *
+     * @param BrowserEntranceState $state State of the local browser entrance
+     * @throws ClusterException When the membership change cannot be published
+     * @throws RandomException When a membership recipient's session end encounters an entropy refusal
+     */
+    public function publishBrowserEntrance(BrowserEntranceState $state): void
+    {
+        /** @var MembershipPicture $picture */
+        $picture = $this->publisher->snapshot()->picture;
+        if ($picture->browserEntrance?->state === $state) {
+            return;
+        }
+        $this->publish(new MembershipChange(new MembershipBrowserEntrance($state)));
     }
 
     /**

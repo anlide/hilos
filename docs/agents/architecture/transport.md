@@ -196,12 +196,20 @@ a fact that has one owner.
 - Membership and announced RT claims are copied across the mesh. Any master
   may become leader and needs the claims at once, and a slave needs to know
   its leader. An addressed topic has one recipient per picture.
-- A membership picture is `{nodes, leadership, leaving, placement}`: the nodes
-  its owner knows, the owner's leadership claim, its announced departure, and
-  `placement` as `{mode, revision}`, the
-  [placement mode](daemon-lifecycle.md#r4-operations) of the owner itself and
-  of no other node. A change of the mode carries `kind: "placement"` with the
-  same two fields.
+- A membership picture is `{nodes, leadership, leaving, placement, browserEntrance}`:
+  the nodes its owner knows, the owner's leadership claim, its announced departure,
+  and two facts the owner states about itself and about no other node. `placement`
+  is `{mode, revision}`, its [placement mode](daemon-lifecycle.md#r4-operations).
+  `browserEntrance` is `{state}`, the state of the port where it takes browsers:
+  `starting` until the port first listens, unless a drain withdraws it before that,
+  `open`, `leaving` after a withdrawal while browsers are still connected, `closed`
+  after a withdrawal with none left. It is null for a node that has named no state.
+  A change of either fact carries its fields under `kind: "placement"` or
+  `kind: "browser_entrance"`.
+- A receiver relies on what a node states about itself only while it holds a fresh
+  copy from that node's current session, with no leave announced on it. Otherwise
+  the entrance reads as unknown, which is null as well. The last placement mode stays
+  known then, without the node's confirmation.
 - Only `hosted_agents` and `placement_view` repair a gap with a numbered
   `peer_topic_resync` and a correcting snapshot on the same live session.
   [Repair On A Live Session](#repair-on-a-live-session) specifies its version
@@ -535,7 +543,7 @@ its session.
 
 **Protocol version.** Both `peer_hello` and `peer_welcome` carry
 `protocolVersion`. The receiver requires exact equality with
-`PeerProtocol::VERSION` (currently `66`) before activating the link. Version 47
+`PeerProtocol::VERSION` (currently `67`) before activating the link. Version 47
 introduced the two placement topics and their repair frame. Version 48 added
 the receiver-side after-write mark on marked control. Version 49 made protected-mode enable and
 disable numbered requests, with ready nested in the enable outcome; enable can
@@ -571,7 +579,9 @@ and its nested `peer_node_drain_status` reply. A drain's planned `peer_stop_agen
 carries the confirmed record coordinates in its `drain` condition, and its source
 can refuse admission with `drain_mismatch`. Version 66 retains the drain exchange
 and requires a host to confirm its worker order with the leader using
-`peer_visit_claim` before installing the visit writer.
+`peer_visit_claim` before installing the visit writer. Version 67 adds the
+required, nullable `browserEntrance` part to the membership picture and the
+`browser_entrance` kind to its changes.
 Upgrade all nodes in the cluster together to the same protocol version.
 
 **Exact page release.** The receiving master remembers the opening

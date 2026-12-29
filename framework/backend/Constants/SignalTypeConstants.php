@@ -275,6 +275,9 @@ final class SignalTypeConstants
     /** @var string Protected-mode state frame type (daemon master -> every connected browser client) */
     public const string PROTECTED_MODE = 'protected_mode';
 
+    /** @var string Request to reconnect through the shared entrance (daemon master -> its own browser clients) */
+    public const string CONNECTION_MOVE = 'connection_move';
+
     /**
      * @var string Frozen-replica frame type (worker -> the one browser client whose page reads it).
      *

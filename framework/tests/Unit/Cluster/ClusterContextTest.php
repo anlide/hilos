@@ -7,6 +7,8 @@ namespace Hilos\Tests\Unit\Cluster;
 use Hilos\Cluster\Peer\Topic\HostedAgentsPicture;
 use Hilos\Cluster\Peer\Topic\PlacementView;
 use Hilos\Tests\Unit\Cluster\Placement\PlacementTopicsFixture;
+use Hilos\Cluster\BrowserEntrance;
+use Hilos\Cluster\BrowserEntranceState;
 use Hilos\Cluster\ClusterCommandConstants;
 use Hilos\Cluster\ClusterContext;
 use Hilos\Cluster\ClusterNode;
@@ -53,6 +55,7 @@ use Hilos\Tests\Unit\Cluster\Placement\FakePlacementExecutor;
 use Hilos\Tests\Unit\Cluster\Placement\FakePlacementMesh;
 use Hilos\TruthSource\RtTruthSourceRegistry;
 use Hilos\Tests\Unit\Cluster\Peer\MembershipLeadershipFixture;
+use LogicException;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 
@@ -623,6 +626,11 @@ final class ClusterContextTest extends TestCase
             {
                 $this->announced++;
             }
+
+            public function announceBrowserEntrance(): void
+            {
+                throw new LogicException('A reload changes no browser entrance');
+            }
         };
 
         $context = new ClusterContext();
@@ -806,6 +814,55 @@ final class ClusterContextTest extends TestCase
         $this->assertSame(['gpu-local'], $nodes[0][ClusterCommandConstants::FIELD_NODE_CAPABILITIES]);
         $this->assertTrue($nodes[0][ClusterCommandConstants::FIELD_NODE_ONLINE]);
         $this->assertArrayHasKey(ClusterCommandConstants::FIELD_NODE_LAST_SEEN, $nodes[0]);
+        $this->assertArrayHasKey(ClusterCommandConstants::FIELD_NODE_BROWSER_ENTRANCE, $nodes[0]);
+        $this->assertNull($nodes[0][ClusterCommandConstants::FIELD_NODE_BROWSER_ENTRANCE], 'A node that names no entrance has none');
+    }
+
+    /** @param bool $registryFirst Whether the registry is built before the entrance is named or after it */
+    #[DataProvider('browserEntranceOrders')]
+    public function testInspectReportsTheBrowserEntranceEachNodeNames(bool $registryFirst): void
+    {
+        $this->enableClusterNode();
+        $context = new ClusterContext();
+        if ($registryFirst) {
+            $context->registry();
+        }
+        $context->noteBrowserEntrance(BrowserEntranceState::Starting);
+        $this->assertSame(BrowserEntranceState::Starting, $context->localBrowserEntrance());
+        $this->assertSame(BrowserEntranceState::Starting, $context->registry()->node($context->localNodeId())?->browserEntrance);
+
+        $context->registry()->recordPeer(NodeIdentity::of('node-b', 'Node node-b', NodeRole::Master, []), 100.0);
+        $context->registry()->recordPeer(NodeIdentity::of('node-c', 'Node node-c', NodeRole::Slave, []), 100.0);
+        $context->registry()->noteBrowserEntrance('node-b', BrowserEntranceState::Leaving);
+        $context->noteBrowserEntrance(BrowserEntranceState::Open);
+
+        $this->assertSame(
+            [$context->localNodeId() => 'open', 'node-b' => 'leaving', 'node-c' => null],
+            array_column(
+                $context->inspect()[ClusterCommandConstants::FIELD_NODES],
+                ClusterCommandConstants::FIELD_NODE_BROWSER_ENTRANCE,
+                ClusterCommandConstants::FIELD_NODE_ID,
+            ),
+        );
+    }
+
+    /** @return iterable<string, array{bool}> */
+    public static function browserEntranceOrders(): iterable
+    {
+        yield 'registry first' => [true];
+        yield 'entrance first' => [false];
+    }
+
+    public function testARegisteredBrowserEntranceNamesNoStateByItself(): void
+    {
+        $context = new ClusterContext();
+        $this->assertNull($context->browserEntrance());
+
+        $entrance = $this->createStub(BrowserEntrance::class);
+        $context->registerBrowserEntrance($entrance);
+
+        $this->assertSame($entrance, $context->browserEntrance());
+        $this->assertNull($context->localBrowserEntrance());
     }
 
     public function testInspectPassesThroughPeerSessionRows(): void

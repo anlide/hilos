@@ -7,6 +7,7 @@ namespace Hilos\Tests\Unit\Cluster;
 use Hilos\Core\Agent\Daemon\AgentStartSink;
 use Closure;
 use Hilos\Cluster\Admission\NodeAdmissionControl;
+use Hilos\Cluster\BrowserEntranceState;
 use Hilos\Cluster\ClusterContext;
 use Hilos\Cluster\ClusterNode;
 use Hilos\Cluster\Exception\NodePlacementModeUnreadableException;
@@ -18,6 +19,7 @@ use Hilos\Cluster\Peer\PeerAddress;
 use Hilos\Cluster\Peer\PeerDial;
 use Hilos\Cluster\Peer\PeerMarkers;
 use Hilos\Cluster\Peer\PeerServer;
+use Hilos\Cluster\Peer\Topic\MembershipBrowserEntrance;
 use Hilos\Cluster\Peer\Topic\MembershipPlacement;
 use Hilos\Cluster\Placement\BestFitPlacementPolicy;
 use Hilos\Cluster\Placement\NodePlacementMode;
@@ -257,6 +259,17 @@ final class ClusterPolicySeamTest extends TestCase
         $snapshot = $topic->publisher->snapshot();
         $this->assertSame(1, $snapshot->version);
         $this->assertEquals(new MembershipPlacement(NodePlacementMode::Blocked, 3), $snapshot->picture->placement);
+    }
+
+    public function testTheFirstMembershipPictureStatesTheBrowserEntranceNamedByThen(): void
+    {
+        Hilos::$cluster->noteBrowserEntrance(BrowserEntranceState::Starting);
+
+        $topic = new ReflectionProperty(PeerServer::class, 'membershipTopic')->getValue($this->peerServerBuiltWith());
+
+        $snapshot = $topic->publisher->snapshot();
+        $this->assertSame(1, $snapshot->version);
+        $this->assertEquals(new MembershipBrowserEntrance(BrowserEntranceState::Starting), $snapshot->picture->browserEntrance);
     }
 
     public function testANodeLeftOpenKeepsItsRevisionAndWritesNoLine(): void

@@ -5,7 +5,9 @@ declare(strict_types=1);
 namespace Hilos\Tests\Unit\Cluster\Placement;
 
 use Closure;
+use Hilos\Cluster\BrowserEntranceState;
 use Hilos\Cluster\ClusterContext;
+use Hilos\Cluster\Connections\ClusterClientLocation;
 use Hilos\Cluster\Leadership;
 use Hilos\Cluster\LeadershipTerm;
 use Hilos\Cluster\NodeIdentity;
@@ -15,6 +17,7 @@ use Hilos\Cluster\Peer\DTO\PeerNodeDrainStatusDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlacementModeDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlacementModeStatusDTO;
 use Hilos\Cluster\Peer\Request\PeerRequestOutcome;
+use Hilos\Cluster\Placement\ClusterPlacement;
 use Hilos\Cluster\Placement\NodeDrainControl;
 use Hilos\Cluster\Placement\NodeDrainEntry;
 use Hilos\Cluster\Placement\NodeDrainMesh;
@@ -23,6 +26,9 @@ use Hilos\Cluster\Placement\NodeDrainState;
 use Hilos\Cluster\Placement\NodePlacementMode;
 use Hilos\Cluster\Placement\NodePlacementModeControl;
 use Hilos\Cluster\Placement\NodePlacementModeMesh;
+use Hilos\Cluster\Placement\NodePlacementModeState;
+use Hilos\Cluster\Placement\PlacementExecutor;
+use Hilos\Cluster\Placement\PlacementMesh;
 use Hilos\Constants\EnvConstants;
 use Hilos\Environment\EnvAccessor;
 use Hilos\Hilos;
@@ -37,6 +43,7 @@ final class NodeDrainControlTest extends TestCase
     private ?EnvAccessor $previousEnv;
     private NodeDrainControl $control;
     private NodePlacementModeControl $modes;
+    private NodePlacementModeMesh&NodeDrainMesh $mesh;
     private bool $leads = true;
     private bool $quorum = true;
     private int $term = 7;
@@ -50,6 +57,12 @@ final class NodeDrainControlTest extends TestCase
 
     /** @var list<NodeDrainReport> Results returned to the callers */
     private array $reports = [];
+
+    /** @var list<string> Nodes the mesh may be asked to reach */
+    private array $reachable = ['s'];
+
+    /** @var array<string, ?string> Start on the link with a node, null while the link is cut; other nodes answer the common start */
+    private array $links = [];
 
     private Closure $mayAdmit;
     private Closure $answer;
@@ -82,10 +95,12 @@ final class NodeDrainControlTest extends TestCase
         Hilos::$cluster->registry()->notePlacementMode('s', NodePlacementMode::Open, 2, 1.0);
 
         $mesh = $this->createStubForIntersectionOfInterfaces([NodePlacementModeMesh::class, NodeDrainMesh::class]);
-        $mesh->method('drainStart')->willReturnCallback(fn (): string => $this->start);
+        $mesh->method('drainStart')->willReturnCallback(
+            fn (string $nodeId): ?string => array_key_exists($nodeId, $this->links) ? $this->links[$nodeId] : $this->start,
+        );
         $mesh->method('orderPlacementMode')->willReturnCallback(
             function (string $nodeId, PeerPlacementModeDTO $order, Closure $answer, Closure $mayAdmit): void {
-                self::assertSame('s', $nodeId);
+                self::assertContains($nodeId, $this->reachable);
                 $this->orders[] = $order;
                 $this->answer = $answer;
                 $this->mayAdmit = $mayAdmit;
@@ -93,12 +108,19 @@ final class NodeDrainControlTest extends TestCase
         );
         $mesh->method('requestDrain')->willReturnCallback(
             function (string $nodeId, PeerNodeDrainDTO $request, Closure $answer, Closure $mayAdmit): void {
-                self::assertSame('s', $nodeId);
+                self::assertContains($nodeId, $this->reachable);
                 $this->requests[] = $request;
                 $this->answer = $answer;
                 $this->mayAdmit = $mayAdmit;
             },
         );
+        $mesh->method('applyPlacementModeOrder')->willReturnCallback(
+            function (PeerPlacementModeDTO $order, Closure $answer): void {
+                $this->orders[] = $order;
+                $this->answer = $answer;
+            },
+        );
+        $this->mesh = $mesh;
         $this->modes = new NodePlacementModeControl('a', $mesh);
         $this->control = new NodeDrainControl('a', $this->modes, $mesh, new NodeDrainState('a', []));
     }
@@ -359,6 +381,269 @@ final class NodeDrainControlTest extends TestCase
         $this->respond('complete', 2);
         self::assertSame(['unknown', 'unknown', 'complete'], array_column($this->reports, 'status'));
         self::assertSame(['read', 'read'], array_column($this->requests, 'action'));
+    }
+
+    public function testTheLastBrowserEntranceIsRefusedWithoutAFrameToTheSource(): void
+    {
+        $registry = Hilos::$cluster->registry();
+        $this->master('s', BrowserEntranceState::Starting);
+        $this->master('m', BrowserEntranceState::Starting);
+        $this->request();
+        $this->links = ['m' => null];
+        $registry->markOffline('m', 2.0);
+        $registry->noteBrowserEntrance('m', BrowserEntranceState::Open);
+        $this->request();
+        $registry->recordPeer(NodeIdentity::of('w', 'Worker', NodeRole::Slave, []), 1.0, $this->start);
+        $registry->noteBrowserEntrance('w', BrowserEntranceState::Open);
+        $registry->noteBrowserEntrance('s', BrowserEntranceState::Open);
+        $this->request();
+        foreach ($this->reports as $report) {
+            self::assertSame(['refused', 'no_browser_entrance', 'open', 2, true, null, null], [
+                $report->status, $report->reason, $report->mode, $report->revision, $report->confirmed, $report->browserEntrance, $report->browsers,
+            ]);
+        }
+        self::assertCount(3, $this->reports);
+        self::assertSame([], $this->orders);
+
+        $this->links = [];
+        $this->master('m', BrowserEntranceState::Open);
+        $this->request();
+        self::assertCount(1, $this->orders);
+        self::assertTrue(($this->mayAdmit)());
+        $registry->noteBrowserEntrance('m', BrowserEntranceState::Leaving);
+        self::assertFalse(($this->mayAdmit)(), 'The replacement closed its entrance before the block order left');
+        ($this->answer)(new PeerRequestOutcome(DeliveryOutcome::NotDelivered));
+        self::assertSame(['refused', 'no_browser_entrance', 'open', 2], [
+            $this->reports[3]->status, $this->reports[3]->reason, $this->reports[3]->mode, $this->reports[3]->revision,
+        ]);
+        self::assertSame([], $this->requests);
+    }
+
+    public function testASecondDrainAtOnceCannotTakeTheLastEntrance(): void
+    {
+        $this->reachable = ['s', 'm'];
+        $this->master('s', BrowserEntranceState::Open);
+        $this->master('m', BrowserEntranceState::Open);
+        Hilos::$cluster->registry()->notePlacementMode('m', NodePlacementMode::Open, 1, 1.0);
+        $this->request();
+        $this->control->request('m', $this->record(...));
+        self::assertSame(['m', 'refused', 'no_browser_entrance'], [$this->reports[0]->nodeId, $this->reports[0]->status, $this->reports[0]->reason]);
+        self::assertCount(1, $this->orders);
+        self::assertTrue(($this->mayAdmit)(), 'The refused request left the first drain its replacement');
+
+        Hilos::$cluster->registerLocalStart($this->start);
+        Hilos::$cluster->noteBrowserEntrance(BrowserEntranceState::Open);
+        $this->control->request('m', $this->record(...));
+        self::assertCount(1, $this->reports);
+        self::assertEquals(
+            [new PeerPlacementModeDTO(NodePlacementMode::Blocked, 3, 7), new PeerPlacementModeDTO(NodePlacementMode::Blocked, 2, 7)],
+            $this->orders,
+        );
+        self::assertTrue(($this->mayAdmit)(), 'A third entrance lets two drains run at once');
+    }
+
+    /** The previous leader may have begun the other master's drain, with the word about its entrance still on its way here. */
+    public function testAfterAnElectionABlockedMasterReplacesTheLeaderOnlyOnceItsRecordIsRead(): void
+    {
+        $this->reachable = ['a', 'm'];
+        Hilos::$cluster->registerLocalStart($this->start);
+        Hilos::$cluster->registerLocalPlacementMode(new NodePlacementModeState(NodePlacementMode::Open, 2));
+        Hilos::$cluster->noteBrowserEntrance(BrowserEntranceState::Open);
+        $this->master('m', BrowserEntranceState::Open);
+        Hilos::$cluster->registry()->notePlacementMode('m', NodePlacementMode::Blocked, 3, 1.0);
+        $this->elect();
+        $this->control->request('a', $this->record(...));
+        self::assertSame(['a', 'refused', 'no_browser_entrance'], [$this->reports[0]->nodeId, $this->reports[0]->status, $this->reports[0]->reason]);
+        self::assertSame([], $this->orders);
+
+        $this->control->advance($this->term, 10, static fn (): bool => true);
+        self::assertSame(['read'], array_column($this->requests, 'action'));
+        $this->respond('none', 0);
+        $this->control->request('a', $this->record(...));
+        self::assertEquals([new PeerPlacementModeDTO(NodePlacementMode::Blocked, 3, 7)], $this->orders);
+        Hilos::$cluster->registerLocalPlacementMode(new NodePlacementModeState(NodePlacementMode::Blocked, 3));
+        $this->confirmBlock(false);
+        self::assertSame(['read', 'begin'], array_column($this->requests, 'action'));
+        $this->respond('in_progress', 1);
+        self::assertSame(['a', 'in_progress'], [$this->reports[1]->nodeId, $this->reports[1]->status]);
+    }
+
+    public function testAfterAnElectionAMasterThatIsNotBlockedReplacesTheLeaderAtOnce(): void
+    {
+        Hilos::$cluster->registerLocalStart($this->start);
+        Hilos::$cluster->registerLocalPlacementMode(new NodePlacementModeState(NodePlacementMode::Open, 2));
+        Hilos::$cluster->noteBrowserEntrance(BrowserEntranceState::Open);
+        $this->master('m', BrowserEntranceState::Open);
+        Hilos::$cluster->registry()->notePlacementMode('m', NodePlacementMode::Open, 3, 1.0);
+        $this->elect();
+        $this->control->request('a', $this->record(...));
+        self::assertSame([], $this->reports);
+        self::assertEquals([new PeerPlacementModeDTO(NodePlacementMode::Blocked, 3, 7)], $this->orders);
+    }
+
+    /** The walk passes a master it cannot reach, and what that master said after the cut is not here. */
+    public function testABlockedMasterWithACutLinkReplacesTheLeaderOnlyOnceItIsBackAndRead(): void
+    {
+        $this->reachable = ['a', 'm'];
+        $this->links = ['m' => null];
+        Hilos::$cluster->registerLocalStart($this->start);
+        Hilos::$cluster->registerLocalPlacementMode(new NodePlacementModeState(NodePlacementMode::Open, 2));
+        Hilos::$cluster->noteBrowserEntrance(BrowserEntranceState::Open);
+        $this->master('m', BrowserEntranceState::Open);
+        Hilos::$cluster->registry()->notePlacementMode('m', NodePlacementMode::Blocked, 3, 1.0);
+        $this->elect();
+        $this->control->advance($this->term, 10, static fn (): bool => true);
+        self::assertFalse($this->control->hasReadyWork(), 'The walk is over');
+        $this->control->request('a', $this->record(...));
+        self::assertSame(['a', 'refused', 'no_browser_entrance'], [$this->reports[0]->nodeId, $this->reports[0]->status, $this->reports[0]->reason]);
+        self::assertSame([], $this->orders);
+        self::assertSame([], $this->requests);
+
+        $this->links = [];
+        $this->control->sourceChanged('m');
+        $this->control->request('a', $this->record(...));
+        self::assertSame(['a', 'refused', 'no_browser_entrance'], [$this->reports[1]->nodeId, $this->reports[1]->status, $this->reports[1]->reason]);
+        $this->control->advance($this->term, 10, static fn (): bool => true);
+        self::assertSame(['read'], array_column($this->requests, 'action'));
+        self::assertSame([], $this->orders);
+        $this->respond('none', 0);
+        $this->control->request('a', $this->record(...));
+        self::assertCount(2, $this->reports);
+        self::assertEquals([new PeerPlacementModeDTO(NodePlacementMode::Blocked, 3, 7)], $this->orders);
+    }
+
+    /** A block that followed the cut is not known here, so a master the registry holds open is no safer. */
+    public function testAMasterThatIsNotBlockedReplacesTheLeaderOnlyOnAWorkingLinkWithTheKnownStart(): void
+    {
+        Hilos::$cluster->registerLocalStart($this->start);
+        Hilos::$cluster->registerLocalPlacementMode(new NodePlacementModeState(NodePlacementMode::Open, 2));
+        Hilos::$cluster->noteBrowserEntrance(BrowserEntranceState::Open);
+        $this->master('m', BrowserEntranceState::Open);
+        Hilos::$cluster->registry()->notePlacementMode('m', NodePlacementMode::Open, 3, 1.0);
+        $this->elect();
+        foreach ([null, 'second'] as $start) {
+            $this->links = ['m' => $start];
+            $this->control->request('a', $this->record(...));
+        }
+        foreach ($this->reports as $report) {
+            self::assertSame(['a', 'refused', 'no_browser_entrance'], [$report->nodeId, $report->status, $report->reason]);
+        }
+        self::assertCount(2, $this->reports);
+        self::assertSame([], $this->orders);
+        self::assertSame([], $this->requests);
+
+        $this->links = [];
+        $this->control->request('a', $this->record(...));
+        self::assertCount(2, $this->reports);
+        self::assertEquals([new PeerPlacementModeDTO(NodePlacementMode::Blocked, 3, 7)], $this->orders);
+    }
+
+    public function testAWorkerNodeIsDrainedWithoutABrowserEntranceLeft(): void
+    {
+        $this->master('m', BrowserEntranceState::Closed);
+        Hilos::$cluster->noteBrowserEntrance(BrowserEntranceState::Leaving);
+        $this->request();
+        self::assertTrue(($this->mayAdmit)());
+        $this->confirmBlock();
+        self::assertSame(['begin'], array_column($this->requests, 'action'));
+        self::assertTrue(($this->mayAdmit)());
+        $this->respond('in_progress', 1);
+        self::assertSame(['in_progress', null, null], [$this->reports[0]->status, $this->reports[0]->browserEntrance, $this->reports[0]->browsers]);
+    }
+
+    public function testARepeatOfABegunDrainReadsItsRecordWithoutTheEntranceRule(): void
+    {
+        $registry = Hilos::$cluster->registry();
+        $connections = new ClusterClientLocation('a');
+        Hilos::$cluster->registerClientConnections($connections);
+        $this->master('s', BrowserEntranceState::Open);
+        $this->master('m', BrowserEntranceState::Open);
+        $this->request();
+        $this->confirmBlock();
+        $this->respond('in_progress', 1);
+        self::assertSame(['in_progress', 'open', 0], [$this->reports[0]->status, $this->reports[0]->browserEntrance, $this->reports[0]->browsers]);
+
+        // The source has begun and its word about the closed entrance is still on its way.
+        $registry->noteBrowserEntrance('m', BrowserEntranceState::Closed);
+        $this->request();
+        self::assertSame(['begin', 'read'], array_column($this->requests, 'action'));
+        $connections->applySnapshot('s', ['first', 'second']);
+        $registry->noteBrowserEntrance('s', BrowserEntranceState::Leaving);
+        $this->respond('in_progress', 1);
+        self::assertSame(['in_progress', null, 'leaving', 2], [
+            $this->reports[1]->status, $this->reports[1]->reason, $this->reports[1]->browserEntrance, $this->reports[1]->browsers,
+        ]);
+        self::assertCount(1, $this->orders);
+
+        $connections->applySnapshot('s', []);
+        $registry->noteBrowserEntrance('s', BrowserEntranceState::Closed);
+        $this->request();
+        $this->respond('complete', 2);
+        self::assertSame(['complete', 'closed', 0], [$this->reports[2]->status, $this->reports[2]->browserEntrance, $this->reports[2]->browsers]);
+        self::assertSame(['begin', 'read', 'read'], array_column($this->requests, 'action'));
+    }
+
+    public function testAnEntranceLostAfterTheBlockKeepsTheBlockAndBeginsNothing(): void
+    {
+        $registry = Hilos::$cluster->registry();
+        $this->master('s', BrowserEntranceState::Open);
+        $this->master('m', BrowserEntranceState::Open);
+        $this->request();
+        $registry->noteBrowserEntrance('m', BrowserEntranceState::Leaving);
+        $this->confirmBlock();
+        self::assertSame([], $this->requests);
+
+        $this->request();
+        self::assertSame(['read'], array_column($this->requests, 'action'));
+        $this->respond('none', 0);
+        self::assertSame(['read'], array_column($this->requests, 'action'));
+
+        $registry->noteBrowserEntrance('m', BrowserEntranceState::Open);
+        $this->request();
+        $this->respond('none', 0);
+        self::assertSame(['read', 'read', 'begin'], array_column($this->requests, 'action'));
+        self::assertTrue(($this->mayAdmit)());
+        $registry->noteBrowserEntrance('m', BrowserEntranceState::Closed);
+        self::assertFalse(($this->mayAdmit)(), 'The replacement closed its entrance before the begin left');
+        ($this->answer)(new PeerRequestOutcome(DeliveryOutcome::NotDelivered));
+        foreach ($this->reports as $report) {
+            self::assertSame(['refused', 'no_browser_entrance', 'blocked', 3, true], [
+                $report->status, $report->reason, $report->mode, $report->revision, $report->confirmed,
+            ]);
+        }
+        self::assertCount(3, $this->reports);
+        self::assertCount(1, $this->orders);
+    }
+
+    public function testTheLeaderCountsItsOwnBrowsersFromWhatItAnnounced(): void
+    {
+        $connections = new ClusterClientLocation('a');
+        Hilos::$cluster->registerClientConnections($connections);
+        Hilos::$cluster->registerLocalStart('first');
+        Hilos::$cluster->noteBrowserEntrance(BrowserEntranceState::Open);
+        $connections->applySnapshot('s', ['remote']);
+        $connections->diffLocal(['first', 'second', 'third']);
+        $this->control->status('a', $this->record(...));
+        self::assertSame(['none', 'open', 3], [$this->reports[0]->status, $this->reports[0]->browserEntrance, $this->reports[0]->browsers]);
+    }
+
+    /**
+     * @param string $id Master peer, recorded or already known
+     * @param BrowserEntranceState $entrance State it names for its browser entrance
+     */
+    private function master(string $id, BrowserEntranceState $entrance): void
+    {
+        $registry = Hilos::$cluster->registry();
+        $registry->recordPeer(NodeIdentity::of($id, 'Master ' . $id, NodeRole::Master, []), 1.0, $this->start);
+        $registry->noteBrowserEntrance($id, $entrance);
+    }
+
+    /** Gives the control a placement and the term, as an election won by this node does, with no node read yet. */
+    private function elect(): void
+    {
+        $this->control = new NodeDrainControl('a', $this->modes, $this->mesh, new NodeDrainState('a', []),
+            new ClusterPlacement('a', $this->createStub(PlacementMesh::class), $this->createStub(PlacementExecutor::class)));
+        $this->control->reconcile($this->term);
     }
 
     private function recordPeer(): void

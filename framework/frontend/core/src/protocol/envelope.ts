@@ -75,6 +75,20 @@ export type SessionRotateSignalData = z.infer<
   typeof sessionRotateSignalDataSchema
 >
 
+/**
+ * Payload of the framework move request (`type: 'connection_move'`, PHP
+ * `ConnectionMoveSignalData`): how long the tab may wait for the replies its socket is
+ * still owed before it reconnects, in milliseconds. Required, whole and not negative —
+ * without a readable limit the tab cannot tell when to stop waiting.
+ */
+export const connectionMoveSignalDataSchema = z.looseObject({
+  waitMs: z.number().int().nonnegative(),
+})
+
+export type ConnectionMoveSignalData = z.infer<
+  typeof connectionMoveSignalDataSchema
+>
+
 /** Framework control payload; even an empty params map is required. */
 export const pageResubscribeSignalDataSchema = z.looseObject({
   page: z.string().min(1),

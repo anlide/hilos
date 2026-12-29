@@ -1,0 +1,13 @@
+{
+  "cases": {
+    "leave": {
+      "from": "server",
+      "frame": {
+        "type": "connection_move",
+        "data": {
+          "waitMs": 10000
+        }
+      }
+    }
+  }
+}

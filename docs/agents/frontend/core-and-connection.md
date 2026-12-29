@@ -121,7 +121,11 @@ separately, layer in one direction, and **fail independently**.
 
 `connecting → connected → reconnecting → disconnected`. Purely about the socket.
 A dropped socket moves to `reconnecting` and retries with exponential backoff
-and jitter; it does not by itself invalidate identity.
+and jitter; it does not by itself invalidate identity. A master may also ask a
+healthy tab to reconnect with `connection_move`: the state stays `connected`
+through the random delay and the wait for outstanding replies, then moves to
+`reconnecting` as the next socket opens without a retry pause
+([wire-protocol.md](wire-protocol.md#moving-a-tab-to-another-master)).
 
 ### Authentication — identity, per session
 

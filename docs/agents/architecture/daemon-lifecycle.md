@@ -336,8 +336,20 @@ On a cluster, each follower master waits for its own workers and the current
 leader's heartbeat with `webSocketOpen=true`; it does not wait for the leader's
 agents on its own node. A slave never opens a WebSocket. A `$readinessTimeout`
 (seconds, `null` = wait forever) opens a master's socket degraded if its gate
-does not clear. While pending, the daemon logs once per minute. Once open, a
-WebSocket stays open, including after the node loses leadership.
+does not clear. While pending, the daemon logs once per minute. Losing
+leadership does not close an open WebSocket; a drain of the node does, as
+[Draining a master](#r4-operations) describes.
+
+`webSocketOpen=true` in a leader's heartbeat says that the leader has passed
+this gate, not that its port listens. A master whose entrance a drain withdrew
+before the gate passes the gate with the port closed, so a withdrawn leader
+still lets its followers open theirs.
+
+A master of a cluster names the state of its browser entrance to the other
+nodes in its [membership picture](transport.md#four-delivery-classes):
+`starting` from the registration of its WebSocket server, `open` once the port
+listens. A port that fails to come up at the gate stays `starting`. A slave and
+a standalone daemon name no state.
 
 ## Main loop (each iteration)
 
@@ -360,7 +372,8 @@ drives guarded iterations without a fixed sleep. The order within
    command deadlines, cron/standing/HTTP reports, measurements and the completed
    whole node report. Run the pending cluster node list publication after the
    report. See [Publishing the cluster node list](#publishing-the-cluster-node-list).
-6. Publish connection changes, offer changed RT ownership, announce complete
+6. Publish connection changes, name a withdrawn browser entrance `closed` once
+   its last socket is gone, offer changed RT ownership, announce complete
    reader interest, then ask for missing collections, in that order. Spend the
    signal-delivery budget after these announcements. Release browsers only
    after workers and this final dispatch barrier.
@@ -414,6 +427,7 @@ Reconciliation calls no role hook and does not build a report or snapshot.
 | RT ownership | Current source-map revision, runtime mount or source replacement; offers precede interest announcements |
 | Reader interest | A complete changed pair or its retained missing-query cue; a partial union is not publishable |
 | Connection changes | Exact socket/key revisions and finite diff portions, including final closed keys while draining |
+| Browser entrance | A withdrawn entrance still named `leaving` whose browser server holds no socket, an unfinished handshake included |
 | Singletons and declarations | Current role, term, workers-ready/capacity and placement settlement; finite owed addresses, not every tracked record |
 
 `AgentDeclarationDuty` owns policy/probe declaration portions; placement and
@@ -1167,6 +1181,9 @@ readiness rule above:
   HIL-340's leader-only gate was lifted after cross-node routing arrived in
   HIL-180 and HIL-668. In production, put only masters in the load balancer's
   upstream and list that shared proxy in `HILOS_TRUSTED_PROXIES` on each master.
+  A drained master closes its browser port, so the balancer must pass a refused
+  connection on to the next master of the upstream. nginx does that by default
+  (`proxy_next_upstream`).
   A person's tabs behave across masters as they do on one: sibling drops after
   session rotation and open-page re-decisions travel over the peer mesh (HIL-1306).
 - **Cron.** `checkCronJobs()` runs only inside the gate.
@@ -1705,17 +1722,49 @@ record to establish that a drain began. Each call gets one report, possibly
 inline, without waiting for all the transfers.
 
 A proven refusal to begin returns `refused` with `not_leader`, `no_quorum`,
-`unknown_node`, `mode_unconfirmed`, `busy` or `node_refused`. This includes a
-mode or begin order proved undelivered or expired before handling. Loss of
-the sender's wait after possible delivery leaves the result uncertain.
+`unknown_node`, `mode_unconfirmed`, `busy`, `node_refused` or
+`no_browser_entrance`. This includes a mode or begin order proved undelivered
+or expired before handling. Loss of the sender's wait after possible delivery
+leaves the result uncertain.
 The leader reads the same source after an uncertain result if it can confirm
 the key. That read can find an existing drain or confirm its absence (`none`,
 version 0). Without proof it returns `unknown`. The placement block can stay
 in force in either case. A report of `unknown` or `refused` keeps the requested
 `nodeId`, the current `start` if known, and `mode` and `revision` if confirmed.
 An unconfirmed mode gives null `mode` and `revision` and false `confirmed`.
-An unknown start gives null `start`. The drain version, counts and lists are
-null for both outcomes. Only `refused` carries a top-level reason.
+An unknown start gives null `start`. The drain version, counts, lists,
+`browserEntrance` and `browsers` are null for both outcomes. Only `refused`
+carries a top-level reason.
+
+The last [browser entrance](transport.md#four-delivery-classes) is not drained
+away. The leader refuses with `no_browser_entrance` when the source names its
+own entrance `starting` or `open` and no other master replaces it. A
+replacement is an online master that itself names its entrance `open`, whose
+drain this leader is neither admitting nor running, and with which the leader
+has a working link on the start its registry holds. The leader itself needs no
+link. The link is required of every other master, blocked or not: a node whose
+link is cut stays online until its session ends, and its later word about a
+block or a closed entrance does not arrive meanwhile. A blocked master whose
+record is queued for a check is no replacement either: after an uncertain
+`begin` its drain may have begun. Nor is any blocked master until a new leader
+has finished its walk over the known nodes: the previous leader may have begun
+a drain there. Such a refusal can be temporary, so the request can be repeated.
+The rule does not apply to a source with a null entrance state, such as a worker
+node, or to one whose entrance is already `leaving` or `closed`.
+
+The leader checks the rule before the block of a node that is not blocked yet
+and again at the admission of that order, so a refusal there sends the source
+nothing. It checks once more before `begin` and at its admission. An entrance
+lost after the block refuses the `begin` and leaves the block in force: the
+same report carries the reason with `mode`, `revision` and `confirmed`. For a
+node already blocked the leader reads the record first. A repeated request for
+a drain that has begun is answered from that record, and the rule is not checked.
+
+A report with any other status carries the leader's view of the source's
+entrance: `browserEntrance` is the state the source names, null for a node
+without an entrance and while its word is missing. `browsers` counts the
+browser connections the source still holds, as it announced them to the other
+nodes, and is null whenever `browserEntrance` is null.
 
 `status()` only reads. Use it with both coordinates to recover an earlier
 result. If that key no longer matches, the reply is `unknown` and can still
@@ -1813,16 +1862,64 @@ is ready (not in the code yet — HIL-2789). Confirm separately from the
 placement mode that a new browser connection through the shared entrance is
 served by that master (not in the code yet — HIL-2789).
 
-**Draining a master.** Before making any change, verify that another ready
-master will still accept browsers through the shared entrance after all
-concurrent drains, refusing a drain that would take the last one
-(not in the code yet — HIL-2781). Route new connections away from the draining
-master and reconnect open tabs through that entrance under the same account,
-checking [page access](page-access-control.md) afresh on subscription
-(not in the code yet — HIL-2781). Do not infer a continuous visit from a
-reconnection or an unchanged account, or use the gap threshold from
-[Browser Visits](analytics.md#browser-visits) to decide a drain
-(not in the code yet — HIL-2781).
+**Draining a master.** A drain that would take the last open entrance is
+refused with `no_browser_entrance`, as described above. A drain that begins
+closes the browser port of the source at once
+(`BrowserEntrance::withdraw()`, implemented by `DaemonManager`): the listening
+socket leaves the event loop and is closed, and the connected browsers stay.
+New connections are refused there, and the balancer passes them on to another
+master. The closing does not wait for the agents to move and does not depend
+on how the pass ends.
+
+The master asks each of its browsers that has finished its handshake to
+reconnect through the shared entrance, with one
+[`connection_move`](../frontend/wire-protocol.md#moving-a-tab-to-another-master)
+carrying `waitMs` 10000. The next socket is an ordinary reconnect under the
+same session, and [page access](page-access-control.md) is checked afresh on
+subscription. A handshake that completes after the request is not asked.
+
+Fifteen seconds after the request the master closes whoever is still
+connected, 64 sockets in a loop portion: a tab asleep, a client that does not
+know the frame, an unfinished handshake. The 15 seconds stay above what a move
+alone takes: a random delay of up to one second by default, then `waitMs`. A
+session rotation that arrives during the move brings its own wait of up to 10
+seconds, so such a tab can still be connected then, and the master closes it
+like the others. An unfinished handshake is closed at once. Any other socket
+stops being read and closes once what it was sent is written; one that takes
+nothing more ends at the silence timeout of its socket
+(`WEBSOCKET_CLOSE_TIMEOUT_MS`). A closed tab reconnects the ordinary way.
+
+The source names its entrance `leaving` inside the withdrawal while any socket
+is connected, and `closed` when none is. `closed` follows the last socket of
+the browser server, an unfinished handshake included, and is named in the main
+loop beside the connection changes. A drain is decided by these sockets: it
+does not read the gap threshold of
+[Browser Visits](analytics.md#browser-visits), and a reconnection under an
+unchanged account is not marked as one continuous visit.
+
+Retiring the drain record gives the entrance back
+(`BrowserEntrance::restore()`). The deadline and the closings still owed are
+dropped at once: the master tells no more browsers to close, and one already
+told still closes. A tab already asked to move reconnects all the same: no
+frame recalls the request. A master past its readiness gate opens the port and
+then names the entrance `open`. A port that cannot be taken is logged and tried
+again every 5 seconds, until it opens, a new drain or shutdown. Until then the
+entrance is not named `open`: it keeps the state it had, except that `leaving`
+still becomes `closed` with the last socket. The busy port does not stop the
+process. A master that has not passed the gate yet names `starting` again and
+opens the port at the gate.
+
+A drain that begins before the gate keeps the port closed when the gate is
+passed, as [WebSocket readiness gate](#websocket-readiness-gate) describes.
+Neither method of the port throws: a failed step is logged. The node stops when
+the native event loop refuses to arm the leave deadline or the next attempt at
+the port, and on an entropy refusal met while naming the state. Shutdown
+releases the deadline and the retry and closes the same one port, then says its
+own goodbye to the browsers. A drain reaching a node already on its way out asks
+nobody and arms no deadline.
+
+The HTTP server of a drained master keeps answering data export downloads,
+[agent HTTP routes](agent-http-routes.md) and [Site MCP](site-mcp.md) calls.
 
 **Draining work.** The source process owns one versioned record for its
 node id, process start and block revision, including the final result.
@@ -1995,6 +2092,24 @@ busy work again, even when the reported `busyUntilMs` has passed. Manual
 deadline and unfinished scans and invalidates the old callback. Loss of authority cancels the
 leader's waits, which can be rebuilt from the source record.
 
+The birth of the record closes the browser entrance of the source, and a
+repeated `begin` leaves the entrance alone. Opening the node or replacing the
+revision retires a begun record and opens the entrance again. The pass does not
+end while the source names its entrance `leaving`: the leader holds the finish
+back until that state changes, and the source refuses a finish that reaches it
+while its own entrance is `leaving`. A finish refused so is sent again once the
+source names its entrance `closed`.
+
+A running drain can outlive the last open entrance: another master closes its
+own or leaves. On such a change the leader writes one error line when no online
+master names its entrance `open` and some node still names one `leaving` or
+`closed`. The line names those nodes and not the cause: a lifted drain can leave
+an entrance `closed` while its port is busy. A leader writes one line per loss:
+its next one follows only after an entrance was open again or none was left
+`leaving` or `closed`. Another leader elected during the loss writes its own, at
+the next change of an entrance that does not end the loss. The leader changes no
+entrance in answer.
+
 The source confirms the end of collection and settlement on the version
 being finished. Pending or moving entries keep the pass `in_progress`.
 A settled pass with a reason for every remaining address reports `partial`,
@@ -2074,12 +2189,13 @@ intermediate thresholds, is in [Changing The Voter Set](voter-set-change.md).
 On a test stand, [`test:cluster:inspect`](../../../framework/backend/Core/CLI/Commands/ClusterTestInspectCommand.php)
 reports the queried node's local view of membership, leadership and quorum,
 lifecycle phase and placement. The command refuses on production-like
-environments.
+environments. Each node row carries `browserEntrance`, the state the queried
+node knows that node's browser entrance to be in: only `open` takes new browser
+connections through the shared entrance. Null stands for a node without an
+entrance and for one whose word is missing on the queried node.
 
 - Inspect the placement mode, drain progress and remaining work with reasons
   (not in the code yet — HIL-2785).
-- Inspect whether the node is ready to accept new browser connections through
-  the shared entrance (not in the code yet — HIL-2781).
 - Inspect the accepted voter set and its required majority threshold
   (not in the code yet — HIL-2783).
 
@@ -2311,7 +2427,8 @@ equal agents does not pile onto one node.
   `shutdownStartTime` and one paired monotonic deadline, then calls
   `initiateShutdown()` once. Preparation failures do not replay it: independent
   steps and every server get their own attempt.
-- `initiateShutdown()` detaches readiness and cron, fires `onClusterWorkStop()`
+- `initiateShutdown()` detaches readiness, the leave deadline and port retry of
+  a withdrawn browser entrance, and cron, fires `onClusterWorkStop()`
   in cluster mode, closes the browser entrance, then calls `prepareShutdown()`
   on all servers (the `PeerServer` broadcasts the `NodeLeaving` frame).
 - The master closes the browser entrance before preparing the servers: it removes the
@@ -2336,9 +2453,10 @@ equal agents does not pile onto one node.
 - `run()` returns a `DaemonDeparture` saying why the node left, and `DaemonApplication`
   turns it into the process code: `0` for an ordinary stop, `ExitCode::ERROR` when there
   was a failure on the node's way out — a failed loop iteration (HIL-569), the entropy
-  stop (HIL-568), or one of the three PHP handler hooks. SIGTERM, SIGINT and SIGHUP write
-  nothing and leave the ordinary default in place, and the expiry of `shutdownTimeout`
-  does not change the reason either: missing the deadline is a slow close, not a failure.
+  stop (HIL-568), a refused native timer of the browser entrance, or one of the three PHP
+  handler hooks. SIGTERM, SIGINT and SIGHUP write nothing and leave the ordinary default
+  in place, and the expiry of `shutdownTimeout` does not change the reason either: missing
+  the deadline is a slow close, not a failure.
 
 ### Failed owners and a failed base
 

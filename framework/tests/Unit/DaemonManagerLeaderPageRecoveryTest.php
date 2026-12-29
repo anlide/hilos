@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Unit;
 
+use Hilos\Cluster\BrowserEntrance;
 use Hilos\Cluster\ClusterContext;
 use Hilos\Cluster\Consensus\ClusterConsensusConfig;
 use Hilos\Cluster\Consensus\ClusterCoordinator;
@@ -521,6 +522,9 @@ final class DaemonManagerLeaderPageRecoveryTest extends TestCase
         $wake();
         $this->consensus->onHeartbeat(new PeerHeartbeatDTO(4, 'other', true));
         $this->assertFalse($this->loop->hasReadyWork());
+        // The cluster holds a master as the port to its browser entrance; a stand-in takes the port, so the cue
+        // is the only holder left to judge.
+        Hilos::$cluster->registerBrowserEntrance($this->createStub(BrowserEntrance::class));
         $owner = WeakReference::create($this->manager);
         unset($this->manager, $this->server);
         gc_collect_cycles();

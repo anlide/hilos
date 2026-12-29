@@ -6,6 +6,7 @@ namespace Hilos\Cluster\Placement;
 
 use Closure;
 use Generator;
+use Hilos\Cluster\BrowserEntranceState;
 use Hilos\Cluster\Exception\ClusterException;
 use Hilos\Cluster\Exception\PeerTransportException;
 use Hilos\Cluster\Peer\DTO\PeerNodeDrainDTO;
@@ -15,6 +16,7 @@ use Hilos\Cluster\Peer\DTO\PeerRequestOutcomeDTO;
 use Hilos\Cluster\Peer\Request\PeerRequestOutcome;
 use Hilos\Cluster\Peer\Session\PeerSessionWire;
 use Hilos\Constants\TimeConstants;
+use Hilos\Hilos;
 use Hilos\Socket\DeliveryOutcome;
 use Hilos\Socket\DeliveryRefusalReason;
 use Hilos\Utils\Logger;
@@ -199,6 +201,10 @@ final class NodeDrainSource
      * The caller checks the live session and authority immediately before entry.
      * A begin acknowledges intent and the current version. Only a read carries entries.
      *
+     * The begin that gives birth to a record closes the browser entrance of this node, and a repeated begin
+     * leaves it alone. The entrance stays closed for as long as the record lives ({@see NodeDrainState}). A pass
+     * is not finished while browsers are still connected to the closed entrance.
+     *
      * @param PeerNodeDrainDTO $request Operation for this source
      * @return PeerRequestOutcome Status or refusal, including stale reads and incomplete passes
      */
@@ -225,6 +231,9 @@ final class NodeDrainSource
                                 $this->placement->wakeDrain();
                             }
                         }
+                        if ($this->state->version !== NodeDrainState::ABSENT_VERSION) {
+                            Hilos::$cluster?->browserEntrance()?->withdraw();
+                        }
                     }
                     break;
                 case PeerNodeDrainDTO::PUT:
@@ -241,6 +250,9 @@ final class NodeDrainSource
                     }
                     break;
                 case PeerNodeDrainDTO::FINISH:
+                    if (Hilos::$cluster?->localBrowserEntrance() === BrowserEntranceState::Leaving) {
+                        return new PeerRequestOutcome(DeliveryOutcome::Refused, DeliveryRefusalReason::HandlerFailed);
+                    }
                     if ($this->placement !== null) {
                         $this->state->confirmPass($start, $revision, $version, $this->active() && !$this->collecting(),
                             $this->unsettled !== [] || $this->placement->localDrainInFlight());

@@ -9,7 +9,7 @@ use Hilos\HilosException;
 use Random\RandomException;
 
 /**
- * Seam that re-announces the local node's membership record to the peer mesh.
+ * Seam that announces changes of the local node to the peer mesh: its membership record and its browser entrance.
  *
  * The peer transport (which owns the peer links and the gossip fan-out) runs on
  * the daemon master, while a control-plane reload is triggered from the command
@@ -17,6 +17,7 @@ use Random\RandomException;
  * the freshly-reloaded local node without the context reaching into the
  * transport: the {@see PeerServer} registers itself as the announcer at
  * start, and a reload that changes the local record calls back through here.
+ * A new state of the browser entrance takes the same way out.
  */
 interface LocalNodeAnnouncer
 {
@@ -27,4 +28,11 @@ interface LocalNodeAnnouncer
      * @throws RandomException When a membership recipient's session end encounters an entropy refusal
      */
     public function announceLocalNode(): void;
+
+    /**
+     * Announces the state the local browser entrance is in; a state already announced is not announced again.
+     *
+     * @throws RandomException When a membership recipient's session end encounters an entropy refusal
+     */
+    public function announceBrowserEntrance(): void;
 }

@@ -87,6 +87,12 @@ final class ClusterContext
     /** @var ?NodePlacementModeState Placement mode this node was left with, null when its mode was never changed. */
     private ?NodePlacementModeState $localPlacementMode = null;
 
+    /** @var ?BrowserEntrance Port that withdraws and restores this node's browser entrance, null while none is registered. */
+    private ?BrowserEntrance $browserEntrance = null;
+
+    /** @var ?BrowserEntranceState State named for this node's browser entrance, null while none was named. */
+    private ?BrowserEntranceState $localBrowserEntrance = null;
+
     /** @var ?string Start of this node's master, registered by the transport at start; null before it. */
     private ?string $localStart = null;
 
@@ -282,6 +288,7 @@ final class ClusterContext
         if ($this->registry === null) {
             $this->registry = new ClusterRegistry();
             $this->registry->seedLocal($this->identity(), $this->localPlacementMode(), microtime(true), $this->localStart);
+            $this->registry->noteBrowserEntrance($this->identity()->nodeId, $this->localBrowserEntrance);
         }
 
         return $this->registry;
@@ -290,8 +297,9 @@ final class ClusterContext
     /**
      * Registers the peer-mesh announcer used to gossip local node changes.
      *
-     * The peer transport calls this once at start so a later {@see reload()} can
-     * re-announce the local node without the context depending on the transport.
+     * The peer transport calls this once at start so a later {@see reload()} or
+     * {@see noteBrowserEntrance()} can announce the local node without the context
+     * depending on the transport.
      *
      * @param LocalNodeAnnouncer $announcer Peer-mesh announcer for the local node
      */
@@ -337,6 +345,50 @@ final class ClusterContext
     public function localPlacementMode(): NodePlacementModeState
     {
         return $this->localPlacementMode ?? NodePlacementModeState::initial();
+    }
+
+    /**
+     * Registers the port that withdraws and restores this node's browser entrance.
+     *
+     * Registering says nothing about the state of the entrance: {@see noteBrowserEntrance()} does.
+     *
+     * @param BrowserEntrance $entrance Entrance of the local master
+     */
+    public function registerBrowserEntrance(BrowserEntrance $entrance): void
+    {
+        $this->browserEntrance = $entrance;
+    }
+
+    /** @return ?BrowserEntrance Entrance of the local master, or null on a node that registered none */
+    public function browserEntrance(): ?BrowserEntrance
+    {
+        return $this->browserEntrance;
+    }
+
+    /**
+     * Records the state of this node's browser entrance and tells the peers.
+     *
+     * The state may be named before the peer server exists: the registry and the first membership picture
+     * take the one named by then. A repeated state changes nothing and is not announced again. The drain
+     * control of this node hears of a change in the registry before the peers do.
+     *
+     * @param BrowserEntranceState $state State the entrance is in
+     * @throws RandomException When a membership recipient's session end encounters an entropy refusal
+     */
+    public function noteBrowserEntrance(BrowserEntranceState $state): void
+    {
+        $this->localBrowserEntrance = $state;
+        if ($this->registry !== null && $this->identity !== null
+            && $this->registry->noteBrowserEntrance($this->identity->nodeId, $state)) {
+            $this->nodeDrainControl?->browserEntranceChanged($this->identity->nodeId);
+        }
+        $this->localAnnouncer?->announceBrowserEntrance();
+    }
+
+    /** @return ?BrowserEntranceState State named for this node's browser entrance, or null while none was named */
+    public function localBrowserEntrance(): ?BrowserEntranceState
+    {
+        return $this->localBrowserEntrance;
     }
 
     /**
@@ -1370,6 +1422,9 @@ final class ClusterContext
      * hop is this very list, so a scenario asking whether an unread collection stayed home has
      * to be able to see who claimed to read what.
      *
+     * Each node row says in `browserEntrance` what state this node knows that node's browser entrance to be
+     * in (HIL-2781). Null stands for a node without an entrance and for one whose word is missing here.
+     *
      * The node's admin view mode comes from its RT row, which pages read, so a scenario can
      * check that cluster nodes agree about the mode they actually serve (HIL-1274).
      *
@@ -1407,6 +1462,7 @@ final class ClusterContext
                 ClusterCommandConstants::FIELD_NODE_CAPABILITIES => $node->capabilities,
                 ClusterCommandConstants::FIELD_NODE_ONLINE => $node->online,
                 ClusterCommandConstants::FIELD_NODE_LAST_SEEN => $node->lastSeen,
+                ClusterCommandConstants::FIELD_NODE_BROWSER_ENTRANCE => $node->browserEntrance?->value,
             ];
         }
 

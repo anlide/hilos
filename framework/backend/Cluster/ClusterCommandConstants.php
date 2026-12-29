@@ -65,6 +65,9 @@ final class ClusterCommandConstants
     /** @var string Inspect node-row key: microtime the node was last observed */
     public const string FIELD_NODE_LAST_SEEN = 'lastSeen';
 
+    /** @var string Inspect node-row key: state of the node's browser entrance as the asked node knows it, or null */
+    public const string FIELD_NODE_BROWSER_ENTRANCE = 'browserEntrance';
+
     /** @var string Inspect reply key: id of the local node whose view this snapshot is */
     public const string FIELD_LOCAL_NODE_ID = 'localNodeId';
 

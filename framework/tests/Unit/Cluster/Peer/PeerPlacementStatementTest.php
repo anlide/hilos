@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Hilos\Tests\Unit\Cluster\Peer;
 
 use Closure;
+use Hilos\Cluster\BrowserEntranceState;
 use Hilos\Cluster\ClusterNode;
 use Hilos\Cluster\ClusterRegistry;
 use Hilos\Cluster\MembershipObserver;
@@ -28,11 +29,13 @@ use PHPUnit\Framework\TestCase;
 use ReflectionProperty;
 
 /**
- * What node 'a' may say about the placement mode of node 'b', across the life of their session (HIL-2777).
+ * What node 'a' may say about the placement mode of node 'b' (HIL-2777) and about its browser entrance (HIL-2781),
+ * across the life of their session.
  *
  * The mode is the node's own word, and it counts for the session that carried it. So a cut link takes
  * nothing away, the end of the session takes the confirmation and leaves the mode known, and a mode that
- * may have been missed is never answered as open.
+ * may have been missed is never answered as open. The state of the entrance goes wherever the confirmation goes,
+ * and nothing of it stays known.
  */
 final class PeerPlacementStatementTest extends TestCase
 {
@@ -239,6 +242,7 @@ final class PeerPlacementStatementTest extends TestCase
         self::assertTrue($this->record()->online);
         self::assertSame(['b'], $this->network->membership('a')->joined);
         self::assertSame(NodePlacementReading::Blocked, $this->reading());
+        self::assertSame(BrowserEntranceState::Open, $this->record()->browserEntrance);
     }
 
     /** @param bool $leaves Whether the node announces its leave, or its session just ends */
@@ -263,9 +267,57 @@ final class PeerPlacementStatementTest extends TestCase
         }
 
         self::assertSame(NodePlacementReading::Unknown, $this->reading());
+        self::assertNull($this->record()->browserEntrance);
         self::assertSame(NodePlacementMode::Blocked, $this->record()->placementMode);
         self::assertSame([$this->record()], $observer->recordsChanged);
         self::assertSame([], $observer->left, 'The node was never online here');
+    }
+
+    public function testABrowserEntranceIsKnownWhileTheSessionThatNamedItVouchesForIt(): void
+    {
+        // Node 'b' has not started its peer server yet, so the state waits for its first session.
+        $this->nameEntrance(BrowserEntranceState::Starting);
+        $this->network->link('b', 'a');
+        $this->network->run();
+        self::assertSame(BrowserEntranceState::Starting, $this->record()->browserEntrance);
+        $server = $this->network->server('b');
+        $this->network->within('b', static fn () => Hilos::$cluster->registerLocalAnnouncer($server));
+        $observer = $this->network->membership('a');
+        $observer->recordsChanged = [];
+        $placementVersion = $this->registry()->placementVersion();
+
+        $this->nameEntrance(BrowserEntranceState::Open);
+
+        self::assertSame(BrowserEntranceState::Open, $this->record()->browserEntrance);
+        self::assertSame([], $observer->recordsChanged, 'The roster shows no entrance');
+        self::assertSame($placementVersion, $this->registry()->placementVersion());
+        self::assertSame(NodePlacementReading::Open, $this->reading());
+
+        $topic = $this->topic('b');
+        $this->network->within('b', static fn () => $topic->publishLeaving(null));
+        $this->network->run();
+        self::assertNull($this->record()->browserEntrance);
+        $this->network->link('b', 'a');
+        $this->network->run();
+        self::assertSame(BrowserEntranceState::Open, $this->record()->browserEntrance, 'The picture already held speaks for the return');
+
+        $held = $this->session();
+        $this->network->within('a', static fn () => $held->session->end(PeerSessionEndReason::PeerEnded));
+        self::assertNull($this->record()->browserEntrance);
+        $this->network->run();
+        $this->network->link('b', 'a');
+        $this->network->run();
+        self::assertNotSame($held, $this->session());
+        self::assertSame(BrowserEntranceState::Open, $this->record()->browserEntrance);
+
+        $missed = PeerTestMembership::change(
+            $topic->publisher->currentVersion() + 2,
+            PeerNodeEntry::fromIdentity(NodeIdentity::of('b', 'Node b', NodeRole::Master, ['render'])),
+        );
+        $this->network->within('b', static fn () => $server->sendToNode('a', $missed));
+        $this->network->run();
+        self::assertTrue($this->record()->online);
+        self::assertNull($this->record()->browserEntrance, 'The lost change may have been the withdrawal');
     }
 
     /** Leaves node 'b' offline in the registry of 'a', with its session open and its first picture read. */
@@ -276,10 +328,12 @@ final class PeerPlacementStatementTest extends TestCase
         $server = $this->network->server('a');
         $this->network->within('a', static fn () => $server->attachEventLoop($loop));
         $this->publish(NodePlacementMode::Blocked, self::REVISION);
+        $this->nameEntrance(BrowserEntranceState::Open);
         $this->network->link('b', 'a');
         $this->network->run();
 
         self::assertFalse($this->record()->online);
+        self::assertSame(BrowserEntranceState::Open, $this->record()->browserEntrance);
         self::assertSame([], $this->network->membership('a')->joined);
         self::assertSame(NodePlacementReading::Blocked, $this->reading());
     }
@@ -294,6 +348,17 @@ final class PeerPlacementStatementTest extends TestCase
     {
         $topic = $this->topic('b');
         $this->network->within('b', static fn () => $topic->publishPlacement($mode, $revision));
+        $this->network->run();
+    }
+
+    /**
+     * Names the state of the browser entrance on node 'b' the way its master does, and lets the change arrive.
+     *
+     * @param BrowserEntranceState $state State the entrance is in from now on
+     */
+    private function nameEntrance(BrowserEntranceState $state): void
+    {
+        $this->network->within('b', static fn () => Hilos::$cluster->noteBrowserEntrance($state));
         $this->network->run();
     }
 

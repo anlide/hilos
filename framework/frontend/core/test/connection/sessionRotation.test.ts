@@ -506,6 +506,48 @@ describe('session rotation (HIL-582)', () => {
     }
   })
 
+  it.each([
+    { label: 'one rotation', repeatedAt: null },
+    {
+      label: 'a second rotation, which keeps the limit of the first',
+      repeatedAt: 4000,
+    },
+  ])(
+    'reconnects anyway when an action sent later in the delivery of the rotation gets no reply: $label',
+    ({ repeatedAt }) => {
+      vi.useFakeTimers()
+      try {
+        const { connection, rotations } = connected()
+        connection.on('unknownSignal', () => {
+          connection.sendAction('refresh', {}, 'req-1')
+        })
+        const socket = MockWebSocket.last
+        socket.emit('message', {
+          data: JSON.stringify({
+            type: 'signal_batch',
+            data: { frames: [JSON.parse(ROTATE), { type: 'tail', data: {} }] },
+          }),
+        })
+        vi.advanceTimersByTime(repeatedAt ?? 0)
+        if (repeatedAt !== null) socket.emit('message', { data: ROTATE })
+        expect(rotations).toHaveLength(repeatedAt === null ? 1 : 2)
+
+        vi.advanceTimersByTime(10000 - (repeatedAt ?? 0) - 1)
+        expect(MockWebSocket.instances).toHaveLength(1)
+
+        vi.advanceTimersByTime(1)
+        expect(MockWebSocket.instances).toHaveLength(2)
+
+        MockWebSocket.last.emit('open')
+        vi.advanceTimersByTime(30000)
+        expect(MockWebSocket.instances).toHaveLength(2)
+        connection.close()
+      } finally {
+        vi.useRealTimers()
+      }
+    },
+  )
+
   it('reports a rotation frame that carries no ticket as a parse failure', () => {
     const { connection, rotations } = connected()
     const failures: string[] = []

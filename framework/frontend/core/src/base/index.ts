@@ -1425,6 +1425,7 @@ export {
   type ProtectedModeSignal,
   type RtStalenessSignal,
   type SessionRotateSignal,
+  type ConnectionMoveSignal,
   type PageResubscribeSignal,
   type ActionSuccessSignal,
   type ActionErrorSignal,

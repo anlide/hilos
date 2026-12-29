@@ -1034,6 +1034,44 @@ gate and 401 resume/action replay are not extended by this notice. There are no
 new frames, timers or requests, and the warning does not inspect or preserve
 unsaved state.
 
+## Moving a tab to another master
+
+`connection_move` is a master's request to a browser connection of its own:
+reconnect through the shared entrance, which picks the master. The frame names
+no destination. Its payload is `{waitMs}`, the longest wait for outstanding
+action replies in milliseconds, a non-negative integer. The client reports a
+frame without a readable `waitMs` as a parse failure and keeps the socket.
+
+When a drain closes its browser entrance, a master not yet on its way out sends
+it to each of its tabs past the handshake, with `waitMs` 10000. Fifteen seconds
+later it closes whoever is still connected, unless the drain was lifted or the
+node began to stop before that: see *Draining a master* in
+[R4 operations](../architecture/daemon-lifecycle.md#r4-operations).
+
+The core makes the move (`HilosConnection`); a view package or a project writes
+nothing for it:
+
+1. It draws a random delay the way the first retry of a dropped socket does, up
+   to one second by default, because every tab of that master hears the request
+   at once. Until the delay ends the tab works as usual.
+2. It waits until every action sent with a `requestId` has been answered, one
+   sent since the request included, but no longer than `waitMs` counted from the
+   end of the delay. A `table_viewport` request is not waited for.
+3. It replaces the socket without a retry pause. An action still unanswered
+   settles as it does on any dropped connection.
+
+**One socket is replaced once.** The wait is the one a
+[session rotation](#session-token-rotation-hil-582) uses. While either is
+pending, another `connection_move` adds nothing: the reconnect already coming is
+the move. A rotation that arrives during a move writes its ticket cookie and
+takes the reconnect over with its own 10 s grace. A dropped socket, `close()`
+and any other reconnect cancel the pending move.
+
+**The next socket is an ordinary reconnect.** The cookie names the session on
+its 101, the open page is subscribed again and its
+[access](../architecture/page-access-control.md) is checked afresh. An upload in
+progress starts again from its first byte.
+
 ## Backend contract surface (the gate)
 
 This protocol implies backend changes to the FE↔BE contract. Each passes the

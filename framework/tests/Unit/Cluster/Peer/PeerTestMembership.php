@@ -7,6 +7,7 @@ namespace Hilos\Tests\Unit\Cluster\Peer;
 use Hilos\Cluster\Peer\DTO\PeerNodeEntry;
 use Hilos\Cluster\Peer\DTO\PeerTopicChangeDTO;
 use Hilos\Cluster\Peer\DTO\PeerTopicSnapshotDTO;
+use Hilos\Cluster\Peer\Topic\MembershipBrowserEntrance;
 use Hilos\Cluster\Peer\Topic\MembershipChange;
 use Hilos\Cluster\Peer\Topic\MembershipLeadershipClaim;
 use Hilos\Cluster\Peer\Topic\MembershipLeaving;
@@ -36,11 +37,11 @@ final class PeerTestMembership
 
     /**
      * @param int $version Version assigned by the simulated peer
-     * @param PeerNodeEntry|MembershipLeadershipClaim|MembershipLeaving|MembershipPlacement $value Fact supplied by the topic owner
+     * @param PeerNodeEntry|MembershipLeadershipClaim|MembershipLeaving|MembershipPlacement|MembershipBrowserEntrance $value Fact of the owner
      * @return PeerTopicChangeDTO Numbered membership change
      */
     public static function change(
-        int $version, PeerNodeEntry|MembershipLeadershipClaim|MembershipLeaving|MembershipPlacement $value,
+        int $version, PeerNodeEntry|MembershipLeadershipClaim|MembershipLeaving|MembershipPlacement|MembershipBrowserEntrance $value,
     ): PeerTopicChangeDTO {
         return new PeerTopicChangeDTO(PeerTopicName::Membership, $version, new MembershipChange($value));
     }

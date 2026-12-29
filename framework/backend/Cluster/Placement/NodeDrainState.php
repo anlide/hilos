@@ -9,6 +9,7 @@ use Hilos\Constants\AgentConstants;
 use Hilos\Core\Agent\AgentRegistry;
 use Hilos\Core\Agent\Config\AgentPlacement;
 use Hilos\Core\Agent\Config\AgentScope;
+use Hilos\Hilos;
 use InvalidArgumentException;
 
 /**
@@ -73,6 +74,9 @@ final class NodeDrainState
      * Publishes the live local facts, retiring the record on a change of start, revision or mode.
      * Call this from the source's lifecycle, using its own facts even while all peers are absent.
      *
+     * The browser entrance of this node is closed exactly while a begun record lives, so retiring one opens
+     * the entrance again, after the record is gone. Without a begun record the entrance is not touched.
+     *
      * @param string $start Current local process start
      * @param NodePlacementModeState $mode Current confirmed local placement mode
      */
@@ -82,6 +86,7 @@ final class NodeDrainState
             return;
         }
 
+        $begun = $this->version !== self::ABSENT_VERSION;
         $this->start = $start;
         $this->mode = $mode;
         $this->version = self::ABSENT_VERSION;
@@ -94,6 +99,9 @@ final class NodeDrainState
         $this->entries = [];
         $this->positions = [];
         $this->movingPosition = null;
+        if ($begun) {
+            Hilos::$cluster?->browserEntrance()?->restore();
+        }
     }
 
     /**
@@ -117,8 +125,9 @@ final class NodeDrainState
 
         $snapshot = new NodeDrainSnapshot();
         $snapshot->append($this->entries);
+        // The record keeps no word about the browser entrance: the leader adds it from the membership.
         return $snapshot->report($nodeId, $start, $this->mode, $this->version, $this->status,
-            $this->nodeDuties, $sourceIsLeader ? $this->leaderDuties : []);
+            $this->nodeDuties, $sourceIsLeader ? $this->leaderDuties : [], null, null);
     }
 
     /**

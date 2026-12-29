@@ -24,6 +24,7 @@ use Hilos\Backup\BackupSchedule;
 use Hilos\Backup\Exception\BackupScheduleException;
 use Hilos\Cluster\AgentSignalMesh;
 use Hilos\Cluster\AgentSignalSink;
+use Hilos\Cluster\BrowserEntrance;
 use Hilos\Cluster\PlacementVerdictSink;
 use Hilos\Cluster\ClientMesh;
 use Hilos\Cluster\ClientSignalSink;
@@ -419,12 +420,14 @@ abstract class DaemonManager extends BaseManager implements
     RtSyncSink,
     RtReplicaInspector,
     DbSyncSink,
-    ClientSignalSink
+    ClientSignalSink,
+    BrowserEntrance
 {
     use TerminalPageRecoveryTrait;
     use DaemonGroupOperationsTrait;
     use PolicyPageRecoveryTrait;
     use PageHandoffTrait;
+    use BrowserEntranceTrait;
 
     /** Explicit opt-in to a project's atomic updateSubscriptions() override during retained dispatch. */
     protected const bool USE_SUBSCRIPTION_CALLBACK = false;
@@ -1916,6 +1919,7 @@ abstract class DaemonManager extends BaseManager implements
             || $this->hasRunnableSignalDispatch() || $this->hasRunnableRoleTick()
             || $this->hasRunnableProcessRoster() || $this->hasRunnableReportFrames() || $this->hasRunnableMeasurements()
             || $this->hasRunnableRtOwnership() || $this->hasRunnableReaderInterest() || $this->hasRunnableConnectionChanges()
+            || $this->hasEmptiedBrowserEntrance()
             || $this->hasRunnableSingletonStart() || $this->hasRunnableDeclarations()
             || $this->clusterNodesPublicationPending
             || $this->cronMinuteDue || $this->analyticsFlushDue || $this->clientReadSummaryDue || $this->masterHeartbeatDue
@@ -1993,6 +1997,7 @@ abstract class DaemonManager extends BaseManager implements
                 $this->shutdownTimer = null;
             },
             $this->detachReadinessEventLoop(...),
+            $this->detachBrowserEntranceEventLoop(...),
             $this->detachSignalDispatchEventLoop(...),
             $this->detachReHydrateEventLoop(...),
             $this->detachLeaderPageRecoveryEventLoop(...),
@@ -2200,6 +2205,11 @@ abstract class DaemonManager extends BaseManager implements
             // through the peers' copy of this index, so the closer that copy is to this tick,
             // the fewer answers go to a node that no longer holds the socket.
             $this->runMasterDuty($this->dispatchConnectionChanges(...), $this->detachConnectionChangesEventLoop(...));
+
+            // And say that a withdrawn entrance has emptied. Beside the diff rather than inside it:
+            // the diff sees keyed browsers only, and the last socket to go may be a handshake
+            // that never finished.
+            $this->nameEmptiedBrowserEntrance();
 
             // And offer what this node has just started owning to nodes already linked to it
             // (HIL-589).
@@ -3790,6 +3800,7 @@ abstract class DaemonManager extends BaseManager implements
     private function initiateShutdown(): void
     {
         $this->detachReadinessEventLoop();
+        $this->detachBrowserEntranceEventLoop();
         $this->detachCronEventLoop();
         // Planned graceful-leave: fire the broad work-stop directive locally so the
         // project can persist and stop its in-flight work before the node departs the
@@ -3839,28 +3850,6 @@ abstract class DaemonManager extends BaseManager implements
             }
         }
         $this->signalDispatcher?->beginShutdown();
-    }
-
-    /**
-     * Stop admitting browsers on a departing node.
-     *
-     * A tab dropped elsewhere reconnects within a second; accepting it here would read it
-     * again and hold departure to the timeout. Detach the listening socket before closing it,
-     * in the same order as {@see ClientSocketDetacher}.
-     */
-    private function closeBrowserEntrance(): void
-    {
-        $server = $this->findWebSocketServer();
-        if ($server === null || !$server->isRunning()) {
-            return;
-        }
-
-        $socket = $server->getSocket();
-        if ($socket !== null) {
-            $this->eventLoop->unregister($socket);
-        }
-
-        $server->stop();
     }
 
     /**
@@ -4008,6 +3997,8 @@ abstract class DaemonManager extends BaseManager implements
             // And the seam that lets a verifier in: the pass is decided on the 101, but the
             // freeze row it is decided against is the daemon's to write.
             $server->setProtectedModeAdmissionRecorder($this);
+            // And the port a drain closes and opens this master's browser entrance through.
+            $this->registerBrowserEntrance();
         }
 
         // The same shape once more, for the server that starts agents: an agent coming up has
@@ -6472,19 +6463,6 @@ abstract class DaemonManager extends BaseManager implements
             $deadline = min($deadline, $this->readinessWaitSince + $this->readinessTimeout);
         }
         $this->readinessTimer?->armAt($deadline);
-    }
-
-    /**
-     * Opens once and records the fact for any future leader heartbeat.
-     *
-     * @throws SocketException When opening the WebSocket server fails
-     */
-    private function openReadyWebSocket(): void
-    {
-        $this->startWebSocketServer();
-        $this->webSocketStarted = true;
-        $this->detachReadinessEventLoop();
-        Hilos::$cluster?->noteWebSocketOpen();
     }
 
     /**

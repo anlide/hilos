@@ -25,13 +25,16 @@ use Hilos\Cluster\Placement\NodePlacementModeState;
  * its changes. What the node states on its current session is kept beside it: a node that lost its
  * file states less than it once did, and a leader that remembers the later mode orders it back.
  *
+ * The state of the browser entrance is the node's own word too, and it holds only for the session that carried
+ * it: nothing of it is remembered once that session is over or the node announces its leave.
+ *
  * `start` tells one run of the node's master from another. It is taken from this master's own handshake
  * with the node, never from gossip, and holds while the node is online; `previousStart` is the run seen
  * before that one, and it outlives the session.
  *
- * Only a record read from the registry carries the placement mode and the starts: the records given to
- * {@see MembershipObserver::onNodeJoined()} and {@see MembershipObserver::onNodeLeft()} are built from
- * the identity alone, always say open at revision 0 and name no start.
+ * Only a record read from the registry carries the placement mode, the starts and the browser entrance: the records
+ * given to {@see MembershipObserver::onNodeJoined()} and {@see MembershipObserver::onNodeLeft()} are built from
+ * the identity alone, always say open at revision 0 and name neither a start nor an entrance.
  */
 final class ClusterNode
 {
@@ -52,6 +55,8 @@ final class ClusterNode
      * @param ?string $start Start the node's master named in its handshake with this one; null while the node is
      *                       offline or known only from gossip
      * @param ?string $previousStart Last other start of this node id this master saw first-hand, null before a second one
+     * @param ?BrowserEntranceState $browserEntrance State the node names for its browser entrance on its current session,
+     *                                               null for a node without an entrance and while its word is missing
      */
     private function __construct(
         public readonly string $nodeId,
@@ -67,11 +72,12 @@ final class ClusterNode
         public readonly ?NodePlacementMode $placementStatedMode,
         public readonly ?string $start = null,
         public readonly ?string $previousStart = null,
+        public readonly ?BrowserEntranceState $browserEntrance = null,
     ) {
     }
 
     /**
-     * Builds a node record from a resolved identity, with no word of the node about its placement mode.
+     * Builds a node record from a resolved identity, with no word of the node about its placement mode or browser entrance.
      *
      * @param NodeIdentity $identity Node identity
      * @param bool $online Whether the node is currently connected
@@ -102,8 +108,8 @@ final class ClusterNode
     /**
      * Returns a copy of this node marked offline as of the given time.
      *
-     * The mode, its revision and the previous start stay known; the statement and the current start go
-     * with the session that carried them.
+     * The mode, its revision and the previous start stay known; the statement, the current start and the browser
+     * entrance go with the session that carried them.
      *
      * @param float $lastSeen Microtime the node went offline
      * @return self Offline copy
@@ -128,7 +134,7 @@ final class ClusterNode
     }
 
     /**
-     * Returns a copy of this node with another placement mode, its identity, liveness and starts as they are.
+     * Returns a copy of this node with another placement mode, its identity, liveness, starts and browser entrance as they are.
      *
      * @param NodePlacementMode $mode Last known placement mode
      * @param int $revision Highest revision the node has stated
@@ -152,6 +158,7 @@ final class ClusterNode
             $stated?->mode,
             $this->start,
             $this->previousStart,
+            $this->browserEntrance,
         );
     }
 
@@ -178,6 +185,33 @@ final class ClusterNode
             $this->placementStatedMode,
             $start,
             $previousStart,
+            $this->browserEntrance,
+        );
+    }
+
+    /**
+     * Returns a copy of this node with another state of its browser entrance, everything else as it is.
+     *
+     * @param ?BrowserEntranceState $state State the node names on its current session, null for none
+     * @return self Copy with the browser entrance
+     */
+    public function withBrowserEntrance(?BrowserEntranceState $state): self
+    {
+        return new self(
+            $this->nodeId,
+            $this->name,
+            $this->role,
+            $this->capabilities,
+            $this->address,
+            $this->online,
+            $this->lastSeen,
+            $this->placementMode,
+            $this->placementRevision,
+            $this->placementStatedRevision,
+            $this->placementStatedMode,
+            $this->start,
+            $this->previousStart,
+            $state,
         );
     }
 

@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Hilos\Tests\Unit\Cluster\Peer;
 
 use Hilos\Cluster\Peer\DTO\PeerDTO;
+use Hilos\Cluster\BrowserEntranceState;
 use Hilos\Cluster\Peer\PeerAddress;
 use Hilos\Cluster\NodeIdentity;
 use Hilos\Cluster\ClusterNode;
@@ -48,6 +49,7 @@ use Hilos\Cluster\Peer\Topic\HostedAgentFailureKey;
 use Hilos\Cluster\Peer\Topic\HostedAgentRemoval;
 use Hilos\Cluster\Peer\Topic\HostedAgentsChange;
 use Hilos\Cluster\Peer\Topic\HostedAgentsPicture;
+use Hilos\Cluster\Peer\Topic\MembershipBrowserEntrance;
 use Hilos\Cluster\Peer\Topic\MembershipChange;
 use Hilos\Cluster\Peer\Topic\MembershipLeadershipClaim;
 use Hilos\Cluster\Peer\Topic\MembershipLeaving;
@@ -199,7 +201,8 @@ final class PeerTopicDTOTest extends TestCase
     {
         $node = new PeerNodeEntry('b', 'Bee', NodeRole::Slave, [], null);
         $placement = new MembershipPlacement(NodePlacementMode::Blocked, 3);
-        $picture = new MembershipPicture([$node], new MembershipLeadershipClaim(0, false), new MembershipLeaving(null), $placement);
+        $entrance = new MembershipBrowserEntrance(BrowserEntranceState::Open);
+        $picture = new MembershipPicture([$node], new MembershipLeadershipClaim(0, false), new MembershipLeaving(null), $placement, $entrance);
         $frame = new PeerTopicSnapshotDTO(PeerTopicName::Membership, 9, $picture);
         $wire = json_decode($frame->toJson(), true, flags: JSON_THROW_ON_ERROR);
         self::assertSame([
@@ -211,16 +214,23 @@ final class PeerTopicDTOTest extends TestCase
                 'leadership' => ['term' => 0, 'leads' => false],
                 'leaving' => ['successor' => null],
                 'placement' => ['mode' => 'blocked', 'revision' => 3],
+                'browserEntrance' => ['state' => 'open'],
             ],
         ], $wire);
         self::assertEquals($frame, PeerDTO::fromWire($frame->toJson()));
     }
 
-    public function testSlaveSnapshotCanHaveNeitherLeadershipNorDeparture(): void
+    public function testSlaveSnapshotCanHaveNeitherLeadershipNorDepartureNorBrowserEntrance(): void
     {
         $frame = new PeerTopicSnapshotDTO(PeerTopicName::Membership, 1, new MembershipPicture([], null, null, PeerTestMembership::open()));
         self::assertSame(
-            ['nodes' => [], 'leadership' => null, 'leaving' => null, 'placement' => ['mode' => 'open', 'revision' => 0]],
+            [
+                'nodes' => [],
+                'leadership' => null,
+                'leaving' => null,
+                'placement' => ['mode' => 'open', 'revision' => 0],
+                'browserEntrance' => null,
+            ],
             $frame->toArray()['picture'],
         );
         self::assertEquals($frame, PeerDTO::fromWire($frame->toJson()));
@@ -241,6 +251,22 @@ final class PeerTopicDTOTest extends TestCase
         yield 'placement never changed' => [
             new MembershipChange(new MembershipPlacement(NodePlacementMode::Open, 0)),
             ['kind' => 'placement', 'mode' => 'open', 'revision' => 0],
+        ];
+        yield 'browser entrance before readiness' => [
+            new MembershipChange(new MembershipBrowserEntrance(BrowserEntranceState::Starting)),
+            ['kind' => 'browser_entrance', 'state' => 'starting'],
+        ];
+        yield 'browser entrance open' => [
+            new MembershipChange(new MembershipBrowserEntrance(BrowserEntranceState::Open)),
+            ['kind' => 'browser_entrance', 'state' => 'open'],
+        ];
+        yield 'browser entrance withdrawn with browsers left' => [
+            new MembershipChange(new MembershipBrowserEntrance(BrowserEntranceState::Leaving)),
+            ['kind' => 'browser_entrance', 'state' => 'leaving'],
+        ];
+        yield 'browser entrance withdrawn' => [
+            new MembershipChange(new MembershipBrowserEntrance(BrowserEntranceState::Closed)),
+            ['kind' => 'browser_entrance', 'state' => 'closed'],
         ];
     }
 
@@ -936,7 +962,9 @@ final class PeerTopicDTOTest extends TestCase
         $this->expectException(PeerTransportException::class);
         PeerDTO::fromWire(json_encode([
             'type' => PeerTopicSnapshotDTO::MESSAGE_TYPE, 'topic' => $topic, 'version' => $version,
-            'picture' => ['nodes' => [], 'leadership' => null, 'leaving' => null, 'placement' => ['mode' => 'open', 'revision' => 0]],
+            'picture' => [
+                'nodes' => [], 'leadership' => null, 'leaving' => null, 'placement' => ['mode' => 'open', 'revision' => 0], 'browserEntrance' => null,
+            ],
         ], JSON_THROW_ON_ERROR));
     }
 
@@ -950,6 +978,9 @@ final class PeerTopicDTOTest extends TestCase
     #[TestWith(['membership', 2, ['kind' => 'placement', 'mode' => 'blocked']])]
     #[TestWith(['membership', 2, ['kind' => 'placement', 'mode' => 'blocked', 'revision' => '1']])]
     #[TestWith(['membership', 2, ['kind' => 'placement', 'mode' => 'blocked', 'revision' => -1]])]
+    #[TestWith(['membership', 2, ['kind' => 'browser_entrance']])]
+    #[TestWith(['membership', 2, ['kind' => 'browser_entrance', 'state' => null]])]
+    #[TestWith(['membership', 2, ['kind' => 'browser_entrance', 'state' => 'blocked']])]
     public function testChangeRequiresAKnownTopicVersionAndTypedFact(string $topic, int $version, array $change): void
     {
         $this->expectException(PeerTransportException::class);
@@ -958,16 +989,33 @@ final class PeerTopicDTOTest extends TestCase
         ], JSON_THROW_ON_ERROR));
     }
 
-    #[TestWith([['nodes' => ['b'], 'leadership' => null, 'leaving' => null, 'placement' => ['mode' => 'open', 'revision' => 0]]])]
-    #[TestWith([['nodes' => [], 'leadership' => ['term' => 0, 'leads' => 0], 'leaving' => null, 'placement' => ['mode' => 'open', 'revision' => 0]]])]
-    #[TestWith([['nodes' => [], 'leadership' => null, 'placement' => ['mode' => 'open', 'revision' => 0]]])]
-    #[TestWith([['nodes' => [], 'leadership' => null, 'leaving' => null]])]
-    #[TestWith([['nodes' => [], 'leadership' => null, 'leaving' => null, 'placement' => null]])]
-    #[TestWith([['nodes' => [], 'leadership' => null, 'leaving' => null, 'placement' => ['mode' => 'closed', 'revision' => 0]]])]
-    #[TestWith([['nodes' => [], 'leadership' => null, 'leaving' => null, 'placement' => ['mode' => true, 'revision' => 0]]])]
-    #[TestWith([['nodes' => [], 'leadership' => null, 'leaving' => null, 'placement' => ['mode' => 'open']]])]
-    #[TestWith([['nodes' => [], 'leadership' => null, 'leaving' => null, 'placement' => ['mode' => 'open', 'revision' => '0']]])]
-    #[TestWith([['nodes' => [], 'leadership' => null, 'leaving' => null, 'placement' => ['mode' => 'open', 'revision' => -1]]])]
+    /**
+     * Each picture is whole but for the one fact its case names.
+     *
+     * @return iterable<string, array{array<string, mixed>}>
+     */
+    public static function incompletePictures(): iterable
+    {
+        $whole = [
+            'nodes' => [], 'leadership' => null, 'leaving' => null, 'placement' => ['mode' => 'open', 'revision' => 0], 'browserEntrance' => null,
+        ];
+        yield 'node that is no entry' => [['nodes' => ['b']] + $whole];
+        yield 'leadership flag as a number' => [['leadership' => ['term' => 0, 'leads' => 0]] + $whole];
+        yield 'no word of a departure' => [array_diff_key($whole, ['leaving' => true])];
+        yield 'no placement' => [array_diff_key($whole, ['placement' => true])];
+        yield 'empty placement' => [['placement' => null] + $whole];
+        yield 'unknown placement mode' => [['placement' => ['mode' => 'closed', 'revision' => 0]] + $whole];
+        yield 'placement mode as a flag' => [['placement' => ['mode' => true, 'revision' => 0]] + $whole];
+        yield 'placement without a revision' => [['placement' => ['mode' => 'open']] + $whole];
+        yield 'placement revision as a string' => [['placement' => ['mode' => 'open', 'revision' => '0']] + $whole];
+        yield 'negative placement revision' => [['placement' => ['mode' => 'open', 'revision' => -1]] + $whole];
+        yield 'no word of a browser entrance' => [array_diff_key($whole, ['browserEntrance' => true])];
+        yield 'browser entrance as a bare state' => [['browserEntrance' => 'open'] + $whole];
+        yield 'browser entrance without a state' => [['browserEntrance' => []] + $whole];
+        yield 'unknown browser entrance state' => [['browserEntrance' => ['state' => 'blocked']] + $whole];
+    }
+
+    #[DataProvider('incompletePictures')]
     public function testIncompletePictureIsRefusedAsAWhole(array $picture): void
     {
         $this->expectException(PeerTransportException::class);
