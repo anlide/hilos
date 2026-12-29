@@ -21,7 +21,7 @@ catalog](../../../framework/backend/Database/Pages/HilosPageCatalog.php#L721)
 describe admin pages. The daemon mounts the routes declared by registered
 agents through its [shared route registration](../../../framework/backend/Core/Daemon/DaemonManager.php#L1597)
 and marks declared [`MCP_HTTP_ROUTES`](../../../framework/backend/Core/Daemon/DaemonManager.php#L1607).
-The [shop backend](../../../demo/ecommerce-shop/backend/Hilos.php#L563) registers
+The [shop backend](../../../demo/ecommerce-shop/backend/Hilos.php#L571) registers
 the Site pair for `POST /mcp`. Proxy access is a
 [separate check](#1-what-is-at-this-product-link).
 
@@ -116,7 +116,7 @@ it as an MCP route. See the [fixture facade](../../../framework/tests/Fixtures/M
 and [`SiteMcpTopologyTest`](../../../framework/tests/Unit/Mcp/SiteMcpTopologyTest.php).
 The shop's [worker](../../../demo/ecommerce-shop/backend/Agents/Hilos/SiteMcpAgent.php)
 and [daemon](../../../demo/ecommerce-shop/backend/Core/Agent/Daemon/Hilos/SiteMcpAgentDaemon.php)
-inherit these declarations. The [shop topology test](../../../demo/ecommerce-shop/tests/Unit/EcommerceShopTopologyRegistryTest.php#L863)
+inherit these declarations. The [shop topology test](../../../demo/ecommerce-shop/tests/Unit/EcommerceShopTopologyRegistryTest.php#L881)
 checks the leader placement, POST route, MCP marker, three headers and typed reply route.
 
 For guest rights with a browser cookie in either exchange, see the
@@ -916,7 +916,7 @@ costs 9500 kopecks, or 95 ₴ ([100 kopecks per hryvnia](../../../demo/ecommerce
 [`ProductReading::atAddress()`](../../../demo/ecommerce-shop/backend/ShopFront/ProductReading.php#L53)
 looks up the exact current slug before consulting history. See the [page's
 move and card test](../../../demo/ecommerce-shop/tests/Integration/ProductPageTest.php#L1588)
-and the [old link after a rename](../../../demo/ecommerce-shop/tests/e2e/tests/shop-front-live.spec.ts#L345).
+and the [old link after a rename](../../../demo/ecommerce-shop/tests/e2e/tests/shop-front-live.spec.ts#L395).
 
 1. Check that the shop connects `POST /mcp` and offers the guest a frequent
    operation to open `/product/clay-pot-12-cm` directly by URL at each
@@ -927,9 +927,9 @@ and the [old link after a rename](../../../demo/ecommerce-shop/tests/e2e/tests/s
    sends it to the selected HTTP node and returns 421 when no node is selected.
    [`ShopMcpProxyTest`](../../../demo/ecommerce-shop/tests/Unit/ShopMcpProxyTest.php)
    checks these three routes.
-2. The shop [declares](../../../demo/ecommerce-shop/backend/Hilos.php#L321)
+2. The shop [declares](../../../demo/ecommerce-shop/backend/Hilos.php#L324)
    `shop_open_product` as a direct Site guest read with one required string, `url`.
-   The [catalog test](../../../demo/ecommerce-shop/tests/Unit/EcommerceShopTopologyRegistryTest.php#L810)
+   The [catalog test](../../../demo/ecommerce-shop/tests/Unit/EcommerceShopTopologyRegistryTest.php#L828)
    finds it after the four services in `tools/list` and by title in `find_operation`.
    Both [call forms](#tool-message-forms) accept the same link. For example, the
    `tools/call` parameters for the clay pot are
@@ -980,19 +980,19 @@ starts each sum at zero. The [warehouse rows](../../../demo/ecommerce-shop/backe
 give the clay pot 3 units and the [sand ceramic pot](../../../demo/ecommerce-shop/backend/Database/Migration/Seed/001_hilos_flowers.sql#L181)
 30 + 12 = 42. The [next reading](../../../demo/ecommerce-shop/tests/Integration/ProductAgentReadingTest.php#L166)
 picks up edits. On its [own product](../../../demo/ecommerce-shop/tests/e2e/tests/shop-front-live.spec.ts#L70),
-the browser test [sets three units](../../../demo/ecommerce-shop/tests/e2e/tests/shop-front-live.spec.ts#L294)
-and [checks the return to zero without reloading](../../../demo/ecommerce-shop/tests/e2e/tests/shop-front-live.spec.ts#L312).
+the browser test [sets three units](../../../demo/ecommerce-shop/tests/e2e/tests/shop-front-live.spec.ts#L343)
+and [checks the return to zero without reloading](../../../demo/ecommerce-shop/tests/e2e/tests/shop-front-live.spec.ts#L361).
 
 1. As a guest, search with `find_operation` for `остаток` (“stock”) and
    expect a description of the stock operation, absent from the frequent
    set. The [catalog example](#tool-catalog) shows this shape with an example
-   declaration. The shop [declares](../../../demo/ecommerce-shop/backend/Hilos.php#L342)
+   declaration. The shop [declares](../../../demo/ecommerce-shop/backend/Hilos.php#L343)
    `shop_check_availability` as a Site guest read with `direct: false` and one
-   required string, `url`. The [catalog test](../../../demo/ecommerce-shop/tests/Unit/EcommerceShopTopologyRegistryTest.php#L810)
+   required string, `url`. The [catalog test](../../../demo/ecommerce-shop/tests/Unit/EcommerceShopTopologyRegistryTest.php#L828)
    gets it as the only match for this word and does not see it in `tools/list`.
 2. An empty query gives a successful `{"operations":[]}` through both HTTP
    exchanges. The catalog also returns that object when no operation matches.
-   [HTTP](../../../framework/tests/Unit/Socket/SiteMcpHttpEntryTest.php#L196),
+   [HTTP](../../../framework/tests/Unit/Socket/SiteMcpHttpEntryTest.php#L198),
    [catalog](../../../framework/tests/Unit/Mcp/McpToolCatalogTest.php)
 3. [Admission](#admission) checks current access, level and arguments on every
    run of a target. For the stock operation the [shop
@@ -1004,10 +1004,10 @@ and [checks the return to zero without reloading](../../../demo/ecommerce-shop/t
 4. The [stock test](../../../demo/ecommerce-shop/tests/Integration/ShopCheckAvailabilityTest.php#L52)
    gives 42 for 30 + 12 units in two warehouses and 0 on the next call once
    their rows are gone, at the former and the current address of its own product.
-   The browser test [finds the operation](../../../demo/ecommerce-shop/tests/e2e/tests/shop-front-live.spec.ts#L229)
+   The browser test [finds the operation](../../../demo/ecommerce-shop/tests/e2e/tests/shop-front-live.spec.ts#L285)
    by `остаток` and takes its name from the answer. After the administrator
-   [sets three units](../../../demo/ecommerce-shop/tests/e2e/tests/shop-front-live.spec.ts#L294)
-   of the temporary product and [returns them to zero](../../../demo/ecommerce-shop/tests/e2e/tests/shop-front-live.spec.ts#L312),
+   [sets three units](../../../demo/ecommerce-shop/tests/e2e/tests/shop-front-live.spec.ts#L343)
+   of the temporary product and [returns them to zero](../../../demo/ecommerce-shop/tests/e2e/tests/shop-front-live.spec.ts#L361),
    one fresh `run_read` each time gives 3 and then 0 for the same URL,
    without a new search or reconnecting. The shared clay pot is only read: the
    [guest e2e](../../../demo/ecommerce-shop/tests/e2e/tests/shop-front.spec.ts#L219)
@@ -1029,7 +1029,7 @@ and [checks the return to zero without reloading](../../../demo/ecommerce-shop/t
 
 [`ProductAvailability::of()`](../../../demo/ecommerce-shop/backend/Constants/ProductAvailability.php#L41)
 distinguishes stock at zero from a unique piece without a warehouse.
-[`ProductPage::requireReading()`](../../../demo/ecommerce-shop/backend/Pages/ProductPage.php#L326)
+[`ProductPage::requireReading()`](../../../demo/ecommerce-shop/backend/Pages/ProductPage.php#L325)
 rejects a missing or unplaced product before considering a move. Compare
 the [same page refusal](../../../demo/ecommerce-shop/tests/Integration/ProductPageTest.php#L1616)
 with [first placement](../../../demo/ecommerce-shop/tests/Integration/ProductAgentReadingTest.php#L248).
@@ -1103,14 +1103,14 @@ The page subscription's 404 defines no MCP error code.
    [record stays as it was](../../../framework/tests/Integration/McpAdmissionIntegrationTest.php#L260).
    On the delivery path Site sends nothing for a refused call. Handed to the executor
    past that check, the same call is refused there too, with
-   [no operation performed and the same row](../../../framework/tests/Integration/McpOperationDeliveryIntegrationTest.php#L167).
-3. The delivery test compares the row and [the whole journal](../../../framework/tests/Integration/McpOperationDeliveryIntegrationTest.php#L167)
+   [no operation performed and the same row](../../../framework/tests/Integration/McpOperationDeliveryIntegrationTest.php#L164).
+3. The delivery test compares the row and [the whole journal](../../../framework/tests/Integration/McpOperationDeliveryIntegrationTest.php#L164)
    before and after each of its refusals. A refusal adds neither a row nor a
    [change receipt](#the-change-receipt), not even an empty one.
-4. Each refused call is [one fact](../../../framework/tests/Unit/Mcp/SiteMcpAnalyticsTest.php#L260)
+4. Each refused call is [one fact](../../../framework/tests/Unit/Mcp/SiteMcpAnalyticsTest.php#L262)
    with the outcome of the refusal. It names an operation only when the site offers it, and
    no person for a guest. The same call handed to the executor past Site
-   [adds none](../../../framework/tests/Integration/McpOperationDeliveryIntegrationTest.php#L167).
+   [adds none](../../../framework/tests/Integration/McpOperationDeliveryIntegrationTest.php#L164).
 
 ### 5. Who Changed And Then Deleted The Test Row?
 
@@ -1152,11 +1152,12 @@ This chapter covers HIL-2681 requirements 1–8, 15 and 16. The HTTP fixture
 covers the registered route, operation delivery and the reply in one PHP
 process, with database effects observed inside the
 [rollback scope](../testing/integration-tests.md#what-the-test-proves) and
-facts observed at the collector's receiver. The following claims need separate
-evidence.
+facts observed at the collector's receiver. Official client compatibility is
+checked in the [live shop e2e scenario](../../../demo/ecommerce-shop/tests/e2e/tests/shop-front-live.spec.ts#L254)
+using `@modelcontextprotocol/client` `2.6.0` pinned to revision `2026-07-28`
+through `server/discover` against `POST /mcp` (for that client and revision
+only). The following claims need separate evidence.
 
-- Client compatibility requires a live exchange recording the client,
-  its version, the protocol revision and the result (not in the code yet — HIL-2734).
 - Verify the shop reads and correlated replies across nodes on the shop
   cluster (not in the code yet — HIL-2735).
 - Check endpoint availability and a guest read after updating an existing
@@ -1166,6 +1167,55 @@ Personal keys (HIL-2682), visits, subscriptions and `wait_for_change`
 (HIL-2683), product search (HIL-246) and general roles (HIL-306) are outside
 this phase. So are administration, browser sign-in, widget presentation, the cart,
 Tasks, CLI, sampling and product Skills.
+
+### Coverage Map
+
+The five checks above walk each question end to end; this table maps each
+covered case to the suite that owns it and the regression it catches.
+
+| Case | File and test | What it catches |
+|---|---|---|
+| HTTP entry, `Host` 421 / `Origin` 403 check, 2026/2025 framing, GET 405, cookie isolation | [`SiteMcpHttpEntryTest`](../../../framework/tests/Unit/Socket/SiteMcpHttpEntryTest.php#L113) (`testDiscoveryIsAnsweredOverTheConnectionItCameIn`, `testTheLegacyExchangeRunsOverOneConnection`, `testTheToolListAndEmptySearchTravelOverHttp`, `testBrowserCookiesDoNotSignInAnMcpCaller`, `testAClientStillSetUpForTheFormerDomainIsRefusedAndTheAgentIsNotAsked`, `testAGetForAnEventStreamIsRefusedAndTheAgentIsNotAsked`), [`HttpRouterMcpAddressTest`](../../../framework/tests/Unit/HttpRouterMcpAddressTest.php#L105) (`testARequestToAHostOutsideTheListIsMisdirected`, `testAPageOnADomainOutsideTheListIsForbidden`) | Broken `server/discover` or 2025 handshake, wrong `Host` allowed past 421, foreign `Origin` allowed past 403, GET SSE accepted, or a browser cookie signing in an MCP caller |
+| Service operations, schemas, access filtering and Unicode search | [`McpToolCatalogTest`](../../../framework/tests/Unit/Mcp/McpToolCatalogTest.php#L23) (`testTheServiceOperationsFollowTheActiveOrNamedFacade`, `testBothResultsUseTheSameInputSchemaInDeclarationOrder`, `testBothResultsFollowTheAddressAndCurrentRights`, `testSearchMatchesEveryUnicodeWordAcrossThePublicTextFields`) | Drift between `tools/list` and `find_operation`, schema order or rights leak, or broken non-ASCII search (such as `остаток`) |
+| Outer RPC validation, runner refusal order, revision correlation and technical errors | [`SiteMcpToolsHttpTest`](../../../framework/tests/Unit/Mcp/SiteMcpToolsHttpTest.php#L91) (`testTheCursorAndOuterCallShapeAreCheckedBeforeObservation`, `testTheExternalNameAndRunnerTargetHaveDifferentRefusals`, `testPrematureRunnerRefusalsAreAttributedOnlyToKnownSiteTargets`, `testRunnerChecksTargetLevelBeforeItsNumberedParameterName`, `testGuestAccessIsCheckedOnTheTargetBeforeItsLevelAndParameters`, `testReversedRepliesKeepBothRevisionsAndEndOnce`, `testDeliveryAndPackingFailuresAnswerOnceWithTheirTechnicalStatus`) | Wrong refusal order on runners, misattributed unknown targets, mixed-up out-of-order replies across revisions, or double responses on delivery/packing failure |
+| Full HTTP read, write, refusal and post-write failure over both revisions | [`SiteMcpToolsIntegrationTest`](../../../framework/tests/Integration/SiteMcpToolsIntegrationTest.php#L76) (`testGuestListsSearchesAndReadsWithAndWithoutABrowserCookie`, `testTrustedPersonChangesDirectlyThenChangesAndDeletesThroughRunners`, `testHttpDistinguishesAdmissionRefusalsFromAMissingRecordAtTheOwner`, `testFailureAfterAWriteReturnsUnknownAndDoesNotRunAgain`) | Dual JSON/text mismatch, cookie changing guest access, write/delete not journaling under an `mcp` receipt, refusal touching storage, or retry after post-write `unknown` |
+| Admission rules and executor `not_found` | [`McpAdmissionIntegrationTest`](../../../framework/tests/Integration/McpAdmissionIntegrationTest.php#L36) (`testAGuestSeesFindAndCountAndIsAskedToSignInToChange`, `testAPersonSeesTheSiteOperationsAndChangesTheRecordByADirectCall`, `testADeleteCalledByItsOwnNameIsAnsweredWrongLevelAndRunsAtTheDeleteLevel`, `testAChangeRunAtTheReadLevelIsAnsweredWrongLevel`, `testAMistypedParameterNameIsAnsweredInvalidParameters`, `testAnIdWrittenAsTextIsAnsweredInvalidParameters`, `testOnlyAnAdministratorInspectsTheRecordAndOnlyInTheAdmin`, `testARightWithdrawnAfterTheListWasShownRefusesTheNextCallOfTheSameCaller`, `testAnAdmittedCallForARecordThatIsNotThereIsAnsweredNotFoundByTheExecutor`) | Stale cached rights after revocation, wrong `sign_in_required` / `forbidden` / `wrong_level` / `invalid_parameters`, or executor failing to return `not_found` |
+| Site-to-executor delivery, double-check at executor and change receipts | [`McpOperationDeliveryIntegrationTest`](../../../framework/tests/Integration/McpOperationDeliveryIntegrationTest.php#L81) (`testAPersonChangesTheRecordByADirectCallAndDeletesItThroughTheRunner`, `testAnotherPersonChangesTheRecordThroughTheRunnerAndTheReadsAroundItLeaveNoTrace`, `testARefusedCallIsNeverPerformedAndTheRecordStands`, `testAFailureAfterTheWriteIsAnsweredUnknownAndTheWriteIsNotRepeated`, `testACallThatCarriesItsReceiptIsPerformedUnderThatOne`) | Executor running a call bypassed past Site, reads opening journal receipts, or an existing receipt being replaced |
+| Analytics call facts, attribution and failure isolation | [`SiteMcpAnalyticsTest`](../../../framework/tests/Unit/Mcp/SiteMcpAnalyticsTest.php#L102), [`McpCallObservationTest`](../../../framework/tests/Unit/Mcp/McpCallObservationTest.php#L63), [`SiteMcpDeliveryTest`](../../../framework/tests/Unit/Mcp/SiteMcpDeliveryTest.php#L566) (`testACallEndsOnceWithItsUsualAnswerWhenAnalyticsFails`) | Search merged with target call, non-call RPCs emitted, request arguments overriding `visitId`, wrong server-side `userId` attribution, refusal collapsed into `error`, or analytics failure breaking or duplicating the MCP reply |
+| Isolated write-fixture journaling and rollback teardown | [`McpWriteFixtureIntegrationTest`](../../../framework/tests/Integration/McpWriteFixtureIntegrationTest.php#L20), [`McpWriteFixtureLifecycleIntegrationTest`](../../../framework/tests/Integration/McpWriteFixtureLifecycleIntegrationTest.php#L28) | Test fixture leaking rows, journal entries or receipts across consecutive or failing runs |
+| Shop proxy routes and topology registration | [`ShopMcpProxyTest`](../../../demo/ecommerce-shop/tests/Unit/ShopMcpProxyTest.php#L14), [`EcommerceShopTopologyRegistryTest`](../../../demo/ecommerce-shop/tests/Unit/EcommerceShopTopologyRegistryTest.php#L828) (`testSiteMcpCatalogOffersTheProductReadsToGuests`, `testSiteMcpServerRoutes`) | Vite or ordinary/cluster nginx misrouting `/mcp`, wrong short list or hidden `shop_check_availability`, or broken Site agent route/header registration |
+| Shop product card read, renames, unplaced visibility and invalid links | [`ShopOpenProductTest`](../../../demo/ecommerce-shop/tests/Integration/ShopOpenProductTest.php#L27) (`testDirectAndRunReadOpenTheSameZeroStockProductWithoutChangingIt`, `testBothAddressesReturnTheCurrentCardAfterEachRename`, `testAnUnplacedPieceLooksMissingUntilPlaced`, `testInvalidLinksAndArgumentsAreRefusedAsInvalidParameters`) | Zero-stock product hidden, former slug not returning current card/URL, unplaced piece leaked before placement, or bad URL accepted |
+| Shop stock sum, zero vs unplaced vs free unique piece, no writes/receipts | [`ShopCheckAvailabilityTest`](../../../demo/ecommerce-shop/tests/Integration/ShopCheckAvailabilityTest.php#L52) (`testStockIsSummedOverWarehousesAndReadAfreshAtBothAddresses`, `testAnUnplacedPieceLooksMissingUntilPlaced`, `testMistakenCallsAreRefusedWithTheirOutcome`, `testAGuestFindsTheOperationAndReadsFourLinksThroughTheSiteServer`) | Wrong multi-warehouse sum, stale reading after edit, unplaced piece distinguished from unknown link, wrong-level call accepted, or read opening a journal receipt |
+| Shop fixture delete accuracy and picture cleanup | [`AdminProductsPageTest`](../../../demo/ecommerce-shop/tests/Integration/AdminProductsPageTest.php#L492) (`testFixtureCleanupIsExactAndRepeatable`), [`ProductPictureFilesTest`](../../../demo/ecommerce-shop/tests/Integration/ProductPictureFilesTest.php#L283) (`testFixtureCleanupRemovesItsPictureAfterTheCommit`) | Fixture delete removing the wrong addresses, failing on repeat, or leaving an orphan published picture |
+| Direct HTTP e2e storefront examples and hidden-piece refusal | [`shop-front.spec.ts`](../../../demo/ecommerce-shop/tests/e2e/tests/shop-front.spec.ts#L184) (`Site MCP opens a guest product link and tells how many are left without adding a viewer`), [`admin-products.spec.ts`](../../../demo/ecommerce-shop/tests/e2e/tests/admin-products.spec.ts#L223) via [`createShopMcpClient`](../../../demo/ecommerce-shop/tests/e2e/helpers/shopMcp.ts#L102) | Storefront card/MCP mismatch, MCP read incrementing live viewer count, wrong seeded sums (`3`, `42`, `0`, `free`), or unplaced piece answering differently from unknown link through nginx |
+| Official SDK guest exchange, live `3 → 0` stock change and fixture teardown | [`shop-front-live.spec.ts`](../../../demo/ecommerce-shop/tests/e2e/tests/shop-front-live.spec.ts#L70) (`a guest sees live price, stock, and address changes on a product`), [`createLiveShopMcpClient`](../../../demo/ecommerce-shop/tests/e2e/helpers/shopMcp.ts#L185), [`standMcpFetch.mjs`](../../../framework/frontend/scripts/standMcpFetch.mjs#L58) | Official `@modelcontextprotocol/client` `2.6.0` failing `2026-07-28` `server/discover`, extra requests or `Authorization`/`Cookie` headers, stale stock on `3 → 0`, or fixture not deleted under the renamed name on success (teardown also closes the client and guest context and restores unfinished stock if a run fails) |
+
+### Repeating The Official Client Exchange
+
+Run the live storefront e2e spec from `demo/ecommerce-shop` against a clean
+local test stand:
+
+```sh
+composer run test:e2e-full -- tests/shop-front-live.spec.ts
+```
+
+The first test in [`shop-front-live.spec.ts`](../../../demo/ecommerce-shop/tests/e2e/tests/shop-front-live.spec.ts#L70)
+connects [`@modelcontextprotocol/client`](../../../demo/ecommerce-shop/tests/e2e/helpers/shopMcp.ts#L185)
+`2.6.0` over `StreamableHTTPClientTransport` through
+[`createStandMcpFetch`](../../../framework/frontend/scripts/standMcpFetch.mjs#L71)
+to the stand's primary `POST /mcp` (no `Authorization` or `Cookie` header,
+`maxRedirects: 0`, `maxRetries: 0`), pins revision `2026-07-28`, and runs six
+HTTP 200 JSON-RPC exchanges (`resultType: "complete"` on the wire):
+`server/discover` → `tools/list` → `shop_open_product` (checked against the
+open storefront card and its absolute URL) → `find_operation({ query: "остаток" })`
+(resolving `shop_check_availability`, absent from `tools/list`) → `run_read`
+at `3` units → `run_read` at `0` units. Teardown closes the SDK client and
+guest context, restores any unfinished stock write to `0`, and deletes the
+fixture under both names (confirming `deleted: true` for the renamed name and
+`deleted: false` for the original name once the rename step completes). This
+check proves the guest path only for `@modelcontextprotocol/client` `2.6.0` on
+revision `2026-07-28`; it does not certify other MCP clients or package
+versions.
 
 Before changing routes, signals, DTOs or persisted or runtime data shapes,
 follow the [contract approval gate](../../../agents.md#contract-approval-gate-hard-stop).

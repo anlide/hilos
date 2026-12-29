@@ -11,7 +11,7 @@ import {
   withStockPage,
 } from '../helpers/catalogProducts.js'
 import { bindGuestCartItem } from '../helpers/guestCart.js'
-import { createShopMcpClient } from '../helpers/shopMcp.js'
+import { createLiveShopMcpClient } from '../helpers/shopMcp.js'
 import { moneyFieldLabel } from '../../../frontend/src/money/money.js'
 import {
   PAGE_ADMIN_PRODUCT,
@@ -87,11 +87,13 @@ test('a guest sees live price, stock, and address changes on a product', async (
   const stockUnits = '3'
   let stockWrite: { path: string; since: number } | undefined
   let pendingStockPath: string | undefined
+  let renamed = false
 
   cleanup.defer(() => delivery.stop())
   cleanup.defer(async () => {
+    let reply: Record<string, unknown>
     try {
-      await command(deleteProductCommand, { name })
+      reply = await command(deleteProductCommand, { name })
     } catch (error) {
       if (
         pendingStockPath === undefined ||
@@ -103,28 +105,47 @@ test('a guest sees live price, stock, and address changes on a product', async (
 
       // The command wraps database failures. Confirm the late write that
       // now holds the stock foreign key before trying the deletion again.
-      const cleared = await withStockPage(
-        expect,
-        page,
-        pendingStockPath,
-        async (stockPage) => {
-          const written = warehouseRow(stockPage).getByRole('cell', {
-            name: stockUnits,
-            exact: true,
-          })
-          if (!(await written.isVisible())) return false
+      let retryReply: Record<string, unknown> | undefined
+      try {
+        const cleared = await withStockPage(
+          expect,
+          page,
+          pendingStockPath,
+          async (stockPage) => {
+            const written = warehouseRow(stockPage).getByRole('cell', {
+              name: stockUnits,
+              exact: true,
+            })
+            if (!(await written.isVisible())) return false
 
-          await setStock(expect, stockPage, '0')
+            await setStock(expect, stockPage, '0')
 
-          return true
-        },
-      )
-      if (!cleared) throw error
-
-      await command(deleteProductCommand, { name })
+            return true
+          },
+        )
+        if (cleared) {
+          retryReply = await command(deleteProductCommand, { name })
+        }
+      } catch (retryError) {
+        throw new AggregateError(
+          [error, retryError],
+          `${error.message}\nStock cleanup or delete retry failed: ${String(retryError)}`,
+          { cause: retryError },
+        )
+      }
+      if (retryReply === undefined) throw error
+      reply = retryReply
+    }
+    if (renamed) {
+      expect(reply).toEqual({ deleted: false })
     }
   })
-  cleanup.defer(() => command(deleteProductCommand, { name: renamedName }))
+  cleanup.defer(async () => {
+    const reply = await command(deleteProductCommand, { name: renamedName })
+    if (renamed) {
+      expect(reply).toEqual({ deleted: true })
+    }
+  })
   cleanup.defer(async () => {
     if (!stockWrite) return
     const { path, since } = stockWrite
@@ -223,11 +244,17 @@ test('a guest sees live price, stock, and address changes on a product', async (
       return path
     })
 
-  const mcp = createShopMcpClient(expect, request)
+  const mcp = createLiveShopMcpClient(expect, request, {
+    timeoutMs: test.info().timeout,
+  })
+  cleanup.defer(() => mcp.close())
   const productUrl = guest.url()
-  const stockOperation =
-    await test.step('find the stock operation that the short tool list leaves out', async () => {
-      expect(await mcp.listToolNames()).toEqual([
+
+  const { openedUrl, toolNames } =
+    await test.step('connect the official MCP client and read the opened product card', async () => {
+      await mcp.connect()
+      const listedTools = await mcp.listToolNames()
+      expect(listedTools).toEqual([
         'find_operation',
         'run_read',
         'run_change',
@@ -235,13 +262,34 @@ test('a guest sees live price, stock, and address changes on a product', async (
         'shop_open_product',
       ])
 
+      const opened = await mcp.callTool('shop_open_product', {
+        url: productUrl,
+      })
+      expect(opened).toEqual({
+        isError: false,
+        structuredContent: {
+          value: {
+            name,
+            kind: 'stock',
+            price: 41000,
+            description,
+            url: productUrl,
+          },
+        },
+      })
+      const { url } = opened.structuredContent.value as { url: string }
+      return { openedUrl: url, toolNames: listedTools }
+    })
+
+  const stockOperation =
+    await test.step('find the stock operation that the short tool list leaves out', async () => {
       const found = await mcp.callTool('find_operation', { query: 'остаток' })
       expect(found).toEqual({
         isError: false,
         structuredContent: {
           operations: [
             {
-              name: expect.any(String),
+              name: 'shop_check_availability',
               title: 'Check availability',
               description:
                 'Check current stock (остаток) by shop URL or /product/{slug}. ' +
@@ -261,11 +309,12 @@ test('a guest sees live price, stock, and address changes on a product', async (
       const [operation] = found.structuredContent.operations as [
         { name: string },
       ]
+      expect(toolNames).not.toContain(operation.name)
       return operation.name
     })
   // One call per change: a stale answer must fail here, not be waited out.
   const expectUnitsLeft = async (units: number) => {
-    expect(await mcp.runRead(stockOperation, { url: productUrl })).toEqual({
+    expect(await mcp.runRead(stockOperation, { url: openedUrl })).toEqual({
       isError: false,
       structuredContent: { value: { kind: 'stock', units } },
     })
@@ -340,6 +389,7 @@ test('a guest sees live price, stock, and address changes on a product', async (
     await expectPageReady(expect, guest)
     await expect(heading).toHaveText(renamedName)
     await expectDocumentUnchanged(expect, guest)
+    renamed = true
   })
 
   await test.step('opening the former product link in a new tab reaches its current address', async () => {
