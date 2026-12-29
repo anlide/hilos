@@ -494,7 +494,7 @@ class HttpClient extends AbstractClient implements HttpClientInterface
             : HttpConstants::CONNECTION_VALUE_CLOSE;
         $response[HttpConstants::RESPONSE_KEY_HEADERS] = $headers;
 
-        $this->queueWrite($this->buildResponse($response), replace: true);
+        $this->queueWrite($this->buildHttpResponse($response), replace: true);
         $this->closeWhenOutputDrained = !$persistent;
         $this->checkRetainedInputLimit();
     }
@@ -523,7 +523,7 @@ class HttpClient extends AbstractClient implements HttpClientInterface
         $this->readBuffer = '';
         $this->requestHead = null;
         $this->requestBodyLength = null;
-        $this->queueWrite($this->buildResponse([
+        $this->queueWrite($this->buildHttpResponse([
             HttpConstants::RESPONSE_KEY_STATUS => $status,
             HttpConstants::RESPONSE_KEY_HEADERS => [
                 HttpConstants::HEADER_CONTENT_TYPE => HttpConstants::CONTENT_TYPE_JSON,
@@ -603,34 +603,6 @@ class HttpClient extends AbstractClient implements HttpClientInterface
             HttpConstants::REQUEST_KEY_QUERY => $queryString,
             HttpConstants::REQUEST_KEY_QUERY_PARAMS => RequestQueryParams::fromQueryString($queryString),
         ];
-    }
-
-    /**
-     * Build raw HTTP response string from status, headers, and body.
-     *
-     * @param array{status?: int, headers?: array<string, string>, body?: string} $response Response data
-     * @return string Serialized HTTP response
-     */
-    private function buildResponse(array $response): string
-    {
-        $status = $response[HttpConstants::RESPONSE_KEY_STATUS] ?? HttpConstants::HTTP_OK;
-        $statusText = HttpConstants::HTTP_STATUS_TEXTS[$status]
-            ?? HttpConstants::HTTP_STATUS_TEXT_UNKNOWN;
-        $headers = $response[HttpConstants::RESPONSE_KEY_HEADERS] ?? [];
-        // external-boundary: "no body" and "an empty body" are one state — it is counted, then concatenated
-        $body = $response[HttpConstants::RESPONSE_KEY_BODY] ?? '';
-
-        $http = HttpConstants::HTTP_VERSION . " {$status} {$statusText}" . HttpConstants::HTTP_LINE_SEPARATOR;
-
-        $headers[HttpConstants::HEADER_CONTENT_LENGTH] = strlen($body);
-        foreach ($headers as $key => $value) {
-            $http .= "{$key}: {$value}" . HttpConstants::HTTP_LINE_SEPARATOR;
-        }
-
-        $http .= HttpConstants::HTTP_LINE_SEPARATOR;
-        $http .= $body;
-
-        return $http;
     }
 
     /**

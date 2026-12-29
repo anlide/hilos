@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Integration;
 
+use Hilos\Constants\EnvConstants;
 use Hilos\Constants\TimeConstants;
 use Hilos\Core\Analytics\AnalyticsActionActor;
 use Hilos\Core\Analytics\AnalyticsActionActorKind;
@@ -178,6 +179,7 @@ final class AnalyticsJournalLoaderIntegrationTest extends AnalyticsSchemaIntegra
     public function testReceivedArrivalsLoadOnTheLiveConnectionAfterTokenRotation(): void
     {
         $previousCollector = Hilos::$ac;
+        $previousOrigins = getenv(EnvConstants::HILOS_ORIGINS->name);
         $collector = new AnalyticsCollector();
         $client = WebSocketClientTestProbe::createSocketless();
         $firstArrival = $client::browserTextFrame(json_encode([
@@ -196,6 +198,7 @@ final class AnalyticsJournalLoaderIntegrationTest extends AnalyticsSchemaIntegra
         ], JSON_THROW_ON_ERROR));
 
         Hilos::$ac = $collector;
+        putenv(EnvConstants::HILOS_ORIGINS->name . '=https://app.example,https://app.example:8443');
         try {
             $before = (int)floor(microtime(true) * TimeConstants::MS_PER_SECOND);
             $client->feedBrowserUpgrade('https://app.example:8443', $firstArrival);
@@ -208,6 +211,7 @@ final class AnalyticsJournalLoaderIntegrationTest extends AnalyticsSchemaIntegra
             $lines = $this->queuedJournalLines();
         } finally {
             Hilos::$ac = $previousCollector;
+            putenv(EnvConstants::HILOS_ORIGINS->name . ($previousOrigins === false ? '' : '=' . $previousOrigins));
         }
 
         $records = array_map(static fn(string $line): array => json_decode($line, true, flags: JSON_THROW_ON_ERROR), $lines);

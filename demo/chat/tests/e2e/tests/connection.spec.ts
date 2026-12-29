@@ -5,6 +5,7 @@ import {
   PASSWORD,
   SESSION_COOKIE_PREFIX,
   armSocketDrop,
+  attemptUpgrade,
   clickUnavailableControl,
   controlSocketReconnect,
   countSentFrames,
@@ -26,6 +27,7 @@ import {
   createTestUser,
 } from '../../../../../framework/frontend/e2e/index.js'
 import { orphanSessionToken } from '../helpers/session.js'
+import { standAddresses } from '../../../../../framework/frontend/scripts/standAddresses.mjs'
 import { uniquePhone } from '../../../../../framework/frontend/scripts/standSms.mjs'
 
 test('subscribes the URL page and reconnects with the project time zone', async ({
@@ -159,6 +161,58 @@ function welcomeProjectTimeZone(frame: HandshakeFrameLog): unknown {
   if (!('projectTimeZone' in data)) return undefined
   return data.projectTimeZone
 }
+
+// The daemon opens a socket only at an address of HILOS_ORIGINS, port included
+// (HIL-2833), so the proxy in front of it has to hand Host over as it came. Two
+// answers together hold that: a declared address with a port is let in, and the
+// same port under a name declared without one is not. A proxy that drops the port
+// turns the second answer into 101. Every connection goes to the stand's own
+// nginx; only the headers name another address.
+test('opens a socket only at the addresses the installation declares, port included', async ({
+  baseURL,
+  ignoreHTTPSErrors,
+}) => {
+  const stand = { baseURL, ignoreHTTPSErrors }
+  const { primary } = standAddresses()
+  const origins = (process.env.HILOS_ORIGINS ?? '').split(',')
+  const withPort = origins.filter((origin) => new URL(origin).port !== '')
+  const undeclaredPort = `${primary}:8443`
+  // The name the installation has left: former-webauthn-rp.conf answers to it.
+  const formerOrigin = 'https://old-rp.chat.test'
+
+  expect(origins).toContain(primary)
+  expect(withPort.map((origin) => new URL(origin).port)).toContain('8443')
+  expect(origins).not.toContain(undeclaredPort)
+  expect(origins).not.toContain(formerOrigin)
+
+  await test.step('every declared address with a port opens a socket', async () => {
+    for (const origin of withPort) {
+      const answer = await attemptUpgrade(stand, {
+        host: new URL(origin).host,
+        origin,
+      })
+      expect(answer.status, origin).toBe(101)
+      expect(answer.headers['set-cookie'], origin).toBeDefined()
+    }
+  })
+
+  await test.step('the primary name with a port nobody declared is refused', async () => {
+    const answer = await attemptUpgrade(stand, {
+      host: new URL(undeclaredPort).host,
+      origin: primary,
+    })
+    expect(answer.status).toBe(421)
+  })
+
+  await test.step('a page left on the former domain is refused and gets no session', async () => {
+    const answer = await attemptUpgrade(stand, {
+      host: new URL(primary).host,
+      origin: formerOrigin,
+    })
+    expect(answer.status).toBe(421)
+    expect(answer.headers['set-cookie']).toBeUndefined()
+  })
+})
 
 // A held outage must be observable in the built SDK, including native fieldset
 // inheritance, real pointer/keyboard gestures and the original mounted draft.

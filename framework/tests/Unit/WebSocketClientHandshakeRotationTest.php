@@ -19,6 +19,7 @@ use Hilos\Hilos;
 use Hilos\Runtime\State\Item\HilosSessionRotation as StateHilosSessionRotation;
 use Hilos\Runtime\View\Context\RtContext;
 use Hilos\Socket\WebSocket\DTO\WebSocketHandshakeSignalDTO;
+use Hilos\Socket\WebSocket\Exception\HandshakeAddressRefusedException;
 use Hilos\TruthSource\RtTruthSourceRegistry;
 use Hilos\Utils\Logger;
 use PHPUnit\Framework\TestCase;
@@ -49,6 +50,8 @@ final class WebSocketClientHandshakeRotationTest extends TestCase
 
     private const string ROTATED_TOKEN = '0f1e2d3c4b5a69788796a5b4c3d2e1f0';
 
+    private const string ORIGINS = 'https://localhost:8092,https://ws.example.org:8092,https://other.org:8092';
+
     private ?SignalRouter $previousSignalRouter = null;
 
     private ?EnvAccessor $previousEnv = null;
@@ -56,6 +59,8 @@ final class WebSocketClientHandshakeRotationTest extends TestCase
     private ?RtContext $previousRt = null;
 
     private string|false $previousCookieDomain = false;
+
+    private string|false $previousOrigins = false;
 
     private string $logFile = '';
 
@@ -69,6 +74,8 @@ final class WebSocketClientHandshakeRotationTest extends TestCase
         Hilos::$env = new EnvAccessor();
         $this->previousCookieDomain = getenv(EnvConstants::HILOS_SESSION_COOKIE_DOMAIN->name);
         putenv(EnvConstants::HILOS_SESSION_COOKIE_DOMAIN->name);
+        $this->previousOrigins = getenv(EnvConstants::HILOS_ORIGINS->name);
+        putenv(EnvConstants::HILOS_ORIGINS->name . '=' . self::ORIGINS);
         putenv('HILOS_SESSION_COOKIE_NAME=hilos_session_token');
         $this->previousRt = Hilos::$rt;
         Hilos::$rt = new RotationTestRtContext();
@@ -89,6 +96,9 @@ final class WebSocketClientHandshakeRotationTest extends TestCase
         Hilos::$rt = $this->previousRt;
         Hilos::$sr = $this->previousSignalRouter;
         Hilos::$env = $this->previousEnv;
+        $this->previousOrigins === false
+            ? putenv(EnvConstants::HILOS_ORIGINS->name)
+            : putenv(EnvConstants::HILOS_ORIGINS->name . '=' . $this->previousOrigins);
         putenv('HILOS_SESSION_COOKIE_NAME');
         $this->previousCookieDomain === false
             ? putenv(EnvConstants::HILOS_SESSION_COOKIE_DOMAIN->name)
@@ -241,6 +251,31 @@ final class WebSocketClientHandshakeRotationTest extends TestCase
         $outbound = $this->handshakenProbe(SessionToken::mint())->outboundBytes();
 
         $this->assertSame(1, substr_count($outbound, 'Set-Cookie:'));
+    }
+
+    /** The browser comes back from the address nobody declared to a declared one with the ticket still good. */
+    public function testAnUpgradeAtAnUndeclaredAddressDoesNotSpendTheTicket(): void
+    {
+        $this->announceRotation();
+        $cookies = self::COOKIE_NAME . '=' . SessionToken::mint() . '; ' . self::ROTATE_COOKIE_NAME . '=' . self::TICKET;
+        [$probe, $browser] = WebSocketClientTestProbe::createOnWire();
+        try {
+            socket_write($browser, WebSocketClientTestProbe::upgradeRequest('fr.example.org', cookies: $cookies));
+            try {
+                $probe->read();
+                $this->fail('An undeclared address was upgraded');
+            } catch (HandshakeAddressRefusedException) {
+                $answer = socket_read($browser, 4096);
+            }
+        } finally {
+            $probe->close();
+            socket_close($browser);
+        }
+
+        $this->assertStringStartsWith('HTTP/1.1 421 ', $answer);
+        $this->assertStringNotContainsString('Set-Cookie', $answer);
+        $served = $this->handshakenProbe(SessionToken::mint(), self::TICKET);
+        $this->assertSame(self::ROTATED_TOKEN, $this->issuedToken($served->outboundBytes()));
     }
 
     public function testABurnASubscriberRefusesStillSendsTheRotatedCookie(): void

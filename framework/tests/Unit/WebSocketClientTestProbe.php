@@ -10,6 +10,7 @@ use Hilos\Core\Exception\InvalidStateException;
 use Hilos\Core\Exception\LogicException;
 use Hilos\Core\Exception\UnsupportedOperationException;
 use Hilos\Core\Http\RequestQueryParams;
+use Hilos\Environment\InstallationOrigins;
 use Hilos\Socket\Client\WebSocketClient;
 use Hilos\Socket\SocketException;
 use Hilos\Socket\WebSocket\Delivery\DeliveryFrame;
@@ -21,12 +22,14 @@ use Hilos\Socket\WebSocket\Exception\UnknownOpcodeException;
 use Hilos\Socket\WebSocket\Exception\UnsupportedProtocolVersionException;
 use ReflectionClass;
 use ReflectionException;
+use Socket;
 
 /**
- * WebSocketClientTestProbe - socketless WebSocketClient for unit tests.
+ * WebSocketClientTestProbe - observable WebSocketClient for unit tests.
  *
- * Skips the socket and env wiring of the real client so tests can drive the
- * handshake and the shared AbstractClient header parsing with raw wire bytes.
+ * The socketless form skips the socket and env wiring of the real client so tests can drive
+ * the handshake and the shared AbstractClient header parsing with raw wire bytes. The form on a
+ * wire is for an answer the client writes out itself, such as a refused upgrade.
  */
 class WebSocketClientTestProbe extends WebSocketClient
 {
@@ -78,6 +81,42 @@ class WebSocketClientTestProbe extends WebSocketClient
     }
 
     /**
+     * Build a probe on one end of a connected socket pair.
+     *
+     * @return array{static, Socket} Probe and the browser's end, which the caller closes
+     * @throws InvalidStateException When the socket pair cannot be created
+     */
+    public static function createOnWire(): array
+    {
+        if (!socket_create_pair(AF_UNIX, SOCK_STREAM, 0, $pair)) {
+            throw new InvalidStateException('Cannot create the socket pair of a probe');
+        }
+        socket_set_nonblock($pair[0]);
+        socket_set_nonblock($pair[1]);
+
+        return [new static($pair[0]), $pair[1]];
+    }
+
+    /**
+     * @param ?string $host Host header the browser sends, or null for a request without one
+     * @param ?string $origin Origin header the browser sends, or null for a request without one
+     * @param ?string $cookies Cookie header the browser sends, or null for a request without one
+     * @return string Complete upgrade request
+     */
+    public static function upgradeRequest(?string $host, ?string $origin = null, ?string $cookies = null): string
+    {
+        $head = "GET /ws HTTP/1.1\r\n";
+        foreach (['Host' => $host, 'Origin' => $origin, 'Cookie' => $cookies] as $name => $value) {
+            if ($value !== null) {
+                $head .= "{$name}: {$value}\r\n";
+            }
+        }
+
+        return $head . "Upgrade: websocket\r\nConnection: Upgrade\r\n"
+            . 'Sec-WebSocket-Key: ' . base64_encode('0123456789abcdef') . "\r\nSec-WebSocket-Version: 13\r\n\r\n";
+    }
+
+    /**
      * Append raw wire bytes and run read-buffer processing once.
      *
      * @param string $bytes Raw bytes as received from the socket
@@ -104,20 +143,16 @@ class WebSocketClientTestProbe extends WebSocketClient
     }
 
     /**
+     * Upgrades at the primary address of the installation under test.
+     *
      * @param ?string $origin Origin header the browser sends
      * @param string $nextBytes Optional first frame already in the read buffer
      */
     public function feedBrowserUpgrade(?string $origin, string $nextBytes = ''): void
     {
-        $key = base64_encode('0123456789abcdef');
-        $head = "GET /ws HTTP/1.1\r\n"
-            . "Host: ws.example\r\n"
-            . "Upgrade: websocket\r\n"
-            . "Connection: Upgrade\r\n";
-        if ($origin !== null) {
-            $head .= "Origin: {$origin}\r\n";
-        }
-        $this->feed($head . "Sec-WebSocket-Key: {$key}\r\nSec-WebSocket-Version: 13\r\n\r\n" . $nextBytes);
+        $primary = InstallationOrigins::fromEnv()->primary();
+        $host = $primary->hasDefaultPort() ? $primary->host : "{$primary->host}:{$primary->port}";
+        $this->feed(self::upgradeRequest($host, $origin) . $nextBytes);
     }
 
     /**

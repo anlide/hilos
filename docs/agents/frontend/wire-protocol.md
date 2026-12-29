@@ -208,6 +208,11 @@ upgrade response, before anything else — is the framework welcome:
 {"type": "handshake", "data": {"build": "<HILOS_BUILD_TIMESTAMP>", "projectTimeZone": "<HILOS_PROJECT_TIME_ZONE>", "analyticsEnabled": true}}
 ```
 
+An upgrade whose `Host`, or whose `Origin` when it sends one, is not an address
+of `HILOS_ORIGINS` gets HTTP `421 Misdirected Request` instead of the 101, and no
+frame at all; how to find the address in the daemon log is in
+[Installation addresses](../../new-project/installation-addresses.md#finding-a-forgotten-address-in-the-daemon-log).
+
 `build` is the daemon's `HILOS_BUILD_TIMESTAMP` environment value (`dev` when
 unset); it feeds the build-version check below. `build` stays required.
 

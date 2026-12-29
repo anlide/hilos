@@ -79,12 +79,15 @@ export {
   type SocketFrame,
 } from './socket.js'
 export {
+  attemptUpgrade,
   bringLivenessMomentToNow,
   openRawWebSocket,
   type LivenessMoment,
   type RawWebSocket,
   type RawWebSocketCloser,
   type RawWebSocketStand,
+  type UpgradeAddress,
+  type UpgradeAnswer,
 } from './rawWebSocket.js'
 export {
   clickUnavailableControl,

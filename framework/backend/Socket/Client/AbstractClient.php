@@ -682,6 +682,34 @@ abstract class AbstractClient extends AbstractSocket implements ClientInterface
     }
 
     /**
+     * Build raw HTTP response string from status, headers, and body.
+     *
+     * @param array{status?: int, headers?: array<string, string>, body?: string} $response Response data
+     * @return string Serialized HTTP response
+     */
+    protected function buildHttpResponse(array $response): string
+    {
+        $status = $response[HttpConstants::RESPONSE_KEY_STATUS] ?? HttpConstants::HTTP_OK;
+        $statusText = HttpConstants::HTTP_STATUS_TEXTS[$status]
+            ?? HttpConstants::HTTP_STATUS_TEXT_UNKNOWN;
+        $headers = $response[HttpConstants::RESPONSE_KEY_HEADERS] ?? [];
+        // external-boundary: "no body" and "an empty body" are one state — it is counted, then concatenated
+        $body = $response[HttpConstants::RESPONSE_KEY_BODY] ?? '';
+
+        $http = HttpConstants::HTTP_VERSION . " {$status} {$statusText}" . HttpConstants::HTTP_LINE_SEPARATOR;
+
+        $headers[HttpConstants::HEADER_CONTENT_LENGTH] = strlen($body);
+        foreach ($headers as $key => $value) {
+            $http .= "{$key}: {$value}" . HttpConstants::HTTP_LINE_SEPARATOR;
+        }
+
+        $http .= HttpConstants::HTTP_LINE_SEPARATOR;
+        $http .= $body;
+
+        return $http;
+    }
+
+    /**
      * Process read buffer - must be implemented by child classes.
      *
      * @throws HilosException When buffered wire input refuses to become a DTO

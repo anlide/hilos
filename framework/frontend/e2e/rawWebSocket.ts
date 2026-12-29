@@ -83,6 +83,22 @@ export type RawWebSocketCloser = 'server' | 'client'
 /** The moment of a socket's silence that the master is told has come. */
 export type LivenessMoment = 'probably-offline' | 'close' | 'check'
 
+/** The address an upgrade request names, whatever address it is sent to. */
+export interface UpgradeAddress {
+  /** The `Host` header: a host, with its port when the address has one. */
+  readonly host: string
+  /** The `Origin` header: the address of the page that opens the socket. */
+  readonly origin: string
+}
+
+/** What the server answered to one upgrade request. */
+export interface UpgradeAnswer {
+  /** The HTTP status: 101 when the server switched protocols. */
+  readonly status: number | undefined
+  /** The answer's headers, their names in lower case. */
+  readonly headers: http.IncomingHttpHeaders
+}
+
 /** One raw socket of a signed-in person, answering the master's pings or not. */
 export interface RawWebSocket {
   /**
@@ -130,6 +146,27 @@ function clientFrame(opcode: number, payload: Buffer): Buffer {
 }
 
 /**
+ * The upgrade request itself, not sent yet: the caller listens to its outcome and
+ * ends it.
+ *
+ * @param url The socket's address.
+ * @param stand Whether the stand's certificate is taken as it is.
+ * @param headers The upgrade request's headers.
+ */
+function upgradeRequest(
+  url: URL,
+  stand: RawWebSocketStand,
+  headers: Record<string, string>,
+): http.ClientRequest {
+  return url.protocol === 'https:'
+    ? https.request(url, {
+        headers,
+        rejectUnauthorized: stand.ignoreHTTPSErrors !== true,
+      })
+    : http.request(url, { headers })
+}
+
+/**
  * Open the upgrade request and hand over the raw stream once the server switched.
  *
  * @param url The socket's address.
@@ -142,13 +179,7 @@ function upgrade(
   headers: Record<string, string>,
 ): Promise<{ response: http.IncomingMessage; socket: Socket; head: Buffer }> {
   return new Promise((resolve, reject) => {
-    const request =
-      url.protocol === 'https:'
-        ? https.request(url, {
-            headers,
-            rejectUnauthorized: stand.ignoreHTTPSErrors !== true,
-          })
-        : http.request(url, { headers })
+    const request = upgradeRequest(url, stand, headers)
     request.on('upgrade', (response, socket, head) =>
       resolve({ response, socket, head }),
     )
@@ -301,6 +332,49 @@ export async function openRawWebSocket(
       return closed
     },
   }
+}
+
+/**
+ * Ask the stand for one socket under a given address and report the answer, a
+ * refusal as well as a switch. The connection always goes to the stand's base URL
+ * and only the two headers change, so an address nothing listens on can be named.
+ * No cookie is sent, and a socket the server opened is closed at once.
+ *
+ * @param stand The project's base URL and its certificate rule.
+ * @param address The `Host` and `Origin` the request names.
+ * @returns The status and the headers of the answer.
+ */
+export async function attemptUpgrade(
+  stand: RawWebSocketStand,
+  address: UpgradeAddress,
+): Promise<UpgradeAnswer> {
+  if (stand.baseURL === undefined) {
+    throw new Error('An upgrade needs the base URL of the stand')
+  }
+  const url = new URL(SOCKET_PATH, stand.baseURL)
+
+  return new Promise((resolve, reject) => {
+    const request = upgradeRequest(url, stand, {
+      Connection: 'Upgrade',
+      Upgrade: 'websocket',
+      'Sec-WebSocket-Version': '13',
+      'Sec-WebSocket-Key': randomBytes(16).toString('base64'),
+      Host: address.host,
+      Origin: address.origin,
+    })
+    const answer = ({ statusCode, headers }: http.IncomingMessage) =>
+      resolve({ status: statusCode, headers })
+    request.on('upgrade', (response, socket) => {
+      socket.destroy()
+      answer(response)
+    })
+    request.on('response', (response) => {
+      response.resume()
+      answer(response)
+    })
+    request.on('error', reject)
+    request.end()
+  })
 }
 
 /**

@@ -17,8 +17,10 @@ use Hilos\Environment\EnvAccessor;
 use Hilos\Hilos;
 use Hilos\Runtime\State\Item\ProtectedModeRuntime as StateProtectedModeRuntime;
 use Hilos\Runtime\View\Context\RtContext;
+use Hilos\Socket\WebSocket\Exception\HandshakeAddressRefusedException;
 use Hilos\Tests\Fixtures\WireContract;
 use Hilos\Tests\Fixtures\WireContractCase;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use ReflectionProperty;
 
@@ -37,6 +39,15 @@ final class WebSocketClientHandshakeWelcomeTest extends TestCase
     /** Session cookie of the browser that asked for the operation. */
     private const string INITIATOR_SESSION_TOKEN = '0123456789abcdef0123456789abcdef';
 
+    /** Addresses the installation under test declares; ws.example.org stands on two non-default ports only. */
+    private const string ORIGINS = 'https://localhost:8092,https://ws.example.org:8092,https://ws.example.org:8443,'
+        . 'https://other.org:8092,https://de.example.org';
+
+    /** Whole answer to an upgrade at an address the installation did not declare. */
+    private const string REFUSAL = "HTTP/1.1 421 Misdirected Request\r\nContent-Type: application/json\r\n"
+        . "Cache-Control: no-store\r\nConnection: close\r\nContent-Length: 31\r\n\r\n"
+        . '{"error":"Misdirected Request"}';
+
     private ?SignalRouter $previousSignalRouter = null;
 
     private ?AnalyticsCollector $previousCollector = null;
@@ -49,6 +60,8 @@ final class WebSocketClientHandshakeWelcomeTest extends TestCase
 
     private string|false $previousCookieDomain = false;
 
+    private string|false $previousOrigins = false;
+
     /** Preserve the facade and isolate standalone handshakes from cluster state. */
     protected function setUp(): void
     {
@@ -60,6 +73,8 @@ final class WebSocketClientHandshakeWelcomeTest extends TestCase
         Hilos::$env = new EnvAccessor();
         $this->previousCookieDomain = getenv(EnvConstants::HILOS_SESSION_COOKIE_DOMAIN->name);
         putenv(EnvConstants::HILOS_SESSION_COOKIE_DOMAIN->name);
+        $this->previousOrigins = getenv(EnvConstants::HILOS_ORIGINS->name);
+        putenv(EnvConstants::HILOS_ORIGINS->name . '=' . self::ORIGINS);
         putenv(EnvConstants::HILOS_PROJECT_TIME_ZONE->name);
         $this->previousCluster = Hilos::$cluster;
         Hilos::$cluster = null;
@@ -80,6 +95,9 @@ final class WebSocketClientHandshakeWelcomeTest extends TestCase
         $this->previousCookieDomain === false
             ? putenv(EnvConstants::HILOS_SESSION_COOKIE_DOMAIN->name)
             : putenv(EnvConstants::HILOS_SESSION_COOKIE_DOMAIN->name . '=' . $this->previousCookieDomain);
+        $this->previousOrigins === false
+            ? putenv(EnvConstants::HILOS_ORIGINS->name)
+            : putenv(EnvConstants::HILOS_ORIGINS->name . '=' . $this->previousOrigins);
         putenv(EnvConstants::HILOS_PROJECT_TIME_ZONE->name);
     }
 
@@ -252,6 +270,79 @@ final class WebSocketClientHandshakeWelcomeTest extends TestCase
         $second = $this->handshakenProbe();
 
         $this->assertNotSame($first->acceptKey, $second->acceptKey);
+    }
+
+    /**
+     * @param string $host Host header the browser sends
+     * @param ?string $origin Origin header the browser sends, or null for none
+     */
+    #[DataProvider('declaredAddresses')]
+    public function testAnUpgradeAtADeclaredAddressIsWelcomed(string $host, ?string $origin): void
+    {
+        $probe = WebSocketClientTestProbe::createSocketless();
+
+        $probe->feed(WebSocketClientTestProbe::upgradeRequest($host, $origin));
+
+        $this->assertTrue($probe->handshakeDone());
+        $this->assertStringStartsWith("HTTP/1.1 101 Switching Protocols\r\n", $probe->outboundBytes());
+    }
+
+    /** @return iterable<string, array{string, ?string}> Host and Origin headers of an upgrade the installation serves */
+    public static function declaredAddresses(): iterable
+    {
+        yield 'a client that names no page' => ['localhost:8092', null];
+        yield 'a page and its socket on a non-default port' => ['ws.example.org:8443', 'https://ws.example.org:8443'];
+        yield 'a page on the address of another language' => ['ws.example.org:8443', 'https://de.example.org'];
+    }
+
+    /**
+     * The answer is read off the wire: the client writes it itself, and nothing of a session precedes or follows it.
+     *
+     * @param ?string $host Host header the browser sends, or null for none
+     * @param ?string $origin Origin header the browser sends, or null for none
+     * @param string $reason What the journal is told
+     */
+    #[DataProvider('undeclaredAddresses')]
+    public function testAnUpgradeAtAnUndeclaredAddressIsAnswered421(?string $host, ?string $origin, string $reason): void
+    {
+        Hilos::$ac = new AnalyticsCollector();
+        [$probe, $browser] = WebSocketClientTestProbe::createOnWire();
+        try {
+            socket_write($browser, WebSocketClientTestProbe::upgradeRequest($host, $origin));
+            $refusal = null;
+            try {
+                $probe->read();
+            } catch (HandshakeAddressRefusedException $exception) {
+                $refusal = $exception->getMessage();
+            }
+
+            $this->assertSame("WebSocket handshake failed: {$reason}", $refusal);
+            $this->assertSame(self::REFUSAL, socket_read($browser, 4096));
+            $this->assertFalse($probe->handshakeDone());
+            $this->assertSame('', $probe->acceptKey);
+        } finally {
+            $probe->close();
+            socket_close($browser);
+        }
+        Hilos::$ac->flush();
+        $this->assertFalse(Hilos::$sr->hasQueuedSignals(), 'A refused upgrade is announced neither to a worker nor to analytics');
+    }
+
+    /** @return iterable<string, array{?string, ?string, string}> Host and Origin headers, and the reason they are refused for */
+    public static function undeclaredAddresses(): iterable
+    {
+        yield 'an address nobody added to the list' => ['fr.example.org', null, 'Host "fr.example.org" is not listed in HILOS_ORIGINS'];
+        yield 'a declared name on a port nobody added' => [
+            'ws.example.org:9000', null, 'Host "ws.example.org:9000" is not listed in HILOS_ORIGINS',
+        ];
+        yield 'a proxy that lost the port' => ['ws.example.org', null, 'Host "ws.example.org" is not listed in HILOS_ORIGINS'];
+        yield 'a request without a host' => [null, null, 'Host header is missing'];
+        yield 'a page on a language address nobody added' => [
+            'localhost:8092', 'https://fr.example.org', 'Origin "https://fr.example.org" is not listed in HILOS_ORIGINS',
+        ];
+        yield 'a page and its socket on an address nobody added' => [
+            'fr.example.org', 'https://fr.example.org', 'Host "fr.example.org" is not listed in HILOS_ORIGINS',
+        ];
     }
 
     /**

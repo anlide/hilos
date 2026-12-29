@@ -59,6 +59,7 @@ use Hilos\Core\Router\SignalSource;
 use Hilos\Core\Router\SignalType;
 use Hilos\Core\Router\WebSocketSignalData;
 use Hilos\Core\Source\Exception\SourceChangeSubscriberException;
+use Hilos\Environment\InstallationOrigins;
 use Hilos\Files\Upload\UploadFrame;
 use Hilos\Files\Upload\UploadMemoryInput;
 use Hilos\Files\Upload\UploadMemoryPoolSink;
@@ -107,6 +108,7 @@ use Hilos\Socket\WebSocket\DTO\WebSocketTableFacetsSignalDTO;
 use Hilos\Socket\WebSocket\DTO\WebSocketTableRenderedSignalDTO;
 use Hilos\Socket\WebSocket\DTO\WebSocketTableRowFocusSignalDTO;
 use Hilos\Socket\WebSocket\DTO\WebSocketTableViewportSignalDTO;
+use Hilos\Socket\WebSocket\Exception\HandshakeAddressRefusedException;
 use Hilos\Socket\WebSocket\Exception\HandshakeFailedException;
 use Hilos\Socket\WebSocket\Exception\InvalidFrameException;
 use Hilos\Socket\WebSocket\Exception\InvalidFrameSequenceException;
@@ -614,6 +616,7 @@ abstract class WebSocketClient extends AbstractClient implements WebSocketClient
     /**
      * Process read buffer - parse WebSocket frames
      *
+     * @throws HandshakeAddressRefusedException If the upgrade names an address outside HILOS_ORIGINS
      * @throws HandshakeFailedException If WebSocket handshake fails
      * @throws InvalidFrameSequenceException If frame sequence is invalid
      * @throws ReservedOpcodeException If reserved opcode is received
@@ -623,7 +626,8 @@ abstract class WebSocketClient extends AbstractClient implements WebSocketClient
      * @throws InvalidFrameException If frame payload is invalid
      * @throws AgentUnknownActionException When action name is not allowed
      * @throws UnsupportedOperationException When an internal signal branch is unreachable
-     * @throws EnvException When handshake or cluster env values cannot be read, or the liveness spans are out of order
+     * @throws EnvException When handshake or cluster env values cannot be read, HILOS_ORIGINS is invalid,
+     *                      or the liveness spans are out of order
      * @throws ClusterConfigurationException When the enabled cluster's node configuration is invalid
      * @throws ClusterDisabledException When the cluster reports itself enabled and then refuses its identity
      * @throws RandomException When the secure random source refuses a handshake secret
@@ -770,18 +774,22 @@ abstract class WebSocketClient extends AbstractClient implements WebSocketClient
      * Handle WebSocket handshake (validate upgrade, send 101 response).
      *
      * Mints the random connection identifier (acceptKey) and appends the
-     * framework welcome frame right behind the 101 response bytes.
+     * framework welcome frame right behind the 101 response bytes. A request whose
+     * Host or Origin is outside HILOS_ORIGINS gets a plain HTTP refusal instead.
      *
+     * @throws HandshakeAddressRefusedException When Host or Origin names an address outside HILOS_ORIGINS
      * @throws HandshakeFailedException When handshake validation fails
      * @throws SocketException When socket error occurs
      * @throws UnsupportedProtocolVersionException When protocol version is not 13
      * @throws EnvException When the build timestamp, cookie, environment or liveness env values cannot be read,
-     *                      the liveness spans are out of order, or cluster env values cannot be read
+     *                      the liveness spans are out of order, HILOS_ORIGINS is invalid, or cluster env
+     *                      values cannot be read
      * @throws ClusterConfigurationException When the enabled cluster's node configuration is invalid
      * @throws ClusterDisabledException When the cluster reports itself enabled and then refuses its identity
      * @throws RandomException When the secure random source refuses this connection's secrets
      * @throws EventLoopException When the next protocol deadline cannot be armed
      * @throws NativeLogicException When an installed code list cannot be read
+     * @throws HilosException When the refusal cannot be written out
      */
     private function handleHandshake(): void
     {
@@ -821,6 +829,20 @@ abstract class WebSocketClient extends AbstractClient implements WebSocketClient
         $lines = explode(HttpConstants::HTTP_LINE_SEPARATOR, $request);
         $headers = $this->parseHeaders($lines);
 
+        // Before any cookie is read, ticket traded or secret minted: a request that came to an address
+        // this installation did not declare, or from a page on one, opens nothing here.
+        $host = HttpHeaderHelper::get($headers, HttpConstants::HEADER_HOST);
+        $origin = HttpHeaderHelper::get($headers, HttpConstants::HEADER_ORIGIN);
+        $origins = InstallationOrigins::fromEnv();
+        $refusalStatus = $origins->webSocketRefusalStatus($host, $origin);
+        if ($refusalStatus !== null) {
+            $this->refuseUpgrade($refusalStatus, match (true) {
+                $host === null => HandshakeAddressRefusedException::missingHost(),
+                !$origins->isAllowedHost($host) => HandshakeAddressRefusedException::unlistedHost($host),
+                default => HandshakeAddressRefusedException::unlistedOrigin($origin),
+            });
+        }
+
         // Check if it's a WebSocket upgrade request
         $upgrade = HttpHeaderHelper::get($headers, HttpConstants::HEADER_UPGRADE);
         if ($upgrade === null || strtolower($upgrade) !== HttpConstants::WEBSOCKET_PROTOCOL) {
@@ -852,7 +874,7 @@ abstract class WebSocketClient extends AbstractClient implements WebSocketClient
 
         $cookies = $this->parseCookies($headers);
         $sessionCookieName = SessionCookieName::resolve();
-        $cookieDomain = SessionCookieDomain::forHost(HttpHeaderHelper::get($headers, HttpConstants::HEADER_HOST));
+        $cookieDomain = SessionCookieDomain::forHost($host);
 
         // A browser that just logged in comes back carrying the ticket its rotation was
         // announced with; anyone else carries nothing here and is served exactly as before.
@@ -940,6 +962,34 @@ abstract class WebSocketClient extends AbstractClient implements WebSocketClient
         if ($this->waitingForWelcome) {
             $spendRotation();
         }
+    }
+
+    /**
+     * Answers the upgrade with a plain HTTP refusal at once, then hands the reason to the reader of this client.
+     *
+     * Written here and not left to the next write: the reader closes the connection on the exception.
+     *
+     * @param int $status HTTP status of the refusal
+     * @param HandshakeAddressRefusedException $reason Refusal the journal names
+     * @throws HandshakeAddressRefusedException Always, once the answer is written
+     * @throws SocketException When the outbound write fails
+     * @throws EventLoopException When the next protocol deadline cannot be armed
+     * @throws HilosException When the client fails to write the refusal
+     */
+    private function refuseUpgrade(int $status, HandshakeAddressRefusedException $reason): never
+    {
+        $this->queueWrite($this->buildHttpResponse([
+            HttpConstants::RESPONSE_KEY_STATUS => $status,
+            HttpConstants::RESPONSE_KEY_HEADERS => [
+                HttpConstants::HEADER_CONTENT_TYPE => HttpConstants::CONTENT_TYPE_JSON,
+                HttpConstants::HEADER_CACHE_CONTROL => HttpConstants::CACHE_CONTROL_NO_STORE,
+                HttpConstants::HEADER_CONNECTION => HttpConstants::CONNECTION_VALUE_CLOSE,
+            ],
+            HttpConstants::RESPONSE_KEY_BODY => json_encode(['error' => HttpConstants::HTTP_STATUS_TEXTS[$status]]),
+        ]));
+        $this->write();
+
+        throw $reason;
     }
 
     /**

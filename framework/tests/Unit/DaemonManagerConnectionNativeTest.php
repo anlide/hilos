@@ -33,9 +33,12 @@ use Hilos\Socket\Client\Interface\WebSocketClientInterface;
 use Hilos\Socket\Client\WebSocketClient;
 use Hilos\Socket\Server\WebSocketServer;
 use Hilos\Socket\Server\WorkerServer;
+use Hilos\Socket\WebSocket\Exception\HandshakeAddressRefusedException;
 use Hilos\Tests\Unit\Cluster\Peer\PeerTestMarkers;
 use Hilos\Tests\Unit\Cluster\Peer\PeerTestTls;
 use Hilos\Tests\Unit\Cluster\Peer\ScriptedPeerNetwork;
+use Hilos\Utils\ClientReadFailureLog;
+use Hilos\Utils\Logger;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use ReflectionMethod;
@@ -105,6 +108,41 @@ final class DaemonManagerConnectionNativeTest extends TestCase
         self::assertSame(2, $this->manager->diffVisits);
         self::assertSame(2, $this->server->enumerations, 'Stable I/O never enters the real connected-client walk or diff');
         self::assertEquals([new ConnectionsChange([$client->handshakeKey], [])], $this->peer->frames);
+    }
+
+    /** The browser of a forgotten address reads the whole answer before the end of the stream; no node hears of it. */
+    public function testAnUpgradeAtAnUndeclaredAddressIsAnsweredClosedAndJournaled(): void
+    {
+        $journal = (string)tempnam(sys_get_temp_dir(), 'hilos-refused-upgrade-log');
+        Logger::setLogFile($journal);
+        ClientReadFailureLog::reset();
+        try {
+            [$client, $browser] = $this->open();
+            socket_write($browser, WebSocketClientTestProbe::upgradeRequest('fr.example.org'));
+            $this->pump();
+
+            self::assertSame(
+                "HTTP/1.1 421 Misdirected Request\r\nContent-Type: application/json\r\nCache-Control: no-store\r\n"
+                . "Connection: close\r\nContent-Length: 31\r\n\r\n" . '{"error":"Misdirected Request"}',
+                socket_read($browser, 4096),
+            );
+            self::assertSame('', socket_read($browser, 4096), 'The stream ends behind the answer');
+            self::assertNull($client->getSocket());
+            self::assertSame(1, $client->closes);
+            self::assertNull($client->handshakeKey);
+            self::assertSame([], $this->server->getClients());
+            $this->pass();
+            self::assertSame(0, $this->server->localConnectionRevision());
+            self::assertSame([], $this->peer->frames);
+            $lines = (string)file_get_contents($journal);
+            self::assertSame(1, substr_count($lines, HandshakeAddressRefusedException::class));
+            self::assertStringContainsString('WARNING', $lines);
+            self::assertStringContainsString('Host "fr.example.org" is not listed in HILOS_ORIGINS', $lines);
+        } finally {
+            ClientReadFailureLog::reset();
+            Logger::resetLogFile();
+            unlink($journal);
+        }
     }
 
     public function testNativeUnkeyedEofLeavesNoLocalConnectionDebt(): void
@@ -607,10 +645,10 @@ final class DaemonManagerConnectionNativeTest extends TestCase
     }
 
     /**
-     * @param string $key Independently chosen connection input, before central admission
+     * @param ?string $key Independently chosen connection input, before central admission; null takes the real upgrade
      * @return array{ConnectionNativeClient, Socket} Registered client and browser transport
      */
-    private function open(string $key): array
+    private function open(?string $key = null): array
     {
         socket_create_pair(AF_UNIX, SOCK_STREAM, 0, $pair);
         socket_set_nonblock($pair[0]);

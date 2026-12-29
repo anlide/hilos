@@ -77,7 +77,7 @@ final class WebSocketClientHandshakeHeaderCaseTest extends TestCase
             "GET /ws HTTP/1.1\r\n"
             . "Upgrade: websocket\r\n"
             . "Connection: upgrade\r\n"
-            . "Host: chat-nginx-test\r\n"
+            . "Host: localhost:8092\r\n"
             . "Sec-WebSocket-Version: 13\r\n"
             . "Sec-WebSocket-Key: {$key}\r\n"
             . "\r\n",
@@ -86,7 +86,7 @@ final class WebSocketClientHandshakeHeaderCaseTest extends TestCase
         $this->assertTrue($probe->handshakeDone());
         $this->assertStringContainsString('101 Switching Protocols', $probe->outboundBytes());
         $this->assertSame('websocket', $probe->capturedHeaders['upgrade'] ?? null);
-        $this->assertSame('chat-nginx-test', $probe->capturedHeaders['host'] ?? null);
+        $this->assertSame('localhost:8092', $probe->capturedHeaders['host'] ?? null);
     }
 
     public function testHandshakeSucceedsWithBrowserCanonicalHeaderNames(): void

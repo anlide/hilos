@@ -208,7 +208,7 @@ and [status, headers and body](../../../framework/tests/Unit/Socket/HttpClientPa
   can wait across a cut within the same session. If the session ends after
   handoff, the outcome can be `unknown` and the caller can time out even
   though the work ran.
-- **Client gone.** [Closing a parked connection](../../../framework/backend/Socket/Client/HttpClient.php#L673)
+- **Client gone.** [Closing a parked connection](../../../framework/backend/Socket/Client/HttpClient.php#L645)
   abandons the hold. A [late reply](../../../framework/tests/Unit/Socket/HttpClientParkTest.php#L457)
   finds nobody to answer.
 
@@ -833,7 +833,7 @@ ordinary HTTP accounting. The [collector](../../../framework/backend/Core/Analyt
 ignores request parameters and [finishes](../../../framework/backend/Core/Analytics/AnalyticsCollector.php#L698)
 an [`api_request`](analytics.md#the-records) with status and duration. For a
 parked request this happens on [reply](../../../framework/backend/Socket/Client/HttpClient.php#L471)
-or on [departure with a null status](../../../framework/backend/Socket/Client/HttpClient.php#L686).
+or on [departure with a null status](../../../framework/backend/Socket/Client/HttpClient.php#L658).
 For an early HTTP refusal before any tool call is recognized, trace only the
 HTTP accounting reached. A parser refusal can precede the router altogether.
 

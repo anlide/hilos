@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Unit;
 
+use Hilos\Constants\EnvConstants;
 use Hilos\Constants\HilosSignalConstants;
 use Hilos\Constants\SignalTypeConstants;
 use Hilos\Constants\TimeConstants;
@@ -25,10 +26,14 @@ final class WebSocketClientAnalyticsEntryTest extends TestCase
 {
     private const string KEY = '0123456789abcdef0123456789abcdef';
 
+    /** Socket address first, so an upgrade arrives there, then the addresses of the pages */
+    private const string ORIGINS = 'https://ws.example,https://app.example,https://app.example:8443';
+
     private ?AnalyticsCollector $previousCollector;
     private ?SignalRouter $previousRouter;
     private ?RtContext $previousRt;
     private ?EnvAccessor $previousEnv;
+    private string|false $previousOrigins;
 
     protected function setUp(): void
     {
@@ -40,6 +45,8 @@ final class WebSocketClientAnalyticsEntryTest extends TestCase
         Hilos::$sr = new SignalRouter();
         Hilos::$rt = null;
         Hilos::$env = new EnvAccessor();
+        $this->previousOrigins = getenv(EnvConstants::HILOS_ORIGINS->name);
+        putenv(EnvConstants::HILOS_ORIGINS->name . '=' . self::ORIGINS);
     }
 
     protected function tearDown(): void
@@ -48,6 +55,9 @@ final class WebSocketClientAnalyticsEntryTest extends TestCase
         Hilos::$sr = $this->previousRouter;
         Hilos::$rt = $this->previousRt;
         Hilos::$env = $this->previousEnv;
+        $this->previousOrigins === false
+            ? putenv(EnvConstants::HILOS_ORIGINS->name)
+            : putenv(EnvConstants::HILOS_ORIGINS->name . '=' . $this->previousOrigins);
     }
 
     public function testTheSocketReadsBothBrowserArrivalSamples(): void
@@ -88,7 +98,7 @@ final class WebSocketClientAnalyticsEntryTest extends TestCase
     {
         $client = WebSocketClientTestProbe::createSocketless();
         $firstArrival = self::arrival(['referrerDomain' => 'APP.EXAMPLE.', 'utmSource' => 'Newsletter']);
-        $client->feedBrowserUpgrade('https://App.Example.:8443', $client::browserTextFrame($firstArrival));
+        $client->feedBrowserUpgrade('https://App.Example:8443', $client::browserTextFrame($firstArrival));
 
         $other = WebSocketClientTestProbe::createSocketless();
         $other->feedBrowserUpgrade(null, $other::browserTextFrame(self::arrival([

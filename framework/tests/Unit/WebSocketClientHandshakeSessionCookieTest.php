@@ -9,6 +9,7 @@ use Hilos\Constants\EnvConstants;
 use Hilos\Core\Router\SignalRouter;
 use Hilos\Environment\EnvAccessor;
 use Hilos\Hilos;
+use Hilos\Socket\WebSocket\Exception\HandshakeAddressRefusedException;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 
@@ -30,6 +31,9 @@ final class WebSocketClientHandshakeSessionCookieTest extends TestCase
 {
     private const string COOKIE_NAME = 'hilos_session_token';
 
+    /** All https: a production-like environment refuses a list with an http address in it. */
+    private const string ORIGINS = 'https://localhost:8092,https://ws.example.org:8092,https://example.org,https://other.org:8092';
+
     private ?SignalRouter $previousSignalRouter = null;
 
     private ?EnvAccessor $previousEnv = null;
@@ -37,6 +41,8 @@ final class WebSocketClientHandshakeSessionCookieTest extends TestCase
     private string|false $previousAppEnv = false;
 
     private string|false $previousCookieDomain = false;
+
+    private string|false $previousOrigins = false;
 
     protected function setUp(): void
     {
@@ -47,6 +53,8 @@ final class WebSocketClientHandshakeSessionCookieTest extends TestCase
         $this->previousAppEnv = getenv('APP_ENV');
         $this->previousCookieDomain = getenv(EnvConstants::HILOS_SESSION_COOKIE_DOMAIN->name);
         putenv(EnvConstants::HILOS_SESSION_COOKIE_DOMAIN->name);
+        $this->previousOrigins = getenv(EnvConstants::HILOS_ORIGINS->name);
+        putenv(EnvConstants::HILOS_ORIGINS->name . '=' . self::ORIGINS);
         putenv('HILOS_SESSION_COOKIE_NAME=hilos_session_token');
     }
 
@@ -54,6 +62,9 @@ final class WebSocketClientHandshakeSessionCookieTest extends TestCase
     {
         Hilos::$sr = $this->previousSignalRouter;
         Hilos::$env = $this->previousEnv;
+        $this->previousOrigins === false
+            ? putenv(EnvConstants::HILOS_ORIGINS->name)
+            : putenv(EnvConstants::HILOS_ORIGINS->name . '=' . $this->previousOrigins);
         putenv('HILOS_SESSION_COOKIE_NAME');
         putenv('HILOS_SESSION_COOKIE_MAX_AGE');
         $this->previousCookieDomain === false
@@ -157,6 +168,35 @@ final class WebSocketClientHandshakeSessionCookieTest extends TestCase
         $line = $this->setCookieLine($this->handshakenProbe(host: 'ws.example.org:8092')->outboundBytes());
 
         $this->assertStringNotContainsString('; Domain=', $line);
+    }
+
+    /** @param ?string $cookies Cookie header the browser sends, or null for a first visit */
+    #[DataProvider('visitorCookies')]
+    public function testAnUpgradeAtAnUndeclaredAddressSetsNoSessionCookie(?string $cookies): void
+    {
+        [$probe, $browser] = WebSocketClientTestProbe::createOnWire();
+        try {
+            socket_write($browser, WebSocketClientTestProbe::upgradeRequest('fr.example.org', cookies: $cookies));
+            try {
+                $probe->read();
+                $this->fail('An undeclared address was upgraded');
+            } catch (HandshakeAddressRefusedException) {
+                $answer = socket_read($browser, 4096);
+            }
+        } finally {
+            $probe->close();
+            socket_close($browser);
+        }
+
+        $this->assertStringStartsWith('HTTP/1.1 421 ', $answer);
+        $this->assertStringNotContainsString('Set-Cookie', $answer);
+    }
+
+    /** @return iterable<string, array{?string}> Cookie header of a visitor without a session and with one */
+    public static function visitorCookies(): iterable
+    {
+        yield 'a first visit gets no session' => [null];
+        yield 'a live session is not prolonged' => [self::COOKIE_NAME . '=0123456789abcdef0123456789abcdef'];
     }
 
     /**
