@@ -479,6 +479,27 @@ final class TasksTopologyRegistryTest extends TestCase
         }
     }
 
+    /** Every profile page goes to the agent of the person behind the tab, and the link start follows its page there. */
+    public function testProfilePagesNameThePersonBehindTheConnection(): void
+    {
+        $routes = Hilos::getPageAgentIndexRoutes();
+        foreach ([
+            ProfilePage::PAGE,
+            ProfileSignInPage::PAGE,
+            ProfileSecurityPage::PAGE,
+            ProfileDataPage::PAGE,
+        ] as $page) {
+            self::assertSame(HilosAgentType::HILOS_USER, Hilos::getPageRoutes()[$page]);
+            self::assertSame('session_user', $routes[$page]->source->value);
+            self::assertNull($routes[$page]->param);
+            self::assertSame(HilosAgentType::HILOS_USERS_LIBRARY, $routes[$page]->fallbackAgentType);
+        }
+        self::assertSame(
+            HilosAgentType::HILOS_USER,
+            Hilos::getActionAgentRoutes()[HilosSignalConstants::HILOS_LINK_OAUTH_START],
+        );
+    }
+
     /** Moderation uses one placed framework rules writer and one placed moderator for the cluster. */
     public function testModerationUsesFrameworkSingletonsSettingsAndSchemaUnit(): void
     {
@@ -1393,11 +1414,21 @@ final class TasksTopologyRegistryTest extends TestCase
         self::assertInstanceOf(ContactsPage::class, $factory->getPage(ContactsPage::PAGE));
     }
 
-    /** The Daemon environment page names the node whose replica serves it. */
-    public function testOnlyDaemonEnvironmentPageUsesNodeAddressedSubscription(): void
+    /**
+     * The profile pages name the person behind the connection, and the Daemon environment pages
+     * name the node whose replica serves them.
+     */
+    public function testOnlyListedProfileAndDaemonEnvironmentPagesNameAnInstance(): void
     {
         $routes = Hilos::getPageAgentIndexRoutes();
-        $this->assertSame([DaemonEnvPage::PAGE, DaemonEnvOrphansPage::PAGE], array_keys($routes));
+        $this->assertSame([
+            DaemonEnvPage::PAGE,
+            DaemonEnvOrphansPage::PAGE,
+            ProfilePage::PAGE,
+            ProfileSignInPage::PAGE,
+            ProfileSecurityPage::PAGE,
+            ProfileDataPage::PAGE,
+        ], array_keys($routes));
         foreach ([DaemonEnvPage::PAGE, DaemonEnvOrphansPage::PAGE] as $page) {
             $this->assertSame('node_param', $routes[$page]->source->value);
             $this->assertSame('nodeId', $routes[$page]->param);
@@ -2408,8 +2439,8 @@ final class TasksTopologyRegistryTest extends TestCase
     public function testProfileSignInPageIsActivated(): void
     {
         $this->assertSame(ProfileSignInPage::class, Hilos::PAGES[HilosPageConstants::HILOS_PROFILE_SIGN_IN]);
-        $this->assertSame(AgentType::TASKS, ProfileSignInPage::SUBSCRIPTION_AGENT_TYPE);
-        $this->assertSame(AgentType::TASKS, Hilos::getPageRoutes()[HilosPageConstants::HILOS_PROFILE_SIGN_IN]);
+        $this->assertSame(HilosAgentType::HILOS_USER, ProfileSignInPage::SUBSCRIPTION_AGENT_TYPE);
+        $this->assertSame(HilosAgentType::HILOS_USER, Hilos::getPageRoutes()[HilosPageConstants::HILOS_PROFILE_SIGN_IN]);
         $this->assertSame(
             HilosPageConstants::HILOS_PROFILE_SIGN_IN,
             Hilos::getPageActionRoutes()[HilosSignalConstants::HILOS_LINK_OAUTH_START],

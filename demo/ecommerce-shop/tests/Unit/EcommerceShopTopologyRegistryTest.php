@@ -629,14 +629,30 @@ final class EcommerceShopTopologyRegistryTest extends TestCase
         }
     }
 
-    public function testProfileAndProfileDataPagesAreServedByEcommerceShopAgentWithTheirSources(): void
+    /** Every profile page goes to the agent of the person behind the tab. */
+    public function testProfilePagesNameThePersonBehindTheConnection(): void
+    {
+        $routes = Hilos::getPageAgentIndexRoutes();
+        foreach ([
+            ProfileNotificationsPage::PAGE,
+            ProfilePage::PAGE,
+            ProfileDataPage::PAGE,
+        ] as $page) {
+            self::assertSame(HilosAgentType::HILOS_USER, Hilos::getPageRoutes()[$page]);
+            self::assertSame('session_user', $routes[$page]->source->value);
+            self::assertNull($routes[$page]->param);
+            self::assertSame(HilosAgentType::HILOS_USERS_LIBRARY, $routes[$page]->fallbackAgentType);
+        }
+    }
+
+    public function testProfileAndProfileDataPagesAreServedByThePersonsAgentWithTheirSources(): void
     {
         self::assertSame(ProfilePage::class, Hilos::PAGES[ProfilePage::PAGE]);
         self::assertSame(ProfileDataPage::class, Hilos::PAGES[ProfileDataPage::PAGE]);
-        self::assertSame(AgentType::ECOMMERCE_SHOP, ProfilePage::SUBSCRIPTION_AGENT_TYPE);
-        self::assertSame(AgentType::ECOMMERCE_SHOP, ProfileDataPage::SUBSCRIPTION_AGENT_TYPE);
-        self::assertSame(AgentType::ECOMMERCE_SHOP, Hilos::getPageRoutes()[ProfilePage::PAGE]);
-        self::assertSame(AgentType::ECOMMERCE_SHOP, Hilos::getPageRoutes()[ProfileDataPage::PAGE]);
+        self::assertSame(HilosAgentType::HILOS_USER, ProfilePage::SUBSCRIPTION_AGENT_TYPE);
+        self::assertSame(HilosAgentType::HILOS_USER, ProfileDataPage::SUBSCRIPTION_AGENT_TYPE);
+        self::assertSame(HilosAgentType::HILOS_USER, Hilos::getPageRoutes()[ProfilePage::PAGE]);
+        self::assertSame(HilosAgentType::HILOS_USER, Hilos::getPageRoutes()[ProfileDataPage::PAGE]);
         self::assertSame(PageAccessLevel::AUTHENTICATED, ProfilePage::ACCESS_LEVEL);
         self::assertSame(PageAccessLevel::AUTHENTICATED, ProfileDataPage::ACCESS_LEVEL);
         self::assertSame([HilosProfileIdentitiesBrowserList::class], ProfilePage::REQUIRED_LISTS);
@@ -1514,7 +1530,8 @@ final class EcommerceShopTopologyRegistryTest extends TestCase
     }
 
     /**
-     * Product uses the slug, Cart and Checkout use the connection's owner, and Daemon uses the named node.
+     * Product uses the slug, Cart and Checkout use the connection's owner, Daemon uses the named node, and
+     * the profile pages use the person behind the connection.
      */
     public function testIndexedPagesUseTheAddressDeclaredByTheirRoute(): void
     {
@@ -1525,6 +1542,9 @@ final class EcommerceShopTopologyRegistryTest extends TestCase
             CheckoutPage::PAGE,
             DaemonEnvPage::PAGE,
             DaemonEnvOrphansPage::PAGE,
+            ProfileNotificationsPage::PAGE,
+            ProfilePage::PAGE,
+            ProfileDataPage::PAGE,
         ], array_keys($routes));
         $this->assertSame(AgentType::PRODUCT, Hilos::getPageRoutes()[ProductPage::PAGE]);
         $this->assertSame(PageAccessLevel::PUBLIC, ProductPage::ACCESS_LEVEL);
@@ -3125,7 +3145,7 @@ final class EcommerceShopTopologyRegistryTest extends TestCase
         $this->assertSame(AgentType::HILOS_INDEX, CommunicationsChannelPage::SUBSCRIPTION_AGENT_TYPE);
         $this->assertSame(AgentType::HILOS_INDEX, CommunicationsChannelConfigurationPage::SUBSCRIPTION_AGENT_TYPE);
         $this->assertSame(AgentType::HILOS_INDEX, CommunicationsDeliveriesPage::SUBSCRIPTION_AGENT_TYPE);
-        $this->assertSame(AgentType::ECOMMERCE_SHOP, ProfileNotificationsPage::SUBSCRIPTION_AGENT_TYPE);
+        $this->assertSame(HilosAgentType::HILOS_USER, ProfileNotificationsPage::SUBSCRIPTION_AGENT_TYPE);
 
         $this->assertSame(
             HilosCommunicationsChannelsTable::class,

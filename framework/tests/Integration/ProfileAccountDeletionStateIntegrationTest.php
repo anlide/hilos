@@ -487,9 +487,6 @@ abstract class ProfileDeletionApp extends Hilos
 /** The profile root moved to the agent of the person behind the connection. */
 final class ProfileDeletionPage extends AbstractHilosProfilePage
 {
-    public const string SUBSCRIPTION_AGENT_TYPE = self::PERSON_SUBSCRIPTION_AGENT_TYPE;
-    public const array SUBSCRIPTION_AGENT_INDEX = self::PERSON_SUBSCRIPTION_AGENT_INDEX;
-
     /**
      * @param string $acceptKey Subscribing connection
      * @return ?PagePayload The root's part of the answer without the common snapshot
@@ -504,16 +501,19 @@ final class ProfileDeletionPage extends AbstractHilosProfilePage
 final class ProfileDeletionSharedPage extends AbstractHilosProfilePage
 {
     public const string SUBSCRIPTION_AGENT_TYPE = HilosAgentType::HILOS_INDEX;
+    public const array SUBSCRIPTION_AGENT_INDEX = [];
 }
 
 final class ProfileDeletionSignInPage extends AbstractHilosProfileSignInPage
 {
     public const string SUBSCRIPTION_AGENT_TYPE = HilosAgentType::HILOS_INDEX;
+    public const array SUBSCRIPTION_AGENT_INDEX = [];
 }
 
 final class ProfileDeletionSecurityPage extends AbstractHilosProfileSecurityPage
 {
     public const string SUBSCRIPTION_AGENT_TYPE = HilosAgentType::HILOS_INDEX;
+    public const array SUBSCRIPTION_AGENT_INDEX = [];
 }
 
 /** A person's agent that counts how often its profile memory is opened. */

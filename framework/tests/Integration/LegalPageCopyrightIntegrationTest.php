@@ -413,4 +413,5 @@ final class LegalCopyrightPrivacyHistoryPage extends AbstractHilosPrivacyHistory
 final class LegalCopyrightProfileHistoryPage extends AbstractHilosProfileAgreementsHistoryPage
 {
     public const string SUBSCRIPTION_AGENT_TYPE = HilosAgentType::HILOS_USERS_LIBRARY;
+    public const array SUBSCRIPTION_AGENT_INDEX = [];
 }

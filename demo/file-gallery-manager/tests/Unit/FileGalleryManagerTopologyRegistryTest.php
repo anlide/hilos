@@ -501,15 +501,18 @@ final class FileGalleryManagerTopologyRegistryTest extends TestCase
 
     /**
      * Each page is served by the agent that owns its section and binds exactly the tables, cards
-     * and lists its screen reads: the carrier's own shell and profile on the project agent, the
-     * public and admin pages on the index, every other section on its own framework agent - the
-     * node's environment on the agent of the node that answers it.
+     * and lists its screen reads: the carrier's own shell on the project agent, the profile on the
+     * agent of the person behind the connection, the public and admin pages on the index, every
+     * other section on its own framework agent - the node's environment on the agent of the node
+     * that answers it.
      */
     public function testPagesAreServedByTheirSectionOwnersWithTheirBindings(): void
     {
         $owners = [
             AgentType::FILE_GALLERY_MANAGER => [
                 MainPage::class,
+            ],
+            HilosAgentType::HILOS_USER => [
                 ProfilePage::class,
                 ProfileNotificationsPage::class,
                 ProfileDataPage::class,
@@ -664,11 +667,27 @@ final class FileGalleryManagerTopologyRegistryTest extends TestCase
         self::assertSame(self::byPage($lists), self::byPage(Hilos::PAGE_LISTS));
     }
 
-    public function testProfileDataPageIsServedByFileGalleryManagerAgentWithItsSources(): void
+    /** Every profile page goes to the agent of the person behind the tab. */
+    public function testProfilePagesNameThePersonBehindTheConnection(): void
+    {
+        $routes = Hilos::getPageAgentIndexRoutes();
+        foreach ([
+            ProfilePage::PAGE,
+            ProfileNotificationsPage::PAGE,
+            ProfileDataPage::PAGE,
+        ] as $page) {
+            self::assertSame(HilosAgentType::HILOS_USER, Hilos::getPageRoutes()[$page]);
+            self::assertSame('session_user', $routes[$page]->source->value);
+            self::assertNull($routes[$page]->param);
+            self::assertSame(HilosAgentType::HILOS_USERS_LIBRARY, $routes[$page]->fallbackAgentType);
+        }
+    }
+
+    public function testProfileDataPageIsServedByThePersonsAgentWithItsSources(): void
     {
         self::assertSame(ProfileDataPage::class, Hilos::PAGES[ProfileDataPage::PAGE]);
-        self::assertSame(AgentType::FILE_GALLERY_MANAGER, ProfileDataPage::SUBSCRIPTION_AGENT_TYPE);
-        self::assertSame(AgentType::FILE_GALLERY_MANAGER, Hilos::getPageRoutes()[ProfileDataPage::PAGE]);
+        self::assertSame(HilosAgentType::HILOS_USER, ProfileDataPage::SUBSCRIPTION_AGENT_TYPE);
+        self::assertSame(HilosAgentType::HILOS_USER, Hilos::getPageRoutes()[ProfileDataPage::PAGE]);
         self::assertSame(PageAccessLevel::AUTHENTICATED, ProfileDataPage::ACCESS_LEVEL);
         self::assertSame([HilosProfileIdentitiesBrowserList::class], ProfileDataPage::REQUIRED_LISTS);
         self::assertSame(

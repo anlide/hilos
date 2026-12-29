@@ -34,15 +34,14 @@ abstract class AbstractHilosProfileSectionPage extends AbstractPage
     public const PageAccessLevel ACCESS_LEVEL = PageAccessLevel::AUTHENTICATED;
 
     /**
-     * Agent type of a section served by the agent of the person behind the connection (HIL-2701).
+     * Agent type of a profile section: the agent of the person behind the connection (HIL-2701).
      *
-     * A section takes it, with the index below, by naming both in its own SUBSCRIPTION_AGENT_TYPE and
-     * SUBSCRIPTION_AGENT_INDEX. This class leaves those two empty: the agent of every other section is its project's choice.
+     * This class holds the address, the type here and the index below; a project's page names neither.
      */
-    public const string PERSON_SUBSCRIPTION_AGENT_TYPE = HilosAgentType::HILOS_USER;
+    public const string SUBSCRIPTION_AGENT_TYPE = HilosAgentType::HILOS_USER;
 
     /** Address of that agent: the person behind the connection, and the users library while nobody is signed in. */
-    public const array PERSON_SUBSCRIPTION_AGENT_INDEX = [
+    public const array SUBSCRIPTION_AGENT_INDEX = [
         PageAgentIndexKey::SOURCE => PageAgentIndexSource::SESSION_USER,
         PageAgentIndexKey::FALLBACK_AGENT_TYPE => HilosAgentType::HILOS_USERS_LIBRARY,
     ];

@@ -195,22 +195,18 @@ abstract class PersonPageTestHilos extends Hilos
 
 final class PersonPageTestAgreementsPage extends AbstractHilosProfileAgreementsPage
 {
-    public const string SUBSCRIPTION_AGENT_TYPE = self::PERSON_SUBSCRIPTION_AGENT_TYPE;
-    public const array SUBSCRIPTION_AGENT_INDEX = self::PERSON_SUBSCRIPTION_AGENT_INDEX;
 }
 
 final class PersonPageTestNotificationsPage extends AbstractHilosProfileNotificationsPage
 {
     /** Keeps the account standing, which the access gate would read from the database, out of these cases. */
     public const bool OPEN_WHILE_FROZEN = true;
-
-    public const string SUBSCRIPTION_AGENT_TYPE = self::PERSON_SUBSCRIPTION_AGENT_TYPE;
-    public const array SUBSCRIPTION_AGENT_INDEX = self::PERSON_SUBSCRIPTION_AGENT_INDEX;
 }
 
 final class PersonPageTestSharedHistoryPage extends AbstractHilosProfileAgreementsHistoryPage
 {
     public const string SUBSCRIPTION_AGENT_TYPE = HilosAgentType::HILOS_INDEX;
+    public const array SUBSCRIPTION_AGENT_INDEX = [];
 }
 
 /** Resolves the person behind a connection from its runtime row and overrides no fan-out hook. */

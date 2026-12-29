@@ -530,7 +530,7 @@ final class HilosWebsiteTopologyRegistryTest extends TestCase
         self::assertInstanceOf(ContactsPage::class, $factory->getPage(ContactsPage::PAGE));
     }
 
-    /** Every served profile section is the site agent's and binds the common personal identity source once. */
+    /** Every served profile section is the person's agent's and binds the common personal identity source once. */
     public function testEveryProfileSectionBindsTheIdentityList(): void
     {
         self::assertSame(
@@ -543,8 +543,8 @@ final class HilosWebsiteTopologyRegistryTest extends TestCase
             ProfileSignInPage::class,
         ] as $page) {
             self::assertSame($page, Hilos::PAGES[$page::PAGE]);
-            self::assertSame(AgentType::WEBSITE, $page::SUBSCRIPTION_AGENT_TYPE);
-            self::assertSame(AgentType::WEBSITE, Hilos::getPageRoutes()[$page::PAGE]);
+            self::assertSame(HilosAgentType::HILOS_USER, $page::SUBSCRIPTION_AGENT_TYPE);
+            self::assertSame(HilosAgentType::HILOS_USER, Hilos::getPageRoutes()[$page::PAGE]);
             self::assertSame([HilosProfileIdentitiesBrowserList::class], $page::REQUIRED_LISTS);
             self::assertSame(
                 HilosProfileIdentitiesBrowserList::BINDING,
@@ -553,11 +553,31 @@ final class HilosWebsiteTopologyRegistryTest extends TestCase
         }
     }
 
-    public function testProfileDataPageIsServedByHilosWebsiteAgentWithItsSources(): void
+    /** Every profile page goes to the agent of the person behind the tab, and the link start follows its page there. */
+    public function testProfilePagesNameThePersonBehindTheConnection(): void
+    {
+        $routes = Hilos::getPageAgentIndexRoutes();
+        foreach ([
+            ProfilePage::PAGE,
+            ProfileDataPage::PAGE,
+            ProfileSignInPage::PAGE,
+        ] as $page) {
+            self::assertSame(HilosAgentType::HILOS_USER, Hilos::getPageRoutes()[$page]);
+            self::assertSame('session_user', $routes[$page]->source->value);
+            self::assertNull($routes[$page]->param);
+            self::assertSame(HilosAgentType::HILOS_USERS_LIBRARY, $routes[$page]->fallbackAgentType);
+        }
+        self::assertSame(
+            HilosAgentType::HILOS_USER,
+            Hilos::getActionAgentRoutes()[HilosSignalConstants::HILOS_LINK_OAUTH_START],
+        );
+    }
+
+    public function testProfileDataPageIsServedByThePersonsAgentWithItsSources(): void
     {
         self::assertSame(ProfileDataPage::class, Hilos::PAGES[ProfileDataPage::PAGE]);
-        self::assertSame(AgentType::WEBSITE, ProfileDataPage::SUBSCRIPTION_AGENT_TYPE);
-        self::assertSame(AgentType::WEBSITE, Hilos::getPageRoutes()[ProfileDataPage::PAGE]);
+        self::assertSame(HilosAgentType::HILOS_USER, ProfileDataPage::SUBSCRIPTION_AGENT_TYPE);
+        self::assertSame(HilosAgentType::HILOS_USER, Hilos::getPageRoutes()[ProfileDataPage::PAGE]);
         self::assertSame(PageAccessLevel::AUTHENTICATED, ProfileDataPage::ACCESS_LEVEL);
         self::assertSame([HilosProfileIdentitiesBrowserList::class], ProfileDataPage::REQUIRED_LISTS);
         self::assertSame(
@@ -1454,7 +1474,13 @@ final class HilosWebsiteTopologyRegistryTest extends TestCase
         }
 
         $indexRoutes = Hilos::getPageAgentIndexRoutes();
-        self::assertSame([DaemonEnvPage::PAGE, DaemonEnvOrphansPage::PAGE], array_keys($indexRoutes));
+        self::assertSame([
+            DaemonEnvPage::PAGE,
+            DaemonEnvOrphansPage::PAGE,
+            ProfilePage::PAGE,
+            ProfileDataPage::PAGE,
+            ProfileSignInPage::PAGE,
+        ], array_keys($indexRoutes));
         foreach ([DaemonEnvPage::PAGE, DaemonEnvOrphansPage::PAGE] as $page) {
             self::assertSame('node_param', $indexRoutes[$page]->source->value);
             self::assertSame('nodeId', $indexRoutes[$page]->param);

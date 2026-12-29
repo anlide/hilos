@@ -22,8 +22,4 @@ final class ProfilePage extends AbstractHilosProfilePage
 {
     /** @var list<string> The tab's uploads: its connection state names a refused picture by the upload's file name */
     public const array READS_RT = [HilosUpload::RT_COLLECTION];
-
-    public const string SUBSCRIPTION_AGENT_TYPE = self::PERSON_SUBSCRIPTION_AGENT_TYPE;
-
-    public const array SUBSCRIPTION_AGENT_INDEX = self::PERSON_SUBSCRIPTION_AGENT_INDEX;
 }

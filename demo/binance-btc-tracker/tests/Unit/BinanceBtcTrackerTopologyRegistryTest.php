@@ -390,14 +390,30 @@ final class BinanceBtcTrackerTopologyRegistryTest extends TestCase
         }
     }
 
-    public function testProfileAndProfileDataPagesAreServedByBinanceBtcTrackerAgentWithTheirSources(): void
+    /** Every profile page goes to the agent of the person behind the tab. */
+    public function testProfilePagesNameThePersonBehindTheConnection(): void
+    {
+        $routes = Hilos::getPageAgentIndexRoutes();
+        foreach ([
+            ProfileNotificationsPage::PAGE,
+            ProfilePage::PAGE,
+            ProfileDataPage::PAGE,
+        ] as $page) {
+            self::assertSame(HilosAgentType::HILOS_USER, Hilos::getPageRoutes()[$page]);
+            self::assertSame('session_user', $routes[$page]->source->value);
+            self::assertNull($routes[$page]->param);
+            self::assertSame(HilosAgentType::HILOS_USERS_LIBRARY, $routes[$page]->fallbackAgentType);
+        }
+    }
+
+    public function testProfileAndProfileDataPagesAreServedByThePersonsAgentWithTheirSources(): void
     {
         self::assertSame(ProfilePage::class, Hilos::PAGES[ProfilePage::PAGE]);
         self::assertSame(ProfileDataPage::class, Hilos::PAGES[ProfileDataPage::PAGE]);
-        self::assertSame(AgentType::BINANCE_BTC_TRACKER, ProfilePage::SUBSCRIPTION_AGENT_TYPE);
-        self::assertSame(AgentType::BINANCE_BTC_TRACKER, ProfileDataPage::SUBSCRIPTION_AGENT_TYPE);
-        self::assertSame(AgentType::BINANCE_BTC_TRACKER, Hilos::getPageRoutes()[ProfilePage::PAGE]);
-        self::assertSame(AgentType::BINANCE_BTC_TRACKER, Hilos::getPageRoutes()[ProfileDataPage::PAGE]);
+        self::assertSame(HilosAgentType::HILOS_USER, ProfilePage::SUBSCRIPTION_AGENT_TYPE);
+        self::assertSame(HilosAgentType::HILOS_USER, ProfileDataPage::SUBSCRIPTION_AGENT_TYPE);
+        self::assertSame(HilosAgentType::HILOS_USER, Hilos::getPageRoutes()[ProfilePage::PAGE]);
+        self::assertSame(HilosAgentType::HILOS_USER, Hilos::getPageRoutes()[ProfileDataPage::PAGE]);
         self::assertSame(PageAccessLevel::AUTHENTICATED, ProfilePage::ACCESS_LEVEL);
         self::assertSame(PageAccessLevel::AUTHENTICATED, ProfileDataPage::ACCESS_LEVEL);
         self::assertSame([HilosProfileIdentitiesBrowserList::class], ProfilePage::REQUIRED_LISTS);
@@ -1253,11 +1269,20 @@ final class BinanceBtcTrackerTopologyRegistryTest extends TestCase
         self::assertSame([BinanceBtcTrackerTableContext::hilosAnalyticsBrowserSessions => []], Hilos::PAGE_TABLES[PersonPage::PAGE]);
     }
 
-    /** The Daemon environment page names the node whose replica serves it. */
-    public function testOnlyDaemonEnvironmentPageUsesNodeAddressedSubscription(): void
+    /**
+     * The profile pages name the person behind the connection, and the Daemon environment pages
+     * name the node whose replica serves them.
+     */
+    public function testOnlyListedProfileAndDaemonEnvironmentPagesNameAnInstance(): void
     {
         $routes = Hilos::getPageAgentIndexRoutes();
-        $this->assertSame([DaemonEnvPage::PAGE, DaemonEnvOrphansPage::PAGE], array_keys($routes));
+        $this->assertSame([
+            DaemonEnvPage::PAGE,
+            DaemonEnvOrphansPage::PAGE,
+            ProfileNotificationsPage::PAGE,
+            ProfilePage::PAGE,
+            ProfileDataPage::PAGE,
+        ], array_keys($routes));
         foreach ([DaemonEnvPage::PAGE, DaemonEnvOrphansPage::PAGE] as $page) {
             $this->assertSame('node_param', $routes[$page]->source->value);
             $this->assertSame('nodeId', $routes[$page]->param);
@@ -1481,9 +1506,6 @@ final class BinanceBtcTrackerTopologyRegistryTest extends TestCase
         $this->assertSame(BinanceBtcTrackerAgentDaemon::class, AgentRegistry::daemonClass($entry));
         $this->assertFalse(AgentRegistry::requiresIndex($entry));
         $this->assertTrue((new BinanceBtcTrackerAgentDaemon())->requiresMonopolisticProcess());
-        // The person's own channel switches are a profile page, and a profile page is the app
-        // agent's, as in chat - not the index agent's, which serves the admin sections.
-        $this->assertSame(AgentType::BINANCE_BTC_TRACKER, ProfileNotificationsPage::SUBSCRIPTION_AGENT_TYPE);
     }
 
     public function testHilosPagesAreOwnedByTheIndexAgent(): void

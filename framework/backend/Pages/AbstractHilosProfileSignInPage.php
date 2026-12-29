@@ -32,10 +32,10 @@ use Hilos\HilosException;
 use Random\RandomException;
 
 /**
- * The current user's ways to sign in, served by the project's agent (HIL-493).
+ * The current user's ways to sign in, served by the person's own agent (HIL-493).
  *
- * The framework owns the page identity and the authenticated access level. The project binds
- * its agent and the browser list of identities. The provider-link start belongs here because
+ * The framework owns the page identity, the authenticated access level and the agent's address.
+ * The project binds the browser list of identities. The provider-link start belongs here because
  * it writes nothing: it signs a state and returns a URL. Every submit that writes an account
  * stays with the users library, which owns those tables (HIL-1137).
  *

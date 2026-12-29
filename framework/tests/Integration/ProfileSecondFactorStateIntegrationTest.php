@@ -432,6 +432,7 @@ abstract class ProfileSecondFactorApp extends Hilos
 final class ProfileSecondFactorPage extends AbstractHilosProfileSecurityPage
 {
     public const string SUBSCRIPTION_AGENT_TYPE = HilosAgentType::HILOS_INDEX;
+    public const array SUBSCRIPTION_AGENT_INDEX = [];
 
     public const string OWN_SECTION = 'fixtureTab';
 

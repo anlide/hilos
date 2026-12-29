@@ -4,19 +4,19 @@ declare(strict_types=1);
 
 namespace Demo\EcommerceShop\Pages\Hilos;
 
-use Demo\EcommerceShop\Agents\EcommerceShopAgent;
-use Demo\EcommerceShop\Constants\AgentType;
+use Demo\EcommerceShop\Agents\Hilos\UserAgent;
+use Demo\EcommerceShop\Agents\Hilos\UsersLibraryAgent;
 use Hilos\Pages\AbstractHilosProfilePage;
 
 /**
  * Ecommerce Shop binding of the framework current-user profile page.
  *
- * Binds the app agent that serves it. Account writes remain on the users library; the profile
- * is a reading surface.
+ * Served by the person's own agent, which answers the account deletion state from its memory;
+ * a guest is refused at the users library.
+ * Account writes remain on the users library; the profile is a reading surface.
  *
- * @property EcommerceShopAgent $agent
+ * @property UserAgent|UsersLibraryAgent $agent
  */
 final class ProfilePage extends AbstractHilosProfilePage
 {
-    public const string SUBSCRIPTION_AGENT_TYPE = AgentType::ECOMMERCE_SHOP;
 }

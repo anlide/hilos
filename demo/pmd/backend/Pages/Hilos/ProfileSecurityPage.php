@@ -19,7 +19,4 @@ use Hilos\Pages\AbstractHilosProfileSecurityPage;
  */
 final class ProfileSecurityPage extends AbstractHilosProfileSecurityPage
 {
-    public const string SUBSCRIPTION_AGENT_TYPE = self::PERSON_SUBSCRIPTION_AGENT_TYPE;
-
-    public const array SUBSCRIPTION_AGENT_INDEX = self::PERSON_SUBSCRIPTION_AGENT_INDEX;
 }

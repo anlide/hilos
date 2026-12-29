@@ -15,7 +15,4 @@ use Hilos\Pages\AbstractHilosProfileNotificationsPage;
  */
 final class ProfileNotificationsPage extends AbstractHilosProfileNotificationsPage
 {
-    public const string SUBSCRIPTION_AGENT_TYPE = self::PERSON_SUBSCRIPTION_AGENT_TYPE;
-
-    public const array SUBSCRIPTION_AGENT_INDEX = self::PERSON_SUBSCRIPTION_AGENT_INDEX;
 }

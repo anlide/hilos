@@ -1011,20 +1011,21 @@ because Notifications is the only link.
 
 ### Profile subscription and head API
 
-Every framework profile page extends
-`AbstractHilosProfileSectionPage`. Its final `buildPagePayload()` resolves the
-authenticated acting user and combines the common `profilePhoto` feature flag
-and `secondFactor` snapshot with the page's `buildProfilePagePayload()`
-contribution through `PagePayload::over()`. The required
-`HilosProfileIdentitiesBrowserList` supplies `profileIdentities` in that same
-initial `page_response`. Its final `onSubscribeAfterResponse()` joins the
-existing `SecondFactorGroup` for a section at a shared agent, while the socket
-master binds that group to the opening of a section served by its person
-([What a subscription reads](instance-owners.md#what-a-subscription-reads)); it
+Every framework profile page extends `AbstractHilosProfileSectionPage`, which
+holds its address: the agent of the person behind the connection
+([What a subscription reads](instance-owners.md#what-a-subscription-reads)).
+Its final `buildPagePayload()` resolves the authenticated acting user and
+combines the common `profilePhoto` feature flag and `secondFactor` snapshot with
+the page's `buildProfilePagePayload()` contribution through
+`PagePayload::over()`. The required `HilosProfileIdentitiesBrowserList` supplies
+`profileIdentities` in that same initial `page_response`. The socket master
+binds the existing `SecondFactorGroup` to the opening of a section served by its
+person; the final `onSubscribeAfterResponse()` joins that group only for a
+section at a shared agent, and no demo registers such a section. For both it
 then calls the protected `onProfileSubscribeAfterResponse()` hook, so project
-overrides keep the common snapshot and membership. The Security page does not build a second copy of the
-second-factor state. These hooks add no action request, signal, DTO, or response
-envelope.
+overrides keep the common snapshot and membership. The Security page does not
+build a second copy of the second-factor state. These hooks add no action
+request, signal, DTO, or response envelope.
 
 The Overview keeps its own account-deletion state, `AccountDeletionGroup`, and
 `HilosProfileTimeZones` list. Its body retains Account, the name and verified

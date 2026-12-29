@@ -325,6 +325,8 @@ final class ProfileHeadPageTest extends IntegrationTestCase
 /** Uses an existing page address only inside this test; no product registration changes. */
 final class ProfileHeadProjectHookPage extends AbstractHilosProfileSignInPage
 {
+    public const array SUBSCRIPTION_AGENT_INDEX = [];
+
     public const string AFTER_RESPONSE = 'profile_head_after_response';
 
     /**

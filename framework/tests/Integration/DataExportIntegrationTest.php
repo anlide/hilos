@@ -1244,6 +1244,7 @@ final class DataExportWireRouter extends SignalRouter
 final class DataExportWireProfilePage extends AbstractHilosProfileDataPage
 {
     public const string SUBSCRIPTION_AGENT_TYPE = DataExportWireAgent::AGENT_TYPE;
+    public const array SUBSCRIPTION_AGENT_INDEX = [];
 }
 
 /** Allows a persisted export state to be published through its real group route. */

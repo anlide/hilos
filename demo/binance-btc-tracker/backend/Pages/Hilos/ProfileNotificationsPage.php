@@ -4,16 +4,18 @@ declare(strict_types=1);
 
 namespace Demo\BinanceBtcTracker\Pages\Hilos;
 
-use Demo\BinanceBtcTracker\Agents\BinanceBtcTrackerAgent;
-use Demo\BinanceBtcTracker\Constants\AgentType;
+use Demo\BinanceBtcTracker\Agents\Hilos\UserAgent;
+use Demo\BinanceBtcTracker\Agents\Hilos\UsersLibraryAgent;
 use Hilos\Pages\AbstractHilosProfileNotificationsPage;
 
 /**
- * Binance-btc-tracker binding of the framework current-user notification channels page.
+ * Binance BTC Tracker binding of the framework current-user notification channels page.
  *
- * @property BinanceBtcTrackerAgent $agent
+ * Served by the person's own agent, which takes the channel preferences and addresses from its
+ * memory; a guest is refused at the users library.
+ *
+ * @property UserAgent|UsersLibraryAgent $agent
  */
 final class ProfileNotificationsPage extends AbstractHilosProfileNotificationsPage
 {
-    public const string SUBSCRIPTION_AGENT_TYPE = AgentType::BINANCE_BTC_TRACKER;
 }

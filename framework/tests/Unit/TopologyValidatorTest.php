@@ -57,6 +57,7 @@ use Hilos\Core\Browser\Config\BrowserTableFieldKey;
 use Hilos\Core\Group\AbstractGroup;
 use Hilos\Core\Page\AbstractPage;
 use Hilos\Core\Page\HilosPageFactory;
+use Hilos\Pages\AbstractHilosProfileDataPage;
 use Hilos\Pages\AbstractHilosTermsPage;
 use Hilos\Pages\AbstractHilosPrivacyPage;
 use Hilos\Pages\AbstractHilosTermsHistoryPage;
@@ -1044,6 +1045,19 @@ final class TopologyValidatorTest extends TestCase
         }
 
         $this->fail('Expected topology validation to fail');
+    }
+
+    /** A profile page that names only its project's shared agent keeps the inherited index, and startup refuses the pair. */
+    public function testProfilePageNamingOnlyItsSharedAgentFails(): void
+    {
+        $this->assertTopologyErrors(
+            static fn(): mixed => TopologySharedAgentProfileHilos::validateTopology(),
+            [
+                'PAGES[' . TopologySharedAgentProfilePage::PAGE . '] class ' . TopologySharedAgentProfilePage::class
+                    . ' SUBSCRIPTION_AGENT_INDEX with source ' . PageAgentIndexSource::SESSION_USER->value
+                    . ' requires a registered indexed non-NODE SUBSCRIPTION_AGENT_TYPE',
+            ],
+        );
     }
 
     public function testPerInstanceFallbackAgentTypeMissingFromAgentsFails(): void
@@ -7415,6 +7429,18 @@ final class TopologyPerInstanceSessionUserWithoutOwnerPage extends AbstractPage
     public const PageAccessLevel ACCESS_LEVEL = TopologyPerInstanceSessionUserPage::ACCESS_LEVEL;
 
     public const array SUBSCRIPTION_AGENT_INDEX = TopologyPerInstanceSessionUserPage::SUBSCRIPTION_AGENT_INDEX;
+}
+
+final class TopologySharedAgentProfilePage extends AbstractHilosProfileDataPage
+{
+    public const string SUBSCRIPTION_AGENT_TYPE = TopologyValidAgent::AGENT_TYPE;
+}
+
+final class TopologySharedAgentProfileHilos extends TopologyNodeAddressedPageHilos
+{
+    public const array PAGES = [TopologySharedAgentProfilePage::PAGE => TopologySharedAgentProfilePage::class];
+
+    public const array AGENTS = [TopologyValidAgent::AGENT_TYPE => parent::AGENTS[TopologyValidAgent::AGENT_TYPE]];
 }
 
 final class TopologyPerInstancePageHilos extends HilosFacade

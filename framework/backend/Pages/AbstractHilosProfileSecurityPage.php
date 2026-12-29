@@ -14,9 +14,9 @@ use Hilos\Core\Browser\Config\BrowserConfigKey;
  * AbstractHilosProfileSecurityPage - the profile's security page: the second factor (HIL-494).
  *
  * The framework owns the page's identity - key, route `/profile/security`, subscription signal
- * - so every project that signs people in exposes the same section; the concrete subclass
- * binds the agent that serves it. The common profile base supplies authenticated access,
- * the shared snapshot and the second-factor membership.
+ * - so every project that signs people in exposes the same section. The common profile base
+ * supplies the address of the person's agent that serves it, authenticated access, the shared
+ * snapshot and the second-factor membership.
  *
  * It is a READING surface. The subscription answers with the whole section of the person
  * behind the connection ({@see SecondFactorStateProjector}); every submit of the section - the

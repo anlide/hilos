@@ -240,8 +240,8 @@ final class PreferansTopologyRegistryTest extends TestCase
     public function testEveryProfileSectionBindsTheIdentityList(): void
     {
         self::assertSame(ProfilePage::class, Hilos::PAGES[ProfilePage::PAGE]);
-        self::assertSame(AgentType::PREFERANS, ProfilePage::SUBSCRIPTION_AGENT_TYPE);
-        self::assertSame(AgentType::PREFERANS, Hilos::getPageRoutes()[ProfilePage::PAGE]);
+        self::assertSame(HilosAgentType::HILOS_USER, ProfilePage::SUBSCRIPTION_AGENT_TYPE);
+        self::assertSame(HilosAgentType::HILOS_USER, Hilos::getPageRoutes()[ProfilePage::PAGE]);
         self::assertSame(
             HilosProfileIdentitiesBrowserList::class,
             Hilos::BROWSER_LISTS[HilosProfileIdentitiesBrowserList::LIST],
@@ -259,11 +259,27 @@ final class PreferansTopologyRegistryTest extends TestCase
         }
     }
 
-    public function testProfileDataPageIsServedByPreferansAgentWithItsSources(): void
+    /** Every profile page goes to the agent of the person behind the tab. */
+    public function testProfilePagesNameThePersonBehindTheConnection(): void
+    {
+        $routes = Hilos::getPageAgentIndexRoutes();
+        foreach ([
+            ProfileNotificationsPage::PAGE,
+            ProfilePage::PAGE,
+            ProfileDataPage::PAGE,
+        ] as $page) {
+            self::assertSame(HilosAgentType::HILOS_USER, Hilos::getPageRoutes()[$page]);
+            self::assertSame('session_user', $routes[$page]->source->value);
+            self::assertNull($routes[$page]->param);
+            self::assertSame(HilosAgentType::HILOS_USERS_LIBRARY, $routes[$page]->fallbackAgentType);
+        }
+    }
+
+    public function testProfileDataPageIsServedByThePersonsAgentWithItsSources(): void
     {
         self::assertSame(ProfileDataPage::class, Hilos::PAGES[ProfileDataPage::PAGE]);
-        self::assertSame(AgentType::PREFERANS, ProfileDataPage::SUBSCRIPTION_AGENT_TYPE);
-        self::assertSame(AgentType::PREFERANS, Hilos::getPageRoutes()[ProfileDataPage::PAGE]);
+        self::assertSame(HilosAgentType::HILOS_USER, ProfileDataPage::SUBSCRIPTION_AGENT_TYPE);
+        self::assertSame(HilosAgentType::HILOS_USER, Hilos::getPageRoutes()[ProfileDataPage::PAGE]);
         self::assertSame(PageAccessLevel::AUTHENTICATED, ProfileDataPage::ACCESS_LEVEL);
         self::assertSame([HilosProfileIdentitiesBrowserList::class], ProfileDataPage::REQUIRED_LISTS);
         self::assertSame(

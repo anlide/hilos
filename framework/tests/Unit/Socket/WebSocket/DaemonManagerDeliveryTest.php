@@ -3694,21 +3694,16 @@ final class DeliveryTestAgentManager extends AgentManagerDaemon
 
 final class DeliveryTestProfileSecurityPage extends AbstractHilosProfileSectionPage
 {
-    public const string SUBSCRIPTION_AGENT_TYPE = self::PERSON_SUBSCRIPTION_AGENT_TYPE;
-
-    public const array SUBSCRIPTION_AGENT_INDEX = self::PERSON_SUBSCRIPTION_AGENT_INDEX;
 }
 
 /** A profile section its project left at a shared agent. */
 final class DeliveryTestSharedProfilePage extends AbstractHilosProfileSectionPage
 {
+    public const array SUBSCRIPTION_AGENT_INDEX = [];
 }
 
 final class DeliveryTestIdentityProfilePage extends AbstractHilosProfileSectionPage
 {
-    public const string SUBSCRIPTION_AGENT_TYPE = self::PERSON_SUBSCRIPTION_AGENT_TYPE;
-
-    public const array SUBSCRIPTION_AGENT_INDEX = self::PERSON_SUBSCRIPTION_AGENT_INDEX;
 }
 
 final class DeliveryTestOtherPage extends AbstractPage

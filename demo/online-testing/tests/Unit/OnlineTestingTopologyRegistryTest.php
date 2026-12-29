@@ -375,8 +375,8 @@ final class OnlineTestingTopologyRegistryTest extends TestCase
     public function testEveryProfileSectionBindsTheIdentityList(): void
     {
         self::assertSame(ProfilePage::class, Hilos::PAGES[ProfilePage::PAGE]);
-        self::assertSame(AgentType::ONLINE_TESTING, ProfilePage::SUBSCRIPTION_AGENT_TYPE);
-        self::assertSame(AgentType::ONLINE_TESTING, Hilos::getPageRoutes()[ProfilePage::PAGE]);
+        self::assertSame(HilosAgentType::HILOS_USER, ProfilePage::SUBSCRIPTION_AGENT_TYPE);
+        self::assertSame(HilosAgentType::HILOS_USER, Hilos::getPageRoutes()[ProfilePage::PAGE]);
         self::assertSame(
             HilosProfileIdentitiesBrowserList::class,
             Hilos::BROWSER_LISTS[HilosProfileIdentitiesBrowserList::LIST],
@@ -394,11 +394,27 @@ final class OnlineTestingTopologyRegistryTest extends TestCase
         }
     }
 
-    public function testProfileDataPageIsServedByOnlineTestingAgentWithItsSources(): void
+    /** Every profile page goes to the agent of the person behind the tab. */
+    public function testProfilePagesNameThePersonBehindTheConnection(): void
+    {
+        $routes = Hilos::getPageAgentIndexRoutes();
+        foreach ([
+            ProfileNotificationsPage::PAGE,
+            ProfilePage::PAGE,
+            ProfileDataPage::PAGE,
+        ] as $page) {
+            self::assertSame(HilosAgentType::HILOS_USER, Hilos::getPageRoutes()[$page]);
+            self::assertSame('session_user', $routes[$page]->source->value);
+            self::assertNull($routes[$page]->param);
+            self::assertSame(HilosAgentType::HILOS_USERS_LIBRARY, $routes[$page]->fallbackAgentType);
+        }
+    }
+
+    public function testProfileDataPageIsServedByThePersonsAgentWithItsSources(): void
     {
         self::assertSame(ProfileDataPage::class, Hilos::PAGES[ProfileDataPage::PAGE]);
-        self::assertSame(AgentType::ONLINE_TESTING, ProfileDataPage::SUBSCRIPTION_AGENT_TYPE);
-        self::assertSame(AgentType::ONLINE_TESTING, Hilos::getPageRoutes()[ProfileDataPage::PAGE]);
+        self::assertSame(HilosAgentType::HILOS_USER, ProfileDataPage::SUBSCRIPTION_AGENT_TYPE);
+        self::assertSame(HilosAgentType::HILOS_USER, Hilos::getPageRoutes()[ProfileDataPage::PAGE]);
         self::assertSame(PageAccessLevel::AUTHENTICATED, ProfileDataPage::ACCESS_LEVEL);
         self::assertSame([HilosProfileIdentitiesBrowserList::class], ProfileDataPage::REQUIRED_LISTS);
         self::assertSame(
@@ -1190,11 +1206,20 @@ final class OnlineTestingTopologyRegistryTest extends TestCase
         $this->assertSame(array_keys(Hilos::PAGES), array_keys(Hilos::getPageRoutes()));
     }
 
-    /** The Daemon environment page names the node whose replica serves it. */
-    public function testOnlyDaemonEnvironmentPageUsesNodeAddressedSubscription(): void
+    /**
+     * The profile pages name the person behind the connection, and the Daemon environment pages
+     * name the node whose replica serves them.
+     */
+    public function testOnlyListedProfileAndDaemonEnvironmentPagesNameAnInstance(): void
     {
         $routes = Hilos::getPageAgentIndexRoutes();
-        $this->assertSame([DaemonEnvPage::PAGE, DaemonEnvOrphansPage::PAGE], array_keys($routes));
+        $this->assertSame([
+            DaemonEnvPage::PAGE,
+            DaemonEnvOrphansPage::PAGE,
+            ProfileNotificationsPage::PAGE,
+            ProfilePage::PAGE,
+            ProfileDataPage::PAGE,
+        ], array_keys($routes));
         foreach ([DaemonEnvPage::PAGE, DaemonEnvOrphansPage::PAGE] as $page) {
             $this->assertSame('node_param', $routes[$page]->source->value);
             $this->assertSame('nodeId', $routes[$page]->param);
@@ -1902,7 +1927,7 @@ final class OnlineTestingTopologyRegistryTest extends TestCase
         $this->assertSame(AgentType::HILOS_INDEX, CommunicationsChannelPage::SUBSCRIPTION_AGENT_TYPE);
         $this->assertSame(AgentType::HILOS_INDEX, CommunicationsChannelConfigurationPage::SUBSCRIPTION_AGENT_TYPE);
         $this->assertSame(AgentType::HILOS_INDEX, CommunicationsDeliveriesPage::SUBSCRIPTION_AGENT_TYPE);
-        $this->assertSame(AgentType::ONLINE_TESTING, ProfileNotificationsPage::SUBSCRIPTION_AGENT_TYPE);
+        $this->assertSame(HilosAgentType::HILOS_USER, ProfileNotificationsPage::SUBSCRIPTION_AGENT_TYPE);
 
         $this->assertSame(
             [OnlineTestingTableContext::hilosCommunicationsChannels => []],

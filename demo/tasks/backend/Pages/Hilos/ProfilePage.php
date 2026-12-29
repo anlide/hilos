@@ -4,15 +4,19 @@ declare(strict_types=1);
 
 namespace Demo\Tasks\Pages\Hilos;
 
-use Demo\Tasks\Constants\AgentType;
+use Demo\Tasks\Agents\Hilos\UserAgent;
+use Demo\Tasks\Agents\Hilos\UsersLibraryAgent;
 use Hilos\Pages\AbstractHilosProfilePage;
 
 /**
- * Tasks demo binding of the framework's profile root (HIL-1169).
+ * Tasks demo binding of the framework current-user profile page.
  *
- * The framework owns the page and reads the person's sections; this binds the agent that serves it.
+ * Served by the person's own agent, which answers the account deletion state from its memory;
+ * a guest is refused at the users library.
+ * Account writes remain on the users library; the profile is a reading surface.
+ *
+ * @property UserAgent|UsersLibraryAgent $agent
  */
 final class ProfilePage extends AbstractHilosProfilePage
 {
-    public const string SUBSCRIPTION_AGENT_TYPE = AgentType::TASKS;
 }

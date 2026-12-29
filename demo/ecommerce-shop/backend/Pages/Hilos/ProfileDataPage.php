@@ -4,11 +4,18 @@ declare(strict_types=1);
 
 namespace Demo\EcommerceShop\Pages\Hilos;
 
-use Demo\EcommerceShop\Constants\AgentType;
+use Demo\EcommerceShop\Agents\Hilos\UserAgent;
+use Demo\EcommerceShop\Agents\Hilos\UsersLibraryAgent;
 use Hilos\Pages\AbstractHilosProfileDataPage;
 
-/** Binds the framework's personal-data page to the ecommerce-shop agent. */
+/**
+ * Ecommerce Shop binding of the framework current-user personal-data page.
+ *
+ * Served by the person's own agent, which takes the common profile sections from its memory and
+ * reads the person's export state; a guest is refused at the users library.
+ *
+ * @property UserAgent|UsersLibraryAgent $agent
+ */
 final class ProfileDataPage extends AbstractHilosProfileDataPage
 {
-    public const string SUBSCRIPTION_AGENT_TYPE = AgentType::ECOMMERCE_SHOP;
 }

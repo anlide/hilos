@@ -151,44 +151,43 @@ facades.
 
 ### Profile Page Registrations
 
-The framework profile has nine page types. Every profile page registered in chat,
-pmd, concert-tickets, polls and roblox-game-server is served by the person's own
-agent: 35 of the 61 subscriptions below. Each of these pages names
-`PERSON_SUBSCRIPTION_AGENT_TYPE` and `PERSON_SUBSCRIPTION_AGENT_INDEX` of
-`AbstractHilosProfileSectionPage` as its own `SUBSCRIPTION_AGENT_TYPE` and
-`SUBSCRIPTION_AGENT_INDEX`. The index follows the current connection's person
+The framework profile has nine page types. Every profile page a demo registers
+is served by the person's own agent: all 61 subscriptions below.
+`AbstractHilosProfileSectionPage` holds that address as its
+`SUBSCRIPTION_AGENT_TYPE` and `SUBSCRIPTION_AGENT_INDEX`, and no registered page
+names either. The index follows the current connection's person
 (`SESSION_USER`), with the users library as the fallback; the library refuses a
-guest with 401 because there is no person instance to address. The profile pages
-of the remaining eight demos use their demo's shared agent type and have no
-per-person `SUBSCRIPTION_AGENT_INDEX`. That address is the whole switch; what
-follows from it is in [What a subscription reads](architecture/instance-owners.md#what-a-subscription-reads).
+guest with 401 because there is no person instance to address. That address is
+the whole switch; what follows from it, and what a page kept at a shared agent
+names instead, is in
+[What a subscription reads](architecture/instance-owners.md#what-a-subscription-reads).
 Each demo registers its personal `UserAgent` separately; the counts below cover
 only registered profile page subscriptions. The table counts only profile-page
 `SelfConnectionBrowserData` bindings, even where a demo uses that data on other
-pages. These 13 demo registrations total 61 profile page subscriptions.
+pages; a page without the binding carries no `selfConnection` in its answer.
+These 13 demo registrations total 61 profile page subscriptions.
 
-| Demo | Registered profile pages | Count | `SelfConnectionBrowserData` pages | Planned move to the person's agent |
-|---|---|---:|---|---|
-| chat | Overview; Ways to sign in; Notifications; Sessions; Devices; Security; Agreements; Revision history; Your data | 9 | Overview; Sessions | Overview (built, HIL-2701)<br>Ways to sign in (built, HIL-2702)<br>Security (built, HIL-2703)<br>Sessions (built, HIL-2704)<br>Notifications (built, HIL-2705)<br>Devices (built, HIL-2706)<br>Agreements (built, HIL-2707)<br>Revision history (built, HIL-2708)<br>Your data (built, HIL-2709) |
-| pmd | Overview; Ways to sign in; Notifications; Sessions; Devices; Security; Agreements; Your data | 8 | Overview; Sessions | Each listed page subscription (built, HIL-2713) |
-| concert-tickets | Overview; Ways to sign in; Notifications; Sessions; Security; Agreements; Your data | 7 | Overview; Sessions | Each listed page subscription (built, HIL-2713) |
-| polls | Overview; Ways to sign in; Sessions; Security; Agreements; Revision history; Your data | 7 | Overview; Sessions | Each listed page subscription (built, HIL-2713) |
-| roblox-game-server | Overview; Notifications; Sessions; Your data | 4 | Overview; Sessions | Each listed page subscription (built, HIL-2713) |
-| binance-btc-tracker | Overview; Notifications; Your data | 3 | — | Move each listed page subscription (not in the code yet — HIL-2714) |
-| ecommerce-shop | Overview; Notifications; Your data | 3 | — | Move each listed page subscription (not in the code yet — HIL-2714) |
-| file-gallery-manager | Overview; Notifications; Your data | 3 | — | Move each listed page subscription (not in the code yet — HIL-2714) |
-| online-testing | Overview; Notifications; Your data | 3 | — | Move each listed page subscription (not in the code yet — HIL-2714) |
-| preferans | Overview; Notifications; Your data | 3 | — | Move each listed page subscription (not in the code yet — HIL-2714) |
-| hilos-website | Overview; Ways to sign in (no project sign-in providers); Your data | 3 | — | Move each listed page subscription (not in the code yet — HIL-2714) |
-| solar-system-model | Overview; Ways to sign in; Security; Your data | 4 | — | Move each listed page subscription (not in the code yet — HIL-2714) |
-| tasks | Overview; Ways to sign in; Security; Your data | 4 | — | Move each listed page subscription (not in the code yet — HIL-2714) |
+| Demo | Registered profile pages | Count | `SelfConnectionBrowserData` pages |
+|---|---|---:|---|
+| chat | Overview; Ways to sign in; Notifications; Sessions; Devices; Security; Agreements; Revision history; Your data | 9 | Overview; Sessions |
+| pmd | Overview; Ways to sign in; Notifications; Sessions; Devices; Security; Agreements; Your data | 8 | Overview; Sessions |
+| concert-tickets | Overview; Ways to sign in; Notifications; Sessions; Security; Agreements; Your data | 7 | Overview; Sessions |
+| polls | Overview; Ways to sign in; Sessions; Security; Agreements; Revision history; Your data | 7 | Overview; Sessions |
+| roblox-game-server | Overview; Notifications; Sessions; Your data | 4 | Overview; Sessions |
+| binance-btc-tracker | Overview; Notifications; Your data | 3 | — |
+| ecommerce-shop | Overview; Notifications; Your data | 3 | — |
+| file-gallery-manager | Overview; Notifications; Your data | 3 | — |
+| online-testing | Overview; Notifications; Your data | 3 | — |
+| preferans | Overview; Notifications; Your data | 3 | — |
+| hilos-website | Overview; Ways to sign in (no project sign-in providers); Your data | 3 | — |
+| solar-system-model | Overview; Ways to sign in; Security; Your data | 4 | — |
+| tasks | Overview; Ways to sign in; Security; Your data | 4 | — |
 
 All 61 current profile subscriptions have the required list registered in
 `BROWSER_LISTS` and bound in `PAGE_LISTS`. In chat, pmd and roblox-game-server,
 `SelfConnectionBrowserData` also carries `User::name`; concert-tickets and polls
-bind only its RT connection data. The full move of all 61 profile subscriptions
-lands with HIL-2714 (not in the code yet — HIL-2714). The read, update and
-release rule and the per-page actions remain in
+bind only its RT connection data. The read, update and release rule and the
+per-page actions remain in
 [instance-owner memory](architecture/instance-owners.md#memory).
 
 ## Page Catalog And Head

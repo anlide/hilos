@@ -22,10 +22,6 @@ use Hilos\Pages\AbstractHilosProfileSignInPage;
  */
 final class ProfileSignInPage extends AbstractHilosProfileSignInPage
 {
-    public const string SUBSCRIPTION_AGENT_TYPE = self::PERSON_SUBSCRIPTION_AGENT_TYPE;
-
-    public const array SUBSCRIPTION_AGENT_INDEX = self::PERSON_SUBSCRIPTION_AGENT_INDEX;
-
     /**
      * Shares the users library's provider wiring, so link start and return use the same signer.
      *

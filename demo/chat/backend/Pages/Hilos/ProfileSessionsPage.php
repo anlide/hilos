@@ -27,8 +27,4 @@ final class ProfileSessionsPage extends AbstractHilosProfileSessionsPage
 
     /** @var list<string> Second-factor sources from parent plus the person's durable sessions */
     public const array READS_DB = [...parent::READS_DB, ChatDbContext::sessions];
-
-    public const string SUBSCRIPTION_AGENT_TYPE = self::PERSON_SUBSCRIPTION_AGENT_TYPE;
-
-    public const array SUBSCRIPTION_AGENT_INDEX = self::PERSON_SUBSCRIPTION_AGENT_INDEX;
 }

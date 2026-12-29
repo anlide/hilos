@@ -177,16 +177,19 @@ abstract class ProfileEditingPagesWireApp extends Hilos
 final class ProfileEditingWirePage extends AbstractHilosProfilePage
 {
     public const string SUBSCRIPTION_AGENT_TYPE = HilosAgentType::HILOS_INDEX;
+    public const array SUBSCRIPTION_AGENT_INDEX = [];
 }
 
 final class ProfileEditingSecurityWirePage extends AbstractHilosProfileSecurityPage
 {
     public const string SUBSCRIPTION_AGENT_TYPE = HilosAgentType::HILOS_INDEX;
+    public const array SUBSCRIPTION_AGENT_INDEX = [];
 }
 
 final class ProfileEditingSignInWirePage extends AbstractHilosProfileSignInPage
 {
     public const string SUBSCRIPTION_AGENT_TYPE = HilosAgentType::HILOS_INDEX;
+    public const array SUBSCRIPTION_AGENT_INDEX = [];
 }
 
 final class ProfileEditingWireUserAgent extends AbstractUserAgent

@@ -4,19 +4,19 @@ declare(strict_types=1);
 
 namespace Demo\SolarSystemModel\Pages\Hilos;
 
-use Demo\SolarSystemModel\Agents\SolarSystemModelAgent;
-use Demo\SolarSystemModel\Constants\AgentType;
+use Demo\SolarSystemModel\Agents\Hilos\UserAgent;
+use Demo\SolarSystemModel\Agents\Hilos\UsersLibraryAgent;
 use Hilos\Pages\AbstractHilosProfilePage;
 
 /**
  * Solar System Model demo binding of the framework current-user profile page.
  *
- * Binds the Solar System Model agent that serves it. Account writes remain on the users
- * library; the profile is a reading surface.
+ * Served by the person's own agent, which answers the account deletion state from its memory;
+ * a guest is refused at the users library.
+ * Account writes remain on the users library; the profile is a reading surface.
  *
- * @property SolarSystemModelAgent $agent
+ * @property UserAgent|UsersLibraryAgent $agent
  */
 final class ProfilePage extends AbstractHilosProfilePage
 {
-    public const string SUBSCRIPTION_AGENT_TYPE = AgentType::SOLAR_SYSTEM_MODEL;
 }

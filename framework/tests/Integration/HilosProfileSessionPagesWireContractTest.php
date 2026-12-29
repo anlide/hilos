@@ -186,9 +186,11 @@ final class ProfileSessionPagesWireChannels extends DeliveryChannelRegistry
 final class ProfileSessionsWirePage extends AbstractHilosProfileSessionsPage
 {
     public const string SUBSCRIPTION_AGENT_TYPE = HilosAgentType::HILOS_INDEX;
+    public const array SUBSCRIPTION_AGENT_INDEX = [];
 }
 
 final class ProfileDevicesWirePage extends AbstractHilosProfileDevicesPage
 {
     public const string SUBSCRIPTION_AGENT_TYPE = HilosAgentType::HILOS_INDEX;
+    public const array SUBSCRIPTION_AGENT_INDEX = [];
 }

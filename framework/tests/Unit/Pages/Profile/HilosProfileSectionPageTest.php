@@ -109,19 +109,17 @@ final class HilosProfileSectionPageTest extends TestCase
         }
     }
 
-    /** The base offers the address of the person's agent and moves nobody to it: its own route stays empty. */
-    public function testTheAddressOfThePersonsAgentIsOfferedAndNotTakenByTheBase(): void
+    /** The base itself takes the address of the person's agent, so a section that names nothing is served there. */
+    public function testTheBaseTakesTheAddressOfThePersonsAgent(): void
     {
-        self::assertSame(HilosAgentType::HILOS_USER, AbstractHilosProfileSectionPage::PERSON_SUBSCRIPTION_AGENT_TYPE);
+        self::assertSame(HilosAgentType::HILOS_USER, AbstractHilosProfileSectionPage::SUBSCRIPTION_AGENT_TYPE);
         self::assertSame(
             [
                 PageAgentIndexKey::SOURCE => PageAgentIndexSource::SESSION_USER,
                 PageAgentIndexKey::FALLBACK_AGENT_TYPE => HilosAgentType::HILOS_USERS_LIBRARY,
             ],
-            AbstractHilosProfileSectionPage::PERSON_SUBSCRIPTION_AGENT_INDEX,
+            AbstractHilosProfileSectionPage::SUBSCRIPTION_AGENT_INDEX,
         );
-        self::assertSame('', AbstractHilosProfileSectionPage::SUBSCRIPTION_AGENT_TYPE);
-        self::assertSame([], AbstractHilosProfileSectionPage::SUBSCRIPTION_AGENT_INDEX);
     }
 
     /** A section moved to the person's agent is refused at a shared agent and at another person's: no body, no answer, no group. */
@@ -157,7 +155,7 @@ final class HilosProfileSectionPageTest extends TestCase
     /** The section's own address alone decides whether its worker joins the second-factor and the agreements group. */
     public function testOnlyASectionAtASharedAgentJoinsItsGroupsAtTheWorker(): void
     {
-        self::assertFalse(AbstractHilosProfileAgreementsPage::servedByPerson());
+        self::assertTrue(AbstractHilosProfileAgreementsPage::servedByPerson());
         $previousBrowser = Hilos::$browser;
         $previousRouter = Hilos::$sr;
         $previousRt = Hilos::$rt;
@@ -422,9 +420,6 @@ final class ProfileSectionTestUserAgent extends AbstractUserAgent
 /** A section served by the agent of the person behind the connection, recording which of its hooks ran. */
 final class ProfileSectionMovedTestPage extends AbstractHilosProfileSectionPage
 {
-    public const string SUBSCRIPTION_AGENT_TYPE = self::PERSON_SUBSCRIPTION_AGENT_TYPE;
-    public const array SUBSCRIPTION_AGENT_INDEX = self::PERSON_SUBSCRIPTION_AGENT_INDEX;
-
     public bool $bodyCalled = false;
     public bool $afterCalled = false;
 
@@ -526,9 +521,6 @@ final class ProfileAgreementsTestUserAgent extends AbstractUserAgent
 /** Agreements section routed to the person's own agent, exposing buildProfilePagePayload(). */
 final class ProfileAgreementsMovedTestPage extends AbstractHilosProfileAgreementsPage
 {
-    public const string SUBSCRIPTION_AGENT_TYPE = self::PERSON_SUBSCRIPTION_AGENT_TYPE;
-    public const array SUBSCRIPTION_AGENT_INDEX = self::PERSON_SUBSCRIPTION_AGENT_INDEX;
-
     /**
      * @param string $acceptKey Subscribing connection
      * @return ?PagePayload Agreements sections
@@ -542,6 +534,8 @@ final class ProfileAgreementsMovedTestPage extends AbstractHilosProfileAgreement
 /** Agreements section staying on a shared agent, exposing buildProfilePagePayload(). */
 final class ProfileAgreementsSharedTestPage extends AbstractHilosProfileAgreementsPage
 {
+    public const array SUBSCRIPTION_AGENT_INDEX = [];
+
     /**
      * @param string $acceptKey Subscribing connection
      * @return ?PagePayload Agreements sections
@@ -573,6 +567,8 @@ abstract class ProfileAgreementsPageTestHilos extends Hilos
 /** Exposes the legal sections independently of the common profile payload. */
 final class ProfileAgreementsHistoryTestPage extends AbstractHilosProfileAgreementsHistoryPage
 {
+    public const array SUBSCRIPTION_AGENT_INDEX = [];
+
     /**
      * @param string $acceptKey Subscribing connection
      * @return ?PagePayload Legal history sections
@@ -586,8 +582,6 @@ final class ProfileAgreementsHistoryTestPage extends AbstractHilosProfileAgreeme
 /** History section routed to the person's own agent. */
 final class ProfileAgreementsHistoryMovedTestPage extends AbstractHilosProfileAgreementsHistoryPage
 {
-    public const string SUBSCRIPTION_AGENT_TYPE = self::PERSON_SUBSCRIPTION_AGENT_TYPE;
-    public const array SUBSCRIPTION_AGENT_INDEX = self::PERSON_SUBSCRIPTION_AGENT_INDEX;
 }
 
 /** Terms and Privacy share a revision id, and current Terms can differ from the accepted revision. */

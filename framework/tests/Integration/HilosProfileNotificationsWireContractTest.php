@@ -133,9 +133,11 @@ abstract class ProfileNotificationsWireApp extends Hilos
 final class ProfileNotificationsWirePage extends AbstractHilosProfileNotificationsPage
 {
     public const string SUBSCRIPTION_AGENT_TYPE = HilosAgentType::HILOS_INDEX;
+    public const array SUBSCRIPTION_AGENT_INDEX = [];
 }
 
 final class ProfileNotificationsWireSignInPage extends AbstractHilosProfileSignInPage
 {
     public const string SUBSCRIPTION_AGENT_TYPE = HilosAgentType::HILOS_INDEX;
+    public const array SUBSCRIPTION_AGENT_INDEX = [];
 }

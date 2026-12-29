@@ -1864,11 +1864,13 @@ abstract class SecondFactorResetTestApp extends Hilos
 final class SecondFactorResetSecurityTestPage extends AbstractHilosProfileSecurityPage
 {
     public const string SUBSCRIPTION_AGENT_TYPE = HilosAgentType::HILOS_INDEX;
+    public const array SUBSCRIPTION_AGENT_INDEX = [];
 }
 
 final class SecondFactorResetSignInTestPage extends AbstractHilosProfileSignInPage
 {
     public const string SUBSCRIPTION_AGENT_TYPE = HilosAgentType::HILOS_INDEX;
+    public const array SUBSCRIPTION_AGENT_INDEX = [];
 }
 
 /**

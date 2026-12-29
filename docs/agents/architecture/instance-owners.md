@@ -153,9 +153,7 @@ declaration; the two shapes, the reason and the price of each are in
 The person's agent declares the index, idle window, row claim and child-set
 claims (HIL-630), and takes the frames of the edits that have moved to it
 (HIL-1404). The shop's `CheckoutPage` and every registered
-[profile page](#what-a-subscription-reads) of chat, pmd, concert-tickets, polls
-and roblox-game-server address the person's agent.
-The profile pages of the other demos still go to their project's shared agent.
+[profile page](#what-a-subscription-reads) address the person's agent.
 
 - The agent index is the instance id. The first frame addressed to it raises
   it, and `AgentRegistryKey::IDLE_TIMEOUT` lets it stop when idle. Follow
@@ -410,14 +408,18 @@ account and one whose erasure has begun are refused in the same words as an edit
 
 ### What a subscription reads
 
-The person's own agent serves every profile page that chat, pmd, concert-tickets,
-polls and roblox-game-server register. The shared agents of the other demos serve
-theirs. A section moves to the person's agent by naming
-`PERSON_SUBSCRIPTION_AGENT_TYPE` and
-`PERSON_SUBSCRIPTION_AGENT_INDEX` as its own `SUBSCRIPTION_AGENT_TYPE` and
-`SUBSCRIPTION_AGENT_INDEX`: the address is the person behind the connection,
-and the users library refuses a guest. Such a section answers 409 at any other
-agent before it reads anything of the person.
+The person's own agent serves every registered profile page.
+`AbstractHilosProfileSectionPage` holds the address as its
+`SUBSCRIPTION_AGENT_TYPE` and `SUBSCRIPTION_AGENT_INDEX`: the person behind the
+connection, with the users library refusing a guest. A project's page inherits
+both and names neither. Such a section answers 409 at any other agent before it
+reads anything of the person.
+
+A page kept at its project's shared agent names both its own agent type and an
+empty `SUBSCRIPTION_AGENT_INDEX`. Naming the type alone leaves the inherited
+index beside an agent without one, and startup refuses the pair. No demo
+registers such a page. Its branch is still in the code, and that branch is what
+this document means by a section or a page at a shared agent.
 
 The address is the only switch. `AbstractHilosProfileSectionPage::servedByPerson()`
 reads it, and a project adds no flag, router override or browser context hook of
@@ -437,7 +439,7 @@ person:
   `LegalAgreementsGroup`; only a section at a shared agent joins it.
 
 [`AbstractHilosProfileSectionPage`](page-head.md#profile-subscription-and-head-api)
-offers both constants. It requires `AUTHENTICATED` and adds the project's
+holds the address, requires `AUTHENTICATED` and adds the project's
 `profilePhoto` flag and `secondFactor` to the section's own data.
 `AbstractPage` combines these with the separately built browser snapshot in
 [one `page_response`](../signals/subscriptions.md#one-subscription-answers-everything-the-page-renders).
@@ -580,7 +582,7 @@ Changing a read source does not reroute a page. In the table, a section served b
 its person is one whose address names the person's agent; the same section at a
 shared agent keeps the collection reads and the worker-side groups. The last
 column says what a section takes from the person's agent and names the leaf that
-moved it first, in chat; the other four demos moved with HIL-2713. See
+moved it first, in chat; the other demos moved with HIL-2713 and HIL-2714. See
 [app topology](../app-topology.md) for project bindings. The
 [release rule](#releasing-one-connection) applies to every row.
 
@@ -622,9 +624,8 @@ answer, the socket checks the current page delivery, its live registration
 and the connection's page-handoff identity. These checks limit late answers
 from the previous opening independently of remote worker cleanup.
 Checking continued updates in an open profile
-during a move is (not in the code yet — HIL-2716). Every profile page served by
-its person uses this subscription route: chat's nine (HIL-2701 to HIL-2709) and
-the 26 of pmd, concert-tickets, polls and roblox-game-server (HIL-2713).
+during a move is (not in the code yet — HIL-2716). Every registered profile page
+uses this subscription route.
 An indexed page action needs a live subscription to that page.
 `hilos_link_oauth_start` uses that subscription to reach the agent serving Ways
 to sign in. The revision text and comparison actions reach the agent serving
@@ -807,7 +808,7 @@ what landed and point any remaining promise at its implementing leaf.
 | HIL-2711 | Chat integration tests cover `hilos_legal_revision_text` after a session handoff and Revision history resubscription, including a successful read while frozen and errors addressed to the requesting tab for an unknown document or a revision from another document. They also verify that unsubscribing one tab removes its action route and preserves the other tab's subscription and route to the same owner. |
 | HIL-2712 | Chat integration tests cover `hilos_legal_revision_changes` across a Revision history resubscription, with results and refusals sent only to the requesting tab. Leaving History releases that tab's Compare route while the other tab can still compare (built). |
 | HIL-2713 | The 26 registered profile pages of pmd, concert-tickets, polls and roblox-game-server at the person's agent, and the [rule of the person's address](#what-a-subscription-reads) in the framework instead of chat's own overrides (built). |
-| HIL-2714 | Complete the move in the remaining demos (not in the code yet — HIL-2714). |
+| HIL-2714 | The 26 registered profile pages of the remaining eight demos at the person's agent, and the [address of the person](#what-a-subscription-reads) held by the framework's base page instead of being named by each page (built). |
 | HIL-2715 | Browser checks for the profile move (not in the code yet — HIL-2715). |
 | HIL-2716 | Check that an open profile keeps receiving updates after moving between nodes (not in the code yet — HIL-2716). |
 

@@ -22,9 +22,8 @@ use Hilos\HilosException;
 use LogicException as NativeLogicException;
 
 /**
- * Monopolistic file-gallery-manager worker that serves the subscriptions of the main page,
- * the profile page and the profile notifications page, and owns the WebSocket lifecycle
- * signals.
+ * Monopolistic file-gallery-manager worker that serves the subscriptions of the main page
+ * and owns the WebSocket lifecycle signals.
  *
  * Session identity is the framework's, and a library's too: the cookie is resolved by
  * {@see SessionsLibraryAgent}, which says what the session is in one frame, and this agent

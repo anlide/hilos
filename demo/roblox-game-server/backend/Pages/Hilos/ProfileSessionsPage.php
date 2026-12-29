@@ -20,10 +20,6 @@ use Hilos\Pages\AbstractHilosProfileSessionsPage;
  */
 final class ProfileSessionsPage extends AbstractHilosProfileSessionsPage
 {
-    public const string SUBSCRIPTION_AGENT_TYPE = self::PERSON_SUBSCRIPTION_AGENT_TYPE;
-
-    public const array SUBSCRIPTION_AGENT_INDEX = self::PERSON_SUBSCRIPTION_AGENT_INDEX;
-
     public const array READS_DB = [...parent::READS_DB, RobloxGameServerDbContext::sessions];
 
     public const array REQUIRED_LISTS = [...parent::REQUIRED_LISTS, ProfileSessionsBrowserList::class];

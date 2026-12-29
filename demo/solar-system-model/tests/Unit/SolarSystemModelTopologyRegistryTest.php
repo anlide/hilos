@@ -14,6 +14,10 @@ use Demo\SolarSystemModel\Hilos;
 use Demo\SolarSystemModel\Pages\Hilos\Integrations\IntegrationsPage;
 use Demo\SolarSystemModel\Pages\Hilos\Integrations\IntegrationsSecretsPage;
 use Demo\SolarSystemModel\Pages\Hilos\Contacts\ContactsPage;
+use Demo\SolarSystemModel\Pages\Hilos\ProfileDataPage;
+use Demo\SolarSystemModel\Pages\Hilos\ProfilePage;
+use Demo\SolarSystemModel\Pages\Hilos\ProfileSecurityPage;
+use Demo\SolarSystemModel\Pages\Hilos\ProfileSignInPage;
 use Demo\SolarSystemModel\Pages\Hilos\PublicContactsPage;
 use Demo\SolarSystemModel\Pages\MainPage;
 use Demo\SolarSystemModel\Runtime\View\Context\SolarSystemModelRtContext;
@@ -387,6 +391,27 @@ final class SolarSystemModelTopologyRegistryTest extends TestCase
             self::assertNotSame('', $groupClass::SUBSCRIPTION_AGENT_TYPE, "{$group} must declare a subscription owner");
             self::assertArrayHasKey($groupClass::SUBSCRIPTION_AGENT_TYPE, Hilos::AGENTS);
         }
+    }
+
+    /** Every profile page goes to the agent of the person behind the tab, and the link start follows its page there. */
+    public function testProfilePagesNameThePersonBehindTheConnection(): void
+    {
+        $routes = Hilos::getPageAgentIndexRoutes();
+        foreach ([
+            ProfilePage::PAGE,
+            ProfileSignInPage::PAGE,
+            ProfileSecurityPage::PAGE,
+            ProfileDataPage::PAGE,
+        ] as $page) {
+            self::assertSame(HilosAgentType::HILOS_USER, Hilos::getPageRoutes()[$page]);
+            self::assertSame('session_user', $routes[$page]->source->value);
+            self::assertNull($routes[$page]->param);
+            self::assertSame(HilosAgentType::HILOS_USERS_LIBRARY, $routes[$page]->fallbackAgentType);
+        }
+        self::assertSame(
+            HilosAgentType::HILOS_USER,
+            Hilos::getActionAgentRoutes()[HilosSignalConstants::HILOS_LINK_OAUTH_START],
+        );
     }
 
     /** Worker and daemon entries are concrete and agree with the worker's agent type. */

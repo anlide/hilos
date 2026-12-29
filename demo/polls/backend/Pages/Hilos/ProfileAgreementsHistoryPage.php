@@ -18,7 +18,4 @@ use Hilos\Pages\AbstractHilosProfileAgreementsHistoryPage;
  */
 final class ProfileAgreementsHistoryPage extends AbstractHilosProfileAgreementsHistoryPage
 {
-    public const string SUBSCRIPTION_AGENT_TYPE = self::PERSON_SUBSCRIPTION_AGENT_TYPE;
-
-    public const array SUBSCRIPTION_AGENT_INDEX = self::PERSON_SUBSCRIPTION_AGENT_INDEX;
 }

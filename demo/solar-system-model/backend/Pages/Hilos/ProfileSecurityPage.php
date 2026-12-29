@@ -4,15 +4,19 @@ declare(strict_types=1);
 
 namespace Demo\SolarSystemModel\Pages\Hilos;
 
-use Demo\SolarSystemModel\Constants\AgentType;
+use Demo\SolarSystemModel\Agents\Hilos\UserAgent;
+use Demo\SolarSystemModel\Agents\Hilos\UsersLibraryAgent;
 use Hilos\Pages\AbstractHilosProfileSecurityPage;
 
 /**
  * Solar System Model demo binding of the framework's profile security page - the second factor (HIL-494).
  *
- * The framework owns the page and reads the section; this binds the agent that serves it.
+ * Served by the person's own agent, which takes the second-factor snapshot from its memory;
+ * a guest is refused at the users library.
+ * Second-factor writes remain on the users library; this page is a reading surface.
+ *
+ * @property UserAgent|UsersLibraryAgent $agent
  */
 final class ProfileSecurityPage extends AbstractHilosProfileSecurityPage
 {
-    public const string SUBSCRIPTION_AGENT_TYPE = AgentType::SOLAR_SYSTEM_MODEL;
 }

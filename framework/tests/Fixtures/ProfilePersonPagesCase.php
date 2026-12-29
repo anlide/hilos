@@ -102,6 +102,9 @@ abstract class ProfilePersonPagesCase extends RollbackIntegrationTestCase
     /** Runtime collection every project keeps its connections in. */
     private const string CONNECTIONS = 'connections';
 
+    /** Page data block a project shows the tab its own connection in. */
+    private const string SELF_CONNECTION = 'selfConnection';
+
     /** Writes the connections and the settings the way their owners do on other workers. */
     private const string OUTSIDE_WRITER = 'profile-person-outside';
 
@@ -111,8 +114,10 @@ abstract class ProfilePersonPagesCase extends RollbackIntegrationTestCase
     /** @var array<string, list<string>> Groups each tab was put into by the frames last taken */
     protected array $joins = [];
 
+    /** Agents living in the worker of the case. */
+    protected AgentManager $agents;
+
     private WorkerManager $worker;
-    private AgentManager $agents;
     private ?SignalRouter $previousRouter = null;
     private ?BrowserContext $previousBrowser = null;
 
@@ -210,6 +215,7 @@ abstract class ProfilePersonPagesCase extends RollbackIntegrationTestCase
 
     /**
      * The person's own agent gives the tab one full answer: the common sections, the page's own one, and nothing of the other person.
+     * No other agent is started for the page, the project's shared one included.
      *
      * @param class-string<AbstractHilosProfileSectionPage> $pageClass Opened profile page
      */
@@ -223,8 +229,13 @@ abstract class ProfilePersonPagesCase extends RollbackIntegrationTestCase
         $payload = self::fullAnswer($frames[self::OWN_TAB], $pageClass);
         $subscription = Hilos::$sr->pageSubscription(self::OWN_TAB);
         self::assertSame([HilosAgentType::HILOS_USER, (string)$this->ownId], [$subscription?->agentType, $subscription?->agentIndex]);
+        self::assertSame(
+            [$this->agents->buildAgentId(HilosAgentType::HILOS_USER, (string)$this->ownId)],
+            array_keys($this->agents->getAgents()),
+        );
 
         $this->assertCommonSections($payload);
+        $this->assertSelfConnection($pageClass, $payload);
         $this->assertOwnSection($pageClass, $payload);
         $this->assertNothingForeign($payload);
     }
@@ -305,7 +316,19 @@ abstract class ProfilePersonPagesCase extends RollbackIntegrationTestCase
         $this->receive(new WorkerDbSyncCreatedMessageDTO(new DbSyncCreatedSignalData(
             $collectionKey, (string)$id, Hilos::$db->{$collectionKey}[$id]->toArray(),
         )));
+        $this->endTick();
+    }
+
+    /** Sends the open pages what the worker heard, as the end of its tick does. */
+    protected function endTick(): void
+    {
         self::assertSame([], ExecutionContext::run(new ExecutionFrame(), static fn (): array => Hilos::$browser->flushToSignalRouter()));
+    }
+
+    /** @param WorkerDTO $message Frame of the master, handled outside any agent */
+    protected function receive(WorkerDTO $message): void
+    {
+        ExecutionContext::run(new ExecutionFrame(), fn () => $this->worker->handleDaemonMessage($message));
     }
 
     /** @return array<string, PageResponseSignalData|PageSubscriptionErrorSignalData> The one page frame each tab was sent, in the order of sending */
@@ -354,6 +377,31 @@ abstract class ProfilePersonPagesCase extends RollbackIntegrationTestCase
         return array_column(
             self::slot($payload, 'profileDevices', HilosDbContext::pushSubscriptions), PushSubscription::goneAt, PushSubscription::id,
         );
+    }
+
+    /**
+     * @param PagePayload $payload Full answer of any profile page
+     * @return list<string> Addresses of the person's sign-in methods, in list order
+     */
+    protected static function addresses(PagePayload $payload): array
+    {
+        return array_column(self::slot($payload, HilosProfileIdentitiesBrowserList::LIST, HilosDbContext::identities), Identity::identifier);
+    }
+
+    /**
+     * @param int $userId Person the address belongs to
+     * @param string $address Confirmed email address
+     * @param int $confirmedAt Moment it was confirmed at, in epoch milliseconds
+     * @return int Stored sign-in method id
+     */
+    protected static function confirmedAddress(int $userId, string $address, int $confirmedAt): int
+    {
+        Database::sql(
+            'INSERT INTO hilos_identity (user_id, type, identifier, verified, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+            [$userId, IdentityType::MAGIC_LINK, $address, $confirmedAt, $confirmedAt],
+        );
+
+        return Database::lastInsertId();
     }
 
     /**
@@ -410,12 +458,7 @@ abstract class ProfilePersonPagesCase extends RollbackIntegrationTestCase
         $secondFactor = $payload->data[AbstractHilosProfileSectionPage::SECOND_FACTOR_SECTION];
         self::assertSame(['Own app'], array_column($secondFactor['authenticators'], 'label'));
         self::assertSame([1, 1], [$secondFactor['backupCodesLeft'], $secondFactor['backupCodesTotal']]);
-        self::assertSame(
-            ['own@example.test'],
-            array_column(
-                self::slot($payload, HilosProfileIdentitiesBrowserList::LIST, HilosDbContext::identities), Identity::identifier,
-            ),
-        );
+        self::assertSame(['own@example.test'], self::addresses($payload));
         self::assertSame(
             HilosPageConstants::HILOS_PROFILE,
             $payload->data[PageCatalogConstants::WIRE_PAGE_HEAD_OWNER][PageCatalogConstants::WIRE_CHILD_PAGE],
@@ -431,7 +474,6 @@ abstract class ProfilePersonPagesCase extends RollbackIntegrationTestCase
         $joined = [];
         switch ($pageClass::PAGE) {
             case HilosPageConstants::HILOS_PROFILE:
-                $this->assertSelfConnection($payload);
                 self::assertSame([
                     AccountDeletionStateSignalData::requestedAt => self::OWN_MOMENT,
                     AccountDeletionStateSignalData::effectiveAt => self::OWN_MOMENT + self::DELETION_WAIT_MS,
@@ -440,7 +482,6 @@ abstract class ProfilePersonPagesCase extends RollbackIntegrationTestCase
                 $joined = [AccountDeletionGroup::forUser($this->ownId)];
                 break;
             case HilosPageConstants::HILOS_PROFILE_SESSIONS:
-                $this->assertSelfConnection($payload);
                 self::assertSame(
                     [$this->sessions[self::OWN_TAB] => 'Own browser'],
                     array_column(self::slot($payload, 'profileSessions', HilosDbContext::sessions), Session::deviceName, Session::id),
@@ -488,10 +529,21 @@ abstract class ProfilePersonPagesCase extends RollbackIntegrationTestCase
         self::assertSame($joined === [] ? [] : [self::OWN_TAB => $joined], $this->joins);
     }
 
-    /** @param PagePayload $payload Answer carrying the tab's own connection */
-    private function assertSelfConnection(PagePayload $payload): void
+    /**
+     * The tab's own connection is in the answer of the pages the project binds it to in PAGE_DATA, and no other page names it.
+     *
+     * @param class-string<AbstractHilosProfileSectionPage> $pageClass Opened profile page
+     * @param PagePayload $payload Its full answer
+     */
+    private function assertSelfConnection(string $pageClass, PagePayload $payload): void
     {
-        $connection = $payload->data['selfConnection'];
+        if (!isset(Hilos::appClass()::PAGE_DATA[$pageClass::PAGE][self::SELF_CONNECTION])) {
+            self::assertArrayNotHasKey(self::SELF_CONNECTION, $payload->data);
+
+            return;
+        }
+
+        $connection = $payload->data[self::SELF_CONNECTION];
         self::assertSame(
             [self::OWN_TAB, $this->ownId, $this->sessions[self::OWN_TAB], static::SELF_CONNECTION_NAMES_PERSON ? 'Own person' : null],
             [
@@ -568,10 +620,7 @@ abstract class ProfilePersonPagesCase extends RollbackIntegrationTestCase
     {
         Database::sql('INSERT INTO hilos_user (name, admin, block) VALUES (?, 0, 0)', ["{$word} person"]);
         $userId = Database::lastInsertId();
-        Database::sql(
-            'INSERT INTO hilos_identity (user_id, type, identifier, verified, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
-            [$userId, IdentityType::MAGIC_LINK, strtolower($word) . '@example.test', $moment, $moment],
-        );
+        self::confirmedAddress($userId, strtolower($word) . '@example.test', $moment);
         Database::sql(
             'INSERT INTO hilos_second_factor (user_id, label, secret, confirmed_at, created_at) VALUES (?, ?, ?, ?, ?)',
             [$userId, "{$word} app", 'JBSWY3DPEHPK3PXP', $moment, $moment],
@@ -614,11 +663,5 @@ abstract class ProfilePersonPagesCase extends RollbackIntegrationTestCase
     private static function fromOutside(callable $write): void
     {
         ExecutionContext::run(new ExecutionFrame(agentId: self::OUTSIDE_WRITER), $write);
-    }
-
-    /** @param WorkerDTO $message Frame of the master, handled outside any agent */
-    private function receive(WorkerDTO $message): void
-    {
-        ExecutionContext::run(new ExecutionFrame(), fn () => $this->worker->handleDaemonMessage($message));
     }
 }

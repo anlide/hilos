@@ -692,11 +692,13 @@ final class ReconsentWireRouter extends SignalRouter
 final class ReconsentWirePage extends AbstractHilosProfileAgreementsPage
 {
     public const string SUBSCRIPTION_AGENT_TYPE = ProfileIntegrationLibrary::AGENT_TYPE;
+    public const array SUBSCRIPTION_AGENT_INDEX = [];
 }
 
 final class ReconsentWireHistoryPage extends AbstractHilosProfileAgreementsHistoryPage
 {
     public const string SUBSCRIPTION_AGENT_TYPE = ProfileIntegrationLibrary::AGENT_TYPE;
+    public const array SUBSCRIPTION_AGENT_INDEX = [];
 }
 
 /** The registration form cannot read a partially published catalog. */
