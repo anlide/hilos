@@ -76,9 +76,10 @@ uses must not need a package.
 A resident is a **route prefix**. `SmsRoutes::CHANNEL` is `sms`,
 `TelegramRoutes::CHANNEL` is `telegram`, `OAuthRoutes::CHANNEL` is `oauth`,
 `ModelRoutes::CHANNEL` is `model`, `ExternalModelRoutes::CHANNEL` is
-`external-model`, and every route of the resident hangs under
-`/<channel>/…`, registered by an exact method and path through
-`src/GatewayRoutes.php` — the routes of ONE connection.
+`external-model`, `FlagIconsRoutes::CHANNEL` is `flag-icons`, and every route of
+the resident hangs under `/<channel>/…`, registered through
+`src/GatewayRoutes.php` — the routes of ONE connection — by method and path,
+literal or with `{param}` placeholders.
 The gateway builds them for every connection it accepts
 (`StandGatewayTlsServer::onCreateClient()`), with a router of their own, and
 every resident registers on them: a behavior a spec
@@ -89,8 +90,10 @@ route the request body as a raw string; `GatewayRoutes` turns it into fields in
 one place, the wrapper every route of every resident goes through — JSON when the
 body is JSON, a form otherwise, the query string merged in beneath — so a handler
 takes an array of fields and, when it needs them, the request headers. A provider
-route is registered together with its key: the value of the call a declared
-behavior is scoped to.
+route that names the fields of its path is the exception: its fields are those of
+the path and nothing else, neither the body nor the query string adding to them. A
+provider route is registered together with its key: the value of the call a
+declared behavior is scoped to.
 
 Why one container rather than one per channel (HIL-653): a channel here is a
 class beside `TelegramRoutes` and `SmsRoutes` plus an endpoint in the stack's
@@ -129,9 +132,12 @@ three when the participant is a browser:
   what `framework/backend/Telegram/TelegramGatewayClient.php` posts. Each route
   names its **key** — the value of the call the spec coined itself, which a
   declared behavior is scoped to: `phone_number` for both Telegram routes, `to`
-  for `POST /sms/send`. The local model's `POST /model/api/generate`, what
-  `framework/backend/LLM/Local/Chat/AsyncOllamaChatProvider.php` posts, is the
-  one route keyed differently, below;
+  for `POST /sms/send`. Not every key is a single field of the call: the local
+  model's `POST /model/api/generate`, what
+  `framework/backend/LLM/Local/Chat/AsyncOllamaChatProvider.php` posts, finds its
+  key inside the prompt, below, and the
+  [flag-icons picture route](#the-flag-icons-resident) joins its key out of its
+  path;
 - the **test half** — what the spec calls, under `/<channel>/test/…`, registered
   with `GatewayRoutes::test()`. For Telegram that is
   `POST /telegram/test/reachable`, the one thing a spec cannot arrange any other
@@ -140,7 +146,10 @@ three when the participant is a browser:
   accounts exist over there — and `POST /oauth/test/expired-code`, which orders
   that an account's next code is born expired, one order being one code
   (HIL-926). For the local model it is
-  `POST /model/test/answer`, which dictates the text the model answers with;
+  `POST /model/test/answer`, which dictates the text the model answers with. For
+  the flag-icons files there are two: `POST /flag-icons/test/image`, which says
+  what lies at one address, and `POST /flag-icons/test/forget`, which cleans up
+  after one test;
 - the **page half** — what a BROWSER opens in the course of the product's work,
   registered with `GatewayRoutes::page()` (HIL-923). For OAuth that is
   `GET /oauth/<profile>/authorize` and the `POST` the form on it makes. It names
@@ -198,8 +207,10 @@ because a daemon that forgot its credentials has to fail on the stand rather tha
 in production; the SMS gateway checks nothing, because the generic provider's
 default auth mode is `none` and a token here would guard nothing; the local model
 checks nothing either, because a local model has no token and one checked here
-would check what production does not have. The test half carries no credentials
-at all: it is called by a spec, not by the product. The page half checks what the
+would check what production does not have; the flag-icons picture route asks for
+no credential, and the key in its address identifies a test and grants no access.
+The test half carries no credentials at all: it is called by a spec, not by the
+product. The page half checks what the
 real service would check of the request that brought the browser there — the
 OAuth consent screen refuses an authorization request with no client, a callback
 address that is not absolute, or a response type no provider answers, and
@@ -243,7 +254,10 @@ result; or the browser.
    the second interlocutor (HIL-263): prefix `external-model`, Chat Completions
    and Claude Messages at one entrance per destination, the answer dictated by
    the spec (`POST /external-model/test/answer`) — see
-   [the external model resident](#the-external-model-resident).
+   [the external model resident](#the-external-model-resident). The flag-icons
+   file host (HIL-2948), prefix `flag-icons`, is one too: its answer is a
+   picture, and the spec says up front what lies at an address — see
+   [the flag-icons resident](#the-flag-icons-resident).
 3. **A redirect through the browser.** The participant is not the daemon but the
    browser: it leaves for the emulator's page and comes back on the callback
    with a code, and the daemon then exchanges that code for a token over HTTP.
@@ -363,6 +377,62 @@ is `modelKey()` of `standModel.mjs`. The resident is held to its contract by
 pairs, and through the real gateway by
 `demo/chat/tests/e2e/tests/stand-external-model.spec.ts`.
 
+### The Flag-Icons Resident
+
+The flag-icons resident (`src/FlagIconsRoutes.php`, prefix `flag-icons`,
+HIL-2948) is the stand's file host for the flag-icons package. It serves
+`GET /flag-icons/{key}/{version}/flags/4x3/{code}.svg`: `key` is the test's own,
+of letters, digits, `_` and `-`, so parallel tests read files of their own;
+`version` is `v1.0.0` or `v2.0.0`; `code` is two lowercase letters. The two
+versions are stand-ins with nothing of the real package behind them, and the
+pictures are the stand's own: one good picture per version, the same for every
+code. A spec tells an old file from a new one, not one country from another. No
+product code calls this resident today; the download of flag files will
+(not in the code yet — HIL-2951).
+
+`POST /flag-icons/test/image` with `{key, version, code, mode}` says what lies at
+one address from then on: `valid` is the version's picture; `invalid` is a picture
+that breaks off inside a tag, served all the same with 200 and `image/svg+xml`;
+`missing` is nothing, as before any preparation. An address that holds nothing
+answers 404 `{"ok":false,"error":"IMAGE_NOT_FOUND"}`, and reading a file does not
+change it. `POST /flag-icons/test/forget` with `{key}` idempotently drops that
+key's files and the unspent behaviors and releases declared for its addresses;
+other keys keep theirs. A refusal of either test route is a 400
+`{"ok":false,"error":<code>}` that changes nothing, and the first mistake is the
+one named: `FIELD_UNKNOWN`, `KEY_INVALID`, `VERSION_INVALID`, `CODE_INVALID`,
+then `MODE_INVALID`.
+
+**A one-time refusal of a read is not a mode of the file** but the house's
+[`status` lever](#behavior-handles). Its `path` is the route as registered,
+placeholders and all — not the concrete address a read opens, which is refused as
+`PATH_NOT_PROVIDER` — and its `key` is `<key>:<version>:<code>`. The file stays
+as it was, so the next read gets it:
+
+```js
+const key = flagIconsKey()
+await setFlagImage(key, 'v2.0.0', 'is', 'valid')
+
+await dictateGatewayBehavior(
+  FLAG_IMAGE_PATH, // '/flag-icons/{key}/{version}/flags/4x3/{code}.svg'
+  flagImageBehaviorKey(key, 'v2.0.0', 'is'), // '<key>:v2.0.0:is'
+  { status: 503 },
+)
+
+// The concrete address: <gateway>/flag-icons/<key>/v2.0.0/flags/4x3/is.svg
+const url = flagImageUrl(key, 'v2.0.0', 'is')
+await fetch(url) // 503 {"ok":false,"error":"STATUS_DICTATED"}
+await fetch(url) // 200, the picture
+
+await forgetFlagIcons(key)
+```
+
+The spec helper is `framework/frontend/scripts/standFlagIcons.mjs`; the refusal is
+dictated through `dictateGatewayBehavior()` of `standGateway.mjs`. The resident is
+held to its contract by
+`framework/tests/Unit/StandGateway/FlagIconsRoutesTest.php` over socket pairs, and
+through the real gateway by
+`demo/concert-tickets/tests/e2e/tests/stand-flag-icons.spec.ts`.
+
 ## What a Resident Catches Is Read as Mail
 
 For a message channel, and only for one. The gateway carries no way to read what
@@ -412,10 +482,11 @@ keep it.
 
 Whatever a spec arranges up front — which numbers are declared absent from
 Telegram, the queues of declared behaviors, the world of the OAuth provider:
-which accounts exist at it, and the codes and tokens it has handed out, and the
-queues of the local model's dictated answers — lives in one JSON file under an
-exclusive lock, `/tmp/stand-gateway-state.json` (`src/Store.php`, `PATH`). That is the whole
-storage design, and it is enough: one runner, a few writes per suite.
+which accounts exist at it, and the codes and tokens it has handed out, the
+queues of the local model's dictated answers, and which picture each prepared
+flag-icons address holds, by key, version and code — lives in one JSON file under
+an exclusive lock, `/tmp/stand-gateway-state.json` (`src/Store.php`, `PATH`). That
+is the whole storage design, and it is enough: one runner, a few writes per suite.
 
 The file was forced by PHP's built-in server, which re-entered the script for
 every request and kept nothing in memory. Since the gateway moved onto the
@@ -430,11 +501,12 @@ docblock). What arrived is deliberately not in the file either — it left as a
 letter — so the store holds only the arrangement.
 
 **Wiping is a handle**: `POST /test/reset` forgets everything — declared
-behaviors, the provider's world and the model's dictated answers with it
-(`Store::reset()`). It is a whole-store wipe, so it is for a spec that genuinely
-needs a clean slate and not for ordinary isolation: everything the store holds is
-keyed by the value a spec coined (a number, an account id, the string a model's
-prompt carries), and a unique value per test isolates it already. Calling reset
+behaviors, the provider's world, the model's dictated answers and the prepared
+flag-icons files with it (`Store::reset()`). It is a whole-store wipe, so it is
+for a spec that genuinely needs a clean slate and not for ordinary isolation:
+everything the store holds is keyed by the value a spec coined (a number, an
+account id, the string a model's prompt carries, the key in a flag file's
+address), and a unique value per test isolates it already. Calling reset
 under parallel workers would clear state a neighboring spec is still using
 (`resetTelegram()` in `framework/frontend/scripts/standTelegram.mjs`).
 
@@ -530,7 +602,9 @@ spec releases it.
 
 `path` names a provider route of a resident and `key` the value of the call the
 declaration is scoped to; `status`, `delayMs`, `cut`, `holdMs` and `awaitRelease`
-are the levers, each optional. Accepted — `200 {"ok":true}`. Refused —
+are the levers, each optional. A route registered with `{param}` placeholders is
+named as registered, braces included: the address a call opens is not its `path`.
+Accepted — `200 {"ok":true}`. Refused —
 `400 {"ok":false,"error":<code>}`, and the checks run in this order, so the first
 mistake is the one named:
 
@@ -606,8 +680,8 @@ spec that needs an order gives the calls different keys. Accepted —
 the order of a declaration: `FIELD_UNKNOWN` for a key other than `path` and
 `key`, then `PATH_NOT_PROVIDER`, then `KEY_REQUIRED`. Kept releases live in the
 store beside the declarations: `POST /test/reset` wipes them with everything else,
-and the model's `POST /model/test/forget` wipes those of its key with that key's
-other arrangements.
+and a resident's `test/forget` route wipes those kept on its own provider routes
+for the test whose key it is given, with its other arrangements for that test.
 
 **How precise a deadline is.** A delay and a hold are deadlines the gateway's tick
 checks every 10 ms (`bin/serve.php`, `LOOP_PAUSE_US`), never a pause inside a
@@ -672,12 +746,16 @@ and name it before writing.
    is read under.
 2. **Every half in the one `register(GatewayRoutes $routes)`**: the provider half
    under `/<channel>/…` through `provider()`, naming the key of each route, and the
-   test half under `/<channel>/test/…` through `test()`. No test half when there is
-   nothing to arrange up front, as with SMS. For an interlocutor the test half is
-   where the spec dictates the answer (`POST /model/test/answer`,
-   `POST /external-model/test/answer`). A resident a
-   BROWSER visits registers its screens through `page()` instead — no key, no
-   levers, and no declaration can name such a path.
+   test half under `/<channel>/test/…` through `test()`. A provider route whose
+   call says what it asks for in its address registers a path with `{param}`
+   placeholders and passes their names, in order, as `$pathFields` of
+   `provider()`: its handler and its key then take their fields from the path
+   alone. No test half when there is nothing to arrange up front, as with SMS.
+   For an interlocutor the test half is where the spec dictates the answer
+   (`POST /model/test/answer`, `POST /external-model/test/answer`,
+   `POST /flag-icons/test/image`). A resident a BROWSER visits registers its
+   screens through `page()` instead — no key, no levers, and no declaration can
+   name such a path.
 3. **One entry in the `$residents` list of `StandGatewayTlsServer`'s
    constructor** — `new <Channel>Routes()` beside the ones that are there.
 4. **The class in namespace `Hilos\StandGateway`, one class per file, named as
@@ -733,8 +811,9 @@ and name it before writing.
    helper is a `waitFor<Channel>…()` that reads the letter by recipient (through
    `standMailbox.mjs`), and one function per test handle; for an interlocutor,
    the one function that dictates the answer (`dictateModelAnswer()` in
-   `standModel.mjs`, `dictateExternalModelAnswer()` in `standExternalModel.mjs`),
-   with the key coined by `modelKey()` of `standModel.mjs` for both.
+   `standModel.mjs`, `dictateExternalModelAnswer()` in `standExternalModel.mjs`,
+   `setFlagImage()` in `standFlagIcons.mjs`), with the key coined by `modelKey()`
+   of `standModel.mjs` for both models and by `flagIconsKey()` for the files.
    A wrapper that turns the resident's raw answer into somebody's terms lives
    with whoever PARSES the answer, because the gateway hands back raw text and
    belongs to no demo. The moderation verdict is parsed by the framework's

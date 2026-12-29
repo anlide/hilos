@@ -20,10 +20,12 @@ use Hilos\Constants\HttpConstants;
  * too: an answer that awaits a release leaves on a release of that very pair.
  *
  * Every route is wrapped in the one decoding the gateway does: the core hands a route the
- * body as a raw string, and a handler here takes fields. A provider route additionally names
- * which value of its call a declaration is keyed by - only the resident knows which value of
- * its call a spec coined. A third kind, {@see page()}, is opened by a browser rather than
- * called by the product or by a spec, and carries neither a key nor a lever.
+ * body as a raw string, and a handler here takes fields. A provider route whose call says what
+ * it asks for in its ADDRESS names the fields of its path instead, and those are the only fields
+ * its handler gets. Every provider route also names which value of its call a declaration is
+ * keyed by - only the resident knows which value of its call a spec coined. A third kind,
+ * {@see page()}, is opened by a browser rather than called by the product or by a spec, and
+ * carries neither a key nor a lever.
  */
 final class GatewayRoutes
 {
@@ -83,12 +85,17 @@ final class GatewayRoutes
      * the resident; otherwise the resident answers, and either answer then leaves the way the
      * connection was told to send it.
      *
+     * A path with `{param}` placeholders is declared by the path as registered, placeholders
+     * included, and the values a call put in their places reach the key and the handler under the
+     * names given here, in the order of the placeholders.
+     *
      * @param string $method HTTP method
      * @param string $path Route path, which is also the path a declaration names
      * @param callable(array<string, mixed>, array<string, string>): array<string, mixed> $handler Resident handler
      * @param Closure(array<string, mixed>, array<string, string>): string $key Value of the call a declaration is keyed by
+     * @param list<string> $pathFields Names of the path's placeholders, empty when the call is read from its body and query
      */
-    public function provider(string $method, string $path, callable $handler, Closure $key): void
+    public function provider(string $method, string $path, callable $handler, Closure $key, array $pathFields = []): void
     {
         $this->providerPaths[$path] = true;
 
@@ -107,7 +114,7 @@ final class GatewayRoutes
             }
 
             return $handler($fields, $headers);
-        }));
+        }, $pathFields));
     }
 
     /**
@@ -133,15 +140,32 @@ final class GatewayRoutes
      * a payload is answered as JSON with 200, and a response built by
      * {@see StandGatewayTlsServer::json()} keeps its own status.
      *
+     * A route that names the fields of its path takes them from there alone, and neither the body
+     * nor the query string adds to them. A call that spelled the registered path literally matched
+     * without filling the placeholders, so its handler gets no fields at all.
+     *
      * @param callable(array<string, mixed>, array<string, string>): array<string, mixed> $handler Gateway handler
-     * @return Closure(array{request: array<string, mixed>, params: array<string, string>}): array<string, mixed> Route handler
+     * @param list<string> $pathFields Names of the path's placeholders in order, empty when the path has none to read
+     * @return Closure(array{request: array<string, mixed>, params: array<int, string>}): array<string, mixed> Route handler
      */
-    private static function handler(callable $handler): Closure
+    private static function handler(callable $handler, array $pathFields = []): Closure
     {
-        return static function (array $args) use ($handler): array {
+        return static function (array $args) use ($handler, $pathFields): array {
             $request = $args['request'];
-            $raw = $request[HttpConstants::REQUEST_KEY_BODY];
             $fields = [];
+
+            if ($pathFields !== []) {
+                foreach ($pathFields as $index => $name) {
+                    // The first capture is the whole path; the placeholders follow it.
+                    if (isset($args['params'][$index + 1])) {
+                        $fields[$name] = $args['params'][$index + 1];
+                    }
+                }
+
+                return $handler($fields, $request[HttpConstants::REQUEST_KEY_HEADERS]);
+            }
+
+            $raw = $request[HttpConstants::REQUEST_KEY_BODY];
 
             if ($raw !== '') {
                 $decoded = json_decode($raw, true);

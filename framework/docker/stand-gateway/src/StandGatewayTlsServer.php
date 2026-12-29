@@ -38,7 +38,9 @@ use Socket;
  *
  * Not every resident delivers anything either. {@see ModelRoutes} and {@see ExternalModelRoutes} are
  * interlocutors - the local model and the external one: the daemon asks them and a spec dictated
- * what they answer, so nothing they are told is forwarded to the mailbox.
+ * what they answer, so nothing they are told is forwarded to the mailbox. {@see FlagIconsRoutes} is
+ * an interlocutor too - a file host, whose answer is a picture rather than JSON and whose call is
+ * told apart by its address rather than by its body.
  *
  * The gateway speaks real TLS and does it through the framework's own server (HIL-921):
  * the daemon verifies the peer on the stand exactly as it does in production, and the
@@ -73,7 +75,14 @@ final class StandGatewayTlsServer extends AbstractTlsServer
     {
         parent::__construct($host, $port, $certificateFile);
 
-        $this->residents = [new TelegramRoutes(), new SmsRoutes(), new OAuthRoutes(), new ModelRoutes(), new ExternalModelRoutes()];
+        $this->residents = [
+            new TelegramRoutes(),
+            new SmsRoutes(),
+            new OAuthRoutes(),
+            new ModelRoutes(),
+            new ExternalModelRoutes(),
+            new FlagIconsRoutes(),
+        ];
     }
 
     /**

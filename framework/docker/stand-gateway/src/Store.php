@@ -12,9 +12,10 @@ use Closure;
  * Which numbers are declared absent from Telegram, how a provider route answers the calls
  * a spec declared a behavior for, the releases a spec sent for held answers, the world of the
  * OAuth emulator - which accounts exist at a provider, which codes and tokens it has handed
- * out, and the orders for expired codes - and what the local and the external model answer
- * next live in one JSON file under an exclusive lock. That is the whole of the storage design,
- * and it is enough: one runner, a few writes per suite. A resident keeps no store of its own.
+ * out, and the orders for expired codes - what the local and the external model answer next, and
+ * which flag-icons files a spec prepared live in one JSON file under an exclusive lock. That is
+ * the whole of the storage design, and it is enough: one runner, a few writes per suite. A
+ * resident keeps no store of its own.
  *
  * The file was forced by PHP's built-in server, which re-entered the script for every
  * request and kept nothing in memory. The gateway has been one long-lived process since
@@ -49,6 +50,7 @@ final class Store
         'modelRequests' => [],
         'externalAnswers' => [],
         'externalRequests' => [],
+        'flagIcons' => [],
     ];
 
     /** @var array<string, array<string, array<int, Closure(): void>>> Process-local wait handles, never stored rows */
@@ -517,6 +519,95 @@ final class Store
     }
 
     /**
+     * Prepares one flag-icons file, replacing whatever was prepared at that address.
+     *
+     * What is kept is which picture the address holds, never the picture itself: the pictures are
+     * the resident's.
+     *
+     * @param string $key Test the file belongs to
+     * @param string $version Release the file belongs to
+     * @param string $code Country code the file is named by
+     * @param string $mode Which picture the address holds: valid or invalid
+     */
+    public static function putFlagIcon(string $key, string $version, string $code, string $mode): void
+    {
+        self::mutate(static function (array $state) use ($key, $version, $code, $mode): array {
+            $state['flagIcons'][$key][$version][$code] = $mode;
+
+            return $state;
+        });
+    }
+
+    /**
+     * Takes one flag-icons file away, if there is one; an emptied release and an emptied test are
+     * removed with it.
+     *
+     * @param string $key Test the file belongs to
+     * @param string $version Release the file belongs to
+     * @param string $code Country code the file is named by
+     */
+    public static function dropFlagIcon(string $key, string $version, string $code): void
+    {
+        self::mutate(static function (array $state) use ($key, $version, $code): array {
+            unset($state['flagIcons'][$key][$version][$code]);
+            if (($state['flagIcons'][$key][$version] ?? null) === []) {
+                unset($state['flagIcons'][$key][$version]);
+            }
+            if (($state['flagIcons'][$key] ?? null) === []) {
+                unset($state['flagIcons'][$key]);
+            }
+
+            return $state;
+        });
+    }
+
+    /**
+     * Which picture one flag-icons address holds; a read leaves it as it is.
+     *
+     * @param string $key Test the file belongs to
+     * @param string $version Release the file belongs to
+     * @param string $code Country code the file is named by
+     * @return ?string Mode the file was prepared with, null when the address holds nothing
+     */
+    public static function flagIcon(string $key, string $version, string $code): ?string
+    {
+        return self::read()['flagIcons'][$key][$version][$code] ?? null;
+    }
+
+    /**
+     * Forgets only one test's flag-icons files and the unspent behaviors and releases declared for
+     * them, those of a file nobody prepared included. A connection already holds its own answer and
+     * behavior, so an answer on its way is not changed.
+     *
+     * Behaviors and releases are keyed by the whole address of a file, so they are found by the part
+     * of it that names the test; the part ends with its separator, or a test whose key merely starts
+     * the same way would lose its own.
+     *
+     * @param string $path Provider route whose behaviors and releases are removed
+     * @param string $key Test whose files are removed
+     * @param string $behaviorKeyPrefix Start of every behavior key of that test, its separator included
+     */
+    public static function forgetFlagIcons(string $path, string $key, string $behaviorKeyPrefix): void
+    {
+        self::mutate(static function (array $state) use ($path, $key, $behaviorKeyPrefix): array {
+            unset($state['flagIcons'][$key]);
+            foreach (['behaviors', 'releases'] as $section) {
+                foreach (array_keys($state[$section][$path] ?? []) as $behaviorKey) {
+                    // Cast because an all-digits key comes back from an array as an integer.
+                    if (str_starts_with((string)$behaviorKey, $behaviorKeyPrefix)) {
+                        unset($state[$section][$path][$behaviorKey]);
+                    }
+                }
+                if (($state[$section][$path] ?? null) === []) {
+                    unset($state[$section][$path]);
+                }
+            }
+
+            return $state;
+        });
+    }
+
+    /**
      * Declares one account of a provider's world, replacing whatever was declared for that id.
      *
      * @param string $profile Value of the {@see OAuthProfile} case the account lives at
@@ -710,8 +801,8 @@ final class Store
 
     /**
      * Forgets every declared number, every declared behavior and every unspent release, the whole world of the OAuth
-     * emulator and its orders for expired codes, every dictated model answer and every model observation, and every
-     * dictation and observation of the external model.
+     * emulator and its orders for expired codes, every dictated model answer and every model observation, every
+     * dictation and observation of the external model, and every prepared flag-icons file.
      */
     public static function reset(): void
     {
@@ -732,7 +823,8 @@ final class Store
      *     externalAnswers: array<string, list<array{kind: string, response?: string, inputTokens?: int, outputTokens?: int,
      *         stopReason?: string, status?: int}>>,
      *     externalRequests: array<string, list<array{ordinal: int, key: string, destination: string, protocol: string,
-     *         model: ?string, credential: ?string, imageHashes: list<string>}>>
+     *         model: ?string, credential: ?string, imageHashes: list<string>}>>,
+     *     flagIcons: array<string, array<string, array<string, 'valid'|'invalid'>>>
      * } Current state
      */
     private static function read(): array
