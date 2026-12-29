@@ -435,7 +435,7 @@ the outcome back. The form is three statements:
 3. **The writer's refusal reaches the client as a frame carrying a reason as
    text, not as a throw.** A bare failure leaves the gatekeeper with nothing to
    say to the person. `PageSignalRouter::dispatchAgentSignalActionException()`
-   (`framework/backend/Core/Page/PageSignalRouter.php:1344`) is page-only and
+   (`framework/backend/Core/Page/PageSignalRouter.php:3246`) is page-only and
    does not work outside a page.
 
 An agent action has no ADMIN level, and we are not adding one (owner's decision,

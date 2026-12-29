@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Hilos\Users\Agent;
 
+use Closure;
 use Hilos\Core\Exception\InvalidArgumentException;
 use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\Core\Exception\LogicException;
@@ -74,38 +75,11 @@ final class UserProfileMemory
     /** @var array<string, array<int|string, true>> Row ids of each read set, by collection key */
     private array $readIds = [];
 
+    /** @var array<string, list<DbItem>> Complete rows of each read set, by collection key */
+    private array $readRows = [];
+
     /** @var ?array<string, int> Counts of {@see self::admissionEpochs()} the admission was passed under, or null when it is to be asked */
     private ?array $admittedEpochs = null;
-
-    /** @var list<Identity> Complete sign-in methods once read */
-    private array $identities = [];
-
-    /** @var list<PasskeyCredential> Complete passkey credentials once read */
-    private array $passkeyCredentials = [];
-
-    /** @var list<SecondFactor> Complete authenticator enrolments once read */
-    private array $secondFactors = [];
-
-    /** @var list<SecondFactorBackupCode> Complete backup code rows once read */
-    private array $secondFactorBackupCodes = [];
-
-    /** Settings row once read, null when the person has none. */
-    private ?SecondFactorSetting $secondFactorSettings = null;
-
-    /** @var list<SecondFactorReset> Complete second-factor reset history once read */
-    private array $secondFactorResets = [];
-
-    /** @var list<AccountDeletion> Complete account deletion history once read */
-    private array $accountDeletions = [];
-
-    /** @var list<NotificationPreference> Complete notification preferences once read */
-    private array $notificationPreferences = [];
-
-    /** @var list<PushSubscription> Complete push subscriptions once read */
-    private array $pushSubscriptions = [];
-
-    /** @var list<LegalAcceptance> Complete legal acceptance history once read */
-    private array $legalAcceptances = [];
 
     /**
      * @param int $userId Validated positive person id from the agent's address
@@ -174,7 +148,7 @@ final class UserProfileMemory
             }
         }
         if (isset($this->readEpochs[$collectionKey]) && $this->changesMembership($collectionKey, $id, $type, $row)) {
-            unset($this->readEpochs[$collectionKey], $this->readIds[$collectionKey]);
+            unset($this->readEpochs[$collectionKey], $this->readIds[$collectionKey], $this->readRows[$collectionKey]);
         }
     }
 
@@ -221,22 +195,11 @@ final class UserProfileMemory
      */
     public function identities(): array
     {
-        if ($this->isRead(HilosDbContext::identities, Hilos::$db->identities)) {
-            return $this->identities;
-        }
-
-        $epoch = Hilos::$db->identities->holdingEpoch();
-        $identities = [];
-        foreach (Hilos::$db->identities->whereColumnIs(ObjectIdentity::userId, $this->userId) as $identity) {
-            if ($identity->userId !== $this->userId) {
-                throw new InvalidFormatException('The sign-in method selection contains a row outside the profile owner.');
-            }
-            $identities[] = $identity;
-        }
-
-        $this->markRead(HilosDbContext::identities, $epoch, $identities);
-
-        return $this->identities = $identities;
+        return $this->ownSet(
+            HilosDbContext::identities,
+            Hilos::$db->identities,
+            fn (): iterable => Hilos::$db->identities->whereColumnIs(ObjectIdentity::userId, $this->userId),
+        );
     }
 
     /**
@@ -250,22 +213,11 @@ final class UserProfileMemory
      */
     public function passkeyCredentials(): array
     {
-        if ($this->isRead(HilosDbContext::passkeyCredentials, Hilos::$db->passkeyCredentials)) {
-            return $this->passkeyCredentials;
-        }
-
-        $epoch = Hilos::$db->passkeyCredentials->holdingEpoch();
-        $credentials = [];
-        foreach (Hilos::$db->passkeyCredentials->whereColumnIs(ObjectPasskeyCredential::userId, $this->userId) as $credential) {
-            if ($credential->userId !== $this->userId) {
-                throw new InvalidFormatException('The passkey selection contains a credential outside the profile owner.');
-            }
-            $credentials[] = $credential;
-        }
-
-        $this->markRead(HilosDbContext::passkeyCredentials, $epoch, $credentials);
-
-        return $this->passkeyCredentials = $credentials;
+        return $this->ownSet(
+            HilosDbContext::passkeyCredentials,
+            Hilos::$db->passkeyCredentials,
+            fn (): iterable => Hilos::$db->passkeyCredentials->whereColumnIs(ObjectPasskeyCredential::userId, $this->userId),
+        );
     }
 
     /**
@@ -278,21 +230,11 @@ final class UserProfileMemory
      */
     public function secondFactors(): array
     {
-        if ($this->isRead(HilosDbContext::secondFactors, Hilos::$db->secondFactors)) {
-            return $this->secondFactors;
-        }
-
-        $epoch = Hilos::$db->secondFactors->holdingEpoch();
-        $factors = Hilos::$db->secondFactors->listByUser($this->userId);
-        foreach ($factors as $factor) {
-            if ($factor->userId !== $this->userId) {
-                throw new InvalidFormatException('The authenticator selection contains a row outside the profile owner.');
-            }
-        }
-
-        $this->markRead(HilosDbContext::secondFactors, $epoch, $factors);
-
-        return $this->secondFactors = $factors;
+        return $this->ownSet(
+            HilosDbContext::secondFactors,
+            Hilos::$db->secondFactors,
+            fn (): iterable => Hilos::$db->secondFactors->listByUser($this->userId),
+        );
     }
 
     /**
@@ -305,21 +247,11 @@ final class UserProfileMemory
      */
     public function secondFactorBackupCodes(): array
     {
-        if ($this->isRead(HilosDbContext::secondFactorBackupCodes, Hilos::$db->secondFactorBackupCodes)) {
-            return $this->secondFactorBackupCodes;
-        }
-
-        $epoch = Hilos::$db->secondFactorBackupCodes->holdingEpoch();
-        $codes = Hilos::$db->secondFactorBackupCodes->listByUser($this->userId);
-        foreach ($codes as $code) {
-            if ($code->userId !== $this->userId) {
-                throw new InvalidFormatException('The backup code selection contains a row outside the profile owner.');
-            }
-        }
-
-        $this->markRead(HilosDbContext::secondFactorBackupCodes, $epoch, $codes);
-
-        return $this->secondFactorBackupCodes = $codes;
+        return $this->ownSet(
+            HilosDbContext::secondFactorBackupCodes,
+            Hilos::$db->secondFactorBackupCodes,
+            fn (): iterable => Hilos::$db->secondFactorBackupCodes->listByUser($this->userId),
+        );
     }
 
     /**
@@ -333,19 +265,15 @@ final class UserProfileMemory
      */
     public function secondFactorSettings(): ?SecondFactorSetting
     {
-        if ($this->isRead(HilosDbContext::secondFactorSettings, Hilos::$db->secondFactorSettings)) {
-            return $this->secondFactorSettings;
-        }
+        return $this->ownSet(
+            HilosDbContext::secondFactorSettings,
+            Hilos::$db->secondFactorSettings,
+            function (): array {
+                $settings = Hilos::$db->secondFactorSettings[$this->userId] ?? null;
 
-        $epoch = Hilos::$db->secondFactorSettings->holdingEpoch();
-        $settings = Hilos::$db->secondFactorSettings[$this->userId] ?? null;
-        if ($settings !== null && $settings->userId !== $this->userId) {
-            throw new InvalidFormatException('The second-factor settings row is outside the profile owner.');
-        }
-
-        $this->markRead(HilosDbContext::secondFactorSettings, $epoch, $settings === null ? [] : [$settings]);
-
-        return $this->secondFactorSettings = $settings;
+                return $settings === null ? [] : [$settings];
+            },
+        )[0] ?? null;
     }
 
     /**
@@ -359,22 +287,11 @@ final class UserProfileMemory
      */
     public function secondFactorResets(): array
     {
-        if ($this->isRead(HilosDbContext::secondFactorResets, Hilos::$db->secondFactorResets)) {
-            return $this->secondFactorResets;
-        }
-
-        $epoch = Hilos::$db->secondFactorResets->holdingEpoch();
-        $resets = [];
-        foreach (Hilos::$db->secondFactorResets->whereColumnIs(ObjectSecondFactorReset::userId, $this->userId) as $reset) {
-            if ($reset->userId !== $this->userId) {
-                throw new InvalidFormatException('The reset request selection contains a row outside the profile owner.');
-            }
-            $resets[] = $reset;
-        }
-
-        $this->markRead(HilosDbContext::secondFactorResets, $epoch, $resets);
-
-        return $this->secondFactorResets = $resets;
+        return $this->ownSet(
+            HilosDbContext::secondFactorResets,
+            Hilos::$db->secondFactorResets,
+            fn (): iterable => Hilos::$db->secondFactorResets->whereColumnIs(ObjectSecondFactorReset::userId, $this->userId),
+        );
     }
 
     /**
@@ -388,22 +305,11 @@ final class UserProfileMemory
      */
     public function accountDeletions(): array
     {
-        if ($this->isRead(HilosDbContext::accountDeletions, Hilos::$db->accountDeletions)) {
-            return $this->accountDeletions;
-        }
-
-        $epoch = Hilos::$db->accountDeletions->holdingEpoch();
-        $deletions = [];
-        foreach (Hilos::$db->accountDeletions->whereColumnIs(ObjectAccountDeletion::userId, $this->userId) as $deletion) {
-            if ($deletion->userId !== $this->userId) {
-                throw new InvalidFormatException('The deletion request selection contains a row outside the profile owner.');
-            }
-            $deletions[] = $deletion;
-        }
-
-        $this->markRead(HilosDbContext::accountDeletions, $epoch, $deletions);
-
-        return $this->accountDeletions = $deletions;
+        return $this->ownSet(
+            HilosDbContext::accountDeletions,
+            Hilos::$db->accountDeletions,
+            fn (): iterable => Hilos::$db->accountDeletions->whereColumnIs(ObjectAccountDeletion::userId, $this->userId),
+        );
     }
 
     /**
@@ -417,22 +323,11 @@ final class UserProfileMemory
      */
     public function notificationPreferences(): array
     {
-        if ($this->isRead(HilosDbContext::notificationPreferences, Hilos::$db->notificationPreferences)) {
-            return $this->notificationPreferences;
-        }
-
-        $epoch = Hilos::$db->notificationPreferences->holdingEpoch();
-        $preferences = [];
-        foreach (Hilos::$db->notificationPreferences->whereColumnIs(ObjectNotificationPreference::userId, $this->userId) as $preference) {
-            if ($preference->userId !== $this->userId) {
-                throw new InvalidFormatException('The notification preference selection contains a row outside the profile owner.');
-            }
-            $preferences[] = $preference;
-        }
-
-        $this->markRead(HilosDbContext::notificationPreferences, $epoch, $preferences);
-
-        return $this->notificationPreferences = $preferences;
+        return $this->ownSet(
+            HilosDbContext::notificationPreferences,
+            Hilos::$db->notificationPreferences,
+            fn (): iterable => Hilos::$db->notificationPreferences->whereColumnIs(ObjectNotificationPreference::userId, $this->userId),
+        );
     }
 
     /**
@@ -446,22 +341,11 @@ final class UserProfileMemory
      */
     public function pushSubscriptions(): array
     {
-        if ($this->isRead(HilosDbContext::pushSubscriptions, Hilos::$db->pushSubscriptions)) {
-            return $this->pushSubscriptions;
-        }
-
-        $epoch = Hilos::$db->pushSubscriptions->holdingEpoch();
-        $subscriptions = [];
-        foreach (Hilos::$db->pushSubscriptions->whereColumnIs(ObjectPushSubscription::userId, $this->userId) as $subscription) {
-            if ($subscription->userId !== $this->userId) {
-                throw new InvalidFormatException('The push subscription selection contains a row outside the profile owner.');
-            }
-            $subscriptions[] = $subscription;
-        }
-
-        $this->markRead(HilosDbContext::pushSubscriptions, $epoch, $subscriptions);
-
-        return $this->pushSubscriptions = $subscriptions;
+        return $this->ownSet(
+            HilosDbContext::pushSubscriptions,
+            Hilos::$db->pushSubscriptions,
+            fn (): iterable => Hilos::$db->pushSubscriptions->whereColumnIs(ObjectPushSubscription::userId, $this->userId),
+        );
     }
 
     /**
@@ -475,22 +359,46 @@ final class UserProfileMemory
      */
     public function legalAcceptances(): array
     {
-        if ($this->isRead(HilosDbContext::legalAcceptances, Hilos::$db->legalAcceptances)) {
-            return $this->legalAcceptances;
+        return $this->ownSet(
+            HilosDbContext::legalAcceptances,
+            Hilos::$db->legalAcceptances,
+            fn (): iterable => Hilos::$db->legalAcceptances->ofUser($this->userId),
+        );
+    }
+
+    /**
+     * Answers one set of the person, reading it whole when it is unread.
+     *
+     * The holding count is taken before the read, and a set is retained only after every row of it
+     * proved to be the person's: a failed read or a foreign row leaves the set unread. An empty set
+     * is retained like any other. A failure of the read keeps its type.
+     *
+     * @template TRow of DbItem
+     * @param string $collectionKey Set asked for
+     * @param DbCollection<TRow, Objects> $collection Collection the set is read from
+     * @param Closure(): iterable<TRow> $read Reads the person's rows from that collection
+     * @return list<TRow> Complete set, from memory when it is read
+     * @throws InvalidFormatException When a returned row belongs to a different person or has no owner
+     * @throws ObjectGetIdStringNotImplementedException When a returned row has no id
+     */
+    private function ownSet(string $collectionKey, DbCollection $collection, Closure $read): array
+    {
+        if ($this->isRead($collectionKey, $collection)) {
+            return $this->readRows[$collectionKey];
         }
 
-        $epoch = Hilos::$db->legalAcceptances->holdingEpoch();
-        $acceptances = [];
-        foreach (Hilos::$db->legalAcceptances->ofUser($this->userId) as $acceptance) {
-            if ($acceptance->userId !== $this->userId) {
-                throw new InvalidFormatException('The legal acceptance selection contains a row outside the profile owner.');
+        $epoch = $collection->holdingEpoch();
+        $rows = [];
+        foreach ($read() as $row) {
+            if ($row->userId !== $this->userId) {
+                throw new InvalidFormatException('The selection of a profile set contains a row outside the profile owner.');
             }
-            $acceptances[] = $acceptance;
+            $rows[] = $row;
         }
 
-        $this->markRead(HilosDbContext::legalAcceptances, $epoch, $acceptances);
+        $this->markRead($collectionKey, $epoch, $rows);
 
-        return $this->legalAcceptances = $acceptances;
+        return $rows;
     }
 
     /**
@@ -516,6 +424,7 @@ final class UserProfileMemory
             $ids[$row->getIdString()] = true;
         }
         $this->readIds[$collectionKey] = $ids;
+        $this->readRows[$collectionKey] = $rows;
         $this->readEpochs[$collectionKey] = $epoch;
     }
 

@@ -30,6 +30,7 @@ use Hilos\Database\Object\Item\Identity as ObjectIdentity;
 use Hilos\Database\Object\Objects;
 use Hilos\Database\SqlParam;
 use Hilos\Database\SqlParamCollection;
+use Hilos\Database\View\Item\Identity as ViewIdentity;
 use Hilos\Utils\Helpers\TimeHelper;
 use Hilos\Utils\Logger;
 
@@ -855,6 +856,35 @@ class Identities extends Objects
     }
 
     /**
+     * Picks a person's email address among their identities, without a query.
+     *
+     * The one rule of {@see findVerifiedEmailByUser()} and of a reader that already holds the
+     * rows: the verified `password`/`magic_link` row with the lowest id. The order of the rows
+     * does not matter, and a row without an id is skipped.
+     *
+     * @param iterable<EntityIdentity|ViewIdentity> $identities Identities of one person
+     * @return ?string Identifier of the chosen row, or null when none carries a verified email
+     */
+    public static function verifiedEmailAmong(iterable $identities): ?string
+    {
+        return self::verifiedIdentifierAmong($identities, [IdentityType::PASSWORD, IdentityType::MAGIC_LINK]);
+    }
+
+    /**
+     * Picks a person's phone number among their identities, without a query.
+     *
+     * The SMS analogue of {@see verifiedEmailAmong()}, behind {@see findVerifiedSmsByUser()}:
+     * the verified `sms` row with the lowest id.
+     *
+     * @param iterable<EntityIdentity|ViewIdentity> $identities Identities of one person
+     * @return ?string Identifier (E.164) of the chosen row, or null when none carries a verified number
+     */
+    public static function verifiedSmsAmong(iterable $identities): ?string
+    {
+        return self::verifiedIdentifierAmong($identities, [IdentityType::SMS]);
+    }
+
+    /**
      * Resolves the email of a user's first verified email-bearing identity (HIL-402).
      *
      * The inverse of {@see findUserIdByVerifiedEmail()}: given the session user, it
@@ -862,7 +892,7 @@ class Identities extends Objects
      * add-password flow (and, reusably, HIL-405). Only `password`/`magic_link`
      * identifiers are an email; `sms`/`oauth`/`passkey` identifiers are a phone /
      * `provider:subject` / credential id and are skipped. Returns the identifier of
-     * the first verified email-bearing identity, or null when the user has none
+     * the verified email-bearing identity with the lowest id, or null when the user has none
      * (SMS-only or legacy OAuth, routed to the email-code branch in HIL-406).
      *
      * @param int $userId Owning user id
@@ -872,17 +902,7 @@ class Identities extends Objects
      */
     public function findVerifiedEmailByUser(int $userId): ?string
     {
-        $entityIdentities = static::entityClass()::get([EntityIdentity::user_id => $userId]);
-        foreach ($entityIdentities as $entityIdentity) {
-            if (
-                $entityIdentity->verified
-                && in_array($entityIdentity->type, [IdentityType::PASSWORD, IdentityType::MAGIC_LINK], true)
-            ) {
-                return $entityIdentity->identifier;
-            }
-        }
-
-        return null;
+        return self::verifiedEmailAmong(static::entityClass()::get([EntityIdentity::user_id => $userId]));
     }
 
     /**
@@ -923,8 +943,8 @@ class Identities extends Objects
      * The SMS analogue of {@see findVerifiedEmailByUser()}: given the recipient user, it
      * answers "which proven number can an SMS reach?" for the SMS delivery channel. Only a
      * verified `sms` identity is an address - an unverified number is never used (SMS to an
-     * unproven number is both a leak and a cost). Returns the identifier (E.164) of the first
-     * verified `sms` identity, or null when the user has none.
+     * unproven number is both a leak and a cost). Returns the identifier (E.164) of the
+     * verified `sms` identity with the lowest id, or null when the user has none.
      *
      * @param int $userId Owning user id
      * @return ?string E.164 number of a verified `sms` identity, or null when none
@@ -933,14 +953,7 @@ class Identities extends Objects
      */
     public function findVerifiedSmsByUser(int $userId): ?string
     {
-        $entityIdentities = static::entityClass()::get([EntityIdentity::user_id => $userId]);
-        foreach ($entityIdentities as $entityIdentity) {
-            if ($entityIdentity->verified && $entityIdentity->type === IdentityType::SMS) {
-                return $entityIdentity->identifier;
-            }
-        }
-
-        return null;
+        return self::verifiedSmsAmong(static::entityClass()::get([EntityIdentity::user_id => $userId]));
     }
 
     /**
@@ -1002,5 +1015,25 @@ class Identities extends Objects
         }
 
         return $result;
+    }
+
+    /**
+     * @param iterable<EntityIdentity|ViewIdentity> $identities Identities of one person
+     * @param list<string> $types Identity types whose identifier is the address sought
+     * @return ?string Identifier of the verified row with the lowest id, or null when none matches
+     */
+    private static function verifiedIdentifierAmong(iterable $identities, array $types): ?string
+    {
+        $first = null;
+        foreach ($identities as $identity) {
+            if ($identity->id === null || !$identity->verified || !in_array($identity->type, $types, true)) {
+                continue;
+            }
+            if ($first === null || $identity->id < $first->id) {
+                $first = $identity;
+            }
+        }
+
+        return $first?->identifier;
     }
 }

@@ -29,12 +29,11 @@ final class LegalAgreementsProjector
      */
     public static function stateFor(int $userId, string $today): LegalAgreementsStateSignalData
     {
-        $documents = LegalCatalogResolver::documents();
-        if ($documents === []) {
+        if (LegalCatalogResolver::documents() === []) {
             return new LegalAgreementsStateSignalData([]);
         }
 
-        return self::buildState($documents, Hilos::$db->legalAcceptances->ofUser($userId), $today);
+        return self::stateFromAcceptances(Hilos::$db->legalAcceptances->ofUser($userId), $today);
     }
 
     /**
@@ -45,12 +44,29 @@ final class LegalAgreementsProjector
      */
     public static function stateFromAcceptances(iterable $acceptances, string $today): LegalAgreementsStateSignalData
     {
-        $documents = LegalCatalogResolver::documents();
-        if ($documents === []) {
-            return new LegalAgreementsStateSignalData([]);
+        $rows = is_array($acceptances) ? $acceptances : iterator_to_array($acceptances, false);
+        $state = [];
+        foreach (LegalCatalogResolver::documents() as $document) {
+            $records = self::acceptedByRevision($document, $rows);
+            $standing = LegalStandingResolver::standingOf($document, array_keys($records), $today);
+            $accepted = [];
+            foreach (LegalCatalogResolver::revisions($document) as $revision) {
+                if (isset($records[$revision->id])) {
+                    $accepted[] = ['revisionId' => $revision->id, 'acceptedAt' => $records[$revision->id]->acceptedAt];
+                }
+            }
+            $state[] = [
+                'document' => $document->value,
+                'current' => LegalWire::revision(LegalCatalogResolver::latestRevision($document)),
+                'held' => $standing->held === null ? null : LegalWire::revision($standing->held),
+                'acceptedAt' => $standing->held === null ? null : $records[$standing->held->id]->acceptedAt,
+                'accepted' => $accepted,
+                'standing' => $standing->standing->value,
+                'deadline' => $standing->deadline,
+            ];
         }
 
-        return self::buildState($documents, $acceptances, $today);
+        return new LegalAgreementsStateSignalData($state);
     }
 
     /**
@@ -61,12 +77,11 @@ final class LegalAgreementsProjector
      */
     public static function textsFor(int $userId, string $today): array
     {
-        $documents = LegalCatalogResolver::documents();
-        if ($documents === []) {
+        if (LegalCatalogResolver::documents() === []) {
             return [LegalAgreementsStateSignalData::documents => []];
         }
 
-        return self::buildTexts($documents, Hilos::$db->legalAcceptances->ofUser($userId), $today);
+        return self::textsFromAcceptances(Hilos::$db->legalAcceptances->ofUser($userId), $today);
     }
 
     /**
@@ -77,12 +92,21 @@ final class LegalAgreementsProjector
      */
     public static function textsFromAcceptances(iterable $acceptances, string $today): array
     {
-        $documents = LegalCatalogResolver::documents();
-        if ($documents === []) {
-            return [LegalAgreementsStateSignalData::documents => []];
+        $rows = is_array($acceptances) ? $acceptances : iterator_to_array($acceptances, false);
+        $texts = [];
+        foreach (LegalCatalogResolver::documents() as $document) {
+            $current = LegalCatalogResolver::latestRevision($document);
+            $held = LegalStandingResolver::standingOf($document, array_keys(self::acceptedByRevision($document, $rows)), $today)->held;
+            $different = $held !== null && $held->id !== $current->id;
+            $texts[] = [
+                'document' => $document->value,
+                'current' => LegalWire::clauses(LegalCatalogResolver::compose($document, $current->id)),
+                'held' => $different ? LegalWire::clauses(LegalCatalogResolver::compose($document, $held->id)) : null,
+                'changes' => $different ? LegalWire::changes(LegalRevisionComparison::between($document, $held->id, $current->id)) : [],
+            ];
         }
 
-        return self::buildTexts($documents, $acceptances, $today);
+        return [LegalAgreementsStateSignalData::documents => $texts];
     }
 
     /**
@@ -143,66 +167,6 @@ final class LegalAgreementsProjector
         } catch (LegalException | InvalidArgumentException) {
             return null;
         }
-    }
-
-    /**
-     * @param list<LegalDocument> $documents Declared documents in catalog order
-     * @param iterable<LegalAcceptance> $acceptances Acceptance records already read for one person
-     * @param string $today Server calendar date, YYYY-MM-DD
-     * @return LegalAgreementsStateSignalData Whole lightweight state
-     * @throws LegalException When the catalog declaration is faulty
-     */
-    private static function buildState(array $documents, iterable $acceptances, string $today): LegalAgreementsStateSignalData
-    {
-        $rows = is_array($acceptances) ? $acceptances : iterator_to_array($acceptances, false);
-        $state = [];
-        foreach ($documents as $document) {
-            $records = self::acceptedByRevision($document, $rows);
-            $standing = LegalStandingResolver::standingOf($document, array_keys($records), $today);
-            $accepted = [];
-            foreach (LegalCatalogResolver::revisions($document) as $revision) {
-                if (isset($records[$revision->id])) {
-                    $accepted[] = ['revisionId' => $revision->id, 'acceptedAt' => $records[$revision->id]->acceptedAt];
-                }
-            }
-            $state[] = [
-                'document' => $document->value,
-                'current' => LegalWire::revision(LegalCatalogResolver::latestRevision($document)),
-                'held' => $standing->held === null ? null : LegalWire::revision($standing->held),
-                'acceptedAt' => $standing->held === null ? null : $records[$standing->held->id]->acceptedAt,
-                'accepted' => $accepted,
-                'standing' => $standing->standing->value,
-                'deadline' => $standing->deadline,
-            ];
-        }
-
-        return new LegalAgreementsStateSignalData($state);
-    }
-
-    /**
-     * @param list<LegalDocument> $documents Declared documents in catalog order
-     * @param iterable<LegalAcceptance> $acceptances Acceptance records already read for one person
-     * @param string $today Server calendar date, YYYY-MM-DD
-     * @return array<string, mixed> Current and held text, and their differences
-     * @throws LegalException When a catalog, text or comparison read fails
-     */
-    private static function buildTexts(array $documents, iterable $acceptances, string $today): array
-    {
-        $rows = is_array($acceptances) ? $acceptances : iterator_to_array($acceptances, false);
-        $texts = [];
-        foreach ($documents as $document) {
-            $current = LegalCatalogResolver::latestRevision($document);
-            $held = LegalStandingResolver::standingOf($document, array_keys(self::acceptedByRevision($document, $rows)), $today)->held;
-            $different = $held !== null && $held->id !== $current->id;
-            $texts[] = [
-                'document' => $document->value,
-                'current' => LegalWire::clauses(LegalCatalogResolver::compose($document, $current->id)),
-                'held' => $different ? LegalWire::clauses(LegalCatalogResolver::compose($document, $held->id)) : null,
-                'changes' => $different ? LegalWire::changes(LegalRevisionComparison::between($document, $held->id, $current->id)) : [],
-            ];
-        }
-
-        return [LegalAgreementsStateSignalData::documents => $texts];
     }
 
     /**

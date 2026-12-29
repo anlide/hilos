@@ -7,15 +7,12 @@ namespace Hilos\Pages;
 use Hilos\Core\Browser\Config\BrowserConfigKey;
 use Hilos\Constants\HilosPageConstants;
 use Hilos\Constants\HilosSignalConstants;
-use Hilos\Core\Exception\InvalidArgumentException;
 use Hilos\Core\Exception\InvalidJsonException;
 use Hilos\Core\Page\DTO\PagePayload;
 use Hilos\Core\Page\PageRouteParams;
-use Hilos\Core\Source\SourceChange;
 use Hilos\Database\Context\HilosDbContext;
 use Hilos\Hilos;
 use Hilos\HilosException;
-use Hilos\Legal\LegalAgreementsGroup;
 use Hilos\Legal\LegalAgreementsProjector;
 use Hilos\Legal\LegalStandingResolver;
 use Hilos\Core\Agent\Exception\AgentUnknownActionException;
@@ -33,11 +30,14 @@ use Hilos\Pages\Legal\DTO\LegalRevisionTextActionDTO;
 use Hilos\Pages\Legal\DTO\LegalRevisionChangesActionDTO;
 use Hilos\Pages\Legal\DTO\LegalRevisionTextReplyDTO;
 use Hilos\Pages\Legal\DTO\LegalRevisionChangesReplyDTO;
+use Hilos\Pages\Profile\HilosProfileLegalAcceptancesTrait;
 use Hilos\Users\Agent\AbstractUserAgent;
 
 /** Authenticated personal legal revision history (HIL-498). */
 abstract class AbstractHilosProfileAgreementsHistoryPage extends AbstractHilosProfileSectionPage
 {
+    use HilosProfileLegalAcceptancesTrait;
+
     public const string PAGE = HilosPageConstants::HILOS_PROFILE_AGREEMENTS_HISTORY;
     /** An exit of a freeze (HIL-945): the history of the agreements, read before accepting the new terms. */
     public const bool OPEN_WHILE_FROZEN = true;
@@ -57,17 +57,6 @@ abstract class AbstractHilosProfileAgreementsHistoryPage extends AbstractHilosPr
         HilosSignalConstants::HILOS_LEGAL_REVISION_TEXT,
         HilosSignalConstants::HILOS_LEGAL_REVISION_CHANGES,
     ];
-
-    /**
-     * Reports whether a committed fact changes somebody's legal acceptances, whose marks the history carries.
-     *
-     * @param SourceChange $change Committed source fact
-     * @return bool Whether to consider re-sending the affected person's page
-     */
-    public static function observesPersonChange(SourceChange $change): bool
-    {
-        return $change->isDb() && $change->sourceKey === HilosDbContext::legalAcceptances;
-    }
 
     /**
      * @param string $acceptKey Requesting connection
@@ -128,26 +117,6 @@ abstract class AbstractHilosProfileAgreementsHistoryPage extends AbstractHilosPr
             LegalAgreementsProjector::SECTION => $agreements->toArray(),
             LegalAgreementsProjector::REVISIONS_SECTION => LegalAgreementsProjector::revisions(),
         ]);
-    }
-
-    /**
-     * Joins the staleness group at a shared agent only: a section served by its person receives
-     * a complete answer on every acceptance fact instead.
-     *
-     * @param string $acceptKey Subscribing connection
-     * @param PageRouteParams $params Route parameters, unused
-     * @throws InvalidArgumentException When the group join cannot be named
-     */
-    protected function onProfileSubscribeAfterResponse(string $acceptKey, PageRouteParams $params): void
-    {
-        if (static::servedByPerson()) {
-            return;
-        }
-
-        $userId = Hilos::$browser?->resolveActionUserId($acceptKey);
-        if ($userId !== null) {
-            LegalAgreementsGroup::join($acceptKey, $userId, $this->getAgentSignalSource());
-        }
     }
 
     /**

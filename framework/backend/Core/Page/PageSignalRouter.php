@@ -956,17 +956,7 @@ class PageSignalRouter
                 Logger::error(
                     "Page update subscription error: page={$page}, httpCode={$e->httpCode}, error={$e->errorCode}, message={$e->getMessage()}",
                 );
-                $this->withOpeningAuthority(
-                    $data->acceptKey,
-                    $subscription,
-                    fn () => $this->sendSubscriptionError(
-                        $pageInstance->getAgent()->getAgentSignalSource(),
-                        $page,
-                        $data->acceptKey,
-                        $e->httpCode,
-                        $e->errorCode,
-                    ),
-                );
+                $this->refuseSubscriptionUpdate($pageInstance, $page, $data->acceptKey, $subscription, $e->httpCode, $e->errorCode);
             } catch (PageSubscriptionException $e) {
                 $this->releaseUnservedConnection($pageInstance, $data->acceptKey);
                 if ($e instanceof PageMovedException) {
@@ -996,47 +986,24 @@ class PageSignalRouter
                         "Page update subscription error: page={$page}, httpCode={$broken->httpCode}, error={$broken->errorCode}, "
                         . "message={$broken->getMessage()}",
                     );
-                    $this->withOpeningAuthority(
-                        $data->acceptKey,
-                        $subscription,
-                        fn () => $this->sendSubscriptionError(
-                            $pageInstance->getAgent()->getAgentSignalSource(),
-                            $page,
-                            $data->acceptKey,
-                            $broken->httpCode,
-                            $broken->errorCode,
-                        ),
-                    );
+                    $this->refuseSubscriptionUpdate($pageInstance, $page, $data->acceptKey, $subscription, $broken->httpCode, $broken->errorCode);
 
                     return;
                 }
                 Logger::info(
                     "Page update subscription error: page={$page}, httpCode={$e->httpCode}, error={$e->errorCode}, message={$e->getMessage()}",
                 );
-                $this->withOpeningAuthority(
-                    $data->acceptKey,
-                    $subscription,
-                    fn () => $this->sendSubscriptionError(
-                        $pageInstance->getAgent()->getAgentSignalSource(),
-                        $page,
-                        $data->acceptKey,
-                        $e->httpCode,
-                        $e->errorCode,
-                    ),
-                );
+                $this->refuseSubscriptionUpdate($pageInstance, $page, $data->acceptKey, $subscription, $e->httpCode, $e->errorCode);
             } catch (Throwable $e) {
                 $this->releaseUnservedConnection($pageInstance, $data->acceptKey);
                 Logger::error("Unexpected page update subscription error: page={$page}, exception={$e->getMessage()}");
-                $this->withOpeningAuthority(
+                $this->refuseSubscriptionUpdate(
+                    $pageInstance,
+                    $page,
                     $data->acceptKey,
                     $subscription,
-                    fn () => $this->sendSubscriptionError(
-                        $pageInstance->getAgent()->getAgentSignalSource(),
-                        $page,
-                        $data->acceptKey,
-                        HttpConstants::HTTP_INTERNAL_ERROR,
-                        'internal_error',
-                    ),
+                    HttpConstants::HTTP_INTERNAL_ERROR,
+                    'internal_error',
                 );
             }
         } finally {
@@ -1070,6 +1037,38 @@ class PageSignalRouter
             new PageSubscriptionContext($router, $acceptKey, $authority),
             $send,
             $authority->admittedIdentity ?? $subscription->admittedIdentity,
+        );
+    }
+
+    /**
+     * Answers a refused subscription update under the authority of the opening it was sent from.
+     *
+     * @param AbstractPage $pageInstance Page that refused the update
+     * @param string $page Page name the update addressed
+     * @param string $acceptKey Connection receiving the refusal
+     * @param ?PageSubscription $subscription Page opening captured before the update ran
+     * @param int $httpCode HTTP status code for the refusal
+     * @param string $errorCode Machine-readable error code
+     * @throws InvalidArgumentException When the subscription-error signal cannot be named
+     */
+    private function refuseSubscriptionUpdate(
+        AbstractPage $pageInstance,
+        string $page,
+        string $acceptKey,
+        ?PageSubscription $subscription,
+        int $httpCode,
+        string $errorCode,
+    ): void {
+        $this->withOpeningAuthority(
+            $acceptKey,
+            $subscription,
+            fn () => $this->sendSubscriptionError(
+                $pageInstance->getAgent()->getAgentSignalSource(),
+                $page,
+                $acceptKey,
+                $httpCode,
+                $errorCode,
+            ),
         );
     }
 

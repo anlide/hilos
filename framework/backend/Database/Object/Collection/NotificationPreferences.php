@@ -14,6 +14,7 @@ use Hilos\Database\Entity\Item\NotificationPreference as EntityNotificationPrefe
 use Hilos\Database\Object\Item\NotificationPreference as ObjectNotificationPreference;
 use Hilos\Database\Object\Objects;
 use Hilos\Database\Schema\Schema;
+use Hilos\Database\View\Item\NotificationPreference as ViewNotificationPreference;
 use Hilos\Notification\Delivery\NotificationDispatcher;
 use Hilos\Utils\Helpers\TimeHelper;
 
@@ -130,16 +131,7 @@ class NotificationPreferences extends Objects
             return [];
         }
 
-        $entities = static::entityClass()::get([EntityNotificationPreference::user_id => $userId]);
-
-        $muted = [];
-        foreach ($entities as $entity) {
-            if (!$entity->enabled && $entity->channel !== '') {
-                $muted[] = $entity->channel;
-            }
-        }
-
-        return $muted;
+        return self::mutedAmong(static::entityClass()::get([EntityNotificationPreference::user_id => $userId]));
     }
 
     /**
@@ -180,6 +172,27 @@ class NotificationPreferences extends Objects
     public static function channelAllowed(array $mutedChannels, string $channel): bool
     {
         return !in_array($channel, $mutedChannels, true);
+    }
+
+    /**
+     * Lists the muted channels among a recipient's preference rows, without a query.
+     *
+     * The one rule of {@see mutedChannels()} and of a reader that already holds the rows; whether
+     * the table is activated stays the reader's own check.
+     *
+     * @param iterable<EntityNotificationPreference|ViewNotificationPreference> $preferences Preference rows of one recipient
+     * @return list<string> Channel names of the rows that are not enabled, a row without a name skipped
+     */
+    public static function mutedAmong(iterable $preferences): array
+    {
+        $muted = [];
+        foreach ($preferences as $preference) {
+            if (!$preference->enabled && $preference->channel !== '') {
+                $muted[] = $preference->channel;
+            }
+        }
+
+        return $muted;
     }
 
     /**

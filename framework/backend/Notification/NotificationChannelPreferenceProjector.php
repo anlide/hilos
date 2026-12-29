@@ -11,7 +11,7 @@ use Hilos\Database\DatabaseException;
 use Hilos\Database\Entity\Item\NotificationPreference as EntityNotificationPreference;
 use Hilos\Database\Entity\Item\PushSubscription as EntityPushSubscription;
 use Hilos\Database\Exception\DbCollectionNotReadableException;
-use Hilos\Database\Identity\IdentityType;
+use Hilos\Database\Object\Collection\Identities as ObjectIdentities;
 use Hilos\Database\Object\Collection\NotificationPreferences as ObjectNotificationPreferences;
 use Hilos\Database\Schema\Schema;
 use Hilos\Database\Settings\Exception\SettingException;
@@ -96,18 +96,11 @@ final class NotificationChannelPreferenceProjector
      */
     public function fromProfile(UserProfileMemory $profile): NotificationPreferencesSectionData
     {
-        $muted = [];
-        if (Schema::getTable(EntityNotificationPreference::_table) !== null) {
-            foreach ($profile->notificationPreferences() as $preference) {
-                if (!$preference->enabled && $preference->channel !== '') {
-                    $muted[] = $preference->channel;
-                }
-            }
-        }
-
         return $this->buildSectionData(
             $profile->userId,
-            $muted,
+            Schema::getTable(EntityNotificationPreference::_table) === null
+                ? []
+                : ObjectNotificationPreferences::mutedAmong($profile->notificationPreferences()),
             fn (AbstractDeliveryChannel $descriptor): ?string => $this->addressFromProfile($descriptor, $profile),
         );
     }
@@ -157,32 +150,11 @@ final class NotificationChannelPreferenceProjector
     private function addressFromProfile(AbstractDeliveryChannel $descriptor, UserProfileMemory $profile): ?string
     {
         return match ($descriptor::class) {
-            MailDeliveryChannel::class => $this->verifiedAddress($profile, [IdentityType::PASSWORD, IdentityType::MAGIC_LINK]),
-            SmsDeliveryChannel::class => $this->verifiedAddress($profile, [IdentityType::SMS]),
+            MailDeliveryChannel::class => ObjectIdentities::verifiedEmailAmong($profile->identities()),
+            SmsDeliveryChannel::class => ObjectIdentities::verifiedSmsAmong($profile->identities()),
             PushDeliveryChannel::class => $this->pushPresence($profile),
             default => $descriptor->resolveAddress($profile->userId),
         };
-    }
-
-    /**
-     * @param UserProfileMemory $profile Profile memory of the admitted person
-     * @param list<string> $types Identity types that carry an address for the channel
-     * @return ?string Identifier of the verified identity with the lowest id, or null when absent
-     * @throws HilosException When the sign-in methods cannot be read
-     */
-    private function verifiedAddress(UserProfileMemory $profile, array $types): ?string
-    {
-        $first = null;
-        foreach ($profile->identities() as $identity) {
-            if ($identity->id === null || !$identity->verified || !in_array($identity->type, $types, true)) {
-                continue;
-            }
-            if ($first === null || $identity->id < $first->id) {
-                $first = $identity;
-            }
-        }
-
-        return $first?->identifier;
     }
 
     /**

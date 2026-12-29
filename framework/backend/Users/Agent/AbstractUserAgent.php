@@ -669,17 +669,13 @@ abstract class AbstractUserAgent extends AbstractAgent implements BrowserSourceO
             return null;
         }
 
-        try {
-            return match ([$collectionKey, $joinColumn]) {
-                [HilosDbContext::identities, ObjectIdentity::userId] => $this->profileMemory()->identities(),
-                [HilosDbContext::passkeyCredentials, ObjectPasskeyCredential::userId] => $this->profileMemory()->passkeyCredentials(),
-                [HilosDbContext::pushSubscriptions, ObjectPushSubscription::userId] => $this->profileMemory()->pushSubscriptions(),
-                [HilosDbContext::users, ObjectUser::id] => [$this->profileMemory()->user()],
-                default => null,
-            };
-        } catch (JsonException $failure) {
-            throw new InvalidJsonException('Saved merge proofs of the person must contain valid JSON.', previous: $failure);
-        }
+        return $this->profileAnswer($this->userId, fn (): ?array => match ([$collectionKey, $joinColumn]) {
+            [HilosDbContext::identities, ObjectIdentity::userId] => $this->profileMemory()->identities(),
+            [HilosDbContext::passkeyCredentials, ObjectPasskeyCredential::userId] => $this->profileMemory()->passkeyCredentials(),
+            [HilosDbContext::pushSubscriptions, ObjectPushSubscription::userId] => $this->profileMemory()->pushSubscriptions(),
+            [HilosDbContext::users, ObjectUser::id] => [$this->profileMemory()->user()],
+            default => null,
+        });
     }
 
     /**
@@ -695,15 +691,10 @@ abstract class AbstractUserAgent extends AbstractAgent implements BrowserSourceO
      */
     public function profileSecondFactorState(int $userId): ?SecondFactorStateSignalData
     {
-        if ($userId !== $this->userId) {
-            return null;
-        }
-
-        try {
-            return SecondFactorStateProjector::fromProfile($this->profileMemory());
-        } catch (JsonException $failure) {
-            throw new InvalidJsonException('Saved merge proofs of the person must contain valid JSON.', previous: $failure);
-        }
+        return $this->profileAnswer(
+            $userId,
+            fn (): SecondFactorStateSignalData => SecondFactorStateProjector::fromProfile($this->profileMemory()),
+        );
     }
 
     /**
@@ -719,15 +710,10 @@ abstract class AbstractUserAgent extends AbstractAgent implements BrowserSourceO
      */
     public function profileAccountDeletionState(int $userId): ?AccountDeletionStateSignalData
     {
-        if ($userId !== $this->userId) {
-            return null;
-        }
-
-        try {
-            return AccountDeletionStateProjector::fromProfile($this->profileMemory());
-        } catch (JsonException $failure) {
-            throw new InvalidJsonException('Saved merge proofs of the person must contain valid JSON.', previous: $failure);
-        }
+        return $this->profileAnswer(
+            $userId,
+            fn (): AccountDeletionStateSignalData => AccountDeletionStateProjector::fromProfile($this->profileMemory()),
+        );
     }
 
     /**
@@ -740,15 +726,10 @@ abstract class AbstractUserAgent extends AbstractAgent implements BrowserSourceO
      */
     public function profileNotificationPreferences(int $userId): ?NotificationPreferencesSectionData
     {
-        if ($userId !== $this->userId) {
-            return null;
-        }
-
-        try {
-            return new NotificationChannelPreferenceProjector()->fromProfile($this->profileMemory());
-        } catch (JsonException $failure) {
-            throw new InvalidJsonException('Saved merge proofs of the person must contain valid JSON.', previous: $failure);
-        }
+        return $this->profileAnswer(
+            $userId,
+            fn (): NotificationPreferencesSectionData => new NotificationChannelPreferenceProjector()->fromProfile($this->profileMemory()),
+        );
     }
 
     /**
@@ -764,15 +745,7 @@ abstract class AbstractUserAgent extends AbstractAgent implements BrowserSourceO
      */
     public function profileLegalAcceptances(int $userId): ?array
     {
-        if ($userId !== $this->userId) {
-            return null;
-        }
-
-        try {
-            return $this->profileMemory()->legalAcceptances();
-        } catch (JsonException $failure) {
-            throw new InvalidJsonException('Saved merge proofs of the person must contain valid JSON.', previous: $failure);
-        }
+        return $this->profileAnswer($userId, fn (): array => $this->profileMemory()->legalAcceptances());
     }
 
     /**
@@ -2925,6 +2898,32 @@ abstract class AbstractUserAgent extends AbstractAgent implements BrowserSourceO
     {
         if ($userId !== $this->userId) {
             throw new AgentException("{$name} for user #{$userId} reached the agent of user #{$this->userId}");
+        }
+    }
+
+    /**
+     * Answers one profile read of the person, or null for another person's id.
+     *
+     * The id is settled before the read, so another person's costs no memory and no admission: the
+     * read itself asks for {@see self::profileMemory()}. A refusal of the admission or a failed read
+     * keeps its type.
+     *
+     * @template TAnswer
+     * @param int $userId Person whose profile is asked for
+     * @param Closure(): TAnswer $read Builds the answer from the profile memory
+     * @return ?TAnswer The answer of the read; null when the person is not this agent's
+     * @throws InvalidJsonException When the preparation proofs of an unresolved merge cannot be decoded
+     */
+    private function profileAnswer(int $userId, Closure $read): mixed
+    {
+        if ($userId !== $this->userId) {
+            return null;
+        }
+
+        try {
+            return $read();
+        } catch (JsonException $failure) {
+            throw new InvalidJsonException('Saved merge proofs of the person must contain valid JSON.', previous: $failure);
         }
     }
 

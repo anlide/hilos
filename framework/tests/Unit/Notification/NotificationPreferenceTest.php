@@ -7,9 +7,12 @@ namespace Hilos\Tests\Unit\Notification;
 use Hilos\Backup\BackupNotificationType;
 use Hilos\Constants\SignalPayloadConstants;
 use Hilos\Core\Exception\InvalidFormatException;
+use Hilos\Database\Entity\Item\NotificationPreference as EntityNotificationPreference;
 use Hilos\Database\Object\Collection\NotificationPreferences as ObjectNotificationPreferences;
+use Hilos\Database\Object\Item\NotificationPreference as ObjectNotificationPreference;
 use Hilos\Database\Object\Objects;
 use Hilos\Database\Schema\Schema;
+use Hilos\Database\View\Item\NotificationPreference as ViewNotificationPreference;
 use Hilos\Notification\DTO\NotificationChannelPreferenceActionDTO;
 use Hilos\Notification\DTO\NotificationChannelState;
 use Hilos\Notification\DTO\NotificationPreferencesChangedSignalData;
@@ -42,6 +45,31 @@ final class NotificationPreferenceTest extends TestCase
     {
         self::assertFalse(ObjectNotificationPreferences::channelAllowed(['email'], 'email'));
         self::assertFalse(ObjectNotificationPreferences::channelAllowed(['email', 'telegram'], 'telegram'));
+    }
+
+    /** Entities and View items name the same muted channels: an enabled row and a row without a channel name mute nothing. */
+    public function testMutedChannelsAreTheSameAmongEntitiesAndViewItems(): void
+    {
+        $entities = [];
+        foreach ([['email', false], ['telegram', true], ['', false], ['sms', false]] as [$channel, $enabled]) {
+            $entity = new EntityNotificationPreference();
+            $entity->id = count($entities) + 1;
+            $entity->user_id = 41;
+            $entity->channel = $channel;
+            $entity->enabled = $enabled;
+            $entity->created_at = 1_767_225_600_000;
+            $entity->updated_at = 1_767_225_600_000;
+            $entities[] = $entity;
+        }
+        $views = array_map(
+            static fn (EntityNotificationPreference $entity): ViewNotificationPreference
+                => new ViewNotificationPreference(ObjectNotificationPreference::fromEntity($entity)),
+            $entities,
+        );
+
+        self::assertSame(['email', 'sms'], ObjectNotificationPreferences::mutedAmong($entities));
+        self::assertSame(['email', 'sms'], ObjectNotificationPreferences::mutedAmong($views));
+        self::assertSame([], ObjectNotificationPreferences::mutedAmong([]));
     }
 
     public function testMandatoryTypeBypassesPreferences(): void
