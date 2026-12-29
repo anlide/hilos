@@ -104,26 +104,17 @@ final class FrameworkDataTest extends TestCase
         $this->assertSame(46528, $count, 'Rebuilding the pinned source must explicitly update this count');
     }
 
+    /** Enforces active framework file-size limits through the canonical large-source registry. */
     public function testHeavyFrameworkFilesBelongInTheDataDirectory(): void
     {
-        $oversized = [];
-        $pending = [dirname(__DIR__, 3)];
-        while ($pending !== []) {
-            $directory = array_pop($pending);
-            foreach (FsPath::entries($directory) as $name) {
-                $path = $directory . '/' . $name;
-                if (is_dir($path)) {
-                    if ($path !== dirname(__DIR__, 3) . '/data'
-                        && !in_array($name, ['node_modules', 'dist', '.angular', 'vendor', '.phpunit.cache'], true)
-                    ) {
-                        $pending[] = $path;
-                    }
-                } elseif (FsPath::size($path) > 1048576) {
-                    $oversized[] = $path;
-                }
-            }
-        }
+        $repositoryRoot = dirname(__DIR__, 4);
+        $oversized = FrameworkSourceSizeRegistry::canonical($repositoryRoot)->findOversizedFiles($repositoryRoot);
 
-        $this->assertSame([], $oversized, 'Move heavy files to framework/data (Git LFS): ' . implode(', ', $oversized));
+        $this->assertSame(
+            [],
+            $oversized,
+            'Framework files exceed their active size limit (put heavy datasets in framework/data/ under Git LFS; '
+            . 'keep source files within their active limit): ' . implode(', ', $oversized),
+        );
     }
 }

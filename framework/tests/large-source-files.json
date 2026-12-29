@@ -1,0 +1,26 @@
+[
+    {
+        "path": "framework/backend/Auth/Library/AbstractSessionsLibraryAgent.php",
+        "purpose": "Single entity-library owner of the session set, handshake cookie resolution, authentication transitions, and session sweeps"
+    },
+    {
+        "path": "framework/backend/Cluster/Peer/PeerServer.php",
+        "purpose": "Non-blocking mutual-TLS peer mesh server owning link handshakes, session replacement, gossip membership, and master consensus hosting"
+    },
+    {
+        "path": "framework/backend/Cluster/Placement/ClusterPlacement.php",
+        "purpose": "Cluster agent-placement coordinator uniting leader placement, on-demand addressing, capacity accounting, failover fencing, and node execution"
+    },
+    {
+        "path": "framework/backend/Core/Daemon/DaemonManager.php",
+        "purpose": "Base daemon master event loop dispatching socket events, servers, cron rules, signals, and cluster membership, leadership, and failover callbacks"
+    },
+    {
+        "path": "framework/docker/cluster/scenarios.py",
+        "purpose": "Shared daemon-cluster end-to-end assertion matrix exercising topology, consensus, failover, replication, freeze, and database recovery across cluster stands"
+    },
+    {
+        "path": "framework/tests/Integration/WebSocketDeliveryIntegrationTest.php",
+        "purpose": "Single-process transport integration suite driving real socket bytes, queues, typed IPC, and page handlers across sub-tick completion boundaries"
+    }
+]

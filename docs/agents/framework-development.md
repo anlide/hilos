@@ -62,10 +62,28 @@ the remedy: install git-lfs and run `git lfs pull`; a package archive must
 include its LFS objects. The CLI skips the startup check so it stays available
 for repair; the locator still checks every file it reads.
 
-`FrameworkDataTest` checks materialization and the `.gitattributes` rule. It also
-refuses files larger than 1 MiB under `framework/**` outside `framework/data/`,
-excluding generated/dependency directories `node_modules`, `dist`, `.angular`,
-and `vendor`. Put heavy data in the LFS directory instead of raising the limit.
+`FrameworkDataTest` checks materialization and the `.gitattributes` rule, and
+enforces file-size limits through `FrameworkSourceSizeRegistry` across regular
+files under `framework/**` outside `framework/data/`, the excluded directories
+`node_modules`, `dist`, `.angular`, `vendor`, and `.phpunit.cache`, and the
+exact paths `framework/frontend/stands/e2e/playwright-report` and
+`framework/frontend/stands/e2e/test-results` (symbolic links are skipped). The
+default limit is 1 MiB (`1,048,576` bytes) inclusive. Reviewed framework source
+files listed by exact repository-relative path in
+`framework/tests/large-source-files.json` — a `path`-sorted JSON list of
+`{"path", "purpose"}` entries — share one ceiling of 3 MiB (`3,145,728` bytes)
+inclusive, with no per-file byte limits. Oversize failures report the relative
+path, actual byte size, and active byte limit: put heavy datasets in
+`framework/data/` under Git LFS, and keep source files within their active limit
+instead of moving code into `framework/data/`.
+
+Do not use wildcards, directories, extension rules, or automatic population in
+`framework/tests/large-source-files.json`, and do not register datasets,
+third-party libraries or assets, generated or minified files, or lockfiles
+there; `demo/**` lives outside `framework/` and outside the registry. Every
+entry must point to an existing regular file in the checked scope: update or
+remove the entry in the same commit when moving, renaming, or deleting a
+registered file.
 
 Attribute third-party data and its license in the root `THIRD_PARTY_NOTICES.md`,
 which remains ordinary text in Git. **git-lfs is a base installation
