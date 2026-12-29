@@ -1160,8 +1160,13 @@ only). The following claims need separate evidence.
 
 - Verify the shop reads and correlated replies across nodes on the shop
   cluster (not in the code yet — HIL-2735).
-- Check endpoint availability and a guest read after updating an existing
-  shop installation (not in the code yet — HIL-2739).
+
+In-place updates of an existing shop installation without resetting data —
+covering ordinary nginx, the local Vite dev proxy, and the shop cluster,
+preserving former product links, published files, and existing data exports
+while serving guest reads on `POST /mcp` — have been verified; see
+[Upgrading to guest Site MCP](../../../demo/ecommerce-shop/README.md#upgrading-to-guest-site-mcp)
+for the operator runbook and verification boundaries.
 
 Personal keys (HIL-2682), visits, subscriptions and `wait_for_change`
 (HIL-2683), product search (HIL-246) and general roles (HIL-306) are outside

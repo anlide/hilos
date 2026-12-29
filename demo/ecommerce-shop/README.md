@@ -24,11 +24,14 @@ React. See `docs/new-project/README.md` to start a project from it.
 - **Open a product over [Site MCP](../../docs/agents/architecture/site-mcp.md#1-what-is-at-this-product-link)**.
   Guests can pass a storefront link to `shop_open_product` at `POST /mcp`.
   It returns the product's name, kind, price in kopecks, description and
-  current URL without adding a viewer to the page.
+  current canonical URL (on the first `HILOS_ORIGINS` entry) without adding a
+  viewer to the page.
 - **Check availability over [Site MCP](../../docs/agents/architecture/site-mcp.md#2-how-many-are-left)**.
   Guests find `shop_check_availability` with `find_operation` and run it
   through `run_read` with a storefront link. It returns a stock item's total
-  units, zero included, or says that a unique piece is free.
+  units, zero included, or says that a unique piece is free. For updating an
+  existing installation without resetting its data, see
+  [Upgrading to guest Site MCP](#upgrading-to-guest-site-mcp).
 - **Checkout page** at `/checkout` for a signed-in person: the cart's lines,
   voucher and total — the cart's own numbers — and delivery to a parcel locker,
   live as the cart and the catalog change; "Pay" stands grayed out until payment
@@ -625,6 +628,175 @@ the container `env_file`.
 Rerunning seed `001` keeps saved vouchers in both carts and leaves uploaded files on disk.
 Existing history retains its original catalog IDs, which the seed can reuse for the replacement
 catalog. Use an empty local database for a clean shop.
+
+## Upgrading to guest Site MCP
+
+Use this runbook to update an existing, populated `ecommerce-shop` installation
+in place to a release with guest Site MCP (`POST /mcp`) without resetting the
+database or losing stored files.
+
+### Prerequisites and address configuration
+
+- **Older installations (before `HILOS_ORIGINS`):** Follow the
+  [installation address guide](../../docs/new-project/installation-addresses.md)
+  first to migrate per-feature origin settings onto `HILOS_ORIGINS`.
+- **One ordered `HILOS_ORIGINS` everywhere:** Pass the exact same ordered
+  `HILOS_ORIGINS` list (including any non-standard external ports) to both the
+  frontend build and every daemon node. The first entry is the shop's canonical
+  public origin returned by links, emitted in build outputs (`robots.txt`,
+  `sitemap.xml`), and used for the `url` returned by `shop_open_product`.
+- **Production HTTPS and persistent data:** In `docker/docker-compose.prod.yml`
+  (`APP_ENV=prod`), both `ecommerce-shop-frontend-builder` and
+  `ecommerce-shop-prod` accept HTTPS origins only and refuse `http://` entries.
+  Persistent storage relies on two separate mechanisms:
+  - Keep `HILOS_DATA_ROOT` pointing at the installation's existing data root (an
+    absolute path outside the checkout when unpacking a new release beside the
+    old one) so the database (`mysql`), daemon data (`/app/data`),
+    uploaded/published files (`files/published`), exports (`data_export`),
+    Status files (`status`), and logs (`logs-prod`) survive the code update.
+  - Keep the same Compose project name (`hilos-ecommerce-shop-prod` by default,
+    or the installation's `-p <environment>`) and avoid `down -v` so the named
+    Docker TLS volume `nginx-ssl-prod` stays attached. Unpacking a new release
+    with the same `HILOS_DATA_ROOT` under a different `-p` project name creates
+    an empty `nginx-ssl-prod` volume and causes `docker-entrypoint-nginx.sh` to
+    reissue a self-signed certificate.
+
+  Do not run `down -v`, database resets (`test:stand:reset` / `test:db:reset`),
+  or re-apply seed `001` on a populated installation.
+
+### In-place update sequence
+
+1. **Rebuild the frontend (`frontend/dist`) with the same `HILOS_ORIGINS`:**
+   - In production Compose (`docker/docker-compose.prod.yml`), run the `build`
+     profile service `ecommerce-shop-frontend-builder` with the installation's
+     `HILOS_ORIGINS`.
+   - On local or test stacks, rebuild `frontend/dist` in the frontend CLI
+     container with the same ordered `HILOS_ORIGINS`.
+2. **Rebuild and force-recreate the daemon and proxy services without restarting or resetting the database:**
+   `docker/Dockerfile` does not copy PHP code into the image (the compose files
+   bind-mount `..:/app` and `../../../framework:/hilos/framework:ro`, or the
+   equivalent relative paths in cluster compose files), so updating an existing
+   checkout in place (for example, `git pull`) leaves the image cache and
+   container definition unchanged. Without `--force-recreate`,
+   `up -d --no-deps --build` rebuilds nginx while leaving the old daemon
+   container running with stale PHP classes in memory, unapplied migrations, and
+   no `/mcp` route.
+   - **Ordinary nginx (`docker/docker-compose.prod.yml`, `docker/docker-compose.local.yml`, `docker/docker-compose.test.yml`):**
+     `docker/Dockerfile.nginx` copies `docker/nginx.conf.template` into the
+     image at build time, so restarting an existing nginx container does not
+     update the config. Run `up -d --no-deps --build --force-recreate` for the
+     daemon and nginx services only (`ecommerce-shop-prod` and
+     `ecommerce-shop-frontend-prod` in prod; with `--profile full` for
+     `ecommerce-shop-daemon-local` and `ecommerce-shop-nginx-local` in local;
+     with `--profile e2e` for `ecommerce-shop-daemon-test` and
+     `ecommerce-shop-nginx-test` in test), leaving the database running
+     untouched.
+   - **Cluster browser entry (`docker/docker-compose.cluster-browser.yml`):**
+     `docker/nginx.cluster.conf.template` and `frontend/dist` are mounted into
+     `ecommerce-shop-cluster-entry`. Run
+     `up -d --no-deps --build --force-recreate` for the four cluster nodes
+     (`ecommerce-shop-cluster-m1`, `ecommerce-shop-cluster-m2`,
+     `ecommerce-shop-cluster-s1`, `ecommerce-shop-cluster-s2`), the auxiliary
+     CLI container (`ecommerce-shop-cluster-cli`), and
+     `ecommerce-shop-cluster-entry` with the new template and new
+     `frontend/dist`. This preserves MariaDB, `HILOS_CLUSTER_DB_DATA_DIR`, the
+     `.browser-seed/ready` marker (so `ecommerce-shop-cluster-seed` prints
+     `Browser fixtures already prepared.` and skips reset if run), and the
+     shared `data` and `status` volumes. For
+     [standalone cluster deployments](#standalone-components), run
+     `up -d --build --force-recreate` for each cluster node and update the
+     reverse proxy in front of the cluster nodes with the same exact
+     `location = /mcp` rule.
+   - **Local Vite dev server (`frontend/vite.config.ts`):** Restart
+     `ecommerce-shop-frontend-local` so Vite loads the `^/mcp(?:[?]|$)` proxy
+     rule targeting `VITE_DATA_EXPORT_TARGET` (default
+     `http://ecommerce-shop-daemon-local:8090`) without `changeOrigin`,
+     preserving the external `Host` header with its port. If running the local
+     stack without the `full` nginx profile, also run
+     `up -d --no-deps --build --force-recreate ecommerce-shop-daemon-local`
+     (leaving MySQL and Mailpit running).
+3. **Verify startup migrations and schema:**
+   - Pending migrations apply automatically on daemon startup. In a cluster, one
+     node acquires the database schema rollout claim and applies them while the
+     other nodes wait and start without re-applying.
+   - Verify with `db:migration:status` (no pending migrations, up to date) and
+     `db:schema:status`.
+4. **Confirm the actually loaded nginx configuration:**
+   Inspect `/etc/nginx/nginx.conf` inside the running nginx container (for
+   example, `docker exec <nginx-container> cat /etc/nginx/nginx.conf`) and
+   verify:
+   - exact `location = /mcp` proxying to the daemon HTTP port (`8090`, or
+     `$hilos_stand_http` on the cluster entry) with
+     `proxy_set_header Host $http_host;` and
+     `proxy_set_header X-Real-IP $remote_addr;`;
+   - preserved `location = /_hilos/file`, `location = /_hilos/data-export`,
+     internal `location ^~ /__hilos_files/` and `location ^~ /__hilos_data_export/`,
+     `location = /.well-known/webauthn`, and `location /ws`.
+
+   An outdated nginx image or template leaves `/mcp` unreachable (nginx answers
+   with its own HTML `405 Not Allowed`) even when the daemon is already updated.
+
+### Post-upgrade verification
+
+1. **Storefront continuity (fresh browser without cache):**
+   - Open `/` and a category page (`/category/<slug>`) and confirm existing
+     categories and products render.
+   - Open a renamed product's former URL (`/product/<old-slug>`) and confirm it
+     resolves to the current product card (`/product/<current-slug>`) with the
+     preserved name, price, photo, and stock count matching warehouse stock in
+     shop administration.
+2. **Existing HTTP GET endpoints:**
+   - `GET /_hilos/file?...` returns HTTP `200` with the image body (not HTML).
+   - `GET /_hilos/data-export` returns HTTP `200` with the existing ZIP archive
+     under the same signed-in account without requesting a new export, and HTTP
+     `401` to a guest without a session.
+   - On the cluster browser entry, the `hilos_stand_master` routing cookie does
+     not authorize a guest (`GET /_hilos/data-export` still returns `401` with
+     `hilos_stand_master=m1` or `m2`), and `200` responses for `/_hilos/file`
+     and `/_hilos/data-export` are served through the internal
+     `X-Accel-Redirect` locations (`/__hilos_files/`, `/__hilos_data_export/`)
+     and therefore do not carry the outer location's `X-Hilos-Stand-Master`
+     header (unlike `401` or other directly proxied responses).
+3. **Guest Site MCP read chain on `POST /mcp` (no API key, no browser sign-in):**
+   - Call `server/discover` → `tools/list` → `shop_open_product` with a
+     product's former storefront URL and confirm it returns the current
+     canonical `url` on the first `HILOS_ORIGINS` entry, product name, kind,
+     description, and price in kopecks.
+   - Call `find_operation` with query `остаток` and confirm it returns
+     `shop_check_availability`.
+   - Call `run_read` for `shop_check_availability` with the returned product URL
+     and confirm the stock count matches the storefront and warehouse.
+   - On a cluster installation, verify the same read chain through the default
+     entry (no routing cookie) and through both masters (`m1` and `m2`,
+     confirming `X-Hilos-Stand-Master` on the cluster browser entry).
+4. **Address and method enforcement on `POST /mcp`:**
+   - Allowed `Host` (including a configured external port) with no `Origin` →
+     `200`.
+   - Allowed `Host` (with port) and an allowed `Origin` from `HILOS_ORIGINS` →
+     `200`.
+   - Unlisted `Host` or unlisted port (even when `Origin` is listed) → `421`
+     (`Host` is checked before `Origin`).
+   - Allowed `Host` with a foreign `Origin` → `403`.
+   - `GET /mcp` with an allowed `Host` → `405` with `Allow: POST`.
+
+### Verification boundaries
+
+- Verified in place without resetting data on an isolated ordinary installation
+  (`docker/docker-compose.test.yml`, including the local Vite dev proxy and a
+  live `@modelcontextprotocol/client` `2.6.0` client pinned to protocol revision
+  `2026-07-28`) and an isolated cluster installation
+  (`docker/docker-compose.cluster-browser.yml` with `m1`, `m2`, `s1`, `s2`, and
+  `ecommerce-shop-cluster-entry`).
+- `docker/docker-compose.prod.yml` was not launched during verification; the
+  production nginx steps rely on the shared `docker/Dockerfile.nginx` and
+  `docker/nginx.conf.template`, while production data preservation follows the
+  `HILOS_DATA_ROOT` and named `nginx-ssl-prod` volume layout defined in
+  `docker/docker-compose.prod.yml`.
+- Outside the scope of this upgrade: changing the installation's primary domain
+  or resetting an installation (see
+  [installation-addresses.md](../../docs/new-project/installation-addresses.md#walkthrough-3-changing-the-primary-origin-and-staging-copies)),
+  personal MCP keys, MCP write operations, and broader site address-policy
+  changes.
 
 ## PHP tests
 
