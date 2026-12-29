@@ -93,6 +93,23 @@ class CountryNames extends DbCollection
     }
 
     /**
+     * An exact override takes precedence over the base, even when its text is empty.
+     * Countries whose selected text is empty or missing are omitted.
+     *
+     * @param int $languageId Writing language primary id
+     * @param ?int $variantLocaleId Reader's regional locale primary id, or null for base names
+     * @param ?int $countryId Named country primary id, or null for all countries
+     * @return array<int, string> Selected names indexed by country primary id
+     * @throws DatabaseException When the query fails
+     * @throws InvalidArgumentException When the entity column is invalid
+     * @throws LogicException When collection classes are not configured
+     */
+    public function namesForLanguageVariant(int $languageId, ?int $variantLocaleId, ?int $countryId = null): array
+    {
+        return $this->objectCollection->namesForLanguageVariant($languageId, $variantLocaleId, $countryId);
+    }
+
+    /**
      * @param int $countryId Named country primary id
      * @return bool Whether any name row, base or override, even empty, names it
      * @throws DatabaseException When the query fails

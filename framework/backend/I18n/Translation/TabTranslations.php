@@ -23,10 +23,14 @@ final readonly class TabTranslations
     /**
      * @param TranslationCatalog $catalog Texts of the framework and the project
      * @param TranslationTags $tags Tags for the connection and the default language
+     * @param int $languageId Primary id of the tab's language
+     * @param ?int $variantLocaleId Primary id of a regional locale of that language, or null
      */
     private function __construct(
         public TranslationCatalog $catalog,
         public TranslationTags $tags,
+        public int $languageId,
+        public ?int $variantLocaleId,
     ) {
         $this->reader = new TranslationReader($catalog, $tags);
     }
@@ -70,10 +74,15 @@ final readonly class TabTranslations
         }
 
         $locale = Hilos::$db->locales[$row->localeId] ?? null;
-        $variant = $locale !== null && $locale->languageId === $row->languageId && $locale->countryId !== null
-            ? $locale->code
+        $variantLocale = $locale !== null && $locale->languageId === $row->languageId && $locale->countryId !== null
+            ? $locale
             : null;
 
-        return new self($catalog, new TranslationTags($language->code, $variant, $defaultCode));
+        return new self(
+            $catalog,
+            new TranslationTags($language->code, $variantLocale?->code, $defaultCode),
+            $row->languageId,
+            $variantLocale?->id,
+        );
     }
 }

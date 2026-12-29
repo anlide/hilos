@@ -329,12 +329,9 @@ Editions on language addresses and `hreflang` — HIL-130.
   live while the library's node is up, subject to the
   [group membership lifetime](../signals/subscriptions.md#group-subscription).
 - The list uses each country's base English name and falls back to its code
-  when that name is missing. Under the owner's decision of 2026-11-26, read
-  the [country name](#country-names) in the reader's language, including a
-  matching regional override when available
-  (not in the code yet — HIL-2993).
-  Send each member of `hilos_languages` the list with that reader's names
-  (not in the code yet — HIL-2995).
+  when that name is missing. The server can read [country names](#country-names)
+  in the tab's language and variant. Send each member of `hilos_languages`
+  the list with that reader's names (not in the code yet — HIL-2995).
 - The menu's suggestions come from the browser only, never from the country:
   the whole variant when it is available, otherwise the language without a
   region. The header menu reads them from `navigator.languages`
@@ -634,20 +631,26 @@ their displayed English country name or code. With the built-in names and
 `en`, `en-GB` and `en-US` all available, it shows `English` and lists `en`
 first, then `en-GB` (`United Kingdom`) and `en-US` (`United States`).
 
-- Read the [reference](languages-and-countries.md) for a nonempty override
-  for the reader's variant, then a nonempty base name in the reader's
-  language, stopping there even if the default language has a name
-  (not in the code yet — HIL-2993).
-- For a `ru-UA` reader looking at `en-GB`, a missing `ru-UA` override for
-  `gb` gives the `ru` base name `Великобритания` if present
-  (not in the code yet — HIL-2993).
+- The server reads one country's name or a map of names by country primary ID
+  using the tab's recorded language. The locale counts as a variant when it
+  exists, belongs to that language and has a country.
+- In the [reference](languages-and-countries.md), an override row for that
+  exact variant takes precedence whenever it exists. Only the absence of an
+  exact override allows the base row in the tab's language to supply the name.
+  The lookup stays within that language. A missing row or selected text of
+  `''` yields no name. Any other text is returned verbatim, including
+  whitespace and `'0'`.
+- Suppose `gb` has the `ru` base name `Великобритания`. A `ru-UA` reader
+  looking at `en-GB` gets that name when there is no `ru-UA` override.
+  Saving `''` as the `ru-UA` override leaves `gb` unnamed for that reader
+  until someone enters new text or deletes the override.
 - Update the open country card and the available-language list for each
   recipient in that recipient's language (not in the code yet — HIL-2995).
 - Order the chooser's country variants by the country name or code supplied
   for that reader (not in the code yet — HIL-3000).
-- When both reader-specific names are missing, use the code as the chooser
-  and table display value and pair it with a localized “Unnamed country”
-  label for the card. Preserve the stored value and its origin
+- When the reader's selected name is missing or empty, display the country
+  code in the chooser and table. On the card, pair the code with a localized
+  “Unnamed country” label. Preserve the stored value and its origin
   (not in the code yet — HIL-3000).
 - Search and sort the name column by the displayed name or substitute
   code, recomputing the row's text, membership and position for that

@@ -22,6 +22,7 @@ use Hilos\I18n\Catalog\BuiltInI18nCatalog;
 use Hilos\I18n\DTO\CountryCardSummary;
 use Hilos\I18n\DTO\CountryLocaleChoice;
 use Hilos\I18n\DTO\CountryOverviewTally;
+use Hilos\I18n\Translation\TabTranslations;
 
 /**
  * Countries support code strings and primary-id integers as offsets.
@@ -137,6 +138,43 @@ class Countries extends DbCollection
         }
 
         return Hilos::$db->countryNames->baseNamesInLanguage(Hilos::$db->languages[self::INTERFACE_LANGUAGE_CODE]->id);
+    }
+
+    /**
+     * SCAFFOLD: per-reader delivery of the country card will call this (HIL-2995).
+     *
+     * @param int $countryId Country primary id
+     * @param TabTranslations $reader Translation context of the recipient's tab
+     * @return ?string Selected name, or null when missing or empty
+     * @throws DatabaseException When the lookup fails
+     * @throws InvalidArgumentException When the entity column is invalid
+     * @throws LogicException When collection classes are not configured
+     * @throws CollectionNotFoundException When the country names collection is missing
+     * @throws DbCollectionNotReadableException When the country names collection is unreadable
+     */
+    public function nameForReader(int $countryId, TabTranslations $reader): ?string
+    {
+        return Hilos::$db->countryNames->namesForLanguageVariant(
+            $reader->languageId,
+            $reader->variantLocaleId,
+            $countryId,
+        )[$countryId] ?? null;
+    }
+
+    /**
+     * SCAFFOLD: the available-language list (HIL-2995) and the countries table (HIL-3002) will call this.
+     *
+     * @param TabTranslations $reader Translation context of the recipient's tab
+     * @return array<int, string> Nonempty selected names by country primary id
+     * @throws DatabaseException When the lookup fails
+     * @throws InvalidArgumentException When the entity column is invalid
+     * @throws LogicException When collection classes are not configured
+     * @throws CollectionNotFoundException When the country names collection is missing
+     * @throws DbCollectionNotReadableException When the country names collection is unreadable
+     */
+    public function namesForReader(TabTranslations $reader): array
+    {
+        return Hilos::$db->countryNames->namesForLanguageVariant($reader->languageId, $reader->variantLocaleId);
     }
 
     /**

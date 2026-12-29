@@ -219,7 +219,7 @@ final class I18nReferenceIntegrationTest extends FrameworkIntegrationTestCase
         $country = Hilos::$db->countries->actions->create('qx', '$', 'USD');
         Hilos::$db->countries->actions->create('qy', '$', 'USD');
         self::createLocale($en, null);
-        self::createLocale($en, $country);
+        $regional = self::createLocale($en, $country);
         Hilos::$db->countryNames->actions->createCatalogBase($country, $en, 'Country');
         Hilos::$db->countryNames->actions->createManual($country, $fr, null, 'Pays');
         Hilos::$db->languageNames->actions->createManual($fr, $en, null, 'French');
@@ -235,6 +235,11 @@ final class I18nReferenceIntegrationTest extends FrameworkIntegrationTestCase
             [HilosDbContext::locales, static fn () => Hilos::$db->locales->countrylessEnabled($en->id)],
             [HilosDbContext::countryNames, static fn () => Hilos::$db->countryNames->findBase($country->id, $en->id)],
             [HilosDbContext::countryNames, static fn () => Hilos::$db->countryNames->hasForCountry($country->id)],
+            [HilosDbContext::countryNames, static fn () => Hilos::$db->countryNames->namesForLanguageVariant($en->id, $regional->id)],
+            [
+                HilosDbContext::countryNames,
+                static fn () => Hilos::$db->countryNames->namesForLanguageVariant($en->id, $regional->id, $country->id),
+            ],
             [HilosDbContext::languageNames, static fn () => Hilos::$db->languageNames->findBase($fr->id, $en->id)],
             [HilosDbContext::languageNames, static fn () => Hilos::$db->languageNames->countBaseNamesForLanguage($fr->id)],
         ] as [$key, $read]) {
@@ -934,6 +939,102 @@ final class I18nReferenceIntegrationTest extends FrameworkIntegrationTestCase
         }
         $base->actions->delete();
         $this->assertArrayNotHasKey($override->id, Hilos::$db->countryNames);
+    }
+
+    /** A reader's locale chooses literal names within the requested language. */
+    public function testCountryNamesForLanguageVariantProjectBatchAndSingleCountry(): void
+    {
+        $en = Hilos::$db->languages->actions->create('en', 'English', false);
+        $es = Hilos::$db->languages->actions->create('es', 'Español', false);
+        $fr = Hilos::$db->languages->actions->create('fr', 'Français', false);
+        $us = Hilos::$db->countries->actions->create('us', '$', 'USD');
+        $gb = Hilos::$db->countries->actions->create('gb', '£', 'GBP');
+        $ca = Hilos::$db->countries->actions->create('ca', '$', 'CAD');
+        $de = Hilos::$db->countries->actions->create('de', '€', 'EUR');
+        $foreignOnly = Hilos::$db->countries->actions->create('es', '€', 'EUR');
+        $missing = Hilos::$db->countries->actions->create('jp', '¥', 'JPY');
+        $zero = Hilos::$db->countries->actions->create('nz', '$', 'NZD');
+        $spaces = Hilos::$db->countries->actions->create('au', '$', 'AUD');
+        $gbLocale = self::createLocale($en, $gb);
+        $usLocale = self::createLocale($en, $us);
+
+        Hilos::$db->countryNames->actions->createCatalogBase($us, $en, 'United States');
+        Hilos::$db->countryNames->actions->createManual($us, $en, $gbLocale, 'the United States');
+        Hilos::$db->countryNames->actions->createManual($us, $en, $usLocale, 'USA');
+        Hilos::$db->countryNames->actions->createCatalogBase($gb, $en, 'United Kingdom');
+        Hilos::$db->countryNames->actions->createManual($ca, $en, null, '');
+        Hilos::$db->countryNames->actions->createManual($ca, $en, $gbLocale, 'Canada');
+        Hilos::$db->countryNames->actions->createManual($de, $en, null, '');
+        Hilos::$db->countryNames->actions->createCatalogBase($foreignOnly, $es, 'España');
+        Hilos::$db->countryNames->actions->createManual($foreignOnly, $fr, null, 'Espagne');
+        Hilos::$db->countryNames->actions->createManual($zero, $en, null, '0');
+        Hilos::$db->countryNames->actions->createManual($spaces, $en, null, '   ');
+
+        $before = $this->countryNameRows();
+        $countryIds = [$us->id, $gb->id, $ca->id, $de->id, $foreignOnly->id, $missing->id, $zero->id, $spaces->id];
+        $this->assertQuietReads(function () use ($en, $us, $gb, $ca, $zero, $spaces, $gbLocale, $usLocale, $countryIds): void {
+            $commonNames = [$gb->id => 'United Kingdom', $zero->id => '0', $spaces->id => '   '];
+            foreach ([
+                [null, [$us->id => 'United States'] + $commonNames],
+                [$gbLocale->id, [$us->id => 'the United States', $ca->id => 'Canada'] + $commonNames],
+                [$usLocale->id, [$us->id => 'USA'] + $commonNames],
+            ] as [$localeId, $expected]) {
+                ksort($expected);
+                foreach ([Hilos::$db->countryNames, Hilos::$db->countryNames->getObjectCollection()] as $names) {
+                    $batch = $names->namesForLanguageVariant($en->id, $localeId);
+                    ksort($batch);
+                    self::assertSame($expected, $batch);
+                    foreach ($countryIds as $countryId) {
+                        self::assertSame(
+                            isset($expected[$countryId]) ? [$countryId => $expected[$countryId]] : [],
+                            $names->namesForLanguageVariant($en->id, $localeId, $countryId),
+                        );
+                    }
+                }
+            }
+        });
+        self::assertSame($before, $this->countryNameRows());
+    }
+
+    /** A saved empty override hides the base until the override is deleted. */
+    public function testCountryNamesForLanguageVariantTrackClearedAndDeletedOverride(): void
+    {
+        $language = Hilos::$db->languages->actions->create('en', 'English', false);
+        $country = Hilos::$db->countries->actions->create('us', '$', 'USD');
+        $gb = Hilos::$db->countries->actions->create('gb', '£', 'GBP');
+        $gbLocale = self::createLocale($language, $gb);
+        $usLocale = self::createLocale($language, $country);
+        $base = Hilos::$db->countryNames->actions->createCatalogBase($country, $language, 'United States');
+        $gbOverride = Hilos::$db->countryNames->actions->createManual($country, $language, $gbLocale, 'the United States');
+        $usOverride = Hilos::$db->countryNames->actions->createManual($country, $language, $usLocale, 'USA');
+
+        $rows = array_column($this->countryNameRows(), null, EntityCountryName::id);
+        self::assertSame([$base->id, $gbOverride->id, $usOverride->id], array_keys($rows));
+        self::assertSame([0, 1, 1], array_map('intval', array_column($rows, EntityCountryName::locked)));
+        $assertStage = function (array $expected, array $expectedRows) use ($language, $country, $gbLocale, $usLocale): void {
+            $before = array_column($this->countryNameRows(), null, EntityCountryName::id);
+            self::assertSame($expectedRows, $before);
+            $this->assertQuietReads(function () use ($expected, $language, $country, $gbLocale, $usLocale): void {
+                $otherLocale = [$country->id => 'USA'];
+                foreach ([Hilos::$db->countryNames, Hilos::$db->countryNames->getObjectCollection()] as $names) {
+                    self::assertSame($expected, $names->namesForLanguageVariant($language->id, $gbLocale->id));
+                    self::assertSame($expected, $names->namesForLanguageVariant($language->id, $gbLocale->id, $country->id));
+                    self::assertSame($otherLocale, $names->namesForLanguageVariant($language->id, $usLocale->id));
+                    self::assertSame($otherLocale, $names->namesForLanguageVariant($language->id, $usLocale->id, $country->id));
+                }
+            });
+            self::assertSame($before, array_column($this->countryNameRows(), null, EntityCountryName::id));
+        };
+
+        $assertStage([$country->id => 'the United States'], $rows);
+
+        $gbOverride->actions->edit('');
+        $rows[$gbOverride->id][EntityCountryName::name] = '';
+        $assertStage([], $rows);
+
+        $gbOverride->actions->delete();
+        unset($rows[$gbOverride->id]);
+        $assertStage([$country->id => 'United States'], $rows);
     }
 
     /** @throws HilosException When a database or action fails unexpectedly */
