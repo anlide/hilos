@@ -275,19 +275,8 @@ abstract class AbstractSiteMcpAgent extends AbstractAgent
                 $runLevel,
                 json_encode($admitted->arguments, JSON_THROW_ON_ERROR | JSON_PRESERVE_ZERO_FRACTION),
             );
-        } catch (McpCallRefusedException $refusal) {
-            $this->answer(
-                $request->originNodeId,
-                $rpcId,
-                $formatter,
-                $observation,
-                McpOperationReplySignalData::refused($correlationId, $operation, $refusal),
-                $refusal,
-            );
-
-            return;
         } catch (Throwable $failure) {
-            $this->answerNotSent($request, $rpcId, $operation, $formatter, $observation, $failure::class);
+            $this->answerAdmissionFailure($request, $rpcId, $operation, $formatter, $observation, $failure);
 
             return;
         }
@@ -437,26 +426,21 @@ abstract class AbstractSiteMcpAgent extends AbstractAgent
             return;
         }
 
-        $target = $tool->arguments->operation ?? null;
-        $reported = $external->isRunner()
-            ? (is_string($target) ? self::reportedOperation($catalog, $target, true) : null)
-            : $external;
         try {
             $admitted = McpAdmittedCall::direct($catalog, $caller, $tool->name, $tool->arguments);
-        } catch (McpCallRefusedException $refusal) {
-            $this->answer(
-                $http->originNodeId,
+        } catch (Throwable $failure) {
+            $target = $tool->arguments->operation ?? null;
+            $reported = $external->isRunner()
+                ? (is_string($target) ? self::reportedOperation($catalog, $target, true) : null)
+                : $external;
+            $this->answerAdmissionFailure(
+                $http,
                 $rpc->id,
+                $tool->name,
                 $formatter,
                 McpCallObservation::begin($context, $caller, $reported),
-                McpOperationReplySignalData::refused($http->correlationId, $tool->name, $refusal),
-                $refusal,
+                $failure,
             );
-
-            return;
-        } catch (Throwable $failure) {
-            $observation = McpCallObservation::begin($context, $caller, $reported);
-            $this->answerNotSent($http, $rpc->id, $tool->name, $formatter, $observation, $failure::class);
 
             return;
         }
@@ -697,6 +681,46 @@ abstract class AbstractSiteMcpAgent extends AbstractAgent
         }
 
         $this->answer($call->originNodeId, $call->rpcId, $call->formatter, $call->observation, $reply);
+    }
+
+    /**
+     * Answers a call that failed before it was sent.
+     *
+     * A refusal of admission keeps its outcome, diagnostics and the id type the client sent.
+     * Any other failure is answered as not delivered, and the journal names only its class.
+     *
+     * @param HttpRequestDTO $request Parked request to answer
+     * @param string|int $rpcId JSON-RPC id in the type the client sent it
+     * @param string $operation Name the client asked for, not of a runner's target
+     * @param McpOperationReplyFormatter $formatter Writer of the client's answer
+     * @param McpCallObservation $observation Observation of the call
+     * @param Throwable $failure Failure of admission or of packing the request
+     * @throws InvalidArgumentException When the answer cannot be named after the request
+     * @throws InvalidFormatException Never: each reply is filled for its status
+     * @throws LogicException When the public fallback answer cannot be encoded
+     */
+    private function answerAdmissionFailure(
+        HttpRequestDTO $request,
+        string|int $rpcId,
+        string $operation,
+        McpOperationReplyFormatter $formatter,
+        McpCallObservation $observation,
+        Throwable $failure,
+    ): void {
+        if ($failure instanceof McpCallRefusedException) {
+            $this->answer(
+                $request->originNodeId,
+                $rpcId,
+                $formatter,
+                $observation,
+                McpOperationReplySignalData::refused($request->correlationId, $operation, $failure),
+                $failure,
+            );
+
+            return;
+        }
+
+        $this->answerNotSent($request, $rpcId, $operation, $formatter, $observation, $failure::class);
     }
 
     /**

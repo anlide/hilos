@@ -278,7 +278,7 @@ requires a server offering tools to advertise `tools`. This revision has no
 standalone GET stream or protocol session.
 
 At `POST /mcp` the server answers discovery with the
-[supported versions, server information and implemented capabilities](../../../framework/backend/Mcp/Site/AbstractSiteMcpAgent.php#L593).
+[supported versions, server information and implemented capabilities](../../../framework/backend/Mcp/Site/AbstractSiteMcpAgent.php#L577).
 It supports `2026-07-28` and `2025-11-25` and lists them in this order; the
 second one is spoken only in the [legacy exchange](#2025-11-25).
 Discovery advertises `"capabilities":{"tools":{}}`. The server judges each
@@ -346,7 +346,7 @@ and [compatibility with initialization-based versions](https://modelcontextproto
 2. The reply carries the server's information and actual capabilities, the same
    as in [discovery](#2026-07-28). Of the two supported revisions only
    `2025-11-25` uses initialization, so the reply
-   [selects it](../../../framework/backend/Mcp/Site/AbstractSiteMcpAgent.php#L610)
+   [selects it](../../../framework/backend/Mcp/Site/AbstractSiteMcpAgent.php#L594)
    whatever version the client proposed.
 3. A client unable to use the selected version should disconnect. After a
    successful negotiation it sends `notifications/initialized` without an ID and
