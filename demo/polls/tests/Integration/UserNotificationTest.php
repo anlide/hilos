@@ -17,7 +17,6 @@ use Hilos\Database\Database;
 use Hilos\Database\Entity\Item\Notification as EntityNotification;
 use Hilos\Database\Object\Collection\Notifications as ObjectNotifications;
 use Hilos\Database\Object\Item\Notification as ObjectNotification;
-use Hilos\HilosException;
 use Hilos\Notification\NotificationSeverity;
 use Hilos\TruthSource\RtTruthSourceRegistry;
 use Hilos\Users\DTO\HilosUserUpdateActionDTO;

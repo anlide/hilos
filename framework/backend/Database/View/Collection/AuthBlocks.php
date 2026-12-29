@@ -10,7 +10,6 @@ use Hilos\Core\Exception\LogicException;
 use Hilos\Core\Source\Exception\SourceChangeSubscriberException;
 use Hilos\Database\DatabaseException;
 use Hilos\Database\Object\Collection\AuthBlocks as ObjectAuthBlocks;
-use Hilos\Database\Object\Item\AuthBlock as ObjectAuthBlock;
 use Hilos\Database\View\Item\AuthBlock;
 
 /**

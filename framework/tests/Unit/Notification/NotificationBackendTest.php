@@ -20,7 +20,6 @@ use Hilos\Notification\NotificationDraft;
 use Hilos\Notification\NotificationGroup;
 use Hilos\Notification\NotificationSeverity;
 use Hilos\Notification\NotificationSignalName;
-use Hilos\Utils\Helpers\TimeHelper;
 use PHPUnit\Framework\TestCase;
 
 /**
