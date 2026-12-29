@@ -42,7 +42,8 @@ A successor uses them to expire the same attempt after importing the snapshot.
 
 ## Lifecycle
 
-- **Created**: an eligible session frame naming one unregistered address and
+- **Created**: an eligible session frame naming one unregistered address, whose
+  close the running agent has not received in the last 120 seconds, and
   carrying no request id, action or outcome calls
   `ChatRtContext::connections.actions->register(acceptKey, userId, sessionToken, sessionId)`
   directly. A supplied session id requires a matching stored row. A null id

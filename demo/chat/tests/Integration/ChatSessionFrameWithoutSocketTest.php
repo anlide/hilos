@@ -20,6 +20,7 @@ use Hilos\Constants\SignalConstants;
 use Hilos\Constants\SignalTypeConstants;
 use Hilos\Core\Daemon\WorkerManager;
 use Hilos\Core\Group\GroupOperationDispatch;
+use Hilos\Core\Http\RequestQueryParams;
 use Hilos\Core\Page\DTO\PageActionErrorSignalData;
 use Hilos\Core\Page\DTO\PageActionSuccessSignalData;
 use Hilos\Core\Page\DTO\PageAccessReassessUserSignalData;
@@ -34,6 +35,7 @@ use Hilos\Runtime\Snapshot\RtWorkBudget;
 use Hilos\Runtime\Stream\RtSyncStreamChannel;
 use Hilos\Socket\WebSocket\DTO\HandshakeResponseSignalData;
 use Hilos\Socket\WebSocket\DTO\WebSocketCloseSignalDTO;
+use Hilos\Socket\WebSocket\DTO\WebSocketHandshakeSignalDTO;
 use Hilos\Socket\Worker\DTO\GroupOperationResultDTO;
 use Hilos\Socket\Worker\DTO\WorkerAgentMessageDTO;
 use Hilos\Socket\Worker\DTO\WorkerPageAccessReassessConnectionsMessageDTO;
@@ -135,11 +137,15 @@ final class ChatSessionFrameWithoutSocketTest extends IntegrationTestCase
         self::assertNull(Hilos::$db->sessions->findByToken(self::SESSION_TOKEN));
         $this->drainSignals();
 
-        // The library can still name the old row from its mirror. Chat sees the close before the frame.
+        // The library can still name the old row from its mirror. The row leaves without a close signal, so
+        // the frame is turned down for its stale session and not for a remembered close.
         $frame = $this->restateSession();
         self::assertSame($this->userId, $frame->data->userId);
         self::assertNull($frame->data->sessionId);
-        $this->deliverRestatementAfterClose($frame, fullOrdinary: false);
+        Hilos::$rt->connections[self::ACCEPT_KEY]->actions->unregister();
+        self::assertCount(0, Hilos::$rt->userStates);
+        $this->assertFrameForASocketWithoutRowRegistersNobody($frame, fullOrdinary: false);
+        self::assertCount(0, Hilos::$rt->userStates, 'Chat prepares nothing for the person of a stale frame');
     }
 
     public function testALateSingletonCannotRegisterAfterItsFirstVisitWasRefused(): void
@@ -150,7 +156,40 @@ final class ChatSessionFrameWithoutSocketTest extends IntegrationTestCase
         $frame = $this->restateSession();
         self::assertSame($this->sessionId, $frame->data->sessionId);
         self::assertNull($frame->data->requestId);
-        $this->deliverRestatementAfterClose($frame, fullOrdinary: true);
+        // No close signal: the socket has no row, and only the full queue refuses its first registration.
+        Hilos::$rt->connections[self::ACCEPT_KEY]->actions->unregister();
+        $this->assertFrameForASocketWithoutRowRegistersNobody($frame, fullOrdinary: true);
+    }
+
+    /** The master sends the close straight to the chat agent, so it can overtake the library's first frame. */
+    public function testTheFirstFrameBehindTheCloseOfItsSocketRegistersNobody(): void
+    {
+        $library = $this->sessionsLibrary();
+        $handshake = new WebSocketHandshakeSignalDTO(
+            headers: [],
+            acceptKey: self::ACCEPT_KEY,
+            cookies: [],
+            clientIp: '127.0.0.1',
+            queryParams: RequestQueryParams::empty(),
+            sessionToken: self::SESSION_TOKEN,
+        );
+        $this->underAgent($library, static fn () => $library->onSignalHandshake($handshake, '', ''));
+        self::assertNull(Hilos::$rt->connections[self::ACCEPT_KEY], 'The tab has no row before its first frame is applied');
+
+        $frame = $this->takeStateFrame();
+        self::assertSame($this->sessionId, $frame->data->sessionId);
+        self::assertSame($this->userId, $frame->data->userId);
+        $this->assertFrameBehindTheCloseRegistersNobody($frame);
+    }
+
+    public function testARestatementBehindTheCloseOfARegisteredSocketDoesNotBringItsRowBack(): void
+    {
+        Hilos::$rt->connections->actions->register(self::ACCEPT_KEY, $this->userId, self::SESSION_TOKEN, $this->sessionId);
+        $this->drainSignals();
+
+        $frame = $this->restateSession();
+        self::assertSame($this->sessionId, $frame->data->sessionId);
+        $this->assertFrameBehindTheCloseRegistersNobody($frame);
     }
 
     public function testANullableGuestFrameStillAnswersItsRegisteredInitiator(): void
@@ -732,6 +771,13 @@ final class ChatSessionFrameWithoutSocketTest extends IntegrationTestCase
             'users',
             HilosSignalConstants::HILOS_USER_SESSIONS_RESTATE,
         ));
+
+        return $this->takeStateFrame();
+    }
+
+    /** @return AgentSignalData The only state frame on the drained queue, which names the case's socket alone */
+    private function takeStateFrame(): AgentSignalData
+    {
         $frames = [];
         while (($signal = Hilos::$sr->getNextQueuedSignal()) !== null) {
             if ($signal->data instanceof AgentSignalData && $signal->data->data instanceof SessionStateSignalData) {
@@ -744,33 +790,65 @@ final class ChatSessionFrameWithoutSocketTest extends IntegrationTestCase
         return $frames[0];
     }
 
-    private function deliverRestatementAfterClose(AgentSignalData $frame, bool $fullOrdinary): void
+    /**
+     * Delivers a frame that names a socket without a row, whose close Chat has not seen.
+     *
+     * @param AgentSignalData $frame Library frame naming the case's socket
+     * @param bool $fullOrdinary Whether the ordinary RT queue has no room when the frame arrives
+     */
+    private function assertFrameForASocketWithoutRowRegistersNobody(AgentSignalData $frame, bool $fullOrdinary): void
     {
         $this->withSessionWorker(
             $this->agent,
             [self::ACCEPT_KEY],
             function (ChatWorkerManager $worker, string $agentId) use ($frame, $fullOrdinary): void {
-                $this->sendWorkerSignal($worker, $agentId, SignalTypeConstants::CONNECTION_CLOSE, new WebSocketCloseSignalDTO(self::ACCEPT_KEY),
-                    SignalTypeConstants::CONNECTION_CLOSE, SignalSource::WEBSOCKET);
                 self::assertFalse(isset(Hilos::$rt->connections[self::ACCEPT_KEY]));
                 $this->drainSignals();
                 if ($fullOrdinary) {
                     $this->fillSessionWorkerOrdinaryQueue($agentId);
                 }
-                $this->sendWorkerSignal($worker, $agentId, HilosSignalConstants::HILOS_SESSION_STATE, $frame);
-                self::assertFalse(isset(Hilos::$rt->connections[self::ACCEPT_KEY]));
-
-                RtOrdinaryAdmission::consumeBy(null);
-                RtOrdinaryAdmission::handOnCommitted();
-                $tick = new ReflectionMethod(WorkerManager::class, 'tickAgents');
-                $tick->invoke($worker);
-                $tick->invoke($worker);
-
-                self::assertFalse(isset(Hilos::$rt->connections[self::ACCEPT_KEY]));
-                self::assertNull($this->lastHandshakeResponseFor(self::ACCEPT_KEY));
-                $this->assertNoSessionStateWork($worker, $agentId);
+                $this->assertFrameLeavesNoRow($worker, $agentId, $frame);
             },
         );
+    }
+
+    /**
+     * Closes the socket at the chat agent, then delivers the frame that names it, and the same frame once more.
+     *
+     * @param AgentSignalData $frame Library frame that was still on its way when the socket closed
+     */
+    private function assertFrameBehindTheCloseRegistersNobody(AgentSignalData $frame): void
+    {
+        $this->withSessionWorker(
+            $this->agent,
+            [self::ACCEPT_KEY],
+            function (ChatWorkerManager $worker, string $agentId) use ($frame): void {
+                $this->sendWorkerSignal($worker, $agentId, SignalTypeConstants::CONNECTION_CLOSE, new WebSocketCloseSignalDTO(self::ACCEPT_KEY),
+                    SignalTypeConstants::CONNECTION_CLOSE, SignalSource::WEBSOCKET);
+                self::assertFalse(isset(Hilos::$rt->connections[self::ACCEPT_KEY]));
+                $this->drainSignals();
+
+                $this->assertFrameLeavesNoRow($worker, $agentId, $frame);
+                $this->assertFrameLeavesNoRow($worker, $agentId, $frame);
+            },
+        );
+    }
+
+    /** Delivers the frame and lets the worker tick twice: no row, no handshake response and no unfinished work remain. */
+    private function assertFrameLeavesNoRow(ChatWorkerManager $worker, string $agentId, AgentSignalData $frame): void
+    {
+        $this->sendWorkerSignal($worker, $agentId, HilosSignalConstants::HILOS_SESSION_STATE, $frame);
+        self::assertFalse(isset(Hilos::$rt->connections[self::ACCEPT_KEY]));
+
+        RtOrdinaryAdmission::consumeBy(null);
+        RtOrdinaryAdmission::handOnCommitted();
+        $tick = new ReflectionMethod(WorkerManager::class, 'tickAgents');
+        $tick->invoke($worker);
+        $tick->invoke($worker);
+
+        self::assertFalse(isset(Hilos::$rt->connections[self::ACCEPT_KEY]));
+        self::assertNull($this->lastHandshakeResponseFor(self::ACCEPT_KEY));
+        $this->assertNoSessionStateWork($worker, $agentId);
     }
 
     /** The agent holds nothing of any frame: no unfinished state, and no reply still on its way out of the worker. */

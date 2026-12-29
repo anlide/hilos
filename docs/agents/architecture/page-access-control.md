@@ -599,9 +599,12 @@ a row and no longer matches the stored session: it reaches no socket, and in the
 shop it does not wake the saved guest cart transfer either.
 
 A socket without a registered row is eligible only when the frame names that
-address alone and carries no request id, action or outcome. The owner skips a row
-the project cannot trust yet, one awaiting unregister, and one already naming a
-newer session than the frame.
+address alone and carries no request id, action or outcome, and while the owner
+does not remember its close. The owner remembers each close it receives for 120
+seconds, in its own memory (`ClosedSockets`), so a frame that arrives behind the
+close within that time registers nobody. The owner skips a row the project cannot
+trust yet, one awaiting unregister, and one already naming a newer session than
+the frame.
 
 Two kinds of frame carry a null session id and user id:
 

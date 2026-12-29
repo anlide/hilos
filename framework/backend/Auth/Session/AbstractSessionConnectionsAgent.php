@@ -34,8 +34,9 @@ use WeakReference;
 /**
  * Applies session-library frames on the project's represented connection registry.
  *
- * The queues contain unfinished work of this agent instance. The connection and session
- * registries remain the sources of truth for the live row and the committed identity.
+ * The queues contain unfinished work of this agent instance, and the memory of closed sockets keeps a
+ * late frame from registering one of them. The connection and session registries remain the sources of
+ * truth for the live row and the committed identity.
  */
 abstract class AbstractSessionConnectionsAgent extends AbstractAgent
 {
@@ -63,6 +64,12 @@ abstract class AbstractSessionConnectionsAgent extends AbstractAgent
     private array $sessionStateLeavingReplies = [];
 
     /**
+     * Closes this instance has seen, null before the first use. No other process reads or writes them, and
+     * a restart may lose them, so they stay here and not in Hilos::$rt.
+     */
+    private ?ClosedSockets $closedSockets = null;
+
+    /**
      * Advances project cleanup before taking the next portions of visits and replies.
      *
      * @throws HilosException When project work or an accepted session state fails
@@ -76,7 +83,8 @@ abstract class AbstractSessionConnectionsAgent extends AbstractAgent
     }
 
     /**
-     * Cancels this address's pending work before project cleanup and row removal.
+     * Remembers the close, whether the socket had a row or not, and cancels this address's pending work
+     * before project cleanup and row removal.
      *
      * @param WebSocketCloseSignalDTO $data Closed WebSocket connection
      * @param string $source Framework signal source identifier (unused)
@@ -85,6 +93,7 @@ abstract class AbstractSessionConnectionsAgent extends AbstractAgent
      */
     final public function onSignalConnectionClose(WebSocketCloseSignalDTO $data, string $source, string $name): void
     {
+        $this->closedSockets()->remember($data->acceptKey, microtime(true));
         $this->invalidateSessionStateInitiator($data->acceptKey);
         $this->cancelSessionStateTarget($data->acceptKey);
         unset($this->sessionStateLeavingReplies[$data->acceptKey]);
@@ -109,6 +118,7 @@ abstract class AbstractSessionConnectionsAgent extends AbstractAgent
         $this->sessionStateInitiators = [];
         $this->sessionStateTickets = [];
         $this->sessionStateLeavingReplies = [];
+        $this->closedSockets = null;
         $this->onSessionConnectionsStop();
     }
 
@@ -266,7 +276,8 @@ abstract class AbstractSessionConnectionsAgent extends AbstractAgent
         $acceptKeys = SessionStateRecipients::acceptKeys($frame, $registry);
         foreach ($acceptKeys as $acceptKey) {
             $connection = $registry[$acceptKey];
-            if (($connection === null && (!$couldBeFirstHandshake || $acceptKey !== $initiator))
+            if (($connection === null && (!$couldBeFirstHandshake || $acceptKey !== $initiator
+                    || $this->closedSockets()->has($acceptKey, microtime(true))))
                 || !$this->sessionConnectionIsKnown($connection) || $connection?->isUnregisterOwed()
                 || ($connection?->sessionId !== null
                     && ($frame->sessionId === null || $frame->sessionId < $connection->sessionId))) {
@@ -337,6 +348,12 @@ abstract class AbstractSessionConnectionsAgent extends AbstractAgent
             $targetBudget--;
         }
         $this->continueSessionStates($targetBudget);
+    }
+
+    /** @return ClosedSockets Closes this instance has seen */
+    private function closedSockets(): ClosedSockets
+    {
+        return $this->closedSockets ??= new ClosedSockets();
     }
 
     /**

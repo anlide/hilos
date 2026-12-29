@@ -14,7 +14,7 @@ namespace Hilos\Auth\Library;
 final class ConnectingTabs
 {
     /** Seconds a tab waits for its row; by then its socket has closed before the project registered it. */
-    private const float LIFETIME_SECONDS = 60.0;
+    public const float LIFETIME_SECONDS = 60.0;
 
     /** @var array<string, ConnectingTab> Remembered tabs by accept key, in the order they connected */
     private array $tabs = [];
