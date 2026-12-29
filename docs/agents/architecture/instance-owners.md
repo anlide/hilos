@@ -809,7 +809,7 @@ what landed and point any remaining promise at its implementing leaf.
 | HIL-2712 | Chat integration tests cover `hilos_legal_revision_changes` across a Revision history resubscription, with results and refusals sent only to the requesting tab. Leaving History releases that tab's Compare route while the other tab can still compare (built). |
 | HIL-2713 | The 26 registered profile pages of pmd, concert-tickets, polls and roblox-game-server at the person's agent, and the [rule of the person's address](#what-a-subscription-reads) in the framework instead of chat's own overrides (built). |
 | HIL-2714 | The 26 registered profile pages of the remaining eight demos at the person's agent, and the [address of the person](#what-a-subscription-reads) held by the framework's base page instead of being named by each page (built). |
-| HIL-2715 | Browser checks for the profile move (not in the code yet — HIL-2715). |
+| HIL-2715 | Concert Tickets and Solar System Model each register six shared browser scenarios for profile navigation, name moderation, name drafts, email change, data export and deletion cancellation. Separate tests cover sign-in and sessions in Concert Tickets, account erasure in Solar System Model, profile edits, device ownership, deletion and export in PMD, OAuth return and reconnect in Chat, and personal agreement history in Polls. |
 | HIL-2716 | Check that an open profile keeps receiving updates after moving between nodes (not in the code yet — HIL-2716). |
 
 The verification attempt guard is a separate decision after HIL-1411; no leaf

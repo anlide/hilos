@@ -1,10 +1,12 @@
 import type { Expect, Page } from '@playwright/test'
+import { SIGNAL_HANDSHAKE_RESPONSE } from '../core/src/protocol/constants.js'
 import {
   profileNameStateSchema,
   SIGNAL_PROFILE_NAME_STATE,
   type HilosProfileNameChange,
   type HilosProfileNameState,
 } from '../core/src/protocol/profileNameStateSignal.js'
+import { SESSION_SIGNAL_SCHEMAS } from '../core/src/session/sessionScope.js'
 import { deliveryObject } from './deliveryFrames.js'
 import { watchHeight, watchTop } from './geometry.js'
 import { clickSubmit, typeInto } from './input.js'
@@ -47,8 +49,18 @@ export interface ProfileRenameFrameLog {
   readonly stop: () => void
 }
 
-/** Arm before navigation to keep name snapshots and welcomes on every socket. */
-export function watchProfileRenameFrames(page: Page): ProfileRenameFrameLog {
+/** An own-user projection from a validated session response. */
+export interface ProfileRenameSessionResponse {
+  readonly socket: number
+  readonly frameIndex: number
+  readonly currentUser: Record<string, unknown>
+}
+
+/** Arm before navigation to keep snapshots and optionally validate session responses. */
+export function watchProfileRenameFrames(
+  page: Page,
+  sessionResponses?: ProfileRenameSessionResponse[],
+): ProfileRenameFrameLog {
   const frames: SocketFrame[] = []
   const snapshots: ProfileNameSnapshot[] = []
   const invalid: SocketFrame[] = []
@@ -61,11 +73,32 @@ export function watchProfileRenameFrames(page: Page): ProfileRenameFrameLog {
     }
     if (
       wire.type !== 'handshake' &&
-      wire.type !== 'handshake_response' &&
+      wire.type !== SIGNAL_HANDSHAKE_RESPONSE &&
       wire.type !== SIGNAL_PROFILE_NAME_STATE
     )
       return
     frames.push(frame)
+    if (wire.type === SIGNAL_HANDSHAKE_RESPONSE && sessionResponses) {
+      const parsed = SESSION_SIGNAL_SCHEMAS[
+        SIGNAL_HANDSHAKE_RESPONSE
+      ].safeParse(wire.data)
+      if (parsed.success) {
+        sessionResponses.push({
+          socket: frame.socket,
+          frameIndex: frames.length - 1,
+          currentUser: deliveryObject(parsed.data.entities?.currentUser),
+        })
+      } else {
+        invalid.push({
+          ...frame,
+          failure: {
+            kind: 'invalid-signal-data',
+            type: SIGNAL_HANDSHAKE_RESPONSE,
+            message: parsed.error.message,
+          },
+        })
+      }
+    }
     if (wire.type !== SIGNAL_PROFILE_NAME_STATE) return
     const parsed = profileNameStateSchema.safeParse(wire.data)
     if (!parsed.success) invalid.push(frame)
