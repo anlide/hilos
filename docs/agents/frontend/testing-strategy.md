@@ -1057,6 +1057,16 @@ still import `expect`, Playwright types, `defineConfig` and `devices` from
 named, aliased, namespace, default or re-export forms, with
 `demo/*/tests/e2e/test.ts` as its only exception.
 
+The standalone component stand suite has its own `stands/e2e/test.js` entry
+with the same adaptive timeouts and a fresh browser context per attempt.
+Its specs and helpers follow the same import rule. A local spec can resolve its
+built page with `standPath(import.meta.url)` and open it with `openTableFixture`,
+which waits for the fixture's readiness marker. The modal geometry registrar
+currently accepts `test` and `expect` and opens the demo fixture. After the Vue
+modal move, its local stand spec will resolve the path at registration and
+pass it to the shared registrar with `test` and `expect`
+(not in the code yet — HIL-2927).
+
 From `demo/*/tests/e2e/tests/`, both homes are reached directly:
 
 ```ts
@@ -2841,7 +2851,7 @@ for the additional accessibility consumers and the separate sorting changes.
 | react | Move from `solar-system-model` (not in the code yet — HIL-2933) | Move from `ecommerce-shop` (not in the code yet — HIL-2934) | Move from `ecommerce-shop` (not in the code yet — HIL-2935) | Move from `solar-system-model` (not in the code yet — HIL-2936) |
 | angular | Move from `online-testing` (not in the code yet — HIL-2937) | Move from `online-testing` (not in the code yet — HIL-2938) | Move from `online-testing` (not in the code yet — HIL-2939) | Move from `online-testing` (not in the code yet — HIL-2940) |
 
-### Planned standalone build and run
+### Standalone build and run
 
 1. Start with the ready packages from the regular SDK build.
    `composer run test:framework:frontend:stands:build` consumes those packages
@@ -2860,13 +2870,36 @@ for the additional accessibility consumers and the separate sorting changes.
    `composer run test:component-stands:down` takes the test project down and
    leaves that one running. See
    [A stand without a network of its own](../testing/stand-compose.md).
-3. On that existing build, `framework/frontend/stands/e2e` runs the whole
-   suite or a selected file or scenario without a daemon, database, mail
-   service or gateway, and fails an empty selection (not in the code yet — HIL-2925).
+3. Run `composer run test:framework:frontend:stands:e2e` only after a successful
+   stands build. Use `&&` to chain the commands so an early build failure cannot
+   lead to testing the previous output. The command type-checks the suite
+   before launching Playwright. The config requires an HTTPS root in
+   `BASE_URL` and verifies the built list and its `index.html` files.
+   The command fails on an empty selection and rejects `--pass-with-no-tests`.
+   Until the first specs move, use the existing demo cycle for the checks.
 4. The catalog at `https://localhost:<port>/` and `https://stands.hilos/`
    lists the built stands and links to `/<frontend>/<component>/`, where
    direct entry and F5 load the page and its assets
    (not in the code yet — HIL-2931).
+
+Each project takes its local specs from `tests/<sdk>/<component>/*.spec.ts`.
+After a successful build, select by local file, test name or project. The
+commands below depend on the Vue modal page and local spec moving to the
+stand, the spec passing the built address to the registrar, and the tests
+keeping the `modal geometry` group in their titles
+(not in the code yet — HIL-2927).
+
+```bash
+composer run test:framework:frontend:stands:e2e -- tests/vue/modal/modal-geometry.spec.ts
+composer run test:framework:frontend:stands:e2e -- --project=vue --grep 'modal geometry' --repeat-each=3
+```
+
+The list and HTML reports identify each test's SDK project. Retry locations
+also name the project and point to the declaration, including tests declared
+in a shared registrar. The fixed zones are `Atlantic/Cape_Verde` for Vue,
+`America/Iqaluit` for React and `Asia/Magadan` for Angular. When moving the
+React cases from Ecommerce Shop, preserve `Africa/Mogadishu` on their local
+specs.
 
 See [the full run](../testing/full-run.md#component-stands-in-the-graph)
 for the graph dependencies and when the checks become mandatory.

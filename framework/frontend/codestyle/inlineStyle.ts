@@ -116,7 +116,11 @@ const SKIPPED_DIRECTORIES = [
  * way the PHP guard leaves out its own. The checkers' fixtures are broken on
  * purpose and are judged by the fixture tests instead.
  */
-const EXCLUDED_PATHS = ['framework/frontend/codestyle/fixtures']
+const EXCLUDED_PATHS = [
+  'framework/frontend/codestyle/fixtures',
+  'framework/frontend/stands/e2e/playwright-report',
+  'framework/frontend/stands/e2e/test-results',
+]
 
 /** One found site, before it is turned into a line, so a file can be sorted. */
 interface Site {

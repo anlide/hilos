@@ -88,8 +88,12 @@ covers the whole SDK; the build tsconfigs exclude test files, so nothing
 test-related reaches `dist/`.
 
 From the repo root every step has a Composer wrapper —
-`composer run test:framework:frontend:<install|build|stands:build|check|unit|lint|format-check>`
+`composer run test:framework:frontend:<install|build|stands:build|stands:e2e|check|unit|lint|format-check>`
 — and `composer run test:framework:frontend` aggregates the checks.
+Run `composer run test:framework:frontend:stands:e2e` after a successful
+`composer run test:framework:frontend:stands:build`. The standalone suite runs
+against the built pages and exits nonzero while there are no selected specs.
+See the [standalone build and run](../../docs/agents/frontend/testing-strategy.md#standalone-build-and-run).
 `composer run test:frontend:all` goes further: the SDK suite plus every demo's
 app typecheck and full e2e cycle, building the SDK first so the demos' `dist`
 resolution works on a fresh clone. When to use which is in

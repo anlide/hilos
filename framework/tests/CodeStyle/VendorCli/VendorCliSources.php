@@ -43,6 +43,8 @@ final class VendorCliSources
         'framework/tests/CodeStyle/Fixtures',
         'framework/frontend/*/dist',
         'framework/frontend/dist-pack',
+        'framework/frontend/stands/e2e/test-results',
+        'framework/frontend/stands/e2e/playwright-report',
         'demo/*/data',
         'demo/*/frontend/dist',
         'demo/*/frontend/dist-prerender',

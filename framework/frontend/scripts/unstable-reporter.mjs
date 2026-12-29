@@ -37,6 +37,8 @@ const NAME_SEPARATOR = ', '
  * @typedef {object} ReportedTest
  * @property {() => string} outcome How Playwright graded it once retries were done.
  * @property {{ file: string, line: number }} location Where the test is declared.
+ * @property {{ project: () => { name: string } | undefined }} [parent] The suite
+ *   supplying the project when project names are requested.
  */
 
 /**
@@ -47,23 +49,27 @@ const NAME_SEPARATOR = ', '
  * @param {string} rootDir The config's root directory. Names are relative to it so
  *   that a log reads as `spec:line`, the same inside the e2e container as on the
  *   host, where the absolute paths differ.
+ * @param {boolean} [includeProject=false] Prefix each location with its project.
  * @returns {string | null}
  */
-export function unstableLine(tests, rootDir) {
+export function unstableLine(tests, rootDir, includeProject = false) {
   const flaky = tests.filter((test) => test.outcome() === FLAKY_OUTCOME)
   if (flaky.length === 0) {
     return null
   }
-  const names = flaky.map(
-    (test) => `${relative(rootDir, test.location.file)}:${test.location.line}`,
-  )
+  const names = flaky.map((test) => {
+    const location = `${relative(rootDir, test.location.file)}:${test.location.line}`
+    return includeProject
+      ? `[${test.parent?.project()?.name ?? ''}] ${location}`
+      : location
+  })
 
   return `${LINE_PREFIX}${flaky.length} (${names.join(NAME_SEPARATOR)})`
 }
 
 /**
- * The reporter itself: a shell around `unstableLine` holding the two things
- * `onEnd` is not handed — the root directory and the suite that was run.
+ * The reporter supplies the root directory, suite, and formatting option to
+ * `unstableLine` when the run ends.
  */
 export default class UnstableReporter {
   /** @type {string} The resolved config root, learned when the run begins. */
@@ -74,6 +80,15 @@ export default class UnstableReporter {
 
   // Run-local reporter observations; no application runtime is loaded here.
   #observations = []
+
+  #includeProject
+
+  /**
+   * @param {{ includeProject?: boolean }} [options] Unstable-line formatting.
+   */
+  constructor({ includeProject = false } = {}) {
+    this.#includeProject = includeProject
+  }
 
   /**
    * @param {{ rootDir: string }} config The resolved Playwright configuration.
@@ -138,7 +153,11 @@ export default class UnstableReporter {
     if (process.env.HILOS_E2E_PHASE === 'quarantine' || this.#suite === null) {
       return
     }
-    const line = unstableLine(this.#suite.allTests(), this.#rootDir)
+    const line = unstableLine(
+      this.#suite.allTests(),
+      this.#rootDir,
+      this.#includeProject,
+    )
     if (line !== null) {
       process.stdout.write(line + '\n')
     }

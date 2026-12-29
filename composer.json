@@ -73,6 +73,7 @@
         "test:framework:frontend:install": "docker compose -f framework/docker/docker-compose.frontend.yml run --rm hilos-frontend-cli node scripts/npm-install-if-stale.mjs --ci",
         "test:framework:frontend:build": "docker compose -f framework/docker/docker-compose.frontend.yml run --rm hilos-frontend-cli npm run build",
         "test:framework:frontend:stands:build": "docker compose -f framework/docker/docker-compose.frontend.yml run --rm hilos-frontend-cli npm run build:stands",
+        "test:framework:frontend:stands:e2e": "docker compose -f framework/docker/docker-compose.stands.yml --profile e2e run --rm component-stands-e2e-runner sh -c 'node ../../node_modules/typescript/bin/tsc --noEmit -p tsconfig.json || exit $?; exec node --import ./stand-cli-options.mjs ../../scripts/playwright-run.mjs \"$@\"' component-stands-e2e",
         "test:framework:frontend:check": "docker compose -f framework/docker/docker-compose.frontend.yml run --rm hilos-frontend-cli npm run check",
         "test:framework:frontend:unit": "docker compose -f framework/docker/docker-compose.frontend.yml run --rm hilos-frontend-cli npm run test",
         "test:framework:frontend:quarantine": "docker compose -f framework/docker/docker-compose.frontend.yml run --rm hilos-frontend-cli npm run test:quarantine",

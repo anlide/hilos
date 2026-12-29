@@ -11,8 +11,18 @@ import tseslint from 'typescript-eslint'
 import pluginVue from 'eslint-plugin-vue'
 import configPrettier from 'eslint-config-prettier'
 
+import { createE2eImportRules } from './scripts/e2e-import-rules.mjs'
+
 export default tseslint.config(
-  { ignores: ['**/dist/**', '**/dist-pack/**', '**/.angular/**'] },
+  {
+    ignores: [
+      '**/dist/**',
+      '**/dist-pack/**',
+      '**/.angular/**',
+      'stands/e2e/test-results/**',
+      'stands/e2e/playwright-report/**',
+    ],
+  },
   js.configs.recommended,
   // As of PhpStorm 2026.1, the IDE type inspection falsely flags the next line —
   // it rejects typescript-eslint's CompatibleConfigArray for config()'s parameter,
@@ -64,6 +74,7 @@ export default tseslint.config(
       ],
     },
   },
+  { ...createE2eImportRules('stands/e2e/test.js'), basePath: 'stands/e2e' },
   // An edit window is the core row-edit session, not a copy of its merge: the
   // snapshot, the live row, the step, the one verdict "can save" and the one
   // door of the send live once in core/src/conflict/rowEditSession.ts, and a

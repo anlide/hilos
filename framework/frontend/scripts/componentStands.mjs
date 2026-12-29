@@ -14,18 +14,22 @@ import {
   readFileSync,
   readdirSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from 'node:fs'
 import { join } from 'node:path'
 
 /** The view layers a stand page can belong to, in the order they build and list. */
-export const STAND_SDKS = ['vue', 'react', 'angular']
+export const STAND_SDKS = /** @type {const} */ (['vue', 'react', 'angular'])
 
 /** Folders a view layer's directory may hold beside its pages; dot-folders are never pages either. */
 const SERVICE_FOLDERS = ['node_modules', 'dist']
 
 /** The one project of stands/angular/angular.json, whose build configurations are the pages. */
 const ANGULAR_PROJECT = 'component-stands'
+
+/** The page list left by the stands build. */
+const PAGE_LIST_FILE = 'pages.json'
 
 /**
  * One stand page.
@@ -150,18 +154,80 @@ export function clearDirectory(dir) {
 export function unbuiltPages(distDir, pages) {
   return pages.filter(
     ({ sdk, component }) =>
-      !existsSync(join(distDir, sdk, component, 'index.html')),
+      !statSync(join(distDir, sdk, component, 'index.html'), {
+        throwIfNoEntry: false,
+      })?.isFile(),
   )
 }
 
 /**
- * Write the list of built pages. Its presence is the proof of a finished build,
- * so it is written last and only after every page is there.
+ * Write the list last, after checking every built page. A later build can fail
+ * before clearing this output.
  *
  * @param {string} distDir The build output directory.
  * @param {StandPage[]} pages The built pages, in list order.
  * @returns {void}
  */
 export function writePageList(distDir, pages) {
-  writeFileSync(join(distDir, 'pages.json'), `${JSON.stringify({ pages })}\n`)
+  writeFileSync(join(distDir, PAGE_LIST_FILE), `${JSON.stringify({ pages })}\n`)
+}
+
+/**
+ * Read the built page list in order and verify every listed index.html.
+ *
+ * @param {string} distDir The build output directory.
+ * @returns {StandPage[]} The validated pages.
+ */
+export function readBuiltStands(distDir) {
+  const listPath = join(distDir, PAGE_LIST_FILE)
+  let list
+  try {
+    list = JSON.parse(readFileSync(listPath, 'utf8'))
+  } catch (error) {
+    throw new Error(
+      `Cannot read built stand list ${listPath}: ${error.message}`,
+      {
+        cause: error,
+      },
+    )
+  }
+
+  const pages = list?.pages
+  if (!Array.isArray(pages) || pages.length === 0) {
+    throw new Error(`${listPath}: expected a nonempty pages array`)
+  }
+
+  const paths = new Set()
+  for (const [index, page] of pages.entries()) {
+    const { sdk, component, path } = page ?? {}
+    if (!STAND_SDKS.includes(sdk)) {
+      throw new Error(`${listPath}: page ${index + 1} has an unknown SDK`)
+    }
+    if (
+      typeof component !== 'string' ||
+      component.trim() === '' ||
+      component.includes('/') ||
+      component === '.' ||
+      component === '..'
+    ) {
+      throw new Error(
+        `${listPath}: page ${index + 1} has an invalid component name`,
+      )
+    }
+    const expectedPath = `/${sdk}/${component}/`
+    if (path !== expectedPath) {
+      throw new Error(`${listPath}: expected page path ${expectedPath}`)
+    }
+    if (paths.has(path)) {
+      throw new Error(`${listPath}: duplicate page ${path}`)
+    }
+    paths.add(path)
+  }
+
+  const unbuilt = unbuiltPages(distDir, pages)
+  if (unbuilt.length > 0) {
+    const indexes = unbuilt.map(({ path }) => `${path}index.html`)
+    throw new Error(`${listPath}: missing built files ${indexes.join(', ')}`)
+  }
+  return pages
 }

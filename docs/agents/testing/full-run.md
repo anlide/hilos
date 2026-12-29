@@ -81,6 +81,10 @@ builds their pages and runs their Playwright checks inside `<demo>-e2e`.
 before `test:e2e-up` starts the daemon and `test:e2e` runs the browser. See the
 [migration map and standalone run](../frontend/testing-strategy.md#component-stand-migration-map).
 
+The direct command `composer run test:framework:frontend:stands:e2e` is available
+after a successful standalone build. It fails on an empty selection, including
+before the first stand specs arrive.
+
 The planned graph adds two separate steps in sequence after `fe-build`,
 first building the component stands and then running their browser checks,
 with no dependencies on demo steps (not in the code yet — HIL-2926).
@@ -167,8 +171,11 @@ with three retried tests. A clean step stays `<id> rc=0`, and a skipped step has
 `=== unstable: <S> step(s), <T> retried test(s) ===` with the reported names.
 A clean run adds neither an unstable field nor an unstable section.
 
-Playwright reports `hilos-unstable: <N> (<spec:line>, ...)`. A cluster scenario
-that succeeds after a timeout retry reports exactly one
+Playwright reports `hilos-unstable: <N> (<spec:line>, ...)`. The standalone
+component stand reports prefix each location with its SDK project, for example
+`[vue] ../../e2e/shared.ts:42`. The direct command keeps Playwright's exit code.
+The full-run retry rule applies when the command becomes a graph step.
+A cluster scenario that succeeds after a timeout retry reports exactly one
 `hilos-unstable: 1 (cluster/scenario-46)` line, using its scenario number,
 regardless of the number of attempts. A first-attempt success or a scenario
 skipped by `FLAKY_SKIP` prints none. Exhausted retries and hard errors retain
@@ -179,8 +186,8 @@ See [frontend/testing-strategy.md](../frontend/testing-strategy.md#a-retried-tes
 
 ### Playwright quarantine
 
-The currently active ordinary demos' `test:e2e` composer commands and
-e2e package `test` scripts use
+The currently active ordinary demos' `test:e2e` composer commands, e2e package
+`test` scripts and the direct component stand command use
 `framework/frontend/scripts/playwright-run.mjs`. It collects the original
 Playwright selection, partitions static `@quarantine:F-NNN` tags from main,
 and runs main before one quarantine attempt per selected project, even after a

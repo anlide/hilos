@@ -21,11 +21,12 @@ const directory = dirname(fileURLToPath(import.meta.url))
 const workspace = resolve(directory, '../../..')
 const entry = resolve(directory, '../../playwright-run.mjs')
 const config = join(directory, 'playwright.config.ts')
+const standsEntry = join(workspace, 'stands/e2e')
 const temporary = mkdtempSync(join(tmpdir(), 'hilos-quarantine-cli-'))
 let lastOutput = ''
 let count = 0
 
-function run(args, extraEnv = {}) {
+function run(args, { extraEnv = {}, stands = false } = {}) {
   // Isolate artifacts and make this run's local CLI discoverable from that cwd.
   const runDir = mkdtempSync(join(temporary, `${++count}-`))
   symlinkSync(
@@ -33,6 +34,12 @@ function run(args, extraEnv = {}) {
     join(runDir, 'node_modules'),
     'dir',
   )
+  const preload = []
+  if (stands) {
+    preload.push('--import', join(standsEntry, 'stand-cli-options.mjs'))
+    const reporter = 'nonempty-selection-reporter.ts'
+    symlinkSync(join(standsEntry, reporter), join(runDir, reporter))
+  }
   const counter = join(runDir, 'counter.jsonl')
   const env = { ...process.env, HILOS_FIXTURE_COUNTER: counter, ...extraEnv }
   for (const key of [
@@ -45,7 +52,7 @@ function run(args, extraEnv = {}) {
     delete env[key]
   const result = spawnSync(
     process.execPath,
-    [entry, `--config=${config}`, ...args],
+    [...preload, entry, `--config=${config}`, ...args],
     {
       cwd: runDir,
       env,
@@ -212,6 +219,33 @@ try {
   assert.equal(sharedMain.rc, 0)
   assert.ok(!sharedMain.output.includes('playwright-run: main executed'))
 
+  const standFile = run(
+    [
+      'shared-only.spec.ts',
+      '--project=one',
+      '--grep=shared-|quarantine-pass',
+      '-G',
+      '--',
+    ],
+    { stands: true },
+  )
+  assert.equal(standFile.rc, 0)
+  assert.deepEqual(standFile.events, [
+    { name: 'shared-main-ok', project: 'one', phase: 'main' },
+    { name: 'shared-flaky-ok', project: 'one', phase: 'quarantine' },
+  ])
+  assert.deepEqual(standFile.observations, [
+    {
+      flake: 'F-023',
+      status: 'passed',
+      file: 'shared-only.spec.ts',
+      line: 17,
+      project: 'one',
+      titlePath: ['shared-flaky-ok'],
+      reason: '',
+    },
+  ])
+
   const plain = run(['--grep=normal-pass'])
   assert.equal(plain.rc, 0)
   assert.equal(plain.events.length, 2)
@@ -234,7 +268,7 @@ try {
     'export default function () { throw new Error("synthetic global setup failure") }\n',
   )
   const setupFailure = run(['--grep=quarantine-pass'], {
-    HILOS_FIXTURE_SETUP: setup,
+    extraEnv: { HILOS_FIXTURE_SETUP: setup },
   })
   assert.equal(setupFailure.rc, 0)
   assert.deepEqual(setupFailure.events, [])

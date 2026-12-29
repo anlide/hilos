@@ -17,6 +17,7 @@ import { afterEach, beforeEach, expect, it } from 'vitest'
 
 import {
   clearDirectory,
+  readBuiltStands,
   readStands,
   standEntries,
   unbuiltPages,
@@ -163,4 +164,113 @@ it('writes the page list as pages.json', () => {
   ).toEqual({
     pages: [{ sdk: 'vue', component: 'modal', path: '/vue/modal/' }],
   })
+})
+
+it('reads the listed builds in order, even when two SDKs have the same component', () => {
+  const distDir = join(dir, 'dist')
+  const pages = [
+    { sdk: 'react', component: 'modal', path: '/react/modal/' },
+    { sdk: 'vue', component: 'modal', path: '/vue/modal/' },
+  ]
+  write('dist/vue/modal/index.html')
+  write('dist/react/modal/index.html')
+  write('dist/angular/popup/index.html')
+  writePageList(distDir, pages)
+
+  expect(readBuiltStands(distDir)).toEqual(pages)
+})
+
+it('refuses a missing page list even when the page files exist', () => {
+  write('vue/modal/index.html')
+  write('dist/vue/modal/index.html')
+
+  expect(() => readBuiltStands(join(dir, 'dist'))).toThrow(
+    /Cannot read built stand list .*pages\.json: ENOENT/,
+  )
+})
+
+it('names the page list when its JSON is malformed', () => {
+  write('dist/pages.json', '{')
+
+  expect(() => readBuiltStands(join(dir, 'dist'))).toThrow(
+    /Cannot read built stand list .*pages\.json: .*JSON/,
+  )
+})
+
+it('refuses an empty list or a page with an invalid SDK or component', () => {
+  const distDir = join(dir, 'dist')
+  for (const list of [null, {}, { pages: {} }, { pages: [] }]) {
+    write('dist/pages.json', JSON.stringify(list))
+    expect(() => readBuiltStands(distDir)).toThrow(
+      /pages\.json: expected a nonempty pages array/,
+    )
+  }
+  for (const page of [
+    null,
+    { sdk: 'svelte', component: 'modal', path: '/svelte/modal/' },
+  ]) {
+    write('dist/pages.json', JSON.stringify({ pages: [page] }))
+    expect(() => readBuiltStands(distDir)).toThrow(
+      /pages\.json: page 1 has an unknown SDK/,
+    )
+  }
+  for (const component of [undefined, 1, '', ' ', '.', 'modal/compact']) {
+    write(
+      'dist/pages.json',
+      JSON.stringify({
+        pages: [{ sdk: 'vue', component, path: `/vue/${component}/` }],
+      }),
+    )
+    expect(() => readBuiltStands(distDir)).toThrow(
+      /pages\.json: page 1 has an invalid component name/,
+    )
+  }
+})
+
+it('refuses duplicate pages and paths that disagree with the SDK or component', () => {
+  const distDir = join(dir, 'dist')
+  const modal = { sdk: 'vue', component: 'modal', path: '/vue/modal/' }
+  write('dist/vue/modal/index.html')
+  writePageList(distDir, [modal, modal])
+
+  expect(() => readBuiltStands(distDir)).toThrow(
+    'pages.json: duplicate page /vue/modal/',
+  )
+
+  for (const path of ['/react/modal/', '/vue/popup/', '/vue/modal']) {
+    writePageList(distDir, [{ ...modal, path }])
+    expect(() => readBuiltStands(distDir)).toThrow(
+      'pages.json: expected page path /vue/modal/',
+    )
+  }
+})
+
+it('names all missing built index.html files in page list order', () => {
+  const distDir = join(dir, 'dist')
+  write('dist/vue/modal/index.html')
+  writePageList(distDir, [
+    { sdk: 'vue', component: 'modal', path: '/vue/modal/' },
+    { sdk: 'react', component: 'modal', path: '/react/modal/' },
+    { sdk: 'angular', component: 'popup', path: '/angular/popup/' },
+  ])
+
+  expect(() => readBuiltStands(distDir)).toThrow(
+    new Error(
+      `${join(distDir, 'pages.json')}: missing built files /react/modal/index.html, /angular/popup/index.html`,
+    ),
+  )
+})
+
+it('refuses an index.html directory as a missing built file', () => {
+  const distDir = join(dir, 'dist')
+  mkdirSync(join(distDir, 'vue/modal/index.html'), { recursive: true })
+  writePageList(distDir, [
+    { sdk: 'vue', component: 'modal', path: '/vue/modal/' },
+  ])
+
+  expect(() => readBuiltStands(distDir)).toThrow(
+    new Error(
+      `${join(distDir, 'pages.json')}: missing built files /vue/modal/index.html`,
+    ),
+  )
 })

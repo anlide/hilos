@@ -118,3 +118,46 @@ describe.each(demos)('%s e2e import guard', (demo) => {
     }
   })
 })
+
+it('applies the component stand import guard and skips its Playwright output', async () => {
+  const cwd = fileURLToPath(new URL('../', import.meta.url))
+  const eslint = new ESLint({
+    cwd,
+    overrideConfigFile: join(cwd, 'eslint.config.mjs'),
+    // The stand and demo config probes share the same parser in this process.
+    overrideConfig: {
+      languageOptions: { parserOptions: { tsconfigRootDir: cwd } },
+    },
+  })
+  const raw = "import { test } from '@playwright/test'; export { test }"
+  const spec = 'stands/e2e/tests/vue/modal/import-probe.spec.ts'
+
+  for (const filePath of [spec, 'stands/e2e/helpers/test.ts']) {
+    const [result] = await eslint.lintText(raw, { filePath })
+    expect(result.messages).toEqual([
+      expect.objectContaining({
+        ruleId,
+        severity: 2,
+        message:
+          "'test' import from '@playwright/test' is restricted. Import test from the local stands/e2e/test.js entry (using its relative path) so the adaptive-timeout fixture runs. Only that entry may bind the Playwright base test. You can still import expect, defineConfig, devices and types from @playwright/test.",
+      }),
+    ])
+  }
+
+  const [entry] = await eslint.lintText(raw, { filePath: 'stands/e2e/test.ts' })
+  expect(entry.messages).toEqual([])
+  const [local] = await eslint.lintText(
+    "import { test } from '../../../test.js'; export { test }",
+    { filePath: spec },
+  )
+  expect(local.messages).toEqual([])
+
+  for (const directory of ['test-results', 'playwright-report']) {
+    expect(await eslint.isPathIgnored(`stands/e2e/${directory}/probe.js`)).toBe(
+      true,
+    )
+    expect(
+      await eslint.isPathIgnored(`stands/e2e/tests/${directory}/probe.js`),
+    ).toBe(false)
+  }
+})

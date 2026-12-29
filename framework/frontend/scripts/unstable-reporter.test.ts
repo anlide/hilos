@@ -26,6 +26,16 @@ const ALSO_FLAKY = testCase('flaky', '/tests/table.spec.ts', 7)
 /** A test that passed the first time, which is what most of a run looks like. */
 const EXPECTED = testCase('expected', '/tests/chat.spec.ts', 12)
 
+/** A shared registrar declares the same test for two different specs. */
+const SHARED_FLAKY = ['vue', 'react'].map((project) => ({
+  ...FLAKY,
+  location: { file: join(ROOT_DIR, '../../e2e/shared.ts'), line: 42 },
+  parent: {
+    location: { file: join(ROOT_DIR, `${project}.spec.ts`), line: 0 },
+    project: () => ({ name: project }),
+  },
+}))
+
 it('says nothing when no test flickered', () => {
   expect(unstableLine([EXPECTED], ROOT_DIR)).toBeNull()
 })
@@ -63,6 +73,18 @@ it('writes the line to stdout once the run ends', () => {
 
 it('writes NOTHING at all when the run was clean', () => {
   expect(reportedBy([EXPECTED])).toEqual([])
+})
+
+it('names both projects at the shared declaration when enabled', () => {
+  expect(reportedBy(SHARED_FLAKY, { includeProject: true })).toEqual([
+    'hilos-unstable: 2 ([vue] ../../e2e/shared.ts:42, [react] ../../e2e/shared.ts:42)\n',
+  ])
+})
+
+it('keeps the previous line by default for tests with projects', () => {
+  expect(reportedBy(SHARED_FLAKY)).toEqual([
+    'hilos-unstable: 2 (../../e2e/shared.ts:42, ../../e2e/shared.ts:42)\n',
+  ])
 })
 
 it('collects actual quarantine attempts silently, preserving partial results', () => {
@@ -204,10 +226,14 @@ it('retains ordinary unstable reporting for tagged diagnostic repetitions', () =
  * Everything the reporter writes to stdout over a whole run of the given tests.
  *
  * @param tests What the fake suite reports.
+ * @param options Reporter options passed by Playwright.
  * @returns The chunks written, so that "wrote nothing" is an empty array rather
  *   than an absent assertion.
  */
-function reportedBy(tests: ReturnType<typeof testCase>[]): string[] {
+function reportedBy(
+  tests: ReturnType<typeof testCase>[],
+  options?: ConstructorParameters<typeof UnstableReporter>[0],
+): string[] {
   const written: string[] = []
   const stdout = vi
     .spyOn(process.stdout, 'write')
@@ -217,7 +243,7 @@ function reportedBy(tests: ReturnType<typeof testCase>[]): string[] {
       return true
     })
   try {
-    const reporter = new UnstableReporter()
+    const reporter = new UnstableReporter(options)
     reporter.onBegin({ rootDir: ROOT_DIR }, { allTests: () => tests })
     reporter.onEnd()
   } finally {

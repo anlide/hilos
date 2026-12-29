@@ -1,0 +1,15 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "types": ["node"],
+    "allowJs": true,
+    "noEmit": true
+  },
+  "include": [
+    "playwright.config.ts",
+    "nonempty-selection-reporter.ts",
+    "test.ts",
+    "stand.ts",
+    "tests/**/*.ts"
+  ]
+}

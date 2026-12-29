@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Unit\CodeStyle;
 
+use Hilos\Tests\CodeStyle\VendorCli\SourceLanguage;
 use Hilos\Tests\CodeStyle\VendorCli\VendorCliLaunchRule;
 use Hilos\Tests\CodeStyle\VendorCli\VendorCliSources;
 use PHPUnit\Framework\TestCase;
@@ -102,9 +103,30 @@ final class VendorCliLaunchFixtureTest extends TestCase
             file_put_contents($this->temporaryTree . '/' . $path, "claude -p hi\n");
         }
 
+        foreach ([
+            'framework/frontend/stands/e2e/test-results/probe.js',
+            'framework/frontend/stands/e2e/playwright-report/probe.js',
+            'framework/frontend/stands/e2e/tests/probe.js',
+            'framework/frontend/stands/e2e/tests/playwright-report/probe.js',
+            'framework/frontend/stands/e2e/tests/test-results/probe.js',
+        ] as $path) {
+            mkdir(dirname($this->temporaryTree . '/' . $path), 0755, recursive: true);
+            file_put_contents($this->temporaryTree . '/' . $path, "export const probe = true;\n");
+        }
+
+        $sources = VendorCliSources::forRepository($this->temporaryTree);
+        $this->assertSame(
+            [
+                'framework/frontend/stands/e2e/tests/playwright-report/probe.js' => SourceLanguage::JavaScript,
+                'framework/frontend/stands/e2e/tests/probe.js' => SourceLanguage::JavaScript,
+                'framework/frontend/stands/e2e/tests/test-results/probe.js' => SourceLanguage::JavaScript,
+                'kept/run.sh' => SourceLanguage::Shell,
+            ],
+            $sources->files(),
+        );
         $this->assertSame(
             ['VENDOR-CLI-LAUNCH kept/run.sh:1 — the vendor CLI claude stands where the shell runs a command' . self::SEE],
-            iterator_to_array((new VendorCliLaunchRule(VendorCliSources::forRepository($this->temporaryTree)))->check(), false),
+            iterator_to_array((new VendorCliLaunchRule($sources))->check(), false),
         );
     }
 
