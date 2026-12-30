@@ -85,10 +85,14 @@ The direct command `composer run test:framework:frontend:stands:e2e` is availabl
 after a successful standalone build. It fails on an empty selection, including
 before the first stand specs arrive.
 
-The planned graph adds two separate steps in sequence after `fe-build`,
-first building the component stands and then running their browser checks,
-with no dependencies on demo steps (not in the code yet — HIL-2926).
-Both steps become mandatory with the first real page, the Vue modal
+[`scripts/component-stand-steps.php`](../../../scripts/component-stand-steps.php)
+declares the chain `fe-build` → `stands-build` → `stands-e2e`. `stands-build`
+builds the component pages and `stands-e2e` runs their browser checks. The chain
+depends on the SDK install and build and needs no demo steps.
+The runner's unit tests load these declarations alongside the suite manifest.
+`stands-e2e` sets `playwrightDir` to `framework/frontend/stands/e2e` for artifact collection.
+With the Vue modal stand and its specs, the manifest will append the list once,
+making both steps part of the full run and the `frontend` selection
 (not in the code yet — HIL-2927).
 
 **The built SDK packages — `fe-dist`.** This step checks what `fe-build` shipped
@@ -144,6 +148,13 @@ finish, and the runner exits non-zero if anything was red. Each step writes its 
 log under `var/test-suite/`, its output is replayed to stdout between a `START` and
 an `END` line once it finishes, and `<log-dir>/rc` carries one `<id> rc=<n>` line
 per step — the run stays attributable line by line even though the steps overlap.
+
+For a completed step, the runner collects Playwright output before stand teardown
+on success and failure. The collector reads one Playwright project directory
+for the step. The default is `tests/e2e` under the step's working directory.
+It copies `playwright-report` to `playwright/report` in the snapshot and
+`test-results` to `playwright/test-results`, preserving nested paths and
+excluding files last modified before the step started.
 
 A **full run sweeps the evidence of steps the manifest no longer lists** — the log out
 of `var/test-suite/`, the snapshot out of `var/test-suite/artifacts/` — and prints an

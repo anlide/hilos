@@ -193,6 +193,108 @@ JSON;
         );
     }
 
+    /** The prepared steps extend the real graph when loaded and stay out of the shipped plan. */
+    public function testPlansPreparedComponentStandSteps(): void
+    {
+        $standard = indexById(require __DIR__ . '/../../../scripts/test-suite.php');
+        $this->assertArrayNotHasKey('stands-build', $standard);
+        $this->assertArrayNotHasKey('stands-e2e', $standard);
+
+        $manifest = self::componentStandManifest();
+        $buildPlan = ['fe-install', 'fe-build', 'stands-build'];
+        $browserPlan = [...$buildPlan, 'stands-e2e'];
+        $this->assertSame(['fe-build'], $manifest['stands-build']['deps']);
+        $this->assertSame(['stands-build'], $manifest['stands-e2e']['deps']);
+        $this->assertSame($buildPlan, planFor($manifest, ['stands-build']));
+        $this->assertSame($browserPlan, planFor($manifest, ['stands-e2e']));
+        $this->assertSame($browserPlan, planFor($manifest, ['stands-build', 'stands-e2e']));
+        $this->assertSame(['framework', 'frontend'], $manifest['stands-build']['tags']);
+        $this->assertSame(['framework', 'frontend', 'e2e'], $manifest['stands-e2e']['tags']);
+        $this->assertSame([...planFor($standard, []), 'stands-build', 'stands-e2e'], planFor($manifest, []));
+        $this->assertSame(
+            [...planFor($standard, ['frontend']), 'stands-build', 'stands-e2e'],
+            planFor($manifest, ['frontend']),
+        );
+        $this->assertSame([...planFor($standard, ['e2e']), 'stands-build', 'stands-e2e'], planFor($manifest, ['e2e']));
+    }
+
+    /** Each Composer command uses its registered stand and only the browser step requests teardown. */
+    public function testComponentStandStepsMatchComposerAndStandRegistry(): void
+    {
+        $manifest = self::componentStandManifest();
+        $root = __DIR__ . '/../../..';
+        $composer = json_decode(file_get_contents($root . '/composer.json'), true, flags: JSON_THROW_ON_ERROR);
+        $stands = array_column(require $root . '/scripts/test-stands.php', null, 'id');
+        foreach ([
+            'stands-build' => ['test:framework:frontend:stands:build', 'frontend'],
+            'stands-e2e' => ['test:framework:frontend:stands:e2e', 'component-stands'],
+        ] as $id => [$script, $standId]) {
+            $step = $manifest[$id];
+            $this->assertSame('composer run ' . $script, $step['command']);
+            $this->assertSame($standId, $step['stand']);
+            $this->assertArrayHasKey($standId, $stands);
+            $this->assertArrayHasKey($script, $composer['scripts']);
+            $this->assertStringContainsString('-f ' . $stands[$standId]['composeFile'] . ' ', $composer['scripts'][$script]);
+            $this->assertSame('.', $step['cwd']);
+            $this->assertNull($step['group']);
+            $this->assertArrayNotHasKey('database', $step);
+        }
+
+        $this->assertArrayNotHasKey('takesTests', $manifest['stands-build']);
+        $this->assertArrayNotHasKey('downsStand', $manifest['stands-build']);
+        $this->assertTrue($manifest['stands-e2e']['takesTests']);
+        $this->assertTrue($manifest['stands-e2e']['downsStand']);
+        $this->assertSame('framework/frontend/stands/e2e', $manifest['stands-e2e']['playwrightDir']);
+    }
+
+    /** Only the browser command receives the selector and native repeat count. */
+    public function testNarrowsOnlyTheComponentStandBrowserCommand(): void
+    {
+        $manifest = self::componentStandManifest();
+        $options = parseArguments(['stands-e2e', '--tests=tests/vue/modal/modal.spec.ts:42', '--repeat=5']);
+        $narrowed = narrowToTests($manifest, $options['targets'], $options['tests'], $options['repeat']);
+        $expected = $manifest;
+        $expected['stands-e2e']['command'] .= " -- 'tests/vue/modal/modal.spec.ts:42' --repeat-each=5";
+        $this->assertSame($expected, $narrowed);
+
+        $options = parseArguments(['stands-build', '--tests=tests/vue/modal/modal.spec.ts:42']);
+        $this->expectException(InvalidArgumentException::class);
+        $this->expectExceptionMessage('--tests');
+        narrowToTests($manifest, $options['targets'], $options['tests'], $options['repeat']);
+    }
+
+    /** A red SDK or stand build blocks its browser checks while framework unit tests can start. */
+    public function testComponentStandBuildFailuresSkipDependentSteps(): void
+    {
+        $manifest = self::componentStandManifest();
+        $green = finishedStep(0, 'built', self::AT, 1.0);
+        $red = finishedStep(1, 'build failed', self::AT, 1.0);
+        $done = ['fe-install' => $green, 'framework-deps' => $green];
+        $pending = ['stands-build', 'stands-e2e', 'framework-unit'];
+        $this->assertSame(['framework-unit'], launchable($manifest, $pending, [], $done, 2));
+
+        $sdkFailed = $done + ['fe-build' => $red];
+        $this->assertSame(['framework-unit'], launchable($manifest, $pending, [], $sdkFailed, 2));
+        $sdkFailed['stands-build'] = skipped($manifest['stands-build'], $sdkFailed);
+        $this->assertSame(StepOutcome::Skipped, $sdkFailed['stands-build']['outcome']);
+        $this->assertSame('fe-build FAILED', $sdkFailed['stands-build']['note']);
+        $browser = skipped($manifest['stands-e2e'], $sdkFailed);
+        $this->assertSame(StepOutcome::Skipped, $browser['outcome']);
+        $this->assertSame('stands-build skipped', $browser['note']);
+
+        $done['fe-build'] = $green;
+        $this->assertSame(['stands-build', 'framework-unit'], launchable($manifest, $pending, [], $done, 2));
+        $pending = ['stands-e2e', 'framework-unit'];
+        $done['stands-build'] = $red;
+        $this->assertSame(['framework-unit'], launchable($manifest, $pending, [], $done, 2));
+        $browser = skipped($manifest['stands-e2e'], $done);
+        $this->assertSame(StepOutcome::Skipped, $browser['outcome']);
+        $this->assertSame('stands-build FAILED', $browser['note']);
+
+        $done['stands-build'] = $green;
+        $this->assertSame(['stands-e2e', 'framework-unit'], launchable($manifest, $pending, [], $done, 2));
+    }
+
     /** The unstable result is already red when dependencies and all reports read it. */
     public function testUnstableResultBlocksOnlyItsDescendantsAndReportsRed(): void
     {
@@ -449,6 +551,15 @@ JSON;
         $repaired = lastLogLine(".\xC3(");
         $this->assertSame('.?(', $repaired);
         $this->assertSame(1, preg_match('//u', $repaired));
+    }
+
+    /** @return array<string, array<string, mixed>> The real graph with the prepared component stands appended. */
+    private static function componentStandManifest(): array
+    {
+        return indexById([
+            ...(require __DIR__ . '/../../../scripts/test-suite.php'),
+            ...(require __DIR__ . '/../../../scripts/component-stand-steps.php'),
+        ]);
     }
 
     /** @return array<string, array<string, mixed>> A small graph with a dependency and an unrelated branch. */

@@ -35,6 +35,8 @@ require_once __DIR__ . '/framework-pieces.php';
  *   database  the database inside the stand this step works in, when it is not
  *            the one the stand's database container names as MYSQL_DATABASE;
  *            the step's snapshot reads this one.
+ *   playwrightDir  optional Playwright project directory for artifact collection,
+ *            relative to the step's working directory; defaults to `tests/e2e`.
  *   seconds  a rough duration. HIL-2023 refreshed every number here from the median
  *            of green full runs 2345…2377 on the test box, 2026-11-12. HIL-2043
  *            refreshed the eleven fleet steps from snapshot seconds in full run
@@ -652,4 +654,5 @@ foreach ($demos as $demo => $seconds) {
     ];
 }
 
+// HIL-2927 appends component-stand-steps.php here once, with the Vue modal stand and its specs.
 return $steps;

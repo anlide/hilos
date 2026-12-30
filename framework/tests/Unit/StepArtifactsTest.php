@@ -206,6 +206,50 @@ final class StepArtifactsTest extends TestCase
         $this->assertDirectoryDoesNotExist($root . '/snapshot/old-layout-test');
     }
 
+    /** A component browser step takes fresh output from its declared project, including quarantine traces. */
+    public function testCopiesPlaywrightOutputFromTheComponentStandProject(): void
+    {
+        $root = $this->fixtureDirectory();
+        $steps = array_column(require __DIR__ . '/../../../scripts/component-stand-steps.php', null, 'id');
+        $project = $root . '/framework/frontend/stands/e2e';
+        mkdir($project . '/playwright-report/quarantine/vue', 0o755, true);
+        mkdir($project . '/test-results/main/modal-probe', 0o755, true);
+        mkdir($project . '/test-results/quarantine/vue/modal-control', 0o755, true);
+        mkdir($root . '/tests/e2e/playwright-report', 0o755, true);
+        file_put_contents($project . '/playwright-report/index.html', '<title>Component stand report</title>');
+        file_put_contents($project . '/playwright-report/quarantine/vue/index.html', '<title>Quarantine report</title>');
+        file_put_contents($project . '/test-results/main/modal-probe/trace.zip', 'main trace');
+        file_put_contents($project . '/test-results/quarantine/vue/modal-control/trace.zip', 'quarantine trace');
+        file_put_contents($project . '/playwright-report/old.html', '<title>Earlier report</title>');
+        touch($project . '/playwright-report/old.html', time() - 3600);
+        file_put_contents($root . '/tests/e2e/playwright-report/foreign.html', '<title>Other project report</title>');
+
+        $snapshot = $root . '/snapshot';
+        $this->assertSame([], copyStepPlaywrightOutput($root, $steps['stands-e2e'], $snapshot, date('c', time() - 60)));
+        $this->assertSame('<title>Component stand report</title>', file_get_contents($snapshot . '/playwright/report/index.html'));
+        $this->assertSame('<title>Quarantine report</title>', file_get_contents($snapshot . '/playwright/report/quarantine/vue/index.html'));
+        $this->assertSame('main trace', file_get_contents($snapshot . '/playwright/test-results/main/modal-probe/trace.zip'));
+        $this->assertSame('quarantine trace', file_get_contents($snapshot . '/playwright/test-results/quarantine/vue/modal-control/trace.zip'));
+        $this->assertFileDoesNotExist($snapshot . '/playwright/report/old.html');
+        $this->assertFileDoesNotExist($snapshot . '/playwright/report/foreign.html');
+    }
+
+    /** With no project override, a demo keeps its usual path and a root step ignores component output. */
+    public function testUsesTheStepsDefaultPlaywrightProjectWithoutAnOverride(): void
+    {
+        $root = $this->fixtureDirectory();
+        mkdir($root . '/demo/chat/tests/e2e/playwright-report', 0o755, true);
+        mkdir($root . '/framework/frontend/stands/e2e/test-results/main/modal-probe', 0o755, true);
+        file_put_contents($root . '/demo/chat/tests/e2e/playwright-report/index.html', '<title>Demo report</title>');
+        file_put_contents($root . '/framework/frontend/stands/e2e/test-results/main/modal-probe/trace.zip', 'component trace');
+        $startedAt = date('c', time() - 60);
+
+        $this->assertSame([], copyStepPlaywrightOutput($root, ['cwd' => 'demo/chat'], $root . '/demo-snapshot', $startedAt));
+        $this->assertSame('<title>Demo report</title>', file_get_contents($root . '/demo-snapshot/playwright/report/index.html'));
+        $this->assertSame([], copyStepPlaywrightOutput($root, ['cwd' => '.'], $root . '/root-snapshot', $startedAt));
+        $this->assertDirectoryDoesNotExist($root . '/root-snapshot/playwright');
+    }
+
     /** A step whose start cannot be read takes every file, as the collector did before it looked at times. */
     public function testCopiesEveryPlaywrightFileWhenTheStartCannotBeRead(): void
     {

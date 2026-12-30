@@ -105,17 +105,14 @@ const STAND_LOG_PATTERNS = [
 ];
 
 /**
- * Where Playwright leaves its report and its per-test output, relative to the
- * step's working directory, and where each lands inside the snapshot. The retry
- * trace under `test-results` is the only evidence a flaky test ever leaves, and
- * today the next run of the same demo overwrites it. Only what the step itself
- * wrote is taken ({@see copyPlaywrightOutput()}).
+ * Playwright output directories relative to the step's Playwright project,
+ * mapped to their destinations inside the snapshot.
  *
  * @var array<string, string>
  */
 const PLAYWRIGHT_OUTPUT_DIRS = [
-    'tests/e2e/playwright-report' => 'playwright/report',
-    'tests/e2e/test-results' => 'playwright/test-results',
+    'playwright-report' => 'playwright/report',
+    'test-results' => 'playwright/test-results',
 ];
 
 /** The header of a snapshot, the one file the collector always writes itself. */
@@ -285,7 +282,7 @@ const CONTAINER_STATE_RUNNING = 'running';
  *
  * @param string $root Repository root; the step's `cwd` is relative to it.
  * @param string $id The step the snapshot is about.
- * @param array{cwd: string, stand?: string, database?: string} $step Its manifest entry.
+ * @param array{cwd: string, stand?: string, database?: string, playwrightDir?: string} $step Its manifest entry.
  * @param array{rc: int, at: string, seconds: float,
  *     unstable: array{count: int, tests: array<int, string>}} $finished How the step went.
  * @param array{lanes: int, logPath: string, neighborsAtStart: array<int, string>,
@@ -306,7 +303,6 @@ function collectStepArtifacts(
     $deadline = microtime(true) + ARTIFACT_BUDGET_SECONDS;
     $path = $artifactDir . '/' . $id;
     $reason = artifactReason($finished['rc'], $finished['unstable']);
-    $cwd = $root . '/' . $step['cwd'];
     if (!makeArtifactDir($path)) {
         return [
             'path' => $path,
@@ -326,9 +322,7 @@ function collectStepArtifacts(
     $missing = [...$missing, ...$head['missing'], ...$status['missing']];
 
     $missing = [...$missing, ...copyStepLogs($root, $id, $stand, $path, $finished['at'])];
-    foreach (PLAYWRIGHT_OUTPUT_DIRS as $source => $target) {
-        $missing = [...$missing, ...copyPlaywrightOutput($cwd . '/' . $source, $path . '/' . $target, $finished['at'])];
-    }
+    $missing = [...$missing, ...copyStepPlaywrightOutput($root, $step, $path, $finished['at'])];
 
     $probe = artifactBudgetLeft($deadline)
         ? probeStand($root, $stand)
@@ -1396,6 +1390,26 @@ function copyArtifactTree(string $label, string $source, string $target): array
         if (!is_readable($source . '/' . $entry) || !copy($source . '/' . $entry, $target . '/' . $entry)) {
             $missing[] = $label . ': could not copy ' . $source . '/' . $entry;
         }
+    }
+
+    return $missing;
+}
+
+/**
+ * Collect the report and test results from the step's Playwright project.
+ *
+ * @param string $root Repository root.
+ * @param array{cwd: string, playwrightDir?: string} $step Manifest entry with an optional project directory relative to cwd.
+ * @param string $path Step snapshot directory.
+ * @param string $startedAt When the step started, as the runner recorded it.
+ * @return array<int, string> Copy failures and their reasons.
+ */
+function copyStepPlaywrightOutput(string $root, array $step, string $path, string $startedAt): array
+{
+    $projectDir = $root . '/' . $step['cwd'] . '/' . ($step['playwrightDir'] ?? 'tests/e2e');
+    $missing = [];
+    foreach (PLAYWRIGHT_OUTPUT_DIRS as $source => $target) {
+        $missing = [...$missing, ...copyPlaywrightOutput($projectDir . '/' . $source, $path . '/' . $target, $startedAt)];
     }
 
     return $missing;
