@@ -1,4 +1,4 @@
 interface:
   display_name: "Hilos Rule Authoring"
   short_description: "Rule, docs, and skill-wrapper authoring"
-  default_prompt: "Use $hilos-rule-authoring to update Hilos agent rules, docs, and skill wrappers. When drafting a claim or example under docs/agents, read A Sentence Is Checked Against Its Code and A Rule Written Ahead Of Its Code in docs/agents/rule-authoring.md. For project README instructions or a change to what a project offers or how it runs, see Project READMEs under A Sentence Is Checked Against Its Code. Recheck the affected text before committing."
+  default_prompt: "Use $hilos-rule-authoring to update Hilos agent rules, docs, and skill wrappers. When drafting a claim or example under docs/agents, read A Sentence Is Checked Against Its Code and A Rule Written Ahead Of Its Code in docs/agents/rule-authoring.md. For instructions in a project README or a guide under docs/new-project, or a change to what a project offers or how it runs, see Project READMEs and guides under A Sentence Is Checked Against Its Code. Recheck the affected text before committing."

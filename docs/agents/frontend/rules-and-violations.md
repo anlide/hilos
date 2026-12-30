@@ -387,9 +387,25 @@ Topic documents are referenced by filename; several are still being authored.
   `framework/frontend/core/src/language/languageWindow.ts`. A view whose tracked
   action draws its refusal beside the fields hands that action `isCurrent`, so
   a refusal of an opening that is gone still comes as a toast
-  ([toasts.md](toasts.md)). Prove it with two
+  ([toasts.md](toasts.md)). One refusal is not news: the late one of an
+  attempt the person called off themselves, where calling it off ends the
+  attempt. That is a decision, not a failure: the window returns to where the
+  person was, and the refusal raises no plate and no toast. An OAuth link
+  still at its provider ends this way on the Cancel of its wait or when the
+  person closes the provider window (`cancelOAuthTrip()` in
+  `framework/frontend/core/src/auth/oauthLogin.ts`), and so does a sign-in
+  ceremony canceled on the sign-in surface (`applyLateOutcome()` in
+  `framework/frontend/core/src/auth/authFlow.ts`). These neighbors are not
+  this case, and their refusal is still shown: a link that has reached its
+  exchange can no longer be called off; a device key prompt that outlives the
+  dialog or step it came from reports even the person's own cancel as a toast,
+  whether it adds a key
+  (`framework/frontend/core/src/profile/addSignInMethodFlow.ts`) or confirms
+  an operation (`framework/frontend/core/src/auth/stepUp.ts`); a window
+  that only closed while its action went on called nothing off. Prove it with two
   late replies, a success and a refusal, each delivered after the window was
-  closed and opened again.
+  closed and opened again; where the person can call the attempt off, add a
+  refusal delivered after the Cancel and assert that it is shown nowhere.
 - **A modal that edits nothing closes with one Close button.** A legend, a
   refusal reason, the output of a command — a surface that only shows something
   carries a single secondary `Close` in the footer, going through

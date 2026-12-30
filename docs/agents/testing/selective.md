@@ -16,7 +16,7 @@ wall-clock, so they are a **deliberate, infrequent** run — never an inner loop
 | PHP backend logic (framework or a demo) | the affected side's PHPUnit — `test:framework:all` for the framework (the gate's own command: the unit suite beside the four integration pieces), or a demo's `test:phpunit` | every change |
 | Project topology, including agent registration, page routes, and routes declared by project agents (including their `AGENT_SIGNALS`) | update the project's `*TopologyRegistryTest` and run its `test:unit` | every registry change |
 | A route declared by a framework agent, including one inherited by a project worker | update `FrameworkAgentRouteMapTest` and run `test:framework:unit` | every route change |
-| FE core / SDK or a view (`@hilos/*`, TS), the shared e2e toolbox and test support under `framework/frontend/` | `test:framework:frontend` (check + vitest + lint + format); run only a part of it while editing and the format check is still owed before the commit — see [A narrow frontend run still owes the format check](#a-narrow-frontend-run-still-owes-the-format-check) | every change |
+| FE core / SDK or a view (`@hilos/*`, TS), the shared e2e toolbox and test support under `framework/frontend/` | `test:framework:frontend` (check + vitest + lint + format); run only a part of it while editing and the type check, ESLint, the other tests of what you changed and the format check are still owed before the commit — see [What a narrow frontend run still owes](#what-a-narrow-frontend-run-still-owes) | every change |
 | An Angular view's template | `test:framework:frontend` — plain `tsc` does not read templates, so the `@hilos/angular` check runs a second pass, `ngc --noEmit` over the `tsconfig.build.json` the ng-packagr build uses; a template error — and an Angular extended template diagnostic (`NG8xxx`), which `tsconfig.build.json` raises to an error — is red here, not only in `test:framework:frontend:build` | every Angular template change |
 | Wire / signal / subscription **contract** (backend + FE together) | the above **plus** one affected demo's `test:e2e-full` — the cross-boundary path only e2e exercises | when the contract moves |
 | Cluster behavior — consensus, membership, placement, the peer link and its TLS, what a write on one node does on another (`framework/backend/Cluster/`, the cluster seams of `DaemonManager` and `WorkerServer`, the harness in `framework/docker/cluster/`) | the scenarios that cover it, on the stand that carries them, pointed: `composer -d demo/<demo> run test:cluster:scenarios -- <numbers>` — a fresh stand every time; that stand's whole matrix before the merge. Which stand carries which scenario: section [The cluster stands — six demos, six shapes](cluster-stands.md#the-cluster-stands--six-demos-six-shapes) | when cluster code moves |
@@ -69,9 +69,30 @@ require re-running them. The normative AA requirements those specs guard are in
 A data-mutating e2e is **re-run through the full cycle, pointed or not** — the cycle
 resets for you; see [Re-running tests and state between runs](#re-running-tests-and-state-between-runs).
 
-### A narrow frontend run still owes the format check
+### What a narrow frontend run still owes
 
-Named vitest files, `tsc` and ESLint are green on a file Prettier refuses, and that
+Named vitest files prove only what they execute. What is listed below is still
+owed after the last edit and before the commit, and each item alone turns the
+`fe-checks` step of the full run red.
+
+**Types.** Vitest executes a test without checking its types, so a call the
+types forbid is green in a named run. After touching a `.ts`, `.tsx` or `.vue`
+file under `framework/frontend/`, a test as much as a source, run
+`composer run test:framework:frontend:check` from the repository root.
+
+**ESLint.** A single warning fails it, and some of what it refuses, such as an
+unused import, neither vitest nor the type check reports. Run
+`composer run test:framework:frontend:lint` from the repository root.
+
+**The other tests of what you changed.** A component is exercised by more test
+files than the one that shares its name, and some reach it only through a
+mount helper under the package's `test/`. Search the package for the changed
+file's name, follow each helper to the tests that import it, and put them all
+into the named run. A change to `vue/src/HilosLayout.vue` owes every
+`vue/src/HilosLayout*.test.ts`, most of which reach it only through
+`vue/test/layout*Mount.ts`, and the tests of other components that import it.
+
+**Format.** Named vitest files, `tsc` and ESLint are green on a file Prettier refuses, and that
 refusal alone turns the `fe-checks` or the `<demo>-check` step of the full run red.
 Prettier judges one package at a time: run it in **every package you touched**, after
 the last edit and before the commit.

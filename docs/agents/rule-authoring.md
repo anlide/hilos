@@ -149,9 +149,12 @@ checked today and how to add a rule to the guard.
 ## A Sentence Is Checked Against Its Code
 
 This holds for every sentence a change adds or edits under `docs/agents/`, and
-equally for a PHPDoc summary, a TSDoc block and the text of a refusal. It holds
-for a sentence a task or a plan handed over word for word: a plan is written
-before the code and proves nothing about it.
+equally for a PHPDoc summary, a TSDoc block, the text of a refusal and a plain
+comment in any file — a `//` file header, a `#` line in YAML or an env file.
+It holds for a sentence a task or a plan handed over word for word: a plan is
+written before the code and proves nothing about it. The checks below are
+keyed to what a sentence claims, so a comment that only labels the lines
+under it owes nothing.
 
 Before the commit, open the code that decides each sentence and compare:
 
@@ -175,29 +178,43 @@ Before the commit, open the code that decides each sentence and compare:
    example or table row. If the plan names no implementing leaf, report the
    gap in the hand-over instead of dropping the marker.
 
-The change that makes an old sentence false corrects it in the same commit.
-After removing a test, renaming a symbol or changing a count, search `docs/` and
-the comments for the old name or the old number.
+The change that makes an old sentence false corrects it in the same commit,
+wherever the sentence stands — under `docs/`, in a project README, a PHPDoc or
+TSDoc block, a plain comment, an `.env.example` — even in files outside the
+diff. Migration SQL is the exception, comments included: a file the merged
+track carries and a published framework change part are never edited to
+correct a sentence, and a framework stub takes the correction together with
+its next change part ([Important rules](orm/migrations.md#important-rules),
+[Schema units and immutable changes](orm/migrations.md#schema-units-and-immutable-changes)).
+The old sentence seldom carries the name you changed. Search by:
 
-When you register a feature or page in PHP or change what a class handles,
-sends or reports, check the PHPDoc on classes and methods along that path,
-even in files outside the diff. Search by an entry the old list already
-names or by the previous outcome. For example, enabling notifications can
-invalidate a claim that the delivery journal stays empty.
+- the old name or number, after removing a test, renaming a symbol or a
+  heading, or changing a count;
+- the previous outcome, after changing what code handles, sends, reports or
+  refuses — the words the old text had for it, such as a status code. Enabling
+  notifications can invalidate a claim that the delivery journal stays empty;
+- an entry the old list already names, after registering a feature or page or
+  adding one more reader of a setting — its neighbor finds each list that now
+  misses yours.
 
-**Project READMEs.** Apply the coverage and condition checks above to
-claims, examples and instructions for installing, upgrading, running and
-checking a project, including wording supplied by the task. Distinguish
-planned steps from those that work today. Check planned steps against the
-agreed contract and the code already in place.
+When you edit a sentence that carries a link to a line of code (`#L<n>`), open
+the target and re-point the link.
+
+**Project READMEs and guides.** Apply the coverage and condition checks above
+to claims, examples and instructions for installing, upgrading, running and
+checking a project, including wording supplied by the task. They hold
+wherever such an instruction stands: a project README, or a guide outside
+`docs/agents/` such as those under `docs/new-project/`. Distinguish planned
+steps from those that work today. Check planned steps against the agreed
+contract and the code already in place.
 
 Follow each route from its own prerequisites to the result the reader can
 observe. For a command, check when its effects take hold and how it reports
 failure, including the exit status. When a change affects what a project
 offers or how it runs, find the affected summaries, lists and steps
-throughout its README, even outside the diff. Look up a list by an existing
-entry when the new name is missing. Check fresh installs and upgrades
-separately where their starting conditions differ.
+throughout its README and those guides, even outside the diff. Look up a
+list by an existing entry when the new name is missing. Check fresh installs
+and upgrades separately where their starting conditions differ.
 
 ## A Rule Written Ahead Of Its Code
 

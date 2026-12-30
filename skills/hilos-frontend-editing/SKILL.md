@@ -145,6 +145,8 @@ its own (section E).
 - A reply belongs to the opening that sent it: a late success or refusal of an
   earlier opening closes nothing, navigates nowhere and leaves no plate or busy
   mark in the current one, while the refusal still reaches the person as a toast
+  — except the refusal of an attempt the person's own Cancel has already
+  ended, which is shown nowhere
   (`docs/agents/frontend/rules-and-violations.md`, section E).
 - Save and Enter share the verdict. An unchanged valid creation in an empty
   known place may save; an equal already saved value may not. Conflicts, required

@@ -29,6 +29,7 @@ This wrapper only routes. When it disagrees with a rule file, the canon in
 | `docs/agents/code-style/warnings-and-ide.md` | silencing a toolchain or IDE warning, or writing a TSDoc block |
 | `docs/agents/code-style/cross-layer-field-names.md` | naming a data field that crosses DB → PHP → wire → TypeScript |
 | `docs/agents/code-style/spelling.md` | writing an English identifier, string key, route, UI copy, comment, or TSDoc |
+| `docs/agents/rule-authoring.md#a-sentence-is-checked-against-its-code` | before changing what a module handles, sends, shows or refuses, or writing a TSDoc block or a comment that describes behavior — include the comments and `docs/` sentences the change makes false, even when none is in the diff |
 | `docs/agents/code-style/comment-language.md` | writing a comment, a doc block or a parking label — in English |
 | `docs/agents/code-style/scaffold-markers.md` | leaving code wired but intentionally uncalled |
 | `docs/agents/code-style/vendor-cli-launch.md` | starting a process through `child_process` or from an npm script, or when `VENDOR-CLI-LAUNCH` failed |
@@ -60,15 +61,20 @@ This wrapper only routes. When it disagrees with a rule file, the canon in
 - Before the commit, run the format check in every package you touched —
   `composer run test:framework:frontend:format-check` for `framework/frontend/**`,
   `composer run test:check` from `demo/<demo>` for its frontend and its e2e
-  package; green vitest, `tsc` and ESLint say nothing about it
-  (`docs/agents/testing/selective.md`, "A narrow frontend run still owes the
-  format check").
+  package; green vitest, `tsc` and ESLint say nothing about it. Named vitest
+  files check no types and skip the other tests of what you changed: after
+  touching `framework/frontend/**`, run
+  `composer run test:framework:frontend:check` and add every test file that
+  mounts the changed component to the named run
+  (`docs/agents/testing/selective.md`, "What a narrow frontend run still
+  owes").
 - Keep `tsc` / `vue-tsc` / `eslint` at zero warnings, and a TSDoc block that
   carries any `@param` lists **every** parameter (`warnings-and-ide.md`).
-- A docblock says what the code does today, whoever worded it: search the tree
-  before writing *every*, *only*, a count or a list of callers, and read the
-  branch before writing its condition (`docs/agents/rule-authoring.md`, "A
-  Sentence Is Checked Against Its Code").
+- A docblock, a `//` file header and any other comment that describes behavior
+  say what the code does today, whoever worded them: search the tree before
+  writing *every*, *only*, a count or a list of callers, and read the branch
+  before writing its condition (`docs/agents/rule-authoring.md`, "A Sentence
+  Is Checked Against Its Code").
 - One data field keeps the same words through every layer — only the case
   convention changes (`snake_case` in SQL and PHP, `camelCase` on the wire and in
   TypeScript); no synonym, predicate prefix, or grammatical change at a boundary

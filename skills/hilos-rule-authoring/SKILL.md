@@ -1,6 +1,6 @@
 ---
 name: hilos-rule-authoring
-description: Author and maintain Hilos agent rules, AI-facing docs, Codex skill wrappers, Cursor rules, and Claude adapters. Use when creating, restructuring, or extracting rules into docs/agents, updating agents.md navigation, or changing skills/hilos-* trigger/workflow wrappers. Use it too when a code change adds or edits even one sentence under docs/agents, describes there behavior another ticket will land, or clears a "not in the code yet" marker. Use it when writing or editing instructions, examples or checklists in a project README, enabling a feature, or changing how a project is installed, upgraded, run or checked.
+description: Author and maintain Hilos agent rules, AI-facing docs, Codex skill wrappers, Cursor rules, and Claude adapters. Use when creating, restructuring, or extracting rules into docs/agents, updating agents.md navigation, or changing skills/hilos-* trigger/workflow wrappers. Use it too when a code change adds or edits even one sentence under docs/agents, describes there behavior another ticket will land, or clears a "not in the code yet" marker. Use it when writing or editing instructions, examples or checklists in a project README or a guide under docs/new-project, enabling a feature, or changing how a project is installed, upgraded, run or checked.
 ---
 
 # Hilos Rule Authoring
@@ -45,8 +45,9 @@ skill wrappers. Start with `agents.md`, then read
     changes to those surfaces.
 11. When drafting a claim or example, use “A Sentence Is Checked Against Its
     Code” in `docs/agents/rule-authoring.md` for current and planned behavior.
-    Follow “Project READMEs” there when writing instructions or changing
-    what a project offers or how it runs. Before committing, recheck every
+    Follow “Project READMEs and guides” there when writing instructions, in
+    a README or in a guide under `docs/new-project/`, or changing what a
+    project offers or how it runs. Before committing, recheck every
     added or edited sentence and any affected instructions against the code,
     including wording from the task. Check future claims against the agreed
     contract as well.

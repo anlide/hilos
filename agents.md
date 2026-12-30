@@ -254,7 +254,8 @@ wrappers, and rule-authoring integration.
 
 Read [rule-authoring.md](docs/agents/rule-authoring.md) before adding or editing
 any sentence under `docs/agents/`, in a code change as much as in a docs change.
-For setup, upgrade, operating or acceptance instructions in a project README,
+For setup, upgrade, operating or acceptance instructions in a project README
+or a guide under `docs/new-project/`,
 read [A Sentence Is Checked Against Its Code](docs/agents/rule-authoring.md#a-sentence-is-checked-against-its-code).
 
 ---
@@ -310,7 +311,7 @@ rule — still goes back to the interview.
 8. DB/RT `actions` are write APIs; put read-only helpers on collections, items, objects, or typed read APIs
 9. If a DB/RT item key is known, update/delete that one item through `Hilos::$db/$rt->collection[$key]->actions`, not through collection actions that accept the key
 10. A page subscription answers in **one** `page_response` with everything that page needs for its first render — no second action, companion signal, or standalone catalog request to draw it; assemble it in that page's `buildPagePayload()` / `onSubscribe()` (see [signals/subscriptions.md](docs/agents/signals/subscriptions.md))
-11. When a change affects what a project offers or how it runs, update the affected lists and instructions in its README in the same commit. Under `docs/agents/`, describe what the code does today and mark behavior another leaf will land with `(not in the code yet — HIL-<n>)` at the end of the sentence. When you land marked behavior, grep `docs/` for your `HIL-<n>` key, correct the sentence against your code and clear its marker in the same commit (see [rule-authoring.md](docs/agents/rule-authoring.md#a-sentence-is-checked-against-its-code))
+11. When a change affects what a project offers or how it runs, update the affected lists and instructions in its README and in the guides under `docs/new-project/` in the same commit. A change that makes an existing sentence false — under `docs/`, in a comment (migration SQL excepted) or an `.env.example` — corrects it in the same commit: search by the previous outcome and by a neighboring entry, not only by the old name. Under `docs/agents/`, describe what the code does today and mark behavior another leaf will land with `(not in the code yet — HIL-<n>)` at the end of the sentence. When you land marked behavior, grep `docs/` for your `HIL-<n>` key, correct the sentence against your code and clear its marker in the same commit (see [rule-authoring.md](docs/agents/rule-authoring.md#a-sentence-is-checked-against-its-code))
 12. Outside tests, do not use or propose ORM forget for approval; use it only when the owner explicitly asks. This covers CLI, direct API, and indirect use; see [Forgetting loaded ORM state](docs/agents/testing/orm-forgetting.md#forgetting-loaded-orm-state).
 13. The tree and its history are public. A machine name, a host's directory, a private pipeline or a link into a private note that came with the task never enters a tracked file or a commit message; keep the meaning in a public shape (see [public-repository-hygiene.md](docs/agents/public-repository-hygiene.md))
 14. Until the owner declares a production installation, no data an earlier version of the code wrote is owed compatibility: write no reader, conversion or bridge for an old format, and do not stop to ask. What every change still owes, and where production is declared: [orm/migrations.md](docs/agents/orm/migrations.md#whose-data-is-owed-compatibility)
