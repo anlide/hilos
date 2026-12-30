@@ -8,9 +8,6 @@ use Hilos\Cluster\ClusterNode;
 use Hilos\Cluster\ClusterRegistry;
 use Hilos\Cluster\Exception\ClusterConfigurationException;
 use Hilos\Cluster\Exception\ClusterDisabledException;
-use Hilos\Cluster\Placement\NodeCapacities;
-use Hilos\Cluster\Placement\NodePlacementReading;
-use Hilos\Cluster\Placement\ResourceProfile;
 use Hilos\Environment\Exception\EnvException;
 use Hilos\Hilos;
 
@@ -33,9 +30,6 @@ use Hilos\Hilos;
  */
 final class NodeAdmissionControl
 {
-    /** @var float Slots a node declares at least when it has room for one placed agent */
-    private const float MIN_SLOTS = 1.0;
-
     /** @var array<string, string> Start each node was last accepted with here, keyed by node id */
     private array $admittedStarts = [];
 
@@ -98,25 +92,8 @@ final class NodeAdmissionControl
         $this->admittedStarts[$nodeId] = $node->start;
 
         return $this->outcome(
-            $nodeId, $node, $result, acceptedStart: $node->start, workReadiness: self::workReadiness($registry, $node),
+            $nodeId, $node, $result, acceptedStart: $node->start, workReadiness: NodeWorkReadiness::of($registry, $nodeId),
         );
-    }
-
-    /**
-     * @param ClusterRegistry $registry Registry of this leader
-     * @param ClusterNode $node Record of the accepted node
-     * @return NodeWorkReadiness Whether the node can take placed work now
-     */
-    private static function workReadiness(ClusterRegistry $registry, ClusterNode $node): NodeWorkReadiness
-    {
-        return match ($registry->placementReading($node->nodeId)) {
-            NodePlacementReading::Unknown => NodeWorkReadiness::WaitingPlacementMode,
-            NodePlacementReading::Blocked => NodeWorkReadiness::PlacementBlocked,
-            NodePlacementReading::Open =>
-                NodeCapacities::fromTags($node->capabilities)->capacity(ResourceProfile::RESOURCE_SLOTS) >= self::MIN_SLOTS
-                    ? NodeWorkReadiness::Ready
-                    : NodeWorkReadiness::NoDeclaredCapacity,
-        };
     }
 
     /**

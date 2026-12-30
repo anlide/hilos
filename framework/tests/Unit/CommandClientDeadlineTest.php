@@ -16,12 +16,17 @@ use Hilos\Cluster\NodeRole;
 use Hilos\Cluster\NullLeadershipObserver;
 use Hilos\Cluster\Peer\DTO\PeerCommandReplyDTO;
 use Hilos\Cluster\Peer\DTO\PeerDTO;
+use Hilos\Cluster\Peer\DTO\PeerNodeDrainDTO;
+use Hilos\Cluster\Peer\DTO\PeerNodeDrainStatusDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlacementModeDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlacementModeStatusDTO;
 use Hilos\Cluster\Peer\DTO\PeerSignalDTO;
 use Hilos\Cluster\Peer\PeerServer;
 use Hilos\Cluster\Peer\Request\PeerRequestOutcome;
 use Hilos\Cluster\Peer\Topic\MembershipLeadership;
+use Hilos\Cluster\Placement\NodeDrainControl;
+use Hilos\Cluster\Placement\NodeDrainMesh;
+use Hilos\Cluster\Placement\NodeDrainState;
 use Hilos\Cluster\Placement\NodePlacementMode;
 use Hilos\Cluster\Placement\NodePlacementModeControl;
 use Hilos\Cluster\Placement\NodePlacementModeMesh;
@@ -521,6 +526,131 @@ final class CommandClientDeadlineTest extends TestCase
         });
     }
 
+    /** A drain in progress is given up only once the operator repeats the command with consent. */
+    public function testSynchronousUncordonHoldsBeforeTheOutcomeAndCancelsADrainOnlyWithConsent(): void
+    {
+        putenv('APP_ENV=production');
+        [$client, , $console] = $this->client();
+        $mesh = $this->createMock(NodePlacementModeMesh::class);
+        $mesh->expects(self::once())->method('applyPlacementModeOrder')->willReturnCallback(
+            static function (PeerPlacementModeDTO $order, Closure $complete): void {
+                Hilos::$cluster->registry()->notePlacementMode('a', $order->mode, $order->revision, 3.0);
+                $complete(new PeerRequestOutcome(DeliveryOutcome::Done, reply: new PeerPlacementModeStatusDTO($order->mode, $order->revision)));
+            },
+        );
+        $drains = $this->createMock(NodeDrainMesh::class);
+        $drains->method('drainStart')->willReturn('run');
+        $drains->expects(self::exactly(2))->method('requestDrain')->willReturnCallback(
+            function (string $nodeId, PeerNodeDrainDTO $request, Closure $reply) use ($client): void {
+                self::assertNotNull($this->deadline($client));
+                self::assertSame($this->deadline($client), $this->timer($client)->getDeadline());
+                $reply(new PeerRequestOutcome(DeliveryOutcome::Done, reply: new PeerNodeDrainStatusDTO('run', $request->revision, 1, 'in_progress')));
+            },
+        );
+        $this->withCordonLeader($mesh, function () use ($client, $console): void {
+            Hilos::$cluster->registry()->recordPeer(NodeIdentity::of('a', 'a', NodeRole::Master, []), 1.0, 'run');
+            Hilos::$cluster->registry()->notePlacementMode('a', NodePlacementMode::Blocked, 7, 2.0);
+            $this->send($console, new CommandRequestDTO('first', CliCommands::CLUSTER_UNCORDON, [CommandConstants::FIELD_NODE_ID => 'a']));
+            $this->send($console, new CommandRequestDTO('second', CliCommands::CLUSTER_UNCORDON,
+                [CommandConstants::FIELD_NODE_ID => 'a', 'cancelDrain' => true]));
+            $this->send($console, new CommandRequestDTO('ping', CommandConstants::COMMAND_PING));
+            $this->poll();
+            self::assertEquals([
+                CommandReplyDTO::error('first', 'Node a: drain_active (drain in_progress, placement blocked, revision 7).'
+                    . ' To cancel the drain and reopen the node, repeat with --cancel-drain'),
+                CommandReplyDTO::ok('second', ['nodeId' => 'a', 'result' => 'applied', 'mode' => 'open', 'revision' => 8, 'confirmed' => true,
+                    'drain' => 'in_progress', 'workReadiness' => 'no_declared_capacity', 'browserEntrance' => null]),
+                CommandReplyDTO::ok('ping'),
+            ], $this->replies($console));
+            self::assertNull($this->deadline($client));
+            self::assertNull($this->timer($client)->getDeadline());
+            self::assertNull(Hilos::$sr->getNextQueuedSignal());
+        }, $drains);
+    }
+
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function testLateUncordonCannotAnswerAReusedCorrelationAfterExpiryOrDisconnect(bool $timeout): void
+    {
+        [$first, $server, $firstConsole] = $this->client();
+        [$second, , $secondConsole] = $this->client($server);
+        $mesh = $this->createMock(NodePlacementModeMesh::class);
+        $pending = [];
+        $mesh->expects(self::exactly(2))->method('orderPlacementMode')->willReturnCallback(
+            static function (string $nodeId, PeerPlacementModeDTO $order, Closure $complete) use (&$pending): void {
+                $pending[$nodeId] = $complete;
+            },
+        );
+        $drains = $this->createStub(NodeDrainMesh::class);
+        $drains->method('drainStart')->willReturn('run');
+        $drains->method('requestDrain')->willReturnCallback(
+            static function (string $nodeId, PeerNodeDrainDTO $request, Closure $reply): void {
+                $reply(new PeerRequestOutcome(DeliveryOutcome::Done, reply: new PeerNodeDrainStatusDTO('run', $request->revision, 0, 'none')));
+            },
+        );
+        $this->withCordonLeader($mesh, function () use ($first, $firstConsole, $second, $secondConsole, $timeout, &$pending): void {
+            foreach (['s', 't'] as $nodeId) {
+                Hilos::$cluster->registry()->recordPeer(NodeIdentity::of($nodeId, $nodeId, NodeRole::Slave, []), 1.0, 'run');
+                Hilos::$cluster->registry()->notePlacementMode($nodeId, NodePlacementMode::Blocked, 1, 2.0);
+            }
+            $this->send($firstConsole, new CommandRequestDTO('retry', CliCommands::CLUSTER_UNCORDON, [CommandConstants::FIELD_NODE_ID => 's']));
+            $this->poll();
+            self::assertArrayHasKey('s', $pending);
+            self::assertSame([], $this->replies($firstConsole));
+            if ($timeout) {
+                $this->makeDue($first);
+                $this->poll();
+                self::assertEquals([CommandReplyDTO::ok('retry', [
+                    'nodeId' => 's', 'result' => 'unknown', 'mode' => null, 'revision' => null, 'confirmed' => false,
+                    'drain' => null, 'workReadiness' => null, 'browserEntrance' => null,
+                ])], $this->replies($firstConsole));
+            } else {
+                $socket = $first->getSocket();
+                $this->sockets = array_filter($this->sockets, static fn (Socket $entry): bool => $entry !== $socket);
+                $first->close();
+            }
+            self::assertNull($this->deadline($first));
+
+            $this->send($secondConsole, new CommandRequestDTO('retry', CliCommands::CLUSTER_UNCORDON, [CommandConstants::FIELD_NODE_ID => 't']));
+            $this->poll();
+            self::assertArrayHasKey('t', $pending);
+            $pending['s'](new PeerRequestOutcome(DeliveryOutcome::Done, reply: new PeerPlacementModeStatusDTO(NodePlacementMode::Open, 2)));
+            $this->poll();
+            self::assertSame([], $this->replies($firstConsole));
+            self::assertSame([], $this->replies($secondConsole));
+            self::assertNotNull($this->deadline($second));
+
+            $pending['t'](new PeerRequestOutcome(DeliveryOutcome::Refused));
+            $this->poll();
+            self::assertEquals([
+                CommandReplyDTO::error('retry', 'Node t: node_refused (placement blocked, revision 1)'),
+            ], $this->replies($secondConsole));
+            self::assertNull($this->deadline($second));
+        }, $drains);
+    }
+
+    /** Neither record can be addressed: the start of 's' is not known, and 't' states less than it once did. */
+    public function testUncordonOfANodeWithAnUnreadDrainNamesOnlyAConfirmedMode(): void
+    {
+        [, , $console] = $this->client();
+        $mesh = $this->createMock(NodePlacementModeMesh::class);
+        $mesh->expects(self::never())->method('orderPlacementMode');
+        $this->withCordonLeader($mesh, function () use ($console): void {
+            Hilos::$cluster->registry()->notePlacementMode('s', NodePlacementMode::Blocked, 2, 2.0);
+            Hilos::$cluster->registry()->notePlacementMode('t', NodePlacementMode::Blocked, 2, 2.0);
+            Hilos::$cluster->registry()->notePlacementMode('t', NodePlacementMode::Blocked, 1, 3.0);
+            foreach (['s', 't'] as $nodeId) {
+                $this->send($console, new CommandRequestDTO($nodeId, CliCommands::CLUSTER_UNCORDON, [CommandConstants::FIELD_NODE_ID => $nodeId]));
+            }
+            $this->poll();
+            $wayOn = '. To cancel the drain and reopen the node, repeat with --cancel-drain';
+            self::assertEquals([
+                CommandReplyDTO::error('s', 'Node s: drain_unconfirmed (placement blocked, revision 2)' . $wayOn),
+                CommandReplyDTO::error('t', 'Node t: drain_unconfirmed' . $wayOn),
+            ], $this->replies($console));
+        }, $this->createStub(NodeDrainMesh::class));
+    }
+
     public function testCordonReportsUnknownWhenTheTargetCompletesWithoutItsPlacementStatus(): void
     {
         [$client, , $console] = $this->client();
@@ -616,6 +746,23 @@ final class CommandClientDeadlineTest extends TestCase
             CommandReplyDTO::error('cordon', 'Node id is missing or invalid (invalid_node_id)'),
             CommandReplyDTO::ok('ping'),
         ], $this->replies($console));
+        self::assertNull(Hilos::$sr->getNextQueuedSignal());
+    }
+
+    /**
+     * @param array<string, mixed> $payload Arguments of the command
+     * @param string $refusal Expected reason
+     */
+    #[TestWith([['nodeId' => 's', 'cancelDrain' => 'true'], 'Consent to cancel a drain must be true or false (invalid_cancel_drain)'])]
+    #[TestWith([['nodeId' => 's', 'cancelDrain' => null], 'Consent to cancel a drain must be true or false (invalid_cancel_drain)'])]
+    #[TestWith([['cancelDrain' => true], 'Node id is missing or invalid (invalid_node_id)'])]
+    public function testUncordonRefusesAMalformedPayloadBeforeTheLeader(array $payload, string $refusal): void
+    {
+        [, , $console] = $this->client();
+        $this->send($console, new CommandRequestDTO('uncordon', CliCommands::CLUSTER_UNCORDON, $payload));
+        $this->send($console, new CommandRequestDTO('ping', CommandConstants::COMMAND_PING));
+        $this->poll();
+        self::assertEquals([CommandReplyDTO::error('uncordon', $refusal), CommandReplyDTO::ok('ping')], $this->replies($console));
         self::assertNull(Hilos::$sr->getNextQueuedSignal());
     }
 
@@ -752,14 +899,15 @@ final class CommandClientDeadlineTest extends TestCase
 
     /** @param NodePlacementModeMesh $mesh Destination of the leader's placement mode orders
      * @param Closure(): void $exercise Socket test in the leader's process context
+     * @param ?NodeDrainMesh $drains Route to the drain records, for the tests that lift a block
      */
-    private function withCordonLeader(NodePlacementModeMesh $mesh, Closure $exercise): void
+    private function withCordonLeader(NodePlacementModeMesh $mesh, Closure $exercise, ?NodeDrainMesh $drains = null): void
     {
         $network = new ScriptedPeerNetwork();
         try {
             $network->addNode('a', router: Hilos::$sr);
             $server = $network->server('a');
-            $network->within('a', static function () use ($server, $mesh, $exercise): void {
+            $network->within('a', static function () use ($server, $mesh, $exercise, $drains): void {
                 $cluster = Hilos::$cluster;
                 $coordinator = new ClusterCoordinator(new ClusterConsensusConfig('a', ['a'], 1, 1000, 1000, 100), $server,
                     new NullLeadershipObserver());
@@ -774,6 +922,9 @@ final class CommandClientDeadlineTest extends TestCase
                 }
                 $control = new NodePlacementModeControl('a', $mesh);
                 $cluster->registerLeaderCommands(new ClusterLeaderCommands($cluster, 'a', $server, $control));
+                if ($drains !== null) {
+                    $cluster->registerNodeDrainControl(new NodeDrainControl('a', $control, $drains, new NodeDrainState('a', [])));
+                }
                 $exercise();
             });
         } finally {

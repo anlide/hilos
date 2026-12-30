@@ -429,6 +429,80 @@ final class PlacementBlockNetworkTest extends TestCase
         self::assertSame($orders, $this->placementOrders());
     }
 
+    public function testUncordonThroughAnotherNodeStartsTheWaitingWorkAndTheRunningWorkStays(): void
+    {
+        $pipe = $this->cordonNetwork();
+        self::assertSame('s', $this->place('a', '1'));
+        $this->change('a', NodePlacementMode::Blocked);
+        self::assertSame('t', $this->place('a', '2'));
+        $this->change('a', NodePlacementMode::Blocked, 't');
+        $running = [$this->record('a', '1'), $this->record('a', '2')];
+        self::assertNull($this->place('a', '9'));
+
+        $answers = $this->sendUncordon('t', ' s ');
+        self::assertSame([], $answers());
+        $this->network->run();
+        $requests = array_values(array_filter($pipe->deliveredFrames('t'),
+            static fn (string $line): bool => ScriptedPeerTransport::frameType($line) === PeerLeaderCommandDTO::MESSAGE_TYPE));
+        self::assertCount(1, $requests);
+        self::assertFalse(json_decode($requests[0], true, flags: JSON_THROW_ON_ERROR)['cancelDrain'], 'No consent unless the operator gave it');
+        self::assertUncordoned($answers(), 2);
+        self::assertSame(NodePlacementReading::Blocked, $this->reading('a', 't'), 'Only the named node is reopened');
+
+        $this->pass('a');
+        $this->assertRuns('a', '9', 's');
+        self::assertSame(['placement_open'], $this->retries('a', '9'));
+        self::assertSame($running, [$this->record('a', '1'), $this->record('a', '2')]);
+        self::assertSame([], $this->executors['s']->revoked);
+        self::assertSame([], $this->executors['t']->revoked);
+    }
+
+    public function testARepeatedUncordonKeepsTheRevisionAndOrdersNothing(): void
+    {
+        $this->cordonNetwork();
+        $this->change('a', NodePlacementMode::Blocked);
+        $first = $this->sendUncordon('t', 's');
+        $this->network->run();
+        $reply = self::assertUncordoned($first(), 2);
+        $orders = $this->placementOrders();
+        self::assertCount(2, $orders);
+
+        foreach (['t', 's'] as $origin) {
+            $repeat = $this->sendUncordon($origin, 's');
+            $this->network->run();
+            self::assertEquals([$reply], $repeat());
+        }
+        self::assertSame($orders, $this->placementOrders());
+    }
+
+    public function testUncordonWithALostConfirmationIsUnknownUntilARepeatConfirmsIt(): void
+    {
+        $pipe = $this->cordonNetwork();
+        $this->change('a', NodePlacementMode::Blocked);
+        $pipe->hold('a');
+        $answers = $this->sendUncordon('t', 's');
+        $this->network->run();
+        self::assertSame(NodePlacementReading::Open, $this->reading('a', 's'));
+        self::assertSame([], $answers());
+
+        $pipe->cut();
+        $this->network->run();
+        $this->network->outlast('t', 'a');
+        $this->network->run();
+        self::assertEquals([CommandReplyDTO::ok('uncordon', [
+            'nodeId' => 's', 'result' => 'unknown', 'mode' => null, 'revision' => null, 'confirmed' => false,
+            'drain' => null, 'workReadiness' => null, 'browserEntrance' => null,
+        ])], $answers());
+        $orders = $this->placementOrders();
+        self::assertCount(2, $orders);
+        $this->network->link('t', 'a');
+        $this->network->run();
+        $repeat = $this->sendUncordon('t', 's');
+        $this->network->run();
+        self::assertUncordoned($repeat(), 2);
+        self::assertSame($orders, $this->placementOrders());
+    }
+
     public function testAnAuthorityLostBeforeCordonAdmissionIsReportedAsNotLeader(): void
     {
         $pipe = $this->cordonNetwork();
@@ -901,10 +975,34 @@ final class PlacementBlockNetworkTest extends TestCase
 
     /**
      * @param string $origin Node accepting the command socket
+     * @param string $nodeId Target as entered by the operator, who gives no consent to end a drain
+     * @return Closure(): list<CommandReplyDTO> Reads the available replies from that socket
+     */
+    private function sendUncordon(string $origin, string $nodeId): Closure
+    {
+        [$client, $replies] = $this->openCommand($origin,
+            new CommandRequestDTO('uncordon', CliCommands::CLUSTER_UNCORDON, [CommandConstants::FIELD_NODE_ID => $nodeId]));
+        $this->network->within($origin, $client->read(...));
+        return $replies;
+    }
+
+    /**
+     * @param string $origin Node accepting the command socket
      * @param string $nodeId Target as entered by the operator
      * @return array{CommandClient, Closure(): list<CommandReplyDTO>} Receiving client and its console reader
      */
     private function openCordon(string $origin, string $nodeId): array
+    {
+        return $this->openCommand($origin,
+            new CommandRequestDTO('cordon', CliCommands::CLUSTER_CORDON, [CommandConstants::FIELD_NODE_ID => $nodeId]));
+    }
+
+    /**
+     * @param string $origin Node accepting the command socket
+     * @param CommandRequestDTO $request Command written to that socket
+     * @return array{CommandClient, Closure(): list<CommandReplyDTO>} Receiving client and its console reader
+     */
+    private function openCommand(string $origin, CommandRequestDTO $request): array
     {
         $pair = [];
         self::assertTrue(socket_create_pair(AF_UNIX, SOCK_STREAM, 0, $pair));
@@ -913,7 +1011,6 @@ final class PlacementBlockNetworkTest extends TestCase
         self::assertTrue(socket_set_nonblock($console));
         $client = new CommandClient($socket, new CommandServer('127.0.0.1', 0));
         $this->consoles[] = [$client, $console];
-        $request = new CommandRequestDTO('cordon', CliCommands::CLUSTER_CORDON, [CommandConstants::FIELD_NODE_ID => $nodeId]);
         $line = $request->toJson() . "\n";
         self::assertSame(strlen($line), socket_write($console, $line));
 
@@ -949,6 +1046,20 @@ final class PlacementBlockNetworkTest extends TestCase
             'revision' => $revision,
             'confirmed' => $confirmed,
         ]), $replies[0]);
+        return $replies[0];
+    }
+
+    /**
+     * @param list<CommandReplyDTO> $replies Replies read from the originating console
+     * @param int $revision Revision under which node 's' confirms that it is open
+     * @return CommandReplyDTO The sole reply, for comparison with a repeat
+     */
+    private static function assertUncordoned(array $replies, int $revision): CommandReplyDTO
+    {
+        self::assertEquals([CommandReplyDTO::ok('uncordon', [
+            'nodeId' => 's', 'result' => 'applied', 'mode' => 'open', 'revision' => $revision, 'confirmed' => true,
+            'drain' => 'none', 'workReadiness' => 'ready', 'browserEntrance' => null,
+        ])], $replies);
         return $replies[0];
     }
 

@@ -37,6 +37,7 @@ use Hilos\Core\CLI\Commands\ChangeLogTestForgetCommand;
 use Hilos\Core\CLI\Commands\ClusterCordonCommand;
 use Hilos\Core\CLI\Commands\ClusterJoinCommand;
 use Hilos\Core\CLI\Commands\ClusterReloadCommand;
+use Hilos\Core\CLI\Commands\ClusterUncordonCommand;
 use Hilos\Core\CLI\Commands\ClusterTestAgentCancelCommand;
 use Hilos\Core\CLI\Commands\ClusterTestAgentPlaceCommand;
 use Hilos\Core\CLI\Commands\ClusterTestClientAttachCommand;
@@ -234,6 +235,7 @@ class CliManager
         $this->commands[CliCommands::DAEMON_PING] = new PingCommand();
         $this->commands[CliCommands::AGENT_RESTART] = new AgentRestartCommand();
         $this->commands[CliCommands::CLUSTER_CORDON] = new ClusterCordonCommand();
+        $this->commands[CliCommands::CLUSTER_UNCORDON] = new ClusterUncordonCommand();
         $this->commands[CliCommands::CLUSTER_JOIN] = new ClusterJoinCommand();
         $this->commands[CliCommands::CLUSTER_NODES] = new ClusterNodesCommand();
         $this->commands[CliCommands::CLUSTER_RELOAD] = new ClusterReloadCommand();
@@ -661,9 +663,12 @@ class CliManager
         }
 
         // Parse remaining arguments
+        $cancelDrainValuePrefix = self::OPTION_PREFIX . ClusterUncordonCommand::CANCEL_DRAIN_OPTION . '=';
         foreach ($args as $arg) {
             if ($arg === self::HELP_SHORT_FLAG) {
                 $this->helpRequested = true;
+            } elseif ($this->command === CliCommands::CLUSTER_UNCORDON && str_starts_with($arg, $cancelDrainValuePrefix)) {
+                $this->acceptOption(ClusterUncordonCommand::CANCEL_DRAIN_OPTION, substr($arg, strlen($cancelDrainValuePrefix)));
             } elseif (preg_match('/^' . preg_quote(self::OPTION_PREFIX) . '([^=]+)=(.+)$/', $arg, $matches)) {
                 // Option with value: --key=value. Help is consumed and not stored.
                 $this->acceptOption($matches[1], $matches[2]);
@@ -678,7 +683,8 @@ class CliManager
     }
 
     /**
-     * Records one long option, or the help flag when the name is help.
+     * Records one long option or the help flag.
+     * A bare uncordon consent flag preserves an earlier value for the command to reject.
      *
      * @param string $name Option name without the leading dashes
      * @param mixed $value True for a bare flag, or the text after `=`
@@ -687,6 +693,11 @@ class CliManager
     {
         if ($name === self::HELP_OPTION) {
             $this->helpRequested = true;
+            return;
+        }
+
+        if ($this->command === CliCommands::CLUSTER_UNCORDON && $name === ClusterUncordonCommand::CANCEL_DRAIN_OPTION && $value === true) {
+            $this->options[$name] ??= $value;
             return;
         }
 

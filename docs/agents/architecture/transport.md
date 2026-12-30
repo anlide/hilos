@@ -543,7 +543,7 @@ its session.
 
 **Protocol version.** Both `peer_hello` and `peer_welcome` carry
 `protocolVersion`. The receiver requires exact equality with
-`PeerProtocol::VERSION` (currently `67`) before activating the link. Version 47
+`PeerProtocol::VERSION` (currently `68`) before activating the link. Version 47
 introduced the two placement topics and their repair frame. Version 48 added
 the receiver-side after-write mark on marked control. Version 49 made protected-mode enable and
 disable numbered requests, with ready nested in the enable outcome; enable can
@@ -581,7 +581,10 @@ can refuse admission with `drain_mismatch`. Version 66 retains the drain exchang
 and requires a host to confirm its worker order with the leader using
 `peer_visit_claim` before installing the visit writer. Version 67 adds the
 required, nullable `browserEntrance` part to the membership picture and the
-`browser_entrance` kind to its changes.
+`browser_entrance` kind to its changes. Version 68 adds the uncordon variant
+to `peer_leader_command` and `peer_leader_command_result`, including the
+request's explicit consent to cancel a drain and the reply's drain and readiness
+fields. Nodes on versions 67 and 68 refuse each other's handshake.
 Upgrade all nodes in the cluster together to the same protocol version.
 
 **Exact page release.** The receiving master remembers the opening
@@ -1202,8 +1205,8 @@ On the peer channel, the request carries `requestId` and `deadlineAtMs`.
 The recipient sends `peer_request_outcome` with the same `requestId`. The
 `peer_place_agent`, `peer_stop_agent`, `peer_agent_restart`,
 `peer_placement_mode`, `peer_visit_claim`, `peer_node_drain` and
-`peer_leader_command` frames are numbered requests with a deadline. The cordon
-and join variants of `peer_leader_command` use the same request envelope. A
+`peer_leader_command` frames are numbered requests with a deadline. Cordon,
+uncordon and join use this same `peer_leader_command` envelope. A
 `peer_place_agent` `done` carries the initial `started` or `failed` status for
 that exact order. The order that returns the agent of a failed planned move to
 its source names in `restores` the order that node stopped; any other order
@@ -1283,19 +1286,35 @@ allow one read attempt from the start under the same key. An uncertain
 `begin`, `put` or `finish` is resolved by reading the same source record
 before deciding whether any further action is warranted.
 
-The `peer_leader_command` payload carries `command` (`cluster:cordon` or
-`cluster:join`), a nonempty `nodeId` and a nonnegative integer `authorityTerm`.
+The `peer_leader_command` payload carries `command` (`cluster:cordon`,
+`cluster:uncordon` or `cluster:join`), a nonempty `nodeId` and a nonnegative
+integer `authorityTerm`. Uncordon also requires boolean `cancelDrain`, even when
+false. Cordon and join omit the field.
 Its typed reply, `peer_leader_command_result`, belongs only in the `reply` of a
 `done` outcome. The session and `requestId` identify the pending request.
-The reply must echo the command, case-sensitive node id and term exactly.
+The reply must echo the command, case-sensitive node id, term and, for uncordon,
+`cancelDrain` exactly.
 Each variant requires all its fields, including those whose value is `null`.
 
 For **cordon**, `result` is `applied`, `refused` or `unknown`. A `refused`
 result carries one of `not_leader`, `no_quorum`, `unknown_node`,
 `mode_unconfirmed`, `busy` or `node_refused` in `refusal`. Other results carry
-`null` there. Only cordon carries the leader's placement view as `mode`
+`null` there. The placement view is `mode`
 (`open`, `blocked` or `null`), `revision` (a nonnegative integer or `null`) and
 the boolean `confirmed`. Confirmation requires both mode and revision.
+
+For **uncordon**, `result`, `refusal`, `mode`, `revision` and `confirmed`
+follow the placement shape above. It adds `drain_active` for an unfinished
+drain with `cancelDrain: false` and `drain_unconfirmed` for an unread record
+with `cancelDrain: false`. Three additional fields are required.
+
+- `drain` is the status before the order (`none`, `in_progress`, `partial`,
+  `complete` or `null` when unread). An already open node gives `none`.
+  An applied result with an unread drain requires `cancelDrain: true`.
+- `workReadiness` is `ready`, `waiting_placement_mode`, `placement_blocked`
+  or `no_declared_capacity` for an applied result and `null` otherwise.
+- `browserEntrance` is the leader's view for an applied result (`starting`,
+  `open`, `leaving`, `closed` or `null`), and `null` for other results.
 
 For **join**, the reply includes the leader's boolean `hasVote` for every
 result. The node's `name` and `role` (`master` or `slave`) travel together.
@@ -1310,11 +1329,12 @@ Both are `null` when the answer has no node record.
   answer requires the leader's reason in `refusalDetail`. In every other
   case `refusalDetail` is `null`.
 
-The entry node binds either command to the selected leader, term and exact
+The entry node binds the command to the selected leader, term and exact
 node session. The leader checks the wire deadline and its authority in that
 term before entering the decision. It answers on the original session.
-Cordon can wait for a placement mode order without occupying the placement
-order group. Join calls `NodeAdmissionControl::admit()` once and answers
+Cordon and uncordon can wait for a placement mode order without occupying the
+placement order group. Uncordon can first wait for the drain record. Join calls
+`NodeAdmissionControl::admit()` once and answers
 inline, including when the handshake is still pending. It sends no order to
 the target. A replacement writer in the same session carries the same request.
 
@@ -2559,8 +2579,8 @@ The ordinary session ACK covers the numbered position.
 | `peer_placement_mode_status` | only the typed reply to `peer_placement_mode` inside `peer_request_outcome` | `request` reply, carried by reliable `peer_request_outcome` | `control` | no | `placement` | today |
 | `peer_node_drain` | numbered request with a deadline to read, begin, update or finish the receiving process's drain at a specific block revision | `request` | `control` | yes | `placement` | today |
 | `peer_node_drain_status` | typed reply to `peer_node_drain` inside a `done` outcome | `request` reply, carried by reliable `peer_request_outcome` | `control` | no | `placement` | today |
-| `peer_leader_command` | numbered cordon or join request addressed to the leader for a specific term | `request` | `control` | no | `placement` | today |
-| `peer_leader_command_result` | placement or admission result inside a `done` outcome for `peer_leader_command` | `request` reply, carried by reliable `peer_request_outcome` | `control` | no | `placement` | today |
+| `peer_leader_command` | numbered cordon, uncordon or join request addressed to the leader for a specific term | `request` | `control` | no | `placement` | today |
+| `peer_leader_command_result` | placement result (with drain and readiness for uncordon) or admission result inside a `done` outcome for `peer_leader_command` | `request` reply, carried by reliable `peer_request_outcome` | `control` | no | `placement` | today |
 | **Signals, replies, connections and uploads** | | | | | | |
 | `peer_signal` | a confirmed agent signal returns its delivery outcome; an unconfirmed signal has no outcome. An unwritten position can refuse a waiting subscription, command or HTTP request. `actionPageDeliveryId` optionally correlates an action with its exact in-flight ordinary page attempt. A returned related attempt stops the action before admission; proven non-delivery can return `action_error` only with `actionRefusalAllowed: true` and the original browser session. Possible delivery without a result leaves the usual browser wait | of the signal: `request` when `confirmed`, `unguaranteed` when `unconfirmed` | `control` | yes | `agent` | today |
 | `peer_signal`, the portion of an upload | unacknowledged portions replay on a replacement link within the same session | `reliable`, inside the upload's stream | `data` | no | — | today |

@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Hilos\Core\CLI\Commands;
 
 use Hilos\API\AsyncCommandClient;
+use Hilos\Cluster\ClusterLeaderCommands;
 use Hilos\Constants\CliCommands;
 use Hilos\Constants\CommandChannelWindows;
 use Hilos\Constants\CommandConstants;
@@ -62,7 +63,7 @@ trait CommandChannelClientTrait
         $host = Hilos::$env[EnvConstants::HILOS_DAEMON_HOST]->string();
         $port = Hilos::$env[EnvConstants::COMMAND_PORT]->int();
         $join = $command === CliCommands::CLUSTER_JOIN;
-        $leaderCommand = $join || $command === CliCommands::CLUSTER_CORDON;
+        $leaderCommand = in_array($command, ClusterLeaderCommands::COMMANDS, true);
         if ($leaderCommand && !self::isCommandHost($host, checkDnsSize: $join)) {
             throw new EnvInvalidValueException('HILOS_DAEMON_HOST must contain a host name or IP address');
         }

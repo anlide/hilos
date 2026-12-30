@@ -8,6 +8,7 @@ use Hilos\Cluster\Admission\NodeAdmissionOutcome;
 use Hilos\Cluster\Admission\NodeAdmissionRefusal;
 use Hilos\Cluster\Admission\NodeAdmissionResult;
 use Hilos\Cluster\Admission\NodeWorkReadiness;
+use Hilos\Cluster\BrowserEntranceState;
 use Hilos\Cluster\Exception\PeerTransportException;
 use Hilos\Cluster\NodeRole;
 use Hilos\Cluster\Peer\DTO\PeerDTO;
@@ -22,6 +23,7 @@ use Hilos\Cluster\Placement\NodePlacementMode;
 use Hilos\Cluster\Placement\NodePlacementModeOutcome;
 use Hilos\Cluster\Placement\NodePlacementModeRefusal;
 use Hilos\Cluster\Placement\NodePlacementModeResult;
+use Hilos\Cluster\Placement\NodeUncordonOutcome;
 use Hilos\Constants\CliCommands;
 use Hilos\Socket\DeliveryClass;
 use Hilos\Socket\DeliveryOutcome;
@@ -58,6 +60,25 @@ final class PeerLeaderCommandDTOTest extends TestCase
             new PeerFrameDelivery(DeliveryClass::Request, PeerLane::Control, afterWrites: false, orderGroups: [PeerOrderGroup::Placement]),
             $command->frameDelivery(),
         );
+    }
+
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function testUncordonStatesItsConsentToEndADrain(bool $cancelDrain): void
+    {
+        $command = new PeerLeaderCommandDTO('Node-B', 7, CliCommands::CLUSTER_UNCORDON, $cancelDrain);
+        $line = new PeerRequestWire(17, 1_764_600_030_000)->line($command);
+
+        self::assertSame([
+            'type' => 'peer_leader_command',
+            'requestId' => 17,
+            'deadlineAtMs' => 1_764_600_030_000,
+            'command' => 'cluster:uncordon',
+            'nodeId' => 'Node-B',
+            'authorityTerm' => 7,
+            'cancelDrain' => $cancelDrain,
+        ], json_decode($line, true, flags: JSON_THROW_ON_ERROR));
+        self::assertEquals($command, PeerDTO::fromWire($line));
     }
 
     /**
@@ -162,6 +183,89 @@ final class PeerLeaderCommandDTOTest extends TestCase
     }
 
     /**
+     * @param bool $cancelDrain Consent stated by the request
+     * @param NodeUncordonOutcome $outcome Decision with what the leader holds of the node
+     * @param array<string, mixed> $resultFields Expected wire fields for that decision
+     */
+    #[DataProvider('uncordonResults')]
+    public function testUncordonResultRoundTripsWithTheConsentItAnswers(bool $cancelDrain, NodeUncordonOutcome $outcome, array $resultFields): void
+    {
+        $command = new PeerLeaderCommandDTO('Node-B', 7, CliCommands::CLUSTER_UNCORDON, $cancelDrain);
+        $wire = new PeerRequestOutcomeDTO(17, DeliveryOutcome::Done, reply: new PeerLeaderCommandResultDTO($command, $outcome))->toJson();
+
+        self::assertSame([
+            'type' => 'peer_leader_command_result',
+            'command' => 'cluster:uncordon',
+            'nodeId' => 'Node-B',
+            'authorityTerm' => 7,
+            'cancelDrain' => $cancelDrain,
+        ] + $resultFields, json_decode($wire, true, flags: JSON_THROW_ON_ERROR)[PeerRequestOutcomeDTO::FIELD_REPLY]);
+        $reply = PeerDTO::fromWire($wire)->reply;
+        self::assertInstanceOf(PeerLeaderCommandResultDTO::class, $reply);
+        self::assertEquals($outcome, $reply->outcome);
+        self::assertTrue($reply->matchesRequest($command));
+        self::assertFalse($reply->matchesRequest(new PeerLeaderCommandDTO('Node-B', 7, CliCommands::CLUSTER_UNCORDON, !$cancelDrain)));
+        self::assertFalse($reply->matchesRequest(new PeerLeaderCommandDTO('Node-B', 7)));
+    }
+
+    /** @return iterable<string, array{bool, NodeUncordonOutcome, array<string, mixed>}> Consent, decision and its exact fields */
+    public static function uncordonResults(): iterable
+    {
+        foreach ([
+            ['drain none, entrance open', false, 'none', true, 'ready', 'open'],
+            ['drain complete, entrance still closed', false, 'complete', true, 'no_declared_capacity', 'closed'],
+            ['drain in progress, browsers still leaving', true, 'in_progress', true, 'ready', 'leaving'],
+            ['drain partial, port on its way back', true, 'partial', true, 'ready', 'starting'],
+            ['record not read, mode not stated yet', true, null, false, 'waiting_placement_mode', null],
+            ['blocked again since', false, 'none', true, 'placement_blocked', null],
+        ] as [$case, $cancelDrain, $drain, $confirmed, $readiness, $entrance]) {
+            yield 'applied: ' . $case => [
+                $cancelDrain,
+                new NodeUncordonOutcome(
+                    new NodePlacementModeOutcome(NodePlacementModeResult::Applied, null, NodePlacementMode::Open, 4, $confirmed),
+                    $drain, NodeWorkReadiness::from($readiness), $entrance === null ? null : BrowserEntranceState::from($entrance),
+                ),
+                ['result' => 'applied', 'refusal' => null, 'mode' => 'open', 'revision' => 4, 'confirmed' => $confirmed,
+                    'drain' => $drain, 'workReadiness' => $readiness, 'browserEntrance' => $entrance],
+            ];
+        }
+        foreach ([
+            ['not_leader', false, null], ['no_quorum', false, 'none'], ['mode_unconfirmed', false, 'complete'], ['busy', false, null],
+            ['busy', true, 'in_progress'], ['node_refused', true, 'partial'], ['drain_active', false, 'in_progress'],
+            ['drain_active', false, 'partial'], ['drain_unconfirmed', false, null],
+        ] as [$refusal, $cancelDrain, $drain]) {
+            yield "refused: {$refusal}, drain " . ($drain ?? 'not read') => [
+                $cancelDrain,
+                new NodeUncordonOutcome(
+                    new NodePlacementModeOutcome(
+                        NodePlacementModeResult::Refused, NodePlacementModeRefusal::from($refusal), NodePlacementMode::Blocked, 3, true,
+                    ),
+                    $drain, null, null,
+                ),
+                ['result' => 'refused', 'refusal' => $refusal, 'mode' => 'blocked', 'revision' => 3, 'confirmed' => true,
+                    'drain' => $drain, 'workReadiness' => null, 'browserEntrance' => null],
+            ];
+        }
+        yield 'refused: no record of the node' => [
+            false,
+            new NodeUncordonOutcome(
+                new NodePlacementModeOutcome(NodePlacementModeResult::Refused, NodePlacementModeRefusal::UnknownNode, null, null, false),
+                null, null, null,
+            ),
+            ['result' => 'refused', 'refusal' => 'unknown_node', 'mode' => null, 'revision' => null, 'confirmed' => false,
+                'drain' => null, 'workReadiness' => null, 'browserEntrance' => null],
+        ];
+        foreach ([[false, null], [false, 'complete'], [true, 'in_progress']] as [$cancelDrain, $drain]) {
+            yield 'unknown, drain ' . ($drain ?? 'not read') => [
+                $cancelDrain,
+                new NodeUncordonOutcome(new NodePlacementModeOutcome(NodePlacementModeResult::Unknown, null, null, null, false), $drain, null, null),
+                ['result' => 'unknown', 'refusal' => null, 'mode' => null, 'revision' => null, 'confirmed' => false,
+                    'drain' => $drain, 'workReadiness' => null, 'browserEntrance' => null],
+            ];
+        }
+    }
+
+    /**
      * @param string $command Command associated with the request
      * @param NodePlacementModeOutcome|NodeAdmissionOutcome $outcome Decision for a different request
      */
@@ -205,6 +309,11 @@ final class PeerLeaderCommandDTOTest extends TestCase
     #[TestWith([['command' => 'cluster:join'], 'requestId'], 'join request number omitted')]
     #[TestWith([['command' => 'cluster:join'], 'authorityTerm'], 'join term omitted')]
     #[TestWith([['command' => 'cluster:join'], 'nodeId'], 'join target omitted')]
+    #[TestWith([['command' => 'cluster:uncordon']], 'uncordon without its consent field')]
+    #[TestWith([['command' => 'cluster:uncordon', 'cancelDrain' => null]], 'uncordon with an undecided consent')]
+    #[TestWith([['command' => 'cluster:uncordon', 'cancelDrain' => 1]], 'consent supplied as a number')]
+    #[TestWith([['cancelDrain' => false]], 'cordon with a consent field')]
+    #[TestWith([['command' => 'cluster:join', 'cancelDrain' => true]], 'join with a consent field')]
     #[TestWith([[], 'deadlineAtMs'], 'deadline omitted')]
     #[TestWith([[], 'requestId'], 'request number omitted')]
     #[TestWith([['deadlineAtMs' => 0]], 'zero deadline')]
@@ -320,6 +429,88 @@ final class PeerLeaderCommandDTOTest extends TestCase
         yield 'join with mode' => [['mode' => null] + $pending];
         yield 'join with revision' => [['revision' => 0] + $pending];
         yield 'join with confirmation' => [['confirmed' => false] + $pending];
+    }
+
+    /** @param array<string, mixed> $reply Uncordon reply with one key missing, foreign or malformed */
+    #[DataProvider('malformedUncordonReplies')]
+    public function testMalformedUncordonResultIsRejected(array $reply): void
+    {
+        $this->assertMalformedReply($reply);
+    }
+
+    /** @return iterable<string, array{array<string, mixed>}> One mistake in the keys of an uncordon reply */
+    public static function malformedUncordonReplies(): iterable
+    {
+        $applied = self::appliedUncordon();
+        foreach (array_keys($applied) as $field) {
+            $incomplete = $applied;
+            unset($incomplete[$field]);
+            yield 'missing ' . $field => [$incomplete];
+        }
+        yield 'join field' => [$applied + ['hasVote' => false]];
+        yield 'unknown drain status' => [['drain' => 'paused'] + $applied];
+        yield 'unknown readiness' => [['workReadiness' => 'waiting'] + $applied];
+        yield 'unknown entrance' => [['browserEntrance' => 'opened'] + $applied];
+        yield 'revision supplied as text' => [['revision' => '4'] + $applied];
+        yield 'negative revision' => [['revision' => -1] + $applied];
+        yield 'confirmation without mode' => [['mode' => null] + $applied];
+        yield 'refusal without a reason' => [['result' => 'refused', 'workReadiness' => null, 'browserEntrance' => null] + $applied];
+    }
+
+    /**
+     * @param array<string, mixed> $reply Reply whose fields cannot stand together
+     * @param string $reason Rule that the reply breaks
+     */
+    #[DataProvider('contradictoryReplies')]
+    public function testReplyThatContradictsItsConsentOrDecisionIsRejected(array $reply, string $reason): void
+    {
+        $this->expectExceptionMessage($reason);
+        $this->assertMalformedReply($reply);
+    }
+
+    /** @return iterable<string, array{array<string, mixed>, string}> Replies valid but for one contradiction */
+    public static function contradictoryReplies(): iterable
+    {
+        $applied = self::appliedUncordon();
+        $refused = ['result' => 'refused', 'refusal' => 'busy', 'mode' => 'blocked', 'revision' => 3,
+            'workReadiness' => null, 'browserEntrance' => null] + $applied;
+        $active = 'An unfinished drain refuses exactly the uncordon that has no consent to end it';
+        yield 'unfinished drain ended without consent' => [['drain' => 'in_progress'] + $applied, $active];
+        yield 'partial drain ended without consent' => [['drain' => 'partial'] + $applied, $active];
+        yield 'active drain refused despite consent' => [
+            ['refusal' => 'drain_active', 'drain' => 'in_progress', 'cancelDrain' => true] + $refused, $active,
+        ];
+        yield 'active drain that is complete' => [['refusal' => 'drain_active', 'drain' => 'complete'] + $refused, $active];
+        yield 'active drain that was not read' => [['refusal' => 'drain_active', 'drain' => null] + $refused, $active];
+        $unconfirmed = 'Only an unread drain refuses an uncordon as unconfirmed, and only without consent';
+        yield 'unconfirmed drain with a status' => [['refusal' => 'drain_unconfirmed'] + $refused, $unconfirmed];
+        yield 'unconfirmed drain refused despite consent' => [
+            ['refusal' => 'drain_unconfirmed', 'drain' => null, 'cancelDrain' => true] + $refused, $unconfirmed,
+        ];
+        yield 'unread drain ended without consent' => [
+            ['drain' => null] + $applied, 'An uncordon without consent is applied only after the drain was read',
+        ];
+        $facts = 'Work readiness and the browser entrance belong to an applied uncordon';
+        yield 'applied without readiness' => [['workReadiness' => null] + $applied, $facts];
+        yield 'refused with readiness' => [['workReadiness' => 'ready'] + $refused, $facts];
+        yield 'refused with an entrance' => [['browserEntrance' => 'open'] + $refused, $facts];
+        foreach (['drain_active', 'drain_unconfirmed'] as $refusal) {
+            yield 'cordon refused as ' . $refusal => [
+                ['type' => 'peer_leader_command_result', 'command' => 'cluster:cordon', 'nodeId' => 'Node-B', 'authorityTerm' => 7,
+                    'result' => 'refused', 'refusal' => $refusal, 'mode' => 'open', 'revision' => 3, 'confirmed' => true],
+                'Only an uncordon is refused because of a drain',
+            ];
+        }
+    }
+
+    /** @return array<string, mixed> Valid reply to an uncordon without consent */
+    private static function appliedUncordon(): array
+    {
+        return [
+            'type' => 'peer_leader_command_result', 'command' => 'cluster:uncordon', 'nodeId' => 'Node-B', 'authorityTerm' => 7,
+            'cancelDrain' => false, 'result' => 'applied', 'refusal' => null, 'mode' => 'open', 'revision' => 4, 'confirmed' => true,
+            'drain' => 'none', 'workReadiness' => 'ready', 'browserEntrance' => 'open',
+        ];
     }
 
     /** @param array<string, mixed> $reply Reply that must fail inside its real envelope */

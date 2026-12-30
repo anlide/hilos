@@ -51,6 +51,9 @@ final class CliCommands
     /** @var string Command: Block new placements on a cluster node */
     public const string CLUSTER_CORDON = 'cluster:cordon';
 
+    /** @var string Command: Allow new placements on a cluster node again */
+    public const string CLUSTER_UNCORDON = 'cluster:uncordon';
+
     /** @var string Command to admit the current run of a prepared cluster node */
     public const string CLUSTER_JOIN = 'cluster:join';
 

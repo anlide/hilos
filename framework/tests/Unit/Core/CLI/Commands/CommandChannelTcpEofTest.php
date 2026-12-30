@@ -13,6 +13,7 @@ use Hilos\Core\CLI\Commands\AnalyticsTestSessionlessRequestCommand;
 use Hilos\Core\CLI\Commands\AnalyticsTestSettingChangesCommand;
 use Hilos\Core\CLI\Commands\ClusterCordonCommand;
 use Hilos\Core\CLI\Commands\ClusterJoinCommand;
+use Hilos\Core\CLI\Commands\ClusterUncordonCommand;
 use Hilos\Core\CLI\Commands\CommandChannelFailure;
 use Hilos\Core\CLI\Commands\CommandChannelResult;
 use Hilos\Database\Settings\SettingsCatalogConstants;
@@ -38,6 +39,16 @@ final class CommandChannelTcpEofTest extends TestCase
         'revision' => 7,
         'confirmed' => true,
     ];
+    private const array UNCORDON_REPLY = [
+        'nodeId' => self::NODE_ID,
+        'result' => 'applied',
+        'mode' => 'open',
+        'revision' => 8,
+        'confirmed' => true,
+        'drain' => 'none',
+        'workReadiness' => 'ready',
+        'browserEntrance' => 'open',
+    ];
     private const array JOIN_REPLY = [
         'nodeId' => self::NODE_ID,
         'result' => 'admitted',
@@ -52,12 +63,14 @@ final class CommandChannelTcpEofTest extends TestCase
     public static function exchanges(): iterable
     {
         $cordon = [CordonOverTcp::class, [self::NODE_ID], self::CORDON_REPLY];
+        $uncordon = [UncordonOverTcp::class, [self::NODE_ID], self::UNCORDON_REPLY];
         $join = [JoinOverTcp::class, [self::NODE_ID], self::JOIN_REPLY];
         $sessionless = [SessionlessRequestOverTcp::class, [str_repeat('a', 32), str_repeat('b', 64)], ['result' => 'match']];
         $settings = [SettingChangesOverTcp::class, [SettingsCatalogConstants::STUB_KEY_EXAMPLE_STRING], ['count' => 2]];
 
         foreach ([CommandTcpReply::EmptyEof, CommandTcpReply::PartialEof] as $ending) {
             yield "cordon {$ending->name}" => [...$cordon, $ending, CommandChannelFailure::UNREACHABLE, '', [self::UNKNOWN]];
+            yield "uncordon {$ending->name}" => [...$uncordon, $ending, CommandChannelFailure::UNREACHABLE, '', [self::UNKNOWN]];
             yield "join {$ending->name}" => [...$join, $ending, CommandChannelFailure::UNREACHABLE, '', ['Node s1: admission outcome unknown']];
             yield "sessionless request {$ending->name}" => [...$sessionless, $ending, null, '', [], 'waitsForReply' => true];
             yield "setting changes {$ending->name}" => [...$settings, $ending, null, '', [], 'waitsForReply' => true];
@@ -65,6 +78,9 @@ final class CommandChannelTcpEofTest extends TestCase
 
         yield 'cordon silent' => [...$cordon, CommandTcpReply::Silent, null, '', [], 'waitsForReply' => true];
         yield 'cordon complete' => [...$cordon, CommandTcpReply::Complete, null, "Node s1: placement blocked (revision 7)\n", []];
+        yield 'uncordon complete' => [
+            ...$uncordon, CommandTcpReply::Complete, null, "Node s1: placement open (revision 8) drain=none work=ready browsers=open\n", [],
+        ];
         yield 'join silent' => [...$join, CommandTcpReply::Silent, null, '', [], 'waitsForReply' => true];
         yield 'join just before deadline' => [
             ...$join, CommandTcpReply::Complete, null, "Node East (s1): admitted start=S1 role=slave vote=no work=ready\n", [],
@@ -205,6 +221,11 @@ trait CommandTcpTestExecution
 }
 
 final class CordonOverTcp extends ClusterCordonCommand
+{
+    use CommandTcpTestExecution;
+}
+
+final class UncordonOverTcp extends ClusterUncordonCommand
 {
     use CommandTcpTestExecution;
 }

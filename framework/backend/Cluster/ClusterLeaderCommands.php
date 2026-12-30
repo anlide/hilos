@@ -14,6 +14,7 @@ use Hilos\Cluster\Peer\PeerServer;
 use Hilos\Cluster\Placement\NodePlacementMode;
 use Hilos\Cluster\Placement\NodePlacementModeControl;
 use Hilos\Cluster\Placement\NodePlacementModeOutcome;
+use Hilos\Cluster\Placement\NodeUncordonOutcome;
 use Hilos\Constants\CliCommands;
 use Hilos\Environment\Exception\EnvException;
 use Random\RandomException;
@@ -21,6 +22,9 @@ use Random\RandomException;
 /** Routes one operator command to the leader known when the daemon accepts it. */
 final readonly class ClusterLeaderCommands
 {
+    /** @var list<string> Operator commands that only the current leader decides */
+    public const array COMMANDS = [CliCommands::CLUSTER_CORDON, CliCommands::CLUSTER_UNCORDON, CliCommands::CLUSTER_JOIN];
+
     /**
      * @param ClusterContext $cluster Source of this node's leadership knowledge
      * @param string $localNodeId Local identity
@@ -38,12 +42,16 @@ final readonly class ClusterLeaderCommands
     /**
      * @internal A refusal before admission or a placement order remains conclusive even if authority changes later.
      *
-     * @param NodeAdmissionOutcome|NodePlacementModeOutcome $outcome Decision from the addressed leader
+     * @param NodeAdmissionOutcome|NodePlacementModeOutcome|NodeUncordonOutcome $outcome Decision from the addressed leader
      * @return bool Whether the command was refused before it could have an effect
      */
-    public static function refusedBeforeEffect(NodeAdmissionOutcome|NodePlacementModeOutcome $outcome): bool
+    public static function refusedBeforeEffect(NodeAdmissionOutcome|NodePlacementModeOutcome|NodeUncordonOutcome $outcome): bool
     {
-        return $outcome instanceof NodeAdmissionOutcome ? $outcome->refusal !== null : $outcome->refusedBeforeOrder();
+        return match (true) {
+            $outcome instanceof NodeAdmissionOutcome => $outcome->refusal !== null,
+            $outcome instanceof NodeUncordonOutcome => $outcome->placement->refusedBeforeOrder(),
+            default => $outcome->refusedBeforeOrder(),
+        };
     }
 
     /**
@@ -64,6 +72,27 @@ final readonly class ClusterLeaderCommands
     public function cordon(string $nodeId, int $deadlineAtMs, Closure $onOutcome): void
     {
         $this->route(CliCommands::CLUSTER_CORDON, $nodeId, $deadlineAtMs, $onOutcome);
+    }
+
+    /**
+     * Lifts the block of new placements on the named node, with one terminal callback.
+     *
+     * An unfinished drain of the node, and a drain record that could not be read, are given up only with consent.
+     * The answer comes as it does for {@see cordon()}, and after a read of the drain record on the node.
+     *
+     * @param string $nodeId Validated, nonempty id of the node to reopen
+     * @param bool $cancelDrain Consent to end a drain that is unfinished or whose record cannot be read
+     * @param int $deadlineAtMs Absolute UTC deadline for entering the decision
+     * @param Closure(NodeUncordonOutcome|ClusterLeaderCommandEnd): void $onOutcome Terminal callback
+     * @throws PeerTransportException When the node id is empty
+     * @throws ClusterDisabledException When cluster mode is disabled
+     * @throws ClusterConfigurationException When the node config is missing or invalid
+     * @throws EnvException When a cluster env value cannot be read
+     * @throws RandomException When the peer transport cannot obtain entropy
+     */
+    public function uncordon(string $nodeId, bool $cancelDrain, int $deadlineAtMs, Closure $onOutcome): void
+    {
+        $this->route(CliCommands::CLUSTER_UNCORDON, $nodeId, $deadlineAtMs, $onOutcome, $cancelDrain);
     }
 
     /**
@@ -88,7 +117,8 @@ final readonly class ClusterLeaderCommands
      *
      * @param PeerLeaderCommandDTO $request Command for a specific term
      * @param int $deadlineAtMs Absolute UTC deadline for entering the decision
-     * @param Closure(NodeAdmissionOutcome|NodePlacementModeOutcome|ClusterLeaderCommandEnd): void $onOutcome Terminal callback
+     * @param Closure(NodeAdmissionOutcome|NodePlacementModeOutcome|NodeUncordonOutcome|ClusterLeaderCommandEnd): void $onOutcome
+     *        Terminal callback
      * @throws ClusterDisabledException When cluster mode is disabled
      * @throws ClusterConfigurationException When the node config is missing or invalid
      * @throws EnvException When a cluster env value cannot be read
@@ -105,7 +135,9 @@ final readonly class ClusterLeaderCommands
             return;
         }
 
-        $complete = function (NodeAdmissionOutcome|NodePlacementModeOutcome $outcome) use ($request, $deadlineAtMs, $onOutcome): void {
+        $complete = function (
+            NodeAdmissionOutcome|NodePlacementModeOutcome|NodeUncordonOutcome $outcome,
+        ) use ($request, $deadlineAtMs, $onOutcome): void {
             $onOutcome(
                 self::refusedBeforeEffect($outcome)
                     || ($this->peer->requestTimeMs() < $deadlineAtMs && $this->peer->leadsCommandTerm($request->authorityTerm))
@@ -121,6 +153,15 @@ final readonly class ClusterLeaderCommands
             $complete($admission->admit($request->nodeId));
             return;
         }
+        if ($request->command === CliCommands::CLUSTER_UNCORDON) {
+            $drains = $this->cluster->nodeDrainControl();
+            if ($drains === null) {
+                $onOutcome(ClusterLeaderCommandEnd::NotLeader);
+                return;
+            }
+            $drains->open($request->nodeId, $request->cancelDrain === true, $complete);
+            return;
+        }
 
         $this->placement->change($request->nodeId, NodePlacementMode::Blocked, $complete);
     }
@@ -130,14 +171,16 @@ final readonly class ClusterLeaderCommands
      * @param string $nodeId Validated target id
      * @param int $deadlineAtMs Absolute UTC deadline for entering the decision
      * @param Closure $onOutcome Terminal callback for the chosen command
+     * @param ?bool $cancelDrain Consent to end a drain, given for an uncordon alone
      * @throws PeerTransportException When the node id is empty or the command is unsupported
      * @throws ClusterDisabledException When cluster mode is disabled
      * @throws ClusterConfigurationException When the node config is missing or invalid
      * @throws EnvException When a cluster env value cannot be read
      * @throws RandomException When the peer transport cannot obtain entropy
      */
-    private function route(string $command, string $nodeId, int $deadlineAtMs, Closure $onOutcome): void
-    {
+    private function route(
+        string $command, string $nodeId, int $deadlineAtMs, Closure $onOutcome, ?bool $cancelDrain = null,
+    ): void {
         $leadership = $this->cluster->leadership();
         $leaderId = $leadership->leaderId();
         if ($leaderId === null || !$leadership instanceof LeadershipTerm) {
@@ -145,7 +188,7 @@ final readonly class ClusterLeaderCommands
             return;
         }
 
-        $request = new PeerLeaderCommandDTO($nodeId, $leadership->term(), $command);
+        $request = new PeerLeaderCommandDTO($nodeId, $leadership->term(), $command, $cancelDrain);
         if ($leaderId === $this->localNodeId) {
             $this->execute($request, $deadlineAtMs, $onOutcome);
         } else {

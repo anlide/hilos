@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Hilos\Tests\Unit\Cluster\Placement;
 
 use Closure;
+use Hilos\Cluster\Admission\NodeWorkReadiness;
 use Hilos\Cluster\BrowserEntranceState;
 use Hilos\Cluster\ClusterContext;
 use Hilos\Cluster\Connections\ClusterClientLocation;
@@ -26,7 +27,11 @@ use Hilos\Cluster\Placement\NodeDrainState;
 use Hilos\Cluster\Placement\NodePlacementMode;
 use Hilos\Cluster\Placement\NodePlacementModeControl;
 use Hilos\Cluster\Placement\NodePlacementModeMesh;
+use Hilos\Cluster\Placement\NodePlacementModeOutcome;
+use Hilos\Cluster\Placement\NodePlacementModeRefusal;
+use Hilos\Cluster\Placement\NodePlacementModeResult;
 use Hilos\Cluster\Placement\NodePlacementModeState;
+use Hilos\Cluster\Placement\NodeUncordonOutcome;
 use Hilos\Cluster\Placement\PlacementExecutor;
 use Hilos\Cluster\Placement\PlacementMesh;
 use Hilos\Constants\EnvConstants;
@@ -34,7 +39,9 @@ use Hilos\Environment\EnvAccessor;
 use Hilos\Hilos;
 use Hilos\Socket\DeliveryOutcome;
 use Hilos\Socket\DeliveryRefusalReason;
+use PHPUnit\Framework\Attributes\TestWith;
 use PHPUnit\Framework\TestCase;
+use Random\RandomException;
 
 /** Hold each answer separately while changing only the fact under test. */
 final class NodeDrainControlTest extends TestCase
@@ -57,6 +64,12 @@ final class NodeDrainControlTest extends TestCase
 
     /** @var list<NodeDrainReport> Results returned to the callers */
     private array $reports = [];
+
+    /** @var list<NodeUncordonOutcome> Ends of the commands to lift a block */
+    private array $openings = [];
+
+    /** @var bool Whether the mesh takes a request and then cannot obtain entropy */
+    private bool $entropyRefused = false;
 
     /** @var list<string> Nodes the mesh may be asked to reach */
     private array $reachable = ['s'];
@@ -104,6 +117,7 @@ final class NodeDrainControlTest extends TestCase
                 $this->orders[] = $order;
                 $this->answer = $answer;
                 $this->mayAdmit = $mayAdmit;
+                $this->requireEntropy();
             },
         );
         $mesh->method('requestDrain')->willReturnCallback(
@@ -112,6 +126,7 @@ final class NodeDrainControlTest extends TestCase
                 $this->requests[] = $request;
                 $this->answer = $answer;
                 $this->mayAdmit = $mayAdmit;
+                $this->requireEntropy();
             },
         );
         $mesh->method('applyPlacementModeOrder')->willReturnCallback(
@@ -627,6 +642,299 @@ final class NodeDrainControlTest extends TestCase
         self::assertSame(['none', 'open', 3], [$this->reports[0]->status, $this->reports[0]->browserEntrance, $this->reports[0]->browsers]);
     }
 
+    #[TestWith(['none', 0], 'cordoned by hand')]
+    #[TestWith(['complete', 2], 'drained to the end')]
+    public function testANodeWithNoDrainToLoseIsOpenedByOneOrder(string $drain, int $version): void
+    {
+        $registry = Hilos::$cluster->registry();
+        $registry->recordPeer(NodeIdentity::of('s', 'Source', NodeRole::Master, ['slots=2']), 1.0, $this->start);
+        $registry->noteBrowserEntrance('s', BrowserEntranceState::Closed);
+        $this->block();
+        $this->open();
+        self::assertEquals([new PeerNodeDrainDTO(7, 'first', 3, 'read')], $this->requests);
+        self::assertTrue(($this->mayAdmit)());
+        self::assertSame([], $this->orders);
+        $this->respond($drain, $version);
+        self::assertEquals([new PeerPlacementModeDTO(NodePlacementMode::Open, 4, 7)], $this->orders);
+        self::assertTrue(($this->mayAdmit)());
+        self::assertSame([], $this->openings);
+
+        // The words of the node about its mode and its entrance arrive ahead of its answer.
+        $registry->noteBrowserEntrance('s', BrowserEntranceState::Open);
+        $this->confirmOpen();
+        $opened = new NodePlacementModeOutcome(NodePlacementModeResult::Applied, null, NodePlacementMode::Open, 4, true);
+        self::assertEquals([new NodeUncordonOutcome($opened, $drain, NodeWorkReadiness::Ready, BrowserEntranceState::Open)], $this->openings);
+
+        $registry->noteBrowserEntrance('s', BrowserEntranceState::Starting);
+        $this->open();
+        self::assertEquals(new NodeUncordonOutcome($opened, 'none', NodeWorkReadiness::Ready, BrowserEntranceState::Starting), $this->openings[1]);
+        self::assertCount(1, $this->requests, 'An open node is not asked about a drain');
+        self::assertCount(1, $this->orders, 'The repeat orders nothing');
+    }
+
+    #[TestWith(['in_progress'])]
+    #[TestWith(['partial'])]
+    public function testAnUnfinishedDrainIsGivenUpOnlyWithConsent(string $drain): void
+    {
+        $this->master('s', BrowserEntranceState::Leaving);
+        $this->block();
+        $moved = new NodeDrainEntry('job', null, null, NodeDrainEntry::MOVED, 't');
+        $this->open();
+        $this->respond($drain, 3, [$moved], 1);
+        self::assertEquals([$this->refusedOpening(NodePlacementModeRefusal::DrainActive, 3, drain: $drain)], $this->openings);
+        self::assertTrue($this->openings[0]->placement->refusedBeforeOrder());
+        self::assertCount(1, $this->requests, 'The status stands on the first page');
+        self::assertSame([], $this->orders);
+
+        $this->open(true);
+        $this->respond($drain, 3, [$moved], 1);
+        self::assertCount(2, $this->requests);
+        self::assertEquals([new PeerPlacementModeDTO(NodePlacementMode::Open, 4, 7)], $this->orders);
+        $this->confirmOpen();
+        self::assertSame(NodePlacementModeResult::Applied, $this->openings[1]->placement->result);
+        self::assertSame($drain, $this->openings[1]->drain);
+    }
+
+    public function testARecordThatWasNotReadIsGivenUpOnlyWithConsent(): void
+    {
+        $this->block();
+        $answers = [
+            new PeerRequestOutcome(DeliveryOutcome::Unknown),
+            new PeerRequestOutcome(DeliveryOutcome::Refused, DeliveryRefusalReason::HandlerFailed),
+            new PeerRequestOutcome(DeliveryOutcome::Done),
+            new PeerRequestOutcome(DeliveryOutcome::Done, reply: new PeerNodeDrainStatusDTO('next', 3, 0, 'none')),
+        ];
+        foreach ($answers as $position => $answer) {
+            $this->open();
+            ($this->answer)($answer);
+            self::assertEquals($this->refusedOpening(NodePlacementModeRefusal::DrainUnconfirmed, 3), $this->openings[$position]);
+        }
+        self::assertCount(count($answers), $this->requests, 'One read per command, with no second attempt');
+        self::assertSame([], $this->orders);
+
+        $this->open(true);
+        // The link that carried the read is cut, and the session of the same process goes on.
+        $this->links = ['s' => null];
+        ($this->answer)(new PeerRequestOutcome(DeliveryOutcome::Unknown));
+        self::assertEquals([new PeerPlacementModeDTO(NodePlacementMode::Open, 4, 7)], $this->orders);
+        self::assertTrue(($this->mayAdmit)());
+        $this->confirmOpen();
+        self::assertSame(NodePlacementModeResult::Applied, $this->openings[4]->placement->result);
+        self::assertNull($this->openings[4]->drain);
+    }
+
+    #[TestWith(['forgot'], 'the node states less than it once did')]
+    #[TestWith(['never changed'], 'a block at revision 0')]
+    #[TestWith(['cut'], 'no live route')]
+    #[TestWith(['no start'], 'a statement without a completed handshake')]
+    public function testARecordThatCannotBeAddressedIsNotAskedFor(string $case): void
+    {
+        $registry = Hilos::$cluster->registry();
+        $nodeId = $case === 'never changed' || $case === 'no start' ? 'n' : 's';
+        $this->reachable = [$nodeId];
+        $this->block();
+        if ($case === 'forgot') {
+            $registry->notePlacementMode('s', NodePlacementMode::Open, 1, 3.0);
+        } elseif ($case === 'never changed') {
+            $registry->recordPeer(NodeIdentity::of('n', 'New', NodeRole::Slave, []), 1.0, $this->start);
+            $registry->notePlacementMode('n', NodePlacementMode::Blocked, 0, 1.0);
+        } elseif ($case === 'cut') {
+            $this->links = ['s' => null];
+        } else {
+            $registry->mergeMembership(NodeIdentity::of('n', 'New', NodeRole::Slave, []), 1.0);
+            $registry->notePlacementMode('n', NodePlacementMode::Blocked, 2, 1.0);
+            $this->links = ['n' => null];
+        }
+        $this->control->open($nodeId, false, $this->recordOpening(...));
+        self::assertSame(NodePlacementModeRefusal::DrainUnconfirmed, $this->openings[0]->placement->refusal);
+        self::assertSame([], $this->orders);
+
+        $this->control->open($nodeId, true, $this->recordOpening(...));
+        self::assertSame([], $this->requests);
+        self::assertSame([$registry->node($nodeId)->placementRevision + 1], array_column($this->orders, 'revision'));
+        self::assertTrue(($this->mayAdmit)(), 'Consent does not wait for a confirmed mode');
+        ($this->answer)(new PeerRequestOutcome(DeliveryOutcome::NotDelivered));
+        self::assertSame(NodePlacementModeResult::Unknown, $this->openings[1]->placement->result, 'A lost link changes no fact');
+        self::assertNull($this->openings[1]->workReadiness);
+    }
+
+    public function testAdmittingADrainAndLiftingTheBlockRefuseEachOther(): void
+    {
+        $this->request();
+        $this->open();
+        self::assertSame(NodePlacementModeResult::Applied, $this->openings[0]->placement->result, 'The node is open until the block lands');
+        $this->confirmBlock();
+        $this->open(true);
+        self::assertEquals($this->refusedOpening(NodePlacementModeRefusal::Busy, 3), $this->openings[1]);
+        self::assertSame(['begin'], array_column($this->requests, 'action'));
+        $this->respond('in_progress', 1);
+        self::assertSame(['in_progress'], array_column($this->reports, 'status'));
+
+        $this->open(true);
+        $this->request();
+        $this->open(true);
+        self::assertSame(['refused', 'busy'], [$this->reports[1]->status, $this->reports[1]->reason]);
+        self::assertEquals($this->refusedOpening(NodePlacementModeRefusal::Busy, 3), $this->openings[2]);
+        $this->respond('in_progress', 1);
+        $this->request();
+        self::assertSame('busy', $this->reports[2]->reason, 'The order is on its way');
+        self::assertSame(['begin', 'read'], array_column($this->requests, 'action'));
+
+        $this->control->open('s', true, function (NodeUncordonOutcome $outcome): void {
+            self::assertSame(NodePlacementModeRefusal::Busy, $outcome->placement->refusal);
+        });
+        $this->confirmOpen();
+        self::assertSame(NodePlacementModeResult::Applied, $this->openings[3]->placement->result);
+        $this->request();
+        self::assertCount(3, $this->reports, 'The next drain is admitted');
+        self::assertEquals(new PeerPlacementModeDTO(NodePlacementMode::Blocked, 5, 7), $this->orders[2]);
+    }
+
+    /** Each fact is changed alone, with consent given, so only that fact can hold the order back. */
+    #[TestWith(['term', 'not_leader'])]
+    #[TestWith(['generation', 'not_leader'])]
+    #[TestWith(['quorum', 'no_quorum'])]
+    #[TestWith(['run', 'mode_unconfirmed'])]
+    #[TestWith(['route', 'mode_unconfirmed'])]
+    #[TestWith(['revision', 'mode_unconfirmed'])]
+    public function testAFactChangedBeforeTheOrderRefusesTheCommand(string $fact, string $refusal): void
+    {
+        $this->block();
+        $this->open(true);
+        $this->change($fact);
+        self::assertFalse(($this->mayAdmit)());
+        $this->respond('none', 0);
+        self::assertSame([], $this->orders);
+        self::assertSame($refusal, $this->openings[0]->placement->refusal?->value);
+        self::assertTrue($this->openings[0]->placement->refusedBeforeOrder());
+        self::assertNull($this->openings[0]->drain);
+    }
+
+    #[TestWith(['term', 'not_leader'])]
+    #[TestWith(['generation', 'not_leader'])]
+    #[TestWith(['quorum', 'no_quorum'])]
+    #[TestWith(['run', 'mode_unconfirmed'])]
+    #[TestWith(['route', 'mode_unconfirmed'])]
+    #[TestWith(['revision', 'mode_unconfirmed'])]
+    public function testAnOrderThatNeverLeftIsRefusedForTheChangedFact(string $fact, string $refusal): void
+    {
+        $this->block();
+        $this->open();
+        $this->respond('complete', 2);
+        self::assertTrue(($this->mayAdmit)());
+        $this->change($fact);
+        ($this->answer)(new PeerRequestOutcome(DeliveryOutcome::NotDelivered));
+        self::assertSame($refusal, $this->openings[0]->placement->refusal?->value);
+        self::assertSame('complete', $this->openings[0]->drain);
+        self::assertNull($this->openings[0]->workReadiness);
+    }
+
+    public function testTheReasonOfAVetoOutlivesTheFactThatCausedIt(): void
+    {
+        $this->block();
+        $this->open();
+        $this->respond('none', 0);
+        $this->quorum = false;
+        self::assertFalse(($this->mayAdmit)());
+        $this->quorum = true;
+        ($this->answer)(new PeerRequestOutcome(DeliveryOutcome::NotDelivered));
+        self::assertEquals($this->refusedOpening(NodePlacementModeRefusal::NoQuorum, 3, drain: 'none'), $this->openings[0]);
+    }
+
+    #[TestWith(['term'])]
+    #[TestWith(['generation'])]
+    public function testAuthorityLostAfterTheOrderLeavesItsResultUnknown(string $fact): void
+    {
+        $this->block();
+        $this->open();
+        $this->respond('none', 0);
+        $this->change($fact);
+        $this->confirmOpen();
+        $unknown = new NodePlacementModeOutcome(NodePlacementModeResult::Unknown, null, NodePlacementMode::Open, 4, true);
+        self::assertEquals([new NodeUncordonOutcome($unknown, 'none', null, null)], $this->openings);
+    }
+
+    public function testANodeThatRefusesTheOrderStaysBlockedAndALostAnswerIsUnknown(): void
+    {
+        $this->block();
+        foreach ([DeliveryOutcome::Refused, DeliveryOutcome::Unknown] as $end) {
+            $this->open();
+            $this->respond('none', 0);
+            ($this->answer)(new PeerRequestOutcome($end, $end === DeliveryOutcome::Refused ? DeliveryRefusalReason::NotLeader : null));
+        }
+        self::assertEquals($this->refusedOpening(NodePlacementModeRefusal::NodeRefused, 3, drain: 'none'), $this->openings[0]);
+        self::assertSame(NodePlacementModeResult::Unknown, $this->openings[1]->placement->result);
+        self::assertNull($this->openings[1]->placement->refusal);
+    }
+
+    public function testAnOldReadNeitherOpensTheNodeNorFreesTheNextCommand(): void
+    {
+        $this->block();
+        $this->open();
+        $oldReply = $this->answer;
+        $this->control->retire();
+        $this->open();
+        $reply = $this->answer;
+        $oldReply(new PeerRequestOutcome(DeliveryOutcome::Done, reply: new PeerNodeDrainStatusDTO('first', 3, 0, 'none')));
+        self::assertEquals([$this->refusedOpening(NodePlacementModeRefusal::NotLeader, 3)], $this->openings);
+        self::assertSame([], $this->orders);
+        $this->open();
+        self::assertSame(NodePlacementModeRefusal::Busy, $this->openings[1]->placement->refusal, 'The next command keeps its mark');
+        $reply(new PeerRequestOutcome(DeliveryOutcome::Done, reply: new PeerNodeDrainStatusDTO('first', 3, 0, 'none')));
+        $this->confirmOpen();
+        self::assertCount(1, $this->orders);
+        self::assertCount(3, $this->openings);
+        self::assertSame(NodePlacementModeResult::Applied, $this->openings[2]->placement->result);
+    }
+
+    public function testAnEntropyRefusalEndsTheCommandOnceAndLeavesTheNodeFree(): void
+    {
+        $this->block();
+        $this->entropyRefused = true;
+        $this->assertEntropyRefusal(fn () => $this->open(true));
+        self::assertSame(NodePlacementModeResult::Unknown, $this->openings[0]->placement->result);
+        $this->entropyRefused = false;
+        $this->respond('none', 0);
+        self::assertSame([], $this->orders, 'The late end of the read orders nothing');
+
+        $this->open();
+        $this->entropyRefused = true;
+        $this->assertEntropyRefusal(fn () => $this->respond('none', 0));
+        self::assertSame(NodePlacementModeResult::Unknown, $this->openings[1]->placement->result);
+        self::assertSame('none', $this->openings[1]->drain);
+        $this->entropyRefused = false;
+        ($this->answer)(new PeerRequestOutcome(DeliveryOutcome::NotDelivered));
+        self::assertCount(2, $this->openings, 'The late end of the order answers nobody twice');
+
+        $this->open();
+        $this->respond('none', 0);
+        $this->confirmOpen();
+        self::assertSame(NodePlacementModeResult::Applied, $this->openings[2]->placement->result);
+    }
+
+    public function testTheLeaderRefusesAnOpeningItCannotDecideWithoutAskingTheNode(): void
+    {
+        $this->block();
+        $this->leads = false;
+        $this->open(true);
+        $this->leads = true;
+        $this->quorum = false;
+        $this->open(true);
+        $this->quorum = true;
+        $this->control->open('missing', true, $this->recordOpening(...));
+        Hilos::$cluster->registry()->withdrawPlacementStatement('s');
+        $this->open(true);
+        self::assertSame(
+            ['not_leader', 'no_quorum', 'unknown_node', 'mode_unconfirmed'],
+            array_map(static fn (NodeUncordonOutcome $outcome): ?string => $outcome->placement->refusal?->value, $this->openings),
+        );
+        foreach ($this->openings as $outcome) {
+            self::assertSame([null, null, null], [$outcome->drain, $outcome->workReadiness, $outcome->browserEntrance]);
+        }
+        self::assertSame([], $this->requests);
+        self::assertSame([], $this->orders);
+    }
+
     /**
      * @param string $id Master peer, recorded or already known
      * @param BrowserEntranceState $entrance State it names for its browser entrance
@@ -659,6 +967,60 @@ final class NodeDrainControlTest extends TestCase
     private function record(NodeDrainReport $report): void
     {
         $this->reports[] = $report;
+    }
+
+    private function open(bool $cancelDrain = false): void
+    {
+        $this->control->open('s', $cancelDrain, $this->recordOpening(...));
+    }
+
+    private function recordOpening(NodeUncordonOutcome $outcome): void
+    {
+        $this->openings[] = $outcome;
+    }
+
+    /** @return NodeUncordonOutcome Refusal of a command for a node that confirms its block */
+    private function refusedOpening(NodePlacementModeRefusal $refusal, int $revision, ?string $drain = null): NodeUncordonOutcome
+    {
+        $placement = new NodePlacementModeOutcome(NodePlacementModeResult::Refused, $refusal, NodePlacementMode::Blocked, $revision, true);
+        return new NodeUncordonOutcome($placement, $drain, null, null);
+    }
+
+    /** @param string $fact Fact an opening was accepted with, changed here and no other with it */
+    private function change(string $fact): void
+    {
+        match ($fact) {
+            'term' => $this->term++,
+            'generation' => $this->control->retire(),
+            'quorum' => $this->quorum = false,
+            'run' => Hilos::$cluster->registry()->recordPeer(NodeIdentity::of('s', 'Source', NodeRole::Slave, []), 3.0, 'next'),
+            'route' => $this->links = ['s' => 'next'],
+            'revision' => Hilos::$cluster->registry()->notePlacementMode('s', NodePlacementMode::Blocked, 4, 3.0),
+        };
+    }
+
+    private function confirmOpen(): void
+    {
+        Hilos::$cluster->registry()->notePlacementMode('s', NodePlacementMode::Open, 4, 3.0);
+        ($this->answer)(new PeerRequestOutcome(DeliveryOutcome::Done, reply: new PeerPlacementModeStatusDTO(NodePlacementMode::Open, 4)));
+    }
+
+    private function requireEntropy(): void
+    {
+        if ($this->entropyRefused) {
+            throw new RandomException('No entropy');
+        }
+    }
+
+    /** @param Closure(): void $command Step that meets the refusal */
+    private function assertEntropyRefusal(Closure $command): void
+    {
+        try {
+            $command();
+        } catch (RandomException) {
+            return;
+        }
+        self::fail('The entropy refusal was swallowed');
     }
 
     private function block(): void

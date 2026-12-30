@@ -119,6 +119,7 @@ archive directory.
 | `daemon:ping` | `daemon` | Probe the command channel itself |
 | `agent:restart <agentId> [--node=<nodeId>]` | `daemon` | Stop one running agent and start the same instance again; the daemon reports the result |
 | `cluster:cordon <nodeId>` | `daemon` | Ask the current cluster leader to block new placements on one node through the [closed command port](../architecture/command-server.md#cordon-at-the-command-port); running work stays in place |
+| `cluster:uncordon <nodeId> [--cancel-drain]` | `daemon` | Ask the leader to lift the placement block and report readiness through the [closed command port](../architecture/command-server.md#uncordon-at-the-command-port) |
 | `cluster:join <nodeId>` | `daemon` | Ask the leader to admit a prepared node through the [closed command port](../architecture/command-server.md#join-at-the-command-port) and report its readiness for work |
 | `help` | `cli-read` | List available commands — runs while the server is still down |
 
@@ -138,6 +139,36 @@ repeat the command manually with the same node id; the CLI does not retry automa
 Disconnecting does not cancel accepted work, and the current leader checks the mode again
 and returns the existing revision for an already confirmed block. See
 [the operator command description](../architecture/daemon-lifecycle.md#r4-operator-and-administrator-actions).
+
+Run `php cli.php cluster:uncordon s1` through the closed command port of any
+cluster node, including in production. Supply one case-sensitive node id. The
+CLI trims surrounding whitespace and sends one request without a confirmation
+prompt. Use bare `--cancel-drain` to consent to ending an unfinished drain or
+one whose record could not be read.
+
+```text
+Node s1: placement open (revision 8) drain=none work=ready browsers=open
+```
+
+`drain` is `none`, `complete`, `canceled` when this invocation ended a known
+unfinished drain, or `unknown` when the record could not be read. Work readiness
+and browser readiness are independent. `work=no_declared_capacity` means the
+node is open and declared no slots for placed work.
+
+- Exit 0 prints that line on stdout when the reply confirms `open` at a
+  nonnegative revision and reports `browsers=open` or `browsers=none`.
+  `none` is the CLI reading of a null entrance in a confirmed applied reply.
+- Exit 1 prints the same line on stderr when the browser entrance is `starting`,
+  `leaving` or `closed`. Refusals, applied changes with unconfirmed mode, and
+  unknown outcomes also exit 1 with their respective diagnostics on stderr.
+- Exit 2 reports a missing, blank or extra id, an unknown option, or an option
+  value such as `--cancel-drain=false` or `--cancel-drain=`.
+- Exit 3 reports missing or invalid command-channel settings.
+
+The CLI waits up to 15 seconds. After an unknown outcome or while the browser
+entrance is unavailable, repeat the command manually with the same id. The
+leader reads an already open node at its existing revision and reports current
+readiness. Disconnecting leaves accepted work in progress.
 
 Run `php cli.php cluster:join s1` on any cluster node, including `s1` itself.
 Supply one case-sensitive node id. The CLI trims surrounding whitespace,
@@ -973,8 +1004,9 @@ Marked today: `db:framework:baseline` and `db:framework:pull` (write versioned s
 without reading a database),
 `db:wait` (its poll *is* the connect, and it has to run before the server
 answers), `agent:restart` (the master coordinates the stop and start over its command
-socket, and the CLI process has no database work), `cluster:cordon` and `cluster:join` (the CLI asks the
-cluster leader over the command socket and does no database work),
+socket, and the CLI process has no database work), `cluster:cordon`, `cluster:uncordon`
+and `cluster:join` (the CLI asks the cluster leader over the command socket and does no
+database work),
 `test:orm:forget` (only the addressed
 live process forgets ORM state; see [the test-only canon](../testing/orm-forgetting.md#forgetting-loaded-orm-state)),
 `test:stand:reset`, `test:files:reset`, `test:logs:reset`, `test:backup:reset`,

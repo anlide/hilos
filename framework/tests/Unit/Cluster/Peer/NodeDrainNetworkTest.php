@@ -5,8 +5,10 @@ declare(strict_types=1);
 namespace Hilos\Tests\Unit\Cluster\Peer;
 
 use Closure;
+use Hilos\Cluster\Admission\NodeWorkReadiness;
 use Hilos\Cluster\BrowserEntrance;
 use Hilos\Cluster\BrowserEntranceState;
+use Hilos\Cluster\ClusterLeaderCommandEnd;
 use Hilos\Cluster\Consensus\ClusterConsensusConfig;
 use Hilos\Cluster\Consensus\ClusterCoordinator;
 use Hilos\Cluster\NodeRole;
@@ -19,6 +21,7 @@ use Hilos\Cluster\Peer\DTO\PeerPlacementModeDTO;
 use Hilos\Cluster\Peer\DTO\PeerRequestOutcomeDTO;
 use Hilos\Cluster\Peer\DTO\PeerRtSyncStreamDTO;
 use Hilos\Cluster\Peer\DTO\PeerStopAgentDTO;
+use Hilos\Cluster\Peer\PeerFrameDelivery;
 use Hilos\Cluster\Peer\PeerServer;
 use Hilos\Cluster\Peer\Request\PeerRequestOutcome;
 use Hilos\Cluster\Peer\Request\PeerRequestWire;
@@ -33,8 +36,10 @@ use Hilos\Cluster\Placement\NodeDrainReport;
 use Hilos\Cluster\Placement\NodeDrainSource;
 use Hilos\Cluster\Placement\NodePlacementMode;
 use Hilos\Cluster\Placement\NodePlacementModeOutcome;
+use Hilos\Cluster\Placement\NodePlacementModeRefusal;
 use Hilos\Cluster\Placement\NodePlacementModeResult;
 use Hilos\Cluster\Placement\NodePlacementModeState;
+use Hilos\Cluster\Placement\NodeUncordonOutcome;
 use Hilos\Cluster\Placement\PlacementId;
 use Hilos\Constants\SignalConstants;
 use Hilos\Constants\SignalTypeConstants;
@@ -1170,6 +1175,108 @@ final class NodeDrainNetworkTest extends TestCase
         self::assertSame(['withdraw', 'restore', 'withdraw'], $entrance->calls);
     }
 
+    public function testARefusedUncordonDoesNotKeepTheDrainFromItsEnd(): void
+    {
+        $this->prepareElection();
+        $this->placeOnSource('plain');
+        $this->beginDrain();
+        $this->untilPut(NodeDrainEntry::MOVING);
+        $before = $this->progressOf('a');
+
+        self::assertEquals($this->drainActive(), $this->uncordon('t'));
+
+        self::assertEquals($before, $this->progressOf('a'));
+        $this->advance(9);
+        $this->started('t', 'plain');
+        $this->advance(8);
+        $this->assertComplete('a', 1);
+        $this->onlyCopy('plain', 't');
+        self::assertCount(1, $this->delivered($this->pipe, 'a', PeerPlacementModeDTO::class), 'The source got no order after its block');
+    }
+
+    /** The move under way has left the source already, so it ends on its target; the next one was never ordered. */
+    public function testAnUncordonWithConsentEndsTheDrainAfterTheMoveUnderWay(): void
+    {
+        $this->prepareElection();
+        $entrance = $this->entrance('s', BrowserEntranceState::Leaving);
+        $this->openEntrance('a');
+        $this->placeOnSource('plain');
+        $this->placeOnSource('owner');
+        $this->beginDrain();
+        $this->advance(9);
+        self::assertSame(['moving', 'pending'], array_column($this->progressOf('a')->remaining, 'state'));
+        self::assertSame([['plain', null]], $this->executors['s']->revoked);
+        $order = $this->onlyCopy('plain', 't');
+
+        self::assertEquals($this->reopened('in_progress', BrowserEntranceState::Open), $this->uncordon('t', cancelDrain: true));
+
+        self::assertSame(['withdraw', 'restore'], $entrance->calls);
+        $this->started('t', 'plain');
+        $this->advance(12);
+        self::assertEquals($order, $this->confirmed('a', 'plain', 't'));
+        self::assertSame(['plain'], $this->targetOrders());
+        self::assertSame([['plain', null]], $this->executors['t']->executed);
+        self::assertSame([['plain', null]], $this->executors['s']->revoked);
+        $this->onlyCopy('owner', 's');
+        self::assertSame('none', $this->progressOf('a')->status);
+    }
+
+    /** The port of the node does not come back with its mode, and the answer does not promise that it did. */
+    public function testAnUncordonNamesAnEntranceThatStayedClosed(): void
+    {
+        $this->prepareElection();
+        $entrance = $this->entrance('s', BrowserEntranceState::Closed, returns: false);
+        $this->openEntrance('a');
+        $this->advance(3);
+        $this->beginDrain();
+        $this->advance(8);
+        $this->assertComplete('a', 0);
+
+        self::assertEquals($this->reopened('complete', BrowserEntranceState::Closed), $this->uncordon('t'));
+        self::assertSame(['withdraw', 'restore'], $entrance->calls);
+    }
+
+    /** The successor has not walked the nodes yet, so nothing but the record of the source tells it of the drain. */
+    public function testANewLeaderRefusesAnUncordonByTheRecordOfTheNode(): void
+    {
+        $successor = $this->prepareElection();
+        $this->placeOnSource('plain');
+        $this->beginDrain();
+        $this->untilPut(NodeDrainEntry::MOVING);
+        $this->electSuccessor();
+        self::assertSame('b', $this->network->within('t', static fn () => Hilos::$cluster->leadership()->leaderId()));
+        self::assertSame([], $this->delivered($successor, 'b', PeerNodeDrainDTO::class));
+
+        self::assertEquals($this->drainActive(), $this->uncordon('t'));
+
+        self::assertSame(['read'], array_column($this->delivered($successor, 'b', PeerNodeDrainDTO::class), 'action'));
+        self::assertSame([], $this->delivered($successor, 'b', PeerPlacementModeDTO::class));
+        self::assertSame('in_progress', $this->progressOf('b')->status);
+    }
+
+    /** No order has left the former leader, so its refusal is final even for a node that follows the successor by now. */
+    public function testAuthorityLostDuringTheReadRefusesTheUncordonForGood(): void
+    {
+        $this->prepareElection();
+        $this->beginDrain();
+        $this->pipe->hold('s');
+        $answers = [];
+        $this->sendUncordon('t', true, $answers);
+        self::assertSame([], $answers);
+        self::assertStringContainsString(PeerNodeDrainStatusDTO::MESSAGE_TYPE, $this->pipe->endFor('a')->heldInput());
+        $this->electSuccessor();
+        self::assertSame('b', $this->network->within('t', static fn () => Hilos::$cluster->leadership()->leaderId()));
+
+        $this->pipe->release('s');
+        $this->network->run();
+
+        $placement = new NodePlacementModeOutcome(
+            NodePlacementModeResult::Refused, NodePlacementModeRefusal::NotLeader, NodePlacementMode::Blocked, 1, true,
+        );
+        self::assertEquals([new NodeUncordonOutcome($placement, null, null, null)], $answers);
+        self::assertCount(1, $this->delivered($this->pipe, 'a', PeerPlacementModeDTO::class), 'The source got no order after its block');
+    }
+
     /** The source leads its own closing, so a leader elected meanwhile reads the entrance in the source's message. */
     public function testANewLeaderKnowsTheEntranceOfTheSourceFromItsOwnMessage(): void
     {
@@ -1269,15 +1376,16 @@ final class NodeDrainNetworkTest extends TestCase
     /**
      * @param string $node Node that gets a browser entrance behind the port
      * @param ?BrowserEntranceState $withdrawn State the entrance names when it is withdrawn, null for no word yet
+     * @param bool $returns Whether the port comes back as soon as it is restored
      * @return object{calls: list<string>} Stand-in for the master behind the port, with the calls it took
      */
-    private function entrance(string $node, ?BrowserEntranceState $withdrawn): object
+    private function entrance(string $node, ?BrowserEntranceState $withdrawn, bool $returns = true): object
     {
-        $entrance = new class ($withdrawn) implements BrowserEntrance {
+        $entrance = new class ($withdrawn, $returns) implements BrowserEntrance {
             /** @var list<string> Calls in order */
             public array $calls = [];
 
-            public function __construct(private readonly ?BrowserEntranceState $withdrawn)
+            public function __construct(private readonly ?BrowserEntranceState $withdrawn, private readonly bool $returns)
             {
             }
 
@@ -1292,7 +1400,9 @@ final class NodeDrainNetworkTest extends TestCase
             public function restore(): void
             {
                 $this->calls[] = 'restore';
-                Hilos::$cluster->noteBrowserEntrance(BrowserEntranceState::Open);
+                if ($this->returns) {
+                    Hilos::$cluster->noteBrowserEntrance(BrowserEntranceState::Open);
+                }
             }
         };
         $this->network->within($node, static fn () => Hilos::$cluster->registerBrowserEntrance($entrance));
@@ -1458,6 +1568,53 @@ final class NodeDrainNetworkTest extends TestCase
         $this->network->within('a', fn () => Hilos::$cluster->nodeDrainControl()->request('s', $this->answer(...)));
         $this->network->run();
         self::assertSame('in_progress', end($this->reports)->status);
+    }
+
+    /**
+     * @param string $origin Node the operator gives the command to
+     * @param bool $cancelDrain Consent to end the drain of the source
+     * @return NodeUncordonOutcome|ClusterLeaderCommandEnd The one answer that node got
+     */
+    private function uncordon(string $origin, bool $cancelDrain = false): NodeUncordonOutcome|ClusterLeaderCommandEnd
+    {
+        $answers = [];
+        $this->sendUncordon($origin, $cancelDrain, $answers);
+        self::assertCount(1, $answers);
+        return $answers[0];
+    }
+
+    /**
+     * @param string $origin Node the operator gives the command to, never the leader
+     * @param bool $cancelDrain Consent to end the drain of the source
+     * @param list<NodeUncordonOutcome|ClusterLeaderCommandEnd> $answers Receives every answer of the command
+     */
+    private function sendUncordon(string $origin, bool $cancelDrain, array &$answers): void
+    {
+        $deadlineAtMs = $this->nowMs + PeerFrameDelivery::DEFAULT_REQUEST_DEADLINE_MS;
+        $this->network->within($origin, static function () use ($cancelDrain, $deadlineAtMs, &$answers): void {
+            Hilos::$cluster->leaderCommands()->uncordon('s', $cancelDrain, $deadlineAtMs,
+                static function (NodeUncordonOutcome|ClusterLeaderCommandEnd $outcome) use (&$answers): void {
+                    $answers[] = $outcome;
+                });
+        });
+        self::assertSame([], $answers, 'The command goes to another node');
+        $this->network->run();
+    }
+
+    /** @return NodeUncordonOutcome Refusal for the first drain of the source, still blocked at revision 1 */
+    private function drainActive(): NodeUncordonOutcome
+    {
+        $placement = new NodePlacementModeOutcome(
+            NodePlacementModeResult::Refused, NodePlacementModeRefusal::DrainActive, NodePlacementMode::Blocked, 1, true,
+        );
+        return new NodeUncordonOutcome($placement, 'in_progress', null, null);
+    }
+
+    /** @return NodeUncordonOutcome Success after the first drain of the source, which declares room for work */
+    private function reopened(string $drain, BrowserEntranceState $entrance): NodeUncordonOutcome
+    {
+        $placement = new NodePlacementModeOutcome(NodePlacementModeResult::Applied, null, NodePlacementMode::Open, 2, true);
+        return new NodeUncordonOutcome($placement, $drain, NodeWorkReadiness::Ready, $entrance);
     }
 
     private function progressOf(string $leader, ?NodeDrainReport $key = null): NodeDrainReport

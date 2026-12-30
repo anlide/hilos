@@ -175,6 +175,7 @@ use Hilos\Cluster\Placement\NodePlacementModeOutcome;
 use Hilos\Cluster\Placement\NodePlacementModeState;
 use Hilos\Cluster\Placement\NodePlacementModeStore;
 use Hilos\Cluster\Placement\NodePlacementReading;
+use Hilos\Cluster\Placement\NodeUncordonOutcome;
 use Hilos\Cluster\Placement\PlacementMesh;
 use Hilos\Cluster\Probe\AddresseeProbeAgent;
 use Hilos\Cluster\Probe\ClusterProbe;
@@ -4437,7 +4438,7 @@ final class PeerServer extends AbstractTlsServer implements
     }
 
     /**
-     * Answers in the accepting session. Only cordon enters the placement mode control.
+     * Answers in the accepting session. A cordon and an uncordon change the placement mode of the node, a join does not.
      *
      * @param PeerNodeSession $held Authenticated source generation
      * @param PeerLeaderCommandDTO $frame Command addressed to this node in a specific term
@@ -4461,7 +4462,7 @@ final class PeerServer extends AbstractTlsServer implements
         $commands->execute(
             $frame,
             $deadlineAtMs,
-            function (NodeAdmissionOutcome|NodePlacementModeOutcome|ClusterLeaderCommandEnd $outcome) use (
+            function (NodeAdmissionOutcome|NodePlacementModeOutcome|NodeUncordonOutcome|ClusterLeaderCommandEnd $outcome) use (
                 $held, $frame, $reply, $deadlineAtMs,
             ): void {
                 if (!$this->isCurrentPeerSession($held)) {
@@ -4606,7 +4607,8 @@ final class PeerServer extends AbstractTlsServer implements
      * @param string $leaderId Leader selected by the caller
      * @param PeerLeaderCommandDTO $frame Command and the authority term that was selected
      * @param int $deadlineAtMs Caller's absolute UTC upper limit for entering the decision
-     * @param Closure(NodeAdmissionOutcome|NodePlacementModeOutcome|ClusterLeaderCommandEnd): void $onOutcome Told once on a later master turn
+     * @param Closure(NodeAdmissionOutcome|NodePlacementModeOutcome|NodeUncordonOutcome|ClusterLeaderCommandEnd): void $onOutcome
+     *        Told once on a later master turn
      * @throws RandomException When session lookup or peer request admission cannot obtain entropy
      */
     public function forwardLeaderCommand(string $leaderId, PeerLeaderCommandDTO $frame, int $deadlineAtMs, Closure $onOutcome): void
@@ -4665,18 +4667,19 @@ final class PeerServer extends AbstractTlsServer implements
      * A proved refusal survives the transport allowance. An acceptance must still agree with
      * any direct observation of the target's run at the node that opened the request.
      *
-     * @param PeerLeaderCommandResultDTO $reply Reply matching the command, term and target
+     * @param PeerLeaderCommandResultDTO $reply Reply matching the command, term, exact target and consent for uncordon
      * @param ?PeerNodeSession $held Session selected for the request
      * @param ?PeerRequestWire $wire Coordinates actually sent
      * @param Closure(): bool $sameAuthority Whether the selected leader and term still hold
-     * @return NodeAdmissionOutcome|NodePlacementModeOutcome|ClusterLeaderCommandEnd Decision or lost confirmation
+     * @return NodeAdmissionOutcome|NodePlacementModeOutcome|NodeUncordonOutcome|ClusterLeaderCommandEnd Decision or lost confirmation
      */
     private function leaderCommandOutcome(
         PeerLeaderCommandResultDTO $reply, ?PeerNodeSession $held, ?PeerRequestWire $wire, Closure $sameAuthority,
-    ): NodeAdmissionOutcome|NodePlacementModeOutcome|ClusterLeaderCommandEnd {
+    ): NodeAdmissionOutcome|NodePlacementModeOutcome|NodeUncordonOutcome|ClusterLeaderCommandEnd {
         $outcome = $reply->outcome;
         $matches = match ($reply->request->command) {
             CliCommands::CLUSTER_CORDON => $outcome instanceof NodePlacementModeOutcome,
+            CliCommands::CLUSTER_UNCORDON => $outcome instanceof NodeUncordonOutcome,
             CliCommands::CLUSTER_JOIN => $outcome instanceof NodeAdmissionOutcome,
         };
         if (!$matches) {

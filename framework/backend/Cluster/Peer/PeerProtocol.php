@@ -94,11 +94,13 @@ namespace Hilos\Cluster\Peer;
  *      The source refuses stale admission as drain_mismatch (HIL-2780).
  * 66 — peer_visit_claim confirms the host's worker order with the leader before the visit writer can install (HIL-2748).
  * 67 — membership carries the state of the owner's browser entrance, null while it has none (HIL-2781).
+ * 68 — peer_leader_command carries uncordon with the consent to end a drain; its nested reply names the drain,
+ *      the readiness for work and the browser entrance of the node (HIL-2789).
  */
 final class PeerProtocol
 {
     /** @var int Current peer wire-protocol version */
-    public const int VERSION = 67;
+    public const int VERSION = 68;
 
     /**
      * Reports whether a remote-declared protocol version can share this channel.

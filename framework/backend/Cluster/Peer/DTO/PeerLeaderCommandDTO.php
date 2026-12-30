@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace Hilos\Cluster\Peer\DTO;
 
+use Hilos\Cluster\ClusterCommandConstants;
+use Hilos\Cluster\ClusterLeaderCommands;
 use Hilos\Cluster\Exception\PeerTransportException;
 use Hilos\Cluster\Peer\PeerFrameDelivery;
 use Hilos\Cluster\Peer\PeerLane;
@@ -13,27 +15,33 @@ use Hilos\Constants\CommandConstants;
 use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\Socket\DeliveryClass;
 
-/** Operator's cordon or join request addressed to the leader in a specific term. */
+/** Operator's cordon, uncordon or join request addressed to the leader in a specific term. */
 final class PeerLeaderCommandDTO extends PeerDTO
 {
     public const string MESSAGE_TYPE = 'peer_leader_command';
     public const string FIELD_COMMAND = CommandConstants::FIELD_COMMAND;
     public const string FIELD_NODE_ID = CommandConstants::FIELD_NODE_ID;
     public const string FIELD_AUTHORITY_TERM = PeerDTO::FIELD_AUTHORITY_TERM;
+    public const string FIELD_CANCEL_DRAIN = ClusterCommandConstants::FIELD_CANCEL_DRAIN;
 
     /**
      * @param string $nodeId Exact id of the target node
      * @param int $authorityTerm Leadership term the caller addresses
      * @param string $command Operator command to run on the leader
-     * @throws PeerTransportException When the node id is empty or the command is unsupported
+     * @param ?bool $cancelDrain Consent of an uncordon to end a drain, null for every other command
+     * @throws PeerTransportException When the node id is empty, the command is unsupported or the consent does not belong to it
      */
     public function __construct(
         public readonly string $nodeId,
         public readonly int $authorityTerm,
         public readonly string $command = CliCommands::CLUSTER_CORDON,
+        public readonly ?bool $cancelDrain = null,
     ) {
-        if (!in_array($command, [CliCommands::CLUSTER_CORDON, CliCommands::CLUSTER_JOIN], true)) {
+        if (!in_array($command, ClusterLeaderCommands::COMMANDS, true)) {
             throw new PeerTransportException('Unknown peer leader command');
+        }
+        if (($command === CliCommands::CLUSTER_UNCORDON) !== ($cancelDrain !== null)) {
+            throw new PeerTransportException('An uncordon states its consent to end a drain, and no other command does');
         }
         if ($nodeId === '') {
             throw new PeerTransportException('Peer leader command requires a nonempty nodeId');
@@ -55,12 +63,13 @@ final class PeerLeaderCommandDTO extends PeerDTO
     /** @return array<string, mixed> Command payload before adding the request envelope */
     public function toArray(): array
     {
-        return [
+        $fields = [
             self::TYPE => self::MESSAGE_TYPE,
             self::FIELD_COMMAND => $this->command,
             self::FIELD_NODE_ID => $this->nodeId,
             self::FIELD_AUTHORITY_TERM => $this->authorityTerm,
         ];
+        return $this->cancelDrain === null ? $fields : $fields + [self::FIELD_CANCEL_DRAIN => $this->cancelDrain];
     }
 
     /**
@@ -68,7 +77,7 @@ final class PeerLeaderCommandDTO extends PeerDTO
      *
      * @param array<string, mixed> $data Payload carrying the command identity
      * @return static Restored command
-     * @throws PeerTransportException When the command, node id or term is missing or invalid
+     * @throws PeerTransportException When the command, node id, term or consent is missing, invalid or out of place
      */
     public static function fromArray(array $data): static
     {
@@ -77,6 +86,7 @@ final class PeerLeaderCommandDTO extends PeerDTO
                 self::requireString($data, self::FIELD_NODE_ID),
                 self::readAuthorityTerm($data),
                 self::requireString($data, self::FIELD_COMMAND),
+                array_key_exists(self::FIELD_CANCEL_DRAIN, $data) ? self::requireBool($data, self::FIELD_CANCEL_DRAIN) : null,
             );
         } catch (InvalidFormatException $exception) {
             throw new PeerTransportException('Peer leader command is malformed', previous: $exception);

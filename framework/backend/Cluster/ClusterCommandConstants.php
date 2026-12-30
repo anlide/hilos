@@ -38,17 +38,23 @@ final class ClusterCommandConstants
     /** @var string Whether the leader counts the node as a voter */
     public const string FIELD_HAS_VOTE = 'hasVote';
 
-    /** @var string Readiness of the accepted node for placed work */
+    /** @var string Readiness of the accepted or reopened node for placed work */
     public const string FIELD_WORK_READINESS = 'workReadiness';
 
-    /** @var string Cordon reply key: last known placement mode */
+    /** @var string Cordon and uncordon reply key: last known placement mode */
     public const string FIELD_MODE = 'mode';
 
-    /** @var string Cordon reply key: last known placement mode revision */
+    /** @var string Cordon and uncordon reply key: last known placement mode revision */
     public const string FIELD_REVISION = 'revision';
 
-    /** @var string Cordon reply key: whether the node stated the mode on its current session */
+    /** @var string Cordon and uncordon reply key: whether the node stated the mode on its current session */
     public const string FIELD_CONFIRMED = 'confirmed';
+
+    /** @var string Uncordon request key: consent to end an unfinished drain, or one whose record cannot be read */
+    public const string FIELD_CANCEL_DRAIN = 'cancelDrain';
+
+    /** @var string Uncordon reply key: status of the drain record before the order, or null when it was not read */
+    public const string FIELD_DRAIN = 'drain';
 
     /** @var string Readable node name in a node row or join reply */
     public const string FIELD_NODE_NAME = 'name';
@@ -65,7 +71,7 @@ final class ClusterCommandConstants
     /** @var string Inspect node-row key: microtime the node was last observed */
     public const string FIELD_NODE_LAST_SEEN = 'lastSeen';
 
-    /** @var string Inspect node-row key: state of the node's browser entrance as the asked node knows it, or null */
+    /** @var string Inspect node-row and uncordon reply key: state of the node's browser entrance as the asked node knows it, or null */
     public const string FIELD_NODE_BROWSER_ENTRANCE = 'browserEntrance';
 
     /** @var string Inspect reply key: id of the local node whose view this snapshot is */

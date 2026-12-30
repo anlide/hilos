@@ -29,7 +29,7 @@ use Hilos\Socket\Transport\BrowserSignalJsonShape;
  * and placement-view topics publish each node's facts and the leader's routing picture.
  * {@see PeerPlacementModeDTO} orders a node to open or block itself for new placed work, and
  * {@see PeerPlacementModeStatusDTO} is the nested reply naming the mode the node is in.
- * {@see PeerLeaderCommandDTO} describes a cordon or join request to the leader, with
+ * {@see PeerLeaderCommandDTO} carries an operator's cordon, uncordon or join request to the leader, with
  * {@see PeerLeaderCommandResultDTO} as its nested reply.
  * {@see PeerPlacementRequestDTO} asks the leader to place an agent somebody just addressed, and the verdict
  * frame

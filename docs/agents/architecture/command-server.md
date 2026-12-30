@@ -100,8 +100,8 @@ second status and no second key: `STATUS_ERROR` with the sentence under `FIELD_M
    master. An agent-owned command **parks**: the master holds the client connection
    under a fresh opaque `signal.meta.commandAttemptId`, queues a `COMMAND_REQUEST`, and stops
    parsing that socket until the reply. A master-owned command that finishes later,
-   such as `agent:restart`, `cluster:cordon` or `cluster:join`, holds the connection and calls
-   its master entry directly, without a `COMMAND_REQUEST`.
+   such as `agent:restart` or a [leader command](#leader-commands-at-the-command-port),
+   holds the connection and calls its master entry directly, without a `COMMAND_REQUEST`.
 3. **Routing** — `SignalRouter` resolves `COMMAND_REQUEST` to an `AgentDestination`
    via `Hilos::getCommandAgentRoutes()[command]`; the worker delivers it to the
    agent's `onSignalCommand()`.
@@ -173,14 +173,14 @@ See [The node session](transport.md#the-node-session).
 
 ## Leader commands at the command port
 
-`cluster:cordon` and `cluster:join` use the closed command port, including
+`cluster:cordon`, `cluster:uncordon` and `cluster:join` use the closed command port, including
 in production. The accepting master reads the operator's `correlationId` and
 `payload.nodeId`. It trims the id and preserves its case. A missing, non-string
 or blank id is refused as `invalid_node_id`. A standalone daemon answers
 `cluster_disabled`. When the cluster has no ready command entry or known leader,
 the answer is `no_leader`.
 
-For both commands the CLI checks the host and TCP port before connecting.
+For these commands the CLI checks the host and TCP port before connecting.
 It waits up to 15 seconds for one complete reply line. EOF before the newline
 fails the channel immediately. An open socket with no data stays pending.
 Before interpreting either `ok` or `error`, the CLI compares the external
@@ -242,6 +242,40 @@ failure after possible execution uses `unknown`; absent readings use
 
 After a channel diagnostic the CLI prints
 `Node <nodeId>: placement outcome unknown` and exits 1.
+
+## Uncordon at the command port
+
+Send `cluster:uncordon` with `payload.nodeId` and boolean `payload.cancelDrain`.
+Omitting `cancelDrain` at the port means false. Any other type, including null,
+is refused as `invalid_cancel_drain` before calling the leader. The CLI sends
+an explicit boolean, true for the bare `--cancel-drain` flag.
+
+An `ok` reply carries `nodeId`, `result` (`applied` or `unknown`), `mode`,
+`revision`, `confirmed`, `drain`, `workReadiness` and `browserEntrance`.
+`drain` is the record's status before the order (`none`, `complete`,
+`in_progress`, `partial` or null when unread). An already open node returns
+`none` without an order. Readiness and browser entrance come from the leader's
+view at the end of an applied change. `browserEntrance` may be `open`,
+`starting`, `leaving`, `closed` or null. An `unknown` result from the leader
+can carry known `mode`, `revision` and `drain` readings. Its `confirmed` flag
+reflects whether the mode is confirmed. For any `unknown` result,
+`workReadiness` and `browserEntrance` are null. If the hold expires before a
+result arrives or the leader's result is lost before reaching the entry
+master, the reply is `unknown` with null readings and `confirmed: false`.
+
+An `error` reply has a single `message`. A confirmed mode adds the placement
+mode and revision. `drain_active` also names the unfinished drain's status.
+`drain_unconfirmed` means the leader could not read the record. Both refusals
+point to `--cancel-drain` for an operator who consents to reopen anyway.
+
+The [CLI](../cli/commands.md#system-commands) exits 0 for a complete applied
+reply that confirms `open` with an open or absent browser entrance. An `ok`
+reply can also report an unknown outcome, an applied change with an unconfirmed
+mode or an entrance still unavailable. These exit 1. The CLI waits up to 15
+seconds and any repeat is a new manual invocation. The original socket attempt
+is held under its own identifier for up to 30 seconds. Disconnecting releases
+that attempt without cancelling accepted work, and its reply cannot answer the
+repeat.
 
 ## Wiring a command
 

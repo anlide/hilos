@@ -6,6 +6,8 @@ namespace Hilos\Cluster\Placement;
 
 /**
  * Why a command to change the placement mode of a node was refused ({@see NodePlacementModeControl::change()}).
+ *
+ * The two refusals about a drain belong to the lifting of a block alone ({@see NodeDrainControl::open()}).
  */
 enum NodePlacementModeRefusal: string
 {
@@ -26,4 +28,10 @@ enum NodePlacementModeRefusal: string
 
     /** The node refused the order, or answered with another state than the ordered one. */
     case NodeRefused = 'node_refused';
+
+    /** The node holds an unfinished drain, and lifting the block would end it without the operator's consent. */
+    case DrainActive = 'drain_active';
+
+    /** The drain record of the node could not be read, so lifting the block might end a drain nobody was told of. */
+    case DrainUnconfirmed = 'drain_unconfirmed';
 }

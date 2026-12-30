@@ -8,11 +8,14 @@ use Closure;
 use Hilos\Cluster\Admission\NodeAdmissionOutcome;
 use Hilos\Cluster\ClusterCommandConstants;
 use Hilos\Cluster\ClusterLeaderCommandEnd;
+use Hilos\Cluster\ClusterLeaderCommands;
 use Hilos\Cluster\Exception\ClusterConfigurationException;
 use Hilos\Cluster\Exception\ClusterDisabledException;
 use Hilos\Cluster\Peer\PeerFrameDelivery;
 use Hilos\Cluster\Placement\NodePlacementModeOutcome;
+use Hilos\Cluster\Placement\NodePlacementModeRefusal;
 use Hilos\Cluster\Placement\NodePlacementModeResult;
+use Hilos\Cluster\Placement\NodeUncordonOutcome;
 use Hilos\Constants\AgentConstants;
 use Hilos\Constants\CliCommands;
 use Hilos\Constants\CommandChannelWindows;
@@ -200,7 +203,7 @@ class CommandClient extends AbstractClient implements CommandClientInterface
      * @throws SocketException When the read buffer or JSON depth exceeds limits
      * @throws HilosException When a decoded command line refuses to become a DTO at all
      * @throws InvalidArgumentException When the parked request carries a command that cannot be named
-     * @throws RandomException When a cron pause, command parking, cordon or probe release cannot obtain entropy
+     * @throws RandomException When a cron pause, command parking, a leader command or probe release cannot obtain entropy
      * @throws EventLoopException When a held command's native deadline cannot be armed or released
      */
     protected function processReadBuffer(): void
@@ -605,7 +608,7 @@ class CommandClient extends AbstractClient implements CommandClientInterface
                 return;
             }
 
-            if (in_array($request->command, [CliCommands::CLUSTER_CORDON, CliCommands::CLUSTER_JOIN], true)) {
+            if (in_array($request->command, ClusterLeaderCommands::COMMANDS, true)) {
                 $refusal = $this->startLeaderCommand($request);
                 if ($refusal === null) {
                     return;
@@ -651,6 +654,14 @@ class CommandClient extends AbstractClient implements CommandClientInterface
         if ($nodeId === null || $nodeId === '') {
             return CommandReplyDTO::error($correlationId, 'Node id is missing or invalid (invalid_node_id)');
         }
+        $cancelDrain = false;
+        if ($request->command === CliCommands::CLUSTER_UNCORDON
+            && array_key_exists(ClusterCommandConstants::FIELD_CANCEL_DRAIN, $request->payload)) {
+            $cancelDrain = $request->payload[ClusterCommandConstants::FIELD_CANCEL_DRAIN];
+            if (!is_bool($cancelDrain)) {
+                return CommandReplyDTO::error($correlationId, 'Consent to cancel a drain must be true or false (invalid_cancel_drain)');
+            }
+        }
 
         if (Hilos::$cluster?->isEnabled() !== true) {
             return CommandReplyDTO::error($correlationId, "Node {$nodeId}: cluster_disabled");
@@ -665,13 +676,13 @@ class CommandClient extends AbstractClient implements CommandClientInterface
         $attemptId = CommandReplyOrigins::issueAttempt(Hilos::$cluster->localNodeId());
         $request = $request->forAttempt($attemptId);
         $server = $this->server;
-        $deliver = static fn (NodeAdmissionOutcome|NodePlacementModeOutcome|ClusterLeaderCommandEnd $outcome) =>
+        $deliver = static fn (NodeAdmissionOutcome|NodePlacementModeOutcome|NodeUncordonOutcome|ClusterLeaderCommandEnd $outcome) =>
             $server->deliverAttempt($attemptId, self::leaderReply($command, $correlationId, $nodeId, $outcome));
         $starting = true;
         $finished = null;
-        $onOutcome = static function (NodeAdmissionOutcome|NodePlacementModeOutcome|ClusterLeaderCommandEnd $outcome) use (
-            $deliver, &$starting, &$finished,
-        ): void {
+        $onOutcome = static function (
+            NodeAdmissionOutcome|NodePlacementModeOutcome|NodeUncordonOutcome|ClusterLeaderCommandEnd $outcome,
+        ) use ($deliver, &$starting, &$finished): void {
             if ($finished !== null) {
                 return;
             }
@@ -688,6 +699,7 @@ class CommandClient extends AbstractClient implements CommandClientInterface
             match ($command) {
                 CliCommands::CLUSTER_JOIN => $commands->join($nodeId, $deadlineAtMs, $onOutcome),
                 CliCommands::CLUSTER_CORDON => $commands->cordon($nodeId, $deadlineAtMs, $onOutcome),
+                CliCommands::CLUSTER_UNCORDON => $commands->uncordon($nodeId, $cancelDrain, $deadlineAtMs, $onOutcome),
             };
         } catch (RandomException | EventLoopException $failure) {
             // The client I/O guard owns cleanup. Keep inline and later outcomes off this socket.
@@ -709,14 +721,15 @@ class CommandClient extends AbstractClient implements CommandClientInterface
      * @param string $command Held leader command
      * @param string $correlationId Operator's socket correlation
      * @param string $nodeId Validated target node id
-     * @param NodeAdmissionOutcome|NodePlacementModeOutcome|ClusterLeaderCommandEnd $outcome End of the operation or its delivery
+     * @param NodeAdmissionOutcome|NodePlacementModeOutcome|NodeUncordonOutcome|ClusterLeaderCommandEnd $outcome End of the operation
+     *        or its delivery
      * @return CommandReplyDTO Terminal result for the command socket
      */
     private static function leaderReply(
         string $command,
         string $correlationId,
         string $nodeId,
-        NodeAdmissionOutcome|NodePlacementModeOutcome|ClusterLeaderCommandEnd $outcome,
+        NodeAdmissionOutcome|NodePlacementModeOutcome|NodeUncordonOutcome|ClusterLeaderCommandEnd $outcome,
     ): CommandReplyDTO {
         if ($outcome instanceof ClusterLeaderCommandEnd && $outcome !== ClusterLeaderCommandEnd::Unknown) {
             return CommandReplyDTO::error($correlationId, "Node {$nodeId}: {$outcome->value}");
@@ -727,22 +740,45 @@ class CommandClient extends AbstractClient implements CommandClientInterface
             return self::joinReply($correlationId, $nodeId, $admission);
         }
 
-        $placement = $outcome instanceof NodePlacementModeOutcome ? $outcome : null;
+        $uncordon = $outcome instanceof NodeUncordonOutcome ? $outcome : null;
+        $placement = $outcome instanceof NodePlacementModeOutcome ? $outcome : $uncordon?->placement;
         if ($placement?->refusal !== null) {
-            $message = "Node {$nodeId}: {$placement->refusal->value}";
-            if ($placement->confirmed) {
-                $message .= " (placement {$placement->mode->value}, revision {$placement->revision})";
-            }
-            return CommandReplyDTO::error($correlationId, $message);
+            return CommandReplyDTO::error($correlationId, self::placementRefusal($nodeId, $placement, $uncordon?->drain));
         }
 
-        return CommandReplyDTO::ok($correlationId, [
+        $payload = [
             ClusterCommandConstants::FIELD_NODE_ID => $nodeId,
             ClusterCommandConstants::FIELD_RESULT => ($placement?->result ?? NodePlacementModeResult::Unknown)->value,
             ClusterCommandConstants::FIELD_MODE => $placement?->mode?->value,
             ClusterCommandConstants::FIELD_REVISION => $placement?->revision,
             ClusterCommandConstants::FIELD_CONFIRMED => $placement?->confirmed ?? false,
-        ]);
+        ];
+        if ($command === CliCommands::CLUSTER_UNCORDON) {
+            $payload += [
+                ClusterCommandConstants::FIELD_DRAIN => $uncordon?->drain,
+                ClusterCommandConstants::FIELD_WORK_READINESS => $uncordon?->workReadiness?->value,
+                ClusterCommandConstants::FIELD_NODE_BROWSER_ENTRANCE => $uncordon?->browserEntrance?->value,
+            ];
+        }
+        return CommandReplyDTO::ok($correlationId, $payload);
+    }
+
+    /**
+     * @param string $nodeId Target of the cordon or uncordon
+     * @param NodePlacementModeOutcome $placement Refused change of its placement mode
+     * @param ?string $drain Status of its drain record, null when it was not read
+     * @return string Reason with what the leader knows of the node, and the way on when a drain holds the block
+     */
+    private static function placementRefusal(string $nodeId, NodePlacementModeOutcome $placement, ?string $drain): string
+    {
+        $known = $placement->refusal === NodePlacementModeRefusal::DrainActive ? ["drain {$drain}"] : [];
+        if ($placement->confirmed) {
+            array_push($known, "placement {$placement->mode->value}", "revision {$placement->revision}");
+        }
+        $message = "Node {$nodeId}: {$placement->refusal->value}" . ($known === [] ? '' : ' (' . implode(', ', $known) . ')');
+        return in_array($placement->refusal, [NodePlacementModeRefusal::DrainActive, NodePlacementModeRefusal::DrainUnconfirmed], true)
+            ? $message . '. To cancel the drain and reopen the node, repeat with --cancel-drain'
+            : $message;
     }
 
     /**

@@ -7,6 +7,7 @@ namespace Hilos\Tests\Unit\Cluster\Peer;
 use DirectoryIterator;
 use Hilos\Cluster\Admission\NodeAdmissionOutcome;
 use Hilos\Cluster\Admission\NodeAdmissionResult;
+use Hilos\Cluster\Admission\NodeWorkReadiness;
 use Hilos\Cluster\Peer\DTO\PeerAgentStatusDTO;
 use Hilos\Cluster\Peer\DTO\PeerClientFanoutDTO;
 use Hilos\Cluster\Peer\DTO\PeerClientSignalDTO;
@@ -45,6 +46,7 @@ use Hilos\Cluster\Peer\Topic\RtClaimsPicture;
 use Hilos\Cluster\Placement\NodePlacementMode;
 use Hilos\Cluster\Placement\NodePlacementModeOutcome;
 use Hilos\Cluster\Placement\NodePlacementModeResult;
+use Hilos\Cluster\Placement\NodeUncordonOutcome;
 use Hilos\Constants\CliCommands;
 use Hilos\Constants\SignalTypeConstants;
 use Hilos\Core\Router\DTO\SignalDTO;
@@ -158,6 +160,13 @@ final class PeerFrameDeliveryDeclarationTest extends TestCase
             new PeerLeaderCommandDTO('node-b', 2),
             new NodePlacementModeOutcome(NodePlacementModeResult::Applied, null, NodePlacementMode::Blocked, 3, true),
         );
+        $uncordonResult = new PeerLeaderCommandResultDTO(
+            new PeerLeaderCommandDTO('node-b', 2, CliCommands::CLUSTER_UNCORDON, false),
+            new NodeUncordonOutcome(
+                new NodePlacementModeOutcome(NodePlacementModeResult::Applied, null, NodePlacementMode::Open, 4, true),
+                'none', NodeWorkReadiness::Ready, null,
+            ),
+        );
         $joinResult = new PeerLeaderCommandResultDTO(
             new PeerLeaderCommandDTO('node-b', 2, CliCommands::CLUSTER_JOIN),
             new NodeAdmissionOutcome('node-b', NodeAdmissionResult::Pending, null, null, null, null, null, false, null),
@@ -215,6 +224,10 @@ final class PeerFrameDeliveryDeclarationTest extends TestCase
             ],
             'leader command reply' => [
                 new PeerRequestOutcomeDTO(1, DeliveryOutcome::Done, reply: $leaderCommandResult),
+                new PeerFrameDelivery(DeliveryClass::Reliable, PeerLane::Control, afterWrites: false, orderGroups: [PeerOrderGroup::Placement]),
+            ],
+            'uncordon reply' => [
+                new PeerRequestOutcomeDTO(1, DeliveryOutcome::Done, reply: $uncordonResult),
                 new PeerFrameDelivery(DeliveryClass::Reliable, PeerLane::Control, afterWrites: false, orderGroups: [PeerOrderGroup::Placement]),
             ],
             'join reply' => [

@@ -1704,11 +1704,17 @@ implementation responsible for that rule.
 |---|---|---|
 | **Block new placements** | `php cli.php cluster:cordon <nodeId>` uses the closed command port. The current leader decides with quorum and requires the target's own mode statement on its current session | Success reports the confirmed block and its revision. If the outcome is unknown and the block is still needed, repeat the same command manually. A confirmed block returns its existing revision |
 | **Drain** | The internal `NodeDrainControl::request()` is an explicit request to the current leader with a majority. The leader uses the placement mode control and waits for the source to confirm the drain. Operator command (not in the code yet — HIL-2790). Administrator confirmation (not in the code yet — HIL-2798) | Read the original record with `status()`, passing the source start and block revision together. Repeating a request for an existing drain under the same block returns its recorded progress or outcome when known. A successor reconciles outstanding orders before continuing |
-| **Lift the block** | Operator → current leader with quorum, without silently cancelling an active drain (not in the code yet — HIL-2789) | Verify the block is lifted on the same node and confirm a previously drained master's return to the shared browser entrance separately (not in the code yet — HIL-2789). On conflict with an active drain, read back both the placement mode and the drain outcome before retrying (not in the code yet — HIL-2789) |
+| **Lift the block** | `php cli.php cluster:uncordon <nodeId> [--cancel-drain]` uses the closed command port. The leader checks quorum and the node's own mode statement. It reads a blocked node's drain before ordering it open | An unfinished or unread drain requires explicit consent. Success reports the confirmed open mode, revision, drain and both readiness readings. Repeat manually to check an unknown outcome or an unavailable browser entrance |
 | **Admit a node** | `php cli.php cluster:join <nodeId>` on the closed command port of any node reaches the current leader. Acceptance requires quorum and a completed handshake with a working link for a remote target | Compare the node id and accepted start with the target's current run. Correct a refused prerequisite before retrying. Repeat manually after `pending` or `unknown` |
 | **Change one vote** | Operator → current leader with a majority at each step, adding one ready candidate or removing one voter (not in the code yet — HIL-2784) | Reject competing changes (not in the code yet — HIL-2784). Before starting another change, verify the confirmed outcome of this same transition and the corresponding voter set and majority threshold with the current leader holding quorum (not in the code yet — HIL-2784). A refusal leaves the previously accepted voter set in force (not in the code yet — HIL-2784) |
 
-**Drain admission.** While the leader has a majority, requests received
+**Drain admission.** A drain for a node whose uncordon is in progress returns
+`busy`. After checking authority, quorum and the node's own mode statement,
+uncordon returns the existing revision without an order if the node is
+already confirmed `open`. This can occur while drain admission waits for
+confirmation of its first block. If uncordon reaches the competing-operation
+check during drain admission, it returns `busy`.
+While the leader has a majority, drain requests received
 during the same admission share one result. The leader checks that the
 source's confirmed mode and start match its direct route, or its local
 process when draining itself. It calls
@@ -1856,11 +1862,12 @@ A master that remembers no later revision, such as a leader restarted since the
 block, reads a node that lost its file as `open` and restores nothing: masters
 do not exchange the revisions they remember.
 
-Once the block is lifted on a previously drained master, restore routing of
-new browser connections through the shared entrance to that master when it
-is ready (not in the code yet — HIL-2789). Confirm separately from the
-placement mode that a new browser connection through the shared entrance is
-served by that master (not in the code yet — HIL-2789).
+Lifting the block on a drained master retires the drain record and calls the
+browser entrance's restore step. `browsers=open` in the reply is the node's
+announcement that its port is listening again. The configured load balancer
+can then select this master for new browser connections through the shared
+entrance. Checking which master actually serves a new connection through the
+shared entrance belongs to the live scenarios HIL-2802 and HIL-2803.
 
 **Draining a master.** A drain that would take the last open entrance is
 refused with `no_browser_entrance`, as described above. A drain that begins
@@ -2181,6 +2188,8 @@ intermediate thresholds, is in [Changing The Voter Set](voter-set-change.md).
 | Majority lost between moves | Issue no further move. When the majority returns, even in the same term, read the source record and reconcile the actual hosts before continuing |
 | Direct connection returns to the same process | Read the same keyed record over the working route and reconcile outstanding work before resuming |
 | Source opens or restarts | A read with the old start and revision returns `unknown`. A restart preserves the on-disk mode, and a drain for the new process requires a fresh explicit request |
+| Uncordon reports `drain_active` or `drain_unconfirmed` | Check the mode, revision and drain status when present. `drain_unconfirmed` can report just the reason and the consent hint. Repeat with `--cancel-drain` to consent to retiring the unfinished or unread drain record |
+| Uncordon has an unknown outcome or the browser entrance is unavailable | Repeat manually with the same node id. An already open node returns its existing revision and the current readiness readings |
 | Admission retried, first answer arrives late | Compare the accepted id and start with the node's current ones and ignore an answer about an earlier run (`NodeAdmissionOutcome::matchesAccepted()`). A retry or a return keeps the node's one registry entry and does not lift its block |
 | Vote change retried, first answer arrives late | While the outcome of this transition is unknown, start no other change and send the same command again with the same identifier: the leader reports on the change, carries it out, or refuses it when the voter set number has moved on, as in [R8](voter-set-change.md#r8-recognizing-a-repeated-command) (not in the code yet — HIL-2784). Apply the retried change at most once and discard a late reply from an earlier transition even if the voter or threshold matches (not in the code yet — HIL-2784) |
 
@@ -2212,7 +2221,13 @@ entrance and for one whose word is missing on the queried node.
   the block is still needed, repeat the command manually with the same id.
   The current leader checks the mode again and returns an already confirmed
   block at its existing revision.
-- Lift the block (not in the code yet — HIL-2789).
+- `php cli.php cluster:uncordon <nodeId> [--cancel-drain]` lifts the block on
+  the same [closed command port](command-server.md#uncordon-at-the-command-port).
+  An unfinished or unread drain requires `--cancel-drain`. Read the mode and
+  the browser entrance independently. A confirmed open mode with `browsers=open`
+  or `browsers=none` exits 0. If the entrance is still `starting`, `leaving`
+  or `closed`, the open mode stands and the CLI exits 1. Repeat the command
+  manually to read the current state.
 - Drain a node (not in the code yet — HIL-2790).
 - [`php cli.php cluster:join <nodeId>`](../cli/commands.md#system-commands)
   asks the leader to admit a prepared node. Only acceptance with `work=ready`

@@ -74,8 +74,8 @@ final class NodeDrainState
      * Publishes the live local facts, retiring the record on a change of start, revision or mode.
      * Call this from the source's lifecycle, using its own facts even while all peers are absent.
      *
-     * The browser entrance of this node is closed exactly while a begun record lives, so retiring one opens
-     * the entrance again, after the record is gone. Without a begun record the entrance is not touched.
+     * Retiring a begun record calls the entrance's restore step after removing the record. The entrance
+     * can stay closed while the port is busy or return to starting while it waits for readiness.
      *
      * @param string $start Current local process start
      * @param NodePlacementModeState $mode Current confirmed local placement mode

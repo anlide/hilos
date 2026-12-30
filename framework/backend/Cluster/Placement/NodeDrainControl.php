@@ -6,9 +6,13 @@ namespace Hilos\Cluster\Placement;
 
 use Closure;
 use Generator;
+use Hilos\Cluster\Admission\NodeWorkReadiness;
 use Hilos\Cluster\BrowserEntranceState;
 use Hilos\Cluster\ClusterNode;
+use Hilos\Cluster\ClusterRegistry;
 use Hilos\Cluster\Consensus\ClusterCoordinator;
+use Hilos\Cluster\Exception\ClusterConfigurationException;
+use Hilos\Cluster\Exception\ClusterDisabledException;
 use Hilos\Cluster\Exception\ClusterException;
 use Hilos\Cluster\Exception\PeerTransportException;
 use Hilos\Cluster\LeadershipTerm;
@@ -30,7 +34,8 @@ use Throwable;
 use WeakReference;
 
 /**
- * Leader entry for one explicit drain or a read of an existing key. The source owns the record.
+ * Leader entry for one explicit drain, a read of an existing key, or the lifting of a block, which ends the drain
+ * under it. The source owns the record.
  * Execution slots and their exact move evidence live for one leader's pass.
  */
 final class NodeDrainControl
@@ -51,6 +56,9 @@ final class NodeDrainControl
 
     /** @var array<string, list<Closure(NodeDrainReport): void>> Callers sharing the current admission by source */
     private array $waiting = [];
+
+    /** @var array<string, true> Nodes whose block is being lifted, from before the read of the record until the answer */
+    private array $opening = [];
 
     /** @var array<string, NodeDrainPass> Execution slot per source */
     private array $passes = [];
@@ -154,6 +162,7 @@ final class NodeDrainControl
         $term = $this->leadingTerm();
         // A blocked node may already hold a drain. Its record answers a repeat, and a begin still owed is checked there.
         $reason = $this->preflight($term, $node)
+            ?? (isset($this->opening[$nodeId]) ? NodeDrainReport::BUSY : null)
             ?? ($node->placementMode === NodePlacementMode::Blocked ? null : $this->entranceRefusal($node));
         if ($reason !== null) {
             $done($this->refused($nodeId, $reason));
@@ -183,6 +192,79 @@ final class NodeDrainControl
                 throw $failure;
             }
             $done($this->unknown($nodeId));
+        }
+    }
+
+    /**
+     * Returns an already confirmed open mode without an order, even during drain admission.
+     * Drain admission returns busy while uncordon is in progress. At the competing-operation check, uncordon
+     * returns busy during drain admission or another uncordon. An unfinished or unread drain requires consent to open.
+     *
+     * @param string $nodeId Node to open for placement
+     * @param bool $cancelDrain Consent to end a drain that is unfinished or whose record cannot be read
+     * @param Closure(NodeUncordonOutcome): void $reply Told once how the command ended, possibly inline
+     * @throws ClusterDisabledException When cluster mode is disabled
+     * @throws ClusterConfigurationException When the node config is missing or invalid
+     * @throws EnvException When a cluster env value cannot be read
+     * @throws RandomException When the transport cannot obtain entropy, after the caller was told
+     */
+    public function open(string $nodeId, bool $cancelDrain, Closure $reply): void
+    {
+        $registry = Hilos::$cluster->registry();
+        $node = $registry->node($nodeId);
+        $term = $this->leadingTerm();
+        if ($term === null || !$this->hasQuorum() || $node?->placementStatedRevision === null
+            || ($node->placementConfirmed() && $node->placementMode === NodePlacementMode::Open)) {
+            // The mode control answers each of these by itself, with no order.
+            $this->modes->change(
+                $nodeId,
+                NodePlacementMode::Open,
+                static function (NodePlacementModeOutcome $placement) use ($registry, $nodeId, $reply): void {
+                    $applied = $placement->result === NodePlacementModeResult::Applied;
+                    $reply(self::uncordoned($registry, $nodeId, $placement, $applied ? NodeDrainReport::NONE : null));
+                },
+            );
+            return;
+        }
+        if (isset($this->waiting[$nodeId]) || isset($this->opening[$nodeId])) {
+            $reply(self::uncordoned($registry, $nodeId, $this->openingRefused($nodeId, NodePlacementModeRefusal::Busy), null));
+            return;
+        }
+
+        $generation = $this->generation;
+        $this->opening[$nodeId] = true;
+        $answered = false;
+        $done = function (NodePlacementModeOutcome $placement, ?string $drain) use ($registry, $nodeId, $generation, $reply, &$answered): void {
+            if ($answered) {
+                return;
+            }
+            $answered = true;
+            if ($generation === $this->generation) {
+                unset($this->opening[$nodeId]);
+            }
+            $reply(self::uncordoned($registry, $nodeId, $placement, $drain));
+        };
+        $request = $this->openingRead($node, $term);
+        if ($request === null) {
+            $this->orderOpening($node, $term, $generation, $cancelDrain, null, $done);
+            return;
+        }
+        try {
+            $this->mesh->requestDrain($nodeId, $request,
+                function (PeerRequestOutcome $outcome) use ($node, $term, $generation, $cancelDrain, $request, $done, &$answered): void {
+                    // An entropy refusal ends the command at once, and the transport can still tell how the read ended.
+                    if ($answered) {
+                        return;
+                    }
+                    $page = $outcome->reply;
+                    $read = $outcome->outcome === DeliveryOutcome::Done && $page instanceof PeerNodeDrainStatusDTO && $page->matchesRequest($request);
+                    $this->orderOpening($node, $term, $generation, $cancelDrain, $read ? $page->status : null, $done);
+                },
+                fn (): bool => $this->openingRefusal($node, $term, $generation) === null,
+            );
+        } catch (Throwable $failure) {
+            $done($this->modeOutcome($nodeId, NodePlacementModeResult::Unknown), null);
+            throw $failure;
         }
     }
 
@@ -220,7 +302,7 @@ final class NodeDrainControl
         $this->epoch = null;
         $this->scan = null;
         $this->afterHeartbeat = [];
-        $this->sources = $this->passes = $this->ready = $this->watching = $this->waiting = [];
+        $this->sources = $this->passes = $this->ready = $this->watching = $this->waiting = $this->opening = [];
         $this->capacity = $this->destinations = [];
         $this->destinationCapacities = [];
         $this->checking = null;
@@ -1571,6 +1653,130 @@ final class NodeDrainControl
                 $denied = $this->admissionRefusal($nodeId, $term, $start, $revision);
                 return false;
             },
+        );
+    }
+
+    /**
+     * @param ClusterNode $node Node whose block is to be lifted
+     * @param int $term Term of the command
+     * @return ?PeerNodeDrainDTO Read of the first page of its record, null when the node confirms no block that can hold
+     *                           one or no live route leads to its process
+     */
+    private function openingRead(ClusterNode $node, int $term): ?PeerNodeDrainDTO
+    {
+        if (!$node->placementConfirmed() || $node->start === null || $this->mesh->drainStart($node->nodeId) !== $node->start) {
+            return null;
+        }
+        try {
+            return new PeerNodeDrainDTO($term, $node->start, $node->placementRevision, PeerNodeDrainDTO::READ);
+        } catch (PeerTransportException) {
+            // A block at revision 0 is the key of no record.
+            return null;
+        }
+    }
+
+    /**
+     * Orders the node open unless that would end a drain without consent.
+     *
+     * @param ClusterNode $node Node as it was when the command was accepted
+     * @param int $term Term of the command
+     * @param int $generation Generation of the command
+     * @param bool $cancelDrain Consent to end a drain that is unfinished or whose record was not read
+     * @param ?string $drain Status of the record, null when it was not read
+     * @param Closure(NodePlacementModeOutcome, ?string): void $done Ends the command, only the first call counts
+     * @throws ClusterDisabledException When cluster mode is disabled
+     * @throws ClusterConfigurationException When the node config is missing or invalid
+     * @throws EnvException When a cluster env value cannot be read
+     * @throws RandomException When the transport cannot obtain entropy
+     */
+    private function orderOpening(
+        ClusterNode $node, int $term, int $generation, bool $cancelDrain, ?string $drain, Closure $done,
+    ): void {
+        $nodeId = $node->nodeId;
+        $refusal = $this->openingRefusal($node, $term, $generation);
+        if ($refusal !== null) {
+            // The status was read for facts that no longer hold.
+            $done($this->openingRefused($nodeId, $refusal), null);
+            return;
+        }
+        if (!$cancelDrain && $drain !== NodeDrainReport::NONE && $drain !== NodeDrainReport::COMPLETE) {
+            $refusal = $drain === null ? NodePlacementModeRefusal::DrainUnconfirmed : NodePlacementModeRefusal::DrainActive;
+            $done($this->openingRefused($nodeId, $refusal), $drain);
+            return;
+        }
+
+        $denied = null;
+        try {
+            $this->modes->change(
+                $nodeId,
+                NodePlacementMode::Open,
+                function (NodePlacementModeOutcome $placement) use ($node, $term, $generation, $drain, $done, &$denied): void {
+                    if ($placement->orderNotHandled) {
+                        $refusal = $denied ?? $this->openingRefusal($node, $term, $generation);
+                        $placement = $refusal === null ? $placement : $this->openingRefused($node->nodeId, $refusal);
+                    } elseif ($placement->result === NodePlacementModeResult::Applied
+                        && ($generation !== $this->generation || !$this->holdsAuthority($term))) {
+                        // A later leader may have changed the node since, and this one no longer hears of it first.
+                        $placement = $this->modeOutcome($node->nodeId, NodePlacementModeResult::Unknown);
+                    }
+                    $done($placement, $drain);
+                },
+                function () use ($node, $term, $generation, &$denied): bool {
+                    $denied = $this->openingRefusal($node, $term, $generation);
+                    return $denied === null;
+                },
+            );
+        } catch (Throwable $failure) {
+            $done($this->modeOutcome($nodeId, NodePlacementModeResult::Unknown), $drain);
+            throw $failure;
+        }
+    }
+
+    /**
+     * Compares the leader and the node with what they were when the lifting of the block was accepted. The mode may be
+     * unconfirmed: consent covers that. A cut link is no change either, the transport tells how the order ended.
+     *
+     * @param ClusterNode $seen Node as it was then
+     * @param int $term Term of the command
+     * @param int $generation Generation of the command
+     * @return ?NodePlacementModeRefusal Why an order may not leave any more, null while it may
+     */
+    private function openingRefusal(ClusterNode $seen, int $term, int $generation): ?NodePlacementModeRefusal
+    {
+        $node = $this->node($seen->nodeId);
+        return match (true) {
+            $this->leadingTerm() === $term && !$this->hasQuorum() => NodePlacementModeRefusal::NoQuorum,
+            $generation !== $this->generation || !$this->holdsAuthority($term) => NodePlacementModeRefusal::NotLeader,
+            $node?->start !== $seen->start, $node?->placementRevision !== $seen->placementRevision,
+            !in_array($this->mesh->drainStart($seen->nodeId), [null, $seen->start], true) => NodePlacementModeRefusal::ModeUnconfirmed,
+            default => null,
+        };
+    }
+
+    private function openingRefused(string $nodeId, NodePlacementModeRefusal $refusal): NodePlacementModeOutcome
+    {
+        Logger::warning("Placement mode: the change of node '{$nodeId}' to open is refused: {$refusal->value}");
+        return $this->modeOutcome($nodeId, NodePlacementModeResult::Refused, $refusal);
+    }
+
+    private function modeOutcome(
+        string $nodeId, NodePlacementModeResult $result, ?NodePlacementModeRefusal $refusal = null,
+    ): NodePlacementModeOutcome {
+        $node = $this->node($nodeId);
+        return new NodePlacementModeOutcome(
+            $result, $refusal, $node?->placementMode, $node?->placementRevision, $node?->placementConfirmed() === true,
+        );
+    }
+
+    private static function uncordoned(
+        ClusterRegistry $registry, string $nodeId, NodePlacementModeOutcome $placement, ?string $drain,
+    ): NodeUncordonOutcome {
+        $applied = $placement->result === NodePlacementModeResult::Applied;
+        return new NodeUncordonOutcome(
+            $placement,
+            $drain,
+            $applied ? NodeWorkReadiness::of($registry, $nodeId) : null,
+            $applied ? $registry->node($nodeId)?->browserEntrance : null,
         );
     }
 
