@@ -1,14 +1,5 @@
-import https from 'node:https'
-
-import { standAddresses } from '../../../../framework/frontend/scripts/standAddresses.mjs'
+import { waitForStandAddresses } from '../../../../framework/frontend/scripts/standAddressReadiness.mjs'
 import { clearMail } from '../../../../framework/frontend/scripts/standMailbox.mjs'
-
-import {
-  READY_TIMEOUT_MS,
-  probeStatic,
-  probeWebSocketUpgrade,
-  waitUntilReady,
-} from '../../../../framework/frontend/scripts/standReady.mjs'
 
 /**
  * Blocks until the test stack is fully ready — on every address the runner
@@ -28,18 +19,7 @@ async function globalSetup(): Promise<void> {
   // A host-side run gets the default of playwright.config.ts, set here so that
   // the specs find it too: they read the addresses through standAddresses().
   process.env.BASE_URL ??= 'https://localhost:8447'
-  const { primary, additional } = standAddresses()
-  const agent = new https.Agent({ rejectUnauthorized: false })
-  const deadline = Date.now() + READY_TIMEOUT_MS
-
-  for (const address of [primary, ...additional]) {
-    await waitUntilReady(`App at ${address}`, deadline, () =>
-      probeStatic(address, agent),
-    )
-    await waitUntilReady(`WebSocket at ${address}/ws`, deadline, () =>
-      probeWebSocketUpgrade(address, agent),
-    )
-  }
+  await waitForStandAddresses()
   await clearMail()
 }
 

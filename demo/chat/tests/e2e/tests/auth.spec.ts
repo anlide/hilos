@@ -36,6 +36,7 @@ import {
   cleanupFixtures,
   createTestUser,
   grantAdminToSelf,
+  readPrimaryLinkUrl,
   separateSessionAddress,
   sharedSessionAddresses,
   acceptTermsAsNewAccount,
@@ -55,7 +56,6 @@ import { setAdmin } from '../../../../../framework/frontend/scripts/adminGrant.m
 import { holdLegalRevision } from '../../../../../framework/frontend/scripts/legal.mjs'
 import {
   readMagicLinkCode,
-  readMagicLinkUrl,
   readRegisterCode,
 } from '../../../../../framework/frontend/scripts/mail.mjs'
 import { standAddresses } from '../../../../../framework/frontend/scripts/standAddresses.mjs'
@@ -612,26 +612,6 @@ async function orderSignInLetter(page: Page, email: string): Promise<void> {
   await expect(page.getByTestId('auth-code')).toBeVisible()
 }
 
-/**
- * Read the sign-in link out of the letter and prove it is whole: it opens the
- * return route on the primary address, wherever the letter was ordered, with the
- * member's own email encoded in the query and a token beside it.
- *
- * @param email The address the letter was sent to.
- * @returns The sign-in URL exactly as the letter spells it.
- */
-async function readPrimaryLinkUrl(email: string): Promise<string> {
-  const url = await readMagicLinkUrl(email)
-  const parsed = new URL(url)
-  expect(parsed.origin).toBe(standAddresses().primary)
-  expect(parsed.pathname).toBe('/auth/magic')
-  expect(parsed.search).toContain(`email=${encodeURIComponent(email)}`)
-  expect(parsed.searchParams.get('email')).toBe(email)
-  expect(parsed.searchParams.get('token')).toBeTruthy()
-
-  return url
-}
-
 test('finishes a sign-in letter ordered on the additional address: the link on the primary one, the code where it was asked for', async ({
   browser,
   page,
@@ -645,7 +625,7 @@ test('finishes a sign-in letter ordered on the additional address: the link on t
   await test.step('the link signs in on the primary address and leaves the asking tab a guest', async () => {
     const member = await seedTestUser({ email: uniqueEmail() })
     await orderSignInLetter(page, member.email)
-    const linkUrl = await readPrimaryLinkUrl(member.email)
+    const linkUrl = await readPrimaryLinkUrl(expect, member.email, primary)
 
     // The same browser, so the two tabs differ by the address alone: a session
     // the installation shared between its addresses would show up here.
@@ -673,7 +653,7 @@ test('finishes a sign-in letter ordered on the additional address: the link on t
     const member = await seedTestUser({ email: uniqueEmail() })
     await clickSubmit(expect, page.getByTestId('auth-restart'))
     await orderSignInLetter(page, member.email)
-    await readPrimaryLinkUrl(member.email)
+    await readPrimaryLinkUrl(expect, member.email, primary)
 
     await typeInto(
       page.getByTestId('auth-code'),

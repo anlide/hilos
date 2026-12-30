@@ -1,5 +1,6 @@
 import { test, expect } from '../test.js'
 import { readFile } from 'node:fs/promises'
+import { expectCrawlerFiles } from '../../../../../framework/frontend/e2e/index.js'
 import { standAddresses } from '../../../../../framework/frontend/scripts/standAddresses.mjs'
 
 // SSG (build-and-docker.md): the public footer pages are prerendered to static
@@ -43,19 +44,14 @@ test('the public pages and crawler files are served prerendered', async ({
     const { primary } = standAddresses()
     const robots = await request.get('/robots.txt')
     expect(robots.status()).toBe(200)
-    expect(await robots.text()).toBe(
-      `User-agent: *\nAllow: /\nSitemap: ${primary}/sitemap.xml\n`,
-    )
-
     const sitemap = await request.get('/sitemap.xml')
     expect(sitemap.status()).toBe(200)
-    expect((await sitemap.text()).match(/<loc>[^<]*<\/loc>/g)?.sort()).toEqual([
-      `<loc>${primary}/</loc>`,
-      `<loc>${primary}/about</loc>`,
-      `<loc>${primary}/license</loc>`,
-      `<loc>${primary}/privacy</loc>`,
-      `<loc>${primary}/terms</loc>`,
-    ])
+    expectCrawlerFiles(
+      expect,
+      primary,
+      await robots.text(),
+      await sitemap.text(),
+    )
   })
 })
 

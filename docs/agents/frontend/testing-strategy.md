@@ -1499,7 +1499,7 @@ when the stand declares none on that host.
 The rule binds new and edited code. A stand host spelled in a spec written
 before it is not a precedent: do not copy it, and replace it when you edit the
 lines that carry it.
-The older specs take their addresses the same way (not in the code yet — HIL-2834).
+The crawler file checks in Chat, Tasks and Polls use the runner's primary address.
 
 **Only the `addressMove` fixture changes the primary address, and only in the
 address-move cycle.** A scenario under a demo's ordinary `tests/` directory

@@ -1,5 +1,7 @@
 import { test, expect } from '../test.js'
 import { readFile } from 'node:fs/promises'
+import { expectCrawlerFiles } from '../../../../../framework/frontend/e2e/index.js'
+import { standAddresses } from '../../../../../framework/frontend/scripts/standAddresses.mjs'
 
 // SSG (build-and-docker.md): the public footer pages are prerendered to static
 // HTML through Vue's native server renderer, so a crawler — or any no-JS fetch —
@@ -64,22 +66,19 @@ test('the public pages and crawler files are served prerendered', async ({
   })
 
   await test.step('robots.txt and sitemap.xml advertise the public surface', async () => {
+    // The build writes the first entry of the stand's HILOS_ORIGINS, which is
+    // the stand's primary address.
+    const { primary } = standAddresses()
     const robots = await request.get('/robots.txt')
     expect(robots.status()).toBe(200)
-    // Every address is the first one of the stand's HILOS_ORIGINS.
-    expect(await robots.text()).toBe(
-      'User-agent: *\nAllow: /\nSitemap: https://chat-nginx-test/sitemap.xml\n',
-    )
-
     const sitemap = await request.get('/sitemap.xml')
     expect(sitemap.status()).toBe(200)
-    expect((await sitemap.text()).match(/<loc>[^<]*<\/loc>/g)?.sort()).toEqual([
-      '<loc>https://chat-nginx-test/</loc>',
-      '<loc>https://chat-nginx-test/about</loc>',
-      '<loc>https://chat-nginx-test/license</loc>',
-      '<loc>https://chat-nginx-test/privacy</loc>',
-      '<loc>https://chat-nginx-test/terms</loc>',
-    ])
+    expectCrawlerFiles(
+      expect,
+      primary,
+      await robots.text(),
+      await sitemap.text(),
+    )
   })
 })
 

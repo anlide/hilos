@@ -7,7 +7,6 @@ import {
 } from '../../../../../framework/frontend/scripts/standMailbox.mjs'
 import {
   readMagicLinkCode,
-  readMagicLinkUrl,
   readPasswordResetCode,
   readRegisterCode,
 } from '../../../../../framework/frontend/scripts/mail.mjs'
@@ -32,6 +31,7 @@ import {
   PAGE_REFUSED,
   gotoAuthReturn,
   gotoPage,
+  readPrimaryLinkUrl,
   acceptTermsAsNewAccount,
   chooseAccount,
   confirmConsent,
@@ -264,44 +264,6 @@ test('shows the surface in place of an admin page a guest is refused', async ({
 // walked, because on Angular neither had ever been opened by anything.
 
 /**
- * Read the sign-in link out of the letter and prove it is whole: it opens the
- * return route on the address this page stands on, with the member's own email
- * encoded in the query and a token beside it.
- *
- * @param page A page standing on the stand's primary address.
- * @param email The address the letter was sent to.
- * @returns The sign-in URL exactly as the letter spells it.
- */
-async function readPrimaryLinkUrl(page: Page, email: string): Promise<string> {
-  const url = await readMagicLinkUrl(email)
-  const parsed = new URL(url)
-  expect(parsed.origin).toBe(new URL(page.url()).origin)
-  expect(parsed.pathname).toBe('/auth/magic')
-  expect(parsed.search).toContain(`email=${encodeURIComponent(email)}`)
-  expect(parsed.searchParams.get('email')).toBe(email)
-  expect(parsed.searchParams.get('token')).toBeTruthy()
-
-  return url
-}
-
-/**
- * The path and query of a sign-in link, as the address bar should hold it.
- *
- * The letter carries an absolute URL on the installation's primary address, the
- * first one in `HILOS_ORIGINS`, which is the address the stand itself is opened
- * on. {@link readPrimaryLinkUrl} proves that on the letter as it arrived; what is
- * left for the click is the path and query.
- *
- * @param url The sign-in URL exactly as the letter spells it.
- * @returns Its path and query, for `gotoAuthReturn`.
- */
-function returnPath(url: string): string {
-  const parsed = new URL(url)
-
-  return `${parsed.pathname}${parsed.search}`
-}
-
-/**
  * How far past the suite's own cap the sign-in link walk may run.
  *
  * Three sign-ins, each waiting on its own letter, take about 31 s on an idle box,
@@ -378,12 +340,12 @@ test('walks both halves of the sign-in link, and turns a tampered one down', asy
     // The click itself: a full browser load of the return route, which is the
     // one navigation this demo's App serves without HilosView at all — the relay
     // replaces the outlet while the path matches.
-    await gotoAuthReturn(
+    const url = await readPrimaryLinkUrl(
       expect,
-      page,
-      returnPath(await readPrimaryLinkUrl(page, email)),
-      'auth-magic',
+      email,
+      new URL(page.url()).origin,
     )
+    await gotoAuthReturn(expect, page, url, 'auth-magic')
 
     // Home, signed in: the relay navigates on success and the session it
     // upgraded is the one this tab is holding.
@@ -418,14 +380,11 @@ test('walks both halves of the sign-in link, and turns a tampered one down', asy
     // A token nobody minted. The point is WHICH screen answers: a refusal that
     // reached the server looks like this, and a click that reached nobody would
     // look exactly the same.
-    const tampered = new URL(await readPrimaryLinkUrl(page, email))
-    tampered.searchParams.set('token', 'not-the-token-that-was-mailed')
-    await gotoAuthReturn(
-      expect,
-      page,
-      returnPath(tampered.toString()),
-      'auth-magic',
+    const tampered = new URL(
+      await readPrimaryLinkUrl(expect, email, new URL(page.url()).origin),
     )
+    tampered.searchParams.set('token', 'not-the-token-that-was-mailed')
+    await gotoAuthReturn(expect, page, tampered.toString(), 'auth-magic')
 
     await expect(page.getByTestId('auth-magic-error')).toBeVisible()
     await expect(page.getByTestId('auth-magic-to-login')).toBeVisible()

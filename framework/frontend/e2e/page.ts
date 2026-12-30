@@ -224,16 +224,16 @@ export async function navigateByHistory(
  *
  * @param expect The calling spec's Playwright expect.
  * @param page The Playwright page.
- * @param pathWithQuery Path and query of the return route, as the link carries it.
+ * @param url Absolute return URL from the link, or a path with query resolved against the runner's base URL.
  * @param relayId The `data-id` of the relay screen that owns the route.
  */
 export async function gotoAuthReturn(
   expect: Expect,
   page: Page,
-  pathWithQuery: string,
+  url: string,
   relayId: string,
 ): Promise<void> {
-  await page.goto(pathWithQuery)
+  await page.goto(url)
   await expect(page.getByTestId(relayId)).toBeAttached()
 }
 

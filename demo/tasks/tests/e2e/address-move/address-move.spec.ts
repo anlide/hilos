@@ -17,6 +17,7 @@ import {
   expectOAuthCallback,
   gotoPage,
   logout,
+  readPrimaryLinkUrl,
   signUpAs,
   type TestCleanup,
   typeInto,
@@ -25,7 +26,6 @@ import {
 } from '../../../../../framework/frontend/e2e/index.js'
 import { resolveHilosPath } from '../../../../../framework/frontend/core/src/routing/hilosAdmin.js'
 import { HilosPages } from '../../../../../framework/frontend/core/src/routing/hilosPages.js'
-import { readMagicLinkUrl } from '../../../../../framework/frontend/scripts/mail.mjs'
 import { standAddresses } from '../../../../../framework/frontend/scripts/standAddresses.mjs'
 import { declareOAuthAccount } from '../../../../../framework/frontend/scripts/standOAuth.mjs'
 import { seedTestUser } from '../../../../../framework/frontend/scripts/testUser.mjs'
@@ -77,26 +77,27 @@ test.use({
 })
 
 /**
- * Order the sign-in letter of a person without a password and read the address its
- * link leads to.
+ * Order the sign-in letter of a person without a password and check that the
+ * delivered link is whole and targets the expected primary address.
  *
  * @param page The page to order it on; a guest there.
  * @param address The address of the installation to order it at.
  * @param email The person's email.
- * @returns The origin of the link in the letter.
+ * @param expectedPrimary The primary origin the link in the letter must carry.
  */
-async function signInLetterOrigin(
+async function expectSignInLetter(
   page: Page,
   address: string,
   email: string,
-): Promise<string> {
+  expectedPrimary: string,
+): Promise<void> {
   await gotoPage(expect, page, `${address}/profile`)
   await expect(page.getByTestId('auth-surface')).toBeVisible()
   await typeInto(page.getByTestId('auth-identifier'), email)
   await clickSubmit(expect, page.getByTestId('auth-icon-magic-link'))
   await expect(page.getByTestId('auth-code')).toBeVisible()
 
-  return new URL(await readMagicLinkUrl(email)).origin
+  await readPrimaryLinkUrl(expect, email, expectedPrimary)
 }
 
 test('people keep their accounts when the installation moves to another primary address', async ({
@@ -201,12 +202,12 @@ test('people keep their accounts when the installation moves to another primary 
   const guest = await guestContext.newPage()
 
   await test.step('a letter ordered on the former address leads to the new primary one', async () => {
-    expect(await signInLetterOrigin(guest, former, email)).toBe(primary)
+    await expectSignInLetter(guest, former, email, primary)
   })
 
   await test.step('the next preparation brings a stand left moved back to its own address', async () => {
     await addressMove.prepare()
 
-    expect(await signInLetterOrigin(guest, former, member.email)).toBe(former)
+    await expectSignInLetter(guest, former, member.email, former)
   })
 })
