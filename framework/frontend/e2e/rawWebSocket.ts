@@ -6,6 +6,7 @@ import type { Socket } from 'node:net'
 import type { BrowserContext } from '@playwright/test'
 
 import { createStandCommandChannel } from '../scripts/standCommand.mjs'
+import { STAND_MASTER_COOKIE } from './cluster.js'
 
 // A browser socket the master hears nothing from, as a spec needs it to prove
 // liveness (HIL-1566): the master pings a silent socket with an RFC ping, doubts it
@@ -89,6 +90,11 @@ export interface UpgradeAddress {
   readonly host: string
   /** The `Origin` header: the address of the page that opens the socket. */
   readonly origin: string
+  /**
+   * Optional cluster stand master selected through the stand's master cookie;
+   * omitted by default so the upgrade sends no `Cookie` header.
+   */
+  readonly standMaster?: string
 }
 
 /** What the server answered to one upgrade request. */
@@ -337,11 +343,12 @@ export async function openRawWebSocket(
 /**
  * Ask the stand for one socket under a given address and report the answer, a
  * refusal as well as a switch. The connection always goes to the stand's base URL
- * and only the two headers change, so an address nothing listens on can be named.
- * No cookie is sent, and a socket the server opened is closed at once.
+ * and only the request headers change, so an address nothing listens on can be
+ * named. No cookie is sent unless `address.standMaster` selects a cluster stand
+ * master, and a socket the server opened is closed at once.
  *
  * @param stand The project's base URL and its certificate rule.
- * @param address The `Host` and `Origin` the request names.
+ * @param address The `Host`, `Origin`, and optional cluster stand master the request names.
  * @returns The status and the headers of the answer.
  */
 export async function attemptUpgrade(
@@ -352,16 +359,23 @@ export async function attemptUpgrade(
     throw new Error('An upgrade needs the base URL of the stand')
   }
   const url = new URL(SOCKET_PATH, stand.baseURL)
+  const headers: Record<string, string> = {
+    Connection: 'Upgrade',
+    Upgrade: 'websocket',
+    'Sec-WebSocket-Version': '13',
+    'Sec-WebSocket-Key': randomBytes(16).toString('base64'),
+    Host: address.host,
+    Origin: address.origin,
+  }
+  if (address.standMaster !== undefined) {
+    if (!/^[a-zA-Z0-9_-]+$/.test(address.standMaster)) {
+      throw new Error(`Invalid stand master: ${address.standMaster}`)
+    }
+    headers.Cookie = `${STAND_MASTER_COOKIE}=${address.standMaster}`
+  }
 
   return new Promise((resolve, reject) => {
-    const request = upgradeRequest(url, stand, {
-      Connection: 'Upgrade',
-      Upgrade: 'websocket',
-      'Sec-WebSocket-Version': '13',
-      'Sec-WebSocket-Key': randomBytes(16).toString('base64'),
-      Host: address.host,
-      Origin: address.origin,
-    })
+    const request = upgradeRequest(url, stand, headers)
     const answer = ({ statusCode, headers }: http.IncomingMessage) =>
       resolve({ status: statusCode, headers })
     request.on('upgrade', (response, socket) => {

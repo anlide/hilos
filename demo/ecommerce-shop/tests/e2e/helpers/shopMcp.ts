@@ -1,4 +1,6 @@
 import { readFileSync } from 'node:fs'
+import http from 'node:http'
+import https from 'node:https'
 import { createRequire } from 'node:module'
 import { dirname, resolve } from 'node:path'
 
@@ -9,6 +11,7 @@ import {
 } from '@modelcontextprotocol/client'
 import type { APIRequestContext, Expect } from '@playwright/test'
 
+import { STAND_MASTER_COOKIE } from '../../../../../framework/frontend/e2e/index.js'
 import {
   createStandMcpFetch,
   standMcpUrl,
@@ -17,8 +20,228 @@ import {
 const PROTOCOL_VERSION = '2026-07-28'
 const EXPECTED_SDK_VERSION = '2.6.0'
 const MCP_CLIENT_PACKAGE = '@modelcontextprotocol/client'
+const STAND_HTTP_RESERVED_HEADERS = new Set([
+  'authorization',
+  'cookie',
+  'host',
+  'origin',
+])
 
 const require = createRequire(import.meta.url)
+
+/** JSON-RPC request identifier allowed by the direct MCP helper. */
+export type ShopMcpRequestId = string | number
+
+/** Headers and JSON-RPC body of one direct `POST /mcp` request. */
+export interface ShopMcpDirectRequest {
+  readonly path: '/mcp'
+  readonly headers: Readonly<Record<string, string>>
+  readonly data: {
+    readonly jsonrpc: '2.0'
+    readonly id: ShopMcpRequestId
+    readonly method: string
+    readonly params: Record<string, unknown>
+  }
+}
+
+/** Target stand connection details for direct, sessionless HTTP requests. */
+export interface StandHttpTarget {
+  readonly baseURL: string
+  readonly ignoreHTTPSErrors?: boolean
+  readonly timeoutMs?: number
+}
+
+/** One direct, sessionless, non-redirecting HTTP request to the stand entry. */
+export interface StandHttpRequestOptions {
+  readonly method: 'GET' | 'POST'
+  readonly path: string
+  readonly host: string
+  readonly origin?: string
+  readonly standMaster?: string
+  readonly headers?: Readonly<Record<string, string>>
+  readonly body?: string
+}
+
+/** Raw HTTP answer from the stand entry without following redirects. */
+export interface StandHttpResponse {
+  readonly status: number
+  readonly headers: http.IncomingHttpHeaders
+  readonly body: string
+}
+
+/** Options for one raw, sessionless `POST /mcp` call through the stand entry. */
+export interface DirectShopMcpRequestOptions {
+  readonly id: ShopMcpRequestId
+  readonly method: string
+  readonly params?: Record<string, unknown>
+  readonly host: string
+  readonly origin?: string
+  readonly standMaster?: string
+  readonly headers?: Readonly<Record<string, string>>
+}
+
+/**
+ * Build the headers and JSON-RPC body for a direct `POST /mcp` call.
+ *
+ * @param options Request id, MCP method, method params, and optional extra headers.
+ */
+export function buildShopMcpDirectRequest(options: {
+  readonly id: ShopMcpRequestId
+  readonly method: string
+  readonly params?: Record<string, unknown>
+  readonly headers?: Readonly<Record<string, string>>
+}): ShopMcpDirectRequest {
+  const { id, method, params = {}, headers = {} } = options
+  return {
+    path: '/mcp',
+    headers: {
+      'MCP-Protocol-Version': PROTOCOL_VERSION,
+      'Mcp-Method': method,
+      ...headers,
+    },
+    data: {
+      jsonrpc: '2.0',
+      id,
+      method,
+      params: {
+        ...params,
+        _meta: {
+          'io.modelcontextprotocol/protocolVersion': PROTOCOL_VERSION,
+          'io.modelcontextprotocol/clientCapabilities': {},
+        },
+      },
+    },
+  }
+}
+
+/**
+ * Send one raw HTTP request to the stand entry without cookies, session state,
+ * or redirect following. Only an explicit `standMaster` adds the single
+ * `hilos_stand_master` cookie, and `Origin` is sent only when supplied.
+ *
+ * @param target Stand entry base URL and TLS/timeout options.
+ * @param options HTTP method, path, explicit Host, optional Origin, optional stand master, headers, and body.
+ */
+export async function sendStandHttpRequest(
+  target: StandHttpTarget,
+  options: StandHttpRequestOptions,
+): Promise<StandHttpResponse> {
+  const url = new URL(options.path, target.baseURL)
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') {
+    throw new Error(`Unsupported stand HTTP protocol: ${url.protocol}`)
+  }
+
+  const headers: Record<string, string> = {}
+  if (options.headers !== undefined) {
+    for (const [name, value] of Object.entries(options.headers)) {
+      if (STAND_HTTP_RESERVED_HEADERS.has(name.toLowerCase())) {
+        throw new Error(
+          `Pass ${name} through dedicated StandHttpRequestOptions fields`,
+        )
+      }
+      headers[name] = value
+    }
+  }
+  headers.Host = options.host
+  if (options.origin !== undefined) {
+    headers.Origin = options.origin
+  }
+  if (options.standMaster !== undefined) {
+    if (!/^[a-zA-Z0-9_-]+$/.test(options.standMaster)) {
+      throw new Error(`Invalid stand master: ${options.standMaster}`)
+    }
+    headers.Cookie = `${STAND_MASTER_COOKIE}=${options.standMaster}`
+  }
+  if (options.body !== undefined) {
+    headers['Content-Length'] = String(Buffer.byteLength(options.body, 'utf8'))
+  }
+
+  return new Promise((resolveResponse, reject) => {
+    const request =
+      url.protocol === 'https:'
+        ? https.request(url, {
+            method: options.method,
+            headers,
+            agent: false,
+            rejectUnauthorized: target.ignoreHTTPSErrors !== true,
+          })
+        : http.request(url, {
+            method: options.method,
+            headers,
+            agent: false,
+          })
+
+    if (target.timeoutMs !== undefined) {
+      request.setTimeout(target.timeoutMs, () => {
+        request.destroy(
+          new Error(
+            `Stand HTTP ${options.method} ${options.path} timed out after ${target.timeoutMs}ms`,
+          ),
+        )
+      })
+    }
+
+    request.on('response', (response) => {
+      const chunks: Buffer[] = []
+      response.on('data', (chunk: Buffer | string) => {
+        chunks.push(typeof chunk === 'string' ? Buffer.from(chunk) : chunk)
+      })
+      response.on('error', reject)
+      response.on('end', () => {
+        if (response.statusCode === undefined) {
+          reject(
+            new Error(
+              `Stand HTTP ${options.method} ${options.path} returned no status code`,
+            ),
+          )
+          return
+        }
+        resolveResponse({
+          status: response.statusCode,
+          headers: response.headers,
+          body: Buffer.concat(chunks).toString('utf8'),
+        })
+      })
+    })
+    request.on('error', reject)
+    if (options.body !== undefined) {
+      request.write(options.body, 'utf8')
+    }
+    request.end()
+  })
+}
+
+/**
+ * Send one direct `POST /mcp` request without a session or redirects and
+ * return the raw HTTP response (status, headers, and body) unchanged.
+ *
+ * @param target Stand entry base URL and TLS/timeout options.
+ * @param options JSON-RPC id, MCP method/params, Host, optional Origin, and optional stand master.
+ */
+export async function sendDirectShopMcpRequest(
+  target: StandHttpTarget,
+  options: DirectShopMcpRequestOptions,
+): Promise<StandHttpResponse> {
+  const direct = buildShopMcpDirectRequest({
+    id: options.id,
+    method: options.method,
+    params: options.params,
+    headers: {
+      'Content-Type': 'application/json',
+      Accept: 'application/json',
+      ...options.headers,
+    },
+  })
+  return sendStandHttpRequest(target, {
+    method: 'POST',
+    path: direct.path,
+    host: options.host,
+    origin: options.origin,
+    standMaster: options.standMaster,
+    headers: direct.headers,
+    body: JSON.stringify(direct.data),
+  })
+}
 
 /** What a tool answered, once both forms of its content are known to agree. */
 export interface ShopMcpAnswer {
@@ -112,24 +335,10 @@ export function createShopMcpClient(
   ): Promise<Record<string, unknown>> => {
     requests += 1
     const id = `shop-mcp-${requests}`
-    const response = await request.post('/mcp', {
-      headers: {
-        'MCP-Protocol-Version': PROTOCOL_VERSION,
-        'Mcp-Method': method,
-        ...headers,
-      },
-      data: {
-        jsonrpc: '2.0',
-        id,
-        method,
-        params: {
-          ...params,
-          _meta: {
-            'io.modelcontextprotocol/protocolVersion': PROTOCOL_VERSION,
-            'io.modelcontextprotocol/clientCapabilities': {},
-          },
-        },
-      },
+    const direct = buildShopMcpDirectRequest({ id, method, params, headers })
+    const response = await request.post(direct.path, {
+      headers: { ...direct.headers },
+      data: direct.data,
     })
 
     expect(response.status()).toBe(200)

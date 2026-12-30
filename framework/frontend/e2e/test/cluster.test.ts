@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import {
+  appendFileSync,
   mkdirSync,
   mkdtempSync,
   openSync,
@@ -7,6 +8,8 @@ import {
   readFileSync,
   renameSync,
   rmSync,
+  truncateSync,
+  unlinkSync,
   writeFileSync,
 } from 'node:fs'
 import net from 'node:net'
@@ -19,11 +22,17 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
   activeClusterAgents,
   confirmClusterAgentLoss,
+  expectClusterLeaderAgents,
   expectClusterLeaderUnchanged,
+  markClusterAgentLogs,
+  parseClusterAgentHttpLog,
+  readClusterAgentHttpLogs,
+  readClusterAgentLogLines,
   readClusterBrowserStand,
   readClusterNodeNames,
   readClusterNodeJournal,
   requestClusterAgentLoss,
+  type ClusterBrowserStand,
   type ClusterInspection,
 } from '../cluster.js'
 
@@ -643,5 +652,377 @@ describe('current cluster agent journal', () => {
     expect(() => activeClusterAgents(path, ['hilos_moderation'])).toThrow(
       'No current daemon start',
     )
+  })
+})
+
+describe('cluster LEADER agent check', () => {
+  let root: string
+
+  beforeEach(() => {
+    root = mkdtempSync(join(tmpdir(), 'hilos-cluster-leader-agents-'))
+  })
+
+  afterEach(() => {
+    vi.restoreAllMocks()
+    rmSync(root, { recursive: true, force: true })
+  })
+
+  function fastPollExpect(): Expect {
+    return Object.assign(
+      (...args: Parameters<typeof expect>) => expect(...args),
+      {
+        poll: (
+          fn: () => unknown,
+          options?: { message?: string; timeout?: number },
+        ) => expect.poll(fn, { ...options, timeout: 60, interval: 10 }),
+      },
+    ) as unknown as Expect
+  }
+
+  function makeStand(
+    logsByNode: Record<string, readonly string[]>,
+    leader = 'm2',
+    follower = 'm1',
+  ): ClusterBrowserStand {
+    const nodeLogs: Record<string, string> = {}
+    for (const [node, lines] of Object.entries(logsByNode)) {
+      const dir = join(root, node)
+      mkdirSync(dir, { recursive: true })
+      const path = join(dir, 'daemon.log')
+      writeFileSync(path, lines.map((line) => `[test] ${line}\n`).join(''))
+      nodeLogs[node] = path
+    }
+    return {
+      baseURL: 'https://entry.example.test',
+      leader,
+      follower,
+      masters: ['m1', 'm2'],
+      slaves: ['s1'],
+      nodeHosts: { m1: 'master-one', m2: 'master-two', s1: 'slave-one' },
+      nodeNames,
+      nodeIps: { m1: '192.0.2.1', m2: '192.0.2.2', s1: '192.0.2.3' },
+      nodeLogs,
+    }
+  }
+
+  function mockInspectReplies(payload: unknown) {
+    return vi.spyOn(net, 'connect').mockImplementation(() => {
+      const socket = new net.Socket()
+      vi.spyOn(socket, 'write').mockImplementation(() => {
+        queueMicrotask(() => {
+          socket.emit(
+            'data',
+            Buffer.from(JSON.stringify({ status: 'ok', payload }) + '\n'),
+          )
+        })
+        return true
+      })
+      queueMicrotask(() => socket.emit('connect'))
+      return socket
+    })
+  }
+
+  it('passes when the inspected leader matches and the LEADER agent runs once on it only', async () => {
+    const stand = makeStand({
+      m1: ['Daemon started with epoll'],
+      m2: [
+        'Daemon started with epoll',
+        "Agent 'hilos_site_mcp' started on worker #1",
+      ],
+      s1: ['Daemon started with epoll'],
+    })
+    const connect = mockInspectReplies({
+      leaderId: 'm2',
+      term: 3,
+      placements: [],
+    })
+
+    await expectClusterLeaderAgents(fastPollExpect(), stand, ['hilos_site_mcp'])
+    expect(connect).toHaveBeenCalled()
+  })
+
+  it('refuses an empty LEADER agent list without inspecting', async () => {
+    const stand = makeStand({
+      m1: ['Daemon started with epoll'],
+      m2: ['Daemon started with epoll'],
+      s1: ['Daemon started with epoll'],
+    })
+    const connect = vi.spyOn(net, 'connect')
+
+    await expect(
+      expectClusterLeaderAgents(fastPollExpect(), stand, []),
+    ).rejects.toThrow('At least one LEADER agent id is required')
+    expect(connect).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    [
+      'missing on leader',
+      {
+        m1: ['Daemon started with epoll'],
+        m2: ['Daemon started with epoll'],
+        s1: ['Daemon started with epoll'],
+      },
+      'm2',
+    ],
+    [
+      'running on follower instead of leader',
+      {
+        m1: [
+          'Daemon started with epoll',
+          "Agent 'hilos_site_mcp' started on worker #1",
+        ],
+        m2: ['Daemon started with epoll'],
+        s1: ['Daemon started with epoll'],
+      },
+      'm2',
+    ],
+    [
+      'running on both leader and slave',
+      {
+        m1: ['Daemon started with epoll'],
+        m2: [
+          'Daemon started with epoll',
+          "Agent 'hilos_site_mcp' started on worker #1",
+        ],
+        s1: [
+          'Daemon started with epoll',
+          "Agent 'hilos_site_mcp' started on worker #2",
+        ],
+      },
+      'm2',
+    ],
+    [
+      'running twice on leader',
+      {
+        m1: ['Daemon started with epoll'],
+        m2: [
+          'Daemon started with epoll',
+          "Agent 'hilos_site_mcp' started on worker #1",
+          "Agent 'hilos_site_mcp' started on worker #2",
+        ],
+        s1: ['Daemon started with epoll'],
+      },
+      'm2',
+    ],
+    [
+      'inspected leader disagrees with stand leader',
+      {
+        m1: ['Daemon started with epoll'],
+        m2: [
+          'Daemon started with epoll',
+          "Agent 'hilos_site_mcp' started on worker #1",
+        ],
+        s1: ['Daemon started with epoll'],
+      },
+      'm1',
+    ],
+  ])('fails when %s', async (_label, logsByNode, inspectedLeader) => {
+    const stand = makeStand(logsByNode)
+    mockInspectReplies({
+      leaderId: inspectedLeader,
+      term: 3,
+      placements: [],
+    })
+
+    await expect(
+      expectClusterLeaderAgents(fastPollExpect(), stand, ['hilos_site_mcp']),
+    ).rejects.toThrow()
+  })
+})
+
+describe('cluster agent log marks and HTTP exchange parsing', () => {
+  let root: string
+
+  beforeEach(() => {
+    root = mkdtempSync(join(tmpdir(), 'hilos-cluster-agent-log-'))
+  })
+
+  afterEach(() => rmSync(root, { recursive: true, force: true }))
+
+  function standWithDirs(
+    ...nodes: string[]
+  ): Pick<ClusterBrowserStand, 'nodeLogs'> {
+    const nodeLogs: Record<string, string> = {}
+    for (const node of nodes) {
+      const dir = join(root, node)
+      mkdirSync(dir, { recursive: true })
+      nodeLogs[node] = join(dir, 'daemon.log')
+    }
+    return { nodeLogs }
+  }
+
+  it('tracks creation after mark, reads the full interval, and detects disappearance, replacement, or truncation', () => {
+    const stand = standWithDirs('m1', 'm2', 's1')
+    const marks = markClusterAgentLogs(stand, 'hilos_site_mcp')
+    const leaderMark = marks.find((mark) => mark.node === 'm2')!
+
+    expect(readClusterAgentHttpLogs(marks)).toEqual({
+      m1: { exchanges: [], pendingTook: [], unmatchedAnswered: [] },
+      m2: { exchanges: [], pendingTook: [], unmatchedAnswered: [] },
+      s1: { exchanges: [], pendingTook: [], unmatchedAnswered: [] },
+    })
+
+    writeFileSync(
+      leaderMark.path,
+      '[2026-12-29 20:00:01.000] [INFO] HTTP: took POST /mcp #srv-1\n',
+    )
+    expect(readClusterAgentHttpLogs(marks).m2).toEqual({
+      exchanges: [],
+      pendingTook: [{ method: 'POST', path: '/mcp', correlationId: 'srv-1' }],
+      unmatchedAnswered: [],
+    })
+
+    appendFileSync(
+      leaderMark.path,
+      '[2026-12-29 20:00:01.010] [INFO] HTTP: answered #srv-1 200\n',
+    )
+    expect(readClusterAgentHttpLogs(marks).m2).toEqual({
+      exchanges: [
+        {
+          method: 'POST',
+          path: '/mcp',
+          correlationId: 'srv-1',
+          status: 200,
+        },
+      ],
+      pendingTook: [],
+      unmatchedAnswered: [],
+    })
+
+    appendFileSync(
+      leaderMark.path,
+      '[2026-12-29 20:00:02.000] [INFO] HTTP: took POST /mcp #srv-2\n' +
+        '[2026-12-29 20:00:02.015] [INFO] HTTP: answered #srv-2 200\n',
+    )
+    expect(readClusterAgentHttpLogs(marks).m2.exchanges).toEqual([
+      { method: 'POST', path: '/mcp', correlationId: 'srv-1', status: 200 },
+      { method: 'POST', path: '/mcp', correlationId: 'srv-2', status: 200 },
+    ])
+
+    // Truncation after appearance fails.
+    truncateSync(leaderMark.path, 10)
+    expect(() => readClusterAgentLogLines(leaderMark)).toThrow(
+      'Agent log truncated on m2',
+    )
+
+    // Replacement with another inode fails.
+    const replacement = join(root, 'm2', 'replacement.log')
+    writeFileSync(
+      replacement,
+      '[2026-12-29 20:00:01.000] [INFO] HTTP: took POST /mcp #srv-1\n' +
+        '[2026-12-29 20:00:01.010] [INFO] HTTP: answered #srv-1 200\n' +
+        '[2026-12-29 20:00:02.000] [INFO] HTTP: took POST /mcp #srv-2\n' +
+        '[2026-12-29 20:00:02.015] [INFO] HTTP: answered #srv-2 200\n',
+    )
+    renameSync(replacement, leaderMark.path)
+    expect(() => readClusterAgentLogLines(leaderMark)).toThrow(
+      'Agent log replaced on m2',
+    )
+
+    // Disappearance after appearance fails.
+    unlinkSync(leaderMark.path)
+    expect(() => readClusterAgentLogLines(leaderMark)).toThrow(
+      'Agent log disappeared on m2',
+    )
+  })
+
+  it('skips lines written before the mark and catches truncation below startSize', () => {
+    const stand = standWithDirs('m1')
+    const logPath = join(root, 'm1', 'agent-hilos_site_mcp.log')
+    writeFileSync(
+      logPath,
+      '[2026-12-29 19:59:00.000] [INFO] HTTP: took POST /mcp #old-1\n' +
+        '[2026-12-29 19:59:00.010] [INFO] HTTP: answered #old-1 200\n',
+    )
+
+    const [mark] = markClusterAgentLogs(stand, 'hilos_site_mcp')
+    expect(readClusterAgentLogLines(mark)).toEqual([])
+
+    appendFileSync(
+      logPath,
+      '[2026-12-29 20:00:00.000] [INFO] Agent started\n' +
+        '[2026-12-29 20:00:01.000] [INFO] HTTP: took POST /mcp #fresh-1\n' +
+        '[2026-12-29 20:00:01.020] [INFO] HTTP: answered #fresh-1 200\n',
+    )
+    expect(parseClusterAgentHttpLog(readClusterAgentLogLines(mark))).toEqual({
+      exchanges: [
+        {
+          method: 'POST',
+          path: '/mcp',
+          correlationId: 'fresh-1',
+          status: 200,
+        },
+      ],
+      pendingTook: [],
+      unmatchedAnswered: [],
+    })
+
+    truncateSync(logPath, 5)
+    expect(() => readClusterAgentLogLines(mark)).toThrow(
+      'Agent log truncated on m1',
+    )
+  })
+
+  it('refuses an incomplete trailing line, a missing log directory, and sanitizes agent ids', () => {
+    const stand = standWithDirs('m1')
+    const [mark] = markClusterAgentLogs(stand, 'hilos:user/1')
+    expect(mark.path).toBe(join(root, 'm1', 'agent-hilos_user_1.log'))
+
+    writeFileSync(
+      mark.path,
+      '[2026-12-29 20:00:01.000] [INFO] HTTP: took POST /mcp #cut',
+    )
+    expect(() => readClusterAgentLogLines(mark)).toThrow(
+      'Incomplete agent log record on m1',
+    )
+
+    expect(() =>
+      markClusterAgentLogs(
+        { nodeLogs: { m1: join(root, 'missing-dir', 'daemon.log') } },
+        'hilos_site_mcp',
+      ),
+    ).toThrow('Missing cluster log directory for m1')
+
+    const disappearingStand = standWithDirs('m2')
+    const [disappearingMark] = markClusterAgentLogs(
+      disappearingStand,
+      'hilos_site_mcp',
+    )
+    rmSync(join(root, 'm2'), { recursive: true, force: true })
+    expect(() => readClusterAgentLogLines(disappearingMark)).toThrow(
+      'Missing cluster log directory for m2',
+    )
+  })
+
+  it('reports unmatched answers and refuses duplicate correlation ids or malformed HTTP lines', () => {
+    expect(
+      parseClusterAgentHttpLog([
+        '[2026-12-29 20:00:01.000] [INFO] HTTP: answered #orphan 200',
+      ]),
+    ).toEqual({
+      exchanges: [],
+      pendingTook: [],
+      unmatchedAnswered: [{ correlationId: 'orphan', status: 200 }],
+    })
+
+    expect(() =>
+      parseClusterAgentHttpLog([
+        '[2026-12-29 20:00:01.000] [INFO] HTTP: took POST /mcp #dup',
+        '[2026-12-29 20:00:01.005] [INFO] HTTP: took POST /mcp #dup',
+      ]),
+    ).toThrow('Duplicate HTTP correlation id in agent log: #dup')
+
+    expect(() =>
+      parseClusterAgentHttpLog([
+        '[2026-12-29 20:00:01.000] [INFO] HTTP: took POST /mcp',
+      ]),
+    ).toThrow('Malformed agent HTTP log line')
+
+    expect(() =>
+      parseClusterAgentHttpLog([
+        '[2026-12-29 20:00:01.000] [INFO] HTTP: answered #id not-a-status',
+      ]),
+    ).toThrow('Malformed agent HTTP log line')
   })
 })

@@ -745,6 +745,59 @@ export async function expectClusterSingleAgents(
 }
 
 /**
+ * Prove each LEADER agent has one live log copy on the harness leader and none
+ * on any other member, checking every member journal alongside the leader view.
+ * Inspect reports POLICY placements only, so logs supply the live LEADER copies.
+ *
+ * @param expect The spec's expect.
+ * @param stand The running stand's roles and readable node journals.
+ * @param agentIds The LEADER agent ids to check.
+ */
+export async function expectClusterLeaderAgents(
+  expect: Expect,
+  stand: ClusterBrowserStand,
+  agentIds: readonly string[],
+): Promise<void> {
+  if (agentIds.length === 0) {
+    throw new Error('At least one LEADER agent id is required')
+  }
+  const nodes = Object.keys(stand.nodeLogs).sort()
+  const inspect = clusterCommandChannel(stand, stand.leader)
+  await expect
+    .poll(
+      async () => {
+        const inspection = (await inspect(
+          'test:cluster:inspect',
+          {},
+        )) as unknown as ClusterInspection
+        const active = clusterAgentCopies(stand, nodes, agentIds)
+        if (!Array.isArray(active)) return active
+        return {
+          leaderId: inspection.leaderId,
+          agents: agentIds.map((agentId) => {
+            const activeNodes = active
+              .filter((entry) => entry.agentId === agentId)
+              .map((entry) => entry.node)
+            return {
+              agentId,
+              activeNodes,
+              onLeaderOnly:
+                activeNodes.length === 1 && activeNodes[0] === stand.leader,
+            }
+          }),
+        }
+      },
+      {
+        message: 'Live LEADER agents run once on the harness leader only',
+      },
+    )
+    .toMatchObject({
+      leaderId: stand.leader,
+      agents: agentIds.map((agentId) => ({ agentId, onLeaderOnly: true })),
+    })
+}
+
+/**
  * Prove the live reader, writer and per-node journals from this fresh stand.
  * Inspect supplies only the writer's POLICY placement; logs supply every live copy.
  *
@@ -953,4 +1006,303 @@ export function expectNoProtectedModeAgentStops(
       closeSync(descriptor)
     }
   }
+}
+
+/**
+ * Mutable identity and byte-offset bookmark for one node's agent log over a
+ * scenario interval. Before the file exists, `dev` and `ino` are `null`; once
+ * observed, disappearance, replacement, or truncation fails subsequent reads.
+ */
+export interface ClusterAgentLogMark {
+  readonly node: string
+  readonly agentId: string
+  readonly path: string
+  readonly startSize: number
+  dev: number | null
+  ino: number | null
+  observedSize: number
+}
+
+/** One matched HTTP take/answer pair observed in an agent's journal. */
+export interface ClusterAgentHttpExchange {
+  readonly method: string
+  readonly path: string
+  readonly correlationId: string
+  readonly status: number
+}
+
+/** Parsed HTTP hand-offs and replies from an agent log interval. */
+export interface ClusterAgentHttpLog {
+  readonly exchanges: readonly ClusterAgentHttpExchange[]
+  readonly pendingTook: readonly {
+    readonly method: string
+    readonly path: string
+    readonly correlationId: string
+  }[]
+  readonly unmatchedAnswered: readonly {
+    readonly correlationId: string
+    readonly status: number
+  }[]
+}
+
+const AGENT_HTTP_TOOK_LINE =
+  /^\[[^\]\r\n]+\] (?:\[INFO\] )?HTTP: took ([A-Z]+) (\S+) #(\S+)$/
+const AGENT_HTTP_ANSWERED_LINE =
+  /^\[[^\]\r\n]+\] (?:\[INFO\] )?HTTP: answered #(\S+) (\d{3})$/
+const AGENT_HTTP_EVENT_MARKER = /\] (?:\[INFO\] )?HTTP: (?:took|answered)\b/
+
+/**
+ * Sanitize an agent id the same byte-by-byte way `AgentLogStream::streamId()` does.
+ *
+ * @param agentId The agent identifier.
+ */
+function agentLogStreamId(agentId: string): string {
+  if (agentId === '') {
+    throw new Error('Agent id must be nonempty')
+  }
+  return Array.from(Buffer.from(agentId, 'utf8'), (byte) => {
+    const ch = String.fromCharCode(byte)
+    return /[a-zA-Z0-9_-]/.test(ch) ? ch : '_'
+  }).join('')
+}
+
+/**
+ * Verify that the parent log directory exists and is accessible.
+ *
+ * @param node The cluster node name for diagnostics.
+ * @param directory The node's log directory path.
+ */
+function requireClusterLogDirectory(node: string, directory: string): void {
+  let stat
+  try {
+    stat = statSync(directory)
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+      throw new Error(
+        `Missing cluster log directory for ${node}: ${directory}`,
+        { cause: error },
+      )
+    }
+    throw error
+  }
+  if (!stat.isDirectory()) {
+    throw new Error(`Not a cluster log directory for ${node}: ${directory}`)
+  }
+}
+
+/**
+ * Mark `agent-<agentId>.log` beside `daemon.log` across nodes before a scenario
+ * interval. An absent file is allowed at mark time because the daemon creates
+ * it on the agent's first log event; a missing log directory still fails.
+ *
+ * @param stand The running stand's addresses and node log paths.
+ * @param agentId The agent identifier whose stream file is observed.
+ * @param nodes Optional node list; defaults to every node in `stand.nodeLogs`.
+ */
+export function markClusterAgentLogs(
+  stand: Pick<ClusterBrowserStand, 'nodeLogs'>,
+  agentId: string,
+  nodes: readonly string[] = Object.keys(stand.nodeLogs).sort(),
+): readonly ClusterAgentLogMark[] {
+  const streamId = agentLogStreamId(agentId)
+  return nodes.map((node) => {
+    const daemonLogPath = stand.nodeLogs[node]
+    if (!daemonLogPath) throw new Error(`No cluster log path for ${node}`)
+    const directory = dirname(daemonLogPath)
+    requireClusterLogDirectory(node, directory)
+    const path = join(directory, `agent-${streamId}.log`)
+    let descriptor: number
+    try {
+      descriptor = openSync(path, 'r')
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+        return {
+          node,
+          agentId,
+          path,
+          startSize: 0,
+          dev: null,
+          ino: null,
+          observedSize: 0,
+        }
+      }
+      throw error
+    }
+    try {
+      const stat = fstatSync(descriptor)
+      if (!stat.isFile()) throw new Error(`Not an agent log file: ${path}`)
+      return {
+        node,
+        agentId,
+        path,
+        startSize: stat.size,
+        dev: stat.dev,
+        ino: stat.ino,
+        observedSize: stat.size,
+      }
+    } finally {
+      closeSync(descriptor)
+    }
+  })
+}
+
+/**
+ * Read every complete line written since `mark` was taken. Once the file exists
+ * (at mark time or on first appearance), disappearance, inode replacement,
+ * truncation, or an unfinished trailing record throws an error.
+ *
+ * @param mark One node's mutable agent log bookmark.
+ */
+export function readClusterAgentLogLines(
+  mark: ClusterAgentLogMark,
+): readonly string[] {
+  let descriptor: number
+  try {
+    descriptor = openSync(mark.path, 'r')
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+      if (mark.dev !== null || mark.ino !== null) {
+        throw new Error(`Agent log disappeared on ${mark.node}: ${mark.path}`, {
+          cause: error,
+        })
+      }
+      requireClusterLogDirectory(mark.node, dirname(mark.path))
+      return []
+    }
+    throw error
+  }
+  try {
+    const stat = fstatSync(descriptor)
+    if (!stat.isFile()) throw new Error(`Not an agent log file: ${mark.path}`)
+    if (
+      mark.dev !== null &&
+      mark.ino !== null &&
+      (stat.dev !== mark.dev || stat.ino !== mark.ino)
+    ) {
+      throw new Error(`Agent log replaced on ${mark.node}: ${mark.path}`)
+    }
+    if (stat.size < mark.startSize || stat.size < mark.observedSize) {
+      throw new Error(`Agent log truncated on ${mark.node}: ${mark.path}`)
+    }
+    const tail = Buffer.alloc(stat.size - mark.startSize)
+    let offset = 0
+    while (offset < tail.length) {
+      const read = readSync(
+        descriptor,
+        tail,
+        offset,
+        tail.length - offset,
+        mark.startSize + offset,
+      )
+      if (read === 0) {
+        throw new Error(`Agent log truncated while reading ${mark.path}`)
+      }
+      offset += read
+    }
+    const after = fstatSync(descriptor)
+    if (after.size < stat.size) {
+      throw new Error(`Agent log truncated on ${mark.node}: ${mark.path}`)
+    }
+    let onDisk
+    try {
+      onDisk = statSync(mark.path)
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+        throw new Error(`Agent log disappeared on ${mark.node}: ${mark.path}`, {
+          cause: error,
+        })
+      }
+      throw error
+    }
+    if (onDisk.dev !== stat.dev || onDisk.ino !== stat.ino) {
+      throw new Error(`Agent log replaced on ${mark.node}: ${mark.path}`)
+    }
+    if (tail.length === 0) {
+      mark.dev = stat.dev
+      mark.ino = stat.ino
+      mark.observedSize = Math.max(mark.observedSize, stat.size)
+      return []
+    }
+    const lines = tail.toString('utf8').split('\n')
+    if (lines.pop() !== '') {
+      throw new Error(
+        `Incomplete agent log record on ${mark.node}: ${mark.path}`,
+      )
+    }
+    mark.dev = stat.dev
+    mark.ino = stat.ino
+    mark.observedSize = Math.max(mark.observedSize, stat.size)
+    return lines
+  } finally {
+    closeSync(descriptor)
+  }
+}
+
+/**
+ * Parse matched `HTTP: took` / `HTTP: answered` pairs by server correlation id.
+ *
+ * @param lines Complete log lines read from one node's agent journal interval.
+ */
+export function parseClusterAgentHttpLog(
+  lines: readonly string[],
+): ClusterAgentHttpLog {
+  const exchanges: ClusterAgentHttpExchange[] = []
+  const pending = new Map<
+    string,
+    { method: string; path: string; correlationId: string }
+  >()
+  const seenCorrelationIds = new Set<string>()
+  const unmatchedAnswered: { correlationId: string; status: number }[] = []
+
+  for (const line of lines) {
+    const took = line.match(AGENT_HTTP_TOOK_LINE)
+    if (took) {
+      const [, method, path, correlationId] = took
+      if (seenCorrelationIds.has(correlationId)) {
+        throw new Error(
+          `Duplicate HTTP correlation id in agent log: #${correlationId}`,
+        )
+      }
+      seenCorrelationIds.add(correlationId)
+      pending.set(correlationId, { method, path, correlationId })
+      continue
+    }
+    const answered = line.match(AGENT_HTTP_ANSWERED_LINE)
+    if (answered) {
+      const [, correlationId, statusText] = answered
+      const status = Number(statusText)
+      const entry = pending.get(correlationId)
+      if (entry) {
+        pending.delete(correlationId)
+        exchanges.push({ ...entry, status })
+      } else {
+        unmatchedAnswered.push({ correlationId, status })
+      }
+      continue
+    }
+    if (AGENT_HTTP_EVENT_MARKER.test(line)) {
+      throw new Error(`Malformed agent HTTP log line: ${line}`)
+    }
+  }
+
+  return {
+    exchanges,
+    pendingTook: [...pending.values()],
+    unmatchedAnswered,
+  }
+}
+
+/**
+ * Read and parse fresh HTTP take/answer pairs from every marked node's agent log.
+ *
+ * @param marks Agent log marks taken before the scenario interval.
+ */
+export function readClusterAgentHttpLogs(
+  marks: readonly ClusterAgentLogMark[],
+): Readonly<Record<string, ClusterAgentHttpLog>> {
+  const result: Record<string, ClusterAgentHttpLog> = {}
+  for (const mark of marks) {
+    result[mark.node] = parseClusterAgentHttpLog(readClusterAgentLogLines(mark))
+  }
+  return result
 }

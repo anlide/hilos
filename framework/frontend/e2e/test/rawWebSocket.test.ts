@@ -3,6 +3,7 @@ import type { Duplex } from 'node:stream'
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createStandCommandChannel } from '../../scripts/standCommand.mjs'
+import { STAND_MASTER_COOKIE } from '../cluster.js'
 import { attemptUpgrade, bringLivenessMomentToNow } from '../rawWebSocket.js'
 
 vi.mock('../../scripts/standCommand.mjs', () => ({
@@ -20,7 +21,7 @@ const send =
   >()
 
 beforeEach(() => {
-  vi.mocked(createStandCommandChannel).mockReturnValue(send)
+  vi.mocked(createStandCommandChannel).mockReset().mockReturnValue(send)
 })
 
 afterEach(() => {
@@ -138,10 +139,11 @@ describe('attemptUpgrade', () => {
     expect(requests).toHaveLength(1)
     expect(requests[0].url).toBe('/ws')
     expect(requests[0].headers).toMatchObject(ADDRESS)
+    expect(requests[0].headers.cookie).toBeUndefined()
     await closed
   })
 
-  it('reports the status and the headers of a refusal', async () => {
+  it('reports the status and the headers of a refusal with one stand master cookie', async () => {
     const requests: IncomingMessage[] = []
     const baseURL = await serveUpgrades((request, socket) => {
       requests.push(request)
@@ -150,13 +152,33 @@ describe('attemptUpgrade', () => {
       )
     })
 
-    const answer = await attemptUpgrade({ baseURL }, ADDRESS)
+    const answer = await attemptUpgrade(
+      { baseURL },
+      { ...ADDRESS, standMaster: 'm2' },
+    )
 
     expect(answer.status).toBe(421)
     expect(answer.headers['x-answer']).toBe('refused')
     expect(requests).toHaveLength(1)
     expect(requests[0].headers).toMatchObject(ADDRESS)
+    expect(requests[0].headers.cookie).toBe(`${STAND_MASTER_COOKIE}=m2`)
   })
+
+  it.each(['', ' ', 'm1; extra=1'])(
+    'refuses an empty or malformed stand master without sending a request: %j',
+    async (standMaster) => {
+      const requests: IncomingMessage[] = []
+      const baseURL = await serveUpgrades((request, socket) => {
+        requests.push(request)
+        socket.destroy()
+      })
+
+      await expect(
+        attemptUpgrade({ baseURL }, { ...ADDRESS, standMaster }),
+      ).rejects.toThrow(`Invalid stand master: ${standMaster}`)
+      expect(requests).toHaveLength(0)
+    },
+  )
 
   it('lets a connection that broke before the answer through as an error', async () => {
     const baseURL = await serveUpgrades((_request, socket) => {
