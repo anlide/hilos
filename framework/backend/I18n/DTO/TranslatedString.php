@@ -81,8 +81,6 @@ final class TranslatedString extends BaseDTO
      * The values are judged first and the count after them, whatever the language and even without a
      * translation. The count only picks the form; what stands in its place is the value under its name.
      *
-     * SCAFFOLD: no server caller yet; action results and outgoing messages show it first (HIL-2281).
-     *
      * @param array<string, string> $values Ready texts by declared name, already in the reader's formats
      * @param ?int $count Count of a counted phrase; null for a simple string
      * @return string Plain text

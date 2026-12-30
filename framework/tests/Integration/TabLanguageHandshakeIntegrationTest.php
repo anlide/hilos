@@ -6,6 +6,7 @@ namespace Hilos\Tests\Integration;
 
 use Closure;
 use Generator;
+use Hilos\AdminViewMode\HiddenValue;
 use Hilos\Auth\Library\AbstractSessionsLibraryAgent;
 use Hilos\Auth\Session\BrowserTimeZone;
 use Hilos\Auth\Session\DTO\SessionStateSignalData;
@@ -21,11 +22,17 @@ use Hilos\Core\Agent\AbstractAgent;
 use Hilos\Core\Agent\Config\AgentRegistryKey;
 use Hilos\Core\Agent\Exception\AgentUnknownSignalException;
 use Hilos\Core\Agent\Exception\InvalidAgentSignalPayloadException;
+use Hilos\Core\Browser\Context\BrowserContext;
 use Hilos\Core\Catalog\CatalogProviderInterface;
 use Hilos\Core\Execution\ExecutionContext;
 use Hilos\Core\Execution\ExecutionFrame;
 use Hilos\Core\Feature\HilosFeature;
 use Hilos\Core\Http\RequestQueryParams;
+use Hilos\Core\Page\AbstractHilosPage;
+use Hilos\Core\Page\AbstractPage;
+use Hilos\Core\Page\DTO\PagePayload;
+use Hilos\Core\Page\DTO\PageResponseSignalData;
+use Hilos\Core\Page\PageRouteParams;
 use Hilos\Core\Router\AgentSignalData;
 use Hilos\Core\Router\DTO\SignalDTO;
 use Hilos\Core\Router\Destination\AgentDestination;
@@ -44,6 +51,8 @@ use Hilos\Core\TruthSource\TruthSourceRegistry;
 use Hilos\Database\Context\HilosDbContext;
 use Hilos\Database\Database;
 use Hilos\Database\DatabaseException;
+use Hilos\Database\Pages\PageCatalogConstants;
+use Hilos\Database\Pages\PageCatalogProviderInterface;
 use Hilos\Database\Schema\Schema;
 use Hilos\Database\View\Item\Language;
 use Hilos\Database\View\Item\Locale;
@@ -61,6 +70,7 @@ use Hilos\I18n\MeasurementSystem;
 use Hilos\I18n\Translation\TabTranslations;
 use Hilos\I18n\Translation\TranslationKey;
 use Hilos\I18n\Weekday;
+use Hilos\Pages\AbstractHilosDashboardPage;
 use Hilos\Runtime\Ordinary\RtOrdinaryAdmission;
 use Hilos\Runtime\Ordinary\RtOrdinaryQueue;
 use Hilos\Runtime\Row\RtRowArena;
@@ -79,6 +89,8 @@ use Hilos\Socket\Command\DTO\CommandReplyDTO;
 use Hilos\Socket\Command\DTO\CommandRequestDTO;
 use Hilos\Socket\WebSocket\DTO\HandshakeResponseSignalData;
 use Hilos\Socket\WebSocket\DTO\WebSocketHandshakeSignalDTO;
+use Hilos\Socket\WebSocket\DTO\WebSocketPageSubscribeSignalDTO;
+use Hilos\Tests\Fixtures\WireContractServer;
 use Hilos\TruthSource\RtTruthSourceRegistry;
 use Hilos\Utils\Logger;
 use LogicException;
@@ -306,17 +318,7 @@ final class TabLanguageHandshakeIntegrationTest extends HilosSessionIntegrationT
 
     public function testTranslationsFollowEachTabOfTheSameSessionWithoutWritingItsLanguage(): void
     {
-        $this->seedLanguage('es', 'Español', false);
-        [$russian, $russianLocale] = $this->seedLanguage('ru', 'Русский', false);
-        [$hebrew, $hebrewLocale] = $this->seedLanguage('he', 'עברית', true);
-
-        $this->handshake(self::TAB_PERSON, self::TOKEN_PERSON, 'ru');
-        $this->assertHandshakeLanguagePairs($this->carryFrames(), [self::TAB_PERSON => [$russian->id, $russianLocale->id]]);
-        $this->handshake(self::TAB_PERSON_SECOND, self::TOKEN_PERSON, 'he');
-        $this->assertHandshakeLanguagePairs($this->carryFrames(), [
-            self::TAB_PERSON_SECOND => [$hebrew->id, $hebrewLocale->id],
-            self::TAB_PERSON => [$russian->id, $russianLocale->id],
-        ]);
+        $this->openPageTabs();
 
         $before = [
             self::TAB_PERSON => self::connectionLanguagePair(self::TAB_PERSON),
@@ -346,6 +348,85 @@ final class TabLanguageHandshakeIntegrationTest extends HilosSessionIntegrationT
             self::assertSame($pair, self::connectionLanguagePair($acceptKey));
         }
         self::assertSame([], $this->carryFrames(), 'Reading translations queues no writes');
+    }
+
+    public function testFullPageHeadsUseTheLanguageOfEachTabAndKeepViewerMasking(): void
+    {
+        $this->openPageTabs();
+        $page = new TabLanguageHandshakeTestReportsPage($this->host);
+        $russian = [
+            PageCatalogConstants::WIRE_PAGE_LABEL => 'Отчёты',
+            PageCatalogConstants::WIRE_PAGE_LEAD => 'Отчёты проекта.',
+            PageCatalogConstants::WIRE_PAGE_BREADCRUMB => [
+                ['page' => HilosPageConstants::HILOS_DASHBOARD, 'label' => 'Панель'],
+                ['page' => $page::PAGE, 'label' => 'Отчёты проекта'],
+            ],
+            PageCatalogConstants::WIRE_PAGE_CHILDREN => [],
+            PageCatalogConstants::WIRE_PAGE_HEAD_OWNER => ['page' => $page::PAGE, 'label' => 'Отчёты', 'lead' => 'Отчёты проекта.'],
+            PageCatalogConstants::WIRE_PAGE_TABS => [
+                ['page' => $page::PAGE, 'label' => 'Обзор'],
+                ['page' => TabLanguageHandshakeTestReportHistoryPage::PAGE, 'label' => 'История'],
+            ],
+            'reportOwnerName' => HiddenValue::mark(),
+        ];
+        $hebrew = [
+            PageCatalogConstants::WIRE_PAGE_LABEL => 'דוחות',
+            PageCatalogConstants::WIRE_PAGE_LEAD => 'דוחות הפרויקט.',
+            PageCatalogConstants::WIRE_PAGE_BREADCRUMB => [
+                ['page' => HilosPageConstants::HILOS_DASHBOARD, 'label' => 'לוח ניהול'],
+                ['page' => $page::PAGE, 'label' => 'דוחות הפרויקט'],
+            ],
+            PageCatalogConstants::WIRE_PAGE_CHILDREN => [],
+            PageCatalogConstants::WIRE_PAGE_HEAD_OWNER => ['page' => $page::PAGE, 'label' => 'דוחות', 'lead' => 'דוחות הפרויקט.'],
+            PageCatalogConstants::WIRE_PAGE_TABS => [
+                ['page' => $page::PAGE, 'label' => 'סקירה כללית'],
+                ['page' => TabLanguageHandshakeTestReportHistoryPage::PAGE, 'label' => 'היסטוריה'],
+            ],
+            'reportOwnerName' => HiddenValue::mark(),
+        ];
+
+        self::assertSame($russian, $this->pageData($page, self::TAB_PERSON, viewer: true));
+        self::assertSame($hebrew, $this->pageData($page, self::TAB_PERSON_SECOND, viewer: true));
+        self::assertSame($russian, $this->pageData($page, self::TAB_PERSON, viewer: true));
+        self::assertSame(
+            [PageCatalogConstants::WIRE_PAGE_LABEL => 'Quarterly report', 'reportOwnerName' => 'Tab language person'] + $russian,
+            $this->pageData($page, self::TAB_PERSON, viewer: false),
+        );
+    }
+
+    public function testTheDashboardTranslatesServedCardsInSectionOrderForEachTab(): void
+    {
+        $this->openPageTabs();
+        $page = new TabLanguageHandshakeTestDashboardPage($this->host);
+        $readings = [
+            [
+                self::TAB_PERSON, 'Панель', 'Отчёты', 'Отчёты проекта.',
+                'Пользователи', 'Пользователи приложения и операторы панели: присутствие, роли и доступ.',
+            ],
+            [
+                self::TAB_PERSON_SECOND, 'לוח ניהול', 'דוחות', 'דוחות הפרויקט.',
+                'משתמשים', 'משתמשי האפליקציה ומפעילי לוח הניהול: נוכחות, תפקידים וגישה.',
+            ],
+        ];
+        foreach ($readings as [$acceptKey, $dashboard, $reports, $reportsLead, $users, $usersLead]) {
+            $reportsCard = ['page' => TabLanguageHandshakeTestReportsPage::PAGE, 'label' => $reports, 'lead' => $reportsLead];
+            $usersCard = ['page' => HilosPageConstants::HILOS_USERS, 'label' => $users, 'lead' => $usersLead];
+            $data = $this->pageData($page, $acceptKey, viewer: true);
+
+            self::assertSame([
+                ['title' => 'Project', 'description' => 'Tools for the project.', 'items' => [$reportsCard]],
+                [
+                    'title' => 'People',
+                    'description' => 'Who uses the project, what they may do, and what they agreed to.',
+                    'items' => [$usersCard],
+                ],
+            ], $data[PageCatalogConstants::WIRE_DASHBOARD_SECTIONS]);
+            self::assertSame([$usersCard, $reportsCard], $data[PageCatalogConstants::WIRE_PAGE_CHILDREN]);
+            self::assertSame(
+                [['page' => $page::PAGE, 'label' => $dashboard]],
+                $data[PageCatalogConstants::WIRE_PAGE_BREADCRUMB],
+            );
+        }
     }
 
     public function testTranslationsUseTheEnglishVariantOfEachTab(): void
@@ -1650,6 +1731,47 @@ final class TabLanguageHandshakeIntegrationTest extends HilosSessionIntegrationT
         );
     }
 
+    /** Opens two tabs on the same session through the usual language handshake. */
+    private function openPageTabs(): void
+    {
+        $this->seedLanguage('es', 'Español', false);
+        [$russian, $russianLocale] = $this->seedLanguage('ru', 'Русский', false);
+        [$hebrew, $hebrewLocale] = $this->seedLanguage('he', 'עברית', true);
+        $this->handshake(self::TAB_PERSON, self::TOKEN_PERSON, 'ru');
+        $this->assertHandshakeLanguagePairs($this->carryFrames(), [self::TAB_PERSON => [$russian->id, $russianLocale->id]]);
+        $this->handshake(self::TAB_PERSON_SECOND, self::TOKEN_PERSON, 'he');
+        $this->assertHandshakeLanguagePairs($this->carryFrames(), [
+            self::TAB_PERSON_SECOND => [$hebrew->id, $hebrewLocale->id],
+            self::TAB_PERSON => [$russian->id, $russianLocale->id],
+        ]);
+    }
+
+    /**
+     * @param AbstractPage $page Page served by the fixture host
+     * @param string $acceptKey Subscribing tab
+     * @param bool $viewer Whether to apply the viewer's page projection
+     * @return array<string, mixed> Data from the full response addressed to that tab
+     */
+    private function pageData(AbstractPage $page, string $acceptKey, bool $viewer): array
+    {
+        $browser = $this->createPartialMock(BrowserContext::class, ['isAdminViewModeViewer']);
+        $browser->method('isAdminViewModeViewer')->willReturn($viewer);
+        $previousBrowser = Hilos::$browser;
+        try {
+            TabLanguageHandshakeTestHilos::initBrowser($browser);
+            Hilos::$sr->subscribeToPage($page::PAGE, new WebSocketPageSubscribeSignalDTO($acceptKey, $page::PAGE));
+            ExecutionContext::run(
+                new ExecutionFrame(agentId: $this->host->getId()),
+                static fn () => $page->onSubscribe($acceptKey, new PageRouteParams([])),
+            );
+            $signal = WireContractServer::pageResponse($acceptKey, $page::PAGE);
+
+            return $signal->data->data->toArray()[PageResponseSignalData::payload][PagePayload::data];
+        } finally {
+            Hilos::$browser = $previousBrowser;
+        }
+    }
+
     /** @return list<SignalDTO> All frames observed, including the real intermediate hops */
     private function carryFrames(): array
     {
@@ -1833,6 +1955,75 @@ final class TabLanguageHandshakeTestHost extends AbstractAgent
     }
 }
 
+final class TabLanguageHandshakeTestDashboardPage extends AbstractHilosDashboardPage
+{
+    public const string SUBSCRIPTION_AGENT_TYPE = TabLanguageHandshakeTestHost::AGENT_TYPE;
+}
+
+final class TabLanguageHandshakeTestUsersPage extends AbstractHilosPage
+{
+    public const string PAGE = HilosPageConstants::HILOS_USERS;
+    public const string SUBSCRIPTION_AGENT_TYPE = TabLanguageHandshakeTestHost::AGENT_TYPE;
+}
+
+final class TabLanguageHandshakeTestReportsPage extends AbstractHilosPage
+{
+    public const string PAGE = 'test_reports';
+    public const string SUBSCRIPTION_AGENT_TYPE = TabLanguageHandshakeTestHost::AGENT_TYPE;
+
+    /**
+     * @param string $acceptKey Subscribing tab
+     * @param PageRouteParams $params Subscription params
+     * @return PagePayload Instance name and private data owned by the page
+     */
+    protected function buildPagePayload(string $acceptKey, PageRouteParams $params): PagePayload
+    {
+        return new PagePayload(data: [
+            PageCatalogConstants::WIRE_PAGE_LABEL => 'Quarterly report',
+            'reportOwnerName' => 'Tab language person',
+        ]);
+    }
+}
+
+final class TabLanguageHandshakeTestReportHistoryPage extends AbstractHilosPage
+{
+    public const string PAGE = 'test_report_history';
+    public const string SUBSCRIPTION_AGENT_TYPE = TabLanguageHandshakeTestHost::AGENT_TYPE;
+}
+
+final class TabLanguageHandshakeTestPageCatalog implements PageCatalogProviderInterface
+{
+    /** @return array<string, array<string, string|bool>> Fixture page identities and parent links */
+    public static function pages(): array
+    {
+        return [
+            TabLanguageHandshakeTestReportsPage::PAGE => [
+                PageCatalogConstants::CATALOG_ENTRY_LABEL => 'Reports',
+                PageCatalogConstants::CATALOG_ENTRY_LEAD => 'Project reports.',
+                PageCatalogConstants::CATALOG_ENTRY_PARENT => HilosPageConstants::HILOS_DASHBOARD,
+                PageCatalogConstants::CATALOG_ENTRY_PAGE_HEAD => true,
+            ],
+            TabLanguageHandshakeTestReportHistoryPage::PAGE => [
+                PageCatalogConstants::CATALOG_ENTRY_LABEL => 'Report history',
+                PageCatalogConstants::CATALOG_ENTRY_LEAD => 'Earlier reports.',
+                PageCatalogConstants::CATALOG_ENTRY_PARENT => TabLanguageHandshakeTestReportsPage::PAGE,
+            ],
+        ];
+    }
+
+    /** @return list<array{title: string, description: string, items: list<string>}> The fixture dashboard section */
+    public static function dashboardSections(): array
+    {
+        return [
+            [
+                PageCatalogConstants::SECTION_TITLE => 'Project',
+                PageCatalogConstants::SECTION_DESCRIPTION => 'Tools for the project.',
+                PageCatalogConstants::SECTION_ITEMS => [HilosPageConstants::HILOS_ROLES, TabLanguageHandshakeTestReportsPage::PAGE],
+            ],
+        ];
+    }
+}
+
 /** Fixture project with the I18N feature, holding the two agents of the harness. */
 abstract class TabLanguageHandshakeTestHilos extends Hilos
 {
@@ -1845,6 +2036,14 @@ abstract class TabLanguageHandshakeTestHilos extends Hilos
         TabLanguageHandshakeTestHost::AGENT_TYPE => [AgentRegistryKey::WORKER => TabLanguageHandshakeTestHost::class],
     ];
 
+    public const array PAGES = [
+        TabLanguageHandshakeTestDashboardPage::PAGE => TabLanguageHandshakeTestDashboardPage::class,
+        TabLanguageHandshakeTestUsersPage::PAGE => TabLanguageHandshakeTestUsersPage::class,
+        TabLanguageHandshakeTestReportsPage::PAGE => TabLanguageHandshakeTestReportsPage::class,
+        TabLanguageHandshakeTestReportHistoryPage::PAGE => TabLanguageHandshakeTestReportHistoryPage::class,
+    ];
+
+    protected const string PAGE_CATALOG = TabLanguageHandshakeTestPageCatalog::class;
     protected const array FEATURES = [HilosFeature::I18N];
     protected const ?string TRANSLATION_CATALOG = TabLanguageHandshakeTestCatalog::class;
 }
@@ -1855,13 +2054,41 @@ abstract class TabLanguageHandshakeWithoutI18nTestHilos extends TabLanguageHands
     protected const array FEATURES = [];
 }
 
-/** Additional layout strings for connection-scoped translation reads. */
+/** Project navigation and layout strings for connection-scoped translation reads. */
 final class TabLanguageHandshakeTestCatalog implements CatalogProviderInterface
 {
     /** @return array<string, array<string, mixed>> Fixture project declaration */
     public static function getCatalog(): array
     {
         return [
+            TranslationKey::PAGES => [
+                HilosPageConstants::HILOS_DASHBOARD => [
+                    TranslationKey::TEXT => [
+                        'ru' => [TranslationKey::LABEL => 'Панель'],
+                        'he' => [TranslationKey::LABEL => 'לוח ניהול'],
+                    ],
+                ],
+                TabLanguageHandshakeTestReportsPage::PAGE => [
+                    TranslationKey::TEXT => [
+                        'ru' => [
+                            TranslationKey::LABEL => 'Отчёты',
+                            TranslationKey::BREADCRUMB => 'Отчёты проекта',
+                            TranslationKey::LEAD => 'Отчёты проекта.',
+                        ],
+                        'he' => [
+                            TranslationKey::LABEL => 'דוחות',
+                            TranslationKey::BREADCRUMB => 'דוחות הפרויקט',
+                            TranslationKey::LEAD => 'דוחות הפרויקט.',
+                        ],
+                    ],
+                ],
+                TabLanguageHandshakeTestReportHistoryPage::PAGE => [
+                    TranslationKey::TEXT => [
+                        'ru' => [TranslationKey::LABEL => 'История отчётов', TranslationKey::BREADCRUMB => 'История'],
+                        'he' => [TranslationKey::LABEL => 'היסטוריית דוחות', TranslationKey::BREADCRUMB => 'היסטוריה'],
+                    ],
+                ],
+            ],
             TranslationKey::GROUPS => [
                 'layout' => [
                     TranslationKey::STRINGS => [

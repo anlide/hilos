@@ -345,10 +345,12 @@ Editions on language addresses and `hreflang` — HIL-130.
 ## Interface Translations
 
 Start with [the server's answer for this connection](#what-every-tab-knows).
-Today a new answer can change `lang` and `dir` without a reload while the
+Today the handshake can change `lang` and `dir` without a reload. A full page
+reply resolves its catalog navigation from that connection's language, but a
+later language choice does not refresh an already open page: the
 [Users column](../../../framework/frontend/core/src/admin/users/hilosUsers.ts)
-still says `Sessions`, the [header hint](../../../framework/frontend/core/src/session/signOut.ts)
-still says `Sign out` and [date words](#the-formats-a-reader-sees) stay English.
+can still say `Sessions`, the [header hint](../../../framework/frontend/core/src/session/signOut.ts)
+can still say `Sign out`, and [date words](#the-formats-a-reader-sees) stay English.
 The in-place examples use the main address. [On a language address](#on-a-language-address)
 the existing rules for moving to another host still apply.
 
@@ -395,7 +397,13 @@ and a string never meet.
 [`TranslationResolver`](../../../framework/backend/I18n/Translation/TranslationResolver.php)
 applies them to one page, word or string, and
 [`TranslationReader`](../../../framework/backend/I18n/Translation/TranslationReader.php)
-asks it for a word or a string by key. No screen shows its choice today.
+asks it for a word or a string by key. For each full successful page reply,
+`TabTranslations::forConnection()` obtains a reader from the recipient's
+recorded language and eligible variant when I18N and the required rows are
+available. `AbstractPage::withPageIdentity()` uses that reader for the existing
+catalog identity and navigation, and for catalog cards the page has already
+selected. It does not change the catalog tree or which links the page is
+allowed to offer.
 A set is complete when no field it needs is absent or blank: a word needs its
 heading and every plural form of the set's own tag, a counted phrase every
 such form, a simple string its text, a page only its heading. The result keeps
@@ -515,22 +523,35 @@ refused, translated or not.
 ### From Users To Profile
 
 The [page head](page-head.md#catalog-and-breadcrumb) already follows the
-catalog tree. In an adopted breadcrumb an absent caption uses the title and
-an explicit empty caption omits the link.
+catalog tree. In an adopted breadcrumb, an absent translated caption uses the
+selected title and an explicitly empty caption omits the link. An absent or
+explicitly empty lead is carried as an empty string.
 
-- Resolve each catalog entry's title, breadcrumb caption and lead together
-  from one source and tag, keeping the distinction between absent and empty
-  and the existing title where no translation is declared
-  (not in the code yet — HIL-2990).
-- Translate the captions along the existing tree without changing the links
-  and tabs this reader can use or replacing the
-  [live instance name](page-head.md#one-reply-and-live-name)
-  (not in the code yet — HIL-2990).
+- For an existing catalog entry with a declared translation and a reader,
+  choose one page record by the [lookup order](#which-set-wins). Its heading
+  must be nonempty; its heading, breadcrumb caption and lead all come from
+  that same source and tag. Missing fields are not filled from another
+  candidate. With no reader or no declaration, the catalog's static text
+  remains. If declarations exist but no candidate has a usable heading, the
+  heading falls back to the page key, the breadcrumb caption is absent and
+  the lead is empty.
+- The same reader supplies the existing page label and lead, breadcrumb,
+  adopted owner and tabs, child cards, and already selected Dashboard or
+  Profile sign-in cards. An absent breadcrumb caption falls back to the
+  selected heading in the shared breadcrumb; an explicit empty caption omits
+  that crumb. A child tab uses its own selected heading when its breadcrumb
+  caption is absent, empty, or whitespace-only. The first tab contributed by
+  a served owner uses `layout.tab_overview` in the same lookup order, including
+  project overrides. Without a reader or a selected translation, it uses the
+  static `Overview` label.
+  Catalog membership, card selection, ordering and link eligibility stay as
+  they are, and the reader does not replace a permitted
+  [live instance name](page-head.md#one-reply-and-live-name).
 - Send only the strings, words and permitted navigation the page needs with
   its data in the first `page_response`, following the
   [one-reply rule](../signals/subscriptions.md#one-subscription-answers-everything-the-page-renders)
   with no second request for words (not in the code yet — HIL-2991).
-- A page without translation declarations keeps its existing text and
+- Page body text without translation declarations keeps its existing text and
   requires no translation data to render (not in the code yet — HIL-2991).
 - Apply the reader's visibility rules **before** substitution so a hidden
   name cannot reappear in a sentence (not in the code yet — HIL-2991).
@@ -558,8 +579,9 @@ sign-out string, the sole candidate is the complete framework `ru` entry
 - The Profile catalog identity uses `Профиль`, the empty caption and
   `Управление аккаунтом`, all from project `ru` by the
   [lookup order](#which-set-wins). The empty caption omits the crumb. The
-  existing catalog tree and link permissions determine the available tabs
-  (not in the code yet — HIL-2990).
+  existing catalog tree and applicability checks determine the available
+  tabs, whose captions use the same reader; if the owner is served, its first
+  tab uses the translated `layout.tab_overview` string.
 - The shared group supplies `Выйти` from framework `ru`. The shell keeps
   that subscription across the move to Profile (not in the code yet — HIL-2992).
 

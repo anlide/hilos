@@ -51,6 +51,8 @@ use Hilos\Database\Pages\PageCatalogConstants;
 use Hilos\Database\Pages\PageCatalogResolver;
 use Hilos\Hilos;
 use Hilos\HilosException;
+use Hilos\I18n\Translation\TabTranslations;
+use Hilos\I18n\Translation\TranslationReader;
 use LogicException;
 use Hilos\Socket\WebSocket\DTO\WebSocketFrameBinarySignalDTO;
 use Hilos\Utils\Logger;
@@ -1338,6 +1340,19 @@ abstract class AbstractPage implements ActionHostInterface
     }
 
     /**
+     * Translates the catalog cards already selected by the page for a full response.
+     *
+     * @param array<string, mixed> $data The page's own data before viewer masking
+     * @param TranslationReader $reader Texts for this response
+     * @return array<string, mixed> Page data carrying any translated cards
+     * @throws HilosException When the page cannot translate its cards
+     */
+    protected function translatedPageCards(array $data, TranslationReader $reader): array
+    {
+        return $data;
+    }
+
+    /**
      * Adds the catalog identity and copyright data to the payload the page built.
      *
      * Union rather than merge, so a key the page already wrote wins over the catalog: the
@@ -1359,7 +1374,7 @@ abstract class AbstractPage implements ActionHostInterface
      * @param PageRouteParams $params Current subscription params for tab applicability
      * @return PagePayload Payload carrying the available identity and copyright data
      * @throws PageInternalErrorException When the page supplies dates without declaring SUPPLIES_DATES
-     * @throws HilosException When tab applicability or a copyright setting cannot be read
+     * @throws HilosException When translations, tab applicability or a copyright setting cannot be read
      */
     private function withPageIdentity(?PagePayload $payload, string $acceptKey, PageRouteParams $params): PagePayload
     {
@@ -1369,35 +1384,34 @@ abstract class AbstractPage implements ActionHostInterface
             throw new PageInternalErrorException('Page ' . static::PAGE . ' supplies dates without declaring SUPPLIES_DATES');
         }
         $payload ??= new PagePayload();
+        $reader = TabTranslations::forConnection($acceptKey)?->reader;
+        $data = $reader === null ? $payload->data : $this->translatedPageCards($payload->data, $reader);
         $viewer = Hilos::$browser?->isAdminViewModeViewer(static::ACCESS_LEVEL, $acceptKey) === true;
         if ($viewer) {
             $payload = new PagePayload(
                 entities: Hilos::$browser->hideForViewer($payload->entities, []),
-                data: Hilos::$browser->hideForViewer($payload->data, $this->dataFields()),
+                data: Hilos::$browser->hideForViewer($data, $this->dataFields()),
                 lists: Hilos::$browser->hideForViewer($payload->lists, []),
                 tables: Hilos::$browser->hideForViewer($payload->tables, []),
             );
+            $data = $payload->data;
         }
 
-        $identity = PageCatalogResolver::identity(static::PAGE);
-        if ($identity === null && !static::SUPPLIES_DATES) {
-            return $payload;
-        }
-
+        $identity = PageCatalogResolver::identity(static::PAGE, $reader);
         $shell = [];
         if ($identity !== null) {
             $shell = [
                 PageCatalogConstants::WIRE_PAGE_LABEL => $identity[PageCatalogConstants::CATALOG_ENTRY_LABEL],
                 PageCatalogConstants::WIRE_PAGE_LEAD => $identity[PageCatalogConstants::CATALOG_ENTRY_LEAD],
-                PageCatalogConstants::WIRE_PAGE_BREADCRUMB => PageCatalogResolver::breadcrumb(static::PAGE),
+                PageCatalogConstants::WIRE_PAGE_BREADCRUMB => PageCatalogResolver::breadcrumb(static::PAGE, $reader),
                 PageCatalogConstants::WIRE_PAGE_CHILDREN => static::servedPageCards(
-                    PageCatalogResolver::children(static::PAGE),
+                    PageCatalogResolver::children(static::PAGE, $reader),
                     PageCatalogConstants::WIRE_CHILD_PAGE,
                 ),
             ];
-            $shell = array_replace($shell, PageCatalogResolver::head(static::PAGE, $params)?->toArray() ?? []);
+            $shell = array_replace($shell, PageCatalogResolver::head(static::PAGE, $params, $reader)?->toArray() ?? []);
         }
-        $data = $viewer ? $shell + $payload->data : $payload->data + $shell;
+        $data = $viewer ? $shell + $data : $data + $shell;
         if (static::SUPPLIES_DATES) {
             $data[PageCopyright::WIRE_KEY] = $copyright;
         }

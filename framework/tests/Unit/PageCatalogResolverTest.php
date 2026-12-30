@@ -22,6 +22,11 @@ use Hilos\Database\Pages\PageCatalogConstants;
 use Hilos\Database\Pages\PageCatalogProviderInterface;
 use Hilos\Database\Pages\PageCatalogResolver;
 use Hilos\Hilos;
+use Hilos\I18n\Translation\HilosTranslationCatalog;
+use Hilos\I18n\Translation\TranslationCatalog;
+use Hilos\I18n\Translation\TranslationKey;
+use Hilos\I18n\Translation\TranslationReader;
+use Hilos\I18n\Translation\TranslationTags;
 use Hilos\Constants\HilosAgentType;
 use Hilos\Cluster\ClusterContext;
 use Hilos\Environment\EnvAccessor;
@@ -2171,6 +2176,301 @@ final class PageCatalogResolverTest extends TestCase
             $head->toArray(),
             PageCatalogResolver::head(HilosPageConstants::HILOS_I18N_COUNTRIES, $params)?->toArray(),
         );
+    }
+
+    public function testProjectPageTextWinsAsASetOverTheFrameworkVariant(): void
+    {
+        PageHeadTestHilos::initBrowser();
+        $catalog = TranslationCatalog::fromDeclarations(
+            [TranslationKey::PAGES => [
+                PageHeadTestCatalog::GAPS => [TranslationKey::TEXT => [
+                    'ru-RU' => [
+                        TranslationKey::LABEL => 'Недостающие переводы',
+                        TranslationKey::BREADCRUMB => 'Недостающие',
+                        TranslationKey::LEAD => 'Список недостающих переводов.',
+                    ],
+                    'en' => [TranslationKey::LABEL => 'Translation gaps', TranslationKey::LEAD => 'Find missing translations.'],
+                ]],
+            ]],
+            [TranslationKey::PAGES => [
+                PageHeadTestCatalog::GAPS => [TranslationKey::TEXT => [
+                    'ru' => [TranslationKey::LABEL => 'Пробелы в переводах'],
+                ]],
+            ]],
+        );
+        $russian = new TranslationReader($catalog, new TranslationTags('ru', 'ru-RU', 'en'));
+        $english = new TranslationReader($catalog, new TranslationTags('en', null, 'en'));
+
+        self::assertSame(
+            ['label' => 'Пробелы в переводах', 'lead' => ''],
+            PageCatalogResolver::identity(PageHeadTestCatalog::GAPS, $russian),
+        );
+        self::assertNull($russian->pageText(PageHeadTestCatalog::GAPS)?->breadcrumb);
+        self::assertSame(
+            ['label' => 'Translation gaps', 'lead' => 'Find missing translations.'],
+            PageCatalogResolver::identity(PageHeadTestCatalog::GAPS, $english),
+        );
+        self::assertSame(['label' => 'Gaps title', 'lead' => 'Gaps title lead.'], PageCatalogResolver::identity(PageHeadTestCatalog::GAPS));
+    }
+
+    public function testAbsentPageTextUsesStaticIdentityAndIncompleteTextUsesThePageKey(): void
+    {
+        PageHeadTestHilos::initBrowser();
+        $translationOnly = 'translation_only';
+        $catalog = TranslationCatalog::fromDeclarations(HilosTranslationCatalog::getCatalog(), [
+            TranslationKey::PAGES => [
+                HilosPageConstants::HILOS_I18N => [TranslationKey::STRINGS => [
+                    'welcome' => [TranslationKey::TEXT => ['en' => 'Welcome']],
+                ]],
+                PageHeadTestCatalog::GAPS => [TranslationKey::ENTITIES => ['session']],
+                PageHeadTestCatalog::FINDINGS => [TranslationKey::TEXT => [
+                    'en' => [
+                        TranslationKey::LABEL => '',
+                        TranslationKey::BREADCRUMB => 'Findings',
+                        TranslationKey::LEAD => 'Review the findings.',
+                    ],
+                ]],
+                $translationOnly => [TranslationKey::TEXT => ['en' => [TranslationKey::LABEL => 'Translation only']]],
+            ],
+        ]);
+        $reader = new TranslationReader($catalog, new TranslationTags('en', null, 'en'));
+
+        self::assertSame(
+            ['label' => 'Translation workspace', 'lead' => 'Translation workspace lead.'],
+            PageCatalogResolver::identity(HilosPageConstants::HILOS_I18N, $reader),
+        );
+        self::assertSame(
+            ['label' => 'Gaps title', 'lead' => 'Gaps title lead.'],
+            PageCatalogResolver::identity(PageHeadTestCatalog::GAPS, $reader),
+        );
+        self::assertSame(
+            ['label' => 'Machine', 'lead' => 'Machine lead.'],
+            PageCatalogResolver::identity(PageHeadTestCatalog::MACHINE, $reader),
+        );
+        self::assertSame(
+            ['label' => PageHeadTestCatalog::FINDINGS, 'lead' => ''],
+            PageCatalogResolver::identity(PageHeadTestCatalog::FINDINGS, $reader),
+        );
+        self::assertNull($reader->pageText(PageHeadTestCatalog::FINDINGS)?->breadcrumb);
+        self::assertSame('', $reader->pageText(PageHeadTestCatalog::FINDINGS)?->lead);
+        self::assertNotNull($reader->pageText($translationOnly));
+        self::assertNull(PageCatalogResolver::identity($translationOnly, $reader));
+        self::assertSame([], PageCatalogResolver::breadcrumb($translationOnly, $reader));
+        self::assertNull(PageCatalogResolver::head($translationOnly, new PageRouteParams([]), $reader));
+        self::assertSame([], PageCatalogResolver::children($translationOnly, $reader));
+    }
+
+    public function testTranslatedCrumbsFollowTheOwnerChainAndKeepRepeatedCaptions(): void
+    {
+        PageHeadTestHilos::initBrowser();
+        $catalog = TranslationCatalog::fromDeclarations(HilosTranslationCatalog::getCatalog(), [
+            TranslationKey::PAGES => [
+                HilosPageConstants::HILOS_DASHBOARD => [TranslationKey::TEXT => [
+                    'en' => [TranslationKey::LABEL => 'Administration', TranslationKey::BREADCRUMB => 'Directory'],
+                    'ru' => [TranslationKey::LABEL => 'Управление', TranslationKey::BREADCRUMB => 'Роли'],
+                ]],
+                HilosPageConstants::HILOS_ROLES => [TranslationKey::TEXT => [
+                    'en' => [TranslationKey::LABEL => 'Roles'],
+                    'ru' => [TranslationKey::LABEL => 'Все роли', TranslationKey::BREADCRUMB => ''],
+                ]],
+                PageHeadTestCatalog::ROLES_LIST => [TranslationKey::TEXT => [
+                    'en' => [TranslationKey::LABEL => 'Role list', TranslationKey::BREADCRUMB => 'Roles'],
+                    'ru' => [TranslationKey::LABEL => 'Роли'],
+                ]],
+                PageHeadTestCatalog::ROLE => [TranslationKey::TEXT => [
+                    'en' => [TranslationKey::LABEL => 'Role settings', TranslationKey::BREADCRUMB => 'Role'],
+                    'ru' => [TranslationKey::LABEL => 'Настройки роли', TranslationKey::BREADCRUMB => 'Роль'],
+                ]],
+            ],
+        ]);
+        $english = new TranslationReader($catalog, new TranslationTags('en', null, 'en'));
+        $russian = new TranslationReader($catalog, new TranslationTags('ru', null, 'en'));
+
+        self::assertSame([
+            ['page' => HilosPageConstants::HILOS_DASHBOARD, 'label' => 'Directory'],
+            ['page' => HilosPageConstants::HILOS_ROLES, 'label' => 'Roles'],
+            ['page' => PageHeadTestCatalog::ROLES_LIST, 'label' => 'Roles'],
+            ['page' => PageHeadTestCatalog::ROLE, 'label' => 'Role'],
+        ], PageCatalogResolver::breadcrumb(PageHeadTestCatalog::RIGHTS, $english));
+        $russianCrumbs = PageCatalogResolver::breadcrumb(PageHeadTestCatalog::RIGHTS, $russian);
+        self::assertSame([
+            ['page' => HilosPageConstants::HILOS_DASHBOARD, 'label' => 'Роли'],
+            ['page' => PageHeadTestCatalog::ROLES_LIST, 'label' => 'Роли'],
+            ['page' => PageHeadTestCatalog::ROLE, 'label' => 'Роль'],
+        ], $russianCrumbs);
+        self::assertNotContains(HilosPageConstants::HILOS_ROLES, array_column($russianCrumbs, 'page'));
+    }
+
+    public function testOwnerTabUsesOverviewWhenNeitherReaderLanguageNorBaseHasATranslation(): void
+    {
+        CountryPageHeadTestHilos::initBrowser();
+        $catalog = TranslationCatalog::fromDeclarations(HilosTranslationCatalog::getCatalog(), []);
+        $reader = new TranslationReader($catalog, new TranslationTags('es', null, 'es'));
+        $head = PageCatalogResolver::head(HilosPageConstants::HILOS_I18N_COUNTRY_NAMES, new PageRouteParams(['countryId' => '42']), $reader);
+
+        self::assertSame([
+            ['page' => HilosPageConstants::HILOS_I18N_COUNTRY, 'label' => 'Overview'],
+            ['page' => HilosPageConstants::HILOS_I18N_COUNTRY_NAMES, 'label' => 'Names'],
+        ], $head?->pageTabs);
+    }
+
+    public function testChildTabUsesFallbackHeadingWhenReaderHeadingIsUnicodeWhitespace(): void
+    {
+        CountryPageHeadTestHilos::initBrowser();
+        $catalog = TranslationCatalog::fromDeclarations(HilosTranslationCatalog::getCatalog(), [
+            TranslationKey::PAGES => [
+                HilosPageConstants::HILOS_I18N_COUNTRY_NAMES => [TranslationKey::TEXT => [
+                    'ru' => [TranslationKey::LABEL => "\u{00A0}"],
+                    'en' => [TranslationKey::LABEL => ' Country names in English '],
+                ]],
+            ],
+        ]);
+        $reader = new TranslationReader($catalog, new TranslationTags('ru', null, 'en'));
+        $head = PageCatalogResolver::head(HilosPageConstants::HILOS_I18N_COUNTRY_NAMES, new PageRouteParams(['countryId' => '42']), $reader);
+
+        self::assertSame([
+            ['page' => HilosPageConstants::HILOS_I18N_COUNTRY, 'label' => 'Обзор'],
+            ['page' => HilosPageConstants::HILOS_I18N_COUNTRY_NAMES, 'label' => ' Country names in English '],
+        ], $head?->pageTabs);
+    }
+
+    public function testOwnerTabUsesFrameworkOverviewWhenProjectOverviewIsUnicodeWhitespace(): void
+    {
+        CountryPageHeadTestHilos::initBrowser();
+        $catalog = TranslationCatalog::fromDeclarations(HilosTranslationCatalog::getCatalog(), [
+            TranslationKey::GROUPS => [HilosTranslationCatalog::GROUP_LAYOUT => [
+                TranslationKey::STRINGS => [
+                    HilosTranslationCatalog::TAB_OVERVIEW => [TranslationKey::TEXT => ['ru' => "\u{00A0}"]],
+                ],
+            ]],
+        ]);
+        $reader = new TranslationReader($catalog, new TranslationTags('ru', null, 'en'));
+        $head = PageCatalogResolver::head(HilosPageConstants::HILOS_I18N_COUNTRY_NAMES, new PageRouteParams(['countryId' => '42']), $reader);
+
+        self::assertSame([
+            ['page' => HilosPageConstants::HILOS_I18N_COUNTRY, 'label' => 'Обзор'],
+            ['page' => HilosPageConstants::HILOS_I18N_COUNTRY_NAMES, 'label' => 'Names'],
+        ], $head?->pageTabs);
+    }
+
+    public function testTranslatedTabsKeepServingAndApplicabilityBoundaries(): void
+    {
+        PageHeadTestHilos::initBrowser();
+        $pages = [
+            HilosPageConstants::HILOS_I18N => [TranslationKey::TEXT => [
+                'ru' => [TranslationKey::LABEL => 'Переводы', TranslationKey::LEAD => 'Настройки переводов.'],
+            ]],
+            HilosPageConstants::HILOS_I18N_COUNTRIES => [TranslationKey::TEXT => [
+                'en' => [TranslationKey::LABEL => 'Country list', TranslationKey::BREADCRUMB => 'Countries'],
+                'ru' => [TranslationKey::LABEL => 'Список стран', TranslationKey::BREADCRUMB => 'Страны'],
+            ]],
+            PageHeadTestCatalog::GAPS => [TranslationKey::TEXT => [
+                'en' => [TranslationKey::LABEL => 'Translation gaps', TranslationKey::BREADCRUMB => 'Gaps'],
+                'ru' => [TranslationKey::LABEL => 'Пробелы', TranslationKey::BREADCRUMB => ''],
+            ]],
+            PageHeadTestCatalog::MACHINE => [TranslationKey::TEXT => [
+                'en' => [TranslationKey::LABEL => 'Machine translation'],
+                'ru' => [TranslationKey::LABEL => 'Машинный перевод', TranslationKey::BREADCRUMB => '  '],
+            ]],
+            PageHeadTestCatalog::FINDINGS => [TranslationKey::TEXT => [
+                'en' => [TranslationKey::LABEL => 'Other findings'],
+                'ru' => [TranslationKey::LABEL => 'Другие замечания', TranslationKey::BREADCRUMB => "\u{00A0}"],
+            ]],
+        ];
+        foreach ([
+            HilosPageConstants::HILOS_I18N_COUNTRY,
+            HilosPageConstants::HILOS_I18N_COUNTRY_NAMES,
+            PageHeadTestCatalog::MISSING,
+            PageHeadTestCatalog::MISSING_CHILD,
+            PageHeadTestCatalog::UNSERVED,
+            PageHeadTestCatalog::UNSERVED_CHILD,
+        ] as $page) {
+            $pages[$page] = [TranslationKey::TEXT => ['ru' => [TranslationKey::LABEL => 'Сведения']]];
+        }
+        $catalog = TranslationCatalog::fromDeclarations(HilosTranslationCatalog::getCatalog(), [
+            TranslationKey::PAGES => $pages,
+            TranslationKey::GROUPS => [HilosTranslationCatalog::GROUP_LAYOUT => [
+                TranslationKey::STRINGS => [
+                    HilosTranslationCatalog::TAB_OVERVIEW => [TranslationKey::TEXT => ['ru' => 'Главная']],
+                ],
+            ]],
+        ]);
+        $english = new TranslationReader($catalog, new TranslationTags('en', null, 'en'));
+        $russian = new TranslationReader($catalog, new TranslationTags('ru', null, 'en'));
+        $enabled = new PageRouteParams(['variant' => 'enabled']);
+        $disabled = new PageRouteParams(['variant' => 'disabled']);
+
+        $englishHead = PageCatalogResolver::head(PageHeadTestCatalog::MACHINE, $enabled, $english);
+        self::assertSame([
+            ['page' => HilosPageConstants::HILOS_I18N, 'label' => 'Overview'],
+            ['page' => HilosPageConstants::HILOS_I18N_COUNTRIES, 'label' => 'Countries'],
+            ['page' => PageHeadTestCatalog::GAPS, 'label' => 'Gaps'],
+            ['page' => PageHeadTestCatalog::MACHINE, 'label' => 'Machine translation'],
+            ['page' => PageHeadTestCatalog::FINDINGS, 'label' => 'Other findings'],
+        ], $englishHead?->pageTabs);
+
+        $russianHead = PageCatalogResolver::head(PageHeadTestCatalog::MACHINE, $enabled, $russian);
+        self::assertSame([
+            'page' => HilosPageConstants::HILOS_I18N,
+            'label' => 'Переводы',
+            'lead' => 'Настройки переводов.',
+        ], $russianHead?->pageHeadOwner);
+        self::assertSame(
+            ['label' => 'Машинный перевод', 'lead' => ''],
+            PageCatalogResolver::identity(PageHeadTestCatalog::MACHINE, $russian),
+        );
+        self::assertSame([
+            ['page' => HilosPageConstants::HILOS_I18N, 'label' => 'Главная'],
+            ['page' => HilosPageConstants::HILOS_I18N_COUNTRIES, 'label' => 'Страны'],
+            ['page' => PageHeadTestCatalog::GAPS, 'label' => 'Пробелы'],
+            ['page' => PageHeadTestCatalog::MACHINE, 'label' => 'Машинный перевод'],
+            ['page' => PageHeadTestCatalog::FINDINGS, 'label' => 'Другие замечания'],
+        ], $russianHead?->pageTabs);
+        self::assertSame([
+            ['page' => HilosPageConstants::HILOS_I18N, 'label' => 'Главная'],
+            ['page' => HilosPageConstants::HILOS_I18N_COUNTRIES, 'label' => 'Страны'],
+            ['page' => PageHeadTestCatalog::FINDINGS, 'label' => 'Другие замечания'],
+        ], PageCatalogResolver::head(PageHeadTestCatalog::MACHINE, $disabled, $russian)?->pageTabs);
+    }
+
+    public function testTranslatedLegacyBreadcrumbUsesHeadingsAndChildrenUseTheirOwnText(): void
+    {
+        PageHeadTestHilos::initBrowser();
+        $catalog = TranslationCatalog::fromDeclarations(HilosTranslationCatalog::getCatalog(), [
+            TranslationKey::PAGES => [
+                PageHeadTestCatalog::REGION => [TranslationKey::TEXT => [
+                    'en' => [TranslationKey::LABEL => 'Region settings', TranslationKey::BREADCRUMB => 'Region'],
+                    'ru' => [TranslationKey::LABEL => 'Настройки региона', TranslationKey::BREADCRUMB => ''],
+                ]],
+                PageHeadTestCatalog::REGION_HISTORY => [TranslationKey::TEXT => [
+                    'en' => [TranslationKey::LABEL => 'Region changes', TranslationKey::LEAD => 'Past changes to the region.'],
+                    'ru' => [TranslationKey::LABEL => 'Изменения региона', TranslationKey::LEAD => 'История изменений региона.'],
+                ]],
+            ],
+        ]);
+        $ancestors = [
+            ['page' => HilosPageConstants::HILOS_DASHBOARD, 'label' => 'Hilos'],
+            ['page' => HilosPageConstants::HILOS_I18N, 'label' => 'Translation workspace'],
+            ['page' => HilosPageConstants::HILOS_I18N_COUNTRIES, 'label' => 'Countries'],
+            ['page' => HilosPageConstants::HILOS_I18N_COUNTRY, 'label' => 'Country'],
+            ['page' => HilosPageConstants::HILOS_I18N_COUNTRY_NAMES, 'label' => 'Country names'],
+        ];
+
+        foreach ([
+            'en' => ['Region settings', 'Region changes', 'Past changes to the region.'],
+            'ru' => ['Настройки региона', 'Изменения региона', 'История изменений региона.'],
+        ] as $language => [$region, $history, $lead]) {
+            $reader = new TranslationReader($catalog, new TranslationTags($language, null, 'en'));
+            self::assertNull(PageCatalogResolver::head(PageHeadTestCatalog::REGION_HISTORY, new PageRouteParams([]), $reader));
+            self::assertSame([
+                ...$ancestors,
+                ['page' => PageHeadTestCatalog::REGION, 'label' => $region],
+                ['page' => PageHeadTestCatalog::REGION_HISTORY, 'label' => $history],
+            ], PageCatalogResolver::breadcrumb(PageHeadTestCatalog::REGION_HISTORY, $reader));
+            self::assertSame([
+                ['page' => PageHeadTestCatalog::REGION_HISTORY, 'label' => $history, 'lead' => $lead],
+            ], PageCatalogResolver::children(PageHeadTestCatalog::REGION, $reader));
+        }
     }
 
     public function testEmptyAncestorCrumbDoesNotBreakTheChainAndMissingCaptionUsesLabel(): void

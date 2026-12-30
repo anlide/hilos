@@ -6,6 +6,7 @@ namespace Hilos\Tests\Unit\Pages\Profile;
 
 use Hilos\Auth\SecondFactor\SecondFactorGroup;
 use Hilos\Constants\HilosAgentType;
+use Hilos\Constants\HilosPageConstants;
 use Hilos\Core\Browser\Context\BrowserContext;
 use Hilos\Core\Exception\ValidationException;
 use Hilos\Core\Group\GroupOperationDispatch;
@@ -22,9 +23,14 @@ use Hilos\Core\Source\SourceChange;
 use Hilos\Database\Context\HilosDbContext;
 use Hilos\Database\Entity\Item\LegalAcceptance as EntityLegalAcceptance;
 use Hilos\Database\Object\Item\LegalAcceptance as ObjectLegalAcceptance;
+use Hilos\Database\Pages\PageCatalogConstants;
 use Hilos\Database\View\Collection\LegalAcceptances;
 use Hilos\Database\View\Item\LegalAcceptance;
 use Hilos\Hilos;
+use Hilos\I18n\Translation\TranslationCatalog;
+use Hilos\I18n\Translation\TranslationKey;
+use Hilos\I18n\Translation\TranslationReader;
+use Hilos\I18n\Translation\TranslationTags;
 use Hilos\Legal\LegalAgreementsGroup;
 use Hilos\Legal\LegalAgreementsProjector;
 use Hilos\Legal\LegalCatalogProviderInterface;
@@ -107,6 +113,35 @@ final class HilosProfileSectionPageTest extends TestCase
             Hilos::$browser = $previousBrowser;
             Hilos::$sr = $previousRouter;
         }
+    }
+
+    public function testNotificationsTranslateOnlyAnExistingAddressCard(): void
+    {
+        $page = new ProfileNotificationsTestPage($this->createMock(PageAgentInterface::class));
+        $catalog = TranslationCatalog::fromDeclarations([], [
+            TranslationKey::PAGES => [
+                HilosPageConstants::HILOS_PROFILE_SIGN_IN => [
+                    TranslationKey::TEXT => [
+                        'ru' => [
+                            TranslationKey::LABEL => 'Способы входа',
+                            TranslationKey::LEAD => 'Добавьте адрес для уведомлений.',
+                        ],
+                    ],
+                ],
+            ],
+        ]);
+        $reader = new TranslationReader($catalog, new TranslationTags('ru', null, 'en'));
+        $data = [ProfileNotificationsTestPage::NOTIFICATION_SECTION => ['email' => true]];
+        $key = ProfileNotificationsTestPage::ADDRESS_SECTION;
+        $link = [PageCatalogConstants::WIRE_CHILD_PAGE => HilosPageConstants::HILOS_PROFILE_SIGN_IN];
+        $card = $link + ['label' => 'Ways to sign in', 'lead' => 'Add a notification address.'];
+
+        self::assertSame(
+            $data + [$key => $link + ['label' => 'Способы входа', 'lead' => 'Добавьте адрес для уведомлений.']],
+            $page->cards($data + [$key => $card], $reader),
+        );
+        self::assertSame($data + [$key => null], $page->cards($data + [$key => null], $reader));
+        self::assertSame($data, $page->cards($data, $reader));
     }
 
     /** The base itself takes the address of the person's agent, so a section that names nothing is served there. */
@@ -481,6 +516,20 @@ final class ProfileSectionGuestTestPage extends AbstractHilosProfileSectionPage
     protected function onProfileSubscribeAfterResponse(string $acceptKey, PageRouteParams $params): void
     {
         $this->afterCalled = true;
+    }
+}
+
+/** Exposes the notification card projection without reading personal preferences. */
+final class ProfileNotificationsTestPage extends AbstractHilosProfileNotificationsPage
+{
+    /**
+     * @param array<string, mixed> $data Notification data
+     * @param TranslationReader $reader Texts for this response
+     * @return array<string, mixed> Notification data after translating the card
+     */
+    public function cards(array $data, TranslationReader $reader): array
+    {
+        return $this->translatedPageCards($data, $reader);
     }
 }
 

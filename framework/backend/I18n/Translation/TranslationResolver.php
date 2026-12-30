@@ -22,8 +22,6 @@ final class TranslationResolver
     /**
      * A page needs its heading alone; the breadcrumb and the lead stay as declared, absent or empty.
      *
-     * SCAFFOLD: no production caller yet; page titles and breadcrumbs ask it first (HIL-2990).
-     *
      * @param TranslationPage $page Page of the catalog
      * @param TranslationTags $tags Tags to search
      * @return TranslationResolution<TranslationPageText> Chosen page text and the candidates passed over
@@ -99,7 +97,7 @@ final class TranslationResolver
 
                     $missing = array_keys(array_filter(
                         $required($text, $tag),
-                        static fn(?string $field): bool => $field === null || trim($field) === '',
+                        static fn(?string $field): bool => $field === null || mb_trim($field, encoding: 'UTF-8') === '',
                     ));
                     if ($missing === []) {
                         return new TranslationResolution($translation->key, new TranslationWinner($source, $tag, $text), $skipped);

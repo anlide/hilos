@@ -14,9 +14,8 @@ use Hilos\Constants\HilosPageConstants;
  * only the view mapped to each key. A project adds its own pages - or renames one of these for
  * the language of its product - through {@see PageCatalogProviderInterface}.
  *
- * Where the identity of a page is the same value in every language, this constant is the whole
- * source. Once i18n lands, a translation is laid over it and this table stays as the fallback,
- * which is why it lives beside the database layer rather than in `Constants/`.
+ * The catalog defines the tree and supplies the static identity when a reader or a page text
+ * declaration is absent.
  *
  * Eight routed pages carry no entry on purpose: `hilos_about`, `hilos_terms`, `hilos_privacy`,
  * `hilos_terms_history`, `hilos_privacy_history` and `hilos_license` are public footer pages rather
@@ -27,7 +26,7 @@ use Hilos\Constants\HilosPageConstants;
  */
 final class HilosPageCatalog
 {
-    /** @var string English fallback caption of the owner's first tab */
+    /** @var string Caption of the owner's first tab when no translation is selected */
     public const string OVERVIEW_LABEL = 'Overview';
 
     /**

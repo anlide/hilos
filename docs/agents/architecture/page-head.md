@@ -261,7 +261,12 @@ catalog request, action on mount, or companion signal supplies the first
 screen. This extends the existing
 [one-reply rule](../signals/subscriptions.md#one-subscription-answers-everything-the-page-renders);
 the owner-based identity in that reply is assembled by the backend catalog
-resolver.
+resolver. For a full successful reply, the backend obtains one translation
+reader from the recipient's connection when I18N and its required rows are
+available, then uses that reader for the existing catalog identity,
+breadcrumb, owner, tabs and child cards, and for catalog cards the page has
+already selected. The reader changes text only; it does not add catalog
+entries or change which links are eligible.
 
 Each tab's page may supply the instance name from its own permitted data to the
 breadcrumb entry with the **entity's page key**, never by position from the end.
@@ -804,6 +809,21 @@ order. A missing or inapplicable page removes its branch. `TopologyValidator`
 checks the metadata types and owner/caption constraints after catalog shape,
 parents and cycles validate.
 
+When a translation reader is available, the resolver uses it for the same
+catalog lookups. Each declared page uses one heading-bearing record from one
+source and tag for its title, breadcrumb caption and lead; a missing field is
+not filled from another candidate. No reader or no declaration keeps the
+catalog's static text. If declarations exist but no candidate has a nonempty
+heading, the page key supplies the title and the lead is empty. On an adopted
+breadcrumb a missing caption falls back to that selected title, while an
+explicitly empty caption omits the crumb. A child tab uses the selected title
+when its breadcrumb caption is absent, empty, or whitespace-only. For the
+first tab contributed by a served owner, the reader selects `layout.tab_overview`
+in the normal lookup order, including project overrides. The static `Overview`
+label is used when the reader is absent or the lookup yields no translation.
+Catalog traversal, service and applicability checks, and frontend route filtering
+remain unchanged.
+
 ### Moderation Kind owner, Overview and Rules
 
 The `HILOS_MODERATION_KIND` entry in `HilosPageCatalog::CATALOG` has parent
@@ -823,13 +843,15 @@ still hides the singleton Overview row, and the root Moderation page has no kind
 tabs.
 
 `AbstractPage::onSubscribe()` passes the route params to `withPageIdentity()`,
-which adds `pageHeadOwner`, `pageBreadcrumb`, `pageTabs` and an empty
+which obtains the connection's translation context once and adds
+`pageHeadOwner`, `pageBreadcrumb`, `pageTabs` and an empty
 `pageChildren` to the existing shell in the same `page_response`. The resolver
 does not filter by modules built in the active frontend; that part remains with
 the Vue, React and Angular leaves above. `pageLabel` and `pageLead` continue to
 describe the subscribing page, including Analytics' existing use of
-`pageLabel`. The page payload still wins over catalog identity for an
-administrator (`$payload->data + $shell`); the shell wins for an admin-view-mode
+`pageLabel`. The same context translates already selected catalog cards before
+the existing viewer mask. The page payload still wins over catalog identity for
+an administrator (`$payload->data + $shell`); the shell wins for an admin-view-mode
 viewer (`$shell + $payload->data`) after the page's own data is hidden. Both
 country tabs draw the shared head described below, in Vue, in React and in
 Angular. The

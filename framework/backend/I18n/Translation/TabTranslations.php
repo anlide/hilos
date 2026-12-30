@@ -38,8 +38,6 @@ final readonly class TabTranslations
     /**
      * Build a fresh context for each response from the language and locale recorded for its recipient.
      *
-     * SCAFFOLD: navigation (HIL-2990), page strings and words (HIL-2991), and groups (HIL-2992) will call this.
-     *
      * @param string $acceptKey Connection key of the recipient
      * @return self|null Translation context, or null without I18N or the required connection and language rows
      * @throws TranslationCatalogException When the project's catalog provider cannot be read

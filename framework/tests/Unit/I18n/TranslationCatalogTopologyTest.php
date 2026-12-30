@@ -52,11 +52,14 @@ final class TranslationCatalogTopologyTest extends TestCase
         self::assertSame(['session'], $users->nounKeys);
         self::assertSame(['search_placeholder'], array_column(iterator_to_array($users->strings), 'key'));
         self::assertSame('Application shell: menu, themes, sign-out, connection state.', $layout->purpose($source));
-        self::assertSame(['menu_logout'], array_column(iterator_to_array($layout->strings), 'key'));
+        self::assertSame(['menu_logout', 'tab_overview'], array_column(iterator_to_array($layout->strings), 'key'));
 
         $search = $users->findString('search_placeholder');
         $logout = $layout->findString('menu_logout');
-        foreach ([$users, $session, $search, $logout] as $record) {
+        $overview = $layout->findString('tab_overview');
+        self::assertSame([], $overview->params);
+        self::assertFalse($overview->isCounted());
+        foreach ([$users, $session, $search, $logout, $overview] as $record) {
             self::assertSame(['en', 'ru', 'he'], $record->tags($source));
         }
 
@@ -68,6 +71,7 @@ final class TranslationCatalogTopologyTest extends TestCase
         self::assertSame('Sessions', $session->text($source, 'en')->title);
         self::assertSame(['one' => 'session', 'other' => 'sessions'], $session->text($source, 'en')->forms->toArray());
         self::assertSame('Sign out', $logout->text($source, 'en'));
+        self::assertSame('Overview', $overview->text($source, 'en'));
 
         $russian = $users->text($source, 'ru');
         self::assertSame('Пользователи', $russian->label);
@@ -80,6 +84,7 @@ final class TranslationCatalogTopologyTest extends TestCase
             $session->text($source, 'ru')->forms->toArray(),
         );
         self::assertSame('Выйти', $logout->text($source, 'ru'));
+        self::assertSame('Обзор', $overview->text($source, 'ru'));
 
         $hebrew = $users->text($source, 'he');
         self::assertSame('משתמשים', $hebrew->label);
@@ -92,6 +97,7 @@ final class TranslationCatalogTopologyTest extends TestCase
             $session->text($source, 'he')->forms->toArray(),
         );
         self::assertSame('התנתקות', $logout->text($source, 'he'));
+        self::assertSame('סקירה כללית', $overview->text($source, 'he'));
     }
 
     public function testReadsTheRunningAndTheNamedFacadeApart(): void
@@ -101,7 +107,7 @@ final class TranslationCatalogTopologyTest extends TestCase
 
         $running = Hilos::translationCatalog();
         self::assertNotNull($running);
-        self::assertSame(['menu_logout', 'greeting'], self::layoutKeys($running));
+        self::assertSame(['menu_logout', 'tab_overview', 'greeting'], self::layoutKeys($running));
         $users = $running->page(HilosPageConstants::HILOS_USERS);
         self::assertSame(
             ['search_placeholder', 'blocked_since', 'total'],
@@ -119,7 +125,7 @@ final class TranslationCatalogTopologyTest extends TestCase
 
         $named = Hilos::translationCatalogOf(TranslationTopologyInboxHilos::class);
         self::assertNotNull($named);
-        self::assertSame(['menu_logout', 'unread_total'], self::layoutKeys($named));
+        self::assertSame(['menu_logout', 'tab_overview', 'unread_total'], self::layoutKeys($named));
         self::assertSame(
             ['search_placeholder'],
             array_column(iterator_to_array($named->page(HilosPageConstants::HILOS_USERS)->strings), 'key'),

@@ -15,6 +15,9 @@ use Hilos\Core\Catalog\CatalogProviderInterface;
  */
 final class HilosTranslationCatalog implements CatalogProviderInterface
 {
+    public const string GROUP_LAYOUT = 'layout';
+    public const string TAB_OVERVIEW = 'tab_overview';
+
     private const string WORD_SESSION = 'session';
 
     /**
@@ -76,7 +79,7 @@ final class HilosTranslationCatalog implements CatalogProviderInterface
                 ],
             ],
             TranslationKey::GROUPS => [
-                'layout' => [
+                self::GROUP_LAYOUT => [
                     TranslationKey::PURPOSE => 'Application shell: menu, themes, sign-out, connection state.',
                     TranslationKey::STRINGS => [
                         'menu_logout' => [
@@ -84,6 +87,13 @@ final class HilosTranslationCatalog implements CatalogProviderInterface
                                 'en' => 'Sign out',
                                 'ru' => 'Выйти',
                                 'he' => 'התנתקות',
+                            ],
+                        ],
+                        self::TAB_OVERVIEW => [
+                            TranslationKey::TEXT => [
+                                'en' => 'Overview',
+                                'ru' => 'Обзор',
+                                'he' => 'סקירה כללית',
                             ],
                         ],
                     ],

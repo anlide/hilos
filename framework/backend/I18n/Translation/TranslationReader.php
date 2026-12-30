@@ -12,8 +12,7 @@ use Hilos\I18n\Exception\UndeclaredTranslationException;
 /**
  * Reads interface texts of one catalog by key for one reader's language.
  *
- * The language comes from the caller, never from the process. A record carries the set the lookup
- * chose, or no text at all when no candidate is complete; the catalog it came from is left out.
+ * The caller supplies the language. A lookup takes its fields from one source and tag.
  */
 final readonly class TranslationReader
 {
@@ -25,6 +24,29 @@ final readonly class TranslationReader
         private TranslationCatalog $catalog,
         private TranslationTags $tags,
     ) {
+    }
+
+    /**
+     * A page with text declarations falls back to its key when no candidate has a usable heading.
+     *
+     * @param string $page Page key
+     * @return ?TranslationPageText Text with a non-empty label, or null when no source declares page text
+     */
+    public function pageText(string $page): ?TranslationPageText
+    {
+        $record = $this->catalog->page($page);
+        if ($record === null) {
+            return null;
+        }
+
+        foreach ($record->sources as $source) {
+            if ($record->tags($source) !== []) {
+                return TranslationResolver::page($record, $this->tags)->winner?->text
+                    ?? new TranslationPageText(label: $page, breadcrumb: null, lead: '');
+            }
+        }
+
+        return null;
     }
 
     /**

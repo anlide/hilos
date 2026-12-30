@@ -9,6 +9,8 @@ use Hilos\Core\Page\PageRouteParams;
 use Hilos\Database\Pages\DTO\PageHead;
 use Hilos\Hilos;
 use Hilos\HilosException;
+use Hilos\I18n\Translation\HilosTranslationCatalog;
+use Hilos\I18n\Translation\TranslationReader;
 
 /**
  * PageCatalogResolver - Reads the page catalog: the merge, a page's identity, breadcrumb and children.
@@ -76,18 +78,22 @@ final class PageCatalogResolver
      * answers without identity.
      *
      * @param string $page Page key
+     * @param ?TranslationReader $reader Texts for this response
      * @return ?array{label: string, lead: string} Page identity, or null when the catalog carries no entry
      */
-    public static function identity(string $page): ?array
+    public static function identity(string $page, ?TranslationReader $reader = null): ?array
     {
         $entry = self::catalog()[$page] ?? null;
         if ($entry === null) {
             return null;
         }
 
+        $text = self::navigationText($page, $entry, $reader);
+
         return [
-            PageCatalogConstants::CATALOG_ENTRY_LABEL => $entry[PageCatalogConstants::CATALOG_ENTRY_LABEL],
-            PageCatalogConstants::CATALOG_ENTRY_LEAD => $entry[PageCatalogConstants::CATALOG_ENTRY_LEAD],
+            PageCatalogConstants::CATALOG_ENTRY_LABEL => $text[PageCatalogConstants::CATALOG_ENTRY_LABEL],
+            // external-boundary: The page response draws an absent lead as empty text.
+            PageCatalogConstants::CATALOG_ENTRY_LEAD => $text[PageCatalogConstants::CATALOG_ENTRY_LEAD] ?? '',
         ];
     }
 
@@ -165,9 +171,10 @@ final class PageCatalogResolver
      * Startup topology validation refuses missing parents and cycles; this walk does not hide them.
      *
      * @param string $page Page key
+     * @param ?TranslationReader $reader Texts for this response
      * @return list<array{page: string, label: string}> Breadcrumb links from the root, or empty for an unknown page
      */
-    public static function breadcrumb(string $page): array
+    public static function breadcrumb(string $page, ?TranslationReader $reader = null): array
     {
         $catalog = self::catalog();
         if (!isset($catalog[$page])) {
@@ -180,9 +187,10 @@ final class PageCatalogResolver
         $key = $adopted ? $owner : $page;
         while ($key !== null) {
             $entry = $catalog[$key];
+            $text = self::navigationText($key, $entry, $reader);
             $label = $adopted
-                ? ($entry[PageCatalogConstants::CATALOG_ENTRY_BREADCRUMB] ?? $entry[PageCatalogConstants::CATALOG_ENTRY_LABEL])
-                : $entry[PageCatalogConstants::CATALOG_ENTRY_LABEL];
+                ? ($text[PageCatalogConstants::CATALOG_ENTRY_BREADCRUMB] ?? $text[PageCatalogConstants::CATALOG_ENTRY_LABEL])
+                : $text[PageCatalogConstants::CATALOG_ENTRY_LABEL];
             if (!$adopted || $label !== '') {
                 $crumbs[] = [
                     PageCatalogConstants::WIRE_CRUMB_PAGE => $key,
@@ -256,10 +264,11 @@ final class PageCatalogResolver
      *
      * @param string $page Subscribing page key
      * @param PageRouteParams $ownerParams Current subscription params containing the owner's coordinates
+     * @param ?TranslationReader $reader Texts for this response
      * @return ?PageHead Shared head, or null when this page has no adopted owner
-     * @throws HilosException When a page cannot read its applicability metadata
+     * @throws HilosException When a page cannot read its applicability metadata or the Overview string cannot be rendered
      */
-    public static function head(string $page, PageRouteParams $ownerParams): ?PageHead
+    public static function head(string $page, PageRouteParams $ownerParams, ?TranslationReader $reader = null): ?PageHead
     {
         $owner = self::rowOwner($page);
         if ($owner === null || !(self::catalog()[$owner][PageCatalogConstants::CATALOG_ENTRY_PAGE_HEAD] ?? false)) {
@@ -267,9 +276,9 @@ final class PageCatalogResolver
         }
 
         return new PageHead(
-            pageHeadOwner: [PageCatalogConstants::WIRE_OWNER_PAGE => $owner] + self::identity($owner),
-            pageBreadcrumb: self::breadcrumb($page),
-            pageTabs: self::pageTabs($owner, $ownerParams, true),
+            pageHeadOwner: [PageCatalogConstants::WIRE_OWNER_PAGE => $owner] + self::identity($owner, $reader),
+            pageBreadcrumb: self::breadcrumb($page, $reader),
+            pageTabs: self::pageTabs($owner, $ownerParams, true, $reader),
         );
     }
 
@@ -284,9 +293,10 @@ final class PageCatalogResolver
      * states: a parent naming no entry is refused by topology validation at startup.
      *
      * @param string $page Page key
+     * @param ?TranslationReader $reader Texts for this response
      * @return list<array{page: string, label: string, lead: string}> Cards of this page's children in catalog order
      */
-    public static function children(string $page): array
+    public static function children(string $page, ?TranslationReader $reader = null): array
     {
         $children = [];
         foreach (self::catalog() as $key => $entry) {
@@ -294,7 +304,7 @@ final class PageCatalogResolver
                 continue;
             }
 
-            $children[] = [PageCatalogConstants::WIRE_CHILD_PAGE => $key] + self::identity($key);
+            $children[] = [PageCatalogConstants::WIRE_CHILD_PAGE => $key] + self::identity($key, $reader);
         }
 
         return $children;
@@ -326,16 +336,41 @@ final class PageCatalogResolver
     }
 
     /**
+     * @param string $page Known page key
+     * @param array{label: string, lead: string, breadcrumb?: string} $entry Static catalog entry
+     * @param ?TranslationReader $reader Texts for this response
+     * @return array{label: string, lead: ?string, breadcrumb: ?string} Selected navigation text
+     */
+    private static function navigationText(string $page, array $entry, ?TranslationReader $reader): array
+    {
+        $text = $reader?->pageText($page);
+        if ($text === null) {
+            return [
+                PageCatalogConstants::CATALOG_ENTRY_LABEL => $entry[PageCatalogConstants::CATALOG_ENTRY_LABEL],
+                PageCatalogConstants::CATALOG_ENTRY_LEAD => $entry[PageCatalogConstants::CATALOG_ENTRY_LEAD],
+                PageCatalogConstants::CATALOG_ENTRY_BREADCRUMB => $entry[PageCatalogConstants::CATALOG_ENTRY_BREADCRUMB] ?? null,
+            ];
+        }
+
+        return [
+            PageCatalogConstants::CATALOG_ENTRY_LABEL => $text->label,
+            PageCatalogConstants::CATALOG_ENTRY_LEAD => $text->lead,
+            PageCatalogConstants::CATALOG_ENTRY_BREADCRUMB => $text->breadcrumb,
+        ];
+    }
+
+    /**
      * An absent or inapplicable candidate removes its whole branch; entities begin another row.
      * An unserved profile root keeps its children eligible without contributing an Overview tab.
      *
      * @param string $page Candidate page key
      * @param PageRouteParams $ownerParams Current subscription params containing the owner's coordinates
      * @param bool $owner Whether this candidate is the row's owner
+     * @param ?TranslationReader $reader Texts for this response
      * @return list<array{page: string, label: string}> Tab wire entries in depth-first catalog order
-     * @throws HilosException When a page cannot read its applicability metadata
+     * @throws HilosException When a page cannot read its applicability metadata or the Overview string cannot be rendered
      */
-    private static function pageTabs(string $page, PageRouteParams $ownerParams, bool $owner = false): array
+    private static function pageTabs(string $page, PageRouteParams $ownerParams, bool $owner = false, ?TranslationReader $reader = null): array
     {
         $pageClass = Hilos::appClass()::PAGES[$page] ?? null;
         $served = Hilos::$sr->servesPage($page) && $pageClass !== null;
@@ -348,20 +383,30 @@ final class PageCatalogResolver
         }
 
         $catalog = self::catalog();
-        $tabs = $served ? [[
-            PageCatalogConstants::WIRE_TAB_PAGE => $page,
-            PageCatalogConstants::WIRE_TAB_LABEL => $owner
-                ? HilosPageCatalog::OVERVIEW_LABEL
-                : ($catalog[$page][PageCatalogConstants::CATALOG_ENTRY_BREADCRUMB]
-                    ?? $catalog[$page][PageCatalogConstants::CATALOG_ENTRY_LABEL]),
-        ]] : [];
+        $tabs = [];
+        if ($served) {
+            if ($owner) {
+                $overview = $reader?->groupString(HilosTranslationCatalog::GROUP_LAYOUT, HilosTranslationCatalog::TAB_OVERVIEW);
+                $label = $overview?->tag !== null ? $overview->render() : HilosPageCatalog::OVERVIEW_LABEL;
+            } else {
+                $text = self::navigationText($page, $catalog[$page], $reader);
+                $label = $text[PageCatalogConstants::CATALOG_ENTRY_BREADCRUMB];
+                if ($label === null || mb_trim($label, encoding: 'UTF-8') === '') {
+                    $label = $text[PageCatalogConstants::CATALOG_ENTRY_LABEL];
+                }
+            }
+            $tabs[] = [
+                PageCatalogConstants::WIRE_TAB_PAGE => $page,
+                PageCatalogConstants::WIRE_TAB_LABEL => $label,
+            ];
+        }
         foreach ($catalog as $key => $entry) {
             if (($entry[PageCatalogConstants::CATALOG_ENTRY_PARENT] ?? null) !== $page
                 || ($entry[PageCatalogConstants::CATALOG_ENTRY_ENTITY] ?? false)) {
                 continue;
             }
 
-            array_push($tabs, ...self::pageTabs($key, $ownerParams));
+            array_push($tabs, ...self::pageTabs($key, $ownerParams, false, $reader));
         }
 
         return $tabs;

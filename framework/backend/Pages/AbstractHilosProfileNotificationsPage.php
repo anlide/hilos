@@ -20,6 +20,7 @@ use Hilos\Database\Pages\PageCatalogConstants;
 use Hilos\Database\Pages\PageCatalogResolver;
 use Hilos\Hilos;
 use Hilos\HilosException;
+use Hilos\I18n\Translation\TranslationReader;
 use Hilos\Users\Agent\UserProfileMemory;
 
 /**
@@ -106,6 +107,23 @@ abstract class AbstractHilosProfileNotificationsPage extends AbstractHilosProfil
             self::NOTIFICATION_SECTION => $this->notificationPreferencesOf($userId)->toArray(),
             self::ADDRESS_SECTION => self::addressSectionCard(),
         ]);
+    }
+
+    /**
+     * @param array<string, mixed> $data Page data with an optional sign-in card
+     * @param TranslationReader $reader Texts for this response
+     * @return array<string, mixed> Page data with the sign-in card translated when present
+     */
+    protected function translatedPageCards(array $data, TranslationReader $reader): array
+    {
+        if (isset($data[self::ADDRESS_SECTION])) {
+            $data[self::ADDRESS_SECTION] = array_replace(
+                $data[self::ADDRESS_SECTION],
+                PageCatalogResolver::identity(HilosPageConstants::HILOS_PROFILE_SIGN_IN, $reader),
+            );
+        }
+
+        return $data;
     }
 
     /**
