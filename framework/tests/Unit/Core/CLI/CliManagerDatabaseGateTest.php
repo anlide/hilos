@@ -67,6 +67,8 @@ final class CliManagerDatabaseGateTest extends TestCase
         $this->assertFalse($this->manager->requiresDatabase(CliCommands::CLUSTER_TEST_SIGNAL_GATE));
         $this->assertTrue($this->manager->hasCommand(CliCommands::CLUSTER_TEST_HOSTED_GATE));
         $this->assertFalse($this->manager->requiresDatabase(CliCommands::CLUSTER_TEST_HOSTED_GATE));
+        $this->assertTrue($this->manager->hasCommand(CliCommands::CLUSTER_TEST_MCP_GATE));
+        $this->assertFalse($this->manager->requiresDatabase(CliCommands::CLUSTER_TEST_MCP_GATE));
         $this->assertFalse($this->manager->requiresDatabase(CliCommands::HELP));
     }
 

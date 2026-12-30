@@ -47,6 +47,16 @@ export interface ClusterInspection {
   leaderId: string | null
   term: number | null
   placements: readonly { agentId: string; nodeId: string; state: string }[]
+  placementSnapshot?: {
+    leaderNodeId: string
+    term: number
+    records: readonly {
+      agentType: string
+      agentIndex: string | null
+      nodeId: string | null
+      state: string
+    }[]
+  } | null
   dbReplicasByCollection?: unknown
 }
 
@@ -632,7 +642,6 @@ function currentDaemonLines(path: string): string[] {
  * Replay worker lifecycles in the node's current daemon.
  * @param path The node's active daemon log path.
  * @param agentIds The agent ids whose active copies are needed.
- * @internal
  */
 export function activeClusterAgents(
   path: string,

@@ -369,6 +369,44 @@ Use this seam for a test-only command over a feature owned by one project. Comma
 framework-owned state stay in `framework/backend/Core/CLI/Commands/`, even when one
 project is their only current consumer.
 
+### Cluster Site MCP reply gate
+
+```text
+php cli.php test:cluster:mcp:gate arm <token> <target>
+php cli.php test:cluster:mcp:gate <status|release|cancel> <token>
+```
+
+Run the command against the local daemon's command socket on the node whose
+peer server sends the operation reply. The node must run in a cluster with
+`APP_ENV` recognized as `test`, `dev` or `local` by the standard environment
+parser, including their aliases, and a registered Site MCP worker.
+To arm it, the local peer loop must be attached, the slot must be free, and
+`target` must name a declared application Site READ operation.
+
+The command socket accepts a token of 1–64 ASCII letters, digits, underscores
+or hyphens. The CLI handles arguments such as `--stock` as options and `-h`
+as help before sending a request. For example, run
+`php cli.php test:cluster:mcp:gate arm stock-1 shop_check_availability`.
+Use the same token for the commands that act on that slot.
+
+The gate can hold one matching successful reply before peer admission for
+up to 20 seconds from `arm`, measured on the sending node's monotonic clock.
+Site has its own 30-second budget from the operation send. `status` reports
+`phase` and `token`. In `held`, `nodeId` names the destination Site node and
+`callId` is Site's server-side correlation id.
+
+`release` requires a held reply and resumes its original send once through
+ordinary peer admission. `released` confirms that the hold ended and retains
+the coordinates. Delivery is confirmed through the ordinary peer outcome.
+`cancel` and expiry also resume an already held reply and leave the slot
+`canceled` with no reply coordinates. Peer detach or shutdown clears the
+status and finishes a reply still held before admission as `NotDelivered`.
+
+A successful action prints one JSON line on stdout and exits 0. Bad
+arguments, environment or local gate refusals, and channel failures report
+to stderr and exit 1. An unknown option exits 2. A handled command-channel
+configuration error exits 3. `--help` prints usage before any action runs.
+
 ### Analytics browser entry count
 
 Run `php cli.php test:analytics:browser-entry '<request JSON>'` in `test`, `dev`
@@ -1028,7 +1066,7 @@ local command socket; the node's probe agent uses its application connection, an
 commands print JSON), `test:cluster:signal:send` (the CLI talks only to the local command
 socket, and the node's sender probe replies when it queues the ping),
 `test:cluster:signal:gate <arm|status|release|cancel> <token>` (the local peer server
-holds one resolved probe request for up to 30 seconds from arm, using monotonic time.
+holds one resolved probe request for up to 120 seconds from arm, using monotonic time.
 The JSON reply gives `phase` and `token`, with `nodeId` and `sendId` once held.
 Release opens a request for the same send and adds its admission `sessionId`, which
 can be `null`. Status then returns `released` with the actual `requestId`, or
@@ -1038,6 +1076,8 @@ suppressed callback still supplies its outcome and reason for diagnosis.
 The release evidence stays readable until cancel for its token, the next successful
 arm, peer detach, or shutdown. Available on non-production cluster nodes with both
 signal probes registered),
+[`test:cluster:mcp:gate`](#cluster-site-mcp-reply-gate) (the CLI talks to the
+local command socket and the node's peer server owns the hold),
 `test:notification:emit`, `test:user:create` and `test:session:bind`
 (the CLI sends each to its owning library and prints the reply; database work stays in the daemon),
 `test:contacts:block:create`, `test:contacts:block:clear`, `test:contacts:contact:create` and

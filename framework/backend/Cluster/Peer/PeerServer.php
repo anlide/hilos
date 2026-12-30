@@ -181,6 +181,7 @@ use Hilos\Cluster\Probe\AddresseeProbeAgent;
 use Hilos\Cluster\Probe\ClusterProbe;
 use Hilos\Cluster\Probe\FleetProbeAgent;
 use Hilos\Cluster\Probe\ProbeHostedGate;
+use Hilos\Cluster\Probe\ProbeMcpGate;
 use Hilos\Cluster\Probe\ProbeSignalGate;
 use Hilos\Cluster\Probe\SenderProbeAgent;
 use Hilos\Cluster\DbSyncMesh;
@@ -482,6 +483,9 @@ final class PeerServer extends AbstractTlsServer implements
 
     /** Test-only hold on a single incoming hosted topic. */
     private ?ProbeHostedGate $probeHostedGate = null;
+
+    /** Test-only hold of one outgoing Site MCP read reply. */
+    private ?ProbeMcpGate $probeMcpGate = null;
 
     private ?ReadyWork $dialReconcileReady = null;
 
@@ -950,6 +954,12 @@ final class PeerServer extends AbstractTlsServer implements
                 $this->probeHostedGate->bind($this->dialLoop);
                 Hilos::$cluster->registerProbeHostedGate($this->probeHostedGate);
             }
+        }
+
+        if (AgentRegistry::workerClass($agents[HilosAgentType::HILOS_SITE_MCP] ?? null) !== null && ClusterProbe::mayRunHere()) {
+            $this->probeMcpGate = new ProbeMcpGate();
+            $this->probeMcpGate->bind($this->dialLoop);
+            Hilos::$cluster->registerProbeMcpGate($this->probeMcpGate);
         }
 
         if ($this->localIdentity->role === NodeRole::Master && Hilos::$cluster !== null) {
@@ -1636,6 +1646,7 @@ final class PeerServer extends AbstractTlsServer implements
         }
         $this->probeSignalGate?->bind($loop);
         $this->probeHostedGate?->bind($loop);
+        $this->probeMcpGate?->bind($loop);
         $this->peerCleanup->bind($loop);
         $this->freezeTopic->bindDeliveryLoop($loop);
         $this->nodeReportWake = $loop->createReadyWork(static function (): void {});
@@ -1677,6 +1688,7 @@ final class PeerServer extends AbstractTlsServer implements
         }
         $this->probeSignalGate?->bind(null);
         $this->probeHostedGate?->bind(null);
+        $this->probeMcpGate?->bind(null);
         $this->releaseDisconnectTimers(keepDeadline: true);
         foreach ($this->sessions as $held) {
             $held->bindPlacementTopics(null);
@@ -1780,6 +1792,7 @@ final class PeerServer extends AbstractTlsServer implements
     {
         $this->probeSignalGate?->bind(null);
         $this->probeHostedGate?->bind(null);
+        $this->probeMcpGate?->bind(null);
         $this->releaseDisconnectTimers(keepDeadline: false);
         $failure = null;
         try {
@@ -6272,9 +6285,12 @@ final class PeerServer extends AbstractTlsServer implements
     }
 
     /**
+     * A probe-held request can be discarded before admission. For a held MCP reply, peer detach
+     * or shutdown calls the original outcome callback with NotDelivered during cleanup.
+     *
      * @param string $nodeId Destination of this request
      * @param PeerDTO $frame Request payload
-     * @param Closure(PeerRequestOutcome): void $onOutcome Called once on a later master turn
+     * @param Closure(PeerRequestOutcome): void $onOutcome Called once, normally on a later master turn
      * @param ?Closure(): bool $mayAdmit Permission checked when this request can enter its session
      * @param ?Closure(): void $positionAssigned Told once the request takes its session position
      * @param ?Closure(int): PeerSendAdmission $onWorking Returns a fresh work declaration to an original peer request
@@ -6290,6 +6306,17 @@ final class PeerServer extends AbstractTlsServer implements
                 fn (Closure $onOpened, Closure $onSettled): ?string => $this->admitRequest(
                     $nodeId, $frame, $onOutcome, $mayAdmit, $positionAssigned, $onOpened, $onSettled,
                     onWorking: $onWorking,
+                ),
+                $onOutcome,
+            );
+            return;
+        }
+        if ($frame instanceof PeerSignalDTO && ($reply = $this->probeMcpGate?->matchingReply($frame)) !== null) {
+            $this->probeMcpGate->hold(
+                $nodeId,
+                $reply->correlationId,
+                fn (Closure $onOpened): ?string => $this->admitRequest(
+                    $nodeId, $frame, $onOutcome, $mayAdmit, $positionAssigned, $onOpened, onWorking: $onWorking,
                 ),
                 $onOutcome,
             );

@@ -654,6 +654,7 @@ export {
   requestClusterAgentLoss,
   confirmClusterAgentLoss,
   readClusterNodeJournal,
+  activeClusterAgents,
   shiftClusterNodeClock,
   expectClusterLeaderUnchanged,
   expectClusterAnalyticsAgents,
@@ -686,7 +687,7 @@ export { watchUploadIncarnations } from './uploadIncarnations.js'
 export { watchUploadReady } from './uploadTiming.js'
 export { watchTableSearch, watchTableModalFocus } from './tableFocus.js'
 export { watchTableContinuity } from './tableContinuity.js'
-export { typeInto, clickSubmit } from './input.js'
+export { typeInto, prepareSubmit, clickSubmit } from './input.js'
 export {
   PAGE_READY,
   PAGE_REFUSED,

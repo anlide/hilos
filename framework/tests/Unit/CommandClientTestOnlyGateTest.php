@@ -79,6 +79,7 @@ final class CommandClientTestOnlyGateTest extends TestCase
             [CliCommands::CLUSTER_TEST_LINK_CUT],
             [CliCommands::CLUSTER_TEST_SIGNAL_GATE],
             [CliCommands::CLUSTER_TEST_HOSTED_GATE],
+            [CliCommands::CLUSTER_TEST_MCP_GATE],
             [CliCommands::CLUSTER_TEST_UPLOAD_POOL],
             [CliCommands::CLUSTER_TEST_CLIENT_ATTACH],
             [CliCommands::CLUSTER_TEST_CLIENT_DETACH],
@@ -116,6 +117,10 @@ final class CommandClientTestOnlyGateTest extends TestCase
 
         $this->assertSame(CommandConstants::STATUS_ERROR, $client->lastReply()[CommandConstants::FIELD_STATUS] ?? null);
         $this->assertSame('corr-1', $client->lastReply()[CommandConstants::FIELD_CORRELATION_ID] ?? null);
+        $this->assertSame(
+            TestOnlyCommandOnProductionException::message($command),
+            $client->lastReply()[CommandConstants::FIELD_PAYLOAD][CommandConstants::FIELD_MESSAGE] ?? null,
+        );
     }
 
     /**
@@ -141,6 +146,10 @@ final class CommandClientTestOnlyGateTest extends TestCase
         ]);
 
         $this->assertSame(CommandConstants::STATUS_ERROR, $client->lastReply()[CommandConstants::FIELD_STATUS] ?? null);
+        $this->assertSame(
+            TestOnlyCommandOnProductionException::message($command),
+            $client->lastReply()[CommandConstants::FIELD_PAYLOAD][CommandConstants::FIELD_MESSAGE] ?? null,
+        );
     }
 
     public function testATestOnlyCommandIsRefusedOnAnUnrecognizedEnv(): void

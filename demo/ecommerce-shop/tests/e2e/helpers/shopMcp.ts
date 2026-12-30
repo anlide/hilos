@@ -1,6 +1,4 @@
 import { readFileSync } from 'node:fs'
-import http from 'node:http'
-import https from 'node:https'
 import { createRequire } from 'node:module'
 import { dirname, resolve } from 'node:path'
 
@@ -13,6 +11,12 @@ import type { APIRequestContext, Expect } from '@playwright/test'
 
 import { STAND_MASTER_COOKIE } from '../../../../../framework/frontend/e2e/index.js'
 import {
+  sendStandHttpRequest as sendSessionlessRequest,
+  type StandHttpRequestOptions,
+  type StandHttpResponse,
+  type StandHttpTarget,
+} from '../../../../../framework/frontend/scripts/clusterMcp.mjs'
+import {
   createStandMcpFetch,
   standMcpUrl,
 } from '../../../../../framework/frontend/scripts/standMcpFetch.mjs'
@@ -20,17 +24,16 @@ import {
 const PROTOCOL_VERSION = '2026-07-28'
 const EXPECTED_SDK_VERSION = '2.6.0'
 const MCP_CLIENT_PACKAGE = '@modelcontextprotocol/client'
-const STAND_HTTP_RESERVED_HEADERS = new Set([
-  'authorization',
-  'cookie',
-  'host',
-  'origin',
-])
+const CLIENT_INFO = 'io.modelcontextprotocol/clientInfo'
 
 const require = createRequire(import.meta.url)
 
+export type { StandHttpRequestOptions, StandHttpResponse, StandHttpTarget }
+
 /** JSON-RPC request identifier allowed by the direct MCP helper. */
 export type ShopMcpRequestId = string | number
+
+type ShopMcpClientInfo = { name: string; version: string }
 
 /** Headers and JSON-RPC body of one direct `POST /mcp` request. */
 export interface ShopMcpDirectRequest {
@@ -44,179 +47,82 @@ export interface ShopMcpDirectRequest {
   }
 }
 
-/** Target stand connection details for direct, sessionless HTTP requests. */
-export interface StandHttpTarget {
-  readonly baseURL: string
-  readonly ignoreHTTPSErrors?: boolean
-  readonly timeoutMs?: number
-}
-
-/** One direct, sessionless, non-redirecting HTTP request to the stand entry. */
-export interface StandHttpRequestOptions {
-  readonly method: 'GET' | 'POST'
-  readonly path: string
-  readonly host: string
-  readonly origin?: string
-  readonly standMaster?: string
-  readonly headers?: Readonly<Record<string, string>>
-  readonly body?: string
-}
-
-/** Raw HTTP answer from the stand entry without following redirects. */
-export interface StandHttpResponse {
-  readonly status: number
-  readonly headers: http.IncomingHttpHeaders
-  readonly body: string
-}
-
 /** Options for one raw, sessionless `POST /mcp` call through the stand entry. */
 export interface DirectShopMcpRequestOptions {
   readonly id: ShopMcpRequestId
   readonly method: string
   readonly params?: Record<string, unknown>
+  readonly clientInfo?: ShopMcpClientInfo
   readonly host: string
   readonly origin?: string
   readonly standMaster?: string
   readonly headers?: Readonly<Record<string, string>>
+  readonly signal?: AbortSignal
 }
 
 /**
  * Build the headers and JSON-RPC body for a direct `POST /mcp` call.
  *
- * @param options Request id, MCP method, method params, and optional extra headers.
+ * @param options Request id, MCP method, method params, optional client info and headers.
  */
 export function buildShopMcpDirectRequest(options: {
   readonly id: ShopMcpRequestId
   readonly method: string
   readonly params?: Record<string, unknown>
+  readonly clientInfo?: ShopMcpClientInfo
   readonly headers?: Readonly<Record<string, string>>
 }): ShopMcpDirectRequest {
-  const { id, method, params = {}, headers = {} } = options
+  const { id, method, params = {}, clientInfo, headers = {} } = options
+  const { _meta, ...methodParams } = params
+  const suppliedMeta =
+    _meta !== null && typeof _meta === 'object' && !Array.isArray(_meta)
+      ? _meta
+      : {}
+  const extraHeaders = Object.fromEntries(
+    Object.entries(headers).filter(
+      ([name]) => name.toLowerCase() !== 'mcp-protocol-version',
+    ),
+  )
   return {
     path: '/mcp',
     headers: {
       'MCP-Protocol-Version': PROTOCOL_VERSION,
       'Mcp-Method': method,
-      ...headers,
+      ...extraHeaders,
     },
     data: {
       jsonrpc: '2.0',
       id,
       method,
       params: {
-        ...params,
+        ...methodParams,
         _meta: {
-          'io.modelcontextprotocol/protocolVersion': PROTOCOL_VERSION,
           'io.modelcontextprotocol/clientCapabilities': {},
+          ...suppliedMeta,
+          'io.modelcontextprotocol/protocolVersion': PROTOCOL_VERSION,
+          ...(clientInfo === undefined ? {} : { [CLIENT_INFO]: clientInfo }),
         },
       },
     },
   }
 }
 
-/**
- * Send one raw HTTP request to the stand entry without cookies, session state,
- * or redirect following. Only an explicit `standMaster` adds the single
- * `hilos_stand_master` cookie, and `Origin` is sent only when supplied.
- *
- * @param target Stand entry base URL and TLS/timeout options.
- * @param options HTTP method, path, explicit Host, optional Origin, optional stand master, headers, and body.
- */
-export async function sendStandHttpRequest(
+/** Send a raw request with the shop's existing stand master selector. */
+export function sendStandHttpRequest(
   target: StandHttpTarget,
   options: StandHttpRequestOptions,
 ): Promise<StandHttpResponse> {
-  const url = new URL(options.path, target.baseURL)
-  if (url.protocol !== 'http:' && url.protocol !== 'https:') {
-    throw new Error(`Unsupported stand HTTP protocol: ${url.protocol}`)
-  }
-
-  const headers: Record<string, string> = {}
-  if (options.headers !== undefined) {
-    for (const [name, value] of Object.entries(options.headers)) {
-      if (STAND_HTTP_RESERVED_HEADERS.has(name.toLowerCase())) {
-        throw new Error(
-          `Pass ${name} through dedicated StandHttpRequestOptions fields`,
-        )
-      }
-      headers[name] = value
-    }
-  }
-  headers.Host = options.host
-  if (options.origin !== undefined) {
-    headers.Origin = options.origin
-  }
-  if (options.standMaster !== undefined) {
-    if (!/^[a-zA-Z0-9_-]+$/.test(options.standMaster)) {
-      throw new Error(`Invalid stand master: ${options.standMaster}`)
-    }
-    headers.Cookie = `${STAND_MASTER_COOKIE}=${options.standMaster}`
-  }
-  if (options.body !== undefined) {
-    headers['Content-Length'] = String(Buffer.byteLength(options.body, 'utf8'))
-  }
-
-  return new Promise((resolveResponse, reject) => {
-    const request =
-      url.protocol === 'https:'
-        ? https.request(url, {
-            method: options.method,
-            headers,
-            agent: false,
-            rejectUnauthorized: target.ignoreHTTPSErrors !== true,
-          })
-        : http.request(url, {
-            method: options.method,
-            headers,
-            agent: false,
-          })
-
-    if (target.timeoutMs !== undefined) {
-      request.setTimeout(target.timeoutMs, () => {
-        request.destroy(
-          new Error(
-            `Stand HTTP ${options.method} ${options.path} timed out after ${target.timeoutMs}ms`,
-          ),
-        )
-      })
-    }
-
-    request.on('response', (response) => {
-      const chunks: Buffer[] = []
-      response.on('data', (chunk: Buffer | string) => {
-        chunks.push(typeof chunk === 'string' ? Buffer.from(chunk) : chunk)
-      })
-      response.on('error', reject)
-      response.on('end', () => {
-        if (response.statusCode === undefined) {
-          reject(
-            new Error(
-              `Stand HTTP ${options.method} ${options.path} returned no status code`,
-            ),
-          )
-          return
-        }
-        resolveResponse({
-          status: response.statusCode,
-          headers: response.headers,
-          body: Buffer.concat(chunks).toString('utf8'),
-        })
-      })
-    })
-    request.on('error', reject)
-    if (options.body !== undefined) {
-      request.write(options.body, 'utf8')
-    }
-    request.end()
-  })
+  return sendSessionlessRequest(target, options, STAND_MASTER_COOKIE)
 }
 
 /**
  * Send one direct `POST /mcp` request without a session or redirects and
  * return the raw HTTP response (status, headers, and body) unchanged.
+ * Used by the cluster installation-address checks.
  *
  * @param target Stand entry base URL and TLS/timeout options.
- * @param options JSON-RPC id, MCP method/params, Host, optional Origin, and optional stand master.
+ * @param options JSON-RPC id, MCP method/params, Host, optional Origin and stand master,
+ * per-request client metadata, and an optional AbortSignal for the Node HTTP request.
  */
 export async function sendDirectShopMcpRequest(
   target: StandHttpTarget,
@@ -226,6 +132,7 @@ export async function sendDirectShopMcpRequest(
     id: options.id,
     method: options.method,
     params: options.params,
+    clientInfo: options.clientInfo,
     headers: {
       'Content-Type': 'application/json',
       Accept: 'application/json',
@@ -240,6 +147,7 @@ export async function sendDirectShopMcpRequest(
     standMaster: options.standMaster,
     headers: direct.headers,
     body: JSON.stringify(direct.data),
+    signal: options.signal,
   })
 }
 
@@ -314,37 +222,66 @@ function assertToolAnswer(
   return { isError, structuredContent }
 }
 
+type ShopMcpTransport = (
+  direct: ShopMcpDirectRequest,
+  signal?: AbortSignal,
+) => Promise<{ status: number; json: () => unknown }>
+
+type ShopMcpRequestOptions = {
+  id?: ShopMcpRequestId
+  clientInfo?: ShopMcpClientInfo
+  signal?: AbortSignal
+}
+
 /**
- * Talk to the shop's public MCP address directly over HTTP without discovery:
- * used by the direct-request specs (`shop-front.spec.ts` and
- * `admin-products.spec.ts`).
+ * Talk to the shop's public MCP address directly over HTTP without discovery.
+ * Used by the storefront and admin product specs and the live cluster stock spec.
+ * Cancellation requires a stand transport that accepts an AbortSignal.
  *
  * @param expect The calling spec's Playwright expect.
- * @param request The spec's own request context, which shares no cookies with its pages.
+ * @param request A sessionless Playwright request context or a stand transport.
  */
 export function createShopMcpClient(
   expect: Expect,
-  request: APIRequestContext,
+  request: APIRequestContext | ShopMcpTransport,
 ) {
   let requests = 0
+  const post: ShopMcpTransport =
+    typeof request === 'function'
+      ? request
+      : async (direct) => {
+          const response = await request.post(direct.path, {
+            headers: { ...direct.headers },
+            data: direct.data,
+          })
+          return { status: response.status(), json: () => response.json() }
+        }
 
   const send = async (
     method: string,
     params: Record<string, unknown>,
     headers: Record<string, string> = {},
+    { id, clientInfo, signal }: ShopMcpRequestOptions = {},
   ): Promise<Record<string, unknown>> => {
     requests += 1
-    const id = `shop-mcp-${requests}`
-    const direct = buildShopMcpDirectRequest({ id, method, params, headers })
-    const response = await request.post(direct.path, {
-      headers: { ...direct.headers },
-      data: direct.data,
+    const requestId = id ?? `shop-mcp-${requests}`
+    const direct = buildShopMcpDirectRequest({
+      id: requestId,
+      method,
+      params,
+      headers,
+      clientInfo,
     })
+    const response = await post(direct, signal)
 
-    expect(response.status()).toBe(200)
+    expect(response.status).toBe(200)
     const reply = await response.json()
-    expect(reply).toEqual({ jsonrpc: '2.0', id, result: expect.any(Object) })
-    return reply.result
+    expect(reply).toEqual({
+      jsonrpc: '2.0',
+      id: requestId,
+      result: expect.any(Object),
+    })
+    return (reply as { result: Record<string, unknown> }).result
   }
 
   /**
@@ -352,15 +289,18 @@ export function createShopMcpClient(
    *
    * @param name The tool name, repeated in the request header.
    * @param args The arguments of the tool.
+   * @param options Explicit JSON-RPC id, per-request client metadata, and an AbortSignal for a transport that accepts it.
    */
   const callTool = async (
     name: string,
     args: Record<string, unknown>,
+    options?: ShopMcpRequestOptions,
   ): Promise<ShopMcpAnswer> => {
     const result = await send(
       'tools/call',
       { name, arguments: args },
       { 'Mcp-Name': name },
+      options,
     )
     return assertToolAnswer(expect, result, { requireResultType: true })
   }
@@ -370,13 +310,19 @@ export function createShopMcpClient(
    *
    * @param operation The exact operation name.
    * @param params The parameters of the operation.
+   * @param options Explicit JSON-RPC id, per-request client metadata, and an AbortSignal for a transport that accepts it.
    */
   const runRead = (
     operation: string,
     params: Record<string, unknown>,
-  ): Promise<ShopMcpAnswer> => callTool('run_read', { operation, params })
+    options?: ShopMcpRequestOptions,
+  ): Promise<ShopMcpAnswer> =>
+    callTool('run_read', { operation, params }, options)
 
-  return { callTool, runRead }
+  const listTools = (options?: ShopMcpRequestOptions) =>
+    send('tools/list', {}, {}, options)
+
+  return { callTool, runRead, listTools }
 }
 
 /**

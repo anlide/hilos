@@ -125,6 +125,9 @@ final class CliCommands
     /** @var string Command: Hold or release hosted reader recovery from one peer session (test-only) */
     public const string CLUSTER_TEST_HOSTED_GATE = 'test:cluster:hosted:gate';
 
+    /** @var string Command: Hold or release one Site MCP read reply before peer admission (test-only) */
+    public const string CLUSTER_TEST_MCP_GATE = 'test:cluster:mcp:gate';
+
     /** @var string Command: Cut this node's working link to one peer node as a transport failure would (test-only) */
     public const string CLUSTER_TEST_LINK_CUT = 'test:cluster:link:cut';
 

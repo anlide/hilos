@@ -12,10 +12,27 @@ export async function typeInto(field: Locator, value: string): Promise<void> {
 }
 
 /**
- * Prepare an actionable submit button, then click it once. A render can replace
- * the DOM during scrolling or focus, so preparation retries independently of the
- * click. The caller waits for its own form's success or refusal afterwards.
- * Navigation waiting can be disabled for controls whose outcome stays in place.
+ * Prepare an actionable submit button. A render can replace the DOM during
+ * scrolling or focus, so preparation retries independently of the click.
+ *
+ * @param expect The calling spec's Playwright expect.
+ * @param button The submit-button locator.
+ */
+export async function prepareSubmit(
+  expect: Expect,
+  button: Locator,
+): Promise<void> {
+  await expect(async () => {
+    await button.scrollIntoViewIfNeeded()
+    await expect(button).toBeVisible()
+    await expect(button).toBeEnabled()
+    await button.focus()
+  }).toPass()
+}
+
+/**
+ * Prepare an actionable submit button, then click it once. The caller waits
+ * for its own form's success or refusal afterwards.
  *
  * @param expect The calling spec's Playwright expect.
  * @param button The submit-button locator.
@@ -26,11 +43,6 @@ export async function clickSubmit(
   button: Locator,
   options: { noWaitAfter?: boolean } = {},
 ): Promise<void> {
-  await expect(async () => {
-    await button.scrollIntoViewIfNeeded()
-    await expect(button).toBeVisible()
-    await expect(button).toBeEnabled()
-    await button.focus()
-  }).toPass()
+  await prepareSubmit(expect, button)
   await button.click(options)
 }

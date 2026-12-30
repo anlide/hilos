@@ -850,9 +850,11 @@ the scenarios it names — 3 placement, 4 slave-kill failover, 6 hot-join,
 39 person agents across nodes (skipped as flaky since 2026-10-17),
 43 waiting work retries when a node returns, and
 63 workload leaves the stand as it found it
-(`../../docs/agents/testing/cluster-stands.md`, "The cluster stands — six demos, six shapes"). The framework's probe fleet, claimer, ballast and pinned probe
-are in this demo's `AGENTS`, and they start only here: on one node, on the
-Playwright stand and in production the rows are carried and nothing is run.
+(`../../docs/agents/testing/cluster-stands.md`, "The cluster stands — six demos, six shapes").
+The framework's probe fleet, claimer, ballast and pinned probe are in this
+demo's `AGENTS`. They can run when clustering is enabled and `APP_ENV`
+resolves to `test`, `dev` or `local`. Their entries are inert on the ordinary
+single-node Playwright stand.
 
 Scenario 4 kills the slave that holds both real fleet work and one person's
 owner. The whole fleet and that same owner move to the surviving slave; exact
@@ -863,17 +865,23 @@ the owned fixture and restarts the original stand without deleting volumes.
 
 The browser acceptance run uses `docker/docker-compose.cluster-browser.yml`.
 It adds a second master so browsers can connect through different masters.
+It uses the same probe registry. When Products and Stock start on the same
+worker, the browser scenario can start its own temporary fleet and ballast
+probes to separate them, then cancels any probes it started before opening
+the browser windows.
 The `i18n-loss` phase stops the slave hosting `hilos_i18n_library`. After the
 library moves, the same open Languages list and guest language menu receive
 the result of a language switch-off. The harness checks the browser's
 confirmation and waits for the restarted slave to rejoin before running
-`live`. Live checks the placements of the warehouse, category, product and
-stock libraries and observes changes to a warehouse address, a category name
-and stock across the two connections. The harness then stops the slave holding
-`stock_library`. On the same seeded database, `after-loss` checks that both
-masters retain quorum, finds the library on the surviving slave, and verifies a
-second stock edit against the totals in the observer's open window. The
-quarantine tail follows the main phases.
+`live`. The main `live` stock test checks Products and Stock placement on
+different workers, follows the stock edits in the open storefront, and checks
+[correlated Site MCP reads](../../docs/agents/architecture/site-mcp.md#shop-cluster-stock-check)
+through both masters. It asks the harness to stop the slave that actually
+holds `stock_library`. On the same seeded database, `after-loss` checks that
+both masters retain quorum, finds the library on the surviving slave, and
+verifies a second stock edit against the totals in the observer's open window.
+The quarantine tail follows the main phases. The [live catalog donor](tests/e2e/cluster/live/catalog-admin.spec.ts#L50)
+tagged `@quarantine:F-164` checks the warehouse address and category name edits.
 
 | Command | What it does |
 |---|---|

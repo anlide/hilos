@@ -1,21 +1,34 @@
+import { randomUUID } from 'node:crypto'
+
 import type { Browser, Locator, Page, TestInfo } from '@playwright/test'
 
 import { expect } from '../test.js'
 import {
+  activeClusterAgents,
   clickSubmit,
+  clusterCommandChannel,
+  clusterPlacementNode,
   deliveryObject,
+  expectClusterLeaderUnchanged,
+  expectClusterSingleAgents,
   expectDocumentUnchanged,
   gotoPage,
   grantAdminToSelf,
+  inspectClusterNode,
   markDocument,
   newClusterMasterPage,
+  prepareSubmit,
   trackedActionReplies,
   typeInto,
   watchClusterMasterUpgrades,
   watchDeliveryFrames,
   type ClusterBrowserStand,
+  type ClusterInspection,
   type TestCleanup,
+  type TestCleanupScope,
 } from '../../../../../framework/frontend/e2e/index.js'
+
+export const productsAgent = 'products_library'
 
 // The failover phases use a seeded stock row separate from the catalog edit.
 export const stockFailoverFixture = {
@@ -32,6 +45,185 @@ export const stockFailoverFixture = {
     { id: 2, totals: { productCount: 16, unitCount: 361 } },
     { id: 3, totals: { productCount: 11, unitCount: 174 } },
   ],
+}
+
+/** Take one started copy of each stock reader and writer on different workers. */
+export async function inspectCatalogLibraryWorkers(
+  stand: ClusterBrowserStand,
+  leader: ClusterInspection,
+) {
+  const stockAgent = stockFailoverFixture.agentId
+  await expectClusterSingleAgents(expect, stand, [productsAgent, stockAgent])
+  const productsNode = await clusterPlacementNode(expect, stand, productsAgent)
+  const stockNode = await clusterPlacementNode(expect, stand, stockAgent)
+  expect(stand.slaves).toContain(productsNode)
+  expect(stand.slaves).toContain(stockNode)
+  expect(productsNode, 'Products and Stock are on separate workers').not.toBe(
+    stockNode,
+  )
+  await expectClusterLeaderUnchanged(expect, stand, leader)
+  return { productsNode, stockNode }
+}
+
+/** Separate Products from Stock before opening any catalog windows. */
+export async function prepareCatalogLibraryWorkers(
+  stand: ClusterBrowserStand,
+  leader: ClusterInspection,
+  cleanup: TestCleanupScope,
+  info: TestInfo,
+) {
+  const stockAgent = stockFailoverFixture.agentId
+  await expectClusterSingleAgents(expect, stand, [productsAgent, stockAgent])
+  const initialProductsNode = await clusterPlacementNode(
+    expect,
+    stand,
+    productsAgent,
+  )
+  const stockNode = await clusterPlacementNode(expect, stand, stockAgent)
+  if (initialProductsNode !== stockNode)
+    return inspectCatalogLibraryWorkers(stand, leader)
+
+  const command = clusterCommandChannel(stand, stand.leader)
+  const probePrefix = `catalog-placement-${randomUUID()}`
+  const probes = new Map<
+    string,
+    { agentType: string; agentIndex: string; cancelAccepted: boolean }
+  >()
+  const clearProbes = async () => {
+    const results = await Promise.allSettled(
+      [...probes].map(async ([agentId, probe]) => {
+        const { agentType, agentIndex } = probe
+        if (!probe.cancelAccepted) {
+          try {
+            await command('test:cluster:agent:cancel', {
+              agentType,
+              agentIndex,
+            })
+            probe.cancelAccepted = true
+          } catch (error) {
+            // A lost place reply may leave either a placement or no record.
+            if (
+              !(error instanceof Error) ||
+              error.message !==
+                'test:cluster:agent:cancel failed: No placement to cancel'
+            )
+              throw error
+          }
+        }
+
+        // Inspect's working rows hide the cancellation before the host acks it.
+        // The complete snapshot keeps that host until the stop is settled.
+        await expect
+          .poll(
+            async () => {
+              const view = await inspectClusterNode(stand, stand.leader)
+              const snapshot = view.placementSnapshot
+              const record = snapshot?.records.find(
+                (row) =>
+                  row.agentType === agentType && row.agentIndex === agentIndex,
+              )
+              const liveNodes = Object.entries(stand.nodeLogs)
+                .filter(
+                  ([, path]) => activeClusterAgents(path, [agentId]).length > 0,
+                )
+                .map(([node]) => node)
+              return {
+                leader: view.leaderId,
+                term: view.term,
+                snapshotLeader: snapshot?.leaderNodeId,
+                snapshotTerm: snapshot?.term,
+                liveNodes,
+                record,
+                released:
+                  !view.placements.some((row) => row.agentId === agentId) &&
+                  (record === undefined
+                    ? !probe.cancelAccepted
+                    : record.state === 'stopped' && record.nodeId === null),
+              }
+            },
+            {
+              message: `Catalog probe ${agentId} stopped and released its placement`,
+            },
+          )
+          .toMatchObject({
+            leader: stand.leader,
+            term: leader.term,
+            snapshotLeader: stand.leader,
+            snapshotTerm: leader.term,
+            liveNodes: [],
+            released: true,
+          })
+        probes.delete(agentId)
+      }),
+    )
+    const failures = results.flatMap((result) =>
+      result.status === 'rejected' ? [result.reason] : [],
+    )
+    if (failures.length > 0) {
+      throw new AggregateError(
+        failures,
+        'Catalog placement probes could not be canceled',
+      )
+    }
+  }
+  cleanup.defer(clearProbes)
+
+  const slotLead = async () => {
+    const view = await inspectClusterNode(stand, stand.leader)
+    await expectClusterLeaderUnchanged(expect, stand, leader)
+    return view.placements
+      .filter(({ state }) => state === 'started' || state === 'placing')
+      .reduce((lead, { nodeId }) => lead + (nodeId === stockNode ? 1 : -1), 0)
+  }
+  const placeProbe = async (agentType: string) => {
+    const agentIndex = `${probePrefix}-${probes.size}`
+    const agentId = `${agentType}:${agentIndex}`
+    probes.set(agentId, { agentType, agentIndex, cancelAccepted: false })
+    await command('test:cluster:agent:place', { agentType, agentIndex })
+    await expect
+      .poll(async () => {
+        const view = await inspectClusterNode(stand, stand.leader)
+        return view.placements.filter((row) => row.agentId === agentId)
+      })
+      .toMatchObject([{ state: 'started' }])
+  }
+
+  await cleanup.run(async () => {
+    // Restart ranks workers with the Products slot removed. A tie favors the
+    // first ID. Ballast adds RAM load, and fleet probes balance slot usage.
+    const requiredLead = stockNode === [...stand.slaves].sort()[0] ? 2 : 1
+    let lead = await slotLead()
+    for (let ballast = 0; lead < requiredLead && ballast < 3; ballast++) {
+      for (let missingSlots = -lead; missingSlots > 0; missingSlots--)
+        await placeProbe('hilos_probe_fleet')
+      await placeProbe('hilos_probe_ballast')
+      lead = await slotLead()
+    }
+    expect(
+      lead,
+      'The stock host has enough load to move Products',
+    ).toBeGreaterThanOrEqual(requiredLead)
+
+    const restart = await command('agent:restart', {
+      agentType: productsAgent,
+      agentIndex: null,
+      nodeId: initialProductsNode,
+    })
+    await info.attach('products-library-restart.json', {
+      body: JSON.stringify({
+        productsNode: initialProductsNode,
+        stockNode,
+        restart,
+      }),
+      contentType: 'application/json',
+    })
+    await expectClusterSingleAgents(expect, stand, [productsAgent, stockAgent])
+    await clearProbes()
+  })
+
+  const placement = await inspectCatalogLibraryWorkers(stand, leader)
+  expect(placement.stockNode).toBe(stockNode)
+  return placement
 }
 
 /** Observe the selected master and physical sockets from before the first navigation. */
@@ -199,7 +391,8 @@ export function deferStockFailoverRestore(
   admin: CatalogPage,
   cleanup: TestCleanup,
 ) {
-  const { productId, warehouseId, seededUnits } = stockFailoverFixture
+  const { productId, warehouseId, seededUnits, seededTotals } =
+    stockFailoverFixture
   let confirmedUnits = seededUnits
   let pending: StockSubmission | undefined
   let cleaningUp = false
@@ -218,15 +411,16 @@ export function deferStockFailoverRestore(
       units,
       async (_, submit, action) => {
         await admin.upgrades.assert()
+        await prepareSubmit(expect, submit)
         assertActive()
         const edit = {
           action,
           since: admin.delivery.sent.length,
           units,
         }
-        // A click can reject before the socket observer sees the action.
+        // Once clicking starts, rejection alone cannot settle the action.
         pending = edit
-        const click = clickSubmit(expect, submit)
+        const click = submit.click()
         if (duringCleanup) {
           // Check the reply and restored row before reporting a click failure.
           cleanupClick = click
@@ -265,7 +459,11 @@ export function deferStockFailoverRestore(
     await expect(
       row.getByRole('cell', { name: String(confirmedUnits), exact: true }),
     ).toBeVisible()
-    if (confirmedUnits !== seededUnits) await setUnits(seededUnits, true)
+    if (confirmedUnits !== seededUnits) {
+      await setUnits(seededUnits, true)
+      await gotoPage(expect, admin.page, '/hilos/warehouses')
+      await expectWarehouseTotals(admin.page, warehouseId, seededTotals)
+    }
   })
   return { setUnits: (units: number) => setUnits(units), restore }
 }

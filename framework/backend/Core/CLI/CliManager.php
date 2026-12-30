@@ -50,6 +50,7 @@ use Hilos\Core\CLI\Commands\ClusterTestDbReadCommand;
 use Hilos\Core\CLI\Commands\ClusterTestDbSessionCommand;
 use Hilos\Core\CLI\Commands\ClusterTestDbWriteCommand;
 use Hilos\Core\CLI\Commands\ClusterTestHostedGateCommand;
+use Hilos\Core\CLI\Commands\ClusterTestMcpGateCommand;
 use Hilos\Core\CLI\Commands\ClusterTestRtDeleteCommand;
 use Hilos\Core\CLI\Commands\ClusterTestRtWriteCommand;
 use Hilos\Core\CLI\Commands\ClusterTestSignalGateCommand;
@@ -263,6 +264,7 @@ class CliManager
         $this->commands[CliCommands::CLUSTER_TEST_SIGNAL_SEND] = new ClusterTestSignalSendCommand();
         $this->commands[CliCommands::CLUSTER_TEST_SIGNAL_GATE] = new ClusterTestSignalGateCommand();
         $this->commands[CliCommands::CLUSTER_TEST_HOSTED_GATE] = new ClusterTestHostedGateCommand();
+        $this->commands[CliCommands::CLUSTER_TEST_MCP_GATE] = new ClusterTestMcpGateCommand();
         $this->commands[CliCommands::MIGRATION_UP] = new MigrationUpCommand();
         $this->commands[CliCommands::MIGRATION_DOWN] = new MigrationDownCommand();
         $this->commands[CliCommands::MIGRATION_STATUS] = new MigrationStatusCommand();

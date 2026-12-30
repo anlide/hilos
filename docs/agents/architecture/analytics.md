@@ -293,7 +293,10 @@ checks the received fact with and without a cookie. The fact enters by
 [`AnalyticsCollector::logMcpCall()`](../../../framework/backend/Core/Analytics/AnalyticsCollector.php#L235),
 which hands it to the receiver passed to the constructor and writes
 [no journal record](../../../framework/tests/Unit/Analytics/AnalyticsMcpCallTest.php#L99).
-The collector Hilos creates has no receiver.
+The base facade creates its default collector without a receiver. On an
+allowed shop cluster stand, the shop supplies a local receiver when no
+collector was passed. The receiver writes fixed markers to the Site agent
+log for the [stock check](site-mcp.md#shop-cluster-stock-check).
 Collect, store and report these facts (not in the code yet — HIL-2346).
 
 For a test probe, generate a `probeId` from 16 random bytes as lowercase hex

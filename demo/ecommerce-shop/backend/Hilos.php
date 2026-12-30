@@ -148,6 +148,7 @@ use Demo\EcommerceShop\Pages\MainPage;
 use Demo\EcommerceShop\Pages\ProductPage;
 use Demo\EcommerceShop\Runtime\View\Context\EcommerceShopRtContext;
 use Demo\EcommerceShop\ShopFront\ShopCheckAvailability;
+use Demo\EcommerceShop\ShopFront\ShopMcpClusterObservation;
 use Demo\EcommerceShop\ShopFront\ShopOpenProduct;
 use Demo\EcommerceShop\Tables\Category\CategoriesTable;
 use Demo\EcommerceShop\Tables\EcommerceShopTableContext;
@@ -176,12 +177,14 @@ use Hilos\Core\Agent\Daemon\DaemonNodeAgentDaemon;
 use Hilos\Core\Agent\Hilos\DaemonCollectorAgent;
 use Hilos\Core\Agent\Hilos\DaemonNodeAgent;
 use Hilos\Core\Browser\Context\BrowserContext;
+use Hilos\Core\Analytics\AnalyticsCollector;
 use Hilos\Core\Analytics\AnalyticsJournalAgent;
 use Hilos\Core\Analytics\AnalyticsJournalAgentDaemon;
 use Hilos\Core\Analytics\AnalyticsVisitsAgent;
 use Hilos\Core\Analytics\AnalyticsVisitsAgentDaemon;
 use Hilos\Core\Analytics\AnalyticsWriterAgent;
 use Hilos\Core\Analytics\AnalyticsWriterAgentDaemon;
+use Hilos\Core\Feature\Exception\IncompleteFeatureActivationException;
 use Hilos\Core\Feature\HilosFeature;
 use Hilos\Core\Table\Context\TableContext;
 use Hilos\Core\TruthSource\SharedOwnersKey;
@@ -205,6 +208,7 @@ use Hilos\I18n\Browser\LanguageCardBrowserData;
 use Hilos\I18n\Library\I18nLibraryAgent;
 use Hilos\I18n\Library\I18nLibraryAgentDaemon;
 use Hilos\Hilos as HilosFacade;
+use Hilos\Legal\Exception\LegalException;
 use Hilos\Mail\Delivery\MailDeliveryChannelAgent;
 use Hilos\Mail\Delivery\MailDeliveryChannelAgentDaemon;
 use Hilos\Mcp\McpAccess;
@@ -946,6 +950,22 @@ final class Hilos extends HilosFacade
         StatusWorksPage::PAGE => [HilosStatusWorksTable::TABLE => []],
         StatusHistoryPage::PAGE => [HilosStatusHistoryTable::TABLE => []],
     ];
+
+    /**
+     * Adds the shop's MCP observation to the default collector on a cluster stand.
+     *
+     * @param ?AnalyticsCollector $analyticsCollector Explicit collector to install unchanged
+     * @throws IncompleteFeatureActivationException When ANALYTICS is absent or its Privacy declaration is missing
+     * @throws LegalException When the legal catalog or a declared text file is faulty
+     */
+    public static function initAnalytics(?AnalyticsCollector $analyticsCollector = null): void
+    {
+        if ($analyticsCollector === null && ClusterProbe::mayRunHere()) {
+            $analyticsCollector = new AnalyticsCollector(onMcpCall: ShopMcpClusterObservation::record(...));
+        }
+
+        parent::initAnalytics($analyticsCollector);
+    }
 
     /**
      * Creates the ecommerce-shop database context.

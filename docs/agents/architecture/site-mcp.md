@@ -257,7 +257,8 @@ A failure right after a write is `unknown` too, and the
 
 The cross-node test runs real peer servers over connections that the test holds and
 cuts, with the masters' part between a worker and its peer server done by the test.
-A live run on the shop cluster is a [separate check](#scope-and-verification).
+The [shop cluster stock check](#shop-cluster-stock-check) covers the live read and
+reply path through both masters.
 The [tool formatter](#tool-message-forms) gives these statuses their JSON-RPC forms.
 
 ## Two POST Exchanges
@@ -886,12 +887,14 @@ request, and each unknown detail is `null` on its own.
 | `userId` | The person the server established, `null` for a guest |
 
 The [collector](../../../framework/backend/Core/Analytics/AnalyticsCollector.php#L235) gives the fact
-to the receiver passed to its constructor. The one Hilos creates has no receiver, so
-[nothing is stored](../../../framework/tests/Unit/Analytics/AnalyticsMcpCallTest.php#L99).
+to the receiver passed to its constructor. The base facade creates its default
+collector without a receiver. On an allowed shop cluster stand, the [shop facade](../../../demo/ecommerce-shop/backend/Hilos.php#L961)
+supplies a local receiver when no collector was passed. It writes [fixed markers](../../../demo/ecommerce-shop/backend/ShopFront/ShopMcpClusterObservation.php#L22)
+for the stock scenario to the Site agent log.
 Collect, store and report the facts (not in the code yet — HIL-2346).
 
-A handoff alone cannot prove storage. The [analytics journal accounts for
-losses](analytics.md#the-ceiling-and-the-account-of-losses), and this fact is not in it.
+The [analytics journal accounts for losses](analytics.md#the-ceiling-and-the-account-of-losses)
+and [has no record for this fact](../../../framework/tests/Unit/Analytics/AnalyticsMcpCallTest.php#L99).
 
 ## Five Checks From Question To Evidence
 
@@ -1156,10 +1159,7 @@ facts observed at the collector's receiver. Official client compatibility is
 checked in the [live shop e2e scenario](../../../demo/ecommerce-shop/tests/e2e/tests/shop-front-live.spec.ts#L254)
 using `@modelcontextprotocol/client` `2.6.0` pinned to revision `2026-07-28`
 through `server/discover` against `POST /mcp` (for that client and revision
-only). The following claims need separate evidence.
-
-- Verify the shop reads and correlated replies across nodes on the shop
-  cluster (not in the code yet — HIL-2735).
+only).
 
 In-place updates of an existing shop installation without resetting data —
 covering ordinary nginx, the local Vite dev proxy, and the shop cluster,
@@ -1172,6 +1172,26 @@ Personal keys (HIL-2682), visits, subscriptions and `wait_for_change`
 (HIL-2683), product search (HIL-246) and general roles (HIL-306) are outside
 this phase. So are administration, browser sign-in, widget presentation, the cart,
 Tasks, CLI, sampling and product Skills.
+
+### Shop Cluster Stock Check
+
+The [live stock test](../../../demo/ecommerce-shop/tests/e2e/cluster/live/stock-failover.spec.ts#L108)
+was run in a focused shop cluster selection. Both nginx master routes reach
+the same Site agent on the leader, with the Products and Stock libraries on
+different workers. The guest MCP reads follow the open storefront through
+`32 → 33 → 32` as stock is edited and restored. While the fresh reply with
+`33` is held, Site accepts an independent read that returns `3`. Both replies
+carry their own JSON-RPC ids, one a string and one a number. The follower's
+HTTP log shows the client leaving before its late reply arrives under the
+same server correlation id. Site hands off one call fact for each of the five
+marked reads, including the disconnected call.
+
+The live test requests the stop of the slave holding Stock. In the same
+selection, the [after-loss test](../../../demo/ecommerce-shop/tests/e2e/cluster/after-loss/catalog-admin.spec.ts#L109)
+finds Stock on the surviving slave and verifies a second stock edit across
+the two masters. The [coverage map](#coverage-map) links both phases and the
+separate official-client exchange. The saved-installation check is recorded
+in the [upgrade runbook](../../../demo/ecommerce-shop/README.md#upgrading-to-guest-site-mcp).
 
 ### Coverage Map
 
@@ -1192,8 +1212,9 @@ covered case to the suite that owns it and the regression it catches.
 | Shop product card read, renames, unplaced visibility and invalid links | [`ShopOpenProductTest`](../../../demo/ecommerce-shop/tests/Integration/ShopOpenProductTest.php#L27) (`testDirectAndRunReadOpenTheSameZeroStockProductWithoutChangingIt`, `testBothAddressesReturnTheCurrentCardAfterEachRename`, `testAnUnplacedPieceLooksMissingUntilPlaced`, `testInvalidLinksAndArgumentsAreRefusedAsInvalidParameters`) | Zero-stock product hidden, former slug not returning current card/URL, unplaced piece leaked before placement, or bad URL accepted |
 | Shop stock sum, zero vs unplaced vs free unique piece, no writes/receipts | [`ShopCheckAvailabilityTest`](../../../demo/ecommerce-shop/tests/Integration/ShopCheckAvailabilityTest.php#L52) (`testStockIsSummedOverWarehousesAndReadAfreshAtBothAddresses`, `testAnUnplacedPieceLooksMissingUntilPlaced`, `testMistakenCallsAreRefusedWithTheirOutcome`, `testAGuestFindsTheOperationAndReadsFourLinksThroughTheSiteServer`) | Wrong multi-warehouse sum, stale reading after edit, unplaced piece distinguished from unknown link, wrong-level call accepted, or read opening a journal receipt |
 | Shop fixture delete accuracy and picture cleanup | [`AdminProductsPageTest`](../../../demo/ecommerce-shop/tests/Integration/AdminProductsPageTest.php#L492) (`testFixtureCleanupIsExactAndRepeatable`), [`ProductPictureFilesTest`](../../../demo/ecommerce-shop/tests/Integration/ProductPictureFilesTest.php#L283) (`testFixtureCleanupRemovesItsPictureAfterTheCommit`) | Fixture delete removing the wrong addresses, failing on repeat, or leaving an orphan published picture |
-| Direct HTTP e2e storefront examples and hidden-piece refusal | [`shop-front.spec.ts`](../../../demo/ecommerce-shop/tests/e2e/tests/shop-front.spec.ts#L184) (`Site MCP opens a guest product link and tells how many are left without adding a viewer`), [`admin-products.spec.ts`](../../../demo/ecommerce-shop/tests/e2e/tests/admin-products.spec.ts#L223) via [`createShopMcpClient`](../../../demo/ecommerce-shop/tests/e2e/helpers/shopMcp.ts#L102) | Storefront card/MCP mismatch, MCP read incrementing live viewer count, wrong seeded sums (`3`, `42`, `0`, `free`), or unplaced piece answering differently from unknown link through nginx |
-| Official SDK guest exchange, live `3 → 0` stock change and fixture teardown | [`shop-front-live.spec.ts`](../../../demo/ecommerce-shop/tests/e2e/tests/shop-front-live.spec.ts#L70) (`a guest sees live price, stock, and address changes on a product`), [`createLiveShopMcpClient`](../../../demo/ecommerce-shop/tests/e2e/helpers/shopMcp.ts#L185), [`standMcpFetch.mjs`](../../../framework/frontend/scripts/standMcpFetch.mjs#L58) | Official `@modelcontextprotocol/client` `2.6.0` failing `2026-07-28` `server/discover`, extra requests or `Authorization`/`Cookie` headers, stale stock on `3 → 0`, or fixture not deleted under the renamed name on success (teardown also closes the client and guest context and restores unfinished stock if a run fails) |
+| Direct HTTP e2e storefront examples and hidden-piece refusal | [`shop-front.spec.ts`](../../../demo/ecommerce-shop/tests/e2e/tests/shop-front.spec.ts#L184) (`Site MCP opens a guest product link and tells how many are left without adding a viewer`), [`admin-products.spec.ts`](../../../demo/ecommerce-shop/tests/e2e/tests/admin-products.spec.ts#L223) via [`createShopMcpClient`](../../../demo/ecommerce-shop/tests/e2e/helpers/shopMcp.ts#L244) | Storefront card/MCP mismatch, MCP read incrementing live viewer count, wrong seeded sums (`3`, `42`, `0`, `free`), or unplaced piece answering differently from unknown link through nginx |
+| [Shop cluster stock check](#shop-cluster-stock-check) | [`stock-failover.spec.ts`](../../../demo/ecommerce-shop/tests/e2e/cluster/live/stock-failover.spec.ts#L108) in `live`, [`catalog-admin.spec.ts`](../../../demo/ecommerce-shop/tests/e2e/cluster/after-loss/catalog-admin.spec.ts#L109) in `after-loss` | Stale reads, mixed RPC ids, a missing or duplicate call fact, mishandling a late HTTP reply, or a stock edit failing to reach the other master after Stock moves |
+| Official SDK guest exchange, live `3 → 0` stock change and fixture teardown | [`shop-front-live.spec.ts`](../../../demo/ecommerce-shop/tests/e2e/tests/shop-front-live.spec.ts#L70) (`a guest sees live price, stock, and address changes on a product`), [`createLiveShopMcpClient`](../../../demo/ecommerce-shop/tests/e2e/helpers/shopMcp.ts#L340), [`standMcpFetch.mjs`](../../../framework/frontend/scripts/standMcpFetch.mjs#L58) | Official `@modelcontextprotocol/client` `2.6.0` failing `2026-07-28` `server/discover`, extra requests or `Authorization`/`Cookie` headers, stale stock on `3 → 0`, or fixture not deleted under the renamed name on success (teardown also closes the client and guest context and restores unfinished stock if a run fails) |
 
 ### Repeating The Official Client Exchange
 
