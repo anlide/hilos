@@ -86,7 +86,7 @@
         "test:integration": "docker compose -f docker/docker-compose.test.yml --profile cli run --build --rm roblox-game-server-cli-test php vendor/bin/phpunit -c tests/phpunit.xml --testsuite integration",
         "test:phpunit": "docker compose -f docker/docker-compose.test.yml --profile cli run --build --rm roblox-game-server-cli-test php vendor/bin/phpunit -c tests/phpunit.xml",
         "test:check": [
-            "docker compose -f docker/docker-compose.test.yml --profile cli run --rm roblox-game-server-frontend-cli-test sh -c \"node ../../../framework/frontend/scripts/npm-install-if-stale.mjs && npm run check && npm run lint && npm run format:check\"",
+            "docker compose -f docker/docker-compose.test.yml --profile cli run --rm roblox-game-server-frontend-cli-test sh -c \"node ../../../framework/frontend/scripts/npm-install-if-stale.mjs && npm run check && node ../../../framework/frontend/scripts/lint-with-timeout.mjs && npm run format:check\"",
             "@test:e2e-install",
             "docker compose -f docker/docker-compose.test.yml --profile e2e run --rm roblox-game-server-e2e-runner sh -c \"npm run lint && npm run format:check\""
         ],

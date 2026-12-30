@@ -187,6 +187,200 @@ it('keeps the raw npm script and the original frontend gate around the wrapper',
   )
 })
 
+const lintWrapper =
+  'node ../../../framework/frontend/scripts/lint-with-timeout.mjs'
+const demoLintEntries = [
+  {
+    name: 'binance-btc-tracker',
+    form: 'array',
+    interrupt: 'set -e',
+    hasTest: false,
+    hasE2e: true,
+  },
+  {
+    name: 'chat',
+    form: 'array',
+    interrupt: 'set -e',
+    hasTest: true,
+    hasE2e: true,
+  },
+  {
+    name: 'concert-tickets',
+    form: 'array',
+    interrupt: 'set -e',
+    hasTest: false,
+    hasE2e: true,
+  },
+  {
+    name: 'ecommerce-shop',
+    form: 'array',
+    interrupt: 'set -e',
+    hasTest: true,
+    hasE2e: true,
+  },
+  {
+    name: 'file-gallery-manager',
+    form: 'array',
+    interrupt: '&&',
+    hasTest: false,
+    hasE2e: true,
+  },
+  {
+    name: 'hilos-website',
+    form: 'string',
+    interrupt: 'set -e',
+    hasTest: true,
+    hasE2e: false,
+  },
+  {
+    name: 'online-testing',
+    form: 'array',
+    interrupt: 'set -e',
+    hasTest: false,
+    hasE2e: true,
+  },
+  {
+    name: 'pmd',
+    form: 'array',
+    interrupt: '&&',
+    hasTest: false,
+    hasE2e: true,
+  },
+  {
+    name: 'polls',
+    form: 'array',
+    interrupt: 'set -e',
+    hasTest: true,
+    hasE2e: true,
+  },
+  {
+    name: 'preferans',
+    form: 'array',
+    interrupt: 'set -e',
+    hasTest: false,
+    hasE2e: true,
+  },
+  {
+    name: 'roblox-game-server',
+    form: 'array',
+    interrupt: '&&',
+    hasTest: false,
+    hasE2e: true,
+  },
+  {
+    name: 'solar-system-model',
+    form: 'array',
+    interrupt: '&&',
+    hasTest: false,
+    hasE2e: true,
+  },
+  {
+    name: 'tasks',
+    form: 'array',
+    interrupt: 'set -e',
+    hasTest: true,
+    hasE2e: true,
+  },
+] as const
+
+function readJson(relative: string) {
+  return JSON.parse(readFileSync(new URL(relative, import.meta.url), 'utf8'))
+}
+
+function countOf(haystack: string, needle: string) {
+  return haystack.split(needle).length - 1
+}
+
+function frontendCliCommand(testCheck: unknown, name: string) {
+  const service = `${name}-frontend-cli-test`
+  if (typeof testCheck === 'string') {
+    expect(countOf(testCheck, service)).toBe(1)
+    return testCheck
+  }
+  expect(Array.isArray(testCheck)).toBe(true)
+  const commands = testCheck as unknown[]
+  expect(typeof commands[0]).toBe('string')
+  expect(countOf(commands[0] as string, service)).toBe(1)
+  const matches = commands.filter(
+    (item) => typeof item === 'string' && item.includes(service),
+  )
+  expect(matches).toHaveLength(1)
+  return matches[0] as string
+}
+
+it('lists the thirteen demo projects and keeps the wrapper deadline at 600000 ms', () => {
+  const catalog = readJson('../../../framework-projects.json') as {
+    projects: { root: string }[]
+  }
+  const roots = catalog.projects.map((project) =>
+    project.root.replace(/^demo\//, ''),
+  )
+  expect(roots).toHaveLength(13)
+  expect(new Set(roots).size).toBe(13)
+  expect([...roots].sort()).toEqual(
+    demoLintEntries.map((entry) => entry.name).sort(),
+  )
+  const source = readFileSync(
+    new URL('./lint-with-timeout.mjs', import.meta.url),
+    'utf8',
+  )
+  expect(source).toContain('const ESLINT_TIMEOUT_MS = 600_000')
+})
+
+it.each(demoLintEntries)(
+  'bounds frontend ESLint in demo $name test:check',
+  ({ name, form, interrupt, hasTest, hasE2e }) => {
+    const demoComposer = readJson(`../../../demo/${name}/composer.json`) as {
+      scripts: { 'test:check': unknown }
+    }
+    const frontend = readJson(
+      `../../../demo/${name}/frontend/package.json`,
+    ) as { scripts: { lint: string } }
+    const testCheck = demoComposer.scripts['test:check']
+    expect(frontend.scripts.lint).toBe('eslint . --max-warnings 0')
+    if (form === 'string') expect(typeof testCheck).toBe('string')
+    else expect(Array.isArray(testCheck)).toBe(true)
+
+    const command = frontendCliCommand(testCheck, name)
+    expect(countOf(command, lintWrapper)).toBe(1)
+    expect(command).not.toContain('npm run lint')
+    if (interrupt === 'set -e') expect(command).toContain('set -e')
+    else {
+      expect(command).toContain('&&')
+      expect(command).not.toContain('set -e')
+    }
+
+    const installAt = command.indexOf(
+      'node ../../../framework/frontend/scripts/npm-install-if-stale.mjs',
+    )
+    const checkAt = command.indexOf('npm run check')
+    const lintAt = command.indexOf(lintWrapper)
+    const formatAt = command.indexOf('npm run format:check')
+    expect(installAt).toBeGreaterThanOrEqual(0)
+    expect(checkAt).toBeGreaterThan(installAt)
+    if (hasTest) {
+      const testAt = command.indexOf('npm run test')
+      expect(testAt).toBeGreaterThan(checkAt)
+      expect(lintAt).toBeGreaterThan(testAt)
+    } else {
+      expect(command).not.toContain('npm run test')
+      expect(lintAt).toBeGreaterThan(checkAt)
+    }
+    expect(formatAt).toBeGreaterThan(lintAt)
+
+    if (hasE2e) {
+      const commands = testCheck as unknown[]
+      expect(commands).toContain('@test:e2e-install')
+      const e2e = commands.find(
+        (item) =>
+          typeof item === 'string' && item.includes(`${name}-e2e-runner`),
+      )
+      expect(typeof e2e).toBe('string')
+      expect(e2e as string).toContain('npm run lint')
+    }
+  },
+)
+
 it.each([0, 7])(
   'preserves lint rc=%i, arguments and streams, cleaning a leftover grandchild',
   async (code) => {
