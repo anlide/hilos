@@ -1,0 +1,34 @@
+{
+  "project": {
+    "pages": {
+      "hilos_users": {
+        "strings": {
+          "fixture_hint": {"text": {"en": "Fixture users"}},
+          "search_placeholder": {
+            "text": {
+              "ru": "Найти в примере…",
+              "ru-KZ": "Поиск в примере KZ…"
+            }
+          }
+        }
+      }
+    },
+    "entities": {
+      "session": {
+        "ru-KZ": {
+          "title": "Сеансы примера KZ",
+          "one": "сеанс примера KZ",
+          "many": "сеансов примера KZ"
+        }
+      }
+    }
+  },
+  "rows": [
+    {"openSessionCount": 0},
+    {"openSessionCount": 1},
+    {"openSessionCount": 2},
+    {"openSessionCount": 5},
+    {"openSessionCount": 21},
+    {"openSessionCount": null}
+  ]
+}

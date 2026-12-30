@@ -1,14 +1,24 @@
 import { expect, test as base } from '../test.js'
 import {
+  HilosPages,
+  resolveHilosPath,
+  SIGNAL_HANDSHAKE_RESPONSE,
+  SIGNAL_TYPE_PAGE_RESPONSE,
+} from '../../../../../framework/frontend/core/src/base/index.js'
+import {
   cancelI18nName,
   clickSubmit,
   confirmI18nNameDelete,
   countSentFrames,
+  createTestUser,
+  deliveryObject,
   dismissToasts,
   expandI18nNameCorrections,
   expectCountryPageHead,
   expectI18nName,
+  expectI18nOverview,
   expectPageReady,
+  fillLiveExampleCountryNames,
   gotoPage,
   readI18nRowId,
   grantAdminToSelf,
@@ -17,10 +27,13 @@ import {
   PAGE_READY,
   saveI18nName,
   shownByTestId,
+  type SocketFrame,
   typeInto,
   watchDeliveryFrames,
   watchHeight,
   watchI18nLivePages,
+  watchI18nOverview,
+  watchSocketFrames,
   watchTop,
 } from '../../../../../framework/frontend/e2e/index.js'
 import { setAdminViewMode } from '../../../../../framework/frontend/scripts/adminViewMode.mjs'
@@ -494,6 +507,165 @@ test('country-names.life', async ({ page, context, i18n }) => {
         new RegExp(`/hilos/i18n/country/${countryIds['qj']}${suffix}$`),
       )
     }
+  })
+})
+
+test('country-names.live-example-cleanup', async ({ browser, page, i18n }) => {
+  // Two installations, four live saves and three new profile connections share this journey.
+  test.slow()
+  await grantAdminToSelf(expect, page)
+  const languageCode = 'en'
+  const languageId = Number(
+    await readI18nRowId(expect, page, 'language', languageCode),
+  )
+  const country = await i18n.country({
+    code: 'qx',
+    enabled: true,
+    currencyCode: 'XQX',
+    currencySymbol: 'Q',
+  })
+  const locale = await i18n.locale({
+    languageId,
+    countryId: country.id,
+    enabled: true,
+  })
+  expect(locale.code).toBe('en-QX')
+
+  const control = await browser.newContext({
+    ...test.info().project.use,
+    colorScheme: 'light',
+    locale: 'en',
+    storageState: { cookies: [], origins: [] },
+  })
+  i18n.defer(() => control.close())
+  const setup = await control.newPage()
+  const user = await createTestUser(expect, setup, {
+    languageCode,
+    localeCode: locale.code,
+  })
+  await setup.close()
+
+  async function snapshot() {
+    const overviewLog = watchI18nOverview(page)
+    let overview
+    try {
+      await gotoPage(
+        expect,
+        page,
+        resolveHilosPath(HilosPages.I18N),
+        PAGE_READY,
+      )
+      await expect.poll(() => overviewLog.replies.length).toBeGreaterThan(0)
+      overview = overviewLog.read()[0]!
+      await expectI18nOverview(expect, page, overview)
+    } finally {
+      overviewLog.stop()
+    }
+    expect(overview.languages.defaultLanguageCode).toBe(languageCode)
+    const currentLanguageId = await readI18nRowId(
+      expect,
+      page,
+      'language',
+      languageCode,
+    )
+    const currentCountryId = await readI18nRowId(
+      expect,
+      page,
+      'country',
+      country.code,
+    )
+
+    const profile = await control.newPage()
+    const frames: SocketFrame[] = []
+    const profileLog = watchSocketFrames(profile, (frame) => frames.push(frame))
+    try {
+      await gotoPage(
+        expect,
+        profile,
+        resolveHilosPath(HilosPages.PROFILE),
+        PAGE_READY,
+      )
+      await expect(profile.getByRole('heading', { level: 1 })).toHaveText(
+        user.name,
+      )
+      await expect(profile.getByTestId('profile-language')).toHaveText(
+        'English · QX',
+      )
+
+      const profileIndex = frames.findIndex(({ wire }) => {
+        const frame = deliveryObject(wire)
+        return (
+          frame.type === SIGNAL_TYPE_PAGE_RESPONSE &&
+          deliveryObject(frame.data).page === HilosPages.PROFILE
+        )
+      })
+      expect(profileIndex).toBeGreaterThanOrEqual(0)
+      const response = frames[profileIndex]!
+      expect(response.failure).toBeUndefined()
+      const handshake = frames
+        .slice(0, profileIndex)
+        .find(
+          ({ socket, wire }) =>
+            socket === response.socket &&
+            deliveryObject(wire).type === SIGNAL_HANDSHAKE_RESPONSE,
+        )
+      expect(handshake).toBeDefined()
+      expect(handshake!.failure).toBeUndefined()
+      expect(deliveryObject(handshake!.wire).data).toMatchObject({
+        entities: { currentUser: { id: user.userId } },
+        data: { languageChoice: { languageId, localeId: locale.id } },
+      })
+    } finally {
+      profileLog.stop()
+      await profile.close()
+    }
+
+    return {
+      overview,
+      languageId: Number(currentLanguageId),
+      countryId: Number(currentCountryId),
+    }
+  }
+
+  async function fillExample(scope: I18nFixtureScope) {
+    const [installed, repeated] = await Promise.all([
+      scope.liveTranslations(),
+      scope.liveTranslations(),
+    ])
+    expect(repeated).toEqual(installed)
+    const log = watchDeliveryFrames(page)
+    try {
+      await fillLiveExampleCountryNames(
+        expect,
+        page,
+        log,
+        installed.countries.by!.id,
+      )
+    } finally {
+      log.stop()
+    }
+  }
+
+  const before = await test.step(
+    'Read the catalog and the control account before installation',
+    snapshot,
+  )
+  expect(before).toMatchObject({ languageId, countryId: country.id })
+
+  await test.step('Keep the original error and restore the catalog and control account', async () => {
+    const interruption = new Error('Stop after saving both country names')
+    await expect(
+      i18nFixtures({}, async (scope) => {
+        await fillExample(scope)
+        throw interruption
+      }),
+    ).rejects.toBe(interruption)
+    expect(await snapshot()).toEqual(before)
+  })
+
+  await test.step('Start with a clean form and restore the same state on normal completion', async () => {
+    await i18nFixtures({}, fillExample)
+    expect(await snapshot()).toEqual(before)
   })
 })
 

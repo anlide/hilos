@@ -1,6 +1,8 @@
 import { expectBreadcrumbLabels } from './breadcrumb.js'
 import type { BrowserContext, Expect, Locator, Page } from '@playwright/test'
 
+import { resolveHilosPath } from '../core/src/routing/hilosAdmin.js'
+import { HilosPages } from '../core/src/routing/hilosPages.js'
 import { deliveryObject, type DeliveryFrameLog } from './deliveryFrames.js'
 import { clickSubmit, typeInto } from './input.js'
 import { gotoPage, PAGE_READY } from './page.js'
@@ -460,6 +462,60 @@ export async function expandI18nNameCorrections(
   )
   await clickSubmit(expect, expand)
   await expect(expand).toHaveAttribute('aria-expanded', 'true')
+}
+
+/** Add the live example's Russian base and Kazakh-region correction from a clean form. */
+export async function fillLiveExampleCountryNames(
+  expect: Expect,
+  page: Page,
+  log: DeliveryFrameLog,
+  countryId: number,
+): Promise<void> {
+  const base = 'Беларусь'
+  const correction = 'Республика Беларусь'
+  await gotoPage(
+    expect,
+    page,
+    resolveHilosPath(HilosPages.I18N_COUNTRY_NAMES, {
+      countryId: String(countryId),
+    }),
+    PAGE_READY,
+  )
+
+  const input = page.getByTestId('i18n-country-name-input')
+  await expect(shownByTestId(page, 'i18n-names-none-ru')).toHaveText('No name')
+  await openI18nName(expect, page, 'country', 'add-ru')
+  await typeInto(input, base)
+  const baseRequest = await saveI18nName(
+    expect,
+    page,
+    'country',
+    log,
+    'add',
+    'Name of by in Русский (ru) added.',
+  )
+  expect(baseRequest).toMatchObject({ countryId, localeId: null, name: base })
+  await expectI18nName(expect, page, 'country', 'ru', base)
+  await expandI18nNameCorrections(expect, page, 'country', 'ru')
+
+  await expect(shownByTestId(page, 'i18n-names-inherit-ru-KZ')).toHaveText(
+    'as in “Русский”',
+  )
+  await openI18nName(expect, page, 'country', 'locale-add-ru-KZ')
+  await typeInto(input, correction)
+  const correctionRequest = await saveI18nName(
+    expect,
+    page,
+    'country',
+    log,
+    'add',
+    'Correction ru-KZ of the name of by added.',
+  )
+  expect(correctionRequest).toMatchObject({ countryId, name: correction })
+  await expectI18nName(expect, page, 'country', 'ru-KZ', correction)
+  await expect(shownByTestId(page, 'i18n-names-inherit-ru-BY')).toHaveText(
+    'as in “Русский”',
+  )
 }
 
 /** Confirm one base/correction deletion and prove its own successful reply. */

@@ -46,6 +46,47 @@ export const I18N_EXAMPLE_INSTALLATION = /** @type {const} */ (
   })
 )
 
+export const I18N_LIVE_TRANSLATION_INSTALLATION = /** @type {const} */ (
+  Object.freeze({
+    languages: Object.freeze([
+      Object.freeze({
+        code: 'ru',
+        nativeName: 'Русский',
+        rtl: false,
+        enabled: true,
+      }),
+      Object.freeze({
+        code: 'he',
+        nativeName: 'עברית',
+        rtl: true,
+        enabled: true,
+      }),
+    ]),
+    countries: Object.freeze([
+      Object.freeze({
+        code: 'by',
+        own: true,
+        currencySymbol: 'Br',
+        currencyCode: 'BYN',
+        enabled: true,
+      }),
+      Object.freeze({
+        code: 'kz',
+        own: true,
+        currencySymbol: '₸',
+        currencyCode: 'KZT',
+        enabled: true,
+      }),
+    ]),
+    locales: Object.freeze([
+      Object.freeze({ code: 'ru', manual: true, enabled: true }),
+      Object.freeze({ code: 'he', manual: true, enabled: true }),
+      Object.freeze({ code: 'ru-BY', manual: true, enabled: true }),
+      Object.freeze({ code: 'ru-KZ', manual: true, enabled: true }),
+    ]),
+  })
+)
+
 /** @typedef {ReturnType<typeof createI18nFixtureScope>} I18nFixtureScope */
 
 /**
@@ -59,6 +100,8 @@ export const I18N_EXAMPLE_INSTALLATION = /** @type {const} */ (
 export function createI18nFixtureScope() {
   /** @type {Array<() => Promise<unknown>>} */
   const teardowns = []
+  /** @type {Promise<import('./i18n.mjs').InstalledI18nExample> | undefined} */
+  let liveTranslationInstallation
 
   /**
    * Register test-local teardown, such as closing an observer or extra page,
@@ -80,6 +123,12 @@ export function createI18nFixtureScope() {
    * @throws {AggregateError} After all actions run, if any failed.
    */
   async function cleanup() {
+    if (liveTranslationInstallation) {
+      // An interrupted caller may leave an install awaiting its reply.
+      // An install rejection belongs to the caller and registers no teardown.
+      await liveTranslationInstallation.catch(() => {})
+    }
+
     const errors = []
     while (teardowns.length > 0) {
       const teardown = teardowns.pop()
@@ -273,6 +322,38 @@ export function createI18nFixtureScope() {
           ),
         locales: I18N_EXAMPLE_INSTALLATION.locales,
       }
+    },
+
+    /**
+     * Share one live translation installation until cleanup clears its reply codes.
+     *
+     * @returns {Promise<import('./i18n.mjs').InstalledI18nExample>}
+     */
+    liveTranslations() {
+      liveTranslationInstallation ??= commands
+        .installExampleInstallation(I18N_LIVE_TRANSLATION_INSTALLATION)
+        .then(
+          (installed) => {
+            const codes = {
+              languages: Object.keys(installed.languages),
+              countries: Object.keys(installed.countries),
+              locales: [...installed.locales],
+            }
+            defer(async () => {
+              try {
+                await commands.clearExampleInstallation(codes)
+              } finally {
+                liveTranslationInstallation = undefined
+              }
+            })
+            return installed
+          },
+          (error) => {
+            liveTranslationInstallation = undefined
+            throw error
+          },
+        )
+      return liveTranslationInstallation
     },
   }
 

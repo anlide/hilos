@@ -581,3 +581,146 @@ it('returns committed rows by code with example locales', async () => {
   })
   expect(installation.languages.ru.id).toBe(11)
 })
+
+const installedLiveTranslations = {
+  languages: {
+    ru: { id: 31, code: 'ru', enabled: true },
+    he: { id: 32, code: 'he', enabled: true },
+  },
+  countries: {
+    by: { id: 41, code: 'by', enabled: true },
+    kz: { id: 42, code: 'kz', enabled: true },
+  },
+  locales: ['ru', 'he', 'ru-BY', 'ru-KZ'],
+}
+
+it('shares the live translation installation across overlapping and settled calls', async () => {
+  const install = vi
+    .spyOn(commands, 'installExampleInstallation')
+    .mockResolvedValue(installedLiveTranslations)
+  const clear = vi
+    .spyOn(commands, 'clearExampleInstallation')
+    .mockImplementation(async (codes) => codes)
+
+  await i18nFixtures({}, async (scope) => {
+    const [first, second] = await Promise.all([
+      scope.liveTranslations(),
+      scope.liveTranslations(),
+    ])
+
+    expect(first).toEqual(installedLiveTranslations)
+    expect(second).toEqual(installedLiveTranslations)
+    expect(await scope.liveTranslations()).toEqual(installedLiveTranslations)
+    expect(clear).not.toHaveBeenCalled()
+  })
+
+  expect(install).toHaveBeenCalledExactlyOnceWith({
+    languages: [
+      { code: 'ru', nativeName: 'Русский', rtl: false, enabled: true },
+      { code: 'he', nativeName: 'עברית', rtl: true, enabled: true },
+    ],
+    countries: [
+      {
+        code: 'by',
+        own: true,
+        currencySymbol: 'Br',
+        currencyCode: 'BYN',
+        enabled: true,
+      },
+      {
+        code: 'kz',
+        own: true,
+        currencySymbol: '₸',
+        currencyCode: 'KZT',
+        enabled: true,
+      },
+    ],
+    locales: [
+      { code: 'ru', manual: true, enabled: true },
+      { code: 'he', manual: true, enabled: true },
+      { code: 'ru-BY', manual: true, enabled: true },
+      { code: 'ru-KZ', manual: true, enabled: true },
+    ],
+  })
+  expect(clear).toHaveBeenCalledTimes(1)
+})
+
+it('lets a refused scope retry after the owning scope clears its installation', async () => {
+  const refusal = new Error("Language 'ru' already exists.")
+  const install = vi
+    .spyOn(commands, 'installExampleInstallation')
+    .mockResolvedValueOnce(installedLiveTranslations)
+    .mockRejectedValueOnce(refusal)
+    .mockResolvedValueOnce(installedLiveTranslations)
+  const clear = vi
+    .spyOn(commands, 'clearExampleInstallation')
+    .mockImplementation(async (codes) => codes)
+  const owner = createI18nFixtureScope()
+  const other = createI18nFixtureScope()
+
+  await owner.liveTranslations()
+  await expect(other.liveTranslations()).rejects.toBe(refusal)
+  await other.cleanup()
+  expect(clear).not.toHaveBeenCalled()
+
+  await owner.cleanup()
+  expect(clear).toHaveBeenCalledTimes(1)
+  await expect(other.liveTranslations()).resolves.toEqual(
+    installedLiveTranslations,
+  )
+  expect(install).toHaveBeenCalledTimes(3)
+  await other.cleanup()
+  expect(clear).toHaveBeenCalledTimes(2)
+})
+
+it('clears only copied reply codes after an interruption and installs afresh', async () => {
+  const reply = {
+    languages: { ru: { id: 33, code: 'ru', enabled: true } },
+    countries: { kz: { id: 43, code: 'kz', enabled: true } },
+    locales: ['ru-KZ'],
+  }
+  let finish!: (value: typeof installedLiveTranslations) => void
+  const pending = new Promise<typeof installedLiveTranslations>((resolve) => {
+    finish = resolve
+  })
+  const install = vi
+    .spyOn(commands, 'installExampleInstallation')
+    .mockResolvedValueOnce(reply)
+    .mockReturnValueOnce(pending)
+  const clear = vi
+    .spyOn(commands, 'clearExampleInstallation')
+    .mockImplementation(async (codes) => codes)
+  const interruption = new Error('Interrupted while filling translation names')
+  let scope!: I18nFixtureScope
+
+  await expect(
+    i18nFixtures({}, async (fixture) => {
+      scope = fixture
+      const installed = await fixture.liveTranslations()
+      delete installed.languages.ru
+      delete installed.countries.kz
+      installed.locales.pop()
+      throw interruption
+    }),
+  ).rejects.toBe(interruption)
+
+  await scope.cleanup()
+  expect(clear).toHaveBeenCalledExactlyOnceWith({
+    languages: ['ru'],
+    countries: ['kz'],
+    locales: ['ru-KZ'],
+  })
+
+  const fresh = scope.liveTranslations()
+  const cleanup = scope.cleanup()
+  finish(installedLiveTranslations)
+  await expect(fresh).resolves.toEqual(installedLiveTranslations)
+  await cleanup
+  expect(install).toHaveBeenCalledTimes(2)
+  expect(clear).toHaveBeenCalledTimes(2)
+  expect(clear).toHaveBeenLastCalledWith({
+    languages: ['ru', 'he'],
+    countries: ['by', 'kz'],
+    locales: ['ru', 'he', 'ru-BY', 'ru-KZ'],
+  })
+})

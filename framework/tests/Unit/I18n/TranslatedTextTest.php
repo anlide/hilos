@@ -4,13 +4,20 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Unit\I18n;
 
+use Hilos\Constants\HilosPageConstants;
 use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\I18n\DTO\TranslatedNoun;
 use Hilos\I18n\DTO\TranslatedString;
 use Hilos\I18n\Exception\TranslationValuesException;
 use Hilos\I18n\Exception\UndeclaredTranslationException;
+use Hilos\I18n\Translation\HilosTranslationCatalog;
 use Hilos\I18n\Translation\TranslationCatalog;
+use Hilos\I18n\Translation\TranslationKey;
 use Hilos\I18n\Translation\TranslationReader;
+use Hilos\I18n\Translation\TranslationResolver;
+use Hilos\I18n\Translation\TranslationSkip;
+use Hilos\I18n\Translation\TranslationSkipReason;
+use Hilos\I18n\Translation\TranslationSource;
 use Hilos\I18n\Translation\TranslationTags;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
@@ -18,16 +25,17 @@ use PHPUnit\Framework\TestCase;
 /**
  * Words and strings read by key, from the declaration to the record on the wire and to the shown text.
  *
- * The examples are shared with the browser, which starts from the record: "sent" with "shown" and
- * "refused" read without the declarations above them.
+ * PHP and browser tests share `translated-texts.json`. The browser tests start from the `sent` wire
+ * records and check the `shown` and `refused` outcomes.
+ *
+ * Only PHP unit tests read `live-translations.json` to check page string resolution and noun forms
+ * for session counts.
  */
 final class TranslatedTextTest extends TestCase
 {
-    private const string EXAMPLES = __DIR__ . '/../../Fixtures/I18n/translated-texts.json';
-
     public function testExamplesAreSentAndShown(): void
     {
-        $examples = self::loadExamples();
+        $examples = self::loadFixture('translated-texts.json');
         foreach ($examples['nouns'] as $example) {
             $noun = self::reader($example)->noun($example['address']['noun']);
             self::assertSame($example['sent'], $noun->toArray(), $example['case']);
@@ -54,7 +62,7 @@ final class TranslatedTextTest extends TestCase
 
     public function testExamplesOfMistakenValuesAreRefused(): void
     {
-        foreach (self::loadExamples()['strings'] as $example) {
+        foreach (self::loadFixture('translated-texts.json')['strings'] as $example) {
             $string = self::readString($example);
             foreach ($example['refused'] as ['values' => $values, 'count' => $count, 'words' => $words]) {
                 self::assertSame($words, self::refusal($string, $values, $count)->getMessage(), $example['case']);
@@ -118,6 +126,62 @@ final class TranslatedTextTest extends TestCase
         self::assertSame('sessions', $english->noun('session')->forCount(21));
         self::assertSame('сессия', $russian->noun('session')->forCount(21));
         self::assertSame('Sign out', $english->groupString('layout', 'menu_logout')->render());
+    }
+
+    /** The same page can use project wording, a built-in string, and the default language. */
+    public function testLiveProjectStringsAreLocalToTheirCatalog(): void
+    {
+        $framework = HilosTranslationCatalog::getCatalog();
+        $catalog = TranslationCatalog::fromDeclarations($framework, self::loadFixture('live-translations.json')['project']);
+        $page = HilosPageConstants::HILOS_USERS;
+        $russian = new TranslationReader($catalog, new TranslationTags('ru', null, 'en'));
+        $regionalTags = new TranslationTags('ru', 'ru-KZ', 'en');
+        $regional = new TranslationReader($catalog, $regionalTags);
+        $hebrew = new TranslationReader($catalog, new TranslationTags('he', null, 'en'));
+
+        self::assertSame('Найти в примере…', $russian->pageString($page, 'search_placeholder')->render());
+        $regionalSearch = $regional->pageString($page, 'search_placeholder');
+        self::assertSame('ru-KZ', $regionalSearch->tag);
+        self::assertSame('Поиск в примере KZ…', $regionalSearch->render());
+        self::assertSame('חיפוש משתמשים…', $hebrew->pageString($page, 'search_placeholder')->render());
+
+        $hint = $hebrew->pageString($page, 'fixture_hint');
+        self::assertSame('en', $hint->tag);
+        self::assertSame('Fixture users', $hint->render());
+
+        $frameworkOnly = new TranslationReader(TranslationCatalog::fromDeclarations($framework, []), $regionalTags);
+        self::assertSame('Поиск пользователей…', $frameworkOnly->pageString($page, 'search_placeholder')->render());
+        $this->expectException(UndeclaredTranslationException::class);
+        $frameworkOnly->pageString($page, 'fixture_hint');
+    }
+
+    /** Resolve a complete word before applying it to the known counts from the shared rows. */
+    public function testLiveSessionCountsUseTheCompleteRussianWord(): void
+    {
+        $fixture = self::loadFixture('live-translations.json');
+        $catalog = TranslationCatalog::fromDeclarations(HilosTranslationCatalog::getCatalog(), $fixture['project']);
+        $tags = new TranslationTags('ru', 'ru-KZ', 'en');
+        $session = $catalog->noun('session');
+        self::assertNotNull($session);
+
+        $resolution = TranslationResolver::noun($session, $tags);
+        self::assertSame(TranslationSource::FRAMEWORK, $resolution->winner?->source);
+        self::assertSame('ru', $resolution->winner->tag);
+        self::assertEquals(
+            new TranslationSkip(TranslationSource::PROJECT, 'ru-KZ', TranslationSkipReason::INCOMPLETE, [TranslationKey::FEW]),
+            $resolution->skipped[0],
+        );
+
+        $noun = (new TranslationReader($catalog, $tags))->noun('session');
+        self::assertSame('ru', $noun->tag);
+        self::assertSame('Сессии', $noun->heading());
+        self::assertSame([0, 1, 2, 5, 21, null], array_column($fixture['rows'], 'openSessionCount'));
+
+        $shown = [];
+        foreach ($fixture['rows'] as ['openSessionCount' => $count]) {
+            $shown[] = $count === null ? '—' : $noun->forCount($count);
+        }
+        self::assertSame(['сессий', 'сессия', 'сессии', 'сессий', 'сессия', '—'], $shown);
     }
 
     /** @return iterable<string, array{class-string<TranslatedNoun|TranslatedString>, array<string, mixed>}> Broken records */
@@ -187,10 +251,13 @@ final class TranslatedTextTest extends TestCase
         self::fail("The values of {$string->key} were accepted.");
     }
 
-    /** @return array{nouns: list<array<string, mixed>>, strings: list<array<string, mixed>>} Shared examples by kind of record */
-    private static function loadExamples(): array
+    /**
+     * @param string $name Name of the shared JSON fixture
+     * @return array<string, mixed> Decoded fixture sections
+     */
+    private static function loadFixture(string $name): array
     {
-        $raw = file_get_contents(self::EXAMPLES);
+        $raw = file_get_contents(__DIR__ . '/../../Fixtures/I18n/' . $name);
         self::assertIsString($raw);
 
         return json_decode($raw, true, 512, JSON_THROW_ON_ERROR);

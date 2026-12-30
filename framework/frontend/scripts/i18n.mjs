@@ -13,7 +13,7 @@ const sendCommand = createStandCommandChannel({ timeoutMs: REPLY_TIMEOUT_MS })
 
 /**
  * @typedef {object} I18nExampleInstallation
- * @property {ReadonlyArray<{code: string, nativeName: string, enabled: boolean}>} languages
+ * @property {ReadonlyArray<{code: string, nativeName: string, rtl?: boolean, enabled: boolean}>} languages
  *   Languages to create.
  * @property {ReadonlyArray<{code: string, own: boolean, currencySymbol: string, currencyCode: string, enabled: boolean}>} countries
  *   Countries, of which the command creates the own ones.
