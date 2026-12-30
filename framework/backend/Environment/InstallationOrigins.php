@@ -158,7 +158,7 @@ final readonly class InstallationOrigins
      */
     public function primaryOrigin(): string
     {
-        return $this->entries[0]->origin;
+        return $this->primary()->origin;
     }
 
     /**
@@ -205,35 +205,7 @@ final readonly class InstallationOrigins
             return false;
         }
 
-        $parts = self::splitAuthority($hostHeader);
-        if ($parts === null) {
-            return false;
-        }
-
-        [$rawHost, $rawPort] = $parts;
-        $host = strtolower($rawHost);
-        if (!self::isValidHost($host)) {
-            return false;
-        }
-
-        $port = null;
-        if ($rawPort !== null) {
-            $port = self::parsePort($rawPort);
-            if ($port === null) {
-                return false;
-            }
-        }
-
-        foreach ($this->entries as $entry) {
-            if ($entry->host !== $host) {
-                continue;
-            }
-            if ($port === null ? $entry->hasDefaultPort() : $entry->port === $port) {
-                return true;
-            }
-        }
-
-        return false;
+        return $this->matchesRequestAuthority($hostHeader, null);
     }
 
     /**
@@ -270,35 +242,7 @@ final readonly class InstallationOrigins
             return false;
         }
 
-        $parts = self::splitAuthority($authority);
-        if ($parts === null) {
-            return false;
-        }
-
-        [$rawHost, $rawPort] = $parts;
-        $host = strtolower($rawHost);
-        if (!self::isValidHost($host)) {
-            return false;
-        }
-
-        if ($rawPort !== null) {
-            $port = self::parsePort($rawPort);
-            if ($port === null) {
-                return false;
-            }
-        } else {
-            $port = $scheme === InstallationOrigin::SCHEME_HTTP
-                ? InstallationOrigin::DEFAULT_HTTP_PORT
-                : InstallationOrigin::DEFAULT_HTTPS_PORT;
-        }
-
-        foreach ($this->entries as $entry) {
-            if ($entry->scheme === $scheme && $entry->host === $host && $entry->port === $port) {
-                return true;
-            }
-        }
-
-        return false;
+        return $this->matchesRequestAuthority($authority, $scheme);
     }
 
     /**
@@ -539,5 +483,48 @@ final readonly class InstallationOrigins
         return new EnvInvalidValueException(
             "Environment variable '" . EnvConstants::HILOS_ORIGINS->name . "' has {$problem} in '{$fragment}'",
         );
+    }
+
+    /**
+     * Matches a request authority against declared origins, optionally constraining the scheme.
+     *
+     * @param string $authority Non-empty authority without forbidden characters
+     * @param ?string $scheme Lowercase allowed scheme to require, or null to match any scheme
+     * @return bool True when the authority matches a declared entry
+     */
+    private function matchesRequestAuthority(string $authority, ?string $scheme): bool
+    {
+        $parts = self::splitAuthority($authority);
+        if ($parts === null) {
+            return false;
+        }
+
+        [$rawHost, $rawPort] = $parts;
+        $host = strtolower($rawHost);
+        if (!self::isValidHost($host)) {
+            return false;
+        }
+
+        $port = null;
+        if ($rawPort !== null) {
+            $port = self::parsePort($rawPort);
+            if ($port === null) {
+                return false;
+            }
+        }
+
+        foreach ($this->entries as $entry) {
+            if ($entry->host !== $host) {
+                continue;
+            }
+            if ($scheme !== null && $entry->scheme !== $scheme) {
+                continue;
+            }
+            if ($port === null ? $entry->hasDefaultPort() : $entry->port === $port) {
+                return true;
+            }
+        }
+
+        return false;
     }
 }

@@ -42,7 +42,7 @@ the Site pair for `POST /mcp`. Proxy access is a
    canonicalizes default ports (`80` for `http`, `443` for `https`) and checks
    default and non-default ports across `Host` and `Origin` headers via
    [`isAllowedHost()`](../../../framework/backend/Environment/InstallationOrigins.php#L197)
-   and [`isAllowedOrigin()`](../../../framework/backend/Environment/InstallationOrigins.php#L248)
+   and [`isAllowedOrigin()`](../../../framework/backend/Environment/InstallationOrigins.php#L220)
    ([`installation-origins.json`](../../../framework/tests/Fixtures/installation-origins.json),
    [`InstallationOriginsTest`](../../../framework/tests/Unit/Environment/InstallationOriginsTest.php)).
 4. The client's external `Host` reaches the daemon with its port through the
@@ -81,7 +81,7 @@ endpoint. Any other route answers an invalid `Origin` with 421,
 | Allowed | Allowed | Continue to protocol checks |
 
 The shared `Host`/`Origin` comparison and `421`/`403` status selection
-([`InstallationOrigins::httpRefusalStatus()`](../../../framework/backend/Environment/InstallationOrigins.php#L317),
+([`InstallationOrigins::httpRefusalStatus()`](../../../framework/backend/Environment/InstallationOrigins.php#L261),
 [`HttpConstants::HTTP_MISDIRECTED_REQUEST`](../../../framework/backend/Constants/HttpConstants.php#L84),
 [`InstallationOriginsTest`](../../../framework/tests/Unit/Environment/InstallationOriginsTest.php))
 and mounted MCP route marking

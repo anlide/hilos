@@ -375,6 +375,22 @@ final class InstallationOriginsTest extends TestCase
         $this->assertSame($expected, $origins->isAllowedOrigin($originHeader));
     }
 
+    /**
+     * Checks that Host and Origin matching scans past an earlier same-host entry
+     * and requires scheme, host, and port of Origin to match the same declared entry.
+     */
+    public function testMatchesLaterEntryWithSameHostAndRequiresSingleEntryOriginMatch(): void
+    {
+        $origins = InstallationOrigins::parse(
+            'https://example.org,http://example.org:8080',
+            AppEnv::DEV,
+        );
+
+        $this->assertTrue($origins->isAllowedHost('example.org:8080'));
+        $this->assertTrue($origins->isAllowedOrigin('http://example.org:8080'));
+        $this->assertFalse($origins->isAllowedOrigin('https://example.org:8080'));
+    }
+
     /** @return iterable<string, array{?string, ?string, bool, ?int, ?int}> */
     public static function refusalStatusCases(): iterable
     {
