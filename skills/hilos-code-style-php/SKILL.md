@@ -21,6 +21,7 @@ This wrapper only routes. When it disagrees with a rule file, the canon in
 | `docs/agents/architecture/time-zones.md#database-moment-storage` | storing a moment or changing its schema, writer, reader or project storage representation |
 | `docs/agents/architecture/language-and-region.md` | choosing the language and the region a letter or an SMS is written in — the section "The Language Of A Letter" |
 | `docs/agents/code-style/qualified-names.md` | writing a class name in code — a `catch`, a `new`, a base class, a static access, or a type in a signature — or removing a leading backslash from one |
+| `docs/agents/rule-authoring.md#a-sentence-is-checked-against-its-code` | before registering a feature or page, changing what a class handles, sends or reports, or writing a PHPDoc summary — include existing summaries even when no comment is in the diff |
 | `docs/agents/code-style/phpdoc.md` | creating a method, changing a signature, visibility, parameters, return type, or thrown exceptions, overriding a method, adding `@see` links, explaining in a comment why a value can be trusted, or describing in a comment what the screen shows |
 | `docs/agents/code-style/exceptions.md` | choosing an exception class, documenting `@throws`, handling validation or business errors |
 | `docs/agents/code-style/method-contracts.md` | changing a return type, a success/failure contract, a command method, a predicate, or a result-consumption API — also owns the empty string minted as a "no value" marker, and reading a field inside a payload or runtime-row reader |

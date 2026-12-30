@@ -1,6 +1,6 @@
 ---
 name: hilos-rule-authoring
-description: Author and maintain Hilos agent rules, AI-facing docs, Codex skill wrappers, Cursor rules, and Claude adapters. Use when creating, restructuring, or extracting rules into docs/agents, updating agents.md navigation, or changing skills/hilos-* trigger/workflow wrappers. Use it too when a code change adds or edits even one sentence under docs/agents, describes there behavior another ticket will land, or clears a "not in the code yet" marker.
+description: Author and maintain Hilos agent rules, AI-facing docs, Codex skill wrappers, Cursor rules, and Claude adapters. Use when creating, restructuring, or extracting rules into docs/agents, updating agents.md navigation, or changing skills/hilos-* trigger/workflow wrappers. Use it too when a code change adds or edits even one sentence under docs/agents, describes there behavior another ticket will land, or clears a "not in the code yet" marker. Use it when writing or editing instructions, examples or checklists in a project README, enabling a feature, or changing how a project is installed, upgraded, run or checked.
 ---
 
 # Hilos Rule Authoring
@@ -45,9 +45,11 @@ skill wrappers. Start with `agents.md`, then read
     changes to those surfaces.
 11. When drafting a claim or example, use “A Sentence Is Checked Against Its
     Code” in `docs/agents/rule-authoring.md` for current and planned behavior.
-    Before committing, recheck every added or edited sentence against the
-    code, including wording from the task. Check future claims against the
-    agreed contract as well.
+    Follow “Project READMEs” there when writing instructions or changing
+    what a project offers or how it runs. Before committing, recheck every
+    added or edited sentence and any affected instructions against the code,
+    including wording from the task. Check future claims against the agreed
+    contract as well.
 12. When a change lands behavior a doc marks `(not in the code yet — HIL-<n>)`,
     grep `docs/` for that key, correct the sentence and clear the marker in the
     same commit; see "A Rule Written Ahead Of Its Code" in

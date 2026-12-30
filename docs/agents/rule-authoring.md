@@ -179,6 +179,26 @@ The change that makes an old sentence false corrects it in the same commit.
 After removing a test, renaming a symbol or changing a count, search `docs/` and
 the comments for the old name or the old number.
 
+When you register a feature or page in PHP or change what a class handles,
+sends or reports, check the PHPDoc on classes and methods along that path,
+even in files outside the diff. Search by an entry the old list already
+names or by the previous outcome. For example, enabling notifications can
+invalidate a claim that the delivery journal stays empty.
+
+**Project READMEs.** Apply the coverage and condition checks above to
+claims, examples and instructions for installing, upgrading, running and
+checking a project, including wording supplied by the task. Distinguish
+planned steps from those that work today. Check planned steps against the
+agreed contract and the code already in place.
+
+Follow each route from its own prerequisites to the result the reader can
+observe. For a command, check when its effects take hold and how it reports
+failure, including the exit status. When a change affects what a project
+offers or how it runs, find the affected summaries, lists and steps
+throughout its README, even outside the diff. Look up a list by an existing
+entry when the new name is missing. Check fresh installs and upgrades
+separately where their starting conditions differ.
+
 ## A Rule Written Ahead Of Its Code
 
 A rule may be written before the code that implements it — the specification
