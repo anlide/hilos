@@ -293,6 +293,58 @@ final class NodeDrainControl
         $this->read($nodeId, $term, $node->start, $node->placementRevision, $reply);
     }
 
+    /**
+     * Returns this node's own drain record, for inspection (HIL-2785).
+     *
+     * Read from the process that owns it, without a leader or a connection.
+     *
+     * @return NodeDrainReport Record under the current start and block, unknown until this node has confirmed them
+     */
+    public function localReport(): NodeDrainReport
+    {
+        $node = $this->node($this->localNodeId);
+        if ($node?->start === null) {
+            return $this->unknown($this->localNodeId);
+        }
+        $entrance = $node->browserEntrance;
+
+        return $this->local->read($this->localNodeId, $node->start, $node->placementRevision, $this->leadingTerm() !== null,
+            $entrance, $entrance === null ? null : $this->browsers($this->localNodeId));
+    }
+
+    /**
+     * Returns the drain passes this leader holds now, for inspection (HIL-2785).
+     *
+     * Reads the slots as they stand: it asks no source, starts or advances no walk and wakes no pass.
+     * A missing pass does not prove a completed drain: a source out of the leader's reach can lose its pass too.
+     *
+     * @return ?NodeDrainPassesSnapshot Null while this node leads no drains, for want of leadership or quorum
+     */
+    public function passes(): ?NodeDrainPassesSnapshot
+    {
+        $term = $this->authority;
+        if ($term === null || !$this->holdsAuthority($term)) {
+            return null;
+        }
+
+        $snapshots = [];
+        foreach ($this->passes as $pass) {
+            $entry = $pass->recovering ?? $pass->starting ?? $pass->move?->source ?? $pass->request?->entry;
+            $noDestination = [];
+            foreach ($pass->entries as $id => $address) {
+                if ($address->reason === NodeDrainEntry::NO_DESTINATION) {
+                    $noDestination[$id] = $this->placement->drainDestinationRefusals($address, $pass->excluded[$id] ?? []);
+                }
+            }
+            $snapshots[$pass->nodeId] = new NodeDrainPassSnapshot($pass->nodeId, $pass->start, $pass->revision, $pass->version,
+                $this->stage($pass), $entry?->agentId() ?? $pass->checkingAddress, array_map(strval(...), array_keys($pass->held)),
+                $noDestination);
+        }
+        ksort($snapshots, SORT_STRING);
+
+        return new NodeDrainPassesSnapshot($term, $this->scan !== null || $this->sources !== [], array_values($snapshots));
+    }
+
     /** Forget the old leader's execution slots. The source record survives. */
     public function retire(): void
     {
@@ -724,6 +776,21 @@ final class NodeDrainControl
         }
     }
 
+    private function stage(NodeDrainPass $pass): NodeDrainStage
+    {
+        return match (true) {
+            isset($this->afterHeartbeat[$pass->nodeId]), $pass->awaitingPicture, $pass->awaitingBrowsers => NodeDrainStage::Waiting,
+            $pass->request?->action === PeerNodeDrainDTO::READ => NodeDrainStage::Reading,
+            $pass->request !== null => NodeDrainStage::Recording,
+            $pass->cursor !== null, $pass->reading !== null, !$pass->collected => NodeDrainStage::Reading,
+            $pass->recovering !== null => NodeDrainStage::Recovering,
+            $pass->starting !== null => NodeDrainStage::Choosing,
+            $pass->move !== null && $pass->end === null => NodeDrainStage::Moving,
+            $pass->end !== null, $pass->missing !== [], $pass->todo !== [], $pass->retry !== [] => NodeDrainStage::Checking,
+            default => NodeDrainStage::Waiting,
+        };
+    }
+
     private function heartbeatReady(): bool
     {
         $id = array_key_first($this->afterHeartbeat);
@@ -881,6 +948,7 @@ final class NodeDrainControl
                 if ($partial) {
                     // This version already closed collection. Learning about it is not permission to move again.
                     $pass->inventory = null;
+                    $pass->collected = true;
                     $pass->missing = $pass->todo = [];
                 }
             }
@@ -946,6 +1014,7 @@ final class NodeDrainControl
             $pass->inventory->next();
             --$budget;
         }
+        $pass->collected = !$pass->inventory?->valid();
         $this->schedule($pass);
     }
 

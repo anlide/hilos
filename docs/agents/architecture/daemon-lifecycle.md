@@ -1522,7 +1522,8 @@ node that does take it and has no slot free, or declares other capacities and no
   complete records. Other last-attempt history remains local to its term.
 - **Where to read it.** `test:cluster:inspect` on the leader. Each row of `placements`
   carries `reason` and `refusals` — `null` and `[]` unless its record failed or is
-  unplaced — and `placementRefusals` lists the last refusal of each agent:
+  unplaced — beside the order's `placementId` and `workerStarted`, whether the worker
+  confirmed that exact order. `placementRefusals` lists the last refusal of each agent:
 
   ```json
   "placementRefusals": [
@@ -1933,7 +1934,9 @@ node id, process start and block revision, including the final result.
 Opening the node, replacing the revision or restarting the process retires
 that record. Reconnecting the same process preserves it. The leader owns
 execution of the pass and keeps a copy it can check against the source.
-Different sources can advance independently.
+Different sources can advance independently. `test:cluster:inspect` shows
+the record as `drain` on the source and the leader's progress as `drainPasses`
+on the leader ([keys](#r4-operator-and-administrator-actions)).
 
 The source includes local admissions and the hosting facts it retains
 through a stop. The leader reads that record in pages and adds reservations
@@ -2203,8 +2206,57 @@ node knows that node's browser entrance to be in: only `open` takes new browser
 connections through the shared entrance. Null stands for a node without an
 entrance and for one whose word is missing on the queried node.
 
-- Inspect the placement mode, drain progress and remaining work with reasons
-  (not in the code yet — HIL-2785).
+- Inspect the placement mode, the course of an order, drain progress and
+  remaining work with reasons:
+  - `nodes[].start` and `nodes[].placementMode` (`mode`, `revision`, `confirmed`)
+    tell what this node knows of each node.
+  - `hostedAgents` lists the placed agents the queried node itself holds, with
+    `placementId`, `workerStarted` and `stopping`. While the leader keeps that
+    order, its row in `placements` has the same `placementId`.
+  - `moves` lists the leader's unfinished moves with `stage`: `stopping`,
+    `choosing`, `starting` or `returning`.
+  - `drain` is the queried node's own drain record. Ask the source for it: the
+    leader does not fetch it, and a node cut off from the others still answers.
+    `none` means that this process has begun no drain under its current mode
+    revision: a restart or a new revision starts without a record. `unknown` means
+    that the node has not confirmed its own start and mode yet. `browserEntrance`
+    and `browsers` are the source's own entrance state and the browser connections
+    it has announced; both are null on a node without an entrance and while the
+    status is `unknown`. `leaving` with 0 browsers is possible: an unfinished
+    handshake keeps the entrance `leaving` and is not counted.
+  - `drainPasses` is the leader's current work on drains: `term`, `scanning` and
+    `passes`, the passes it holds now. A row gives the source's `nodeId`, `start` and
+    `revision`, the record `version` the leader knows (0 until this pass has read
+    it; a reread starts from 0), the `stage` (`reading`, `recovering`, `choosing`,
+    `moving`, `recording`, `checking` or `waiting`), the `agentId` it is busy with,
+    and `held`, the addresses with an unproven outcome. A pass whose finish waits
+    for the browsers of the source is `waiting`, and the source's row in `nodes`
+    says `leaving`. An address that changes meanwhile is taken up once that state
+    changes. For each `no_destination` address, `noDestination` reports current
+    placement refusals for online candidates after excluding the source and nodes
+    already tried for that address in this pass. If no candidate remains, the
+    reason is `no_online_nodes`. An empty `refusals` list means at least one
+    remaining candidate passes the placement checks at inspection time. The reason
+    for an earlier placement decision requires evidence from that attempt.
+    `refusals` is null when the refusals could not be computed.
+    A `partial` drain normally keeps its row. A `complete` one loses it, and an
+    unfinished one can lose it too,
+    for example when the leader loses the source or its confirmed block, or fails to
+    read, check or update the record. A missing row therefore never proves completion,
+    even when `scanning` is false: only the source's own `drain` does.
+    While `scanning` is true some nodes are still to be checked: after an election
+    the new leader checks them in portions.
+
+  When `hostedAgents`, `moves`, `drain` or `drainPasses` itself is null, or `mode` and
+  `revision` in `placementMode` are, the queried node does not know. Empty lists in
+  `hostedAgents` and `moves` mean known absence, and `placementMode.revision` of 0
+  means the mode has never changed. `moves` is null on a node that does not lead,
+  and `drainPasses` also on a leader without quorum. An empty `drainPasses.passes`
+  list means the leader currently holds no passes, including while it is still
+  scanning. Deeper inside, null can be an exact answer: `agentId` of a pass that
+  is busy with no address, `reason` of a move that is not returning, `agentIndex`
+  of a singleton agent, `browserEntrance` and `browsers` in the `drain` of a node
+  without an entrance.
 - Inspect the accepted voter set and its required majority threshold
   (not in the code yet — HIL-2783).
 

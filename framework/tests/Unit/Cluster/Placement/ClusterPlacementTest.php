@@ -5193,6 +5193,9 @@ final class FakePlacementExecutor implements PlacementExecutor
     /** Cost reads made by placement selection. */
     public int $profileReads = 0;
 
+    /** @var ?Throwable Exception every reading of an agent's profile throws, or null to answer it */
+    public ?Throwable $profileFailure = null;
+
     /** @var ResourceProfile Resource profile every agent type reports */
     private readonly ResourceProfile $profile;
 
@@ -5217,6 +5220,10 @@ final class FakePlacementExecutor implements PlacementExecutor
     public function placementProfile(string $agentType, ?string $agentIndex): ResourceProfile
     {
         ++$this->profileReads;
+        if ($this->profileFailure !== null) {
+            throw $this->profileFailure;
+        }
+
         return $this->profile;
     }
 

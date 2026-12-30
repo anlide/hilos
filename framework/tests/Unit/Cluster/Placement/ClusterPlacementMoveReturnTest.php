@@ -1811,6 +1811,65 @@ final class ClusterPlacementMoveReturnTest extends TestCase
         return [$next, $mesh, $executor];
     }
 
+    /**
+     * A move is listed from the stop of the old copy to the worker of the new one.
+     *
+     * @param bool $held Whether a node that has not told what it hosts holds the choice after the stop
+     */
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function testAMoveIsListedByItsStageUntilTheNewWorkerConfirms(bool $held): void
+    {
+        $leader = $this->leader();
+        $this->confirm($leader);
+        self::assertSame([], $leader->pendingMoves());
+        if ($held) {
+            $leader->noteNodeOnline(self::JOINED, 1000.1);
+            $this->settle($leader);
+        }
+        self::assertTrue($this->move($leader)->isAllowed());
+        $this->assertListed($leader, self::OTHER, 'stopping');
+
+        $this->stopSource($leader);
+        if ($held) {
+            $this->assertListed($leader, self::OTHER, 'choosing');
+            $this->mesh->capabilities[self::JOINED] = [];
+            $this->reports($leader, self::JOINED, []);
+        }
+        $start = $this->onlyStart(self::OTHER);
+        $this->assertListed($leader, self::OTHER, 'starting');
+
+        $this->reports($leader, self::OTHER, [$this->entry('plain', $start->placementId)]);
+        self::assertSame([], $leader->pendingMoves());
+        self::assertEquals([new MoveEnd(MoveOutcome::Moved, self::OTHER)], $this->ends);
+    }
+
+    /** A move whose start failed says why, all the way until the source has the agent again. */
+    public function testAFailedMoveIsListedAsReturningWithItsReason(): void
+    {
+        [$leader, $back] = $this->returningMove();
+        $this->assertListed($leader, self::HOST, 'returning', 'boom');
+
+        $this->reports($leader, self::HOST, [$this->entry('plain', $back->placementId)]);
+        self::assertSame([], $leader->pendingMoves());
+    }
+
+    /**
+     * The only pending move, as the row an inspection shows.
+     *
+     * @param ClusterPlacement $leader Leader that keeps the move
+     * @param string $toNodeId Node the agent is to run on at this stage
+     * @param string $stage Stage word of the row
+     * @param ?string $reason Why the start elsewhere failed
+     */
+    private function assertListed(ClusterPlacement $leader, string $toNodeId, string $stage, ?string $reason = null): void
+    {
+        self::assertSame([[
+            'agentType' => 'plain', 'agentIndex' => null, 'agentId' => 'plain',
+            'fromNodeId' => self::HOST, 'toNodeId' => $toNodeId, 'stage' => $stage, 'reason' => $reason,
+        ]], array_map(static fn ($move): array => $move->toArray(), $leader->pendingMoves()));
+    }
+
     /** @return array{ClusterPlacement, PeerPlaceAgentDTO} Leader whose move failed on the other node, and its order back to the source */
     private function returningMove(): array
     {

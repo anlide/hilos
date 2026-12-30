@@ -25,15 +25,21 @@ use Hilos\Cluster\NodeLifecycleState;
 use Hilos\Cluster\NodeRole;
 use Hilos\Cluster\Peer\ConnectionPolicy;
 use Hilos\Cluster\Peer\DTO\PeerAgentStatusDTO;
+use Hilos\Cluster\Peer\DTO\PeerPlaceAgentDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlacedAgentEntry;
 use Hilos\Cluster\Peer\FullMeshConnectionPolicy;
 use Hilos\Cluster\Peer\Session\PeerSessionEndReason;
 use Hilos\Cluster\PeerSessionInspector;
 use Hilos\Cluster\Placement\BestFitPlacementPolicy;
 use Hilos\Cluster\Placement\ClusterPlacement;
+use Hilos\Cluster\Placement\NodeDrainControl;
+use Hilos\Cluster\Placement\NodeDrainMesh;
+use Hilos\Cluster\Placement\NodeDrainState;
 use Hilos\Cluster\Placement\NodePlacementMode;
+use Hilos\Cluster\Placement\NodePlacementModeControl;
 use Hilos\Cluster\Placement\NodePlacementModeState;
 use Hilos\Cluster\Placement\PlacementCandidate;
+use Hilos\Cluster\Placement\PlacementId;
 use Hilos\Cluster\Placement\PlacementPolicy;
 use Hilos\Cluster\Placement\PlacementRecord;
 use Hilos\Cluster\Placement\PlacementRefusal;
@@ -51,6 +57,7 @@ use Hilos\Environment\Exception\MissingEnvironmentVariableException;
 use Hilos\Hilos;
 use Hilos\Runtime\State\Item\AdminViewModeRuntime as StateAdminViewModeRuntime;
 use Hilos\Runtime\View\Context\RtContext;
+use Hilos\Tests\Unit\Cluster\Placement\ControlTestMesh;
 use Hilos\Tests\Unit\Cluster\Placement\FakePlacementExecutor;
 use Hilos\Tests\Unit\Cluster\Placement\FakePlacementMesh;
 use Hilos\TruthSource\RtTruthSourceRegistry;
@@ -1034,6 +1041,8 @@ final class ClusterContextTest extends TestCase
         ], null));
         $placement->tick(1000.0);
         $placement->placeAgentOnNode('render', '9', 'node-b');
+        $sequence = $placement->registry()->get('render:9')?->placementId?->sequence;
+        $this->assertNotNull($sequence);
         FakePlacementMesh::status($placement, 'node-b', PeerAgentStatusDTO::failed('render', '9', 'node-b is full', [$refusal]));
 
         $rows = [];
@@ -1049,11 +1058,14 @@ final class ClusterContextTest extends TestCase
             ClusterCommandConstants::FIELD_PLACEMENT_STATE => 'started',
             ClusterCommandConstants::FIELD_PLACEMENT_REASON => null,
             ClusterCommandConstants::FIELD_PLACEMENT_REFUSALS => [],
+            ClusterCommandConstants::FIELD_PLACEMENT_ID => null,
+            ClusterCommandConstants::FIELD_PLACEMENT_WORKER_STARTED => false,
         ], $rows['render:1']);
         $this->assertSame(
             '{"agentType":"render","agentIndex":"9","agentId":"render:9","nodeId":"node-b","state":"failed",'
             . '"reason":"node-b is full","refusals":[{"nodeId":"node-b","reasonCode":"insufficient_capacity",'
-            . '"missingCapabilities":[],"shortfalls":{"slots":{"cost":1,"free":0}}}]}',
+            . '"missingCapabilities":[],"shortfalls":{"slots":{"cost":1,"free":0}}}],'
+            . '"placementId":{"leaderNodeId":"node-a","term":0,"sequence":' . $sequence . '},"workerStarted":false}',
             json_encode($rows['render:9']),
         );
     }
@@ -1075,10 +1087,10 @@ final class ClusterContextTest extends TestCase
         $this->assertSame(
             '[{"agentType":"render","agentIndex":"failed","agentId":"render:failed","nodeId":null,"state":"failed",'
             . '"reason":"no nodes","refusals":[{"nodeId":null,"reasonCode":"no_online_nodes",'
-            . '"missingCapabilities":[],"shortfalls":{}}]},'
+            . '"missingCapabilities":[],"shortfalls":{}}],"placementId":null,"workerStarted":false},'
             . '{"agentType":"render","agentIndex":"waiting","agentId":"render:waiting","nodeId":null,"state":"unplaced",'
             . '"reason":"no room","refusals":[{"nodeId":"node-b","reasonCode":"no_declared_capacity",'
-            . '"missingCapabilities":[],"shortfalls":{}}]}]',
+            . '"missingCapabilities":[],"shortfalls":{}}],"placementId":null,"workerStarted":false}]',
             json_encode($context->inspect()[ClusterCommandConstants::FIELD_PLACEMENTS]),
         );
     }
@@ -1226,6 +1238,156 @@ final class ClusterContextTest extends TestCase
         } finally {
             Hilos::$cluster = $previousCluster;
         }
+    }
+
+    /**
+     * The record of a node nobody has heard says open by default, and the row does not pass it off as the node's word.
+     *
+     * @param ?int $stated Revision the node states, or null when it states nothing
+     * @param bool $withdrawn Whether the session that carried the statement is gone
+     * @param array{mode: ?string, revision: ?int, confirmed: bool} $expected Placement mode of the row
+     */
+    #[DataProvider('statedPlacementModes')]
+    public function testInspectTellsANodesPlacementModeFromOneItNeverStated(?int $stated, bool $withdrawn, array $expected): void
+    {
+        $this->enableClusterNode();
+        $context = new ClusterContext();
+        $context->registry()->recordPeer(NodeIdentity::of('node-b', 'Node B', NodeRole::Slave, []), 1000.0, 'start-b');
+        if ($stated !== null) {
+            $context->registry()->notePlacementMode(
+                'node-b', $stated === 0 ? NodePlacementMode::Open : NodePlacementMode::Blocked, $stated, 1000.0,
+            );
+        }
+        if ($withdrawn) {
+            $this->assertTrue($context->registry()->withdrawPlacementStatement('node-b'));
+        }
+
+        $rows = array_column($context->inspect()[ClusterCommandConstants::FIELD_NODES], null, ClusterCommandConstants::FIELD_NODE_ID);
+
+        $this->assertSame('start-b', $rows['node-b'][ClusterCommandConstants::FIELD_NODE_START]);
+        $this->assertSame($expected, $rows['node-b'][ClusterCommandConstants::FIELD_NODE_PLACEMENT_MODE]);
+    }
+
+    /** @return iterable<string, array{?int, bool, array{mode: ?string, revision: ?int, confirmed: bool}}> */
+    public static function statedPlacementModes(): iterable
+    {
+        yield 'never stated' => [null, false, ['mode' => null, 'revision' => null, 'confirmed' => false]];
+        yield 'stated and never changed' => [0, false, ['mode' => 'open', 'revision' => 0, 'confirmed' => true]];
+        yield 'never changed and the session is gone' => [0, true, ['mode' => null, 'revision' => null, 'confirmed' => false]];
+        yield 'stated on this session' => [3, false, ['mode' => 'blocked', 'revision' => 3, 'confirmed' => true]];
+        yield 'remembered from an earlier session' => [3, true, ['mode' => 'blocked', 'revision' => 3, 'confirmed' => false]];
+    }
+
+    /** An accepted order is not a running agent, and an agent being stopped is still held by the node. */
+    public function testInspectTellsAnAcceptedOrderFromAWorkerThatConfirmedIt(): void
+    {
+        $this->enableClusterNode();
+        $this->assertNull(new ClusterContext()->inspect()[ClusterCommandConstants::FIELD_HOSTED_AGENTS]);
+        $executor = new FakePlacementExecutor();
+        $executor->waitsForWorker = $executor->holdStopped = true;
+        $placement = new ClusterPlacement('node-a', new FakePlacementMesh(['node-a' => ['slots=4']], online: ['node-a']), $executor);
+        PlacementTopicsFixture::forPlacement($placement);
+        $placement->onBecameLeader(1000.0, 7);
+        $placement->tick(1000.0);
+        $context = new ClusterContext();
+        $context->registerPlacement($placement);
+        $this->assertSame([], $context->inspect()[ClusterCommandConstants::FIELD_HOSTED_AGENTS]);
+
+        $placement->placeAgentOnNode('render', '9', 'node-a');
+        $placement->placeAgentOnNode('render', '10', 'node-a');
+        $firstOrder = $placement->registry()->get('render:9')?->placementId;
+        $secondOrder = $placement->registry()->get('render:10')?->placementId;
+        $this->assertNotNull($firstOrder);
+        $this->assertNotNull($secondOrder);
+        $this->assertFalse($firstOrder->equals($secondOrder));
+        $accepted = [
+            'agentType' => 'render', 'agentIndex' => '9', 'agentId' => 'render:9',
+            'placementId' => ['leaderNodeId' => 'node-a', 'term' => 7, 'sequence' => $firstOrder->sequence],
+            'state' => 'placing', 'workerStarted' => false, 'stopping' => false,
+        ];
+        $other = [...$accepted, 'agentIndex' => '10', 'agentId' => 'render:10',
+            'placementId' => ['leaderNodeId' => 'node-a', 'term' => 7, 'sequence' => $secondOrder->sequence]];
+        $inspection = $context->inspect();
+        $this->assertSame([$other, $accepted], $inspection[ClusterCommandConstants::FIELD_HOSTED_AGENTS]);
+        $this->assertSame(
+            [$accepted['placementId'], $other['placementId']],
+            array_column($inspection[ClusterCommandConstants::FIELD_PLACEMENTS], ClusterCommandConstants::FIELD_PLACEMENT_ID),
+            'The leader names the same orders',
+        );
+
+        $executor->seatedWorkerId = 1;
+        $placement->noteAgentStarted('render', '9', placementId: $placement->localPlacementId('render:9'));
+        $confirmed = [...$accepted, 'state' => 'started', 'workerStarted' => true];
+        $inspection = $context->inspect();
+        $this->assertSame([$other, $confirmed], $inspection[ClusterCommandConstants::FIELD_HOSTED_AGENTS]);
+        $this->assertSame(
+            [true, false],
+            array_column($inspection[ClusterCommandConstants::FIELD_PLACEMENTS], ClusterCommandConstants::FIELD_PLACEMENT_WORKER_STARTED),
+        );
+        $this->assertSame($inspection, $context->inspect(), 'Inspection consumes no state');
+
+        $placement->stopAgentOnNode('render', '9', 'node-a');
+        $this->assertSame([$other, [...$confirmed, 'stopping' => true]], $context->inspect()[ClusterCommandConstants::FIELD_HOSTED_AGENTS]);
+        $executor->releaseStopped();
+        $this->assertSame([$other], $context->inspect()[ClusterCommandConstants::FIELD_HOSTED_AGENTS]);
+    }
+
+    /** A node told to replace its copy shows the order it accepted last, marked while the earlier copy is still being stopped. */
+    public function testInspectShowsTheNewOrderWhileTheCopyItReplacesIsStillStopping(): void
+    {
+        $this->enableClusterNode();
+        $mesh = new FakePlacementMesh(['node-a' => ['slots=4']], linked: ['node-b']);
+        $executor = new FakePlacementExecutor();
+        $placement = new ClusterPlacement('node-a', $mesh, $executor);
+        PlacementTopicsFixture::recognize($placement, 'node-b', 7);
+        $context = new ClusterContext();
+        $context->registerPlacement($placement);
+        $mesh->receivePlaceRequest($placement, 'node-b', new PeerPlaceAgentDTO('render', '9', new PlacementId('node-b', 7, 1)));
+        $executor->holdStopped = $executor->waitsForWorker = true;
+
+        $mesh->receivePlaceRequest($placement, 'node-b', new PeerPlaceAgentDTO('render', '9', new PlacementId('node-b', 7, 2)));
+
+        $replacement = [
+            'agentType' => 'render', 'agentIndex' => '9', 'agentId' => 'render:9',
+            'placementId' => ['leaderNodeId' => 'node-b', 'term' => 7, 'sequence' => 2],
+            'state' => 'placing', 'workerStarted' => false, 'stopping' => true,
+        ];
+        $this->assertSame([$replacement], $context->inspect()[ClusterCommandConstants::FIELD_HOSTED_AGENTS]);
+        $executor->releaseStopped();
+        $this->assertSame([[...$replacement, 'stopping' => false]], $context->inspect()[ClusterCommandConstants::FIELD_HOSTED_AGENTS]);
+    }
+
+    /** Moves and drain passes are the leader's: another node does not know them, while the older lists stay empty there. */
+    public function testInspectOfANodeThatDoesNotLeadKnowsNoMoves(): void
+    {
+        $this->enableClusterNode();
+        [$context, $placement] = $this->contextWithALeader();
+        $context->registerNodeDrainControl(new NodeDrainControl('node-a', new NodePlacementModeControl('node-a', new ControlTestMesh()),
+            $this->createStub(NodeDrainMesh::class), new NodeDrainState('node-a', []), $placement));
+        FakePlacementMesh::hosted($placement, 'node-c', new HostedAgentsPicture([
+            new PeerPlacedAgentEntry('render', '1', state: PlacementState::Started),
+        ], null));
+        $placement->tick(1000.0);
+        $this->assertSame([], $context->inspect()[ClusterCommandConstants::FIELD_MOVES]);
+        $placement->restartElsewhere('render', '1', 'node-c', 'node-b');
+        $this->assertSame([[
+            'agentType' => 'render', 'agentIndex' => '1', 'agentId' => 'render:1',
+            'fromNodeId' => 'node-c', 'toNodeId' => 'node-b', 'stage' => 'stopping', 'reason' => null,
+        ]], $context->inspect()[ClusterCommandConstants::FIELD_MOVES], 'A restart elsewhere is a move too');
+
+        $placement->onLostLeadership();
+
+        $inspection = $context->inspect();
+        $this->assertNull($inspection[ClusterCommandConstants::FIELD_MOVES]);
+        $this->assertSame([], $inspection[ClusterCommandConstants::FIELD_PLACEMENTS]);
+        $this->assertSame([], $inspection[ClusterCommandConstants::FIELD_PLACEMENT_REFUSALS_SNAPSHOT]);
+        $this->assertSame([], $inspection[ClusterCommandConstants::FIELD_HOSTED_AGENTS]);
+        $this->assertNull($inspection[ClusterCommandConstants::FIELD_DRAIN_PASSES]);
+        $this->assertSame('unknown', $inspection[ClusterCommandConstants::FIELD_DRAIN]['status'], 'The start is not registered yet');
+        $bare = new ClusterContext()->inspect();
+        $this->assertNull($bare[ClusterCommandConstants::FIELD_MOVES]);
+        $this->assertNull($bare[ClusterCommandConstants::FIELD_DRAIN_PASSES]);
+        $this->assertNull($bare[ClusterCommandConstants::FIELD_DRAIN]);
     }
 
     /**

@@ -21,12 +21,14 @@ use Hilos\Cluster\Peer\FullMeshConnectionPolicy;
 use Hilos\Cluster\Peer\PeerServer;
 use Hilos\Cluster\Placement\BestFitPlacementPolicy;
 use Hilos\Cluster\Placement\ClusterPlacement;
+use Hilos\Cluster\Placement\HostedAgentSnapshot;
 use Hilos\Cluster\Placement\NodeDrainControl;
 use Hilos\Cluster\Placement\NodePlacementModeControl;
 use Hilos\Cluster\Placement\NodePlacementModeState;
 use Hilos\Cluster\Placement\NullPlacementObserver;
 use Hilos\Cluster\Placement\NullPlacementRestartSink;
 use Hilos\Cluster\Placement\PlacementExecutor;
+use Hilos\Cluster\Placement\PlacementMoveSnapshot;
 use Hilos\Cluster\Placement\PlacementObserver;
 use Hilos\Cluster\Placement\PlacementRefusal;
 use Hilos\Cluster\Placement\PlacementRefusalSnapshot;
@@ -1452,6 +1454,26 @@ final class ClusterContext
      * following, rebuilding or without a leader. Null means no complete copy is known. Inspection
      * consumes no state, and the retained copy is not a recovered leader registry.
      *
+     * One order can be followed across nodes (HIL-2785): `placements` is the leader's account of it,
+     * `hostedAgents` what this node itself holds, `moves` the leader's unfinished moves, and while the leader
+     * keeps the order its placement id is the same in the first two. A null `hostedAgents` or `moves`, or a null
+     * mode and revision in a node's `placementMode`, means that this node does not know: it has no placement, it
+     * does not lead, or the node states no mode now and has stated no changed one to this process. An empty
+     * list and revision 0 are answers: there is no such work, and the mode was never changed. `placements` and
+     * `placementRefusals` keep answering an empty list on a non-leader.
+     *
+     * A node drain is told from its two sides. `drain` is this node's own record of being drained, whoever leads:
+     * null without a drain control, `none` when this process has begun no drain under its current mode revision, so
+     * also after a restart, `unknown` until the node has confirmed its own start and mode. The counts and lists
+     * of its addresses are null while nothing is collected yet. Its `browserEntrance` and `browsers` are this
+     * node's own word (HIL-2781): both are null without an entrance and while the status is `unknown`.
+     * `drainPasses` is what the leader is doing about the drains of other nodes and its own: null on a node that
+     * leads no drains, for want of leadership or quorum. It lists the passes the leader holds now, and while
+     * `scanning` is true some nodes are still to be checked. A pass goes when its drain completes, but can also
+     * go when the leader loses the source or its confirmed block, so a missing pass never proves completion: only
+     * `drain` of the source does. In a `noDestination` row the refusals are judged now: an empty list means that
+     * some node clears the gate, null that they could not be judged.
+     *
      * @return array<string, mixed> Inspection snapshot payload
      * @throws PeerTransportException When the leader snapshot metadata is invalid
      * @throws ClusterConfigurationException When enabled but node config is missing or invalid
@@ -1468,6 +1490,9 @@ final class ClusterContext
         $consensus = $leadership instanceof ConsensusInspection ? $leadership : null;
         $replicas = $this->rtReplicaInspector?->inspectRtReplicas() ?? [];
         $peerSessions = $this->peerSessionInspector?->inspectPeerSessions() ?? [];
+        $hostedAgents = $this->placement()?->hostedAgents();
+        $moves = $this->placement()?->pendingMoves();
+        $drains = $this->nodeDrainControl();
 
         $nodes = [];
         foreach ($this->registry()->snapshot() as $node) {
@@ -1478,6 +1503,8 @@ final class ClusterContext
                 ClusterCommandConstants::FIELD_NODE_CAPABILITIES => $node->capabilities,
                 ClusterCommandConstants::FIELD_NODE_ONLINE => $node->online,
                 ClusterCommandConstants::FIELD_NODE_LAST_SEEN => $node->lastSeen,
+                ClusterCommandConstants::FIELD_NODE_START => $node->start,
+                ClusterCommandConstants::FIELD_NODE_PLACEMENT_MODE => $this->inspectPlacementMode($node),
                 ClusterCommandConstants::FIELD_NODE_BROWSER_ENTRANCE => $node->browserEntrance?->value,
             ];
         }
@@ -1497,6 +1524,16 @@ final class ClusterContext
                 static fn(PlacementRefusalSnapshot $snapshot): array => $snapshot->toArray(),
                 $this->placement()?->placementRefusals() ?? [],
             ),
+            ClusterCommandConstants::FIELD_HOSTED_AGENTS => $hostedAgents === null ? null : array_map(
+                static fn(HostedAgentSnapshot $snapshot): array => $snapshot->toArray(),
+                $hostedAgents,
+            ),
+            ClusterCommandConstants::FIELD_MOVES => $moves === null ? null : array_map(
+                static fn(PlacementMoveSnapshot $snapshot): array => $snapshot->toArray(),
+                $moves,
+            ),
+            ClusterCommandConstants::FIELD_DRAIN => $drains?->localReport()->toArray(),
+            ClusterCommandConstants::FIELD_DRAIN_PASSES => $drains?->passes()?->toArray(),
             ClusterCommandConstants::FIELD_CLIENT_INDEX => $this->clientConnections?->countsByNode() ?? [],
             ClusterCommandConstants::FIELD_CLIENT_DELIVERIES => $this->clientConnections?->deliveries() ?? 0,
             ClusterCommandConstants::FIELD_CLIENT_TEST_DELIVERIES => $this->clientConnections?->testDeliveries() ?? 0,
@@ -1567,9 +1604,32 @@ final class ClusterContext
                     static fn(PlacementRefusal $refusal): array => $refusal->toArray(),
                     $record->refusals,
                 ),
+                ClusterCommandConstants::FIELD_PLACEMENT_ID => $record->placementId?->toArray(),
+                ClusterCommandConstants::FIELD_PLACEMENT_WORKER_STARTED => $record->workerStarted,
             ];
         }
 
         return $rows;
+    }
+
+    /**
+     * Builds the placement-mode object of a node row.
+     *
+     * A changed mode and its revision outlive the session that stated them; only `confirmed` speaks of the
+     * current session. At revision 0 both are known only while the node states them, and null otherwise: the
+     * record then says open by default, which is not the node's word.
+     *
+     * @param ClusterNode $node Node record from the registry
+     * @return array{mode: ?string, revision: ?int, confirmed: bool} Placement mode as this node knows it
+     */
+    private function inspectPlacementMode(ClusterNode $node): array
+    {
+        $known = $node->placementRevision !== 0 || $node->placementStatedRevision !== null;
+
+        return [
+            ClusterCommandConstants::FIELD_MODE => $known ? $node->placementMode->value : null,
+            ClusterCommandConstants::FIELD_REVISION => $known ? $node->placementRevision : null,
+            ClusterCommandConstants::FIELD_CONFIRMED => $node->placementConfirmed(),
+        ];
     }
 }

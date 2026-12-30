@@ -642,6 +642,44 @@ final class NodeDrainControlTest extends TestCase
         self::assertSame(['none', 'open', 3], [$this->reports[0]->status, $this->reports[0]->browserEntrance, $this->reports[0]->browsers]);
     }
 
+    /** The source knows its own entrance without a leader, and its record says so from the first word to the end of the drain. */
+    public function testTheSourceNamesItsOwnBrowserEntranceInItsRecord(): void
+    {
+        $this->leads = false;
+        $connections = new ClusterClientLocation('a');
+        $connections->applySnapshot('s', ['remote']);
+        Hilos::$cluster->registerClientConnections($connections);
+        Hilos::$cluster->registerLocalStart('first');
+        $mode = new NodePlacementModeState(NodePlacementMode::Blocked, 1);
+        Hilos::$cluster->registerLocalPlacementMode($mode);
+        $record = new NodeDrainState('a', []);
+        $this->control = new NodeDrainControl('a', $this->modes, $this->mesh, $record);
+        self::assertSame(['unknown', null, null], $this->localEntrance());
+
+        $record->confirmLocalContext('first', $mode);
+        self::assertSame(['none', null, null], $this->localEntrance());
+
+        Hilos::$cluster->noteBrowserEntrance(BrowserEntranceState::Open);
+        $connections->diffLocal(['one', 'two']);
+        self::assertSame(['none', 'open', 2], $this->localEntrance());
+
+        $version = $record->begin('a', 'first', 1, NodeDrainState::ABSENT_VERSION, false)->version;
+        Hilos::$cluster->noteBrowserEntrance(BrowserEntranceState::Leaving);
+        self::assertSame(['in_progress', 'leaving', 2], $this->localEntrance());
+
+        $connections->diffLocal([]);
+        Hilos::$cluster->noteBrowserEntrance(BrowserEntranceState::Closed);
+        $record->finish('a', 'first', 1, $version, true, false);
+        self::assertSame(['complete', 'closed', 0], $this->localEntrance());
+    }
+
+    /** @return array{string, ?string, ?int} Status, browser entrance and browsers in this node's own record */
+    private function localEntrance(): array
+    {
+        $report = $this->control->localReport();
+        return [$report->status, $report->browserEntrance, $report->browsers];
+    }
+
     #[TestWith(['none', 0], 'cordoned by hand')]
     #[TestWith(['complete', 2], 'drained to the end')]
     public function testANodeWithNoDrainToLoseIsOpenedByOneOrder(string $drain, int $version): void

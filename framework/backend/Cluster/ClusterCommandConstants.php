@@ -41,19 +41,22 @@ final class ClusterCommandConstants
     /** @var string Readiness of the accepted or reopened node for placed work */
     public const string FIELD_WORK_READINESS = 'workReadiness';
 
-    /** @var string Cordon and uncordon reply key: last known placement mode */
+    /** @var string Cordon, uncordon and inspect placement-mode key: last known placement mode */
     public const string FIELD_MODE = 'mode';
 
-    /** @var string Cordon and uncordon reply key: last known placement mode revision */
+    /** @var string Cordon, uncordon and inspect placement-mode key: last known placement mode revision */
     public const string FIELD_REVISION = 'revision';
 
-    /** @var string Cordon and uncordon reply key: whether the node stated the mode on its current session */
+    /** @var string Cordon, uncordon and inspect placement-mode key: whether the node stated the mode on its current session */
     public const string FIELD_CONFIRMED = 'confirmed';
 
     /** @var string Uncordon request key: consent to end an unfinished drain, or one whose record cannot be read */
     public const string FIELD_CANCEL_DRAIN = 'cancelDrain';
 
-    /** @var string Uncordon reply key: status of the drain record before the order, or null when it was not read */
+    /**
+     * @var string Drain key for two replies. Uncordon gives the status before the order or
+     * null when unread. Inspect gives the local record or null without a drain control.
+     */
     public const string FIELD_DRAIN = 'drain';
 
     /** @var string Readable node name in a node row or join reply */
@@ -71,6 +74,12 @@ final class ClusterCommandConstants
     /** @var string Inspect node-row key: microtime the node was last observed */
     public const string FIELD_NODE_LAST_SEEN = 'lastSeen';
 
+    /** @var string Inspect node-row and drain-pass-row key: start of the node's master, or null in a node row when unknown */
+    public const string FIELD_NODE_START = 'start';
+
+    /** @var string Inspect node-row key: last known placement mode, its revision and whether the node confirms it */
+    public const string FIELD_NODE_PLACEMENT_MODE = 'placementMode';
+
     /** @var string Inspect node-row and uncordon reply key: state of the node's browser entrance as the asked node knows it, or null */
     public const string FIELD_NODE_BROWSER_ENTRANCE = 'browserEntrance';
 
@@ -83,7 +92,7 @@ final class ClusterCommandConstants
     /** @var string Inspect reply key: node id the local node recognises as leader, or null */
     public const string FIELD_LEADER_ID = 'leaderId';
 
-    /** @var string Inspect reply key: current election term, or null off consensus */
+    /** @var string Inspect reply and drain-passes key: current election term, or null off consensus */
     public const string FIELD_TERM = 'term';
 
     /** @var string Inspect reply key: local consensus role value, or null off consensus */
@@ -107,11 +116,59 @@ final class ClusterCommandConstants
     /** @var string Placement-row key: last-known placement state value */
     public const string FIELD_PLACEMENT_STATE = 'state';
 
-    /** @var string Placement-row and refusal-snapshot key: why the placement failed, or null (HIL-447) */
+    /** @var string Placement-row, refusal-snapshot and move-row key: why the placement failed, or null (HIL-447) */
     public const string FIELD_PLACEMENT_REASON = 'reason';
 
-    /** @var string Placement-row and refusal-snapshot key: the gate's refusals per node, or an empty list (HIL-447) */
+    /**
+     * @var string Placement-row and refusal-snapshot key: the gate's refusals per node, or an empty list (HIL-447).
+     *     In a `noDestination` row of a drain pass, null when they could not be judged.
+     */
     public const string FIELD_PLACEMENT_REFUSALS = 'refusals';
+
+    /** @var string Placement-row and hosted-row key: identity of the order, or null when the record has none */
+    public const string FIELD_PLACEMENT_ID = 'placementId';
+
+    /** @var string Placement-row and hosted-row key: whether the worker confirmed this exact order */
+    public const string FIELD_PLACEMENT_WORKER_STARTED = 'workerStarted';
+
+    /** @var string Inspect reply key: placed agents the local node holds, a list, or null without placement */
+    public const string FIELD_HOSTED_AGENTS = 'hostedAgents';
+
+    /** @var string Hosted-row key: whether a local stop of the agent is not settled yet */
+    public const string FIELD_HOSTED_AGENT_STOPPING = 'stopping';
+
+    /** @var string Inspect reply key: the leader's unfinished moves, a list, or null on any other node */
+    public const string FIELD_MOVES = 'moves';
+
+    /** @var string Move-row key: node the agent is taken off */
+    public const string FIELD_MOVE_FROM_NODE_ID = 'fromNodeId';
+
+    /** @var string Move-row key: node the agent is to run on at this stage */
+    public const string FIELD_MOVE_TO_NODE_ID = 'toNodeId';
+
+    /** @var string Move-row key: how far the move has come */
+    public const string FIELD_MOVE_STAGE = 'stage';
+
+    /** @var string Inspect reply key: the drain passes the leader holds now, or null on a node that leads no drains */
+    public const string FIELD_DRAIN_PASSES = 'drainPasses';
+
+    /** @var string Drain-passes key: whether some nodes are still to be checked for a drain */
+    public const string FIELD_DRAIN_SCANNING = 'scanning';
+
+    /** @var string Drain-passes key: list of drain-pass rows */
+    public const string FIELD_DRAIN_PASS_ROWS = 'passes';
+
+    /** @var string Drain-pass-row key: record version known to the pass, 0 until it has read the record; a reread starts from 0 */
+    public const string FIELD_DRAIN_VERSION = 'version';
+
+    /** @var string Drain-pass-row key: what the pass is doing */
+    public const string FIELD_DRAIN_STAGE = 'stage';
+
+    /** @var string Drain-pass-row key: ids of the agents whose outcome is unproven */
+    public const string FIELD_DRAIN_HELD = 'held';
+
+    /** @var string Drain-pass-row key: agents without a destination and the refusals of the other nodes */
+    public const string FIELD_DRAIN_NO_DESTINATION = 'noDestination';
 
     /** @var string Inspect reply key: the leader's last failed placement attempt per agent, a list (HIL-447) */
     public const string FIELD_PLACEMENT_REFUSALS_SNAPSHOT = 'placementRefusals';

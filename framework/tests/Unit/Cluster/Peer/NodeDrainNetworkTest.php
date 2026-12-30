@@ -838,6 +838,8 @@ final class NodeDrainNetworkTest extends TestCase
         self::assertSame(['read'], array_column($this->delivered($successor, 'b', PeerNodeDrainDTO::class), 'action'));
         self::assertEquals($before, $this->progressOf('b'));
         self::assertNull($this->confirmed('b', 'plain', 't'));
+        $pass = $this->inspection('b')['drainPasses']['passes'][0];
+        self::assertSame(['recovering', 'plain'], [$pass['stage'], $pass['agentId']]);
         $this->started('t', 'plain');
         $this->advance(8);
         self::assertEquals($order, $this->confirmed('b', 'plain', 't'));
@@ -889,6 +891,8 @@ final class NodeDrainNetworkTest extends TestCase
         );
         self::assertEquals($this->onlyCopy('plain', 'a'), $put->entry->placementId);
         $this->assertHeldDrainReceipt($this->pipe, 'a', $put, $number);
+        $pass = $this->inspection('a')['drainPasses']['passes'][0];
+        self::assertSame(['recording', 'plain', $put->version], [$pass['stage'], $pass['agentId'], $pass['version']]);
         $beforeLoss = $this->operations();
         $this->advance(5);
         self::assertTrue($role->hasQuorum());
@@ -1011,6 +1015,82 @@ final class NodeDrainNetworkTest extends TestCase
         self::assertEquals($returned, end($stops)->placementId);
     }
 
+    /** Leader, source and target name the same order, and the versions and the outcome agree with the leader's log. */
+    public function testInspectionFollowsOneMoveThroughTheLeaderTheSourceAndTheTarget(): void
+    {
+        $this->prepareElection();
+        $this->placeOnSource('plain');
+        $old = $this->onlyCopy('plain', 's')->toArray();
+        $this->beginDrain();
+        [$leader, $source, $target] = array_map($this->inspection(...), ['a', 's', 't']);
+        self::assertSame(['in_progress', 1, null, null],
+            [$source['drain']['status'], $source['drain']['version'], $source['drain']['total'], $source['drain']['remaining']]);
+        self::assertSame([[
+            'nodeId' => 's', 'start' => $source['drain']['start'], 'revision' => 1, 'version' => 0,
+            'stage' => 'reading', 'agentId' => null, 'held' => [], 'noDestination' => [],
+        ]], $leader['drainPasses']['passes']);
+        self::assertSame(1, $leader['drainPasses']['term']);
+        self::assertSame(['none', 'none'], [$leader['drain']['status'], $target['drain']['status']]);
+        self::assertSame([['singleton'], [], []], array_column([$leader['drain'], $source['drain'], $target['drain']], 'leaderDuties'));
+        self::assertSame([null, null], [$source['drainPasses'], $target['drainPasses']]);
+        self::assertSame([$old, $old], [$leader['placements'][0]['placementId'], $source['hostedAgents'][0]['placementId']]);
+
+        $this->advance(9);
+        $new = $this->onlyCopy('plain', 't')->toArray();
+        [$leader, $source, $target] = array_map($this->inspection(...), ['a', 's', 't']);
+        $pass = $leader['drainPasses']['passes'][0];
+        self::assertSame(['moving', 'plain', $source['drain']['version']], [$pass['stage'], $pass['agentId'], $pass['version']]);
+        self::assertSame(['s', 't', 'starting'],
+            [$leader['moves'][0]['fromNodeId'], $leader['moves'][0]['toNodeId'], $leader['moves'][0]['stage']]);
+        self::assertSame(['moving', $old], [$source['drain']['remaining'][0]['state'], $source['drain']['remaining'][0]['placementId']]);
+        self::assertSame([], $source['hostedAgents']);
+        self::assertSame([$new, false], [$target['hostedAgents'][0]['placementId'], $target['hostedAgents'][0]['workerStarted']]);
+        self::assertSame([$new, false], [$leader['placements'][0]['placementId'], $leader['placements'][0]['workerStarted']]);
+        self::assertStringContainsString("Drain of 's' confirmed 'plain' as moving at version {$pass['version']}", $this->leaderLog());
+        self::assertStringNotContainsString("Drain of 's' confirmed complete", $this->leaderLog());
+
+        $this->started('t', 'plain');
+        $this->advance(8);
+        [$leader, $source, $target] = array_map($this->inspection(...), ['a', 's', 't']);
+        self::assertSame(['term' => 1, 'scanning' => false, 'passes' => []], $leader['drainPasses']);
+        self::assertSame([], $leader['moves']);
+        $drain = $source['drain'];
+        self::assertSame(['complete', 1, 1, [], []],
+            [$drain['status'], $drain['total'], $drain['moved'], $drain['remaining'], $drain['withdrawn']]);
+        self::assertSame([$new, true], [$target['hostedAgents'][0]['placementId'], $target['hostedAgents'][0]['workerStarted']]);
+        self::assertSame([$new, true], [$leader['placements'][0]['placementId'], $leader['placements'][0]['workerStarted']]);
+        $moved = $drain['version'] - 1;
+        self::assertStringContainsString("Drain of 's' confirmed 'plain' as moved at version {$moved}", $this->leaderLog());
+        self::assertStringContainsString("Drain of 's' confirmed complete at version {$drain['version']}", $this->leaderLog());
+    }
+
+    /** The record stays at the source: a new leader first says that it has not looked everywhere, then names the same drain. */
+    public function testAfterAnElectionTheFormerLeaderKnowsNoDrainsAndTheNewOneFindsTheSameRecord(): void
+    {
+        $this->prepareElection();
+        $this->placeOnSource('plain');
+        $this->beginDrain();
+        $this->untilPut(NodeDrainEntry::MOVING);
+        $record = $this->inspection('s')['drain'];
+        $pass = $this->inspection('a')['drainPasses']['passes'][0];
+        self::assertSame(['choosing', 'plain', $record['version']], [$pass['stage'], $pass['agentId'], $pass['version']]);
+        self::assertNull($this->inspection('b')['drainPasses']);
+
+        $this->electSuccessor();
+        self::assertNull($this->inspection('a')['drainPasses']);
+        self::assertSame(['term' => 2, 'scanning' => true, 'passes' => []], $this->inspection('b')['drainPasses']);
+        self::assertSame($record, $this->inspection('s')['drain'], 'The source needs no leader for its answer');
+
+        $this->advance(4);
+        $found = $this->inspection('b')['drainPasses'];
+        self::assertSame([2, false, 1], [$found['term'], $found['scanning'], count($found['passes'])]);
+        self::assertSame([$record['nodeId'], $record['start'], $record['revision']],
+            [$found['passes'][0]['nodeId'], $found['passes'][0]['start'], $found['passes'][0]['revision']]);
+        self::assertSame($this->inspection('s')['drain']['version'], $found['passes'][0]['version']);
+        self::assertSame('plain', $found['passes'][0]['agentId']);
+        self::assertNull($this->inspection('a')['drainPasses']);
+    }
+
     /** Rejoin renews the route to a live record. A restart restores just the block. */
     public function testAReconnectedSourceResumesButARestartNeedsExplicitIntent(): void
     {
@@ -1074,6 +1154,8 @@ final class NodeDrainNetworkTest extends TestCase
         $this->network->run();
         $this->advance(6);
         self::assertSame(['begin', 'read'], array_column($this->delivered($pipe, 'a', PeerNodeDrainDTO::class), 'action'));
+        $pass = $this->inspection('a')['drainPasses']['passes'][0];
+        self::assertSame(['m', 'waiting', 0], [$pass['nodeId'], $pass['stage'], $pass['version']], 'It waits for the heartbeat, not for a reply');
         $this->network->within('a', static fn () => Hilos::$cluster->leadership()->tick(1003.1));
         $this->network->run();
         $this->advance(8);
@@ -1568,6 +1650,21 @@ final class NodeDrainNetworkTest extends TestCase
         $this->network->within('a', fn () => Hilos::$cluster->nodeDrainControl()->request('s', $this->answer(...)));
         $this->network->run();
         self::assertSame('in_progress', end($this->reports)->status);
+    }
+
+    /** @return array<string, mixed> This node's own answer to an inspection, the same twice in a row */
+    private function inspection(string $node): array
+    {
+        return $this->network->within($node, static function (): array {
+            $inspection = Hilos::$cluster->inspect();
+            self::assertEquals($inspection, Hilos::$cluster->inspect());
+            return $inspection;
+        });
+    }
+
+    private function leaderLog(): string
+    {
+        return (string)file_get_contents($this->root . '/a/daemon.log');
     }
 
     /**

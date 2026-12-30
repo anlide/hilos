@@ -9,6 +9,23 @@ use InvalidArgumentException;
 /** The outcome of a drain request or read, with the placement mode that the source can confirm. */
 final readonly class NodeDrainReport
 {
+    public const string FIELD_NODE_ID = 'nodeId';
+    public const string FIELD_START = 'start';
+    public const string FIELD_MODE = 'mode';
+    public const string FIELD_REVISION = 'revision';
+    public const string FIELD_CONFIRMED = 'confirmed';
+    public const string FIELD_VERSION = 'version';
+    public const string FIELD_STATUS = 'status';
+    public const string FIELD_REASON = 'reason';
+    public const string FIELD_TOTAL = 'total';
+    public const string FIELD_MOVED = 'moved';
+    public const string FIELD_REMAINING = 'remaining';
+    public const string FIELD_WITHDRAWN = 'withdrawn';
+    public const string FIELD_NODE_DUTIES = 'nodeDuties';
+    public const string FIELD_LEADER_DUTIES = 'leaderDuties';
+    public const string FIELD_BROWSER_ENTRANCE = 'browserEntrance';
+    public const string FIELD_BROWSERS = 'browsers';
+
     public const string NONE = 'none';
     public const string IN_PROGRESS = 'in_progress';
     public const string PARTIAL = 'partial';
@@ -98,5 +115,31 @@ final readonly class NodeDrainReport
 
         return new self($nodeId, $start, $mode?->mode->value, $mode?->revision, $mode !== null,
             null, self::REFUSED, $reason, null, null, null, null, null, null, null, null);
+    }
+
+    /** @return array<string, mixed> Every field under its own name, with each unknown one null */
+    public function toArray(): array
+    {
+        $rows = static fn (?array $entries): ?array => $entries === null ? null
+            : array_map(static fn (NodeDrainEntry $entry): array => $entry->toArray(), $entries);
+
+        return [
+            self::FIELD_NODE_ID => $this->nodeId,
+            self::FIELD_START => $this->start,
+            self::FIELD_MODE => $this->mode,
+            self::FIELD_REVISION => $this->revision,
+            self::FIELD_CONFIRMED => $this->confirmed,
+            self::FIELD_VERSION => $this->version,
+            self::FIELD_STATUS => $this->status,
+            self::FIELD_REASON => $this->reason,
+            self::FIELD_TOTAL => $this->total,
+            self::FIELD_MOVED => $this->moved,
+            self::FIELD_REMAINING => $rows($this->remaining),
+            self::FIELD_WITHDRAWN => $rows($this->withdrawn),
+            self::FIELD_NODE_DUTIES => $this->nodeDuties,
+            self::FIELD_LEADER_DUTIES => $this->leaderDuties,
+            self::FIELD_BROWSER_ENTRANCE => $this->browserEntrance,
+            self::FIELD_BROWSERS => $this->browsers,
+        ];
     }
 }

@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Hilos\Tests\Unit\Cluster\Placement;
 
 use Closure;
+use Hilos\Cluster\BrowserEntranceState;
 use Hilos\Cluster\NodeIdentity;
 use Hilos\Cluster\NodeRole;
 use Hilos\Cluster\Peer\DTO\PeerAgentStatusDTO;
@@ -32,10 +33,12 @@ use Hilos\Cluster\Placement\PlacementPolicy;
 use Hilos\Cluster\Placement\PlacementRecord;
 use Hilos\Cluster\Placement\PlacementState;
 use Hilos\Cluster\Placement\ResourceProfile;
+use Hilos\Core\Agent\Exception\AgentDaemonCreationFailedException;
 use Hilos\Core\EventLoop\EventLoop;
 use Hilos\Hilos;
 use Hilos\Socket\DeliveryOutcome;
 use Hilos\Socket\DeliveryRefusalReason;
+use LogicException;
 use PHPUnit\Framework\Attributes\TestWith;
 use PHPUnit\Framework\TestCase;
 use ReflectionProperty;
@@ -187,6 +190,7 @@ final class ClusterPlacementDrainTest extends TestCase
         $this->turns();
         self::assertSame('in_progress', $this->report()->status);
         self::assertSame('state_unknown', $this->report()->remaining[0]->reason);
+        self::assertSame([['plain'], 'waiting'], [$this->drainRow()['held'], $this->drainRow()['stage']], 'The inspection names what holds the end');
         $this->executor->waitsForWorker = false;
         $publish = null;
         $this->leader->noteAgentStarted('plain', null, placementId: $old, afterWrites: static function (Closure $send) use (&$publish): void {
@@ -1515,7 +1519,9 @@ final class ClusterPlacementDrainTest extends TestCase
         }
         $this->withDrainTurns($manual, function (Closure $turn) use ($partial): void {
             $turn();
+            self::assertSame(['waiting', null], $this->drainStage());
             $this->control->retry('a');
+            self::assertSame(['checking', null], $this->drainStage(), 'The due address has not had its turn yet');
             $this->mesh->onlineRowsRead = 0;
             $this->mesh->capabilityReads = [];
             $turn();
@@ -1525,6 +1531,10 @@ final class ClusterPlacementDrainTest extends TestCase
             self::assertCount(26, $this->mesh->capabilityReads, 'The blocked and offline prefix exhausts this portion');
             self::assertSame('offline-23', $this->mesh->capabilityReads[25]);
             self::assertTrue($this->control->hasReadyWork());
+            // The inspection judges the other nodes itself, and its reads are not the portion's.
+            $portion = [$this->mesh->onlineRowsRead, $this->mesh->capabilityReads];
+            self::assertSame(['checking', 'plain'], $this->drainStage());
+            [$this->mesh->onlineRowsRead, $this->mesh->capabilityReads] = $portion;
             self::assertEquals($partial, $this->report());
 
             for ($i = 0; $i < 10 && $this->control->hasReadyWork(); ++$i) {
@@ -2479,6 +2489,239 @@ final class ClusterPlacementDrainTest extends TestCase
         self::assertSame(['b', 'b'], array_column($this->starts(), 0));
         self::assertSame([['plain', null]], $this->executor->revoked);
         self::assertFalse($this->control->hasReadyWork());
+    }
+
+    public function testInspectionNamesTheShortageOfEveryOtherNodeForAnAddressWithoutADestination(): void
+    {
+        $partial = $this->fillDestinations();
+
+        $inspection = Hilos::$cluster->inspect();
+        $full = static fn (string $node): array => [
+            'nodeId' => $node, 'reasonCode' => 'insufficient_capacity', 'missingCapabilities' => [],
+            'shortfalls' => (object)['slots' => ['cost' => 1.0, 'free' => 0.0]],
+        ];
+        self::assertEquals([
+            'term' => self::TERM, 'scanning' => false, 'passes' => [[
+                'nodeId' => 'a', 'start' => 'a-start', 'revision' => 1, 'version' => $partial->version,
+                'stage' => 'waiting', 'agentId' => null, 'held' => [],
+                'noDestination' => [['agentId' => 'plain', 'refusals' => [$full('b'), $full('c')]]],
+            ]],
+        ], $inspection['drainPasses']);
+        self::assertSame($partial->toArray(), $inspection['drain']);
+        self::assertSame(['singleton'], $inspection['drain']['leaderDuties'], 'This source leads');
+        self::assertSame(['c'], array_column($this->leader->drainDestinationRefusals($partial->remaining[0], ['b' => true]), 'nodeId'));
+
+        $this->mesh->capabilities['b'] = ['slots=2'];
+        self::assertSame([['agentId' => 'plain', 'refusals' => []]], $this->drainRow()['noDestination'], 'Room is judged at the answer');
+        $this->leadership->quorum = false;
+        $inspection = Hilos::$cluster->inspect();
+        self::assertNull($inspection['drainPasses'], 'A leader without a majority leads no drains');
+        self::assertSame($partial->toArray(), $inspection['drain']);
+        $this->turns(1);
+        $this->leadership->quorum = true;
+        $this->turns();
+        $row = $this->drainRow();
+        self::assertSame(['waiting', $partial->version], [$row['stage'], $row['version']], 'A partial record is read, not collected');
+    }
+
+    /** The same drain, taken two steps at a time, goes the same way whether or not it is inspected at every step. */
+    public function testRepeatedInspectionAgreesWithItselfAndLeavesTheDrainAndTheLastRefusalAlone(): void
+    {
+        $run = function (bool $inspected): array {
+            $this->local('pinned');
+            $this->local('plain');
+            $this->local('owner');
+            $this->mesh->capabilities['c'] = [];
+            $this->mesh->capabilities['b'] = ['slots=1'];
+            $this->block();
+            $this->leader->placeAgentOnBestNode('busy', null);
+            $this->leader->placeAgentOnBestNode('plain', 'extra');
+            $refusals = $this->leader->placementRefusals();
+            self::assertSame(['plain:extra'], array_map(static fn ($refusal): string => $refusal->agentId(), $refusals));
+            $this->begin();
+            $trace = $stages = [];
+            for ($step = 0; $step < 120; ++$step) {
+                if ($inspected) {
+                    $first = Hilos::$cluster->inspect();
+                    self::assertEquals($first, Hilos::$cluster->inspect());
+                    self::assertSame($this->report()->toArray(), $first['drain']);
+                    $pass = $first['drainPasses']['passes'][0];
+                    if (end($stages) !== [$pass['stage'], $pass['agentId']]) {
+                        $stages[] = [$pass['stage'], $pass['agentId']];
+                    }
+                }
+                self::assertSame($refusals, $this->leader->placementRefusals());
+                $this->sources['a']->advance(1);
+                $this->control->advance(self::TERM, 2, static fn (): bool => true);
+                $report = $this->report();
+                // Order numbers come from the clock, so the two runs are compared without them.
+                $trace[] = [$report->version, $report->status, array_map(
+                    static fn (NodeDrainEntry $entry): array => [$entry->agentId(), $entry->state, $entry->reason], $report->remaining ?? [],
+                ), $this->control->hasReadyWork(), count($this->mesh->sent)];
+            }
+            self::assertSame(['partial', 'pinned', 'no_destination', 'no_destination'],
+                [$this->report()->status, ...array_column($this->report()->remaining, 'reason')]);
+            self::assertEqualsCanonicalizing(['plain', 'owner'], array_column($this->drainRow()['noDestination'], 'agentId'),
+                'Only the addresses left without a destination, not the pinned one');
+            return [$trace, $stages];
+        };
+
+        [$alone] = $run(false);
+        $this->tearDownDrain();
+        $this->setUpDrain();
+        [$watched, $stages] = $run(true);
+
+        self::assertSame($alone, $watched);
+        self::assertSame([
+            ['reading', null], ['checking', null], ['choosing', 'plain'], ['checking', 'plain'],
+            ['checking', null], ['choosing', 'owner'], ['checking', 'owner'], ['waiting', null],
+        ], $stages, 'The last address is still being checked between its choice and its outcome');
+    }
+
+    /**
+     * @param class-string<LogicException|AgentDaemonCreationFailedException> $failure What describing the agent throws:
+     *     an invalid declaration, or a project factory that built no agent
+     */
+    #[TestWith([LogicException::class])]
+    #[TestWith([AgentDaemonCreationFailedException::class])]
+    public function testAnAgentThatCannotBeDescribedLeavesTheRestOfTheInspectionWhole(string $failure): void
+    {
+        $partial = $this->fillDestinations();
+        $before = Hilos::$cluster->inspect();
+        self::assertCount(2, $before['drainPasses']['passes'][0]['noDestination'][0]['refusals']);
+
+        $this->executor->profileFailure = new $failure('plain');
+
+        $expected = $before;
+        $expected['drainPasses']['passes'][0]['noDestination'][0]['refusals'] = null;
+        self::assertEquals($expected, Hilos::$cluster->inspect());
+        self::assertEquals($partial, $this->report());
+        $this->executor->profileFailure = null;
+        self::assertNull($this->leader->drainDestinationRefusals(
+            new NodeDrainEntry('plain', null, null, NodeDrainEntry::REMAINING, null, NodeDrainEntry::NO_DESTINATION), [],
+        ), 'Without its source the other nodes cannot be told from it');
+    }
+
+    /** A source whose route or mode changed is to be checked again, though no drain was begun on it. */
+    public function testAChangedSourceIsStillToBeCheckedUntilTheLeaderTakesItUp(): void
+    {
+        $this->block();
+        $this->turns();
+        $checked = ['term' => self::TERM, 'scanning' => false, 'passes' => []];
+        self::assertSame($checked, Hilos::$cluster->inspect()['drainPasses']);
+
+        $this->control->sourceChanged('a');
+        self::assertSame([...$checked, 'scanning' => true], Hilos::$cluster->inspect()['drainPasses']);
+
+        $this->turns();
+        self::assertSame($checked, Hilos::$cluster->inspect()['drainPasses']);
+    }
+
+    /** The empty record is read in one step, and the placements of another node still have to be walked in portions. */
+    public function testAPassIsReadingUntilItHasWalkedTheWholeRegistry(): void
+    {
+        foreach (['1', '2', '3', '4', '5', '6'] as $index) {
+            $this->leader->placeAgentOnNode('plain', $index, 'b');
+        }
+        $this->block();
+        $this->turns();
+        $this->begin();
+        $seen = [];
+        for ($step = 0; $step < 20 && $this->report()->status === 'in_progress'; ++$step) {
+            $row = $this->drainRow();
+            $seen[] = [$row['version'], $row['stage']];
+            $this->sources['a']->advance(1);
+            $this->control->advance(self::TERM, 2, static fn (): bool => true);
+        }
+        self::assertSame([[0, 'reading'], ...array_fill(0, 6, [1, 'reading']), [1, 'waiting']], $seen);
+        self::assertSame('complete', $this->report()->status);
+    }
+
+    /** The new leader has read the source's record, and cannot tell what became of the move before the source's picture arrives. */
+    public function testANewLeaderWaitsForThePictureOfTheSourceBeforeItRecoversTheMove(): void
+    {
+        $this->leader->placeAgentOnNode('plain', null, 'b');
+        $this->host('b', $this->starts()[0][1]);
+        $this->block('b');
+        $this->begin('b');
+        $this->turns();
+        self::assertSame(['moving'], array_column($this->report('b')->remaining, 'state'));
+
+        $this->leader->onLostLeadership();
+        $this->turns(3);
+        $this->topics->retire('b');
+        $this->leader->onBecameLeader(1000.1, ++$this->leadership->term);
+        $this->turns();
+        self::assertSame(['waiting', 'plain'], $this->drainStage());
+
+        $this->topics->hosted('b', new HostedAgentsPicture([], null));
+        self::assertSame(['recovering', 'plain'], $this->drainStage());
+    }
+
+    /** An address that changes while the finish waits for the browsers of the source is not decided before the entrance changes state. */
+    public function testAPassWaitingForBrowsersIsWaitingEvenWhenAnAddressChanges(): void
+    {
+        $this->local('pinned');
+        $this->block();
+        $this->begin();
+        Hilos::$cluster->noteBrowserEntrance(BrowserEntranceState::Leaving);
+        $this->turns();
+        self::assertSame('in_progress', $this->report()->status);
+        self::assertSame(['waiting', null], $this->drainStage());
+        self::assertSame([], $this->drainRow()['held']);
+
+        $this->leader->stopAgentOnNode('pinned', null, 'a');
+        $this->turns();
+        self::assertSame(['waiting', null], $this->drainStage());
+
+        Hilos::$cluster->noteBrowserEntrance(BrowserEntranceState::Closed);
+        $this->turns();
+        $report = $this->report();
+        self::assertSame(['complete', ['pinned']], [$report->status, array_column($report->withdrawn, 'agentType')]);
+    }
+
+    /** While the write of an address is not acknowledged, no move names that address yet. */
+    public function testAPassNamesTheAddressWhoseWriteItAwaits(): void
+    {
+        $seen = [];
+        $this->onWrite = function (PeerNodeDrainDTO $request, Closure $answer) use (&$seen): void {
+            if ($request->entry?->state === NodeDrainEntry::MOVING) {
+                $seen[] = $this->drainStage();
+            }
+            $answer();
+        };
+        $this->ordered();
+        self::assertSame([['recording', 'plain']], $seen);
+    }
+
+    /** @return array{string, ?string} Stage of the only pass and the address it is busy with */
+    private function drainStage(): array
+    {
+        $row = $this->drainRow();
+        return [$row['stage'], $row['agentId']];
+    }
+
+    /** @return array<string, mixed> The only pass in the leader's inspection */
+    private function drainRow(): array
+    {
+        $passes = Hilos::$cluster->inspect()['drainPasses']['passes'];
+        self::assertCount(1, $passes);
+        return $passes[0];
+    }
+
+    /** @return NodeDrainReport Partial drain of a whose only agent finds the single slot of b and of c taken */
+    private function fillDestinations(): NodeDrainReport
+    {
+        $this->mesh->capabilities['b'] = $this->mesh->capabilities['c'] = ['slots=1'];
+        $this->topics->hosted('b', new HostedAgentsPicture([$this->running('owner', 1)], null));
+        $this->topics->hosted('c', new HostedAgentsPicture([$this->running('busy', 2)], null));
+        $this->local('plain');
+        $this->block();
+        $this->begin();
+        $this->turns();
+        $report = $this->report();
+        self::assertSame(['partial', 'no_destination'], [$report->status, $report->remaining[0]->reason]);
+        return $report;
     }
 
     private function waitForDestination(): NodeDrainReport

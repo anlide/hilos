@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Hilos\Cluster\Placement;
 
+use Hilos\Cluster\BrowserEntranceState;
 use Hilos\Cluster\Exception\ClusterException;
 use Hilos\Constants\AgentConstants;
 use Hilos\Core\Agent\AgentRegistry;
@@ -112,10 +113,14 @@ final class NodeDrainState
      * @param string $start Requested source process start
      * @param int $revision Requested placement mode revision
      * @param bool $sourceIsLeader Whether the source currently hosts the leader duties
+     * @param ?BrowserEntranceState $browserEntrance State this node names for its browser entrance, null for none
+     * @param ?int $browsers Browser connections this node still holds, null without an entrance state
      * @return NodeDrainReport Point-in-time report
      */
-    public function read(string $nodeId, string $start, int $revision, bool $sourceIsLeader): NodeDrainReport
-    {
+    public function read(
+        string $nodeId, string $start, int $revision, bool $sourceIsLeader,
+        ?BrowserEntranceState $browserEntrance = null, ?int $browsers = null,
+    ): NodeDrainReport {
         if ($nodeId !== $this->nodeId) {
             return NodeDrainReport::unknown($nodeId);
         }
@@ -125,9 +130,9 @@ final class NodeDrainState
 
         $snapshot = new NodeDrainSnapshot();
         $snapshot->append($this->entries);
-        // The record keeps no word about the browser entrance: the leader adds it from the membership.
+        // The record keeps no word about the browser entrance: the caller adds it from the membership.
         return $snapshot->report($nodeId, $start, $this->mode, $this->version, $this->status,
-            $this->nodeDuties, $sourceIsLeader ? $this->leaderDuties : [], null, null);
+            $this->nodeDuties, $sourceIsLeader ? $this->leaderDuties : [], $browserEntrance, $browsers);
     }
 
     /**

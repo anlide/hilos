@@ -16,6 +16,10 @@ final class NodeDrainPass
     public ?Generator $reading = null;
     public ?int $cursor = 0;
     public bool $retryRead = true;
+
+    /** Whether the addresses of this pass are all known. Set by the walk itself: asking the inventory would start it. */
+    public bool $collected = false;
+
     public ?PeerNodeDrainDTO $unconfirmed = null;
     public bool $awaitChange = false;
 

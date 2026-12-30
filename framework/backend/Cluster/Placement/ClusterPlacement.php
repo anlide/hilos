@@ -1149,6 +1149,37 @@ final class ClusterPlacement implements WorkerPlacement
     }
 
     /**
+     * Reads current placement refusals for a drain address from the online candidates left after excluding
+     * the source and the already tried nodes supplied by its pass (HIL-2785).
+     *
+     * The ordinary placement gate measures current eligibility. The last failed attempt stays recorded as it was.
+     *
+     * @param NodeDrainEntry $entry Address still running on its source
+     * @param array<string, true> $excluded Nodes tried before a confirmed return
+     * @return ?list<PlacementRefusal> Refusals by node id, one `no_online_nodes` refusal when no candidate remains,
+     *     an empty list when at least one candidate passes the checks, or null when the refusals cannot be computed
+     */
+    public function drainDestinationRefusals(NodeDrainEntry $entry, array $excluded): ?array
+    {
+        if ($entry->nodeId === null) {
+            return null;
+        }
+
+        try {
+            return $this->collectPlacementRefusals(
+                $entry->agentType,
+                $entry->agentIndex,
+                $this->executor->requiredCapabilities($entry->agentType, $entry->agentIndex),
+                $this->placementCost($entry->agentType, $entry->agentIndex),
+                $entry->nodeId,
+                $excluded,
+            );
+        } catch (LogicException|HilosException) {
+            return null;
+        }
+    }
+
+    /**
      * @param NodeDrainEntry $entry Source order whose first destination is being chosen
      * @param array<string, true> $excluded Nodes tried before a confirmed return
      * @return ?DrainPlacementSearch Bounded selection for the built-in policy
@@ -1684,6 +1715,59 @@ final class ClusterPlacement implements WorkerPlacement
         }
 
         $snapshots = $this->lastPlacementRefusals;
+        ksort($snapshots, SORT_STRING);
+
+        return array_values($snapshots);
+    }
+
+    /**
+     * Returns the placed agents this node itself holds, for inspection (HIL-2785).
+     *
+     * An agent whose slot the executor has already given up stays listed as stopping, under its last
+     * published record, until the hosted fact is withdrawn.
+     *
+     * @return list<HostedAgentSnapshot> Snapshots ordered by agent id
+     */
+    public function hostedAgents(): array
+    {
+        $snapshots = [];
+        foreach ($this->hostedFacts as $agentId => $fact) {
+            $snapshots[$agentId] = new HostedAgentSnapshot($fact->record, true);
+        }
+        foreach ($this->hosted as $agentId => $record) {
+            $snapshots[$agentId] = new HostedAgentSnapshot(
+                $record, $this->hasPendingLocalStop($agentId) || isset($this->hostedStops[$agentId]),
+            );
+        }
+        ksort($snapshots, SORT_STRING);
+
+        return array_values($snapshots);
+    }
+
+    /**
+     * Returns the moves to another node that have not ended yet, for inspection (HIL-2785).
+     *
+     * Whoever asked for it: a node drain, a restart elsewhere, or a placement that names another node,
+     * the last one only until its old copy is stopped.
+     *
+     * @return ?list<PlacementMoveSnapshot> Snapshots ordered by agent id, or null on a node that does not lead
+     */
+    public function pendingMoves(): ?array
+    {
+        if (!$this->isLeader) {
+            return null;
+        }
+
+        $snapshots = [];
+        foreach ($this->restartsElsewhere as $agentId => $move) {
+            $address = AgentId::fromId($agentId);
+            $snapshots[$agentId] = new PlacementMoveSnapshot($address->type, $address->index, $move['host'], $move['target'], match (true) {
+                $move['returning'] !== null => PlacementMoveStage::Returning,
+                !$move['placing'] => PlacementMoveStage::Stopping,
+                $move['assignment'] === null => PlacementMoveStage::Choosing,
+                default => PlacementMoveStage::Starting,
+            }, $move['returning']);
+        }
         ksort($snapshots, SORT_STRING);
 
         return array_values($snapshots);
@@ -9973,13 +10057,8 @@ final class ClusterPlacement implements WorkerPlacement
     }
 
     /**
-     * Collects why no online node takes an agent: each node's first failed gate, on the same nodes
-     * and at the same cost {@see pickBestNode()} judged (HIL-447).
-     *
-     * One refusal per node, by node id, from the one gate the policy applies
-     * ({@see PlacementCandidate::refusal()}). With no online node to judge the answer is the
-     * refusal that names none. When some node DOES clear the gate, the policy turned it down by a
-     * rule of its own, and the answer is empty rather than a capacity refusal invented for it.
+     * Reads the current placement checks for online candidates after the caller's exclusions (HIL-447).
+     * If every remaining candidate fails, collects the first failed check for each candidate.
      *
      * @param string $agentType Agent type being placed
      * @param ?string $agentIndex Agent index, or null for a singleton agent
@@ -9987,7 +10066,8 @@ final class ClusterPlacement implements WorkerPlacement
      * @param ResourceProfile $cost Resource cost of the agent
      * @param string $excludeNodeId Node id to skip: the lost host or the source of a planned move, or '' to exclude none
      * @param array<string, true> $excluded Nodes tried before a drain retry
-     * @return list<PlacementRefusal> Refusals ordered by node id; empty when the policy declined a node that fits
+     * @return list<PlacementRefusal> Refusals by node id, one `no_online_nodes` refusal when no candidate remains,
+     *     or an empty list when at least one remaining candidate passes the checks
      * @throws AgentDaemonCreationFailedException When a live placement's daemon cannot be built to read its cost
      * @throws HilosException Whatever the project's agent-daemon factory raises
      * @throws LogicException When an agent already placed declares a negative cost or the reserved slot

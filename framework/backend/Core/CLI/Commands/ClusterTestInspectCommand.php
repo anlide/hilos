@@ -18,7 +18,8 @@ use JsonException;
  * and asserts on the machine-readable reply. It sends `test:cluster:inspect` over the
  * command channel; the daemon answers synchronously with that node's own view —
  * membership, its consensus verdicts (leader / term / role / quorum) and lifecycle
- * phase, and the leader-tracked placements. It only reads state; it never forces any.
+ * phase, local placements and the node's own drain record, and the leader's tracked
+ * placements, unfinished moves and current drain passes when available. The request is read-only.
  *
  * Database-free by contract: it talks to nothing but the local command socket, which is
  * what lets the harness inspect a network-partitioned node from inside its own container —
@@ -62,6 +63,17 @@ Description:
   and the leader-tracked agent placements. Read-only; it forces no state. Refuses
   on a production-like environment. Used by the multi-node test harness to assert
   on each node deterministically.
+  Each node row carries its placement mode and browser entrance, hostedAgents
+  lists the placed agents this node holds, and drain is this node's own drain
+  record. The leader reports its unfinished moves in moves and the passes it
+  currently holds in drainPasses. The source's own drain is the record of
+  completion.
+  A null hostedAgents, moves, drain or drainPasses means that the view is
+  unavailable. drainPasses is also null on a leader without quorum. Empty lists
+  in hostedAgents and moves report known absence, as does drainPasses.passes
+  when the leader currently holds no passes. Inside rows, null can report no
+  agent, no reason, no index or no browser entrance. When refusals is null in a
+  noDestination row, the current refusals could not be computed.
 
 Usage:
   php cli.php test:cluster:inspect
