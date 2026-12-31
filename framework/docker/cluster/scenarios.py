@@ -1311,15 +1311,86 @@ def scenario_4_slave_kill_failover():
 
 
 def scenario_5_leader_kill_reelection():
-    views = wait_until(fleet_started, CONVERGE_TIMEOUT, "the fleet is placed before the leader dies")
+    def voter_views_ready(views):
+        leader = leaders(views)[0]
+        for node in ALL_NODES:
+            view = views.get(node)
+            # Inspect publishes both fields as null while the record is unavailable.
+            if not view or all(field in view and view[field] is None for field in ("voterSet", "quorumSize")):
+                return False
+            if node in SLAVES and view.get("leaderId") != leader:
+                return False
+        return True
+
+    def voter_snapshot(node, view):
+        """Check the initial VoterSetRecord and its VoterPairs as serialized by inspect."""
+        record = view.get("voterSet")
+        assert isinstance(record, dict), f"{node} voterSet must be a record, got {record!r}"
+        fields = {"number", "changeId", "term", "voters"}
+        assert record.keys() == fields, (
+            f"{node} voterSet fields: missing {sorted(fields - record.keys())}, "
+            f"unexpected {sorted(record.keys() - fields)}"
+        )
+        number, term = record["number"], record["term"]
+        assert type(number) is int and number == 1, f"{node} voterSet.number must be integer 1, got {number!r}"
+        assert record["changeId"] is None, f"{node} voterSet.changeId must be null, got {record['changeId']!r}"
+        assert type(term) is int and term >= 0, f"{node} voterSet.term must be a nonnegative integer, got {term!r}"
+        voters = record["voters"]
+        assert isinstance(voters, list) and voters, f"{node} voterSet.voters must be a nonempty list, got {voters!r}"
+
+        pairs = []
+        file_ids = set()
+        for index, voter in enumerate(voters):
+            pair = f"{node} voterSet.voters[{index}]"
+            assert isinstance(voter, dict), f"{pair} must be a voter pair, got {voter!r}"
+            node_id, file_id = voter.get("nodeId"), voter.get("fileId")
+            assert isinstance(node_id, str) and node_id, f"{pair}.nodeId must be a nonempty string, got {node_id!r}"
+            assert isinstance(file_id, str) and re.fullmatch(r"[0-9a-f]{32}", file_id), \
+                f"{pair}.fileId must be 32 lowercase hex characters, got {file_id!r}"
+            assert len(voter) == 2, f"{pair} has unexpected fields: {sorted(voter.keys() - {'nodeId', 'fileId'})}"
+            assert not pairs or pairs[-1][0] < node_id, f"{pair}.nodeId must be unique and ascending, got {node_id!r}"
+            assert file_id not in file_ids, f"{pair}.fileId is repeated: {file_id!r}"
+            pairs.append((node_id, file_id))
+            file_ids.add(file_id)
+
+        quorum = view.get("quorumSize")
+        majority = len(pairs) // 2 + 1
+        assert type(quorum) is int and quorum == majority, \
+            f"{node} quorumSize must be integer {majority} for {len(pairs)} voters, got {quorum!r}"
+        return number, tuple(pairs), quorum
+
+    def voter_snapshots(views):
+        return {node: voter_snapshot(node, views[node]) for node in ALL_NODES}
+
+    def assert_voter_views(views, snapshots, expected):
+        for node, actual in snapshots.items():
+            assert actual == expected, f"{node} reports voter record {actual!r}, expected {expected!r}"
+            if node in SLAVES:
+                view = views[node]
+                assert view["hasVote"] is False and view["hasQuorum"] is False, \
+                    f"{node} reports local voting or quorum on a worker"
+
+    views = wait_until(lambda v: fleet_started(v) and voter_views_ready(v), CONVERGE_TIMEOUT,
+                       "the fleet is placed and all nodes report voter records before the leader dies")
     carriers = sorted({row["nodeId"] for row in worker_placements(views).values()} & set(SLAVES))
     old_leader = leaders(views)[0]
+    snapshots = voter_snapshots(views)
+    saved = snapshots[old_leader]
+    number, pairs, quorum = saved
+    assert [node for node, _ in pairs] == sorted(MASTERS), \
+        f"{old_leader} voterSet.voters must name masters {sorted(MASTERS)!r}, got {pairs!r}"
+    assert_voter_views(views, snapshots, saved)
+    old_pair = (old_leader, dict(pairs)[old_leader])
+    print(f"    before kill: all nodes report voter record #{number}, quorum {quorum}, pairs {pairs!r}")
+
     surviving_masters = [n for n in MASTERS if n != old_leader]
     offsets = {n: node_log_size(n) for n in surviving_masters}
     print(f"    killing leader {old_leader}; expecting a new leader among the survivors")
-    ctl("kill", old_leader)
     survivors = [n for n in ALL_NODES if n != old_leader]
+    failed = True
     try:
+        ctl("kill", old_leader)
+
         def new_leader_elected(v):
             ls = [n for n in MASTERS if n != old_leader and is_leader(v.get(n))]
             return len(ls) == 1 and v[ls[0]].get("hasQuorum") is True
@@ -1363,12 +1434,31 @@ def scenario_5_leader_kill_reelection():
 
         assert fleet_started(views), "the inherited fleet no longer has every member started"
         assert_table_names_running_nodes(views)
-        return (f"re-elected {new_leader} after {old_leader} died; "
-                f"its log carries the candidacy, the term and the winning vote, and the fleet "
-                f"it inherited kept running past its slaves' fence window")
+        failed = False
     finally:
-        ctl("start", old_leader)
-        wait_converge(ALL_NODES)
+        try:
+            ctl("start", old_leader)
+            if failed:
+                wait_converge(ALL_NODES)
+            else:
+                mesh_ready = converged(ALL_NODES)
+                returned = wait_until(lambda v: mesh_ready(v) and voter_views_ready(v), CONVERGE_TIMEOUT,
+                                      "the full mesh converges and all nodes report voter records after return")
+        except Exception as error:
+            if not failed:
+                raise
+            print(f"    recovery after scenario 5 failure: {error}", flush=True)
+
+    snapshots = voter_snapshots(returned)
+    restored = returned[old_leader]
+    assert old_pair in snapshots[old_leader][1], f"{old_leader} lost its original voter pair {old_pair!r}"
+    assert restored["hasVote"] is True, f"{old_leader} does not hold a vote with its saved file"
+    assert_voter_views(returned, snapshots, saved)
+    print(f"    after return: all nodes still report voter record #{number} and quorum {quorum}; "
+          f"{old_leader} can vote with file {old_pair[1]}")
+    return (f"re-elected {new_leader} after {old_leader} died; "
+            f"its log carries the candidacy, the term and the winning vote, and the fleet "
+            f"it inherited kept running past its slaves' fence window")
 
 
 def assert_reelection_logged(new_leader, term, surviving_masters, offsets):

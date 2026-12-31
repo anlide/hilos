@@ -4,12 +4,12 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Unit;
 
+use Hilos\Tests\Unit\Cluster\Peer\PeerTestVoting;
 use Hilos\Core\Agent\Daemon\AgentStartSink;
 use Closure;
 use Hilos\API\Router\HttpRouter;
 use Hilos\Cluster\ClusterContext;
 use Hilos\Cluster\Consensus\ClusterConsensusConfig;
-use Hilos\Cluster\Consensus\ClusterCoordinator;
 use Hilos\Cluster\Consensus\ConsensusMesh;
 use Hilos\Cluster\NodeIdentity;
 use Hilos\Cluster\NodeRole;
@@ -353,8 +353,9 @@ final class DaemonManagerReportFramesNativeTest extends TestCase
         $rule->resumeSchedule('native-check');
         self::assertFalse($this->get('cronFrameDirty'));
         $mesh = $this->createStub(ConsensusMesh::class);
-        $mesh->method('onlineMasterIds')->willReturn(['a', 'b', 'c']);
-        $coordinator = new ClusterCoordinator(
+        $mesh->method('liveMasterFileId')->willReturnCallback(static fn (string $nodeId): ?string =>
+            in_array($nodeId, ['a', 'b', 'c'], true) ? PeerTestVoting::fileId($nodeId) : null);
+        $coordinator = PeerTestVoting::coordinator(
             new ClusterConsensusConfig('a', ['a', 'b', 'c'], 2, 1000, 1000, 100), $mesh, $this->manager,
         );
         $cluster = new ClusterContext();
@@ -368,7 +369,7 @@ final class DaemonManagerReportFramesNativeTest extends TestCase
         self::assertNull($this->data(6)->idleReason);
         $before = count($this->workers->delivered);
         $coordinator->onRequestVote(new PeerRequestVoteDTO(2, 'b'));
-        self::assertTrue($this->manager->leaderDuringLoss);
+        self::assertFalse($this->manager->leaderDuringLoss);
         self::assertFalse($coordinator->amLeader());
         self::assertCount($before, $this->workers->delivered, 'The role observer never dispatches report business');
         $this->invoke('reconcileReportFrameSources');
@@ -786,7 +787,7 @@ final class DaemonManagerReportFramesNativeTest extends TestCase
 /** No worker processes: the real manager still owns membership and report delivery. */
 final class ReportFramesNativeManager extends DaemonManager
 {
-    public bool $leaderDuringLoss = false;
+    public ?bool $leaderDuringLoss = null;
 
     /**
      * @param string $name Project rule name

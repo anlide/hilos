@@ -10,10 +10,7 @@ use Hilos\Cluster\ClusterNode;
 use Hilos\Cluster\NodeIdentity;
 use Hilos\Cluster\NodeRole;
 use Hilos\Cluster\Peer\DTO\PeerNodeEntry;
-use Hilos\Cluster\Peer\DTO\PeerTopicSnapshotDTO;
 use Hilos\Cluster\Peer\PeerAddress;
-use Hilos\Cluster\Peer\Topic\MembershipPicture;
-use Hilos\Cluster\Peer\Topic\PeerTopicName;
 use Hilos\Cluster\Peer\Topic\MembershipPlacement;
 use Hilos\Cluster\Placement\NodePlacementMode;
 use Hilos\Cluster\Placement\NodePlacementModeState;
@@ -210,8 +207,8 @@ final class DaemonManagerClusterNodesTest extends TestCase
 
                 $server = $network->server(self::SELF);
                 $link = array_values($server->getClients())[0];
-                $server->onTopicSnapshotReceived($link, PeerTestMembership::snapshot());
-                $server->onTopicChangeReceived($link, PeerTestMembership::change(2, new MembershipPlacement(NodePlacementMode::Blocked, 1)));
+                $server->onTopicSnapshotReceived($link, PeerTestMembership::snapshot(master: self::PEER, version: 3));
+                $server->onTopicChangeReceived($link, PeerTestMembership::change(4, new MembershipPlacement(NodePlacementMode::Blocked, 1)));
                 $this->assertSame('open', $row->placementMode, 'The row waits for the publication pass');
                 $this->runMasterIteration($manager);
 
@@ -228,7 +225,7 @@ final class DaemonManagerClusterNodesTest extends TestCase
                 ], $frames[0]->row);
 
                 // The copy missed a version, and the lost change may have been the mode.
-                $server->onTopicChangeReceived($link, PeerTestMembership::change(4, new MembershipPlacement(NodePlacementMode::Open, 2)));
+                $server->onTopicChangeReceived($link, PeerTestMembership::change(6, new MembershipPlacement(NodePlacementMode::Open, 2)));
                 $this->runMasterIteration($manager);
 
                 $this->assertSame('blocked', $row->placementMode);
@@ -301,7 +298,7 @@ final class DaemonManagerClusterNodesTest extends TestCase
                 $server->onTopicSnapshotReceived($link, PeerTestMembership::snapshot([
                     PeerNodeEntry::fromIdentity($introduced),
                     PeerNodeEntry::fromIdentity($other),
-                ]));
+                ], master: self::PEER, version: 3));
 
                 $this->assertNull(Hilos::$rt->hilosClusterNodes[$introduced->nodeId]);
                 $this->assertNull(Hilos::$rt->hilosClusterNodes[$other->nodeId]);
@@ -317,7 +314,7 @@ final class DaemonManagerClusterNodesTest extends TestCase
 
                 $this->recordingRouter()->rtFrames = [];
                 $renamed = NodeIdentity::of($introduced->nodeId, 'Renamed offline node', $introduced->role, $introduced->capabilities);
-                $server->onTopicChangeReceived($link, PeerTestMembership::change(2, PeerNodeEntry::fromIdentity($renamed)));
+                $server->onTopicChangeReceived($link, PeerTestMembership::change(4, PeerNodeEntry::fromIdentity($renamed)));
                 $run->invoke($manager, microtime(true));
 
                 $this->assertSame($row, Hilos::$rt->hilosClusterNodes[$introduced->nodeId]);
@@ -347,15 +344,11 @@ final class DaemonManagerClusterNodesTest extends TestCase
                     $this->assertNull(Hilos::$rt->hilosClusterNodes[$afterJoin->nodeId]);
                 };
 
-                $server->onTopicSnapshotReceived($link, new PeerTopicSnapshotDTO(
-                    PeerTopicName::Membership,
-                    3,
-                    new MembershipPicture([
-                        PeerNodeEntry::fromIdentity($beforeJoin),
-                        PeerNodeEntry::fromIdentity($updatedPeer),
-                        PeerNodeEntry::fromIdentity($afterJoin),
-                    ], null, null, PeerTestMembership::open()),
-                ));
+                $server->onTopicSnapshotReceived($link, PeerTestMembership::snapshot([
+                    PeerNodeEntry::fromIdentity($beforeJoin),
+                    PeerNodeEntry::fromIdentity($updatedPeer),
+                    PeerNodeEntry::fromIdentity($afterJoin),
+                ], master: self::PEER, version: 5));
 
                 $this->assertNotNull($rowAtJoin, 'The live record update called the join hook');
                 $this->assertSame($afterJoin->name, Hilos::$cluster->registry()->node($afterJoin->nodeId)?->name);

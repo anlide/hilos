@@ -6,9 +6,12 @@ namespace Hilos\Core\Daemon\Module;
 
 use Hilos\Utils\Helpers\UtcMoment;
 use Closure;
+use Hilos\Cluster\Consensus\ClusterConsensusConfig;
+use Hilos\Cluster\Consensus\LocalVoterSet;
 use Hilos\Cluster\Exception\ClusterConfigurationException;
 use Hilos\Cluster\Exception\ClusterDisabledException;
 use Hilos\Cluster\Exception\NodePlacementModeUnreadableException;
+use Hilos\Cluster\NodeRole;
 use Hilos\Cluster\Peer\PeerAddress;
 use Hilos\Cluster\Peer\PeerMarkers;
 use Hilos\Cluster\Peer\PeerServer;
@@ -27,6 +30,7 @@ use Hilos\HilosException;
 use Hilos\Environment\Exception\EnvInvalidValueException;
 use Hilos\Fs\ClusterDirectoryMarker;
 use Hilos\Fs\Exception\DirectoryCreateException;
+use Hilos\Fs\Exception\FileMoveException;
 use Hilos\Fs\Exception\FileReadException;
 use Hilos\Fs\Exception\FileWriteException;
 use Hilos\Hilos;
@@ -50,8 +54,9 @@ final class PeerModule implements DaemonModule
      * @param ?Closure(): PeerMarkers $localMarkers Reads this node's markers; the database marker, the marker of
      *     every cluster directory, the admin view mode variable, the project time zone and, with I18N, the default
      *     language variable when null - a unit test without a database hands its own
+     * @param ?Closure(): LocalVoterSet $restoreVoterSet Boot preparation with substituted operations for tests
      */
-    public function __construct(?Closure $localMarkers = null)
+    public function __construct(?Closure $localMarkers = null, private readonly ?Closure $restoreVoterSet = null)
     {
         $this->localMarkers = $localMarkers ?? self::localMarkers(...);
     }
@@ -69,24 +74,25 @@ final class PeerModule implements DaemonModule
      * Builds the peer transport server from the CLUSTER_* env and registers it.
      *
      * The node's TLS files are checked first ({@see ClusterTlsConfig::fromEnv()}), then the node
-     * reads the placement mode it was left with ({@see NodePlacementModeStore}), and then
+     * reads the placement mode it was left with ({@see NodePlacementModeStore}). A cluster master
+     * also prepares its local voter state ({@see LocalVoterSet::restore()}) before reading
      * the markers it names to its peers on every handshake - the database marker
      * ({@see DatabaseMarker}), the marker of every cluster directory of `$fs`
      * ({@see ClusterDirectoryMarker}), each written here by the first node to start, and the
      * admin view mode variable, the project time zone, plus the default language variable when the project declares
      * I18N.
-     * Those reads are the one database and file access of the master
-     * outside its loop that the peer channel needs: a one-time bootstrap read before
-     * {@see DaemonManager::run()}, which the rule against heavy work in the master allows
-     * (docs/agents/antipatterns/heavy-work-in-master.md, *Exceptions*), as it allows the
-     * anonymization gate's schema read and the admin view mode latch. The handshake itself
-     * touches neither the database nor the disk: the placement mode and the markers live in memory
-     * from here on.
+     * The markers and restored placement mode are in memory before the peer listener opens.
+     * The handshake compares the markers in memory. After an initial or resumed direct link
+     * becomes the current writer, the master reconciles its voter set before completing link
+     * registration. When reconciliation requires a new snapshot, the master durably publishes
+     * its own voter file under the synchronous write exception in
+     * docs/agents/antipatterns/heavy-work-in-master.md, *Exceptions*. A failed publication
+     * closes consensus participation and requests node shutdown with an error.
      *
      * @param DaemonManager $daemon Daemon to register the peer server on
      * @param DaemonContext $context Resolved path context (unused; peer wiring is env-driven)
      * @throws HilosException When the daemon cannot register its server
-     * @throws RandomException When upload server registration cannot mint its master ledger incarnation
+     * @throws RandomException When a master cannot mint its file identity or upload ledger incarnation
      * @throws ClusterDisabledException When cluster mode is disabled
      * @throws ClusterConfigurationException When enabled but node config or its TLS files are missing or invalid
      * @throws NodePlacementModeUnreadableException When a placement mode was left on disk and cannot be understood
@@ -95,26 +101,34 @@ final class PeerModule implements DaemonModule
      * @throws EnvInvalidValueException When I18N is declared and the default language code is absent or unknown
      * @throws DatabaseException When the database marker cannot be read or written
      * @throws DirectoryCreateException When a cluster directory is absent and cannot be created
-     * @throws FileReadException When a cluster directory's marker cannot be read, or is a file this build does not write
-     * @throws FileWriteException When a cluster directory's marker is absent and cannot be written
+     * @throws FileReadException When a directory marker or local voter snapshot cannot be read or understood
+     * @throws FileWriteException When a directory marker or the recovered voter snapshot cannot be written
+     * @throws FileMoveException When the recovered voter snapshot cannot be replaced
      * @throws InvalidArgumentException When the markers read name a kind without the place it was read from
      */
     public function register(DaemonManager $daemon, DaemonContext $context): void
     {
         // Checked before the peer port opens: a node whose files cannot carry the channel does
         // not start, and says why.
-        $tls = ClusterTlsConfig::fromEnv(Hilos::$cluster->identity());
+        $identity = Hilos::$cluster->identity();
+        $tls = ClusterTlsConfig::fromEnv($identity);
         self::restorePlacementMode();
+        $voterSet = $identity->role === NodeRole::Master
+            ? ($this->restoreVoterSet ?? LocalVoterSet::restore(...))()
+            : null;
 
         $peerServer = new PeerServer(
             Hilos::$env[EnvConstants::CLUSTER_PEER_HOST]->string(),
             Hilos::$env[EnvConstants::CLUSTER_PEER_PORT]->int(),
-            Hilos::$cluster->identity(),
+            $identity,
             PeerAddress::parseList(Hilos::$env[EnvConstants::CLUSTER_SEEDS]->string()),
             $tls,
             ($this->localMarkers)(),
             Hilos::$cluster->connectionPolicy(),
             $daemon,
+            localVoterSet: $voterSet,
+            stopAfterVoterSetFailure: $daemon->requestVoterSetFailureStop(...),
+            initialVoters: $voterSet === null ? [] : ClusterConsensusConfig::initialVoters(),
         );
         $daemon->registerServer($peerServer);
     }

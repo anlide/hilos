@@ -94,6 +94,7 @@ final class ScriptedPeerNetwork
      * @param ?string $logFile File receiving this node's logger output during its turns
      * @param ?string $stateDirectory Directory of this node's daemon log, kept across its restarts
      * @param ?PeerMarkers $markers Markers of this node, kept across its restarts, or null for the ones the test mesh shares
+     * @param ?list<string> $initialVoters Use the real voter file and this list for a master, or the synthetic voting fixture when null
      */
     public function addNode(
         string $nodeId,
@@ -108,13 +109,14 @@ final class ScriptedPeerNetwork
         ?string $logFile = null,
         ?string $stateDirectory = null,
         ?PeerMarkers $markers = null,
+        ?array $initialVoters = null,
     ): void {
         if (isset($this->nodes[$nodeId])) {
             throw new InvalidArgumentException("Node '{$nodeId}' already exists");
         }
         $this->nodes[$nodeId] = new ScriptedPeerNode(
             $nodeId, $role, $capabilities, $router, $rt, $requestNowMs, $rtSnapshotNow, $resendWindowBytes, $startupSettings, $logFile,
-            $stateDirectory, $markers,
+            $stateDirectory, $markers, $initialVoters,
         );
     }
 
@@ -192,7 +194,7 @@ final class ScriptedPeerNetwork
         $replacement = new ScriptedPeerNode(
             $nodeId, $old->role, $capabilities ?? $old->capabilities, null, $rt, $requestNowMs,
             resendWindowBytes: $old->resendWindowBytes, startupSettings: $old->startupSettings, logFile: $old->logFile,
-            stateDirectory: $old->stateDirectory, markers: $markers ?? $old->markers,
+            stateDirectory: $old->stateDirectory, markers: $markers ?? $old->markers, initialVoters: $old->initialVoters,
         );
         try {
             $old->within($silently ? $old->vanish(...) : $old->disconnect(...));

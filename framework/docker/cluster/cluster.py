@@ -150,7 +150,7 @@ def run_scenarios(stand, args, prog):
     # empty database: the nodes starting together roll the schema out once (HIL-1228).
     code = control.down(stand, volumes=True)
     if code == 0:
-        code = control.reset_test_placement(stand)
+        code = control.reset_test_cluster_state(stand)
     if code == 0:
         code = control.up(stand, prog)
     if code != 0:

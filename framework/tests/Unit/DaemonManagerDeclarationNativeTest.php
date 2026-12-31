@@ -4,13 +4,13 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Unit;
 
+use Hilos\Tests\Unit\Cluster\Peer\PeerTestVoting;
 use Hilos\Tests\Unit\Cluster\Placement\PlacementTopicsFixture;
 use Hilos\Cluster\Peer\Topic\HostedAgentsPicture;
 use Hilos\Core\Agent\Daemon\AgentStartSink;
 use Closure;
 use Hilos\Cluster\ClusterContext;
 use Hilos\Cluster\Consensus\ClusterConsensusConfig;
-use Hilos\Cluster\Consensus\ClusterCoordinator;
 use Hilos\Cluster\Consensus\ConsensusMesh;
 use Hilos\Cluster\Peer\DTO\PeerTopicSnapshotDTO;
 use Hilos\Cluster\Peer\DTO\PeerTopicChangeDTO;
@@ -501,11 +501,12 @@ final class DaemonManagerDeclarationNativeTest extends TestCase
         self::assertSame([['library', null]], $this->server->attempts);
     }
 
-    public function testLostRoleBeforeCoordinatorSwapCannotRunAnActivatedRetry(): void
+    public function testLeadershipLossCancelsAnActivatedRetry(): void
     {
         $mesh = $this->createMock(ConsensusMesh::class);
-        $mesh->method('onlineMasterIds')->willReturn(['leader', 'peer', 'third']);
-        $coordinator = new ClusterCoordinator(
+        $mesh->method('liveMasterFileId')->willReturnCallback(static fn (string $nodeId): ?string =>
+            in_array($nodeId, ['leader', 'peer', 'third'], true) ? PeerTestVoting::fileId($nodeId) : null);
+        $coordinator = PeerTestVoting::coordinator(
             new ClusterConsensusConfig('leader', ['leader', 'peer', 'third'], 2, 1000, 1000, 100), $mesh, $this->manager,
         );
         Hilos::$cluster = new ClusterContext();
@@ -519,7 +520,7 @@ final class DaemonManagerDeclarationNativeTest extends TestCase
         $this->attach();
         $this->loop->runOnce();
         $this->native(fn() => $coordinator->onRequestVote(new PeerRequestVoteDTO(2, 'peer')));
-        self::assertTrue($this->manager->leaderDuringLoss);
+        self::assertFalse($this->manager->leaderDuringLoss);
         $this->guard();
         self::assertFalse($coordinator->amLeader());
         self::assertSame([['library', null]], $this->server->attempts);

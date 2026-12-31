@@ -49,6 +49,7 @@ use Hilos\Cluster\Peer\Topic\FreezeTarget;
 use Hilos\Cluster\Peer\Topic\MembershipLeadershipClaim;
 use Hilos\Cluster\Peer\Topic\PeerTopicName;
 use Hilos\Cluster\Peer\Topic\MembershipLeaving;
+use Hilos\Cluster\Peer\Topic\MembershipVoting;
 use Hilos\Cluster\Peer\Topic\MembershipTopic;
 use Hilos\Cluster\Peer\Topic\PeerTopicCopy;
 use Hilos\Cluster\Placement\ClusterPlacement;
@@ -117,6 +118,11 @@ final class PeerMembershipTopicTest extends TestCase
         $pipe = $this->network->link('a', 'b');
         $this->network->run();
         foreach (['a' => 'b', 'b' => 'a'] as $owner => $receiver) {
+            $server = $this->network->server($receiver);
+            $held = $this->session($receiver, $owner);
+            $voting = PeerTestVoting::forRole($owner);
+            self::assertEquals($voting, $server->peerHandshakeVoting($held));
+            self::assertEquals($voting, $server->peerMembershipVoting($held));
             $numbered = array_filter($pipe->deliveredFrames($owner), static fn (string $line): bool =>
                 isset(json_decode($line, true, flags: JSON_THROW_ON_ERROR)[PeerSessionWire::FIELD_SEQUENCE]));
             $frames = array_map(PeerFreezeWireFixture::frame(...), array_values($numbered));
@@ -140,11 +146,17 @@ final class PeerMembershipTopicTest extends TestCase
         $generation = $this->session('b', 'a');
         $this->network->within('b', static fn () => $generation->session->end(PeerSessionEndReason::PeerEnded));
         self::assertFalse($copy->fresh);
+        $server = $this->network->server('b');
+        self::assertNull($server->peerHandshakeVoting($generation));
+        self::assertNull($server->peerMembershipVoting($generation));
         $this->network->run();
         $next = $this->network->link('a', 'b');
         $this->network->run();
         self::assertNotSame($generation, $this->session('b', 'a'));
         self::assertSame($generation->remoteStart, $this->session('b', 'a')->remoteStart);
+        $server->onTopicChangeReceived($generation, PeerTestMembership::change(3, PeerTestVoting::forRole('a')));
+        self::assertNull($server->peerMembershipVoting($generation));
+        self::assertEquals(PeerTestVoting::forRole('a'), $server->peerMembershipVoting($this->session('b', 'a')));
         $frames = $this->topicFrames($next, 'a');
         self::assertCount(1, $frames);
         self::assertInstanceOf(PeerTopicSnapshotDTO::class, $frames[0]);
@@ -185,6 +197,8 @@ final class PeerMembershipTopicTest extends TestCase
         $first = $this->network->link('a', 'b');
         $this->network->run();
         $copy = $this->copy('b', 'a');
+        $held = $this->session('b', 'a');
+        $receiver = $this->network->server('b');
         $first->cut();
         $this->network->run();
         self::assertTrue($copy->fresh);
@@ -193,16 +207,21 @@ final class PeerMembershipTopicTest extends TestCase
             $server->publishLeadership(1, true);
             $server->publishFreezeIntent(new FreezeIntent(1, null, [], []));
             $server->publishLeadership(2, false);
+            $server->publishLocalVoting(conflict: true);
             $server->publishFreezeApplied(new FreezeApplied('released', ProtectedModeRuntime::PHASE_INACTIVE, false));
         });
         self::assertSame(2, $copy->version);
         $next = $this->network->link('a', 'b');
         $this->network->run();
         $frames = $this->topicFrames($next, 'a');
-        self::assertSame([3, 4], array_column($frames, 'version'));
+        self::assertSame([3, 4, 5], array_column($frames, 'version'));
         self::assertEquals(new MembershipLeadershipClaim(1, true), $frames[0]->change->value);
         self::assertEquals(new MembershipLeadershipClaim(2, false), $frames[1]->change->value);
-        self::assertSame(4, $copy->version);
+        self::assertSame(MembershipVoting::STATE_CONFLICT, $frames[2]->change->value->state);
+        self::assertSame($held, $this->session('b', 'a'));
+        self::assertEquals($frames[2]->change->value, $receiver->peerHandshakeVoting($held));
+        self::assertEquals($frames[2]->change->value, $receiver->peerMembershipVoting($held));
+        self::assertSame(5, $copy->version);
         self::assertEquals($frames[1]->change->value, $copy->picture->leadership);
         $freezeFrames = array_values(array_filter(array_map(PeerFreezeWireFixture::frame(...), $next->deliveredFrames('a')),
             static fn (PeerDTO $frame): bool => $frame instanceof PeerTopicChangeDTO && $frame->topic === PeerTopicName::Freeze));
@@ -279,16 +298,19 @@ final class PeerMembershipTopicTest extends TestCase
         self::assertSame(ConsensusRole::Follower, $coordinator->consensusRole());
         self::assertFalse($coordinator->hasQuorum());
         $frames = $this->topicFrames($surviving, 'a');
-        self::assertSame([2, 3, 4], array_column($frames, 'version'));
-        self::assertEquals(new MembershipLeadershipClaim(1, false), $frames[2]->change->value);
+        self::assertSame([2, 3, 4, 5], array_column($frames, 'version'));
+        self::assertInstanceOf(MembershipVoting::class, $frames[2]->change->value);
+        self::assertSame(MembershipVoting::STATE_ACTIVE, $frames[2]->change->value->state);
+        self::assertNull($frames[2]->change->value->record);
+        self::assertEquals(new MembershipLeadershipClaim(1, false), $frames[3]->change->value);
         self::assertTrue($this->copy('c', 'a')->fresh);
         self::assertNotContains(PeerRequestVoteDTO::MESSAGE_TYPE, array_map(
             static fn (string $line): string => PeerDTO::fromWire($line)->getType(), $surviving->deliveredFrames('a'),
         ));
     }
 
-    /** A synchronous session end withdraws the deciding vote during fan-out to two recipients. */
-    public function testLosingTheVotingSessionDuringVictoryPublishesTheLossBeforeAnyRebuild(): void
+    /** A synchronous session end withdraws the deciding vote as the first positive record is announced. */
+    public function testLosingTheVotingSessionDuringFirstRecordPublicationPreventsTheWin(): void
     {
         $this->network->addNode('s', NodeRole::Slave);
         $this->network->link('a', 'b');
@@ -297,7 +319,7 @@ final class PeerMembershipTopicTest extends TestCase
         $this->network->run();
         $observer = $this->createMock(LeadershipObserver::class);
         $observer->expects(self::never())->method('onBecameLeader');
-        $observer->expects(self::once())->method('onLostLeadership')->with(1);
+        $observer->expects(self::never())->method('onLostLeadership');
         $coordinator = $this->coordinator('a', ['a', 'b', 'c'], 2, $observer);
         $this->network->within('a', static function () use ($coordinator): void {
             $coordinator->tick(1000.0);
@@ -306,7 +328,7 @@ final class PeerMembershipTopicTest extends TestCase
         $this->network->run();
         $session = $this->session('a', 'b');
         $this->network->within('a', static function () use ($coordinator, $session): void {
-            // The voting peer ends its generation on the offer of the victory. The other peer stays connected.
+            // The voting peer ends its generation on the offer of the positive record. The other peer stays connected.
             self::assertTrue($session->session->attach($session->writer()->writeSessionEnvelope(...), $session->session->writtenThrough(),
                 static fn (PeerSession $sending) => $sending->end(PeerSessionEndReason::PeerEnded)));
             $coordinator->onVoteReply(new PeerVoteReplyDTO(1, true, 'b'));
@@ -314,10 +336,15 @@ final class PeerMembershipTopicTest extends TestCase
         $this->network->run();
         self::assertFalse($coordinator->amLeader());
         self::assertSame(PeerSessionEndReason::PeerEnded, $session->session->endReason());
-        $frames = array_slice($this->topicFrames($surviving, 'a'), -2);
-        self::assertSame([5, 6], array_column($frames, 'version'));
-        self::assertEquals(new MembershipLeadershipClaim(1, true), $frames[0]->change->value);
+        $frames = array_slice($this->topicFrames($surviving, 'a'), -3);
+        self::assertSame([4, 5, 6], array_column($frames, 'version'));
+        self::assertInstanceOf(MembershipVoting::class, $frames[0]->change->value);
+        self::assertSame(MembershipVoting::STATE_ACTIVE, $frames[0]->change->value->state);
+        self::assertNull($frames[0]->change->value->record);
         self::assertEquals(new MembershipLeadershipClaim(1, false), $frames[1]->change->value);
+        self::assertInstanceOf(MembershipVoting::class, $frames[2]->change->value);
+        self::assertSame(1, $frames[2]->change->value->record->term);
+        self::assertEquals(new MembershipLeadershipClaim(1, false), $this->copy('s', 'a')->picture->leadership);
         self::assertTrue($this->copy('s', 'a')->fresh);
     }
 
@@ -329,7 +356,7 @@ final class PeerMembershipTopicTest extends TestCase
     {
         $close = $failureSource === 'entropy' ? new RandomException('Entropy unavailable') : new PeerTransportException('Stream wake failed');
         $observer = $this->createMock(LeadershipObserver::class);
-        $observer->expects($failureSource === 'entropy' ? self::never() : self::once())->method('onBecameLeader')->with(1);
+        $observer->expects($failureSource === 'entropy' ? self::never() : self::once())->method('onBecameLeader')->with(2);
         [$coordinator, $surviving, $slave] = $this->campaignWithSlave($observer, $close);
         $server = $this->network->server('a');
         $writer = new PeerTransportException('Writer failed after session end');
@@ -348,7 +375,7 @@ final class PeerMembershipTopicTest extends TestCase
                     }
                 }));
             try {
-                $coordinator->onVoteReply(new PeerVoteReplyDTO(1, true, 'b'));
+                $coordinator->onVoteReply(new PeerVoteReplyDTO(2, true, 'b'));
                 self::assertNotSame('entropy', $failureSource);
             } catch (RandomException $fatal) {
                 self::assertSame('entropy', $failureSource);
@@ -361,8 +388,8 @@ final class PeerMembershipTopicTest extends TestCase
         self::assertTrue($coordinator->amLeader());
         $this->network->run();
         $frames = $this->topicFrames($surviving, 'a');
-        self::assertSame([2, 3, 4, 5], array_column($frames, 'version'));
-        self::assertEquals(new MembershipLeadershipClaim(1, true), $this->copy('b', 'a')->picture->leadership);
+        self::assertSame([2, 3, 4, 5, 6], array_column($frames, 'version'));
+        self::assertEquals(new MembershipLeadershipClaim(2, true), $this->copy('b', 'a')->picture->leadership);
     }
 
     /**
@@ -377,7 +404,7 @@ final class PeerMembershipTopicTest extends TestCase
     {
         $close = $entropyFails ? new RandomException('Entropy unavailable') : new PeerTransportException('Stream wake failed');
         $observer = $this->createMock(LeadershipObserver::class);
-        $observer->expects($entropyFails ? self::never() : self::once())->method('onBecameLeader')->with(1);
+        $observer->expects($entropyFails ? self::never() : self::once())->method('onBecameLeader')->with(2);
         [$coordinator, $surviving, $slave, $slavePipe] = $this->campaignWithSlave($observer, $close);
         $copy = $this->copy('a', 's');
         $server = $this->network->server('a');
@@ -409,7 +436,7 @@ final class PeerMembershipTopicTest extends TestCase
         self::assertNull($slave->session->endReason());
         self::assertTrue($slave->rtSyncStream()->isWriting());
         try {
-            $this->network->within('a', static fn () => $coordinator->onVoteReply(new PeerVoteReplyDTO(1, true, 'b')));
+            $this->network->within('a', static fn () => $coordinator->onVoteReply(new PeerVoteReplyDTO(2, true, 'b')));
             self::assertFalse($entropyFails);
         } catch (RandomException $fatal) {
             self::assertTrue($entropyFails);
@@ -420,8 +447,8 @@ final class PeerMembershipTopicTest extends TestCase
         $this->network->run();
         self::assertTrue($coordinator->hasQuorum());
         self::assertTrue($coordinator->amLeader());
-        self::assertSame([2, 3, 4, 5], array_column($this->topicFrames($surviving, 'a'), 'version'));
-        self::assertEquals(new MembershipLeadershipClaim(1, true), $this->copy('b', 'a')->picture->leadership);
+        self::assertSame([2, 3, 4, 5, 6], array_column($this->topicFrames($surviving, 'a'), 'version'));
+        self::assertEquals(new MembershipLeadershipClaim(2, true), $this->copy('b', 'a')->picture->leadership);
     }
 
     /** A slave learns from each master's own session, even before it hosts any work. */
@@ -528,6 +555,64 @@ final class PeerMembershipTopicTest extends TestCase
         self::assertEquals([$intent, $released], [$frames[0]->change->value, $frames[1]->change->value]);
     }
 
+    public function testQueuedLeadershipLosesItsAuthorityWithoutLosingItsMembershipVersion(): void
+    {
+        $leadership = $this->startSlave();
+        $this->network->link('a', 'b');
+        $this->network->run();
+        $observer = $this->createMock(LeadershipObserver::class);
+        $observer->expects(self::once())->method('onBecameLeader')->with(2);
+        $observer->expects(self::once())->method('onLostLeadership')->with(2);
+        $coordinator = $this->coordinator('a', ['a', 'b', 'c'], 2, $observer, savedTerm: 1);
+        $this->network->within('a', static function () use ($coordinator): void {
+            $coordinator->tick(0.0);
+            $coordinator->tick(1.0);
+        });
+        $this->network->run();
+        $voter = $this->session('a', 'b')->writer();
+        $master = $this->network->server('a');
+        $publisher = $this->topic('a')->publisher;
+        $version = null;
+        $bootstrap = $this->createStub(ProtectedModeCoordinator::class);
+        $bootstrap->method('onFreezeIntentPositioned')->willReturnCallback(
+            function (PeerNodeSession $recipient) use ($coordinator, $master, $voter, $publisher, &$version): void {
+                if ($recipient->nodeId !== 's' || $version !== null) {
+                    return;
+                }
+                $master->onVoteReply(new PeerVoteReplyDTO(2, true, 'b'), $voter);
+                self::assertTrue($coordinator->amLeader());
+                self::assertTrue($recipient->hasPendingBootstrapMembership());
+                $version = $publisher->currentVersion();
+                $voter->markShouldClose();
+                $coordinator->noteMembershipChanged();
+                self::assertFalse($coordinator->amLeader());
+            },
+        );
+        $master->registerProtectedMode($bootstrap);
+        $recognized = [];
+        $receiver = $this->createStub(ProtectedModeCoordinator::class);
+        $receiver->method('onFreezeTopicChanged')->willReturnCallback(static function () use ($leadership, &$recognized): void {
+            $recognized[] = $leadership->leaderId();
+        });
+        $this->network->server('s')->registerProtectedMode($receiver);
+        $pipe = $this->network->link('a', 's');
+        $this->network->run();
+        self::assertNotNull($version);
+        $frames = $this->topicFrames($pipe, 'a');
+        $versions = array_column($frames, 'version');
+        self::assertSame(range($versions[0], end($versions)), $versions);
+        self::assertGreaterThan($version, end($versions));
+        $claims = array_filter($frames, static fn (PeerTopicSnapshotDTO|PeerTopicChangeDTO $frame): bool =>
+            $frame instanceof PeerTopicChangeDTO && $frame->change->value instanceof MembershipLeadershipClaim);
+        self::assertNotContains('a', $recognized);
+        foreach ($claims as $claim) {
+            self::assertFalse($claim->change->value->leads);
+        }
+        self::assertNull($leadership->leaderId());
+        self::assertTrue($this->copy('s', 'a')->fresh);
+        self::assertSame(end($versions), $this->copy('s', 'a')->version);
+    }
+
     /** Losing a version retires the leader while the same peer session remains live. */
     public function testMembershipVersionGapClearsLeadershipAndKeepsTheObservedFloor(): void
     {
@@ -538,6 +623,10 @@ final class PeerMembershipTopicTest extends TestCase
         $this->network->run();
         self::assertSame('a', $leadership->leaderId());
         $copy = $this->copy('s', 'a');
+        $held = $this->session('s', 'a');
+        $receiver = $this->network->server('s');
+        self::assertEquals(PeerTestVoting::forRole('a'), $receiver->peerMembershipVoting($held));
+        $author = $this->topic('a')->publisher->snapshot();
         $wakes = 0;
         $sync = $this->createStub(ProtectedModeCoordinator::class);
         $sync->method('onFreezeTopicChanged')->willReturnCallback(static function () use (&$wakes): void {
@@ -551,6 +640,18 @@ final class PeerMembershipTopicTest extends TestCase
         self::assertSame(1, $wakes);
         self::assertNull($leadership->leaderId());
         self::assertSame(7, $leadership->term());
+        self::assertNull($receiver->peerMembershipVoting($held));
+        self::assertNull($receiver->peerHandshakeVoting($held));
+
+        $this->network->within('a', static fn () => $master->sendToNode('s', $author));
+        $this->network->run();
+        self::assertNull($receiver->peerMembershipVoting($held));
+        $covering = new PeerTopicSnapshotDTO($author->topic, $gap->version, $author->picture);
+        $this->network->within('a', static fn () => $master->sendToNode('s', $covering));
+        $this->network->run();
+        self::assertSame($gap->version, $copy->version);
+        self::assertEquals(PeerTestVoting::forRole('a'), $receiver->peerMembershipVoting($held));
+        self::assertSame('a', $leadership->leaderId());
     }
 
     /** A view can arrive before its master's claim. One publication suffices. */
@@ -614,7 +715,7 @@ final class PeerMembershipTopicTest extends TestCase
         $this->network->within('a', static function () use ($leader, &$outcomes): void {
             $leader->publishLeadership(1, false);
             $leader->publishLeadership(1, true);
-            $leader->broadcastToMasters(new PeerHeartbeatDTO(1, 'a', true));
+            $leader->sendToNode('c', new PeerHeartbeatDTO(1, 'a', true));
             $order = new PeerPlaceAgentDTO('render', '9', new PlacementId('a', 1, 1));
             $leader->request('c', $order, static function (PeerRequestOutcome $outcome) use (&$outcomes): void {
                 $outcomes[] = $outcome->outcome;
@@ -953,6 +1054,9 @@ final class PeerMembershipTopicTest extends TestCase
         $this->network->run();
         self::assertTrue($leader->amLeader());
         self::assertFalse($successor->amLeader());
+        $this->network->within('a', static fn () => $leader->tick(1002.0));
+        $this->network->run();
+        self::assertSame('a', $successor->leaderId());
         $this->network->within('a', $this->network->server('a')->prepareShutdown(...));
         $this->network->run();
         self::assertSame(['a'], $this->network->membership('b')->left);
@@ -995,7 +1099,7 @@ final class PeerMembershipTopicTest extends TestCase
         $this->network->run();
         $surviving = $this->network->link('a', 'b');
         $this->network->run();
-        $coordinator = $this->coordinator('a', ['a', 'b', 'c'], 2, $observer);
+        $coordinator = $this->coordinator('a', ['a', 'b', 'c'], 2, $observer, savedTerm: 1);
         $this->network->within('a', static function () use ($coordinator): void {
             $coordinator->tick(1000.0);
             $coordinator->tick(1002.0);
@@ -1070,12 +1174,15 @@ final class PeerMembershipTopicTest extends TestCase
      * @param list<string> $masters Voting members
      * @param int $quorum Votes required to lead
      * @param LeadershipObserver $observer Receives transitions on the node
+     * @param int $savedTerm Term already on disk when the scene starts after an earlier election
      * @return ClusterCoordinator Coordinator driven by peer frames and explicit ticks
      */
-    private function coordinator(string $node, array $masters, int $quorum, LeadershipObserver $observer): ClusterCoordinator
+    private function coordinator(string $node, array $masters, int $quorum, LeadershipObserver $observer, int $savedTerm = 0): ClusterCoordinator
     {
         $server = $this->network->server($node);
-        $coordinator = new ClusterCoordinator(new ClusterConsensusConfig($node, $masters, $quorum, 1000, 1000, 100), $server, $observer);
+        $coordinator = PeerTestVoting::coordinator(
+            new ClusterConsensusConfig($node, $masters, $quorum, 1000, 1000, 100), $server, $observer, savedTerm: $savedTerm,
+        );
         new ReflectionProperty($server, 'coordinator')->setValue($server, $coordinator);
         return $coordinator;
     }

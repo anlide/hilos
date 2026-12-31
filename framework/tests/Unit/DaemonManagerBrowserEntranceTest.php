@@ -32,6 +32,7 @@ use Hilos\Socket\Server\WorkerServer;
 use Hilos\Socket\SocketException;
 use Hilos\Socket\Transport\PlainSocketTransport;
 use Hilos\Tests\Fixtures\TimerRegistrationFixture;
+use Hilos\Tests\Unit\Cluster\Peer\PeerTestVoting;
 use Hilos\Tests\Unit\Socket\WebSocket\DeliveryTestClient;
 use Hilos\Utils\Logger;
 use PHPUnit\Framework\TestCase;
@@ -453,7 +454,7 @@ final class DaemonManagerBrowserEntranceTest extends TestCase
         putenv('CLUSTER_NODE_ID=m2');
         putenv('CLUSTER_NODE_NAME=Local node');
         putenv('CLUSTER_NODE_ROLE=' . $role);
-        $coordinator = new ClusterCoordinator(
+        $coordinator = PeerTestVoting::coordinator(
             new ClusterConsensusConfig('m2', ['m1', 'm2', 'm3'], 2, 1000, 1000, 100),
             $mesh ?? new BrowserEntranceTestMesh(),
             new NullLeadershipObserver(),
@@ -747,10 +748,14 @@ final class BrowserEntranceTestMesh implements ConsensusMesh
 {
     public ?PeerHeartbeatDTO $lastHeartbeat = null;
 
-    /** @return list<string> The three online masters */
-    public function onlineMasterIds(): array
+    /** @return ?string File ID of the live master */
+    public function liveMasterFileId(string $nodeId): ?string
     {
-        return ['m1', 'm2', 'm3'];
+        return in_array($nodeId, ['m1', 'm2', 'm3'], true) ? PeerTestVoting::fileId($nodeId) : null;
+    }
+
+    public function publishLocalVoting(): void
+    {
     }
 
     /**

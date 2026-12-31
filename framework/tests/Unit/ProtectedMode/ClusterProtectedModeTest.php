@@ -6414,7 +6414,7 @@ final class ClusterProtectedModeTest extends TestCase
         $leader = $this->protectedModePeerLink($server, 'leader', NodeRole::Master);
         $other = $this->protectedModePeerLink($server, 'other', NodeRole::Master);
         socket_write($leader[1], $this->peerSession->lines($leader[0],
-            PeerTestMembership::snapshot(leadership: new MembershipLeadershipClaim(1, true))));
+            PeerTestMembership::snapshot(leadership: new MembershipLeadershipClaim(1, true), master: 'leader')));
         $leader[0]->read();
         $this->protectedModePeerFrames($leader);
         $this->protectedModePeerFrames($other);
@@ -6499,11 +6499,11 @@ final class ClusterProtectedModeTest extends TestCase
         $old = $this->protectedModePeerLink($server, 'old', NodeRole::Master);
         $next = $this->protectedModePeerLink($server, 'next', NodeRole::Master);
         socket_write($old[1], $this->peerSession->lines($old[0],
-            PeerTestMembership::snapshot(leadership: new MembershipLeadershipClaim(1, true))));
+            PeerTestMembership::snapshot(leadership: new MembershipLeadershipClaim(1, true), master: 'old')));
         $old[0]->read();
         $this->assertSame('old', $server->leaderNodeId());
         socket_write($next[1], $this->peerSession->lines($next[0],
-            PeerTestMembership::snapshot(leadership: new MembershipLeadershipClaim(0, false))));
+            PeerTestMembership::snapshot(leadership: new MembershipLeadershipClaim(0, false), master: 'next')));
         $next[0]->read();
         $this->assertSame('old', $server->leaderNodeId());
 
@@ -6534,7 +6534,7 @@ final class ClusterProtectedModeTest extends TestCase
         $leader = $this->protectedModePeerLink($server, 'leader', NodeRole::Master);
         $other = $this->protectedModePeerLink($server, 'other', NodeRole::Master);
         socket_write($leader[1], $this->peerSession->lines($leader[0],
-            PeerTestMembership::snapshot(leadership: new MembershipLeadershipClaim(1, true))));
+            PeerTestMembership::snapshot(leadership: new MembershipLeadershipClaim(1, true), master: 'leader')));
         $leader[0]->read();
         $this->assertSame('leader', $server->leaderNodeId());
         $this->protectedModePeerFrames($leader);

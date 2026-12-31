@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Hilos\Fs;
 
+use Closure;
 use Hilos\Fs\Context\FsContext;
 use Hilos\Fs\Exception\DirectoryCreateException;
 use Hilos\Fs\Exception\DirectoryNotFoundException;
@@ -442,6 +443,49 @@ final class FsPath
     }
 
     /**
+     * Replace a file and confirm that both its contents and its directory entry reached disk.
+     * The caller owns both names. A failed write may leave the temporary file for the next attempt to discard.
+     * Once renamed, the replacement stays in place even if directory synchronization fails.
+     *
+     * @param string $tmpPath Absolute path reserved for the temporary file
+     * @param string $finalPath Absolute target path in the same directory
+     * @param string $data Whole replacement payload
+     * @param ?Closure(string, string, Closure): mixed $run Optional wrapper receiving operation name, path and native operation for tests
+     * @throws FileWriteException If staging, writing, or synchronizing fails
+     * @throws FileMoveException If the rename fails
+     */
+    public static function publishDurably(string $tmpPath, string $finalPath, string $data, ?Closure $run = null): void
+    {
+        $directory = dirname($finalPath);
+        if (dirname($tmpPath) !== $directory || basename($tmpPath) === basename($finalPath)) {
+            throw new FileWriteException("Durable publication needs a separate temporary file in {$directory}");
+        }
+
+        try {
+            self::delete($tmpPath);
+        } catch (FileDeleteException $e) {
+            throw new FileWriteException("Cannot discard the old temporary file: {$tmpPath}", previous: $e);
+        }
+
+        $run ??= static fn(string $operation, string $path, Closure $perform): mixed => $perform();
+        // warning-suppressed: false becomes FileWriteException below
+        $file = @$run('open', $tmpPath, static fn() => fopen($tmpPath, 'xb'));
+        if ($file === false) {
+            throw new FileWriteException("Cannot open temporary file for writing: {$tmpPath}");
+        }
+        self::syncAndClose($file, $tmpPath, $run, $data);
+
+        $run('rename', $finalPath, static fn() => self::move($tmpPath, $finalPath));
+
+        // warning-suppressed: false becomes FileWriteException below
+        $parent = @$run('open', $directory, static fn() => fopen($directory, 'rb'));
+        if ($parent === false) {
+            throw new FileWriteException("Cannot open directory for synchronization: {$directory}");
+        }
+        self::syncAndClose($parent, $directory, $run, null);
+    }
+
+    /**
      * Atomically expose a finished temp file through a hard link, without replacing any existing target.
      * The caller must finish writing before publication. A failed link keeps the temp file; success removes it.
      * If temp removal fails, both names remain and FileMoveException reports the already published target.
@@ -719,6 +763,44 @@ final class FsPath
         // warning-suppressed: false becomes FileDeleteException on the next line
         if (!@rmdir($path)) {
             throw new FileDeleteException("Cannot remove directory: {$path}");
+        }
+    }
+
+    /**
+     * @param resource $handle Open file or directory handle, closed here on every outcome
+     * @param string $path Path used in diagnostics
+     * @param Closure(string, string, Closure): mixed $run Runs the filesystem operation
+     * @param ?string $data Payload to write and flush, null when synchronizing a directory
+     * @throws FileWriteException If any required step fails
+     */
+    private static function syncAndClose($handle, string $path, Closure $run, ?string $data): void
+    {
+        $synced = false;
+        try {
+            if ($data !== null) {
+                // warning-suppressed: false or a short write becomes FileWriteException below
+                $written = @$run('write', $path, static fn() => fwrite($handle, $data));
+                if ($written !== strlen($data)) {
+                    throw new FileWriteException("Cannot write the whole temporary file: {$path}");
+                }
+
+                // warning-suppressed: false becomes FileWriteException below
+                if (!@$run('flush', $path, static fn() => fflush($handle))) {
+                    throw new FileWriteException("Cannot flush temporary file: {$path}");
+                }
+            }
+
+            // warning-suppressed: false becomes FileWriteException below
+            if (!@$run('sync', $path, static fn() => fsync($handle))) {
+                throw new FileWriteException("Cannot synchronize: {$path}");
+            }
+            $synced = true;
+        } finally {
+            // warning-suppressed: a failed close is reported unless an earlier failure is already in flight
+            $closed = @$run('close', $path, static fn() => fclose($handle));
+            if (!$closed && $synced) {
+                throw new FileWriteException("Cannot close after synchronization: {$path}");
+            }
         }
     }
 }

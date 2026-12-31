@@ -807,6 +807,10 @@ final class ClusterContextTest extends TestCase
         $this->assertNull($inspection[ClusterCommandConstants::FIELD_TERM]);
         $this->assertNull($inspection[ClusterCommandConstants::FIELD_CONSENSUS_ROLE]);
         $this->assertFalse($inspection[ClusterCommandConstants::FIELD_HAS_QUORUM]);
+        $this->assertNull($inspection['voterSet']);
+        $this->assertNull($inspection['quorumSize']);
+        $this->assertFalse($inspection['hasVote']);
+        $this->assertNull($inspection['votingState']);
         $this->assertSame([], $inspection[ClusterCommandConstants::FIELD_PLACEMENTS]);
         $this->assertNull($inspection[ClusterCommandConstants::FIELD_PLACEMENT_SNAPSHOT]);
         $this->assertSame([], $inspection[ClusterCommandConstants::FIELD_PLACEMENT_REFUSALS_SNAPSHOT]);

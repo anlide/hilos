@@ -51,6 +51,12 @@ final class PeerTopicCopy
         if ($this->session === $session && $this->picture instanceof ConnectionsPicture && $snapshot->picture instanceof ConnectionsPicture) {
             $snapshot->picture->requireUnchangedOrders($this->picture);
         }
+        if ($this->topic === PeerTopicName::Membership) {
+            if (!$this->acceptsMembershipSnapshot($session, $snapshot->version)) {
+                return;
+            }
+            $this->seenVersion = $snapshot->version;
+        }
         if ($this->recoverySession !== null) {
             if (!$this->acceptsRecoverySnapshot($session, $snapshot->version)) {
                 return;
@@ -70,6 +76,26 @@ final class PeerTopicCopy
         $this->picture = $snapshot->picture;
         $this->version = $snapshot->version;
         $this->fresh = true;
+    }
+
+    /**
+     * @param PeerNodeSession $session Current membership publisher
+     * @param int $version Complete version offered by the publisher
+     * @return bool Whether the picture starts a generation or covers its observed version floor
+     */
+    public function acceptsMembershipSnapshot(PeerNodeSession $session, int $version): bool
+    {
+        return $this->session !== $session
+            || ($version >= $this->seenVersion && (!$this->fresh || $version > $this->version));
+    }
+
+    /**
+     * @param PeerNodeSession $session Current membership publisher
+     * @return bool Whether a missing version bars the publisher's voting facts
+     */
+    public function hasMembershipGapFor(PeerNodeSession $session): bool
+    {
+        return $this->session === $session && !$this->fresh;
     }
 
     /**
@@ -93,6 +119,18 @@ final class PeerTopicCopy
     public function applyChange(
         PeerNodeSession $session, PeerTopicChangeDTO $frame, ?ConnectionsOrderIndex $orders = null,
     ): ?PeerTopicChange {
+        if ($this->topic === PeerTopicName::Membership && $frame->topic === $this->topic) {
+            if ($this->session === null) {
+                $this->session = $session;
+                $this->seenVersion = $frame->version;
+            } elseif ($this->session === $session && $frame->version > $this->seenVersion) {
+                $this->seenVersion = $frame->version;
+                if ($this->fresh && $frame->version !== $this->version + 1) {
+                    $this->fresh = false;
+                    Logger::warning("Peer membership from {$this->nodeId} is missing a version before {$frame->version}");
+                }
+            }
+        }
         if ($this->recoverySession !== null) {
             if ($session !== $this->recoverySession || $session->session->endReason() !== null
                 || $frame->topic !== $this->topic || $frame->version <= $this->seenVersion) {

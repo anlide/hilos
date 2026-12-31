@@ -4,16 +4,26 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Unit\Cluster\Consensus;
 
+use Hilos\Tests\Unit\Cluster\Peer\PeerTestVoting;
 use Closure;
 use Hilos\Cluster\Consensus\ClusterConsensusConfig;
 use Hilos\Cluster\Consensus\ClusterCoordinator;
 use Hilos\Cluster\Consensus\ConsensusMesh;
 use Hilos\Cluster\Consensus\ConsensusRole;
+use Hilos\Cluster\Consensus\LocalVoterSet;
+use Hilos\Cluster\Consensus\VoterPair;
+use Hilos\Cluster\Consensus\VoterSetRecord;
+use Hilos\Cluster\Consensus\VoterSetStore;
 use Hilos\Cluster\LeadershipObserver;
 use Hilos\Cluster\Peer\DTO\PeerDTO;
 use Hilos\Cluster\Peer\DTO\PeerHeartbeatDTO;
 use Hilos\Cluster\Peer\DTO\PeerRequestVoteDTO;
 use Hilos\Cluster\Peer\DTO\PeerVoteReplyDTO;
+use Hilos\Constants\EnvConstants;
+use Hilos\Core\EventLoop\EventLoop;
+use Hilos\Environment\EnvAccessor;
+use Hilos\Fs\Exception\FileWriteException;
+use Hilos\Hilos;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use ReflectionProperty;
@@ -30,6 +40,115 @@ final class ClusterCoordinatorTest extends TestCase
 {
     /** @var list<string> The three-master expected set: quorum is 2. */
     private const array MASTER_SET = ['a', 'b', 'c'];
+
+    public function testPublicationFailureWithdrawsAuthorityBeforeTheStopCallbackAndCannotBeRetried(): void
+    {
+        $directory = (string)tempnam(sys_get_temp_dir(), 'hilos-voter-stop');
+        unlink($directory);
+        mkdir($directory);
+        $previousEnv = Hilos::$env;
+        $logKey = EnvConstants::DAEMON_LOG_FILE->name;
+        $previousLogPath = getenv($logKey);
+        putenv($logKey . '=' . $directory . '/daemon.log');
+        Hilos::$env = new EnvAccessor();
+        $loop = new EventLoop();
+        try {
+            $local = LocalVoterSet::restore();
+            $self = new VoterPair('a', $local->fileId);
+            $record = new VoterSetRecord(1, 1, [
+                $self, new VoterPair('b', PeerTestVoting::fileId('b')), new VoterPair('c', PeerTestVoting::fileId('c')),
+            ], null);
+            $local->save(1, $self, $record);
+            $mesh = $this->mesh(self::MASTER_SET);
+            $observer = new RecordingLeadershipObserver();
+            $stopReasons = [];
+            $coordinator = new ClusterCoordinator(
+                $this->config(), $mesh, $observer, $local,
+                static function (FileWriteException $failure) use (&$coordinator, &$stopReasons, $loop, $record): void {
+                    $stopReasons[] = $failure;
+                    self::assertTrue($coordinator->voterSetFailed());
+                    self::assertFalse($coordinator->amLeader());
+                    self::assertFalse($coordinator->hasQuorum());
+                    self::assertFalse($coordinator->hasVote());
+                    self::assertFalse($coordinator->hasReadyWork());
+                    self::assertNull($coordinator->leaderId());
+                    $coordinator->onRequestVote(new PeerRequestVoteDTO(3, 'b'));
+                    $coordinator->onVoteReply(new PeerVoteReplyDTO(4, true, 'b'));
+                    $coordinator->onHeartbeat(new PeerHeartbeatDTO(5, 'c', true));
+                    $coordinator->noteTermSeen(6, 'b');
+                    $coordinator->noteMembershipChanged();
+                    $coordinator->triggerDesignatedElection();
+                    $coordinator->tick(10.0);
+                    $coordinator->attachEventLoop($loop);
+                    $loop->tick();
+                    $coordinator->dispatchReady();
+                    $coordinator->persistVoterSet(6, null, $record, static fn (): never => self::fail('A failed owner cannot write again'));
+                },
+            );
+            self::assertSame($local->state()->toArray(), new VoterSetStore()->load()->toArray());
+            $coordinator->tick(0.0);
+            $coordinator->tick(1.0);
+            $coordinator->onVoteReply(new PeerVoteReplyDTO(2, true, 'b'));
+            self::assertTrue($coordinator->amLeader());
+            $coordinator->attachEventLoop($loop);
+            self::assertTrue($coordinator->hasReadyWork());
+            $coordinator->persistVoterSet(
+                3, null, $record,
+                static fn (string $operation, string $path, Closure $perform): mixed =>
+                    $operation === 'sync' && $path === $directory ? false : $perform(),
+            );
+            $coordinator->attachEventLoop($loop);
+            self::assertFalse($coordinator->hasReadyWork());
+            self::assertCount(1, $stopReasons);
+            self::assertSame(2, $coordinator->term());
+            self::assertSame(2, $local->state()->currentTerm);
+            self::assertSame(3, new VoterSetStore()->load()->currentTerm);
+            self::assertCount(1, $mesh->requestVotes());
+            self::assertSame([], $mesh->heartbeats());
+            self::assertSame([], $mesh->unicasts);
+            self::assertSame([2], $observer->becameLeader);
+            self::assertSame(1, $observer->quorumGained);
+        } finally {
+            Hilos::$env = $previousEnv;
+            putenv($previousLogPath === false ? $logKey : $logKey . '=' . $previousLogPath);
+            foreach (glob($directory . '/*') as $path) {
+                unlink($path);
+            }
+            rmdir($directory);
+        }
+    }
+
+    public function testOutboundElectionFramesObserveTheDurableVote(): void
+    {
+        $mesh = $this->mesh(self::MASTER_SET);
+        $coordinator = PeerTestVoting::coordinator($this->config(), $mesh, new RecordingLeadershipObserver(), savedTerm: 1);
+        $local = new ReflectionProperty(ClusterCoordinator::class, 'localVoterSet')->getValue($coordinator);
+        $store = new ReflectionProperty(LocalVoterSet::class, 'store')->getValue($local);
+        $observed = [];
+        $mesh->onSend = static function (PeerDTO $frame) use ($store, &$observed): void {
+            $state = $store->load();
+            if ($frame instanceof PeerRequestVoteDTO) {
+                self::assertSame($frame->term, $state->currentTerm);
+                self::assertEquals(new VoterPair('a', PeerTestVoting::fileId('a')), $state->votedFor);
+                $observed[] = 'self';
+            } elseif ($frame instanceof PeerVoteReplyDTO && $frame->voteGranted) {
+                self::assertSame($frame->term, $state->currentTerm);
+                self::assertEquals(new VoterPair('b', PeerTestVoting::fileId('b')), $state->votedFor);
+                $observed[] = 'peer';
+            }
+        };
+        $coordinator->tick(0.0);
+        $coordinator->tick(1.0);
+        $mesh->online = ['a'];
+        $coordinator->noteMembershipChanged();
+        self::assertSame(ConsensusRole::Follower, $coordinator->consensusRole());
+        $mesh->online = self::MASTER_SET;
+        $coordinator->noteMembershipChanged();
+        $coordinator->onRequestVote(new PeerRequestVoteDTO(2, 'b'));
+        self::assertFalse($mesh->lastVoteReply()->voteGranted);
+        $coordinator->onRequestVote(new PeerRequestVoteDTO(3, 'b'));
+        self::assertSame(['self', 'peer'], $observed);
+    }
 
     /** @param ?int $heartbeatTerm Term announced by another leader, or null for a voting peer's departure */
     #[DataProvider('leadershipLosses')]
@@ -49,7 +168,7 @@ final class ClusterCoordinatorTest extends TestCase
         if ($heartbeatTerm === null) {
             $mesh->online = ['a'];
             $coordinator->noteMembershipChanged();
-            self::assertSame([[1, true, [1], []], [1, false, [1], [1]]], $publications);
+            self::assertSame([[1, false, [1], [1]]], $publications);
             self::assertSame(1, $observer->quorumLost);
         } else {
             $coordinator->onHeartbeat(new PeerHeartbeatDTO($heartbeatTerm, 'b', false));
@@ -72,7 +191,7 @@ final class ClusterCoordinatorTest extends TestCase
     {
         $mesh = $this->mesh(['a', 'b']);
         $observer = new RecordingLeadershipObserver();
-        $coordinator = new ClusterCoordinator($this->config(), $mesh, $observer);
+        $coordinator = PeerTestVoting::coordinator($this->config(), $mesh, $observer);
         $coordinator->tick(0.0);
         $coordinator->tick(1.0);
         $publications = [];
@@ -85,7 +204,7 @@ final class ClusterCoordinatorTest extends TestCase
         };
         $coordinator->onVoteReply(new PeerVoteReplyDTO(1, true, 'b'));
 
-        self::assertSame([[1, true], [1, true], [1, false]], $publications);
+        self::assertSame([[1, true], [1, false]], $publications);
         self::assertSame(ConsensusRole::Follower, $coordinator->consensusRole());
         self::assertSame(1, $observer->quorumLost);
         self::assertSame([1], $observer->lostLeadership);
@@ -95,7 +214,7 @@ final class ClusterCoordinatorTest extends TestCase
     public function testEpochFactsFollowEffectiveConsensusMutationsAndIgnoreOrdinaryActivity(): void
     {
         $mesh = $this->mesh(self::MASTER_SET);
-        $coordinator = new ClusterCoordinator($this->config(), $mesh, new RecordingLeadershipObserver());
+        $coordinator = PeerTestVoting::coordinator($this->config(), $mesh, new RecordingLeadershipObserver());
         $facts = [];
         $coordinator->setEpochWake(static function () use ($coordinator, &$facts): void {
             $facts[] = $coordinator->epochRevision();
@@ -145,7 +264,7 @@ final class ClusterCoordinatorTest extends TestCase
 
     public function testEpochBindingRemovalCannotRemoveAReplacementOrTheReadinessBinding(): void
     {
-        $coordinator = new ClusterCoordinator($this->config(), $this->mesh(self::MASTER_SET), new RecordingLeadershipObserver());
+        $coordinator = PeerTestVoting::coordinator($this->config(), $this->mesh(self::MASTER_SET), new RecordingLeadershipObserver());
         $oldFacts = 0;
         $newFacts = 0;
         $readiness = 0;
@@ -160,17 +279,17 @@ final class ClusterCoordinatorTest extends TestCase
         $this->assertSame(2, $newFacts);
         $this->assertSame(2, $readiness);
         $coordinator->setReadinessWake(null);
-        $coordinator->onHeartbeat(new PeerHeartbeatDTO(0, 'b', true));
-        $this->assertSame(3, $newFacts);
+        $coordinator->onHeartbeat(new PeerHeartbeatDTO(1, 'b', true));
+        $this->assertSame(4, $newFacts);
         $coordinator->removeEpochWake($replacement);
         $coordinator->noteNodeOffline('b');
-        $this->assertSame(3, $newFacts);
+        $this->assertSame(4, $newFacts);
     }
 
     public function testQuorumViewFollowsTheLastTickAndKeepsTheStaticDenominator(): void
     {
         $mesh = $this->mesh(['a', 'b', 'unknown']);
-        $coordinator = new ClusterCoordinator($this->config(), $mesh, new RecordingLeadershipObserver());
+        $coordinator = PeerTestVoting::coordinator($this->config(), $mesh, new RecordingLeadershipObserver());
         self::assertSame(0, $coordinator->onlineMasterCount());
         self::assertSame(3, $coordinator->masterSetSize());
         self::assertSame(2, $coordinator->quorumSize());
@@ -187,7 +306,7 @@ final class ClusterCoordinatorTest extends TestCase
     {
         $mesh = $this->mesh(self::MASTER_SET);
         $observer = new RecordingLeadershipObserver();
-        $coordinator = new ClusterCoordinator($this->config(), $mesh, $observer);
+        $coordinator = PeerTestVoting::coordinator($this->config(), $mesh, $observer);
 
         $coordinator->tick(0.0);
         $this->assertSame(1, $observer->quorumGained);
@@ -214,7 +333,7 @@ final class ClusterCoordinatorTest extends TestCase
     {
         $mesh = $this->mesh(['a']);
         $observer = new RecordingLeadershipObserver();
-        $coordinator = new ClusterCoordinator($this->config(), $mesh, $observer);
+        $coordinator = PeerTestVoting::coordinator($this->config(), $mesh, $observer);
 
         $coordinator->tick(0.0);
         $coordinator->tick(2.0);
@@ -228,7 +347,7 @@ final class ClusterCoordinatorTest extends TestCase
     public function testGrantsAtMostOneVotePerTerm(): void
     {
         $mesh = $this->mesh(self::MASTER_SET);
-        $coordinator = new ClusterCoordinator($this->config(), $mesh, new RecordingLeadershipObserver());
+        $coordinator = PeerTestVoting::coordinator($this->config(), $mesh, new RecordingLeadershipObserver());
 
         $coordinator->onRequestVote(new PeerRequestVoteDTO(1, 'b'));
         $first = $mesh->lastVoteReply();
@@ -245,7 +364,7 @@ final class ClusterCoordinatorTest extends TestCase
     {
         $mesh = $this->mesh(self::MASTER_SET);
         $observer = new RecordingLeadershipObserver();
-        $coordinator = new ClusterCoordinator($this->config(), $mesh, $observer);
+        $coordinator = PeerTestVoting::coordinator($this->config(), $mesh, $observer);
 
         $coordinator->tick(0.0);
         $coordinator->tick(1.0);
@@ -294,7 +413,7 @@ final class ClusterCoordinatorTest extends TestCase
 
     public function testOpenWebSocketWordBelongsOnlyToTheCurrentLeader(): void
     {
-        $coordinator = new ClusterCoordinator(
+        $coordinator = PeerTestVoting::coordinator(
             $this->config(),
             $this->mesh(self::MASTER_SET),
             new RecordingLeadershipObserver(),
@@ -330,12 +449,13 @@ final class ClusterCoordinatorTest extends TestCase
     public function testTermSeenFromASlaveRaisesTheNextElectionTerm(): void
     {
         $mesh = $this->mesh(self::MASTER_SET);
-        $coordinator = new ClusterCoordinator($this->config(), $mesh, new RecordingLeadershipObserver());
+        $coordinator = PeerTestVoting::coordinator($this->config(), $mesh, new RecordingLeadershipObserver());
         $this->assertSame(0, $coordinator->term());
 
         $coordinator->noteTermSeen(5, 's1');
 
-        $this->assertSame(5, $coordinator->term());
+        $this->assertSame(0, $coordinator->term());
+        $this->assertSame(5, $coordinator->voterSetTermFloor());
         $this->assertSame(ConsensusRole::Follower, $coordinator->consensusRole());
         $this->assertNull($coordinator->leaderId());
         $coordinator->tick(0.0);
@@ -378,7 +498,7 @@ final class ClusterCoordinatorTest extends TestCase
     public function testFollowerAtTheLastTermNeverCampaigns(): void
     {
         $mesh = $this->mesh(self::MASTER_SET);
-        $coordinator = new ClusterCoordinator($this->config(), $mesh, new RecordingLeadershipObserver());
+        $coordinator = PeerTestVoting::coordinator($this->config(), $mesh, new RecordingLeadershipObserver());
         $readiness = 0;
         $coordinator->setReadinessWake(static function () use (&$readiness): void {
             ++$readiness;
@@ -395,7 +515,8 @@ final class ClusterCoordinatorTest extends TestCase
         $coordinator->tick(2.0);
         $this->assertSame($readinessAfterRefusal + 1, $readiness, 'One new refusal when the fresh election timeout expires');
 
-        $this->assertSame(PHP_INT_MAX, $coordinator->term());
+        $this->assertSame(0, $coordinator->term());
+        $this->assertSame(PHP_INT_MAX, $coordinator->voterSetTermFloor());
         $this->assertSame(ConsensusRole::Follower, $coordinator->consensusRole());
         $this->assertSame([], $mesh->requestVotes());
     }
@@ -404,7 +525,7 @@ final class ClusterCoordinatorTest extends TestCase
     public function testCandidateAtTheLastTermGivesUpInsteadOfRetrying(): void
     {
         $mesh = $this->mesh(self::MASTER_SET);
-        $coordinator = new ClusterCoordinator($this->config(), $mesh, new RecordingLeadershipObserver());
+        $coordinator = PeerTestVoting::coordinator($this->config(), $mesh, new RecordingLeadershipObserver());
 
         $coordinator->noteTermSeen(PHP_INT_MAX - 1, 's1');
         $coordinator->tick(0.0);
@@ -426,7 +547,7 @@ final class ClusterCoordinatorTest extends TestCase
     public function testFollowerAtTheLastTermKeepsTheVoteItGranted(): void
     {
         $mesh = $this->mesh(self::MASTER_SET);
-        $coordinator = new ClusterCoordinator($this->config(), $mesh, new RecordingLeadershipObserver());
+        $coordinator = PeerTestVoting::coordinator($this->config(), $mesh, new RecordingLeadershipObserver());
 
         $coordinator->onRequestVote(new PeerRequestVoteDTO(PHP_INT_MAX, 'b'));
         $this->assertSame('b', $mesh->lastUnicastNodeId());
@@ -447,7 +568,7 @@ final class ClusterCoordinatorTest extends TestCase
     public function testDesignatedSuccessorCampaignsWithoutWaitingTheTimeout(): void
     {
         $mesh = $this->mesh(self::MASTER_SET);
-        $coordinator = new ClusterCoordinator($this->config(), $mesh, new RecordingLeadershipObserver());
+        $coordinator = PeerTestVoting::coordinator($this->config(), $mesh, new RecordingLeadershipObserver());
 
         // Follow leader 'b', then it announces a graceful leave naming this node successor.
         $coordinator->onHeartbeat(new PeerHeartbeatDTO(1, 'b', false));
@@ -497,7 +618,7 @@ final class ClusterCoordinatorTest extends TestCase
     {
         $mesh = $this->mesh(['a']);
         $observer = new RecordingLeadershipObserver();
-        $coordinator = new ClusterCoordinator($this->config(), $mesh, $observer);
+        $coordinator = PeerTestVoting::coordinator($this->config(), $mesh, $observer);
 
         $coordinator->tick(0.0);
         $this->assertSame(0, $observer->quorumGained);
@@ -515,7 +636,7 @@ final class ClusterCoordinatorTest extends TestCase
     public function testLeaderLossFastPathElectsWithoutWaitingTheTimeout(): void
     {
         $mesh = $this->mesh(self::MASTER_SET);
-        $coordinator = new ClusterCoordinator($this->config(), $mesh, new RecordingLeadershipObserver());
+        $coordinator = PeerTestVoting::coordinator($this->config(), $mesh, new RecordingLeadershipObserver());
 
         $coordinator->onHeartbeat(new PeerHeartbeatDTO(1, 'b', false));
         $coordinator->tick(0.0);
@@ -534,7 +655,7 @@ final class ClusterCoordinatorTest extends TestCase
     public function testLeaderLossOverridesAHeartbeatResetStillWaitingForItsOwnerPass(): void
     {
         $mesh = $this->mesh(self::MASTER_SET);
-        $coordinator = new ClusterCoordinator($this->config(), $mesh, new RecordingLeadershipObserver());
+        $coordinator = PeerTestVoting::coordinator($this->config(), $mesh, new RecordingLeadershipObserver());
         $coordinator->tick(0.0);
         $coordinator->onHeartbeat(new PeerHeartbeatDTO(1, 'b', false));
         $mesh->online = ['a', 'c'];
@@ -549,7 +670,7 @@ final class ClusterCoordinatorTest extends TestCase
     public function testANewerHeartbeatOverridesLeaderLossBeforeTheOwnerPass(): void
     {
         $mesh = $this->mesh(self::MASTER_SET);
-        $coordinator = new ClusterCoordinator($this->config(), $mesh, new RecordingLeadershipObserver());
+        $coordinator = PeerTestVoting::coordinator($this->config(), $mesh, new RecordingLeadershipObserver());
         $coordinator->onHeartbeat(new PeerHeartbeatDTO(1, 'b', false));
         $coordinator->noteNodeOffline('b');
         $coordinator->onHeartbeat(new PeerHeartbeatDTO(1, 'c', false));
@@ -567,7 +688,7 @@ final class ClusterCoordinatorTest extends TestCase
     {
         $mesh = $this->mesh(['a', 'b', 'd']);
         $observer = new RecordingLeadershipObserver();
-        $coordinator = new ClusterCoordinator($this->votelessConfig(), $mesh, $observer);
+        $coordinator = PeerTestVoting::coordinator($this->votelessConfig(), $mesh, $observer);
         $this->assertFalse($coordinator->hasVote());
         $this->assertTrue($coordinator->isVoter('a'));
         $this->assertFalse($coordinator->isVoter('d'));
@@ -578,7 +699,7 @@ final class ClusterCoordinatorTest extends TestCase
         $this->assertSame(3, $coordinator->masterSetSize());
 
         $coordinator->noteTermSeen(3, 'b');
-        $this->assertSame(3, $coordinator->term());
+        $this->assertSame(3, $coordinator->voterSetTermFloor());
         $coordinator->onHeartbeat(new PeerHeartbeatDTO(4, 'b', true));
         $this->assertSame(4, $coordinator->term());
         $this->assertSame('b', $coordinator->leaderId());
@@ -593,7 +714,7 @@ final class ClusterCoordinatorTest extends TestCase
     public function testAMasterWithoutAVoteNeverCampaigns(): void
     {
         $mesh = $this->mesh(['a', 'b', 'c', 'd']);
-        $coordinator = new ClusterCoordinator($this->votelessConfig(), $mesh, new RecordingLeadershipObserver());
+        $coordinator = PeerTestVoting::coordinator($this->votelessConfig(), $mesh, new RecordingLeadershipObserver());
         $coordinator->tick(0.0);
         $this->assertTrue($coordinator->hasQuorum(), 'Precondition: a master with a vote would campaign from here');
 
@@ -624,7 +745,7 @@ final class ClusterCoordinatorTest extends TestCase
     public function testAMasterWithoutAVoteRefusesACandidateAndKeepsFollowingTheLeaderUntilTheWinnerIsHeard(): void
     {
         $mesh = $this->mesh(['a', 'b', 'c', 'd']);
-        $coordinator = new ClusterCoordinator($this->votelessConfig(), $mesh, new RecordingLeadershipObserver());
+        $coordinator = PeerTestVoting::coordinator($this->votelessConfig(), $mesh, new RecordingLeadershipObserver());
         $coordinator->onHeartbeat(new PeerHeartbeatDTO(1, 'b', false));
 
         $coordinator->onRequestVote(new PeerRequestVoteDTO(2, 'c'));
@@ -668,7 +789,7 @@ final class ClusterCoordinatorTest extends TestCase
     public function testTermAndRoleAreReadableThroughTheInspectionSeam(): void
     {
         $mesh = $this->mesh(self::MASTER_SET);
-        $coordinator = new ClusterCoordinator($this->config(), $mesh, new RecordingLeadershipObserver());
+        $coordinator = PeerTestVoting::coordinator($this->config(), $mesh, new RecordingLeadershipObserver());
 
         $this->assertSame(0, $coordinator->term());
         $this->assertSame(ConsensusRole::Follower, $coordinator->consensusRole());
@@ -691,7 +812,7 @@ final class ClusterCoordinatorTest extends TestCase
      */
     private function electedLeader(FakeConsensusMesh $mesh, RecordingLeadershipObserver $observer): ClusterCoordinator
     {
-        $coordinator = new ClusterCoordinator($this->config(), $mesh, $observer);
+        $coordinator = PeerTestVoting::coordinator($this->config(), $mesh, $observer);
         $coordinator->tick(0.0);
         $coordinator->tick(1.0);
         $coordinator->onVoteReply(new PeerVoteReplyDTO(1, true, 'b'));
@@ -746,9 +867,16 @@ final class FakeConsensusMesh implements ConsensusMesh
     /** @var ?Closure(int, bool): void Records or reacts to the local leadership claim */
     public ?Closure $onPublication = null;
 
-    public function onlineMasterIds(): array
+    /** @var ?Closure(PeerDTO): void Observes the exact outgoing frame at admission */
+    public ?Closure $onSend = null;
+
+    public function liveMasterFileId(string $nodeId): ?string
     {
-        return $this->online;
+        return in_array($nodeId, $this->online, true) ? PeerTestVoting::fileId($nodeId) : null;
+    }
+
+    public function publishLocalVoting(): void
+    {
     }
 
     /**
@@ -762,11 +890,13 @@ final class FakeConsensusMesh implements ConsensusMesh
 
     public function broadcastToMasters(PeerDTO $frame): void
     {
+        $this->onSend?->__invoke($frame);
         $this->broadcasts[] = $frame;
     }
 
     public function sendToMaster(string $nodeId, PeerDTO $frame): void
     {
+        $this->onSend?->__invoke($frame);
         $this->unicasts[] = ['nodeId' => $nodeId, 'frame' => $frame];
     }
 

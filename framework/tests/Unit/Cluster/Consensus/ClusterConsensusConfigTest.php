@@ -54,11 +54,11 @@ final class ClusterConsensusConfigTest extends TestCase
 
         $config = ClusterConsensusConfig::fromEnv(NodeIdentity::of('m4', 'Node m4', NodeRole::Master, []));
 
-        $this->assertFalse($config->isVoter());
-        $this->assertTrue($config->isVoter('m1'));
+        $this->assertFalse($config->isInitialVoter());
+        $this->assertTrue($config->isInitialVoter('m1'));
         $this->assertSame(['m1', 'm2', 'm3'], $config->masterSet, 'The set is taken as declared, without the local master');
         $this->assertSame(2, $config->quorumSize);
-        $this->assertTrue(ClusterConsensusConfig::fromEnv(NodeIdentity::of('m1', 'Node m1', NodeRole::Master, []))->isVoter());
+        $this->assertTrue(ClusterConsensusConfig::fromEnv(NodeIdentity::of('m1', 'Node m1', NodeRole::Master, []))->isInitialVoter());
     }
 
     public function testAnEmptyMasterSetIsStillRefused(): void

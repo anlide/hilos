@@ -174,9 +174,12 @@ final class PeerReleaseAheadOfWriteTest extends TestCase
         $start = $this->now;
         $voting = $this->session('l', 'v');
         $lastHeard = new ReflectionProperty($voting->writer(), 'lastHeardAt')->getValue($voting->writer());
+        $beforeLoss = count($this->hostPipe->deliveredFrames('l'));
+        $beforeRelease = hrtime(true) / 1e9;
         $this->voterPipe->cut();
         $toHost->cut();
         $this->network->run();
+        $afterRelease = hrtime(true) / 1e9;
         self::assertSame($lastHeard + 5.0, $voting->disconnectDeadline);
         $this->now = $start + 4.999;
         $this->network->within('l', function () use ($voting, $lastHeard): void {
@@ -184,18 +187,15 @@ final class PeerReleaseAheadOfWriteTest extends TestCase
             new ReflectionMethod($server, 'expireSession')->invoke($server, $voting, $voting->disconnectGeneration, $lastHeard + 4.999);
             $this->leader->tick($this->now);
         });
-        self::assertTrue($this->leader->amLeader());
-        $this->pulseDuringWrite('before-loss');
+        self::assertFalse($this->leader->amLeader());
+        $this->pulseDuringWrite('before-expiry');
 
-        $beforeLoss = count($this->hostPipe->deliveredFrames('l'));
         $this->now = $start + 5.0;
         $this->network->outlast('l', 'v');
         $this->network->outlast('v', 'h');
         $this->network->outlast('v', 'l');
         $this->network->within('l', fn () => $this->leader->tick($this->now));
-        $beforeRelease = hrtime(true) / 1e9;
         $this->network->run();
-        $afterRelease = hrtime(true) / 1e9;
         self::assertEquals([new MembershipLeadershipClaim(1, false)], $this->claimsSince($beforeLoss));
         self::assertTrue($this->hostSession->rtSyncStream()->isWriting());
         self::assertFalse($this->leader->amLeader());
@@ -327,7 +327,7 @@ final class PeerReleaseAheadOfWriteTest extends TestCase
                 Hilos::$env[EnvConstants::CLUSTER_ELECTION_TIMEOUT_MAX_MS]->int(),
                 Hilos::$env[EnvConstants::CLUSTER_HEARTBEAT_INTERVAL_MS]->int(),
             );
-            $coordinator = new ClusterCoordinator($config, $server, $observer);
+            $coordinator = PeerTestVoting::coordinator($config, $server, $observer);
             new ReflectionProperty($server, 'coordinator')->setValue($server, $coordinator);
             Hilos::$cluster->registerLeadership($coordinator);
             return $coordinator;

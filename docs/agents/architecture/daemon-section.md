@@ -60,7 +60,7 @@ An unfinished delivery names the leaf that will add it.
 | Cron rules and last firing | [CronRule](../../../framework/backend/Core/Daemon/Cron/CronRule.php) and its `lastFiredAt`: daemon rules belong to the master and run only on the leader; agent schedules belong to the agents and run wherever those agents live | Master cron part on change and once a minute; agent schedules from the agents themselves |
 | HTTP server, including agent addresses | [HttpRouter](../../../framework/backend/API/Router/HttpRouter.php) counts every answer per registered route in hourly cells (`HttpRouteTraffic`) | `http` part: host, port, countingSince, routes and unrouted; on change and once a minute |
 | Process measurements | `DaemonStatus`, sampled by the master every five seconds; `DaemonStatusSource` serves its last sample | `measurements` part: on change of the rounded sample, once a minute, forced when the node agent starts |
-| Leader, quorum, term | [Leadership](../../../framework/backend/Cluster/Leadership.php) and [ClusterCoordinator](../../../framework/backend/Cluster/Consensus/ClusterCoordinator.php) | `standing.consensus`: role, term, recognised leader, and quorum view (live masters of the static set, set size, majority) |
+| Leader, quorum, term | [ConsensusInspection](../../../framework/backend/Cluster/Consensus/ConsensusInspection.php) of the local coordinator | `standing.consensus`: role, current term, recognised leader, and `quorum.{online,masters,needed}` from the saved voter set |
 | Clock gap to the leader | `ClusterClock` held by the leader's master | `standing.clock` in the leader's frame; null on other nodes |
 | Node sessions and connections | The master's own handshaked WebSocket clients | `standing.sessions` / `standing.connections`; sessions are distinct session tokens among those clients |
 | Registered command listener port | The master's registered `CommandServer` | Required-nullable `standing.commandPort`, read from `CommandServer::getPort()` (0..65535 or null) and carried through the shared `DaemonMasterStandingSignalData` standing serializer into the whole node picture and collector portion |
@@ -68,6 +68,20 @@ An unfinished delivery names the leaf that will add it.
 The master does not read the on-disk `.env` for the section. The node agent reads
 the environment and that file itself.
 A worker may read the file; the master loop may not.
+
+One coordinator sample supplies the quorum numbers. `online` counts the
+matching live pairs, `masters` is the full saved set size, and `needed` is
+that set's majority. `standing.consensus` is null before voter-set readiness
+and on a slave. The whole standing frame still carries the node's other facts
+and completes the forced standing send before a requested node report can
+finish. The overview uses the recognized leader's consensus or, in its
+absence, the consensus of the online master with the highest reported term
+among masters with a consensus sample.
+
+The full record and local voting eligibility are available through the
+[test-only inspector](daemon-lifecycle.md#r4-operator-and-administrator-actions).
+A slave's inspector can show the fresh record of its current direct leader
+while that source is usable.
 
 The master reads `commandPort` from its registered command listener; it does no
 I/O or environment scan and adds no environment key for this field. Browser

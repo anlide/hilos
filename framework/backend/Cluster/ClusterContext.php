@@ -1446,6 +1446,11 @@ final class ClusterContext
      * term and role; placements are empty on any non-leader, since that view is
      * leader-owned soft-state. Reports only `enabled: false` when cluster mode is off.
      *
+     * A master reports its last saved voter record even during initial assembly or
+     * conflict. A worker reports the record of its current direct leader while that
+     * source is fresh. The threshold belongs to the reported record, and the vote
+     * and quorum fields report the local node's participation.
+     *
      * It also reports the browser side of the mesh (HIL-668): how many connections this node's
      * index holds for each node, and how many cross-node deliveries it has accepted for its own
      * browsers. Those two are what a scenario asserts on, because the delivery itself ends at a
@@ -1504,6 +1509,12 @@ final class ClusterContext
 
         $leadership = $this->leadership();
         $consensus = $leadership instanceof ConsensusInspection ? $leadership : null;
+        $coordinator = $leadership instanceof ClusterCoordinator ? $leadership : null;
+        $voterRecord = match (true) {
+            $coordinator !== null => $coordinator->voterRecord(),
+            $this->peerSessionInspector instanceof PeerServer => $this->peerSessionInspector->leaderVoterRecord(),
+            default => null,
+        };
         $replicas = $this->rtReplicaInspector?->inspectRtReplicas() ?? [];
         $peerSessions = $this->peerSessionInspector?->inspectPeerSessions() ?? [];
         $hostedAgents = $this->placement()?->hostedAgents();
@@ -1533,6 +1544,10 @@ final class ClusterContext
             ClusterCommandConstants::FIELD_TERM => $consensus?->term(),
             ClusterCommandConstants::FIELD_CONSENSUS_ROLE => $consensus?->consensusRole()->value,
             ClusterCommandConstants::FIELD_HAS_QUORUM => $leadership->hasQuorum(),
+            ClusterCommandConstants::FIELD_VOTER_SET => $voterRecord?->toArray(),
+            ClusterCommandConstants::FIELD_QUORUM_SIZE => $voterRecord?->quorumSize(),
+            ClusterCommandConstants::FIELD_HAS_VOTE => $coordinator?->hasVote() ?? false,
+            ClusterCommandConstants::FIELD_VOTING_STATE => $coordinator?->votingState(),
             ClusterCommandConstants::FIELD_NODES => $nodes,
             ClusterCommandConstants::FIELD_PLACEMENTS => $this->inspectPlacements(),
             ClusterCommandConstants::FIELD_PLACEMENT_SNAPSHOT => $this->placement()?->placementSnapshot()?->toArray(),

@@ -1850,7 +1850,9 @@ final class NodeDrainNetworkTest extends TestCase
             $placement = new ClusterPlacement($id, $server, $this->executors[$id]);
             $voters = $id === 'm' ? ['a'] : [$id];
             $leadership = in_array($id, ['a', 'b', 'm'], true)
-                ? new ClusterCoordinator(new ClusterConsensusConfig($id, $voters, 1, 1000, 1000, 100), $server, new PlacementEvents($placement))
+                ? PeerTestVoting::coordinator(
+                    new ClusterConsensusConfig($id, $voters, 1, 1000, 1000, 100), $server, new PlacementEvents($placement),
+                )
                 : new MembershipLeadership();
             Closure::bind(static function () use ($server, $placement, $leadership): void {
                 $server->placement = $placement;

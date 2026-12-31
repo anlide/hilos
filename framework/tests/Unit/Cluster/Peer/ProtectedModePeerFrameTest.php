@@ -36,7 +36,6 @@ use ReflectionProperty;
 use Hilos\Cluster\Leadership;
 use Hilos\Cluster\LeadershipObserver;
 use Hilos\Cluster\Consensus\ClusterConsensusConfig;
-use Hilos\Cluster\Consensus\ClusterCoordinator;
 use Hilos\Cluster\Consensus\ConsensusInspection;
 use Hilos\Cluster\Peer\DTO\PeerPlaceAgentDTO;
 use Hilos\Cluster\Peer\DTO\PeerTopicResyncDTO;
@@ -73,9 +72,11 @@ use Hilos\Runtime\State\Item\ProtectedModeRuntime;
 use Hilos\Cluster\Exception\PeerTransportException;
 use Hilos\Cluster\NodeIdentity;
 use Hilos\Cluster\NodeRole;
+use Hilos\Cluster\NullLeadershipObserver;
 use Hilos\Cluster\Peer\DTO\PeerDbReHydrateDTO;
 use Hilos\Cluster\Peer\DTO\PeerDTO;
 use Hilos\Cluster\Peer\DTO\PeerHeartbeatDTO;
+use Hilos\Cluster\Peer\DTO\PeerVoteReplyDTO;
 use Hilos\Cluster\Peer\DTO\PeerProtectedModeDisableDTO;
 use Hilos\Cluster\Peer\DTO\PeerProtectedModeEnableDTO;
 use Hilos\Cluster\Peer\DTO\PeerProtectedModeReadyDTO;
@@ -164,7 +165,7 @@ final class ProtectedModePeerFrameTest extends TestCase
         $stream->send(new RtSyncCreatedSignalData('test_collection', 'row',
             ['blob' => str_repeat('x', RtSyncStreamFrame::MAX_PART_BYTES)]), 'node-a');
         $firstPosition = $session->session->nextPosition();
-        $membership = PeerTestMembership::snapshot(leadership: new MembershipLeadershipClaim(1, true));
+        $membership = PeerTestMembership::snapshot(leadership: new MembershipLeadershipClaim(1, true), master: 'leader');
         $server->sendToNode('follower', $membership);
         $first = new FreezeIntent(1, null, [], []);
         $next = $first->withRelease('released', null);
@@ -610,7 +611,10 @@ final class ProtectedModePeerFrameTest extends TestCase
         self::assertFalse($recovery->canceled);
 
         $membership = new PeerTopicSnapshotDTO(PeerTopicName::Membership, 1,
-            new MembershipPicture([], new MembershipLeadershipClaim(2, true), null, PeerTestMembership::open()));
+            new MembershipPicture(
+                [], new MembershipLeadershipClaim(2, true), null, PeerTestMembership::open(), PeerTestVoting::forRole('successor'),
+            ),
+        );
         socket_write($new[1], $this->peerSession->lines($new[0], $membership, $oldPicture)
             . $this->peerSession->requestLine($new[0], $stop, $secondRequest));
         $new[0]->read();
@@ -669,7 +673,7 @@ final class ProtectedModePeerFrameTest extends TestCase
         }
         $source = $oldLink ?? $peer;
         $oldMembership = new PeerTopicSnapshotDTO(PeerTopicName::Membership, 1,
-            new MembershipPicture([], new MembershipLeadershipClaim(7, true), null, PeerTestMembership::open()));
+            new MembershipPicture([], new MembershipLeadershipClaim(7, true), null, PeerTestMembership::open(), PeerTestVoting::forRole('leader')));
         $oldPicture = new PeerTopicSnapshotDTO(PeerTopicName::RtClaimRefusals, 1, new RtClaimRefusalsPicture([$oldRefusal]));
         $stale = $this->peerSession->lines($source[0], $oldMembership, $oldPicture)
             . $this->peerSession->requestLine($source[0], $oldStop, new PeerRequestWire(3, PHP_INT_MAX))
@@ -857,8 +861,7 @@ final class ProtectedModePeerFrameTest extends TestCase
         $server = $this->protectedModePeerServer();
         $sync = new ClusterProtectedMode('node-a', $server, $this->createStub(ProtectedModeExecutor::class));
         try {
-            $term = $this->leadProtectedModePeer($server, $sync, $loop);
-            $peer = $this->protectedModePeerLink($server, 'node-b', NodeRole::Master);
+            [$term, $peer] = $this->leadProtectedModePeer($server, $sync, $loop);
             $held = $server->freezeSession('node-b');
             self::assertNotNull($held);
             $server->onTick();
@@ -921,8 +924,7 @@ final class ProtectedModePeerFrameTest extends TestCase
         $executor->expects(self::never())->method('enterVerificationWindow');
         $sync = new ClusterProtectedMode('node-a', $server, $executor);
         try {
-            $term = $this->leadProtectedModePeer($server, $sync, $loop);
-            $peer = $this->protectedModePeerLink($server, 'node-b', NodeRole::Master);
+            [$term, $peer] = $this->leadProtectedModePeer($server, $sync, $loop);
             [$link, $far] = $peer;
             $held = $server->freezeSession('node-b');
             $this->protectedModePeerFrames($peer);
@@ -956,8 +958,7 @@ final class ProtectedModePeerFrameTest extends TestCase
         $server = $this->protectedModePeerServer();
         $sync = new ClusterProtectedMode('node-a', $server, $this->createStub(ProtectedModeExecutor::class));
         try {
-            $term = $this->leadProtectedModePeer($server, $sync, $loop);
-            $peer = $this->protectedModePeerLink($server, 'node-b', NodeRole::Master);
+            [$term, $peer, $witness] = $this->leadProtectedModePeer($server, $sync, $loop);
             [$link, $far] = $peer;
             $held = $server->freezeSession('node-b');
             $descriptor = new ProtectedModeQuiesceData('restore', 'backup', null, 'node-a', null, 'successor');
@@ -980,6 +981,7 @@ final class ProtectedModePeerFrameTest extends TestCase
             $loop->tick();
             $server->onTick();
             $wire = $this->protectedModePeerFrames($peer);
+            $this->protectedModePeerFrames($witness);
             $freeze = array_values(array_filter($wire, static fn (PeerDTO $frame): bool => $frame instanceof PeerFreezePartDTO
                 && $frame->kind === PeerFreezePartDTO::CHANGE));
             self::assertEquals([new FreezeChange(FreezeChange::KIND_INTENT, $intent)], array_map(self::freezeChange(...), $freeze));
@@ -992,6 +994,7 @@ final class ProtectedModePeerFrameTest extends TestCase
             $loop->tick();
             $server->onTick();
             $this->protectedModePeerFrames($peer);
+            $this->protectedModePeerFrames($witness);
             self::assertTrue($server->isReadyToShutdown());
         } finally {
             $server->closeListener();
@@ -1004,9 +1007,9 @@ final class ProtectedModePeerFrameTest extends TestCase
      * @param PeerServer $server Server with no listener
      * @param ClusterProtectedMode $sync Freeze owner under test
      * @param EventLoop $loop Shared native loop
-     * @return int Term won by the local consensus member
+     * @return array{int, array{PeerLink, Socket}, array{PeerLink, Socket}} Won term and working voter connections
      */
-    private function leadProtectedModePeer(PeerServer $server, ClusterProtectedMode $sync, EventLoop $loop): int
+    private function leadProtectedModePeer(PeerServer $server, ClusterProtectedMode $sync, EventLoop $loop): array
     {
         Hilos::$cluster->registry()->seedLocal(
             NodeIdentity::of('node-a', 'Local node', NodeRole::Master, []),
@@ -1016,17 +1019,18 @@ final class ProtectedModePeerFrameTest extends TestCase
         $observer = $this->createStub(LeadershipObserver::class);
         $observer->method('onBecameLeader')->willReturnCallback($sync->onBecameLeader(...));
         $observer->method('onLostLeadership')->willReturnCallback($sync->onLostLeadership(...));
-        // The peer is in the set, so its heartbeat can end this leadership; a quorum of one elects without its vote.
-        $config = new ClusterConsensusConfig('node-a', ['node-a', 'node-b'], 1, 1000, 1000, 100);
-        $consensus = new ClusterCoordinator($config, $server, $observer);
+        $config = new ClusterConsensusConfig('node-a', ['node-a', 'node-b', 'witness'], 2, 1000, 1000, 100);
+        $consensus = PeerTestVoting::coordinator($config, $server, $observer);
         new ReflectionProperty(PeerServer::class, 'coordinator')->setValue($server, $consensus);
         Hilos::$cluster->registerLeadership($consensus);
         $server->registerProtectedMode($sync);
+        $witness = $this->protectedModePeerLink($server, 'witness', NodeRole::Master);
         $consensus->tick(0.0);
         $consensus->tick(2.0);
+        $consensus->onVoteReply(new PeerVoteReplyDTO(1, true, 'witness'));
         self::assertTrue($consensus->amLeader());
         $server->attachEventLoop($loop);
-        return $consensus->term();
+        return [$consensus->term(), $this->protectedModePeerLink($server, 'node-b', NodeRole::Master), $witness];
     }
 
     /** @return iterable<string, array{NodeRole}> Every clustered process owns the native sync seam */
@@ -1130,7 +1134,9 @@ final class ProtectedModePeerFrameTest extends TestCase
         Hilos::$cluster->registry()->merge(NodeIdentity::of('unlinked', 'Unlinked', NodeRole::Master, []), true, 0.0);
 
         $this->assertSame(['master', 'slave'], $server->followerNodeIds());
-        $this->assertSame(['node-a', 'master', 'unlinked'], $server->onlineMasterIds());
+        $this->assertSame(PeerTestVoting::fileId('master'), $server->liveMasterFileId('master'));
+        $this->assertNull($server->liveMasterFileId('unlinked'));
+        $this->assertNull($server->liveMasterFileId('slave'));
 
         $slave[0]->markShouldClose();
         $this->assertSame(['master'], $server->followerNodeIds());
@@ -1249,11 +1255,20 @@ final class ProtectedModePeerFrameTest extends TestCase
         $this->protectedModePeerFrames($master);
         $this->protectedModePeerFrames($slave);
 
-        $server->broadcastToMasters(new PeerHeartbeatDTO(7, 'node-a', true));
+        $coordinator = PeerTestVoting::coordinator(
+            new ClusterConsensusConfig('node-a', ['master', 'node-a'], 2, 1000, 1000, 100),
+            $server, new NullLeadershipObserver(), savedTerm: 6,
+        );
+        new ReflectionProperty(PeerServer::class, 'coordinator')->setValue($server, $coordinator);
+        $coordinator->tick(0.0);
+        $coordinator->tick(1.0);
+        $coordinator->onVoteReply(new PeerVoteReplyDTO(7, true, 'master'));
+        $this->protectedModePeerFrames($master);
+        $this->protectedModePeerFrames($slave);
+        $coordinator->tick(2.0);
 
         $frames = $this->protectedModePeerFrames($master);
-        $this->assertCount(1, $frames);
-        $this->assertInstanceOf(PeerHeartbeatDTO::class, $frames[0]);
+        $this->assertEquals([new PeerHeartbeatDTO(7, 'node-a', false)], $frames);
         $this->assertSame([], $this->protectedModePeerFrames($slave));
     }
 

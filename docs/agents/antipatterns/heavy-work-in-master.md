@@ -157,11 +157,12 @@ targets the runtime path, not bootstrap.
 
 Two file writes on the runtime path are excepted, each by name.
 
-The master itself synchronously writes the file with its voter set, term and
-vote, because an answer of "saved" has to survive a restart
-(not in the code yet — HIL-2783). The project owner weighed this and decided it
-on 2026-12-22 for that file alone. The price is a pause of the loop on every
-write, measured on the test box: median 12 ms, maximum 37 ms; see
+The master synchronously writes its own voter-set file, which holds the voter
+set, term and vote. A save completes after the replacement file and its
+directory entry have been synced to disk, so the state survives a restart.
+The project owner approved this exception on 2026-12-22 for that file alone.
+Each write pauses the event loop. On the test box, writes took a median of
+12 ms and a maximum of 37 ms. See
 [Owner Decisions And Cost](../architecture/voter-set-change.md#owner-decisions-and-cost).
 
 A node's master synchronously writes `placement-mode.state.json`, the file with

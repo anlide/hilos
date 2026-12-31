@@ -4,13 +4,13 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Unit;
 
+use Hilos\Tests\Unit\Cluster\Peer\PeerTestVoting;
 use Closure;
 use Hilos\Cluster\Admission\NodeAdmissionControl;
 use Hilos\Cluster\Admission\NodeAdmissionMesh;
 use Hilos\Cluster\ClusterContext;
 use Hilos\Cluster\ClusterLeaderCommands;
 use Hilos\Cluster\Consensus\ClusterConsensusConfig;
-use Hilos\Cluster\Consensus\ClusterCoordinator;
 use Hilos\Cluster\NodeIdentity;
 use Hilos\Cluster\NodeRole;
 use Hilos\Cluster\NullLeadershipObserver;
@@ -878,7 +878,7 @@ final class CommandClientDeadlineTest extends TestCase
         $leader = $network->server('a');
         $entry = $network->server('s');
         $network->within('a', static function () use ($leader): void {
-            $coordinator = new ClusterCoordinator(new ClusterConsensusConfig('a', ['a'], 1, 1000, 1000, 100), $leader,
+            $coordinator = PeerTestVoting::coordinator(new ClusterConsensusConfig('a', ['a'], 1, 1000, 1000, 100), $leader,
                 new NullLeadershipObserver());
             new ReflectionProperty(PeerServer::class, 'coordinator')->setValue($leader, $coordinator);
             Hilos::$cluster->registerLeadership($coordinator);
@@ -909,7 +909,7 @@ final class CommandClientDeadlineTest extends TestCase
             $server = $network->server('a');
             $network->within('a', static function () use ($server, $mesh, $exercise, $drains): void {
                 $cluster = Hilos::$cluster;
-                $coordinator = new ClusterCoordinator(new ClusterConsensusConfig('a', ['a'], 1, 1000, 1000, 100), $server,
+                $coordinator = PeerTestVoting::coordinator(new ClusterConsensusConfig('a', ['a'], 1, 1000, 1000, 100), $server,
                     new NullLeadershipObserver());
                 $cluster->registerLeadership($coordinator);
                 $coordinator->tick(1000.0);

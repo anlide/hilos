@@ -6,6 +6,8 @@ namespace Hilos\Cluster\Peer\Topic;
 
 use Closure;
 use Hilos\Cluster\BrowserEntranceState;
+use Hilos\Cluster\Consensus\VoterPair;
+use Hilos\Cluster\Consensus\VoterSetRecord;
 use Hilos\Cluster\Exception\ClusterException;
 use Hilos\Cluster\NodeRole;
 use Hilos\Cluster\Peer\DTO\PeerNodeEntry;
@@ -32,6 +34,7 @@ final class MembershipTopic
      * @param NodePlacementModeState $placement Placement mode the local node starts in
      * @param Closure(PeerNodeSession): bool $isCurrent Checks the peer server's live session for this owner
      * @param Closure(PeerNodeSession, PeerTopicSnapshotDTO|PeerTopicChangeDTO, string): bool $send Admits a publication to its exact session
+     * @param ?MembershipVoting $voting Local voter fact at startup, null for a slave
      * @param ?BrowserEntranceState $browserEntrance State of the local browser entrance named so far, null for none
      */
     public function __construct(
@@ -39,6 +42,7 @@ final class MembershipTopic
         NodePlacementModeState $placement,
         private readonly Closure $isCurrent,
         Closure $send,
+        ?MembershipVoting $voting,
         ?BrowserEntranceState $browserEntrance = null,
     ) {
         $this->localNodeId = $local->nodeId;
@@ -49,6 +53,7 @@ final class MembershipTopic
             $leadership,
             null,
             new MembershipPlacement($placement->mode, $placement->revision),
+            $voting,
             $browserEntrance === null ? null : new MembershipBrowserEntrance($browserEntrance),
         );
         $this->publisher = new PeerTopicPublisher(PeerTopicName::Membership, $picture, $send);
@@ -115,11 +120,55 @@ final class MembershipTopic
         foreach ($sessions as $owner) {
             $copy = $this->copies[$owner->nodeId] ?? null;
             $picture = $copy?->picture;
-            if ($owner->identity?->role === NodeRole::Master && $copy?->fresh
-                && $picture instanceof MembershipPicture && $picture->leadership !== null) {
+            if ($owner->identity?->role !== NodeRole::Master || $copy?->isFreshFor($owner) !== true
+                || !$picture instanceof MembershipPicture || $picture->leadership === null) {
+                continue;
+            }
+            if (!$picture->leadership->leads || self::leadingVoting($owner, $picture) !== null) {
                 yield $owner->nodeId => $picture->leadership;
             }
         }
+    }
+
+    /**
+     * @param PeerNodeSession $owner Direct master whose claim won the worker's observation
+     * @return ?VoterSetRecord Latest record that names the claimant's exact pair in that term
+     */
+    public function leaderVoterRecord(PeerNodeSession $owner): ?VoterSetRecord
+    {
+        $copy = $this->copies[$owner->nodeId] ?? null;
+        $picture = $copy?->isFreshFor($owner) === true ? $copy->picture : null;
+        return $picture instanceof MembershipPicture && $picture->leadership?->leads === true
+            ? self::leadingVoting($owner, $picture)?->record : null;
+    }
+
+    /**
+     * @param PeerNodeSession $owner Direct master presenting its own authority
+     * @param MembershipPicture $picture Contiguous picture from the same start
+     * @return ?MembershipVoting Latest fact compatible with the leadership claim and file pair
+     */
+    private static function leadingVoting(PeerNodeSession $owner, MembershipPicture $picture): ?MembershipVoting
+    {
+        $voting = $picture->voting;
+        $handshake = $owner->handshakeVoting;
+        if ($voting === null || $handshake === null || $voting->fileId !== $handshake->fileId
+            || $handshake->state === MembershipVoting::STATE_CONFLICT || $voting->state === MembershipVoting::STATE_CONFLICT) {
+            return null;
+        }
+        $record = $voting->record;
+        $announced = $handshake->record;
+        if ($announced !== null && $record !== null && [$announced->term, $announced->number] === [$record->term, $record->number]
+            && $announced->toArray() !== $record->toArray()) {
+            return null;
+        }
+        if ($announced !== null && ($record === null || [$announced->term, $announced->number] > [$record->term, $record->number])) {
+            $voting = $handshake;
+            $record = $announced;
+        }
+        $voters = $record?->voters ?? $voting->initialPairs ?? [];
+        return ($record === null || $record->term <= $picture->leadership->term)
+            && array_any($voters, static fn (VoterPair $pair): bool => $pair->nodeId === $owner->nodeId && $pair->fileId === $voting->fileId)
+            ? $voting : null;
     }
 
     /**
@@ -132,6 +181,48 @@ final class MembershipTopic
         $picture = $copy?->isFreshFor($owner) === true ? $copy->picture : null;
 
         return $picture instanceof MembershipPicture ? $picture->placement : null;
+    }
+
+    /** @return ?MembershipVoting The local fact shared by the membership picture and handshakes */
+    public function localVoting(): ?MembershipVoting
+    {
+        /** @var MembershipPicture $picture */
+        $picture = $this->publisher->currentPicture();
+        return $picture->voting;
+    }
+
+    /**
+     * @param MembershipVoting $voting New local fact projected from a confirmed save or a local conflict
+     * @throws ClusterException When the voting fact cannot be published
+     * @throws RandomException When a membership recipient's session end encounters an entropy refusal
+     */
+    public function publishVoting(MembershipVoting $voting): void
+    {
+        if ($this->localVoting() != $voting) {
+            $this->publish(new MembershipChange($voting));
+        }
+    }
+
+    /**
+     * @internal Continue election delivery after earlier voting facts have visited their recipients.
+     * @param Closure(): void $send Delivers an election frame if its term and route are still current
+     * @param ?PeerNodeSession $recipient Exact recipient of an addressed vote reply
+     * @throws ClusterException When the deferred sender fails
+     * @throws RandomException When session cleanup cannot obtain entropy
+     */
+    public function afterVotingPublication(Closure $send, ?PeerNodeSession $recipient = null): void
+    {
+        try {
+            if ($recipient === null) {
+                $this->publisher->afterCurrent(static function (): void {}, complete: $send);
+            } else {
+                $this->publisher->afterCurrent($send, recipient: $recipient);
+            }
+        } catch (RandomException $fatal) {
+            throw $fatal;
+        } catch (Throwable $failure) {
+            throw new ClusterException("Could not deliver consensus after membership for {$this->localNodeId}", previous: $failure);
+        }
     }
 
     /**

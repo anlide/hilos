@@ -635,6 +635,9 @@ abstract class DaemonManager extends BaseManager implements
      */
     protected DaemonDeparture $departure = DaemonDeparture::Stopped;
 
+    /** The primary cause of a departure requested by the consensus owner. */
+    private ?HilosException $voterSetWriteFailure = null;
+
     /** @var float Shutdown timeout in seconds */
     protected float $shutdownTimeout = 20.0;
 
@@ -1853,6 +1856,10 @@ abstract class DaemonManager extends BaseManager implements
         } catch (Throwable $retirementFailure) {
             $failure = self::preferEntropyFailure($failure, $retirementFailure);
         }
+        if ($this->voterSetWriteFailure !== null) {
+            ShutdownDiagnostics::voterSetDeparted($this->logException(...), $this->departure, $failure);
+            return $this->departure;
+        }
         if ($failure !== null) {
             throw $failure;
         }
@@ -2152,6 +2159,10 @@ abstract class DaemonManager extends BaseManager implements
 
             // Tick all servers (process clients)
             $this->tickServers();
+
+            if ($this->voterSetWriteFailure !== null && $this->shutdownStartTime === null) {
+                return;
+            }
 
             // Dispatch the per-iteration hook for the current node lifecycle phase
             $this->runMasterDuty($this->dispatchRoleTick(...), $this->detachRoleTickEventLoop(...));
@@ -3698,14 +3709,7 @@ abstract class DaemonManager extends BaseManager implements
 
         $clustered = Hilos::$cluster?->isEnabled() === true;
         $leadership = $clustered ? Hilos::$cluster->leadership() : null;
-        $consensus = $leadership instanceof ConsensusInspection ? new DaemonConsensusPicture(
-            $leadership->consensusRole(),
-            $leadership->term(),
-            $leadership->leaderId(),
-            $leadership->onlineMasterCount(),
-            $leadership->masterSetSize(),
-            $leadership->quorumSize(),
-        ) : null;
+        $consensus = $leadership instanceof ConsensusInspection ? DaemonConsensusPicture::fromInspection($leadership) : null;
 
         $clockSource = $clustered && Hilos::$cluster->amLeader() ? Hilos::$cluster->clock() : null;
         $clock = null;
@@ -3747,6 +3751,25 @@ abstract class DaemonManager extends BaseManager implements
         Logger::error('Secure random source refused; stopping this node: ' . $exception->getMessage());
         $this->departure = DaemonDeparture::Failed;
         $this->shouldExit = true;
+    }
+
+    /**
+     * The consensus owner has already withdrawn local authority. Request normal
+     * shutdown and move diagnostics off the disk that refused the publication.
+     *
+     * @internal
+     * @param HilosException $failure First refusal from the voter set store
+     */
+    final public function requestVoterSetFailureStop(HilosException $failure): void
+    {
+        if ($this->voterSetWriteFailure !== null) {
+            return;
+        }
+        $this->voterSetWriteFailure = $failure;
+        $this->departure = DaemonDeparture::Failed;
+        $this->shouldExit = true;
+
+        ShutdownDiagnostics::voterSetFailed($this->logException(...), $failure);
     }
 
     /**
@@ -3803,35 +3826,28 @@ abstract class DaemonManager extends BaseManager implements
         $this->detachReadinessEventLoop();
         $this->detachBrowserEntranceEventLoop();
         $this->detachCronEventLoop();
-        // Planned graceful-leave: fire the broad work-stop directive locally so the
-        // project can persist and stop its in-flight work before the node departs the
-        // cluster. The peer transport announces the departure with a NodeLeaving frame
-        // in its own prepareShutdown(). Gated on cluster mode so a standalone daemon is
-        // unchanged. Distinct from onLostLeadership: a leaving follower loses no
-        // leadership yet must still halt business work. The hook is a project's own code
-        // and it is invited to persist, so it is contained: a throw from it would leave
-        // every server below without its prepareShutdown, and the cluster without the
-        // announcement that PeerServer sends from there.
+        $logFailure = fn (string $step, Throwable $failure) => ShutdownDiagnostics::preparationFailed(
+            $this->logException(...),
+            $this->voterSetWriteFailure !== null,
+            $step,
+            $failure,
+        );
+
+        // Let the project persist and stop work on any departing cluster node, including
+        // a follower. PeerServer announces the departure in prepareShutdown(), which runs
+        // after this hook even when the hook throws and its diagnostic can be recorded.
         if ($this->clusterEnabled()) {
             try {
                 $this->onClusterWorkStop();
             } catch (Throwable $failure) {
-                $this->logException(sprintf(
-                    'Work-stop directive failed on the way out: %s - %s',
-                    get_class($failure),
-                    $failure->getMessage()
-                ));
+                $logFailure('Work-stop directive failed on the way out', $failure);
             }
         }
 
         try {
             $this->closeBrowserEntrance();
         } catch (Throwable $failure) {
-            $this->logException(sprintf(
-                'Closing the browser entrance failed on the way out: %s - %s',
-                get_class($failure),
-                $failure->getMessage()
-            ));
+            $logFailure('Closing the browser entrance failed on the way out', $failure);
         }
 
         // Tell all servers to prepare for shutdown. Each on its own, because the point of
@@ -3842,12 +3858,7 @@ abstract class DaemonManager extends BaseManager implements
             try {
                 $server->prepareShutdown();
             } catch (Throwable $failure) {
-                $this->logException(sprintf(
-                    'Server %s failed to prepare for shutdown: %s - %s',
-                    $server->getServerName(),
-                    get_class($failure),
-                    $failure->getMessage()
-                ));
+                $logFailure('Server ' . $server->getServerName() . ' failed to prepare for shutdown', $failure);
             }
         }
         $this->signalDispatcher?->beginShutdown();
@@ -4009,6 +4020,7 @@ abstract class DaemonManager extends BaseManager implements
         // The same shape once more, for the server that starts agents: an agent coming up has
         // to be told which sockets are still on the wire (HIL-664), and only the master knows.
         if ($server instanceof WorkerServer) {
+            $server->setVoterSetWriteFailureReader(fn (): bool => $this->voterSetWriteFailure !== null);
             $server->setDeliveryCleanup($this->signalDispatcher()->workerDeliveryCleanup());
             $server->setAgentSignalHolds($this->agentSignalHolds());
             $server->setLiveConnectionRoster($this);
@@ -18538,6 +18550,10 @@ abstract class DaemonManager extends BaseManager implements
      */
     private function dispatchRoleTick(): void
     {
+        if ($this->voterSetWriteFailure !== null) {
+            $this->detachRoleTickEventLoop();
+            return;
+        }
         $this->reconcileRoleTickSource();
         if ($this->roleTickDetached) {
             return;

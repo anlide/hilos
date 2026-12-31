@@ -35,9 +35,12 @@ use Hilos\Fs\ClusterDirectoryMarker;
  * one judge but every link: a leader judging alone would find the stranger already linked to every
  * other node, and there is no leader before the first election.
  *
- * A new kind is a new key here, not a second mechanism. The markers are read once at the start of
- * the daemon ({@see PeerModule}) and live in memory; the handshake touches neither the database nor
- * the disk.
+ * Add each new marker kind as a key here. The markers and restored placement mode are in memory
+ * before the peer listener opens ({@see PeerModule}). Marker comparison uses the in-memory values.
+ * After an initial or resumed direct link becomes current, voter set reconciliation can durably
+ * publish the master's own voter file under the synchronous write exception in
+ * docs/agents/antipatterns/heavy-work-in-master.md, *Exceptions*. A failed publication closes
+ * consensus participation and requests node shutdown with an error.
  */
 final readonly class PeerMarkers
 {

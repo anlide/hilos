@@ -47,13 +47,13 @@ interface NodeAdmissionMesh
      * Such a node belongs to the cluster by configuration, and its first run is no news to the leader.
      *
      * @param string $nodeId Node to ask about
-     * @return bool True for the local node, a master with a vote and a seed
+     * @return bool True for this node, an initial voter or a seed
      */
     public function isStartupKnownNode(string $nodeId): bool;
 
     /**
      * @param string $nodeId Node to ask about
-     * @return bool Whether the master set this node counts the quorum over names the node; false on a node with no consensus
+     * @return bool Whether a live master has the exact pair named by the saved voter set
      */
     public function isVoter(string $nodeId): bool;
 }

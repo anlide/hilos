@@ -10,6 +10,11 @@ use Hilos\Cluster\Admission\NodeAdmissionControl;
 use Hilos\Cluster\BrowserEntranceState;
 use Hilos\Cluster\ClusterContext;
 use Hilos\Cluster\ClusterNode;
+use Hilos\Cluster\Consensus\LocalVoterSet;
+use Hilos\Cluster\Consensus\VoterPair;
+use Hilos\Cluster\Consensus\VoterSetRecord;
+use Hilos\Cluster\Consensus\VoterSetState;
+use Hilos\Cluster\Consensus\VoterSetStore;
 use Hilos\Cluster\Exception\NodePlacementModeUnreadableException;
 use Hilos\Cluster\NodeIdentity;
 use Hilos\Cluster\NodeRole;
@@ -38,12 +43,15 @@ use Hilos\Core\Daemon\DaemonManager;
 use Hilos\Core\Daemon\Module\PeerModule;
 use Hilos\Core\Router\SignalRouter;
 use Hilos\Environment\EnvAccessor;
+use Hilos\Fs\Exception\FileReadException;
+use Hilos\Fs\Exception\FileWriteException;
 use Hilos\Hilos;
 use Hilos\Runtime\View\Context\RtContext;
 use Hilos\Socket\Server\ServerInterface;
 use Hilos\Tests\Unit\Cluster\Peer\PeerTestMarkers;
 use Hilos\Utils\Logger;
 use PHPUnit\Framework\TestCase;
+use Random\RandomException;
 use ReflectionMethod;
 use ReflectionProperty;
 
@@ -62,6 +70,8 @@ use ReflectionProperty;
  */
 final class ClusterPolicySeamTest extends TestCase
 {
+    private const string FILE_ID = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+
     /** @var ?EnvAccessor Previous env accessor to restore after the test */
     private ?EnvAccessor $previousEnv = null;
 
@@ -96,6 +106,7 @@ final class ClusterPolicySeamTest extends TestCase
         putenv('CLUSTER_NODE_ID=node-a');
         putenv('CLUSTER_NODE_NAME=Local node');
         putenv('CLUSTER_NODE_ROLE=slave');
+        putenv('CLUSTER_MASTER_SET=node-a');
         putenv('CLUSTER_PEER_HOST=127.0.0.1');
         putenv('CLUSTER_PEER_PORT=0');
         putenv('CLUSTER_SEEDS=');
@@ -131,6 +142,7 @@ final class ClusterPolicySeamTest extends TestCase
             'CLUSTER_NODE_ID',
             'CLUSTER_NODE_NAME',
             'CLUSTER_NODE_ROLE',
+            'CLUSTER_MASTER_SET',
             'CLUSTER_PEER_HOST',
             'CLUSTER_PEER_PORT',
             'CLUSTER_SEEDS',
@@ -304,6 +316,124 @@ final class ClusterPolicySeamTest extends TestCase
         } catch (NodePlacementModeUnreadableException) {
             $this->assertNull($daemon->captured, 'no peer server is built on a refused start');
         }
+    }
+
+    public function testTheMasterRepublishesItsWholeSnapshotBeforeReadingMarkersOrRegistering(): void
+    {
+        putenv('CLUSTER_NODE_ROLE=master');
+        $vote = new VoterPair('node-a', self::FILE_ID);
+        $saved = new VoterSetState(self::FILE_ID, 4, $vote, new VoterSetRecord(0, 1, [$vote], null));
+        $path = $this->logDirectory . '/' . VoterSetStore::FILE_NAME;
+        file_put_contents($path, json_encode($saved->toArray(), JSON_PRETTY_PRINT | JSON_THROW_ON_ERROR));
+        $daemon = new PolicySeamTestManager();
+        $module = new PeerModule(function () use ($daemon, $path, $saved): PeerMarkers {
+            self::assertNull($daemon->captured);
+            self::assertSame(json_encode($saved->toArray(), JSON_THROW_ON_ERROR), file_get_contents($path));
+            return PeerTestMarkers::shared();
+        });
+
+        $module->register($daemon, $this->context());
+
+        self::assertInstanceOf(PeerServer::class, $daemon->captured);
+        $local = new ReflectionProperty(PeerServer::class, 'localVoterSet')->getValue($daemon->captured);
+        self::assertSame(self::FILE_ID, $local->fileId);
+        self::assertSame($saved->toArray(), $local->state()->toArray());
+        self::assertSame([
+            'fileId' => self::FILE_ID,
+            'initialVoters' => ['node-a'],
+            'state' => 'active',
+            'initialPairs' => [$vote->toArray()],
+            'record' => null,
+            'quorumSize' => 1,
+        ], $daemon->captured->localVoting()?->toArray());
+    }
+
+    public function testTheMasterRefusesBootWhenDirectorySyncFailsAfterReplacingTheSnapshot(): void
+    {
+        putenv('CLUSTER_NODE_ROLE=master');
+        $pair = new VoterPair('node-a', self::FILE_ID);
+        $saved = new VoterSetState(self::FILE_ID, 0, null, new VoterSetRecord(0, 1, [$pair], null));
+        $path = $this->logDirectory . '/' . VoterSetStore::FILE_NAME;
+        file_put_contents($path, json_encode($saved->toArray(), JSON_PRETTY_PRINT | JSON_THROW_ON_ERROR));
+        $daemon = new PolicySeamTestManager();
+        $module = new PeerModule(
+            static fn (): never => self::fail('Markers must wait for confirmed recovery'),
+            fn (): LocalVoterSet => LocalVoterSet::restore(
+                fn (string $operation, string $target, Closure $perform): mixed =>
+                    $operation === 'sync' && $target === $this->logDirectory ? false : $perform(),
+            ),
+        );
+
+        try {
+            $module->register($daemon, $this->context());
+            self::fail('Directory synchronization must succeed before registration');
+        } catch (FileWriteException) {
+            self::assertNull($daemon->captured);
+            self::assertSame(json_encode($saved->toArray(), JSON_THROW_ON_ERROR), file_get_contents($path));
+        }
+    }
+
+    public function testAnAbsentSnapshotLeavesOnlyTheMasterFileIdentityInMemory(): void
+    {
+        putenv('CLUSTER_NODE_ROLE=master');
+        $server = $this->peerServerBuiltWith();
+
+        $local = new ReflectionProperty(PeerServer::class, 'localVoterSet')->getValue($server);
+        self::assertMatchesRegularExpression('/^[0-9a-f]{32}$/D', $local->fileId);
+        self::assertNull($local->state());
+        self::assertFileDoesNotExist($this->logDirectory . '/' . VoterSetStore::FILE_NAME);
+        self::assertSame([
+            'fileId' => $local->fileId,
+            'initialVoters' => ['node-a'],
+            'state' => 'empty',
+            'initialPairs' => null,
+            'record' => null,
+            'quorumSize' => null,
+        ], $server->localVoting()?->toArray());
+    }
+
+    public function testAnEntropyRefusalOnEmptyDiskPreventsMasterRegistration(): void
+    {
+        putenv('CLUSTER_NODE_ROLE=master');
+        $daemon = new PolicySeamTestManager();
+        $refusal = new RandomException('No entropy for the local voter identity');
+        $module = new PeerModule(
+            static fn (): never => self::fail('Markers must wait for the local voter identity'),
+            static fn (): LocalVoterSet => LocalVoterSet::restore(mintFileId: static fn (): never => throw $refusal),
+        );
+
+        try {
+            $module->register($daemon, $this->context());
+            self::fail('Boot must propagate the entropy refusal');
+        } catch (RandomException $actual) {
+            self::assertSame($refusal, $actual);
+            self::assertNull($daemon->captured);
+            self::assertFileDoesNotExist($this->logDirectory . '/' . VoterSetStore::FILE_NAME);
+        }
+    }
+
+    public function testAnUnreadableSnapshotRefusesOnlyMasterBoot(): void
+    {
+        $path = $this->logDirectory . '/' . VoterSetStore::FILE_NAME;
+        file_put_contents($path, '{');
+        $slave = $this->peerServerBuiltWith();
+        self::assertNull(new ReflectionProperty(PeerServer::class, 'localVoterSet')->getValue($slave));
+        self::assertSame('{', file_get_contents($path));
+
+        putenv('CLUSTER_NODE_ROLE=master');
+        Hilos::$cluster = new ClusterContext();
+        $daemon = new PolicySeamTestManager();
+        try {
+            new PeerModule(static fn (): never => self::fail('Markers must wait for a readable snapshot'))->register($daemon, $this->context());
+            self::fail('A damaged snapshot must refuse master boot');
+        } catch (FileReadException) {
+            self::assertNull($daemon->captured);
+        }
+
+        putenv('CLUSTER_ENABLED=false');
+        Hilos::$cluster = new ClusterContext();
+        self::assertFalse(new PeerModule()->isActive());
+        self::assertSame('{', file_get_contents($path));
     }
 
     /**

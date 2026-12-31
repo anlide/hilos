@@ -119,12 +119,15 @@ database data.
 services with current code; it does not build every optional profile. The first
 optional `e2e` or `stranger` startup builds its own services. `restart` performs
 ordinary `down` followed by `up`. Ordinary `up`, `down` and `restart` retain both
-databases, protected-mode stores and saved placement modes with their revisions,
-including a saved manual maintenance window or a placement block. They do not
-clear logs or open a freeze. The demo aliases include
+databases, protected-mode stores, saved placement modes with their revisions
+and voter files. They retain logs and any saved freeze. The harness also keeps
+the voter file during ordinary `kill` and `start`. The demo aliases include
 `test:cluster:restart`, `test:cluster:inspect -- m1`,
 `test:cluster:logs -- m1` (follow; Ctrl-C stops it) and
-`test:cluster:client -- m1 test:cluster:inspect`.
+`test:cluster:client -- m1 test:cluster:inspect`. The
+[test-only command](../architecture/daemon-lifecycle.md#r4-operator-and-administrator-actions)
+adds `voterSet`, `quorumSize`, `hasVote` and `votingState` to an enabled
+reply. Its disabled response is `{"enabled":false}`.
 The client can cut one live peer connection with
 `test:cluster:client -- <node> test:cluster:link:cut <peer>`. The harness command
 `partition` detaches a node's entire cluster network interface. The harness
@@ -204,26 +207,30 @@ refuse a non-empty `volumes_from` because inherited mount destinations are
 absent from the CLI's direct mount declarations. They also refuse any other
 declared mount at or below `/hilos-test-logs`. Every declared node's log path,
 including `stranger`'s, must be strictly inside that host root, and the
-stopped-node check covers all profiles. Inside the CLI, both
-cleanups check every node log path and its ancestors for directory shape
-and symlinks before checking both exact placement paths at each node root.
-A directory at either placement path refuses the fresh start before any log
-entry is deleted. An absent file is valid and a symlink is removed as a
-directory entry without following its target. An I/O error during deletion
-can still leave a partial cleanup.
+stopped-node check covers all profiles. Inside the CLI, both cleanup paths
+check every node log path and its ancestors for directory shape and symlinks.
+Then they check all four exact root-level names at every node before the first
+deletion.
 
-The harness resets each node's saved placement mode and revision while no
-leader is live. A path or output-preparation failure aborts before `up`,
-opening the saved freeze or running a test. The scenario reset removes only
-`placement-mode.state.json` and `placement-mode.state.json.tmp` from the root of
-each node's log directory. Other logs, nested directories, `.gitkeep` and all
-`protected-mode.state.json*` stores stay. The browser reset is part of its
-existing recursive log cleanup, described below. Ordinary `up`, `down` and
-`restart`, `e2e --list`, and retries or later phases inside a run preserve the
-saved placement mode and revision. There is no further global database reset
-between scenarios, retries or browser phases, and no `--keep-db` mode. This test
-boundary deliberately discards accumulated fixtures; it is separate from the
-ordinary lifecycle that preserves them.
+- `placement-mode.state.json` and `placement-mode.state.json.tmp`
+- `voter-set.state.json` and `voter-set.state.json.tmp`
+
+A directory at any target path refuses the fresh start. An absent path is
+valid. A symlink at a target is removed as a directory entry without following
+it. Both paths check traversal and the permissions needed to remove their
+entries at every node before the first deletion. The checks run as the CLI's
+test writer on the same mounts as the cleanup. The browser check includes
+nested entries and directories that would become empty. A later deletion
+failure or a change in permissions after the check can leave a partial cleanup.
+
+After successful `down --volumes` and before `up`, a scenario run removes
+only those four names at each node root. Other logs, nested directories,
+`.gitkeep` and every `protected-mode.state.json*` store stay. The browser
+run uses its recursive log cleanup with the same preflight and its existing
+exclusions below. A failed teardown, preflight or cleanup aborts startup.
+Pointed runs use the same path. `e2e --list` skips this preparation. Retries
+and later phases run on the same stand with the files already created by its
+nodes. The database reset belongs to fresh runs, with no `--keep-db` mode.
 
 Before fleet/browser readiness, test startup inspects every master's protected
 mode and opens a recognized saved operation through its recorded initiator:
@@ -357,6 +364,15 @@ has a step of its own in the full run, `<demo>-cluster`, which runs the demo's
 `composer run test:cluster:scenarios` — binance-btc-tracker's,
 ecommerce-shop's, online-testing's, roblox-game-server's,
 file-gallery-manager's and concert-tickets'.
+
+Binance scenario 5 checks voter record number 1, every `(nodeId, fileId)`
+pair and the majority threshold on all masters and slaves before killing the
+leader and after starting it again. The existing fleet-ready and convergence
+waits include availability of the saved record and the slaves' view of the
+recognized leader. The comparison uses the record number separately from the
+election term. On the returned master, the original pair and local
+`hasVote: true` together prove that its own file still matches that pair.
+The slaves report `hasVote: false` and `hasQuorum: false`.
 
 From `demo/ecommerce-shop`, run `composer run test:cluster:e2e` for the shop's
 cross-master language and inventory checks. It selects `docker/docker-compose.cluster-browser.yml`
@@ -522,9 +538,10 @@ tagged scenario; the harness prints restoration/convergence too.
 The scenario and browser
 steps share a group because both reset the same compose project (HIL-1232).
 After `down --volumes` and before the browser stand's fresh `up`, the existing
-CLI cleanup runs once. It checks the CLI bind, stopped nodes' log paths and
-root placement paths, then recursively clears the log directories, including
-rotation archives and both placement state files. It retains `.gitkeep` and
+CLI cleanup runs once. It checks the writable CLI bind, stopped nodes' log
+paths and all four placement and voter state paths at every node before it
+recursively clears the log directories, including rotation archives and the
+placement and voter state files. It retains `.gitkeep` and
 every `protected-mode.state.json*` store, including unfinished `.tmp` files.
 A cleanup or path-check failure refuses the fresh start. Save a failed run's
 logs before starting another. The Binance cluster step

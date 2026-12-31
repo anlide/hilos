@@ -196,16 +196,16 @@ a fact that has one owner.
 - Membership and announced RT claims are copied across the mesh. Any master
   may become leader and needs the claims at once, and a slave needs to know
   its leader. An addressed topic has one recipient per picture.
-- A membership picture is `{nodes, leadership, leaving, placement, browserEntrance}`:
+- A membership picture is `{nodes, leadership, leaving, placement, browserEntrance, voting}`:
   the nodes its owner knows, the owner's leadership claim, its announced departure,
-  and two facts the owner states about itself and about no other node. `placement`
+  and three facts the owner states about itself. `placement`
   is `{mode, revision}`, its [placement mode](daemon-lifecycle.md#r4-operations).
   `browserEntrance` is `{state}`, the state of the port where it takes browsers:
   `starting` until the port first listens, unless a drain withdraws it before that,
   `open`, `leaving` after a withdrawal while browsers are still connected, `closed`
   after a withdrawal with none left. It is null for a node that has named no state.
-  A change of either fact carries its fields under `kind: "placement"` or
-  `kind: "browser_entrance"`.
+  The `placement` and `browser_entrance` changes carry their fields beside the kind.
+  The `voting` change carries the same fact as a snapshot under the `voting` key.
 - A receiver relies on what a node states about itself only while it holds a fresh
   copy from that node's current session, with no leave announced on it. Otherwise
   the entrance reads as unknown, which is null as well. The last placement mode stays
@@ -310,6 +310,17 @@ A version gap or session end makes that owner's copy stale. The observed term
 continues to contribute to `knownTerm` in hello and welcome. Placement and
 protected mode reconsider their work when authority changes. Masters get freeze
 authority from consensus and check their current quorum.
+
+A master's `voting` object gives its `fileId`, `initialVoters`, `state`,
+`initialPairs`, `record` and `quorumSize`. The initial pairs are evidence
+for first assembly when the saved author term is 0. Only a positive author
+term supplies a transferable `record`. The object carries neither the
+sender's current term nor its saved vote. The handshake advertises `knownTerm`
+separately. A slave sends null in `voting`. Its recognized leader's positive
+record must name the leader's exact pair and have an author term no higher
+than the leadership claim. With a usable direct writer, the slave can take a
+newer compatible record from the handshake before the topic catches up.
+See [Delivery and catch-up](voter-set-change.md#r6-delivery-and-catch-up).
 
 The freeze topic has independent `intent`, `applied` and `windowInput` facts in each
 owner's picture. Each node retains its cumulative contribution for the installed
@@ -543,7 +554,7 @@ its session.
 
 **Protocol version.** Both `peer_hello` and `peer_welcome` carry
 `protocolVersion`. The receiver requires exact equality with
-`PeerProtocol::VERSION` (currently `68`) before activating the link. Version 47
+`PeerProtocol::VERSION` (currently `69`) before activating the link. Version 47
 introduced the two placement topics and their repair frame. Version 48 added
 the receiver-side after-write mark on marked control. Version 49 made protected-mode enable and
 disable numbered requests, with ready nested in the enable outcome; enable can
@@ -584,8 +595,12 @@ required, nullable `browserEntrance` part to the membership picture and the
 `browser_entrance` kind to its changes. Version 68 adds the uncordon variant
 to `peer_leader_command` and `peer_leader_command_result`, including the
 request's explicit consent to cancel a drain and the reply's drain and readiness
-fields. Nodes on versions 67 and 68 refuse each other's handshake.
+fields. Version 69 adds the required, nullable `voting` field to `peer_hello`,
+`peer_welcome` and membership snapshots, plus the `voting` membership change.
+Vote requests, vote replies and heartbeats keep their existing delivery class.
+Nodes with different protocol versions refuse each other's handshake.
 Upgrade all nodes in the cluster together to the same protocol version.
+The upgrade procedure belongs to HIL-2808.
 
 **Exact page release.** The receiving master remembers the opening
 at peer ingress, including the socket publisher and its process start. An
@@ -1045,9 +1060,24 @@ refused link never joined the session and counts for nothing at all.
   replays its own unacknowledged positions. A frame addressed through the
   replaced link goes to the session's writer, or waits in the session's queue
   while it has none, when it is numbered, and is refused when it is not.
-- Unnumbered frames of the old link — votes, the leader's heartbeat, the clock,
-  a frozen node's report — are lost: they are `unguaranteed`, and the next one
-  replaces the lost one.
+- Unnumbered votes, heartbeats, clock frames and frozen-node reports are
+  `unguaranteed`. The old link's unsent frames are lost. An unanswered election
+  can retry in a higher term. The durable vote stays with its term.
+- On an open session, numbered active voting facts precede unnumbered
+  election traffic on the outgoing writer. The receiving writer waits behind
+  accepted active voting facts and still has to be current at dispatch.
+  An unopened positive leadership claim is checked against the current term
+  and authority at numbering. If authority has ended, it takes its original
+  membership version with the claim withdrawn. Already numbered positions
+  keep their original payloads and replay order.
+- For voting, reconcile the accepted writer's handshake and the continuous
+  membership copy of that exact session generation as separate observations.
+  On resume the handshake can already carry a newer record than the topic's
+  replay suffix. A known membership gap makes both observations unusable
+  until covered by a snapshot. Reconcile on accepted link handover and on
+  membership input before counting the pair or using the new facts for
+  authority. When the writer is lost or the peer announces departure, it
+  contributes no live vote even while the node session survives.
 - An upload that ran over the replaced link continues in the session's upload
   stream. Its browser is told only when the session ends or the upload's owner
   changes.
@@ -2544,6 +2574,13 @@ session settles the original request as `unknown`. The receiver accepts the comp
 handling the outcome, then waits for the required local barrier before forwarding readiness.
 The ordinary session ACK covers the numbered position.
 
+Election input is bound to the current direct master writer and its claimed
+sender. Consensus then checks the exact pair under the local saved record.
+The membership voting publication is a state fact. Numbering and replay
+cover the topic version, with the separate change acceptance protocol
+specified in [R6](voter-set-change.md#r6-delivery-and-catch-up)
+(not in the code yet — HIL-2784).
+
 | Type | Today | Class | Lane | `after` | Order group | Built by |
 |---|---|---|---|---|---|---|
 | **Link** | | | | | | |
@@ -2555,9 +2592,9 @@ The ordinary session ACK covers the numbered position.
 | `peer_ping` | another ping follows a second later; 5 s of silence closes the link | `unguaranteed`, below the session | `control` | no | — | today |
 | `peer_pong` | as `peer_ping`: any byte from the peer counts as heard | `unguaranteed`, below the session | `control` | no | — | today |
 | **Election** | | | | | | |
-| `peer_request_vote` | the candidate campaigns again after its timeout of 1.5–3 s | `unguaranteed` | `control` | no | — | today |
-| `peer_vote_reply` | as `peer_request_vote` | `unguaranteed` | `control` | no | — | today |
-| `peer_heartbeat` | the next heartbeat follows 0.5 s later | `unguaranteed` | `control` | no | — | today |
+| `peer_request_vote` | sent after saving the candidate's term and self-vote. A retry campaigns in a higher term | `unguaranteed` | `control` | no | — | today |
+| `peer_vote_reply` | a grant follows the saved vote for that exact candidate pair and term | `unguaranteed` | `control` | no | — | today |
+| `peer_heartbeat` | one-way claim on the existing heartbeat interval, admitted under current authority | `unguaranteed` | `control` | no | — | today |
 | **Clock** | | | | | | |
 | `peer_clock_probe` | the series of exchanges stands until the next thing that starts one | `unguaranteed` | `control` | no | — | today |
 | `peer_clock_reply` | as `peer_clock_probe` | `unguaranteed` | `control` | no | — | today |

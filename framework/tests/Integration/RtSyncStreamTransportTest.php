@@ -171,6 +171,7 @@ use Hilos\Socket\Worker\DTO\WorkerSourceInterestDTO;
 use Hilos\Socket\Worker\WorkerDTO;
 use Hilos\Socket\Worker\DaemonConnectionState;
 use Hilos\Socket\Worker\WorkerDaemonClient;
+use Hilos\Tests\Unit\Cluster\Peer\PeerTestVoting;
 use Hilos\Tests\Unit\Cluster\Peer\NamedPeerTestTransport;
 use Hilos\Tests\Unit\Cluster\Peer\PeerSourceInterestFrames;
 use Hilos\Tests\Unit\Cluster\Peer\PeerTestMarkers;
@@ -4406,7 +4407,7 @@ final class RtSyncStreamTransportTest extends TestCase
     private function replacementServer(string $nodeId, ?AgentRestartDoor $door = null): PeerServer
     {
         return new PeerServer('127.0.0.1', 0, NodeIdentity::of($nodeId, $nodeId, NodeRole::Master, []),
-            [], PeerTestTls::unread(), PeerTestMarkers::shared(), agentRestartDoor: $door);
+            [], PeerTestTls::unread(), PeerTestMarkers::shared(), ...PeerTestVoting::startupFor($nodeId), agentRestartDoor: $door);
     }
 
     /**
@@ -4534,6 +4535,7 @@ final class RtSyncStreamTransportTest extends TestCase
         $snapshot = new PeerTopicSnapshotDTO(PeerTopicName::Membership, 1, new MembershipPicture(
             [new PeerNodeEntry($owner, $owner, NodeRole::Master, [], null, $ownerStart)], new MembershipLeadershipClaim(0, false), null,
             PeerTestMembership::open(),
+            PeerTestVoting::forRole($owner),
         ));
         $change = new PeerTopicChangeDTO(PeerTopicName::Membership, 2, new MembershipChange(
             new PeerNodeEntry($peer, $peer, NodeRole::Master, [], null, $peerStart),

@@ -7,6 +7,7 @@ namespace Hilos\Tests\Unit\Cluster\Peer;
 use Closure;
 use Hilos\Cluster\Consensus\ClusterConsensusConfig;
 use Hilos\Cluster\Consensus\ClusterCoordinator;
+use Hilos\Cluster\Consensus\ConsensusRole;
 use Hilos\Cluster\NodeRole;
 use Hilos\Cluster\Peer\DTO\PeerDTO;
 use Hilos\Cluster\Peer\DTO\PeerVisitClaimDTO;
@@ -59,8 +60,10 @@ final class PeerVisitClaimTest extends TestCase
         $this->network->within(self::LEADER, function (): void {
             $server = $this->network->server(self::LEADER);
             $events = new PlacementEvents($this->leader);
-            $this->coordinator = new ClusterCoordinator(
-                new ClusterConsensusConfig(self::LEADER, [self::LEADER], 1, 1000, 1000, 100), $server, $events,
+            $this->coordinator = PeerTestVoting::coordinator(
+                new ClusterConsensusConfig(self::LEADER, [self::LEADER], 1, 1000, 1000, 100),
+                $server,
+                $events,
             );
             new ReflectionProperty(PeerServer::class, 'coordinator')->setValue($server, $this->coordinator);
             Hilos::$cluster->registerLeadership($this->coordinator);
@@ -84,7 +87,10 @@ final class PeerVisitClaimTest extends TestCase
         $this->ask(self::LEADER, $order);
         self::assertSame([DeliveryOutcome::Done], $this->answers);
         new ReflectionProperty(ClusterCoordinator::class, 'lastQuorum')->setValue($this->coordinator, false);
-        self::assertTrue($this->coordinator->amLeader());
+        self::assertSame(ConsensusRole::Leader, $this->coordinator->consensusRole());
+        self::assertFalse($this->coordinator->amLeader());
+        self::assertNull($this->network->within(self::LEADER,
+            fn (): ?PlacementId => $this->leader->confirmedLocalWorkerOrder(self::AGENT)));
         $this->ask(self::LEADER, $order);
         self::assertSame([DeliveryOutcome::Done, DeliveryOutcome::Refused], $this->answers);
         self::assertSame([], $this->claimLines());
@@ -285,7 +291,7 @@ final class PeerVisitClaimTest extends TestCase
 
     /**
      * @param string $node Host of the requesting worker
-     * @param PlacementId $order Dispatch under consideration
+     * @param PlacementId $order Dispatch known to the requesting worker
      * @param bool $fresh Whether this claim requires proof of a new Place
      * @param int $sequence Actual host dispatch number
      */
@@ -293,7 +299,6 @@ final class PeerVisitClaimTest extends TestCase
     {
         $this->network->within($node, function () use ($order, $fresh, $sequence): void {
             $placement = Hilos::$cluster->placement();
-            self::assertTrue($order->equals($placement->confirmedLocalWorkerOrder(self::AGENT)));
             $data = new VisitClaimData(self::AGENT, Hilos::$cluster->localStart(), $sequence, str_repeat('af', 16), $order, $fresh);
             $this->deadline = TimeHelper::nowMs() + 4500;
             $reply = new PeerRequestReply(function (PeerRequestOutcome $outcome, ?Closure $permit = null): void {

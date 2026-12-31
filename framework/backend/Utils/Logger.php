@@ -89,6 +89,13 @@ class Logger
         self::$logFile = null;
     }
 
+    /** Directs the remaining output of a departing process to its standard streams. */
+    public static function useProcessOutput(): void
+    {
+        self::$logFile = null;
+        self::$errorLogFile = null;
+    }
+
     /**
      * Set error log file path for error-only logging.
      *

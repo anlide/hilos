@@ -2917,7 +2917,7 @@ final class PeerReaderRepairTest extends TestCase
     private function server(string $nodeId): PeerServer
     {
         return new PeerServer('127.0.0.1', 0, NodeIdentity::of($nodeId, $nodeId, NodeRole::Master, []), [],
-            PeerTestTls::unread(), PeerTestMarkers::shared());
+            PeerTestTls::unread(), PeerTestMarkers::shared(), ...PeerTestVoting::startupFor($nodeId));
     }
 
     /**

@@ -6,6 +6,9 @@ namespace Hilos\Tests\Unit\Cluster\Peer;
 
 use Closure;
 use Hilos\Cluster\ClusterContext;
+use Hilos\Cluster\Consensus\ClusterConsensusConfig;
+use Hilos\Cluster\Consensus\ClusterCoordinator;
+use Hilos\Cluster\Consensus\LocalVoterSet;
 use Hilos\Cluster\NodeIdentity;
 use Hilos\Cluster\NodeRole;
 use Hilos\Cluster\Peer\PeerDial;
@@ -50,6 +53,7 @@ final class ScriptedPeerNode implements ClientSocketDetacher
      * @param ?string $logFile File receiving this node's logger output during its turns
      * @param ?string $stateDirectory Directory of this node's daemon log during its turns, where its placement mode is kept
      * @param ?PeerMarkers $markers Markers this node names on its handshakes, or null for the ones the test mesh shares
+     * @param ?list<string> $initialVoters Use the real voter file and this list for a master, or the synthetic voting fixture when null
      */
     public function __construct(
         public readonly string $id,
@@ -64,6 +68,7 @@ final class ScriptedPeerNode implements ClientSocketDetacher
         public readonly ?string $logFile = null,
         public readonly ?string $stateDirectory = null,
         public readonly ?PeerMarkers $markers = null,
+        public readonly ?array $initialVoters = null,
     ) {
         $name = 'Node ' . $id;
         $settings = $startupSettings + [
@@ -93,15 +98,37 @@ final class ScriptedPeerNode implements ClientSocketDetacher
                 $this->membership = new RecordingMembershipObserver();
                 $this->cluster->registerMembershipObserver($this->membership);
                 $this->identity = NodeIdentity::of($id, $name, $role, $capabilities);
+                $local = $this->initialVoters === null || $role !== NodeRole::Master ? null : LocalVoterSet::restore();
+                $voting = $local === null ? PeerTestVoting::startup($this->identity) : [
+                    'localVoterSet' => $local,
+                    'initialVoters' => $this->initialVoters,
+                ];
                 $this->server = new PeerServer(
                     '127.0.0.1', 0, $this->identity, [], PeerTestTls::unread(), $this->markers ?? PeerTestMarkers::shared(),
+                    ...$voting,
                     requestNowMs: $requestNowMs, rtSnapshotNow: $rtSnapshotNow,
                 );
+                if ($local !== null) {
+                    $this->bindVoterCoordinator($local);
+                }
                 $this->server->setClientSocketDetacher($this);
                 // A listener never starts here, and what its start gives the facade for admissions is given by hand.
                 $this->server->bindNodeAdmission();
             });
         });
+    }
+
+    /** @param LocalVoterSet $local Confirmed file and identity shared by this master and its peer server */
+    private function bindVoterCoordinator(LocalVoterSet $local): void
+    {
+        $names = $this->initialVoters;
+        $config = new ClusterConsensusConfig($this->id, $names, intdiv(count($names), 2) + 1, 1000, 1000, 100);
+        $coordinator = new ClusterCoordinator($config, $this->server, $this->cluster->leadershipObserver(), $local, static function (): void {
+            // The test observes the failed coordinator before the scripted process is torn down.
+        });
+        new ReflectionProperty(PeerServer::class, 'coordinator')->setValue($this->server, $coordinator);
+        $this->cluster->registerLeadership($coordinator);
+        $this->server->reconcileVoterSet();
     }
 
     /**

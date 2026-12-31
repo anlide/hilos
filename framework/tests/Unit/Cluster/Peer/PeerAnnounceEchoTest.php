@@ -93,7 +93,7 @@ final class PeerAnnounceEchoTest extends TestCase
         $observer->joined = [];
 
         // node-b retells node-c's make-up while this node holds its own link to node-c.
-        $server->onTopicSnapshotReceived($linkB, PeerTestMembership::snapshot());
+        $server->onTopicSnapshotReceived($linkB, PeerTestMembership::snapshot(master: $linkB->remoteIdentity()->nodeId));
         $this->assertSame([Hilos::$cluster->registry()->node('node-b')], $observer->recordsChanged, 'node-b confirmed its placement mode');
         $observer->recordsChanged = [];
         $server->onTopicChangeReceived($linkB, PeerTestMembership::change(2, $this->entry('node-c', ['gpu-local'])));
@@ -114,7 +114,7 @@ final class PeerAnnounceEchoTest extends TestCase
         $observer->joined = [];
 
         // A peer speaks authoritatively about itself, so its own new make-up is merged.
-        $server->onTopicSnapshotReceived($linkB, PeerTestMembership::snapshot());
+        $server->onTopicSnapshotReceived($linkB, PeerTestMembership::snapshot(master: $linkB->remoteIdentity()->nodeId));
         $this->assertSame([Hilos::$cluster->registry()->node('node-b')], $observer->recordsChanged, 'node-b confirmed its placement mode');
         $observer->recordsChanged = [];
         $server->onTopicChangeReceived($linkB, PeerTestMembership::change(2, $this->entry('node-b', ['gpu-local'])));
@@ -133,7 +133,7 @@ final class PeerAnnounceEchoTest extends TestCase
         $nodeId = 'node-d';
         $registry = Hilos::$cluster->registry();
 
-        $server->onTopicSnapshotReceived($linkB, PeerTestMembership::snapshot([$this->entry($nodeId)]));
+        $server->onTopicSnapshotReceived($linkB, PeerTestMembership::snapshot([$this->entry($nodeId)], master: $linkB->remoteIdentity()->nodeId));
 
         $first = $registry->node($nodeId);
         $this->assertNotNull($first);
@@ -167,7 +167,7 @@ final class PeerAnnounceEchoTest extends TestCase
         $policy->expects(self::once())->method('shouldDial')->willThrowException($failure);
         $server = $this->makeServer($policy);
         [$link] = $this->makeHandshakedLink($server, 'node-b');
-        $server->onTopicSnapshotReceived($link, PeerTestMembership::snapshot());
+        $server->onTopicSnapshotReceived($link, PeerTestMembership::snapshot(master: $link->remoteIdentity()->nodeId));
         self::assertSame([Hilos::$cluster->registry()->node('node-b')], $observer->recordsChanged, 'node-b confirmed its placement mode');
         $observer->recordsChanged = [];
 
@@ -203,7 +203,7 @@ final class PeerAnnounceEchoTest extends TestCase
         $observer->joined = [];
 
         // node-d is unknown and unlinked, so the entry merges - and must stop there.
-        $server->onTopicSnapshotReceived($linkB, PeerTestMembership::snapshot());
+        $server->onTopicSnapshotReceived($linkB, PeerTestMembership::snapshot(master: $linkB->remoteIdentity()->nodeId));
         $server->onTopicChangeReceived($linkB, PeerTestMembership::change(2, $this->entry('node-d')));
 
         $this->assertTrue($server->nodeHasLeftTheMesh('node-d'), 'An announcement about an unknown node is merged, offline');
@@ -260,6 +260,7 @@ final class PeerAnnounceEchoTest extends TestCase
             PeerTestStart::SAME,
             PeerTestLimits::onWire(),
             keepNew: true,
+            voting: PeerTestVoting::forRole($nodeId),
             session: PeerTestSession::fresh(),
         )->toJson() . "\n");
         $link->read();
@@ -301,7 +302,10 @@ final class PeerAnnounceEchoTest extends TestCase
      */
     private function makeServer(?ConnectionPolicy $policy = null): PeerServer
     {
-        return new PeerServer('127.0.0.1', 0, $this->localIdentity(), [], PeerTestTls::unread(), PeerTestMarkers::shared(), $policy);
+        return new PeerServer(
+            '127.0.0.1', 0, $this->localIdentity(), [], PeerTestTls::unread(), PeerTestMarkers::shared(), $policy,
+            ...PeerTestVoting::startup($this->localIdentity()),
+        );
     }
 
     /**

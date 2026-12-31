@@ -717,7 +717,9 @@ enum EnvConstants
     case CLUSTER_PEER_ADVERTISE;
 
     /**
-     * @var string Comma-separated node ids of the static expected-master-set; quorum = floor(n/2)+1.
+     * @var string Comma-separated master names shared by all participants for first assembly.
+     *     After first assembly, a vote counts only for an exact name and file ID pair in the saved voter set.
+     *     The threshold is a majority of all pairs in that record.
      *     Required when CLUSTER_ENABLED and role=master.
      */
     case CLUSTER_MASTER_SET;

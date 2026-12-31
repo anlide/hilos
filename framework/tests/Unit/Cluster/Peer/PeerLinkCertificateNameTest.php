@@ -211,8 +211,10 @@ final class PeerLinkCertificateNameTest extends TestCase
     #[TestWith([true, 50], 'v50 complete handshake')]
     #[TestWith([true, 53, true], 'v53 two-frame resume')]
     #[TestWith([true, 54, true], 'v54 complete handshake')]
+    #[TestWith([true, 63, true], 'v63 complete handshake')]
     #[TestWith([true, 64, true], 'v64 complete handshake')]
     #[TestWith([true, 65, true], 'v65 complete handshake')]
+    #[TestWith([true, 66, true], 'v66 complete handshake')]
     public function testPreviousProtocolHelloAndWelcomeAreRefusedBeforeRegistration(bool $withSession, int $version, bool $withLimits = false): void
     {
         $reason = $withSession
@@ -268,7 +270,7 @@ final class PeerLinkCertificateNameTest extends TestCase
         $link = $this->link($near, $dialer, new NamedPeerTestTransport($near, self::REMOTE_NODE), $server);
         $address = new PeerAddress('10.0.0.2', 8095);
         $handshake = $this->readLocalHandshake($link, $far, $dialer, $address);
-        $this->assertSame(68, $handshake->protocolVersion);
+        $this->assertSame(69, $handshake->protocolVersion);
 
         if ($dialer) {
             $this->deliver($far, new PeerWelcomeDTO(
@@ -281,6 +283,7 @@ final class PeerLinkCertificateNameTest extends TestCase
                 PeerTestStart::SAME,
                 PeerTestLimits::onWire(),
                 keepNew: true,
+                voting: PeerTestVoting::forRole(self::REMOTE_NODE),
                 address: $address,
                 session: PeerTestSession::fresh(),
             ));
@@ -346,6 +349,7 @@ final class PeerLinkCertificateNameTest extends TestCase
             PeerTestStart::SAME,
             PeerTestLimits::onWire(),
             keepNew: true,
+            voting: PeerTestVoting::forRole('node-m'),
             session: PeerTestSession::fresh(),
         ));
         $link->read();
@@ -391,6 +395,7 @@ final class PeerLinkCertificateNameTest extends TestCase
             PeerTestStart::SAME,
             PeerTestLimits::onWire(),
             keepNew: true,
+            voting: PeerTestVoting::forRole(self::REMOTE_NODE),
             session: PeerTestSession::fresh(),
         ));
         $welcomed->read();
@@ -519,7 +524,10 @@ final class PeerLinkCertificateNameTest extends TestCase
             NodeIdentity::of(self::LOCAL_NODE, 'Renamed node', NodeRole::Master, []),
             microtime(true),
         );
-        $peerServer = new PeerServer('127.0.0.1', 0, $peerIdentity, [], PeerTestTls::unread(), PeerTestMarkers::shared());
+        $peerServer = new PeerServer(
+            '127.0.0.1', 0, $peerIdentity, [], PeerTestTls::unread(), PeerTestMarkers::shared(),
+            ...PeerTestVoting::startup($peerIdentity),
+        );
         [$near, $far] = $this->makeSocketPair();
         $link = new PeerLink($near, $peerServer, $peerIdentity, $frame instanceof PeerWelcomeDTO,
             new NamedPeerTestTransport($near, self::LOCAL_NODE));
@@ -558,7 +566,10 @@ final class PeerLinkCertificateNameTest extends TestCase
      */
     private function server(): PeerServer
     {
-        return new PeerServer('127.0.0.1', 0, $this->localIdentity(), [], PeerTestTls::unread(), PeerTestMarkers::shared());
+        return new PeerServer(
+            '127.0.0.1', 0, $this->localIdentity(), [], PeerTestTls::unread(), PeerTestMarkers::shared(),
+            ...PeerTestVoting::startup($this->localIdentity()),
+        );
     }
 
     /**
@@ -585,6 +596,7 @@ final class PeerLinkCertificateNameTest extends TestCase
             PeerTestMarkers::onWire(),
             PeerTestStart::SAME,
             PeerTestLimits::onWire(),
+            PeerTestVoting::forRole($nodeId),
             $address,
         );
     }

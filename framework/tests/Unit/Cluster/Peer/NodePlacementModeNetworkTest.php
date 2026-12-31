@@ -579,7 +579,7 @@ final class NodePlacementModeNetworkTest extends TestCase
     {
         $server = $this->network->server($nodeId);
         $this->network->within($nodeId, static function () use ($nodeId, $server): void {
-            $coordinator = new ClusterCoordinator(
+            $coordinator = PeerTestVoting::coordinator(
                 new ClusterConsensusConfig($nodeId, [$nodeId], 1, 1000, 1000, 100), $server, new NullLeadershipObserver(),
             );
             Closure::bind(static function () use ($server, $coordinator): void {

@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Unit;
 
+use Hilos\Tests\Unit\Cluster\Peer\PeerTestVoting;
 use Hilos\Cluster\ClusterContext;
 use Hilos\Cluster\Connections\ClusterClientLocation;
 use Hilos\Cluster\Consensus\ClusterConsensusConfig;
@@ -459,7 +460,7 @@ final class DaemonManagerWebSocketReadinessTest extends TestCase
         putenv('CLUSTER_NODE_ID=m2');
         putenv('CLUSTER_NODE_NAME=Local node');
         putenv('CLUSTER_NODE_ROLE=' . $role);
-        $coordinator = new ClusterCoordinator(
+        $coordinator = PeerTestVoting::coordinator(
             new ClusterConsensusConfig('m2', ['m1', 'm2', 'm3'], 2, 1000, 1000, 100),
             $mesh ?? new ReadinessTestMesh(),
             new NullLeadershipObserver(),
@@ -599,9 +600,13 @@ final class ReadinessTestMesh implements ConsensusMesh
     public ?PeerHeartbeatDTO $lastHeartbeat = null;
 
     /** @return list<string> The three online masters */
-    public function onlineMasterIds(): array
+    public function liveMasterFileId(string $nodeId): ?string
     {
-        return ['m1', 'm2', 'm3'];
+        return in_array($nodeId, ['m1', 'm2', 'm3'], true) ? PeerTestVoting::fileId($nodeId) : null;
+    }
+
+    public function publishLocalVoting(): void
+    {
     }
 
     /**

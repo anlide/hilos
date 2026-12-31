@@ -89,7 +89,7 @@ final readonly class PeerPackedFrame
             return null;
         }
         return new self(
-            $json, $lane, $slot, $request, PeerLink::outgoingAgentGroups($frame, $additionalAgentKeys), $freezeTransport,
+            $json, $lane, $slot, $request, PeerLink::outgoingOrderGroups($frame, $additionalAgentKeys), $freezeTransport,
         );
     }
 

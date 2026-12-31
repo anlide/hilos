@@ -161,6 +161,7 @@ final class PeerLinkMarkerTest extends TestCase
             PeerTestStart::SAME,
             PeerTestLimits::onWire(),
             keepNew: true,
+            voting: PeerTestVoting::forRole(self::REMOTE_NODE),
             session: PeerTestSession::fresh(),
         ));
         $link->read();
@@ -290,6 +291,7 @@ final class PeerLinkMarkerTest extends TestCase
             PeerTestStart::SAME,
             PeerTestLimits::onWire(),
             keepNew: true,
+            voting: PeerTestVoting::forRole(self::REMOTE_NODE),
             session: PeerTestSession::fresh(),
         ));
         $link->read();
@@ -347,6 +349,7 @@ final class PeerLinkMarkerTest extends TestCase
             PeerTestStart::SAME,
             PeerTestLimits::onWire(),
             keepNew: true,
+            voting: PeerTestVoting::forRole(self::REMOTE_NODE),
             session: PeerTestSession::fresh(),
         ));
         $link->read();
@@ -400,6 +403,7 @@ final class PeerLinkMarkerTest extends TestCase
             PeerTestStart::SAME,
             PeerTestLimits::onWire(),
             keepNew: true,
+            voting: PeerTestVoting::forRole(self::REMOTE_NODE),
             session: PeerTestSession::fresh(),
         ));
         $link->read();
@@ -453,6 +457,7 @@ final class PeerLinkMarkerTest extends TestCase
             PeerTestStart::SAME,
             PeerTestLimits::onWire(),
             keepNew: true,
+            voting: PeerTestVoting::forRole(self::REMOTE_NODE),
             session: PeerTestSession::fresh(),
         ));
         $link->read();
@@ -544,7 +549,10 @@ final class PeerLinkMarkerTest extends TestCase
     private function link(Socket $socket, bool $dialer, ?PeerMarkers $markers = null): PeerLink
     {
         $identity = NodeIdentity::of(self::LOCAL_NODE, 'Node ' . self::LOCAL_NODE, NodeRole::Master, []);
-        $server = new PeerServer('127.0.0.1', 0, $identity, [], PeerTestTls::unread(), $markers ?? PeerTestMarkers::shared());
+        $server = new PeerServer(
+            '127.0.0.1', 0, $identity, [], PeerTestTls::unread(), $markers ?? PeerTestMarkers::shared(),
+            ...PeerTestVoting::startup($identity),
+        );
 
         return new PeerLink($socket, $server, $identity, $dialer, new NamedPeerTestTransport($socket, self::REMOTE_NODE));
     }
@@ -564,6 +572,7 @@ final class PeerLinkMarkerTest extends TestCase
             $markers,
             PeerTestStart::SAME,
             PeerTestLimits::onWire(),
+            PeerTestVoting::forRole(self::REMOTE_NODE),
             null,
         );
     }

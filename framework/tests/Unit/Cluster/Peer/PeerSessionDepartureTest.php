@@ -98,7 +98,8 @@ final class PeerSessionDepartureTest extends TestCase
         self::assertStringNotContainsString('Peer left', $this->logged());
         self::assertStringNotContainsString('Peer joined', $this->logged());
         self::assertSame([], $this->unreachable, 'The RT copies of its rows stayed current');
-        self::assertSame('b', $coordinator->leaderId(), 'No fast path of the election');
+        self::assertNull($coordinator->leaderId(), 'The resumed writer still owes a new heartbeat');
+        self::assertSame(1, $coordinator->term(), 'No fast path of the election');
         self::assertSame([$held->remoteStart, null], $this->starts('b'), 'The same run of the node');
     }
 
@@ -136,7 +137,7 @@ final class PeerSessionDepartureTest extends TestCase
 
         $pipe->cut();
         $this->network->run();
-        self::assertSame('b', $coordinator->leaderId(), 'Only the heartbeat timer starts an election now');
+        self::assertNull($coordinator->leaderId(), 'A cut revokes the live authority immediately');
         self::assertSame($term, $coordinator->term());
 
         $this->disconnectCheck($held)($held->disconnectDeadline);
@@ -412,7 +413,7 @@ final class PeerSessionDepartureTest extends TestCase
     private function followLeader(string $leader): ClusterCoordinator
     {
         $server = $this->network->server('a');
-        $coordinator = new ClusterCoordinator(
+        $coordinator = PeerTestVoting::coordinator(
             new ClusterConsensusConfig('a', ['a', 'b', 'c'], 2, 1500, 3000, 500), $server, new NullLeadershipObserver(),
         );
         $this->loop = new EventLoop();
@@ -424,7 +425,7 @@ final class PeerSessionDepartureTest extends TestCase
             Hilos::$cluster->registerLeadership($coordinator);
             $server->attachEventLoop($loop);
             $coordinator->dispatchReady();
-            $server->onHeartbeat(new PeerHeartbeatDTO(1, $leader, false));
+            $coordinator->onHeartbeat(new PeerHeartbeatDTO(1, $leader, false));
         });
         self::assertSame($leader, $coordinator->leaderId());
         return $coordinator;

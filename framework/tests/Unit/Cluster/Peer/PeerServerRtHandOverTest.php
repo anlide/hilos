@@ -148,7 +148,9 @@ final class PeerServerRtHandOverTest extends TestCase
     public function testACompletedHandshakeAlsoAsksThePeerForWhatThisNodeIsMissing(): void
     {
         $local = NodeIdentity::of('node-a', 'Node node-a', NodeRole::Master, []);
-        $server = new PeerServer('127.0.0.1', 0, $local, [], PeerTestTls::unread(), PeerTestMarkers::shared());
+        $server = new PeerServer(
+            '127.0.0.1', 0, $local, [], PeerTestTls::unread(), PeerTestMarkers::shared(), ...PeerTestVoting::startup($local),
+        );
         $sink = $this->registerSink($server);
         PeerSourceInterestFrames::publish($server, ['unitRows'], []);
         [$link, $far] = $this->makeLinkedPair($server, $local);
@@ -540,7 +542,7 @@ final class PeerServerRtHandOverTest extends TestCase
         $server = new PeerServer('127.0.0.1', 0, $local, [], PeerTestTls::unread(), PeerTestMarkers::shared());
         [$link, $far] = $this->makeLinkedPair($server, $local);
         $this->handshake($link, $far);
-        $server->onTopicSnapshotReceived($link, PeerTestMembership::snapshot());
+        $server->onTopicSnapshotReceived($link, PeerTestMembership::snapshot(master: 'node-b'));
         $server->onTopicChangeReceived($link, PeerTestMembership::change(2, new MembershipLeaving(null)));
         $sink->frozen = [];
 
@@ -961,6 +963,7 @@ final class PeerServerRtHandOverTest extends TestCase
             PeerTestMarkers::onWire(),
             $remoteStart,
             PeerTestLimits::onWire(),
+            PeerTestVoting::forRole('node-b'),
             null,
         );
         socket_write($far, $hello->toJson() . "\n");

@@ -42,6 +42,7 @@ use Hilos\Core\Router\SignalDataInterface;
 use Hilos\Core\Router\SignalRouter;
 use Hilos\DaemonSection\DaemonWorkerPicture;
 use Hilos\DaemonSection\DTO\DaemonMasterReportNowSignalData;
+use Hilos\DaemonSection\DTO\DaemonMasterStandingSignalData;
 use Hilos\Environment\EnvAccessor;
 use Hilos\Hilos;
 use Hilos\HilosException;
@@ -430,6 +431,21 @@ final class DaemonNodeReportTestRequestsTest extends TestCase
                 HilosSignalConstants::DAEMON_MASTER_MEASUREMENTS] as $name) {
                 self::assertSame(2, $server->count($name), 'Each forced whole frame preceded the report ask');
             }
+            $standingIndex = array_find_key(array_reverse($server->delivered, true), static fn ($frame, int $index): bool =>
+                $server->name($index) === HilosSignalConstants::DAEMON_MASTER_STANDING);
+            self::assertNotNull($standingIndex);
+            self::assertLessThan($last, $standingIndex);
+            $standing = $server->delivered[$standingIndex]->signal->data->data;
+            self::assertInstanceOf(DaemonMasterStandingSignalData::class, $standing);
+            self::assertSame([
+                DaemonMasterStandingSignalData::nodeId => 'standalone',
+                DaemonMasterStandingSignalData::sessions => 0,
+                DaemonMasterStandingSignalData::connections => 0,
+                DaemonMasterStandingSignalData::clustered => false,
+                DaemonMasterStandingSignalData::commandPort => null,
+                DaemonMasterStandingSignalData::consensus => null,
+                DaemonMasterStandingSignalData::clock => null,
+            ], $standing->toArray());
             $ask = $server->delivered[$last]->signal->data->data;
             self::assertInstanceOf(DaemonMasterReportNowSignalData::class, $ask);
             self::assertSame('standalone', $ask->nodeId);

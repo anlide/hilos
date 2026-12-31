@@ -18,6 +18,7 @@ use Hilos\Cluster\Peer\PeerServer;
 use Hilos\Cluster\Peer\DTO\PeerDbSyncDTO;
 use Hilos\Cluster\Peer\DTO\PeerRtReplicaOfferDTO;
 use Hilos\Constants\EnvConstants;
+use Hilos\Constants\ExitCode;
 use Hilos\Constants\SignalConstants;
 use Hilos\Constants\SignalTypeConstants;
 use Hilos\Core\Agent\Daemon\AgentDaemonInterface;
@@ -37,6 +38,7 @@ use Hilos\Core\Router\SignalType;
 use Hilos\Core\Router\SignalName;
 use Hilos\Core\Sync\DTO\RtSyncCreatedSignalData;
 use Hilos\Environment\EnvAccessor;
+use Hilos\Fs\Exception\FileWriteException;
 use Hilos\Hilos;
 use Hilos\Socket\Worker\DTO\WorkerSourceInterestDTO;
 use Hilos\Runtime\Stream\RtSyncStreamOperation;
@@ -45,6 +47,7 @@ use Hilos\Runtime\State\Collection\RtStates;
 use Hilos\Runtime\State\Item\RtState;
 use Hilos\Socket\Server\HttpServer;
 use Hilos\Socket\Server\ServerInterface;
+use Hilos\Socket\Server\WebSocketServer;
 use Hilos\Utils\LogLevel;
 use Hilos\Utils\Logger;
 use Hilos\Tests\Unit\Cluster\Peer\PeerTestTls;
@@ -292,6 +295,170 @@ final class DaemonManagerWakeupTest extends TestCase
         }
     }
 
+    public function testVoterSetFailureRequestsErrorExitBeforeDiagnosticsEvenIfTheSinkThrows(): void
+    {
+        $manager = new WakeupManager();
+        $seen = [];
+        $manager->onDiagnostic = static function (string $message) use ($manager, &$seen): never {
+            $seen[] = [$manager->departure(), $manager->exiting(), $message];
+            throw new RuntimeException('Diagnostic sink is unavailable');
+        };
+        $server = $this->createMock(ServerInterface::class);
+        $server->expects(self::once())->method('prepareShutdown');
+        $server->expects(self::once())->method('stop');
+        $server->method('isReadyToShutdown')->willReturn(true);
+        $manager->registerServer($server);
+        $refusal = new FileWriteException('Voter set directory sync failed');
+        $errorLog = new ReflectionProperty(Logger::class, 'errorLogFile');
+        $previousErrorLog = $errorLog->getValue();
+        $manager->onHook = function () use ($manager, $refusal): void {
+            Logger::setLogFile(dirname($this->log));
+            Logger::setErrorLogFile(dirname($this->log));
+            $manager->requestVoterSetFailureStop($refusal);
+            $manager->requestVoterSetFailureStop(new FileWriteException('Second refusal'));
+        };
+
+        ob_start();
+        try {
+            self::assertSame(ExitCode::ERROR, $manager->run()->exitCode());
+        } finally {
+            $errorLog->setValue(null, $previousErrorLog);
+            ob_end_clean();
+        }
+
+        self::assertSame(1, $manager->hooks);
+        self::assertSame([
+            [DaemonDeparture::Failed, true, 'Voter set publication failed; stopping this node: Voter set directory sync failed'],
+            [DaemonDeparture::Failed, true, 'Daemon ' . DaemonDeparture::Failed->value],
+        ], $seen);
+    }
+
+    /** @param bool $entranceFailures Whether work-stop and browser entrance closing also refuse */
+    #[TestWith([false], 'server preparation')]
+    #[TestWith([true], 'work-stop and browser entrance closing')]
+    public function testVoterSetFailureDrainsServersEvenWhenPreparationDiagnosticsThrow(bool $entranceFailures): void
+    {
+        putenv(EnvConstants::CLUSTER_ENABLED->name . '=true');
+        Hilos::$cluster = new ClusterContext();
+        new ReflectionProperty(ClusterContext::class, 'identity')->setValue(
+            Hilos::$cluster,
+            NodeIdentity::of('node-a', 'Node A', NodeRole::Master, []),
+        );
+        $manager = new WakeupManager();
+        $seen = [];
+        $manager->onDiagnostic = static function (string $message) use (&$seen): never {
+            $seen[] = $message;
+            throw new RuntimeException('Diagnostic sink is unavailable');
+        };
+        $manager->onWorkStop = static function () use (&$seen, $entranceFailures): void {
+            $seen[] = 'work-stop';
+            if ($entranceFailures) {
+                throw new RuntimeException('Work-stop could not finish');
+            }
+        };
+        $browsers = $this->createMock(WebSocketServer::class);
+        $browsers->method('isRunning')->willReturn(true);
+        $browsers->method('isReadyToShutdown')->willReturn(true);
+        $browsers->method('stop')->willReturnCallback(static function () use (&$seen, $entranceFailures): void {
+            $seen[] = 'browser entrance closing';
+            if ($entranceFailures) {
+                throw new RuntimeException('Browser entrance could not close');
+            }
+        });
+        $browsers->method('closeClientsOnceWritten')->willReturnCallback(static function () use (&$seen): void {
+            $seen[] = 'browser release';
+        });
+
+        $refusing = $this->createMock(ServerInterface::class);
+        $refusing->method('getServerName')->willReturn('refusing');
+        $refusing->method('isReadyToShutdown')->willReturn(true);
+        $refusing->method('onTick')->willReturnCallback(static function () use ($manager): void {
+            if (!$manager->exiting()) {
+                $manager->requestVoterSetFailureStop(new FileWriteException('Voter set directory sync failed'));
+            }
+        });
+        $refusing->method('prepareShutdown')->willReturnCallback(static function () use (&$seen): never {
+            $seen[] = 'refusing server preparation';
+            throw new RuntimeException('Server could not prepare');
+        });
+
+        $ready = false;
+        $deadline = null;
+        $armedDeadline = null;
+        $shutdownHoldsPending = false;
+        $following = $this->createMock(ServerInterface::class);
+        $following->method('isReadyToShutdown')->willReturnCallback(static function () use (&$ready): bool {
+            return $ready;
+        });
+        $following->method('prepareShutdown')->willReturnCallback(function () use (
+            $manager, &$seen, &$ready, &$deadline, &$armedDeadline, &$shutdownHoldsPending,
+        ): void {
+            $seen[] = 'following server preparation';
+            $loop = new ReflectionProperty(DaemonManager::class, 'eventLoop')->getValue($manager);
+            $loop->createReadyWork(static function () use (
+                $manager, &$seen, &$ready, &$deadline, &$armedDeadline, &$shutdownHoldsPending,
+            ): void {
+                $deadline = new ReflectionProperty(DaemonManager::class, 'shutdownDeadline')->getValue($manager);
+                $armedDeadline = new ReflectionProperty(DaemonManager::class, 'shutdownTimer')->getValue($manager)?->getDeadline();
+                $shutdownHoldsPending = SignalDispatcherFixture::owner($manager)->hasPendingShutdownHolds();
+                $seen[] = 'following server drain complete';
+                $ready = true;
+            })->markReady();
+        });
+        $following->method('stop')->willReturnCallback(static function () use (&$seen): void {
+            $seen[] = 'following server retirement';
+        });
+        $manager->registerServer($refusing);
+        $manager->registerServer($following);
+        $manager->registerServer($browsers);
+
+        $errorLog = new ReflectionProperty(Logger::class, 'errorLogFile');
+        $previousErrorLog = $errorLog->getValue();
+        ob_start();
+        try {
+            $departure = $manager->run();
+        } finally {
+            Logger::setLogFile($this->log);
+            $errorLog->setValue(null, $previousErrorLog);
+            ob_end_clean();
+        }
+
+        self::assertSame([
+            'Voter set publication failed; stopping this node: Voter set directory sync failed',
+            'work-stop',
+            ...($entranceFailures ? ['Work-stop directive failed on the way out: RuntimeException - Work-stop could not finish'] : []),
+            'browser entrance closing',
+            ...($entranceFailures ? ['Closing the browser entrance failed on the way out: RuntimeException - Browser entrance could not close'] : []),
+            'refusing server preparation',
+            'Server refusing failed to prepare for shutdown: RuntimeException - Server could not prepare',
+            'following server preparation',
+            'following server drain complete',
+            'browser release',
+            'following server retirement',
+            'Daemon ' . DaemonDeparture::Failed->value,
+        ], $seen);
+        self::assertNotNull($armedDeadline);
+        self::assertSame($deadline, $armedDeadline);
+        self::assertTrue($shutdownHoldsPending);
+        self::assertSame(DaemonDeparture::Failed, $departure);
+        self::assertSame(ExitCode::ERROR, $departure->exitCode());
+    }
+
+    public function testOrdinaryShutdownStillLetsTheDiagnosticSinkRefuse(): void
+    {
+        $diagnosticFailure = new RuntimeException('Diagnostic sink is unavailable');
+        $this->manager->onDiagnostic = static function () use ($diagnosticFailure): never {
+            throw $diagnosticFailure;
+        };
+        $server = $this->createMock(ServerInterface::class);
+        $server->method('prepareShutdown')->willThrowException(new RuntimeException('Server could not prepare'));
+        $this->manager->registerServer($server);
+        $this->manager->handleShutdown();
+
+        $this->expectExceptionObject($diagnosticFailure);
+        $this->invoke('initiateShutdown');
+    }
+
     /**
      * @param string $door Original peer apply context retained beyond the peer callback
      * @param bool $metadataFailure Whether retirement of an original destination also fails
@@ -534,6 +701,10 @@ final class WakeupManager extends DaemonManager
 {
     public int $hooks = 0;
     public ?Closure $onHook = null;
+    /** @var ?Closure(): void Project work-stop hook */
+    public ?Closure $onWorkStop = null;
+    /** @var ?Closure(string): void Diagnostic sink for tests that observe the failure verdict */
+    public ?Closure $onDiagnostic = null;
     /** @var list<string> Original lifecycle hooks */
     public array $controls = [];
     /** @var list<ContainedFailure> Iteration failures */
@@ -564,6 +735,15 @@ final class WakeupManager extends DaemonManager
         return $this->departure;
     }
 
+    protected function logException(string $message): void
+    {
+        if ($this->onDiagnostic !== null) {
+            ($this->onDiagnostic)($message);
+            return;
+        }
+        parent::logException($message);
+    }
+
     /** Native run tests keep the process-wide PHPUnit handlers and bootstrap unchanged. */
     protected function setupErrorHandling(): void
     {
@@ -577,6 +757,12 @@ final class WakeupManager extends DaemonManager
     {
         ++$this->hooks;
         $this->onHook?->__invoke();
+    }
+
+    /** Runs the test's project work-stop hook when the node leaves. */
+    public function onClusterWorkStop(): void
+    {
+        $this->onWorkStop?->__invoke();
     }
 
     protected function onShutdownSignal(): void

@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Unit\Cluster\Consensus;
 
+use Hilos\Tests\Unit\Cluster\Peer\PeerTestVoting;
 use Closure;
 use Hilos\Cluster\Consensus\ClusterConsensusConfig;
 use Hilos\Cluster\Consensus\ClusterCoordinator;
@@ -45,7 +46,7 @@ final class ClusterCoordinatorEventLoopTest extends TestCase
         $this->assertGreaterThanOrEqual($before + 1.5, $deadline);
         $this->assertLessThanOrEqual(hrtime(true) / 1e9 + 3.0, $deadline);
         $this->assertSame(['gained'], $this->observer->events);
-        $this->assertSame(1, $this->mesh->membershipReads);
+        $this->assertSame(2, $this->mesh->membershipReads);
         for ($pass = 0; $pass < 8; ++$pass) {
             $this->loop->tick();
             $this->coordinator->dispatchReady();
@@ -54,30 +55,30 @@ final class ClusterCoordinatorEventLoopTest extends TestCase
         $this->assertFalse($this->loop->hasReadyWork());
         $this->assertSame($deadline, $timer->getDeadline());
         $this->assertSame($generation, new ReflectionProperty($timer, 'generation')->getValue($timer));
-        $this->assertSame(1, $this->mesh->membershipReads);
+        $this->assertSame(2, $this->mesh->membershipReads);
         $this->assertSame([], $this->mesh->broadcasts);
     }
 
     public function testSameTermHeartbeatAndGrantedVoteCueTheirOwnResetWithoutAnEpochChange(): void
     {
         $this->coordinator->dispatchReady();
-        $this->coordinator->onHeartbeat(new PeerHeartbeatDTO(0, 'b', false));
+        $this->coordinator->onHeartbeat(new PeerHeartbeatDTO(1, 'b', false));
         $this->coordinator->dispatchReady();
         $revision = $this->coordinator->epochRevision();
         $this->putDeadline('electionDeadline', hrtime(true) / 1e9 + 600.0);
-        $this->coordinator->onHeartbeat(new PeerHeartbeatDTO(0, 'b', false));
+        $this->coordinator->onHeartbeat(new PeerHeartbeatDTO(1, 'b', false));
         $this->assertTrue($this->coordinator->hasReadyWork());
         $this->coordinator->dispatchReady();
         $this->assertLessThan(hrtime(true) / 1e9 + 3.0, $this->timer()->getDeadline());
         $this->assertSame($revision, $this->coordinator->epochRevision());
         $this->putDeadline('electionDeadline', hrtime(true) / 1e9 + 600.0);
-        $this->coordinator->onRequestVote(new PeerRequestVoteDTO(0, 'b'));
+        $this->coordinator->onRequestVote(new PeerRequestVoteDTO(1, 'b'));
         $this->assertTrue($this->coordinator->hasReadyWork());
         $this->coordinator->dispatchReady();
         $this->assertLessThan(hrtime(true) / 1e9 + 3.0, $this->timer()->getDeadline());
         $this->assertTrue($this->mesh->replies[0]->voteGranted);
         $this->assertSame($revision, $this->coordinator->epochRevision());
-        $this->assertSame(1, $this->mesh->membershipReads, 'ordinary consensus input reads no membership snapshot');
+        $this->assertSame(8, $this->mesh->membershipReads, 'ordinary input rereads only the addressed pair');
     }
 
     public function testRoleSchedulingSurvivesReadinessRemovalAndLeavesTheEpochConsumerInstalled(): void
@@ -89,19 +90,19 @@ final class ClusterCoordinatorEventLoopTest extends TestCase
         $this->coordinator->setEpochWake($wake);
         $this->coordinator->setReadinessWake(static function (): void {});
         $this->coordinator->dispatchReady();
-        $this->coordinator->onHeartbeat(new PeerHeartbeatDTO(0, 'b', true));
+        $this->coordinator->onHeartbeat(new PeerHeartbeatDTO(1, 'b', true));
         $this->coordinator->dispatchReady();
         $this->coordinator->setReadinessWake(null);
         $this->coordinator->noteWebSocketOpen();
-        $this->coordinator->onHeartbeat(new PeerHeartbeatDTO(0, 'b', true));
+        $this->coordinator->onHeartbeat(new PeerHeartbeatDTO(1, 'b', true));
         $this->assertTrue($this->coordinator->hasReadyWork(), 'same-term input has its own scheduling cue');
         $this->coordinator->dispatchReady();
-        $this->assertSame([0, 1, 2], $facts, 'ordinary heartbeat sends no epoch fact');
+        $this->assertSame([0, 1, 2, 3], $facts, 'ordinary heartbeat sends no epoch fact');
         $this->expire('electionDeadline');
         $this->loop->runOnce();
         $this->coordinator->dispatchReady();
-        $this->assertSame([0, 1, 2, 3], $facts);
-        $this->assertSame(1, $this->coordinator->term());
+        $this->assertSame([0, 1, 2, 3, 4], $facts);
+        $this->assertSame(2, $this->coordinator->term());
         $this->coordinator->removeEpochWake($wake);
     }
 
@@ -293,7 +294,7 @@ final class ClusterCoordinatorEventLoopTest extends TestCase
         $this->mesh->online = ['a', 'b', 'c'];
         $this->coordinator->noteMembershipChanged();
         $this->assertSame($revision + 2, $this->coordinator->epochRevision());
-        $this->assertSame('b', $this->coordinator->leaderId());
+        $this->assertNull($this->coordinator->leaderId());
         $this->assertSame(5, $this->coordinator->term());
         $this->loop->runOnce();
         $this->coordinator->dispatchReady();
@@ -364,7 +365,7 @@ final class ClusterCoordinatorEventLoopTest extends TestCase
         $this->loop = new EventLoop();
         $this->mesh = new NativeConsensusMesh();
         $this->observer = new NativeConsensusObserver();
-        $this->coordinator = new ClusterCoordinator(
+        $this->coordinator = PeerTestVoting::coordinator(
             new ClusterConsensusConfig('a', ['a', 'b', 'c'], 2, 1500, 3000, 500), $this->mesh, $this->observer,
         );
         $this->coordinator->attachEventLoop($this->loop);
@@ -423,10 +424,14 @@ final class NativeConsensusMesh implements ConsensusMesh
     public array $replies = [];
     public int $membershipReads = 0;
 
-    public function onlineMasterIds(): array
+    public function liveMasterFileId(string $nodeId): ?string
     {
         ++$this->membershipReads;
-        return $this->online;
+        return in_array($nodeId, $this->online, true) ? PeerTestVoting::fileId($nodeId) : null;
+    }
+
+    public function publishLocalVoting(): void
+    {
     }
 
     /**

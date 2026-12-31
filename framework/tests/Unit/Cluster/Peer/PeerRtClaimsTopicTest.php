@@ -749,7 +749,7 @@ final class PeerRtClaimsTopicTest extends TestCase
         $this->sendRestart('after-floor');
 
         $this->network->within('c', function (): void {
-            $this->installCoordinator('c')->noteTermSeen(2, 'c');
+            $this->installCoordinator('c', savedTerm: 1)->noteTermSeen(2, 'c');
         });
         $this->network->link('c', 'a');
         $this->network->run();
@@ -2758,14 +2758,18 @@ final class PeerRtClaimsTopicTest extends TestCase
         });
     }
 
-    /** @param list<string> $masters Consensus voters in this scenario */
-    private function installCoordinator(string $node, array $masters = ['a', 'b', 'c']): ClusterCoordinator
+    /**
+     * @param list<string> $masters Consensus voters in this scenario
+     * @param int $savedTerm Term already on disk for this fixture
+     */
+    private function installCoordinator(string $node, array $masters = ['a', 'b', 'c'], int $savedTerm = 0): ClusterCoordinator
     {
         $server = $this->network->server($node);
-        $coordinator = new ClusterCoordinator(
+        $coordinator = PeerTestVoting::coordinator(
             new ClusterConsensusConfig($node, $masters, intdiv(count($masters), 2) + 1, 1000, 1000, 100),
             $server,
             $this->createStub(LeadershipObserver::class),
+            savedTerm: $savedTerm,
         );
         Hilos::$cluster->registerLeadership($coordinator);
         new ReflectionProperty(PeerServer::class, 'coordinator')->setValue($server, $coordinator);

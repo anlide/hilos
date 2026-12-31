@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Hilos\Tests\Unit\Cluster\Peer;
 
 use Closure;
+use Hilos\Cluster\Admission\NodeAdmissionControl;
 use Hilos\Cluster\Admission\NodeAdmissionOutcome;
 use Hilos\Cluster\Admission\NodeAdmissionRefusal;
 use Hilos\Cluster\Admission\NodeAdmissionResult;
@@ -13,6 +14,7 @@ use Hilos\Cluster\ClusterNode;
 use Hilos\Cluster\ClusterRegistry;
 use Hilos\Cluster\Consensus\ClusterConsensusConfig;
 use Hilos\Cluster\Consensus\ClusterCoordinator;
+use Hilos\Cluster\Consensus\VoterSetRecord;
 use Hilos\Cluster\NodeIdentity;
 use Hilos\Cluster\NodeRole;
 use Hilos\Cluster\NullLeadershipObserver;
@@ -28,6 +30,8 @@ use Hilos\Cluster\Peer\PeerFrameDelivery;
 use Hilos\Cluster\Peer\PeerLink;
 use Hilos\Cluster\Peer\PeerMarkers;
 use Hilos\Cluster\Peer\PeerServer;
+use Hilos\Cluster\Peer\Request\PeerRequestWire;
+use Hilos\Cluster\Peer\Session\PeerSessionWire;
 use Hilos\Cluster\Peer\Topic\MembershipChange;
 use Hilos\Cluster\Peer\Topic\MembershipLeaving;
 use Hilos\Cluster\Peer\Topic\MembershipLeadership;
@@ -43,10 +47,13 @@ use Hilos\Socket\Client\CommandClient;
 use Hilos\Socket\Command\DTO\CommandReplyDTO;
 use Hilos\Socket\Command\DTO\CommandRequestDTO;
 use Hilos\Socket\Server\CommandServer;
+use Hilos\Socket\DeliveryOutcome;
+use Hilos\Socket\DeliveryRefusalReason;
 use Hilos\Tests\Unit\Cluster\Placement\NativePlacementExecutor;
 use Hilos\Utils\Helpers\TimeHelper;
 use PHPUnit\Framework\Attributes\TestWith;
 use PHPUnit\Framework\TestCase;
+use ReflectionProperty;
 use Socket;
 
 /**
@@ -263,18 +270,19 @@ final class NodeAdmissionNetworkTest extends TestCase
         self::assertEquals(CommandReplyDTO::error('join', 'Node s1: node_offline'), $this->join('m2', 's1'));
     }
 
-    /** The quorum transition reaches the leader before it steps down. */
+    /** The command stops routing as soon as the local leader loses its quorum. */
     public function testJoinRequiresQuorumOnTheLeaderAndAKnownLeaderAtEntry(): void
     {
         $this->elect(placement: true);
         $replies = [];
         $this->events['m1']->onLostQuorum = function () use (&$replies): void {
+            self::assertFalse(Hilos::$cluster->leadership()->hasQuorum());
             $replies = ($this->sendJoin('m1', 'm1'))();
         };
         $this->masters->cut();
         $this->network->run();
         $this->network->outlast('m1', 'm2');
-        self::assertEquals([CommandReplyDTO::error('join', 'Node m1: no_quorum')], $replies);
+        self::assertEquals([CommandReplyDTO::error('join', 'Node m1: no_leader')], $replies);
         self::assertEquals(CommandReplyDTO::error('join', 'Node m1: no_leader'), $this->join('m1', 'm1'));
     }
 
@@ -288,31 +296,126 @@ final class NodeAdmissionNetworkTest extends TestCase
         $this->elect();
         $this->addWorker('s');
         $this->network->link('s', 'm1');
-        $this->network->run();
+        $entry = 'm2';
+        $requestLink = $this->masters;
         if ($reason === 'not_delivered') {
-            $this->masters->cut();
-        } else {
-            $this->masters->hold('m2');
+            $entry = 'entry';
+            $this->addWorker($entry);
+            $requestLink = $this->network->link($entry, 'm1');
         }
         $this->network->run();
-        $read = $this->sendJoin('m2', 's');
+        if ($reason === 'not_delivered') {
+            $requestLink->cut();
+        } else {
+            $requestLink->hold($entry);
+        }
+        $this->network->run();
+        $read = $this->sendJoin($entry, 's');
         $this->network->run();
         self::assertSame([], $read());
         if ($reason === 'not_delivered') {
-            $this->network->outlast('m2', 'm1');
+            $this->network->outlast($entry, 'm1');
         } else {
             if ($reason === 'expired') {
                 $this->requestNowMs += PeerFrameDelivery::DEFAULT_REQUEST_DEADLINE_MS;
             } else {
                 $this->network->within('m1', fn () => $this->leadership('m1')->noteTermSeen(2, 'm2'));
             }
-            $this->masters->release('m2');
+            $requestLink->release($entry);
         }
         $this->network->run();
         self::assertEquals([CommandReplyDTO::error('join', "Node s: {$reason}")], $read());
         if ($reason === 'expired') {
             self::assertEquals($this->acceptance('s', 'admitted', 'no_declared_capacity'), $this->join('m2', 's'));
         }
+    }
+
+    /** @param bool $expiresOnReceipt Whether the receiving clock reaches the deadline as the session accepts the request */
+    #[TestWith([false], 'before deadline')]
+    #[TestWith([true], 'at deadline')]
+    public function testForwardedJoinAnswersAfterTheLeaderFindsAConflictingVoterSet(bool $expiresOnReceipt): void
+    {
+        $this->requestNowMs = 100_000;
+        $session = null;
+        $requestPosition = null;
+        $deadline = null;
+        // The numbered receipt separates the incoming hold's deadline check from control dispatch.
+        $this->elect(leaderRequestNowMs: function () use (
+            $expiresOnReceipt, &$session, &$requestPosition, &$deadline,
+        ): int {
+            if ($expiresOnReceipt && $requestPosition !== null && $session->session->receivedThrough() >= $requestPosition) {
+                return $deadline;
+            }
+            return $this->requestNowMs;
+        });
+        $this->addWorker('entry', requestNowMs: fn (): int => $this->requestNowMs);
+        $this->addWorker('s');
+        $pipe = $this->network->link('entry', 'm1');
+        $this->network->link('s', 'm1');
+        $this->network->run();
+        $receiver = $this->endpoint($pipe, 'm1');
+        $session = $receiver->nodeSession();
+        self::assertNotNull($session);
+        self::assertTrue($this->network->server('m1')->hasActiveRoute('s'));
+        $admission = $this->network->within('m1', static fn (): NodeAdmissionControl => Hilos::$cluster->nodeAdmissionControl());
+        $admittedStarts = new ReflectionProperty(NodeAdmissionControl::class, 'admittedStarts');
+        self::assertArrayNotHasKey('s', $admittedStarts->getValue($admission));
+
+        $pipe->hold('entry');
+        $readReplies = $this->sendJoin('entry', 's');
+        $read = static fn (): array => array_map(static fn (CommandReplyDTO $reply): array => $reply->toArray(), $readReplies());
+        $this->network->run();
+        self::assertSame([], $read());
+        $held = $pipe->endFor('m1')->heldInput();
+        self::assertNotNull($held);
+        $line = array_find(explode("\n", $held),
+            static fn (string $line): bool => ScriptedPeerTransport::frameType($line) === PeerLeaderCommandDTO::MESSAGE_TYPE);
+        self::assertNotNull($line, 'The join is already on its way to the leader');
+        $data = json_decode($line, true, flags: JSON_THROW_ON_ERROR);
+        $request = PeerRequestWire::envelopeOf($data);
+        self::assertNotNull($request);
+        $deadline = $request->deadlineAtMs;
+        $requestPosition = $data[PeerSessionWire::FIELD_SEQUENCE];
+        self::assertLessThan($requestPosition, $session->session->receivedThrough());
+
+        $leader = $this->leadership('m1');
+        $saved = $leader->voterRecord();
+        self::assertNotNull($saved);
+        $this->addMaster('m3');
+        $this->network->within('m3', function () use ($saved): void {
+            $different = new VoterSetRecord($saved->term, $saved->number, [$saved->voters[0]], null);
+            $this->leadership('m3')->persistVoterSet($saved->term, null, $different);
+            $this->network->server('m3')->publishLocalVoting();
+        });
+        $this->network->link('m3', 'm1');
+        $this->network->run();
+        self::assertTrue($leader->voterSetConflicted());
+        self::assertEquals($saved, $leader->voterRecord());
+        self::assertSame($session, $receiver->nodeSession());
+        self::assertSame($receiver, $session->writer());
+        self::assertLessThan($deadline, $this->network->server('m1')->requestTimeMs());
+
+        $pipe->release('entry');
+        $this->network->run();
+        $immediate = $read();
+        self::assertGreaterThanOrEqual($requestPosition, $session->session->receivedThrough());
+        self::assertSame($expiresOnReceipt ? $deadline : $this->requestNowMs, $this->network->server('m1')->requestTimeMs());
+        self::assertArrayNotHasKey('s', $admittedStarts->getValue($admission));
+        $this->requestNowMs = $deadline + TimeConstants::SECONDS_PER_HOUR * TimeConstants::MS_PER_SECOND;
+        $this->network->run();
+        $reason = $expiresOnReceipt ? 'expired' : 'not_leader';
+        self::assertSame(
+            ['before sender timeout' => [CommandReplyDTO::error('join', "Node s: {$reason}")->toArray()], 'after sender timeout' => []],
+            ['before sender timeout' => $immediate, 'after sender timeout' => $read()],
+        );
+        $outcomes = array_filter($pipe->deliveredFrames('m1'),
+            static fn (string $line): bool => ScriptedPeerTransport::frameType($line) === PeerRequestOutcomeDTO::MESSAGE_TYPE);
+        self::assertEquals(
+            [$expiresOnReceipt
+                ? new PeerRequestOutcomeDTO($request->requestId, DeliveryOutcome::Expired)
+                : new PeerRequestOutcomeDTO($request->requestId, DeliveryOutcome::Refused, DeliveryRefusalReason::NotLeader)],
+            array_values(array_map(PeerDTO::fromWire(...), $outcomes)),
+        );
     }
 
     /** @param string $change What happens after the leader decides but before the entry reads the answer */
@@ -327,20 +430,27 @@ final class NodeAdmissionNetworkTest extends TestCase
         $this->elect();
         $this->addWorker('s', ['slots=1']);
         $this->network->link('s', 'm1');
+        $entry = 'm2';
+        $requestLink = $this->masters;
+        if ($change === 'resume') {
+            $entry = 'entry';
+            $this->addWorker($entry);
+            $requestLink = $this->network->link($entry, 'm1');
+        }
         $this->network->run();
-        $this->masters->hold('m1');
-        $read = $this->sendJoin('m2', 's');
+        $requestLink->hold('m1');
+        $read = $this->sendJoin($entry, 's');
         $this->network->run();
         self::assertSame([], $read());
         self::assertSame(NodeAdmissionResult::AlreadyAdmitted, $this->admit('s')->result, 'The leader already took the first decision');
         $accepted = $this->acceptance('s', 'admitted', 'ready');
         if ($change === 'lost' || $change === 'resume') {
-            $this->masters->cut();
+            $requestLink->cut();
             $this->network->run();
             if ($change === 'lost') {
-                $this->network->outlast('m2', 'm1');
+                $this->network->outlast($entry, 'm1');
             } else {
-                $this->network->link('m2', 'm1');
+                $this->network->link($entry, 'm1');
             }
         } else {
             if ($change === 'deadline') {
@@ -356,12 +466,12 @@ final class NodeAdmissionNetworkTest extends TestCase
                 self::assertTrue($this->network->server('m2')->hasActiveRoute('s'));
                 self::assertNotSame($accepted->payload['acceptedStart'], $this->record('m2', 's')->start);
             }
-            $this->masters->release('m1');
+            $requestLink->release('m1');
         }
         $this->network->run();
         if ($change === 'deadline' || $change === 'term' || $change === 'restart') {
             self::assertContains(PeerRequestOutcomeDTO::MESSAGE_TYPE,
-                array_map(ScriptedPeerTransport::frameType(...), $this->masters->deliveredFrames('m1')));
+                array_map(ScriptedPeerTransport::frameType(...), $requestLink->deliveredFrames('m1')));
         }
         if ($change === 'resume') {
             self::assertEquals([$accepted], $read());
@@ -733,6 +843,7 @@ final class NodeAdmissionNetworkTest extends TestCase
         $this->network->within('m1', static function () use ($seed): void {
             $server = new PeerServer(
                 '127.0.0.1', 0, Hilos::$cluster->identity(), [$seed], PeerTestTls::unread(), PeerTestMarkers::shared(),
+                ...PeerTestVoting::startup(Hilos::$cluster->identity()),
             );
             $registry = Hilos::$cluster->registry();
             $registry->mergeMembership(NodeIdentity::of('s3', 'Node s3', NodeRole::Slave, [], new PeerAddress('10.0.0.5', 9000)), 1.0);
@@ -742,11 +853,14 @@ final class NodeAdmissionNetworkTest extends TestCase
         });
     }
 
-    /** @param bool $placement Install the placement observers before the election */
-    private function elect(bool $placement = false): void
+    /**
+     * @param bool $placement Install the placement observers before the election
+     * @param ?Closure(): int $leaderRequestNowMs Override only the leader's request clock
+     */
+    private function elect(bool $placement = false, ?Closure $leaderRequestNowMs = null): void
     {
         foreach (self::VOTERS as $nodeId) {
-            $this->addMaster($nodeId, $placement);
+            $this->addMaster($nodeId, $placement, $nodeId === 'm1' ? $leaderRequestNowMs : null);
         }
         $this->masters = $this->network->link('m2', 'm1');
         $this->network->run();
@@ -776,10 +890,11 @@ final class NodeAdmissionNetworkTest extends TestCase
     /**
      * @param string $nodeId Slave that learns its leader through membership
      * @param list<string> $capabilities Tags advertised by the slave
+     * @param ?Closure(): int $requestNowMs Request clock for this node
      */
-    private function addWorker(string $nodeId, array $capabilities = []): void
+    private function addWorker(string $nodeId, array $capabilities = [], ?Closure $requestNowMs = null): void
     {
-        $this->network->addNode($nodeId, NodeRole::Slave, $capabilities);
+        $this->network->addNode($nodeId, NodeRole::Slave, $capabilities, requestNowMs: $requestNowMs);
         $server = $this->network->server($nodeId);
         $this->network->within($nodeId, static function () use ($server): void {
             Closure::bind(static function () use ($server): void {
@@ -823,17 +938,19 @@ final class NodeAdmissionNetworkTest extends TestCase
         foreach ($starts as $id => $start) {
             $coordinator = $this->leadership($id);
             self::assertSame($start, $this->network->server($id)->localStart());
-            self::assertTrue($coordinator->hasQuorum());
-            self::assertSame('m1', $coordinator->leaderId());
-            self::assertSame(1, $coordinator->term());
-            self::assertSame($id === 'm1', $coordinator->amLeader());
-            self::assertSame(2, $coordinator->masterSetSize());
-            self::assertSame(2, $coordinator->quorumSize());
-            foreach (self::VOTERS as $voter) {
-                self::assertTrue($coordinator->isVoter($voter));
-                self::assertSame($starts[$voter], $this->record($id, $voter)->start);
-            }
-            self::assertFalse($coordinator->isVoter('New'));
+            $this->network->within($id, function () use ($coordinator, $id, $starts): void {
+                self::assertTrue($coordinator->hasQuorum());
+                self::assertSame('m1', $coordinator->leaderId());
+                self::assertSame(1, $coordinator->term());
+                self::assertSame($id === 'm1', $coordinator->amLeader());
+                self::assertSame(2, $coordinator->masterSetSize());
+                self::assertSame(2, $coordinator->quorumSize());
+                foreach (self::VOTERS as $voter) {
+                    self::assertTrue($coordinator->isVoter($voter));
+                    self::assertSame($starts[$voter], $this->record($id, $voter)->start);
+                }
+                self::assertFalse($coordinator->isVoter('New'));
+            });
             self::assertFalse(array_any($this->events[$id]->heard, static fn (string $event): bool => str_starts_with($event, 'left ')));
         }
     }
@@ -926,10 +1043,11 @@ final class NodeAdmissionNetworkTest extends TestCase
      *
      * @param string $nodeId Id of the master
      * @param bool $placement Whether to bind placement before electing a leader
+     * @param ?Closure(): int $requestNowMs Request clock for this node
      */
-    private function addMaster(string $nodeId, bool $placement = false): void
+    private function addMaster(string $nodeId, bool $placement = false, ?Closure $requestNowMs = null): void
     {
-        $this->network->addNode($nodeId, requestNowMs: fn (): int => $this->requestNowMs ?? TimeHelper::nowMs());
+        $this->network->addNode($nodeId, requestNowMs: $requestNowMs ?? fn (): int => $this->requestNowMs ?? TimeHelper::nowMs());
         if ($placement) {
             $this->host($nodeId);
         }
@@ -942,7 +1060,7 @@ final class NodeAdmissionNetworkTest extends TestCase
         $server = $this->network->server($nodeId);
         $events = $this->events[$nodeId] ?? new NullLeadershipObserver();
         $this->network->within($nodeId, static function () use ($nodeId, $server, $events): void {
-            $coordinator = new ClusterCoordinator(
+            $coordinator = PeerTestVoting::coordinator(
                 new ClusterConsensusConfig($nodeId, self::VOTERS, 2, 1000, 1000, 100), $server, $events,
             );
             Closure::bind(static function () use ($server, $coordinator): void {

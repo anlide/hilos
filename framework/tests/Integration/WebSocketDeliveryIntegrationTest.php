@@ -41,7 +41,6 @@ use Hilos\Cluster\ClusterContext;
 use Hilos\Cluster\Connections\ClusterAcceptKey;
 use Hilos\Cluster\Connections\ClusterClientLocation;
 use Hilos\Cluster\Consensus\ClusterConsensusConfig;
-use Hilos\Cluster\Consensus\ClusterCoordinator;
 use Hilos\Cluster\Consensus\ConsensusMesh;
 use Hilos\Cluster\NodeIdentity;
 use Hilos\Cluster\NodeRole;
@@ -66,6 +65,7 @@ use Hilos\Cluster\Peer\PeerServer;
 use Hilos\Tests\Unit\Cluster\Peer\PeerTestMarkers;
 use Hilos\Tests\Unit\Cluster\Peer\PeerTestSession;
 use Hilos\Tests\Unit\Cluster\Peer\PeerTestTls;
+use Hilos\Tests\Unit\Cluster\Peer\PeerTestVoting;
 use Hilos\Cluster\Peer\Session\PeerNodeSession;
 use Hilos\Cluster\Peer\Session\PeerSession;
 use Hilos\Cluster\Peer\Session\PeerSessionEndReason;
@@ -16915,8 +16915,9 @@ final class WebSocketDeliveryIntegrationTest extends TestCase
             Hilos::$env = new EnvAccessor();
             Hilos::$cluster = new ClusterContext();
             $mesh = $this->createStub(ConsensusMesh::class);
-            $mesh->method('onlineMasterIds')->willReturn(['socket', 'first', 'second']);
-            $consensus = new ClusterCoordinator(
+            $mesh->method('liveMasterFileId')->willReturnCallback(static fn (string $nodeId): ?string =>
+            in_array($nodeId, ['socket', 'first', 'second'], true) ? PeerTestVoting::fileId($nodeId) : null);
+            $consensus = PeerTestVoting::coordinator(
                 new ClusterConsensusConfig('socket', ['socket', 'first', 'second'], 2, 1_000, 1_000, 100),
                 $mesh,
                 new NullLeadershipObserver(),

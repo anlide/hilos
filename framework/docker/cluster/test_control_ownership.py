@@ -1,5 +1,6 @@
 """Application writers keep their addressed carrier; log cleanup stays in its own bind."""
 
+import os
 import subprocess
 import tempfile
 import unittest
@@ -9,6 +10,10 @@ from unittest.mock import call, patch
 
 import control
 from stand import Stand, StandRefused, stand_from_config
+
+
+FRESH_STATE_FILES = {"placement-mode.state.json", "placement-mode.state.json.tmp",
+                     "voter-set.state.json", "voter-set.state.json.tmp"}
 
 
 class ControlOwnershipTest(unittest.TestCase):
@@ -124,7 +129,7 @@ class ControlOwnershipTest(unittest.TestCase):
                 ({"configs": [{"source": "settings", "target": "hilos-test-logs/settings"}]}, "/hilos-test-logs/settings"),
                 ({"secrets": [{"source": "key", "target": "/hilos-test-logs/key"}]}, "/hilos-test-logs/key"),
             ]
-            for cleanup in (control.reset_test_placement, control.clear_test_logs):
+            for cleanup in (control.reset_test_cluster_state, control.clear_test_logs):
                 for cli_spec, actual in cases:
                     with self.subTest(cleanup=cleanup.__name__, cli_spec=cli_spec):
                         stand, _, _ = self.cleanup_stand(directory, cli_spec=cli_spec)
@@ -141,7 +146,7 @@ class ControlOwnershipTest(unittest.TestCase):
     def test_inherited_cli_mounts_are_refused_before_preparation_or_removal(self):
         with tempfile.TemporaryDirectory() as directory:
             stand, _, _ = self.cleanup_stand(directory, cli_spec={"volumes_from": ["example-m1"]})
-            for cleanup in (control.reset_test_placement, control.clear_test_logs):
+            for cleanup in (control.reset_test_cluster_state, control.clear_test_logs):
                 with self.subTest(cleanup=cleanup.__name__):
                     with patch.object(control, "_prepare_test_outputs") as prepare, \
                             patch.object(control, "compose") as compose:
@@ -179,12 +184,11 @@ class ControlOwnershipTest(unittest.TestCase):
         return result
 
     def test_scenario_and_browser_cleanup_delete_their_own_files_on_members_and_stranger(self):
-        placement = {"placement-mode.state.json", "placement-mode.state.json.tmp"}
         kept = {".gitkeep", "protected-mode.state.json", "protected-mode.state.json.tmp",
                 "archive/.gitkeep", "archive/protected-mode.state.json.saved"}
-        logs = {"daemon.log", "placement-mode.state.json.saved", "archive/old.log",
-                "archive/placement-mode.state.json", "archive/placement-mode.state.json.tmp", "empty"}
-        for cleanup, remaining in ((control.reset_test_placement, kept | logs | {"archive-link"}),
+        logs = {"daemon.log", "placement-mode.state.json.saved", "voter-set.state.json.saved",
+                "archive/old.log", "empty"} | {f"archive/{name}" for name in FRESH_STATE_FILES}
+        for cleanup, remaining in ((control.reset_test_cluster_state, kept | logs | {"archive-link"}),
                                    (control.clear_test_logs, kept)):
             with self.subTest(cleanup=cleanup.__name__), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory) / "demo/data/logs-cluster"
@@ -198,7 +202,7 @@ class ControlOwnershipTest(unittest.TestCase):
                 previous.mkdir()
                 (previous / "daemon.log").write_text("previous log")
                 for source in (member, stranger):
-                    for name in placement | kept | (logs - {"empty"}):
+                    for name in FRESH_STATE_FILES | kept | (logs - {"empty"}):
                         path = source / name
                         path.parent.mkdir(parents=True, exist_ok=True)
                         path.write_text(name)
@@ -215,7 +219,7 @@ class ControlOwnershipTest(unittest.TestCase):
                         self.assertEqual(name, (source / name).read_text())
 
     def test_container_checks_the_later_node_and_its_parents_before_deleting_member_files(self):
-        for cleanup in (control.reset_test_placement, control.clear_test_logs):
+        for cleanup in (control.reset_test_cluster_state, control.clear_test_logs):
             for misplaced in ("optional/x1", "optional"):
                 with self.subTest(cleanup=cleanup.__name__, misplaced=misplaced), tempfile.TemporaryDirectory() as directory:
                     stand, _, _ = self.cleanup_stand(directory)
@@ -234,17 +238,17 @@ class ControlOwnershipTest(unittest.TestCase):
                     self.assertEqual("member state", state.read_text())
                     self.assertEqual("stale output", wrong_type.read_text())
 
-    def test_directory_at_later_placement_file_preserves_every_nodes_files(self):
-        names = ("placement-mode.state.json", "placement-mode.state.json.tmp")
-        for cleanup in (control.reset_test_placement, control.clear_test_logs):
-            for name in names:
+    def test_directory_at_later_state_file_preserves_every_nodes_files(self):
+        for cleanup in (control.reset_test_cluster_state, control.clear_test_logs):
+            for name in sorted(FRESH_STATE_FILES):
                 with self.subTest(cleanup=cleanup.__name__, name=name), tempfile.TemporaryDirectory() as directory:
                     stand, member, stranger = self.cleanup_stand(directory)
                     member.mkdir(parents=True)
                     stranger.mkdir(parents=True)
                     misplaced = stranger / name
                     misplaced.mkdir()
-                    files = [source / filename for source in (member, stranger) for filename in names
+                    files = [source / filename for source in (member, stranger)
+                             for filename in sorted(FRESH_STATE_FILES | {"daemon.log"})
                              if source / filename != misplaced]
                     for path in files:
                         path.write_text(f"{path.parent.name} {path.name}")
@@ -255,27 +259,96 @@ class ControlOwnershipTest(unittest.TestCase):
                         self.assertEqual(f"{path.parent.name} {path.name}", path.read_text())
                     self.assertTrue(misplaced.is_dir())
                     self.assertNotEqual(0, result.returncode)
-                    self.assertIn(f"test placement path is a directory: {misplaced}", result.stderr)
+                    self.assertIn(f"path is a directory: {misplaced}", result.stderr)
 
-    def test_placement_cleanup_allows_missing_files_and_unlinks_a_directory_symlink(self):
-        for cleanup in (control.reset_test_placement, control.clear_test_logs):
+    def test_unwritable_later_directory_preserves_every_nodes_files(self):
+        self.assertNotEqual(0, os.geteuid(), "cluster unit tests must run as the test writer")
+        cases = [
+            (control.reset_test_cluster_state, ".", "voter-set.state.json"),
+            (control.clear_test_logs, "archive", "old.log"),
+            (control.clear_test_logs, "archive", "rotated/old.log"),
+        ]
+        for cleanup, parent, filename in cases:
+            with self.subTest(cleanup=cleanup.__name__, filename=filename), tempfile.TemporaryDirectory() as directory:
+                stand, member, stranger = self.cleanup_stand(directory)
+                blocked = stranger / parent
+                late = blocked / filename
+                late.parent.mkdir(parents=True)
+                early = member / "placement-mode.state.json.tmp"
+                kept = [member / ".gitkeep", member / "daemon.log",
+                        stranger / "protected-mode.state.json.saved"]
+                member.mkdir()
+                for path in [early, late, *kept]:
+                    path.write_text(path.name)
+                    path.chmod(0o444)
+
+                blocked.chmod(0o555)
+                try:
+                    self.assertFalse(os.access(blocked, os.W_OK))
+                    result = self.execute_cleanup(cleanup, stand, member.parent)
+                    for path in [early, late, *kept]:
+                        self.assertTrue(path.is_file(), f"{path} was removed before checking {blocked}")
+                        self.assertEqual(path.name, path.read_text())
+                    self.assertNotEqual(0, result.returncode)
+                    self.assertIn(str(blocked), result.stderr)
+                finally:
+                    blocked.chmod(0o755)
+
+                result = self.execute_cleanup(cleanup, stand, member.parent)
+                self.assertEqual(0, result.returncode, result.stderr)
+                self.assertFalse(early.exists())
+                self.assertFalse(late.exists())
+                for path in kept:
+                    if cleanup is control.clear_test_logs and path.name == "daemon.log":
+                        self.assertFalse(path.exists())
+                    else:
+                        self.assertEqual(path.name, path.read_text())
+
+    def test_read_only_directories_with_preserved_files_are_allowed(self):
+        for cleanup in (control.reset_test_cluster_state, control.clear_test_logs):
             with self.subTest(cleanup=cleanup.__name__), tempfile.TemporaryDirectory() as directory:
-                stand, member, _ = self.cleanup_stand(directory)
+                stand, member, stranger = self.cleanup_stand(directory)
+                member.mkdir(parents=True)
+                state = member / "voter-set.state.json"
+                state.write_text("member state")
+                archive = stranger / "archive"
+                kept = archive / "retained/.gitkeep"
+                kept.parent.mkdir(parents=True)
+                (stranger / "empty").mkdir(mode=0o555)
+                kept.touch()
+                blocked = archive if cleanup is control.clear_test_logs else stranger
+                blocked.chmod(0o555)
+                try:
+                    result = self.execute_cleanup(cleanup, stand, member.parent)
+                    self.assertEqual(0, result.returncode, result.stderr)
+                    self.assertFalse(state.exists())
+                    self.assertTrue(kept.is_file())
+                    self.assertEqual(cleanup is control.reset_test_cluster_state, (stranger / "empty").exists())
+                finally:
+                    blocked.chmod(0o755)
+
+    def test_state_cleanup_allows_missing_files_and_unlinks_a_directory_symlink(self):
+        for cleanup in (control.reset_test_cluster_state, control.clear_test_logs):
+            with self.subTest(cleanup=cleanup.__name__), tempfile.TemporaryDirectory() as directory:
+                stand, member, stranger = self.cleanup_stand(directory)
                 member.mkdir(parents=True)
                 target = Path(directory) / "previous"
                 target.mkdir()
                 old_log = target / "daemon.log"
                 old_log.write_text("previous log")
-                link = member / "placement-mode.state.json.tmp"
-                link.symlink_to(target, target_is_directory=True)
+                links = [member / name for name in sorted(FRESH_STATE_FILES) if name.endswith(".tmp")]
+                for link in links:
+                    link.symlink_to(target, target_is_directory=True)
 
                 result = self.execute_cleanup(cleanup, stand, member.parent)
                 self.assertEqual(0, result.returncode, result.stderr)
-                self.assertFalse(link.is_symlink())
+                for link in links:
+                    self.assertFalse(link.is_symlink())
                 self.assertEqual("previous log", old_log.read_text())
+                self.assertEqual(cleanup is control.clear_test_logs, stranger.is_dir())
 
     def test_both_cleanups_refuse_a_running_stranger_before_deleting_member_files(self):
-        for cleanup in (control.reset_test_placement, control.clear_test_logs):
+        for cleanup in (control.reset_test_cluster_state, control.clear_test_logs):
             with self.subTest(cleanup=cleanup.__name__), tempfile.TemporaryDirectory() as directory:
                 stand, member, stranger = self.cleanup_stand(directory)
                 for source in (member, stranger):

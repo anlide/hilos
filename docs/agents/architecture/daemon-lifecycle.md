@@ -143,9 +143,13 @@ is the daemon's own check of required names, in step 1, after the prelude.
    start whose migrations opened the gap — `docker.php` applies them before this runs.
 9. `DaemonManager::__construct()` → `Hilos::initSignalRouter()`, creates `AgentManagerDaemon`
 10. `daemon.php` registers servers: `HttpServer`, `WorkerServer`, `WebSocketServer` (optionally `FrontendHtmlServer`);
-   in cluster mode `PeerModule` reads the node's [placement mode](#r4-operations), the
-   database marker, the marker of every cluster directory and the admin view mode
-   variable before the peer port opens (*The database both ends read* below)
+   in cluster mode `PeerModule` checks TLS and reads the node's
+   [placement mode](#r4-operations). On a master it prepares the
+   [local voter file](voter-set-change.md#the-record-and-the-file) before reading
+   the peer compatibility markers and registering the peer server. An intact file
+   is restored and published again before any server binds. A read or save failure
+   refuses startup. Proven absence gives a master a new in-memory file number and
+   no vote. Slaves skip voter file preparation.
 11. The end of `DaemonManager::boot()` decides the admin view mode of the node
    (`AdminViewModeStartup`, HIL-1249) and writes it into the node-local runtime row
    `hilosAdminViewModeRuntime` — before the first socket is bound and the first worker
@@ -854,8 +858,10 @@ serves both sides. The check stands before the link remembers the peer or tells 
 server about it; a mismatch drops the link through the same branch as an incompatible
 protocol version (`Peer link dropped: …`), and the registry is not touched. Addresses are
 not a basis for trust (they churn, HIL-343), and neither are pinned fingerprints (the
-membership is not known in advance, HIL-1244). The role is not in the certificate: a node
-declares it itself, and which masters vote is still `CLUSTER_MASTER_SET`, by name.
+membership is not known in advance, HIL-1244). The node declares its role in the
+handshake. A master's vote depends on the exact pair of its certified node id and
+its advertised file id in the saved voter set. `CLUSTER_MASTER_SET` supplies the
+names for first assembly.
 
 **Two environment values**, both required when `CLUSTER_ENABLED` is true:
 
@@ -986,9 +992,10 @@ node is the accepting side of some link and the refusal is named in the log of b
 
 **The refused node** is alive and alone. It dials its neighbours every 5 s and is refused
 every time; the repeated lines are not thinned, as with a refused version or certificate.
-Quorum is a majority of the declared `CLUSTER_MASTER_SET`, not of the live registry, so it
-never becomes leader and stays in `MasterNoQuorum` (a slave simply has no leader to serve);
-nobody lists it. Point it at the right database and restart it — it joins.
+It stays outside the other nodes' live roster. A master on its own cannot lead
+unless its saved voter record and assembly state give it a quorum with its own pair
+alone. A slave has no direct leader to serve. With the right database a restart can
+pass the handshake and take part in the cluster according to its saved state.
 
 **What does not carry a marker.** A single-node installation writes and checks none: there
 is nobody to compare with. A restore does not bring one — the target keeps its marker, and
@@ -1031,15 +1038,21 @@ marker rule, so the WARNING reads:
 `Peer link dropped: Peer handshake from node '<id>' names admin-view-mode marker '<theirs>', but this node reads '<ours>' from the variable HILOS_ADMIN_VIEW_MODE_ENABLED: the two nodes do not read one admin-view-mode`.
 A node from the previous build, carrying no such kind, is refused as
 `Peer handshake from node '<id>' names no admin-view-mode marker, but this node reads '<ours>' from the variable HILOS_ADMIN_VIEW_MODE_ENABLED`.
-The field shape and `PeerProtocol::VERSION` (now `15`) do not change for this kind.
+Adding this marker kind kept the existing handshake frame shape and peer protocol version.
 
 The marker compares the variable, not the mode decided at startup. In production the
 shared database latch closes each node when it next starts; comparing the effective
 mode would split a cluster whenever nodes restart one by one after closure. A node
-started before the closure may still serve the old mode until its restart. Changing
-the variable on a cluster means setting it on every node and restarting them: during
-a rolling restart only the part with a majority of masters can work. The
-`test:admin-view-mode` lever refuses a clustered node, since it would switch that
+started before the closure may still serve the old mode until its restart. Set the
+variable to the same value on every node and restart them. During a rolling restart,
+cluster work requires a connected group with matching markers and a live quorum.
+A master counts its own eligible pair and the live exact `(nodeId, fileId)` pairs
+on its direct links toward a majority of its full saved voter set. See
+[voter-set-change.md](voter-set-change.md#r1-a-master-lives-by-its-last-saved-record).
+With three saved voters the threshold is two. If two masters are up in the group
+and one has a new file number, the group supplies one eligible vote.
+
+The `test:admin-view-mode` lever refuses a clustered node, since it would switch that
 node without changing its startup marker. The node-local runtime mode and the latch
 are described in [admin-view-mode.md](admin-view-mode.md).
 
@@ -1092,48 +1105,48 @@ A clustered **master** runs a self-written, raft-like coordinator
 `Leadership` seam. It takes raft's leader-election and anti-split-brain only — no
 replicated log or state machine.
 
-- **Transport.** Consensus multiplexes three new frames on the existing HIL-178
-  peer mesh (no new connections): `PeerRequestVoteDTO`, `PeerVoteReplyDTO`,
-  `PeerHeartbeatDTO`, raising the peer protocol version to `2` (later slices raise it
-  further; it is `4` as of HIL-183). Consensus runs only between master nodes; slaves
-  are in the mesh but never vote and host no coordinator.
-- **Quorum.** A static expected-master-set (`CLUSTER_MASTER_SET`) defines the
-  quorum as a fixed majority (`floor(n/2)+1`). `hasQuorum()` counts master-set
-  members currently online in the registry, including self when the set names it, so a
-  partition shrinks one side below majority for free. Online means this node's own
-  session with the node has not ended; a neighbour's word about a master does not count
-  (HIL-1059). A master that cannot see a quorum stops leading. A saved voter set replaces
-  the static expected-master-set, as described in
-  [The Record And The File](voter-set-change.md#the-record-and-the-file)
-  (not in the code yet — HIL-2783).
-- **Election.** Followers hold a randomized election timeout
-  (`CLUSTER_ELECTION_TIMEOUT_MIN_MS`..`MAX_MS`); the first one with a vote whose timeout
-  expires becomes a candidate, requests votes, and leads on a majority. Candidacy is
-  gated on a live quorum, so an isolated minority never inflates the term. A leader
-  asserts its term with a one-way heartbeat every `CLUSTER_HEARTBEAT_INTERVAL_MS`; liveness for
-  quorum comes from the registry, so heartbeats need no ack. A follower with quorum
-  normally starts its next election after the randomized timeout; the end of the
-  leader's session marks it offline and expires that timeout at once (fast path),
-  while a cut link alone leaves the timeout running. Term is
-  in-memory only; on restart it is re-learned from the first heartbeat or request-vote
-  seen — a request-vote teaches it only to a master with a vote, and one without a vote
-  waits for the winner's heartbeat — or from the highest term a newly linked node names
-  in its handshake (`knownTerm`): a master takes a higher one and, leading below it,
-  steps down.
-  A slave that outlived every master therefore keeps the next election above the
-  term it took orders from — it takes the new leader, and the leader adopts its
-  agents and its saved placement picture instead of skipping them as from a future
-  term (HIL-2368). A master keeps its term and its vote on disk, by the
-  [rules of the voter set](voter-set-change.md#rules)
-  (not in the code yet — HIL-2783). The last representable term (`PHP_INT_MAX`)
-  ends candidacy. A node in that term can still follow a leader and grant votes.
-  It logs an error when it refuses to run. Advancing one term per election cannot
-  reach this limit in practice. A corrupt term named by a peer can bring a node to the
-  limit, where consensus continues operating.
-- **Driver.** The `PeerServer` builds the coordinator at start (master only),
-  installs it via `ClusterContext::registerLeadership()`, and ticks it each
-  `onTick` after servicing links. The coordinator only reads liveness and queues
-  frames — it never gates or stops work; that is the neighbouring slices' job.
+- **Transport.** Peer protocol 69 exchanges the `voting` fact in hello, welcome and
+  the membership topic on the existing mesh. The election frames are still
+  `PeerRequestVoteDTO`, `PeerVoteReplyDTO` and `PeerHeartbeatDTO`. See
+  [Transport](transport.md#four-delivery-classes) for session and writer eligibility.
+  Slaves have no consensus coordinator. They follow the current leader through
+  membership.
+- **Quorum.** The threshold is `floor(n/2)+1` for the full latest locally saved
+  voter set. A ready master counts its own matching pair and at most one exact
+  saved pair per usable direct master. A link cut can drop a vote from that count
+  while the logical session and its registry entry are still online. A master
+  below the threshold stops leading. See
+  [The Record And The File](voter-set-change.md#the-record-and-the-file).
+- **Election.** A ready master with its exact pair and a live majority can stand
+  when its randomized election timeout expires. The bounds are
+  `CLUSTER_ELECTION_TIMEOUT_MIN_MS` and `CLUSTER_ELECTION_TIMEOUT_MAX_MS`.
+  It saves the new term and its own vote before sending
+  requests. A voter saves its grant for the candidate's exact pair before
+  replying. A repeat for the same pair can use the saved vote. Losing quorum
+  or a role clears collected replies and keeps the local vote for that term.
+  The first winner saves and publishes the positive version of record 1 before
+  assuming authority, as in [R4](voter-set-change.md#r4-a-new-leader-confirms-its-record-first).
+- **Terms and timers.** A higher term is saved before use. The coordinator
+  restores the local term and vote on restart. The current election term
+  can exceed the author term of the saved record, whose version compares
+  author term first and record number second. During first assembly
+  `knownTerm` from accepted handshakes, including a slave that outlived every
+  master, can raise the in-memory floor before the first durable vote or
+  positive record. This lets the next winner lead above the term of the
+  slave's saved placements and adopt them (HIL-2368). The leader sends a
+  one-way heartbeat every
+  `CLUSTER_HEARTBEAT_INTERVAL_MS`. The end of the leader's logical session
+  expires the follower's election timer. A link cut alone leaves the timer
+  running. At `PHP_INT_MAX` the master logs an ERROR and cannot campaign.
+  It can still follow a leader and grant a vote in that term.
+- **Driver and diagnostics.** The peer server installs the master's
+  coordinator through `ClusterContext::registerLeadership()` and dispatches
+  ready consensus work after peer input. Changed assembly waits, including
+  missing links or missing saves, and ordinary election and quorum transitions
+  are INFO. A voter set conflict is an ERROR naming the disagreeing masters
+  or record version. Peer link drops and handshake refusals have their own
+  WARNING diagnostics. See [Graceful shutdown](#graceful-shutdown) for the
+  failed-publication exit.
 
 ## Role-based singleton duties (HIL-340)
 
@@ -1552,21 +1565,12 @@ node that does take it and has no slot free, or declares other capacities and no
 **Identity and authority.** A node introduced by a neighbour enters the
 registry offline. Its own [handshake](transport.md#the-node-session) puts it
 online and identifies the process by `(nodeId, start)`. Display names may
-repeat. Only the masters of the startup `CLUSTER_MASTER_SET` vote. A master
-outside that list starts without a vote: it follows the leader, never
-campaigns, grants no vote and is not named as the successor of a leaving
-leader. Keep `CLUSTER_MASTER_SET` the same on every master. A new master does
-not add itself to its own copy: it starts with the list the others have, and
-without a vote. A master that only its own copy names believes it has a vote,
-while the others refuse it and do not take its term. Once it misses the
-leader's heartbeats for longer than its election timeout, with a majority of
-its own list online, it raises its term again and again and drops the leader's
-later heartbeats as stale. A slave takes the highest term any master names, so
-the slaves lose the leader until a new handshake brings the raised term to a
-master that does vote and a leader is elected above it.
-For a set of size `n` the coordinator needs `floor(n/2) + 1` online
-masters from that set, itself included when the set names it. Fewer visible
-members cannot lower the threshold.
+repeat. For voting, the relevant identity is `(nodeId, fileId)` in the
+master's saved record. A ready master without that pair can follow the leader
+and save records. Its local file confers no vote or candidacy. Admission,
+placement mode and drain are independent of voting. Use the same initial
+list on all masters of the first assembly and compare saved pairs for the
+running cluster. Fewer visible pairs leave the threshold unchanged.
 Reloading node configuration neither changes the startup role nor grants
 a vote. Check [browser readiness](#websocket-readiness-gate) separately.
 A master can open its WebSocket in degraded mode and a slave has no browser
@@ -2160,16 +2164,13 @@ leaves connections, placement blocks and voting rights unchanged.
   at the entry node gives `unknown`. Without a direct link to the target,
   the entry can still report what the leader confirmed at decision time.
 
-Assemble the first voter set from the initial voter list only when all masters
-on that list are online, each of them has no file yet or still holds the first
-record untouched, and their names and file numbers match
-(not in the code yet — HIL-2783). On every restart recover the last record saved
-on this node, even one that is still waiting to be accepted, so an old list
-cannot restore a removed vote (not in the code yet — HIL-2783). A master that
-lost its file takes the record from its neighbors and has no vote: the voter set
-may still name its former file, and the new one does not vote until it is granted
-a vote; see [Empty Disk And First Assembly](voter-set-change.md#empty-disk-and-first-assembly)
-(not in the code yet — HIL-2783).
+First assembly requires direct observations from every master on the initial
+voter list. It accepts empty stores and can resume with matching untouched
+initial records. A restart restores and durably rewrites the local record,
+including a record still awaiting acceptance. A returning master with a new
+file can save a positive record from a peer, with no vote while its pair is
+absent from that record. See
+[Empty Disk And First Assembly](voter-set-change.md#empty-disk-and-first-assembly).
 Confirm a successor with a majority before removing the leader's vote
 (not in the code yet — HIL-2784). Removing a vote neither drains work nor
 removes the node (not in the code yet — HIL-2784).
@@ -2200,11 +2201,11 @@ intermediate thresholds, is in [Changing The Voter Set](voter-set-change.md).
 
 On a test stand, [`test:cluster:inspect`](../../../framework/backend/Core/CLI/Commands/ClusterTestInspectCommand.php)
 reports the queried node's local view of membership, leadership and quorum,
-lifecycle phase and placement. The command refuses on production-like
-environments. Each node row carries `browserEntrance`, the state the queried
-node knows that node's browser entrance to be in: only `open` takes new browser
-connections through the shared entrance. Null stands for a node without an
-entrance and for one whose word is missing on the queried node.
+lifecycle phase and placement. The test-only gate refuses on production-like
+or unset `APP_ENV`. Each node row carries `browserEntrance`, the reported state
+of its browser entrance. Only `open` takes new browser connections through
+the shared entrance. Null stands for a node without an entrance or without a
+current report on the queried node.
 
 - Inspect the placement mode, the course of an order, drain progress and
   remaining work with reasons:
@@ -2257,8 +2258,20 @@ entrance and for one whose word is missing on the queried node.
   is busy with no address, `reason` of a move that is not returning, `agentIndex`
   of a singleton agent, `browserEntrance` and `browsers` in the `drain` of a node
   without an entrance.
-- Inspect the accepted voter set and its required majority threshold
-  (not in the code yet — HIL-2783).
+- Inspect the accepted voter set and its required majority threshold.
+  In cluster mode the voting fields are `voterSet`, `quorumSize`, `hasVote`
+  and `votingState`. A master reports its last local record and its threshold,
+  including a saved initial record before the barrier. With no record, both
+  values are null. `hasVote` is the master's effective eligibility.
+  `votingState` is `empty` without a record, `initial` at saved current
+  term 0, and `active` at a positive current term. A local `conflict` takes
+  precedence. Without a local coordinator the state is null. A slave reports
+  the usable record and threshold of its current direct leader in the highest
+  observed term, or null when that source is lost. Its `hasVote` and
+  `hasQuorum` are false.
+
+The command reads the daemon through its local command socket and returns
+`{"enabled":false}` outside a cluster.
 
 **Operator commands**
 
@@ -2520,10 +2533,21 @@ equal agents does not pile onto one node.
 - `run()` returns a `DaemonDeparture` saying why the node left, and `DaemonApplication`
   turns it into the process code: `0` for an ordinary stop, `ExitCode::ERROR` when there
   was a failure on the node's way out — a failed loop iteration (HIL-569), the entropy
-  stop (HIL-568), a refused native timer of the browser entrance, or one of the three PHP
-  handler hooks. SIGTERM, SIGINT and SIGHUP write nothing and leave the ordinary default
-  in place, and the expiry of `shutdownTimeout` does not change the reason either: missing
-  the deadline is a slow close, not a failure.
+  stop (HIL-568), a failed voter file publication, a refused native timer of
+  the browser entrance, or one of the three PHP handler hooks. SIGTERM, SIGINT
+  and SIGHUP write nothing and leave the ordinary default in place. The expiry
+  of `shutdownTimeout` leaves the departure reason as it was.
+
+A voter file publication failure closes voting, quorum and leader authority at
+the point of failure, including queued sends that still require that authority.
+The manager records failed departure and requests ordinary cleanup before logging
+the ERROR to process output. Shutdown and its exit code survive a diagnostic
+write failure. A new process runs the startup checks again. The synchronous save
+is the named voter-file exception in
+[Heavy Work In The Master](../antipatterns/heavy-work-in-master.md#exceptions).
+Built-in database backup and restore, including the journal archive in a Full
+copy, leave the node's local voter file in place across a service restart. See
+[Backup And Restore](change-log.md#backup-and-restore) for the built-in scope.
 
 ### Failed owners and a failed base
 

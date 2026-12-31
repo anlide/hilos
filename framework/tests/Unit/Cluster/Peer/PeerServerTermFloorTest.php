@@ -11,12 +11,16 @@ use Hilos\Cluster\DbSyncSink;
 use Hilos\Cluster\LeadershipObserver;
 use Hilos\Cluster\NodeRole;
 use Hilos\Cluster\Peer\DTO\PeerDTO;
+use Hilos\Cluster\Peer\DTO\PeerHeartbeatDTO;
+use Hilos\Cluster\Peer\DTO\PeerPingDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlaceAgentDTO;
 use Hilos\Cluster\Peer\DTO\PeerTopicChangeDTO;
+use Hilos\Cluster\Peer\DTO\PeerVoteReplyDTO;
 use Hilos\Cluster\Peer\Topic\HostedAgentsPicture;
 use Hilos\Cluster\Peer\Topic\MembershipChange;
 use Hilos\Cluster\Peer\Topic\MembershipLeadership;
 use Hilos\Cluster\Peer\Topic\MembershipLeadershipClaim;
+use Hilos\Cluster\Peer\Topic\MembershipVoting;
 use Hilos\Cluster\Peer\Topic\PlacementViewChange;
 use Hilos\Cluster\Peer\DTO\PeerSessionAckDTO;
 use Hilos\Cluster\Peer\DTO\PeerTopicSnapshotDTO;
@@ -30,11 +34,13 @@ use Hilos\Cluster\Placement\NodeCapacities;
 use Hilos\Cluster\Placement\PlacementId;
 use Hilos\Cluster\Placement\ResourceProfile;
 use Hilos\Core\EventLoop\EventLoop;
+use Hilos\Fs\Exception\FileWriteException;
 use Hilos\Hilos;
 use Hilos\Tests\Unit\Cluster\Placement\NativePlacementExecutor;
 use PHPUnit\Framework\Attributes\TestWith;
 use PHPUnit\Framework\TestCase;
 use ReflectionMethod;
+use ReflectionProperty;
 use Hilos\Tests\Unit\Cluster\Placement\PlaceRequestFixture;
 
 /** Observe the term floor between the slave's handshake and the next election tick. */
@@ -43,6 +49,62 @@ final class PeerServerTermFloorTest extends TestCase
     use PeerResendWindowScenario;
 
     private ScriptedPeerNetwork $network;
+
+    /** @param bool $refuseSave Whether the real save path refuses its next filesystem operation */
+    #[TestWith([false], 'permitted continuation reaches the writer')]
+    #[TestWith([true], 'filesystem refusal closes only consensus delivery')]
+    public function testConsensusFanoutAndHeartbeatContinuationStopOnPublicationFailure(bool $refuseSave): void
+    {
+        $this->network->addNode('b');
+        $pipe = $this->network->link('a', 'b');
+        $this->network->run();
+        $server = $this->network->server('b');
+        $heartbeat = new PeerHeartbeatDTO(2, 'b', true);
+        $ping = new PeerPingDTO('ordinary-delivery');
+        $this->network->within('b', function () use ($server, $heartbeat, $ping, $refuseSave): void {
+            $failures = [];
+            $coordinator = PeerTestVoting::coordinator(
+                new ClusterConsensusConfig('b', ['a', 'b'], 2, 1000, 1000, 100),
+                $server,
+                $this->createStub(LeadershipObserver::class),
+                static function (FileWriteException $failure) use (&$failures): void {
+                    $failures[] = $failure;
+                },
+                savedTerm: 1,
+            );
+            new ReflectionProperty(PeerServer::class, 'coordinator')->setValue($server, $coordinator);
+            $coordinator->tick(0.0);
+            $coordinator->tick(1.0);
+            $sessions = new ReflectionProperty(PeerServer::class, 'sessions')->getValue($server);
+            $server->onVoteReply(new PeerVoteReplyDTO(2, true, 'a'), $sessions['a']->writer());
+            self::assertTrue($coordinator->amLeader());
+            self::assertSame($heartbeat->term, $coordinator->term());
+            $pending = $server->captureBroadcastDelivery(static function () use ($server, $heartbeat, $ping): void {
+                $server->broadcastToMasters($heartbeat);
+                $server->broadcastToNodes($ping);
+            });
+
+            $record = $coordinator->voterRecord();
+            if ($refuseSave) {
+                $coordinator->reconcileVoterSet([], 3, $server->publishLocalVoting(...), static fn (): false => false);
+                self::assertCount(1, $failures);
+                $server->onHeartbeat(new PeerHeartbeatDTO(3, 'a', true), $sessions['a']->writer());
+                self::assertFalse($coordinator->amLeader());
+                self::assertFalse($coordinator->hasQuorum());
+                self::assertNull($coordinator->leaderId());
+                self::assertFalse($coordinator->leaderWebSocketOpen());
+            }
+            self::assertSame($refuseSave, $coordinator->voterSetFailed());
+            self::assertSame($heartbeat->term, $coordinator->term(), 'No higher term was applied');
+            self::assertSame($record, $coordinator->voterRecord());
+            foreach ($pending as $_) {
+            }
+        });
+        $this->network->run();
+        $delivered = $pipe->deliveredFrames('b');
+        self::assertContains($ping->toJson(), $delivered);
+        self::assertSame(!$refuseSave, in_array($heartbeat->toJson(), $delivered, true));
+    }
 
     /**
      * @param bool $electBeforeJoin Whether a already leads when the slave connects
@@ -77,6 +139,7 @@ final class PeerServerTermFloorTest extends TestCase
             $welcome = PeerDTO::fromWire($pipe->deliveredFrames('s')[0]);
             self::assertInstanceOf(PeerWelcomeDTO::class, $welcome);
             self::assertSame(5, $welcome->knownTerm);
+            self::assertNull($welcome->voting);
         }
         self::assertSame(['s'], $this->network->server('a')->linkedNodeIds());
         self::assertSame(['a'], $this->network->server('s')->linkedNodeIds());
@@ -113,7 +176,7 @@ final class PeerServerTermFloorTest extends TestCase
         self::assertEquals($oldOrder, reset($hosted)->picture->agents[0]->placementId);
         $adopted = $masterPlacement->registry()->get('render:9');
         self::assertSame([
-            'term after handshake' => 5,
+            'term after handshake' => $electBeforeJoin ? 5 : 0,
             'leader after handshake' => false,
             'terms lost at handshake' => $electBeforeJoin ? [1] : [],
             'elected term' => 6,
@@ -154,7 +217,7 @@ final class PeerServerTermFloorTest extends TestCase
         $this->tickElection($coordinator, $now);
         self::assertTrue($coordinator->amLeader());
         // The election adds membership changes and its addressed refusal snapshot behind the full replay.
-        self::assertSame($last + 3, $sender->session->counters()->sent);
+        self::assertSame($last + 5, $sender->session->counters()->sent);
         $loop = new EventLoop();
         $server = $this->network->server('a');
         $delivery = new ReflectionMethod(PeerServer::class, 'placementTopicSession');
@@ -181,16 +244,28 @@ final class PeerServerTermFloorTest extends TestCase
         self::assertSame($sender, $this->session('a', 's'));
         self::assertFalse($second->isCut());
         $this->assertWindowAndBootstrap($second, $prefix, count($ids), [
-            PeerTopicChangeDTO::MESSAGE_TYPE, PeerTopicChangeDTO::MESSAGE_TYPE, PeerTopicSnapshotDTO::MESSAGE_TYPE,
-            PeerTopicChangeDTO::MESSAGE_TYPE, PeerTopicSnapshotDTO::MESSAGE_TYPE, PeerTopicSnapshotDTO::MESSAGE_TYPE,
+            PeerTopicChangeDTO::MESSAGE_TYPE, PeerTopicChangeDTO::MESSAGE_TYPE, PeerTopicChangeDTO::MESSAGE_TYPE, PeerTopicChangeDTO::MESSAGE_TYPE,
+            PeerTopicSnapshotDTO::MESSAGE_TYPE, PeerTopicChangeDTO::MESSAGE_TYPE, PeerTopicSnapshotDTO::MESSAGE_TYPE,
+            PeerTopicSnapshotDTO::MESSAGE_TYPE,
         ]);
-        self::assertContains((new PeerSessionAckDTO($last + 6))->toJson(), $second->deliveredFrames('s'));
+        self::assertContains((new PeerSessionAckDTO($last + 8))->toJson(), $second->deliveredFrames('s'));
+        $membership = array_values(array_filter(array_map(PeerDTO::fromWire(...), $second->deliveredFrames('a')),
+            static fn (PeerDTO $frame): bool => $frame instanceof PeerTopicChangeDTO && $frame->change instanceof MembershipChange));
+        self::assertCount(5, $membership);
+        self::assertInstanceOf(MembershipVoting::class, $membership[0]->change->value);
+        self::assertSame(MembershipVoting::STATE_ACTIVE, $membership[0]->change->value->state);
+        self::assertNull($membership[0]->change->value->record);
+        self::assertEquals(new MembershipLeadershipClaim(1, false), $membership[1]->change->value);
+        self::assertInstanceOf(MembershipVoting::class, $membership[2]->change->value);
+        self::assertSame(1, $membership[2]->change->value->record->term);
+        self::assertEquals(new MembershipLeadershipClaim(1, true), $membership[3]->change->value);
+        self::assertEquals(new MembershipLeadershipClaim(5, false), $membership[4]->change->value);
         $snapshots = array_values(array_filter(array_map(PeerDTO::fromWire(...), $second->deliveredFrames('a')),
             static fn (PeerDTO $frame): bool => $frame instanceof PeerTopicSnapshotDTO && $frame->topic === PeerTopicName::RtClaimRefusals));
         self::assertEquals([new PeerTopicSnapshotDTO(PeerTopicName::RtClaimRefusals, 1, new RtClaimRefusalsPicture([]))], $snapshots);
     }
 
-    public function testReplacingAnOfflinePeersWriterRestoresMembershipWithoutAdoptingItsTerm(): void
+    public function testReplacingAnOfflinePeersWriterRemembersTheTermUntilItsFirstVote(): void
     {
         $now = 1000.0;
         $lostTerms = [];
@@ -222,6 +297,7 @@ final class PeerServerTermFloorTest extends TestCase
         self::assertSame($held, $this->session('a', 's'));
         self::assertTrue($registry->isOnline('s'));
         self::assertSame(5, $held->writer()?->remoteKnownTerm());
+        self::assertSame(5, $coordinator->voterSetTermFloor());
         self::assertSame(0, $coordinator->term());
         self::assertContains('p2 s>a ' . PeerTopicSnapshotDTO::MESSAGE_TYPE, $this->network->journal());
     }
@@ -288,7 +364,7 @@ final class PeerServerTermFloorTest extends TestCase
             });
             Hilos::$cluster->registerLeadershipObserver($observer);
             $server = $this->network->server('a');
-            $coordinator = new ClusterCoordinator(
+            $coordinator = PeerTestVoting::coordinator(
                 new ClusterConsensusConfig('a', ['a'], 1, 1000, 1000, 100),
                 $server,
                 Hilos::$cluster->leadershipObserver(),

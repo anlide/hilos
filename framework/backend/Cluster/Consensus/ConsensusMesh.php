@@ -20,15 +20,18 @@ use Random\RandomException;
 interface ConsensusMesh
 {
     /**
-     * Returns the node ids of master-role peers currently online, including self.
-     *
-     * The coordinator intersects this with the static master set to size the
-     * quorum, so a partition that drops links naturally shrinks one side below
-     * majority without any extra signalling.
-     *
-     * @return list<string> Online master node ids, including the local node
+     * @param string $nodeId Remote master to look up
+     * @return ?string File ID from a reconciled, current direct link with no membership gap
      */
-    public function onlineMasterIds(): array;
+    public function liveMasterFileId(string $nodeId): ?string;
+
+    /**
+     * Announces the first positive voter record after it reaches disk.
+     *
+     * @throws ClusterException When the voting fact cannot be published
+     * @throws RandomException When a membership recipient's session end encounters an entropy refusal
+     */
+    public function publishLocalVoting(): void;
 
     /**
      * @param int $term Current term of the local coordinator
@@ -42,6 +45,7 @@ interface ConsensusMesh
      * Delivers a consensus frame to every connected master peer.
      *
      * @param PeerDTO $frame Consensus frame to broadcast
+     * @throws ClusterException When sending after a pending voting publication fails
      * @throws RandomException When a recipient cannot obtain entropy during admission or writer cleanup
      */
     public function broadcastToMasters(PeerDTO $frame): void;
@@ -51,6 +55,7 @@ interface ConsensusMesh
      *
      * @param string $nodeId Target master node id
      * @param PeerDTO $frame Consensus frame to send
+     * @throws ClusterException When sending after a pending voting publication fails
      * @throws RandomException When peer admission or writer cleanup cannot obtain entropy
      */
     public function sendToMaster(string $nodeId, PeerDTO $frame): void;

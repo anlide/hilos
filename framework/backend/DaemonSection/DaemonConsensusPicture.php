@@ -4,18 +4,19 @@ declare(strict_types=1);
 
 namespace Hilos\DaemonSection;
 
+use Hilos\Cluster\Consensus\ConsensusInspection;
 use Hilos\Cluster\Consensus\ConsensusRole;
 use Hilos\Core\Exception\InvalidFormatException;
 
-/** One master's last known view of its election and static quorum. */
+/** One master's last known view of its election and saved-set quorum. */
 final readonly class DaemonConsensusPicture
 {
     /**
      * @param ConsensusRole $role Local election role
      * @param int $term Local election term
      * @param ?string $leaderId Leader this node recognises
-     * @param int $onlineMasters Masters seen on the last tick
-     * @param int $masters Static master-set size
+     * @param int $onlineMasters Live voter pairs seen at the last observation
+     * @param int $masters Saved voter-set size
      * @param int $quorumSize Majority threshold
      * @throws InvalidFormatException When the term, leader, or quorum counts are invalid
      */
@@ -31,5 +32,21 @@ final readonly class DaemonConsensusPicture
             || $onlineMasters > $masters || $quorumSize > $masters) {
             throw new InvalidFormatException('Daemon consensus picture carries an invalid term, leader, or quorum');
         }
+    }
+
+    /**
+     * @param ConsensusInspection $consensus Master's live election view
+     * @return ?self The saved-set picture once the master has a usable voter set
+     * @throws InvalidFormatException When the measured state violates the picture contract
+     */
+    public static function fromInspection(ConsensusInspection $consensus): ?self
+    {
+        $online = $consensus->onlineMasterCount();
+        $masters = $consensus->masterSetSize();
+        $quorum = $consensus->quorumSize();
+        if ($online === null || $masters === null || $quorum === null) {
+            return null;
+        }
+        return new self($consensus->consensusRole(), $consensus->term(), $consensus->leaderId(), $online, $masters, $quorum);
     }
 }

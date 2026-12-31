@@ -233,7 +233,10 @@ final class PeerDbReHydrateBarrierTest extends TestCase
      */
     private function makeServer(): PeerServer
     {
-        return new PeerServer('127.0.0.1', 0, $this->localIdentity(), [], PeerTestTls::unread(), PeerTestMarkers::shared());
+        return new PeerServer(
+            '127.0.0.1', 0, $this->localIdentity(), [], PeerTestTls::unread(), PeerTestMarkers::shared(),
+            ...PeerTestVoting::startup($this->localIdentity()),
+        );
     }
 
     /**
@@ -273,6 +276,7 @@ final class PeerDbReHydrateBarrierTest extends TestCase
             PeerTestStart::SAME,
             PeerTestLimits::onWire(),
             keepNew: true,
+            voting: PeerTestVoting::forRole($nodeId, $role),
             session: PeerTestSession::fresh(),
         )->toJson() . "\n");
         $link->read();

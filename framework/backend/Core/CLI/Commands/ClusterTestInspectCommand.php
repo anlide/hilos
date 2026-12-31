@@ -60,9 +60,10 @@ Command: test:cluster:inspect
 Description:
   Print the running daemon's own view of the cluster as JSON: membership, this
   node's consensus verdicts (leader / term / role / quorum) and lifecycle phase,
-  and the leader-tracked agent placements. Read-only; it forces no state. Refuses
-  on a production-like environment. Used by the multi-node test harness to assert
-  on each node deterministically.
+  the saved voter set and its threshold when known, local voting eligibility
+  and state, and the leader-tracked agent placements. Read-only; it forces no state.
+  Refuses on a production-like environment. Used by the multi-node test harness
+  to assert on each node deterministically.
   Each node row carries its placement mode and browser entrance, hostedAgents
   lists the placed agents this node holds, and drain is this node's own drain
   record. The leader reports its unfinished moves in moves and the passes it

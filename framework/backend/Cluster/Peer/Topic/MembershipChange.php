@@ -19,12 +19,15 @@ final class MembershipChange extends BaseDTO implements PeerTopicChange
     public const string KIND_LEAVING = 'leaving';
     public const string KIND_PLACEMENT = 'placement';
     public const string KIND_BROWSER_ENTRANCE = 'browser_entrance';
+    public const string KIND_VOTING = 'voting';
+    public const string FIELD_VOTING = MembershipPicture::FIELD_VOTING;
 
     /**
-     * @param PeerNodeEntry|MembershipLeadershipClaim|MembershipLeaving|MembershipPlacement|MembershipBrowserEntrance $value New value of the fact
+     * @param PeerNodeEntry|MembershipLeadershipClaim|MembershipLeaving|MembershipPlacement|MembershipBrowserEntrance|MembershipVoting $value New fact
      */
     public function __construct(
-        public readonly PeerNodeEntry|MembershipLeadershipClaim|MembershipLeaving|MembershipPlacement|MembershipBrowserEntrance $value,
+        public readonly PeerNodeEntry|MembershipLeadershipClaim|MembershipLeaving|MembershipPlacement
+            |MembershipBrowserEntrance|MembershipVoting $value,
     ) {
     }
 
@@ -37,6 +40,7 @@ final class MembershipChange extends BaseDTO implements PeerTopicChange
             $this->value instanceof MembershipLeaving => [self::FIELD_KIND => self::KIND_LEAVING] + $this->value->toArray(),
             $this->value instanceof MembershipPlacement => [self::FIELD_KIND => self::KIND_PLACEMENT] + $this->value->toArray(),
             $this->value instanceof MembershipBrowserEntrance => [self::FIELD_KIND => self::KIND_BROWSER_ENTRANCE] + $this->value->toArray(),
+            $this->value instanceof MembershipVoting => [self::FIELD_KIND => self::KIND_VOTING, self::FIELD_VOTING => $this->value->toArray()],
         };
     }
 
@@ -54,6 +58,7 @@ final class MembershipChange extends BaseDTO implements PeerTopicChange
                 self::KIND_LEAVING => MembershipLeaving::fromArray($data),
                 self::KIND_PLACEMENT => MembershipPlacement::fromArray($data),
                 self::KIND_BROWSER_ENTRANCE => MembershipBrowserEntrance::fromArray($data),
+                self::KIND_VOTING => MembershipVoting::fromArray(self::requireArray($data, self::FIELD_VOTING)),
                 default => throw new PeerTransportException('Unknown membership change kind'),
             });
         } catch (InvalidFormatException $e) {

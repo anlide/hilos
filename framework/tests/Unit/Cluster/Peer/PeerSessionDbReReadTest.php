@@ -9,7 +9,6 @@ use Generator;
 use Hilos\Cluster\ClientSignalSink;
 use Hilos\Cluster\ClusterNode;
 use Hilos\Cluster\Consensus\ClusterConsensusConfig;
-use Hilos\Cluster\Consensus\ClusterCoordinator;
 use Hilos\Cluster\DbSyncSink;
 use Hilos\Cluster\LeadershipObserver;
 use Hilos\Cluster\MembershipObserver;
@@ -23,11 +22,13 @@ use Hilos\Cluster\Peer\Topic\PeerTopicName;
 use Hilos\Cluster\Peer\DTO\PeerPingDTO;
 use Hilos\Cluster\Peer\DTO\PeerPongDTO;
 use Hilos\Cluster\Peer\DTO\PeerProtectedModeNodeReportDTO;
+use Hilos\Cluster\Peer\DTO\PeerRtClaimEntry;
 use Hilos\Cluster\Peer\DTO\PeerSessionAckDTO;
 use Hilos\Cluster\Peer\DTO\PeerWelcomeDTO;
 use Hilos\Cluster\Peer\DTO\PeerResumeDecisionDTO;
 use Hilos\Cluster\Peer\Topic\ConnectionsPicture;
 use Hilos\Cluster\Peer\Topic\FreezePicture;
+use Hilos\Cluster\Peer\Topic\MembershipTopic;
 use Hilos\Cluster\Peer\Topic\RtClaimsPicture;
 use Hilos\Cluster\Peer\PeerServer;
 use Hilos\Cluster\Peer\Session\PeerNodeSession;
@@ -279,8 +280,10 @@ final class PeerSessionDbReReadTest extends TestCase
         $observer = $this->createStub(LeadershipObserver::class);
         $observer->method('onQuorumGained')->willReturnCallback(function () use ($server, &$held): void {
             $this->events['a'][] = 'quorum';
-            $held = $this->session('a', 'b');
-            self::assertSame($held->id, $server->cutPeerLink('b'));
+            if ($held === null) {
+                $held = $this->session('a', 'b');
+                self::assertSame($held->id, $server->cutPeerLink('b'));
+            }
         });
         $this->installQuorumObserver($observer);
 
@@ -296,7 +299,7 @@ final class PeerSessionDbReReadTest extends TestCase
         self::assertNotNull($held->writer());
         self::assertSame(
             [
-                'quorum', 'placement:b', 'joined:b', 'noteNodeReachable:b',
+                'quorum', 'placement:b', 'joined:b', 'quorum', 'noteNodeReachable:b',
                 'askRtSnapshotsFromNode:b', 'handover:b', 'reread:b',
             ],
             $this->events['a'],
@@ -344,9 +347,10 @@ final class PeerSessionDbReReadTest extends TestCase
             self::assertSame($held->id, $server->cutPeerLink('b'));
         };
         $quorum = $this->createStub(LeadershipObserver::class);
-        $quorum->method('onQuorumGained')->willReturnCallback(function () use ($cutOnQuorumGain, $cut): void {
+        $gains = 0;
+        $quorum->method('onQuorumGained')->willReturnCallback(function () use ($cutOnQuorumGain, $cut, &$gains): void {
             $this->events['a'][] = 'quorum';
-            if ($cutOnQuorumGain) {
+            if (++$gains === 1 && $cutOnQuorumGain) {
                 $cut();
             }
         });
@@ -376,7 +380,7 @@ final class PeerSessionDbReReadTest extends TestCase
         self::assertFalse($held->owesDbReRead());
         self::assertSame(
             [
-                'quorum', 'placement:b', 'joined:b', 'noteNodeReachable:b',
+                'quorum', 'placement:b', 'joined:b', 'quorum', 'noteNodeReachable:b',
                 'askRtSnapshotsFromNode:b', 'handover:b', 'reread:b',
             ],
             $this->events['a'],
@@ -392,6 +396,97 @@ final class PeerSessionDbReReadTest extends TestCase
             $placementPosition => PeerTopicSnapshotDTO::MESSAGE_TYPE,
             $placementPosition + 1 => PeerTopicResyncDTO::MESSAGE_TYPE,
         ], $placements);
+    }
+
+    public function testAnnouncedLeaveReturnRestoresSessionDutiesWhenItsWriterCutsOnQuorumGain(): void
+    {
+        $a = $this->network->server('a');
+        $b = $this->network->server('b');
+        $records = [];
+        $membership = $this->createStub(MembershipObserver::class);
+        $membership->method('onNodeJoined')->willReturnCallback(function (ClusterNode $node): void {
+            $this->events['a'][] = "joined:{$node->nodeId}";
+        });
+        $membership->method('onNodeLeft')->willReturnCallback(function (ClusterNode $node): void {
+            $this->events['a'][] = "left:{$node->nodeId}";
+        });
+        $membership->method('onNodeRecordChanged')->willReturnCallback(static function (ClusterNode $node) use (&$records): void {
+            $records[] = [$node->online, $node->start];
+        });
+        $remote = new ClusterClientLocation('a');
+        $local = new ClusterClientLocation('b');
+        $claims = [];
+        $sink = $this->createStub(RtClaimSink::class);
+        $sink->method('applyRemoteRtClaims')->willReturnCallback(
+            static function (string $nodeId, array $claimed, ?SignalDispatch $origin, Closure $current) use (&$claims): void {
+                if ($current()) {
+                    $claims[] = ['apply', $nodeId, array_map(static fn (PeerRtClaimEntry $claim): array => $claim->collectionKeys, $claimed)];
+                }
+            },
+        );
+        $sink->method('forgetRemoteRtClaims')->willReturnCallback(static function (string $nodeId) use (&$claims): void {
+            $claims[] = ['forget', $nodeId];
+        });
+        $this->network->within('a', static function () use ($remote, $sink, $membership): void {
+            Hilos::$cluster->registerClientConnections($remote);
+            Hilos::$cluster->registerRtClaimSink($sink);
+            Hilos::$cluster->registerMembershipObserver($membership);
+        });
+        $this->network->within('b', static function () use ($local, $b): void {
+            Hilos::$cluster->registerClientConnections($local);
+            $added = $local->diffLocal(['tab']);
+            $b->broadcastConnectionsDelta($added['opened'], $added['closed']);
+            $b->announceRtClaims([new PeerRtClaimEntry('owner', 'owner', null, ['rows'])]);
+        });
+        $cut = false;
+        $quorum = $this->createStub(LeadershipObserver::class);
+        $quorum->method('onQuorumGained')->willReturnCallback(static function () use ($a, &$cut): void {
+            if ($cut) {
+                $cut = false;
+                self::assertNotNull($a->cutPeerLink('b'));
+            }
+        });
+        $this->installQuorumObserver($quorum);
+        $this->connect();
+        $held = $this->session('a', 'b');
+        self::assertFalse($held->owesDbReRead());
+
+        $this->network->within('b', static fn () => PeerSourceInterestFrames::publish($b, ['rows'], ['records']));
+        $this->network->run();
+        $readers = new ReflectionProperty(PeerServer::class, 'nodeReaderMap')->getValue($a);
+        self::assertTrue($readers->holds('b', SourceChange::KIND_RT, 'rows'));
+        self::assertTrue($readers->holds('b', SourceChange::KIND_DB, 'records'));
+        self::assertSame('b', $remote->nodeFor('tab'));
+        self::assertSame([['apply', 'b', [['rows']]]], $claims);
+
+        $topic = new ReflectionProperty(PeerServer::class, 'membershipTopic')->getValue($b);
+        self::assertInstanceOf(MembershipTopic::class, $topic);
+        $this->network->within('b', static fn () => $topic->publishLeaving(null));
+        $this->network->run();
+        self::assertSame(['joined:b', 'reread:b', 'left:b'], $this->events['a']);
+        self::assertFalse($readers->holds('b', SourceChange::KIND_RT, 'rows'));
+        self::assertFalse($readers->holds('b', SourceChange::KIND_DB, 'records'));
+        self::assertNull($remote->nodeFor('tab'));
+        self::assertSame([['apply', 'b', [['rows']]], ['forget', 'b']], $claims);
+        $records = [];
+
+        $cut = true;
+        $this->connect();
+        self::assertFalse($cut, 'The returning writer is cut inside quorum gain');
+        self::assertSame($held, $this->session('a', 'b'));
+        self::assertNull($held->writer());
+        self::assertNull($held->session->endReason());
+        self::assertTrue($this->network->within('a', static fn (): bool => Hilos::$cluster->registry()->isOnline('b')));
+
+        $this->connect();
+        self::assertSame($held, $this->session('a', 'b'));
+        self::assertNotNull($held->writer());
+        self::assertSame(
+            [[[true, $held->remoteStart]], ['joined:b', 'reread:b', 'left:b', 'joined:b'],
+                true, true, 'b', [['apply', 'b', [['rows']]], ['forget', 'b'], ['apply', 'b', [['rows']]]]],
+            [$records, $this->events['a'], $readers->holds('b', SourceChange::KIND_RT, 'rows'),
+                $readers->holds('b', SourceChange::KIND_DB, 'records'), $remote->nodeFor('tab'), $claims],
+        );
     }
 
     /** An unavailable registry leaves the initial hand-over and its re-read for a resumed writer. */
@@ -742,7 +837,7 @@ final class PeerSessionDbReReadTest extends TestCase
     {
         $server = $this->network->server('a');
         $this->network->within('a', static function () use ($server, $observer): void {
-            $coordinator = new ClusterCoordinator(new ClusterConsensusConfig('a', ['a', 'b', 'c'], 2, 1500, 3000, 500), $server, $observer);
+            $coordinator = PeerTestVoting::coordinator(new ClusterConsensusConfig('a', ['a', 'b', 'c'], 2, 1500, 3000, 500), $server, $observer);
             Closure::bind(static function () use ($server, $coordinator): void {
                 $server->coordinator = $coordinator;
             }, null, PeerServer::class)();

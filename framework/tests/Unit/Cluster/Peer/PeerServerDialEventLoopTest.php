@@ -166,7 +166,7 @@ final class PeerServerDialEventLoopTest extends TestCase
         $oldReady->markReady();
         $server->onTopicSnapshotReceived($source, PeerTestMembership::snapshot([new PeerNodeEntry(
             'node-b', 'Remote', NodeRole::Master, [], $newAddress,
-        )]));
+        )], master: 'source'));
         $this->assertTrue($oldReady->isClosed());
         $this->assertNull($oldTimer->getDeadline());
         $this->assertNull($dial->socket);
@@ -314,7 +314,7 @@ final class PeerServerDialEventLoopTest extends TestCase
         $this->assertTrue($this->loop->hasReadyWork());
         $server->onTopicSnapshotReceived($source, PeerTestMembership::snapshot([new PeerNodeEntry(
             'node-c', 'Remote', NodeRole::Master, [], $newAddress,
-        )]));
+        )], master: 'source'));
         $this->assertSame(['node-a', 'node-c'], array_keys($policy->weighed));
         $this->assertSame($newAddress->toString(), $policy->weighed['node-c']);
         $this->loop->tick();
@@ -451,6 +451,7 @@ final class PeerServerDialEventLoopTest extends TestCase
         $this->server = new PeerServer(
             '127.0.0.1', 0, NodeIdentity::of('node-a', 'Local', NodeRole::Master, []), $seeds, $tls, PeerTestMarkers::shared(),
             $policy,
+            ...PeerTestVoting::startupFor('node-a'),
         );
         $this->server->prepareTlsContexts();
         $this->server->setClientSocketAttacher(function (ClientInterface $client): void {

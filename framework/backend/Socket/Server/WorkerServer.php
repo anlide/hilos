@@ -478,6 +478,9 @@ abstract class WorkerServer extends AbstractServer implements
 
     private bool $queuesStopping = false;
 
+    /** @var ?Closure(): bool Same-process read of the master's recorded voter set write failure */
+    private ?Closure $voterSetWriteFailed = null;
+
     /** All worker IPCs are leaving. Their unwritten positions have no replacement. */
     private bool $retiringDeliveries = false;
 
@@ -2032,6 +2035,11 @@ abstract class WorkerServer extends AbstractServer implements
     private function runProcessSweep(): void
     {
         $this->tickWorkerProcesses();
+        // The failure can precede prepareShutdown(); account for exits without refilling the pool.
+        if (($this->voterSetWriteFailed)?->__invoke() === true) {
+            return;
+        }
+
         try {
             $this->ensureMinWorkers();
         } catch (CouldNotStartException $e) {
@@ -2422,12 +2430,36 @@ abstract class WorkerServer extends AbstractServer implements
         if (!empty($workerLogContent)) {
             $workerLogText = implode("\n", $workerLogContent);
             if (!empty(trim($workerLogText))) {
-                file_put_contents($workerLogFile, $workerLogText . "\n", FILE_APPEND | LOCK_EX);
+                $this->appendWorkerOutputLog(static function () use ($workerLogFile, $workerLogText): void {
+                    file_put_contents($workerLogFile, $workerLogText . "\n", FILE_APPEND | LOCK_EX);
+                });
             }
         }
 
         // Write agent logs to separate files
         $this->writeAgentLogs($agentLogs, $logDirectory, $isStderr);
+    }
+
+    /**
+     * The master's recorded voter set write failure commits it to shutdown before queue preparation runs.
+     * Intercept the append warning from that point so worker exit accounting can proceed.
+     * Otherwise the warning follows the master's normal error path.
+     *
+     * @param Closure(): void $append One synchronous append to a worker or agent log file
+     */
+    private function appendWorkerOutputLog(Closure $append): void
+    {
+        if (($this->voterSetWriteFailed)?->__invoke() !== true) {
+            $append();
+            return;
+        }
+
+        set_error_handler(static fn (): bool => true, E_WARNING);
+        try {
+            $append();
+        } finally {
+            restore_error_handler();
+        }
     }
 
     /**
@@ -2482,7 +2514,9 @@ abstract class WorkerServer extends AbstractServer implements
         foreach ($agentLogs as $agentId => $levels) {
             foreach ($levels as $level => $messages) {
                 foreach ($messages as $message) {
-                    AgentLogStream::append($logDirectory, (string) $agentId, $level, $message, $isStderr);
+                    $this->appendWorkerOutputLog(static function () use ($logDirectory, $agentId, $level, $message, $isStderr): void {
+                        AgentLogStream::append($logDirectory, (string) $agentId, $level, $message, $isStderr);
+                    });
                 }
             }
         }
@@ -2688,6 +2722,15 @@ abstract class WorkerServer extends AbstractServer implements
         // Note: Do NOT call parent::stop() here - we don't want to close worker client connections.
         // Workers need to complete their work and disconnect themselves gracefully.
         // Socket will be closed when daemon stops, but worker connections should remain until workers disconnect.
+    }
+
+    /**
+     * @internal
+     * @param Closure(): bool $readFailure Reads the master's recorded voter set write failure
+     */
+    final public function setVoterSetWriteFailureReader(Closure $readFailure): void
+    {
+        $this->voterSetWriteFailed = $readFailure;
     }
 
     /**

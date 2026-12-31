@@ -13,6 +13,7 @@ use Hilos\Cluster\Peer\Topic\MembershipLeadershipClaim;
 use Hilos\Cluster\Peer\Topic\MembershipLeaving;
 use Hilos\Cluster\Peer\Topic\MembershipPicture;
 use Hilos\Cluster\Peer\Topic\MembershipPlacement;
+use Hilos\Cluster\Peer\Topic\MembershipVoting;
 use Hilos\Cluster\Peer\Topic\PeerTopicName;
 use Hilos\Cluster\Placement\NodePlacementMode;
 
@@ -22,11 +23,15 @@ final class PeerTestMembership
     /**
      * @param list<PeerNodeEntry> $nodes Node entries present at the start of the session
      * @param ?MembershipLeadershipClaim $leadership Initial claim of the simulated peer
-     * @return PeerTopicSnapshotDTO First version offered by the peer
+     * @param ?string $master Master publishing the topic, or null for a slave
+     * @param int $version Number the publisher assigned to the picture
+     * @return PeerTopicSnapshotDTO Complete picture offered by the peer
      */
-    public static function snapshot(array $nodes = [], ?MembershipLeadershipClaim $leadership = null): PeerTopicSnapshotDTO
-    {
-        return new PeerTopicSnapshotDTO(PeerTopicName::Membership, 1, new MembershipPicture($nodes, $leadership, null, self::open()));
+    public static function snapshot(
+        array $nodes = [], ?MembershipLeadershipClaim $leadership = null, ?string $master = null, int $version = 1,
+    ): PeerTopicSnapshotDTO {
+        $voting = $master === null ? null : PeerTestVoting::forRole($master);
+        return new PeerTopicSnapshotDTO(PeerTopicName::Membership, $version, new MembershipPicture($nodes, $leadership, null, self::open(), $voting));
     }
 
     /** @return MembershipPlacement Placement mode of a peer nobody has blocked yet */
@@ -37,11 +42,12 @@ final class PeerTestMembership
 
     /**
      * @param int $version Version assigned by the simulated peer
-     * @param PeerNodeEntry|MembershipLeadershipClaim|MembershipLeaving|MembershipPlacement|MembershipBrowserEntrance $value Fact of the owner
+     * @param PeerNodeEntry|MembershipLeadershipClaim|MembershipLeaving|MembershipPlacement|MembershipBrowserEntrance|MembershipVoting $value New fact
      * @return PeerTopicChangeDTO Numbered membership change
      */
     public static function change(
-        int $version, PeerNodeEntry|MembershipLeadershipClaim|MembershipLeaving|MembershipPlacement|MembershipBrowserEntrance $value,
+        int $version,
+        PeerNodeEntry|MembershipLeadershipClaim|MembershipLeaving|MembershipPlacement|MembershipBrowserEntrance|MembershipVoting $value,
     ): PeerTopicChangeDTO {
         return new PeerTopicChangeDTO(PeerTopicName::Membership, $version, new MembershipChange($value));
     }

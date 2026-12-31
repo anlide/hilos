@@ -96,11 +96,12 @@ namespace Hilos\Cluster\Peer;
  * 67 — membership carries the state of the owner's browser entrance, null while it has none (HIL-2781).
  * 68 — peer_leader_command carries uncordon with the consent to end a drain; its nested reply names the drain,
  *      the readiness for work and the browser entrance of the node (HIL-2789).
+ * 69 — hello, welcome and membership carry the sender's voter state (HIL-2783).
  */
 final class PeerProtocol
 {
     /** @var int Current peer wire-protocol version */
-    public const int VERSION = 68;
+    public const int VERSION = 69;
 
     /**
      * Reports whether a remote-declared protocol version can share this channel.

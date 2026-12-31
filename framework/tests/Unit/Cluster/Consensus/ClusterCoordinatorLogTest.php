@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Unit\Cluster\Consensus;
 
+use Hilos\Tests\Unit\Cluster\Peer\PeerTestVoting;
 use Hilos\Cluster\Consensus\ClusterConsensusConfig;
 use Hilos\Cluster\Consensus\ClusterCoordinator;
 use Hilos\Cluster\Consensus\ConsensusMesh;
@@ -88,7 +89,7 @@ final class ClusterCoordinatorLogTest extends TestCase
     {
         $mesh = new ConsensusLogTestMesh(self::MASTER_SET);
         $this->coordinator($mesh)->onRequestVote(new PeerRequestVoteDTO(1, 'd'));
-        $voteless = new ClusterCoordinator(
+        $voteless = PeerTestVoting::coordinator(
             new ClusterConsensusConfig('d', self::MASTER_SET, 2, 1000, 1000, 100), $mesh, new ConsensusLogTestObserver(),
         );
         $voteless->onRequestVote(new PeerRequestVoteDTO(1, 'b'));
@@ -268,7 +269,7 @@ final class ClusterCoordinatorLogTest extends TestCase
      */
     private function coordinator(ConsensusLogTestMesh $mesh): ClusterCoordinator
     {
-        return new ClusterCoordinator(
+        return PeerTestVoting::coordinator(
             new ClusterConsensusConfig('a', self::MASTER_SET, 2, 1000, 1000, 100),
             $mesh,
             new ConsensusLogTestObserver(),
@@ -311,9 +312,13 @@ final class ConsensusLogTestMesh implements ConsensusMesh
     {
     }
 
-    public function onlineMasterIds(): array
+    public function liveMasterFileId(string $nodeId): ?string
     {
-        return $this->online;
+        return in_array($nodeId, $this->online, true) ? PeerTestVoting::fileId($nodeId) : null;
+    }
+
+    public function publishLocalVoting(): void
+    {
     }
 
     /**

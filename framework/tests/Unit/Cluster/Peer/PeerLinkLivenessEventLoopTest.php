@@ -733,7 +733,10 @@ final class PeerLinkLivenessEventLoopTest extends TestCase
         if ($holdFinalPart) {
             putenv('CLUSTER_SESSION_RESEND_WINDOW_BYTES=8192');
         }
-        $this->server = new PeerServer('127.0.0.1', 0, $this->local(), [], PeerTestTls::unread(), PeerTestMarkers::shared());
+        $this->server = new PeerServer(
+            '127.0.0.1', 0, $this->local(), [], PeerTestTls::unread(), PeerTestMarkers::shared(),
+            ...PeerTestVoting::startup($this->local()),
+        );
         $this->server->attachEventLoop($this->loop);
         $origin = $this->local()->nodeId;
         $leader = 'maintenance-owner';
@@ -980,7 +983,10 @@ final class PeerLinkLivenessEventLoopTest extends TestCase
         $this->localRole = $role;
         putenv('CLUSTER_NODE_ROLE=' . $role->value);
         Hilos::$env = new EnvAccessor();
-        $this->server = new PeerServer('127.0.0.1', 0, $this->local(), [], PeerTestTls::unread(), PeerTestMarkers::shared());
+        $this->server = new PeerServer(
+            '127.0.0.1', 0, $this->local(), [], PeerTestTls::unread(), PeerTestMarkers::shared(),
+            ...PeerTestVoting::startup($this->local()),
+        );
         Hilos::$cluster->registerClientConnections(new ClusterClientLocation($this->local()->nodeId));
         $previousRt = Hilos::$rt;
         $previousRouter = Hilos::$sr;
@@ -1684,6 +1690,7 @@ final class PeerLinkLivenessEventLoopTest extends TestCase
                 PeerTestMarkers::onWire(),
                 PeerTestStart::SAME,
                 PeerTestLimits::onWire(),
+                voting: PeerTestVoting::forRole($remote->nodeId, $remote->role),
                 session: $this->server->sessionClaimFor($remote->nodeId),
             );
             $wire = $hello->toJson() . "\n";
@@ -1931,7 +1938,10 @@ final class PeerLinkLivenessEventLoopTest extends TestCase
         Hilos::$cluster = new ClusterContext();
         $this->loop = new EventLoop();
         $this->fixture = new MutualTlsFixture();
-        $this->server = new PeerServer('127.0.0.1', 0, $this->local(), [], PeerTestTls::unread(), PeerTestMarkers::shared());
+        $this->server = new PeerServer(
+            '127.0.0.1', 0, $this->local(), [], PeerTestTls::unread(), PeerTestMarkers::shared(),
+            ...PeerTestVoting::startup($this->local()),
+        );
     }
 
     /** Release timers and owner tickets before transport sockets and their native base. */
@@ -1994,6 +2004,7 @@ final class PeerLinkLivenessEventLoopTest extends TestCase
         $remote = $this->remote();
         $claim = $this->server->sessionClaimFor($remote->nodeId);
         $this->set($link, 'remoteStart', PeerTestStart::SAME);
+        $this->set($link, 'remoteVoting', PeerTestVoting::forRole($remote->nodeId, $remote->role));
         $this->set($link, 'sessionPlan', $this->server->planAcceptedSession($remote->nodeId, PeerTestStart::SAME, $claim));
         $this->server->registerCandidate($link, $remote);
         $this->server->activateCandidate($link, $remote);
@@ -2048,6 +2059,7 @@ final class PeerLinkLivenessEventLoopTest extends TestCase
         $role = $this->localRole === NodeRole::Master ? NodeRole::Slave : NodeRole::Master;
         $hello = new PeerHelloDTO(PeerProtocol::VERSION, $id, $id, $role, [], PeerTestMarkers::onWire(), $start,
             PeerTestLimits::onWire(),
+            voting: PeerTestVoting::forRole($id, $role),
             session: $claim);
         $line = $hello->toJson() . "\n";
         self::assertSame(strlen($line), socket_write($pair[1], $line));
@@ -2253,6 +2265,7 @@ final class PeerLinkLivenessEventLoopTest extends TestCase
                 PeerTestMarkers::onWire(),
                 PeerTestStart::SAME,
                 PeerTestLimits::onWire(),
+                voting: PeerTestVoting::forRole($remote->nodeId, $remote->role),
                 session: $this->server->sessionClaimFor($remote->nodeId),
             ))->toJson() . "\n";
             $native = new ReflectionProperty(TlsSocketTransport::class, 'event')->getValue($accepting);

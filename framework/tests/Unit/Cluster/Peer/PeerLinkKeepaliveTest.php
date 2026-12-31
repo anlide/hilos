@@ -147,6 +147,7 @@ final class PeerLinkKeepaliveTest extends TestCase
             PeerTestStart::SAME,
             PeerTestLimits::onWire(),
             keepNew: true,
+            voting: PeerTestVoting::forRole('node-b'),
             session: PeerTestSession::fresh(),
         );
         socket_write($far, $welcome->toJson() . "\n");
@@ -177,7 +178,10 @@ final class PeerLinkKeepaliveTest extends TestCase
      */
     private function makeServer(): PeerServer
     {
-        return new PeerServer('127.0.0.1', 0, $this->localIdentity(), [], PeerTestTls::unread(), PeerTestMarkers::shared());
+        return new PeerServer(
+            '127.0.0.1', 0, $this->localIdentity(), [], PeerTestTls::unread(), PeerTestMarkers::shared(),
+            ...PeerTestVoting::startup($this->localIdentity()),
+        );
     }
 
     /**

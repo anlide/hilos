@@ -21,10 +21,11 @@ cluster.py prints it for a person. The commands only a person runs (up, down, st
 print as they go.
 
 Ordinary up prepares shared outputs with logged nodes stopped, then builds and recreates the
-default services; up, down and restart preserve saved protected and placement modes, and only
-down with volumes wipes the database. Fresh test startup resets saved placement with nodes
-stopped. Browser startup does this as part of log cleanup, preserving every freeze store and
-.gitkeep. Tests open recognized freezes through existing owner commands before fleet readiness.
+default services. Up, down and restart preserve saved protected mode, placement and voter state.
+Only down with volumes wipes the database. Fresh test startup resets saved placement and voter
+state with nodes stopped. Browser startup does this as part of log cleanup, preserving every
+freeze store and .gitkeep. Tests open recognized freezes through existing owner commands before
+fleet readiness.
 """
 
 import csv
@@ -164,13 +165,30 @@ exec sh /hilos/framework/docker/test-writer-entrypoint.sh true
 
 
 def _clean_test_logs(stand, cleanup):
-    """Run the selected cleanup as the test writer after checking every node and log path."""
+    """Run the selected preflight and cleanup in one CLI invocation as the test writer."""
     directories = _test_log_directories(stand)
     _require_cli_log_bind(stand)
     code = _prepare_test_outputs(stand)
     if code != 0:
         return code
-    script = '''set -eu
+    check_entries = r'''for path do
+    parent=${path%/*}
+    if [ -w "$parent" ] && [ -x "$parent" ]; then
+        # A sticky directory also requires ownership of the parent or of the entry itself.
+        if [ ! -k "$parent" ] || [ -O "$parent" ] || [ "$(stat -c %u -- "$path")" = "$(id -u)" ]; then
+            continue
+        fi
+    fi
+    if [ ! -L "$path" ] && [ -d "$path" ]; then
+        # The second browser pass only removes directories left empty by cleanup.
+        kept=$(find "$path" -mindepth 1 \( -name .gitkeep -o -name 'protected-mode.state.json*' \) -print -quit)
+        [ -z "$kept" ] || continue
+    fi
+    printf 'test log entry cannot be removed: %s (parent: %s)\n' "$path" "$parent" >&2
+    exit 1
+done
+'''
+    script = '''set -efu
 for directory do
     rest=${directory#/}
     path=
@@ -184,38 +202,56 @@ for directory do
             echo "test log path is not a directory: $path" >&2
             exit 1
         fi
+        if [ -d "$path" ] && [ ! -x "$path" ]; then
+            echo "test log directory cannot be traversed: $path" >&2
+            exit 1
+        fi
         case "$rest" in
             */*) rest=${rest#*/} ;;
             *) rest= ;;
         esac
     done
 done
-placement_state=placement-mode.state.json
+state_files='placement-mode.state.json placement-mode.state.json.tmp
+voter-set.state.json voter-set.state.json.tmp'
 for directory do
-    for path in "$directory/$placement_state" "$directory/$placement_state.tmp"; do
+    for name in $state_files; do
+        path=$directory/$name
         if [ ! -L "$path" ] && [ -d "$path" ]; then
-            echo "test placement path is a directory: $path" >&2
+            echo "test state path is a directory: $path" >&2
             exit 1
         fi
     done
 done
-''' + cleanup
+''' + f"check_entries={shlex.quote(check_entries)}\n" + cleanup
     return compose(stand, *_cli_profiles(stand), "run", "--build", "--rm", "--no-deps",
                    stand.cli_service, "sh", "-c", script, "cluster-test-log-reset",
                    *directories, capture=False)
 
 
-def reset_test_placement(stand):
-    """Reset the saved mode and revision in each stopped node's log root for a fresh scenario run."""
+def reset_test_cluster_state(stand):
+    """Reset placement and voter state in each stopped node's log root for a fresh scenario run."""
     return _clean_test_logs(stand, '''for directory do
-    rm -f -- "$directory/$placement_state" "$directory/$placement_state.tmp"
+    for name in $state_files; do
+        path=$directory/$name
+        if [ -L "$path" ] || [ -e "$path" ]; then
+            sh -eu -c "$check_entries" cluster-test-log-access "$path"
+        fi
+    done
+done
+for directory do
+    for name in $state_files; do
+        rm -f -- "$directory/$name"
+    done
 done
 ''')
 
 
 def clear_test_logs(stand):
-    """Clear old browser logs and saved placement while keeping .gitkeep and every freeze store."""
+    """Clear old browser logs, placement and voter state, keeping .gitkeep and every freeze store."""
     return _clean_test_logs(stand, '''mkdir -p "$@"
+find "$@" -depth -mindepth 1 ! -name .gitkeep ! -name 'protected-mode.state.json*' \\
+    -exec sh -eu -c "$check_entries" cluster-test-log-access {} +
 find "$@" -depth -mindepth 1 ! -type d ! -name .gitkeep ! -name 'protected-mode.state.json*' -delete
 find "$@" -depth -mindepth 1 -type d ! -name .gitkeep ! -name 'protected-mode.state.json*' -empty -delete
 ''')

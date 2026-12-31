@@ -61,6 +61,9 @@ use Hilos\Cluster\Peer\DTO\PeerSessionAckDTO;
 use Hilos\Cluster\Peer\Session\PeerFrameReply;
 use Hilos\Cluster\Peer\Session\PeerAfterHoldFrame;
 use Hilos\Cluster\Peer\Session\PeerNodeSession;
+use Hilos\Cluster\Peer\Topic\MembershipChange;
+use Hilos\Cluster\Peer\Topic\MembershipPicture;
+use Hilos\Cluster\Peer\Topic\MembershipVoting;
 use Hilos\Cluster\Peer\Session\PeerPayloadSpan;
 use Hilos\Cluster\Peer\Session\PeerSession;
 use Hilos\Cluster\Peer\Session\PeerSessionBinding;
@@ -137,6 +140,8 @@ final class PeerLink extends AbstractClient
     /** Maximum FIFO steps shared by frame handoffs, staged lines and skips in one writer portion. */
     private const int SESSION_FRAMES_PER_WRITE = 64;
 
+    private const string VOTING_ORDER_KEY = 'membership:voting';
+
     /** @var PeerServer Owning peer server, driven for membership fan-out */
     private PeerServer $server;
 
@@ -157,6 +162,9 @@ final class PeerLink extends AbstractClient
 
     /** @var int Highest term the remote node named in this link's handshake */
     private int $remoteKnownTerm = 0;
+
+    /** Voting fact named by this link's accepted handshake candidate. */
+    private ?MembershipVoting $remoteVoting = null;
 
     private bool $helloPending = false;
     private bool $helloStarted = false;
@@ -702,6 +710,9 @@ final class PeerLink extends AbstractClient
             $admission = $this->queueLinkLocal($turn, $mayAdmit);
         } elseif ($turn->slot !== null) {
             $admission = self::queueForSession($this->server, $held, $frame, $turn, $mayAdmit, $positionAssigned);
+        } elseif (self::isConsensusFrame($frame) && $held->hasPendingBootstrapMembership()) {
+            $held->writeBootstrapMembership(fn () => $this->queueLinkLocal($turn, $mayAdmit));
+            $admission = PeerSendAdmission::Accepted;
         } else {
             $link = WeakReference::create($this);
             $admission = self::afterHostedPublication($this->server, $held, $frame, $turn, static fn (): PeerSendAdmission =>
@@ -1162,6 +1173,12 @@ final class PeerLink extends AbstractClient
         return $this->remoteKnownTerm;
     }
 
+    /** @return ?MembershipVoting Candidate's voting fact, usable after this link acquires the session */
+    public function remoteVoting(): ?MembershipVoting
+    {
+        return $this->remoteVoting;
+    }
+
     /** @return ?string Name in the verified peer certificate, if TLS has completed */
     public function certifiedPeerName(): ?string
     {
@@ -1601,6 +1618,16 @@ final class PeerLink extends AbstractClient
                     throw new PeerTransportException('Only upload frames may carry upload positions');
                 } elseif ($envelope?->isAcknowledgementOnly()) {
                     $this->nodeSession->session->receive($envelope);
+                } elseif (self::isConsensusFrame($frame) && $envelope === null && $this->nodeSession?->writer() === $this) {
+                    $held = $this->nodeSession;
+                    $held->acceptIncoming(new PeerAfterHoldFrame(
+                        $bytes, null, [self::VOTING_ORDER_KEY => true],
+                        function () use ($held, $frame): void {
+                            if ($held->writer() === $this) {
+                                $this->handleFrame($frame);
+                            }
+                        },
+                    ));
                 } elseif ($envelope !== null || $after !== null || $frame->frameDelivery()->orderGroups !== [] || self::topicOf($frame) !== null) {
                     $positions = $envelope === null ? null : [$envelope->sequence, $envelope->acknowledged];
                     $this->receiveControl($frame, $positions, $request, $after, $bytes);
@@ -1981,7 +2008,7 @@ final class PeerLink extends AbstractClient
 
         $server = $this->server;
         $signal = $frame instanceof PeerSignalDTO && PeerRequestWire::confirmsSignal($frame->signal);
-        $reply = $request !== null && (!$frame instanceof PeerSignalDTO || $signal) ? $server->newRequestReply($held, $request) : null;
+        $reply = $request !== null && (!$frame instanceof PeerSignalDTO || $signal) ? $server->newRequestReply($held, $request, $frame) : null;
         if ($frame instanceof PeerSignalDTO && !$server->acceptsSignalOrigin($held->nodeId, $frame)) {
             $accepted?->__invoke();
             if ($reply !== null) {
@@ -2039,6 +2066,9 @@ final class PeerLink extends AbstractClient
     private static function incomingOrderGroups(PeerDTO $frame, ?PeerTopicName $topic, string $sender): array
     {
         $groups = $topic === null ? [] : [$topic->orderKey() => true];
+        if (self::publishesActiveVoting($frame)) {
+            $groups[self::VOTING_ORDER_KEY] = true;
+        }
         foreach ($frame->frameDelivery()->orderGroups as $group) {
             match ($group) {
                 PeerOrderGroup::Agent => self::addAgentOrderGroups($groups, $frame),
@@ -2050,14 +2080,40 @@ final class PeerLink extends AbstractClient
     }
 
     /**
-     * Unconfirmed control can share the agent group with numbered control.
+     * @param PeerDTO $frame Frame packed for this writer
+     * @return bool Whether a link-local line depends on applied voting facts
+     */
+    private static function isConsensusFrame(PeerDTO $frame): bool
+    {
+        return $frame instanceof PeerRequestVoteDTO || $frame instanceof PeerVoteReplyDTO || $frame instanceof PeerHeartbeatDTO;
+    }
+
+    /**
+     * @param PeerDTO $frame Numbered snapshot or change that may announce active voting
+     * @return bool Whether election frames must follow this publication
+     */
+    private static function publishesActiveVoting(PeerDTO $frame): bool
+    {
+        $voting = match (true) {
+            $frame instanceof PeerTopicSnapshotDTO && $frame->picture instanceof MembershipPicture => $frame->picture->voting,
+            $frame instanceof PeerTopicChangeDTO && $frame->change instanceof MembershipChange => $frame->change->value,
+            default => null,
+        };
+        return $voting instanceof MembershipVoting && $voting->state === MembershipVoting::STATE_ACTIVE;
+    }
+
+    /**
+     * Unconfirmed consensus follows numbered active voting facts within the same writer.
      *
      * @param PeerDTO $frame Frame packed for this writer
      * @param list<string> $additionalAgentKeys Recipient-local agent addresses covered by the frame
      * @return array<string, true> The outbound keys that can contend across the two writer queues
      */
-    public static function outgoingAgentGroups(PeerDTO $frame, array $additionalAgentKeys = []): array
+    public static function outgoingOrderGroups(PeerDTO $frame, array $additionalAgentKeys = []): array
     {
+        if (self::isConsensusFrame($frame) || self::publishesActiveVoting($frame)) {
+            return [self::VOTING_ORDER_KEY => true];
+        }
         $groups = [];
         if (in_array(PeerOrderGroup::Agent, $frame->frameDelivery()->orderGroups, true)) {
             self::addAgentOrderGroups($groups, $frame, $additionalAgentKeys);
@@ -2892,6 +2948,7 @@ final class PeerLink extends AbstractClient
             limits: $this->handshakeLimits,
             address: $entry->address,
             knownTerm: $this->server->localKnownTerm(),
+            voting: $this->server->localVoting(),
             session: $this->claimedSession,
         ));
     }
@@ -2928,6 +2985,7 @@ final class PeerLink extends AbstractClient
         }
         $this->candidateIdentity = $remote;
         $this->remoteKnownTerm = $hello->knownTerm;
+        $this->remoteVoting = $hello->voting;
         $this->sessionPlan = $this->server->planAcceptedSession($hello->nodeId, $hello->start, $hello->session);
         $offer = $this->sessionPlan->resume
             ? $this->server->sessionClaimFor($hello->nodeId)
@@ -2990,6 +3048,7 @@ final class PeerLink extends AbstractClient
             keepNew: $keepNew,
             address: $entry->address,
             knownTerm: $this->server->localKnownTerm(),
+            voting: $this->server->localVoting(),
             session: $offer,
         ));
     }
@@ -3028,6 +3087,7 @@ final class PeerLink extends AbstractClient
         $this->sessionPlan = $this->server->planDialedSession($remote->nodeId, $welcome->start, $welcome->session, $this->claimedSession);
         $this->remoteStart = $welcome->start;
         $this->remoteKnownTerm = $welcome->knownTerm;
+        $this->remoteVoting = $welcome->voting;
         if ($this->server->candidateGivesWay($this, $remote->nodeId)) {
             $this->giveWay();
             return;
@@ -3155,7 +3215,7 @@ final class PeerLink extends AbstractClient
     private function onRequestVote(PeerRequestVoteDTO $frame): void
     {
         $this->requireHandshaked('request vote');
-        $this->server->onRequestVote($frame);
+        $this->server->onRequestVote($frame, $this);
     }
 
     /**
@@ -3168,7 +3228,7 @@ final class PeerLink extends AbstractClient
     private function onVoteReply(PeerVoteReplyDTO $frame): void
     {
         $this->requireHandshaked('vote reply');
-        $this->server->onVoteReply($frame);
+        $this->server->onVoteReply($frame, $this);
     }
 
     /**
@@ -3184,7 +3244,7 @@ final class PeerLink extends AbstractClient
     private function onHeartbeat(PeerHeartbeatDTO $frame): void
     {
         $this->requireHandshaked('heartbeat');
-        $this->server->onHeartbeat($frame, $this->nodeSession);
+        $this->server->onHeartbeat($frame, $this);
     }
 
     /**

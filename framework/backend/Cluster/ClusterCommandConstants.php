@@ -35,7 +35,7 @@ final class ClusterCommandConstants
     /** @var string Run of the node accepted by the leader */
     public const string FIELD_ACCEPTED_START = 'acceptedStart';
 
-    /** @var string Whether the leader counts the node as a voter */
+    /** @var string Whether the admitted or inspected node has a vote */
     public const string FIELD_HAS_VOTE = 'hasVote';
 
     /** @var string Readiness of the accepted or reopened node for placed work */
@@ -100,6 +100,15 @@ final class ClusterCommandConstants
 
     /** @var string Inspect reply key: whether the local node currently sees a quorum */
     public const string FIELD_HAS_QUORUM = 'hasQuorum';
+
+    /** @var string Inspect reply key: local or recognised leader's saved voter record, if known */
+    public const string FIELD_VOTER_SET = 'voterSet';
+
+    /** @var string Inspect reply key: majority threshold of the reported record */
+    public const string FIELD_QUORUM_SIZE = 'quorumSize';
+
+    /** @var string Inspect reply key: local master's saved voting state */
+    public const string FIELD_VOTING_STATE = 'votingState';
 
     /** @var string Inspect reply key: list of leader-tracked placement rows */
     public const string FIELD_PLACEMENTS = 'placements';

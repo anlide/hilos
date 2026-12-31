@@ -14,21 +14,15 @@ use Hilos\Utils\Logger;
 /**
  * Immutable snapshot of the consensus configuration for the local master node.
  *
- * Consensus runs against a static expected-master-set declared in configuration,
- * not the live registry: the quorum is a fixed majority of that set, so a network
- * partition can never manufacture a second majority. A master outside that set runs
- * without a vote: it counts the same quorum and follows its leader, and neither
- * campaigns nor grants. The timings drive the
- * randomized election timeout (which spreads simultaneous bootstraps and avoids
- * split votes) and the leader heartbeat interval. The whole object is captured
- * once at start; consensus state itself is never persisted.
+ * The initial master list and its majority describe first assembly. Election
+ * and heartbeat timings continue to apply after assembly.
  */
 final class ClusterConsensusConfig
 {
     /**
-     * @param string $selfNodeId Local node id; outside the master set the local master has no vote
-     * @param list<string> $masterSet Expected master-set node ids that define the quorum
-     * @param int $quorumSize Majority of the master set: floor(n/2)+1
+     * @param string $selfNodeId Local master node ID
+     * @param list<string> $masterSet Master node IDs required for first assembly
+     * @param int $quorumSize Majority of the initial master list: floor(n/2)+1
      * @param int $electionTimeoutMinMs Lower bound of the randomized election timeout
      * @param int $electionTimeoutMaxMs Upper bound of the randomized election timeout
      * @param int $heartbeatIntervalMs Leader heartbeat interval; must be below the election minimum
@@ -46,12 +40,8 @@ final class ClusterConsensusConfig
     /**
      * Builds the consensus configuration for the local master node from env.
      *
-     * Called only for a clustered master, so a missing master set is a configuration
-     * error rather than a default. A set that does not name this master is no error:
-     * the master starts without a vote and the log says so. A master set smaller than
-     * three is allowed but warned about — it is useful for tests but offers no real
-     * fault tolerance. The quorum is a fixed majority of the declared set, whether or
-     * not this master is in it.
+     * A clustered master needs an initial list. Small lists are allowed, with a
+     * warning about fault tolerance during first assembly.
      *
      * @param NodeIdentity $identity Local node identity (supplies the self node id)
      * @return self Resolved consensus configuration
@@ -60,15 +50,7 @@ final class ClusterConsensusConfig
      */
     public static function fromEnv(NodeIdentity $identity): self
     {
-        $masterSet = self::parseNodeList(Hilos::$env[EnvConstants::CLUSTER_MASTER_SET]->string());
-        if ($masterSet === []) {
-            throw ClusterConfigurationException::missingField(EnvConstants::CLUSTER_MASTER_SET->name);
-        }
-
-        if (!in_array($identity->nodeId, $masterSet, true)) {
-            Logger::info("Consensus: master '{$identity->nodeId}' is not in CLUSTER_MASTER_SET and starts without a vote");
-        }
-
+        $masterSet = self::initialVoters();
         if (count($masterSet) < 3) {
             Logger::warning(sprintf(
                 'CLUSTER_MASTER_SET has %d nodes; at least 3 are needed for real fault tolerance',
@@ -92,10 +74,24 @@ final class ClusterConsensusConfig
     }
 
     /**
-     * @param ?string $nodeId Node id to look up, null for the local node
-     * @return bool True when the master set names the node, so its vote counts
+     * @return list<string> Configured names used for first assembly
+     * @throws EnvException When the setting cannot be read
+     * @throws ClusterConfigurationException When the list is empty
      */
-    public function isVoter(?string $nodeId = null): bool
+    public static function initialVoters(): array
+    {
+        $voters = self::parseNodeList(Hilos::$env[EnvConstants::CLUSTER_MASTER_SET]->string());
+        if ($voters === []) {
+            throw ClusterConfigurationException::missingField(EnvConstants::CLUSTER_MASTER_SET->name);
+        }
+        return $voters;
+    }
+
+    /**
+     * @param ?string $nodeId Node id to look up, null for the local node
+     * @return bool Whether the initial list names the node
+     */
+    public function isInitialVoter(?string $nodeId = null): bool
     {
         return in_array($nodeId ?? $this->selfNodeId, $this->masterSet, true);
     }

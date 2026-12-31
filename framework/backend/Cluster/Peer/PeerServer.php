@@ -52,8 +52,11 @@ use Hilos\Cluster\ClusterRegistry;
 use Hilos\Cluster\Clock\ClusterClock;
 use Hilos\Cluster\Consensus\ClusterConsensusConfig;
 use Hilos\Cluster\Consensus\ClusterCoordinator;
+use Hilos\Cluster\Consensus\ConsensusRole;
 use Hilos\Cluster\Consensus\ConsensusInspection;
 use Hilos\Cluster\Consensus\ConsensusMesh;
+use Hilos\Cluster\Consensus\LocalVoterSet;
+use Hilos\Cluster\Consensus\VoterSetRecord;
 use Hilos\Cluster\Exception\ClusterConfigurationException;
 use Hilos\Cluster\Exception\ClusterDisabledException;
 use Hilos\Cluster\Exception\ClusterException;
@@ -120,6 +123,7 @@ use Hilos\Cluster\Peer\Topic\MembershipLeadershipClaim;
 use Hilos\Cluster\Peer\Topic\MembershipLeaving;
 use Hilos\Cluster\Peer\Topic\MembershipPicture;
 use Hilos\Cluster\Peer\Topic\MembershipTopic;
+use Hilos\Cluster\Peer\Topic\MembershipVoting;
 use Hilos\Cluster\Peer\Topic\PeerPlacementTopic;
 use Hilos\Cluster\Peer\Topic\PeerPlacementTopicSession;
 use Hilos\Cluster\Peer\Topic\PeerTopicCopy;
@@ -289,6 +293,7 @@ use Hilos\Socket\WebSocket\Delivery\DeliveryCleanup;
 use Hilos\Utils\Helpers\RandomHelper;
 use Hilos\Utils\Logger;
 use LogicException;
+use InvalidArgumentException as NativeInvalidArgumentException;
 use JsonException;
 use SplQueue;
 use WeakReference;
@@ -708,6 +713,9 @@ final class PeerServer extends AbstractTlsServer implements
      * @param ?AgentRestartDoor $agentRestartDoor Master receiving peer restart requests
      * @param ?Closure(): int $requestNowMs UTC milliseconds for peer request deadlines
      * @param ?Closure(): float $rtSnapshotNow Monotonic seconds for local RT answer deadlines
+     * @param ?LocalVoterSet $localVoterSet Master file identity and snapshot prepared at boot
+     * @param ?Closure(HilosException): void $stopAfterVoterSetFailure Requests the daemon's failed departure
+     * @param list<string> $initialVoters Initial voter names prepared at startup
      * @throws EnvException When the peer session resend window or incoming after-hold env values are missing or invalid
      */
     public function __construct(
@@ -721,6 +729,9 @@ final class PeerServer extends AbstractTlsServer implements
         ?AgentRestartDoor $agentRestartDoor = null,
         private readonly ?Closure $requestNowMs = null,
         ?Closure $rtSnapshotNow = null,
+        private readonly ?LocalVoterSet $localVoterSet = null,
+        private readonly ?Closure $stopAfterVoterSetFailure = null,
+        private readonly array $initialVoters = [],
     ) {
         parent::__construct($host, $port, $tls->certificateFile, $tls->trustFile);
 
@@ -738,6 +749,7 @@ final class PeerServer extends AbstractTlsServer implements
             static fn (PeerNodeSession $held): bool => $server->get()?->isCurrentPeerSession($held) ?? false,
             static fn (PeerNodeSession $held, PeerTopicSnapshotDTO|PeerTopicChangeDTO $frame, string $json): bool =>
                 $server->get()?->sendMembershipFrame($held, $frame, $json) === PeerSendAdmission::Accepted,
+            $this->localVoterSet === null ? null : MembershipVoting::fromLocal($this->localVoterSet, $this->initialVoters),
             Hilos::$cluster?->localBrowserEntrance(),
         );
         $this->uploadActionReplies = new WeakMap();
@@ -941,10 +953,7 @@ final class PeerServer extends AbstractTlsServer implements
      * the leadership seam, so election and quorum results begin flowing the moment
      * the listener is open. A slave installs its membership reader at the same point.
      *
-     * @throws ClusterConfigurationException When the master consensus config is missing or invalid
-     * @throws EnvException When a consensus or failover env value cannot be read
-     * @throws EventLoopException When a native placement deadline cannot be armed
-     * @throws PeerTransportException When a placement topic cannot be registered
+     * @throws HilosException When boot preparation, consensus or placement cannot start
      */
     protected function onStart(): void
     {
@@ -984,6 +993,8 @@ final class PeerServer extends AbstractTlsServer implements
                 ClusterConsensusConfig::fromEnv($this->localIdentity),
                 $this,
                 Hilos::$cluster->leadershipObserver(),
+                $this->localVoterSet ?? throw new FrameworkLogicException('A clustered master needs boot voter-set preparation'),
+                $this->stopAfterVoterSetFailure ?? throw new FrameworkLogicException('A clustered master needs a voter-set failure stop'),
             );
             Hilos::$cluster->registerLeadership($this->coordinator);
             $this->bindConsensusEventLoop();
@@ -1051,6 +1062,11 @@ final class PeerServer extends AbstractTlsServer implements
             Hilos::$cluster->registerClock($this->clock);
         }
 
+        try {
+            $this->reconcileVoterSet();
+        } catch (NativeInvalidArgumentException | RandomException $failure) {
+            throw new ClusterException('Could not establish the local voter set at startup', previous: $failure);
+        }
         Logger::info("Peer server listening as node {$this->localIdentity->nodeId}");
         $this->logDeclaredCapacity();
     }
@@ -1162,6 +1178,9 @@ final class PeerServer extends AbstractTlsServer implements
     {
         $nodeId = $link->remoteIdentity()?->nodeId;
         if ($nodeId !== null && ($this->activeLinks[$nodeId] ?? null) === $link) {
+            if ($link->remoteIdentity()?->role === NodeRole::Master) {
+                $this->coordinator?->noteWorkingLinkClosing();
+            }
             $this->onWorkingFreezeWriterLost($link->nodeSession());
             ++$this->protectedModeRouteRevision;
             $this->nodeReportWake?->markReady();
@@ -1220,6 +1239,106 @@ final class PeerServer extends AbstractTlsServer implements
         return new PeerNodeEntry($entry->nodeId, $name, $role, $entry->capabilities, $entry->address, $entry->start);
     }
 
+    /** @return ?MembershipVoting The local voting fact advertised on every link */
+    public function localVoting(): ?MembershipVoting
+    {
+        $conflict = $this->coordinator?->voterSetConflicted()
+            ?? $this->membershipTopic->localVoting()?->state === MembershipVoting::STATE_CONFLICT;
+        return $this->localVoterSet === null ? null : MembershipVoting::fromLocal($this->localVoterSet, $this->initialVoters, $conflict);
+    }
+
+    /**
+     * Folds observations from accepted working links before their pairs may count.
+     *
+     * @internal
+     * @param ?Closure(string, string, Closure): mixed $run Replacement filesystem operation runner for tests
+     * @throws NativeInvalidArgumentException When an observation cannot form a consistent snapshot
+     * @throws HilosException When leadership, quorum or the voting fact cannot be published
+     * @throws RandomException When a publication ends a peer session and entropy is unavailable
+     */
+    public function reconcileVoterSet(?Closure $run = null): void
+    {
+        if ($this->peerOwnersRetired || $this->preparingShutdown || $this->coordinator === null || $this->coordinator->voterSetFailed()) {
+            return;
+        }
+
+        $peers = [];
+        $knownTerm = 0;
+        foreach ($this->sessions as $held) {
+            $writer = $this->consensusWriter($held);
+            if ($writer === null) {
+                continue;
+            }
+            $knownTerm = max($knownTerm, $writer->remoteKnownTerm());
+            $handshake = $this->peerHandshakeVoting($held);
+            if ($handshake !== null) {
+                $peers[$held->nodeId][] = $handshake;
+            }
+            $membership = $this->peerMembershipVoting($held);
+            if ($membership !== null) {
+                $peers[$held->nodeId][] = $membership;
+            }
+        }
+        $this->coordinator->reconcileVoterSet($peers, $knownTerm, $this->publishLocalVoting(...), $run);
+    }
+
+    /**
+     * @param PeerNodeSession $held Session whose direct voting observations may be used
+     * @return ?PeerLink Accepted current writer while the membership stream is continuous
+     */
+    private function consensusWriter(PeerNodeSession $held): ?PeerLink
+    {
+        $writer = $held->writer();
+        $slot = $writer === null ? null : ($this->peerSlots[$writer] ?? null);
+        return $slot !== null && ($this->activeLinks[$held->nodeId] ?? null) === $writer && $this->isCurrentClient($slot, $writer)
+            && !$held->announcedLeave && $this->isCurrentPeerSession($held, $writer)
+            && !$this->membershipTopic->copyFor($held)?->hasMembershipGapFor($held) ? $writer : null;
+    }
+
+    /**
+     * @internal Publish after a successful local voter-set save or when a local conflict is established.
+     * @param bool $conflict Whether a conflict blocks local participation
+     * @throws ClusterException When the voting fact cannot be published
+     * @throws RandomException When a membership recipient's session end encounters an entropy refusal
+     */
+    public function publishLocalVoting(bool $conflict = false): void
+    {
+        if ($this->localVoterSet !== null && $this->hasPeerParticipation()) {
+            $this->membershipTopic->publishVoting(MembershipVoting::fromLocal($this->localVoterSet, $this->initialVoters, $conflict));
+        }
+    }
+
+    /**
+     * @internal Resume can announce a record ahead of the membership messages still to be replayed.
+     * @param PeerNodeSession $held Generation whose handshake was accepted
+     * @return ?MembershipVoting Accepted handshake fact while the generation has no known membership gap
+     */
+    public function peerHandshakeVoting(PeerNodeSession $held): ?MembershipVoting
+    {
+        $copy = $this->membershipTopic->copyFor($held);
+        return $copy === null || $copy->hasMembershipGapFor($held) ? null : $held->handshakeVoting;
+    }
+
+    /**
+     * @internal Read this separately from the handshake so reconciliation sees both records on resume.
+     * @param PeerNodeSession $held Generation supplying its own complete or updated fact
+     * @return ?MembershipVoting Latest contiguous membership fact for that generation
+     */
+    public function peerMembershipVoting(PeerNodeSession $held): ?MembershipVoting
+    {
+        $copy = $this->membershipTopic->copyFor($held);
+        $picture = $copy?->isFreshFor($held) === true ? $copy->picture : null;
+        return $picture instanceof MembershipPicture ? $picture->voting : null;
+    }
+
+    /** @return ?VoterSetRecord The worker's current leader's own saved record */
+    public function leaderVoterRecord(): ?VoterSetRecord
+    {
+        $leader = $this->membershipLeadership?->leaderId();
+        $held = $leader === null ? null : ($this->sessions[$leader] ?? null);
+        return $held === null || $this->consensusWriter($held) === null ? null : $this->membershipTopic->leaderVoterRecord($held);
+    }
+
     /** @return string Start announced by every handshake from this master process */
     public function localStart(): string
     {
@@ -1239,7 +1358,8 @@ final class PeerServer extends AbstractTlsServer implements
      */
     public function localKnownTerm(): int
     {
-        return max($this->coordinator?->term() ?? 0, $this->placement?->highestKnownTerm() ?? 0, $this->membershipLeadership?->term() ?? 0);
+        return max($this->coordinator?->voterSetTermFloor() ?? 0, $this->placement?->highestKnownTerm() ?? 0,
+            $this->membershipLeadership?->term() ?? 0);
     }
 
     /**
@@ -1300,6 +1420,9 @@ final class PeerServer extends AbstractTlsServer implements
             $this->coordinator?->detachEventLoop();
             throw $failure;
         }
+        if (!$this->hasConsensusParticipation()) {
+            return;
+        }
         try {
             $this->reconcilePlacementEventLoop();
             if ($this->placement?->hasReadyWork()) {
@@ -1309,7 +1432,10 @@ final class PeerServer extends AbstractTlsServer implements
             $this->placement?->detachEventLoop();
             throw $failure;
         }
-        // After the consensus duty on purpose: a leader that has just told its masters it leads orders them here.
+        if (!$this->hasConsensusParticipation()) {
+            return;
+        }
+        // A leader that has just told its masters it leads orders them here.
         Hilos::$cluster?->placementModeControl()?->restoreLostModes();
         $now = microtime(true);
         if ($this->protectedMode instanceof ProtectedModeSyncScheduler && $this->protectedMode->hasSlaveSyncReadyWork()) {
@@ -1759,6 +1885,10 @@ final class PeerServer extends AbstractTlsServer implements
      */
     public function reconcilePlacementEventLoop(): void
     {
+        if (!$this->hasConsensusParticipation()) {
+            $this->boundPlacement?->detachEventLoop();
+            return;
+        }
         if (!$this->preparingShutdown && $this->dialLoop !== null) {
             if ($this->boundPlacement !== $this->placement) {
                 $this->boundPlacement?->detachEventLoop();
@@ -2267,19 +2397,23 @@ final class PeerServer extends AbstractTlsServer implements
      *
      * @param PeerLink $link Link that just completed its handshake
      * @param NodeIdentity $remote Remote node identity learned from the handshake
-     * @param bool $adoptKnownTerm False when replacing the writer of an offline peer whose session completed a hand-over
      * @throws PeerTransportException When the placement snapshot metadata is invalid
      * @throws EnvException When the leadership configuration is invalid
      * @throws HilosException When adopting a term or handling a quorum change fails
      * @throws RandomException When a membership recipient's session end encounters an entropy refusal
+     * @throws NativeInvalidArgumentException When the observed voter facts cannot form a snapshot
      */
-    public function onHandshakeComplete(PeerLink $link, NodeIdentity $remote, bool $adoptKnownTerm = true): void
+    public function onHandshakeComplete(PeerLink $link, NodeIdentity $remote): void
     {
         $held = $link->nodeSession();
         if ($held !== null && !$this->isCurrentPeerSession($held, $link)) {
             return;
         }
         $this->installWorkingLink($remote->nodeId, $link);
+        $this->reconcileVoterSet();
+        if ($held !== null && !$this->isCurrentPeerSession($held, $link)) {
+            return;
+        }
         $this->wakeNodeDials($remote->nodeId);
         if ($this->protectedMode instanceof ProtectedModeSyncScheduler) {
             $this->protectedMode->noteSlaveSyncChanged();
@@ -2288,7 +2422,7 @@ final class PeerServer extends AbstractTlsServer implements
             }
         }
         $this->uploadMemory?->onPeerChanged();
-        $this->completeHandshake($link, $remote, $held, $adoptKnownTerm);
+        $this->completeHandshake($link, $remote, $held);
     }
 
     /**
@@ -2298,7 +2432,6 @@ final class PeerServer extends AbstractTlsServer implements
      * @param PeerLink $link Installed link
      * @param NodeIdentity $remote Certified peer identity
      * @param ?PeerNodeSession $held Exact generation, or null for a direct handshake callback
-     * @param bool $adoptKnownTerm Whether to take the peer's term before placement
      * @param bool $replacingWriter Whether recovering another writer of this session
      * @param bool $restoringLeave Whether the exact session returns after announcing its departure
      * @throws PeerTransportException When placement or protected mode has invalid snapshot metadata
@@ -2312,7 +2445,6 @@ final class PeerServer extends AbstractTlsServer implements
         PeerLink $link,
         NodeIdentity $remote,
         ?PeerNodeSession $held,
-        bool $adoptKnownTerm = true,
         bool $replacingWriter = false,
         bool $restoringLeave = false,
     ): void {
@@ -2323,96 +2455,137 @@ final class PeerServer extends AbstractTlsServer implements
         if ($restoringLeave && $held !== null) {
             $held->announcedLeave = false;
             $this->hostedStopPlacement?->noteHostedHolderChange($held->nodeId);
-            $this->queueSourceInterest($held, null);
-            if (!$this->isCurrentPeerSession($held) || $held->announcedLeaves !== $leaveCount) {
-                return;
-            }
         }
         $registry = $this->registry();
+        $isCurrentReturn = fn (): bool => $held !== null && $this->hasPeerParticipation()
+            && $this->isCurrentPeerSession($held) && !$held->announcedLeave && $held->announcedLeaves === $leaveCount;
+        if ($restoringLeave && !$isCurrentReturn()) {
+            return;
+        }
         if ($registry === null) {
-            if ($replacingWriter) {
-                $this->handOverPeerState($link, $remote, $held, full: false);
-            } elseif ($held !== null && !$this->sourceInterestTopic->serves($held)) {
-                $this->startSourceInterestTopic($held);
+            $duties = [];
+            if ($restoringLeave && $held !== null) {
+                $duties[] = $this->reconcileVoterSet(...);
+                $duties[] = fn () => $this->queueSourceInterest($held, null, $leaveCount);
             }
+            $duties[] = function () use ($link, $remote, $held, $replacingWriter, $restoringLeave, $isCurrentReturn): void {
+                if ($replacingWriter) {
+                    $this->handOverPeerState($link, $remote, $held, full: false, canContinue: $restoringLeave ? $isCurrentReturn : null);
+                } elseif ($held !== null && !$this->sourceInterestTopic->serves($held)) {
+                    $this->startSourceInterestTopic($held);
+                }
+            };
+            $this->runMembershipDuties(fn (): bool => !$restoringLeave || $isCurrentReturn(), $duties, $restoringLeave);
             return;
         }
 
         $now = microtime(true);
         $changed = $registry->merge($remote, true, $now, $held?->remoteStart ?? $link->remoteStart());
         $this->clearHandshakeRefusal($remote->nodeId);
+        $placementDuties = $restoringLeave ? [] : null;
         if ($held !== null) {
-            // Before the online row is remembered below: a statement replaces the row, and a replaced row ends the join.
-            $this->alignPlacementStatement($held);
+            $this->alignPlacementStatement($held, $placementDuties);
         }
-        // Once accepted, membership and numbered placement belong to the live session across a writer cut.
-        $online = $held === null ? null : $this->onlineNodeById($registry, $remote->nodeId);
+        // A return belongs to the session and its accepted row even when the writer that restored them is cut.
+        $online = $held === null ? null : $registry->node($remote->nodeId);
+        $online = $online?->online === true ? $online : null;
         $canCompleteJoin = fn (): bool => $held === null || ($this->isCurrentMembershipObservation($held, $registry, $online)
-            && (!$restoringLeave || (!$held->announcedLeave && $held->announcedLeaves === $leaveCount)));
-        if ($restoringLeave && $held !== null) {
-            $copy = $this->connectionsCopies[$held] ?? null;
-            if ($copy?->fresh && $copy->picture instanceof ConnectionsPicture) {
-                Hilos::$cluster?->clientConnections()?->applySnapshot($held->nodeId, $copy->picture->acceptKeys);
-                if (!$canCompleteJoin()) {
-                    return;
-                }
+            && (!$restoringLeave || ($online?->start === $held->remoteStart && $isCurrentReturn())));
+        $duties = [];
+        if ($restoringLeave) {
+            $duties[] = $this->reconcileVoterSet(...);
+            if ($changed) {
+                $duties[] = fn () => $this->coordinator?->noteMembershipChanged();
             }
+        }
+        $duties = [...$duties, ...($placementDuties ?? [])];
+        if ($restoringLeave && $held !== null) {
+            $duties[] = fn () => $this->queueSourceInterest($held, null, $leaveCount);
+            $duties[] = function () use ($held): void {
+                $copy = $this->connectionsCopies[$held] ?? null;
+                if ($copy?->fresh && $copy->picture instanceof ConnectionsPicture) {
+                    Hilos::$cluster?->clientConnections()?->applySnapshot($held->nodeId, $copy->picture->acceptKeys);
+                }
+            };
         }
         if ($changed) {
-            $this->coordinator?->noteMembershipChanged();
-            if (!$canCompleteJoin()) {
-                return;
-            }
-            $this->reconcilePeerDial(ClusterNode::fromIdentity($remote, true, $now));
-            if (!$canCompleteJoin()) {
-                return;
-            }
-        }
-
-        // A leader below the welcome term steps down before replaying stop duties (HIL-2368).
-        if ($adoptKnownTerm) {
-            $this->coordinator?->noteTermSeen($link->remoteKnownTerm(), $remote->nodeId);
-        }
-
-        if (!$canCompleteJoin()) {
-            return;
-        }
-
-        if ($restoringLeave && $held !== null) {
-            $copy = $this->rtClaimsCopies[$held] ?? null;
-            if ($copy?->fresh) {
-                $this->applyRtClaimsObservation($held, $copy);
-                if (!$canCompleteJoin()) {
-                    return;
-                }
-            }
-            $this->restoreRtClaimRefusalOrders($held);
-            if (!$canCompleteJoin()) {
-                return;
-            }
-        }
-
-        if ($held !== null) {
-            $this->startPlacementSubscriptions($held);
-            if (!$canCompleteJoin()) {
-                return;
-            }
-        }
-
-        if ($changed) {
-            Logger::info("Peer joined: {$remote->nodeId} role={$remote->role->value}");
-            $this->notifyJoined($remote, $now);
-        }
-
-        if ($held !== null && $this->hostedStopPlacement !== null && $canCompleteJoin()) {
             if (!$restoringLeave) {
-                $this->hostedStopPlacement->replayHostedStops($held, $this->hostedRefusalStopRoute($held));
-            } elseif (($picture = $this->freshPlacementTopicPicture($held, PeerTopicName::HostedAgents)) instanceof HostedAgentsPicture) {
-                $this->runPlacementDuty(fn () => $this->hostedStopPlacement->observeHostedAgents($held, $picture, null, restored: true));
+                $duties[] = fn () => $this->coordinator?->noteMembershipChanged();
+            }
+            $duties[] = fn () => $this->reconcilePeerDial(ClusterNode::fromIdentity($remote, true, $now));
+        }
+
+        $handover = [];
+        $returnGuard = $restoringLeave ? $canCompleteJoin : null;
+        if ($restoringLeave && $held !== null) {
+            $handover[] = function () use ($held): void {
+                $copy = $this->rtClaimsCopies[$held] ?? null;
+                if ($copy?->fresh) {
+                    $this->applyRtClaimsObservation($held, $copy);
+                }
+            };
+            $handover[] = fn () => $this->restoreRtClaimRefusalOrders($held);
+        }
+        if ($held !== null) {
+            $handover[] = fn () => $this->startPlacementSubscriptions($held, $returnGuard);
+        }
+        if ($changed) {
+            $handover[] = static fn () => Logger::info("Peer joined: {$remote->nodeId} role={$remote->role->value}");
+            $handover[] = fn () => $this->notifyJoined($remote, $now);
+        }
+        if ($held !== null && $this->hostedStopPlacement !== null) {
+            $handover[] = function () use ($held, $restoringLeave, $canCompleteJoin): void {
+                if (!$restoringLeave) {
+                    $this->hostedStopPlacement->replayHostedStops($held, $this->hostedRefusalStopRoute($held));
+                    return;
+                }
+                $this->runPlacementDuty(function () use ($held, $canCompleteJoin): void {
+                    if ($canCompleteJoin()
+                        && ($picture = $this->freshPlacementTopicPicture($held, PeerTopicName::HostedAgents)) instanceof HostedAgentsPicture) {
+                        $this->hostedStopPlacement->observeHostedAgents($held, $picture, null, restored: true);
+                    }
+                });
+            };
+        }
+        $handover[] = fn () => $this->handOverPeerState($link, $remote, $held, full: true, canContinue: $returnGuard);
+        if ($restoringLeave) {
+            $this->runMembershipDuties($canCompleteJoin, [...$duties, ...$handover], finishAfterFailure: true);
+        } else {
+            $this->runMembershipDuties($canCompleteJoin, $duties, finishAfterFailure: false);
+            $this->runMembershipDuties(
+                fn (): bool => $this->hasPeerParticipation() && $canCompleteJoin(),
+                $handover,
+                finishAfterFailure: false,
+            );
+        }
+    }
+
+    /**
+     * @param Closure(): bool $isCurrent Whether the session still owns the transition
+     * @param list<Closure(): void> $duties Observers and local work, in delivery order
+     * @param bool $finishAfterFailure Whether current independent duties are owed after an ordinary failure
+     * @throws Throwable The first ordinary failure or the fatal entropy refusal
+     */
+    private function runMembershipDuties(Closure $isCurrent, array $duties, bool $finishAfterFailure): void
+    {
+        $failure = null;
+        foreach ($duties as $duty) {
+            if (!$isCurrent()) {
+                break;
+            }
+            try {
+                $duty();
+            } catch (RandomException $fatal) {
+                throw $fatal;
+            } catch (Throwable $raised) {
+                if (!$finishAfterFailure) {
+                    throw $raised;
+                }
+                $failure ??= $raised;
             }
         }
-        if ($canCompleteJoin()) {
-            $this->handOverPeerState($link, $remote, $held, full: true);
+        if ($failure !== null) {
+            throw $failure;
         }
     }
 
@@ -2430,12 +2603,14 @@ final class PeerServer extends AbstractTlsServer implements
      * @param NodeIdentity $remote Certified peer identity
      * @param ?PeerNodeSession $held Exact generation, or null for a direct handshake callback
      * @param bool $full Whether registration and placement preceded the transfers
+     * @param ?Closure(): bool $canContinue Guard of the exact membership return, when applicable
      * @throws PeerTransportException When the protected mode snapshot is invalid
      * @throws EnvException When the leadership or timeout configuration is invalid
      */
-    private function handOverPeerState(PeerLink $link, NodeIdentity $remote, ?PeerNodeSession $held, bool $full): void
-    {
-        $isCurrent = fn (): bool => $held === null || $this->isCurrentPeerSession($held, $link);
+    private function handOverPeerState(
+        PeerLink $link, NodeIdentity $remote, ?PeerNodeSession $held, bool $full, ?Closure $canContinue = null,
+    ): void {
+        $isCurrent = fn (): bool => ($held === null || $this->isCurrentPeerSession($held, $link)) && ($canContinue === null || $canContinue());
         if (!$isCurrent()) {
             return;
         }
@@ -2449,7 +2624,7 @@ final class PeerServer extends AbstractTlsServer implements
             $this->startSourceInterestTopic($held);
             if (!$isCurrent()) {
                 // A replacement may have completed activation while the same snapshot was being admitted.
-                if (!$held->owesDbReRead()) {
+                if (!$held->owesDbReRead() && ($canContinue === null || $canContinue())) {
                     $this->startSourceInterestQuery($held);
                 }
                 return;
@@ -2618,6 +2793,10 @@ final class PeerServer extends AbstractTlsServer implements
      */
     public function registerCandidate(PeerLink $link, NodeIdentity $remote): void
     {
+        if (!$this->hasPeerParticipation()) {
+            throw new PeerTransportException('Peer activation has stopped');
+        }
+
         if ($this->peerOwnersRetired) {
             throw new PeerTransportException('Cannot register a candidate after peer shutdown');
         }
@@ -2823,6 +3002,7 @@ final class PeerServer extends AbstractTlsServer implements
      * @param PeerNodeSession $held Session whose freeze snapshot has a position
      * @throws HilosException When a link, RT recovery or membership observer fails
      * @throws RandomException When a peer callback encounters an entropy refusal
+     * @throws Throwable The original observer failure from an accepted return after an announced leave
      */
     private function finishWorkingActivation(PeerLink $link, NodeIdentity $remote, PeerNodeSession $held): void
     {
@@ -2830,14 +3010,30 @@ final class PeerServer extends AbstractTlsServer implements
         // The first-hand Membership publication precedes the working-link callbacks.
         $this->membershipTopic->recordFirstHand($held, $entry);
         if ($this->isCurrentPeerSession($held, $link)) {
+            $restoringLeave = $held->announcedLeave;
+            $leaveCount = $held->announcedLeaves;
             try {
-                $held->duringWorkingActivation(fn () => $this->handOverWorkingLink($link, $remote, $held, $entry), $this->dialLoop !== null);
-                if ($this->isCurrentPeerSession($held, $link)) {
-                    Hilos::$cluster?->nodeDrainControl()?->sourceChanged($held->nodeId);
-                }
+                $this->runMembershipDuties(
+                    fn (): bool => $this->isCurrentPeerSession($held, $link) && $held->announcedLeaves === $leaveCount,
+                    [
+                        fn () => $held->duringWorkingActivation(
+                            fn () => $this->handOverWorkingLink($link, $remote, $held, $entry),
+                            $this->dialLoop !== null,
+                        ),
+                        function () use ($held): void {
+                            if ($this->hasPeerParticipation() && !$held->announcedLeave) {
+                                Hilos::$cluster?->nodeDrainControl()?->sourceChanged($held->nodeId);
+                            }
+                        },
+                    ],
+                    finishAfterFailure: $restoringLeave,
+                );
             } catch (HilosException | RandomException $failure) {
                 throw $failure;
             } catch (Throwable $failure) {
+                if ($restoringLeave) {
+                    throw $failure;
+                }
                 throw new PeerTransportException("Could not finish the hand-over to {$held->nodeId}", previous: $failure);
             }
         }
@@ -2848,96 +3044,112 @@ final class PeerServer extends AbstractTlsServer implements
      * @param NodeIdentity $remote Certified remote identity
      * @param PeerNodeSession $held Exact session taking the working route
      * @param PeerNodeEntry $entry First-hand Membership observation before the hand-over
-     * @throws HilosException When a link, RT recovery or membership observer fails
-     * @throws RandomException When a peer callback encounters an entropy refusal
+     * @throws Throwable The first ordinary failure or the first entropy refusal
      */
     private function handOverWorkingLink(PeerLink $link, NodeIdentity $remote, PeerNodeSession $held, PeerNodeEntry $entry): void
     {
         $old = $this->activeLinkToNode($remote->nodeId);
+        // A writer that takes the session after the node announced its leave brings the node back on it.
+        $restoringLeave = $held->announcedLeave;
+        $leaveCount = $held->announcedLeaves;
+        if (($this->candidateLinks[$remote->nodeId] ?? null) === $link) {
+            unset($this->candidateLinks[$remote->nodeId]);
+        }
+        $this->installWorkingLink($remote->nodeId, $link);
+        $dial = $this->dialForLink($link);
+        if ($dial !== null) {
+            $dial->linkActivated = true;
+        }
+
         $failure = null;
         try {
-            // A writer that takes the session after the node announced its leave brings the node back on it.
-            $restoringLeave = $held->announcedLeave;
-            if (($this->candidateLinks[$remote->nodeId] ?? null) === $link) {
-                unset($this->candidateLinks[$remote->nodeId]);
-            }
-            $this->installWorkingLink($remote->nodeId, $link);
-            $dial = $this->dialForLink($link);
-            if ($dial !== null) {
-                $dial->linkActivated = true;
-            }
-            // The dialer switches on the decision and closes the old link. The acceptor keeps its old writer
-            // until it closes or the candidate delivers ordinary input. Neither close is a departure.
-            try {
-                $old?->markReplaced(close: $link->isDialer());
-            } catch (Throwable $raised) {
+            $this->reconcileVoterSet();
+        } catch (Throwable $raised) {
+            $failure = $raised;
+        }
+        $reconciliationFailed = $failure !== null;
+        try {
+            // Both writers belong to one session. Retiring the old writer does not depart the node.
+            $old?->markReplaced(close: $link->isDialer());
+        } catch (Throwable $raised) {
+            if ($failure === null || ($raised instanceof RandomException && !$failure instanceof RandomException)) {
                 $failure = $raised;
             }
-            if (!$this->isCurrentPeerSession($held, $link)) {
-                return;
-            }
-            if (isset($this->connectionsTopicStarts[$held])) {
-                $this->startConnectionsTopic($held, $link);
-                if (!$this->isCurrentPeerSession($held, $link)) {
-                    return;
-                }
-            } elseif (($copy = $this->connectionsCopies[$held] ?? null) !== null) {
-                $this->queueConnectionsOrders($held, $copy, retry: true);
-            }
-            $this->wakeNodeDials($remote->nodeId);
-            $this->protectedMode?->onFreezeSessionReady($held);
-            if (!$this->isCurrentPeerSession($held, $link)) {
-                return;
-            }
-            if ($old !== null) {
-                $this->reconcilePeerDial(ClusterNode::fromIdentity($remote, true, microtime(true)));
-                if (!$this->isCurrentPeerSession($held, $link)) {
-                    return;
-                }
-            }
-            $this->uploadMemory?->onPeerChanged();
-            $this->startRtClaimsTopic($held);
-            if (!$this->isCurrentPeerSession($held, $link)) {
-                return;
-            }
-            $this->startRtClaimRefusalsTopic($held);
-            if (!$this->isCurrentPeerSession($held, $link)) {
-                return;
-            }
-            if ($old === null) {
-                $this->completeHandshake($link, $remote, $held, restoringLeave: $restoringLeave);
-                return;
-            }
-
-            Logger::info("Replaced duplicate peer link to {$remote->nodeId}");
-            // An online row can belong to an earlier generation. The first full hand-over belongs to this session.
-            if ($held->owesDbReRead() || $restoringLeave) {
-                $this->completeHandshake(
-                    $link,
-                    $remote,
-                    $held,
-                    adoptKnownTerm: $held->owesDbReRead(),
-                    replacingWriter: true,
-                    restoringLeave: $restoringLeave,
-                );
-                return;
-            }
-
-            $registry = $this->registry();
-            if ($registry !== null && $this->onlineNodeById($registry, $remote->nodeId) === null) {
-                $this->completeHandshake($link, $remote, $held, adoptKnownTerm: false, replacingWriter: true);
-                return;
-            }
-            $this->mergeEntry($held, $entry, $link);
-            if ($registry !== null && $this->isCurrentPeerSession($held)) {
-                $this->startPlacementSubscriptions($held);
-            }
-            $this->handOverPeerState($link, $remote, $held, full: false);
-        } finally {
-            if ($failure !== null) {
-                throw $failure;
-            }
         }
+        if ($failure instanceof RandomException || ($reconciliationFailed && !$restoringLeave)) {
+            throw $failure;
+        }
+
+        $duties = [
+            $this->refreshMembershipLeadership(...),
+            function () use ($held, $link): void {
+                if (isset($this->connectionsTopicStarts[$held])) {
+                    $this->startConnectionsTopic($held, $link);
+                } elseif (($copy = $this->connectionsCopies[$held] ?? null) !== null) {
+                    $this->queueConnectionsOrders($held, $copy, retry: true);
+                }
+            },
+            fn () => $this->wakeNodeDials($remote->nodeId),
+            fn () => $this->protectedMode?->onFreezeSessionReady($held),
+        ];
+        if ($old !== null) {
+            $duties[] = fn () => $this->reconcilePeerDial(ClusterNode::fromIdentity($remote, true, microtime(true)));
+        }
+        $duties[] = fn () => $this->uploadMemory?->onPeerChanged();
+        $duties[] = fn () => $this->startRtClaimsTopic($held);
+        $duties[] = fn () => $this->startRtClaimRefusalsTopic($held);
+        $duties[] = fn () => $this->finishWorkingLinkRegistration($link, $remote, $held, $entry, $old !== null, $restoringLeave);
+        try {
+            $this->runMembershipDuties(
+                fn (): bool => $this->hasPeerParticipation()
+                    && $this->isCurrentPeerSession($held, $link) && $held->announcedLeaves === $leaveCount,
+                $duties,
+                finishAfterFailure: $restoringLeave,
+            );
+        } catch (RandomException $fatal) {
+            throw $fatal;
+        } catch (Throwable $raised) {
+            $failure ??= $raised;
+        }
+        if ($failure !== null) {
+            throw $failure;
+        }
+    }
+
+    /**
+     * @param PeerLink $link Installed writer completing registration
+     * @param NodeIdentity $remote Certified remote identity
+     * @param PeerNodeSession $held Exact session taking the working route
+     * @param PeerNodeEntry $entry First-hand Membership observation
+     * @param bool $replacingWriter Whether the previous writer was still active
+     * @param bool $restoringLeave Whether this writer returns the session from an announced leave
+     * @throws Throwable When the current session's registration or writer hand-over fails
+     */
+    private function finishWorkingLinkRegistration(
+        PeerLink $link, NodeIdentity $remote, PeerNodeSession $held, PeerNodeEntry $entry, bool $replacingWriter, bool $restoringLeave,
+    ): void {
+        if (!$replacingWriter) {
+            $this->completeHandshake($link, $remote, $held, restoringLeave: $restoringLeave);
+            return;
+        }
+
+        Logger::info("Replaced duplicate peer link to {$remote->nodeId}");
+        // An online row can belong to an earlier generation. The first full hand-over belongs to this session.
+        if ($held->owesDbReRead() || $restoringLeave) {
+            $this->completeHandshake($link, $remote, $held, replacingWriter: true, restoringLeave: $restoringLeave);
+            return;
+        }
+
+        $registry = $this->registry();
+        if ($registry !== null && $this->onlineNodeById($registry, $remote->nodeId) === null) {
+            $this->completeHandshake($link, $remote, $held, replacingWriter: true);
+            return;
+        }
+        $this->mergeEntry($held, $entry, $link);
+        if ($registry !== null && $this->isCurrentPeerSession($held)) {
+            $this->startPlacementSubscriptions($held);
+        }
+        $this->handOverPeerState($link, $remote, $held, full: false);
     }
 
     /**
@@ -3023,12 +3235,15 @@ final class PeerServer extends AbstractTlsServer implements
      * @param string $start Certified remote start
      * @param PeerSessionPlan $plan Revalidated handshake agreement
      * @return bool Whether this link acquired the writer
-     * @throws PeerTransportException If a reported position exceeds the handed prefix
+     * @throws PeerTransportException If a resume exceeds the handed prefix or changes the voter's file
      * @throws InvalidArgumentException If a buffered position cannot form a numbered envelope
      */
     private function applySession(PeerLink $link, string $nodeId, string $start, PeerSessionPlan $plan): bool
     {
         $held = $this->sessions[$nodeId] ?? null;
+        if ($plan->resume && $held->handshakeVoting?->fileId !== $link->remoteVoting()?->fileId) {
+            throw new PeerTransportException('Peer resume changed the voter file identity');
+        }
         $this->hostedStopPlacement?->noteHostedHolderChange($nodeId);
         if ($plan->resume) {
             $previouslyWritten = $held->session->writtenThrough();
@@ -3716,13 +3931,14 @@ final class PeerServer extends AbstractTlsServer implements
     /**
      * A cut writer does not undo the session's membership or prevent its first snapshot from taking a position.
      * @param PeerNodeSession $held Session whose membership and welcome term have been accepted
+     * @param ?Closure(): bool $canContinue Guard of the exact membership return, when applicable
      * @throws PeerTransportException When starting an exact subscription fails
      * @throws RandomException When session cleanup cannot obtain entropy
      */
-    private function startPlacementSubscriptions(PeerNodeSession $held): void
+    private function startPlacementSubscriptions(PeerNodeSession $held, ?Closure $canContinue = null): void
     {
         foreach ([PeerTopicName::HostedAgents, PeerTopicName::PlacementView] as $topic) {
-            if (!$this->isCurrentPeerSession($held)) {
+            if (!$this->isCurrentPeerSession($held) || ($canContinue !== null && !$canContinue())) {
                 return;
             }
             try {
@@ -3816,6 +4032,7 @@ final class PeerServer extends AbstractTlsServer implements
      * @param PeerTopicSnapshotDTO $frame Complete picture at the start of this session
      * @throws HilosException When applying a peer fact or publishing membership fails
      * @throws RandomException When a membership recipient's session end encounters an entropy refusal
+     * @throws NativeInvalidArgumentException When the observed voter facts cannot form a snapshot
      */
     public function onTopicSnapshotReceived(PeerLink|PeerNodeSession $source, PeerTopicSnapshotDTO $frame): void
     {
@@ -3827,6 +4044,7 @@ final class PeerServer extends AbstractTlsServer implements
      * @param PeerTopicChangeDTO $frame One change at the topic's next version
      * @throws HilosException When applying a peer fact or publishing membership fails
      * @throws RandomException When a membership recipient's session end encounters an entropy refusal
+     * @throws NativeInvalidArgumentException When the observed voter facts cannot form a snapshot
      */
     public function onTopicChangeReceived(PeerLink|PeerNodeSession $source, PeerTopicChangeDTO $frame): void
     {
@@ -3842,7 +4060,8 @@ final class PeerServer extends AbstractTlsServer implements
     private function dispatchTopicPublication(PeerLink|PeerNodeSession $source, PeerTopicSnapshotDTO|PeerTopicChangeDTO $frame): void
     {
         $held = $source instanceof PeerNodeSession ? $source : $source->nodeSession();
-        if ($held === null || ($source instanceof PeerLink && $source->remoteIdentity()?->nodeId !== $held->nodeId)) {
+        if ($held === null || ($source instanceof PeerLink && ($source->remoteIdentity()?->nodeId !== $held->nodeId
+            || ($frame->topic === PeerTopicName::Membership && !$this->isCurrentPeerSession($held, $source))))) {
             return;
         }
 
@@ -3873,14 +4092,19 @@ final class PeerServer extends AbstractTlsServer implements
     private function acceptMembershipSnapshot(PeerNodeSession $held, PeerTopicSnapshotDTO $frame): void
     {
         $copy = $this->membershipTopic->copyFor($held);
-        if ($copy === null) {
+        if ($copy === null || !$copy->acceptsMembershipSnapshot($held, $frame->version)) {
             return;
         }
-        $revokedTerm = $this->placementReleaseTerm($held, $frame);
-        $copy->applySnapshot($held, $frame);
-        $this->refreshMembershipLeadership();
         /** @var MembershipPicture $picture */
         $picture = $frame->picture;
+        $this->requirePeerVoting($held, $picture->voting);
+        $revokedTerm = $this->placementReleaseTerm($held, $frame);
+        $copy->applySnapshot($held, $frame);
+        $this->reconcileVoterSet();
+        if (!$this->isCurrentPeerSession($held) || !$this->hasPeerParticipation()) {
+            return;
+        }
+        $this->refreshMembershipLeadership();
         foreach ($picture->nodes as $entry) {
             $this->acceptMembershipEntry($held, $entry);
         }
@@ -3899,25 +4123,91 @@ final class PeerServer extends AbstractTlsServer implements
     private function acceptMembershipChange(PeerNodeSession $held, PeerTopicChangeDTO $frame): void
     {
         $copy = $this->membershipTopic->copyFor($held);
-        if ($copy === null || !$copy->fresh) {
+        if ($copy === null) {
             return;
         }
+        if ($copy->isFreshFor($held) && $frame->version === $copy->version + 1
+            && $frame->change instanceof MembershipChange && $frame->change->value instanceof MembershipVoting) {
+            $this->requirePeerVoting($held, $frame->change->value);
+        }
         $revokedTerm = $this->placementReleaseTerm($held, $frame);
+        $wasFresh = $copy->isFreshFor($held);
+        $hadGap = $copy->hasMembershipGapFor($held);
         $change = $copy->applyChange($held, $frame);
         $value = $change instanceof MembershipChange ? $change->value : null;
-        $this->alignPlacementStatement($held);
-        if (!$copy->fresh) {
-            $this->forgetRtClaimRefusalVersion($held);
+        if (!$hadGap && $copy->hasMembershipGapFor($held)) {
+            if ($wasFresh) {
+                $this->withdrawStaleMembership($held, $copy);
+            } else {
+                $this->reconcileVoterSet();
+            }
+            return;
         }
-        if ($value !== null || !$copy->fresh) {
+        if ($value instanceof MembershipVoting) {
+            $this->reconcileVoterSet();
+            if (!$this->isCurrentPeerSession($held) || !$this->hasPeerParticipation()) {
+                return;
+            }
+        }
+        if (!$wasFresh) {
+            return;
+        }
+        if ($value instanceof MembershipLeaving) {
+            $this->onNodeLeaving($held, $value->successor);
+            return;
+        }
+        $this->alignPlacementStatement($held);
+        if ($value !== null) {
             $this->refreshMembershipLeadership();
         }
         if ($value instanceof PeerNodeEntry) {
             $this->acceptMembershipEntry($held, $value);
         } elseif ($value instanceof MembershipLeadershipClaim) {
             $this->applyPlacementClaim($held, $value, $revokedTerm);
-        } elseif ($value instanceof MembershipLeaving) {
-            $this->onNodeLeaving($held, $value->successor);
+        }
+    }
+
+    /**
+     * Withdraws the stale registry facts before quorum observers see the gap.
+     *
+     * @param PeerNodeSession $held Session whose previously fresh picture missed a version
+     * @param PeerTopicCopy $copy Stale copy waiting for a covering snapshot
+     * @throws Throwable The first ordinary failure or the fatal entropy refusal
+     */
+    private function withdrawStaleMembership(PeerNodeSession $held, PeerTopicCopy $copy): void
+    {
+        $placementDuties = [];
+        $this->alignPlacementStatement($held, $placementDuties);
+        $version = $copy->version;
+        $leaveCount = $held->announcedLeaves;
+        $announcedLeave = $held->announcedLeave;
+        $this->runMembershipDuties(
+            fn (): bool => $this->isCurrentPeerSession($held) && $this->hasPeerParticipation()
+                && $held->announcedLeaves === $leaveCount && $held->announcedLeave === $announcedLeave
+                && $copy->hasMembershipGapFor($held) && $copy->version === $version,
+            [
+                $this->reconcileVoterSet(...),
+                ...$placementDuties,
+                fn () => $this->forgetRtClaimRefusalVersion($held),
+                $this->refreshMembershipLeadership(...),
+            ],
+            finishAfterFailure: true,
+        );
+    }
+
+    /**
+     * @param PeerNodeSession $held Current generation whose role and file were named in the handshake
+     * @param ?MembershipVoting $voting Voting fact at the accepted membership version
+     * @throws PeerTransportException When the fact disagrees with the source role or file identity
+     */
+    private function requirePeerVoting(PeerNodeSession $held, ?MembershipVoting $voting): void
+    {
+        $role = $held->identity?->role;
+        if ($role !== null) {
+            MembershipVoting::requireRole($role, $voting);
+        }
+        if ($held->handshakeVoting !== null && $held->handshakeVoting->fileId !== $voting?->fileId) {
+            throw new PeerTransportException('Membership voting file differs from the accepted handshake');
         }
     }
 
@@ -4085,8 +4375,9 @@ final class PeerServer extends AbstractTlsServer implements
      * control hears of its change.
      *
      * @param PeerNodeSession $held Session of the node; one that is no longer current changes nothing
+     * @param ?list<Closure(): void> $deferred Collected effects when the vote must be reconciled before they run
      */
-    private function alignPlacementStatement(PeerNodeSession $held): void
+    private function alignPlacementStatement(PeerNodeSession $held, ?array &$deferred = null): void
     {
         $registry = $this->registry();
         if ($registry === null || !$this->isCurrentPeerSession($held)) {
@@ -4100,13 +4391,20 @@ final class PeerServer extends AbstractTlsServer implements
         $changed = $stated === null
             ? $registry->withdrawPlacementStatement($held->nodeId)
             : $registry->notePlacementMode($held->nodeId, $stated->mode, $stated->revision, microtime(true));
-        if ($changed) {
-            $this->notifyRecordChanged($registry, $held->nodeId);
-            $this->wakePlacementOnceOpen($held->nodeId, $before);
-            Hilos::$cluster?->nodeDrainControl()?->sourceChanged($held->nodeId);
-        }
+        $duties = $changed ? [
+            fn () => $this->notifyRecordChanged($registry, $held->nodeId),
+            fn () => $this->wakePlacementOnceOpen($held->nodeId, $before),
+            static fn () => Hilos::$cluster?->nodeDrainControl()?->sourceChanged($held->nodeId),
+        ] : [];
         if ($entrance) {
-            Hilos::$cluster?->nodeDrainControl()?->browserEntranceChanged($held->nodeId);
+            $duties[] = static fn () => Hilos::$cluster?->nodeDrainControl()?->browserEntranceChanged($held->nodeId);
+        }
+        if ($deferred !== null) {
+            $deferred = [...$deferred, ...$duties];
+            return;
+        }
+        foreach ($duties as $duty) {
+            $duty();
         }
     }
 
@@ -4143,7 +4441,9 @@ final class PeerServer extends AbstractTlsServer implements
      */
     private function isCurrentMembershipObservation(PeerNodeSession $held, ClusterRegistry $registry, ?ClusterNode $online): bool
     {
-        return $this->isCurrentPeerSession($held) && $this->onlineNodeById($registry, $held->nodeId) === $online;
+        $record = $registry->node($held->nodeId);
+
+        return $this->isCurrentPeerSession($held) && ($record?->online === true ? $record : null) === $online;
     }
 
     /**
@@ -4159,24 +4459,69 @@ final class PeerServer extends AbstractTlsServer implements
         if ($frame->topic !== PeerTopicName::Membership || !$this->isCurrentPeerSession($held)) {
             return PeerSendAdmission::Refused;
         }
+        $value = $frame instanceof PeerTopicChangeDTO && $frame->change instanceof MembershipChange ? $frame->change->value : null;
+        $picture = $frame instanceof PeerTopicSnapshotDTO && $frame->picture instanceof MembershipPicture ? $frame->picture : null;
+        $claim = $value instanceof MembershipLeadershipClaim ? $value : $picture?->leadership;
+        $leaving = $value instanceof MembershipLeaving ? $value : $picture?->leaving;
+        $mayAdmit = match (true) {
+            $leaving?->successor !== null => $this->hasConsensusParticipation(...),
+            $claim?->leads === true => $this->hasPeerParticipation(...),
+            default => null,
+        };
+        if ($mayAdmit !== null && !$mayAdmit()) {
+            return PeerSendAdmission::Refused;
+        }
+
         $assigned = null;
-        if ($frame instanceof PeerTopicChangeDTO && $frame->change instanceof MembershipChange
-            && $frame->change->value instanceof MembershipLeaving) {
+        if ($value instanceof MembershipLeaving) {
             $held->leavingPosition = 0;
             $assigned = static function (PeerSession $session, int $position) use ($held): void {
                 $held->leavingPosition = $position;
             };
         }
+        $turn = PeerPackedFrame::pack($this, $held, $frame, $json, null);
+        if ($turn === null) {
+            return PeerSendAdmission::Refused;
+        }
+        $write = fn (): PeerSendAdmission => $this->admitMembershipPublication($held, $frame, $turn, $claim, $assigned, $mayAdmit);
         if ($frame instanceof PeerTopicChangeDTO && (isset($this->freezeBootstrap[$held]) || $held->hasPendingBootstrapMembership())) {
-            $turn = PeerPackedFrame::pack($this, $held, $frame, $json, null);
+            $held->writeBootstrapMembership($write);
+            return PeerSendAdmission::Accepted;
+        }
+        $admission = $write();
+        return $admission === PeerSendAdmission::Accepted && !$this->isCurrentPeerSession($held) ? PeerSendAdmission::Refused : $admission;
+    }
+
+    /**
+     * @param PeerNodeSession $held Exact generation receiving this membership version
+     * @param PeerTopicSnapshotDTO|PeerTopicChangeDTO $frame Original publication
+     * @param PeerPackedFrame $turn Payload prepared when the publication was offered
+     * @param ?MembershipLeadershipClaim $claim Leadership included in the publication
+     * @param ?Closure(PeerSession, int): void $assigned Receives the position of a leaving notice
+     * @param ?Closure(): bool $mayAdmit Guard for an authoritative publication
+     * @return PeerSendAdmission Disposition in the recipient's resend window
+     * @throws RandomException When admission or writer cleanup cannot obtain entropy
+     */
+    private function admitMembershipPublication(
+        PeerNodeSession $held, PeerTopicSnapshotDTO|PeerTopicChangeDTO $frame, PeerPackedFrame $turn,
+        ?MembershipLeadershipClaim $claim, ?Closure $assigned, ?Closure $mayAdmit,
+    ): PeerSendAdmission {
+        if (!$this->isCurrentPeerSession($held)) {
+            return PeerSendAdmission::Refused;
+        }
+        if ($claim?->leads === true && $this->coordinator !== null
+            && ($claim->term !== $this->coordinator->term() || !$this->coordinator->amLeader())) {
+            // The recipient already owes this version. Replace only the unnumbered claim, keeping the replay prefix intact.
+            $withdrawn = new MembershipChange(new MembershipLeadershipClaim($claim->term, false));
+            $frame = $frame instanceof PeerTopicSnapshotDTO
+                ? new PeerTopicSnapshotDTO($frame->topic, $frame->version, $frame->picture->withChange($withdrawn))
+                : new PeerTopicChangeDTO($frame->topic, $frame->version, $withdrawn);
+            $turn = PeerPackedFrame::pack($this, $held, $frame, $frame->toJson(), null);
             if ($turn === null) {
                 return PeerSendAdmission::Refused;
             }
-            $held->writeBootstrapMembership(fn () => $this->membershipWrite($held, $turn, $assigned, null));
-            return PeerSendAdmission::Accepted;
         }
-        $admission = $this->sendPackedToSession($held, $frame, $json, positionAssigned: $assigned);
-        return $admission === PeerSendAdmission::Accepted && !$this->isCurrentPeerSession($held) ? PeerSendAdmission::Refused : $admission;
+        return $this->membershipWrite($held, $turn, $assigned, $mayAdmit);
     }
 
     /**
@@ -4299,59 +4644,85 @@ final class PeerServer extends AbstractTlsServer implements
     }
 
     /**
-     * Routes a received request-vote to the consensus coordinator, if one runs.
-     *
-     * A no-op on a slave (no coordinator) or before the coordinator is built; the
-     * coordinator answers by sending a vote-reply back through this server's mesh.
-     *
      * @param PeerRequestVoteDTO $frame Received request-vote frame
-     * @throws EventLoopException When a live restart caller deadline cannot be armed or canceled
-     * @throws ClusterException When the local leadership claim cannot be published
-     * @throws RandomException When a membership recipient's session end encounters an entropy refusal
+     * @param PeerLink $link Direct writer presenting the candidate
+     * @throws HilosException When the vote or resulting term cannot be applied
+     * @throws RandomException When a publication ends a session and entropy is unavailable
      */
-    public function onRequestVote(PeerRequestVoteDTO $frame): void
+    public function onRequestVote(PeerRequestVoteDTO $frame, PeerLink $link): void
     {
-        $this->coordinator?->onRequestVote($frame);
+        if ($this->isConsensusInput($link, $frame->candidateId)) {
+            $this->coordinator?->onRequestVote($frame, fn (): bool => $this->isConsensusInput($link, $frame->candidateId));
+        }
     }
 
     /**
-     * Routes a received vote-reply to the consensus coordinator, if one runs.
-     *
      * @param PeerVoteReplyDTO $frame Received vote-reply frame
-     * @throws HilosException Whatever the project's own leadership duties raise when this node wins a term
-     * @throws RandomException When a membership recipient's session end encounters an entropy refusal
+     * @param PeerLink $link Direct writer presenting its own grant
+     * @throws HilosException When this node's leadership duties fail
+     * @throws RandomException When a publication ends a session and entropy is unavailable
      */
-    public function onVoteReply(PeerVoteReplyDTO $frame): void
+    public function onVoteReply(PeerVoteReplyDTO $frame, PeerLink $link): void
     {
-        $this->coordinator?->onVoteReply($frame);
+        if ($this->isConsensusInput($link, $frame->voterId)) {
+            $held = $link->nodeSession();
+            $this->coordinator?->onVoteReply($frame, fn (): bool => $this->consensusWriter($held) !== null);
+        }
     }
 
     /**
-     * Routes a received heartbeat to the consensus coordinator, if one runs.
-     *
-     * @param PeerHeartbeatDTO $frame Received heartbeat frame
-     * @param ?PeerNodeSession $source Exact session that carried the authenticated leader's heartbeat
-     * @throws EventLoopException When a live restart or tracked stop deadline cannot be armed or canceled
-     * @throws ClusterException When the local leadership claim cannot be published
-     * @throws RandomException When a membership recipient's session end encounters an entropy refusal
-     * @throws InvalidFormatException When a tracked stop completion address is invalid
+     * @param PeerLink $link Writer delivering the frame
+     * @param string $nodeId Claimed sender of the consensus frame
+     * @return bool Whether the frame belongs to the accepted direct master
      */
-    public function onHeartbeat(PeerHeartbeatDTO $frame, ?PeerNodeSession $source = null): void
+    private function isConsensusInput(PeerLink $link, string $nodeId): bool
     {
+        $held = $link->nodeSession();
+        return $held?->nodeId === $nodeId && $held->identity?->role === NodeRole::Master
+            && $this->consensusWriter($held) === $link && $this->liveMasterFileId($nodeId) !== null;
+    }
+
+    /**
+     * @param PeerHeartbeatDTO $frame Received heartbeat frame
+     * @param PeerLink $link Exact writer carrying the leader's heartbeat
+     * @throws HilosException When leadership or its observer cannot be updated
+     * @throws RandomException When a publication ends a session and entropy is unavailable
+     */
+    public function onHeartbeat(PeerHeartbeatDTO $frame, PeerLink $link): void
+    {
+        if (!$this->isConsensusInput($link, $frame->leaderId)) {
+            return;
+        }
+        $source = $link->nodeSession();
         $previousLeader = $this->coordinator?->leaderId();
         $previousTerm = $this->coordinator?->term();
-        $this->coordinator?->onHeartbeat($frame);
-        if ($source?->nodeId === $frame->leaderId && $this->isCurrentPeerSession($source)) {
-            $this->hostedStopPlacement?->recognizeHostedPlacementLeader($source->nodeId, $frame->term);
-            if (($previousLeader !== $source->nodeId || $previousTerm !== $frame->term)
-                && $this->placement?->acceptsLeaderCommand($source->nodeId, $frame->term) === true) {
-                $this->discardEarlierRtClaimRefusalOrders($frame->term, $source->nodeId);
-            }
-            $pending = $this->pendingRtClaimRefusals[$source] ?? null;
-            if ($pending?->term === $frame->term && ($pending->applied !== $pending->version || $pending->orders !== [])) {
-                $this->applyPendingRtClaimRefusals($source, $pending, $pending->version, $pending->lastOrder);
-            }
+        $this->coordinator?->onHeartbeat($frame, fn (): bool => $this->isConsensusInput($link, $frame->leaderId));
+        $authority = $this->coordinator ?? $this->membershipLeadership ?? Hilos::$cluster?->leadership();
+        if (!$this->hasConsensusParticipation() || !$this->isConsensusInput($link, $frame->leaderId)
+            || !$authority instanceof LeadershipTerm || $authority->leaderId() !== $frame->leaderId || $authority->term() !== $frame->term) {
+            return;
         }
+        $this->hostedStopPlacement?->recognizeHostedPlacementLeader($source->nodeId, $frame->term);
+        if (($previousLeader !== $source->nodeId || $previousTerm !== $frame->term)
+            && $this->placement?->acceptsLeaderCommand($source->nodeId, $frame->term) === true) {
+            $this->discardEarlierRtClaimRefusalOrders($frame->term, $source->nodeId);
+        }
+        $pending = $this->pendingRtClaimRefusals[$source] ?? null;
+        if ($pending?->term === $frame->term && ($pending->applied !== $pending->version || $pending->orders !== [])) {
+            $this->applyPendingRtClaimRefusals($source, $pending, $pending->version, $pending->lastOrder);
+        }
+    }
+
+    /** @return bool Whether a local consensus failure or retirement has closed authoritative effects */
+    private function hasConsensusParticipation(): bool
+    {
+        return $this->hasPeerParticipation() && $this->coordinator?->voterSetReady() !== false;
+    }
+
+    /** @return bool Whether ordinary peer work is still available, including during initial assembly */
+    private function hasPeerParticipation(): bool
+    {
+        return !$this->peerOwnersRetired && $this->coordinator?->voterSetFailed() !== true;
     }
 
     /**
@@ -4380,34 +4751,74 @@ final class PeerServer extends AbstractTlsServer implements
      */
     private function onNodeLeaving(PeerNodeSession $held, ?string $successor): void
     {
+        if (!$this->isCurrentPeerSession($held) || $held->announcedLeave) {
+            return;
+        }
+        $leaderTerm = $this->coordinator?->leaderId() === $held->nodeId ? $this->coordinator->term() : null;
         $held->announcedLeave = true;
-        $held->announcedLeaves++;
+        $leaveCount = ++$held->announcedLeaves;
         $this->hostedStopPlacement?->noteHostedHolderChange($held->nodeId);
-        $this->nodeReaderMap->release($held->nodeId);
-        $this->discardRtClaimRefusalOrders($held);
-        Hilos::$cluster?->clientConnections()?->forgetNode($held->nodeId);
-        if ($this->rtClaimsCopies[$held]->fresh ?? false) {
-            Hilos::$cluster?->rtClaimSink()?->forgetRemoteRtClaims($held->nodeId);
-        }
         $registry = $this->registry();
-        if ($registry !== null) {
-            $leaving = $this->onlineNodeById($registry, $held->nodeId);
-            $now = microtime(true);
-            if ($leaving !== null && $registry->markOffline($held->nodeId, $now)) {
-                $this->coordinator?->noteMembershipChanged();
-                $identity = NodeIdentity::of($leaving->nodeId, $leaving->name, $leaving->role, $leaving->capabilities, $leaving->address);
-                $this->reconcilePeerDial(ClusterNode::fromIdentity($identity, false, $now));
-                $this->wakeNodeDials($held->nodeId);
-                $this->notifyLeft($identity, $now);
-                // Going offline dropped the node's browser entrance, and the alignment below finds nothing left to change.
-                Hilos::$cluster?->nodeDrainControl()?->browserEntranceChanged($held->nodeId);
-            }
-            // A node that leaves before its handshake completed is offline here already, and still holds its statement.
-            $this->alignPlacementStatement($held);
+        $isCurrentLeave = fn (): bool => $this->isCurrentPeerSession($held) && $held->announcedLeave && $held->announcedLeaves === $leaveCount;
+        if (!$isCurrentLeave()) {
+            return;
         }
+        $leaving = $registry?->node($held->nodeId);
+        $now = microtime(true);
+        $placementDuties = [];
+        $changed = $registry?->markOffline($held->nodeId, $now);
+        if ($changed !== true && $registry !== null) {
+            // A node still completing its handshake can be offline with a confirmed mode.
+            $this->alignPlacementStatement($held, $placementDuties);
+        }
+        $offline = $registry?->node($held->nodeId);
+        $ownsOfflineRow = fn (): bool => !$this->peerCleanup->terminal
+            && $held->announcedLeave && $held->announcedLeaves === $leaveCount
+            && ($this->sessions[$held->nodeId] ?? $held) === $held && $registry?->node($held->nodeId) === $offline;
+        $isCurrent = fn (): bool => $isCurrentLeave() && $ownsOfflineRow();
 
-        if ($successor === $this->localIdentity->nodeId && $this->isCurrentPeerSession($held)) {
-            $this->coordinator?->triggerDesignatedElection();
+        $notification = null;
+        $duties = [
+            $this->reconcileVoterSet(...),
+            $this->refreshMembershipLeadership(...),
+            fn () => $this->nodeReaderMap->release($held->nodeId),
+            fn () => $this->discardRtClaimRefusalOrders($held),
+            static fn () => Hilos::$cluster?->clientConnections()?->forgetNode($held->nodeId),
+            function () use ($held): void {
+                if ($this->rtClaimsCopies[$held]->fresh ?? false) {
+                    Hilos::$cluster?->rtClaimSink()?->forgetRemoteRtClaims($held->nodeId);
+                }
+            },
+        ];
+        if ($changed && $leaving !== null) {
+            $identity = NodeIdentity::of($leaving->nodeId, $leaving->name, $leaving->role, $leaving->capabilities, $leaving->address);
+            // Reconciliation can end this session before the notification gets its turn.
+            $held->pendingLeaveNotification = $notification = function () use ($ownsOfflineRow, $identity, $now): void {
+                $this->runMembershipDuties($ownsOfflineRow, [
+                    fn () => $this->notifyLeft($identity, $now),
+                    static fn () => Hilos::$cluster?->nodeDrainControl()?->browserEntranceChanged($identity->nodeId),
+                ], finishAfterFailure: true);
+            };
+            $duties[] = fn () => $this->coordinator?->noteMembershipChanged();
+            $duties[] = fn () => $this->reconcilePeerDial(ClusterNode::fromIdentity($identity, false, $now));
+            $duties[] = fn () => $this->wakeNodeDials($held->nodeId);
+        }
+        $placementDuties[] = function () use ($leaderTerm, $successor): void {
+            if ($leaderTerm !== null && $leaderTerm === $this->coordinator?->term()
+                && $successor === $this->localIdentity->nodeId && $this->hasConsensusParticipation()) {
+                $this->coordinator?->triggerDesignatedElection();
+            }
+        };
+        try {
+            $this->runMembershipDuties($ownsOfflineRow, [
+                fn () => $this->runMembershipDuties($isCurrent, $duties, finishAfterFailure: true),
+                fn () => $this->notifyAnnouncedDeparture($held),
+                fn () => $this->runMembershipDuties($isCurrent, $placementDuties, finishAfterFailure: true),
+            ], finishAfterFailure: true);
+        } finally {
+            if ($held->pendingLeaveNotification === $notification) {
+                $held->pendingLeaveNotification = null;
+            }
         }
     }
 
@@ -4751,7 +5162,7 @@ final class PeerServer extends AbstractTlsServer implements
     public function leadsCommandTerm(int $term): bool
     {
         $leadership = Hilos::$cluster?->leadership();
-        return !$this->preparingShutdown && $leadership instanceof LeadershipTerm && $leadership->amLeader()
+        return $this->hasConsensusParticipation() && !$this->preparingShutdown && $leadership instanceof LeadershipTerm && $leadership->amLeader()
             && $leadership->leaderId() === $this->localIdentity->nodeId && $leadership->term() === $term;
     }
 
@@ -4954,11 +5365,12 @@ final class PeerServer extends AbstractTlsServer implements
      * A seed is known by its name once a link has named it, and by its address from the start.
      *
      * @param string $nodeId Node to ask about
-     * @return bool True for the local node, a master with a vote and a seed
+     * @return bool True for this node, an initial voter or a seed
      */
     public function isStartupKnownNode(string $nodeId): bool
     {
-        if ($nodeId === $this->localIdentity->nodeId || $this->isVoter($nodeId)
+        $initialVoter = $this->coordinator?->isInitialVoter($nodeId) ?? in_array($nodeId, $this->initialVoters, true);
+        if ($nodeId === $this->localIdentity->nodeId || $initialVoter
             || array_any($this->seedDials, static fn (PeerDial $dial): bool => $dial->remoteNodeId === $nodeId)) {
             return true;
         }
@@ -4969,7 +5381,7 @@ final class PeerServer extends AbstractTlsServer implements
 
     /**
      * @param string $nodeId Node to ask about
-     * @return bool Whether the static master set names the node; false on a node that runs no consensus
+     * @return bool Whether the saved set names the live pair; false on a node that runs no consensus
      */
     public function isVoter(string $nodeId): bool
     {
@@ -4987,6 +5399,10 @@ final class PeerServer extends AbstractTlsServer implements
      */
     public function applyPlacementModeOrder(PeerPlacementModeDTO $order, Closure $onOutcome): void
     {
+        if (!$this->hasConsensusParticipation()) {
+            $onOutcome(new PeerRequestOutcome(DeliveryOutcome::Refused, DeliveryRefusalReason::NotLeader));
+            return;
+        }
         $before = $this->nodePlacementReading($this->localIdentity->nodeId);
         $outcome = $this->carryOutPlacementMode($order, $this->localIdentity->nodeId);
         try {
@@ -5130,6 +5546,10 @@ final class PeerServer extends AbstractTlsServer implements
      */
     private function runPeerAgentRestart(string $from, PeerAgentRestartDTO $frame, PeerRequestReply $reply, ?Closure $route): void
     {
+        if (!$this->hasConsensusParticipation()) {
+            $reply->refuse(DeliveryRefusalReason::NotLeader);
+            return;
+        }
         if ($frame->inPlace && $from !== $this->placement?->knownLeaderId()) {
             Logger::warning("Dropping in-place agent restart from non-leader node '{$from}'");
             $reply->refuse(DeliveryRefusalReason::NotLeader);
@@ -5792,6 +6212,11 @@ final class PeerServer extends AbstractTlsServer implements
             if ($held?->link() === $link) {
                 $this->onWorkingFreezeWriterLost($held);
                 $held->detachFrom($link);
+                try {
+                    $this->reconcileVoterSet();
+                } catch (Throwable $raised) {
+                    $failure ??= $raised;
+                }
                 if (!$this->preparingShutdown && !$this->peerOwnersRetired && $held->session->endReason() === null) {
                     try {
                         if ($held->announcedLeave) {
@@ -5958,6 +6383,7 @@ final class PeerServer extends AbstractTlsServer implements
                 $failure ??= $raised;
             }
         };
+        $notify($this->reconcileVoterSet(...));
         // The node's session is over, so its RT deltas stop arriving here and the copies this node
         // holds of its rows stop being current (HIL-711). Told outside the branch below on purpose:
         // that one is silent when the node was already marked offline by its own graceful leave, and
@@ -5966,7 +6392,7 @@ final class PeerServer extends AbstractTlsServer implements
         if ($ended->rtReplicaLossAt !== null || !isset($this->sessions[$ended->nodeId])) {
             $notify(static fn () => Hilos::$cluster?->rtSyncSink()?->noteNodeUnreachable($ended->nodeId, $now, $ended));
         }
-        if ($remote === null || $registry === null) {
+        if ($remote === null || $registry === null || isset($this->sessions[$ended->nodeId])) {
             if ($failure !== null) {
                 throw $failure;
             }
@@ -5979,21 +6405,37 @@ final class PeerServer extends AbstractTlsServer implements
             $notify(fn () => $this->notifyLeft($remote, $now));
             $notify(static fn () => Hilos::$cluster?->nodeDrainControl()?->browserEntranceChanged($remote->nodeId));
         } else {
+            $notify(fn () => $this->notifyAnnouncedDeparture($ended));
             // The session ended before its handshake completed, so the node was never online on it.
-            if ($registry->noteBrowserEntrance($remote->nodeId, null)) {
+            if (!isset($this->sessions[$ended->nodeId]) && $registry->noteBrowserEntrance($remote->nodeId, null)) {
                 $notify(static fn () => Hilos::$cluster?->nodeDrainControl()?->browserEntranceChanged($remote->nodeId));
             }
-            if ($registry->withdrawPlacementStatement($remote->nodeId)) {
+            if (!isset($this->sessions[$ended->nodeId]) && $registry->withdrawPlacementStatement($remote->nodeId)) {
                 $notify(fn () => $this->notifyRecordChanged($registry, $remote->nodeId));
             }
         }
 
         // Fast-path leader-loss: the end of the node's session marks it offline at once, so
         // a follower can react then instead of waiting out the election timeout.
-        $notify(fn () => $this->coordinator?->noteNodeOffline($remote->nodeId));
+        if (!isset($this->sessions[$ended->nodeId])) {
+            $notify(fn () => $this->coordinator?->noteNodeOffline($remote->nodeId));
+        }
         if ($failure !== null) {
             throw $failure;
         }
+    }
+
+    /**
+     * Claims the pending notification before an observer can reenter either departure path.
+     *
+     * @param PeerNodeSession $held Session whose announced leave wrote the offline row
+     * @throws Throwable The original observer failure
+     */
+    private function notifyAnnouncedDeparture(PeerNodeSession $held): void
+    {
+        $notification = $held->pendingLeaveNotification;
+        $held->pendingLeaveNotification = null;
+        $notification?->__invoke();
     }
 
     /**
@@ -6159,30 +6601,22 @@ final class PeerServer extends AbstractTlsServer implements
     }
 
     /**
-     * Returns the online master-role node ids from the registry, including self.
-     *
-     * Backs the coordinator's quorum check. Online means this node's own session with the
-     * node has not ended; a neighbour's word about a master does not count (HIL-1059). A registry
-     * hiccup yields an empty set, which the coordinator reads as no quorum — the safe,
-     * leadership-dropping side.
-     *
-     * @return list<string> Online master node ids
+     * @param string $nodeId Master whose identity is being counted
+     * @return ?string The reconciled direct master's file ID
      */
-    public function onlineMasterIds(): array
+    public function liveMasterFileId(string $nodeId): ?string
     {
-        $registry = $this->registry();
-        if ($registry === null) {
-            return [];
+        $held = $this->sessions[$nodeId] ?? null;
+        $node = $this->registry()?->node($nodeId);
+        if ($node?->online !== true || $node->role !== NodeRole::Master || $held === null || $this->consensusWriter($held) === null) {
+            return null;
         }
-
-        $ids = [];
-        foreach ($registry->snapshot() as $node) {
-            if ($node->online && $node->role === NodeRole::Master) {
-                $ids[] = $node->nodeId;
-            }
+        $handshake = $this->peerHandshakeVoting($held);
+        $membership = $this->peerMembershipVoting($held);
+        if ($handshake?->state === MembershipVoting::STATE_CONFLICT || $membership?->state === MembershipVoting::STATE_CONFLICT) {
+            return null;
         }
-
-        return $ids;
+        return $handshake?->fileId;
     }
 
     /**
@@ -6193,16 +6627,25 @@ final class PeerServer extends AbstractTlsServer implements
      */
     public function publishLeadership(int $term, bool $leads): void
     {
+        if (!$this->hasPeerParticipation() || ($leads && $this->coordinator?->amLeader() === false)) {
+            return;
+        }
         if ($this->coordinator !== null) {
             $this->observeProtectedModeReportAuthority($this->coordinator->leaderId(), $term);
         }
         $previous = $this->localRtClaimLeadership();
         $this->membershipTopic->publishLeadership($term, $leads);
+        if (!$this->hasConsensusParticipation()) {
+            return;
+        }
         $this->protectedMode?->onFreezeTopicChanged();
+        if (!$this->hasConsensusParticipation()) {
+            return;
+        }
         if ($previous?->term !== $term || ($leads && !$previous->leads)) {
             $this->discardEarlierRtClaimRefusalOrders($term, $leads ? $this->localIdentity->nodeId : null);
         }
-        if ($this->peerOwnersRetired || $previous === null || ($previous->term === $term && $previous->leads === $leads)) {
+        if (!$this->hasConsensusParticipation() || $previous === null || ($previous->term === $term && $previous->leads === $leads)) {
             return;
         }
         $current = $this->localRtClaimLeadership();
@@ -6235,6 +6678,9 @@ final class PeerServer extends AbstractTlsServer implements
      */
     private function localRtClaimLeadership(): ?MembershipLeadershipClaim
     {
+        if (!$this->hasConsensusParticipation()) {
+            return null;
+        }
         /** @var MembershipPicture $picture */
         $picture = $this->membershipTopic->publisher->snapshot()->picture;
         return $picture->leadership;
@@ -6244,14 +6690,29 @@ final class PeerServer extends AbstractTlsServer implements
      * Sends a consensus frame to every handshaked master peer.
      *
      * @param PeerDTO $frame Consensus frame to broadcast
+     * @throws ClusterException When sending after a pending voting publication fails
      * @throws RandomException When a recipient cannot obtain entropy during admission or writer cleanup
      */
     public function broadcastToMasters(PeerDTO $frame): void
     {
-        $this->fanOutFrame(
+        if (!$frame instanceof PeerRequestVoteDTO && !$frame instanceof PeerHeartbeatDTO) {
+            $this->fanOutFrame(
+                $frame, static fn (NodeIdentity $node): bool => $node->role === NodeRole::Master, $this->hasPeerParticipation(...),
+            );
+            return;
+        }
+
+        $send = fn () => $this->fanOutFrame(
             $frame,
-            static fn(NodeIdentity $node): bool => $node->role === NodeRole::Master,
+            fn (NodeIdentity $node): bool => $node->role === NodeRole::Master && $this->liveMasterFileId($node->nodeId) !== null
+                && (!$frame instanceof PeerRequestVoteDTO || $this->isVoter($node->nodeId)),
+            fn (): bool => $this->maySendConsensusFrame($frame),
         );
+        if ($frame instanceof PeerRequestVoteDTO && $this->coordinator?->voterRecord()?->term === 0) {
+            $this->membershipTopic->afterVotingPublication($send);
+        } else {
+            $send();
+        }
     }
 
     /** @param UploadMemoryMaster $master Existing node-wide upload owner */
@@ -6299,11 +6760,47 @@ final class PeerServer extends AbstractTlsServer implements
      *
      * @param string $nodeId Target master node id
      * @param PeerDTO $frame Consensus frame to send
+     * @throws ClusterException When sending after a pending voting publication fails
      * @throws RandomException When peer frame admission or writer cleanup cannot obtain entropy
      */
     public function sendToMaster(string $nodeId, PeerDTO $frame): void
     {
-        $this->sendToNode($nodeId, $frame);
+        if (!$frame instanceof PeerVoteReplyDTO) {
+            $this->sendToNode($nodeId, $frame, $this->hasPeerParticipation(...));
+            return;
+        }
+        $held = $this->sessions[$nodeId] ?? null;
+        $writer = $held === null ? null : $this->consensusWriter($held);
+        if ($writer === null) {
+            return;
+        }
+        $send = fn () => $this->sendToNode($nodeId, $frame, fn (): bool =>
+            $this->consensusWriter($held) === $writer && $this->maySendConsensusFrame($frame));
+        if ($this->coordinator?->voterRecord()?->term === 0) {
+            $this->membershipTopic->afterVotingPublication($send, $held);
+        } else {
+            $send();
+        }
+    }
+
+    /**
+     * @param PeerDTO $frame Frame waiting for transport admission
+     * @return bool Whether this election or leadership still owns the frame's term
+     */
+    private function maySendConsensusFrame(PeerDTO $frame): bool
+    {
+        if (!$this->hasConsensusParticipation() || $this->coordinator === null) {
+            return false;
+        }
+        return match (true) {
+            $frame instanceof PeerRequestVoteDTO => $frame->term === $this->coordinator->term()
+                && $this->coordinator->consensusRole() === ConsensusRole::Candidate
+                && $this->coordinator->hasQuorum() && $this->coordinator->hasVote(),
+            $frame instanceof PeerHeartbeatDTO => $frame->term === $this->coordinator->term() && $this->coordinator->amLeader(),
+            $frame instanceof PeerVoteReplyDTO => $frame->term === $this->coordinator->term()
+                && (!$frame->voteGranted || $this->coordinator->hasVote()),
+            default => false,
+        };
     }
 
     /**
@@ -6509,6 +7006,12 @@ final class PeerServer extends AbstractTlsServer implements
             $reply?->discardBeforeHandler();
             return;
         }
+        if (self::carriesClusterAuthority($frame) && !$this->hasConsensusParticipation()) {
+            if ($reply !== null) {
+                $this->handleRequest($reply, static fn (PeerRequestReply $reply) => $reply->refuse(DeliveryRefusalReason::NotLeader));
+            }
+            return;
+        }
         $handle = fn (?PeerRequestReply $reply) => match (true) {
             $frame instanceof PeerTopicSnapshotDTO => $this->onTopicSnapshotReceived($held, $frame),
             $frame instanceof PeerTopicChangeDTO => $this->onTopicChangeReceived($held, $frame),
@@ -6571,14 +7074,16 @@ final class PeerServer extends AbstractTlsServer implements
     /**
      * @param PeerNodeSession $session Exact generation to which the outcome belongs
      * @param PeerRequestWire $wire Sender's request coordinates
+     * @param ?PeerDTO $request Request carrying a cluster order or ordinary delivery
      * @return PeerRequestReply Reply that can wait for the incoming RT prefix before dispatch
      */
-    public function newRequestReply(PeerNodeSession $session, PeerRequestWire $wire): PeerRequestReply
+    public function newRequestReply(PeerNodeSession $session, PeerRequestWire $wire, ?PeerDTO $request = null): PeerRequestReply
     {
         $original = WeakReference::create($session);
+        $authority = $request !== null && self::carriesClusterAuthority($request);
         $send = function (
             PeerRequestOutcome $outcome, ?Closure $mayAdmit = null, ?Closure $acceptedPlacement = null,
-        ) use ($original, $wire): PeerSendAdmission {
+        ) use ($original, $wire, $authority): PeerSendAdmission {
             $held = $original->get();
             if ($held === null || !$this->isCurrentPeerSession($held) || $this->sessionForAdmission($held->nodeId) !== $held) {
                 return PeerSendAdmission::Refused;
@@ -6586,6 +7091,10 @@ final class PeerServer extends AbstractTlsServer implements
             $frame = new PeerRequestOutcomeDTO(
                 $wire->requestId, $outcome->outcome, $outcome->reason, $outcome->reply, $outcome->until, $outcome->afterAgent,
             );
+            if ($authority && $outcome->outcome === DeliveryOutcome::Done) {
+                $originalGuard = $mayAdmit;
+                $mayAdmit = fn (): bool => $this->mayAdmitAuthority($originalGuard);
+            }
             if ($acceptedPlacement !== null) {
                 // A declined placement offer leaves its original request open.
                 return $this->sendPackedToSession($held, $frame, $frame->toJson(), mayAdmit: $mayAdmit, positionAssigned: $acceptedPlacement);
@@ -6606,13 +7115,16 @@ final class PeerServer extends AbstractTlsServer implements
             };
             return $this->sendPackedToSession($held, $frame, $frame->toJson(), mayAdmit: $guard);
         };
-        $sendWorking = function (int $until, Closure $mayAdmit) use ($original, $wire): PeerSendAdmission {
+        $sendWorking = function (int $until, Closure $mayAdmit) use ($original, $wire, $authority): PeerSendAdmission {
             $held = $original->get();
             if ($held === null || !$this->isCurrentPeerSession($held) || $this->sessionForAdmission($held->nodeId) !== $held) {
                 return PeerSendAdmission::Refused;
             }
             $frame = new PeerRequestWorkingDTO($wire->requestId, $until);
-            return $this->sendPackedToSession($held, $frame, $frame->toJson(), mayAdmit: $mayAdmit);
+            return $this->sendPackedToSession(
+                $held, $frame, $frame->toJson(),
+                mayAdmit: $authority ? fn (): bool => $this->mayAdmitAuthority($mayAdmit) : $mayAdmit,
+            );
         };
         return new PeerRequestReply(
             $send, $session->deferredReplies, $wire->deadlineAtMs, $this->requestNowMs, sendPlacement: $send, sendWorking: $sendWorking,
@@ -6732,6 +7244,10 @@ final class PeerServer extends AbstractTlsServer implements
         PeerNodeSession $held, PeerDTO $frame, string $json, ?Closure $mayAdmit = null, ?PeerPendingRequest $request = null,
         ?Closure $positionAssigned = null,
     ): PeerSendAdmission {
+        if (self::carriesClusterAuthority($frame)) {
+            $originalGuard = $mayAdmit;
+            $mayAdmit = fn (): bool => $this->mayAdmitAuthority($originalGuard);
+        }
         if (PeerUploadStream::carries($frame)) {
             return $held->admitUpload($frame, $json, $mayAdmit);
         }
@@ -6744,6 +7260,27 @@ final class PeerServer extends AbstractTlsServer implements
             return PeerSendAdmission::Refused;
         }
         return PeerLink::queueForSession($this, $held, $frame, $turn, $mayAdmit, $positionAssigned);
+    }
+
+    /**
+     * @param PeerDTO $frame Frame that may ask for an authoritative cluster effect
+     * @return bool Whether a failed consensus owner must refuse the order and its affirmative outcome
+     */
+    private static function carriesClusterAuthority(PeerDTO $frame): bool
+    {
+        return $frame instanceof PeerPlaceAgentDTO || $frame instanceof PeerStopAgentDTO
+            || $frame instanceof PeerPlacementModeDTO || $frame instanceof PeerPlacementRequestDTO
+            || $frame instanceof PeerLeaderCommandDTO || $frame instanceof PeerAgentRestartDTO
+            || $frame instanceof PeerProtectedModeEnableDTO || $frame instanceof PeerProtectedModeDisableDTO;
+    }
+
+    /**
+     * @param ?Closure(): bool $guard Earlier admission condition, which can run peer callbacks
+     * @return bool Whether both the original condition and live consensus permit admission
+     */
+    private function mayAdmitAuthority(?Closure $guard): bool
+    {
+        return $this->hasConsensusParticipation() && ($guard === null || ($guard() && $this->hasConsensusParticipation()));
     }
 
     /**
@@ -9758,6 +10295,9 @@ final class PeerServer extends AbstractTlsServer implements
      */
     private function canAwaitRtClaimRefusalOrders(PeerNodeSession $held, int $term, bool $allowLeaving = false): bool
     {
+        if (!$this->hasConsensusParticipation()) {
+            return false;
+        }
         $copy = $this->membershipTopic->copyFor($held);
         $picture = $copy?->picture;
         if ((!$allowLeaving && $held->announcedLeave) || !$this->isCurrentPeerSession($held) || $held->identity?->role !== NodeRole::Master
@@ -11709,10 +12249,11 @@ final class PeerServer extends AbstractTlsServer implements
      *
      * @param PeerDTO $frame Frame to fan out
      * @param ?callable(NodeIdentity): bool $reaches Recipient filter, absent for all peers
+     * @param ?Closure(): bool $mayAdmit Permission at each recipient's admission turn
      */
-    private function fanOutFrame(PeerDTO $frame, ?callable $reaches = null): void
+    private function fanOutFrame(PeerDTO $frame, ?callable $reaches = null, ?Closure $mayAdmit = null): void
     {
-        $this->continueBroadcastDelivery($this->fanoutDelivery($frame, $reaches));
+        $this->continueBroadcastDelivery($this->fanoutDelivery($frame, $reaches, $mayAdmit));
     }
 
     /**
@@ -11732,19 +12273,21 @@ final class PeerServer extends AbstractTlsServer implements
     /**
      * @param PeerDTO $frame Shared broadcast frame
      * @param ?callable(NodeIdentity): bool $reaches Recipient filter, absent for all peers
+     * @param ?Closure(): bool $mayAdmit Permission at each recipient's admission turn
      * @return Generator<int, void> Finite walk bounded at this call, before the first yield
      */
-    private function fanoutDelivery(PeerDTO $frame, ?callable $reaches = null): Generator
+    private function fanoutDelivery(PeerDTO $frame, ?callable $reaches = null, ?Closure $mayAdmit = null): Generator
     {
         if ($frame->frameDelivery()->isNumbered()) {
             return $this->walkSessionFanout(
-                ($this->sessionIndex ??= new SignalHoldIndex())->candidates(), $frame, $reaches,
+                ($this->sessionIndex ??= new SignalHoldIndex())->candidates(), $frame, $reaches, mayAdmit: $mayAdmit,
             );
         }
         return $this->walkFanoutFrame(
             $this->clientCandidates(),
             $frame,
             static fn(PeerLink $link): bool => $reaches === null || $reaches($link->remoteIdentity()),
+            $mayAdmit,
         );
     }
 
@@ -11796,10 +12339,14 @@ final class PeerServer extends AbstractTlsServer implements
     /**
      * @param PeerNodeSession $held Exact source, retained across writer changes
      * @param PeerTopicSnapshotDTO|PeerTopicChangeDTO|null $frame Accepted wire fact, or null to restore the current filter
+     * @param ?int $returnLeaveCount Leave being restored, if this is a return
      */
-    private function queueSourceInterest(PeerNodeSession $held, PeerTopicSnapshotDTO|PeerTopicChangeDTO|null $frame): void
-    {
-        $guard = $this->sourceInterestSessionGuard($held);
+    private function queueSourceInterest(
+        PeerNodeSession $held, PeerTopicSnapshotDTO|PeerTopicChangeDTO|null $frame, ?int $returnLeaveCount = null,
+    ): void {
+        $bound = $this->sourceInterestSessionGuard($held);
+        $guard = $returnLeaveCount === null ? $bound : static fn (): bool => $bound()
+            && !$held->announcedLeave && $held->announcedLeaves === $returnLeaveCount;
         if (!$guard()) {
             return;
         }
@@ -11932,9 +12479,10 @@ final class PeerServer extends AbstractTlsServer implements
      * @param Generator<int, ?PeerLink> $clients Original peer roster, including stale slots
      * @param PeerDTO $frame Shared broadcast frame
      * @param callable(PeerLink): bool $reaches Existing broadcast filter
+     * @param ?Closure(): bool $mayAdmit Permission at each recipient's admission turn
      * @return Generator<int, void> One physical visit after the effect-free initial yield
      */
-    private function walkFanoutFrame(Generator $clients, PeerDTO $frame, callable $reaches): Generator
+    private function walkFanoutFrame(Generator $clients, PeerDTO $frame, callable $reaches, ?Closure $mayAdmit = null): Generator
     {
         $encoded = null;
         yield;
@@ -11944,7 +12492,7 @@ final class PeerServer extends AbstractTlsServer implements
                 $encoded ??= $frame->toJson();
                 // The link chooses its turn as for a frame of its own: one the node acts on trusting the
                 // writes streamed there before it goes behind them.
-                $client->sendPackedFrame($frame, $encoded);
+                $client->sendPackedFrame($frame, $encoded, mayAdmit: $mayAdmit);
             }
             yield;
         }
@@ -11955,11 +12503,12 @@ final class PeerServer extends AbstractTlsServer implements
      * @param PeerDTO $frame Shared numbered frame
      * @param ?callable(NodeIdentity): bool $reaches Recipient filter evaluated at the visit
      * @param ?RtCopyConfirmation $firstCopy Shared admission for a first-confirmation query
+     * @param ?Closure(): bool $mayAdmit Permission at each recipient's admission turn
      * @return Generator<int, void> One session visit per step after the initial yield
      * @throws RandomException When peer frame admission or writer cleanup cannot obtain entropy
      */
     private function walkSessionFanout(
-        Generator $slots, PeerDTO $frame, ?callable $reaches, ?RtCopyConfirmation $firstCopy = null,
+        Generator $slots, PeerDTO $frame, ?callable $reaches, ?RtCopyConfirmation $firstCopy = null, ?Closure $mayAdmit = null,
     ): Generator {
         $encoded = null;
         yield;
@@ -11972,7 +12521,7 @@ final class PeerServer extends AbstractTlsServer implements
                     $this->sendRtSnapshotQueryToNode($held, $frame->collectionKeys, $firstCopy);
                 } else {
                     $encoded ??= $frame->toJson();
-                    $this->sendPackedToSession($held, $frame, $encoded);
+                    $this->sendPackedToSession($held, $frame, $encoded, $mayAdmit);
                 }
             }
             unset($held);

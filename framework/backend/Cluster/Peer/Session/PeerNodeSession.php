@@ -7,6 +7,7 @@ namespace Hilos\Cluster\Peer\Session;
 use Closure;
 use Hilos\Cluster\Connections\ConnectionOrderResult;
 use Generator;
+use Hilos\Cluster\Peer\Topic\MembershipVoting;
 use Hilos\Cluster\Peer\Topic\FreezePeerTurn;
 use Hilos\Cluster\Exception\PeerTransportException;
 use Hilos\Cluster\NodeIdentity;
@@ -86,6 +87,8 @@ final class PeerNodeSession
     private readonly WeakMap $actionRefusals;
     /** Last identity certified by a writer, kept across a cut for broadcast filters. */
     public private(set) ?NodeIdentity $identity = null;
+    /** Voting fact from the most recent writer agreement on this generation. */
+    public private(set) ?MembershipVoting $handshakeVoting = null;
     /** Monotonic expiry after a writer cut, retained while the master changes event loops. */
     public ?float $disconnectDeadline = null;
     public ?EventLoopTimer $disconnectTimer = null;
@@ -106,6 +109,8 @@ final class PeerNodeSession
     public bool $announcedLeave = false;
     /** Invalidates work accepted before an announced departure even if the same session returns. */
     public int $announcedLeaves = 0;
+    /** @var ?Closure(): void Unclaimed notification for the announced leave currently on the master's stack */
+    public ?Closure $pendingLeaveNotification = null;
     /** Local leaving change: null before shutdown, zero while awaiting a position, then its numbered position. */
     public ?int $leavingPosition = null;
     /** Receiver's loss moment, recorded before any other end observer runs. */
@@ -793,19 +798,31 @@ final class PeerNodeSession
      * @internal
      * @param Closure(): void $activate The full hand-over of the current writer
      * @param bool $native Whether the writer is on the master's native dispatch
-     * @throws Throwable When activation or ordered Membership admission fails
+     * @throws Throwable The first ordinary failure or the first entropy refusal
      */
     public function duringWorkingActivation(Closure $activate, bool $native): void
     {
         $previous = $this->workingActivation;
         $this->workingActivation = $activation = new stdClass();
+        $failure = null;
         try {
             $activate();
+        } catch (Throwable $raised) {
+            $failure = $raised;
         } finally {
             if ($this->workingActivation === $activation) {
                 $this->workingActivation = $previous;
-                $this->wakeBootstrapMembership($native);
+                try {
+                    $this->wakeBootstrapMembership($native);
+                } catch (Throwable $raised) {
+                    if ($failure === null || ($raised instanceof RandomException && !$failure instanceof RandomException)) {
+                        $failure = $raised;
+                    }
+                }
             }
+        }
+        if ($failure !== null) {
+            throw $failure;
         }
     }
 
@@ -834,7 +851,7 @@ final class PeerNodeSession
             try {
                 $followers->bottom()[0]();
             } catch (Throwable $raised) {
-                if ($failure === null || $raised instanceof RandomException) {
+                if ($failure === null || ($raised instanceof RandomException && !$failure instanceof RandomException)) {
                     $failure = $raised;
                 }
             } finally {
@@ -1437,6 +1454,7 @@ final class PeerNodeSession
         }
         $this->link = $link;
         $this->identity = $link->remoteIdentity();
+        $this->handshakeVoting = $link->remoteVoting();
         $link->bindSession($this);
         $this->uploadStream?->resume();
         $this->session->wakeFreezePart();

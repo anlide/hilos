@@ -97,7 +97,7 @@ final class PeerUploadMemoryTransportTest extends TestCase
             $master = $this->masters[$node] = new UploadMemoryMaster($node . ':boot');
             $identity = NodeIdentity::of($node, 'Node ' . $node, NodeRole::Master, []);
             $server = $this->servers[$node] = new PeerServer('127.0.0.1', 0, $identity, [],
-                PeerTestTls::unread(), PeerTestMarkers::shared());
+                PeerTestTls::unread(), PeerTestMarkers::shared(), ...PeerTestVoting::startup($identity));
             $this->attachLink($node, $pair[$index]);
             $server->setUploadMemoryMaster($master);
             $context = $this->contexts[$node] = new ReflectionClass(ClusterContext::class)->newInstanceWithoutConstructor();

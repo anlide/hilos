@@ -211,14 +211,14 @@ final class PeerBroadcastEncodingTest extends TestCase
         $this->clearQueued($first, $second);
         $entry = new PeerNodeEntry('node-d', 'Node node-d', NodeRole::Slave, ['storage'], null);
 
-        $incoming = '{"seq":1,"ack":0,' . substr((PeerTestMembership::snapshot([$entry]))->toJson(), 1);
+        $incoming = '{"seq":1,"ack":0,' . substr(PeerTestMembership::snapshot([$entry], master: 'node-b')->toJson(), 1);
         socket_write($first[1], $incoming . "\n");
         $first[0]->read();
         $this->clearQueued($first);
-        $server->broadcastToNodes(PeerTestMembership::snapshot([$entry]));
+        $server->broadcastToNodes(PeerTestMembership::snapshot([$entry], master: 'node-a'));
 
         $toFirst = $this->sentTo($first);
-        $payload = substr((PeerTestMembership::snapshot([$entry]))->toJson(), 1) . "\n";
+        $payload = substr((PeerTestMembership::snapshot([$entry], master: 'node-a'))->toJson(), 1) . "\n";
         $this->assertSame('{"seq":6,"ack":1,' . $payload, $toFirst);
         $this->assertSame('{"seq":5,"ack":0,' . $payload, $this->sentTo($second));
         $restored = PeerDTO::fromWire(trim($toFirst));
@@ -964,6 +964,7 @@ final class PeerBroadcastEncodingTest extends TestCase
             [],
             PeerTestTls::unread(),
             PeerTestMarkers::shared(),
+            ...PeerTestVoting::startupFor('node-a'),
         );
     }
 
@@ -1010,6 +1011,7 @@ final class PeerBroadcastEncodingTest extends TestCase
             PeerTestMarkers::onWire(),
             PeerTestStart::SAME,
             PeerTestLimits::onWire(),
+            PeerTestVoting::forRole($nodeId, $role),
             null,
             session: $this->peerSession->claimFor($server, $nodeId),
         ))->toJson() . "\n");

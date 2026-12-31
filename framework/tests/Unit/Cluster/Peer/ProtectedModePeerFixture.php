@@ -79,7 +79,10 @@ trait ProtectedModePeerFixture
         putenv('CLUSTER_NODE_ROLE=' . $role->value);
         $this->peerLocalIdentity = NodeIdentity::of('node-a', 'Local node', $role, []);
 
-        return new PeerServer('127.0.0.1', 0, $this->peerLocalIdentity, [], PeerTestTls::unread(), PeerTestMarkers::shared());
+        return new PeerServer(
+            '127.0.0.1', 0, $this->peerLocalIdentity, [], PeerTestTls::unread(), PeerTestMarkers::shared(),
+            ...PeerTestVoting::startup($this->peerLocalIdentity),
+        );
     }
 
     /**
@@ -165,6 +168,7 @@ trait ProtectedModePeerFixture
             PeerTestMarkers::onWire(),
             $start,
             PeerTestLimits::onWire(),
+            PeerTestVoting::forRole($nodeId, $role),
             null,
             session: $session,
         )->toJson() . "\n";

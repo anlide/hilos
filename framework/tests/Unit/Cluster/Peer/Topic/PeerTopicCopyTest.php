@@ -76,7 +76,7 @@ final class PeerTopicCopyTest extends TestCase
     {
         $this->copy->applySnapshot($this->owner, $this->snapshot(14));
         $new = $this->session('owner', 'next');
-        $picture = new MembershipPicture([], null, null, PeerTestMembership::open());
+        $picture = new MembershipPicture([], null, null, PeerTestMembership::open(), null);
         $this->copy->applySnapshot($new, new PeerTopicSnapshotDTO(PeerTopicName::Membership, 1, $picture));
 
         $this->copy->markStale($this->owner);
@@ -136,7 +136,7 @@ final class PeerTopicCopyTest extends TestCase
             $lines = file($log, FILE_IGNORE_NEW_LINES);
             self::assertCount(1, $lines);
             self::assertStringContainsString('WARNING', $lines[0]);
-            self::assertStringEndsWith('Peer topic membership from owner: version 5 after 3, copy is stale until the next session', $lines[0]);
+            self::assertStringEndsWith('Peer membership from owner is missing a version before 5', $lines[0]);
         } finally {
             Logger::resetLogFile();
             unlink($log);
@@ -280,7 +280,9 @@ final class PeerTopicCopyTest extends TestCase
             }
             return true;
         };
-        $publisher = new PeerTopicPublisher(PeerTopicName::Membership, new MembershipPicture([], null, null, PeerTestMembership::open()), $send);
+        $publisher = new PeerTopicPublisher(
+            PeerTopicName::Membership, new MembershipPicture([], null, null, PeerTestMembership::open(), null), $send,
+        );
         $publisher->subscribe($first);
         $publisher->subscribe($second);
         $frame = $publisher->change(new MembershipChange(new MembershipLeadershipClaim(1, true)));
@@ -308,7 +310,9 @@ final class PeerTopicCopyTest extends TestCase
             }
             return true;
         };
-        $publisher = new PeerTopicPublisher(PeerTopicName::Membership, new MembershipPicture([], null, null, PeerTestMembership::open()), $send);
+        $publisher = new PeerTopicPublisher(
+            PeerTopicName::Membership, new MembershipPicture([], null, null, PeerTestMembership::open(), null), $send,
+        );
         $publisher->subscribe($this->owner);
         $publisher->change(new MembershipChange(new MembershipLeadershipClaim(2, true)));
         $publisher->change(new MembershipChange(new MembershipLeadershipClaim(4, true)));
@@ -337,7 +341,9 @@ final class PeerTopicCopyTest extends TestCase
             }
             return true;
         };
-        $publisher = new PeerTopicPublisher(PeerTopicName::Membership, new MembershipPicture([], null, null, PeerTestMembership::open()), $send);
+        $publisher = new PeerTopicPublisher(
+            PeerTopicName::Membership, new MembershipPicture([], null, null, PeerTestMembership::open(), null), $send,
+        );
         $publisher->subscribe($this->owner);
         $publisher->change(new MembershipChange(new MembershipLeadershipClaim(1, true)));
 
@@ -355,7 +361,9 @@ final class PeerTopicCopyTest extends TestCase
             }
             return $session !== $this->owner;
         };
-        $publisher = new PeerTopicPublisher(PeerTopicName::Membership, new MembershipPicture([], null, null, PeerTestMembership::open()), $send);
+        $publisher = new PeerTopicPublisher(
+            PeerTopicName::Membership, new MembershipPicture([], null, null, PeerTestMembership::open(), null), $send,
+        );
         $publisher->subscribe($this->owner);
         $publisher->subscribe($next);
         $publisher->unsubscribe($this->owner);
@@ -388,7 +396,7 @@ final class PeerTopicCopyTest extends TestCase
             return true;
         };
         $local = new PeerNodeEntry('a', 'A', NodeRole::Master, [], null);
-        $topic = new MembershipTopic($local, NodePlacementModeState::initial(), static fn (): bool => true, $send);
+        $topic = new MembershipTopic($local, NodePlacementModeState::initial(), static fn (): bool => true, $send, null);
         $topic->subscribe($this->owner);
         try {
             $topic->subscribe($late);
@@ -410,7 +418,7 @@ final class PeerTopicCopyTest extends TestCase
             return true;
         };
         $local = new PeerNodeEntry('a', 'A', NodeRole::Master, [], null);
-        $topic = new MembershipTopic($local, NodePlacementModeState::initial(), static fn (): bool => true, $send);
+        $topic = new MembershipTopic($local, NodePlacementModeState::initial(), static fn (): bool => true, $send, null);
         $topic->subscribe($this->owner);
         $topic->subscribe($second);
         try {
@@ -855,7 +863,7 @@ final class PeerTopicCopyTest extends TestCase
         return new PeerTopicSnapshotDTO(
             PeerTopicName::Membership,
             $version,
-            new MembershipPicture([], new MembershipLeadershipClaim(0, false), null, PeerTestMembership::open()),
+            new MembershipPicture([], new MembershipLeadershipClaim(0, false), null, PeerTestMembership::open(), null),
         );
     }
 

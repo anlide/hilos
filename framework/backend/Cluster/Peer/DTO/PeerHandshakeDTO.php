@@ -10,6 +10,7 @@ use Hilos\Cluster\Peer\PeerAddress;
 use Hilos\Cluster\Peer\PeerLink;
 use Hilos\Cluster\Peer\PeerMarkers;
 use Hilos\Cluster\Peer\PeerProtocol;
+use Hilos\Cluster\Peer\Topic\MembershipVoting;
 use Hilos\Core\Exception\InvalidFormatException;
 
 /**
@@ -20,6 +21,7 @@ use Hilos\Core\Exception\InvalidFormatException;
  * the sender's start, transport byte limits, and the highest leader term the sender knows. The start has one
  * value per master process so a peer can tell a restart from a second link. The term lets
  * masters that all restarted elect above the term a surviving node took orders from.
+ * The voting field carries the sender's file fact for a master and null for a slave.
  * Hello names the session held with the receiver, if any. Welcome names the session
  * the accepting node offers, and carries its verdict on the link ({@see PeerWelcomeDTO::$keepNew}).
  * The concrete classes supply the message type.
@@ -59,6 +61,8 @@ abstract class PeerHandshakeDTO extends PeerDTO
     /** @var string Payload key for the sender's byte limits */
     public const string FIELD_LIMITS = 'limits';
 
+    public const string FIELD_VOTING = 'voting';
+
     /**
      * @param int $protocolVersion Sender peer wire-protocol version
      * @param string $nodeId Sender self-declared node id
@@ -68,6 +72,7 @@ abstract class PeerHandshakeDTO extends PeerDTO
      * @param array<string, string> $markers Sender markers, one value per kind ({@see PeerMarkers})
      * @param string $start Sender's master process start
      * @param PeerHandshakeLimits $limits Sender's effective transport byte limits
+     * @param ?MembershipVoting $voting Sender voter fact, null for a slave
      * @param ?PeerAddress $address Sender advertised address, or null when none is advertised
      * @param int $knownTerm Highest leader term the sender knows, or zero when it knows none
      * @param ?PeerHandshakeSession $session Session identity and receive cursor, or null on an initial hello
@@ -81,6 +86,7 @@ abstract class PeerHandshakeDTO extends PeerDTO
         public readonly array $markers,
         public readonly string $start,
         public readonly PeerHandshakeLimits $limits,
+        public readonly ?MembershipVoting $voting,
         public readonly ?PeerAddress $address = null,
         public readonly int $knownTerm = 0,
         public readonly ?PeerHandshakeSession $session = null,
@@ -107,6 +113,7 @@ abstract class PeerHandshakeDTO extends PeerDTO
             self::FIELD_KNOWN_TERM => $this->knownTerm,
             self::FIELD_SESSION => $this->session?->toArray(),
             self::FIELD_LIMITS => $this->limits->toArray(),
+            self::FIELD_VOTING => $this->voting?->toArray(),
         ];
     }
 
@@ -117,7 +124,7 @@ abstract class PeerHandshakeDTO extends PeerDTO
      * re-thrown as the one exception this transport speaks - {@see PeerLink} drops
      * the link on it and on nothing else. What stays a check of its own is what the
      * helpers cannot answer: a blank id, name, or start, a role outside {@see NodeRole},
-     * a negative known term, a malformed session or limit, and a marker whose kind or value is
+     * a negative known term, voting that disagrees with the role, a malformed session or limit, and a marker whose kind or value is
      * not a non-empty string. The advertised address is the only optional field.
      * The writer uses null for an unadvertised address, null for an initial hello's
      * session, and an empty map when the sender has no markers.
@@ -181,6 +188,9 @@ abstract class PeerHandshakeDTO extends PeerDTO
         }
         try {
             $limits = PeerHandshakeLimits::fromArray(self::requireArray($data, self::FIELD_LIMITS));
+            $voting = self::requireNullableArray($data, self::FIELD_VOTING);
+            $voting = $voting === null ? null : MembershipVoting::fromArray($voting);
+            MembershipVoting::requireRole($role, $voting);
         } catch (InvalidFormatException $exception) {
             throw new PeerTransportException('Peer handshake is malformed: ' . $exception->getMessage(), 0, $exception);
         }
@@ -195,6 +205,7 @@ abstract class PeerHandshakeDTO extends PeerDTO
             $markers,
             $start,
             $limits,
+            $voting,
             $address === null ? null : PeerAddress::fromString($address),
             $knownTerm,
             $session,
@@ -214,6 +225,7 @@ abstract class PeerHandshakeDTO extends PeerDTO
      * @param array<string, string> $markers Sender markers, one value per kind ({@see PeerMarkers})
      * @param string $start Sender's master process start
      * @param PeerHandshakeLimits $limits Sender's effective transport byte limits
+     * @param ?MembershipVoting $voting Sender voter fact, null for a slave
      * @param ?PeerAddress $address Sender advertised address, or null when none is advertised
      * @param int $knownTerm Highest leader term the sender knows, or zero when it knows none
      * @param ?PeerHandshakeSession $session Session identity and receive cursor, or null on an initial hello
@@ -230,11 +242,12 @@ abstract class PeerHandshakeDTO extends PeerDTO
         array $markers,
         string $start,
         PeerHandshakeLimits $limits,
+        ?MembershipVoting $voting,
         ?PeerAddress $address,
         int $knownTerm,
         ?PeerHandshakeSession $session,
     ): static {
-        return new static($protocolVersion, $nodeId, $name, $role, $capabilities, $markers, $start, $limits, $address, $knownTerm, $session);
+        return new static($protocolVersion, $nodeId, $name, $role, $capabilities, $markers, $start, $limits, $voting, $address, $knownTerm, $session);
     }
 
     /** @return bool Whether this handshake must name a session */

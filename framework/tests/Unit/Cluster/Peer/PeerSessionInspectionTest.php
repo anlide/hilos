@@ -130,7 +130,7 @@ final class PeerSessionInspectionTest extends TestCase
             unlink($log);
         }
 
-        self::assertSame('b', $coordinator->leaderId());
+        self::assertNull($this->network->within('a', $coordinator->leaderId(...)), 'Leadership resumes after a new heartbeat');
         self::assertSame(1, $coordinator->term());
         self::assertSame([], $this->network->membership('a')->left);
         self::assertSame([], $this->network->membership('b')->left);
@@ -210,7 +210,7 @@ final class PeerSessionInspectionTest extends TestCase
      */
     private function followLeader(PeerServer $server): ClusterCoordinator
     {
-        $coordinator = new ClusterCoordinator(
+        $coordinator = PeerTestVoting::coordinator(
             new ClusterConsensusConfig('a', ['a', 'b', 'c'], 2, 1500, 3000, 500),
             $server,
             new NullLeadershipObserver(),
@@ -220,9 +220,9 @@ final class PeerSessionInspectionTest extends TestCase
                 $server->coordinator = $coordinator;
             }, null, PeerServer::class)();
             Hilos::$cluster->registerLeadership($coordinator);
-            $server->onHeartbeat(new PeerHeartbeatDTO(1, 'b', false));
+            $coordinator->onHeartbeat(new PeerHeartbeatDTO(1, 'b', false));
         });
-        self::assertSame('b', $coordinator->leaderId());
+        self::assertSame('b', $this->network->within('a', $coordinator->leaderId(...)));
         return $coordinator;
     }
 }

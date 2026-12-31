@@ -7,11 +7,13 @@ namespace Hilos\Tests\Unit\Cluster\Peer;
 use Closure;
 use Generator;
 use Hilos\Cluster\ClusterContext;
+use Hilos\Cluster\Consensus\ClusterConsensusConfig;
 use Hilos\Cluster\Consensus\ConsensusInspection;
 use Hilos\Cluster\Exception\PeerTransportException;
 use Hilos\Cluster\Leadership;
 use Hilos\Cluster\NodeIdentity;
 use Hilos\Cluster\NodeRole;
+use Hilos\Cluster\NullLeadershipObserver;
 use Hilos\Cluster\Peer\DTO\PeerDTO;
 use Hilos\Cluster\Peer\DTO\PeerFreezePartDTO;
 use Hilos\Cluster\Peer\DTO\PeerHandshakeSession;
@@ -268,23 +270,29 @@ final class ProtectedModeNodeReportTest extends TestCase
     public function testDepartureAndSameTermHeartbeatBetweenTicksRevokeOnlyTheRound(): void
     {
         $server = $this->server();
+        PeerTestVoting::coordinator(
+            new ClusterConsensusConfig('node-a', ['node-a', 'node-b'], 2, 1000, 1000, 100),
+            $server, new NullLeadershipObserver(), savedTerm: 1,
+        );
         new ReflectionMethod($server, 'onStart')->invoke($server);
         [$link, $far] = $this->link($server, 'node-b');
         $heartbeat = new PeerHeartbeatDTO(7, 'node-b', true);
-        socket_write($far, $this->peerSession->lines($link, PeerTestMembership::snapshot(), $heartbeat, $this->leaderReport()));
+        socket_write($far, $this->peerSession->lines($link, PeerTestMembership::snapshot(master: 'node-b'), $heartbeat, $this->leaderReport()));
         $link->read();
         $this->tick($server, 100.0);
         self::assertSame([false, true], array_column($this->rows(), 'quiesced'));
 
         socket_write($far, $this->peerSession->lines($link, PeerTestMembership::change(2, new MembershipLeaving('node-a')), $heartbeat));
         $link->read();
-        self::assertSame('node-b', Hilos::$cluster->leadership()->leaderId());
+        self::assertNull(Hilos::$cluster->leadership()->leaderId());
         self::assertSame(7, Hilos::$cluster->leadership()->term());
         $this->tick($server, 101.0);
         self::assertSame([null, null], array_column($this->rows(), 'quiesced'));
         self::assertSame([false, false], array_column($this->rows(), 'isInitiator'));
         self::assertSame('verifying', $this->rows()[1]['phase']);
-        $this->feed($link, $far, $this->leaderReport());
+        [$resumed, $resumedFar] = $this->link($server, 'node-b');
+        $this->feed($resumed, $resumedFar, $heartbeat);
+        $this->feed($resumed, $resumedFar, $this->leaderReport());
         $this->tick($server, 102.0);
         self::assertSame([false, true], array_column($this->rows(), 'quiesced'));
     }
@@ -1054,6 +1062,7 @@ final class ProtectedModeNodeReportTest extends TestCase
             [],
             PeerTestTls::unread(),
             PeerTestMarkers::shared(),
+            ...PeerTestVoting::startupFor('node-a', $role),
         );
     }
 
@@ -1136,6 +1145,7 @@ final class ProtectedModeNodeReportTest extends TestCase
             PeerTestMarkers::onWire(),
             $start,
             PeerTestLimits::onWire(),
+            PeerTestVoting::forRole($nodeId, $role),
             null,
             session: $session,
         );

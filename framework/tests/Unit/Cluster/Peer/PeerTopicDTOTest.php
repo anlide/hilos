@@ -54,6 +54,7 @@ use Hilos\Cluster\Peer\Topic\MembershipChange;
 use Hilos\Cluster\Peer\Topic\MembershipLeadershipClaim;
 use Hilos\Cluster\Peer\Topic\MembershipLeaving;
 use Hilos\Cluster\Peer\Topic\MembershipPicture;
+use Hilos\Cluster\Peer\Topic\MembershipVoting;
 use Hilos\Cluster\Peer\Topic\MembershipPlacement;
 use Hilos\Cluster\Peer\Topic\PeerTopicChange;
 use Hilos\Cluster\Peer\Topic\PeerTopicName;
@@ -201,8 +202,11 @@ final class PeerTopicDTOTest extends TestCase
     {
         $node = new PeerNodeEntry('b', 'Bee', NodeRole::Slave, [], null);
         $placement = new MembershipPlacement(NodePlacementMode::Blocked, 3);
+        $voting = PeerTestVoting::forRole('a');
         $entrance = new MembershipBrowserEntrance(BrowserEntranceState::Open);
-        $picture = new MembershipPicture([$node], new MembershipLeadershipClaim(0, false), new MembershipLeaving(null), $placement, $entrance);
+        $picture = new MembershipPicture(
+            [$node], new MembershipLeadershipClaim(0, false), new MembershipLeaving(null), $placement, $voting, $entrance,
+        );
         $frame = new PeerTopicSnapshotDTO(PeerTopicName::Membership, 9, $picture);
         $wire = json_decode($frame->toJson(), true, flags: JSON_THROW_ON_ERROR);
         self::assertSame([
@@ -215,6 +219,10 @@ final class PeerTopicDTOTest extends TestCase
                 'leaving' => ['successor' => null],
                 'placement' => ['mode' => 'blocked', 'revision' => 3],
                 'browserEntrance' => ['state' => 'open'],
+                'voting' => [
+                    'fileId' => $voting->fileId, 'initialVoters' => ['a'], 'state' => 'initial',
+                    'initialPairs' => [['nodeId' => 'a', 'fileId' => $voting->fileId]], 'record' => null, 'quorumSize' => 1,
+                ],
             ],
         ], $wire);
         self::assertEquals($frame, PeerDTO::fromWire($frame->toJson()));
@@ -222,7 +230,7 @@ final class PeerTopicDTOTest extends TestCase
 
     public function testSlaveSnapshotCanHaveNeitherLeadershipNorDepartureNorBrowserEntrance(): void
     {
-        $frame = new PeerTopicSnapshotDTO(PeerTopicName::Membership, 1, new MembershipPicture([], null, null, PeerTestMembership::open()));
+        $frame = new PeerTopicSnapshotDTO(PeerTopicName::Membership, 1, new MembershipPicture([], null, null, PeerTestMembership::open(), null));
         self::assertSame(
             [
                 'nodes' => [],
@@ -230,6 +238,7 @@ final class PeerTopicDTOTest extends TestCase
                 'leaving' => null,
                 'placement' => ['mode' => 'open', 'revision' => 0],
                 'browserEntrance' => null,
+                'voting' => null,
             ],
             $frame->toArray()['picture'],
         );
@@ -247,6 +256,14 @@ final class PeerTopicDTOTest extends TestCase
         yield 'placement block' => [
             new MembershipChange(new MembershipPlacement(NodePlacementMode::Blocked, 3)),
             ['kind' => 'placement', 'mode' => 'blocked', 'revision' => 3],
+        ];
+        $voting = MembershipVoting::fromLocal(PeerTestVoting::local('a', currentTerm: 2), ['a']);
+        yield 'voting' => [
+            new MembershipChange($voting),
+            ['kind' => 'voting', 'voting' => [
+                'fileId' => $voting->fileId, 'initialVoters' => ['a'], 'state' => 'active',
+                'initialPairs' => [['nodeId' => 'a', 'fileId' => $voting->fileId]], 'record' => null, 'quorumSize' => 1,
+            ]],
         ];
         yield 'placement never changed' => [
             new MembershipChange(new MembershipPlacement(NodePlacementMode::Open, 0)),
@@ -281,7 +298,7 @@ final class PeerTopicDTOTest extends TestCase
 
     public function testBothFramesDeclareStateAndTakeTheirOrderFromTheTopic(): void
     {
-        $snapshot = new PeerTopicSnapshotDTO(PeerTopicName::Membership, 1, new MembershipPicture([], null, null, PeerTestMembership::open()));
+        $snapshot = new PeerTopicSnapshotDTO(PeerTopicName::Membership, 1, new MembershipPicture([], null, null, PeerTestMembership::open(), null));
         $change = new PeerTopicChangeDTO(PeerTopicName::Membership, 2, new MembershipChange(new MembershipLeaving(null)));
         foreach ([$snapshot, $change] as $frame) {
             self::assertEquals(new PeerFrameDelivery(DeliveryClass::State, PeerLane::Control, false, []), $frame::delivery());
@@ -801,7 +818,7 @@ final class PeerTopicDTOTest extends TestCase
             $frame = new PeerTopicSnapshotDTO($topic, 1, $body);
             $wire = ['type' => 'peer_topic_snapshot', 'topic' => $wireTopic, 'version' => 1, 'picture' => $expected];
             $bodyField = PeerTopicSnapshotDTO::FIELD_PICTURE;
-            $otherBody = new MembershipPicture([], null, null, PeerTestMembership::open());
+            $otherBody = new MembershipPicture([], null, null, PeerTestMembership::open(), null);
         } else {
             $frame = new PeerTopicChangeDTO($topic, 2, $body);
             $wire = ['type' => 'peer_topic_change', 'topic' => $wireTopic, 'version' => 2, 'change' => $expected];
@@ -963,13 +980,15 @@ final class PeerTopicDTOTest extends TestCase
         PeerDTO::fromWire(json_encode([
             'type' => PeerTopicSnapshotDTO::MESSAGE_TYPE, 'topic' => $topic, 'version' => $version,
             'picture' => [
-                'nodes' => [], 'leadership' => null, 'leaving' => null, 'placement' => ['mode' => 'open', 'revision' => 0], 'browserEntrance' => null,
+                'nodes' => [], 'leadership' => null, 'leaving' => null, 'placement' => ['mode' => 'open', 'revision' => 0],
+                'browserEntrance' => null, 'voting' => null,
             ],
         ], JSON_THROW_ON_ERROR));
     }
 
     #[TestWith(['members', 2, ['kind' => 'leaving', 'successor' => null]])]
     #[TestWith(['membership', 1, ['kind' => 'leaving', 'successor' => null]])]
+    #[TestWith(['membership', 2, ['kind' => 'voting', 'voting' => null]])]
     #[TestWith(['membership', 2, ['kind' => 'roster']])]
     #[TestWith(['membership', 2, ['kind' => 'leadership', 'term' => 1]])]
     #[TestWith(['membership', 2, ['kind' => 'leaving']])]
@@ -997,7 +1016,8 @@ final class PeerTopicDTOTest extends TestCase
     public static function incompletePictures(): iterable
     {
         $whole = [
-            'nodes' => [], 'leadership' => null, 'leaving' => null, 'placement' => ['mode' => 'open', 'revision' => 0], 'browserEntrance' => null,
+            'nodes' => [], 'leadership' => null, 'leaving' => null, 'placement' => ['mode' => 'open', 'revision' => 0],
+            'browserEntrance' => null, 'voting' => null,
         ];
         yield 'node that is no entry' => [['nodes' => ['b']] + $whole];
         yield 'leadership flag as a number' => [['leadership' => ['term' => 0, 'leads' => 0]] + $whole];
@@ -1013,6 +1033,7 @@ final class PeerTopicDTOTest extends TestCase
         yield 'browser entrance as a bare state' => [['browserEntrance' => 'open'] + $whole];
         yield 'browser entrance without a state' => [['browserEntrance' => []] + $whole];
         yield 'unknown browser entrance state' => [['browserEntrance' => ['state' => 'blocked']] + $whole];
+        yield 'no word of voting' => [array_diff_key($whole, ['voting' => true])];
     }
 
     #[DataProvider('incompletePictures')]

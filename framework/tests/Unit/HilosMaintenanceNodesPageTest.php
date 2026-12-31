@@ -40,6 +40,7 @@ use Hilos\Tables\ProtectedMode\HilosMaintenanceNodesTable;
 use Hilos\Tests\Fixtures\WireContract;
 use Hilos\Tests\Fixtures\WireContractCase;
 use Hilos\Tests\Fixtures\WireContractServer;
+use Hilos\Tests\Unit\Cluster\Peer\PeerTestVoting;
 use Hilos\Tests\Unit\Cluster\Peer\NamedPeerTestTransport;
 use Hilos\Tests\Unit\Cluster\Peer\PeerTestLimits;
 use Hilos\Tests\Unit\Cluster\Peer\PeerTestMarkers;
@@ -323,7 +324,7 @@ final class HilosMaintenanceNodesPageTest extends MaintenanceNodesTestCase
         $leadership->method('term')->willReturn(7);
         Hilos::$cluster->registerLeadership($leadership);
         $server = new PeerServer('127.0.0.1', 0, NodeIdentity::of('node-a', 'Node node-a', NodeRole::Master, []), [],
-            PeerTestTls::unread(), PeerTestMarkers::shared());
+            PeerTestTls::unread(), PeerTestMarkers::shared(), ...PeerTestVoting::startupFor('node-a'));
         $pair = [];
         self::assertTrue(socket_create_pair(AF_UNIX, SOCK_STREAM, 0, $pair));
         [$near, $far] = $pair;
@@ -346,6 +347,7 @@ final class HilosMaintenanceNodesPageTest extends MaintenanceNodesTestCase
                 PeerTestMarkers::onWire(),
                 PeerTestStart::SAME,
                 PeerTestLimits::onWire(),
+                PeerTestVoting::forRole('node-b'),
                 null,
             ),
             new PeerProtectedModeNodeReportDTO('verifying', 7, ['node-a', 'node-b'], ['node-a'], 'node-a'),

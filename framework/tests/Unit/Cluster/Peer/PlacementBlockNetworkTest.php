@@ -318,7 +318,7 @@ final class PlacementBlockNetworkTest extends TestCase
         self::assertSame(NodePlacementReading::Open, $this->reading('a', 's'));
     }
 
-    public function testCordonReachesTheLeaderDuringTheLossOfItsQuorum(): void
+    public function testCordonIsRefusedDuringTheLossOfLeadership(): void
     {
         $voters = ['a', 't'];
         $this->master('a', voters: $voters);
@@ -331,9 +331,9 @@ final class PlacementBlockNetworkTest extends TestCase
         $this->network->within('a', $this->network->server('a')->bindLeaderCommands(...));
         $this->events['a']->onLostQuorum = function (): void {
             $leadership = Hilos::$cluster->leadership();
-            self::assertTrue($leadership->amLeader());
+            self::assertFalse($leadership->amLeader());
             self::assertFalse($leadership->hasQuorum());
-            self::assertCordonRefusal(($this->sendCordon('a', 's'))(), 'Node s: no_quorum (placement open, revision 0)');
+            self::assertCordonRefusal(($this->sendCordon('a', 's'))(), 'Node s: no_leader');
         };
 
         $voterLink->cut();
@@ -851,7 +851,7 @@ final class PlacementBlockNetworkTest extends TestCase
         $voters = $voters ?: [$nodeId];
         $this->network->within($nodeId, static function () use ($nodeId, $server, $events, $voters): void {
             $config = new ClusterConsensusConfig($nodeId, $voters, intdiv(count($voters), 2) + 1, 1000, 1000, 100);
-            $coordinator = new ClusterCoordinator($config, $server, $events);
+            $coordinator = PeerTestVoting::coordinator($config, $server, $events);
             Closure::bind(static function () use ($server, $coordinator): void {
                 $server->coordinator = $coordinator;
             }, null, PeerServer::class)();

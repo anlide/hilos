@@ -8,9 +8,16 @@ use Hilos\Core\Agent\Daemon\AgentStartSink;
 use Hilos\Cluster\Clock\ClusterClock;
 use Hilos\Cluster\Clock\ClusterClockReading;
 use Hilos\Cluster\ClusterContext;
+use Hilos\Cluster\Consensus\ClusterConsensusConfig;
+use Hilos\Cluster\Consensus\ClusterCoordinator;
 use Hilos\Cluster\Consensus\ConsensusInspection;
+use Hilos\Cluster\Consensus\ConsensusMesh;
 use Hilos\Cluster\Consensus\ConsensusRole;
+use Hilos\Cluster\Consensus\LocalVoterSet;
 use Hilos\Cluster\Leadership;
+use Hilos\Cluster\LeadershipObserver;
+use Hilos\Cluster\Peer\Topic\MembershipLeadership;
+use Hilos\Cluster\Peer\Topic\MembershipLeadershipClaim;
 use Hilos\Constants\HilosAgentType;
 use Hilos\Core\Agent\Config\AgentRegistryKey;
 use Hilos\Core\Agent\Config\AgentScope;
@@ -31,6 +38,7 @@ use Hilos\Socket\Client\WebSocketClient;
 use Hilos\Socket\Server\WebSocketServer;
 use Hilos\Socket\Server\WorkerServer;
 use Hilos\Socket\Worker\DTO\DaemonAgentMessageDTO;
+use Hilos\Tests\Unit\Cluster\Peer\PeerTestVoting;
 use LogicException;
 use PHPUnit\Framework\TestCase;
 use ReflectionMethod;
@@ -171,10 +179,54 @@ final class DaemonManagerStandingTest extends TestCase
         putenv('CLUSTER_NODE_NAME=Local node');
         putenv('CLUSTER_NODE_ROLE=slave');
         Hilos::$cluster = new ClusterContext();
+        $leadership = new MembershipLeadership();
+        $leadership->refresh(['n2' => new MembershipLeadershipClaim(4, true)]);
+        Hilos::$cluster->registerLeadership($leadership);
         $manager = new StandingTestDaemonManager();
         $worker = $manager->addCaptureServer();
         $manager->tickStandingAt(100.0);
         self::assertTrue($worker->frame(0)->standing->clustered);
+        self::assertNull($worker->frame(0)->standing->consensus);
+    }
+
+    public function testStandingAndInspectUseTheSavedPairsWhenAConnectedMasterHasADifferentFile(): void
+    {
+        $mesh = $this->createStub(ConsensusMesh::class);
+        $mesh->method('liveMasterFileId')->willReturnMap([
+            ['n2', PeerTestVoting::fileId('n2')],
+            ['n3', PeerTestVoting::fileId('replaced-n3')],
+        ]);
+        $cluster = $this->voterCluster(PeerTestVoting::local('n1', 4, 4, ['n1', 'n2', 'n3']), $mesh);
+        $inspection = $cluster->inspect();
+
+        $manager = new StandingTestDaemonManager();
+        $worker = $manager->addCaptureServer();
+        $manager->tickStandingAt(100.0);
+        $frame = $worker->frame(0)->toArray();
+        $counts = $frame[DaemonMasterStandingSignalData::consensus][DaemonMasterStandingSignalData::quorum];
+
+        self::assertSame([
+            DaemonMasterStandingSignalData::online => 2,
+            DaemonMasterStandingSignalData::masters => 3,
+            DaemonMasterStandingSignalData::needed => 2,
+        ], $counts);
+        self::assertSame(count($inspection['voterSet']['voters']), $counts[DaemonMasterStandingSignalData::masters]);
+        self::assertSame($inspection['quorumSize'], $counts[DaemonMasterStandingSignalData::needed]);
+        self::assertTrue($inspection['hasVote']);
+    }
+
+    public function testStandingHasNoConsensusBeforeAssemblyEvenWithAnInitialRecord(): void
+    {
+        $mesh = $this->createStub(ConsensusMesh::class);
+        $cluster = $this->voterCluster(PeerTestVoting::local('n1', voters: ['n1', 'n2', 'n3']), $mesh);
+        $inspection = $cluster->inspect();
+
+        $manager = new StandingTestDaemonManager();
+        $worker = $manager->addCaptureServer();
+        $manager->tickStandingAt(100.0);
+
+        self::assertSame(1, $inspection['voterSet']['number']);
+        self::assertSame(2, $inspection['quorumSize']);
         self::assertNull($worker->frame(0)->standing->consensus);
     }
 
@@ -314,6 +366,34 @@ final class DaemonManagerStandingTest extends TestCase
         $manager->tickStandingAt(160.0);
         self::assertSame(1, $worker->attempts);
         self::assertFalse($worker->frame(0)->standing->clustered);
+    }
+
+    /**
+     * @param LocalVoterSet $local Prepared state of the master's file
+     * @param ConsensusMesh $mesh Direct connections observed by the coordinator
+     * @return ClusterContext Cluster facade with a real coordinator reading that state
+     */
+    private function voterCluster(LocalVoterSet $local, ConsensusMesh $mesh): ClusterContext
+    {
+        putenv('CLUSTER_ENABLED=true');
+        putenv('CLUSTER_NODE_ID=n1');
+        putenv('CLUSTER_NODE_NAME=Local node');
+        putenv('CLUSTER_NODE_ROLE=master');
+
+        $cluster = new ClusterContext();
+        $coordinator = new ClusterCoordinator(
+            new ClusterConsensusConfig('n1', ['n1', 'n2', 'n3'], 2, 400, 800, 100),
+            $mesh,
+            $this->createStub(LeadershipObserver::class),
+            $local,
+            static function (): never {
+                throw new LogicException('Standing must not write voter state');
+            },
+        );
+        $coordinator->noteMembershipChanged();
+        $cluster->registerLeadership($coordinator);
+        Hilos::$cluster = $cluster;
+        return $cluster;
     }
 }
 

@@ -669,8 +669,10 @@ final class PeerFreezeTopicTest extends TestCase
 
     public function testTheNextEnableCanBeSentAfterTheRefusalReplaysOnTheSameSession(): void
     {
+        $this->addParticipant(NodeRole::Master);
+        $this->connect(self::FOLLOWER);
         $generation = $this->enable();
-        $this->stop(self::LEADER, self::WITNESS);
+        $this->stop(self::LEADER, self::WITNESS, self::FOLLOWER);
         $this->assertEffect(self::WITNESS, 'notifyInitiatorReady', 1);
         $relay = new FakeClusterInitiatorRelay();
         $this->network->within(self::WITNESS, static fn () => Hilos::$cluster->registerProtectedModeInitiatorRelay($relay));
@@ -4374,7 +4376,7 @@ final class PeerFreezeTopicTest extends TestCase
                 $observer->method('onBecameLeader')->willReturnCallback($mode->onBecameLeader(...));
                 $observer->method('onLostLeadership')->willReturnCallback($mode->onLostLeadership(...));
                 $observer->method('onQuorumLost')->willReturnCallback($mode->onFreezeAuthorityLost(...));
-                $consensus = new ClusterCoordinator(
+                $consensus = PeerTestVoting::coordinator(
                     new ClusterConsensusConfig($id, [self::LEADER, self::WITNESS, self::FOLLOWER], 2, 1000, 1000, 100),
                     $server,
                     $observer,

@@ -6,7 +6,6 @@ namespace Hilos\Tests\Unit\Cluster\Peer;
 
 use Closure;
 use Hilos\Cluster\Consensus\ClusterConsensusConfig;
-use Hilos\Cluster\Consensus\ClusterCoordinator;
 use Hilos\Cluster\NodeRole;
 use Hilos\Cluster\Peer\DTO\PeerAgentStatusDTO;
 use Hilos\Cluster\Peer\DTO\PeerDTO;
@@ -268,7 +267,7 @@ final class PlannedMoveWriteOrderNetworkTest extends TestCase
         $server = $this->network->server(self::LEADER);
         $events = new PlacementEvents($this->placements[self::LEADER]);
         $this->network->within(self::LEADER, static function () use ($server, $events): void {
-            $coordinator = new ClusterCoordinator(
+            $coordinator = PeerTestVoting::coordinator(
                 new ClusterConsensusConfig(self::LEADER, [self::LEADER], 1, 1000, 1000, 100), $server, $events,
             );
             Closure::bind(static function () use ($server, $coordinator): void {

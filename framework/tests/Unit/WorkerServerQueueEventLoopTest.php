@@ -8,11 +8,14 @@ use Hilos\Core\Analytics\VisitRestore;
 use Hilos\Cluster\Placement\PlacementId;
 use Hilos\Tests\Fixtures\SignalDispatcherFixture;
 use Closure;
+use ErrorException;
 
 use Hilos\Cluster\ClusterContext;
 use Hilos\Cluster\Probe\ClusterProbe;
+use Hilos\Constants\ExitCode;
 use Hilos\Constants\HilosAgentType;
 use Hilos\Constants\HilosPageConstants;
+use Hilos\Constants\LogStreamConstants;
 use Hilos\Constants\WorkerConstants;
 use Hilos\Constants\SignalTypeConstants;
 use Hilos\Constants\HilosSignalConstants;
@@ -24,6 +27,7 @@ use Hilos\Core\Agent\Daemon\AgentManagerDaemon;
 use Hilos\Core\Agent\Daemon\AgentStartSink;
 use Hilos\Core\Agent\DTO\AgentMessageDTOInterface;
 use Hilos\Core\Analytics\AnalyticsCollector;
+use Hilos\Core\Daemon\DaemonDeparture;
 use Hilos\Core\Daemon\DaemonManager;
 use Hilos\Core\Daemon\MaintenanceSubscribeHold;
 use Hilos\Core\Daemon\SignalDispatcher;
@@ -42,7 +46,10 @@ use Hilos\Core\Router\SignalType;
 use Hilos\Core\Sync\DTO\RtSyncCreatedSignalData;
 use Hilos\Environment\EnvAccessor;
 use Hilos\Files\Upload\UploadMemoryMaster;
+use Hilos\Fs\Exception\FileWriteException;
+use Hilos\Fs\FsPath;
 use Hilos\Hilos;
+use Hilos\Log\AgentLogStream;
 use Hilos\ProtectedMode\DTO\ProtectedModeEnableSignalData;
 use Hilos\ProtectedMode\FrozenAgentPlacement;
 use Hilos\ProtectedMode\ProtectedModeEntryGate;
@@ -895,6 +902,249 @@ final class WorkerServerQueueEventLoopTest extends TestCase
         $this->pump();
         self::assertSame(1, $journalProcess->stops);
         self::assertFalse($this->loop->hasReadyWork());
+    }
+
+    /**
+     * @param bool $hasLink Whether the first-wave process must wait for its exact IPC to close
+     * @param ?string $refused Destination occupied by a directory so the locked append fails even as root
+     * @param bool $beforeShutdown Whether the SIGCHLD sweep runs after the failure but before shutdown preparation
+     */
+    #[TestWith([true, null])]
+    #[TestWith([true, 'stdout'])]
+    #[TestWith([true, 'agent'])]
+    #[TestWith([false, 'stderr'])]
+    #[TestWith([false, 'stdout', true], 'before shutdown preparation')]
+    public function testFinalWorkerOutputAllowsShutdownToAdvance(bool $hasLink, ?string $refused, bool $beforeShutdown = false): void
+    {
+        $plain = $this->process(1);
+        $held = $this->process(2, true);
+        [$journal, $journalPeer] = $this->worker(2, true);
+        $this->server->request(HilosAgentType::HILOS_ANALYTICS_JOURNAL);
+        $this->send($journalPeer, new WorkerAgentStartedDTO(HilosAgentType::HILOS_ANALYTICS_JOURNAL, HilosAgentType::HILOS_ANALYTICS_JOURNAL));
+        $this->pump();
+        $this->clearFrames($journal);
+
+        [$plainLink, $plainPeer] = $hasLink ? $this->worker(1) : [null, null];
+        $workers = new ReflectionProperty(WorkerServer::class, 'workers');
+        $firstWave = new ReflectionProperty(WorkerServer::class, 'firstStopProcesses');
+        $retired = new ReflectionProperty(WorkerServer::class, 'retiredWorkerProcesses');
+        $stdout = new ReflectionProperty(Process::class, 'unreadStdOut');
+        $stderr = new ReflectionProperty(Process::class, 'unreadStdErr');
+        $logDirectory = sys_get_temp_dir() . '/hilos-worker-output-' . bin2hex(random_bytes(8));
+        self::assertTrue(mkdir($logDirectory));
+        $workerLog = $logDirectory . '/' . LogStreamConstants::WORKER_STREAM_PREFIX . WorkerConstants::TYPE_REGULAR
+            . LogStreamConstants::WORKER_TYPE_SEPARATOR . '1';
+        $agentId = 'regular';
+        $destinations = [
+            'stdout' => $workerLog . LogStreamConstants::STREAM_SUFFIX,
+            'stderr' => $workerLog . LogStreamConstants::ERROR_STREAM_SUFFIX,
+            'agent' => AgentLogStream::pathFor($logDirectory, $agentId, false),
+        ];
+        new ReflectionProperty(WorkerServer::class, 'cachedLogDirectory')->setValue($this->server, $logDirectory);
+        if ($refused !== null) {
+            self::assertTrue(mkdir($destinations[$refused]));
+        }
+        if ($refused === 'stdout') {
+            $this->daemon->diagnosticFailure = new RuntimeException('Shutdown standard error is unavailable');
+        }
+        if ($beforeShutdown) {
+            new ReflectionProperty(WorkerServer::class, 'minRegular')->setValue($this->server, 1);
+            new ReflectionProperty(WorkerServer::class, 'maxRegular')->setValue($this->server, 1);
+            Hilos::$ac = new AnalyticsCollector();
+            Hilos::$ac->openWsConnection('final-connection', null);
+        }
+        $publicationFailure = $refused !== null ? new FileWriteException('Voter set directory sync failed') : null;
+        $mainLog = new ReflectionProperty(Logger::class, 'logFile');
+        $errorLog = new ReflectionProperty(Logger::class, 'errorLogFile');
+        $previousMainLog = $mainLog->getValue();
+        $previousErrorLog = $errorLog->getValue();
+        $reporting = error_reporting(error_reporting() | E_WARNING);
+        $handler = [$this->daemon, 'errorHandler'];
+        set_error_handler($handler);
+        ob_start();
+        try {
+            if ($beforeShutdown) {
+                $plain->running = false;
+                self::assertTrue(posix_kill(getmypid(), SIGCHLD));
+                $this->loop->tick(); // SIGCHLD makes the sweep ready for the next dispatch.
+                self::assertSame(0, $plain->ticks);
+            }
+            if ($publicationFailure !== null) {
+                $this->daemon->requestVoterSetFailureStop($publicationFailure);
+            } else {
+                $this->daemon->handleShutdown();
+            }
+            $prepare = new ReflectionMethod(DaemonManager::class, 'initiateShutdown');
+            if (!$beforeShutdown) {
+                $prepare->invoke($this->daemon);
+            }
+            $plain->running = false;
+            if ($plainPeer !== null) {
+                self::assertTrue(posix_kill(getmypid(), SIGCHLD));
+                $this->pump();
+                self::assertSame($plain, $workers->getValue($this->server)['regular:1'][WorkerConstants::FIELD_WORKER_PROCESS]);
+                self::assertSame([$plain], array_values($firstWave->getValue($this->server)));
+                self::assertNull($this->server->pendingStopDispatch());
+                self::assertFalse($this->server->isReadyToShutdown());
+            }
+
+            $agentMessage = '[2026-01-02T03:04:05.678Z] final agent line';
+            $stdout->setValue($plain, "final worker line\n" . Logger::AGENT_LOG_MARKER . implode(Logger::AGENT_LOG_FIELD_SEPARATOR, [
+                $agentId, Logger::LEVEL_INFO, $agentMessage,
+            ]) . "\n");
+            $stderr->setValue($plain, 'final error tail');
+            if ($plainPeer !== null) {
+                self::assertTrue(socket_shutdown($plainPeer, 1));
+            } elseif (!$beforeShutdown) {
+                self::assertTrue(posix_kill(getmypid(), SIGCHLD));
+            }
+            if ($beforeShutdown) {
+                self::assertFalse(new ReflectionProperty(WorkerServer::class, 'queuesStopping')->getValue($this->server));
+                $this->loop->tick();
+                self::assertSame(1, $plain->ticks);
+                self::assertArrayNotHasKey('regular:1', $workers->getValue($this->server));
+                self::assertNull($this->server->pendingStopDispatch());
+                self::assertSame(0, $this->server->workerOrders);
+                $prepare->invoke($this->daemon);
+                self::assertSame(0, $plain->stops);
+            }
+            $this->pump();
+            self::assertNull($plainLink?->getSocket());
+            self::assertArrayNotHasKey('regular:1', $workers->getValue($this->server));
+            self::assertSame([], $retired->getValue($this->server));
+            self::assertSame([], $firstWave->getValue($this->server));
+            self::assertNotNull($this->server->pendingStopDispatch());
+            self::assertSame([], $this->frames($journal));
+            self::assertSame(0, $held->stops);
+            self::assertFalse($this->server->isReadyToShutdown());
+
+            $expected = [
+                'stdout' => "final worker line\n",
+                'stderr' => "final error tail\n",
+                'agent' => "[2026-01-02T03:04:05.678Z] [INFO] final agent line\n",
+            ];
+            foreach ($destinations as $name => $path) {
+                if ($name !== $refused) {
+                    self::assertSame($expected[$name], file_get_contents($path));
+                }
+            }
+
+            new ReflectionMethod(DaemonManager::class, 'dispatchSignals')->invoke($this->daemon);
+            $this->pump();
+            $frames = $this->frames($journal);
+            if ($beforeShutdown) {
+                self::assertSame([DaemonAgentMessageDTO::MESSAGE_TYPE, AgentStopDTO::MESSAGE_TYPE], array_column($frames, WorkerDTO::TYPE));
+                self::assertSame(HilosSignalConstants::ANALYTICS_JOURNAL_APPEND, $frames[0]['signal']['signalName']);
+            } else {
+                self::assertSame([AgentStopDTO::MESSAGE_TYPE], array_column($frames, WorkerDTO::TYPE));
+            }
+            self::assertSame(0, $held->stops);
+            self::assertTrue($journal->awaitsStopReport(HilosAgentType::HILOS_ANALYTICS_JOURNAL));
+            $this->send($journalPeer, new WorkerAgentStoppedDTO(HilosAgentType::HILOS_ANALYTICS_JOURNAL));
+            $this->pump();
+            self::assertSame(1, $held->stops);
+            $held->running = false;
+            self::assertTrue(posix_kill(getmypid(), SIGCHLD));
+            $this->pump();
+            self::assertFalse($this->server->isReadyToShutdown(), 'the held process still has its link');
+            self::assertTrue(socket_shutdown($journalPeer, 1));
+            $this->pump();
+            self::assertTrue($this->server->isReadyToShutdown());
+            self::assertFalse($this->loop->hasReadyWork());
+            if ($beforeShutdown) {
+                self::assertSame(1, $plain->ticks);
+                self::assertSame(0, $this->server->workerOrders);
+            }
+            $restored = set_error_handler($handler);
+            restore_error_handler();
+            self::assertSame($handler, $restored);
+            self::assertSame($publicationFailure, new ReflectionProperty(DaemonManager::class, 'voterSetWriteFailure')->getValue($this->daemon));
+            $departure = new ReflectionProperty(DaemonManager::class, 'departure')->getValue($this->daemon);
+            self::assertSame($publicationFailure !== null ? ExitCode::ERROR : ExitCode::SUCCESS, $departure->exitCode());
+        } finally {
+            ob_end_clean();
+            restore_error_handler();
+            error_reporting($reporting);
+            $mainLog->setValue(null, $previousMainLog);
+            $errorLog->setValue(null, $previousErrorLog);
+            foreach ($destinations as $path) {
+                if (is_dir($path)) {
+                    FsPath::removeDirectory($path);
+                } else {
+                    FsPath::delete($path);
+                }
+            }
+            FsPath::removeDirectory($logDirectory);
+        }
+    }
+
+    public function testWorkerLogRefusalBeforeShutdownStillReachesTheManager(): void
+    {
+        $process = $this->process(1);
+        $file = tempnam(sys_get_temp_dir(), 'hilos-worker-output-');
+        self::assertIsString($file);
+        new ReflectionProperty(WorkerServer::class, 'cachedLogDirectory')->setValue($this->server, $file);
+        new ReflectionProperty(Process::class, 'unreadStdOut')->setValue($process, "worker line\n");
+        $reporting = error_reporting(error_reporting() | E_WARNING);
+        set_error_handler([$this->daemon, 'errorHandler']);
+        try {
+            $this->expectException(ErrorException::class);
+            $this->expectExceptionMessage('Failed to open stream');
+            self::assertTrue(posix_kill(getmypid(), SIGCHLD));
+            $this->pump();
+        } finally {
+            restore_error_handler();
+            error_reporting($reporting);
+            FsPath::delete($file);
+        }
+    }
+
+    public function testFinalWorkerLogRefusalFailsAnOrdinaryShutdown(): void
+    {
+        $process = $this->process(1);
+        $blockedDirectory = tempnam(sys_get_temp_dir(), 'hilos-worker-output-');
+        self::assertIsString($blockedDirectory);
+        $diagnostic = tempnam(sys_get_temp_dir(), 'hilos-master-diagnostic-');
+        self::assertIsString($diagnostic);
+        new ReflectionProperty(WorkerServer::class, 'cachedLogDirectory')->setValue($this->server, $blockedDirectory);
+        $departure = new ReflectionProperty(DaemonManager::class, 'departure');
+        $mainLog = new ReflectionProperty(Logger::class, 'logFile');
+        $errorLog = new ReflectionProperty(Logger::class, 'errorLogFile');
+        $previousMainLog = $mainLog->getValue();
+        $previousErrorLog = $errorLog->getValue();
+        Logger::useProcessOutput();
+        Logger::setLogFile($diagnostic);
+        $reporting = error_reporting(error_reporting() | E_WARNING);
+        set_error_handler([$this->daemon, 'errorHandler']);
+        try {
+            $this->daemon->handleShutdown();
+            new ReflectionMethod(DaemonManager::class, 'initiateShutdown')->invoke($this->daemon);
+            self::assertSame(1, $process->stops);
+            self::assertSame(DaemonDeparture::Stopped, $departure->getValue($this->daemon));
+
+            $process->running = false;
+            new ReflectionProperty(Process::class, 'unreadStdOut')->setValue($process, "final worker line\n");
+            self::assertTrue(posix_kill(getmypid(), SIGCHLD));
+            $warning = null;
+            try {
+                $this->pump();
+            } catch (ErrorException $failure) {
+                $warning = $failure;
+            }
+            self::assertSame(DaemonDeparture::Failed, $departure->getValue($this->daemon));
+            self::assertSame(ExitCode::ERROR, $departure->getValue($this->daemon)->exitCode());
+            self::assertInstanceOf(ErrorException::class, $warning);
+            self::assertSame(E_WARNING, $warning->getSeverity());
+            self::assertStringContainsString('Failed to open stream', $warning->getMessage());
+            self::assertStringContainsString($warning->getMessage(), file_get_contents($diagnostic));
+        } finally {
+            restore_error_handler();
+            error_reporting($reporting);
+            $mainLog->setValue(null, $previousMainLog);
+            $errorLog->setValue(null, $previousErrorLog);
+            FsPath::delete($blockedDirectory);
+            FsPath::delete($diagnostic);
+        }
     }
 
     /** A retired child remains a blocker, and old barrier generations cannot stop a replacement. */
@@ -1821,6 +2071,24 @@ final class QueueLoopChild extends Process
 
 final class QueueLoopDaemon extends DaemonManager
 {
+    public ?RuntimeException $diagnosticFailure = null;
+
+    /** @param string $message PHP warning sent to the master's diagnostic sink */
+    protected function logError(string $message): void
+    {
+        if ($this->diagnosticFailure !== null) {
+            throw $this->diagnosticFailure;
+        }
+
+        parent::logError($message);
+    }
+
+    /** @param string $message Departure diagnostic sent to the same sink */
+    protected function logException(string $message): void
+    {
+        $this->logError($message);
+    }
+
     /** @return SignalRouter Controlled destinations for the real master dispatch */
     protected function createSignalRouter(): SignalRouter
     {

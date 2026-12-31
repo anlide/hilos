@@ -17,6 +17,7 @@ use Hilos\Cluster\Peer\DTO\PeerWelcomeDTO;
 use Hilos\Cluster\Peer\PeerAddress;
 use Hilos\Cluster\Peer\PeerMarkers;
 use Hilos\Cluster\Peer\PeerProtocol;
+use Hilos\Cluster\Peer\Topic\MembershipVoting;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 
@@ -73,6 +74,7 @@ final class PeerHandshakeDTOTest extends TestCase
         $welcome = new PeerWelcomeDTO(
             PeerProtocol::VERSION, 'node-b', 'Node node-b', NodeRole::Master,
             [], [], PeerTestStart::SAME, PeerTestLimits::onWire(), $keepNew,
+            voting: PeerTestVoting::forRole('node-b'),
             session: PeerTestSession::fresh(),
         );
 
@@ -90,6 +92,7 @@ final class PeerHandshakeDTOTest extends TestCase
         $payload = new PeerWelcomeDTO(
             PeerProtocol::VERSION, 'node-b', 'Node node-b', NodeRole::Master,
             [], [], PeerTestStart::SAME, PeerTestLimits::onWire(), true,
+            voting: PeerTestVoting::forRole('node-b'),
             session: PeerTestSession::fresh(),
         )->toArray();
         $payload[PeerWelcomeDTO::FIELD_KEEP_NEW] = $value;
@@ -132,6 +135,7 @@ final class PeerHandshakeDTOTest extends TestCase
         $hello = new PeerHelloDTO(
             PeerProtocol::VERSION, 'node-a', 'Node node-a', NodeRole::Master, ['gpu-local', 'ssd'],
             $markers, PeerTestStart::SAME, PeerTestLimits::onWire(),
+            PeerTestVoting::forRole('node-a'),
         );
 
         $parsed = PeerDTO::fromWire($hello->toJson());
@@ -153,6 +157,7 @@ final class PeerHandshakeDTOTest extends TestCase
         $welcome = new PeerWelcomeDTO(
             PeerProtocol::VERSION, 'node-b', 'Node node-b', NodeRole::Slave,
             [], $markers, PeerTestStart::SAME, PeerTestLimits::onWire(), true,
+            voting: null,
             session: PeerTestSession::fresh(),
         );
 
@@ -167,28 +172,65 @@ final class PeerHandshakeDTOTest extends TestCase
         $this->assertSame($markers, $parsed->markers);
     }
 
-    public function testHelloAndWelcomePreserveTheKnownTermThroughTheWire(): void
+    /** @param NodeRole $role Role whose voting field accompanies its known term */
+    #[TestWith([NodeRole::Master])]
+    #[TestWith([NodeRole::Slave])]
+    public function testHelloAndWelcomeCarryVotingSeparatelyFromTheKnownTerm(NodeRole $role): void
     {
+        $voting = $role === NodeRole::Master
+            ? MembershipVoting::fromLocal(PeerTestVoting::local('node-a', currentTerm: 4, recordTerm: 3), ['node-a'])
+            : null;
         foreach ([PeerHelloDTO::class, PeerWelcomeDTO::class] as $type) {
             $frame = new $type(
-                PeerProtocol::VERSION,
-                'node-a',
-                'Node A',
-                NodeRole::Master,
-                [],
-                [],
-                PeerTestStart::SAME,
-                PeerTestLimits::onWire(),
+                PeerProtocol::VERSION, 'node-a', 'Node A', $role, [], [], PeerTestStart::SAME, PeerTestLimits::onWire(),
                 ...self::ownFields($type),
                 knownTerm: 7,
                 session: PeerTestSession::fresh(),
+                voting: $voting,
             );
 
             $parsed = PeerDTO::fromWire($frame->toJson());
-
             $this->assertInstanceOf($type, $parsed);
             $this->assertSame(7, $parsed->knownTerm);
+            $this->assertSame($role, $parsed->role);
+            $this->assertArrayHasKey('voting', $frame->toArray());
+            $this->assertEquals($voting, $parsed->voting);
         }
+    }
+
+    /**
+     * @param array<string, mixed> $fields Submitted role and voting fields
+     * @param string $message Expected reason for refusing the handshake
+     */
+    #[DataProvider('invalidVotingFields')]
+    public function testHelloAndWelcomeRequireVotingForTheirRole(array $fields, string $message): void
+    {
+        foreach ([PeerHelloDTO::class, PeerWelcomeDTO::class] as $type) {
+            $payload = new $type(
+                PeerProtocol::VERSION, 'node-a', 'Node A', NodeRole::Master, [], [], PeerTestStart::SAME, PeerTestLimits::onWire(),
+                ...self::ownFields($type), voting: PeerTestVoting::forRole('node-a'), session: PeerTestSession::fresh(),
+            )->toArray();
+            unset($payload['voting']);
+            try {
+                PeerDTO::fromWire(json_encode(array_replace($payload, $fields), JSON_THROW_ON_ERROR));
+                self::fail('Voting fields must match the sender role');
+            } catch (PeerTransportException $failure) {
+                self::assertStringContainsString($message, $failure->getMessage());
+            }
+        }
+    }
+
+    /** @return iterable<string, array{array<string, mixed>, string}> Mistyped or inconsistent voting fields */
+    public static function invalidVotingFields(): iterable
+    {
+        $initial = PeerTestVoting::forRole('node-a')->toArray();
+        yield 'missing' => [[], 'voting'];
+        yield 'scalar' => [['voting' => true], 'voting'];
+        yield 'master without a fact' => [['voting' => null], 'requires an object for a master'];
+        yield 'slave with a fact' => [['role' => NodeRole::Slave->value, 'voting' => $initial], 'null for a slave'];
+        yield 'incorrect majority' => [['voting' => array_replace($initial, ['quorumSize' => 2])], 'quorum'];
+        yield 'initial without pairs' => [['voting' => array_replace($initial, ['initialPairs' => null])], 'state'];
+        yield 'duplicate names' => [['voting' => array_replace($initial, ['initialVoters' => ['a', 'a']])], 'distinct'];
     }
 
     /**
@@ -209,6 +251,7 @@ final class PeerHandshakeDTOTest extends TestCase
                 PeerTestStart::SAME,
                 PeerTestLimits::onWire(),
                 ...self::ownFields($type),
+                voting: PeerTestVoting::forRole('node-a'),
                 session: PeerTestSession::fresh(),
             )->toArray();
             unset($payload['knownTerm']);
@@ -235,6 +278,7 @@ final class PeerHandshakeDTOTest extends TestCase
         $welcome = new PeerWelcomeDTO(
             PeerProtocol::VERSION, 'node-b', 'Node node-b', NodeRole::Slave,
             [], [], PeerTestStart::SAME, PeerTestLimits::onWire(), true,
+            voting: null,
             session: PeerTestSession::fresh(),
         );
         $parsed = PeerDTO::fromWire($welcome->toJson());
@@ -263,6 +307,7 @@ final class PeerHandshakeDTOTest extends TestCase
             $payload = new $type(
                 PeerProtocol::VERSION, 'node-a', 'Node A', NodeRole::Master,
                 [], [], PeerTestStart::SAME, PeerTestLimits::onWire(), ...self::ownFields($type),
+                voting: PeerTestVoting::forRole('node-a'),
                 session: PeerTestSession::fresh(),
             )->toArray();
             unset($payload[PeerHandshakeDTO::FIELD_NODE_NAME]);
@@ -281,11 +326,14 @@ final class PeerHandshakeDTOTest extends TestCase
         foreach ([PeerHelloDTO::class, PeerWelcomeDTO::class] as $type) {
             $dto = new $type(
                 PeerProtocol::VERSION, 'a', 'A', NodeRole::Master,
-                [], [], PeerTestStart::SAME, PeerTestLimits::onWire(), ...self::ownFields($type), session: $session,
+                [], [], PeerTestStart::SAME, PeerTestLimits::onWire(), ...self::ownFields($type),
+                voting: PeerTestVoting::forRole('a'), session: $session,
             );
             self::assertEquals($session, PeerDTO::fromWire($dto->toJson())->session);
         }
-        $hello = new PeerHelloDTO(PeerProtocol::VERSION, 'a', 'A', NodeRole::Master, [], [], PeerTestStart::SAME, PeerTestLimits::onWire());
+        $hello = new PeerHelloDTO(
+            PeerProtocol::VERSION, 'a', 'A', NodeRole::Master, [], [], PeerTestStart::SAME, PeerTestLimits::onWire(), PeerTestVoting::forRole('a'),
+        );
         self::assertNull(PeerDTO::fromWire($hello->toJson())->session);
     }
 
@@ -298,7 +346,7 @@ final class PeerHandshakeDTOTest extends TestCase
     {
         $welcome = new PeerWelcomeDTO(
             PeerProtocol::VERSION, 'a', 'A', NodeRole::Master,
-            [], [], PeerTestStart::SAME, PeerTestLimits::onWire(), true, session: PeerTestSession::fresh(),
+            [], [], PeerTestStart::SAME, PeerTestLimits::onWire(), true, voting: PeerTestVoting::forRole('a'), session: PeerTestSession::fresh(),
         );
         $this->expectException(PeerTransportException::class);
         PeerDTO::fromWire(json_encode([...$welcome->toArray(), 'session' => $session], JSON_THROW_ON_ERROR));
@@ -310,6 +358,7 @@ final class PeerHandshakeDTOTest extends TestCase
             $payload = new $type(
                 PeerProtocol::VERSION, 'a', 'A', NodeRole::Master,
                 [], [], PeerTestStart::SAME, PeerTestLimits::onWire(), ...self::ownFields($type),
+                voting: PeerTestVoting::forRole('node-a'),
                 session: PeerTestSession::fresh(),
             )->toArray();
             unset($payload['session']);
@@ -341,7 +390,8 @@ final class PeerHandshakeDTOTest extends TestCase
         foreach ([PeerHelloDTO::class, PeerWelcomeDTO::class] as $type) {
             $frame = new $type(
                 PeerProtocol::VERSION, 'node-a', 'Node A', NodeRole::Master, [], PeerTestMarkers::onWire(),
-                PeerTestStart::SAME, PeerTestLimits::onWire(), ...self::ownFields($type), session: PeerTestSession::fresh(),
+                PeerTestStart::SAME, PeerTestLimits::onWire(), ...self::ownFields($type),
+                voting: PeerTestVoting::forRole('node-a'), session: PeerTestSession::fresh(),
             );
 
             $parsed = PeerDTO::fromWire($frame->toJson());
@@ -356,6 +406,7 @@ final class PeerHandshakeDTOTest extends TestCase
         $hello = new PeerHelloDTO(
             PeerProtocol::VERSION, 'node-a', 'Node A', NodeRole::Master,
             [], PeerTestMarkers::onWire(), PeerTestStart::SAME, PeerTestLimits::onWire(),
+            PeerTestVoting::forRole('node-a'),
         );
         $payload = $hello->toArray();
         unset($payload['start']);
@@ -371,6 +422,7 @@ final class PeerHandshakeDTOTest extends TestCase
         $welcome = new PeerWelcomeDTO(
             PeerProtocol::VERSION, 'node-a', 'Node A', NodeRole::Master,
             [], PeerTestMarkers::onWire(), PeerTestStart::SAME, PeerTestLimits::onWire(), true,
+            voting: PeerTestVoting::forRole('node-a'),
             session: PeerTestSession::fresh(),
         );
 
@@ -391,6 +443,7 @@ final class PeerHandshakeDTOTest extends TestCase
             PeerHandshakeDTO::FIELD_KNOWN_TERM => 0,
             PeerHandshakeDTO::FIELD_SESSION => null,
             PeerHandshakeDTO::FIELD_LIMITS => PeerTestLimits::onWire()->toArray(),
+            PeerHandshakeDTO::FIELD_VOTING => PeerTestVoting::forRole('node-a')->toArray(),
         ]);
     }
 
@@ -409,6 +462,7 @@ final class PeerHandshakeDTOTest extends TestCase
             PeerHandshakeDTO::FIELD_KNOWN_TERM => 0,
             PeerHandshakeDTO::FIELD_SESSION => null,
             PeerHandshakeDTO::FIELD_LIMITS => PeerTestLimits::onWire()->toArray(),
+            PeerHandshakeDTO::FIELD_VOTING => PeerTestVoting::forRole('node-a')->toArray(),
         ]);
     }
 
@@ -432,6 +486,7 @@ final class PeerHandshakeDTOTest extends TestCase
             PeerHandshakeDTO::FIELD_KNOWN_TERM => 0,
             PeerHandshakeDTO::FIELD_SESSION => null,
             PeerHandshakeDTO::FIELD_LIMITS => PeerTestLimits::onWire()->toArray(),
+            PeerHandshakeDTO::FIELD_VOTING => PeerTestVoting::forRole('node-a')->toArray(),
         ]);
     }
 
@@ -460,6 +515,7 @@ final class PeerHandshakeDTOTest extends TestCase
             PeerHandshakeDTO::FIELD_KNOWN_TERM => 0,
             PeerHandshakeDTO::FIELD_SESSION => null,
             PeerHandshakeDTO::FIELD_LIMITS => PeerTestLimits::onWire()->toArray(),
+            PeerHandshakeDTO::FIELD_VOTING => PeerTestVoting::forRole('node-a')->toArray(),
         ]);
     }
 
@@ -481,6 +537,7 @@ final class PeerHandshakeDTOTest extends TestCase
             PeerHandshakeDTO::FIELD_KNOWN_TERM => 0,
             PeerHandshakeDTO::FIELD_SESSION => null,
             PeerHandshakeDTO::FIELD_LIMITS => PeerTestLimits::onWire()->toArray(),
+            PeerHandshakeDTO::FIELD_VOTING => PeerTestVoting::forRole('node-a')->toArray(),
         ]);
 
         $this->assertNull($hello->address);
@@ -505,6 +562,7 @@ final class PeerHandshakeDTOTest extends TestCase
             PeerHandshakeDTO::FIELD_KNOWN_TERM => 0,
             PeerHandshakeDTO::FIELD_SESSION => null,
             PeerHandshakeDTO::FIELD_LIMITS => PeerTestLimits::onWire()->toArray(),
+            PeerHandshakeDTO::FIELD_VOTING => PeerTestVoting::forRole('node-a')->toArray(),
         ]);
     }
 
@@ -521,6 +579,7 @@ final class PeerHandshakeDTOTest extends TestCase
             PeerHandshakeDTO::FIELD_KNOWN_TERM => 0,
             PeerHandshakeDTO::FIELD_SESSION => null,
             PeerHandshakeDTO::FIELD_LIMITS => PeerTestLimits::onWire()->toArray(),
+            PeerHandshakeDTO::FIELD_VOTING => PeerTestVoting::forRole('node-a')->toArray(),
         ]);
     }
 
@@ -542,6 +601,7 @@ final class PeerHandshakeDTOTest extends TestCase
             PeerHandshakeDTO::FIELD_KNOWN_TERM => 0,
             PeerHandshakeDTO::FIELD_SESSION => null,
             PeerHandshakeDTO::FIELD_LIMITS => PeerTestLimits::onWire()->toArray(),
+            PeerHandshakeDTO::FIELD_VOTING => PeerTestVoting::forRole('node-a')->toArray(),
         ]);
     }
 
@@ -565,6 +625,7 @@ final class PeerHandshakeDTOTest extends TestCase
             PeerHandshakeDTO::FIELD_KNOWN_TERM => 0,
             PeerHandshakeDTO::FIELD_SESSION => null,
             PeerHandshakeDTO::FIELD_LIMITS => PeerTestLimits::onWire()->toArray(),
+            PeerHandshakeDTO::FIELD_VOTING => PeerTestVoting::forRole('node-a')->toArray(),
         ]);
     }
 
@@ -592,6 +653,7 @@ final class PeerHandshakeDTOTest extends TestCase
             PeerTestMarkers::onWire(),
             PeerTestStart::SAME,
             PeerTestLimits::onWire(),
+            PeerTestVoting::forRole('node-a'),
             PeerAddress::fromString('10.0.0.1:8095'),
         );
 
@@ -607,6 +669,7 @@ final class PeerHandshakeDTOTest extends TestCase
         $hello = new PeerHelloDTO(
             PeerProtocol::VERSION, 'node-a', 'Node node-a', NodeRole::Master,
             [], PeerTestMarkers::onWire(), PeerTestStart::SAME, PeerTestLimits::onWire(),
+            PeerTestVoting::forRole('node-a'),
         );
 
         $parsed = PeerDTO::fromWire($hello->toJson());
@@ -627,6 +690,7 @@ final class PeerHandshakeDTOTest extends TestCase
             PeerHandshakeDTO::FIELD_KNOWN_TERM => 0,
             PeerHandshakeDTO::FIELD_SESSION => null,
             PeerHandshakeDTO::FIELD_LIMITS => PeerTestLimits::onWire()->toArray(),
+            PeerHandshakeDTO::FIELD_VOTING => PeerTestVoting::forRole('node-a')->toArray(),
         ]);
 
         $this->assertSame(['gpu-local', 'ssd'], $hello->capabilities);

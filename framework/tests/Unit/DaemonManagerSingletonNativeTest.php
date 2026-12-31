@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Unit;
 
+use Hilos\Tests\Unit\Cluster\Peer\PeerTestVoting;
 use Hilos\Tests\Fixtures\SignalDispatcherFixture;
 use Closure;
 use Generator;
@@ -216,7 +217,7 @@ final class DaemonManagerSingletonNativeTest extends TestCase
         ]);
     }
 
-    public function testRealLossBeforeRoleSwapCancelsOldOpportunityAndPreservesOtherConsumers(): void
+    public function testRealLossCancelsOldOpportunityAndPreservesOtherConsumers(): void
     {
         $coordinator = $this->coordinator();
         $this->invoke('attachRoleTickEventLoop');
@@ -236,7 +237,7 @@ final class DaemonManagerSingletonNativeTest extends TestCase
         $beforeEpoch = $epoch;
         $beforeReadiness = $readiness;
         $coordinator->onRequestVote(new PeerRequestVoteDTO(2, 'b'));
-        $this->assertTrue($this->manager->leaderDuringLoss, 'observer runs before the real coordinator swaps roles');
+        $this->assertFalse($this->manager->leaderDuringLoss, 'leadership is closed before the loss observer runs');
         $this->assertFalse($coordinator->amLeader());
         $this->assertFalse($this->runnable());
         $this->assertNull($roleTimer->getDeadline());
@@ -427,8 +428,9 @@ final class DaemonManagerSingletonNativeTest extends TestCase
     private function coordinator(): ClusterCoordinator
     {
         $mesh = $this->createMock(ConsensusMesh::class);
-        $mesh->method('onlineMasterIds')->willReturn(['a', 'b', 'c']);
-        $coordinator = new ClusterCoordinator(
+        $mesh->method('liveMasterFileId')->willReturnCallback(static fn (string $nodeId): ?string =>
+            in_array($nodeId, ['a', 'b', 'c'], true) ? PeerTestVoting::fileId($nodeId) : null);
+        $coordinator = PeerTestVoting::coordinator(
             new ClusterConsensusConfig('a', ['a', 'b', 'c'], 2, 1000, 1000, 100), $mesh, $this->manager,
         );
         $this->context($coordinator);

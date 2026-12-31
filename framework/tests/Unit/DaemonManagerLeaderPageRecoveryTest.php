@@ -36,6 +36,7 @@ use Hilos\Socket\Client\WebSocketClient;
 use Hilos\Socket\Server\WebSocketServer;
 use Hilos\Socket\WebSocket\DTO\WebSocketPageSubscribeSignalDTO;
 use Hilos\Tests\Fixtures\SignalDispatcherFixture;
+use Hilos\Tests\Unit\Cluster\Peer\PeerTestVoting;
 use PHPUnit\Framework\Attributes\TestWith;
 use PHPUnit\Framework\TestCase;
 use ReflectionMethod;
@@ -199,6 +200,7 @@ final class DaemonManagerLeaderPageRecoveryTest extends TestCase
         $this->consensus->triggerDesignatedElection();
         $this->consensus->tick(0.0);
         $this->consensus->onVoteReply(new PeerVoteReplyDTO(4, true, 'first'));
+        $this->consensus->onVoteReply(new PeerVoteReplyDTO(4, true, 'other'));
         $this->tick();
         $this->assertTrue($this->consensus->amLeader());
         $this->assertFrame('tab');
@@ -222,7 +224,7 @@ final class DaemonManagerLeaderPageRecoveryTest extends TestCase
         $this->assertNull(Hilos::$sr->getNextQueuedSignal());
         $this->assertFalse($this->loop->hasReadyWork());
         $this->consensus->onHeartbeat(new PeerHeartbeatDTO(3, 'first', true));
-        $this->mesh->online = ['source'];
+        $this->mesh->online = ['source', 'first'];
         $this->consensus->tick(0.0);
         $this->tick();
         $this->assertNull(Hilos::$sr->getNextQueuedSignal());
@@ -231,7 +233,7 @@ final class DaemonManagerLeaderPageRecoveryTest extends TestCase
         $this->consensus->tick(0.0);
         $this->tick();
         $this->assertFrame('tab');
-        $this->mesh->online = ['source'];
+        $this->mesh->online = ['source', 'first'];
         $this->consensus->tick(0.0);
         $this->tick();
         $this->mesh->online = ['source', 'first', 'other'];
@@ -368,14 +370,14 @@ final class DaemonManagerLeaderPageRecoveryTest extends TestCase
         for ($index = 0; $index < 64; ++$index) {
             $this->assertFrame('tab-' . $index);
         }
-        $this->mesh->online = ['source'];
+        $this->mesh->online = ['source', 'first'];
         $this->consensus->tick(0.0);
         $this->tick();
         $this->assertNull(Hilos::$sr->getNextQueuedSignal());
         $this->assertFalse($this->loop->hasReadyWork());
         $this->consensus->tick(0.0);
         $this->assertFalse($this->loop->hasReadyWork());
-        $this->mesh->online = ['source', 'first'];
+        $this->mesh->online = ['source', 'first', 'other'];
         $this->consensus->tick(0.0);
         $this->assertTrue($this->loop->hasReadyWork());
         $this->tick();
@@ -389,9 +391,9 @@ final class DaemonManagerLeaderPageRecoveryTest extends TestCase
         $this->subscribe('tab');
         $this->tick();
         $this->assertFrame('tab');
-        $this->mesh->online = ['source'];
-        $this->consensus->tick(0.0);
         $this->mesh->online = ['source', 'first'];
+        $this->consensus->tick(0.0);
+        $this->mesh->online = ['source', 'first', 'other'];
         $this->consensus->tick(0.0);
         $this->loop->runOnce();
         $this->assertNull(Hilos::$sr->getNextQueuedSignal());
@@ -410,9 +412,9 @@ final class DaemonManagerLeaderPageRecoveryTest extends TestCase
             $this->tick();
             $this->assertFrame('tab');
             $revision = $this->consensus->epochRevision();
-            $this->mesh->online = ['source'];
-            $this->consensus->noteMembershipChanged();
             $this->mesh->online = ['source', 'first'];
+            $this->consensus->noteMembershipChanged();
+            $this->mesh->online = ['source', 'first', 'other'];
             $this->consensus->noteMembershipChanged();
             $this->assertSame($revision + 2, $this->consensus->epochRevision());
             $this->assertSame('first', $this->consensus->leaderId());
@@ -552,8 +554,8 @@ final class DaemonManagerLeaderPageRecoveryTest extends TestCase
 
     private function coordinator(): ClusterCoordinator
     {
-        $coordinator = new ClusterCoordinator(
-            new ClusterConsensusConfig('source', ['source', 'first', 'other'], 2, 1000, 1000, 100),
+        $coordinator = PeerTestVoting::coordinator(
+            new ClusterConsensusConfig('source', ['source', 'first', 'other', 'fourth', 'fifth'], 3, 1000, 1000, 100),
             $this->mesh,
             new NullLeadershipObserver(),
         );
@@ -697,10 +699,14 @@ final class LeaderPageRecoveryMesh implements ConsensusMesh
     /** @var list<string> Live fixture masters */
     public array $online = ['source', 'first', 'other'];
 
-    /** @return list<string> Current live master set */
-    public function onlineMasterIds(): array
+    /** @return ?string File ID of the live master */
+    public function liveMasterFileId(string $nodeId): ?string
     {
-        return $this->online;
+        return in_array($nodeId, $this->online, true) ? PeerTestVoting::fileId($nodeId) : null;
+    }
+
+    public function publishLocalVoting(): void
+    {
     }
 
     /**

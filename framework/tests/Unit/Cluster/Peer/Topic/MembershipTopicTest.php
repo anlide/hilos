@@ -17,12 +17,14 @@ use Hilos\Cluster\Peer\Topic\MembershipLeaving;
 use Hilos\Cluster\Peer\Topic\MembershipPicture;
 use Hilos\Cluster\Peer\Topic\MembershipPlacement;
 use Hilos\Cluster\Peer\Topic\MembershipTopic;
+use Hilos\Cluster\Peer\Topic\MembershipVoting;
 use Hilos\Cluster\Peer\Topic\PeerTopicName;
 use Hilos\Cluster\Placement\NodePlacementMode;
 use Hilos\Cluster\Placement\NodePlacementModeState;
 use Hilos\Tests\Unit\Cluster\Peer\PeerTestMembership;
 use Hilos\Tests\Unit\Cluster\Peer\PeerTestMarkers;
 use Hilos\Tests\Unit\Cluster\Peer\PeerTestTls;
+use Hilos\Tests\Unit\Cluster\Peer\PeerTestVoting;
 use PHPUnit\Framework\TestCase;
 
 final class MembershipTopicTest extends TestCase
@@ -31,7 +33,7 @@ final class MembershipTopicTest extends TestCase
     public function testMasterPublishesOnlyChangesOfItsLeadershipPair(): void
     {
         $local = new PeerNodeEntry('a', 'A', NodeRole::Master, [], null);
-        $topic = new MembershipTopic($local, NodePlacementModeState::initial(), static fn (): bool => false, static fn (): bool => false);
+        $topic = new MembershipTopic($local, NodePlacementModeState::initial(), static fn (): bool => false, static fn (): bool => false, null);
         $snapshot = $topic->publisher->snapshot();
         self::assertSame([$local], $snapshot->picture->nodes);
         self::assertEquals(new MembershipLeadershipClaim(0, false), $snapshot->picture->leadership);
@@ -47,7 +49,7 @@ final class MembershipTopicTest extends TestCase
     public function testSlavePublishesLocalConfigurationChangesWithNoLeadershipClaim(): void
     {
         $local = new PeerNodeEntry('a', 'A', NodeRole::Slave, [], null, 'local-start');
-        $topic = new MembershipTopic($local, NodePlacementModeState::initial(), static fn (): bool => false, static fn (): bool => false);
+        $topic = new MembershipTopic($local, NodePlacementModeState::initial(), static fn (): bool => false, static fn (): bool => false, null);
         $topic->recordLocal($local);
         self::assertSame(1, $topic->publisher->snapshot()->version);
 
@@ -64,7 +66,7 @@ final class MembershipTopicTest extends TestCase
     {
         $local = new PeerNodeEntry('a', 'A', NodeRole::Slave, [], null);
         $start = new NodePlacementModeState(NodePlacementMode::Blocked, 3);
-        $topic = new MembershipTopic($local, $start, static fn (): bool => false, static fn (): bool => false);
+        $topic = new MembershipTopic($local, $start, static fn (): bool => false, static fn (): bool => false, null);
         $snapshot = $topic->publisher->snapshot();
         self::assertSame(1, $snapshot->version);
         self::assertEquals(new MembershipPlacement(NodePlacementMode::Blocked, 3), $snapshot->picture->placement);
@@ -87,7 +89,7 @@ final class MembershipTopicTest extends TestCase
     {
         $local = new PeerNodeEntry('a', 'A', NodeRole::Master, [], null);
         $start = new NodePlacementModeState(NodePlacementMode::Blocked, 3);
-        $topic = new MembershipTopic($local, $start, static fn (): bool => true, static fn (): bool => false);
+        $topic = new MembershipTopic($local, $start, static fn (): bool => true, static fn (): bool => false, null);
         $server = new PeerServer('127.0.0.1', 0, $local->toIdentity(), [], PeerTestTls::unread(), PeerTestMarkers::shared());
         $neighbor = new PeerNodeSession($server, 'b', 'first', 'start', static function (): void {});
         $renamed = new PeerNodeEntry('a', 'Renamed', NodeRole::Master, [], null);
@@ -117,10 +119,10 @@ final class MembershipTopicTest extends TestCase
     {
         $local = new PeerNodeEntry('a', 'A', NodeRole::Master, [], null);
         $closed = static fn (): bool => false;
-        $silent = new MembershipTopic($local, NodePlacementModeState::initial(), $closed, $closed);
+        $silent = new MembershipTopic($local, NodePlacementModeState::initial(), $closed, $closed, null);
         self::assertNull($silent->publisher->snapshot()->picture->browserEntrance);
 
-        $topic = new MembershipTopic($local, NodePlacementModeState::initial(), $closed, $closed, BrowserEntranceState::Starting);
+        $topic = new MembershipTopic($local, NodePlacementModeState::initial(), $closed, $closed, null, BrowserEntranceState::Starting);
         $snapshot = $topic->publisher->snapshot();
         self::assertSame(1, $snapshot->version);
         self::assertEquals(new MembershipBrowserEntrance(BrowserEntranceState::Starting), $snapshot->picture->browserEntrance);
@@ -143,9 +145,15 @@ final class MembershipTopicTest extends TestCase
     public function testOtherMembershipChangesKeepTheBrowserEntrance(): void
     {
         $local = new PeerNodeEntry('a', 'A', NodeRole::Master, [], null);
+        $voting = PeerTestVoting::forRole('a');
         $topic = new MembershipTopic(
-            $local, NodePlacementModeState::initial(), static fn (): bool => true, static fn (): bool => false, BrowserEntranceState::Leaving,
+            $local, NodePlacementModeState::initial(), static fn (): bool => true, static fn (): bool => false,
+            $voting, BrowserEntranceState::Leaving,
         );
+        $entrance = new MembershipBrowserEntrance(BrowserEntranceState::Leaving);
+        $initial = $topic->publisher->snapshot()->picture;
+        self::assertEquals($voting, $initial->voting);
+        self::assertEquals($entrance, $initial->browserEntrance);
         $server = new PeerServer('127.0.0.1', 0, $local->toIdentity(), [], PeerTestTls::unread(), PeerTestMarkers::shared());
         $neighbor = new PeerNodeSession($server, 'b', 'first', 'start', static function (): void {});
         $renamed = new PeerNodeEntry('a', 'Renamed', NodeRole::Master, [], null);
@@ -160,8 +168,16 @@ final class MembershipTopicTest extends TestCase
             $publish();
             $snapshot = $topic->publisher->snapshot();
             self::assertSame($index + 2, $snapshot->version);
-            self::assertEquals(new MembershipBrowserEntrance(BrowserEntranceState::Leaving), $snapshot->picture->browserEntrance);
+            self::assertEquals($voting, $snapshot->picture->voting);
+            self::assertEquals($entrance, $snapshot->picture->browserEntrance);
         }
+
+        $newVoting = MembershipVoting::fromLocal(PeerTestVoting::local('a', 1, 1), ['a']);
+        $topic->publishVoting($newVoting);
+        $snapshot = $topic->publisher->snapshot();
+        self::assertSame(7, $snapshot->version);
+        self::assertEquals($newVoting, $snapshot->picture->voting);
+        self::assertEquals($entrance, $snapshot->picture->browserEntrance);
 
         $topic->publishBrowserEntrance(BrowserEntranceState::Closed);
         $picture = $topic->publisher->snapshot()->picture;
@@ -170,6 +186,7 @@ final class MembershipTopicTest extends TestCase
         self::assertEquals(new MembershipLeaving('b'), $picture->leaving);
         self::assertEquals(new MembershipPlacement(NodePlacementMode::Blocked, 3), $picture->placement);
         self::assertEquals(new MembershipBrowserEntrance(BrowserEntranceState::Closed), $picture->browserEntrance);
+        self::assertEquals($newVoting, $picture->voting);
     }
 
     /** A peer's copy can include a neighbor that has never described itself to the local publisher. */
@@ -181,11 +198,11 @@ final class MembershipTopicTest extends TestCase
         $current = $first;
         $topic = new MembershipTopic($local, NodePlacementModeState::initial(), static function (PeerNodeSession $source) use (&$current): bool {
             return $source === $current;
-        }, static fn (): bool => false);
+        }, static fn (): bool => false, null);
         $owner = new PeerNodeEntry('b', 'B', NodeRole::Slave, [], new PeerAddress('localhost', 9000));
         $neighbor = new PeerNodeEntry('c', 'C', NodeRole::Master, [], null, 'neighbor-start');
         $withoutStart = new PeerNodeEntry('d', 'D', NodeRole::Slave, [], null);
-        $picture = new MembershipPicture([$owner, $neighbor, $withoutStart], null, null, PeerTestMembership::open());
+        $picture = new MembershipPicture([$owner, $neighbor, $withoutStart], null, null, PeerTestMembership::open(), null);
         $copy = $topic->copyFor($first);
         $copy->applySnapshot($first, new PeerTopicSnapshotDTO(PeerTopicName::Membership, 8, $picture));
         foreach ($picture->nodes as $entry) {

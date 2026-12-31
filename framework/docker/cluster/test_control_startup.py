@@ -81,15 +81,18 @@ class SharedOutputStartupTest(unittest.TestCase):
                 self.assertEqual(3, compose.call_count)
 
     def test_restart_keeps_ordinary_down_then_prepared_up_without_wiping_stores(self):
-        state = self.stand.stranger.log_dir / "placement-mode.state.json"
-        state.parent.mkdir(parents=True)
-        state.write_text("saved placement")
+        for node in control._logged_nodes(self.stand):
+            node.log_dir.mkdir(parents=True)
+            for name in ("placement-mode.state.json", "voter-set.state.json", "voter-set.state.json.tmp"):
+                (node.log_dir / name).write_text(f"{node.id} {name}")
         with patch.object(control, "compose", side_effect=[0, control.Outcome(0, "", ""),
                                                            control.Outcome(0, "", ""), 0, 0]) as compose:
             self.assertEqual(0, control.restart(self.stand, "cluster"))
         self.assertEqual(call(self.stand, "--profile", "*", "down", capture=False), compose.call_args_list[0])
         self.assertEqual(5, compose.call_count)
-        self.assertEqual("saved placement", state.read_text())
+        for node in control._logged_nodes(self.stand):
+            for name in ("placement-mode.state.json", "voter-set.state.json", "voter-set.state.json.tmp"):
+                self.assertEqual(f"{node.id} {name}", (node.log_dir / name).read_text())
         with patch.object(control, "compose", return_value=19) as compose:
             self.assertEqual(19, control.restart(self.stand, "cluster"))
         compose.assert_called_once_with(self.stand, "--profile", "*", "down", capture=False)
@@ -118,7 +121,7 @@ class FreshTestStartupTest(unittest.TestCase):
                                      scenarios=[1], members={}, masters=[], slaves=[],
                                      e2e=SimpleNamespace(capabilities=set()))
         self.stages = Mock()
-        for name in ("down", "reset_test_placement", "clear_test_logs", "up", "ensure_open_for_tests", "up_e2e"):
+        for name in ("down", "reset_test_cluster_state", "clear_test_logs", "up", "ensure_open_for_tests", "up_e2e"):
             stage = getattr(self.stages, name)
             stage.return_value = 0
             stack.enter_context(patch.object(control, name, stage))
@@ -140,7 +143,7 @@ class FreshTestStartupTest(unittest.TestCase):
                     self.assertEqual(0, cluster.run_scenarios(self.stand, args, "cluster"))
                     self.assertEqual([
                         call.down(self.stand, volumes=True),
-                        call.reset_test_placement(self.stand),
+                        call.reset_test_cluster_state(self.stand),
                         call.up(self.stand, "cluster"),
                         call.ensure_open_for_tests(self.stand, scenarios.CONVERGE_TIMEOUT),
                         call.attempt(),
@@ -161,7 +164,7 @@ class FreshTestStartupTest(unittest.TestCase):
         ], self.stages.mock_calls)
 
     def test_failed_down_or_cleanup_stops_both_fresh_runs(self):
-        for run, cleanup in ((cluster.run_scenarios, "reset_test_placement"),
+        for run, cleanup in ((cluster.run_scenarios, "reset_test_cluster_state"),
                              (cluster.run_e2e, "clear_test_logs")):
             for failure in ("down", cleanup):
                 with self.subTest(run=run.__name__, failure=failure):
@@ -169,7 +172,8 @@ class FreshTestStartupTest(unittest.TestCase):
                     failed = getattr(self.stages, failure)
                     failed.return_value = 23
                     try:
-                        self.assertEqual(1, run(self.stand, [], "cluster"))
+                        args = ["1"] if run is cluster.run_scenarios else ["--project=live"]
+                        self.assertEqual(1, run(self.stand, args, "cluster"))
                     finally:
                         failed.return_value = 0
                     expected = [call.down(self.stand, volumes=True)]
@@ -178,7 +182,7 @@ class FreshTestStartupTest(unittest.TestCase):
                     self.assertEqual(expected, self.stages.mock_calls)
 
     def test_refused_log_preparation_stops_both_fresh_runs_after_down(self):
-        for run, cleanup in ((cluster.run_scenarios, "reset_test_placement"),
+        for run, cleanup in ((cluster.run_scenarios, "reset_test_cluster_state"),
                              (cluster.run_e2e, "clear_test_logs")):
             with self.subTest(run=run.__name__):
                 self.stages.reset_mock()
