@@ -37,6 +37,7 @@ use Hilos\Cluster\Placement\PlacementPolicy;
 use Hilos\Cluster\Placement\PlacementState;
 use Hilos\Cluster\Probe\ProbeHostedGate;
 use Hilos\Cluster\Probe\ProbeMcpGate;
+use Hilos\Cluster\Probe\ProbePageGate;
 use Hilos\Cluster\Probe\ProbeSignalGate;
 use Hilos\Constants\EnvConstants;
 use Hilos\Core\Daemon\DaemonManager;
@@ -199,6 +200,9 @@ final class ClusterContext
 
     /** Local command port for the stand's Site MCP reply probe */
     private ?ProbeMcpGate $probeMcpGate = null;
+
+    /** Local command port for the browser master's page probe */
+    private ?ProbePageGate $probePageGate = null;
 
     /** @var ?DbSyncSink Local apply port for cross-node DB replicas, registered by the daemon at start. */
     private ?DbSyncSink $dbSyncSink = null;
@@ -1154,6 +1158,18 @@ final class ClusterContext
     public function probeMcpGate(): ?ProbeMcpGate
     {
         return $this->probeMcpGate;
+    }
+
+    /** @param ProbePageGate $gate The peer server's local page probe */
+    public function registerProbePageGate(ProbePageGate $gate): void
+    {
+        $this->probePageGate = $gate;
+    }
+
+    /** @return ?ProbePageGate Local page gate when enabled on this cluster master */
+    public function probePageGate(): ?ProbePageGate
+    {
+        return $this->probePageGate;
     }
 
     /**

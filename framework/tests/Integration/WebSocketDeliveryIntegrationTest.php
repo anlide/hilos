@@ -316,6 +316,8 @@ require_once dirname(__DIR__) . '/Unit/HilosConnectionsViewTest.php';
 final class WebSocketDeliveryIntegrationTest extends TestCase
 {
     use WebSocketRelayHandoffTrait;
+    use WebSocketPageProbeTrait;
+
     private ?EnvAccessor $previousEnv;
     private ?SignalRouter $previousRouter;
     private ?BrowserContext $previousBrowser;
@@ -7357,13 +7359,13 @@ final class WebSocketDeliveryIntegrationTest extends TestCase
      * @param ClusterContext $cluster Context private to the receiver
      * @param DeliveryFlowMaster $master Receiver of addressed page signals
      * @param string $nodeId Receiver's node
-     * @param string $acceptKey Browser advertised by the socket master
+     * @param string ...$acceptKeys Browsers advertised by the socket master
      */
-    private function registerPagePeer(ClusterContext $cluster, DeliveryFlowMaster $master, string $nodeId, string $acceptKey): void
+    private function registerPagePeer(ClusterContext $cluster, DeliveryFlowMaster $master, string $nodeId, string ...$acceptKeys): void
     {
         $cluster->registerAgentSignalSink($master);
         $locations = new ClusterClientLocation($nodeId);
-        $locations->applySnapshot('socket', [$acceptKey]);
+        $locations->applySnapshot('socket', $acceptKeys);
         $cluster->registerClientLocation($locations);
     }
 
@@ -14784,13 +14786,15 @@ final class WebSocketDeliveryIntegrationTest extends TestCase
      * @param ?int $localWorker Fixture worker for a confirmed local start
      * @param string $nodeId Node holding the original placement
      * @param int $sequence Exact starting order
+     * @param string $leader Node publishing the placement view
      * @return ClusterPlacement Relay placement waiting for confirmed recovery proof
      */
     private function beginRelayRecovery(
-        string $type = 'owner', ?string $index = null, ?int $localWorker = null, string $nodeId = 'relay', int $sequence = 1,
+        string $type = 'owner', ?string $index = null, ?int $localWorker = null,
+        string $nodeId = 'relay', int $sequence = 1, string $leader = 'socket',
     ): ClusterPlacement {
         Hilos::$cluster = new ClusterContext();
-        Hilos::$cluster->registerLeadership(new SnapshotTestLeadership('socket', 1));
+        Hilos::$cluster->registerLeadership(new SnapshotTestLeadership($leader, 1));
         $executor = $this->createStub(PlacementExecutor::class);
         $executor->method('placementProfile')->willReturn(ResourceProfile::none());
         $executor->method('executePlacement')->willReturn(1);
@@ -14800,9 +14804,9 @@ final class WebSocketDeliveryIntegrationTest extends TestCase
         $mesh->method('nodePlacementReading')->willReturn(NodePlacementReading::Open);
         $placement = new ClusterPlacement($nodeId, $mesh, $executor);
         Hilos::$cluster->registerPlacement($placement);
-        $order = new PlacementId('socket', 1, $sequence);
-        PlacementTopicsFixture::recognize($placement, 'socket', 1);
-        PlaceRequestFixture::receive($placement, 'socket', new PeerPlaceAgentDTO($type, $index, $order));
+        $order = new PlacementId($leader, 1, $sequence);
+        PlacementTopicsFixture::recognize($placement, $leader, 1);
+        PlaceRequestFixture::receive($placement, $leader, new PeerPlaceAgentDTO($type, $index, $order));
         $agentId = $index === null ? $type : $type . ':' . $index;
         $placement->beginLocalPlacementRecovery($agentId, $order);
         self::assertNotNull($placement->placementRecovery($agentId));
@@ -17097,7 +17101,7 @@ final class WebSocketDeliveryIntegrationTest extends TestCase
     }
 
     /** @return array{DeliveryFlowClient, Socket} Accepted socket and its browser end */
-    private function connect(?string $acceptKey = null, ?SocketTransportInterface $transport = null): array
+    private function connect(?string $acceptKey = null, ?SocketTransportInterface $transport = null, ?string $sessionHash = null): array
     {
         $pair = [];
         self::assertTrue(socket_create_pair(AF_UNIX, SOCK_STREAM, 0, $pair));
@@ -17106,6 +17110,9 @@ final class WebSocketDeliveryIntegrationTest extends TestCase
         $client = new DeliveryFlowClient($pair[0], $transport);
         if ($acceptKey !== null) {
             $client->acceptKey = $acceptKey;
+        }
+        if ($sessionHash !== null) {
+            new ReflectionProperty(WebSocketClient::class, 'sessionTokenHashValue')->setValue($client, $sessionHash);
         }
         $this->server->attach($client);
         $this->connections[] = [$client, $pair[1]];

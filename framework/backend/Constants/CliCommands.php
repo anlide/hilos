@@ -122,6 +122,9 @@ final class CliCommands
     /** @var string Command: Hold or release one resolved probe ping before peer admission (test-only) */
     public const string CLUSTER_TEST_SIGNAL_GATE = 'test:cluster:signal:gate';
 
+    /** @var string Command: Control one local tab's remote page probe (test-only) */
+    public const string CLUSTER_TEST_PAGE_GATE = 'test:cluster:page:gate';
+
     /** @var string Command: Hold or release hosted reader recovery from one peer session (test-only) */
     public const string CLUSTER_TEST_HOSTED_GATE = 'test:cluster:hosted:gate';
 

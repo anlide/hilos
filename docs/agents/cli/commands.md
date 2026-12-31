@@ -1076,6 +1076,22 @@ suppressed callback still supplies its outcome and reason for diagnosis.
 The release evidence stays readable until cancel for its token, the next successful
 arm, peer detach, or shutdown. Available on non-production cluster nodes with both
 signal probes registered),
+`test:cluster:page:gate arm <token> <sessionTokenHash> <page> <kind> <nodeId>` and
+`test:cluster:page:gate <status|release|cancel> <token>` (the local command socket
+on the non-production cluster master serving the test tab. Arm selects the only
+indexed live tab for the lowercase session hash and the live logical session
+of the named remote node. Kind is `page_subscribe` or `page_update_subscription`.
+The slot lasts up to 120 seconds from arm. Successful commands print JSON with
+the phase and token. The matching original POLICY page attempt pauses before
+peer send. After capture, the receipt gives its page, kind, node and the
+socket's attempt sequence as a string in `deliveryId`.
+Release while armed refuses. Release of a live attempt continues its original
+send once. `released` means transport took responsibility for the send,
+including when it queues the frame for later numbering. If transport refuses
+before taking responsibility, release and subsequent status or release calls
+for that token return a command error. The browser receives the usual answer
+or refusal. An obsolete attempt is `retired`. Cancel and expiry free the slot
+and continue a held attempt if it still owns the delivery),
 [`test:cluster:mcp:gate`](#cluster-site-mcp-reply-gate) (the CLI talks to the
 local command socket and the node's peer server owns the hold),
 `test:notification:emit`, `test:user:create` and `test:session:bind`

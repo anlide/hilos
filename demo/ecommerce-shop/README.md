@@ -880,6 +880,14 @@ through both masters. It asks the harness to stop the slave that actually
 holds `stock_library`. On the same seeded database, `after-loss` checks that
 both masters retain quorum, finds the library on the surviving slave, and
 verifies a second stock edit against the totals in the observer's open window.
+The `live` `page-gate.spec.ts` scenario checks the page probe separately. The
+[page-gate command](../../docs/agents/cli/commands.md#test-only-commands) runs
+locally on the browser-entry master after routing has selected the remote
+`PRODUCTS_LIBRARY` agent. It holds one tab's original Stock subscription. A
+second tab in the same session enters through the same master and reads the
+same stock while that opening is held. Releasing it returns one normal Stock
+response on the first tab's original WebSocket. The scenario only reads Stock;
+it does not edit the balance or request a node stop.
 The quarantine tail follows the main phases. The [live catalog donor](tests/e2e/cluster/live/catalog-admin.spec.ts#L50)
 tagged `@quarantine:F-164` checks the warehouse address and category name edits.
 
@@ -898,7 +906,15 @@ tagged `@quarantine:F-164` checks the warehouse address and category name edits.
 
 For a direct browser run, build the shop's `frontend/dist` with
 `composer run test:e2e-build` if needed, then run `composer run test:cluster:e2e`
-from this demo. Save the reports under `tests/e2e/playwright-report/cluster-*`
+from this demo. To run only the page gate and the existing installation-address
+check on the `live` project, run this filtered browser check from this demo:
+
+```bash
+../../framework/docker/cluster/run docker/docker-compose.cluster-browser.yml e2e --project=live page-gate.spec.ts installation-addresses.spec.ts
+```
+
+The build and teardown steps below apply to this filtered run too. Save the
+reports under `tests/e2e/playwright-report/cluster-*`
 and the node journals under `data/logs-cluster/` before the next run. After
 either outcome, remove the browser stand and its test data from this directory:
 

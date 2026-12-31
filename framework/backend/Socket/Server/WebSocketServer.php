@@ -47,6 +47,9 @@ abstract class WebSocketServer extends AbstractServer
     /** @var ?Closure(BrowserDeliveryTarget): void Observer of the exact retiring group address */
     private ?Closure $groupAddressRelease = null;
 
+    /** @var ?Closure(BrowserDeliveryTarget): void Observer of the exact retiring page probe address */
+    private ?Closure $pageProbeTargetRelease = null;
+
     /** @var ?ProtectedModeAdmissionRecorder Master seam that records an admitted verifier, wired at registration */
     private ?ProtectedModeAdmissionRecorder $protectedModeAdmissionRecorder = null;
 
@@ -74,6 +77,9 @@ abstract class WebSocketServer extends AbstractServer
 
     /** @var array<string, SignalHoldIndex> Session members ordered by transport admission, not handshake completion */
     private array $sessionClients = [];
+
+    /** @var array<string, SignalHoldIndex> Session slots with an issued and still live delivery target */
+    private array $sessionTargets = [];
 
     /** @var array<int, string> Indexed immutable handshake identity of each live transport */
     private array $clientSessions = [];
@@ -128,6 +134,12 @@ abstract class WebSocketServer extends AbstractServer
     public function setGroupAddressRelease(Closure $release): void
     {
         $this->groupAddressRelease = $release;
+    }
+
+    /** @param Closure(BrowserDeliveryTarget): void $release Retires a probe bound to the departing address */
+    public function setPageProbeTargetRelease(Closure $release): void
+    {
+        $this->pageProbeTargetRelease = $release;
     }
 
     /**
@@ -210,6 +222,21 @@ abstract class WebSocketServer extends AbstractServer
         $slot = $this->clientKeys[$acceptKey] ?? null;
         $target = $slot === null ? null : ($this->clientTargets[$slot] ?? null);
         return $target?->getClient() === null ? null : $target;
+    }
+
+    /**
+     * @param string $sessionTokenHash Browser session to resolve for the page probe
+     * @return ?BrowserDeliveryTarget Its indexed address when exactly one tab is live and keyed
+     */
+    public function uniqueSessionTarget(string $sessionTokenHash): ?BrowserDeliveryTarget
+    {
+        $members = $this->sessionTargets[$sessionTokenHash] ?? null;
+        $slot = $members?->successor(null);
+        if ($slot === null || $members->successor($slot) !== null) {
+            return null;
+        }
+        $target = $this->clientTargets[$slot] ?? null;
+        return $target?->getClient()?->sessionTokenHash === $sessionTokenHash ? $target : null;
     }
 
     /** @return int Nonconsuming keyed admission, key-change and exact departure revision; no roster walk */
@@ -445,6 +472,10 @@ abstract class WebSocketServer extends AbstractServer
             $this->clientSessions[$slot] = $client->sessionTokenHash;
             ($this->sessionClients[$client->sessionTokenHash] ??= new SignalHoldIndex())->add($slot);
         }
+        if (isset($this->clientTargets[$slot], $this->clientSessions[$slot])) {
+            $session = $this->clientSessions[$slot];
+            ($this->sessionTargets[$session] ??= new SignalHoldIndex())->add($slot);
+        }
         if ($client->acceptKey === '' && $client->sessionTokenHash === null) {
             ($this->handshakingClients ??= new SignalHoldIndex())->add($slot);
         } else {
@@ -458,8 +489,16 @@ abstract class WebSocketServer extends AbstractServer
         $target = $this->clientTargets[$slot] ?? null;
         if ($target !== null) {
             unset($this->clientTargets[$slot]);
+            if (isset($this->clientSessions[$slot])) {
+                $session = $this->clientSessions[$slot];
+                $this->sessionTargets[$session]->remove($slot);
+                if ($this->sessionTargets[$session]->isEmpty()) {
+                    unset($this->sessionTargets[$session]);
+                }
+            }
             Hilos::$sr?->releaseLocalGroups($target);
             ($this->groupAddressRelease)?->__invoke($target);
+            ($this->pageProbeTargetRelease)?->__invoke($target);
         }
     }
 

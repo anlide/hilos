@@ -428,6 +428,7 @@ abstract class DaemonManager extends BaseManager implements
     use PolicyPageRecoveryTrait;
     use PageHandoffTrait;
     use BrowserEntranceTrait;
+    use RemotePageProbeTrait;
 
     /** Explicit opt-in to a project's atomic updateSubscriptions() override during retained dispatch. */
     protected const bool USE_SUBSCRIPTION_CALLBACK = false;
@@ -3922,6 +3923,7 @@ abstract class DaemonManager extends BaseManager implements
         if ($server instanceof PeerServer) {
             $server->setPeerRefusalFactory($this->preparePeerRefusal(...));
             $server->setPageHandoffLookup(fn (string $key, string $id): ?PendingPageDelivery => $this->pendingPageIndex()->get($key, $id));
+            $server->setPageProbeTargetLookup(fn (string $hash): ?BrowserDeliveryTarget => $this->findWebSocketServer()?->uniqueSessionTarget($hash));
             $server->setPlacementDuty($this->agentRestarts->runPeerPlacementDuty(...));
         }
         if ($server instanceof WorkerServer || $server instanceof PeerServer) {
@@ -3994,6 +3996,9 @@ abstract class DaemonManager extends BaseManager implements
             $server->setConnectionDropper($this);
             $server->setDeliveryCleanup($this->deliveryCleanup());
             $server->setGroupAddressRelease($this->forgetLocalGroupAttempts(...));
+            $server->setPageProbeTargetRelease(static function (BrowserDeliveryTarget $target): void {
+                Hilos::$cluster?->probePageGate()?->retireTarget($target);
+            });
             // And the seam that lets a verifier in: the pass is decided on the 101, but the
             // freeze row it is decided against is the daemon's to write.
             $server->setProtectedModeAdmissionRecorder($this);
@@ -16755,7 +16760,8 @@ abstract class DaemonManager extends BaseManager implements
                 if ($signal->data instanceof WebSocketPageUnsubscribeSignalDTO) {
                     $acceptKey = $signal->data->acceptKey;
                     $previous = Hilos::$sr->pageSubscription($acceptKey);
-                    if ($previous?->page === $signalName && $previous->releaseAddress !== null && $dispatch->peerOrigin === null
+                    if ($previous?->page === $signalName && ($previous->releaseAddress !== null || $previous->isProbeOpeningHeld())
+                        && $dispatch->peerOrigin === null
                         && $signal->signalSource->getSource() === SignalSource::WEBSOCKET && $this->deliveryClient($dispatch, $acceptKey) !== null) {
                         $token = $previous->deliveryId ?? $previous->socketDeliveryId;
                         $requested = $signal->meta[WebSocketPageSubscribeSignalDTO::DELIVERY_ID] ?? $token;
@@ -17077,7 +17083,7 @@ abstract class DaemonManager extends BaseManager implements
         $previous = $nodeRerouteCurrent === null
             ? ($original->isCurrent() ? $original->subscription : null)
             : $original->currentRecoveryRegistration();
-        if ($browserOpening && $previous?->releaseAddress !== null) {
+        if ($browserOpening && $previous !== null && ($previous->releaseAddress !== null || $previous->isProbeOpeningHeld())) {
             $this->publishPageRelease($original);
             if ($original->isCurrent()) {
                 $this->cancelPendingPageDeliveries($dispatch, $original->acceptKey, $previous->page, cancelSocket: false);
@@ -17265,30 +17271,6 @@ abstract class DaemonManager extends BaseManager implements
         );
 
         return true;
-    }
-
-    /**
-     * @param SignalDispatch $dispatch Local update whose registry decision is known
-     * @param SignalDTO $signal Original update envelope
-     * @param bool $accepted Whether the registry applied the update
-     */
-    private function finishPageUpdatePreparation(SignalDispatch $dispatch, SignalDTO $signal, bool $accepted): void
-    {
-        $update = $signal->data;
-        if (!$update instanceof WebSocketPageUpdateSubscriptionSignalDTO || $update->deliveryId === null) {
-            return;
-        }
-        $client = $this->deliveryClient($dispatch, $update->acceptKey);
-        if ($client === null) {
-            return;
-        }
-        if ($accepted) {
-            $client->finishPageUpdatePreparation($update->deliveryId, accepted: true);
-        } else {
-            $page = $update->page ?? $signal->signalName->getName();
-            $client->cancelDelivery($page, $update->deliveryId);
-            $this->wakeCanceledPageRecovery($dispatch, $update->acceptKey, $page);
-        }
     }
 
     /**
@@ -17725,7 +17707,7 @@ abstract class DaemonManager extends BaseManager implements
      * @param ?AgentSignalMesh $mesh Outbound peer port for the cross-node forward, or null when cluster mode is off
      * @param AgentAddressedDestination $destination Agent to reach, already placed
      * @param SignalDTO $signal Signal to deliver
-     * @return AgentDeliveryOutcome Delivered, or the reason it reached nobody
+     * @return AgentDeliveryOutcome Delivered, intermediate Held, or terminal outcome for the selected destination
      * @throws Throwable When canceling stale group authority or addressing an agent fails
      */
     protected function deliverToAgentDestination(
@@ -17911,6 +17893,13 @@ abstract class DaemonManager extends BaseManager implements
                         }
                     };
                 }
+            }
+            $probe = Hilos::$cluster?->probePageGate();
+            if ($probe !== null && $mesh instanceof PeerServer && ($probeOutcome = $this->tryHoldRemotePageProbe(
+                $probe, $mesh, $destination, $dispatch, $signal, $signalType, $outbound, $pending, $admission, $sourceId,
+                $relay, $windowCurrent, $onOutcome, $mirrorProof, $socketCurrent, $positionAssigned,
+            )) !== null) {
+                return $probeOutcome;
             }
             $delivered = $mesh instanceof PeerServer
                 ? $mesh->sendSignalToNode($destination->nodeId, $destination->agentType, $destination->agentIndex, $outbound,

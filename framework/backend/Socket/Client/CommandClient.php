@@ -418,6 +418,13 @@ class CommandClient extends AbstractClient implements CommandClientInterface
                 continue;
             }
 
+            if ($request->command === CliCommands::CLUSTER_TEST_PAGE_GATE) {
+                $reply = Hilos::$cluster?->probePageGate()?->answer($request)
+                    ?? CommandReplyDTO::error($request->correlationId, 'This node has no probe page gate');
+                $this->queueWrite($reply->toJson() . "\n");
+                continue;
+            }
+
             if ($request->command === CliCommands::CLUSTER_TEST_HOSTED_GATE) {
                 $reply = Hilos::$cluster?->probeHostedGate()?->answer($request)
                     ?? CommandReplyDTO::error($request->correlationId, 'This node has no probe hosted gate');

@@ -182,6 +182,7 @@ use Hilos\Cluster\Probe\ClusterProbe;
 use Hilos\Cluster\Probe\FleetProbeAgent;
 use Hilos\Cluster\Probe\ProbeHostedGate;
 use Hilos\Cluster\Probe\ProbeMcpGate;
+use Hilos\Cluster\Probe\ProbePageGate;
 use Hilos\Cluster\Probe\ProbeSignalGate;
 use Hilos\Cluster\Probe\SenderProbeAgent;
 use Hilos\Cluster\DbSyncMesh;
@@ -200,6 +201,7 @@ use Hilos\Constants\AgentConstants;
 use Hilos\Constants\SignalTypeConstants;
 use Hilos\Core\Agent\AgentRegistry;
 use Hilos\Core\Daemon\AgentRestartDoor;
+use Hilos\Core\Daemon\BrowserDeliveryTarget;
 use Hilos\Core\Daemon\DaemonManager;
 use Hilos\Core\Daemon\MasterHeartbeat;
 use Hilos\Core\Daemon\RtCopyConfirmation;
@@ -411,6 +413,9 @@ final class PeerServer extends AbstractTlsServer implements
     /** @var ?Closure(string, string): ?PendingPageDelivery Exact serving registration for a worker's independent question */
     private ?Closure $pageHandoffLookup = null;
 
+    /** @var ?Closure(string): ?BrowserDeliveryTarget Lazy lookup on the local browser server */
+    private ?Closure $pageProbeTargetLookup = null;
+
     /**
      * A retry flag follows its canonical order and retires when that order is no longer retained.
      *
@@ -486,6 +491,9 @@ final class PeerServer extends AbstractTlsServer implements
 
     /** Test-only hold of one outgoing Site MCP read reply. */
     private ?ProbeMcpGate $probeMcpGate = null;
+
+    /** Test-only hold of one outgoing page attempt on this master. */
+    private ?ProbePageGate $probePageGate = null;
 
     private ?ReadyWork $dialReconcileReady = null;
 
@@ -960,6 +968,15 @@ final class PeerServer extends AbstractTlsServer implements
             $this->probeMcpGate = new ProbeMcpGate();
             $this->probeMcpGate->bind($this->dialLoop);
             Hilos::$cluster->registerProbeMcpGate($this->probeMcpGate);
+        }
+
+        if ($this->localIdentity->role === NodeRole::Master && ClusterProbe::mayRunHere()) {
+            $this->probePageGate = new ProbePageGate(
+                fn (string $hash): ?BrowserDeliveryTarget => ($this->pageProbeTargetLookup)?->__invoke($hash),
+                $this->pageDeliverySession(...),
+            );
+            $this->probePageGate->bind($this->dialLoop);
+            Hilos::$cluster->registerProbePageGate($this->probePageGate);
         }
 
         if ($this->localIdentity->role === NodeRole::Master && Hilos::$cluster !== null) {
@@ -1538,6 +1555,7 @@ final class PeerServer extends AbstractTlsServer implements
                 $this->retireRtClaimsTopic($session);
                 $this->retireRtClaimRefusalsTopic($session);
                 $this->probeHostedGate?->retire($session);
+                $this->probePageGate?->retireSession($session);
                 try {
                     $session->retirePlacementTopics();
                 } catch (Throwable $raised) {
@@ -1647,6 +1665,7 @@ final class PeerServer extends AbstractTlsServer implements
         $this->probeSignalGate?->bind($loop);
         $this->probeHostedGate?->bind($loop);
         $this->probeMcpGate?->bind($loop);
+        $this->probePageGate?->bind($loop);
         $this->peerCleanup->bind($loop);
         $this->freezeTopic->bindDeliveryLoop($loop);
         $this->nodeReportWake = $loop->createReadyWork(static function (): void {});
@@ -1689,6 +1708,7 @@ final class PeerServer extends AbstractTlsServer implements
         $this->probeSignalGate?->bind(null);
         $this->probeHostedGate?->bind(null);
         $this->probeMcpGate?->bind(null);
+        $this->probePageGate?->bind(null);
         $this->releaseDisconnectTimers(keepDeadline: true);
         foreach ($this->sessions as $held) {
             $held->bindPlacementTopics(null);
@@ -1793,6 +1813,7 @@ final class PeerServer extends AbstractTlsServer implements
         $this->probeSignalGate?->bind(null);
         $this->probeHostedGate?->bind(null);
         $this->probeMcpGate?->bind(null);
+        $this->probePageGate?->bind(null);
         $this->releaseDisconnectTimers(keepDeadline: false);
         $failure = null;
         try {
@@ -3275,6 +3296,7 @@ final class PeerServer extends AbstractTlsServer implements
         $this->retireRtClaimsTopic($ended);
         $this->hostedStopPlacement?->closeHostedSnapshotWait($ended);
         $this->probeHostedGate?->retire($ended);
+        $this->probePageGate?->retireSession($ended);
         try {
             $ended->retirePlacementTopics();
         } catch (RandomException $raised) {
@@ -7096,6 +7118,12 @@ final class PeerServer extends AbstractTlsServer implements
     public function setPageHandoffLookup(Closure $lookup): void
     {
         $this->pageHandoffLookup = $lookup;
+    }
+
+    /** @param Closure(string): ?BrowserDeliveryTarget $lookup Exact tab for an unambiguous browser session */
+    public function setPageProbeTargetLookup(Closure $lookup): void
+    {
+        $this->pageProbeTargetLookup = $lookup;
     }
 
     /** @return ?Generator<int, PageRelayAttempt> Candidates present before a session or placement notification */

@@ -265,6 +265,7 @@ final class SubscriptionRegistry
         $this->forgetNodePage($acceptKey);
         $this->forgetServingPage($acceptKey);
         $this->forgetPageScopedGroup($acceptKey);
+        ($this->pages[$acceptKey] ?? null)?->markProbeOpeningHeld(false);
         $generation = ++$this->subscriptionSequence;
         if (!isset($this->pages[$acceptKey])) {
             $this->pageSlots[$acceptKey] = $generation;
@@ -2090,6 +2091,7 @@ final class SubscriptionRegistry
             $this->pageIndex->remove($slot);
             unset($this->pageSlots[$acceptKey], $this->pageConnections[$slot], $this->pageGenerations[$acceptKey]);
         }
+        ($this->pages[$acceptKey] ?? null)?->markProbeOpeningHeld(false);
         $retired = [
             $this->pages[$acceptKey] ?? null,
             $this->tableViewports[$acceptKey] ?? [],

@@ -19,9 +19,11 @@ namespace Hilos\Core\Daemon;
  * on its way out, a peer that cannot be talked to, and an agent nobody can place. A fourth why is
  * the only one about THIS node: the agent belongs here and did not come up (HIL-999).
  *
- * Held is the one case that is not an answer yet: the agent is coming up and the frame waits for
- * it in the master (HIL-629). Whoever asked is answered when the wait ends - by the agent, or by
- * the refusal the frame is owed if the agent never arrives.
+ * Held is an intermediate outcome: no sender answer is settled yet. A local start keeps the frame
+ * at the master until startup succeeds or fails (HIL-629); the caller then gets the ordinary
+ * response or a refusal. Placement and protected-mode waits can retain a frame too. For a remote
+ * page, a master-local probe holds the already-resolved attempt before peer send until release
+ * resumes it once or it is retired as stale.
  *
  * Unbacked on purpose: the value never leaves the master process — it is read by the caller
  * one frame later and never written to a log line, a wire frame or a row.
@@ -49,6 +51,6 @@ enum AgentDeliveryOutcome
     /** The master has already answered that this address has no room for another held frame. */
     case HoldFull;
 
-    /** The agent is not up yet and the frame is being held until it is; nobody is answered now */
+    /** A local start, placement or protected-mode wait, or master-local probe still owns the attempt */
     case Held;
 }

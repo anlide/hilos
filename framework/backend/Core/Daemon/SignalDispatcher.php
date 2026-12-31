@@ -1415,8 +1415,8 @@ class SignalDispatcher
                     $this->host->answerSignalAgentOutcome($dispatch, $signal, $outcome, self::agentId($destination), false);
                     break;
                 case AgentDeliveryOutcome::Held:
-                    // The door held the frame for an agent coming up on this node; like
-                    // any other one agent, it does not stop the other destinations.
+                    // The original send has a continuation outside this walk.
+                    // The other destinations can proceed.
                     break;
                 case AgentDeliveryOutcome::HoldFull:
                 case AgentDeliveryOutcome::Delivered:

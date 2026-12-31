@@ -46,6 +46,9 @@ final class PageSubscription
     /** Basis of the FULL delivered for the original registration at this address. */
     private ?PageMirrorBasis $mirrorBasis = null;
 
+    /** A probe captured the first FULL and it still awaits a position for delivery to the peer. */
+    private bool $probeOpeningHeld = false;
+
     /**
      * @param string $page Page identifier the client is subscribed to
      * @param array<string, mixed> $params Route params from the subscribe signal
@@ -165,6 +168,19 @@ final class PageSubscription
     public function isSamePageReturnRegistration(self $other): bool
     {
         return ($this->pageReturnRegistration ?? $this) === ($other->pageReturnRegistration ?? $other);
+    }
+
+    /** @param bool $held Whether a captured FULL still awaits a delivery position on a live registration */
+    public function markProbeOpeningHeld(bool $held): void
+    {
+        $registration = $this->pageReturnRegistration ?? $this;
+        $registration->probeOpeningHeld = $held;
+    }
+
+    /** @return bool Whether this registration still has a captured FULL without a peer delivery position */
+    public function isProbeOpeningHeld(): bool
+    {
+        return ($this->pageReturnRegistration ?? $this)->probeOpeningHeld;
     }
 
     /** @return ?PageMirrorBasis Serving basis of the completed FULL for this opening */

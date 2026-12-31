@@ -11,6 +11,7 @@ use Hilos\Cluster\Peer\Session\PeerNodeSession;
 use Generator;
 use Hilos\Constants\HilosPageConstants;
 use Hilos\Core\Router\DTO\SignalDTO;
+use Hilos\Hilos;
 use Hilos\Socket\WebSocket\Delivery\DeliveryCleanup;
 use SplQueue;
 use Throwable;
@@ -635,6 +636,15 @@ final class PendingPageIndex
     }
 
     /**
+     * @param int $sourceId Exact selected address of the original request
+     * @return bool Whether a return or completion already owns its outcome
+     */
+    public function hasPageOutcome(int $sourceId): bool
+    {
+        return isset($this->pageOutcomes[$sourceId]);
+    }
+
+    /**
      * @param int $sourceId Selected address whose send ended
      * @param PendingPageRecoverySource $owner Exact send owning this slot
      */
@@ -1198,6 +1208,7 @@ final class PendingPageIndex
                 unset($this->recoveryAddressesByPage[$acceptKey]);
             }
         }
+        Hilos::$cluster?->probePageGate()?->retireSource($this);
         return $this->cancellation($identities, $scopes, $addresses);
     }
 
@@ -1317,6 +1328,7 @@ final class PendingPageIndex
             $this->takeRecoveryEffect($placementEffect);
         }
         unset($this->sources[$entry->sourceId], $this->nodeRefusals[$entry->sourceId], $this->pageOutcomes[$entry->sourceId]);
+        Hilos::$cluster?->probePageGate()?->retireSource($this, $entry->sourceId);
         $session = $this->trackedReturnSessions[$entry->sourceId] ?? null;
         if ($session !== null) {
             unset($this->trackedReturnSessions[$entry->sourceId]);
