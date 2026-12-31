@@ -1,0 +1,56 @@
+{
+  "cases": {
+    "translated": {
+      "from": "server",
+      "frame": {
+        "type": "page_response",
+        "data": {
+          "page": "hilos_about",
+          "payload": {
+            "data": {
+              "pageCopyright": null,
+              "pageTranslations": {
+                "strings": [
+                  {
+                    "key": "hint",
+                    "tag": "ru",
+                    "params": ["name"],
+                    "number": null,
+                    "text": "О проекте [[:name]]"
+                  }
+                ],
+                "nouns": [
+                  {
+                    "key": "session",
+                    "tag": "ru",
+                    "title": "Сессии",
+                    "forms": {
+                      "one": "сессия",
+                      "few": "сессии",
+                      "many": "сессий"
+                    }
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    "cleared": {
+      "from": "server",
+      "frame": {
+        "type": "page_response",
+        "data": {
+          "page": "hilos_about",
+          "payload": {
+            "data": {
+              "pageCopyright": null,
+              "pageTranslations": null
+            }
+          }
+        }
+      }
+    }
+  }
+}

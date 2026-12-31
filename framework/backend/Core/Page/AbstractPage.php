@@ -51,6 +51,7 @@ use Hilos\Database\Pages\PageCatalogConstants;
 use Hilos\Database\Pages\PageCatalogResolver;
 use Hilos\Hilos;
 use Hilos\HilosException;
+use Hilos\I18n\DTO\PageTranslations;
 use Hilos\I18n\Translation\TabTranslations;
 use Hilos\I18n\Translation\TranslationReader;
 use LogicException;
@@ -621,8 +622,9 @@ abstract class AbstractPage implements ActionHostInterface
      * computed value or one from RT, {@see WireField::each()} for a nested object or list. A key it does not
      * name reaches a viewer as the hidden mark. The other sections a page may build - entities, lists,
      * tables - are hidden from a viewer whole. The shell the framework lays over the page - its label, lead,
-     * breadcrumb and children from the page catalog, and copyright data from the page dates and project
-     * settings - is not personal and needs no declaration here (HIL-1250).
+     * breadcrumb and children from the page catalog, copyright data from the page dates and project
+     * settings, and page translations from the translation catalog - is not personal and needs no declaration
+     * here (HIL-1250).
      *
      * @return array<string, WireField> Data key to where it comes from; empty by default, which hides the whole section
      */
@@ -1353,13 +1355,15 @@ abstract class AbstractPage implements ActionHostInterface
     }
 
     /**
-     * Adds the catalog identity and copyright data to the payload the page built.
+     * Adds the catalog identity, copyright data and page translations to the payload the page built.
      *
      * Union rather than merge, so a key the page already wrote wins over the catalog: the
-     * framework fills what the page left unsaid. Copyright data can also accompany a page outside
-     * the catalog, such as a public footer page.
+     * framework fills what the page left unsaid. Copyright data and page translations can also
+     * accompany a page outside the page catalog, such as a public footer page.
      * A page that declares SUPPLIES_DATES always answers for its copyright. It carries the object
      * when it has dates and a configured holder, or null to clear an earlier mark in the same scope.
+     * A page that declares strings or words in the translation catalog always answers for its
+     * translations, carrying the resolved lists or null when the translation context is unavailable.
      *
      * A viewer of the admin view mode is sent the page's own sections hidden (HIL-1250): `data` by the
      * page's declaration ({@see self::dataFields()}), everything else whole. The union is turned around
@@ -1372,7 +1376,7 @@ abstract class AbstractPage implements ActionHostInterface
      * @param ?PagePayload $payload Payload the page built, or null when it built none
      * @param string $acceptKey Connection the payload goes to
      * @param PageRouteParams $params Current subscription params for tab applicability
-     * @return PagePayload Payload carrying the available identity and copyright data
+     * @return PagePayload Payload carrying the available identity, copyright and translation data
      * @throws PageInternalErrorException When the page supplies dates without declaring SUPPLIES_DATES
      * @throws HilosException When translations, tab applicability or a copyright setting cannot be read
      */
@@ -1384,7 +1388,8 @@ abstract class AbstractPage implements ActionHostInterface
             throw new PageInternalErrorException('Page ' . static::PAGE . ' supplies dates without declaring SUPPLIES_DATES');
         }
         $payload ??= new PagePayload();
-        $reader = TabTranslations::forConnection($acceptKey)?->reader;
+        $tab = TabTranslations::forConnection($acceptKey);
+        $reader = $tab?->reader;
         $data = $reader === null ? $payload->data : $this->translatedPageCards($payload->data, $reader);
         $viewer = Hilos::$browser?->isAdminViewModeViewer(static::ACCESS_LEVEL, $acceptKey) === true;
         if ($viewer) {
@@ -1414,6 +1419,12 @@ abstract class AbstractPage implements ActionHostInterface
         $data = $viewer ? $shell + $data : $data + $shell;
         if (static::SUPPLIES_DATES) {
             $data[PageCopyright::WIRE_KEY] = $copyright;
+        }
+        $translationPage = ($tab?->catalog ?? Hilos::translationCatalog())?->page(static::PAGE);
+        if ($translationPage !== null && (!$translationPage->strings->isEmpty() || $translationPage->nounKeys !== [])) {
+            $data[PageTranslations::WIRE_KEY] = $reader === null
+                ? null
+                : PageTranslations::fromPage($translationPage, $reader)->toArray();
         }
 
         return new PagePayload(

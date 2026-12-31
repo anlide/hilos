@@ -585,11 +585,14 @@ page key and the page scope payload:
 
 `page` lets the client drop a late response for a page it has left (see
 [Page-signal routing by page key](#page-signal-routing-by-page-key)); `payload`
-is a scope payload the normalizer ingests into the page scope. Its sections are
-each optional and omitted when empty:
+is a scope payload the normalizer ingests into the page scope, and optional
+`pageSubscriptionProof` accompanies a snapshot
+(`data = {page, payload?, pageSubscriptionProof?}`). The sections of `payload`
+are each optional and omitted when empty:
 
 - `entities` — entity fragments by slot;
-- `data` — the scope's plain scalars and blobs;
+- `data` — the scope's plain scalars and blobs, including framework shell keys
+  such as `pageLabel`, `pageCopyright` and optional `pageTranslations`;
 - `lists` — ordered list collections by list key. Each is
   `{"items": [{"itemKey": <key>, "slots": {…}}], "deleted": [<key>, …]}`, both
   arrays optional: a snapshot omits `deleted`, a delete-only delta omits
@@ -635,6 +638,97 @@ that is refused answers with `subscription_page_error` instead, and the client
 waits on that the same way. A subscription at an address the page has since
 left answers with `page_moved`, the third answer, below. A page that answered
 none of the three would leave the client with nothing to wait for.
+
+**A page with declared interface strings or words carries `payload.data.pageTranslations` in that complete `page_response`.**
+`AbstractPage::withPageIdentity()` adds the optional `pageTranslations` key
+inside `data.payload.data` alongside `pageLabel` and `pageCopyright`, after
+`hideForViewer()` masks the page's own sections — with no second request,
+command, signal, separate `payload` section or separate subscription, and with
+the `page_response` envelope, direction, recipient and `page_subscribe`
+unchanged
+([language-and-region.md](../architecture/language-and-region.md#from-users-to-profile)).
+Its value is `{"strings": TranslatedString[], "nouns": TranslatedNoun[]}` or
+`null`, built by
+[`PageTranslations`](../../../framework/backend/I18n/DTO/PageTranslations.php)
+from only the strings and words declared directly on that page, in catalog
+order. When `pageTranslations` is an object, both `strings` and `nouns` lists
+are required, including `[]` on an empty side:
+
+```json
+{
+  "type": "page_response",
+  "data": {
+    "page": "hilos_about",
+    "payload": {
+      "data": {
+        "pageCopyright": null,
+        "pageTranslations": {
+          "strings": [
+            {
+              "key": "hint",
+              "tag": "ru",
+              "params": ["name"],
+              "number": null,
+              "text": "О проекте [[:name]]"
+            },
+            {
+              "key": "missing_count",
+              "tag": null,
+              "params": ["count"],
+              "number": "count",
+              "text": null
+            }
+          ],
+          "nouns": [
+            {
+              "key": "session",
+              "tag": "ru",
+              "title": "Сессии",
+              "forms": {
+                "one": "сессия",
+                "few": "сессии",
+                "many": "сессий"
+              }
+            }
+          ]
+        }
+      }
+    }
+  }
+}
+```
+
+- `strings[]` — [`TranslatedString`](../../../framework/backend/I18n/DTO/TranslatedString.php)
+  (`HilosTranslatedString` in
+  [`translatedText.ts`](../../../framework/frontend/core/src/language/translatedText.ts)):
+  `{key: string, tag: string | null, params: string[], number: string | null, text: string | Record<string, string> | null}`,
+  all five fields required. `params` lists only placeholder names, and `number`
+  names the numeric parameter that picks the plural form or is `null` for a
+  simple string. When `number` is `null`, a translated `text` is a single
+  string; when `number` names a parameter, `text` is a map of whole phrases by
+  the plural forms the winning `tag` requires.
+- `nouns[]` — [`TranslatedNoun`](../../../framework/backend/I18n/DTO/TranslatedNoun.php)
+  (`HilosTranslatedNoun` in `translatedText.ts`):
+  `{key: string, tag: string | null, title: string | null, forms: Record<string, string> | null}`,
+  all four fields required, carrying the heading and plural forms for the
+  winning `tag`.
+- **Missing individual translation:** when the page has a translation context,
+  every declared key stays in `strings` or `nouns` even without a complete
+  translation in the active or default language. A string then has `tag: null`
+  and `text: null` while preserving `params` and `number` (as `missing_count`
+  above); a word has `tag: null`, `title: null` and `forms: null`. Rendering
+  falls back to `key`. Neither list carries the winning catalog source, skipped
+  lookup candidates, language IDs or substituted parameter values.
+- **Whole-set `null`:** when `HilosFeature::I18N` is enabled and the page
+  declares at least one string or word in the translation catalog, but the
+  connection's translation context is unavailable as a whole
+  (`TabTranslations::forConnection()` returns `null`), the complete
+  `page_response` carries `"pageTranslations": null`; on a repeated complete
+  delivery this clears any previous set in the page scope.
+- **Key omitted:** `pageTranslations` is omitted when `HilosFeature::I18N` is
+  off, when the page has no entry in the translation catalog, or when its entry
+  declares no strings and no words of its own (including a navigation-only
+  entry), and on partial data-only `page_response` updates.
 
 **A page that lives at another address answers `page_moved`.** The frame is
 `{"type":"page_moved","data":{"page":"<pageKey>","params":{},"targetPage":"<pageKey>","targetParams":{}}}`.
@@ -702,10 +796,14 @@ through the existing page subscription and viewer-hiding path; its payload
 contains no `entities`, `lists`, `tables`, `windows` or `refusedWindows`
 sections. It updates the current page scope but is not a subscription
 acknowledgement and does not replace the complete first answer. The normalizer
-writes only the keys a `page_response` carries. A missing key keeps its value
-in the scope. A complete answer clears a value by sending that key with `null`,
-as a page that declares `SUPPLIES_DATES` does with
-`data.pageCopyright` ([page-head.md](../architecture/page-head.md#copyright-mark)).
+writes only the keys a `page_response` carries. A missing key — such as
+`data.pageTranslations` omitted on a partial `payload.data` update — keeps its
+value in the scope. A complete answer clears a value by sending that key with
+`null`, as a page that declares `SUPPLIES_DATES` does with
+`data.pageCopyright` ([page-head.md](../architecture/page-head.md#copyright-mark))
+and a page with declared interface strings or words does with
+`data.pageTranslations` when the translation context is unavailable
+([language-and-region.md](../architecture/language-and-region.md#from-users-to-profile)).
 Only a complete page answer pays a page owed whole
 ([browser-source-fanout.md](../architecture/browser-source-fanout.md#what-a-debt-is-paid-with)).
 See [`BrowserContext`](../../../framework/backend/Core/Browser/Context/BrowserContext.php).

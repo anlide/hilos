@@ -34,6 +34,12 @@ final readonly class TranslationStrings implements IteratorAggregate
         return new ArrayIterator(array_values($this->strings));
     }
 
+    /** @return bool True when no strings are declared */
+    public function isEmpty(): bool
+    {
+        return $this->strings === [];
+    }
+
     /**
      * @internal Joins the two sources while the catalog is assembled.
      * @param self $project Project strings of the same page or group

@@ -7,6 +7,7 @@ namespace Hilos\Tests\Integration;
 use Closure;
 use Generator;
 use Hilos\AdminViewMode\HiddenValue;
+use Hilos\AdminViewMode\WireField;
 use Hilos\Auth\Library\AbstractSessionsLibraryAgent;
 use Hilos\Auth\Session\BrowserTimeZone;
 use Hilos\Auth\Session\DTO\SessionStateSignalData;
@@ -18,6 +19,7 @@ use Hilos\Constants\HttpConstants;
 use Hilos\Constants\HilosSignalConstants;
 use Hilos\Constants\SignalConstants;
 use Hilos\Constants\SignalTypeConstants;
+use Hilos\Copyright\PageCopyright;
 use Hilos\Core\Agent\AbstractAgent;
 use Hilos\Core\Agent\Config\AgentRegistryKey;
 use Hilos\Core\Agent\Exception\AgentUnknownSignalException;
@@ -53,6 +55,7 @@ use Hilos\Database\Database;
 use Hilos\Database\DatabaseException;
 use Hilos\Database\Pages\PageCatalogConstants;
 use Hilos\Database\Pages\PageCatalogProviderInterface;
+use Hilos\Database\Pages\PageCatalogResolver;
 use Hilos\Database\Schema\Schema;
 use Hilos\Database\View\Item\Language;
 use Hilos\Database\View\Item\Locale;
@@ -62,6 +65,7 @@ use Hilos\Hilos;
 use Hilos\HilosException;
 use Hilos\I18n\Country\IpCountryFile;
 use Hilos\I18n\DTO\LocaleFormats;
+use Hilos\I18n\DTO\PageTranslations;
 use Hilos\I18n\DTO\TabLadderInputs;
 use Hilos\I18n\I18nTestCommandConstants;
 use Hilos\I18n\DTO\TabLanguage;
@@ -70,6 +74,7 @@ use Hilos\I18n\MeasurementSystem;
 use Hilos\I18n\Translation\TabTranslations;
 use Hilos\I18n\Translation\TranslationKey;
 use Hilos\I18n\Weekday;
+use Hilos\Pages\AbstractHilosAboutPage;
 use Hilos\Pages\AbstractHilosDashboardPage;
 use Hilos\Runtime\Ordinary\RtOrdinaryAdmission;
 use Hilos\Runtime\Ordinary\RtOrdinaryQueue;
@@ -88,8 +93,12 @@ use Hilos\Runtime\View\Item\HilosSessionConnection;
 use Hilos\Socket\Command\DTO\CommandReplyDTO;
 use Hilos\Socket\Command\DTO\CommandRequestDTO;
 use Hilos\Socket\WebSocket\DTO\HandshakeResponseSignalData;
+use Hilos\Socket\WebSocket\DTO\PageSubscriptionProof;
 use Hilos\Socket\WebSocket\DTO\WebSocketHandshakeSignalDTO;
 use Hilos\Socket\WebSocket\DTO\WebSocketPageSubscribeSignalDTO;
+use Hilos\Socket\WebSocket\DTO\WebSocketPageUnsubscribeSignalDTO;
+use Hilos\Tests\Fixtures\WireContract;
+use Hilos\Tests\Fixtures\WireContractCase;
 use Hilos\Tests\Fixtures\WireContractServer;
 use Hilos\TruthSource\RtTruthSourceRegistry;
 use Hilos\Utils\Logger;
@@ -427,6 +436,492 @@ final class TabLanguageHandshakeIntegrationTest extends HilosSessionIntegrationT
                 $data[PageCatalogConstants::WIRE_PAGE_BREADCRUMB],
             );
         }
+    }
+
+    public function testFirstFullPageResponseCarriesOnlyThePageStringsAndWordsInEachTabLanguage(): void
+    {
+        $this->openPageTabs();
+        self::assertNull(Hilos::$sr->getNextQueuedSignal());
+        $page = new TabLanguageHandshakeTestUsersPage($this->host);
+        $browser = $this->createPartialMock(BrowserContext::class, ['isAdminViewModeViewer']);
+        $browser->method('isAdminViewModeViewer')->willReturn(false);
+        $previousBrowser = Hilos::$browser;
+        try {
+            TabLanguageHandshakeTestHilos::initBrowser($browser);
+            foreach ([self::TAB_PERSON, self::TAB_PERSON_SECOND] as $acceptKey) {
+                Hilos::$sr->subscribeToPage($page::PAGE, new WebSocketPageSubscribeSignalDTO($acceptKey, $page::PAGE, []));
+                ExecutionContext::run(
+                    new ExecutionFrame(agentId: $this->host->getId()),
+                    static fn () => $page->onSubscribe($acceptKey, new PageRouteParams([])),
+                );
+            }
+            $queued = $this->carryFrames();
+        } finally {
+            Hilos::$browser = $previousBrowser;
+        }
+
+        self::assertCount(2, $queued);
+        $byRecipient = [];
+        foreach ($queued as $signal) {
+            self::assertSame(SignalTypeConstants::WS_USER, $signal->signalType->getType());
+            self::assertSame(SignalTypeConstants::PAGE_RESPONSE, $signal->signalName->getName());
+            self::assertInstanceOf(WebSocketSignalData::class, $signal->data);
+            self::assertNotNull($signal->data->targetAcceptKey);
+            self::assertInstanceOf(PageResponseSignalData::class, $signal->data->data);
+            $byRecipient[$signal->data->targetAcceptKey][] = $signal->data->data->toArray();
+        }
+
+        self::assertSame([self::TAB_PERSON, self::TAB_PERSON_SECOND], array_keys($byRecipient));
+        self::assertCount(1, $byRecipient[self::TAB_PERSON]);
+        self::assertCount(1, $byRecipient[self::TAB_PERSON_SECOND]);
+        self::assertNull(Hilos::$sr->groupSubscriptionName(self::TAB_PERSON, 'hilos_strings:layout'));
+        self::assertNull(Hilos::$sr->groupSubscriptionName(self::TAB_PERSON_SECOND, 'hilos_strings:layout'));
+
+        self::assertSame([
+            PageResponseSignalData::page => HilosPageConstants::HILOS_USERS,
+            PageResponseSignalData::payload => [
+                PagePayload::data => [
+                    'directoryScope' => 'active',
+                    PageCatalogConstants::WIRE_PAGE_LABEL => 'Пользователи',
+                    PageCatalogConstants::WIRE_PAGE_LEAD => 'Пользователи приложения и операторы панели: присутствие, роли и доступ.',
+                    PageCatalogConstants::WIRE_PAGE_BREADCRUMB => [
+                        ['page' => HilosPageConstants::HILOS_DASHBOARD, 'label' => 'Панель'],
+                        ['page' => HilosPageConstants::HILOS_USERS, 'label' => 'Пользователи'],
+                    ],
+                    PageCatalogConstants::WIRE_PAGE_CHILDREN => [],
+                    'pageTranslations' => [
+                        'strings' => [
+                            [
+                                'key' => 'search_placeholder',
+                                'tag' => 'ru',
+                                'params' => [],
+                                'number' => null,
+                                'text' => 'Поиск пользователей…',
+                            ],
+                        ],
+                        'nouns' => [
+                            [
+                                'key' => 'session',
+                                'tag' => 'ru',
+                                'title' => 'Сессии',
+                                'forms' => ['one' => 'сессия', 'few' => 'сессии', 'many' => 'сессий'],
+                            ],
+                        ],
+                    ],
+                ],
+            ],
+        ], $byRecipient[self::TAB_PERSON][0]);
+
+        self::assertSame([
+            PageResponseSignalData::page => HilosPageConstants::HILOS_USERS,
+            PageResponseSignalData::payload => [
+                PagePayload::data => [
+                    'directoryScope' => 'active',
+                    PageCatalogConstants::WIRE_PAGE_LABEL => 'משתמשים',
+                    PageCatalogConstants::WIRE_PAGE_LEAD => 'משתמשי האפליקציה ומפעילי לוח הניהול: נוכחות, תפקידים וגישה.',
+                    PageCatalogConstants::WIRE_PAGE_BREADCRUMB => [
+                        ['page' => HilosPageConstants::HILOS_DASHBOARD, 'label' => 'לוח ניהול'],
+                        ['page' => HilosPageConstants::HILOS_USERS, 'label' => 'משתמשים'],
+                    ],
+                    PageCatalogConstants::WIRE_PAGE_CHILDREN => [],
+                    'pageTranslations' => [
+                        'strings' => [
+                            [
+                                'key' => 'search_placeholder',
+                                'tag' => 'he',
+                                'params' => [],
+                                'number' => null,
+                                'text' => 'חיפוש משתמשים…',
+                            ],
+                        ],
+                        'nouns' => [
+                            [
+                                'key' => 'session',
+                                'tag' => 'he',
+                                'title' => 'הפעלות',
+                                'forms' => ['one' => 'הפעלה', 'two' => 'הפעלות', 'other' => 'הפעלות'],
+                            ],
+                        ],
+                    ],
+                ],
+            ],
+        ], $byRecipient[self::TAB_PERSON_SECOND][0]);
+
+        foreach ($byRecipient as $responses) {
+            $translations = $responses[0][PageResponseSignalData::payload][PagePayload::data][PageTranslations::WIRE_KEY];
+            self::assertNotContains('menu_logout', array_column($translations[PageTranslations::STRINGS], 'key'));
+            self::assertNotContains('member_heading', array_column($translations[PageTranslations::STRINGS], 'key'));
+            self::assertNotContains('report', array_column($translations[PageTranslations::NOUNS], 'key'));
+        }
+    }
+
+    public function testPageTranslationTemplatesKeepOnlyParameterNamesAndRespectViewerMasking(): void
+    {
+        $this->openPageTabs();
+        $page = new TabLanguageHandshakeTestMemberPage($this->host);
+        $memberName = Hilos::$db->users[self::PERSON]->name;
+        self::assertSame('Tab language person', $memberName);
+        $expectedTranslations = [
+            PageTranslations::STRINGS => [
+                [
+                    'key' => 'member_heading',
+                    'tag' => 'ru',
+                    'params' => ['name'],
+                    'number' => null,
+                    'text' => 'Профиль [[:name]]',
+                ],
+            ],
+            PageTranslations::NOUNS => [
+                [
+                    'key' => 'report',
+                    'tag' => 'ru',
+                    'title' => 'Отчёты',
+                    'forms' => ['one' => 'отчёт', 'few' => 'отчёта', 'many' => 'отчётов'],
+                ],
+            ],
+        ];
+
+        $adminSignal = $this->subscribePage($page, self::TAB_PERSON, viewer: false, params: ['name' => $memberName]);
+        self::assertInstanceOf(WebSocketSignalData::class, $adminSignal->data);
+        $adminPayload = $adminSignal->data->data->toArray()[PageResponseSignalData::payload];
+        self::assertSame([
+            PagePayload::entities => ['member' => ['id' => self::PERSON, 'name' => $memberName]],
+            PagePayload::data => [
+                'name' => $memberName,
+                'roleCode' => 'auditor',
+                PageCatalogConstants::WIRE_PAGE_LABEL => $memberName,
+                PageCatalogConstants::WIRE_PAGE_LEAD => 'Профиль и сводка участника.',
+                PageCatalogConstants::WIRE_PAGE_BREADCRUMB => [
+                    ['page' => $page::PAGE, 'label' => 'Карточка участника'],
+                ],
+                PageCatalogConstants::WIRE_PAGE_CHILDREN => [],
+                PageTranslations::WIRE_KEY => $expectedTranslations,
+            ],
+        ], $adminPayload);
+        self::assertStringNotContainsString(
+            $memberName,
+            $adminPayload[PagePayload::data][PageTranslations::WIRE_KEY][PageTranslations::STRINGS][0]['text'],
+        );
+
+        $viewerSignal = $this->subscribePage($page, self::TAB_PERSON, viewer: true, params: ['name' => $memberName]);
+        self::assertInstanceOf(WebSocketSignalData::class, $viewerSignal->data);
+        $viewerPayload = $viewerSignal->data->data->toArray()[PageResponseSignalData::payload];
+        self::assertSame([
+            PagePayload::entities => ['member' => HiddenValue::mark()],
+            PagePayload::data => [
+                PageCatalogConstants::WIRE_PAGE_LABEL => 'Карточка участника',
+                PageCatalogConstants::WIRE_PAGE_LEAD => 'Профиль и сводка участника.',
+                PageCatalogConstants::WIRE_PAGE_BREADCRUMB => [
+                    ['page' => $page::PAGE, 'label' => 'Карточка участника'],
+                ],
+                PageCatalogConstants::WIRE_PAGE_CHILDREN => [],
+                'name' => HiddenValue::mark(),
+                'roleCode' => 'auditor',
+                PageTranslations::WIRE_KEY => $expectedTranslations,
+            ],
+        ], $viewerPayload);
+        self::assertStringNotContainsString($memberName, WireContractServer::addressed($viewerSignal, self::TAB_PERSON));
+        self::assertNull(Hilos::$sr->getNextQueuedSignal());
+    }
+
+    public function testLeavingAndReopeningPagesRebuildsOwnTranslationsWithFreshLanguageAndSupportsIdentitylessPages(): void
+    {
+        $this->openPageTabs();
+        $usersPage = new TabLanguageHandshakeTestUsersPage($this->host);
+        $memberPage = new TabLanguageHandshakeTestMemberPage($this->host);
+        $barePage = new TabLanguageHandshakeTestBareStringsPage($this->host);
+
+        $initialUsers = $this->pageData($usersPage, self::TAB_PERSON, viewer: false);
+        self::assertSame(HilosPageConstants::HILOS_USERS, Hilos::$sr->pageSubscription(self::TAB_PERSON)?->page);
+        self::assertSame(['search_placeholder'], array_column($initialUsers[PageTranslations::WIRE_KEY][PageTranslations::STRINGS], 'key'));
+        self::assertSame(['session'], array_column($initialUsers[PageTranslations::WIRE_KEY][PageTranslations::NOUNS], 'key'));
+        self::assertSame('Поиск пользователей…', $initialUsers[PageTranslations::WIRE_KEY][PageTranslations::STRINGS][0]['text']);
+
+        Hilos::$sr->unsubscribeFromPage($usersPage::PAGE, new WebSocketPageUnsubscribeSignalDTO(self::TAB_PERSON));
+        ExecutionContext::run(
+            new ExecutionFrame(agentId: $this->host->getId()),
+            static fn () => $usersPage->onUnsubscribe(self::TAB_PERSON),
+        );
+        self::assertNull(Hilos::$sr->pageSubscription(self::TAB_PERSON));
+        self::assertSame([self::TAB_PERSON], $usersPage->unsubscribed);
+        self::assertNull(Hilos::$sr->getNextQueuedSignal());
+
+        $memberData = $this->pageData($memberPage, self::TAB_PERSON, viewer: false);
+        self::assertSame($memberPage::PAGE, Hilos::$sr->pageSubscription(self::TAB_PERSON)?->page);
+        self::assertSame([
+            PageTranslations::STRINGS => [
+                [
+                    'key' => 'member_heading',
+                    'tag' => 'ru',
+                    'params' => ['name'],
+                    'number' => null,
+                    'text' => 'Профиль [[:name]]',
+                ],
+            ],
+            PageTranslations::NOUNS => [
+                [
+                    'key' => 'report',
+                    'tag' => 'ru',
+                    'title' => 'Отчёты',
+                    'forms' => ['one' => 'отчёт', 'few' => 'отчёта', 'many' => 'отчётов'],
+                ],
+            ],
+        ], $memberData[PageTranslations::WIRE_KEY]);
+
+        Hilos::$sr->unsubscribeFromPage($memberPage::PAGE, new WebSocketPageUnsubscribeSignalDTO(self::TAB_PERSON));
+        ExecutionContext::run(
+            new ExecutionFrame(agentId: $this->host->getId()),
+            static fn () => $memberPage->onUnsubscribe(self::TAB_PERSON),
+        );
+        self::assertNull(Hilos::$sr->pageSubscription(self::TAB_PERSON));
+
+        self::assertNull(PageCatalogResolver::identity($barePage::PAGE));
+        self::assertFalse($barePage::SUPPLIES_DATES);
+        $bareData = $this->pageData($barePage, self::TAB_PERSON, viewer: false);
+        self::assertSame([
+            PageTranslations::WIRE_KEY => [
+                PageTranslations::STRINGS => [
+                    [
+                        'key' => 'bare_notice',
+                        'tag' => 'ru',
+                        'params' => [],
+                        'number' => null,
+                        'text' => 'Отдельное уведомление',
+                    ],
+                ],
+                PageTranslations::NOUNS => [],
+            ],
+        ], $bareData);
+
+        Hilos::$sr->unsubscribeFromPage($barePage::PAGE, new WebSocketPageUnsubscribeSignalDTO(self::TAB_PERSON));
+        ExecutionContext::run(
+            new ExecutionFrame(agentId: $this->host->getId()),
+            static fn () => $barePage->onUnsubscribe(self::TAB_PERSON),
+        );
+        self::assertNull(Hilos::$sr->pageSubscription(self::TAB_PERSON));
+
+        [$hebrewLanguageId, $hebrewLocaleId] = self::connectionLanguagePair(self::TAB_PERSON_SECOND);
+        self::assertNotNull($hebrewLanguageId);
+        ExecutionContext::run(
+            new ExecutionFrame(agentId: $this->host->getId()),
+            static fn () => Hilos::$rt->tabLanguageConnections->actions->setTabLanguage(
+                self::TAB_PERSON,
+                TabLadderInputs::fromRow(Hilos::$rt->tabLanguageConnections[self::TAB_PERSON]),
+                $hebrewLanguageId,
+                $hebrewLocaleId,
+            ),
+        );
+        $this->carryFrames();
+        self::assertSame([$hebrewLanguageId, $hebrewLocaleId], self::connectionLanguagePair(self::TAB_PERSON));
+
+        $returnedUsers = $this->pageData($usersPage, self::TAB_PERSON, viewer: false);
+        self::assertSame('משתמשים', $returnedUsers[PageCatalogConstants::WIRE_PAGE_LABEL]);
+        self::assertSame([
+            PageTranslations::STRINGS => [
+                [
+                    'key' => 'search_placeholder',
+                    'tag' => 'he',
+                    'params' => [],
+                    'number' => null,
+                    'text' => 'חיפוש משתמשים…',
+                ],
+            ],
+            PageTranslations::NOUNS => [
+                [
+                    'key' => 'session',
+                    'tag' => 'he',
+                    'title' => 'הפעלות',
+                    'forms' => ['one' => 'הפעלה', 'two' => 'הפעלות', 'other' => 'הפעלות'],
+                ],
+            ],
+        ], $returnedUsers[PageTranslations::WIRE_KEY]);
+    }
+
+    public function testFullPageResponseOmitsPageTranslationsWithoutI18nWithoutDeclarationOrWithNavigationOnly(): void
+    {
+        $this->openPageTabs();
+        self::assertNotNull(TabTranslations::forConnection(self::TAB_PERSON));
+
+        $undeclaredPage = new TabLanguageHandshakeTestUndeclaredPage($this->host);
+        self::assertNull(Hilos::translationCatalog()?->page($undeclaredPage::PAGE));
+        $undeclaredData = $this->pageData($undeclaredPage, self::TAB_PERSON, viewer: false);
+        self::assertSame([
+            'plainNote' => 'kept',
+            PageCatalogConstants::WIRE_PAGE_LABEL => 'Plain note',
+            PageCatalogConstants::WIRE_PAGE_LEAD => 'Page outside translation declarations.',
+            PageCatalogConstants::WIRE_PAGE_BREADCRUMB => [
+                ['page' => $undeclaredPage::PAGE, 'label' => 'Plain note'],
+            ],
+            PageCatalogConstants::WIRE_PAGE_CHILDREN => [],
+        ], $undeclaredData);
+        self::assertArrayNotHasKey(PageTranslations::WIRE_KEY, $undeclaredData);
+
+        $navigationOnlyPage = new TabLanguageHandshakeTestReportsPage($this->host);
+        $declaredNavigationOnly = Hilos::translationCatalog()?->page($navigationOnlyPage::PAGE);
+        self::assertNotNull($declaredNavigationOnly);
+        self::assertTrue($declaredNavigationOnly->strings->isEmpty());
+        self::assertSame([], $declaredNavigationOnly->nounKeys);
+        $navigationOnlyData = $this->pageData($navigationOnlyPage, self::TAB_PERSON, viewer: false);
+        self::assertSame(
+            ['page' => $navigationOnlyPage::PAGE, 'label' => 'Отчёты', 'lead' => 'Отчёты проекта.'],
+            $navigationOnlyData[PageCatalogConstants::WIRE_PAGE_HEAD_OWNER],
+        );
+        self::assertArrayNotHasKey(PageTranslations::WIRE_KEY, $navigationOnlyData);
+
+        new ReflectionProperty(Hilos::class, 'appClass')->setValue(null, TabLanguageHandshakeWithoutI18nTestHilos::class);
+        self::assertNull(Hilos::translationCatalog());
+        $this->handshake(self::TAB_GUEST, self::TOKEN_GUEST, 'ru');
+        $this->carryFrames();
+
+        $usersPage = new TabLanguageHandshakeTestUsersPage($this->host);
+        $expectedWithoutI18n = [
+            'directoryScope' => 'active',
+            PageCatalogConstants::WIRE_PAGE_LABEL => 'Users',
+            PageCatalogConstants::WIRE_PAGE_LEAD => 'Application users and panel operators: presence, roles, and access.',
+            PageCatalogConstants::WIRE_PAGE_BREADCRUMB => [
+                ['page' => HilosPageConstants::HILOS_DASHBOARD, 'label' => 'Hilos'],
+                ['page' => HilosPageConstants::HILOS_USERS, 'label' => 'Users'],
+            ],
+            PageCatalogConstants::WIRE_PAGE_CHILDREN => [],
+        ];
+        foreach ([self::TAB_GUEST, self::TAB_PERSON] as $acceptKey) {
+            self::assertNull(TabTranslations::forConnection($acceptKey));
+            $withoutI18nData = $this->pageData($usersPage, $acceptKey, viewer: false);
+            self::assertSame($expectedWithoutI18n, $withoutI18nData);
+            self::assertArrayNotHasKey(PageTranslations::WIRE_KEY, $withoutI18nData);
+        }
+    }
+
+    public function testAboutPageWireContractProvesTranslatedAndClearedResponsesAndPreservesProof(): void
+    {
+        $this->seedLanguage('es', 'Español', false);
+        [$russian, $russianLocale] = $this->seedLanguage('ru', 'Русский', false);
+        $this->handshake(self::TAB_GUEST, self::TOKEN_GUEST, 'ru');
+        $this->assertHandshakeLanguagePairs($this->carryFrames(), [self::TAB_GUEST => [$russian->id, $russianLocale->id]]);
+
+        $aboutPage = new TabLanguageHandshakeTestAboutPage($this->host);
+        self::assertNull(PageCatalogResolver::identity($aboutPage::PAGE));
+        $expectedTranslations = [
+            PageTranslations::STRINGS => [
+                [
+                    'key' => 'hint',
+                    'tag' => 'ru',
+                    'params' => ['name'],
+                    'number' => null,
+                    'text' => 'О проекте [[:name]]',
+                ],
+            ],
+            PageTranslations::NOUNS => [
+                [
+                    'key' => 'session',
+                    'tag' => 'ru',
+                    'title' => 'Сессии',
+                    'forms' => ['one' => 'сессия', 'few' => 'сессии', 'many' => 'сессий'],
+                ],
+            ],
+        ];
+
+        WireContract::read('page/hilos_about.json')->prove([
+            'translated' => function (WireContractCase $case) use ($aboutPage, $expectedTranslations): void {
+                Hilos::$sr->subscribeToPage(
+                    $aboutPage::PAGE,
+                    new WebSocketPageSubscribeSignalDTO(self::TAB_GUEST, $aboutPage::PAGE, []),
+                );
+                ExecutionContext::run(
+                    new ExecutionFrame(agentId: $this->host->getId()),
+                    static fn () => $aboutPage->onSubscribe(self::TAB_GUEST, new PageRouteParams([])),
+                );
+
+                $queued = WireContractServer::pageResponse(self::TAB_GUEST, $aboutPage::PAGE);
+                $restored = SignalDTO::fromArray($queued->toArray());
+                self::assertInstanceOf(WebSocketSignalData::class, $restored->data);
+                self::assertSame(self::TAB_GUEST, $restored->data->targetAcceptKey);
+                self::assertInstanceOf(PageResponseSignalData::class, $restored->data->data);
+                $answer = $restored->data->data;
+                self::assertSame(HilosPageConstants::HILOS_ABOUT, $answer->pageKey);
+                self::assertNull($answer->pageSubscriptionProof);
+                self::assertSame([
+                    PagePayload::data => [
+                        PageCopyright::WIRE_KEY => null,
+                        PageTranslations::WIRE_KEY => $expectedTranslations,
+                    ],
+                ], $answer->payload->toArray());
+
+                $case->assertSent(WireContractServer::frame($restored));
+            },
+            'cleared' => function (WireContractCase $case) use ($aboutPage, $russian, $russianLocale): void {
+                self::assertSame(HilosPageConstants::HILOS_ABOUT, Hilos::$sr->pageSubscription(self::TAB_GUEST)?->page);
+                $inputs = TabLadderInputs::fromRow(Hilos::$rt->tabLanguageConnections[self::TAB_GUEST]);
+                $missingLanguageId = $russian->id + 1;
+                self::assertFalse(isset(Hilos::$db->languages[$missingLanguageId]));
+                ExecutionContext::run(
+                    new ExecutionFrame(agentId: $this->host->getId()),
+                    static fn () => Hilos::$rt->tabLanguageConnections->actions->setTabLanguage(
+                        self::TAB_GUEST,
+                        $inputs,
+                        $missingLanguageId,
+                        $russianLocale->id,
+                    ),
+                );
+                $this->carryFrames();
+                self::assertNull(TabTranslations::forConnection(self::TAB_GUEST));
+
+                ExecutionContext::run(
+                    new ExecutionFrame(agentId: $this->host->getId()),
+                    static fn () => $aboutPage->onSubscribe(self::TAB_GUEST, new PageRouteParams([])),
+                );
+
+                $queued = WireContractServer::pageResponse(self::TAB_GUEST, $aboutPage::PAGE);
+                $restored = SignalDTO::fromArray($queued->toArray());
+                self::assertInstanceOf(WebSocketSignalData::class, $restored->data);
+                self::assertSame(self::TAB_GUEST, $restored->data->targetAcceptKey);
+                self::assertInstanceOf(PageResponseSignalData::class, $restored->data->data);
+                $answer = $restored->data->data;
+                self::assertSame(HilosPageConstants::HILOS_ABOUT, $answer->pageKey);
+                self::assertNull($answer->pageSubscriptionProof);
+                self::assertSame([
+                    PagePayload::data => [
+                        PageCopyright::WIRE_KEY => null,
+                        PageTranslations::WIRE_KEY => null,
+                    ],
+                ], $answer->payload->toArray());
+
+                $case->assertSent(WireContractServer::frame($restored));
+            },
+        ]);
+
+        $this->handshake(self::TAB_PERSON, self::TOKEN_PERSON, 'ru');
+        $this->assertHandshakeLanguagePairs($this->carryFrames(), [self::TAB_PERSON => [$russian->id, $russianLocale->id]]);
+        $proof = str_repeat('a', 64);
+        $barePage = new TabLanguageHandshakeTestBareStringsPage($this->host);
+        $barePage->pageSubscriptionProof = $proof;
+        $restoredWithProof = $this->subscribePage($barePage, self::TAB_PERSON, viewer: false);
+        self::assertInstanceOf(WebSocketSignalData::class, $restoredWithProof->data);
+        self::assertSame(self::TAB_PERSON, $restoredWithProof->data->targetAcceptKey);
+        self::assertInstanceOf(PageResponseSignalData::class, $restoredWithProof->data->data);
+        $proofAnswer = $restoredWithProof->data->data;
+        self::assertSame($barePage::PAGE, $proofAnswer->pageKey);
+        self::assertSame($proof, $proofAnswer->pageSubscriptionProof);
+        self::assertSame([
+            PageResponseSignalData::page => $barePage::PAGE,
+            PageResponseSignalData::payload => [
+                PagePayload::data => [
+                    PageTranslations::WIRE_KEY => [
+                        PageTranslations::STRINGS => [
+                            [
+                                'key' => 'bare_notice',
+                                'tag' => 'ru',
+                                'params' => [],
+                                'number' => null,
+                                'text' => 'Отдельное уведомление',
+                            ],
+                        ],
+                        PageTranslations::NOUNS => [],
+                    ],
+                ],
+            ],
+            PageSubscriptionProof::pageSubscriptionProof => $proof,
+        ], $proofAnswer->toArray());
     }
 
     public function testTranslationsUseTheEnglishVariantOfEachTab(): void
@@ -1750,26 +2245,41 @@ final class TabLanguageHandshakeIntegrationTest extends HilosSessionIntegrationT
      * @param AbstractPage $page Page served by the fixture host
      * @param string $acceptKey Subscribing tab
      * @param bool $viewer Whether to apply the viewer's page projection
-     * @return array<string, mixed> Data from the full response addressed to that tab
+     * @param array<string, string> $params Route params for the subscription
+     * @return SignalDTO Restored full response signal addressed to that tab
      */
-    private function pageData(AbstractPage $page, string $acceptKey, bool $viewer): array
+    private function subscribePage(AbstractPage $page, string $acceptKey, bool $viewer, array $params = []): SignalDTO
     {
         $browser = $this->createPartialMock(BrowserContext::class, ['isAdminViewModeViewer']);
         $browser->method('isAdminViewModeViewer')->willReturn($viewer);
         $previousBrowser = Hilos::$browser;
+        $appClass = Hilos::appClass();
         try {
-            TabLanguageHandshakeTestHilos::initBrowser($browser);
-            Hilos::$sr->subscribeToPage($page::PAGE, new WebSocketPageSubscribeSignalDTO($acceptKey, $page::PAGE));
+            $appClass::initBrowser($browser);
+            Hilos::$sr->subscribeToPage($page::PAGE, new WebSocketPageSubscribeSignalDTO($acceptKey, $page::PAGE, $params));
             ExecutionContext::run(
                 new ExecutionFrame(agentId: $this->host->getId()),
-                static fn () => $page->onSubscribe($acceptKey, new PageRouteParams([])),
+                static fn () => $page->onSubscribe($acceptKey, new PageRouteParams($params)),
             );
-            $signal = WireContractServer::pageResponse($acceptKey, $page::PAGE);
 
-            return $signal->data->data->toArray()[PageResponseSignalData::payload][PagePayload::data];
+            return SignalDTO::fromArray(WireContractServer::pageResponse($acceptKey, $page::PAGE)->toArray());
         } finally {
             Hilos::$browser = $previousBrowser;
         }
+    }
+
+    /**
+     * @param AbstractPage $page Page served by the fixture host
+     * @param string $acceptKey Subscribing tab
+     * @param bool $viewer Whether to apply the viewer's page projection
+     * @return array<string, mixed> Data from the full response addressed to that tab
+     */
+    private function pageData(AbstractPage $page, string $acceptKey, bool $viewer): array
+    {
+        $signal = $this->subscribePage($page, $acceptKey, $viewer);
+        self::assertInstanceOf(WebSocketSignalData::class, $signal->data);
+
+        return $signal->data->data->toArray()[PageResponseSignalData::payload][PagePayload::data];
     }
 
     /** @return list<SignalDTO> All frames observed, including the real intermediate hops */
@@ -1964,6 +2474,112 @@ final class TabLanguageHandshakeTestUsersPage extends AbstractHilosPage
 {
     public const string PAGE = HilosPageConstants::HILOS_USERS;
     public const string SUBSCRIPTION_AGENT_TYPE = TabLanguageHandshakeTestHost::AGENT_TYPE;
+
+    /** @var list<string> Connections released through onUnsubscribe */
+    public array $unsubscribed = [];
+
+    /**
+     * @param string $acceptKey Connection leaving the page
+     */
+    public function onUnsubscribe(string $acceptKey): void
+    {
+        $this->unsubscribed[] = $acceptKey;
+    }
+
+    /**
+     * @param string $acceptKey Subscribing tab
+     * @param PageRouteParams $params Subscription params
+     * @return PagePayload Page scope data for the users directory
+     */
+    protected function buildPagePayload(string $acceptKey, PageRouteParams $params): PagePayload
+    {
+        return new PagePayload(data: ['directoryScope' => 'active']);
+    }
+
+    /**
+     * @return array<string, WireField> Non-personal directory scope declaration
+     */
+    protected function dataFields(): array
+    {
+        return ['directoryScope' => WireField::notPersonal()];
+    }
+}
+
+final class TabLanguageHandshakeTestMemberPage extends AbstractHilosPage
+{
+    public const string PAGE = 'test_member';
+    public const string SUBSCRIPTION_AGENT_TYPE = TabLanguageHandshakeTestHost::AGENT_TYPE;
+
+    private const int PERSON = 7;
+
+    /**
+     * @param string $acceptKey Subscribing tab
+     * @param PageRouteParams $params Subscription params
+     * @return PagePayload Member entity and page data carrying a personal name
+     */
+    protected function buildPagePayload(string $acceptKey, PageRouteParams $params): PagePayload
+    {
+        return new PagePayload(
+            entities: ['member' => ['id' => self::PERSON, 'name' => Hilos::$db->users[self::PERSON]->name]],
+            data: [
+                'name' => Hilos::$db->users[self::PERSON]->name,
+                'roleCode' => 'auditor',
+                PageCatalogConstants::WIRE_PAGE_LABEL => Hilos::$db->users[self::PERSON]->name,
+            ],
+        );
+    }
+
+    /**
+     * @return array<string, WireField> Column verdict for name and non-personal role code
+     */
+    protected function dataFields(): array
+    {
+        return [
+            'name' => WireField::column(HilosDbContext::users, 'name'),
+            'roleCode' => WireField::notPersonal(),
+        ];
+    }
+}
+
+final class TabLanguageHandshakeTestAboutPage extends AbstractHilosAboutPage
+{
+    public const string SUBSCRIPTION_AGENT_TYPE = TabLanguageHandshakeTestHost::AGENT_TYPE;
+}
+
+final class TabLanguageHandshakeTestBareStringsPage extends AbstractHilosPage
+{
+    public const string PAGE = 'test_bare_strings';
+    public const string SUBSCRIPTION_AGENT_TYPE = TabLanguageHandshakeTestHost::AGENT_TYPE;
+
+    public ?string $pageSubscriptionProof = null;
+
+    /**
+     * @param string $acceptKey Subscribing tab
+     * @param PageRouteParams $params Subscription params
+     * @return ?PagePayload Optional subscription proof without extra data
+     */
+    protected function buildPagePayload(string $acceptKey, PageRouteParams $params): ?PagePayload
+    {
+        return $this->pageSubscriptionProof === null
+            ? null
+            : new PagePayload(pageSubscriptionProof: $this->pageSubscriptionProof);
+    }
+}
+
+final class TabLanguageHandshakeTestUndeclaredPage extends AbstractHilosPage
+{
+    public const string PAGE = 'test_undeclared';
+    public const string SUBSCRIPTION_AGENT_TYPE = TabLanguageHandshakeTestHost::AGENT_TYPE;
+
+    /**
+     * @param string $acceptKey Subscribing tab
+     * @param PageRouteParams $params Subscription params
+     * @return PagePayload Plain data on a page absent from the translation catalog
+     */
+    protected function buildPagePayload(string $acceptKey, PageRouteParams $params): PagePayload
+    {
+        return new PagePayload(data: ['plainNote' => 'kept']);
+    }
 }
 
 final class TabLanguageHandshakeTestReportsPage extends AbstractHilosPage
@@ -2008,6 +2624,14 @@ final class TabLanguageHandshakeTestPageCatalog implements PageCatalogProviderIn
                 PageCatalogConstants::CATALOG_ENTRY_LEAD => 'Earlier reports.',
                 PageCatalogConstants::CATALOG_ENTRY_PARENT => TabLanguageHandshakeTestReportsPage::PAGE,
             ],
+            TabLanguageHandshakeTestMemberPage::PAGE => [
+                PageCatalogConstants::CATALOG_ENTRY_LABEL => 'Member card',
+                PageCatalogConstants::CATALOG_ENTRY_LEAD => 'Member profile and summary.',
+            ],
+            TabLanguageHandshakeTestUndeclaredPage::PAGE => [
+                PageCatalogConstants::CATALOG_ENTRY_LABEL => 'Plain note',
+                PageCatalogConstants::CATALOG_ENTRY_LEAD => 'Page outside translation declarations.',
+            ],
         ];
     }
 
@@ -2038,7 +2662,11 @@ abstract class TabLanguageHandshakeTestHilos extends Hilos
 
     public const array PAGES = [
         TabLanguageHandshakeTestDashboardPage::PAGE => TabLanguageHandshakeTestDashboardPage::class,
+        TabLanguageHandshakeTestAboutPage::PAGE => TabLanguageHandshakeTestAboutPage::class,
         TabLanguageHandshakeTestUsersPage::PAGE => TabLanguageHandshakeTestUsersPage::class,
+        TabLanguageHandshakeTestMemberPage::PAGE => TabLanguageHandshakeTestMemberPage::class,
+        TabLanguageHandshakeTestBareStringsPage::PAGE => TabLanguageHandshakeTestBareStringsPage::class,
+        TabLanguageHandshakeTestUndeclaredPage::PAGE => TabLanguageHandshakeTestUndeclaredPage::class,
         TabLanguageHandshakeTestReportsPage::PAGE => TabLanguageHandshakeTestReportsPage::class,
         TabLanguageHandshakeTestReportHistoryPage::PAGE => TabLanguageHandshakeTestReportHistoryPage::class,
     ];
@@ -2068,6 +2696,19 @@ final class TabLanguageHandshakeTestCatalog implements CatalogProviderInterface
                         'he' => [TranslationKey::LABEL => 'לוח ניהול'],
                     ],
                 ],
+                HilosPageConstants::HILOS_ABOUT => [
+                    TranslationKey::STRINGS => [
+                        'hint' => [
+                            TranslationKey::PARAMS => ['name'],
+                            TranslationKey::TEXT => [
+                                'en' => 'About [[:name]]',
+                                'ru' => 'О проекте [[:name]]',
+                                'he' => 'אודות [[:name]]',
+                            ],
+                        ],
+                    ],
+                    TranslationKey::ENTITIES => ['session'],
+                ],
                 TabLanguageHandshakeTestReportsPage::PAGE => [
                     TranslationKey::TEXT => [
                         'ru' => [
@@ -2086,6 +2727,63 @@ final class TabLanguageHandshakeTestCatalog implements CatalogProviderInterface
                     TranslationKey::TEXT => [
                         'ru' => [TranslationKey::LABEL => 'История отчётов', TranslationKey::BREADCRUMB => 'История'],
                         'he' => [TranslationKey::LABEL => 'היסטוריית דוחות', TranslationKey::BREADCRUMB => 'היסטוריה'],
+                    ],
+                ],
+                TabLanguageHandshakeTestMemberPage::PAGE => [
+                    TranslationKey::TEXT => [
+                        'ru' => [
+                            TranslationKey::LABEL => 'Карточка участника',
+                            TranslationKey::BREADCRUMB => 'Карточка участника',
+                            TranslationKey::LEAD => 'Профиль и сводка участника.',
+                        ],
+                        'he' => [
+                            TranslationKey::LABEL => 'כרטיס חבר',
+                            TranslationKey::BREADCRUMB => 'כרטיס חבר',
+                            TranslationKey::LEAD => 'פרופיל וסיכום חבר.',
+                        ],
+                    ],
+                    TranslationKey::STRINGS => [
+                        'member_heading' => [
+                            TranslationKey::PARAMS => ['name'],
+                            TranslationKey::TEXT => [
+                                'en' => 'Account of [[:name]]',
+                                'ru' => 'Профиль [[:name]]',
+                                'he' => 'פרופיל [[:name]]',
+                            ],
+                        ],
+                    ],
+                    TranslationKey::ENTITIES => ['report'],
+                ],
+                TabLanguageHandshakeTestBareStringsPage::PAGE => [
+                    TranslationKey::STRINGS => [
+                        'bare_notice' => [
+                            TranslationKey::TEXT => [
+                                'en' => 'Standalone notice',
+                                'ru' => 'Отдельное уведомление',
+                                'he' => 'הודעה עצמאית',
+                            ],
+                        ],
+                    ],
+                ],
+            ],
+            TranslationKey::ENTITIES => [
+                'report' => [
+                    'en' => [
+                        TranslationKey::TITLE => 'Reports',
+                        TranslationKey::ONE => 'report',
+                        TranslationKey::OTHER => 'reports',
+                    ],
+                    'ru' => [
+                        TranslationKey::TITLE => 'Отчёты',
+                        TranslationKey::ONE => 'отчёт',
+                        TranslationKey::FEW => 'отчёта',
+                        TranslationKey::MANY => 'отчётов',
+                    ],
+                    'he' => [
+                        TranslationKey::TITLE => 'דוחות',
+                        TranslationKey::ONE => 'דוח',
+                        TranslationKey::TWO => 'דוחות',
+                        TranslationKey::OTHER => 'דוחות',
                     ],
                 ],
             ],

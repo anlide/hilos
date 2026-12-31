@@ -549,14 +549,36 @@ explicitly empty lead is carried as an empty string.
   Catalog membership, card selection, ordering and link eligibility stay as
   they are, and the reader does not replace a permitted
   [live instance name](page-head.md#one-reply-and-live-name).
-- Send only the strings, words and permitted navigation the page needs with
-  its data in the first `page_response`, following the
+- In every full `page_response`, `AbstractPage::withPageIdentity()` uses that
+  same single `TabTranslations::forConnection()` reading to send only the
+  strings and words declared directly on the page alongside its permitted
+  navigation and data, following the
   [one-reply rule](../signals/subscriptions.md#one-subscription-answers-everything-the-page-renders)
-  with no second request for words (not in the code yet — HIL-2991).
-- Page body text without translation declarations keeps its existing text and
-  requires no translation data to render (not in the code yet — HIL-2991).
-- Apply the reader's visibility rules **before** substitution so a hidden
-  name cannot reappear in a sentence (not in the code yet — HIL-2991).
+  with no second request, signal, payload section or subscription. When the
+  page's translation-catalog entry declares at least one string or word,
+  `payload.data.pageTranslations`
+  ([`PageTranslations`](../../../framework/backend/I18n/DTO/PageTranslations.php))
+  carries `{"strings": [...], "nouns": [...]}` in catalog order — both lists
+  always present, `[]` when one side is empty — or `null` when the translation
+  context is unavailable, so a repeated full answer clears an earlier set
+  ([wire-protocol.md](../frontend/wire-protocol.md#page-subscriptions-01)).
+  Every declared key remains in its list even without a complete translation
+  (`tag` and `text` are `null` with `params` and `number` preserved on a
+  string; `tag`, `title` and `forms` are `null` on a word, leaving `key` to
+  display), and the wire carries no catalog source, skipped candidates,
+  language IDs or substituted values.
+- Omit `payload.data.pageTranslations` when I18N is off, the page has no entry
+  in the translation catalog, or its entry declares no strings and no words of
+  its own (including a navigation-only entry), as well as on partial
+  data-only `page_response` updates. Page body text without translation
+  declarations keeps its existing text and requires no translation data to
+  render.
+- `pageTranslations` ships uninterpolated catalog templates, and
+  `AbstractPage::withPageIdentity()` applies `hideForViewer()` to the page's
+  own sections for an admin view-mode viewer before adding the shell and
+  `pageTranslations`. Apply the reader's visibility rules **before**
+  substituting values into a template so a hidden name cannot reappear in a
+  sentence.
 - Acquire and release translations with the page scope
   (not in the code yet — HIL-2997).
 In an I18N project, guests and signed-in tabs can join the public group
@@ -601,8 +623,11 @@ sign-out string, the sole candidate is the complete framework `ru` entry
 
 - Leaving Users releases its set, including the session word
   (not in the code yet — HIL-2997).
-- Profile's first `page_response` brings its own set with the Profile data
-  (not in the code yet — HIL-2991).
+- Profile's first `page_response` brings its own
+  `payload.data.pageTranslations` (`{strings, nouns}`) with the Profile data
+  whenever the Profile catalog entry declares strings or words of its own (or
+  `null` if the translation context is unavailable), and omits
+  `pageTranslations` when Profile declares only catalog navigation.
 - The Profile catalog identity uses `Профиль`, the empty caption and
   `Управление аккаунтом`, all from project `ru` by the
   [lookup order](#which-set-wins). The empty caption omits the crumb. The
