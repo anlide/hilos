@@ -654,5 +654,4 @@ foreach ($demos as $demo => $seconds) {
     ];
 }
 
-// HIL-2927 appends component-stand-steps.php here once, with the Vue modal stand and its specs.
-return $steps;
+return [...$steps, ...(require __DIR__ . '/component-stand-steps.php')];

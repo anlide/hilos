@@ -94,9 +94,10 @@ Run `composer run test:framework:frontend:stands:e2e` after a successful
 `composer run test:framework:frontend:stands:build`. The standalone suite runs
 against the built pages and exits nonzero while there are no selected specs.
 See the [standalone build and run](../../docs/agents/frontend/testing-strategy.md#standalone-build-and-run).
-`composer run test:frontend:all` goes further: the SDK suite plus every demo's
-app typecheck and full e2e cycle, building the SDK first so the demos' `dist`
-resolution works on a fresh clone. When to use which is in
+`composer run test:frontend:all` builds the SDK packages and runs the SDK suite
+and each demo's frontend checks and configured e2e cycle. It also builds the
+component pages after the SDK build and runs their Playwright suite independently
+of the demos. When to use which is in
 `docs/agents/frontend/testing-strategy.md`.
 
 ## Dev versus build resolution

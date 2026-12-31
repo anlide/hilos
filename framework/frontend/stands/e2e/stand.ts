@@ -8,7 +8,6 @@ const pages = readBuiltStands(
 )
 const testDir = fileURLToPath(new URL('./tests/', import.meta.url))
 
-// SCAFFOLD: the first migrated specs will resolve their own stand paths.
 export function standPath(specUrl: string): string {
   const spec = relative(testDir, fileURLToPath(specUrl))
   const [sdk, component, name, ...rest] = spec.split(sep)

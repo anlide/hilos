@@ -87,7 +87,7 @@ const THEME_SPECS = [
  * list is what the rule promises.
  */
 const GEOMETRY_STANDS = [
-  'demo/pmd/tests/e2e/tests/modal-geometry.spec.ts',
+  'framework/frontend/stands/e2e/tests/vue/modal/modal-geometry.spec.ts',
   'demo/solar-system-model/tests/e2e/tests/modal-geometry.spec.ts',
   'demo/online-testing/tests/e2e/tests/modal-geometry.spec.ts',
   'demo/pmd/tests/e2e/tests/popup-geometry.spec.ts',
@@ -256,6 +256,9 @@ it('refuses the screens of the stand in a geometry file the list does not name',
     'demo/pmd/tests/e2e/tests/table-geometry.spec.ts',
     // The stand spec, by its name, in another demo.
     'demo/chat/tests/e2e/tests/modal-geometry.spec.ts',
+    // The former demo carrier and a same-named spec beside the current one.
+    'demo/pmd/tests/e2e/tests/modal-geometry.spec.ts',
+    'framework/frontend/stands/e2e/tests/vue/popup/modal-geometry.spec.ts',
     // A table's stand spec, which is checked at the desktop width alone.
     'framework/frontend/stands/e2e/tests/vue-table.spec.ts',
   ]
@@ -312,9 +315,9 @@ it('moves the permission of a geometry stand spec with its path, leaving none at
   const repositoryRoot = mkdtempSync(join(tmpdir(), 'hilos-e2e-move-'))
   const inDemo = 'demo/pmd/tests/e2e/tests/modal-geometry.spec.ts'
   const neighbor =
-    'framework/frontend/stands/e2e/tests/react-modal-geometry.spec.ts'
+    'framework/frontend/stands/e2e/tests/vue/popup/modal-geometry.spec.ts'
   const inStands =
-    'framework/frontend/stands/e2e/tests/vue-modal-geometry.spec.ts'
+    'framework/frontend/stands/e2e/tests/vue/modal/modal-geometry.spec.ts'
   const refused = (path: string): string[] => [
     `E2E-LIGHT-DESKTOP ${path}:8${NARROW_LOOP}`,
     `E2E-LIGHT-DESKTOP ${path}:11${NARROW}`,
@@ -327,8 +330,8 @@ it('moves the permission of a geometry stand spec with its path, leaving none at
       writeFileSync(full, STAND_SCREENS)
     }
     expect(checkRepository(repositoryRoot, [inDemo])).toEqual([
-      ...refused(neighbor),
       ...refused(inStands),
+      ...refused(neighbor),
     ])
     expect(checkRepository(repositoryRoot, [inStands])).toEqual([
       ...refused(inDemo),
@@ -340,14 +343,15 @@ it('moves the permission of a geometry stand spec with its path, leaving none at
 })
 
 it('refuses dark and any other width at a permitted address in the stands', () => {
-  const path = 'framework/frontend/stands/e2e/tests/vue-modal-geometry.spec.ts'
+  const path =
+    'framework/frontend/stands/e2e/tests/vue/modal/modal-geometry.spec.ts'
   const otherWidth = 'await page.setViewportSize({ width: 320, height: 568 })\n'
 
-  expect(checkSource(path, STAND_SCREENS, [path])).toEqual([])
-  expect(checkSource(path, screensLoop('dark'), [path])).toEqual([
+  expect(checkSource(path, STAND_SCREENS)).toEqual([])
+  expect(checkSource(path, screensLoop('dark'))).toEqual([
     `E2E-LIGHT-DESKTOP ${path}:8${DARK}`,
   ])
-  expect(checkSource(path, otherWidth, [path])).toEqual([
+  expect(checkSource(path, otherWidth)).toEqual([
     `E2E-LIGHT-DESKTOP ${path}:1${NARROW}`,
   ])
 })

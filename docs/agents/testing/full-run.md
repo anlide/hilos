@@ -75,25 +75,22 @@ The graph is where the safety lives, and two kinds of constraint carry it:
 
 <a id="component-stands-in-the-graph"></a>
 
-**Component stands in the graph.** Today each demo that carries SDK fixtures
-builds their pages and runs their Playwright checks inside `<demo>-e2e`.
-[PMD's `test:e2e-full`](../../../demo/pmd/composer.json) runs `test:e2e-build`
-before `test:e2e-up` starts the daemon and `test:e2e` runs the browser. See the
+**Component stands in the graph.** The suite manifest includes the steps declared in
+[`scripts/component-stand-steps.php`](../../../scripts/component-stand-steps.php).
+The chain is `fe-install` → `fe-build` → `stands-build` → `stands-e2e`.
+`stands-build` builds the component pages and `stands-e2e` runs their browser
+checks. Both steps run in the full, `frontend` and `e2e` plans, independently of
+any demo steps. A failed build blocks the browser step even if a previous
+build left output on disk. `stands-e2e` collects artifacts from
+`framework/frontend/stands/e2e` and the runner takes down its test project.
+
+The Vue modal runs here. Demos still build and test the fixtures they carry
+inside `<demo>-e2e`. [PMD's `test:e2e-full`](../../../demo/pmd/composer.json)
+runs `test:e2e-build` for the app, table and popup fixtures before bringing up
+the daemon for Playwright. See the
 [migration map and standalone run](../frontend/testing-strategy.md#component-stand-migration-map).
-
-The direct command `composer run test:framework:frontend:stands:e2e` is available
-after a successful standalone build. It fails on an empty selection, including
-before the first stand specs arrive.
-
-[`scripts/component-stand-steps.php`](../../../scripts/component-stand-steps.php)
-declares the chain `fe-build` → `stands-build` → `stands-e2e`. `stands-build`
-builds the component pages and `stands-e2e` runs their browser checks. The chain
-depends on the SDK install and build and needs no demo steps.
-The runner's unit tests load these declarations alongside the suite manifest.
-`stands-e2e` sets `playwrightDir` to `framework/frontend/stands/e2e` for artifact collection.
-With the Vue modal stand and its specs, the manifest will append the list once,
-making both steps part of the full run and the `frontend` selection
-(not in the code yet — HIL-2927).
+After a successful standalone build, `composer run test:framework:frontend:stands:e2e`
+runs directly and fails if the original selection is empty.
 
 **The built SDK packages — `fe-dist`.** This step checks what `fe-build` shipped
 with `test:dist` of `@hilos/vue`, `@hilos/react` and `@hilos/angular`
@@ -185,7 +182,7 @@ A clean run adds neither an unstable field nor an unstable section.
 Playwright reports `hilos-unstable: <N> (<spec:line>, ...)`. The standalone
 component stand reports prefix each location with its SDK project, for example
 `[vue] ../../e2e/shared.ts:42`. The direct command keeps Playwright's exit code.
-The full-run retry rule applies when the command becomes a graph step.
+The graph applies the retry rule to `stands-e2e`.
 A cluster scenario that succeeds after a timeout retry reports exactly one
 `hilos-unstable: 1 (cluster/scenario-46)` line, using its scenario number,
 regardless of the number of attempts. A first-attempt success or a scenario

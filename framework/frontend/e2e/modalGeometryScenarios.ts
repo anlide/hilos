@@ -40,15 +40,15 @@ const GESTURE_PX = 120
  *
  * @param expect The spec's expect.
  * @param page The browser page.
+ * @param path The built fixture address.
  * @returns The open dialog.
  */
-async function openModal(expect: Expect, page: Page): Promise<Locator> {
-  await openTableFixture(
-    expect,
-    page,
-    '/__modal_geometry/index.html',
-    'modal-geometry-fixture',
-  )
+async function openModal(
+  expect: Expect,
+  page: Page,
+  path: string,
+): Promise<Locator> {
+  await openTableFixture(expect, page, path, 'modal-geometry-fixture')
   await page.getByTestId('modal-geometry-open').click()
   const dialog = page.getByRole('dialog')
   await expect(dialog).toBeVisible()
@@ -80,19 +80,16 @@ function expectContentScrolledDown(
  *
  * @param expect The spec's expect.
  * @param page The browser page.
+ * @param path The built fixture address.
  * @param source The device every gesture of the pass is made with.
  */
 async function scrollThroughModalLayers(
   expect: Expect,
   page: Page,
+  path: string,
   source: ScrollGestureSource,
 ): Promise<void> {
-  await openTableFixture(
-    expect,
-    page,
-    '/__modal_geometry/index.html',
-    'modal-geometry-fixture',
-  )
+  await openTableFixture(expect, page, path, 'modal-geometry-fixture')
   const fixture = page.getByTestId('modal-geometry-fixture')
   const firstPageScroll = await scrollWithGesture(page, fixture, {
     source,
@@ -178,15 +175,25 @@ async function scrollThroughModalLayers(
   expect(lastPageScroll.documentAfter.y).toBeGreaterThan(resting.y)
 }
 
-/** Register the modal checks with the local runner that mounts each SDK. */
+/**
+ * Register the modal checks with the local runner that mounts each SDK.
+ *
+ * @param test The spec's test runner.
+ * @param expect The spec's expect.
+ * @param path The built fixture address, defaulting to the demo entry.
+ */
 export function registerModalGeometryScenarios<
   TestArgs extends PlaywrightTestArgs & PlaywrightTestOptions,
   WorkerArgs extends PlaywrightWorkerArgs & PlaywrightWorkerOptions,
->(test: TestType<TestArgs, WorkerArgs>, expect: Expect): void {
+>(
+  test: TestType<TestArgs, WorkerArgs>,
+  expect: Expect,
+  path = '/__modal_geometry/index.html',
+): void {
   test('a long body scrolls inside the dialog while its head and foot stay on screen', async ({
     page,
   }) => {
-    const dialog = await openModal(expect, page)
+    const dialog = await openModal(expect, page, path)
     expect(
       await page.evaluate(
         () => document.documentElement.scrollHeight > window.innerHeight,
@@ -210,6 +217,8 @@ export function registerModalGeometryScenarios<
     const closeButtonTop = await watchTop(closeButton)
     await end.scrollIntoViewIfNeeded()
     await fitsInScrollport(end)
+    await expect(heading).toBeVisible()
+    await expect(closeButton).toBeVisible()
     await headingTop.unchanged()
     await closeButtonTop.unchanged()
   })
@@ -217,7 +226,7 @@ export function registerModalGeometryScenarios<
   test('an unbroken line wraps instead of scrolling the dialog sideways', async ({
     page,
   }) => {
-    const dialog = await openModal(expect, page)
+    const dialog = await openModal(expect, page, path)
     await fitsWithoutSidewaysScroll(dialog.getByTestId('modal-geometry-output'))
   })
 
@@ -234,8 +243,9 @@ export function registerModalGeometryScenarios<
       page,
     }) => {
       for (const source of SOURCES) {
-        await test.step(`by ${source}`, () =>
-          scrollThroughModalLayers(expect, page, source))
+        await test.step(`by ${source}`, async () => {
+          await scrollThroughModalLayers(expect, page, path, source)
+        })
       }
     })
   })

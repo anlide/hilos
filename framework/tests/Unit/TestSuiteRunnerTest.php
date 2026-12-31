@@ -193,14 +193,12 @@ JSON;
         );
     }
 
-    /** The prepared steps extend the real graph when loaded and stay out of the shipped plan. */
-    public function testPlansPreparedComponentStandSteps(): void
+    /** The full, frontend and e2e plans each include the component stand steps once. */
+    public function testPlansComponentStandSteps(): void
     {
-        $standard = indexById(require __DIR__ . '/../../../scripts/test-suite.php');
-        $this->assertArrayNotHasKey('stands-build', $standard);
-        $this->assertArrayNotHasKey('stands-e2e', $standard);
-
         $manifest = self::componentStandManifest();
+        $standSteps = ['stands-build', 'stands-e2e'];
+        $withoutStands = array_diff_key($manifest, array_flip($standSteps));
         $buildPlan = ['fe-install', 'fe-build', 'stands-build'];
         $browserPlan = [...$buildPlan, 'stands-e2e'];
         $this->assertSame(['fe-build'], $manifest['stands-build']['deps']);
@@ -210,12 +208,9 @@ JSON;
         $this->assertSame($browserPlan, planFor($manifest, ['stands-build', 'stands-e2e']));
         $this->assertSame(['framework', 'frontend'], $manifest['stands-build']['tags']);
         $this->assertSame(['framework', 'frontend', 'e2e'], $manifest['stands-e2e']['tags']);
-        $this->assertSame([...planFor($standard, []), 'stands-build', 'stands-e2e'], planFor($manifest, []));
-        $this->assertSame(
-            [...planFor($standard, ['frontend']), 'stands-build', 'stands-e2e'],
-            planFor($manifest, ['frontend']),
-        );
-        $this->assertSame([...planFor($standard, ['e2e']), 'stands-build', 'stands-e2e'], planFor($manifest, ['e2e']));
+        foreach ([[], ['frontend'], ['e2e']] as $targets) {
+            $this->assertSame([...planFor($withoutStands, $targets), ...$standSteps], planFor($manifest, $targets));
+        }
     }
 
     /** Each Composer command uses its registered stand and only the browser step requests teardown. */
@@ -251,19 +246,22 @@ JSON;
     public function testNarrowsOnlyTheComponentStandBrowserCommand(): void
     {
         $manifest = self::componentStandManifest();
-        $options = parseArguments(['stands-e2e', '--tests=tests/vue/modal/modal.spec.ts:42', '--repeat=5']);
+        $options = parseArguments(['stands-e2e', '--tests=tests/vue/modal/modal-geometry.spec.ts', '--repeat=5']);
         $narrowed = narrowToTests($manifest, $options['targets'], $options['tests'], $options['repeat']);
         $expected = $manifest;
-        $expected['stands-e2e']['command'] .= " -- 'tests/vue/modal/modal.spec.ts:42' --repeat-each=5";
+        $expected['stands-e2e']['command'] .= " -- 'tests/vue/modal/modal-geometry.spec.ts' --repeat-each=5";
         $this->assertSame($expected, $narrowed);
 
-        $options = parseArguments(['stands-build', '--tests=tests/vue/modal/modal.spec.ts:42']);
+        $options = parseArguments(['stands-build', '--tests=tests/vue/modal/modal-geometry.spec.ts']);
         $this->expectException(InvalidArgumentException::class);
         $this->expectExceptionMessage('--tests');
         narrowToTests($manifest, $options['targets'], $options['tests'], $options['repeat']);
     }
 
-    /** A red SDK or stand build blocks its browser checks while framework unit tests can start. */
+    /**
+     * A failed build blocks browser checks even if an earlier build left dist on disk.
+     * Independent framework unit tests can still start.
+     */
     public function testComponentStandBuildFailuresSkipDependentSteps(): void
     {
         $manifest = self::componentStandManifest();
@@ -553,13 +551,10 @@ JSON;
         $this->assertSame(1, preg_match('//u', $repaired));
     }
 
-    /** @return array<string, array<string, mixed>> The real graph with the prepared component stands appended. */
+    /** @return array<string, array<string, mixed>> The suite manifest keyed by step id. */
     private static function componentStandManifest(): array
     {
-        return indexById([
-            ...(require __DIR__ . '/../../../scripts/test-suite.php'),
-            ...(require __DIR__ . '/../../../scripts/component-stand-steps.php'),
-        ]);
+        return indexById(require __DIR__ . '/../../../scripts/test-suite.php');
     }
 
     /** @return array<string, array<string, mixed>> A small graph with a dependency and an unrelated branch. */

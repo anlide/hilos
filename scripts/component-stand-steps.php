@@ -2,7 +2,6 @@
 
 declare(strict_types=1);
 
-// SCAFFOLD: HIL-2927 adds these steps to the suite with the Vue modal stand and its specs.
 // The one-lane graph probe on 2026-12-29 measured 7.4 s for the build and 8.4 s for e2e.
 // The duration hints round those measurements up to the next multiple of 5 s.
 return [

@@ -131,7 +131,7 @@ Frontend and end-to-end commands:
 | Command | What it does |
 |---|---|
 | `composer run test:check` | Install if needed, type-check/lint/format-check the app and lint/format-check e2e |
-| `composer run test:e2e-build` | Build the app and table-geometry fixture for the test stack |
+| `composer run test:e2e-build` | Build the app and the table and popup geometry fixtures for the test stack |
 | `composer run test:e2e-install` | Install the Playwright dependencies |
 | `composer run test:e2e-check` | Type-check the e2e test code |
 | `composer run test:e2e` | Run the suite against an already raised test stack |

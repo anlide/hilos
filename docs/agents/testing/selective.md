@@ -20,11 +20,12 @@ wall-clock, so they are a **deliberate, infrequent** run — never an inner loop
 | An Angular view's template | `test:framework:frontend` — plain `tsc` does not read templates, so the `@hilos/angular` check runs a second pass, `ngc --noEmit` over the `tsconfig.build.json` the ng-packagr build uses; a template error — and an Angular extended template diagnostic (`NG8xxx`), which `tsconfig.build.json` raises to an error — is red here, not only in `test:framework:frontend:build` | every Angular template change |
 | Wire / signal / subscription **contract** (backend + FE together) | the above **plus** one affected demo's `test:e2e-full` — the cross-boundary path only e2e exercises | when the contract moves |
 | Cluster behavior — consensus, membership, placement, the peer link and its TLS, what a write on one node does on another (`framework/backend/Cluster/`, the cluster seams of `DaemonManager` and `WorkerServer`, the harness in `framework/docker/cluster/`) | the scenarios that cover it, on the stand that carries them, pointed: `composer -d demo/<demo> run test:cluster:scenarios -- <numbers>` — a fresh stand every time; that stand's whole matrix before the merge. Which stand carries which scenario: section [The cluster stands — six demos, six shapes](cluster-stands.md#the-cluster-stands--six-demos-six-shapes) | when cluster code moves |
-| An e2e spec or a selector | that demo's full cycle, pointed: `composer run test:e2e-full -- <spec file>` or `-- --grep "<title>"` — the same clean stand as the full run, so a repeat is a fresh verdict; the cycle neither lints the e2e package nor checks its format, so `composer run test:check` from `demo/<demo>` is owed before the commit | while editing the spec |
+| A demo e2e spec or selector | that demo's full cycle, pointed: `composer run test:e2e-full -- <spec file>` or `-- --grep "<title>"` — the same clean stand as the full run, so a repeat is a fresh verdict; the cycle neither lints the e2e package nor checks its format, so `composer run test:check` from `demo/<demo>` is owed before the commit | while editing the spec |
+| A component stand e2e spec | From the root, `composer run test:suite -- stands-e2e --lanes=1 --tests=tests/vue/modal/modal-geometry.spec.ts` (use the path relative to `framework/frontend/stands/e2e`) | while editing the spec |
 | Cross-connection behavior — subscription, viewport, pending/Apply, presence | the **two-window** e2e across the affected demos (and a full pass) | rarely — see below |
 | Accessibility — ARIA roles/names, keyboard, focus, screen-reader semantics | the **a11y** e2e (`a11y.spec.ts`) across the affected demos (and a full pass) | rarely — see below |
 
-**A pointed cycle is the full cycle.** Every link of `test:e2e-full` but `@test:e2e`
+**A pointed demo cycle is the full demo cycle.** Every link of `test:e2e-full` but `@test:e2e`
 carries Composer's `@no_additional_args`, so what follows `--` reaches only
 the shared Playwright entry: teardown, database reset and daemon boot run
 exactly as they do unpointed. A filter that matches no test is red (`No tests found`), not green.
@@ -34,8 +35,10 @@ and repeating `test:e2e` against it is not a verdict: the database is dirty betw
 runs. `E2eFullPointingTest` in the framework unit suite keeps the markers on.
 
 **The rare, full run** is `composer run test:frontend:all` — the `frontend` slice
-of the [step graph](full-run.md#the-full-run--one-graph-a-bounded-number-of-lanes) (FE install + build + check / vitest / lint, then every
-demo's `test:check` and `test:e2e-full`). Run it when:
+of the [step graph](full-run.md#the-full-run--one-graph-a-bounded-number-of-lanes).
+It includes the SDK install, build and checks, the demos' frontend checks and
+configured browser runs, and the component stand build and browser run. The
+stand chain follows the SDK build independently of the demos. Run it when:
 
 - a change touches the subscription / viewport / pending / cross-connection path,
   where a single tab cannot reveal the bug; or
