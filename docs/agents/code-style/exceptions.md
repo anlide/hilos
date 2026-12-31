@@ -83,6 +83,32 @@ A broad `catch` around a read of `Hilos::$db` or `Hilos::$rt` is therefore a
 machine-checked violation — `WIRING-REFUSAL-SWALLOWED`, with three ways out. The
 whole of it is in [wiring-refusals.md](wiring-refusals.md).
 
+### PHP warnings log before `catch`
+
+Every `BaseManager` process — `DaemonManager`, `WorkerManager`,
+`CliMonitorManager` and `DockerManager` — installs `BaseManager::errorHandler()`.
+On an unmasked PHP warning, notice or deprecation, that handler writes up to
+`ErrorConstants::ERROR_MESSAGE_MAX_LENGTH` bytes of the engine message to the
+process log and calls `onError()` (requesting manager stop) **before** it throws
+`ErrorException`.
+
+A `try` / `catch` around code that touches untrusted client input or secrets
+therefore comes too late to scrub a PHP warning: PHP often quotes the offending
+value in the warning itself (such as a missing array key), and the line is
+already in the journal before `catch` runs. At dispatch, `WorkerManager` masks
+PHP warnings only around `POST` `onSignalHttpRequest()`
+([agent-http-routes.md](../architecture/agent-http-routes.md#when-nobody-answers))
+and `McpOperationDelivery::deliver()` — not around `GET` routes, general
+`AGENT_SIGNAL` handlers, `onTick()`, `onSentSignalFailed()` or other callbacks.
+
+Validate input shapes and keys explicitly instead of relying on `catch` to hide
+engine warnings. Around an executor, formatter or callback boundary that
+receives client values and must keep raw text out of logs even if project code
+raises a PHP error, wrap the call in a temporary `set_error_handler` restored in
+`finally` that forwards a fixed diagnostic without client values to the previous
+handler — `McpOperationErrorMask::run()` in
+`framework/backend/Mcp/McpOperationErrorMask.php` is the reference shape.
+
 ### Page subscription exception vocabulary
 
 `PageSubscriptionException` has a deliberately complete set of HTTP-status

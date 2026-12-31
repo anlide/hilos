@@ -253,7 +253,9 @@ See [ai-tools.md](docs/agents/ai-tools.md) for Codex, Claude, Cursor, skill
 wrappers, and rule-authoring integration.
 
 Read [rule-authoring.md](docs/agents/rule-authoring.md) before adding or editing
-any sentence under `docs/agents/`, in a code change as much as in a docs change.
+any sentence under `docs/agents/`, in a code change as much as in a docs change,
+and link source or test files there by path and symbol name, without `#L<n>`
+line anchors.
 For setup, upgrade, operating or acceptance instructions in a project README
 or a guide under `docs/new-project/`,
 read [A Sentence Is Checked Against Its Code](docs/agents/rule-authoring.md#a-sentence-is-checked-against-its-code).

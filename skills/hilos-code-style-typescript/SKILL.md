@@ -84,9 +84,10 @@ This wrapper only routes. When it disagrees with a rule file, the canon in
 - Code left wired but intentionally uncalled carries the marker at the code site,
   not only in the commit message (`scaffold-markers.md`).
 - For every branch, guard and fallback the change adds, name the test that turns
-  red when that line is removed, and give it an input on which the broken code
-  answers differently (`docs/agents/testing/writing-tests.md`, "A green test is
-  not yet a proof").
+  red when that line is removed, give it an input on which the broken code
+  answers differently, and for a branch gated by live stand state force the
+  condition or confirm from run evidence that the branch actually ran
+  (`docs/agents/testing/writing-tests.md`, "A green test is not yet a proof").
 - Unit/component/e2e tests and shared helpers follow only FOREIGN VOCABULARY:
   use the existing owner for supporting values and keep the subject literal;
   see `magic-values.md`, "Tests".

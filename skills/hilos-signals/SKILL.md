@@ -43,8 +43,10 @@ Use this skill for every change that affects signal shape, route, subscription, 
 - A migrated moment entering or leaving DB_SYNC, its `row` and `previous`,
   and the boundary from storage to wire:
   `docs/agents/architecture/time-zones.md#database-moment-storage`
-- Payload DTOs, agent-to-agent signals, and declaring an action payload's
-  secret fields: `docs/agents/signals/dto-convention.md`
+- Payload DTOs, preserving JSON object versus list shapes (`{}` / `{"0": ...}`
+  vs `[]`) across `fromJson()` / `fromWireData()` and `stdClass` boundaries,
+  agent-to-agent signals, and declaring an action payload's secret fields:
+  `docs/agents/signals/dto-convention.md`
 - The 4 MiB worker agent-signal limit and growing sets sent by reference:
   `docs/agents/signals/dto-convention.md#receiving-agent-to-agent-signal`
 - You just wrote a fact and someone is looking at a screen it devalues right

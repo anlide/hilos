@@ -119,6 +119,32 @@ The internal peer and daemon-to-worker envelopes opt in to
 `JSON_PRESERVE_ZERO_FRACTION` when they carry a WebSocket action. This preserves
 the decoded numeric type until the action's DTO validates the payload.
 
+Associative JSON decoding (`BaseDTO::decodePayload()`, `json_decode(..., true)`)
+and `(array)$stdClass` collapse `{}` into `[]` and turn integer-string object
+keys (`"0"`, `"1"`, ...) into integer list keys (`array_is_list()` becomes
+`true`), while a shallow `(array)` cast leaves nested objects as `stdClass`:
+
+- When a field carried over worker IPC or peer JSON must keep a JSON object
+  (`{}` or `{"0": ...}`) distinct from a list, recover its `stdClass` shape from
+  the raw JSON frame on **every** JSON entry point that can hydrate the DTO —
+  `fromJson()` on the DTO and its envelope base (`WorkerDTO::fromJson()`,
+  `HttpRequestDTO::fromJson()`) alongside the dispatch factories
+  (`WorkerDTO::factoryWorkerDTO()`, `PeerDTO::fromWireData()`; see
+  `BrowserSignalJsonShape::restore()` and
+  `HttpRequestDTO::restoreSignalJsonHeaders()`). Restoring only in a factory
+  breaks callers and tests that hydrate a concrete DTO through `fromJson()`.
+- At a JSON protocol or admission boundary where `{}` versus `[]` or nested
+  object versus list is part of the contract, decode without `associative: true`
+  and keep `stdClass` until every container-shape check has run. Agree on one
+  representation per seam — `stdClass` trees before admission, recursively
+  normalized PHP arrays after validation (`McpAdmittedCall`), never a shallow
+  `(array)` cast. When an outer envelope (such as a runner's `params`) only
+  requires a JSON object before target lookup, access or level checks, check
+  `instanceof stdClass` on the envelope and defer PHP-map key checks
+  (`$value === [] || !array_is_list($value)`) to the target's own argument
+  check so a numeric key like `"0"` does not pre-empt `not_found` or
+  `wrong_level`.
+
 The refusal is invisible from outside the DTO, and deliberately so. On the
 hydrated paths `SignalPayloadHydrator` wraps it as
 `InvalidAgentSignalPayloadException` or `InvalidCommandPayloadException` (the

@@ -19,7 +19,10 @@ Use this skill whenever validation or CLI commands are needed. Start with `agent
   an escaping, a limit — or a test for a change that closes a vulnerability:
   [A protection is tested without attacking it](../../docs/agents/testing/writing-tests.md#a-protection-is-tested-without-attacking-it).
 - Before writing or changing a rollback-scoped PHP integration test:
-  [Rollback-scoped integration tests](../../docs/agents/testing/integration-tests.md).
+  [Rollback-scoped integration tests](../../docs/agents/testing/integration-tests.md)
+  — a concrete `#[IntegrationTest]` class may override only
+  `setUpInTransaction()` and `ormResetTargets()`, never
+  `prepareIntegrationEnvironment()` or `releaseIntegrationEnvironment()`.
 - The step graph, lanes, full-run verdict and narrow diagnostic repeats:
   `docs/agents/testing/full-run.md`, section "The full run — one graph, a bounded number of lanes".
 - Retry evidence and attribution:

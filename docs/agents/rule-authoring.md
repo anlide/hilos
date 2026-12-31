@@ -197,8 +197,13 @@ The old sentence seldom carries the name you changed. Search by:
   adding one more reader of a setting — its neighbor finds each list that now
   misses yours.
 
-When you edit a sentence that carries a link to a line of code (`#L<n>`), open
-the target and re-point the link.
+Do not add `#L<n>` line-number fragments to links from `docs/agents/` to source
+or test files: link to the file and name the class, method, constant or test in
+the sentence instead. Any edit above the target shifts a line anchor silently —
+`DOC-LINK` checks fragments only on `.md` files — and line anchors collide
+across branches. When you edit a sentence that still carries an existing
+`#L<n>` link, open the target to verify the claim and drop the `#L<n>` fragment
+(naming the symbol in prose if the sentence does not already).
 
 **Project READMEs and guides.** Apply the coverage and condition checks above
 to claims, examples and instructions for installing, upgrading, running and

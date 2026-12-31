@@ -23,8 +23,9 @@ This wrapper only routes. When it disagrees with a rule file, the canon in
 | `docs/agents/code-style/qualified-names.md` | writing a class name in code — a `catch`, a `new`, a base class, a static access, or a type in a signature — or removing a leading backslash from one |
 | `docs/agents/rule-authoring.md#a-sentence-is-checked-against-its-code` | before registering a feature or page, changing what a class handles, sends or reports, or writing a PHPDoc summary — include existing summaries even when no comment is in the diff |
 | `docs/agents/code-style/phpdoc.md` | creating a method, changing a signature, visibility, parameters, return type, or thrown exceptions, overriding a method, adding `@see` links, explaining in a comment why a value can be trusted, or describing in a comment what the screen shows |
-| `docs/agents/code-style/exceptions.md` | choosing an exception class, documenting `@throws`, handling validation or business errors |
+| `docs/agents/code-style/exceptions.md` | choosing an exception class, documenting `@throws`, handling validation or business errors, or keeping client values and secrets out of logs when PHP warnings fire before `catch` |
 | `docs/agents/code-style/method-contracts.md` | changing a return type, a success/failure contract, a command method, a predicate, or a result-consumption API — also owns the empty string minted as a "no value" marker, and reading a field inside a payload or runtime-row reader |
+| `docs/agents/signals/dto-convention.md#reading-the-payload-in-fromarray` | decoding JSON where `{}` or numeric string keys (`"0"`) must stay distinct from `[]`, choosing `stdClass` vs PHP array across a protocol or admission boundary, or restoring shapes in `fromJson()` / `fromWireData()` |
 | `docs/agents/code-style/static-factories.md` | adding or changing `fromArray`, `fromRow`, `create`, or another named constructor |
 | `docs/agents/code-style/internal-backend-api.md` | changing backend contracts, DB actions, table actions, DTO/value-object boundaries, or typed collections |
 | `docs/agents/code-style/magic-values.md` | writing or reviewing a bare number or string in production PHP or PHP tests — tests follow only the Tests section |
@@ -91,12 +92,25 @@ This wrapper only routes. When it disagrees with a rule file, the canon in
   `test:framework:unit`, and the guard judges the runtime-row readers too —
   `fromRow()`, `hydrateBase()` and `hydrateOwn()` beside `fromArray()` /
   `fromJson()` (`method-contracts.md`).
+- `json_decode(..., true)` and `(array)$stdClass` collapse `{}` and `{"0": ...}`
+  into PHP lists and leave nested objects unnormalized on a shallow cast: keep
+  `stdClass` across JSON boundaries until every object-vs-list check has run,
+  and when a DTO frame recovers a JSON object shape, restore it in `fromJson()`
+  as well as in `factoryWorkerDTO()` / `fromWireData()`
+  (`docs/agents/signals/dto-convention.md`).
 - Inside `applyDiff()`, `applyBaseDiff()` or `applyOwnDiff()` an absent key means
   the field did not change, so read it with `RtState::patch*`; the same guard
   reports an `optional*` call there, which would clear a field the diff never
   carried (`method-contracts.md`).
 - A factory typed `: static` or `@return static` returns `new static()`, never
   `new self()` (`static-factories.md`).
+- Catching `Throwable` does not keep a PHP warning out of the journal:
+  `BaseManager::errorHandler()` logs the raw warning and requests process stop
+  before throwing `ErrorException`, and `WorkerManager` masks that message only
+  around POST `onSignalHttpRequest()` and `McpOperationDelivery::deliver()` —
+  validate inputs ahead of engine warnings and wrap any other scope whose client
+  values or secrets must stay out of logs in a temporary masking error handler
+  restored in `finally`, as `McpOperationErrorMask::run()` does (`exceptions.md`).
 - A surviving `@` carries `// warning-suppressed: <what is checked instead>` on
   the line directly above the call, and the `ERROR-SUPPRESSION` guard fails
   `test:framework:unit` without it; the marker does not buy a file primitive the

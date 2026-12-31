@@ -23,9 +23,7 @@ lifecycle. Do not convert legacy tests as part of an unrelated change.
 ## Managed Lifecycle
 
 The rollback base owns final `setUp()`, `assertPostConditions()`, and
-`tearDown()` methods. A marked case must not replace those methods, other
-managed PHPUnit lifecycle methods, or its class-level setup and teardown hooks.
-Use the base's case hooks instead:
+`tearDown()` methods and runs four phases in order:
 
 1. `prepareIntegrationEnvironment()` opens connections, prepares schema, and
    mounts context before a rollback scope exists.
@@ -36,13 +34,27 @@ Use the base's case hooks instead:
    ORM reset while its target context is still mounted, and calls
    `releaseIntegrationEnvironment()` to restore the environment.
 
-Environment bases own `prepareIntegrationEnvironment()` and
-`releaseIntegrationEnvironment()`. Keep schema setup and teardown outside the
-root; put case rows in `setUpInTransaction()`. Setup failure, assertion or test
-failure, exception, skip, rollback failure, reset failure, and release failure
-all enter managed cleanup. Cleanup attempts later phases after an earlier phase
-fails, and reports cleanup failures without replacing the primary setup or test
-failure.
+Hooks split strictly between an unmarked abstract environment base and the
+concrete `#[IntegrationTest]` class:
+
+- **Unmarked abstract environment bases alone** may override
+  `prepareIntegrationEnvironment()` and `releaseIntegrationEnvironment()` for
+  pre-scope connections, DDL and context mounting. `INTEGRATION-TEST` rejects
+  overriding either method on a concrete `#[IntegrationTest]` class, and calling
+  `parent::prepareIntegrationEnvironment()` from a marked case pulls the base's
+  DDL into the case's rollback-SQL check.
+- **A concrete `#[IntegrationTest]` class** may override only the two case
+  hooks — `setUpInTransaction()` (and `ormResetTargets()` when implementing
+  `BreaksOrmState`) — never PHPUnit's `setUp*` / `tearDown*` /
+  `assert*Conditions` hooks or the environment pair above. When one marked case
+  needs per-test non-DB state restoration (such as swapping `Hilos::$ac`, a
+  router, or a temporary agent registration), wrap the test work in a local
+  `try` / `finally` helper, or extract an unmarked abstract environment base.
+
+Setup failure, assertion or test failure, exception, skip, rollback failure,
+reset failure, and release failure all enter managed cleanup. Cleanup attempts
+later phases after an earlier phase fails, and reports cleanup failures without
+replacing the primary setup or test failure.
 
 **Checked automatically: `INTEGRATION-TEST`.** The source guard recognizes the
 explicit marker, requires the rollback base, and rejects marked cases that take

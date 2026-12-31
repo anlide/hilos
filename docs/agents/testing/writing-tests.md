@@ -159,10 +159,14 @@ A test that stays green on a broken line usually has one of four shapes:
    broken code answers differently — two tabs with two countries, a list whose
    first entry is unavailable and second is not, repeated values for the code
    that removes repeats, an expected value that is not also the default.
-2. **An absence with no proof that the place was looked at.** "Nothing was sent"
-   is green when the pass never ran; "the row is gone" is green on a table page
-   that never held it. Assert the presence first in the same place — the same
-   search, page or queue — or assert that the pass ran.
+2. **An absence, or a conditional stand path, with no proof that it ran.**
+   "Nothing was sent" is green when the pass never ran; "the row is gone" is
+   green on a table page that never held it; a setup, retry or cleanup branch
+   gated by live placement or timing is green when the stand took the direct
+   path and never entered it. Assert the presence first in the same place — the
+   same search, page or queue — or assert that the pass ran; for a conditional
+   stand branch, force the condition in a deterministic test or on the stand and
+   confirm from assertions or run evidence that the branch executed.
 3. **A comparison looser than the claim.** Before counting a reply as success,
    check it against the receiver's contract, using its schema where available.
    Validate required fields, types and ranges on each side before comparing

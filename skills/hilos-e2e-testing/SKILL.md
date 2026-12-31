@@ -30,7 +30,9 @@ use `$hilos-testing-cli`.
 - Before adding a spec/test or reviewing assertions:
   `docs/agents/frontend/testing-strategy.md`, "Choose the scenario before adding
   coverage" and "What assertions prove — seven rules", including the behavioral,
-  accessibility and geometry exceptions.
+  accessibility and geometry exceptions, and
+  `docs/agents/testing/writing-tests.md#a-green-test-is-not-yet-a-proof`
+  (including conditional stand branches that a direct green pass never entered).
 - Before choosing a demo or measuring a component, read
   [Geometry — clipping, movement and blocked actions](../../docs/agents/frontend/testing-strategy.md#geometry--clipping-movement-and-blocked-actions).
   For a stand move, start at [Source vs build](../../docs/agents/frontend/testing-strategy.md#source-vs-build)

@@ -64,5 +64,10 @@ skill wrappers. Start with `agents.md`, then read
 - Do not use `Never` unless the rule has no local exception.
 - Do not hand a marker removal to another leaf: the leaf that lands the behavior
   clears it, in the same commit.
+- Do not add `#L<n>` line-number fragments to code or test links under
+  `docs/agents/`; link to the file and name the symbol in prose, and when
+  editing a sentence with an existing `#L<n>`, open the target and replace the
+  fragment with the symbol name (`docs/agents/rule-authoring.md`, "A Sentence
+  Is Checked Against Its Code").
 - Do not leave `: ` in an unquoted header value: Cursor parses a SKILL.md
   header strictly and silently drops the skill.

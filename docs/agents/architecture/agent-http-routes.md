@@ -125,9 +125,13 @@ stores and serves that copy without keeping a wait map of its own.
   request stays parked without a response at that gate. See the
   [master-worker channel](transport.md#the-master-worker-channel).
 - **The handler threw** an `AgentException`. The worker answers 500. For POST
-  the transport records the address, correlation ID and exception class.
-  Other exceptions in a POST handler reach the worker's failure path with
-  the same safe diagnostic.
+  the transport records the address, correlation ID and exception class, and
+  masks PHP warnings inside `onSignalHttpRequest()` the same way; other
+  exceptions in a POST handler reach the worker's failure path with that safe
+  diagnostic. Work handed onward to `AGENT_SIGNAL`, `onTick()`,
+  `onSentSignalFailed()` or another callback runs outside that POST guard and
+  must mask its own scope when client values must stay out of logs
+  ([exceptions.md](../code-style/exceptions.md#php-warnings-log-before-catch)).
 - **The agent declared the address and never overrode the handler**: the
   default answers 500 and says so in the journal.
 - **The browser left** while parked: the server drops the hold and tells the
