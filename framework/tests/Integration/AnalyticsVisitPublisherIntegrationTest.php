@@ -20,9 +20,11 @@ use Hilos\Core\Analytics\AnalyticsVisitPublicationReader;
 use Hilos\Core\Analytics\AnalyticsVisitPublisher;
 use Hilos\Core\Analytics\AnalyticsVisitStep;
 use Hilos\Core\Exception\ValidationException;
+use Hilos\Database\Actions\Collection\AnalyticsVisitUserTracesActions;
 use Hilos\Database\Actions\Item\AnalyticsVisitSnapshotActions;
 use Hilos\Database\Database;
 use Hilos\Database\Exception\DatabaseRuntimeException;
+use Hilos\Database\View\Item\AnalyticsVisitSnapshot;
 use Hilos\Hilos;
 use PHPUnit\Framework\Attributes\TestWith;
 
@@ -245,6 +247,160 @@ final class AnalyticsVisitPublisherIntegrationTest extends AnalyticsVisitWriterI
         self::complete($pass);
         self::assertSame([[1, 0, 0, 100, 'provisional', []]], $this->visits(501));
         self::assertSame(2, Hilos::$db->analyticsVisitHeads[1]->nextVisitNo);
+    }
+
+    /** A move stages both versions at once. Only the last actor on the second page changes on the next liveness check. */
+    public function testSessionTraceSetsCrossThePageBoundaryAndCompareEveryActor(): void
+    {
+        $writer = self::writer();
+        $this->loadDisputedPair();
+        $pass = AnalyticsVisitPublisher::start($writer);
+        $versions = Hilos::$db->analyticsVisitSnapshots;
+        self::assertSame(AnalyticsVisitStep::More, $pass->step());
+        self::assertSame([1, 2], $versions->stagedSessions(1, 0));
+        self::assertNull($versions->marker(1));
+        self::assertTraceSet($versions->forSession(1, 1), range(1, 500));
+        self::assertTraceSet($versions->forSession(2, 1), range(501, 1001));
+        self::complete($pass);
+        self::assertTraceSet($versions->marker(1), null);
+        $reader = new AnalyticsVisitPublicationReader();
+        $first = $reader->read();
+        self::assertTrue($first->snapshots[1]->needsLiveness);
+        self::assertTrue($first->snapshots[2]->needsLiveness);
+        self::complete(AnalyticsVisitPublisher::start($writer), false);
+
+        Database::sql('UPDATE hilos_analytics_person_event SET user_id = 1002 WHERE user_id = 1001', index: self::PEER);
+        $change = AnalyticsVisitPublisher::start($writer);
+        self::assertSame(AnalyticsVisitStep::More, $change->step());
+        self::assertSame(AnalyticsVisitStep::More, $change->step());
+        self::assertSame([2], $versions->stagedSessions(3, 0));
+        self::assertSame($first->snapshots[2]->id, $reader->read()->snapshots[2]->id);
+        self::assertTraceSet($reader->read()->snapshots[2], range(501, 1001));
+        self::assertSame(AnalyticsVisitStep::Published, $change->step());
+        $next = $reader->read();
+        self::assertSame($first->throughInputId, $next->throughInputId);
+        self::assertSame($first->snapshots[1]->id, $next->snapshots[1]->id);
+        self::assertNotSame($first->snapshots[2]->id, $next->snapshots[2]->id);
+        self::assertTraceSet($next->snapshots[2], [...range(501, 1000), 1002]);
+        self::complete($change, false);
+
+        // The declared count and all remaining actors still match after the last row is lost.
+        Database::sql('DELETE FROM hilos_analytics_visit_user_trace WHERE user_id = 1002', index: self::PEER);
+        self::assertSame(range(501, 1000), self::storedActors($next->snapshots[2]->id));
+        self::complete(AnalyticsVisitPublisher::start($writer));
+        self::assertTraceSet($reader->read()->snapshots[2], [...range(501, 1000), 1002]);
+    }
+
+    /** A short second batch leaves neither session staged and the previous marker stays current. */
+    public function testMissingTraceRollsBackTheWholeGroup(): void
+    {
+        $writer = self::writer();
+        self::complete(AnalyticsVisitPublisher::start($writer));
+        $this->loadDisputedPair();
+        Hilos::$db->analyticsVisitUserTraces->setActionsClass(VisitShortTraceActions::class);
+        $pass = AnalyticsVisitPublisher::start($writer);
+        try {
+            $pass->step();
+            self::fail('An incomplete set of participants committed.');
+        } catch (ValidationException $failure) {
+            self::assertSame('The staged visit participants do not match the expected count.', $failure->getMessage());
+        }
+        self::assertFalse(Database::hasOpenTransactions());
+        self::assertSame(AnalyticsVisitPublisher::FAILED, Hilos::$db->analyticsVisitHeads[1]->phase);
+        $versions = Hilos::$db->analyticsVisitSnapshots;
+        self::assertSame(1, $versions->publishedMarker(Hilos::$db->analyticsVisitHeads[1])->fromGeneration);
+        self::assertNull($versions->marker(2));
+        self::assertSame([], $versions->stagedSessions(2, 0));
+        self::assertSame([], Database::sql('SELECT id FROM hilos_analytics_visit_user_trace', index: self::PEER)->rows());
+    }
+
+    /** An older disputed version without a count needs replacement even when no actor has a trace. */
+    public function testUncollectedActorsDifferFromAnEmptySet(): void
+    {
+        $writer = self::writer();
+        $this->load('dispute', self::disputedTabs('one'));
+        self::complete(AnalyticsVisitPublisher::start($writer));
+        $versions = Hilos::$db->analyticsVisitSnapshots;
+        $empty = $versions->forSession(1, 1);
+        self::assertTraceSet($empty, []);
+        self::complete(AnalyticsVisitPublisher::start($writer), false);
+        Database::sql('UPDATE hilos_analytics_visit_snapshot SET user_trace_count = NULL WHERE id = ?', [$empty->id], index: self::PEER);
+        $pass = AnalyticsVisitPublisher::start($writer);
+        self::assertSame(AnalyticsVisitStep::More, $pass->step());
+        self::assertNull($versions->forSession(1, 1)->userTraceCount);
+        self::assertTraceSet($versions->forSession(1, 3), []);
+        self::complete($pass);
+        self::assertNotSame($empty->id, $versions->forSession(1, 3)->id);
+        self::complete(AnalyticsVisitPublisher::start($writer), false);
+    }
+
+    /** Two holds and 498 actors fill one step, both before and after the switch. Each cleanup loses its cursor. */
+    public function testTraceCleanupResumesWithoutTouchingThePublishedSet(): void
+    {
+        $writer = self::writer();
+        $reader = new AnalyticsVisitPublicationReader();
+        $versions = Hilos::$db->analyticsVisitSnapshots;
+        $this->load('tab', [
+            AnalyticsJournalRecord::wsConnectionOpen('tab', null, 0),
+            AnalyticsJournalRecord::wsConnectionAttach('tab', 'first', null, null, 0),
+            AnalyticsJournalRecord::pageSessionOpen(self::PAGE, 'tab', 'home', null, 10,
+                new AnalyticsPageView(self::OPENING, AnalyticsPageViewKind::Open, 0)),
+        ]);
+        Database::sql('INSERT INTO hilos_analytics_person_event (browser_session_id, user_id, event_kind, created_ts)
+            SELECT 1, seq, ?, 0 FROM seq_1_to_501', [AnalyticsPersonEvent::PAGE_OPEN]);
+        self::complete(AnalyticsVisitPublisher::start($writer));
+        self::assertTraceSet($reader->read()->snapshots[1], null);
+        $this->load('return', [
+            AnalyticsJournalRecord::wsConnectionOpen('later', null, 90_000),
+            AnalyticsJournalRecord::wsConnectionAttach('later', 'first', null, null, 90_000),
+            AnalyticsJournalRecord::wsConnectionClose('later', 91_000),
+        ]);
+        self::complete(AnalyticsVisitPublisher::start($writer));
+        $old = $reader->read()->snapshots[1];
+        self::assertTraceSet($old, range(1, 501));
+        self::assertSame(2, iterator_count(Hilos::$db->analyticsVisitHolds->forSnapshot($old->id)));
+
+        $this->load('late', [AnalyticsJournalRecord::personEvent(new AnalyticsPersonEvent(
+            'first', 502, null, null, AnalyticsPersonEvent::PAGE_OPEN, null, 'home', null, null, 5,
+        ))]);
+        $interrupted = AnalyticsVisitPublisher::start($writer);
+        self::assertSame(AnalyticsVisitStep::More, $interrupted->step());
+        $future = $versions->forSession(1, 3);
+        self::assertTraceSet($future, range(1, 502));
+        self::assertSame(2, iterator_count(Hilos::$db->analyticsVisitHolds->forSnapshot($future->id)));
+        self::assertNull($versions->marker(3));
+        self::assertSame($old->id, $reader->read()->snapshots[1]->id);
+        self::assertTraceSet($reader->read()->snapshots[1], range(1, 501));
+
+        $recover = AnalyticsVisitPublisher::start(self::writer(2));
+        self::assertSame(AnalyticsVisitStep::More, $recover->step());
+        self::assertSame(0, iterator_count(Hilos::$db->analyticsVisitHolds->forSnapshot($future->id)));
+        self::assertSame(range(499, 502), self::storedActors($future->id));
+        self::assertSame(3, $reader->read()->snapshots[1]->untilGeneration);
+        self::assertTraceSet($reader->read()->snapshots[1], range(1, 501));
+        $resume = AnalyticsVisitPublisher::start(self::writer(3));
+        self::assertSame(AnalyticsVisitStep::More, $resume->step());
+        self::assertSame([], self::storedActors($future->id));
+        self::assertArrayNotHasKey($future->id, $versions);
+        self::assertSame(AnalyticsVisitStep::More, $resume->step());
+        self::assertNull($reader->read()->snapshots[1]->untilGeneration);
+        do {
+            $step = $resume->step();
+        } while ($step === AnalyticsVisitStep::More);
+        self::assertSame(AnalyticsVisitStep::Published, $step);
+        $current = $reader->read()->snapshots[1];
+        self::assertNotSame($old->id, $current->id);
+        self::assertTraceSet($current, range(1, 502));
+        self::assertSame(range(1, 501), self::storedActors($old->id));
+        self::assertSame(AnalyticsVisitStep::More, $resume->step());
+        self::assertSame([499, 500, 501], self::storedActors($old->id));
+        self::assertArrayHasKey($old->id, $versions);
+        self::assertTraceSet($reader->read()->snapshots[1], range(1, 502));
+        self::complete(AnalyticsVisitPublisher::start(self::writer(4)), false);
+        self::assertArrayNotHasKey($old->id, $versions);
+        self::assertSame([], self::storedActors($old->id));
+        self::assertSame($current->id, $reader->read()->snapshots[1]->id);
+        self::assertTraceSet($reader->read()->snapshots[1], range(1, 502));
     }
 
     /** Fail first on the second anchor insert and then after the holds and the previous version's end have been written. */
@@ -534,6 +690,62 @@ final class AnalyticsVisitPublisherIntegrationTest extends AnalyticsVisitWriterI
         self::complete(AnalyticsVisitPublisher::start($writer));
     }
 
+    /** One actor occurs in both sources, another only in attempts. A move joins the sessions for the first pass. */
+    private function loadDisputedPair(): void
+    {
+        $this->load('pair', [
+            ...self::disputedTabs('one'),
+            ...self::disputedTabs('two'),
+            AnalyticsJournalRecord::userAction(self::FIRST, 'lost-one', null, 'edit', null, 10),
+            AnalyticsJournalRecord::actionActor(new AnalyticsActionActor(self::FIRST, AnalyticsActionActorKind::Account, 500, null, 10)),
+            AnalyticsJournalRecord::userAction(self::SECOND, 'lost-two', null, 'save', null, 10),
+            AnalyticsJournalRecord::actionActor(new AnalyticsActionActor(self::SECOND, AnalyticsActionActorKind::Account, 501, null, 10)),
+        ]);
+        Database::sql('INSERT INTO hilos_analytics_person_event (browser_session_id, user_id, event_kind, created_ts)
+            SELECT 1, seq, ?, 0 FROM seq_1_to_500 UNION ALL SELECT 2, 501 + seq, ?, 0 FROM seq_1_to_500',
+            [AnalyticsPersonEvent::PAGE_OPEN, AnalyticsPersonEvent::PAGE_OPEN]);
+        Database::sql('INSERT INTO hilos_analytics_visit_input (kind, browser_session_id, target_session_id)
+            VALUES (?, 1, 2)', [AnalyticsVisitInputBatch::MOVE]);
+    }
+
+    /**
+     * @param string $session Browser token
+     * @return list<array<string, mixed>> Two openings with an unknown gap
+     */
+    private static function disputedTabs(string $session): array
+    {
+        return [
+            AnalyticsJournalRecord::wsConnectionOpen('lost-' . $session, null, 0),
+            AnalyticsJournalRecord::wsConnectionAttach('lost-' . $session, $session, null, null, 0),
+            AnalyticsJournalRecord::wsConnectionOpen('back-' . $session, null, 90_000),
+            AnalyticsJournalRecord::wsConnectionAttach('back-' . $session, $session, null, null, 90_000),
+            AnalyticsJournalRecord::wsConnectionClose('back-' . $session, 91_000),
+        ];
+    }
+
+    /**
+     * @param AnalyticsVisitSnapshot $version Staged or published version
+     * @param ?list<int> $expected Distinct actors, null for a marker or a decided history
+     */
+    private static function assertTraceSet(AnalyticsVisitSnapshot $version, ?array $expected): void
+    {
+        self::assertSame($expected !== null, $version->undecided);
+        self::assertSame($expected === null ? null : count($expected), $version->userTraceCount);
+        self::assertSame($expected ?? [], self::storedActors($version->id));
+    }
+
+    /**
+     * @param int $snapshotId Session version
+     * @return list<int> Committed actor ids as seen by a second connection
+     */
+    private static function storedActors(int $snapshotId): array
+    {
+        return array_map(intval(...), array_column(Database::sql(
+            'SELECT user_id FROM hilos_analytics_visit_user_trace WHERE snapshot_id = ? ORDER BY user_id',
+            [$snapshotId], index: self::PEER,
+        )->rows(), 'user_id'));
+    }
+
     /**
      * @param string $file Receipt name
      * @param list<array<string, mixed>> $records Journal file contents
@@ -580,5 +792,18 @@ final class VisitObservedClosureActions extends AnalyticsVisitSnapshotActions
     {
         parent::setUntil($generation);
         (self::$onClose)();
+    }
+}
+
+/** Simulate a writer that omitted the second page of one history. */
+final class VisitShortTraceActions extends AnalyticsVisitUserTracesActions
+{
+    /**
+     * @param int $snapshotId Undecided session version
+     * @param int ...$userIds Actors calculated for this version
+     */
+    public function stage(int $snapshotId, int ...$userIds): void
+    {
+        parent::stage($snapshotId, ...array_slice($userIds, 0, 500));
     }
 }

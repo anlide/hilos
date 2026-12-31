@@ -12,6 +12,7 @@ use Hilos\Core\Exception\InvalidArgumentException;
 use Hilos\Core\Exception\ValidationException;
 use Hilos\Core\Table\TableAnchorDirection;
 use Hilos\Core\Table\TableConstants;
+use Hilos\Core\Table\TableWindowPlan;
 use Hilos\Database\Database;
 use Hilos\Database\DatabaseConnectionDefaults;
 use Hilos\Database\Exception\DatabaseRuntimeException;
@@ -31,6 +32,13 @@ final class AnalyticsSectionReader
 
     private const string ACTION_ID_SQL = 'a.`id`';
 
+    private const string ACTION_SOURCE_SQL = 'FROM `hilos_analytics_user_action` a
+             JOIN `hilos_analytics_ws_connection` w ON w.`id` = a.`ws_connection_id`
+             JOIN `hilos_analytics_action_name` n ON n.`id` = a.`action_name_id`
+             LEFT JOIN `hilos_analytics_page_session` ps ON ps.`id` = a.`page_session_id`
+             LEFT JOIN `hilos_analytics_page` p ON p.`id` = ps.`page_id`
+             WHERE w.`browser_session_id` = ?';
+
     private const string SESSION_MOMENT_SQL = 'b.`last_seen_ts`';
 
     private const string SESSION_ID_SQL = 'b.`id`';
@@ -39,7 +47,7 @@ final class AnalyticsSectionReader
 
     private const string PERSON_ID_SQL = 'p.`user_id`';
 
-    private const int MAX_SAFE_USER_ID = 9007199254740991;
+    private const int MAX_SAFE_USER_ID = AnalyticsVisitPerson::MAX_SAFE_USER_ID;
 
     private const int MAX_SAFE_SESSION_ID = 9007199254740991;
 
@@ -200,6 +208,78 @@ final class AnalyticsSectionReader
     }
 
     /**
+     * SCAFFOLD: the People page and table will consume this window in HIL-2753 and HIL-2756.
+     *
+     * @internal
+     * @param AnalyticsPeriodFilter $filter Reader's calendar context and selected period
+     * @param AnalyticsWindowOrder $order Last presence order, its reverse, or account number order
+     * @param ?AnalyticsWindowAnchor $anchor Complete key within the chosen period and order, or null for an edge
+     * @param TableAnchorDirection $direction Side of the anchor to read
+     * @param int $limit Requested rows, capped at MAX_PAGE_ROWS, with the table default for a nonpositive request
+     * @param ?int $pageIndex Zero-based numbered page, or null for a window without a page number
+     * @param int $asOfTs Shared inclusive cutoff in epoch milliseconds
+     * @return AnalyticsVisitPeopleSnapshot People and totals withheld together if any published actor set is incomplete
+     * @throws ValidationException When the context starts after the cutoff
+     * @throws InvalidArgumentException When a numbered page accompanies an anchor or a time anchor has no moment
+     * @throws Throwable When the publication or window cannot be read
+     */
+    public function personVisitPeriodSnapshot(
+        AnalyticsPeriodFilter $filter,
+        AnalyticsWindowOrder $order,
+        ?AnalyticsWindowAnchor $anchor,
+        TableAnchorDirection $direction,
+        int $limit,
+        ?int $pageIndex,
+        int $asOfTs,
+    ): AnalyticsVisitPeopleSnapshot {
+        return new AnalyticsVisitPublicationReader()->readPeoplePeriods(
+            $filter, $order, $anchor, $direction, $this->boundedLimit($limit) ?: TableConstants::DEFAULT_WINDOW_SIZE,
+            $pageIndex, $asOfTs,
+        );
+    }
+
+    /**
+     * SCAFFOLD: the person visits table will consume this window in HIL-2757.
+     *
+     * @internal
+     * @param int $userId Confirmed actor of the visits
+     * @param AnalyticsWindowOrder $order Last presence order, its reverse, or visit number order
+     * @param ?AnalyticsWindowAnchor $anchor Complete key in the chosen order, or null for an edge
+     * @param TableAnchorDirection $direction Side of the anchor to read
+     * @param int $limit Requested rows, capped at MAX_PAGE_ROWS, with the table default for a nonpositive request
+     * @param ?int $pageIndex Zero-based numbered page, or null for a window without a page number
+     * @return AnalyticsPersonVisitSnapshot All-time visits and total withheld together if any published actor set is incomplete
+     * @throws InvalidArgumentException When a numbered page accompanies an anchor or a time anchor has no moment
+     * @throws Throwable When the publication or window cannot be read
+     */
+    public function personVisitSnapshot(
+        int $userId,
+        AnalyticsWindowOrder $order,
+        ?AnalyticsWindowAnchor $anchor,
+        TableAnchorDirection $direction,
+        int $limit,
+        ?int $pageIndex,
+    ): AnalyticsPersonVisitSnapshot {
+        return new AnalyticsVisitPublicationReader()->readPersonVisits(
+            $userId, $order, $anchor, $direction, $this->boundedLimit($limit) ?: TableConstants::DEFAULT_WINDOW_SIZE,
+            $pageIndex, self::visitBrowsers(...),
+        );
+    }
+
+    /**
+     * SCAFFOLD: the person page will consume this history check in HIL-2753.
+     *
+     * @internal
+     * @param int $userId Account number whose visits to check
+     * @return AnalyticsPersonVisitHistory Publication state and a verdict only after checking every published actor set
+     * @throws Throwable When the publication or evidence cannot be read
+     */
+    public function personVisitHistory(int $userId): AnalyticsPersonVisitHistory
+    {
+        return new AnalyticsVisitPublicationReader()->readPersonHistory($userId);
+    }
+
+    /**
      * @param int $browserSessionId Numeric analytics row key, never a browser token
      * @return ?AnalyticsSectionBrowserSession Null when the row has vanished or never existed
      * @throws HilosException When an analytics or account lookup fails
@@ -230,6 +310,42 @@ final class AnalyticsSectionReader
     }
 
     /**
+     * SCAFFOLD: the browser-session actions table will consume these visit numbers in HIL-2758.
+     *
+     * @internal
+     * @param int $browserSessionId Numeric analytics row key
+     * @param AnalyticsWindowOrder $order Canonical source-time or row-number order
+     * @param ?AnalyticsWindowAnchor $anchor Complete row key, or null for an edge
+     * @param TableAnchorDirection $direction Side of the anchor to read
+     * @param int $limit Requested rows, capped at MAX_PAGE_ROWS, with the table default for a nonpositive request
+     * @param ?int $pageIndex Zero-based numbered page, or null for an anchored or edge window
+     * @return AnalyticsActionVisitSnapshot Session actions, bounded total, position and publication state
+     * @throws InvalidArgumentException When a numbered page accompanies an anchor or a time anchor has no moment
+     * @throws Throwable When the snapshot or a selection fails
+     */
+    public function actionVisitSnapshot(
+        int $browserSessionId,
+        AnalyticsWindowOrder $order,
+        ?AnalyticsWindowAnchor $anchor,
+        TableAnchorDirection $direction,
+        int $limit,
+        ?int $pageIndex,
+    ): AnalyticsActionVisitSnapshot {
+        if ($anchor !== null && $pageIndex !== null) {
+            throw new InvalidArgumentException('Analytics numbered page requires an edge');
+        }
+        if ($anchor !== null && $order !== AnalyticsWindowOrder::NUMBER && $anchor->moment === null) {
+            throw new InvalidArgumentException('Analytics time anchor requires a source moment');
+        }
+
+        return new AnalyticsVisitPublicationReader()->readSessionActions(
+            $browserSessionId,
+            fn (AnalyticsVisitPublication $publication, ?int $snapshotId): AnalyticsActionVisitSnapshot =>
+                $this->projectActionVisits($publication, $snapshotId, $browserSessionId, $order, $anchor, $direction, $limit, $pageIndex),
+        );
+    }
+
+    /**
      * @param int $browserSessionId Numeric analytics row key
      * @param AnalyticsWindowOrder $order Canonical source-time or row-number order
      * @param ?AnalyticsWindowAnchor $anchor Complete row key, or an edge of the set
@@ -248,40 +364,7 @@ final class AnalyticsSectionReader
         int $limit,
         int $skip = 0,
     ): array {
-        if ($anchor !== null && $skip !== 0) {
-            throw new InvalidArgumentException('Analytics skip requires an edge');
-        }
-        $params = [$browserSessionId];
-        $cursor = $this->anchorClause(self::ACTION_MOMENT_SQL, self::ACTION_ID_SQL, $order, $anchor, $direction, $params);
-        $limit = $this->boundedLimit($limit);
-        $skip = max(0, $skip);
-        if ($limit === 0 || $skip > TableConstants::COUNT_CEILING) {
-            return [];
-        }
-        $sqlOrder = $this->windowOrder(self::ACTION_MOMENT_SQL, self::ACTION_ID_SQL, $order, $direction);
-        Database::sql(
-            'SELECT a.`id`, a.`created_ts`, p.`page_name`, n.`name` AS `action_name`
-             FROM `hilos_analytics_user_action` a
-             JOIN `hilos_analytics_ws_connection` w ON w.`id` = a.`ws_connection_id`
-             JOIN `hilos_analytics_action_name` n ON n.`id` = a.`action_name_id`
-             LEFT JOIN `hilos_analytics_page_session` ps ON ps.`id` = a.`page_session_id`
-             LEFT JOIN `hilos_analytics_page` p ON p.`id` = ps.`page_id`
-             WHERE w.`browser_session_id` = ?' . $cursor . '
-             ORDER BY ' . $sqlOrder . ' LIMIT ' . $limit . ' OFFSET ' . $skip,
-            $params,
-        );
-
-        $actions = [];
-        foreach (Database::rows() as $row) {
-            $actions[] = new AnalyticsSectionAction(
-                (int)$row['id'],
-                (int)$row['created_ts'],
-                $row['page_name'] === null ? null : (string)$row['page_name'],
-                (string)$row['action_name'],
-            );
-        }
-
-        return $direction === TableAnchorDirection::Before ? array_reverse($actions) : $actions;
+        return array_column($this->actionRows($browserSessionId, $order, $anchor, $direction, $limit, $skip), 'action');
     }
 
     /**
@@ -1026,9 +1109,130 @@ final class AnalyticsSectionReader
 
     /**
      * @param int $browserSessionId Numeric analytics row key
+     * @param AnalyticsWindowOrder $order Canonical source-time or row-number order
+     * @param ?AnalyticsWindowAnchor $anchor Complete row key, or null for an edge
+     * @param TableAnchorDirection $direction Side of the anchor to read
+     * @param int $limit Requested number of rows
+     * @param int $skip Rows to skip from the edge
+     * @param ?int $index Connection used by the caller, or null for the current connection
+     * @return list<array{action: AnalyticsSectionAction, key: ?string}> Ordered actions with their internal keys
+     * @throws InvalidArgumentException When a skip accompanies an anchor or its required moment is missing
+     * @throws HilosException When the selection fails
+     */
+    private function actionRows(
+        int $browserSessionId,
+        AnalyticsWindowOrder $order,
+        ?AnalyticsWindowAnchor $anchor,
+        TableAnchorDirection $direction,
+        int $limit,
+        int $skip,
+        ?int $index = null,
+    ): array {
+        if ($anchor !== null && $skip !== 0) {
+            throw new InvalidArgumentException('Analytics skip requires an edge');
+        }
+        $params = [$browserSessionId];
+        $cursor = $this->anchorClause(self::ACTION_MOMENT_SQL, self::ACTION_ID_SQL, $order, $anchor, $direction, $params);
+        $limit = $this->boundedLimit($limit);
+        $skip = max(0, $skip);
+        if ($limit === 0 || $skip > TableConstants::COUNT_CEILING) {
+            return [];
+        }
+        $sqlOrder = $this->windowOrder(self::ACTION_MOMENT_SQL, self::ACTION_ID_SQL, $order, $direction);
+        $rows = Database::sql(
+            'SELECT a.`id`, a.`created_ts`, p.`page_name`, n.`name` AS `action_name`, LOWER(HEX(a.`action_key`)) AS `action_key` '
+                . self::ACTION_SOURCE_SQL . $cursor . ' ORDER BY ' . $sqlOrder . ' LIMIT ' . $limit . ' OFFSET ' . $skip,
+            $params,
+            index: $index,
+        )->rows();
+
+        $actions = [];
+        foreach ($rows as $row) {
+            $actions[] = [
+                'action' => new AnalyticsSectionAction(
+                    (int)$row['id'],
+                    (int)$row['created_ts'],
+                    $row['page_name'] === null ? null : (string)$row['page_name'],
+                    (string)$row['action_name'],
+                ),
+                'key' => $row['action_key'],
+            ];
+        }
+
+        return $direction === TableAnchorDirection::Before ? array_reverse($actions) : $actions;
+    }
+
+    /**
+     * @param AnalyticsVisitPublication $publication Availability of visit evidence for this session
+     * @param ?int $snapshotId Session version available for action links
+     * @param int $browserSessionId Numeric analytics row key
+     * @param AnalyticsWindowOrder $order Canonical source-time or row-number order
+     * @param ?AnalyticsWindowAnchor $anchor Complete row key, or null for an edge
+     * @param TableAnchorDirection $direction Side of the anchor to read
+     * @param int $limit Requested rows before applying the table bounds
+     * @param ?int $pageIndex Zero-based numbered page, or null for an anchored or edge window
+     * @return AnalyticsActionVisitSnapshot Window and totals from the caller's PRIMARY snapshot
+     * @throws HilosException When the selection fails
+     */
+    private function projectActionVisits(
+        AnalyticsVisitPublication $publication,
+        ?int $snapshotId,
+        int $browserSessionId,
+        AnalyticsWindowOrder $order,
+        ?AnalyticsWindowAnchor $anchor,
+        TableAnchorDirection $direction,
+        int $limit,
+        ?int $pageIndex,
+    ): AnalyticsActionVisitSnapshot {
+        $limit = $this->boundedLimit($limit) ?: TableConstants::DEFAULT_WINDOW_SIZE;
+        $count = $this->boundedActionCount(
+            $browserSessionId, $order, null, TableConstants::COUNT_CEILING, DatabaseConnectionDefaults::PRIMARY_INDEX,
+        );
+        $total = new AnalyticsVisitCount(min($count, TableConstants::COUNT_CEILING), $count <= TableConstants::COUNT_CEILING);
+        $take = $limit;
+        $skip = 0;
+        if ($pageIndex !== null) {
+            if (!$total->totalExact) {
+                return new AnalyticsActionVisitSnapshot($publication, [], $total);
+            }
+            $pageIndex = max(0, $pageIndex);
+            $page = $pageIndex <= intdiv($count, $limit) ? TableWindowPlan::numberedSlice($pageIndex, $limit, $count, true) : null;
+            if ($page === null) {
+                return new AnalyticsActionVisitSnapshot($publication, [], $total, $count);
+            }
+            ['direction' => $direction, 'take' => $take, 'skip' => $skip] = $page;
+        }
+
+        $rows = $this->actionRows($browserSessionId, $order, $anchor, $direction, $take, $skip, DatabaseConnectionDefaults::PRIMARY_INDEX);
+        $numbers = $snapshotId === null ? [] : Hilos::$db->analyticsVisitEvents->visitNumbers(
+            $snapshotId, ...array_filter(array_column($rows, 'key'), static fn (?string $key): bool => $key !== null),
+        );
+        $actions = [];
+        foreach ($rows as ['action' => $action, 'key' => $key]) {
+            $actions[] = new AnalyticsActionVisit($action, $key === null ? null : ($numbers[$key] ?? null));
+        }
+
+        $rowsBefore = null;
+        if ($total->totalExact) {
+            $rowsBefore = match (true) {
+                $pageIndex !== null => $pageIndex * $limit,
+                $anchor === null && $direction === TableAnchorDirection::After => 0,
+                $actions === [] => $direction === TableAnchorDirection::Before ? 0 : $count,
+                default => $this->boundedActionCount(
+                    $browserSessionId, $order, new AnalyticsWindowAnchor($rows[0]['action']->createdTs, $rows[0]['action']->id),
+                    TableConstants::COUNT_CEILING, DatabaseConnectionDefaults::PRIMARY_INDEX,
+                ),
+            };
+        }
+        return new AnalyticsActionVisitSnapshot($publication, $actions, $total, $rowsBefore);
+    }
+
+    /**
+     * @param int $browserSessionId Numeric analytics row key
      * @param AnalyticsWindowOrder $order Canonical window order
      * @param ?AnalyticsWindowAnchor $anchor Key to count before, or null for the whole set
      * @param int $ceiling Exact-count ceiling
+     * @param ?int $index Connection used by the caller, or null for the current connection
      * @return int Matching actions, capped at ceiling plus one
      * @throws InvalidArgumentException When the anchor lacks its required source moment
      * @throws HilosException When the analytics count query fails
@@ -1038,23 +1242,18 @@ final class AnalyticsSectionReader
         AnalyticsWindowOrder $order,
         ?AnalyticsWindowAnchor $anchor,
         int $ceiling,
+        ?int $index = null,
     ): int {
         $params = [$browserSessionId];
         $cursor = $this->anchorClause(
             self::ACTION_MOMENT_SQL, self::ACTION_ID_SQL, $order, $anchor, TableAnchorDirection::Before, $params,
         );
         $limit = max(0, min($ceiling, TableConstants::COUNT_CEILING)) + 1;
-        Database::sql(
-            'SELECT COUNT(*) AS `total_count` FROM (SELECT 1 FROM `hilos_analytics_user_action` a
-             JOIN `hilos_analytics_ws_connection` w ON w.`id` = a.`ws_connection_id`
-             JOIN `hilos_analytics_action_name` n ON n.`id` = a.`action_name_id`
-             LEFT JOIN `hilos_analytics_page_session` ps ON ps.`id` = a.`page_session_id`
-             LEFT JOIN `hilos_analytics_page` p ON p.`id` = ps.`page_id`
-             WHERE w.`browser_session_id` = ?' . $cursor . ' LIMIT ' . $limit . ') capped',
+        return (int)Database::sql(
+            'SELECT COUNT(*) AS `total_count` FROM (SELECT 1 ' . self::ACTION_SOURCE_SQL . $cursor . ' LIMIT ' . $limit . ') capped',
             $params,
-        );
-
-        return (int)Database::field('total_count');
+            index: $index,
+        )->field('total_count');
     }
 
     /**

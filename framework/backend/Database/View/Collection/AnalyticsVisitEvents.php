@@ -74,6 +74,17 @@ class AnalyticsVisitEvents extends DbCollection
     }
 
     /**
+     * @param int $snapshotId Persisted session version visible in the caller's publication
+     * @param string ...$actionKeys Source attempt keys in lowercase hex from one action window
+     * @return array<string, int> Proven visit number by source attempt key
+     * @throws HilosException When an attempt belongs to multiple visits or the read fails
+     */
+    public function visitNumbers(int $snapshotId, string ...$actionKeys): array
+    {
+        return $this->objectCollection->visitNumbers($snapshotId, ...$actionKeys);
+    }
+
+    /**
      * @param int $recordId Persisted record row
      * @return Generator<int, AnalyticsVisitEvent> Rows in position order, read in bounded pages
      * @throws HilosException When the selection or binding fails

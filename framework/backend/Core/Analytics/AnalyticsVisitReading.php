@@ -4,7 +4,7 @@ declare(strict_types=1);
 
 namespace Hilos\Core\Analytics;
 
-/** All four source streams at one observation, kept only until calculation. */
+/** Inputs for one session's presence and visit timelines at one observation. */
 final readonly class AnalyticsVisitReading
 {
     /**

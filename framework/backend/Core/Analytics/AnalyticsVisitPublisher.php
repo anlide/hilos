@@ -217,7 +217,15 @@ final class AnalyticsVisitPublisher
             $next = $first;
             $ids = $versions->actions->stage($this->buildGeneration, $result);
             foreach ($result->histories as $sessionId => $history) {
-                Hilos::$db->analyticsVisitHolds->actions->stage($ids[$sessionId], ...array_values($history->holds));
+                $snapshotId = $ids[$sessionId];
+                if ($history->undecided) {
+                    $traces = Hilos::$db->analyticsVisitUserTraces;
+                    $traces->actions->stage($snapshotId, ...$history->userIds);
+                    if ($traces->countForSnapshot($snapshotId) !== $history->userTraceCount()) {
+                        throw new ValidationException('The staged visit participants do not match the expected count.');
+                    }
+                }
+                Hilos::$db->analyticsVisitHolds->actions->stage($snapshotId, ...array_values($history->holds));
                 $plans = [];
                 foreach ($history->visits as $plan) {
                     $plans[$plan->visitNo ?? $next++] = $plan;
@@ -225,7 +233,7 @@ final class AnalyticsVisitPublisher
                 if (count($plans) !== count($history->visits)) {
                     throw new ValidationException('Two visits were assigned the same number in one history.');
                 }
-                $records = Hilos::$db->analyticsVisitRecords->actions->stage($ids[$sessionId], $plans);
+                $records = Hilos::$db->analyticsVisitRecords->actions->stage($snapshotId, $plans);
                 foreach ($plans as $number => $plan) {
                     Hilos::$db->analyticsVisitEvents->actions->stage($records[$number], $plan);
                     Hilos::$db->analyticsVisitAnchors->actions->stage($records[$number], $plan);
@@ -243,7 +251,7 @@ final class AnalyticsVisitPublisher
 
     /**
      * @param AnalyticsVisitBuildResult $result Recalculation with no new marks or coverage
-     * @return bool Whether the same histories are already published, ignoring observation ids
+     * @return bool Whether flags, participant sets, holds and visits match the publication, ignoring observation ids
      * @throws HilosException When the stored versions cannot be compared
      */
     private function unchanged(AnalyticsVisitBuildResult $result): bool
@@ -251,8 +259,21 @@ final class AnalyticsVisitPublisher
         foreach ($result->histories as $sessionId => $history) {
             $old = Hilos::$db->analyticsVisitSnapshots->forSession($sessionId, $this->publishedGeneration);
             if ($old === null || $old->incomplete !== $history->incomplete || $old->undecided !== $history->undecided
+                || $old->userTraceCount !== $history->userTraceCount()
                 || $old->needsLiveness !== $history->needsLiveness || $old->hasProvisional !== $history->hasProvisional) {
                 return false;
+            }
+            if ($history->undecided) {
+                $seen = 0;
+                foreach (Hilos::$db->analyticsVisitUserTraces->forSnapshot($old->id) as $trace) {
+                    if (($history->userIds[$seen] ?? null) !== $trace->userId) {
+                        return false;
+                    }
+                    ++$seen;
+                }
+                if ($seen !== $old->userTraceCount) {
+                    return false;
+                }
             }
             $holds = $history->holds;
             foreach (Hilos::$db->analyticsVisitHolds->forSnapshot($old->id) as $hold) {

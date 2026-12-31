@@ -171,6 +171,7 @@ final class PiiRegistryCoverageTest extends IntegrationTestCase
             $tables = [
                 'hilos_analytics_visit_head', 'hilos_analytics_visit_snapshot', 'hilos_analytics_visit_record',
                 'hilos_analytics_visit_event', 'hilos_analytics_visit_anchor', 'hilos_analytics_visit_hold',
+                'hilos_analytics_visit_user_trace',
             ];
             $mountedTables = array_map(static fn (string $entity): string => $entity::_table, $mounted);
             foreach ($tables as $table) {
@@ -464,6 +465,9 @@ final class PiiRegistryCoverageTest extends IntegrationTestCase
             self::assertSame([$record->visitNo, $record->participantKind, 27, null, $key], [
                 $holds[0]->visitNo, $holds[0]->participantKind, $holds[0]->userId, $holds[0]->subjectUserId, $holds[0]->sourceKey,
             ]);
+            VisitPublicationFixture::stageUserTraces($record->snapshotId, 27);
+            $trace = Database::sql('SELECT id, snapshot_id, user_id FROM hilos_analytics_visit_user_trace')->row();
+            self::assertSame([$record->snapshotId, 27], [(int)$trace['snapshot_id'], (int)$trace['user_id']]);
             $head = Hilos::$db->analyticsVisitHeads[1];
             self::assertSame($record->visitNo + 1, $head->nextVisitNo);
             self::assertNotNull(Hilos::$db->analyticsVisitSnapshots->publishedMarker($head));
@@ -474,6 +478,7 @@ final class PiiRegistryCoverageTest extends IntegrationTestCase
             $tables = [
                 'hilos_analytics_visit_input', 'hilos_analytics_visit_snapshot', 'hilos_analytics_visit_record',
                 'hilos_analytics_visit_event', 'hilos_analytics_visit_anchor', 'hilos_analytics_visit_hold',
+                'hilos_analytics_visit_user_trace',
             ];
             $registry = PiiRegistry::collect();
             foreach ($tables as $table) {
@@ -489,6 +494,7 @@ final class PiiRegistryCoverageTest extends IntegrationTestCase
                 self::assertSame([], Database::sql("SELECT id FROM `{$table}`")->rows(), $table);
             }
             self::assertFalse(isset(Hilos::$db->analyticsVisitHolds[$holds[0]->id]));
+            self::assertFalse(isset(Hilos::$db->analyticsVisitUserTraces[(int)$trace['id']]));
             self::assertSame($original, Database::sql($readHead)->row());
             $missing = new AnalyticsVisitPublicationReader()->read();
             self::assertSame(['unavailable', null, null], [$missing->state, $missing->records, $missing->visitCount]);
@@ -499,6 +505,7 @@ final class PiiRegistryCoverageTest extends IntegrationTestCase
             self::assertGreaterThan($before->publishedGeneration, $rebuilt->publishedGeneration);
             self::assertSame(1, $rebuilt->visitCount);
             self::assertCount(0, Hilos::$db->analyticsVisitHolds);
+            self::assertCount(0, Hilos::$db->analyticsVisitUserTraces);
             $next = $rebuilt->records[1][0];
             self::assertSame([$head->nextVisitNo, 'unknown', null, []], [
                 $next->visitNo, $next->participantKind, $next->userId, $rebuilt->events[$next->id],

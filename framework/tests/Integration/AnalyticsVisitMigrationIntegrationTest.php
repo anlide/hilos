@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Integration;
 
+use Closure;
 use Hilos\Core\Analytics\AnalyticsActionActorKind;
 use Hilos\Core\Analytics\AnalyticsPresenceSegment;
 use Hilos\Core\Analytics\AnalyticsVisitEventKind;
@@ -22,6 +23,7 @@ use Hilos\Database\Context\HilosDbContext;
 use Hilos\Database\Database;
 use Hilos\Database\DatabaseConnectionDefaults;
 use Hilos\Database\DatabaseNames;
+use Hilos\Database\Exception\SqlRuntime\DuplicateEntryException;
 use Hilos\Database\Migration;
 use Hilos\Database\Migration\FrameworkMigrationCatalog;
 use Hilos\Database\Migration\FrameworkMigrationInstaller;
@@ -43,6 +45,7 @@ final class AnalyticsVisitMigrationIntegrationTest extends FrameworkIntegrationT
     private const string VISITS = '20261227022138731023_HIL-2748_visit_publication';
     private const string MASTER = '20261227121505304355_HIL-2748_visit_master';
     private const string EVIDENCE = '20261227184204442335_HIL-2748_visit_evidence';
+    private const string USER_TRACES = '20261229184109878189_HIL-2750_visit_user_trace';
     private const int PEER = 2;
 
     /** @var list<string> Tables present before the evidence migration */
@@ -55,7 +58,10 @@ final class AnalyticsVisitMigrationIntegrationTest extends FrameworkIntegrationT
         'hilos_analytics_visit_anchor',
     ];
 
-    private const array TABLES = [...self::ORIGINAL_TABLES, 'hilos_analytics_visit_hold'];
+    /** @var list<string> Tables present before the user trace migration */
+    private const array EVIDENCE_TABLES = [...self::ORIGINAL_TABLES, 'hilos_analytics_visit_hold'];
+
+    private const array TABLES = [...self::EVIDENCE_TABLES, 'hilos_analytics_visit_user_trace'];
 
     /** Both an empty installation and one with earlier facts reach the clean schema twice. */
     public function testUpDownUpKeepsEarlierFactsAndMatchesTheCleanInstallation(): void
@@ -81,7 +87,7 @@ final class AnalyticsVisitMigrationIntegrationTest extends FrameworkIntegrationT
                 $facts = $this->rowsOf($earlier);
                 $this->assertCount($filled ? 5 : 0, array_filter($facts));
 
-                $this->assertSame(3, Migration::migrateUp($indices[self::EVIDENCE]));
+                $this->assertSame(4, Migration::migrateUp($indices[self::USER_TRACES]));
                 $this->assertSame($clean, $this->visitDefinitions());
                 $this->assertSeed();
                 $this->assertSame($facts, $this->rowsOf($earlier));
@@ -90,11 +96,11 @@ final class AnalyticsVisitMigrationIntegrationTest extends FrameworkIntegrationT
                     $this->assertVisitStorage();
                 }
 
-                $this->assertSame(3, Migration::migrateDown($indices[self::PREVIOUS]));
+                $this->assertSame(4, Migration::migrateDown($indices[self::PREVIOUS]));
                 $this->assertSame($before, $this->tableNames());
                 $this->assertSame($facts, $this->rowsOf($earlier));
 
-                $this->assertSame(3, Migration::migrateUp($indices[self::EVIDENCE]));
+                $this->assertSame(4, Migration::migrateUp($indices[self::USER_TRACES]));
                 $this->assertSame($clean, $this->visitDefinitions());
                 $this->assertSeed();
                 $this->assertSame($facts, $this->rowsOf($earlier));
@@ -155,9 +161,9 @@ final class AnalyticsVisitMigrationIntegrationTest extends FrameworkIntegrationT
             $this->assertSame(1, Migration::migrateUp($indices[self::EVIDENCE]));
             $this->assertSame($expected, $this->rowsOf($tables));
             $this->assertSame([], Database::sql('SELECT * FROM hilos_analytics_visit_hold')->rows());
-            $this->assertStorageContract();
+            $this->assertStorageContract(self::EVIDENCE_TABLES);
             $this->assertIncompleteEvidenceRefused();
-            $this->assertEvidenceStorage();
+            $this->asVisitWriter($this->assertEvidenceStorage(...));
 
             $this->assertSame(1, Migration::migrateDown($indices[self::MASTER]));
             $this->assertNotContains('hilos_analytics_visit_hold', $this->tableNames());
@@ -167,12 +173,48 @@ final class AnalyticsVisitMigrationIntegrationTest extends FrameworkIntegrationT
             $this->assertSame(1, Migration::migrateUp($indices[self::EVIDENCE]));
             $this->assertSame($expected, $this->rowsOf($tables));
             $this->assertSame([], Database::sql('SELECT * FROM hilos_analytics_visit_hold')->rows());
+            $this->assertStorageContract(self::EVIDENCE_TABLES);
+        });
+    }
+
+    /** The count starts unknown even on an undecided version. The rollback takes back the new table and column alone. */
+    public function testUserTracesStartUnknownAndRollBackWithoutChangingThePublication(): void
+    {
+        $this->onDisposableDatabase(function (string $track): void {
+            $indices = $this->prepareTrack($track);
+            $this->insertEarlierFacts();
+            $this->assertSame(3, Migration::migrateUp($indices[self::EVIDENCE]));
+            $this->insertPublication();
+            $this->insertUndecidedVersions();
+            $definitions = $this->visitDefinitions(self::EVIDENCE_TABLES);
+            $names = $this->tableNames();
+            $tables = array_values(array_filter($names, static fn (string $name): bool => str_starts_with($name, 'hilos_analytics_')));
+            $before = $this->rowsOf($tables);
+            $expected = $before;
+            foreach (array_keys($expected['hilos_analytics_visit_snapshot']) as $position) {
+                $expected['hilos_analytics_visit_snapshot'][$position]['user_trace_count'] = null;
+            }
+
+            $this->assertSame(1, Migration::migrateUp($indices[self::USER_TRACES]));
+            $this->assertSame($expected, $this->rowsOf($tables));
+            $this->assertSame([], Database::sql('SELECT * FROM hilos_analytics_visit_user_trace')->rows());
+            $this->assertStorageContract();
+            $this->asVisitWriter($this->assertUserTraceStorage(...));
+
+            $this->assertSame(1, Migration::migrateDown($indices[self::EVIDENCE]));
+            $this->assertSame($names, $this->tableNames());
+            $this->assertSame($definitions, $this->visitDefinitions(self::EVIDENCE_TABLES));
+            $this->assertSame($before, $this->rowsOf($tables));
+
+            $this->assertSame(1, Migration::migrateUp($indices[self::USER_TRACES]));
+            $this->assertSame($expected, $this->rowsOf($tables));
+            $this->assertSame([], Database::sql('SELECT * FROM hilos_analytics_visit_user_trace')->rows());
             $this->assertStorageContract();
         });
     }
 
     /** Verify both directions against the immutable source before asking the installer for a second plan. */
-    public function testEveryProjectCarriesThreeVerifiedPairsAndARepeatPlansNothing(): void
+    public function testEveryProjectCarriesFourVerifiedPairsAndARepeatPlansNothing(): void
     {
         $schema = new FrameworkSchemaCatalog();
         $catalog = new FrameworkMigrationCatalog($schema);
@@ -187,6 +229,9 @@ final class AnalyticsVisitMigrationIntegrationTest extends FrameworkIntegrationT
         $evidence = $catalog->part(self::EVIDENCE, FrameworkSchemaCatalog::ANALYTICS);
         $this->assertSame([$master->key()], $evidence->requires);
         $this->assertFalse($evidence->introducesUnit);
+        $userTraces = $catalog->part(self::USER_TRACES, FrameworkSchemaCatalog::ANALYTICS);
+        $this->assertSame([$evidence->key()], $userTraces->requires);
+        $this->assertFalse($userTraces->introducesUnit);
         $catalog->verifyCurrentStubs([FrameworkSchemaCatalog::ANALYTICS]);
 
         $projects = FrameworkMigrationProjectRegistry::load(dirname(__DIR__, 3) . '/framework-projects.json');
@@ -203,7 +248,7 @@ final class AnalyticsVisitMigrationIntegrationTest extends FrameworkIntegrationT
             }
             $this->assertArrayHasKey($previous->key(), $indices, $project->root);
             $priorIndex = $indices[$previous->key()];
-            foreach ([$source, $master, $evidence] as $change) {
+            foreach ([$source, $master, $evidence, $userTraces] as $change) {
                 $this->assertCount(1, $pairs[$change->key()] ?? [], $project->root);
                 [$pair] = $pairs[$change->key()];
                 $this->assertGreaterThan($priorIndex, $pair->index, $project->root);
@@ -228,12 +273,12 @@ final class AnalyticsVisitMigrationIntegrationTest extends FrameworkIntegrationT
         $indices = [];
         foreach ($catalog->partsForUnits([FrameworkSchemaCatalog::ANALYTICS]) as $part) {
             $indices[$part->changeId] = $this->copyDeliveredPair($track, $catalog, $part->changeId);
-            if ($part->changeId === self::EVIDENCE) {
+            if ($part->changeId === self::USER_TRACES) {
                 break;
             }
         }
         $this->createOriginalAnalyticsTables();
-        $this->assertSame(count($indices) - 3, Migration::migrateUp($indices[self::PREVIOUS]));
+        $this->assertSame(count($indices) - 4, Migration::migrateUp($indices[self::PREVIOUS]));
         return $indices;
     }
 
@@ -307,12 +352,17 @@ final class AnalyticsVisitMigrationIntegrationTest extends FrameworkIntegrationT
         ], $guard);
     }
 
-    /** Verify the physical columns, keys and delete rules independently of the two installation paths. */
-    private function assertStorageContract(): void
+    /**
+     * Verify the physical columns, keys and delete rules independently of the two installation paths.
+     *
+     * @param list<string> $tables Visit tables installed at this migration level
+     */
+    private function assertStorageContract(array $tables = self::TABLES): void
     {
+        $withUserTraces = in_array('hilos_analytics_visit_user_trace', $tables, true);
         $columns = [];
         $indexes = [];
-        foreach (self::TABLES as $table) {
+        foreach ($tables as $table) {
             foreach (Database::sql("SHOW FULL COLUMNS FROM `{$table}`")->rows() as $column) {
                 $field = $column['Field'];
                 $type = preg_replace('/\A(bigint|int)\(\d+\)/', '$1', $column['Type']);
@@ -354,6 +404,7 @@ final class AnalyticsVisitMigrationIntegrationTest extends FrameworkIntegrationT
             'hilos_analytics_visit_snapshot' => [
                 'id' => $unsigned, 'browser_session_id' => $optionalUnsigned, 'from_generation' => $unsigned, 'until_generation' => $optionalUnsigned,
                 'observed_input_id' => $unsigned, 'incomplete' => $flag, 'undecided' => $flag, 'needs_liveness' => $flag, 'has_provisional' => $flag,
+                ...($withUserTraces ? ['user_trace_count' => $optionalUnsigned] : []),
             ],
             'hilos_analytics_visit_record' => [
                 'id' => $unsigned, 'snapshot_id' => $unsigned, 'visit_no' => $unsigned, 'participant_kind' => $kind, 'user_id' => $optionalUnsigned,
@@ -376,6 +427,9 @@ final class AnalyticsVisitMigrationIntegrationTest extends FrameworkIntegrationT
                 'user_id' => $optionalUnsigned, 'subject_user_id' => $optionalUnsigned, 'connection_id' => $optionalUnsigned,
                 'started_ts' => $optionalMoment, 'last_present_ts' => $optionalMoment, 'source_key' => 'varchar(160) null',
             ],
+            ...($withUserTraces ? [
+                'hilos_analytics_visit_user_trace' => ['id' => $unsigned, 'snapshot_id' => $unsigned, 'user_id' => $unsigned],
+            ] : []),
         ], $columns);
 
         $this->assertEquals([
@@ -419,6 +473,9 @@ final class AnalyticsVisitMigrationIntegrationTest extends FrameworkIntegrationT
                 'idx_ha_visit_hold_snapshot' => ['snapshot_id', 'id'],
                 'idx_ha_visit_hold_number' => ['visit_no', 'snapshot_id'],
             ],
+            ...($withUserTraces ? [
+                'hilos_analytics_visit_user_trace' => ['PRIMARY' => ['id'], 'uk_ha_visit_user_trace' => ['snapshot_id', 'user_id']],
+            ] : []),
         ], $indexes);
 
         $this->assertSame([
@@ -426,6 +483,9 @@ final class AnalyticsVisitMigrationIntegrationTest extends FrameworkIntegrationT
             ['hilos_analytics_visit_event', 'record_id', 'hilos_analytics_visit_record', 'id', 'CASCADE'],
             ['hilos_analytics_visit_hold', 'snapshot_id', 'hilos_analytics_visit_snapshot', 'id', 'CASCADE'],
             ['hilos_analytics_visit_record', 'snapshot_id', 'hilos_analytics_visit_snapshot', 'id', 'CASCADE'],
+            ...($withUserTraces ? [
+                ['hilos_analytics_visit_user_trace', 'snapshot_id', 'hilos_analytics_visit_snapshot', 'id', 'CASCADE'],
+            ] : []),
         ], array_map(array_values(...), Database::sql(
             "SELECT k.TABLE_NAME, k.COLUMN_NAME, k.REFERENCED_TABLE_NAME, k.REFERENCED_COLUMN_NAME, r.DELETE_RULE
              FROM information_schema.KEY_COLUMN_USAGE k JOIN information_schema.REFERENTIAL_CONSTRAINTS r
@@ -491,6 +551,20 @@ final class AnalyticsVisitMigrationIntegrationTest extends FrameworkIntegrationT
         Database::sql('INSERT INTO hilos_analytics_visit_anchor (id, record_id, connection_id) VALUES (71, 51, 21)');
     }
 
+    /** Two session versions with omitted visits, one still retaining a number, as stored before their people were collected. */
+    private function insertUndecidedVersions(): void
+    {
+        Database::sql(
+            'INSERT INTO hilos_analytics_visit_snapshot
+                (id, browser_session_id, from_generation, observed_input_id, incomplete, undecided, needs_liveness, has_provisional)
+             VALUES (43, 12, 1, 0, 1, 1, 0, 0), (44, 13, 1, 0, 1, 1, 0, 0)',
+        );
+        Database::sql(
+            "INSERT INTO hilos_analytics_visit_hold (id, snapshot_id, visit_no, participant_kind, connection_id, started_ts, last_present_ts)
+             VALUES (81, 43, 38, 'unknown', 22, -5000, 0)",
+        );
+    }
+
     /** Incomplete coordinates cannot stand in for the missing part of an interval or event identity. */
     private function assertIncompleteEvidenceRefused(): void
     {
@@ -511,8 +585,12 @@ final class AnalyticsVisitMigrationIntegrationTest extends FrameworkIntegrationT
         }
     }
 
-    /** Read old and populated fields through the same mounted collections, including after a real commit. */
-    private function assertEvidenceStorage(): void
+    /**
+     * Mounts the collections and runs a case in the visit writer's frame, with a second connection to the same database.
+     *
+     * @param Closure(): void $case Reads and writes under the writer's declared grant
+     */
+    private function asVisitWriter(Closure $case): void
     {
         $previous = Hilos::appClass();
         $browser = Hilos::$browser;
@@ -536,27 +614,7 @@ final class AnalyticsVisitMigrationIntegrationTest extends FrameworkIntegrationT
             );
             Database::connect(self::PEER);
 
-            $head = Hilos::$db->analyticsVisitHeads[1];
-            $anchor = Hilos::$db->analyticsVisitAnchors[71];
-            $this->assertSame([null, null, null, null], [
-                $head->restoreAttemptId, $head->restoreFreezeId, $anchor->startedTs, $anchor->lastPresentTs,
-            ]);
-            $attempt = str_repeat('af', 16);
-            $freeze = 'west/' . str_repeat('A1', 140) . '/42';
-            Database::sql(
-                'UPDATE hilos_analytics_visit_head SET restore_attempt_id = ?, restore_freeze_id = ? WHERE id = 1',
-                [$attempt, $freeze],
-                index: self::PEER,
-            );
-            Database::sql('UPDATE hilos_analytics_visit_anchor SET started_ts = -2000, last_present_ts = 0 WHERE id = 71', index: self::PEER);
-            $head = Hilos::$db->analyticsVisitHeads[1];
-            $anchor = Hilos::$db->analyticsVisitAnchors[71];
-            $this->assertSame(['abc1234567890def', $attempt, $freeze, 43], [
-                $head->masterStart, $head->restoreAttemptId, $head->restoreFreezeId, $head->nextVisitNo,
-            ]);
-            $this->assertSame([21, -2000, 0], [$anchor->connectionId, $anchor->startedTs, $anchor->lastPresentTs]);
-
-            ExecutionContext::run(new ExecutionFrame(agentId: $writer), $this->assertHeldNumbers(...));
+            ExecutionContext::run(new ExecutionFrame(agentId: $writer), $case);
         } finally {
             TruthSourceRegistry::unregisterAgent($writer);
             SourceInterestRegistry::releaseConsumer(SourceConsumer::agent($writer));
@@ -566,6 +624,32 @@ final class AnalyticsVisitMigrationIntegrationTest extends FrameworkIntegrationT
                 Hilos::resetBrowser();
             }
         }
+    }
+
+    /** Read old and populated fields through the same mounted collections, including after a real commit. */
+    private function assertEvidenceStorage(): void
+    {
+        $head = Hilos::$db->analyticsVisitHeads[1];
+        $anchor = Hilos::$db->analyticsVisitAnchors[71];
+        $this->assertSame([null, null, null, null], [
+            $head->restoreAttemptId, $head->restoreFreezeId, $anchor->startedTs, $anchor->lastPresentTs,
+        ]);
+        $attempt = str_repeat('af', 16);
+        $freeze = 'west/' . str_repeat('A1', 140) . '/42';
+        Database::sql(
+            'UPDATE hilos_analytics_visit_head SET restore_attempt_id = ?, restore_freeze_id = ? WHERE id = 1',
+            [$attempt, $freeze],
+            index: self::PEER,
+        );
+        Database::sql('UPDATE hilos_analytics_visit_anchor SET started_ts = -2000, last_present_ts = 0 WHERE id = 71', index: self::PEER);
+        $head = Hilos::$db->analyticsVisitHeads[1];
+        $anchor = Hilos::$db->analyticsVisitAnchors[71];
+        $this->assertSame(['abc1234567890def', $attempt, $freeze, 43], [
+            $head->masterStart, $head->restoreAttemptId, $head->restoreFreezeId, $head->nextVisitNo,
+        ]);
+        $this->assertSame([21, -2000, 0], [$anchor->connectionId, $anchor->startedTs, $anchor->lastPresentTs]);
+
+        $this->assertHeldNumbers();
     }
 
     /** The cursor crosses a page inside one visit number and distinguishes a point from an event. */
@@ -624,6 +708,51 @@ final class AnalyticsVisitMigrationIntegrationTest extends FrameworkIntegrationT
         $this->assertCount(500, $holds);
     }
 
+    /** A person is stored once per version and leaves with it. An unknown count differs from a proven empty set. */
+    private function assertUserTraceStorage(): void
+    {
+        $traces = Hilos::$db->analyticsVisitUserTraces;
+        Database::transaction(DatabaseNames::PRIMARY, static function () use ($traces): void {
+            $traces->actions->stage(43, 27, 9);
+            $traces->actions->stage(44);
+        });
+        $stored = 'SELECT id, snapshot_id, user_id FROM hilos_analytics_visit_user_trace ORDER BY snapshot_id, user_id';
+        $rows = Database::sql($stored, index: self::PEER)->rows();
+        $this->assertSame([[43, 9], [43, 27]], array_map(static fn (array $row): array => [(int)$row['snapshot_id'], (int)$row['user_id']], $rows));
+        $id = (int)$rows[0]['id'];
+        $this->assertSame(['id' => $id, 'snapshotId' => 43, 'userId' => 9], $traces[$id]->toArray());
+
+        try {
+            Database::transaction(DatabaseNames::PRIMARY, static fn () => $traces->actions->stage(43, 27));
+            $this->fail('A person was stored twice in one version.');
+        } catch (DuplicateEntryException) {
+            $this->assertSame($rows, Database::sql($stored, index: self::PEER)->rows());
+        }
+
+        Database::transaction(DatabaseNames::PRIMARY, static fn () => $traces->actions->stage(44, 27));
+        $neighbor = (int)Database::sql('SELECT id FROM hilos_analytics_visit_user_trace WHERE snapshot_id = 44', index: self::PEER)->field('id');
+        $this->assertSame(27, $traces[$neighbor]->userId);
+        $traces[$neighbor]->actions->delete();
+        $this->assertFalse(isset($traces[$neighbor]));
+        $this->assertSame($rows, Database::sql($stored, index: self::PEER)->rows());
+
+        $versions = Hilos::$db->analyticsVisitSnapshots;
+        $counts = static fn (): array => array_map(static fn (int $id): ?int => $versions[$id]->userTraceCount, [41, 42, 43, 44]);
+        $this->assertSame([null, null, null, null], $counts());
+        Database::sql('UPDATE hilos_analytics_visit_snapshot SET user_trace_count = IF(id = 43, 2, 0) WHERE id IN (43, 44)', index: self::PEER);
+        $this->assertSame([null, null, 2, 0], $counts());
+
+        // Keep both versions for the independent migration rollback.
+        Database::transactionStart();
+        try {
+            Database::sql('DELETE FROM hilos_analytics_visit_snapshot WHERE id = 43');
+            $this->assertCount(0, $traces);
+        } finally {
+            Database::transactionRollback();
+        }
+        $this->assertCount(2, $traces);
+    }
+
     /** Exercise the fresh ORM reads and the physical cascades on a populated version. */
     private function assertVisitStorage(): void
     {
@@ -635,7 +764,7 @@ final class AnalyticsVisitMigrationIntegrationTest extends FrameworkIntegrationT
             $db->configure();
             foreach ([
                 $db->analyticsVisitHeads, $db->analyticsVisitSnapshots, $db->analyticsVisitRecords,
-                $db->analyticsVisitEvents, $db->analyticsVisitAnchors, $db->analyticsVisitHolds,
+                $db->analyticsVisitEvents, $db->analyticsVisitAnchors, $db->analyticsVisitHolds, $db->analyticsVisitUserTraces,
             ] as $collection) {
                 $this->assertSame(Objects::LAZY_STRATEGY_KEY, $collection->getObjectCollection()->getLazyStrategy());
                 $this->assertFalse($collection->getObjectCollection()->cachesRows());

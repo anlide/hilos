@@ -10,6 +10,7 @@ use Hilos\Database\Entity\Item\AnalyticsVisitHead;
 use Hilos\Database\Entity\Item\AnalyticsVisitHold;
 use Hilos\Database\Entity\Item\AnalyticsVisitRecord;
 use Hilos\Database\Entity\Item\AnalyticsVisitSnapshot;
+use Hilos\Database\Entity\Item\AnalyticsVisitUserTrace;
 use Hilos\Database\Entity\Item\Entity;
 
 /** Source facts and calculated visits share one schema unit. */
@@ -23,6 +24,7 @@ final class AnalyticsTables
         AnalyticsVisitEvent::_table => AnalyticsVisitEvent::class,
         AnalyticsVisitAnchor::_table => AnalyticsVisitAnchor::class,
         AnalyticsVisitHold::_table => AnalyticsVisitHold::class,
+        AnalyticsVisitUserTrace::_table => AnalyticsVisitUserTrace::class,
     ];
 
     /** @return list<string> Tables in the aggregate stub's creation order */

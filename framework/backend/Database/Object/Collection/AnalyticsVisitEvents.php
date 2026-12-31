@@ -7,14 +7,17 @@ namespace Hilos\Database\Object\Collection;
 use Generator;
 use Hilos\Core\Analytics\AnalyticsSectionVisitEvent;
 use Hilos\Core\Analytics\AnalyticsVisitCount;
+use Hilos\Core\Analytics\AnalyticsVisitEventKind;
 use Hilos\Core\Analytics\AnalyticsWindowAnchor;
 use Hilos\Core\Analytics\AnalyticsWindowOrder;
+use Hilos\Core\Exception\ValidationException;
 use Hilos\Core\Table\TableAnchorDirection;
 use Hilos\Core\Table\TableConstants;
 use Hilos\Database\Context\HilosDbContext;
 use Hilos\Database\Database;
 use Hilos\Database\DatabaseException;
 use Hilos\Database\Entity\Collection\AnalyticsVisitEvents as EntityAnalyticsVisitEvents;
+use Hilos\Database\Entity\Item\AnalyticsVisitRecord as EntityAnalyticsVisitRecord;
 use Hilos\Database\Object\AnalyticsWindowSql;
 use Hilos\Database\Object\Item\AnalyticsVisitEvent as ObjectAnalyticsVisitEvent;
 use Hilos\Database\Object\Objects;
@@ -102,6 +105,41 @@ class AnalyticsVisitEvents extends Objects
         $params = [$recordId];
         $prefix = AnalyticsWindowSql::anchorClause(self::MOMENT_SQL, self::NUMBER_SQL, $order, $first, TableAnchorDirection::Before, $params);
         return $this->probeCount($prefix, $params);
+    }
+
+    /**
+     * @param int $snapshotId Persisted session version visible in the caller's publication
+     * @param string ...$actionKeys Source attempt keys in lowercase hex from one action window
+     * @return array<string, int> Proven visit number by source attempt key
+     * @throws HilosException When an attempt belongs to multiple visits or the read fails
+     */
+    public function visitNumbers(int $snapshotId, string ...$actionKeys): array
+    {
+        if ($actionKeys === []) {
+            return [];
+        }
+
+        $binding = $this->getDatabase() ?? throw new DatabaseException(self::DATABASE_REQUIRED);
+        $events = $binding->getSqlTableName($this->getTableName());
+        $records = EntityAnalyticsVisitRecord::getSqlTableName();
+        $keys = implode(', ', array_fill(0, count($actionKeys), '?'));
+        $rows = Database::sql(
+            "SELECT DISTINCT e.`action_key`, r.`visit_no` FROM {$events} e
+             JOIN {$records} r ON r.`id` = e.`record_id`
+             WHERE r.`snapshot_id` = ? AND e.`kind` = ? AND e.`action_key` IN ({$keys})",
+            [$snapshotId, AnalyticsVisitEventKind::Action->value, ...$actionKeys],
+            index: $binding->connectionIndex,
+        )->rows();
+
+        $numbers = [];
+        foreach ($rows as $row) {
+            $key = $row['action_key'];
+            if (isset($numbers[$key])) {
+                throw new ValidationException('Multiple visits for one action in the selected session version.');
+            }
+            $numbers[$key] = (int)$row['visit_no'];
+        }
+        return $numbers;
     }
 
     /**

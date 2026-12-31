@@ -5,16 +5,15 @@ declare(strict_types=1);
 namespace Hilos\Core\Analytics;
 
 use Closure;
+use Generator;
 use Hilos\Core\Exception\InvalidArgumentException;
 use Hilos\Database\Database;
 use Hilos\Database\DatabaseConnectionDefaults;
 use Hilos\Database\DatabaseException;
 
 /**
- * Bounded reads of the visit inputs of one resolved browser session.
- *
- * Each stream has its own cursor. The caller assembles a consistent snapshot of
- * all three streams and the connection evidence before calculation.
+ * Read each session's timeline inputs and the group's participant traces in bounded portions.
+ * The caller keeps the same primary snapshot open through the last portion.
  */
 final class AnalyticsVisitFactReader
 {
@@ -128,6 +127,48 @@ final class AnalyticsVisitFactReader
             $row['page_name'],
             (bool)$row['is_connection_opening_proven'],
         ));
+    }
+
+    /**
+     * Include person events outside the timeline and attempts without a proven visit.
+     * The session key repeats for each distinct actor in that session.
+     *
+     * @param list<int> $sessionIds Distinct resolved browser session ids in ascending order
+     * @return Generator<int, int> Browser session id to actor id in ascending pair order
+     * @throws DatabaseException When a page cannot be read
+     */
+    public function participantPairs(array $sessionIds): Generator
+    {
+        foreach (array_chunk($sessionIds, self::MAX_PAGE_ROWS) as $batch) {
+            $keys = implode(', ', array_fill(0, count($batch), '?'));
+            $afterSessionId = 0;
+            $afterUserId = 0;
+            do {
+                $rows = Database::sql(
+                    "SELECT p.browser_session_id, p.user_id FROM hilos_analytics_person_event p
+                     WHERE p.browser_session_id IN ({$keys}) AND p.user_id BETWEEN 1 AND ?
+                       AND (p.browser_session_id, p.user_id) > (?, ?)
+                     UNION
+                     SELECT c.browser_session_id, e.user_id FROM hilos_analytics_ws_connection c
+                     JOIN hilos_analytics_user_action a ON a.ws_connection_id = c.id
+                     JOIN hilos_analytics_user_action_actor e ON e.action_key = a.action_key
+                     WHERE c.browser_session_id IN ({$keys}) AND e.actor_kind IN (?, ?) AND e.user_id BETWEEN 1 AND ?
+                       AND (c.browser_session_id, e.user_id) > (?, ?)
+                     ORDER BY browser_session_id, user_id LIMIT " . self::MAX_PAGE_ROWS,
+                    [
+                        ...$batch, AnalyticsVisitPerson::MAX_SAFE_USER_ID, $afterSessionId, $afterUserId,
+                        ...$batch, AnalyticsActionActorKind::Account->value, AnalyticsActionActorKind::Takeover->value,
+                        AnalyticsVisitPerson::MAX_SAFE_USER_ID, $afterSessionId, $afterUserId,
+                    ],
+                    index: DatabaseConnectionDefaults::PRIMARY_INDEX,
+                )->rows();
+                foreach ($rows as $row) {
+                    $afterSessionId = (int)$row['browser_session_id'];
+                    $afterUserId = (int)$row['user_id'];
+                    yield $afterSessionId => $afterUserId;
+                }
+            } while (count($rows) === self::MAX_PAGE_ROWS);
+        }
     }
 
     /**

@@ -119,6 +119,17 @@ class AnalyticsVisitSnapshots extends DbCollection
     }
 
     /**
+     * @param int $generation Accepted publication in the current snapshot
+     * @param int $afterSnapshotId Last version id of the preceding page, zero to start
+     * @return array<int, ?int> Expected actor counts by visible undecided version id in ascending order, null for an uncollected set
+     * @throws HilosException When the selection fails
+     */
+    public function undecidedTraceCountPage(int $generation, int $afterSnapshotId): array
+    {
+        return $this->objectCollection->undecidedTraceCountPage($generation, $afterSnapshotId);
+    }
+
+    /**
      * @param int $generation Selected generation
      * @param int $afterSessionId Last browser session of the preceding page, zero to start
      * @param bool $all Include all sessions on a full rebuild

@@ -21,6 +21,7 @@ use Hilos\HilosException;
  * @property-read bool $undecided
  * @property-read bool $needsLiveness
  * @property-read bool $hasProvisional
+ * @property-read ?int $userTraceCount
  */
 class AnalyticsVisitSnapshot extends DbItem
 {
@@ -41,6 +42,7 @@ class AnalyticsVisitSnapshot extends DbItem
             ObjectAnalyticsVisitSnapshot::undecided => $this->_object->undecided,
             ObjectAnalyticsVisitSnapshot::needsLiveness => $this->_object->needsLiveness,
             ObjectAnalyticsVisitSnapshot::hasProvisional => $this->_object->hasProvisional,
+            ObjectAnalyticsVisitSnapshot::userTraceCount => $this->_object->userTraceCount,
             default => parent::__get($name),
         };
     }

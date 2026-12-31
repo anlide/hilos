@@ -23,6 +23,8 @@ class AnalyticsVisitSnapshotsActions extends DbActions
     use InsertsVisitRows;
 
     /**
+     * Store the expected trace count with each undecided version. The publisher stages its children in the same transaction.
+     *
      * @param int $generation Generation under construction
      * @param AnalyticsVisitBuildResult $group One calculated replacement
      * @return array<int, int> Version ids by surviving browser session
@@ -69,6 +71,7 @@ class AnalyticsVisitSnapshotsActions extends DbActions
             $version->observedInputId = $group->observedInputId;
             $version->incomplete = $history->incomplete;
             $version->undecided = $history->undecided;
+            $version->userTraceCount = $history->userTraceCount();
             $version->needsLiveness = $history->needsLiveness;
             $version->hasProvisional = $history->hasProvisional;
             yield $version;

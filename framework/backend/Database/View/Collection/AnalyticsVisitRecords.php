@@ -6,6 +6,7 @@ namespace Hilos\Database\View\Collection;
 
 use Generator;
 use Hilos\Core\Analytics\AnalyticsVisitCount;
+use Hilos\Core\Analytics\AnalyticsVisitPerson;
 use Hilos\Core\Analytics\AnalyticsWindowAnchor;
 use Hilos\Core\Analytics\AnalyticsWindowOrder;
 use Hilos\Core\Exception\InvalidArgumentException;
@@ -136,6 +137,141 @@ class AnalyticsVisitRecords extends DbCollection
         AnalyticsWindowAnchor $first,
     ): int {
         return $this->objectCollection->periodRowsBefore($generation, $startTs, $asOfTs, $coveredThroughTs, $order, $first);
+    }
+
+    /**
+     * @param int $generation Accepted publication in the current snapshot
+     * @param int $userId Confirmed actor of the visits
+     * @return AnalyticsVisitCount Bounded count of the actor's proven visits over all time
+     * @throws HilosException When the selection or binding fails
+     */
+    public function personVisitCount(int $generation, int $userId): AnalyticsVisitCount
+    {
+        return $this->objectCollection->personVisitCount($generation, $userId);
+    }
+
+    /**
+     * @param int $generation Accepted publication in the current snapshot
+     * @param int $userId Confirmed actor of the visits
+     * @param AnalyticsWindowOrder $order Canonical order
+     * @param ?AnalyticsWindowAnchor $anchor Strict boundary, or null for an edge
+     * @param TableAnchorDirection $direction Side of the boundary to read
+     * @param int $take Validated maximum number of rows
+     * @param int $skip Bounded offset from the requested edge for an exact page
+     * @return Generator<int, AnalyticsVisitRecord> Visits in canonical order, keyed by their possibly repeated session ids
+     * @throws HilosException When the selection, binding or row mapping fails
+     * @throws LogicException When the View is misconfigured
+     * @throws InvalidArgumentException When an Object cannot be represented by the View
+     */
+    public function personVisitWindow(
+        int $generation,
+        int $userId,
+        AnalyticsWindowOrder $order,
+        ?AnalyticsWindowAnchor $anchor,
+        TableAnchorDirection $direction,
+        int $take,
+        int $skip,
+    ): Generator {
+        foreach ($this->objectCollection->personVisitWindow(
+            $generation, $userId, $order, $anchor, $direction, $take, $skip,
+        ) as $sessionId => $object) {
+            yield $sessionId => $this->createDbItem($object);
+        }
+    }
+
+    /**
+     * @param int $generation Accepted publication in the current snapshot
+     * @param int $userId Confirmed actor of the visits
+     * @param AnalyticsWindowOrder $order Canonical order
+     * @param AnalyticsWindowAnchor $first First visit of the window in that order
+     * @return int Proven matches before the first visit, probed through the ceiling plus one
+     * @throws HilosException When the selection, anchor or binding fails
+     */
+    public function personVisitRowsBefore(int $generation, int $userId, AnalyticsWindowOrder $order, AnalyticsWindowAnchor $first): int
+    {
+        return $this->objectCollection->personVisitRowsBefore($generation, $userId, $order, $first);
+    }
+
+    /**
+     * @param int $generation Accepted publication in the current snapshot
+     * @param ?int $startTs Inclusive calendar start, null for all time
+     * @param int $asOfTs Inclusive request cutoff
+     * @param ?int $coveredThroughTs Published time coverage
+     * @param ?non-empty-list<int> $userIds Restrict the count to one batch of affected people, or count everyone
+     * @return int Proven people, probed through the ceiling plus one
+     * @throws HilosException When the selection or binding fails
+     */
+    public function periodPeopleCount(
+        int $generation,
+        ?int $startTs,
+        int $asOfTs,
+        ?int $coveredThroughTs,
+        ?array $userIds = null,
+    ): int {
+        return $this->objectCollection->periodPeopleCount($generation, $startTs, $asOfTs, $coveredThroughTs, $userIds);
+    }
+
+    /**
+     * @param int $generation Accepted publication in the current snapshot
+     * @param int $startTs Inclusive calendar start
+     * @param int $asOfTs Inclusive request cutoff
+     * @param ?int $coveredThroughTs Published time coverage
+     * @return array<int, true> Actors with a record that could intersect the period
+     * @throws HilosException When the selection or binding fails
+     */
+    public function ambiguousPeriodPeople(int $generation, int $startTs, int $asOfTs, ?int $coveredThroughTs): array
+    {
+        return $this->objectCollection->ambiguousPeriodPeople($generation, $startTs, $asOfTs, $coveredThroughTs);
+    }
+
+    /**
+     * @param int $generation Accepted publication in the current snapshot
+     * @param ?int $startTs Inclusive calendar start, null for all time
+     * @param int $asOfTs Inclusive request cutoff
+     * @param ?int $coveredThroughTs Published time coverage
+     * @param AnalyticsWindowOrder $order Canonical order
+     * @param ?AnalyticsWindowAnchor $anchor Strict boundary, or null for an edge
+     * @param TableAnchorDirection $direction Side of the boundary to read
+     * @param int $take Validated maximum number of rows
+     * @param int $skip Bounded offset from the requested edge for an exact page
+     * @return Generator<int, AnalyticsVisitPerson> People and their proven visit counts in canonical order
+     * @throws HilosException When the selection, anchor or binding fails
+     */
+    public function periodPeopleWindow(
+        int $generation,
+        ?int $startTs,
+        int $asOfTs,
+        ?int $coveredThroughTs,
+        AnalyticsWindowOrder $order,
+        ?AnalyticsWindowAnchor $anchor,
+        TableAnchorDirection $direction,
+        int $take,
+        int $skip,
+    ): Generator {
+        yield from $this->objectCollection->periodPeopleWindow(
+            $generation, $startTs, $asOfTs, $coveredThroughTs, $order, $anchor, $direction, $take, $skip,
+        );
+    }
+
+    /**
+     * @param int $generation Accepted publication in the current snapshot
+     * @param ?int $startTs Inclusive calendar start, null for all time
+     * @param int $asOfTs Inclusive request cutoff
+     * @param ?int $coveredThroughTs Published time coverage
+     * @param AnalyticsWindowOrder $order Canonical order
+     * @param AnalyticsWindowAnchor $first First person of the window in that order
+     * @return int Proven people before the first row, probed through the ceiling plus one
+     * @throws HilosException When the selection, anchor or binding fails
+     */
+    public function periodPeopleRowsBefore(
+        int $generation,
+        ?int $startTs,
+        int $asOfTs,
+        ?int $coveredThroughTs,
+        AnalyticsWindowOrder $order,
+        AnalyticsWindowAnchor $first,
+    ): int {
+        return $this->objectCollection->periodPeopleRowsBefore($generation, $startTs, $asOfTs, $coveredThroughTs, $order, $first);
     }
 
     /**

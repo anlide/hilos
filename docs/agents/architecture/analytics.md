@@ -22,7 +22,7 @@ The [journal ceiling and write failures](#the-ceiling-and-the-account-of-losses)
 
 The admin section reads the source tables with raw SQL. The cluster writer
 uses raw SQL for the facts and their visit input marks. The same schema unit
-contains six ORM collections for the [calculated result](#visit-storage).
+contains the ORM collections of the [calculated result](#visit-storage).
 The [visits agent](#visit-writer-handover) claims those collections separately.
 After admission it runs the [publisher](#publishing-a-generation) in its own
 worker. The [builder](#reading-visit-inputs) calculates one group at a time.
@@ -419,7 +419,8 @@ Keep stored IP addresses off the analytics screen
 
 - **Account deletion** removes the person's access log. Analytics retains
   the numeric user id, events and addresses. The erasure catalog classifies
-  visit snapshots, records, events, anchors and holds as retained traces.
+  visit snapshots, records, events, anchors, holds and user traces as
+  retained traces.
 - **[Personal export](data-export.md#building-and-restarting)** with analytics
   enabled selects `person_event` rows by the authenticated actor's `user_id`,
   including accounts merged into the requester even indirectly. A shared
@@ -452,7 +453,7 @@ Keep stored IP addresses off the analytics screen
   personal and are kept as they are. So are the node, the launch key and the
   moments of a connection: a restored connection still finds the end of its launch.
   Restore empties the visit input table, including its guard, and removes all
-  snapshots, records, events, anchors and holds. The first new [input mark](#visit-input-marks)
+  snapshots, records, events, anchors, holds and user traces. The first new [input mark](#visit-input-marks)
   or the next publication check restores the guard. Restore keeps the visit
   head, including the next visit number. The head alone cannot establish that
   a generation survived. After the purge the reader returns `unavailable`
@@ -1032,9 +1033,10 @@ together on the primary database. The migration seeds just one row,
 references to journal files, browser sessions and launch ends. These source
 references and the account ids in the result have no foreign keys.
 
-With `HilosFeature::ANALYTICS`, `Hilos::$db` mounts six collections by
-primary key. Each bounded read returns fresh rows. A previously returned
-item retains its snapshot.
+With `HilosFeature::ANALYTICS`, `Hilos::$db` mounts a collection for each
+Entity in `AnalyticsTables::VISIT_ENTITIES`, read by primary key. Each
+bounded read returns fresh rows. A previously returned item retains its
+snapshot.
 
 | Collection | Stored data |
 |---|---|
@@ -1044,14 +1046,29 @@ item retains its snapshot.
 | `analyticsVisitEvents` | Source coordinates and position within a visit, preserving order at equal timestamps. |
 | `analyticsVisitAnchors` | One row per visit record and contributing connection, including connections with no event. Each new row stores the connection's first and last proven milliseconds within that visit. |
 | `analyticsVisitHolds` | One witness per row for a visit number and its participant in a snapshot. A witness is a connection interval or an action, view or boundary occurrence key. |
+| `analyticsVisitUserTraces` | One row per person in an undecided version, with the account number alone. The number outlives the account. |
 
 The evidence migration leaves both restore ids and both anchor bounds null
 on existing rows. New anchors keep the [clipped interval](#presence-in-one-browser-session)
 in signed Unix milliseconds. Zero denotes the epoch. Equal bounds record
 a single instant.
 
-Deleting a snapshot cascades to its holds and records and from each record
-to its events and anchors. The unique session and generation pair allows multiple
+`user_trace_count` on a snapshot states how many people its user traces
+name. It has a meaning only for an undecided version of a browser session.
+Null means the people were never collected, zero that there are proven to
+be none. A decided version and the generation marker keep null and need no
+rows. The user trace migration leaves the count null on existing rows and
+the new table empty, without guessing who took part in an older version.
+Its rollback drops that table and then the column. A unique pair of version
+and person refuses a second row for the same person. The publisher stores
+the actors and their count with each new undecided version. A published
+set stays fixed until its version retires. The next [incremental pass](#reading-visit-inputs)
+selects an older undecided version with a null count even without new input.
+The publisher recalculates its group from current facts and publishes a
+replacement. The previous version keeps its null count.
+
+Deleting a snapshot cascades to its holds, user traces and records and from
+each record to its events and anchors. The unique session and generation pair allows multiple
 null session ids. The publisher checks for an existing marker while it
 holds the head lock. A lookup refuses duplicate markers.
 
@@ -1189,7 +1206,16 @@ presence from the separate connection evidence.
 above the guard, or zero. Pass null for a full rebuild including sessions
 up to the captured upper id, even those with no marks. An incremental walk
 starts after the accepted mark. The walk expands a launch by connection id
-and includes published versions due for a liveness or coverage check.
+and scans session versions visible at the published generation in browser
+session order. On an incremental pass, include a version when any of these
+conditions holds.
+
+- A change in connection liveness can affect the history.
+- Time coverage advanced and the version has a provisional end.
+- The version is undecided and its `user_trace_count` is null. A count of
+  zero leaves the version subject only to the first two checks.
+
+The generation marker has no browser session and never enters the scan.
 Candidates can repeat across pages. A move links both sessions for one
 replacement. A merge chain contributes its former ids and one survivor.
 
@@ -1202,6 +1228,28 @@ cutoff and numbers held in common. Repeat from newly reached sessions,
 including absorbed ids. Both ends of a hold link must be session versions
 visible at the published generation. This keeps the sides of an accepted
 move together while they still share a held number.
+
+In that same PRIMARY snapshot, exhaust `AnalyticsVisitFactReader::participantPairs()`
+for the group's surviving sessions. It reads distinct `(browser_session_id, user_id)`
+pairs in ascending order, at most 500 per page. Resume after the last pair,
+even when the next actor belongs to the same session.
+
+- Take the actor from every `person_event`, including `page_open` events
+  outside the identity boundaries.
+- Follow each session's connections to `user_action` by `ws_connection_id`
+  and then to `user_action_actor` by `action_key`. Take the actor for
+  `account` and `takeover`. Guests and conflicts contribute no actor.
+- In both sources use `user_id` from 1 through `AnalyticsVisitPerson::MAX_SAFE_USER_ID`.
+  A takeover target in `subject_user_id` contributes no evidence of acting.
+
+Keep the lists separate until visit matching finishes after the snapshot
+closes. An undecided `AnalyticsVisitHistory` carries its session's sorted
+`userIds` even when no visit is definite. The list is empty when there
+is no proven actor or the history is decided. The [publisher](#visit-storage)
+uses `undecided` to distinguish a collected empty set from a history that
+needs no set. The [people reads](#reading-a-publication) use the stored set.
+A late page opening or a conflict that removes the sole proof of an actor
+changes those answers only when the replacement version is published.
 
 The observed mark can exceed the pass cutoff. Neither proves time coverage.
 The publisher checks for later moves and merges under the input guard.
@@ -1461,13 +1509,18 @@ Call `step()` again on `More` or `Published`. Start another pass on
 1. Before calculating, remove versions newer than the published generation
    and reopen versions closed by an abandoned build. Take up to 500 rows
    per cleanup transaction, removing events and anchors before records
-   and holds before snapshots. Leave the generation and number counters
-   advanced.
+   and then holds and user traces before snapshots. Each child goes through
+   its own removal action and counts against the same budget as its parent.
+   After an interruption select the remaining rows again. Leave the
+   generation and number counters advanced.
 2. Calculate one connected group outside the write transaction. Inside it,
    check the previous version ids, reserve the required numbers from
-   `next_visit_no`, store the histories with their holds and close the previous versions
-   at the build generation. The collection actions insert up to 500 rows
-   per statement. A surviving session gets a version even with zero visits.
+   `next_visit_no`, store the histories with their holds and user traces
+   and close the previous versions at the build generation. For each
+   undecided session, bind its actors to the new snapshot id and count
+   the stored rows for that id. A mismatch with the calculated count
+   rolls back the group. The collection actions insert up to 500 rows per
+   statement. A surviving session gets a version even with zero visits.
    An absorbed session gets no replacement or redirect. The new versions
    identify a group already processed on an earlier page.
 3. Exhaust the candidate pages, including empty launch pages. Check the
@@ -1478,16 +1531,31 @@ Call `step()` again on `More` or `Published`. Start another pass on
    and merges beyond the cutoff with a current read. Either requires a
    fresh pass covering both sides. Other new input waits for the next pass.
 4. Commit the new marker, closure of the previous marker, generation,
-   attempt, cutoff, coverage and phase `ready` together. A liveness check
-   alone with identical histories keeps the publication unchanged. This
+   attempt, cutoff, coverage and phase `ready` together. With a usable
+   marker, unchanged input cutoff and unchanged coverage, the publisher
+   keeps the publication if all recalculated histories match. This
    requires the same visit numbers, record fields, events, both bounds
    of every connection anchor and the complete set of held witnesses.
-   A request for a fresh number always changes
-   the history. After a lost switch reply, verify the head and marker
+   For an undecided version the stored count and the entire ordered list
+   of actor ids must also match. A missing count differs from zero and
+   replacing one actor changes the history even at the same count.
+   A request for a fresh number always changes the history.
+   After a lost switch reply, verify the head and marker
    together in a fresh primary snapshot. A failed build can leave a prior
-   whole publication on the same basis. Retire closed versions in bounded
-   steps after the switch, preserving the versions visible at the published
-   generation.
+   whole publication on the same basis. After the switch, remove versions
+   closed at or before the published generation under the same 500-row
+   budget and in the same child-first order. Versions still visible at
+   that generation keep their entire sets.
+
+On the first pass after the user trace migration, an undecided version
+can have the same visits and still need a new version, even when the
+calculation finds zero actors. The [three reads that need actor sets](#reading-a-publication)
+remain unavailable while any such version is visible. If the pass stops
+before the marker switches, the next pass discards the staged replacements,
+reopens the previous versions and selects the missing sets again. Once
+the marker switches, these reads can use the complete sets immediately,
+even before cleanup. Later ordinary builds leave that answer available
+under the usual publication and transfer checks.
 
 On the first eligible tick after [admission](#visit-writer-handover), the
 agent starts a pass with the default rule and reconnect window and null
@@ -1513,7 +1581,8 @@ a changed failure once. A write refusal ends this instance's work permanently.
 - A ready card lookup for a retired or unknown number returns no visit and
   supplies no successor number.
 - Recompute each proven action's link from its own evidence against the
-  corrected visits (not in the code yet — HIL-2750).
+  corrected visits. The browser-session actions table will expose the number
+  returned by the reader (not in the code yet — HIL-2758).
 - Return 404 for a retired or unknown visit number once ready, without
   redirecting or treating a pending calculation as a missing visit
   (not in the code yet — HIL-2753).
@@ -1551,6 +1620,27 @@ above P. Unchanged histories can span several publications.
 - Check `incomplete` for gaps in evidence. If any selected version is
   `undecided`, the proven visits remain readable and `visitCount` is null.
   A ready, decided result with no visits has count zero.
+- The people window, one person's visits and the history check also require
+  complete actor sets. In the same PRIMARY snapshot, page through the ids
+  and `user_trace_count` values of all undecided session versions visible
+  at P, including versions retained from earlier generations. For each
+  batch, read `analyticsVisitUserTraces` in pages ordered by
+  `(snapshot_id, user_id)`, resuming after the last pair. Check each
+  version's row count before combining its actors with the others.
+  Zero with no rows is complete. Decided versions and the marker need no set.
+- A null count, a missing row or an extra row in any such version makes
+  these three reads `unavailable`. Return no rows, totals or position
+  and leave `hasVisits` null even for a person with a proven visit.
+  This check leaves the marker, ordinary visit reads and action links
+  usable under their existing rules.
+- When reading people, an unproven intersection affects only that visit's
+  actor. A version that omits disputed visits can affect any period because
+  the omitted intervals are unknown. Only actors in that version's
+  [published set](#reading-visit-inputs) are affected by those omissions.
+  Use the same set for all four periods.
+- An all-time window for one actor keeps proven visits and withholds its
+  total and position when that actor has a trace in an undecided version.
+  An uncertain end alone leaves all-time membership known.
 - Hold witnesses stay in storage. They supply no reader rows, links,
   totals or personal export data.
 
@@ -1643,12 +1733,6 @@ The Visits page opens on Today (not in the code yet — HIL-2754).
   from an anchor. An exact page past the end returns an empty window at the end.
   Each request reads the current accepted publication.
 - Display overflow as `500+` on the Visits page (not in the code yet — HIL-2754).
-- Include a person in People only if they have at least one own visit that
-  intersects the selected period; count only their own visits in that period
-  and take their last activity from those visits, excluding guests and leaving
-  `Last signed in` on the session (not in the code yet — HIL-2750).
-- On the person's page read only that actor's visits for **all time**, even
-  when opened from a filtered list (not in the code yet — HIL-2750).
 - Apply admin section access rules and refuse outsiders (not in the code yet — HIL-2753).
 - For an authorized reader, show an empty history for an existing person
   without visits, keep a deleted person with history under their number and
@@ -1668,6 +1752,79 @@ The Visits page opens on Today (not in the code yet — HIL-2754).
 | Person's history | That person's visits | Only permitted visit and session numbers with their links and the table total (not in the code yet — HIL-2757) |
 | Session actions | Link each action only to its proven visit | Keep that link where proven, hiding time, page and action name (not in the code yet — HIL-2758) |
 
+### Reading people by visit period
+
+`AnalyticsSectionReader::personVisitPeriodSnapshot()` reads people, their
+window position and all four people totals in the same PRIMARY snapshot of the
+accepted publication. It shares the visit list's cutoff and period membership
+rule. Before the calendar context arrives, it returns an empty answer without a
+database read. A waiting, unavailable or failed publication returns its state
+with no rows, totals or position.
+
+Each person with at least one proven visit in the period contributes one row
+under their account number. Takeover visits belong to the administrator. The
+row's uncapped visit count and last proven presence come from the person's own
+matching visits. Browser-session summaries retain their last sign-in.
+
+If a dispute affects a person, their existing row keeps its last proven
+presence and carries an unknown visit count. An affected person without a
+proven visit in the period has no row. Only in that case is the period's people
+total unknown, since the dispute could add a person. Each of the four totals
+makes that decision independently.
+
+The initial order is descending last presence and account number. The reverse
+turns both keys, and number order uses the account number alone. Windows default
+to 25 rows and return at most 50. The people total is exact through 500 and
+capped above it. Anchors remain usable with an unknown or capped total. Numbered
+pages and positions require an exact total. The People table will display these
+rows with account labels and history links (not in the code yet — HIL-2756).
+
+### Reading one person's visit history
+
+`AnalyticsSectionReader::personVisitSnapshot()` reads proven visits by actor
+for all time. It shares the visit list's fields, browser label batch, order,
+anchors, window limits and count ceiling. The window uses the visits'
+recorded actor numbers, including an administrator acting in a takeover.
+Visits recorded under a merged account number stay under that number. The
+person table uses this all-time window even when opened from a filtered list
+(not in the code yet — HIL-2757).
+
+`AnalyticsSectionReader::personVisitHistory()` answers whether the actor
+has a proven visit. It checks [actor set completeness](#reading-a-publication)
+before returning true for a proven visit. On a ready publication
+with no proven visit, it returns null if the actor has a trace in an
+undecided history and false otherwise. A waiting, unavailable or failed
+publication also returns null. Both reads check the accepted marker and
+pending transfers in the same PRIMARY snapshot as the evidence. Account
+visibility and the page's missing-person response are handled by the person
+page (not in the code yet — HIL-2753).
+
+### Reading the visits of a session's actions
+
+`AnalyticsSectionReader::actionVisitSnapshot()` reads a browser session's
+loaded actions and their bounded count using the same rows and order as
+the existing actions reader. The default order is ascending source moment
+and row number, and number order uses the row number alone. Windows default
+to 25 rows and return at most 50. The total is exact through 500 and capped
+above it. Numbered pages and positions require an exact total. Anchored
+windows remain available above the ceiling.
+
+The publication reader checks the accepted marker and pending transfers
+for this session in the same PRIMARY snapshot as the action window and count.
+A pending transfer elsewhere leaves this session's numbers readable.
+A waiting, unavailable or failed publication, or an absent session version,
+leaves every visit number null. The publication state accompanies the
+actions in every case.
+
+A single lookup matches the window's stored attempt keys to action events
+in the session version visible at the accepted generation. More than one
+visit for the same key is a data error. A recorded refusal can have a proven
+visit. An action stays in the window with a null number when its key or
+proven placement is absent, including disputed boundaries and missing or
+conflicting actor evidence. The last sign-in never supplies that proof.
+The raw attempt keys remain internal. The actions table will consume
+these numbers (not in the code yet — HIL-2758).
+
 ### Links in the examples
 
 The examples use the following shorthand for addresses and proposed admin links.
@@ -1676,13 +1833,15 @@ The examples use the following shorthand for addresses and proposed admin links.
   by the card lookup and the internal visit list. The visit page and its
   navigation use these addresses
   (not in the code yet — HIL-2753, HIL-2759).
-- **P** opens the confirmed actor's history, giving **VS** for a guest and
-  **VSP** for a person (not in the code yet — HIL-2750).
-- **VSP** during a takeover leads to the administrator's history, with the
-  target labelled separately and no history link to the target
-  (not in the code yet — HIL-2750).
-- **S only** means the action stays in the session with no visit or person
-  link for lack of proof (not in the code yet — HIL-2758).
+- **P** identifies the confirmed actor's history, giving **VS** for a guest
+  and **VSP** for a person. The visit screens link to that history
+  (not in the code yet — HIL-2759, HIL-2760).
+- A takeover record supplies the administrator's history number and a separate
+  target number. **VSP** links to the administrator and names the target
+  separately (not in the code yet — HIL-2759, HIL-2760).
+- **S only** means the internal action window keeps the session row with no
+  visit number for lack of proof. The actions table will expose that choice
+  (not in the code yet — HIL-2758).
 
 | View | Navigation subject to the table permissions above |
 |---|---|
@@ -1698,9 +1857,8 @@ The examples use the following shorthand for addresses and proposed admin links.
 
 Each case uses one logical browser session. Times omit zero seconds and
 milliseconds. Letters apply to each visit in the row unless stated otherwise.
-They describe addresses in the published history. Person history links still
-depend on HIL-2750. Guest examples assume evidence that establishes the guest
-participant.
+They describe addresses in the published history. Guest examples assume
+evidence that establishes the guest participant.
 
 **Two tabs and the last disconnect**
 
@@ -1745,7 +1903,7 @@ visit one-to-one.
   guest visit with evidence of a guest actor, even if the successful attempt and
   result share a millisecond.
 - Ivan's history in that row has only 09:05–09:10 and Maria's only
-  09:11–09:20 (not in the code yet — HIL-2750).
+  09:11–09:20.
 - In view mode the Visits row for 10:05–10:08 exposes **VS** only, hiding
   both the administrator and Maria (not in the code yet — HIL-2754).
 
@@ -1796,7 +1954,8 @@ are illustrative and imply no sequence.
 | A late tab spans 09:59–10:01, leaving a 1 ms gap | 1 visit by Ivan, #44 09:00–10:10 **VSP** |
 
 - Proven actions at 09:30 and 10:05 both link to #41 initially, then to #42
-  and #43 respectively, then both to #44 (not in the code yet — HIL-2750).
+  and #43 respectively, then both to #44 in the internal action window.
+  The browser-session screen will show these links (not in the code yet — HIL-2763).
 - Once the split is ready, #41 gives 404, and after the merge #41, #42
   and #43 all give 404 (not in the code yet — HIL-2753).
 - With the bridging tab loaded first, a file replay, a crash before
@@ -2347,10 +2506,20 @@ table-total ceiling. Counts for session summaries cover only connections
 already attached to the selected sessions. These bounds apply to detail reads
 and the People list, not the three overview aggregates.
 
+The internal [people-by-visit read](#reading-people-by-visit-period) groups
+published visit records by actor through the mounted analytics collections.
+The [person's visit window and history check](#reading-one-persons-visit-history)
+use the same records for one actor across all time. The internal
+[session action window](#reading-the-visits-of-a-sessions-actions) uses the
+existing action rows and adds proven visit numbers through the mounted visit
+events collection. Current screens still use the existing browser-session
+reads.
+
 `AnalyticsSectionReader::overviewSnapshot()` counts raw browser sessions with
-one parameterized `SELECT` from `hilos_analytics_browser_session`. The five
-[visit collections](#visit-storage) mounted in `HilosDbContext` under
-`ANALYTICS` hold a separate publication of calculated visits.
+one parameterized `SELECT` from `hilos_analytics_browser_session`. The
+[visit collections](#visit-storage) for `AnalyticsTables::VISIT_ENTITIES`,
+mounted in `HilosDbContext` under `ANALYTICS`, hold a separate publication of
+calculated visits.
 Each count includes a session whose closed `[first_seen_ts, last_seen_ts]` interval
 intersects the corresponding closed `[periodStart, asOfTs]` interval; touching
 either boundary counts. A session contributes once per period, guests and signed

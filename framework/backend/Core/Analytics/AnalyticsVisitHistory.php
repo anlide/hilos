@@ -15,6 +15,7 @@ final readonly class AnalyticsVisitHistory
      * @param bool $hasProvisional Whether coverage can settle an end
      * @param list<AnalyticsVisitPlan> $visits Definite visits in timeline order
      * @param array<string, AnalyticsVisitHoldPlan> $holds Internal evidence by complete witness key
+     * @param list<int> $userIds Distinct proven actor ids in ascending order for an undecided history, empty for a decided one
      */
     public function __construct(
         public int $browserSessionId,
@@ -24,6 +25,13 @@ final readonly class AnalyticsVisitHistory
         public bool $hasProvisional,
         public array $visits,
         public array $holds,
+        public array $userIds,
     ) {
+    }
+
+    /** @return ?int Number of proven actors to publish, including zero, or null for a decided history */
+    public function userTraceCount(): ?int
+    {
+        return $this->undecided ? count($this->userIds) : null;
     }
 }

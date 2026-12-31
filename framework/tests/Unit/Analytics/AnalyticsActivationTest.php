@@ -113,11 +113,11 @@ final class AnalyticsActivationTest extends TestCase
             HilosDbContext::analyticsVisitEvents,
             HilosDbContext::analyticsVisitAnchors,
             HilosDbContext::analyticsVisitHolds,
+            HilosDbContext::analyticsVisitUserTraces,
         ], array_keys(AnalyticsVisitsAgent::OWNS_DB));
-        self::assertSame(
-            [TruthSourceOperation::Add, TruthSourceOperation::Remove],
-            AnalyticsVisitsAgent::OWNS_DB[HilosDbContext::analyticsVisitHolds],
-        );
+        foreach ([HilosDbContext::analyticsVisitHolds, HilosDbContext::analyticsVisitUserTraces] as $key) {
+            self::assertSame([TruthSourceOperation::Add, TruthSourceOperation::Remove], AnalyticsVisitsAgent::OWNS_DB[$key]);
+        }
         foreach (array_keys(AnalyticsVisitsAgent::OWNS_DB) as $key) {
             self::assertNotContains($key, $mounted);
         }

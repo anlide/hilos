@@ -5,7 +5,9 @@ declare(strict_types=1);
 namespace Hilos\Database\Object\Collection;
 
 use Generator;
+use Hilos\Core\Analytics\AnalyticsActionActorKind;
 use Hilos\Core\Analytics\AnalyticsVisitCount;
+use Hilos\Core\Analytics\AnalyticsVisitPerson;
 use Hilos\Core\Analytics\AnalyticsWindowAnchor;
 use Hilos\Core\Analytics\AnalyticsWindowOrder;
 use Hilos\Core\Exception\InvalidArgumentException;
@@ -43,6 +45,9 @@ class AnalyticsVisitRecords extends Objects
 
     private const string MOMENT_SQL = 'r.last_present_ts';
     private const string NUMBER_SQL = 'r.visit_no';
+    private const string PERSON_MOMENT_SQL = 'people.last_present_ts';
+    private const string PERSON_NUMBER_SQL = 'people.user_id';
+    private const string PERSON_SQL = 'r.participant_kind IN (?, ?) AND r.user_id BETWEEN 1 AND ?';
 
     private const string VISIBLE_SESSION_SQL = 's.browser_session_id IS NOT NULL
         AND s.from_generation <= ? AND (s.until_generation IS NULL OR s.until_generation > ?)';
@@ -114,18 +119,12 @@ class AnalyticsVisitRecords extends Objects
     {
         $binding = $this->getDatabase() ?? throw new DatabaseException('Visit totals require a database-backed collection.');
         $published = $this->publishedRecordsSql($binding);
-        $periodParams = [];
-        $inPeriod = self::periodWhereSql($startTs, $asOfTs, $coveredThroughTs, $periodParams);
         if ($startTs !== null) {
+            $params = [$generation, $generation];
+            $ambiguousPeriod = self::ambiguousPeriodSql($startTs, $asOfTs, $coveredThroughTs, $params);
             $ambiguous = Database::sql(
-                "SELECT 1 {$published} AND r.started_ts <= ?
-                 AND r.end_kind IN (?, ?) AND (r.ended_by_ts IS NULL OR r.ended_by_ts >= ?)
-                 AND NOT ({$inPeriod}) LIMIT 1",
-                [
-                    $generation, $generation, $asOfTs,
-                    ObjectAnalyticsVisitRecord::END_LIVE, ObjectAnalyticsVisitRecord::END_UNCERTAIN, $startTs,
-                    ...$periodParams,
-                ],
+                "SELECT 1 {$published} AND {$ambiguousPeriod} LIMIT 1",
+                $params,
                 index: $binding->connectionIndex,
             )->row();
             if ($ambiguous !== null) {
@@ -133,7 +132,9 @@ class AnalyticsVisitRecords extends Objects
             }
         }
 
-        $count = self::probeCount($binding, "{$published} AND {$inPeriod}", [$generation, $generation, ...$periodParams]);
+        $params = [$generation, $generation];
+        $inPeriod = self::periodWhereSql($startTs, $asOfTs, $coveredThroughTs, $params);
+        $count = self::probeCount($binding, "{$published} AND {$inPeriod}", $params);
         return new AnalyticsVisitCount(min($count, TableConstants::COUNT_CEILING), $count <= TableConstants::COUNT_CEILING);
     }
 
@@ -165,21 +166,7 @@ class AnalyticsVisitRecords extends Objects
         $published = $this->publishedRecordsSql($binding);
         $params = [$generation, $generation];
         $inPeriod = self::periodWhereSql($startTs, $asOfTs, $coveredThroughTs, $params);
-        $cursor = AnalyticsWindowSql::anchorClause(self::MOMENT_SQL, self::NUMBER_SQL, $order, $anchor, $direction, $params);
-        $sqlOrder = AnalyticsWindowSql::orderBy(self::MOMENT_SQL, self::NUMBER_SQL, $order, $direction);
-        $rows = Database::sql(
-            "SELECT r.*, s.browser_session_id {$published} AND {$inPeriod}{$cursor} ORDER BY {$sqlOrder} LIMIT ? OFFSET ?",
-            [...$params, $take, $skip],
-            index: $binding->connectionIndex,
-        )->rows();
-        if ($direction === TableAnchorDirection::Before) {
-            $rows = array_reverse($rows);
-        }
-        foreach ($rows as $row) {
-            $sessionId = (int)$row['browser_session_id'];
-            unset($row['browser_session_id']);
-            yield $sessionId => static::OBJECT_CLASS::fromEntity(static::entityClass()::fromRow($row));
-        }
+        yield from $this->visitWindow($binding, "{$published} AND {$inPeriod}", $params, $order, $anchor, $direction, $take, $skip);
     }
 
     /**
@@ -214,6 +201,192 @@ class AnalyticsVisitRecords extends Objects
     }
 
     /**
+     * @param int $generation Accepted publication in the current snapshot
+     * @param int $userId Confirmed actor of the visits
+     * @return AnalyticsVisitCount Bounded count of the actor's proven visits over all time
+     * @throws HilosException When the selection or binding fails
+     */
+    public function personVisitCount(int $generation, int $userId): AnalyticsVisitCount
+    {
+        $binding = $this->getDatabase() ?? throw new DatabaseException('Person visit totals require a database-backed collection.');
+        $count = self::probeCount($binding, $this->personVisitsSql($binding), [...self::personParams($generation), $userId]);
+        return new AnalyticsVisitCount(min($count, TableConstants::COUNT_CEILING), $count <= TableConstants::COUNT_CEILING);
+    }
+
+    /**
+     * @param int $generation Accepted publication in the current snapshot
+     * @param int $userId Confirmed actor of the visits
+     * @param AnalyticsWindowOrder $order Canonical order
+     * @param ?AnalyticsWindowAnchor $anchor Strict boundary, or null for an edge
+     * @param TableAnchorDirection $direction Side of the boundary to read
+     * @param int $take Validated maximum number of rows
+     * @param int $skip Bounded offset from the requested edge for an exact page
+     * @return Generator<int, ObjectAnalyticsVisitRecord> Visits in canonical order, keyed by their possibly repeated session ids
+     * @throws HilosException When the selection, binding or row mapping fails
+     */
+    public function personVisitWindow(
+        int $generation,
+        int $userId,
+        AnalyticsWindowOrder $order,
+        ?AnalyticsWindowAnchor $anchor,
+        TableAnchorDirection $direction,
+        int $take,
+        int $skip,
+    ): Generator {
+        $binding = $this->getDatabase() ?? throw new DatabaseException('Person visit windows require a database-backed collection.');
+        yield from $this->visitWindow(
+            $binding, $this->personVisitsSql($binding), [...self::personParams($generation), $userId], $order, $anchor, $direction, $take, $skip,
+        );
+    }
+
+    /**
+     * @param int $generation Accepted publication in the current snapshot
+     * @param int $userId Confirmed actor of the visits
+     * @param AnalyticsWindowOrder $order Canonical order
+     * @param AnalyticsWindowAnchor $first First visit of the window in that order
+     * @return int Proven matches before the first visit, probed through the ceiling plus one
+     * @throws HilosException When the selection, anchor or binding fails
+     */
+    public function personVisitRowsBefore(int $generation, int $userId, AnalyticsWindowOrder $order, AnalyticsWindowAnchor $first): int
+    {
+        $binding = $this->getDatabase() ?? throw new DatabaseException('Person visit positions require a database-backed collection.');
+        $params = [...self::personParams($generation), $userId];
+        $selection = $this->personVisitsSql($binding);
+        $prefix = AnalyticsWindowSql::anchorClause(self::MOMENT_SQL, self::NUMBER_SQL, $order, $first, TableAnchorDirection::Before, $params);
+        return self::probeCount($binding, $selection . $prefix, $params);
+    }
+
+    /**
+     * @param int $generation Accepted publication in the current snapshot
+     * @param ?int $startTs Inclusive calendar start, null for all time
+     * @param int $asOfTs Inclusive request cutoff
+     * @param ?int $coveredThroughTs Published time coverage
+     * @param ?non-empty-list<int> $userIds Restrict the count to one batch of affected people, or count everyone
+     * @return int Proven people, probed through the ceiling plus one
+     * @throws HilosException When the selection or binding fails
+     */
+    public function periodPeopleCount(
+        int $generation,
+        ?int $startTs,
+        int $asOfTs,
+        ?int $coveredThroughTs,
+        ?array $userIds = null,
+    ): int {
+        $binding = $this->getDatabase() ?? throw new DatabaseException('People totals require a database-backed collection.');
+        $params = self::personParams($generation);
+        $published = $this->publishedRecordsSql($binding);
+        $person = self::PERSON_SQL;
+        $inPeriod = self::periodWhereSql($startTs, $asOfTs, $coveredThroughTs, $params);
+        $people = "{$published} AND {$person} AND {$inPeriod}";
+        if ($userIds !== null) {
+            $keys = implode(', ', array_fill(0, count($userIds), '?'));
+            $people .= " AND r.user_id IN ({$keys})";
+            array_push($params, ...$userIds);
+        }
+
+        return self::probeCount($binding, "{$people} GROUP BY r.user_id", $params);
+    }
+
+    /**
+     * @param int $generation Accepted publication in the current snapshot
+     * @param int $startTs Inclusive calendar start
+     * @param int $asOfTs Inclusive request cutoff
+     * @param ?int $coveredThroughTs Published time coverage
+     * @return array<int, true> Actors with a record that could intersect the period
+     * @throws HilosException When the selection or binding fails
+     */
+    public function ambiguousPeriodPeople(int $generation, int $startTs, int $asOfTs, ?int $coveredThroughTs): array
+    {
+        $binding = $this->getDatabase() ?? throw new DatabaseException('Disputed people require a database-backed collection.');
+        $params = self::personParams($generation);
+        $published = $this->publishedRecordsSql($binding);
+        $person = self::PERSON_SQL;
+        $ambiguous = self::ambiguousPeriodSql($startTs, $asOfTs, $coveredThroughTs, $params);
+        $rows = Database::sql(
+            "SELECT DISTINCT r.user_id {$published} AND {$person} AND {$ambiguous}",
+            $params,
+            index: $binding->connectionIndex,
+        )->rows();
+        $people = [];
+        foreach ($rows as $row) {
+            $people[(int)$row['user_id']] = true;
+        }
+
+        return $people;
+    }
+
+    /**
+     * @param int $generation Accepted publication in the current snapshot
+     * @param ?int $startTs Inclusive calendar start, null for all time
+     * @param int $asOfTs Inclusive request cutoff
+     * @param ?int $coveredThroughTs Published time coverage
+     * @param AnalyticsWindowOrder $order Canonical order
+     * @param ?AnalyticsWindowAnchor $anchor Strict boundary, or null for an edge
+     * @param TableAnchorDirection $direction Side of the boundary to read
+     * @param int $take Validated maximum number of rows
+     * @param int $skip Bounded offset from the requested edge for an exact page
+     * @return Generator<int, AnalyticsVisitPerson> People and their proven visit counts in canonical order
+     * @throws HilosException When the selection, anchor or binding fails
+     */
+    public function periodPeopleWindow(
+        int $generation,
+        ?int $startTs,
+        int $asOfTs,
+        ?int $coveredThroughTs,
+        AnalyticsWindowOrder $order,
+        ?AnalyticsWindowAnchor $anchor,
+        TableAnchorDirection $direction,
+        int $take,
+        int $skip,
+    ): Generator {
+        $binding = $this->getDatabase() ?? throw new DatabaseException('People windows require a database-backed collection.');
+        $params = self::personParams($generation);
+        $people = $this->periodPeopleSql($binding, $startTs, $asOfTs, $coveredThroughTs, $params);
+        $cursor = AnalyticsWindowSql::anchorClause(self::PERSON_MOMENT_SQL, self::PERSON_NUMBER_SQL, $order, $anchor, $direction, $params);
+        $sqlOrder = AnalyticsWindowSql::orderBy(self::PERSON_MOMENT_SQL, self::PERSON_NUMBER_SQL, $order, $direction);
+        $rows = Database::sql(
+            "SELECT people.* {$people} WHERE 1 = 1{$cursor} ORDER BY {$sqlOrder} LIMIT ? OFFSET ?",
+            [...$params, $take, $skip],
+            index: $binding->connectionIndex,
+        )->rows();
+        if ($direction === TableAnchorDirection::Before) {
+            $rows = array_reverse($rows);
+        }
+
+        foreach ($rows as $row) {
+            yield new AnalyticsVisitPerson((int)$row['user_id'], (int)$row['visit_count'], (int)$row['last_present_ts']);
+        }
+    }
+
+    /**
+     * @param int $generation Accepted publication in the current snapshot
+     * @param ?int $startTs Inclusive calendar start, null for all time
+     * @param int $asOfTs Inclusive request cutoff
+     * @param ?int $coveredThroughTs Published time coverage
+     * @param AnalyticsWindowOrder $order Canonical order
+     * @param AnalyticsWindowAnchor $first First person of the window in that order
+     * @return int Proven people before the first row, probed through the ceiling plus one
+     * @throws HilosException When the selection, anchor or binding fails
+     */
+    public function periodPeopleRowsBefore(
+        int $generation,
+        ?int $startTs,
+        int $asOfTs,
+        ?int $coveredThroughTs,
+        AnalyticsWindowOrder $order,
+        AnalyticsWindowAnchor $first,
+    ): int {
+        $binding = $this->getDatabase() ?? throw new DatabaseException('People positions require a database-backed collection.');
+        $params = self::personParams($generation);
+        $people = $this->periodPeopleSql($binding, $startTs, $asOfTs, $coveredThroughTs, $params);
+        $prefix = AnalyticsWindowSql::anchorClause(
+            self::PERSON_MOMENT_SQL, self::PERSON_NUMBER_SQL, $order, $first, TableAnchorDirection::Before, $params,
+        );
+
+        return self::probeCount($binding, "{$people} WHERE 1 = 1{$prefix}", $params);
+    }
+
+    /**
      * @param int $snapshotId Persisted snapshot row
      * @return Generator<int, ObjectAnalyticsVisitRecord> Rows in visit no order, read in bounded pages
      * @throws HilosException When the selection or binding fails
@@ -233,6 +406,106 @@ class AnalyticsVisitRecords extends Objects
                 yield static::OBJECT_CLASS::fromEntity($entity);
             }
         } while (count($page) === AnalyticsVisitSnapshots::PAGE_ROWS);
+    }
+
+    /**
+     * @param DatabaseBinding $binding Binding of the mounted record collection
+     * @param string $selection Joined source and predicates for the matching visits
+     * @param list<int|string|null> $params Bound parameters for the selection
+     * @param AnalyticsWindowOrder $order Canonical order
+     * @param ?AnalyticsWindowAnchor $anchor Strict boundary, or null for an edge
+     * @param TableAnchorDirection $direction Side of the boundary to read
+     * @param int $take Validated maximum number of rows
+     * @param int $skip Bounded offset from the requested edge for an exact page
+     * @return Generator<int, ObjectAnalyticsVisitRecord> Visits in canonical order, keyed by their possibly repeated session ids
+     * @throws HilosException When the selection, anchor or row mapping fails
+     */
+    private function visitWindow(
+        DatabaseBinding $binding,
+        string $selection,
+        array $params,
+        AnalyticsWindowOrder $order,
+        ?AnalyticsWindowAnchor $anchor,
+        TableAnchorDirection $direction,
+        int $take,
+        int $skip,
+    ): Generator {
+        $cursor = AnalyticsWindowSql::anchorClause(self::MOMENT_SQL, self::NUMBER_SQL, $order, $anchor, $direction, $params);
+        $sqlOrder = AnalyticsWindowSql::orderBy(self::MOMENT_SQL, self::NUMBER_SQL, $order, $direction);
+        $rows = Database::sql(
+            "SELECT r.*, s.browser_session_id {$selection}{$cursor} ORDER BY {$sqlOrder} LIMIT ? OFFSET ?",
+            [...$params, $take, $skip],
+            index: $binding->connectionIndex,
+        )->rows();
+        if ($direction === TableAnchorDirection::Before) {
+            $rows = array_reverse($rows);
+        }
+        foreach ($rows as $row) {
+            $sessionId = (int)$row['browser_session_id'];
+            unset($row['browser_session_id']);
+            yield $sessionId => static::OBJECT_CLASS::fromEntity(static::entityClass()::fromRow($row));
+        }
+    }
+
+    /**
+     * @param DatabaseBinding $binding Binding of the mounted record collection
+     * @return string Visible records for one confirmed actor, with parameters from personParams() followed by the user id
+     * @throws NamedDatabaseException When the physical schema cannot be resolved
+     */
+    private function personVisitsSql(DatabaseBinding $binding): string
+    {
+        return $this->publishedRecordsSql($binding) . ' AND ' . self::PERSON_SQL . ' AND r.user_id = ?';
+    }
+
+    /**
+     * @param int $generation Accepted publication
+     * @return list<int|string> Parameters for visibility and confirmed actors
+     */
+    private static function personParams(int $generation): array
+    {
+        return [
+            $generation, $generation, AnalyticsActionActorKind::Account->value, AnalyticsActionActorKind::Takeover->value,
+            AnalyticsVisitPerson::MAX_SAFE_USER_ID,
+        ];
+    }
+
+    /**
+     * @param DatabaseBinding $binding Binding of the mounted record collection
+     * @param ?int $startTs Inclusive calendar start, null for all time
+     * @param int $asOfTs Inclusive request cutoff
+     * @param ?int $coveredThroughTs Published time coverage
+     * @param list<int|string|null> $params Parameters already bound for visibility and confirmed actors
+     * @return string Grouped projection before the anchor, order and limit
+     * @throws NamedDatabaseException When the physical schema cannot be resolved
+     */
+    private function periodPeopleSql(
+        DatabaseBinding $binding,
+        ?int $startTs,
+        int $asOfTs,
+        ?int $coveredThroughTs,
+        array &$params,
+    ): string {
+        $published = $this->publishedRecordsSql($binding);
+        $person = self::PERSON_SQL;
+        $inPeriod = self::periodWhereSql($startTs, $asOfTs, $coveredThroughTs, $params);
+
+        return "FROM (SELECT r.user_id, COUNT(*) AS visit_count, MAX(r.last_present_ts) AS last_present_ts
+                 {$published} AND {$person} AND {$inPeriod} GROUP BY r.user_id) people";
+    }
+
+    /**
+     * @param int $startTs Inclusive calendar start
+     * @param int $asOfTs Inclusive request cutoff
+     * @param ?int $coveredThroughTs Published time coverage
+     * @param list<int|string|null> $params SQL parameters extended by the interval predicate
+     * @return string Possible membership without proof of an intersection
+     */
+    private static function ambiguousPeriodSql(int $startTs, int $asOfTs, ?int $coveredThroughTs, array &$params): string
+    {
+        array_push($params, $asOfTs, ObjectAnalyticsVisitRecord::END_LIVE, ObjectAnalyticsVisitRecord::END_UNCERTAIN, $startTs);
+        $inPeriod = self::periodWhereSql($startTs, $asOfTs, $coveredThroughTs, $params);
+        return "r.started_ts <= ? AND r.end_kind IN (?, ?) AND (r.ended_by_ts IS NULL OR r.ended_by_ts >= ?)
+                AND NOT ({$inPeriod})";
     }
 
     /**

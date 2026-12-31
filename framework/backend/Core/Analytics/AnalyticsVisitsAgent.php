@@ -53,6 +53,7 @@ final class AnalyticsVisitsAgent extends AbstractAgent implements PlacementAware
         HilosDbContext::analyticsVisitEvents => [TruthSourceOperation::Add, TruthSourceOperation::Remove],
         HilosDbContext::analyticsVisitAnchors => [TruthSourceOperation::Add, TruthSourceOperation::Remove],
         HilosDbContext::analyticsVisitHolds => [TruthSourceOperation::Add, TruthSourceOperation::Remove],
+        HilosDbContext::analyticsVisitUserTraces => [TruthSourceOperation::Add, TruthSourceOperation::Remove],
     ];
 
     private const int RETRY_MS = 5000;

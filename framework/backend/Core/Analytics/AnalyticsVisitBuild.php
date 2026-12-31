@@ -36,8 +36,9 @@ final class AnalyticsVisitBuild
         $matcher = new AnalyticsVisitNumberMatcher();
         $previous = [];
         $readings = [];
+        $userIds = [];
         $group = Database::readSnapshot(DatabaseNames::PRIMARY, function () use (
-            $input, $candidate, $publishedGeneration, $buildGeneration, $matcher, &$readings, &$previous, &$observed,
+            $input, $candidate, $publishedGeneration, $buildGeneration, $matcher, &$readings, &$userIds, &$previous, &$observed,
         ): ?AnalyticsVisitGroup {
             $observed = AnalyticsVisitInput::latestId();
             $group = $input->group($candidate, $publishedGeneration);
@@ -56,8 +57,13 @@ final class AnalyticsVisitBuild
                 }
             }
 
+            $streams = new AnalyticsVisitFactReader();
             foreach ($group->sessions as $sessionId) {
-                $readings[$sessionId] = $this->read($sessionId);
+                $readings[$sessionId] = $this->read($sessionId, $streams);
+            }
+            // Matching can withhold parts of any surviving history after the snapshot closes.
+            foreach ($streams->participantPairs($group->sessions) as $sessionId => $userId) {
+                $userIds[$sessionId][] = $userId;
             }
 
             return $group;
@@ -104,6 +110,7 @@ final class AnalyticsVisitBuild
             }
             $histories[$sessionId] = new AnalyticsVisitHistory(
                 $sessionId, $timeline->incomplete, $undecided, $readings[$sessionId]->needsLiveness, $provisional, $plans, $holds,
+                $undecided ? ($userIds[$sessionId] ?? []) : [],
             );
         }
 
@@ -112,10 +119,11 @@ final class AnalyticsVisitBuild
 
     /**
      * @param int $sessionId Surviving browser session
-     * @return AnalyticsVisitReading All facts of that session, including facts without a proven visit
+     * @param AnalyticsVisitFactReader $streams Source reader for the group
+     * @return AnalyticsVisitReading Connection evidence, identity boundaries, attempts and views for the timeline
      * @throws HilosException When a source or runtime read fails
      */
-    private function read(int $sessionId): AnalyticsVisitReading
+    private function read(int $sessionId, AnalyticsVisitFactReader $streams): AnalyticsVisitReading
     {
         $reader = new AnalyticsWsConnectionReader();
         $connections = [];
@@ -131,7 +139,6 @@ final class AnalyticsVisitBuild
         }
 
         $facts = [];
-        $streams = new AnalyticsVisitFactReader();
         foreach ([$streams->boundaries(...), $streams->actions(...), $streams->views(...)] as $stream) {
             $after = 0;
             while (($page = $stream($sessionId, $after))->lastId !== null) {

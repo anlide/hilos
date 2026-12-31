@@ -79,6 +79,22 @@ final class VisitPublicationFixture
     }
 
     /**
+     * Commits the people of one session version on PRIMARY under the visit writer's declared grant.
+     *
+     * @param int $snapshotId Session version the people belong to
+     * @param int ...$userIds Distinct account numbers to store
+     * @throws Throwable When the grant, staging or commit fails
+     */
+    public static function stageUserTraces(int $snapshotId, int ...$userIds): void
+    {
+        self::asWriter(static function () use ($snapshotId, $userIds): void {
+            Database::transaction(DatabaseNames::PRIMARY, static function () use ($snapshotId, $userIds): void {
+                Hilos::$db->analyticsVisitUserTraces->actions->stage($snapshotId, ...$userIds);
+            });
+        });
+    }
+
+    /**
      * Releases the writer's ownership and source interests when the operation ends.
      *
      * @param Closure(): void $operation Work run in the writer's execution frame

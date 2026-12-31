@@ -512,6 +512,7 @@ CREATE TABLE `hilos_analytics_visit_snapshot` (
     `undecided` TINYINT(1) NOT NULL,
     `needs_liveness` TINYINT(1) NOT NULL,
     `has_provisional` TINYINT(1) NOT NULL,
+    `user_trace_count` BIGINT UNSIGNED NULL DEFAULT NULL,
     PRIMARY KEY (`id`),
     UNIQUE KEY `uk_ha_visit_snapshot_session` (`browser_session_id`, `from_generation`),
     KEY `idx_ha_visit_snapshot_from` (`from_generation`, `browser_session_id`),
@@ -594,6 +595,15 @@ CREATE TABLE `hilos_analytics_visit_hold` (
     KEY `idx_ha_visit_hold_snapshot` (`snapshot_id`, `id`),
     KEY `idx_ha_visit_hold_number` (`visit_no`, `snapshot_id`),
     CONSTRAINT `fk_ha_visit_hold_snapshot` FOREIGN KEY (`snapshot_id`) REFERENCES `hilos_analytics_visit_snapshot` (`id`) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
+
+CREATE TABLE `hilos_analytics_visit_user_trace` (
+    `id` BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+    `snapshot_id` BIGINT UNSIGNED NOT NULL,
+    `user_id` BIGINT UNSIGNED NOT NULL,
+    PRIMARY KEY (`id`),
+    UNIQUE KEY `uk_ha_visit_user_trace` (`snapshot_id`, `user_id`),
+    CONSTRAINT `fk_ha_visit_user_trace_snapshot` FOREIGN KEY (`snapshot_id`) REFERENCES `hilos_analytics_visit_snapshot` (`id`) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 
 INSERT INTO `hilos_analytics_visit_input` (`id`, `kind`) VALUES (1, 'guard');

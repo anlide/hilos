@@ -20,6 +20,7 @@ use Hilos\Database\Object\Collection\AnalyticsVisitSnapshots as ObjectAnalyticsV
  * @property bool $undecided
  * @property bool $needsLiveness
  * @property bool $hasProvisional
+ * @property ?int $userTraceCount
  */
 class AnalyticsVisitSnapshot extends Object_
 {
@@ -35,6 +36,7 @@ class AnalyticsVisitSnapshot extends Object_
     public const string undecided = 'undecided';
     public const string needsLiveness = 'needsLiveness';
     public const string hasProvisional = 'hasProvisional';
+    public const string userTraceCount = 'userTraceCount';
 
     /**
      * @param string $property Scalar property name
@@ -54,6 +56,7 @@ class AnalyticsVisitSnapshot extends Object_
             self::undecided => $this->entity->undecided,
             self::needsLiveness => $this->entity->needs_liveness,
             self::hasProvisional => $this->entity->has_provisional,
+            self::userTraceCount => $this->entity->user_trace_count,
             default => parent::__get($property),
         };
     }
@@ -74,6 +77,7 @@ class AnalyticsVisitSnapshot extends Object_
             self::undecided => $this->entity->undecided = $value,
             self::needsLiveness => $this->entity->needs_liveness = $value,
             self::hasProvisional => $this->entity->has_provisional = $value,
+            self::userTraceCount => $this->entity->user_trace_count = $value,
             default => parent::__set($property, $value),
         };
     }
@@ -91,6 +95,7 @@ class AnalyticsVisitSnapshot extends Object_
             self::undecided => $this->entity->undecided,
             self::needsLiveness => $this->entity->needs_liveness,
             self::hasProvisional => $this->entity->has_provisional,
+            self::userTraceCount => $this->entity->user_trace_count,
         ];
     }
 }

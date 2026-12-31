@@ -76,6 +76,7 @@ final class AccountErasureParticipantCatalog
         HilosDbContext::analyticsVisitEvents => AccountErasureExemption::Trace,
         HilosDbContext::analyticsVisitAnchors => AccountErasureExemption::Trace,
         HilosDbContext::analyticsVisitHolds => AccountErasureExemption::Trace,
+        HilosDbContext::analyticsVisitUserTraces => AccountErasureExemption::Trace,
         HilosDbContext::statusIncidents => AccountErasureExemption::NotPersonal,
         HilosDbContext::statusIncidentUpdates => AccountErasureExemption::NotPersonal,
         HilosDbContext::statusWorks => AccountErasureExemption::NotPersonal,

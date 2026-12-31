@@ -154,6 +154,28 @@ class AnalyticsVisitSnapshots extends Objects
     }
 
     /**
+     * @param int $generation Accepted publication in the current snapshot
+     * @param int $afterSnapshotId Last version id of the preceding page, zero to start
+     * @return array<int, ?int> Expected actor counts by visible undecided version id in ascending order, null for an uncollected set
+     * @throws HilosException When the selection fails
+     */
+    public function undecidedTraceCountPage(int $generation, int $afterSnapshotId): array
+    {
+        $rows = static::entityClass()::get( // fresh-sql: a bounded page of disputed versions in the accepted generation.
+            '`id` > ? AND `browser_session_id` IS NOT NULL AND `undecided` AND ' . self::VISIBLE,
+            [$afterSnapshotId, $generation, $generation],
+            '`id` ASC',
+            self::PAGE_ROWS,
+        );
+        $counts = [];
+        foreach ($rows as $entity) {
+            $counts[$entity->id] = $entity->user_trace_count;
+        }
+
+        return $counts;
+    }
+
+    /**
      * @param int $generation Selected generation
      * @param int $afterSessionId Last browser session of the preceding page, zero to start
      * @param bool $all Include all sessions on a full rebuild
@@ -165,7 +187,8 @@ class AnalyticsVisitSnapshots extends Objects
     {
         $filter = '`browser_session_id` > ? AND ' . self::VISIBLE;
         if (!$all) {
-            $filter .= $includeProvisional ? ' AND (`needs_liveness` OR `has_provisional`)' : ' AND `needs_liveness`';
+            $recheck = $includeProvisional ? '`needs_liveness` OR `has_provisional`' : '`needs_liveness`';
+            $filter .= " AND ($recheck OR (`undecided` = 1 AND `user_trace_count` IS NULL))";
         }
         $rows = static::entityClass()::get( // fresh-sql: a bounded generation scan cannot use unbounded column reads.
             $filter,
