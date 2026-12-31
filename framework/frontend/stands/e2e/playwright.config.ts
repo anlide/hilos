@@ -50,9 +50,17 @@ export default defineConfig({
     actionTimeout: timeouts.action,
     navigationTimeout: timeouts.navigation,
   },
-  projects: STAND_SDKS.map((sdk) => ({
-    name: sdk,
-    testMatch: `**/stands/e2e/tests/${sdk}/*/*.spec.ts`,
-    use: { timezoneId: timezoneBySdk[sdk] },
-  })),
+  projects: [
+    ...STAND_SDKS.map((sdk) => ({
+      name: sdk,
+      testMatch: `**/stands/e2e/tests/${sdk}/*/*.spec.ts`,
+      use: { timezoneId: timezoneBySdk[sdk] },
+    })),
+    {
+      name: 'catalog',
+      testMatch: '**/stands/e2e/tests/catalog.spec.ts',
+      // The catalog shows no time, so it needs no zone of its own.
+      use: { timezoneId: timezoneBySdk.vue },
+    },
+  ],
 })

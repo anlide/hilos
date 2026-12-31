@@ -2861,7 +2861,8 @@ for the additional accessibility consumers and the separate sorting changes.
    and builds the pages of all three SDKs from
    `framework/frontend/stands/{vue,react,angular}` into the common output
    directory `framework/frontend/stands/dist`, independently of the demos. A
-   build that succeeded leaves the list of its pages there in `pages.json`; see
+   build that succeeded leaves a catalog of its pages there in `index.html` and
+   their list in `pages.json`; see
    [Building the component stands](build-and-docker.md#building-the-component-stands).
 2. A separate Docker project, `framework/docker/docker-compose.stands.yml`,
    runs only a static HTTPS server over `framework/frontend/stands/dist` and a
@@ -2880,25 +2881,32 @@ for the additional accessibility consumers and the separate sorting changes.
    `BASE_URL` and verifies the built list and its `index.html` files.
    The command fails on an empty selection and rejects `--pass-with-no-tests`.
 4. Opening `/vue/modal/` directly and pressing F5 load the same built page and
-   its assets. The catalog at `https://localhost:<port>/` and `https://stands.hilos/`
-   lists the built stands and links to `/<frontend>/<component>/`
-   (not in the code yet — HIL-2931).
+   its assets. The catalog at the root of the server, `https://localhost:8449/`,
+   lists the built stands and links to `/<frontend>/<component>/`. On a machine
+   that runs the preview lane, `https://stands.hilos/` shows the same server; see
+   [Published ports bind to loopback](build-and-docker.md#published-ports-bind-to-loopback-the-bind-host-knob).
 
-Each project takes its local specs from `tests/<sdk>/<component>/*.spec.ts`.
+The three SDK projects take their local specs from
+`tests/<sdk>/<component>/*.spec.ts`. The `catalog` project takes
+`tests/catalog.spec.ts` and runs one test per page of the built list, so a new
+page needs no entry there. The test follows the page's link from the catalog,
+waits for the page's `main`, reloads and waits again. A script, stylesheet or
+font that failed to load on the way turns it red.
 After a successful build, select by local file, test name or project. For the
 Vue modal, use its local spec path or the `modal geometry` group title.
 
 ```bash
 composer run test:framework:frontend:stands:e2e -- tests/vue/modal/modal-geometry.spec.ts
 composer run test:framework:frontend:stands:e2e -- --project=vue --grep 'modal geometry' --repeat-each=3
+composer run test:framework:frontend:stands:e2e -- tests/catalog.spec.ts
 ```
 
-The list and HTML reports identify each test's SDK project. Retry locations
+The list and HTML reports identify each test's project. Retry locations
 also name the project and point to the declaration, including tests declared
 in a shared registrar. The fixed zones are `Atlantic/Cape_Verde` for Vue,
-`America/Iqaluit` for React and `Asia/Magadan` for Angular. When moving the
-React cases from Ecommerce Shop, preserve `Africa/Mogadishu` on their local
-specs.
+`America/Iqaluit` for React and `Asia/Magadan` for Angular. The catalog shows
+no time and runs in Vue's zone. When moving the React cases from Ecommerce
+Shop, preserve `Africa/Mogadishu` on their local specs.
 
 See [the full run](../testing/full-run.md#component-stands-in-the-graph)
 for the graph dependencies and failure handling.

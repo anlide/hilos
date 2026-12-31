@@ -16,11 +16,13 @@ import { join } from 'node:path'
 import { afterEach, beforeEach, expect, it } from 'vitest'
 
 import {
+  catalogHtml,
   clearDirectory,
   readBuiltStands,
   readStands,
   standEntries,
   unbuiltPages,
+  writeCatalog,
   writePageList,
 } from './componentStands.mjs'
 
@@ -150,6 +152,38 @@ it('names the pages a build left without an index.html', () => {
   write('dist/vue/popup/main.js')
 
   expect(unbuiltPages(join(dir, 'dist'), [modal, popup])).toEqual([popup])
+})
+
+it('links every built page from the catalog once, and no other pair', () => {
+  const html = catalogHtml([
+    { sdk: 'vue', component: 'popup', path: '/vue/popup/' },
+    { sdk: 'react', component: 'popup', path: '/react/popup/' },
+    { sdk: 'angular', component: 'modal', path: '/angular/modal/' },
+  ])
+
+  const links = [...html.matchAll(/<a\b[^>]*\bhref="([^"]*)"/g)]
+  expect(links.map(([, href]) => href)).toEqual([
+    '/angular/modal/',
+    '/vue/popup/',
+    '/react/popup/',
+  ])
+})
+
+it('puts the catalog at the root and its stylesheet where the page links it', () => {
+  const distDir = join(dir, 'dist')
+  mkdirSync(distDir)
+  write('bootstrap.css', '/* bootstrap */')
+  const html = catalogHtml([
+    { sdk: 'vue', component: 'modal', path: '/vue/modal/' },
+  ])
+
+  writeCatalog(distDir, html, join(dir, 'bootstrap.css'))
+
+  expect(readFileSync(join(distDir, 'index.html'), 'utf8')).toBe(html)
+  const [, stylesheet] = html.match(/<link rel="stylesheet" href="([^"]*)"/)!
+  expect(readFileSync(join(distDir, stylesheet), 'utf8')).toBe(
+    '/* bootstrap */',
+  )
 })
 
 it('writes the page list as pages.json', () => {

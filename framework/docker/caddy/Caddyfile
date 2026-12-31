@@ -1,9 +1,10 @@
 # Reverse proxy for the in-tailnet Hilos preview lane.
 #
-# Serves the demos under readable *.hilos names on the host's Tailscale IP and
-# hides their per-demo ports. Certificates come from Caddy's own internal CA
-# (the names are private, so public ACME can't validate them) — install the CA
-# root on client devices once to get a green padlock. See the preview docs.
+# Serves the demos and the component stands under readable *.hilos names on the
+# host's Tailscale IP and hides their ports. Certificates come from Caddy's own
+# internal CA (the names are private, so public ACME can't validate them) —
+# install the CA root on client devices once to get a green padlock. See the
+# preview docs.
 #
 # Binds only the Tailscale IP so it never clashes with anything on the public IP.
 # The address comes from the preview script, which reads it off this host; with
@@ -96,9 +97,29 @@ status.polls.hilos {
 	reverse_proxy 127.0.0.1:8104
 }
 
+# --- component stands ---
+# The test pages of single SDK components, from the static server that
+# `composer run component-stands:up` starts on this host. It speaks HTTPS only:
+# - header_up: with an https:// upstream Caddy puts the upstream's address into
+#   Host. The stand server has no site under that name and answers an empty 200.
+# - tls_server_name: without it the handshake fails and the answer is 502.
+# - tls_insecure_skip_verify: the certificate comes from the stand server's own
+#   internal CA, and the connection stays on loopback.
+stands.hilos {
+	import demo
+	reverse_proxy https://127.0.0.1:8449 {
+		header_up Host {host}
+		transport http {
+			tls_server_name stands.hilos
+			tls_insecure_skip_verify
+		}
+	}
+}
+
 # --- landing page ---
-# One place that lists every demo and links the CA-install page. Served from the
-# static site mounted into the caddy container (docker-compose.caddy.yml).
+# One place that lists every demo and the component stands, and links the CA
+# root. Served from the static site mounted into the caddy container
+# (docker-compose.yml).
 home.hilos {
 	import demo
 	handle {

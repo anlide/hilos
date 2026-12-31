@@ -74,12 +74,12 @@ The preview lane (`framework/docker/preview`, the `preview` profile of
 `framework/docker/docker-compose.yml`, `framework/docker/caddy/Caddyfile`)
 is public and reusable: it assumes nothing about the host it runs on.
 
-- **The names stay shared.** `home.hilos`, `chat.hilos`, `tasks.hilos`,
-  `polls.hilos` and their `ws.`, `pma.` and `status.` subdomains are the lane's
-  on every host; the CA root is served as `/root.crt` on `ca.hilos` and carries
-  no host's name. Do not add a catalog of real machines, hosts or addresses to
-  this repository to make the lane "complete": a host that runs the lane sets
-  `HILOS_PREVIEW_BIND` in its own environment,
+- **The names stay shared.** `home.hilos`, `stands.hilos`, `chat.hilos`,
+  `tasks.hilos`, `polls.hilos` and the demos' `ws.`, `pma.` and `status.`
+  subdomains are the lane's on every host; the CA root is served as `/root.crt`
+  on `ca.hilos` and carries no host's name. Do not add a catalog of real
+  machines, hosts or addresses to this repository to make the lane "complete": a
+  host that runs the lane sets `HILOS_PREVIEW_BIND` in its own environment,
   and host-local site blocks live in a directory of the host's own, which it
   names with `HILOS_CADDY_EXTRA` in its `framework/docker/.env`; the compose
   file mounts that directory as Caddy's `conf.d`. The in-repo

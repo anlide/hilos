@@ -9,6 +9,10 @@
 # a preview overlay (docker-compose.preview.yml) that points its WebSocket at the
 # TLS proxy. Any device on the tailnet then opens https://chat.hilos etc.
 #
+# https://stands.hilos shows the component stands. Their server is not the
+# lane's: `composer run component-stands:up` starts it from the repository root,
+# and `preview up` and `preview down` leave it alone.
+#
 # Usage:
 #   preview up [demo ...]      bring up the DNS + proxy and the demos (default: all)
 #   preview down [demo ...]    stop the demos and the DNS + proxy (default: all)
@@ -25,6 +29,9 @@ here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 repo="$(cd "$here/../.." && pwd)"
 
 ALL_DEMOS=(chat tasks polls)
+
+# The server behind https://stands.hilos (docker-compose.stands.local.yml).
+STANDS_SERVER=hilos-component-stands-server-local
 
 BIND="${HILOS_PREVIEW_BIND:-${HILOS_DEV_DNS_IP:-$(tailscale ip -4 2>/dev/null | head -n 1)}}"
 if [ -z "$BIND" ]; then
@@ -133,8 +140,13 @@ cmd_status() {
     docker ps --filter "label=com.docker.compose.project=hilos-${key}-local" \
       --format 'table {{.Names}}\t{{.Status}}' | tail -n +2 || true
   done
+  local stands
+  stands="$(docker ps --filter "name=^${STANDS_SERVER}\$" \
+    --format 'table {{.Names}}\t{{.Status}}' | tail -n +2)"
+  echo "-- component stands (${STANDS_SERVER}) --"
+  echo "${stands:-not running — start it with: composer run component-stands:up}"
   echo
-  echo "URLs: https://home.hilos  https://chat.hilos  https://tasks.hilos  https://polls.hilos"
+  echo "URLs: https://home.hilos  https://chat.hilos  https://tasks.hilos  https://polls.hilos  https://stands.hilos"
 }
 
 case "${1:-}" in

@@ -180,8 +180,9 @@ with three retried tests. A clean step stays `<id> rc=0`, and a skipped step has
 A clean run adds neither an unstable field nor an unstable section.
 
 Playwright reports `hilos-unstable: <N> (<spec:line>, ...)`. The standalone
-component stand reports prefix each location with its SDK project, for example
-`[vue] ../../e2e/shared.ts:42`. The direct command keeps Playwright's exit code.
+component stand reports prefix each location with its project, for example
+`[vue] ../../e2e/shared.ts:42`, or `[catalog]` for the catalog check. The direct
+command keeps Playwright's exit code.
 The graph applies the retry rule to `stands-e2e`.
 A cluster scenario that succeeds after a timeout retry reports exactly one
 `hilos-unstable: 1 (cluster/scenario-46)` line, using its scenario number,

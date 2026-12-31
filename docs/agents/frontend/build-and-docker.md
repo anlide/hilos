@@ -112,8 +112,19 @@ chat demo's `LLM_LOCAL_URL` at the same address.
   host loopback, so nothing needs to move off `127.0.0.1`. The demo's preview
   overlay (`docker/docker-compose.preview.yml`) adds its `*.hilos` names to the
   stand's address list, `HILOS_ORIGINS`.
+- The component stands are at `https://stands.hilos/` after
+  `composer run component-stands:up` on the machine that runs the lane;
+  `preview up` does not start their server. Leave `COMPONENT_STANDS_HTTPS_PORT`
+  unset there: the Caddyfile names port 8449, as it names the demos' ports.
 - MySQL and the local/test nginx ports have no proxy; reach them by SSH tunnel
   over Tailscale.
+
+After the lane's Caddyfile changes, restart its container. The file is mounted
+on its own, so a running container keeps the one it started with:
+
+```bash
+docker compose -f framework/docker/docker-compose.yml --profile preview restart hilos-preview-caddy
+```
 
 **On a preview host, leave the knob alone.** Caddy proxies hardcoded `127.0.0.1`
 targets, so moving `HILOS_BIND_HOST` off loopback there silently breaks `*.hilos`.
@@ -611,13 +622,15 @@ not stop the next: the command ends with code 1 and names what failed —
 `vue`, `react`, or the page, `angular/<component>`.
 
 **Judge a build by its exit code.** `stands/dist` is emptied before the first view
-layer builds, and `stands/dist/pages.json` is written last, after every page is
-built and carries the first-frame theme script. A build that broke halfway
-therefore leaves no list. A refusal before the build — a stale SDK, or a page
-declared wrong — touches nothing, so the previous `dist` and its list stay in
-place. The `dist` directory itself stays; only its contents are removed. The stand
-server (`framework/docker/docker-compose.stands.yml`) mounts `framework/frontend`,
-and a new build shows after a reload, without a restart.
+layer builds. Once every page is built and carries the first-frame theme script,
+the command writes the catalog, `stands/dist/index.html`, and then the list,
+`stands/dist/pages.json`. A build that broke halfway therefore leaves neither, and
+the root of the stand server answers 404. A refusal before the build — a stale
+SDK, or a page declared wrong — touches nothing, so the previous `dist` with its
+catalog and list stays in place. The `dist` directory itself stays; only its
+contents are removed. The stand server
+(`framework/docker/docker-compose.stands.yml`) mounts `framework/frontend`, and a
+new build shows after a reload, without a restart.
 
 `pages.json` lists the pages in build order, by name within a view layer; `path`
 is the page's address under `dist`:
@@ -626,11 +639,19 @@ is the page's address under `dist`:
 {"pages":[{"sdk":"vue","component":"modal","path":"/vue/modal/"}]}
 ```
 
+The catalog is made from the same pages: a row per component, by name, a column
+per view layer, and a link where that pair has a page. It takes its styling from
+Bootstrap alone, copied from the stands' own dependency to
+`stands/dist/assets/bootstrap.min.css`.
+
 ### Adding a stand page
 
 Create the folder `stands/<vue|react|angular>/<component>/`; its name is the name
 in the address. It needs an `index.html` and the entry that page loads. Take the
 dependencies from `stands/package.json`, not from a demo.
+
+The catalog and its browser check find the page by themselves, from the folder.
+The check waits for the page's `main`, so the page shows exactly one.
 
 - **Vue and React** need nothing else. One `vite.config.ts` and one
   `tsconfig.json` per view layer cover every folder; a page has neither.

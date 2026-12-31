@@ -60,7 +60,7 @@ for `@hilos/angular`) notices (HIL-848). Follow
 | `npm run build:vue` | build `@hilos/core` + `@hilos/vue` + `@hilos/prerender` only |
 | `npm run build:react` | build `@hilos/core` + `@hilos/react` + `@hilos/prerender` only |
 | `npm run build:angular` | build `@hilos/core` + `@hilos/angular` + `@hilos/prerender` only |
-| `npm run build:stands` | build the component stands, `stands/{vue,react,angular}/<component>`, against the built SDK into `stands/dist/`, and list the pages in `stands/dist/pages.json` |
+| `npm run build:stands` | build the component stands, `stands/{vue,react,angular}/<component>`, against the built SDK into `stands/dist/`, link them from the catalog `stands/dist/index.html` and list them in `stands/dist/pages.json` |
 | `npm run pack` | build, then `npm pack` each SDK package into `dist-pack/`; the component stands are not published |
 
 The per-view scripts are what a demo's `prebuild` hook calls, so building one

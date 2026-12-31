@@ -3,7 +3,7 @@ import { fileURLToPath } from 'node:url'
 
 import { readBuiltStands } from '../../scripts/componentStands.mjs'
 
-const pages = readBuiltStands(
+export const pages = readBuiltStands(
   fileURLToPath(new URL('../dist/', import.meta.url)),
 )
 const testDir = fileURLToPath(new URL('./tests/', import.meta.url))

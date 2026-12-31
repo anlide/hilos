@@ -1,5 +1,6 @@
 // What the component stands command decides: which pages exist, whether they can
-// be built at all, what a finished build owes, and the list it leaves behind.
+// be built at all, what a finished build owes, and the catalog and the list it
+// leaves behind.
 //
 // A stand page is a folder stands/<vue|react|angular>/<component>/ holding an
 // index.html; the folder's name is the name in its address, /<sdk>/<component>/.
@@ -9,6 +10,7 @@
 // staleness.mjs and npm-install-if-stale.mjs already use in this folder.
 
 import {
+  copyFileSync,
   existsSync,
   mkdirSync,
   readFileSync,
@@ -17,7 +19,7 @@ import {
   statSync,
   writeFileSync,
 } from 'node:fs'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 
 /** The view layers a stand page can belong to, in the order they build and list. */
 export const STAND_SDKS = /** @type {const} */ (['vue', 'react', 'angular'])
@@ -30,6 +32,15 @@ const ANGULAR_PROJECT = 'component-stands'
 
 /** The page list left by the stands build. */
 const PAGE_LIST_FILE = 'pages.json'
+
+/** The view layers' names as the catalog writes them. */
+const SDK_NAMES = { vue: 'Vue', react: 'React', angular: 'Angular' }
+
+/**
+ * The catalog's stylesheet under dist. No page writes there: a view layer's
+ * build keeps its own files under dist/<sdk>.
+ */
+const CATALOG_STYLESHEET = 'assets/bootstrap.min.css'
 
 /**
  * One stand page.
@@ -158,6 +169,72 @@ export function unbuiltPages(distDir, pages) {
         throwIfNoEntry: false,
       })?.isFile(),
   )
+}
+
+/**
+ * The catalog of the built pages: a row per component, by name, and a column per
+ * view layer. A pair without a page gets a dash.
+ *
+ * @param {StandPage[]} pages The built pages.
+ * @returns {string} The HTML, before the first-frame theme script.
+ */
+export function catalogHtml(pages) {
+  const components = [...new Set(pages.map((page) => page.component))].sort()
+  const cell = (component, sdk) => {
+    const page = pages.find(
+      (page) => page.sdk === sdk && page.component === component,
+    )
+    return page
+      ? `<a data-id="stand-${sdk}-${component}" href="${page.path}">${SDK_NAMES[sdk]}</a>`
+      : '—'
+  }
+  const rows = components.map(
+    (component) => `          <tr>
+            <th scope="row">${component}</th>
+${STAND_SDKS.map((sdk) => `            <td>${cell(component, sdk)}</td>`).join('\n')}
+          </tr>`,
+  )
+  return `<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Component stands</title>
+    <link rel="stylesheet" href="/${CATALOG_STYLESHEET}" />
+  </head>
+  <body>
+    <main class="container py-4" data-id="component-stands-catalog">
+      <h1>Component stands</h1>
+      <table class="table">
+        <thead>
+          <tr>
+            <th scope="col">Component</th>
+${STAND_SDKS.map((sdk) => `            <th scope="col">${SDK_NAMES[sdk]}</th>`).join('\n')}
+          </tr>
+        </thead>
+        <tbody>
+${rows.join('\n')}
+        </tbody>
+      </table>
+    </main>
+  </body>
+</html>
+`
+}
+
+/**
+ * Write the catalog at the root of the output, with the stylesheet it links.
+ *
+ * @param {string} distDir The build output directory.
+ * @param {string} html The catalog page.
+ * @param {string} stylesheet The Bootstrap stylesheet to copy.
+ * @returns {void}
+ */
+export function writeCatalog(distDir, html, stylesheet) {
+  const target = join(distDir, CATALOG_STYLESHEET)
+  mkdirSync(dirname(target), { recursive: true })
+  copyFileSync(stylesheet, target)
+  writeFileSync(join(distDir, 'index.html'), html)
 }
 
 /**
