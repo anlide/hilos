@@ -76,6 +76,7 @@ use Hilos\Runtime\View\Collection\HilosSessionToastStacks;
 use Hilos\Runtime\View\Collection\HilosStatusComponents;
 use Hilos\Runtime\View\Collection\HilosStatusMaintenance;
 use Hilos\Runtime\View\Collection\HilosUploads;
+use Hilos\Runtime\View\Collection\HilosUsedStringGroups;
 use Hilos\Runtime\View\Collection\RecoveryWaiters;
 use Hilos\Runtime\View\Collection\RegistrationWaiters;
 use Hilos\Runtime\View\Collection\RtCollection;
@@ -112,6 +113,7 @@ use Hilos\TruthSource\RtTruthSourceRegistry;
  * @property-read HilosModerationChecks $hilosModerationChecks Checks connections are waiting on, mounted for MODERATION
  * @property-read HilosStatusComponents $hilosStatusComponents Current component counts, mounted only for STATUS
  * @property-read HilosStatusMaintenance $hilosStatusMaintenance Current maintenance facts, mounted only for STATUS
+ * @property-read HilosUsedStringGroups $hilosUsedStringGroups Translation groups used since startup, mounted only for I18N
  * @property-read ?BackupRuntime $hilosBackupRuntime Backup subsystem runtime singleton, or null when unmounted
  * @property-read ?RestoreRuntime $hilosRestoreRuntime Restore run runtime singleton, or null when unmounted
  * @property-read ?ProtectedModeRuntime $hilosProtectedModeRuntime Protected mode runtime singleton, or null when unmounted

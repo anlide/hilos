@@ -34,6 +34,11 @@ use Hilos\Core\TruthSource\TruthSourceKeys;
 use Hilos\Database\Context\HilosDbContext;
 use Hilos\Hilos;
 use Hilos\Hilos as HilosFacade;
+use Hilos\I18n\DTO\StringsGroupSignalData;
+use Hilos\I18n\Translation\TranslationCatalog;
+use Hilos\I18n\Translation\TranslationKey;
+use Hilos\I18n\Translation\TranslationReader;
+use Hilos\I18n\Translation\TranslationTags;
 use Hilos\Socket\WebSocket\DTO\WebSocketGroupSubscribeSignalDTO;
 use Hilos\Socket\WebSocket\DTO\WebSocketGroupUnsubscribeSignalDTO;
 use Hilos\Socket\WebSocket\DTO\WebSocketGroupUpdateSubscriptionSignalDTO;
@@ -222,6 +227,9 @@ final class SignalRouterGroupSubscriptionRoutingTest extends TestCase
                     ),
                     'without-payload' => fn(WireContractCase $case) => $case->assertSent(
                         WireContractServer::frame($this->groupResponseFor(SignalRouterAdmittingTestGroup::GROUP)),
+                    ),
+                    'strings-layout' => fn(WireContractCase $case) => $case->assertSent(
+                        WireContractServer::frame($this->groupResponseFor(SignalRouterStringsTestGroup::GROUP . ':layout')),
                     ),
                 ]);
             });
@@ -484,6 +492,36 @@ final class SignalRouterMemberTestGroup extends SignalRouterAdmittingTestGroup
     }
 }
 
+final class SignalRouterStringsTestGroup extends SignalRouterAdmittingTestGroup
+{
+    public const string GROUP = 'hilos_strings';
+
+    public const GroupAddressSource ADDRESS = GroupAddressSource::PARAM;
+
+    /**
+     * @param array<string, string> $params Subscription params carried by the join frame
+     * @return StringsGroupSignalData Strings from a fixed catalog independent of the built-in layout
+     */
+    protected function buildGroupPayload(array $params): StringsGroupSignalData
+    {
+        $catalog = TranslationCatalog::fromDeclarations([
+            TranslationKey::GROUPS => [
+                'layout' => [
+                    TranslationKey::PURPOSE => 'Application menu',
+                    TranslationKey::STRINGS => [
+                        'menu_logout' => [TranslationKey::TEXT => ['ru' => 'Выйти']],
+                    ],
+                ],
+            ],
+        ], []);
+
+        return StringsGroupSignalData::fromGroup(
+            $catalog->group(explode(':', $this->fullGroupName(), 2)[1]),
+            new TranslationReader($catalog, new TranslationTags('ru', null, 'en')),
+        );
+    }
+}
+
 final class SignalRouterGroupTopologyTestDbContext extends HilosDbContext
 {
     /**
@@ -501,6 +539,7 @@ final class SignalRouterGroupTopologyTestHilos extends HilosFacade
         SignalRouterAdmittingTestGroup::GROUP => SignalRouterAdmittingTestGroup::class,
         SignalRouterMemberTestGroup::GROUP => SignalRouterMemberTestGroup::class,
         SignalRouterSnapshotTestGroup::GROUP => SignalRouterSnapshotTestGroup::class,
+        SignalRouterStringsTestGroup::GROUP => SignalRouterStringsTestGroup::class,
     ];
 
     /**

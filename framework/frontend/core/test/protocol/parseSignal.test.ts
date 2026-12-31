@@ -156,6 +156,32 @@ describe('parseSignal', () => {
           },
         })
       },
+      'strings-layout': (contractCase) => {
+        expect(
+          parseSignal(contractCase.text, GROUP_SIGNAL_SCHEMAS),
+        ).toStrictEqual({
+          ok: true,
+          signal: {
+            kind: 'project',
+            type: SIGNAL_TYPE_GROUP_RESPONSE,
+            data: {
+              group: 'hilos_strings:layout',
+              payload: {
+                strings: [
+                  {
+                    key: 'menu_logout',
+                    tag: 'ru',
+                    params: [],
+                    number: null,
+                    text: 'Выйти',
+                  },
+                ],
+              },
+            },
+            envelope: contractCase.frame,
+          },
+        })
+      },
     })
   })
 

@@ -143,6 +143,7 @@ use Demo\Chat\Core\Router\DTO\BotAgentSignalData;
 use Demo\Chat\Core\Router\DTO\BotMessageSignalData;
 use Demo\Chat\Database\ChatDbContext;
 use Demo\Chat\Database\Pages\PageCatalog;
+use Demo\Chat\Groups\Hilos\StringsGroup;
 use Demo\Chat\Hilos;
 use Demo\Chat\Pages\Hilos\Status\StatusPage;
 use Demo\Chat\Pages\Hilos\Status\StatusComponentsPage;
@@ -222,6 +223,7 @@ use Hilos\Core\Page\PageAgentInterface;
 use Hilos\Core\Page\PageAccessLevel;
 use Hilos\Core\Page\PageReach;
 use Hilos\Core\Feature\HilosFeature;
+use Hilos\Core\Group\Config\GroupAddressSource;
 use Hilos\Core\Router\SignalSource;
 use Hilos\Core\Router\SignalSourceInterface;
 use Hilos\Files\DTO\FilesPublishedSignalData;
@@ -1582,6 +1584,10 @@ final class ChatTopologyRegistryTest extends TestCase
     public function testComputedGroupRoutesCoverEveryRegisteredGroup(): void
     {
         $this->assertSame(array_keys(Hilos::GROUPS), array_keys(Hilos::getGroupRoutes()));
+        $this->assertSame(HilosAgentType::HILOS_I18N_LIBRARY, Hilos::getGroupRoutes()['hilos_strings']);
+        $groupClass = Hilos::getGroupClasses()['hilos_strings'];
+        $this->assertSame(StringsGroup::class, $groupClass);
+        $this->assertSame(GroupAddressSource::PARAM, $groupClass::ADDRESS);
     }
 
     public function testRegistryValuesAreClassStrings(): void

@@ -172,6 +172,7 @@ use Hilos\Tables\Status\HilosStatusHistoryTable;
 use Hilos\Core\Browser\Config\BrowserConfigKey;
 use Demo\Polls\Groups\Hilos\LanguagesGroup;
 use Demo\Polls\Groups\Hilos\NotificationsGroup;
+use Demo\Polls\Groups\Hilos\StringsGroup;
 use Demo\Polls\Pages\Hilos\DashboardPage;
 use Demo\Polls\Pages\Hilos\Communications\CommunicationsChannelPage;
 use Demo\Polls\Pages\Hilos\Communications\CommunicationsChannelConfigurationPage;
@@ -259,6 +260,7 @@ use Hilos\Core\Agent\Hilos\DaemonCollectorAgent;
 use Hilos\Core\Agent\Hilos\DaemonNodeAgent;
 use Hilos\Core\CLI\CliManager;
 use Hilos\Core\Feature\HilosFeature;
+use Hilos\Core\Group\Config\GroupAddressSource;
 use Hilos\Log\LogSettingsCatalog;
 use Hilos\Tables\Logs\HilosLogKeysTable;
 use Hilos\Tables\Logs\HilosLogNodesTable;
@@ -1498,6 +1500,11 @@ final class PollsTopologyRegistryTest extends TestCase
     public function testI18nSectionUsesFrameworkLibrary(): void
     {
         $this->assertContains(HilosFeature::I18N, Hilos::features());
+        $this->assertSame(HilosAgentType::HILOS_I18N_LIBRARY, Hilos::getGroupRoutes()['hilos_strings']);
+        $groupClass = Hilos::getGroupClasses()['hilos_strings'];
+        $this->assertSame(StringsGroup::class, $groupClass);
+        $this->assertSame(GroupAddressSource::PARAM, $groupClass::ADDRESS);
+
         $this->assertSame([
             I18nPage::PAGE,
             LanguagesListPage::PAGE,
@@ -1602,12 +1609,13 @@ final class PollsTopologyRegistryTest extends TestCase
         // The two frames the worker is addressed by are not its surface but the seam the
         // sessions moved behind (HIL-710): the library says what a session became or removed,
         // and this agent updates the connection or guest rows that belong to the project.
-        // The framework owns both groups. The notifications feature enables the bell's
-        // channel (HIL-721), and the i18n feature enables the available languages list.
+        // Notifications enables the bell's channel (HIL-721). I18N supplies the
+        // available languages and the shared interface strings.
         $this->assertSame(
             [
                 NotificationsGroup::GROUP => NotificationsGroup::class,
                 LanguagesGroup::GROUP => LanguagesGroup::class,
+                StringsGroup::GROUP => StringsGroup::class,
             ],
             Hilos::GROUPS,
         );

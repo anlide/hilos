@@ -28,6 +28,7 @@ use Demo\Preferans\Environment\PreferansEnvCatalog;
 use Demo\Preferans\Fs\PreferansFsContext;
 use Demo\Preferans\Groups\Hilos\LanguagesGroup;
 use Demo\Preferans\Groups\Hilos\NotificationsGroup;
+use Demo\Preferans\Groups\Hilos\StringsGroup;
 use Demo\Preferans\Legal\PreferansLegalCatalog;
 use Demo\Preferans\Notification\PreferansDeliveryChannelRegistry;
 use Demo\Preferans\Pages\Hilos\AboutPage;
@@ -182,6 +183,7 @@ final class Hilos extends HilosFacade
     public const array GROUPS = [
         NotificationsGroup::GROUP => NotificationsGroup::class,
         LanguagesGroup::GROUP => LanguagesGroup::class,
+        StringsGroup::GROUP => StringsGroup::class,
     ];
 
     public const array AGENTS = [

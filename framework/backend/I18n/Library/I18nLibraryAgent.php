@@ -31,6 +31,7 @@ use Hilos\I18n\DTO\LocaleFormats;
 use Hilos\I18n\I18nTestCommandConstants;
 use Hilos\I18n\LocaleTemplates;
 use Hilos\I18n\TabLanguageReassessment;
+use Hilos\Runtime\State\Item\HilosUsedStringGroup;
 use Hilos\Socket\Command\DTO\CommandReplyDTO;
 use Hilos\Socket\Command\DTO\CommandRequestDTO;
 use Hilos\Utils\Logger;
@@ -51,6 +52,11 @@ final class I18nLibraryAgent extends AbstractHilosAgent
         HilosDbContext::languageNames => TruthSourceOperation::ALL,
         HilosDbContext::countryNames => TruthSourceOperation::ALL,
         HilosDbContext::i18nReflows => TruthSourceOperation::ALL,
+    ];
+
+    /** @var array<string, list<TruthSourceOperation>> Full ownership includes the initial snapshot for joining nodes */
+    public const array OWNS_RT = [
+        HilosUsedStringGroup::RT_COLLECTION => TruthSourceOperation::ALL,
     ];
 
     public const string AGENT_TYPE = HilosAgentType::HILOS_I18N_LIBRARY;

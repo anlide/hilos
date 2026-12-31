@@ -20,6 +20,7 @@ use Hilos\Database\Entity\Item\Locale;
 use Hilos\Fs\Context\FsContext;
 use Hilos\Fs\DirectoryScope;
 use Hilos\Groups\AbstractHilosLanguagesGroup;
+use Hilos\Groups\AbstractHilosStringsGroup;
 use Hilos\Hilos as HilosFacade;
 use Hilos\I18n\Library\I18nLibraryAgent;
 use Hilos\I18n\Library\I18nLibraryAgentDaemon;
@@ -32,7 +33,7 @@ use PHPUnit\Framework\TestCase;
 /** Pins the framework i18n feature definition and its activation refusals. */
 final class I18nFeatureActivationTest extends TestCase
 {
-    public function testDefinitionRequiresThreePagesOneAgentOneGroupAndSixTables(): void
+    public function testDefinitionRequiresThreePagesOneAgentTwoGroupsAndSixTables(): void
     {
         $definition = (new FeatureRegistry())->definition(HilosFeature::I18N);
         $requirements = $definition->requirements();
@@ -44,7 +45,7 @@ final class I18nFeatureActivationTest extends TestCase
             AbstractHilosI18nCountriesListPage::class,
         ], $requirements->requiredPages);
         self::assertSame([HilosAgentType::HILOS_I18N_LIBRARY], $requirements->requiredAgents);
-        self::assertSame([AbstractHilosLanguagesGroup::class], $requirements->requiredGroups);
+        self::assertSame([AbstractHilosLanguagesGroup::class, AbstractHilosStringsGroup::class], $requirements->requiredGroups);
         self::assertSame([
             Language::_table,
             Country::_table,
@@ -88,6 +89,24 @@ final class I18nFeatureActivationTest extends TestCase
         $this->expectExceptionMessage(AbstractHilosLanguagesGroup::class);
 
         I18nFeatureMissingGroupHilos::validateFeatureActivation();
+    }
+
+    public function testLanguagesGroupWithoutStringsGroupRefusesStartup(): void
+    {
+        $this->expectException(IncompleteFeatureActivationException::class);
+        $this->expectExceptionMessage('HilosFeature::I18N is declared but no group in GROUPS extends '
+            . AbstractHilosStringsGroup::class);
+
+        I18nFeatureMissingStringsGroupHilos::validateFeatureActivation();
+    }
+
+    public function testStringsGroupWithoutFeatureRefusesStartup(): void
+    {
+        $this->expectException(IncompleteFeatureActivationException::class);
+        $this->expectExceptionMessage('GROUPS registers ' . I18nFeatureStringsGroup::class
+            . ' but HilosFeature::I18N is not declared in FEATURES');
+
+        I18nFeatureUndeclaredHilos::validateFeatureActivation();
     }
 
     public function testRegistrationWithoutFeatureRefusesStartup(): void
@@ -151,6 +170,7 @@ class I18nFeatureCompleteHilos extends HilosFacade
 
     public const array GROUPS = [
         I18nFeatureLanguagesGroup::GROUP => I18nFeatureLanguagesGroup::class,
+        I18nFeatureStringsGroup::GROUP => I18nFeatureStringsGroup::class,
     ];
 
     public const array AGENTS = [
@@ -225,7 +245,19 @@ final class I18nFeatureMissingGroupHilos extends I18nFeatureCompleteHilos
     public const array GROUPS = [];
 }
 
+final class I18nFeatureMissingStringsGroupHilos extends I18nFeatureCompleteHilos
+{
+    public const array GROUPS = [
+        I18nFeatureLanguagesGroup::GROUP => I18nFeatureLanguagesGroup::class,
+    ];
+}
+
 final class I18nFeatureLanguagesGroup extends AbstractHilosLanguagesGroup
+{
+    public const string SUBSCRIPTION_AGENT_TYPE = HilosAgentType::HILOS_I18N_LIBRARY;
+}
+
+final class I18nFeatureStringsGroup extends AbstractHilosStringsGroup
 {
     public const string SUBSCRIPTION_AGENT_TYPE = HilosAgentType::HILOS_I18N_LIBRARY;
 }

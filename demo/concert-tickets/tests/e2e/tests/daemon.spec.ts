@@ -1337,6 +1337,12 @@ test.describe('daemon node pages', () => {
       async ({ page }) => {
         // It follows real page subscriptions and an agent's live log.
         test.slow()
+        const windows = viewer
+          ? await watchTableSearch(page, {
+              page: HilosPages.DAEMON_AGENTS,
+              tableKey: 'hilosDaemonAgents',
+            })
+          : null
         await setAdminViewMode(viewer)
         if (!viewer) await grantAdminToSelf(expect, page)
         await page.setViewportSize({ width: 1280, height: 812 })
@@ -1367,7 +1373,17 @@ test.describe('daemon node pages', () => {
         await expect(page.getByTestId('hilos-daemon-node-solo')).toBeVisible()
         const search = page.getByTestId('hilos-table-search')
         await expect(search).toHaveAccessibleName('Search by agent id…')
+        const mark = windows ? await windows.mark() : null
         await typeInto(search, RESTART_AGENT)
+        // The previous window can already show the agent's Log link.
+        if (windows && mark) {
+          await windows.renderedSettled(
+            expect,
+            mark,
+            { node: 'standalone', search: RESTART_AGENT },
+            [RESTART_AGENT],
+          )
+        }
         const row = shownByTestId(page, `hilos-table-row-${RESTART_AGENT}`)
         await expect(row).toBeVisible()
         await expect(page.getByTestId('hilos-table-loading')).toHaveCount(0)

@@ -97,6 +97,7 @@ use Demo\Chat\Files\ChatAttachmentUploadTarget;
 use Demo\Chat\Fs\ChatFsContext;
 use Demo\Chat\Groups\Hilos\LanguagesGroup;
 use Demo\Chat\Groups\Hilos\NotificationsGroup;
+use Demo\Chat\Groups\Hilos\StringsGroup;
 use Demo\Chat\Groups\SessionGroup;
 use Demo\Chat\Auth\ChatAccountDataOwnerDirectory;
 use Demo\Chat\Auth\ChatAuthMethodDirectory;
@@ -571,6 +572,7 @@ final class Hilos extends HilosFacade
         SessionGroup::GROUP => SessionGroup::class,
         NotificationsGroup::GROUP => NotificationsGroup::class,
         LanguagesGroup::GROUP => LanguagesGroup::class,
+        StringsGroup::GROUP => StringsGroup::class,
     ];
 
     public const array AGENTS = [

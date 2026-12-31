@@ -72,6 +72,7 @@ use Demo\BinanceBtcTracker\Database\Pages\PageCatalog;
 use Demo\BinanceBtcTracker\Database\Settings\BinanceBtcTrackerSettingsCatalog;
 use Demo\BinanceBtcTracker\Groups\Hilos\LanguagesGroup;
 use Demo\BinanceBtcTracker\Groups\Hilos\NotificationsGroup;
+use Demo\BinanceBtcTracker\Groups\Hilos\StringsGroup;
 use Demo\BinanceBtcTracker\Hilos;
 use Hilos\Tests\Unit\ProjectAgentRoutes;
 use Demo\BinanceBtcTracker\Pages\Hilos\Status\StatusPage;
@@ -195,6 +196,7 @@ use Hilos\Core\Agent\Hilos\DaemonCollectorAgent;
 use Hilos\Core\Agent\Hilos\DaemonNodeAgent;
 use Hilos\Core\CLI\CliManager;
 use Hilos\Core\Feature\HilosFeature;
+use Hilos\Core\Group\Config\GroupAddressSource;
 use Hilos\Core\TruthSource\TruthSourceOperation;
 use Hilos\Database\ChangeLog\ChangeLogDatabase;
 use Hilos\Database\Database;
@@ -1424,6 +1426,11 @@ final class BinanceBtcTrackerTopologyRegistryTest extends TestCase
     public function testI18nSectionUsesFrameworkLibrary(): void
     {
         $this->assertContains(HilosFeature::I18N, Hilos::features());
+        $this->assertSame(HilosAgentType::HILOS_I18N_LIBRARY, Hilos::getGroupRoutes()['hilos_strings']);
+        $groupClass = Hilos::getGroupClasses()['hilos_strings'];
+        $this->assertSame(StringsGroup::class, $groupClass);
+        $this->assertSame(GroupAddressSource::PARAM, $groupClass::ADDRESS);
+
         $this->assertSame([
             I18nPage::PAGE,
             LanguagesListPage::PAGE,
@@ -1918,6 +1925,7 @@ final class BinanceBtcTrackerTopologyRegistryTest extends TestCase
         $this->assertSame([
             NotificationsGroup::GROUP => NotificationsGroup::class,
             LanguagesGroup::GROUP => LanguagesGroup::class,
+            StringsGroup::GROUP => StringsGroup::class,
         ], Hilos::GROUPS);
 
         $library = Hilos::AGENTS[AgentType::HILOS_NOTIFICATIONS_LIBRARY];
@@ -1984,8 +1992,8 @@ final class BinanceBtcTrackerTopologyRegistryTest extends TestCase
     {
         // The application's OWN surface is transport-only: its main page and worker push no
         // server-driven data. The one browser table is the card of the framework's people
-        // (HIL-1219), the one group is the framework's notification group, and the tables and
-        // page actions the admin sections bring are the framework's too; each pins its own above.
+        // (HIL-1219). The framework also supplies the notification and i18n groups
+        // and the admin sections' tables and page actions.
         //
         // The one frame the worker is addressed by is not its surface but the seam the sessions
         // moved behind (HIL-710): the library says what a session became, and this agent updates
@@ -1994,6 +2002,7 @@ final class BinanceBtcTrackerTopologyRegistryTest extends TestCase
         $this->assertSame([
             NotificationsGroup::GROUP => NotificationsGroup::class,
             LanguagesGroup::GROUP => LanguagesGroup::class,
+            StringsGroup::GROUP => StringsGroup::class,
         ], Hilos::GROUPS);
         $this->assertSame([HilosUserDetailBrowserTable::TABLE => HilosUserDetailBrowserTable::class], Hilos::BROWSER_TABLES);
         $this->assertSame([], MainPage::ACTIONS);

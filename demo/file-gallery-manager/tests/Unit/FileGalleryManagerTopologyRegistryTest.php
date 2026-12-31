@@ -8,6 +8,7 @@ use Hilos\Users\DTO\UserIdentityAddDoneSignalData;
 use Hilos\Users\DTO\UserIdentityAddSignalData;
 use Demo\FileGalleryManager\Constants\AgentType;
 use Demo\FileGalleryManager\Database\Pages\PageCatalog;
+use Demo\FileGalleryManager\Groups\Hilos\StringsGroup;
 use Demo\FileGalleryManager\Hilos;
 use Demo\FileGalleryManager\Pages\Hilos\AboutPage;
 use Demo\FileGalleryManager\Pages\Hilos\Analytics\BrowserSessionPage;
@@ -121,6 +122,7 @@ use Hilos\Core\Analytics\AnalyticsVisitsAgentDaemon;
 use Hilos\Core\Feature\Definition\ContactsFeature;
 use Hilos\Core\Feature\FeatureRegistry;
 use Hilos\Core\Feature\HilosFeature;
+use Hilos\Core\Group\Config\GroupAddressSource;
 use Hilos\Core\Page\HilosPageFactory;
 use Hilos\Core\Page\PageAgentInterface;
 use Hilos\Core\Page\PageReach;
@@ -395,6 +397,11 @@ final class FileGalleryManagerTopologyRegistryTest extends TestCase
     public function testGroupRegistryEntriesAreConcreteAndConsistent(): void
     {
         self::assertNotEmpty(Hilos::GROUPS);
+        self::assertSame(HilosAgentType::HILOS_I18N_LIBRARY, Hilos::getGroupRoutes()['hilos_strings']);
+        $groupClass = Hilos::getGroupClasses()['hilos_strings'];
+        self::assertSame(StringsGroup::class, $groupClass);
+        self::assertSame(GroupAddressSource::PARAM, $groupClass::ADDRESS);
+
         foreach (Hilos::GROUPS as $group => $groupClass) {
             self::assertTrue(is_subclass_of($groupClass, AbstractGroup::class));
             self::assertTrue(new ReflectionClass($groupClass)->isInstantiable());

@@ -32,6 +32,7 @@ use Demo\OnlineTesting\Environment\OnlineTestingEnvCatalog;
 use Demo\OnlineTesting\Fs\OnlineTestingFsContext;
 use Demo\OnlineTesting\Groups\Hilos\LanguagesGroup;
 use Demo\OnlineTesting\Groups\Hilos\NotificationsGroup;
+use Demo\OnlineTesting\Groups\Hilos\StringsGroup;
 use Demo\OnlineTesting\Legal\OnlineTestingLegalCatalog;
 use Demo\OnlineTesting\Notification\OnlineTestingDeliveryChannelRegistry;
 use Demo\OnlineTesting\Pages\Hilos\AboutPage;
@@ -360,6 +361,7 @@ final class Hilos extends HilosFacade
     public const array GROUPS = [
         NotificationsGroup::GROUP => NotificationsGroup::class,
         LanguagesGroup::GROUP => LanguagesGroup::class,
+        StringsGroup::GROUP => StringsGroup::class,
     ];
 
     public const array AGENTS = [

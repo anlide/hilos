@@ -972,11 +972,16 @@ The project:
 - supplies `HILOS_DEFAULT_LANGUAGE` with an exact built-in code;
 - registers the `ip_country` directory with `registerIpCountryDirectory()` in
   its `FsContext::configure()` (HIL-2310, [filesystem.md](filesystem.md#node-or-cluster));
-- registers a thin subclass of `AbstractHilosLanguagesGroup` in `Hilos::GROUPS`
-  with `I18nLibraryAgent` as its subscription owner.
+- registers thin subclasses of `AbstractHilosLanguagesGroup` and
+  `AbstractHilosStringsGroup` in `Hilos::GROUPS`, both with `I18nLibraryAgent`
+  as their subscription owner.
 
-`I18nFeature` declares the group requirement, and `FeatureActivationValidator`
-checks it at startup.
+`I18nFeature` requires both groups. At startup,
+`FeatureActivationValidator` refuses I18N when either group is missing and
+refuses either registered group when I18N is not declared. All eight demos that
+activate I18N register both server groups. The feature also mounts
+`hilosUsedStringGroups` in runtime state for the first-use records created
+after a public string-group answer is fully built.
 
 The update agent of [One Attempt At A Time](#one-attempt-at-a-time) is not a
 requirement of `I18nFeature`: the section switches on without it. Of the demos,
@@ -1074,9 +1079,9 @@ seven thin OnPush wrappers over their own `hilosI18nLanguageContext` and
 scopes. These pages too stay outside `hilosAdminViews()`; the section root
 remains its default shell.
 
-Startup refuses a missing page, agent, languages group or `ip_country` directory
-registration. The topology tests check that the six migration files are present
-after registration.
+Startup refuses a missing page, agent, `AbstractHilosLanguagesGroup`,
+`AbstractHilosStringsGroup` or `ip_country` directory registration. The topology
+tests check that the six migration files are present after registration.
 The section's e2e are organized into five family specs in binance-btc-tracker
 (Vue), file-gallery-manager (React) and preferans (Angular): language, country,
 locale, language-names and country-names. `i18n-overview.spec.ts` also lives in

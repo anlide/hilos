@@ -60,6 +60,7 @@ use Demo\EcommerceShop\Files\CatalogPictureUploadTarget;
 use Demo\EcommerceShop\Fs\EcommerceShopFsContext;
 use Demo\EcommerceShop\Groups\Hilos\LanguagesGroup;
 use Demo\EcommerceShop\Groups\Hilos\NotificationsGroup;
+use Demo\EcommerceShop\Groups\Hilos\StringsGroup;
 use Demo\EcommerceShop\Legal\EcommerceShopLegalCatalog;
 use Demo\EcommerceShop\Notification\EcommerceShopDeliveryChannelRegistry;
 use Demo\EcommerceShop\Pages\AdminCategoriesPage;
@@ -487,6 +488,7 @@ final class Hilos extends HilosFacade
     public const array GROUPS = [
         NotificationsGroup::GROUP => NotificationsGroup::class,
         LanguagesGroup::GROUP => LanguagesGroup::class,
+        StringsGroup::GROUP => StringsGroup::class,
     ];
 
     public const array AGENTS = [

@@ -371,6 +371,8 @@ or no stored locale starts at base `he`.
 The call returns null when I18N is off, the connection row or its language ID
 is missing, or the active or default language row is missing. Keep the
 ordinary response when the call returns null.
+For the public `hilos_strings:<key>` group, a null context yields an empty
+`strings` list.
 
 ### Which Set Wins
 
@@ -557,12 +559,37 @@ explicitly empty lead is carried as an empty string.
   name cannot reappear in a sentence (not in the code yet — HIL-2991).
 - Acquire and release translations with the page scope
   (not in the code yet — HIL-2997).
-- Deliver shared strings through an independent public
-  [group](../signals/subscriptions.md#group-subscription) `hilos_strings:<key>`,
-  open to guests and free of personal data (not in the code yet — HIL-2992).
-- Refuse an unknown group key and mark a group as used since startup only
-  after a successful subscription, retaining that fact until restart
-  (not in the code yet — HIL-2992).
+In an I18N project, guests and signed-in tabs can join the public group
+[`hilos_strings:<key>`](../signals/subscriptions.md#group-subscription)
+independently of a page. The entire case-sensitive suffix must name a group in
+the merged catalog. A missing or empty suffix returns
+`400 group_address_mismatch`. An unknown key returns `404 group_not_served`
+before membership. The request params have no effect on the catalog key,
+language, or parameter values.
+
+Once the socket master applies the current join (`Applied`, with its
+`groupOperationId`), the group reads the recipient's recorded language and
+locale through
+[`TabTranslations::forConnection($acceptKey)`](../../../framework/backend/I18n/Translation/TabTranslations.php).
+The session owner already settled that pair using the connection's inputs,
+including the [filtered country](#the-country-of-a-connection). Each join,
+including an explicit repeat, reads the current pair and sends one
+`group_response` to that tab. Its `payload.strings` lists that group's strings
+in catalog order. Each entry carries `key`, `tag`, `params`, `number`, and
+`text`. The params and number carry parameter names; the response carries no
+identity, connection, or parameter values. A declared empty group or a missing
+translation context yields an empty list. A phrase missed by the normal lookup
+keeps its key and parameter declarations with null tag and text. A technical
+failure while processing the current join returns `subscription_group_error`
+with `500 internal_error`.
+
+The library marks the catalog key as used after it assembles a complete
+successful answer, including an empty one, and before returning it for delivery.
+The mark is recorded once per key and lives until a clean start. Catalog reads,
+pending or stale attempts, refusals before entry, failed content assembly, and
+parameter updates create no mark. Navigation keeps this independent membership.
+Leaving the group, changing identity, or closing the connection ends the
+corresponding membership and keeps any recorded mark.
 
 For Users → Profile on `ru-RU`, suppose the complete catalog sets for the
 Profile entry are project `ru` (title `Профиль`, explicit empty breadcrumb
@@ -582,12 +609,14 @@ sign-out string, the sole candidate is the complete framework `ru` entry
   existing catalog tree and applicability checks determine the available
   tabs, whose captions use the same reader; if the owner is served, its first
   tab uses the translated `layout.tab_overview` string.
-- The shared group supplies `Выйти` from framework `ru`. The shell keeps
-  that subscription across the move to Profile (not in the code yet — HIL-2992).
+- A `hilos_strings:layout` join for stored `ru-RU` returns `menu_logout` with
+  text `Выйти`, followed by `tab_overview` with text `Обзор`, both tagged
+  `ru`. The server keeps this group membership across page navigation.
 
 On the connected Profile surface, the owner heading reads `Анна` from the
-permitted instance data. On the connected Shared header, the sign-out hint
-reads `Выйти` on both pages. See the Profile and Shared header rows of
+permitted instance data. The Shared header will use the group response to
+show `Выйти` on both pages (not in the code yet — HIL-2998).
+See the Profile and Shared header rows of
 [First Screens In Each SDK](#first-screens-in-each-sdk) for the corresponding
 rendering.
 
@@ -599,8 +628,10 @@ overrides. The examples leave each project's language selection unchanged.
 The [lookup](#which-set-wins) is the same for any available language.
 
 With Users navigation, the Users list and the Shared header connected,
-apply the supplied navigation title, session heading value and sign-out value
-with `lang` and `dir` under one decision (not in the code yet — HIL-2998).
+applying the supplied navigation title, session heading value, sign-out value,
+`lang` and `dir` under one decision remains future work
+(not in the code yet — HIL-2998). Rejoining strings groups automatically when
+the tab's language changes remains future work (not in the code yet — HIL-2994).
 The Users and Shared header rows in
 [First Screens In Each SDK](#first-screens-in-each-sdk) cover the visible
 text and arrow.

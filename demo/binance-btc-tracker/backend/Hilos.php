@@ -37,6 +37,7 @@ use Demo\BinanceBtcTracker\Environment\BinanceBtcTrackerEnvCatalog;
 use Demo\BinanceBtcTracker\Fs\BinanceBtcTrackerFsContext;
 use Demo\BinanceBtcTracker\Groups\Hilos\LanguagesGroup;
 use Demo\BinanceBtcTracker\Groups\Hilos\NotificationsGroup;
+use Demo\BinanceBtcTracker\Groups\Hilos\StringsGroup;
 use Demo\BinanceBtcTracker\Legal\BinanceBtcTrackerLegalCatalog;
 use Demo\BinanceBtcTracker\Notification\BinanceBtcTrackerDeliveryChannelRegistry;
 use Demo\BinanceBtcTracker\Pages\Hilos\AboutPage;
@@ -382,6 +383,7 @@ class Hilos extends HilosFacade
     public const array GROUPS = [
         NotificationsGroup::GROUP => NotificationsGroup::class,
         LanguagesGroup::GROUP => LanguagesGroup::class,
+        StringsGroup::GROUP => StringsGroup::class,
     ];
 
     public const array AGENTS = [

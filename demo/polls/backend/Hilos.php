@@ -143,6 +143,7 @@ use Demo\Polls\Pages\Hilos\TermsPage;
 use Demo\Polls\Pages\Hilos\TermsHistoryPage;
 use Demo\Polls\Groups\Hilos\LanguagesGroup;
 use Demo\Polls\Groups\Hilos\NotificationsGroup;
+use Demo\Polls\Groups\Hilos\StringsGroup;
 use Demo\Polls\Pages\Hilos\Security\SecurityOAuthPage;
 use Demo\Polls\Pages\Hilos\Security\SecurityOAuthProviderPage;
 use Demo\Polls\Pages\Hilos\Security\SecurityImpersonationPage;
@@ -445,6 +446,7 @@ final class Hilos extends HilosFacade
     public const array GROUPS = [
         NotificationsGroup::GROUP => NotificationsGroup::class,
         LanguagesGroup::GROUP => LanguagesGroup::class,
+        StringsGroup::GROUP => StringsGroup::class,
     ];
 
     public const array AGENTS = [

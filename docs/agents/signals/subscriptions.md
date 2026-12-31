@@ -58,7 +58,8 @@ falls away silently. See [group fan-out](../architecture/browser-source-fanout.m
 The answer carries the full name that S accepted. The refusal echoes the
 requested name so the client can match its pending join.
 Domain refusals use `group_not_served` (no registered class serves the name or
-the socket master returns `absent` to a current join), `group_forbidden`
+the target is absent within a registered family or the socket master returns
+`absent` to a current join), `group_forbidden`
 (admission denied), `group_address_mismatch` (wrong address form), or
 `group_unauthenticated` (no person on an identity-addressed connection). A
 technical failure for a current attempt uses the same refusal frame with
@@ -76,9 +77,20 @@ entity settles who may name it (`GroupAddressSource`):
 | `SINGLETON` | nobody, the group belongs to no entity | the declared name |
 | `SESSION_USER` | the SERVER, out of the identity behind the connection | `<name>:<userId>` |
 | `SESSION` | the SERVER, out of the session behind the connection | not served yet — the first group that needs it names it |
-| `PARAM` | the CLIENT, and the group class judges admission | `<name>:<id>` |
+| `PARAM` | the CLIENT, and the group class judges admission | `<name>:<id>` or `<name>:<catalogKey>` |
 
 The `hilos_languages` `SINGLETON` group admits every connection, including guests, and answers each join with the full list of available languages.
+
+The public `PARAM` group family `hilos_strings:<key>` admits guests and
+signed-in tabs. For example, `hilos_strings:layout` selects the `layout` group
+in the merged translation catalog. The entire case-sensitive suffix names the
+group; subscription params do not choose a language or supply string values.
+After the socket master applies the join, the library sends one
+`group_response` for the accepted full name to that connection, using its
+recorded language and locale. An explicit repeat join answers again with the
+tab's current pair. See
+[interface translations](../architecture/language-and-region.md#interface-translations)
+for the payload and first-use record.
 
 A class declares its name WITHOUT a param; the param travels after a colon on the
 wire, and resolution is exact name first, then the head up to the first colon. So a

@@ -110,6 +110,7 @@ use Hilos\Tables\Status\HilosStatusHistoryTable;
 use Hilos\Core\Browser\Config\BrowserConfigKey;
 use Demo\OnlineTesting\Groups\Hilos\LanguagesGroup;
 use Demo\OnlineTesting\Groups\Hilos\NotificationsGroup;
+use Demo\OnlineTesting\Groups\Hilos\StringsGroup;
 use Demo\OnlineTesting\Pages\Hilos\AboutPage;
 use Demo\OnlineTesting\Pages\Hilos\DashboardPage;
 use Demo\OnlineTesting\Pages\Hilos\LicensePage;
@@ -187,6 +188,7 @@ use Hilos\Core\Agent\Hilos\DaemonCollectorAgent;
 use Hilos\Core\Agent\Hilos\DaemonNodeAgent;
 use Hilos\Core\CLI\CliManager;
 use Hilos\Core\Feature\HilosFeature;
+use Hilos\Core\Group\Config\GroupAddressSource;
 use Hilos\Database\Settings\Library\SettingsLibraryAgent;
 use Hilos\Database\Settings\Library\SettingsLibraryAgentDaemon;
 use Hilos\Database\Settings\SettingsCatalogConstants;
@@ -1344,6 +1346,11 @@ final class OnlineTestingTopologyRegistryTest extends TestCase
     public function testI18nSectionUsesFrameworkLibrary(): void
     {
         $this->assertContains(HilosFeature::I18N, Hilos::features());
+        $this->assertSame(HilosAgentType::HILOS_I18N_LIBRARY, Hilos::getGroupRoutes()['hilos_strings']);
+        $groupClass = Hilos::getGroupClasses()['hilos_strings'];
+        $this->assertSame(StringsGroup::class, $groupClass);
+        $this->assertSame(GroupAddressSource::PARAM, $groupClass::ADDRESS);
+
         $this->assertSame([
             I18nPage::PAGE,
             LanguagesListPage::PAGE,
@@ -1901,6 +1908,7 @@ final class OnlineTestingTopologyRegistryTest extends TestCase
         $this->assertSame([
             NotificationsGroup::GROUP => NotificationsGroup::class,
             LanguagesGroup::GROUP => LanguagesGroup::class,
+            StringsGroup::GROUP => StringsGroup::class,
         ], Hilos::GROUPS);
         $library = Hilos::AGENTS[AgentType::HILOS_NOTIFICATIONS_LIBRARY];
         $this->assertSame(NotificationsLibraryAgent::class, AgentRegistry::workerClass($library));

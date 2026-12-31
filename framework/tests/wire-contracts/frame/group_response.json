@@ -20,6 +20,26 @@
           "group": "admitting_group"
         }
       }
+    },
+    "strings-layout": {
+      "from": "server",
+      "frame": {
+        "type": "group_response",
+        "data": {
+          "group": "hilos_strings:layout",
+          "payload": {
+            "strings": [
+              {
+                "key": "menu_logout",
+                "tag": "ru",
+                "params": [],
+                "number": null,
+                "text": "Выйти"
+              }
+            ]
+          }
+        }
+      }
     }
   }
 }
