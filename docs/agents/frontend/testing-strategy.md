@@ -1427,9 +1427,9 @@ session-cookie name helpers (`sessionCookie.ts`) live in
 
 The helpers of the stand's residents live in the same two homes, once for every
 demo that reaches the stand: `standGateway.mjs`, `standOAuth.mjs`, `standSms.mjs`,
-`standTelegram.mjs`, `standModel.mjs`, `standExternalModel.mjs`,
-`standFlagIcons.mjs` and `standMailbox.mjs` in `framework/frontend/scripts/`, and
-the person at the OAuth consent window in
+`standTelegram.mjs`, `standModel.mjs`, `standExternalModel.mjs`, `standFlagIcons.mjs`,
+`standCldr.mjs` and `standMailbox.mjs` in `framework/frontend/scripts/`, and the
+person at the OAuth consent window in
 `framework/frontend/e2e/standOAuthUser.ts`. A resident's helper is born here with
 its first leaf; a demo does not copy it, and keeps only a wrapper that turns a
 resident's raw answer into its own terms. The framework

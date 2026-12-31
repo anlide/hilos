@@ -7,6 +7,7 @@ namespace Hilos\StandGateway;
 use Closure;
 use Hilos\API\Router\HttpRouter;
 use Hilos\Constants\HttpConstants;
+use stdClass;
 
 /**
  * GatewayRoutes - the routes of one gateway connection, and the behavior levers on its provider routes.
@@ -53,10 +54,11 @@ final class GatewayRoutes
      * @param string $method HTTP method
      * @param string $path Route path
      * @param callable(array<string, mixed>, array<string, string>): array<string, mixed> $handler Gateway handler
+     * @param bool $preserveJsonObjects Preserve nested JSON objects as stdClass in the field array
      */
-    public function test(string $method, string $path, callable $handler): void
+    public function test(string $method, string $path, callable $handler, bool $preserveJsonObjects = false): void
     {
-        $this->router->addRoute($method, $path, self::handler($handler));
+        $this->router->addRoute($method, $path, self::handler($handler, preserveJsonObjects: $preserveJsonObjects));
     }
 
     /**
@@ -131,14 +133,13 @@ final class GatewayRoutes
     /**
      * Wraps a gateway handler into the shape the router calls.
      *
-     * The framework client posts a form; the test routes are called from Playwright,
-     * which posts JSON. Accepting both keeps one handler shape for every route, and the
-     * query string is merged in beneath the body.
+     * Bodies are decoded as JSON fields or parsed as form data, with query fields merged
+     * in beneath the body. The default JSON mode uses arrays for objects. A test route
+     * that opts in keeps nested JSON objects as stdClass and still receives a field array.
      *
      * The handler gets the request headers as its second argument; one that does not
-     * read them may leave the parameter out. What it returns reaches the router as is:
-     * a payload is answered as JSON with 200, and a response built by
-     * {@see StandGatewayTlsServer::json()} keeps its own status.
+     * read them may leave the parameter out. The router sends a payload as JSON with 200
+     * and passes through a formatted status, headers and body, including raw binary bytes.
      *
      * A route that names the fields of its path takes them from there alone, and neither the body
      * nor the query string adds to them. A call that spelled the registered path literally matched
@@ -146,11 +147,12 @@ final class GatewayRoutes
      *
      * @param callable(array<string, mixed>, array<string, string>): array<string, mixed> $handler Gateway handler
      * @param list<string> $pathFields Names of the path's placeholders in order, empty when the path has none to read
+     * @param bool $preserveJsonObjects Preserve nested JSON objects as stdClass in the field array
      * @return Closure(array{request: array<string, mixed>, params: array<int, string>}): array<string, mixed> Route handler
      */
-    private static function handler(callable $handler, array $pathFields = []): Closure
+    private static function handler(callable $handler, array $pathFields = [], bool $preserveJsonObjects = false): Closure
     {
-        return static function (array $args) use ($handler, $pathFields): array {
+        return static function (array $args) use ($handler, $pathFields, $preserveJsonObjects): array {
             $request = $args['request'];
             $fields = [];
 
@@ -168,9 +170,9 @@ final class GatewayRoutes
             $raw = $request[HttpConstants::REQUEST_KEY_BODY];
 
             if ($raw !== '') {
-                $decoded = json_decode($raw, true);
-                if (is_array($decoded)) {
-                    $fields = $decoded;
+                $decoded = json_decode($raw, associative: !$preserveJsonObjects);
+                if (is_array($decoded) || $decoded instanceof stdClass) {
+                    $fields = (array)$decoded;
                 } else {
                     parse_str($raw, $fields);
                 }

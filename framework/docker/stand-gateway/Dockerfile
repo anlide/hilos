@@ -1,15 +1,10 @@
-# The stand's gateway for every non-mail channel (HIL-492, HIL-653).
+# The stand's gateway for non-mail channels (HIL-492, HIL-653).
 #
-# A Gateway that charges real money for real messages cannot be in a test suite, and
-# a suite that skips the transport proves only that the code compiles. So the stand
-# runs its own: the provider endpoints the framework clients speak to - Telegram
-# Gateway and a generic HTTP SMS gateway - plus a handful of test-only routes that
-# let a spec declare a number absent from Telegram and wipe the state.
-#
-# What it does NOT carry is a way to read what arrived. Every caught message is
-# forwarded to Mailpit as a letter, so the one inbox a person already opens holds
-# mail, SMS and Telegram alike, and a channel added later needs a stand endpoint
-# rather than a new way to read it.
+# The stand runs its own provider endpoints over HTTPS. Message channels forward
+# caught SMS and Telegram messages to Mailpit, where the runner reads them in
+# the same inbox as mail. Other channels serve HTTP responses directly, including
+# OAuth pages, model answers, flag images and, in test mode, CLDR package manifests
+# and archives. Test routes let specs arrange provider behavior and clean up state.
 #
 # It speaks real TLS, and speaks it through the framework's own server (HIL-921): the
 # daemon verifies this gateway exactly as it verifies a provider in production, and an

@@ -5,8 +5,11 @@ declare(strict_types=1);
 namespace Hilos\StandGateway;
 
 use Hilos\API\Router\HttpRouter;
+use Hilos\Constants\AppEnv;
+use Hilos\Constants\EnvConstants;
 use Hilos\Constants\HttpConstants;
 use Hilos\Environment\Exception\EnvException;
+use Hilos\Hilos;
 use Hilos\Socket\Client\HttpClient;
 use Hilos\Socket\Exception\SocketTlsHandshakeException;
 use Hilos\Socket\Server\AbstractTlsServer;
@@ -15,10 +18,10 @@ use Socket;
 /**
  * StandGatewayTlsServer - the stand's one fake operator, assembled from its channels and served over TLS.
  *
- * One container answers for every non-mail channel rather than one per channel
- * (HIL-653): a channel is a route prefix and a mail domain here, so adding the next
- * one is a class beside {@see TelegramRoutes} and {@see SmsRoutes} plus an endpoint in
- * the stack's compose - not a new service, a new port and a new way to read it.
+ * One container serves the non-mail channels (HIL-653). Each channel registers a route
+ * prefix, and message channels also use a mail domain. A new channel adds a resident class
+ * to the shared service. A channel with a product client also needs the client's endpoint
+ * configured in the stack's Compose file.
  *
  * Only the house's own routes stay unprefixed, and there are four, because they are about
  * the gateway rather than about any channel: a reset that wipes the whole store, a health
@@ -40,7 +43,8 @@ use Socket;
  * interlocutors - the local model and the external one: the daemon asks them and a spec dictated
  * what they answer, so nothing they are told is forwarded to the mailbox. {@see FlagIconsRoutes} is
  * an interlocutor too - a file host, whose answer is a picture rather than JSON and whose call is
- * told apart by its address rather than by its body.
+ * told apart by its address rather than by its body. {@see CldrRoutes} serves synthetic npm package
+ * manifests and archives in the gateway's test mode. The Concert Tickets spec calls it directly over HTTPS.
  *
  * The gateway speaks real TLS and does it through the framework's own server (HIL-921):
  * the daemon verifies the peer on the stand exactly as it does in production, and the
@@ -65,7 +69,7 @@ final class StandGatewayTlsServer extends AbstractTlsServer
     private array $residents;
 
     /**
-     * Assembles the channels living in the gateway.
+     * Selects the gateway's residents. CLDR requires a readable APP_ENV that resolves to test mode.
      *
      * @param string $host Host to bind
      * @param int $port Port to bind
@@ -83,6 +87,17 @@ final class StandGatewayTlsServer extends AbstractTlsServer
             new ExternalModelRoutes(),
             new FlagIconsRoutes(),
         ];
+
+        try {
+            if (
+                isset(Hilos::$env[EnvConstants::APP_ENV])
+                && AppEnv::fromString(Hilos::$env[EnvConstants::APP_ENV]->string()) === AppEnv::TEST
+            ) {
+                $this->residents[] = new CldrRoutes();
+            }
+        } catch (EnvException) {
+            // An unreadable mode leaves CLDR disabled and the other residents available.
+        }
     }
 
     /**
@@ -146,7 +161,7 @@ final class StandGatewayTlsServer extends AbstractTlsServer
     }
 
     /**
-     * Start hook; the routes are assembled in the constructor and nothing is left to do.
+     * The constructor selects the residents. Each accepted connection registers their routes in its own router.
      */
     protected function onStart(): void
     {
@@ -168,7 +183,7 @@ final class StandGatewayTlsServer extends AbstractTlsServer
     }
 
     /**
-     * Test route: forget every declared number and every declared behavior.
+     * Clears the shared gateway store, including published CLDR releases.
      *
      * @param array<string, mixed> $fields Request fields (unused)
      * @return array<string, mixed> Acknowledgement

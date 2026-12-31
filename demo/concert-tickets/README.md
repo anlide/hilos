@@ -55,16 +55,18 @@ composer -d demo/concert-tickets run test:unit
 composer -d demo/concert-tickets run test:check
 ```
 
-The full browser cycle is:
+Run the full end-to-end cycle with:
 
 ```bash
 composer -d demo/concert-tickets run test:e2e-full
 ```
 
-`test:e2e-full` runs the full clean browser cycle: the activation scenarios
-(a guest's opening of the empty home and a real sign-in reaching Analytics) and
-the specs of the Daemon, Change Log, profile and account deletion areas. If a
-failed run leaves its stand up for diagnosis, clean it with:
+`test:e2e-full` runs the activation scenarios (a guest's opening of the empty
+home and a real sign-in reaching Analytics) and the specs of the Daemon, Change
+Log, profile and account deletion areas on a clean stand. The flag and CLDR specs
+call the stand gateway directly over HTTPS. The Concert Tickets test Compose
+stack sets `APP_ENV: test` on its gateway to enable CLDR. If a failed run leaves
+its stand up for diagnosis, clean it with:
 
 ```bash
 composer -d demo/concert-tickets run test:down

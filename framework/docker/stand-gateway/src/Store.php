@@ -12,10 +12,9 @@ use Closure;
  * Which numbers are declared absent from Telegram, how a provider route answers the calls
  * a spec declared a behavior for, the releases a spec sent for held answers, the world of the
  * OAuth emulator - which accounts exist at a provider, which codes and tokens it has handed
- * out, and the orders for expired codes - what the local and the external model answer next, and
- * which flag-icons files a spec prepared live in one JSON file under an exclusive lock. That is
- * the whole of the storage design, and it is enough: one runner, a few writes per suite. A
- * resident keeps no store of its own.
+ * out, and the orders for expired codes - what the local and the external model answer next,
+ * prepared flag-icons files and published CLDR release declarations share one JSON file.
+ * Writes take an exclusive lock. A resident keeps no store of its own.
  *
  * The file was forced by PHP's built-in server, which re-entered the script for every
  * request and kept nothing in memory. The gateway has been one long-lived process since
@@ -51,6 +50,7 @@ final class Store
         'externalAnswers' => [],
         'externalRequests' => [],
         'flagIcons' => [],
+        'cldr' => [],
     ];
 
     /** @var array<string, array<string, array<int, Closure(): void>>> Process-local wait handles, never stored rows */
@@ -591,20 +591,79 @@ final class Store
     {
         self::mutate(static function (array $state) use ($path, $key, $behaviorKeyPrefix): array {
             unset($state['flagIcons'][$key]);
-            foreach (['behaviors', 'releases'] as $section) {
-                foreach (array_keys($state[$section][$path] ?? []) as $behaviorKey) {
-                    // Cast because an all-digits key comes back from an array as an integer.
-                    if (str_starts_with((string)$behaviorKey, $behaviorKeyPrefix)) {
-                        unset($state[$section][$path][$behaviorKey]);
-                    }
-                }
-                if (($state[$section][$path] ?? null) === []) {
-                    unset($state[$section][$path]);
-                }
+
+            return self::forgetBehaviorPrefix($state, $path, $behaviorKeyPrefix);
+        });
+    }
+
+    /**
+     * Replaces the complete arrangement of one CLDR release.
+     *
+     * @param string $key Test publishing the release
+     * @param string $version Published version
+     * @param array<string, string> $parts Explicit package modes
+     * @param list<array{list: string, locale: string, code: string}> $omit Names absent from the release
+     */
+    public static function putCldrRelease(string $key, string $version, array $parts, array $omit): void
+    {
+        self::mutate(static function (array $state) use ($key, $version, $parts, $omit): array {
+            $state['cldr'][$key][$version] = ['parts' => $parts, 'omit' => $omit];
+
+            return $state;
+        });
+    }
+
+    /**
+     * @param string $key Test whose CLDR releases are read
+     * @return array<string, array{parts: array<string, string>, omit: list<array{list: string, locale: string, code: string}>}> Releases by version
+     */
+    public static function cldrReleases(string $key): array
+    {
+        return self::read()['cldr'][$key] ?? [];
+    }
+
+    /**
+     * Removes one test's releases and its unspent levers for both CLDR provider routes in one mutation.
+     *
+     * @param string $key Test whose releases are removed
+     * @param list<string> $paths Provider routes to clean up
+     * @param string $behaviorKeyPrefix Start of the test's behavior keys, including the separator
+     */
+    public static function forgetCldr(string $key, array $paths, string $behaviorKeyPrefix): void
+    {
+        self::mutate(static function (array $state) use ($key, $paths, $behaviorKeyPrefix): array {
+            unset($state['cldr'][$key]);
+            foreach ($paths as $path) {
+                $state = self::forgetBehaviorPrefix($state, $path, $behaviorKeyPrefix);
             }
 
             return $state;
         });
+    }
+
+    /**
+     * Removes unspent behaviors and releases for one path and the exact prefix of a test's keys.
+     *
+     * @param array<string, mixed> $state State held by the current mutation
+     * @param string $path Provider route
+     * @param string $behaviorKeyPrefix Start of the test's behavior keys, including the separator
+     * @return array<string, mixed> State with the matching keys and any emptied route buckets removed
+     */
+    private static function forgetBehaviorPrefix(array $state, string $path, string $behaviorKeyPrefix): array
+    {
+        foreach (['behaviors', 'releases'] as $section) {
+            foreach (array_keys($state[$section][$path] ?? []) as $behaviorKey) {
+                // Cast because an all-digits key comes back from an array as an integer.
+                if (str_starts_with((string)$behaviorKey, $behaviorKeyPrefix)) {
+                    unset($state[$section][$path][$behaviorKey]);
+                }
+            }
+            if (($state[$section][$path] ?? null) === []) {
+                unset($state[$section][$path]);
+            }
+        }
+
+        return $state;
     }
 
     /**
@@ -802,7 +861,7 @@ final class Store
     /**
      * Forgets every declared number, every declared behavior and every unspent release, the whole world of the OAuth
      * emulator and its orders for expired codes, every dictated model answer and every model observation, every
-     * dictation and observation of the external model, and every prepared flag-icons file.
+     * dictation and observation of the external model, every prepared flag-icons file and every published CLDR release.
      */
     public static function reset(): void
     {
@@ -824,7 +883,8 @@ final class Store
      *         stopReason?: string, status?: int}>>,
      *     externalRequests: array<string, list<array{ordinal: int, key: string, destination: string, protocol: string,
      *         model: ?string, credential: ?string, imageHashes: list<string>}>>,
-     *     flagIcons: array<string, array<string, array<string, 'valid'|'invalid'>>>
+     *     flagIcons: array<string, array<string, array<string, 'valid'|'invalid'>>>,
+     *     cldr: array<string, array<string, array{parts: array<string, string>, omit: list<array{list: string, locale: string, code: string}>}>>
      * } Current state
      */
     private static function read(): array

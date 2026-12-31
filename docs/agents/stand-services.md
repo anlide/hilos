@@ -76,30 +76,31 @@ uses must not need a package.
 A resident is a **route prefix**. `SmsRoutes::CHANNEL` is `sms`,
 `TelegramRoutes::CHANNEL` is `telegram`, `OAuthRoutes::CHANNEL` is `oauth`,
 `ModelRoutes::CHANNEL` is `model`, `ExternalModelRoutes::CHANNEL` is
-`external-model`, `FlagIconsRoutes::CHANNEL` is `flag-icons`, and every route of
-the resident hangs under `/<channel>/…`, registered through
+`external-model`, `FlagIconsRoutes::CHANNEL` is `flag-icons`, and
+`CldrRoutes::CHANNEL` is `cldr`. Every route of the resident hangs under
+`/<channel>/…`, registered through
 `src/GatewayRoutes.php` — the routes of ONE connection — by method and path,
 literal or with `{param}` placeholders.
-The gateway builds them for every connection it accepts
-(`StandGatewayTlsServer::onCreateClient()`), with a router of their own, and
-every resident registers on them: a behavior a spec
-dictated is played out on the connection that carries the call
+The constructor selects the residents. For every connection it accepts,
+`StandGatewayTlsServer::onCreateClient()` creates a router and registers
+the routes of the selected residents. A behavior a spec dictated is played
+out on the connection that carries the call
 ([Behavior Handles](#behavior-handles)), so a route has to know which connection
 that is, and it knows from the routes it was registered through. The core hands a
 route the request body as a raw string; `GatewayRoutes` turns it into fields in
 one place, the wrapper every route of every resident goes through — JSON when the
 body is JSON, a form otherwise, the query string merged in beneath — so a handler
-takes an array of fields and, when it needs them, the request headers. A provider
-route that names the fields of its path is the exception: its fields are those of
-the path and nothing else, neither the body nor the query string adding to them. A
-provider route is registered together with its key: the value of the call a
-declared behavior is scoped to.
+takes an array of fields and, when it needs them, the request headers. A test
+route can preserve nested JSON objects by passing `preserveJsonObjects` to
+`test()`, as CLDR publication does. A provider route that names the fields of
+its path takes its fields from the path alone. A provider route is registered
+together with its key, the request value that scopes a declared behavior.
 
-Why one container rather than one per channel (HIL-653): a channel here is a
-class beside `TelegramRoutes` and `SmsRoutes` plus an endpoint in the stack's
-compose — not a new service, a new port and a new way to read what it delivered
-(`src/StandGatewayTlsServer.php`, class docblock). The exact recipe is
-[Adding the Next Resident](#adding-the-next-resident).
+Channels share a container (HIL-653). A channel adds a class beside
+`TelegramRoutes` and `SmsRoutes` (`src/StandGatewayTlsServer.php`, class docblock).
+When the product calls the channel, its endpoint is configured in the stack's
+Compose file. The CLDR spec calls the Concert Tickets test gateway directly.
+[Adding the Next Resident](#adding-the-next-resident) gives the setup steps.
 
 Two things about the house are deliberate and easy to "fix" by mistake:
 
@@ -258,6 +259,9 @@ result; or the browser.
    file host (HIL-2948), prefix `flag-icons`, is one too: its answer is a
    picture, and the spec says up front what lies at an address — see
    [the flag-icons resident](#the-flag-icons-resident).
+   The CLDR registry is an interlocutor whose answers are package manifests
+   and archives. The spec publishes the releases for its own key. See
+   [the CLDR resident](#the-cldr-resident).
 3. **A redirect through the browser.** The participant is not the daemon but the
    browser: it leaves for the emulator's page and comes back on the callback
    with a code, and the daemon then exchanges that code for a token over HTTP.
@@ -433,6 +437,92 @@ held to its contract by
 through the real gateway by
 `demo/concert-tickets/tests/e2e/tests/stand-flag-icons.spec.ts`.
 
+### The CLDR Resident
+
+The CLDR resident (`src/CldrRoutes.php`, prefix `cldr`, HIL-2947) serves
+`cldr-core`, `cldr-localenames-full`, and `cldr-numbers-full` at npm-compatible
+addresses under `/cldr/{key}`. Releases `1.0.0` and `2.0.0` use synthetic data
+built on the stand, including territory groups and currency history, localized
+territory and language names, and English currency names and symbols. The
+gateway generates reproducible tarballs from that data without contacting npm
+or copying provider data (`src/CldrRelease.php`).
+
+The gateway selects the CLDR resident when its own `APP_ENV` resolves to test
+mode (`test`, `testing` or `ci`). The Concert Tickets test Compose stack sets
+`APP_ENV: test` on `concert-tickets-stand-gateway-test`. If the gateway's mode
+is missing, unreadable, unknown or outside test mode, the four CLDR routes are
+absent. Requests to their addresses receive HTTP 404 with `{"error":"Not Found"}`
+from the router.
+`POST /test/behavior` and `POST /test/release` then reject both CLDR provider
+templates with HTTP 400 and `{"ok":false,"error":"PATH_NOT_PROVIDER"}`.
+
+`POST /cldr/test/release` with `{key, version, parts?, omit?}` validates the
+declaration, then atomically replaces the whole release for that key and version.
+A key is a nonempty string of ASCII letters, digits, `_` and `-`. `parts` is a
+JSON object mapping package names to `valid`, `missing` or `invalid`. Unlisted
+packages default to `valid`. `missing` leaves that package unpublished in the
+release. `invalid` publishes the full archive's metadata and serves only the
+first half of its bytes, with HTTP 200 and a `Content-Length` that matches the
+bytes sent.
+`omit` is a JSON array of `{list, locale, code}` objects. Each removes a named
+entry in that version from the locale-names archive, with `list` set to
+`territories` or `languages`. The archive statistics describe the resulting
+files. Both options may be left out. Their empty forms are `parts: {}` and
+`omit: []`.
+
+`GET /cldr/{key}/{package}/{version}` returns a JSON manifest. `latest` picks
+the newest published release of the requested package, skipping `missing` parts
+and including `invalid` parts. An exact version stays readable after a newer
+release is published, provided that package is still published at that version.
+The manifest includes `dist.tarball`, `dist.integrity`, `dist.fileCount`, and
+`dist.unpackedSize`. `dist.tarball` uses `https://stand-gateway:18000` and points
+to `GET /cldr/{key}/{package}/-/{package}-{version}.tgz`, served as
+`application/octet-stream`. A dictated status is answered by the gateway before
+the resident runs. For requests that reach the resident, an unpublished address
+or an unknown package, version or archive filename yields HTTP 404 with
+`{"ok":false,"error":"NOT_PUBLISHED"}`.
+
+The store keeps package modes and omissions by key and version.
+`POST /cldr/test/forget` with `{key}` idempotently drops that key's CLDR releases,
+queued behaviors, and queued signals to release held answers on both CLDR
+routes. Other keys keep their state.
+
+For a one-time refusal, use `dictateGatewayBehavior()` from `standGateway.mjs`
+with the registered route template (`CLDR_MANIFEST_PATH` or `CLDR_ARCHIVE_PATH`)
+and `cldrBehaviorKey(key, packageName)`. The behavior key is `<key>:<package>`
+for every version of that package on the selected route. `cldrBaseUrl(key)`
+appends `/cldr/{key}` to the runner's gateway URL. `cldrCountryName()` and
+`cldrLanguageName()` give the synthetic names for assertions.
+[standCldr.mjs](../../framework/frontend/scripts/standCldr.mjs) and
+[Behavior Handles](#behavior-handles) cover the helper and the levers.
+
+The example runs against a gateway with CLDR enabled.
+
+```js
+const key = cldrKey()
+const [packageName] = CLDR_PACKAGES
+
+try {
+  await publishCldrRelease(key, CLDR_RELEASE_NEW)
+  const manifestUrl = `${cldrBaseUrl(key)}/${packageName}/latest`
+
+  await dictateGatewayBehavior(
+    CLDR_MANIFEST_PATH,
+    cldrBehaviorKey(key, packageName),
+    { status: 503 },
+  )
+  await fetch(manifestUrl) // 503 {"ok":false,"error":"STATUS_DICTATED"}
+  const response = await fetch(manifestUrl) // 200, the published manifest
+  const { dist } = await response.json()
+  await fetch(dist.tarball) // 200, the archive
+} finally {
+  await forgetCldr(key)
+}
+```
+
+The Concert Tickets scenario exercises the resident over HTTPS.
+[stand-cldr.spec.ts](../../demo/concert-tickets/tests/e2e/tests/stand-cldr.spec.ts)
+
 ## What a Resident Catches Is Read as Mail
 
 For a message channel, and only for one. The gateway carries no way to read what
@@ -483,10 +573,11 @@ keep it.
 Whatever a spec arranges up front — which numbers are declared absent from
 Telegram, the queues of declared behaviors, the world of the OAuth provider:
 which accounts exist at it, and the codes and tokens it has handed out, the
-queues of the local model's dictated answers, and which picture each prepared
-flag-icons address holds, by key, version and code — lives in one JSON file under
-an exclusive lock, `/tmp/stand-gateway-state.json` (`src/Store.php`, `PATH`). That
-is the whole storage design, and it is enough: one runner, a few writes per suite.
+queues of the local model's dictated answers, which picture each prepared
+flag-icons address holds, by key, version and code, and the CLDR release
+declarations by key and version — lives in one JSON file under an exclusive lock,
+`/tmp/stand-gateway-state.json` (`src/Store.php`, `PATH`). That is the whole
+storage design, and it is enough: one runner, a few writes per suite.
 
 The file was forced by PHP's built-in server, which re-entered the script for
 every request and kept nothing in memory. Since the gateway moved onto the
@@ -501,9 +592,9 @@ docblock). What arrived is deliberately not in the file either — it left as a
 letter — so the store holds only the arrangement.
 
 **Wiping is a handle**: `POST /test/reset` forgets everything — declared
-behaviors, the provider's world, the model's dictated answers and the prepared
-flag-icons files with it (`Store::reset()`). It is a whole-store wipe, so it is
-for a spec that genuinely needs a clean slate and not for ordinary isolation:
+behaviors, the provider's world, the model's dictated answers, the prepared
+flag-icons files and the CLDR releases (`Store::reset()`). It is a whole-store
+wipe, so it is for a spec that genuinely needs a clean slate and not for ordinary isolation:
 everything the store holds is keyed by the value a spec coined (a number, an
 account id, the string a model's prompt carries, the key in a flag file's
 address), and a unique value per test isolates it already. Calling reset
@@ -753,25 +844,28 @@ and name it before writing.
    alone. No test half when there is nothing to arrange up front, as with SMS.
    For an interlocutor the test half is where the spec dictates the answer
    (`POST /model/test/answer`, `POST /external-model/test/answer`,
-   `POST /flag-icons/test/image`). A resident a BROWSER visits registers its
-   screens through `page()` instead — no key, no levers, and no declaration can
-   name such a path.
+   `POST /flag-icons/test/image`, `POST /cldr/test/release`). The CLDR resident
+   also has a [key-specific cleanup handle](#the-cldr-resident).
+   A resident a BROWSER visits registers its screens through `page()` instead —
+   no key, no levers, and no declaration can name such a path.
 3. **One entry in the `$residents` list of `StandGatewayTlsServer`'s
-   constructor** — `new <Channel>Routes()` beside the ones that are there.
+   constructor.** The constructor includes `CldrRoutes` when the gateway's
+   `APP_ENV` resolves to test mode.
 4. **The class in namespace `Hilos\StandGateway`, one class per file, named as
    the file.** `bin/serve.php` loads classes by name from `src/`, so there is no
    list of files to add to — and a class from outside `src/` and the framework
    is not found at all.
-5. **The service and the endpoint in every stack's compose** —
+5. **The shared gateway service and an endpoint for any product client** —
    `demo/{chat,tasks,polls}/docker/docker-compose.{local,dev,test}.yml`. The
    gateway service is one per stack, built from
    `framework/docker/stand-gateway`, mounting the framework read-only, carrying
    the network alias `stand-gateway`, with `MAILPIT_SMTP_HOST` pointing at that
-   stack's Mailpit; a resident adds no service, only the daemon's endpoint for
-   it — `https://stand-gateway:18000/<channel>…` — and, if the daemon needs one,
-   a credential (`TELEGRAM_GATEWAY_TOKEN`).
-6. **A daemon environment variable that swaps the production address for the
-   emulator's** — the way `SMS_ENDPOINT_URL` and `TELEGRAM_GATEWAY_ENDPOINT_URL`
+   stack's Mailpit. A product client uses `https://stand-gateway:18000/<channel>…`
+   and a credential if it needs one (`TELEGRAM_GATEWAY_TOKEN`). A test that
+   calls the channel directly uses the runner's gateway URL and CA trust, as
+   the Concert Tickets CLDR spec does on the test stack whose gateway enables CLDR.
+6. **For a daemon client, an environment variable that selects the emulator's
+   address** — the way `SMS_ENDPOINT_URL` and `TELEGRAM_GATEWAY_ENDPOINT_URL`
    do. The switch is one address in the daemon's configuration, not a DNS trick
    and not a code path that knows it is on a stand. Where the product reads the
    address per role, set that role's key. Framework moderation supplies two role
@@ -814,6 +908,8 @@ and name it before writing.
    `standModel.mjs`, `dictateExternalModelAnswer()` in `standExternalModel.mjs`,
    `setFlagImage()` in `standFlagIcons.mjs`), with the key coined by `modelKey()`
    of `standModel.mjs` for both models and by `flagIconsKey()` for the files.
+   For CLDR, `standCldr.mjs` provides `cldrKey()`, `publishCldrRelease()` and
+   `forgetCldr()`. See [the registry example](#the-cldr-resident).
    A wrapper that turns the resident's raw answer into somebody's terms lives
    with whoever PARSES the answer, because the gateway hands back raw text and
    belongs to no demo. The moderation verdict is parsed by the framework's

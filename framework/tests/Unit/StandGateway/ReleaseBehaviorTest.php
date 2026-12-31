@@ -5,11 +5,16 @@ declare(strict_types=1);
 namespace Hilos\Tests\Unit\StandGateway;
 
 use Hilos\API\Router\HttpRouter;
+use Hilos\Constants\EnvConstants;
 use Hilos\Constants\HttpConstants;
 use Hilos\Core\EventLoop\EventLoop;
+use Hilos\Environment\EnvAccessor;
+use Hilos\Environment\Exception\EnvInvalidValueException;
+use Hilos\Hilos;
 use Hilos\Socket\Client\AbstractClient;
 use Hilos\Socket\Transport\PlainSocketTransport;
 use Hilos\StandGateway\Behavior;
+use Hilos\StandGateway\InvalidBehaviorException;
 use Hilos\StandGateway\StandGatewayHttpClient;
 use Hilos\StandGateway\StandGatewayTlsServer;
 use Hilos\StandGateway\Store;
@@ -26,8 +31,8 @@ use Socket;
  *
  * Every connection is the one the gateway builds for a call it accepts - every resident's routes
  * and the house's own - with the bare socket in place of TLS, so a call, a declaration and a release
- * all go through the routes the stand serves. The held answers are the local model's, the provider
- * route whose answer a spec dictates and which forwards nothing to a mailbox.
+ * all go through the routes the stand serves. The local model supplies answers held for release.
+ * The CLDR cases check which modes register the resident and delay a published manifest once.
  */
 final class ReleaseBehaviorTest extends TestCase
 {
@@ -453,6 +458,155 @@ final class ReleaseBehaviorTest extends TestCase
 
         $this->assertSame('', $this->receive($forgotten), 'The forgotten key\'s release is gone');
         $this->assertSame('kept answer', $this->answerOf($this->receive($kept))['response']);
+    }
+
+    /** @return iterable<string, array{?string, bool}> Gateway modes that must leave the registry disabled */
+    public static function disabledCldrEnvironments(): iterable
+    {
+        yield 'unset' => [null, false];
+        yield 'empty' => ['', false];
+        yield 'unknown' => ['unknown', false];
+        yield 'local' => ['local', false];
+        yield 'dev' => ['dev', false];
+        yield 'staging' => ['staging', false];
+        yield 'prod' => ['prod', false];
+        yield 'unreadable test mode' => ['test', true];
+    }
+
+    /**
+     * @param ?string $mode Value of APP_ENV, or null to unset it
+     * @param bool $failTypedRead Whether the APP_ENV reader fails after a successful isset
+     */
+    #[DataProvider('disabledCldrEnvironments')]
+    public function testCldrIsAbsentOutsideTestMode(?string $mode, bool $failTypedRead): void
+    {
+        $previousEnv = Hilos::$env;
+        $env = new EnvAccessor();
+        $unreadableEnv = null;
+        if ($failTypedRead) {
+            $unreadableEnv = new class extends EnvAccessor {
+                public bool $appEnvRead = false;
+
+                public function typeFor(EnvConstants|string $name): string
+                {
+                    if ($name === EnvConstants::APP_ENV || $name === EnvConstants::APP_ENV->name) {
+                        $this->appEnvRead = true;
+                        throw new EnvInvalidValueException('The APP_ENV type cannot be read');
+                    }
+
+                    return parent::typeFor($name);
+                }
+            };
+            $env = $unreadableEnv;
+        }
+
+        $appEnv = EnvConstants::APP_ENV->name;
+        $this->assertTrue(putenv($mode === null ? $appEnv : "$appEnv=$mode"));
+        $env->init(dirname(__DIR__, 3) . '/docker/stand-gateway');
+        Hilos::$env = $env;
+
+        try {
+            if ($unreadableEnv !== null) {
+                $this->assertTrue(isset(Hilos::$env[EnvConstants::APP_ENV]));
+                $this->assertFalse($unreadableEnv->appEnvRead);
+            }
+
+            Store::putCldrRelease('control', '1.0.0', ['cldr-numbers-full' => 'missing'], []);
+            $behaviorKey = 'control:cldr-core';
+            $manifestPath = '/cldr/{key}/{package}/{version}';
+            $archivePath = '/cldr/{key}/{package}/-/{file}';
+            Store::pushBehavior($manifestPath, $behaviorKey, Behavior::fromFields(['delayMs' => 100]));
+            Store::pushBehavior($archivePath, $behaviorKey, Behavior::fromFields(['awaitRelease' => true]));
+            Store::pushRelease($manifestPath, $behaviorKey);
+            Store::pushRelease($archivePath, $behaviorKey);
+            Store::pushRelease($archivePath, $behaviorKey);
+            $snapshot = file_get_contents('/tmp/stand-gateway-state.json');
+            $this->assertIsString($snapshot);
+            $notFound = ['error' => 'Not Found'];
+            $refused = ['ok' => false, 'error' => InvalidBehaviorException::PATH_NOT_PROVIDER];
+
+            $this->assertSame($notFound, $this->request(
+                'POST', '/cldr/test/release', ['key' => 'control', 'version' => '2.0.0'], HttpConstants::HTTP_NOT_FOUND,
+            ));
+            if ($unreadableEnv !== null) {
+                $this->assertTrue($unreadableEnv->appEnvRead);
+            }
+            $this->assertSame($snapshot, file_get_contents('/tmp/stand-gateway-state.json'));
+            $this->assertSame($notFound, $this->request(
+                'POST', '/cldr/test/forget', ['key' => 'control'], HttpConstants::HTTP_NOT_FOUND,
+            ));
+            $this->assertSame($snapshot, file_get_contents('/tmp/stand-gateway-state.json'));
+
+            foreach (['/cldr/control/cldr-core/1.0.0', '/cldr/control/cldr-core/-/cldr-core-1.0.0.tgz'] as $url) {
+                $this->assertSame($notFound, $this->request('GET', $url, status: HttpConstants::HTTP_NOT_FOUND));
+            }
+            foreach ([$manifestPath, $archivePath] as $path) {
+                $fields = ['path' => $path, 'key' => $behaviorKey];
+                $this->assertSame($refused, $this->request(
+                    'POST', '/test/behavior', $fields + ['delayMs' => 60000], HttpConstants::HTTP_BAD_REQUEST,
+                ));
+                $this->assertSame($snapshot, file_get_contents('/tmp/stand-gateway-state.json'));
+                $this->assertSame($refused, $this->request('POST', '/test/release', $fields, HttpConstants::HTTP_BAD_REQUEST));
+                $this->assertSame($snapshot, file_get_contents('/tmp/stand-gateway-state.json'));
+            }
+
+            $this->assertSame(['ok' => true], $this->request('GET', '/test/health'));
+            $this->assertSame(['ok' => true], $this->request('POST', '/flag-icons/test/forget', ['key' => 'control']));
+            $this->assertSame($snapshot, file_get_contents('/tmp/stand-gateway-state.json'));
+        } finally {
+            Hilos::$env = $previousEnv;
+        }
+    }
+
+    /** @return iterable<string, array{string}> Canonical spellings of the gateway's test mode */
+    public static function enabledCldrEnvironments(): iterable
+    {
+        yield 'test' => ['test'];
+        yield 'testing' => ['testing'];
+        yield 'ci' => ['ci'];
+    }
+
+    /** @param string $mode Value of APP_ENV that enables the registry */
+    #[DataProvider('enabledCldrEnvironments')]
+    public function testCldrInTestModePublishesAndDelaysOneManifest(string $mode): void
+    {
+        $previousEnv = Hilos::$env;
+        $env = new EnvAccessor();
+        $this->assertTrue(putenv(EnvConstants::APP_ENV->name . "=$mode"));
+        $env->init(dirname(__DIR__, 3) . '/docker/stand-gateway');
+        Hilos::$env = $env;
+
+        try {
+            $key = ['key' => 'release-a'];
+            $path = '/cldr/release-a/cldr-core/latest';
+            $notPublished = ['ok' => false, 'error' => 'NOT_PUBLISHED'];
+            $this->assertSame($notPublished, $this->request('GET', $path, status: HttpConstants::HTTP_NOT_FOUND));
+            $this->assertSame(['ok' => true], $this->request('POST', '/cldr/test/release', $key + ['version' => '2.0.0']));
+            $manifest = $this->request('GET', $path);
+            $this->assertSame('cldr-core', $manifest['name']);
+            $this->assertSame('2.0.0', $manifest['version']);
+
+            $this->assertSame(['ok' => true], $this->request('POST', '/test/behavior', [
+                'path' => '/cldr/{key}/{package}/{version}',
+                'key' => 'release-a:cldr-core',
+                'delayMs' => 60000,
+            ]));
+            [$held, $peer] = $this->send('GET', $path, []);
+            $this->assertSame('', $this->receive($peer), 'The manifest stays back until the delay is over');
+
+            // Move this client's monotonic deadline into the past without waiting.
+            new ReflectionProperty(StandGatewayHttpClient::class, 'releaseAt')->setValue($held, 0.0);
+            $held->write();
+            $this->assertSame($manifest, $this->answerOf($this->receive($peer)));
+            $this->assertSame($manifest, $this->request('GET', $path));
+
+            $this->assertSame(['ok' => true], $this->request('POST', '/cldr/test/forget', $key));
+            $this->assertSame($notPublished, $this->request('GET', $path, status: HttpConstants::HTTP_NOT_FOUND));
+            $this->assertSame(['ok' => true], $this->request('GET', '/test/health'));
+            $this->assertSame(['ok' => true], $this->request('POST', '/flag-icons/test/forget', $key));
+        } finally {
+            Hilos::$env = $previousEnv;
+        }
     }
 
     /**

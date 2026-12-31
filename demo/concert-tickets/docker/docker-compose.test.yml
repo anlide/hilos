@@ -81,13 +81,10 @@ services:
     networks:
       - hilos-concert-tickets-test-network
 
-  # The stand's gateway for every non-mail channel (HIL-492, HIL-653): the daemon
-  # points the SMS transport, the OAuth provider emulator and the moderation model
-  # here, so each is a real HTTP exchange, and everything the gateway catches it
-  # forwards to concert-tickets-mailpit-test as a letter. That is why there is no
-  # reader beside it - what arrived is read in the same inbox as mail, by the
-  # runner and by a person alike. Built from the framework so every demo adopts it
-  # unchanged. No host ports: nothing outside the stack talks to it.
+  # The stand gateway handles real HTTPS exchanges (HIL-492, HIL-653). It forwards
+  # caught SMS and Telegram messages to concert-tickets-mailpit-test. It also serves
+  # direct HTTP responses, including flag images and CLDR packages for stand specs.
+  # The gateway is reachable only inside the stack.
   concert-tickets-stand-gateway-test:
     cpu_shares: ${HILOS_STAND_CPU_SHARES:-0}
     build:
@@ -100,6 +97,7 @@ services:
     volumes:
       - ../../../framework:/hilos/framework:ro
     environment:
+      APP_ENV: test
       MAILPIT_SMTP_HOST: concert-tickets-mailpit-test
       MAILPIT_SMTP_PORT: 1025
       # What the healthcheck below trusts: it reaches the gateway over TLS as well.
