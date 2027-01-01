@@ -1723,7 +1723,7 @@ implementation responsible for that rule.
 | **Drain** | The internal `NodeDrainControl::request()` is an explicit request to the current leader with a majority. The leader uses the placement mode control and waits for the source to confirm the drain. Operator command (not in the code yet — HIL-2790). Administrator confirmation (not in the code yet — HIL-2798) | Read the original record with `status()`, passing the source start and block revision together. Repeating a request for an existing drain under the same block returns its recorded progress or outcome when known. A successor reconciles outstanding orders before continuing |
 | **Lift the block** | `php cli.php cluster:uncordon <nodeId> [--cancel-drain]` uses the closed command port. The leader checks quorum and the node's own mode statement. It reads a blocked node's drain before ordering it open | An unfinished or unread drain requires explicit consent. Success reports the confirmed open mode, revision, drain and both readiness readings. Repeat manually to check an unknown outcome or an unavailable browser entrance |
 | **Admit a node** | `php cli.php cluster:join <nodeId>` on the closed command port of any node reaches the current leader. Acceptance requires quorum and a completed handshake with a working link for a remote target | Compare the node id and accepted start with the target's current run. Correct a refused prerequisite before retrying. Repeat manually after `pending` or `unknown` |
-| **Change one vote** | The internal `VoterSetControl` on the current leader with a majority at each step, adding one ready candidate or removing one voter. Operator command to add one (not in the code yet — HIL-2792). Operator command to remove one (not in the code yet — HIL-2793) | Competing changes are refused. Before starting another change, verify the confirmed outcome of this same transition and the corresponding voter set and majority threshold with the current leader holding quorum. A refusal leaves the previously accepted voter set in force |
+| **Change one vote** | The internal `VoterSetControl` on the current leader with a majority at each step, adding one ready candidate or removing one voter. `php cli.php cluster:vote:grant <nodeId>` on the closed command port of any node asks the leader to add one. Operator command to remove one (not in the code yet — HIL-2793) | Competing changes are refused. Before starting another change, verify the confirmed outcome of this same transition and the corresponding voter set and majority threshold with the current leader holding quorum. A refusal leaves the previously accepted voter set in force |
 
 **Drain admission.** A drain for a node whose uncordon is in progress returns
 `busy`. After checking authority, quorum and the node's own mode statement,
@@ -2208,7 +2208,7 @@ intermediate thresholds, is in [Changing The Voter Set](voter-set-change.md).
 | Uncordon reports `drain_active` or `drain_unconfirmed` | Check the mode, revision and drain status when present. `drain_unconfirmed` can report just the reason and the consent hint. Repeat with `--cancel-drain` to consent to retiring the unfinished or unread drain record |
 | Uncordon has an unknown outcome or the browser entrance is unavailable | Repeat manually with the same node id. An already open node returns its existing revision and the current readiness readings |
 | Admission retried, first answer arrives late | Compare the accepted id and start with the node's current ones and ignore an answer about an earlier run (`NodeAdmissionOutcome::matchesAccepted()`). A retry or a return keeps the node's one registry entry and does not lift its block |
-| Vote change retried, first answer arrives late | While the outcome of this transition is unknown, start no other change and send the same command again with the same identifier: the leader reports on the change, carries it out, or refuses it when the voter set number has moved on, as in [R8](voter-set-change.md#r8-recognizing-a-repeated-command). The leader applies the retried change at most once and discards a late reply from an earlier transition even if the voter or threshold matches |
+| Vote change retried, first answer arrives late | While the outcome of this transition is unknown, start no other change and send the same command again with the same identifier: the leader reports on the change, carries it out, or refuses it when the voter set number has moved on, as in [R8](voter-set-change.md#r8-recognizing-a-repeated-command). The leader applies the retried change at most once and discards a late reply from an earlier transition even if the voter or threshold matches. `cluster:vote:grant` prints that identifier with the number the change starts from, and its `--change=<number>-<identifier>` sends the same command again. Repeating the grant by name alone is safe too, because the voter set holds at most one pair for a name |
 
 ### R4 operator and administrator actions
 
@@ -2315,7 +2315,15 @@ The command reads the daemon through its local command socket and returns
   accepted start against the current run. A repeat reads work readiness again.
   After a refusal, correct the reported prerequisite first. Check the target
   node's log when the leader has no handshake reason.
-- Add one vote (not in the code yet — HIL-2792).
+- [`php cli.php cluster:vote:grant <nodeId>`](../cli/commands.md#system-commands)
+  asks the leader to give one master a vote. The node has to run as a master,
+  to have saved the current voter set, and to be linked to every voter and to
+  every live master the leader is linked to. While any voter is offline, no
+  vote can be given to a new master. A granted vote and a vote the master has
+  already exit 0 with the voter set and its majority on stdout. A refusal and
+  an unknown outcome are reported on stderr with exit 1. After a refusal,
+  correct the reported reason first. After an unknown outcome, run the line the
+  command has printed: its `--change` reports on the same change or finishes it.
 - Remove one vote (not in the code yet — HIL-2793).
 
 **Administration.** Show status and progress in Vue (not in the code yet — HIL-2797).

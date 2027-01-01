@@ -280,7 +280,7 @@ final class PeerLinkCertificateNameTest extends TestCase
         $link = $this->link($near, $dialer, new NamedPeerTestTransport($near, self::REMOTE_NODE), $server);
         $address = new PeerAddress('10.0.0.2', 8095);
         $handshake = $this->readLocalHandshake($link, $far, $dialer, $address);
-        $this->assertSame(71, $handshake->protocolVersion);
+        $this->assertSame(72, $handshake->protocolVersion);
         $this->assertEquals(PeerTestLimits::onWire(), $handshake->limits);
         $this->assertEquals(PeerTestVoting::forRole(self::LOCAL_NODE), $handshake->voting);
 

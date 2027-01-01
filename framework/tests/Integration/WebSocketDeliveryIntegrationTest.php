@@ -2156,7 +2156,7 @@ final class WebSocketDeliveryIntegrationTest extends TestCase
             $welcome = PeerDTO::fromWire($next->deliveredFrames('socket')[0]);
             self::assertInstanceOf(PeerHelloDTO::class, $hello);
             self::assertInstanceOf(PeerWelcomeDTO::class, $welcome);
-            self::assertSame([71, 71], [$hello->protocolVersion, $welcome->protocolVersion]);
+            self::assertSame([72, 72], [$hello->protocolVersion, $welcome->protocolVersion]);
 
             $order = new PlacementId('serving', 1, 1);
             $entry = new PeerPlacedAgentEntry($agent, null, $order, PlacementState::Started, workerStarted: true);

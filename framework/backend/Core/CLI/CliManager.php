@@ -38,6 +38,7 @@ use Hilos\Core\CLI\Commands\ClusterCordonCommand;
 use Hilos\Core\CLI\Commands\ClusterJoinCommand;
 use Hilos\Core\CLI\Commands\ClusterReloadCommand;
 use Hilos\Core\CLI\Commands\ClusterUncordonCommand;
+use Hilos\Core\CLI\Commands\ClusterVoteGrantCommand;
 use Hilos\Core\CLI\Commands\ClusterTestAgentCancelCommand;
 use Hilos\Core\CLI\Commands\ClusterTestAgentPlaceCommand;
 use Hilos\Core\CLI\Commands\ClusterTestClientAttachCommand;
@@ -239,6 +240,7 @@ class CliManager
         $this->commands[CliCommands::CLUSTER_CORDON] = new ClusterCordonCommand();
         $this->commands[CliCommands::CLUSTER_UNCORDON] = new ClusterUncordonCommand();
         $this->commands[CliCommands::CLUSTER_JOIN] = new ClusterJoinCommand();
+        $this->commands[CliCommands::CLUSTER_VOTE_GRANT] = new ClusterVoteGrantCommand();
         $this->commands[CliCommands::CLUSTER_NODES] = new ClusterNodesCommand();
         $this->commands[CliCommands::CLUSTER_RELOAD] = new ClusterReloadCommand();
         $this->commands[CliCommands::CLUSTER_TLS_CA] = new ClusterTlsCaCommand();

@@ -68,6 +68,7 @@ final class RandomSourceRule implements CodeStyleRule
         'Core/CLI/Commands/ClusterNodesCommand.php',
         'Core/CLI/Commands/ClusterReloadCommand.php',
         'Core/CLI/Commands/ClusterTestInspectCommand.php',
+        'Core/CLI/Commands/ClusterVoteGrantCommand.php',
         'Core/CLI/Commands/CommandChannelClientTrait.php',
         'Core/CLI/Commands/ConnectionTestDropCommand.php',
         'Core/CLI/Commands/PingCommand.php',

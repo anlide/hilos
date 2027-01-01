@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Unit;
 
+use Hilos\Cluster\ClusterCommandConstants;
 use Hilos\Constants\CliCommands;
 use Hilos\Constants\CommandConstants;
 use Hilos\Core\Agent\AbstractAgent;
@@ -52,6 +53,8 @@ final class TestOnlyCommandRegistryTest extends TestCase
         $this->assertFalse(TestOnlyCommandRegistry::isTestOnly(CliCommands::CLUSTER_CORDON));
         $this->assertFalse(TestOnlyCommandRegistry::isTestOnly(CliCommands::CLUSTER_UNCORDON));
         $this->assertFalse(TestOnlyCommandRegistry::isTestOnly(CliCommands::CLUSTER_JOIN));
+        $this->assertFalse(TestOnlyCommandRegistry::isTestOnly(CliCommands::CLUSTER_VOTE_GRANT));
+        $this->assertFalse(TestOnlyCommandRegistry::isTestOnly(ClusterCommandConstants::VOTE_STATUS_COMMAND));
     }
 
     public function testANameNoAgentDeclaresIsJudgedAllTheSame(): void

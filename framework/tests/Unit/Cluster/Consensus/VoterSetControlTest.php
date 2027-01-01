@@ -168,7 +168,53 @@ final class VoterSetControlTest extends TestCase
 
         $this->control->grant('c', 1, 'grant c', $this->caller());
 
-        $this->assertSame(VoterChangeRefusal::AlreadyVoter, $this->told[0]->refusal, 'The former pair is removed first');
+        $this->assertSame(VoterChangeRefusal::VoterFileReplaced, $this->told[0]->refusal, 'The former pair is removed first');
+    }
+
+    public function testAVoteForAVoterTheLeaderHasNoWorkingLinkToIsRefusedAsUnavailable(): void
+    {
+        $this->lead(online: ['a', 'b', 'd']);
+        $record = $this->coordinator->voterRecord();
+
+        $this->control->grant('c', 1, 'grant c', $this->caller());
+
+        $this->assertEquals(
+            [new VoterChangeOutcome(VoterChangeResult::Refused, VoterChangeRefusal::VoterUnavailable, $record, 2)],
+            $this->told,
+            'The leader cannot tell whether this master still has the file its vote belongs to',
+        );
+        $this->assertSame($record, $this->coordinator->voterRecord());
+    }
+
+    public function testAReadingWithoutANumberIsToldTheCurrentOneOnceTheRecordIsAccepted(): void
+    {
+        $this->start();
+        $this->assertSame(VoterChangeRefusal::NotLeader, $this->control->read('drop c', null)->refusal);
+        $this->lead();
+        $base = $this->coordinator->voterRecord();
+        $this->assertEquals(new VoterChangeOutcome(VoterChangeResult::NotStarted, null, $base, 2), $this->control->read('drop c', null));
+
+        $this->control->grant('d', 1, 'grant d', $this->caller());
+        $this->assertEquals(
+            new VoterChangeOutcome(VoterChangeResult::NotStarted, null, $base, 2),
+            $this->control->read('drop c', null),
+            'The accepted record stands while the candidate of another change is being asked',
+        );
+        $this->answer('d', $this->saved('d', $base, self::VOTERS));
+        $written = $this->coordinator->voterRecord();
+        $changeInFlight = new VoterChangeOutcome(VoterChangeResult::Refused, VoterChangeRefusal::ChangeInFlight, $written, 3);
+        $this->assertEquals($changeInFlight, $this->control->read('drop c', null));
+
+        $this->coordinator->tick(2.0);
+        $this->answer('b');
+        $this->answer('c');
+        $this->assertEquals(new VoterChangeOutcome(VoterChangeResult::NotStarted, null, $written, 3), $this->control->read('drop c', null));
+        $this->assertEquals(
+            new VoterChangeOutcome(VoterChangeResult::Refused, VoterChangeRefusal::StaleNumber, $written, 3),
+            $this->control->read('drop c', 1),
+            'The refusal names the voter set a new command starts from',
+        );
+        $this->assertSame($written, $this->coordinator->voterRecord(), 'Reading started nothing');
     }
 
     public function testAVoteIsGivenOnceTheCandidateAnsweredWithItsStateAndAMajorityOfTheNewSetSavedTheRecord(): void
@@ -272,12 +318,9 @@ final class VoterSetControlTest extends TestCase
             new VoterChangeOutcome(VoterChangeResult::Refused, VoterChangeRefusal::ChangeInFlight, $written, 3),
         ], $first, 'The identifier is compared before the number');
         $this->assertEquals($inFlight, $this->control->read('grant d', 1));
-        $this->assertEquals(
-            new VoterChangeOutcome(VoterChangeResult::Refused, VoterChangeRefusal::StaleNumber, $written, 3),
-            $this->control->read('drop c', 1),
-            'The refusal names the voter set a new command starts from',
-        );
-        $this->assertEquals(new VoterChangeOutcome(VoterChangeResult::NotStarted, null, $written, 3), $this->control->read('drop c', 2));
+        $changeInFlight = new VoterChangeOutcome(VoterChangeResult::Refused, VoterChangeRefusal::ChangeInFlight, $written, 3);
+        $this->assertEquals($changeInFlight, $this->control->read('drop c', 1), 'The next leader could still cancel this voter set');
+        $this->assertEquals($changeInFlight, $this->control->read('drop c', 2));
         $this->assertSame([], $this->told, 'The first caller still waits for its own answer');
 
         // A majority of the new voter set has saved it.

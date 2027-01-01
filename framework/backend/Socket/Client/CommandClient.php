@@ -9,6 +9,10 @@ use Hilos\Cluster\Admission\NodeAdmissionOutcome;
 use Hilos\Cluster\ClusterCommandConstants;
 use Hilos\Cluster\ClusterLeaderCommandEnd;
 use Hilos\Cluster\ClusterLeaderCommands;
+use Hilos\Cluster\Consensus\VoterChangeOutcome;
+use Hilos\Cluster\Consensus\VoterChangeRefusal;
+use Hilos\Cluster\Consensus\VoterChangeResult;
+use Hilos\Cluster\Consensus\VoterSetRecord;
 use Hilos\Cluster\Exception\ClusterConfigurationException;
 use Hilos\Cluster\Exception\ClusterDisabledException;
 use Hilos\Cluster\Peer\PeerFrameDelivery;
@@ -689,6 +693,11 @@ class CommandClient extends AbstractClient implements CommandClientInterface
                 return CommandReplyDTO::error($correlationId, 'Consent to cancel a drain must be true or false (invalid_cancel_drain)');
             }
         }
+        $voterSetNumber = $request->payload[ClusterCommandConstants::FIELD_VOTER_SET_NUMBER] ?? null;
+        $changeId = $request->payload[ClusterCommandConstants::FIELD_CHANGE_ID] ?? null;
+        if (in_array($request->command, ClusterLeaderCommands::VOTE_COMMANDS, true) && !self::namesChange($request)) {
+            return CommandReplyDTO::error($correlationId, 'Voter set number or change id is missing or invalid (invalid_change)');
+        }
 
         if (Hilos::$cluster?->isEnabled() !== true) {
             return CommandReplyDTO::error($correlationId, "Node {$nodeId}: cluster_disabled");
@@ -703,12 +712,13 @@ class CommandClient extends AbstractClient implements CommandClientInterface
         $attemptId = CommandReplyOrigins::issueAttempt(Hilos::$cluster->localNodeId());
         $request = $request->forAttempt($attemptId);
         $server = $this->server;
-        $deliver = static fn (NodeAdmissionOutcome|NodePlacementModeOutcome|NodeUncordonOutcome|ClusterLeaderCommandEnd $outcome) =>
-            $server->deliverAttempt($attemptId, self::leaderReply($command, $correlationId, $nodeId, $outcome));
+        $deliver = static fn (
+            NodeAdmissionOutcome|NodePlacementModeOutcome|NodeUncordonOutcome|VoterChangeOutcome|ClusterLeaderCommandEnd $outcome,
+        ) => $server->deliverAttempt($attemptId, self::leaderReply($command, $correlationId, $nodeId, $outcome));
         $starting = true;
         $finished = null;
         $onOutcome = static function (
-            NodeAdmissionOutcome|NodePlacementModeOutcome|NodeUncordonOutcome|ClusterLeaderCommandEnd $outcome,
+            NodeAdmissionOutcome|NodePlacementModeOutcome|NodeUncordonOutcome|VoterChangeOutcome|ClusterLeaderCommandEnd $outcome,
         ) use ($deliver, &$starting, &$finished): void {
             if ($finished !== null) {
                 return;
@@ -727,6 +737,9 @@ class CommandClient extends AbstractClient implements CommandClientInterface
                 CliCommands::CLUSTER_JOIN => $commands->join($nodeId, $deadlineAtMs, $onOutcome),
                 CliCommands::CLUSTER_CORDON => $commands->cordon($nodeId, $deadlineAtMs, $onOutcome),
                 CliCommands::CLUSTER_UNCORDON => $commands->uncordon($nodeId, $cancelDrain, $deadlineAtMs, $onOutcome),
+                CliCommands::CLUSTER_VOTE_GRANT => $commands->grantVote($nodeId, $voterSetNumber, $changeId, $deadlineAtMs, $onOutcome),
+                ClusterCommandConstants::VOTE_STATUS_COMMAND =>
+                    $commands->voteStatus($nodeId, $voterSetNumber, $changeId, $deadlineAtMs, $onOutcome),
             };
         } catch (RandomException | EventLoopException $failure) {
             // The client I/O guard owns cleanup. Keep inline and later outcomes off this socket.
@@ -748,15 +761,15 @@ class CommandClient extends AbstractClient implements CommandClientInterface
      * @param string $command Held leader command
      * @param string $correlationId Operator's socket correlation
      * @param string $nodeId Validated target node id
-     * @param NodeAdmissionOutcome|NodePlacementModeOutcome|NodeUncordonOutcome|ClusterLeaderCommandEnd $outcome End of the operation
-     *        or its delivery
+     * @param NodeAdmissionOutcome|NodePlacementModeOutcome|NodeUncordonOutcome|VoterChangeOutcome|ClusterLeaderCommandEnd $outcome End of the
+     *        operation or its delivery
      * @return CommandReplyDTO Terminal result for the command socket
      */
     private static function leaderReply(
         string $command,
         string $correlationId,
         string $nodeId,
-        NodeAdmissionOutcome|NodePlacementModeOutcome|NodeUncordonOutcome|ClusterLeaderCommandEnd $outcome,
+        NodeAdmissionOutcome|NodePlacementModeOutcome|NodeUncordonOutcome|VoterChangeOutcome|ClusterLeaderCommandEnd $outcome,
     ): CommandReplyDTO {
         if ($outcome instanceof ClusterLeaderCommandEnd && $outcome !== ClusterLeaderCommandEnd::Unknown) {
             return CommandReplyDTO::error($correlationId, "Node {$nodeId}: {$outcome->value}");
@@ -765,6 +778,9 @@ class CommandClient extends AbstractClient implements CommandClientInterface
         if ($command === CliCommands::CLUSTER_JOIN) {
             $admission = $outcome instanceof NodeAdmissionOutcome && $outcome->nodeId === $nodeId ? $outcome : null;
             return self::joinReply($correlationId, $nodeId, $admission);
+        }
+        if (in_array($command, ClusterLeaderCommands::VOTE_COMMANDS, true)) {
+            return self::voteReply($command, $correlationId, $nodeId, $outcome instanceof VoterChangeOutcome ? $outcome : null);
         }
 
         $uncordon = $outcome instanceof NodeUncordonOutcome ? $outcome : null;
@@ -838,6 +854,95 @@ class CommandClient extends AbstractClient implements CommandClientInterface
             ];
         }
         return CommandReplyDTO::ok($correlationId, $payload);
+    }
+
+    /**
+     * @param CommandRequestDTO $request Vote command read from the socket
+     * @return bool Whether it carries the identifier of its change and the voter set number that change starts
+     *     from. A status request says null for a number that is not chosen yet.
+     */
+    private static function namesChange(CommandRequestDTO $request): bool
+    {
+        $changeId = $request->payload[ClusterCommandConstants::FIELD_CHANGE_ID] ?? null;
+        $number = $request->payload[ClusterCommandConstants::FIELD_VOTER_SET_NUMBER] ?? null;
+        $numbered = $number === null
+            ? $request->command === ClusterCommandConstants::VOTE_STATUS_COMMAND
+                && array_key_exists(ClusterCommandConstants::FIELD_VOTER_SET_NUMBER, $request->payload)
+            : is_int($number) && $number >= VoterSetRecord::FIRST_RECORD_NUMBER;
+        return $numbered && is_string($changeId) && preg_match(ClusterCommandConstants::CHANGE_ID_PATTERN, $changeId) === 1;
+    }
+
+    /**
+     * Two refusals of the leader are an answer here and not an error, because the caller reads the voter set from
+     * them: a grant finds that the master has its vote, and a status request finds that the number has moved on.
+     *
+     * @param string $command Grant or status request
+     * @param string $correlationId Original command socket correlation
+     * @param string $nodeId Target of this attempt
+     * @param ?VoterChangeOutcome $outcome Leader's answer about the change, absent on lost confirmation
+     * @return CommandReplyDTO Result with the accepted voter set, or the reason of a refusal
+     */
+    private static function voteReply(string $command, string $correlationId, string $nodeId, ?VoterChangeOutcome $outcome): CommandReplyDTO
+    {
+        $answers = $command === CliCommands::CLUSTER_VOTE_GRANT ? VoterChangeRefusal::AlreadyVoter : VoterChangeRefusal::StaleNumber;
+        if ($outcome?->refusal !== null && $outcome->refusal !== $answers) {
+            return CommandReplyDTO::error($correlationId, self::voteRefusal($nodeId, $outcome, $outcome->refusal));
+        }
+
+        $accepted = $outcome === null ? null : self::acceptedVoterSet($outcome);
+        return CommandReplyDTO::ok($correlationId, [
+            ClusterCommandConstants::FIELD_NODE_ID => $nodeId,
+            ClusterCommandConstants::FIELD_RESULT => ($outcome?->refusal ?? $outcome?->result ?? VoterChangeResult::Unknown)->value,
+            ClusterCommandConstants::FIELD_VOTER_SET => $accepted?->toArray(),
+            ClusterCommandConstants::FIELD_QUORUM_SIZE => $accepted?->quorumSize(),
+        ]);
+    }
+
+    /**
+     * @param string $nodeId Target of the vote command
+     * @param VoterChangeOutcome $outcome Refused command with what the leader knows of the voter set
+     * @param VoterChangeRefusal $refusal Why it was refused
+     * @return string Reason, the voter set the operator can rely on if the answer gives one, and what the operator can do
+     */
+    private static function voteRefusal(string $nodeId, VoterChangeOutcome $outcome, VoterChangeRefusal $refusal): string
+    {
+        $message = "Node {$nodeId}: {$refusal->value}";
+        $accepted = self::acceptedVoterSet($outcome);
+        if ($accepted !== null) {
+            $message .= " (voter set {$accepted->number}: " . implode(', ', array_column($accepted->voters, 'nodeId'))
+                . "; majority {$accepted->quorumSize()})";
+        }
+        $wayOn = match ($refusal) {
+            VoterChangeRefusal::LeaderUnconfirmed => 'The leader has just been elected. Repeat the command.',
+            VoterChangeRefusal::ChangeInFlight => 'Another change is on its way. Repeat the command after it ends.',
+            VoterChangeRefusal::StaleNumber => 'The voter set has changed since this command was given.',
+            VoterChangeRefusal::VoterUnavailable =>
+                'It is in the voter set, but the leader has no working voter link to it. Check its role, link and log.',
+            VoterChangeRefusal::VoterFileReplaced =>
+                'Its vote belongs to its former voter file. Remove that vote first, then repeat the command.',
+            VoterChangeRefusal::NoMajority => 'Too few voters of the new set are linked to the leader.',
+            VoterChangeRefusal::CandidateNotReady => 'It must run as a master, have a working link to the leader and have saved this voter set.'
+                . ' Check its role, link and log, then repeat the command.',
+            VoterChangeRefusal::CandidateNotLinked => 'It has no link to ' . implode(', ', $outcome->unlinked)
+                . '. Restore these links. The vote of a voter that is gone has to be removed first.',
+            default => null,
+        };
+        return $wayOn === null ? $message : "{$message}. {$wayOn}";
+    }
+
+    /**
+     * An answer that a change is on its way gives no voter set, also while the candidate is only being asked and
+     * the accepted record still stands.
+     *
+     * @param VoterChangeOutcome $outcome Leader's answer about one change
+     * @return ?VoterSetRecord Voter set the operator can rely on, or null when the answer names no record, comes
+     *     from a leader that is not confirmed in its term, or says that a change is on its way
+     */
+    private static function acceptedVoterSet(VoterChangeOutcome $outcome): ?VoterSetRecord
+    {
+        $open = $outcome->result === VoterChangeResult::InFlight
+            || in_array($outcome->refusal, [VoterChangeRefusal::LeaderUnconfirmed, VoterChangeRefusal::ChangeInFlight], true);
+        return $open ? null : $outcome->record;
     }
 
     /** @return ?CommandReplyDTO Timeout for the current hold, or null while no deadline is due */

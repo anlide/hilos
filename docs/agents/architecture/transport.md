@@ -554,7 +554,7 @@ its session.
 
 **Protocol version.** Both `peer_hello` and `peer_welcome` carry
 `protocolVersion`. The receiver requires exact equality with
-`PeerProtocol::VERSION` (currently `71`) before activating the link. Version 47
+`PeerProtocol::VERSION` (currently `72`) before activating the link. Version 47
 introduced the two placement topics and their repair frame. Version 48 added
 the receiver-side after-write mark on marked control. Version 49 made protected-mode enable and
 disable numbered requests, with ready nested in the enable outcome; enable can
@@ -607,6 +607,10 @@ carries the accepted translation revision when present. Numbered page and
 strings-group replies carry the revision of the decision they used. The socket
 adds `translationOpening` to numbered page replies for its opening. The internal
 `hilos_strings_refresh` request uses confirmed delivery (HIL-2994).
+Version 72 adds the variants `cluster:vote:grant` and `cluster:vote:status` to
+`peer_leader_command` and `peer_leader_command_result`. The request carries the
+voter set number and the change identifier. The reply adds the leader's voter
+record and the masters a candidate is not linked to.
 Nodes with different protocol versions refuse each other's handshake.
 Upgrade all nodes in the cluster together to the same protocol version.
 The upgrade procedure belongs to HIL-2808.
@@ -1249,7 +1253,8 @@ The recipient sends `peer_request_outcome` with the same `requestId`. The
 `peer_placement_mode`, `peer_visit_claim`, `peer_node_drain`,
 `peer_leader_command` and `peer_voter_record` frames are numbered requests with
 a deadline. Cordon,
-uncordon and join use this same `peer_leader_command` envelope. A
+uncordon, join and both vote commands use this same `peer_leader_command`
+envelope. A
 `peer_place_agent` `done` carries the initial `started` or `failed` status for
 that exact order. The order that returns the agent of a failed planned move to
 its source names in `restores` the order that node stopped; any other order
@@ -1347,13 +1352,17 @@ allow one read attempt from the start under the same key. An uncertain
 before deciding whether any further action is warranted.
 
 The `peer_leader_command` payload carries `command` (`cluster:cordon`,
-`cluster:uncordon` or `cluster:join`), a nonempty `nodeId` and a nonnegative
-integer `authorityTerm`. Uncordon also requires boolean `cancelDrain`, even when
-false. Cordon and join omit the field.
+`cluster:uncordon`, `cluster:join`, `cluster:vote:grant` or
+`cluster:vote:status`), a nonempty `nodeId` and a nonnegative integer
+`authorityTerm`. Uncordon also requires boolean `cancelDrain`, even when false.
+Both vote commands also require `voterSetNumber` and a nonempty `changeId`. The
+number is an integer of at least 1, or `null` in a `cluster:vote:status` that
+has chosen none. A command omits the fields that belong to another one.
 Its typed reply, `peer_leader_command_result`, belongs only in the `reply` of a
 `done` outcome. The session and `requestId` identify the pending request.
-The reply must echo the command, case-sensitive node id, term and, for uncordon,
-`cancelDrain` exactly.
+The reply must echo the command, case-sensitive node id, term and the command's
+own fields exactly: `cancelDrain` for uncordon, `voterSetNumber` and `changeId`
+for a vote command.
 Each variant requires all its fields, including those whose value is `null`.
 
 For **cordon**, `result` is `applied`, `refused` or `unknown`. A `refused`
@@ -1389,6 +1398,19 @@ Both are `null` when the answer has no node record.
   answer requires the leader's reason in `refusalDetail`. In every other
   case `refusalDetail` is `null`.
 
+For the **vote commands**, `result` is `accepted`, `in_flight`, `refused` or
+`unknown`, and a `cluster:vote:status` can also get `not_started`.
+[R8](voter-set-change.md#r8-recognizing-a-repeated-command) says what each of
+them tells of a change, and
+[R7](voter-set-change.md#r7-when-a-change-is-refused) says when a change is
+refused. Two fields are required besides `refusal`.
+
+- `voterSet` is the record the answering leader lives by, and it can be one that
+  is not accepted yet. It is `null` only for `unknown` and for the refusal
+  `not_leader`. An `accepted` result requires the requested `changeId` in it.
+- `unlinked` lists the masters the candidate is not linked to. It is nonempty
+  for the refusal `candidate_not_linked` and empty in every other reply.
+
 The entry node binds the command to the selected leader, term and exact
 node session. The leader checks the wire deadline and its authority in that
 term before entering the decision. It answers on the original session.
@@ -1396,11 +1418,17 @@ Cordon and uncordon can wait for a placement mode order without occupying the
 placement order group. Uncordon can first wait for the drain record. Join calls
 `NodeAdmissionControl::admit()` once and answers
 inline, including when the handshake is still pending. It sends no order to
-the target. A replacement writer in the same session carries the same request.
+the target. A grant of a vote that the leader takes up waits for the state of its
+candidate and then for the saves of a majority. It ends as `unknown` when the
+leader loses its leadership after it has written the record. A repeat of a
+change that the leader still has on its way is answered `in_flight` inline. A
+reading of a change is answered inline. A replacement writer in the same session
+carries the same request.
 
-A refusal before an order or admission remains evidence during the sender's
-transport allowance. A confirmation requires the original session and
-authority, time remaining on the wire deadline and a matching typed reply.
+A refusal before an order, an admission or a change of the voter set remains
+evidence during the sender's transport allowance. A confirmation requires the
+original session and authority, time remaining on the wire deadline and a
+matching typed reply.
 A handler failure or loss of confirmation gives the caller `unknown`.
 For join this is a delivery outcome. The admission decision itself has no
 `unknown` value.
@@ -2656,8 +2684,8 @@ by the replies to `peer_voter_record`, as in
 | `peer_placement_mode_status` | only the typed reply to `peer_placement_mode` inside `peer_request_outcome` | `request` reply, carried by reliable `peer_request_outcome` | `control` | no | `placement` | today |
 | `peer_node_drain` | numbered request with a deadline to read, begin, update or finish the receiving process's drain at a specific block revision | `request` | `control` | yes | `placement` | today |
 | `peer_node_drain_status` | typed reply to `peer_node_drain` inside a `done` outcome | `request` reply, carried by reliable `peer_request_outcome` | `control` | no | `placement` | today |
-| `peer_leader_command` | numbered cordon, uncordon or join request addressed to the leader for a specific term | `request` | `control` | no | `placement` | today |
-| `peer_leader_command_result` | placement result (with drain and readiness for uncordon) or admission result inside a `done` outcome for `peer_leader_command` | `request` reply, carried by reliable `peer_request_outcome` | `control` | no | `placement` | today |
+| `peer_leader_command` | numbered cordon, uncordon, join or vote request addressed to the leader for a specific term | `request` | `control` | no | `placement` | today |
+| `peer_leader_command_result` | placement result (with drain and readiness for uncordon), admission result or state of a voter set change inside a `done` outcome for `peer_leader_command` | `request` reply, carried by reliable `peer_request_outcome` | `control` | no | `placement` | today |
 | **Signals, replies, connections and uploads** | | | | | | |
 | `peer_signal` | a confirmed agent signal returns its delivery outcome; an unconfirmed signal has no outcome. An unwritten position can refuse a waiting subscription, command or HTTP request. `actionPageDeliveryId` optionally correlates an action with its exact in-flight ordinary page attempt. A returned related attempt stops the action before admission; proven non-delivery can return `action_error` only with `actionRefusalAllowed: true` and the original browser session. Possible delivery without a result leaves the usual browser wait | of the signal: `request` when `confirmed`, `unguaranteed` when `unconfirmed` | `control` | yes | `agent` | today |
 | `peer_signal`, the portion of an upload | unacknowledged portions replay on a replacement link within the same session | `reliable`, inside the upload's stream | `data` | no | — | today |

@@ -4,13 +4,22 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Unit;
 
+use Hilos\Tests\Unit\Cluster\Consensus\FakeConsensusMesh;
 use Hilos\Tests\Unit\Cluster\Peer\PeerTestVoting;
 use Closure;
 use Hilos\Cluster\Admission\NodeAdmissionControl;
 use Hilos\Cluster\Admission\NodeAdmissionMesh;
+use Hilos\Cluster\ClusterCommandConstants;
 use Hilos\Cluster\ClusterContext;
+use Hilos\Cluster\ClusterLeaderCommandEnd;
 use Hilos\Cluster\ClusterLeaderCommands;
 use Hilos\Cluster\Consensus\ClusterConsensusConfig;
+use Hilos\Cluster\Consensus\ClusterCoordinator;
+use Hilos\Cluster\Consensus\VoterChangeOutcome;
+use Hilos\Cluster\Consensus\VoterChangeRefusal;
+use Hilos\Cluster\Consensus\VoterPair;
+use Hilos\Cluster\Consensus\VoterSetControl;
+use Hilos\Cluster\Consensus\VoterSetRecord;
 use Hilos\Cluster\NodeIdentity;
 use Hilos\Cluster\NodeRole;
 use Hilos\Cluster\NullLeadershipObserver;
@@ -21,6 +30,7 @@ use Hilos\Cluster\Peer\DTO\PeerNodeDrainStatusDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlacementModeDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlacementModeStatusDTO;
 use Hilos\Cluster\Peer\DTO\PeerSignalDTO;
+use Hilos\Cluster\Peer\DTO\PeerVoterRecordStatusDTO;
 use Hilos\Cluster\Peer\PeerServer;
 use Hilos\Cluster\Peer\Request\PeerRequestOutcome;
 use Hilos\Cluster\Peer\Topic\MembershipLeadership;
@@ -63,6 +73,7 @@ use Hilos\Socket\Command\DTO\CommandReplyDTO;
 use Hilos\Socket\Command\DTO\CommandRequestDTO;
 use Hilos\Socket\Server\CommandServer;
 use Hilos\Tests\Fixtures\TimerRegistrationFixture;
+use Hilos\Utils\Helpers\TimeHelper;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use ReflectionProperty;
@@ -800,6 +811,186 @@ final class CommandClientDeadlineTest extends TestCase
         }
     }
 
+    public function testAGrantHoldsItsSocketUntilTheLeaderHasDecidedAndReleasesTheBufferedPing(): void
+    {
+        [$client, , $console] = $this->client();
+        $this->withVoteLeader(function (ClusterCoordinator $coordinator, FakeConsensusMesh $mesh) use ($client, $console): void {
+            $this->confirmRecord($mesh, 'b');
+            $base = $coordinator->voterRecord();
+            $asked = count($mesh->recordRequests);
+            $this->send($console, $this->vote(CliCommands::CLUSTER_VOTE_GRANT, 1, 'd00000000000000d'));
+            $this->send($console, new CommandRequestDTO('ping', CommandConstants::COMMAND_PING));
+            $this->poll();
+            self::assertSame(['d'], array_slice($mesh->askedForRecord(), $asked), 'The leader asks the candidate for its state');
+            self::assertSame([], $this->replies($console));
+            self::assertNotNull($this->deadline($client));
+
+            $this->confirmRecord($mesh, 'd', ['a', 'b']);
+            $coordinator->tick(1004.0);
+            $this->poll();
+            self::assertSame(2, $coordinator->voterRecord()->number, 'Precondition: the leader has written the record');
+            self::assertSame([], $this->replies($console), 'A record that only its author has saved is not accepted');
+
+            $this->confirmRecord($mesh, 'b');
+            $this->poll();
+            $written = new VoterSetRecord(1, 2, [...$base->voters, new VoterPair('d', PeerTestVoting::fileId('d'))], 'd00000000000000d');
+            self::assertEquals([
+                CommandReplyDTO::ok('vote', ['nodeId' => 'd', 'result' => 'accepted', 'voterSet' => $written->toArray(), 'quorumSize' => 2]),
+                CommandReplyDTO::ok('ping'),
+            ], $this->replies($console));
+            self::assertNull($this->deadline($client));
+            self::assertNull(Hilos::$sr->getNextQueuedSignal());
+        });
+    }
+
+    /** @param bool $timeout Whether the original caller waits until expiry or disconnects */
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function testLateAnswerToAGrantCannotCompleteANewRequestWithTheSameCorrelation(bool $timeout): void
+    {
+        [$first, $server, $firstConsole] = $this->client();
+        [$second, , $secondConsole] = $this->client($server);
+        $network = new ScriptedPeerNetwork();
+        try {
+            $pipe = $this->joinNetwork($network);
+            $network->within('a', $network->server('a')->bindVoterSetControl(...));
+            $pipe->hold('a');
+            $this->send($firstConsole, $this->vote(CliCommands::CLUSTER_VOTE_GRANT, 1, 'd00000000000000d'));
+            $network->within('s', $this->poll(...));
+            $network->run();
+            $attempt = $this->heldAttempt($first, $server);
+            self::assertSame([], $this->replies($firstConsole));
+            if ($timeout) {
+                $this->makeDue($first);
+                $network->within('s', $this->poll(...));
+                self::assertEquals([
+                    CommandReplyDTO::ok('vote', ['nodeId' => 'd', 'result' => 'unknown', 'voterSet' => null, 'quorumSize' => null]),
+                ], $this->replies($firstConsole));
+            } else {
+                $socket = $first->getSocket();
+                $this->sockets = array_filter($this->sockets, static fn (Socket $entry): bool => $entry !== $socket);
+                $first->close();
+            }
+            self::assertNull($this->deadline($first));
+
+            $pipe->hold('s');
+            $this->send($secondConsole, $this->vote(ClusterCommandConstants::VOTE_STATUS_COMMAND, null, 'd00000000000000d'));
+            $network->within('s', $this->poll(...));
+            self::assertNotSame($attempt, $this->heldAttempt($second, $server));
+            $pipe->release('a');
+            $network->run();
+            $network->within('s', $this->poll(...));
+            self::assertSame([], $this->replies($firstConsole));
+            self::assertSame([], $this->replies($secondConsole), 'The refusal of the grant belongs to the caller that is gone');
+            self::assertNotNull($this->deadline($second));
+
+            $pipe->release('s');
+            $network->run();
+            $network->within('s', $this->poll(...));
+            $record = $network->within('a', static fn (): array => Hilos::$cluster->leadership()->voterRecord()->toArray());
+            self::assertEquals([
+                CommandReplyDTO::ok('vote', ['nodeId' => 'd', 'result' => 'not_started', 'voterSet' => $record, 'quorumSize' => 1]),
+            ], $this->replies($secondConsole));
+            self::assertNull($this->deadline($second));
+        } finally {
+            $network->close();
+        }
+    }
+
+    public function testAVoteRefusedByALeaderThatIsNotConfirmedOrNoLongerLeadsNamesNoVoterSet(): void
+    {
+        [, , $console] = $this->client();
+        $this->withVoteLeader(function (ClusterCoordinator $coordinator, FakeConsensusMesh $mesh) use ($console): void {
+            $unconfirmed = CommandReplyDTO::error(
+                'vote', 'Node d: leader_unconfirmed. The leader has just been elected. Repeat the command.',
+            );
+            $this->send($console, $this->vote(CliCommands::CLUSTER_VOTE_GRANT, 1, 'd00000000000000d'));
+            $this->send($console, $this->vote(ClusterCommandConstants::VOTE_STATUS_COMMAND, null, 'd00000000000000d'));
+            $this->poll();
+            self::assertEquals([$unconfirmed, $unconfirmed], $this->replies($console));
+
+            $this->confirmRecord($mesh, 'b');
+            $this->send($console, $this->vote(CliCommands::CLUSTER_VOTE_GRANT, 1, 'd00000000000000d'));
+            $this->poll();
+            self::assertSame([], $this->replies($console), 'Precondition: the candidate is being asked');
+            $mesh->online = ['a'];
+            $coordinator->noteMembershipChanged();
+            $coordinator->tick(1004.0);
+            $this->poll();
+            self::assertEquals([CommandReplyDTO::error('vote', 'Node d: not_leader')], $this->replies($console));
+        });
+    }
+
+    public function testALeaderWithoutTheControlOfTheVoterSetAnswersAVoteCommandAsNotLeader(): void
+    {
+        [, , $console] = $this->client();
+        $mesh = $this->createMock(NodePlacementModeMesh::class);
+        $mesh->expects(self::never())->method('orderPlacementMode');
+        $this->withCordonLeader($mesh, function () use ($console): void {
+            self::assertNull(Hilos::$cluster->voterSetControl());
+            $this->send($console, $this->vote(CliCommands::CLUSTER_VOTE_GRANT, 1, 'd00000000000000d'));
+            $this->send($console, $this->vote(ClusterCommandConstants::VOTE_STATUS_COMMAND, 1, 'd00000000000000d'));
+            $this->poll();
+            $notLeader = CommandReplyDTO::error('vote', 'Node d: not_leader');
+            self::assertEquals([$notLeader, $notLeader], $this->replies($console));
+        });
+    }
+
+    /**
+     * @param string $command Vote command on the wire
+     * @param array<string, mixed> $payload Fields beside the target
+     */
+    #[TestWith(['cluster:vote:grant', []], 'grant without a change')]
+    #[TestWith(['cluster:vote:grant', ['voterSetNumber' => 1]], 'grant without an id')]
+    #[TestWith(['cluster:vote:grant', ['changeId' => '0123456789abcdef']], 'grant without a number')]
+    #[TestWith(['cluster:vote:grant', ['voterSetNumber' => null, 'changeId' => '0123456789abcdef']], 'grant with no number chosen')]
+    #[TestWith(['cluster:vote:grant', ['voterSetNumber' => 0, 'changeId' => '0123456789abcdef']], 'number zero')]
+    #[TestWith(['cluster:vote:grant', ['voterSetNumber' => '1', 'changeId' => '0123456789abcdef']], 'number supplied as text')]
+    #[TestWith(['cluster:vote:grant', ['voterSetNumber' => 1, 'changeId' => '0123456789ABCDEF']], 'id in capital letters')]
+    #[TestWith(['cluster:vote:grant', ['voterSetNumber' => 1, 'changeId' => '0123456789abcde']], 'id one digit short')]
+    #[TestWith(['cluster:vote:grant', ['voterSetNumber' => 1, 'changeId' => '0123456789abcdef0']], 'id one digit long')]
+    #[TestWith(['cluster:vote:grant', ['voterSetNumber' => 1, 'changeId' => 123]], 'id supplied as a number')]
+    #[TestWith(['cluster:vote:status', ['changeId' => '0123456789abcdef']], 'status request without the number key')]
+    #[TestWith(['cluster:vote:status', ['voterSetNumber' => 0, 'changeId' => '0123456789abcdef']], 'status request with number zero')]
+    #[TestWith(['cluster:vote:status', ['voterSetNumber' => null]], 'status request without an id')]
+    public function testAVoteCommandWithoutAValidChangeIsRefusedBeforeTheLeader(string $command, array $payload): void
+    {
+        [, , $console] = $this->client();
+        $this->withVoteLeader(function (ClusterCoordinator $coordinator, FakeConsensusMesh $mesh) use ($console, $command, $payload): void {
+            $this->confirmRecord($mesh, 'b');
+            $asked = count($mesh->recordRequests);
+            $this->send($console, new CommandRequestDTO('vote', $command, [CommandConstants::FIELD_NODE_ID => 'd'] + $payload));
+            $this->send($console, new CommandRequestDTO('ping', CommandConstants::COMMAND_PING));
+            $this->poll();
+            self::assertEquals([
+                CommandReplyDTO::error('vote', 'Voter set number or change id is missing or invalid (invalid_change)'),
+                CommandReplyDTO::ok('ping'),
+            ], $this->replies($console));
+            self::assertCount($asked, $mesh->recordRequests);
+        });
+    }
+
+    public function testAnOutcomeThatCannotBeToldLeavesTheLeaderRunningAndEndsAsUnknown(): void
+    {
+        $this->withVoteLeader(function (ClusterCoordinator $coordinator, FakeConsensusMesh $mesh): void {
+            $this->confirmRecord($mesh, 'b');
+            $told = [];
+            Hilos::$cluster->leaderCommands()->grantVote('d', 1, 'd00000000000000d', TimeHelper::nowMs() + 30_000,
+                static function (VoterChangeOutcome|ClusterLeaderCommandEnd $outcome) use (&$told): void {
+                    $told[] = $outcome;
+                    throw new RuntimeException('The answer could not be built');
+                });
+            self::assertSame([], $told);
+
+            $this->confirmRecord($mesh, 'd', []);
+
+            self::assertCount(2, $told);
+            self::assertSame(VoterChangeRefusal::CandidateNotLinked, $told[0]->refusal);
+            self::assertSame(ClusterLeaderCommandEnd::Unknown, $told[1], 'The caller is told that much');
+            self::assertTrue($coordinator->amLeader());
+        });
+    }
+
     public function testDisconnectCancelsAnActivatedDeadlineAndCannotReattach(): void
     {
         [$client, $server, $peer] = $this->client();
@@ -930,6 +1121,66 @@ final class CommandClientDeadlineTest extends TestCase
         } finally {
             $network->close();
         }
+    }
+
+    /**
+     * Master A has just been elected by A and B in term 1, over masters that answer by hand, and D is linked to
+     * both without a vote. B has not saved the record of A yet.
+     *
+     * @param Closure(ClusterCoordinator, FakeConsensusMesh): void $exercise Socket test in the leader's process context
+     */
+    private function withVoteLeader(Closure $exercise): void
+    {
+        $network = new ScriptedPeerNetwork();
+        try {
+            $network->addNode('a', router: Hilos::$sr);
+            $server = $network->server('a');
+            $network->within('a', static function () use ($server, $exercise): void {
+                $mesh = new FakeConsensusMesh();
+                $mesh->online = ['a', 'b', 'd'];
+                $coordinator = PeerTestVoting::coordinator(new ClusterConsensusConfig('a', ['a', 'b'], 2, 1000, 1000, 100), $mesh,
+                    new NullLeadershipObserver());
+                Hilos::$cluster->registerLeadership($coordinator);
+                Hilos::$cluster->registerVoterSetControl(new VoterSetControl('a', $coordinator, $mesh, static fn (): array => ['b', 'd']));
+                Hilos::$cluster->registerLeaderCommands(new ClusterLeaderCommands(
+                    Hilos::$cluster, 'a', $server, new NodePlacementModeControl('a', $server),
+                ));
+                $coordinator->tick(1000.0);
+                $coordinator->tick(1002.0);
+                PeerTestVoting::elect($coordinator, 1, 'b');
+                $coordinator->tick(1003.0);
+                self::assertTrue($coordinator->amLeader());
+                self::assertSame('b', array_last($mesh->askedForRecord()));
+                $exercise($coordinator, $mesh);
+            });
+        } finally {
+            $network->close();
+        }
+    }
+
+    /**
+     * @param FakeConsensusMesh $mesh Masters that answer by hand
+     * @param string $nodeId Master that has saved the record it was asked for last
+     * @param list<string> $linked Masters it says it is linked to
+     */
+    private function confirmRecord(FakeConsensusMesh $mesh, string $nodeId, array $linked = []): void
+    {
+        $request = array_find_key(array_reverse($mesh->recordRequests, true), static fn (array $sent): bool => $sent[0] === $nodeId);
+        self::assertNotNull($request, "{$nodeId} was asked");
+        $record = $mesh->recordRequests[$request][1];
+        $mesh->answerRecordRequest($request, new PeerRequestOutcome(DeliveryOutcome::Done,
+            reply: new PeerVoterRecordStatusDTO(PeerTestVoting::fileId($nodeId), $record->term, $record->term, $record->number, $linked)));
+    }
+
+    /**
+     * @param string $command Vote command on the wire
+     * @param ?int $number Number of the voter set the change starts from
+     * @param string $changeId Identifier of the change
+     * @return CommandRequestDTO Command about the vote of D
+     */
+    private function vote(string $command, ?int $number, string $changeId): CommandRequestDTO
+    {
+        return new CommandRequestDTO('vote', $command, ['nodeId' => 'd', 'voterSetNumber' => $number, 'changeId' => $changeId]);
     }
 
     /**

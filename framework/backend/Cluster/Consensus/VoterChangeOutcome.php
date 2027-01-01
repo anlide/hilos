@@ -8,8 +8,10 @@ namespace Hilos\Cluster\Consensus;
  * Answer of the leader about one change of the voter set, true at the moment it was given.
  *
  * The record is the one the answering leader lives by, so a refusal names the voter set and the
- * number a new command starts from. A node that does not lead, or that lost its leadership with
- * the change unfinished, names no record: the voter set is not known from there.
+ * number a new command starts from. That record is not always accepted yet: a leader that is not
+ * confirmed in its term, a change in flight and a refusal because of another change can name one that
+ * the next leader cancels. A node that does not lead, or that lost its leadership with the change
+ * unfinished, names no record: the voter set is not known from there.
  */
 final readonly class VoterChangeOutcome
 {

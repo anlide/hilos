@@ -62,9 +62,9 @@ trait CommandChannelClientTrait
     ): CommandChannelResult {
         $host = Hilos::$env[EnvConstants::HILOS_DAEMON_HOST]->string();
         $port = Hilos::$env[EnvConstants::COMMAND_PORT]->int();
-        $join = $command === CliCommands::CLUSTER_JOIN;
+        $strictWindow = $command === CliCommands::CLUSTER_JOIN || in_array($command, ClusterLeaderCommands::VOTE_COMMANDS, true);
         $leaderCommand = in_array($command, ClusterLeaderCommands::COMMANDS, true);
-        if ($leaderCommand && !self::isCommandHost($host, checkDnsSize: $join)) {
+        if ($leaderCommand && !self::isCommandHost($host, checkDnsSize: $strictWindow)) {
             throw new EnvInvalidValueException('HILOS_DAEMON_HOST must contain a host name or IP address');
         }
         $checkPort = $leaderCommand || in_array($command, [
@@ -89,23 +89,23 @@ trait CommandChannelClientTrait
                 $client->failOnReplyEof();
             }
 
-            // Join has a strict monotonic window. Other callers keep their original wall-clock wait.
-            $clock = $join ? $this->commandChannelSeconds(...) : static fn (): float => microtime(true);
+            // Join and the vote commands have a strict monotonic window. Other callers keep their original wall-clock wait.
+            $clock = $strictWindow ? $this->commandChannelSeconds(...) : static fn (): float => microtime(true);
             $deadline = $clock() + ($waitSeconds ?? CommandChannelWindows::CALLER_WAIT_SECONDS);
             while (!$client->hasResult()) {
                 $now = $clock();
-                if ($join ? $now >= $deadline : $now > $deadline) {
+                if ($strictWindow ? $now >= $deadline : $now > $deadline) {
                     return CommandChannelResult::timedOut($address);
                 }
 
                 $client->tick();
-                // Judge a completed join at the receive step, before another polling interval.
-                if ($join && $client->hasResult()) {
+                // Judge a reply within the strict window at the receive step, before another polling interval.
+                if ($strictWindow && $client->hasResult()) {
                     break;
                 }
                 usleep(CommandConstants::POLL_INTERVAL_US);
             }
-            if ($join && $clock() >= $deadline) {
+            if ($strictWindow && $clock() >= $deadline) {
                 return CommandChannelResult::timedOut($address);
             }
 

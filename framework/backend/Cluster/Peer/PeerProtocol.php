@@ -106,11 +106,14 @@ namespace Hilos\Cluster\Peer;
  *      Browser handshake_response carries the accepted translation revision when present.
  *      Numbered page and strings-group replies carry the revision of the decision they used.
  *      The socket adds translationOpening to those page replies. The hilos_strings_refresh request uses confirmed delivery (HIL-2994).
+ * 72 — peer_leader_command carries cluster:vote:grant and cluster:vote:status with the voter set number and the
+ *      change identifier; its nested reply names the accepted or refused change, the leader's voter record and the
+ *      masters the candidate is not linked to (HIL-2792).
  */
 final class PeerProtocol
 {
     /** @var int Current peer wire-protocol version */
-    public const int VERSION = 71;
+    public const int VERSION = 72;
 
     /**
      * Reports whether a remote-declared protocol version can share this channel.

@@ -95,7 +95,8 @@ second status and no second key: `STATUS_ERROR` with the sentence under `FIELD_M
 ## Flow
 
 1. **CLI** opens an `AsyncCommandClient`, sends a `CommandRequestDTO`, and polls
-   `tick()` / `hasResult()` until `consumeResult()` (with a wall-clock timeout).
+   `tick()` / `hasResult()` until `consumeResult()` (with a wall-clock timeout; `cluster:join`
+   and the vote commands measure it by a monotonic clock).
 2. **Master** — a health command like `ping` is answered synchronously in the
    master. An agent-owned command **parks**: the master holds the client connection
    under a fresh opaque `signal.meta.commandAttemptId`, queues a `COMMAND_REQUEST`, and stops
@@ -173,12 +174,13 @@ See [The node session](transport.md#the-node-session).
 
 ## Leader commands at the command port
 
-`cluster:cordon`, `cluster:uncordon` and `cluster:join` use the closed command port, including
-in production. The accepting master reads the operator's `correlationId` and
-`payload.nodeId`. It trims the id and preserves its case. A missing, non-string
-or blank id is refused as `invalid_node_id`. A standalone daemon answers
-`cluster_disabled`. When the cluster has no ready command entry or known leader,
-the answer is `no_leader`.
+`cluster:cordon`, `cluster:uncordon`, `cluster:join`, `cluster:vote:grant` and
+`cluster:vote:status` use the closed command port, including in production. The
+accepting master reads the operator's `correlationId` and `payload.nodeId`. It
+trims the id and preserves its case. A missing, non-string or blank id is
+refused as `invalid_node_id`. A standalone daemon answers `cluster_disabled`.
+When the cluster has no ready command entry or known leader, the answer is
+`no_leader`.
 
 For these commands the CLI checks the host and TCP port before connecting.
 It waits up to 15 seconds for one complete reply line. EOF before the newline
@@ -186,7 +188,9 @@ fails the channel immediately. An open socket with no data stays pending.
 Before interpreting either `ok` or `error`, the CLI compares the external
 `correlationId` with the request's. A mismatch prints
 `The daemon reply did not match the <command> request`. A channel failure
-prints its diagnostic before the command reports an unknown outcome.
+prints its diagnostic before the command reports an unknown outcome. The
+readings that follow a [request for a vote](#vote-at-the-command-port) can wait
+for less and print no diagnostic.
 
 The accepting master issues an internal attempt and parks the socket before
 calling the leader entry. It computes an absolute UTC deadline from the standard
@@ -197,10 +201,11 @@ correlation is echoed on that socket. The leader, term, request deadline and
 return route are chosen by the daemon. See
 [The outcome a sender is owed](transport.md#the-outcome-a-sender-is-owed).
 
-A proved refusal uses `error` with a `message` naming the target and the
-reason, including `not_delivered` or `expired` when the request never entered
-the leader's decision. The master publishes an inline result after the call
-returns successfully.
+A proved refusal uses `error` with a `message` naming the target and the reason,
+including `not_delivered` or `expired` when the request never entered the
+leader's decision. Two refusals of the [vote
+commands](#vote-at-the-command-port) are an `ok` answer instead. The master
+publishes an inline result after the call returns successfully.
 
 The command channel holds for 30 seconds. Expiry releases the exact attempt
 and answers `unknown` on its socket with its original target and correlation.
@@ -276,6 +281,77 @@ seconds and any repeat is a new manual invocation. The original socket attempt
 is held under its own identifier for up to 30 seconds. Disconnecting releases
 that attempt without cancelling accepted work, and its reply cannot answer the
 repeat.
+
+## Vote at the command port
+
+Two commands are about one change of the
+[voter set](voter-set-change.md#r8-recognizing-a-repeated-command).
+`cluster:vote:grant` asks the leader to give a master a vote.
+`cluster:vote:status` reads how that change stands and starts nothing. The
+second is a name of the port alone: no terminal command carries it, and the CLI
+half of `cluster:vote:grant` sends it.
+
+Both take the target's string `nodeId` and these two fields in `payload`:
+
+- `voterSetNumber` is the number of the voter set the change starts from, an
+  integer of at least 1. A reading that has chosen no number says so by an
+  explicit `null`. A missing key is refused.
+- `changeId` is the identifier of the change, 16 lowercase hexadecimal
+  characters. Every repeat of the command carries the same one.
+
+Any other form is refused as `invalid_change` before calling the leader.
+
+An `ok` reply carries exactly `nodeId`, `result`, `voterSet` and `quorumSize`.
+The voter set is the accepted record with its `term`, `number`, `voters` and
+`changeId`, and `quorumSize` is its majority threshold.
+
+| Command | `result` with the accepted voter set | `result` with `voterSet` and `quorumSize` null |
+|---|---|---|
+| `cluster:vote:grant` | `accepted`, `already_voter` | `in_flight`, `unknown` |
+| `cluster:vote:status` | `accepted`, `not_started`, `stale_number` | `in_flight`, `unknown` |
+
+`already_voter` and `stale_number` are refusals of the leader that come as an
+answer here, because the CLI reads the voter set from them. Any other refusal is
+an `error` with one `message`: the target, the reason and, when a leader gives
+it, what the operator can do. When the leader judged the change against its
+accepted voter set, the message names that set as well. `not_leader`,
+`leader_unconfirmed` and `change_in_flight` name none. An answer that a change
+is on its way, `in_flight` or `change_in_flight`, never names a voter set: not
+even while the candidate is only being asked and the accepted record still
+stands. `candidate_not_linked` names the masters the candidate is not linked to.
+
+A grant is answered once its change is refused or accepted, and it can be
+answered earlier. A repeat of a change that the leader still has on its way gets
+`in_flight` at once. When the leader loses its leadership after it has written
+the record, the answer is `unknown`, and the next leader completes or cancels
+the change. When the hold or the request deadline ends first, the answer is
+`unknown` too, and the change can still go on.
+
+**What the CLI does with them.** It reads with a null number, takes the number
+of the voter set in the answer, and sends the grant once. A first reading
+without a usable answer ends the command before it asks for a vote, and a
+refusal or a channel failure is printed as its reason. When the reply to the
+grant does not arrive, is `in_flight` or `unknown`, or does not fit the request,
+the CLI reads the change by the same number and identifier. It reads once a
+second for up to 30 seconds from the start of the first of these readings. Each
+waits up to 15 seconds, and no longer than what is left of the 30.
+
+- `accepted` and `stale_number` end the readings. `not_started` ends them when it
+  comes twice in a row: the grant and one reading can wait for the same busy
+  master, and the grant is carried out after that reading.
+- A refusal, a channel failure, `in_flight`, `unknown` and a reply that does not
+  fit are followed by another reading. Their texts are not printed.
+- A refusal of the grant itself is printed at once and is final when the
+  identifier is new. With `--change` an earlier request could have started the
+  change, so the CLI reads the outcome before it prints the refusal.
+
+A reply fits when it has the four fields and no other, names the requested node,
+and carries a valid record with the threshold of that record. `accepted` also
+requires the requested `changeId` in the record. For a new identifier it
+requires the node among the voters, and `already_voter` always does.
+`not_started` and `stale_number` must agree with the requested number, and their
+record does not carry the requested change. See [the
+command](../cli/commands.md#system-commands) for what it prints.
 
 ## Wiring a command
 

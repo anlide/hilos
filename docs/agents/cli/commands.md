@@ -121,6 +121,7 @@ archive directory.
 | `cluster:cordon <nodeId>` | `daemon` | Ask the current cluster leader to block new placements on one node through the [closed command port](../architecture/command-server.md#cordon-at-the-command-port); running work stays in place |
 | `cluster:uncordon <nodeId> [--cancel-drain]` | `daemon` | Ask the leader to lift the placement block and report readiness through the [closed command port](../architecture/command-server.md#uncordon-at-the-command-port) |
 | `cluster:join <nodeId>` | `daemon` | Ask the leader to admit a prepared node through the [closed command port](../architecture/command-server.md#join-at-the-command-port) and report its readiness for work |
+| `cluster:vote:grant <nodeId> [--change=<number>-<identifier>]` | `daemon` | Ask the leader to give one master a vote through the [closed command port](../architecture/command-server.md#vote-at-the-command-port) and report the accepted voter set with its majority |
 | `help` | `cli-read` | List available commands — runs while the server is still down |
 
 `cluster:cordon` prints `Node <nodeId>: placement blocked (revision <revision>)` on
@@ -201,6 +202,69 @@ A repeat checks readiness again, and a new leader may report `admitted` again.
 A missing, blank or extra id or an undeclared option exits 2. Invalid
 `HILOS_DAEMON_HOST` or `COMMAND_PORT` (TCP range 1–65535) exits 3 before
 connecting.
+
+Run `php cli.php cluster:vote:grant m4` on any cluster node, including in
+production, to give the running master `m4` a vote. Supply one case-sensitive
+node id. The CLI trims surrounding whitespace and asks for no confirmation. It
+reads the current voter set, asks for the vote once, and prints one line on
+stdout.
+
+```text
+Node m4: vote granted. Voter set 2: m1, m2, m3, m4 (majority 3)
+```
+
+- Exit 0 also covers a master that has its vote already:
+  `Node m4: already has a vote. Voter set 2: m1, m2, m3, m4 (majority 3)`.
+- Exit 1 reports on stderr that no vote was confirmed, in one of the forms below.
+- Exit 2 reports a missing, blank or extra id, an undeclared option, or a
+  `--change` without a value or in another form.
+- Exit 3 reports missing or invalid command-channel settings.
+
+`Refused: <message>` relays the reason. When the leader judged the change against
+the voter set that stays in force, the message names that set. `not_leader`,
+`leader_unconfirmed` and `change_in_flight` name none, the last one even while
+the former voter set still stands. Correct the reported problem, then give the
+command again. The node has to run as a master, to have saved the current voter
+set, and to be linked to every voter and to every live master the leader is
+linked to. While any voter is offline, no vote can be given to a new master; the
+vote of a voter that is gone has to be removed first. The reasons are explained
+in [R7](../architecture/voter-set-change.md#r7-when-a-change-is-refused).
+
+`Node m4: the voter set could not be read, no vote was requested` means that
+the first reading got no usable answer. Nothing was started. A channel failure
+prints its diagnostic above this line.
+
+If the reply to the request is lost or leaves the end open, the CLI reads the
+outcome [once a second for up to 30 seconds](../architecture/command-server.md#vote-at-the-command-port).
+Reading starts nothing. It ends in one of four ways:
+
+- the change is accepted, with the same line and exit 0 as above;
+- `Node m4: vote not granted. …` with the voter set that stays in force. The
+  reason did not reach the CLI, and the repeat shows it;
+- `Node m4: the voter set has changed since this command. …` with the voter set
+  of now. Whether this change was part of the way there is no longer known. Look
+  at the voters, and give a new command if the vote is still missing;
+- `Node m4: vote outcome unknown`. A refused or failed request prints its
+  reason first.
+
+After `vote not granted` and `vote outcome unknown` the CLI prints the line to
+run next:
+
+```text
+To check or finish this change: php cli.php cluster:vote:grant m4 --change=1-9f2c0a7be4d1c35e
+```
+
+`--change` names the voter set number the change starts from and its identifier.
+The command then sends the same request again without reading the voter set
+first. For an accepted change it prints
+`Node m4: change 1-9f2c0a7be4d1c35e is accepted. …` and exits 0. If that change
+gave the vote to another node, it says that `m4` is not in the voter set and
+exits 1. When the repeated request is refused, the CLI reads the outcome before
+it prints the refusal, because the first request could have started the change.
+
+Disconnecting or Ctrl-C does not cancel a change that has started. Repeating the
+command by name alone is safe too: the voter set holds a name once, so the node
+cannot get a second vote.
 
 ## Account and session commands
 
@@ -1049,9 +1113,9 @@ Marked today: `db:framework:baseline` and `db:framework:pull` (write versioned s
 without reading a database),
 `db:wait` (its poll *is* the connect, and it has to run before the server
 answers), `agent:restart` (the master coordinates the stop and start over its command
-socket, and the CLI process has no database work), `cluster:cordon`, `cluster:uncordon`
-and `cluster:join` (the CLI asks the cluster leader over the command socket and does no
-database work),
+socket, and the CLI process has no database work), `cluster:cordon`, `cluster:uncordon`,
+`cluster:join` and `cluster:vote:grant` (the CLI asks the cluster leader over the command
+socket and does no database work),
 `test:orm:forget` (only the addressed
 live process forgets ORM state; see [the test-only canon](../testing/orm-forgetting.md#forgetting-loaded-orm-state)),
 `test:stand:reset`, `test:files:reset`, `test:logs:reset`, `test:backup:reset`,

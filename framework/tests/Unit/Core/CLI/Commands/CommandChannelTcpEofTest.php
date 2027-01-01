@@ -14,6 +14,7 @@ use Hilos\Core\CLI\Commands\AnalyticsTestSettingChangesCommand;
 use Hilos\Core\CLI\Commands\ClusterCordonCommand;
 use Hilos\Core\CLI\Commands\ClusterJoinCommand;
 use Hilos\Core\CLI\Commands\ClusterUncordonCommand;
+use Hilos\Core\CLI\Commands\ClusterVoteGrantCommand;
 use Hilos\Core\CLI\Commands\CommandChannelFailure;
 use Hilos\Core\CLI\Commands\CommandChannelResult;
 use Hilos\Database\Settings\SettingsCatalogConstants;
@@ -58,6 +59,12 @@ final class CommandChannelTcpEofTest extends TestCase
         'hasVote' => false,
         'workReadiness' => 'ready',
     ];
+    private const array VOTE_STATUS_REPLY = [
+        'nodeId' => self::NODE_ID,
+        'result' => 'unknown',
+        'voterSet' => null,
+        'quorumSize' => null,
+    ];
 
     /** @return iterable<string, array> Command inputs, peer endings and expected channel observations */
     public static function exchanges(): iterable
@@ -65,6 +72,8 @@ final class CommandChannelTcpEofTest extends TestCase
         $cordon = [CordonOverTcp::class, [self::NODE_ID], self::CORDON_REPLY];
         $uncordon = [UncordonOverTcp::class, [self::NODE_ID], self::UNCORDON_REPLY];
         $join = [JoinOverTcp::class, [self::NODE_ID], self::JOIN_REPLY];
+        $vote = [VoteGrantOverTcp::class, [self::NODE_ID], self::VOTE_STATUS_REPLY];
+        $unread = ['Node s1: the voter set could not be read, no vote was requested'];
         $sessionless = [SessionlessRequestOverTcp::class, [str_repeat('a', 32), str_repeat('b', 64)], ['result' => 'match']];
         $settings = [SettingChangesOverTcp::class, [SettingsCatalogConstants::STUB_KEY_EXAMPLE_STRING], ['count' => 2]];
 
@@ -72,6 +81,9 @@ final class CommandChannelTcpEofTest extends TestCase
             yield "cordon {$ending->name}" => [...$cordon, $ending, CommandChannelFailure::UNREACHABLE, '', [self::UNKNOWN]];
             yield "uncordon {$ending->name}" => [...$uncordon, $ending, CommandChannelFailure::UNREACHABLE, '', [self::UNKNOWN]];
             yield "join {$ending->name}" => [...$join, $ending, CommandChannelFailure::UNREACHABLE, '', ['Node s1: admission outcome unknown']];
+            yield "vote grant {$ending->name}" => [
+                ...$vote, $ending, CommandChannelFailure::UNREACHABLE, '', $unread, 'firstRequest' => 'cluster:vote:status',
+            ];
             yield "sessionless request {$ending->name}" => [...$sessionless, $ending, null, '', [], 'waitsForReply' => true];
             yield "setting changes {$ending->name}" => [...$settings, $ending, null, '', [], 'waitsForReply' => true];
         }
@@ -92,6 +104,11 @@ final class CommandChannelTcpEofTest extends TestCase
         yield 'join silent at deadline' => [...$join, CommandTcpReply::Silent, ...$timeout, 'elapsedAtRead' => 15.0];
         yield 'join at deadline' => [...$join, CommandTcpReply::Complete, ...$timeout, 'elapsedAtRead' => 15.0];
         yield 'join after deadline' => [...$join, CommandTcpReply::Complete, ...$timeout, 'elapsedAtRead' => 15.001];
+        yield 'vote grant at deadline' => [
+            ...$vote, CommandTcpReply::Complete, CommandChannelFailure::TIMEOUT, '',
+            ['The daemon did not answer cluster:vote:status within 15s', ...$unread],
+            'elapsedAtRead' => 15.0, 'firstRequest' => 'cluster:vote:status',
+        ];
         yield 'sessionless request complete' => [...$sessionless, CommandTcpReply::Complete, null, "{\"result\":\"match\"}\n", []];
         yield 'setting changes complete' => [...$settings, CommandTcpReply::Complete, null, "{\"count\":2}\n", []];
     }
@@ -106,6 +123,7 @@ final class CommandChannelTcpEofTest extends TestCase
      * @param list<string> $stderr Expected extra diagnostics
      * @param bool $waitsForReply Whether the reader should still be waiting
      * @param float $elapsedAtRead Seconds spent waiting at the complete or silent receive step
+     * @param ?string $firstRequest Wire name of the command's first request, null for its own name
      */
     #[DataProvider('exchanges')]
     public function testReadsTheReplyThroughTheCommandChannel(
@@ -118,6 +136,7 @@ final class CommandChannelTcpEofTest extends TestCase
         array $stderr,
         bool $waitsForReply = false,
         float $elapsedAtRead = 0.0,
+        ?string $firstRequest = null,
     ): void {
         $listener = stream_socket_server('tcp://' . self::HOST . ':0', $errno, $error);
         self::assertIsResource($listener, $error);
@@ -146,7 +165,7 @@ final class CommandChannelTcpEofTest extends TestCase
             self::assertFalse($client->tickLimitReached, 'The fixture exhausted its ticks before the exchange settled');
             self::assertSame(1, $client->requestsStarted);
             self::assertNotNull($client->receivedRequest);
-            self::assertSame($command->getName(), $client->receivedRequest->command);
+            self::assertSame($firstRequest ?? $command->getName(), $client->receivedRequest->command);
             self::assertSame($ending !== CommandTcpReply::Silent, $client->writeClosed);
             self::assertSame($failure === CommandChannelFailure::UNREACHABLE, $client->readFailed);
 
@@ -162,7 +181,7 @@ final class CommandChannelTcpEofTest extends TestCase
             self::assertSame($failure, $command->result->failure);
             self::assertSame($failure === null ? ExitCode::SUCCESS : ExitCode::ERROR, $exitCode);
             if ($failure === CommandChannelFailure::TIMEOUT && $ending === CommandTcpReply::Complete) {
-                self::assertEquals(CommandReplyDTO::ok($client->receivedRequest->correlationId, self::JOIN_REPLY), $client->consumeResult());
+                self::assertEquals(CommandReplyDTO::ok($client->receivedRequest->correlationId, $replyPayload), $client->consumeResult());
             }
             self::assertSame($ending === CommandTcpReply::Silent, $client->isInFlight());
 
@@ -231,6 +250,11 @@ final class UncordonOverTcp extends ClusterUncordonCommand
 }
 
 final class JoinOverTcp extends ClusterJoinCommand
+{
+    use CommandTcpTestExecution;
+}
+
+final class VoteGrantOverTcp extends ClusterVoteGrantCommand
 {
     use CommandTcpTestExecution;
 }

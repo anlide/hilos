@@ -11,6 +11,12 @@ use Hilos\Constants\CommandConstants;
  */
 final class ClusterCommandConstants
 {
+    /**
+     * Command-channel wire name that asks the leader how a change of the voter set stands. It has no terminal
+     * command of its own: the vote commands send it to read the number they start from and a lost outcome.
+     */
+    public const string VOTE_STATUS_COMMAND = 'cluster:vote:status';
+
     /** @var string Reply key: whether cluster mode is enabled on the daemon */
     public const string FIELD_ENABLED = 'enabled';
 
@@ -101,11 +107,20 @@ final class ClusterCommandConstants
     /** @var string Inspect reply key: whether the local node currently sees a quorum */
     public const string FIELD_HAS_QUORUM = 'hasQuorum';
 
-    /** @var string Inspect reply key: local or recognised leader's saved voter record, if known */
+    /** @var string Inspect and vote reply key: voter record, the local or recognised leader's saved one or the accepted one, if known */
     public const string FIELD_VOTER_SET = 'voterSet';
 
-    /** @var string Inspect reply key: majority threshold of the reported record */
+    /** @var string Inspect and vote reply key: majority threshold of the reported record */
     public const string FIELD_QUORUM_SIZE = 'quorumSize';
+
+    /** @var string Vote request key: number of the voter set the change starts from, null in a status request that has chosen none */
+    public const string FIELD_VOTER_SET_NUMBER = 'voterSetNumber';
+
+    /** @var string Vote request key: identifier of the change, the same in every repeat of its command */
+    public const string FIELD_CHANGE_ID = 'changeId';
+
+    /** @var string Form of that identifier on the command port: 16 lowercase hexadecimal characters */
+    public const string CHANGE_ID_PATTERN = '/\A[0-9a-f]{16}\z/';
 
     /** @var string Inspect reply key: local master's saved voting state */
     public const string FIELD_VOTING_STATE = 'votingState';

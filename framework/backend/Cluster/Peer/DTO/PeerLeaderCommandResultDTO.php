@@ -10,6 +10,11 @@ use Hilos\Cluster\Admission\NodeAdmissionResult;
 use Hilos\Cluster\Admission\NodeWorkReadiness;
 use Hilos\Cluster\BrowserEntranceState;
 use Hilos\Cluster\ClusterCommandConstants;
+use Hilos\Cluster\ClusterLeaderCommands;
+use Hilos\Cluster\Consensus\VoterChangeOutcome;
+use Hilos\Cluster\Consensus\VoterChangeRefusal;
+use Hilos\Cluster\Consensus\VoterChangeResult;
+use Hilos\Cluster\Consensus\VoterSetRecord;
 use Hilos\Cluster\Exception\PeerTransportException;
 use Hilos\Cluster\NodeRole;
 use Hilos\Cluster\Peer\PeerFrameDelivery;
@@ -24,6 +29,7 @@ use Hilos\Cluster\Placement\NodeUncordonOutcome;
 use Hilos\Constants\CliCommands;
 use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\Socket\DeliveryClass;
+use InvalidArgumentException;
 use ValueError;
 
 /** Leader's result carried in the reply of a completed peer request. */
@@ -46,19 +52,22 @@ final class PeerLeaderCommandResultDTO extends PeerDTO
     public const string FIELD_WORK_READINESS = ClusterCommandConstants::FIELD_WORK_READINESS;
     public const string FIELD_DRAIN = ClusterCommandConstants::FIELD_DRAIN;
     public const string FIELD_BROWSER_ENTRANCE = ClusterCommandConstants::FIELD_NODE_BROWSER_ENTRANCE;
+    public const string FIELD_VOTER_SET = ClusterCommandConstants::FIELD_VOTER_SET;
+    public const string FIELD_UNLINKED = 'unlinked';
 
     /**
      * @param PeerLeaderCommandDTO $request Command identity echoed by the reply
-     * @param NodePlacementModeOutcome|NodeAdmissionOutcome|NodeUncordonOutcome $outcome Leader's decision for that command
+     * @param NodePlacementModeOutcome|NodeAdmissionOutcome|NodeUncordonOutcome|VoterChangeOutcome $outcome Leader's decision for that command
      * @throws PeerTransportException When the decision is inconsistent or belongs to another command or node
      */
     public function __construct(
         public readonly PeerLeaderCommandDTO $request,
-        public readonly NodePlacementModeOutcome|NodeAdmissionOutcome|NodeUncordonOutcome $outcome,
+        public readonly NodePlacementModeOutcome|NodeAdmissionOutcome|NodeUncordonOutcome|VoterChangeOutcome $outcome,
     ) {
         $matches = match ($request->command) {
             CliCommands::CLUSTER_JOIN => $outcome instanceof NodeAdmissionOutcome,
             CliCommands::CLUSTER_UNCORDON => $outcome instanceof NodeUncordonOutcome,
+            CliCommands::CLUSTER_VOTE_GRANT, ClusterCommandConstants::VOTE_STATUS_COMMAND => $outcome instanceof VoterChangeOutcome,
             default => $outcome instanceof NodePlacementModeOutcome,
         };
         if (!$matches) {
@@ -69,6 +78,8 @@ final class PeerLeaderCommandResultDTO extends PeerDTO
         } elseif ($outcome instanceof NodeUncordonOutcome) {
             self::validatePlacement($outcome->placement);
             self::validateUncordon($request, $outcome);
+        } elseif ($outcome instanceof VoterChangeOutcome) {
+            self::validateVoterChange($request, $outcome);
         } else {
             self::validatePlacement($outcome);
             if (in_array($outcome->refusal, [NodePlacementModeRefusal::DrainActive, NodePlacementModeRefusal::DrainUnconfirmed], true)) {
@@ -91,14 +102,17 @@ final class PeerLeaderCommandResultDTO extends PeerDTO
 
     /**
      * @param PeerLeaderCommandDTO $request Command sent by the caller
-     * @return bool Whether the reply echoes the command, exact node id, term and consent to end a drain
+     * @return bool Whether the reply echoes the command, exact node id, term, consent to end a drain, voter set
+     *     number and change identifier
      */
     public function matchesRequest(PeerLeaderCommandDTO $request): bool
     {
         return $this->request->command === $request->command
             && $this->request->nodeId === $request->nodeId
             && $this->request->authorityTerm === $request->authorityTerm
-            && $this->request->cancelDrain === $request->cancelDrain;
+            && $this->request->cancelDrain === $request->cancelDrain
+            && $this->request->voterSetNumber === $request->voterSetNumber
+            && $this->request->changeId === $request->changeId;
     }
 
     /** @return array<string, mixed> Command identity and result carried in the nested reply */
@@ -110,6 +124,12 @@ final class PeerLeaderCommandResultDTO extends PeerDTO
             self::FIELD_RESULT => $decision->result->value,
             self::FIELD_REFUSAL => $decision->refusal?->value,
         ];
+        if ($decision instanceof VoterChangeOutcome) {
+            return $fields + [
+                self::FIELD_VOTER_SET => $decision->record?->toArray(),
+                self::FIELD_UNLINKED => $decision->unlinked,
+            ];
+        }
         if ($decision instanceof NodeAdmissionOutcome) {
             return $fields + [
                 self::FIELD_REFUSAL_DETAIL => $decision->refusalDetail,
@@ -157,6 +177,10 @@ final class PeerLeaderCommandResultDTO extends PeerDTO
                     self::requireBool($data, self::FIELD_HAS_VOTE),
                     $readiness === null ? null : NodeWorkReadiness::from($readiness),
                 );
+            } elseif (in_array($request->command, ClusterLeaderCommands::VOTE_COMMANDS, true)) {
+                $outcome = self::readVoterChange(
+                    $data, VoterChangeResult::from($result), $refusal === null ? null : VoterChangeRefusal::from($refusal),
+                );
             } else {
                 $mode = self::requireNullableString($data, self::FIELD_MODE);
                 $outcome = new NodePlacementModeOutcome(
@@ -177,7 +201,7 @@ final class PeerLeaderCommandResultDTO extends PeerDTO
                     );
                 }
             }
-        } catch (InvalidFormatException | ValueError $exception) {
+        } catch (InvalidFormatException | InvalidArgumentException | ValueError $exception) {
             throw new PeerTransportException('Peer leader command result is malformed', previous: $exception);
         }
 
@@ -186,6 +210,58 @@ final class PeerLeaderCommandResultDTO extends PeerDTO
             throw new PeerTransportException('Unexpected fields for ' . $request->command . ' result');
         }
         return $reply;
+    }
+
+    /**
+     * @param array<string, mixed> $data Decoded reply to a vote command
+     * @param VoterChangeResult $result What the leader tells of the change
+     * @param ?VoterChangeRefusal $refusal Why it refused
+     * @return VoterChangeOutcome Answer with the majority threshold derived from its record
+     * @throws InvalidFormatException When the voter set or the list of missing masters is absent or of another type
+     * @throws InvalidArgumentException When the voter set is no valid record
+     */
+    private static function readVoterChange(array $data, VoterChangeResult $result, ?VoterChangeRefusal $refusal): VoterChangeOutcome
+    {
+        $record = self::requireNullableArray($data, self::FIELD_VOTER_SET);
+        $unlinked = self::requireArray($data, self::FIELD_UNLINKED);
+        return $record === null
+            ? new VoterChangeOutcome($result, $refusal, unlinked: $unlinked)
+            : VoterChangeOutcome::of($result, VoterSetRecord::fromArray($record), $refusal, $unlinked);
+    }
+
+    /**
+     * A repeat is recognized by its identifier alone, so the target of the request is not compared with the record.
+     *
+     * @param PeerLeaderCommandDTO $request Vote request echoed by the reply
+     * @param VoterChangeOutcome $outcome Leader's answer about the change that request names
+     * @throws PeerTransportException When the fields contradict each other or the request
+     */
+    private static function validateVoterChange(PeerLeaderCommandDTO $request, VoterChangeOutcome $outcome): void
+    {
+        $refusal = $outcome->refusal;
+        if (($outcome->result === VoterChangeResult::Refused) !== ($refusal !== null)) {
+            throw new PeerTransportException('A refusal reason belongs to a refused vote command');
+        }
+        if (in_array($refusal, [VoterChangeRefusal::LastVote, VoterChangeRefusal::ActingLeader, VoterChangeRefusal::NotVoter], true)) {
+            throw new PeerTransportException('Only the removal of a vote is refused for that reason');
+        }
+        $unnamed = $outcome->result === VoterChangeResult::Unknown || $refusal === VoterChangeRefusal::NotLeader;
+        if ($unnamed !== ($outcome->record === null)) {
+            throw new PeerTransportException('Every answer of a leader names its voter set, and an unknown outcome names none');
+        }
+        if (($refusal === VoterChangeRefusal::CandidateNotLinked) !== ($outcome->unlinked !== [])) {
+            throw new PeerTransportException('The missing masters belong to the refusal of a candidate that is not linked to them');
+        }
+        if (!array_is_list($outcome->unlinked)
+            || array_any($outcome->unlinked, static fn (mixed $nodeId): bool => !is_string($nodeId) || $nodeId === '')) {
+            throw new PeerTransportException('A candidate that is not linked to every master requires a list of their ids');
+        }
+        if ($outcome->result === VoterChangeResult::NotStarted && $request->command !== ClusterCommandConstants::VOTE_STATUS_COMMAND) {
+            throw new PeerTransportException('Only a status request is told that its change was not started');
+        }
+        if ($outcome->result === VoterChangeResult::Accepted && $outcome->record?->changeId !== $request->changeId) {
+            throw new PeerTransportException('An accepted change is the one its voter set was written by');
+        }
     }
 
     /**

@@ -8,6 +8,8 @@ use DirectoryIterator;
 use Hilos\Cluster\Admission\NodeAdmissionOutcome;
 use Hilos\Cluster\Admission\NodeAdmissionResult;
 use Hilos\Cluster\Admission\NodeWorkReadiness;
+use Hilos\Cluster\Consensus\VoterChangeOutcome;
+use Hilos\Cluster\Consensus\VoterChangeResult;
 use Hilos\Cluster\Peer\DTO\PeerAgentStatusDTO;
 use Hilos\Cluster\Peer\DTO\PeerClientFanoutDTO;
 use Hilos\Cluster\Peer\DTO\PeerClientSignalDTO;
@@ -171,6 +173,10 @@ final class PeerFrameDeliveryDeclarationTest extends TestCase
             new PeerLeaderCommandDTO('node-b', 2, CliCommands::CLUSTER_JOIN),
             new NodeAdmissionOutcome('node-b', NodeAdmissionResult::Pending, null, null, null, null, null, false, null),
         );
+        $voteResult = new PeerLeaderCommandResultDTO(
+            new PeerLeaderCommandDTO('node-b', 2, CliCommands::CLUSTER_VOTE_GRANT, voterSetNumber: 1, changeId: 'd00000000000000d'),
+            new VoterChangeOutcome(VoterChangeResult::Unknown),
+        );
         $upload = new PeerSignalDTO('a', 'b', 'reader', null,
             self::signal(SignalTypeConstants::FRAME_BINARY, [SignalDelivery::META_KEY => SignalDelivery::Unconfirmed->value]),
             new UploadMemoryReservationData('window', 'portion', 1));
@@ -232,6 +238,10 @@ final class PeerFrameDeliveryDeclarationTest extends TestCase
             ],
             'join reply' => [
                 new PeerRequestOutcomeDTO(1, DeliveryOutcome::Done, reply: $joinResult),
+                new PeerFrameDelivery(DeliveryClass::Reliable, PeerLane::Control, afterWrites: false, orderGroups: [PeerOrderGroup::Placement]),
+            ],
+            'vote reply' => [
+                new PeerRequestOutcomeDTO(1, DeliveryOutcome::Done, reply: $voteResult),
                 new PeerFrameDelivery(DeliveryClass::Reliable, PeerLane::Control, afterWrites: false, orderGroups: [PeerOrderGroup::Placement]),
             ],
             'upload reservation' => [

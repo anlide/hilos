@@ -121,8 +121,8 @@ prefix. Before it there were two half guards, one over agent-owned commands and 
 the channel family, and neither ever looked at `cli-offline-write`; both commands that lived
 in that gap were misnamed, which is how the gap was found.
 
-What neither guard covers is a wire name no registry holds — `backup:restore-request` and
-`backup:restore-status` have no terminal half at all. Those are refused where they go on the
+What neither guard covers is a wire name no registry holds — `backup:restore-request`,
+`backup:restore-status` and `cluster:vote:status` have no terminal half at all. Those are refused where they go on the
 wire, by the latch in `AbstractCommandChannelTestCommand::sendCommand()`.
 
 ## Today's departures

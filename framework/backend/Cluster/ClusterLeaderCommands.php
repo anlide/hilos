@@ -6,6 +6,8 @@ namespace Hilos\Cluster;
 
 use Closure;
 use Hilos\Cluster\Admission\NodeAdmissionOutcome;
+use Hilos\Cluster\Consensus\VoterChangeOutcome;
+use Hilos\Cluster\Consensus\VoterSetControl;
 use Hilos\Cluster\Exception\ClusterConfigurationException;
 use Hilos\Cluster\Exception\ClusterDisabledException;
 use Hilos\Cluster\Exception\PeerTransportException;
@@ -16,14 +18,22 @@ use Hilos\Cluster\Placement\NodePlacementModeControl;
 use Hilos\Cluster\Placement\NodePlacementModeOutcome;
 use Hilos\Cluster\Placement\NodeUncordonOutcome;
 use Hilos\Constants\CliCommands;
+use Hilos\Core\Exception\LogicException;
 use Hilos\Environment\Exception\EnvException;
+use Hilos\Utils\Logger;
 use Random\RandomException;
+use Throwable;
 
 /** Routes one operator command to the leader known when the daemon accepts it. */
 final readonly class ClusterLeaderCommands
 {
+    /** @var list<string> Commands about one change of the voter set: each names the change and the number it starts from */
+    public const array VOTE_COMMANDS = [CliCommands::CLUSTER_VOTE_GRANT, ClusterCommandConstants::VOTE_STATUS_COMMAND];
+
     /** @var list<string> Operator commands that only the current leader decides */
-    public const array COMMANDS = [CliCommands::CLUSTER_CORDON, CliCommands::CLUSTER_UNCORDON, CliCommands::CLUSTER_JOIN];
+    public const array COMMANDS = [
+        CliCommands::CLUSTER_CORDON, CliCommands::CLUSTER_UNCORDON, CliCommands::CLUSTER_JOIN, ...self::VOTE_COMMANDS,
+    ];
 
     /**
      * @param ClusterContext $cluster Source of this node's leadership knowledge
@@ -40,15 +50,17 @@ final readonly class ClusterLeaderCommands
     }
 
     /**
-     * @internal A refusal before admission or a placement order remains conclusive even if authority changes later.
+     * @internal A refusal before admission, a placement order or a change of the voter set remains conclusive
+     *     even if authority changes later.
      *
-     * @param NodeAdmissionOutcome|NodePlacementModeOutcome|NodeUncordonOutcome $outcome Decision from the addressed leader
+     * @param NodeAdmissionOutcome|NodePlacementModeOutcome|NodeUncordonOutcome|VoterChangeOutcome $outcome Decision from the addressed leader
      * @return bool Whether the command was refused before it could have an effect
      */
-    public static function refusedBeforeEffect(NodeAdmissionOutcome|NodePlacementModeOutcome|NodeUncordonOutcome $outcome): bool
-    {
+    public static function refusedBeforeEffect(
+        NodeAdmissionOutcome|NodePlacementModeOutcome|NodeUncordonOutcome|VoterChangeOutcome $outcome,
+    ): bool {
         return match (true) {
-            $outcome instanceof NodeAdmissionOutcome => $outcome->refusal !== null,
+            $outcome instanceof NodeAdmissionOutcome, $outcome instanceof VoterChangeOutcome => $outcome->refusal !== null,
             $outcome instanceof NodeUncordonOutcome => $outcome->placement->refusedBeforeOrder(),
             default => $outcome->refusedBeforeOrder(),
         };
@@ -113,12 +125,59 @@ final readonly class ClusterLeaderCommands
     }
 
     /**
+     * Asks the current leader to give the named master a vote.
+     *
+     * The answer comes once the change is refused or accepted. It can come earlier: a repeat of a change the leader
+     * still has on its way is answered as in flight at once, and a leader that loses its leadership after it has
+     * written the record answers unknown. The deadline limits the wait of the caller and not the change: a leader
+     * that has started it goes on after the caller is gone, and {@see voteStatus()} with the same identifier tells
+     * how it ended.
+     *
+     * @param string $nodeId Validated, nonempty id of the master that is to get a vote
+     * @param int $voterSetNumber Number of the voter set the change starts from
+     * @param string $changeId Identifier of the change, the same in every repeat of the command
+     * @param int $deadlineAtMs Absolute UTC deadline for entering the decision and for its answer
+     * @param Closure(VoterChangeOutcome|ClusterLeaderCommandEnd): void $onOutcome Terminal callback
+     * @throws PeerTransportException When the node id or the identifier is empty, or the number is out of range
+     * @throws ClusterDisabledException When cluster mode is disabled
+     * @throws ClusterConfigurationException When the node config is missing or invalid
+     * @throws EnvException When a cluster env value cannot be read
+     * @throws RandomException When the peer transport cannot obtain entropy
+     */
+    public function grantVote(string $nodeId, int $voterSetNumber, string $changeId, int $deadlineAtMs, Closure $onOutcome): void
+    {
+        $this->route(CliCommands::CLUSTER_VOTE_GRANT, $nodeId, $deadlineAtMs, $onOutcome, voterSetNumber: $voterSetNumber, changeId: $changeId);
+    }
+
+    /**
+     * Asks the current leader how a change of the voter set stands. It starts nothing.
+     *
+     * @param string $nodeId Validated, nonempty id of the master the change is about, echoed in the answer and not compared
+     * @param ?int $voterSetNumber Number of the voter set the change starts from, null while the caller has chosen none
+     * @param string $changeId Identifier of the change
+     * @param int $deadlineAtMs Absolute UTC deadline for reading the change
+     * @param Closure(VoterChangeOutcome|ClusterLeaderCommandEnd): void $onOutcome Terminal callback
+     * @throws PeerTransportException When the node id or the identifier is empty, or the number is out of range
+     * @throws ClusterDisabledException When cluster mode is disabled
+     * @throws ClusterConfigurationException When the node config is missing or invalid
+     * @throws EnvException When a cluster env value cannot be read
+     * @throws RandomException When the peer transport cannot obtain entropy
+     */
+    public function voteStatus(string $nodeId, ?int $voterSetNumber, string $changeId, int $deadlineAtMs, Closure $onOutcome): void
+    {
+        $this->route(
+            ClusterCommandConstants::VOTE_STATUS_COMMAND, $nodeId, $deadlineAtMs, $onOutcome, voterSetNumber: $voterSetNumber, changeId: $changeId,
+        );
+    }
+
+    /**
      * @internal The common decision entry for local calls and requests addressed to this node.
      *
      * @param PeerLeaderCommandDTO $request Command for a specific term
      * @param int $deadlineAtMs Absolute UTC deadline for entering the decision
-     * @param Closure(NodeAdmissionOutcome|NodePlacementModeOutcome|NodeUncordonOutcome|ClusterLeaderCommandEnd): void $onOutcome
+     * @param Closure(NodeAdmissionOutcome|NodePlacementModeOutcome|NodeUncordonOutcome|VoterChangeOutcome|ClusterLeaderCommandEnd): void $onOutcome
      *        Terminal callback
+     * @throws PeerTransportException When a grant names no change
      * @throws ClusterDisabledException When cluster mode is disabled
      * @throws ClusterConfigurationException When the node config is missing or invalid
      * @throws EnvException When a cluster env value cannot be read
@@ -136,7 +195,7 @@ final readonly class ClusterLeaderCommands
         }
 
         $complete = function (
-            NodeAdmissionOutcome|NodePlacementModeOutcome|NodeUncordonOutcome $outcome,
+            NodeAdmissionOutcome|NodePlacementModeOutcome|NodeUncordonOutcome|VoterChangeOutcome $outcome,
         ) use ($request, $deadlineAtMs, $onOutcome): void {
             $onOutcome(
                 self::refusedBeforeEffect($outcome)
@@ -162,8 +221,51 @@ final readonly class ClusterLeaderCommands
             $drains->open($request->nodeId, $request->cancelDrain === true, $complete);
             return;
         }
+        if (in_array($request->command, self::VOTE_COMMANDS, true)) {
+            $voters = $this->cluster->voterSetControl();
+            if ($voters === null) {
+                $onOutcome(ClusterLeaderCommandEnd::NotLeader);
+            } elseif ($request->command === CliCommands::CLUSTER_VOTE_GRANT) {
+                $this->startGrant($voters, $request, $complete, $onOutcome);
+            } else {
+                $complete($voters->read($request->changeId, $request->voterSetNumber));
+            }
+            return;
+        }
 
         $this->placement->change($request->nodeId, NodePlacementMode::Blocked, $complete);
+    }
+
+    /**
+     * Starts the grant with a callback that never throws, as {@see VoterSetControl::grant()} demands: it is called
+     * from the consensus turn of the master. An answer that could not be built or handed over ends as unknown,
+     * because the change itself stands whatever became of its answer.
+     *
+     * @param VoterSetControl $voters Control of this master
+     * @param PeerLeaderCommandDTO $request Command that gives a vote
+     * @param Closure(VoterChangeOutcome): void $complete Judges the outcome by the deadline and the term, and tells the caller
+     * @param Closure(ClusterLeaderCommandEnd): void $onOutcome Terminal callback
+     * @throws PeerTransportException When the request names no change
+     * @throws RandomException When the request to the candidate cannot obtain entropy
+     */
+    private function startGrant(VoterSetControl $voters, PeerLeaderCommandDTO $request, Closure $complete, Closure $onOutcome): void
+    {
+        $answer = static function (VoterChangeOutcome $outcome) use ($request, $complete, $onOutcome): void {
+            foreach ([static fn () => $complete($outcome), static fn () => $onOutcome(ClusterLeaderCommandEnd::Unknown)] as $tell) {
+                try {
+                    $tell();
+                    return;
+                } catch (Throwable $failure) {
+                    Logger::error("Leader command {$request->command} for node {$request->nodeId}, change '{$request->changeId}':"
+                        . " could not tell its outcome: {$failure->getMessage()}");
+                }
+            }
+        };
+        try {
+            $voters->grant($request->nodeId, $request->voterSetNumber, $request->changeId, $answer);
+        } catch (LogicException $failure) {
+            throw new PeerTransportException('A vote command names no change of the voter set', previous: $failure);
+        }
     }
 
     /**
@@ -172,7 +274,9 @@ final readonly class ClusterLeaderCommands
      * @param int $deadlineAtMs Absolute UTC deadline for entering the decision
      * @param Closure $onOutcome Terminal callback for the chosen command
      * @param ?bool $cancelDrain Consent to end a drain, given for an uncordon alone
-     * @throws PeerTransportException When the node id is empty or the command is unsupported
+     * @param ?int $voterSetNumber Number a change of the voter set starts from, given for a vote command alone
+     * @param ?string $changeId Identifier of that change, given for every vote command
+     * @throws PeerTransportException When the node id is empty, the command is unsupported or its own fields do not fit it
      * @throws ClusterDisabledException When cluster mode is disabled
      * @throws ClusterConfigurationException When the node config is missing or invalid
      * @throws EnvException When a cluster env value cannot be read
@@ -180,6 +284,7 @@ final readonly class ClusterLeaderCommands
      */
     private function route(
         string $command, string $nodeId, int $deadlineAtMs, Closure $onOutcome, ?bool $cancelDrain = null,
+        ?int $voterSetNumber = null, ?string $changeId = null,
     ): void {
         $leadership = $this->cluster->leadership();
         $leaderId = $leadership->leaderId();
@@ -188,7 +293,7 @@ final readonly class ClusterLeaderCommands
             return;
         }
 
-        $request = new PeerLeaderCommandDTO($nodeId, $leadership->term(), $command, $cancelDrain);
+        $request = new PeerLeaderCommandDTO($nodeId, $leadership->term(), $command, $cancelDrain, $voterSetNumber, $changeId);
         if ($leaderId === $this->localNodeId) {
             $this->execute($request, $deadlineAtMs, $onOutcome);
         } else {

@@ -65,8 +65,6 @@ final class VoterSetControl
      * waiting for its own answer. The control sets no deadline: a caller that stops waiting asks
      * {@see self::read()}. A node that a failed save stops answers nobody.
      *
-     * SCAFFOLD: no production caller yet — the command that grants a vote (HIL-2792) asks through it.
-     *
      * @param string $nodeId Master that is to get a vote
      * @param int $baseNumber Number of the voter set the command starts from
      * @param string $changeId Identifier of the command, the same in every repeat of it
@@ -127,14 +125,18 @@ final class VoterSetControl
     /**
      * Tells how a change stands without sending its command: it starts nothing and tells no caller.
      *
-     * SCAFFOLD: no production caller yet — the vote commands (HIL-2792, HIL-2793) read the outcome through it.
+     * A command that has not chosen its number yet reads without one, and learns the current number from the
+     * record of the answer. While the record of another change is written and not accepted, no voter set can be
+     * named as the current one, so the reading is refused. While the candidate of another change is only being
+     * asked, the accepted record still stands, and the reading is answered by it.
      *
      * @param string $changeId Identifier of the command that asked for the change
-     * @param int $baseNumber Number of the voter set that command starts from
-     * @return VoterChangeOutcome Accepted, in flight or not started; refused when this node does not lead, its
-     *     own record is not confirmed in this term, or the number is not the current one
+     * @param ?int $baseNumber Number of the voter set that command starts from, null while it has not chosen one
+     * @return VoterChangeOutcome Accepted, in flight or not started; refused when this node does not lead, its own
+     *     record is not confirmed in this term, the record of another change is not accepted yet, or the number is
+     *     not the current one
      */
-    public function read(string $changeId, int $baseNumber): VoterChangeOutcome
+    public function read(string $changeId, ?int $baseNumber): VoterChangeOutcome
     {
         $count = $this->leadingCount();
         if ($count === null) {
@@ -316,11 +318,13 @@ final class VoterSetControl
      *
      * @param VoterRecordConfirmation $count Count of the record this node leads with now
      * @param string $changeId Identifier of the command
-     * @param int $baseNumber Number of the voter set the command starts from
+     * @param ?int $baseNumber Number of the voter set the command starts from, null when it has chosen none
      * @param bool $starting Whether the caller wants to start the change, which another one on its way forbids
-     * @return ?VoterChangeOutcome Answer, or null when the record does not carry the change and the number is the current one
+     *     from its first question on; a reading is refused only while the record of that other one is not accepted
+     * @return ?VoterChangeOutcome Answer, or null when the record does not carry the change and the number is the
+     *     current one or is not chosen
      */
-    private function standing(VoterRecordConfirmation $count, string $changeId, int $baseNumber, bool $starting): ?VoterChangeOutcome
+    private function standing(VoterRecordConfirmation $count, string $changeId, ?int $baseNumber, bool $starting): ?VoterChangeOutcome
     {
         $record = $count->record;
         $change = $this->change?->count === $count ? $this->change : null;
@@ -335,8 +339,8 @@ final class VoterSetControl
             return VoterChangeOutcome::of(VoterChangeResult::InFlight, $record);
         }
         $refusal = match (true) {
-            $starting && $change !== null => VoterChangeRefusal::ChangeInFlight,
-            $baseNumber !== $record->number => VoterChangeRefusal::StaleNumber,
+            $change !== null && ($starting || !$count->isAccepted()) => VoterChangeRefusal::ChangeInFlight,
+            $baseNumber !== null && $baseNumber !== $record->number => VoterChangeRefusal::StaleNumber,
             default => null,
         };
         return $refusal === null ? null : VoterChangeOutcome::of(VoterChangeResult::Refused, $record, $refusal);
@@ -349,10 +353,16 @@ final class VoterSetControl
      */
     private function grantRefusal(VoterSetRecord $record, string $nodeId): ?VoterChangeRefusal
     {
-        if (self::pairOf($record, $nodeId) !== null) {
-            return VoterChangeRefusal::AlreadyVoter;
+        $pair = self::pairOf($record, $nodeId);
+        $liveFileId = $this->mesh->liveMasterFileId($nodeId);
+        if ($pair !== null) {
+            return match (true) {
+                $nodeId === $this->localNodeId, $liveFileId === $pair->fileId => VoterChangeRefusal::AlreadyVoter,
+                $liveFileId === null => VoterChangeRefusal::VoterUnavailable,
+                default => VoterChangeRefusal::VoterFileReplaced,
+            };
         }
-        $linked = $this->mesh->liveMasterFileId($nodeId) !== null;
+        $linked = $liveFileId !== null;
         // A candidate without a live pair is left out of the count: its own refusal comes next.
         $live = $this->livePairs($record->voters) + ($linked ? 1 : 0);
         return match (true) {

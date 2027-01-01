@@ -35,9 +35,9 @@ use PHPUnit\Framework\TestCase;
  * a project subclass answers the same question, and the stub below proves it is asked.
  *
  * What it deliberately does not cover is a wire name that reaches no registry at all -
- * `backup:restore-request` and `backup:restore-status` have no terminal half. Those are held by
- * the latch in `AbstractCommandChannelTestCommand::sendCommand()`, which refuses an unprefixed
- * name at the moment it is put on the wire.
+ * `backup:restore-request`, `backup:restore-status` and `cluster:vote:status` have no terminal
+ * half. Those are held by the latch in `AbstractCommandChannelTestCommand::sendCommand()`, which
+ * refuses an unprefixed name at the moment it is put on the wire.
  *
  * The suite runs without a database, like its siblings {@see CommandExecutionRoleTest} and
  * {@see CliManagerDatabaseGateTest}: building a manager builds every registered command, so a

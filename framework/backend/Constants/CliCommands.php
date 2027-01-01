@@ -57,6 +57,9 @@ final class CliCommands
     /** @var string Command to admit the current run of a prepared cluster node */
     public const string CLUSTER_JOIN = 'cluster:join';
 
+    /** @var string Command: Give a vote to one master of the cluster */
+    public const string CLUSTER_VOTE_GRANT = 'cluster:vote:grant';
+
     /** @var string Command: Reload cluster config and re-announce the local node */
     public const string CLUSTER_RELOAD = 'cluster:reload';
 

@@ -15,7 +15,10 @@ enum VoterChangeResult: string
     /** The change is on its way: its candidate is being asked, or its record is not saved by a majority yet. */
     case InFlight = 'in_flight';
 
-    /** The leader's record does not carry the change and its number is the current one: it was canceled or never started. */
+    /**
+     * The leader's record does not carry the change, and its number is the current one or has not been chosen yet:
+     * the change was canceled or never started.
+     */
     case NotStarted = 'not_started';
 
     /** The change is not carried out and the voter set stays as it was ({@see VoterChangeRefusal}). */

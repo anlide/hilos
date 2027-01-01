@@ -9,7 +9,9 @@ namespace Hilos\Cluster\Consensus;
  *
  * One check stands out of that order: a removal looks for the pair first, so {@see self::NotVoter} comes
  * before {@see self::LastVote} and {@see self::ActingLeader}. No command meets it together with either of
- * them, because the only vote and the vote of the leader are always in its record.
+ * them, because the only vote and the vote of the leader are always in its record. A vote for a name the
+ * record holds is one check with three reasons, told apart by the live file of that master:
+ * {@see self::AlreadyVoter}, {@see self::VoterUnavailable} and {@see self::VoterFileReplaced}.
  */
 enum VoterChangeRefusal: string
 {
@@ -31,8 +33,17 @@ enum VoterChangeRefusal: string
     /** The change would remove the vote of the leader that is asked to make it. */
     case ActingLeader = 'acting_leader';
 
-    /** The voter set already holds a pair with the name that is to get a vote. */
+    /** The master that is to get a vote has it already: the voter set holds its name with the live file it has now. */
     case AlreadyVoter = 'already_voter';
+
+    /**
+     * The voter set holds the name that is to get a vote, and the leader sees no live file of that master: it has
+     * no working link, came back in another role or reports a conflict of its voter record.
+     */
+    case VoterUnavailable = 'voter_unavailable';
+
+    /** The voter set holds the name that is to get a vote with a former file: that pair is removed first. */
+    case VoterFileReplaced = 'voter_file_replaced';
 
     /** The voter set holds no pair with the name that is to lose its vote. */
     case NotVoter = 'not_voter';
