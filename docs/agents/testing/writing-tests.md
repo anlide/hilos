@@ -104,7 +104,12 @@ a time-based test may wait on.
 - **Peer connection faults in unit tests.** Use
   [ScriptedPeerNetwork](../../../framework/tests/Unit/Cluster/Peer/ScriptedPeerNetwork.php)
   to run real peer servers and [ScriptedPeerPipe](../../../framework/tests/Unit/Cluster/Peer/ScriptedPeerPipe.php)
-  to cut after a chosen frame or hold one direction. This is reason 2 on the
+  to cut after a chosen frame or hold one direction. `releaseFrame()` delivers one
+  held frame at a time: the oldest, or one of a named unguaranteed type ahead of
+  the older ones. It does not keep the order of a real link, where the answer to a
+  poll or a vote request never overtakes the voter record published before it: a
+  test that delivers such an answer first takes a harsher order on purpose.
+  `link(held: true)` holds both directions from the first byte. This is reason 2 on the
   [testing ladder](selective.md#a-cross-process-defect-is-an-e2e-defect-first).
   Use `restart($nodeId, silently: true)` to leave the neighbors' old links open.
   Neighbors can drain bytes already readable. Subsequent reads stay empty without EOF,

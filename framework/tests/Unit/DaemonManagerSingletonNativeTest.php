@@ -15,8 +15,6 @@ use Hilos\Cluster\Consensus\ConsensusMesh;
 use Hilos\Cluster\Leadership;
 use Hilos\Cluster\NodeIdentity;
 use Hilos\Cluster\NodeRole;
-use Hilos\Cluster\Peer\DTO\PeerRequestVoteDTO;
-use Hilos\Cluster\Peer\DTO\PeerVoteReplyDTO;
 use Hilos\Cluster\PendingLeadership;
 use Hilos\Cluster\StandaloneLeadership;
 use Hilos\Constants\EnvConstants;
@@ -236,7 +234,7 @@ final class DaemonManagerSingletonNativeTest extends TestCase
         $this->assertTrue($this->runnable());
         $beforeEpoch = $epoch;
         $beforeReadiness = $readiness;
-        $coordinator->onRequestVote(new PeerRequestVoteDTO(2, 'b'));
+        $coordinator->noteTermSeen(2, 'b');
         $this->assertFalse($this->manager->leaderDuringLoss, 'leadership is closed before the loss observer runs');
         $this->assertFalse($coordinator->amLeader());
         $this->assertFalse($this->runnable());
@@ -249,7 +247,7 @@ final class DaemonManagerSingletonNativeTest extends TestCase
         $this->assertSame(1, $this->server->lostHostCalls);
         $coordinator->tick(2.0);
         $coordinator->tick(3.0);
-        $coordinator->onVoteReply(new PeerVoteReplyDTO(3, true, 'b'));
+        PeerTestVoting::elect($coordinator, 3, 'b');
         $this->assertTrue($coordinator->amLeader());
         $this->assertTrue($this->runnable());
         $this->guard();
@@ -442,7 +440,7 @@ final class DaemonManagerSingletonNativeTest extends TestCase
     {
         $coordinator->tick(0.0);
         $coordinator->tick(1.0);
-        $coordinator->onVoteReply(new PeerVoteReplyDTO(1, true, 'b'));
+        PeerTestVoting::elect($coordinator, 1, 'b');
         $this->assertTrue($coordinator->amLeader());
     }
 

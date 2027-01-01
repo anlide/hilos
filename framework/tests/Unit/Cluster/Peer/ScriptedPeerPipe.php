@@ -87,6 +87,21 @@ final class ScriptedPeerPipe
     }
 
     /**
+     * A line of a given type is taken ahead of the older ones, as the writer of a busy link lets unguaranteed
+     * output go ahead of numbered control, so only such a type may be named. The writer makes an exception that
+     * this method does not: the answer to a poll or a vote request waits for the voter record published before
+     * it. A test that takes the answer first chooses an order harsher than a link ever gives.
+     *
+     * @param string $fromNodeId Sender whose held line becomes readable while the others stay in flight
+     * @param ?string $frameType Wire type of the line to take ahead of the older ones, or null for the oldest
+     * @return ?string That line without its LF, or null when no such line is held
+     */
+    public function releaseFrame(string $fromNodeId, ?string $frameType = null): ?string
+    {
+        return $this->receiverFor($fromNodeId)->releaseIncomingFrame($frameType);
+    }
+
+    /**
      * @param string $fromNodeId Sender whose frames to count
      * @param int $frames Absolute frame number, including handshake frames
      */

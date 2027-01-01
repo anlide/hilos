@@ -128,6 +128,7 @@ final class ScriptedPeerNetwork
      * @param bool $delayAcceptorTls Whether the acceptor waits for manual TLS completion
      * @param ?PeerAddress $knownDialAddress Target address for a dial that already knows the acceptor's id
      * @param ?PeerAddress $seedAddress Target address for a seed that learns the acceptor's id from TLS
+     * @param bool $held Whether both directions are held from the first byte
      * @return ScriptedPeerPipe Connection the scenario can hold or cut
      */
     public function link(
@@ -138,11 +139,16 @@ final class ScriptedPeerNetwork
         bool $delayAcceptorTls = false,
         ?PeerAddress $knownDialAddress = null,
         ?PeerAddress $seedAddress = null,
+        bool $held = false,
     ): ScriptedPeerPipe {
         $dialer = $this->node($dialerNodeId);
         $acceptor = $this->node($acceptorNodeId);
         $number = count($this->pipes) + 1;
         $pipe = new ScriptedPeerPipe($dialerNodeId, $acceptorNodeId, $capacityBytes, $delayDialerTls, $delayAcceptorTls);
+        if ($held) {
+            $pipe->hold($dialerNodeId);
+            $pipe->hold($acceptorNodeId);
+        }
         $this->pipes[$number] = $pipe;
         $this->events[] = "p{$number} open {$dialerNodeId}>{$acceptorNodeId}";
         $pipe->afterCut(function () use ($number): void {
@@ -204,9 +210,14 @@ final class ScriptedPeerNetwork
         }
     }
 
-    /** Tick each server once per round until buffered reads, traffic and connection changes settle. */
-    public function run(): void
+    /**
+     * Tick each server once per round until buffered reads, traffic and connection changes settle.
+     *
+     * @param string ...$nodeIds Nodes that take the turns, or none for every node
+     */
+    public function run(string ...$nodeIds): void
     {
+        $nodes = $nodeIds === [] ? $this->nodes : array_map($this->node(...), $nodeIds);
         $readBufferReady = Closure::bind(static fn (PeerLink $link): bool => $link->readBufferReady, null, AbstractClient::class);
         $reportWaiting = Closure::bind(static fn (PeerLink $link): bool => $link->nodeReportRead !== null
             || ($link->inputCursor->scanDeferred && $link->inputCursor->markedType() === PeerProtectedModeNodeReportDTO::MESSAGE_TYPE),
@@ -222,7 +233,7 @@ final class ScriptedPeerNetwork
             $events = count($this->events);
             $continuedRead = false;
             $continuedOutcomes = false;
-            foreach ($this->nodes as $node) {
+            foreach ($nodes as $node) {
                 $node->within(static function () use ($node, $runnableRead, &$continuedRead): void {
                     // A buffered read can find bytes or EOF. A native report waits for its next dispatch allowance.
                     $continuedRead = $continuedRead || array_any($node->server->getClients(), $runnableRead);

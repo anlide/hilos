@@ -554,7 +554,7 @@ its session.
 
 **Protocol version.** Both `peer_hello` and `peer_welcome` carry
 `protocolVersion`. The receiver requires exact equality with
-`PeerProtocol::VERSION` (currently `69`) before activating the link. Version 47
+`PeerProtocol::VERSION` (currently `70`) before activating the link. Version 47
 introduced the two placement topics and their repair frame. Version 48 added
 the receiver-side after-write mark on marked control. Version 49 made protected-mode enable and
 disable numbered requests, with ready nested in the enable outcome; enable can
@@ -597,7 +597,10 @@ to `peer_leader_command` and `peer_leader_command_result`, including the
 request's explicit consent to cancel a drain and the reply's drain and readiness
 fields. Version 69 adds the required, nullable `voting` field to `peer_hello`,
 `peer_welcome` and membership snapshots, plus the `voting` membership change.
-Vote requests, vote replies and heartbeats keep their existing delivery class.
+Version 70 adds the stage and the voter record to `peer_request_vote`, and the
+stage, term and record version it answers to `peer_vote_reply`. It also adds the
+numbered `peer_voter_record` request with its nested `peer_voter_record_status`
+reply. Vote requests, vote replies and heartbeats stay `unguaranteed`.
 Nodes with different protocol versions refuse each other's handshake.
 Upgrade all nodes in the cluster together to the same protocol version.
 The upgrade procedure belongs to HIL-2808.
@@ -956,8 +959,9 @@ A fresh session offered by the other peer records an end that happened there.
   outstanding confirmations and repair coordinates.
 - A cut link by itself is none of that: the node stays online and its agents
   stay where they are until the session ends. A follower that lost its link to
-  the leader still starts an election on its ordinary election timer; only the
-  fast path waits for the end of the leader's session.
+  the leader still polls the voters on its ordinary election timer, and a voter
+  that hears the leader refuses it. Only the fast path waits for the end of the
+  leader's session.
 
 Do not hang a consequence of losing a node on a link closing; hang it on the
 end of the node's session.
@@ -1061,8 +1065,10 @@ refused link never joined the session and counts for nothing at all.
   replaced link goes to the session's writer, or waits in the session's queue
   while it has none, when it is numbered, and is refused when it is not.
 - Unnumbered votes, heartbeats, clock frames and frozen-node reports are
-  `unguaranteed`. The old link's unsent frames are lost. An unanswered election
-  can retry in a higher term. The durable vote stays with its term.
+  `unguaranteed`. The old link's unsent frames are lost. An unanswered poll is
+  repeated on the next election timeout. A campaign without a majority goes back
+  to a poll, and the next campaign opens a higher term. The durable vote stays
+  with its term.
 - On an open session, numbered active voting facts precede unnumbered
   election traffic on the outgoing writer. The receiving writer waits behind
   accepted active voting facts and still has to be current at dispatch.
@@ -1234,8 +1240,9 @@ lets it conclude something different:
 On the peer channel, the request carries `requestId` and `deadlineAtMs`.
 The recipient sends `peer_request_outcome` with the same `requestId`. The
 `peer_place_agent`, `peer_stop_agent`, `peer_agent_restart`,
-`peer_placement_mode`, `peer_visit_claim`, `peer_node_drain` and
-`peer_leader_command` frames are numbered requests with a deadline. Cordon,
+`peer_placement_mode`, `peer_visit_claim`, `peer_node_drain`,
+`peer_leader_command` and `peer_voter_record` frames are numbered requests with
+a deadline. Cordon,
 uncordon and join use this same `peer_leader_command` envelope. A
 `peer_place_agent` `done` carries the initial `started` or `failed` status for
 that exact order. The order that returns the agent of a failed planned move to
@@ -1267,6 +1274,23 @@ through the freeze topic. A confirmed agent signal can return all
 five outcomes. Its refusal carries `reason` and, for `busy`, the worker's
 `until` in UTC epoch milliseconds. Other signal outcomes carry only the
 request ID and outcome.
+
+A leader sends `peer_voter_record` with the voter `record` it wrote in its own
+term: to have it confirmed, or to learn the state of a master that is to get a
+vote. The request is withdrawn before it is sent once its sender no longer leads
+with that record. The recipient saves the record if it is newer and no later
+term is known there, and answers `done` with `peer_voter_record_status` in
+`reply`:
+
+- `fileId` of the recipient's own voter file;
+- `term`, the latest term the recipient knows;
+- `recordTerm` and `recordNumber` of its saved record, both 0 while it has none;
+- `linkedMasters`, the other masters it has a live pair with, voters or not, in
+  ascending order.
+
+`done` is not yet a "saved". The leader judges the reply by
+[R3](voter-set-change.md#r3-when-a-change-is-accepted), and beside its own save
+it counts only these replies toward the majority.
 
 The leader with a majority addresses `peer_node_drain` to the process holding
 a confirmed placement block. The live direct session supplies the source node
@@ -1555,7 +1579,7 @@ node as a correlated error.
 | `hold_full` | the master already holds `AGENT_SIGNAL_HOLD_MAX_PER_AGENT` (default 1,000) frames for this address before their first worker byte | returned through local and peer delivery |
 | `busy`, with `until` | the addressed worker's current declaration gives an `until` at or after the unwritten signal's deadline; or a planned `peer_stop_agent` finds any declaration open on its agent's worker, whatever the `until` | returned through local and peer delivery; the stop's, by its host |
 | `drain_mismatch` | a new drain Stop no longer matches the source's live process, block, active record version, moving address or exact running order | returned by the source before stopping any work |
-| `not_leader` | a placement request reaches a node that is not leader for its term or is unavailable; a place/stop host is shutting down, rejects the command's authority/term, or has lost authority for accepted work; an in-place restart sender differs from the host's known leader (restart carries no term) | today |
+| `not_leader` | a placement request reaches a node that is not leader for its term or is unavailable; a place/stop host is shutting down, rejects the command's authority/term, or has lost authority for accepted work; an in-place restart sender differs from the host's known leader (restart carries no term); a `peer_voter_record` recipient is shutting down, is not a master, has a failed or conflicting voter file, or does not find the sender's live pair in the record | today |
 | `handler_failed` | the handler threw, or the worker received an agent signal without its required wrapper | returned through local and peer delivery |
 | `page_connection_closed` | closing a page connection removed the signal from its source wait before its handler could run | returned through local and peer delivery |
 | `too_large` | the signal to an agent exceeds the allowed size | supported by the peer outcome frame |
@@ -1568,8 +1592,8 @@ node as a correlated error.
 | `freeze_initiator_moved` | the initiating agent moved away from the requester before readiness | protected-mode enable |
 | `freeze_request_replaced` | a later enable took over the unpositioned reply slot | protected-mode enable |
 
-The placement and restart cases in `not_leader` do not change the closed
-refusal set for a confirmed `peer_signal`.
+The placement, restart and voter record cases in `not_leader` do not change the
+closed refusal set for a confirmed `peer_signal`.
 
 - When a handler throws, the outcome is `refused` with `handler_failed`, and
   what the handler wrote before the exception stays written.
@@ -2575,11 +2599,19 @@ handling the outcome, then waits for the required local barrier before forwardin
 The ordinary session ACK covers the numbered position.
 
 Election input is bound to the current direct master writer and its claimed
-sender. Consensus then checks the exact pair under the local saved record.
+sender. Consensus then checks the exact live pairs: for `peer_request_vote`
+both pairs under the candidate's record, for `peer_vote_reply` and
+`peer_heartbeat` the sender's pair under the local saved record.
+`peer_request_vote` carries its `stage`: `poll`, `election` or `handover`, the
+last for the successor a leaving leader named. In `peer_vote_reply` and in
+`peer_voter_record_status` the `term` is the latest one the sender knows. It can
+be ahead of the saved term only until the sender's first vote or first record
+with a positive author term.
+
 The membership voting publication is a state fact. Numbering and replay
-cover the topic version, with the separate change acceptance protocol
-specified in [R6](voter-set-change.md#r6-delivery-and-catch-up)
-(not in the code yet — HIL-2784).
+cover the topic version. Whether a record is accepted is decided apart from it,
+by the replies to `peer_voter_record`, as in
+[R6](voter-set-change.md#r6-delivery-and-catch-up).
 
 | Type | Today | Class | Lane | `after` | Order group | Built by |
 |---|---|---|---|---|---|---|
@@ -2592,9 +2624,11 @@ specified in [R6](voter-set-change.md#r6-delivery-and-catch-up)
 | `peer_ping` | another ping follows a second later; 5 s of silence closes the link | `unguaranteed`, below the session | `control` | no | — | today |
 | `peer_pong` | as `peer_ping`: any byte from the peer counts as heard | `unguaranteed`, below the session | `control` | no | — | today |
 | **Election** | | | | | | |
-| `peer_request_vote` | sent after saving the candidate's term and self-vote. A retry campaigns in a higher term | `unguaranteed` | `control` | no | — | today |
-| `peer_vote_reply` | a grant follows the saved vote for that exact candidate pair and term | `unguaranteed` | `control` | no | — | today |
+| `peer_request_vote` | a poll is sent before anything is saved and repeated on the next election timeout. The other stages follow the saved term and self-vote of the candidate, and without a majority it polls again | `unguaranteed` | `control` | no | — | today |
+| `peer_vote_reply` | repeats the stage, term and record version it answers. Consent to a poll commits nobody. A grant follows the saved vote for that exact candidate pair and term | `unguaranteed` | `control` | no | — | today |
 | `peer_heartbeat` | one-way claim on the existing heartbeat interval, admitted under current authority | `unguaranteed` | `control` | no | — | today |
+| `peer_voter_record` | numbered request with a deadline to save the record its leader wrote. Until a majority has saved it, a heartbeat repeats the request to each linked recipient that has neither confirmed the record nor an open request | `request` | `control` | no | — | today |
+| `peer_voter_record_status` | typed reply to `peer_voter_record` inside a `done` outcome | `request` reply, carried by reliable `peer_request_outcome` | `control` | no | — | today |
 | **Clock** | | | | | | |
 | `peer_clock_probe` | the series of exchanges stands until the next thing that starts one | `unguaranteed` | `control` | no | — | today |
 | `peer_clock_reply` | as `peer_clock_probe` | `unguaranteed` | `control` | no | — | today |

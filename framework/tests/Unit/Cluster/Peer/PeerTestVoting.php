@@ -13,9 +13,12 @@ use Hilos\Cluster\Consensus\VoterPair;
 use Hilos\Cluster\Consensus\VoterSetRecord;
 use Hilos\Cluster\Consensus\VoterSetState;
 use Hilos\Cluster\Consensus\VoterSetStore;
+use Hilos\Cluster\Consensus\VoteStage;
 use Hilos\Cluster\LeadershipObserver;
 use Hilos\Cluster\NodeIdentity;
 use Hilos\Cluster\NodeRole;
+use Hilos\Cluster\Peer\DTO\PeerRequestVoteDTO;
+use Hilos\Cluster\Peer\DTO\PeerVoteReplyDTO;
 use Hilos\Cluster\Peer\PeerServer;
 use Hilos\Cluster\Peer\Topic\MembershipVoting;
 use Hilos\HilosException;
@@ -79,6 +82,54 @@ final class PeerTestVoting
         new ReflectionProperty(ClusterCoordinator::class, 'firstAssemblyComplete')->setValue($coordinator, true);
         new ReflectionProperty(ClusterCoordinator::class, 'voterElectionsObserved')->setValue($coordinator, true);
         return $coordinator;
+    }
+
+    /**
+     * Gives a follower that has just polled the consent it asked for, and then the votes of its campaign.
+     *
+     * @param ClusterCoordinator $candidate Master whose election timer has expired
+     * @param int $term Term the test expects it to stand in, which the helper never reads from the candidate
+     * @param string ...$voters Enough voters to make a majority with the candidate
+     */
+    public static function elect(ClusterCoordinator $candidate, int $term, string ...$voters): void
+    {
+        foreach ([VoteStage::Poll, VoteStage::Election] as $stage) {
+            foreach ($voters as $voter) {
+                $candidate->onVoteReply(self::reply($candidate, $term, $voter, $stage));
+            }
+        }
+    }
+
+    /**
+     * @param ClusterCoordinator $candidate Master whose saved record the attempt stands on
+     * @param int $term Term the voter was asked about
+     * @param string $voter Voter that answers
+     * @param VoteStage $stage Stage of the request answered
+     * @param bool $granted Whether the voter consents
+     * @param ?int $voterTerm Voter's own term, or null for one that has followed every earlier term
+     * @return PeerVoteReplyDTO Answer to that attempt
+     */
+    public static function reply(
+        ClusterCoordinator $candidate, int $term, string $voter, VoteStage $stage = VoteStage::Election, bool $granted = true,
+        ?int $voterTerm = null,
+    ): PeerVoteReplyDTO {
+        $record = $candidate->voterRecord();
+        return new PeerVoteReplyDTO(
+            $voterTerm ?? ($stage === VoteStage::Poll ? $term - 1 : $term), $granted, $voter, $stage, $term, $record->term, $record->number,
+        );
+    }
+
+    /**
+     * @param ClusterCoordinator $voter Master asked, whose saved record the candidate shares
+     * @param int $term Term the candidate asks about
+     * @param string $candidate Master that asks
+     * @param VoteStage $stage What it asks for
+     * @return PeerRequestVoteDTO Request of a candidate with the same record
+     */
+    public static function request(
+        ClusterCoordinator $voter, int $term, string $candidate, VoteStage $stage = VoteStage::Election,
+    ): PeerRequestVoteDTO {
+        return new PeerRequestVoteDTO($term, $candidate, $stage, $voter->voterRecord());
     }
 
     /** @return ?MembershipVoting Master fact or the slave's null field */

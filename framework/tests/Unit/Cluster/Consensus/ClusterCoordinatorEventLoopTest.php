@@ -4,12 +4,14 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Unit\Cluster\Consensus;
 
+use Hilos\Cluster\Consensus\VoterSetRecord;
 use Hilos\Tests\Unit\Cluster\Peer\PeerTestVoting;
 use Closure;
 use Hilos\Cluster\Consensus\ClusterConsensusConfig;
 use Hilos\Cluster\Consensus\ClusterCoordinator;
 use Hilos\Cluster\Consensus\ConsensusMesh;
 use Hilos\Cluster\Consensus\ConsensusRole;
+use Hilos\Cluster\Consensus\VoteStage;
 use Hilos\Cluster\LeadershipObserver;
 use Hilos\Cluster\Peer\DTO\PeerDTO;
 use Hilos\Cluster\Peer\DTO\PeerHeartbeatDTO;
@@ -72,7 +74,7 @@ final class ClusterCoordinatorEventLoopTest extends TestCase
         $this->assertLessThan(hrtime(true) / 1e9 + 3.0, $this->timer()->getDeadline());
         $this->assertSame($revision, $this->coordinator->epochRevision());
         $this->putDeadline('electionDeadline', hrtime(true) / 1e9 + 600.0);
-        $this->coordinator->onRequestVote(new PeerRequestVoteDTO(1, 'b'));
+        $this->coordinator->onRequestVote(PeerTestVoting::request($this->coordinator, 1, 'b', VoteStage::Handover));
         $this->assertTrue($this->coordinator->hasReadyWork());
         $this->coordinator->dispatchReady();
         $this->assertLessThan(hrtime(true) / 1e9 + 3.0, $this->timer()->getDeadline());
@@ -101,6 +103,8 @@ final class ClusterCoordinatorEventLoopTest extends TestCase
         $this->expire('electionDeadline');
         $this->loop->runOnce();
         $this->coordinator->dispatchReady();
+        $this->assertSame([0, 1, 2, 3], $facts, 'a poll sends no epoch fact');
+        $this->coordinator->onVoteReply(PeerTestVoting::reply($this->coordinator, 2, 'b', VoteStage::Poll));
         $this->assertSame([0, 1, 2, 3, 4], $facts);
         $this->assertSame(2, $this->coordinator->term());
         $this->coordinator->removeEpochWake($wake);
@@ -108,20 +112,36 @@ final class ClusterCoordinatorEventLoopTest extends TestCase
 
     public function testRefusedStaleSelfAndDuplicateInputDoNotWakeOrRearm(): void
     {
-        $this->coordinator->onRequestVote(new PeerRequestVoteDTO(2, 'b'));
+        $this->coordinator->onRequestVote(PeerTestVoting::request($this->coordinator, 2, 'b'));
         $this->coordinator->dispatchReady();
         $deadline = $this->timer()->getDeadline();
-        $this->coordinator->onRequestVote(new PeerRequestVoteDTO(2, 'c'));
-        $this->coordinator->onRequestVote(new PeerRequestVoteDTO(1, 'b'));
+        $this->coordinator->onRequestVote(PeerTestVoting::request($this->coordinator, 2, 'c'));
+        $this->coordinator->onRequestVote(PeerTestVoting::request($this->coordinator, 1, 'b'));
+        $this->coordinator->onRequestVote(PeerTestVoting::request($this->coordinator, 3, 'c', VoteStage::Poll));
         $this->coordinator->onHeartbeat(new PeerHeartbeatDTO(1, 'b', false));
         $this->coordinator->onHeartbeat(new PeerHeartbeatDTO(9, 'a', false));
-        $this->coordinator->onVoteReply(new PeerVoteReplyDTO(2, true, 'b'));
+        $this->coordinator->onVoteReply(PeerTestVoting::reply($this->coordinator, 2, 'b'));
         $this->assertFalse($this->coordinator->hasReadyWork());
         $this->assertFalse($this->loop->hasReadyWork());
         $this->assertSame($deadline, $this->timer()->getDeadline());
     }
 
-    public function testHeartbeatThenOfflineElectsInOneGuardedPass(): void
+    public function testTheSilenceOfALeaderIsMeasuredByTheProcessClockBetweenTurns(): void
+    {
+        $this->coordinator->onHeartbeat(new PeerHeartbeatDTO(1, 'b', false));
+        $this->coordinator->dispatchReady();
+        $poll = PeerTestVoting::request($this->coordinator, 2, 'c', VoteStage::Poll);
+        $this->coordinator->onRequestVote($poll);
+        $this->assertFalse($this->mesh->replies[0]->voteGranted);
+        // The last turn and the last heartbeat move into the past together: a waiting follower takes no turn.
+        foreach (['leaderHeardAt', 'observedAt'] as $clock) {
+            new ReflectionProperty($this->coordinator, $clock)->setValue($this->coordinator, hrtime(true) / 1e9 - 1.6);
+        }
+        $this->coordinator->onRequestVote($poll);
+        $this->assertTrue($this->mesh->replies[1]->voteGranted);
+    }
+
+    public function testHeartbeatThenOfflinePollsInOneGuardedPass(): void
     {
         $this->coordinator->dispatchReady();
         $this->coordinator->onHeartbeat(new PeerHeartbeatDTO(1, 'b', false));
@@ -131,10 +151,12 @@ final class ClusterCoordinatorEventLoopTest extends TestCase
         $this->loop->runOnce();
         $this->assertSame([], $this->mesh->broadcasts);
         $this->coordinator->dispatchReady();
+        $this->assertSame([VoteStage::Poll], $this->stages());
+        $this->assertSame(2, $this->mesh->broadcasts[0]->term);
+        $this->assertFalse($this->coordinator->hasReadyWork());
+        $this->coordinator->onVoteReply(PeerTestVoting::reply($this->coordinator, 2, 'c', VoteStage::Poll));
         $this->assertSame(ConsensusRole::Candidate, $this->coordinator->consensusRole());
         $this->assertSame(2, $this->coordinator->term());
-        $this->assertInstanceOf(PeerRequestVoteDTO::class, $this->mesh->broadcasts[0]);
-        $this->assertFalse($this->coordinator->hasReadyWork());
     }
 
     public function testOfflineThenAcceptedHeartbeatKeepsTheNewResetAndVoidsTheForcedReason(): void
@@ -152,7 +174,7 @@ final class ClusterCoordinatorEventLoopTest extends TestCase
         $this->assertGreaterThan(hrtime(true) / 1e9, $this->timer()->getDeadline());
     }
 
-    public function testNativeExpiryOnlyCuesElectionAndCandidateRetry(): void
+    public function testNativeExpiryOnlyCuesPollsAndAConsentArmsTheCampaignRetry(): void
     {
         $this->coordinator->dispatchReady();
         $this->expire('electionDeadline');
@@ -161,15 +183,24 @@ final class ClusterCoordinatorEventLoopTest extends TestCase
         $this->assertSame(0, $this->coordinator->term());
         $this->assertSame([], $this->mesh->broadcasts);
         $this->coordinator->dispatchReady();
+        $this->assertSame(0, $this->coordinator->term());
+        $this->assertSame([VoteStage::Poll], $this->stages());
+        $this->assertFalse($this->coordinator->hasReadyWork(), 'pending consents wait for input or the next poll');
+        $this->coordinator->onVoteReply(PeerTestVoting::reply($this->coordinator, 1, 'b', VoteStage::Poll));
         $this->assertSame(1, $this->coordinator->term());
-        $this->assertCount(1, $this->mesh->broadcasts);
+        $this->assertSame([VoteStage::Poll, VoteStage::Election], $this->stages());
+        $this->assertTrue($this->coordinator->hasReadyWork(), 'the campaign arms its own deadline');
+        $this->coordinator->dispatchReady();
+        $this->assertSame(
+            new ReflectionProperty($this->coordinator, 'electionDeadline')->getValue($this->coordinator), $this->timer()->getDeadline(),
+        );
         $this->assertFalse($this->coordinator->hasReadyWork(), 'pending votes wait for input or the retry');
         $this->expire('electionDeadline');
         $this->loop->runOnce();
         $this->assertSame(1, $this->coordinator->term());
         $this->coordinator->dispatchReady();
-        $this->assertSame(2, $this->coordinator->term());
-        $this->assertCount(2, $this->mesh->broadcasts);
+        $this->assertSame(1, $this->coordinator->term());
+        $this->assertSame([VoteStage::Poll, VoteStage::Election, VoteStage::Poll], $this->stages());
     }
 
     public function testMinorityRollsItsDeadlineAndSleepsWithoutTermInflationOrANewReturnTimeout(): void
@@ -200,7 +231,7 @@ final class ClusterCoordinatorEventLoopTest extends TestCase
         $this->assertSame(7, $this->coordinator->term());
         $this->coordinator->dispatchReady();
         $this->assertSame(8, $this->coordinator->term());
-        $this->assertInstanceOf(PeerRequestVoteDTO::class, $this->mesh->broadcasts[0]);
+        $this->assertSame([VoteStage::Handover], $this->stages());
     }
 
     public function testLeaderSendsOneImmediateHeartbeatThenWaitsAndWebSocketOpenDoesNotRetime(): void
@@ -274,6 +305,8 @@ final class ClusterCoordinatorEventLoopTest extends TestCase
         $this->expire('electionDeadline');
         $this->loop->runOnce();
         $this->coordinator->dispatchReady();
+        $this->coordinator->onVoteReply(PeerTestVoting::reply($this->coordinator, 1, 'b', VoteStage::Poll));
+        $this->assertSame(ConsensusRole::Candidate, $this->coordinator->consensusRole());
         $this->mesh->online = ['a'];
         $this->coordinator->noteMembershipChanged();
         $this->assertSame(ConsensusRole::Follower, $this->coordinator->consensusRole());
@@ -387,8 +420,14 @@ final class ClusterCoordinatorEventLoopTest extends TestCase
         $this->coordinator->dispatchReady();
         $this->coordinator->triggerDesignatedElection();
         $this->coordinator->dispatchReady();
-        $this->coordinator->onVoteReply(new PeerVoteReplyDTO(1, true, 'b'));
+        $this->coordinator->onVoteReply(PeerTestVoting::reply($this->coordinator, 1, 'b', VoteStage::Handover));
         $this->assertTrue($this->coordinator->amLeader());
+    }
+
+    /** @return list<VoteStage> Stage of every broadcast so far, none of which may be a heartbeat */
+    private function stages(): array
+    {
+        return array_map(static fn (PeerRequestVoteDTO $frame): VoteStage => $frame->stage, $this->mesh->broadcasts);
     }
 
     /** @return EventLoopTimer Current owner's actual native role handle */
@@ -452,6 +491,15 @@ final class NativeConsensusMesh implements ConsensusMesh
         if ($frame instanceof PeerVoteReplyDTO) {
             $this->replies[] = $frame;
         }
+    }
+
+    /**
+     * @param string $nodeId Fixture target
+     * @param VoterSetRecord $record Record no master saves in this fixture
+     * @param Closure $onOutcome Never told
+     */
+    public function sendVoterRecord(string $nodeId, VoterSetRecord $record, Closure $onOutcome): void
+    {
     }
 }
 

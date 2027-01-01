@@ -4,15 +4,17 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Unit;
 
+use Closure;
 use Hilos\Cluster\BrowserEntrance;
 use Hilos\Cluster\ClusterContext;
 use Hilos\Cluster\Consensus\ClusterConsensusConfig;
 use Hilos\Cluster\Consensus\ClusterCoordinator;
 use Hilos\Cluster\Consensus\ConsensusMesh;
+use Hilos\Cluster\Consensus\VoteStage;
+use Hilos\Cluster\Consensus\VoterSetRecord;
 use Hilos\Cluster\NullLeadershipObserver;
 use Hilos\Cluster\Peer\DTO\PeerDTO;
 use Hilos\Cluster\Peer\DTO\PeerHeartbeatDTO;
-use Hilos\Cluster\Peer\DTO\PeerVoteReplyDTO;
 use Hilos\Constants\SignalConstants;
 use Hilos\Constants\SignalTypeConstants;
 use Hilos\Core\Agent\Config\AgentPlacement;
@@ -199,8 +201,8 @@ final class DaemonManagerLeaderPageRecoveryTest extends TestCase
         $this->assertFrame('tab');
         $this->consensus->triggerDesignatedElection();
         $this->consensus->tick(0.0);
-        $this->consensus->onVoteReply(new PeerVoteReplyDTO(4, true, 'first'));
-        $this->consensus->onVoteReply(new PeerVoteReplyDTO(4, true, 'other'));
+        $this->consensus->onVoteReply(PeerTestVoting::reply($this->consensus, 4, 'first', VoteStage::Handover));
+        $this->consensus->onVoteReply(PeerTestVoting::reply($this->consensus, 4, 'other', VoteStage::Handover));
         $this->tick();
         $this->assertTrue($this->consensus->amLeader());
         $this->assertFrame('tab');
@@ -727,6 +729,15 @@ final class LeaderPageRecoveryMesh implements ConsensusMesh
      * @param PeerDTO $frame Consensus frame with no transport in this fixture
      */
     public function sendToMaster(string $nodeId, PeerDTO $frame): void
+    {
+    }
+
+    /**
+     * @param string $nodeId Fixture target
+     * @param VoterSetRecord $record Record no master saves in this fixture
+     * @param Closure $onOutcome Never told
+     */
+    public function sendVoterRecord(string $nodeId, VoterSetRecord $record, Closure $onOutcome): void
     {
     }
 }

@@ -52,10 +52,10 @@ use Hilos\Cluster\ClusterRegistry;
 use Hilos\Cluster\Clock\ClusterClock;
 use Hilos\Cluster\Consensus\ClusterConsensusConfig;
 use Hilos\Cluster\Consensus\ClusterCoordinator;
-use Hilos\Cluster\Consensus\ConsensusRole;
 use Hilos\Cluster\Consensus\ConsensusInspection;
 use Hilos\Cluster\Consensus\ConsensusMesh;
 use Hilos\Cluster\Consensus\LocalVoterSet;
+use Hilos\Cluster\Consensus\VoterSetControl;
 use Hilos\Cluster\Consensus\VoterSetRecord;
 use Hilos\Cluster\Exception\ClusterConfigurationException;
 use Hilos\Cluster\Exception\ClusterDisabledException;
@@ -165,6 +165,7 @@ use Hilos\Cluster\Peer\DTO\PeerSignalDTO;
 use Hilos\Cluster\Peer\DTO\PeerSourceInterestAnsweredDTO;
 use Hilos\Cluster\Peer\DTO\PeerStopAgentDTO;
 use Hilos\Cluster\Peer\DTO\PeerVoteReplyDTO;
+use Hilos\Cluster\Peer\DTO\PeerVoterRecordDTO;
 use Hilos\Cluster\Placement\AgentLocation;
 use Hilos\Cluster\Placement\ClusterPlacement;
 use Hilos\Cluster\Placement\NodeCapacities;
@@ -951,7 +952,8 @@ final class PeerServer extends AbstractTlsServer implements
      *
      * A clustered master builds its {@see ClusterCoordinator} here and installs it as
      * the leadership seam, so election and quorum results begin flowing the moment
-     * the listener is open. A slave installs its membership reader at the same point.
+     * the listener is open, and beside it the command that changes its voter set.
+     * A slave installs its membership reader at the same point.
      *
      * @throws HilosException When boot preparation, consensus or placement cannot start
      */
@@ -998,6 +1000,7 @@ final class PeerServer extends AbstractTlsServer implements
             );
             Hilos::$cluster->registerLeadership($this->coordinator);
             $this->bindConsensusEventLoop();
+            $this->bindVoterSetControl();
         } elseif ($this->localIdentity->role === NodeRole::Slave && Hilos::$cluster !== null) {
             $this->membershipLeadership = new MembershipLeadership();
             Hilos::$cluster->registerLeadership($this->membershipLeadership);
@@ -1080,6 +1083,20 @@ final class PeerServer extends AbstractTlsServer implements
     {
         Hilos::$cluster?->registerLocalStart($this->localStart);
         Hilos::$cluster?->registerNodeAdmissionControl(new NodeAdmissionControl($this->localIdentity->nodeId, $this));
+    }
+
+    /**
+     * Gives the cluster facade the command that changes the voter set, on a master that has its consensus.
+     *
+     * @internal Public for the scripted peer nodes of the tests, which build a server and open no listener.
+     */
+    public function bindVoterSetControl(): void
+    {
+        if ($this->coordinator !== null) {
+            Hilos::$cluster?->registerVoterSetControl(
+                new VoterSetControl($this->localIdentity->nodeId, $this->coordinator, $this, $this->linkedMasterIds(...)),
+            );
+        }
     }
 
     /**
@@ -1465,7 +1482,8 @@ final class PeerServer extends AbstractTlsServer implements
      *
      * Publishes a membership departure so peers can tell an orderly departure
      * (announced) from a crash (silence) and skip the failover panic. A leaving leader
-     * names its most-recently-heard follower as the successor, which campaigns at once
+     * names as the successor the most-recently-heard online voter of those that confirmed its
+     * record, or of all when none did. The successor campaigns at once
      * on receipt (raft TimeoutNow-style); the frame is fire-and-forget and the ordinary
      * HIL-339 election remains the fallback. Intake closes before the announcement.
      *
@@ -1528,10 +1546,11 @@ final class PeerServer extends AbstractTlsServer implements
 
     /**
      * Picks the successor a leaving leader designates: the most-recently-heard online
-     * master peer with a vote, excluding self.
+     * master peer with a vote, excluding self, first among those that confirmed the leader's record.
      *
-     * Naming the freshest peer makes it the most likely to be reachable and current. A master
-     * without a vote never campaigns, so naming it would only lose the fast hand-over.
+     * Voters refuse a candidate whose record is older than theirs, so a master known to hold the
+     * current one comes before a fresher link. Among equals the freshest peer is the most likely to be
+     * reachable. A master without a vote never campaigns, so naming it would only lose the fast hand-over.
      * Returns null when no other online master with a vote is known, leaving the ordinary
      * election as the sole path to a new leader.
      *
@@ -1544,7 +1563,9 @@ final class PeerServer extends AbstractTlsServer implements
             return null;
         }
 
+        $confirmed = $this->coordinator?->confirmedVoterIds() ?? [];
         $best = null;
+        $bestConfirmed = false;
         foreach ($registry->snapshot() as $node) {
             if (!$node->online || $node->role !== NodeRole::Master || $node->nodeId === $this->localIdentity->nodeId) {
                 continue;
@@ -1554,8 +1575,10 @@ final class PeerServer extends AbstractTlsServer implements
                 continue;
             }
 
-            if ($best === null || $node->lastSeen > $best->lastSeen) {
+            $nodeConfirmed = in_array($node->nodeId, $confirmed, true);
+            if ($best === null || [$nodeConfirmed, $node->lastSeen] > [$bestConfirmed, $best->lastSeen]) {
                 $best = $node;
+                $bestConfirmed = $nodeConfirmed;
             }
         }
 
@@ -4110,7 +4133,7 @@ final class PeerServer extends AbstractTlsServer implements
         }
         $this->alignPlacementStatement($held);
         if ($picture->leadership !== null) {
-            $this->applyPlacementClaim($held, $picture->leadership, $revokedTerm, snapshot: true);
+            $this->acceptLeadershipClaim($held, $picture->leadership, $revokedTerm, snapshot: true);
         }
     }
 
@@ -4163,7 +4186,28 @@ final class PeerServer extends AbstractTlsServer implements
         if ($value instanceof PeerNodeEntry) {
             $this->acceptMembershipEntry($held, $value);
         } elseif ($value instanceof MembershipLeadershipClaim) {
-            $this->applyPlacementClaim($held, $value, $revokedTerm);
+            $this->acceptLeadershipClaim($held, $value, $revokedTerm);
+        }
+    }
+
+    /**
+     * A claim of a later term raises the local election term first, whether or not its master leads:
+     * a leader cut off from its successor learns of it from a neighbor they share. The effects of that
+     * term can end this very session.
+     *
+     * @param PeerNodeSession $held Session whose master supplied the claim
+     * @param MembershipLeadershipClaim $claim Authority in its accepted snapshot or change
+     * @param ?int $revokedTerm Term of the leading claim withdrawn by this version
+     * @param bool $snapshot Whether the claim also establishes the current state after a handshake
+     * @throws HilosException When leadership, quorum or the placement effects of the claim cannot be applied
+     * @throws RandomException When a membership recipient's session end encounters an entropy refusal
+     */
+    private function acceptLeadershipClaim(
+        PeerNodeSession $held, MembershipLeadershipClaim $claim, ?int $revokedTerm, bool $snapshot = false,
+    ): void {
+        $this->coordinator?->noteTermSeen($claim->term, $held->nodeId);
+        if ($this->isCurrentPeerSession($held) && $this->hasPeerParticipation()) {
+            $this->applyPlacementClaim($held, $claim, $revokedTerm, $snapshot);
         }
     }
 
@@ -4668,6 +4712,48 @@ final class PeerServer extends AbstractTlsServer implements
             $held = $link->nodeSession();
             $this->coordinator?->onVoteReply($frame, fn (): bool => $this->consensusWriter($held) !== null);
         }
+    }
+
+    /**
+     * Saves the record a leader wrote in its own term and answers with what is on disk. The leader asks
+     * so to confirm the record it won with or changed by one vote, and to learn the state of a master
+     * that is to get a vote. A master without a vote takes it as well, and so does one that still waits
+     * for its first record.
+     *
+     * A node that prepares to stop, a slave, a master whose file failed or is in conflict, and a sender
+     * whose live pair the record does not name are refused as not from a leader.
+     *
+     * @param PeerNodeSession $held Authenticated source generation
+     * @param PeerVoterRecordDTO $frame Received voter record request
+     * @param PeerRequestReply $reply Answer on the requesting session
+     * @throws HilosException When leadership, quorum or the voting fact cannot be published
+     * @throws RandomException When a publication ends a session and entropy is unavailable
+     */
+    private function onVoterRecordReceived(PeerNodeSession $held, PeerVoterRecordDTO $frame, PeerRequestReply $reply): void
+    {
+        $accepts = fn (): bool => !$this->preparingShutdown && $this->coordinator?->acceptsVoterRecord($held->nodeId, $frame->record) === true;
+        if ($accepts()) {
+            $this->coordinator->onVoterRecord($held->nodeId, $frame->record, $this->publishLocalVoting(...));
+        }
+        // The save can fail, find a conflict, or end the link that proves the sender's pair.
+        if (!$accepts()) {
+            $reply->refuse(DeliveryRefusalReason::NotLeader);
+            return;
+        }
+        $reply->done($this->coordinator->voterRecordStatus($this->linkedMasterIds()));
+    }
+
+    /** @return list<string> Other masters with a live pair here, voters or not, in ascending order */
+    private function linkedMasterIds(): array
+    {
+        $linked = [];
+        foreach ($this->sessions as $held) {
+            if ($this->liveMasterFileId($held->nodeId) !== null) {
+                $linked[] = $held->nodeId;
+            }
+        }
+        sort($linked, SORT_STRING);
+        return $linked;
     }
 
     /**
@@ -6784,21 +6870,43 @@ final class PeerServer extends AbstractTlsServer implements
     }
 
     /**
+     * Admission needs the exact session chosen here and the leadership that wrote the record. A node
+     * that prepares to stop opens no request: its peers would refuse it, and a new one at every
+     * heartbeat would keep the shutdown waiting for outcomes.
+     *
+     * @param string $nodeId Target master node id, a voter of the record or not
+     * @param VoterSetRecord $record Record to save
+     * @param Closure(PeerRequestOutcome): void $onOutcome Told once, on a later master turn, unless this node prepares to stop
+     * @throws RandomException When peer request admission or writer cleanup cannot obtain entropy
+     */
+    public function sendVoterRecord(string $nodeId, VoterSetRecord $record, Closure $onOutcome): void
+    {
+        if ($this->preparingShutdown) {
+            return;
+        }
+        $held = $this->sessions[$nodeId] ?? null;
+        $this->request(
+            $nodeId,
+            new PeerVoterRecordDTO($record),
+            $onOutcome,
+            fn (): bool => !$this->preparingShutdown && $held !== null && $this->isCurrentPeerSession($held)
+                && $this->coordinator?->ownsVoterRecord($record) === true,
+        );
+    }
+
+    /**
      * @param PeerDTO $frame Frame waiting for transport admission
-     * @return bool Whether this election or leadership still owns the frame's term
+     * @return bool Whether the poll, campaign, leadership or answer behind the frame still stands
      */
     private function maySendConsensusFrame(PeerDTO $frame): bool
     {
-        if (!$this->hasConsensusParticipation() || $this->coordinator === null) {
+        if (!$this->hasPeerParticipation() || $this->coordinator === null) {
             return false;
         }
         return match (true) {
-            $frame instanceof PeerRequestVoteDTO => $frame->term === $this->coordinator->term()
-                && $this->coordinator->consensusRole() === ConsensusRole::Candidate
-                && $this->coordinator->hasQuorum() && $this->coordinator->hasVote(),
+            $frame instanceof PeerRequestVoteDTO => $this->coordinator->ownsVoteRequest($frame),
             $frame instanceof PeerHeartbeatDTO => $frame->term === $this->coordinator->term() && $this->coordinator->amLeader(),
-            $frame instanceof PeerVoteReplyDTO => $frame->term === $this->coordinator->term()
-                && (!$frame->voteGranted || $this->coordinator->hasVote()),
+            $frame instanceof PeerVoteReplyDTO => $this->coordinator->ownsVoteReply($frame),
             default => false,
         };
     }
@@ -7025,6 +7133,9 @@ final class PeerServer extends AbstractTlsServer implements
             ),
             $frame instanceof PeerNodeDrainDTO => $this->onNodeDrainReceived(
                 $held, $frame, $reply ?? throw new PeerTransportException('Drain operation has no request'),
+            ),
+            $frame instanceof PeerVoterRecordDTO => $this->onVoterRecordReceived(
+                $held, $frame, $reply ?? throw new PeerTransportException('Voter record has no request'),
             ),
             $frame instanceof PeerLeaderCommandDTO => $this->onLeaderCommandReceived(
                 $held, $frame, $reply ?? throw new PeerTransportException('Leader command has no request'),

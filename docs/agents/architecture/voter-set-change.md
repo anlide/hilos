@@ -16,9 +16,10 @@ end of a row covers the whole row, and a marker inside a cell covers that cell.
 Each master keeps its latest saved voter record, current term and vote in its
 own file. `CLUSTER_MASTER_SET` supplies the names for first assembly. The
 [consensus coordinator](daemon-lifecycle.md#consensus-coordinator-hil-339)
-counts live pairs from the saved record for elections and work. Changes to
-the voter set and the general confirmation of a new leader's record are
-covered by the HIL-2784 markers below.
+counts live pairs from the saved record for elections and work. A new leader
+has a majority confirm its record in its own term, and only a leader confirmed
+in this way changes the voter set. The operator's commands for that are still
+marked below.
 
 The words used here and in
 [Live cluster maintenance](daemon-lifecycle.md#live-cluster-maintenance): the
@@ -31,8 +32,7 @@ The frame:
 
 - One leader directs the cluster, and it works only while it sees a majority.
   This is today's rule, and it stays.
-- The voter set changes by exactly one vote at a time
-  (not in the code yet — HIL-2784).
+- The voter set changes by exactly one vote at a time.
 - Admitting a node grants it no vote.
 
 **Why one vote at a time is not enough by itself.** The majorities of two
@@ -40,8 +40,7 @@ voter sets that differ by one vote always share a master. Two different changes
 made from the same set can still miss each other. From `{A,B,C,D}` the change
 "+E" can be saved by `{A,B,E}` and the change "+F" by `{C,D,F}`. Each is a
 majority of its own set of five, and the two share nobody. Rules R2 and R4
-exist to keep two such changes from both standing
-(not in the code yet — HIL-2784).
+exist to keep two such changes from both standing.
 
 ## The Record And The File
 
@@ -80,11 +79,14 @@ The record with the greater version is newer.
   it gave none.
 
 Masters exchange the record and keep their local file identities and votes.
-A higher term observed from a neighbor raises the term floor. With a saved
-positive current term or a positive author term to adopt, reconciliation
-saves the higher term before using it. During first assembly the floor stays
-in memory until the first vote or the first saved record with an author term
-above 0. See [Empty Disk And First Assembly](#empty-disk-and-first-assembly).
+A higher term observed from a neighbor raises the term floor: one in its
+handshake, in its heartbeat, in a newer voter record, in a vote request the
+master grants, in the leadership claim of its membership, or in its answer to a
+poll, a vote request or a record request. With a saved positive current term or
+a positive author term to adopt, the master saves the higher term before using
+it. During first assembly the floor stays in memory until the first vote or the
+first saved record with an author term above 0. See [Empty Disk And First
+Assembly](#empty-disk-and-first-assembly).
 
 **The file number.** `fileId` is unique and never used again. A master creates
 it once, when it starts without a file, and saves it with its first record.
@@ -152,13 +154,12 @@ writer immediately loses its contribution to the tally. The candidate
 checks the current campaign's grants again after publication can close a
 session. When reconciliation saves a new term and record together, both
 the leadership and quorum observers read the new count and threshold.
-R5 specifies the pending binding to the candidate's record, and R2 and R3
-specify which "saved" answers count (not in the code yet — HIL-2784).
+R5 binds each reply to the attempt and the record it was asked with, and R2
+and R3 say which "saved" answers count.
 
 ### R2. Who may create a change, and when
 
-Only the leader creates a change, and only when all of these hold
-(not in the code yet — HIL-2784):
+Only the leader creates a change, and only when all of these hold:
 
 - the leader's record carries the leader's own current term;
 - a majority of that record's `voters`, counted as in R3, has answered "saved"
@@ -167,47 +168,41 @@ Only the leader creates a change, and only when all of these hold
 
 The new record keeps the same `term`, takes `number + 1` and the identifier of
 this change, and its `voters` differ from the previous list by exactly one pair,
-added or removed (not in the code yet — HIL-2784).
+added or removed.
 
 ### R3. When a change is accepted
 
 A change is accepted when the leader that wrote the record has collected "saved"
 for exactly this record from a majority of the **new** voter set, while its term
-has not changed (not in the code yet — HIL-2784). Its own successful save counts
-when its pair is in that set, and so does each direct answer to its own
-broadcast (not in the code yet — HIL-2784).
+has not changed. Its own successful save counts when its pair is in that set,
+and so does each direct answer to its own broadcast.
 
 Do not count an answer for another record, an answer from another term, or the
-answer of a master that has moved to a later term
-(not in the code yet — HIL-2784).
+answer of a master that has moved to a later term.
 
 **A file that `voters` does not name is counted nowhere.** Its master saves
 records like every other one, but its "saved" does not count toward R2 or R3,
 and under R7 it is not a voter that is online, even when `voters` holds an
-earlier pair with the same name (not in the code yet — HIL-2784). The earlier
-file may have given a vote for a successor that the new file knows nothing
-about, and a "saved" from the new one could then confirm a change for the former
-leader. Leaving it out does not lower the threshold
-(not in the code yet — HIL-2784).
+earlier pair with the same name. The earlier file may have given a vote for a
+successor that the new file knows nothing about, and a "saved" from the new one
+could then confirm a change for the former leader. Leaving it out does not lower
+the threshold.
 
 ### R4. A new leader confirms its record first
 
-For the first exit from author term 0, the election winner saves the same
-record number 1, exact pairs and null `changeId` under its winning term,
-keeping its vote. It publishes the positive record through the existing
-membership topic before asserting leadership. Masters on open sessions can
-save it by catch-up, including those still waiting for the initial barrier.
+Every election winner saves its record under the term it has won, keeping
+`number`, `voters`, `changeId` and its vote. It publishes that record through
+the membership topic before asserting leadership, and then broadcasts it as in
+R6. It takes no change until R2 holds.
 
-The general rule for every new leader is to save its record under its own
-term, keeping `number`, `voters` and `changeId`, and then broadcast it
-(not in the code yet — HIL-2784). It takes no change until R2 holds
-(not in the code yet — HIL-2784).
+The record of the first assembly leaves author term 0 in this way. Masters on
+open sessions can save the published record by catch-up, including those still
+waiting for the initial barrier.
 
 This settles a change the former leader left unfinished. If the winner had
-saved that record, the change is carried through
-(not in the code yet — HIL-2784). If it had not, the change is canceled: the
-winner's rewritten record is newer and overwrites the unfinished one
-(not in the code yet — HIL-2784).
+saved that record, the change is carried through. If it had not, the change is
+canceled: the winner's rewritten record is newer and overwrites the unfinished
+one.
 
 ### R5. Votes
 
@@ -217,42 +212,63 @@ winner's rewritten record is newer and overwrites the unfinished one
 - Give one vote per term. Keep it through lost quorum, role changes and
   restarts. A candidate that loses its majority discards the replies it
   collected and retains its saved vote.
-- A master can campaign only when ready, with a live quorum and its own exact
-  pair in the saved record. A new file has a new pair.
+- A master can poll and campaign only when ready, with a live quorum and its own
+  exact pair in the saved record. A new file has a new pair.
 - Grant a vote only when the candidate's record is not older than the voter's
-  own and names both exact pairs, the candidate's and the voter's
-  (not in the code yet — HIL-2784).
+  own and names both exact pairs, the candidate's and the voter's.
 - A master whose record has fallen behind can still grant its vote to a
   candidate with a newer one, even when its own record does not name it: the
-  candidate's record decides (not in the code yet — HIL-2784).
-- A candidate needs a majority of the one record it started the attempt with
-  (not in the code yet — HIL-2784).
+  candidate's record decides.
+- A candidate needs a majority of the one record it started the attempt with.
 
-**A newer record ends the attempt.** When reconciliation saves a strictly
-newer record during a campaign, the candidate gives up and drops the collected
-replies, including when its current term stays the same. In the same term it
-keeps its saved vote. The next campaign starts in a higher term. A duplicate
-record alone leaves the campaign in place.
+**A poll comes before a campaign.** A master whose election timer has run out
+first asks the voters of its record whether they would vote for it in the next
+term. They answer by the rules for a vote. The poll raises no term, saves
+nothing and resets no timer of a voter; the master that asks waits another
+randomized timeout before it asks again. It campaigns only after a majority of
+that record, itself included, has agreed.
 
-This rule also covers records delivered by the change protocol and by vote
-refusals (not in the code yet — HIL-2784). A late answer must be bound to the
-attempt's term, candidate pair and starting record, as in scenario (o)
-(not in the code yet — HIL-2784). A candidate also gives up on an accepted
-leader heartbeat, a lost majority or when no higher term remains.
+**A live leader is not voted out.** A master refuses a poll and a vote request,
+keeping its term, while it leads with a live majority or has heard its leader
+within the shortest election timeout. The successor named by a leaving leader
+skips the poll and is not refused for that reason.
+
+A leadership claim with a higher term in a neighbor's membership raises the
+term, as a handshake does.
+
+**A newer record ends the attempt.** When a candidate saves a strictly newer
+record during its campaign, it gives up and drops the collected replies,
+including when its current term stays the same. In the same term it keeps its
+saved vote. The next campaign starts in a higher term. A duplicate record alone
+leaves the campaign in place. It makes no difference whether catch-up or a
+leader's request brought the newer record, and it ends a poll too.
+
+**A late answer is not counted.** A reply repeats what the candidate asked for,
+the term and the version of the record the attempt started with, and it counts
+only for the attempt that has all of these, as in scenario (o). The candidate's
+pair needs no field of its own: the reply goes back over the connection that
+brought the request, and a process keeps one file for its whole life.
+
+A candidate also gives up on a higher term, an accepted leader heartbeat, a
+lost majority or when no higher term remains. The same facts end a poll.
 
 ### R6. Delivery and catch-up
 
 **Delivery.** The leader sends the record to the masters of both the old and
 the new voter set, as a request that is owed
-[an outcome](transport.md#the-outcome-a-sender-is-owed)
-(not in the code yet — HIL-2784). Until the majority required by R3, or by R4
-for the leader's own confirmation, has saved the record, the leader sends it
-again to each master that has not answered "saved"
-(not in the code yet — HIL-2784). A master that already has exactly this record
-on disk, brought by catch-up, answers "saved" in the same term without writing
-it a second time (not in the code yet — HIL-2784). That answer to the author is
-what counts, not the catch-up before it (not in the code yet — HIL-2784). When
-and how to send again is for HIL-2784 to decide.
+[an outcome](transport.md#the-outcome-a-sender-is-owed): `peer_voter_record`.
+The master saves the record if it is newer than its own and it knows no later
+term, and answers `peer_voter_record_status` with what it has on disk. Until the
+majority required by R3, or by R4 for the leader's own confirmation, has saved
+the record, the leader sends it again to each master that has not answered
+"saved". It sends on a heartbeat and, for one record, keeps at most one such
+request to a master open. A request for an earlier record, or the one that asks a
+candidate for its state under R7, can be open beside it.
+A master that already has exactly this record on disk, brought by catch-up,
+answers "saved" in the same term without writing it a second time. That answer
+to the author is what counts, not the catch-up before it.
+`VoterRecordConfirmation` holds the count: one for each record a leader writes,
+in the memory of its process.
 
 **Catch-up.** A master advertises its saved positive record, including one
 that has yet to be accepted, in the handshake and in its membership topic.
@@ -270,18 +286,16 @@ membership topic. A record with author term 0 travels only as pair evidence
 for first assembly. Each master writes its own initial record after comparing
 the names and file numbers.
 
-A master also hands over its newer record when it refuses a vote request
-from a candidate with an older one (not in the code yet — HIL-2784).
-The change protocol also requires each master that saves a change to pass
-it on over its standing links, including masters without a vote
-(not in the code yet — HIL-2784). R6 Delivery covers acknowledgements and
-retries. Catch-up never counts toward R2 or R3
-(not in the code yet — HIL-2784).
+Each master that saves a change passes it on in this way, over its standing
+links and including masters without a vote. A candidate with an older record
+gets the newer one by the same path: a master that refuses it has published its
+record in the membership topic when it saved it, and the session delivers it.
+The refusal itself carries no record. R6 Delivery covers acknowledgements and
+retries. Catch-up never counts toward R2 or R3.
 
 ### R7. When a change is refused
 
-Refuse the command, leaving the voter set as it was, in each of these cases
-(not in the code yet — HIL-2784):
+Refuse the command, leaving the voter set as it was, in each of these cases:
 
 - this master is not the leader;
 - the leader has not met R2 in its term yet;
@@ -298,20 +312,32 @@ Refuse the command, leaving the voter set as it was, in each of these cases
 - the candidate for a vote is not ready, or is not linked to every master; a
   master that has not saved a record in its own file yet is not ready.
 
+**What a candidate has to prove.** Before the leader writes the new record, it
+sends its current one to the candidate by the request of R6 and judges the
+answer.
+
+- The candidate is ready when it has saved exactly that record, in the leader's
+  term and in the file it is linked with. It is not ready without a live link to
+  the leader, without an answer, or with the file of another voter.
+- "Every master" means each voter of the leader's record, also one that is
+  offline now, and every live master the leader is linked to, with a vote or
+  without.
+
+So while any voter is offline, no vote can be granted to anybody. Remove the
+vote of the missing master first.
+
 **A repeated command is not refused for its own change.** When the leader's
 record already carries the identifier of the command, only the first two cases
-apply (not in the code yet — HIL-2784). In every other case the leader reports
-on that change by R8 instead of refusing it, even when the master that got the
-vote is offline by now (not in the code yet — HIL-2784).
+apply. In every other case the leader reports on that change by R8 instead of
+refusing it, even when the master that got the vote is offline by now.
 
 A pair is never replaced in one step: remove the old one first, then grant a
-vote to the new one (not in the code yet — HIL-2784).
+vote to the new one.
 
 **The command names a master, and the leader finds the pair.** When removing a
 vote, the leader takes the pair from its own record, so the vote can be removed
-even when its file is lost (not in the code yet — HIL-2784). When granting one,
-it takes the pair that the ready node has now, over the link to that node
-(not in the code yet — HIL-2784).
+even when its file is lost. When granting one, it takes the pair that the ready
+node has now, over the link to that node.
 
 The operator sees which refusal it was when granting a vote
 (not in the code yet — HIL-2792). The same holds when removing one
@@ -323,28 +349,44 @@ The command that grants a vote names the master and carries the number of the
 voter set it starts from and its own change identifier
 (not in the code yet — HIL-2792). The command that removes a vote carries the
 same three (not in the code yet — HIL-2793). The record keeps the `changeId` of
-the change that created it (not in the code yet — HIL-2784).
+the change that created it. A repeat is recognized by this identifier alone: the
+leader does not compare the name of the master or the kind of the change.
 
 Only the last record is kept, and a change is canceled by a new leader that
 never had it, so no leader can tell a repeat of a canceled command from a first
-delivery (not in the code yet — HIL-2784). Answer both by the same table: a
-leader that has met R2 in its term compares the identifier first and the number
-second (not in the code yet — HIL-2784). For a command with the identifier X:
+delivery. Answer both by the same table: a leader that has met R2 in its term
+compares the identifier first and the number second. For a command with the
+identifier X:
 
 | What the leader finds | Answer |
 |---|---|
-| Its record carries X | Report on that change, as in flight or accepted, and start nothing (not in the code yet — HIL-2784) |
-| Its record does not carry X, and the number in the command is the current one | The change was canceled or never started; which of the two cannot be told and does not matter. Carry it out under the same X, unless another case of R7 refuses it (not in the code yet — HIL-2784) |
-| Its record does not carry X, and the number is a different one | Refuse under R7, and name the current voter set and its number (not in the code yet — HIL-2784) |
+| Its record carries X, or the candidate of X is still being asked for its state | Report on that change, as in flight or accepted, and start nothing |
+| Its record does not carry X, and the number in the command is the current one | The change was canceled or never started; which of the two cannot be told and does not matter. Carry it out under the same X, unless another case of R7 refuses it |
+| Its record does not carry X, and the number is a different one | Refuse under R7, and name the current voter set and its number |
 
 A change is applied at most once, because after any accepted change the number
-is a different one (not in the code yet — HIL-2784).
+is a different one.
 
-Read the outcome from the current leader, once it has a majority and has met R2
-(not in the code yet — HIL-2784). Reading it without sending the command gives
-the same three answers, and this is where the operator sees "canceled or never
-started" (not in the code yet — HIL-2784). Reading never starts or repeats a
-change; only sending the command again does (not in the code yet — HIL-2784).
+Read the outcome from the current leader, once it has a majority and has met R2.
+Reading it without sending the command gives the same three answers, and here
+"canceled or never started" is an answer of its own. Reading never starts or
+repeats a change; only sending the command again does.
+
+**A leadership that ends first.** A leader that loses its leadership before it
+has written the record of the change refuses the command as `not_leader`. Once
+the record is written the answer is `unknown`, because the next leader completes
+or cancels the change by R4. Neither answer names a voter set.
+
+**In the code.** `VoterSetControl` carries out these rules. A master has it as
+`ClusterContext::voterSetControl()`, which is null on a worker node. Its
+`grant()`, `revoke()` and `read()` are the only way in, and no production code
+calls them yet: the operator's commands are marked above. The leader writes
+three INFO lines about a change:
+
+- `Voter set: change '<changeId>' started: set <number> gives a vote to node '<nodeId>' (quorum <n>)`,
+  or `takes the vote from node` for a removal;
+- `Voter set: change '<changeId>' accepted: set <number> (quorum <n>)`;
+- `Voter set: change '<changeId>' interrupted: set <number> (quorum <n>) is left to the next leader`.
 
 ## Empty Disk And First Assembly
 
@@ -370,15 +412,17 @@ steps.
    by a slave, stays in memory until a first vote or a positive author record
    is saved. The first campaign starts above that observed floor.
 5. The first campaign requires evidence that every initial master saved the
-   matching record. The first saved positive current term publishes active
-   voting on open sessions before their election traffic. The initial pairs
-   still serve as evidence until the first winner publishes its positive
-   author record. A master that learns elections have already begun can
-   participate with its own saved record, subject to the live-pair and quorum
-   checks. An empty master in that case waits for a record with positive
-   author term. A master that restores a positive current term can resume
-   ordinary consensus with its own saved record even when the record's
-   author term is still 0.
+   matching record. A master still waiting for that evidence answers a poll
+   once its own first record is saved, unless it has seen a failed save or a
+   conflict. Only a ready master answers a vote request. The first saved
+   positive current term publishes active voting on open sessions before their
+   election traffic. The initial pairs still serve as evidence until the first
+   winner publishes its positive author record. A master that learns elections
+   have already begun can participate with its own saved record, subject to the
+   live-pair and quorum checks. An empty master in that case waits for a record
+   with positive author term. A master that restores a positive current term
+   can resume ordinary consensus with its own saved record even when the
+   record's author term is still 0.
 
 After first assembly the saved pairs decide who votes.
 
@@ -417,19 +461,19 @@ files. See [Cluster Harness](../testing/cluster-harness.md).
 ## Steps
 
 A record takes effect on a node once that node saves it. A change takes
-effect for the cluster when R3 holds (not in the code yet — HIL-2784).
+effect for the cluster when R3 holds.
 
 | Step | Who decides | Threshold for elections and work | Takes effect | Recovery |
 |---|---|---|---|---|
 | First assembly | All masters of the initial voter list together, once all are online and their lists and file numbers match | No election before every master has saved record number 1, then a majority of the list | On a node at its "saved"; for the cluster when the last master of the list has saved | Assembly waits for a missing master and goes on when it returns with record number 1 untouched, or without a file while nobody has saved record number 1 yet. If others have saved it, a master that comes back without a file has a new number, which does not match its pair there, and the assembly stops with an error. A fresh assembly requires every participating master to start with an empty store |
-| Election | Masters with an eligible local pair grant votes to exact candidate pairs in their saved records. Comparing the candidate's record is part of R5 (not in the code yet — HIL-2784) | A majority of the candidate's saved pairs | When the candidate collects that majority in the current term and still has a live quorum. A first winner saves and publishes the positive record before asserting leadership | A master keeps its vote across a restart. Saving a newer record by reconciliation ends a campaign |
-| Confirming the leader (R4) | The leader that has just won | A majority of the `voters` in its record, unchanged by the rewrite | When that majority has answered "saved" in its term | If this leader is lost too, the next winner starts R4 from its own record (not in the code yet — HIL-2784) |
-| Granting a vote, 3 → 4 | The operator asks, the leader decides under R2 and R7 | 2 → 3 | On a node at its "saved"; for the cluster when 3 of the new 4 have saved | If the leader is lost, R4 completes or cancels the change; a repeat of the command with the same identifier (R8) reports on it, or carries it out if it was canceled (not in the code yet — HIL-2784) |
-| Removing a vote, 4 → 3 | The operator asks, the leader decides under R2 and R7 | 3 → 2 | On a node at its "saved"; for the cluster when 2 of the new 3 have saved | If the leader is lost, R4 completes or cancels the change; a repeat of the command with the same identifier (R8) reports on it, or carries it out if it was canceled (not in the code yet — HIL-2784) |
+| Election | The masters that the candidate's record names by their exact pairs, each judging by that record under R5. They consent to a poll first and grant votes after it | A majority of the candidate's saved pairs, for the poll and for the votes | When the candidate collects that majority of votes in the current term and still has a live quorum. The winner saves and publishes its record in that term before asserting leadership | A master keeps its vote across a restart. Saving a newer record ends a poll and a campaign |
+| Confirming the leader (R4) | The leader that has just won | A majority of the `voters` in its record, unchanged by the rewrite | When that majority has answered "saved" in its term | If this leader is lost too, the next winner starts R4 from its own record |
+| Granting a vote, 3 → 4 | The leader, asked by a command, under R2 and R7 | 2 → 3 | On a node at its "saved"; for the cluster when 3 of the new 4 have saved | If the leader is lost, R4 completes or cancels the change; a repeat of the command with the same identifier (R8) reports on it, or carries it out if it was canceled |
+| Removing a vote, 4 → 3 | The leader, asked by a command, under R2 and R7 | 3 → 2 | On a node at its "saved"; for the cluster when 2 of the new 3 have saved | If the leader is lost, R4 completes or cancels the change; a repeat of the command with the same identifier (R8) reports on it, or carries it out if it was canceled |
 | Restart of a master | The master itself, from its intact file | A majority of the `voters` in the last saved record | The master durably republishes its restored state before bind | A newer positive record can arrive by catch-up from a direct peer. A damaged file or failed save refuses startup |
 | A save that fails | The master itself | Unchanged, and the other nodes go on only while they see a majority | At once: no vote, no "saved" and no orders, then the whole node stops with an error | The next start has one of the [three outcomes](#the-record-and-the-file) |
 | Master with an empty disk | The master itself, by creating a new file number and taking a neighbor's record | Unchanged: the former pair stays in the list, and the new file does not count toward the threshold | When it has saved the neighbor's record | It has no vote until the operator returns it, as in the next row (not in the code yet — HIL-2792) |
-| Returning that vote, 3 → 2 → 3 | The operator names the master in two commands, one after the other, and the leader decides each of them under R2 and R7 | 2 → 2 → 2, and between the commands it takes both remaining voters | For the cluster when both of the 2 have saved the removal, and then when 2 of the new 3 have saved the grant | As for removing and for granting a vote above (not in the code yet — HIL-2784) |
+| Returning that vote, 3 → 2 → 3 | The leader, asked by two commands that name the same master one after the other, each under R2 and R7 | 2 → 2 → 2, and between the commands it takes both remaining voters | For the cluster when both of the 2 have saved the removal, and then when 2 of the new 3 have saved the grant | As for removing and for granting a vote above |
 | Upgrade to this version | As in the first assembly, since no master has a file yet | As in the first assembly | As in the first assembly | As in the first assembly, waiting for the last master of the list (not in the code yet — HIL-2808) |
 
 An upgrade does not mix versions in one cluster: nodes of different peer
@@ -442,11 +486,11 @@ vote.
 
 | Moment | Voter set | Majority threshold |
 |---|---|---|
-| Start, R2 holds | `{A,B,C}` | 2 (not in the code yet — HIL-2784) |
-| `A` has saved "+D" and broadcasts it | `{A,B,C,D}` on `A`, `{A,B,C}` on the rest until each saves | 3 on `A`, 2 on the rest until each saves (not in the code yet — HIL-2784) |
-| Three of the four have saved, `A` included | `{A,B,C,D}`, accepted | 3 (not in the code yet — HIL-2784) |
-| `A` has saved "−D" and broadcasts it | `{A,B,C}` on `A`, `{A,B,C,D}` on the rest until each saves | 2 on `A`, 3 on the rest until each saves (not in the code yet — HIL-2784) |
-| Two of `{A,B,C}` have saved, `A` included | `{A,B,C}`, accepted | 2 (not in the code yet — HIL-2784) |
+| Start, R2 holds | `{A,B,C}` | 2 |
+| `A` has saved "+D" and broadcasts it | `{A,B,C,D}` on `A`, `{A,B,C}` on the rest until each saves | 3 on `A`, 2 on the rest until each saves |
+| Three of the four have saved, `A` included | `{A,B,C,D}`, accepted | 3 |
+| `A` has saved "−D" and broadcasts it | `{A,B,C}` on `A`, `{A,B,C,D}` on the rest until each saves | 2 on `A`, 3 on the rest until each saves |
+| Two of `{A,B,C}` have saved, `A` included | `{A,B,C}`, accepted | 2 |
 
 A cluster stand runs the thresholds 2 → 3 → 2 and these scenarios on live
 processes (not in the code yet — HIL-2804). After the stand's temporary fourth
@@ -456,43 +500,39 @@ master is cleaned up, its voter set is the original one again
 **(b) The former leader is in a minority.** It steps down when it loses the
 live majority of its saved set. When it reconnects, a higher term in the
 handshake raises its term floor. The new leader's rewritten record replaces
-an unfinished change (not in the code yet — HIL-2784).
+an unfinished change.
 
 **(c) The author is lost before acceptance.** There are two outcomes, the ones
 in R4: the winner had the record and completes the change, or it did not and
-the change is canceled (not in the code yet — HIL-2784).
+the change is canceled.
 
 **(d) The author is lost after acceptance.** Every possible winner holds the
 accepted record or a newer one, because R3 put it on a majority of the new
-voter set and R5 refuses a vote to an older one
-(not in the code yet — HIL-2784). The operator reads the outcome by `changeId`
-(not in the code yet — HIL-2784).
+voter set and R5 refuses a vote to an older one. The next leader tells the
+outcome by `changeId` once it has met R2.
 
 **(e) The command is repeated, or an answer is late.** By R8 the leader reports
 on the change its record carries, carries out one that was canceled, and refuses
-when the number has moved on (not in the code yet — HIL-2784). A late answer
-that belongs to an earlier change is discarded (not in the code yet — HIL-2784).
+when the number has moved on. A late answer that belongs to an earlier change is
+discarded.
 
 **(f) Cold start of the whole cluster.** Each master reads and republishes its
 intact file before binding. Catch-up brings the newest positive record to
-masters with usable direct sessions to its holders. The first exit from a
-term-zero record follows R4. General confirmation under R4 remains pending
-(not in the code yet — HIL-2784).
+masters with usable direct sessions to its holders. The leader elected after
+the start confirms its record by R4, like any other leader.
 
 **(g) An old list comes back.** A returning master uses its saved record and
 catches up from direct neighbors. A name in the initial list confers no vote
 when its exact pair is absent from the saved record. This check also applies
 after an operator removes a vote (not in the code yet — HIL-2793).
 
-**(h) The price of the window.** `A` leads `{A,B,C}` and grants a vote to `D`
-(not in the code yet — HIL-2784).
+**(h) The price of the window.** `A` leads `{A,B,C}` and grants a vote to `D`.
 `A` and `B` have saved the new record, then `A` and `D` are lost. `B` now needs
 3 of 4 and sees 2. `C` has usually received the
-record from `B` by then, so it needs 3 and sees 2 as well
-(not in the code yet — HIL-2784). If it has not, it still needs 2 of 3, but `B`
-refuses it a vote, since the record of `C` is older, and hands it the new one
-(not in the code yet — HIL-2784). The two remaining masters elect no leader
-until `A` or `D` returns (not in the code yet — HIL-2784).
+record from `B` by then, so it needs 3 and sees 2 as well. If it has not, it
+still needs 2 of 3, but `B` refuses it a vote, since the record of `C` is older,
+and the membership topic of `B` brings it the new one. The two remaining masters
+elect no leader until `A` or `D` returns.
 
 **(i) A majority has lost its files.** There is no leader: the new files have no
 vote, and the threshold does not fall. The
@@ -504,12 +544,11 @@ the first assembly from starting or brings the old record back by catch-up.
 
 **(j) A save fails.** `A` wins the first election in `{A,B,C}` and publishes
 its positive record under R4. On `C` the write reaches the rename and then
-fails to sync the directory. `C` loses participation and exits with an
-error. `A` and `B` can work while they have a live majority of two.
-Counting durable answers for general R4 confirmation is separate
-(not in the code yet — HIL-2784). On restart `C` may read the new record or
-the preceding record. It saves the recovered state before taking part.
-A failed rewrite refuses startup.
+fails to sync the directory. `C` loses participation and exits with an error.
+`A` and `B` can work while they have a live majority of two, and the "saved" of
+`B` is enough to confirm the record of `A`. On restart `C` may read the new
+record or the preceding record. It saves the recovered state before taking
+part. A failed rewrite refuses startup.
 
 **(k) The file is damaged.** `C` finds its file at the start and cannot make
 sense of it, so it refuses to start. Its pair stays in the voter set used to
@@ -521,13 +560,11 @@ again, `C` goes on as after any restart. If the file is lost for good,
 still `C#40`, its pair is still in `voters`, and it remembers its term and its
 vote, so it takes part in elections again and nobody has to do anything.
 
-**(m) A file is lost, and records arrive one after another.** The removal
-and resulting versions are inputs to this example of catch-up. Creating that
-change requires R2 (not in the code yet — HIL-2784). `A` leads
-`{A#71,B#12,C#40}` in term 1, removes the vote of `C` and loses its links before
-anyone else has saved the record. `B` wins term 2 with its own vote and the vote
-of `C#40`, and then the file of `C` is lost. The master comes back as `C#93` and
-is linked to `A` first and to `B` after that.
+**(m) A file is lost, and records arrive one after another.** `A` leads
+`{A#71,B#12,C#40}` in term 1 and has met R2. It removes the vote of `C` and
+loses its links before anyone else has saved the record. `B` wins term 2 with
+its own vote and the vote of `C#40`, and then the file of `C` is lost. The
+master comes back as `C#93` and is linked to `A` first and to `B` after that.
 
 | Record that reaches it | Its `voters` | What `C#93` may do |
 |---|---|---|
@@ -538,15 +575,15 @@ is linked to `A` first and to `B` after that.
 in whatever order the records arrive.
 
 **(n) The vote comes back.** When the file of `C` was lost in (m), `B` saw only
-itself of the three pairs and stepped down. Now
-`A` and `B` are linked again, and `A` takes the record of `B`, which is newer. The two elect a leader in a later term, and it
-confirms its record by R4 (not in the code yet — HIL-2784).
+itself of the three pairs and stepped down. Now `A` and `B` are linked again,
+and `A` takes the record of `B`, which is newer. The two elect a leader in a
+later term, and it confirms its record by R4.
 
 | Moment | Voter set | Majority threshold |
 |---|---|---|
 | `C` is back as `C#93` | `{A#71,B#12,C#40}` | 2, and only `A` and `B` can make it up |
-| The operator has removed the vote of `C`, and `A` and `B` have saved | `{A#71,B#12}`, accepted | 2, so both are needed (not in the code yet — HIL-2784) |
-| The operator has granted a vote to `C`, and two of the three have saved | `{A#71,B#12,C#93}`, accepted | 2 (not in the code yet — HIL-2784) |
+| The vote of `C` has been removed, and `A` and `B` have saved | `{A#71,B#12}`, accepted | 2, so both are needed |
+| A vote has been granted to `C`, and two of the three have saved | `{A#71,B#12,C#93}`, accepted | 2 |
 
 **(o) The voter set changes under a candidate.** `A` and `B` stand for election
 in the same term of `{A,B,C}`, and `D` is an admitted master without a vote. `C`
@@ -557,9 +594,9 @@ removal. The voter set on the way to `B` is now `{A,B,D}`.
 `B` still holds its own vote for itself in this term. If it were still a
 candidate, `D`, which has not voted in this term, could vote for it. The votes
 of `B` and `D` would then be 2 of `{A,B,D}`, and the term would have a second
-leader, although `B` never won `{A,B,C}`. R5 prevents this at the first of the
-two records: `B` gives up the attempt, and no vote for it counts toward any
-later voter set (not in the code yet — HIL-2784).
+leader, although `B` never won `{A,B,C}`. R5 prevents this: `B` gives up the
+attempt at the first record of `A` that it saves, and no vote for it counts
+toward any later voter set.
 
 ## Why Two Leaders Cannot Direct Work
 
@@ -571,23 +608,19 @@ later voter set (not in the code yet — HIL-2784).
   give the vote of the old one a second time;
 - a candidate needs a majority of the one record it started with, and a newer
   record ends the attempt, so nobody is elected by a voter set that a leader of
-  the same term has made (not in the code yet — HIL-2784);
-- a candidate with an older record than the voter's gets no vote
-  (not in the code yet — HIL-2784);
+  the same term has made;
+- a candidate with an older record than the voter's gets no vote;
 - a confirmed leader has at most one change that is not accepted yet, by R2 and
-  R4, so one term never holds two different changes made from the same voter set
-  (not in the code yet — HIL-2784).
+  R4, so one term never holds two different changes made from the same voter set.
 
 Two candidates of one term can still hold different records. When their voter
 sets are equal or one vote apart, any two majorities of them share a pair, and
-that pair has one vote to give (not in the code yet — HIL-2784). When they are
-further apart, the later set was made only after a majority had saved a record
-in between, by R2. Every majority of the candidate that is behind then includes
-a pair that holds this record or a newer one, and that pair refuses the vote
-(not in the code yet — HIL-2784). A pair that had voted in this term before
-saving that record does not count toward its majority, by R3
-(not in the code yet — HIL-2784). This is an outline; the full argument is the
-paper's, see [Basis](#basis).
+that pair has one vote to give. When they are further apart, the later set was
+made only after a majority had saved a record in between, by R2. Every majority
+of the candidate that is behind then includes a pair that holds this record or
+a newer one, and that pair refuses the vote. A pair that had voted in this term
+before saving that record does not count toward its majority, by R3. This is an
+outline; the full argument is the paper's, see [Basis](#basis).
 
 **Across terms today's rule applies unchanged.** A host takes orders only from
 the recognized leader in its `authorityTerm`; see
@@ -598,21 +631,25 @@ set steps down. A host that loses its leader stops the work placed on it by the
 [Timer Ladder](transport.md#timer-ladder), unless authority is re-established
 in time.
 
-This has a limit. When only some of the links are cut, a former leader can go on
-seeing a majority without a link to its successor, and nothing on this page
-says that it notices the successor at once. That case, a partial cut between
-leaders of different terms, is a separate check in HIL-2784.
+**When only some of the links are cut**, two rules of R5 apply. A master that
+has lost its link to a working leader gets no majority for its poll while the
+other voters hear that leader, so it raises nobody's term. If another master
+does win, the former leader can go on seeing a majority without a link to its
+successor. It learns of the successor from a neighbor they share: each master
+publishes its current term in its leadership claim, and a claim of a higher
+term makes the former leader step down. Until that claim arrives both lead,
+each in its own term, and the check at the host decides whose orders count.
 
 A change of the voter set does not weaken today's rule. A former leader counts
 by its own record, and that record is equal to, or one vote away from, the voter
-set that elected its immediate successor (not in the code yet — HIL-2784).
+set that elected its immediate successor.
 
 **The cluster can go on.** Take the newest positive record held by a live
 master. With stable delivery and usable links to its holders, catch-up brings
 the record to the other masters. An election needs a live majority of its
 exact pairs. A holder that is cut off cannot supply its record. The full
 progress argument across voter set changes also relies on R4 confirmation
-and R5 voting by the candidate's record (not in the code yet — HIL-2784).
+and R5 voting by the candidate's record.
 
 ## Basis
 
@@ -620,7 +657,7 @@ The protocol follows MongoRaftReconfig: William Schultz, Siyuan Zhou, Ian
 Dardik, Stavros Tripakis, "Design and Analysis of a Logless Dynamic
 Reconfiguration Protocol", OPODIS 2021,
 [arXiv:2102.11960](https://arxiv.org/abs/2102.11960). The right column points at
-the rules above, and their markers apply.
+the rules above.
 
 | In the paper | On this page |
 |---|---|
@@ -684,7 +721,8 @@ finds two leaders in one term, with 4 masters, 3 voters and no lost file. That i
 scenario (o).
 
 The model does not cover the first assembly, a failed save, real delivery of
-messages, what an operator does, or whether the cluster makes progress.
+messages, what an operator does, or whether the cluster makes progress. It has
+no poll and no refusal for the sake of a live leader: both only withhold votes.
 
 ## Owner Decisions And Cost
 
@@ -696,7 +734,7 @@ Decided by the project owner on 2026-12-22:
 2. **The vote and the term are on disk**. The
    earlier decision to keep the term in memory only is withdrawn for both.
 3. **A node lives by a record from its own "saved".** A change is accepted by
-   a majority of the new voter set (not in the code yet — HIL-2784).
+   a majority of the new voter set.
 4. **The first assembly waits for every master of the list.** A master that
    lost its disk starts with a new pair and no vote. Restoring its vote
    requires an operator grant (not in the code yet — HIL-2792).
@@ -714,9 +752,8 @@ Decided by the project owner on 2026-12-23:
 9. **After a lost file the vote returns by two ordinary commands** that name the
    master, one to remove the vote and one to grant it
    (not in the code yet — HIL-2792).
-10. **A newer record ends a candidate's attempt.** This applies to records
-    saved by reconciliation. The change protocol and attempt correlation
-    are specified in R5 (not in the code yet — HIL-2784).
+10. **A newer record ends a candidate's attempt**, whichever way the record
+    came. R5 also says how a late answer is told apart.
 
 After a restart with the file intact the operator has nothing to do.
 
@@ -727,7 +764,7 @@ The accepted cost:
   write was a file under a kilobyte with an fsync of the file, a rename and an
   fsync of the directory.
 - **The window of a change.** Losing two masters inside it can leave the rest
-  without a leader, as in scenario (h) (not in the code yet — HIL-2784).
+  without a leader, as in scenario (h).
 - **Waiting for the last master.** The first assembly waits for it. The
   upgrade has the same requirement (not in the code yet — HIL-2808).
 - **A file number for every voter.** Each record carries it, and masters
@@ -750,10 +787,10 @@ Rejected:
 
 ## Not Decided Here
 
-- **Election timing** did not change: the timeouts and the leader's one-way
+- **Election timeouts** did not change: their bounds and the leader's one-way
   heartbeat stay as described in
   [Consensus coordinator](daemon-lifecycle.md#consensus-coordinator-hil-339).
-- **The change protocol's wire names** belong to HIL-2784. The implemented
-  voting fact is described in [Transport](transport.md).
+  What R5 adds to them is the poll before a campaign and the refusal while a
+  leader is heard.
 - **The syntax of the operator's commands** belongs to HIL-2792 and HIL-2793.
 - **General disk diagnostics and changes to logging** are outside this page.

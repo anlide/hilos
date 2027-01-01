@@ -492,6 +492,18 @@ final class NodeAdmissionNetworkTest extends TestCase
             self::assertTrue($this->leadership('m1')->amLeader());
             self::assertSame(2, $this->leadership('m1')->term());
         }
+        if ($change === 'term') {
+            // The neighbor's own claim told the leader of the later term, costing it the leadership until the next election.
+            self::assertFalse($this->leadership('m1')->amLeader());
+            self::assertSame(2, $this->leadership('m1')->term());
+            foreach (['m1' => 1002.2, 'm2' => 1003.0] as $nodeId => $now) {
+                $this->network->within($nodeId, fn () => $this->leadership($nodeId)->tick($now));
+            }
+            $this->network->within('m1', fn () => $this->leadership('m1')->tick(1003.2));
+            $this->network->run();
+            self::assertTrue($this->leadership('m1')->amLeader());
+            self::assertSame(3, $this->leadership('m1')->term());
+        }
         $result = $change === 'restart' ? 'rejoined' : 'already_admitted';
         self::assertEquals($this->acceptance('s', $result, 'ready'), $this->join('m1', 's'));
     }

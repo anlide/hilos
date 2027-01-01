@@ -12,6 +12,7 @@ use Hilos\Cluster\ClusterContext;
 use Hilos\Cluster\ClusterNode;
 use Hilos\Cluster\Consensus\LocalVoterSet;
 use Hilos\Cluster\Consensus\VoterPair;
+use Hilos\Cluster\Consensus\VoterSetControl;
 use Hilos\Cluster\Consensus\VoterSetRecord;
 use Hilos\Cluster\Consensus\VoterSetState;
 use Hilos\Cluster\Consensus\VoterSetStore;
@@ -248,6 +249,20 @@ final class ClusterPolicySeamTest extends TestCase
 
         $this->assertInstanceOf(NodeAdmissionControl::class, Hilos::$cluster->nodeAdmissionControl());
         $this->assertSame($server->localStart(), Hilos::$cluster->registry()->node('node-a')?->start);
+    }
+
+    public function testAStartedMasterCarriesTheCommandThatChangesTheVoterSetAndAWorkerNodeDoesNot(): void
+    {
+        $worker = $this->peerServerBuiltWith();
+        new ReflectionMethod($worker, 'onStart')->invoke($worker);
+        $this->assertNull(Hilos::$cluster->voterSetControl());
+
+        putenv('CLUSTER_NODE_ROLE=master');
+        Hilos::$cluster = new ClusterContext();
+        $master = $this->peerServerBuiltWith();
+        $this->assertNull(Hilos::$cluster->voterSetControl());
+        new ReflectionMethod($master, 'onStart')->invoke($master);
+        $this->assertInstanceOf(VoterSetControl::class, Hilos::$cluster->voterSetControl());
     }
 
     public function testANodeLeftBlockedComesUpBlockedAndSaysSo(): void

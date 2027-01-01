@@ -10,10 +10,13 @@ use Hilos\Cluster\ClusterNode;
 use Hilos\Cluster\ClusterCommandConstants;
 use Hilos\Cluster\Consensus\ClusterCoordinator;
 use Hilos\Cluster\Consensus\ConsensusRole;
-use Hilos\Cluster\Consensus\VoterPair;
+use Hilos\Cluster\Consensus\VoterChangeOutcome;
+use Hilos\Cluster\Consensus\VoterChangeResult;
+use Hilos\Cluster\Consensus\VoterSetControl;
 use Hilos\Cluster\Consensus\VoterSetRecord;
 use Hilos\Cluster\Consensus\VoterSetState;
 use Hilos\Cluster\Consensus\VoterSetStore;
+use Hilos\Cluster\Consensus\VoteStage;
 use Hilos\Cluster\LeadershipObserver;
 use Hilos\Cluster\MembershipObserver;
 use Hilos\Cluster\NodeRole;
@@ -21,10 +24,14 @@ use Hilos\Cluster\Peer\DTO\PeerVoteReplyDTO;
 use Hilos\Cluster\Peer\DTO\PeerRequestVoteDTO;
 use Hilos\Cluster\Peer\DTO\PeerDTO;
 use Hilos\Cluster\Peer\DTO\PeerHeartbeatDTO;
+use Hilos\Cluster\Peer\DTO\PeerRequestOutcomeDTO;
 use Hilos\Cluster\Peer\DTO\PeerTopicChangeDTO;
 use Hilos\Cluster\Peer\DTO\PeerTopicSnapshotDTO;
+use Hilos\Cluster\Peer\DTO\PeerVoterRecordDTO;
+use Hilos\Cluster\Peer\DTO\PeerVoterRecordStatusDTO;
 use Hilos\Cluster\Peer\PeerLink;
 use Hilos\Cluster\Peer\PeerServer;
+use Hilos\Cluster\Peer\Request\PeerRequestOutcome;
 use Hilos\Cluster\Peer\Session\PeerNodeSession;
 use Hilos\Cluster\Peer\Session\PeerSession;
 use Hilos\Cluster\Peer\Session\PeerSessionEndReason;
@@ -37,6 +44,8 @@ use Hilos\Cluster\Peer\Topic\MembershipVoting;
 use Hilos\Cluster\Placement\NodePlacementReading;
 use Hilos\Hilos;
 use Hilos\ProtectedMode\ProtectedModeCoordinator;
+use Hilos\Socket\DeliveryOutcome;
+use Hilos\Socket\DeliveryRefusalReason;
 use Hilos\Socket\Transport\SocketTransportInterface;
 use Hilos\Socket\Transport\SocketWriteRetention;
 use Hilos\Utils\Logger;
@@ -48,32 +57,21 @@ use ReflectionProperty;
 use Throwable;
 
 /**
- * Direct peer exchanges use real file snapshots and scripted links. Reconciliation is invoked at explicit
- * checkpoints so the still-live name-based election loop cannot act on the reconciliation results.
+ * Direct peer exchanges use real file snapshots and scripted links. A master stands for election only when a
+ * test turns its clock, so the result of a reconciliation is checked before an election can follow from it.
  */
 final class VoterSetNetworkTest extends TestCase
 {
-    private const array INITIAL = ['a', 'b', 'c'];
-
-    private ScriptedPeerNetwork $network;
-    private string $directory;
+    use ScriptedVoterMasters;
 
     protected function setUp(): void
     {
-        $this->directory = tempnam(sys_get_temp_dir(), 'hilos-voter-assembly');
-        unlink($this->directory);
-        mkdir($this->directory);
-        $this->network = new ScriptedPeerNetwork();
+        $this->openNetwork();
     }
 
     protected function tearDown(): void
     {
-        $this->network->close();
-        foreach (glob($this->directory . '/*') as $directory) {
-            array_map(unlink(...), glob($directory . '/*'));
-            rmdir($directory);
-        }
-        rmdir($this->directory);
+        $this->closeNetwork();
     }
 
     public function testEveryDirectMasterMustKeepTheSameFirstRecordBeforeTheBarrierOpens(): void
@@ -137,6 +135,9 @@ final class VoterSetNetworkTest extends TestCase
         self::assertNull($this->state('worker'));
 
         $this->tick('a', 2.0);
+        self::assertSame(0, $this->state('a')->currentTerm, 'A poll saves nothing');
+        $coordinator = $this->coordinator('a');
+        $this->network->within('a', static fn () => $coordinator->onVoteReply(PeerTestVoting::reply($coordinator, 20, 'b', VoteStage::Poll)));
         self::assertSame(20, $this->state('a')->currentTerm);
         self::assertEquals($record->voters[0], $this->state('a')->votedFor);
         $candidate = $this->inspection('a');
@@ -178,7 +179,7 @@ final class VoterSetNetworkTest extends TestCase
         $this->tick('a', 0.0);
         $this->tick('a', 1.0);
         self::assertEquals($first, $this->state('a')->record);
-        self::assertSame(1, $this->state('a')->currentTerm);
+        self::assertSame(0, $this->state('a')->currentTerm, 'A poll saves nothing');
         $this->network->run();
 
         self::assertSame($ba, $this->session('b', 'a'));
@@ -189,15 +190,33 @@ final class VoterSetNetworkTest extends TestCase
             $this->assertVotingWireOrder($pipe, $node, PeerVoteReplyDTO::MESSAGE_TYPE, $first);
         }
         foreach (self::INITIAL as $node) {
+            self::assertSame(1, $this->state($node)->currentTerm);
             self::assertEquals($first->voters[0], $this->state($node)->votedFor);
             self::assertEquals(new VoterSetRecord(1, 1, $first->voters, null), $this->state($node)->record);
         }
     }
 
-    /** @param bool $duringClaim Whether the deciding writer closes when offered the leadership claim */
-    #[TestWith([false], 'writer already closing at the next reply')]
-    #[TestWith([true], 'writer closes during claim admission')]
-    public function testClosingWriterCannotSupplyTheDecidingGrantFromTheCurrentCampaign(bool $duringClaim): void
+    public function testAMasterWithoutASavedRecordAnswersNoPoll(): void
+    {
+        foreach (self::INITIAL as $node) {
+            $this->addMaster($node);
+        }
+        $pipe = $this->network->link('a', 'b');
+        $this->network->run();
+        self::assertNull($this->state('b'), 'The first assembly still waits for C');
+        $poll = new PeerRequestVoteDTO(1, 'a', VoteStage::Poll, new VoterSetRecord(0, 1, $this->pairs('a', 'b'), null));
+        $this->network->within('a', fn () => $this->network->server('a')->sendToNode('b', $poll));
+        $this->network->run();
+        self::assertContains($poll->toJson(), $pipe->deliveredFrames('a'));
+        self::assertNotContains(PeerVoteReplyDTO::MESSAGE_TYPE, array_map(ScriptedPeerTransport::frameType(...), $pipe->deliveredFrames('b')));
+        self::assertNull($this->state('b'));
+    }
+
+    /** @param ?ConsensusRole $closesAs Role of the campaigner whose next publication closes the deciding writer, null to close it beforehand */
+    #[TestWith([null], 'writer already closing at the next reply')]
+    #[TestWith([ConsensusRole::Candidate], 'writer closes during record admission')]
+    #[TestWith([ConsensusRole::Leader], 'writer closes during claim admission')]
+    public function testClosingWriterCannotSupplyTheDecidingGrantFromTheCurrentCampaign(?ConsensusRole $closesAs): void
     {
         $names = ['a', 'b', 'c', 'd', 'e'];
         foreach ($names as $node) {
@@ -223,26 +242,36 @@ final class VoterSetNetworkTest extends TestCase
         $this->tick('a', 0.0);
         $this->tick('a', 1.0);
         $a = $this->network->server('a');
-        $this->network->within('a', function () use ($a, $coordinator, &$wins, $duringClaim): void {
+        $this->network->within('a', function () use ($a, $coordinator, &$wins, $closesAs): void {
             $held = $this->session('a', 'b');
             $b = $held->writer();
-            $a->onVoteReply(new PeerVoteReplyDTO(2, true, 'b'), $b);
+            foreach (['b', 'c'] as $node) {
+                $a->onVoteReply(PeerTestVoting::reply($coordinator, 2, $node, VoteStage::Poll), $this->session('a', $node)->writer());
+            }
+            $a->onVoteReply(PeerTestVoting::reply($coordinator, 2, 'b'), $b);
             self::assertSame(ConsensusRole::Candidate, $coordinator->consensusRole());
-            if ($duringClaim) {
+            if ($closesAs !== null) {
                 self::assertTrue($held->session->attach($b->writeSessionEnvelope(...), $held->session->writtenThrough(),
-                    static fn (PeerSession $sending) => $b->markShouldClose()));
+                    static function () use ($coordinator, $closesAs, $b): void {
+                        if ($coordinator->consensusRole() === $closesAs) {
+                            $b->markShouldClose();
+                        }
+                    }));
+                self::assertNotNull($a->liveMasterFileId('b'));
             } else {
                 $b->markShouldClose();
             }
 
-            $a->onVoteReply(new PeerVoteReplyDTO(2, true, 'c'), $this->session('a', 'c')->writer());
+            $a->onVoteReply(PeerTestVoting::reply($coordinator, 2, 'c'), $this->session('a', 'c')->writer());
             self::assertNull($a->liveMasterFileId('b'));
             self::assertTrue($coordinator->hasQuorum());
             self::assertSame([], $wins);
-            self::assertSame($duringClaim ? ConsensusRole::Follower : ConsensusRole::Candidate, $coordinator->consensusRole());
-            $a->onVoteReply(new PeerVoteReplyDTO(2, true, 'd'), $this->session('a', 'd')->writer());
-            self::assertSame(!$duringClaim, $coordinator->amLeader());
-            self::assertSame($duringClaim ? [] : [2], $wins);
+            self::assertSame($closesAs === ConsensusRole::Leader ? ConsensusRole::Follower : ConsensusRole::Candidate, $coordinator->consensusRole());
+            self::assertSame($closesAs === null ? 1 : 2, $this->state('a')->record->term);
+            // A record already rewritten ends the attempt, and a later grant waits for the next campaign.
+            $a->onVoteReply(PeerTestVoting::reply($coordinator, 2, 'd'), $this->session('a', 'd')->writer());
+            self::assertSame($closesAs === null, $coordinator->amLeader());
+            self::assertSame($closesAs === null ? [2] : [], $wins);
             self::assertSame(2, $this->state('a')->currentTerm);
         });
     }
@@ -383,7 +412,7 @@ final class VoterSetNetworkTest extends TestCase
         $this->network->within('a', static fn () => $departing->session->end(PeerSessionEndReason::PeerEnded));
         $this->network->run();
         self::assertSame(3, $this->state('a')->currentTerm);
-        self::assertEquals($record, $this->state('a')->record);
+        self::assertEquals(new VoterSetRecord(2, 1, $record->voters, null), $this->state('a')->record);
         $afterHeartbeat = [3, false, false, 2, 3, 'b'];
         self::assertSame($afterHeartbeat, $observe());
         $expected = [
@@ -689,7 +718,7 @@ final class VoterSetNetworkTest extends TestCase
         $writer = $this->session('a', 'b')->writer();
         $receiver = $this->session('b', 'a');
         $before = count($pipe->deliveredFrames('a'));
-        self::assertEquals($initial, $b->peerMembershipVoting($receiver)->record);
+        self::assertEquals(new VoterSetRecord(2, 1, $initial->voters, null), $b->peerMembershipVoting($receiver)->record);
         $coordinator = $this->coordinator('a');
         $replacement = $replace ? $this->network->server('c')->localVoting() : null;
         $observer = $this->createStub(LeadershipObserver::class);
@@ -815,7 +844,8 @@ final class VoterSetNetworkTest extends TestCase
         $this->tick('a', 1.0);
         $this->network->run();
         self::assertTrue($this->coordinator('a')->amLeader());
-        $this->assertWorkerInspection($first);
+        $written = new VoterSetRecord(2, 1, $first->voters, null);
+        $this->assertWorkerInspection($written);
 
         $held = $this->session('worker', 'a');
         $worker = $this->network->server('worker');
@@ -829,9 +859,9 @@ final class VoterSetNetworkTest extends TestCase
         $observedOnResume = false;
         $observer = $this->createStub(ProtectedModeCoordinator::class);
         $observer->method('onFreezeSessionReady')->willReturnCallback(
-            function (PeerNodeSession $current) use ($held, $worker, $new, $first, &$observedOnResume): void {
+            function (PeerNodeSession $current) use ($held, $worker, $new, $written, &$observedOnResume): void {
                 if ($current === $held) {
-                    self::assertEquals($first, $worker->peerMembershipVoting($held)->record);
+                    self::assertEquals($written, $worker->peerMembershipVoting($held)->record);
                     $this->assertWorkerInspection($new);
                     $observedOnResume = true;
                 }
@@ -911,15 +941,12 @@ final class VoterSetNetworkTest extends TestCase
         foreach (self::INITIAL as $node) {
             $this->addMaster($node);
         }
-        $ab = $this->network->link('a', 'b');
+        $this->network->link('a', 'b');
         $this->network->link('a', 'c');
-        $bc = $this->network->link('c', 'b');
+        $this->network->link('c', 'b');
         $this->network->run();
 
-        $bc->hold('c');
         $this->tick('a', 0.0);
-        $this->tick('c', 0.0);
-        $this->tick('c', 1.0);
         $this->tick('a', 1.0);
         $this->network->run();
         $expected = $this->pairs('a')[0];
@@ -934,21 +961,363 @@ final class VoterSetNetworkTest extends TestCase
         $before = [count($ab->deliveredFrames('b')), count($bc->deliveredFrames('b'))];
         foreach (['a', 'c'] as $candidate) {
             $this->network->within($candidate, fn () => $this->network->server($candidate)->sendToNode(
-                'b', new PeerRequestVoteDTO(1, $candidate),
+                'b', PeerTestVoting::request($this->coordinator($candidate), 1, $candidate),
             ));
         }
         $this->network->run();
         foreach ([$ab, $bc] as $index => $pipe) {
             $frames = array_map(PeerDTO::fromWire(...), array_slice($pipe->deliveredFrames('b'), $before[$index]));
             $replies = array_values(array_filter($frames, static fn (PeerDTO $frame): bool => $frame instanceof PeerVoteReplyDTO));
-            self::assertEquals([new PeerVoteReplyDTO(1, $index === 0, 'b')], $replies);
+            self::assertEquals([new PeerVoteReplyDTO(1, $index === 0, 'b', VoteStage::Election, 1, 1, 1)], $replies);
         }
         self::assertEquals($expected, $this->state('b')->votedFor);
     }
 
-    private function tick(string $node, float $now): void
+    public function testACutBetweenTheLeaderAndOneFollowerLeavesTheLeaderAndItsTermInPlace(): void
     {
-        $this->network->within($node, fn () => $this->coordinator($node)->tick($now));
+        foreach (self::INITIAL as $node) {
+            $this->addMaster($node);
+        }
+        $ab = $this->electAWithSavedSet(new VoterSetRecord(1, 1, $this->pairs(...self::INITIAL), null), 'b', 'c');
+        $this->network->link('b', 'c');
+        $this->network->run();
+
+        // A master that loses a role on a membership observation takes its next deadline from the process clock.
+        $now = $this->advance(hrtime(true) / 1e9, 0.5);
+        foreach (['b', 'c'] as $node) {
+            self::assertSame('a', $this->coordinator($node)->leaderId());
+        }
+
+        $ab->cut();
+        $this->network->run();
+        $now = $this->advance($now, 5.0);
+        self::assertTrue($this->coordinator('a')->amLeader());
+        self::assertFalse($this->coordinator('b')->amLeader(), 'A still leads with C, so B must not lead beside it');
+        self::assertSame('a', $this->coordinator('c')->leaderId());
+        self::assertNull($this->coordinator('b')->leaderId());
+        foreach (self::INITIAL as $node) {
+            self::assertSame(2, $this->coordinator($node)->term(), "Term of {$node} during the cut");
+        }
+
+        $this->network->link('a', 'b');
+        $this->network->run();
+        $this->advance($now, 3.0);
+        self::assertTrue($this->coordinator('a')->amLeader());
+        foreach (self::INITIAL as $node) {
+            self::assertSame('a', $this->coordinator($node)->leaderId());
+            self::assertSame(2, $this->coordinator($node)->term(), "Term of {$node} after the link returned");
+        }
+    }
+
+    public function testTheFormerLeaderLearnsTheTermOfItsSuccessorFromTheNeighborTheyShare(): void
+    {
+        [$ab, $ac, $now] = $this->followAWithEveryLink();
+        $ab->cut();
+        $ac->hold('a');
+        $this->network->run();
+        // C is the first to doubt the silent leader, but B is the first whose own timeout expires.
+        $this->tick('c', $now + 0.95);
+        $this->tick('b', $now + 1.05);
+        self::assertTrue($this->coordinator('a')->amLeader(), 'A still sees C, and no link joins it to B');
+        $this->network->run();
+
+        self::assertTrue($this->coordinator('b')->amLeader());
+        self::assertSame(3, $this->coordinator('b')->term());
+        self::assertFalse($this->coordinator('a')->amLeader());
+        self::assertSame(3, $this->coordinator('a')->term());
+        self::assertNull($this->coordinator('a')->leaderId());
+
+        $ac->release('a');
+        $this->network->run();
+        $this->advance($now + 1.05, 3.0);
+        self::assertTrue($this->coordinator('b')->amLeader());
+        self::assertSame('b', $this->coordinator('c')->leaderId());
+        self::assertSame(3, $this->coordinator('c')->term(), 'A, which hears no leader, does not win C over');
+    }
+
+    public function testANamedSuccessorWinsTheVoteOfAMasterThatHasNotHeardOfTheLeave(): void
+    {
+        [, $ac, $now] = $this->followAWithEveryLink();
+        $ac->hold('a');
+        $topic = new ReflectionProperty(PeerServer::class, 'membershipTopic')->getValue($this->network->server('a'));
+        $this->network->within('a', static fn () => $topic->publishLeaving('b'));
+        $this->network->run();
+        self::assertSame('a', $this->coordinator('c')->leaderId());
+
+        $this->tick('b', $now + 0.01);
+        $this->network->run();
+        self::assertTrue($this->coordinator('b')->amLeader());
+        self::assertSame(3, $this->coordinator('b')->term());
+        self::assertSame(3, $this->state('c')->currentTerm);
+        self::assertEquals($this->pairs('b')[0], $this->state('c')->votedFor);
+    }
+
+    public function testOnlyTheAnswersToItsOwnRequestsConfirmTheRecordOfANewLeader(): void
+    {
+        [$ab, $ac] = $this->electAAmongLinkedMasters();
+        $written = new VoterSetRecord(2, 1, $this->pairs(...self::INITIAL), null);
+        $known = [];
+        foreach (self::INITIAL as $node) {
+            self::assertEquals($written, $this->state($node)->record);
+            $known[$node] = $this->coordinator($node)->voterRecord();
+        }
+        self::assertSame(['a'], $this->coordinator('a')->confirmedVoterIds(), 'The topic has brought the record, and nobody has answered for it');
+        self::assertSame([], $this->deliveredRecordRequests($ab));
+
+        $this->tick('a', 1.5);
+        $this->network->run();
+        self::assertSame(self::INITIAL, $this->coordinator('a')->confirmedVoterIds());
+        foreach (['b' => $ab, 'c' => $ac] as $node => $pipe) {
+            self::assertEquals([new PeerVoterRecordDTO($written)], $this->deliveredRecordRequests($pipe));
+            $frames = array_map(PeerDTO::fromWire(...), $pipe->deliveredFrames($node));
+            $answers = array_values(array_filter($frames, static fn (PeerDTO $frame): bool => $frame instanceof PeerRequestOutcomeDTO));
+            self::assertCount(1, $answers);
+            $linked = array_values(array_diff(self::INITIAL, [$node]));
+            self::assertEquals(new PeerVoterRecordStatusDTO($this->state($node)->fileId, 2, 2, 1, $linked), $answers[0]->reply);
+            self::assertSame($known[$node], $this->coordinator($node)->voterRecord(), 'The record brought by the topic is not written again');
+        }
+
+        $this->tick('a', 2.0);
+        $this->tick('a', 2.5);
+        $this->network->run();
+        self::assertCount(1, $this->deliveredRecordRequests($ab));
+        self::assertCount(1, $this->deliveredRecordRequests($ac));
+    }
+
+    public function testALeavingLeaderNamesAMasterThatConfirmedItsRecordBeforeAFresherLink(): void
+    {
+        [$ab, $ac] = $this->electAAmongLinkedMasters(silent: 'c');
+        $this->tick('a', 1.5);
+        $this->network->run();
+        self::assertSame(['a', 'b'], $this->coordinator('a')->confirmedVoterIds());
+        $seen = $this->network->within('a', static fn (): array => array_map(
+            static fn (string $node): float => Hilos::$cluster->registry()->node($node)->lastSeen, ['b', 'c'],
+        ));
+        self::assertLessThan($seen[1], $seen[0], 'C was met last, so the freshest link is not the one to follow');
+
+        $this->network->within('a', $this->network->server('a')->prepareShutdown(...));
+        $this->network->run();
+        $last = PeerDTO::fromWire(array_last(array_filter($ab->deliveredFrames('a'),
+            static fn (string $line): bool => ScriptedPeerTransport::frameType($line) === PeerTopicChangeDTO::MESSAGE_TYPE)));
+        self::assertEquals(new MembershipLeaving('b'), $last->change->value);
+    }
+
+    public function testALeavingLeaderStopsAskingForItsRecord(): void
+    {
+        [$ab, $ac] = $this->electAAmongLinkedMasters();
+        $a = $this->network->server('a');
+        $this->network->within('a', $a->prepareShutdown(...));
+        $this->network->run();
+        $this->tick('a', 1.5);
+        self::assertTrue($this->coordinator('a')->amLeader());
+        self::assertFalse(new ReflectionProperty(PeerServer::class, 'requests')->getValue($a)->hasPending(), 'No outcome holds the shutdown back');
+        $this->network->run();
+        self::assertSame([], [...$this->deliveredRecordRequests($ab), ...$this->deliveredRecordRequests($ac)]);
+    }
+
+    public function testARecordRequestIsRefusedByAMasterThatCannotConfirmItsSender(): void
+    {
+        $this->electAAmongLinkedMasters();
+        $this->network->addNode('worker', NodeRole::Slave, stateDirectory: $this->nodeDirectory('worker'));
+        $this->network->link('a', 'worker');
+        $this->network->run();
+        $notLeader = [new PeerRequestOutcome(DeliveryOutcome::Refused, DeliveryRefusalReason::NotLeader)];
+        $kept = $this->coordinator('b')->voterRecord();
+        $withoutSender = new VoterSetRecord(3, 2, $this->pairs('b', 'c'), 'remove a');
+        $later = new VoterSetRecord(3, 1, $kept->voters, null);
+
+        self::assertEquals($notLeader, $this->requestRecord('b', $withoutSender), 'The record gives its author no vote');
+        self::assertEquals($notLeader, $this->requestRecord('worker', $later), 'A slave keeps no voter file');
+        new ReflectionProperty(PeerServer::class, 'preparingShutdown')->setValue($this->network->server('b'), true);
+        self::assertEquals($notLeader, $this->requestRecord('b', $later), 'B is leaving');
+        self::assertSame($kept, $this->coordinator('b')->voterRecord());
+        self::assertSame(2, $this->state('b')->currentTerm);
+
+        $saved = $this->requestRecord('c', $later);
+        self::assertSame(DeliveryOutcome::Done, $saved[0]->outcome);
+        self::assertTrue($saved[0]->reply->confirms($later));
+        self::assertEquals($later, $this->state('c')->record);
+        self::assertEquals($later, $this->state('a')->record, 'C has passed it on by the topic');
+    }
+
+    public function testARecordTheNodeDoesNotLeadWithIsNotSent(): void
+    {
+        [$ab] = $this->electAAmongLinkedMasters();
+        $outcomes = [];
+        $sameContents = new VoterSetRecord(2, 1, $this->pairs(...self::INITIAL), null);
+        $tell = static function (PeerRequestOutcome $outcome) use (&$outcomes): void {
+            $outcomes[] = $outcome;
+        };
+        $this->network->within('a', fn () => $this->network->server('a')->sendVoterRecord('b', $sameContents, $tell));
+        $this->network->run();
+        self::assertEquals([new PeerRequestOutcome(DeliveryOutcome::NotDelivered)], $outcomes);
+        self::assertSame([], $this->deliveredRecordRequests($ab));
+    }
+
+    public function testAVoteGivenToALinkedMasterIsSavedByAllFourMastersAndRaisesTheThresholdToThree(): void
+    {
+        [, , $now] = $this->followAWithEveryLink();
+        $this->addMaster('d');
+        $this->network->addNode('worker', NodeRole::Slave, stateDirectory: $this->nodeDirectory('worker'));
+        foreach (self::INITIAL as $node) {
+            $this->network->link($node, 'd');
+            $this->network->run();
+        }
+        // A master that was never given a turn takes its leader for alive whatever the clock says.
+        $this->tick('d', $now);
+        $now = $this->advance($now, 0.5);
+        $base = $this->coordinator('a')->voterRecord();
+        self::assertSame(self::INITIAL, $this->coordinator('a')->confirmedVoterIds());
+        self::assertEquals($base, $this->state('d')->record, 'D has saved the record of the leader in its own file');
+        self::assertFalse($this->coordinator('d')->hasVote());
+        $this->network->within('worker', $this->network->server('worker')->bindVoterSetControl(...));
+        self::assertNull($this->network->within('worker', static fn (): ?VoterSetControl => Hilos::$cluster->voterSetControl()));
+
+        $told = [];
+        $tell = static function (VoterChangeOutcome $outcome) use (&$told): void {
+            $told[] = $outcome;
+        };
+        $this->network->within('a', static fn () => Hilos::$cluster->voterSetControl()->grant('d', $base->number, 'grant d', $tell));
+        $this->network->run();
+        self::assertSame([], $told, 'The answer waits for a majority of the new voter set');
+        for ($turn = 0; $turn < 5; ++$turn) {
+            $now = $this->advance($now, 0.1);
+            $this->tick('d', $now);
+            $this->network->run();
+        }
+
+        $written = new VoterSetRecord(2, 2, $this->pairs('a', 'b', 'c', 'd'), 'grant d');
+        self::assertEquals([new VoterChangeOutcome(VoterChangeResult::Accepted, null, $written, 3)], $told);
+        foreach (['a', 'b', 'c', 'd'] as $node) {
+            self::assertEquals($written, $this->state($node)->record, "Record of {$node}");
+            self::assertSame(3, $this->coordinator($node)->quorumSize(), "Threshold of {$node}");
+            self::assertSame($written->toArray(), $this->inspection($node)['voterSet']);
+            self::assertSame(2, $this->coordinator($node)->term(), "Term of {$node}");
+        }
+        self::assertTrue($this->coordinator('d')->hasVote());
+        self::assertTrue($this->coordinator('a')->amLeader());
+        self::assertSame('a', $this->coordinator('d')->leaderId());
+    }
+
+    public function testASnapshotCarriesTheTermOfAClaimLikeAChangeDoes(): void
+    {
+        $this->addMaster('a');
+        $this->addMaster('b');
+        $this->save('b', new VoterSetRecord(5, 1, $this->pairs('a', 'b'), null), 5);
+        $this->network->link('a', 'b');
+        $this->network->run();
+        self::assertSame(5, $this->coordinator('a')->term());
+        $b = $this->network->server('b');
+        $snapshot = new ReflectionProperty(PeerServer::class, 'membershipTopic')->getValue($b)->publisher->snapshot();
+        $gap = PeerTestMembership::change($snapshot->version + 2, $b->localVoting());
+        $covering = new PeerTopicSnapshotDTO($snapshot->topic, $gap->version, $snapshot->picture->withChange(
+            new MembershipChange(new MembershipLeadershipClaim(9, false)),
+        ));
+        $this->network->within('b', static function () use ($b, $gap, $covering): void {
+            $b->sendToNode('a', $gap);
+            $b->sendToNode('a', $covering);
+        });
+        $this->network->run();
+        self::assertSame(9, $this->coordinator('a')->term());
+        self::assertSame(9, $this->state('a')->currentTerm);
+    }
+
+    /** @return array{ScriptedPeerPipe, ScriptedPeerPipe, float} Links A–B and A–C of three linked masters that follow A, and their clock */
+    private function followAWithEveryLink(): array
+    {
+        foreach (self::INITIAL as $node) {
+            $this->addMaster($node);
+        }
+        $record = new VoterSetRecord(1, 1, $this->pairs(...self::INITIAL), null);
+        $this->save('b', $record, 1);
+        $this->network->restart('b');
+        $ac = $this->electAWithSavedSet($record, 'c');
+        $ab = $this->network->link('a', 'b');
+        $this->network->link('b', 'c');
+        $this->network->run();
+        $now = $this->advance(hrtime(true) / 1e9, 0.5);
+        foreach (['b', 'c'] as $node) {
+            self::assertSame('a', $this->coordinator($node)->leaderId());
+        }
+        return [$ab, $ac, $now];
+    }
+
+    /**
+     * Elects A in term 2 while every master keeps a link to the others, B met before C. A has yet to send its first heartbeat.
+     *
+     * @param ?string $silent Master whose frames A stops receiving once the links stand
+     * @return array{ScriptedPeerPipe, ScriptedPeerPipe} Links A–B and A–C
+     */
+    private function electAAmongLinkedMasters(?string $silent = null): array
+    {
+        foreach (self::INITIAL as $node) {
+            $this->addMaster($node);
+        }
+        $record = new VoterSetRecord(1, 1, $this->pairs(...self::INITIAL), null);
+        foreach (self::INITIAL as $node) {
+            $this->save($node, $record, 1);
+            $this->network->restart($node);
+        }
+        $pipes = [];
+        foreach (['b', 'c'] as $node) {
+            $pipes[$node] = $this->network->link('a', $node);
+            $this->network->run();
+        }
+        $this->network->link('b', 'c');
+        $this->network->run();
+        if ($silent !== null) {
+            $pipes[$silent]->hold($silent);
+        }
+        $this->tick('a', 0.0);
+        $this->tick('a', 1.0);
+        $this->network->run();
+        self::assertTrue($this->coordinator('a')->amLeader());
+        self::assertSame(2, $this->coordinator('a')->term());
+        return array_values($pipes);
+    }
+
+    /**
+     * @param string $to Node A sends the request to, past the check of its own leadership
+     * @param VoterSetRecord $record Record to save
+     * @return list<PeerRequestOutcome> Outcomes told to A
+     */
+    private function requestRecord(string $to, VoterSetRecord $record): array
+    {
+        $outcomes = [];
+        $a = $this->network->server('a');
+        $tell = static function (PeerRequestOutcome $outcome) use (&$outcomes): void {
+            $outcomes[] = $outcome;
+        };
+        $this->network->within('a', static fn () => $a->request($to, new PeerVoterRecordDTO($record), $tell));
+        $this->network->run();
+        return $outcomes;
+    }
+
+    /** @return list<PeerVoterRecordDTO> Requests of A to save a record delivered over this link */
+    private function deliveredRecordRequests(ScriptedPeerPipe $pipe): array
+    {
+        $requests = array_filter($pipe->deliveredFrames('a'),
+            static fn (string $line): bool => ScriptedPeerTransport::frameType($line) === PeerVoterRecordDTO::MESSAGE_TYPE);
+        return array_map(PeerDTO::fromWire(...), array_values($requests));
+    }
+
+    /**
+     * Gives each initial master a turn every tenth of a second, A first, and settles the wire after each turn.
+     *
+     * @param float $from Process-clock seconds of the last turn already taken
+     * @param float $seconds Virtual time to play
+     * @return float Process-clock seconds of the last turn taken
+     */
+    private function advance(float $from, float $seconds): float
+    {
+        $turns = (int)round($seconds * 10);
+        for ($turn = 1; $turn <= $turns; ++$turn) {
+            foreach (self::INITIAL as $node) {
+                $this->tick($node, $from + $turn / 10);
+                $this->network->run();
+            }
+        }
+        return $from + $turns / 10;
     }
 
     /**
@@ -1290,7 +1659,7 @@ final class VoterSetNetworkTest extends TestCase
     /**
      * @param ScriptedPeerPipe $pipe Same connection opened during first assembly
      * @param string $sender Master that first saved its vote
-     * @param string $voteType Vote request or reply using the active fact
+     * @param string $voteType Vote request or reply using the active fact; the poll before it needs none
      * @param VoterSetRecord $first Initial set kept by all three masters
      */
     private function assertVotingWireOrder(ScriptedPeerPipe $pipe, string $sender, string $voteType, VoterSetRecord $first): void
@@ -1301,7 +1670,7 @@ final class VoterSetNetworkTest extends TestCase
         $winnerAt = null;
         foreach ($pipe->deliveredFrames($sender) as $position => $line) {
             $frame = PeerDTO::fromWire($line);
-            if ($frame->getType() === $voteType) {
+            if ($frame->getType() === $voteType && $frame->stage !== VoteStage::Poll) {
                 self::assertNull($voteAt);
                 $voteAt = $position;
             }
@@ -1326,17 +1695,6 @@ final class VoterSetNetworkTest extends TestCase
         self::assertGreaterThan($voteAt, $winnerAt);
     }
 
-    /**
-     * @param list<string> $names Initial configuration of this master
-     * @param list<string> $capabilities Capabilities the master advertises for placement
-     */
-    private function addMaster(string $node, array $names = self::INITIAL, array $capabilities = []): void
-    {
-        $directory = $this->nodeDirectory($node);
-        $this->network->addNode($node, capabilities: $capabilities, logFile: $directory . '/diagnostics.log',
-            stateDirectory: $directory, initialVoters: $names);
-    }
-
     private function addWorkerWithTerm(int $term): void
     {
         $this->network->addNode('worker', NodeRole::Slave, stateDirectory: $this->nodeDirectory('worker'));
@@ -1348,28 +1706,6 @@ final class VoterSetNetworkTest extends TestCase
             Hilos::$cluster->registerLeadership($leadership);
             Hilos::$cluster->registerPeerSessionInspector($worker);
         });
-    }
-
-    private function nodeDirectory(string $node): string
-    {
-        $directory = $this->directory . '/' . $node;
-        mkdir($directory);
-        return $directory;
-    }
-
-    private function diagnostics(string $node): string
-    {
-        return file_get_contents($this->directory . '/' . $node . '/diagnostics.log');
-    }
-
-    private function state(string $node): ?VoterSetState
-    {
-        return $this->network->within($node, static fn () => new VoterSetStore()->load());
-    }
-
-    private function coordinator(string $node): ClusterCoordinator
-    {
-        return $this->network->within($node, static fn () => Hilos::$cluster->leadership());
     }
 
     /** @return array<string, mixed> Local cluster command reply */
@@ -1395,20 +1731,4 @@ final class VoterSetNetworkTest extends TestCase
             $link->remoteIdentity()?->nodeId === $remote && $link->nodeSession()?->writer() === $link);
         return $link->nodeSession();
     }
-
-    /** @return list<VoterPair> Pairs announced by these masters, in the supplied order */
-    private function pairs(string ...$nodes): array
-    {
-        return array_map(fn (string $node): VoterPair => new VoterPair($node, $this->network->server($node)->localVoting()->fileId), $nodes);
-    }
-
-    private function save(string $node, VoterSetRecord $record, int $term, ?VoterPair $vote = null): void
-    {
-        $this->network->within($node, function () use ($node, $record, $term, $vote): void {
-            $this->coordinator($node)->persistVoterSet($term, $vote, $record);
-            self::assertFalse($this->coordinator($node)->voterSetFailed());
-            $this->network->server($node)->publishLocalVoting();
-        });
-    }
-
 }

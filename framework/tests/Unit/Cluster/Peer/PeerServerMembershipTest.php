@@ -15,13 +15,14 @@ use Hilos\Cluster\Connections\ClusterClientLocation;
 use Hilos\Cluster\Consensus\ClusterConsensusConfig;
 use Hilos\Cluster\Consensus\ClusterCoordinator;
 use Hilos\Cluster\Consensus\ConsensusInspection;
+use Hilos\Cluster\Consensus\VoteStage;
 use Hilos\Cluster\Exception\ClusterConfigurationException;
 use Hilos\Cluster\Leadership;
 use Hilos\Cluster\NullLeadershipObserver;
 use Hilos\Cluster\LeadershipObserver;
 use Hilos\Cluster\MembershipObserver;
 use Hilos\Cluster\Peer\DTO\PeerHeartbeatDTO;
-use Hilos\Cluster\Peer\DTO\PeerVoteReplyDTO;
+use Hilos\Cluster\Peer\DTO\PeerRequestVoteDTO;
 use Hilos\Core\EventLoop\EventLoop;
 use Hilos\Core\EventLoop\EventLoopTimer;
 use Hilos\Core\EventLoop\ReadyWork;
@@ -754,7 +755,7 @@ final class PeerServerMembershipTest extends TestCase
         $coordinator->dispatchReady();
         $coordinator->triggerDesignatedElection();
         $coordinator->dispatchReady();
-        $coordinator->onVoteReply(new PeerVoteReplyDTO(1, true, 'node-b'));
+        $coordinator->onVoteReply(PeerTestVoting::reply($coordinator, 1, 'node-b', VoteStage::Handover));
         $coordinator->dispatchReady();
         $this->assertTrue($coordinator->amLeader());
         Hilos::$cluster = null;
@@ -769,7 +770,7 @@ final class PeerServerMembershipTest extends TestCase
     {
         $server = $this->makeServer();
         [$leader, $far] = $this->linkTo($server, 'node-b');
-        $this->linkTo($server, 'node-c');
+        [$voter, $voterFar] = $this->linkTo($server, 'node-c');
         $coordinator = $this->installNativeConsensus($server);
         $coordinator->dispatchReady();
         $this->feed($leader, $far, new PeerHeartbeatDTO(1, 'node-b', false));
@@ -780,6 +781,17 @@ final class PeerServerMembershipTest extends TestCase
         $server->onTick();
         $this->assertSame(1, $coordinator->term(), 'A closed link alone starts no election');
         PeerTestSession::outlast($server, 'node-b');
+        $server->onTick();
+        $wire = '';
+        while (($bytes = $this->drain($voter, $voterFar)) !== '') {
+            $wire .= $bytes;
+        }
+        $this->assertEquals(
+            [PeerTestVoting::request($coordinator, 2, 'node-a', VoteStage::Poll)],
+            array_values(array_filter($this->framesOf($wire), static fn (PeerDTO $frame): bool => $frame instanceof PeerRequestVoteDTO)),
+            'The end of the session polls at once',
+        );
+        $this->feed($voter, $voterFar, PeerTestVoting::reply($coordinator, 2, 'node-c', VoteStage::Poll));
         $server->onTick();
         $this->assertSame(2, $coordinator->term());
         $this->assertNull($coordinator->leaderId());
@@ -843,7 +855,7 @@ final class PeerServerMembershipTest extends TestCase
         $coordinator->dispatchReady();
         $coordinator->triggerDesignatedElection();
         $coordinator->dispatchReady();
-        $this->feed($link, $far, new PeerVoteReplyDTO(1, true, 'node-b'));
+        $this->feed($link, $far, PeerTestVoting::reply($coordinator, 1, 'node-b', VoteStage::Handover));
         $coordinator->dispatchReady();
         $this->drain($link, $far);
         $timer = $this->roleTimer($coordinator);

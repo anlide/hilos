@@ -110,6 +110,8 @@ final class ScriptedPeerNode implements ClientSocketDetacher
                 );
                 if ($local !== null) {
                     $this->bindVoterCoordinator($local);
+                    // The start of a listener would give the facade the command that changes the voter set.
+                    $this->server->bindVoterSetControl();
                 }
                 $this->server->setClientSocketDetacher($this);
                 // A listener never starts here, and what its start gives the facade for admissions is given by hand.

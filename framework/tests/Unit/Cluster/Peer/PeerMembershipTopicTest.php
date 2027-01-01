@@ -10,6 +10,7 @@ use Hilos\Cluster\ClusterNode;
 use Hilos\Cluster\Consensus\ClusterConsensusConfig;
 use Hilos\Cluster\Consensus\ClusterCoordinator;
 use Hilos\Cluster\Consensus\ConsensusRole;
+use Hilos\Cluster\Consensus\VoteStage;
 use Hilos\Cluster\Exception\PeerTransportException;
 use Hilos\Cluster\LeadershipObserver;
 use Hilos\Cluster\DbSyncSink;
@@ -33,7 +34,6 @@ use Hilos\Socket\DeliveryOutcome;
 use Hilos\Socket\DeliveryRefusalReason;
 use Hilos\Cluster\Peer\DTO\PeerTopicChangeDTO;
 use Hilos\Cluster\Peer\DTO\PeerTopicSnapshotDTO;
-use Hilos\Cluster\Peer\DTO\PeerVoteReplyDTO;
 use Hilos\Cluster\Peer\DTO\PeerWelcomeDTO;
 use Hilos\Cluster\Peer\PeerSendAdmission;
 use Hilos\Cluster\Peer\Session\PeerNodeSession;
@@ -292,6 +292,9 @@ final class PeerMembershipTopicTest extends TestCase
             self::assertTrue($voter->session->attach($voter->writer()->writeSessionEnvelope(...), $voter->session->writtenThrough(),
                 static fn (PeerSession $sending) => $sending->end(PeerSessionEndReason::PeerEnded)));
             $coordinator->tick(1002.0);
+            foreach (['b', 'c'] as $node) {
+                $coordinator->onVoteReply(PeerTestVoting::reply($coordinator, 1, $node, VoteStage::Poll));
+            }
         });
         $this->network->run();
         self::assertSame(PeerSessionEndReason::PeerEnded, $voter->session->endReason());
@@ -304,9 +307,11 @@ final class PeerMembershipTopicTest extends TestCase
         self::assertNull($frames[2]->change->value->record);
         self::assertEquals(new MembershipLeadershipClaim(1, false), $frames[3]->change->value);
         self::assertTrue($this->copy('c', 'a')->fresh);
-        self::assertNotContains(PeerRequestVoteDTO::MESSAGE_TYPE, array_map(
-            static fn (string $line): string => PeerDTO::fromWire($line)->getType(), $surviving->deliveredFrames('a'),
-        ));
+        $stages = array_map(
+            static fn (PeerDTO $frame): ?VoteStage => $frame instanceof PeerRequestVoteDTO ? $frame->stage : null,
+            array_map(PeerDTO::fromWire(...), $surviving->deliveredFrames('a')),
+        );
+        self::assertSame([VoteStage::Poll], array_values(array_filter($stages)), 'The campaign that the poll permitted asked for no vote');
     }
 
     /** A synchronous session end withdraws the deciding vote as the first positive record is announced. */
@@ -324,6 +329,7 @@ final class PeerMembershipTopicTest extends TestCase
         $this->network->within('a', static function () use ($coordinator): void {
             $coordinator->tick(1000.0);
             $coordinator->tick(1002.0);
+            $coordinator->onVoteReply(PeerTestVoting::reply($coordinator, 1, 'b', VoteStage::Poll));
         });
         $this->network->run();
         $session = $this->session('a', 'b');
@@ -331,7 +337,7 @@ final class PeerMembershipTopicTest extends TestCase
             // The voting peer ends its generation on the offer of the positive record. The other peer stays connected.
             self::assertTrue($session->session->attach($session->writer()->writeSessionEnvelope(...), $session->session->writtenThrough(),
                 static fn (PeerSession $sending) => $sending->end(PeerSessionEndReason::PeerEnded)));
-            $coordinator->onVoteReply(new PeerVoteReplyDTO(1, true, 'b'));
+            $coordinator->onVoteReply(PeerTestVoting::reply($coordinator, 1, 'b'));
         });
         $this->network->run();
         self::assertFalse($coordinator->amLeader());
@@ -368,14 +374,17 @@ final class PeerMembershipTopicTest extends TestCase
         $server->setContainedFailureSink($sink);
         $this->network->within('a', static function () use ($slave, $coordinator, $failureSource, $close, $writer): void {
             self::assertTrue($slave->session->attach($slave->writer()->writeSessionEnvelope(...), $slave->session->writtenThrough(),
-                static function (PeerSession $sending) use ($failureSource, $writer): void {
+                static function (PeerSession $sending) use ($coordinator, $failureSource, $writer): void {
+                    if (!$coordinator->amLeader()) {
+                        return; // The record of the winner precedes its claim.
+                    }
                     $sending->end(PeerSessionEndReason::PeerEnded);
                     if ($failureSource === 'writer after end') {
                         throw $writer;
                     }
                 }));
             try {
-                $coordinator->onVoteReply(new PeerVoteReplyDTO(2, true, 'b'));
+                $coordinator->onVoteReply(PeerTestVoting::reply($coordinator, 2, 'b'));
                 self::assertNotSame('entropy', $failureSource);
             } catch (RandomException $fatal) {
                 self::assertSame('entropy', $failureSource);
@@ -388,7 +397,7 @@ final class PeerMembershipTopicTest extends TestCase
         self::assertTrue($coordinator->amLeader());
         $this->network->run();
         $frames = $this->topicFrames($surviving, 'a');
-        self::assertSame([2, 3, 4, 5, 6], array_column($frames, 'version'));
+        self::assertSame([2, 3, 4, 5, 6, 7], array_column($frames, 'version'));
         self::assertEquals(new MembershipLeadershipClaim(2, true), $this->copy('b', 'a')->picture->leadership);
     }
 
@@ -400,7 +409,7 @@ final class PeerMembershipTopicTest extends TestCase
     #[TestWith([true, false], 'stream close between writers')]
     #[TestWith([false, true], 'entropy at stream close')]
     #[TestWith([true, true], 'entropy between writers')]
-    public function testLeadershipClaimImmediatelyEndsTheFullSlaveSession(bool $cut, bool $entropyFails): void
+    public function testTheWinnersRecordImmediatelyEndsTheFullSlaveSession(bool $cut, bool $entropyFails): void
     {
         $close = $entropyFails ? new RandomException('Entropy unavailable') : new PeerTransportException('Stream wake failed');
         $observer = $this->createMock(LeadershipObserver::class);
@@ -436,7 +445,7 @@ final class PeerMembershipTopicTest extends TestCase
         self::assertNull($slave->session->endReason());
         self::assertTrue($slave->rtSyncStream()->isWriting());
         try {
-            $this->network->within('a', static fn () => $coordinator->onVoteReply(new PeerVoteReplyDTO(2, true, 'b')));
+            $this->network->within('a', static fn () => $coordinator->onVoteReply(PeerTestVoting::reply($coordinator, 2, 'b')));
             self::assertFalse($entropyFails);
         } catch (RandomException $fatal) {
             self::assertTrue($entropyFails);
@@ -446,9 +455,10 @@ final class PeerMembershipTopicTest extends TestCase
         self::assertFalse($copy->fresh);
         $this->network->run();
         self::assertTrue($coordinator->hasQuorum());
-        self::assertTrue($coordinator->amLeader());
-        self::assertSame([2, 3, 4, 5, 6], array_column($this->topicFrames($surviving, 'a'), 'version'));
-        self::assertEquals(new MembershipLeadershipClaim(2, true), $this->copy('b', 'a')->picture->leadership);
+        // The record is published before the win, so a refusal that stops the node there leaves it a candidate.
+        self::assertSame(!$entropyFails, $coordinator->amLeader());
+        self::assertSame($entropyFails ? [2, 3, 4, 5, 6] : [2, 3, 4, 5, 6, 7], array_column($this->topicFrames($surviving, 'a'), 'version'));
+        self::assertEquals(new MembershipLeadershipClaim(2, !$entropyFails), $this->copy('b', 'a')->picture->leadership);
     }
 
     /** A slave learns from each master's own session, even before it hosts any work. */
@@ -567,6 +577,7 @@ final class PeerMembershipTopicTest extends TestCase
         $this->network->within('a', static function () use ($coordinator): void {
             $coordinator->tick(0.0);
             $coordinator->tick(1.0);
+            $coordinator->onVoteReply(PeerTestVoting::reply($coordinator, 2, 'b', VoteStage::Poll));
         });
         $this->network->run();
         $voter = $this->session('a', 'b')->writer();
@@ -579,7 +590,7 @@ final class PeerMembershipTopicTest extends TestCase
                 if ($recipient->nodeId !== 's' || $version !== null) {
                     return;
                 }
-                $master->onVoteReply(new PeerVoteReplyDTO(2, true, 'b'), $voter);
+                $master->onVoteReply(PeerTestVoting::reply($coordinator, 2, 'b'), $voter);
                 self::assertTrue($coordinator->amLeader());
                 self::assertTrue($recipient->hasPendingBootstrapMembership());
                 $version = $publisher->currentVersion();
@@ -1103,6 +1114,7 @@ final class PeerMembershipTopicTest extends TestCase
         $this->network->within('a', static function () use ($coordinator): void {
             $coordinator->tick(1000.0);
             $coordinator->tick(1002.0);
+            $coordinator->onVoteReply(PeerTestVoting::reply($coordinator, 2, 'b', VoteStage::Poll));
         });
         $this->network->run();
         $slave = $this->session('a', 's');

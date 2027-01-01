@@ -4,16 +4,17 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Unit;
 
+use Closure;
 use Hilos\Cluster\BrowserEntranceState;
 use Hilos\Cluster\ClusterContext;
 use Hilos\Cluster\Consensus\ClusterConsensusConfig;
 use Hilos\Cluster\Consensus\ClusterCoordinator;
 use Hilos\Cluster\Consensus\ConsensusMesh;
+use Hilos\Cluster\Consensus\VoterSetRecord;
 use Hilos\Cluster\LocalNodeAnnouncer;
 use Hilos\Cluster\NullLeadershipObserver;
 use Hilos\Cluster\Peer\DTO\PeerDTO;
 use Hilos\Cluster\Peer\DTO\PeerHeartbeatDTO;
-use Hilos\Cluster\Peer\DTO\PeerVoteReplyDTO;
 use Hilos\Core\Agent\Daemon\AgentDaemonInterface;
 use Hilos\Core\Agent\Daemon\AgentManagerDaemon;
 use Hilos\Core\Agent\Exception\AgentDaemonCreationFailedException;
@@ -335,7 +336,7 @@ final class DaemonManagerBrowserEntranceTest extends TestCase
 
         $coordinator->tick(0.0);
         $coordinator->tick(1.0);
-        $coordinator->onVoteReply(new PeerVoteReplyDTO(2, true, 'm1'));
+        PeerTestVoting::elect($coordinator, 2, 'm1');
         $coordinator->tick(1.1);
         $this->assertTrue($mesh->lastHeartbeat?->webSocketOpen, 'the withdrawn leader still tells its followers to open');
 
@@ -779,6 +780,15 @@ final class BrowserEntranceTestMesh implements ConsensusMesh
      * @param PeerDTO $frame Unused frame
      */
     public function sendToMaster(string $nodeId, PeerDTO $frame): void
+    {
+    }
+
+    /**
+     * @param string $nodeId Fixture target
+     * @param VoterSetRecord $record Record no master saves in this fixture
+     * @param Closure $onOutcome Never told
+     */
+    public function sendVoterRecord(string $nodeId, VoterSetRecord $record, Closure $onOutcome): void
     {
     }
 }

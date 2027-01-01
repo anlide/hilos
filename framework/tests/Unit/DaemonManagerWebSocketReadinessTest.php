@@ -4,16 +4,18 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Unit;
 
+use Closure;
+use Hilos\Cluster\Consensus\VoterSetRecord;
 use Hilos\Tests\Unit\Cluster\Peer\PeerTestVoting;
 use Hilos\Cluster\ClusterContext;
 use Hilos\Cluster\Connections\ClusterClientLocation;
 use Hilos\Cluster\Consensus\ClusterConsensusConfig;
 use Hilos\Cluster\Consensus\ClusterCoordinator;
 use Hilos\Cluster\Consensus\ConsensusMesh;
+use Hilos\Cluster\Consensus\VoteStage;
 use Hilos\Cluster\NullLeadershipObserver;
 use Hilos\Cluster\Peer\DTO\PeerDTO;
 use Hilos\Cluster\Peer\DTO\PeerHeartbeatDTO;
-use Hilos\Cluster\Peer\DTO\PeerVoteReplyDTO;
 use Hilos\Core\Agent\Daemon\AgentDaemonInterface;
 use Hilos\Core\Agent\Daemon\AgentManagerDaemon;
 use Hilos\Core\Agent\Exception\AgentDaemonCreationFailedException;
@@ -126,7 +128,7 @@ final class DaemonManagerWebSocketReadinessTest extends TestCase
         $coordinator = $this->cluster('master');
         $coordinator->tick(0.0);
         $coordinator->tick(1.0);
-        $coordinator->onVoteReply(new PeerVoteReplyDTO(1, true, 'm1'));
+        PeerTestVoting::elect($coordinator, 1, 'm1');
         [$manager, $server] = $this->readyManager();
 
         $this->tick($manager);
@@ -147,7 +149,7 @@ final class DaemonManagerWebSocketReadinessTest extends TestCase
 
         $coordinator->tick(0.0);
         $coordinator->tick(1.0);
-        $coordinator->onVoteReply(new PeerVoteReplyDTO(2, true, 'm1'));
+        PeerTestVoting::elect($coordinator, 2, 'm1');
         $this->tick($manager);
 
         $this->assertSame(1, $server->startCount);
@@ -163,7 +165,7 @@ final class DaemonManagerWebSocketReadinessTest extends TestCase
         $this->tick($manager);
         $coordinator->tick(0.0);
         $coordinator->tick(1.0);
-        $coordinator->onVoteReply(new PeerVoteReplyDTO(2, true, 'm1'));
+        PeerTestVoting::elect($coordinator, 2, 'm1');
         $coordinator->tick(1.1);
 
         $this->assertTrue($mesh->lastHeartbeat?->webSocketOpen);
@@ -368,10 +370,11 @@ final class DaemonManagerWebSocketReadinessTest extends TestCase
         $waitSince = new ReflectionProperty(DaemonManager::class, 'readinessWaitSince')->getValue($manager);
         $coordinator->tick(0.0);
         $coordinator->tick(1.0);
+        $coordinator->onVoteReply(PeerTestVoting::reply($coordinator, 1, 'm1', VoteStage::Poll));
         $loop->tick();
         $this->assertSame(0, $server->startCount, 'a candidate still waits for a leader');
         $this->assertSame($waitSince, new ReflectionProperty(DaemonManager::class, 'readinessWaitSince')->getValue($manager));
-        $coordinator->onVoteReply(new PeerVoteReplyDTO(1, true, 'm1'));
+        $coordinator->onVoteReply(PeerTestVoting::reply($coordinator, 1, 'm1'));
         $loop->tick();
         $this->assertSame(1, $server->startCount);
         $this->assertSame(1, $manager->requiredAgentReads);
@@ -630,6 +633,15 @@ final class ReadinessTestMesh implements ConsensusMesh
      * @param PeerDTO $frame Unused frame
      */
     public function sendToMaster(string $nodeId, PeerDTO $frame): void
+    {
+    }
+
+    /**
+     * @param string $nodeId Fixture target
+     * @param VoterSetRecord $record Record no master saves in this fixture
+     * @param Closure $onOutcome Never told
+     */
+    public function sendVoterRecord(string $nodeId, VoterSetRecord $record, Closure $onOutcome): void
     {
     }
 }

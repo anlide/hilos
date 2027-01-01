@@ -7,6 +7,7 @@ namespace Hilos\Tests\Unit\Cluster\Peer;
 use Closure;
 use Hilos\Cluster\Consensus\ClusterConsensusConfig;
 use Hilos\Cluster\Consensus\ClusterCoordinator;
+use Hilos\Cluster\Consensus\VoteStage;
 use Hilos\Cluster\DbSyncSink;
 use Hilos\Cluster\LeadershipObserver;
 use Hilos\Cluster\NodeRole;
@@ -15,7 +16,6 @@ use Hilos\Cluster\Peer\DTO\PeerHeartbeatDTO;
 use Hilos\Cluster\Peer\DTO\PeerPingDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlaceAgentDTO;
 use Hilos\Cluster\Peer\DTO\PeerTopicChangeDTO;
-use Hilos\Cluster\Peer\DTO\PeerVoteReplyDTO;
 use Hilos\Cluster\Peer\Topic\HostedAgentsPicture;
 use Hilos\Cluster\Peer\Topic\MembershipChange;
 use Hilos\Cluster\Peer\Topic\MembershipLeadership;
@@ -76,7 +76,9 @@ final class PeerServerTermFloorTest extends TestCase
             $coordinator->tick(0.0);
             $coordinator->tick(1.0);
             $sessions = new ReflectionProperty(PeerServer::class, 'sessions')->getValue($server);
-            $server->onVoteReply(new PeerVoteReplyDTO(2, true, 'a'), $sessions['a']->writer());
+            foreach ([VoteStage::Poll, VoteStage::Election] as $stage) {
+                $server->onVoteReply(PeerTestVoting::reply($coordinator, 2, 'a', $stage), $sessions['a']->writer());
+            }
             self::assertTrue($coordinator->amLeader());
             self::assertSame($heartbeat->term, $coordinator->term());
             $pending = $server->captureBroadcastDelivery(static function () use ($server, $heartbeat, $ping): void {

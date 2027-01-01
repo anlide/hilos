@@ -13,6 +13,7 @@ use Hilos\Cluster\Clock\ClusterClock;
 use Hilos\Cluster\Connections\ClusterClientLocation;
 use Hilos\Cluster\Consensus\ClusterCoordinator;
 use Hilos\Cluster\Consensus\ConsensusInspection;
+use Hilos\Cluster\Consensus\VoterSetControl;
 use Hilos\Cluster\Exception\ClusterConfigurationException;
 use Hilos\Cluster\Exception\ClusterDisabledException;
 use Hilos\Cluster\Exception\PeerTransportException;
@@ -143,6 +144,9 @@ final class ClusterContext
 
     /** @var ?NodeAdmissionControl Command of the leader that admits a prepared node, once registered */
     private ?NodeAdmissionControl $nodeAdmissionControl = null;
+
+    /** @var ?VoterSetControl Command of the leader that changes the voter set by one vote, once a master registered it */
+    private ?VoterSetControl $voterSetControl = null;
 
     /** @var ?ProtectedModeSwitch Protected-mode request seam, registered at start by whichever topology this node runs. */
     private ?ProtectedModeSwitch $protectedMode = null;
@@ -776,6 +780,28 @@ final class ClusterContext
     public function nodeAdmissionControl(): ?NodeAdmissionControl
     {
         return $this->nodeAdmissionControl;
+    }
+
+    /**
+     * Installs the command that changes the voter set by one vote.
+     *
+     * The peer transport builds it at start on a master, beside the consensus of that master; only the leader makes a change.
+     *
+     * @param VoterSetControl $control Command to install
+     */
+    public function registerVoterSetControl(VoterSetControl $control): void
+    {
+        $this->voterSetControl = $control;
+    }
+
+    /**
+     * Returns the command that changes the voter set by one vote.
+     *
+     * @return ?VoterSetControl Command of this master, or null on a worker node and off-cluster
+     */
+    public function voterSetControl(): ?VoterSetControl
+    {
+        return $this->voterSetControl;
     }
 
     /**

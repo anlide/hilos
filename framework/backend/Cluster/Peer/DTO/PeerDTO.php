@@ -23,7 +23,9 @@ use Hilos\Socket\Transport\BrowserSignalJsonShape;
  * the topic frames ({@see PeerTopicSnapshotDTO}, {@see PeerTopicChangeDTO})
  * carry membership entries, leadership, planned departure, the owner's placement mode and the browser
  * connection index; the consensus frames ({@see PeerRequestVoteDTO},
- * {@see PeerVoteReplyDTO}, {@see PeerHeartbeatDTO}) carry election terms; the
+ * {@see PeerVoteReplyDTO}, {@see PeerHeartbeatDTO}) carry election terms, and
+ * {@see PeerVoterRecordDTO} asks a master to save its leader's voter record, with
+ * {@see PeerVoterRecordStatusDTO} as its nested reply; the
  * placement requests ({@see PeerPlaceAgentDTO}, {@see PeerStopAgentDTO}) launch and stop exact
  * orders. Their outcomes can carry {@see PeerAgentStatusDTO} as a nested reply. The hosted-agents
  * and placement-view topics publish each node's facts and the leader's routing picture.
@@ -136,6 +138,8 @@ abstract class PeerDTO extends BaseDTO
             PeerTopicResyncDTO::MESSAGE_TYPE => PeerTopicResyncDTO::fromArray($data),
             PeerRequestVoteDTO::MESSAGE_TYPE => PeerRequestVoteDTO::fromArray($data),
             PeerVoteReplyDTO::MESSAGE_TYPE => PeerVoteReplyDTO::fromArray($data),
+            PeerVoterRecordDTO::MESSAGE_TYPE => PeerVoterRecordDTO::fromArray($data),
+            PeerVoterRecordStatusDTO::MESSAGE_TYPE => PeerVoterRecordStatusDTO::fromArray($data),
             PeerHeartbeatDTO::MESSAGE_TYPE => PeerHeartbeatDTO::fromArray($data),
             PeerPlaceAgentDTO::MESSAGE_TYPE => PeerPlaceAgentDTO::fromArray($data),
             PeerStopAgentDTO::MESSAGE_TYPE => PeerStopAgentDTO::fromArray($data),

@@ -201,6 +201,29 @@ final class ScriptedPeerPipeTest extends TestCase
         self::assertSame(22, $pipe->movedBytes());
     }
 
+    public function testAHeldLineIsReleasedAloneInOrderOrAheadByItsType(): void
+    {
+        $pipe = new ScriptedPeerPipe('a', 'b');
+        $first = new PeerPingDTO('first')->toJson();
+        $second = new PeerPingDTO('second')->toJson();
+        $pong = new PeerPongDTO('ahead')->toJson();
+        $pipe->hold('a');
+        self::assertNull($pipe->releaseFrame('a'), 'Nothing is held yet');
+        $pipe->dialerEnd()->write("{$first}\n{$second}\n{$pong}\n" . substr($first, 0, 5));
+        $pipe->acceptorEnd()->write($second . "\n");
+
+        self::assertSame($pong, $pipe->releaseFrame('a', PeerPongDTO::MESSAGE_TYPE));
+        self::assertSame($pong . "\n", $pipe->acceptorEnd()->read(ScriptedPeerPipe::DEFAULT_CAPACITY_BYTES));
+        self::assertNull($pipe->releaseFrame('a', PeerPongDTO::MESSAGE_TYPE));
+        self::assertSame($first, $pipe->releaseFrame('a'));
+        self::assertSame($first . "\n", $pipe->acceptorEnd()->read(ScriptedPeerPipe::DEFAULT_CAPACITY_BYTES));
+        self::assertSame($second, $pipe->releaseFrame('a'));
+        self::assertNull($pipe->releaseFrame('a'), 'A line without its end stays in flight');
+        $pipe->release('a');
+        self::assertSame($second . "\n" . substr($first, 0, 5), $pipe->acceptorEnd()->read(ScriptedPeerPipe::DEFAULT_CAPACITY_BYTES));
+        self::assertSame($second . "\n", $pipe->dialerEnd()->read(ScriptedPeerPipe::DEFAULT_CAPACITY_BYTES), 'The other direction was never held');
+    }
+
     /** A short write leaves its suffix with the sender to retry after a read frees space. */
     public function testFullHeldDirectionResumesWritingAsReleasedBytesAreRead(): void
     {

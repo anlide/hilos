@@ -23,7 +23,7 @@ final class ClusterConsensusConfig
      * @param string $selfNodeId Local master node ID
      * @param list<string> $masterSet Master node IDs required for first assembly
      * @param int $quorumSize Majority of the initial master list: floor(n/2)+1
-     * @param int $electionTimeoutMinMs Lower bound of the randomized election timeout
+     * @param int $electionTimeoutMinMs Lower bound of the randomized election timeout, within which a heard leader counts as alive
      * @param int $electionTimeoutMaxMs Upper bound of the randomized election timeout
      * @param int $heartbeatIntervalMs Leader heartbeat interval; must be below the election minimum
      */

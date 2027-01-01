@@ -14,8 +14,6 @@ use Hilos\Cluster\NodeIdentity;
 use Hilos\Cluster\NodeLifecycleState;
 use Hilos\Cluster\NodeRole;
 use Hilos\Cluster\StandaloneLeadership;
-use Hilos\Cluster\Peer\DTO\PeerRequestVoteDTO;
-use Hilos\Cluster\Peer\DTO\PeerVoteReplyDTO;
 use Hilos\Constants\EnvConstants;
 use Hilos\Core\Agent\Daemon\AgentDaemonInterface;
 use Hilos\Core\Agent\Daemon\AgentManagerDaemon;
@@ -323,7 +321,7 @@ final class DaemonManagerRoleTickNativeTest extends TestCase
         $coordinator->setReadinessWake(static function () use (&$readiness): void { ++$readiness; });
         $coordinator->tick(0.0);
         $coordinator->tick(1.0);
-        $coordinator->onVoteReply(new PeerVoteReplyDTO(1, true, 'b'));
+        PeerTestVoting::elect($coordinator, 1, 'b');
         $this->assertTrue($coordinator->amLeader());
         $this->guard();
         $this->manager->arm(hrtime(true) / 1e9 + 60);
@@ -331,7 +329,7 @@ final class DaemonManagerRoleTickNativeTest extends TestCase
         $escaped = $this->timerCallback($old);
         $beforeEpoch = $epoch;
         $beforeReadiness = $readiness;
-        $coordinator->onRequestVote(new PeerRequestVoteDTO(2, 'b'));
+        $coordinator->noteTermSeen(2, 'b');
         $this->assertFalse($this->manager->leaderDuringLoss, 'leadership is closed before the loss observer runs');
         $this->assertFalse($coordinator->amLeader());
         $this->assertNull($old->getDeadline(), 'loss cancels without waiting for the role field to swap');

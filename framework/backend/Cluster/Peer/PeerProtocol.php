@@ -97,11 +97,16 @@ namespace Hilos\Cluster\Peer;
  * 68 — peer_leader_command carries uncordon with the consent to end a drain; its nested reply names the drain,
  *      the readiness for work and the browser entrance of the node (HIL-2789).
  * 69 — hello, welcome and membership carry the sender's voter state (HIL-2783).
+ * 70 — peer_request_vote names its stage (poll, election or handover) and the voter record it stands on;
+ *      peer_vote_reply repeats the stage, the term and the record version it answers.
+ *      peer_voter_record asks a master to save the record a leader wrote in its own term: the one it won with,
+ *      one it changed by a vote, or the current one, for the state of a master that is to get a vote.
+ *      peer_voter_record_status is nested in the outcome (HIL-2784).
  */
 final class PeerProtocol
 {
     /** @var int Current peer wire-protocol version */
-    public const int VERSION = 69;
+    public const int VERSION = 70;
 
     /**
      * Reports whether a remote-declared protocol version can share this channel.

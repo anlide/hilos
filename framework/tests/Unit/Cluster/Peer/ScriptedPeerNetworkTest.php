@@ -300,6 +300,22 @@ final class ScriptedPeerNetworkTest extends TestCase
         self::assertSame(['a'], $this->neighbors('b'));
     }
 
+    public function testNamedNodesTakeTheirTurnsAloneOnALinkHeldFromItsFirstByte(): void
+    {
+        $pipe = $this->network->link('a', 'b', held: true);
+        $this->network->run();
+        self::assertSame(['p1 open a>b'], $this->network->journal());
+        self::assertSame([], [...$this->neighbors('a'), ...$this->neighbors('b')]);
+
+        self::assertNotNull($pipe->releaseFrame('a'));
+        $this->network->run('a');
+        self::assertSame(['p1 open a>b'], $this->network->journal(), 'B has not had its turn');
+        $this->network->run('b');
+        self::assertSame(['p1 open a>b', 'p1 a>b peer_hello'], $this->network->journal());
+        self::assertSame(['a'], $this->neighbors('b'));
+        self::assertSame([], $this->neighbors('a'), 'The answer of B is still in flight');
+    }
+
     /** @return array<string, array{string, string}> Both orientations of the second connection */
     public static function duplicateDialers(): array
     {

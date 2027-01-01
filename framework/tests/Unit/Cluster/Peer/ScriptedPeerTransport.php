@@ -202,6 +202,26 @@ final class ScriptedPeerTransport implements SocketTransportInterface
         }
     }
 
+    /**
+     * @internal Append one held line behind any older readable bytes and keep the others in flight.
+     * @param ?string $frameType Wire type of the line to take ahead of the older ones, or null for the oldest
+     * @return ?string That line without its LF, or null when no such complete line is held
+     */
+    public function releaseIncomingFrame(?string $frameType = null): ?string
+    {
+        $start = 0;
+        while ($this->held !== null && ($lf = strpos($this->held, "\n", $start)) !== false) {
+            $line = substr($this->held, $start, $lf - $start);
+            if ($frameType === null || self::frameType($line) === $frameType) {
+                $this->held = substr_replace($this->held, '', $start, $lf + 1 - $start);
+                $this->readable .= $line . "\n";
+                return $line;
+            }
+            $start = $lf + 1;
+        }
+        return null;
+    }
+
     /** @internal A cut discards the bytes still in flight. */
     public function discardHeld(): void
     {

@@ -19,6 +19,7 @@ use Hilos\Cluster\Peer\DTO\PeerRequestOutcomeDTO;
 use Hilos\Cluster\Peer\DTO\PeerRequestWorkingDTO;
 use Hilos\Cluster\Peer\DTO\PeerSignalDTO;
 use Hilos\Cluster\Peer\DTO\PeerStopAgentDTO;
+use Hilos\Cluster\Peer\DTO\PeerVoterRecordDTO;
 use Hilos\Core\Router\DTO\SignalDTO;
 use Hilos\Core\Router\SignalDelivery;
 
@@ -59,7 +60,7 @@ final readonly class PeerRequestWire
             || $type === PeerVisitClaimDTO::MESSAGE_TYPE
             || $type === PeerStopAgentDTO::MESSAGE_TYPE || $type === PeerPlaceAgentDTO::MESSAGE_TYPE
             || $type === PeerPlacementModeDTO::MESSAGE_TYPE || $type === PeerLeaderCommandDTO::MESSAGE_TYPE
-            || $type === PeerNodeDrainDTO::MESSAGE_TYPE
+            || $type === PeerNodeDrainDTO::MESSAGE_TYPE || $type === PeerVoterRecordDTO::MESSAGE_TYPE
             || $type === PeerProtectedModeEnableDTO::MESSAGE_TYPE || $type === PeerProtectedModeDisableDTO::MESSAGE_TYPE;
     }
 

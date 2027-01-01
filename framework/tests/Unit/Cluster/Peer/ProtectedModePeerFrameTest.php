@@ -43,6 +43,7 @@ use Hilos\Cluster\Peer\Topic\HostedAgentsPicture;
 use Hilos\Cluster\Peer\Topic\PlacementViewPicture;
 use Hilos\Cluster\Peer\Session\PeerNodeSession;
 use Hilos\Cluster\Peer\DTO\PeerPlacementVerdictDTO;
+use Hilos\Cluster\Peer\DTO\PeerVoterRecordDTO;
 use Hilos\Cluster\Peer\DTO\RtClaimRefusal;
 use Hilos\Cluster\Peer\Topic\MembershipChange;
 use Hilos\Cluster\Peer\Topic\MembershipPicture;
@@ -76,7 +77,6 @@ use Hilos\Cluster\NullLeadershipObserver;
 use Hilos\Cluster\Peer\DTO\PeerDbReHydrateDTO;
 use Hilos\Cluster\Peer\DTO\PeerDTO;
 use Hilos\Cluster\Peer\DTO\PeerHeartbeatDTO;
-use Hilos\Cluster\Peer\DTO\PeerVoteReplyDTO;
 use Hilos\Cluster\Peer\DTO\PeerProtectedModeDisableDTO;
 use Hilos\Cluster\Peer\DTO\PeerProtectedModeEnableDTO;
 use Hilos\Cluster\Peer\DTO\PeerProtectedModeReadyDTO;
@@ -1027,7 +1027,7 @@ final class ProtectedModePeerFrameTest extends TestCase
         $witness = $this->protectedModePeerLink($server, 'witness', NodeRole::Master);
         $consensus->tick(0.0);
         $consensus->tick(2.0);
-        $consensus->onVoteReply(new PeerVoteReplyDTO(1, true, 'witness'));
+        PeerTestVoting::elect($consensus, 1, 'witness');
         self::assertTrue($consensus->amLeader());
         $server->attachEventLoop($loop);
         return [$consensus->term(), $this->protectedModePeerLink($server, 'node-b', NodeRole::Master), $witness];
@@ -1262,13 +1262,13 @@ final class ProtectedModePeerFrameTest extends TestCase
         new ReflectionProperty(PeerServer::class, 'coordinator')->setValue($server, $coordinator);
         $coordinator->tick(0.0);
         $coordinator->tick(1.0);
-        $coordinator->onVoteReply(new PeerVoteReplyDTO(7, true, 'master'));
+        PeerTestVoting::elect($coordinator, 7, 'master');
         $this->protectedModePeerFrames($master);
         $this->protectedModePeerFrames($slave);
         $coordinator->tick(2.0);
 
         $frames = $this->protectedModePeerFrames($master);
-        $this->assertEquals([new PeerHeartbeatDTO(7, 'node-a', false)], $frames);
+        $this->assertEquals([new PeerHeartbeatDTO(7, 'node-a', false), new PeerVoterRecordDTO($coordinator->voterRecord())], $frames);
         $this->assertSame([], $this->protectedModePeerFrames($slave));
     }
 

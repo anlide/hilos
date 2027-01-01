@@ -67,10 +67,19 @@ final readonly class VoterSetRecord
         }
     }
 
+    /**
+     * @param int $voters Size of a full voter list
+     * @return int Majority of a list of that size
+     */
+    public static function majorityOf(int $voters): int
+    {
+        return intdiv($voters, 2) + 1;
+    }
+
     /** @return int Majority of the full voter list */
     public function quorumSize(): int
     {
-        return intdiv(count($this->voters), 2) + 1;
+        return self::majorityOf(count($this->voters));
     }
 
     /**

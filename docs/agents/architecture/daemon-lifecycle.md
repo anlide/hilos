@@ -1105,9 +1105,10 @@ A clustered **master** runs a self-written, raft-like coordinator
 `Leadership` seam. It takes raft's leader-election and anti-split-brain only — no
 replicated log or state machine.
 
-- **Transport.** Peer protocol 69 exchanges the `voting` fact in hello, welcome and
-  the membership topic on the existing mesh. The election frames are still
-  `PeerRequestVoteDTO`, `PeerVoteReplyDTO` and `PeerHeartbeatDTO`. See
+- **Transport.** Hello, welcome and the membership topic carry the `voting` fact
+  on the existing mesh. The election frames are
+  `PeerRequestVoteDTO`, `PeerVoteReplyDTO` and `PeerHeartbeatDTO`, and a leader
+  asks a master to save its record with `PeerVoterRecordDTO`. See
   [Transport](transport.md#four-delivery-classes) for session and writer eligibility.
   Slaves have no consensus coordinator. They follow the current leader through
   membership.
@@ -1120,13 +1121,23 @@ replicated log or state machine.
 - **Election.** A ready master with its exact pair and a live majority can stand
   when its randomized election timeout expires. The bounds are
   `CLUSTER_ELECTION_TIMEOUT_MIN_MS` and `CLUSTER_ELECTION_TIMEOUT_MAX_MS`.
-  It saves the new term and its own vote before sending
-  requests. A voter saves its grant for the candidate's exact pair before
-  replying. A repeat for the same pair can use the saved vote. Losing quorum
-  or a role clears collected replies and keeps the local vote for that term.
-  The first winner saves and publishes the positive version of record 1 before
-  assuming authority, as in [R4](voter-set-change.md#r4-a-new-leader-confirms-its-record-first).
-- **Terms and timers.** A higher term is saved before use. The coordinator
+  It first polls the voters of its record, which raises no term and saves
+  nothing, and campaigns only after a majority of them has agreed. A master that
+  leads with a live majority, or has heard its leader within the shortest
+  timeout, refuses both the poll and the vote and keeps its term.
+  The candidate saves the new term and its own vote before sending
+  requests. A voter decides by the candidate's record and saves its grant for
+  the candidate's exact pair before replying. A repeat for the same pair can use
+  the saved vote. Losing quorum or a role clears collected replies and keeps the
+  local vote for that term. The full conditions are in [R5](voter-set-change.md#r5-votes).
+  Every winner saves and publishes its record in the term it has won before
+  assuming authority, and then has a majority confirm it, as in
+  [R4](voter-set-change.md#r4-a-new-leader-confirms-its-record-first).
+- **Terms and timers.** A higher term is saved before use. It can come from a
+  handshake, a heartbeat, a newer voter record, a vote request the master
+  grants, an answer to a request of its own, or the leadership claim of a direct
+  master. The claim is how a former leader learns of its successor from a
+  neighbor they share. The coordinator
   restores the local term and vote on restart. The current election term
   can exceed the author term of the saved record, whose version compares
   author term first and record number second. During first assembly
@@ -1137,7 +1148,8 @@ replicated log or state machine.
   one-way heartbeat every
   `CLUSTER_HEARTBEAT_INTERVAL_MS`. The end of the leader's logical session
   expires the follower's election timer. A link cut alone leaves the timer
-  running. At `PHP_INT_MAX` the master logs an ERROR and cannot campaign.
+  running, and when it runs out the follower polls. At `PHP_INT_MAX` the master
+  logs an ERROR and cannot campaign.
   It can still follow a leader and grant a vote in that term.
 - **Driver and diagnostics.** The peer server installs the master's
   coordinator through `ClusterContext::registerLeadership()` and dispatches
@@ -1711,7 +1723,7 @@ implementation responsible for that rule.
 | **Drain** | The internal `NodeDrainControl::request()` is an explicit request to the current leader with a majority. The leader uses the placement mode control and waits for the source to confirm the drain. Operator command (not in the code yet — HIL-2790). Administrator confirmation (not in the code yet — HIL-2798) | Read the original record with `status()`, passing the source start and block revision together. Repeating a request for an existing drain under the same block returns its recorded progress or outcome when known. A successor reconciles outstanding orders before continuing |
 | **Lift the block** | `php cli.php cluster:uncordon <nodeId> [--cancel-drain]` uses the closed command port. The leader checks quorum and the node's own mode statement. It reads a blocked node's drain before ordering it open | An unfinished or unread drain requires explicit consent. Success reports the confirmed open mode, revision, drain and both readiness readings. Repeat manually to check an unknown outcome or an unavailable browser entrance |
 | **Admit a node** | `php cli.php cluster:join <nodeId>` on the closed command port of any node reaches the current leader. Acceptance requires quorum and a completed handshake with a working link for a remote target | Compare the node id and accepted start with the target's current run. Correct a refused prerequisite before retrying. Repeat manually after `pending` or `unknown` |
-| **Change one vote** | Operator → current leader with a majority at each step, adding one ready candidate or removing one voter (not in the code yet — HIL-2784) | Reject competing changes (not in the code yet — HIL-2784). Before starting another change, verify the confirmed outcome of this same transition and the corresponding voter set and majority threshold with the current leader holding quorum (not in the code yet — HIL-2784). A refusal leaves the previously accepted voter set in force (not in the code yet — HIL-2784) |
+| **Change one vote** | The internal `VoterSetControl` on the current leader with a majority at each step, adding one ready candidate or removing one voter. Operator command to add one (not in the code yet — HIL-2792). Operator command to remove one (not in the code yet — HIL-2793) | Competing changes are refused. Before starting another change, verify the confirmed outcome of this same transition and the corresponding voter set and majority threshold with the current leader holding quorum. A refusal leaves the previously accepted voter set in force |
 
 **Drain admission.** A drain for a node whose uncordon is in progress returns
 `busy`. After checking authority, quorum and the node's own mode statement,
@@ -2171,9 +2183,10 @@ including a record still awaiting acceptance. A returning master with a new
 file can save a positive record from a peer, with no vote while its pair is
 absent from that record. See
 [Empty Disk And First Assembly](voter-set-change.md#empty-disk-and-first-assembly).
-Confirm a successor with a majority before removing the leader's vote
-(not in the code yet — HIL-2784). Removing a vote neither drains work nor
-removes the node (not in the code yet — HIL-2784).
+A leader refuses to remove its own vote. Another master has to win the lead
+first, for example as the successor a leaving leader names, and removes that
+vote once a majority has confirmed its own record. Removing a vote neither
+drains work nor removes the node.
 The transition protocol, including correlation, the effective point and
 intermediate thresholds, is in [Changing The Voter Set](voter-set-change.md).
 
@@ -2195,7 +2208,7 @@ intermediate thresholds, is in [Changing The Voter Set](voter-set-change.md).
 | Uncordon reports `drain_active` or `drain_unconfirmed` | Check the mode, revision and drain status when present. `drain_unconfirmed` can report just the reason and the consent hint. Repeat with `--cancel-drain` to consent to retiring the unfinished or unread drain record |
 | Uncordon has an unknown outcome or the browser entrance is unavailable | Repeat manually with the same node id. An already open node returns its existing revision and the current readiness readings |
 | Admission retried, first answer arrives late | Compare the accepted id and start with the node's current ones and ignore an answer about an earlier run (`NodeAdmissionOutcome::matchesAccepted()`). A retry or a return keeps the node's one registry entry and does not lift its block |
-| Vote change retried, first answer arrives late | While the outcome of this transition is unknown, start no other change and send the same command again with the same identifier: the leader reports on the change, carries it out, or refuses it when the voter set number has moved on, as in [R8](voter-set-change.md#r8-recognizing-a-repeated-command) (not in the code yet — HIL-2784). Apply the retried change at most once and discard a late reply from an earlier transition even if the voter or threshold matches (not in the code yet — HIL-2784) |
+| Vote change retried, first answer arrives late | While the outcome of this transition is unknown, start no other change and send the same command again with the same identifier: the leader reports on the change, carries it out, or refuses it when the voter set number has moved on, as in [R8](voter-set-change.md#r8-recognizing-a-repeated-command). The leader applies the retried change at most once and discards a late reply from an earlier transition even if the voter or threshold matches |
 
 ### R4 operator and administrator actions
 
@@ -2360,9 +2373,11 @@ survivors keep working under the new leader.
 - **Resume.** No new hook — the project resurrects through the existing
   `onQuorumGained()` / `onBecameSingletonHost()` (leader) and the slave work-grant.
 - **Graceful-leave.** A planned stop publishes a membership `leaving` change. Peers
-  mark its owner offline immediately. A departing leader names its most recently heard
-  online master as `successor`. That master campaigns on receipt
-  (`ClusterCoordinator::triggerDesignatedElection()`). The ordinary election remains
+  mark its owner offline immediately. A departing leader names an online voter as
+  `successor`: the most recently heard one among those that confirmed its record, or
+  among all of them when none has. That master campaigns on receipt, without a poll
+  (`ClusterCoordinator::triggerDesignatedElection()`), and a voter that still hears
+  the departing leader does not refuse it for that. The ordinary election remains
   the fallback. Other departing nodes name no successor. A snapshot can carry an earlier
   departure without triggering an election or taking its owner offline. Within the
   existing shutdown deadline the sender waits for the change's RT turn, its numbered

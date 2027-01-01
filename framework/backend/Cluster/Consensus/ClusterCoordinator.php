@@ -17,6 +17,8 @@ use Hilos\Cluster\LeadershipObserver;
 use Hilos\Cluster\Peer\DTO\PeerHeartbeatDTO;
 use Hilos\Cluster\Peer\DTO\PeerRequestVoteDTO;
 use Hilos\Cluster\Peer\DTO\PeerVoteReplyDTO;
+use Hilos\Cluster\Peer\DTO\PeerVoterRecordStatusDTO;
+use Hilos\Cluster\Peer\Request\PeerRequestOutcome;
 use Hilos\Cluster\Peer\Topic\MembershipVoting;
 use Hilos\Constants\TimeConstants;
 use Hilos\Environment\Exception\EnvException;
@@ -31,11 +33,20 @@ use Throwable;
 /**
  * Leader election over the last saved voter record, with a randomized deadline
  * for each follower and a live majority required for candidacy and leadership.
+ * A follower whose deadline expires first polls the voters and opens a term only
+ * once a majority would vote for it, so a master that merely lost its own link to
+ * a working leader disturbs nobody.
  *
  * The daemon master owns the state machine and its durable votes. Native
  * deadlines cue guarded work; accepted direct sessions supply the peers' file
  * identities. Leadership and quorum transitions reach the project through
  * {@see LeadershipObserver}.
+ *
+ * Framework-first: the state of an election and of a poll - the role, the attempt with the answers
+ * to it, the timers and the leader this node follows - is the memory of this one process, and no
+ * other node reads it. It is not in Hilos::$rt: a runtime collection has one owner in the cluster
+ * that writes it for all, and it takes no part in elections. What must outlive the process, the
+ * term, the vote and the record, is in the voter file.
  */
 final class ClusterCoordinator implements Leadership, ConsensusInspection
 {
@@ -69,7 +80,7 @@ final class ClusterCoordinator implements Leadership, ConsensusInspection
     /** @var bool Whether this node has opened its WebSocket; never reset after opening */
     private bool $webSocketOpen = false;
 
-    /** @var float Process-clock seconds after which a follower/candidate starts (or restarts) an election */
+    /** @var float Process-clock seconds after which a follower or candidate polls the voters, and a named successor campaigns */
     private float $electionDeadline = 0.0;
 
     /** @var float Process-clock seconds after which a leader sends its next heartbeat */
@@ -80,6 +91,33 @@ final class ClusterCoordinator implements Leadership, ConsensusInspection
 
     /** @var array<string, ?Closure(): bool> Current grants by voter, with a session check for wire replies */
     private array $votesReceived = [];
+
+    /** @var ?PeerRequestVoteDTO Request whose replies are counted, a follower's poll or a candidate's campaign */
+    private ?PeerRequestVoteDTO $attempt = null;
+
+    /** @var ?VoterRecordConfirmation Masters that saved the record of this leadership, null while this node does not lead */
+    private ?VoterRecordConfirmation $confirmation = null;
+
+    /** @var array<string, ?Closure(): bool> Consents to the running poll by voter; they are no votes and never decide leadership */
+    private array $pollConsents = [];
+
+    /** @var ?string Why the running poll started, carried into the campaign it permits */
+    private ?string $pollReason = null;
+
+    /** @var bool Whether the log already tells of the polls since the last accepted heartbeat or campaign */
+    private bool $pollReported = false;
+
+    /** @var array<string, string> Reason last written to the log for refusing a poll, by candidate */
+    private array $reportedPollRefusals = [];
+
+    /** @var bool Whether the leaving leader named this node and the campaign it asked for has yet to start */
+    private bool $handoverNamed = false;
+
+    /** @var float Process-clock seconds of the last heartbeat accepted from the current leader */
+    private float $leaderHeardAt = 0.0;
+
+    /** @var float Process-clock seconds of the last role portion, the clock of a coordinator driven by tick() alone */
+    private float $observedAt = 0.0;
 
     /** @var bool Last computed quorum state, used to fire quorum transitions on the edge */
     private bool $lastQuorum = false;
@@ -93,7 +131,7 @@ final class ClusterCoordinator implements Leadership, ConsensusInspection
     /** @var bool Whether the election timer should be refreshed on the next tick */
     private bool $deferElectionReset = true;
 
-    /** @var ?string Why the next election starts, set by whoever forced the timer; null means the timer simply ran out */
+    /** @var ?string Why the next poll or a named successor's campaign starts, left by whoever forced the timer; null when nobody did */
     private ?string $pendingElectionReason = null;
 
     /** Local notification only; the daemon evaluates its gate in its own guarded portion. */
@@ -101,6 +139,9 @@ final class ClusterCoordinator implements Leadership, ConsensusInspection
 
     /** Independent process-local cue for effective leader, term and quorum changes. */
     private ?Closure $epochWake = null;
+
+    /** Cue of the voter set control: a role portion ended, or a master was counted as having saved the record. */
+    private ?Closure $voterChangeWake = null;
 
     private int $epochRevision = 0;
 
@@ -176,6 +217,7 @@ final class ClusterCoordinator implements Leadership, ConsensusInspection
             $this->lastQuorum = false;
             $this->lastOnlineMasterCount = 0;
             $this->votesReceived = [];
+            $this->confirmation = null;
             $this->roleReady = false;
             ++$this->epochRevision;
 
@@ -220,33 +262,7 @@ final class ClusterCoordinator implements Leadership, ConsensusInspection
         }
         $term = max($this->voterSetTermFloor, $saved?->currentTerm ?? 0, $knownTerm, $record?->term ?? 0);
         if ($record !== null && ($saved?->currentTerm > 0 || $record->term > 0)) {
-            $vote = $saved?->currentTerm === $term ? $saved->votedFor : null;
-            if ($saved?->record !== $record || $saved?->currentTerm !== $term) {
-                $this->persistVoterSet($term, $vote, $record, $run);
-                if ($this->voterSetFailed()) {
-                    return;
-                }
-            }
-            $this->voterSetTermFloor = $term;
-            $this->voterElectionsObserved = true;
-            $this->reportVoterSetWait(null);
-            $failure = null;
-            try {
-                if ($term > $this->currentTerm) {
-                    $this->applySavedTerm($term, 'voter set reconciliation', reconcileQuorum: true);
-                } else {
-                    $this->refreshQuorum(true, recordChanged: $saved?->record !== $record);
-                }
-            } catch (Throwable $failure) {
-                // The saved voting fact still needs publication.
-            }
-            if ($saved !== $this->localVoterSet->state() && !$this->voterSetFailed && !$this->voterSetConflicted
-                && $this->voterRecord() === $record) {
-                self::attemptTransitionDuty($failure, static fn () => $publish(false));
-            }
-            if ($failure !== null) {
-                throw $failure;
-            }
+            $this->adoptVoterRecord($term, $record, 'voter set reconciliation', $publish, $run);
             return;
         }
 
@@ -287,6 +303,56 @@ final class ClusterCoordinator implements Leadership, ConsensusInspection
         if ($saved === null && !$this->voterSetFailed && !$this->voterSetConflicted) {
             $publish(false);
         }
+    }
+
+    /**
+     * The sender need not be the leader known here: its first heartbeat may still be on the way.
+     *
+     * @param string $leaderId Direct master that asks to save its record
+     * @param VoterSetRecord $record Record it wrote in its own term
+     * @return bool Whether this master can save records and that one names the live pair of its author
+     */
+    public function acceptsVoterRecord(string $leaderId, VoterSetRecord $record): bool
+    {
+        return !$this->voterSetFailed && !$this->voterSetConflicted && $this->pairIn($record, $leaderId) !== null;
+    }
+
+    /**
+     * Saves the record a leader asks to confirm. Afterwards the caller answers with what is on disk,
+     * unless the save failed or the record conflicts with the saved one.
+     *
+     * Only a newer record is written, by the same path as one brought by catch-up, and a vote of this
+     * term outlives it. Exactly the saved record needs no second write. An older one, or any record
+     * while this master knows a later term, changes nothing. A master without a vote saves it too.
+     *
+     * @param string $leaderId Direct master whose record passed {@see self::acceptsVoterRecord()}
+     * @param VoterSetRecord $record Record it wrote in its own term
+     * @param Closure(bool): void $publish Publishes the confirmed snapshot or the local conflict
+     * @throws HilosException When leadership, quorum or the voting fact cannot be published
+     * @throws RandomException When a publication ends a peer session and entropy is unavailable
+     */
+    public function onVoterRecord(string $leaderId, VoterSetRecord $record, Closure $publish): void
+    {
+        $saved = $this->voterRecord();
+        if ($record->term < $this->voterSetTermFloor
+            || ($saved !== null && [$record->term, $record->number] < [$saved->term, $saved->number])) {
+            return;
+        }
+        if ($saved === null || [$record->term, $record->number] > [$saved->term, $saved->number]) {
+            $this->adoptVoterRecord($record->term, $record, "the record of node '{$leaderId}'", $publish);
+        } elseif ($record->toArray() !== $saved->toArray()) {
+            $this->conflictVoterSet(self::disagreement($this->config->selfNodeId, $leaderId, $record));
+            $publish(true);
+        }
+    }
+
+    /**
+     * @param list<string> $linkedMasters Other masters with a live pair here, in ascending order
+     * @return PeerVoterRecordStatusDTO What this master has on disk and the latest term it knows
+     */
+    public function voterRecordStatus(array $linkedMasters): PeerVoterRecordStatusDTO
+    {
+        return PeerVoterRecordStatusDTO::of($this->localVoterSet->fileId, $this->voterSetTermFloor, $this->voterRecord(), $linkedMasters);
     }
 
     /**
@@ -361,7 +427,7 @@ final class ClusterCoordinator implements Leadership, ConsensusInspection
                 }
                 [$source, $other] = $seen[$record->term][$record->number] ?? [$nodeId, $record];
                 if ($record->toArray() !== $other->toArray()) {
-                    $this->conflictVoterSet("masters {$source} and {$nodeId} disagree at term {$record->term}, set {$record->number}");
+                    $this->conflictVoterSet(self::disagreement($source, $nodeId, $record));
                     return null;
                 }
                 $seen[$record->term][$record->number] = [$source, $other];
@@ -371,6 +437,60 @@ final class ClusterCoordinator implements Leadership, ConsensusInspection
             }
         }
         return $newest;
+    }
+
+    /**
+     * Saves the term with the record, unless both are on disk already, and only then lives by them.
+     *
+     * @param int $term Highest term known here, at least the author term of the record
+     * @param VoterSetRecord $record The saved record or a newer one
+     * @param string $source Origin of the term for diagnostics
+     * @param Closure(bool): void $publish Publishes the confirmed snapshot
+     * @param ?Closure(string, string, Closure): mixed $run Replacement filesystem operation runner for tests
+     * @throws HilosException When leadership, quorum or the voting fact cannot be published
+     * @throws RandomException When a publication ends a peer session and entropy is unavailable
+     */
+    private function adoptVoterRecord(int $term, VoterSetRecord $record, string $source, Closure $publish, ?Closure $run = null): void
+    {
+        $saved = $this->localVoterSet->state();
+        $vote = $saved?->currentTerm === $term ? $saved->votedFor : null;
+        if ($saved?->record !== $record || $saved?->currentTerm !== $term) {
+            $this->persistVoterSet($term, $vote, $record, $run);
+            if ($this->voterSetFailed()) {
+                return;
+            }
+        }
+        $this->voterSetTermFloor = $term;
+        $this->voterElectionsObserved = true;
+        $this->reportVoterSetWait(null);
+        $failure = null;
+        try {
+            if ($term > $this->currentTerm) {
+                $this->applySavedTerm($term, $source, reconcileQuorum: true);
+            } else {
+                $this->refreshQuorum(true, recordChanged: $saved?->record !== $record);
+            }
+        } catch (Throwable $failure) {
+            // The saved voting fact still needs publication.
+        }
+        if ($saved !== $this->localVoterSet->state() && !$this->voterSetFailed && !$this->voterSetConflicted
+            && $this->voterRecord() === $record) {
+            self::attemptTransitionDuty($failure, static fn () => $publish(false));
+        }
+        if ($failure !== null) {
+            throw $failure;
+        }
+    }
+
+    /**
+     * @param string $source Master that reported the version first, or this one
+     * @param string $nodeId Master whose record has other contents
+     * @param VoterSetRecord $record Version at which they disagree
+     * @return string Reason of the conflict
+     */
+    private static function disagreement(string $source, string $nodeId, VoterSetRecord $record): string
+    {
+        return "masters {$source} and {$nodeId} disagree at term {$record->term}, set {$record->number}";
     }
 
     /** @param string $reason Cluster participants or record version that disagree */
@@ -551,17 +671,124 @@ final class ClusterCoordinator implements Leadership, ConsensusInspection
     }
 
     /**
+     * @param PeerRequestVoteDTO $request Request waiting for transport admission
+     * @return bool Whether its replies would still be counted: the same poll or campaign runs over a live quorum
+     */
+    public function ownsVoteRequest(PeerRequestVoteDTO $request): bool
+    {
+        return $request === $this->runningAttempt() && $this->hasQuorum() && $this->hasVote();
+    }
+
+    /**
+     * Consent depends on the candidate's record alone, so a master outside its own record may send one.
+     *
+     * @param PeerVoteReplyDTO $reply Reply waiting for transport admission
+     * @return bool Whether it still tells the latest term known here and its stage can be answered
+     */
+    public function ownsVoteReply(PeerVoteReplyDTO $reply): bool
+    {
+        return $reply->term === $this->voterSetTermFloor && $this->canAnswer($reply->stage);
+    }
+
+    /**
+     * @param VoterSetRecord $record Record waiting for transport admission
+     * @return bool Whether this node still leads with exactly that record, in the term that wrote it
+     */
+    public function ownsVoterRecord(VoterSetRecord $record): bool
+    {
+        return $record === $this->confirmation?->record && $record === $this->voterRecord()
+            && $record->term === $this->currentTerm && $this->amLeader();
+    }
+
+    /** @return list<string> Voters that told this leader they saved its record, itself included; empty while it does not lead */
+    public function confirmedVoterIds(): array
+    {
+        return $this->confirmation !== null && $this->ownsVoterRecord($this->confirmation->record)
+            ? $this->confirmation->savedVoterIds() : [];
+    }
+
+    /**
+     * One leadership has one count at a time, and a role that ends drops it: the same object read
+     * again means that the leadership went on and its record did not change.
+     *
+     * @internal For {@see VoterSetControl}
+     * @return ?VoterRecordConfirmation Count of the record of this leadership, null while this node holds no leader role
+     */
+    public function recordConfirmation(): ?VoterRecordConfirmation
+    {
+        return $this->confirmation;
+    }
+
+    /**
+     * The cue comes at the end of every role portion and after each master counted as having saved the
+     * record, never from inside a role transition or a save.
+     *
+     * @internal For {@see VoterSetControl}
+     * @param ?Closure(): void $wake Sink of the cue, null to release its binding
+     */
+    public function setVoterChangeWake(?Closure $wake): void
+    {
+        $this->voterChangeWake = $wake;
+    }
+
+    /**
+     * Saves a record this leader changed by one vote and makes its count the count of this leadership.
+     *
+     * The order is that of a win: the save, the voting fact, the live count. This leader lives by the
+     * record as soon as it is saved, so its threshold moves before any other master has the record.
+     * Its own save is counted when the record names its pair, and the next heartbeat carries the
+     * first requests. A failed save stops the node. A publication or a count that ends the leadership
+     * drops the count with it, which the caller reads from {@see self::recordConfirmation()}. An
+     * exception of either finds the record saved.
+     *
+     * @internal For {@see VoterSetControl}, which has checked that the change is allowed
+     * @param VoterRecordConfirmation $confirmation Count of the changed record, which carries the current term
+     * @param Closure(): void $onSaved Told once the record is on disk, before a publication can fail or end the leadership
+     * @throws LogicException When this node does not lead with its current record in the term of the changed one
+     * @throws HilosException When leadership, quorum or the voting fact cannot be published
+     * @throws RandomException When a publication ends a peer session and entropy is unavailable
+     */
+    public function authorVoterRecord(VoterRecordConfirmation $confirmation, Closure $onSaved): void
+    {
+        if ($this->confirmation === null || !$this->ownsVoterRecord($this->confirmation->record)
+            || $confirmation->record->term !== $this->currentTerm) {
+            throw new LogicException('Only the leader of the current term changes its voter record');
+        }
+        $this->persistVoterSet($this->currentTerm, $this->localVoterSet->state()->votedFor, $confirmation->record);
+        if ($this->voterSetFailed) {
+            return;
+        }
+        if ($this->pairIn($confirmation->record, $this->config->selfNodeId) !== null) {
+            $confirmation->noteSaved($this->config->selfNodeId, $this->localVoterSet->fileId);
+        }
+        $this->confirmation = $confirmation;
+        $this->heartbeatDueAt = 0.0;
+        $this->markRoleReady();
+        $onSaved();
+        $this->mesh->publishLocalVoting();
+        if (!$this->voterSetFailed) {
+            $this->refreshQuorum(true);
+        }
+    }
+
+    /**
      * @param string $nodeId Local or directly observed master
      * @return ?VoterPair Its exact pair if eligible in the saved set
      */
     private function voterPair(string $nodeId): ?VoterPair
     {
-        if (!$this->voterSetReady()) {
-            return null;
-        }
+        return $this->voterSetReady() ? $this->pairIn($this->voterRecord(), $nodeId) : null;
+    }
+
+    /**
+     * @param VoterSetRecord $record Local record or the one a candidate stands on
+     * @param string $nodeId Local or directly observed master
+     * @return ?VoterPair The pair of its live file if that record names it
+     */
+    private function pairIn(VoterSetRecord $record, string $nodeId): ?VoterPair
+    {
         $fileId = $nodeId === $this->config->selfNodeId ? $this->localVoterSet->fileId : $this->mesh->liveMasterFileId($nodeId);
-        return array_find($this->localVoterSet->state()->record->voters, static fn (VoterPair $pair): bool =>
-            $pair->nodeId === $nodeId && $pair->fileId === $fileId);
+        return array_find($record->voters, static fn (VoterPair $pair): bool => $pair->nodeId === $nodeId && $pair->fileId === $fileId);
     }
 
     /**
@@ -660,14 +887,18 @@ final class ClusterCoordinator implements Leadership, ConsensusInspection
     }
 
     /**
-     * Handles a request-vote frame from a candidate.
+     * Handles a poll or a vote request from a candidate.
      *
-     * The handler returns without replying until the local voter set is ready for participation.
-     * The master keeps its term and refuses the vote if the candidate's live (nodeId, fileId)
-     * pair is absent from the saved record or the master itself has no vote. It saves a new
-     * vote before adopting its term or granting it. A grant schedules an election timer reset.
-     * A failed save ends the handler before a reply. The handler attempts a reply only while
-     * the voter set remains ready and any supplied check still identifies the current writer.
+     * The candidate's record decides, not this master's own: it must be at least as new and name
+     * the live (nodeId, fileId) pairs of both, so a master that fell behind can still vote. While a
+     * leader is alive here, the master refuses without raising its term. Only the successor that
+     * the leaving leader named passes that refusal, since word of the leave may not have come yet.
+     *
+     * A poll is answered by the same conditions and changes nothing: no term, vote, file or timer.
+     * A vote is saved before its term is adopted or the grant is sent, and a grant schedules an
+     * election timer reset. A failed save ends the handler before a reply. A vote needs a ready
+     * voter set; a poll needs only a saved record. The handler replies while that still holds
+     * and any supplied check still identifies the current writer.
      *
      * @param PeerRequestVoteDTO $frame Incoming request-vote frame
      * @param ?Closure(): bool $sourceIsCurrent Whether the exact writer may still receive a reply
@@ -676,63 +907,50 @@ final class ClusterCoordinator implements Leadership, ConsensusInspection
      */
     public function onRequestVote(PeerRequestVoteDTO $frame, ?Closure $sourceIsCurrent = null): void
     {
-        if (!$this->voterSetReady()) {
+        if (!$this->canAnswer($frame->stage)) {
             return;
         }
 
-        $candidate = $this->voterPair($frame->candidateId);
-        $granted = false;
-        if ($candidate === null) {
-            Logger::info("Consensus: refused the vote to node '{$frame->candidateId}' in term {$frame->term}:"
-                . ' candidate is not in the master set');
-        } elseif (!$this->hasVote()) {
-            Logger::info("Consensus: refused the vote to node '{$frame->candidateId}' in term {$frame->term}:"
-                . ' this master has no vote');
-        } elseif ($frame->term < max($this->currentTerm, $this->voterSetTermFloor) || $frame->term === 0) {
-            Logger::info("Consensus: refused the vote to node '{$frame->candidateId}' in term {$frame->term}:"
-                . " stale, this node is in term {$this->currentTerm}");
+        $candidate = $this->pairIn($frame->record, $frame->candidateId);
+        $refusal = $this->voteRefusal($frame, $candidate);
+        $granted = $refusal === null;
+        if (!$granted) {
+            $this->reportVoteRefusal($frame, $refusal);
+        } elseif ($frame->stage === VoteStage::Poll) {
+            unset($this->reportedPollRefusals[$frame->candidateId]);
         } else {
-            $state = $this->localVoterSet->state();
-            $previousVote = $frame->term === $this->currentTerm ? $state->votedFor : null;
-            if ($previousVote === null || $previousVote == $candidate) {
-                if ($previousVote === null) {
-                    $this->persistVoterSet($frame->term, $candidate, $state->record);
-                    if ($this->voterSetFailed) {
-                        return;
-                    }
-                    if ($frame->term > $this->currentTerm) {
-                        $this->applySavedTerm($frame->term, "node '{$frame->candidateId}'");
-                    }
-                }
-                $granted = $this->currentTerm === $frame->term && $this->hasVote()
-                    && $this->voterPair($frame->candidateId) == $candidate;
-                if ($granted) {
-                    $this->deferElectionReset = true;
-                    $this->markRoleReady();
-                    Logger::info("Consensus: granted the vote to node '{$frame->candidateId}' in term {$frame->term}");
-                }
-            } else {
-                Logger::info("Consensus: refused the vote to node '{$frame->candidateId}' in term {$frame->term}:"
-                    . " already voted for '{$previousVote->nodeId}' this term");
+            $this->saveVote($frame, $candidate);
+            // The effects of a newer term can close the candidate's session or bring a still newer one.
+            $granted = $this->voterSetReady() && $this->currentTerm === $frame->term
+                && $this->pairIn($frame->record, $frame->candidateId) == $candidate;
+            if ($granted) {
+                $this->attempt = null;
+                $this->handoverNamed = false;
+                $this->deferElectionReset = true;
+                $this->markRoleReady();
+                Logger::info("Consensus: granted the vote to node '{$frame->candidateId}' in term {$frame->term}");
             }
         }
 
-        if ($this->voterSetReady() && ($sourceIsCurrent === null || $sourceIsCurrent())) {
+        if ($this->canAnswer($frame->stage) && ($sourceIsCurrent === null || $sourceIsCurrent())) {
             $this->mesh->sendToMaster(
                 $frame->candidateId,
-                new PeerVoteReplyDTO($this->currentTerm, $granted, $this->config->selfNodeId),
+                PeerVoteReplyDTO::to($frame, $this->voterSetTermFloor, $granted, $this->config->selfNodeId),
             );
         }
     }
 
     /**
      * Considers a reply from an exact live (nodeId, fileId) pair in the saved voter set.
-     * The term must meet the observed floor, and the source session must pass its check if supplied.
-     * A newer term is saved before stepping down. A grant counts once per voter in the
-     * current term while this node is a candidate with a live quorum.
+     * The source session must pass its check if supplied. A newer term is adopted, whatever
+     * was asked. Otherwise a consent counts once per voter and only for the attempt it names
+     * by stage, term and record, while that attempt runs over a live quorum.
+     *
+     * A majority of consents to a poll starts the campaign at once. The voter's own term does
+     * not matter there: a master behind this one keeps its term until it votes.
      *
      * Leadership requires a majority of still-valid grants for the same campaign.
-     * A record with author term zero must first be saved with the winning term.
+     * The winner saves its record with the winning term first.
      * The tally is checked again after publications that may close a deciding route.
      *
      * @param PeerVoteReplyDTO $frame Incoming vote-reply frame
@@ -742,25 +960,29 @@ final class ClusterCoordinator implements Leadership, ConsensusInspection
      */
     public function onVoteReply(PeerVoteReplyDTO $frame, ?Closure $sourceIsCurrent = null): void
     {
-        if (!$this->isVoter($frame->voterId) || $frame->term < $this->voterSetTermFloor
-            || ($sourceIsCurrent !== null && !$sourceIsCurrent())) {
+        if (!$this->isVoter($frame->voterId) || ($sourceIsCurrent !== null && !$sourceIsCurrent())) {
             return;
         }
-        if ($frame->term > $this->currentTerm) {
-            $this->stepDownToFollower($frame->term, $frame->voterId);
-            return;
-        }
-
-        if ($frame->term < $this->currentTerm || $this->role !== ConsensusRole::Candidate || !$this->hasQuorum()) {
+        if ($frame->term > $this->voterSetTermFloor) {
+            $this->noteTermSeen($frame->term, $frame->voterId);
             return;
         }
 
-        if (!$frame->voteGranted) {
+        $attempt = $this->runningAttempt();
+        if ($attempt === null || !$frame->voteGranted || !$frame->answers($attempt) || !$this->hasQuorum()) {
             return;
         }
 
-        $this->votesReceived[$frame->voterId] = $sourceIsCurrent;
-        $this->becomeLeader();
+        if ($attempt->stage !== VoteStage::Poll) {
+            $this->votesReceived[$frame->voterId] = $sourceIsCurrent;
+            $this->becomeLeader();
+            return;
+        }
+        $this->pollConsents[$frame->voterId] = $sourceIsCurrent;
+        if ($this->hasPollMajority()) {
+            $this->startElection($this->processNow(), VoteStage::Election);
+            $this->markRoleReady();
+        }
     }
 
     /**
@@ -803,6 +1025,10 @@ final class ClusterCoordinator implements Leadership, ConsensusInspection
             return;
         }
         $this->currentLeaderId = $frame->leaderId;
+        $this->leaderHeardAt = $this->processNow();
+        $this->attempt = null;
+        $this->pollReported = false;
+        $this->handoverNamed = false;
         $this->unreachableLeaderId = null;
         $this->webSocketOpenLeaderId = $frame->webSocketOpen ? $frame->leaderId : null;
         $this->deferElectionReset = true;
@@ -816,8 +1042,11 @@ final class ClusterCoordinator implements Leadership, ConsensusInspection
     }
 
     /**
-     * Raises the election term floor from a peer's handshake, including a slave's.
-     * The announced term only sets a floor and conveys no vote or leadership.
+     * Raises the election term floor to a later term that a direct master names: in its leadership
+     * claim, in its vote reply or in its answer to a record request. The term only sets a floor and
+     * conveys no vote or leadership. A claim is how a former leader learns of its successor from a
+     * neighbor they share while their own link is cut. The terms of handshakes, a slave's included,
+     * come through {@see self::reconcileVoterSet()}.
      *
      * @param int $term Highest term the peer knows
      * @param string $fromNodeId Id of the peer reporting the term
@@ -839,9 +1068,9 @@ final class ClusterCoordinator implements Leadership, ConsensusInspection
      * Fast-path leader-loss signal from the transport at the end of a peer node's session.
      *
      * A cut link sends no such signal: a follower that stops hearing the leader's heartbeat
-     * starts an election on its ordinary timer. When the node whose session ended is the
-     * current leader, a follower expires its election timer at once so the next tick starts
-     * an election (still gated on a quorum), rather than waiting out the timeout.
+     * polls the voters on its ordinary timer. When the node whose session ended is the leader,
+     * even one already out of reach, a follower expires its election timer at once so the next
+     * tick starts a poll (still gated on a quorum and a vote), rather than waiting out the timeout.
      *
      * @param string $nodeId Node id the transport just marked offline
      * @throws ClusterException When the local leadership claim cannot be published
@@ -866,13 +1095,15 @@ final class ClusterCoordinator implements Leadership, ConsensusInspection
     /**
      * Immediate-election trigger for a designated successor (raft TimeoutNow-style).
      *
-     * A gracefully-leaving leader names its most-recently-heard follower in the
-     * membership leaving change; that follower calls this
-     * to campaign at once, bypassing its randomized election timeout, while the other
-     * followers keep waiting theirs. Only the successor short-circuits its timer, so it
+     * A gracefully-leaving leader names one online voter in the membership leaving change: the
+     * most-recently-heard of those that confirmed its record, or of all when none did. That follower
+     * calls this to campaign at once, bypassing its randomized election timeout and the poll, while the
+     * other followers keep waiting theirs. Only the successor short-circuits its timer, so it
      * wins cleanly with no split vote — the delay a broadcast-and-race would reintroduce.
+     * Its request says it is a handover, and voters grant it even before they hear of the leave.
      * Still gated on a live quorum by {@see tickFollower()}, so a successor stranded in a
-     * minority never inflates the term. A no-op unless this node is a follower with a vote.
+     * minority never inflates the term; the naming is spent there, and the node later stands
+     * by the ordinary way. A no-op unless this node is a follower with a vote.
      *
      * @throws ClusterException When the local leadership claim cannot be published
      * @throws RandomException When a membership recipient's session end encounters an entropy refusal
@@ -886,6 +1117,8 @@ final class ClusterCoordinator implements Leadership, ConsensusInspection
         Logger::info('Consensus: named successor by the leaving leader; campaigning at once');
         $hadLeader = $this->currentLeaderId !== null;
         $this->currentLeaderId = null;
+        $this->attempt = null;
+        $this->handoverNamed = true;
         $this->electionDeadline = 0.0;
         $this->deferElectionReset = false;
         $this->pendingElectionReason = 'named successor by the leaving leader';
@@ -893,6 +1126,105 @@ final class ClusterCoordinator implements Leadership, ConsensusInspection
         $this->readinessWake?->__invoke();
         if ($hadLeader) {
             $this->publishEpochChange();
+        }
+    }
+
+    /**
+     * A poll asks for nothing that the first-assembly barrier protects, and the campaign it
+     * permits is what opens that barrier on masters whose link to each other is cut.
+     *
+     * @param VoteStage $stage What a candidate asks for
+     * @return bool Whether this master takes part in that stage
+     */
+    private function canAnswer(VoteStage $stage): bool
+    {
+        return $stage === VoteStage::Poll
+            ? !$this->voterSetFailed && !$this->voterSetConflicted && $this->localVoterSet->state() !== null
+            : $this->voterSetReady();
+    }
+
+    /**
+     * An attempt ends with the record it started on, a campaign also with the candidacy and a poll with
+     * the term it would follow. An accepted heartbeat, a vote given, a lost quorum or a handover named drops it outright.
+     *
+     * @return ?PeerRequestVoteDTO Poll or campaign whose replies count now, or null
+     */
+    private function runningAttempt(): ?PeerRequestVoteDTO
+    {
+        if ($this->attempt === null || $this->attempt->record !== $this->voterRecord()) {
+            return null;
+        }
+        $lasts = $this->attempt->stage === VoteStage::Poll
+            ? $this->attempt->term === $this->voterSetTermFloor + 1 : $this->role === ConsensusRole::Candidate;
+        return $lasts ? $this->attempt : null;
+    }
+
+    /**
+     * The bound is the shortest time after which any master may doubt its leader.
+     *
+     * @return bool Whether this node leads with a live majority, or heard the leader it follows within that bound
+     */
+    private function hasLiveLeader(): bool
+    {
+        return $this->amLeader() || ($this->leaderId() !== null
+            && $this->processNow() - $this->leaderHeardAt < $this->config->electionTimeoutMinMs / TimeConstants::MS_PER_SECOND);
+    }
+
+    /**
+     * @param PeerRequestVoteDTO $frame Poll or vote request
+     * @param ?VoterPair $candidate Live pair of the candidate in its own record
+     * @return ?string Why this master refuses, or null when it consents
+     */
+    private function voteRefusal(PeerRequestVoteDTO $frame, ?VoterPair $candidate): ?string
+    {
+        $state = $this->localVoterSet->state();
+        $vote = $frame->term === $this->currentTerm ? $state->votedFor : null;
+        return match (true) {
+            $frame->stage !== VoteStage::Handover && $this->hasLiveLeader() => "leader '{$this->leaderId()}' is alive",
+            [$frame->record->term, $frame->record->number] < [$state->record->term, $state->record->number] =>
+                "its record, term {$frame->record->term}, set {$frame->record->number}, is older than the saved one",
+            $candidate === null => 'candidate is not in the master set',
+            $this->pairIn($frame->record, $this->config->selfNodeId) === null => 'this master has no vote',
+            $frame->term < $this->voterSetTermFloor || $frame->term === 0 => "stale, this node is in term {$this->voterSetTermFloor}",
+            $vote !== null && $vote != $candidate => "already voted for '{$vote->nodeId}' this term",
+            default => null,
+        };
+    }
+
+    /**
+     * A master cut off from a working leader polls again on every timeout, so an unchanged
+     * answer to the same candidate is written once.
+     *
+     * @param PeerRequestVoteDTO $frame Poll or vote request
+     * @param string $refusal Why this master refuses
+     */
+    private function reportVoteRefusal(PeerRequestVoteDTO $frame, string $refusal): void
+    {
+        if ($frame->stage !== VoteStage::Poll) {
+            Logger::info("Consensus: refused the vote to node '{$frame->candidateId}' in term {$frame->term}: {$refusal}");
+        } elseif (($this->reportedPollRefusals[$frame->candidateId] ?? null) !== $refusal) {
+            $this->reportedPollRefusals[$frame->candidateId] = $refusal;
+            Logger::info("Consensus: node '{$frame->candidateId}' would get no vote in term {$frame->term}: {$refusal}");
+        }
+    }
+
+    /**
+     * Saves the vote and adopts its term, unless this very vote is on disk already.
+     *
+     * @param PeerRequestVoteDTO $frame Vote request this master has no reason to refuse
+     * @param VoterPair $candidate Live pair of the candidate in its own record
+     * @throws HilosException When the term or its observers cannot be updated
+     * @throws RandomException When a membership recipient's session end encounters an entropy refusal
+     */
+    private function saveVote(PeerRequestVoteDTO $frame, VoterPair $candidate): void
+    {
+        $state = $this->localVoterSet->state();
+        if ($frame->term === $this->currentTerm && $state->votedFor !== null) {
+            return;
+        }
+        $this->persistVoterSet($frame->term, $candidate, $state->record);
+        if (!$this->voterSetFailed && $frame->term > $this->currentTerm) {
+            $this->applySavedTerm($frame->term, "node '{$frame->candidateId}'");
         }
     }
 
@@ -907,6 +1239,7 @@ final class ClusterCoordinator implements Leadership, ConsensusInspection
         if ($this->voterSetFailed) {
             return;
         }
+        $this->observedAt = $now;
         $this->roleReady = false;
         $this->roleWork?->cancel();
         if ($this->deferElectionReset) {
@@ -926,6 +1259,7 @@ final class ClusterCoordinator implements Leadership, ConsensusInspection
             ConsensusRole::Leader => $this->tickLeader($now, $this->lastQuorum),
         };
         $this->roleTimer?->armAt($this->role === ConsensusRole::Leader ? $this->heartbeatDueAt : $this->electionDeadline);
+        $this->voterChangeWake?->__invoke();
     }
 
     /**
@@ -943,7 +1277,10 @@ final class ClusterCoordinator implements Leadership, ConsensusInspection
         $hasQuorum = $this->lastQuorum;
         $quorumRevision = $this->quorumRevision;
         $pendingWin = $this->votesReceived !== [];
-        $this->discardUnavailableVotes($online);
+        $this->votesReceived = self::usableGrants($this->votesReceived, $online);
+        if (!$hasQuorum) {
+            $this->attempt = null;
+        }
 
         $reason = match (true) {
             !$hasQuorum => 'quorum lost',
@@ -1013,11 +1350,15 @@ final class ClusterCoordinator implements Leadership, ConsensusInspection
         }
     }
 
-    /** @param array<string, true> Exact current pairs from the saved record */
-    private function discardUnavailableVotes(array $online): void
+    /**
+     * @param array<string, ?Closure(): bool> $grants Votes or poll consents collected by voter
+     * @param array<string, true> $online Exact current pairs from the saved record
+     * @return array<string, ?Closure(): bool> Those whose voter still holds the session that delivered them
+     */
+    private static function usableGrants(array $grants, array $online): array
     {
-        $this->votesReceived = array_filter(
-            array_intersect_key($this->votesReceived, $online),
+        return array_filter(
+            array_intersect_key($grants, $online),
             static fn (?Closure $current): bool => $current === null || $current(),
         );
     }
@@ -1030,8 +1371,15 @@ final class ClusterCoordinator implements Leadership, ConsensusInspection
             return false;
         }
         $online = $this->liveVoterIds();
-        $this->discardUnavailableVotes($online);
+        $this->votesReceived = self::usableGrants($this->votesReceived, $online);
         return isset($online[$this->config->selfNodeId]) && count($this->votesReceived) >= $quorum;
+    }
+
+    /** @return bool Whether a majority of the saved set, this node included, would vote for it in the next term */
+    private function hasPollMajority(): bool
+    {
+        $this->pollConsents = self::usableGrants($this->pollConsents, $this->liveVoterIds());
+        return count($this->pollConsents) >= $this->quorumSize();
     }
 
     /** @return array<string, true> Exact pairs eligible on the current direct routes, indexed by node ID */
@@ -1054,6 +1402,17 @@ final class ClusterCoordinator implements Leadership, ConsensusInspection
     {
         $this->roleReady = true;
         $this->roleWork?->markReady();
+    }
+
+    /**
+     * A waiting follower takes no role portion between the events that wake it, so with an event
+     * loop the last portion is no clock: only the process clock tells how long a leader is silent.
+     *
+     * @return float Process-clock seconds on the clock that drives the election timer
+     */
+    private function processNow(): float
+    {
+        return $this->eventLoop === null ? $this->observedAt : self::monotonicNow();
     }
 
     /** @return float Monotonic seconds for process-local consensus waits */
@@ -1109,10 +1468,12 @@ final class ClusterCoordinator implements Leadership, ConsensusInspection
     }
 
     /**
-     * Follower tick: start an election once the timer expires, but only with quorum and a vote.
+     * Follower tick: poll the voters once the timer expires, but only with quorum and a vote.
+     * The successor a leaving leader named skips the poll and campaigns.
      *
      * Without a quorum, or on a master without a vote, an expired deadline rolls to another
-     * randomized timeout, without changing the term. Quorum return keeps that original deadline.
+     * randomized timeout, without changing the term, and spends the naming of a successor.
+     * Quorum return keeps that original deadline.
      *
      * @param float $now Current process-clock seconds
      * @param bool $hasQuorum Whether the master set forms a quorum this tick
@@ -1124,17 +1485,26 @@ final class ClusterCoordinator implements Leadership, ConsensusInspection
         if (!$hasQuorum || !$this->hasVote()) {
             if ($now >= $this->electionDeadline) {
                 $this->electionDeadline = $now + $this->randomElectionTimeout();
+                if ($this->handoverNamed) {
+                    $this->handoverNamed = false;
+                    $this->pendingElectionReason = null;
+                }
             }
             return;
         }
 
-        if ($now >= $this->electionDeadline) {
-            $this->startElection($now, 'election timeout expired');
+        if ($now < $this->electionDeadline) {
+            return;
+        }
+        if ($this->handoverNamed) {
+            $this->startElection($now, VoteStage::Handover);
+        } else {
+            $this->startPoll($now, 'election timeout expired');
         }
     }
 
     /**
-     * Candidate tick: abandon the campaign on quorum loss, else retry on timeout.
+     * Candidate tick: abandon the campaign on quorum loss, else return to a poll on timeout.
      *
      * @param float $now Current process-clock seconds
      * @param bool $hasQuorum Whether the master set forms a quorum this tick
@@ -1149,18 +1519,19 @@ final class ClusterCoordinator implements Leadership, ConsensusInspection
         }
 
         if ($now >= $this->electionDeadline) {
-            $this->startElection($now, "no majority in term {$this->currentTerm}, retrying");
+            $this->startPoll($now, "no majority in term {$this->currentTerm}, retrying");
         }
     }
 
     /**
-     * Leader tick: step down on quorum loss, else heartbeat on the interval.
+     * Leader tick: step down on quorum loss, else heartbeat on the interval. Each heartbeat also asks
+     * again for the record that a majority has yet to save.
      *
      * @param float $now Current process-clock seconds
      * @param bool $hasQuorum Whether the master set forms a quorum this tick
      * @throws EventLoopException When a live restart caller deadline cannot be armed or canceled
      * @throws ClusterException When the local leadership claim cannot be published
-     * @throws RandomException When a membership recipient's session end encounters an entropy refusal
+     * @throws RandomException When a session end or the admission of a request encounters an entropy refusal
      */
     private function tickLeader(float $now, bool $hasQuorum): void
     {
@@ -1180,39 +1551,142 @@ final class ClusterCoordinator implements Leadership, ConsensusInspection
             }
             $this->heartbeatDueAt = $now + $this->config->heartbeatIntervalMs / TimeConstants::MS_PER_SECOND;
             ++$this->heartbeatsSent;
+            $this->askToSaveRecord();
         }
+    }
+
+    /**
+     * Asks every linked recipient that has neither saved the record nor an open request, until a
+     * majority has saved it. Catch-up by the membership topic brings the record to the others.
+     *
+     * @throws RandomException When the admission of a request or writer cleanup cannot obtain entropy
+     */
+    private function askToSaveRecord(): void
+    {
+        $confirmation = $this->confirmation;
+        foreach ($confirmation?->recipients ?? [] as $nodeId) {
+            // Sending can close a link, and its observers can end this leadership.
+            if (!$this->ownsVoterRecord($confirmation->record) || $confirmation->isAccepted()) {
+                return;
+            }
+            $fileId = $this->mesh->liveMasterFileId($nodeId);
+            if ($fileId === null || !$confirmation->owes($nodeId, $fileId)) {
+                continue;
+            }
+            $confirmation->noteAsked($nodeId);
+            $this->mesh->sendVoterRecord(
+                $nodeId,
+                $confirmation->record,
+                fn (PeerRequestOutcome $outcome) => $this->onVoterRecordOutcome($confirmation, $nodeId, $outcome),
+            );
+        }
+    }
+
+    /**
+     * Ends one request and counts the master if it has exactly this record on disk, in this term and in
+     * the file it is linked with now. Any other end leaves it to be asked again at the next heartbeat.
+     * A later term in the answer is adopted, even when the request outlived its leadership. A counted
+     * master cues the voter set control, which tells the caller of a change once a majority has saved it.
+     *
+     * @param VoterRecordConfirmation $confirmation Count the request belongs to, which may be over
+     * @param string $nodeId Master that was asked
+     * @param PeerRequestOutcome $outcome Its answer or the transport's verdict
+     * @throws HilosException When leadership, quorum or the voting fact cannot be published
+     * @throws RandomException When a membership recipient's session end encounters an entropy refusal
+     */
+    private function onVoterRecordOutcome(VoterRecordConfirmation $confirmation, string $nodeId, PeerRequestOutcome $outcome): void
+    {
+        $confirmation->noteEnded($nodeId);
+        $status = $outcome->reply;
+        if (!$status instanceof PeerVoterRecordStatusDTO) {
+            return;
+        }
+        if ($status->term > $this->voterSetTermFloor) {
+            $this->noteTermSeen($status->term, $nodeId);
+        } elseif ($status->confirms($confirmation->record) && $status->fileId === $this->mesh->liveMasterFileId($nodeId)) {
+            $confirmation->noteSaved($nodeId, $status->fileId);
+            $this->voterChangeWake?->__invoke();
+        }
+    }
+
+    /**
+     * Asks the voters of the saved record whether they would vote for this node in the next term.
+     *
+     * A poll changes no term, vote or file anywhere, and the node stays, or becomes again, a
+     * follower that waits another randomized timeout before it asks once more. Its own consent is
+     * counted first, so a set of one voter goes straight to the campaign and nothing is sent.
+     * A reason left by a path that forced the timer wins over the caller's own, and is spent here.
+     *
+     * @param float $now Current process-clock seconds
+     * @param string $reason Why this poll starts when no forcing path left a reason of its own
+     * @throws HilosException When publishing leadership or the election winner's duties fail
+     * @throws RandomException When a membership recipient's session end encounters an entropy refusal
+     */
+    private function startPoll(float $now, string $reason): void
+    {
+        if ($this->voterSetTermFloor === PHP_INT_MAX) {
+            $this->standDownAtLastTerm($now);
+            return;
+        }
+
+        $this->role = ConsensusRole::Follower;
+        $this->votesReceived = [];
+        $this->electionDeadline = $now + $this->randomElectionTimeout();
+        $this->pollReason = $this->pendingElectionReason ?? $reason;
+        $this->pendingElectionReason = null;
+        $this->pollConsents = [$this->config->selfNodeId => null];
+        if ($this->hasPollMajority()) {
+            $this->startElection($now, VoteStage::Election);
+            return;
+        }
+
+        $poll = new PeerRequestVoteDTO($this->voterSetTermFloor + 1, $this->config->selfNodeId, VoteStage::Poll, $this->voterRecord());
+        $this->attempt = $poll;
+        if (!$this->pollReported) {
+            $this->pollReported = true;
+            Logger::info("Consensus: asking the voters about term {$poll->term} before standing in it: {$this->pollReason}");
+        }
+        $this->mesh->broadcastToMasters($poll);
+    }
+
+    /**
+     * At the last representable term (PHP_INT_MAX), the node logs the refusal, sets its role to
+     * follower in that term, keeps any vote it granted in that term, and starts a fresh election
+     * timeout.
+     *
+     * @param float $now Current process-clock seconds
+     */
+    private function standDownAtLastTerm(float $now): void
+    {
+        Logger::error("Consensus: candidacy refused in term {$this->voterSetTermFloor}: no higher term exists");
+        $this->role = ConsensusRole::Follower;
+        $this->votesReceived = [];
+        $this->pendingElectionReason = null;
+        $this->electionDeadline = $now + $this->randomElectionTimeout();
+        $this->readinessWake?->__invoke();
     }
 
     /**
      * Opens a new election term: vote for self and solicit the master set.
      *
      * A single-master set (quorum of one) elects the node immediately from its own
-     * vote; otherwise it awaits replies. A reason left by a path that forced the
-     * timer wins over the caller's own, and is spent here. A master without a vote opens
-     * no term, whichever path asked for the election.
-     * At the last representable term (PHP_INT_MAX), the node logs the refusal,
-     * sets its role to follower in that term, keeps any vote it granted in that
-     * term, and starts a fresh election timeout.
+     * vote; otherwise it awaits replies. A handover takes the reason its naming left;
+     * an ordinary campaign, the reason of the poll that permitted it. A master without
+     * a vote opens no term, whichever path asked for the election.
      *
      * @param float $now Current process-clock seconds
-     * @param string $reason Why this election starts when no forcing path left a reason of its own
+     * @param VoteStage $stage Ordinary campaign, or the first one of a named successor
      * @throws HilosException When publishing leadership or the election winner's duties fail
      * @throws RandomException When a membership recipient's session end encounters an entropy refusal
      */
-    private function startElection(float $now, string $reason): void
+    private function startElection(float $now, VoteStage $stage): void
     {
         $self = $this->voterPair($this->config->selfNodeId);
         if ($self === null) {
             return;
         }
-
         if ($this->voterSetTermFloor === PHP_INT_MAX) {
-            Logger::error("Consensus: candidacy refused in term {$this->voterSetTermFloor}: no higher term exists");
-            $this->role = ConsensusRole::Follower;
-            $this->votesReceived = [];
-            $this->pendingElectionReason = null;
-            $this->electionDeadline = $now + $this->randomElectionTimeout();
-            $this->readinessWake?->__invoke();
+            $this->standDownAtLastTerm($now);
             return;
         }
 
@@ -1225,8 +1699,10 @@ final class ClusterCoordinator implements Leadership, ConsensusInspection
         $this->currentTerm = $campaignTerm;
         $this->voterSetTermFloor = $campaignTerm;
         $this->voterElectionsObserved = true;
-        $reason = $this->pendingElectionReason ?? $reason;
+        $reason = $stage === VoteStage::Handover ? $this->pendingElectionReason : $this->pollReason;
         $this->pendingElectionReason = null;
+        $this->pollReported = false;
+        $this->handoverNamed = false;
         $this->role = ConsensusRole::Candidate;
         $this->votesReceived = [$this->config->selfNodeId => null];
         $this->currentLeaderId = null;
@@ -1245,7 +1721,8 @@ final class ClusterCoordinator implements Leadership, ConsensusInspection
         if ($this->role !== ConsensusRole::Candidate || $this->currentTerm !== $campaignTerm || !$this->hasQuorum()) {
             return;
         }
-        $this->mesh->broadcastToMasters(new PeerRequestVoteDTO($campaignTerm, $this->config->selfNodeId));
+        $this->attempt = new PeerRequestVoteDTO($campaignTerm, $this->config->selfNodeId, $stage, $this->voterRecord());
+        $this->mesh->broadcastToMasters($this->attempt);
 
         if ($this->currentTerm === $campaignTerm) {
             $this->becomeLeader();
@@ -1253,7 +1730,9 @@ final class ClusterCoordinator implements Leadership, ConsensusInspection
     }
 
     /**
-     * Promotes this node to leader and schedules an immediate heartbeat.
+     * Saves the record of this node in the won term, with the same number, voters and change, then
+     * promotes the node to leader and schedules an immediate heartbeat. The rewrite settles a change the
+     * former leader left unfinished, and the count of the masters that saved it starts with this node.
      *
      * @throws HilosException When publishing leadership or the election winner's duties fail
      * @throws RandomException When a membership recipient's session end encounters an entropy refusal
@@ -1265,11 +1744,11 @@ final class ClusterCoordinator implements Leadership, ConsensusInspection
         }
         $wonTerm = $this->currentTerm;
         $state = $this->localVoterSet->state();
-        if ($state->record->term === 0) {
+        if ($state->record->term !== $wonTerm) {
             try {
                 $record = new VoterSetRecord($wonTerm, $state->record->number, $state->record->voters, $state->record->changeId);
             } catch (InvalidArgumentException $failure) {
-                throw new LogicException('Could not author the first voter record in the winning term', previous: $failure);
+                throw new LogicException('Could not author the voter record in the winning term', previous: $failure);
             }
             $this->persistVoterSet($wonTerm, $state->votedFor, $record);
             if ($this->voterSetFailed) {
@@ -1287,6 +1766,9 @@ final class ClusterCoordinator implements Leadership, ConsensusInspection
         $this->pendingLeadershipLossTerm = null;
         $this->role = ConsensusRole::Leader;
         $this->currentLeaderId = $this->config->selfNodeId;
+        $record = $this->voterRecord();
+        $this->confirmation = new VoterRecordConfirmation($record, array_column($record->voters, 'nodeId'));
+        $this->confirmation->noteSaved($this->config->selfNodeId, $this->localVoterSet->fileId);
         $this->heartbeatDueAt = 0.0;
         $this->markRoleReady();
         $winningVotes = null;
@@ -1457,6 +1939,8 @@ final class ClusterCoordinator implements Leadership, ConsensusInspection
         }
         $this->role = ConsensusRole::Follower;
         $this->votesReceived = [];
+        $this->confirmation = null;
+        $this->handoverNamed = false;
         $this->currentLeaderId = null;
         $this->unreachableLeaderId = null;
         $this->webSocketOpenLeaderId = null;

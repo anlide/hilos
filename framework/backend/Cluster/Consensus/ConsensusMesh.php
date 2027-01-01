@@ -4,8 +4,11 @@ declare(strict_types=1);
 
 namespace Hilos\Cluster\Consensus;
 
+use Closure;
 use Hilos\Cluster\Exception\ClusterException;
 use Hilos\Cluster\Peer\DTO\PeerDTO;
+use Hilos\Cluster\Peer\DTO\PeerVoterRecordStatusDTO;
+use Hilos\Cluster\Peer\Request\PeerRequestOutcome;
 use Random\RandomException;
 
 /**
@@ -26,7 +29,7 @@ interface ConsensusMesh
     public function liveMasterFileId(string $nodeId): ?string;
 
     /**
-     * Announces the first positive voter record after it reaches disk.
+     * Announces this master's voting fact after the term or the record behind it reaches disk.
      *
      * @throws ClusterException When the voting fact cannot be published
      * @throws RandomException When a membership recipient's session end encounters an entropy refusal
@@ -59,4 +62,16 @@ interface ConsensusMesh
      * @throws RandomException When peer admission or writer cleanup cannot obtain entropy
      */
     public function sendToMaster(string $nodeId, PeerDTO $frame): void;
+
+    /**
+     * Asks one master to save the record this leader wrote in its term. A done outcome carries what
+     * the master has on disk as a {@see PeerVoterRecordStatusDTO}. The request is withdrawn before it
+     * is sent once this node no longer leads with that record.
+     *
+     * @param string $nodeId Target master node id, a voter of the record or not
+     * @param VoterSetRecord $record Record to save
+     * @param Closure(PeerRequestOutcome): void $onOutcome Told once, never inside this call, and not at all by a node that prepares to stop
+     * @throws RandomException When peer request admission or writer cleanup cannot obtain entropy
+     */
+    public function sendVoterRecord(string $nodeId, VoterSetRecord $record, Closure $onOutcome): void;
 }
