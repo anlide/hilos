@@ -80,6 +80,7 @@
   "src/language/languageMenu.ts",
   "src/language/languageWindow.ts",
   "src/language/localeFormats.ts",
+  "src/language/pageTranslations.ts",
   "src/language/tabLanguageState.ts",
   "src/language/translatedText.ts",
   "src/layout.ts",

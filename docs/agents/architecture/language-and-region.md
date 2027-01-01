@@ -517,10 +517,13 @@ record for the browser. Without a translation all of it but `key`, `params` and
 
 Both sides show a record alike, through its own methods in PHP and through
 [`translatedText.ts`](../../../framework/frontend/core/src/language/translatedText.ts)
-in the browser, where no page calls it yet. Pass values as ready text and the
-count apart: `1 234` is shown, 1234 picks the form. Names that differ from
-`params`, a counted phrase without a count and a simple string with one are
-refused, translated or not.
+in the browser, where
+[`pageTranslations.ts`](../../../framework/frontend/core/src/language/pageTranslations.ts)
+(`pageTranslations(scopes)`, exported from `@hilos/core/base`) now calls it
+while concrete screens have not connected it yet (first screen in HIL-3001).
+Pass values as ready text and the count apart: `1 234` is shown, 1234 picks the
+form. Names that differ from `params`, a counted phrase without a count and a
+simple string with one are refused, translated or not.
 
 ### From Users To Profile
 
@@ -579,8 +582,31 @@ explicitly empty lead is carried as an empty string.
   `pageTranslations`. Apply the reader's visibility rules **before**
   substituting values into a template so a hidden name cannot reappear in a
   sentence.
-- Acquire and release translations with the page scope
-  (not in the code yet — HIL-2997).
+- Read and release page translations with the page scope in the client core
+  through `pageTranslations(scopes)`
+  ([`pageTranslations.ts`](../../../framework/frontend/core/src/language/pageTranslations.ts),
+  exported from `@hilos/core/base`), which tracks
+  `scopes.pageDataSignal('pageTranslations')` via a lazy `computedSignal`. It
+  validates the payload structure (`translatedStringSchema`,
+  `translatedNounSchema`), canonical tag and required plural forms via
+  `integerFormsFor`, and key uniqueness within each list; an absent or
+  unreadable bundle returns `undefined` without mixing in the previous set, a
+  partial `page_response` omitting the key keeps the current bundle, and
+  explicit `null` clears it. Together with the page scope managed by
+  [`bindPageScope.ts`](../../../framework/frontend/core/src/subscription/bindPageScope.ts),
+  `PageSubscription`, and `ScopeManager`, the bundle is released when leaving
+  the page, on repeat `subscribe` (including to the same key), on
+  `awaitPageAnswer`, on subscription refusal, and on `unsubscribe`. Navigation
+  (`pageIdentity` and `dashboardSections` in
+  [`hilosPageIdentity.ts`](../../../framework/frontend/core/src/routing/hilosPageIdentity.ts))
+  and live-name binding
+  ([`hilosPageInstanceName.ts`](../../../framework/frontend/core/src/routing/hilosPageInstanceName.ts)
+  and [`profileHead.ts`](../../../framework/frontend/core/src/profile/profileHead.ts))
+  read the already-translated captions from the same response, preserving
+  `page` keys, arrival order, and translated `pageTabs` labels without renaming
+  tabs by the live instance name; concrete screens have not connected
+  `pageTranslations(scopes)` yet (first screen in HIL-3001).
+
 In an I18N project, guests and signed-in tabs can join the public group
 [`hilos_strings:<key>`](../signals/subscriptions.md#group-subscription)
 independently of a page. The entire case-sensitive suffix must name a group in
@@ -621,8 +647,10 @@ reader's permitted Profile data supplies the live name `Анна`. For the share
 sign-out string, the sole candidate is the complete framework `ru` entry
 `Выйти`.
 
-- Leaving Users releases its set, including the session word
-  (not in the code yet — HIL-2997).
+- Leaving Users drops its page scope and releases its `pageTranslations` set
+  (including the `session` word) through `bindPageScope` / `ScopeManager`, so
+  `pageTranslations(scopes)` returns `undefined` until Profile's answer
+  arrives (concrete screens are not connected yet — HIL-3001).
 - Profile's first `page_response` brings its own
   `payload.data.pageTranslations` (`{strings, nouns}`) with the Profile data
   whenever the Profile catalog entry declares strings or words of its own (or

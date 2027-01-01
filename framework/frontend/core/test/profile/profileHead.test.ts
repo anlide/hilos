@@ -1,6 +1,8 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { pageTranslations } from '../../src/language/pageTranslations.js'
 import { pageIdentity } from '../../src/routing/hilosPageIdentity.js'
 import { bindPageInstanceName } from '../../src/routing/hilosPageInstanceName.js'
+import { resolvePageTitle } from '../../src/routing/pageTitle.js'
 import { type ActionLifecycle } from '../../src/connection/actionLifecycle.js'
 import { type HilosConnection } from '../../src/connection/HilosConnection.js'
 import { createHilosProfileHeadStore } from '../../src/profile/profileHead.js'
@@ -265,12 +267,38 @@ describe('profile head store', () => {
   it('binds a supplied live name for the shared head and title without renaming tabs', () => {
     const name = createSignal('Project name')
     const { scopes, store, connection } = setup(name)
+    const texts = pageTranslations(scopes)
     const page = scopes.openPage(HilosPages.PROFILE)
     ingest(page, answer())
+    ingest(page, {
+      data: {
+        pageTranslations: {
+          strings: [
+            {
+              key: 'greeting',
+              tag: 'en',
+              params: [],
+              number: null,
+              text: 'Hello',
+            },
+          ],
+          nouns: [
+            {
+              key: 'device',
+              tag: 'en',
+              title: 'Devices',
+              forms: { one: 'device', other: 'devices' },
+            },
+          ],
+        },
+      },
+    })
     const sharedIdentity = pageIdentity(scopes)
     store.start()
     expect(store.name).toBe(name)
     expect(sharedIdentity.get()?.pageHeadOwner?.label).toBe('Project name')
+    expect(texts.string('greeting')).toBe('Hello')
+    expect(texts.nounHeading('device')).toBe('Devices')
     name.set('Renamed')
     expect(store.identity.get()?.pageHeadOwner?.label).toBe('Renamed')
     expect(sharedIdentity.get()?.breadcrumb).toEqual([
@@ -286,10 +314,194 @@ describe('profile head store', () => {
     expect(store.photo.get()).toBe('/new.jpg')
     ingest(page, { data: { profilePhoto: false } })
     expect(store.photoEnabled.get()).toBe(false)
+
+    const translatedTabs = [
+      { page: HilosPages.PROFILE, label: 'Обзор' },
+      { page: HilosPages.PROFILE_SIGN_IN, label: 'Способы входа' },
+      { page: HilosPages.PROFILE_SECURITY, label: 'Безопасность' },
+      { page: HilosPages.PROFILE_AGREEMENTS, label: 'Соглашения' },
+      {
+        page: HilosPages.PROFILE_AGREEMENTS_HISTORY,
+        label: 'История редакций',
+      },
+      { page: 'project_profile_example', label: 'Профиль' },
+    ]
+    const translatedBreadcrumb = [
+      { page: 'project_profile_section', label: 'Профиль' },
+      { page: HilosPages.PROFILE, label: 'Профиль' },
+    ]
+    ingest(page, {
+      data: {
+        pageLabel: 'Текущий раздел',
+        pageLead: 'Описание раздела',
+        pageHeadOwner: {
+          page: HilosPages.PROFILE,
+          label: 'Профиль',
+          lead: 'Ваш аккаунт',
+          icon: 'bi-person',
+        },
+        pageBreadcrumb: translatedBreadcrumb,
+        pageTabs: translatedTabs,
+        pageTranslations: {
+          strings: [
+            {
+              key: 'greeting',
+              tag: 'ru',
+              params: [],
+              number: null,
+              text: 'Здравствуйте',
+            },
+          ],
+          nouns: [
+            {
+              key: 'device',
+              tag: 'ru',
+              title: 'Устройства',
+              forms: {
+                one: 'устройство',
+                few: 'устройства',
+                many: 'устройств',
+              },
+            },
+          ],
+        },
+      },
+    })
+    expect(store.identity.get()).toEqual({
+      label: 'Текущий раздел',
+      lead: 'Описание раздела',
+      pageHeadOwner: {
+        page: HilosPages.PROFILE,
+        label: 'Renamed',
+        lead: 'Ваш аккаунт',
+        icon: null,
+      },
+      breadcrumb: [
+        { page: 'project_profile_section', label: 'Профиль' },
+        { page: HilosPages.PROFILE, label: 'Renamed' },
+      ],
+      pageTabs: translatedTabs,
+      children: [],
+    })
+    expect(sharedIdentity.get()?.breadcrumb).toEqual([
+      { page: 'project_profile_section', label: 'Профиль' },
+      { page: HilosPages.PROFILE, label: 'Renamed' },
+    ])
+    expect(
+      resolvePageTitle(
+        HilosPages.PROFILE,
+        {},
+        'Hilos',
+        sharedIdentity.get()?.label,
+        true,
+        sharedIdentity.get()?.pageHeadOwner?.label,
+      ),
+    ).toBe('Renamed · Hilos')
+    expect(texts.string('greeting')).toBe('Здравствуйте')
+    expect(texts.nounHeading('device')).toBe('Устройства')
+    expect(texts.nounForCount('device', 2)).toBe('устройства')
+
+    name.set('Анна')
+    expect(store.identity.get()?.pageHeadOwner?.label).toBe('Анна')
+    expect(sharedIdentity.get()?.breadcrumb).toEqual([
+      { page: 'project_profile_section', label: 'Профиль' },
+      { page: HilosPages.PROFILE, label: 'Анна' },
+    ])
+    expect(store.identity.get()?.pageTabs).toEqual(translatedTabs)
+    expect(
+      resolvePageTitle(
+        HilosPages.PROFILE,
+        {},
+        'Hilos',
+        sharedIdentity.get()?.label,
+        true,
+        sharedIdentity.get()?.pageHeadOwner?.label,
+      ),
+    ).toBe('Анна · Hilos')
+
+    connection.emit(SIGNAL_SECOND_FACTOR_STATE, { ...security, enabled: false })
+    expect(store.identity.get()?.pageTabs).toEqual([
+      translatedTabs[0],
+      translatedTabs[1],
+      translatedTabs[3],
+      translatedTabs[4],
+      translatedTabs[5],
+    ])
+    connection.emit(SIGNAL_SECOND_FACTOR_STATE, security)
+    expect(store.identity.get()?.pageTabs).toEqual(translatedTabs)
+
+    // When the server omits the owner crumb (empty breadcrumb caption), live naming does not synthesize one.
+    ingest(page, {
+      data: {
+        pageBreadcrumb: [{ page: 'project_profile_section', label: 'Профиль' }],
+      },
+    })
+    expect(sharedIdentity.get()?.breadcrumb).toEqual([
+      { page: 'project_profile_section', label: 'Профиль' },
+    ])
+    expect(store.identity.get()?.breadcrumb).toEqual([
+      { page: 'project_profile_section', label: 'Профиль' },
+    ])
+    expect(store.identity.get()?.pageHeadOwner?.label).toBe('Анна')
+
+    ingest(page, { data: { pageBreadcrumb: translatedBreadcrumb } })
     name.set('')
     expect(store.identity.get()?.pageHeadOwner?.label).toBe('')
+    expect(sharedIdentity.get()?.breadcrumb).toEqual([
+      { page: 'project_profile_section', label: 'Профиль' },
+      { page: HilosPages.PROFILE, label: '' },
+    ])
+    expect(store.identity.get()?.pageTabs).toEqual(translatedTabs)
+
     store.dispose()
-    expect(sharedIdentity.get()?.pageHeadOwner?.label).toBe('Profile')
+    expect(sharedIdentity.get()?.pageHeadOwner).toEqual({
+      page: HilosPages.PROFILE,
+      label: 'Профиль',
+      lead: 'Ваш аккаунт',
+      icon: null,
+    })
+    expect(sharedIdentity.get()?.breadcrumb).toEqual(translatedBreadcrumb)
+    expect(sharedIdentity.get()?.label).toBe('Текущий раздел')
+    expect(sharedIdentity.get()?.lead).toBe('Описание раздела')
+    expect(sharedIdentity.get()?.pageTabs).toEqual(translatedTabs)
+    expect(
+      resolvePageTitle(
+        HilosPages.PROFILE,
+        {},
+        'Hilos',
+        sharedIdentity.get()?.label,
+        true,
+        sharedIdentity.get()?.pageHeadOwner?.label,
+      ),
+    ).toBe('Профиль · Hilos')
+    expect(
+      resolvePageTitle(
+        HilosPages.PROFILE,
+        {},
+        'Hilos',
+        sharedIdentity.get()?.label,
+        true,
+        undefined,
+      ),
+    ).toBe('Текущий раздел · Hilos')
+    expect(texts.string('greeting')).toBe('Здравствуйте')
+
+    const optionalName = createSignal<string | undefined>('Временное имя')
+    const stopOptional = bindPageInstanceName(
+      scopes,
+      HilosPages.PROFILE,
+      optionalName,
+    )
+    cleanups.push(stopOptional)
+    expect(sharedIdentity.get()?.pageHeadOwner?.label).toBe('Временное имя')
+    expect(sharedIdentity.get()?.breadcrumb).toEqual([
+      { page: 'project_profile_section', label: 'Профиль' },
+      { page: HilosPages.PROFILE, label: 'Временное имя' },
+    ])
+    optionalName.set(undefined)
+    expect(sharedIdentity.get()?.pageHeadOwner?.label).toBe('Профиль')
+    expect(sharedIdentity.get()?.breadcrumb).toEqual(translatedBreadcrumb)
+    stopOptional()
   })
 
   it('reclaims its live name and caller cleanup without restarting second-factor listeners', () => {

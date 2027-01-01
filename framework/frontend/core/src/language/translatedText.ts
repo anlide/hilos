@@ -2,9 +2,6 @@
 // what the page shows of it. The records and the refusals are those of PHP
 // TranslatedNoun and TranslatedString, so one record gives one answer on both
 // sides (docs/agents/architecture/language-and-region.md).
-//
-// SCAFFOLD: no browser caller yet; the tab receives the records and shows them
-// first in HIL-2997.
 import { z } from 'zod'
 import { selectIntegerForm } from './integerForms.js'
 

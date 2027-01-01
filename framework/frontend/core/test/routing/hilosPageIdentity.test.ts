@@ -1,12 +1,19 @@
 import { describe, expect, it } from 'vitest'
 
+import { pageTranslations } from '../../src/language/pageTranslations.js'
 import {
   dashboardSections,
   pageIdentity,
 } from '../../src/routing/hilosPageIdentity.js'
-import { ScopeManager } from '../../src/state/ScopeManager.js'
 import { bindPageInstanceName } from '../../src/routing/hilosPageInstanceName.js'
-import { computedSignal, createSignal } from '../../src/state/signal.js'
+import { HilosPages } from '../../src/routing/hilosPages.js'
+import { ingest } from '../../src/state/normalizer.js'
+import { ScopeManager } from '../../src/state/ScopeManager.js'
+import {
+  computedSignal,
+  createSignal,
+  subscribeSignal,
+} from '../../src/state/signal.js'
 
 describe('pageIdentity', () => {
   it('reads nothing before a page is subscribed', () => {
@@ -487,5 +494,294 @@ describe('dashboardSections', () => {
       null,
       null,
     ])
+  })
+
+  it('updates translated child cards, dashboard sections and page translations in place on a repeat answer', () => {
+    const scopes = new ScopeManager()
+    const scope = scopes.openPage(HilosPages.DASHBOARD)
+    const identity = pageIdentity(scopes)
+    const sections = dashboardSections(scopes)
+    const texts = pageTranslations(scopes)
+    const hint = computedSignal(() => texts.string('dashboard_hint'))
+    const seenSectionTitles: Array<readonly string[] | undefined> = []
+    const seenHints: Array<string | undefined> = []
+    const stopSections = subscribeSignal(sections, (value) => {
+      seenSectionTitles.push(value?.map((section) => section.title))
+    })
+    const stopHint = subscribeSignal(hint, (value) => {
+      seenHints.push(value)
+    })
+
+    try {
+      ingest(scope, {
+        data: {
+          pageLabel: 'Hilos',
+          pageLead: 'Administration overview.',
+          pageBreadcrumb: [{ page: HilosPages.DASHBOARD, label: 'Hilos' }],
+          pageChildren: [
+            {
+              page: HilosPages.USERS,
+              label: 'Users',
+              lead: 'Who is who.',
+              icon: 'bi-people',
+            },
+            {
+              page: HilosPages.LOGS,
+              label: 'Logs',
+              lead: 'Rotation stats and workers.',
+              icon: 'bi-journal-text',
+            },
+          ],
+          dashboardSections: [
+            {
+              title: 'Access & identity',
+              description: 'Users and the roles that grant them access.',
+              items: [
+                {
+                  page: HilosPages.USERS,
+                  label: 'Users',
+                  lead: 'Who is who.',
+                  icon: 'bi-people',
+                },
+                {
+                  page: HilosPages.ROLES,
+                  label: 'Roles',
+                  lead: 'Access groups.',
+                  icon: 'bi-person-badge',
+                },
+              ],
+            },
+            {
+              title: 'Chat administration',
+              description: 'What this product adds to the panel.',
+              items: [
+                {
+                  page: 'admin_users',
+                  label: 'Users',
+                  lead: 'Chat users.',
+                  icon: 'bi-people',
+                },
+              ],
+            },
+          ],
+          pageTranslations: {
+            strings: [
+              {
+                key: 'dashboard_hint',
+                tag: 'en',
+                params: [],
+                number: null,
+                text: 'Pick a section',
+              },
+            ],
+            nouns: [
+              {
+                key: 'section',
+                tag: 'en',
+                title: 'Sections',
+                forms: { one: 'section', other: 'sections' },
+              },
+            ],
+          },
+        },
+      })
+
+      expect(identity.get()).toStrictEqual({
+        label: 'Hilos',
+        lead: 'Administration overview.',
+        breadcrumb: [{ page: HilosPages.DASHBOARD, label: 'Hilos' }],
+        children: [
+          {
+            page: HilosPages.USERS,
+            label: 'Users',
+            lead: 'Who is who.',
+            icon: null,
+          },
+          {
+            page: HilosPages.LOGS,
+            label: 'Logs',
+            lead: 'Rotation stats and workers.',
+            icon: null,
+          },
+        ],
+      })
+      expect(sections.get()).toStrictEqual([
+        {
+          title: 'Access & identity',
+          description: 'Users and the roles that grant them access.',
+          items: [
+            {
+              page: HilosPages.USERS,
+              label: 'Users',
+              lead: 'Who is who.',
+              icon: null,
+            },
+            {
+              page: HilosPages.ROLES,
+              label: 'Roles',
+              lead: 'Access groups.',
+              icon: null,
+            },
+          ],
+        },
+        {
+          title: 'Chat administration',
+          description: 'What this product adds to the panel.',
+          items: [
+            {
+              page: 'admin_users',
+              label: 'Users',
+              lead: 'Chat users.',
+              icon: null,
+            },
+          ],
+        },
+      ])
+      expect(texts.string('dashboard_hint')).toBe('Pick a section')
+      expect(texts.nounHeading('section')).toBe('Sections')
+      expect(texts.nounForCount('section', 2)).toBe('sections')
+
+      ingest(scope, {
+        data: {
+          pageLabel: 'Панель управления',
+          pageLead: 'Обзор администрирования.',
+          pageBreadcrumb: [{ page: HilosPages.DASHBOARD, label: 'Панель' }],
+          pageChildren: [
+            {
+              page: HilosPages.USERS,
+              label: 'Пользователи',
+              lead: 'Учётные записи и доступ.',
+              icon: 'bi-people',
+            },
+            {
+              page: HilosPages.LOGS,
+              label: 'Журналы',
+              lead: 'Ротация и рабочие процессы.',
+              icon: 'bi-journal-text',
+            },
+          ],
+          dashboardSections: [
+            {
+              title: 'Доступ и учётные записи',
+              description: 'Пользователи и роли, дающие доступ.',
+              items: [
+                {
+                  page: HilosPages.USERS,
+                  label: 'Пользователи',
+                  lead: 'Учётные записи и доступ.',
+                  icon: 'bi-people',
+                },
+                {
+                  page: HilosPages.ROLES,
+                  label: 'Роли',
+                  lead: 'Группы прав.',
+                  icon: 'bi-person-badge',
+                },
+              ],
+            },
+            {
+              title: 'Администрирование чата',
+              description: 'Разделы этого продукта в панели.',
+              items: [
+                {
+                  page: 'admin_users',
+                  label: 'Пользователи',
+                  lead: 'Пользователи чата.',
+                  icon: 'bi-people',
+                },
+              ],
+            },
+          ],
+          pageTranslations: {
+            strings: [
+              {
+                key: 'dashboard_hint',
+                tag: 'ru',
+                params: [],
+                number: null,
+                text: 'Выберите раздел',
+              },
+            ],
+            nouns: [
+              {
+                key: 'section',
+                tag: 'ru',
+                title: 'Разделы',
+                forms: {
+                  one: 'раздел',
+                  few: 'раздела',
+                  many: 'разделов',
+                },
+              },
+            ],
+          },
+        },
+      })
+
+      expect(scopes.page()).toBe(scope)
+      expect(identity.get()).toStrictEqual({
+        label: 'Панель управления',
+        lead: 'Обзор администрирования.',
+        breadcrumb: [{ page: HilosPages.DASHBOARD, label: 'Панель' }],
+        children: [
+          {
+            page: HilosPages.USERS,
+            label: 'Пользователи',
+            lead: 'Учётные записи и доступ.',
+            icon: null,
+          },
+          {
+            page: HilosPages.LOGS,
+            label: 'Журналы',
+            lead: 'Ротация и рабочие процессы.',
+            icon: null,
+          },
+        ],
+      })
+      expect(sections.get()).toStrictEqual([
+        {
+          title: 'Доступ и учётные записи',
+          description: 'Пользователи и роли, дающие доступ.',
+          items: [
+            {
+              page: HilosPages.USERS,
+              label: 'Пользователи',
+              lead: 'Учётные записи и доступ.',
+              icon: null,
+            },
+            {
+              page: HilosPages.ROLES,
+              label: 'Роли',
+              lead: 'Группы прав.',
+              icon: null,
+            },
+          ],
+        },
+        {
+          title: 'Администрирование чата',
+          description: 'Разделы этого продукта в панели.',
+          items: [
+            {
+              page: 'admin_users',
+              label: 'Пользователи',
+              lead: 'Пользователи чата.',
+              icon: null,
+            },
+          ],
+        },
+      ])
+      expect(texts.string('dashboard_hint')).toBe('Выберите раздел')
+      expect(texts.nounHeading('section')).toBe('Разделы')
+      expect(texts.nounSingle('section')).toBe('раздел')
+      expect(texts.nounForCount('section', 2)).toBe('раздела')
+      expect(seenSectionTitles).toEqual([
+        ['Access & identity', 'Chat administration'],
+        ['Доступ и учётные записи', 'Администрирование чата'],
+      ])
+      expect(seenHints).toEqual(['Pick a section', 'Выберите раздел'])
+    } finally {
+      stopHint()
+      stopSections()
+    }
   })
 })

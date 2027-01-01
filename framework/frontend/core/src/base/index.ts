@@ -458,6 +458,10 @@ export {
   type HilosTranslatedString,
 } from '../language/translatedText.js'
 export {
+  pageTranslations,
+  type HilosPageTranslations,
+} from '../language/pageTranslations.js'
+export {
   formatHilosLanguageLabel,
   hilosLanguageMenu,
   LANGUAGE_MENU_COPY,

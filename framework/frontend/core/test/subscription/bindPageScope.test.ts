@@ -10,12 +10,21 @@ import {
   pageSubscriptionFor,
 } from '../../src/subscription/bindPageScope.js'
 import { ScopeManager } from '../../src/state/ScopeManager.js'
+import { pageTranslations } from '../../src/language/pageTranslations.js'
 import {
   SIGNAL_TYPE_PAGE_MOVED,
   SIGNAL_TYPE_PAGE_RESPONSE,
+  SIGNAL_TYPE_PAGE_SUBSCRIBE,
   SIGNAL_TYPE_PAGE_SUBSCRIPTION_ERROR,
+  SIGNAL_TYPE_PAGE_UNSUBSCRIBE,
 } from '../../src/protocol/constants.js'
+import { PAGE_ERROR_NOT_FOUND } from '../../src/protocol/pageError.js'
 import { parseSignal } from '../../src/protocol/parseSignal.js'
+import {
+  pageIdentity,
+  type HilosPageCrumb,
+} from '../../src/routing/hilosPageIdentity.js'
+import { HilosPages } from '../../src/routing/hilosPages.js'
 import {
   HilosConnection,
   type ConnectionState,
@@ -85,11 +94,19 @@ function fakeConnection() {
       httpCode: number,
       errorCode: string,
       message: string,
+      pageBreadcrumb?: readonly HilosPageCrumb[],
     ): void {
       const signal = {
         kind: 'project',
         type: SIGNAL_TYPE_PAGE_SUBSCRIPTION_ERROR,
-        data: { page, httpCode, errorCode, title: 'Server title', message },
+        data: {
+          page,
+          httpCode,
+          errorCode,
+          title: 'Server title',
+          message,
+          ...(pageBreadcrumb === undefined ? {} : { pageBreadcrumb }),
+        },
         envelope: {},
       } as unknown as ProjectSignal
       for (const listener of projectListeners) {
@@ -403,6 +420,490 @@ describe('bindPageScope', () => {
       { type: string; id: number } | undefined
     expect(ref?.type).toBe('user')
     expect(ref?.id).toBe(7)
+  })
+
+  it('delivers data, navigation and pageTranslations together on first ready, replaces without merging, and isolates navigation across list, profile and an untranslated neighbor', () => {
+    const connection = fakeConnection()
+    const scopes = new ScopeManager()
+    const texts = pageTranslations(scopes)
+    const identity = pageIdentity(scopes)
+    const pages = bindPageScope(
+      connection as unknown as HilosConnection,
+      scopes,
+    )
+    pages.releaseOnSession()
+
+    const firstReady: Array<{
+      totalUsers: unknown
+      label: string | undefined
+      breadcrumb: readonly HilosPageCrumb[] | undefined
+      searchPlaceholder: string | undefined
+      activeSummary: string | undefined
+      sessionsHeading: string | undefined
+      sessionsForTwo: string | undefined
+    }> = []
+    const stopLoading = subscribeSignal(pages.pageLoading, (loading) => {
+      if (!loading) {
+        const currentIdentity = identity.get()
+        firstReady.push({
+          totalUsers: scopes.page()?.data.signal('totalUsers').get(),
+          label: currentIdentity?.label,
+          breadcrumb: currentIdentity?.breadcrumb,
+          searchPlaceholder: texts.string('search_placeholder'),
+          activeSummary: texts.string('active_summary', { count: '2' }, 2),
+          sessionsHeading: texts.nounHeading('session'),
+          sessionsForTwo: texts.nounForCount('session', 2),
+        })
+      }
+    })
+
+    try {
+      expect(texts.string('search_placeholder')).toBeUndefined()
+      expect(texts.nounHeading('session')).toBeUndefined()
+      expect(identity.get()).toBeUndefined()
+
+      pages.subscribe(HilosPages.USERS)
+      expect(pages.pageLoading.get()).toBe(true)
+      expect(connection.sent).toEqual([
+        {
+          type: SIGNAL_TYPE_PAGE_SUBSCRIBE,
+          page: HilosPages.USERS,
+          params: {},
+        },
+      ])
+
+      connection.emitPageResponse(HilosPages.USERS, {
+        data: {
+          totalUsers: 42,
+          pageLabel: 'Пользователи системы',
+          pageLead: 'Учётные записи и доступ',
+          pageBreadcrumb: [
+            { page: HilosPages.DASHBOARD, label: 'Панель' },
+            { page: HilosPages.USERS, label: 'Люди' },
+          ],
+          pageTranslations: {
+            strings: [
+              {
+                key: 'search_placeholder',
+                tag: 'ru',
+                params: [],
+                number: null,
+                text: 'Поиск по людям',
+              },
+              {
+                key: 'active_summary',
+                tag: 'ru',
+                params: ['count'],
+                number: 'count',
+                text: {
+                  one: '[[:count]] человек',
+                  few: '[[:count]] человека',
+                  many: '[[:count]] человек',
+                },
+              },
+            ],
+            nouns: [
+              {
+                key: 'session',
+                tag: 'ru',
+                title: 'Сессии',
+                forms: { one: 'сессия', few: 'сессии', many: 'сессий' },
+              },
+            ],
+          },
+        },
+      })
+      stopLoading()
+
+      expect(pages.pageLoading.get()).toBe(false)
+      expect(firstReady).toEqual([
+        {
+          totalUsers: 42,
+          label: 'Пользователи системы',
+          breadcrumb: [
+            { page: HilosPages.DASHBOARD, label: 'Панель' },
+            { page: HilosPages.USERS, label: 'Люди' },
+          ],
+          searchPlaceholder: 'Поиск по людям',
+          activeSummary: '2 человека',
+          sessionsHeading: 'Сессии',
+          sessionsForTwo: 'сессии',
+        },
+      ])
+      expect(scopes.page()?.data.signal('totalUsers').get()).toBe(42)
+      expect(identity.get()?.label).toBe('Пользователи системы')
+      expect(identity.get()?.breadcrumb).toEqual([
+        { page: HilosPages.DASHBOARD, label: 'Панель' },
+        { page: HilosPages.USERS, label: 'Люди' },
+      ])
+      expect(texts.string('search_placeholder')).toBe('Поиск по людям')
+      expect(texts.string('active_summary', { count: '2' }, 2)).toBe(
+        '2 человека',
+      )
+      expect(texts.nounHeading('session')).toBe('Сессии')
+      expect(texts.nounSingle('session')).toBe('сессия')
+      expect(texts.nounForCount('session', 2)).toBe('сессии')
+
+      // Replacing the whole bundle drops prior string and noun keys with no merge.
+      connection.emitPageResponse(HilosPages.USERS, {
+        data: {
+          pageTranslations: {
+            strings: [
+              {
+                key: 'empty_state',
+                tag: 'en',
+                params: [],
+                number: null,
+                text: 'No people yet',
+              },
+            ],
+            nouns: [],
+          },
+        },
+      })
+
+      expect(texts.string('empty_state')).toBe('No people yet')
+      expect(texts.string('search_placeholder')).toBeUndefined()
+      expect(texts.string('active_summary', { count: '2' }, 2)).toBeUndefined()
+      expect(texts.nounHeading('session')).toBeUndefined()
+      expect(texts.nounSingle('session')).toBeUndefined()
+      expect(texts.nounForCount('session', 2)).toBeUndefined()
+      expect(scopes.page()?.data.signal('totalUsers').get()).toBe(42)
+      expect(identity.get()?.label).toBe('Пользователи системы')
+
+      // Moving to profile drops list texts at once and ignores a late list frame.
+      pages.subscribe(HilosPages.PROFILE)
+      expect(pages.pageLoading.get()).toBe(true)
+      expect(texts.string('empty_state')).toBeUndefined()
+      expect(identity.get()).toBeUndefined()
+
+      connection.emitPageResponse(HilosPages.PROFILE, {
+        data: {
+          profileRole: 'member',
+          pageLabel: 'Профиль',
+          pageLead: 'Личные настройки',
+          pageBreadcrumb: [{ page: HilosPages.PROFILE, label: 'Профиль' }],
+          pageTranslations: {
+            strings: [
+              {
+                key: 'profile_notice',
+                tag: 'ru',
+                params: ['name'],
+                number: null,
+                text: 'Аккаунт [[:name]]',
+              },
+            ],
+            nouns: [
+              {
+                key: 'device',
+                tag: 'ru',
+                title: 'Устройства',
+                forms: {
+                  one: 'устройство',
+                  few: 'устройства',
+                  many: 'устройств',
+                },
+              },
+            ],
+          },
+        },
+      })
+
+      expect(pages.pageLoading.get()).toBe(false)
+      expect(scopes.page()?.data.signal('profileRole').get()).toBe('member')
+      expect(identity.get()?.label).toBe('Профиль')
+      expect(identity.get()?.breadcrumb).toEqual([
+        { page: HilosPages.PROFILE, label: 'Профиль' },
+      ])
+      expect(texts.string('profile_notice', { name: 'Ada' })).toBe(
+        'Аккаунт Ada',
+      )
+      expect(texts.nounHeading('device')).toBe('Устройства')
+      expect(texts.nounForCount('device', 2)).toBe('устройства')
+      expect(texts.string('empty_state')).toBeUndefined()
+      expect(texts.string('search_placeholder')).toBeUndefined()
+      expect(texts.nounHeading('session')).toBeUndefined()
+
+      connection.emitPageResponse(HilosPages.USERS, {
+        data: {
+          profileRole: 'overwritten',
+          totalUsers: 99,
+          pageLabel: 'Запоздалый список',
+          pageTranslations: {
+            strings: [
+              {
+                key: 'search_placeholder',
+                tag: 'ru',
+                params: [],
+                number: null,
+                text: 'Старый поиск',
+              },
+            ],
+            nouns: [
+              {
+                key: 'session',
+                tag: 'ru',
+                title: 'Сессии',
+                forms: { one: 'сессия', few: 'сессии', many: 'сессий' },
+              },
+            ],
+          },
+        },
+      })
+
+      expect(texts.string('search_placeholder')).toBeUndefined()
+      expect(texts.nounHeading('session')).toBeUndefined()
+      expect(scopes.page()?.data.signal('totalUsers').get()).toBeUndefined()
+      expect(scopes.page()?.data.signal('profileRole').get()).toBe('member')
+      expect(identity.get()?.label).toBe('Профиль')
+      expect(texts.string('profile_notice', { name: 'Ada' })).toBe(
+        'Аккаунт Ada',
+      )
+      expect(texts.nounHeading('device')).toBe('Устройства')
+
+      // Moving to a neighbor without pageTranslations clears prior texts while keeping neighbor data and navigation.
+      pages.subscribe(HilosPages.SETTINGS)
+      connection.emitPageResponse(HilosPages.SETTINGS, {
+        data: {
+          maintenanceWindow: 'sunday',
+          pageLabel: 'Settings',
+          pageLead: 'Installation configuration',
+          pageBreadcrumb: [
+            { page: HilosPages.DASHBOARD, label: 'Admin' },
+            { page: HilosPages.SETTINGS, label: 'Settings' },
+          ],
+        },
+      })
+
+      expect(pages.pageLoading.get()).toBe(false)
+      expect(scopes.page()?.data.signal('maintenanceWindow').get()).toBe(
+        'sunday',
+      )
+      expect(identity.get()?.label).toBe('Settings')
+      expect(identity.get()?.breadcrumb).toEqual([
+        { page: HilosPages.DASHBOARD, label: 'Admin' },
+        { page: HilosPages.SETTINGS, label: 'Settings' },
+      ])
+      expect(texts.string('profile_notice', { name: 'Ada' })).toBeUndefined()
+      expect(texts.nounHeading('device')).toBeUndefined()
+      expect(texts.string('search_placeholder')).toBeUndefined()
+      expect(texts.nounHeading('session')).toBeUndefined()
+
+      expect(connection.sent).toEqual([
+        {
+          type: SIGNAL_TYPE_PAGE_SUBSCRIBE,
+          page: HilosPages.USERS,
+          params: {},
+        },
+        {
+          type: SIGNAL_TYPE_PAGE_SUBSCRIBE,
+          page: HilosPages.PROFILE,
+          params: {},
+        },
+        {
+          type: SIGNAL_TYPE_PAGE_SUBSCRIBE,
+          page: HilosPages.SETTINGS,
+          params: {},
+        },
+      ])
+    } finally {
+      stopLoading()
+      pages.unsubscribe()
+    }
+  })
+
+  it('drops pageTranslations on repeat subscribe to the same key, awaitPageAnswer, subscription refusal with its trail, and unsubscribe, and restores on new answers', () => {
+    const connection = fakeConnection()
+    const scopes = new ScopeManager()
+    const texts = pageTranslations(scopes)
+    const identity = pageIdentity(scopes)
+    const pages = bindPageScope(
+      connection as unknown as HilosConnection,
+      scopes,
+    )
+    pages.releaseOnSession()
+
+    const bundle = (statusText: string, sessionTitle: string) => ({
+      strings: [
+        {
+          key: 'status_label',
+          tag: 'ru',
+          params: [],
+          number: null,
+          text: statusText,
+        },
+      ],
+      nouns: [
+        {
+          key: 'session',
+          tag: 'ru',
+          title: sessionTitle,
+          forms: { one: 'сессия', few: 'сессии', many: 'сессий' },
+        },
+      ],
+    })
+
+    const refusalTrail: readonly HilosPageCrumb[] = [
+      { page: HilosPages.DASHBOARD, label: 'Панель' },
+      { page: HilosPages.USERS, label: 'Люди' },
+      { page: HilosPages.USER, label: 'Пользователь' },
+    ]
+
+    try {
+      pages.subscribe(HilosPages.USER, { userId: '7' })
+      connection.emitPageResponse(HilosPages.USER, {
+        data: {
+          userName: 'Ada Lovelace',
+          pageLabel: 'Пользователь',
+          pageLead: 'Карточка',
+          pageBreadcrumb: refusalTrail,
+          pageTranslations: bundle('Активен', 'Сессии'),
+        },
+      })
+
+      expect(texts.string('status_label')).toBe('Активен')
+      expect(texts.nounHeading('session')).toBe('Сессии')
+      expect(texts.nounSingle('session')).toBe('сессия')
+      expect(texts.nounForCount('session', 2)).toBe('сессии')
+      expect(identity.get()?.label).toBe('Пользователь')
+
+      // Repeat subscribe to the same key resets translations immediately; the next answer restores them.
+      pages.subscribe(HilosPages.USER, { userId: '7' })
+      expect(pages.pageLoading.get()).toBe(true)
+      expect(texts.string('status_label')).toBeUndefined()
+      expect(texts.nounHeading('session')).toBeUndefined()
+      expect(texts.nounSingle('session')).toBeUndefined()
+      expect(texts.nounForCount('session', 2)).toBeUndefined()
+      expect(identity.get()).toBeUndefined()
+
+      connection.emitPageResponse(HilosPages.USER, {
+        data: {
+          userName: 'Ada Lovelace',
+          pageLabel: 'Пользователь',
+          pageLead: 'Карточка',
+          pageBreadcrumb: refusalTrail,
+          pageTranslations: bundle('Обновлён', 'Активные сессии'),
+        },
+      })
+
+      expect(pages.pageLoading.get()).toBe(false)
+      expect(texts.string('status_label')).toBe('Обновлён')
+      expect(texts.nounHeading('session')).toBe('Активные сессии')
+      expect(texts.nounSingle('session')).toBe('сессия')
+      expect(texts.nounForCount('session', 2)).toBe('сессии')
+
+      // awaitPageAnswer clears translations without sending a frame; the re-decided answer restores them.
+      const sentBeforeAwait = connection.sent.length
+      pages.awaitPageAnswer()
+      expect(pages.pageLoading.get()).toBe(true)
+      expect(pages.pageError.get()).toBeNull()
+      expect(connection.sent).toHaveLength(sentBeforeAwait)
+      expect(texts.string('status_label')).toBeUndefined()
+      expect(texts.nounHeading('session')).toBeUndefined()
+      expect(texts.nounSingle('session')).toBeUndefined()
+      expect(texts.nounForCount('session', 2)).toBeUndefined()
+      expect(identity.get()).toBeUndefined()
+
+      connection.emitPageResponse(HilosPages.USER, {
+        data: {
+          userName: 'Ada Lovelace',
+          pageLabel: 'Пользователь',
+          pageLead: 'Карточка',
+          pageBreadcrumb: refusalTrail,
+          pageTranslations: bundle('Подтверждён', 'Сессии'),
+        },
+      })
+
+      expect(pages.pageLoading.get()).toBe(false)
+      expect(texts.string('status_label')).toBe('Подтверждён')
+      expect(texts.nounHeading('session')).toBe('Сессии')
+      expect(texts.nounForCount('session', 2)).toBe('сессии')
+
+      // A refusal drops pageTranslations and personal data while keeping pageError and its static trail.
+      connection.emitSubscriptionError(
+        HilosPages.USER,
+        404,
+        PAGE_ERROR_NOT_FOUND,
+        'Resource #7 not found',
+        refusalTrail,
+      )
+
+      expect(pages.pageLoading.get()).toBe(false)
+      expect(texts.string('status_label')).toBeUndefined()
+      expect(texts.nounHeading('session')).toBeUndefined()
+      expect(texts.nounSingle('session')).toBeUndefined()
+      expect(texts.nounForCount('session', 2)).toBeUndefined()
+      expect(identity.get()).toBeUndefined()
+      expect(scopes.page()?.data.signal('userName').get()).toBeUndefined()
+      expect(pages.pageError.get()).toEqual({
+        page: HilosPages.USER,
+        httpCode: 404,
+        errorCode: PAGE_ERROR_NOT_FOUND,
+        title: 'Server title',
+        message: 'Resource #7 not found',
+        pageBreadcrumb: refusalTrail,
+      })
+      expect(
+        pages.pageError.get()?.pageBreadcrumb?.map((crumb) => crumb.label),
+      ).toEqual(['Панель', 'Люди', 'Пользователь'])
+
+      // Returning through a new subscribe and successful response restores translations and clears the error.
+      pages.subscribe(HilosPages.USER, { userId: '7' })
+      expect(pages.pageError.get()).toBeNull()
+      expect(pages.pageLoading.get()).toBe(true)
+      expect(texts.string('status_label')).toBeUndefined()
+
+      connection.emitPageResponse(HilosPages.USER, {
+        data: {
+          pageLabel: 'Пользователь',
+          pageLead: 'Карточка',
+          pageBreadcrumb: refusalTrail,
+          pageTranslations: bundle('Восстановлен', 'Сессии'),
+        },
+      })
+
+      expect(pages.pageError.get()).toBeNull()
+      expect(pages.pageLoading.get()).toBe(false)
+      expect(texts.string('status_label')).toBe('Восстановлен')
+      expect(texts.nounHeading('session')).toBe('Сессии')
+      expect(texts.nounSingle('session')).toBe('сессия')
+      expect(texts.nounForCount('session', 2)).toBe('сессии')
+
+      // Leaving the page clears translations and sends only the standard unsubscribe frame.
+      pages.unsubscribe()
+      expect(pages.pageKey()).toBeUndefined()
+      expect(pages.pageLoading.get()).toBe(false)
+      expect(pages.pageError.get()).toBeNull()
+      expect(texts.string('status_label')).toBeUndefined()
+      expect(texts.nounHeading('session')).toBeUndefined()
+      expect(texts.nounSingle('session')).toBeUndefined()
+      expect(texts.nounForCount('session', 2)).toBeUndefined()
+      expect(identity.get()).toBeUndefined()
+
+      expect(connection.sent).toEqual([
+        {
+          type: SIGNAL_TYPE_PAGE_SUBSCRIBE,
+          page: HilosPages.USER,
+          params: { userId: '7' },
+        },
+        {
+          type: SIGNAL_TYPE_PAGE_SUBSCRIBE,
+          page: HilosPages.USER,
+          params: { userId: '7' },
+        },
+        {
+          type: SIGNAL_TYPE_PAGE_SUBSCRIBE,
+          page: HilosPages.USER,
+          params: { userId: '7' },
+        },
+        {
+          type: SIGNAL_TYPE_PAGE_UNSUBSCRIBE,
+          page: HilosPages.USER,
+        },
+      ])
+    } finally {
+      pages.unsubscribe()
+    }
   })
 })
 
