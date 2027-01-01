@@ -6,7 +6,9 @@ namespace Hilos\I18n\Cldr;
 
 use Hilos\Core\Exception\InvalidArgumentException;
 use Hilos\Core\Exception\LogicException;
+use Hilos\I18n\Exception\CldrReleaseException;
 use JsonException;
+use stdClass;
 
 /**
  * Validated Unicode CLDR JSON release returned by a completed fetch attempt.
@@ -14,11 +16,13 @@ use JsonException;
  * Retains only the verified raw JSON strings of the requested documents and decodes one document
  * per call without caching expanded arrays.
  *
- * SCAFFOLD: no production consumer yet — HIL-2949, HIL-2950, and HIL-2962 will consume this
- * bundle once country/currency extraction and catalog update wiring land.
+ * CldrCatalogSelector reads this bundle for country selection. HIL-2950 adds currency selection,
+ * and HIL-2962 will connect the release and its selectors to the catalog update.
  */
 final readonly class CldrReleaseBundle
 {
+    private const string COUNTRY_CODE_PATTERN = '/\A[A-Za-z]{2}\z/';
+
     /**
      * @param string $version Agreed CLDR release version across all three packages
      * @param string $source Canonical registry source URL (origin plus base path)
@@ -83,6 +87,58 @@ final readonly class CldrReleaseBundle
     public function territoryContainment(): array
     {
         return self::decodeObject($this->territoryContainmentJson, 'supplemental/territoryContainment.json');
+    }
+
+    /**
+     * Reads UN member country codes in their original order and case.
+     *
+     * @return non-empty-list<string> Two-letter ASCII country codes from UN._contains
+     * @throws CldrReleaseException When the stored JSON or its UN membership list is invalid
+     */
+    public function territoryUnMemberCodes(): array
+    {
+        try {
+            $node = json_decode($this->territoryContainmentJson, false, flags: JSON_THROW_ON_ERROR);
+        } catch (JsonException $e) {
+            throw CldrReleaseException::corrupt(
+                CldrFailureCode::InvalidJson,
+                CldrPackage::Core,
+                'supplemental/territoryContainment.json is not valid JSON',
+                $e,
+            );
+        }
+
+        foreach (['supplemental', 'territoryContainment', 'UN'] as $key) {
+            $node = $node->{$key} ?? null;
+            if (!$node instanceof stdClass) {
+                throw CldrReleaseException::corrupt(
+                    CldrFailureCode::InvalidJson,
+                    CldrPackage::Core,
+                    "supplemental/territoryContainment.json requires a JSON object at '{$key}'",
+                );
+            }
+        }
+
+        $codes = $node->_contains ?? null;
+        if (!is_array($codes) || $codes === []) {
+            throw CldrReleaseException::corrupt(
+                CldrFailureCode::InvalidJson,
+                CldrPackage::Core,
+                'UN._contains must be a non-empty JSON array',
+            );
+        }
+
+        foreach ($codes as $code) {
+            if (!is_string($code) || preg_match(self::COUNTRY_CODE_PATTERN, $code) !== 1) {
+                throw CldrReleaseException::corrupt(
+                    CldrFailureCode::InvalidJson,
+                    CldrPackage::Core,
+                    'UN._contains entries must be two-letter ASCII country codes',
+                );
+            }
+        }
+
+        return $codes;
     }
 
     /**

@@ -38,8 +38,9 @@ use Throwable;
  * All state lives only on the per-attempt instance (transient worker-local buffer; no durable DB,
  * shared RT, or static storage is needed).
  *
+ * CldrCatalogSelector reads the resulting CldrReleaseBundle for country selection.
  * SCAFFOLD: no production caller yet — HIL-2962 will drive this fetcher from the catalog update
- * work contract, and HIL-2949 and HIL-2950 will consume its resulting CldrReleaseBundle.
+ * work contract. HIL-2950 adds currency selection from the same bundle.
  */
 final class CldrReleaseFetcher
 {

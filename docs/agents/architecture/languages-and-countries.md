@@ -547,17 +547,33 @@ forms an emoji from a two-letter country code.
 
 ### Countries, Currencies And Flags
 
-- Take the unique codes in `territoryContainment.UN` plus `PS`, `VA`, `HK`
-  and `TW` (not in the code yet — HIL-2949).
-- Expect 197 countries in both CLDR
+- [`CldrCatalogSelector`](../../../framework/backend/I18n/Cldr/CldrCatalogSelector.php)
+  takes the codes in `supplemental.territoryContainment.UN._contains` plus
+  `PS`, `VA`, `HK` and `TW`, returning unique lowercase codes sorted by code.
+- The reference country count is 197 in both CLDR
   [48.2.0](https://github.com/unicode-org/cldr-json/tree/48.2.0) and
-  [49.1.0](https://github.com/unicode-org/cldr-json/tree/49.1.0), with
-  neither `GG` nor `AQ` (not in the code yet — HIL-2949).
-- With all 50 known languages, use 9,850 country names (197 × 50) and
-  2,450 language translations (50 × 49) as coverage checks only, without
-  requiring those totals on an installation (not in the code yet — HIL-2949).
-- For flags alone, use eligible codes of countries already present without
-  fetching translations again (not in the code yet — HIL-2949).
+  [49.1.0](https://github.com/unicode-org/cldr-json/tree/49.1.0). Both exclude
+  `GG` and `AQ`. Selection uses the supplied release's membership list.
+- `CldrCatalogSelector::namesForLanguage()` reads one territories document and
+  one languages document for a requested writing language. Under
+  `main.<writingLanguageCode>.localeDisplayNames`, it selects base names for
+  the country codes selected from that release and base translations for the
+  other languages in the bundle. Country keys match case-insensitively and
+  come out lowercase. Language keys match the bundle codes exactly.
+- A missing base key counts as one missing pair in its own category. Alternate
+  keys and names from other writing languages are outside the selection.
+  A selected value must be a nonempty string, and country keys that normalize
+  to the same code must agree. Either violation rejects the language's result
+  as corrupt. The catalog update will use this selection when it is wired
+  (not in the code yet — HIL-2962).
+- The reference test covers 9,850 country names (197 × 50) and 2,450 directed
+  language translations (50 × 49) with all 50 known languages and complete
+  base dictionaries. An installation's coverage depends on the selected
+  countries, the languages in the bundle and the base names available.
+- `CldrCatalogSelector::flagCountryCodes()` takes a snapshot of two-letter codes
+  from existing countries the caller has found eligible for flags. It returns
+  unique lowercase codes sorted by code, including an empty list for an empty
+  snapshot. The snapshot supplies the entire flag selection.
 
 For each country take the first legal tender in CLDR order whose validity
 period includes the run date, skipping `tender=false`
@@ -664,8 +680,12 @@ the same release, and restore only the base (not in the code yet — HIL-2959).
 Create countries and update currencies only when the accepted selection
 includes **Countries with currencies** (not in the code yet — HIL-2957).
 Without that group, apply country names only to existing countries
-(not in the code yet — HIL-2960). If flags are selected without that group,
-use eligible codes of existing countries (not in the code yet — HIL-2949).
+(not in the code yet — HIL-2960). When the selection includes flags without
+**Countries with currencies**, the catalog update agent will pass a snapshot of
+eligible existing country codes to `CldrCatalogSelector::flagCountryCodes()`
+before downloading flags, including when names are also selected
+(not in the code yet — HIL-2962). A flags-only update will skip fetching CLDR
+and translations (not in the code yet — HIL-2962).
 
 The external update agent sends bounded, validated batches to the i18n
 library (not in the code yet — HIL-2962). Before writing, the library checks
