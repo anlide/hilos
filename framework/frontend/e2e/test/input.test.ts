@@ -82,20 +82,17 @@ function submitButton(replaceDuring?: 'scroll' | 'focus') {
 }
 
 describe('typeInto', () => {
-  it('clears the old value before typing every key with the shared delay', async () => {
+  it('clears the old value before typing every key', async () => {
     const input = document.createElement('input')
     input.value = 'previous draft'
     document.body.append(input)
     const fill = vi.fn(async (value: string) => {
       input.value = value
     })
-    const pressSequentially = vi.fn(
-      async (value: string, options: { delay: number }) => {
-        expect(input.value).toBe('')
-        expect(options).toEqual({ delay: 10 })
-        input.value += value
-      },
-    )
+    const pressSequentially = vi.fn(async (value: string) => {
+      expect(input.value).toBe('')
+      input.value += value
+    })
 
     await typeInto(
       { fill, pressSequentially } as unknown as Locator,
@@ -103,9 +100,7 @@ describe('typeInto', () => {
     )
 
     expect(fill).toHaveBeenCalledExactlyOnceWith('')
-    expect(pressSequentially).toHaveBeenCalledExactlyOnceWith('new draft', {
-      delay: 10,
-    })
+    expect(pressSequentially).toHaveBeenCalledExactlyOnceWith('new draft')
     expect(input.value).toBe('new draft')
   })
 })

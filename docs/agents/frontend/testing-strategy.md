@@ -2719,9 +2719,9 @@ statistics; see [narrow runs](../testing/full-run.md#narrow-runs-collect-evidenc
 
 For ordinary value entry, call **`await typeInto(field, value)`** from the shared
 toolbox. It already clears with `fill('')` and types with
-`pressSequentially(value, { delay: 10 })`; use the call instead of repeating
-those steps. Per-key events reach the view's reactivity, where a bare
-`fill(value)` can leave a stale or empty submit payload.
+`pressSequentially(value)`, without a pause between keys; use the call instead
+of repeating those steps. Per-key events reach the view's reactivity, where a
+bare `fill(value)` can leave a stale or empty submit payload.
 
 Keep operations that need different keyboard behavior:
 

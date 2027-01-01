@@ -1,7 +1,11 @@
+import { mkdtemp, rm, truncate, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import type { Expect, Page } from '@playwright/test'
 import { resolveHilosPath } from '../core/src/routing/hilosAdmin.js'
 import { HilosPages } from '../core/src/routing/hilosPages.js'
 import { dictateModerationVerdict } from '../scripts/standModel.mjs'
+import type { TestCleanup } from './cleanupFixtures.js'
 import { clickSubmit } from './input.js'
 import { expectPageReady, gotoPage } from './page.js'
 import { changeOwnName } from './profileRename.js'
@@ -76,6 +80,28 @@ export async function selectPhoto(
   })
   await expect(page.getByTestId('profile-photo-preview')).toBeVisible()
   await expect(page.getByTestId('profile-photo-save')).toBeEnabled()
+}
+
+/**
+ * Select a picture over the size limit in an open photo window; the caller
+ * asserts the refusal. The file holds nothing but zeros and is given by its
+ * path, because Playwright sends a buffer into the page whole.
+ *
+ * @param page The page whose photo window is open.
+ * @param cleanup The test's cleanup, which removes the temporary directory.
+ * @param bytes The exact file size.
+ */
+export async function selectOversizedPhoto(
+  page: Page,
+  cleanup: TestCleanup,
+  bytes: number,
+): Promise<void> {
+  const directory = await mkdtemp(join(tmpdir(), 'hilos-oversized-photo-'))
+  cleanup.defer(() => rm(directory, { recursive: true, force: true }))
+  const file = join(directory, 'too-large.png')
+  await writeFile(file, '')
+  await truncate(file, bytes)
+  await page.getByTestId('profile-photo-input').setInputFiles(file)
 }
 
 /** Open the photo window, select a picture and await the ready crop controls. */

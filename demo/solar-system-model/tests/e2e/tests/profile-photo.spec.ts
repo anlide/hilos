@@ -13,6 +13,7 @@ import {
   PAGE_READY,
   grantAdminToSelf,
   preparePhotoSubject,
+  selectOversizedPhoto,
 } from '../../../../../framework/frontend/e2e/index.js'
 import { rotatedJpeg } from '../../../../../framework/frontend/scripts/profilePhoto.mjs'
 import { setAdminViewMode } from '../../../../../framework/frontend/scripts/adminViewMode.mjs'
@@ -58,11 +59,7 @@ test('refuses an oversized photo then publishes, replaces and removes a public c
   const { name, userId } = await preparePhotoSubject(expect, page, key)
   await test.step('a picture over 40 MB is refused before any upload begins', async () => {
     await clickSubmit(expect, page.getByTestId('profile-photo-open'))
-    await page.getByTestId('profile-photo-input').setInputFiles({
-      name: 'too-large.png',
-      mimeType: 'image/png',
-      buffer: Buffer.alloc(PHOTO_LIMIT_BYTES + 1),
-    })
+    await selectOversizedPhoto(page, cleanup, PHOTO_LIMIT_BYTES + 1)
     await expect(page.getByTestId('profile-photo-error')).toHaveText(
       'This picture is larger than 40 MB.',
     )

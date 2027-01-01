@@ -17,6 +17,7 @@ import {
   PAGE_READY,
   grantAdminToSelf,
   preparePhotoSubject,
+  selectOversizedPhoto,
 } from '../../../../../framework/frontend/e2e/index.js'
 import { rotatedJpeg } from '../../../../../framework/frontend/scripts/profilePhoto.mjs'
 import { setAdminViewMode } from '../../../../../framework/frontend/scripts/adminViewMode.mjs'
@@ -83,11 +84,7 @@ test('refuses an oversized photo before a protected rename and the public crop l
   await gotoPage(expect, page, '/profile', PAGE_READY)
   await test.step('a picture over 40 MiB is refused locally before upload', async () => {
     await clickSubmit(expect, page.getByTestId('profile-photo-open'))
-    await page.getByTestId('profile-photo-input').setInputFiles({
-      name: 'too-large.png',
-      mimeType: 'image/png',
-      buffer: Buffer.alloc(PHOTO_LIMIT_BYTES + 1),
-    })
+    await selectOversizedPhoto(page, cleanup, PHOTO_LIMIT_BYTES + 1)
     await expect(page.getByTestId('profile-photo-error')).toHaveText(
       'This picture is larger than 40 MB.',
     )

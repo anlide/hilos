@@ -8,6 +8,7 @@ import {
   changePassword,
   login,
   createTestUser,
+  bindTestUser,
   uniqueEmail,
   addVirtualAuthenticator,
   expectAccessLossNotice,
@@ -115,15 +116,15 @@ test('changes the password and keeps the other session (HIL-300)', async ({
   page,
   browser,
 }) => {
-  const { email } = await createTestUser(expect, page)
+  const account = await createTestUser(expect, page)
   const otherContext = await browser.newContext()
   try {
     const other = await otherContext.newPage()
+    await bindTestUser(expect, other, account)
     await gotoPage(expect, other, '/profile/sign-in')
-    await login(expect, other, email)
     await expect(other.getByTestId('profile-sign-in-view')).toBeVisible()
     await changePassword(expect, page, {
-      email,
+      email: account.email,
       currentPassword: PASSWORD,
       newPassword: 'a-fresh-passphrase',
       signOutOthers: false,
@@ -147,12 +148,12 @@ test('corrects password-change refusals then ends the other session', async ({
   page,
   browser,
 }) => {
-  const { email } = await createTestUser(expect, page)
+  const account = await createTestUser(expect, page)
   const otherContext = await browser.newContext()
   try {
     const other = await otherContext.newPage()
+    await bindTestUser(expect, other, account)
     await gotoPage(expect, other, '/profile/sign-in')
-    await login(expect, other, email)
     await expect(other.getByTestId('profile-sign-in-view')).toBeVisible()
     await test.step('keeps password-change input after a wrong code and a common password (HIL-300)', async () => {
       await gotoPage(expect, page, '/profile/sign-in')
@@ -161,7 +162,7 @@ test('corrects password-change refusals then ends the other session', async ({
       await clickSubmit(expect, page.getByTestId('profile-password-send-code'))
       await expect(page.getByTestId('profile-password-code')).toBeVisible()
       const code = await waitForMailCode(
-        email,
+        account.email,
         'Confirm changing your password',
       )
       const wrongCode = (code.startsWith('0') ? '1' : '0') + code.slice(1)
@@ -209,11 +210,11 @@ test('corrects password-change refusals then ends the other session', async ({
         'Password reset codes, if any were sent, no longer work.',
       )
       await expect(other.getByTestId('auth-surface')).toBeVisible()
-      await login(expect, other, email, PASSWORD)
+      await login(expect, other, account.email, PASSWORD)
       await expect(other.getByTestId('auth-error')).toContainText(
         'Incorrect password',
       )
-      await login(expect, other, email, 'a-fresh-passphrase')
+      await login(expect, other, account.email, 'a-fresh-passphrase')
       await expect(other.getByTestId('profile-sign-in-view')).toBeVisible()
       await clickSubmit(expect, page.getByTestId('profile-password-done'))
       await expect(page.getByTestId('profile-password-modal')).toHaveCount(0)
@@ -539,8 +540,8 @@ test('signs out every other browser session at once', async ({ browser }) => {
     const pageA = await contextA.newPage()
     const account = await createTestUser(expect, pageA)
     const pageB = await contextB.newPage()
+    await bindTestUser(expect, pageB, account)
     await gotoPage(expect, pageB, '/profile/sessions')
-    await login(expect, pageB, account.email)
     await expect(pageB.getByTestId('profile-sessions')).toBeVisible()
 
     await gotoPage(expect, pageA, '/profile/sessions')
@@ -583,13 +584,13 @@ test('ends sessions of closed browsers without a reload (HIL-1180)', async ({
     const pageA = await contextA.newPage()
     const account = await createTestUser(expect, pageA)
     const pageB = await contextB.newPage()
+    await bindTestUser(expect, pageB, account)
     await gotoPage(expect, pageB, '/profile/sessions')
-    await login(expect, pageB, account.email)
     await expect(pageB.getByTestId('profile-sessions')).toBeVisible()
 
     const pageC = await contextC.newPage()
+    await bindTestUser(expect, pageC, account)
     await gotoPage(expect, pageC, '/profile/sessions')
-    await login(expect, pageC, account.email)
     await expect(pageC.getByTestId('profile-sessions')).toBeVisible()
 
     await contextB.close()

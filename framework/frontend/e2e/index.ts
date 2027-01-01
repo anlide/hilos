@@ -198,6 +198,7 @@ export { armViewerSubmit, expectViewerRestartRefused } from './adminViewMode.js'
 export {
   expectProfileHeadAccessibility,
   selectPhoto,
+  selectOversizedPhoto,
   openAndSelectPhoto,
   drawPhotoFixture,
   preparePhotoSubject,

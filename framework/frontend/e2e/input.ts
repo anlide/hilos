@@ -2,13 +2,14 @@ import type { Expect, Locator } from '@playwright/test'
 
 /**
  * Clear an input, then type key by key so the view observes each input event.
+ * Every key is an event of its own, and no pause separates one from the next.
  *
  * @param field The input locator.
  * @param value The value to type.
  */
 export async function typeInto(field: Locator, value: string): Promise<void> {
   await field.fill('')
-  await field.pressSequentially(value, { delay: 10 })
+  await field.pressSequentially(value)
 }
 
 /**
