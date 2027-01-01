@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Hilos\Database\Transaction;
 
+use Hilos\Database\DatabaseSql;
 use Hilos\Database\Exception\TestRollbackSqlRefusedException;
 
 /** Narrow SQL admission for a test scope, before any statement of a multi-query is sent. */
@@ -53,6 +54,12 @@ final class TestRollbackSqlGuard
                 continue;
             }
             if ($needsFamily) {
+                // Admit the fixed statement-local timeout on INSERT. Session SET stays refused.
+                if (substr_compare($sql, DatabaseSql::INSERT_NOWAIT, $i, strlen(DatabaseSql::INSERT_NOWAIT)) === 0) {
+                    $i += strlen(DatabaseSql::INSERT_NOWAIT) - 1;
+                    $needsFamily = false;
+                    continue;
+                }
                 $start = $i;
                 while ($i < $length && (ctype_alnum($sql[$i]) || $sql[$i] === '_')) {
                     $i++;

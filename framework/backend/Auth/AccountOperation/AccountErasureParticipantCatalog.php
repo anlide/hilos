@@ -57,6 +57,8 @@ final class AccountErasureParticipantCatalog
         HilosDbContext::countryNames => AccountErasureExemption::NotPersonal,
         HilosDbContext::locales => AccountErasureExemption::NotPersonal,
         HilosDbContext::i18nReflows => AccountErasureExemption::NotPersonal,
+        HilosDbContext::i18nCatalogUpdates => AccountErasureExemption::NotPersonal,
+        HilosDbContext::i18nCatalogWrites => AccountErasureExemption::NotPersonal,
         HilosDbContext::webauthnRps => AccountErasureExemption::NotPersonal,
         HilosDbContext::probeValues => AccountErasureExemption::NotPersonal,
         HilosDbContext::moderationRules => AccountErasureExemption::NotPersonal,

@@ -705,16 +705,69 @@ some selected work was applied and some failed, distinct from full success
 
 ### Progress And History
 
-- Keep one database record per external attempt with its trigger, parameters,
-  source versions, times, outcome and exit code, including refusal, stop and
-  recovery after interruption (not in the code yet — HIL-2953).
-- Authority to write history grants no right to change the reference
-  (not in the code yet — HIL-2953).
-- Record a built-in history event only when a fingerprint change commits,
-  never on a match or rollback (not in the code yet — HIL-2961).
+- `hilos_i18n_catalog_update` stores external attempts and has a separate shape
+  for built-in catalog events. Its moments are Unix epoch milliseconds. An
+  accepted external request gets one row before work starts, with its trigger,
+  selected groups (`names`, `countries` including currencies, and `flags`),
+  start moment, known source releases, finish moment, outcome and exit code.
+  Requests made while busy or recovering leave no row. An opening that fails
+  before commit leaves the request unaccepted. When the physical COMMIT reply
+  is lost, the agent keeps admission closed while it settles the original
+  witnesses. If the opening committed, the current holder closes the
+  unaccepted attempt as interrupted before accepting another request.
+- The update agent holds all operations on `i18nCatalogUpdates` and only
+  `Add` on `i18nCatalogWrites`. The i18n library owns the five reference
+  tables and `hilos_i18n_reflow`.
+- `hilos_i18n_catalog_write` provides storage for write evidence. Its primary
+  key is an explicit sequence number, and its operation ID is unique. The
+  nullable history ID has an index with the sequence number and has no
+  foreign key, so evidence can outlive its history row. The schema also
+  stores the operation kind and a nullable holder ID. External writes require
+  the instance's claimed holder to match the primary tail. A built-in event
+  copies that tail's holder, including null before the first claim. The ORM
+  mounts this collection by key and exposes its fields as read-only.
+- The agent writes CLDR and Flag Icons releases into the row as it learns them,
+  so they remain visible on an interrupted attempt; a source it never reaches
+  stays empty. A single successful terminal write closes the attempt, and only
+  a write that finds its row open can close it. A later close leaves that row
+  unchanged.
+- `succeeded` has exit code 0, `failed` has 1, and `interrupted` has 143. A
+  human stop uses `stopped` and exit code 130 (not in the code yet — HIL-2956).
+  The exit code is stored separately from the outcome, so distinct failure
+  reasons can share `failed`.
+  A daemon stop, agent transfer or freeze records an interruption when the
+  active work has no result yet. If a worker disappears, its next start closes
+  any open attempt before accepting work and records the recovery time as the
+  finish moment.
+  While the database is unavailable, the agent keeps admission closed and
+  retries recovery on later ticks. The history operations use the database's
+  reconnect scope with one connection attempt and without retry delays inside
+  the tick.
+- The standalone lookup by run ID reads the attempt through its unique key
+  and refuses a conflicting lock immediately. The physical COMMIT outcome
+  comes from the ordered witnesses for the original transaction. After a
+  confirmed opening the agent uses the retained history item for the close.
+- A ready agent with no run or pending history work leaves the database alone
+  on a tick. The next start or active step checks the holder on the primary.
+  The agent stores releases discovered on the last step, including a step that
+  throws, before releasing the work and recording the final outcome. A failed
+  history write holds the slot. The next tick retries that write without
+  advancing the work. Release runs once.
+- At terminal stop, the agent first tries to store known releases and releases
+  the work once even if that write fails. The failure is reported and the next
+  instance recovers any row still open. On the normal path the agent writes
+  the final outcome after release. A release exception changes a successful
+  outcome to failed and preserves any earlier failure of the work.
+- A built-in event row has `kind=built_in`, its catalog fingerprint, matching
+  start and finish moments, and outcome `succeeded`; its run id, trigger,
+  selected groups, source releases and exit code are null. Record a built-in
+  history event only when a fingerprint change commits, never on a match or
+  rollback (not in the code yet — HIL-2961).
 - Keep that event separate from external attempts so that a reflow neither
   counts as an attempt nor replaces the last external result
   (not in the code yet — HIL-2961).
+- `lastFinishedAttempt` reads the most recent completed external attempt from
+  the database. It excludes active attempts and built-in events.
 - Report actual progress in RT by attempt, with the current stage and known
   counts from the first run, a fraction when the total is known and an estimate
   of time remaining based on comparable completed attempts
@@ -998,7 +1051,10 @@ The project:
 - lists it in `Hilos::FEATURES`;
 - registers the library's agent pair in `Hilos::AGENTS`;
 - registers the three thin section pages in the server topology;
-- migrates the six framework stubs: the five reference tables and `hilos_i18n_reflow`;
+- runs `db:framework:pull` and applies the project migrations for the eight
+  required tables. The sequence for a fresh installation is `hilos_language`,
+  `hilos_country`, `hilos_locale`, `hilos_language_name`, `hilos_country_name`,
+  `hilos_i18n_reflow`, `hilos_i18n_catalog_update` and `hilos_i18n_catalog_write`;
 - supplies `HILOS_DEFAULT_LANGUAGE` with an exact built-in code;
 - registers the `ip_country` directory with `registerIpCountryDirectory()` in
   its `FsContext::configure()` (HIL-2310, [filesystem.md](filesystem.md#node-or-cluster));
@@ -1016,6 +1072,11 @@ after a public string-group answer is fully built.
 The update agent of [One Attempt At A Time](#one-attempt-at-a-time) is not a
 requirement of `I18nFeature`: the section switches on without it. Of the demos,
 only `chat` registers it.
+I18N is enabled in eight demos. On a track that is adding both history units,
+the pull installs history first and write evidence second. Down drops the
+evidence table first. Keep that table when rolling back the application.
+Apply its down migration only after stopping writers and resolving outstanding
+operations.
 
 On 2026-10-07, HIL-1470 activated the feature, library agent, server pages
 and migrations in `chat`, `tasks`, `polls`, `ecommerce-shop`,
@@ -1110,8 +1171,10 @@ scopes. These pages too stay outside `hilosAdminViews()`; the section root
 remains its default shell.
 
 Startup refuses a missing page, agent, `AbstractHilosLanguagesGroup`,
-`AbstractHilosStringsGroup` or `ip_country` directory registration. The topology
-tests check that the six migration files are present after registration.
+`AbstractHilosStringsGroup` or `ip_country` directory registration. The feature
+definition requires all eight tables. The migration adoption test checks
+selection and both directions of the history and write evidence pairs in the
+eight I18N demos.
 The section's e2e are organized into five family specs in binance-btc-tracker
 (Vue), file-gallery-manager (React) and preferans (Angular): language, country,
 locale, language-names and country-names. `i18n-overview.spec.ts` also lives in

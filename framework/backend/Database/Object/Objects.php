@@ -358,6 +358,34 @@ abstract class Objects implements IteratorAggregate, ArrayAccess, Countable
      */
     public function loadByColumn(string $column, int|string ...$values): Generator
     {
+        yield from $this->loadColumnKeys($column, $values, forView: false);
+    }
+
+    /**
+     * @internal Select candidates for a live View result. Resolve held rows before comparing their values.
+     * @param string $column Entity column or mapped object field
+     * @param int|string ...$values Canonical domain scalars to match
+     * @return Generator<int, int|string> Matching keys, each once
+     * @throws InvalidArgumentException When the column is unknown
+     * @throws LogicException When the entity collection class is not configured
+     * @throws DatabaseException When the lookup or a pending snapshot fails
+     */
+    public function loadViewColumnKeys(string $column, int|string ...$values): Generator
+    {
+        yield from $this->loadColumnKeys($column, $values, forView: true);
+    }
+
+    /**
+     * @param string $column Entity column or mapped object field
+     * @param array<int|string, int|string> $values Canonical domain scalars to match
+     * @param bool $forView Whether to settle held rows before matching their values
+     * @return Generator<int, int|string> Matching keys, each once
+     * @throws InvalidArgumentException When the column is unknown
+     * @throws LogicException When the entity collection class is not configured
+     * @throws DatabaseException When the lookup or a pending snapshot fails
+     */
+    private function loadColumnKeys(string $column, array $values, bool $forView): Generator
+    {
         $this->requireBoundedRead();
         $resolvedColumn = $this->requireColumn($column);
         if ($values === []) {
@@ -365,7 +393,7 @@ abstract class Objects implements IteratorAggregate, ArrayAccess, Countable
         }
         $this->loadWholeIfPromised();
         if (!$this->_allowLazyLoading || $this->_allLoaded) {
-            yield from $this->matchingColumnKeys($resolvedColumn, ...$values);
+            yield from $this->matchingColumnKeys($forView ? $this->availableColumnCandidates() : $this, $resolvedColumn, ...$values);
             return;
         }
 
@@ -416,15 +444,32 @@ abstract class Objects implements IteratorAggregate, ArrayAccess, Countable
     }
 
     /**
+     * Walks a local or complete set after loadColumnKeys() has chosen in-memory matching.
+     *
+     * @return Generator<int|string, T> Available candidates by key
+     * @throws DatabaseException When a pending snapshot cannot be read
+     */
+    private function availableColumnCandidates(): Generator
+    {
+        foreach (array_keys($this->objects) as $key) {
+            $object = $this->heldObject($key);
+            if ($object?->isAvailableForRead()) {
+                yield $key => $object;
+            }
+        }
+    }
+
+    /**
      * Called only after the collection has settled its completeness, or for a manual set.
      * Canonical integer strings retain their value; invalid or overflowing numbers never become zero.
      *
+     * @param iterable<int|string, T> $objects Candidate rows
      * @param string $column Validated Entity column name
      * @param int|string ...$values Canonical domain scalars to match
      * @return Generator<int, int|string> Matching held keys, each once
      * @throws InvalidArgumentException When an object's Entity has no such column
      */
-    private function matchingColumnKeys(string $column, int|string ...$values): Generator
+    private function matchingColumnKeys(iterable $objects, string $column, int|string ...$values): Generator
     {
         $type = (static::entityClass())::_types[$column] ?? null;
         $typedValues = [];
@@ -443,7 +488,7 @@ abstract class Objects implements IteratorAggregate, ArrayAccess, Countable
             }
         }
 
-        foreach ($this as $key => $object) {
+        foreach ($objects as $key => $object) {
             if (in_array($object->valueForColumn($column), $typedValues, true)) {
                 yield $key;
             }
@@ -911,6 +956,7 @@ abstract class Objects implements IteratorAggregate, ArrayAccess, Countable
      *
      * @return array<string, mixed> Collection data as array
      * @throws UnboundedCollectionReadException When a mounted cacheless collection is serialized as a set
+     * @throws DatabaseException When an object cannot refresh its stored snapshot
      */
     public function __debugInfo(): array
     {
@@ -920,10 +966,9 @@ abstract class Objects implements IteratorAggregate, ArrayAccess, Countable
     /**
      * List the keys currently stored, in insertion order.
      *
-     * For the batch strategy this is the point where the whole collection arrives, because a walk
-     * over a partially loaded batch collection would silently be a walk over a prefix. The KEY
-     * strategy answers with the already loaded keys only: loading all of them is exactly what that
-     * strategy exists to avoid.
+     * A walk settles a partially loaded batch collection before taking its key snapshot.
+     * An incomplete KEY collection refuses the set walk. Pending reads of individual held
+     * rows stay pending.
      *
      * @return list<int|string> Object keys
      * @throws LogicException When entity collection class is not configured
@@ -1041,13 +1086,16 @@ abstract class Objects implements IteratorAggregate, ArrayAccess, Countable
         if ($collectionKey === '') {
             return;
         }
-        SourceChangeBus::publish(SourceChange::dbCreated(
+        $change = SourceChange::dbCreated(
             $collectionKey,
             (string)$offset,
             $value->toArray(),
             ExecutionContext::currentAcceptKey(),
             ExecutionContext::currentRequestId(),
-        ), connectionIndex: $this->getDatabase()?->connectionIndex);
+        );
+        $index = $this->getDatabase()?->connectionIndex;
+        Database::catalogCapture($collectionKey, $index)?->mark($value, $change, creating: true);
+        SourceChangeBus::publish($change, connectionIndex: $index);
     }
 
     /**
@@ -1075,6 +1123,20 @@ abstract class Objects implements IteratorAggregate, ArrayAccess, Countable
     }
 
     /**
+     * The removal counterpart of hydrate(). The caller repairs mirrors separately.
+     *
+     * @param int|string $key Key confirmed absent in storage
+     * @throws DatabaseException When the backing database cannot be resolved
+     */
+    protected function dropHydrated(int|string $key): void
+    {
+        if (isset($this->objects[$key])) {
+            $this->rememberKey($key, $this->objects[$key]);
+            unset($this->objects[$key]);
+        }
+    }
+
+    /**
      * Check if offset exists.
      *
      * @param mixed $offset Array key to check, or null for a missing optional relation key
@@ -1086,6 +1148,16 @@ abstract class Objects implements IteratorAggregate, ArrayAccess, Countable
             return false;
         }
         return isset($this->objects[$offset]);
+    }
+
+    /**
+     * @internal Inspect a retained pair without loading the collection or resolving a pending read.
+     * @param int|string $key Key in this store
+     * @return ?T Object currently held at the key
+     */
+    public function heldObject(int|string $key): ?Object_
+    {
+        return $this->objects[$key] ?? null;
     }
 
     /**
@@ -1145,8 +1217,9 @@ abstract class Objects implements IteratorAggregate, ArrayAccess, Countable
         if (!isset($this->objects[$offset])) {
             $this->loadWholeIfPromised();
         }
-        if (isset($this->objects[$offset])) {
-            return $this->objects[$offset];
+        $held = $this->objects[$offset] ?? null;
+        if ($held !== null) {
+            return $held->isAvailableForRead() ? $held : null;
         }
 
         // Lazy load if enabled and strategy allows
@@ -1217,7 +1290,7 @@ abstract class Objects implements IteratorAggregate, ArrayAccess, Countable
         }
         $this->loadWholeIfPromised();
         if (!$this->_allowLazyLoading || $this->_allLoaded) {
-            return iterator_count($this->matchingColumnKeys($resolvedColumn, ...$values));
+            return iterator_count($this->matchingColumnKeys($this, $resolvedColumn, ...$values));
         }
 
         $entityClass = static::entityClass();
@@ -1461,48 +1534,65 @@ abstract class Objects implements IteratorAggregate, ArrayAccess, Countable
     }
 
     /**
-     * Get first object in collection.
-     *
-     * A collection that promised the whole table reads it first; the answer is then memory.
-     *
-     * @return ?T First Object_ or null if collection empty
-     * @throws LogicException When entity collection class is not configured
-     * @throws DatabaseException When loading the full object collection from the database fails
+     * @return ?T First available Object among the held keys
+     * @throws LogicException When the entity collection class is not configured
+     * @throws DatabaseException When loading the promised set or refreshing its edge fails
      */
     public function first(): ?Object_
     {
         $this->requireBoundedRead();
         $this->loadWholeIfPromised();
 
-        if (empty($this->objects)) {
-            return null;
-        }
-
-        $keys = array_keys($this->objects);
-        return $this->objects[$keys[0]] ?? null;
+        return $this->findAvailableEdge(array_keys($this->objects), reverse: false)[1] ?? null;
     }
 
     /**
-     * Get last object in collection.
-     *
-     * A collection that promised the whole table reads it first; the answer is then memory.
-     *
-     * @return ?T Last Object_ or null if collection empty
-     * @throws LogicException When entity collection class is not configured
-     * @throws DatabaseException When loading the full object collection from the database fails
+     * @return ?T Last available Object among the held keys
+     * @throws LogicException When the entity collection class is not configured
+     * @throws DatabaseException When loading the promised set or refreshing its edge fails
      */
     public function last(): ?Object_
     {
         $this->requireBoundedRead();
         $this->loadWholeIfPromised();
 
-        if (empty($this->objects)) {
-            return null;
+        return $this->findAvailableEdge(array_keys($this->objects), reverse: true)[1] ?? null;
+    }
+
+    /**
+     * A promised whole table loads first. A View edge of a nonempty store uses the set-walk admission.
+     *
+     * @internal Select the key and Object together so a pending read can remove a candidate safely.
+     * @param bool $reverse Start from the last held key
+     * @return array{int|string, T}|null Nearest available pair at the chosen edge
+     * @throws LogicException When the entity collection class is not configured
+     * @throws DatabaseException When loading the promised set or refreshing its edge fails
+     * @throws CollectionNotFullyLoadedException When the edge is walked as a set the collection does not hold
+     */
+    public function viewEdge(bool $reverse): ?array
+    {
+        $this->requireBoundedRead();
+        $this->loadWholeIfPromised();
+
+        return $this->objects === [] ? null : $this->findAvailableEdge($this->keys(), $reverse);
+    }
+
+    /**
+     * @param list<int|string> $keys Snapshot of candidate keys
+     * @param bool $reverse Start from the last held key
+     * @return array{int|string, T}|null Nearest available pair at the chosen edge
+     * @throws DatabaseException When a pending snapshot cannot be read
+     */
+    private function findAvailableEdge(array $keys, bool $reverse): ?array
+    {
+        foreach ($reverse ? array_reverse($keys) : $keys as $key) {
+            $object = $this->heldObject($key);
+            if ($object?->isAvailableForRead()) {
+                return [$key, $object];
+            }
         }
 
-        $keys = array_keys($this->objects);
-        $lastKey = end($keys);
-        return $this->objects[$lastKey] ?? null;
+        return null;
     }
 
     /**
@@ -1541,30 +1631,13 @@ abstract class Objects implements IteratorAggregate, ArrayAccess, Countable
 
         $filteredObjects = [];
 
-        // If there is a truth source - filter from memory
-        if ($truthSourceKeys !== null && !$truthSourceKeys->coversEveryKey()) {
-            // Filter only objects from truth source
-            foreach ($truthSourceKeys->listedKeys() as $key) {
-                if (isset($this->objects[$key])) {
-                    $object = $this->objects[$key];
-                    if ($filter->matches($object)) {
-                        $filteredObjects[$key] = $object;
-                    }
-                }
-            }
-        } elseif ($truthSourceKeys?->coversEveryKey() === true) {
-            // All keys are truth source, filter all loaded objects
-            foreach ($this->objects as $key => $object) {
-                if ($filter->matches($object)) {
-                    $filteredObjects[$key] = $object;
-                }
-            }
-        } else {
-            // No truth source: the set is settled by now, so memory is all of it
-            foreach ($this->objects as $key => $object) {
-                if ($filter->matches($object)) {
-                    $filteredObjects[$key] = $object;
-                }
+        $keys = $truthSourceKeys !== null && !$truthSourceKeys->coversEveryKey()
+            ? $truthSourceKeys->listedKeys()
+            : array_keys($this->objects);
+        foreach ($keys as $key) {
+            $object = $this->heldObject($key);
+            if ($object?->isAvailableForRead() && $filter->matches($object)) {
+                $filteredObjects[$key] = $object;
             }
         }
 
@@ -1576,13 +1649,18 @@ abstract class Objects implements IteratorAggregate, ArrayAccess, Countable
      *
      * @return array<int|string, array<string, mixed>> Array of object arrays (key preserved)
      * @throws UnboundedCollectionReadException When a mounted cacheless collection is serialized as a set
+     * @throws DatabaseException When an object cannot refresh its stored snapshot
      */
     public function toArray(): array
     {
         $this->requireBoundedRead();
-        return array_map(function ($object) {
-            return $object->toArray();
-        }, $this->objects);
+        $rows = [];
+        foreach ($this->objects as $key => $object) {
+            if ($object->isAvailableForRead()) {
+                $rows[$key] = $object->toArray();
+            }
+        }
+        return $rows;
     }
 
     /**
@@ -1705,7 +1783,7 @@ abstract class Objects implements IteratorAggregate, ArrayAccess, Countable
             SourceChangeBus::publishToMirrors(SourceChange::dbCreated(
                 $collectionKey,
                 (string)$key,
-                $restored->toArray(),
+                $restored->rollbackMirrorRow(),
                 ExecutionContext::currentAcceptKey(),
                 ExecutionContext::currentRequestId(),
             ));
@@ -1713,7 +1791,7 @@ abstract class Objects implements IteratorAggregate, ArrayAccess, Countable
             SourceChangeBus::publishToMirrors(SourceChange::dbDeleted(
                 $collectionKey,
                 (string)$key,
-                $replaced->toArray(),
+                $replaced->rollbackMirrorRow(),
                 ExecutionContext::currentAcceptKey(),
                 ExecutionContext::currentRequestId(),
             ));

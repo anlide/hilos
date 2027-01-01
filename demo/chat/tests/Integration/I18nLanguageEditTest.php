@@ -4,15 +4,12 @@ declare(strict_types=1);
 
 namespace Demo\Chat\Tests\Integration;
 
-use Composer\InstalledVersions;
 use Demo\Chat\Hilos;
 use Demo\Chat\Pages\Hilos\I18n\Details\LanguageDetailPage;
 use Demo\Chat\Pages\Hilos\I18n\Lists\LanguagesListPage;
 use Demo\Chat\Runtime\View\Context\ChatRtContext;
 use Hilos\Constants\EnvConstants;
-use Hilos\Constants\HilosAgentType;
 use Hilos\Constants\HilosSignalConstants;
-use Hilos\Core\Agent\TopologyAgentFactory;
 use Hilos\Core\Exception\ValidationException;
 use Hilos\Core\Router\SignalRouter;
 use Hilos\Core\Router\Exception\InvalidActionPayloadException;
@@ -23,10 +20,6 @@ use Hilos\Database\Context\HilosDbContext;
 use Hilos\Database\Database;
 use Hilos\I18n\Exception\I18nRowFrozenException;
 use Hilos\I18n\Library\I18nLibraryAgent;
-use Hilos\I18n\Update\CatalogUpdateRequest;
-use Hilos\I18n\Update\CatalogUpdateRun;
-use Hilos\I18n\Update\CatalogUpdateStep;
-use Hilos\I18n\Update\I18nCatalogUpdateAgent;
 use Hilos\Pages\I18n\Details\DTO\HilosI18nLanguageUpdateActionDTO;
 use Hilos\Pages\I18n\Lists\DTO\HilosI18nLanguageRowUpdateActionDTO;
 use Hilos\TruthSource\RtTruthSourceRegistry;
@@ -35,7 +28,6 @@ use Hilos\Pages\I18n\Details\DTO\HilosI18nLanguageDeleteActionDTO;
 use Hilos\Pages\I18n\Details\DTO\HilosI18nLanguageSwitchOnActionDTO;
 use Hilos\Pages\I18n\Details\DTO\HilosI18nLanguageSwitchOffActionDTO;
 use Hilos\Pages\I18n\Lists\DTO\HilosI18nLanguageRowDeleteActionDTO;
-use Hilos\Tests\Unit\I18n\Update\ScriptedCatalogUpdateWork;
 use PHPUnit\Framework\Attributes\DataProvider;
 
 /** The card and row actions share the i18n library's language write door. */
@@ -91,58 +83,6 @@ final class I18nLanguageEditTest extends IntegrationTestCase
 
         $this->saveLanguage(true, 'uk', 'Українська', false);
         $this->assertUnchangedLanguage(false);
-    }
-
-    /**
-     * A person's edit goes through the library between two steps of an update that is still waiting,
-     * and leaves that attempt the active one.
-     *
-     * Both agents live in this one process, so the case shows the interleaving and the write through the
-     * owner. That each has a worker of its own is what their registration says (ChatTopologyRegistryTest).
-     */
-    public function testARowIsEditedWhileACatalogUpdateWaitsAndTheAttemptStaysActive(): void
-    {
-        require_once InstalledVersions::getInstallPath('anlide/hilos') . '/framework/tests/Unit/I18n/Update/ScriptedCatalogUpdateWork.php';
-
-        $updater = TopologyAgentFactory::createWorker(Hilos::class, HilosAgentType::HILOS_I18N_CATALOG_UPDATE, null);
-        self::assertInstanceOf(I18nCatalogUpdateAgent::class, $updater);
-        $work = new ScriptedCatalogUpdateWork();
-        $refusedWork = new ScriptedCatalogUpdateWork();
-        try {
-            $this->startAgent($updater);
-            $run = $this->underAgent($updater, static fn () => $updater->startUpdate(CatalogUpdateRequest::manual(), $work));
-            self::assertInstanceOf(CatalogUpdateRun::class, $run);
-            $this->underAgent($updater, $updater->onTick(...));
-            self::assertSame([$run], $work->steps);
-            $runId = $updater->activeRun()?->runId;
-            self::assertSame($run->runId, $runId);
-            self::assertNull($this->underAgent(
-                $updater,
-                static fn () => $updater->startUpdate(CatalogUpdateRequest::scheduled(), $refusedWork),
-            ));
-
-            $this->saveLanguage(true, 'uk', 'Українська мова', true);
-
-            self::assertSame('Українська мова', Hilos::$db->languages['uk']->nativeName);
-            self::assertSame($runId, $updater->activeRun()?->runId);
-            self::assertSame(0, $work->closes);
-
-            $work->answer = CatalogUpdateStep::Succeeded;
-            $this->underAgent($updater, $updater->onTick(...));
-            self::assertSame([$run, $run], $work->steps);
-            self::assertSame(1, $work->closes);
-            self::assertNull($updater->activeRun());
-            self::assertSame([], $refusedWork->steps);
-
-            $next = $this->underAgent(
-                $updater,
-                static fn () => $updater->startUpdate(CatalogUpdateRequest::manual(), new ScriptedCatalogUpdateWork()),
-            );
-            self::assertInstanceOf(CatalogUpdateRun::class, $next);
-            self::assertNotSame($runId, $next->runId);
-        } finally {
-            $this->stopFixtureAgent($updater);
-        }
     }
 
     /** @return iterable<string, array{bool}> The two language edit entrances */

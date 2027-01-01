@@ -665,26 +665,37 @@ names in `personal()` follow the sixteen), `users_library` (`verifications`,
 also in `EXEMPT`, is an `InvalidTopologyException`.
 `EXEMPT` names each mounted framework collection that owes no participant and
 the reason (`AccountErasureExemption`): `accountDeletions` is a `Trace`;
-`accountOperations`, `accountOperationAssignments` and
-`accountOperationResults` are `ServiceRecord`;
+`accountOperations`, `accountOperationAssignments`, `accountOperationResults`,
+`accountMergeCopies` and `accountMergeFences` are `ServiceRecord`;
 `secondFactorTrustRestrictions` is `InstallationPolicy` (the policy of HIL-1900
 gives no participant, and the trusts it limits are the personal owner's);
 `files` is `ReferenceNullified`; `registrationReservations` and `authBlocks` are
 `OutsideAccount`; and `fileVariants`, `settings`, `verifierCircle`,
-`oauthProviders`, `languages`, `languageNames`, `countries`, `countryNames`,
-`locales`, `i18nReflows`, `webauthnRps`, `probeValues` and `moderationRules` are
-`NotPersonal`. Fourteen more are mounted only under a feature. Under
-`CHANGE_LOG`, `changeLogTables` and `changeLogFields` are `NotPersonal`, and
-`changeLogReceipts`, `changeLogEntries`, `changeLogChanges` and
-`changeLogValues` are `Trace`: the journal is not a store of personal data, and
-a receipt keeps an erased person's number by design
-([change-log.md](change-log.md)). Under `STATUS`, `statusIncidents`,
-`statusIncidentUpdates`, `statusWorks`, `statusWorkComponents`,
+`oauthProviders`, `llmProviderKeys`, `languages`, `languageNames`, `countries`,
+`countryNames`, `locales`, `i18nReflows`, `i18nCatalogUpdates`, `i18nCatalogWrites`,
+`webauthnRps`, `probeValues` and `moderationRules` are `NotPersonal`.
+The other 25 exemptions are for collections mounted only with their feature
+enabled. `CHANGE_LOG` mounts seven of those collections, `STATUS` eight,
+`CONTACTS` two and `ANALYTICS` eight.
+
+Under `CHANGE_LOG`, `changeLogTables`, `changeLogFields` and `changeLogBatches`
+are `NotPersonal`. The catalog marks `changeLogReceipts`, `changeLogEntries`,
+`changeLogChanges` and `changeLogValues` as `Trace`. A receipt keeps an erased
+person's number by design ([change-log.md](change-log.md)).
+Under `STATUS`, `statusIncidents`, `statusIncidentUpdates`, `statusWorks`, `statusWorkComponents`,
 `statusMaintenancePeriods`, `statusSilencePeriods` and `statusObservedComponents`
-are `NotPersonal`, since no Status table has an account column, and
-`statusSubscribers` is `OutsideAccount`: a subscriber is an address, not an
-account. With every feature on, the 22 covered and the 41 exempt collections are
-the 63 mounted framework collections, and a unit check holds that equality.
+are `NotPersonal`. The catalog marks `statusSubscribers` as `OutsideAccount`
+because a subscription belongs to an address.
+Under `CONTACTS`, `contactBlocks` and `contacts` hold public installation
+contacts and are `NotPersonal`.
+Under `ANALYTICS`, `analyticsVisitHeads` holds publication state and counters
+and is `NotPersonal`. The catalog marks `analyticsVisitSnapshots`,
+`analyticsVisitRecords`, `analyticsVisitEvents`, `analyticsVisitAnchors`,
+`analyticsVisitHolds`, `analyticsVisitUserTraces` and `analyticsVisitSlices`
+as `Trace` for the visit versions and evidence they hold ([analytics.md](analytics.md)).
+With every feature on, the erasure catalog accounts for all 73 mounted
+framework collections. A unit check verifies 22 covered and 51 exempt, with
+each mounted collection listed exactly once.
 
 `AccountErasureCensus::of($circle, $catalog)` returns the
 `AccountOperationExpectation` list, by the accounts of the circle in its order

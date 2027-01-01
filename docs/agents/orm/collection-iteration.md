@@ -24,6 +24,26 @@ is fixed:
 There is no cursor on the collection object, so there is nothing to park and
 nothing to restore.
 
+A database Object walk is structural. Its iterator and keys describe held
+membership, as do an Object existence check and the in-memory count. In
+ordinary View collections (`DbCollection::validatesHeldItemsOnRead() === false`),
+a walk, `first()`, `last()`, and manual-selection reads reuse cached wrappers
+and return saved manual items without checking `isAvailableForRead()` or
+replacing cached wrappers against the store's current `Object`. Only
+collections overriding `validatesHeldItemsOnRead()` to `true` (such as
+`I18nCatalogUpdates`) validate `isAvailableForRead()` on each candidate and
+replace stale cached wrappers with the current `Object` in automatic mode; for
+those collections, a manual selection can keep a slot that its walk skips while
+its `count()` still counts the saved slots.
+
+A read of a catalog history row can retry a failed primary refresh at the
+point it is considered for a View walk, a collection edge or a predicate.
+Confirmed absence skips the candidate. A failed primary read leaves the same
+row pending and propagates the read error. When `validatesHeldItemsOnRead()` is
+`true`, `first()` and `last()` stop at the first available candidate from their
+respective edge. Object edges honor a promised whole load and can read the held
+edge of a partial KEY collection.
+
 ## Workflow
 
 1. Walk the collection directly. Do not collect the keys into an array first in

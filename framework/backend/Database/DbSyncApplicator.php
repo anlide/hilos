@@ -14,6 +14,7 @@ use Hilos\Core\Sync\DTO\DbSyncUpdatedSignalData;
 use Hilos\Core\Exception\LogicException;
 use Hilos\Database\Context\HilosDbContext;
 use Hilos\Database\Entity\Item\Entity;
+use Hilos\Database\Object\Collection\I18nCatalogUpdates as ObjectI18nCatalogUpdates;
 use Hilos\Database\Object\Exception\ObjectGetIdStringNotImplementedException;
 use Hilos\Database\Object\Item\Object_;
 use Hilos\Database\Object\Objects;
@@ -42,9 +43,10 @@ final class DbSyncApplicator
      * lazy loading exists to avoid. Nothing is lost either way: the row is in the database, and
      * a later read fetches it.
      *
-     * A row created on THIS node is taken as it always was. The two are not the same question:
-     * something in this process just wrote that row, and it is about to be read.
+     * For ordinary caches, a row created by another worker on this node is admitted on a miss.
      * Cacheless stores announce an incoming creation from either node without retaining its row.
+     * Catalog history refreshes held keys and admits new keys only to complete caches.
+     * The primary supplies their current membership for creations from either origin.
      *
      * @param DbSyncCreatedSignalData $data Full created row payload from another process
      * @param bool $skipSelfBroadcastCheck When true, ignores echoes of this process's own sync write
@@ -82,6 +84,9 @@ final class DbSyncApplicator
             return new DbSyncApplyResult(true);
         }
 
+        if ($data->collectionKey === HilosDbContext::i18nCatalogUpdates && $collection instanceof ObjectI18nCatalogUpdates) {
+            return self::applyHistory($collection, $data->idString, $collection->isAllLoaded());
+        }
         if ($collection->cachesRows() && $originNodeId !== null && !$collection->isAllLoaded()) {
             return new DbSyncApplyResult(true);
         }
@@ -125,6 +130,7 @@ final class DbSyncApplicator
      * ({@see Object_::applyDbSyncUnmappedUpdate()}, HIL-1080). A row this process does not hold
      * is left alone, and not read in to be told. A cacheless store announces the fact directly,
      * including an unmapped update, without fetching a row or changing snapshots already handed out.
+     * A held catalog history row is refreshed from the primary because the diff can arrive late.
      *
      * @param DbSyncUpdatedSignalData $data Diff payload from another process
      * @param bool $skipSelfBroadcastCheck When true, ignores echoes of this process's own sync write
@@ -155,6 +161,9 @@ final class DbSyncApplicator
             return new DbSyncApplyResult(true);
         }
 
+        if ($data->collectionKey === HilosDbContext::i18nCatalogUpdates && $collection instanceof ObjectI18nCatalogUpdates) {
+            return self::applyHistory($collection, $data->idString, false);
+        }
         if (!$collection->cachesRows()) {
             SourceChangeBus::whileApplyingRemote(static function () use ($collection, $data): void {
                 SourceChangeBus::publish(SourceChange::dbUpdated(
@@ -219,6 +228,9 @@ final class DbSyncApplicator
             return new DbSyncApplyResult(true);
         }
 
+        if ($data->collectionKey === HilosDbContext::i18nCatalogUpdates && $collection instanceof ObjectI18nCatalogUpdates) {
+            return new DbSyncApplyResult(true, $collection->applyHistoryDeletion($data->idString) !== null);
+        }
         if (!$collection->cachesRows()) {
             SourceChangeBus::whileApplyingRemote(static function () use ($collection, $data): void {
                 SourceChangeBus::publish(SourceChange::dbDeleted(
@@ -241,6 +253,21 @@ final class DbSyncApplicator
         }
 
         return new DbSyncApplyResult(true, $changed);
+    }
+
+    /**
+     * @param ObjectI18nCatalogUpdates $collection Worker history cache
+     * @param string $id History key of the accepted frame
+     * @param bool $admitNew Whether this creation should enter an empty slot
+     * @return DbSyncApplyResult The original fact remains available to browser and agent consumers
+     * @throws HilosException When the fresh read or mirror repair fails
+     */
+    private static function applyHistory(ObjectI18nCatalogUpdates $collection, string $id, bool $admitNew): DbSyncApplyResult
+    {
+        if (!$admitNew && !isset($collection[$id])) {
+            return new DbSyncApplyResult(true);
+        }
+        return new DbSyncApplyResult(true, $collection->applyHistorySync($id) !== null);
     }
 
     /**

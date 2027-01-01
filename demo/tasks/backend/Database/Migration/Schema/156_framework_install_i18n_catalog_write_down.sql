@@ -1,0 +1,2 @@
+-- hilos-framework: {"format":1,"kind":"install","units":["i18n_catalog_write"],"parts":[{"changeId":"20261231114842615814_HIL-2953_i18n_catalog_write","unit":"i18n_catalog_write","upSha256":"d38fe4db7768f0d8b3a55aaaf09b16b487a242d8162c05ebebafb1dd79d09927","downSha256":"36aef10a740067a91087297727079879d5ae95effea28d70e62527d1406c9cc9"}],"upSha256":"d38fe4db7768f0d8b3a55aaaf09b16b487a242d8162c05ebebafb1dd79d09927","downSha256":"36aef10a740067a91087297727079879d5ae95effea28d70e62527d1406c9cc9"}
+DROP TABLE IF EXISTS `hilos_i18n_catalog_write`;

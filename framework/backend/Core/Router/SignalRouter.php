@@ -1555,8 +1555,8 @@ class SignalRouter
      * recognizes its own echo by ({@see self::shouldSkipDbSyncApply()}), and it tells
      * that echo from another writer's change to the same row.
      *
-     * Under an open transaction the frame is queued when the outermost level commits,
-     * and a rollback drops it.
+     * Under an open transaction the frame waits for the outermost commit. A rollback drops it.
+     * A witnessed history write keeps its original frame until a lost commit reply is resolved.
      *
      * @param string $signalName Signal name (e.g. SignalConstants::DB_SYNC_CREATED)
      * @param DbSyncSignalDataInterface $signalData Signal data with collectionKey and idString
@@ -1573,14 +1573,16 @@ class SignalRouter
             return;
         }
 
-        Database::afterCommit(function () use ($signalName, $signalData): void {
+        $announce = function () use ($signalName, $signalData): void {
             $this->queueSignal(
                 signalSource: new SignalSource(SignalSource::DB),
                 signalType: new SignalType($signalName),
                 signalName: new SignalName($signalName),
                 signalData: $signalData->withEmitter($this->emitter),
             );
-        }, $connectionIndex);
+        };
+        Database::catalogCapture($signalData->collectionKey, $connectionIndex)?->claim($signalData)?->retain($announce);
+        Database::afterCommit($announce, $connectionIndex);
     }
 
     /**

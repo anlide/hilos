@@ -26,6 +26,7 @@ use Hilos\Database\Exception\SqlRuntime\OutOfRangeValueException;
 use Hilos\Database\Exception\SqlRuntime\QueryExecutionTimeoutException;
 use Hilos\Database\Exception\SqlRuntime\SyntaxErrorException;
 use Hilos\Database\Exception\SqlRuntime\TableNotFoundException;
+use Throwable;
 
 /**
  * Maps MySQL error codes to typed database exceptions.
@@ -68,6 +69,7 @@ final class MysqlExceptionMapper
      * @param int $errno MySQL error number
      * @param string $error Error message
      * @param string $query SQL query that failed
+     * @param ?Throwable $previous Driver diagnostic that caused this failure
      * @throws DataTooLongException When a value exceeds the column length
      * @throws DeadlockDetectedException When InnoDB detects a deadlock
      * @throws DivisionByZeroException When a query divides by zero
@@ -82,7 +84,7 @@ final class MysqlExceptionMapper
      * @throws TableNotFoundException When a referenced table does not exist
      * @throws DatabaseRuntimeException When MySQL reports another runtime query error
      */
-    public static function runtimeException(int $errno, string $error, string $query): never
+    public static function runtimeException(int $errno, string $error, string $query, ?Throwable $previous = null): never
     {
         $queryPreview = strlen($query) > DatabaseException::QUERY_PREVIEW_MAX_LENGTH
             ? substr($query, 0, DatabaseException::QUERY_PREVIEW_MAX_LENGTH) . '...'
@@ -93,20 +95,20 @@ final class MysqlExceptionMapper
         }
 
         $exception = match ($errno) {
-            DataTooLongException::MYSQL_ERROR_CODE => new DataTooLongException($detailedMessage, $errno),
-            DeadlockDetectedException::MYSQL_ERROR_CODE => new DeadlockDetectedException($detailedMessage, $errno),
-            DivisionByZeroException::MYSQL_ERROR_CODE => new DivisionByZeroException($detailedMessage, $errno),
-            DuplicateEntryException::MYSQL_ERROR_CODE => new DuplicateEntryException($detailedMessage, $errno),
+            DataTooLongException::MYSQL_ERROR_CODE => new DataTooLongException($detailedMessage, $errno, $previous),
+            DeadlockDetectedException::MYSQL_ERROR_CODE => new DeadlockDetectedException($detailedMessage, $errno, $previous),
+            DivisionByZeroException::MYSQL_ERROR_CODE => new DivisionByZeroException($detailedMessage, $errno, $previous),
+            DuplicateEntryException::MYSQL_ERROR_CODE => new DuplicateEntryException($detailedMessage, $errno, $previous),
             ForeignKeyConstraintException::MYSQL_ERROR_CODES[0],
-            ForeignKeyConstraintException::MYSQL_ERROR_CODES[1] => new ForeignKeyConstraintException($detailedMessage, $errno),
-            LockWaitTimeoutException::MYSQL_ERROR_CODE => new LockWaitTimeoutException($detailedMessage, $errno),
-            OutOfRangeValueException::MYSQL_ERROR_CODE => new OutOfRangeValueException($detailedMessage, $errno),
-            SyntaxErrorException::MYSQL_ERROR_CODE => new SyntaxErrorException($detailedMessage, $errno),
-            TableNotFoundException::MYSQL_ERROR_CODE => new TableNotFoundException($detailedMessage, $errno),
-            QueryExecutionTimeoutException::MYSQL_ERROR_CODE => new QueryExecutionTimeoutException($detailedMessage, $errno),
-            LostConnectionException::MYSQL_ERROR_CODE => new LostConnectionException($detailedMessage, $errno),
-            GoneAwayException::MYSQL_ERROR_CODE => new GoneAwayException($detailedMessage, $errno),
-            default => new DatabaseRuntimeException($detailedMessage, $errno),
+            ForeignKeyConstraintException::MYSQL_ERROR_CODES[1] => new ForeignKeyConstraintException($detailedMessage, $errno, $previous),
+            LockWaitTimeoutException::MYSQL_ERROR_CODE => new LockWaitTimeoutException($detailedMessage, $errno, $previous),
+            OutOfRangeValueException::MYSQL_ERROR_CODE => new OutOfRangeValueException($detailedMessage, $errno, $previous),
+            SyntaxErrorException::MYSQL_ERROR_CODE => new SyntaxErrorException($detailedMessage, $errno, $previous),
+            TableNotFoundException::MYSQL_ERROR_CODE => new TableNotFoundException($detailedMessage, $errno, $previous),
+            QueryExecutionTimeoutException::MYSQL_ERROR_CODE => new QueryExecutionTimeoutException($detailedMessage, $errno, $previous),
+            LostConnectionException::MYSQL_ERROR_CODE => new LostConnectionException($detailedMessage, $errno, $previous),
+            GoneAwayException::MYSQL_ERROR_CODE => new GoneAwayException($detailedMessage, $errno, $previous),
+            default => new DatabaseRuntimeException($detailedMessage, $errno, $previous),
         };
 
         $exception->setMysqlError($errno, $error);

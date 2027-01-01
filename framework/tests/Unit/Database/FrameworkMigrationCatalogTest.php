@@ -250,7 +250,7 @@ final class FrameworkMigrationCatalogTest extends TestCase
         $this->assertSame(
             [
                 'migration', 'migration_claim', 'admin_view_mode_latch', 'database_marker', 'user', 'session',
-                'language', 'country', 'locale', 'language_name', 'country_name', 'i18n_reflow',
+                'language', 'country', 'locale', 'language_name', 'country_name', 'i18n_reflow', 'i18n_catalog_update', 'i18n_catalog_write',
             ],
             array_column($units, 'key'),
         );
@@ -258,6 +258,7 @@ final class FrameworkMigrationCatalogTest extends TestCase
         $this->assertSame(['language', 'country'], $byKey['locale']->dependencies);
         $this->assertSame(['language', 'locale'], $byKey['language_name']->dependencies);
         $this->assertSame(['country', 'language', 'locale'], $byKey['country_name']->dependencies);
+        $this->assertSame(['i18n_catalog_update'], $byKey['i18n_catalog_write']->dependencies);
     }
 
     /** The same aggregate covers raw facts and every visit Entity. */

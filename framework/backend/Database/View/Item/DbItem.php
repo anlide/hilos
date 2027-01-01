@@ -226,7 +226,7 @@ abstract class DbItem
      * @return array<string, mixed> Item data as associative array
      * @throws LogicException When an override reads a related collection whose class constants are not configured
      * @throws InvalidArgumentException When an override reads a related collection whose object type does not match it
-     * @throws DatabaseException When an override reads a related row that is not loaded yet and loading it fails
+     * @throws DatabaseException When a stored snapshot or a related row cannot be loaded
      */
     public function toArray(
         bool $withId = true,

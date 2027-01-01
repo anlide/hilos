@@ -21,6 +21,9 @@ final class DatabaseSql
 
     public const string SQL_NULL = 'NULL';
 
+    /** MariaDB applies this row lock timeout for the INSERT alone. */
+    public const string INSERT_NOWAIT = 'SET STATEMENT innodb_lock_wait_timeout=0 FOR INSERT INTO ';
+
     /**
      * The transaction statements never reach mysqli as text — the driver has its own calls for
      * them — so they exist to name the failing operation in an exception. ROLLBACK TO SAVEPOINT

@@ -5,8 +5,10 @@ declare(strict_types=1);
 namespace Hilos\Database\Transaction;
 
 use Closure;
+use Hilos\Database\DatabaseException;
 use Hilos\Runtime\Snapshot\RtVersionStore;
 use Hilos\Runtime\Snapshot\RtVersionTransaction;
+use Throwable;
 
 /**
  * One level of the transaction stack a database connection carries.
@@ -28,9 +30,9 @@ use Hilos\Runtime\Snapshot\RtVersionTransaction;
  * connection — BEGIN for the outermost, SAVEPOINT for a nested one — so a transaction that
  * touched only the runtime never needs a connection at all.
  *
- * An opened level remembers the number of the connection's session its BEGIN or SAVEPOINT
- * stood on. The connection moves its own number whenever its session ends or is replaced, so a
- * level whose number no longer matches the connection's belongs to a session that is gone.
+ * A level remembers the session of its acknowledged BEGIN or SAVEPOINT. An uncertain BEGIN
+ * also binds its level to that session before the connection is retired. A level whose number
+ * no longer matches the connection's belongs to a session that is gone.
  *
  * A rollback marks the level as rolling back and leaves it on the stack until its journal has
  * run and its SQL is rolled back, so the level owns its connection through its own rollback:
@@ -39,13 +41,17 @@ use Hilos\Runtime\Snapshot\RtVersionTransaction;
  * lost link only after its whole journal. The stack's readers see the level under it as the
  * innermost one.
  *
- * A level whose commit failed is marked failed rather than removed: the caller's own
- * rollback closes it, and removing it early would hand that rollback to the parent level.
+ * A known commit failure leaves the failed level for the caller's rollback to close.
+ * A lost physical commit reply for witnessed catalog writes hands their facts to the
+ * waiting caller and closes the failed root after undo.
  */
 final class TransactionLevel
 {
     /** Name prefix of a savepoint; the depth of the level completes it. */
     public const string SAVEPOINT_PREFIX = 'hilos_tx_';
+
+    /** @internal Active only between locking the tail and finishing this history pair. */
+    public private(set) ?CatalogHistoryCapture $catalogCapture = null;
 
     /** @var list<Closure> Announcements waiting for the commit, in the order they were made */
     private array $held = [];
@@ -59,6 +65,14 @@ final class TransactionLevel
     /** Number of the connection's session the level's BEGIN or SAVEPOINT stood on; null until it reaches the server */
     private ?int $session = null;
 
+    /** Identity of the physical root's BEGIN, when the server exposed it at opening. */
+    private ?string $beginEvent = null;
+
+    /** @var list<CatalogHistoryWrite> Completed history mutations in statement order */
+    private array $catalogWrites = [];
+
+    private bool $writingCatalog = false;
+    private bool $rollbackOnly = false;
     private bool $failed = false;
 
     /** Whether the rollback of this level is running: its journal and its SQL are not finished, and it still stands on the stack */
@@ -81,6 +95,74 @@ final class TransactionLevel
     }
 
     /**
+     * @internal A mirror may call application code before the witness is stored.
+     *
+     * @param Closure(): mixed $mutation History and its witness
+     * @return mixed Provisional result
+     * @throws DatabaseException When another mutation is incomplete or the transaction must roll back
+     * @throws Throwable Whatever the mutation raises
+     */
+    public function writeCatalogHistory(Closure $mutation): mixed
+    {
+        if ($this->writingCatalog || $this->rollbackOnly) {
+            $this->requireRollback();
+            throw new DatabaseException('The transaction cannot accept another catalog history write.');
+        }
+        $this->writingCatalog = true;
+        try {
+            return $mutation();
+        } catch (Throwable $failure) {
+            $this->requireRollback();
+            throw $failure;
+        } finally {
+            $this->catalogCapture = null;
+            $this->writingCatalog = false;
+        }
+    }
+
+    /** @param CatalogHistoryWrite $write Operation assigned under the tail lock */
+    public function captureCatalogWrite(CatalogHistoryWrite $write): void
+    {
+        $this->catalogCapture = $write->facts;
+    }
+
+    /** @internal A failed history pair invalidates the entire application transaction, even if caught. */
+    public function requireRollback(): void
+    {
+        for ($level = $this; $level !== null && $level->testScope === null; $level = $level->parent) {
+            $level->rollbackOnly = true;
+        }
+    }
+
+    /** @return bool Whether a history mutation still owns the level */
+    public function isWritingCatalog(): bool
+    {
+        return $this->writingCatalog;
+    }
+
+    /** @return bool Whether SQL and memory still need to be rolled back */
+    public function isRollbackOnly(): bool
+    {
+        return $this->rollbackOnly;
+    }
+
+    /**
+     * @internal Retains a pair only after both writes.
+     *
+     * @param CatalogHistoryWrite $write Actual mutation with its assigned keys
+     */
+    public function recordCatalogWrite(CatalogHistoryWrite $write): void
+    {
+        $this->catalogWrites[] = $write;
+    }
+
+    /** @return list<CatalogHistoryWrite> Ordered witnesses of this level and released children */
+    public function catalogWrites(): array
+    {
+        return $this->catalogWrites;
+    }
+
+    /**
      * @param Closure $announce Announcement to make once the transaction commits
      */
     public function hold(Closure $announce): void
@@ -89,7 +171,8 @@ final class TransactionLevel
     }
 
     /**
-     * Hands over the held announcements and keeps none of them.
+     * Hands over the held announcements and keeps none of them. A savepoint has already
+     * passed its witnesses to its parent by the time the parent takes these entries.
      *
      * @return list<Closure> Announcements in the order they were held
      */
@@ -97,6 +180,7 @@ final class TransactionLevel
     {
         $held = $this->held;
         $this->held = [];
+        $this->catalogWrites = [];
 
         return $held;
     }
@@ -107,6 +191,8 @@ final class TransactionLevel
     public function dropHeld(): void
     {
         $this->held = [];
+        $this->catalogCapture = null;
+        $this->catalogWrites = [];
     }
 
     /**
@@ -189,13 +275,25 @@ final class TransactionLevel
     }
 
     /**
-     * Marks the MySQL part of the level as open: BEGIN sent for the outermost, SAVEPOINT for a nested one.
+     * Binds the level to the session of its confirmed BEGIN/SAVEPOINT or its disputed BEGIN.
      *
-     * @param int $session Number of the connection's session the statement stood on
+     * @param int $session Number of the connection's session that received or may have received the statement
      */
     public function markOpened(int $session): void
     {
         $this->session = $session;
+    }
+
+    /** @param ?string $event Identity observed immediately after the physical BEGIN */
+    public function recordBeginEvent(?string $event): void
+    {
+        $this->beginEvent = $event;
+    }
+
+    /** @internal Event to match when checking whether the physical BEGIN still stands. */
+    public function beginEvent(): ?string
+    {
+        return $this->beginEvent;
     }
 
     /**
@@ -215,15 +313,17 @@ final class TransactionLevel
     }
 
     /**
-     * Marks the level as one whose commit failed and whose database side is already rolled back.
+     * Marks the level as unable to commit and ends its rollback guard.
      */
     public function markFailed(): void
     {
         $this->failed = true;
+        $this->rollingBack = false;
+        $this->beginEvent = null;
     }
 
     /**
-     * @return bool Whether the commit of this level failed
+     * @return bool Whether this level has failed and remains for its caller to close
      */
     public function isFailed(): bool
     {
@@ -234,7 +334,7 @@ final class TransactionLevel
      * Marks the level as one whose rollback has begun and is not finished.
      *
      * The level keeps its place on the stack, and with it the connection, until its journal has
-     * run and its SQL is rolled back; the mark never comes off, the level leaves the stack instead.
+     * run and its SQL is rolled back. It then leaves the stack or stands as failed for the caller.
      */
     public function markRollingBack(): void
     {

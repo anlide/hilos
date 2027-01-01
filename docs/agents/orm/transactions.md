@@ -39,10 +39,9 @@ and a call with no transaction open, writes nothing.
 
 One transaction covers the database and the memory of this process — the row
 cache and the runtime. While it is open, the announcements of its writes wait.
-The commit of the outermost level releases them in the order the writes were
-made; a rollback drops them, and so does a commit that fails. Nothing outside
-the transaction learns of a change that may never stand, and a rollback puts the
-memory back as it was before the transaction, with the rows.
+The outermost commit releases them in write order. A rollback or a confirmed
+commit failure drops them and restores the earlier memory. A lost commit
+reply for catalog history has its own recovery path below.
 
 ## Named transaction entry point
 
@@ -140,6 +139,49 @@ try {
 }
 ```
 
+## A lost commit reply for catalog history
+
+An application transaction can include several catalog history writes. A
+savepoint release hands the parent the ordered witnesses and the original
+source reactions and DB sync frames with them. A normal commit still uses the
+ordinary queue once. Only an uncertain reply to a physical commit that
+included these writes gives the caller a
+`CatalogHistoryCommitUnknownException`. Its `commit` retains that group's
+history facts across memory undo and removal of the failed root.
+
+Keep the same `CatalogHistoryCommit` outside the primary transaction.
+`isCommitted()` checks the original witnesses. A complete match proves commit,
+and a competing first witness can rule out the group. Missing or contradictory
+evidence and failed reads leave the result open. `settle()` can also try to
+append a barrier at the original group's first assigned number when the
+witness read is empty and the predecessor still matches. The barrier checks
+the grants for each original write. For an item update, it uses the history key
+saved with the witness, which survives ORM undo. The barrier publishes no
+history change. After the barrier attempt, `settle()` reads the original group
+again. If the barrier loses its COMMIT reply, subsequent calls on the same
+object wait for that barrier's outcome at that same number.
+After an exact match the caller must still let the ORM read current history
+on the primary. It reads each distinct history key before changing any of the
+retained rows or releasing any facts. The waiting object captures the
+writers' Objects and their available cache addresses before undo, including
+a held Object and its cached View at the global address used by the mirror
+subscriber. Capturing a held pair uses memory and leaves a cold key cold.
+
+A later change wins in memory. Confirmed absence drops known membership and
+makes separately held references unavailable. The release repairs mirrors
+and restores surviving wrappers before handing original facts to the
+transport queue and source reaction dispatcher in write order. For an
+insertion the returned View has priority. For an update the candidate comes
+from the cache of the retained Object. Restoration checks the owning View
+collection, key and current Object after mirror repair.
+
+A subscriber failure follows the usual announcement failure rules. The
+commit still stands and a repeat on that waiting object sends nothing again.
+Delivery to an individual subscriber can be interrupted by a subscriber
+failure or by process loss. A mixed transaction's caller reconciles its other
+collections before continuing. Do not replay the transaction callback or
+unrelated announcements.
+
 ## Nesting
 
 A plain `Database::transactionStart()` never nests. Called while a transaction
@@ -216,16 +258,24 @@ applied after it ends.
 
 A start sends no SQL and needs no connection. The first query on the connection
 sends `BEGIN`, then a `SAVEPOINT` for every nested level started since, in
-order; a refused `BEGIN` or savepoint reaches the caller of that query, and the
-levels stay unopened. So a transaction that touches only the runtime never opens
-its MySQL part at all — the master holds no database connection, and work of
-that kind needs none. A level that never reached the server commits and rolls
-back without SQL. The ban on reconnecting inside a transaction holds from the
-`BEGIN` until the transaction leaves the stack — to the very end of its
-rollback, the steps of that rollback included: before the `BEGIN` the server
-holds no transaction to lose, and a level being rolled back still owns its
-session. A closed connection fails only
-the levels that reached the server.
+order. A confirmed refusal reaches the caller of the query and leaves the
+affected level unopened. An uncertain reply to `BEGIN` or `SAVEPOINT` retires
+the session and fails the stack on that connection. A transaction that touches
+only the runtime commits and rolls back without SQL.
+
+An acknowledged `BEGIN` binds the root to its session before transaction
+diagnostics run. A successful empty diagnostic or a confirmed unavailable
+instrumentation table leaves the root usable; without a Performance Schema
+event, a catalog-history transaction fails closed on a later lock timeout or
+savepoint failure, while an ordinary transaction checks session variables
+(`@@in_transaction` / `@@innodb_rollback_on_timeout`) before keeping its
+connection. A diagnostic failure that leaves the original `BEGIN` in doubt
+retires the session before application SQL can run. When a physical root drops
+its link — immediately on `2006`/`2013` for catalog-history transactions, test
+rollback scopes, no-retry read boundaries, and rolling-back snapshots, or at
+failed commit/rollback for ordinary transactions that retain the dead handle —
+it and its children fail. The connection cannot be reopened while that root
+stands, including through every undo step and until its caller closes it.
 
 ## What a rollback restores
 
@@ -259,15 +309,15 @@ than any error; the SQL's failure is raised if there is one, otherwise the first
 failed step's (`MemoryRollbackFailedException` around anything outside the Hilos
 tree), and the rest are logged with the connection and the level.
 
-The level stays on its stack until its rollback ends, and owns its connection
-that long. A step's own SQL runs on the level's session, but a step neither
-starts nor ends a transaction of that connection: a start is refused with
-`NestedTransactionRefusedException`, a commit with `TransactionNotOpenException`,
-and a rollback does nothing. Let through, a `BEGIN` would commit the rows the
-rollback is taking back, and a commit or a rollback would end the level under
-it. A connection lost on the way does not cut the journal short: the level being
-rolled back plays its whole journal first, and only then do the levels under it
-fail, innermost first.
+The level stays on its stack until its rollback ends and owns its connection
+that long. A step's own SQL runs while the original session is still usable.
+A step cannot start or end a transaction on that connection. A start is refused
+with `NestedTransactionRefusedException`, a commit with
+`TransactionNotOpenException`, and a rollback does nothing. A connection lost
+on the way does not cut the journal short. The level already rolling back
+finishes its whole journal first and the levels under it then fail, innermost
+first. During cleanup after a loss, the top caller's level stays on the stack
+through all journals on that connection.
 
 **Write through the doors.** Raw SQL, ordinary direct Entity saves and RT field
 edits without `sync()` leave no undo step. The rollback still forgets rows read
@@ -314,11 +364,14 @@ own policy.
   MySQL. After a commit made outside any handler whose released announcement
   failed, the caller's catch rolls back a transaction that already stands, and
   loses nothing by it.
-- **A commit that fails** — `COMMIT` or `RELEASE SAVEPOINT` refused — rolls its
-  own level back, puts its memory back, drops what the level held and leaves the
-  level standing as *failed*. The caller's rollback closes it without SQL; a
-  second commit of it is refused. The level is not removed early on purpose: in
-  a nested chain the caller's rollback would otherwise reach the parent.
+- **A known failure at the commit boundary** rolls its own level back, puts
+  its memory back, drops what the level held and leaves the level standing as
+  *failed*. This includes an error draining the preceding SQL before `COMMIT`
+  or `RELEASE SAVEPOINT`. The caller's rollback closes the level without SQL,
+  and a second commit of that level is refused. Keeping the level lets the
+  caller close it without rolling back its parent. After physical rollback,
+  application SQL on a retained failed root is refused until the caller closes
+  it, even when the connection is still live.
 - **A released announcement that fails** does not fail the commit. The commit
   returns and the caller goes its success path. Every failed announcement of that
   commit, wrapped in one `AnnouncementFailedException` — a Hilos exception too, so
@@ -333,12 +386,13 @@ own policy.
   would autocommit, and the commit would release announcements of rows the
   broken transaction never wrote. The query fails to the caller, whose catch
   rolls back. Closing the connection by hand under such a transaction leaves the
-  level failed the same way, with its memory already put back. Replacing the
-  session by hand is refused: `Database::connect()` under a transaction that
-  reached the server and has not failed throws `DatabaseConnectionException`
-  before a new session opens, and the transaction keeps its own. The query of a
-  rollback step after a lost link is not sent on a new session either: the step
-  hears the loss, since the level it rolls back still owns the connection.
+  level failed the same way, with its memory already put back. A level bound
+  to a session by a confirmed `BEGIN` or `SAVEPOINT` or a disputed `BEGIN`
+  holds its connection until the level leaves the stack, including during undo
+  and while failed. `Database::connect()` throws `DatabaseConnectionException`
+  before opening a replacement. A rollback step may use the original live
+  transaction for SQL. After a lost link, the query is refused while the level
+  still owns the connection.
 
 ## Anti-Patterns
 

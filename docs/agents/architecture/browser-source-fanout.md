@@ -20,9 +20,37 @@ state and does not decide which frontend collections changed.
 3. The worker turns the sync payload into `SourceChange` via its browser
    source-change recording path.
 4. The worker records the source fact in `Hilos::$browser`.
-5. The daemon applies/broadcasts the sync to workers.
-6. Every other worker applies the sync and records the same source fact in its
-   own browser context.
+5. The daemon forwards the sync to interested workers. It skips local
+   application for DB collections named by `DbSyncAdmission::transportOnly()`.
+6. A receiving worker applies the sync and records the accepted source fact
+   in its own browser context.
+
+For catalog history, the master forwards local and peer facts without
+applying them. The receiving worker checks the primary on a create or update
+for a held key, or on a create for a complete cache. In a partial cache, a
+create from either origin or an update for an unheld key leaves the read to
+the first lookup. That lookup reads the current primary row, which may have
+changed again or been deleted. The worker passes accepted facts to its browser
+and agent handlers with the writer's original values.
+
+If a primary read to refresh a held row fails, the next access that needs
+that row retries any refresh still pending. This includes a View walk and
+serialization, a collection edge or a candidate passed to a reading
+predicate. The open-attempt scan can settle a pending refresh for a row it
+finds on the primary outside a transaction or test rollback scope. It
+installs all selected rows before the first mirror callback. The history
+store delivers the scan's local repairs as AppliedRemote in application
+order. A callback can apply a history sync or settle a pending read in the
+same store. Its repair follows the queued scan repairs, including any
+earlier change for the same key. If a mirror throws, delivery stops, the
+outstanding notifications are discarded, and the subscriber error reaches
+the caller. A row outside the scan's filter may still exist. A later fact
+can leave a new refresh for the walk to settle.
+
+Structural Object walks and membership checks leave the refresh pending.
+Confirmed absence removes the row from the cache and from the read result.
+An accepted delete repairs the mirrors from the held snapshot and clears a
+pending refresh without reading the primary.
 
 The originating worker receives its daemon echo too, but it recognizes its own
 broadcast and does not record the fact a second time. Every DB and RT sync

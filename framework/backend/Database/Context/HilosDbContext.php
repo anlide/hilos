@@ -60,6 +60,8 @@ use Hilos\Database\View\Collection\Languages as DbCollectionLanguages;
 use Hilos\Database\View\Collection\LanguageNames as DbCollectionLanguageNames;
 use Hilos\Database\View\Collection\Locales as DbCollectionLocales;
 use Hilos\Database\View\Collection\I18nReflows as DbCollectionI18nReflows;
+use Hilos\Database\View\Collection\I18nCatalogUpdates as DbCollectionI18nCatalogUpdates;
+use Hilos\Database\View\Collection\I18nCatalogWrites as DbCollectionI18nCatalogWrites;
 use Hilos\Database\View\Collection\ProbeValues as DbCollectionProbeValues;
 use Hilos\Database\View\Collection\ModerationRules as DbCollectionModerationRules;
 use Hilos\Database\View\Collection\LlmProviderKeys as DbCollectionLlmProviderKeys;
@@ -147,6 +149,8 @@ use Hilos\Database\Actions\Collection\LanguagesActions;
 use Hilos\Database\Actions\Collection\LanguageNamesActions;
 use Hilos\Database\Actions\Collection\LocalesActions;
 use Hilos\Database\Actions\Collection\I18nReflowsActions;
+use Hilos\Database\Actions\Collection\I18nCatalogUpdatesActions;
+use Hilos\Database\Actions\Collection\I18nCatalogWritesActions;
 use Hilos\Database\Actions\Collection\ProbeValuesActions;
 use Hilos\Database\Actions\Collection\LlmProviderKeysActions;
 use Hilos\Database\Actions\Collection\ModerationRulesActions;
@@ -181,6 +185,8 @@ use Hilos\Database\Actions\Item\ContactBlockActions;
 use Hilos\Database\Actions\Item\CountryActions;
 use Hilos\Database\Actions\Item\CountryNameActions;
 use Hilos\Database\Actions\Item\I18nReflowActions;
+use Hilos\Database\Actions\Item\I18nCatalogUpdateActions;
+use Hilos\Database\Actions\Item\I18nCatalogWriteActions;
 use Hilos\Database\Actions\Item\ProbeValueActions;
 use Hilos\Database\Actions\Item\ModerationRuleActions;
 use Hilos\Database\Actions\Item\DataExportActions;
@@ -263,6 +269,8 @@ use Hilos\Database\Exception\InvalidMountedCollectionException;
  * @property-read DbCollectionCountryNames $countryNames
  * @property-read DbCollectionLocales $locales
  * @property-read DbCollectionI18nReflows $i18nReflows Fingerprint of the catalog last taken into the reference tables
+ * @property-read DbCollectionI18nCatalogUpdates $i18nCatalogUpdates History of external update attempts and built-in catalog events
+ * @property-read DbCollectionI18nCatalogWrites $i18nCatalogWrites Storage for catalog history write evidence
  * @property-read DbCollectionProbeValues $probeValues Synthetic cluster database probe values
  * @property-read DbCollectionModerationRules $moderationRules Administrators' own rules per moderation kind
  * @property-read DbCollectionLlmProviderKeys $llmProviderKeys Private key configuration of remote LLM providers
@@ -396,6 +404,10 @@ abstract class HilosDbContext extends DbContext
     public const string locale = 'locale';
     public const string i18nReflows = 'i18nReflows';
     public const string i18nReflow = 'i18nReflow';
+    public const string i18nCatalogUpdates = 'i18nCatalogUpdates';
+    public const string i18nCatalogUpdate = 'i18nCatalogUpdate';
+    public const string i18nCatalogWrites = 'i18nCatalogWrites';
+    public const string i18nCatalogWrite = 'i18nCatalogWrite';
     public const string probeValues = 'probeValues';
     public const string moderationRules = 'moderationRules';
     public const string llmProviderKeys = 'llmProviderKeys';
@@ -751,6 +763,20 @@ abstract class HilosDbContext extends DbContext
             DbCollectionI18nReflows::class,
             I18nReflowsActions::class,
             I18nReflowActions::class,
+        );
+        $this->mountFramework(
+            self::i18nCatalogUpdates,
+            Objects::LAZY_STRATEGY_KEY,
+            DbCollectionI18nCatalogUpdates::class,
+            I18nCatalogUpdatesActions::class,
+            I18nCatalogUpdateActions::class,
+        );
+        $this->mountFramework(
+            self::i18nCatalogWrites,
+            Objects::LAZY_STRATEGY_KEY,
+            DbCollectionI18nCatalogWrites::class,
+            I18nCatalogWritesActions::class,
+            I18nCatalogWriteActions::class,
         );
         $this->mountFramework(
             self::probeValues,

@@ -6,19 +6,15 @@ namespace Demo\Chat\Tests\Integration;
 
 use Composer\InstalledVersions;
 use Demo\Chat\Hilos;
-use Demo\Chat\Tests\Fixtures\ChatDatabaseReader;
 use Hilos\Constants\CliCommands;
 use Hilos\Constants\CommandConstants;
 use Hilos\Constants\HilosAgentType;
 use Hilos\Constants\SignalTypeConstants;
-use Hilos\Core\Agent\AbstractAgent;
 use Hilos\Core\Agent\TopologyAgentFactory;
 use Hilos\Core\Execution\ExecutionContext;
-use Hilos\Core\Router\SignalRouter;
-use Hilos\Core\Source\Interest\SourceConsumer;
-use Hilos\Core\Source\Interest\SourceInterestRegistry;
+use Hilos\Core\Execution\ExecutionFrame;
+use Hilos\Core\TruthSource\Exception\WriteNotAllowedException;
 use Hilos\Core\TruthSource\OwnershipDeclaration;
-use Hilos\Core\TruthSource\TruthSourceRegistry;
 use Hilos\I18n\I18nTestCommandConstants;
 use Hilos\I18n\Update\CatalogUpdateRequest;
 use Hilos\I18n\Update\CatalogUpdateRun;
@@ -26,32 +22,12 @@ use Hilos\I18n\Update\I18nCatalogUpdateAgent;
 use Hilos\Socket\Command\DTO\CommandReplyDTO;
 use Hilos\Socket\Command\DTO\CommandRequestDTO;
 use Hilos\Testing\IntegrationTest;
-use Hilos\Testing\RollbackIntegrationTestCase;
-use Hilos\Tests\Fixtures\FixtureCleanup;
 use Hilos\Tests\Unit\I18n\Update\ScriptedCatalogUpdateWork;
-use Hilos\TruthSource\RtTruthSourceRegistry;
 use Hilos\Utils\Helpers\TimeHelper;
-
-/** Supplies the Chat database before the runner opens a rollback scope. */
-abstract class I18nCatalogDueCommandEnvironment extends RollbackIntegrationTestCase
-{
-    private ?ChatDatabaseReader $databaseReader = null;
-
-    protected function prepareIntegrationEnvironment(): void
-    {
-        $this->databaseReader = new ChatDatabaseReader();
-        $this->databaseReader->open();
-    }
-
-    protected function releaseIntegrationEnvironment(): void
-    {
-        $this->databaseReader?->restore();
-    }
-}
 
 /** The catalog-due command moves only this agent's due moment, and only when it is still ahead. */
 #[IntegrationTest]
-final class I18nCatalogDueCommandTest extends I18nCatalogDueCommandEnvironment
+final class I18nCatalogDueCommandTest extends I18nCatalogUpdateEnvironment
 {
     private const int FUTURE_OFFSET_MS = 60_000;
 
@@ -192,25 +168,66 @@ final class I18nCatalogDueCommandTest extends I18nCatalogDueCommandEnvironment
         });
     }
 
+    /** A registered updater needs its worker frame even before it takes its first claim. */
+    public function testStartWithoutAnExecutingAgentLeavesDueAndHistoryUnchanged(): void
+    {
+        $updater = self::createUpdater();
+        $dueAt = 1_798_000_000_123;
+        $updater->moveNextDueAt($dueAt);
+        $before = self::catalogSnapshot();
+        self::assertSame([], array_filter($before['history'], static fn (array $row): bool => $row['finished_at'] === null));
+
+        try {
+            OwnershipDeclaration::claimAll($updater);
+            try {
+                ExecutionContext::run(new ExecutionFrame(), $updater->onStart(...));
+                self::fail('The start hook must require its executing agent.');
+            } catch (WriteNotAllowedException $failure) {
+                self::assertSame('Catalog update history requires its active agent.', $failure->getMessage());
+            }
+            self::assertSame($dueAt, $updater->nextDueAt());
+            self::assertNull($updater->activeRun());
+            self::assertSame($before, self::catalogSnapshot());
+
+            $this->underAgent($updater, $updater->onStart(...));
+            $after = self::catalogSnapshot();
+            self::assertSame($dueAt, $updater->nextDueAt());
+            self::assertNull($updater->activeRun());
+            self::assertSame($before['history'], $after['history']);
+            self::assertSame($before['writes'], array_slice($after['writes'], 0, count($before['writes'])));
+            $added = array_slice($after['writes'], count($before['writes']));
+            self::assertSame(['claim'], array_column($added, 'kind'));
+            self::assertNull($added[0]['history_id']);
+            self::assertSame(Hilos::$db->i18nCatalogWrites->currentHolder(), $added[0]['holder_id']);
+            self::assertMatchesRegularExpression('/^[0-9a-f]{32}$/', $added[0]['holder_id']);
+        } finally {
+            $this->stopFixtureAgent($updater);
+        }
+    }
+
     /**
      * @param callable(I18nCatalogUpdateAgent): void $scenario Case body against the started catalog updater
      */
     private function withUpdater(callable $scenario): void
     {
-        $previousRouter = Hilos::$sr;
-        $router = new SignalRouter();
-        Hilos::$sr = $router;
-        $agentType = Hilos::getCommandAgentRoutes()[CliCommands::I18N_TEST_CATALOG_DUE] ?? null;
-        self::assertSame(HilosAgentType::HILOS_I18N_CATALOG_UPDATE, $agentType);
-        $updater = TopologyAgentFactory::createWorker(Hilos::class, $agentType, null);
-        self::assertInstanceOf(I18nCatalogUpdateAgent::class, $updater);
+        $updater = self::createUpdater();
         try {
             $this->startAgent($updater);
             $scenario($updater);
         } finally {
             $this->stopFixtureAgent($updater);
-            Hilos::$sr = $previousRouter;
         }
+    }
+
+    /** @return I18nCatalogUpdateAgent The Chat worker addressed by the due command */
+    private static function createUpdater(): I18nCatalogUpdateAgent
+    {
+        $agentType = Hilos::getCommandAgentRoutes()[CliCommands::I18N_TEST_CATALOG_DUE] ?? null;
+        self::assertSame(HilosAgentType::HILOS_I18N_CATALOG_UPDATE, $agentType);
+        $updater = TopologyAgentFactory::createWorker(Hilos::class, $agentType, null);
+        self::assertInstanceOf(I18nCatalogUpdateAgent::class, $updater);
+
+        return $updater;
     }
 
     /**
@@ -260,48 +277,5 @@ final class I18nCatalogDueCommandTest extends I18nCatalogDueCommandEnvironment
         self::assertSame($correlationId, $replies[0]->data->correlationId);
 
         return $replies[0]->data;
-    }
-
-    /**
-     * @template TReturn
-     * @param AbstractAgent $agent Agent the dispatch is addressed to
-     * @param callable(): TReturn $dispatch The handler call
-     * @return TReturn Whatever the handler returned
-     */
-    private function underAgent(AbstractAgent $agent, callable $dispatch): mixed
-    {
-        $previous = ExecutionContext::currentAgentId();
-        ExecutionContext::setCurrentAgentId($agent->getId());
-        try {
-            return $dispatch();
-        } finally {
-            ExecutionContext::setCurrentAgentId($previous);
-        }
-    }
-
-    /** @param AbstractAgent $agent Agent to claim for and start */
-    private function startAgent(AbstractAgent $agent): void
-    {
-        OwnershipDeclaration::claimAll($agent);
-        $agent->onStart();
-    }
-
-    /** @param AbstractAgent $agent Fixture agent whose start may have acquired claims before failing */
-    private function stopFixtureAgent(AbstractAgent $agent): void
-    {
-        FixtureCleanup::run(
-            fn () => $this->underAgent($agent, $agent->onStop(...)),
-            static fn () => self::releaseFixtureClaims($agent->getId()),
-        );
-    }
-
-    /** @param string $id Owner id used by the fixture when it acquired its claims */
-    private static function releaseFixtureClaims(string $id): void
-    {
-        FixtureCleanup::run(
-            static fn () => TruthSourceRegistry::unregisterAgent($id),
-            static fn () => RtTruthSourceRegistry::unregisterAgent($id),
-            static fn () => SourceInterestRegistry::releaseConsumer(SourceConsumer::agent($id)),
-        );
     }
 }

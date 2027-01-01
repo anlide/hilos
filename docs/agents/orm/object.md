@@ -87,19 +87,24 @@ metadata and cold-context boundary, see
 
 An object store — a concrete subclass of `Objects` — keeps its rows in the inherited
 `$this->objects` array, and writing that array by hand is the one mistake this layer
-punishes silently. The store ends up correct and the view ends up wrong: nothing is
-published on the source-change bus, so `ViewCacheSubscriber` never drops the wrapper,
-and `DbCollection` answers that key out of its own cache without asking the store at
-all. A deleted row goes on reading as alive.
+punishes silently. Nothing is published on the source-change bus, so
+`ViewCacheSubscriber` has no fact telling it to drop the cached wrapper.
+In ordinary collections (`DbCollection::validatesHeldItemsOnRead() === false`), an
+automatic View read reuses the cached wrapper for a key without replacing it against
+the store's current `Object`; only collections overriding
+`validatesHeldItemsOnRead()` to `true` (such as `I18nCatalogUpdates`) verify
+`isAvailableForRead()` and replace a cached wrapper whose backing `Object` changed.
+The membership fact reaches other mirrors as well.
 
-So a subclass never touches the array. It takes one of three roads, and which one
-depends on what actually changed:
+A subclass changes membership through the store. Choose the operation by
+what changed.
 
 | What happened | Road | What it does |
 |---|---|---|
 | A row was born, or a key now holds a different row | `$this[$id] = $object` | Announces the new membership |
 | A row went | `unset($this[$id])` | Announces the loss |
 | A row was read back out of the table | `$this->hydrate($id, $object)` | Announces nothing |
+| A fresh read confirmed absence during reconciliation | `$this->dropHydrated($id)` | Removes the cached row. The caller must repair mirrors separately. |
 
 ```php
 // A row is born: the insert already happened, and the door announces the membership.
@@ -218,7 +223,15 @@ Both loading paths preserve Objects already held, including their identity
 under existing View wrappers. Loads retain the existing `rememberWhole()` /
 `rememberKey()` rollback behavior. A memory lookup creates no result cache,
 changes no Object, publishes no `SourceChange` and invalidates no View cache;
-SQL hydration uses the silent road described above.
+SQL hydration uses the silent road described above. A View selection by column
+uses `Objects::loadByColumn()` for ordinary collections
+(`DbCollection::validatesHeldItemsOnRead() === false`), and switches to
+`Objects::loadViewColumnKeys()` only when a collection overrides
+`validatesHeldItemsOnRead()` to `true` (such as `I18nCatalogUpdates`) so held
+rows settle `isAvailableForRead()` before matching. For catalog history that
+check can retry a pending primary read, refresh the scalar or remove an
+absent candidate. The structural `loadByColumn()` and `countByColumn()` still
+match held scalars on their memory paths.
 
 ### Concrete Helpers Use The Shared Read
 

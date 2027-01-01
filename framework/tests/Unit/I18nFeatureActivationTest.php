@@ -13,6 +13,7 @@ use Hilos\Core\Feature\HilosFeature;
 use Hilos\Database\Context\HilosDbContext;
 use Hilos\Database\Entity\Item\Country;
 use Hilos\Database\Entity\Item\CountryName;
+use Hilos\Database\Entity\Item\I18nCatalogUpdate;
 use Hilos\Database\Entity\Item\I18nReflow;
 use Hilos\Database\Entity\Item\Language;
 use Hilos\Database\Entity\Item\LanguageName;
@@ -33,7 +34,7 @@ use PHPUnit\Framework\TestCase;
 /** Pins the framework i18n feature definition and its activation refusals. */
 final class I18nFeatureActivationTest extends TestCase
 {
-    public function testDefinitionRequiresThreePagesOneAgentTwoGroupsAndSixTables(): void
+    public function testDefinitionRequiresThreePagesOneAgentTwoGroupsAndEightTables(): void
     {
         $definition = (new FeatureRegistry())->definition(HilosFeature::I18N);
         $requirements = $definition->requirements();
@@ -53,6 +54,8 @@ final class I18nFeatureActivationTest extends TestCase
             LanguageName::_table,
             CountryName::_table,
             I18nReflow::_table,
+            I18nCatalogUpdate::_table,
+            'hilos_i18n_catalog_write',
         ], $requirements->requiredDbTables);
         self::assertSame([], $requirements->requiredTables);
         self::assertSame([], $requirements->requiredPageTables);

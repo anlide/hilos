@@ -208,6 +208,8 @@ class FrameworkSchemaCatalog
             $this->tableUnit('language_name', 'hilos_language_name', [self::LANGUAGE, self::LOCALE]),
             $this->tableUnit('country_name', 'hilos_country_name', [self::COUNTRY, self::LANGUAGE, self::LOCALE]),
             $this->tableUnit('i18n_reflow', 'hilos_i18n_reflow'),
+            $this->tableUnit('i18n_catalog_update', 'hilos_i18n_catalog_update'),
+            $this->tableUnit('i18n_catalog_write', 'hilos_i18n_catalog_write', ['i18n_catalog_update']),
             $this->tableUnit(self::PROBE_VALUE, 'hilos_probe_value'),
             $this->tableUnit(self::FILE, 'hilos_file', [self::USER]),
             $this->tableUnit('file_variant', 'hilos_file_variant', [self::FILE]),

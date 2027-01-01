@@ -18,6 +18,7 @@ use Hilos\Database\Actions\Collection\DbActions;
 use Hilos\Database\Actions\Item\DbActions as ItemDbActions;
 use Hilos\Database\Actions\Exception\ObjectCollectionNullException;
 use Hilos\Database\DatabaseException;
+use Hilos\Database\Exception\CollectionNotFullyLoadedException;
 use Hilos\Database\Exception\UnboundedCollectionReadException;
 use Hilos\Database\Exception\View\Collection\ActionsClassException;
 use Hilos\Database\Exception\View\Collection\CloneException;
@@ -323,11 +324,13 @@ abstract class DbCollection implements ArrayAccess, Countable, IteratorAggregate
     }
 
     /**
-     * Return a new manual collection containing all items from this collection plus all items from $other that are not already present (by ID).
-     * Used when appending to a full snapshot in DTO.
+     * Merge available items in traversal order, keeping the first available item for each key.
      *
-     * @param DbCollection $other Collection whose items to merge in (only those not already in $this)
+     * @param DbCollection $other Collection whose available items to append
      * @return static New manual collection
+     * @throws LogicException When collection class constants are not configured
+     * @throws InvalidArgumentException When an Object type does not match the collection
+     * @throws DatabaseException When a collection load or pending refresh fails
      * @throws ObjectGetIdStringNotImplementedException If an item's Object does not implement
      *     getIdString() (thrown by add() while keying items by ID)
      * @throws CollectionNotManualException When add() rejects an item on a non-manual collection
@@ -347,9 +350,46 @@ abstract class DbCollection implements ArrayAccess, Countable, IteratorAggregate
     }
 
     /**
-     * Get DbItem instance for object at key
-     * Supports lazy loading from Object collection (for automatic mode)
-     * Uses cached DbItem if available, otherwise creates new instance
+     * @internal Inspect the wrapper cache without resolving the key or refreshing the Object.
+     * @param int|string $key Key of the retained object
+     * @param Object_ $object Object whose wrapper is sought
+     * @return ?T Cached wrapper for that exact object
+     */
+    public function cachedItemForObject(int|string $key, Object_ $object): ?DbItem
+    {
+        $item = $this->items[$key] ?? null;
+
+        return $item?->getObject() === $object ? $item : null;
+    }
+
+    /**
+     * @internal Restore a retained wrapper after mirror repair, using the current held pair.
+     * @param int|string $key Key captured before transaction undo
+     * @param T $item Wrapper originally issued by this collection
+     * @throws ObjectGetIdStringNotImplementedException When the item's Object has no mapped key
+     */
+    public function restoreCachedItem(int|string $key, DbItem $item): void
+    {
+        if ($item->getCollection() === $this && $this->_objectCollection?->heldObject($key) === $item->getObject()
+            && $item->getIdString() === (string)$key) {
+            $this->items[$key] = $item;
+        }
+    }
+
+    /**
+     * Whether held items are checked for read availability and stale wrappers are replaced on read.
+     *
+     * @return bool True when held items require availability checks and current-object wrapper matching
+     */
+    protected function validatesHeldItemsOnRead(): bool
+    {
+        return false;
+    }
+
+    /**
+     * Get DbItem instance for object at key.
+     * Automatic reads may load the Object by key; collections validating held items on read also
+     * check availability and match cached wrappers against the current Object.
      *
      * @param int|string|null $key Primary key ID, or null for a missing optional relation key
      * @return ?T DbItem instance for object at key, or null if not found (e.g. deleted)
@@ -363,18 +403,30 @@ abstract class DbCollection implements ArrayAccess, Countable, IteratorAggregate
             return null;
         }
         if ($this->isManual) {
-            return $this->items[$key] ?? null;
+            $item = $this->items[$key] ?? null;
+            if ($item === null || !$this->validatesHeldItemsOnRead()) {
+                return $item;
+            }
+            return $item->getObject()->isAvailableForRead() ? $item : null;
         }
         $objectCollection = $this->getObjectCollection();
         if ($objectCollection === null) {
             return null;
         }
         if ($objectCollection->cachesRows() && isset($this->items[$key])) {
-            return $this->items[$key];
-        }
-        $object = $objectCollection->offsetGet($key);
-        if ($object === null) {
-            return null;
+            if (!$this->validatesHeldItemsOnRead()) {
+                return $this->items[$key];
+            }
+            $object = $objectCollection->heldObject($key) ?? $this->items[$key]->getObject();
+            if (!$object->isAvailableForRead()) {
+                unset($this->items[$key]);
+                return null;
+            }
+        } else {
+            $object = $objectCollection->offsetGet($key);
+            if ($object === null) {
+                return null;
+            }
         }
         return $this->getOrCreateItemForLoadedObject($key, $object);
     }
@@ -393,8 +445,15 @@ abstract class DbCollection implements ArrayAccess, Countable, IteratorAggregate
         if (!$this->isManual && $this->getObjectCollection()?->cachesRows() === false) {
             return $this->createDbItem($object);
         }
-        if (isset($this->items[$key])) {
-            return $this->items[$key];
+        if (!$this->validatesHeldItemsOnRead()) {
+            if (isset($this->items[$key])) {
+                return $this->items[$key];
+            }
+        } else {
+            $cached = $this->cachedItemForObject($key, $object);
+            if ($cached !== null) {
+                return $cached;
+            }
         }
 
         $item = $this->createDbItem($object);
@@ -406,8 +465,9 @@ abstract class DbCollection implements ArrayAccess, Countable, IteratorAggregate
     /**
      * Convert to array.
      *
-     * Serializes already-loaded rows only: uses getOrCreateItemForLoadedObject()
-     * with Object rows from in-memory iteration, so lazy-load SQL is not triggered.
+     * Serializes already-loaded rows without lazy-loading missing keys individually.
+     * Collections validating held items on read serialize the collection walk, where a held
+     * Object may refresh a pending snapshot and is omitted if absent.
      *
      * @param bool $withId Include ID fields
      * @param bool $idAsIndex Use ID as array index
@@ -417,6 +477,7 @@ abstract class DbCollection implements ArrayAccess, Countable, IteratorAggregate
      * @return array<int|string, array<string, mixed>> Items keyed by ID or sequential
      * @throws LogicException When collection class constants are not configured
      * @throws InvalidArgumentException When object type does not match the collection
+     * @throws DatabaseException When a stored item snapshot or a related row cannot be loaded
      */
     public function toArray(
         bool $withId = true,
@@ -426,20 +487,9 @@ abstract class DbCollection implements ArrayAccess, Countable, IteratorAggregate
         bool $toFrontend = false,
     ): array {
         $result = [];
-        if ($this->isManual) {
-            foreach ($this->items as $key => $item) {
-                $data = $item->toArray($withId, $idAsIndex, $withBridges, $withCalculation, $toFrontend);
-                if ($idAsIndex) {
-                    $result[$key] = $data;
-                } else {
-                    $result[] = $data;
-                }
-            }
-        } else {
-            $objectCollection = $this->getObjectCollection();
-            if ($objectCollection !== null) {
-                foreach ($objectCollection as $key => $object) {
-                    $item = $this->getOrCreateItemForLoadedObject($key, $object);
+        if (!$this->validatesHeldItemsOnRead()) {
+            if ($this->isManual) {
+                foreach ($this->items as $key => $item) {
                     $data = $item->toArray($withId, $idAsIndex, $withBridges, $withCalculation, $toFrontend);
                     if ($idAsIndex) {
                         $result[$key] = $data;
@@ -447,6 +497,28 @@ abstract class DbCollection implements ArrayAccess, Countable, IteratorAggregate
                         $result[] = $data;
                     }
                 }
+            } else {
+                $objectCollection = $this->getObjectCollection();
+                if ($objectCollection !== null) {
+                    foreach ($objectCollection as $key => $object) {
+                        $item = $this->getOrCreateItemForLoadedObject($key, $object);
+                        $data = $item->toArray($withId, $idAsIndex, $withBridges, $withCalculation, $toFrontend);
+                        if ($idAsIndex) {
+                            $result[$key] = $data;
+                        } else {
+                            $result[] = $data;
+                        }
+                    }
+                }
+            }
+            return $result;
+        }
+        foreach ($this as $key => $item) {
+            $data = $item->toArray($withId, $idAsIndex, $withBridges, $withCalculation, $toFrontend);
+            if ($idAsIndex) {
+                $result[$key] = $data;
+            } else {
+                $result[] = $data;
             }
         }
         return $result;
@@ -458,7 +530,7 @@ abstract class DbCollection implements ArrayAccess, Countable, IteratorAggregate
      * Note: For lazy-loaded collections, this may trigger full load
      *
      * @param callable $callback Filter predicate (receives DbItem, key; returns bool)
-     * @return static New filtered manual collection
+     * @return static New filtered manual collection of available items
      * @throws LogicException When collection class constants are not configured
      * @throws InvalidArgumentException When object type does not match the collection
      * @throws DatabaseException When lazy-loading objects from the database fails
@@ -469,26 +541,39 @@ abstract class DbCollection implements ArrayAccess, Countable, IteratorAggregate
     public function filter(callable $callback): static
     {
         $filtered = static::initEmpty();
-        if ($this->isManual) {
-            foreach ($this->items as $key => $item) {
-                if ($callback($item, $key)) {
-                    $filtered->add($item);
-                }
-            }
-        } else {
-            $objectCollection = $this->getObjectCollection();
-            if ($objectCollection !== null) {
-                if ($objectCollection->allowLazyLoading &&
-                    $objectCollection->getLazyStrategy() === Objects::LAZY_STRATEGY_BATCH &&
-                    !$objectCollection->isAllLoaded()) {
-                    $objectCollection->preloadAll();
-                }
-                foreach ($objectCollection as $key => $object) {
-                    $item = $this->getItemForKey($key);
-                    if ($item !== null && $callback($item, $key)) {
+        if (!$this->validatesHeldItemsOnRead()) {
+            if ($this->isManual) {
+                foreach ($this->items as $key => $item) {
+                    if ($callback($item, $key)) {
                         $filtered->add($item);
                     }
                 }
+            } else {
+                $objectCollection = $this->getObjectCollection();
+                if ($objectCollection !== null) {
+                    if ($objectCollection->allowLazyLoading
+                        && $objectCollection->getLazyStrategy() === Objects::LAZY_STRATEGY_BATCH
+                        && !$objectCollection->isAllLoaded()) {
+                        $objectCollection->preloadAll();
+                    }
+                    foreach ($objectCollection as $key => $object) {
+                        $item = $this->getItemForKey($key);
+                        if ($item !== null && $callback($item, $key)) {
+                            $filtered->add($item);
+                        }
+                    }
+                }
+            }
+            return $filtered;
+        }
+        $objectCollection = $this->getObjectCollection();
+        if ($objectCollection !== null && $objectCollection->allowLazyLoading
+            && $objectCollection->getLazyStrategy() === Objects::LAZY_STRATEGY_BATCH && !$objectCollection->isAllLoaded()) {
+            $objectCollection->preloadAll();
+        }
+        foreach ($this as $key => $item) {
+            if ($callback($item, $key)) {
+                $filtered->add($item);
             }
         }
         return $filtered;
@@ -576,7 +661,10 @@ abstract class DbCollection implements ArrayAccess, Countable, IteratorAggregate
             return $matched;
         }
 
-        foreach ($objectCollection->loadByColumn($column, ...$values) as $key) {
+        $keys = $this->validatesHeldItemsOnRead()
+            ? $objectCollection->loadViewColumnKeys($column, ...$values)
+            : $objectCollection->loadByColumn($column, ...$values);
+        foreach ($keys as $key) {
             $item = $this->getItemForKey($key);
             if ($item !== null) {
                 $matched->add($item);
@@ -705,8 +793,11 @@ abstract class DbCollection implements ArrayAccess, Countable, IteratorAggregate
     /**
      * Map collection
      *
-     * @param callable $callback Map function (receives DbItem, key; returns mixed)
+     * @param callable $callback Map function (receives each available DbItem and its key)
      * @return array<int|string, mixed>
+     * @throws LogicException When collection class constants are not configured
+     * @throws InvalidArgumentException When an Object type does not match the collection
+     * @throws DatabaseException When a collection load or pending refresh fails
      */
     public function map(callable $callback): array
     {
@@ -718,15 +809,17 @@ abstract class DbCollection implements ArrayAccess, Countable, IteratorAggregate
     }
 
     /**
-     * Get first DbItem.
-     *
-     * @return ?T First DbItem or null if collection empty
+     * @return ?T First available DbItem, or null if none is available
      * @throws LogicException When collection class constants are not configured
-     * @throws InvalidArgumentException When object type does not match the collection
-     * @throws DatabaseException When lazy-loading an object from the database fails
+     * @throws InvalidArgumentException When an Object type does not match the collection
+     * @throws DatabaseException When a collection load or pending refresh fails
+     * @throws CollectionNotFullyLoadedException When a nonempty automatic collection cannot be walked as a set
      */
     public function first(): ?DbItem
     {
+        if ($this->validatesHeldItemsOnRead()) {
+            return $this->availableEdge(reverse: false);
+        }
         if ($this->isManual) {
             $keys = array_keys($this->items);
             $firstKey = $keys[0] ?? null;
@@ -745,15 +838,17 @@ abstract class DbCollection implements ArrayAccess, Countable, IteratorAggregate
     }
 
     /**
-     * Get last DbItem.
-     *
-     * @return ?T Last DbItem or null if collection empty
+     * @return ?T Last available DbItem, or null if none is available
      * @throws LogicException When collection class constants are not configured
-     * @throws InvalidArgumentException When object type does not match the collection
-     * @throws DatabaseException When lazy-loading an object from the database fails
+     * @throws InvalidArgumentException When an Object type does not match the collection
+     * @throws DatabaseException When a collection load or pending refresh fails
+     * @throws CollectionNotFullyLoadedException When a nonempty automatic collection cannot be walked as a set
      */
     public function last(): ?DbItem
     {
+        if ($this->validatesHeldItemsOnRead()) {
+            return $this->availableEdge(reverse: true);
+        }
         if ($this->isManual) {
             $keys = array_keys($this->items);
             $lastKey = end($keys);
@@ -773,13 +868,34 @@ abstract class DbCollection implements ArrayAccess, Countable, IteratorAggregate
     }
 
     /**
+     * @param bool $reverse Start from the last held key
+     * @return ?T Nearest available item at the chosen edge
+     * @throws LogicException When collection class constants are not configured
+     * @throws InvalidArgumentException When an Object type does not match the collection
+     * @throws DatabaseException When a collection load or pending refresh fails
+     * @throws CollectionNotFullyLoadedException When a nonempty automatic collection cannot be walked as a set
+     */
+    private function availableEdge(bool $reverse): ?DbItem
+    {
+        if ($this->isManual) {
+            foreach ($this->walkManual($reverse) as $item) {
+                return $item;
+            }
+            return null;
+        }
+
+        $pair = $this->getObjectCollection()?->viewEdge($reverse);
+        return $pair === null ? null : $this->getOrCreateItemForLoadedObject(...$pair);
+    }
+
+    /**
      * Check if element exists at offset.
      *
      * A miss in memory is answered by a read, whatever the strategy: a collection that promised
      * the whole table reads it here, a lazy one asks for the key, and a loaded, manual or empty
-     * one answers out of memory at no cost, as before. This is a reader's question and not a
-     * mirror's - the object layer's own offsetExists() stays pure memory, which is what the sync
-     * applicator looks at mirrors through.
+     * one checks its held entries. When held items are validated on read, a held entry may settle
+     * a pending snapshot. The Object layer's own offsetExists() checks only cache membership for
+     * callers such as DB sync.
      *
      * @param mixed $offset Primary key ID, or null for a missing optional relation key
      * @return bool True if element exists at offset
@@ -793,13 +909,16 @@ abstract class DbCollection implements ArrayAccess, Countable, IteratorAggregate
             return false;
         }
         if ($this->isManual) {
-            return isset($this->items[$offset]);
+            if (!$this->validatesHeldItemsOnRead()) {
+                return isset($this->items[$offset]);
+            }
+            return ($this->items[$offset] ?? null)?->getObject()->isAvailableForRead() ?? false;
         }
         $objectCollection = $this->getObjectCollection();
         if ($objectCollection === null) {
             return false;
         }
-        if (isset($objectCollection[$offset])) {
+        if (!$this->validatesHeldItemsOnRead() && isset($objectCollection[$offset])) {
             return true;
         }
 
@@ -887,24 +1006,31 @@ abstract class DbCollection implements ArrayAccess, Countable, IteratorAggregate
     }
 
     /**
-     * Walk the items by the keys of whatever holds them in this mode.
+     * Walk current available items over a snapshot of keys.
      *
-     * A manual collection owns its rows, so it walks its own keys; an automatic one walks the
-     * keys of the object collection, which is the truth source, and resolves each key to its
-     * wrapper only when the walk reaches it. Either way the key snapshot is taken when the walk
-     * starts: a row removed after that resolves to null and is skipped, a row added during the
-     * walk is not seen, and a nested foreach over this collection leaves the outer one alone.
+     * A manual walk resolves each saved key when it reaches it. An automatic walk walks the
+     * store's key snapshot with its completeness requirements; when held items are validated
+     * on read, a pending refresh can fail or establish absence. Removed or absent rows are
+     * skipped, newly added keys are outside the snapshot, and a nested walk has its own snapshot.
      *
-     * @return Generator<int|string, T> Primary key ID => DbItem
+     * @return Generator<int|string, T> Available DbItems by key
      * @throws LogicException When collection class constants are not configured
-     * @throws InvalidArgumentException When object type does not match the collection
-     * @throws DatabaseException When lazy-loading an object from the database fails
+     * @throws InvalidArgumentException When an Object type does not match the collection
+     * @throws DatabaseException When a collection load or pending refresh fails
      */
     public function getIterator(): Generator
     {
         if ($this->isManual) {
-            foreach (array_keys($this->items) as $key) {
-                $item = $this->items[$key] ?? null;
+            yield from $this->walkManual();
+            return;
+        }
+        $objectCollection = $this->getObjectCollection();
+        if ($objectCollection === null) {
+            return;
+        }
+        if (!$this->validatesHeldItemsOnRead()) {
+            foreach ($objectCollection->keys() as $key) {
+                $item = $this->getItemForKey($key);
                 if ($item === null) {
                     continue;
                 }
@@ -912,16 +1038,28 @@ abstract class DbCollection implements ArrayAccess, Countable, IteratorAggregate
             }
             return;
         }
-        $objectCollection = $this->getObjectCollection();
-        if ($objectCollection === null) {
-            return;
-        }
-        foreach ($objectCollection->keys() as $key) {
-            $item = $this->getItemForKey($key);
-            if ($item === null) {
-                continue;
+        foreach ($objectCollection as $key => $object) {
+            if ($object->isAvailableForRead()) {
+                yield $key => $this->getOrCreateItemForLoadedObject($key, $object);
             }
-            yield $key => $item;
+        }
+    }
+
+    /**
+     * @param bool $reverse Start from the last held key
+     * @return Generator<int|string, T> Available items among the snapshotted manual keys
+     * @throws LogicException When collection class constants are not configured
+     * @throws InvalidArgumentException When an Object type does not match the collection
+     * @throws DatabaseException When a pending refresh fails
+     */
+    private function walkManual(bool $reverse = false): Generator
+    {
+        $keys = array_keys($this->items);
+        foreach ($reverse ? array_reverse($keys) : $keys as $key) {
+            $item = $this->getItemForKey($key);
+            if ($item !== null) {
+                yield $key => $item;
+            }
         }
     }
 
@@ -931,6 +1069,7 @@ abstract class DbCollection implements ArrayAccess, Countable, IteratorAggregate
      * @return array<int|string, array<string, mixed>> Collection data
      * @throws LogicException When collection class constants are not configured
      * @throws InvalidArgumentException When object type does not match the collection
+     * @throws DatabaseException When a stored item snapshot or a related row cannot be loaded
      */
     public function __debugInfo(): array
     {

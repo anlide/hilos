@@ -133,6 +133,46 @@ final class DaemonManagerDbSyncPeerTest extends TestCase
         self::assertCount(1, $daemon->mesh->announcements);
     }
 
+    public function testHistoryReplicaReachesTheReaderWithoutMasterLookup(): void
+    {
+        $key = HilosDbContext::i18nCatalogUpdates;
+        foreach ([
+            [SignalTypeConstants::DB_SYNC_CREATED, new DbSyncCreatedSignalData($key, self::ROW_ID, ['id' => 7])],
+            [SignalTypeConstants::DB_SYNC_UPDATED, new DbSyncUpdatedSignalData($key, self::ROW_ID,
+                ['cldr_version' => '49'], previous: ['cldr_version' => '48'])],
+        ] as [$type, $data]) {
+            $daemon = new DbSyncPeerTestManager();
+            $daemon->workerReads($key);
+            Hilos::$db = new DbSyncMasterNoReadContext();
+            $daemon->receive(new SignalDTO(new SignalSource(SignalSource::DB), new SignalType($type), new SignalName($type), $data));
+            $frames = $daemon->workerServer->writtenFrames();
+            self::assertCount(1, $frames);
+            $message = WorkerDTO::factoryWorkerDTO($frames[0]);
+            self::assertSame(self::REMOTE_NODE, $message->originNodeId);
+            self::assertEquals($data, $message->signalData);
+            self::assertSame([], $daemon->mesh->announcements);
+        }
+    }
+
+    public function testHistoryLocalWriteReachesReadersAndPeersWithoutMasterLookup(): void
+    {
+        $daemon = new DbSyncPeerTestManager();
+        $daemon->workerReads(HilosDbContext::i18nCatalogUpdates);
+        Hilos::$db = new DbSyncMasterNoReadContext();
+        $data = new DbSyncUpdatedSignalData(HilosDbContext::i18nCatalogUpdates, self::ROW_ID,
+            ['cldr_version' => '49'], 'tab', 'request', previous: ['cldr_version' => '48'],
+            receiptId: self::RECEIPT_ID, writerAgentId: self::WRITER_AGENT_ID);
+        Hilos::$sr->queueSignal(new SignalSource(SignalSource::DB), new SignalType(SignalTypeConstants::DB_SYNC_UPDATED),
+            new SignalName(SignalConstants::DB_SYNC_UPDATED), $data);
+        $daemon->dispatch();
+        $frames = $daemon->workerServer->writtenFrames();
+        self::assertCount(1, $frames);
+        $message = WorkerDbSyncUpdatedMessageDTO::fromJson($frames[0]);
+        self::assertNull($message->originNodeId);
+        self::assertEquals($data, $message->signalData);
+        self::assertEquals($data, $daemon->mesh->singleAnnouncement()->signal->data);
+    }
+
     public function testProtectedClearIsTransportedWithoutMasterRehydrate(): void
     {
         $daemon = new DbSyncPeerTestManager();

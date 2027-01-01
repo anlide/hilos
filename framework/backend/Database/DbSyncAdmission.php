@@ -29,6 +29,7 @@ final class DbSyncAdmission
     public static function transportOnly(string $collectionKey): bool
     {
         return $collectionKey === HilosDbContext::accountMergeFences
+            || $collectionKey === HilosDbContext::i18nCatalogUpdates
             || in_array($collectionKey, ObjectAccountMergeFences::BUSINESS_COLLECTIONS, true);
     }
 

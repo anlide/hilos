@@ -74,7 +74,7 @@ final class FrameworkMigrationSourcesTest extends TestCase
         $schema = new FrameworkSchemaCatalog();
         $catalog = new FrameworkMigrationCatalog($schema);
         $catalog->verifyCurrentStubs();
-        $this->assertCount(62, $schema->allUnits());
+        $this->assertCount(64, $schema->allUnits());
         $this->assertSame(
             [
                 '20261021021039718057_HIL-1580_add_user_time_zone/user',
@@ -122,6 +122,21 @@ final class FrameworkMigrationSourcesTest extends TestCase
         $this->assertCount(1, $passkeyDomain);
         $this->assertSame('20261223220330382632_HIL-2819_webauthn_rp/webauthn_rp', $passkeyDomain[0]->key());
         $this->assertTrue($passkeyDomain[0]->introducesUnit);
+        $this->assertSame([], $schema->unit('i18n_catalog_update')->dependencies);
+        $catalogUpdate = $catalog->partsForUnits(['i18n_catalog_update']);
+        $this->assertCount(1, $catalogUpdate);
+        $this->assertSame('20261228103916555525_HIL-2953_i18n_catalog_update/i18n_catalog_update', $catalogUpdate[0]->key());
+        $this->assertTrue($catalogUpdate[0]->introducesUnit);
+        $this->assertSame([], $catalogUpdate[0]->requires);
+        $historyParts = $catalog->partsForUnits(['i18n_catalog_update', 'i18n_catalog_write']);
+        $this->assertSame([
+            '20261228103916555525_HIL-2953_i18n_catalog_update/i18n_catalog_update',
+            '20261231114842615814_HIL-2953_i18n_catalog_write/i18n_catalog_write',
+        ], array_map(static fn (FrameworkMigrationPart $part): string => $part->key(), $historyParts));
+        $catalogWrite = $historyParts[1];
+        $this->assertTrue($catalogWrite->introducesUnit);
+        $this->assertSame(['20261228103916555525_HIL-2953_i18n_catalog_update/i18n_catalog_update'], $catalogWrite->requires);
+        $catalog->verifyCurrentStubs(['i18n_catalog_update', 'i18n_catalog_write']);
         $this->assertSame([], $schema->unit('contact_block')->dependencies);
         $contactBlock = $catalog->partsForUnits(['contact_block']);
         $this->assertCount(1, $contactBlock);

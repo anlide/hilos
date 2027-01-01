@@ -31,6 +31,14 @@ interface CatalogUpdateWork
     public function advance(CatalogUpdateRun $run): CatalogUpdateStep;
 
     /**
+     * Remains readable after a step throws, until the work is released.
+     *
+     * @return CatalogSourceVersions Releases identified by the steps so far
+     * @throws HilosException When the known releases cannot be read, which ends the attempt
+     */
+    public function sourceVersions(): CatalogSourceVersions;
+
+    /**
      * Releases everything the work holds, whether or not it finished or took a single step.
      *
      * The agent calls it exactly once per attempt: after Succeeded or Failed, after an exception

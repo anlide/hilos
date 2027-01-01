@@ -243,6 +243,7 @@ final class TestRollbackScopeTest extends TestCase
         yield 'escaped quote' => ["SELECT 'it\\'s; COMMIT'; SELECT 2"];
         yield 'comments' => ["/* COMMIT; */ SELECT 1; -- ROLLBACK;\n # DROP;\n SELECT 2"];
         yield 'hint' => ['SELECT /*+ MAX_EXECUTION_TIME(1000) */ 1'];
+        yield 'immediate insert' => ['SET STATEMENT innodb_lock_wait_timeout=0 FOR INSERT INTO t (id) VALUES (1); SELECT 1'];
         yield 'empty' => ['; /* empty */ ;'];
     }
 

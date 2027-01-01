@@ -10,6 +10,8 @@ use Hilos\Core\Feature\FeatureRequirements;
 use Hilos\Core\Feature\HilosFeature;
 use Hilos\Database\Entity\Item\Country;
 use Hilos\Database\Entity\Item\CountryName;
+use Hilos\Database\Entity\Item\I18nCatalogUpdate;
+use Hilos\Database\Entity\Item\I18nCatalogWrite;
 use Hilos\Database\Entity\Item\I18nReflow;
 use Hilos\Database\Entity\Item\Language;
 use Hilos\Database\Entity\Item\LanguageName;
@@ -26,7 +28,7 @@ use Hilos\Runtime\View\Actions\Collection\HilosUsedStringGroupsActions;
 use Hilos\Runtime\View\Collection\HilosUsedStringGroups;
 use Hilos\Runtime\View\Context\RtContext;
 
-/** The framework's language and country section over one library of five reference tables and its reflow record. */
+/** The language and country section with its reference tables, reflow record, and update history. */
 final class I18nFeature extends FeatureDefinition
 {
     /** @return HilosFeature I18n feature case */
@@ -35,7 +37,7 @@ final class I18nFeature extends FeatureDefinition
         return HilosFeature::I18N;
     }
 
-    /** @return FeatureRequirements Section pages, library agent, language and string groups, and reference tables */
+    /** @return FeatureRequirements Section pages, library agent, language and string groups, and eight SQL tables */
     public function requirements(): FeatureRequirements
     {
         return new FeatureRequirements(
@@ -53,6 +55,8 @@ final class I18nFeature extends FeatureDefinition
                 LanguageName::_table,
                 CountryName::_table,
                 I18nReflow::_table,
+                I18nCatalogUpdate::_table,
+                I18nCatalogWrite::_table,
             ],
         );
     }

@@ -21,6 +21,8 @@ use Hilos\Database\Object\Item\AccountMergeCopy as ObjectAccountMergeCopy;
 use Hilos\Database\View\Collection\AccountMergeCopies as DbCollectionAccountMergeCopies;
 use Hilos\Database\View\Collection\AccountMergeFences as DbCollectionAccountMergeFences;
 use Hilos\Database\View\Item\AccountMergeCopy as DbAccountMergeCopy;
+use Hilos\Database\Actions\Collection\I18nCatalogWritesActions;
+use Hilos\Database\Actions\Item\I18nCatalogWriteActions;
 use Hilos\Database\Actions\Item\IdentityActions;
 use Hilos\Database\Actions\Item\PasskeyCredentialActions;
 use Hilos\Database\Actions\Item\SettingActions;
@@ -55,6 +57,8 @@ use Hilos\Database\View\Collection\LanguageNames as DbCollectionLanguageNames;
 use Hilos\Database\View\Collection\LlmProviderKeys as DbCollectionLlmProviderKeys;
 use Hilos\Database\View\Collection\Locales as DbCollectionLocales;
 use Hilos\Database\View\Collection\I18nReflows as DbCollectionI18nReflows;
+use Hilos\Database\View\Collection\I18nCatalogUpdates as DbCollectionI18nCatalogUpdates;
+use Hilos\Database\View\Collection\I18nCatalogWrites as DbCollectionI18nCatalogWrites;
 use Hilos\Database\View\Collection\ModerationRules as DbCollectionModerationRules;
 use Hilos\Database\View\Collection\ProbeValues as DbCollectionProbeValues;
 use Hilos\Database\View\Collection\LegalAcceptances as DbCollectionLegalAcceptances;
@@ -151,6 +155,8 @@ final class FrameworkExtensionMountTest extends TestCase
         HilosDbContext::countryNames => DbCollectionCountryNames::class,
         HilosDbContext::locales => DbCollectionLocales::class,
         HilosDbContext::i18nReflows => DbCollectionI18nReflows::class,
+        HilosDbContext::i18nCatalogUpdates => DbCollectionI18nCatalogUpdates::class,
+        HilosDbContext::i18nCatalogWrites => DbCollectionI18nCatalogWrites::class,
         HilosDbContext::probeValues => DbCollectionProbeValues::class,
         HilosDbContext::moderationRules => DbCollectionModerationRules::class,
         HilosDbContext::llmProviderKeys => DbCollectionLlmProviderKeys::class,
@@ -279,6 +285,10 @@ final class FrameworkExtensionMountTest extends TestCase
         $this->assertSame(IdentityActions::class, $context->getDbItemCollection(HilosDbContext::identities)->getItemActionsClass());
         $this->assertSame(PasskeyCredentialActions::class,
             $context->getDbItemCollection(HilosDbContext::passkeyCredentials)->getItemActionsClass());
+        $writes = $context->getDbItemCollection(HilosDbContext::i18nCatalogWrites);
+        $this->assertSame(I18nCatalogWritesActions::class, $writes->getActionsClass());
+        $this->assertSame(I18nCatalogWriteActions::class, $writes->getItemActionsClass());
+        $this->assertSame(Objects::LAZY_STRATEGY_KEY, $context->mountedObjectCollection(HilosDbContext::i18nCatalogWrites)->getLazyStrategy());
     }
 
     public function testPasskeyItemActionsSurviveAWholeProjectExtension(): void

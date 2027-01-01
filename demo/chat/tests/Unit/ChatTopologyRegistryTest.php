@@ -2000,7 +2000,13 @@ final class ChatTopologyRegistryTest extends TestCase
         self::assertSame('hilos_i18n_catalog_update', $daemon->getId());
         self::assertTrue($daemon->requiresMonopolisticProcess());
 
-        self::assertSame([], OwnershipDeclaration::dbCollectionsOf($worker::class));
+        self::assertSame(
+            [
+                HilosDbContext::i18nCatalogUpdates => TruthSourceOperation::ALL,
+                HilosDbContext::i18nCatalogWrites => [TruthSourceOperation::Add],
+            ],
+            array_map(static fn ($operations): array => $operations->asList(), OwnershipDeclaration::dbCollectionsOf($worker::class)),
+        );
         self::assertSame([], OwnershipDeclaration::dbRowCollectionsOf($worker::class));
         self::assertSame([], OwnershipDeclaration::dbSetCollectionsOf($worker::class));
     }

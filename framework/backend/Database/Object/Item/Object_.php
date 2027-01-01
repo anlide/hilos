@@ -186,6 +186,7 @@ abstract class Object_
      * Debug info for var_dump/print_r.
      *
      * @return array<string, mixed> Entity data as array
+     * @throws DatabaseException When an override cannot refresh a stored snapshot
      */
     public function __debugInfo(): array
     {
@@ -395,9 +396,11 @@ abstract class Object_
             return;
         }
 
-        Database::onRollback(function () use ($before, $diff, $previous): void {
+        Database::onRollback(function () use ($before, $diff, $previous, $announce): void {
             $this->restoreSaved($before, related: true);
-            $this->announceUndoneUpdate($diff, $previous);
+            if ($announce) {
+                $this->announceUndoneUpdate($diff, $previous);
+            }
         }, index: $stored::getDatabase()->connectionIndex);
         $this->restoreSaved($after, related: true);
         if ($announce) {
@@ -694,14 +697,17 @@ abstract class Object_
         }
 
         $this->queueDbSyncUpdated($collectionKey, $idString, $result, $previous, $admission, $receiptFree);
-        SourceChangeBus::publish(SourceChange::dbUpdated(
+        $change = SourceChange::dbUpdated(
             $collectionKey,
             $idString,
             $result,
             ExecutionContext::currentAcceptKey(),
             ExecutionContext::currentRequestId(),
             previous: $previous,
-        ), connectionIndex: $this->entity::getDatabase()->connectionIndex);
+        );
+        $index = $this->entity::getDatabase()->connectionIndex;
+        Database::catalogCapture($collectionKey, $index)?->mark($this, $change, creating: false);
+        SourceChangeBus::publish($change, connectionIndex: $index);
     }
 
     /**
@@ -721,21 +727,23 @@ abstract class Object_
         ?DbSyncAdmissionData $admission,
         bool $receiptFree,
     ): void {
+        if (Hilos::$sr === null) {
+            return;
+        }
         $receiptId = $receiptFree ? null : JournalReceiptScope::currentId();
-        Hilos::$sr?->queueDbSyncSignal(
-            SignalConstants::DB_SYNC_CREATED,
-            new DbSyncCreatedSignalData(
-                $collectionKey,
-                $idString,
-                $row,
-                ExecutionContext::currentAcceptKey(),
-                ExecutionContext::currentRequestId(),
-                receiptId: $receiptId,
-                writerAgentId: $receiptId === null && $admission === null ? null : ExecutionContext::currentAgentId(),
-                admission: $admission,
-            ),
-            connectionIndex: $this->entity::getDatabase()->connectionIndex,
+        $data = new DbSyncCreatedSignalData(
+            $collectionKey,
+            $idString,
+            $row,
+            ExecutionContext::currentAcceptKey(),
+            ExecutionContext::currentRequestId(),
+            receiptId: $receiptId,
+            writerAgentId: $receiptId === null && $admission === null ? null : ExecutionContext::currentAgentId(),
+            admission: $admission,
         );
+        $index = $this->entity::getDatabase()->connectionIndex;
+        Database::catalogCapture($collectionKey, $index)?->mark($this, $data, creating: true);
+        Hilos::$sr->queueDbSyncSignal(SignalConstants::DB_SYNC_CREATED, $data, connectionIndex: $index);
     }
 
     /**
@@ -757,22 +765,24 @@ abstract class Object_
         ?DbSyncAdmissionData $admission = null,
         bool $receiptFree = false,
     ): void {
+        if (Hilos::$sr === null) {
+            return;
+        }
         $receiptId = $receiptFree ? null : JournalReceiptScope::currentId();
-        Hilos::$sr?->queueDbSyncSignal(
-            SignalConstants::DB_SYNC_UPDATED,
-            new DbSyncUpdatedSignalData(
-                $collectionKey,
-                $idString,
-                $row,
-                ExecutionContext::currentAcceptKey(),
-                ExecutionContext::currentRequestId(),
-                previous: $previous,
-                receiptId: $receiptId,
-                writerAgentId: $receiptId === null && $admission === null ? null : ExecutionContext::currentAgentId(),
-                admission: $admission,
-            ),
-            connectionIndex: $this->entity::getDatabase()->connectionIndex,
+        $data = new DbSyncUpdatedSignalData(
+            $collectionKey,
+            $idString,
+            $row,
+            ExecutionContext::currentAcceptKey(),
+            ExecutionContext::currentRequestId(),
+            previous: $previous,
+            receiptId: $receiptId,
+            writerAgentId: $receiptId === null && $admission === null ? null : ExecutionContext::currentAgentId(),
+            admission: $admission,
         );
+        $index = $this->entity::getDatabase()->connectionIndex;
+        Database::catalogCapture($collectionKey, $index)?->mark($this, $data, creating: false);
+        Hilos::$sr->queueDbSyncSignal(SignalConstants::DB_SYNC_UPDATED, $data, connectionIndex: $index);
     }
 
     /**
@@ -845,13 +855,34 @@ abstract class Object_
     }
 
     /**
+     * @internal Settle a held snapshot before a collection returns or serializes it.
+     * @return bool Whether the collection can still include this object
+     * @throws DatabaseException When an override cannot refresh a stored snapshot
+     */
+    public function isAvailableForRead(): bool
+    {
+        return true;
+    }
+
+    /**
      * Convert to array. Override in child classes to customize output.
      *
      * @return array<string, mixed> Entity data
+     * @throws DatabaseException When an override cannot refresh a stored snapshot
      */
     public function toArray(): array
     {
         return $this->entity->toArray();
+    }
+
+    /**
+     * @internal Row for a membership mirror while the undo journal restores the local snapshot.
+     * @return array<string, mixed> Object fields for the mirror
+     * @throws DatabaseException When an override cannot refresh a stored snapshot
+     */
+    public function rollbackMirrorRow(): array
+    {
+        return $this->toArray();
     }
 
     /**

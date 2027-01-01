@@ -171,12 +171,16 @@ Put reusable lookups on the collection layer instead of rebuilding the same
 filter in pages or tables. Example: `Sessions::findByToken()` delegates to the
 Object collection and returns the matching `DbItem`.
 
-`whereColumnIs()` / `whereColumnIn()` delegate to `Objects::loadByColumn()`:
-a full Object collection matches its current memory, a partial lazy collection
-uses SQL, and a collection that promised the whole table loads it on its first
-nonempty read. The result is a new typed manual selection containing the
-current View items. A null `whereColumnIs()` value or no `whereColumnIn()`
-values returns an empty selection without loading. See
+`whereColumnIs()` / `whereColumnIn()` use `Objects::loadByColumn()` for
+ordinary collections (`DbCollection::validatesHeldItemsOnRead() === false`)
+and `Objects::loadViewColumnKeys()` when a collection overrides
+`validatesHeldItemsOnRead()` to `true` (such as `I18nCatalogUpdates`): in that
+validating mode a full Object collection settles `isAvailableForRead()` before
+matching held values. In both modes a partial lazy collection uses SQL, a
+collection that promised the whole table loads it on its first nonempty read,
+and the result is a new typed manual selection containing the matching View
+items. A null `whereColumnIs()` value or no `whereColumnIn()` values returns
+an empty selection without loading. See
 [the Object collection read contract](object.md#choosing-memory-or-sql) for
 manual sets, column validation and the limits of scalar matching.
 
@@ -395,7 +399,6 @@ Do not add read-only methods to actions. Put reads on `DbCollection`, `DbItem`,
 Object collection/item helpers, or typed read payload APIs.
 
 Do not change which rows an object store holds by writing `$this->objects` inside a
-concrete collection. A `DbCollection` answers a key out of its cache of wrappers and
-only the store's announcement empties that cache, so a row dropped by hand goes on
-reading as alive here. The two announcing roads, and the silent one a load takes, are
-in [object.md](object.md).
+concrete collection. The store's membership announcement invalidates the
+wrapper cache at the mounted address and reaches the other mirrors. The
+announcing roads and the silent road a load takes are in [object.md](object.md).

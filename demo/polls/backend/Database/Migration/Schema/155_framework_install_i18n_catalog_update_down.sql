@@ -1,0 +1,2 @@
+-- hilos-framework: {"format":1,"kind":"install","units":["i18n_catalog_update"],"parts":[{"changeId":"20261228103916555525_HIL-2953_i18n_catalog_update","unit":"i18n_catalog_update","upSha256":"efe194de0a6c7bb849450b8685fe32668ad60c123ae85c50b1f30bf276fcf2ee","downSha256":"553e4a7894be669be7b5bf04ed69dbd1fcc02efaaadfb5728e8a7e3e78873d38"}],"upSha256":"efe194de0a6c7bb849450b8685fe32668ad60c123ae85c50b1f30bf276fcf2ee","downSha256":"553e4a7894be669be7b5bf04ed69dbd1fcc02efaaadfb5728e8a7e3e78873d38"}
+DROP TABLE IF EXISTS `hilos_i18n_catalog_update`;

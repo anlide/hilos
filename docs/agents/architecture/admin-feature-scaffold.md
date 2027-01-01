@@ -557,8 +557,10 @@ It registers thin subclasses of `AbstractHilosLanguagesGroup` and
 `AbstractHilosStringsGroup` in `Hilos::GROUPS`, both with `I18nLibraryAgent`
 as their subscription owner.
 It registers three thin section pages in the server topology (HIL-1470).
-Run `db:framework:pull` and apply the generated project migrations for the required
-units: the five reference tables and the library's reflow record.
+Run `db:framework:pull` and apply the generated project migrations for the
+eight required units. Install the five reference tables and the library's
+reflow record, followed by `i18n_catalog_update` and `i18n_catalog_write` in
+that order. Chat alone registers the external catalog update agent.
 Vue, React and Angular serve the root and seven reference pages. React exports
 `HilosI18nLanguagesPage`, `HilosI18nLanguagePage`, `HilosI18nLanguageNamesPage`,
 `HilosI18nLanguageLocalesPage`, `HilosI18nCountriesPage`, `HilosI18nCountryPage`

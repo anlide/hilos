@@ -8,6 +8,8 @@ use Hilos\Constants\TimeConstants;
 use Hilos\Database\Context\DbContext;
 use Hilos\Database\Context\HilosDbContext;
 use Hilos\Database\Database;
+use Hilos\Database\DatabaseConnectionDefaults;
+use Hilos\Database\DatabaseConnectionPolicy;
 use Hilos\Database\DatabaseException;
 use Hilos\Database\Exception\View\ObjectCollectionNotFoundException;
 use Hilos\Hilos;
@@ -95,14 +97,30 @@ abstract class HilosSessionIntegrationTestCase extends FrameworkIntegrationTestC
     }
 
     /**
+     * Ends any open transaction before dropping stub tables and always runs parent teardown.
+     *
      * @throws DatabaseException When dropping the stub tables fails
      */
     protected function tearDown(): void
     {
         Hilos::$db = $this->previousDb;
-        self::runStubs(down: true);
-
-        parent::tearDown();
+        try {
+            Database::handlerEnd();
+            if (in_array(DatabaseConnectionDefaults::PRIMARY_INDEX, Database::getConfiguredIndices(), true)) {
+                if (!Database::isConnected(DatabaseConnectionDefaults::PRIMARY_INDEX)) {
+                    Database::connect(
+                        DatabaseConnectionDefaults::PRIMARY_INDEX,
+                        retryOnConnectionError: true,
+                        maxRetries: DatabaseConnectionPolicy::CONNECT_RETRY_MAX_ATTEMPTS,
+                        retryDelaySeconds: DatabaseConnectionPolicy::CONNECT_RETRY_DELAY_SECONDS,
+                    );
+                }
+                Database::useConnection(DatabaseConnectionDefaults::PRIMARY_INDEX);
+                self::runStubs(down: true);
+            }
+        } finally {
+            parent::tearDown();
+        }
     }
 
     /**

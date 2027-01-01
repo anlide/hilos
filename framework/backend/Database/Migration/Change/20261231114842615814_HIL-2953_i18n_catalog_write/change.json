@@ -1,0 +1,17 @@
+{
+    "format": 1,
+    "id": "20261231114842615814_HIL-2953_i18n_catalog_write",
+    "parts": [
+        {
+            "unit": "i18n_catalog_write",
+            "introducesUnit": true,
+            "up": "create_hilos_i18n_catalog_write.sql",
+            "down": "create_hilos_i18n_catalog_write_down.sql",
+            "requires": [
+                {"changeId": "20261228103916555525_HIL-2953_i18n_catalog_update", "unit": "i18n_catalog_update"}
+            ],
+            "afterStubUpSha256": "d38fe4db7768f0d8b3a55aaaf09b16b487a242d8162c05ebebafb1dd79d09927",
+            "afterStubDownSha256": "36aef10a740067a91087297727079879d5ae95effea28d70e62527d1406c9cc9"
+        }
+    ]
+}

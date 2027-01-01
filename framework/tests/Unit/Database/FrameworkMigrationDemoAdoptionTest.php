@@ -8,6 +8,7 @@ use Hilos\Database\Migration\FrameworkMigrationCatalog;
 use Hilos\Database\Migration\FrameworkMigrationInstaller;
 use Hilos\Database\Migration\FrameworkMigrationOrigin;
 use Hilos\Database\Migration\FrameworkMigrationPart;
+use Hilos\Database\Migration\FrameworkMigrationProject;
 use Hilos\Database\Migration\FrameworkMigrationProjectRegistry;
 use Hilos\Database\Migration\FrameworkSchemaCatalog;
 use Hilos\Fs\FsPath;
@@ -45,7 +46,44 @@ final class FrameworkMigrationDemoAdoptionTest extends TestCase
 
     private const string WS_RUN_END_CHANGE = '20261224043202952646_HIL-2742_ws_run_end';
 
+    private const string ACTION_ACTOR_CHANGE = '20261224083805967413_HIL-2743_action_actor';
+
+    private const string PAGE_VIEW_CHANGE = '20261224175013306969_HIL-2744_page_view';
+
+    private const array VISIT_ANALYTICS_CHANGES = [
+        '20261227022138731023_HIL-2748_visit_publication',
+        '20261227121505304355_HIL-2748_visit_master',
+        '20261227184204442335_HIL-2748_visit_evidence',
+        '20261229184109878189_HIL-2750_visit_user_trace',
+        '20261231100349422743_HIL-2844_visit_slice',
+    ];
+
     private const string WEBAUTHN_RP_CHANGE = '20261223220330382632_HIL-2819_webauthn_rp';
+
+    private const array I18N_CATALOG_CHANGES = [
+        'i18n_catalog_update' => '20261228103916555525_HIL-2953_i18n_catalog_update',
+        'i18n_catalog_write' => '20261231114842615814_HIL-2953_i18n_catalog_write',
+    ];
+
+    private const array CATALOG_INSTALL_NUMBERS = [
+        'chat' => [199, 200],
+        'tasks' => [155, 156],
+        'polls' => [155, 156],
+        'binance-btc-tracker' => [136, 137],
+        'ecommerce-shop' => [154, 155],
+        'online-testing' => [138, 139],
+        'preferans' => [46, 47],
+        'file-gallery-manager' => [38, 39],
+    ];
+
+    /** Concert Tickets keeps I18N disabled (P-2114), alongside these four projects. */
+    private const array ANALYTICS_START_WITHOUT_I18N = [
+        'pmd' => 43,
+        'concert-tickets' => 35,
+        'solar-system-model' => 34,
+        'roblox-game-server' => 35,
+        'hilos-website' => 23,
+    ];
 
     private const string JOURNAL_MOMENTS_CHANGE = '20261110164648748072_HIL-1929_journal_moments';
 
@@ -392,6 +430,20 @@ final class FrameworkMigrationDemoAdoptionTest extends TestCase
                 $mergeObservation = $this->assertMergeObservationPair($project->root, 28, $catalog, $schema);
                 $origins[] = $mergeObservation;
                 $coveredParts[] = $mergeObservation->parts[0];
+                foreach ([
+                    '029_framework_change_9e45082be52bbb8ab015433a0b1c2b19a22adab66a7299c9a3dd7b06a71c4c27',
+                    '030_framework_change_e45ce6b0f6d3efe010ca656ba84056601f5c10c1dd5db4bfb621dc31702da1c0',
+                    '031_framework_change_14da968e5e0b13aca8d5ba8951030d98ce3f8e0785f2750c6256d740ba6b0054',
+                ] as $name) {
+                    $base = $project->root . '/' . $name;
+                    $change = $catalog->verifyPair(FsPath::read($base . '.sql'), FsPath::read($base . '_down.sql'));
+                    $origins[] = $change;
+                    $coveredParts[] = $change->parts[0];
+                }
+                $contactBlock = $this->contactsInstallPair($project->root, 32, 'contact_block', $catalog, $schema);
+                $contact = $this->contactsInstallPair($project->root, 33, 'contact', $catalog, $schema);
+                array_push($origins, $contactBlock, $contact);
+                array_push($coveredParts, $contactBlock->parts[0], $contact->parts[0]);
                 $browserEntry = $this->analyticsChangeOrigin($project->root, 34, self::BROWSER_ENTRY_CHANGE, $catalog);
                 $origins[] = $browserEntry;
                 $coveredParts[] = $browserEntry->parts[0];
@@ -407,6 +459,14 @@ final class FrameworkMigrationDemoAdoptionTest extends TestCase
                 $passkeyDomain = $this->webauthnRpInstallPair($project->root, 38, $catalog, $schema);
                 $origins[] = $passkeyDomain;
                 $coveredParts[] = $passkeyDomain->parts[0];
+                $actionActor = $this->analyticsChangeOrigin($project->root, 39, self::ACTION_ACTOR_CHANGE, $catalog);
+                $pageView = $this->analyticsChangeOrigin($project->root, 40, self::PAGE_VIEW_CHANGE, $catalog);
+                $visits = $this->visitAnalyticsOrigins($project->root, 41, $catalog);
+                $catalogHistory = $this->i18nCatalogInstallPairs($project->root, 46, $catalog, $schema);
+                foreach ([$actionActor, $pageView, ...$visits, ...$catalogHistory] as $migration) {
+                    $origins[] = $migration;
+                    $coveredParts[] = $migration->parts[0];
+                }
                 $selectedUnits = array_column($schema->selectedUnits($project->facade), 'key');
                 self::assertSame(
                     $this->partRecords($catalog->partsForUnits($selectedUnits)),
@@ -1086,6 +1146,11 @@ final class FrameworkMigrationDemoAdoptionTest extends TestCase
                 $base = $project->root . '/' . $indicesForPair[$index] . '_' . $pair;
                 $origins[] = $catalog->verifyPair(FsPath::read($base . '.sql'), FsPath::read($base . '_down.sql'));
             }
+            $providerKeyIndices = [0 => 186, 1 => 140, 2 => 140, 5 => 123];
+            if (isset($providerKeyIndices[$index])) {
+                $base = $project->root . '/' . $providerKeyIndices[$index] . '_framework_install_llm_provider_key';
+                $origins[] = $catalog->verifyPair(FsPath::read($base . '.sql'), FsPath::read($base . '_down.sql'));
+            }
             $contactsPairs = [
                 0 => [184, 185],
                 1 => [141, 142],
@@ -1111,6 +1176,14 @@ final class FrameworkMigrationDemoAdoptionTest extends TestCase
             $origins[] = $this->analyticsChangeOrigin($project->root, $wsRunEndIndices[$index], self::WS_RUN_END_CHANGE, $catalog);
             $passkeyDomainIndices = [191, 147, 147, 128, 146, 130];
             $origins[] = $this->webauthnRpInstallPair($project->root, $passkeyDomainIndices[$index], $catalog, $schema);
+            $actionActorIndices = [192, 148, 148, 129, 147, 131];
+            $origins[] = $this->analyticsChangeOrigin($project->root, $actionActorIndices[$index], self::ACTION_ACTOR_CHANGE, $catalog);
+            $pageViewIndices = [193, 149, 149, 130, 148, 132];
+            $origins[] = $this->analyticsChangeOrigin($project->root, $pageViewIndices[$index], self::PAGE_VIEW_CHANGE, $catalog);
+            $visitPublicationIndices = [194, 150, 150, 131, 149, 133];
+            array_push($origins, ...$this->visitAnalyticsOrigins($project->root, $visitPublicationIndices[$index], $catalog));
+            $catalogUpdateIndices = [199, 155, 155, 136, 154, 138];
+            array_push($origins, ...$this->i18nCatalogInstallPairs($project->root, $catalogUpdateIndices[$index], $catalog, $schema));
             self::assertSame([], $catalog->missingParts(array_column($schema->selectedUnits($project->facade), 'key'), $origins));
         }
         $this->assertLaterSecondFactorMomentTracks($projects, $catalog, $schema);
@@ -1167,6 +1240,7 @@ final class FrameworkMigrationDemoAdoptionTest extends TestCase
                 }
             }
             self::assertSame($this->partRecords($catalog->partsForUnits($selected)), $this->partRecords($catalog->coveredParts($origins)), $name);
+            self::assertSame([], $catalog->missingParts($selected, $origins), $name);
             self::assertArrayHasKey($previous->key(), $entriesByPart, $name);
             self::assertArrayHasKey($source->key(), $entriesByPart, $name);
             $oldEntry = $entriesByPart[$previous->key()];
@@ -1317,6 +1391,160 @@ final class FrameworkMigrationDemoAdoptionTest extends TestCase
             self::assertNotContains('contact', $selected);
             self::assertSame([], glob($project->root . '/*_framework_install_contact*.sql'));
         }
+    }
+
+    public function testDemosWithI18nCarryBothCatalogInstallPairsAndTheOthersNone(): void
+    {
+        $schema = new FrameworkSchemaCatalog();
+        $catalog = new FrameworkMigrationCatalog($schema);
+        $historyUnits = array_keys(self::I18N_CATALOG_CHANGES);
+        $catalog->verifyCurrentStubs($historyUnits);
+        $projects = FrameworkMigrationProjectRegistry::load(dirname(__DIR__, 4) . '/framework-projects.json');
+        $names = array_map(static fn (string $root): string => basename(dirname($root, 4)), array_column($projects, 'root'));
+        self::assertEqualsCanonicalizing(
+            [...array_keys(self::CATALOG_INSTALL_NUMBERS), ...array_keys(self::ANALYTICS_START_WITHOUT_I18N)],
+            $names,
+        );
+
+        foreach ($projects as $index => $project) {
+            $name = $names[$index];
+            $selected = array_column($schema->selectedUnits($project->facade), 'key');
+            $files = glob($project->root . '/*_framework_install_i18n_catalog_*.sql');
+            if (isset(self::ANALYTICS_START_WITHOUT_I18N[$name])) {
+                self::assertSame([], array_intersect($historyUnits, $selected), $name);
+                self::assertSame([], $files, $name);
+                $this->visitAnalyticsOrigins($project->root, self::ANALYTICS_START_WITHOUT_I18N[$name], $catalog);
+                continue;
+            }
+
+            [$number, $writeNumber] = self::CATALOG_INSTALL_NUMBERS[$name];
+            self::assertSame($historyUnits, array_values(array_intersect($selected, $historyUnits)), $name);
+            $update = sprintf('%03d', $number) . '_framework_install_i18n_catalog_update';
+            $write = sprintf('%03d', $writeNumber) . '_framework_install_i18n_catalog_write';
+            self::assertSame([
+                $project->root . '/' . $update . '.sql',
+                $project->root . '/' . $update . '_down.sql',
+                $project->root . '/' . $write . '.sql',
+                $project->root . '/' . $write . '_down.sql',
+            ], $files, $name);
+            $this->visitAnalyticsOrigins($project->root, $number - count(self::VISIT_ANALYTICS_CHANGES), $catalog);
+            $this->i18nCatalogInstallPairs($project->root, $number, $catalog, $schema);
+        }
+    }
+
+    /** Completed tracks publish nothing, and a prefix receives exactly the missing install pairs. */
+    public function testCatalogInstallPlanningOnCompleteTracksAndPrefixes(): void
+    {
+        $schema = new FrameworkSchemaCatalog();
+        $installer = new FrameworkMigrationInstaller($schema, new FrameworkMigrationCatalog($schema));
+        $projects = FrameworkMigrationProjectRegistry::load(dirname(__DIR__, 4) . '/framework-projects.json');
+        foreach ($projects as $project) {
+            $name = basename(dirname($project->root, 4));
+            $numbers = self::CATALOG_INSTALL_NUMBERS[$name] ?? null;
+            if ($numbers === null) {
+                self::assertArrayHasKey($name, self::ANALYTICS_START_WITHOUT_I18N);
+                $this->assertCatalogInstallPlan($project, $installer, []);
+                continue;
+            }
+
+            [$update, $write] = $numbers;
+            $this->assertCatalogInstallPlan($project, $installer, [
+                $update => sprintf('%03d_framework_install_i18n_catalog_update', $update),
+                $write => sprintf('%03d_framework_install_i18n_catalog_write', $write),
+            ]);
+        }
+    }
+
+    /**
+     * @param FrameworkMigrationProject $project Registered demo track
+     * @param FrameworkMigrationInstaller $installer Planner for the current framework sources
+     * @param array<int, string> $expectedPairs Pending pair numbers and stems before history is installed
+     */
+    private function assertCatalogInstallPlan(
+        FrameworkMigrationProject $project,
+        FrameworkMigrationInstaller $installer,
+        array $expectedPairs,
+    ): void {
+        $track = sys_get_temp_dir() . '/hilos-demo-track-' . bin2hex(random_bytes(8));
+        FsPath::ensureDirectory($track);
+        try {
+            foreach (glob($project->root . '/*.sql') as $path) {
+                FsPath::copy($path, $track . '/' . basename($path));
+            }
+            $copy = new FrameworkMigrationProject($track, $project->facade);
+            $this->assertCatalogPublications($installer, $copy, $project->root, []);
+
+            // Peel back the end of the track one pair at a time, keeping both directions together.
+            $missingPairs = [];
+            foreach (array_reverse($expectedPairs, true) as $number => $stem) {
+                FsPath::delete($track . '/' . $stem . '.sql');
+                FsPath::delete($track . '/' . $stem . '_down.sql');
+                $missingPairs = [$number => $stem] + $missingPairs;
+                $this->assertCatalogPublications($installer, $copy, $project->root, $missingPairs);
+            }
+        } finally {
+            foreach (FsPath::entries($track) as $name) {
+                FsPath::delete($track . '/' . $name);
+            }
+            FsPath::removeDirectory($track);
+        }
+    }
+
+    /**
+     * @param FrameworkMigrationInstaller $installer Planner for the current framework sources
+     * @param FrameworkMigrationProject $copy Temporary track at the prefix under test
+     * @param string $originalTrack Track containing the reviewed up and down SQL
+     * @param array<int, string> $expected Pairs to publish, in migration order
+     */
+    private function assertCatalogPublications(
+        FrameworkMigrationInstaller $installer,
+        FrameworkMigrationProject $copy,
+        string $originalTrack,
+        array $expected,
+    ): void {
+        [$plan] = $installer->plan($copy);
+        self::assertSame(array_keys($expected), array_column($plan->publications, 'index'), $copy->facade);
+        foreach ($plan->publications as $publication) {
+            $stem = $expected[$publication->index];
+            self::assertSame($stem . '.sql', basename($publication->upPath));
+            self::assertSame($stem . '_down.sql', basename($publication->downPath));
+            self::assertSame(FsPath::read($originalTrack . '/' . $stem . '.sql'), $publication->pair->upSql);
+            self::assertSame(FsPath::read($originalTrack . '/' . $stem . '_down.sql'), $publication->pair->downSql);
+        }
+    }
+
+    /**
+     * @param string $root Project migration track
+     * @param int $number Installer-assigned history pair number, followed by its write witnesses
+     * @param FrameworkMigrationCatalog $catalog Immutable framework sources
+     * @param FrameworkSchemaCatalog $schema Current framework stubs
+     * @return list<FrameworkMigrationOrigin> Verified history and write witness installs in migration order
+     */
+    private function i18nCatalogInstallPairs(
+        string $root,
+        int $number,
+        FrameworkMigrationCatalog $catalog,
+        FrameworkSchemaCatalog $schema,
+    ): array {
+        $origins = [];
+        foreach (self::I18N_CATALOG_CHANGES as $key => $change) {
+            $base = $root . '/' . sprintf('%03d', $number) . '_framework_install_' . $key;
+            $up = FsPath::read($base . '.sql');
+            $down = FsPath::read($base . '_down.sql');
+            $origin = $catalog->verifyPair($up, $down);
+            self::assertSame(FrameworkMigrationOrigin::INSTALL, $origin->kind);
+            self::assertSame([$key], $origin->units);
+            $source = $catalog->part($change, $key);
+            self::assertTrue($source->introducesUnit);
+            self::assertSame([$source->toArray()], $this->partRecords($origin->parts));
+            $unit = $schema->unit($key);
+            self::assertSame(FsPath::read($unit->upPath), substr($up, strpos($up, "\n") + 1));
+            self::assertSame(FsPath::read($unit->downPath), substr($down, strpos($down, "\n") + 1));
+            $origins[] = $origin;
+            $number++;
+        }
+
+        return $origins;
     }
 
     /**
@@ -1637,6 +1865,22 @@ final class FrameworkMigrationDemoAdoptionTest extends TestCase
         ));
         self::assertSame(FsPath::read($probeUnit->upPath), substr($probeUp, strpos($probeUp, "\n") + 1));
         self::assertSame(FsPath::read($probeUnit->downPath), substr($probeDown, strpos($probeDown, "\n") + 1));
+        $providerKeyBase = $root . '/025_framework_install_llm_provider_key';
+        $laterBases = [
+            $providerKeyBase,
+            $root . '/026_framework_install_contact_block',
+            $root . '/027_framework_install_contact',
+            $this->analyticsChangeBase($root, 28, self::BROWSER_ENTRY_CHANGE),
+            $this->analyticsChangeBase($root, 29, self::API_REQUEST_CLIENT_CHANGE),
+            $this->analyticsChangeBase($root, 30, self::SETTING_CHANGE_TABLE_CHANGE),
+            $this->analyticsChangeBase($root, 31, self::WS_RUN_END_CHANGE),
+            $root . '/032_framework_install_webauthn_rp',
+            $this->analyticsChangeBase($root, 33, self::ACTION_ACTOR_CHANGE),
+            $this->analyticsChangeBase($root, 34, self::PAGE_VIEW_CHANGE),
+        ];
+        foreach (self::VISIT_ANALYTICS_CHANGES as $offset => $visitChange) {
+            $laterBases[] = $this->analyticsChangeBase($root, 35 + $offset, $visitChange);
+        }
         self::assertSame([
             $base . '.sql',
             $base . '_down.sql',
@@ -1664,14 +1908,23 @@ final class FrameworkMigrationDemoAdoptionTest extends TestCase
             $returnManifestBase . '_down.sql',
             $triggerNameBase . '.sql',
             $triggerNameBase . '_down.sql',
+            ...array_merge(...array_map(static fn (string $path): array => [$path . '.sql', $path . '_down.sql'], $laterBases)),
         ], glob($root . '/*.sql'));
         $selectedUnits = array_column($schema->selectedUnits($facade), 'key');
         self::assertContains('change_log', $selectedUnits);
+        self::assertNotContains('i18n_catalog_update', $selectedUnits);
+        self::assertNotContains('i18n_catalog_write', $selectedUnits);
+        $momentChanges[] = $catalog->verifyPair(FsPath::read($providerKeyBase . '.sql'), FsPath::read($providerKeyBase . '_down.sql'));
+        $momentChanges[] = $this->contactsInstallPair($root, 26, 'contact_block', $catalog, $schema);
+        $momentChanges[] = $this->contactsInstallPair($root, 27, 'contact', $catalog, $schema);
         $momentChanges[] = $this->analyticsChangeOrigin($root, 28, self::BROWSER_ENTRY_CHANGE, $catalog);
         $momentChanges[] = $this->analyticsChangeOrigin($root, 29, self::API_REQUEST_CLIENT_CHANGE, $catalog);
         $momentChanges[] = $this->analyticsChangeOrigin($root, 30, self::SETTING_CHANGE_TABLE_CHANGE, $catalog);
         $momentChanges[] = $this->analyticsChangeOrigin($root, 31, self::WS_RUN_END_CHANGE, $catalog);
         $momentChanges[] = $this->webauthnRpInstallPair($root, 32, $catalog, $schema);
+        $momentChanges[] = $this->analyticsChangeOrigin($root, 33, self::ACTION_ACTOR_CHANGE, $catalog);
+        $momentChanges[] = $this->analyticsChangeOrigin($root, 34, self::PAGE_VIEW_CHANGE, $catalog);
+        array_push($momentChanges, ...$this->visitAnalyticsOrigins($root, 35, $catalog));
         $momentPartsOnDisk = array_merge(...array_map(
             static fn (FrameworkMigrationOrigin $moment): array => $moment->parts,
             $momentChanges,
@@ -1911,6 +2164,17 @@ final class FrameworkMigrationDemoAdoptionTest extends TestCase
         $fenceBase = $root . '/015_framework_install_account_merge_fence';
         $momentChanges[] = $this->fenceInstallPair($root, 15, $catalog, $schema);
         $momentChanges[] = $this->assertMergeObservationPair($root, 16, $catalog, $schema);
+        $referenceFiles = [];
+        foreach ([
+            '017_framework_change_9e45082be52bbb8ab015433a0b1c2b19a22adab66a7299c9a3dd7b06a71c4c27',
+            '018_framework_change_e45ce6b0f6d3efe010ca656ba84056601f5c10c1dd5db4bfb621dc31702da1c0',
+            '019_framework_change_14da968e5e0b13aca8d5ba8951030d98ce3f8e0785f2750c6256d740ba6b0054',
+        ] as $name) {
+            $upPath = $root . '/' . $name . '.sql';
+            $downPath = $root . '/' . $name . '_down.sql';
+            $momentChanges[] = $catalog->verifyPair(FsPath::read($upPath), FsPath::read($downPath));
+            array_push($referenceFiles, $upPath, $downPath);
+        }
         $batchBase = $root . '/020_' . self::JOURNAL_BATCHES_PAIR;
         $momentChanges[] = $catalog->verifyPair(FsPath::read($batchBase . '.sql'), FsPath::read($batchBase . '_down.sql'));
         $batchFilesBase = $root . '/021_' . self::JOURNAL_BATCH_FILES_PAIR;
@@ -1919,6 +2183,23 @@ final class FrameworkMigrationDemoAdoptionTest extends TestCase
         $momentChanges[] = $catalog->verifyPair(FsPath::read($returnManifestBase . '.sql'), FsPath::read($returnManifestBase . '_down.sql'));
         $triggerNameBase = $root . '/023_' . self::JOURNAL_TRIGGER_NAME_PAIR;
         $momentChanges[] = $catalog->verifyPair(FsPath::read($triggerNameBase . '.sql'), FsPath::read($triggerNameBase . '_down.sql'));
+        $laterBases = [
+            $root . '/024_framework_install_contact_block',
+            $root . '/025_framework_install_contact',
+            $this->analyticsChangeBase($root, 26, self::BROWSER_ENTRY_CHANGE),
+            $this->analyticsChangeBase($root, 27, self::API_REQUEST_CLIENT_CHANGE),
+            $this->analyticsChangeBase($root, 28, self::SETTING_CHANGE_TABLE_CHANGE),
+            $this->analyticsChangeBase($root, 29, self::WS_RUN_END_CHANGE),
+            $root . '/030_framework_install_webauthn_rp',
+            $this->analyticsChangeBase($root, 31, self::ACTION_ACTOR_CHANGE),
+            $this->analyticsChangeBase($root, 32, self::PAGE_VIEW_CHANGE),
+        ];
+        foreach (self::VISIT_ANALYTICS_CHANGES as $offset => $visitChange) {
+            $laterBases[] = $this->analyticsChangeBase($root, 33 + $offset, $visitChange);
+        }
+        $laterBases[] = $root . '/038_framework_install_i18n_catalog_update';
+        $laterBases[] = $root . '/039_framework_install_i18n_catalog_write';
+        $laterFiles = array_merge(...array_map(static fn (string $path): array => [$path . '.sql', $path . '_down.sql'], $laterBases));
         self::assertSame([
             $base . '.sql',
             $base . '_down.sql',
@@ -1934,6 +2215,7 @@ final class FrameworkMigrationDemoAdoptionTest extends TestCase
             $fenceBase . '.sql',
             $fenceBase . '_down.sql',
             ...$this->mergeObservationFiles($root, 16),
+            ...$referenceFiles,
             $batchBase . '.sql',
             $batchBase . '_down.sql',
             $batchFilesBase . '.sql',
@@ -1942,15 +2224,22 @@ final class FrameworkMigrationDemoAdoptionTest extends TestCase
             $returnManifestBase . '_down.sql',
             $triggerNameBase . '.sql',
             $triggerNameBase . '_down.sql',
+            ...$laterFiles,
         ], glob($root . '/*.sql'));
         $selectedUnits = array_column($schema->selectedUnits($facade), 'key');
         self::assertContains('change_log', $selectedUnits);
         self::assertContains('language', $selectedUnits);
+        $momentChanges[] = $this->contactsInstallPair($root, 24, 'contact_block', $catalog, $schema);
+        $momentChanges[] = $this->contactsInstallPair($root, 25, 'contact', $catalog, $schema);
         $momentChanges[] = $this->analyticsChangeOrigin($root, 26, self::BROWSER_ENTRY_CHANGE, $catalog);
         $momentChanges[] = $this->analyticsChangeOrigin($root, 27, self::API_REQUEST_CLIENT_CHANGE, $catalog);
         $momentChanges[] = $this->analyticsChangeOrigin($root, 28, self::SETTING_CHANGE_TABLE_CHANGE, $catalog);
         $momentChanges[] = $this->analyticsChangeOrigin($root, 29, self::WS_RUN_END_CHANGE, $catalog);
         $momentChanges[] = $this->webauthnRpInstallPair($root, 30, $catalog, $schema);
+        $momentChanges[] = $this->analyticsChangeOrigin($root, 31, self::ACTION_ACTOR_CHANGE, $catalog);
+        $momentChanges[] = $this->analyticsChangeOrigin($root, 32, self::PAGE_VIEW_CHANGE, $catalog);
+        array_push($momentChanges, ...$this->visitAnalyticsOrigins($root, 33, $catalog));
+        array_push($momentChanges, ...$this->i18nCatalogInstallPairs($root, 38, $catalog, $schema));
         $momentPartsOnDisk = array_merge(...array_map(
             static fn (FrameworkMigrationOrigin $moment): array => $moment->parts,
             $momentChanges,
@@ -1962,12 +2251,42 @@ final class FrameworkMigrationDemoAdoptionTest extends TestCase
         self::assertSame([], $catalog->missingParts($selectedUnits, [$origin, ...$momentChanges]));
     }
 
+    /**
+     * @param string $root Project migration track
+     * @param int $publicationIndex First pair number in the visit analytics sequence
+     * @param FrameworkMigrationCatalog $catalog Immutable framework sources
+     * @return list<FrameworkMigrationOrigin> Verified publication, master, evidence, user trace and visit slice in migration order
+     */
+    private function visitAnalyticsOrigins(string $root, int $publicationIndex, FrameworkMigrationCatalog $catalog): array
+    {
+        $origins = [];
+        foreach (self::VISIT_ANALYTICS_CHANGES as $offset => $change) {
+            $origin = $this->analyticsChangeOrigin($root, $publicationIndex + $offset, $change, $catalog);
+            self::assertSame(FrameworkMigrationOrigin::CHANGE, $origin->kind);
+            self::assertSame(['analytics'], $origin->units);
+            self::assertSame([$catalog->part($change, 'analytics')->toArray()], $this->partRecords($origin->parts));
+            $origins[] = $origin;
+        }
+        return $origins;
+    }
+
     /** Reads one appended analytics change independently of the historic baseline pair. */
     private function analyticsChangeOrigin(string $root, int $index, string $change, FrameworkMigrationCatalog $catalog): FrameworkMigrationOrigin
     {
-        $base = $root . '/' . sprintf('%03d', $index) . '_framework_change_' . hash('sha256', $change . '/analytics');
+        $base = $this->analyticsChangeBase($root, $index, $change);
 
         return $catalog->verifyPair(FsPath::read($base . '.sql'), FsPath::read($base . '_down.sql'));
+    }
+
+    /**
+     * @param string $root Project migration track
+     * @param int $index Installer-assigned pair number
+     * @param string $change Immutable analytics change ID
+     * @return string Migration pair path without its direction suffix
+     */
+    private function analyticsChangeBase(string $root, int $index, string $change): string
+    {
+        return $root . '/' . sprintf('%03d', $index) . '_framework_change_' . hash('sha256', $change . '/analytics');
     }
 
     /**

@@ -1136,7 +1136,12 @@ final class ChangeLogRestoreIntegrationTest extends IntegrationTestCase
             $this->assertFileExists($path);
             $sql = file_get_contents($path);
             $this->assertIsString($sql);
-            $this->assertDoesNotMatchRegularExpression('/\bTRIGGER\b/i', $sql, $path);
+            $normalized = (string)preg_replace('/\/\*M?!\d*\s*|\*\//', ' ', $sql);
+            $this->assertDoesNotMatchRegularExpression(
+                '/\b(?:CREATE\s+(?:OR\s+REPLACE\s+)?(?:DEFINER\s*=\s*\S+(?:\s*@\s*\S+)?\s+)?|DROP\s+)TRIGGER\b/i',
+                $normalized,
+                $path,
+            );
         }
 
         return $directory;

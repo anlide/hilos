@@ -183,7 +183,10 @@ final class FrameworkMigrationBaselineTest extends TestCase
     public function testI18nUsesDependencyOrderAndTheExactReverseForDown(): void
     {
         $pair = $this->installer()->planBaseline($this->project('i18n', BaselineI18nHilos::class))[0]->publications[0]->pair;
-        $order = ['user', 'session', 'language', 'country', 'locale', 'language_name', 'country_name', 'i18n_reflow'];
+        $order = [
+            'user', 'session', 'language', 'country', 'locale', 'language_name', 'country_name',
+            'i18n_reflow', 'i18n_catalog_update', 'i18n_catalog_write',
+        ];
         $this->assertSame(implode("\n", array_map(fn (string $unit): string => $this->stub($unit), $order)), $this->body($pair->upSql));
         $this->assertSame(
             implode("\n", array_map(fn (string $unit): string => $this->stub($unit, true), array_reverse($order))),

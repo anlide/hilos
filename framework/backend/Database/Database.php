@@ -5,14 +5,20 @@ declare(strict_types=1);
 namespace Hilos\Database;
 
 use Closure;
+use ErrorException;
 use Hilos\Constants\TimeConstants;
 use Hilos\Database\ChangeLog\ChangeLogDatabase;
 use Hilos\Database\ChangeLog\CustomTriggerWriteColumnSource;
+use Hilos\Database\Context\HilosDbContext;
+use Hilos\Database\Exception\SqlRuntime\DeadlockDetectedException;
+use Hilos\Database\Exception\CatalogHistoryCommitUnknownException;
 use Hilos\Database\Exception\DatabaseConnectionException;
 use Hilos\Database\Exception\DatabaseParamsException;
 use Hilos\Database\Exception\DatabaseRuntimeException;
 use Hilos\Database\Exception\NamedDatabaseException;
 use Hilos\Database\Exception\SqlConnection\CantConnectToMysqlServerException;
+use Hilos\Database\Exception\SqlRuntime\LockWaitTimeoutException;
+use Hilos\Database\Exception\SqlRuntime\TableNotFoundException;
 use Hilos\Database\Exception\TestRollbackRefusedException;
 use Hilos\Database\Exception\TestRollbackSqlRefusedException;
 use Hilos\Database\Exception\Transaction\AnnouncementFailedException;
@@ -23,6 +29,8 @@ use Hilos\Database\Exception\Transaction\TransactionLeftOpenException;
 use Hilos\Database\Exception\Transaction\TransactionNotOpenException;
 use Hilos\Database\ResultSet\ResultSet;
 use Hilos\Database\ResultSet\ResultSetCollection;
+use Hilos\Database\Transaction\CatalogHistoryCapture;
+use Hilos\Database\Transaction\CatalogHistoryCommit;
 use Hilos\Database\Transaction\TestRollbackScope;
 use Hilos\Database\Transaction\TestRollbackSqlGuard;
 use Hilos\Database\Transaction\TransactionLevel;
@@ -41,6 +49,9 @@ use Throwable;
 class Database
 {
     private const string TEST_SQL_MODE_QUERY = 'SELECT @@SESSION.sql_mode';
+    private const string UNSIGNED_BIGINT_MAX = '18446744073709551615';
+    private const int TABLE_ACCESS_DENIED = 1142;
+    private const int SAVEPOINT_DOES_NOT_EXIST = 1305;
 
     /** @var array<int, DatabaseConnectionConfig> */
     private static array $configurations = [];
@@ -357,18 +368,18 @@ class Database
      *
      * The time zone is set on every index, including a reconnect. A failed SET closes the
      * fresh handle and is reported as a connection error; that handle is not stored. The
-     * published handle starts a new session, and a level opened before belongs to the one that ended.
+     * published handle starts a new session.
      *
-     * A level whose BEGIN reached the server owns the connection while it stands on the stack,
-     * its rollback included, so a connect under it is refused before any handle opens: the new
-     * session would know nothing of the transaction. A level that already failed holds it no more.
-     * The root of an active test rollback scope holds it once it reached the server, and still after it failed.
+     * A level bound by a confirmed BEGIN or SAVEPOINT or a disputed BEGIN owns the connection
+     * until it leaves the stack, including during rollback and while failed. A connect under
+     * it is refused before any handle opens. An active test rollback root likewise holds the
+     * connection once opened or failed.
      *
      * @param ?int $index Connection index (defaults to current)
      * @param bool $retryOnConnectionError Whether to retry temporary connection errors
      * @param ?int $maxRetries Max attempts (uses config when null)
      * @param ?int $retryDelaySeconds Delay between retries in seconds (uses config when null)
-     * @throws DatabaseConnectionException When not configured, held by a transaction that reached the server, or charset or time zone setup fails
+     * @throws DatabaseConnectionException When the connection is unconfigured, held by a transaction, or session setup fails
      * @throws CantConnectToMysqlServerException When retries are exhausted on temporary errors
      */
     public static function connect(
@@ -378,9 +389,8 @@ class Database
         ?int $retryDelaySeconds = null,
     ): void {
         $index = $index ?? self::$currentIndex;
-        // A level whose BEGIN reached the server owns the session while it stands on the stack, its rollback included.
         foreach (self::$transactions[$index] ?? [] as $level) {
-            if ($level->testScope === null && $level->isOpened() && !$level->isFailed()) {
+            if ($level->testScope === null && $level->isOpened()) {
                 throw new DatabaseConnectionException(
                     "Cannot replace connection {$index} while a transaction that reached the server is open on it",
                 );
@@ -532,24 +542,33 @@ class Database
      */
     private static function dropLink(int $index): void
     {
-        if (isset(self::$connections[$index]) && self::$connections[$index] !== null) {
-            // Free current result set if exists (get mysqli_result from ResultSet)
-            $resultSet = self::$resultSets[$index] ?? null;
-            if ($resultSet !== null) {
-                $mysqliResult = $resultSet->getMysqliResult();
-                if ($mysqliResult !== null) {
-                    mysqli_free_result($mysqliResult);
-                }
+        $mysqli = self::$connections[$index] ?? null;
+        if ($mysqli === null) {
+            return;
+        }
+        $resultSet = self::$resultSets[$index] ?? null;
+        self::$connections[$index] = null;
+        self::$resultSets[$index] = null;
+        self::$lastSql[$index] = '';
+        self::endSession($index);
+
+        try {
+            $result = $resultSet?->getMysqliResult();
+            if ($result !== null) {
+                mysqli_free_result($result);
             }
-            mysqli_close(self::$connections[$index]);
-            self::$connections[$index] = null;
-            self::$resultSets[$index] = null;
-            self::$lastSql[$index] = '';
-            self::endSession($index);
-            // A level that is rolling back finishes its own journal first: rollBackLevel() fails the levels under it afterwards.
-            if (self::rollingBackLevel($index) === null) {
-                self::failOpenedLevels($index);
-            }
+        } catch (Throwable $failure) {
+            self::logSnapshotCleanupFailure("Could not free the result on connection {$index}: " . $failure->getMessage());
+        }
+        try {
+            mysqli_close($mysqli);
+        } catch (Throwable $failure) {
+            self::logSnapshotCleanupFailure("Could not close connection {$index}: " . $failure->getMessage());
+        }
+
+        // A rolling-back level finishes its own journal before the levels below it fail.
+        if (self::rollingBackLevel($index) === null) {
+            self::failOpenedLevels($index);
         }
     }
 
@@ -572,28 +591,34 @@ class Database
      * Nothing fails while the outermost level has not reached the server: no session held it. A
      * level that is rolling back is not among them; it plays its own journal to the end, and its
      * {@see rollBackLevel()} calls this afterwards. A failed level drops what it held and stays on
-     * the stack for its caller to close. With an application snapshot on top, the diagnostics never
-     * displace the caller's outcome, whatever the caller asked.
+     * the stack for its caller to close. Cleanup diagnostics preserve the caller's outcome.
      *
      * @param int $index Connection whose link was dropped
-     * @param bool $snapshotCleanup Whether the diagnostics must not displace an outcome the caller already holds
      */
-    private static function failOpenedLevels(int $index, bool $snapshotCleanup = false): void
+    private static function failOpenedLevels(int $index): void
     {
-        $levels = self::standingLevels($index);
-        if ($levels === [] || !$levels[0]->isOpened()) {
+        $levels = self::$transactions[$index] ?? [];
+        if ($levels === [] || !$levels[0]->isOpened() || self::rollingBackLevel($index) !== null) {
             return;
         }
-        $top = $levels[array_key_last($levels)];
-        $snapshotCleanup = $snapshotCleanup || ($top->testScope === null && $top->repeatableRead);
-        for ($position = count($levels) - 1; $position >= 0; $position--) {
-            $level = $levels[$position];
-            if ($level->isFailed()) {
-                continue;
+
+        // Keep the caller's top level in place even while journals underneath it run.
+        $owner = $levels[array_key_last($levels)];
+        $owner->markRollingBack();
+        try {
+            for ($position = count($levels) - 1; $position >= 0; $position--) {
+                $level = $levels[$position];
+                if ($level->isFailed()) {
+                    continue;
+                }
+                $level->dropHeld();
+                if ($level !== $owner) {
+                    $level->markFailed();
+                }
+                self::restoreMemory($index, $position + 1, $level, snapshotCleanup: true);
             }
-            $level->dropHeld();
-            $level->markFailed();
-            self::restoreMemory($index, $position + 1, $level, $snapshotCleanup);
+        } finally {
+            $owner->markFailed();
         }
     }
 
@@ -663,8 +688,9 @@ class Database
      *
      * Only the codes a reconnect waits out count; any other failure means the server answered.
      * A statement that did not reach the server ends the session it ran on; a failed connect has
-     * no session of its own yet. The link is dropped at once under a test rollback scope, for an
-     * operation that must not retry, and while a snapshot that reached the server is rolling back.
+     * no session of its own yet. Drop the link under a test rollback scope, an operation that
+     * must not retry, a rolling-back opened snapshot, or an opened transaction with catalog
+     * history activity.
      *
      * @param int $index Connection index
      * @param int $errno MySQL error code of the failure
@@ -682,6 +708,7 @@ class Database
                 self::$testRollbackScope !== null
                 || isset(self::$reconnectWithoutRetry[$index])
                 || ($rollingBack !== null && $rollingBack->repeatableRead && $rollingBack->isOpened())
+                || (!$opening && self::hasCatalogHistoryActivity($index))
             ) {
                 self::dropLink($index);
             }
@@ -694,13 +721,18 @@ class Database
      * Observation here also applies to transaction control, which can run after read admission closes.
      *
      * @param int $index Connection that ran the statement
-     * @param mysqli_sql_exception $failure Driver failure from the statement
+     * @param Throwable $failure Driver failure from the statement
      * @param string $statement SQL template or transaction control statement
      * @return DatabaseRuntimeException Mapped failure for the caller to report or discard
      */
-    private static function mapSqlFailure(int $index, mysqli_sql_exception $failure, string $statement): DatabaseRuntimeException
+    private static function mapSqlFailure(int $index, Throwable $failure, string $statement): DatabaseRuntimeException
     {
-        $map = static fn (): never => MysqlExceptionMapper::runtimeException($failure->getCode(), $failure->getMessage(), $statement);
+        $map = static fn (): never => MysqlExceptionMapper::runtimeException(
+            self::driverErrorCode($failure),
+            $failure->getMessage(),
+            $statement,
+            $failure,
+        );
         $boundary = self::$sqlReadBoundaries[$index] ?? null;
         try {
             $boundary?->observe($map);
@@ -845,7 +877,7 @@ class Database
      * @return ResultSetCollection First result set collection
      * @throws DatabaseConnectionException When not connected or reconnect fails
      * @throws DatabaseParamsException When parameters are invalid or placeholder count mismatches
-     * @throws DatabaseRuntimeException When execution fails, or active test-scope SQL admission refuses
+     * @throws DatabaseRuntimeException When execution fails or the transaction state refuses SQL
      */
     public static function sql(
         string $sql,
@@ -885,7 +917,7 @@ class Database
      * @return ResultSetCollection First result set collection
      * @throws DatabaseConnectionException When not connected or reconnect fails
      * @throws DatabaseParamsException When parameters are invalid or placeholder count mismatches
-     * @throws DatabaseRuntimeException When execution fails or active test-scope SQL admission refuses
+     * @throws DatabaseRuntimeException When execution fails or the transaction state refuses SQL
      */
     private static function executeSql(string $sql, array|SqlParamCollection|null $params, bool $tryReconnect, int $index): ResultSetCollection
     {
@@ -897,6 +929,19 @@ class Database
             if (self::$transactions[$index][0]->isFailed()) {
                 throw new TestRollbackSqlRefusedException('SQL is refused on a failed test rollback scope');
             }
+        }
+        if (isset(self::$closedByHand[$index]) && !self::isConnected($index)) {
+            throw new DatabaseConnectionException("Not connected to database at index {$index}");
+        }
+        // A physical rollback can end the root while leaving the same session connected.
+        if (
+            (self::rootReachedServer($index) && self::$transactions[$index][0]->isFailed())
+            || (self::transactionSessionChanged($index) && (!self::isConnected($index) || self::hasCatalogHistoryActivity($index)))
+        ) {
+            throw new DatabaseRuntimeException('SQL is refused until the failed transaction is closed.');
+        }
+        if (self::rollingBackLevel($index) === null && self::topTransactionLevel($index)?->isRollbackOnly()) {
+            throw new DatabaseRuntimeException('SQL is refused until the catalog history transaction rolls back.');
         }
         $mysqli = self::openLink($index, $tryReconnect);
         $config = self::$configurations[$index];
@@ -916,17 +961,27 @@ class Database
         // A deferred SQL error belongs to the previous query. Session loss prevents the new send.
         try {
             self::discardPendingResults($mysqli);
-        } catch (mysqli_sql_exception $e) {
-            if (MysqlClientErrorCode::isConnectionLost($e->getCode())) {
-                $failure = self::mapSqlFailure($index, $e, self::$lastSql[$index]);
+        } catch (mysqli_sql_exception | ErrorException $e) {
+            $errno = self::driverErrorCode($e);
+            $previousSql = self::$lastSql[$index];
+            if (MysqlClientErrorCode::isConnectionLost($errno)) {
+                $failure = self::mapSqlFailure($index, $e, $previousSql);
                 $canReconnect = $tryReconnect && !self::rootReachedServer($index);
-                self::markUnreachable($index, $e->getCode());
-                self::dropLink($index);
+                self::observeStatementFailure($index, $errno);
                 if (!$canReconnect) {
                     throw $failure;
                 }
+                self::dropLink($index);
                 $mysqli = self::openLink($index, $tryReconnect);
                 $parsedSql = self::parseSqlWithParams($sql, $params, $mysqli);
+            } else {
+                self::observeStatementFailure($index, $errno);
+                if (
+                    self::isAmbiguousDriverError($errno)
+                    || (self::rootReachedServer($index) && (!self::isConnected($index) || self::$transactions[$index][0]->isFailed()))
+                ) {
+                    throw self::mapSqlFailure($index, $e, $previousSql);
+                }
             }
         }
 
@@ -968,11 +1023,13 @@ class Database
             // Execute multi-query
             self::$lastSql[$index] = $sql;
             try {
-                mysqli_multi_query($mysqli, $parsedSql);
-            } catch (mysqli_sql_exception $e) {
+                if (!mysqli_multi_query($mysqli, $parsedSql)) {
+                    throw self::driverFailure($mysqli);
+                }
+            } catch (mysqli_sql_exception | ErrorException $e) {
                 $failure = self::mapSqlFailure($index, $e, $sql);
-                $errno = $e->getCode();
-                self::markUnreachable($index, $errno);
+                $errno = self::driverErrorCode($e);
+                self::observeStatementFailure($index, $errno);
 
                 // Check if we should try to reconnect
                 if ($tryReconnect && MysqlClientErrorCode::isConnectionLost($errno) && $attempts < $maxAttempts) {
@@ -1016,13 +1073,12 @@ class Database
         // that ran into max_statement_time, a link that died mid-transfer — so the failure is
         // mapped here exactly as the one from multi_query itself.
         try {
-            $result = mysqli_store_result($mysqli);
-        } catch (mysqli_sql_exception $e) {
+            $mysqliResult = self::storeResult($mysqli);
+        } catch (mysqli_sql_exception | ErrorException $e) {
             $failure = self::mapSqlFailure($index, $e, $sql);
-            self::markUnreachable($index, $e->getCode());
+            self::observeStatementFailure($index, self::driverErrorCode($e));
             throw $failure;
         }
-        $mysqliResult = $result !== false ? $result : null;
         self::countReturn($index);
 
         // Create/cache ResultSet for this result (reuse same instance to preserve pointer position)
@@ -1130,28 +1186,18 @@ class Database
         // the rows is part of the same step — the server reports a timed-out or interrupted
         // statement there, not when the statement header arrives.
         try {
-            if (mysqli_next_result($mysqli)) {
-                // Store next result set (or null if no result set)
-                $result = mysqli_store_result($mysqli);
-                $mysqliResult = $result !== false ? $result : null;
-
-                // Create/cache new ResultSet for next result
-                self::$resultSets[$index] = $mysqliResult !== null
-                    ? ResultSet::fromMysqliResult($mysqliResult)
-                    : null;
-
-                return true;
-            }
-        } catch (mysqli_sql_exception $e) {
+            $advanced = self::advanceResult($mysqli);
+            $result = $advanced ? self::storeResult($mysqli) : null;
+        } catch (mysqli_sql_exception | ErrorException $e) {
             $failure = self::mapSqlFailure($index, $e, self::$lastSql[$index]);
             self::$resultSets[$index] = null;
-            self::markUnreachable($index, $e->getCode());
+            self::observeStatementFailure($index, self::driverErrorCode($e));
             throw $failure;
         }
 
-        // No more result sets
-        self::$resultSets[$index] = null;
-        return false;
+        self::$resultSets[$index] = $result !== null ? ResultSet::fromMysqliResult($result) : null;
+
+        return $advanced;
     }
 
     /**
@@ -1245,6 +1291,7 @@ class Database
      * @throws NestedTransactionRefusedException When the target already has an application transaction
      * @throws TransactionNotOpenException When the callback closed or replaced its level, or that level failed
      * @throws DatabaseConnectionException When the commit cannot reach its connection
+     * @throws CatalogHistoryCommitUnknownException When the physical commit of history writes has no definitive reply
      * @throws DatabaseRuntimeException When the commit fails
      * @throws AnnouncementFailedException When a released announcement fails outside a handler
      * @throws Throwable Whatever the callback raises, preserved through cleanup
@@ -1300,8 +1347,7 @@ class Database
             && $level->testScope === null
             && !$level->isFailed()
             && !self::$cleaningTestScope
-            && (!self::rootReachedServer($index)
-                || self::$transactions[$index][0]->session() === self::$sessionNumbers[$index]);
+            && !self::transactionSessionChanged($index);
     }
 
     /**
@@ -1314,6 +1360,7 @@ class Database
      * @throws NestedTransactionRefusedException When the target already has an application transaction
      * @throws TransactionNotOpenException When the callback closed or replaced its level, or that level failed
      * @throws DatabaseConnectionException When the commit cannot reach its connection
+     * @throws CatalogHistoryCommitUnknownException When the physical commit of history writes has no definitive reply
      * @throws DatabaseRuntimeException When the commit fails
      * @throws AnnouncementFailedException When a released announcement fails outside a handler
      * @throws Throwable A work failure preserved through cleanup, or a finalizer failure when its work did not fail
@@ -1445,12 +1492,84 @@ class Database
 
     /**
      * @param int $index Physical connection
-     * @return bool Whether the outermost level sent its BEGIN, from which point a statement does not reopen a lost link
+     * @return bool Whether the outermost level is bound to the session of a confirmed or disputed BEGIN
      */
     private static function rootReachedServer(int $index): bool
     {
         $levels = self::$transactions[$index] ?? [];
         return $levels !== [] && $levels[0]->isOpened();
+    }
+
+    /** @param int $index Physical connection whose opened root may have lost its session */
+    private static function transactionSessionChanged(int $index): bool
+    {
+        return self::rootReachedServer($index)
+            && self::$transactions[$index][0]->session() !== self::$sessionNumbers[$index];
+    }
+
+    /**
+     * @param int $index Physical connection
+     * @return bool Whether any level on the connection carries catalog history activity
+     */
+    private static function hasCatalogHistoryActivity(int $index): bool
+    {
+        foreach (self::$transactions[$index] ?? [] as $level) {
+            if ($level->catalogWrites() !== [] || $level->isWritingCatalog() || $level->isRollbackOnly()) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * @internal Only the history ORM tags facts, on its own physical connection.
+     * @param string $key Collection of the fact
+     * @param ?int $index Row connection, defaulting to the current transaction scope
+     * @return ?CatalogHistoryCapture Current operation for this history collection, if any
+     */
+    public static function catalogCapture(string $key, ?int $index): ?CatalogHistoryCapture
+    {
+        return $key === HilosDbContext::i18nCatalogUpdates
+            ? self::topTransactionLevel($index ?? self::$transactionIndex ?? self::$currentIndex)?->catalogCapture
+            : null;
+    }
+
+    /**
+     * @internal The evidence read cannot borrow the connection of any transaction level, including undo.
+     * @param int $index Primary connection of the evidence collection
+     * @throws DatabaseException When the connection cannot give a fresh read
+     */
+    public static function assertCanReadCatalogWitnesses(int $index): void
+    {
+        if (!self::canReadCatalogWitnesses($index)) {
+            throw new DatabaseException('A catalog commit requires a fresh primary read.');
+        }
+    }
+
+    /**
+     * @internal Check the transaction boundary for a fresh catalog read.
+     * @param int $index Physical connection of the read
+     * @return bool Whether the connection has no transaction level and no test rollback scope is active
+     */
+    public static function canReadCatalogWitnesses(int $index): bool
+    {
+        return self::$testRollbackScope === null && empty(self::$transactions[$index]);
+    }
+
+    /**
+     * @internal Holder checks belong outside application levels. A synthetic root can see
+     * its own test rows, whose values never certify the outcome of a physical commit.
+     *
+     * @param int $index Primary connection of the holder collection
+     * @throws DatabaseException When an application transaction or a failed test root holds the connection
+     */
+    public static function assertCanReadCatalogHolder(int $index): void
+    {
+        $level = self::topTransactionLevel($index);
+        if ($level !== null && ($level->testScope === null || $level->isFailed() || $level->isRollingBack())) {
+            throw new DatabaseException('A catalog holder requires a fresh primary read.');
+        }
     }
 
     /**
@@ -1586,6 +1705,11 @@ class Database
         if (self::rollingBackLevel($index) !== null) {
             throw NestedTransactionRefusedException::forRollingBackLevel($index, count(self::$transactions[$index]));
         }
+        $level = self::topTransactionLevel($index);
+        if ($level?->isWritingCatalog() || $level?->isRollbackOnly()) {
+            $level->requireRollback();
+            throw new NestedTransactionRefusedException('A catalog history write prevents opening a nested level.');
+        }
     }
 
     /**
@@ -1600,6 +1724,9 @@ class Database
      * reached the server commits without SQL. A commit that fails rolls its own level back, puts
      * its memory back, drops what the level held and leaves the level standing as failed for the
      * caller's rollback to close - taken off here, that rollback would reach the parent level.
+     * A failed history pair requires a real rollback. A lost physical commit reply detaches
+     * the history group with its original facts before undo and closes the failed root here.
+     * Its caller can then check the outcome on a new session.
      * A synthetic test root is never committed here: only an application level may commit. A
      * rollback step cannot commit the level it rolls back: the level is still the innermost one,
      * and the commit is refused rather than handed to the level under it.
@@ -1607,6 +1734,7 @@ class Database
      * @param ?int $index Connection index, defaulting to the named scope or current connection
      * @throws TransactionNotOpenException When no application transaction is open, or its innermost level already failed or is rolling back
      * @throws DatabaseConnectionException When not connected
+     * @throws CatalogHistoryCommitUnknownException When history writes need a fresh check after a lost commit reply
      * @throws DatabaseRuntimeException When the commit or the savepoint release fails
      * @throws AnnouncementFailedException When an announcement the commit released failed and no handler is open to hold the failure
      */
@@ -1618,36 +1746,72 @@ class Database
             throw TransactionNotOpenException::forEmptyStack($index);
         }
         $level = self::$transactions[$index][$depth - 1];
-        if ($level->isFailed()) {
-            throw TransactionNotOpenException::forFailedLevel($index, $depth);
+        if ($level->isWritingCatalog()) {
+            $level->requireRollback();
+            throw new TransactionNotOpenException('Cannot commit an unfinished catalog history write.');
         }
         if ($level->isRollingBack()) {
             throw TransactionNotOpenException::forRollingBackLevel($index, $depth);
+        }
+        if (
+            self::transactionSessionChanged($index)
+            && (!self::isConnected($index) || self::hasCatalogHistoryActivity($index))
+        ) {
+            self::failOpenedLevels($index);
+        }
+        if ($level->isFailed()) {
+            // The caller's rollback must close this level, never the level beneath it.
+            throw TransactionNotOpenException::forFailedLevel($index, $depth);
+        }
+        if ($level->isRollbackOnly()) {
+            self::transactionRollbackSilent($index);
+            throw new TransactionNotOpenException('A catalog history failure required rollback of the transaction.');
         }
 
         if ($level->isOpened()) {
             $mysqli = self::getConnection($index);
             $statement = self::$lastSql[$index];
+            $writes = $level->catalogWrites();
+            $commitCalled = false;
+            $releaseCalled = false;
+            $queriesBeforeCommit = null;
             try {
-                if ($level->repeatableRead) {
-                    self::discardPendingResults($mysqli);
-                }
+                self::discardPendingResults($mysqli);
                 if ($level->savepoint === null) {
                     $statement = DatabaseSql::COMMIT;
-                    mysqli_commit($mysqli);
+                    if ($writes !== []) {
+                        $queriesBeforeCommit = self::mysqlndQueryCount($mysqli);
+                    }
+                    $commitCalled = true;
+                    if (!mysqli_commit($mysqli)) {
+                        throw self::driverFailure($mysqli);
+                    }
                 } else {
                     $statement = DatabaseSql::RELEASE_SAVEPOINT;
-                    mysqli_release_savepoint($mysqli, $level->savepoint);
+                    $releaseCalled = true;
+                    if (!mysqli_release_savepoint($mysqli, $level->savepoint)) {
+                        throw self::driverFailure($mysqli);
+                    }
                 }
-            } catch (mysqli_sql_exception $e) {
+            } catch (mysqli_sql_exception | ErrorException $e) {
                 $failure = self::mapSqlFailure($index, $e, $statement);
-                self::markUnreachable($index, $e->getCode());
-                if ($level->repeatableRead && MysqlClientErrorCode::isConnectionLost($e->getCode())) {
-                    self::dropLink($index);
-                } else {
-                    self::rollBackFailedCommit($mysqli, $index, $depth, $level);
+                $errno = self::driverErrorCode($e);
+                $clientFailure = $commitCalled && self::isAmbiguousDriverError($errno);
+                // mysqlnd's out-of-sync guard precedes the COM_QUERY counter and the packet write.
+                $refusedBeforeSend = $clientFailure && $errno === MysqlClientErrorCode::COMMANDS_OUT_OF_SYNC->value
+                    && $queriesBeforeCommit !== null && self::mysqlndQueryCount($mysqli) === $queriesBeforeCommit;
+                $unknown = $clientFailure && !$refusedBeforeSend && $writes !== []
+                    ? new CatalogHistoryCommitUnknownException(new CatalogHistoryCommit($writes, self::release(...)), $failure)
+                    : null;
+                if ($writes !== [] && $level->savepoint !== null) {
+                    $level->requireRollback();
                 }
-                throw $failure;
+                self::observeStatementFailure($index, $errno, $releaseCalled);
+                self::rollBackFailedCommit($index, $depth, $level, $releaseCalled && $errno === self::SAVEPOINT_DOES_NOT_EXIST);
+                if ($unknown !== null && self::topTransactionLevel($index) === $level) {
+                    array_pop(self::$transactions[$index]);
+                }
+                throw $unknown ?? $failure;
             }
         }
 
@@ -1655,6 +1819,9 @@ class Database
         if ($level->savepoint !== null) {
             $parent = self::$transactions[$index][$depth - 2];
             $level->forwardRuntime($parent);
+            foreach ($level->catalogWrites() as $write) {
+                $parent->recordCatalogWrite($write);
+            }
             foreach ($level->takeHeld() as $announce) {
                 $parent->hold($announce);
             }
@@ -1707,13 +1874,18 @@ class Database
         if (self::$transactions[$index][$depth - 1]->isRollingBack()) {
             return;
         }
+        $level = self::$transactions[$index][$depth - 1];
+        if ($level->isWritingCatalog()) {
+            $level->requireRollback();
+            return;
+        }
         self::rollBackLevel($index);
     }
 
     /**
      * Rolls the innermost open level back without replacing the failure the caller already holds.
      *
-     * What the caller raises again is their own error. A Hilos exception from the rollback is logged
+     * What the caller raises again is their own error. A failure from the rollback is logged
      * as an error and dropped. A step that failed while putting memory back has already been logged,
      * so this line can record that same failure a second time. A rollback that succeeds, and a call
      * with no transaction open, writes nothing.
@@ -1724,8 +1896,8 @@ class Database
     {
         try {
             self::transactionRollback($index);
-        } catch (HilosException $failure) {
-            Logger::error('A silent transaction rollback failed: ' . $failure->getMessage());
+        } catch (Throwable $failure) {
+            self::logSnapshotCleanupFailure('A silent transaction rollback failed: ' . $failure->getMessage());
         }
     }
 
@@ -2061,6 +2233,12 @@ class Database
     {
         $depth = count(self::$transactions[$index]);
         $level = self::$transactions[$index][$depth - 1];
+        if (
+            self::transactionSessionChanged($index)
+            && (!self::isConnected($index) || self::hasCatalogHistoryActivity($index))
+        ) {
+            self::failOpenedLevels($index);
+        }
         if ($level->isFailed()) {
             array_pop(self::$transactions[$index]);
 
@@ -2076,7 +2254,7 @@ class Database
             }
             // The caller's failure may be in flight here, so the diagnostics of this fall must not displace it.
             if (!self::isConnected($index)) {
-                self::failOpenedLevels($index, snapshotCleanup: true);
+                self::failOpenedLevels($index);
             }
         }
     }
@@ -2084,47 +2262,88 @@ class Database
     /**
      * Restores the memory of the level that is rolling back, then rolls back its SQL work.
      *
-     * The level drops what it held first. No SQL is sent for a level that never reached the server,
-     * nor for a snapshot whose link is already gone; an ordinary level whose link is gone fails on
-     * the missing connection. A failed SQL rollback is raised over a failed memory step, which is
-     * raised only when the SQL did not fail.
+     * The level drops what it held first. No SQL is sent for an unopened level, or on a lost
+     * link during snapshot or commit cleanup. A refused physical rollback retires the link
+     * unless an ordinary transaction's RELEASE SAVEPOINT and cleanup ROLLBACK TO SAVEPOINT
+     * both hit 1305 while its outer BEGIN still stands.
+     * A failed SQL rollback is raised over a failed memory step.
      *
      * @param int $index Connection owning the level
      * @param int $depth Depth of the level, the outermost being 1
      * @param TransactionLevel $level Level whose rollback is in progress
+     * @param bool $failedCommit Whether a primary commit failure is already in flight
+     * @param bool $missingSavepoint Whether RELEASE SAVEPOINT itself failed with 1305
      * @throws DatabaseConnectionException When the ordinary transaction's connection is missing
      * @throws DatabaseRuntimeException When rollback fails
      * @throws MemoryRollbackFailedException When a memory step fails outside the framework tree
      * @throws HilosException When a framework memory step fails
      */
-    private static function finishRollBackLevel(int $index, int $depth, TransactionLevel $level): void
-    {
+    private static function finishRollBackLevel(
+        int $index,
+        int $depth,
+        TransactionLevel $level,
+        bool $failedCommit = false,
+        bool $missingSavepoint = false,
+    ): void {
         $level->dropHeld();
-        $memoryFailure = self::restoreMemory($index, $depth, $level, $level->repeatableRead);
+        $cleanup = $level->repeatableRead || $failedCommit;
+        $drainFailure = null;
+        if ($level->repeatableRead && $level->isOpened() && self::isConnected($index)) {
+            try {
+                self::discardPendingResultsBeforeSnapshotRollback(self::getConnection($index), $index);
+            } catch (DatabaseRuntimeException $failure) {
+                $drainFailure = $failure;
+            }
+        }
+        $memoryFailure = self::restoreMemory($index, $depth, $level, $cleanup);
+        if ($drainFailure !== null) {
+            throw $drainFailure;
+        }
 
-        if ($level->isOpened() && (!$level->repeatableRead || self::isConnected($index))) {
+        if ($level->isOpened() && (!$cleanup || self::isConnected($index))) {
             $mysqli = self::getConnection($index);
+            if ($level->repeatableRead) {
+                self::discardPendingResultsBeforeSnapshotRollback($mysqli, $index);
+            }
             $statement = self::$lastSql[$index];
             try {
-                if ($level->repeatableRead) {
-                    self::discardPendingResultsBeforeSnapshotRollback($mysqli, $index);
-                }
                 if ($level->savepoint === null) {
                     $statement = DatabaseSql::ROLLBACK;
-                    mysqli_rollback($mysqli);
+                    if (!mysqli_rollback($mysqli)) {
+                        throw self::driverFailure($mysqli);
+                    }
                 } else {
-                    $statement = DatabaseSql::ROLLBACK_TO_SAVEPOINT;
-                    mysqli_query($mysqli, DatabaseSql::rollbackToSavepoint($level->savepoint));
-                    $statement = DatabaseSql::RELEASE_SAVEPOINT;
-                    mysqli_release_savepoint($mysqli, $level->savepoint);
+                    $statement = DatabaseSql::rollbackToSavepoint($level->savepoint);
+                    if (!mysqli_query($mysqli, $statement)) {
+                        throw self::driverFailure($mysqli);
+                    }
+                    if (!$failedCommit || $level->repeatableRead) {
+                        $statement = DatabaseSql::RELEASE_SAVEPOINT;
+                        if (!mysqli_release_savepoint($mysqli, $level->savepoint)) {
+                            throw self::driverFailure($mysqli);
+                        }
+                    }
                 }
-            } catch (mysqli_sql_exception $e) {
-                $failure = self::mapSqlFailure($index, $e, $statement);
-                self::markUnreachable($index, $e->getCode());
-                if ($level->repeatableRead) {
-                    self::dropLink($index);
+            } catch (Throwable $failure) {
+                $keepLink = $failedCommit
+                    && $missingSavepoint
+                    && !self::hasCatalogHistoryActivity($index)
+                    && $level->savepoint !== null
+                    && $failure instanceof mysqli_sql_exception
+                    && self::driverErrorCode($failure) === self::SAVEPOINT_DOES_NOT_EXIST
+                    && self::hasLiveSqlTransaction($index, forTimeout: false);
+                try {
+                    if ($failure instanceof mysqli_sql_exception || $failure instanceof ErrorException) {
+                        $mapped = self::mapSqlFailure($index, $failure, $statement);
+                        self::markUnreachable($index, self::driverErrorCode($failure));
+                        throw $mapped;
+                    }
+                    throw $failure;
+                } finally {
+                    if (!$keepLink) {
+                        self::dropLink($index);
+                    }
                 }
-                throw $failure;
             }
         }
 
@@ -2268,10 +2487,9 @@ class Database
      * Opens the MySQL part of every level of the connection that has not reached the server yet.
      *
      * Called before the first query: BEGIN for the outermost level, then SAVEPOINT for each nested
-     * level, in the order they were started. A level is marked open once its statement stands;
-     * one the server refuses stays unopened - and so does every level after it - and the failure
-     * reaches the caller of the query, as a refused start reached the caller of the start before.
-     * A failed level is skipped: its transaction is gone, and its caller's rollback closes it.
+     * level, in the order they were started. A confirmed refusal leaves the level unopened.
+     * An ambiguous BEGIN reply binds the level to the session before retiring it, so its
+     * owner must close it. Acknowledged BEGIN is bound before optional diagnostics run.
      *
      * @param int $index Connection index the levels belong to
      * @param mysqli $mysqli Connection the query is about to be sent on
@@ -2288,24 +2506,66 @@ class Database
                 if ($level->savepoint === null) {
                     if ($level->repeatableRead) {
                         $statement = DatabaseSql::NEXT_TRANSACTION_REPEATABLE_READ;
-                        mysqli_multi_query($mysqli, $statement);
+                        if (!mysqli_multi_query($mysqli, $statement)) {
+                            throw self::driverFailure($mysqli);
+                        }
                         $statement = DatabaseSql::START_TRANSACTION;
                     }
-                    mysqli_begin_transaction($mysqli);
+                    if (!mysqli_begin_transaction($mysqli)) {
+                        throw self::driverFailure($mysqli);
+                    }
                 } else {
-                    mysqli_savepoint($mysqli, $level->savepoint);
+                    if (!mysqli_savepoint($mysqli, $level->savepoint)) {
+                        throw self::driverFailure($mysqli);
+                    }
                 }
-            } catch (mysqli_sql_exception $e) {
+            } catch (mysqli_sql_exception | ErrorException $e) {
                 $failure = self::mapSqlFailure($index, $e, $statement);
-                self::markUnreachable($index, $e->getCode());
+                $errno = self::driverErrorCode($e);
+                if ($statement === DatabaseSql::START_TRANSACTION && self::isAmbiguousDriverError($errno)) {
+                    $level->markOpened(self::$sessionNumbers[$index]);
+                }
+                self::observeStatementFailure($index, $errno);
                 if ($level->savepoint === null && $level->repeatableRead) {
                     // A refused start may leave the one-shot isolation pending on this session.
                     self::dropLink($index);
                 }
                 throw $failure;
             }
+
             $level->markOpened(self::$sessionNumbers[$index]);
+            if ($level->savepoint === null) {
+                try {
+                    $level->recordBeginEvent(self::readActiveTransactionEvent($index, $mysqli));
+                } catch (DatabaseRuntimeException $failure) {
+                    self::markUnreachable($index, $failure->getCode());
+                    self::dropLink($index);
+                    throw $failure;
+                }
+            }
         }
+    }
+
+    /**
+     * @param mysqli $mysqli Driver that reported false instead of throwing
+     * @return mysqli_sql_exception Driver error for the normal SQL failure path
+     */
+    private static function driverFailure(mysqli $mysqli): mysqli_sql_exception
+    {
+        return new mysqli_sql_exception(mysqli_error($mysqli), mysqli_errno($mysqli));
+    }
+
+    /** @param Throwable $failure Driver error from the SQL boundary */
+    private static function driverErrorCode(Throwable $failure): int
+    {
+        // A PHP warning may precede the driver's diagnostic. Its code is not a MySQL errno.
+        return $failure instanceof mysqli_sql_exception ? $failure->getCode() : 0;
+    }
+
+    /** @param int $errno MySQL error code of the failure, or zero without a server diagnostic */
+    private static function isAmbiguousDriverError(int $errno): bool
+    {
+        return $errno === 0 || MysqlClientErrorCode::isClientError($errno);
     }
 
     /**
@@ -2316,12 +2576,285 @@ class Database
      */
     private static function discardPendingResults(mysqli $mysqli): void
     {
-        while (mysqli_next_result($mysqli)) {
-            $result = mysqli_store_result($mysqli);
-            if ($result instanceof mysqli_result) {
+        while (self::advanceResult($mysqli)) {
+            $result = self::storeResult($mysqli);
+            if ($result !== null) {
                 mysqli_free_result($result);
             }
         }
+    }
+
+    /** @throws mysqli_sql_exception When an advertised result could not be reached */
+    private static function advanceResult(mysqli $mysqli): bool
+    {
+        if (!mysqli_more_results($mysqli)) {
+            return false;
+        }
+        if (!mysqli_next_result($mysqli)) {
+            throw self::driverFailure($mysqli);
+        }
+
+        return true;
+    }
+
+    /** @throws mysqli_sql_exception When the driver could not buffer a result */
+    private static function storeResult(mysqli $mysqli): ?mysqli_result
+    {
+        $result = mysqli_store_result($mysqli);
+        if ($result instanceof mysqli_result) {
+            return $result;
+        }
+        if (mysqli_errno($mysqli) !== 0 || mysqli_field_count($mysqli) !== 0) {
+            throw self::driverFailure($mysqli);
+        }
+
+        return null;
+    }
+
+    /**
+     * Retires a session if its BEGIN was rolled back or can no longer be confirmed.
+     *
+     * @param int $index Connection of the failed statement
+     * @param int $errno MySQL error code of the failure
+     * @param bool $releasingSavepoint Whether the failure came from RELEASE itself
+     */
+    private static function observeStatementFailure(int $index, int $errno, bool $releasingSavepoint = false): void
+    {
+        self::markUnreachable($index, $errno);
+        if (!self::rootReachedServer($index) || !self::isConnected($index)) {
+            return;
+        }
+
+        $ambiguous = self::isAmbiguousDriverError($errno);
+        $connectionLost = MysqlClientErrorCode::isConnectionLost($errno);
+        $missingSavepoint = $releasingSavepoint && $errno === self::SAVEPOINT_DOES_NOT_EXIST;
+        if (
+            $errno === DeadlockDetectedException::MYSQL_ERROR_CODE
+            || ($ambiguous && !$connectionLost && !$releasingSavepoint)
+            || ($missingSavepoint && self::hasCatalogHistoryActivity($index))
+            || (
+                (($ambiguous && !$connectionLost)
+                    || $errno === LockWaitTimeoutException::MYSQL_ERROR_CODE
+                    || $missingSavepoint)
+                && !self::hasLiveSqlTransaction($index, forTimeout: $errno === LockWaitTimeoutException::MYSQL_ERROR_CODE)
+            )
+        ) {
+            self::dropLink($index);
+        }
+    }
+
+    /**
+     * Checks the original BEGIN after a lock timeout, a missing savepoint, or an ambiguous RELEASE reply.
+     *
+     * Uses the recorded Performance Schema event when available. Without a baseline event,
+     * catalog-history transactions fail closed while ordinary transactions check session variables.
+     *
+     * @param int $index Connection that owns the transaction
+     * @param bool $forTimeout Whether the triggering failure was a lock wait timeout
+     * @return bool Whether the original BEGIN still stands
+     */
+    private static function hasLiveSqlTransaction(int $index, bool $forTimeout = true): bool
+    {
+        if (self::transactionSessionChanged($index)) {
+            return false;
+        }
+        $mysqli = self::$connections[$index] ?? null;
+        if ($mysqli === null) {
+            return false;
+        }
+
+        $beginEvent = self::$transactions[$index][0]->beginEvent();
+        if ($beginEvent !== null) {
+            try {
+                return self::readActiveTransactionEvent($index, $mysqli) === $beginEvent;
+            } catch (DatabaseRuntimeException) {
+                // The statement that required confirmation keeps its original diagnostic.
+                return false;
+            }
+        }
+
+        if (self::hasCatalogHistoryActivity($index)) {
+            return false;
+        }
+
+        return self::hasLiveOrdinarySqlTransactionWithoutEvent($mysqli, $forTimeout);
+    }
+
+    /**
+     * Verifies an ordinary transaction via session variables when Performance Schema is unavailable.
+     *
+     * Uses multi-query so mysqlnd keeps MULTI_STATEMENTS_ON and does not toggle SET_OPTION
+     * on a subsequent query if the session dies.
+     *
+     * @param mysqli $mysqli Physical handle owning the ordinary transaction
+     * @param bool $forTimeout Whether the triggering failure was a lock wait timeout
+     * @return bool Whether the session variables confirm the transaction still stands
+     */
+    private static function hasLiveOrdinarySqlTransactionWithoutEvent(mysqli $mysqli, bool $forTimeout): bool
+    {
+        try {
+            $isMariaDb = str_contains(mysqli_get_server_info($mysqli), 'MariaDB');
+            if (!$isMariaDb && !$forTimeout) {
+                return false;
+            }
+
+            $statement = $isMariaDb
+                ? 'SELECT @@in_transaction, @@innodb_rollback_on_timeout'
+                : 'SELECT @@innodb_rollback_on_timeout';
+            if (mysqli_more_results($mysqli)) {
+                return false;
+            }
+            if (!mysqli_multi_query($mysqli, $statement)) {
+                return false;
+            }
+            $result = self::storeResult($mysqli);
+            if (!$result instanceof mysqli_result) {
+                return false;
+            }
+            $row = self::readTransactionEventRow($mysqli, $result);
+        } catch (Throwable) {
+            return false;
+        }
+
+        if ($row === null) {
+            return false;
+        }
+        if ($isMariaDb) {
+            if (!isset($row[0]) || (string)$row[0] !== '1') {
+                return false;
+            }
+
+            return !$forTimeout || (isset($row[1]) && (string)$row[1] === '0');
+        }
+
+        return isset($row[0]) && (string)$row[0] === '0';
+    }
+
+    /**
+     * Reads Performance Schema on the physical handle without replacing the ORM result or SQL template.
+     *
+     * Uses multi-query so mysqlnd keeps MULTI_STATEMENTS_ON and does not toggle SET_OPTION
+     * on a subsequent query if the session dies.
+     *
+     * @param int $index Connection owning the physical BEGIN
+     * @param mysqli $mysqli Session that opened the physical root
+     * @return ?string Exact THREAD_ID and EVENT_ID, or null after an empty result or known diagnostic unavailability
+     * @throws DatabaseRuntimeException When the diagnostic response leaves the original BEGIN unconfirmed
+     */
+    private static function readActiveTransactionEvent(int $index, mysqli $mysqli): ?string
+    {
+        $statement = 'SELECT CAST(THREAD_ID AS CHAR), CAST(EVENT_ID AS CHAR) FROM performance_schema.events_transactions_current';
+        try {
+            $thread = str_contains(mysqli_get_server_info($mysqli), 'MariaDB')
+                ? 'SELECT THREAD_ID FROM performance_schema.threads WHERE PROCESSLIST_ID = CONNECTION_ID()'
+                : 'SELECT PS_CURRENT_THREAD_ID()';
+            $statement .= " WHERE THREAD_ID = ({$thread}) AND STATE = 'ACTIVE' AND END_EVENT_ID IS NULL AND AUTOCOMMIT = 'NO'";
+            if (mysqli_more_results($mysqli)) {
+                throw (new DatabaseRuntimeException('Unread results prevent the transaction diagnostic.'))->setQuery($statement);
+            }
+            try {
+                if (!mysqli_multi_query($mysqli, $statement)) {
+                    throw self::driverFailure($mysqli);
+                }
+                $result = self::storeResult($mysqli);
+            } catch (mysqli_sql_exception $failure) {
+                if (in_array($failure->getCode(), [self::TABLE_ACCESS_DENIED, TableNotFoundException::MYSQL_ERROR_CODE], true)) {
+                    return null;
+                }
+                throw $failure;
+            }
+            if (!$result instanceof mysqli_result) {
+                throw (new DatabaseRuntimeException('The transaction diagnostic returned no result set.'))->setQuery($statement);
+            }
+        } catch (mysqli_sql_exception | ErrorException $failure) {
+            throw self::mapSqlFailure($index, $failure, $statement);
+        }
+        try {
+            $row = self::readTransactionEventRow($mysqli, $result);
+        } catch (Throwable $failure) {
+            throw self::mapSqlFailure($index, $failure, $statement);
+        }
+
+        if ($row === null) {
+            return null;
+        }
+        $threadId = self::unsignedDecimal($row[0] ?? null);
+        $eventId = self::unsignedDecimal($row[1] ?? null);
+        if ($threadId === null || $eventId === null) {
+            throw (new DatabaseRuntimeException('The transaction diagnostic returned an incomplete event.'))->setQuery($statement);
+        }
+
+        return $threadId . ':' . $eventId;
+    }
+
+    /**
+     * @param mysqli $mysqli Diagnostic connection
+     * @param mysqli_result $result Buffered diagnostic result
+     * @return ?list<mixed> Diagnostic row or end of result
+     * @throws Throwable The first failure from fetching the row, freeing the result, or finding extra results
+     */
+    private static function readTransactionEventRow(mysqli $mysqli, mysqli_result $result): ?array
+    {
+        $primary = null;
+        try {
+            $row = mysqli_fetch_row($result);
+            if ($row === false) {
+                throw self::driverFailure($mysqli);
+            }
+        } catch (Throwable $failure) {
+            $primary = $failure;
+            throw $failure;
+        } finally {
+            try {
+                mysqli_free_result($result);
+            } catch (Throwable $failure) {
+                if ($primary === null) {
+                    throw $failure;
+                }
+                self::logSnapshotCleanupFailure('Could not free the transaction diagnostic result: ' . $failure->getMessage());
+            }
+        }
+        if (mysqli_more_results($mysqli)) {
+            throw new DatabaseRuntimeException('The transaction diagnostic returned unexpected extra results.');
+        }
+
+        return $row;
+    }
+
+    /**
+     * @param mysqli $mysqli Session whose command counter brackets the commit call
+     * @return ?string mysqlnd COM_QUERY count, if collected on this driver
+     */
+    private static function mysqlndQueryCount(mysqli $mysqli): ?string
+    {
+        if (!function_exists('mysqli_get_connection_stats') || !filter_var(ini_get('mysqlnd.collect_statistics'), FILTER_VALIDATE_BOOL)) {
+            return null;
+        }
+        try {
+            return self::unsignedDecimal(mysqli_get_connection_stats($mysqli)['com_query'] ?? null);
+        } catch (Throwable) {
+            return null;
+        }
+    }
+
+    /**
+     * Validates the canonical decimal form used by mysqlnd counters and CAST of SQL unsigned integers.
+     *
+     * @param mixed $value Driver reading
+     * @return ?string Exact unsigned 64-bit value in decimal, or null for an unusable reading
+     */
+    private static function unsignedDecimal(mixed $value): ?string
+    {
+        if (
+            !is_string($value)
+            || strlen($value) > strlen(self::UNSIGNED_BIGINT_MAX)
+            || preg_match('/\A(?:0|[1-9][0-9]*)\z/', $value) !== 1
+            || (strlen($value) === strlen(self::UNSIGNED_BIGINT_MAX) && strcmp($value, self::UNSIGNED_BIGINT_MAX) > 0)
+        ) {
+            return null;
+        }
+
+        return $value;
     }
 
     /**
@@ -2330,18 +2863,20 @@ class Database
      *
      * @param mysqli $mysqli Session about to roll back the snapshot
      * @param int $index Connection index for the diagnostic
-     * @throws mysqli_sql_exception When the connection was lost while draining
+     * @throws DatabaseRuntimeException When the original transaction cannot be confirmed after draining
      */
     private static function discardPendingResultsBeforeSnapshotRollback(mysqli $mysqli, int $index): void
     {
         try {
             self::discardPendingResults($mysqli);
-        } catch (mysqli_sql_exception $failure) {
-            if (MysqlClientErrorCode::isConnectionLost($failure->getCode())) {
+        } catch (mysqli_sql_exception | ErrorException $e) {
+            $failure = self::mapSqlFailure($index, $e, self::$lastSql[$index]);
+            self::observeStatementFailure($index, self::driverErrorCode($e));
+            if (!self::isConnected($index)) {
                 throw $failure;
             }
-            self::logSnapshotCleanupFailure("A deferred SQL statement failed before snapshot rollback on connection {$index} "
-                . "(MySQL error {$failure->getCode()}): {$failure->getMessage()}");
+            self::logSnapshotCleanupFailure("A deferred SQL statement failed before snapshot rollback on connection {$index}: "
+                . $failure->getMessage());
         }
     }
 
@@ -2365,50 +2900,30 @@ class Database
      * The caller receives the commit failure and closes the failed level. A failing memory step
      * and a deferred snapshot statement error get their own diagnostics during cleanup.
      *
-     * @param mysqli $mysqli Connection the level is on
      * @param int $index Connection index the level is on
      * @param int $depth Depth of the level, the outermost being 1
      * @param TransactionLevel $level Level whose commit failed
+     * @param bool $missingSavepoint Whether RELEASE SAVEPOINT itself failed with 1305
      */
-    private static function rollBackFailedCommit(mysqli $mysqli, int $index, int $depth, TransactionLevel $level): void
-    {
+    private static function rollBackFailedCommit(
+        int $index,
+        int $depth,
+        TransactionLevel $level,
+        bool $missingSavepoint = false,
+    ): void {
         if ($level->isFailed()) {
             return;
         }
-        $level->dropHeld();
-        $level->markFailed();
-        self::restoreMemory($index, $depth, $level, $level->repeatableRead);
-
-        // An undo step can discover a connection loss and drop the link.
-        if ((self::$connections[$index] ?? null) !== $mysqli) {
-            return;
-        }
-
-        $statement = self::$lastSql[$index];
+        $level->markRollingBack();
         try {
-            if ($level->repeatableRead) {
-                self::discardPendingResultsBeforeSnapshotRollback($mysqli, $index);
+            self::finishRollBackLevel($index, $depth, $level, failedCommit: true, missingSavepoint: $missingSavepoint);
+        } catch (Throwable $failure) {
+            self::logSnapshotCleanupFailure("Could not roll back a failed commit on connection {$index}: " . $failure->getMessage());
+        } finally {
+            $level->markFailed();
+            if (!self::isConnected($index)) {
+                self::failOpenedLevels($index);
             }
-            if ($level->savepoint === null) {
-                $statement = DatabaseSql::ROLLBACK;
-                mysqli_rollback($mysqli);
-            } else {
-                $statement = DatabaseSql::rollbackToSavepoint($level->savepoint);
-                mysqli_query($mysqli, $statement);
-                if ($level->repeatableRead) {
-                    $statement = DatabaseSql::RELEASE_SAVEPOINT;
-                    mysqli_release_savepoint($mysqli, $level->savepoint);
-                }
-            }
-        } catch (mysqli_sql_exception $failure) {
-            if (MysqlClientErrorCode::isConnectionLost($failure->getCode())) {
-                self::mapSqlFailure($index, $failure, $statement);
-                self::markUnreachable($index, $failure->getCode());
-            }
-            if ($level->repeatableRead) {
-                self::dropLink($index);
-            }
-            // The caller is owed the failure of the commit, not of this cleanup
         }
     }
 

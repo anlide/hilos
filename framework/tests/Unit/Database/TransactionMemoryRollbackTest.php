@@ -38,18 +38,24 @@ use Hilos\Database\Context\DbContext;
 use Hilos\Database\Context\HilosDbContext;
 use Hilos\Database\Database;
 use Hilos\Database\DatabaseException;
+use Hilos\Database\DatabaseNames;
 use Hilos\Database\Entity\Collection\EntityCollection;
 use Hilos\Database\Entity\Item\Entity;
+use Hilos\Database\Exception\CatalogHistoryCommitUnknownException;
+use Hilos\Database\Exception\DatabaseRuntimeException;
 use Hilos\Database\Exception\CollectionNotFoundException;
+use Hilos\Database\Exception\SqlRuntime\DuplicateEntryException;
 use Hilos\Database\Exception\Transaction\MemoryRollbackFailedException;
 use Hilos\Database\Exception\Transaction\TransactionLeftOpenException;
+use Hilos\Database\Exception\Transaction\TransactionNotOpenException;
 use Hilos\Database\Object\Item\Object_;
 use Hilos\Database\Object\Objects;
 use Hilos\Database\View\Collection\DbCollection;
 use Hilos\Database\View\Item\DbItem;
 use Hilos\Hilos;
 use Hilos\HilosException;
-use Hilos\Tests\Fixtures\TriggerSourceState;
+use Hilos\I18n\Update\CatalogSourceVersions;
+use Hilos\I18n\Update\CatalogUpdateOutcome;
 use Hilos\Runtime\Exception\Rt\RtCollectionNotFoundException;
 use Hilos\Runtime\Exception\Rt\StateCollectionNotFoundException;
 use Hilos\Runtime\Row\RtRowArena;
@@ -60,10 +66,10 @@ use Hilos\Runtime\RtRowValues;
 use Hilos\Runtime\RtSnapshot;
 use Hilos\Runtime\RtSnapshotRead;
 use Hilos\Runtime\RtSyncApplicator;
-use Hilos\Runtime\Snapshot\RtSnapshotExport;
-use Hilos\Runtime\Snapshot\RtSnapshotScope;
 use Hilos\Runtime\Snapshot\RtPreparedIdentity;
 use Hilos\Runtime\Snapshot\RtPreparedRow;
+use Hilos\Runtime\Snapshot\RtSnapshotExport;
+use Hilos\Runtime\Snapshot\RtSnapshotScope;
 use Hilos\Runtime\Snapshot\RtVersionStore;
 use Hilos\Runtime\Snapshot\RtWorkBudget;
 use Hilos\Runtime\Snapshot\RtWorkDriver;
@@ -73,8 +79,12 @@ use Hilos\Runtime\View\Actions\Collection\RtActions;
 use Hilos\Runtime\View\Collection\RtCollection;
 use Hilos\Runtime\View\Context\RtContext;
 use Hilos\Runtime\View\Item\RtItem;
+use Hilos\Testing\TimeLimit\IsolatedTestTimeLimit;
+use Hilos\Tests\Fixtures\TriggerSourceState;
 use Hilos\TruthSource\RtTruthSourceRegistry;
 use Hilos\Utils\Logger;
+use PHPUnit\Framework\Attributes\PreserveGlobalState;
+use PHPUnit\Framework\Attributes\RunInSeparateProcess;
 use PHPUnit\Framework\TestCase;
 use ReflectionProperty;
 use RuntimeException;
@@ -105,6 +115,8 @@ use WeakReference;
  */
 final class TransactionMemoryRollbackTest extends TestCase
 {
+    use IsolatedTestTimeLimit;
+
     private const string AGENT = 'unit-transaction-memory-rollback-host';
 
     private ?SignalRouter $previousSignalRouter = null;
@@ -166,6 +178,193 @@ final class TransactionMemoryRollbackTest extends TestCase
         }
 
         parent::tearDown();
+    }
+
+    /** A process-local driver can keep the outer commit pending after two different savepoint outcomes. */
+    #[RunInSeparateProcess]
+    #[PreserveGlobalState(false)]
+    public function testThePhysicalCommitReceivesOnlyReleasedCatalogWritesInOrder(): void
+    {
+        $history = CatalogHistoryConnectionTest::mountClaimed();
+        Database::transactionStartNestable();
+        $attempt = $history->actions->open(CatalogHistoryConnectionTest::runRequest(), 100, CatalogHistoryConnectionTest::FIXTURE_HOLDER);
+        Database::transactionStartNestable();
+        self::assertTrue($attempt->actions->recordSources(new CatalogSourceVersions('48', null), CatalogHistoryConnectionTest::FIXTURE_HOLDER));
+        Database::transactionRollback();
+        self::assertNull($attempt->cldrVersion);
+        Database::transactionStartNestable();
+        self::assertTrue($attempt->actions->recordSources(new CatalogSourceVersions('49', null), CatalogHistoryConnectionTest::FIXTURE_HOLDER));
+        Database::transactionCommit();
+        self::assertSame('49', $attempt->cldrVersion);
+        self::assertSame([], $this->reaction->seen);
+        self::assertNull(Hilos::$sr->getNextQueuedSignal());
+        self::assertSame(['claim'], array_column(CatalogHistoryConnectionTest::$writes, 'kind'));
+        self::assertSame(0, CatalogHistoryConnectionTest::$commits);
+        self::assertTrue($attempt->actions->finish(CatalogUpdateOutcome::Succeeded, 0, 200, CatalogHistoryConnectionTest::FIXTURE_HOLDER));
+        CatalogHistoryConnectionTest::$loseCommit = true;
+        try {
+            Database::transactionCommit();
+            self::fail('The outer commit lost its reply.');
+        } catch (CatalogHistoryCommitUnknownException $failure) {
+            $pending = $failure->commit;
+        }
+
+        self::assertFalse(Database::hasOpenTransactions());
+        self::assertNull($attempt->id);
+        self::assertNull($attempt->cldrVersion);
+        self::assertNull($attempt->finishedAt);
+        self::assertSame(['open', 'sources', 'finish'], array_column($pending->writes, 'kind'));
+        self::assertSame([2, 3, 4], array_column($pending->writes, 'id'));
+        self::assertSame('49', $pending->writes[1]->values['cldr_version']);
+        self::assertSame([1, 2, 3, 4], array_keys(CatalogHistoryConnectionTest::$committingWrites));
+        self::assertSame('49', CatalogHistoryConnectionTest::$committingRow['cldr_version']);
+        self::assertSame(200, CatalogHistoryConnectionTest::$committingRow['finished_at']);
+        self::assertSame([], $this->reaction->seen);
+        self::assertNull(Hilos::$sr->getNextQueuedSignal());
+        CatalogHistoryConnectionTest::$writes = CatalogHistoryConnectionTest::$committingWrites;
+        CatalogHistoryConnectionTest::$row = CatalogHistoryConnectionTest::$committingRow;
+        self::assertTrue($pending->isCommitted());
+        self::assertTrue($pending->isCommitted());
+        self::assertSame(1, CatalogHistoryConnectionTest::$commits);
+        self::assertSame(200, $attempt->finishedAt);
+        self::assertSame($attempt->getObject(), $history[1]->getObject());
+        self::assertSame([TableMutationType::Create, TableMutationType::Update, TableMutationType::Update],
+            array_column($this->reaction->seen, 0));
+        self::assertSame(['cldr_version' => '49'], $this->reaction->seen[1][2]);
+        self::assertSame(200, $this->reaction->seen[2][2]['finished_at']);
+        self::assertInstanceOf(DbSyncCreatedSignalData::class, Hilos::$sr->getNextQueuedSignal()->data);
+        self::assertSame(['cldr_version' => '49'], Hilos::$sr->getNextQueuedSignal()->data->row);
+        self::assertSame(200, Hilos::$sr->getNextQueuedSignal()->data->row['finished_at']);
+        self::assertNull(Hilos::$sr->getNextQueuedSignal());
+    }
+
+    /** The isolated driver refuses only the witness, after the history mutation and mirror updates. */
+    #[RunInSeparateProcess]
+    #[PreserveGlobalState(false)]
+    public function testCatchingAConflictCannotCommitAnEarlierPairOrLeaveTheConnectionFailed(): void
+    {
+        $history = CatalogHistoryConnectionTest::mountClaimed();
+        $called = [];
+        foreach ([false, true] as $callback) {
+            $body = static function () use ($history, &$called, &$held): void {
+                $held = $history->actions->open(CatalogHistoryConnectionTest::runRequest(), 100, CatalogHistoryConnectionTest::FIXTURE_HOLDER);
+                Database::afterCommit(static function () use (&$called): void {
+                    $called[] = 'released';
+                });
+                Database::onRollback(static function () use (&$called): void {
+                    $called[] = 'undo';
+                });
+                CatalogHistoryConnectionTest::$witnessError = DuplicateEntryException::MYSQL_ERROR_CODE;
+                try {
+                    $held->actions->recordSources(new CatalogSourceVersions('48', null), CatalogHistoryConnectionTest::FIXTURE_HOLDER);
+                    self::fail('The second position is unavailable.');
+                } catch (DuplicateEntryException) {
+                    self::assertSame('48', $held->cldrVersion);
+                } finally {
+                    CatalogHistoryConnectionTest::$witnessError = null;
+                }
+                try {
+                    Database::sql('SELECT 1');
+                    self::fail('A new statement must not reach a session that may have aborted the transaction.');
+                } catch (DatabaseRuntimeException $failure) {
+                    self::assertStringContainsString('until the catalog history transaction rolls back', $failure->getMessage());
+                }
+            };
+            try {
+                if ($callback) {
+                    Database::transaction(DatabaseNames::PRIMARY, $body);
+                } else {
+                    Database::transactionStart();
+                    $body();
+                    Database::transactionCommit();
+                }
+                self::fail('The incomplete transaction was allowed to commit.');
+            } catch (TransactionNotOpenException $failure) {
+                self::assertStringContainsString('required rollback', $failure->getMessage());
+            }
+            self::assertFalse(Database::hasOpenTransactions());
+            self::assertNull($held->id);
+            self::assertNull($held->cldrVersion);
+            self::assertNull(CatalogHistoryConnectionTest::$row);
+            self::assertSame(['claim'], array_column(CatalogHistoryConnectionTest::$writes, 'kind'));
+            self::assertSame(0, CatalogHistoryConnectionTest::$commits);
+        }
+        self::assertSame(2, CatalogHistoryConnectionTest::$rollbacks);
+        self::assertSame(['undo', 'undo'], $called);
+
+        Database::transactionStartNestable();
+        $first = $history->actions->open(CatalogHistoryConnectionTest::runRequest(), 100, CatalogHistoryConnectionTest::FIXTURE_HOLDER);
+        Database::transactionStartNestable();
+        try {
+            ExecutionContext::run(
+                new ExecutionFrame(agentId: 'other-test-writer'),
+                static fn () => $first->actions->finish(CatalogUpdateOutcome::Succeeded, 0, 200, CatalogHistoryConnectionTest::FIXTURE_HOLDER),
+            );
+            self::fail('The other writer lacks the item grant.');
+        } catch (WriteNotAllowedException) {
+            Database::transactionRollback();
+        }
+        try {
+            Database::transactionCommit();
+            self::fail('The parent cannot commit after a refused child write.');
+        } catch (TransactionNotOpenException) {
+            self::assertSame(0, CatalogHistoryConnectionTest::$commits);
+            self::assertNull($first->id);
+            self::assertNull(CatalogHistoryConnectionTest::$row);
+            self::assertFalse(Database::hasOpenTransactions());
+        }
+
+        self::assertSame([], $this->reaction->seen);
+        self::assertNull(Hilos::$sr->getNextQueuedSignal());
+        $next = $history->actions->open(CatalogHistoryConnectionTest::runRequest(), 100, CatalogHistoryConnectionTest::FIXTURE_HOLDER);
+        self::assertSame($next->id, CatalogHistoryConnectionTest::$writes[2]['history_id']);
+        self::assertSame(1, CatalogHistoryConnectionTest::$commits);
+        self::assertSame([TableMutationType::Create], array_column($this->reaction->seen, 0));
+        self::assertInstanceOf(DbSyncCreatedSignalData::class, Hilos::$sr->getNextQueuedSignal()->data);
+        self::assertNull(Hilos::$sr->getNextQueuedSignal());
+    }
+
+    /** The isolated driver separates the lost primary session from an independent callback on another connection. */
+    #[RunInSeparateProcess]
+    #[PreserveGlobalState(false)]
+    public function testPendingCatalogCommitDoesNotReplayOtherConnectionWorkOrCallbacks(): void
+    {
+        $history = CatalogHistoryConnectionTest::mountClaimed();
+        Database::configure(index: 2, database: 'memory_archive');
+        Database::registerDatabase('archive', 2);
+        Database::useConnection(2);
+        $calls = [];
+        try {
+            Database::transaction(DatabaseNames::PRIMARY, static function () use ($history, &$calls): void {
+                $calls[] = 'primary';
+                $history->actions->open(CatalogHistoryConnectionTest::runRequest(), 100, CatalogHistoryConnectionTest::FIXTURE_HOLDER);
+                Database::afterCommit(static function () use (&$calls): void {
+                    $calls[] = 'primary reaction';
+                });
+                Database::transaction('archive', static function () use (&$calls): void {
+                    $calls[] = 'archive';
+                    Database::afterCommit(static function () use (&$calls): void {
+                        $calls[] = 'archive reaction';
+                    });
+                });
+                CatalogHistoryConnectionTest::$loseCommit = true;
+            });
+            self::fail('The primary commit lost its reply.');
+        } catch (CatalogHistoryCommitUnknownException $failure) {
+            $pending = $failure->commit;
+        }
+        self::assertSame(2, Database::getCurrentIndex());
+        self::assertFalse(Database::hasOpenTransactions());
+        self::assertNull($pending->isCommitted());
+        CatalogHistoryConnectionTest::$row = CatalogHistoryConnectionTest::$committingRow;
+        CatalogHistoryConnectionTest::$writes = CatalogHistoryConnectionTest::$committingWrites;
+        self::assertTrue($pending->isCommitted());
+        self::assertTrue($pending->isCommitted());
+        self::assertSame(['primary', 'archive', 'archive reaction'], $calls);
+        self::assertSame(2, Database::getCurrentIndex());
+        self::assertSame([TableMutationType::Create], array_column($this->reaction->seen, 0));
+        self::assertInstanceOf(DbSyncCreatedSignalData::class, Hilos::$sr->getNextQueuedSignal()->data);
+        self::assertNull(Hilos::$sr->getNextQueuedSignal());
     }
 
     /** Even an observer registered before any RT write sees the entire committed revision prefix. */

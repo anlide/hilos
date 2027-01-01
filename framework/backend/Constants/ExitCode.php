@@ -35,4 +35,7 @@ final class ExitCode
 
     /** @var int Terminated by Ctrl+C / SIGINT (128 + signal number 2) */
     public const int SIGNAL_RECEIVED = 130;
+
+    /** @var int Terminated by SIGTERM (128 + signal number 15) */
+    public const int TERMINATED = 143;
 }

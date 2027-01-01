@@ -82,24 +82,24 @@ final class SourceChangeBus
     public static function publish(SourceChange $change, ?int $connectionIndex = null): void
     {
         $provenance = self::$provenance;
+        $capture = Database::catalogCapture($change->sourceKey, $connectionIndex)?->claim($change);
         self::deliver(self::$mirrors, $change, $provenance);
         $reactions = self::$reactions;
         if ($reactions !== []) {
-            Database::afterCommit(static function () use ($reactions, $change, $provenance): void {
+            $announce = static function () use ($reactions, $change, $provenance): void {
                 self::deliver($reactions, $change, $provenance);
-            }, $connectionIndex);
+            };
+            $capture?->retain($announce);
+            Database::afterCommit($announce, $connectionIndex);
         }
     }
 
     /**
-     * Tells the mirrors alone that a rollback took a change back.
+     * Tells mirrors alone what the store now holds after undo or a fresh reconciliation.
+     * A rollback drops the original reactions. A confirmed catalog commit releases them
+     * separately, with the original values even if the cached row has since changed.
      *
-     * The reverse fact of a rollback: what a key holds again, or the update undone. A mirror heard
-     * the change at the write and may have built memory on it, so it hears it taken back the same
-     * way. A reaction and the other processes never heard the change - theirs was held for the
-     * commit and dropped by the rollback - so there is nothing to take back from them.
-     *
-     * @param SourceChange $change Fact describing what the rollback put back
+     * @param SourceChange $change Fact repairing local memory
      * @throws SourceChangeSubscriberException When a mirror's repair fails
      */
     public static function publishToMirrors(SourceChange $change): void

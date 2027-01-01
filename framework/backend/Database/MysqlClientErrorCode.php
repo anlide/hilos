@@ -13,6 +13,7 @@ enum MysqlClientErrorCode: int
     case CONN_HOST_ERROR = 2003;
     case SERVER_GONE = 2006;
     case SERVER_LOST = 2013;
+    case COMMANDS_OUT_OF_SYNC = 2014;
 
     private const int CLIENT_ERROR_CODE_MIN = 2000;
     private const int CLIENT_ERROR_CODE_MAX = 2999;
