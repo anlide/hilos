@@ -8,6 +8,7 @@ use Hilos\API\DTO\AsyncHttpResponse;
 use Hilos\API\Exception\AsyncHttpBusyException;
 use Hilos\API\Exception\AsyncHttpException;
 use Hilos\API\Exception\AsyncHttpMalformedResponseException;
+use Hilos\API\Exception\AsyncHttpResponseTooLargeException;
 use Hilos\API\Exception\AsyncHttpResultUnavailableException;
 use Hilos\API\Exception\AsyncHttpStatusException;
 use Hilos\API\Exception\AsyncHttpTimeoutException;
@@ -16,6 +17,7 @@ use Hilos\Constants\ApiEndpoint;
 use Hilos\Constants\HttpConstants;
 use Hilos\Core\Daemon\TickDrivenIo;
 use Hilos\Core\Daemon\TickDrivenIoRegistry;
+use Hilos\Core\Exception\InvalidArgumentException;
 use Hilos\Socket\Exception\SocketConnectException;
 use Hilos\Socket\Exception\SocketReadException;
 use Hilos\Socket\Exception\SocketSelectException;
@@ -44,6 +46,56 @@ class AsyncHttpClient implements TickDrivenIo
      * would fail the same way.
      */
     private const string USER_AGENT = 'Hilos';
+
+    /** @var int Maximum bytes read from the socket in a single non-blocking tick */
+    private const int READ_BUFFER_BYTES = 8192;
+
+    /** @var int Radix used to parse HTTP chunk sizes */
+    private const int HEX_RADIX = 16;
+
+    /** @var int Bounded response body framing: read until socket close */
+    private const int BODY_MODE_UNTIL_CLOSE = 0;
+
+    /** @var int Bounded response body framing: fixed Content-Length */
+    private const int BODY_MODE_CONTENT_LENGTH = 1;
+
+    /** @var int Bounded response body framing: Transfer-Encoding chunked */
+    private const int BODY_MODE_CHUNKED = 2;
+
+    /** @var int Incremental chunked parser phase: reading chunk size line */
+    private const int CHUNK_PHASE_SIZE_LINE = 0;
+
+    /** @var int Incremental chunked parser phase: reading chunk payload data */
+    private const int CHUNK_PHASE_DATA = 1;
+
+    /** @var int Incremental chunked parser phase: expecting CRLF after chunk data */
+    private const int CHUNK_PHASE_DATA_CRLF = 2;
+
+    /** @var int Incremental chunked parser phase: reading optional trailers until terminating CRLF */
+    private const int CHUNK_PHASE_TRAILERS = 3;
+
+    /** @var int Incremental chunked parser phase: terminating chunk and trailers complete */
+    private const int CHUNK_PHASE_DONE = 4;
+
+    /** @var float Maximum HTTP request timeout in milliseconds */
+    public float $timeout = 2000.0 {
+        set {
+            $this->timeout = $value;
+        }
+    }
+
+    /** @var ?int Maximum response body bytes allowed, or null for unlimited */
+    public ?int $maxResponseBytes = null {
+        set {
+            if ($value !== null && $value <= 0) {
+                throw new InvalidArgumentException(
+                    "maxResponseBytes must be a positive integer or null, got {$value}",
+                );
+            }
+
+            $this->maxResponseBytes = $value;
+        }
+    }
 
     /** @var string Target host */
     private string $host;
@@ -90,18 +142,47 @@ class AsyncHttpClient implements TickDrivenIo
     /** @var float HTTP request start time for timeout tracking in milliseconds */
     private float $startTime = 0.0;
 
-    /** @var float Maximum HTTP request timeout in milliseconds */
-    public float $timeout = 2000.0 {
-        set {
-            $this->timeout = $value;
-        }
-    }
-
     /** @var ?AsyncHttpResponse Last completed response */
     private ?AsyncHttpResponse $lastResponse = null;
 
     /** @var bool Whether a completed response is available */
     private bool $hasNewResult = false;
+
+    /** @var ?int Active response byte limit latched for the in-flight request */
+    private ?int $activeMaxResponseBytes = null;
+
+    /** @var bool Whether response headers have been parsed in bounded mode */
+    private bool $responseHeadersParsed = false;
+
+    /** @var string Raw HTTP response headers captured in bounded mode */
+    private string $responseHeadersRaw = '';
+
+    /** @var int Active bounded body framing mode */
+    private int $responseBodyMode = self::BODY_MODE_UNTIL_CLOSE;
+
+    /** @var ?int Declared Content-Length in bounded Content-Length mode */
+    private ?int $responseDeclaredLength = null;
+
+    /** @var string Decoded response body accumulated in bounded mode */
+    private string $responseBodyBuffer = '';
+
+    /** @var int Actual decoded body bytes received in bounded mode */
+    private int $responseBodyBytes = 0;
+
+    /** @var int Current incremental chunked parser phase */
+    private int $chunkPhase = self::CHUNK_PHASE_SIZE_LINE;
+
+    /** @var int Remaining data bytes in the current chunk */
+    private int $chunkRemainingBytes = 0;
+
+    /** @var string Unfinished chunked framing bytes */
+    private string $chunkFramingBuffer = '';
+
+    /** @var int Cumulative trailer bytes observed after the terminating zero-size chunk */
+    private int $chunkTrailerBytes = 0;
+
+    /** @var ?string Reason a bounded response was flagged malformed */
+    private ?string $boundedMalformedReason = null;
 
     /**
      * Creates async HTTP client.
@@ -152,7 +233,7 @@ class AsyncHttpClient implements TickDrivenIo
      * Advances the async HTTP state machine.
      *
      * @param float $currentTimeMs Current time in milliseconds
-     * @throws AsyncHttpException When the request times out, the TLS handshake fails, or parsing fails
+     * @throws AsyncHttpException When the request times out, the TLS handshake fails, response limits are exceeded, or parsing fails
      * @throws SocketException When an underlying stream socket operation fails
      */
     public function tick(float $currentTimeMs): void
@@ -237,7 +318,7 @@ class AsyncHttpClient implements TickDrivenIo
     {
         $this->closeSocket();
         $this->state = AsyncHttpState::DONE;
-        $this->responseBuffer = '';
+        $this->resetResponseState();
         $this->pendingWrite = '';
         $this->startTime = 0.0;
         $this->lastResponse = null;
@@ -259,6 +340,14 @@ class AsyncHttpClient implements TickDrivenIo
         }
 
         $this->startRequest($currentTimeMs);
+    }
+
+    /**
+     * Destructor - cleanup resources.
+     */
+    public function __destruct()
+    {
+        $this->closeSocket();
     }
 
     /**
@@ -385,7 +474,8 @@ class AsyncHttpClient implements TickDrivenIo
 
         $this->socket = $socket;
         $this->state = AsyncHttpState::CONNECTING;
-        $this->responseBuffer = '';
+        $this->resetResponseState();
+        $this->activeMaxResponseBytes = $this->maxResponseBytes;
     }
 
     /**
@@ -476,6 +566,7 @@ class AsyncHttpClient implements TickDrivenIo
         $this->pendingWrite = substr($this->pendingWrite, $written);
 
         if ($this->pendingWrite === '') {
+            $this->activeMaxResponseBytes = $this->maxResponseBytes;
             $this->state = AsyncHttpState::RECEIVING;
         }
     }
@@ -522,7 +613,7 @@ class AsyncHttpClient implements TickDrivenIo
     /**
      * Processes non-blocking response reads.
      *
-     * @throws AsyncHttpException When response parsing fails
+     * @throws AsyncHttpException When response parsing fails or configured response size limits are exceeded
      * @throws SocketException When select or read fails
      */
     private function processReceiving(): void
@@ -549,7 +640,7 @@ class AsyncHttpClient implements TickDrivenIo
 
         if ($result > 0 && $read !== []) {
             $chunk = $this->runStreamOperation(
-                fn(): string|false => fread($this->socket, 8192),
+                fn(): string|false => fread($this->socket, self::READ_BUFFER_BYTES),
                 $warning,
             );
 
@@ -562,7 +653,13 @@ class AsyncHttpClient implements TickDrivenIo
             // while the decrypted application bytes are not there yet. The end of the response is
             // declared by a Content-Length, a terminating chunk, or a close — an empty read is
             // none of those.
-            $this->responseBuffer .= $chunk;
+            if ($this->activeMaxResponseBytes !== null) {
+                if ($chunk !== '') {
+                    $this->consumeBoundedChunk($chunk, $this->activeMaxResponseBytes);
+                }
+            } else {
+                $this->responseBuffer .= $chunk;
+            }
         }
 
         $completion = $this->responseCompletion();
@@ -594,28 +691,42 @@ class AsyncHttpClient implements TickDrivenIo
      */
     private function parseResponse(): void
     {
-        if ($this->responseBuffer === '') {
-            $this->failRequest(new AsyncHttpMalformedResponseException('empty response buffer'));
+        if ($this->activeMaxResponseBytes !== null) {
+            if (!$this->responseHeadersParsed) {
+                if ($this->responseBuffer === '') {
+                    $this->failRequest(new AsyncHttpMalformedResponseException('empty response buffer'));
+                }
+
+                $this->failRequest(new AsyncHttpMalformedResponseException('headers and body delimiter not found'));
+            }
+
+            $headersRaw = $this->responseHeadersRaw;
+            $body = $this->responseBodyBuffer;
+        } else {
+            if ($this->responseBuffer === '') {
+                $this->failRequest(new AsyncHttpMalformedResponseException('empty response buffer'));
+            }
+
+            $parts = explode(HttpConstants::HTTP_DELIMITER, $this->responseBuffer, 2);
+            if (count($parts) < 2) {
+                $this->failRequest(new AsyncHttpMalformedResponseException('headers and body delimiter not found'));
+            }
+
+            $headersRaw = $parts[0];
+            $body = $parts[1];
+            $declared = $this->headerValue($headersRaw, HttpConstants::HEADER_CONTENT_LENGTH);
+            if ($declared !== null && ctype_digit($declared) && !$this->isChunkedEncoding($headersRaw)) {
+                $body = substr($body, 0, (int)$declared);
+            }
         }
 
-        $parts = explode(HttpConstants::HTTP_DELIMITER, $this->responseBuffer, 2);
-        if (count($parts) < 2) {
-            $this->failRequest(new AsyncHttpMalformedResponseException('headers and body delimiter not found'));
-        }
-
-        $headersRaw = $parts[0];
-        $body = $parts[1];
-        $declared = $this->headerValue($headersRaw, HttpConstants::HEADER_CONTENT_LENGTH);
-        if ($declared !== null && ctype_digit($declared) && !$this->isChunkedEncoding($headersRaw)) {
-            $body = substr($body, 0, (int)$declared);
-        }
         try {
             $statusCode = $this->parseStatusCode($headersRaw);
         } catch (AsyncHttpMalformedResponseException $e) {
             $this->failRequest($e);
         }
 
-        if ($this->isChunkedEncoding($headersRaw)) {
+        if ($this->activeMaxResponseBytes === null && $this->isChunkedEncoding($headersRaw)) {
             $terminated = false;
             $body = $this->decodeChunkedBody($body, $terminated);
             if ($body === null) {
@@ -650,12 +761,33 @@ class AsyncHttpClient implements TickDrivenIo
     /**
      * Judges how far the current receive buffer has gone toward a complete response.
      *
-     * The verdict is computed from the buffer on every call; nothing is remembered between ticks.
+     * In unlimited mode the verdict is computed from the raw buffer on every call; in bounded
+     * mode it reflects the incremental response parser state.
      *
      * @return AsyncHttpResponseCompletion Completion of the buffered response
      */
     private function responseCompletion(): AsyncHttpResponseCompletion
     {
+        if ($this->activeMaxResponseBytes !== null) {
+            if ($this->boundedMalformedReason !== null) {
+                return AsyncHttpResponseCompletion::MALFORMED;
+            }
+
+            if (!$this->responseHeadersParsed) {
+                return AsyncHttpResponseCompletion::UNTIL_CLOSE;
+            }
+
+            return match ($this->responseBodyMode) {
+                self::BODY_MODE_CHUNKED => $this->chunkPhase === self::CHUNK_PHASE_DONE
+                    ? AsyncHttpResponseCompletion::COMPLETE
+                    : AsyncHttpResponseCompletion::INCOMPLETE,
+                self::BODY_MODE_CONTENT_LENGTH => $this->responseBodyBytes >= $this->responseDeclaredLength
+                    ? AsyncHttpResponseCompletion::COMPLETE
+                    : AsyncHttpResponseCompletion::INCOMPLETE,
+                default => AsyncHttpResponseCompletion::UNTIL_CLOSE,
+            };
+        }
+
         if (!str_contains($this->responseBuffer, HttpConstants::HTTP_DELIMITER)) {
             return AsyncHttpResponseCompletion::UNTIL_CLOSE;
         }
@@ -690,6 +822,352 @@ class AsyncHttpClient implements TickDrivenIo
     }
 
     /**
+     * Consumes one received fragment while enforcing response head and body byte limits.
+     *
+     * @param string $chunk Bytes read from the socket
+     * @param int $limit Configured maximum body bytes
+     * @throws AsyncHttpException When response headers or body exceed configured limits
+     */
+    private function consumeBoundedChunk(string $chunk, int $limit): void
+    {
+        if (!$this->responseHeadersParsed) {
+            $this->responseBuffer .= $chunk;
+            $delimiterPos = strpos($this->responseBuffer, HttpConstants::HTTP_DELIMITER);
+            if ($delimiterPos === false) {
+                $bufferedBytes = strlen($this->responseBuffer);
+                if ($bufferedBytes > HttpConstants::MAX_REQUEST_HEAD_BYTES) {
+                    $this->failRequest(new AsyncHttpResponseTooLargeException(
+                        HttpConstants::MAX_REQUEST_HEAD_BYTES,
+                        $bufferedBytes,
+                    ));
+                }
+
+                return;
+            }
+
+            $headBytes = $delimiterPos + strlen(HttpConstants::HTTP_DELIMITER);
+            if ($headBytes > HttpConstants::MAX_REQUEST_HEAD_BYTES) {
+                $this->failRequest(new AsyncHttpResponseTooLargeException(
+                    HttpConstants::MAX_REQUEST_HEAD_BYTES,
+                    $headBytes,
+                ));
+            }
+
+            $headersRaw = substr($this->responseBuffer, 0, $delimiterPos);
+            $initialBody = substr($this->responseBuffer, $headBytes);
+            $this->responseBuffer = '';
+            $this->initializeBoundedBody($headersRaw, $limit);
+
+            if ($this->boundedMalformedReason !== null || $initialBody === '') {
+                return;
+            }
+
+            $this->consumeBoundedBody($initialBody, $limit);
+            return;
+        }
+
+        if ($this->boundedMalformedReason !== null) {
+            return;
+        }
+
+        $this->consumeBoundedBody($chunk, $limit);
+    }
+
+    /**
+     * Determines bounded body framing from parsed headers and checks declared Content-Length.
+     *
+     * @param string $headersRaw Raw HTTP response headers
+     * @param int $limit Configured maximum body bytes
+     * @throws AsyncHttpException When declared Content-Length exceeds the configured limit
+     */
+    private function initializeBoundedBody(string $headersRaw, int $limit): void
+    {
+        $this->responseHeadersRaw = $headersRaw;
+        $this->responseHeadersParsed = true;
+
+        if ($this->isChunkedEncoding($headersRaw)) {
+            $this->responseBodyMode = self::BODY_MODE_CHUNKED;
+            $this->chunkPhase = self::CHUNK_PHASE_SIZE_LINE;
+            return;
+        }
+
+        $declaredRaw = $this->headerValue($headersRaw, HttpConstants::HEADER_CONTENT_LENGTH);
+        if ($declaredRaw === null) {
+            $this->responseBodyMode = self::BODY_MODE_UNTIL_CLOSE;
+            return;
+        }
+
+        if (!ctype_digit($declaredRaw)) {
+            $this->boundedMalformedReason = 'Content-Length is not a number: ' . $declaredRaw;
+            return;
+        }
+
+        $declaredLength = $this->parseNonNegativeDecimal($declaredRaw);
+        if ($declaredLength === null) {
+            $this->failRequest(new AsyncHttpResponseTooLargeException($limit, PHP_INT_MAX));
+        }
+
+        if ($declaredLength > $limit) {
+            $this->failRequest(new AsyncHttpResponseTooLargeException($limit, $declaredLength));
+        }
+
+        $this->responseBodyMode = self::BODY_MODE_CONTENT_LENGTH;
+        $this->responseDeclaredLength = $declaredLength;
+    }
+
+    /**
+     * Appends or incrementally parses body bytes in bounded mode.
+     *
+     * @param string $chunk Raw body bytes read from the socket
+     * @param int $limit Configured maximum body bytes
+     * @throws AsyncHttpException When actual body or unfinished framing exceeds the configured limit
+     */
+    private function consumeBoundedBody(string $chunk, int $limit): void
+    {
+        if ($this->responseBodyMode === self::BODY_MODE_CHUNKED) {
+            $this->consumeBoundedChunkedBody($chunk, $limit);
+            return;
+        }
+
+        if ($this->responseBodyMode === self::BODY_MODE_CONTENT_LENGTH) {
+            $remaining = $this->responseDeclaredLength - $this->responseBodyBytes;
+            if ($remaining <= 0) {
+                return;
+            }
+
+            $take = substr($chunk, 0, $remaining);
+            $this->responseBodyBuffer .= $take;
+            $this->responseBodyBytes += strlen($take);
+            return;
+        }
+
+        $chunkLength = strlen($chunk);
+        if ($chunkLength > $limit - $this->responseBodyBytes) {
+            $observed = $chunkLength > PHP_INT_MAX - $this->responseBodyBytes
+                ? PHP_INT_MAX
+                : $this->responseBodyBytes + $chunkLength;
+            $this->failRequest(new AsyncHttpResponseTooLargeException($limit, $observed));
+        }
+
+        $this->responseBodyBuffer .= $chunk;
+        $this->responseBodyBytes += $chunkLength;
+    }
+
+    /**
+     * Incrementally decodes chunked body bytes while bounding payload and unfinished framing separately.
+     *
+     * @param string $incoming Raw bytes read from the socket
+     * @param int $limit Configured maximum body bytes
+     * @throws AsyncHttpException When decoded payload or unfinished framing exceeds the configured limit
+     */
+    private function consumeBoundedChunkedBody(string $incoming, int $limit): void
+    {
+        $offset = 0;
+        $length = strlen($incoming);
+
+        while ($offset < $length && $this->chunkPhase !== self::CHUNK_PHASE_DONE && $this->boundedMalformedReason === null) {
+            switch ($this->chunkPhase) {
+                case self::CHUNK_PHASE_SIZE_LINE:
+                    $line = $this->consumeChunkFramingLine($incoming, $offset, $length, $limit, 0);
+                    if ($line === null) {
+                        return;
+                    }
+
+                    $chunkHex = trim(explode(';', $line)[0]);
+                    if ($chunkHex === '' || !ctype_xdigit($chunkHex)) {
+                        $this->boundedMalformedReason = 'invalid chunked transfer body';
+                        return;
+                    }
+
+                    $chunkSize = $this->parseNonNegativeHex($chunkHex);
+                    if ($chunkSize === null) {
+                        $this->failRequest(new AsyncHttpResponseTooLargeException($limit, PHP_INT_MAX));
+                    }
+
+                    if ($chunkSize === 0) {
+                        $this->chunkPhase = self::CHUNK_PHASE_TRAILERS;
+                        break;
+                    }
+
+                    $remainingBudget = $limit - $this->responseBodyBytes;
+                    if ($chunkSize > $remainingBudget) {
+                        $observed = $chunkSize > PHP_INT_MAX - $this->responseBodyBytes
+                            ? PHP_INT_MAX
+                            : $this->responseBodyBytes + $chunkSize;
+                        $this->failRequest(new AsyncHttpResponseTooLargeException($limit, $observed));
+                    }
+
+                    $this->chunkRemainingBytes = $chunkSize;
+                    $this->chunkPhase = self::CHUNK_PHASE_DATA;
+                    break;
+
+                case self::CHUNK_PHASE_DATA:
+                    $takeLength = min($this->chunkRemainingBytes, $length - $offset);
+                    $this->responseBodyBuffer .= substr($incoming, $offset, $takeLength);
+                    $this->responseBodyBytes += $takeLength;
+                    $this->chunkRemainingBytes -= $takeLength;
+                    $offset += $takeLength;
+
+                    if ($this->chunkRemainingBytes === 0) {
+                        $this->chunkPhase = self::CHUNK_PHASE_DATA_CRLF;
+                    }
+                    break;
+
+                case self::CHUNK_PHASE_DATA_CRLF:
+                    $needed = 2 - strlen($this->chunkFramingBuffer);
+                    $take = substr($incoming, $offset, $needed);
+                    $this->chunkFramingBuffer .= $take;
+                    $offset += strlen($take);
+
+                    if (strlen($this->chunkFramingBuffer) < 2) {
+                        if ($this->chunkFramingBuffer !== "\r") {
+                            $this->boundedMalformedReason = 'invalid chunked transfer body';
+                        }
+                        return;
+                    }
+
+                    if ($this->chunkFramingBuffer !== HttpConstants::HTTP_LINE_SEPARATOR) {
+                        $this->boundedMalformedReason = 'invalid chunked transfer body';
+                        return;
+                    }
+
+                    $this->chunkFramingBuffer = '';
+                    $this->chunkPhase = self::CHUNK_PHASE_SIZE_LINE;
+                    break;
+
+                case self::CHUNK_PHASE_TRAILERS:
+                    $line = $this->consumeChunkFramingLine($incoming, $offset, $length, $limit, $this->chunkTrailerBytes);
+                    if ($line === null) {
+                        return;
+                    }
+
+                    if ($line === '') {
+                        $this->chunkTrailerBytes = 0;
+                        $this->chunkPhase = self::CHUNK_PHASE_DONE;
+                        break;
+                    }
+
+                    $trailerLineBytes = strlen($line) + strlen(HttpConstants::HTTP_LINE_SEPARATOR);
+                    if ($trailerLineBytes > $limit - $this->chunkTrailerBytes) {
+                        $observed = $trailerLineBytes > PHP_INT_MAX - $this->chunkTrailerBytes
+                            ? PHP_INT_MAX
+                            : $this->chunkTrailerBytes + $trailerLineBytes;
+                        $this->failRequest(new AsyncHttpResponseTooLargeException($limit, $observed));
+                    }
+
+                    $this->chunkTrailerBytes += $trailerLineBytes;
+                    break;
+            }
+        }
+    }
+
+    /**
+     * Reads one CRLF-terminated chunk framing line while enforcing the unfinished-framing byte cap.
+     *
+     * @param string $incoming Raw bytes read from the socket
+     * @param int $offset Current cursor into $incoming, advanced past the consumed bytes
+     * @param int $length Total byte length of $incoming
+     * @param int $limit Configured maximum framing bytes
+     * @param int $alreadyCountedBytes Prior framing bytes already accumulated in the current section
+     * @return ?string Complete line without CRLF, or null when more bytes are needed
+     * @throws AsyncHttpException When the framing line or section exceeds the configured limit
+     */
+    private function consumeChunkFramingLine(
+        string $incoming,
+        int &$offset,
+        int $length,
+        int $limit,
+        int $alreadyCountedBytes,
+    ): ?string {
+        if (
+            $this->chunkFramingBuffer !== ''
+            && str_ends_with($this->chunkFramingBuffer, "\r")
+            && $incoming[$offset] === "\n"
+        ) {
+            $line = substr($this->chunkFramingBuffer, 0, -1);
+            $this->chunkFramingBuffer = '';
+            $offset++;
+
+            return $line;
+        }
+
+        $crlfPos = strpos($incoming, HttpConstants::HTTP_LINE_SEPARATOR, $offset);
+        if ($crlfPos !== false) {
+            $segmentLength = $crlfPos - $offset;
+            $lineLength = strlen($this->chunkFramingBuffer) + $segmentLength;
+            if ($lineLength > $limit - $alreadyCountedBytes) {
+                $observed = $lineLength > PHP_INT_MAX - $alreadyCountedBytes
+                    ? PHP_INT_MAX
+                    : $alreadyCountedBytes + $lineLength;
+                $this->failRequest(new AsyncHttpResponseTooLargeException($limit, $observed));
+            }
+
+            $line = $this->chunkFramingBuffer . substr($incoming, $offset, $segmentLength);
+            $this->chunkFramingBuffer = '';
+            $offset = $crlfPos + strlen(HttpConstants::HTTP_LINE_SEPARATOR);
+
+            return $line;
+        }
+
+        $tailLength = $length - $offset;
+        $bufferedLength = strlen($this->chunkFramingBuffer) + $tailLength;
+        $effectiveLength = $incoming[$length - 1] === "\r" ? $bufferedLength - 1 : $bufferedLength;
+        if ($effectiveLength > $limit - $alreadyCountedBytes) {
+            $observed = $effectiveLength > PHP_INT_MAX - $alreadyCountedBytes
+                ? PHP_INT_MAX
+                : $alreadyCountedBytes + $effectiveLength;
+            $this->failRequest(new AsyncHttpResponseTooLargeException($limit, $observed));
+        }
+
+        $this->chunkFramingBuffer .= substr($incoming, $offset);
+        $offset = $length;
+
+        return null;
+    }
+
+    /**
+     * Parses a non-negative decimal digit string without integer overflow.
+     *
+     * @param string $digits ASCII decimal digits
+     * @return ?int Parsed integer, or null when the value exceeds PHP_INT_MAX
+     */
+    private function parseNonNegativeDecimal(string $digits): ?int
+    {
+        $normalized = ltrim($digits, '0');
+        if ($normalized === '') {
+            return 0;
+        }
+
+        $maxStr = (string)PHP_INT_MAX;
+        if (strlen($normalized) > strlen($maxStr) || (strlen($normalized) === strlen($maxStr) && strcmp($normalized, $maxStr) > 0)) {
+            return null;
+        }
+
+        return (int)$normalized;
+    }
+
+    /**
+     * Parses a non-negative hexadecimal digit string without integer overflow.
+     *
+     * @param string $hex ASCII hexadecimal digits
+     * @return ?int Parsed integer, or null when the value exceeds PHP_INT_MAX
+     */
+    private function parseNonNegativeHex(string $hex): ?int
+    {
+        $normalized = strtolower(ltrim($hex, '0'));
+        if ($normalized === '') {
+            return 0;
+        }
+
+        $maxHex = dechex(PHP_INT_MAX);
+        if (strlen($normalized) > strlen($maxHex) || (strlen($normalized) === strlen($maxHex) && strcmp($normalized, $maxHex) > 0)) {
+            return null;
+        }
+
+        return intval($normalized, self::HEX_RADIX);
+    }
+
+    /**
      * Reads one header value from a raw header block, matching the name case-insensitively.
      *
      * @param string $headersRaw Raw HTTP headers
@@ -718,6 +1196,14 @@ class AsyncHttpClient implements TickDrivenIo
      */
     private function incompleteResponseReason(): string
     {
+        if ($this->activeMaxResponseBytes !== null) {
+            if ($this->responseBodyMode === self::BODY_MODE_CHUNKED) {
+                return 'chunked body ended without its final chunk';
+            }
+
+            return 'body cut short: ' . $this->responseBodyBytes . ' of ' . (string)$this->responseDeclaredLength . ' declared bytes';
+        }
+
         $parts = explode(HttpConstants::HTTP_DELIMITER, $this->responseBuffer, 2);
         $headersRaw = $parts[0];
         $body = $parts[1];
@@ -736,6 +1222,10 @@ class AsyncHttpClient implements TickDrivenIo
      */
     private function malformedResponseReason(): string
     {
+        if ($this->activeMaxResponseBytes !== null && $this->boundedMalformedReason !== null) {
+            return $this->boundedMalformedReason;
+        }
+
         $parts = explode(HttpConstants::HTTP_DELIMITER, $this->responseBuffer, 2);
         $headersRaw = $parts[0];
         if ($this->isChunkedEncoding($headersRaw)) {
@@ -842,10 +1332,30 @@ class AsyncHttpClient implements TickDrivenIo
     {
         $this->closeSocket();
         $this->state = AsyncHttpState::DONE;
-        $this->responseBuffer = '';
+        $this->resetResponseState();
         $this->pendingWrite = '';
         $this->startTime = 0.0;
         $this->resetRequestOptions();
+    }
+
+    /**
+     * Clears per-response buffers, counters, and incremental parser state.
+     */
+    private function resetResponseState(): void
+    {
+        $this->responseBuffer = '';
+        $this->activeMaxResponseBytes = null;
+        $this->responseHeadersParsed = false;
+        $this->responseHeadersRaw = '';
+        $this->responseBodyMode = self::BODY_MODE_UNTIL_CLOSE;
+        $this->responseDeclaredLength = null;
+        $this->responseBodyBuffer = '';
+        $this->responseBodyBytes = 0;
+        $this->chunkPhase = self::CHUNK_PHASE_SIZE_LINE;
+        $this->chunkRemainingBytes = 0;
+        $this->chunkFramingBuffer = '';
+        $this->chunkTrailerBytes = 0;
+        $this->boundedMalformedReason = null;
     }
 
     /**
@@ -893,13 +1403,5 @@ class AsyncHttpClient implements TickDrivenIo
         } finally {
             restore_error_handler();
         }
-    }
-
-    /**
-     * Destructor - cleanup resources.
-     */
-    public function __destruct()
-    {
-        $this->closeSocket();
     }
 }

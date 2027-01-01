@@ -516,15 +516,25 @@ cover the built-in currency codes derived from CLDR 48.2. The browser's
 [`countryFlag()`](../../../framework/frontend/core/src/language/countryFlag.ts)
 forms an emoji from a two-letter country code.
 
-- Use one published [Unicode CLDR JSON](https://github.com/unicode-org/cldr-json)
-  release per attempt for `core`, `localenames` and `numbers`, with addresses
-  fixed by the provider and no operator choice of URL or mixing of versions
-  (not in the code yet — HIL-108).
-- When adding or changing the CLDR distribution, record its source and version,
-  check that release's copyright and permission notice under the
-  [Unicode License v3](https://www.unicode.org/license.txt) and include it
-  with the data or in the accompanying documentation
-  (not in the code yet — HIL-108).
+- Fetch one published [Unicode CLDR JSON](https://github.com/unicode-org/cldr-json)
+  release per attempt for `cldr-core`, `cldr-localenames-full` and
+  `cldr-numbers-full` through
+  [`CldrReleaseFetcher`](../../../framework/backend/I18n/Cldr/CldrReleaseFetcher.php)
+  and
+  [`CldrRegistryEndpoint`](../../../framework/backend/I18n/Cldr/CldrRegistryEndpoint.php),
+  using the fixed `https://registry.npmjs.org` endpoint (with the test stand
+  gateway permitted only under `AppEnv::TEST`), with no operator choice of URL,
+  no mixing of package versions and SHA-512 `dist.integrity` verification before
+  unpacking.
+- On each fetched release, record its `source`, `version`, `license`
+  (`Unicode-3.0`) and all three unmodified `package/LICENSE` notices in
+  [`CldrReleaseBundle`](../../../framework/backend/I18n/Cldr/CldrReleaseBundle.php),
+  verify `Unicode-3.0` in both the registry manifest and `package/package.json`
+  along with the [Unicode License v3](https://www.unicode.org/license.txt)
+  notice in each package's `package/LICENSE` (allowing the synthetic stand notice
+  only on the `AppEnv::TEST` stand gateway), and document external CLDR updates
+  in the
+  [third-party notices](../../../THIRD_PARTY_NOTICES.md#unicode-cldr-external-catalog-updates).
 - Fetch [flag-icons](https://github.com/lipis/flag-icons) at its own version
   from provider-defined addresses outside the operator's control
   (not in the code yet — HIL-2951).

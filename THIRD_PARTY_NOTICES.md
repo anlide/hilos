@@ -79,6 +79,39 @@ Copyright © 1991–2026 Unicode, Inc. Used under the
 The languages, country currency symbols, locales, country default locales and
 country names in that catalog are ported from the hleb catalog.
 
+## Unicode CLDR external catalog updates
+
+Production external CLDR catalog fetches retrieve one consistent
+[Unicode CLDR JSON](https://github.com/unicode-org/cldr-json) release from
+[`https://registry.npmjs.org`](https://registry.npmjs.org)
+(`CldrRegistryEndpoint::npm()` in
+`framework/backend/I18n/Cldr/CldrRegistryEndpoint.php`) across the three npm
+packages `cldr-core`, `cldr-localenames-full` and `cldr-numbers-full`
+(`CldrPackage`).
+
+For each package, `CldrReleaseFetcher`
+(`framework/backend/I18n/Cldr/CldrReleaseFetcher.php`) validates the `/latest`
+package manifest first (`CldrPackageManifest`), requiring matching release
+versions (including `peerDependencies.cldr-core` on the dependent packages),
+an exact tarball URL, `license` set to `Unicode-3.0`, and a `sha512`
+`dist.integrity` digest. Before unpacking any tarball in memory, it verifies
+the downloaded `.tgz` archive bytes against that package's `dist.integrity`
+SHA-512 digest. After in-memory extraction, it verifies that the archive's
+`package/package.json` declares `license` as `Unicode-3.0` (with matching name,
+version and, on dependent packages, `peerDependencies.cldr-core`) and that
+`package/LICENSE` carries the complete
+[Unicode License v3](https://www.unicode.org/license.txt) copyright, permission
+and disclaimer notice for each of the three packages without an unsupported
+SPDX identifier.
+
+Each completed fetch returns a `CldrReleaseBundle`
+(`framework/backend/I18n/Cldr/CldrReleaseBundle.php`) carrying that release's
+`version`, `source`, `license` (`Unicode-3.0`) and `licenseNotices` — the
+unmodified `package/LICENSE` notice texts from all three packages, including
+any addenda (`Additional Licenses`). When a fetched release changes, the
+bundle retains that release's own notice texts; the CLDR 48.2 notice published
+above for the built-in data and test fixtures does not replace them.
+
 ## Common passwords
 
 `framework/data/common-passwords.txt` is derived from the UK NCSC's 2019
