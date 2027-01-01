@@ -21,6 +21,7 @@ use Hilos\Database\Object\Collection\AnalyticsVisitSnapshots as ObjectAnalyticsV
  * @property bool $needsLiveness
  * @property bool $hasProvisional
  * @property ?int $userTraceCount
+ * @property ?int $cubeSliceCount
  */
 class AnalyticsVisitSnapshot extends Object_
 {
@@ -37,6 +38,7 @@ class AnalyticsVisitSnapshot extends Object_
     public const string needsLiveness = 'needsLiveness';
     public const string hasProvisional = 'hasProvisional';
     public const string userTraceCount = 'userTraceCount';
+    public const string cubeSliceCount = 'cubeSliceCount';
 
     /**
      * @param string $property Scalar property name
@@ -57,6 +59,7 @@ class AnalyticsVisitSnapshot extends Object_
             self::needsLiveness => $this->entity->needs_liveness,
             self::hasProvisional => $this->entity->has_provisional,
             self::userTraceCount => $this->entity->user_trace_count,
+            self::cubeSliceCount => $this->entity->cube_slice_count,
             default => parent::__get($property),
         };
     }
@@ -78,6 +81,7 @@ class AnalyticsVisitSnapshot extends Object_
             self::needsLiveness => $this->entity->needs_liveness = $value,
             self::hasProvisional => $this->entity->has_provisional = $value,
             self::userTraceCount => $this->entity->user_trace_count = $value,
+            self::cubeSliceCount => $this->entity->cube_slice_count = $value,
             default => parent::__set($property, $value),
         };
     }
@@ -96,6 +100,7 @@ class AnalyticsVisitSnapshot extends Object_
             self::needsLiveness => $this->entity->needs_liveness,
             self::hasProvisional => $this->entity->has_provisional,
             self::userTraceCount => $this->entity->user_trace_count,
+            self::cubeSliceCount => $this->entity->cube_slice_count,
         ];
     }
 }

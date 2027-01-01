@@ -32,6 +32,7 @@ use Hilos\Core\Analytics\AnalyticsVisitUnassignedReason;
 use Hilos\Core\Analytics\AnalyticsWsConnectionReader;
 use Hilos\Database\Database;
 use Hilos\Tests\Fixtures\FixtureCleanup;
+use WeakMap;
 
 /** Reconstructs visits from source journal files loaded into the delivered analytics schema. */
 final class AnalyticsVisitCalculatorIntegrationTest extends AnalyticsSchemaIntegrationTestCase
@@ -532,7 +533,8 @@ final class AnalyticsVisitCalculatorIntegrationTest extends AnalyticsSchemaInteg
             array_push($connections, ...$page);
             $afterId = $page[array_key_last($page)]->connectionId;
         }
-        $reader = new AnalyticsVisitFactReader();
+        $actorSources = new WeakMap();
+        $reader = new AnalyticsVisitFactReader($actorSources);
         $facts = array_merge(
             ...$this->factPages($reader->boundaries(...), $sessionId, $limit),
             ...$this->factPages($reader->actions(...), $sessionId, $limit),
@@ -540,7 +542,7 @@ final class AnalyticsVisitCalculatorIntegrationTest extends AnalyticsSchemaInteg
         );
 
         $presence = (new AnalyticsPresenceCalculator())->calculate($sessionId, self::FILE_TS, ...$connections);
-        $timeline = (new AnalyticsVisitCalculator())->calculate($presence, ...$facts);
+        $timeline = (new AnalyticsVisitCalculator($actorSources))->calculate($presence, ...$facts);
         $this->assertSame($raw, $this->sourceRows());
         $this->assertSame($sessionId, $timeline->browserSessionId);
         $this->assertSame(self::FILE_TS, $timeline->coveredThroughTs);
@@ -670,15 +672,22 @@ final class AnalyticsVisitCalculatorIntegrationTest extends AnalyticsSchemaInteg
     }
 
     /**
-     * Checks the full result before projection. Fields on the source rows include numeric addresses,
-     * parameter and payload references, which cannot be identified by comparing scalar values.
+     * Checks both the ordinary result and its cutoff evidence. Private source columns can hold
+     * numbers, which a comparison of scalar values alone cannot identify.
      */
     private function assertAllowedResultFields(AnalyticsVisitTimeline $timeline): void
     {
         $this->assertFieldNames($timeline, [
-            'browserSessionId', 'coveredThroughTs', 'incomplete',
+            'browserSessionId', 'coveredThroughTs', 'incomplete', 'slices', 'disputePrefixes',
             "\0" . AnalyticsVisitTimeline::class . "\0visits", "\0" . AnalyticsVisitTimeline::class . "\0unassigned",
         ]);
+        $this->assertSame([], $timeline->disputePrefixes);
+        foreach ($timeline->slices as $slice) {
+            $this->assertFieldNames($slice, [
+                'visitSeq', 'startedTs', 'validFromTs', 'validUntilTs', 'participantGroup',
+                'endKind', 'endedTs', 'lastPresentTs', 'endedByTs', 'incomplete',
+            ]);
+        }
         foreach ($timeline as $visit) {
             $this->assertFieldNames($visit, [
                 'participant', 'startedTs', 'lastPresentTs', 'endedByTs', 'endedTs', 'end', 'boundary', 'hasUndecidedSuccessor',

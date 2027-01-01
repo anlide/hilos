@@ -28,6 +28,8 @@ use Hilos\Hilos;
 final class AnalyticsVisitBuildIntegrationTest extends AnalyticsSchemaIntegrationTestCase
 {
     private const int PEER = 2;
+    private const string INSERT_SNAPSHOT = 'INSERT INTO hilos_analytics_visit_snapshot
+        (id, browser_session_id, from_generation, until_generation, observed_input_id, incomplete, undecided, needs_liveness, has_provisional)';
 
     private ?HilosDbContext $previousDb;
     private ?BrowserContext $previousBrowser;
@@ -119,9 +121,7 @@ final class AnalyticsVisitBuildIntegrationTest extends AnalyticsSchemaIntegratio
                    (18, 'move', 3, 5), (21, 'move', 6, 5)");
         Database::sql("INSERT INTO hilos_analytics_ws_connection (id, browser_session_id, accept_key, node_id, opened_ts, closed_ts)
             VALUES (11, 3, 'one', 'west', 0, 15), (12, 3, 'two', 'west', 10, 25), (13, 5, 'three', 'west', 30, 40)");
-        Database::sql('INSERT INTO hilos_analytics_visit_snapshot
-            (id, browser_session_id, from_generation, until_generation, observed_input_id, incomplete, undecided, needs_liveness, has_provisional)
-            VALUES
+        Database::sql(self::INSERT_SNAPSHOT . ' VALUES
             (31, 1, 2, NULL, 2, 0, 0, 0, 0), (32, 4, 2, NULL, 2, 0, 0, 0, 0), (33, 3, 2, 7, 2, 0, 0, 0, 0),
             (34, 3, 1, 2, 2, 0, 0, 0, 0), (35, 3, 7, NULL, 2, 0, 0, 0, 0)');
         Database::sql("INSERT INTO hilos_analytics_visit_record
@@ -151,6 +151,9 @@ final class AnalyticsVisitBuildIntegrationTest extends AnalyticsSchemaIntegratio
         self::assertSame([11, 12], array_keys($result->histories[3]->visits[0]->anchors));
         self::assertSame(43, $result->histories[5]->visits[0]->visitNo);
         self::assertSame([], $result->histories[6]->visits);
+        self::assertSame([1, 1], array_column($result->histories[5]->slices, 'visitSeq'));
+        self::assertSame([30, 40], array_column($result->histories[5]->slices, 'validFromTs'));
+        self::assertSame([], $result->histories[6]->slices);
         self::assertSame(5, (int)Database::sql('SELECT COUNT(*) AS n FROM hilos_analytics_visit_snapshot')->field('n'));
     }
 
@@ -158,9 +161,7 @@ final class AnalyticsVisitBuildIntegrationTest extends AnalyticsSchemaIntegratio
     public function testOnlyTheLastOfFiveHundredAndOneAnchorsPreservesTheNumber(): void
     {
         $this->sessions(1);
-        Database::sql('INSERT INTO hilos_analytics_visit_snapshot
-            (id, browser_session_id, from_generation, until_generation, observed_input_id, incomplete, undecided, needs_liveness, has_provisional)
-            VALUES (1, 1, 3, NULL, 0, 0, 0, 0, 0)');
+        Database::sql(self::INSERT_SNAPSHOT . ' VALUES (1, 1, 3, NULL, 0, 0, 0, 0, 0)');
         Database::sql("INSERT INTO hilos_analytics_visit_record
             (id, snapshot_id, visit_no, participant_kind, started_ts, last_present_ts, end_kind, incomplete, view_count, action_count)
             VALUES (1, 1, 41, 'unknown', -10, 100, 'closed', 0, 0, 0)");
@@ -178,9 +179,7 @@ final class AnalyticsVisitBuildIntegrationTest extends AnalyticsSchemaIntegratio
     public function testAnchorsWithoutBoundsNeedSeparateEventEvidence(): void
     {
         $this->sessions(1);
-        Database::sql('INSERT INTO hilos_analytics_visit_snapshot
-            (id, browser_session_id, from_generation, until_generation, observed_input_id, incomplete, undecided, needs_liveness, has_provisional)
-            VALUES (1, 1, 3, NULL, 0, 0, 0, 0, 0)');
+        Database::sql(self::INSERT_SNAPSHOT . ' VALUES (1, 1, 3, NULL, 0, 0, 0, 0, 0)');
         Database::sql("INSERT INTO hilos_analytics_visit_record
             (id, snapshot_id, visit_no, participant_kind, user_id, started_ts, last_present_ts, end_kind, incomplete, view_count, action_count)
             VALUES (1, 1, 41, ?, 9, 0, 10, 'closed', 0, 0, 0), (2, 1, 42, ?, 9, 80000, 80010, 'closed', 0, 0, 0)",
@@ -216,12 +215,8 @@ final class AnalyticsVisitBuildIntegrationTest extends AnalyticsSchemaIntegratio
     /** A hold can lead to a transfer and then a different hold. Neither end can use a closed or future version. */
     public function testPublishedHoldClosureCrossesPagesAndAlternatesWithTransfers(): void
     {
-        Database::sql('INSERT INTO hilos_analytics_visit_snapshot
-            (id, browser_session_id, from_generation, until_generation, observed_input_id, incomplete, undecided, needs_liveness, has_provisional)
-            SELECT seq, seq, 2, NULL, 0, 0, 1, 0, 0 FROM seq_1_to_505');
-        Database::sql('INSERT INTO hilos_analytics_visit_snapshot
-            (id, browser_session_id, from_generation, until_generation, observed_input_id, incomplete, undecided, needs_liveness, has_provisional)
-            VALUES
+        Database::sql(self::INSERT_SNAPSHOT . ' SELECT seq, seq, 2, NULL, 0, 0, 1, 0, 0 FROM seq_1_to_505');
+        Database::sql(self::INSERT_SNAPSHOT . ' VALUES
             (510, NULL, 3, NULL, 0, 0, 0, 0, 0), (511, 506, 1, 3, 0, 0, 1, 0, 0), (512, 507, 4, NULL, 0, 0, 1, 0, 0),
             (513, 1, 1, 2, 0, 0, 1, 0, 0), (514, 1, 4, NULL, 0, 0, 1, 0, 0), (515, 508, 3, NULL, 0, 0, 1, 0, 0)');
         Database::sql('UPDATE hilos_analytics_visit_snapshot SET until_generation = 4 WHERE id = 1');
@@ -332,6 +327,9 @@ final class AnalyticsVisitBuildIntegrationTest extends AnalyticsSchemaIntegratio
         self::assertNull($history->visits[0]->visit->participant);
         self::assertSame(0, $history->visits[0]->actionCount);
         self::assertSame(0, $history->visits[0]->viewCount);
+        self::assertSame([1, 1, 1, 2, 2, 3, 3], array_column($history->slices, 'visitSeq'));
+        self::assertSame([-1000, 0, 60000, 90000, 91000, 200000, 200100], array_column($history->slices, 'validFromTs'));
+        self::assertSame(['open', 'uncertain', 'uncertain', 'undecided', 'undecided', 'open', 'closed'], array_column($history->slices, 'endKind'));
         Database::sql('UPDATE hilos_analytics_ws_connection SET last_present_ts = 40000 WHERE id = 1');
         $settled = $build->calculate($input, 1, 0);
         self::assertSame(2, $settled->freshCount);
@@ -387,12 +385,9 @@ final class AnalyticsVisitBuildIntegrationTest extends AnalyticsSchemaIntegratio
     public function testPublishedCursorsIncludeRechecksButExcludeTheMarkerAndOtherGenerations(): void
     {
         $this->sessions(501);
-        Database::sql('INSERT INTO hilos_analytics_visit_snapshot
-            (id, browser_session_id, from_generation, until_generation, observed_input_id, incomplete, undecided, needs_liveness, has_provisional)
+        Database::sql(self::INSERT_SNAPSHOT . '
             SELECT id, id, 3, NULL, 0, 0, 0, id IN (1, 501), id = 2 FROM hilos_analytics_browser_session');
-        Database::sql('INSERT INTO hilos_analytics_visit_snapshot
-            (id, browser_session_id, from_generation, until_generation, observed_input_id, incomplete, undecided, needs_liveness, has_provisional)
-            VALUES
+        Database::sql(self::INSERT_SNAPSHOT . ' VALUES
             (510, NULL, 3, NULL, 0, 0, 0, 0, 0), (511, 502, 1, 3, 0, 0, 0, 1, 0), (512, 503, 4, NULL, 0, 0, 0, 1, 0)');
         $incremental = AnalyticsVisitInput::capture(0);
         self::assertSame([[1, 501]], iterator_to_array($incremental->candidates(3)));
@@ -427,9 +422,7 @@ final class AnalyticsVisitBuildIntegrationTest extends AnalyticsSchemaIntegratio
         self::assertSame([true, null], [$versions->forSession(3, 3)->undecided, $versions->forSession(3, 3)->userTraceCount]);
         self::assertSame([true, 0], [$versions->forSession(4, 3)->undecided, $versions->forSession(4, 3)->userTraceCount]);
 
-        Database::sql('INSERT INTO hilos_analytics_visit_snapshot
-            (id, browser_session_id, from_generation, until_generation, observed_input_id, incomplete, undecided, needs_liveness, has_provisional)
-            VALUES (513, 1, 2, NULL, 0, 0, 0, 0, 0)');
+        Database::sql(self::INSERT_SNAPSHOT . ' VALUES (513, 1, 2, NULL, 0, 0, 0, 0, 0)');
         $this->expectException(ValidationException::class);
         Hilos::$db->analyticsVisitSnapshots->forSession(1, 3);
     }
@@ -439,9 +432,7 @@ final class AnalyticsVisitBuildIntegrationTest extends AnalyticsSchemaIntegratio
     {
         $this->sessions(1);
         Database::sql("INSERT INTO hilos_analytics_visit_input (id, kind, browser_session_id, target_session_id) VALUES (9, 'merge', 2, 1)");
-        Database::sql('INSERT INTO hilos_analytics_visit_snapshot
-            (id, browser_session_id, from_generation, until_generation, observed_input_id, incomplete, undecided, needs_liveness, has_provisional)
-            VALUES (1, 2, 3, NULL, 0, 0, 0, 0, 0)');
+        Database::sql(self::INSERT_SNAPSHOT . ' VALUES (1, 2, 3, NULL, 0, 0, 0, 0, 0)');
         Database::sql("INSERT INTO hilos_analytics_visit_record
             (id, snapshot_id, visit_no, participant_kind, started_ts, last_present_ts, end_kind, incomplete, view_count, action_count)
             VALUES (1, 1, 14, 'account', 0, 10, 'closed', 0, 0, 0), (2, 1, 13, 'account', 80000, 80010, 'closed', 0, 1, 0),
@@ -490,9 +481,7 @@ final class AnalyticsVisitBuildIntegrationTest extends AnalyticsSchemaIntegratio
     /** A missing takeover target or an unfinished interval cannot be silently reinterpreted during a restart. */
     public function testHeldRowsRequireTheOriginalParticipantAndOneCompleteWitness(): void
     {
-        Database::sql('INSERT INTO hilos_analytics_visit_snapshot
-            (id, browser_session_id, from_generation, until_generation, observed_input_id, incomplete, undecided, needs_liveness, has_provisional)
-            VALUES (1, 1, 3, NULL, 0, 0, 1, 0, 0)');
+        Database::sql(self::INSERT_SNAPSHOT . ' VALUES (1, 1, 3, NULL, 0, 0, 1, 0, 0)');
         Database::sql('INSERT INTO hilos_analytics_visit_hold
             (snapshot_id, visit_no, participant_kind, user_id, connection_id, started_ts, last_present_ts)
             VALUES (1, 41, ?, 9, 1, 0, 10)', [AnalyticsActionActorKind::Takeover->value]);

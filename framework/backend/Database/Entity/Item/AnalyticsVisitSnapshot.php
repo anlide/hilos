@@ -27,6 +27,7 @@ class AnalyticsVisitSnapshot extends Entity
     public const string needs_liveness = 'needs_liveness';
     public const string has_provisional = 'has_provisional';
     public const string user_trace_count = 'user_trace_count';
+    public const string cube_slice_count = 'cube_slice_count';
 
     public const string _table = 'hilos_analytics_visit_snapshot';
     public const string _database = DatabaseNames::PRIMARY;
@@ -43,6 +44,7 @@ class AnalyticsVisitSnapshot extends Entity
         self::needs_liveness,
         self::has_provisional,
         self::user_trace_count,
+        self::cube_slice_count,
     ];
     public const array _moments = [];
     public const array _types = [
@@ -56,6 +58,7 @@ class AnalyticsVisitSnapshot extends Entity
         self::needs_liveness => PhpType::BOOLEAN->value,
         self::has_provisional => PhpType::BOOLEAN->value,
         self::user_trace_count => PhpType::INTEGER->value,
+        self::cube_slice_count => PhpType::INTEGER->value,
     ];
     public const array _foreign = [];
     public const array _indexes = [
@@ -92,4 +95,6 @@ class AnalyticsVisitSnapshot extends Entity
 
     /** @var ?int Distinct people stored for an undecided session version, zero when proven empty, null when not collected or not needed */
     public ?int $user_trace_count = null;
+
+    public ?int $cube_slice_count = null;
 }

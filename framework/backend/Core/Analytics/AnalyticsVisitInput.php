@@ -27,25 +27,29 @@ final readonly class AnalyticsVisitInput
      * @param int $cutoffId Last committed input at capture, zero without work
      * @param ?int $throughSessionId Upper bound for a full walk, null for incremental work
      * @param int $throughConnectionId Last connection eligible for launch expansion
+     * @param bool $hasPublishedBasis Whether the accepted cutoff comes from a usable previous marker
      */
     private function __construct(
         public int $throughInputId,
         public int $cutoffId,
         public ?int $throughSessionId,
         private int $throughConnectionId,
+        public bool $hasPublishedBasis,
     ) {
     }
 
     /**
      * @param ?int $throughInputId Accepted cutoff, null for a full rebuild including pre-migration sessions
+     * @param bool $full Whether to revisit all input despite an accepted cutoff
      * @return self Bounds from one primary snapshot
      * @throws Throwable When the snapshot or a read fails
      */
-    public static function capture(?int $throughInputId): self
+    public static function capture(?int $throughInputId, bool $full = false): self
     {
-        return Database::readSnapshot(DatabaseNames::PRIMARY, static function () use ($throughInputId): self {
+        return Database::readSnapshot(DatabaseNames::PRIMARY, static function () use ($throughInputId, $full): self {
             $cutoff = self::latestId();
-            $upper = $throughInputId === null ? (int)Database::sql(
+            $walkAll = $full || $throughInputId === null;
+            $upper = $walkAll ? (int)Database::sql(
                 'SELECT MAX(`id`) AS last_id FROM `hilos_analytics_browser_session`',
                 index: DatabaseConnectionDefaults::PRIMARY_INDEX,
             )->field('last_id') : null;
@@ -55,7 +59,7 @@ final readonly class AnalyticsVisitInput
                 index: DatabaseConnectionDefaults::PRIMARY_INDEX,
             )->field('last_id');
 
-            return new self($throughInputId ?? 0, $cutoff, $upper, $lastConnection);
+            return new self($walkAll ? 0 : $throughInputId, $cutoff, $upper, $lastConnection, $throughInputId !== null);
         });
     }
 
@@ -155,22 +159,19 @@ final readonly class AnalyticsVisitInput
             }
         }
 
-        if ($publishedGeneration > 0) {
-            $after = 0;
-            do {
-                $sessions = [];
-                $versions = Hilos::$db->analyticsVisitSnapshots->rebuildPage(
-                    $publishedGeneration, $after, $this->throughSessionId !== null, $coverageAdvanced,
-                );
-                foreach ($versions as $version) {
-                    $after = $version->browserSessionId;
-                    $sessions[] = $after;
-                }
-                if ($sessions !== []) {
-                    yield $sessions;
-                }
-            } while ($sessions !== []);
+        foreach ($this->publishedCandidates($publishedGeneration, $coverageAdvanced, uncollectedOnly: false) as $page) {
+            yield $page;
         }
+    }
+
+    /**
+     * @param int $publishedGeneration Accepted publication, zero before the first
+     * @return Generator<int, list<int>> Disputed histories needing their first participant set
+     * @throws HilosException When a published version cannot be read
+     */
+    public function traceCandidates(int $publishedGeneration): Generator
+    {
+        yield from $this->publishedCandidates($publishedGeneration, false, uncollectedOnly: true);
     }
 
     /**
@@ -218,6 +219,34 @@ final readonly class AnalyticsVisitInput
             [AnalyticsVisitInputBatch::MOVE, AnalyticsVisitInputBatch::MERGE, max(AnalyticsVisitInputBatch::GUARD_ID, $this->cutoffId)],
             index: DatabaseConnectionDefaults::PRIMARY_INDEX,
         )->row() !== null;
+    }
+
+    /**
+     * @param int $publishedGeneration Comparison generation, zero before the first
+     * @param bool $coverageAdvanced Include provisional ends on new time proof
+     * @param bool $uncollectedOnly Select preparation work after ordinary candidates
+     * @return Generator<int, list<int>> Pages of selected published sessions
+     * @throws HilosException When a published version cannot be read
+     */
+    private function publishedCandidates(int $publishedGeneration, bool $coverageAdvanced, bool $uncollectedOnly): Generator
+    {
+        if ($publishedGeneration === 0) {
+            return;
+        }
+        $after = 0;
+        do {
+            $sessions = [];
+            $versions = Hilos::$db->analyticsVisitSnapshots->rebuildPage(
+                $publishedGeneration, $after, $this->throughSessionId !== null, $coverageAdvanced, $uncollectedOnly,
+            );
+            foreach ($versions as $version) {
+                $after = $version->browserSessionId;
+                $sessions[] = $after;
+            }
+            if ($sessions !== []) {
+                yield $sessions;
+            }
+        } while ($sessions !== []);
     }
 
     /**

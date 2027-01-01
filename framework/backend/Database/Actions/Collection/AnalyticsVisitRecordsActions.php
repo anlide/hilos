@@ -6,6 +6,7 @@ namespace Hilos\Database\Actions\Collection;
 
 use Generator;
 use Hilos\Core\Analytics\AnalyticsVisitPlan;
+use Hilos\Core\Analytics\AnalyticsVisitStoredPlan;
 use Hilos\Database\Entity\Item\AnalyticsVisitRecord as EntityAnalyticsVisitRecord;
 use Hilos\Database\Object\Collection\AnalyticsVisitRecords as ObjectAnalyticsVisitRecords;
 use Hilos\Database\Object\Item\AnalyticsVisitRecord as ObjectAnalyticsVisitRecord;
@@ -24,7 +25,7 @@ class AnalyticsVisitRecordsActions extends DbActions
 
     /**
      * @param int $snapshotId Session version for this history
-     * @param array<int, AnalyticsVisitPlan> $plans Timeline indexed by allocated visit number
+     * @param array<int, AnalyticsVisitPlan|AnalyticsVisitStoredPlan> $plans Timeline indexed by allocated visit number
      * @return array<int, int> Record ids by visit number
      * @throws HilosException When the grant, insert or announcement fails
      */
@@ -35,7 +36,7 @@ class AnalyticsVisitRecordsActions extends DbActions
 
     /**
      * @param int $snapshotId Session version for this history
-     * @param array<int, AnalyticsVisitPlan> $plans Timeline indexed by allocated visit number
+     * @param array<int, AnalyticsVisitPlan|AnalyticsVisitStoredPlan> $plans Timeline indexed by allocated visit number
      * @return Generator<int, ObjectAnalyticsVisitRecord> Definite visit drafts
      * @throws HilosException When the collection or draft cannot be bound
      */
@@ -43,6 +44,12 @@ class AnalyticsVisitRecordsActions extends DbActions
     {
         $class = $this->objectCollection::OBJECT_CLASS;
         foreach ($plans as $number => $plan) {
+            if ($plan instanceof AnalyticsVisitStoredPlan) {
+                $row = $this->copyVisitRow($plan->record);
+                $row->snapshotId = $snapshotId;
+                yield $row;
+                continue;
+            }
             yield $class::fromPlan($snapshotId, $number, $plan);
         }
     }

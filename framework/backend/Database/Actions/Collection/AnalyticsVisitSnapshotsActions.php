@@ -27,20 +27,22 @@ class AnalyticsVisitSnapshotsActions extends DbActions
      *
      * @param int $generation Generation under construction
      * @param AnalyticsVisitBuildResult $group One calculated replacement
+     * @param array<int, int> $cubeSliceCounts Row counts by prepared session id, including zero for an empty projection
      * @return array<int, int> Version ids by surviving browser session
      * @throws HilosException When the grant, insert or announcement fails
      */
-    public function stage(int $generation, AnalyticsVisitBuildResult $group): array
+    public function stage(int $generation, AnalyticsVisitBuildResult $group, array $cubeSliceCounts = []): array
     {
-        return $this->insertVisitRows($this->versions($generation, $group), EntityAnalyticsVisitSnapshot::browser_session_id);
+        return $this->insertVisitRows($this->versions($generation, $group, $cubeSliceCounts), EntityAnalyticsVisitSnapshot::browser_session_id);
     }
 
     /**
      * @param int $generation Generation being published under the head lock
      * @param int $cutoffId Last accepted mark of the whole generation
+     * @param bool $prepared Whether the publisher verified every visible version and its stored interval count
      * @throws HilosException When the grant, insert or announcement fails
      */
-    public function markWhole(int $generation, int $cutoffId): void
+    public function markWhole(int $generation, int $cutoffId, bool $prepared = false): void
     {
         $this->ensureCanCreate();
         $class = $this->objectCollection::OBJECT_CLASS;
@@ -51,6 +53,7 @@ class AnalyticsVisitSnapshotsActions extends DbActions
         $marker->undecided = false;
         $marker->needsLiveness = false;
         $marker->hasProvisional = false;
+        $marker->cubeSliceCount = $prepared ? 0 : null;
         $marker->sync();
         $this->addObjectToCollection($marker);
     }
@@ -58,10 +61,11 @@ class AnalyticsVisitSnapshotsActions extends DbActions
     /**
      * @param int $generation Generation under construction
      * @param AnalyticsVisitBuildResult $group One calculated replacement
+     * @param array<int, int> $cubeSliceCounts Prepared counts by session id
      * @return Generator<int, ObjectAnalyticsVisitSnapshot> Version drafts including empty histories
      * @throws HilosException When the collection or draft cannot be bound
      */
-    private function versions(int $generation, AnalyticsVisitBuildResult $group): Generator
+    private function versions(int $generation, AnalyticsVisitBuildResult $group, array $cubeSliceCounts): Generator
     {
         $class = $this->objectCollection::OBJECT_CLASS;
         foreach ($group->histories as $history) {
@@ -74,6 +78,7 @@ class AnalyticsVisitSnapshotsActions extends DbActions
             $version->userTraceCount = $history->userTraceCount();
             $version->needsLiveness = $history->needsLiveness;
             $version->hasProvisional = $history->hasProvisional;
+            $version->cubeSliceCount = $cubeSliceCounts[$history->browserSessionId] ?? null;
             yield $version;
         }
     }

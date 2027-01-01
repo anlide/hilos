@@ -18,8 +18,10 @@ final readonly class AnalyticsPresencePart
      * @param ?int $endedByTs Latest moment presence can have ended, or null when unknown or while a tab is live
      * @param ?int $closedTs Exact last disconnect, or null when it is not known
      * @param bool $live Whether a tab is still connected
-     * @param bool $incomplete Whether the history of any of its connections is incomplete
-     * @param list<AnalyticsPresenceSegment> $segments Source intervals by opening, empty for an aggregate used only for bounds
+     * @param bool $incomplete Whether a source has missing or contradictory history
+     * @param list<AnalyticsPresenceSegment> $segments Proven source intervals by opening
+     * @param list<array{source: AnalyticsPresenceSegment, opened: int, from: int, through: ?int}> $losses Loss dates, causal openings and reach
+     * @param list<AnalyticsPresenceInterval> $earlierBounds Applicable ends and returns before a later proof
      */
     public function __construct(
         public int $startedTs,
@@ -29,6 +31,8 @@ final readonly class AnalyticsPresencePart
         public bool $live,
         public bool $incomplete,
         public array $segments = [],
+        public array $losses = [],
+        public array $earlierBounds = [],
     ) {
     }
 }

@@ -31,6 +31,9 @@ final class AnalyticsVisitNumberMatcher
     /** @var array<int, array<int, list<AnalyticsPresenceSegment|string>>> Old evidence by affected part and number in the last comparison */
     private array $held = [];
 
+    /** @var array<int, array<int, true>> Links before retiring numbers for splits, merges and disputes */
+    private array $previous = [];
+
     /**
      * @param int $visitNo Published number
      * @param AnalyticsPresenceSegment $segment Published contribution of this connection
@@ -137,7 +140,26 @@ final class AnalyticsVisitNumberMatcher
         if ($disputed !== []) {
             $this->retain($pending, $degrees, $disputed);
         }
+        $this->previous = $previous;
         return $numbers;
+    }
+
+    /**
+     * @param int $index Position of the calculated part in the connected group
+     * @return list<int> Numbers with a shared witness, irrespective of the reuse decision
+     */
+    public function predecessors(int $index): array
+    {
+        return array_keys($this->previous[$index]);
+    }
+
+    /**
+     * @param AnalyticsVisitEvent $event Attributed source occurrence
+     * @return string Witness key shared by numbering and interval reconciliation
+     */
+    public static function eventKey(AnalyticsVisitEvent $event): string
+    {
+        return self::key($event->fact->kind, $event->sourceKey, $event->occurrence);
     }
 
     /**
@@ -170,8 +192,7 @@ final class AnalyticsVisitNumberMatcher
     {
         $matches = [];
         foreach ($visit as $event) {
-            $key = self::key($event->fact->kind, $event->sourceKey, $event->occurrence);
-            $matches += $this->events[$key] ?? [];
+            $matches += $this->events[self::eventKey($event)] ?? [];
         }
         foreach ($visit->segments as $segment) {
             $id = $segment->connectionId;
@@ -246,7 +267,7 @@ final class AnalyticsVisitNumberMatcher
                 $connections[$segment->connectionId] = $index;
             }
             foreach ($visit as $event) {
-                $events[self::key($event->fact->kind, $event->sourceKey, $event->occurrence)][] = $index;
+                $events[self::eventKey($event)][] = $index;
             }
         }
 
@@ -283,7 +304,7 @@ final class AnalyticsVisitNumberMatcher
      * @param int $occurrence Copy within a boundary tuple
      * @return string Event identity independent of its position in the visit
      */
-    private static function key(AnalyticsVisitEventKind $kind, string $sourceKey, int $occurrence): string
+    public static function key(AnalyticsVisitEventKind $kind, string $sourceKey, int $occurrence): string
     {
         return match ($kind) {
             AnalyticsVisitEventKind::Action => 'action:' . $sourceKey,

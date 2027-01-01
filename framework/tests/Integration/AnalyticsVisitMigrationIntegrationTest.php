@@ -31,12 +31,13 @@ use Hilos\Database\Migration\FrameworkMigrationOrigin;
 use Hilos\Database\Migration\FrameworkMigrationProject;
 use Hilos\Database\Migration\FrameworkMigrationProjectRegistry;
 use Hilos\Database\Migration\FrameworkSchemaCatalog;
+use Hilos\Database\MigrationSqlReader;
 use Hilos\Database\Object\Objects;
 use Hilos\Fs\FsPath;
 use Hilos\Hilos;
 use Hilos\Utils\Helpers\RandomHelper;
 
-/** Exercise the delivered changes on disposable primary databases. DDL and migrations commit for real. */
+/** Exercise the delivered changes through user traces on disposable primary databases. */
 final class AnalyticsVisitMigrationIntegrationTest extends FrameworkIntegrationTestCase
 {
     use RunsDeliveredAnalyticsMigrations;
@@ -46,6 +47,7 @@ final class AnalyticsVisitMigrationIntegrationTest extends FrameworkIntegrationT
     private const string MASTER = '20261227121505304355_HIL-2748_visit_master';
     private const string EVIDENCE = '20261227184204442335_HIL-2748_visit_evidence';
     private const string USER_TRACES = '20261229184109878189_HIL-2750_visit_user_trace';
+    private const string SLICES = '20261231100349422743_HIL-2844_visit_slice';
     private const int PEER = 2;
 
     /** @var list<string> Tables present before the evidence migration */
@@ -63,12 +65,17 @@ final class AnalyticsVisitMigrationIntegrationTest extends FrameworkIntegrationT
 
     private const array TABLES = [...self::EVIDENCE_TABLES, 'hilos_analytics_visit_user_trace'];
 
-    /** Both an empty installation and one with earlier facts reach the clean schema twice. */
+    /** Both upgrade paths reach the clean installation's user trace level twice. */
     public function testUpDownUpKeepsEarlierFactsAndMatchesTheCleanInstallation(): void
     {
         $clean = [];
         $this->onDisposableDatabase(function () use (&$clean): void {
-            $this->runScript(new FrameworkSchemaCatalog()->unit(FrameworkSchemaCatalog::ANALYTICS)->upPath);
+            $schema = new FrameworkSchemaCatalog();
+            $this->runScript($schema->unit(FrameworkSchemaCatalog::ANALYTICS)->upPath);
+            $slices = new FrameworkMigrationCatalog($schema)->part(self::SLICES, FrameworkSchemaCatalog::ANALYTICS);
+            foreach (MigrationSqlReader::statements($slices->downSql) as $statement) {
+                Database::sql($statement);
+            }
             $clean = $this->visitDefinitions();
             $this->assertMatchesRegularExpression('/CHECK\s*\(`id`\s*=\s*1\)/i', $clean['hilos_analytics_visit_head']);
             $this->assertSeed();

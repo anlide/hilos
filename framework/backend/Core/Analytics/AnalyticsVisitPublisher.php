@@ -15,6 +15,7 @@ use Hilos\Database\Exception\SqlRuntime\GoneAwayException;
 use Hilos\Database\Exception\SqlRuntime\LostConnectionException;
 use Hilos\Database\View\Collection\AnalyticsVisitSnapshots;
 use Hilos\Database\View\Item\AnalyticsVisitHead;
+use Hilos\Database\View\Item\AnalyticsVisitSnapshot;
 use Hilos\Hilos;
 use Hilos\HilosException;
 use Throwable;
@@ -31,7 +32,7 @@ final class AnalyticsVisitPublisher
     public const string FAILED = 'failed';
 
     private readonly AnalyticsVisitInput $input;
-    private readonly ?int $markerId;
+    private readonly ?AnalyticsVisitSnapshot $marker;
     private bool $ended = false;
 
     /** @var ?Generator<int, AnalyticsVisitStep, void, AnalyticsVisitStep> Cursor for this instance alone */
@@ -80,9 +81,8 @@ final class AnalyticsVisitPublisher
         try {
             // A loss of coverage can reopen closed visits that have no provisional flag.
             $regressed = $head->coveredThroughTs !== null && ($coveredThroughTs === null || $coveredThroughTs < $head->coveredThroughTs);
-            $marker = $regressed ? null : Hilos::$db->analyticsVisitSnapshots->publishedMarker($head);
-            $pass->markerId = $marker?->id;
-            $pass->input = AnalyticsVisitInput::capture($marker?->observedInputId);
+            $pass->marker = Hilos::$db->analyticsVisitSnapshots->publishedMarker($head);
+            $pass->input = AnalyticsVisitInput::capture($pass->marker?->observedInputId, full: $regressed);
         } catch (Throwable $failure) {
             $pass->fail();
             throw $failure;
@@ -138,16 +138,52 @@ final class AnalyticsVisitPublisher
         }
 
         $staged = 0;
-        $livenessOnly = $this->markerId !== null && !$this->coverageChanged && $this->input->cutoffId === $this->input->throughInputId;
+        $livenessOnly = $this->marker !== null && !$this->coverageChanged && $this->input->cutoffId === $this->input->throughInputId;
         foreach ($this->input->candidates($this->publishedGeneration, $this->coverageChanged) as $page) {
             if ($page === []) {
                 yield AnalyticsVisitStep::More;
             }
             foreach ($page as $candidate) {
-                $staged += $this->process($candidate, $livenessOnly);
+                $added = $this->process($candidate, $livenessOnly);
+                if ($added === null) {
+                    return AnalyticsVisitStep::Restart;
+                }
+                $staged += $added;
                 yield AnalyticsVisitStep::More;
             }
         }
+
+        foreach ($this->input->traceCandidates($this->marker === null ? 0 : $this->publishedGeneration) as $page) {
+            foreach ($page as $candidate) {
+                $added = $this->process($candidate, $livenessOnly, prepareTraces: true);
+                if ($added === null) {
+                    return AnalyticsVisitStep::Restart;
+                }
+                $staged += $added;
+                yield AnalyticsVisitStep::More;
+            }
+        }
+
+        // Walk G after input and actor preparation. Staged survivors already have their projection.
+        if ($this->marker !== null && $this->marker->cubeSliceCount !== 0) {
+            foreach ($this->targetPages() as $page) {
+                foreach ($page as $version) {
+                    if ($version->cubeSliceCount !== null || $version->fromGeneration === $this->buildGeneration) {
+                        continue;
+                    }
+                    $added = $this->stage(AnalyticsVisitBuild::prepare($version));
+                    if ($added === null) {
+                        return AnalyticsVisitStep::Restart;
+                    }
+                    $staged += $added;
+                    yield AnalyticsVisitStep::More;
+                }
+                if (count($page) === AnalyticsVisitSnapshots::PAGE_ROWS) {
+                    yield AnalyticsVisitStep::More;
+                }
+            }
+        }
+
         $verified = 0;
         $after = 0;
         while (true) {
@@ -162,7 +198,25 @@ final class AnalyticsVisitPublisher
         if ($verified !== $staged) {
             throw new ValidationException('The staged visit generation is incomplete.');
         }
-        $outcome = $this->finish(!$livenessOnly || $staged > 0);
+        $publish = !$livenessOnly || $staged > 0 || $this->marker?->cubeSliceCount !== 0;
+        if ($publish) {
+            foreach ($this->targetPages() as $page) {
+                foreach ($page as $version) {
+                    if ($version->cubeSliceCount === null
+                        || $version->cubeSliceCount !== Hilos::$db->analyticsVisitSlices->countForSnapshot($version->id)) {
+                        throw new ValidationException('A visible visit version lacks an exact slice count.');
+                    }
+                    if ($version->undecided
+                        && $version->userTraceCount !== Hilos::$db->analyticsVisitUserTraces->countForSnapshot($version->id)) {
+                        throw new ValidationException('A visible undecided visit version lacks an exact participant count.');
+                    }
+                }
+                if (count($page) === AnalyticsVisitSnapshots::PAGE_ROWS) {
+                    yield AnalyticsVisitStep::More;
+                }
+            }
+        }
+        $outcome = $this->finish($publish);
         if ($outcome === AnalyticsVisitStep::Restart) {
             return $outcome;
         }
@@ -181,12 +235,41 @@ final class AnalyticsVisitPublisher
     }
 
     /**
+     * @return Generator<int, list<AnalyticsVisitSnapshot>> Visible versions, including unchanged predecessors
+     * @throws HilosException When versions overlap or a page cannot be read
+     */
+    private function targetPages(): Generator
+    {
+        $versions = Hilos::$db->analyticsVisitSnapshots;
+        $after = 0;
+        do {
+            $page = [];
+            foreach ($versions->rebuildPage($this->buildGeneration, $after, true, false) as $version) {
+                if ($after === $version->browserSessionId) {
+                    throw new ValidationException('Multiple visible visit versions for one browser session.');
+                }
+                $after = $version->browserSessionId;
+                $page[] = $version;
+            }
+            if (count($page) === AnalyticsVisitSnapshots::PAGE_ROWS) {
+                // A duplicate just across the page boundary would otherwise fall behind the cursor.
+                $versions->forSession($after, $this->buildGeneration);
+            }
+            yield $page;
+        } while (count($page) === AnalyticsVisitSnapshots::PAGE_ROWS);
+    }
+
+    /**
+     * With the same accepted input and coverage, a changed history can still require publication.
+     * The whole pass can also publish to complete legacy preparation.
+     *
      * @param int $candidate Any id on this source page
-     * @param bool $livenessOnly No input or definition change requires a publication
-     * @return int Newly staged version count
+     * @param bool $livenessOnly A prior marker exists and both the input cutoff and coverage are unchanged
+     * @param bool $prepareTraces Keep the verified ordinary history and stage actors selected from current stored facts
+     * @return ?int Newly staged version count, null on loss of the previous marker
      * @throws Throwable When selection, calculation or the group transaction fails
      */
-    private function process(int $candidate, bool $livenessOnly): int
+    private function process(int $candidate, bool $livenessOnly, bool $prepareTraces = false): ?int
     {
         $versions = Hilos::$db->analyticsVisitSnapshots;
         // A survivor proves the entire transaction committed. Avoid expanding a large move
@@ -195,18 +278,32 @@ final class AnalyticsVisitPublisher
             return 0;
         }
         $result = (new AnalyticsVisitBuild())->calculate(
-            $this->input, $candidate, $this->publishedGeneration, $this->coveredThroughTs, $this->buildGeneration,
+            $this->input, $candidate, $this->publishedGeneration, $this->coveredThroughTs, $this->buildGeneration, $prepareTraces,
         );
-        if ($result === null || ($livenessOnly && $this->unchanged($result))) {
+        if ($result === null || (!$prepareTraces && $livenessOnly && $this->unchanged($result))) {
             return 0;
         }
+        return $this->stage($result);
+    }
 
-        return Database::transaction(DatabaseNames::PRIMARY, function () use ($result, $versions): int {
+    /**
+     * @param AnalyticsVisitBuildResult $result Calculated group or a prepared copy of an inherited version
+     * @return ?int Number of new snapshots, null when the published basis was lost
+     * @throws Throwable When validation or the group transaction fails
+     */
+    private function stage(AnalyticsVisitBuildResult $result): ?int
+    {
+        $sliceCounts = array_map(static fn (AnalyticsVisitHistory $history): int => count($history->slices), $result->histories);
+        return Database::transaction(DatabaseNames::PRIMARY, function () use ($result, $sliceCounts): ?int {
             $head = $this->lock();
+            if (!$this->hasBasis($head)) {
+                return null;
+            }
+            $versions = Hilos::$db->analyticsVisitSnapshots;
             $previous = [];
             foreach ([...$result->group->sessions, ...array_keys($result->group->absorbed)] as $sessionId) {
                 $old = $versions->forSession($sessionId, $this->publishedGeneration);
-                if ($old?->id !== ($result->previousSnapshotIds[$sessionId] ?? null)) {
+                if ($old?->id !== ($result->previousSnapshotIds[$sessionId] ?? null) || $old?->untilGeneration !== null) {
                     throw new ValidationException('The published visit version changed during calculation.');
                 }
                 if ($old !== null) {
@@ -215,7 +312,8 @@ final class AnalyticsVisitPublisher
             }
             $first = $head->actions->reserve($result->freshCount);
             $next = $first;
-            $ids = $versions->actions->stage($this->buildGeneration, $result);
+            $ids = $versions->actions->stage($this->buildGeneration, $result, $sliceCounts);
+            $slices = Hilos::$db->analyticsVisitSlices;
             foreach ($result->histories as $sessionId => $history) {
                 $snapshotId = $ids[$sessionId];
                 if ($history->undecided) {
@@ -238,6 +336,15 @@ final class AnalyticsVisitPublisher
                     Hilos::$db->analyticsVisitEvents->actions->stage($records[$number], $plan);
                     Hilos::$db->analyticsVisitAnchors->actions->stage($records[$number], $plan);
                 }
+                foreach ($history->slices as $slice) {
+                    $slices->actions->create(
+                        $snapshotId, $slice->visitSeq, $slice->startedTs, $slice->validFromTs, $slice->validUntilTs,
+                        $slice->participantGroup, $slice->endKind, $slice->endedTs, $slice->lastPresentTs, $slice->endedByTs, $slice->incomplete,
+                    );
+                }
+                if ($slices->countForSnapshot($snapshotId) !== $sliceCounts[$sessionId]) {
+                    throw new ValidationException('The staged visit slice count does not match the calculation.');
+                }
             }
             if ($next !== $first + $result->freshCount || count($ids) !== count($result->group->sessions)) {
                 throw new ValidationException('The staged visit group does not match the calculation.');
@@ -251,7 +358,7 @@ final class AnalyticsVisitPublisher
 
     /**
      * @param AnalyticsVisitBuildResult $result Recalculation with no new marks or coverage
-     * @return bool Whether flags, participant sets, holds and visits match the publication, ignoring observation ids
+     * @return bool Whether flags, participant sets, slices, holds and visits match the publication, ignoring observation ids
      * @throws HilosException When the stored versions cannot be compared
      */
     private function unchanged(AnalyticsVisitBuildResult $result): bool
@@ -259,8 +366,9 @@ final class AnalyticsVisitPublisher
         foreach ($result->histories as $sessionId => $history) {
             $old = Hilos::$db->analyticsVisitSnapshots->forSession($sessionId, $this->publishedGeneration);
             if ($old === null || $old->incomplete !== $history->incomplete || $old->undecided !== $history->undecided
+                || $old->needsLiveness !== $history->needsLiveness || $old->hasProvisional !== $history->hasProvisional
                 || $old->userTraceCount !== $history->userTraceCount()
-                || $old->needsLiveness !== $history->needsLiveness || $old->hasProvisional !== $history->hasProvisional) {
+                || $old->cubeSliceCount !== count($history->slices) || !$this->slicesMatch($old->id, $history->slices)) {
                 return false;
             }
             if ($history->undecided) {
@@ -296,31 +404,50 @@ final class AnalyticsVisitPublisher
             }
             ksort($records);
             foreach (array_values($records) as $index => $record) {
-                $plan = $history->visits[$index];
-                if (!$record->matchesPlan($plan)) {
-                    return false;
-                }
-                $anchors = $plan->anchors;
-                foreach (Hilos::$db->analyticsVisitAnchors->forRecord($record->id) as $anchor) {
-                    $segment = $anchors[$anchor->connectionId] ?? null;
-                    if ($segment === null || $segment->startedTs !== $anchor->startedTs || $segment->lastPresentTs !== $anchor->lastPresentTs) {
-                        return false;
-                    }
-                    unset($anchors[$anchor->connectionId]);
-                }
-                $events = $plan->events();
-                foreach (Hilos::$db->analyticsVisitEvents->forRecord($record->id) as $event) {
-                    if (!$events->valid() || !$event->matchesEvent($events->key(), $events->current())) {
-                        return false;
-                    }
-                    $events->next();
-                }
-                if ($anchors !== [] || $events->valid()) {
+                if (!(new AnalyticsVisitStoredPlan($record))->matches($history->visits[$index])) {
                     return false;
                 }
             }
         }
         return true;
+    }
+
+    /**
+     * @param int $snapshotId Published session version
+     * @param list<AnalyticsVisitSlice> $slices Calculated states in visit sequence and validity order
+     * @return bool Whether the stored intervals agree field for field, including the last interval
+     * @throws HilosException When the stored intervals cannot be read
+     */
+    private function slicesMatch(int $snapshotId, array $slices): bool
+    {
+        $matched = 0;
+        foreach (Hilos::$db->analyticsVisitSlices->forSnapshot($snapshotId) as $stored) {
+            $slice = $slices[$matched] ?? null;
+            if ($slice === null || $stored->visitSeq !== $slice->visitSeq || $stored->startedTs !== $slice->startedTs
+                || $stored->validFromTs !== $slice->validFromTs || $stored->validUntilTs !== $slice->validUntilTs
+                || $stored->participantGroup !== $slice->participantGroup || $stored->endKind !== $slice->endKind
+                || $stored->endedTs !== $slice->endedTs || $stored->lastPresentTs !== $slice->lastPresentTs
+                || $stored->endedByTs !== $slice->endedByTs || $stored->incomplete !== $slice->incomplete) {
+                return false;
+            }
+            ++$matched;
+        }
+        return $matched === count($slices);
+    }
+
+    /**
+     * @param AnalyticsVisitHead $head Locked build coordinates or the reread unchanged publication
+     * @return bool Whether the selected marker still identifies the same input and preparation state
+     * @throws HilosException When the marker cannot be read
+     */
+    private function hasBasis(AnalyticsVisitHead $head): bool
+    {
+        if ($this->marker === null) {
+            return true;
+        }
+        $current = Hilos::$db->analyticsVisitSnapshots->publishedMarker($head);
+        return $current?->id === $this->marker->id && $current->observedInputId === $this->marker->observedInputId
+            && $current->cubeSliceCount === $this->marker->cubeSliceCount;
     }
 
     /**
@@ -334,7 +461,7 @@ final class AnalyticsVisitPublisher
             return Database::transaction(DatabaseNames::PRIMARY, function () use ($publish): AnalyticsVisitStep {
                 $head = $this->lock();
                 $versions = Hilos::$db->analyticsVisitSnapshots;
-                if ($this->markerId !== null && $versions->publishedMarker($head)?->id !== $this->markerId) {
+                if (!$this->hasBasis($head)) {
                     return AnalyticsVisitStep::Restart;
                 }
                 if ($versions->marker($this->buildGeneration) !== null) {
@@ -350,7 +477,7 @@ final class AnalyticsVisitPublisher
                     $head->actions->keepPublication();
                     return AnalyticsVisitStep::Finished;
                 }
-                $versions->actions->markWhole($this->buildGeneration, $this->input->cutoffId);
+                $versions->actions->markWhole($this->buildGeneration, $this->input->cutoffId, prepared: true);
                 $old?->actions->setUntil($this->buildGeneration);
                 $head->actions->publish($this->input->cutoffId, $this->coveredThroughTs);
                 return AnalyticsVisitStep::Published;
@@ -375,7 +502,7 @@ final class AnalyticsVisitPublisher
             return $head !== null && $head->attempt === $this->attempt && $head->buildGeneration === $this->buildGeneration
                 && $head->phase === self::READY && $head->publishedGeneration === ($publish ? $this->buildGeneration : $this->publishedGeneration)
                 && $head->throughInputId === $this->input->cutoffId && $head->coveredThroughTs === $this->coveredThroughTs
-                && Hilos::$db->analyticsVisitSnapshots->publishedMarker($head) !== null;
+                && ($publish ? Hilos::$db->analyticsVisitSnapshots->publishedMarker($head)?->cubeSliceCount === 0 : $this->hasBasis($head));
         });
     }
 

@@ -28,7 +28,8 @@ class AnalyticsVisitSnapshots extends DbCollection
     public const int PAGE_ROWS = ObjectAnalyticsVisitSnapshots::PAGE_ROWS;
 
     /**
-     * Read in the same snapshot as the head. An ordinary build or failure can leave a usable publication.
+     * Read in the same snapshot as the head. Ordinary visits remain available with a null cube slice count.
+     * An ordinary build or failure can leave a usable publication.
      *
      * @param AnalyticsVisitHead $head Head in the selected database snapshot
      * @return ?AnalyticsVisitSnapshot Whole marker on the current basis, including an accepted cutoff of zero
@@ -134,12 +135,14 @@ class AnalyticsVisitSnapshots extends DbCollection
      * @param int $afterSessionId Last browser session of the preceding page, zero to start
      * @param bool $all Include all sessions on a full rebuild
      * @param bool $includeProvisional Revisit provisional ends when coverage advances
+     * @param bool $uncollectedOnly Select just disputed versions missing an actor count
      * @return Generator<int, AnalyticsVisitSnapshot> One page in session order, excluding the publication marker
      * @throws HilosException When the selection or binding fails
      */
-    public function rebuildPage(int $generation, int $afterSessionId, bool $all, bool $includeProvisional): Generator
-    {
-        foreach ($this->objectCollection->rebuildPage($generation, $afterSessionId, $all, $includeProvisional) as $object) {
+    public function rebuildPage(
+        int $generation, int $afterSessionId, bool $all, bool $includeProvisional, bool $uncollectedOnly = false,
+    ): Generator {
+        foreach ($this->objectCollection->rebuildPage($generation, $afterSessionId, $all, $includeProvisional, $uncollectedOnly) as $object) {
             yield $this->createDbItem($object);
         }
     }

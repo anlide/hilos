@@ -10,6 +10,7 @@ use Hilos\Core\Exception\InvalidArgumentException;
 use Hilos\Database\Database;
 use Hilos\Database\DatabaseConnectionDefaults;
 use Hilos\Database\DatabaseException;
+use WeakMap;
 
 /**
  * Read each session's timeline inputs and the group's participant traces in bounded portions.
@@ -18,6 +19,11 @@ use Hilos\Database\DatabaseException;
 final class AnalyticsVisitFactReader
 {
     public const int MAX_PAGE_ROWS = 500;
+
+    /** @param ?WeakMap<AnalyticsVisitFact, array{id: int, opened: int}> $actorSources Proven connections for attempts in this reading */
+    public function __construct(private readonly ?WeakMap $actorSources = null)
+    {
+    }
 
     /**
      * Includes identity boundaries before the first opening and between connections.
@@ -71,7 +77,7 @@ final class AnalyticsVisitFactReader
         $rows = Database::sql(
             'SELECT a.`id`, a.`created_ts`, LOWER(HEX(a.`action_key`)) AS `action_key`,
                     n.`name` AS `action_name`, LOWER(HEX(a.`page_key`)) AS `page_key`, p.`page_name`,
-                    e.`actor_kind`, e.`user_id`, e.`subject_user_id`,
+                    e.`actor_kind`, e.`user_id`, e.`subject_user_id`, c.`id` AS `connection_id`, c.`opened_ts`,
                     ps.`id` IS NOT NULL AS `has_page_match`, c.`node_id` IS NOT NULL AS `is_connection_opening_proven`
              FROM `hilos_analytics_user_action` a
              JOIN `hilos_analytics_ws_connection` c ON c.`id` = a.`ws_connection_id`
@@ -202,7 +208,7 @@ final class AnalyticsVisitFactReader
             ? null
             : AnalyticsVisitParticipant::tryCreate($kind, $userId, $subjectUserId);
 
-        return AnalyticsVisitFact::action(
+        $fact = AnalyticsVisitFact::action(
             $browserSessionId,
             (int)$row['created_ts'],
             $row['action_key'],
@@ -214,5 +220,9 @@ final class AnalyticsVisitFactReader
             (bool)$row['has_page_match'],
             (bool)$row['is_connection_opening_proven'],
         );
+        if ($this->actorSources !== null && $participant !== null && $fact->isConnectionOpeningProven) {
+            $this->actorSources[$fact] = ['id' => (int)$row['connection_id'], 'opened' => (int)$row['opened_ts']];
+        }
+        return $fact;
     }
 }

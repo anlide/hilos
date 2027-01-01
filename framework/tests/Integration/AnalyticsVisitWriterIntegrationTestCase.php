@@ -4,7 +4,9 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Integration;
 
+use Closure;
 use Hilos\Cluster\ClusterContext;
+use Hilos\Cluster\NodeRole;
 use Hilos\Cluster\Placement\PlacementId;
 use Hilos\Constants\EnvConstants;
 use Hilos\Core\Agent\Config\AgentPlacement;
@@ -20,6 +22,7 @@ use Hilos\Core\Analytics\AnalyticsVisitsAgentDaemon;
 use Hilos\Core\Analytics\DTO\AnalyticsVisitsRestoreCheckedSignalData;
 use Hilos\Core\Browser\Context\BrowserContext;
 use Hilos\Core\Execution\ExecutionContext;
+use Hilos\Core\Execution\ExecutionFrame;
 use Hilos\Core\Feature\HilosFeature;
 use Hilos\Core\TruthSource\TruthSourceKeys;
 use Hilos\Core\TruthSource\TruthSourceOperations;
@@ -28,6 +31,10 @@ use Hilos\Database\Context\HilosDbContext;
 use Hilos\Database\Database;
 use Hilos\Database\DatabaseConnectionDefaults;
 use Hilos\Hilos;
+use Hilos\Runtime\State\Item\HilosClusterNode;
+use Hilos\TruthSource\RtTruthSourceRegistry;
+
+require_once __DIR__ . '/AnalyticsWsConnectionReaderIntegrationTest.php';
 
 /** Real commits and a second connection for observations inside a single publication step. */
 abstract class AnalyticsVisitWriterIntegrationTestCase extends AnalyticsSchemaIntegrationTestCase
@@ -125,6 +132,31 @@ abstract class AnalyticsVisitWriterIntegrationTestCase extends AnalyticsSchemaIn
         } while ($step === AnalyticsVisitStep::More || $step === AnalyticsVisitStep::Published);
         self::assertSame(AnalyticsVisitStep::Finished, $step);
         self::assertSame((int)$publish, $switches);
+    }
+
+    /**
+     * @param Closure(): void $exercise Scenario starting with the registered tab on a reachable node
+     * @param string $key Accept key of the live tab
+     */
+    protected static function withLiveTab(Closure $exercise, string $key = 'tab'): void
+    {
+        $previous = Hilos::$rt;
+        RtTruthSourceRegistry::register(WsConnectionReaderTestRtContext::connections, TruthSourceKeys::all(), self::WRITER);
+        RtTruthSourceRegistry::registerDaemon(HilosClusterNode::RT_COLLECTION);
+        try {
+            Hilos::$rt = new WsConnectionReaderTestRtContext();
+            Hilos::$rt->configure();
+            Hilos::$rt->mountFeatureRuntime([]);
+            ExecutionContext::run(new ExecutionFrame(), static fn () => Hilos::$rt->hilosClusterNodes->actions->publish(
+                'west', 'West', NodeRole::Master->value, [], null, true, 1.0,
+            ));
+            Hilos::$rt->connectionsRegistry()->actions->register($key, null);
+            $exercise();
+        } finally {
+            Hilos::$rt = $previous;
+            RtTruthSourceRegistry::unregisterDaemon(HilosClusterNode::RT_COLLECTION);
+            RtTruthSourceRegistry::unregisterAgent(self::WRITER);
+        }
     }
 }
 

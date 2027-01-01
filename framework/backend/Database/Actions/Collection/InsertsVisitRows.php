@@ -9,12 +9,30 @@ use Hilos\Core\Exception\ValidationException;
 use Hilos\Core\TruthSource\TruthSourceOperation;
 use Hilos\Database\Database;
 use Hilos\Database\Object\Item\Object_;
+use Hilos\Database\View\Item\DbItem;
 use Hilos\HilosException;
 
 /** Bounded inserts for the uncached visit tables in the publisher's group transaction. */
 trait InsertsVisitRows
 {
     private const int INSERT_ROWS = 500;
+
+    /**
+     * Preserve even the nullable fields of old records, events and anchors. The caller rebinds the parent.
+     *
+     * @param DbItem $source Published row from this collection
+     * @return Object_ Unsaved draft without the old primary key
+     * @throws HilosException When the draft or its scalar fields cannot be bound
+     */
+    private function copyVisitRow(DbItem $source): Object_
+    {
+        $class = $this->objectCollection::OBJECT_CLASS;
+        $draft = $class::create();
+        foreach ($source->toArray(withId: false) as $field => $value) {
+            $draft->$field = $value;
+        }
+        return $draft;
+    }
 
     /**
      * @param Generator<int, Object_> $drafts Fresh rows of this collection

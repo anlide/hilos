@@ -9,6 +9,7 @@ use Hilos\Database\Entity\Item\AnalyticsVisitEvent;
 use Hilos\Database\Entity\Item\AnalyticsVisitHead;
 use Hilos\Database\Entity\Item\AnalyticsVisitHold;
 use Hilos\Database\Entity\Item\AnalyticsVisitRecord;
+use Hilos\Database\Entity\Item\AnalyticsVisitSlice;
 use Hilos\Database\Entity\Item\AnalyticsVisitSnapshot;
 use Hilos\Database\Entity\Item\AnalyticsVisitUserTrace;
 use Hilos\Database\Entity\Item\Entity;
@@ -25,6 +26,7 @@ final class AnalyticsTables
         AnalyticsVisitAnchor::_table => AnalyticsVisitAnchor::class,
         AnalyticsVisitHold::_table => AnalyticsVisitHold::class,
         AnalyticsVisitUserTrace::_table => AnalyticsVisitUserTrace::class,
+        AnalyticsVisitSlice::_table => AnalyticsVisitSlice::class,
     ];
 
     /** @return list<string> Tables in the aggregate stub's creation order */

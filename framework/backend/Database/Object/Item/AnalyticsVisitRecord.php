@@ -33,7 +33,7 @@ class AnalyticsVisitRecord extends Object_
     public const string ENTITY_CLASS = EntityAnalyticsVisitRecord::class;
     public const string OBJECT_COLLECTION_CLASS = ObjectAnalyticsVisitRecords::class;
     public const string UNKNOWN_PARTICIPANT = 'unknown';
-    public const string END_LIVE = 'live';
+    public const string END_LIVE = AnalyticsVisitEnd::LIVE_KIND;
     public const string END_UNCERTAIN = 'uncertain';
 
     public const string id = 'id';

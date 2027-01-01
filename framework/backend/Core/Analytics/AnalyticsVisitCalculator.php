@@ -6,10 +6,16 @@ namespace Hilos\Core\Analytics;
 
 use Generator;
 use Hilos\Core\Exception\InvalidArgumentException;
+use WeakMap;
 
 /** Calculates visits, activity membership and source event order for one browser session. */
 final class AnalyticsVisitCalculator
 {
+    /** @param ?WeakMap<AnalyticsVisitFact, array{id: int, opened: int}> $actorSources Proven connections read alongside the visit facts */
+    public function __construct(private readonly ?WeakMap $actorSources = null)
+    {
+    }
+
     /**
      * Uses one complete, consistent snapshot after browser session tokens have been resolved.
      *
@@ -31,6 +37,8 @@ final class AnalyticsVisitCalculator
         $identity = new AnalyticsVisitIdentity($byMoment);
         $groups = $this->groups($byMoment);
         $drafts = [];
+        $projectors = [];
+        $disputePrefixes = [];
         $transitions = [];
         foreach ($presence as $span) {
             $relation = $span->boundary;
@@ -48,15 +56,19 @@ final class AnalyticsVisitCalculator
                     $groups,
                     $identity,
                     $identity->confirmedAtOpening($previous),
-                    $adjacentParticipant ?? $identity->participant,
+                    $identity->participant,
+                    $adjacentParticipant,
                     $unassigned,
                     $transitions,
                 );
                 $nextSegment = 0;
                 $active = [];
+                $nextLoss = 0;
+                $activeLosses = [];
                 foreach ($parts as $draft) {
                     $this->attachSegments($part, $draft, $nextSegment, $active);
-                    $this->append($drafts, $draft, $relation, $ambiguousGap);
+                    $this->dateLoss($part, $draft, $nextLoss, $activeLosses);
+                    $this->append($drafts, $projectors, $disputePrefixes, $draft, $relation, $ambiguousGap);
                     $relation = AnalyticsPresenceBoundary::SEPARATE;
                     $ambiguousGap = false;
                 }
@@ -67,15 +79,24 @@ final class AnalyticsVisitCalculator
 
         $events = $this->orderEvents($drafts, $transitions);
         $visits = [];
+        $slices = [];
+        $returns = [];
+        $sequence = count($drafts);
         foreach ($drafts as $index => $draft) {
-            $visits[] = $this->assemble($draft, $identity->ends[$draft->identityInterval] ?? null, $events[$index] ?? []);
+            $visit = $this->assemble($draft, $identity->ends[$draft->identityInterval] ?? null, $events[$index] ?? []);
+            $visits[] = $visit;
+            array_push($slices, ...$projectors[$index]->finish($visit));
+            array_push($returns, ...$projectors[$index]->earlierReturns($sequence));
         }
+        array_push($slices, ...$returns);
 
         return new AnalyticsVisitTimeline(
             $presence->browserSessionId,
             $presence->coveredThroughTs,
             $presence->incomplete,
             $this->orderUnassigned($unassigned),
+            $slices,
+            $disputePrefixes,
             ...$visits,
         );
     }
@@ -180,7 +201,8 @@ final class AnalyticsVisitCalculator
      * @param Generator<int, list<AnalyticsVisitFact>> $groups Cursor over the moment groups
      * @param AnalyticsVisitIdentity $identity Identity context to carry forward
      * @param ?AnalyticsVisitParticipant $confirmed Context established by a boundary for this part
-     * @param ?AnalyticsVisitParticipant $carried Earlier context available as a fallback
+     * @param ?AnalyticsVisitParticipant $carried Earlier boundary context available as a fallback
+     * @param ?AnalyticsVisitParticipant $inherited Proven participant of the adjacent compatible part
      * @param list<AnalyticsVisitUnassignedFact> $unassigned Source facts outside visit events
      * @param array<int, true> $transitions Source moments with confirmed cuts
      * @return Generator<int, AnalyticsVisitDraft> Cuts within the part
@@ -192,10 +214,13 @@ final class AnalyticsVisitCalculator
         AnalyticsVisitIdentity $identity,
         ?AnalyticsVisitParticipant $confirmed,
         ?AnalyticsVisitParticipant $carried,
+        ?AnalyticsVisitParticipant $inherited,
         array &$unassigned,
         array &$transitions,
     ): Generator {
-        $draft = new AnalyticsVisitDraft($part->startedTs, $identity->interval, $confirmed, $part->incomplete);
+        $carried = $inherited ?? $carried;
+        $draft = new AnalyticsVisitDraft($part->startedTs, $identity->interval, $confirmed, $part->incomplete, $carried);
+        $draft->confirmedReturnParticipant ??= $inherited;
         $hasCut = false;
         while ($groups->valid() && $groups->key() <= $part->lastPresentTs) {
             $ts = $groups->key();
@@ -205,7 +230,7 @@ final class AnalyticsVisitCalculator
             $boundaries = $identity->boundaries($facts);
             $activity = $this->activity($facts, true, $unassigned);
             if ($boundaries === []) {
-                $this->recordActivity($activity, $draft, $confirmed, $unassigned);
+                $this->recordActivity($activity, $draft, $confirmed, $unassigned, $part->earlierBounds);
                 continue;
             }
 
@@ -226,29 +251,30 @@ final class AnalyticsVisitCalculator
                 foreach ($activity as $fact) {
                     $this->retainAmbiguous($fact, $unassigned);
                 }
-                $draft->disputeParticipant();
+                $draft->disputeParticipant($ts);
             }
             if ($change === null) {
                 $identity->forgetParticipant();
-                $confirmed = $carried = null;
+                $draft->confirmedReturnParticipant = $confirmed = $carried = null;
                 continue;
             }
             $identity->apply($change, $ts);
             $confirmed = $change->after;
             $carried = null;
             if (!$change->changesParticipant) {
-                if (!$draft->participantUndecided) {
-                    $draft->participant = $change->after;
-                }
+                $draft->confirmParticipant($change->after, $ts);
+                $draft->confirmedReturnParticipant = $change->after;
+                $draft->retainReturnSignIn($change->after, $ts, $part->earlierBounds);
                 array_push($draft->facts, ...$change->opening);
-                $this->recordActivity($activity, $draft, $change->after, $unassigned);
+                $this->recordActivity($activity, $draft, $change->after, $unassigned, $part->earlierBounds);
                 continue;
             }
 
             $arriving = new AnalyticsVisitDraft($ts, $identity->interval, $change->after, $part->incomplete);
             $guest = null;
             if (!$change->departureUndecided) {
-                $guest = $this->attributeTransition($activity, $change, $draft, $arriving, $unassigned);
+                $draft->confirmParticipant($change->before, $ts);
+                $guest = $this->attributeTransition($activity, $change, $draft, $arriving, $unassigned, $part);
                 $this->settleActions($draft, $unassigned);
                 array_push($draft->facts, ...$change->closing);
             }
@@ -320,19 +346,27 @@ final class AnalyticsVisitCalculator
 
     /**
      * @param list<AnalyticsVisitFact> $activity Activity in a continuous part without a transition at this moment
+     * @param AnalyticsVisitDraft $draft Accumulated evidence in the current identity interval
+     * @param ?AnalyticsVisitParticipant $confirmed Context established by an identity boundary
      * @param list<AnalyticsVisitUnassignedFact> $unassigned Attempts with incompatible evidence
+     * @param list<AnalyticsPresenceInterval> $earlierBounds Physical history before the join
      */
     private function recordActivity(
         array $activity,
         AnalyticsVisitDraft $draft,
         ?AnalyticsVisitParticipant $confirmed,
         array &$unassigned,
+        array $earlierBounds,
     ): void {
         foreach ($activity as $fact) {
             if ($fact->participant === null) {
                 $draft->facts[] = $fact;
-            } elseif ($confirmed === null) {
-                $draft->observe($fact->participant, $fact->ts);
+                continue;
+            }
+            $source = $this->actorSources[$fact] ?? null;
+            $sourceOpening = $source['opened'] ?? null;
+            if ($confirmed === null) {
+                $draft->observe($fact->participant, $fact->ts, $sourceOpening);
                 if ($fact->actionKey !== null) {
                     $draft->pendingActions[] = $fact;
                 }
@@ -342,21 +376,25 @@ final class AnalyticsVisitCalculator
                 }
             } else {
                 $this->retainAmbiguous($fact, $unassigned);
-                $draft->disputeParticipant(localEvidenceTs: $fact->ts);
+                $draft->disputeParticipant($fact->ts, localEvidence: true, connectionOpenedTs: $sourceOpening);
             }
+            $draft->retainReturnParticipant($fact->participant, $fact->ts, $source, $earlierBounds);
         }
     }
 
     /**
-     * Establishes the context before a lone sign-in when exactly one independently proven actor fits that side.
+     * Supplies context for resolving a lone sign-in from actors other than the signing-in account.
+     * A separate return receives action evidence after the cut has decided its side.
      *
      * @param list<AnalyticsVisitFact> $activity Activity at the sign-in moment on proven connections
+     * @param AnalyticsVisitFact $signIn Boundary being resolved
+     * @param AnalyticsVisitDraft $draft Evidence for the departing side
      */
     private function observeBeforeSignIn(array $activity, AnalyticsVisitFact $signIn, AnalyticsVisitDraft $draft): void
     {
         foreach ($activity as $fact) {
             if ($fact->participant !== null && !$this->isSigningIn($fact->participant, $signIn)) {
-                $draft->observe($fact->participant, $fact->ts);
+                $draft->observe($fact->participant, $fact->ts, $this->actorSources[$fact]['opened'] ?? null);
             }
         }
     }
@@ -368,7 +406,11 @@ final class AnalyticsVisitCalculator
 
     /**
      * @param list<AnalyticsVisitFact> $activity Activity sharing a moment with a confirmed cut
+     * @param AnalyticsVisitIdentityChange $change Resolved participant boundary
+     * @param AnalyticsVisitDraft $departing Part before the cut
+     * @param AnalyticsVisitDraft $arriving Part starting at the cut
      * @param list<AnalyticsVisitUnassignedFact> $unassigned Activity without a unique side of the cut
+     * @param AnalyticsPresencePart $part Presence with source intervals and the history before the join
      * @return ?AnalyticsVisitDraft Guest visit proven between a sign-out and sign-in in this millisecond
      */
     private function attributeTransition(
@@ -377,12 +419,9 @@ final class AnalyticsVisitCalculator
         AnalyticsVisitDraft $departing,
         AnalyticsVisitDraft $arriving,
         array &$unassigned,
+        AnalyticsPresencePart $part,
     ): ?AnalyticsVisitDraft {
         $before = $change->before;
-        if (!$departing->participantUndecided) {
-            $departing->participant = $before;
-        }
-
         $between = null;
         $pageOwners = [];
         foreach ($activity as $fact) {
@@ -392,6 +431,10 @@ final class AnalyticsVisitCalculator
             $old = $before === null || $fact->participant == $before;
             $new = $fact->participant == $change->after;
             if ($old && !$new && $before !== null) {
+                $source = $this->actorSources[$fact] ?? null;
+                if ($source !== null && $source['opened'] < $fact->ts) {
+                    $departing->retainReturnParticipant($fact->participant, $fact->ts, $source, $part->earlierBounds);
+                }
                 if ($fact->actionKey !== null) {
                     $departing->facts[] = $fact;
                 }
@@ -504,13 +547,113 @@ final class AnalyticsVisitCalculator
     }
 
     /**
+     * Date losses and earlier physical ends on the cuts reached by their sources.
+     * Presence on a separate return can establish an identity cut before the join.
+     *
+     * @param AnalyticsPresencePart $part Continuous presence with dated source losses
+     * @param AnalyticsVisitDraft $draft One identity interval in this part
+     * @param int $next First loss still ahead
+     * @param array<int, array{source: AnalyticsPresenceSegment, opened: int, from: int, through: ?int}> $active Losses reaching this interval
+     */
+    private function dateLoss(AnalyticsPresencePart $part, AnalyticsVisitDraft $draft, int &$next, array &$active): void
+    {
+        while (isset($part->losses[$next]) && $part->losses[$next]['from'] <= $draft->lastPresentTs) {
+            $active[] = $part->losses[$next++];
+        }
+        foreach ($active as $index => $loss) {
+            ['source' => $source, 'opened' => $opened, 'through' => $through] = $loss;
+            if ($through !== null && $through < $draft->startedTs) {
+                unset($active[$index]);
+                continue;
+            }
+            // An opening at the cut belongs to the arriving side. A bound there cannot reach past the cut.
+            if (($opened === $draft->lastPresentTs && $draft->end === AnalyticsVisitEnd::IDENTITY_CHANGE)
+                || ($through === $draft->startedTs && $source->startedTs < $through && $through < $draft->lastPresentTs)) {
+                continue;
+            }
+            $draft->losses[] = $loss;
+        }
+        $cut = $draft->lastPresentTs;
+        $opening = self::returnAt($part->earlierBounds, $draft->startedTs);
+        $closing = $draft->end === AnalyticsVisitEnd::IDENTITY_CHANGE ? self::returnAt($part->earlierBounds, $cut) : null;
+        if ($closing !== null && ($closing->returnTs <= $draft->startedTs || $closing->returnTs >= $cut)) {
+            $closing = null;
+        }
+        $closedReturnUntil = null;
+        foreach ($part->earlierBounds as $bounds) {
+            if ($closing !== null && $bounds->returnTs === $closing->returnTs) {
+                $closedReturnUntil = max($closedReturnUntil ?? $cut, $bounds->untilTs);
+                if ($bounds->fromTs < $cut) {
+                    $draft->earlierBounds[] = new AnalyticsPresenceInterval(
+                        $bounds->fromTs, min($cut, $bounds->untilTs), $bounds->lastPresentTs, $bounds->endedByTs,
+                        $bounds->closedTs, $bounds->returnTs, $bounds->undecided,
+                    );
+                }
+                continue;
+            }
+            if ($bounds->untilTs <= $draft->startedTs || $bounds->fromTs >= $cut) {
+                continue;
+            }
+            if ($bounds->returnTs !== null) {
+                if ($bounds->returnTs > $draft->startedTs) {
+                    $draft->earlierBounds[] = $bounds;
+                    continue;
+                }
+                if ($bounds->returnTs !== $opening?->returnTs || $bounds->lastPresentTs === null) {
+                    continue;
+                }
+                $bounds = new AnalyticsPresenceInterval(
+                    $bounds->fromTs, $bounds->untilTs, $bounds->lastPresentTs, $bounds->endedByTs, $bounds->closedTs,
+                );
+            }
+            // A cut in an unproven gap becomes effective only with the next proof.
+            if ($bounds->lastPresentTs < $draft->startedTs) {
+                if ($opening === null) {
+                    $draft->arrivalTs = $bounds->untilTs;
+                }
+                continue;
+            }
+            if ($draft->lastPresentTs < $bounds->untilTs && $draft->end === AnalyticsVisitEnd::IDENTITY_CHANGE) {
+                $draft->departureTs = $bounds->untilTs;
+                if ($bounds->closedTs === null) {
+                    $bounds = new AnalyticsPresenceInterval(
+                        $bounds->fromTs, $bounds->untilTs, $bounds->lastPresentTs,
+                        min($bounds->endedByTs ?? $draft->lastPresentTs, $draft->lastPresentTs), null,
+                    );
+                }
+            }
+            $draft->earlierBounds[] = $bounds;
+        }
+        if ($closedReturnUntil !== null) {
+            $draft->earlierBounds[] = new AnalyticsPresenceInterval(
+                $cut, $closedReturnUntil, $cut, $cut, $cut, $closing->returnTs, $closing->undecided,
+            );
+        }
+    }
+
+    /**
+     * @param list<AnalyticsPresenceInterval> $bounds Historical presence before a later join
+     * @param int $at Moment of an identity cut
+     * @return ?AnalyticsPresenceInterval Separate return that proves presence at the cut
+     */
+    private static function returnAt(array $bounds, int $at): ?AnalyticsPresenceInterval
+    {
+        return array_find($bounds, static fn (AnalyticsPresenceInterval $interval): bool => $interval->returnTs !== null
+            && ($interval->lastPresentTs === null || $interval->lastPresentTs === $at) && $interval->fromTs <= $at && $at < $interval->untilTs);
+    }
+
+    /**
      * @param list<AnalyticsVisitDraft> $drafts Visit parts in source time order
+     * @param list<AnalyticsVisitSliceProjector> $projectors Cutoff evidence in the same order, independent of public visit numbers
+     * @param array<int, int> $disputePrefixes Proven prefix by disputed suffix, both indexed by draft position
      * @param AnalyticsVisitDraft $draft Next proven part
      * @param ?AnalyticsPresenceBoundary $relation Null for a return inside the same presence span
      * @param bool $ambiguousGap Whether a boundary in the gap has unresolved identity context
      */
     private function append(
         array &$drafts,
+        array &$projectors,
+        array &$disputePrefixes,
         AnalyticsVisitDraft $draft,
         ?AnalyticsPresenceBoundary $relation,
         bool $ambiguousGap,
@@ -518,6 +661,7 @@ final class AnalyticsVisitCalculator
         $previous = $drafts[count($drafts) - 1] ?? null;
         if ($previous === null) {
             $drafts[] = $draft;
+            $projectors[] = new AnalyticsVisitSliceProjector(count($drafts), $draft);
             return;
         }
 
@@ -527,6 +671,7 @@ final class AnalyticsVisitCalculator
         $compatible = $sameInterval && !$differentParticipants;
         $disputedParticipant = $ambiguousGap || $previous->participantUndecided || $draft->participantUndecided;
         if ($relation === null && $compatible && !$disputedParticipant) {
+            $projectors[array_key_last($projectors)]->resume($previous, $draft);
             $previous->extend($draft);
             return;
         }
@@ -546,7 +691,24 @@ final class AnalyticsVisitCalculator
         if ($compatible) {
             $draft->rememberEarlierEnd($previous->possibleIntervalEnd());
         }
+        $disputeFromTs = null;
+        $disputeAfterSeparationTs = null;
+        if ($relation === null && $compatible && !$ambiguousGap && !$previous->participantUndecided
+            && $draft->localDisputeFromTs !== null && $draft->localDisputeFromTs > $draft->startedTs) {
+            if ($previous->participant === null || $draft->participantBeforeDispute == $previous->participant) {
+                $disputeFromTs = $draft->localDisputeFromTs;
+                $disputePrefixes[count($drafts)] = count($drafts) - 1;
+                $projectors[array_key_last($projectors)]->resume($previous, $draft, $disputeFromTs);
+            } elseif ($draft->participantBeforeDispute !== null) {
+                $disputeAfterSeparationTs = $draft->localDisputeFromTs;
+            }
+        }
+        // A different local actor can settle an otherwise undecided return after the opening.
+        $separateFromTs = $sameInterval && $differentParticipants && $relation === AnalyticsPresenceBoundary::UNDECIDED
+            ? array_key_last($draft->participantChanges)
+            : null;
         $drafts[] = $draft;
+        $projectors[] = new AnalyticsVisitSliceProjector(count($drafts), $draft, $separateFromTs, $disputeFromTs, $disputeAfterSeparationTs);
     }
 
     /**

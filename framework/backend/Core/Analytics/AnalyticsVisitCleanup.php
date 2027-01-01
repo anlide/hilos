@@ -77,6 +77,12 @@ final class AnalyticsVisitCleanup
                     return $count;
                 }
             }
+            foreach (Hilos::$db->analyticsVisitSlices->forSnapshot($version->id) as $slice) {
+                $slice->actions->delete();
+                if (++$count === self::ROWS_PER_STEP) {
+                    return $count;
+                }
+            }
             $version->actions->delete();
             if (++$count === self::ROWS_PER_STEP) {
                 break;

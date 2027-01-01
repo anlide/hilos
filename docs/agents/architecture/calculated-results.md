@@ -201,10 +201,12 @@ does not enlarge that exception or authorize arbitrary SQL from readers.
 ## Rebuilding Visit Totals
 
 [Browser Visits](analytics.md#browser-visits) defines the published input and
-visit numbers. [Visit Cube](analytics.md#visit-cube) specifies the counting
-rules and the work of two agents, one cube owner and one summary owner per
-cluster. [What a reader can use](analytics.md#what-a-reader-can-use) covers
-the ORM read path and availability during ordinary replacement.
+visit numbers. Its [interval reader](analytics.md#visit-storage) selects
+states by source time. Page readiness alone proves no continuous coverage.
+[Visit Cube](analytics.md#visit-cube) describes the planned calculations.
+[What a reader can use](analytics.md#what-a-reader-can-use) covers the ORM
+read path and availability during ordinary replacement. The reset rules
+below belong to HIL-2337.
 
 ### Which changes require a reset
 
@@ -234,7 +236,21 @@ registry of settings (not in the code yet — HIL-2868).
 | Only the hourly summary rule changes | Hourly summaries and their dependents | The cube and independent daily summaries (not in the code yet — HIL-2868) |
 | Restart or handover with unchanged conditions | Nothing | The recorded basis and current attempt (not in the code yet — HIL-2868) |
 | Personal zone, locale or journal byte limit changes | Nothing | The project calendar and shared results (not in the code yet — HIL-2868) |
-| More facts, a late correction or an advancing cutoff | Nothing | The recorded basis (not in the code yet — HIL-2868) |
+| New facts for an open period or an advancing cutoff | No basis reset | The recorded basis and closed periods (not in the code yet — HIL-2868) |
+| New input publication at the same cutoff | No basis reset | The recorded basis and closed periods (not in the code yet — HIL-2868) |
+
+For [ordinary processing](analytics.md#advancing-the-open-period), use
+the new publication's identity to find pending work even when its date
+matches the previous one (not in the code yet — HIL-2848).
+A change limited to the set of people can wake the cube agent for this
+check (not in the code yet — HIL-2853). If the visit slices, confirmed
+coverage and accepted input are unchanged, that publication triggers
+neither cube recalculation (not in the code yet — HIL-2848) nor daily
+recalculation (not in the code yet — HIL-2850).
+Advance only open hours and close each once at its own right edge
+(not in the code yet — HIL-2848).
+Apply the same rule to days, keeping the whole summary tied to one ready
+cube publication (not in the code yet — HIL-2850).
 
 ### When a reset takes effect
 
@@ -279,20 +295,24 @@ superseded work (not in the code yet — HIL-2869).
    tick or repeating an external effect whose outcome is unknown
    (not in the code yet — HIL-2872).
 2. Reuse the cube if still valid (not in the code yet — HIL-2870).
-   Otherwise the cube agent first rebuilds it in bounded portions from
-   available published visits, without reconstructing visits from events
-   or changing their numbers (not in the code yet — HIL-2870).
+   Otherwise the cube agent rebuilds it in bounded portions from eligible
+   [published states](analytics.md#visit-storage) at each period's right
+   edge on the requested basis, without reconstructing visits from raw
+   events or changing their numbers (not in the code yet — HIL-2870).
+   Limit the rebuild to available [confirmed input](analytics.md#coverage-and-lag)
+   and preserve any gaps due to loss (not in the code yet — HIL-2870).
    The summary agent rebuilds affected totals in portions from one ready
    cube publication (not in the code yet — HIL-2870).
-   Keep collection, backfill and late corrections running throughout
+   Keep collection, backfill and ordinary publication running throughout
    (not in the code yet — HIL-2870).
 3. On another reset, discard superseded work (not in the code yet — HIL-2870).
    [After failure](../signals/work-in-portions.md#after-a-failure), use
    committed records of completed work to find what remains, discard any
    unfinished whole unseen and rebuild it from the start without a saved
    cursor (not in the code yet — HIL-2870).
-   Match a clean calculation on the same input and boundaries
-   (not in the code yet — HIL-2870).
+   Match a clean calculation on the same basis with equivalent source
+   evidence through each period's own edge, regardless of the rebuild
+   time (not in the code yet — HIL-2870).
 
 Leave raw data, published visits, archives and independent exports intact
 on reset (not in the code yet — HIL-2870).
@@ -335,24 +355,42 @@ Changing the project zone regroups that same visit without altering it
 Between reset and publication of the rebuilt daily summary there is no
 daily count or data date (not in the code yet — HIL-2871).
 
-**Ordinary correction.** Use [Corrections at one cutoff](analytics.md#corrections-at-one-cutoff)
-on 15 January 2026 UTC, covered from midnight through 10:15Z. Read the
-triple as the 09:00 hour, the 10:00 hour through cutoff and the day through
-cutoff.
+**Ordinary progress across midnight.** Compare the two independent
+[visit histories](analytics.md#late-proof-and-new-activity) in UTC.
+Yesterday ends at `R = 23:59:59.999Z`.
 
-At the split, #42 touches 10:00 and counts in that hour alongside #43
-(not in the code yet — HIL-2843).
-For #41 → (#42 and #43) → #44, replace the whole triple at each summary
-publication, **1/1/1 → 1/2/2 → 1/1/1** (not in the code yet — HIL-2850).
-Until the summary agent commits the split, even if its work fails and
-collection reaches 10:20Z, return only **1/1/1 as of 10:15Z** with the
-new work's state separately (not in the code yet — HIL-2851).
-On success return **1/2/2 as of 10:15Z** without mixing publications
-(not in the code yet — HIL-2851).
+- **23:59 attempt, 00:05 proof.** Matching the proof dates the guest
+  evidence to the accepted attempt at 23:59. Wait for every required
+  node, the match and its incorporation in published visits before
+  confirming input through `R` (not in the code yet — HIL-2845).
+  Close the last hour with one guest (not in the code yet — HIL-2848).
+  Count that visit once as a guest yesterday (not in the code yet — HIL-2850).
+- **23:59 opening, 00:01 first action.** The new action establishes a
+  guest only from 00:01. With proven presence and no outstanding input,
+  keep the closed hour at one `unknown` visit (not in the code yet — HIL-2848).
+  Keep yesterday's group unchanged and count one guest carried into
+  today through 00:01 (not in the code yet — HIL-2850).
 
-**Selective reset.** With the split published, changing only the daily
-rule leaves the 10:00 hour at **2 as of 10:15Z** (not in the code yet — HIL-2868).
-Withhold the day until its replacement is ready (not in the code yet — HIL-2871).
+A late first build selects each period's own states through `R`, so it
+must give the same answer on equivalent confirmed input and the same
+basis (not in the code yet — HIL-2847).
+An explicit rebuild under those conditions must agree even if the
+ordinary list now shows a guest for the entire visit
+(not in the code yet — HIL-2870).
+
+**Same cutoff, new publication.** Until ordinary replacement commits,
+even if it fails, keep the last valid answer with its own date and show
+the new work's state separately (not in the code yet — HIL-2851).
+On success read the count, breakdown and date together from the new
+publication (not in the code yet — HIL-2851).
+
+**Selective reset.** Assume two separate guest visits on 15 January 2026
+UTC, 10:02–10:04 and 10:08–10:10, with full coverage from midnight and
+whole hourly and daily summaries through 10:15Z. Changing only the daily
+rule leaves the cube and the 10:00 hour valid at **2 as of 10:15Z**
+(not in the code yet — HIL-2868).
+After the reset commits, withhold the daily count and date until the new
+whole daily summary is ready (not in the code yet — HIL-2871).
 
 **Return to UTC.** In UTC₁ → Europe/Warsaw₂ → UTC₃, a late completion
 from attempt 1 can neither write a portion nor declare readiness for
@@ -378,9 +416,10 @@ files in this research:
 
 ```dotenv
 # !!! WARNING: CHANGING THE PROJECT TIME ZONE CAN LOSE ANALYTICS HISTORY !!!
-# PLANNED OLAP RESET: history without retained raw data cannot be rebuilt.
+# PLANNED OLAP RESET: rebuilding history requires evidence for the new periods.
 # All current OLAP cubes and dependent results will be unavailable until rebuilt.
-# Archived raw data must be available to the normal rebuild pipeline.
+# Visit totals require published visit states and confirmed input coverage at the new edges.
+# Results that require raw data can rebuild only where that data is available.
 # Calendar boundaries, cron, backup retention selection and server text can change.
 # Set the same zone on EVERY cluster node and RESTART ALL nodes.
 # Full consequences: docs/agents/architecture/time-zones.md
@@ -394,9 +433,14 @@ directly to this section for the full consequences:
 
 1. All current OLAP cubes and dependent current results are reset and unavailable
    until rebuilt. Readiness and progress from the previous attempt do not count.
-2. History without retained raw data cannot be rebuilt. An archived source is
-   usable only as the ordinary archive model makes it available; reset does not
-   itself restore that source or delete independent export files.
+2. After an accepted reset under HIL-2337, visit totals follow
+   [Rebuilding Visit Totals](#rebuilding-visit-totals). Rebuild only where
+   published visit evidence and confirmed input coverage support the required
+   new period edges. This can include history with no retained raw archive.
+   Preserve gaps due to loss (not in the code yet — HIL-2870).
+   Other results that require raw input can rebuild only where that input is
+   available through the normal archive model. Reset leaves archives and
+   independent export files intact (not in the code yet — HIL-2870).
 3. Project calendar boundaries change, so a day, week or hour can group the same
    absolute moments differently.
 4. Cron uses the new project zone after restart, with its existing DST rules.

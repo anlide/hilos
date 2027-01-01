@@ -171,7 +171,7 @@ final class PiiRegistryCoverageTest extends IntegrationTestCase
             $tables = [
                 'hilos_analytics_visit_head', 'hilos_analytics_visit_snapshot', 'hilos_analytics_visit_record',
                 'hilos_analytics_visit_event', 'hilos_analytics_visit_anchor', 'hilos_analytics_visit_hold',
-                'hilos_analytics_visit_user_trace',
+                'hilos_analytics_visit_user_trace', 'hilos_analytics_visit_slice',
             ];
             $mountedTables = array_map(static fn (string $entity): string => $entity::_table, $mounted);
             foreach ($tables as $table) {
@@ -468,9 +468,30 @@ final class PiiRegistryCoverageTest extends IntegrationTestCase
             VisitPublicationFixture::stageUserTraces($record->snapshotId, 27);
             $trace = Database::sql('SELECT id, snapshot_id, user_id FROM hilos_analytics_visit_user_trace')->row();
             self::assertSame([$record->snapshotId, 27], [(int)$trace['snapshot_id'], (int)$trace['user_id']]);
+            $slices = iterator_to_array(Hilos::$db->analyticsVisitSlices->forSnapshot($record->snapshotId), false);
+            self::assertGreaterThan(1, count($slices));
+            self::assertSame(count($slices), $before->snapshots[1]->cubeSliceCount);
             $head = Hilos::$db->analyticsVisitHeads[1];
             self::assertSame($record->visitNo + 1, $head->nextVisitNo);
-            self::assertNotNull(Hilos::$db->analyticsVisitSnapshots->publishedMarker($head));
+            $marker = Hilos::$db->analyticsVisitSnapshots->publishedMarker($head);
+            self::assertNotNull($marker);
+            self::assertSame(0, $marker->cubeSliceCount);
+            $reader = new AnalyticsVisitPublicationReader();
+            $cutoff = $moment + 100;
+            $open = [$record->snapshotId, 1, $moment, $moment, $cutoff, 'signed_in', 'open', null, null, null, false];
+            $closed = [$record->snapshotId, 1, $moment, $cutoff, null, 'signed_in', 'closed', $cutoff, null, null, false];
+            foreach ([[null, [$closed]], [$moment, [$open, $closed]]] as [$from, $expected]) {
+                $page = $reader->readSlices($before->attempt, $before->publishedGeneration, $cutoff, fromTs: $from);
+                self::assertSame(['ready', $before->attempt, $before->publishedGeneration, $file->visitInputId, null, null], [
+                    $page->state, $page->attempt, $page->publishedGeneration, $page->throughInputId, $page->coveredThroughTs, $page->next,
+                ]);
+                self::assertSame($expected, array_map(
+                    static fn ($row): array => [$row->snapshotId, ...array_values((array)$row->slice)],
+                    $page->rows,
+                ));
+            }
+            $firstSlice = $reader->readSlices($before->attempt, $before->publishedGeneration, $cutoff, fromTs: $moment, limit: 1);
+            self::assertNotNull($firstSlice->next);
             $readHead = 'SELECT * FROM hilos_analytics_visit_head WHERE id = 1';
             $original = Database::sql($readHead)->row();
             $guard = 'SELECT kind FROM hilos_analytics_visit_input WHERE id = 1';
@@ -478,7 +499,7 @@ final class PiiRegistryCoverageTest extends IntegrationTestCase
             $tables = [
                 'hilos_analytics_visit_input', 'hilos_analytics_visit_snapshot', 'hilos_analytics_visit_record',
                 'hilos_analytics_visit_event', 'hilos_analytics_visit_anchor', 'hilos_analytics_visit_hold',
-                'hilos_analytics_visit_user_trace',
+                'hilos_analytics_visit_user_trace', 'hilos_analytics_visit_slice',
             ];
             $registry = PiiRegistry::collect();
             foreach ($tables as $table) {
@@ -495,9 +516,21 @@ final class PiiRegistryCoverageTest extends IntegrationTestCase
             }
             self::assertFalse(isset(Hilos::$db->analyticsVisitHolds[$holds[0]->id]));
             self::assertFalse(isset(Hilos::$db->analyticsVisitUserTraces[(int)$trace['id']]));
+            foreach ($slices as $slice) {
+                self::assertFalse(isset(Hilos::$db->analyticsVisitSlices[$slice->id]));
+            }
+            self::assertSame([], iterator_to_array(Hilos::$db->analyticsVisitSlices->forSnapshot($record->snapshotId)));
             self::assertSame($original, Database::sql($readHead)->row());
-            $missing = new AnalyticsVisitPublicationReader()->read();
+            self::assertNull(Hilos::$db->analyticsVisitSnapshots->publishedMarker(Hilos::$db->analyticsVisitHeads[1]));
+            $missing = $reader->read();
             self::assertSame(['unavailable', null, null], [$missing->state, $missing->records, $missing->visitCount]);
+            foreach ([[null, null], [$moment, null], [$moment, $firstSlice->next]] as [$from, $after]) {
+                $page = $reader->readSlices($before->attempt, $before->publishedGeneration, $cutoff, fromTs: $from, after: $after);
+                self::assertSame(['unavailable', null, null, null, null, null, []], [
+                    $page->state, $page->attempt, $page->publishedGeneration, $page->throughInputId, $page->coveredThroughTs, $page->next,
+                    $page->rows,
+                ]);
+            }
             JournalTriggerInstaller::apply();
             $rebuilt = VisitPublicationFixture::publish(2);
             self::assertSame('guard', Database::sql($guard)->field('kind'));

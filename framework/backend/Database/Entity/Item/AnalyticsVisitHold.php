@@ -10,7 +10,8 @@ use Hilos\Database\Entity\Collection\AnalyticsVisitHolds as EntityAnalyticsVisit
 use Hilos\Database\PhpType;
 
 /**
- * One witness for a retained visit number. Reserved for the publisher when a session is undecided.
+ * One stored witness for a retained visit number. A visible hold makes the card and events unavailable
+ * when that number has no visible visit record.
  *
  * @method static EntityAnalyticsVisitHolds get(array|string $filters = [], array|string $filtersParam = [], array|string $orderBy = [])
  * @method static EntityAnalyticsVisitHolds getAll()

@@ -17,6 +17,8 @@ class AnalyticsVisitSnapshotActions extends DbActions
     use DeletesVisitRow;
 
     /**
+     * Closing or reopening a version preserves its original slice count.
+     *
      * @param ?int $generation First generation excluding this row, null to undo an interrupted closure
      * @throws HilosException When the grant or save fails
      */

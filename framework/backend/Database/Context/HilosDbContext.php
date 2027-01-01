@@ -99,6 +99,9 @@ use Hilos\Database\Actions\Item\AnalyticsVisitHoldActions;
 use Hilos\Database\View\Collection\AnalyticsVisitUserTraces as DbCollectionAnalyticsVisitUserTraces;
 use Hilos\Database\Actions\Collection\AnalyticsVisitUserTracesActions;
 use Hilos\Database\Actions\Item\AnalyticsVisitUserTraceActions;
+use Hilos\Database\View\Collection\AnalyticsVisitSlices as DbCollectionAnalyticsVisitSlices;
+use Hilos\Database\Actions\Collection\AnalyticsVisitSlicesActions;
+use Hilos\Database\Actions\Item\AnalyticsVisitSliceActions;
 use Hilos\Database\View\Collection\StatusIncidents as DbCollectionStatusIncidents;
 use Hilos\Database\View\Collection\StatusIncidentUpdates as DbCollectionStatusIncidentUpdates;
 use Hilos\Database\View\Collection\StatusSubscribers as DbCollectionStatusSubscribers;
@@ -277,6 +280,7 @@ use Hilos\Database\Exception\InvalidMountedCollectionException;
  * @property-read DbCollectionAnalyticsVisitAnchors $analyticsVisitAnchors Mounted only for ANALYTICS
  * @property-read DbCollectionAnalyticsVisitHolds $analyticsVisitHolds Mounted only for ANALYTICS
  * @property-read DbCollectionAnalyticsVisitUserTraces $analyticsVisitUserTraces Mounted only for ANALYTICS
+ * @property-read DbCollectionAnalyticsVisitSlices $analyticsVisitSlices Mounted only for ANALYTICS
  * @property-read DbCollectionStatusIncidents $statusIncidents Status candidates and durable history, mounted only for STATUS
  * @property-read DbCollectionStatusIncidentUpdates $statusIncidentUpdates Immutable Status timeline, mounted only for STATUS
  * @property-read DbCollectionStatusSubscribers $statusSubscribers Independent Status email subscriptions, mounted only for STATUS
@@ -308,6 +312,7 @@ abstract class HilosDbContext extends DbContext
     public const string analyticsVisitAnchors = 'analyticsVisitAnchors';
     public const string analyticsVisitHolds = 'analyticsVisitHolds';
     public const string analyticsVisitUserTraces = 'analyticsVisitUserTraces';
+    public const string analyticsVisitSlices = 'analyticsVisitSlices';
     public const string statusIncidents = 'statusIncidents';
     public const string statusIncidentUpdates = 'statusIncidentUpdates';
     public const string statusSubscribers = 'statusSubscribers';
@@ -866,6 +871,13 @@ abstract class HilosDbContext extends DbContext
                 DbCollectionAnalyticsVisitUserTraces::class,
                 AnalyticsVisitUserTracesActions::class,
                 AnalyticsVisitUserTraceActions::class,
+            );
+            $this->mountFramework(
+                self::analyticsVisitSlices,
+                Objects::LAZY_STRATEGY_KEY,
+                DbCollectionAnalyticsVisitSlices::class,
+                AnalyticsVisitSlicesActions::class,
+                AnalyticsVisitSliceActions::class,
             );
         }
 

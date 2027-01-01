@@ -13,8 +13,9 @@ final readonly class AnalyticsVisitHistory
      * @param bool $undecided Whether disputed parts were omitted
      * @param bool $needsLiveness Whether a runtime change can affect this history
      * @param bool $hasProvisional Whether coverage can settle an end
-     * @param list<AnalyticsVisitPlan> $visits Definite visits in timeline order
+     * @param list<AnalyticsVisitPlan|AnalyticsVisitStoredPlan> $visits Recalculated visits or copies of a published history
      * @param array<string, AnalyticsVisitHoldPlan> $holds Internal evidence by complete witness key
+     * @param list<AnalyticsVisitSlice> $slices Cutoff states including parts omitted from the numbered plans
      * @param list<int> $userIds Distinct proven actor ids in ascending order for an undecided history, empty for a decided one
      */
     public function __construct(
@@ -25,7 +26,8 @@ final readonly class AnalyticsVisitHistory
         public bool $hasProvisional,
         public array $visits,
         public array $holds,
-        public array $userIds,
+        public array $slices = [],
+        public array $userIds = [],
     ) {
     }
 

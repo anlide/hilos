@@ -71,6 +71,78 @@ final class AnalyticsVisitPublicationReader
     }
 
     /**
+     * SCAFFOLD: HIL-2847 will consume these states after checking input coverage separately.
+     * Start again without a position after a change of publication, mode or bounds.
+     *
+     * @param int $attempt Expected calculation attempt
+     * @param int $publishedGeneration Expected published generation
+     * @param int $asOfTs Inclusive right edge in Unix milliseconds
+     * @param ?int $fromTs Inclusive left edge for an interval, null for the state at the right edge
+     * @param int $limit Page size from one through 500
+     * @param ?AnalyticsVisitSlicePosition $after Continuation returned for this selection
+     * @return AnalyticsVisitSlicePage Ready portion, waiting for first publication, unavailable selection or failed read
+     * @throws Throwable When a failure outside database access or publication validation escapes the snapshot
+     */
+    public function readSlices(
+        int $attempt,
+        int $publishedGeneration,
+        int $asOfTs,
+        ?int $fromTs = null,
+        int $limit = AnalyticsVisitSnapshots::PAGE_ROWS,
+        ?AnalyticsVisitSlicePosition $after = null,
+    ): AnalyticsVisitSlicePage {
+        if ($limit < 1 || $limit > AnalyticsVisitSnapshots::PAGE_ROWS || ($fromTs !== null && $fromTs > $asOfTs)
+            || ($after !== null && !$after->matches($attempt, $publishedGeneration, $asOfTs, $fromTs))) {
+            return new AnalyticsVisitSlicePage(AnalyticsVisitPublication::UNAVAILABLE);
+        }
+
+        try {
+            return $this->inSnapshot(
+                static function (AnalyticsVisitHead $head, AnalyticsVisitSnapshot $marker) use (
+                    $attempt, $publishedGeneration, $asOfTs, $fromTs, $limit, $after,
+                ): AnalyticsVisitSlicePage {
+                    if ($head->attempt !== $attempt || $marker->fromGeneration !== $publishedGeneration
+                        || $marker->cubeSliceCount !== 0 || AnalyticsVisitInput::hasPendingTransfer($marker->observedInputId, null)) {
+                        return new AnalyticsVisitSlicePage(AnalyticsVisitPublication::UNAVAILABLE);
+                    }
+
+                    $slices = Hilos::$db->analyticsVisitSlices;
+                    if (!$slices->hasCompleteVersions($publishedGeneration)) {
+                        return new AnalyticsVisitSlicePage(AnalyticsVisitPublication::UNAVAILABLE);
+                    }
+
+                    $rows = [];
+                    $next = null;
+                    $last = null;
+                    foreach ($slices->publishedPage($publishedGeneration, $asOfTs, $fromTs, $limit, $after) as $stored) {
+                        if (count($rows) === $limit) {
+                            $next = new AnalyticsVisitSlicePosition(
+                                $attempt, $publishedGeneration, $asOfTs, $fromTs, $last->validFromTs, $last->id,
+                            );
+                            break;
+                        }
+                        $rows[] = new AnalyticsVisitSliceRow($stored, $asOfTs);
+                        $last = $stored;
+                    }
+                    // A continuation was issued only after observing another matching row.
+                    if ($after !== null && $rows === []) {
+                        return new AnalyticsVisitSlicePage(AnalyticsVisitPublication::UNAVAILABLE);
+                    }
+
+                    return new AnalyticsVisitSlicePage(
+                        AnalyticsVisitPublication::READY, $head->attempt, $marker->fromGeneration,
+                        $marker->observedInputId, $head->coveredThroughTs, $next, ...$rows,
+                    );
+                },
+                static fn (?AnalyticsVisitHead $head): AnalyticsVisitSlicePage =>
+                    new AnalyticsVisitSlicePage(AnalyticsVisitPublication::withheld($head)->state),
+            );
+        } catch (DatabaseException | ValidationException) {
+            return new AnalyticsVisitSlicePage(AnalyticsVisitPublication::FAILED);
+        }
+    }
+
+    /**
      * @param int $visitNo Number to resolve independently of any period
      * @param Closure(int): ?array{browser: ?string} $readBrowser Session projection, null for a missing session
      * @return AnalyticsVisitDetail Publication state and any readable card

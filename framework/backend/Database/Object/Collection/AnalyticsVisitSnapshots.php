@@ -27,11 +27,12 @@ class AnalyticsVisitSnapshots extends Objects
     public const string COLLECTION_KEY = HilosDbContext::analyticsVisitSnapshots;
     public const bool CACHE_ROWS = false;
     public const int PAGE_ROWS = 500;
+    public const string VISIBLE_SESSION = '`browser_session_id` IS NOT NULL AND ' . self::VISIBLE;
     private const string VISIBLE = '`from_generation` <= ? AND (`until_generation` IS NULL OR `until_generation` > ?)';
 
     /**
      * @param int $generation Exact generation the head names
-     * @return ?ObjectAnalyticsVisitSnapshot Its marker, or null if absent
+     * @return ?ObjectAnalyticsVisitSnapshot Its marker with the stored nullable slice count, or null if absent
      * @throws HilosException When the read fails or the generation has duplicate markers
      */
     public function marker(int $generation): ?ObjectAnalyticsVisitSnapshot
@@ -180,15 +181,18 @@ class AnalyticsVisitSnapshots extends Objects
      * @param int $afterSessionId Last browser session of the preceding page, zero to start
      * @param bool $all Include all sessions on a full rebuild
      * @param bool $includeProvisional Revisit provisional ends when coverage advances
+     * @param bool $uncollectedOnly Select just disputed versions missing an actor count
      * @return Generator<int, ObjectAnalyticsVisitSnapshot> One page in session order, excluding the publication marker
      * @throws HilosException When the selection or binding fails
      */
-    public function rebuildPage(int $generation, int $afterSessionId, bool $all, bool $includeProvisional): Generator
-    {
+    public function rebuildPage(
+        int $generation, int $afterSessionId, bool $all, bool $includeProvisional, bool $uncollectedOnly = false,
+    ): Generator {
         $filter = '`browser_session_id` > ? AND ' . self::VISIBLE;
-        if (!$all) {
-            $recheck = $includeProvisional ? '`needs_liveness` OR `has_provisional`' : '`needs_liveness`';
-            $filter .= " AND ($recheck OR (`undecided` = 1 AND `user_trace_count` IS NULL))";
+        if ($uncollectedOnly) {
+            $filter .= ' AND `undecided` = 1 AND `user_trace_count` IS NULL';
+        } elseif (!$all) {
+            $filter .= $includeProvisional ? ' AND (`needs_liveness` OR `has_provisional`)' : ' AND `needs_liveness`';
         }
         $rows = static::entityClass()::get( // fresh-sql: a bounded generation scan cannot use unbounded column reads.
             $filter,

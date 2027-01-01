@@ -419,8 +419,8 @@ Keep stored IP addresses off the analytics screen
 
 - **Account deletion** removes the person's access log. Analytics retains
   the numeric user id, events and addresses. The erasure catalog classifies
-  visit snapshots, records, events, anchors, holds and user traces as
-  retained traces.
+  visit snapshots, records, events, anchors, holds, user traces and slices
+  as retained traces.
 - **[Personal export](data-export.md#building-and-restarting)** with analytics
   enabled selects `person_event` rows by the authenticated actor's `user_id`,
   including accounts merged into the requester even indirectly. A shared
@@ -453,13 +453,15 @@ Keep stored IP addresses off the analytics screen
   personal and are kept as they are. So are the node, the launch key and the
   moments of a connection: a restored connection still finds the end of its launch.
   Restore empties the visit input table, including its guard, and removes all
-  snapshots, records, events, anchors, holds and user traces. The first new [input mark](#visit-input-marks)
-  or the next publication check restores the guard. Restore keeps the visit
-  head, including the next visit number. The head alone cannot establish that
-  a generation survived. After the purge the reader returns `unavailable`
-  for a previously ready head without its marker. The next writer walks the
-  surviving sessions from the beginning and allocates from the retained
-  counter. A fresh marker makes the result readable again.
+  snapshots, records, events, anchors, holds, user traces and slices. The first
+  new [input mark](#visit-input-marks) or the next publication check restores
+  the guard. Restore keeps the visit head, including the next visit number.
+  After `PURGE` a previously ready head has no marker. Both ordinary visits
+  and [interval reads](#visit-storage) return `unavailable`, including a
+  continuation from before the purge. This supplies no evidence of an empty
+  period. The next writer walks the surviving sessions from the beginning
+  and allocates from the retained counter. Read the new publication under
+  the usual [marker and transfer checks](#reading-a-publication).
 
 When adding fields, [classify them](backup-anonymization.md#adding-a-table-or-a-column)
 and provide compatible anonymization in the same schema change.
@@ -1047,6 +1049,58 @@ snapshot.
 | `analyticsVisitAnchors` | One row per visit record and contributing connection, including connections with no event. Each new row stores the connection's first and last proven milliseconds within that visit. |
 | `analyticsVisitHolds` | One witness per row for a visit number and its participant in a snapshot. A witness is a connection interval or an action, view or boundary occurrence key. |
 | `analyticsVisitUserTraces` | One row per person in an undecided version, with the account number alone. The number outlives the account. |
+| `analyticsVisitSlices` | Intervals of validity keyed by session version, local visit sequence and start of validity. Each holds a participant group, time bounds, end kind and incomplete flag. |
+
+The slice migration leaves `cube_slice_count` null on existing versions and
+generation markers. A null count means the slices have not been prepared.
+On a prepared session version the count gives the number of stored intervals,
+including zero for an empty projection. A disputed part can have intervals
+even when it has no numbered visit. Ordinary visit reads accept both prepared
+and unprepared versions.
+
+A generation marker has no intervals of its own. A valid marker with a null
+count still serves ordinary visits and requires preparation even at the same
+input cutoff. The publisher sets the new marker's count to zero after checking
+the stored interval count of each visible session version, including inherited
+versions. An empty generation passes that check. A missing marker leaves no
+usable publication. A zero on the marker can coexist with null
+`coveredThroughTs`. Preparation alone cannot close a period.
+
+[AnalyticsVisitPublicationReader](../../../framework/backend/Core/Analytics/AnalyticsVisitPublicationReader.php)
+provides the internal `readSlices()` method. Set a limit of 1 to 500
+states per `AnalyticsVisitSlicePage`. Each page uses one fresh PRIMARY
+snapshot for the [publication checks](#reading-a-publication), the expected
+attempt and generation, pending transfers, stored counts and ordered rows.
+The marker must have count zero. Each visible session must have one version
+with a declared count matching all its intervals, even outside the requested
+window. A ready page carries the verified attempt, generation, `throughInputId`
+and nullable `coveredThroughTs`. Only `ready` with no rows establishes an
+empty selection. It cannot by itself prove [period coverage](#coverage-and-lag).
+A database or validation exception returns `failed`. A pending transfer or
+an unprepared version returns `unavailable`. With no usable marker the
+ordinary publication states apply.
+
+Use `fromTs = null` for the state at `asOfTs` (`R`). Supply `fromTs` for the
+stream over `[fromTs, R]`, including states already in effect at the left
+edge. Validity starts inclusively and ends exclusively. `AnalyticsVisitSliceRow`
+preserves the original opening and validity start. It returns null for a
+`validUntilTs` or `endedByTs` beyond `R`. A null validity end means the state
+applies through `R`. It says nothing about when presence ends.
+
+Within this publication, `(snapshotId, visitSeq)` identifies a contribution.
+Its states can have gaps. For example, after a [move](#reading-visit-inputs)
+a disputed part with start 80 ms can be absent at 95 ms and resume at
+100 ms. At 110 ms its start is still 80 ms. The stream over `[95, 110]`
+also shows the other session's state in effect at 95 ms. The resumed
+state alone proves neither presence of that part at the left edge nor
+a change of group across the gap.
+
+Pass `next` back as `after` to resume strictly after `(valid_from_ts, id)`.
+The position belongs to one attempt, generation, mode and pair of bounds.
+On a mismatch the reader returns `unavailable` without rows or a position.
+Discard the earlier pages and start again for the selected publication.
+The cube agent must check input coverage separately before using these
+pages for its first build (not in the code yet — HIL-2847).
 
 The evidence migration leaves both restore ids and both anchor bounds null
 on existing rows. New anchors keep the [clipped interval](#presence-in-one-browser-session)
@@ -1055,21 +1109,21 @@ a single instant.
 
 `user_trace_count` on a snapshot states how many people its user traces
 name. It has a meaning only for an undecided version of a browser session.
-Null means the people were never collected, zero that there are proven to
-be none. A decided version and the generation marker keep null and need no
-rows. The user trace migration leaves the count null on existing rows and
-the new table empty, without guessing who took part in an older version.
+Null means the people were never collected. Zero records an empty set from
+the completed selection of eligible stored facts. A decided version and
+the generation marker keep null and need no rows. The user trace migration
+leaves the count null on existing rows and the new table empty.
 Its rollback drops that table and then the column. A unique pair of version
 and person refuses a second row for the same person. The publisher stores
 the actors and their count with each new undecided version. A published
-set stays fixed until its version retires. The next [incremental pass](#reading-visit-inputs)
-selects an older undecided version with a null count even without new input.
-The publisher recalculates its group from current facts and publishes a
-replacement. The previous version keeps its null count.
+set stays fixed until its version retires. An [incremental pass](#reading-visit-inputs)
+can prepare a missing set without new input. The publisher verifies the
+replay against the published ordinary history before staging the actor ids.
+The previous version keeps its null count.
 
-Deleting a snapshot cascades to its holds, user traces and records and from
-each record to its events and anchors. The unique session and generation pair allows multiple
-null session ids. The publisher checks for an existing marker while it
+Deleting a snapshot cascades to its holds, user traces, slices and records
+and from each record to its events and anchors. The unique session and
+generation pair allows multiple null session ids. The publisher checks for an existing marker while it
 holds the head lock. A lookup refuses duplicate markers.
 
 Switching off analytics leaves installed tables in place. With backup enabled,
@@ -1212,10 +1266,11 @@ conditions holds.
 
 - A change in connection liveness can affect the history.
 - Time coverage advanced and the version has a provisional end.
-- The version is undecided and its `user_trace_count` is null. A count of
-  zero leaves the version subject only to the first two checks.
 
-The generation marker has no browser session and never enters the scan.
+After ordinary candidates, scan the accepted generation separately for
+undecided versions with a null `user_trace_count`. This condition requests
+actor preparation. Zero means the actor set was collected and was empty.
+The generation marker has no browser session and never enters either scan.
 Candidates can repeat across pages. A move links both sessions for one
 replacement. A merge chain contributes its former ids and one survivor.
 
@@ -1230,12 +1285,14 @@ visible at the published generation. This keeps the sides of an accepted
 move together while they still share a held number.
 
 In that same PRIMARY snapshot, exhaust `AnalyticsVisitFactReader::participantPairs()`
-for the group's surviving sessions. It reads distinct `(browser_session_id, user_id)`
-pairs in ascending order, at most 500 per page. Resume after the last pair,
-even when the next actor belongs to the same session.
+for the group's surviving sessions. Select actors from all currently stored
+eligible facts of each session, including facts outside its numbered visits.
+Read distinct `(browser_session_id, user_id)` pairs in ascending order, at
+most 500 per page. Resume after the last pair, even when the next actor
+belongs to the same session.
 
 - Take the actor from every `person_event`, including `page_open` events
-  outside the identity boundaries.
+  outside the numbered visits.
 - Follow each session's connections to `user_action` by `ws_connection_id`
   and then to `user_action_actor` by `action_key`. Take the actor for
   `account` and `takeover`. Guests and conflicts contribute no actor.
@@ -1319,14 +1376,83 @@ node or address.
   above by the proven end of the run (`endedByTs`), without treating either bound
   as the departure time or extending presence indefinitely.
 - Read `incomplete` before relying on a history. It is false only for a `Live` or
-  `Closed` connection whose opening is proven and whose moments agree. A close
-  before the last presence, or an end of the run before either, is a
-  contradiction: the exact moments stay and that end is not returned.
+  `Closed` connection whose opening is proven and whose moments agree.
+  The reader keeps the recorded close even when later presence contradicts
+  it. The calculator then excludes it from the final exact end. A contradicted
+  run bound moves from `endedByTs` to `recordedRunEndTs`.
 - Read again instead of keeping an answer: a fact loaded later refines it. The
   moment of a reading is never recorded as presence.
 - Include any other live tabs before testing the gap and use a result marked
   incomplete if every possible end gives the same answer. The span with the lost
   close and the whole timeline carry `incomplete`.
+- In visit intervals, a missing close on an overlapping tab takes effect
+  from its first proven overlap with another tab. A tab opened at 00:01 on
+  a continuing connection marks the visit incomplete from 00:01. If the
+  other tab opens later, the overlap starts on that later opening. A
+  contradiction in the source bounds takes effect at the source moment that
+  first contradicts the earlier bound. An established overlap loss keeps its
+  original date when a later close contradicts the run end. A separate
+  return carries its own overlap loss from that date. The leading
+  contribution receives the return's loss from the proof that joins them.
+  At a participant change, an opening at the same millisecond belongs to the
+  arriving participant, including the opening of the tab that proves overlap.
+- For a cutoff, use each open tab's applicable bounds. A recorded close
+  ends the whole contribution when it covers every other possible end.
+  A later proof on any of those tabs can invalidate that result from its
+  own source moment. A fact delivered late still has its original date.
+- An uncertain end carries the last proven presence. Show an upper bound
+  from its own moment. Keep the earlier bounds until the next applicable
+  change, including a point on another tab. A point contradicting an end
+  proves presence at that instant. An independent connection spanning
+  the gap can establish continuous presence there.
+- A participant change inside such a gap cannot by itself open a new
+  contribution. Keep the earlier end until evidence reaches the change.
+  An independently present return can establish the cut at its source
+  moment. Close the departing part of that return and start the arriving
+  contribution at the cut. For a return, apply the inclusive minute to the
+  bounds in force at the opening, including earlier ends that still matter.
+  Keep a separate or disputed return visible up to the proof joining it.
+  The numbered visits still use all available evidence.
+- When replacing a publication, a unique match covering the old anchors
+  can supply a dated lower bound that a newer maximum has displaced. Covered
+  clips and compatible states on both sides preserve each join date, its
+  supported interval and the exclusive edges of its matched returns together.
+  An unsupported later interval leaves the earlier joins in force. Beyond the
+  supported interval, fresh evidence supplies the end until the next confirmed
+  join. The clip of a closed return must reach its exact close. A stored loss
+  follows its covered contribution on its original date, including when the
+  same return has an earlier proven opening. A separate return keeps its first
+  applicable participant proof on the date of the fact. A compatible sign-in
+  continues the ordinary visit and can provide that proof. The historical clips
+  must prove presence on a single contribution at the sign-in's source moment,
+  and that contribution must be a separate or disputed return. The proven
+  opening and the last proven millisecond qualify. The group proof preserves
+  the dispute over the count. At an unchanged join of a uniquely linked
+  numbered visit, require agreement on both sides of the join and a unique
+  shared source for the disputed return. A matching opening point of the same
+  connection qualifies when the required physical evidence ends at that point.
+  With the same applicable intervals and end evidence, the newly proven group
+  replaces unknown from its source moment. Competing sources, competing returns
+  or incompatible states retain their separate history.
+  Compare the attempt's full participant with the context confirmed for that
+  return, including inherited context and earlier local proof. An incompatibility
+  disputes the return's group from the attempt's moment, even if the common
+  contribution was already disputed. The exact source connection and the
+  return's clip on the chosen side must both prove presence at that moment, including
+  their last proven millisecond. An attempt assigned to the departing side
+  must also come from a connection that opened before the cut. The
+  leading contribution can use a return's proof once the two have joined
+  and the fact applies.
+  A matched return with proven open presence can support a published
+  interval or fill a later gap. This includes an open undecided return with all
+  three end fields null. Its recorded opening is the proven return point.
+  Whether it starts a separate visit remains undecided up to the join. Keep a
+  competing historical return as a dispute when its clip falls short of its
+  proven close. A later source point applies from its own date. Without the
+  published history the connection row
+  supplies just its last point. When the interval count falls short, a surviving
+  dated lower bound can refine the fresh interval of a uniquely matched opening.
+  Keep unsupported historical ends as disputes.
 - If the choice of end changes the answer, leave the join or split undecided: the
   boundary before the later span is `AnalyticsPresenceBoundary::UNDECIDED`. Weigh
   the same possible end at the following gaps too, even past a later span that
@@ -1486,6 +1612,11 @@ of owner or a liveness change without a new file. A unique match restores
 the number. A proven split or merge retires the replaced numbers, including
 held ones. The builder counts the fresh numbers needed across the group.
 
+The ordinary history uses all available evidence. A later compatible action
+can identify the participant of the whole visit. Its [published states](#visit-storage)
+date that proof to the action's acceptance. The local sequence belongs to
+one session version and does not replace the ordinary visit number.
+
 ### Publishing a generation
 
 Run `AnalyticsVisitPublisher::start()` with the installed right. It locks
@@ -1498,64 +1629,204 @@ comparison. Its marker no longer qualifies for the new attempt.
 For a usable publication, `publishedMarker()` requires the same attempt, a
 cutoff and a single visible marker starting at the published generation,
 with that cutoff and all flags clear. Without it, start from the beginning.
-An accepted zero starts an incremental walk. Capture the input cutoff
-outside the head lock. Supply time coverage explicitly, leaving it null
-without proof. Advancing coverage revisits provisional ends. Losing
-coverage requires a full walk because closed visits may become provisional.
+An accepted input cutoff of `0` permits an incremental walk. The marker's
+`cube_slice_count = 0` records that the generation's intervals are prepared.
+A legacy marker with a null count can still serve ordinary visit reads.
+Capture the input cutoff outside the head lock. Supply time coverage
+explicitly, leaving it null without proof. Advancing coverage revisits
+provisional ends. Losing coverage requires a full walk because closed visits
+may become provisional. A full walk caused by reduced coverage still uses a
+valid marker of the same attempt as its basis for stored interval evidence.
+The new pass takes time coverage from its explicit argument.
 
 Call `step()` again on `More` or `Published`. Start another pass on
 `Restart`. Stop on `Finished`. The cursor lives in this writer alone.
 
 1. Before calculating, remove versions newer than the published generation
-   and reopen versions closed by an abandoned build. Take up to 500 rows
-   per cleanup transaction, removing events and anchors before records
-   and then holds and user traces before snapshots. Each child goes through
-   its own removal action and counts against the same budget as its parent.
-   After an interruption select the remaining rows again. Leave the
+   before reopening versions closed by an abandoned build. Leave the
    generation and number counters advanced.
-2. Calculate one connected group outside the write transaction. Inside it,
-   check the previous version ids, reserve the required numbers from
-   `next_visit_no`, store the histories with their holds and user traces
-   and close the previous versions at the build generation. For each
-   undecided session, bind its actors to the new snapshot id and count
-   the stored rows for that id. A mismatch with the calculated count
-   rolls back the group. The collection actions insert up to 500 rows per
-   statement. A surviving session gets a version even with zero visits.
-   An absorbed session gets no replacement or redirect. The new versions
-   identify a group already processed on an earlier page.
-3. Exhaust the candidate pages, including empty launch pages. Check the
-   number of staged histories before taking the final locks. With the head
-   locked, recheck the marker used for an incremental pass. Losing it
-   requires a restart from the beginning with a new generation. Take
+2. Calculate one connected group outside the write transaction. In one
+   PRIMARY transaction [lock the head](#visit-writer-handover), check the
+   building phase, published generation and previous version ids, including
+   those of absorbed sessions, and reserve numbers from `next_visit_no`.
+   Store each surviving session's version with its calculated interval count,
+   even for a history with no visits. An undecided version also records the
+   count of distinct proven actors read alongside the visit facts in one
+   PRIMARY snapshot. Use the returned version id for its user traces, holds,
+   records and intervals. Store events and anchors under their records.
+   The batch inserts take up to 500 rows per statement. Insert intervals
+   individually. Verify the participant and interval counts independently
+   in the same transaction. A mismatch rolls back the group. Close predecessors
+   at the build generation only after the group checks pass. An absorbed
+   session gets no replacement or redirect. A staged survivor identifies
+   a group already processed on an earlier page.
+3. Exhaust the ordinary candidate pages, including empty launch pages. A
+   newly staged survivor takes precedence over preparation. For a remaining
+   uncollected actor set, read the comparison version and the connected
+   group's visit facts and [actor pairs](#reading-visit-inputs) in one PRIMARY
+   snapshot. Compare the candidate's published flags, records and visit
+   numbers, ordered events, connection anchors and held witnesses with the
+   replay. Even a matching empty ordinary history can have actors. A
+   successfully exhausted actor selection with no pairs for that session
+   supplies the checked zero. When the ordinary evidence agrees, stage the
+   selected actors and their count with a copy of the candidate's ordinary
+   evidence, original numbers and observation. Keep its existing intervals
+   when their count agrees.
+
+   For a legacy marker, walk the remaining visible versions in the build
+   generation. `AnalyticsVisitBuild::prepare()` derives missing intervals
+   from the published records, ordered events, connection anchors and held
+   witnesses without rereading raw facts. Copy an undecided version's
+   collected actor ids from the same publication and check their count.
+   When both counts are missing, the actor selection above still supplies
+   only the set for people searches. Use the same published evidence for
+   intervals. A final participant on the record cannot date the first proof.
+   Keep the group `unknown` until a qualifying event and flag missing
+   evidence if a known participant has no such event. When proof comes
+   later, the earlier open state keeps its presence evidence and flag.
+   A page view can prove presence at an instant but cannot identify the
+   participant.
+   For each held number, merge touching or overlapping connection witnesses
+   and keep one local sequence across the resulting parts. Each part uses
+   its own proven opening. Its disputed presence
+   runs up to the last proven moment. From that moment the gap carries the lower
+   bound and continues up to the next proven opening, or remains open-ended.
+   A point within a merged interval adds no state. An isolated point supplies
+   a lower bound at its own moment. Both `ended_ts` and `ended_by_ts` remain null
+   for these reconstructed states. They establish no distinct contribution.
+   A group already replaced by ordinary input keeps its newly calculated
+   version. Read its prior interval evidence with the ordinary group in the
+   same PRIMARY snapshot. Reconstruct the prior projection from published
+   records, events, anchors and holds when its declared count is missing or
+   disagrees with the stored rows. For a count mismatch, retain surviving
+   dated observations with their bounds. Restore a surviving participant
+   group to a uniquely matched ordinary history whose reconstructed
+   interval supports the full validity and end bounds of that row. Keep
+   a group without that support as a dispute. A reconstructed hold can
+   fill gaps in an observation with matching states when the match is
+   unique on both sides. Check each surviving row of a count mismatch
+   before interpreting it. With a matching count, locate candidates by their
+   ordinary openings. For competing candidates, check their opening witnesses
+   and tails before selecting a sequence, and check the rows used to join a
+   prefix. For a single candidate, determine which prior evidence is needed
+   after the fresh calculation. Check the prior states and bounds used to
+   carry proof, overlay a fresh interval, decide what can be discarded or
+   retain a residual state. When those decisions use the link to the prior
+   numbered visit, also check the opening witness that established the link,
+   even if its own state is superseded. Independent recalculation can replace
+   old states whose evidence and opening link are unused. Require positive
+   validity and ordered, non-overlapping rows when using prior evidence. Gaps
+   and a finite last interval can survive a loss. An open state has
+   no end fields. A closed state requires an exact end and may have
+   zero duration. An uncertain state requires a last presence without
+   an exact end. An undecided state can carry known bounds or an exact
+   end consistent with those bounds. When retaining an observation as a
+   dispute, encode its checked exact end as equal lower and upper bounds
+   with a null exact end. Preserve the existing bounds if no exact end is
+   known. Contradictory evidence used by the calculation stops it before
+   staging the group. A positive declared count with no recoverable evidence
+   also stops the pass. A damaged count inherited without a replacement
+   still fails admission.
+   The full projection of a hold locates a candidate in both complete
+   and recovered versions. Confirm the link when its witness dates
+   select that same disputed history without a competing observation and
+   the candidate has one source. A surviving tail can still compete
+   after a prefix has been lost.
+   Compare the applicable clips of each shared connection and the source
+   time of an event shared by key. Each linked part replaces evidence within
+   its proven bounds. At a shared opening, an exact revised end can replace
+   the former exact end when one anchor supplied it, the new clip proves the
+   revision, and all old events fit within it. Keep surviving disputed states
+   with their validity and known end bounds in the known session or its final
+   merge survivor. Transfer dated participant proof within its applicable
+   clip. A surviving exact proof at the original time takes priority.
+   Otherwise the former anchors that could supply the proof must all
+   lead to one part with applicable overlap. An absent, shortened or
+   undated anchor can leave an alternative unresolved. Compare positive
+   clips up to their exclusive end. A point needs its own witness.
+   A page view can link an ordinary number. When proof has no established
+   recipient, keep the dated group as a dispute with its original
+   session or final merge survivor. This also applies to dated proof in
+   an ordinary sequence discarded for lack of a link. Preserve any already
+   disputed states of that sequence in validity order, with their group,
+   validity, end fields and incompleteness intact. Earlier closed observations
+   can retain their ordinary states.
+   Time overlap alone supplies no link. Preserve the fresh part's own group
+   and end evidence.
+   A residual observation of a predecessor consumed
+   by a merge remains undecided.
+   Preserve an earlier dispute when the ordinary opening moves. Identical
+   unattributed series in one session can share a representation after
+   comparing all their state fields. A local sequence or an equal opening
+   supplies no source witness. A retained dispute can outlive its ordinary
+   hold and number.
+4. Check the number of newly staged histories separately. Before publishing
+   a new generation, walk its whole visible composition in pages outside
+   the final locks. Require each version's interval count to match its
+   stored rows and each undecided version's actor count to match its stored
+   traces. Both applicable counts must be present. The writer uses that walk
+   only for the same attempt, build and previous generation. Under the head lock, recheck the
+   selected marker's id, input and preparation state before staging and
+   at the switch. Losing that marker requires a new pass. Take
    the [input guard](#visit-input-marks) and check for moves
    and merges beyond the cutoff with a current read. Either requires a
    fresh pass covering both sides. Other new input waits for the next pass.
-4. Commit the new marker, closure of the previous marker, generation,
-   attempt, cutoff, coverage and phase `ready` together. With a usable
-   marker, unchanged input cutoff and unchanged coverage, the publisher
-   keeps the publication if all recalculated histories match. This
-   requires the same visit numbers, record fields, events, both bounds
-   of every connection anchor and the complete set of held witnesses.
-   For an undecided version the stored count and the entire ordered list
-   of actor ids must also match. A missing count differs from zero and
-   replacing one actor changes the history even at the same count.
-   A request for a fresh number always changes the history.
-   After a lost switch reply, verify the head and marker
-   together in a fresh primary snapshot. A failed build can leave a prior
-   whole publication on the same basis. After the switch, remove versions
-   closed at or before the published generation under the same 500-row
-   budget and in the same child-first order. Versions still visible at
-   that generation keep their entire sets.
+5. Commit the new marker, closure of the previous marker, generation,
+   attempt, cutoff, coverage and phase `ready` together. At the same input cutoff
+   and coverage, a liveness check can publish a changed history. A prepared
+   publication stays unchanged when all recalculated histories are identical.
+   Legacy preparation can switch the whole generation without a change in
+   liveness or new input. Compare version flags, visit numbers, record fields, events,
+   both bounds of every connection anchor and the complete set of held
+   witnesses. For an undecided version compare the declared actor count and
+   the complete ordered set of ids. Replacing an actor changes the history
+   even at the same count. A request for a fresh number always changes the
+   history. Compare the declared slice count as well. Null differs from zero
+   in either count where it applies.
+   Walk the stored intervals in `visit_seq`, `valid_from_ts` order and
+   require an exact match of sequence, visit start, both validity bounds,
+   participant group, end kind, all three end times and the incomplete
+   flag. A different first proof, a missing tail or an extra row requires
+   replacement even when the ordinary visit and counts match.
+   After a lost commit reply, check the ready head and marker together in
+   a fresh PRIMARY snapshot. Require the expected attempt, build, published
+   generation, cutoff and coverage. A switch requires a valid marker with
+   count zero on the new generation. An unchanged pass requires the same
+   marker with its original count and input. A failed build can leave a prior
+   whole publication on the same basis. Retire closed versions in bounded
+   steps after the switch, preserving the versions visible at the published
+   generation.
 
 On the first pass after the user trace migration, an undecided version
 can have the same visits and still need a new version, even when the
-calculation finds zero actors. The [three reads that need actor sets](#reading-a-publication)
-remain unavailable while any such version is visible. If the pass stops
-before the marker switches, the next pass discards the staged replacements,
-reopens the previous versions and selects the missing sets again. Once
-the marker switches, these reads can use the complete sets immediately,
-even before cleanup. Later ordinary builds leave that answer available
-under the usual publication and transfer checks.
+actor selection finds zero. The [three reads that need actor sets](#reading-a-publication)
+remain unavailable while any such version is visible. An observable
+disagreement in ordinary evidence, a read failure or a stored row count
+mismatch leaves the previous publication and its coverage in place.
+After the cause is resolved, the next pass discards any abandoned
+replacements, reopens the previous versions and selects the missing sets
+again. Once the marker switches, the three reads can use the selected sets
+immediately, even before cleanup. Later ordinary builds leave that answer
+available under the usual publication and transfer checks.
+
+For people searches, a prepared actor set covers all eligible facts still
+stored in that PRIMARY snapshot. The publisher compares the replay with
+the candidate's ordinary history, including visit numbers and counts.
+Any observable disagreement stops the switch. If an actor's sole witness
+vanishes without a trace and the ordinary history still agrees, the loss
+is undetectable. A history check can then say the person has no visits
+where the lost fact would have made the answer unknown. Neither the checked
+actor set nor the prepared intervals establish [continuous input coverage](#coverage-and-lag).
+
+Both cleanup paths recheck the owner, attempt and build generation under
+the head lock for each PRIMARY transaction. Spend at most 500 row changes
+per transaction across children and parents. Remove events and anchors
+before their record, then holds, user traces and intervals before their snapshot.
+Use each row's removal action. A portion can stop partway through the
+children of an invisible version. After a failure, select what remains
+from storage. Reopen abandoned upper bounds only when no future versions
+remain. Retirement selects versions whose exclusive end is at or below
+the published generation.
 
 On the first eligible tick after [admission](#visit-writer-handover), the
 agent starts a pass with the default rule and reconnect window and null
@@ -1594,9 +1865,21 @@ browser session by id. Each call opens a fresh PRIMARY
 [snapshot](../orm/transactions.md#named-transaction-entry-point). It reads
 the head and checks `publishedMarker()` there. A ready read finishes all
 pages of the selected versions, records, events and anchors in that snapshot.
-Holds are internal to the builder and publisher. For published generation P
-a session version starts at or before P and has no end or an exclusive end
-above P. Unchanged histories can span several publications.
+For published generation P a session version starts at or before P and has
+no end or an exclusive end above P. Its intervals and holds share those
+generation bounds. Between the group commit and the marker switch, the new
+intervals exist on PRIMARY but remain outside P. The switch makes the
+ordinary histories and their states visible together. To read an earlier
+instant after the switch, select that instant in the new publication.
+[Cleanup](#publishing-a-generation) removes retired versions without changing
+the new answer. A position from the previous publication no longer applies.
+
+Unchanged histories can span several publications. For a number with no
+visible record, a visible hold makes the card and events unavailable.
+Once a replacement leaves the number without a visible record or hold and
+no transfer is pending, the card can report an exact visit count of zero.
+The lookup uses visibility at P even if a closed version's witnesses are
+still in storage.
 
 - Read `state` separately from the writer's `phase`. Without a usable marker,
   a failed build returns `failed`, a head with a published generation returns
@@ -1973,15 +2256,17 @@ to visits. They specify no schema, locking mechanism or callable API.
 
 ### From published visits to summaries
 
-- One owner [publishes visits](#publishing-a-generation) together
-  with their events, links, counts, applied rule and cutoff.
+- `AnalyticsVisitsAgent` [publishes visits](#publishing-a-generation) with
+  their events, links, counts, states, applied rule and cutoff.
 - Run one **cube agent** per cluster in its own process as the sole writer
   of the cube, its progress and readiness (not in the code yet — HIL-2847).
-- Read the published [Browser Visits](#browser-visits) result as it stands,
-  without reconstructing sessions, gaps, actors or visit numbers from raw
-  events (not in the code yet — HIL-2847).
-- Build history in bounded portions without holding up collection or visit
-  publication, and exclude the cube agent's own service traffic from analytics
+- For the first build, read [intervals](#visit-storage) from one eligible
+  visit publication in bounded pages, without reconstructing sessions,
+  gaps, actors or visit numbers from raw events (not in the code yet — HIL-2847).
+- If the publication changes between pages, discard the unfinished selection
+  and start again on one eligible publication (not in the code yet — HIL-2847).
+- Build history without holding up collection or visit publication and
+  exclude the cube agent's own service traffic from analytics
   (not in the code yet — HIL-2847).
 - Run one **summary agent** per cluster in a separate process as the sole
   writer of summaries, their progress and readiness (not in the code yet — HIL-2850).
@@ -2012,33 +2297,39 @@ calendar that resolves these periods.
 
 ### Counting a visit once per period
 
-Count distinct published visits in one hourly cube, grouped by the real
-hour interval and by status (guest or signed in)
-(not in the code yet — HIL-2843).
+Count each distinct visit intersecting a real project hour once, using
+the group proven at that hour's right edge (`guest`, `signed_in` or
+`unknown`) (not in the code yet — HIL-2843).
 Keep identities, addresses and action contents out of the cells
 (not in the code yet — HIL-2843).
 
 For a cutoff before `L` there is no answer for that period
 (not in the code yet — HIL-2843).
-Otherwise require continuous coverage from `L` through
-`R = min(N − 1 ms, cutoff)` inclusive (not in the code yet — HIL-2843).
-The following quantities describe the information needed for the calculation,
-without prescribing database fields.
+Otherwise require [continuous coverage](#coverage-and-lag) from `L` through
+`R = min(N − 1 ms, confirmed cutoff)` inclusive (not in the code yet — HIL-2843).
+Use the states applicable at this hour's `R` even when the first build
+runs much later (not in the code yet — HIL-2847).
 
-| Per group | Distinct visits to count |
+| Hourly quantity | Distinct visits to count |
 |---|---|
 | Starts | Visits starting from `L` through `R` inclusive (not in the code yet — HIL-2843) |
 | Carried in | Visits starting **before** `L` and still present at `L`, including a close exactly at `L` (not in the code yet — HIL-2843) |
 | Hour | Add the two disjoint counts for that hour (not in the code yet — HIL-2843) |
-| Day | Sum only the **starts** in the day's hours through the common cutoff and add visits carried into the **day** once (not in the code yet — HIL-2850) |
 
 - For a confirmed close this gives the [intersection rule](#reading-visits)
   `start ≤ R` and `end ≥ L` (not in the code yet — HIL-2843).
 - A close at 11:00 touches the 11:00 hour, while a start at 11:00 contributes
   nothing to the 10:00 hour (not in the code yet — HIL-2843).
-- Require coverage from the day's start through its own `R`, including
-  any partial last hour, and never sum hourly totals
+- For a day require continuous coverage from its start through its own
+  `R`, including any partial last hour (not in the code yet — HIL-2850).
+- With exact evidence, the **daily total** is the sum of starts in those
+  hours plus visits carried across the start of the day once each
   (not in the code yet — HIL-2850).
+- For the **daily breakdown**, follow group changes within the day and
+  count each visit once in its group at the day's `R`, using one ready cube
+  publication (not in the code yet — HIL-2850).
+- Do not sum hourly totals or assign a visit to its initial group by
+  summing hourly starts per group (not in the code yet — HIL-2850).
 - For both the current hour and the current day say through which instant
   the answer holds (not in the code yet — HIL-2851).
 
@@ -2053,12 +2344,18 @@ without prescribing database fields.
   different contributions (not in the code yet — HIL-2843).
 - If all possible ends agree, keep the count and flag the incomplete
   evidence (not in the code yet — HIL-2843).
-- Follow the [published actor](#who-acted-and-what-counts), counting a
-  takeover for the administrator and leaving the target out
+- Preserve proven presence in a covered hour on a continuing connection
+  even if a dispute affects the count in the hour of opening (not in the code yet — HIL-2843).
+- Require evidence at `L` for a carry and evidence of a transition for a
+  change of group, even if a [state resumes](#visit-storage) by `R` after
+  a gap at `L` (not in the code yet — HIL-2843).
+- Follow the [actor evidence](#who-acted-and-what-counts) through `R`,
+  counting a takeover for the administrator and leaving the target out
   (not in the code yet — HIL-2843).
-- Expose a gap in the breakdown when the participant is unknown, without
-  treating that participant as a guest or creating a visit from an action
-  with no proven actor (not in the code yet — HIL-2843).
+- Once input is settled, keep a proven visit with no participant proof
+  in `unknown` for that edge, including it in the total without assigning
+  it to guests or signed-in visitors (not in the code yet — HIL-2843).
+- An unassigned action alone cannot establish a visit (not in the code yet — HIL-2843).
 
 ### Coverage and lag
 
@@ -2069,14 +2366,29 @@ together. Replaying a marked file adds nothing. The receipt identifies
 alone proves no continuous interval. The [accepted losses](#settled--do-not-reopen)
 still apply.
 
-- Establish a continuous interval processed across all required nodes,
-  then establish how much of that input the published visits incorporate
+A [ready page](#visit-storage) establishes which published states can be
+read. The visit agent currently starts publication with null time coverage.
+The marker, `throughInputId` and the latest event time cannot establish
+that all sources have finished. A silent or unreachable node can still
+have undelivered facts.
+
+- Before confirming input through `R`, account for **every node required
+  for the period**, including facts still in transit to its journal or
+  waiting in an open file (not in the code yet — HIL-2845).
+- Wait for all processing that can affect the period, including file
+  loads, session and connection links, matching actor evidence to attempts
+  and incorporating the results in the visit publication
   (not in the code yet — HIL-2845).
-- Advance through confirmed quiet time, but never take an unreachable node
-  as proof of silence or a newer file as proof that a gap is covered
-  (not in the code yet — HIL-2845).
-- Distinguish a known loss from an unknown coverage boundary and allow
-  later corrections inside confirmed coverage (not in the code yet — HIL-2845).
+- Advance through quiet time only with positive confirmation from all
+  required nodes, even if a timer has expired, the queue is empty or
+  one node has already delivered a newer file (not in the code yet — HIL-2845).
+- Keep pending input and an unknown coverage boundary distinct from a
+  recorded loss (not in the code yet — HIL-2845).
+- Restrict the first build to continuous coverage confirmed for the
+  selected visit publication (not in the code yet — HIL-2847).
+- Wait for pending input and mark gaps due to loss as incomplete, even
+  when the interval reader returns a ready empty page
+  (not in the code yet — HIL-2847).
 - With the ready cube, confirm the continuous portion of a specific visit
   publication that the cube has processed, stopping at the first gap even
   if a later portion is ready (not in the code yet — HIL-2847).
@@ -2085,8 +2397,8 @@ still apply.
   gap even if a later portion is ready (not in the code yet — HIL-2850).
 - Report each calculation's history bounds, state and lag behind its own
   input, and the cube's lag behind collection as well (not in the code yet — HIL-2852).
-- Keep unknown lag distinct from zero and show pending corrections even
-  when the cutoffs agree (not in the code yet — HIL-2852).
+- Keep unknown lag distinct from zero and report an unprocessed publication
+  even when the cutoffs agree (not in the code yet — HIL-2852).
 
 For example, assume continuous coverage from midnight on 15 January 2026
 UTC, with collection and published visits through 14:32, the cube through
@@ -2099,36 +2411,52 @@ is still unapplied, the cube's confirmed coverage stops before 14:10 even
 after a later portion finishes (not in the code yet — HIL-2847).
 The summaries' coverage from that cube publication also stops before 14:10
 (not in the code yet — HIL-2850).
-In a separate case, if visits and cube are both through 14:32 and a visit
-correction is still pending at the cube, report the pending correction
-alongside the zero time lag (not in the code yet — HIL-2852).
+If both visits and cube are through 14:32 and a newer visit publication
+at 14:32 awaits processing, report it alongside zero time lag
+(not in the code yet — HIL-2852).
 
-### Passing on a correction
+### Advancing the open period
 
 Under [Related Records](../signals/work-in-portions.md#related-records)
 each owner commits related changes in one local transaction. No transaction
 spans owners and a rollback produces no announcement.
 
-1. With the visit publication, durably record both sides of each change,
-   including retired numbers, old and new intervals and any change of group
-   (not in the code yet — HIL-2844).
-2. Update every hour touched by either side, removing the old contribution,
-   adding the new one and clearing any group that becomes empty
+The [visit publication](#reading-a-publication) carries the states needed
+to read an earlier edge. A liveness check can publish a new generation
+even at the same input mark and time coverage.
+
+1. **Advancing cutoff.** Advance the open hour through confirmed input,
+   closing it once at `N − 1 ms` only after [coverage and processing](#coverage-and-lag)
+   reach that edge (not in the code yet — HIL-2848).
+   Do not recalculate or rewrite closed hours during ordinary processing,
+   including new activity after the edge, replay and restart
    (not in the code yet — HIL-2848).
-3. Confirm which corrections from the visit publication have been applied
-   in the same commit as the cube result and its coverage, leaving any
-   concurrent correction pending until included
+2. **New publication at the same cutoff.** Check the new publication even
+   when its date is unchanged and apply any relevant open work without
+   reopening closed hours (not in the code yet — HIL-2848).
+   A publication that changes only the set of people can wake the cube
+   agent to check the new publication (not in the code yet — HIL-2853).
+   When the visit slices, confirmed coverage and accepted input are unchanged,
+   skip cube recalculation for that publication (not in the code yet — HIL-2848)
+   and skip daily recalculation (not in the code yet — HIL-2850).
+   Commit the cube result, its continuous coverage and the identity of the
+   input processed together, leaving a concurrent publication pending
    (not in the code yet — HIL-2848).
-4. In the summaries, replace the affected hours and days, both groups and
-   the data cutoff together from one ready cube publication, even when a
-   correction leaves the cutoff unchanged (not in the code yet — HIL-2850).
-   Commit the summaries' own confirmed coverage and applied-correction state
-   with that replacement
-   (not in the code yet — HIL-2850).
+3. **Summaries.** From one ready cube publication, commit the affected
+   hourly and daily summaries, breakdowns, input identity, coverage and
+   cutoff together even at an unchanged date (not in the code yet — HIL-2850).
+   Advance the open day and close it once its own last millisecond is
+   covered and processed, without recalculating or rewriting closed days
+   during ordinary processing (not in the code yet — HIL-2850).
+
+A [change of basis](calculated-results.md#which-changes-require-a-reset)
+is a separate case under HIL-2337. After an accepted reset, rebuild the
+affected history at each period's own edge on the requested basis
+(not in the code yet — HIL-2870).
 
 | Handoff | After commit | Automatic recovery even if the notice is lost |
 |---|---|---|
-| Visits to cube | After a visit correction or confirmed coverage advance, including an advance without new actions or changes to visit rows, send a notice only to wake the cube agent (not in the code yet — HIL-2853). Duplicate or reordered notices have no second effect (not in the code yet — HIL-2853). | Find pending corrections and confirmed coverage advances in the committed visit publications, including advances without new actions or changes to visit rows (not in the code yet — HIL-2853). Catch up without waiting for another visit, polling every tick or requiring a manual start (not in the code yet — HIL-2853). |
+| Visits to cube | Use notices only to wake the cube agent after a new visit publication, including one at the same cutoff or a coverage advance without changed visits (not in the code yet — HIL-2853). Duplicate or reordered notices have no second effect (not in the code yet — HIL-2853). | Find unprocessed publications and coverage advances in committed state, even without new actions or changed visit rows (not in the code yet — HIL-2853). Catch up without waiting for another visit, polling every tick or requiring a manual start (not in the code yet — HIL-2853). |
 | Cube to summaries | Only wake the summary agent, with no second effect on duplicate or reordered notices (not in the code yet — HIL-2854) | Find new committed cube publications and catch up the summaries without waiting for another visit, polling every tick or requiring a manual start (not in the code yet — HIL-2854) |
 
 ### Attempts and publication
@@ -2152,22 +2480,32 @@ breakdown, applied rule, step, zone, UTC calendar boundaries, coverage and
 cutoff from **one publication** (not in the code yet — HIL-2851).
 Use its confirmed cutoff as the data date, independent of load, publication
 and read times (not in the code yet — HIL-2851).
-Compare with the [visit list](#reading-visits) only for the same absolute
-interval and published visit state, counting every matching visit even
-beyond 500, regardless of the visible window or the `500+` label
+Check both the total and the historical breakdown against the
+[published visit states](#visit-storage) for the same absolute period
+boundaries and the same visit publication. Include all contributions,
+including those outside the ordinary list's window or count limit
 (not in the code yet — HIL-2851).
+For example, the unnumbered disputed remainder can be visible at `R = 110`
+even when absent at `L = 95`, as in the
+[interval reading example](#visit-storage). Its presence can leave the
+exact count unresolved (not in the code yet — HIL-2851).
+Use the [ordinary visit list](#reading-visits) as an additional check only
+when the contributions and their boundaries are proven to match
+(not in the code yet — HIL-2851). The list can already show a different
+participant or [replacement numbers](#corrections-and-visit-numbers).
 
 Apply [Part Or Whole](../signals/work-in-portions.md#part-or-whole) and
 the [reset design](calculated-results.md#invalidate-build-publish).
 
 | State of the requested result | Answer |
 |---|---|
-| Waiting for the first whole result | Waiting, with no count or data date (not in the code yet — HIL-2851) |
+| Waiting for the first whole result, including pending input or unresolved links | Waiting, with no count or data date (not in the code yet — HIL-2851) |
 | Period outside confirmed coverage | Uncovered, with no count (not in the code yet — HIL-2851) |
-| Incomplete evidence | Show the incompleteness and withhold any count the evidence leaves undecided (not in the code yet — HIL-2851) |
+| Settled input and proven visit with unknown participant | Include the visit in the total and show the unknown group (not in the code yet — HIL-2851) |
+| Loss or incomplete presence evidence | Show the incompleteness and withhold any count the evidence leaves undecided (not in the code yet — HIL-2851) |
 | Failure with no valid whole result | Failure, with no count or data date (not in the code yet — HIL-2851) |
 | Ready, covered and empty | Only this result warrants **0** with its data date (not in the code yet — HIL-2851) |
-| Ordinary catch-up or correction on a valid basis, including a failed replacement | Keep the last whole answer with **its own** date and show the new work's state separately (not in the code yet — HIL-2851) |
+| Ordinary advance or new publication at the same cutoff on a valid basis, including a failed replacement | Keep the last whole answer with **its own** date and show the new work's state separately (not in the code yet — HIL-2851) |
 | Accepted reset of this result | No old count or date, even on failure, a return to the former settings or completion of the cube alone (not in the code yet — HIL-2871) |
 
 - Keep the last valid summary intact until its replacement commits as a
@@ -2225,39 +2563,76 @@ locally 02:50 +02:00 to 02:10 +01:00.
 - Each hour counts 1 guest visit (not in the code yet — HIL-2843).
 - The ready summary for 25 October counts 1 guest visit (not in the code yet — HIL-2850).
 
-### Corrections at one cutoff
+### Late proof and new activity
 
-Use the [published visit example](#examples) for one signed-in participant.
-Assume UTC on 15 January 2026 with coverage from midnight through 10:15Z
-for every publication. Read triples in the order **09:00 hour, 10:00 hour
-through 10:15, day through 10:15**.
+In the following three cases assume UTC and one continuous connection.
+Yesterday's last millisecond is `R = 23:59:59.999Z`. The point and stream
+checks in
+[AnalyticsVisitSlicesIntegrationTest](../../../framework/tests/Integration/AnalyticsVisitSlicesIntegrationTest.php)
+exercise the published states. They do not establish coverage.
 
-| Evidence | Change recorded with the visits | Cube hours | Day |
-|---|---|---|---|
-| Initial interval 09:00–10:10 | Addition of #41 (not in the code yet — HIL-2844) | 1, 1 (not in the code yet — HIL-2843) | 1 (not in the code yet — HIL-2850) |
-| Late close at 10:00, return at 10:01:00.001 | #41 → #42 09:00–10:00 and #43 10:01:00.001–10:10 (not in the code yet — HIL-2844) | 1, 2 as #42 touches 10:00 and #43 starts in that hour (not in the code yet — HIL-2843) | 2 starts, total 2 (not in the code yet — HIL-2850) |
-| Late tab 09:59–10:01 | #42 and #43 → #44 09:00–10:10 (not in the code yet — HIL-2844) | 1, 1 (not in the code yet — HIL-2843) | 1 (not in the code yet — HIL-2850) |
+**Attempt at 23:59, proof at 00:05.** The connection opens at 23:58.
+In `testLateConfirmationUsesTheAcceptedAttemptDateInEitherDeliveryOrder`,
+the first publication still reads `unknown` at `R`, even with separate
+guest activity at 00:01. Once the proof at 00:05 matches the 23:59 attempt,
+the stream shows `guest` from 23:59 and the point at `R` gives `guest`.
+Delivering the proof before the morning activity gives the same states.
 
-In the cube, replace the contribution of #41 with those of #42 and #43 at
-the split, then replace both with that of #44 at the merge
-(not in the code yet — HIL-2848).
-Replace both hours and the day as one summary publication at each change
-(not in the code yet — HIL-2850).
+- Wait for the outstanding match and its publication before confirming
+  yesterday's input (not in the code yet — HIL-2845).
+- With all required input processed, close yesterday's last hour with
+  one guest visit (not in the code yet — HIL-2848).
+- Close yesterday with one guest visit from that covered cube result
+  (not in the code yet — HIL-2850).
 
-**Visibility at the same cutoff.** Assume collection through 10:20Z and
-input to the summary agent through 10:15Z in each case.
+**Opening at 23:59, new action at 00:01.** There is no outstanding
+evening attempt. In `testFirstGuestActivityKeepsThePreviousCalendarEdge`,
+the first proof of a guest belongs to the new action. The published state
+at `R` stays `unknown` across the switch, after cleanup and on a first
+build with both files. The state at 00:01 is `guest`.
+
+- With continuous confirmed input, keep the closed 23:00 hour at one
+  `unknown` visit and advance the new hour to one guest carried in
+  (not in the code yet — HIL-2848).
+- Leave yesterday at one `unknown` visit and count one guest today through
+  00:01, carried across midnight without another start
+  (not in the code yet — HIL-2850).
+
+**Opening at 10:59, new action at 11:01.** In the hourly variant of the
+same test the day stream contains `unknown` followed by `guest` for the
+same opening and local sequence. Assume no later change of group.
+
+- Once the input through 10:59:59.999 is confirmed, close the 10:00
+  hour with one `unknown` visit and keep it unchanged after 11:01
+  (not in the code yet — HIL-2848).
+- Through 11:01 the 11:00 hour has one guest carried in and no start
+  (not in the code yet — HIL-2843).
+- Through 11:01 and at the covered end of the day, one start and no
+  midnight carry give one visit, now in the guest group
+  (not in the code yet — HIL-2850).
+
+Given the same basis and equivalent confirmed input, a late first build
+must match the result at closure because it selects the states at each
+period's `R`
+(not in the code yet — HIL-2847).
+An explicit rebuild with equivalent available evidence must reproduce
+that answer too (not in the code yet — HIL-2870).
+
+**Visibility at the same cutoff.** Assume a whole daily summary through
+11:01 in the last example and a new cube publication with the same
+cutoff and evidence.
 
 | Summary publication | What the reader gets |
 |---|---|
-| Ordinary replacement fails before committing the split | Failure and the previous triple only, **1, 1, 1** as of 10:15Z (not in the code yet — HIL-2851) |
-| Successful replacement from the same split facts | **1, 2, 2** as of 10:15Z, with no mix across publications (not in the code yet — HIL-2851) |
-| Successful replacement after the merge | **1, 1, 1** as of 10:15Z from the new publication (not in the code yet — HIL-2851) |
+| Ordinary replacement fails | Failure alongside the previous whole answer, one guest as of 11:01 (not in the code yet — HIL-2851) |
+| Replacement commits | One guest as of 11:01 with all fields from the new publication (not in the code yet — HIL-2851) |
 | Same failure on the first build | Failure without a count or data date (not in the code yet — HIL-2851) |
 | Same failure after an accepted reset | Failure without a count or data date (not in the code yet — HIL-2871) |
-| Separate ready case with no visits | 0, 0, 0 as of 10:15Z (not in the code yet — HIL-2851) |
+| Separate covered day calculated through 11:01 with no visits | 0 as of 11:01 (not in the code yet — HIL-2851) |
 
-**Lost close.** Keep coverage from midnight through 10:15Z on 15 January
-2026 UTC. In the [lost close example](#examples) the first connection
+**Lost close.** In a separate case, assume all input is settled from
+midnight through 10:15Z on 15 January 2026 UTC, including a known loss.
+In the [lost close example](#examples) the first connection
 opens at 09:00 and ends somewhere between 09:59 and 10:00 inclusive.
 For this variant, assume a return at 10:01:00.001 and a final close at 10:10,
 with only those two connections.

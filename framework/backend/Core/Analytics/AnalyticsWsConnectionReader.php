@@ -77,19 +77,26 @@ final class AnalyticsWsConnectionReader
         };
 
         // The opening itself is the first presence, so the last one is never before it.
-        $isCloseContradicted = $closedTs !== null && $lastPresentTs !== null && $closedTs < $lastPresentTs;
-        $isEndContradicted = $endedByTs !== null
-            && (($lastPresentTs !== null && $endedByTs < $lastPresentTs) || ($closedTs !== null && $endedByTs < $closedTs));
+        $contradictedFromTs = $closedTs !== null && $lastPresentTs !== null && $closedTs < $lastPresentTs
+            ? $lastPresentTs : null;
+        $endConflicts = array_filter([$lastPresentTs, $closedTs],
+            static fn (?int $ts): bool => $endedByTs !== null && $ts !== null && $ts > $endedByTs);
+        if ($endConflicts !== []) {
+            $first = min($endConflicts);
+            $contradictedFromTs = min($contradictedFromTs ?? $first, $first);
+        }
 
         return new AnalyticsWsConnectionEvidence(
             (int)$row['id'],
             $isOpeningProven ? (int)$row['opened_ts'] : null,
             $lastPresentTs,
             $closedTs,
-            $isEndContradicted ? null : $endedByTs,
+            $endConflicts === [] ? $endedByTs : null,
             $state,
-            !$isOpeningProven || $isCloseContradicted || $isEndContradicted
+            !$isOpeningProven || $contradictedFromTs !== null
                 || $state === AnalyticsWsConnectionState::Incomplete || $state === AnalyticsWsConnectionState::Unknown,
+            $contradictedFromTs,
+            $endConflicts === [] ? null : $endedByTs,
         );
     }
 

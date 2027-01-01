@@ -103,9 +103,9 @@ final class AccountErasureParticipantCatalogTest extends TestCase
         }
         $declared = [...$covered, ...array_keys(AccountErasureParticipantCatalog::EXEMPT)];
 
-        self::assertCount(70, $mounted);
+        self::assertCount(71, $mounted);
         self::assertCount(22, $covered);
-        self::assertCount(48, AccountErasureParticipantCatalog::EXEMPT);
+        self::assertCount(49, AccountErasureParticipantCatalog::EXEMPT);
         self::assertSame(AccountErasureExemption::NotPersonal, AccountErasureParticipantCatalog::EXEMPT[HilosDbContext::analyticsVisitHeads]);
         foreach ([
             HilosDbContext::analyticsVisitSnapshots,
@@ -114,6 +114,7 @@ final class AccountErasureParticipantCatalogTest extends TestCase
             HilosDbContext::analyticsVisitAnchors,
             HilosDbContext::analyticsVisitHolds,
             HilosDbContext::analyticsVisitUserTraces,
+            HilosDbContext::analyticsVisitSlices,
         ] as $key) {
             self::assertSame(AccountErasureExemption::Trace, AccountErasureParticipantCatalog::EXEMPT[$key]);
         }

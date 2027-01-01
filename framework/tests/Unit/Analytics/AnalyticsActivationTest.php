@@ -28,6 +28,7 @@ use Hilos\Core\Feature\HilosFeature;
 use Hilos\Core\Router\SignalRouter;
 use Hilos\Core\TruthSource\TruthSourceOperation;
 use Hilos\Database\Context\HilosDbContext;
+use Hilos\Database\Migration\FrameworkSchemaCatalog;
 use Hilos\Fs\Context\FsContext;
 use Hilos\Fs\DirectoryScope;
 use Hilos\Hilos;
@@ -115,10 +116,13 @@ final class AnalyticsActivationTest extends TestCase
             HilosDbContext::analyticsVisitAnchors,
             HilosDbContext::analyticsVisitHolds,
             HilosDbContext::analyticsVisitUserTraces,
+            HilosDbContext::analyticsVisitSlices,
         ], array_keys(AnalyticsVisitsAgent::OWNS_DB));
-        foreach ([HilosDbContext::analyticsVisitHolds, HilosDbContext::analyticsVisitUserTraces] as $key) {
+        foreach ([HilosDbContext::analyticsVisitHolds, HilosDbContext::analyticsVisitUserTraces, HilosDbContext::analyticsVisitSlices] as $key) {
             self::assertSame([TruthSourceOperation::Add, TruthSourceOperation::Remove], AnalyticsVisitsAgent::OWNS_DB[$key]);
         }
+        $units = new FrameworkSchemaCatalog()->selectedUnits(Hilos::class);
+        self::assertNotContains('hilos_analytics_visit_slice', array_merge(...array_column($units, 'tables')));
         foreach (array_keys(AnalyticsVisitsAgent::OWNS_DB) as $key) {
             self::assertNotContains($key, $mounted);
         }
