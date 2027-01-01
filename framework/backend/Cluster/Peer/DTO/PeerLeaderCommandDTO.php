@@ -56,10 +56,10 @@ final class PeerLeaderCommandDTO extends PeerDTO
             throw new PeerTransportException('A vote command names its change, and no other command does');
         }
         $numbered = $voterSetNumber === null
-            ? $command !== CliCommands::CLUSTER_VOTE_GRANT
+            ? $changeId === null || $command === ClusterCommandConstants::VOTE_STATUS_COMMAND
             : $changeId !== null && $voterSetNumber >= VoterSetRecord::FIRST_RECORD_NUMBER;
         if (!$numbered) {
-            throw new PeerTransportException('A grant names the voter set number it starts from, and only a vote command carries one');
+            throw new PeerTransportException('A change of a vote names the voter set number it starts from, and only a vote command carries one');
         }
         if ($nodeId === '') {
             throw new PeerTransportException('Peer leader command requires a nonempty nodeId');

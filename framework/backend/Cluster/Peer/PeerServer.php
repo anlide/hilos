@@ -4972,7 +4972,7 @@ final class PeerServer extends AbstractTlsServer implements
 
     /**
      * Answers in the accepting session. A cordon and an uncordon change the placement mode of the node, a grant
-     * changes the voter set, a join and a vote status request change neither.
+     * and a removal of a vote change the voter set, a join and a vote status request change neither.
      *
      * @param PeerNodeSession $held Authenticated source generation
      * @param PeerLeaderCommandDTO $frame Command addressed to this node in a specific term
@@ -5216,7 +5216,8 @@ final class PeerServer extends AbstractTlsServer implements
             CliCommands::CLUSTER_CORDON => $outcome instanceof NodePlacementModeOutcome,
             CliCommands::CLUSTER_UNCORDON => $outcome instanceof NodeUncordonOutcome,
             CliCommands::CLUSTER_JOIN => $outcome instanceof NodeAdmissionOutcome,
-            CliCommands::CLUSTER_VOTE_GRANT, ClusterCommandConstants::VOTE_STATUS_COMMAND => $outcome instanceof VoterChangeOutcome,
+            CliCommands::CLUSTER_VOTE_GRANT, CliCommands::CLUSTER_VOTE_REVOKE, ClusterCommandConstants::VOTE_STATUS_COMMAND =>
+                $outcome instanceof VoterChangeOutcome,
         };
         if (!$matches) {
             return ClusterLeaderCommandEnd::Unknown;

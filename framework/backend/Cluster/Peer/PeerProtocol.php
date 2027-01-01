@@ -113,11 +113,13 @@ namespace Hilos\Cluster\Peer;
  *      whose replies carry the revision of the decision they used. The hilos_languages_state update of that group
  *      carries TranslatedGroupSignalData, one edition per list with its readers, and the socket master sends each
  *      tab the one it reads (HIL-2995).
+ * 74 — peer_leader_command carries cluster:vote:revoke with the fields of a grant; its nested reply can refuse it as
+ *      last_vote, acting_leader or not_voter (HIL-2793).
  */
 final class PeerProtocol
 {
     /** @var int Current peer wire-protocol version */
-    public const int VERSION = 73;
+    public const int VERSION = 74;
 
     /**
      * Reports whether a remote-declared protocol version can share this channel.

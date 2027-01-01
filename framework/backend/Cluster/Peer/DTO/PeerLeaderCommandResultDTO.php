@@ -67,7 +67,8 @@ final class PeerLeaderCommandResultDTO extends PeerDTO
         $matches = match ($request->command) {
             CliCommands::CLUSTER_JOIN => $outcome instanceof NodeAdmissionOutcome,
             CliCommands::CLUSTER_UNCORDON => $outcome instanceof NodeUncordonOutcome,
-            CliCommands::CLUSTER_VOTE_GRANT, ClusterCommandConstants::VOTE_STATUS_COMMAND => $outcome instanceof VoterChangeOutcome,
+            CliCommands::CLUSTER_VOTE_GRANT, CliCommands::CLUSTER_VOTE_REVOKE, ClusterCommandConstants::VOTE_STATUS_COMMAND =>
+                $outcome instanceof VoterChangeOutcome,
             default => $outcome instanceof NodePlacementModeOutcome,
         };
         if (!$matches) {
@@ -242,8 +243,17 @@ final class PeerLeaderCommandResultDTO extends PeerDTO
         if (($outcome->result === VoterChangeResult::Refused) !== ($refusal !== null)) {
             throw new PeerTransportException('A refusal reason belongs to a refused vote command');
         }
-        if (in_array($refusal, [VoterChangeRefusal::LastVote, VoterChangeRefusal::ActingLeader, VoterChangeRefusal::NotVoter], true)) {
-            throw new PeerTransportException('Only the removal of a vote is refused for that reason');
+        [$refused, $commands] = match ($refusal) {
+            VoterChangeRefusal::LastVote, VoterChangeRefusal::ActingLeader, VoterChangeRefusal::NotVoter =>
+                ['the removal of a vote', [CliCommands::CLUSTER_VOTE_REVOKE]],
+            VoterChangeRefusal::AlreadyVoter, VoterChangeRefusal::VoterUnavailable, VoterChangeRefusal::VoterFileReplaced,
+            VoterChangeRefusal::CandidateNotReady, VoterChangeRefusal::CandidateNotLinked =>
+                ['the grant of a vote', [CliCommands::CLUSTER_VOTE_GRANT]],
+            VoterChangeRefusal::NoMajority => ['a change of a vote', [CliCommands::CLUSTER_VOTE_GRANT, CliCommands::CLUSTER_VOTE_REVOKE]],
+            default => ['a vote command', ClusterLeaderCommands::VOTE_COMMANDS],
+        };
+        if (!in_array($request->command, $commands, true)) {
+            throw new PeerTransportException("Only {$refused} is refused for that reason");
         }
         $unnamed = $outcome->result === VoterChangeResult::Unknown || $refusal === VoterChangeRefusal::NotLeader;
         if ($unnamed !== ($outcome->record === null)) {

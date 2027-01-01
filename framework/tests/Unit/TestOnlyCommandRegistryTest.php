@@ -54,6 +54,7 @@ final class TestOnlyCommandRegistryTest extends TestCase
         $this->assertFalse(TestOnlyCommandRegistry::isTestOnly(CliCommands::CLUSTER_UNCORDON));
         $this->assertFalse(TestOnlyCommandRegistry::isTestOnly(CliCommands::CLUSTER_JOIN));
         $this->assertFalse(TestOnlyCommandRegistry::isTestOnly(CliCommands::CLUSTER_VOTE_GRANT));
+        $this->assertFalse(TestOnlyCommandRegistry::isTestOnly(CliCommands::CLUSTER_VOTE_REVOKE));
         $this->assertFalse(TestOnlyCommandRegistry::isTestOnly(ClusterCommandConstants::VOTE_STATUS_COMMAND));
     }
 

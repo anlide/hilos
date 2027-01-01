@@ -738,6 +738,7 @@ class CommandClient extends AbstractClient implements CommandClientInterface
                 CliCommands::CLUSTER_CORDON => $commands->cordon($nodeId, $deadlineAtMs, $onOutcome),
                 CliCommands::CLUSTER_UNCORDON => $commands->uncordon($nodeId, $cancelDrain, $deadlineAtMs, $onOutcome),
                 CliCommands::CLUSTER_VOTE_GRANT => $commands->grantVote($nodeId, $voterSetNumber, $changeId, $deadlineAtMs, $onOutcome),
+                CliCommands::CLUSTER_VOTE_REVOKE => $commands->revokeVote($nodeId, $voterSetNumber, $changeId, $deadlineAtMs, $onOutcome),
                 ClusterCommandConstants::VOTE_STATUS_COMMAND =>
                     $commands->voteStatus($nodeId, $voterSetNumber, $changeId, $deadlineAtMs, $onOutcome),
             };
@@ -873,10 +874,11 @@ class CommandClient extends AbstractClient implements CommandClientInterface
     }
 
     /**
-     * Two refusals of the leader are an answer here and not an error, because the caller reads the voter set from
-     * them: a grant finds that the master has its vote, and a status request finds that the number has moved on.
+     * Three refusals of the leader are an answer here and not an error, because the caller reads the voter set from
+     * them: a grant finds that the master has its vote, a removal finds that it has none, and a status request finds
+     * that the number has moved on.
      *
-     * @param string $command Grant or status request
+     * @param string $command Grant, removal or status request
      * @param string $correlationId Original command socket correlation
      * @param string $nodeId Target of this attempt
      * @param ?VoterChangeOutcome $outcome Leader's answer about the change, absent on lost confirmation
@@ -884,7 +886,11 @@ class CommandClient extends AbstractClient implements CommandClientInterface
      */
     private static function voteReply(string $command, string $correlationId, string $nodeId, ?VoterChangeOutcome $outcome): CommandReplyDTO
     {
-        $answers = $command === CliCommands::CLUSTER_VOTE_GRANT ? VoterChangeRefusal::AlreadyVoter : VoterChangeRefusal::StaleNumber;
+        $answers = match ($command) {
+            CliCommands::CLUSTER_VOTE_GRANT => VoterChangeRefusal::AlreadyVoter,
+            CliCommands::CLUSTER_VOTE_REVOKE => VoterChangeRefusal::NotVoter,
+            ClusterCommandConstants::VOTE_STATUS_COMMAND => VoterChangeRefusal::StaleNumber,
+        };
         if ($outcome?->refusal !== null && $outcome->refusal !== $answers) {
             return CommandReplyDTO::error($correlationId, self::voteRefusal($nodeId, $outcome, $outcome->refusal));
         }
@@ -912,19 +918,24 @@ class CommandClient extends AbstractClient implements CommandClientInterface
             $message .= " (voter set {$accepted->number}: " . implode(', ', array_column($accepted->voters, 'nodeId'))
                 . "; majority {$accepted->quorumSize()})";
         }
+        $revoke = CliCommands::CLUSTER_VOTE_REVOKE;
         $wayOn = match ($refusal) {
             VoterChangeRefusal::LeaderUnconfirmed => 'The leader has just been elected. Repeat the command.',
             VoterChangeRefusal::ChangeInFlight => 'Another change is on its way. Repeat the command after it ends.',
             VoterChangeRefusal::StaleNumber => 'The voter set has changed since this command was given.',
+            VoterChangeRefusal::LastVote => 'It is the only voter. Give a vote to another master first.',
+            VoterChangeRefusal::ActingLeader => 'It leads the cluster now, and a leader does not remove its own vote. While the other voters have'
+                . ' a majority without it, restart its daemon so that another master takes the lead, then repeat the command.',
             VoterChangeRefusal::VoterUnavailable =>
                 'It is in the voter set, but the leader has no working voter link to it. Check its role, link and log.',
             VoterChangeRefusal::VoterFileReplaced =>
-                'Its vote belongs to its former voter file. Remove that vote first, then repeat the command.',
-            VoterChangeRefusal::NoMajority => 'Too few voters of the new set are linked to the leader.',
+                "Its vote belongs to its former voter file. Remove that vote first with {$revoke}, then repeat the command.",
+            VoterChangeRefusal::NoMajority => 'Too few voters of the new set are linked to the leader. Restore their links, or first remove'
+                . " the vote of a voter that is gone with {$revoke}.",
             VoterChangeRefusal::CandidateNotReady => 'It must run as a master, have a working link to the leader and have saved this voter set.'
                 . ' Check its role, link and log, then repeat the command.',
             VoterChangeRefusal::CandidateNotLinked => 'It has no link to ' . implode(', ', $outcome->unlinked)
-                . '. Restore these links. The vote of a voter that is gone has to be removed first.',
+                . ". Restore these links. The vote of a voter that is gone has to be removed first with {$revoke}.",
             default => null,
         };
         return $wayOn === null ? $message : "{$message}. {$wayOn}";

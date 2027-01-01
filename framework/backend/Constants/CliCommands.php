@@ -60,6 +60,9 @@ final class CliCommands
     /** @var string Command: Give a vote to one master of the cluster */
     public const string CLUSTER_VOTE_GRANT = 'cluster:vote:grant';
 
+    /** @var string Command: Remove the vote of one master of the cluster */
+    public const string CLUSTER_VOTE_REVOKE = 'cluster:vote:revoke';
+
     /** @var string Command: Reload cluster config and re-announce the local node */
     public const string CLUSTER_RELOAD = 'cluster:reload';
 

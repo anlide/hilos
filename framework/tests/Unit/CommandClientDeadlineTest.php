@@ -20,6 +20,7 @@ use Hilos\Cluster\Consensus\VoterChangeRefusal;
 use Hilos\Cluster\Consensus\VoterPair;
 use Hilos\Cluster\Consensus\VoterSetControl;
 use Hilos\Cluster\Consensus\VoterSetRecord;
+use Hilos\Cluster\Exception\ClusterException;
 use Hilos\Cluster\NodeIdentity;
 use Hilos\Cluster\NodeRole;
 use Hilos\Cluster\NullLeadershipObserver;
@@ -950,6 +951,9 @@ final class CommandClientDeadlineTest extends TestCase
     #[TestWith(['cluster:vote:grant', ['voterSetNumber' => 1, 'changeId' => '0123456789abcde']], 'id one digit short')]
     #[TestWith(['cluster:vote:grant', ['voterSetNumber' => 1, 'changeId' => '0123456789abcdef0']], 'id one digit long')]
     #[TestWith(['cluster:vote:grant', ['voterSetNumber' => 1, 'changeId' => 123]], 'id supplied as a number')]
+    #[TestWith(['cluster:vote:revoke', ['voterSetNumber' => null, 'changeId' => '0123456789abcdef']], 'removal with no number chosen')]
+    #[TestWith(['cluster:vote:revoke', ['voterSetNumber' => 0, 'changeId' => '0123456789abcdef']], 'removal from number zero')]
+    #[TestWith(['cluster:vote:revoke', ['voterSetNumber' => 1, 'changeId' => '0123456789abcde']], 'removal with an id one digit short')]
     #[TestWith(['cluster:vote:status', ['changeId' => '0123456789abcdef']], 'status request without the number key')]
     #[TestWith(['cluster:vote:status', ['voterSetNumber' => 0, 'changeId' => '0123456789abcdef']], 'status request with number zero')]
     #[TestWith(['cluster:vote:status', ['voterSetNumber' => null]], 'status request without an id')]
@@ -988,6 +992,29 @@ final class CommandClientDeadlineTest extends TestCase
             self::assertSame(VoterChangeRefusal::CandidateNotLinked, $told[0]->refusal);
             self::assertSame(ClusterLeaderCommandEnd::Unknown, $told[1], 'The caller is told that much');
             self::assertTrue($coordinator->amLeader());
+        });
+    }
+
+    public function testARemovalWhosePublicationFailedAfterItsRecordWasSavedIsAnsweredAsAccepted(): void
+    {
+        [, , $console] = $this->client();
+        $this->withVoteLeader(function (ClusterCoordinator $coordinator, FakeConsensusMesh $mesh) use ($console): void {
+            $this->confirmRecord($mesh, 'b');
+            $mesh->onVotingPublication = static fn (): never => throw new ClusterException('The voting fact could not be published');
+            $this->expectOutputRegex("/Leader command cluster:vote:revoke for node b, change 'b00000000000000b':"
+                . ' failed after its record was saved: The voting fact could not be published/');
+
+            $this->send($console, $this->vote(CliCommands::CLUSTER_VOTE_REVOKE, 1, 'b00000000000000b', 'b'));
+            $this->poll();
+            $written = new VoterSetRecord(1, 2, [new VoterPair('a', PeerTestVoting::fileId('a'))], 'b00000000000000b');
+            self::assertEquals($written, $coordinator->voterRecord(), 'The change has started');
+            self::assertSame([], $this->replies($console), 'The failure of the publication is no answer');
+
+            $coordinator->tick(1004.0);
+            $this->poll();
+            self::assertEquals([CommandReplyDTO::ok('vote', [
+                'nodeId' => 'b', 'result' => 'accepted', 'voterSet' => $written->toArray(), 'quorumSize' => 1,
+            ])], $this->replies($console));
         });
     }
 
@@ -1176,11 +1203,12 @@ final class CommandClientDeadlineTest extends TestCase
      * @param string $command Vote command on the wire
      * @param ?int $number Number of the voter set the change starts from
      * @param string $changeId Identifier of the change
-     * @return CommandRequestDTO Command about the vote of D
+     * @param string $nodeId Master whose vote the command is about
+     * @return CommandRequestDTO Command about that vote
      */
-    private function vote(string $command, ?int $number, string $changeId): CommandRequestDTO
+    private function vote(string $command, ?int $number, string $changeId, string $nodeId = 'd'): CommandRequestDTO
     {
-        return new CommandRequestDTO('vote', $command, ['nodeId' => 'd', 'voterSetNumber' => $number, 'changeId' => $changeId]);
+        return new CommandRequestDTO('vote', $command, ['nodeId' => $nodeId, 'voterSetNumber' => $number, 'changeId' => $changeId]);
     }
 
     /**

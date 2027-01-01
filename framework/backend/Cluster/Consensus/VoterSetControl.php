@@ -101,8 +101,6 @@ final class VoterSetControl
      * once. The caller is told as {@see self::grant()} tells it. A publication that fails after the
      * save throws out of this call, yet the change has started, and the caller is still told its answer.
      *
-     * SCAFFOLD: no production caller yet — the command that removes a vote (HIL-2793) asks through it.
-     *
      * @param string $nodeId Master whose vote is taken
      * @param int $baseNumber Number of the voter set the command starts from
      * @param string $changeId Identifier of the command, the same in every repeat of it

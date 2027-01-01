@@ -715,6 +715,11 @@ final class VoterSetControlTest extends TestCase
             $this->assertSame($broken, $failure);
         }
         $this->assertSame([2, 'drop c'], [$this->coordinator->voterRecord()->number, $this->coordinator->voterRecord()->changeId]);
+        $this->assertSame(
+            [2, 2],
+            [$this->coordinator->onlineMasterCount(), $this->coordinator->masterSetSize()],
+            'The live voters are counted by the saved record, so there are never more of them than voters',
+        );
         $this->assertSame([], $this->told);
 
         $this->coordinator->tick(2.0);

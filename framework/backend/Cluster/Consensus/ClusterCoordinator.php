@@ -739,7 +739,8 @@ final class ClusterCoordinator implements Leadership, ConsensusInspection
      * Its own save is counted when the record names its pair, and the next heartbeat carries the
      * first requests. A failed save stops the node. A publication or a count that ends the leadership
      * drops the count with it, which the caller reads from {@see self::recordConfirmation()}. An
-     * exception of either finds the record saved.
+     * exception of either finds the record saved, and a publication that throws leaves no live count
+     * of the former voter set behind.
      *
      * @internal For {@see VoterSetControl}, which has checked that the change is allowed
      * @param VoterRecordConfirmation $confirmation Count of the changed record, which carries the current term
@@ -765,9 +766,13 @@ final class ClusterCoordinator implements Leadership, ConsensusInspection
         $this->heartbeatDueAt = 0.0;
         $this->markRoleReady();
         $onSaved();
-        $this->mesh->publishLocalVoting();
+        $failure = null;
+        self::attemptTransitionDuty($failure, $this->mesh->publishLocalVoting(...));
         if (!$this->voterSetFailed) {
-            $this->refreshQuorum(true);
+            self::attemptTransitionDuty($failure, fn () => $this->refreshQuorum(true));
+        }
+        if ($failure !== null) {
+            throw $failure;
         }
     }
 

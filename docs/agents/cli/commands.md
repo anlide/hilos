@@ -122,6 +122,7 @@ archive directory.
 | `cluster:uncordon <nodeId> [--cancel-drain]` | `daemon` | Ask the leader to lift the placement block and report readiness through the [closed command port](../architecture/command-server.md#uncordon-at-the-command-port) |
 | `cluster:join <nodeId>` | `daemon` | Ask the leader to admit a prepared node through the [closed command port](../architecture/command-server.md#join-at-the-command-port) and report its readiness for work |
 | `cluster:vote:grant <nodeId> [--change=<number>-<identifier>]` | `daemon` | Ask the leader to give one master a vote through the [closed command port](../architecture/command-server.md#vote-at-the-command-port) and report the accepted voter set with its majority |
+| `cluster:vote:revoke <nodeId> [--change=<number>-<identifier>]` | `daemon` | Ask the leader to remove the vote of one master through the [closed command port](../architecture/command-server.md#vote-at-the-command-port) and report the accepted voter set with its majority |
 | `help` | `cli-read` | List available commands — runs while the server is still down |
 
 `cluster:cordon` prints `Node <nodeId>: placement blocked (revision <revision>)` on
@@ -226,9 +227,10 @@ the voter set that stays in force, the message names that set. `not_leader`,
 the former voter set still stands. Correct the reported problem, then give the
 command again. The node has to run as a master, to have saved the current voter
 set, and to be linked to every voter and to every live master the leader is
-linked to. While any voter is offline, no vote can be given to a new master; the
-vote of a voter that is gone has to be removed first. The reasons are explained
-in [R7](../architecture/voter-set-change.md#r7-when-a-change-is-refused).
+linked to. While any voter is offline, no vote can be given to a new master;
+first remove the vote of a voter that is gone with `cluster:vote:revoke`. The
+reasons are explained in
+[R7](../architecture/voter-set-change.md#r7-when-a-change-is-refused).
 
 `Node m4: the voter set could not be read, no vote was requested` means that
 the first reading got no usable answer. Nothing was started. A channel failure
@@ -265,6 +267,58 @@ it prints the refusal, because the first request could have started the change.
 Disconnecting or Ctrl-C does not cancel a change that has started. Repeating the
 command by name alone is safe too: the voter set holds a name once, so the node
 cannot get a second vote.
+
+Run `php cli.php cluster:vote:revoke m4` on any cluster node, `m4` itself
+included, and in production too, to remove the vote of the master `m4`. That
+master can be down. The command takes its arguments, reads the voter set, sends
+its request once and reads a lost outcome as `cluster:vote:grant` does, with the
+same exit codes. It prints one line on stdout.
+
+```text
+Node m4: vote removed. Voter set 3: m1, m2, m3 (majority 2)
+```
+
+The node stays in the cluster without a vote. The command moves no work off it
+and does not remove it; `cluster:cordon` blocks new placements there.
+
+**A name the voter set does not hold is a success too**, with exit 0:
+`Node m4: has no vote, nothing was removed. Voter set 3: m1, m2, m3 (majority 2)`.
+The command prints it when the leader answers so. It also prints it when the
+reply to the request was lost, the change turns out not to have started and the
+name is not among the voters. An unknown name, a misspelled one or one in another
+case gets the same line and the same exit code, so check the voters in it.
+
+`Refused: <message>` relays the reason here as well.
+
+- `acting_leader`: a leader does not remove its own vote. While the other voters
+  have a majority of the voter set without it, restart its daemon so that another
+  master takes the lead, then repeat the command. Without that majority a restart
+  stops the work of the cluster. If a voter is gone, bring it back or remove its
+  vote first. If no more than two voters are left, first give a vote to another
+  master with `cluster:vote:grant`.
+- `last_vote`: the master is the only voter. Give a vote to another master first.
+- `no_majority`: too few of the voters that remain are linked to the leader.
+  Restore their links, or first remove the vote of a voter that is gone.
+
+Without a majority of the voters there is no leader, and no vote can be removed.
+
+When no removal is confirmed, the lines are those of the grant in the words of a
+removal: `no removal was requested`, `vote not removed` and
+`vote removal outcome unknown`. The last two are followed by the line to run next:
+
+```text
+To check or finish this change: php cli.php cluster:vote:revoke m4 --change=2-9f2c0a7be4d1c35e
+```
+
+For an accepted change `--change` prints
+`Node m4: change 2-9f2c0a7be4d1c35e is accepted. …` and exits 0. If that change
+was about another node and `m4` has its vote, the command says that `m4` is still
+in the voter set and exits 1.
+
+The two repeats differ once the vote has been given again. Repeating the command
+by name touches no other vote, but it removes the vote that `m4` has now, even a
+new one. `--change` speaks only of its own change: after another accepted change
+it says that the voter set has changed, exits 1 and removes nothing.
 
 ## Account and session commands
 
@@ -1114,8 +1168,8 @@ without reading a database),
 `db:wait` (its poll *is* the connect, and it has to run before the server
 answers), `agent:restart` (the master coordinates the stop and start over its command
 socket, and the CLI process has no database work), `cluster:cordon`, `cluster:uncordon`,
-`cluster:join` and `cluster:vote:grant` (the CLI asks the cluster leader over the command
-socket and does no database work),
+`cluster:join`, `cluster:vote:grant` and `cluster:vote:revoke` (the CLI asks the cluster
+leader over the command socket and does no database work),
 `test:orm:forget` (only the addressed
 live process forgets ORM state; see [the test-only canon](../testing/orm-forgetting.md#forgetting-loaded-orm-state)),
 `test:stand:reset`, `test:files:reset`, `test:logs:reset`, `test:backup:reset`,

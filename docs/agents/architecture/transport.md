@@ -554,7 +554,7 @@ its session.
 
 **Protocol version.** Both `peer_hello` and `peer_welcome` carry
 `protocolVersion`. The receiver requires exact equality with
-`PeerProtocol::VERSION` (currently `73`) before activating the link. Version 47
+`PeerProtocol::VERSION` (currently `74`) before activating the link. Version 47
 introduced the two placement topics and their repair frame. Version 48 added
 the receiver-side after-write mark on marked control. Version 49 made protected-mode enable and
 disable numbered requests, with ready nested in the enable outcome; enable can
@@ -619,6 +619,9 @@ whose replies carry the revision of the decision they used. The
 and each socket master sends a tab
 [the edition it reads](browser-source-fanout.md#updates-written-for-each-reader)
 (HIL-2995).
+Version 74 adds the variant `cluster:vote:revoke` to `peer_leader_command` and
+`peer_leader_command_result`. The request carries the fields of a grant. The
+reply can refuse it as `last_vote`, `acting_leader` or `not_voter`.
 Nodes with different protocol versions refuse each other's handshake.
 Upgrade all nodes in the cluster together to the same protocol version.
 The upgrade procedure belongs to HIL-2808.
@@ -1261,7 +1264,7 @@ The recipient sends `peer_request_outcome` with the same `requestId`. The
 `peer_placement_mode`, `peer_visit_claim`, `peer_node_drain`,
 `peer_leader_command` and `peer_voter_record` frames are numbered requests with
 a deadline. Cordon,
-uncordon, join and both vote commands use this same `peer_leader_command`
+uncordon, join and the vote commands use this same `peer_leader_command`
 envelope. A
 `peer_place_agent` `done` carries the initial `started` or `failed` status for
 that exact order. The order that returns the agent of a failed planned move to
@@ -1360,10 +1363,10 @@ allow one read attempt from the start under the same key. An uncertain
 before deciding whether any further action is warranted.
 
 The `peer_leader_command` payload carries `command` (`cluster:cordon`,
-`cluster:uncordon`, `cluster:join`, `cluster:vote:grant` or
-`cluster:vote:status`), a nonempty `nodeId` and a nonnegative integer
+`cluster:uncordon`, `cluster:join`, `cluster:vote:grant`, `cluster:vote:revoke`
+or `cluster:vote:status`), a nonempty `nodeId` and a nonnegative integer
 `authorityTerm`. Uncordon also requires boolean `cancelDrain`, even when false.
-Both vote commands also require `voterSetNumber` and a nonempty `changeId`. The
+The vote commands also require `voterSetNumber` and a nonempty `changeId`. The
 number is an integer of at least 1, or `null` in a `cluster:vote:status` that
 has chosen none. A command omits the fields that belong to another one.
 Its typed reply, `peer_leader_command_result`, belongs only in the `reply` of a
@@ -1411,7 +1414,17 @@ For the **vote commands**, `result` is `accepted`, `in_flight`, `refused` or
 [R8](voter-set-change.md#r8-recognizing-a-repeated-command) says what each of
 them tells of a change, and
 [R7](voter-set-change.md#r7-when-a-change-is-refused) says when a change is
-refused. Two fields are required besides `refusal`.
+refused. Each reason belongs to the commands it can answer, and a reply that
+gives it to another command is invalid:
+
+- `last_vote`, `acting_leader` and `not_voter` answer only a removal;
+- `already_voter`, `voter_unavailable`, `voter_file_replaced`,
+  `candidate_not_ready` and `candidate_not_linked` answer only a grant;
+- `no_majority` answers either of the two;
+- `not_leader`, `leader_unconfirmed`, `change_in_flight` and `stale_number`
+  answer any vote command.
+
+Two fields are required besides `refusal`.
 
 - `voterSet` is the record the answering leader lives by, and it can be one that
   is not accepted yet. It is `null` only for `unknown` and for the refusal
@@ -1427,11 +1440,11 @@ placement order group. Uncordon can first wait for the drain record. Join calls
 `NodeAdmissionControl::admit()` once and answers
 inline, including when the handshake is still pending. It sends no order to
 the target. A grant of a vote that the leader takes up waits for the state of its
-candidate and then for the saves of a majority. It ends as `unknown` when the
-leader loses its leadership after it has written the record. A repeat of a
-change that the leader still has on its way is answered `in_flight` inline. A
-reading of a change is answered inline. A replacement writer in the same session
-carries the same request.
+candidate and then for the saves of a majority. A removal waits for the saves
+alone. Either ends as `unknown` when the leader loses its leadership after it has
+written the record. A repeat of a change that the leader still has on its way is
+answered `in_flight` inline. A reading of a change is answered inline. A
+replacement writer in the same session carries the same request.
 
 A refusal before an order, an admission or a change of the voter set remains
 evidence during the sender's transport allowance. A confirmation requires the

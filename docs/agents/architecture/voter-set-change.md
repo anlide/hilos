@@ -19,8 +19,8 @@ own file. `CLUSTER_MASTER_SET` supplies the names for first assembly. The
 counts live pairs from the saved record for elections and work. A new leader
 has a majority confirm its record in its own term, and only a leader confirmed
 in this way changes the voter set. An operator gives a vote by
-[`cluster:vote:grant`](../cli/commands.md#system-commands). The command that
-removes one is still marked below.
+`cluster:vote:grant` and removes one by `cluster:vote:revoke`; see
+[System commands](../cli/commands.md#system-commands).
 
 The words used here and in
 [Live cluster maintenance](daemon-lifecycle.md#live-cluster-maintenance): the
@@ -65,8 +65,7 @@ stands for a master with the file it has always had.
 
 A master whose own pair is not in a record's `voters` has no vote under that
 record, even when the record holds another pair with its name. It can still
-save records. This also applies after an operator removes a vote
-(not in the code yet — HIL-2793).
+save records. This also applies after an operator removes a vote.
 
 **Order.** Compare records by author `term` first and then by `number`.
 The record with the greater version is newer.
@@ -347,23 +346,27 @@ master, the one it is linked with now.
 - `voter_file_replaced`: the live file is a different one. The vote belongs to
   the former file and has to be removed first.
 
-The refusals `voter_file_replaced` and `candidate_not_linked` name the command
-that removes a vote (not in the code yet — HIL-2793). Until then they only say
-that the vote has to be removed first.
+The refusals `voter_file_replaced`, `candidate_not_linked` and `no_majority`
+name the command that removes a vote, `cluster:vote:revoke`.
 
 **The command names a master, and the leader finds the pair.** When removing a
 vote, the leader takes the pair from its own record, so the vote can be removed
 even when its file is lost. When granting one, it takes the pair that the ready
 node has now, over the link to that node.
 
-The operator sees which refusal it was when granting a vote. The same holds when
-removing one (not in the code yet — HIL-2793).
+The operator sees which refusal it was, when granting a vote and when removing
+one. `acting_leader` and `last_vote` also say what has to be done first. Two of
+the refusals leave nothing to do, and the terminal command reports them as a
+success with the accepted voter set. `already_voter` answers a grant. `not_voter`
+answers a removal: the record holds no pair with that name, and the command
+prints `has no vote, nothing was removed`. It does not tell a misspelled name
+from a master whose vote is already gone, so compare the name with the voters
+in the line.
 
 ### R8. Recognizing a repeated command
 
-The command that grants a vote names the master and carries the number of the
-voter set it starts from and its own change identifier. The command that removes
-a vote carries the same three (not in the code yet — HIL-2793). The record keeps
+A command that grants or removes a vote names the master and carries the number
+of the voter set it starts from and its own change identifier. The record keeps
 the `changeId` of the change that created it. A repeat is recognized by this
 identifier alone: the leader does not compare the name of the master or the kind
 of the change.
@@ -404,18 +407,20 @@ or cancels the change by R4. Neither answer names a voter set.
 **In the code.** `VoterSetControl` carries out these rules. A master has it as
 `ClusterContext::voterSetControl()`, which is null on a worker node. Its
 `grant()`, `revoke()` and `read()` are the only way in. `ClusterLeaderCommands`
-calls `grant()` and `read()` for the [vote commands of the command
-port](command-server.md#vote-at-the-command-port). No production code calls
-`revoke()` yet: its command is marked above.
+calls each of them for its [vote command of the command
+port](command-server.md#vote-at-the-command-port).
 
-`cluster:vote:grant` makes an identifier, reads without a number, and sends the
-request for a vote once, with the number it has read. When the answer is lost or
-leaves the end open, it reads the change by the same identifier and number.
-After `vote outcome unknown` and `vote not granted` it prints both as
-`--change=<number>-<identifier>`, and a run with that option sends the same
-command again. A refusal that ends the run prints no such line: neither the
-refusal of a new command, nor that of a repeat once the readings confirm that
-its change was not started.
+`cluster:vote:grant` and `cluster:vote:revoke` follow one course, which
+`AbstractClusterVoteCommand` holds. The command makes an identifier, reads
+without a number, and sends its request once, with the number it has read. When
+the answer is lost or leaves the end open, it reads the change by the same
+identifier and number. After an unknown outcome, `vote not granted` and
+`vote not removed` it prints both as `--change=<number>-<identifier>`, and a run
+with that option sends the same command again. A refusal that ends the run prints
+no such line: neither the refusal of a new command, nor that of a repeat once the
+readings confirm that its change was not started. A removal prints none either
+when its answer was lost, its change was not started and the accepted voter set
+does not hold the name: that is `has no vote, nothing was removed`.
 
 The leader writes three INFO lines about a change:
 
@@ -470,10 +475,10 @@ file: with `{A#71,B#12,C#40}` in the record, the master `C#93` is not counted as
 that has just been admitted.
 
 The operator returns the vote with two ordinary commands, both naming `C`. The
-first removes the vote of `C#40` (not in the code yet — HIL-2793). The second is
-given once that change is accepted, and grants a vote to `C#93`. Neither command
-names a file number, because the leader finds the pair (R7). If the former vote
-has been removed already, only the grant is left to do.
+first, `cluster:vote:revoke`, removes the vote of `C#40`. The second,
+`cluster:vote:grant`, is given once that change is accepted, and grants a vote to
+`C#93`. Neither command names a file number, because the leader finds the pair
+(R7). If the former vote has been removed already, only the grant is left to do.
 
 **Slaves.** A slave has no local voter file or vote. Its diagnostic view has
 the positive record and threshold of its current directly linked leader while
@@ -508,7 +513,7 @@ effect for the cluster when R3 holds.
 | Removing a vote, 4 → 3 | The leader, asked by a command, under R2 and R7 | 3 → 2 | On a node at its "saved"; for the cluster when 2 of the new 3 have saved | If the leader is lost, R4 completes or cancels the change; a repeat of the command with the same identifier (R8) reports on it, or carries it out if it was canceled |
 | Restart of a master | The master itself, from its intact file | A majority of the `voters` in the last saved record | The master durably republishes its restored state before bind | A newer positive record can arrive by catch-up from a direct peer. A damaged file or failed save refuses startup |
 | A save that fails | The master itself | Unchanged, and the other nodes go on only while they see a majority | At once: no vote, no "saved" and no orders, then the whole node stops with an error | The next start has one of the [three outcomes](#the-record-and-the-file) |
-| Master with an empty disk | The master itself, by creating a new file number and taking a neighbor's record | Unchanged: the former pair stays in the list, and the new file does not count toward the threshold | When it has saved the neighbor's record | It has no vote until the operator returns it, as in the next row (not in the code yet — HIL-2793) |
+| Master with an empty disk | The master itself, by creating a new file number and taking a neighbor's record | Unchanged: the former pair stays in the list, and the new file does not count toward the threshold | When it has saved the neighbor's record | It has no vote until the operator returns it, as in the next row |
 | Returning that vote, 3 → 2 → 3 | The leader, asked by two commands that name the same master one after the other, each under R2 and R7 | 2 → 2 → 2, and between the commands it takes both remaining voters | For the cluster when both of the 2 have saved the removal, and then when 2 of the new 3 have saved the grant | As for removing and for granting a vote above |
 | Upgrade to this version | As in the first assembly, since no master has a file yet | As in the first assembly | As in the first assembly | As in the first assembly, waiting for the last master of the list (not in the code yet — HIL-2808) |
 
@@ -560,7 +565,7 @@ the start confirms its record by R4, like any other leader.
 **(g) An old list comes back.** A returning master uses its saved record and
 catches up from direct neighbors. A name in the initial list confers no vote
 when its exact pair is absent from the saved record. This check also applies
-after an operator removes a vote (not in the code yet — HIL-2793).
+after an operator removes a vote.
 
 **(h) The price of the window.** `A` leads `{A,B,C}` and grants a vote to `D`.
 `A` and `B` have saved the new record, then `A` and `D` are lost. `B` now needs
@@ -773,8 +778,7 @@ Decided by the project owner on 2026-12-22:
    a majority of the new voter set.
 4. **The first assembly waits for every master of the list.** A master that
    lost its disk starts with a new pair and no vote. Restoring its vote
-   requires an operator to remove the former one and to grant a new one
-   (not in the code yet — HIL-2793).
+   requires an operator to remove the former one and to grant a new one.
 5. **The upgrade to this version is a first assembly**
    (not in the code yet — HIL-2808).
 
@@ -787,8 +791,7 @@ Decided by the project owner on 2026-12-23:
 8. **A vote belongs to a master together with the number of its file.** The
    number is in the voter set and in the exchange between masters.
 9. **After a lost file the vote returns by two ordinary commands** that name the
-   master, one to remove the vote and one to grant it
-   (not in the code yet — HIL-2793).
+   master, one to remove the vote and one to grant it.
 10. **A newer record ends a candidate's attempt**, whichever way the record
     came. R5 also says how a late answer is told apart.
 
@@ -808,7 +811,7 @@ The accepted cost:
   exchange the numbers before a first assembly too.
 - **Two votes out of three after one lost file.** The third returns only after
   the two commands of the operator, and until then the cluster needs both of the
-  others (not in the code yet — HIL-2793).
+  others.
 - **A node with a broken disk leaves as a whole.** The work it hosts stops with
   it, although its process and its network are fine.
 
@@ -829,6 +832,4 @@ Rejected:
   [Consensus coordinator](daemon-lifecycle.md#consensus-coordinator-hil-339).
   What R5 adds to them is the poll before a campaign and the refusal while a
   leader is heard.
-- **The syntax of the operator's command that removes a vote** belongs to
-  HIL-2793.
 - **General disk diagnostics and changes to logging** are outside this page.

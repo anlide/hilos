@@ -104,6 +104,7 @@ final class PeerLeaderCommandDTOTest extends TestCase
      * @param ?int $number Number of the voter set the change starts from
      */
     #[TestWith(['cluster:vote:grant', 1])]
+    #[TestWith(['cluster:vote:revoke', 3])]
     #[TestWith(['cluster:vote:status', 4])]
     #[TestWith(['cluster:vote:status', null], 'a status request that has chosen no number')]
     public function testAVoteCommandNamesItsChangeAndTheNumberItStartsFrom(string $name, ?int $number): void
@@ -343,16 +344,18 @@ final class PeerLeaderCommandDTOTest extends TestCase
         $record = new VoterSetRecord(7, 2, [new VoterPair('Node-A', str_repeat('a', 32)), new VoterPair('Node-B', str_repeat('b', 32))],
             self::CHANGE_ID);
         $grant = 'cluster:vote:grant';
+        $revoke = 'cluster:vote:revoke';
         $status = 'cluster:vote:status';
         foreach ([
-            [$grant, 'accepted'], [$grant, 'in_flight'], [$status, 'accepted'], [$status, 'in_flight'], [$status, 'not_started'],
+            [$grant, 'accepted'], [$grant, 'in_flight'], [$revoke, 'accepted'], [$revoke, 'in_flight'],
+            [$status, 'accepted'], [$status, 'in_flight'], [$status, 'not_started'],
         ] as [$name, $result]) {
             yield "{$name} {$result}" => [
                 $name, new VoterChangeOutcome(VoterChangeResult::from($result), null, $record, 2),
                 ['result' => $result, 'refusal' => null, 'voterSet' => self::VOTER_SET, 'unlinked' => []],
             ];
         }
-        foreach ([$grant, $status] as $name) {
+        foreach ([$grant, $revoke, $status] as $name) {
             yield "{$name} unknown" => [
                 $name, new VoterChangeOutcome(VoterChangeResult::Unknown),
                 ['result' => 'unknown', 'refusal' => null, 'voterSet' => null, 'unlinked' => []],
@@ -365,6 +368,8 @@ final class PeerLeaderCommandDTOTest extends TestCase
         foreach ([
             [$grant, 'leader_unconfirmed'], [$grant, 'change_in_flight'], [$grant, 'stale_number'], [$grant, 'already_voter'],
             [$grant, 'voter_unavailable'], [$grant, 'voter_file_replaced'], [$grant, 'no_majority'], [$grant, 'candidate_not_ready'],
+            [$revoke, 'leader_unconfirmed'], [$revoke, 'change_in_flight'], [$revoke, 'stale_number'], [$revoke, 'not_voter'],
+            [$revoke, 'last_vote'], [$revoke, 'acting_leader'], [$revoke, 'no_majority'],
             [$status, 'leader_unconfirmed'], [$status, 'change_in_flight'], [$status, 'stale_number'],
         ] as [$name, $refusal]) {
             yield "{$name} refused: {$refusal}" => [
@@ -433,6 +438,9 @@ final class PeerLeaderCommandDTOTest extends TestCase
     #[TestWith([['command' => 'cluster:vote:grant', 'voterSetNumber' => 0, 'changeId' => '0123456789abcdef']], 'grant from number zero')]
     #[TestWith([['command' => 'cluster:vote:grant', 'voterSetNumber' => '1', 'changeId' => '0123456789abcdef']], 'number supplied as text')]
     #[TestWith([['command' => 'cluster:vote:grant', 'voterSetNumber' => 1, 'changeId' => '']], 'empty change')]
+    #[TestWith([['command' => 'cluster:vote:revoke', 'voterSetNumber' => 1]], 'removal without its change')]
+    #[TestWith([['command' => 'cluster:vote:revoke', 'voterSetNumber' => null, 'changeId' => '0123456789abcdef']], 'removal with no number chosen')]
+    #[TestWith([['command' => 'cluster:vote:revoke', 'voterSetNumber' => 0, 'changeId' => '0123456789abcdef']], 'removal from number zero')]
     #[TestWith([['command' => 'cluster:vote:status', 'changeId' => '0123456789abcdef']], 'status request without the number key')]
     #[TestWith([['command' => 'cluster:vote:status', 'voterSetNumber' => null]], 'status request without its change')]
     #[TestWith([['voterSetNumber' => null]], 'cordon with a number key')]
@@ -622,6 +630,38 @@ final class PeerLeaderCommandDTOTest extends TestCase
     #[TestWith([['result' => 'refused', 'refusal' => 'acting_leader'], 'Only the removal of a vote is refused for that reason'])]
     #[TestWith([['result' => 'refused', 'refusal' => 'not_voter'], 'Only the removal of a vote is refused for that reason'])]
     #[TestWith([
+        ['command' => 'cluster:vote:revoke', 'result' => 'refused', 'refusal' => 'already_voter'],
+        'Only the grant of a vote is refused for that reason',
+    ], 'removal: already_voter')]
+    #[TestWith([
+        ['command' => 'cluster:vote:revoke', 'result' => 'refused', 'refusal' => 'voter_unavailable'],
+        'Only the grant of a vote is refused for that reason',
+    ], 'removal: voter_unavailable')]
+    #[TestWith([
+        ['command' => 'cluster:vote:revoke', 'result' => 'refused', 'refusal' => 'voter_file_replaced'],
+        'Only the grant of a vote is refused for that reason',
+    ], 'removal: voter_file_replaced')]
+    #[TestWith([
+        ['command' => 'cluster:vote:revoke', 'result' => 'refused', 'refusal' => 'candidate_not_ready'],
+        'Only the grant of a vote is refused for that reason',
+    ], 'removal: candidate_not_ready')]
+    #[TestWith([
+        ['command' => 'cluster:vote:revoke', 'result' => 'refused', 'refusal' => 'candidate_not_linked', 'unlinked' => ['Node-C']],
+        'Only the grant of a vote is refused for that reason',
+    ], 'removal: candidate_not_linked')]
+    #[TestWith([
+        ['command' => 'cluster:vote:status', 'result' => 'refused', 'refusal' => 'already_voter'],
+        'Only the grant of a vote is refused for that reason',
+    ], 'status request: already_voter')]
+    #[TestWith([
+        ['command' => 'cluster:vote:status', 'result' => 'refused', 'refusal' => 'not_voter'],
+        'Only the removal of a vote is refused for that reason',
+    ], 'status request: not_voter')]
+    #[TestWith([
+        ['command' => 'cluster:vote:status', 'result' => 'refused', 'refusal' => 'no_majority'],
+        'Only a change of a vote is refused for that reason',
+    ], 'status request: no_majority')]
+    #[TestWith([
         ['voterSet' => null], 'Every answer of a leader names its voter set, and an unknown outcome names none',
     ], 'accepted without a voter set')]
     #[TestWith([
@@ -636,6 +676,9 @@ final class PeerLeaderCommandDTOTest extends TestCase
         'The missing masters belong to the refusal of a candidate that is not linked to them',
     ], 'a candidate that misses nobody')]
     #[TestWith([['result' => 'not_started'], 'Only a status request is told that its change was not started'])]
+    #[TestWith([
+        ['command' => 'cluster:vote:revoke', 'result' => 'not_started'], 'Only a status request is told that its change was not started',
+    ], 'a removal that was not started')]
     #[TestWith([['changeId' => 'fedcba9876543210'], 'An accepted change is the one its voter set was written by'])]
     public function testAVoteReplyThatContradictsItselfIsRejected(array $changes, string $reason): void
     {

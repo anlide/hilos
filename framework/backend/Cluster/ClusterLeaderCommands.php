@@ -20,6 +20,7 @@ use Hilos\Cluster\Placement\NodeUncordonOutcome;
 use Hilos\Constants\CliCommands;
 use Hilos\Core\Exception\LogicException;
 use Hilos\Environment\Exception\EnvException;
+use Hilos\HilosException;
 use Hilos\Utils\Logger;
 use Random\RandomException;
 use Throwable;
@@ -28,7 +29,9 @@ use Throwable;
 final readonly class ClusterLeaderCommands
 {
     /** @var list<string> Commands about one change of the voter set: each names the change and the number it starts from */
-    public const array VOTE_COMMANDS = [CliCommands::CLUSTER_VOTE_GRANT, ClusterCommandConstants::VOTE_STATUS_COMMAND];
+    public const array VOTE_COMMANDS = [
+        CliCommands::CLUSTER_VOTE_GRANT, CliCommands::CLUSTER_VOTE_REVOKE, ClusterCommandConstants::VOTE_STATUS_COMMAND,
+    ];
 
     /** @var list<string> Operator commands that only the current leader decides */
     public const array COMMANDS = [
@@ -150,6 +153,29 @@ final readonly class ClusterLeaderCommands
     }
 
     /**
+     * Asks the current leader to remove the vote of the named master.
+     *
+     * The answer comes as it does for {@see grantVote()}, and a caller that has lost it reads the change the same
+     * way. The leader writes the record inside its decision, so entropy that runs out in that turn stops a leader
+     * whose change has started already: the next leader completes or cancels it.
+     *
+     * @param string $nodeId Validated, nonempty id of the master that is to lose its vote
+     * @param int $voterSetNumber Number of the voter set the change starts from
+     * @param string $changeId Identifier of the change, the same in every repeat of the command
+     * @param int $deadlineAtMs Absolute UTC deadline for entering the decision and for its answer
+     * @param Closure(VoterChangeOutcome|ClusterLeaderCommandEnd): void $onOutcome Terminal callback
+     * @throws PeerTransportException When the node id or the identifier is empty, or the number is out of range
+     * @throws ClusterDisabledException When cluster mode is disabled
+     * @throws ClusterConfigurationException When the node config is missing or invalid
+     * @throws EnvException When a cluster env value cannot be read
+     * @throws RandomException When the peer transport cannot obtain entropy
+     */
+    public function revokeVote(string $nodeId, int $voterSetNumber, string $changeId, int $deadlineAtMs, Closure $onOutcome): void
+    {
+        $this->route(CliCommands::CLUSTER_VOTE_REVOKE, $nodeId, $deadlineAtMs, $onOutcome, voterSetNumber: $voterSetNumber, changeId: $changeId);
+    }
+
+    /**
      * Asks the current leader how a change of the voter set stands. It starts nothing.
      *
      * @param string $nodeId Validated, nonempty id of the master the change is about, echoed in the answer and not compared
@@ -181,7 +207,7 @@ final readonly class ClusterLeaderCommands
      * @throws ClusterDisabledException When cluster mode is disabled
      * @throws ClusterConfigurationException When the node config is missing or invalid
      * @throws EnvException When a cluster env value cannot be read
-     * @throws RandomException When the peer transport cannot obtain entropy
+     * @throws RandomException When the peer transport cannot obtain entropy; a removal of a vote can have started
      */
     public function execute(PeerLeaderCommandDTO $request, int $deadlineAtMs, Closure $onOutcome): void
     {
@@ -225,10 +251,10 @@ final readonly class ClusterLeaderCommands
             $voters = $this->cluster->voterSetControl();
             if ($voters === null) {
                 $onOutcome(ClusterLeaderCommandEnd::NotLeader);
-            } elseif ($request->command === CliCommands::CLUSTER_VOTE_GRANT) {
-                $this->startGrant($voters, $request, $complete, $onOutcome);
-            } else {
+            } elseif ($request->command === ClusterCommandConstants::VOTE_STATUS_COMMAND) {
                 $complete($voters->read($request->changeId, $request->voterSetNumber));
+            } else {
+                $this->startVoterChange($voters, $request, $complete, $onOutcome);
             }
             return;
         }
@@ -237,18 +263,25 @@ final readonly class ClusterLeaderCommands
     }
 
     /**
-     * Starts the grant with a callback that never throws, as {@see VoterSetControl::grant()} demands: it is called
+     * Starts a grant or a removal with a callback that never throws, as {@see VoterSetControl} demands: it is called
      * from the consensus turn of the master. An answer that could not be built or handed over ends as unknown,
      * because the change itself stands whatever became of its answer.
      *
+     * A removal writes its record inside the call, so a failure that comes out of it finds the change started. It
+     * goes to the log and no further: the control tells the caller the answer on a later turn.
+     *
+     * Entropy that runs out goes on for both and stops this node. A grant has started nothing by then. A started
+     * removal is completed or canceled by the next leader, and the caller, left without an answer or told unknown,
+     * reads how it ended.
+     *
      * @param VoterSetControl $voters Control of this master
-     * @param PeerLeaderCommandDTO $request Command that gives a vote
+     * @param PeerLeaderCommandDTO $request Command that gives or removes a vote
      * @param Closure(VoterChangeOutcome): void $complete Judges the outcome by the deadline and the term, and tells the caller
      * @param Closure(ClusterLeaderCommandEnd): void $onOutcome Terminal callback
-     * @throws PeerTransportException When the request names no change
-     * @throws RandomException When the request to the candidate cannot obtain entropy
+     * @throws PeerTransportException When a grant names no change
+     * @throws RandomException When the request to the candidate, or the publication of a removal, cannot obtain entropy
      */
-    private function startGrant(VoterSetControl $voters, PeerLeaderCommandDTO $request, Closure $complete, Closure $onOutcome): void
+    private function startVoterChange(VoterSetControl $voters, PeerLeaderCommandDTO $request, Closure $complete, Closure $onOutcome): void
     {
         $answer = static function (VoterChangeOutcome $outcome) use ($request, $complete, $onOutcome): void {
             foreach ([static fn () => $complete($outcome), static fn () => $onOutcome(ClusterLeaderCommandEnd::Unknown)] as $tell) {
@@ -261,6 +294,15 @@ final readonly class ClusterLeaderCommands
                 }
             }
         };
+        if ($request->command === CliCommands::CLUSTER_VOTE_REVOKE) {
+            try {
+                $voters->revoke($request->nodeId, $request->voterSetNumber, $request->changeId, $answer);
+            } catch (HilosException $failure) {
+                Logger::error("Leader command {$request->command} for node {$request->nodeId}, change '{$request->changeId}':"
+                    . " failed after its record was saved: {$failure->getMessage()}");
+            }
+            return;
+        }
         try {
             $voters->grant($request->nodeId, $request->voterSetNumber, $request->changeId, $answer);
         } catch (LogicException $failure) {

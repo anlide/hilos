@@ -122,6 +122,7 @@ HELP;
                 CliCommands::CLUSTER_UNCORDON,
                 CliCommands::CLUSTER_JOIN,
                 CliCommands::CLUSTER_VOTE_GRANT,
+                CliCommands::CLUSTER_VOTE_REVOKE,
             ],
             'Database Migrations' => [
                 CliCommands::MIGRATION_UP,
