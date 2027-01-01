@@ -203,7 +203,8 @@ does not enlarge that exception or authorize arbitrary SQL from readers.
 [Browser Visits](analytics.md#browser-visits) defines the published input and
 visit numbers. Its [interval reader](analytics.md#visit-storage) selects
 states by source time. Page readiness alone proves no continuous coverage.
-[Visit Cube](analytics.md#visit-cube) describes the planned calculations.
+[Visit Cube](analytics.md#visit-cube) describes the calculations, built
+and planned.
 [What a reader can use](analytics.md#what-a-reader-can-use) covers the ORM
 read path and availability during ordinary replacement. The reset rules
 below belong to HIL-2337.
@@ -232,12 +233,23 @@ registry of settings (not in the code yet — HIL-2868).
 |---|---|---|
 | Project zone changes on restart | All current project cubes and their dependent results | The published visits themselves (not in the code yet — HIL-2868) |
 | Visit cube definition changes | That cube and its hourly and daily summaries | Published visits and independent cubes and results (not in the code yet — HIL-2868) |
-| Only the daily rule changes | Daily summaries and their dependents | The cube and hourly summaries (not in the code yet — HIL-2868) |
+| Only the daily summary rule changes | Daily summaries and their dependents | The cube and hourly summaries (not in the code yet — HIL-2868) |
 | Only the hourly summary rule changes | Hourly summaries and their dependents | The cube and independent daily summaries (not in the code yet — HIL-2868) |
 | Restart or handover with unchanged conditions | Nothing | The recorded basis and current attempt (not in the code yet — HIL-2868) |
 | Personal zone, locale or journal byte limit changes | Nothing | The project calendar and shared results (not in the code yet — HIL-2868) |
 | New facts for an open period or an advancing cutoff | No basis reset | The recorded basis and closed periods (not in the code yet — HIL-2868) |
 | New input publication at the same cutoff | No basis reset | The recorded basis and closed periods (not in the code yet — HIL-2868) |
+
+Which visits belong to a day is part of the visit cube definition, because
+the cube stores each hour's change of the day count
+([Counting a visit once per period](analytics.md#counting-a-visit-once-per-period)).
+Raise `AnalyticsVisitCube::RULE_VERSION` when the same states would fill
+a cell differently. Such a change invalidates the hours together with
+the days (not in the code yet — HIL-2868) in one reset
+(not in the code yet — HIL-2869).
+The daily summary rule is only how the summary adds and publishes those
+stored changes. Changing it leaves `RULE_VERSION` alone. Its own version
+comes with the daily summaries (not in the code yet — HIL-2850).
 
 For [ordinary processing](analytics.md#advancing-the-open-period), use
 the new publication's identity to find pending work even when its date
@@ -387,8 +399,10 @@ publication (not in the code yet — HIL-2851).
 **Selective reset.** Assume two separate guest visits on 15 January 2026
 UTC, 10:02–10:04 and 10:08–10:10, with full coverage from midnight and
 whole hourly and daily summaries through 10:15Z. Changing only the daily
-rule leaves the cube and the 10:00 hour valid at **2 as of 10:15Z**
+summary rule leaves the cube and the 10:00 hour valid at **2 as of 10:15Z**
 (not in the code yet — HIL-2868).
+A change in which visits belong to the day is a cube definition change
+and invalidates the 10:00 hour too (not in the code yet — HIL-2868).
 After the reset commits, withhold the daily count and date until the new
 whole daily summary is ready (not in the code yet — HIL-2871).
 

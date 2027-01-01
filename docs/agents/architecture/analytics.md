@@ -2252,7 +2252,15 @@ Today's [Overview](#the-section-and-its-phase-1-screens) counts browser
 sessions using [period starts in the reader's zone](time-zones.md#analytics-calendar-period-starts).
 The page holds its first valid snapshot. The rules below apply the
 [research design for calculated results](calculated-results.md#scope-and-status)
-to visits. They specify no schema, locking mechanism or callable API.
+to visits. They specify no schema or locking mechanism.
+
+[AnalyticsVisitCube](../../../framework/backend/Core/Analytics/AnalyticsVisitCube.php)
+calculates the cells of one project hour. Take the answer for an hour or
+a day only from
+[AnalyticsVisitCubeTotal](../../../framework/backend/Core/Analytics/AnalyticsVisitCubeTotal.php).
+Their first production callers are the cube agent
+(not in the code yet — HIL-2847) and the summary agent
+(not in the code yet — HIL-2850).
 
 ### From published visits to summaries
 
@@ -2263,6 +2271,14 @@ to visits. They specify no schema, locking mechanism or callable API.
 - For the first build, read [intervals](#visit-storage) from one eligible
   visit publication in bounded pages, without reconstructing sessions,
   gaps, actors or visit numbers from raw events (not in the code yet — HIL-2847).
+- Give the cube of one hour every state of that publication that applies
+  at some moment from `L − 1 ms` through `R`, or from `L` in the first
+  hour of a day, in any order and in pages of any size. A state that
+  applies throughout that stretch and whose visit certainly ended before
+  `L` may be left out.
+- Read those states with `readSlices()` at `asOfTs = R` and
+  `fromTs = L − 1 ms`, or `fromTs = L` in the first hour of a day
+  (not in the code yet — HIL-2847).
 - If the publication changes between pages, discard the unfinished selection
   and start again on one eligible publication (not in the code yet — HIL-2847).
 - Build history without holding up collection or visit publication and
@@ -2290,8 +2306,7 @@ calendar that resolves these periods.
   such period.
 - Distinguish repeated local hours by absolute interval and offset. A skipped
   hour is no period.
-- Omit a skipped hour from the counts entirely instead of reporting zero
-  (not in the code yet — HIL-2843).
+- Omit a skipped hour from the counts entirely instead of reporting zero.
 - Follow actual transitions, including half-hour changes and days lasting
   23 or 25 hours, without assuming a fixed period length.
 
@@ -2299,37 +2314,56 @@ calendar that resolves these periods.
 
 Count each distinct visit intersecting a real project hour once, using
 the group proven at that hour's right edge (`guest`, `signed_in` or
-`unknown`) (not in the code yet — HIL-2843).
-Keep identities, addresses and action contents out of the cells
-(not in the code yet — HIL-2843).
+`unknown`).
+Keep identities, addresses and action contents out of the cells.
 
-For a cutoff before `L` there is no answer for that period
-(not in the code yet — HIL-2843).
+For a cutoff before `L` there is no answer for that period.
 Otherwise require [continuous coverage](#coverage-and-lag) from `L` through
-`R = min(N − 1 ms, confirmed cutoff)` inclusive (not in the code yet — HIL-2843).
+`R = min(N − 1 ms, confirmed cutoff)` inclusive.
+`AnalyticsCubeWindow::within()` applies both rules to the confirmed
+interval its caller passes.
 Use the states applicable at this hour's `R` even when the first build
 runs much later (not in the code yet — HIL-2847).
 
 | Hourly quantity | Distinct visits to count |
 |---|---|
-| Starts | Visits starting from `L` through `R` inclusive (not in the code yet — HIL-2843) |
-| Carried in | Visits starting **before** `L` and still present at `L`, including a close exactly at `L` (not in the code yet — HIL-2843) |
-| Hour | Add the two disjoint counts for that hour (not in the code yet — HIL-2843) |
+| Starts | Visits starting from `L` through `R` inclusive |
+| Carried in | Visits starting **before** `L` and still present at `L`, including a close exactly at `L` |
+| Hour | Add the two disjoint counts for that hour |
+
+A cell belongs to one group in one hour. It stores that sum, not its two
+parts, and the signed change the hour makes to the day count. What has
+no exact answer is stored as a count beside each of them, never as null:
+a sum that skips a null would pass for an exact one.
 
 - For a confirmed close this gives the [intersection rule](#reading-visits)
-  `start ≤ R` and `end ≥ L` (not in the code yet — HIL-2843).
+  `start ≤ R` and `end ≥ L`.
 - A close at 11:00 touches the 11:00 hour, while a start at 11:00 contributes
-  nothing to the 10:00 hour (not in the code yet — HIL-2843).
+  nothing to the 10:00 hour.
 - For a day require continuous coverage from its start through its own
   `R`, including any partial last hour (not in the code yet — HIL-2850).
-- With exact evidence, the **daily total** is the sum of starts in those
-  hours plus visits carried across the start of the day once each
-  (not in the code yet — HIL-2850).
-- For the **daily breakdown**, follow group changes within the day and
-  count each visit once in its group at the day's `R`, using one ready cube
-  publication (not in the code yet — HIL-2850).
-- Do not sum hourly totals or assign a visit to its initial group by
-  summing hourly starts per group (not in the code yet — HIL-2850).
+- Use `AnalyticsVisitCubeTotal::day()` to add the stored day changes of
+  every hour, starting with the first hour of the day and using one ready
+  cube publication (not in the code yet — HIL-2850). Count each visit once
+  in its group at the day's `R`. Do not add hourly counts.
+- In the first hour the day change is the day's count at `R`. In each
+  later hour it is the day's count at that hour's `R` minus the day's
+  count at `L − 1 ms`.
+- Pass the hours of one day in order. `day()` refuses a day without its
+  first hour, a break between hours, an hour of another day and a partial
+  hour before the last.
+- The hours of a day can come from different visit publications. Their
+  changes add up exactly when both hours at a seam see the same states
+  at `L − 1 ms`. A later visit publication must leave the states at already
+  closed moments unchanged, including for open visits whose connection
+  is in doubt (not in the code yet — HIL-3047). A group whose changes add
+  up to less than zero has no exact count.
+- Mark a group's day count incomplete if any of its hours is incomplete
+  or undecided, or if the day has no exact count. An hour without an exact
+  count is incomplete too.
+- The cells answer for project hours and days only. Do not add days into
+  a week, a month or another range: a visit across midnight counts in
+  both days.
 - For both the current hour and the current day say through which instant
   the answer holds (not in the code yet — HIL-2851).
 
@@ -2339,23 +2373,37 @@ runs much later (not in the code yet — HIL-2847).
   with that cutoff, even across midnight without another event
   (not in the code yet — HIL-2849).
 - An [unknown end](#presence-in-one-browser-session) alone proves no further
-  presence (not in the code yet — HIL-2843).
+  presence.
 - Withhold the exact count for a period and group if possible ends give
-  different contributions (not in the code yet — HIL-2843).
+  different contributions. The total has no exact count then, and the
+  other groups keep theirs.
 - If all possible ends agree, keep the count and flag the incomplete
-  evidence (not in the code yet — HIL-2843).
+  evidence.
+- Judge what is undecided at each period's own `R`. A dispute settled
+  later in the same day gives the day its count back and leaves the
+  closed hour without one.
 - Preserve proven presence in a covered hour on a continuing connection
-  even if a dispute affects the count in the hour of opening (not in the code yet — HIL-2843).
+  even if a dispute affects the count in the hour of opening.
 - Require evidence at `L` for a carry and evidence of a transition for a
   change of group, even if a [state resumes](#visit-storage) by `R` after
-  a gap at `L` (not in the code yet — HIL-2843).
+  a gap at `L`. A visit that started before `L`, has no state at `L` and
+  has one at `R` leaves the hour without an exact count for its group at
+  `R` and flags it incomplete.
+- For the day look for the gap at the seam with the previous hour,
+  `L − 1 ms`, and in the first hour of the day at `L`. A visit that started
+  before the day, has no state there and has one at `R` leaves every group
+  of the day without an exact count through the end of that day: its
+  presence at the start of the day is not handed from hour to hour.
+- When late proof joins two visits, take the vanished visit out of the
+  day's count only if that day counted it. A visit closed before the day
+  takes nothing from it. The change belongs to the hour where the join
+  takes effect, and earlier hours keep their cells.
 - Follow the [actor evidence](#who-acted-and-what-counts) through `R`,
-  counting a takeover for the administrator and leaving the target out
-  (not in the code yet — HIL-2843).
+  counting a takeover for the administrator and leaving the target out.
 - Once input is settled, keep a proven visit with no participant proof
   in `unknown` for that edge, including it in the total without assigning
-  it to guests or signed-in visitors (not in the code yet — HIL-2843).
-- An unassigned action alone cannot establish a visit (not in the code yet — HIL-2843).
+  it to guests or signed-in visitors.
+- An unassigned action alone cannot establish a visit.
 
 ### Coverage and lag
 
@@ -2530,13 +2578,17 @@ and ready results. Visits start on the 15th. Times omit zero seconds and
 milliseconds. Hours and days appear in chronological order.
 The [participant examples](#examples) explain the last two rows.
 
-| Input | Hourly cube | Daily summary |
-|---|---|---|
-| Guest 10:50–11:10 | 10:00 and 11:00 hours — 1, 1 (not in the code yet — HIL-2843) | 15 January — 1 (not in the code yet — HIL-2850) |
-| Guest 10:50–11:10 plus a separate guest visit 11:15–11:20 | 10:00 and 11:00 hours — 1, 2 (not in the code yet — HIL-2843) | 15 January — 2 (not in the code yet — HIL-2850) |
-| Signed in 23:50–00:10 | 23:00 and 00:00 hours — 1, 1 (not in the code yet — HIL-2843) | 15 and 16 January — 1, 1 (not in the code yet — HIL-2850) |
-| Guest from 09:00, failed sign-in, success at 09:05, disconnect at 09:10 without return | 09:00 hour — 1 guest and 1 signed in, total 2 (not in the code yet — HIL-2843) | 1 guest and 1 signed in, total 2 (not in the code yet — HIL-2850) |
-| Administrator 10:00–10:10, takeover 10:05–10:08 | 10:00 hour — 3 signed-in visits by the administrator, 0 by the target (not in the code yet — HIL-2843) | 3 signed-in visits by the administrator, 0 by the target (not in the code yet — HIL-2850) |
+| Input | Hourly cube | Day change in those hours | Daily summary |
+|---|---|---|---|
+| Guest 10:50–11:10 | 10:00 and 11:00 hours — 1, 1 | +1, 0 | 15 January — 1 (not in the code yet — HIL-2850) |
+| Guest 10:50–11:10 plus a separate guest visit 11:15–11:20 | 10:00 and 11:00 hours — 1, 2 | +1, +1 | 15 January — 2 (not in the code yet — HIL-2850) |
+| Signed in 23:50–00:10 | 23:00 and 00:00 hours — 1, 1 | +1 for 15 January, +1 for 16 January | 15 and 16 January — 1, 1 (not in the code yet — HIL-2850) |
+| Guest from 09:00, failed sign-in, success at 09:05, disconnect at 09:10 without return | 09:00 hour — 1 guest and 1 signed in, total 2 | +1 guest, +1 signed in | 1 guest and 1 signed in, total 2 (not in the code yet — HIL-2850) |
+| Administrator 10:00–10:10, takeover 10:05–10:08 | 10:00 hour — 3 signed-in visits by the administrator, 0 by the target | +3 signed in | 3 signed-in visits by the administrator, 0 by the target (not in the code yet — HIL-2850) |
+
+In the first row the hours hold 1 and 1 and the day holds 1: the visit is
+carried into the 11:00 hour and starts nothing there, so that hour changes
+the day by 0. A day is the sum of its changes, never of its hours.
 
 **Still connected at midnight.** Keep the signed-in connection from 23:50
 open without further actions. For this variant coverage runs from 15 January
@@ -2544,8 +2596,8 @@ open without further actions. For this variant coverage runs from 15 January
 
 | Cutoff | Hourly contribution | Daily calculation | Ready daily answer |
 |---|---|---|---|
-| 15 January 23:55Z | 1 in the 23:00 hour (not in the code yet — HIL-2849) | One start gives 1 for the 15th (not in the code yet — HIL-2850) | Show the ready count for the 15th as of 23:55Z (not in the code yet — HIL-2851). The 16th has no answer at this cutoff (not in the code yet — HIL-2851). |
-| 16 January 00:05Z | 1 in the 00:00 hour without a new start (not in the code yet — HIL-2849) | Zero starts plus one visit carried in gives 1 for the 16th (not in the code yet — HIL-2850) | Show the ready count for the 16th as of 00:05Z (not in the code yet — HIL-2851) |
+| 15 January 23:55Z | 1 in the 23:00 hour (not in the code yet — HIL-2849) | One start, a day change of +1 in the 23:00 hour, gives 1 for the 15th (not in the code yet — HIL-2850) | Show the ready count for the 15th as of 23:55Z (not in the code yet — HIL-2851). The 16th has no answer at this cutoff (not in the code yet — HIL-2851). |
+| 16 January 00:05Z | 1 in the 00:00 hour without a new start (not in the code yet — HIL-2849) | Zero starts plus one visit carried in, a day change of +1 in the first hour, gives 1 for the 16th (not in the code yet — HIL-2850) | Show the ready count for the 16th as of 00:05Z (not in the code yet — HIL-2851) |
 
 When coverage advances to 00:05Z with the same visit rows, the cube agent
 finds the advance in the committed visit publication even if the notice is
@@ -2560,7 +2612,8 @@ locally 02:50 +02:00 to 02:10 +01:00.
 
 - The 25-hour day has two 02:00 hours starting at 00:00Z and 01:00Z
   respectively.
-- Each hour counts 1 guest visit (not in the code yet — HIL-2843).
+- Each hour counts 1 guest visit. The first changes the day by +1 and
+  the second by 0.
 - The ready summary for 25 October counts 1 guest visit (not in the code yet — HIL-2850).
 
 ### Late proof and new activity
@@ -2605,8 +2658,9 @@ same opening and local sequence. Assume no later change of group.
 - Once the input through 10:59:59.999 is confirmed, close the 10:00
   hour with one `unknown` visit and keep it unchanged after 11:01
   (not in the code yet — HIL-2848).
-- Through 11:01 the 11:00 hour has one guest carried in and no start
-  (not in the code yet — HIL-2843).
+- Through 11:01 the 11:00 hour has one guest carried in and no start.
+  The day changes are +1 `unknown` in the 10:00 hour, then +1 guest and
+  −1 `unknown` in the 11:00 hour.
 - Through 11:01 and at the covered end of the day, one start and no
   midnight carry give one visit, now in the guest group
   (not in the code yet — HIL-2850).
@@ -2637,10 +2691,11 @@ opens at 09:00 and ends somewhere between 09:59 and 10:00 inclusive.
 For this variant, assume a return at 10:01:00.001 and a final close at 10:10,
 with only those two connections.
 
-- The 09:00 hour counts 1 visit with incomplete evidence
-  (not in the code yet — HIL-2843).
+- The 09:00 hour counts 1 visit with incomplete evidence and changes the
+  day by +1.
 - The 10:00 hour could have 1 or 2 visits depending on whether the first
-  visit touches 10:00 (not in the code yet — HIL-2843).
+  visit touches 10:00. It has no exact count and changes the day by +1,
+  for the return.
 - Even the latest possible first end leaves a gap of 60 001 ms before
   the return, so two starts give a daily count of 2 with incomplete
   evidence (not in the code yet — HIL-2850).

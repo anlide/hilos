@@ -18,7 +18,7 @@ use Hilos\Hilos;
  * runtime state is read, and nothing is kept between calls. Neighboring periods meet without
  * gaps or overlaps, and every day is made of whole hours.
  *
- * SCAFFOLD: no production caller yet; the hourly visit cube reads it first (HIL-2843).
+ * SCAFFOLD: no production caller yet; the builder of the hourly visit cube reads it first (HIL-2847).
  */
 final class ProjectCalendar
 {
