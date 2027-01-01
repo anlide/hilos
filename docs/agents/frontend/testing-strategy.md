@@ -381,7 +381,7 @@ permits these six paths.
 | SDK | Modal spec | Popup spec |
 |---|---|---|
 | Vue | [Vue modal](../../../framework/frontend/stands/e2e/tests/vue/modal/modal-geometry.spec.ts) | [PMD popup](../../../demo/pmd/tests/e2e/tests/popup-geometry.spec.ts) |
-| React | [Solar System Model modal](../../../demo/solar-system-model/tests/e2e/tests/modal-geometry.spec.ts) | [Ecommerce Shop popup](../../../demo/ecommerce-shop/tests/e2e/tests/popup-geometry.spec.ts) |
+| React | [React modal](../../../framework/frontend/stands/e2e/tests/react/modal/modal-geometry.spec.ts) | [Ecommerce Shop popup](../../../demo/ecommerce-shop/tests/e2e/tests/popup-geometry.spec.ts) |
 | Angular | [Online Testing modal](../../../demo/online-testing/tests/e2e/tests/modal-geometry.spec.ts) | [Online Testing popup](../../../demo/online-testing/tests/e2e/tests/popup-geometry.spec.ts) |
 
 When an allowed spec moves, replace its old exact path in the allowlist with
@@ -1064,8 +1064,10 @@ built page with `standPath(import.meta.url)` and open it with `openTableFixture`
 which waits for the fixture's readiness marker.
 `registerModalGeometryScenarios(test, expect, path)` uses the same path for
 both ways of opening the fixture. The path defaults to
-`/__modal_geometry/index.html` for the React and Angular demo specs. The Vue
-spec passes `standPath(import.meta.url)`, which resolves to `/vue/modal/`.
+`/__modal_geometry/index.html` for the Angular demo spec. The Vue and React
+specs pass `standPath(import.meta.url)`, which resolves to `/vue/modal/` and
+`/react/modal/`. Angular remains a consumer of the default until its modal
+moves (not in the code yet — HIL-2937).
 
 From `demo/*/tests/e2e/tests/`, both homes are reached directly:
 
@@ -2523,8 +2525,8 @@ that it fits in the visible scrollport.
 #### Movement
 
 Bookmark what must stay put, act, wait for the expected state, then call
-`unchanged()` on the original bookmark. The Vue stand and the React and
-Angular demo specs all call
+`unchanged()` on the original bookmark. The Vue and React stands and the
+Angular demo spec all call
 [`registerModalGeometryScenarios`](../../../framework/frontend/e2e/modalGeometryScenarios.ts),
 which registers “a long body scrolls inside the dialog while its head and foot
 stay on screen”: the end of the text starts outside the viewport, and bringing
@@ -2911,7 +2913,7 @@ backend require a running daemon. A static SDK stand needs only its built
 page and assets, even though today's demo cycle also starts the backend.
 See [build-and-docker.md](build-and-docker.md) for the environment.
 
-For the Vue modal, use the [standalone build and run](#standalone-build-and-run).
+For the Vue and React modals, use the [standalone build and run](#standalone-build-and-run).
 Demos still build the fixtures they carry during `test:e2e-build` and run
 their specs through the demo's Playwright entry. Use [the demo cycle below](#running-the-whole-suite)
 for those fixtures. Keep the [static entry helper](#opening-a-product-page-or-a-component-stand)
@@ -2933,7 +2935,7 @@ for the additional accessibility consumers and the separate sorting changes.
 | SDK | modal | popup | date-time-picker | table |
 |---|---|---|---|---|
 | vue | [`/vue/modal/`](../../../framework/frontend/stands/vue/modal/index.html) | Move from `pmd` (not in the code yet — HIL-2928) | Move from `chat` (not in the code yet — HIL-2929) | Move from `pmd` (not in the code yet — HIL-2930) |
-| react | Move from `solar-system-model` (not in the code yet — HIL-2933) | Move from `ecommerce-shop` (not in the code yet — HIL-2934) | Move from `ecommerce-shop` (not in the code yet — HIL-2935) | Move from `solar-system-model` (not in the code yet — HIL-2936) |
+| react | [`/react/modal/`](../../../framework/frontend/stands/react/modal/index.html) | Move from `ecommerce-shop` (not in the code yet — HIL-2934) | Move from `ecommerce-shop` (not in the code yet — HIL-2935) | Move from `solar-system-model` (not in the code yet — HIL-2936) |
 | angular | Move from `online-testing` (not in the code yet — HIL-2937) | Move from `online-testing` (not in the code yet — HIL-2938) | Move from `online-testing` (not in the code yet — HIL-2939) | Move from `online-testing` (not in the code yet — HIL-2940) |
 
 ### Standalone build and run
@@ -2962,10 +2964,11 @@ for the additional accessibility consumers and the separate sorting changes.
    before launching Playwright. The config requires an HTTPS root in
    `BASE_URL` and verifies the built list and its `index.html` files.
    The command fails on an empty selection and rejects `--pass-with-no-tests`.
-4. Opening `/vue/modal/` directly and pressing F5 load the same built page and
-   its assets. The catalog at the root of the server, `https://localhost:8449/`,
-   lists the built stands and links to `/<frontend>/<component>/`. On a machine
-   that runs the preview lane, `https://stands.hilos/` shows the same server; see
+4. Opening `/vue/modal/` or `/react/modal/` directly and pressing F5 load the
+   same built page and its assets. The catalog at the root of the server,
+   `https://localhost:8449/`, lists the built stands and links to
+   `/<frontend>/<component>/`. On a machine that runs the preview lane,
+   `https://stands.hilos/` shows the same server; see
    [Published ports bind to loopback](build-and-docker.md#published-ports-bind-to-loopback-the-bind-host-knob).
 
 The three SDK projects take their local specs from
@@ -2975,11 +2978,14 @@ page needs no entry there. The test follows the page's link from the catalog,
 waits for the page's `main`, reloads and waits again. A script, stylesheet or
 font that failed to load on the way turns it red.
 After a successful build, select by local file, test name or project. For the
-Vue modal, use its local spec path or the `modal geometry` group title.
+Vue or React modal, use its local spec path or the `modal geometry` group
+title.
 
 ```bash
 composer run test:framework:frontend:stands:e2e -- tests/vue/modal/modal-geometry.spec.ts
+composer run test:framework:frontend:stands:e2e -- tests/react/modal/modal-geometry.spec.ts
 composer run test:framework:frontend:stands:e2e -- --project=vue --grep 'modal geometry' --repeat-each=3
+composer run test:framework:frontend:stands:e2e -- --project=react --grep 'modal geometry'
 composer run test:framework:frontend:stands:e2e -- tests/catalog.spec.ts
 ```
 

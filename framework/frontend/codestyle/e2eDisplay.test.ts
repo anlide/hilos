@@ -88,7 +88,7 @@ const THEME_SPECS = [
  */
 const GEOMETRY_STANDS = [
   'framework/frontend/stands/e2e/tests/vue/modal/modal-geometry.spec.ts',
-  'demo/solar-system-model/tests/e2e/tests/modal-geometry.spec.ts',
+  'framework/frontend/stands/e2e/tests/react/modal/modal-geometry.spec.ts',
   'demo/online-testing/tests/e2e/tests/modal-geometry.spec.ts',
   'demo/pmd/tests/e2e/tests/popup-geometry.spec.ts',
   'demo/ecommerce-shop/tests/e2e/tests/popup-geometry.spec.ts',
@@ -259,6 +259,8 @@ it('refuses the screens of the stand in a geometry file the list does not name',
     // The former demo carrier and a same-named spec beside the current one.
     'demo/pmd/tests/e2e/tests/modal-geometry.spec.ts',
     'framework/frontend/stands/e2e/tests/vue/popup/modal-geometry.spec.ts',
+    'demo/solar-system-model/tests/e2e/tests/modal-geometry.spec.ts',
+    'framework/frontend/stands/e2e/tests/react/popup/modal-geometry.spec.ts',
     // A table's stand spec, which is checked at the desktop width alone.
     'framework/frontend/stands/e2e/tests/vue-table.spec.ts',
   ]

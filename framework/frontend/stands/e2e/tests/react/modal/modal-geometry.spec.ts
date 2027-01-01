@@ -1,5 +1,6 @@
-import { registerModalGeometryScenarios } from '../../../../../framework/frontend/e2e/modalGeometryScenarios.js'
-import { expect, test } from '../test.js'
+import { registerModalGeometryScenarios } from '../../../../../e2e/modalGeometryScenarios.js'
+import { standPath } from '../../../stand.js'
+import { expect, test } from '../../../test.js'
 
 // spec-owner: stand — the modal geometry fixture, no product involved
 
@@ -12,6 +13,6 @@ const SCREENS = [
 for (const screen of SCREENS) {
   test.describe(`modal geometry at ${screen.width}`, () => {
     test.use({ viewport: screen, colorScheme: 'light' })
-    registerModalGeometryScenarios(test, expect)
+    registerModalGeometryScenarios(test, expect, standPath(import.meta.url))
   })
 }

@@ -636,7 +636,7 @@ new build shows after a reload, without a restart.
 is the page's address under `dist`:
 
 ```json
-{"pages":[{"sdk":"vue","component":"modal","path":"/vue/modal/"}]}
+{"pages":[{"sdk":"vue","component":"modal","path":"/vue/modal/"},{"sdk":"react","component":"modal","path":"/react/modal/"}]}
 ```
 
 The catalog is made from the same pages: a row per component, by name, a column
