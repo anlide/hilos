@@ -594,7 +594,17 @@ mismatch and orphan cases plus section navigation, one person's tabs and rights,
 theme delivery and protected mode with manual maintenance across masters. Its
 existing sessions journey also checks raw numeric session/connection moments on
 two physical masters and a new session arriving on the subscribed socket without
-reload, followed by the original cross-master sign-out; point it with
+reload, followed by the original cross-master sign-out. A separate live scenario
+checks two admin name changes in the open profile, one before and one after a
+move of the person's agent between nodes. The original socket receives the
+server's resubscribe request and sends one recovery subscribe request. The
+new owner delivers the first saved name and survives an expired idle check
+before the second change. The stand probe observes the recovered profile
+subscription on the serving worker and its removal after navigating home. The
+test then ages the same owner and confirms the same worker's idle stop, the stop
+in the daemon journal and the placement's disappearance from the original
+leader's view. The document and socket stay open and the recovery request stays
+unique through that confirmation. Point the step at these tests with
 `-- sessions.spec.ts`.
 The theme spec checks settings on all three masters, choices and reset between
 independent account sessions, new tabs, and stale Dark reconnect without adoption;

@@ -71,7 +71,10 @@ final class WorkerConstants
     /** Test-only request for the local worker's bounded account erasure capture. */
     public const string MESSAGE_TEST_ACCOUNT_OPERATION_PROBE = 'test_account_operation_probe';
 
-    /** Test-only local capture state or refusal on the same worker connection. */
+    /**
+     * Test-only worker-local probe state, which may include a profile subscription observation,
+     * or a refusal on the same worker connection.
+     */
     public const string MESSAGE_TEST_ACCOUNT_OPERATION_PROBED = 'test_account_operation_probed';
 
     /** Test-only mutation of a current agent cron rule's pause set. */

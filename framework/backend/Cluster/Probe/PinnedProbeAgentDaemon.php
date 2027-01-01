@@ -11,10 +11,9 @@ use Hilos\Core\Agent\Exception\AgentIndexRequiredException;
 /**
  * Daemon proxy for the pinned probe, the agent a planned move leaves where it is (HIL-2795).
  *
- * It declares neither a cost nor a capability tag, and both omissions are the point: it takes the
- * one slot every placed agent takes and nothing else, so it fits a node whose ram the ballast has
- * used up, and only the rule that a node declaring no capacity takes no placed work keeps it off
- * the stand's masters.
+ * The pinned probe needs one placement slot and declares no additional resource cost or
+ * capability tag. An eligible node with a free slot can host it, including a master that declares
+ * slots.
  */
 final class PinnedProbeAgentDaemon extends AbstractAgentDaemon
 {

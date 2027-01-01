@@ -7,12 +7,14 @@ namespace Hilos\Auth\AccountOperation\Testing;
 use Hilos\Auth\AccountOperation\DTO\AccountMergeHandoverSignalData;
 use Hilos\Auth\AccountOperation\DTO\AccountOperationAnswerSignalData;
 use Hilos\Auth\AccountOperation\DTO\AccountOperationAskSignalData;
+use Hilos\Constants\HilosPageConstants;
 use Hilos\Core\Agent\AgentInterface;
 use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\Core\Router\AgentSignalData;
+use Hilos\Core\Router\SignalRouter;
 use Hilos\Socket\Worker\DTO\WorkerAgentMessageDTO;
 
-/** One bounded capture private to one worker; process death deliberately loses it. */
+/** One bounded worker-local capture and an on-demand observation of the local profile subscription mirror. */
 final class AccountOperationProbe
 {
     private ?AccountOperationProbeRequest $armed = null;
@@ -131,11 +133,40 @@ final class AccountOperationProbe
     }
 
     /**
-     * @return AccountOperationProbeState Non-consuming transport snapshot
+     * @param ?bool $profileSubscribed Determinate local profile observation, or null when unavailable
+     * @return AccountOperationProbeState Non-consuming capture snapshot with an optional profile observation
      * @throws InvalidFormatException When the captured envelope cannot form a valid state
      */
-    public function inspect(): AccountOperationProbeState
+    public function inspect(?bool $profileSubscribed = null): AccountOperationProbeState
     {
-        return new AccountOperationProbeState($this->armed !== null, $this->matched, $this->held);
+        return new AccountOperationProbeState($this->armed !== null, $this->matched, $this->held, $profileSubscribed);
+    }
+
+    /**
+     * A match is a profile subscription for the source's type and index. An admitted
+     * match has a delivery ID and identity, has received its first answer, and can
+     * still serve a page answer.
+     *
+     * @param SignalRouter $router The serving worker's subscription mirror
+     * @param AgentInterface $source Existing local personal agent
+     * @return ?bool True for one admitted match, false for no match, null for an unready or inadmissible match or multiple matches
+     */
+    public function profileSubscribed(SignalRouter $router, AgentInterface $source): ?bool
+    {
+        $subscribed = false;
+        foreach ($router->getAcceptKeysForPage(HilosPageConstants::HILOS_PROFILE) as $acceptKey) {
+            $subscription = $router->pageSubscription($acceptKey);
+            if ($subscription === null || $subscription->agentType !== $source->getType()
+                || $subscription->agentIndex !== $source->getIndex()) {
+                continue;
+            }
+            if ($subscribed || $subscription->deliveryId === null || $subscription->admittedIdentity === null
+                || $subscription->awaitingFirstAnswer || !$subscription->admitsPageAnswer($acceptKey)) {
+                return null;
+            }
+            $subscribed = true;
+        }
+
+        return $subscribed;
     }
 }

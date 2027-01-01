@@ -588,14 +588,18 @@ final class WorkerRtSyncStreamHoldTest extends TestCase
                 // A complete committed envelope in the real drain, including metadata the queue normally stamps.
                 Hilos::$sr->queueSignalEnvelope($frame->signal);
             },
-            2 => static function (WorkerRtSyncStreamHoldTestWriter $writer) use ($agent, $action, $copies, $frame): void {
+            2 => static function (WorkerRtSyncStreamHoldTestWriter $writer) use ($agent, $action, $copies, $frame, $frameKind): void {
                 $writer->handleDaemonMessage(new WorkerTestAccountOperationProbeDTO('inspect',
                     new AccountOperationProbeRequest($agent->getId(), AccountOperationProbeAction::Inspect)));
                 $outcomes = array_values(array_filter($writer->client->sentFrames(),
                     static fn ($message): bool => $message instanceof WorkerTestAccountOperationProbedDTO));
                 self::assertTrue($outcomes[0]->ok);
                 self::assertTrue($outcomes[1]->ok);
-                self::assertSame(['armed' => false, 'matched' => 1, 'held' => $frame->toArray()], $outcomes[1]->state->toArray());
+                $expectedState = ['armed' => false, 'matched' => 1, 'held' => $frame->toArray()];
+                if ($action === 'release' && $frameKind === AccountOperationProbeFrameKind::Handover) {
+                    $expectedState['profileSubscribed'] = false;
+                }
+                self::assertSame($expectedState, $outcomes[1]->state->toArray());
                 self::assertSame([WorkerTestAccountOperationProbedDTO::class, 'part 0', WorkerTestAccountOperationProbedDTO::class],
                     $writer->client->written(), 'The preceding RT write is still incomplete when the probe is released');
                 $payload = [AgentConstants::FIELD_AGENT_ID => $agent->getId(), AccountOperationProbeRequest::ACTION => $action];

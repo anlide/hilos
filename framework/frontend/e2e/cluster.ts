@@ -46,7 +46,13 @@ export interface ClusterBrowserStand {
 export interface ClusterInspection {
   leaderId: string | null
   term: number | null
-  placements: readonly { agentId: string; nodeId: string; state: string }[]
+  placements: readonly {
+    agentId: string
+    nodeId: string | null
+    state: string
+  }[]
+  consensusRole?: string
+  hasQuorum?: boolean
   placementSnapshot?: {
     leaderNodeId: string
     term: number
@@ -243,24 +249,54 @@ export function clusterNodeHost(
 export function clusterCommandChannel(
   stand: ClusterBrowserStand,
   node: string,
+  timeoutMs = 15_000,
 ) {
   const host = clusterNodeHost(stand, node)
   const port = Number(process.env.COMMAND_PORT ?? 8094)
   if (!Number.isInteger(port) || port < 1 || port > 65535) {
     throw new Error('Invalid cluster COMMAND_PORT')
   }
-  return createCommandChannel({ host, port, timeoutMs: 15_000 })
+  return createCommandChannel({ host, port, timeoutMs })
 }
 
 /** Read a member's cluster view through its existing inspect command. */
 export async function inspectClusterNode(
   stand: ClusterBrowserStand,
   node: string,
+  timeoutMs?: number,
 ): Promise<ClusterInspection> {
-  return (await clusterCommandChannel(stand, node)(
-    'test:cluster:inspect',
-    {},
-  )) as unknown as ClusterInspection
+  return (await clusterCommandChannel(
+    stand,
+    node,
+    timeoutMs,
+  )('test:cluster:inspect', {})) as unknown as ClusterInspection
+}
+
+/**
+ * Given the leader's inspection and the scenario's candidate capacities,
+ * report the held slots and what each node would hold after receiving the
+ * moving agent. The policy charges one slot and excludes its old reservation.
+ */
+export function clusterSlotUsage(
+  inspection: ClusterInspection,
+  slotsByNode: Readonly<Record<string, number>>,
+  movingAgentId: string,
+) {
+  return Object.entries(slotsByNode).map(([nodeId, capacity]) => {
+    const hosted = inspection.placements.filter(
+      (row) =>
+        row.nodeId === nodeId &&
+        (row.state === 'started' || row.state === 'placing'),
+    )
+    return {
+      nodeId,
+      capacity,
+      used: hosted.length,
+      placing: hosted.filter((row) => row.state === 'placing').length,
+      usedAfterPlacement:
+        hosted.filter((row) => row.agentId !== movingAgentId).length + 1,
+    }
+  })
 }
 
 /** Count settings replicas accepted by the inspected master. */
@@ -296,11 +332,12 @@ export async function clusterPlacementNode(
   const placements = view.placements.filter(
     (row) => row.agentId === agentId && row.state === 'started',
   )
-  if (placements.length !== 1)
+  const nodeId = placements[0]?.nodeId
+  if (placements.length !== 1 || !nodeId)
     throw new Error(
       `No started placement for ${agentId} on leader ${stand.leader}`,
     )
-  return placements[0].nodeId
+  return nodeId
 }
 
 /** Read a fresh follower view; a changed leader or term invalidates this scenario. */
@@ -701,6 +738,256 @@ function clusterAgentCopies(
   }
 }
 
+const PINNED_PROBE_AGENT_TYPE = 'hilos_probe_pinned'
+const PINNED_PROBE_CLEANUP_TIMEOUT_MS = 6_000
+const PINNED_PROBE_FAST_INSPECT_MS = 500
+const PINNED_PROBE_CANCEL_ATTEMPT_MS = 2_000
+const PINNED_PROBE_RETRY_INTERVAL_MS = 100
+
+/** Find the serving leader as soon as a majority agrees on its current term. */
+function inspectPinnedProbeLeader(
+  stand: ClusterBrowserStand,
+  timeoutMs: number,
+) {
+  type MasterView = { node: string; term: number; view: ClusterInspection }
+  const views: MasterView[] = []
+  let unanswered = stand.masters.length
+  const majority = Math.floor(unanswered / 2) + 1
+  let decided = false
+
+  return new Promise<MasterView | undefined>((resolve) => {
+    function inspectReplies(node: string, view?: ClusterInspection) {
+      if (decided) return
+      if (view && isElectionTerm(view.term)) {
+        views.push({ node, term: view.term, view })
+      }
+      unanswered--
+      const latestTerm = Math.max(...views.map(({ term }) => term))
+      const current = views.filter(({ term }) => term === latestTerm)
+      const leader = current.find(
+        ({ node, view }) =>
+          view.leaderId === node &&
+          view.consensusRole === 'leader' &&
+          view.hasQuorum === true,
+      )
+      if (
+        leader &&
+        current.filter(({ view }) => view.leaderId === leader.node).length >=
+          majority
+      ) {
+        decided = true
+        resolve(leader)
+      } else if (unanswered === 0) {
+        resolve(undefined)
+      }
+    }
+
+    for (const node of stand.masters) {
+      void inspectClusterNode(stand, node, timeoutMs).then(
+        (view) => inspectReplies(node, view),
+        () => inspectReplies(node),
+      )
+    }
+  })
+}
+
+/**
+ * Own the pinned probes that a scenario uses to steer policy placement.
+ * Each place waits for a live copy. Cleanup requires a cancellation receipt
+ * as well as host release in the leader snapshot and no live log copy.
+ */
+export function createClusterPinnedProbeScope(
+  expect: Expect,
+  stand: ClusterBrowserStand,
+) {
+  const command = clusterCommandChannel(stand, stand.leader)
+  const nodes = Object.keys(stand.nodeLogs).sort()
+  const issued = new Set<string>()
+  const pending = new Map<
+    string,
+    { agentId: string; receipt?: { node: string; term: number } }
+  >()
+
+  function discardStaleReceipts(node: string, term: number) {
+    for (const probe of pending.values()) {
+      const { receipt } = probe
+      if (receipt && (receipt.node !== node || receipt.term !== term)) {
+        delete probe.receipt
+      }
+    }
+  }
+
+  async function inspect() {
+    const view = await inspectClusterNode(stand, stand.leader)
+    if (view.leaderId !== stand.leader || !isElectionTerm(view.term)) {
+      throw new Error(`No placement view from cluster leader ${stand.leader}`)
+    }
+    return view
+  }
+
+  async function cancel(agentIndexes: readonly string[]): Promise<void> {
+    const targets = [...new Set(agentIndexes)].map((agentIndex) => {
+      const probe = pending.get(agentIndex)
+      if (!probe) throw new Error(`No owned pinned probe ${agentIndex}`)
+      return { agentIndex, probe }
+    })
+    if (targets.length === 0) return
+
+    const deadline = performance.now() + PINNED_PROBE_CLEANUP_TIMEOUT_MS
+    const timeLeft = () => Math.floor(deadline - performance.now())
+    const errors = new Map<string, string>()
+
+    async function confirmLeader(until: number) {
+      const available = Math.floor(until - performance.now())
+      if (available <= 0) return undefined
+      if (available <= 2 * PINNED_PROBE_FAST_INSPECT_MS) {
+        return inspectPinnedProbeLeader(stand, available)
+      }
+      // Refresh quickly after a disagreement, then give a slow leader time to reply.
+      const leader = await inspectPinnedProbeLeader(
+        stand,
+        PINNED_PROBE_FAST_INSPECT_MS,
+      )
+      const remaining = Math.floor(until - performance.now())
+      if (leader || remaining <= 0) return leader
+      return inspectPinnedProbeLeader(stand, remaining)
+    }
+
+    async function releaseProbes() {
+      const outstanding = targets.filter(({ agentIndex }) =>
+        pending.has(agentIndex),
+      )
+      // Leave time for both cancellation and a fresh release observation.
+      const needsReceipt = outstanding.some(({ probe }) => !probe.receipt)
+      const reserve = needsReceipt ? Math.floor(timeLeft() / 2) : 0
+      const inspectStartedAt = performance.now()
+      const leader = await confirmLeader(deadline - reserve)
+      if (!leader) return ['No confirmed leader for pinned probe cancellation']
+      const { node, term } = leader
+      discardStaleReceipts(node, term)
+      const unconfirmed = outstanding.filter(({ probe }) => !probe.receipt)
+      let after = leader
+      // Budget for another leader confirmation at the observed pace.
+      const releaseReserve = Math.max(
+        PINNED_PROBE_FAST_INSPECT_MS,
+        Math.ceil(performance.now() - inspectStartedAt),
+      )
+      // One lost reply must leave time for another attempt and verification.
+      const cancelTimeout = Math.min(
+        PINNED_PROBE_CANCEL_ATTEMPT_MS,
+        timeLeft() - releaseReserve,
+      )
+      if (unconfirmed.length > 0 && cancelTimeout > 0) {
+        const cancelOnLeader = clusterCommandChannel(stand, node, cancelTimeout)
+        await Promise.all(
+          unconfirmed.map(async ({ agentIndex, probe }) => {
+            try {
+              await cancelOnLeader('test:cluster:agent:cancel', {
+                agentType: PINNED_PROBE_AGENT_TYPE,
+                agentIndex,
+              })
+              probe.receipt = { node, term }
+              errors.delete(agentIndex)
+            } catch (error) {
+              // An absent row can still have demand waiting outside the registry.
+              errors.set(agentIndex, `${probe.agentId}: ${String(error)}`)
+            }
+          }),
+        )
+        // Without a receipt there is nothing to release. Confirm the leader
+        // again on the next attempt, before sending another cancellation.
+        if (outstanding.every(({ probe }) => !probe.receipt)) {
+          return ['No pinned probe cancellation receipts', ...errors.values()]
+        }
+        const fresh = await confirmLeader(deadline)
+        if (!fresh) return ['No confirmed leader for pinned probe release']
+        if (fresh.node !== node || fresh.term !== term) {
+          discardStaleReceipts(fresh.node, fresh.term)
+          errors.clear()
+          return ['Leadership changed during pinned probe cancellation']
+        }
+        after = fresh
+      }
+      const snapshot = after.view.placementSnapshot
+      if (
+        snapshot?.leaderNodeId !== after.node ||
+        snapshot.term !== term ||
+        !Array.isArray(snapshot.records)
+      ) {
+        return ['The current leader has yet to publish its placement snapshot']
+      }
+      const { records } = snapshot
+      const copies = clusterAgentCopies(
+        stand,
+        nodes,
+        outstanding.map(({ probe }) => probe.agentId),
+      )
+      if (!Array.isArray(copies)) return [copies]
+
+      return outstanding.flatMap(({ agentIndex, probe }) => {
+        const { agentId, receipt } = probe
+        if (receipt?.node !== node || receipt.term !== term)
+          return [
+            errors.get(agentIndex) ?? `No cancellation receipt for ${agentId}`,
+          ]
+        const matching = records.filter(
+          (row) =>
+            row.agentType === PINNED_PROBE_AGENT_TYPE &&
+            row.agentIndex === agentIndex,
+        )
+        // A complete snapshot can still predate this index. The tombstone with
+        // no host is the published acknowledgement that its placement was released.
+        const [record] = matching
+        if (
+          matching.length !== 1 ||
+          record.state !== 'stopped' ||
+          record.nodeId !== null
+        )
+          return [`Pinned probe ${agentId} has yet to release its placement`]
+        if (
+          after.view.placements.some((row) => row.agentId === agentId) ||
+          copies.some((entry) => entry.agentId === agentId)
+        )
+          return [`Pinned probe ${agentId} is still placed or running`]
+        pending.delete(agentIndex)
+        return []
+      })
+    }
+
+    let unresolved = ['No time left to check pinned probes']
+    while (timeLeft() > 0) {
+      unresolved = await releaseProbes()
+      if (unresolved.length === 0) return
+      const delay = Math.min(PINNED_PROBE_RETRY_INTERVAL_MS, timeLeft())
+      if (delay > 0) await new Promise((resolve) => setTimeout(resolve, delay))
+    }
+    throw new Error(`Pinned probe cleanup failed: ${unresolved.join(', ')}`)
+  }
+
+  return {
+    async place(agentIndex: string): Promise<string> {
+      if (!agentIndex.trim() || issued.has(agentIndex)) {
+        throw new Error(`Expected a fresh pinned probe index: ${agentIndex}`)
+      }
+      issued.add(agentIndex)
+      const agentId = `${PINNED_PROBE_AGENT_TYPE}:${agentIndex}`
+      const view = await inspect()
+      if (view.placements.some((row) => row.agentId === agentId)) {
+        throw new Error(`Pinned probe address is already in use: ${agentId}`)
+      }
+      pending.set(agentIndex, { agentId })
+      await command('test:cluster:agent:place', {
+        agentType: PINNED_PROBE_AGENT_TYPE,
+        agentIndex,
+      })
+      await expectClusterSingleAgents(expect, stand, [agentId])
+      return agentId
+    },
+    cancel,
+    cleanup: () => cancel([...pending.keys()]),
+  }
+}
+
 /**
  * Prove each POLICY singleton has one started placement and one live log copy
  * on that same node, checking every member journal while placement converges.
@@ -933,7 +1220,7 @@ export async function watchClusterMasterUpgrades(
   }
 }
 
-/** Identity and byte offset of one readable daemon journal before an interval. */
+/** Identity and byte offset of one readable node log file before an interval. */
 export interface ClusterNodeLogMark {
   node: string
   path: string
@@ -943,10 +1230,10 @@ export interface ClusterNodeLogMark {
 }
 
 /**
- * Mark opened journals; a missing or unreadable file cannot prove an empty interval.
+ * Mark opened node log files. An empty interval requires a readable file.
  *
- * @param stand The running stand's addresses.
- * @param nodes The nodes whose journals the scenario will check.
+ * @param stand The running stand with paths to the node log files.
+ * @param nodes The nodes whose log files the scenario will check.
  */
 export function markClusterNodeLogs(
   stand: ClusterBrowserStand,
@@ -958,7 +1245,7 @@ export function markClusterNodeLogs(
     const descriptor = openSync(path, 'r')
     try {
       const stat = fstatSync(descriptor)
-      if (!stat.isFile()) throw new Error(`Not a daemon log file: ${path}`)
+      if (!stat.isFile()) throw new Error(`Not a node log file: ${path}`)
       return { node, path, dev: stat.dev, ino: stat.ino, size: stat.size }
     } finally {
       closeSync(descriptor)
@@ -967,8 +1254,59 @@ export function markClusterNodeLogs(
 }
 
 /**
- * Check only the marked interval, refusing a replaced or truncated journal.
- * The freeze completion line is specific; ordinary idle agent stops are allowed.
+ * Read the marked interval, refusing a replaced or truncated journal.
+ *
+ * @param expect The spec's expect.
+ * @param mark Journal identity and byte offset taken before the action.
+ */
+export function readClusterNodeLogSince(
+  expect: Expect,
+  mark: ClusterNodeLogMark,
+): string {
+  const descriptor = openSync(mark.path, 'r')
+  try {
+    const stat = fstatSync(descriptor)
+    expect([stat.dev, stat.ino], `Journal identity on ${mark.node}`).toEqual([
+      mark.dev,
+      mark.ino,
+    ])
+    expect(
+      stat.size,
+      `Journal not truncated on ${mark.node}`,
+    ).toBeGreaterThanOrEqual(mark.size)
+    const tail = Buffer.alloc(stat.size - mark.size)
+    let offset = 0
+    while (offset < tail.length) {
+      const read = readSync(
+        descriptor,
+        tail,
+        offset,
+        tail.length - offset,
+        mark.size + offset,
+      )
+      if (read === 0)
+        throw new Error(`Journal truncated while reading ${mark.path}`)
+      offset += read
+    }
+    const current = statSync(mark.path, { throwIfNoEntry: false })
+    if (
+      !current ||
+      current.dev !== stat.dev ||
+      current.ino !== stat.ino ||
+      current.size < stat.size
+    ) {
+      throw new Error(
+        `Journal replaced or truncated while reading ${mark.path}`,
+      )
+    }
+    return tail.toString('utf8')
+  } finally {
+    closeSync(descriptor)
+  }
+}
+
+/**
+ * Check only the marked interval. The freeze completion line is specific.
  *
  * @param expect The spec's expect.
  * @param marks Journal identities and byte offsets taken before enabling maintenance.
@@ -978,42 +1316,10 @@ export function expectNoProtectedModeAgentStops(
   marks: readonly ClusterNodeLogMark[],
 ): void {
   for (const mark of marks) {
-    const descriptor = openSync(mark.path, 'r')
-    try {
-      const stat = fstatSync(descriptor)
-      expect([stat.dev, stat.ino], `Journal identity on ${mark.node}`).toEqual([
-        mark.dev,
-        mark.ino,
-      ])
-      expect(
-        stat.size,
-        `Journal not truncated on ${mark.node}`,
-      ).toBeGreaterThanOrEqual(mark.size)
-      const tail = Buffer.alloc(stat.size - mark.size)
-      let offset = 0
-      while (offset < tail.length) {
-        const read = readSync(
-          descriptor,
-          tail,
-          offset,
-          tail.length - offset,
-          mark.size + offset,
-        )
-        if (read === 0)
-          throw new Error(`Journal truncated while reading ${mark.path}`)
-        offset += read
-      }
-      expect(
-        fstatSync(descriptor).size,
-        `Journal retained on ${mark.node}`,
-      ).toBeGreaterThanOrEqual(stat.size)
-      expect(
-        tail.toString('utf8'),
-        `No protected-mode stop walk on ${mark.node}`,
-      ).not.toContain('Protected mode: froze this node for ')
-    } finally {
-      closeSync(descriptor)
-    }
+    expect(
+      readClusterNodeLogSince(expect, mark),
+      `No protected-mode stop walk on ${mark.node}`,
+    ).not.toContain('Protected mode: froze this node for ')
   }
 }
 

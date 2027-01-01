@@ -457,8 +457,15 @@ place an agent, and it cannot arm a future source or a later rebind. `arm`
 holds at most one matching frame from that source incarnation. Each
 successful action prints one JSON state with `armed` (boolean), `matched`
 (captures since `clear`), and `held` (the complete envelope or `null`).
-`inspect` is non-consuming. `release` sends the held envelope once through the
-ordinary sender; `discard` drops it; `clear` also resets the capture count.
+`inspect` is non-consuming. For an existing local personal agent, it can also
+report `profileSubscribed` when the serving worker has a subscription mirror.
+`true` means exactly one matching profile subscription is admitted to receive
+page answers and has already received its first answer. `false` means no
+match. The field is omitted when the observation is unavailable or
+indeterminate, including an unready or inadmissible match or multiple matches.
+
+`release` sends the held envelope once through the ordinary sender; `discard`
+drops it; `clear` also resets the capture count.
 `expire-idle` ages
 the declared idle window of an existing personal agent. Its next ordinary tick
 still applies the subscriber, work, and freeze guards.

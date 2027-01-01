@@ -54,6 +54,11 @@ Usage: {$this->getName()} <agentId> <action>
   expire-idle ages a personal agent's declared idle window; the ordinary tick
   still applies subscriber, work and freeze guards.
   Success prints one JSON state: armed, matched, held (the full envelope or null).
+  inspect can also report profileSubscribed for an existing local personal agent
+  when the serving worker has a subscription mirror. True means one matching
+  profile subscription is admitted and past its first answer. False means no
+  match. The field is omitted for an unavailable or indeterminate observation,
+  including a match still awaiting admission or its first answer, or multiple matches.
   Refuses a production-like environment. Exit codes: 0 success, 1 refusal or
   channel failure, 2 invalid arguments, 3 invalid channel environment.
 HELP;

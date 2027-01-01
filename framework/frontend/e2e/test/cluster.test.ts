@@ -8,6 +8,7 @@ import {
   readFileSync,
   renameSync,
   rmSync,
+  statSync,
   truncateSync,
   unlinkSync,
   writeFileSync,
@@ -22,6 +23,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
   activeClusterAgents,
   confirmClusterAgentLoss,
+  createClusterPinnedProbeScope,
   expectClusterLeaderAgents,
   expectClusterLeaderUnchanged,
   markClusterAgentLogs,
@@ -31,6 +33,7 @@ import {
   readClusterBrowserStand,
   readClusterNodeNames,
   readClusterNodeJournal,
+  readClusterNodeLogSince,
   requestClusterAgentLoss,
   type ClusterBrowserStand,
   type ClusterInspection,
@@ -39,6 +42,16 @@ import {
 vi.mock('node:fs', async (original) => {
   const fs = await original<typeof import('node:fs')>()
   return { ...fs, openSync: vi.fn(fs.openSync) }
+})
+
+vi.mock('node:timers', async (original) => {
+  const timers = await original<typeof import('node:timers')>()
+  return {
+    ...timers,
+    setTimeout: (callback: () => void, delay?: number) =>
+      globalThis.setTimeout(callback, delay),
+    clearTimeout: (handle: NodeJS.Timeout) => globalThis.clearTimeout(handle),
+  }
 })
 
 const nodeNames = {
@@ -439,6 +452,432 @@ describe('cluster i18n owner loss exchange', () => {
   })
 })
 
+describe('owned pinned probe cleanup', () => {
+  const index = 'profile-test-0'
+  const agentId = `hilos_probe_pinned:${index}`
+  const leader = 'm1'
+  const follower = 'm2'
+  const thirdMaster = 'm3'
+  const checks = {
+    poll(read: () => Promise<unknown>, { message }: { message: string }) {
+      return {
+        async toMatchObject(expected: object[]) {
+          expect(await read(), message).toMatchObject(expected)
+        },
+      }
+    },
+  } as unknown as Expect
+
+  const cleanupCases = [
+    'late placement',
+    'unconfirmed cancellation',
+    'host release pending',
+    'former master silent',
+    'leader reply after 600 ms',
+    'cancellation receipt after 1100 ms',
+    'cancellation receipt lost',
+    'cancellation receipt lost with 300 ms leader replies',
+    'cancellation receipt lost with 400 ms leader replies',
+    'host release observed in a later cleanup',
+    'election term changes after a receipt',
+  ] as const
+
+  async function advanceThrough<T>(operation: Promise<T>): Promise<T> {
+    const outcome = operation.then(
+      (value) => ({ value }),
+      (error: unknown) => ({ error }),
+    )
+    await vi.runAllTimersAsync()
+    const settled = await outcome
+    if ('error' in settled) throw settled.error
+    return settled.value
+  }
+
+  it.each(cleanupCases)(
+    'finishes owned probe cleanup and preserves other placements with %s',
+    async (outcome) => {
+      const directory = mkdtempSync(join(tmpdir(), 'hilos-pinned-probes-'))
+      const nodeLogs = {
+        [leader]: join(directory, 'first.log'),
+        [follower]: join(directory, 'second.log'),
+      }
+      const stand: ClusterBrowserStand = {
+        baseURL: 'https://entry.example.test',
+        leader,
+        follower,
+        masters: [leader, follower, thirdMaster],
+        slaves: [],
+        nodeLogs,
+        nodeHosts: {
+          [leader]: leader,
+          [follower]: follower,
+          [thirdMaster]: thirdMaster,
+        },
+        nodeNames: {
+          [leader]: leader,
+          [follower]: follower,
+          [thirdMaster]: thirdMaster,
+        },
+        nodeIps: {
+          [leader]: '192.0.2.1',
+          [follower]: '192.0.2.2',
+          [thirdMaster]: '192.0.2.3',
+        },
+      }
+      for (const path of Object.values(nodeLogs))
+        writeFileSync(path, '[test] Daemon started with epoll\n')
+
+      const retryInspectDelay =
+        outcome === 'cancellation receipt lost with 300 ms leader replies'
+          ? 300
+          : outcome === 'cancellation receipt lost with 400 ms leader replies'
+            ? 400
+            : 0
+      const slowRetry = retryInspectDelay > 0
+      const lostReceipt = outcome === 'cancellation receipt lost' || slowRetry
+      const laterCleanup =
+        outcome === 'host release observed in a later cleanup'
+      const secondIndex = 'profile-test-1'
+      let secondCanceled = false
+      let placement: ClusterInspection['placements'][number] = {
+        agentId,
+        nodeId: null,
+        state: 'unplaced',
+      }
+      const unrelated = {
+        agentId: 'hilos_probe_pinned:another-index',
+        nodeId: follower,
+        state: 'started',
+      }
+      let elected = leader
+      let term = 1
+      let snapshotTerm = term
+      let ownedRow = false
+      let late = outcome === 'late placement'
+      let canceled = false
+      let stoppedHost: string | null = null
+      let staleSnapshot = false
+      let viewsWithPendingRelease = 0
+      let releaseSeen = false
+      let lateCopyStopped = false
+      let missingQuorum = false
+      let silentFormerLeader = false
+      let disagreedOnce = false
+      const unanswered: { socket: net.Socket; sentAt: number }[] = []
+      let deliveredSlowReplies = 0
+      let inspectionsBetweenCancels = 0
+      const cancels: { node: string; term: number; payload: unknown }[] = []
+      const sockets: net.Socket[] = []
+      vi.useFakeTimers()
+      const connect = vi.spyOn(net, 'connect').mockImplementation((...args) => {
+        const node = String(args[1])
+        const socket = new net.Socket()
+        sockets.push(socket)
+        vi.spyOn(socket, 'write').mockImplementation((chunk) => {
+          const { command, payload } = JSON.parse(String(chunk))
+          const reply = (status: string, body: unknown, delay = 0) => {
+            const deliver = () => {
+              if (socket.destroyed) return
+              if (delay >= 600) deliveredSlowReplies++
+              socket.emit(
+                'data',
+                Buffer.from(JSON.stringify({ status, payload: body }) + '\n'),
+              )
+            }
+            if (delay > 0) setTimeout(deliver, delay)
+            else deliver()
+          }
+          if (command === 'test:cluster:inspect') {
+            if (slowRetry && node === elected && cancels.length === 1) {
+              inspectionsBetweenCancels++
+            }
+            if (node === leader && silentFormerLeader) {
+              unanswered.push({ socket, sentAt: performance.now() })
+              return true
+            }
+            const disagree =
+              node === thirdMaster &&
+              silentFormerLeader &&
+              (missingQuorum || !disagreedOnce)
+            if (disagree && !missingQuorum) disagreedOnce = true
+            const ownedRecord = {
+              agentType: 'hilos_probe_pinned',
+              agentIndex: index,
+              nodeId: ownedRow ? placement.nodeId : stoppedHost,
+              state: ownedRow ? placement.state : 'stopped',
+            }
+            const records =
+              ownedRow || (canceled && !staleSnapshot) ? [ownedRecord] : []
+            if (secondCanceled) {
+              records.push({
+                agentType: 'hilos_probe_pinned',
+                agentIndex: secondIndex,
+                nodeId: null,
+                state: 'stopped',
+              })
+            }
+            reply(
+              'ok',
+              {
+                leaderId: disagree ? leader : elected,
+                term: disagree ? term - 1 : term,
+                consensusRole: node === elected ? 'leader' : 'follower',
+                hasQuorum: true,
+                placementSnapshot: {
+                  leaderNodeId: elected,
+                  term: snapshotTerm,
+                  records,
+                },
+                placements:
+                  ownedRow || (!staleSnapshot && stoppedHost !== null)
+                    ? [unrelated, placement]
+                    : [unrelated],
+              },
+              term > 1 && outcome === 'leader reply after 600 ms'
+                ? node === elected
+                  ? 600
+                  : 50
+                : term > 1 && node === elected
+                  ? retryInspectDelay
+                  : 0,
+            )
+            if (node === elected && canceled) {
+              if (staleSnapshot) {
+                // This reply still predates the placement. Start remains queued.
+                staleSnapshot = false
+              } else if (stoppedHost !== null) {
+                viewsWithPendingRelease++
+                if (outcome === 'host release pending') {
+                  if (viewsWithPendingRelease === 1) {
+                    appendFileSync(
+                      nodeLogs[follower],
+                      `[test] Agent '${agentId}' started on worker #4\n`,
+                    )
+                  } else {
+                    stoppedHost = null
+                  }
+                }
+              } else if (
+                snapshotTerm === term &&
+                (!slowRetry || deliveredSlowReplies === 1)
+              ) {
+                if (
+                  releaseSeen &&
+                  outcome === 'host release pending' &&
+                  !lateCopyStopped
+                ) {
+                  appendFileSync(
+                    nodeLogs[follower],
+                    `[test] Agent '${agentId}' stopped on worker #4\n`,
+                  )
+                  lateCopyStopped = true
+                }
+                releaseSeen = true
+              }
+              if (cancels.length === 2) snapshotTerm = term
+            }
+            if (node === elected && cancels.length > 0 && late) {
+              ownedRow = true
+              late = false
+            }
+          } else if (command === 'test:cluster:agent:place') {
+            if (outcome === 'late placement') {
+              reply('ok', {})
+            } else {
+              socket.emit('error', new Error('Place reply lost'))
+              socket.destroy()
+            }
+          } else if (command === 'test:cluster:agent:cancel') {
+            cancels.push({ node, term, payload })
+            if (node !== elected) {
+              reply('error', { message: 'Not the leader' })
+            } else if (payload.agentIndex === secondIndex && laterCleanup) {
+              secondCanceled = true
+              reply('ok', {})
+            } else if (
+              ownedRow ||
+              (laterCleanup && canceled) ||
+              (cancels.length === 2 &&
+                (lostReceipt ||
+                  outcome === 'election term changes after a receipt'))
+            ) {
+              if (!canceled) stoppedHost = placement.nodeId
+              ownedRow = false
+              canceled = true
+              staleSnapshot = outcome === 'host release pending'
+              if (lostReceipt && cancels.length === 1) {
+                if (slowRetry) {
+                  appendFileSync(
+                    nodeLogs[follower],
+                    `[test] Agent '${agentId}' stopped on worker #4\n`,
+                  )
+                }
+                return true
+              }
+              reply(
+                'ok',
+                {},
+                slowRetry || outcome === 'cancellation receipt after 1100 ms'
+                  ? 1_100
+                  : 0,
+              )
+              if (
+                outcome === 'election term changes after a receipt' &&
+                cancels.length === 1
+              ) {
+                term++
+              }
+            } else {
+              reply('error', { message: 'No placement to cancel' })
+            }
+          }
+          return true
+        })
+        queueMicrotask(() => socket.emit('connect'))
+        return socket
+      })
+
+      try {
+        const probes = createClusterPinnedProbeScope(checks, stand)
+        await expect(advanceThrough(probes.place(index))).rejects.toThrow(
+          outcome === 'late placement'
+            ? 'Live POLICY singletons agree with their started placements'
+            : 'Place reply lost',
+        )
+        if (laterCleanup) {
+          await expect(
+            advanceThrough(probes.place(secondIndex)),
+          ).rejects.toThrow('Place reply lost')
+        }
+        elected = follower
+        term++
+        snapshotTerm = term
+        if (outcome === 'unconfirmed cancellation') {
+          await expect(advanceThrough(probes.cleanup())).rejects.toThrow(
+            'No placement to cancel',
+          )
+        }
+        ownedRow = outcome !== 'late placement'
+        if (outcome === 'host release pending' || laterCleanup) {
+          placement = { agentId, state: 'placing', nodeId: follower }
+        }
+        if (laterCleanup) {
+          appendFileSync(
+            nodeLogs[follower],
+            `[test] Agent '${agentId}' started on worker #4\n`,
+          )
+          await expect(
+            advanceThrough(probes.cancel([index, secondIndex])),
+          ).rejects.toThrow(
+            `Pinned probe ${agentId} has yet to release its placement`,
+          )
+          expect(releaseSeen).toBe(false)
+          expect(cancels).toHaveLength(2)
+          await expect(probes.cancel([secondIndex])).rejects.toThrow(
+            `No owned pinned probe ${secondIndex}`,
+          )
+
+          stoppedHost = null
+          appendFileSync(
+            nodeLogs[follower],
+            `[test] Agent '${agentId}' stopped on worker #4\n`,
+          )
+          await advanceThrough(probes.cleanup())
+          expect(cancels.map((request) => request.payload)).toEqual([
+            { agentType: 'hilos_probe_pinned', agentIndex: index },
+            { agentType: 'hilos_probe_pinned', agentIndex: secondIndex },
+          ])
+          await expect(probes.cancel([index])).rejects.toThrow(
+            `No owned pinned probe ${index}`,
+          )
+        } else if (outcome === 'former master silent') {
+          silentFormerLeader = true
+          missingQuorum = true
+          const startedAt = performance.now()
+          await expect(advanceThrough(probes.cleanup())).rejects.toThrow(
+            'No confirmed leader',
+          )
+          expect(performance.now() - startedAt).toBe(6_000)
+          expect(cancels).toEqual([])
+          expect(ownedRow).toBe(true)
+          missingQuorum = false
+
+          const previousRequests = unanswered.length
+          await advanceThrough(probes.cleanup())
+          expect(disagreedOnce).toBe(true)
+          expect(unanswered).toHaveLength(previousRequests + 3)
+          const [disagreed, retried] = unanswered.slice(previousRequests)
+          expect(disagreed.socket.destroyed).toBe(true)
+          expect(retried.sentAt - disagreed.sentAt).toBeLessThan(1_000)
+        } else {
+          if (slowRetry) {
+            appendFileSync(
+              nodeLogs[follower],
+              `[test] Agent '${agentId}' started on worker #4\n`,
+            )
+          }
+          const startedAt = performance.now()
+          const elapsed = await advanceThrough(
+            probes.cleanup().then(() => performance.now() - startedAt),
+          )
+          if (slowRetry) {
+            expect(elapsed).toBeLessThanOrEqual(5_000)
+            expect(inspectionsBetweenCancels).toBe(1)
+            expect(activeClusterAgents(nodeLogs[follower], [agentId])).toEqual(
+              [],
+            )
+            await expect(probes.cancel([index])).rejects.toThrow(
+              `No owned pinned probe ${index}`,
+            )
+          }
+        }
+        expect(ownedRow).toBe(false)
+        expect(releaseSeen).toBe(true)
+        if (outcome === 'host release pending') {
+          expect(viewsWithPendingRelease).toBe(2)
+          expect(lateCopyStopped).toBe(true)
+        }
+        if (
+          outcome === 'late placement' ||
+          outcome === 'unconfirmed cancellation'
+        ) {
+          expect(cancels.length).toBeGreaterThanOrEqual(2)
+        } else if (lostReceipt || laterCleanup) {
+          expect(cancels.map((request) => request.term)).toEqual([2, 2])
+        } else if (outcome === 'election term changes after a receipt') {
+          expect(cancels.map((request) => request.term)).toEqual([2, 3])
+        } else {
+          expect(cancels).toHaveLength(1)
+        }
+        if (outcome === 'leader reply after 600 ms')
+          expect(deliveredSlowReplies).toBeGreaterThanOrEqual(2)
+        if (slowRetry || outcome === 'cancellation receipt after 1100 ms')
+          expect(deliveredSlowReplies).toBe(1)
+        expect(cancels.every(({ node }) => node === follower)).toBe(true)
+        if (!laterCleanup) {
+          for (const { payload } of cancels) {
+            expect(payload).toEqual({
+              agentType: 'hilos_probe_pinned',
+              agentIndex: index,
+            })
+          }
+        }
+        const confirmedCalls = cancels.length
+        await probes.cleanup()
+        expect(cancels).toHaveLength(confirmedCalls)
+        expect(sockets.every((socket) => socket.destroyed)).toBe(true)
+        expect(vi.getTimerCount()).toBe(0)
+      } finally {
+        for (const socket of sockets) socket.destroy()
+        vi.clearAllTimers()
+        vi.useRealTimers()
+        connect.mockRestore()
+        rmSync(directory, { recursive: true, force: true })
+      }
+    },
+  )
+})
+
 describe('current cluster agent journal', () => {
   let directory: string
 
@@ -454,6 +893,29 @@ describe('current cluster agent journal', () => {
     writeFileSync(path, lines.map((line) => `[test] ${line}\n`).join(''))
     return path
   }
+
+  it.each(['replace', 'remove', 'truncate'] as const)(
+    'refuses a marked interval when the active journal changes during the read: %s',
+    async (change) => {
+      const path = journal('Daemon started with epoll')
+      const { dev, ino, size } = statSync(path)
+      const mark = { path, node: 'm1', dev, ino, size }
+      const checks = expect as unknown as Expect
+      expect(readClusterNodeLogSince(checks, mark)).toBe('')
+      const fs = await vi.importActual<typeof import('node:fs')>('node:fs')
+      vi.mocked(openSync).mockImplementationOnce((...args) => {
+        const descriptor = fs.openSync(...args)
+        if (change === 'truncate') {
+          writeFileSync(path, '')
+        } else {
+          renameSync(path, join(directory, 'previous.log'))
+          if (change === 'replace') journal('Daemon started with epoll')
+        }
+        return descriptor
+      })
+      expect(() => readClusterNodeLogSince(checks, mark)).toThrow()
+    },
+  )
 
   it('follows starts across staging and archive and retains the bytes for attachment', () => {
     const path = journal(

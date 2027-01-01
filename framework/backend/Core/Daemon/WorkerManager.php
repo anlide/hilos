@@ -489,7 +489,7 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
     /** Generation queued in the signal router before the IPC takes its numbered turn. */
     private ?string $circleAwaitingDispatch = null;
 
-    /** One bounded capture, private to this worker and lost with it. */
+    /** Test probe for this worker's bounded capture and local profile subscription observations. */
     private readonly AccountOperationProbe $accountOperationProbe;
 
     /** Pid of the daemon that forked this worker, or null before the loop starts. */
@@ -8005,6 +8005,7 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
     {
         $state = null;
         $error = null;
+        $profileSubscribed = null;
         try {
             if (!NonProductionGate::admitted()) {
                 throw new InvalidFormatException(TestOnlyCommandOnProductionException::message(CliCommands::ACCOUNT_TEST_OPERATION_PROBE));
@@ -8038,9 +8039,12 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
                     $this->expireAccountOperationProbeIdle($request, $source);
                     break;
                 case AccountOperationProbeAction::Inspect:
+                    if ($source->getType() === HilosAgentType::HILOS_USER && Hilos::$sr !== null) {
+                        $profileSubscribed = $this->accountOperationProbe->profileSubscribed(Hilos::$sr, $source);
+                    }
                     break;
             }
-            $state = $this->accountOperationProbe->inspect();
+            $state = $this->accountOperationProbe->inspect($profileSubscribed);
         } catch (InvalidFormatException $failure) {
             $error = $failure->getMessage();
         } catch (Throwable) {

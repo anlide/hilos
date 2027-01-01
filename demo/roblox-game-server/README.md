@@ -280,10 +280,12 @@ kills the data node under the settings library under load and brings it back,
 with the journal oracle holding both data nodes after its return. Scenario 53
 loses and returns the arbitrator while both data nodes keep serving writes.
 Scenario 54 cuts a data node off the majority, fences it and closes its
-sessions while the majority writes on, then mends the cut. The framework's
-fleet and database probe are in this demo's `AGENTS` and start only here:
-scenario 51 reads the fleet, scenario 49 writes and reads through the database
-probe. The database probe keeps its values in the framework table
+sessions while the majority writes on, then mends the cut. This demo's `AGENTS`
+registers the framework's fleet, database and pinned probes. They run only on
+clustered nodes in non-production environments. Scenario 51 reads the fleet.
+Scenario 49 writes and reads through the database probe. The browser test for
+the profile owner move starts pinned probes on request, each holding one
+placement slot. The database probe keeps its values in the framework table
 `hilos_probe_value`, which this demo's schema carries as the framework unit
 `probe_value` (a migration pair from `db:framework:pull`, see
 [Database migrations](#database-migrations)). The full run has a step of its
@@ -298,7 +300,7 @@ own, `roblox-game-server-cluster`.
 | `composer run test:cluster:logs -- m1` | follow one node's container logs; Ctrl-C stops following |
 | `composer run test:cluster:client -- m1 test:cluster:inspect` | run an existing CLI command through the selected node |
 | `composer run test:cluster:scenarios` | scenarios 26, 27, 49, 50, 51, 53 and 54 on a fresh stand; `-- 54` runs only the one named |
-| `composer run test:cluster:e2e` | fresh browser suite: Daemon, one person's tabs, theme and protected mode on live masters, the daemon phase is parked (F-023); build first with `test:e2e-build`; `-- --grep 'cluster theme'` points it |
+| `composer run test:cluster:e2e` | Fresh browser suite covering Daemon, one person's tabs, profile owner moves and unsubscribe on departure, theme and protected mode on live masters. The daemon phase is parked (F-023). Build first with `test:e2e-build`. Use `-- --grep 'cluster theme'` to run the theme tests. |
 | `composer run test:cluster:e2e-time-zone` | draw an explicit browser zone for a new cluster spec |
 | `composer run test:cluster:down-volumes` | take the stand down, database included |
 | `composer run test:cluster:down` | stop the stand, retaining the database data |
@@ -308,17 +310,23 @@ one stand entry; every context selects a master with `hilos_stand_master` before
 its first navigation. Browsers start on a follower master.
 In `tests/e2e/cluster/live`, protected-mode checks
 the stub, the verifier circle and admission across masters, and sessions checks
-sign-in, sign-out and access re-decisions across masters. The original sign-in
-journey also opens `/profile/sessions` on two physical masters and captures raw
-numeric UTC millisecond `createdAt`, `lastSeenAt`, nullable `expiresAt` and
-`connectedAt`. Immutable values for the same session and connection agree across
-masters; `lastSeenAt` may advance. Binding another browser to the registered
-person on the other master adds its session and connection to the already
-subscribed socket, without navigation or reload, before the original cross-master
-sign-out. WebSocket upgrade replies prove the actual masters. The browser report
+sign-in, sign-out, access re-decisions and profile owner moves across masters.
+The original sign-in journey also opens `/profile/sessions` on two physical
+masters and captures raw numeric UTC millisecond `createdAt`, `lastSeenAt`,
+nullable `expiresAt` and `connectedAt`. Immutable values for the same session and
+connection agree across masters. `lastSeenAt` may advance. Binding another browser
+to the registered person on the other master adds its session and connection to the
+already subscribed socket, without navigation or reload, before the original
+cross-master sign-out. WebSocket upgrade replies prove the actual masters. The browser report
 keeps `profile-sessions-cross-master` and `profile-sessions-live` JSON attachments
-with the original frames. Point this journey with
-`composer run test:cluster:e2e -- sessions.spec.ts`.
+with the original frames. The profile owner move checks that the original socket
+receives a saved name before the move and another after it. After the browser leaves
+the profile, the serving worker confirms the restored subscription is gone, then
+the test verifies the same owner stops for idleness. The report keeps the move
+and subscription observations in the `profile-owner-move` JSON attachment.
+Run `composer run test:e2e-build`, then
+`composer run test:cluster:e2e -- sessions.spec.ts` to run all three tests in
+`sessions.spec.ts`.
 
 Manual maintenance closes
 through the UI on follower F; another administrator enters by code and opens it on

@@ -312,12 +312,16 @@ final class RobloxGameServerTopologyRegistryTest extends TestCase
         self::assertSame($type, Hilos::getAgentSignalRoutes()[HilosSignalConstants::ANALYTICS_VISITS_CHANGED]);
     }
 
-    /** The fleet and database probes of the cluster stand are listed as the framework wrote them. */
+    /** The cluster stand uses the framework's complete probe registrations. */
     public function testTheClusterProbesAreListedAsTheFrameworkWroteThem(): void
     {
         // The rows are the framework's records, not this demo's copies of them: the flags every
         // cluster scenario stands on are pinned once, in the framework's own registry test.
-        foreach ([HilosAgentType::HILOS_PROBE_FLEET, HilosAgentType::HILOS_PROBE_DB] as $agentType) {
+        foreach ([
+            HilosAgentType::HILOS_PROBE_FLEET,
+            HilosAgentType::HILOS_PROBE_DB,
+            HilosAgentType::HILOS_PROBE_PINNED,
+        ] as $agentType) {
             self::assertSame(ClusterProbe::AGENTS[$agentType], Hilos::AGENTS[$agentType], "{$agentType} is listed as the framework wrote it");
         }
     }

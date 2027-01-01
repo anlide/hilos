@@ -623,9 +623,16 @@ historical node has no usable peer session. Before writing an ordinary scoped
 answer, the socket checks the current page delivery, its live registration
 and the connection's page-handoff identity. These checks limit late answers
 from the previous opening independently of remote worker cleanup.
-Checking continued updates in an open profile
-during a move is (not in the code yet — HIL-2716). Every registered profile page
-uses this subscription route.
+The Roblox [cluster browser test](../../../demo/roblox-game-server/tests/e2e/cluster/live/sessions.spec.ts)
+checks that an open profile receives name changes before and after its agent
+moves between nodes, using the same browser document and socket. The recovered
+opening keeps the new owner alive through an expired idle check. The test
+observes the profile subscription on that worker before navigation and its
+removal after navigation. It then ages the same owner and keeps the original
+document and socket open through the worker's idle stop, the daemon's confirmation
+and the placement's disappearance from the leader's view. The test checks that
+the socket sends a single recovery subscribe request through that confirmation.
+Every registered profile page uses this subscription route.
 An indexed page action needs a live subscription to that page.
 `hilos_link_oauth_start` uses that subscription to reach the agent serving Ways
 to sign in. The revision text and comparison actions reach the agent serving
@@ -810,7 +817,7 @@ what landed and point any remaining promise at its implementing leaf.
 | HIL-2713 | The 26 registered profile pages of pmd, concert-tickets, polls and roblox-game-server at the person's agent, and the [rule of the person's address](#what-a-subscription-reads) in the framework instead of chat's own overrides (built). |
 | HIL-2714 | The 26 registered profile pages of the remaining eight demos at the person's agent, and the [address of the person](#what-a-subscription-reads) held by the framework's base page instead of being named by each page (built). |
 | HIL-2715 | Concert Tickets and Solar System Model each register six shared browser scenarios for profile navigation, name moderation, name drafts, email change, data export and deletion cancellation. Separate tests cover sign-in and sessions in Concert Tickets, account erasure in Solar System Model, profile edits, device ownership, deletion and export in PMD, OAuth return and reconnect in Chat, and personal agreement history in Polls. |
-| HIL-2716 | Check that an open profile keeps receiving updates after moving between nodes (not in the code yet — HIL-2716). |
+| HIL-2716 | The Roblox live cluster scenario checks profile name updates across the person's agent move and a single automatic resubscription on the original socket. The same owner survives an expired idle check while serving that opening. The test observes the subscription's removal on the serving worker before aging the owner, then confirms the idle stop in the worker and daemon journals and the placement's disappearance from the leader's view. |
 
 The verification attempt guard is a separate decision after HIL-1411; no leaf
 removes it yet. See [verification-codes.md](verification-codes.md). There is no
