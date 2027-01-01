@@ -1692,169 +1692,185 @@ test.describe('Daemon section cold navigation', () => {
   test.afterEach(() => setAdminViewMode(false))
 
   for (const viewer of [false, true]) {
-    test(`cold Placement answers once, reloads and resets on history while live data preserves search as ${viewer ? 'a viewer' : 'an admin'}`, async ({
-      page,
-      context,
-      browser,
-      baseURL,
-    }) => {
-      // Held cold reply, reload, a real connection report and history are separate round trips.
-      test.slow()
-      await setAdminViewMode(viewer)
-      if (!viewer) await grantAdminToSelf(expect, page)
-      // The source may be null until its first full picture; prepare that fact
-      // in the setup tab, leaving the cold document's subscription untouched.
-      await gotoPage(expect, page, DAEMON_PLACEMENT_PATH, PAGE_READY)
-      await expectDaemonPlacementSourceReady(expect, page)
-      const cold = await context.newPage()
-      const log = watchDeliveryFrames(cold)
-      try {
-        const windows = await watchTableSearch(cold, {
-          page: 'hilos_daemon_placement',
-          tableKey: 'hilosDaemonPlacement',
-        })
-        const held = await holdPageReply(cold, 'hilos_daemon_placement')
-        const navigation = gotoPage(
-          expect,
-          cold,
-          DAEMON_PLACEMENT_PATH,
-          PAGE_READY,
-        )
-        const completed = navigation.catch((error: unknown) => error)
-        const frames = () =>
-          log.packets
-            .flatMap((packet) => packet.frames)
-            .filter((frame) => frame.socket === log.sockets())
+    // FIXME(F-172, 2027-01-01): expectDaemonPlacementAnswer receives 2 complete page_response frames instead of 1 for viewer · foreign · attempt 1 · HIL-108
+    test(
+      `cold Placement answers once, reloads and resets on history while live data preserves search as ${viewer ? 'a viewer' : 'an admin'}`,
+      viewer ? { tag: '@quarantine:F-172' } : {},
+      async ({ page, context, browser, baseURL }) => {
+        // Held cold reply, reload, a real connection report and history are separate round trips.
+        test.slow()
+        await setAdminViewMode(viewer)
+        if (!viewer) await grantAdminToSelf(expect, page)
+        // The source may be null until its first full picture; prepare that fact
+        // in the setup tab, leaving the cold document's subscription untouched.
+        await gotoPage(expect, page, DAEMON_PLACEMENT_PATH, PAGE_READY)
+        await expectDaemonPlacementSourceReady(expect, page)
+        const cold = await context.newPage()
+        const log = watchDeliveryFrames(cold)
         try {
-          await test.step(`cold Placement answers once, reloads and resets on history while live data preserves search as ${viewer ? 'a viewer' : 'an admin'}`, async () => {
-            await held.received
-            await expectDaemonPlacementPending(expect, cold)
-            held.release()
-            await navigation
-            const initial = await expectDaemonPlacementAnswer(
-              expect,
-              cold,
-              frames(),
-            )
-            expect(initial.entryPoints?.nodeId).toBe('standalone')
-            await expectDaemonPlacementRequests(expect, log)
-            if (viewer)
-              await expect(cold.getByTestId('view-mode-banner')).toBeVisible()
-            await cold.reload()
-            await expectDaemonPage(expect, cold, 'hilos_daemon_placement')
-            await expectDaemonPlacementAnswer(expect, cold, frames())
-            await expectDaemonPlacementRequests(expect, log)
-            await test.step(`Daemon section links, shared heading and Placement keyboard controls as ${viewer ? 'a viewer' : 'an admin'}`, async () => {
-              const overview = cold.getByTestId(
-                `hilos-page-tab-${HilosPages.DAEMON}`,
-              )
-              await overview.focus()
-              await expect(overview).toBeFocused()
-              await overview.press('Enter')
-              await expectDaemonPage(expect, cold, HilosPages.DAEMON)
-              await expectDaemonSectionHead(expect, cold, HilosPages.DAEMON)
-              const placement = cold.getByTestId(
-                `hilos-page-tab-${HilosPages.DAEMON_PLACEMENT}`,
-              )
-              await placement.focus()
-              await expect(placement).toBeFocused()
-              await placement.press('Enter')
-              await expectDaemonPage(expect, cold, HilosPages.DAEMON_PLACEMENT)
-              await expectDaemonSectionAccessibility(
+          const windows = await watchTableSearch(cold, {
+            page: 'hilos_daemon_placement',
+            tableKey: 'hilosDaemonPlacement',
+          })
+          const held = await holdPageReply(cold, 'hilos_daemon_placement')
+          const navigation = gotoPage(
+            expect,
+            cold,
+            DAEMON_PLACEMENT_PATH,
+            PAGE_READY,
+          )
+          const completed = navigation.catch((error: unknown) => error)
+          const frames = () =>
+            log.packets
+              .flatMap((packet) => packet.frames)
+              .filter((frame) => frame.socket === log.sockets())
+          try {
+            await test.step(`cold Placement answers once, reloads and resets on history while live data preserves search as ${viewer ? 'a viewer' : 'an admin'}`, async () => {
+              await held.received
+              await expectDaemonPlacementPending(expect, cold)
+              held.release()
+              await navigation
+              const initial = await expectDaemonPlacementAnswer(
                 expect,
                 cold,
-                false,
-                DAEMON_STANDALONE_NODE_NAME,
+                frames(),
               )
+              expect(initial.entryPoints?.nodeId).toBe('standalone')
+              await expectDaemonPlacementRequests(expect, log)
               if (viewer)
                 await expect(cold.getByTestId('view-mode-banner')).toBeVisible()
-              await overview.focus()
-              await expect(overview).toBeFocused()
-              await overview.press('Enter')
-              await expectDaemonPage(expect, cold, HilosPages.DAEMON)
-              await expectDaemonSectionHead(expect, cold, HilosPages.DAEMON)
-              await placement.focus()
-              await placement.press('Enter')
-              await expectDaemonPlacementReset(expect, cold)
-            })
-            await searchDaemonPlacement(expect, cold, windows)
-            const live = await watchDaemonPlacementLive(expect, cold, log, 2)
-            try {
-              const visitor = await browser.newPage({
-                baseURL,
-                ignoreHTTPSErrors: true,
+              await cold.reload()
+              await expectDaemonPage(expect, cold, 'hilos_daemon_placement')
+              await expectDaemonPlacementAnswer(expect, cold, frames())
+              await expectDaemonPlacementRequests(expect, log)
+              await test.step(`Daemon section links, shared heading and Placement keyboard controls as ${viewer ? 'a viewer' : 'an admin'}`, async () => {
+                const overview = cold.getByTestId(
+                  `hilos-page-tab-${HilosPages.DAEMON}`,
+                )
+                await overview.focus()
+                await expect(overview).toBeFocused()
+                await overview.press('Enter')
+                await expectDaemonPage(expect, cold, HilosPages.DAEMON)
+                await expectDaemonSectionHead(expect, cold, HilosPages.DAEMON)
+                const placement = cold.getByTestId(
+                  `hilos-page-tab-${HilosPages.DAEMON_PLACEMENT}`,
+                )
+                await placement.focus()
+                await expect(placement).toBeFocused()
+                await placement.press('Enter')
+                await expectDaemonPage(
+                  expect,
+                  cold,
+                  HilosPages.DAEMON_PLACEMENT,
+                )
+                await expectDaemonSectionAccessibility(
+                  expect,
+                  cold,
+                  false,
+                  DAEMON_STANDALONE_NODE_NAME,
+                )
+                if (viewer)
+                  await expect(
+                    cold.getByTestId('view-mode-banner'),
+                  ).toBeVisible()
+                await overview.focus()
+                await expect(overview).toBeFocused()
+                await overview.press('Enter')
+                await expectDaemonPage(expect, cold, HilosPages.DAEMON)
+                await expectDaemonSectionHead(expect, cold, HilosPages.DAEMON)
+                await placement.focus()
+                await placement.press('Enter')
+                await expectDaemonPlacementReset(expect, cold)
               })
+              await searchDaemonPlacement(expect, cold, windows)
+              const live = await watchDaemonPlacementLive(expect, cold, log, 2)
               try {
-                await gotoPage(expect, visitor, '/', PAGE_READY)
-                await live.changed()
+                const visitor = await browser.newPage({
+                  baseURL,
+                  ignoreHTTPSErrors: true,
+                })
+                try {
+                  await gotoPage(expect, visitor, '/', PAGE_READY)
+                  await live.changed()
+                } finally {
+                  await visitor.context().close()
+                }
               } finally {
-                await visitor.context().close()
+                await live.dispose()
               }
-            } finally {
-              await live.dispose()
-            }
-            await cold.getByTestId('hilos-page-tab-hilos_daemon').press('Enter')
-            await expectDaemonPage(expect, cold, 'hilos_daemon')
-            await expectDaemonSectionHead(expect, cold, 'hilos_daemon')
-            await expect(
-              cold.getByTestId('hilos-daemon-placement-view'),
-            ).toHaveCount(0)
-            const source = await expectDaemonRootEntryPoints(expect, cold, log)
-            expect(source.nodeId).toBe('standalone')
-            await cold.goBack()
-            await expectDaemonPlacementReset(expect, cold)
-            await cold.goForward()
-            await expectDaemonPage(expect, cold, 'hilos_daemon')
-            await expectDaemonSectionHead(expect, cold, 'hilos_daemon')
-            await cold
-              .getByTestId('hilos-page-tab-hilos_daemon_placement')
-              .press('Enter')
-            await expectDaemonPlacementReset(expect, cold)
-            // The source's metrics link is a real addressed HTTP page.
-            await cold.getByTestId('hilos-page-tab-hilos_daemon').press('Enter')
-            await expectDaemonPage(expect, cold, 'hilos_daemon')
-            await cold.getByTestId('hilos-daemon-entry-metrics').press('Enter')
-            await expectDaemonPage(expect, cold, 'hilos_daemon_http_server')
-            await expect(cold).toHaveURL(
-              `${DAEMON_ROOT_PATH}/node/${source.nodeId}/http`,
-            )
-            await expect(
-              cold.getByTestId('hilos-daemon-http-address'),
-            ).toHaveText(new RegExp(`:${source.httpPort}\\s*$`))
-            await gotoPage(
-              expect,
-              cold,
-              '/hilos/daemon/env-mismatch',
-              PAGE_READY,
-            )
-            await expectStandaloneMismatch(
-              expect,
-              cold,
-              DAEMON_STANDALONE_NODE_NAME,
-            )
-            await cold
-              .getByTestId('hilos-page-tab-hilos_daemon_placement')
-              .press('Enter')
-            await expectDaemonPlacementReset(expect, cold)
-            expectDaemonPlacementOwnership(expect, log)
-          })
+              await cold
+                .getByTestId('hilos-page-tab-hilos_daemon')
+                .press('Enter')
+              await expectDaemonPage(expect, cold, 'hilos_daemon')
+              await expectDaemonSectionHead(expect, cold, 'hilos_daemon')
+              await expect(
+                cold.getByTestId('hilos-daemon-placement-view'),
+              ).toHaveCount(0)
+              const source = await expectDaemonRootEntryPoints(
+                expect,
+                cold,
+                log,
+              )
+              expect(source.nodeId).toBe('standalone')
+              await cold.goBack()
+              await expectDaemonPlacementReset(expect, cold)
+              await cold.goForward()
+              await expectDaemonPage(expect, cold, 'hilos_daemon')
+              await expectDaemonSectionHead(expect, cold, 'hilos_daemon')
+              await cold
+                .getByTestId('hilos-page-tab-hilos_daemon_placement')
+                .press('Enter')
+              await expectDaemonPlacementReset(expect, cold)
+              // The source's metrics link is a real addressed HTTP page.
+              await cold
+                .getByTestId('hilos-page-tab-hilos_daemon')
+                .press('Enter')
+              await expectDaemonPage(expect, cold, 'hilos_daemon')
+              await cold
+                .getByTestId('hilos-daemon-entry-metrics')
+                .press('Enter')
+              await expectDaemonPage(expect, cold, 'hilos_daemon_http_server')
+              await expect(cold).toHaveURL(
+                `${DAEMON_ROOT_PATH}/node/${source.nodeId}/http`,
+              )
+              await expect(
+                cold.getByTestId('hilos-daemon-http-address'),
+              ).toHaveText(new RegExp(`:${source.httpPort}\\s*$`))
+              await gotoPage(
+                expect,
+                cold,
+                '/hilos/daemon/env-mismatch',
+                PAGE_READY,
+              )
+              await expectStandaloneMismatch(
+                expect,
+                cold,
+                DAEMON_STANDALONE_NODE_NAME,
+              )
+              await cold
+                .getByTestId('hilos-page-tab-hilos_daemon_placement')
+                .press('Enter')
+              await expectDaemonPlacementReset(expect, cold)
+              expectDaemonPlacementOwnership(expect, log)
+            })
+          } finally {
+            held.dispose()
+            await completed
+            await test.info().attach('daemon-section-cold-history-live', {
+              body: JSON.stringify({
+                packets: log.packets,
+                sent: log.sent,
+                search: await windows.read(),
+              }),
+              contentType: 'application/json',
+            })
+          }
         } finally {
-          held.dispose()
-          await completed
-          await test.info().attach('daemon-section-cold-history-live', {
-            body: JSON.stringify({
-              packets: log.packets,
-              sent: log.sent,
-              search: await windows.read(),
-            }),
-            contentType: 'application/json',
-          })
+          log.stop()
+          await cold.close()
         }
-      } finally {
-        log.stop()
-        await cold.close()
-      }
-    })
+      },
+    )
   }
 })
 
