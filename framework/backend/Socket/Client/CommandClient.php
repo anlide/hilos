@@ -279,6 +279,19 @@ class CommandClient extends AbstractClient implements CommandClientInterface
                 }
             }
 
+            if ($request->command === AnalyticsCommandConstants::TEST_VISIT) {
+                // The shared DTO decoder turns JSON objects into arrays. Read the original
+                // list shape here and leave action items and generation bounds to worker hydration.
+                $wireRequest = json_decode($message);
+                if (!is_array($wireRequest->{CommandConstants::FIELD_PAYLOAD}->{AnalyticsCommandConstants::FIELD_ACTIONS} ?? null)) {
+                    $this->queueWrite(CommandReplyDTO::error(
+                        $request->correlationId,
+                        'Analytics visit probe actions must be a JSON array',
+                    )->toJson() . "\n");
+                    continue;
+                }
+            }
+
             if ($request->command === CommandConstants::COMMAND_PING) {
                 $this->queueWrite(CommandReplyDTO::ok($request->correlationId, $request->payload)->toJson() . "\n");
                 continue;

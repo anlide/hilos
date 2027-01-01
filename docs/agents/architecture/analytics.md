@@ -2556,7 +2556,9 @@ positive integer `userId`, it returns `browserSessionId` (null until loaded)
 and `actionNames`: at most 50 names from that user's latest browser session,
 through the same bounded reader. It writes nothing and exposes no browser
 endpoint; e2e polls it to observe journal rotation and writer loading before
-opening the page. The browser-session E2E currently lives in PMD,
+opening the page. Existing browser-session consumers keep this command
+unchanged; published visit proofs use `test:analytics:visit` below. The
+browser-session E2E currently lives in PMD,
 solar-system-model and preferans; the Angular accessibility proof remains in
 polls. Shared checks
 live in `framework/frontend/e2e/analytics.ts`
@@ -2624,6 +2626,65 @@ loaded rows with a supplied key and exact matches on all six fields, including
 nulls. Repeating a key still counts its row once. A successful reply carries
 only `count`, including zero. A read failure returns
 `Cannot read analytics browser entry` as the error message.
+
+The section agent (`AbstractHilosAnalyticsAgent`, `HilosAgentType::HILOS_ANALYTICS`)
+also answers `test:analytics:visit` (`AnalyticsCommandConstants::TEST_VISIT`) in
+`test`, `dev` and `local` through the same non-production command-channel gate.
+It has no terminal CLI command, declares no command receipt address and exposes
+no browser endpoint. `WorkerManager` dispatches it on `HILOS_ANALYTICS` outside
+`JournalReceiptScope`, so probing writes nothing and records no change-log
+receipt.
+
+- **Request:** an exact JSON object `{ afterGeneration, actions }` hydrated into
+  `AnalyticsVisitCommandData` (`AnalyticsVisitExpectedAction` items). Before
+  forwarding, `CommandClient` checks raw JSON after `NonProductionGate` and
+  refuses a non-array `payload.actions` with
+  `Analytics visit probe actions must be a JSON array`. `afterGeneration` is an
+  integer in `0..9007199254740991`. `actions` carries 1–16 distinct
+  `{ entryKey, actionName, occurrence }` triples: `entryKey` is 32 lowercase
+  hexadecimal characters, `actionName` is an exact stored UTF-8 name of 1–100
+  characters that is not whitespace-only, and `occurrence` is a 1-based integer
+  in `1..500`. Occurrences follow `(created_ts, id)` ascending on the WebSocket
+  connection bound to `entryKey` and include rows whose `action_key` is null.
+- **Read path:** `AbstractHilosAnalyticsAgent::handleVisitProbe()` calls
+  `AnalyticsSectionReader::visitProbe()`, which delegates to
+  `AnalyticsVisitPublicationReader::readVisitProbe()`. Each call opens one fresh
+  PRIMARY snapshot, reads published visit tables through the mounted `Hilos::$db`
+  View collections declared in `AbstractHilosAnalyticsAgent::READS_DB`
+  (`analyticsVisitHeads`, `analyticsVisitSnapshots`, `analyticsVisitEvents` and
+  `visitNumbers()`), resolves arrival, connection, input and action rows in that
+  same snapshot and keeps no state between calls.
+- **Freshness and repeats:** pass `afterGeneration: 0` for a fresh example, or
+  `publishedGeneration` from a previous `ready` reply to observe a
+  recalculation. Proof requires a valid publication marker, a visible version of
+  the target browser session with `version.fromGeneration > afterGeneration`, no
+  pending move or merge (`AnalyticsVisitInput::hasPendingTransfer()`) for that
+  session and no newer `session` or `run` row in `hilos_analytics_visit_input`
+  for that session above the marker's `observedInputId`. A publication triggered
+  by another session that keeps the target session's earlier version stays
+  `waiting`, and reusing an old version cannot satisfy a higher
+  `afterGeneration`. All supplied `entryKey` values must resolve to the same
+  browser session, every expectation must resolve to a distinct non-null
+  `action_key` (one stored `action_key` never satisfies two expectations) and
+  every resolved action must carry the same published `visitNo`. Different
+  sessions, different visits or unresolved rows return `waiting`. Because a
+  repeated `entryKey` on reconnect stays on the earliest server-received
+  connection, actions on a later connection need their own standalone arrival
+  key.
+- **Replies and errors:** when every expectation is proven together in one visit,
+  the reply is `{ state: 'ready', browserSessionId, visitNo, publishedGeneration,
+  matchedActionCount }`, where `publishedGeneration` is the marker's generation
+  (`> afterGeneration`) and `matchedActionCount` equals `count(actions)`. When
+  the snapshot is healthy and the proof is incomplete, the reply is
+  `{ state: 'waiting', browserSessionId: null, visitNo: null,
+  publishedGeneration: null, matchedActionCount: 0 }` with no partial result,
+  unless the publication head is in phase `failed`. DTO validation and missing
+  parsed-payload checks reject invalid requests with
+  `Invalid analytics visit probe` (wrapped in `InvalidCommandPayloadException`
+  during worker hydration). A read failure, absent analytics context, storage
+  inconsistency or publication phase `failed` without a proven result returns
+  `Cannot read analytics visit`. None of these error messages echo probe values,
+  entry keys, action names or SQL details.
 
 `browser` is a short browser/version and operating-system label, not a raw
 User-Agent excerpt of 160 characters. An unrecognized User-Agent falls back to

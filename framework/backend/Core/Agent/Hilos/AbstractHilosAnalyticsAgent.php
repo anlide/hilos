@@ -13,8 +13,10 @@ use Hilos\Core\Analytics\AnalyticsWindowOrder;
 use Hilos\Core\Analytics\DTO\AnalyticsBrowserEntryCommandData;
 use Hilos\Core\Analytics\DTO\AnalyticsSessionlessRequestCommandData;
 use Hilos\Core\Analytics\DTO\AnalyticsSettingChangesCommandData;
+use Hilos\Core\Analytics\DTO\AnalyticsVisitCommandData;
 use Hilos\Core\Exception\InvalidArgumentException;
 use Hilos\Core\Table\TableAnchorDirection;
+use Hilos\Database\Context\HilosDbContext;
 use Hilos\Socket\Command\DTO\CommandReplyDTO;
 use Hilos\Socket\Command\DTO\CommandRequestDTO;
 use Throwable;
@@ -35,6 +37,14 @@ abstract class AbstractHilosAnalyticsAgent extends AbstractHilosAgent
         CliCommands::ANALYTICS_TEST_BROWSER_ENTRY => AnalyticsBrowserEntryCommandData::class,
         CliCommands::ANALYTICS_TEST_SESSIONLESS_REQUEST => AnalyticsSessionlessRequestCommandData::class,
         CliCommands::ANALYTICS_TEST_SETTING_CHANGES => AnalyticsSettingChangesCommandData::class,
+        AnalyticsCommandConstants::TEST_VISIT => AnalyticsVisitCommandData::class,
+    ];
+
+    public const array READS_DB = [
+        ...parent::READS_DB,
+        HilosDbContext::analyticsVisitHeads,
+        HilosDbContext::analyticsVisitSnapshots,
+        HilosDbContext::analyticsVisitEvents,
     ];
 
     /**
@@ -71,6 +81,11 @@ abstract class AbstractHilosAnalyticsAgent extends AbstractHilosAgent
 
             case CliCommands::ANALYTICS_TEST_SETTING_CHANGES:
                 $this->handleSettingChangesProbe($data);
+
+                return;
+
+            case AnalyticsCommandConstants::TEST_VISIT:
+                $this->handleVisitProbe($data);
 
                 return;
 
@@ -198,5 +213,31 @@ abstract class AbstractHilosAnalyticsAgent extends AbstractHilosAgent
         }
 
         $this->replyToCommand(CommandReplyDTO::ok($data->correlationId, [AnalyticsCommandConstants::FIELD_COUNT => $count]));
+    }
+
+    /**
+     * @param CommandRequestDTO $data Request carrying the parsed visit probe
+     * @throws InvalidArgumentException When the reply carries an empty correlation id
+     */
+    private function handleVisitProbe(CommandRequestDTO $data): void
+    {
+        $probe = $data->parsedPayload;
+        if (!($probe instanceof AnalyticsVisitCommandData)) {
+            $this->replyToCommand(CommandReplyDTO::error($data->correlationId, 'Invalid analytics visit probe'));
+
+            return;
+        }
+
+        try {
+            $result = $this->sectionReader()->visitProbe($probe);
+        } catch (Throwable) {
+            $message = 'Cannot read analytics visit';
+            $this->logAgentError($message);
+            $this->replyToCommand(CommandReplyDTO::error($data->correlationId, $message));
+
+            return;
+        }
+
+        $this->replyToCommand(CommandReplyDTO::ok($data->correlationId, $result->toArray()));
     }
 }

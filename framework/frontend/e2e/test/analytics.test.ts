@@ -4,11 +4,15 @@ import { describe, expect, it } from 'vitest'
 import {
   analyticsPeriodHolds,
   analyticsPersonSeenTs,
+  analyticsVisitEntryKey,
   expectAnalyticsBrowserEntrySent,
   waitAnalyticsBrowserEntry,
   waitAnalyticsBrowserSession,
+  waitAnalyticsVisit,
   waitClusterAnalyticsDelivery,
   watchAnalyticsBrowserEntries,
+  type AnalyticsBrowserEntryLog,
+  type AnalyticsVisitProbe,
 } from '../analytics.js'
 import { clusterSettingsReplicaCount } from '../cluster.js'
 
@@ -83,12 +87,20 @@ type Send = (
 
 /** The spec's expect, with a poll that repeats its read until it matches. */
 function checks(rounds = 10) {
-  const poll = (read: () => Promise<unknown>) => ({
+  const poll = (
+    read: () => Promise<unknown>,
+    options?: { message?: string },
+  ) => ({
     async toBe(wanted: unknown) {
+      let last: unknown
       for (let round = 0; round < rounds; round += 1) {
-        if ((await read()) === wanted) return
+        last = await read()
+        if (last === wanted) return
       }
-      throw new Error(`poll did not reach ${String(wanted)}`)
+      const prefix = options?.message ? `${options.message}: ` : ''
+      throw new Error(
+        `${prefix}poll did not reach ${String(wanted)} (received ${String(last)})`,
+      )
     },
   })
   return Object.assign((value: unknown) => expect(value), {
@@ -835,5 +847,385 @@ describe('clusterSettingsReplicaCount', () => {
         clusterSettingsReplicaCount({ dbReplicasByCollection: { settings } }),
       ).toThrow('Invalid cluster settings replica count')
     }
+  })
+})
+
+const VISIT_PROBE = 'test:analytics:visit'
+const VISIT_WAITING = {
+  state: 'waiting',
+  browserSessionId: null,
+  visitNo: null,
+  publishedGeneration: null,
+  matchedActionCount: 0,
+}
+const VISIT_READY = {
+  state: 'ready',
+  browserSessionId: 19,
+  visitNo: 4,
+  publishedGeneration: 12,
+  matchedActionCount: 2,
+}
+const VISIT_REQUEST: AnalyticsVisitProbe = {
+  afterGeneration: 7,
+  actions: [
+    { entryKey: ENTRY_KEY, actionName: 'Save_Item', occurrence: 1 },
+    { entryKey: OTHER_KEY, actionName: 'Confirm_Item', occurrence: 2 },
+  ],
+}
+
+describe('analyticsVisitEntryKey', () => {
+  it('selects the single standalone opening key and rejects missing, reconnected or invalid arrivals', () => {
+    const clean = opening()
+    clean.arrive()
+    expect(analyticsVisitEntryKey(clean.log, source)).toBe(ENTRY_KEY)
+
+    // An unadmitted silent socket beside the one admitted arrival stays valid.
+    clean.connect().welcome({ analyticsEnabled: false })
+    expect(analyticsVisitEntryKey(clean.log, source)).toBe(ENTRY_KEY)
+
+    const anotherTab = opening()
+    anotherTab.arrive({ ...arrival, entryKey: OTHER_KEY })
+    expect(analyticsVisitEntryKey(anotherTab.log, source)).toBe(OTHER_KEY)
+
+    const forbidden = [
+      ENTRY_KEY,
+      OTHER_KEY,
+      'Letter',
+      'Spring Preview',
+      'Feature',
+      'OtherSource',
+    ]
+    const expectFailure = (
+      log: AnalyticsBrowserEntryLog,
+      expectedMessage: string,
+    ) => {
+      let error: unknown
+      try {
+        analyticsVisitEntryKey(log, source)
+      } catch (caught) {
+        error = caught
+      }
+      expect(error).toBeInstanceOf(Error)
+      const message = (error as Error).message
+      expect(message).toBe(expectedMessage)
+      for (const snippet of forbidden) {
+        expect(message).not.toContain(snippet)
+      }
+    }
+
+    const empty = opening()
+    expectFailure(
+      empty.log,
+      'Analytics visit probe requires one admitted socket with one arrival',
+    )
+
+    const disabled = opening()
+    disabled.connect().welcome({ analyticsEnabled: false })
+    expectFailure(
+      disabled.log,
+      'Analytics visit probe requires one admitted socket with one arrival',
+    )
+
+    const silent = opening()
+    silent.connect().welcome()
+    expectFailure(
+      silent.log,
+      'Analytics visit probe requires one admitted socket with one arrival',
+    )
+
+    const reconnected = opening()
+    reconnected.arrive()
+    reconnected.arrive()
+    expectFailure(
+      reconnected.log,
+      'Analytics visit probe requires one admitted socket with one arrival',
+    )
+
+    const extraAdmitted = opening()
+    extraAdmitted.arrive()
+    extraAdmitted.connect().welcome()
+    expectFailure(
+      extraAdmitted.log,
+      'Analytics visit probe requires one admitted socket with one arrival',
+    )
+
+    const mismatchedSocket: AnalyticsBrowserEntryLog = {
+      sockets: [
+        { admitted: true, sent: [] },
+        { admitted: false, sent: [{ admitted: true, frame: arrival }] },
+      ],
+      stop() {},
+    }
+    expectFailure(
+      mismatchedSocket,
+      'Analytics visit probe requires one admitted socket with one arrival',
+    )
+
+    const repeated = opening()
+    const first = repeated.arrive()
+    first.send(arrival)
+    expectFailure(repeated.log, 'Socket 1 sent 2 analytics arrivals')
+
+    const uninvited = opening()
+    const pending = uninvited.connect()
+    pending.send(arrival)
+    pending.welcome()
+    expectFailure(
+      uninvited.log,
+      'Socket 1 sent an analytics arrival without admission',
+    )
+
+    const wrongSource = opening()
+    wrongSource.arrive({ ...arrival, utmSource: 'OtherSource' })
+    expectFailure(
+      wrongSource.log,
+      'Socket 1 sent an analytics arrival with wrong utmSource',
+    )
+
+    const malformedKey = opening()
+    malformedKey.arrive({ ...arrival, entryKey: ENTRY_KEY.slice(1) })
+    expectFailure(
+      malformedKey.log,
+      'Socket 1 sent an analytics arrival without a key',
+    )
+  })
+})
+
+describe('waitAnalyticsVisit', () => {
+  it('rotates every named journal in parallel before each read and returns ready without an extra probe', async () => {
+    const log: string[] = []
+    let release!: () => void
+    const held = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    let slowStarted!: () => void
+    const started = new Promise<void>((resolve) => {
+      slowStarted = resolve
+    })
+    let firstRotation = true
+    const slow = channel('slow', log, async (command) => {
+      if (command === ROTATE && firstRotation) {
+        firstRotation = false
+        slowStarted()
+        await held
+      }
+      return { rotated: true }
+    })
+    const idle = channel('idle', log, async () => ({ rotated: false }))
+    let probes = 0
+    const reader = channel('reader', log, async (command) => {
+      if (command === ROTATE) return { rotated: true }
+      probes += 1
+      return probes < 3 ? VISIT_WAITING : VISIT_READY
+    })
+
+    const waiting = waitAnalyticsVisit(checks(), reader.send, VISIT_REQUEST, [
+      slow.send,
+      idle.send,
+      reader.send,
+    ])
+    await started
+    try {
+      expect(log).toEqual(['slow:rotate', 'idle:rotate', 'reader:rotate'])
+    } finally {
+      release()
+    }
+    const ready = await waiting
+
+    expect(ready).toEqual(VISIT_READY)
+    const round = [
+      'slow:rotate',
+      'idle:rotate',
+      'reader:rotate',
+      'reader:probe',
+    ]
+    expect(log).toEqual([...round, ...round, ...round])
+    expect(slow.requests).toEqual([
+      { command: ROTATE, payload: {} },
+      { command: ROTATE, payload: {} },
+      { command: ROTATE, payload: {} },
+    ])
+    expect(idle.requests).toEqual([
+      { command: ROTATE, payload: {} },
+      { command: ROTATE, payload: {} },
+      { command: ROTATE, payload: {} },
+    ])
+    expect(reader.requests).toEqual([
+      { command: ROTATE, payload: {} },
+      { command: VISIT_PROBE, payload: VISIT_REQUEST },
+      { command: ROTATE, payload: {} },
+      { command: VISIT_PROBE, payload: VISIT_REQUEST },
+      { command: ROTATE, payload: {} },
+      { command: VISIT_PROBE, payload: VISIT_REQUEST },
+    ])
+
+    const singleProbe: AnalyticsVisitProbe = {
+      afterGeneration: 0,
+      actions: [
+        { entryKey: ENTRY_KEY, actionName: 'Save_Item', occurrence: 1 },
+      ],
+    }
+    const singleReady = {
+      state: 'ready',
+      browserSessionId: 5,
+      visitNo: 1,
+      publishedGeneration: 1,
+      matchedActionCount: 1,
+    }
+    let singleProbes = 0
+    const single = channel('single', [], async (command) => {
+      if (command === ROTATE) return { rotated: singleProbes > 0 }
+      singleProbes += 1
+      return singleProbes === 1 ? VISIT_WAITING : singleReady
+    })
+    await expect(
+      waitAnalyticsVisit(checks(), single.send, singleProbe),
+    ).resolves.toEqual(singleReady)
+    expect(single.requests).toEqual([
+      { command: ROTATE, payload: {} },
+      { command: VISIT_PROBE, payload: singleProbe },
+      { command: ROTATE, payload: {} },
+      { command: VISIT_PROBE, payload: singleProbe },
+    ])
+  })
+
+  it('fails immediately on empty journals, rotation or read errors, and leaks nothing on failure or timeout', async () => {
+    const forbidden = [
+      ENTRY_KEY,
+      OTHER_KEY,
+      'Save_Item',
+      'Confirm_Item',
+      'node-secret',
+      'read-secret',
+      '19',
+      'browserSessionId',
+      'visitNo',
+      'publishedGeneration',
+      'matchedActionCount',
+      'waiting',
+    ]
+    const expectRejected = async (
+      action: Promise<unknown>,
+      expected: string,
+      exact = true,
+    ) => {
+      let error: unknown
+      try {
+        await action
+      } catch (caught) {
+        error = caught
+      }
+      expect(error).toBeInstanceOf(Error)
+      const message = (error as Error).message
+      if (exact) {
+        expect(message).toBe(expected)
+      } else {
+        expect(message).toContain(expected)
+      }
+      for (const snippet of forbidden) {
+        expect(message).not.toContain(snippet)
+      }
+    }
+
+    const unused = channel('unused', [])
+    await expectRejected(
+      waitAnalyticsVisit(checks(), unused.send, VISIT_REQUEST, []),
+      'Analytics visit wait requires at least one journal node',
+    )
+    expect(unused.requests).toEqual([])
+
+    const failedRotateLog: string[] = []
+    const readerForRotateError = channel('reader', failedRotateLog)
+    const brokenRotate = channel('broken', failedRotateLog, async () => {
+      throw new Error(`node-secret ${ENTRY_KEY} Save_Item`)
+    })
+    await expectRejected(
+      waitAnalyticsVisit(checks(), readerForRotateError.send, VISIT_REQUEST, [
+        brokenRotate.send,
+        readerForRotateError.send,
+      ]),
+      'Analytics command failed: test:analytics:rotate',
+    )
+    expect(failedRotateLog).toEqual(['broken:rotate', 'reader:rotate'])
+
+    const badRotateLog: string[] = []
+    const readerForBadRotate = channel('reader', badRotateLog)
+    const badRotate = channel('bad', badRotateLog, async () => ({
+      rotated: 'yes',
+      extra: ENTRY_KEY,
+    }))
+    await expectRejected(
+      waitAnalyticsVisit(checks(), readerForBadRotate.send, VISIT_REQUEST, [
+        badRotate.send,
+      ]),
+      'Invalid analytics journal rotation reply',
+    )
+    expect(badRotateLog).toEqual(['bad:rotate'])
+
+    const invalidProbeNode = channel('probe', [], async (command) =>
+      command === ROTATE ? { rotated: true } : VISIT_READY,
+    )
+    await expectRejected(
+      waitAnalyticsVisit(checks(), invalidProbeNode.send, {
+        afterGeneration: 7,
+        actions: [{ entryKey: ENTRY_KEY, actionName: '   ', occurrence: 1 }],
+      }),
+      'Invalid analytics visit probe',
+    )
+    expect(invalidProbeNode.requests).toEqual([
+      { command: ROTATE, payload: {} },
+    ])
+
+    const failedRead = channel('probe', [], async (command) => {
+      if (command === ROTATE) return { rotated: true }
+      throw new Error(`read-secret ${ENTRY_KEY} Save_Item 19`)
+    })
+    await expectRejected(
+      waitAnalyticsVisit(checks(), failedRead.send, VISIT_REQUEST),
+      'Analytics command failed: test:analytics:visit',
+    )
+    expect(failedRead.requests).toEqual([
+      { command: ROTATE, payload: {} },
+      { command: VISIT_PROBE, payload: VISIT_REQUEST },
+    ])
+
+    const staleReply = channel('probe', [], async (command) =>
+      command === ROTATE
+        ? { rotated: true }
+        : { ...VISIT_READY, publishedGeneration: 7 },
+    )
+    await expectRejected(
+      waitAnalyticsVisit(checks(), staleReply.send, VISIT_REQUEST),
+      'Invalid analytics visit probe reply',
+    )
+    expect(staleReply.requests).toEqual([
+      { command: ROTATE, payload: {} },
+      { command: VISIT_PROBE, payload: VISIT_REQUEST },
+    ])
+
+    const alwaysWaiting = channel('probe', [], async (command) =>
+      command === ROTATE ? { rotated: false } : VISIT_WAITING,
+    )
+    await expectRejected(
+      waitAnalyticsVisit(checks(2), alwaysWaiting.send, VISIT_REQUEST),
+      'Analytics visit probe did not become ready',
+      false,
+    )
+    expect(alwaysWaiting.requests).toEqual([
+      { command: ROTATE, payload: {} },
+      { command: VISIT_PROBE, payload: VISIT_REQUEST },
+      { command: ROTATE, payload: {} },
+      { command: VISIT_PROBE, payload: VISIT_REQUEST },
+    ])
+
+    const skippedPoll = {
+      poll: () => ({
+        async toBe() {},
+      }),
+    } as unknown as Expect
+    await expectRejected(
+      waitAnalyticsVisit(skippedPoll, unused.send, VISIT_REQUEST),
+      'Analytics visit probe did not return a ready result',
+    )
   })
 })

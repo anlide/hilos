@@ -6,9 +6,11 @@ namespace Hilos\Tests\Unit;
 
 use Hilos\Constants\CliCommands;
 use Hilos\Constants\CommandConstants;
+use Hilos\Constants\SignalPayloadConstants;
 use Hilos\Constants\SignalTypeConstants;
 use Hilos\Core\Agent\AbstractAgent;
 use Hilos\Core\Agent\Config\AgentRegistryKey;
+use Hilos\Core\Analytics\AnalyticsCommandConstants;
 use Hilos\Core\Analytics\DTO\AnalyticsBrowserEntryCommandData;
 use Hilos\Core\CLI\Exception\TestOnlyCommandOnProductionException;
 use Hilos\Core\Router\SignalRouter;
@@ -351,6 +353,64 @@ final class CommandClientTestOnlyGateTest extends TestCase
                 'correlationId' => 'setting-changes-probe-gate',
                 'status' => CommandConstants::STATUS_ERROR,
                 'payload' => ['message' => TestOnlyCommandOnProductionException::message($command)],
+            ], $client->lastReply());
+        }
+        self::assertNull(Hilos::$sr->getNextQueuedSignal());
+    }
+
+    /**
+     * @param ?string $env APP_ENV value the node reports, or null when unset
+     * @param bool $admitted Whether the command reaches the routing queue
+     */
+    #[DataProvider('analyticsProbeEnvironments')]
+    public function testVisitProbePassesThroughTheSharedEnvironmentGate(?string $env, bool $admitted): void
+    {
+        Hilos::$sr = new SignalRouter();
+        $command = AnalyticsCommandConstants::TEST_VISIT;
+        $action = [
+            SignalPayloadConstants::FIELD_ENTRY_KEY => '0123456789abcdef0123456789abcdef',
+            AnalyticsCommandConstants::FIELD_ACTION_NAME => 'Save_Item',
+            AnalyticsCommandConstants::FIELD_OCCURRENCE => 1,
+        ];
+        $client = $this->clientOn($env);
+        $client->feed([
+            CommandConstants::FIELD_CORRELATION_ID => 'visit-probe-gate',
+            CommandConstants::FIELD_COMMAND => $command,
+            CommandConstants::FIELD_PAYLOAD => [
+                AnalyticsCommandConstants::FIELD_AFTER_GENERATION => 0,
+                AnalyticsCommandConstants::FIELD_ACTIONS => [$action],
+            ],
+        ]);
+
+        if ($admitted) {
+            self::assertSame([], $client->lastReply());
+            $queued = Hilos::$sr->getNextQueuedSignal();
+            self::assertNotNull($queued);
+            self::assertSame(SignalTypeConstants::COMMAND_REQUEST, $queued->signalType->getType());
+            self::assertSame($command, $queued->signalName->getName());
+        } else {
+            self::assertSame([
+                CommandConstants::FIELD_CORRELATION_ID => 'visit-probe-gate',
+                CommandConstants::FIELD_STATUS => CommandConstants::STATUS_ERROR,
+                CommandConstants::FIELD_PAYLOAD => [
+                    CommandConstants::FIELD_MESSAGE => TestOnlyCommandOnProductionException::message($command),
+                ],
+            ], $client->lastReply());
+
+            $client->feed([
+                CommandConstants::FIELD_CORRELATION_ID => 'visit-probe-gate-object',
+                CommandConstants::FIELD_COMMAND => $command,
+                CommandConstants::FIELD_PAYLOAD => [
+                    AnalyticsCommandConstants::FIELD_AFTER_GENERATION => 0,
+                    AnalyticsCommandConstants::FIELD_ACTIONS => (object) [$action],
+                ],
+            ]);
+            self::assertSame([
+                CommandConstants::FIELD_CORRELATION_ID => 'visit-probe-gate-object',
+                CommandConstants::FIELD_STATUS => CommandConstants::STATUS_ERROR,
+                CommandConstants::FIELD_PAYLOAD => [
+                    CommandConstants::FIELD_MESSAGE => TestOnlyCommandOnProductionException::message($command),
+                ],
             ], $client->lastReply());
         }
         self::assertNull(Hilos::$sr->getNextQueuedSignal());

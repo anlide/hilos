@@ -2047,7 +2047,9 @@ It waits for a non-null session and, only when `expectedAction` is supplied,
 for that action in `actionNames`. The session-action specs wait for
 `AUTH_ACTION_LOGIN` (`'hilos_login'`) for both actors before following the
 person's admin card into Analytics. Ordinary People/session preconditions
-can use the same waiter without `expectedAction`.
+can use the same waiter without `expectedAction`. Existing browser-session specs
+keep `waitAnalyticsBrowserSession` unchanged; published visit proofs use the
+visit-probe helpers below.
 
 A tab's own arrival is followed from the page load to the journal by three
 helpers, each covering one opening of a page:
@@ -2071,6 +2073,86 @@ The spec writes `source` out from the link it opens. PMD's
 `analytics-browser-session.spec.ts` carries the scenario: its first person comes
 by a letter's link whose labels leave the address before the application runs,
 and the sign-in gives the second socket.
+
+Published visit readiness is probed without opening a new socket through three
+helpers built around `test:analytics:visit` (see
+[analytics.md](../architecture/analytics.md#the-reader-and-the-facts-it-reads)):
+
+- `readAnalyticsVisit(sendCommand, probe)`
+  (`framework/frontend/scripts/analyticsVisit.mjs`) calls `test:analytics:visit`
+  over the caller's `sendCommand` from
+  `framework/frontend/scripts/commandChannel.mjs`. Before sending, it checks
+  exact `{ afterGeneration, actions }` keys, safe integer `afterGeneration` in
+  `0..9007199254740991` and a non-sparse array of 1–16 distinct
+  `{ entryKey, actionName, occurrence }` triples (`entryKey` 32 lowercase hex,
+  `actionName` 1–100 Unicode scalar values and not whitespace-only, integer
+  `occurrence` in `1..500`). It validates the exact five-field reply (`waiting`
+  with nulls and `0`, or `ready` with positive safe integers,
+  `publishedGeneration > afterGeneration` and
+  `matchedActionCount === actions.length`). Any invalid request, channel failure
+  or malformed reply rejects with a constant message
+  (`Invalid analytics visit probe`,
+  `Analytics command failed: test:analytics:visit` or
+  `Invalid analytics visit probe reply`) without leaking probe values, reply
+  contents or channel error text.
+- `analyticsVisitEntryKey(log, source)` (`framework/frontend/e2e/analytics.ts`,
+  re-exported from `framework/frontend/e2e/index.ts`) extracts the validated
+  32-hex `entryKey` of one standalone `navigate` opening watched with
+  `watchAnalyticsBrowserEntries(page)` (armed before navigation and stopped in
+  `finally`). It validates every recorded arrival against `source` and requires
+  exactly one admitted socket with that single arrival. Because a repeated key
+  on reconnect stays bound on the server to the earliest received connection,
+  and reloads, history returns or in-app navigation emit no new key, actions in
+  another tab or after a reconnect need their own standalone `navigate` opening
+  and key.
+- `waitAnalyticsVisit(expect, sendCommand, probe, journals = [sendCommand])`
+  (`framework/frontend/e2e/analytics.ts`, re-exported from
+  `framework/frontend/e2e/index.ts` alongside the visit-probe types) requires a
+  non-empty `journals` list, rotates every named journal node in parallel with
+  `test:analytics:rotate` before each round (`{ rotated: false }` is allowed),
+  polls through `expect.poll` only while `readAnalyticsVisit` returns `waiting`,
+  fails immediately on rotation, channel, probe or reply errors and returns the
+  first `ready` result directly without an extra probe request. Neither errors
+  nor the poll timeout message contain probe or reply data.
+
+Use `afterGeneration: 0` for a fresh visit proof, pass the previous
+`publishedGeneration` when waiting for a recalculation of that same session, and
+check two separate visits with two separate calls:
+
+```ts
+const source = {
+  referrerDomain: null,
+  utmSource: null,
+  utmMedium: 'email',
+  utmCampaign: null,
+  utmTerm: null,
+  utmContent: null,
+}
+const log = watchAnalyticsBrowserEntries(page)
+let entryKey: string
+try {
+  await gotoPage(expect, page, '/?utm_medium=email')
+  await expectAnalyticsBrowserEntrySent(expect, log, source, 1)
+  entryKey = analyticsVisitEntryKey(log, source)
+} finally {
+  log.stop()
+}
+
+// Fresh example: wait until publication proves the first occurrence in one visit.
+const first = await waitAnalyticsVisit(expect, sendCommand, {
+  afterGeneration: 0,
+  actions: [{ entryKey, actionName: 'save_item', occurrence: 1 }],
+})
+
+// Recalculation on the same session: require a newer version past first.publishedGeneration.
+const updated = await waitAnalyticsVisit(expect, sendCommand, {
+  afterGeneration: first.publishedGeneration,
+  actions: [
+    { entryKey, actionName: 'save_item', occurrence: 1 },
+    { entryKey, actionName: 'save_item', occurrence: 2 },
+  ],
+})
+```
 
 Solar's React `analytics.spec.ts` uses the shared Overview helper with the
 `'react'` kit, keeps the snapshot oracle and carries the count links — each

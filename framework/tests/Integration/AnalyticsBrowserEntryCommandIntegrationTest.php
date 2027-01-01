@@ -8,6 +8,7 @@ use Closure;
 use Hilos\Constants\CliCommands;
 use Hilos\Constants\CommandConstants;
 use Hilos\Constants\HilosAgentType;
+use Hilos\Constants\SignalPayloadConstants;
 use Hilos\Constants\SignalTypeConstants;
 use Hilos\Core\Agent\AgentInterface;
 use Hilos\Core\Agent\AgentManager;
@@ -18,6 +19,7 @@ use Hilos\Core\Analytics\AnalyticsCollector;
 use Hilos\Core\Analytics\AnalyticsCommandConstants;
 use Hilos\Core\Analytics\AnalyticsJournalLoader;
 use Hilos\Core\Analytics\AnalyticsStore;
+use Hilos\Core\Analytics\AnalyticsVisitPublication;
 use Hilos\Core\Analytics\DTO\AnalyticsBrowserEntryCommandData;
 use Hilos\Core\Daemon\WorkerManager;
 use Hilos\Core\Feature\HilosFeature;
@@ -26,6 +28,9 @@ use Hilos\Core\Router\SignalName;
 use Hilos\Core\Router\SignalRouter;
 use Hilos\Core\Router\SignalSource;
 use Hilos\Core\Router\SignalType;
+use Hilos\Core\Source\Interest\SourceConsumer;
+use Hilos\Core\Source\Interest\SourceInterestRegistry;
+use Hilos\Core\Source\SourceChange;
 use Hilos\Core\Sync\DTO\DbSyncSignalDataInterface;
 use Hilos\Database\ChangeLog\ChangeLogDatabase;
 use Hilos\Database\ChangeLog\JournalTriggerRenderer;
@@ -163,6 +168,41 @@ final class AnalyticsBrowserEntryCommandIntegrationTest extends AnalyticsSchemaI
             self::assertSame(CommandConstants::STATUS_OK, $reply->status);
             self::assertSame(['count' => 1], $reply->payload);
             self::assertSame($before, $this->receiptWriteCounters());
+
+            $consumer = SourceConsumer::agent($worker->agent->getId());
+            SourceInterestRegistry::readsWhatIsDelivered();
+            try {
+                foreach ($worker->agent::readDbCollections() as $collectionKey) {
+                    SourceInterestRegistry::register(SourceChange::KIND_DB, $collectionKey, $consumer);
+                    SourceInterestRegistry::markReady(SourceChange::KIND_DB, $collectionKey);
+                }
+
+                $reply = $this->dispatch($worker, new CommandRequestDTO(
+                    'visit-with-journal',
+                    AnalyticsCommandConstants::TEST_VISIT,
+                    [
+                        AnalyticsCommandConstants::FIELD_AFTER_GENERATION => 0,
+                        AnalyticsCommandConstants::FIELD_ACTIONS => [[
+                            SignalPayloadConstants::FIELD_ENTRY_KEY => self::FIRST_KEY,
+                            AnalyticsCommandConstants::FIELD_ACTION_NAME => 'Save_Item',
+                            AnalyticsCommandConstants::FIELD_OCCURRENCE => 1,
+                        ]],
+                    ],
+                ));
+                self::assertSame(CommandConstants::STATUS_OK, $reply->status);
+                self::assertSame([
+                    AnalyticsCommandConstants::FIELD_STATE => AnalyticsVisitPublication::WAITING,
+                    AnalyticsCommandConstants::FIELD_BROWSER_SESSION_ID => null,
+                    AnalyticsCommandConstants::FIELD_VISIT_NO => null,
+                    AnalyticsCommandConstants::FIELD_PUBLISHED_GENERATION => null,
+                    AnalyticsCommandConstants::FIELD_MATCHED_ACTION_COUNT => 0,
+                ], $reply->payload);
+                self::assertSame([], $worker->agent->errors);
+                self::assertSame($before, $this->receiptWriteCounters());
+            } finally {
+                SourceInterestRegistry::releaseConsumer($consumer);
+                SourceInterestRegistry::readsWhatItMounts();
+            }
 
             $reply = $this->dispatch($worker, new CommandRequestDTO(
                 'session-with-journal',
@@ -353,7 +393,7 @@ final class AnalyticsBrowserEntryProbeAgent extends AbstractHilosAnalyticsAgent
 
 abstract class AnalyticsBrowserEntryProbeHilos extends Hilos
 {
-    protected const array FEATURES = [HilosFeature::CHANGE_LOG];
+    protected const array FEATURES = [HilosFeature::CHANGE_LOG, HilosFeature::ANALYTICS];
 
     public const array AGENTS = [
         HilosAgentType::HILOS_ANALYTICS => [AgentRegistryKey::WORKER => AnalyticsBrowserEntryProbeAgent::class],

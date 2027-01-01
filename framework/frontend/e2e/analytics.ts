@@ -21,6 +21,14 @@ import {
   readAnalyticsSessionlessRequest,
   type SessionlessRequestProbe,
 } from '../scripts/analyticsCluster.mjs'
+import {
+  readAnalyticsVisit,
+  type AnalyticsVisitExpectedAction,
+  type AnalyticsVisitProbe,
+  type AnalyticsVisitProbeResult,
+  type AnalyticsVisitReadyResult,
+  type AnalyticsVisitWaitingResult,
+} from '../scripts/analyticsVisit.mjs'
 import { deliveryObject, type DeliveryFrameLog } from './deliveryFrames.js'
 import {
   expectReaderMillisecondMoment,
@@ -37,6 +45,14 @@ import {
  * Analytics section checks all three kits must meet alike. Tests, their order
  * and navigation stay in each demo's spec.
  */
+
+export type {
+  AnalyticsVisitExpectedAction,
+  AnalyticsVisitProbe,
+  AnalyticsVisitProbeResult,
+  AnalyticsVisitReadyResult,
+  AnalyticsVisitWaitingResult,
+}
 
 /** The bounded snapshot returned by the non-production analytics probe. */
 export interface AnalyticsBrowserSession {
@@ -382,6 +398,41 @@ function analyticsBrowserEntryKeys(
 }
 
 /**
+ * Return the arrival key of one standalone document opening, for a visit probe.
+ *
+ * Arm {@link watchAnalyticsBrowserEntries} before navigating and stop it in
+ * `finally`. This helper validates the log through
+ * {@link analyticsBrowserEntryKeys} and requires exactly one admitted socket
+ * with one arrival: a reconnect keeps its key on the earliest server receipt,
+ * while a reload, history return or internal navigation emits no new key.
+ * Actions in another tab or after a reconnect need their own standalone
+ * `navigate` opening with its own key. Keep the returned key inside the test;
+ * failures never quote it or source values.
+ *
+ * @param log The log {@link watchAnalyticsBrowserEntries} keeps for the opening.
+ * @param source The arrival source the opened URL carries.
+ * @returns The validated 32-character lowercase hex arrival key.
+ */
+export function analyticsVisitEntryKey(
+  log: AnalyticsBrowserEntryLog,
+  source: AnalyticsBrowserEntrySource,
+): string {
+  const keys = analyticsBrowserEntryKeys(log, source)
+  const admitted = log.sockets.filter((socket) => socket.admitted === true)
+  if (
+    admitted.length !== 1 ||
+    keys.length !== 1 ||
+    admitted[0].sent.length !== 1
+  ) {
+    throw new Error(
+      'Analytics visit probe requires one admitted socket with one arrival',
+    )
+  }
+
+  return keys[0]
+}
+
+/**
  * Wait until every admitted socket of the opening has sent its one arrival, all
  * under one key and with exactly this source. A missing arrival runs the wait
  * out; a wrong, repeated or uninvited one fails it at once.
@@ -495,6 +546,57 @@ async function rotateClusterAnalyticsJournals(
   journals: readonly SendCommand[],
 ): Promise<void> {
   await Promise.all(journals.map(rotateAnalyticsJournal))
+}
+
+/**
+ * Wait until one published visit proves every expected action occurrence past
+ * the requested generation threshold.
+ *
+ * Before each read it rotates every named journal node in parallel; a node
+ * answering `{ rotated: false }` is allowed, while a rotation failure or
+ * malformed reply aborts immediately. Only a valid `waiting` reply is polled
+ * again, and the first valid `ready` reply is returned directly without an
+ * extra probe request. Neither errors nor poll timeouts include probe or reply
+ * contents.
+ *
+ * @param expect The calling spec's Playwright expect.
+ * @param sendCommand The stand's command-channel request function for the probe.
+ * @param probe Generation threshold and expected action occurrences.
+ * @param journals Non-empty list of node channels whose journals to rotate
+ *   before each probe; defaults to `[sendCommand]`.
+ * @returns The proven visit coordinates from the `ready` reply.
+ */
+export async function waitAnalyticsVisit(
+  expect: Expect,
+  sendCommand: SendCommand,
+  probe: AnalyticsVisitProbe,
+  journals: readonly SendCommand[] = [sendCommand],
+): Promise<AnalyticsVisitReadyResult> {
+  if (journals.length === 0) {
+    throw new Error('Analytics visit wait requires at least one journal node')
+  }
+
+  let ready: AnalyticsVisitReadyResult | undefined
+  await expect
+    .poll(
+      async () => {
+        await rotateClusterAnalyticsJournals(journals)
+        const result = await readAnalyticsVisit(sendCommand, probe)
+        if (result.state === 'ready') {
+          ready = result
+          return true
+        }
+        return false
+      },
+      { message: 'Analytics visit probe did not become ready' },
+    )
+    .toBe(true)
+
+  if (ready === undefined) {
+    throw new Error('Analytics visit probe did not return a ready result')
+  }
+
+  return ready
 }
 
 function trackLoadedAnalyticsFact(

@@ -10,7 +10,9 @@ use Hilos\Constants\CommandConstants;
 use Hilos\Constants\EnvConstants;
 use Hilos\Constants\SignalTypeConstants;
 use Hilos\Core\Analytics\AnalyticsCommandConstants;
+use Hilos\Core\Analytics\AnalyticsVisitExpectedAction;
 use Hilos\Core\Analytics\DTO\AnalyticsBrowserEntryCommandData;
+use Hilos\Core\Analytics\DTO\AnalyticsVisitCommandData;
 use Hilos\Core\Router\SignalRouter;
 use Hilos\Environment\EnvAccessor;
 use Hilos\Hilos;
@@ -182,6 +184,58 @@ final class CommandClientMalformedRequestTest extends TestCase
             self::assertSame(CliCommands::ANALYTICS_TEST_BROWSER_ENTRY, $signal->signalName->getName());
             self::assertInstanceOf(CommandRequestDTO::class, $signal->data);
             self::assertSame('list-keys', $signal->data->correlationId);
+            self::assertSame($payload, $signal->data->payload);
+            self::assertNull(Hilos::$sr->getNextQueuedSignal());
+            self::assertSame(1, $client->replyCount());
+        } finally {
+            Hilos::$sr = $previousRouter;
+            putenv($previousAppEnv === false ? $appEnvKey : $appEnvKey . '=' . $previousAppEnv);
+        }
+    }
+
+    public function testVisitProbeActionsEncodedAsAnObjectAreRefusedBeforeRouting(): void
+    {
+        $appEnvKey = EnvConstants::APP_ENV->name;
+        $previousAppEnv = getenv($appEnvKey);
+        $previousRouter = Hilos::$sr;
+        putenv($appEnvKey . '=' . AppEnv::TEST->value);
+        Hilos::$sr = new SignalRouter();
+        try {
+            $client = $this->client();
+            $entryKey = '0123456789abcdef0123456789abcdef';
+            $actionName = 'Save_Item';
+            $payload = new AnalyticsVisitCommandData(
+                0,
+                [new AnalyticsVisitExpectedAction($entryKey, $actionName, 1)],
+            )->toArray();
+            $client->feed(new CommandRequestDTO(
+                'object-actions',
+                AnalyticsCommandConstants::TEST_VISIT,
+                [AnalyticsCommandConstants::FIELD_ACTIONS => (object) $payload[AnalyticsCommandConstants::FIELD_ACTIONS]] + $payload,
+            )->toArray());
+
+            $reply = $client->lastReply();
+            self::assertSame([
+                CommandConstants::FIELD_CORRELATION_ID => 'object-actions',
+                CommandConstants::FIELD_STATUS => CommandConstants::STATUS_ERROR,
+                CommandConstants::FIELD_PAYLOAD => [
+                    CommandConstants::FIELD_MESSAGE => 'Analytics visit probe actions must be a JSON array',
+                ],
+            ], $reply);
+            $errorMessage = $reply[CommandConstants::FIELD_PAYLOAD][CommandConstants::FIELD_MESSAGE];
+            self::assertStringNotContainsString($entryKey, $errorMessage);
+            self::assertStringNotContainsString($actionName, $errorMessage);
+            self::assertSame(1, $client->replyCount());
+            self::assertNull(Hilos::$sr->getNextQueuedSignal());
+
+            $client->feed(new CommandRequestDTO('list-actions', AnalyticsCommandConstants::TEST_VISIT, $payload)->toArray());
+
+            $signal = Hilos::$sr->getNextQueuedSignal();
+            self::assertNotNull($signal);
+            self::assertSame(SignalTypeConstants::COMMAND_REQUEST, $signal->signalType->getType());
+            self::assertSame(AnalyticsCommandConstants::TEST_VISIT, $signal->signalName->getName());
+            self::assertInstanceOf(CommandRequestDTO::class, $signal->data);
+            self::assertSame('list-actions', $signal->data->correlationId);
             self::assertSame($payload, $signal->data->payload);
             self::assertNull(Hilos::$sr->getNextQueuedSignal());
             self::assertSame(1, $client->replyCount());

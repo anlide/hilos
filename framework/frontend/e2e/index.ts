@@ -286,6 +286,7 @@ export {
   analyticsPersonLink,
   analyticsSessionCell,
   analyticsSessionLink,
+  analyticsVisitEntryKey,
   expectAnalyticsActionRows,
   expectAnalyticsActionsInOrder,
   expectAnalyticsActionsOnPage,
@@ -313,6 +314,7 @@ export {
   watchAnalyticsFrames,
   waitAnalyticsBrowserEntry,
   waitAnalyticsBrowserSession,
+  waitAnalyticsVisit,
   waitClusterAnalyticsDelivery,
   type AnalyticsActionRow,
   type AnalyticsBrowserEntryLog,
@@ -321,6 +323,11 @@ export {
   type AnalyticsFrameLog,
   type AnalyticsOverviewSnapshot,
   type AnalyticsPeriodKey,
+  type AnalyticsVisitExpectedAction,
+  type AnalyticsVisitProbe,
+  type AnalyticsVisitProbeResult,
+  type AnalyticsVisitReadyResult,
+  type AnalyticsVisitWaitingResult,
 } from './analytics.js'
 
 export {

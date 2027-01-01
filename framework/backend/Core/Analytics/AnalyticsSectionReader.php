@@ -8,6 +8,7 @@ use Hilos\Constants\HttpConstants;
 use Hilos\Core\Analytics\DTO\AnalyticsBrowserEntryCommandData;
 use Hilos\Core\Analytics\DTO\AnalyticsSessionlessRequestCommandData;
 use Hilos\Core\Analytics\DTO\AnalyticsSettingChangesCommandData;
+use Hilos\Core\Analytics\DTO\AnalyticsVisitCommandData;
 use Hilos\Core\Exception\InvalidArgumentException;
 use Hilos\Core\Exception\ValidationException;
 use Hilos\Core\Table\TableAnchorDirection;
@@ -134,6 +135,16 @@ final class AnalyticsSectionReader
         }
 
         return $count;
+    }
+
+    /**
+     * @param AnalyticsVisitCommandData $probe Expected actions and generation threshold for the test visit probe
+     * @return AnalyticsVisitProbeResult Proven visit coordinates or waiting state from one PRIMARY snapshot
+     * @throws Throwable When the analytics context is absent, the publication failed, or reading fails
+     */
+    public function visitProbe(AnalyticsVisitCommandData $probe): AnalyticsVisitProbeResult
+    {
+        return new AnalyticsVisitPublicationReader()->readVisitProbe($probe);
     }
 
     /**

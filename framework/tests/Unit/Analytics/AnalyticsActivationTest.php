@@ -8,6 +8,7 @@ use Hilos\Constants\CliCommands;
 use Hilos\Constants\CommandConstants;
 use Hilos\Constants\HilosAgentType;
 use Hilos\Constants\HilosSignalConstants;
+use Hilos\Constants\SignalPayloadConstants;
 use Hilos\Core\Agent\Config\AgentRegistryKey;
 use Hilos\Core\Agent\Exception\InvalidCommandPayloadException;
 use Hilos\Core\Agent\Hilos\AbstractHilosAnalyticsAgent;
@@ -202,6 +203,33 @@ final class AnalyticsActivationTest extends TestCase
         self::assertSame($request->correlationId, $reply->correlationId);
         self::assertSame(CommandConstants::STATUS_ERROR, $reply->status);
         self::assertSame(['message' => 'Invalid analytics browser entry probe'], $reply->payload);
+    }
+
+    public function testVisitProbeAnswersOnceWithoutReadingWhenTheParsedPayloadIsMissing(): void
+    {
+        foreach ([null, AnalyticsSessionlessRequestCommandData::fromArray(self::SESSIONLESS_PROBE)] as $parsedPayload) {
+            $agent = new AnalyticsProbeValidationAgent();
+            $request = new CommandRequestDTO(
+                'visit-probe-unparsed',
+                AnalyticsCommandConstants::TEST_VISIT,
+                [
+                    AnalyticsCommandConstants::FIELD_AFTER_GENERATION => 0,
+                    AnalyticsCommandConstants::FIELD_ACTIONS => [[
+                        SignalPayloadConstants::FIELD_ENTRY_KEY => '0123456789abcdef0123456789abcdef',
+                        AnalyticsCommandConstants::FIELD_ACTION_NAME => 'Save_Item',
+                        AnalyticsCommandConstants::FIELD_OCCURRENCE => 1,
+                    ]],
+                ],
+                parsedPayload: $parsedPayload,
+            );
+            $agent->onSignalCommand($request, '', '');
+
+            self::assertCount(1, $agent->replies);
+            $reply = $agent->replies[0];
+            self::assertSame($request->correlationId, $reply->correlationId);
+            self::assertSame(CommandConstants::STATUS_ERROR, $reply->status);
+            self::assertSame(['message' => 'Invalid analytics visit probe'], $reply->payload);
+        }
     }
 
     public function testSessionlessRequestProbeRoutesAndHydratesItsTwoFields(): void

@@ -6,14 +6,19 @@ namespace Hilos\Core\Analytics;
 
 use Closure;
 use Generator;
+use Hilos\Core\Analytics\DTO\AnalyticsVisitCommandData;
 use Hilos\Core\Exception\InvalidArgumentException;
 use Hilos\Core\Exception\ValidationException;
+use Hilos\Core\Feature\HilosFeature;
 use Hilos\Core\Table\TableAnchorDirection;
 use Hilos\Core\Table\TableConstants;
 use Hilos\Core\Table\TableWindowPlan;
 use Hilos\Database\Database;
+use Hilos\Database\DatabaseConnectionDefaults;
+use Hilos\Database\DatabaseException;
 use Hilos\Database\DatabaseNames;
 use Hilos\Database\Entity\Item\AnalyticsVisitHead as EntityAnalyticsVisitHead;
+use Hilos\Database\Exception\DatabaseRuntimeException;
 use Hilos\Database\View\Collection\AnalyticsVisitSnapshots;
 use Hilos\Database\View\Item\AnalyticsVisitHead;
 use Hilos\Database\View\Item\AnalyticsVisitRecord;
@@ -29,6 +34,8 @@ use Throwable;
  */
 final class AnalyticsVisitPublicationReader
 {
+    private const string CANNOT_READ_VISIT = 'Cannot read analytics visit';
+
     /**
      * @param ?int $browserSessionId One history by its own id, null for the whole publication
      * @return AnalyticsVisitPublication Fresh answer with no cursor into a previous generation
@@ -103,6 +110,41 @@ final class AnalyticsVisitPublicationReader
             },
             static fn (?AnalyticsVisitHead $head): AnalyticsActionVisitSnapshot =>
                 $project(AnalyticsVisitPublication::withheld($head), null),
+        );
+    }
+
+    /**
+     * Proves all expected actions in one published visit from a single PRIMARY snapshot.
+     *
+     * @param AnalyticsVisitCommandData $probe Expected actions and generation threshold
+     * @return AnalyticsVisitProbeResult Proven visit coordinates or waiting state
+     * @throws Throwable When the analytics context is absent, the publication failed, or reading fails
+     */
+    public function readVisitProbe(AnalyticsVisitCommandData $probe): AnalyticsVisitProbeResult
+    {
+        if (Hilos::$db === null || !Hilos::hasFeature(HilosFeature::ANALYTICS)) {
+            throw new DatabaseRuntimeException(self::CANNOT_READ_VISIT);
+        }
+
+        return $this->inSnapshot(
+            static function (AnalyticsVisitHead $head, AnalyticsVisitSnapshot $marker) use ($probe): AnalyticsVisitProbeResult {
+                $result = self::projectVisitProbe($probe, $marker);
+                if ($result !== null) {
+                    return $result;
+                }
+                if ($head->phase === AnalyticsVisitPublisher::FAILED) {
+                    throw new DatabaseRuntimeException(self::CANNOT_READ_VISIT);
+                }
+
+                return AnalyticsVisitProbeResult::waiting();
+            },
+            static function (?AnalyticsVisitHead $head): AnalyticsVisitProbeResult {
+                if ($head?->phase === AnalyticsVisitPublisher::FAILED) {
+                    throw new DatabaseRuntimeException(self::CANNOT_READ_VISIT);
+                }
+
+                return AnalyticsVisitProbeResult::waiting();
+            },
         );
     }
 
@@ -738,6 +780,304 @@ final class AnalyticsVisitPublicationReader
             ),
             $record->id,
         ];
+    }
+
+    /**
+     * @param AnalyticsVisitCommandData $probe Expected actions and generation threshold
+     * @param AnalyticsVisitSnapshot $marker Validated publication marker in the current snapshot
+     * @return ?AnalyticsVisitProbeResult Ready coordinates when completely proven, null when waiting
+     * @throws HilosException When a query fails or stored links or numbers are invalid
+     */
+    private static function projectVisitProbe(AnalyticsVisitCommandData $probe, AnalyticsVisitSnapshot $marker): ?AnalyticsVisitProbeResult
+    {
+        $publishedGeneration = self::positiveSafeInt($marker->fromGeneration);
+        if ($publishedGeneration === null || $marker->observedInputId < 0) {
+            throw new DatabaseRuntimeException(self::CANNOT_READ_VISIT);
+        }
+
+        $entries = self::resolveProbeEntries($probe);
+        if ($entries === null) {
+            return null;
+        }
+        [$sessionId, $entryConnections] = $entries;
+
+        if (AnalyticsVisitInput::hasPendingTransfer($marker->observedInputId, $sessionId)
+            || self::hasNewerSessionInput($marker->observedInputId, $sessionId)
+        ) {
+            return null;
+        }
+
+        $version = Hilos::$db->analyticsVisitSnapshots->forSession($sessionId, $publishedGeneration);
+        if ($version === null) {
+            return null;
+        }
+        $versionId = self::positiveInt($version->id);
+        $versionGeneration = self::positiveSafeInt($version->fromGeneration);
+        if ($versionId === null || $versionGeneration === null) {
+            throw new DatabaseRuntimeException(self::CANNOT_READ_VISIT);
+        }
+        if ($versionGeneration <= $probe->afterGeneration) {
+            return null;
+        }
+
+        $actionKeys = self::resolveActionKeys($probe, $entryConnections);
+        if ($actionKeys === null) {
+            return null;
+        }
+
+        $numbers = Hilos::$db->analyticsVisitEvents->visitNumbers($versionId, ...$actionKeys);
+        $expectedKeySet = array_fill_keys($actionKeys, true);
+        $visitNo = null;
+        foreach ($numbers as $key => $number) {
+            $safeVisitNo = self::positiveSafeInt($number);
+            if (!isset($expectedKeySet[$key]) || $safeVisitNo === null) {
+                throw new DatabaseRuntimeException(self::CANNOT_READ_VISIT);
+            }
+            if ($visitNo === null) {
+                $visitNo = $safeVisitNo;
+            }
+        }
+        if ($visitNo === null || count($numbers) !== count($actionKeys)) {
+            return null;
+        }
+        foreach ($numbers as $number) {
+            if ($number !== $visitNo) {
+                return null;
+            }
+        }
+
+        return AnalyticsVisitProbeResult::ready($sessionId, $visitNo, $publishedGeneration, count($probe->actions));
+    }
+
+    /**
+     * @param AnalyticsVisitCommandData $probe Probe carrying expected arrival keys
+     * @return ?array{int, array<string, int>} Resolved common session id and entry-key-to-connection map, or null while unresolved
+     * @throws DatabaseException When the entry lookup fails or stored links or session numbers are invalid
+     */
+    private static function resolveProbeEntries(AnalyticsVisitCommandData $probe): ?array
+    {
+        $wantedKeys = [];
+        foreach ($probe->actions as $action) {
+            $wantedKeys[$action->entryKey] = $action->entryKey;
+        }
+        $keys = array_values($wantedKeys);
+        $placeholders = implode(', ', array_fill(0, count($keys), 'UNHEX(?)'));
+        $rows = Database::sql(
+            'SELECT LOWER(HEX(e.`entry_key`)) AS `entry_key`, e.`ws_connection_id`, c.`id` AS `connection_id`, c.`browser_session_id`
+             FROM `hilos_analytics_browser_entry` e
+             LEFT JOIN `hilos_analytics_ws_connection` c ON c.`id` = e.`ws_connection_id`
+             WHERE e.`entry_key` IN (' . $placeholders . ')',
+            $keys,
+            index: DatabaseConnectionDefaults::PRIMARY_INDEX,
+        )->rows();
+        if (count($rows) > count($keys)) {
+            throw new DatabaseRuntimeException(self::CANNOT_READ_VISIT);
+        }
+
+        $connections = [];
+        $sessionId = null;
+        $hasUnresolvedSession = false;
+        $hasDistinctSessions = false;
+        foreach ($rows as $row) {
+            $entryKey = $row['entry_key'] ?? null;
+            $connectionId = self::positiveInt($row['ws_connection_id'] ?? null);
+            $joinedConnectionId = self::positiveInt($row['connection_id'] ?? null);
+            if (!is_string($entryKey)
+                || !isset($wantedKeys[$entryKey])
+                || isset($connections[$entryKey])
+                || $connectionId === null
+                || $joinedConnectionId !== $connectionId
+            ) {
+                throw new DatabaseRuntimeException(self::CANNOT_READ_VISIT);
+            }
+            $connections[$entryKey] = $connectionId;
+
+            if ($row['browser_session_id'] === null) {
+                $hasUnresolvedSession = true;
+                continue;
+            }
+            $rowSessionId = self::positiveSafeInt($row['browser_session_id']);
+            if ($rowSessionId === null) {
+                throw new DatabaseRuntimeException(self::CANNOT_READ_VISIT);
+            }
+            if ($sessionId === null) {
+                $sessionId = $rowSessionId;
+            } elseif ($sessionId !== $rowSessionId) {
+                $hasDistinctSessions = true;
+            }
+        }
+
+        if (count($connections) !== count($keys) || $hasUnresolvedSession || $hasDistinctSessions || $sessionId === null) {
+            return null;
+        }
+
+        return [$sessionId, $connections];
+    }
+
+    /**
+     * @param int $observedInputId Accepted input boundary of the publication marker
+     * @param int $sessionId Resolved browser session id
+     * @return bool Whether a newer session or launch-end input for this session exists above the marker
+     * @throws DatabaseException When checking newer visit inputs fails
+     */
+    private static function hasNewerSessionInput(int $observedInputId, int $sessionId): bool
+    {
+        $afterInputId = max(AnalyticsVisitInputBatch::GUARD_ID, $observedInputId);
+        $hasSessionInput = Database::sql(
+            'SELECT 1 FROM `hilos_analytics_visit_input`
+             WHERE `kind` = ? AND `browser_session_id` = ? AND `id` > ?
+             LIMIT 1',
+            [AnalyticsVisitInputBatch::SESSION, $sessionId, $afterInputId],
+            index: DatabaseConnectionDefaults::PRIMARY_INDEX,
+        )->row() !== null;
+        if ($hasSessionInput) {
+            return true;
+        }
+
+        return Database::sql(
+            'SELECT 1 FROM `hilos_analytics_visit_input` i
+             JOIN `hilos_analytics_ws_run_end` e ON e.`id` = i.`run_end_id`
+             JOIN `hilos_analytics_ws_connection` c ON c.`node_id` = e.`node_id` AND c.`run_key` = e.`run_key`
+             WHERE i.`kind` = ? AND i.`id` > ? AND c.`browser_session_id` = ?
+             LIMIT 1',
+            [AnalyticsVisitInputBatch::RUN, $afterInputId, $sessionId],
+            index: DatabaseConnectionDefaults::PRIMARY_INDEX,
+        )->row() !== null;
+    }
+
+    /**
+     * @param AnalyticsVisitCommandData $probe Expected actions to locate on their connections
+     * @param array<string, int> $entryConnections Resolved connection id by arrival key
+     * @return ?list<string> Distinct 32-hex action keys in probe order, or null when any expectation is unproven or collides
+     * @throws DatabaseException When querying action names or user actions fails or stored keys are invalid
+     */
+    private static function resolveActionKeys(AnalyticsVisitCommandData $probe, array $entryConnections): ?array
+    {
+        $wantedNames = [];
+        foreach ($probe->actions as $action) {
+            $wantedNames[$action->actionName] = $action->actionName;
+        }
+        $names = array_values($wantedNames);
+        $plainPlaceholders = implode(', ', array_fill(0, count($names), '?'));
+        $binaryPlaceholders = implode(', ', array_fill(0, count($names), 'CAST(? AS BINARY)'));
+        $nameRows = Database::sql(
+            'SELECT `id`, `name` FROM `hilos_analytics_action_name`
+             WHERE `name` IN (' . $plainPlaceholders . ')
+               AND CAST(`name` AS BINARY) IN (' . $binaryPlaceholders . ')',
+            [...$names, ...$names],
+            index: DatabaseConnectionDefaults::PRIMARY_INDEX,
+        )->rows();
+
+        $actionNameIds = [];
+        foreach ($nameRows as $row) {
+            $id = self::positiveInt($row['id'] ?? null);
+            $name = $row['name'] ?? null;
+            if ($id === null || !is_string($name) || isset($actionNameIds[$name])) {
+                throw new DatabaseRuntimeException(self::CANNOT_READ_VISIT);
+            }
+            $actionNameIds[$name] = $id;
+        }
+
+        $targets = [];
+        $seenTargets = [];
+        foreach ($probe->actions as $action) {
+            $actionNameId = $actionNameIds[$action->actionName] ?? null;
+            if ($actionNameId === null) {
+                return null;
+            }
+            $connectionId = $entryConnections[$action->entryKey];
+            $targetKey = $connectionId . ':' . $actionNameId . ':' . $action->occurrence;
+            if (isset($seenTargets[$targetKey])) {
+                return null;
+            }
+            $seenTargets[$targetKey] = true;
+            $targets[] = [$connectionId, $actionNameId, $action->occurrence];
+        }
+
+        $branches = [];
+        $params = [];
+        $single = count($targets) === 1;
+        foreach ($targets as $slot => [$connectionId, $actionNameId, $occurrence]) {
+            $branch = 'SELECT ? AS `slot`, LOWER(HEX(a.`action_key`)) AS `action_key`
+                FROM `hilos_analytics_user_action` a
+                WHERE a.`ws_connection_id` = ? AND a.`action_name_id` = ?
+                ORDER BY a.`created_ts` ASC, a.`id` ASC
+                LIMIT 1 OFFSET ?';
+            $branches[] = $single ? $branch : '(' . $branch . ')';
+            array_push($params, $slot, $connectionId, $actionNameId, $occurrence - 1);
+        }
+
+        $actionRows = Database::sql(
+            implode(' UNION ALL ', $branches),
+            $params,
+            index: DatabaseConnectionDefaults::PRIMARY_INDEX,
+        )->rows();
+        if (count($actionRows) > count($targets)) {
+            throw new DatabaseRuntimeException(self::CANNOT_READ_VISIT);
+        }
+
+        $seenSlots = [];
+        $actionKeys = [];
+        $incomplete = false;
+        foreach ($actionRows as $row) {
+            $slot = filter_var($row['slot'] ?? null, FILTER_VALIDATE_INT, [
+                'options' => ['min_range' => 0, 'max_range' => count($targets) - 1],
+            ]);
+            if ($slot === false || isset($seenSlots[$slot])) {
+                throw new DatabaseRuntimeException(self::CANNOT_READ_VISIT);
+            }
+            $seenSlots[$slot] = true;
+
+            $actionKey = $row['action_key'] ?? null;
+            if ($actionKey === null) {
+                $incomplete = true;
+                continue;
+            }
+            if (!is_string($actionKey) || preg_match(AnalyticsJournalRecord::SESSION_KEY_PATTERN, $actionKey) !== 1) {
+                throw new DatabaseRuntimeException(self::CANNOT_READ_VISIT);
+            }
+            if (isset($actionKeys[$actionKey])) {
+                $incomplete = true;
+                continue;
+            }
+            $actionKeys[$actionKey] = $actionKey;
+        }
+
+        if ($incomplete || count($actionKeys) !== count($targets)) {
+            return null;
+        }
+
+        return array_values($actionKeys);
+    }
+
+    /**
+     * @param mixed $value Stored integer candidate
+     * @return ?int Positive integer within the wire-safe range, or null when invalid
+     */
+    private static function positiveSafeInt(mixed $value): ?int
+    {
+        if (is_bool($value) || is_float($value)) {
+            return null;
+        }
+        $parsed = filter_var($value, FILTER_VALIDATE_INT, [
+            'options' => ['min_range' => 1, 'max_range' => AnalyticsVisitProbeResult::MAX_SAFE_NUMBER],
+        ]);
+
+        return $parsed === false ? null : $parsed;
+    }
+
+    /**
+     * @param mixed $value Stored internal identifier candidate
+     * @return ?int Positive PHP integer, or null when invalid
+     */
+    private static function positiveInt(mixed $value): ?int
+    {
+        if (is_bool($value) || is_float($value)) {
+            return null;
+        }
+        $parsed = filter_var($value, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);
+
+        return $parsed === false ? null : $parsed;
     }
 
     /**

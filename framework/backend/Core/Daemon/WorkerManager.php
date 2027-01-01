@@ -24,6 +24,7 @@ use Hilos\Auth\AccountOperation\AccountOperationAsks;
 use Hilos\Auth\Impersonation\Takeover;
 use Hilos\Cluster\Peer\PeerLink;
 use Hilos\Core\Analytics\AnalyticsCollector;
+use Hilos\Core\Analytics\AnalyticsCommandConstants;
 use Hilos\Constants\AgentConstants;
 use Hilos\Constants\HttpConstants;
 use Hilos\Constants\SignalConstants;
@@ -4140,6 +4141,7 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
                             && in_array($signalData->command, [
                                 CliCommands::ANALYTICS_TEST_BROWSER_ENTRY,
                                 CliCommands::ANALYTICS_TEST_SETTING_CHANGES,
+                                AnalyticsCommandConstants::TEST_VISIT,
                             ], true)
                         ) {
                             $dispatch();
