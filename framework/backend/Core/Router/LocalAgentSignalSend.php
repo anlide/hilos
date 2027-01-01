@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Hilos\Core\Router;
 
+use Closure;
 use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\Core\Router\Destination\AgentAddressedDestination;
 use Hilos\Socket\Client\WorkerClient;
@@ -13,7 +14,7 @@ use Hilos\Socket\Worker\DTO\DaemonAgentSignalOutcomeDTO;
 use Hilos\Utils\Logger;
 use WeakReference;
 
-/** One agent send on its worker IPC. Only the receiving master holds the return connection. */
+/** One local send. The master retains either the originating worker link or its own failure callback. */
 final class LocalAgentSignalSend
 {
     /** @var ?WeakReference<WorkerClient> The send must not keep a departed process connection alive. */
@@ -49,16 +50,32 @@ final class LocalAgentSignalSend
     }
 
     /**
-     * @param int $sendId Sequence assigned by the sending worker
+     * @param int $sendId Sequence assigned by the sending process
      * @param bool $reportDone Whether this send's origin asked for successful completion
      * @param ?WorkerClient $origin Exact ingress connection on the master
+     * @param ?Closure(): void $masterFailure Local continuation for an unsuccessful direct master send
      */
     public function __construct(
         public readonly int $sendId,
         public readonly bool $reportDone = false,
         ?WorkerClient $origin = null,
+        private readonly ?Closure $masterFailure = null,
     ) {
         $this->origin = $origin === null ? null : WeakReference::create($origin);
+    }
+
+    /** @return bool Whether the master owns this send's terminal outcome */
+    public function isMasterSend(): bool
+    {
+        return ($this->original ?? $this)->masterFailure !== null;
+    }
+
+    /** Settle an early failure only if no hold, worker or peer took the original direct send. */
+    public function failMasterAdmission(): void
+    {
+        if ($this->masterFailure !== null && $this->ownsOutcome()) {
+            $this->finishMaster(DeliveryOutcome::NotDelivered);
+        }
     }
 
     /** @return bool Whether a worker IPC submitted this send to the master */
@@ -157,6 +174,10 @@ final class LocalAgentSignalSend
         if ($original->fallbackOwner !== null && $original->fallbackOwner !== $this->id) {
             return;
         }
+        if ($original->masterFailure !== null) {
+            $original->finishMaster($outcome);
+            return;
+        }
         $frame = new DaemonAgentSignalOutcomeDTO($agentId, $name, $this->address ?? $addressee, $this->sendId, $outcome, $refusal);
         if ($original->routing) {
             $original->fallbackOwner ??= $this->id;
@@ -164,6 +185,15 @@ final class LocalAgentSignalSend
             return;
         }
         $original->publish($frame);
+    }
+
+    /** @param DeliveryOutcome $outcome Terminal outcome of a single-address master send, consumed locally without a worker reply */
+    private function finishMaster(DeliveryOutcome $outcome): void
+    {
+        $this->finished = true;
+        if ($outcome !== DeliveryOutcome::Done) {
+            ($this->masterFailure)();
+        }
     }
 
     /** @param DaemonAgentSignalOutcomeDTO $frame Verdict of the current owner, with its original correlation */

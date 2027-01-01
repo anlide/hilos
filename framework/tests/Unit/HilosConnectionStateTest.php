@@ -202,9 +202,37 @@ final class HilosConnectionStateTest extends TestCase
         $this->assertNull($hydrated->connectionCountry);
         $this->assertNull($hydrated->addressLanguage);
         $this->assertSame('tok-a', $hydrated->sessionToken);
+        $this->assertNull($hydrated->translationRevision);
+        $this->assertNull($hydrated->translationGeneration);
+        $this->assertNull($hydrated->translationVariantId);
     }
 
-    /** @return array<string, array{string, mixed}> Language and region fields holding a value that is not an id */
+    public function testTranslationDecisionSurvivesSnapshotsAndPartialPatches(): void
+    {
+        $row = SessionConnectionFixture::create('session', null)->toArray();
+        unset($row['translationRevision'], $row['translationGeneration'], $row['translationVariantId']);
+        $row[HilosSessionConnection::languageId] = 7;
+        $row[HilosSessionConnection::localeId] = 12;
+        $connection = SessionConnectionFixture::fromRow($row);
+        self::assertSame(7, $connection->languageId);
+        self::assertSame(12, $connection->localeId);
+        self::assertNull($connection->translationRevision);
+        self::assertNull($connection->translationGeneration);
+        self::assertNull($connection->translationVariantId);
+
+        $connection->applyDiff(['translationRevision' => 3, 'translationGeneration' => 0, 'translationVariantId' => 12]);
+        $restored = SessionConnectionFixture::fromRow($connection->toArray());
+        $restored->applyDiff([HilosConnection::probablyOffline => true]);
+        self::assertSame(3, $restored->translationRevision);
+        self::assertSame(0, $restored->translationGeneration);
+        self::assertSame(12, $restored->translationVariantId);
+        $restored->applyDiff(['translationRevision' => 4, 'translationGeneration' => 2, 'translationVariantId' => null]);
+        self::assertSame(4, $restored->translationRevision);
+        self::assertSame(2, $restored->translationGeneration);
+        self::assertNull($restored->translationVariantId);
+    }
+
+    /** @return array<string, array{string, mixed}> Language fields with invalid ids or counters */
     public static function nonIntegerTabLanguages(): array
     {
         return [
@@ -212,12 +240,15 @@ final class HilosConnectionStateTest extends TestCase
             'language as a flag' => [HilosSessionConnection::languageId, true],
             'region as text' => [HilosSessionConnection::localeId, '11'],
             'region as a fraction' => [HilosSessionConnection::localeId, 1.5],
+            'translation variant as text' => [HilosSessionConnection::translationVariantId, '12'],
+            'negative translation revision' => [HilosSessionConnection::translationRevision, -1],
+            'negative translation generation' => [HilosSessionConnection::translationGeneration, -1],
         ];
     }
 
     /**
      * @param string $field Language or region field
-     * @param mixed $value Value that is not an integer id
+     * @param mixed $value Invalid id or counter
      */
     #[DataProvider('nonIntegerTabLanguages')]
     public function testFromRowRefusesATabLanguageThatIsNotAnId(string $field, mixed $value): void
@@ -467,6 +498,9 @@ final class HilosConnectionStateTest extends TestCase
         $this->assertFalse(property_exists(PresenceConnectionFixture::class, HilosSessionConnection::browserLanguages));
         $this->assertFalse(property_exists(PresenceConnectionFixture::class, HilosSessionConnection::connectionCountry));
         $this->assertFalse(property_exists(PresenceConnectionFixture::class, HilosSessionConnection::addressLanguage));
+        $this->assertFalse(property_exists(PresenceConnectionFixture::class, HilosSessionConnection::translationRevision));
+        $this->assertFalse(property_exists(PresenceConnectionFixture::class, HilosSessionConnection::translationGeneration));
+        $this->assertFalse(property_exists(PresenceConnectionFixture::class, HilosSessionConnection::translationVariantId));
         $this->assertFalse(method_exists(PresenceConnectionFixtures::class, 'findAllBySessionToken'));
     }
 
@@ -491,6 +525,9 @@ final class HilosConnectionStateTest extends TestCase
                 HilosSessionConnection::browserLanguages => null,
                 HilosSessionConnection::connectionCountry => null,
                 HilosSessionConnection::addressLanguage => null,
+                HilosSessionConnection::translationRevision => null,
+                HilosSessionConnection::translationGeneration => null,
+                HilosSessionConnection::translationVariantId => null,
                 SessionConnectionFixture::label => 'seeded',
             ],
             $connection->toArray(),

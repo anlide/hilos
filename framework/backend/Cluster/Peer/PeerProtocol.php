@@ -102,11 +102,15 @@ namespace Hilos\Cluster\Peer;
  *      peer_voter_record asks a master to save the record a leader wrote in its own term: the one it won with,
  *      one it changed by a vote, or the current one, for the state of a master that is to get a vote.
  *      peer_voter_record_status is nested in the outcome (HIL-2784).
+ * 71 — connection RT carries translationRevision, translationGeneration and translationVariantId.
+ *      Browser handshake_response carries the accepted translation revision when present.
+ *      Numbered page and strings-group replies carry the revision of the decision they used.
+ *      The socket adds translationOpening to those page replies. The hilos_strings_refresh request uses confirmed delivery (HIL-2994).
  */
 final class PeerProtocol
 {
     /** @var int Current peer wire-protocol version */
-    public const int VERSION = 70;
+    public const int VERSION = 71;
 
     /**
      * Reports whether a remote-declared protocol version can share this channel.

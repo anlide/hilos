@@ -40,7 +40,10 @@ const tabLanguageSchema = z.object({
 // A response without the key or with a malformed node fails this schema and
 // keeps the last answer; only a well-formed node or an explicit null replaces it.
 export const handshakeTabLanguageSchema = z.object({
-  data: z.object({ tabLanguage: tabLanguageSchema.nullable() }),
+  data: z.object({
+    tabLanguage: tabLanguageSchema.nullable(),
+    translationRevision: z.int().positive().optional(),
+  }),
 })
 
 const tabLanguageSignal = createSignal<HilosTabLanguage | null>(null)

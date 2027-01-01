@@ -11,16 +11,21 @@ use Hilos\Tests\Fixtures\SignalDispatcherFixture;
 use Hilos\Tests\Fixtures\WireContract;
 use Hilos\Tests\Fixtures\WireContractCase;
 use Hilos\Tests\Unit\Cluster\Peer\PeerWaiterScenario;
+use Hilos\Tests\Unit\PageTranslationTestHilos;
 use Hilos\Tests\Unit\PerInstanceNodePage;
 use Hilos\Tests\Unit\PerInstanceTestDbContext;
 use Hilos\Tests\Unit\PerInstanceTestRouter;
 use Hilos\Tests\Unit\RosterConnection;
 use Hilos\Tests\Unit\RosterRtContext;
+use Hilos\Tests\Unit\SessionViewConnection;
+use Hilos\Tests\Unit\SessionViewConnections;
+use Hilos\Tests\Unit\SessionViewStates;
 use Closure;
 use Generator;
 use Hilos\Cluster\AgentSignalSink;
 use Hilos\Cluster\ClientSignalSink;
 use Hilos\Cluster\Connections\ClusterClientLocation;
+use Hilos\Cluster\Connections\ConnectionOrderResult;
 use Hilos\Cluster\Peer\DTO\PeerDTO;
 use Hilos\Cluster\Peer\DTO\PeerClientSignalDTO;
 use Hilos\Cluster\Peer\Session\PeerSessionEndReason;
@@ -79,6 +84,7 @@ use Hilos\Runtime\RtRowValues;
 use Hilos\Runtime\RtStaleness;
 use Hilos\Runtime\Snapshot\RtWorkBudget;
 use Hilos\Runtime\State\Item\HilosConnection as StateHilosConnection;
+use Hilos\Runtime\View\Context\RtContext;
 use Hilos\Socket\Client\Interface\WebSocketClientInterface;
 use Hilos\Socket\Client\WebSocketClient;
 use Hilos\Socket\Server\WebSocketServer;
@@ -86,6 +92,7 @@ use Hilos\Socket\Server\WorkerServer;
 use Hilos\Socket\Transport\PlainSocketTransport;
 use Hilos\Socket\WebSocket\Delivery\DeliveryFrame;
 use Hilos\Socket\WebSocket\Delivery\DeliverySettingsMirror;
+use Hilos\Socket\WebSocket\Delivery\TranslationDelivery;
 use Hilos\Socket\WebSocket\DTO\DeliveryCompleteSignalData;
 use Hilos\Socket\WebSocket\DTO\HandshakeResponseSignalData;
 use Hilos\Socket\WebSocket\DTO\WebSocketGroupSubscribeSignalDTO;
@@ -108,6 +115,7 @@ use WeakReference;
 require_once __DIR__ . '/WebSocketClientDeliveryTest.php';
 require_once __DIR__ . '/../../SignalRouterPerInstancePageRoutingTest.php';
 require_once __DIR__ . '/../../ConnectionRosterReconcilerTest.php';
+require_once __DIR__ . '/../../PageTranslationSocket.php';
 
 /** The same immutable prepared frame must reach every recipient on every master delivery door. */
 final class DaemonManagerDeliveryTest extends TestCase
@@ -2609,6 +2617,124 @@ final class DaemonManagerDeliveryTest extends TestCase
         self::assertSame(0, $memory->inspect()['usedBytes']);
     }
 
+    /** @param string $ending How an ordinary page admission ends before its deferred effect runs */
+    #[TestWith(['refusal'])]
+    #[TestWith(['unsubscribe'])]
+    #[TestWith(['replacement'])]
+    public function testEndingAPageAdmissionCancelsItsDeferredGroupEffect(string $ending): void
+    {
+        $router = new SignalRouter();
+        $key = 'tab';
+        $page = 'ordinary';
+        $firstId = 'opening-1';
+        $nextId = $ending === 'refusal' ? $firstId : 'opening-2';
+        $router->subscribeToPage($page, new WebSocketPageSubscribeSignalDTO($key, $page, deliveryId: $firstId));
+        $effects = [];
+        $answer = static function (string $openingId, string $label) use ($router, $key, $page, &$effects): TranslationDelivery {
+            $effect = $router->guardPageScopedGroupEffect($key, $page, $openingId, static function () use (&$effects, $label): void {
+                $effects[] = $label;
+            });
+            self::assertNotNull($effect);
+            return new TranslationDelivery(1, static fn (bool $wake): ConnectionOrderResult => ConnectionOrderResult::Applied,
+                null, null, $effect);
+        };
+        $before = $answer($firstId, 'before release');
+
+        if ($ending === 'refusal') {
+            $router->leavePageScopedLocalGroup($key, $page, $firstId);
+            self::assertSame($firstId, $router->pageSubscription($key)->openingToken());
+        } else {
+            if ($ending === 'unsubscribe') {
+                $router->unsubscribeFromPage($page, new WebSocketPageUnsubscribeSignalDTO($key, $page));
+                self::assertNull($router->pageSubscription($key));
+                $before->admitProfile();
+                self::assertSame([], $effects);
+            }
+            $router->subscribeToPage($page, new WebSocketPageSubscribeSignalDTO($key, $page, deliveryId: $nextId));
+        }
+
+        $after = $answer($nextId, 'current');
+        if ($nextId !== $firstId) {
+            $router->leavePageScopedLocalGroup($key, $page, $firstId);
+        }
+        $before->admitProfile();
+        self::assertSame([], $effects);
+        $after->admitProfile();
+        $after->admitProfile();
+        self::assertSame(['current'], $effects);
+    }
+
+    /** @param bool $replace Whether the person leaves the profile before the connection copy catches up */
+    #[TestWith([false], 'current opening')]
+    #[TestWith([true], 'replaced while waiting')]
+    public function testPageScopedSecondFactorReceivesLiveUpdatesAfterCopyConfirmation(bool $replace): void
+    {
+        $this->withPageScopedProfileRuntime(function () use ($replace): void {
+            $app = new ReflectionProperty(Hilos::class, 'appClass');
+            $previous = Hilos::appClass();
+            try {
+                $app->setValue(null, PageTranslationTestHilos::class);
+                [$client, $browser] = $this->connectProfileBrowser(42, 'other_family');
+                $key = $client->acceptKey;
+                Hilos::$rt = new class extends RtContext {
+                    /** Mount session-stage rows so the profile and language refer to the same person. */
+                    public function configure(): void
+                    {
+                        $this->_stateCollections['tabs'] = SessionViewStates::init();
+                        $this->setRepresent('tabs', SessionViewConnections::class);
+                    }
+                };
+                Hilos::$rt->configure();
+                $row = SessionViewConnection::create($key, 42, sessionId: 101);
+                $row->applyDiff(['translationRevision' => 2, 'translationGeneration' => $row->membershipGeneration]);
+                Hilos::$rt->sessionConnectionsSource()->add($row);
+                $page = HilosPageConstants::HILOS_PROFILE_SECURITY;
+                $opening = $this->openProfilePage($client, $page);
+                $identity = PageHandoffIdentity::current($key);
+                self::assertEquals(new PageHandoffIdentity('tabs', 42, 101), $identity);
+                $payload = new PagePayload(data: [
+                    AbstractHilosProfileSectionPage::SECOND_FACTOR_SECTION => $this->secondFactorSectionPayload(8),
+                ]);
+                $answer = $this->pageResponseSignal($key, $page, $payload, $opening->deliveryId, $identity, 2);
+                $this->manager->rtCopyConfirmation()->awaitPeers(true);
+                $this->deliver('worker', $answer);
+                $this->completePageDelivery($key, $page, $opening->deliveryId);
+                $client->write();
+                self::assertTrue($client->hasPendingWrite());
+                self::assertSame('', $this->readBrowserBytes($browser));
+                self::assertSame([], $this->secondFactorDestinations(42));
+                if ($replace) {
+                    $this->openProfilePage($client, 'other');
+                }
+
+                $this->manager->rtCopyConfirmation()->announce(['tabs'], [], null);
+                $this->manager->noteSignalWorkerFact(null);
+                $this->drainMasterSignals();
+                $client->write();
+                $bytes = $this->readBrowserBytes($browser);
+                if ($replace) {
+                    self::assertSame('', $bytes);
+                    self::assertSame([], $this->secondFactorDestinations(42));
+                    self::assertFalse($client->hasPendingWrite());
+                    return;
+                }
+                self::assertStringContainsString('"translationOpening":1', $bytes);
+                self::assertStringContainsString('"translationRevision":2', $bytes);
+                self::assertStringContainsString('"backupCodesLeft":8', $bytes);
+                $this->dispatchSignalEnvelope($this->secondFactorStateSignal(42, 7));
+                $client->write();
+                $update = $this->readBrowserBytes($browser);
+                self::assertSame(1, substr_count($update, HilosSignalConstants::HILOS_SECOND_FACTOR_STATE));
+                self::assertStringContainsString('"backupCodesLeft":7', $update);
+                self::assertNotNull($this->secondFactorGroupSubscription(42, $key));
+                $this->openProfilePage($client, 'other');
+                self::assertSame([], $this->secondFactorDestinations(42));
+            } finally {
+                $app->setValue(null, $previous);
+            }
+        });
+    }
+
     public function testPageScopedSecondFactorBindsTwoConnectionsAndReleasesOnlyOnReplacementOrUnsubscribe(): void
     {
         $this->withPageScopedProfileRuntime(function (RosterRtContext $runtime): void {
@@ -3400,6 +3526,7 @@ final class DaemonManagerDeliveryTest extends TestCase
      * @param PagePayload $payload Page response payload
      * @param ?string $deliveryId Exact opening token, or null to omit DELIVERY_ID
      * @param ?PageHandoffIdentity $identity Optional handoff identity metadata
+     * @param ?int $revision Accepted language decision on the worker
      * @return SignalDTO Page response signal
      */
     private function pageResponseSignal(
@@ -3408,6 +3535,7 @@ final class DaemonManagerDeliveryTest extends TestCase
         PagePayload $payload,
         ?string $deliveryId,
         ?PageHandoffIdentity $identity = null,
+        ?int $revision = null,
     ): SignalDTO {
         $meta = [WebSocketPageSubscribeSignalDTO::PAGE => $page];
         if ($deliveryId !== null) {
@@ -3421,7 +3549,7 @@ final class DaemonManagerDeliveryTest extends TestCase
             new SignalSource(SignalSource::WORKER),
             new SignalType(SignalTypeConstants::WS_USER),
             new SignalName(SignalTypeConstants::PAGE_RESPONSE),
-            new WebSocketSignalData(new PageResponseSignalData($page, $payload), targetAcceptKey: $acceptKey),
+            new WebSocketSignalData(new PageResponseSignalData($page, $payload, translationRevision: $revision), targetAcceptKey: $acceptKey),
             $meta,
         );
     }

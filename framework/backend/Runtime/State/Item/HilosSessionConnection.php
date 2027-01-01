@@ -54,6 +54,9 @@ abstract class HilosSessionConnection extends HilosConnection
     public const string browserLanguages = 'browserLanguages';
     public const string connectionCountry = 'connectionCountry';
     public const string addressLanguage = 'addressLanguage';
+    public const string translationRevision = 'translationRevision';
+    public const string translationGeneration = 'translationGeneration';
+    public const string translationVariantId = 'translationVariantId';
 
     protected const array BASE_FIELD_TYPES = parent::BASE_FIELD_TYPES + self::SESSION_FIELD_TYPES;
     protected const array BASE_FIELD_DEFAULTS = parent::BASE_FIELD_DEFAULTS + self::SESSION_FIELD_DEFAULTS;
@@ -66,6 +69,9 @@ abstract class HilosSessionConnection extends HilosConnection
         self::browserLanguages => '?text',
         self::connectionCountry => '?text',
         self::addressLanguage => '?text',
+        self::translationRevision => '?non-negative-int',
+        self::translationGeneration => '?non-negative-int',
+        self::translationVariantId => '?int',
     ];
     private const array SESSION_FIELD_DEFAULTS = [
         self::sessionToken => null,
@@ -75,6 +81,9 @@ abstract class HilosSessionConnection extends HilosConnection
         self::browserLanguages => null,
         self::connectionCountry => null,
         self::addressLanguage => null,
+        self::translationRevision => null,
+        self::translationGeneration => null,
+        self::translationVariantId => null,
     ];
 
     /** Session token, or null when this connection belongs to none. */
@@ -130,6 +139,30 @@ abstract class HilosSessionConnection extends HilosConnection
         get => ($this->rowValues()[self::addressLanguage] ?? null)?->toNative();
         set {
             $this->setRowValue(self::addressLanguage, $value === null ? null : RtRowValues::fromNative($value));
+        }
+    }
+
+    /** Revision of the last accepted translation decision, including an explicit absence of language. */
+    private(set) ?int $translationRevision {
+        get => $this->rowValues()[self::translationRevision] ?? null;
+        set {
+            $this->setRowValue(self::translationRevision, $value);
+        }
+    }
+
+    /** Membership generation that accepted the decision. */
+    private(set) ?int $translationGeneration {
+        get => $this->rowValues()[self::translationGeneration] ?? null;
+        set {
+            $this->setRowValue(self::translationGeneration, $value);
+        }
+    }
+
+    /** Regional locale of the decided language, or null for base translations. */
+    private(set) ?int $translationVariantId {
+        get => $this->rowValues()[self::translationVariantId] ?? null;
+        set {
+            $this->setRowValue(self::translationVariantId, $value);
         }
     }
 

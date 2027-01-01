@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Hilos\Socket\WebSocket\Delivery;
 
 use Generator;
+use Hilos\Constants\SignalConstants;
 use Hilos\Constants\SignalPayloadConstants;
 use Hilos\Constants\SignalTypeConstants;
 use Hilos\Core\Exception\InvalidFormatException;
@@ -24,12 +25,12 @@ final class DeliveryQueue
 
     private DeliveryCoalescer $coalescer;
 
-    /** @var list<DeliveryFrame> Already settled refusals among the queued frames and surviving earlier cancellations */
-    private array $settledRefusals = [];
+    /** @var list<DeliveryFrame> Page-independent refusals and translations surviving canceled page holds */
+    private array $independentFrames = [];
 
-    private int $settledRefusalBytes = 0;
-    private int $refusalPrefixCount = 0;
-    private int $refusalPrefixBytes = 0;
+    private int $independentFrameBytes = 0;
+    private int $independentPrefixCount = 0;
+    private int $independentPrefixBytes = 0;
 
     private int $windowMs;
     private ?int $lastDeliveryAt = null;
@@ -38,12 +39,18 @@ final class DeliveryQueue
     private bool $urgent = false;
     private ?string $subscriptionId = null;
 
+    /** Initial frames held until the whole page and its completion have arrived. */
+    private ?OpeningPagePacket $openingPacket = null;
+
+    /** @var array<int, OpeningPagePacket> Opening packets at their first frame's position in the coalescer */
+    private array $openingPackets = [];
+
     /** @var array<string, true> Master-minted pending update tokens */
     private array $updates = [];
 
     /**
-     * Transport bytes of the packages an opaque frame has already closed, frame headers included.
-     * No merge reaches behind an opaque frame, so they stay as counted until the frames go.
+     * Transport bytes of closed packages, frame headers included.
+     * No merge reaches behind a package boundary, so they stay as counted until the frames go.
      */
     private int $closedPackageBytes = 0;
 
@@ -52,6 +59,9 @@ final class DeliveryQueue
 
     /** Survivors inside the closed packages; the rest of the coalescer's are the open run. */
     private int $closedFrameCount = 0;
+
+    /** Whether the open run already carries the authority of a numbered page response. */
+    private bool $openRunHasTranslation = false;
 
     private DeliveryCleanup $cleanup;
 
@@ -141,7 +151,7 @@ final class DeliveryQueue
     /** @return bool Whether application text is waiting */
     public function hasFrames(): bool
     {
-        return $this->packing !== null || $this->refusalPrefixCount > 0 || $this->coalescer->hasFrames();
+        return $this->packing !== null || $this->independentPrefixCount > 0 || $this->coalescer->hasFrames();
     }
 
     /** @return bool Whether the original packet has runnable packing work, independent of a later subscription hold */
@@ -159,29 +169,56 @@ final class DeliveryQueue
      */
     public function getPendingBytes(): int
     {
-        return $this->packingBytes + $this->refusalPrefixBytes + $this->closedPackageBytes + self::packageBytes(
+        return $this->packingBytes + $this->independentPrefixBytes + $this->closedPackageBytes + self::packageBytes(
             $this->coalescer->getFrameCount() - $this->closedFrameCount,
             $this->coalescer->getHeldBytes() - $this->closedTextBytes,
-        );
+        ) + self::openingBytes($this->openingPacket);
     }
 
     /**
      * @param DeliveryFrame $frame Prepared immutable broadcast frame
      * @param int $nowMs Caller-supplied monotonic milliseconds
+     * @param bool $numberedOpening Whether the socket can receive numbered opening answers
      * @throws InvalidFormatException When a merged envelope cannot be encoded
      */
-    public function enqueue(DeliveryFrame $frame, int $nowMs): void
+    public function enqueue(DeliveryFrame $frame, int $nowMs, bool $numberedOpening = false): void
     {
+        if ($numberedOpening && $this->isOpeningPacketPart($frame)) {
+            // Each whole answer owns its own guard and queue position.
+            if ($frame->translation !== null && $this->openingPacket?->hasOutcome()) {
+                $this->sealOpeningPacket();
+            }
+            if ($this->openingPacket === null) {
+                // Reserve a position private to this insert, even if the prepared frame is shared.
+                $position = clone $frame;
+                $this->coalescer->append($position, barrier: true);
+                $this->closeOpenRun($position, true);
+                $this->closedPackageBytes -= self::packageBytes(1, strlen($position->json));
+                $this->openingPacket = $this->openingPackets[spl_object_id($position)] = new OpeningPagePacket($this->subscriptionId);
+            }
+            $this->openingPacket->append($frame);
+            if ($frame->isUrgent()) {
+                $this->acceptRequest($nowMs);
+            }
+            return;
+        }
+
         $this->coalescer->append(
             $frame,
-            barrier: $frame->recovery || ($this->isHeld() && $frame->getType() === SignalTypeConstants::PAGE_RESPONSE),
+            barrier: $frame->recovery || $frame->translation !== null
+                || ($this->isHeld() && $frame->getType() === SignalTypeConstants::PAGE_RESPONSE),
         );
-        if (self::standsAlone($frame)) {
-            $this->closeOpenRun($frame);
+        $standalone = self::standsAlone($frame);
+        if ($standalone || ($this->openRunHasTranslation && $frame->translation !== null)) {
+            $this->closeOpenRun($frame, $standalone);
         }
-        if ($frame->subscriptionIndependentRefusal) {
-            $this->settledRefusals[] = $frame;
-            $this->settledRefusalBytes += WebSocketClient::frameHeaderBytes(strlen($frame->json)) + strlen($frame->json);
+        if ($frame->translation !== null && !$standalone) {
+            $this->openRunHasTranslation = true;
+        }
+        // The socket's decision and strings joins outlive an incomplete page packet.
+        if ($frame->subscriptionIndependentRefusal || $frame->translation?->group !== null || $frame->retainedHandshake !== null) {
+            $this->independentFrames[] = $frame;
+            $this->independentFrameBytes += WebSocketClient::frameHeaderBytes(strlen($frame->json)) + strlen($frame->json);
         }
         if ($frame->isUrgent()) {
             $this->acceptRequest($nowMs);
@@ -228,6 +265,9 @@ final class DeliveryQueue
     public function holdPageHandoff(string $deliveryId, int $nowMs): void
     {
         self::requireDeliveryId($deliveryId);
+        if ($this->subscriptionId !== $deliveryId) {
+            $this->sealOpeningPacket();
+        }
         $this->subscriptionId = $deliveryId;
         $this->acceptRequest($nowMs);
     }
@@ -247,6 +287,23 @@ final class DeliveryQueue
     }
 
     /**
+     * Retires the page parts whose whole answer was refused before enqueue. The
+     * completion still ends the hold, including for any facets already on their way.
+     *
+     * @param string $deliveryId Scope of the refused whole page
+     */
+    public function refuseOpeningPage(string $deliveryId): void
+    {
+        if ($this->subscriptionId === $deliveryId) {
+            if ($this->openingPacket?->answered) {
+                $this->sealOpeningPacket();
+            }
+            $this->openingPacket ??= new OpeningPagePacket($deliveryId);
+            $this->openingPacket->refuse();
+        }
+    }
+
+    /**
      * Old, canceled and duplicate completions cannot release a newer hold or reopen grace.
      *
      * @param string $deliveryId Token from the internal completion signal
@@ -255,6 +312,7 @@ final class DeliveryQueue
     public function completeDelivery(string $deliveryId, int $nowMs): void
     {
         if ($this->subscriptionId === $deliveryId) {
+            $this->sealOpeningPacket();
             $this->subscriptionId = null;
         } elseif (isset($this->updates[$deliveryId])) {
             unset($this->updates[$deliveryId]);
@@ -274,11 +332,12 @@ final class DeliveryQueue
         unset($this->updates[$deliveryId]);
         if ($this->subscriptionId === $deliveryId) {
             $this->subscriptionId = null;
+            $this->openingPacket = null;
             $this->coalescer->clear();
             $this->forgetClosedPackages();
-            $this->refusalPrefixCount = count($this->settledRefusals);
-            $this->refusalPrefixBytes = $this->settledRefusalBytes;
-            $this->urgent = $this->refusalPrefixCount > 0;
+            $this->independentPrefixCount = count($this->independentFrames);
+            $this->independentPrefixBytes = $this->independentFrameBytes;
+            $this->urgent = $this->independentPrefixCount > 0;
             $this->immediateUntil = null;
         }
     }
@@ -348,9 +407,12 @@ final class DeliveryQueue
                 return [];
             }
             $this->packingBytes = $this->getPendingBytes();
-            $this->packing = self::packetDelivery($this->coalescer->takeFrames(), $this->cleanup, $this->settledRefusals, $this->refusalPrefixCount);
-            $this->settledRefusals = [];
-            $this->settledRefusalBytes = $this->refusalPrefixBytes = $this->refusalPrefixCount = 0;
+            $this->packing = self::packetDelivery(
+                $this->coalescer->takeFrames(), $this->cleanup, $this->independentFrames, $this->independentPrefixCount, $this->openingPackets,
+            );
+            $this->independentFrames = [];
+            $this->independentFrameBytes = $this->independentPrefixBytes = $this->independentPrefixCount = 0;
+            $this->openingPackets = [];
             $this->forgetClosedPackages();
             $this->urgent = false;
             $this->lastDeliveryAt = $nowMs;
@@ -382,9 +444,10 @@ final class DeliveryQueue
         $this->packing = null;
         $this->packingBytes = 0;
         $this->coalescer->clear();
-        $this->cleanup->retire($this->settledRefusals);
-        $this->settledRefusalBytes = $this->refusalPrefixBytes = $this->refusalPrefixCount = 0;
+        $this->cleanup->retire($this->independentFrames);
+        $this->independentFrameBytes = $this->independentPrefixBytes = $this->independentPrefixCount = 0;
         $this->forgetClosedPackages();
+        $this->openingPacket = null;
         $this->subscriptionId = null;
         $this->cleanup->retire($this->updates);
         $this->lastDeliveryAt = null;
@@ -405,47 +468,97 @@ final class DeliveryQueue
     }
 
     /**
+     * @param DeliveryFrame $frame Exact addressed frame about to be queued
+     * @return bool Whether the held opening supplies the lifetime of this part
+     */
+    private function isOpeningPacketPart(DeliveryFrame $frame): bool
+    {
+        if ($this->subscriptionId === null || self::standsAlone($frame)) {
+            return false;
+        }
+        $type = $frame->getType();
+        if ($frame->pageDeliveryId !== $this->subscriptionId) {
+            return $frame->pageDeliveryId === null && $type === SignalTypeConstants::RT_STALENESS && !$this->coalescer->hasFrames();
+        }
+
+        return match ($type) {
+            SignalTypeConstants::PAGE_RESPONSE => $frame->translation !== null || !$this->openingPacket?->hasOutcome(),
+            DeliveryFrame::PAGE_FRAME_ERROR, SignalConstants::PAGE_MOVED,
+            SignalTypeConstants::TABLE_WINDOW, SignalTypeConstants::TABLE_WINDOW_REFUSED,
+            SignalTypeConstants::TABLE_VIEWPORT_DELTA, SignalTypeConstants::TABLE_VIEWPORT_FROZEN,
+            SignalTypeConstants::TABLE_VIEWPORT_COUNT, SignalTypeConstants::TABLE_VIEWPORT_APPEND,
+            SignalTypeConstants::TABLE_VIEWPORT_OWN_CREATE, SignalTypeConstants::TABLE_VIEWPORT_ANNOUNCE,
+            SignalTypeConstants::TABLE_VIEWPORT_UNANNOUNCE, SignalTypeConstants::TABLE_PROGRESS => false,
+            default => true,
+        };
+    }
+
+    /** Transfers the completed opening's byte count to its original position in the coalescer. */
+    private function sealOpeningPacket(): void
+    {
+        if ($this->openingPacket !== null) {
+            $this->openingPacket->seal($this->cleanup);
+            $this->closedPackageBytes += self::openingBytes($this->openingPacket);
+            $this->openingPacket = null;
+        }
+    }
+
+    /**
      * @param DeliveryFrame $frame Survivor about to be packed
      * @return bool Whether the frame is opaque, already packed, or needs its own publication check
      */
     private static function standsAlone(DeliveryFrame $frame): bool
     {
         return $frame->getType() === null || $frame->getType() === SignalTypeConstants::SIGNAL_BATCH
-            || $frame->recovery || $frame->reroute !== null || $frame->subscriptionIndependentRefusal || $frame->groupAuthority !== null;
+            || $frame->recovery || $frame->reroute !== null || $frame->subscriptionIndependentRefusal || $frame->groupAuthority !== null
+            || ($frame->translation !== null && ($frame->getType() !== SignalTypeConstants::PAGE_RESPONSE || $frame->pageDeliveryId === null));
     }
 
     /**
      * @param array<int, DeliveryFrame> $frames Original sparse survivors, transferred without array_values()
      * @param DeliveryCleanup $cleanup Existing owner of the detached packet after packing or cancellation
-     * @param list<DeliveryFrame> $settledRefusals Correlated refusals retained in their original order
-     * @param int $refusalPrefixCount Retained refusals from canceled packets, before the surviving ordinary frames
+     * @param list<DeliveryFrame> $independentFrames Page-independent frames retained in their original order
+     * @param int $independentPrefixCount Retained frames from canceled packets, before the surviving ordinary frames
+     * @param array<int, OpeningPagePacket> Completed opening packets indexed by queue position
      * @return Generator<int, ?DeliveryPacket, ?string, void> One survivor or complete packet per step, resumed with the current token
      */
-    private static function packetDelivery(array $frames, DeliveryCleanup $cleanup, array $settledRefusals, int $refusalPrefixCount): Generator
-    {
+    private static function packetDelivery(
+        array $frames, DeliveryCleanup $cleanup, array $independentFrames, int $independentPrefixCount, array $openingPackets,
+    ): Generator {
         $text = null;
         $count = 0;
         $unscopedText = null;
         $unscopedCount = 0;
         $scope = null;
+        $translation = null;
         try {
             $current = yield null;
-            for ($position = 0; $position < $refusalPrefixCount; ++$position) {
-                $current = yield new DeliveryPacket($settledRefusals[$position]->json, subscriptionIndependentRefusal: true);
+            for ($position = 0; $position < $independentPrefixCount; ++$position) {
+                $retained = $independentFrames[$position];
+                $current = yield new DeliveryPacket(
+                    $retained->json, subscriptionIndependentRefusal: $retained->subscriptionIndependentRefusal,
+                    groupAuthority: $retained->groupAuthority, translation: $retained->retainedHandshake ?? $retained->translation,
+                );
             }
             foreach ($frames as $frame) {
-                if (self::standsAlone($frame)) {
-                    if ($text !== null) {
-                        $current = yield self::finishRun($text, $count, $unscopedText, $unscopedCount, $scope, $current);
-                        $text = $unscopedText = $scope = null;
-                        $count = $unscopedCount = 0;
-                    }
+                $opening = $openingPackets[spl_object_id($frame)] ?? null;
+                $standalone = $opening !== null || self::standsAlone($frame);
+                if ($text !== null && ($standalone || ($translation !== null && $frame->translation !== null))) {
+                    $current = yield self::finishRun($text, $count, $unscopedText, $unscopedCount, $scope, $current, $translation);
+                    $text = $unscopedText = $scope = $translation = null;
+                    $count = $unscopedCount = 0;
+                }
+                if ($opening !== null) {
+                    $current = yield from self::packOpening($opening, $current);
+                    continue;
+                }
+                if ($standalone) {
                     $current = yield $frame->recovery || $frame->pageDeliveryId === null || $frame->pageDeliveryId === $current
                         ? new DeliveryPacket(
                             $frame->json, $frame->pageDeliveryId, recovery: $frame->recovery, reroute: $frame->reroute,
                             subscriptionIndependentRefusal: $frame->subscriptionIndependentRefusal,
                             nodeRecovery: $frame->nodeRecovery, nodeUpdateRecovery: $frame->nodeUpdateRecovery,
-                            groupAuthority: $frame->groupAuthority,
+                            groupAuthority: $frame->groupAuthority, translation: $frame->translation,
                         )
                         : null;
                     continue;
@@ -462,6 +575,7 @@ final class DeliveryQueue
                         $unscopedText = $text;
                         $unscopedCount = $count;
                     }
+                    $translation ??= $frame->translation;
                 } elseif ($scope !== null) {
                     self::appendPackedText($unscopedText, $unscopedCount++, $frame->json);
                 }
@@ -469,12 +583,37 @@ final class DeliveryQueue
                 $current = yield null;
             }
             if ($text !== null) {
-                yield self::finishRun($text, $count, $unscopedText, $unscopedCount, $scope, $current);
+                yield self::finishRun($text, $count, $unscopedText, $unscopedCount, $scope, $current, $translation);
             }
         } finally {
-            $cleanup->retire($settledRefusals);
+            $cleanup->retire($independentFrames);
             $cleanup->retire($frames);
+            $cleanup->retire($openingPackets);
         }
+    }
+
+    /**
+     * @param OpeningPagePacket $opening Completed opening at its queue position
+     * @param ?string $current Current scope at entry
+     * @return Generator<int, ?DeliveryPacket, ?string, ?string> Bounded steps and current scope after the packet
+     */
+    private static function packOpening(OpeningPagePacket $opening, ?string $current): Generator
+    {
+        $current = yield null;
+        $text = null;
+        $count = 0;
+        foreach ($opening->parts as $json) {
+            self::appendPackedText($text, $count++, $json);
+            $current = yield null;
+        }
+        if ($text !== null) {
+            $current = yield $opening->answered
+                ? self::finishRun(
+                    $text, $count, $opening->staleness, (int)($opening->staleness !== null), $opening->deliveryId, $current, $opening->translation,
+                )
+                : new DeliveryPacket($text);
+        }
+        return $current;
     }
 
     /**
@@ -501,17 +640,27 @@ final class DeliveryQueue
      * @param int $unscopedCount Envelopes that survive a subscription change
      * @param ?string $scope Token of the scoped answers
      * @param ?string $current Current token at the emission boundary
+     * @param ?TranslationDelivery $translation Authority of the one full numbered answer in the run
      * @return ?DeliveryPacket Finalized run, or null when nothing survives
      */
     private static function finishRun(
-        string $text, int $count, ?string $unscopedText, int $unscopedCount, ?string $scope, ?string $current,
+        string $text, int $count, ?string $unscopedText, int $unscopedCount, ?string $scope, ?string $current, ?TranslationDelivery $translation,
     ): ?DeliveryPacket {
         $fallback = $unscopedCount > 1 ? $unscopedText . self::BATCH_CLOSE : $unscopedText;
         if ($scope !== null && $scope !== $current) {
             return $fallback === null ? null : new DeliveryPacket($fallback);
         }
 
-        return new DeliveryPacket($count > 1 ? $text . self::BATCH_CLOSE : $text, $scope, $fallback);
+        return new DeliveryPacket($count > 1 ? $text . self::BATCH_CLOSE : $text, $scope, $fallback, translation: $translation);
+    }
+
+    /**
+     * @param ?OpeningPagePacket $opening Parts of the held opening
+     * @return int Serialized bytes reserved at the opening's queue position
+     */
+    private static function openingBytes(?OpeningPagePacket $opening): int
+    {
+        return $opening === null ? 0 : self::packageBytes(count($opening->parts), $opening->textBytes);
     }
 
     /**
@@ -532,19 +681,26 @@ final class DeliveryQueue
     }
 
     /**
-     * Closes the run before an opaque frame just appended, and the frame's own package after it.
+     * Closes the run before the boundary just appended. A standalone frame also closes its own package.
      *
      * @param DeliveryFrame $frame The coalescer's last survivor, appended as a boundary
+     * @param bool $standalone Whether the frame itself is a closed package
      */
-    private function closeOpenRun(DeliveryFrame $frame): void
+    private function closeOpenRun(DeliveryFrame $frame, bool $standalone): void
     {
         $textBytes = strlen($frame->json);
         $this->closedPackageBytes += self::packageBytes(
             $this->coalescer->getFrameCount() - $this->closedFrameCount - 1,
             $this->coalescer->getHeldBytes() - $this->closedTextBytes - $textBytes,
-        ) + self::packageBytes(1, $textBytes);
-        $this->closedTextBytes = $this->coalescer->getHeldBytes();
-        $this->closedFrameCount = $this->coalescer->getFrameCount();
+        );
+        $this->closedTextBytes = $this->coalescer->getHeldBytes() - $textBytes;
+        $this->closedFrameCount = $this->coalescer->getFrameCount() - 1;
+        $this->openRunHasTranslation = false;
+        if ($standalone) {
+            $this->closedPackageBytes += self::packageBytes(1, $textBytes);
+            $this->closedTextBytes += $textBytes;
+            $this->closedFrameCount++;
+        }
     }
 
     /** The coalescer has just let every survivor go, so no package is left to count. */
@@ -553,5 +709,7 @@ final class DeliveryQueue
         $this->closedPackageBytes = 0;
         $this->closedTextBytes = 0;
         $this->closedFrameCount = 0;
+        $this->openRunHasTranslation = false;
+        $this->cleanup->retire($this->openingPackets);
     }
 }

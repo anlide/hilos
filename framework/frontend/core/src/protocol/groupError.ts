@@ -23,19 +23,20 @@ import {
  */
 export const groupResponseSchema = z.looseObject({
   group: z.string().min(1),
+  translationRevision: z.int().positive().optional(),
   payload: z.record(z.string(), z.unknown()).optional(),
 })
 
 export type GroupResponse = z.infer<typeof groupResponseSchema>
 
 /**
- * The group-join refusal (PHP `GroupSubscriptionErrorSignalData`): the group name
- * as the CLIENT sent it — a refused join never reached the full name the server
- * would have built — plus the HTTP status, a machine-readable code, and a
- * human-readable message.
+ * An early refusal echoes the requested group name. A failure while building
+ * or refreshing an accepted strings group also carries the decision number
+ * when known. Its requested name is already the full membership name.
  */
 export const groupSubscriptionErrorSchema = z.looseObject({
   group: z.string().min(1),
+  translationRevision: z.int().positive().optional(),
   httpCode: z.number().int(),
   errorCode: z.string(),
   message: z.string(),

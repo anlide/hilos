@@ -182,6 +182,50 @@ describe('parseSignal', () => {
           },
         })
       },
+      'strings-refresh': (contractCase) => {
+        expect(
+          parseSignal(contractCase.text, GROUP_SIGNAL_SCHEMAS),
+        ).toStrictEqual({
+          ok: true,
+          signal: {
+            kind: 'project',
+            type: SIGNAL_TYPE_GROUP_RESPONSE,
+            data: {
+              group: 'hilos_strings:layout',
+              translationRevision: 2,
+              payload: {
+                strings: [
+                  {
+                    key: 'menu_logout',
+                    tag: 'ru',
+                    params: [],
+                    number: null,
+                    text: 'Выйти',
+                  },
+                ],
+              },
+            },
+            envelope: contractCase.frame,
+          },
+        })
+      },
+      'strings-cleared': (contractCase) => {
+        expect(
+          parseSignal(contractCase.text, GROUP_SIGNAL_SCHEMAS),
+        ).toStrictEqual({
+          ok: true,
+          signal: {
+            kind: 'project',
+            type: SIGNAL_TYPE_GROUP_RESPONSE,
+            data: {
+              group: 'hilos_strings:layout',
+              translationRevision: 3,
+              payload: { strings: [] },
+            },
+            envelope: contractCase.frame,
+          },
+        })
+      },
     })
   })
 
@@ -205,7 +249,49 @@ describe('parseSignal', () => {
           },
         })
       },
+      'strings-refresh-failed': (contractCase) => {
+        expect(
+          parseSignal(contractCase.text, GROUP_SIGNAL_SCHEMAS),
+        ).toStrictEqual({
+          ok: true,
+          signal: {
+            kind: 'project',
+            type: SIGNAL_TYPE_GROUP_SUBSCRIPTION_ERROR,
+            data: {
+              group: 'hilos_strings:layout',
+              translationRevision: 2,
+              httpCode: 500,
+              errorCode: 'internal_error',
+              message: 'Internal error during group subscription',
+            },
+            envelope: contractCase.frame,
+          },
+        })
+      },
     })
+  })
+
+  it('rejects invalid decision numbers on both group answers', () => {
+    for (const type of [
+      SIGNAL_TYPE_GROUP_RESPONSE,
+      SIGNAL_TYPE_GROUP_SUBSCRIPTION_ERROR,
+    ]) {
+      for (const translationRevision of [null, 0, 1.5, 2 ** 53, '2']) {
+        const data = {
+          group: 'hilos_strings:layout',
+          translationRevision,
+          ...(type === SIGNAL_TYPE_GROUP_SUBSCRIPTION_ERROR
+            ? { httpCode: 500, errorCode: 'internal_error', message: 'Error' }
+            : { payload: { strings: [] } }),
+        }
+        expect(
+          parseSignal(JSON.stringify({ type, data }), GROUP_SIGNAL_SCHEMAS),
+        ).toMatchObject({
+          ok: false,
+          failure: { kind: 'invalid-signal-data', type },
+        })
+      }
+    }
   })
 
   it('rejects malformed page recovery at the typed boundary', () => {

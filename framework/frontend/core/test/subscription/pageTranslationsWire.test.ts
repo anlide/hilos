@@ -44,11 +44,11 @@ it('ingests and reads pageTranslations from the first full response without a he
   const texts = pageTranslations(scopes)
   const identity = pageIdentity(scopes)
   const pages = bindPageScope(connection, scopes)
-  const receivedPages: string[] = []
+  const receivedPages: PageResponseWire[] = []
   const parseFailures: unknown[] = []
   connection.on('projectSignal', (signal) => {
     if (signal.type === SIGNAL_TYPE_PAGE_RESPONSE) {
-      receivedPages.push((signal.data as PageResponseWire).page)
+      receivedPages.push(signal.data as PageResponseWire)
     }
   })
   connection.on('parseFailure', (failure) => {
@@ -83,7 +83,9 @@ it('ingests and reads pageTranslations from the first full response without a he
 
         expect(parseFailures).toEqual([])
         expect(pages.pageKey()).toBe(expected.page)
-        expect(receivedPages).toEqual([expected.page])
+        expect(receivedPages).toEqual([sample.frame['data']])
+        expect(receivedPages[0]?.translationRevision).toBe(1)
+        expect(receivedPages[0]?.translationOpening).toBe(1)
         expect(scopes.page()).toBe(subscribedScope)
         expect(pages.pageLoading.get()).toBe(false)
         expect(scopes.page()?.data.signal('pageCopyright').get()).toBe(
@@ -110,7 +112,11 @@ it('ingests and reads pageTranslations from the first full response without a he
         })
 
         expect(parseFailures).toEqual([])
-        expect(receivedPages).toEqual([expected.page, HilosPages.ABOUT])
+        expect(receivedPages).toHaveLength(2)
+        expect(receivedPages[1]).toEqual({
+          page: HilosPages.ABOUT,
+          payload: { data: { revisionNote: 'updated' } },
+        })
         expect(scopes.page()).toBe(subscribedScope)
         expect(scopes.page()?.data.signal('revisionNote').get()).toBe('updated')
         expect(scopes.page()?.data.signal('pageTranslations').get()).toEqual(
@@ -129,11 +135,10 @@ it('ingests and reads pageTranslations from the first full response without a he
 
         expect(parseFailures).toEqual([])
         expect(pages.pageKey()).toBe(expected.page)
-        expect(receivedPages).toEqual([
-          HilosPages.ABOUT,
-          HilosPages.ABOUT,
-          expected.page,
-        ])
+        expect(receivedPages).toHaveLength(3)
+        expect(receivedPages[2]).toEqual(sample.frame['data'])
+        expect(receivedPages[2]?.translationRevision).toBe(2)
+        expect(receivedPages[2]?.translationOpening).toBe(1)
         expect(scopes.page()).toBe(subscribedScope)
         expect(expected.data['pageTranslations']).toBeNull()
         expect(scopes.page()?.data.signal('pageCopyright').get()).toBe(

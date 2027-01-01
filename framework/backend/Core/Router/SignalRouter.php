@@ -303,6 +303,9 @@ class SignalRouter
     /** @var WeakMap<SignalDTO, PageAnswerAttempt> Attempt whose consequences wait for this queued main frame to leave */
     private WeakMap $pageAnswerExits;
 
+    /** @var WeakMap<WebSocketPageSubscribeSignalDTO, WeakReference<PageAnswerAttempt>> Answer queued before its mirror is registered */
+    private WeakMap $openingAnswers;
+
     /** @var WeakMap<SignalDTO, PageAnswerAttempt> Attempt whose exit gates this queued companion frame */
     private WeakMap $pageAnswerCompanions;
 
@@ -372,6 +375,7 @@ class SignalRouter
         $this->signalGuards = new WeakMap();
         $this->rtTurnSignals = new WeakMap();
         $this->pageAnswerExits = new WeakMap();
+        $this->openingAnswers = new WeakMap();
         $this->pageAnswerCompanions = new WeakMap();
         $this->standalonePageResponses = new WeakMap();
         $this->placementDestinations = new WeakMap();
@@ -890,6 +894,12 @@ class SignalRouter
                         $meta[WebSocketPageSubscribeSignalDTO::DELIVERY_ID] = $deliveryId;
                         $meta[WebSocketPageSubscribeSignalDTO::PAGE] = $tableRegistration->page;
                     }
+                } elseif ($answerPage === null && $authority instanceof WebSocketPageSubscribeSignalDTO
+                    && $authority->page !== null && $deliveryId !== null && $activeAttempt?->acceptKey === $signalData->targetAcceptKey
+                    && $activeAttempt->isClaimed() && $activeAttempt->translation?->revision !== null) {
+                    // The initial state follows the numbered answer's opening through socket packing.
+                    $meta[WebSocketPageSubscribeSignalDTO::DELIVERY_ID] = $deliveryId;
+                    $meta[WebSocketPageSubscribeSignalDTO::PAGE] = $authority->page;
                 }
             }
             if (!$isDeliveryComplete && $activeAttempt !== null && $activeAttempt->acceptKey === $signalData->targetAcceptKey) {
@@ -963,17 +973,35 @@ class SignalRouter
     private function acceptPageAnswerFrame(PageAnswerAttempt $attempt, PageAnswerOutcome $outcome, SignalDTO $queued): void
     {
         $attempt->acceptMainFrame($outcome);
-        if ($outcome === PageAnswerOutcome::Error) {
-            if ($attempt->hasAcceptedResponse()) {
-                $this->pageAnswerCompanions[$queued] = $attempt;
-            }
+        $refusal = $outcome === PageAnswerOutcome::Error;
+        if ($refusal && $attempt->hasAcceptedResponse()) {
+            $this->pageAnswerCompanions[$queued] = $attempt;
             return;
         }
         if (!$attempt->holdsMainFrame($outcome)) {
             return;
         }
+        if ($refusal && ($attempt->translation?->revision === null || !isset($queued->meta[WebSocketPageSubscribeSignalDTO::DELIVERY_ID])
+            || !$queued->data->data instanceof PageSubscriptionErrorSignalData
+            || !in_array($queued->data->data->httpCode, [HttpConstants::HTTP_NOT_FOUND, HttpConstants::HTTP_FORBIDDEN], true))) {
+            return;
+        }
+
+        if ($outcome !== PageAnswerOutcome::Moved && $attempt->translation?->revision !== null) {
+            $authority = $this->pageAnswerSubscription($attempt->acceptKey);
+            if ($authority instanceof WebSocketPageSubscribeSignalDTO) {
+                $this->openingAnswers[$authority] = WeakReference::create($attempt);
+            } elseif ($authority !== null && (!$refusal || $authority->awaitingFirstAnswer || $authority->owesOpeningRefusal($attempt->acceptKey))) {
+                $authority->expectTranslation($attempt);
+            } elseif ($refusal) {
+                return;
+            }
+        }
 
         $this->pageAnswerExits[$queued] = $attempt;
+        if ($refusal) {
+            return;
+        }
         if ($outcome === PageAnswerOutcome::Response) {
             $attempt->rememberQueuedResponse($queued);
         }
@@ -1128,22 +1156,21 @@ class SignalRouter
         $authorityPage = $authority instanceof WebSocketPageSubscribeSignalDTO
             ? $authority->page
             : $authority->subscription?->page;
-        $attempt = new PageAnswerAttempt(
+        $this->pageAnswerAttempt = new PageAnswerAttempt(
             $authority->acceptKey,
             $authorityPage,
             $this->buildAttemptAddressGuard($authority, $identity),
         );
-        $this->pageAnswerAttempt = $attempt;
         try {
             $result = $answer();
             if (!$this->isPageAnswerCurrent($authority->acceptKey)) {
-                $attempt->cancel();
+                $this->pageAnswerAttempt->cancel();
             }
 
             return $result;
         } catch (Throwable $e) {
             if (!$this->isPageAnswerCurrent($authority->acceptKey)) {
-                $attempt->cancel();
+                $this->pageAnswerAttempt->cancel();
             }
             throw $e;
         } finally {
@@ -1212,12 +1239,12 @@ class SignalRouter
     ): mixed {
         $active = $this->pageAnswerAttempt;
         if ($active !== null && !$active->isClaimed() && $active->acceptKey === $acceptKey && $active->matchesPage($page)) {
-            $active->claim($page);
-            $result = $answer();
-            if ($result === PageResendOutcome::Unserved || !$this->isPageAnswerCurrent($acceptKey)) {
-                $active->cancel();
+            $result = $this->runPageAnswer($page, $answer);
+            $authority = $this->pageAnswerSubscription($acceptKey);
+            if ($authority instanceof PageSubscription && $authority->awaitingFirstAnswer && $request?->deliveryId !== null) {
+                // A parked opening already has its mirror when the first verdict is reached.
+                $authority->rememberOpening($this->pageAnswerAttempt, $request);
             }
-
             return $result;
         }
 
@@ -1226,16 +1253,39 @@ class SignalRouter
             ? new PageSubscriptionContext($this, $acceptKey, $subscription)
             : ($request ?? new PageSubscriptionContext($this, $acceptKey, $subscription));
 
-        return $this->withPageAnswerAuthority($authority, function () use ($acceptKey, $page, $answer): mixed {
-            $attempt = $this->pageAnswerAttempt;
-            $attempt?->claim($page);
-            $result = $answer();
-            if ($result === PageResendOutcome::Unserved || !$this->isPageAnswerCurrent($acceptKey)) {
-                $attempt?->cancel();
-            }
+        return $this->withPageAnswerAuthority($authority, fn () => $this->runPageAnswer($page, $answer));
+    }
 
-            return $result;
-        });
+    /**
+     * Rebuild once if the same recipient changed languages during assembly. Start with a fresh
+     * window draft under the original authority. Further changes have their own source facts.
+     *
+     * @template T
+     * @param string $page Page being judged
+     * @param Closure(): T $answer Handler including the access verdict, without the delivery completion
+     * @return T Result for the final attempt
+     */
+    private function runPageAnswer(string $page, Closure $answer): mixed
+    {
+        $attempt = $this->pageAnswerAttempt;
+        $acceptKey = $attempt->acceptKey;
+        $attempt->claim($page);
+        $result = $answer();
+        if ($attempt->translation?->hasNewerDecision($acceptKey) && $this->pageAnswerContext->isCurrent()) {
+            $attempt->cancel();
+            $this->pageAnswerAttempt = new PageAnswerAttempt(
+                $acceptKey, $page, $this->buildAttemptAddressGuard($this->pageAnswerAuthority, $this->pageAnswerIdentity),
+            );
+            $this->pageAnswerAttempt->claim($page);
+            if ($this->isPageAnswerCurrent($acceptKey)) {
+                $result = $answer();
+            }
+        }
+        if ($result === PageResendOutcome::Unserved || !$this->isPageAnswerCurrent($acceptKey)) {
+            $this->pageAnswerAttempt->cancel();
+        }
+
+        return $result;
     }
 
     /**
@@ -1265,13 +1315,18 @@ class SignalRouter
         $router = WeakReference::create($this);
         $acceptKey = $authority->acceptKey;
         $original = $authority instanceof PageSubscriptionContext ? $authority->subscription : null;
+        $opening = $authority instanceof WebSocketPageSubscribeSignalDTO && Hilos::hasFeature(HilosFeature::I18N)
+            ? $authority->deliveryId : null;
 
-        return static function () use ($router, $acceptKey, $original, $identity): bool {
+        return static function () use ($router, $acceptKey, $original, $identity, $opening): bool {
             $owner = $router->get();
             if ($owner === null || Hilos::$sr !== $owner) {
                 return false;
             }
             $current = $owner->pageSubscription($acceptKey);
+            if ($opening !== null && $current?->openingToken() !== $opening) {
+                return false;
+            }
             if ($original === null) {
                 if ($current !== null && !$current->admitsPageAnswer($acceptKey)) {
                     return false;
@@ -1387,6 +1442,7 @@ class SignalRouter
         }
 
         return $context->isCurrent()
+            && $this->pageAnswerAttempt?->translation?->isCurrent($acceptKey) !== false
             && ($context === $this->pageFanOutAnswerContext
                 ? $context->admitsOriginalAnswer()
                 : $context->subscription?->admitsPageAnswer($acceptKey) !== false)
@@ -2163,10 +2219,26 @@ class SignalRouter
             }
 
             unset($this->pageAnswerExits[$signal]);
+            if ($data->data instanceof PageSubscriptionErrorSignalData) {
+                // A refusal reports the verdict without committing a window draft or paying the page debt.
+                if ($admitted) {
+                    $this->currentPageResponseRegistration($signal, $attempt->acceptKey, $data->data->page)?->finishOpening();
+                }
+                $attempt->stayBehind();
+                return;
+            }
             if ($admitted) {
-                if ($answered !== null && $data->data instanceof PageResponseSignalData
-                    && $this->currentPageResponseRegistration($signal, $answered, $data->data->pageKey) !== null) {
-                    $this->subscriptions->payUnclaimedExitFailure($attempt);
+                if ($data->data instanceof PageMovedSignalData && $attempt->translation?->revision !== null) {
+                    $this->currentPageResponseRegistration($signal, $attempt->acceptKey, $data->data->page)?->finishOpening();
+                }
+                if ($answered !== null && $data->data instanceof PageResponseSignalData) {
+                    $registration = $this->currentPageResponseRegistration($signal, $answered, $data->data->pageKey);
+                    if ($registration !== null) {
+                        if ($data->data->translationRevision !== null) {
+                            $registration->confirmTranslation($data->data->translationRevision);
+                        }
+                        $this->subscriptions->payUnclaimedExitFailure($attempt);
+                    }
                 }
                 $attempt->leave();
             } else {
@@ -2233,7 +2305,9 @@ class SignalRouter
             $signal->signalType,
             new SignalName(SignalConstants::SUBSCRIPTION_PAGE_ERROR),
             new WebSocketSignalData(
-                PageSubscriptionErrorSignalData::forStatus($page, HttpConstants::HTTP_INTERNAL_ERROR, 'internal_error'),
+                PageSubscriptionErrorSignalData::forStatus(
+                    $page, HttpConstants::HTTP_INTERNAL_ERROR, 'internal_error', translationRevision: $data->data->translationRevision,
+                ),
                 targetAcceptKey: $acceptKey,
             ),
             $signal->meta,
@@ -2270,6 +2344,13 @@ class SignalRouter
     {
         $deliveryId = $this->pageAgentIndexRoute($page)?->source?->followsConnectionIdentity() === true ? $data->deliveryId : null;
         $this->subscriptions->subscribeToPage($data->acceptKey, $page, $data->params, $deliveryId, $data->deliveryId);
+        $pending = ($this->openingAnswers[$data] ?? null)?->get();
+        if ($pending !== null) {
+            $subscription = $this->pageSubscription($data->acceptKey);
+            $subscription?->expectTranslation($pending);
+            $subscription?->rememberOpening($pending, $data);
+            unset($this->openingAnswers[$data]);
+        }
         $this->indexNodePage($data->acceptKey);
         $agentType = $this->unboundPageServingAgentType($page);
         if ($agentType !== null) {
@@ -2280,11 +2361,8 @@ class SignalRouter
     /**
      * Holds the windows a subscribing tab reported, until the answer to that subscription is built.
      *
-     * The map is needed once, in this same tick, and by one reader: the browser context assembling
-     * the page's answer. So it is held rather than stored — the registry keeps what a connection
-     * IS subscribed to, and a window a tab used to have is not that. It is written where the
-     * subscribe frame is read and taken where the answer is built; the frame that wrote it takes
-     * it back at the end either way, so a refused subscription leaves nothing behind.
+     * The browser context takes this assembly's report once. A pending opening keeps its
+     * original descriptors separately from both this handoff and the committed windows.
      *
      * @param string $acceptKey Accept key of the subscribing connection
      * @param array<string, TableWindowDescriptorDTO> $tableWindows Windows the tab reported, by table key
@@ -2620,7 +2698,19 @@ class SignalRouter
     }
 
     /**
-     * Releases the page-scoped local group bound to one exact page opening.
+     * @param string $acceptKey Connection holding the opening
+     * @param string $page Active page identifier
+     * @param string $openingId Exact opening token of the active page subscription
+     * @param Closure(): void $effect Membership effect awaiting confirmation
+     * @return ?Closure(): void Effect guarded by this opening's current admission
+     */
+    public function guardPageScopedGroupEffect(string $acceptKey, string $page, string $openingId, Closure $effect): ?Closure
+    {
+        return $this->subscriptions->guardPageScopedGroupEffect($acceptKey, $page, $openingId, $effect);
+    }
+
+    /**
+     * Ends the membership and its deferred effects for one exact page opening.
      *
      * @param string $acceptKey Connection whose page opening failed or was refused
      * @param string $page Page identifier of the failed opening
@@ -3382,6 +3472,16 @@ class SignalRouter
         }
 
         return $this->webSocketCandidates($signal);
+    }
+
+    /**
+     * @param BrowserDeliveryTarget $target Original local socket
+     * @param int $generation Confirmed identity generation
+     * @return Generator<int|string, ?GroupSubscription> Original accepted strings joins, one step per visited group
+     */
+    public function stringsGroupCandidates(BrowserDeliveryTarget $target, int $generation): Generator
+    {
+        return $this->subscriptions->stringsGroupCandidates($target, $generation);
     }
 
     /**

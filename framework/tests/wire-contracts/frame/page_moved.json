@@ -15,6 +15,24 @@
           }
         }
       }
+    },
+    "translation-refresh": {
+      "from": "server",
+      "frame": {
+        "type": "page_moved",
+        "data": {
+          "page": "moved_test_page",
+          "translationRevision": 2,
+          "translationOpening": 2,
+          "params": {
+            "slug": "morning-meadow"
+          },
+          "targetPage": "moved_test_page",
+          "targetParams": {
+            "slug": "summer-meadow"
+          }
+        }
+      }
     }
   }
 }

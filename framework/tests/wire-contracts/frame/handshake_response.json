@@ -1,5 +1,57 @@
 {
   "cases": {
+    "without-i18n": {
+      "from": "server",
+      "frame": {
+        "type": "handshake_response",
+        "data": {
+          "entities": {
+            "currentUser": null,
+            "impersonatedBy": null
+          },
+          "data": {
+            "pendingAck": null,
+            "serverTimeMs": 1765530000000,
+            "pendingAuthStep": null,
+            "codeDelivery": {
+              "email": true,
+              "phone": false
+            },
+            "authMethods": [
+              {
+                "key": "password",
+                "name": null,
+                "ready": true
+              }
+            ],
+            "passkeyAllowsUnproven": false,
+            "accountBlocked": null,
+            "accountStanding": null,
+            "accessLossReason": null,
+            "adminViewMode": false,
+            "impersonationPolicy": {
+              "viewOnly": false,
+              "carryAdmin": false,
+              "allowed": true,
+              "accountAccess": false,
+              "blocked": true,
+              "frozen": true,
+              "equal": true
+            },
+            "themeSettings": {
+              "switchingEnabled": true,
+              "defaultTheme": "system"
+            },
+            "tabLanguage": null,
+            "languageChoice": null,
+            "languageAddresses": null
+          }
+        }
+      },
+      "any": {
+        "/data/data/serverTimeMs": "time"
+      }
+    },
     "guest": {
       "from": "server",
       "frame": {
@@ -43,6 +95,7 @@
               "defaultTheme": "system"
             },
             "tabLanguage": null,
+            "translationRevision": 1,
             "languageChoice": null,
             "languageAddresses": null
           }
@@ -105,6 +158,7 @@
               "defaultTheme": "system"
             },
             "tabLanguage": null,
+            "translationRevision": 1,
             "languageChoice": null,
             "languageAddresses": null
           }
@@ -193,6 +247,7 @@
                 "firstWeekday": 1
               }
             },
+            "translationRevision": 1,
             "languageChoice": {
               "languageId": 1,
               "localeId": 1
@@ -294,6 +349,7 @@
                 "firstWeekday": 1
               }
             },
+            "translationRevision": 1,
             "languageChoice": null,
             "languageAddresses": null
           }
@@ -382,6 +438,7 @@
                 "firstWeekday": 1
               }
             },
+            "translationRevision": 1,
             "languageChoice": null,
             "languageAddresses": null
           }

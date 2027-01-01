@@ -310,6 +310,13 @@ Editions on language addresses and `hreflang` — HIL-130.
   connection row carries `languageId` and `localeId`
   ([`HilosSessionConnection`](../../../framework/backend/Runtime/State/Item/HilosSessionConnection.php)),
   written before the response leaves and only when they change.
+- In the browser frame, `handshake_response.data.data.translationRevision`
+  sits beside `tabLanguage`. The
+  [handshake serializer](../../../framework/backend/Socket/WebSocket/DTO/HandshakeResponseSignalData.php)
+  includes it when the session owner confirms a translation decision for the
+  connection, including an accepted null language. Without a confirmed decision,
+  including with I18N off, the key is absent. See
+  [Translation Decisions On The Wire](#translation-decisions-on-the-wire).
 - The core sets the document's `lang` to the tab's language code and its `dir`
   to `rtl` or `ltr` from that language's `rtl` flag. Both attributes update
   at once, with no reload. A null node preserves their current values.
@@ -345,12 +352,10 @@ Editions on language addresses and `hreflang` — HIL-130.
 ## Interface Translations
 
 Start with [the server's answer for this connection](#what-every-tab-knows).
-Today the handshake can change `lang` and `dir` without a reload. A full page
-reply resolves its catalog navigation from that connection's language, but a
-later language choice does not refresh an already open page: the
-[Users column](../../../framework/frontend/core/src/admin/users/hilosUsers.ts)
-can still say `Sessions`, the [header hint](../../../framework/frontend/core/src/session/signOut.ts)
-can still say `Sign out`, and [date words](#the-formats-a-reader-sees) stay English.
+The existing I18N feature supplies the page's full reply and the shared
+`hilos_strings:<key>` replies from that connection's accepted decision.
+[Switching in place](#switching-in-place) repeats both deliveries for the
+current subscriptions. Applying them together in the browser is HIL-2998.
 The in-place examples use the main address. [On a language address](#on-a-language-address)
 the existing rules for moving to another host still apply.
 
@@ -360,19 +365,48 @@ at startup. While that language has no row, or in a project without I18N,
 stored locale is missing, the tab still has a language and catalog formats.
 
 Call [`TabTranslations::forConnection($acceptKey)`](../../../framework/backend/I18n/Translation/TabTranslations.php)
-to read interface texts using the language and locale recorded on the
-recipient's connection row. The result holds the catalog, tags and reader
-for one response. Call again for the next response.
+to read interface texts for one response. The reader takes `languageId` and
+`translationVariantId` from the recipient's accepted RT row. The accepted
+variant names a regional locale of that language with a country ID. The
+reader uses the base tag if this variant is absent or no longer fits. The
+formatting locale is `localeId`. A tab showing `he` with countryless `en`
+formats or no stored locale starts its text lookup at base `he`.
 
-The reader uses a regional tag when the stored locale belongs to the active
-language and has a country ID. A tab showing `he` with countryless `en` formats
-or no stored locale starts at base `he`.
+The reader has no context if I18N is off, the connection or a required
+language row is missing, or `translationGeneration` differs from
+`membershipGeneration`. A generation mismatch also withholds the revision
+until the current recipient has an accepted decision. An
+accepted null language also gives no reader, but
+[`TabTranslationDecision::capture()`](../../../framework/backend/I18n/Translation/TabTranslationDecision.php)
+keeps its revision in the current generation. The page and group rules
+[below](#from-users-to-profile) describe how each represents absent context.
 
-The call returns null when I18N is off, the connection row or its language ID
-is missing, or the active or default language row is missing. Keep the
-ordinary response when the call returns null.
-For the public `hilos_strings:<key>` group, a null context yields an empty
-`strings` list.
+### Translation Decisions On The Wire
+
+The session connection writer numbers accepted decisions within the physical
+connection in
+[`HilosSessionConnectionsActions::setTabLanguage()`](../../../framework/backend/Runtime/View/Actions/Collection/HilosSessionConnectionsActions.php).
+The first is 1.
+Accepting a different language, matching text variant or membership
+generation advances the number. Changes confined to formats or ladder
+inputs keep it. A return to `en` in `en → ru → en` therefore has its own
+revision. Sign-in, sign-out and a different recipient invalidate the old
+generation even when the language is the same.
+
+| Browser frame | Where the optional numbers appear |
+|---|---|
+| `handshake_response` | `data.data.translationRevision`, beside `tabLanguage` |
+| Full `page_response`, `subscription_page_error`, `page_moved` | `data.translationRevision` when the outcome has an accepted decision. The socket adds `data.translationOpening` on delivery to the matching opening. |
+| `group_response`, `subscription_group_error` | `data.translationRevision` on a strings-group outcome with a decision. A refusal before admission carries no revision. |
+
+The numbers are positive safe integers when present. Replies without a
+translation number retain the earlier wire shape. Ordinary partial page
+updates carry neither number. The socket counts each `page_subscribe` it
+opens, starting at 1 on a new socket. A parameter update or a server resend
+keeps the opening, and opening the same page again takes a new number.
+The [socket's delivery frame](../../../framework/backend/Socket/WebSocket/Delivery/DeliveryFrame.php)
+adds the number to the browser frame using the original opening's authority.
+Across nodes this uses [peer protocol 70](transport.md#the-node-session).
 
 ### Which Set Wins
 
@@ -401,7 +435,7 @@ applies them to one page, word or string, and
 [`TranslationReader`](../../../framework/backend/I18n/Translation/TranslationReader.php)
 asks it for a word or a string by key. For each full successful page reply,
 `TabTranslations::forConnection()` obtains a reader from the recipient's
-recorded language and eligible variant when I18N and the required rows are
+[accepted decision](#interface-translations) when the required rows are
 available. `AbstractPage::withPageIdentity()` uses that reader for the existing
 catalog identity and navigation, and for catalog cards the page has already
 selected. It does not change the catalog tree or which links the page is
@@ -553,7 +587,7 @@ explicitly empty lead is carried as an empty string.
   they are, and the reader does not replace a permitted
   [live instance name](page-head.md#one-reply-and-live-name).
 - In every full `page_response`, `AbstractPage::withPageIdentity()` uses that
-  same single `TabTranslations::forConnection()` reading to send only the
+  same single reader from `TabTranslations::forConnection()` to send only the
   strings and words declared directly on the page alongside its permitted
   navigation and data, following the
   [one-reply rule](../signals/subscriptions.md#one-subscription-answers-everything-the-page-renders)
@@ -563,7 +597,8 @@ explicitly empty lead is carried as an empty string.
   ([`PageTranslations`](../../../framework/backend/I18n/DTO/PageTranslations.php))
   carries `{"strings": [...], "nouns": [...]}` in catalog order — both lists
   always present, `[]` when one side is empty — or `null` when the translation
-  context is unavailable, so a repeated full answer clears an earlier set
+  context is unavailable, including for an accepted null language. An
+  explicit null tells the receiver to clear the earlier set
   ([wire-protocol.md](../frontend/wire-protocol.md#page-subscriptions-01)).
   Every declared key remains in its list even without a complete translation
   (`tag` and `text` are `null` with `params` and `number` preserved on a
@@ -615,29 +650,20 @@ the merged catalog. A missing or empty suffix returns
 before membership. The request params have no effect on the catalog key,
 language, or parameter values.
 
-Once the socket master applies the current join (`Applied`, with its
-`groupOperationId`), the group reads the recipient's recorded language and
-locale through
-[`TabTranslations::forConnection($acceptKey)`](../../../framework/backend/I18n/Translation/TabTranslations.php).
-The session owner already settled that pair using the connection's inputs,
-including the [filtered country](#the-country-of-a-connection). Each join,
-including an explicit repeat, reads the current pair and sends one
-`group_response` to that tab. Its `payload.strings` lists that group's strings
+After `Applied` the first answer uses the current accepted decision, as
+described under [Group subscription](../signals/subscriptions.md#group-subscription).
+The group's `group_response` carries a `payload.strings` list
 in catalog order. Each entry carries `key`, `tag`, `params`, `number`, and
 `text`. The params and number carry parameter names; the response carries no
-identity, connection, or parameter values. A declared empty group or a missing
-translation context yields an empty list. A phrase missed by the normal lookup
-keeps its key and parameter declarations with null tag and text. A technical
-failure while processing the current join returns `subscription_group_error`
-with `500 internal_error`.
+identity, connection, or parameter values. A phrase missed by the normal
+lookup keeps its key and parameter declarations with null tag and text.
 
 The library marks the catalog key as used after it assembles a complete
 successful answer, including an empty one, and before returning it for delivery.
 The mark is recorded once per key and lives until a clean start. Catalog reads,
-pending or stale attempts, refusals before entry, failed content assembly, and
-parameter updates create no mark. Navigation keeps this independent membership.
-Leaving the group, changing identity, or closing the connection ends the
-corresponding membership and keeps any recorded mark.
+pending or stale attempts, refusals before entry, failed content assembly,
+parameter updates and [addressed refreshes](browser-source-fanout.md#addressed-strings-refresh)
+create no mark.
 
 For Users → Profile on `ru-RU`, suppose the complete catalog sets for the
 Profile entry are project `ru` (title `Профиль`, explicit empty breadcrumb
@@ -662,9 +688,10 @@ sign-out string, the sole candidate is the complete framework `ru` entry
   existing catalog tree and applicability checks determine the available
   tabs, whose captions use the same reader; if the owner is served, its first
   tab uses the translated `layout.tab_overview` string.
-- A `hilos_strings:layout` join for stored `ru-RU` returns `menu_logout` with
-  text `Выйти`, followed by `tab_overview` with text `Обзор`, both tagged
-  `ru`. The server keeps this group membership across page navigation.
+- A `hilos_strings:layout` join for an accepted `ru-RU` decision returns
+  `menu_logout` with text `Выйти`, followed by `tab_overview` with text
+  `Обзор`, both tagged `ru`. The server keeps this group membership across
+  page navigation.
 
 On the connected Profile surface, the owner heading reads `Анна` from the
 permitted instance data. The Shared header will use the group response to
@@ -683,8 +710,10 @@ The [lookup](#which-set-wins) is the same for any available language.
 With Users navigation, the Users list and the Shared header connected,
 applying the supplied navigation title, session heading value, sign-out value,
 `lang` and `dir` under one decision remains future work
-(not in the code yet — HIL-2998). Rejoining strings groups automatically when
-the tab's language changes remains future work (not in the code yet — HIL-2994).
+(not in the code yet — HIL-2998). The server already rebuilds the
+[current page answer](browser-source-fanout.md#page-translation-refresh) and
+[repeats the content of confirmed strings joins](browser-source-fanout.md#addressed-strings-refresh).
+These deliveries use the existing page opening and group memberships.
 The Users and Shared header rows in
 [First Screens In Each SDK](#first-screens-in-each-sdk) cover the visible
 text and arrow.
@@ -701,20 +730,19 @@ text and arrow.
   (not in the code yet — HIL-3001).
 - Preserve numeric sorting, the search query, filters and the current page
   through the switch (not in the code yet — HIL-3001).
-- Refresh only current page and group subscribers when their language or
-  variant changes, skipping a full resend for an unchanged decision
-  (not in the code yet — HIL-2994).
-- If an account chooses `ru` with Users open on one node and Profile on
-  another, issue each tab's current page set from framework base `ru` and
-  issue the framework base `ru` shared set to both tabs' active group
-  subscriptions. An independent reader still on `en` keeps the supplied
-  framework base `en` sets (not in the code yet — HIL-2994).
+- If an account on the main address chooses `ru` with Users and Profile open
+  in two tabs, each tab receives its own current page answer and the shared
+  set on its confirmed layout group. With the base catalog assumed above,
+  both use framework `ru`. The same addressed delivery applies across nodes.
+  An independent reader whose decision stays on `en` retains its English sets.
 - With `en` as default and `ru` chosen, [switching Russian off](#switching-off)
   supplies framework base `en` sets and restoring it supplies framework base
-  `ru` sets again without another choice (not in the code yet — HIL-2994).
-- On reconnect or a change of identity, serve the current connection and
-  its admitted subscriptions under the new reader's decision, dropping the
-  old recipients (not in the code yet — HIL-2994).
+  `ru` sets again without another choice.
+- A reconnect ends the previous socket's delivery. A change of identity
+  retires the previous generation. The server answers newly admitted pages
+  and groups from their current decision. The client reissues the needed
+  subscriptions after reconnect or a subscription reset
+  (not in the code yet — HIL-2998).
 - Apply the current page, navigation, shell groups, `lang` and `dir` together
   without a reload or a frame mixing two decisions (not in the code yet — HIL-2998).
 - If the reader opens Profile during the switch, stop waiting for Users and

@@ -79,6 +79,7 @@ final class GroupSubscriptionDispatcher
                     ?string $groupOperationId,
                     ?GroupResponseSignalData $response,
                     ?Throwable $failure,
+                    ?int $translationRevision,
                 ) use ($data, $group, $fullName, $generation, $current, $after, $groupJoinAttemptId): void {
                     if (!$current() || $result === ConnectionOrderResult::Stale) {
                         return;
@@ -88,7 +89,9 @@ final class GroupSubscriptionDispatcher
                             $this->agent->getAgentSignalSource(), $data->acceptKey, $response, $generation, $groupOperationId,
                         );
                     } elseif ($result === ConnectionOrderResult::Applied) {
-                        $this->refuseFailure($group, $data->acceptKey, $generation, $failure, null, $groupOperationId, $fullName);
+                        $this->refuseFailure(
+                            $group, $data->acceptKey, $generation, $failure, null, $groupOperationId, $fullName, $translationRevision,
+                        );
                     } elseif ($result === ConnectionOrderResult::Absent) {
                         $this->refuse(
                             $group, $data->acceptKey, $generation, HttpConstants::HTTP_NOT_FOUND,
@@ -117,13 +120,14 @@ final class GroupSubscriptionDispatcher
      * @param ?string $groupJoinAttemptId Unfinished browser attempt ended by this refusal
      * @param ?string $groupOperationId Exact join when the content failed after acceptance
      * @param ?string $acceptedGroup Full name of the accepted join
+     * @param ?int $translationRevision Decision read by the accepted strings group
      * @throws InvalidArgumentException When the refusal signal cannot be named
      */
     private function refuseFailure(
         string $group, string $acceptKey, int $generation, ?Throwable $failure, ?string $groupJoinAttemptId,
-        ?string $groupOperationId = null, ?string $acceptedGroup = null,
+        ?string $groupOperationId = null, ?string $acceptedGroup = null, ?int $translationRevision = null,
     ): void {
-        if ($failure instanceof GroupSubscriptionException) {
+        if ($failure instanceof GroupSubscriptionException && $translationRevision === null) {
             $this->refuse(
                 $group, $acceptKey, $generation, $failure->httpCode, $failure->errorCode, $failure->getMessage(),
                 $groupOperationId, $groupJoinAttemptId, $acceptedGroup,
@@ -133,9 +137,9 @@ final class GroupSubscriptionDispatcher
         if ($failure !== null) {
             Logger::error("Unexpected group subscription error: group={$group}, exception={$failure->getMessage()}");
         }
-        $this->refuse(
-            $group, $acceptKey, $generation, HttpConstants::HTTP_INTERNAL_ERROR,
-            GroupErrorCode::INTERNAL_ERROR, 'Internal error during group subscription', $groupOperationId, $groupJoinAttemptId, $acceptedGroup,
+        $this->queueRefusal(
+            $acceptKey, $generation, GroupSubscriptionErrorSignalData::internalError($group, $translationRevision),
+            $groupOperationId, $groupJoinAttemptId, $acceptedGroup,
         );
     }
 
@@ -306,11 +310,28 @@ final class GroupSubscriptionDispatcher
         string $group, string $acceptKey, int $generation, int $httpCode, string $errorCode, string $message,
         ?string $operationId = null, ?string $groupJoinAttemptId = null, ?string $acceptedGroup = null,
     ): void {
-        Logger::info("Group subscription to '{$group}' refused for '{$acceptKey}': {$errorCode} - {$message}");
+        $this->queueRefusal(
+            $acceptKey, $generation, new GroupSubscriptionErrorSignalData($group, $httpCode, $errorCode, $message),
+            $operationId, $groupJoinAttemptId, $acceptedGroup,
+        );
+    }
+
+    /**
+     * @param string $acceptKey Original client connection
+     * @param int $generation Original connection generation
+     * @param GroupSubscriptionErrorSignalData $error Public refusal
+     * @param ?string $operationId Pending update or accepted join
+     * @param ?string $groupJoinAttemptId Pending join, absent after acceptance
+     * @param ?string $acceptedGroup Full name of the accepted join
+     * @throws InvalidArgumentException When the refusal cannot be named
+     */
+    private function queueRefusal(
+        string $acceptKey, int $generation, GroupSubscriptionErrorSignalData $error,
+        ?string $operationId, ?string $groupJoinAttemptId, ?string $acceptedGroup,
+    ): void {
+        Logger::info("Group subscription to '{$error->group}' refused for '{$acceptKey}': {$error->errorCode} - {$error->message}");
         Hilos::$sr?->queueGroupSubscriptionAnswer(
-            $this->agent->getAgentSignalSource(), $acceptKey,
-            new GroupSubscriptionErrorSignalData($group, $httpCode, $errorCode, $message),
-            $generation, $operationId, $groupJoinAttemptId, $acceptedGroup,
+            $this->agent->getAgentSignalSource(), $acceptKey, $error, $generation, $operationId, $groupJoinAttemptId, $acceptedGroup,
         );
     }
 }

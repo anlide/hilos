@@ -10,6 +10,8 @@ use Hilos\Auth\Library\AbstractUsersLibraryAgent;
 use Hilos\Auth\Library\DTO\LanguageChoiceActionDTO;
 use Hilos\Auth\Session\DTO\SessionStateSignalData;
 use Hilos\Constants\EnvConstants;
+use Hilos\Constants\HilosAgentType;
+use Hilos\Constants\HilosPageConstants;
 use Hilos\Constants\HilosSignalConstants;
 use Hilos\Constants\SignalConstants;
 use Hilos\Constants\SignalTypeConstants;
@@ -20,6 +22,7 @@ use Hilos\Core\Agent\Exception\InvalidAgentSignalPayloadException;
 use Hilos\Core\Exception\ValidationException;
 use Hilos\Core\Execution\ExecutionContext;
 use Hilos\Core\Execution\ExecutionFrame;
+use Hilos\Core\Feature\Definition\I18nFeature;
 use Hilos\Core\Feature\HilosFeature;
 use Hilos\Core\Page\DTO\PageActionErrorSignalData;
 use Hilos\Core\Page\DTO\PageActionSuccessSignalData;
@@ -33,8 +36,10 @@ use Hilos\Core\Router\SignalType;
 use Hilos\Core\Router\WebSocketSignalData;
 use Hilos\Core\Source\Interest\SourceConsumer;
 use Hilos\Core\Source\Interest\SourceInterestRegistry;
+use Hilos\Core\Source\SourceChange;
 use Hilos\Core\Source\SourceChangeBus;
 use Hilos\Core\Source\Subscriber\ViewCacheSubscriber;
+use Hilos\Core\Sync\DTO\RtSyncUpdatedSignalData;
 use Hilos\Core\TruthSource\OwnershipDeclaration;
 use Hilos\Core\TruthSource\TruthSourceKeys;
 use Hilos\Core\TruthSource\TruthSourceOperation;
@@ -44,13 +49,17 @@ use Hilos\Database\Database;
 use Hilos\Hilos;
 use Hilos\HilosException;
 use Hilos\I18n\DTO\LocaleFormats;
+use Hilos\I18n\DTO\TabLadderInputs;
+use Hilos\I18n\Library\I18nLibraryAgent;
 use Hilos\I18n\MeasurementSystem;
+use Hilos\I18n\Translation\TabTranslationDecision;
 use Hilos\I18n\Weekday;
 use Hilos\Runtime\RtRowReader;
 use Hilos\Runtime\RtRowWriter;
 use Hilos\Runtime\Snapshot\RtWork;
 use Hilos\Runtime\State\Collection\HilosSessionConnections as StateSessionConnections;
 use Hilos\Runtime\State\Item\HilosSessionConnection as StateSessionConnection;
+use Hilos\Runtime\State\Item\HilosUsedStringGroup;
 use Hilos\Runtime\State\Item\RtState;
 use Hilos\Runtime\View\Actions\Collection\HilosSessionConnectionsActions;
 use Hilos\Runtime\View\Actions\Item\HilosConnectionActions;
@@ -67,6 +76,8 @@ use Hilos\Users\DTO\UserLanguageWriteDoneSignalData;
 use Hilos\Users\DTO\UserLanguageWriteSignalData;
 use PHPUnit\Framework\Attributes\DataProvider;
 use ReflectionProperty;
+
+require_once __DIR__ . '/TranslationDeliveryFixture.php';
 
 /**
  * Account language choices cross the real owner, sessions library and stamped handshake (HIL-2298).
@@ -188,6 +199,135 @@ final class LanguageAccountSessionIntegrationTest extends HilosSessionIntegratio
             'language-only-accepted' => fn (WireContractCase $case) => $case->assertSent($this->languageChoiceReply($this->ruId, null)),
             'unavailable-language' => fn (WireContractCase $case) => $case->assertSent($this->languageChoiceReply($this->deId, null)),
         ]);
+    }
+
+    /** Each session keeps its own page and its original layout admission when the account changes language. */
+    public function testAccountChoiceDeliversEachOpenPageAndLayoutOnlyToTheOwnersTabs(): void
+    {
+        $consumer = SourceConsumer::feature(HilosUsedStringGroup::RT_COLLECTION);
+        $newReader = SourceInterestRegistry::collectionsOfConsumer($consumer, SourceChange::KIND_RT) === [];
+        new I18nFeature()->mount(Hilos::$rt);
+        Hilos::$rt->bindStateCollectionNames();
+        $library = new I18nLibraryAgent();
+        OwnershipDeclaration::claimRt($library::class, $library->getId());
+        $delivery = new TranslationDeliveryFixture($library);
+        $pages = [
+            self::TAB_A => HilosPageConstants::HILOS_USERS,
+            self::TAB_B => HilosPageConstants::HILOS_USERS,
+            self::TAB_C => HilosPageConstants::HILOS_PROFILE,
+            self::TAB_STRANGER => HilosPageConstants::HILOS_PROFILE,
+        ];
+        try {
+            // Session B has already accepted an earlier decision. Copying A's number to it would be observable.
+            ExecutionContext::run(new ExecutionFrame(agentId: $this->host->getId()), function (): void {
+                $tabs = Hilos::$rt->languageConnections;
+                self::assertSame(1, $tabs->actions->setTabLanguage(
+                    self::TAB_C, TabLadderInputs::fromRow($tabs[self::TAB_C]), $this->ruId, $this->ruUaId,
+                ));
+            });
+            $this->carryFrames();
+            foreach ([self::TAB_A => self::TOKEN_A, self::TAB_C => self::TOKEN_B, self::TAB_STRANGER => self::TOKEN_STRANGER] as $key => $token) {
+                $this->handshake($key, $token);
+                foreach ($this->carryFrames() as $queued) {
+                    $signal = SignalDTO::fromArray($queued->toArray());
+                    if ($signal->data instanceof RtSyncUpdatedSignalData) {
+                        ExecutionContext::run(new ExecutionFrame(agentId: $this->sessions->getId()), fn () =>
+                            $this->sessions->onSignalRtSyncUpdated($signal->data, SignalSource::RT, SignalConstants::RT_SYNC_UPDATED));
+                    }
+                    if ($signal->data instanceof WebSocketSignalData && $signal->data->data instanceof HandshakeResponseSignalData) {
+                        $delivery->sockets->open($signal->data->targetAcceptKey);
+                        $delivery->send($signal);
+                    }
+                }
+            }
+            $joins = $openings = [];
+            foreach ($pages as $key => $page) {
+                $delivery->send(...$delivery->open($key, $page));
+                $openings[$key] = Hilos::$sr->pageSubscription($key);
+                $answer = $delivery->startJoin($key, TranslationDeliveryFixture::LAYOUT)();
+                $joins[$key] = $answer->meta[SignalDTO::GROUP_OPERATION_ID];
+                $delivery->send($answer);
+                $first = $delivery->read($key);
+                self::assertCount(3, $first);
+                $initial = $key === self::TAB_C ? 2 : 1;
+                self::assertSame($initial, $first[LanguageAccountSessionTestHost::HANDSHAKE_RESPONSE]['data']['translationRevision']);
+                self::assertSame($page, $first['page_response']['page']);
+                self::assertSame($initial, $first['page_response']['translationRevision']);
+                self::assertSame($initial, $first['group_response']['translationRevision']);
+                self::assertSame('en', $first['page_response']['payload']['data']['pageTranslations']['strings'][0]['tag']);
+                self::assertSame('Sign out', $first['group_response']['payload']['strings'][0]['text']);
+            }
+            $this->submitPick(self::TAB_A, $this->ruId, null, 'choose-russian');
+            $events = $this->carryFrames();
+            $this->assertStoredLanguage($this->ruId, null);
+            $this->assertHandshakeLanguage($events, $this->ruId, null, $this->ruId, $this->ruLocaleId);
+            self::assertCount(2, $this->framesNamed($events, HilosSignalConstants::HILOS_SESSION_STATE));
+            foreach ($events as $event) {
+                if ($event->data instanceof WebSocketSignalData) {
+                    self::assertNotSame(self::TAB_STRANGER, $event->data->targetAcceptKey);
+                }
+            }
+            $answers = $delivery->responses($events);
+            self::assertCount(6, $answers);
+            $delivery->send(...$answers);
+            foreach ($pages as $key => $page) {
+                $frames = $delivery->read($key);
+                $join = $delivery->membership($key, TranslationDeliveryFixture::LAYOUT, $joins[$key]);
+                self::assertSame($openings[$key], Hilos::$sr->pageSubscription($key));
+                if ($key === self::TAB_STRANGER) {
+                    self::assertSame([], $frames);
+                    self::assertSame(1, TabTranslationDecision::capture($key)->revision);
+                    self::assertSame(1, $openings[$key]->translationRevision);
+                    self::assertNull($join->translations->requestedRevision);
+                    self::assertSame(1, $join->translations->queuedRevision);
+                    self::assertSame(1, $join->translations->deliveredRevision);
+                    continue;
+                }
+                self::assertCount(3, $frames);
+                $revision = $frames[LanguageAccountSessionTestHost::HANDSHAKE_RESPONSE]['data']['translationRevision'];
+                self::assertSame($key === self::TAB_C ? 3 : 2, $revision);
+                self::assertSame($revision, TabTranslationDecision::capture($key)->revision);
+                self::assertSame($revision, $join->translations->deliveredRevision);
+                self::assertSame($revision, $openings[$key]->translationRevision);
+                self::assertSame($revision, $frames['page_response']['translationRevision']);
+                self::assertSame(1, $frames['page_response']['translationOpening']);
+                self::assertSame($page, $frames['page_response']['page']);
+                $data = $frames['page_response']['payload']['data'];
+                $directory = $page === HilosPageConstants::HILOS_USERS;
+                $label = $directory ? 'Пользователи' : 'Профиль';
+                self::assertSame($label, $data['pageLabel']);
+                self::assertSame($directory ? [
+                    ['page' => HilosPageConstants::HILOS_DASHBOARD, 'label' => 'Hilos'],
+                    ['page' => $page, 'label' => $label],
+                ] : [['page' => $page, 'label' => $label]], $data['pageBreadcrumb']);
+                self::assertSame([
+                    'strings' => [[
+                        'key' => $directory ? 'search_placeholder' : 'profile_heading',
+                        'tag' => 'ru', 'params' => [], 'number' => null, 'text' => $directory ? 'Поиск пользователей…' : 'Мой аккаунт',
+                    ]],
+                    'nouns' => $directory ? [[
+                        'key' => 'session', 'tag' => 'ru', 'title' => 'Сессии',
+                        'forms' => ['one' => 'сессия', 'few' => 'сессии', 'many' => 'сессий'],
+                    ]] : [],
+                ], $data['pageTranslations']);
+                self::assertSame([
+                    'group' => 'hilos_strings:layout', 'translationRevision' => $revision,
+                    'payload' => ['strings' => [
+                        ['key' => 'menu_logout', 'tag' => 'ru', 'params' => [], 'number' => null, 'text' => 'Выйти'],
+                        ['key' => 'tab_overview', 'tag' => 'ru', 'params' => [], 'number' => null, 'text' => 'Обзор'],
+                    ]],
+                ], $frames['group_response']);
+            }
+            self::assertSame([], $delivery->refreshes());
+            self::assertNull(Hilos::$sr->getNextQueuedSignal());
+        } finally {
+            $delivery->close();
+            RtTruthSourceRegistry::unregisterAgent($library->getId());
+            SourceInterestRegistry::releaseConsumer(SourceConsumer::agent($library->getId()));
+            if ($newReader) {
+                SourceInterestRegistry::releaseConsumer($consumer);
+            }
+        }
     }
 
     public function testVariantChoiceFromSessionARestatesAllTabsOfBothSessions(): void
@@ -945,8 +1085,14 @@ final class LanguageAccountSessionTestHost extends AbstractAgent
 abstract class LanguageAccountSessionTestHilos extends Hilos
 {
     public const array FEATURES = [HilosFeature::I18N];
+    public const array PAGES = [
+        TranslationDirectoryPage::PAGE => TranslationDirectoryPage::class,
+        TranslationProfilePage::PAGE => TranslationProfilePage::class,
+    ];
+    public const array GROUPS = [TranslationLayoutGroup::GROUP => TranslationLayoutGroup::class];
 
     public const array AGENTS = [
+        HilosAgentType::HILOS_I18N_LIBRARY => [AgentRegistryKey::WORKER => I18nLibraryAgent::class],
         LanguageAccountSessionTestUsersLibrary::AGENT_TYPE => [AgentRegistryKey::WORKER => LanguageAccountSessionTestUsersLibrary::class],
         LanguageAccountSessionTestSessionsLibrary::AGENT_TYPE => [AgentRegistryKey::WORKER => LanguageAccountSessionTestSessionsLibrary::class],
         IntegrationUserAgent::AGENT_TYPE => [
@@ -955,6 +1101,8 @@ abstract class LanguageAccountSessionTestHilos extends Hilos
         ],
         LanguageAccountSessionTestHost::AGENT_TYPE => [AgentRegistryKey::WORKER => LanguageAccountSessionTestHost::class],
     ];
+
+    protected const ?string TRANSLATION_CATALOG = TranslationProfileCatalog::class;
 }
 
 /** Uses ordinary topology resolution against the fixture project registry. */

@@ -1306,13 +1306,14 @@ abstract class DaemonManager extends BaseManager implements
         $this->resumeConnectionsOrdersOnLocalFact();
     }
 
-    /** Resumes pending effects after local copy or worker readiness advances. */
-    private function resumeConnectionsOrdersOnLocalFact(): void
+    /** @param ?string $connection Changed row, or null for a collection or host readiness fact */
+    private function resumeConnectionsOrdersOnLocalFact(?string $connection = null): void
     {
         $this->findPeerServer()?->resumeConnectionsOrdersOnLocalFact(
             count($this->connectionOrderDeliveries ?? []) > 0 || count($this->pageReleaseDeliveries ?? []) > 0,
         );
         $this->wakeWorkerGroupAttempts();
+        $this->wakeTranslationCopies($connection);
     }
 
     /**
@@ -5071,6 +5072,19 @@ abstract class DaemonManager extends BaseManager implements
      */
     public function sendToAgent(string $agentType, ?string $agentIndex, string $signalName, SignalDataInterface $data): void
     {
+        $this->sendMasterSignal($agentType, $agentIndex, $signalName, $data);
+    }
+
+    /**
+     * @param string $agentType Addressed agent type
+     * @param ?string $agentIndex Index for an instance address
+     * @param string $signalName Name declared by the recipient
+     * @param SignalDataInterface $data Signal payload
+     * @param ?LocalAgentSignalSend $send Master-local return path when an operation depends on delivery
+     */
+    private function sendMasterSignal(
+        string $agentType, ?string $agentIndex, string $signalName, SignalDataInterface $data, ?LocalAgentSignalSend $send = null,
+    ): void {
         // The type is always named here, so the id is always built - the cast records that,
         // the same way {@see dispatchSignals()} takes the id as it comes for the same reason.
         $agentId = (string)$this->agentManagerDaemon->buildAgentId($agentType, $agentIndex);
@@ -5093,6 +5107,7 @@ abstract class DaemonManager extends BaseManager implements
                 new SignalName($signalName),
                 new AgentSignalData($data),
                 $meta,
+                $send,
             );
 
             // Asked for before the placing, exactly as the routed walk asks: a node with no
@@ -5101,6 +5116,7 @@ abstract class DaemonManager extends BaseManager implements
             $workerServer = $this->findWorkerServer();
             if ($workerServer === null) {
                 $this->reportMasterSignalDropped($signalName, $agentLabel, 'no worker server', $delivery);
+                $send?->failMasterAdmission();
 
                 return;
             }
@@ -5114,7 +5130,11 @@ abstract class DaemonManager extends BaseManager implements
                     $this->answerSignalAgentOutcome($dispatch, $signal, AgentDeliveryOutcome::HoldFull, $agentId, false);
                     return;
                 }
-                $predecessor = $this->agentSignalHolds()->directPredecessor($agentId, $this->signalDispatcher()->workerDeliveryCleanup());
+                // A tracked send needs a single outcome owner. Keep it in the ready FIFO behind any outstanding
+                // address visits instead of reserving a second, conditional IPC position during predecessor discovery.
+                $predecessor = $send === null
+                    ? $this->agentSignalHolds()->directPredecessor($agentId, $this->signalDispatcher()->workerDeliveryCleanup())
+                    : $this->agentSignalHolds()->hasAgentCandidates($agentId);
             }
             if ($predecessor !== false) {
                 // A worker report queues the older holds for release. Join their address order
@@ -5133,13 +5153,16 @@ abstract class DaemonManager extends BaseManager implements
             } else {
                 $outcome = $this->deliverToAgentDestination($dispatch, $workerServer, $this->findPeerServer(), $destination, $signal);
             }
+            if ($outcome !== AgentDeliveryOutcome::Delivered && $outcome !== AgentDeliveryOutcome::Held) {
+                $send?->failMasterAdmission();
+            }
             switch ($outcome) {
                 case AgentDeliveryOutcome::AddressUnknown:
                     $this->reportMasterSignalDropped($signalName, $agentLabel, self::AGENT_NO_KNOWN_NODE_REASON, $delivery);
                     // This signal stays dropped, but an agent that starts by being addressed is
                     // asked for here, so the address the next one asks about can exist (HIL-628).
                     // No hold is taken for it, unlike the walk's branch of the same name: a hold
-                    // exists to answer somebody later, and this caller is waiting on nothing.
+                    // exists to answer somebody later, and any tracked send has already settled.
                     $this->requireOnDemandPlacement($agentType, $agentIndex);
                     break;
                 case AgentDeliveryOutcome::RemoteUnreachable:
@@ -5169,6 +5192,7 @@ abstract class DaemonManager extends BaseManager implements
             }
         } catch (Throwable $e) {
             $this->reportMasterSignalDropped($signalName, $agentLabel, get_class($e) . ': ' . $e->getMessage());
+            $send?->failMasterAdmission();
         }
     }
 
@@ -8631,7 +8655,7 @@ abstract class DaemonManager extends BaseManager implements
                 } else {
                     $this->forgetExpiredGroupAttempts($key, $generation);
                 }
-                $this->resumeConnectionsOrdersOnLocalFact();
+                $this->resumeConnectionsOrdersOnLocalFact($key);
             }
             $this->signalDispatcher?->onIdentitySourceChanged($signal->data->collectionKey, $signal->data->stateId);
             $identitySocket?->notePageReturnIdentityChanged();
@@ -12912,6 +12936,15 @@ abstract class DaemonManager extends BaseManager implements
                 }
                 try {
                     $scoped = $admission->deliveryId === null ? $frame->withPageScope($opening) : $frame;
+                    if ($scoped->numberedPage() !== null) {
+                        $target = $this->deliveryTarget($dispatch, $client->acceptKey);
+                        if ($target?->getClient() !== $client || $signal->data->targetAcceptKey !== $target->acceptKey) {
+                            break;
+                        }
+                        $scoped = $scoped->withTranslation($this->translationDelivery(
+                            $target, $signal->data->data->translationRevision, admission: $admission,
+                        ));
+                    }
                     if ($client->admitDeliveryFrame($scoped) !== BrowserDeliveryAdmission::Ended) {
                         Hilos::$sr?->leavePageScopedLocalGroup($client->acceptKey, $admission->page, $opening);
                         $this->releaseRefusedPageHandoff($dispatch, $client);
@@ -13629,11 +13662,14 @@ abstract class DaemonManager extends BaseManager implements
     /**
      * @param SignalDTO $signal Original envelope whose source names its sender
      * @param bool $localOnly Whether the signal came already addressed from a peer
-     * @return ?string Sender ID when the envelope identifies an agent on this node
+     * @return ?string Local sender of a tracked master send or an agent on this node
      */
     private function localSignalSender(SignalDTO $signal, bool $localOnly): ?string
     {
         $source = $signal->signalSource;
+        if (!$localOnly && $signal->localSend?->isMasterSend()) {
+            return SignalSource::DAEMON;
+        }
         // A peer can name the same agent ID as a local sender.
         return !$localOnly && $source->getSource() === SignalSource::AGENT
             ? $this->agentManagerDaemon->buildAgentId($source->getType(), $source->getIndex())
@@ -14954,12 +14990,17 @@ abstract class DaemonManager extends BaseManager implements
                 $client->expireDuePageHandoff();
                 return;
             }
-            if (!$client->hasCurrentPageDeliveryIdentity($identity)) {
-                $client->notePageDeliveryIdentityLost();
-                return;
-            }
-            if ($identity !== null) {
-                $client->bindPageDeliveryIdentity($deliveryId, $identity);
+            $body = $target instanceof WebSocketSignalData ? $target->data : null;
+            // A numbered answer may precede the very identity it carries. Judge both together on the confirmed copy.
+            if ((!$body instanceof PageResponseSignalData && !$body instanceof PageSubscriptionErrorSignalData
+                && !$body instanceof PageMovedSignalData) || $body->translationRevision === null) {
+                if (!$client->hasCurrentPageDeliveryIdentity($identity)) {
+                    $client->notePageDeliveryIdentityLost();
+                    return;
+                }
+                if ($identity !== null) {
+                    $client->bindPageDeliveryIdentity($deliveryId, $identity);
+                }
             }
         }
         $this->acceptPageDeliveryControl($dispatch, $signal);
@@ -16340,10 +16381,34 @@ abstract class DaemonManager extends BaseManager implements
                 return;
             }
             $router = Hilos::$sr;
-            $addressCurrent = $this->localGroupOperationGuard($target, $generation);
-            $groupResponseCurrent = static fn (): bool => Hilos::$sr === $router && $addressCurrent()
-                && $router?->confirmedGroupDestination($target, $group, $generation, $groupOperationId) !== null;
+            $entry = $router?->confirmedGroupDestination($target, $group, $generation, $groupOperationId)?->subscription;
+            if (!$entry instanceof GroupSubscription) {
+                return;
+            }
+            $revision = $data->data->translationRevision;
+            $translations = $entry->translations !== null && Hilos::hasFeature(HilosFeature::I18N) ? $entry->translations : null;
+            if ($revision !== null && ($translations === null || $resolvedGroup !== $group || $data->data->group !== $group)) {
+                return;
+            }
+            $addressCurrent = $translations === null ? $this->localGroupOperationGuard($target, $generation) : null;
+            $groupResponseCurrent = static function () use (
+                $router, $addressCurrent, $target, $group, $generation, $groupOperationId, $translations,
+            ): bool {
+                if (Hilos::$sr !== $router || ($addressCurrent !== null && !$addressCurrent())) {
+                    return false;
+                }
+                $live = $router->confirmedGroupDestination($target, $group, $generation, $groupOperationId);
+                return $live !== null && ($translations === null || $live->subscription->translations === $translations);
+            };
             $message = $message->withGroupAuthority($groupResponseCurrent);
+            if ($translations !== null) {
+                if ($translations->answered && ($revision === null || $translations->queuedRevision >= $revision
+                    || $translations->requestedRevision > $revision)) {
+                    return;
+                }
+                $translations->answered = true;
+                $message = $message->withTranslation($this->translationDelivery($target, $revision, $group, $entry));
+            }
         } elseif ($groupRefusal && is_int($generation)) {
             if ($target === null || $this->currentLocalGroupGeneration($target) !== $generation) {
                 return;
@@ -16393,6 +16458,21 @@ abstract class DaemonManager extends BaseManager implements
                     && $owner->get()?->isCurrentGroupDelivery($target, $destination->subscription) === true
                     && $router->isCurrentClientDestination($destination));
             }
+            $data = $signal?->data;
+            $inner = $data instanceof WebSocketSignalData && $data->targetAcceptKey === $target->acceptKey ? $data->data : null;
+            $bindProfile = $inner instanceof PageResponseSignalData ? $this->pageScopedSecondFactorBinding($target, $signal, $inner) : null;
+            if ($inner instanceof HandshakeResponseSignalData && $inner->translationRevision !== null && $frame->pageDeliveryId === null) {
+                $frame = $frame->withRetainedHandshake($this->translationDelivery($target, $inner->translationRevision));
+            } elseif ($frame->numberedPage() !== null) {
+                if (!$inner instanceof PageResponseSignalData && !$inner instanceof PageSubscriptionErrorSignalData
+                    && !$inner instanceof PageMovedSignalData) {
+                    return;
+                }
+                $frame = $frame->withTranslation($this->translationDelivery(
+                    $target, $inner->translationRevision, identity: PageHandoffIdentity::fromMeta($signal->meta), bindProfile: $bindProfile,
+                ));
+                $bindProfile = null;
+            }
             try {
                 if ($sessionTokenHash !== null) {
                     return $client->sessionTokenHash === $sessionTokenHash
@@ -16405,9 +16485,13 @@ abstract class DaemonManager extends BaseManager implements
                         }
                         return;
                     }
-                } elseif ($this->isPageScopedSecondFactorSignal($signal)) {
+                } elseif ($frame->translation !== null || ($inner instanceof HandshakeResponseSignalData && $inner->translationRevision !== null)
+                    || $this->isPageScopedSecondFactorSignal($signal)) {
                     if ($client->admitDeliveryFrame($frame) === BrowserDeliveryAdmission::Ended) {
                         return;
+                    }
+                    if ($inner instanceof HandshakeResponseSignalData && $inner->translationRevision !== null) {
+                        $this->observeTranslationHandshake($target, $inner);
                     }
                 } else {
                     $client->sendDeliveryFrame($frame);
@@ -16425,7 +16509,8 @@ abstract class DaemonManager extends BaseManager implements
                 $source->admitError();
             }
             if ($dispatch !== null) {
-                $this->applyPageScopedSecondFactorOutcome($target, $client, $dispatch, $rerouteOpeningPage, $rerouteOpeningId);
+                $bindProfile?->__invoke();
+                $this->releasePageScopedSecondFactor($client, $signal, $rerouteOpeningPage, $rerouteOpeningId);
                 $this->releaseRefusedPageHandoff($dispatch, $client);
             }
             return;
@@ -16457,56 +16542,56 @@ abstract class DaemonManager extends BaseManager implements
     }
 
     /**
-     * Binds or releases the page-scoped profile second-factor group after an exact socket admits a page outcome.
-     *
-     * @param BrowserDeliveryTarget $target Exact socket target that admitted the frame
+     * @param BrowserDeliveryTarget $target Exact socket that will admit the answer
+     * @param SignalDTO $signal Addressed page response
+     * @param PageResponseSignalData $inner Payload of that response
+     * @return ?Closure(): void Binding for a person-served profile, retaining just its original address and identity
+     */
+    private function pageScopedSecondFactorBinding(
+        BrowserDeliveryTarget $target, SignalDTO $signal, PageResponseSignalData $inner,
+    ): ?Closure {
+        $router = Hilos::$sr;
+        $page = $signal->meta[WebSocketPageSubscribeSignalDTO::PAGE] ?? null;
+        $deliveryId = $signal->meta[WebSocketPageSubscribeSignalDTO::DELIVERY_ID] ?? null;
+        if ($signal->signalType->getType() !== SignalTypeConstants::WS_USER || $signal->signalName->getName() !== SignalTypeConstants::PAGE_RESPONSE
+            || !is_string($page) || $page === '' || !is_string($deliveryId) || $deliveryId === '' || $page !== $inner->pageKey
+            || !is_array($inner->payload->data[AbstractHilosProfileSectionPage::SECOND_FACTOR_SECTION] ?? null)
+            || !$router?->isPersonProfilePage($page)) {
+            return null;
+        }
+
+        $identity = PageHandoffIdentity::fromMeta($signal->meta);
+        $owner = WeakReference::create($this);
+        $bind = static function () use ($owner, $target, $router, $page, $deliveryId, $identity): void {
+            $client = $target->getClient();
+            if (Hilos::$sr !== $router || !$client?->isCurrentPageSubscription($page, $deliveryId)
+                || !$client->hasCurrentPageDeliveryIdentity($identity)) {
+                return;
+            }
+            $confirmed = $owner->get()?->readConfirmedLocalGroupIdentity($target, $identity);
+            if ($confirmed !== null) {
+                [$userId, $generation] = $confirmed;
+                $router->subscribePageScopedLocalGroup($target, SecondFactorGroup::forUser($userId), $generation, $page, $deliveryId);
+            }
+        };
+        return $router->guardPageScopedGroupEffect($target->acceptKey, $page, $deliveryId, $bind);
+    }
+
+    /**
      * @param WebSocketClient $client Live socket holding the page opening
-     * @param SignalDispatch $dispatch Dispatch carrying the admitted page answer or refusal
+     * @param ?SignalDTO $signal Admitted page outcome
      * @param ?string $rerouteOpeningPage Exact page captured by a reroute refusal source, if any
      * @param ?string $rerouteOpeningId Exact opening token captured by a reroute refusal source, if any
      */
-    private function applyPageScopedSecondFactorOutcome(
-        BrowserDeliveryTarget $target,
-        WebSocketClient $client,
-        SignalDispatch $dispatch,
-        ?string $rerouteOpeningPage = null,
-        ?string $rerouteOpeningId = null,
+    private function releasePageScopedSecondFactor(
+        WebSocketClient $client, ?SignalDTO $signal, ?string $rerouteOpeningPage, ?string $rerouteOpeningId,
     ): void {
         $router = Hilos::$sr;
-        $signal = $dispatch->getSignal();
-        if ($router === null || $signal === null
-            || $signal->signalType->getType() !== SignalTypeConstants::WS_USER
-            || !$signal->data instanceof WebSocketSignalData
-            || $signal->data->targetAcceptKey !== $client->acceptKey) {
+        if ($router === null || $signal?->signalType->getType() !== SignalTypeConstants::WS_USER
+            || !$signal->data instanceof WebSocketSignalData || $signal->data->targetAcceptKey !== $client->acceptKey) {
             return;
         }
-
         $inner = $signal->data->data;
-        if ($inner instanceof PageResponseSignalData) {
-            if ($signal->signalName->getName() !== SignalTypeConstants::PAGE_RESPONSE) {
-                return;
-            }
-            $page = $signal->meta[WebSocketPageSubscribeSignalDTO::PAGE] ?? null;
-            $deliveryId = $signal->meta[WebSocketPageSubscribeSignalDTO::DELIVERY_ID] ?? null;
-            if (!is_string($page) || $page === '' || !is_string($deliveryId) || $deliveryId === ''
-                || $page !== $inner->pageKey
-                || !$router->isPersonProfilePage($page)
-                || !is_array($inner->payload->data[AbstractHilosProfileSectionPage::SECOND_FACTOR_SECTION] ?? null)) {
-                return;
-            }
-            $identity = PageHandoffIdentity::fromMeta($signal->meta);
-            if (!$client->isCurrentPageSubscription($page, $deliveryId) || !$client->hasCurrentPageDeliveryIdentity($identity)) {
-                return;
-            }
-            $confirmed = $this->readConfirmedLocalGroupIdentity($target, $identity);
-            if ($confirmed === null) {
-                return;
-            }
-            [$userId, $generation] = $confirmed;
-            $router->subscribePageScopedLocalGroup($target, SecondFactorGroup::forUser($userId), $generation, $page, $deliveryId);
-            return;
-        }
-
         if ($inner instanceof PageSubscriptionErrorSignalData || $inner instanceof PageMovedSignalData) {
             $page = $rerouteOpeningPage ?? ($signal->meta[WebSocketPageSubscribeSignalDTO::PAGE] ?? null);
             $openingId = $rerouteOpeningId ?? ($signal->meta[WebSocketPageSubscribeSignalDTO::DELIVERY_ID] ?? null);

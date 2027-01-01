@@ -554,7 +554,7 @@ its session.
 
 **Protocol version.** Both `peer_hello` and `peer_welcome` carry
 `protocolVersion`. The receiver requires exact equality with
-`PeerProtocol::VERSION` (currently `70`) before activating the link. Version 47
+`PeerProtocol::VERSION` (currently `71`) before activating the link. Version 47
 introduced the two placement topics and their repair frame. Version 48 added
 the receiver-side after-write mark on marked control. Version 49 made protected-mode enable and
 disable numbered requests, with ready nested in the enable outcome; enable can
@@ -601,6 +601,12 @@ Version 70 adds the stage and the voter record to `peer_request_vote`, and the
 stage, term and record version it answers to `peer_vote_reply`. It also adds the
 numbered `peer_voter_record` request with its nested `peer_voter_record_status`
 reply. Vote requests, vote replies and heartbeats stay `unguaranteed`.
+Version 71 adds `translationRevision`, `translationGeneration` and
+`translationVariantId` to connection RT. The browser's `handshake_response`
+carries the accepted translation revision when present. Numbered page and
+strings-group replies carry the revision of the decision they used. The socket
+adds `translationOpening` to numbered page replies for its opening. The internal
+`hilos_strings_refresh` request uses confirmed delivery (HIL-2994).
 Nodes with different protocol versions refuse each other's handshake.
 Upgrade all nodes in the cluster together to the same protocol version.
 The upgrade procedure belongs to HIL-2808.

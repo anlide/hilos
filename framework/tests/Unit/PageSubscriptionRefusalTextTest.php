@@ -7,6 +7,7 @@ namespace Hilos\Tests\Unit;
 use Hilos\Constants\HilosPageConstants;
 use Hilos\Constants\HttpConstants;
 use Hilos\Constants\SignalConstants;
+use Hilos\Constants\SignalTypeConstants;
 use Hilos\Core\Action\ActionFailureReason;
 use Hilos\Core\Page\AbstractPage;
 use Hilos\Core\Page\AbstractPageFactory;
@@ -21,7 +22,6 @@ use Hilos\Core\Page\PageAgentInterface;
 use Hilos\Core\Page\PageErrorCode;
 use Hilos\Core\Page\PageRouteParams;
 use Hilos\Core\Page\PageSignalRouter;
-use Hilos\Core\Router\DTO\SignalDTO;
 use Hilos\Core\Router\SignalRouter;
 use Hilos\Core\Router\SignalSource;
 use Hilos\Core\Router\SignalSourceInterface;
@@ -90,10 +90,25 @@ final class PageSubscriptionRefusalTextTest extends TestCase
             'authentication-required' => function (WireContractCase $case): void {
                 $this->subscribeAnonymouslyToTheAdminPage();
 
-                $signal = Hilos::$sr->getNextQueuedSignal();
-                $this->assertInstanceOf(SignalDTO::class, $signal);
+                $signal = PageTranslationSocket::take(SignalTypeConstants::WS_USER, SignalConstants::SUBSCRIPTION_PAGE_ERROR);
+                self::assertInstanceOf(WebSocketSignalData::class, $signal->data);
+                self::assertSame('ak-1', $signal->data->targetAcceptKey);
+                self::assertInstanceOf(PageSubscriptionErrorSignalData::class, $signal->data->data);
+                self::assertNull($signal->data->data->translationRevision);
                 $case->assertSent(WireContractServer::frame($signal));
                 $this->assertNull(Hilos::$sr->getNextQueuedSignal());
+            },
+            'translation-refresh' => function (WireContractCase $case): void {
+                $socket = PageTranslationSocket::createSocketless();
+                $socket->connectTab('ak-1');
+                $router = new PageSignalRouter(
+                    new SubscriptionRefusalTextTestPageFactory(new SubscriptionRefusalTextTestAgent()),
+                    new ActionRouteConfig(),
+                );
+                $case->assertSent($socket->refresh(
+                    $router, SubscriptionRefusalTextTestAdminPage::PAGE, [],
+                    SignalConstants::SUBSCRIPTION_PAGE_ERROR, PageSubscriptionErrorSignalData::class,
+                ));
             },
         ]);
     }

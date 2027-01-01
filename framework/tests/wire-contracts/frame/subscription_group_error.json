@@ -11,6 +11,19 @@
           "message": "Group declares no admission"
         }
       }
+    },
+    "strings-refresh-failed": {
+      "from": "server",
+      "frame": {
+        "type": "subscription_group_error",
+        "data": {
+          "group": "hilos_strings:layout",
+          "translationRevision": 2,
+          "httpCode": 500,
+          "errorCode": "internal_error",
+          "message": "Internal error during group subscription"
+        }
+      }
     }
   }
 }

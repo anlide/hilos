@@ -88,6 +88,7 @@ use Hilos\Database\DatabaseException;
 use Hilos\Database\Settings\Exception\SettingException;
 use Hilos\Hilos;
 use Hilos\HilosException;
+use Hilos\I18n\Translation\TabTranslationDecision;
 use Hilos\Socket\WebSocket\DTO\DeliveryCompleteSignalData;
 use Hilos\Socket\WebSocket\DTO\WebSocketActionSignalDTO;
 use Hilos\Socket\WebSocket\DTO\WebSocketFrameBinarySignalDTO;
@@ -317,8 +318,8 @@ class PageSignalRouter
      * subscription mirror is already holding. Unlike the re-decision it skips nothing: a PUBLIC
      * page answers the same thing it answered before, but the client no longer has that answer.
      * And it does not park: the connection was answered once already, so who sent it is known.
-     * An existing debt makes an ordinary failed probe silent. A deletion attempt may report its
-     * current domain refusal, without repeating internal failures or the original diagnostic.
+     * An existing debt makes an ordinary failed probe silent. A deletion attempt can report its
+     * domain verdict. An unreported first refusal permits a current 403 or 404 for the same opening.
      * A browser source answer may also permit a verified move while keeping refusals quiet.
      *
      * @param string $page Page the subscription stands on
@@ -333,6 +334,7 @@ class PageSignalRouter
     {
         $router = Hilos::$sr;
         $owed = $router?->hasPageDeliveryFailure($acceptKey) === true;
+        $fanOut = $router?->pageFanOutAnswer($acceptKey);
         $outcome = $this->runPageSubscribeFrame(
             new WebSocketPageSubscribeSignalDTO(acceptKey: $acceptKey, page: $page, params: $params),
             SignalSource::WORKER,
@@ -340,7 +342,7 @@ class PageSignalRouter
             recordVisit: false,
             reportFailure: !$owed,
             reportRefusal: $reportRefusal,
-            reportMove: $router?->pageFanOutAnswer($acceptKey)?->reportMove === true,
+            reportMove: $fanOut?->reportMove === true,
         );
 
         if ($router?->isPageAnswerCurrent($acceptKey) === false) {
@@ -534,8 +536,8 @@ class PageSignalRouter
      * Judges and dispatches one page subscribe frame, parked or not.
      *
      * A complete answer pays the page debt. Primary failures are reported and set it; a debt
-     * probe keeps it without repeating the error frame or log line. A deletion attempt may
-     * report a current domain refusal, but never repeats an internal failure or its diagnostic.
+     * probe keeps it without repeating the error frame or log line. A deletion or an unreported
+     * opening can require a current domain refusal. Neither repeats an internal failure or its diagnostic.
      * Once its complete answer pays the debt, an after-response domain failure preserves that
      * answer and its resource binding.
      *
@@ -737,10 +739,10 @@ class PageSignalRouter
             if ($router?->isPageAnswerCurrent($data->acceptKey) === false) {
                 return PageResendOutcome::Unserved;
             }
-            if (!$reportFailure && !$reportRefusal && !($reportMove && $e instanceof PageMovedException)) {
-                return PageResendOutcome::Refused;
-            }
             if ($e instanceof PageMovedException) {
+                if (!$reportFailure && !$reportRefusal && !$reportMove) {
+                    return PageResendOutcome::Refused;
+                }
                 // Not a refusal: the browser follows the frame to the new address, and its
                 // next page_subscribe goes through the whole verdict there. The registration
                 // stays until then, and no page debt is set.
@@ -760,6 +762,11 @@ class PageSignalRouter
                 }
 
                 return $reportMove ? PageResendOutcome::Moved : PageResendOutcome::Refused;
+            }
+            $reportOpeningRefusal = in_array($e->httpCode, [HttpConstants::HTTP_FORBIDDEN, HttpConstants::HTTP_NOT_FOUND], true)
+                && $router?->pageFanOutAnswer($data->acceptKey)?->subscription?->owesOpeningRefusal($data->acceptKey) === true;
+            if (!$reportFailure && !$reportRefusal && !$reportOpeningRefusal) {
+                return PageResendOutcome::Refused;
             }
             // The subscription registration is intentionally KEPT alive, not torn down.
             // What stays alive is that registration, not what the page held for the
@@ -816,10 +823,8 @@ class PageSignalRouter
 
             return PageResendOutcome::Failed;
         } finally {
-            // The report does not outlive the frame it arrived in, whatever the verdict was:
-            // an answer takes it above, and a refusal drops it here. Left standing, it would
-            // still be there when this page is re-sent to the same connection later, and the
-            // window it names may by then be one the tab has moved on from.
+            // Clear this assembly's report on every verdict. An unfinished opening keeps its own
+            // descriptors separately until a current outcome leaves the worker.
             if ($router?->isPageAnswerCurrent($data->acceptKey) !== false) {
                 $router?->takeReportedTableWindows($data->acceptKey);
             }
@@ -3151,6 +3156,7 @@ class PageSignalRouter
                     httpCode: $httpCode,
                     errorCode: $errorCode,
                     transitionMessage: $transitionMessage,
+                    translationRevision: TabTranslationDecision::capture($acceptKey)?->revision,
                 ),
                 targetAcceptKey: $acceptKey,
             ),
@@ -3229,6 +3235,7 @@ class PageSignalRouter
                     params: $params,
                     targetPage: $targetPage,
                     targetParams: $targetParams,
+                    translationRevision: TabTranslationDecision::capture($acceptKey)?->revision,
                 ),
                 targetAcceptKey: $acceptKey,
             ),

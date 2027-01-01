@@ -36,7 +36,21 @@ import { subscribeSignal } from '../../src/state/signal.js'
 import { type TableRow } from '../../src/state/TableRowsStore.js'
 import { TableViewportController } from '../../src/table/TableViewportController.js'
 import { type TableGeometryCaptureRequest } from '../../src/table/tableViewportGeometry.js'
-import { readWireContract } from '../wireContract/wireContract.js'
+import {
+  readWireContract,
+  type WireContractCase,
+} from '../wireContract/wireContract.js'
+
+function pageOutcome(sample: WireContractCase, type: string) {
+  const parsed = parseSignal(sample.text, PAGE_SIGNAL_SCHEMAS)
+  if (!parsed.ok || parsed.signal.kind !== 'project') {
+    throw new Error('Expected a page signal')
+  }
+  expect(parsed.signal.type).toBe(type)
+  expect(parsed.signal.data).toEqual(sample.frame['data'])
+
+  return parsed.signal.data
+}
 
 /**
  * A connection double recording sent frames and replaying project signals. It
@@ -260,48 +274,79 @@ describe('bindPageScope', () => {
   })
 
   it('reads the page moved frame of its wire contract sample', async () => {
+    const move = {
+      page: 'moved_test_page',
+      params: { slug: 'morning-meadow' },
+      targetPage: 'moved_test_page',
+      targetParams: { slug: 'summer-meadow' },
+    }
     await readWireContract('frame/page_moved.json').prove({
-      'previous-address': (contractCase) => {
-        const parsed = parseSignal(contractCase.text, PAGE_SIGNAL_SCHEMAS)
-
-        expect(parsed).toMatchObject({
-          ok: true,
-          signal: {
-            kind: 'project',
-            type: SIGNAL_TYPE_PAGE_MOVED,
-            data: {
-              page: 'moved_test_page',
-              params: { slug: 'morning-meadow' },
-              targetPage: 'moved_test_page',
-              targetParams: { slug: 'summer-meadow' },
-            },
-          },
+      'previous-address': (sample) => {
+        expect(pageOutcome(sample, SIGNAL_TYPE_PAGE_MOVED)).toEqual(move)
+      },
+      'translation-refresh': (sample) => {
+        expect(pageOutcome(sample, SIGNAL_TYPE_PAGE_MOVED)).toEqual({
+          ...move,
+          translationRevision: 2,
+          translationOpening: 2,
         })
       },
     })
   })
 
   it('reads the page subscription error frame of its wire contract sample', async () => {
+    const refusal = {
+      page: 'hilos_settings',
+      httpCode: 401,
+      errorCode: 'unauthorized',
+      title: 'Unauthorized',
+      message: 'Authentication is required.',
+    }
     await readWireContract('frame/subscription_page_error.json').prove({
-      'authentication-required': (contractCase) => {
-        const parsed = parseSignal(contractCase.text, PAGE_SIGNAL_SCHEMAS)
-
-        expect(parsed).toMatchObject({
-          ok: true,
-          signal: {
-            kind: 'project',
-            type: SIGNAL_TYPE_PAGE_SUBSCRIPTION_ERROR,
-            data: {
-              page: 'hilos_settings',
-              httpCode: 401,
-              errorCode: 'unauthorized',
-              title: 'Unauthorized',
-              message: 'Authentication is required.',
-            },
-          },
-        })
+      'authentication-required': (sample) => {
+        expect(
+          pageOutcome(sample, SIGNAL_TYPE_PAGE_SUBSCRIPTION_ERROR),
+        ).toEqual(refusal)
+      },
+      'translation-refresh': (sample) => {
+        expect(
+          pageOutcome(sample, SIGNAL_TYPE_PAGE_SUBSCRIPTION_ERROR),
+        ).toEqual({ ...refusal, translationRevision: 2, translationOpening: 2 })
       },
     })
+  })
+
+  it('distinguishes successive openings of the same numbered page outcome', () => {
+    for (const [type, data] of [
+      [SIGNAL_TYPE_PAGE_RESPONSE, { page: 'product' }],
+      [
+        SIGNAL_TYPE_PAGE_MOVED,
+        { page: 'product', params: {}, targetPage: 'shop', targetParams: {} },
+      ],
+      [
+        SIGNAL_TYPE_PAGE_SUBSCRIPTION_ERROR,
+        {
+          page: 'product',
+          httpCode: 401,
+          errorCode: 'unauthorized',
+          title: 'Unauthorized',
+          message: 'Authentication is required.',
+        },
+      ],
+    ] as const) {
+      const schema = PAGE_SIGNAL_SCHEMAS[type]
+      const answer = { ...data, translationRevision: 2 }
+      for (const translationOpening of [1, 2]) {
+        const frame = { ...answer, translationOpening }
+        expect(schema.parse(frame)).toEqual(frame)
+      }
+      for (const value of [0, 1.5, Number.MAX_SAFE_INTEGER + 1, null]) {
+        for (const key of ['translationOpening', 'translationRevision']) {
+          const frame = { ...answer, translationOpening: 1, [key]: value }
+          expect(schema.safeParse(frame).success).toBe(false)
+        }
+      }
+    }
   })
 
   it('keys a page_moved schema that refuses a frame without its target params', () => {

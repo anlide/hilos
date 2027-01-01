@@ -52,6 +52,9 @@ abstract class AbstractGroup
     /** Agent instance that owns this group handler. */
     protected PageAgentInterface $agent;
 
+    /** Decision read during content assembly, retained even if the read fails. */
+    protected ?int $translationRevision = null;
+
     /**
      * Full group name this instance was resolved for, once a join has reached it.
      *
@@ -87,7 +90,7 @@ abstract class AbstractGroup
      * @param array<string, string> $params Subscription params carried by the join frame
      * @param int $generation Confirmed connection generation at admission
      * @param Closure(): bool $current Whether the original worker and connection still own the attempt
-     * @param Closure(?ConnectionOrderResult, ?string, ?GroupResponseSignalData, ?Throwable): void $complete End of this join
+     * @param Closure(?ConnectionOrderResult, ?string, ?GroupResponseSignalData, ?Throwable, ?int): void $complete End of this join
      * @param ?string $groupJoinAttemptId Original browser attempt on the socket master
      * @throws InvalidArgumentException When the order signal cannot be named
      * @throws PeerTransportException When the admitted group cannot be addressed
@@ -106,12 +109,13 @@ abstract class AbstractGroup
                 $response = $failure = null;
                 if ($result === ConnectionOrderResult::Applied && $groupOperationId !== null) {
                     try {
-                        $response = new GroupResponseSignalData($group, $this->buildGroupPayload($params));
+                        $payload = $this->buildGroupPayload($params);
+                        $response = new GroupResponseSignalData($group, $payload, $this->translationRevision);
                     } catch (Throwable $failure) {
                         // The dispatcher sends the group's normal refusal even if its content fails after admission.
                     }
                 }
-                $complete($result, $groupOperationId, $response, $failure);
+                $complete($result, $groupOperationId, $response, $failure, $this->translationRevision);
             },
             $current,
         );

@@ -10,7 +10,9 @@ use Hilos\Constants\SignalPayloadConstants;
 use Hilos\Constants\SignalTypeConstants;
 use Hilos\Core\Daemon\PageRerouteRefusalSource;
 use Hilos\Core\Exception\InvalidFormatException;
+use Hilos\Core\Page\DTO\PageResponseSignalData;
 use Hilos\Core\Router\PageSubscription;
+use Hilos\I18n\Translation\TabTranslationDecision;
 use Hilos\Socket\WebSocket\DTO\PageSubscriptionProof;
 use JsonException;
 use stdClass;
@@ -18,8 +20,12 @@ use stdClass;
 /** Immutable application text prepared once per broadcast and shared by recipient queues. */
 final class DeliveryFrame
 {
+    /** Page refusal recognized by the socket and its coalescer. */
+    public const string PAGE_FRAME_ERROR = 'subscription_page_error';
+
     public const string outcome = 'outcome';
     public const string time = 'time';
+    public const string translationOpening = 'translationOpening';
 
     private const int JSON_FLAGS = JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_PRESERVE_ZERO_FRACTION | JSON_THROW_ON_ERROR;
 
@@ -35,6 +41,8 @@ final class DeliveryFrame
      * @param ?Closure(): ?PageSubscription $nodeRecovery NODE registration while its original recovery scope still holds
      * @param bool $nodeUpdateRecovery Whether the guard also requires the exact lost NODE update
      * @param ?Closure(): bool $groupAuthority Original group membership to check at the socket
+     * @param ?TranslationDelivery $translation Original language decision checked before starting this frame
+     * @param ?TranslationDelivery $retainedHandshake Authority for a decision rescued from a canceled page packet
      */
     private function __construct(
         public readonly string $json,
@@ -48,6 +56,8 @@ final class DeliveryFrame
         public readonly ?Closure $nodeRecovery = null,
         public readonly bool $nodeUpdateRecovery = false,
         public readonly ?Closure $groupAuthority = null,
+        public readonly ?TranslationDelivery $translation = null,
+        public readonly ?TranslationDelivery $retainedHandshake = null,
     ) {
     }
 
@@ -117,7 +127,79 @@ final class DeliveryFrame
      */
     public function withPageScope(string $scope, ?PageRerouteRefusalSource $reroute = null): self
     {
+        // A numbered answer already carries the opening that produced it. A later scope cannot replace it.
+        if ($this->numberedPage() !== null && $scope !== $this->pageDeliveryId) {
+            return $this;
+        }
+
         return new self($this->json, $this->envelope, $this->subscriptionResponse, $this->urgent, $scope, reroute: $reroute);
+    }
+
+    /** @return ?string Original page of a numbered whole answer, refusal or move */
+    public function numberedPage(): ?string
+    {
+        if (!in_array($this->getType(), [
+            SignalTypeConstants::PAGE_RESPONSE, self::PAGE_FRAME_ERROR, SignalConstants::PAGE_MOVED,
+        ], true)) {
+            return null;
+        }
+        $data = $this->envelope->{SignalPayloadConstants::FIELD_DATA};
+        if (!$data instanceof stdClass || !isset($data->{PageResponseSignalData::translationRevision})) {
+            return null;
+        }
+
+        $page = $data->{PageResponseSignalData::page} ?? null;
+
+        return is_string($page) ? $page : null;
+    }
+
+    /**
+     * @param int $opening Browser subscribe ordinal of the admitted socket opening
+     * @return self Addressed copy retaining the transport conditions and the shape of nested JSON
+     * @throws InvalidFormatException When the ordinal or resulting envelope cannot travel on the wire
+     */
+    public function withTranslationOpening(int $opening): self
+    {
+        if (!TabTranslationDecision::isSafeNumber($opening) || $this->numberedPage() === null) {
+            throw new InvalidFormatException('Expected a numbered page answer and a positive safe opening');
+        }
+        $envelope = clone $this->envelope;
+        $data = clone $envelope->{SignalPayloadConstants::FIELD_DATA};
+        $data->{self::translationOpening} = $opening;
+        $envelope->{SignalPayloadConstants::FIELD_DATA} = $data;
+        try {
+            $json = json_encode($envelope, self::JSON_FLAGS);
+        } catch (JsonException $exception) {
+            throw new InvalidFormatException('Numbered page answer cannot be encoded', previous: $exception);
+        }
+
+        return new self(
+            $json, $envelope, $this->subscriptionResponse, $this->urgent, $this->pageDeliveryId,
+            $this->recovery, $this->reroute, $this->subscriptionIndependentRefusal, $this->nodeRecovery,
+            $this->nodeUpdateRecovery, $this->groupAuthority, $this->translation,
+        );
+    }
+
+    /**
+     * @param TranslationDelivery $translation Decision tied to this physical recipient
+     * @return self Addressed copy retaining the original scope and group authority
+     */
+    public function withTranslation(TranslationDelivery $translation): self
+    {
+        return new self(
+            $this->json, $this->envelope, $this->subscriptionResponse, $this->urgent, $this->pageDeliveryId,
+            $this->recovery, $this->reroute, $this->subscriptionIndependentRefusal, $this->nodeRecovery,
+            $this->nodeUpdateRecovery, $this->groupAuthority, $translation,
+        );
+    }
+
+    /**
+     * @param TranslationDelivery $decision Original socket decision to recheck if a page cancellation would discard the handshake
+     * @return self Unchanged session reply with authority to survive the page hold
+     */
+    public function withRetainedHandshake(TranslationDelivery $decision): self
+    {
+        return new self($this->json, $this->envelope, false, $this->urgent, null, retainedHandshake: $decision);
     }
 
     /**
@@ -181,7 +263,7 @@ final class DeliveryFrame
             }
         }
 
-        return $this->subscriptionResponse || $this->groupAuthority !== null;
+        return $this->subscriptionResponse || $this->groupAuthority !== null || $this->numberedPage() !== null;
     }
 
     /** @return bool Whether this response starts a fresh immediate window */

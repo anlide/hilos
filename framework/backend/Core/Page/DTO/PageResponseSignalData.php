@@ -5,14 +5,16 @@ declare(strict_types=1);
 namespace Hilos\Core\Page\DTO;
 
 use Hilos\BaseDTO;
+use Hilos\Core\Exception\InvalidArgumentException;
 use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\Core\Router\SignalDataInterface;
+use Hilos\I18n\Translation\TabTranslationDecision;
 use Hilos\Socket\WebSocket\DTO\PageSubscriptionProof;
 
 /**
  * PageResponseSignalData - Server-to-client page subscription response.
  *
- * Carries the `{page, payload?, pageSubscriptionProof?}` envelope for a subscribing connection: the
+ * Carries the `{page, payload?, pageSubscriptionProof?, translationRevision?}` envelope for a subscribing connection: the
  * page key lets the frontend drop a late signal for a page it has already left,
  * and the payload is the page scope the frontend normalizer ingests, split by
  * section ({@see PagePayload}). A subscription is answered by one of these
@@ -24,6 +26,7 @@ final class PageResponseSignalData extends BaseDTO implements SignalDataInterfac
 {
     public const string page = 'page';
     public const string payload = 'payload';
+    public const string translationRevision = 'translationRevision';
 
     /**
      * Creates a page response signal payload.
@@ -31,12 +34,18 @@ final class PageResponseSignalData extends BaseDTO implements SignalDataInterfac
      * @param string $pageKey Subscribed page key echoed on the signal
      * @param PagePayload $payload Page scope payload (entities and plain data)
      * @param ?string $pageSubscriptionProof Proof of the subscription that produced the accompanying snapshot
+     * @param ?int $translationRevision Decision accepted for this connection, absent on unnumbered answers
+     * @throws InvalidArgumentException When the revision is outside the browser integer range
      */
     public function __construct(
         public readonly string $pageKey,
         public readonly PagePayload $payload,
         public readonly ?string $pageSubscriptionProof = null,
+        public readonly ?int $translationRevision = null,
     ) {
+        if ($translationRevision !== null && !TabTranslationDecision::isSafeNumber($translationRevision)) {
+            throw new InvalidArgumentException('Translation revision must be a positive safe integer');
+        }
     }
 
     /**
@@ -59,6 +68,9 @@ final class PageResponseSignalData extends BaseDTO implements SignalDataInterfac
         }
         if ($this->pageSubscriptionProof !== null) {
             $wire[PageSubscriptionProof::pageSubscriptionProof] = $this->pageSubscriptionProof;
+        }
+        if ($this->translationRevision !== null) {
+            $wire[self::translationRevision] = $this->translationRevision;
         }
 
         return $wire;
@@ -86,6 +98,11 @@ final class PageResponseSignalData extends BaseDTO implements SignalDataInterfac
      */
     public static function fromArray(array $data): static
     {
+        $revision = array_key_exists(self::translationRevision, $data) ? self::requireInt($data, self::translationRevision) : null;
+        if ($revision !== null && !TabTranslationDecision::isSafeNumber($revision)) {
+            throw new InvalidFormatException('Translation revision must be a positive safe integer');
+        }
+
         $payload = self::optionalArray($data, self::payload) ?? [];
 
         return new static(
@@ -99,6 +116,7 @@ final class PageResponseSignalData extends BaseDTO implements SignalDataInterfac
                 refusedWindows: self::optionalArray($payload, PagePayload::refusedWindows) ?? [],
             ),
             pageSubscriptionProof: self::optionalString($data, PageSubscriptionProof::pageSubscriptionProof),
+            translationRevision: $revision,
         );
     }
 }

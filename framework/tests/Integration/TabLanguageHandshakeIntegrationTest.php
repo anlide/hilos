@@ -21,11 +21,14 @@ use Hilos\Constants\SignalConstants;
 use Hilos\Constants\SignalTypeConstants;
 use Hilos\Copyright\PageCopyright;
 use Hilos\Core\Agent\AbstractAgent;
+use Hilos\Core\Agent\AgentInterface;
+use Hilos\Core\Agent\AgentManager;
 use Hilos\Core\Agent\Config\AgentRegistryKey;
 use Hilos\Core\Agent\Exception\AgentUnknownSignalException;
 use Hilos\Core\Agent\Exception\InvalidAgentSignalPayloadException;
 use Hilos\Core\Browser\Context\BrowserContext;
 use Hilos\Core\Catalog\CatalogProviderInterface;
+use Hilos\Core\Daemon\WorkerManager;
 use Hilos\Core\Execution\ExecutionContext;
 use Hilos\Core\Execution\ExecutionFrame;
 use Hilos\Core\Feature\HilosFeature;
@@ -34,12 +37,16 @@ use Hilos\Core\Page\AbstractHilosPage;
 use Hilos\Core\Page\AbstractPage;
 use Hilos\Core\Page\DTO\PagePayload;
 use Hilos\Core\Page\DTO\PageResponseSignalData;
+use Hilos\Core\Page\ActionRouteConfig;
+use Hilos\Core\Page\HilosPageFactory;
 use Hilos\Core\Page\PageRouteParams;
+use Hilos\Core\Page\PageSignalRouter;
 use Hilos\Core\Router\AgentSignalData;
 use Hilos\Core\Router\DTO\SignalDTO;
 use Hilos\Core\Router\Destination\AgentDestination;
 use Hilos\Core\Router\SignalRouter;
 use Hilos\Core\Router\SignalSource;
+use Hilos\Core\Router\TableViewportSubscription;
 use Hilos\Core\Router\WebSocketSignalData;
 use Hilos\Core\Source\Interest\SourceConsumer;
 use Hilos\Core\Source\Interest\SourceInterestRegistry;
@@ -76,6 +83,7 @@ use Hilos\I18n\Translation\TranslationKey;
 use Hilos\I18n\Weekday;
 use Hilos\Pages\AbstractHilosAboutPage;
 use Hilos\Pages\AbstractHilosDashboardPage;
+use Hilos\Runtime\DTO\RtStalenessSignalData;
 use Hilos\Runtime\Ordinary\RtOrdinaryAdmission;
 use Hilos\Runtime\Ordinary\RtOrdinaryQueue;
 use Hilos\Runtime\Row\RtRowArena;
@@ -92,17 +100,22 @@ use Hilos\Runtime\View\Context\RtContext;
 use Hilos\Runtime\View\Item\HilosSessionConnection;
 use Hilos\Socket\Command\DTO\CommandReplyDTO;
 use Hilos\Socket\Command\DTO\CommandRequestDTO;
+use Hilos\Socket\WebSocket\DTO\DeliveryCompleteSignalData;
 use Hilos\Socket\WebSocket\DTO\HandshakeResponseSignalData;
 use Hilos\Socket\WebSocket\DTO\PageSubscriptionProof;
 use Hilos\Socket\WebSocket\DTO\WebSocketHandshakeSignalDTO;
 use Hilos\Socket\WebSocket\DTO\WebSocketPageSubscribeSignalDTO;
 use Hilos\Socket\WebSocket\DTO\WebSocketPageUnsubscribeSignalDTO;
+use Hilos\Socket\WebSocket\DTO\WebSocketPageUpdateSubscriptionSignalDTO;
+use Hilos\Socket\Worker\DTO\DaemonAgentMessageDTO;
 use Hilos\Tests\Fixtures\WireContract;
 use Hilos\Tests\Fixtures\WireContractCase;
 use Hilos\Tests\Fixtures\WireContractServer;
+use Hilos\Tests\Unit\PageTranslationSocket;
 use Hilos\TruthSource\RtTruthSourceRegistry;
 use Hilos\Utils\Logger;
 use LogicException;
+use PHPUnit\Framework\Assert;
 use PHPUnit\Framework\Attributes\DataProvider;
 use ReflectionProperty;
 
@@ -201,6 +214,7 @@ final class TabLanguageHandshakeIntegrationTest extends HilosSessionIntegrationT
             $tabLanguage = self::tabLanguageOf($frame);
             self::assertSame($expected, $tabLanguage);
             self::assertSame($rtl, $tabLanguage[TabLanguage::rtl]);
+            self::assertSame(1, $frame->data->translationRevision);
             self::assertSame([
                 LocaleFormats::date, LocaleFormats::time, LocaleFormats::number, LocaleFormats::phone,
                 LocaleFormats::address, LocaleFormats::measurement, LocaleFormats::collation, LocaleFormats::firstWeekday,
@@ -208,8 +222,12 @@ final class TabLanguageHandshakeIntegrationTest extends HilosSessionIntegrationT
             self::assertSame(Weekday::MONDAY->value, $tabLanguage[TabLanguage::formats][LocaleFormats::firstWeekday]);
         }
         foreach ([self::TAB_GUEST, self::TAB_PERSON] as $acceptKey) {
-            self::assertSame($language->id, Hilos::$rt->tabLanguageConnections[$acceptKey]->languageId);
-            self::assertSame($locale->id, Hilos::$rt->tabLanguageConnections[$acceptKey]->localeId);
+            $row = Hilos::$rt->tabLanguageConnections[$acceptKey];
+            self::assertSame($language->id, $row->languageId);
+            self::assertSame($locale->id, $row->localeId);
+            self::assertSame(1, $row->translationRevision);
+            self::assertSame(0, $row->translationGeneration);
+            self::assertNull($row->translationVariantId);
         }
     }
 
@@ -228,6 +246,7 @@ final class TabLanguageHandshakeIntegrationTest extends HilosSessionIntegrationT
         self::assertSame([], $this->languageWrites($repeat));
         $handshakes = $this->handshakeFrames($repeat);
         self::assertCount(1, $handshakes);
+        self::assertSame(1, $handshakes[0]->data->translationRevision);
         self::assertSame($language->id, self::tabLanguageOf($handshakes[0])[TabLanguage::languageId]);
         self::assertSame($locale->id, Hilos::$rt->tabLanguageConnections[self::TAB_PERSON]->localeId);
     }
@@ -290,6 +309,8 @@ final class TabLanguageHandshakeIntegrationTest extends HilosSessionIntegrationT
         $writes = $this->languageWrites($frames);
         self::assertCount(1, $writes);
         self::assertSame('ru-UA,ru,en', $writes[0]->row[StateSessionConnection::browserLanguages]);
+        self::assertSame(1, $writes[0]->row[StateSessionConnection::translationRevision]);
+        self::assertSame(0, $writes[0]->row[StateSessionConnection::translationGeneration]);
     }
 
     /**
@@ -510,6 +531,7 @@ final class TabLanguageHandshakeIntegrationTest extends HilosSessionIntegrationT
                     ],
                 ],
             ],
+            PageResponseSignalData::translationRevision => 1,
         ], $byRecipient[self::TAB_PERSON][0]);
 
         self::assertSame([
@@ -545,6 +567,7 @@ final class TabLanguageHandshakeIntegrationTest extends HilosSessionIntegrationT
                     ],
                 ],
             ],
+            PageResponseSignalData::translationRevision => 1,
         ], $byRecipient[self::TAB_PERSON_SECOND][0]);
 
         foreach ($byRecipient as $responses) {
@@ -755,6 +778,7 @@ final class TabLanguageHandshakeIntegrationTest extends HilosSessionIntegrationT
             PageCatalogConstants::WIRE_PAGE_CHILDREN => [],
         ], $undeclaredData);
         self::assertArrayNotHasKey(PageTranslations::WIRE_KEY, $undeclaredData);
+        self::assertSame(1, Hilos::$sr->pageSubscription(self::TAB_PERSON)->translationRevision);
 
         $navigationOnlyPage = new TabLanguageHandshakeTestReportsPage($this->host);
         $declaredNavigationOnly = Hilos::translationCatalog()?->page($navigationOnlyPage::PAGE);
@@ -789,6 +813,7 @@ final class TabLanguageHandshakeIntegrationTest extends HilosSessionIntegrationT
             $withoutI18nData = $this->pageData($usersPage, $acceptKey, viewer: false);
             self::assertSame($expectedWithoutI18n, $withoutI18nData);
             self::assertArrayNotHasKey(PageTranslations::WIRE_KEY, $withoutI18nData);
+            self::assertNull(Hilos::$sr->pageSubscription($acceptKey)->translationRevision);
         }
     }
 
@@ -797,7 +822,8 @@ final class TabLanguageHandshakeIntegrationTest extends HilosSessionIntegrationT
         $this->seedLanguage('es', 'Español', false);
         [$russian, $russianLocale] = $this->seedLanguage('ru', 'Русский', false);
         $this->handshake(self::TAB_GUEST, self::TOKEN_GUEST, 'ru');
-        $this->assertHandshakeLanguagePairs($this->carryFrames(), [self::TAB_GUEST => [$russian->id, $russianLocale->id]]);
+        $initial = $this->carryFrames();
+        $this->assertHandshakeLanguagePairs($initial, [self::TAB_GUEST => [$russian->id, $russianLocale->id]]);
 
         $aboutPage = new TabLanguageHandshakeTestAboutPage($this->host);
         self::assertNull(PageCatalogResolver::identity($aboutPage::PAGE));
@@ -821,74 +847,59 @@ final class TabLanguageHandshakeIntegrationTest extends HilosSessionIntegrationT
             ],
         ];
 
-        WireContract::read('page/hilos_about.json')->prove([
-            'translated' => function (WireContractCase $case) use ($aboutPage, $expectedTranslations): void {
-                Hilos::$sr->subscribeToPage(
-                    $aboutPage::PAGE,
-                    new WebSocketPageSubscribeSignalDTO(self::TAB_GUEST, $aboutPage::PAGE, []),
-                );
-                ExecutionContext::run(
-                    new ExecutionFrame(agentId: $this->host->getId()),
-                    static fn () => $aboutPage->onSubscribe(self::TAB_GUEST, new PageRouteParams([])),
-                );
+        $socket = PageTranslationSocket::createSocketless();
+        $socket->connectTab(self::TAB_GUEST);
+        $previousBrowser = Hilos::$browser;
+        $worker = new TabLanguagePageWorker($this->host);
+        try {
+            TabLanguageHandshakeTestHilos::initBrowser(new class extends BrowserContext {});
+            Hilos::$browser->bindPageResender($worker);
+            WireContract::read('page/hilos_about.json')->prove([
+                'translated' => function (WireContractCase $case) use ($socket, $worker, $expectedTranslations, $initial): void {
+                    $request = $socket->subscribe(HilosPageConstants::HILOS_ABOUT);
+                    $worker->open($request);
+                    $subscription = Hilos::$sr->pageSubscription(self::TAB_GUEST);
+                    self::assertNotNull($subscription);
+                    self::assertSame($request->data->deliveryId, $subscription->openingToken());
+                    self::assertNull($subscription->translationRevision);
+                    $writes = $this->languageWrites($initial);
+                    self::assertCount(1, $writes);
+                    $worker->record($writes[0]);
+                    self::assertSame([], Hilos::$browser->flushToSignalRouter());
 
-                $queued = WireContractServer::pageResponse(self::TAB_GUEST, $aboutPage::PAGE);
-                $restored = SignalDTO::fromArray($queued->toArray());
-                self::assertInstanceOf(WebSocketSignalData::class, $restored->data);
-                self::assertSame(self::TAB_GUEST, $restored->data->targetAcceptKey);
-                self::assertInstanceOf(PageResponseSignalData::class, $restored->data->data);
-                $answer = $restored->data->data;
-                self::assertSame(HilosPageConstants::HILOS_ABOUT, $answer->pageKey);
-                self::assertNull($answer->pageSubscriptionProof);
-                self::assertSame([
-                    PagePayload::data => [
-                        PageCopyright::WIRE_KEY => null,
-                        PageTranslations::WIRE_KEY => $expectedTranslations,
-                    ],
-                ], $answer->payload->toArray());
+                    $answer = $this->takePageAnswer(1, $expectedTranslations);
+                    self::assertSame(1, $subscription->translationRevision);
+                    $completion = PageTranslationSocket::take(SignalTypeConstants::WS_USER, SignalConstants::DELIVERY_COMPLETE);
+                    self::assertInstanceOf(WebSocketSignalData::class, $completion->data);
+                    self::assertSame(self::TAB_GUEST, $completion->data->targetAcceptKey);
+                    self::assertInstanceOf(DeliveryCompleteSignalData::class, $completion->data->data);
+                    self::assertSame($request->data->deliveryId, $completion->data->data->deliveryId);
+                    self::assertNull(Hilos::$sr->getNextQueuedSignal());
+                    $case->assertSent($socket->deliver($answer, HilosPageConstants::HILOS_ABOUT));
+                },
+                'cleared' => function (WireContractCase $case) use ($socket, $worker): void {
+                    $subscription = Hilos::$sr->pageSubscription(self::TAB_GUEST);
+                    self::assertSame(HilosPageConstants::HILOS_ABOUT, $subscription?->page);
+                    $write = $this->acceptPageLanguage(null, null, 2);
+                    self::assertNull(TabTranslations::forConnection(self::TAB_GUEST));
+                    $worker->record($write);
+                    self::assertSame([], Hilos::$browser->flushToSignalRouter());
+                    self::assertSame(1, $subscription->translationRevision);
 
-                $case->assertSent(WireContractServer::frame($restored));
-            },
-            'cleared' => function (WireContractCase $case) use ($aboutPage, $russian, $russianLocale): void {
-                self::assertSame(HilosPageConstants::HILOS_ABOUT, Hilos::$sr->pageSubscription(self::TAB_GUEST)?->page);
-                $inputs = TabLadderInputs::fromRow(Hilos::$rt->tabLanguageConnections[self::TAB_GUEST]);
-                $missingLanguageId = $russian->id + 1;
-                self::assertFalse(isset(Hilos::$db->languages[$missingLanguageId]));
-                ExecutionContext::run(
-                    new ExecutionFrame(agentId: $this->host->getId()),
-                    static fn () => Hilos::$rt->tabLanguageConnections->actions->setTabLanguage(
-                        self::TAB_GUEST,
-                        $inputs,
-                        $missingLanguageId,
-                        $russianLocale->id,
-                    ),
-                );
-                $this->carryFrames();
-                self::assertNull(TabTranslations::forConnection(self::TAB_GUEST));
+                    $answer = $this->takePageAnswer(2, null);
+                    self::assertSame($subscription, Hilos::$sr->pageSubscription(self::TAB_GUEST));
+                    self::assertSame(2, $subscription->translationRevision);
+                    $case->assertSent($socket->deliver($answer, HilosPageConstants::HILOS_ABOUT));
 
-                ExecutionContext::run(
-                    new ExecutionFrame(agentId: $this->host->getId()),
-                    static fn () => $aboutPage->onSubscribe(self::TAB_GUEST, new PageRouteParams([])),
-                );
-
-                $queued = WireContractServer::pageResponse(self::TAB_GUEST, $aboutPage::PAGE);
-                $restored = SignalDTO::fromArray($queued->toArray());
-                self::assertInstanceOf(WebSocketSignalData::class, $restored->data);
-                self::assertSame(self::TAB_GUEST, $restored->data->targetAcceptKey);
-                self::assertInstanceOf(PageResponseSignalData::class, $restored->data->data);
-                $answer = $restored->data->data;
-                self::assertSame(HilosPageConstants::HILOS_ABOUT, $answer->pageKey);
-                self::assertNull($answer->pageSubscriptionProof);
-                self::assertSame([
-                    PagePayload::data => [
-                        PageCopyright::WIRE_KEY => null,
-                        PageTranslations::WIRE_KEY => null,
-                    ],
-                ], $answer->payload->toArray());
-
-                $case->assertSent(WireContractServer::frame($restored));
-            },
-        ]);
+                    $worker->record($write);
+                    self::assertSame([], Hilos::$browser->flushToSignalRouter());
+                    self::assertNull(Hilos::$sr->getNextQueuedSignal());
+                },
+            ]);
+        } finally {
+            SourceInterestRegistry::releaseConsumer(SourceConsumer::page(self::TAB_GUEST));
+            Hilos::$browser = $previousBrowser;
+        }
 
         $this->handshake(self::TAB_PERSON, self::TOKEN_PERSON, 'ru');
         $this->assertHandshakeLanguagePairs($this->carryFrames(), [self::TAB_PERSON => [$russian->id, $russianLocale->id]]);
@@ -921,7 +932,167 @@ final class TabLanguageHandshakeIntegrationTest extends HilosSessionIntegrationT
                 ],
             ],
             PageSubscriptionProof::pageSubscriptionProof => $proof,
+            PageResponseSignalData::translationRevision => 1,
         ], $proofAnswer->toArray());
+    }
+
+    public function testFirstAnswerRebuildsIfTheDecisionChangesDuringProjection(): void
+    {
+        $this->seedLanguage('es', 'Español', false);
+        $this->seedLanguage('ru', 'Русский', false);
+        $this->handshake(self::TAB_GUEST, self::TOKEN_GUEST, 'ru');
+        $this->carryFrames();
+        $socket = PageTranslationSocket::createSocketless();
+        $socket->connectTab(self::TAB_GUEST);
+        $worker = new TabLanguagePageWorker($this->host);
+        $previousBrowser = Hilos::$browser;
+        $browser = $this->getMockBuilder(BrowserContext::class)->onlyMethods(['isAdminViewModeViewer'])->getMock();
+        $builds = 0;
+        $browser->method('isAdminViewModeViewer')->willReturnCallback(static function () use (&$builds): bool {
+            if (++$builds === 1) {
+                $tabs = Hilos::$rt->tabLanguageConnections;
+                $inputs = TabLadderInputs::fromRow($tabs[self::TAB_GUEST]);
+                self::assertSame(2, $tabs->actions->setTabLanguage(self::TAB_GUEST, $inputs, null, null));
+            }
+
+            return false;
+        });
+        try {
+            TabLanguageHandshakeTestHilos::initBrowser($browser);
+            $browser->bindPageResender($worker);
+            $request = $socket->subscribe(HilosPageConstants::HILOS_ABOUT);
+            $worker->open($request);
+            $queued = Hilos::$sr->getNextQueuedSignal();
+            self::assertInstanceOf(SignalDTO::class, $queued);
+            $change = SignalDTO::fromArray($queued->toArray());
+            self::assertSame(SignalConstants::RT_SYNC_UPDATED, $change->signalType->getType());
+            self::assertInstanceOf(RtSyncUpdatedSignalData::class, $change->data);
+            self::assertSame(2, $change->data->row[StateSessionConnection::translationRevision]);
+            $answer = $this->takePageAnswer(2, null);
+            PageTranslationSocket::take(SignalTypeConstants::WS_USER, SignalConstants::DELIVERY_COMPLETE);
+            self::assertSame(2, $builds);
+            $frame = json_decode($socket->deliver($answer, HilosPageConstants::HILOS_ABOUT), flags: JSON_THROW_ON_ERROR);
+            self::assertSame(1, $frame->data->translationOpening);
+            self::assertSame(2, $frame->data->translationRevision);
+            $worker->record($change->data);
+            self::assertSame([], $browser->flushToSignalRouter());
+            self::assertNull(Hilos::$sr->getNextQueuedSignal());
+        } finally {
+            SourceInterestRegistry::releaseConsumer(SourceConsumer::page(self::TAB_GUEST));
+            Hilos::$browser = $previousBrowser;
+        }
+    }
+
+    public function testOnlyTheFinalDecisionRefreshesTheCurrentOpeningAndOnlyItsExitConfirmsIt(): void
+    {
+        [$spanish, $formats] = $this->seedLanguage('es', 'Español', false);
+        [$russian, $locale] = $this->seedLanguage('ru', 'Русский', false);
+        $this->handshake(self::TAB_GUEST, self::TOKEN_GUEST, 'ru');
+        $this->carryFrames();
+        $page = HilosPageConstants::HILOS_ABOUT;
+        $socket = PageTranslationSocket::createSocketless();
+        $socket->connectTab(self::TAB_GUEST);
+        $worker = new TabLanguagePageWorker($this->host);
+        $previousBrowser = Hilos::$browser;
+        try {
+            TabLanguageHandshakeTestHilos::initBrowser(new class extends BrowserContext {});
+            Hilos::$browser->bindPageResender($worker);
+            $request = $socket->subscribe($page);
+            $worker->open($request);
+            $first = PageTranslationSocket::take(SignalTypeConstants::WS_USER, SignalTypeConstants::PAGE_RESPONSE);
+            PageTranslationSocket::take(SignalTypeConstants::WS_USER, SignalConstants::DELIVERY_COMPLETE);
+            $firstFrame = json_decode($socket->deliver($first, $page), flags: JSON_THROW_ON_ERROR);
+            self::assertSame(1, $firstFrame->data->translationOpening);
+            self::assertSame(1, $firstFrame->data->translationRevision);
+
+            $socket->acceptJson(json_encode([
+                'type' => SignalTypeConstants::PAGE_UPDATE_SUBSCRIPTION, 'page' => $page, 'params' => ['tab' => 'history'],
+            ], JSON_THROW_ON_ERROR));
+            $update = PageTranslationSocket::take(SignalTypeConstants::PAGE_UPDATE_SUBSCRIPTION, $page);
+            self::assertInstanceOf(WebSocketPageUpdateSubscriptionSignalDTO::class, $update->data);
+            $worker->dispatch($update);
+            PageTranslationSocket::take(SignalTypeConstants::WS_USER, SignalConstants::DELIVERY_COMPLETE);
+            $socket->completeDelivery($page, $update->data->deliveryId);
+            $subscription = Hilos::$sr->pageSubscription(self::TAB_GUEST);
+            self::assertSame(['tab' => 'history'], $subscription->params);
+            self::assertSame($request->data->deliveryId, $subscription->openingToken());
+            self::assertSame(1, $subscription->translationRevision);
+            $window = new TableViewportSubscription(tableKey: 'history', filter: ['name' => 'Ada'], limit: 10, pageIndex: 2);
+            Hilos::$sr->setTableViewport(self::TAB_GUEST, $window);
+
+            $formatOnly = $this->acceptPageLanguage($russian->id, $formats->id, 1);
+            self::assertSame([StateSessionConnection::localeId => $formats->id], $formatOnly->row);
+            $worker->record($formatOnly);
+            self::assertSame([], Hilos::$browser->flushToSignalRouter());
+            self::assertNull(Hilos::$sr->getNextQueuedSignal());
+
+            $away = $this->acceptPageLanguage($spanish->id, $formats->id, 2);
+            $back = $this->acceptPageLanguage($russian->id, $locale->id, 3);
+            $worker->record(new RtSyncUpdatedSignalData($away->collectionKey, self::TAB_PERSON, $away->row));
+            $worker->record(new RtSyncUpdatedSignalData('other', self::TAB_GUEST, $back->row));
+            self::assertSame([], Hilos::$browser->flushToSignalRouter());
+            self::assertNull(Hilos::$sr->getNextQueuedSignal());
+
+            $worker->record($away);
+            $worker->record($back);
+            self::assertSame([], Hilos::$browser->flushToSignalRouter());
+            $held = Hilos::$sr->takeNextQueuedSignal();
+            self::assertNotNull($held);
+            self::assertTrue(Hilos::$sr->isSignalApplicable($held));
+            self::assertSame(3, $held->data->data->translationRevision);
+            self::assertSame(1, $subscription->translationRevision);
+            self::assertNull(Hilos::$sr->getNextQueuedSignal());
+            Hilos::$sr->rejectPageAnswerExit($held);
+            self::assertFalse(Hilos::$sr->isSignalApplicable($held));
+            self::assertSame(1, $subscription->translationRevision);
+
+            $worker->record($back);
+            self::assertSame([], Hilos::$browser->flushToSignalRouter());
+            $retry = PageTranslationSocket::take(SignalTypeConstants::WS_USER, SignalTypeConstants::PAGE_RESPONSE);
+            $delivered = json_decode($socket->deliver($retry, $page), flags: JSON_THROW_ON_ERROR);
+            self::assertSame(3, $delivered->data->translationRevision);
+            self::assertSame(1, $delivered->data->translationOpening);
+            self::assertEquals($firstFrame->data->payload, $delivered->data->payload);
+            self::assertSame(3, $subscription->translationRevision);
+            self::assertSame($window, Hilos::$sr->getTableViewport(self::TAB_GUEST, 'history'));
+
+            Hilos::$browser->publishPageData($page, self::TAB_GUEST, static fn () => new PagePayload(data: ['note' => 'changed']), []);
+            $delta = PageTranslationSocket::take(SignalTypeConstants::WS_USER, SignalTypeConstants::PAGE_RESPONSE);
+            self::assertSame(['page' => $page, 'payload' => ['data' => ['note' => 'changed']]], $delta->data->data->toArray());
+            self::assertSame(3, $subscription->translationRevision);
+
+            $worker->record($this->acceptPageLanguage(null, null, 4));
+            self::assertSame([], Hilos::$browser->flushToSignalRouter());
+            $superseded = Hilos::$sr->takeNextQueuedSignal();
+            self::assertTrue(Hilos::$sr->isSignalApplicable($superseded));
+            $worker->record($this->acceptPageLanguage($russian->id, $locale->id, 5));
+            Hilos::$sr->decidePageAnswerExit($superseded);
+            self::assertFalse(Hilos::$sr->isSignalApplicable($superseded));
+            self::assertSame(3, $subscription->translationRevision);
+            self::assertSame([], Hilos::$browser->flushToSignalRouter());
+            $latest = PageTranslationSocket::take(SignalTypeConstants::WS_USER, SignalTypeConstants::PAGE_RESPONSE);
+            self::assertSame(5, $latest->data->data->translationRevision);
+            self::assertSame(5, $subscription->translationRevision);
+            self::assertNull(Hilos::$sr->getNextQueuedSignal());
+
+            $worker->record($this->acceptPageLanguage(null, null, 6));
+            self::assertSame([], Hilos::$browser->flushToSignalRouter());
+            $priorMembership = Hilos::$sr->takeNextQueuedSignal();
+            self::assertTrue(Hilos::$sr->isSignalApplicable($priorMembership));
+            ExecutionContext::run(new ExecutionFrame(agentId: $this->host->getId()), static function (): void {
+                Hilos::$rt->tabLanguageConnections[self::TAB_GUEST]->actions->bindUser(null, resetMemberships: true);
+            });
+            Hilos::$sr->decidePageAnswerExit($priorMembership);
+            self::assertFalse(Hilos::$sr->isSignalApplicable($priorMembership));
+            self::assertSame(5, $subscription->translationRevision);
+            $this->carryFrames();
+            $worker->record($back);
+            self::assertSame([], Hilos::$browser->flushToSignalRouter());
+            self::assertNull(Hilos::$sr->getNextQueuedSignal());
+        } finally {
+            SourceInterestRegistry::releaseConsumer(SourceConsumer::page(self::TAB_GUEST));
+            Hilos::$browser = $previousBrowser;
+        }
     }
 
     public function testTranslationsUseTheEnglishVariantOfEachTab(): void
@@ -990,6 +1161,36 @@ final class TabLanguageHandshakeIntegrationTest extends HilosSessionIntegrationT
         self::assertSame([], $this->carryFrames(), 'Reading country names and translations queues no frames');
     }
 
+    public function testTheRevisionFollowsTheVariantAndLanguageEvenOnAReturnToTheFirstPair(): void
+    {
+        $this->seedLanguage('es', 'Español', false);
+        [$english] = $this->seedLanguage('en', 'English', false);
+        $british = $this->seedCountry('gb', $english);
+        $american = $this->seedCountry('us', $english);
+        foreach ([
+            ['en-GB', $british->id, 1],
+            ['en-GB,en', $british->id, 1],
+            ['en-US', $american->id, 2],
+            ['en-GB', $british->id, 3],
+            ['en', null, 4],
+            ['es', null, 5],
+            ['en', null, 6],
+        ] as [$request, $variantId, $revision]) {
+            $this->handshake(self::TAB_GUEST, self::TOKEN_GUEST, $request);
+            $frames = $this->carryFrames();
+            $reply = $this->handshakeFrameFor($frames, self::TAB_GUEST);
+            self::assertSame($revision, $reply->data->translationRevision, $request);
+            $row = Hilos::$rt->tabLanguageConnections[self::TAB_GUEST];
+            self::assertSame($revision, $row->translationRevision);
+            self::assertSame($variantId, $row->translationVariantId);
+            self::assertSame($request, $row->browserLanguages);
+            $translations = TabTranslations::forConnection(self::TAB_GUEST);
+            self::assertNotNull($translations);
+            self::assertSame($variantId, $translations->variantLocaleId);
+            self::assertCount(1, $this->languageWrites($frames));
+        }
+    }
+
     public function testGuestTranslationsKeepHebrewWithEnglishFormats(): void
     {
         putenv(EnvConstants::HILOS_DEFAULT_LANGUAGE->name . '=en');
@@ -1022,6 +1223,8 @@ final class TabLanguageHandshakeIntegrationTest extends HilosSessionIntegrationT
             ),
         );
         self::assertSame([$hebrew->id, $british->id], self::connectionLanguagePair(self::TAB_GUEST));
+        self::assertSame(1, Hilos::$rt->tabLanguageConnections[self::TAB_GUEST]->translationRevision);
+        self::assertNull(Hilos::$rt->tabLanguageConnections[self::TAB_GUEST]->translationVariantId);
         $regional = TabTranslations::forConnection(self::TAB_GUEST);
         self::assertNotNull($regional);
         self::assertSame($hebrew->id, $regional->languageId);
@@ -1029,6 +1232,10 @@ final class TabLanguageHandshakeIntegrationTest extends HilosSessionIntegrationT
         self::assertSame([['he'], ['en']], $regional->tags->byLanguage());
         $logout = $regional->reader->groupString('layout', 'menu_logout');
         self::assertSame(['he', 'התנתקות'], [$logout->tag, $logout->text]);
+
+        $frames = $this->restate(self::TOKEN_GUEST, [self::TAB_GUEST]);
+        $this->assertHandshakeLanguagePairs($frames, [self::TAB_GUEST => [$hebrew->id, $englishLocale->id]]);
+        self::assertSame(1, $this->handshakeFrameFor($frames, self::TAB_GUEST)->data->translationRevision);
     }
 
     /** A decided language still supplies texts when the guest has no stored formats. */
@@ -1436,24 +1643,37 @@ final class TabLanguageHandshakeIntegrationTest extends HilosSessionIntegrationT
         $this->handshake(self::TAB_GUEST, self::TOKEN_GUEST);
         $frames = $this->carryFrames();
 
-        $this->assertToldNull($frames, [self::TAB_GUEST]);
-        self::assertSame([], $this->languageWrites($frames));
+        $this->assertToldNull($frames, [self::TAB_GUEST], revision: 1);
+        $writes = $this->languageWrites($frames);
+        self::assertCount(1, $writes);
+        self::assertEquals([
+            StateSessionConnection::translationGeneration => 0,
+            StateSessionConnection::translationRevision => 1,
+        ], $writes[0]->rowValues()->toNative());
         self::assertNull(TabTranslations::forConnection(self::TAB_GUEST));
         self::assertSame([], $this->carryFrames(), 'Reading translations queues no writes');
 
         [$spanish, $spanishLocale] = $this->seedLanguage('es', 'Español', false);
         $this->handshake(self::TAB_GUEST, self::TOKEN_GUEST);
-        $this->assertHandshakeLanguagePairs($this->carryFrames(), [self::TAB_GUEST => [$spanish->id, $spanishLocale->id]]);
+        $frames = $this->carryFrames();
+        $this->assertHandshakeLanguagePairs($frames, [self::TAB_GUEST => [$spanish->id, $spanishLocale->id]]);
+        self::assertSame(2, $this->handshakeFrameFor($frames, self::TAB_GUEST)->data->translationRevision);
         $translations = TabTranslations::forConnection(self::TAB_GUEST);
         self::assertNotNull($translations);
         $text = $translations->reader->groupString('layout', 'spanish_only');
         self::assertSame(['es', 'Solo en español'], [$text->tag, $text->text]);
+
+        putenv(EnvConstants::HILOS_DEFAULT_LANGUAGE->name . '=de');
+        $this->assertToldNull($this->restate(self::TOKEN_GUEST, [self::TAB_GUEST]), [self::TAB_GUEST], revision: 3);
+        $repeat = $this->restate(self::TOKEN_GUEST, [self::TAB_GUEST]);
+        $this->assertToldNull($repeat, [self::TAB_GUEST], revision: 3);
+        self::assertSame([], $this->languageWrites($repeat));
     }
 
     /** @throws HilosException When the reference, a handshake or a delivery hop fails */
     public function testALadderFailureIsLoggedAndTheResponseStillGoesOut(): void
     {
-        $this->seedLanguage('es', 'Español', false);
+        [$language, $locale] = $this->seedLanguage('es', 'Español', false);
         $this->handshake(self::TAB_GUEST, self::TOKEN_GUEST);
         $this->carryFrames();
         putenv(EnvConstants::HILOS_DEFAULT_LANGUAGE->name . '=ez');
@@ -1464,9 +1684,48 @@ final class TabLanguageHandshakeIntegrationTest extends HilosSessionIntegrationT
             return $this->carryFrames();
         });
 
-        $this->assertToldNull($frames, [self::TAB_GUEST]);
+        $this->assertToldNull($frames, [self::TAB_GUEST], [self::TAB_GUEST => [$language->id, $locale->id]]);
+        self::assertSame([], $this->languageWrites($frames));
+        self::assertSame(1, Hilos::$rt->tabLanguageConnections[self::TAB_GUEST]->translationRevision);
         self::assertStringContainsString(self::LOG_LINE, $journal);
         self::assertStringContainsString(EnvConstants::HILOS_DEFAULT_LANGUAGE->name, $journal);
+    }
+
+    public function testARefusedVariantReadKeepsThePreviousDecisionAndDoesNotNumberTheAnswer(): void
+    {
+        [$spanish, $locale] = $this->seedLanguage('es', 'Español', false);
+        [$english] = $this->seedLanguage('en', 'English', false);
+        $this->seedCountry('gb', $english);
+        $this->handshake(self::TAB_GUEST, self::TOKEN_GUEST, 'es');
+        $this->carryFrames();
+
+        Hilos::$rt->tabLanguageConnections->actions->awaitLocaleSnapshot = true;
+        [$frames, $journal] = $this->journalOf(function (): array {
+            $this->handshake(self::TAB_GUEST, self::TOKEN_GUEST, 'en-GB');
+
+            return $this->carryFrames();
+        });
+
+        $this->assertToldNull($frames, [self::TAB_GUEST], [self::TAB_GUEST => [$spanish->id, $locale->id]]);
+        self::assertSame([], $this->languageWrites($frames));
+        $row = Hilos::$rt->tabLanguageConnections[self::TAB_GUEST];
+        self::assertSame('es', $row->browserLanguages);
+        self::assertSame(1, $row->translationRevision);
+        self::assertNull($row->translationVariantId);
+        self::assertStringContainsString(self::LOG_LINE, $journal);
+    }
+
+    public function testADecisionWithoutAConnectionRowHasNoRevision(): void
+    {
+        [$spanish] = $this->seedLanguage('es', 'Español', false);
+        $frame = new SessionStateSignalData(self::TOKEN_GUEST, null, null, [self::TAB_GUEST]);
+        ExecutionContext::run(new ExecutionFrame(agentId: $this->host->getId()), fn () => $this->host->sendHandshakeResponse(
+            TabLanguageHandshakeTestHost::HANDSHAKE_RESPONSE, self::TAB_GUEST, new HandshakeResponseSignalData(), $frame,
+        ));
+        $reply = $this->handshakeFrameFor($this->carryFrames(), self::TAB_GUEST);
+        self::assertSame($spanish->id, self::tabLanguageOf($reply)[TabLanguage::languageId]);
+        self::assertArrayNotHasKey('translationRevision', $reply->data->toArray()[HandshakeResponseSignalData::data]);
+        self::assertNull(Hilos::$rt->tabLanguageConnections[self::TAB_GUEST]);
     }
 
     /**
@@ -1529,6 +1788,8 @@ final class TabLanguageHandshakeIntegrationTest extends HilosSessionIntegrationT
             self::TAB_PERSON => [$language->id, $locale->id],
         ]);
         self::assertSame([], $this->languageWrites($frames));
+        self::assertSame(1, Hilos::$rt->tabLanguageConnections[self::TAB_PERSON]->translationRevision);
+        self::assertNull(Hilos::$rt->tabLanguageConnections[self::TAB_PERSON_SECOND]->translationRevision);
         self::assertSame(2, substr_count($journal, self::WRITE_LOG_LINE));
         self::assertStringNotContainsString(self::LOG_LINE, $journal, 'The ladder decided; only the write was refused');
     }
@@ -1995,8 +2256,9 @@ final class TabLanguageHandshakeIntegrationTest extends HilosSessionIntegrationT
      * @param list<SignalDTO> $frames Observed queue
      * @param list<string> $acceptKeys Tabs that must each be told null, in delivery order
      * @param array<string, array{?int, ?int}> $rows Language and locale ids each row keeps; an empty row when not named
+     * @param ?int $revision Accepted absence of language, or null for a response without acceptance
      */
-    private function assertToldNull(array $frames, array $acceptKeys, array $rows = []): void
+    private function assertToldNull(array $frames, array $acceptKeys, array $rows = [], ?int $revision = null): void
     {
         $handshakes = $this->handshakeFrames($frames);
         self::assertSame($acceptKeys, array_map(
@@ -2005,6 +2267,13 @@ final class TabLanguageHandshakeIntegrationTest extends HilosSessionIntegrationT
         ));
         foreach ($handshakes as $frame) {
             self::assertNull(self::tabLanguageOf($frame));
+            $data = $frame->data->toArray()[HandshakeResponseSignalData::data];
+            if ($revision === null) {
+                self::assertArrayNotHasKey('translationRevision', $data);
+            } else {
+                self::assertSame($revision, $data['translationRevision']);
+                self::assertSame($revision, Hilos::$rt->tabLanguageConnections[$frame->targetAcceptKey]->translationRevision);
+            }
             self::assertNull(self::languageAddressesOf($frame), 'A tab told no language is handed no addresses');
         }
         foreach ($acceptKeys as $acceptKey) {
@@ -2226,6 +2495,51 @@ final class TabLanguageHandshakeIntegrationTest extends HilosSessionIntegrationT
         );
     }
 
+    /**
+     * @param int $revision Decision used to build the About page
+     * @param ?array<string, mixed> $translations Expected raw strings and noun forms, or the explicit reset
+     * @return SignalDTO Restored full response after worker admission
+     */
+    private function takePageAnswer(int $revision, ?array $translations): SignalDTO
+    {
+        $restored = PageTranslationSocket::take(SignalTypeConstants::WS_USER, SignalTypeConstants::PAGE_RESPONSE);
+        self::assertInstanceOf(WebSocketSignalData::class, $restored->data);
+        self::assertSame(self::TAB_GUEST, $restored->data->targetAcceptKey);
+        self::assertInstanceOf(PageResponseSignalData::class, $restored->data->data);
+        $answer = $restored->data->data;
+        self::assertSame(HilosPageConstants::HILOS_ABOUT, $answer->pageKey);
+        self::assertSame($revision, $answer->translationRevision);
+        self::assertNull($answer->pageSubscriptionProof);
+        self::assertSame([
+            PagePayload::data => [
+                PageCopyright::WIRE_KEY => null,
+                PageTranslations::WIRE_KEY => $translations,
+            ],
+        ], $answer->payload->toArray());
+
+        return $restored;
+    }
+
+    /**
+     * @param ?int $languageId Language accepted by the connection owner
+     * @param ?int $localeId Locale used for formats
+     * @param int $revision Expected decision number
+     * @return RtSyncUpdatedSignalData Actual update emitted by the owner
+     */
+    private function acceptPageLanguage(?int $languageId, ?int $localeId, int $revision): RtSyncUpdatedSignalData
+    {
+        $inputs = TabLadderInputs::fromRow(Hilos::$rt->tabLanguageConnections[self::TAB_GUEST]);
+        self::assertSame($revision, ExecutionContext::run(
+            new ExecutionFrame(agentId: $this->host->getId()),
+            static fn () => Hilos::$rt->tabLanguageConnections->actions->setTabLanguage(self::TAB_GUEST, $inputs, $languageId, $localeId),
+        ));
+        $writes = $this->languageWrites($this->carryFrames());
+        self::assertCount(1, $writes);
+        self::assertSame(self::TAB_GUEST, $writes[0]->stateId);
+
+        return $writes[0];
+    }
+
     /** Opens two tabs on the same session through the usual language handshake. */
     private function openPageTabs(): void
     {
@@ -2373,7 +2687,7 @@ final class TabLanguageHandshakeIntegrationTest extends HilosSessionIntegrationT
     /**
      * @param list<SignalDTO> $frames Observed queue
      * @return list<RtSyncUpdatedSignalData> Updates of a connection row that carry its language, region, browser request,
-     *     country or address language
+     *     country, address language or translation decision
      */
     private function languageWrites(array $frames): array
     {
@@ -2391,6 +2705,9 @@ final class TabLanguageHandshakeIntegrationTest extends HilosSessionIntegrationT
                 || array_key_exists(StateSessionConnection::browserLanguages, $signal->data->row)
                 || array_key_exists(StateSessionConnection::connectionCountry, $signal->data->row)
                 || array_key_exists(StateSessionConnection::addressLanguage, $signal->data->row)
+                || array_key_exists(StateSessionConnection::translationRevision, $signal->data->row)
+                || array_key_exists(StateSessionConnection::translationGeneration, $signal->data->row)
+                || array_key_exists(StateSessionConnection::translationVariantId, $signal->data->row)
             ) {
                 $writes[] = $signal->data;
             }
@@ -2896,6 +3213,29 @@ final class TabLanguageHandshakeTestConnection extends HilosSessionConnection
  */
 final class TabLanguageHandshakeTestConnectionsActions extends HilosSessionConnectionsActions
 {
+    public bool $awaitLocaleSnapshot = false;
+
+    /**
+     * Use the worker's read guard for the variant lookup after the ladder has finished.
+     *
+     * @param string $acceptKey Connection receiving the decision
+     * @param TabLadderInputs $inputs Tab's language preferences
+     * @param ?int $languageId Decided language
+     * @param ?int $localeId Decided locale
+     * @return ?int Revision accepted by the connection, if present
+     */
+    public function setTabLanguage(string $acceptKey, TabLadderInputs $inputs, ?int $languageId, ?int $localeId): ?int
+    {
+        if (!$this->awaitLocaleSnapshot) {
+            return parent::setTabLanguage($acceptKey, $inputs, $languageId, $localeId);
+        }
+        SourceInterestRegistry::readsWhatIsDelivered();
+        try {
+            return parent::setTabLanguage($acceptKey, $inputs, $languageId, $localeId);
+        } finally {
+            SourceInterestRegistry::readsWhatItMounts();
+        }
+    }
 }
 
 /** Connection changes and removal use the inherited guarded item actions. */
@@ -2926,5 +3266,80 @@ final class TabLanguageHandshakeTestFsContext extends FsContext
     public function configure(): void
     {
         $this->registerDirectory(FsContext::IP_COUNTRY, $this->directory, DirectoryScope::CLUSTER);
+    }
+}
+
+
+/** Drives the worker's real subscribe, source recording and full-page recovery in one process. */
+final class TabLanguagePageWorker extends WorkerManager
+{
+    /** @param TabLanguageHandshakeTestHost $host Existing connection owner serving the fixture pages */
+    public function __construct(private readonly TabLanguageHandshakeTestHost $host)
+    {
+        parent::__construct(1);
+    }
+
+    /** @param SignalDTO $request Restored socket request */
+    public function open(SignalDTO $request): void
+    {
+        $this->dispatch($request);
+        $status = PageTranslationSocket::take(SignalTypeConstants::WS_USER, SignalTypeConstants::RT_STALENESS);
+        Assert::assertInstanceOf(WebSocketSignalData::class, $status->data);
+        Assert::assertSame($request->data->acceptKey, $status->data->targetAcceptKey);
+        Assert::assertInstanceOf(RtStalenessSignalData::class, $status->data->data);
+    }
+
+    /** @param SignalDTO $request Restored socket request to the page host */
+    public function dispatch(SignalDTO $request): void
+    {
+        $dispatch = Closure::bind(static function (self $worker, DaemonAgentMessageDTO $message): void {
+            $worker->handleAgentMessage($message);
+        }, null, WorkerManager::class);
+        $id = $this->host->getId();
+        ExecutionContext::run(new ExecutionFrame(agentId: $id, acceptKey: $request->data->acceptKey),
+            fn () => $dispatch($this, new DaemonAgentMessageDTO($id, $request)));
+    }
+
+    /** @param RtSyncUpdatedSignalData $change Restored RT write of the connection owner */
+    public function record(RtSyncUpdatedSignalData $change): void
+    {
+        $record = Closure::bind(static function (self $worker, RtSyncUpdatedSignalData $change): void {
+            $worker->recordBrowserSourceChange($change);
+        }, null, WorkerManager::class);
+        $record($this, $change);
+    }
+
+    /** @return SignalRouter Same queue used by the handshake */
+    protected function createSignalRouter(): SignalRouter
+    {
+        return Hilos::$sr;
+    }
+
+    /** @return AgentManager Page host already holding the session connections */
+    protected function createAgentManager(): AgentManager
+    {
+        $manager = new class extends AgentManager {
+            /**
+             * @param string $agentType Requested agent
+             * @param ?string $agentIndex Requested instance
+             * @return AgentInterface No agent creation is expected
+             */
+            protected function createAgent(string $agentType, ?string $agentIndex): AgentInterface
+            {
+                throw new LogicException('The page host is already registered');
+            }
+        };
+        $manager->addAgent($this->host->getId(), $this->host);
+
+        return $manager;
+    }
+
+    /**
+     * @param AgentInterface $agent Registered fixture host
+     * @return PageSignalRouter Page handlers from the fixture topology
+     */
+    protected function createPageSignalRouter(AgentInterface $agent): PageSignalRouter
+    {
+        return new PageSignalRouter(new HilosPageFactory($agent, TabLanguageHandshakeTestHilos::class), new ActionRouteConfig());
     }
 }

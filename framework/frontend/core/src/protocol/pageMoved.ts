@@ -15,6 +15,8 @@ import { z } from 'zod'
  */
 export const pageMovedSchema = z.looseObject({
   page: z.string().min(1),
+  translationRevision: z.int().positive().optional(),
+  translationOpening: z.int().positive().optional(),
   params: z.record(z.string(), z.unknown()),
   targetPage: z.string().min(1),
   targetParams: z.record(z.string(), z.string().min(1)),

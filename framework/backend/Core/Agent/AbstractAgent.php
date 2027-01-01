@@ -82,7 +82,8 @@ use Hilos\HilosException;
 use Hilos\I18n\DTO\LanguageChoice;
 use Hilos\I18n\DTO\TabLadderInputs;
 use Hilos\I18n\DTO\TabLanguageAddresses;
-use Hilos\I18n\DTO\TabLanguageDecision;
+use Hilos\I18n\DTO\TabLanguageSettlement;
+use Hilos\I18n\Exception\TranslationVariantException;
 use Hilos\I18n\LanguageAddresses;
 use Hilos\I18n\TabLanguageChoice;
 use Hilos\I18n\TabLanguageLadder;
@@ -740,7 +741,7 @@ abstract class AbstractAgent implements AgentInterface, PageAgentInterface, Acti
             }
         }
         $choice = TabLanguageChoice::of($identity->selfId, $state->sessionToken);
-        $decision = $this->settleTabLanguage($acceptKey, $state, $choice);
+        $settlement = $this->settleTabLanguage($acceptKey, $state, $choice);
 
         $response = $identity
             ->withSessionContext(
@@ -757,9 +758,9 @@ abstract class AbstractAgent implements AgentInterface, PageAgentInterface, Acti
             ->withAdminViewMode(Hilos::$rt?->hilosAdminViewModeRuntime?->enabled === true)
             ->withImpersonationPolicy(ImpersonationPolicySignalData::current()->toArray())
             ->withThemeSettings(ThemeSettingsSignalData::current()->toArray())
-            ->withTabLanguage($decision?->tab->toArray())
+            ->withTabLanguage($settlement?->decision?->tab->toArray(), $settlement?->translationRevision)
             ->withLanguageChoice($choice?->toArray())
-            ->withLanguageAddresses($this->tabLanguageAddresses($decision?->byAddress === true)?->toArray());
+            ->withLanguageAddresses($this->tabLanguageAddresses($settlement?->decision?->byAddress === true)?->toArray());
 
         if ($replies === null) {
             $this->sendToUser($signalName, $acceptKey, $response);
@@ -2498,8 +2499,8 @@ abstract class AbstractAgent implements AgentInterface, PageAgentInterface, Acti
      * its country. A project without the I18N feature has no language to decide and writes nothing. The
      * row is written before the response leaves, and the master holds the response behind that write
      * ({@see WorkerManager::readsBehindRtWrites()}), so a reader of the row learns the language no later
-     * than the browser does; a frame that restates the request, the country, the address and the
-     * language the row holds leaves the row alone.
+     * than the browser does. A repeat within the same membership generation keeps its revision
+     * when the language and translation variant match, even if formats changed.
      *
      * What the browser asks for (HIL-2309) comes with the handshake frame, raw, for the one socket that
      * connected: that socket's ladder reads the header, and the list it names is written on its row
@@ -2520,65 +2521,60 @@ abstract class AbstractAgent implements AgentInterface, PageAgentInterface, Acti
      * remembers. The row keeps the declared language, not the outcome: the ladder checks on every frame
      * whether it is available. A tab with no row decides with the frame's address, or with none.
      *
-     * The handshake never fails over the language. Whatever Hilos exception the ladder raises is logged
-     * under this agent and the tab is told null - the answer it also gets while the default language has
-     * no row, which is a tab that came before the i18n library's start; a refused read of the reference
-     * is named a refusal in the log, beside the line the refusal writes itself. A language write the
-     * source's ordinary RT FIFO has no room for is logged too, and the row keeps what it held; the tab is
-     * then told null rather than the decided language, which its browser would otherwise learn before a
-     * reader of the row. Either way the next frame decides again. A read of the tab's row that fails is
-     * handled as a failed ladder, and the row, whose request, country and address are then unknown, is not
-     * written. A write this agent has no right to is the project's wiring error, not a language one, and
-     * travels.
+     * While the default language has no row, the ladder returns null and that decision can receive a
+     * revision. A failed ladder, a refused row or variant read, or a full RT FIFO leaves the previous
+     * decision intact. The agent logs the failure and answers with an unnumbered null. A refused write
+     * permission still propagates to the caller.
      *
      * @param string $acceptKey Accept key of the tab's connection
      * @param SessionStateSignalData $state Session state frame the response answers; its headers and its country belong to its
      *     initiator
      * @param ?LanguageChoice $choice The account or guest choice, or null when none was stored
-     * @return ?TabLanguageDecision The tab's language, region and whether its address decided the language;
-     *     null without the I18N feature, while the default
-     *     language has no row, when the ladder or the read of the tab's row failed, or when the row could not take the write
+     * @return ?TabLanguageSettlement Decision and its accepted revision, or null without I18N or on a read or admission failure
      * @throws RtActionsCollectionNameNullException When the connections collection name is unavailable
      * @throws RtActionsStateCollectionNullException When the connections state collection is unavailable
      * @throws RtTruthSourceWriteNotAllowedException When this agent does not own the connection row
      * @throws InvalidArgumentException When the queued RT-sync signal of the language write cannot be named
      * @throws HilosException Whatever the project's read of its own connection fields raises
      */
-    private function settleTabLanguage(string $acceptKey, SessionStateSignalData $state, ?LanguageChoice $choice): ?TabLanguageDecision
+    private function settleTabLanguage(string $acceptKey, SessionStateSignalData $state, ?LanguageChoice $choice): ?TabLanguageSettlement
     {
         if (!Hilos::hasFeature(HilosFeature::I18N)) {
             return null;
         }
 
-        $connections = Hilos::$rt?->sessionConnectionsRegistry();
-        $row = null;
-        $inputs = null;
         try {
+            $connections = Hilos::$rt?->sessionConnectionsRegistry();
             $row = $connections[$acceptKey] ?? null;
-            // A complete input means every read of the row and of the declaration succeeded.
             $inputs = TabLadderInputs::fromRow($row)->overlaidBy($state, $acceptKey);
             $decision = TabLanguageLadder::resolve($choice, $inputs);
         } catch (WiringRefusal) {
             $this->logAgentError('The tab language could not be decided: a read of the language reference or of the tab\'s row was refused');
-            $decision = null;
+
+            return null;
         } catch (HilosException $exception) {
             $this->logAgentError('The tab language could not be decided: ' . $exception->getMessage());
-            $decision = null;
+
+            return null;
         }
 
         $actions = $connections?->actions;
-        if ($row === null || $inputs === null || !$actions instanceof HilosSessionConnectionsActions) {
-            return $decision;
+        if ($row === null || !$actions instanceof HilosSessionConnectionsActions) {
+            return new TabLanguageSettlement($decision, null);
         }
         try {
-            $actions->setTabLanguage($acceptKey, $inputs, $decision?->tab->languageId, $decision?->tab->localeId);
+            $revision = $actions->setTabLanguage($acceptKey, $inputs, $decision?->tab->languageId, $decision?->tab->localeId);
+        } catch (TranslationVariantException $exception) {
+            $this->logAgentError('The tab language could not be decided: ' . $exception->getMessage());
+
+            return null;
         } catch (RtWriteBackpressureException $refusal) {
             $this->logAgentError('The tab language could not be written on its connection row: ' . $refusal->getMessage());
 
             return null;
         }
 
-        return $decision;
+        return new TabLanguageSettlement($decision, $revision);
     }
 
     /**

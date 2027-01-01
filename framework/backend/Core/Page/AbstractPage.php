@@ -52,6 +52,7 @@ use Hilos\Database\Pages\PageCatalogResolver;
 use Hilos\Hilos;
 use Hilos\HilosException;
 use Hilos\I18n\DTO\PageTranslations;
+use Hilos\I18n\Translation\TabTranslationDecision;
 use Hilos\I18n\Translation\TabTranslations;
 use Hilos\I18n\Translation\TranslationReader;
 use LogicException;
@@ -496,6 +497,7 @@ abstract class AbstractPage implements ActionHostInterface
     private function answerPageSubscription(string $acceptKey, PageRouteParams $params): void
     {
         $router = Hilos::$sr;
+        $decision = TabTranslationDecision::capture($acceptKey);
         $answer = $this->prepareResourceAnswer($acceptKey, $params);
         $pageResource = $answer?->resource ?? $this->resolvePageResource($acceptKey, $params);
         if ($router?->isPageAnswerCurrent($acceptKey) === false) {
@@ -521,10 +523,10 @@ abstract class AbstractPage implements ActionHostInterface
             $params,
             $this->agent instanceof BrowserSourceOwner ? $this->agent : null,
         ) ?? new PagePayload();
-        if ($router?->isPageAnswerCurrent($acceptKey) === false) {
+        if ($router?->isPageAnswerCurrent($acceptKey) === false || $decision?->isCurrent($acceptKey) === false) {
             return;
         }
-        $response = new PageResponseSignalData(static::PAGE, $own->over($snapshot), $own->pageSubscriptionProof);
+        $response = new PageResponseSignalData(static::PAGE, $own->over($snapshot), $own->pageSubscriptionProof, $decision?->revision);
         if ($router === null) {
             $this->sendToUser(SignalTypeConstants::PAGE_RESPONSE, $acceptKey, $response);
         } else {

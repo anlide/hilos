@@ -5,14 +5,18 @@ declare(strict_types=1);
 namespace Hilos\Tests\Unit\Socket\WebSocket;
 
 use Generator;
+use Hilos\Cluster\Connections\ConnectionOrderResult;
+use Hilos\Constants\SignalConstants;
 use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\Socket\Client\WebSocketClient;
 use Hilos\Socket\WebSocket\Delivery\DeliveryFrame;
 use Hilos\Socket\WebSocket\Delivery\DeliveryCleanup;
 use Hilos\Socket\WebSocket\Delivery\DeliveryQueue;
+use Hilos\Socket\WebSocket\Delivery\TranslationDelivery;
 use Hilos\Tests\Fixtures\WireContract;
 use Hilos\Tests\Fixtures\WireContractCase;
 use PHPUnit\Framework\Attributes\DataProvider;
+use PHPUnit\Framework\Attributes\TestWith;
 use PHPUnit\Framework\TestCase;
 use SplQueue;
 use WeakReference;
@@ -83,6 +87,124 @@ final class DeliveryQueueTest extends TestCase
         ], $packages);
         self::assertSame(0, $remaining);
         self::assertFalse($queue->hasFrames());
+    }
+
+    public function testNumberedPagesKeepTheirOwnGuardsAndExactPacketBytes(): void
+    {
+        $queue = new DeliveryQueue();
+        $scope = 'opening';
+        $first = new TranslationDelivery(1, static fn (): ConnectionOrderResult => ConnectionOrderResult::Applied, null, null);
+        $second = new TranslationDelivery(2, static fn (): ConnectionOrderResult => ConnectionOrderResult::Deferred, null, null);
+        $header = DeliveryFrame::fromJson('{"type":"initial_state","data":{"title":"Events"}}', pageDeliveryId: $scope);
+        $page = DeliveryFrame::fromJson('{"type":"page_response","data":{"page":"stats","translationRevision":1}}', pageDeliveryId: $scope)
+            ->withTranslation($first);
+        $delta = DeliveryFrame::fromJson('{"type":"page_response","data":{"page":"stats","payload":{"data":{"count":3}}}}');
+        $refresh = DeliveryFrame::fromJson('{"type":"page_response","data":{"page":"stats","translationRevision":2}}', pageDeliveryId: $scope)
+            ->withTranslation($second);
+        $facets = DeliveryFrame::fromJson('{"type":"table_facet_counts","data":{"page":"stats","tableKey":"events"}}', pageDeliveryId: $scope);
+        $group = DeliveryFrame::fromJson('{"type":"group_response","data":{"group":"layout"}}')->withGroupAuthority(static fn (): bool => true);
+        foreach ([$header, $page, $delta, $refresh, $facets, $group] as $frame) {
+            $queue->enqueue($frame, 0);
+        }
+
+        $remaining = $queue->getPendingBytes();
+        $packets = [];
+        for ($step = 0; $step < 16 && $queue->hasFrames(); $step++) {
+            foreach ($queue->drainPackets(0, 1, false, $scope) as $packet) {
+                $remaining -= WebSocketClient::frameHeaderBytes(strlen($packet->text)) + strlen($packet->text);
+                $packets[] = $packet;
+            }
+            self::assertSame($remaining, $queue->getPendingBytes());
+        }
+        self::assertSame(0, $remaining);
+        self::assertCount(3, $packets);
+        self::assertSame(
+            '{"type":"signal_batch","data":{"frames":[' . implode(',', [$header->json, $page->json, $delta->json]) . ']}}',
+            $packets[0]->text,
+        );
+        self::assertSame($scope, $packets[0]->deliveryId);
+        self::assertSame($first, $packets[0]->translation);
+        self::assertSame($delta->json, $packets[0]->unscopedText);
+        self::assertSame('{"type":"signal_batch","data":{"frames":[' . $refresh->json . ',' . $facets->json . ']}}', $packets[1]->text);
+        self::assertSame($scope, $packets[1]->deliveryId);
+        self::assertSame($second, $packets[1]->translation);
+        self::assertNull($packets[1]->unscopedText);
+        self::assertSame($group->json, $packets[2]->text);
+        self::assertSame($group->groupAuthority, $packets[2]->groupAuthority);
+    }
+
+    public function testHeldOpeningCountsWholePacketAndIndependentFramesSeparately(): void
+    {
+        $queue = new DeliveryQueue();
+        $scope = 'opening';
+        $guard = new TranslationDelivery(1, static fn (): ConnectionOrderResult => ConnectionOrderResult::Applied, null, null);
+        $staleness = DeliveryFrame::fromJson('{"type":"rt_staleness","data":{"stale":false}}');
+        $header = DeliveryFrame::fromJson('{"type":"initial_state","data":{"title":"Events"}}', pageDeliveryId: $scope);
+        $firstGroup = DeliveryFrame::fromJson('{"type":"group_response","data":{"group":"layout"}}')
+            ->withGroupAuthority(static fn (): bool => true);
+        $secondGroup = DeliveryFrame::fromJson('{"type":"group_response","data":{"group":"footer"}}')
+            ->withGroupAuthority(static fn (): bool => true);
+        $page = DeliveryFrame::fromJson('{"type":"page_response","data":{"page":"stats","translationRevision":1}}', pageDeliveryId: $scope)
+            ->withTranslation($guard);
+        $facets = DeliveryFrame::fromJson('{"type":"table_facet_counts","data":{"page":"stats","tableKey":"events"}}', pageDeliveryId: $scope);
+        $delta = DeliveryFrame::fromJson('{"type":"page_response","data":{"page":"stats","payload":{"data":{"count":3}}}}', pageDeliveryId: $scope);
+
+        $queue->beginSubscription($scope, 0);
+        foreach ([$staleness, $header, $firstGroup, $page, $delta, $secondGroup, $facets] as $frame) {
+            $queue->enqueue($frame, 0, numberedOpening: true);
+        }
+
+        $expected = [
+            '{"type":"signal_batch","data":{"frames":[' . implode(',', [$staleness->json, $header->json, $page->json, $facets->json]) . ']}}',
+            $firstGroup->json, $delta->json, $secondGroup->json,
+        ];
+        $remaining = 0;
+        foreach ($expected as $text) {
+            $remaining += WebSocketClient::frameHeaderBytes(strlen($text)) + strlen($text);
+        }
+        self::assertSame($remaining, $queue->getPendingBytes());
+        self::assertSame([], $queue->drainPackets(0, 1, false, $scope));
+        $queue->completeDelivery($scope, 0);
+
+        $packets = [];
+        for ($step = 0; $step < 24 && $queue->hasFrames(); ++$step) {
+            foreach ($queue->drainPackets(0, 1, false, $scope) as $packet) {
+                $remaining -= WebSocketClient::frameHeaderBytes(strlen($packet->text)) + strlen($packet->text);
+                $packets[] = $packet;
+            }
+            self::assertSame($remaining, $queue->getPendingBytes());
+        }
+        self::assertSame($expected, array_column($packets, 'text'));
+        self::assertSame($guard, $packets[0]->translation);
+        self::assertSame($staleness->json, $packets[0]->unscopedText);
+        self::assertSame($firstGroup->groupAuthority, $packets[1]->groupAuthority);
+        self::assertNull($packets[2]->translation);
+        self::assertSame($secondGroup->groupAuthority, $packets[3]->groupAuthority);
+        self::assertSame(0, $remaining);
+    }
+
+    /** @param string $outcome Terminal answer before the connection has a language decision */
+    #[TestWith([DeliveryFrame::PAGE_FRAME_ERROR])]
+    #[TestWith([SignalConstants::PAGE_MOVED])]
+    public function testHeldOpeningKeepsItsUnnumberedOutcomeAndIndependentStaleness(string $outcome): void
+    {
+        $queue = new DeliveryQueue();
+        $scope = 'opening';
+        $staleness = DeliveryFrame::fromJson('{"type":"rt_staleness","data":{"stale":false}}');
+        $terminal = DeliveryFrame::fromEnvelope(['type' => $outcome, 'data' => ['page' => 'stats']], pageDeliveryId: $scope);
+
+        $queue->beginSubscription($scope, 0);
+        $queue->enqueue($staleness, 0, numberedOpening: true);
+        $queue->enqueue($terminal, 0, numberedOpening: true);
+        $queue->completeDelivery($scope, 0);
+        $packets = $queue->drainPackets(0, 20, false, $scope);
+
+        self::assertCount(2, $packets);
+        self::assertSame($staleness->json, $packets[0]->text);
+        self::assertNull($packets[0]->deliveryId);
+        self::assertSame($terminal->json, $packets[1]->text);
+        self::assertSame($scope, $packets[1]->deliveryId);
+        self::assertSame(0, $queue->getPendingBytes());
     }
 
     /**

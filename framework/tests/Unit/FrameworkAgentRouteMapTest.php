@@ -247,6 +247,7 @@ use Hilos\Files\Upload\DTO\UploadInitActionDTO;
 use Hilos\Files\Upload\DTO\UploadOwnerCheckSignalData;
 use Hilos\Files\Upload\DTO\UploadPublishSignalData;
 use Hilos\Files\Upload\UploadsAgent;
+use Hilos\I18n\DTO\StringsRefreshSignalData;
 use Hilos\I18n\Library\I18nLibraryAgent;
 use Hilos\I18n\Update\I18nCatalogUpdateAgent;
 use Hilos\Legal\Export\LegalAcceptancesExportHttp;
@@ -891,6 +892,9 @@ final class FrameworkAgentRouteMapTest extends TestCase
             ],
         ],
         I18nLibraryAgent::class => [
+            'signals' => [
+                HilosSignalConstants::HILOS_STRINGS_REFRESH => [StringsRefreshSignalData::class],
+            ],
             'commands' => [
                 CliCommands::I18N_TEST_LANGUAGE_CREATE => [],
                 CliCommands::I18N_TEST_COUNTRY_CREATE => [],

@@ -6,9 +6,19 @@ namespace Hilos\Tests\Unit;
 
 use Closure;
 use Hilos\Cluster\Connections\ConnectionOrderResult;
+use Hilos\Constants\EnvConstants;
+use Hilos\Constants\HilosAgentType;
+use Hilos\Constants\HilosSignalConstants;
 use Hilos\Constants\SignalConstants;
 use Hilos\Constants\SignalTypeConstants;
+use Hilos\Core\Agent\AgentInterface;
+use Hilos\Core\Agent\AgentManager;
+use Hilos\Core\Agent\Config\AgentRegistryKey;
 use Hilos\Core\Browser\Context\BrowserContext;
+use Hilos\Core\Daemon\WorkerManager;
+use Hilos\Core\Feature\HilosFeature;
+use Hilos\Core\Router\AgentSignalData;
+use Hilos\Core\Router\SignalDelivery;
 use Hilos\Core\Browser\Context\ConnectionIdentity;
 use Hilos\Core\Execution\ExecutionContext;
 use Hilos\Core\Group\AbstractGroup;
@@ -32,9 +42,16 @@ use Hilos\Core\Router\SignalType;
 use Hilos\Core\Router\WebSocketSignalData;
 use Hilos\Core\TruthSource\TruthSourceKeys;
 use Hilos\Database\Context\HilosDbContext;
+use Hilos\Database\DatabaseException;
+use Hilos\Database\View\Collection\Languages;
+use Hilos\Database\View\Item\Language;
+use Hilos\Environment\EnvAccessor;
+use Hilos\Environment\EnvCatalogStub;
 use Hilos\Hilos;
 use Hilos\Hilos as HilosFacade;
 use Hilos\I18n\DTO\StringsGroupSignalData;
+use Hilos\I18n\DTO\StringsRefreshSignalData;
+use Hilos\I18n\Library\I18nLibraryAgent;
 use Hilos\I18n\Translation\TranslationCatalog;
 use Hilos\I18n\Translation\TranslationKey;
 use Hilos\I18n\Translation\TranslationReader;
@@ -42,11 +59,13 @@ use Hilos\I18n\Translation\TranslationTags;
 use Hilos\Socket\WebSocket\DTO\WebSocketGroupSubscribeSignalDTO;
 use Hilos\Socket\WebSocket\DTO\WebSocketGroupUnsubscribeSignalDTO;
 use Hilos\Socket\WebSocket\DTO\WebSocketGroupUpdateSubscriptionSignalDTO;
+use Hilos\Socket\Worker\DTO\DaemonAgentMessageDTO;
 use Hilos\Tests\Fixtures\WireContract;
 use Hilos\Tests\Fixtures\WireContractCase;
 use Hilos\Tests\Fixtures\WireContractServer;
 use Hilos\TruthSource\RtTruthSourceRegistry;
 use PHPUnit\Framework\TestCase;
+use ReflectionProperty;
 
 /**
  * Tests topology-driven routing for WebSocket group subscription signals.
@@ -209,6 +228,7 @@ final class SignalRouterGroupSubscriptionRoutingTest extends TestCase
 
         WireContract::read('frame/subscription_group_error.json')->prove([
             'forbidden' => static fn(WireContractCase $case) => $case->assertSent(WireContractServer::frame($queued)),
+            'strings-refresh-failed' => fn(WireContractCase $case) => $this->proveRefresh($case, 2, 7, readFails: true),
         ]);
     }
 
@@ -231,6 +251,8 @@ final class SignalRouterGroupSubscriptionRoutingTest extends TestCase
                     'strings-layout' => fn(WireContractCase $case) => $case->assertSent(
                         WireContractServer::frame($this->groupResponseFor(SignalRouterStringsTestGroup::GROUP . ':layout')),
                     ),
+                    'strings-refresh' => fn(WireContractCase $case) => $this->proveRefresh($case, 2, 7),
+                    'strings-cleared' => fn(WireContractCase $case) => $this->proveRefresh($case, 3, null),
                 ]);
             });
         } finally {
@@ -280,6 +302,101 @@ final class SignalRouterGroupSubscriptionRoutingTest extends TestCase
                 $socket->close();
             }
         });
+    }
+
+    /**
+     * @param WireContractCase $case Expected public bytes, independent of the worker inputs
+     * @param int $revision Decision on the socket master
+     * @param ?int $languageId Language accepted on that socket
+     * @param bool $readFails Whether the library loses its language reference during assembly
+     */
+    private function proveRefresh(WireContractCase $case, int $revision, ?int $languageId, bool $readFails = false): void
+    {
+        $app = new ReflectionProperty(Hilos::class, 'appClass');
+        $catalogs = new ReflectionProperty(Hilos::class, 'translationCatalogs');
+        $previousApp = $app->getValue();
+        $previousCatalogs = $catalogs->getValue();
+        $previousRouter = Hilos::$sr;
+        $previousDb = Hilos::$db;
+        $previousEnv = Hilos::$env;
+        $previousDefault = getenv(EnvConstants::HILOS_DEFAULT_LANGUAGE->name);
+        $previousAgent = ExecutionContext::currentAgentId();
+        try {
+            $app->setValue(null, SignalRouterGroupTopologyTestHilos::class);
+            $catalogs->setValue(null, [SignalRouterGroupTopologyTestHilos::class => SignalRouterStringsTestGroup::catalog()]);
+            Hilos::$env = new EnvAccessor(EnvCatalogStub::class);
+            putenv(EnvConstants::HILOS_DEFAULT_LANGUAGE->name . '=en');
+            $languages = $this->createStub(Languages::class);
+            if ($readFails) {
+                $languages->method('offsetExists')->willThrowException(new DatabaseException('Reference read failed'));
+            } else {
+                $language = $this->createStub(Language::class);
+                $language->method('__get')->willReturn('ru');
+                $languages->method('offsetExists')->willReturnMap([[7, true], ['en', true]]);
+                $languages->method('offsetGet')->willReturnMap([[7, $language]]);
+            }
+            Hilos::$db = $this->createStub(HilosDbContext::class);
+            Hilos::$db->method('__get')->willReturnMap([[HilosDbContext::languages, $languages]]);
+            $worker = new StringsRefreshTestWorker();
+            $request = new StringsRefreshSignalData('tab-refresh', 'hilos_strings:layout', 4, 'join-layout', $revision, $languageId, null);
+            Hilos::$sr->queueSignal(
+                new SignalSource(SignalSource::DAEMON), new SignalType(SignalTypeConstants::AGENT_SIGNAL),
+                new SignalName(HilosSignalConstants::HILOS_STRINGS_REFRESH), new AgentSignalData($request),
+            );
+            $queued = Hilos::$sr->takeNextQueuedSignal();
+            self::assertInstanceOf(SignalDTO::class, $queued);
+            $destinations = Hilos::$sr->getDestinations($queued);
+            self::assertEquals([new AgentDestination(HilosAgentType::HILOS_I18N_LIBRARY)], $destinations);
+            $signal = SignalDTO::fromArray($queued->toArray());
+            self::assertSame(SignalSource::DAEMON, $signal->signalSource->getSource());
+            self::assertSame(SignalTypeConstants::AGENT_SIGNAL, $signal->signalType->getType());
+            self::assertSame(HilosSignalConstants::HILOS_STRINGS_REFRESH, $signal->signalName->getName());
+            self::assertTrue(SignalDelivery::confirms($signal));
+            self::assertInstanceOf(AgentSignalData::class, $signal->data);
+            self::assertEquals($request, $signal->data->data);
+            $worker->handleDaemonMessage(new DaemonAgentMessageDTO(
+                $destinations[0]->agentType, $signal, deliveryId: 31, deadlineAtMs: PHP_INT_MAX,
+            ));
+
+            $queued = Hilos::$sr->takeNextQueuedSignal();
+            self::assertInstanceOf(SignalDTO::class, $queued);
+            self::assertNull(Hilos::$sr->takeNextQueuedSignal());
+            $answer = SignalDTO::fromArray($queued->toArray());
+            self::assertSame(SignalSource::AGENT, $answer->signalSource->getSource());
+            self::assertSame(HilosAgentType::HILOS_I18N_LIBRARY, $answer->signalSource->getType());
+            self::assertNull($answer->signalSource->getIndex());
+            self::assertSame(SignalTypeConstants::WS_USER, $answer->signalType->getType());
+            self::assertSame(
+                $readFails ? SignalConstants::SUBSCRIPTION_GROUP_ERROR : SignalTypeConstants::GROUP_RESPONSE, $answer->signalName->getName(),
+            );
+            self::assertSame([
+                SignalDTO::GROUP_MEMBERSHIP_GENERATION => 4, SignalDTO::GROUP_OPERATION_ID => 'join-layout',
+                SignalDTO::RESOLVED_GROUP => 'hilos_strings:layout',
+            ], SignalDTO::groupMeta($answer->meta));
+            self::assertInstanceOf(WebSocketSignalData::class, $answer->data);
+            $body = $answer->data->data;
+            self::assertInstanceOf($readFails ? GroupSubscriptionErrorSignalData::class : GroupResponseSignalData::class, $body);
+            self::assertSame('hilos_strings:layout', $body->group);
+            self::assertSame($revision, $body->translationRevision);
+            if ($body instanceof GroupResponseSignalData) {
+                self::assertSame(['strings' => $languageId === null ? [] : [
+                    ['key' => 'menu_logout', 'tag' => 'ru', 'params' => [], 'number' => null, 'text' => 'Выйти'],
+                ]], $body->payload?->toArray());
+            } else {
+                self::assertSame(500, $body->httpCode);
+                self::assertSame(GroupErrorCode::INTERNAL_ERROR, $body->errorCode);
+                self::assertSame('Internal error during group subscription', $body->message);
+            }
+            $case->assertSent(WireContractServer::addressed($answer, 'tab-refresh'));
+        } finally {
+            $app->setValue(null, $previousApp);
+            $catalogs->setValue(null, $previousCatalogs);
+            Hilos::$sr = $previousRouter;
+            Hilos::$db = $previousDb;
+            Hilos::$env = $previousEnv;
+            putenv(EnvConstants::HILOS_DEFAULT_LANGUAGE->name . ($previousDefault === false ? '' : '=' . $previousDefault));
+            ExecutionContext::setCurrentAgentId($previousAgent);
+        }
     }
 
     /**
@@ -504,7 +621,18 @@ final class SignalRouterStringsTestGroup extends SignalRouterAdmittingTestGroup
      */
     protected function buildGroupPayload(array $params): StringsGroupSignalData
     {
-        $catalog = TranslationCatalog::fromDeclarations([
+        $catalog = self::catalog();
+
+        return StringsGroupSignalData::fromGroup(
+            $catalog->group(explode(':', $this->fullGroupName(), 2)[1]),
+            new TranslationReader($catalog, new TranslationTags('ru', null, 'en')),
+        );
+    }
+
+    /** @return TranslationCatalog Fixed one-string catalog shared by the initial answer and refresh */
+    public static function catalog(): TranslationCatalog
+    {
+        return TranslationCatalog::fromDeclarations([
             TranslationKey::GROUPS => [
                 'layout' => [
                     TranslationKey::PURPOSE => 'Application menu',
@@ -514,11 +642,30 @@ final class SignalRouterStringsTestGroup extends SignalRouterAdmittingTestGroup
                 ],
             ],
         ], []);
+    }
+}
 
-        return StringsGroupSignalData::fromGroup(
-            $catalog->group(explode(':', $this->fullGroupName(), 2)[1]),
-            new TranslationReader($catalog, new TranslationTags('ru', null, 'en')),
-        );
+final class StringsRefreshTestWorker extends WorkerManager
+{
+    public function __construct()
+    {
+        parent::__construct(1);
+        $this->agentManager->addAgent(HilosAgentType::HILOS_I18N_LIBRARY, new I18nLibraryAgent());
+    }
+
+    protected function createSignalRouter(): SignalRouter
+    {
+        return new SignalRouterGroupTopologyTestRouter();
+    }
+
+    protected function createAgentManager(): AgentManager
+    {
+        return new class extends AgentManager {
+            protected function createAgent(string $agentType, ?string $agentIndex): AgentInterface
+            {
+                return new I18nLibraryAgent();
+            }
+        };
     }
 }
 
@@ -534,6 +681,12 @@ final class SignalRouterGroupTopologyTestDbContext extends HilosDbContext
 
 final class SignalRouterGroupTopologyTestHilos extends HilosFacade
 {
+    protected const array FEATURES = [HilosFeature::I18N];
+
+    public const array AGENTS = [
+        HilosAgentType::HILOS_I18N_LIBRARY => [AgentRegistryKey::WORKER => I18nLibraryAgent::class],
+    ];
+
     public const array GROUPS = [
         SignalRouterTopologyTestGroup::GROUP => SignalRouterTopologyTestGroup::class,
         SignalRouterAdmittingTestGroup::GROUP => SignalRouterAdmittingTestGroup::class,

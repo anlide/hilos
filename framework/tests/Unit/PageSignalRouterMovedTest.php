@@ -6,6 +6,7 @@ namespace Hilos\Tests\Unit;
 
 use Hilos\Constants\HttpConstants;
 use Hilos\Constants\SignalConstants;
+use Hilos\Constants\SignalTypeConstants;
 use Hilos\Core\Analytics\AnalyticsCollector;
 use Hilos\Core\Browser\Context\BrowserContext;
 use Hilos\Core\Browser\Context\ConnectionIdentity;
@@ -117,10 +118,21 @@ final class PageSignalRouterMovedTest extends TestCase
             'previous-address' => function (WireContractCase $case): void {
                 $this->subscribeAtPreviousAddress();
 
-                $signal = $this->signals->getNextQueuedSignal();
-                $this->assertInstanceOf(SignalDTO::class, $signal);
+                $signal = PageTranslationSocket::take(SignalTypeConstants::WS_USER, SignalConstants::PAGE_MOVED);
+                self::assertInstanceOf(WebSocketSignalData::class, $signal->data);
+                self::assertSame(self::ACCEPT_KEY, $signal->data->targetAcceptKey);
+                self::assertInstanceOf(PageMovedSignalData::class, $signal->data->data);
+                self::assertNull($signal->data->data->translationRevision);
                 $case->assertSent(WireContractServer::frame($signal));
                 $this->assertNull($this->signals->getNextQueuedSignal());
+            },
+            'translation-refresh' => function (WireContractCase $case): void {
+                $socket = PageTranslationSocket::createSocketless();
+                $socket->connectTab(self::ACCEPT_KEY);
+                MovedTestPage::$move = new PageMovedException(MovedTestPage::PAGE, ['slug' => self::NEW_SLUG]);
+                $case->assertSent($socket->refresh(
+                    $this->router(), MovedTestPage::PAGE, ['slug' => self::PREVIOUS_SLUG], SignalConstants::PAGE_MOVED, PageMovedSignalData::class,
+                ));
             },
         ]);
     }

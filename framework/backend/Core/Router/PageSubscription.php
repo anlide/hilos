@@ -7,6 +7,9 @@ namespace Hilos\Core\Router;
 use Hilos\Cluster\Placement\PageMirrorBasis;
 use Hilos\Core\Daemon\PageHandoffIdentity;
 use Hilos\Core\Daemon\PageReleaseAddress;
+use Hilos\Core\Table\DTO\TableWindowDescriptorDTO;
+use Hilos\Socket\WebSocket\DTO\WebSocketPageSubscribeSignalDTO;
+use WeakReference;
 
 /**
  * A client's page subscription on the socket master or its serving worker.
@@ -31,8 +34,17 @@ final class PageSubscription
     /** Whether the worker registered this mirror while its first whole response was parked. */
     public bool $awaitingFirstAnswer = false;
 
+    /** Last full response admitted at worker exit for this opening. */
+    public private(set) ?int $translationRevision = null;
+
     /** Historical recipient of this opening, captured on the socket master when the peer took it. */
     public ?PageReleaseAddress $releaseAddress = null;
+
+    /** @var ?WeakReference<PageAnswerAttempt> In-flight answer, owned by the worker queue */
+    private ?WeakReference $pendingTranslation = null;
+
+    /** Worker-local evidence for a first answer superseded before its exit. */
+    private ?PageOpeningRetry $openingRetry = null;
 
     /** Original record of an ordinary subscription whose serving agent was bound. */
     private ?self $registration = null;
@@ -81,6 +93,80 @@ final class PageSubscription
         return $this->deliveryId ?? $this->socketDeliveryId;
     }
 
+    /** @param PageAnswerAttempt $attempt Numbered answer awaiting worker admission */
+    public function expectTranslation(PageAnswerAttempt $attempt): void
+    {
+        $this->pendingTranslation = WeakReference::create($attempt);
+        if ($this->openingRetry !== null && $attempt->holdsMainFrame(PageAnswerOutcome::Error)) {
+            $this->openingRetry->decision = $attempt->translation;
+        }
+    }
+
+    /**
+     * @param PageAnswerAttempt $attempt First verdict queued before registration or after a parked subscribe resumes
+     * @param WebSocketPageSubscribeSignalDTO $opening Request for this exact socket opening
+     */
+    public function rememberOpening(PageAnswerAttempt $attempt, WebSocketPageSubscribeSignalDTO $opening): void
+    {
+        if ($this->pendingTranslation?->get() !== $attempt || $opening->deliveryId === null || $opening->deliveryId !== $this->openingToken()) {
+            return;
+        }
+        $refused = $attempt->holdsMainFrame(PageAnswerOutcome::Error);
+        if ($refused || ($attempt->hasAcceptedResponse() && $opening->tableWindows !== [])) {
+            $this->openingRetry = new PageOpeningRetry($attempt->translation, $opening->tableWindows, $refused);
+        }
+    }
+
+    /**
+     * @param string $acceptKey Connection whose grouped language fact is being served
+     * @return bool Whether a newer decision superseded an unreported refusal for this same recipient
+     */
+    public function owesOpeningRefusal(string $acceptKey): bool
+    {
+        return $this->openingRetry?->refused && $this->openingRetry->decision?->hasNewerDecision($acceptKey) === true;
+    }
+
+    /**
+     * @param string $acceptKey Connection whose opening is being rebuilt
+     * @param string $tableKey Table with no window in the mirror
+     * @return ?TableWindowDescriptorDTO Original report for a retry under a newer decision of the same recipient
+     */
+    public function openingWindow(string $acceptKey, string $tableKey): ?TableWindowDescriptorDTO
+    {
+        return isset($this->openingRetry->windows[$tableKey]) && $this->openingRetry->decision?->hasNewerDecision($acceptKey)
+            ? $this->openingRetry->windows[$tableKey] : null;
+    }
+
+    /** Retire the request after a current outcome leaves, independently of any remaining page debt. */
+    public function finishOpening(): void
+    {
+        $this->openingRetry?->finish();
+        $this->openingRetry = null;
+        $this->awaitingFirstAnswer = false;
+    }
+
+    /** @param int $revision Decision on the full frame admitted at worker exit */
+    public function confirmTranslation(int $revision): void
+    {
+        $this->translationRevision = $revision;
+        $this->finishOpening();
+    }
+
+    /**
+     * @param int $revision Final decision of the grouped connection fact
+     * @return bool Whether this opening still needs a whole answer for that revision
+     */
+    public function needsTranslation(int $revision): bool
+    {
+        if ($this->translationRevision === $revision || ($this->awaitingFirstAnswer && $this->pendingTranslation === null)) {
+            return false;
+        }
+        $pending = $this->pendingTranslation?->get();
+
+        return $pending === null || $pending->isDecided() || !$pending->hasAcceptedResponse()
+            || $pending->translation?->revision !== $revision;
+    }
+
     /**
      * Returns a copy of this subscription with $params merged over the current params.
      *
@@ -109,6 +195,11 @@ final class PageSubscription
         $updated->retainedForRestart = $this->retainedForRestart;
         $updated->awaitingIdentityConfirmation = $this->awaitingIdentityConfirmation;
         $updated->awaitingFirstAnswer = $this->awaitingFirstAnswer;
+        $updated->translationRevision = $this->translationRevision;
+        $updated->pendingTranslation = $this->pendingTranslation;
+        if (!$this->openingRetry?->refused || $updated->params === $this->params) {
+            $updated->openingRetry = $this->openingRetry;
+        }
 
         return $updated;
     }
@@ -127,15 +218,19 @@ final class PageSubscription
             $this->page, $this->params, $agentType, $agentIndex, $agentNode, $this->deliveryId, $this->handoffServingNode, $this->socketDeliveryId,
         );
         $bound->awaitingFirstAnswer = $this->awaitingFirstAnswer;
+        $bound->translationRevision = $this->translationRevision;
+        $bound->pendingTranslation = $this->pendingTranslation;
+        $sameAddress = $this->agentType === $agentType && $this->agentIndex === $agentIndex && $this->agentNode === $agentNode;
+        if ($this->agentType === null || $sameAddress) {
+            $bound->openingRetry = $this->openingRetry;
+        }
         $bound->releaseAddress = $this->releaseAddress;
-        if ($this->agentType === $agentType && $this->agentIndex === $agentIndex && $this->agentNode === $agentNode) {
+        if ($sameAddress) {
             $bound->pageReturnRegistration = $this->pageReturnRegistration ?? $this;
         }
         if ($this->deliveryId === null) {
             $bound->registration = $this->registration ?? $this;
-            if ($this->agentType === null
-                || ($this->agentType === $agentType && $this->agentIndex === $agentIndex && $this->agentNode === $agentNode)
-            ) {
+            if ($this->agentType === null || $sameAddress) {
                 $bound->servingRegistration = $this->servingRegistration ?? $this;
             }
         }

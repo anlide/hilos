@@ -8,6 +8,7 @@ use Closure;
 use Hilos\Core\Execution\ExecutionContext;
 use Hilos\Core\Execution\ExecutionFrame;
 use Hilos\Core\Router\DTO\SignalDTO;
+use Hilos\I18n\Translation\TabTranslationDecision;
 use Throwable;
 use WeakReference;
 
@@ -26,6 +27,9 @@ final class PageAnswerAttempt
 {
     /** @var string Connection addressed by this page attempt */
     public readonly string $acceptKey;
+
+    /** Decision shared by the answer and its companion frames until worker exit. */
+    public readonly ?TabTranslationDecision $translation;
 
     /** @var ?string Page key bound to this attempt, or null until the frame names it */
     private ?string $page;
@@ -77,6 +81,7 @@ final class PageAnswerAttempt
         Closure $addressGuard,
     ) {
         $this->acceptKey = $acceptKey;
+        $this->translation = TabTranslationDecision::capture($acceptKey);
         $this->page = $page === '' ? null : $page;
         $this->addressGuard = $addressGuard;
     }
@@ -166,7 +171,8 @@ final class PageAnswerAttempt
     {
         return fn (): bool => !$this->canceled
             && $this->outcome === PageAnswerOutcome::Response
-            && ($this->addressGuard)();
+            && ($this->addressGuard)()
+            && ($this->hasLeft() || $this->translation?->isCurrent($this->acceptKey) !== false);
     }
 
     /**
@@ -183,7 +189,8 @@ final class PageAnswerAttempt
                     || $this->outcome === PageAnswerOutcome::Response,
                 PageAnswerOutcome::None => false,
             }
-            && ($this->addressGuard)();
+            && ($this->addressGuard)()
+            && $this->translation?->isCurrent($this->acceptKey) !== false;
     }
 
     /**

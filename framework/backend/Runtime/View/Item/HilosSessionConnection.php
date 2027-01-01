@@ -27,6 +27,9 @@ use Hilos\HilosException;
  * @property-read ?string $browserLanguages Stored tags the tab's browser asked for, by weight, or null when it named nothing usable
  * @property-read ?string $connectionCountry Country of the tab's connection, ISO 3166-1 alpha-2, or null when it is unknown
  * @property-read ?string $addressLanguage Code of the language whose declared host the tab's page is on, or null on the main address
+ * @property-read ?int $translationRevision Revision of the last accepted translation decision, including an explicit absence of language
+ * @property-read ?int $translationGeneration Membership generation that accepted the decision
+ * @property-read ?int $translationVariantId Regional locale of the decided language, or null for base translations
  */
 abstract class HilosSessionConnection extends HilosConnection
 {
@@ -52,8 +55,7 @@ abstract class HilosSessionConnection extends HilosConnection
     /**
      * Adds the session-stage fields to the base ones of {@see HilosConnection::__get()}.
      *
-     * @param string $name Property name (sessionToken, sessionId, languageId, localeId, browserLanguages, connectionCountry,
-     *     addressLanguage, or a presence-stage one)
+     * @param string $name Session or presence property name
      * @return mixed Property value or item actions
      * @throws RtItemActionsClassException When the item actions class is missing or invalid
      * @throws RtItemPropertyNotFoundException When $name is not a declared property
@@ -69,6 +71,9 @@ abstract class HilosSessionConnection extends HilosConnection
             StateHilosSessionConnection::browserLanguages => $this->_state->browserLanguages,
             StateHilosSessionConnection::connectionCountry => $this->_state->connectionCountry,
             StateHilosSessionConnection::addressLanguage => $this->_state->addressLanguage,
+            StateHilosSessionConnection::translationRevision => $this->_state->translationRevision,
+            StateHilosSessionConnection::translationGeneration => $this->_state->translationGeneration,
+            StateHilosSessionConnection::translationVariantId => $this->_state->translationVariantId,
             default => parent::__get($name),
         };
     }

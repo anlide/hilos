@@ -6,6 +6,8 @@
         "type": "page_response",
         "data": {
           "page": "hilos_about",
+          "translationRevision": 1,
+          "translationOpening": 1,
           "payload": {
             "data": {
               "pageCopyright": null,
@@ -43,6 +45,8 @@
         "type": "page_response",
         "data": {
           "page": "hilos_about",
+          "translationRevision": 2,
+          "translationOpening": 1,
           "payload": {
             "data": {
               "pageCopyright": null,

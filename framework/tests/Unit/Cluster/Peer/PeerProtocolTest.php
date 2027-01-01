@@ -12,12 +12,14 @@ use PHPUnit\Framework\TestCase;
  */
 final class PeerProtocolTest extends TestCase
 {
+    /** The published release can share the peer channel. */
     public function testCurrentVersionIsCompatible(): void
     {
-        $this->assertSame(70, PeerProtocol::VERSION);
-        $this->assertTrue(PeerProtocol::isCompatible(70));
+        $this->assertSame(71, PeerProtocol::VERSION);
+        $this->assertTrue(PeerProtocol::isCompatible(71));
     }
 
+    /** Retain the older examples, including the last release. */
     public function testOtherVersionsAreIncompatible(): void
     {
         $this->assertFalse(PeerProtocol::isCompatible(PeerProtocol::VERSION + 1));
@@ -37,6 +39,7 @@ final class PeerProtocolTest extends TestCase
         $this->assertFalse(PeerProtocol::isCompatible(67));
         $this->assertFalse(PeerProtocol::isCompatible(68));
         $this->assertFalse(PeerProtocol::isCompatible(69));
+        $this->assertFalse(PeerProtocol::isCompatible(70));
     }
 
     public function testDialedLinkWinsTieBreakKeepsTheSmallerIdsDial(): void

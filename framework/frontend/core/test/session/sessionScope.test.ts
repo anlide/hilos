@@ -40,6 +40,7 @@ import {
   type ProjectSignal,
 } from '../../src/base/index.js'
 import { parseSignal } from '../../src/protocol/parseSignal.js'
+import { handshakeTabLanguageSchema } from '../../src/language/tabLanguageState.js'
 import {
   readWireContract,
   type WireContractCase,
@@ -306,6 +307,18 @@ describe('sessionScope', () => {
       if (!parsed.ok || parsed.signal.kind !== 'project') return
       const sent = contractCase.frame.data as WireJsonObject
       const sentData = sent['data'] as WireJsonObject
+      const language = handshakeTabLanguageSchema.parse(parsed.signal.data).data
+      expect(language.tabLanguage).toStrictEqual(sentData['tabLanguage'])
+      if ('translationRevision' in sentData) {
+        expect(language.translationRevision).toBe(1)
+        expect(language.translationRevision).toBe(
+          sentData['translationRevision'],
+        )
+      } else {
+        expect(language).not.toHaveProperty('translationRevision')
+      }
+      expect(parsed.signal.envelope).not.toHaveProperty('targetAcceptKey')
+      expect(parsed.signal.data).not.toHaveProperty('targetAcceptKey')
       vi.useFakeTimers()
       vi.setSystemTime(LOCAL_NOW)
       try {
@@ -330,6 +343,7 @@ describe('sessionScope', () => {
     }
 
     await readWireContract('frame/handshake_response.json').prove({
+      'without-i18n': accept,
       guest: accept,
       'registration-code': accept,
       person: accept,
@@ -337,6 +351,17 @@ describe('sessionScope', () => {
       admin: accept,
     })
   })
+
+  it.each([0, -1, 1.5, '1', null])(
+    'requires a positive integer when translationRevision is present (%s)',
+    (translationRevision) => {
+      expect(
+        handshakeTabLanguageSchema.safeParse({
+          data: { tabLanguage: null, translationRevision },
+        }).success,
+      ).toBe(false)
+    },
+  )
 
   it('rejects a handshake_response that omits data', () => {
     expect(

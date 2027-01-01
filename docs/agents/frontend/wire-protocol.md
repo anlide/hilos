@@ -638,6 +638,7 @@ that is refused answers with `subscription_page_error` instead, and the client
 waits on that the same way. A subscription at an address the page has since
 left answers with `page_moved`, the third answer, below. A page that answered
 none of the three would leave the client with nothing to wait for.
+All three outcomes can carry the [translation revision and opening number](#page-signal-routing-by-page-key).
 
 **A page with declared interface strings or words carries `payload.data.pageTranslations` in that complete `page_response`.**
 `AbstractPage::withPageIdentity()` adds the optional `pageTranslations` key
@@ -867,11 +868,15 @@ abstraction.
 
 Every page signal carries its page key. The normalizer (see [data-model.md](data-model.md))
 applies a signal only to the matching current page subscription and **drops** any
-signal for a page the client has left, so a late signal for a page you navigated
-away from is never misapplied. There is no subscription generation / epoch token
-— an A→B→A in-flight reorder does not occur in practice and is harmless if it
-does (a fresh subscribe re-streams), whereas a token would add traffic and
-complexity.
+signal for a different page. Internal delivery tokens stay on the server.
+
+On a full `page_response`, `subscription_page_error` or `page_moved` with
+`data.translationRevision`, the optional `data.translationOpening` identifies
+the exact opening on that socket. Opening A again after visiting B takes a
+new number even when the language decision is unchanged. See
+[Translation Decisions On The Wire](../architecture/language-and-region.md#translation-decisions-on-the-wire).
+The browser parses both numbers. Applying the matching translation set
+is a separate step (not in the code yet — HIL-2998).
 
 ## Mandatory declared authorization
 

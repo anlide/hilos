@@ -324,6 +324,9 @@ final class HilosSignalConstants
     /** Subscription signal for Hilos i18n groups list. */
     public const string SUBSCRIPTION_PAGE_HILOS_I18N_GROUPS = 'subscription_page_hilos_i18n_groups';
 
+    /** Socket master to the i18n library for one accepted strings membership. */
+    public const string HILOS_STRINGS_REFRESH = 'hilos_strings_refresh';
+
     /** Subscription signal for Hilos i18n actions list. */
     public const string SUBSCRIPTION_PAGE_HILOS_I18N_ACTIONS = 'subscription_page_hilos_i18n_actions';
 

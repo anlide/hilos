@@ -382,6 +382,52 @@ table snapshot recovery below applies to their own deliveries. See
 [group admission and responses](../signals/subscriptions.md#group-subscription)
 and [group operation transport](transport.md#group-operations-on-the-socket-master).
 
+### Addressed Strings Refresh
+
+For `hilos_strings:<key>`, the socket master compares an admitted addressed
+`handshake_response` with the confirmed RT decision for that socket, including
+its generation and recipient. In
+[`DaemonGroupOperationsTrait::observeTranslationHandshake()`](../../../framework/backend/Core/Daemon/DaemonGroupOperationsTrait.php)
+a new revision starts one bounded walk of the socket's existing strings joins.
+Repeated handshakes for that revision leave the walk alone. If the copy is
+behind, a connection-row change or [RT confirmation](transport.md#rt-snapshot-confirmation)
+wakes it. If confirmation is lost during the walk, the same finite tail
+resumes. The walk skips entries that have left or been replaced and ends if
+the socket, generation or decision changes.
+
+The first decision of a generation can use the answers of still-unanswered
+joins. If a late first answer uses an older decision, the socket master
+discards it and requests the latest confirmed one for that join once.
+A newer decision whose handshake has yet to be confirmed gets its own walk.
+`GroupTranslationDelivery` keeps the requested, queued and written revisions
+with the accepted join, including through parameter updates.
+
+The master sends the confirmed `hilos_strings_refresh` agent request to the
+existing `hilos_i18n_library`. The worker builds the content from the accepted
+language and variant in the request, even when its local copy is behind. A
+ready copy with a newer revision in that generation can retire the request.
+The answer returns to the original socket and group operation through the
+[addressed group path](../signals/subscriptions.md#group-subscription).
+The refresh reuses the accepted membership and leaves its first-use record
+alone. It goes to one socket, outside the `WS_GROUP` publication path.
+
+### Translation Checks At The Socket
+
+For local and peer returns, the socket checks the physical address and
+generation, plus the exact group entry or page opening. A numbered answer
+ahead of the RT copy waits for confirmation. A superseded one ends its own
+attempt. [`WebSocketClient::bytesToWrite()`](../../../framework/backend/Socket/Client/WebSocketClient.php)
+checks those conditions again after packing and before the first byte,
+including the owner identity on the ordinary page path. A frame whose
+write has started finishes with its original numbers. Page cancellation can
+retire an unwritten page frame while the socket's numbered handshake and
+independent strings answer remain eligible in their original order.
+For a profile section served by its person, a full answer can bind the
+second-factor group on confirmed admission. A numbered answer waiting for
+the copy binds when the confirmed write starts. Ending the subscription or
+admitting its refusal or move revokes the outstanding binding effect. A
+subsequent admitted full answer can bind the group again.
+
 ## Page Snapshots
 
 `AbstractPage::onSubscribe()` answers a subscription with one `page_response`
@@ -444,6 +490,48 @@ As a convention, do not use either hook only to send an empty subscription ack
 via `sendToUser()` with blank `SignalData` or `BrowserPageSignalData`. Hub pages
 without `PAGE_TABLES` normally carry no browser part, and their answer is the
 page's own part alone.
+
+### Page Translation Refresh
+
+[`BrowserContext::observesTranslationChange()`](../../../framework/backend/Core/Browser/Context/BrowserContext.php)
+matches an RT fact for the subscribed recipient's row in the mounted
+session connections collection, including facts from a remote copy. It reads
+the final accepted revision after changes in the flush have been grouped.
+The current opening needs a full answer if that revision is new to it.
+While the first answer is still being built, that answer uses the latest
+decision available to its attempt. A later fact for an already answered
+revision adds no full reply.
+
+After the normal page guard, the translation path discards partial
+publications accumulated for this opening and uses the existing whole-answer
+path. It runs the normal verdict again with the current route params, table
+windows and filters and books no visit. This path can run with a healthy
+page and without an ordinary data delta. When delivery already owes a
+snapshot, the same full answer can pay it under the usual
+[recovery rules](#what-a-debt-is-paid-with). Ordinary deltas use their own
+publication path.
+
+`AbstractPage::answerPageSubscription()` and `SignalRouter::runPageAnswer()`
+check the opening and decision around assembly. A newer decision for the
+same recipient can rebuild the pending attempt under the same opening.
+Until the first outcome leaves the worker, a retry uses the tab's original
+window report for any table that still lacks a committed window. A current
+window in the mirror takes precedence.
+
+If the change supersedes the first 403 or 404 in the worker queue, the
+subscription path judges the opening again, including its access guards.
+It can send a current 403 or 404 once for that opening. The page debt stays
+open and ordinary probes after that refusal remain silent. Other outcomes
+use the ordinary reporting rules, including a verified move with its own
+permission.
+
+Only a current full answer leaving the worker records its revision on the
+registration. Refusals and moves keep their normal outcomes. A numbered
+full reply is a barrier in
+[`DeliveryCoalescer`](../../../framework/backend/Socket/WebSocket/Delivery/DeliveryCoalescer.php).
+The [socket delivery checks](#translation-checks-at-the-socket) discard
+unwritten replies to an earlier opening even if the browser reopens the
+same page address.
 
 ### Rows The Serving Agent Owns
 

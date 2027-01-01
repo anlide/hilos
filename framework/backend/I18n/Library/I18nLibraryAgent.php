@@ -4,11 +4,21 @@ declare(strict_types=1);
 
 namespace Hilos\I18n\Library;
 
-use Hilos\Constants\HilosAgentType;
 use Hilos\Constants\CliCommands;
+use Hilos\Constants\HilosAgentType;
+use Hilos\Constants\HilosSignalConstants;
+use Hilos\Core\Agent\Exception\AgentUnknownSignalException;
+use Hilos\Core\Agent\Exception\InvalidAgentSignalPayloadException;
 use Hilos\Core\Agent\Hilos\AbstractHilosAgent;
+use Hilos\Core\Exception\InvalidArgumentException;
 use Hilos\Core\Exception\LogicException;
 use Hilos\Core\Exception\ValidationException;
+use Hilos\Core\Group\DTO\GroupResponseSignalData;
+use Hilos\Core\Group\DTO\GroupSubscriptionErrorSignalData;
+use Hilos\Core\Router\AgentSignalData;
+use Hilos\Core\Router\SignalSource;
+use Hilos\Core\Source\Interest\SourceInterestRegistry;
+use Hilos\Core\Source\SourceChange;
 use Hilos\Core\TruthSource\TruthSourceOperation;
 use Hilos\Database\Context\HilosDbContext;
 use Hilos\Database\Database;
@@ -22,15 +32,21 @@ use Hilos\HilosException;
 use Hilos\I18n\AvailableLanguagesAudience;
 use Hilos\I18n\Catalog\BuiltInI18nCatalog;
 use Hilos\I18n\DefaultLanguage;
-use Hilos\I18n\DTO\I18nTestLanguageCreateDTO;
 use Hilos\I18n\DTO\I18nTestCountryCreateDTO;
 use Hilos\I18n\DTO\I18nTestExampleClearDTO;
 use Hilos\I18n\DTO\I18nTestExampleInstallDTO;
+use Hilos\I18n\DTO\I18nTestLanguageCreateDTO;
 use Hilos\I18n\DTO\I18nTestLocaleCreateDTO;
 use Hilos\I18n\DTO\LocaleFormats;
+use Hilos\I18n\DTO\StringsGroupSignalData;
+use Hilos\I18n\DTO\StringsRefreshSignalData;
+use Hilos\I18n\Exception\TranslationCatalogException;
 use Hilos\I18n\I18nTestCommandConstants;
 use Hilos\I18n\LocaleTemplates;
 use Hilos\I18n\TabLanguageReassessment;
+use Hilos\I18n\Translation\TabTranslationDecision;
+use Hilos\I18n\Translation\TabTranslations;
+use Hilos\Runtime\RtStaleness;
 use Hilos\Runtime\State\Item\HilosUsedStringGroup;
 use Hilos\Socket\Command\DTO\CommandReplyDTO;
 use Hilos\Socket\Command\DTO\CommandRequestDTO;
@@ -60,6 +76,10 @@ final class I18nLibraryAgent extends AbstractHilosAgent
     ];
 
     public const string AGENT_TYPE = HilosAgentType::HILOS_I18N_LIBRARY;
+
+    public const array AGENT_SIGNALS = [
+        HilosSignalConstants::HILOS_STRINGS_REFRESH => StringsRefreshSignalData::class,
+    ];
 
     /** The test-only i18n setup is answered here because this library owns the rows of its tables. */
     public const array AGENT_COMMANDS = [
@@ -114,6 +134,33 @@ final class I18nLibraryAgent extends AbstractHilosAgent
 
     /** @var array<string, string> Existing country codes and literal correction values */
     private const array COUNTRY_NAMES_CORRECTIONS = ['gb' => 'Fixture correction', 'us' => ''];
+
+    /**
+     * @param AgentSignalData $data Internal request envelope
+     * @param string $sender Full signal source
+     * @param string $name Routed signal name
+     * @throws AgentUnknownSignalException When the library does not serve this signal from this sender
+     * @throws InvalidAgentSignalPayloadException When the declared payload is missing
+     * @throws InvalidArgumentException When the answer cannot be addressed or numbered
+     */
+    public function onSignalAgent(AgentSignalData $data, string $sender, string $name): void
+    {
+        switch ($name) {
+            case HilosSignalConstants::HILOS_STRINGS_REFRESH:
+                $request = $data->data;
+                if (!$request instanceof StringsRefreshSignalData) {
+                    throw new InvalidAgentSignalPayloadException($name, StringsRefreshSignalData::class, $request);
+                }
+                if ($sender !== SignalSource::DAEMON) {
+                    throw new AgentUnknownSignalException($name);
+                }
+                $this->refreshStrings($request);
+                return;
+
+            default:
+                throw new AgentUnknownSignalException($name);
+        }
+    }
 
     /**
      * @param CommandRequestDTO $data Command request
@@ -252,6 +299,41 @@ final class I18nLibraryAgent extends AbstractHilosAgent
         AvailableLanguagesAudience::reset();
         TabLanguageReassessment::reset();
         parent::onStop();
+    }
+
+    /**
+     * A ready local row can retire an older request. The socket master's pair supplies the texts even when this copy is behind.
+     *
+     * @param StringsRefreshSignalData $request One accepted join and translation decision
+     * @throws InvalidArgumentException When the answer cannot be addressed or numbered
+     */
+    private function refreshStrings(StringsRefreshSignalData $request): void
+    {
+        $collection = Hilos::$rt?->sessionConnectionsSource()?->getCollectionName();
+        if ($collection !== null && SourceInterestRegistry::isReady(SourceChange::KIND_RT, $collection)
+            && RtStaleness::staleSince($collection, $request->acceptKey) === null) {
+            $local = TabTranslationDecision::capture($request->acceptKey);
+            if ($local?->generation === $request->membershipGeneration && $local->revision > $request->translationRevision) {
+                return;
+            }
+        }
+
+        try {
+            $catalog = Hilos::translationCatalog();
+            $group = $catalog?->group($request->catalogKey())
+                ?? throw new TranslationCatalogException('The accepted translation group is no longer declared');
+            $translations = TabTranslations::forDecision($catalog, $request->languageId, $request->variantLocaleId);
+            $answer = new GroupResponseSignalData(
+                $request->group, StringsGroupSignalData::fromGroup($group, $translations?->reader), $request->translationRevision,
+            );
+        } catch (Throwable $failure) {
+            Logger::error("Cannot refresh group {$request->group}: {$failure->getMessage()}");
+            $answer = GroupSubscriptionErrorSignalData::internalError($request->group, $request->translationRevision);
+        }
+        Hilos::$sr->queueGroupSubscriptionAnswer(
+            $this->getAgentSignalSource(), $request->acceptKey, $answer, $request->membershipGeneration, $request->groupOperationId,
+            acceptedGroup: $request->group,
+        );
     }
 
     /**

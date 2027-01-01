@@ -12,6 +12,21 @@
           "message": "Authentication is required."
         }
       }
+    },
+    "translation-refresh": {
+      "from": "server",
+      "frame": {
+        "type": "subscription_page_error",
+        "data": {
+          "page": "hilos_settings",
+          "translationRevision": 2,
+          "translationOpening": 2,
+          "httpCode": 401,
+          "errorCode": "unauthorized",
+          "title": "Unauthorized",
+          "message": "Authentication is required."
+        }
+      }
     }
   }
 }

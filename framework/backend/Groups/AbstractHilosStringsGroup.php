@@ -23,7 +23,9 @@ use Hilos\I18n\DTO\StringsGroupSignalData;
 use Hilos\I18n\Exception\TranslationCatalogException;
 use Hilos\I18n\Exception\TranslationDeclarationException;
 use Hilos\I18n\Exception\UndeclaredTranslationException;
+use Hilos\I18n\Translation\TabTranslationDecision;
 use Hilos\I18n\Translation\TabTranslations;
+use Hilos\I18n\Translation\TranslationCatalog;
 use Hilos\I18n\Translation\TranslationGroup;
 use Hilos\Runtime\Exception\Actions\RtActionsCollectionNameNullException;
 use Hilos\Runtime\Exception\Actions\RtActionsStateCollectionNullException;
@@ -40,6 +42,8 @@ abstract class AbstractHilosStringsGroup extends AbstractGroup
 
     private readonly string $acceptKey;
 
+    private readonly TranslationCatalog $catalog;
+
     private readonly TranslationGroup $group;
 
     /**
@@ -54,8 +58,10 @@ abstract class AbstractHilosStringsGroup extends AbstractGroup
     protected function assertSubscribable(string $acceptKey, array $params): void
     {
         [, $key] = explode(GroupNameMatch::PARAM_SEPARATOR, $this->fullGroupName(), 2);
-        $this->group = Hilos::translationCatalog()?->group($key)
+        $catalog = Hilos::translationCatalog();
+        $this->group = $catalog?->group($key)
             ?? throw new GroupSubscriptionException('Unknown translation group', HttpConstants::HTTP_NOT_FOUND, GroupErrorCode::NOT_SERVED);
+        $this->catalog = $catalog;
         $this->acceptKey = $acceptKey;
     }
 
@@ -64,8 +70,6 @@ abstract class AbstractHilosStringsGroup extends AbstractGroup
      *
      * @param array<string, string> $params Ignored subscription parameters
      * @return StringsGroupSignalData Public strings for the confirmed join
-     * @throws TranslationCatalogException When the project's catalog provider cannot be read
-     * @throws TranslationDeclarationException When a catalog declaration is invalid
      * @throws UndeclaredTranslationException When the reader cannot find a declared string
      * @throws EnvException When the default language key is missing
      * @throws EnvInvalidValueException When the default language code is absent or unknown
@@ -83,7 +87,10 @@ abstract class AbstractHilosStringsGroup extends AbstractGroup
      */
     protected function buildGroupPayload(array $params): StringsGroupSignalData
     {
-        $payload = StringsGroupSignalData::fromGroup($this->group, TabTranslations::forConnection($this->acceptKey)?->reader);
+        $decision = TabTranslationDecision::capture($this->acceptKey);
+        $this->translationRevision = $decision?->revision;
+        $translations = TabTranslations::forDecision($this->catalog, $decision?->languageId, $decision?->variantLocaleId);
+        $payload = StringsGroupSignalData::fromGroup($this->group, $translations?->reader);
         Hilos::$rt->hilosUsedStringGroups->actions->markUsed($this->group->key);
 
         return $payload;

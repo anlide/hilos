@@ -187,6 +187,8 @@ export type ScopePayloadWire = z.infer<typeof scopePayloadSchema>
  */
 export const pageResponseSchema = z.looseObject({
   page: z.string().min(1),
+  translationRevision: z.int().positive().optional(),
+  translationOpening: z.int().positive().optional(),
   // Optional because a page that contributes nothing still answers: the frame
   // is the acknowledgement the routed outlet waits on, and it carries no
   // payload key at all rather than an empty map.

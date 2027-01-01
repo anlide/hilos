@@ -7,8 +7,10 @@ namespace Hilos\Tests\Integration;
 use Closure;
 use Generator;
 use Hilos\Auth\Library\AbstractSessionsLibraryAgent;
+use Hilos\Auth\Session\DTO\GuestLanguageChoiceActionDTO;
 use Hilos\Auth\Session\DTO\SessionStateSignalData;
 use Hilos\Auth\Session\DTO\TabSessionsRestateSignalData;
+use Hilos\Cluster\Connections\ConnectionOrderResult;
 use Hilos\Constants\CliCommands;
 use Hilos\Constants\EnvConstants;
 use Hilos\Constants\HilosAgentType;
@@ -20,10 +22,20 @@ use Hilos\Core\Agent\AbstractAgent;
 use Hilos\Core\Agent\Config\AgentRegistryKey;
 use Hilos\Core\Agent\Exception\AgentUnknownSignalException;
 use Hilos\Core\Agent\Exception\InvalidAgentSignalPayloadException;
+use Hilos\Core\Browser\Context\BrowserContext;
+use Hilos\Core\Catalog\CatalogProviderInterface;
 use Hilos\Core\Execution\ExecutionContext;
 use Hilos\Core\Execution\ExecutionFrame;
+use Hilos\Core\Feature\Definition\I18nFeature;
 use Hilos\Core\Feature\HilosFeature;
+use Hilos\Core\Group\DTO\GroupResponseSignalData;
+use Hilos\Core\Group\DTO\GroupSubscriptionErrorSignalData;
+use Hilos\Core\Group\GroupOperationDispatch;
+use Hilos\Core\Group\GroupSubscriptionDispatcher;
+use Hilos\Core\Page\DTO\PagePayload;
 use Hilos\Core\Router\AgentSignalData;
+use Hilos\Core\Router\SignalName;
+use Hilos\Core\Router\SignalType;
 use Hilos\Core\Router\DTO\SignalDTO;
 use Hilos\Core\Router\Destination\AgentDestination;
 use Hilos\Core\Router\SignalRouter;
@@ -42,10 +54,15 @@ use Hilos\Core\TruthSource\TruthSourceRegistry;
 use Hilos\Database\Database;
 use Hilos\Database\DatabaseException;
 use Hilos\Database\Schema\Schema;
+use Hilos\Groups\AbstractHilosStringsGroup;
 use Hilos\Hilos;
 use Hilos\HilosException;
 use Hilos\I18n\DTO\LocaleFormats;
+use Hilos\I18n\DTO\StringsRefreshSignalData;
+use Hilos\I18n\DTO\TabLadderInputs;
 use Hilos\I18n\DTO\TabLanguage;
+use Hilos\I18n\Translation\TabTranslationDecision;
+use Hilos\I18n\Translation\TranslationKey;
 use Hilos\I18n\I18nTestCommandConstants;
 use Hilos\I18n\Library\I18nLibraryAgent;
 use Hilos\I18n\MeasurementSystem;
@@ -57,6 +74,7 @@ use Hilos\Pages\I18n\Details\DTO\HilosI18nLanguageSwitchOnActionDTO;
 use Hilos\Runtime\Ordinary\RtOrdinaryAdmission;
 use Hilos\Runtime\RtRowReader;
 use Hilos\Runtime\RtRowWriter;
+use Hilos\Runtime\RtStaleness;
 use Hilos\Runtime\Snapshot\RtWork;
 use Hilos\Runtime\State\Collection\HilosSessionConnections as StateSessionConnections;
 use Hilos\Runtime\State\Item\HilosSessionConnection as StateSessionConnection;
@@ -69,10 +87,17 @@ use Hilos\Runtime\View\Item\HilosSessionConnection;
 use Hilos\Socket\Command\DTO\CommandReplyDTO;
 use Hilos\Socket\Command\DTO\CommandRequestDTO;
 use Hilos\Socket\WebSocket\DTO\HandshakeResponseSignalData;
+use Hilos\Socket\WebSocket\DTO\WebSocketGroupSubscribeSignalDTO;
 use Hilos\Socket\WebSocket\DTO\WebSocketHandshakeSignalDTO;
+use Hilos\Socket\WebSocket\DTO\WebSocketPageSubscribeSignalDTO;
+use Hilos\Socket\Worker\DTO\DaemonAgentMessageDTO;
+use Hilos\Tests\Fixtures\GroupSocketFixture;
+use Hilos\Tests\Unit\PageTranslationSocket;
 use Hilos\TruthSource\RtTruthSourceRegistry;
 use LogicException;
 use ReflectionProperty;
+
+require_once __DIR__ . '/TranslationDeliveryFixture.php';
 
 /**
  * A switch in the language reference reaches the open tabs at once, with no click and no reload (HIL-2315).
@@ -105,6 +130,7 @@ final class TabLanguageSwitchIntegrationTest extends HilosSessionIntegrationTest
     private const string TAB_LATE = 'tab-switch-late';
     private const string TAB_COUNTRY = 'tab-switch-country';
     private const string TAB_ADDRESS = 'tab-switch-address';
+    private const string STRINGS_GROUP = 'hilos_strings:Menu:more';
 
     private TabLanguageSwitchTestSessionsLibrary $sessions;
     private TabLanguageSwitchTestHost $host;
@@ -116,6 +142,319 @@ final class TabLanguageSwitchIntegrationTest extends HilosSessionIntegrationTest
 
     /** @var array<string, int> Language and locale ids by code */
     private array $ids = [];
+
+    /** A reference change can affect texts, formats alone, or neither. Independent page updates still run. */
+    public function testBothTranslationSetsFollowAvailabilityAndVariantButIgnoreFormatsAndRepeats(): void
+    {
+        $browser = $this->getMockBuilder(BrowserContext::class)->onlyMethods(['pageAccessDependsOnIdentity'])->getMock();
+        $browser->method('pageAccessDependsOnIdentity')->willReturn(true);
+        $delivery = new TranslationDeliveryFixture($this->i18n, $browser);
+        $key = self::TAB_CHOSEN;
+        $page = TranslationProfilePage::PAGE;
+        try {
+            $delivery->send(...$delivery->open($key, $page));
+            $joined = $delivery->startJoin($key, self::STRINGS_GROUP)();
+            $delivery->send($joined);
+            $operation = $joined->meta[SignalDTO::GROUP_OPERATION_ID];
+            $entry = $delivery->membership($key, self::STRINGS_GROUP, $operation);
+            $opening = Hilos::$sr->pageSubscription($key);
+            $this->assertTranslationPair($delivery->read($key), 1, 'ru-RU', 'Моя учётная запись', 'Привет из Москвы');
+
+            foreach ([
+                [2, 'en', 'My account', 'Hello', static fn () => Hilos::$db->languages['ru']->actions->switchOff()],
+                [3, 'ru-RU', 'Моя учётная запись', 'Привет из Москвы', static fn () => Hilos::$db->languages['ru']->actions->switchOn()],
+                [4, 'ru', 'Мой аккаунт', 'Привет', static fn () => Hilos::$db->locales['ru-RU']->actions->switchOff()],
+                [5, 'ru-RU', 'Моя учётная запись', 'Привет из Москвы', static fn () => Hilos::$db->locales['ru-RU']->actions->switchOn()],
+            ] as [$revision, $tag, $heading, $greeting, $switch]) {
+                $this->asLibrary($switch);
+                $events = $this->tick();
+                $this->assertStoredChoices();
+                $answers = $delivery->responses($events);
+                self::assertCount(2, $answers);
+                $delivery->send(...$answers);
+                $frames = $delivery->read($key);
+                self::assertSame($revision, $frames[TabLanguageSwitchTestHost::HANDSHAKE_RESPONSE]['data']['translationRevision']);
+                self::assertSame($revision, TabTranslationDecision::capture($key)->revision);
+                self::assertSame($opening, Hilos::$sr->pageSubscription($key));
+                self::assertSame($entry, $delivery->membership($key, self::STRINGS_GROUP, $operation));
+                self::assertSame($revision, $entry->translations->deliveredRevision);
+                unset($frames[TabLanguageSwitchTestHost::HANDSHAKE_RESPONSE]);
+                $this->assertTranslationPair($frames, $revision, $tag, $heading, $greeting);
+            }
+
+            $this->asLibrary(static function (): void {
+                Hilos::$db->locales['ru-RU']->actions->switchOff();
+                Hilos::$db->locales['ru-RU']->actions->update(self::formats('DD/MM/YYYY'));
+                Hilos::$db->locales['ru-RU']->actions->switchOn();
+            });
+            self::assertSame([], $delivery->responses($this->tick()));
+            self::assertSame([], $delivery->read($key));
+            for ($repeat = 0; $repeat < 2; ++$repeat) {
+                self::assertSame([], $delivery->responses($this->guestChoice($key, 'ru', 'ru-RU')));
+                $frames = $delivery->read($key);
+                self::assertSame([TabLanguageSwitchTestHost::HANDSHAKE_RESPONSE], array_keys($frames));
+                $state = $frames[TabLanguageSwitchTestHost::HANDSHAKE_RESPONSE]['data'];
+                self::assertSame('DD/MM/YYYY', $state['tabLanguage']['formats']['date']);
+                self::assertSame(5, $state['translationRevision']);
+                self::assertSame(5, $entry->translations->requestedRevision);
+            }
+
+            $reassess = new SignalDTO(
+                new SignalSource(SignalSource::WORKER), new SignalType(SignalTypeConstants::PAGE_ACCESS_REASSESS), new SignalName($page),
+                new WebSocketPageSubscribeSignalDTO($key, $page),
+            );
+            $delivery->handleDaemonMessage(new DaemonAgentMessageDTO($this->i18n->getId(), SignalDTO::fromArray($reassess->toArray())));
+            $delivery->send(PageTranslationSocket::take(SignalTypeConstants::WS_USER, SignalTypeConstants::PAGE_RESPONSE));
+            $rechecked = $delivery->read($key);
+            self::assertSame(['page_response'], array_keys($rechecked));
+            self::assertSame(5, $rechecked['page_response']['translationRevision']);
+            self::assertSame('Моя учётная запись', $rechecked['page_response']['payload']['data']['pageTranslations']['strings'][0]['text']);
+            $browser->publishPageData($page, $key, static fn () => new PagePayload(data: ['nickname' => 'Ada']), []);
+            $delivery->send(PageTranslationSocket::take(SignalTypeConstants::WS_USER, SignalTypeConstants::PAGE_RESPONSE));
+            self::assertSame(['page_response' => ['page' => $page, 'payload' => ['data' => ['nickname' => 'Ada']]]], $delivery->read($key));
+            self::assertSame([], $delivery->refreshes());
+            self::assertNull(Hilos::$sr->getNextQueuedSignal());
+        } finally {
+            $delivery->close();
+        }
+    }
+
+    /** The old English and intervening Russian outputs cannot settle either half of the new English decision. */
+    public function testReturningToEnglishReordersAnswersAndCoalescesAcceptedChangesBehindTheCopy(): void
+    {
+        $delivery = new TranslationDeliveryFixture($this->i18n);
+        $key = self::TAB_ENGLISH;
+        try {
+            $delivery->sockets->open($key);
+            self::assertSame([], $delivery->responses($this->guestChoice($key, 'en')));
+            self::assertSame(1, $delivery->read($key)['handshake_response']['data']['translationRevision']);
+            [$first, $completion] = $delivery->open($key, TranslationProfilePage::PAGE);
+            $joined = $delivery->startJoin($key, self::STRINGS_GROUP)();
+            $entry = $delivery->membership($key, self::STRINGS_GROUP, $joined->meta[SignalDTO::GROUP_OPERATION_ID]);
+            self::assertSame(1, $first->data->data->translationRevision);
+            self::assertSame(1, $joined->data->data->translationRevision);
+            $delivery->send($first, $completion, $joined);
+            self::assertSame(1, $entry->translations->queuedRevision);
+            self::assertNull($entry->translations->deliveredRevision);
+            $away = $delivery->responses($this->guestChoice($key, 'ru', 'ru-RU'));
+            $intermediate = $delivery->read($key);
+            self::assertSame(['handshake_response'], array_keys($intermediate));
+            self::assertSame(2, $intermediate['handshake_response']['data']['translationRevision']);
+            self::assertCount(2, $away);
+            self::assertSame('Моя учётная запись', $away[0]->data->data->payload->data['pageTranslations']['strings'][0]['text']);
+            self::assertSame('Привет из Москвы', $away[1]->data->data->payload->toArray()['strings'][0]['text']);
+            $back = $delivery->responses($this->guestChoice($key, 'en'));
+            self::assertCount(2, $back);
+            self::assertSame(3, $entry->translations->requestedRevision);
+            $delivery->send($away[1], $first, $away[0], $joined);
+            $stale = $delivery->read($key);
+            self::assertSame(['handshake_response'], array_keys($stale));
+            self::assertSame(3, $stale['handshake_response']['data']['translationRevision']);
+            self::assertNull($entry->translations->deliveredRevision);
+            $delivery->send($back[1], $back[0]);
+            $this->assertTranslationPair($delivery->read($key), 3, 'en', 'My account', 'Hello');
+            self::assertSame(3, $entry->translations->deliveredRevision);
+
+            $away = $this->guestChoice($key, 'ru', 'ru-RU');
+            self::assertSame(4, TabTranslationDecision::capture($key)->revision);
+            $back = $this->guestChoice($key, 'en');
+            self::assertSame(5, TabTranslationDecision::capture($key)->revision);
+            $delivery->awaitCopy(true);
+            $facts = array_filter([...$away, ...$back], static fn (SignalDTO $signal): bool => $signal->data instanceof RtSyncUpdatedSignalData);
+            self::assertSame([4, 5], array_values(array_map(
+                static fn (SignalDTO $signal): int => $signal->data->row[StateSessionConnection::translationRevision], $facts,
+            )));
+            $pages = $delivery->responses(array_values($facts));
+            self::assertCount(1, $pages);
+            self::assertSame(5, $pages[0]->data->data->translationRevision);
+            $delivery->send($pages[0]);
+            self::assertSame([], $delivery->read($key, waiting: true));
+            self::assertSame([], $delivery->responses($back));
+            self::assertSame(3, $entry->translations->requestedRevision);
+            $delivery->awaitCopy(false);
+            $fresh = $delivery->refreshes();
+            self::assertCount(1, $fresh);
+            $delivery->send(...$fresh);
+            $frames = $delivery->read($key);
+            self::assertSame(5, $frames['handshake_response']['data']['translationRevision']);
+            unset($frames['handshake_response']);
+            $this->assertTranslationPair($frames, 5, 'en', 'My account', 'Hello');
+            self::assertSame(5, $entry->translations->deliveredRevision);
+            self::assertSame([], $delivery->responses(array_values($facts)));
+            self::assertSame([], $delivery->read($key));
+        } finally {
+            $delivery->close();
+        }
+    }
+
+    /** The pending first page holds both parts of the language change until another opening replaces it. */
+    public function testReplacingAHeldPageKeepsTheQueuedLanguageDecisionAndItsGroupInOrder(): void
+    {
+        $delivery = new TranslationDeliveryFixture($this->i18n);
+        $key = self::TAB_ENGLISH;
+        try {
+            $join = $delivery->startJoin($key, self::STRINGS_GROUP)();
+            $delivery->send($join);
+            self::assertSame(1, $delivery->read($key)['group_response']['translationRevision']);
+            [$original, $completion] = $delivery->open($key, TranslationProfilePage::PAGE);
+            $delivery->send($original);
+            $events = $this->guestChoice($key, 'ru', 'ru-RU');
+            $decision = $this->handshakeFrames($events)[0]->data->toArray();
+            self::assertSame(2, $decision['data']['translationRevision']);
+            self::assertSame('ru', $decision['data']['tabLanguage']['languageCode']);
+            $answers = $delivery->responses($events);
+            self::assertCount(2, $answers);
+            $delivery->send(...$answers);
+            self::assertSame([], $delivery->read($key, waiting: true));
+
+            [$next, $ready] = $delivery->open($key, TranslationProfilePage::PAGE);
+            $delivery->send($completion);
+            self::assertSame([], $delivery->read($key, waiting: true));
+            $delivery->send($next, $ready);
+            $frames = $delivery->read($key);
+            self::assertSame(['handshake_response', 'group_response', 'page_response'], array_keys($frames));
+            self::assertSame($decision, $frames['handshake_response']);
+            unset($frames['handshake_response']);
+            $this->assertTranslationPair($frames, 2, 'ru-RU', 'Моя учётная запись', 'Привет из Москвы', opening: 2);
+            self::assertSame([], $delivery->read($key));
+        } finally {
+            $delivery->close();
+        }
+    }
+
+    /** Change after socket admission, before either producer replies. A later leave invalidates even a same-name result. */
+    public function testFirstPageAndJoinCatchUpOnceAndRejoiningRetiresTheOldAnswer(): void
+    {
+        $delivery = new TranslationDeliveryFixture($this->i18n);
+        $key = self::TAB_ENGLISH;
+        try {
+            $receipt = $delivery->startJoin($key, self::STRINGS_GROUP);
+            self::assertNull(Hilos::$rt->hilosUsedStringGroups['Menu:more']);
+            $page = $delivery->open($key, TranslationProfilePage::PAGE, function () use ($key, &$events): void {
+                $events = $this->guestChoice($key, 'ru', 'ru-RU');
+            });
+            $join = $receipt();
+            $operation = $join->meta[SignalDTO::GROUP_OPERATION_ID];
+            $entry = $delivery->membership($key, self::STRINGS_GROUP, $operation);
+            $mark = Hilos::$rt->hilosUsedStringGroups['Menu:more'];
+            self::assertNotNull($mark);
+            $delivery->send($join, ...$page);
+            $this->assertTranslationPair($delivery->read($key), 2, 'ru-RU', 'Моя учётная запись', 'Привет из Москвы');
+            self::assertSame([], $delivery->responses($events));
+            self::assertSame(['handshake_response'], array_keys($delivery->read($key)));
+            self::assertNull($entry->translations->requestedRevision);
+            self::assertSame(2, $entry->translations->deliveredRevision);
+
+            $answers = $delivery->responses($this->guestChoice($key, 'en'));
+            self::assertCount(2, $answers);
+            $delivery->send($answers[1]);
+            self::assertSame(3, $entry->translations->queuedRevision);
+            $delivery->leave($key, self::STRINGS_GROUP);
+            self::assertNull($delivery->membership($key, self::STRINGS_GROUP, $operation));
+            $next = $delivery->startJoin($key, self::STRINGS_GROUP)();
+            $newOperation = $next->meta[SignalDTO::GROUP_OPERATION_ID];
+            self::assertNotSame($operation, $newOperation);
+            $delivery->send($answers[0], $next);
+            $frames = $delivery->read($key);
+            self::assertSame(3, $frames['handshake_response']['data']['translationRevision']);
+            unset($frames['handshake_response']);
+            $this->assertTranslationPair($frames, 3, 'en', 'My account', 'Hello');
+            self::assertSame(2, $entry->translations->deliveredRevision);
+            self::assertSame(3, $delivery->membership($key, self::STRINGS_GROUP, $newOperation)->translations->deliveredRevision);
+            self::assertSame($mark, Hilos::$rt->hilosUsedStringGroups['Menu:more']);
+            self::assertSame([], $delivery->refreshes());
+            self::assertNull(Hilos::$sr->getNextQueuedSignal());
+        } finally {
+            $delivery->close();
+        }
+    }
+
+    public function testAnEarlyStringsRefusalHasNoDecisionEvenWhenTheTabHasOne(): void
+    {
+        $decision = TabTranslationDecision::capture(self::TAB_ENGLISH);
+        self::assertSame(1, $decision->revision);
+        foreach (['hilos_strings' => 400, 'hilos_strings:Menu' => 404] as $requested => $status) {
+            new GroupSubscriptionDispatcher($this->i18n)->dispatchSubscribe(
+                new WebSocketGroupSubscribeSignalDTO(self::TAB_ENGLISH, $requested),
+                $requested, $decision->generation, static fn (): bool => true, static function (): void {}, 'pending',
+            );
+            $queued = Hilos::$sr->takeNextQueuedSignal();
+            self::assertInstanceOf(SignalDTO::class, $queued);
+            $answer = SignalDTO::fromArray($queued->toArray());
+            self::assertSame(SignalConstants::SUBSCRIPTION_GROUP_ERROR, $answer->signalName->getName());
+            self::assertSame('pending', $answer->meta[SignalDTO::GROUP_JOIN_ATTEMPT_ID]);
+            self::assertArrayNotHasKey(SignalDTO::RESOLVED_GROUP, $answer->meta);
+            self::assertArrayNotHasKey(SignalDTO::GROUP_OPERATION_ID, $answer->meta);
+            self::assertSame(self::TAB_ENGLISH, $answer->data->targetAcceptKey);
+            $error = $answer->data->data;
+            self::assertInstanceOf(GroupSubscriptionErrorSignalData::class, $error);
+            self::assertSame($status, $error->httpCode);
+            self::assertSame($requested, $error->group);
+            self::assertArrayNotHasKey('translationRevision', $error->toArray());
+            self::assertNull(Hilos::$sr->takeNextQueuedSignal());
+        }
+    }
+
+    public function testAnAppliedJoinReadsTheDecisionAtReceiptAndKeepsItsNumberOnFailureOrClear(): void
+    {
+        $socket = new GroupSocketFixture();
+        $socket->open(self::TAB_ENGLISH);
+        try {
+            $this->asLibrary(function () use ($socket): void {
+                $first = $this->answerJoin($socket, fn () => $this->decide($this->ids['ru'], $this->ids['ru-UA-locale'], 2));
+                self::assertInstanceOf(GroupResponseSignalData::class, $first);
+                self::assertSame(2, $first->translationRevision);
+                self::assertSame('ru-UA', $first->payload->toArray()['strings'][0]['tag']);
+                self::assertNotNull(Hilos::$rt->hilosUsedStringGroups['Menu:more']);
+
+                try {
+                    $failure = $this->answerJoin($socket, static function (): void {
+                        putenv(EnvConstants::HILOS_DEFAULT_LANGUAGE->name . '=');
+                    });
+                    self::assertEquals(new GroupSubscriptionErrorSignalData(
+                        self::STRINGS_GROUP, 500, 'internal_error', 'Internal error during group subscription', 2,
+                    ), $failure);
+                } finally {
+                    putenv(EnvConstants::HILOS_DEFAULT_LANGUAGE->name . '=en');
+                }
+                $empty = $this->answerJoin($socket, fn () => $this->decide(null, null, 3));
+                self::assertInstanceOf(GroupResponseSignalData::class, $empty);
+                self::assertSame(3, $empty->translationRevision);
+                self::assertSame(['strings' => []], $empty->payload->toArray());
+            });
+        } finally {
+            $socket->close();
+        }
+    }
+
+    public function testRefreshUsesTheRequestedVariantAndOnlyAConfirmedNewerDecisionRetiresIt(): void
+    {
+        $decision = TabTranslationDecision::capture(self::TAB_ENGLISH);
+        self::assertSame(1, $decision->revision);
+        $request = new StringsRefreshSignalData(
+            self::TAB_ENGLISH, self::STRINGS_GROUP, $decision->generation, 'join', 2, $this->ids['ru'], $this->ids['ru-UA-locale'],
+        );
+        $answer = $this->refresh($request);
+        self::assertSame(2, $answer->translationRevision);
+        self::assertSame([
+            'key' => 'greeting', 'tag' => 'ru-UA', 'params' => [], 'number' => null, 'text' => 'Привет из Киева',
+        ], $answer->payload->toArray()['strings'][0]);
+        self::assertTrue($decision->isCurrent(self::TAB_ENGLISH));
+
+        $this->decide($this->ids['ru'], $this->ids['ru-UA-locale'], 2);
+        $this->decide($this->ids['ru'], $this->ids['ru-RU-locale'], 3);
+        self::assertNull($this->refresh($request));
+        RtStaleness::mark(TabLanguageSwitchTestRuntime::tabLanguageSwitchConnections, [self::TAB_ENGLISH], 1.0);
+        try {
+            self::assertEquals($answer, $this->refresh($request));
+        } finally {
+            RtStaleness::clear(TabLanguageSwitchTestRuntime::tabLanguageSwitchConnections, [self::TAB_ENGLISH]);
+        }
+        $empty = $this->refresh(new StringsRefreshSignalData(self::TAB_ENGLISH, self::STRINGS_GROUP, $decision->generation, 'join', 4, null, null));
+        self::assertSame(4, $empty->translationRevision);
+        self::assertSame(['strings' => []], $empty->payload->toArray());
+        self::assertNull(Hilos::$rt->hilosUsedStringGroups['Menu:more']);
+    }
 
     /** @throws HilosException When the reference, a handshake or a delivery hop fails */
     public function testSwitchingALanguageOffFromItsCardMovesItsTabsAndSwitchingItOnBringsThemBack(): void
@@ -426,7 +765,7 @@ final class TabLanguageSwitchIntegrationTest extends HilosSessionIntegrationTest
         $this->previousRuntime = Hilos::$rt;
         Hilos::$sr = new TabLanguageSwitchTestRouter();
         Hilos::$rt = new TabLanguageSwitchTestRuntime();
-        Hilos::$rt->mountFeatureRuntime([]);
+        Hilos::$rt->mountFeatureRuntime([new I18nFeature()]);
         Hilos::$rt->configure();
         Hilos::$rt->bindStateCollectionNames();
         Hilos::$rt->declareProcessWideReads();
@@ -488,6 +827,126 @@ final class TabLanguageSwitchIntegrationTest extends HilosSessionIntegrationTest
         Schema::reset();
 
         parent::tearDown();
+    }
+
+    /**
+     * @param string $key Guest connection
+     * @param string $language Available language code
+     * @param ?string $locale Explicit region, if selected
+     * @return list<SignalDTO> Session state, actual RT changes and stamped handshake
+     */
+    private function guestChoice(string $key, string $language, ?string $locale = null): array
+    {
+        $action = HilosSignalConstants::HILOS_GUEST_LANGUAGE_CHOICE;
+        $dto = Hilos::$sr->createAgentActionPayloadDTO($action, [
+            GuestLanguageChoiceActionDTO::languageId => $this->ids[$language],
+            GuestLanguageChoiceActionDTO::localeId => $locale === null ? null : $this->ids[$locale . '-locale'],
+        ], $this->sessions::AGENT_TYPE);
+        self::assertInstanceOf(GuestLanguageChoiceActionDTO::class, $dto);
+        ExecutionContext::run(new ExecutionFrame(agentId: $this->sessions->getId(), acceptKey: $key),
+            fn () => $this->sessions->onAgentAction($key, $action, $dto));
+        $frames = $this->carryFrames();
+        $this->assertTold($frames, [$key => [$language, $locale ?? $language]]);
+        return $frames;
+    }
+
+    /**
+     * @param array<string, array<string, mixed>> $frames Physical deliveries indexed by unique type
+     * @param int $revision Decision shared by both parts
+     * @param string $tag Text variant
+     * @param string $heading Own page text
+     * @param string $greeting Group text
+     * @param int $opening Browser subscription ordinal on this socket
+     */
+    private function assertTranslationPair(array $frames, int $revision, string $tag, string $heading, string $greeting, int $opening = 1): void
+    {
+        self::assertCount(2, $frames);
+        $page = $frames['page_response'];
+        self::assertSame(TranslationProfilePage::PAGE, $page['page']);
+        self::assertSame($opening, $page['translationOpening']);
+        self::assertSame($revision, $page['translationRevision']);
+        self::assertSame($tag === 'en' ? 'Profile' : 'Профиль', $page['payload']['data']['pageLabel']);
+        self::assertSame([
+            'strings' => [['key' => 'profile_heading', 'tag' => $tag, 'params' => [], 'number' => null, 'text' => $heading]],
+            'nouns' => [],
+        ], $page['payload']['data']['pageTranslations']);
+        self::assertSame([
+            'group' => self::STRINGS_GROUP, 'translationRevision' => $revision,
+            'payload' => ['strings' => [['key' => 'greeting', 'tag' => $tag, 'params' => [], 'number' => null, 'text' => $greeting]]],
+        ], $frames['group_response']);
+    }
+
+    /**
+     * @param GroupSocketFixture $socket Live master applying the actual join order
+     * @param Closure(): void $beforeReceipt Change between application and assembly
+     * @return GroupResponseSignalData|GroupSubscriptionErrorSignalData Restored response to the accepted operation
+     */
+    private function answerJoin(GroupSocketFixture $socket, Closure $beforeReceipt): GroupResponseSignalData|GroupSubscriptionErrorSignalData
+    {
+        $generation = TabTranslationDecision::capture(self::TAB_ENGLISH)->generation;
+        new GroupSubscriptionDispatcher($this->i18n)->dispatchSubscribe(
+            new WebSocketGroupSubscribeSignalDTO(self::TAB_ENGLISH, self::STRINGS_GROUP),
+            self::STRINGS_GROUP, $generation, static fn (): bool => true, static function (): void {},
+        );
+        $order = Hilos::$sr->takeNextQueuedSignal();
+        self::assertInstanceOf(GroupOperationDispatch::class, $order);
+        self::assertNull(Hilos::$sr->takeNextQueuedSignal());
+        $receipt = $socket->apply($order);
+        self::assertSame(ConnectionOrderResult::Applied, $receipt->groupResult);
+        self::assertNotNull($receipt->groupOperationId);
+        $beforeReceipt();
+        ($order->complete)($receipt->groupResult, $receipt->groupOperationId);
+        $answers = array_values(array_filter(
+            $this->carryFrames(), static fn (SignalDTO $signal): bool => $signal->data instanceof WebSocketSignalData,
+        ));
+        self::assertCount(1, $answers);
+        self::assertSame(self::TAB_ENGLISH, $answers[0]->data->targetAcceptKey);
+        self::assertSame([
+            SignalDTO::GROUP_MEMBERSHIP_GENERATION => $generation, SignalDTO::GROUP_OPERATION_ID => $receipt->groupOperationId,
+            SignalDTO::RESOLVED_GROUP => self::STRINGS_GROUP,
+        ], SignalDTO::groupMeta($answers[0]->meta));
+
+        return $answers[0]->data->data;
+    }
+
+    /**
+     * @param StringsRefreshSignalData $request Socket decision independent of the worker copy
+     * @return ?GroupResponseSignalData Addressed answer, absent for a superseded request
+     */
+    private function refresh(StringsRefreshSignalData $request): ?GroupResponseSignalData
+    {
+        Hilos::$sr->queueSignal(
+            new SignalSource(SignalSource::DAEMON), new SignalType(SignalTypeConstants::AGENT_SIGNAL),
+            new SignalName(HilosSignalConstants::HILOS_STRINGS_REFRESH), new AgentSignalData($request),
+        );
+        $frames = $this->carryFrames();
+        self::assertEquals($request, $frames[0]->data->data);
+        if (count($frames) === 1) {
+            return null;
+        }
+        self::assertCount(2, $frames);
+        self::assertSame(SignalTypeConstants::GROUP_RESPONSE, $frames[1]->signalName->getName());
+        self::assertSame(self::TAB_ENGLISH, $frames[1]->data->targetAcceptKey);
+        self::assertSame('join', $frames[1]->meta[SignalDTO::GROUP_OPERATION_ID]);
+
+        return $frames[1]->data->data;
+    }
+
+    /**
+     * @param ?int $languageId Accepted language
+     * @param ?int $localeId Accepted formatting locale
+     * @param int $revision Expected revision on the current connection
+     */
+    private function decide(?int $languageId, ?int $localeId, int $revision): void
+    {
+        $tabs = Hilos::$rt->tabLanguageSwitchConnections;
+        self::assertSame($revision, ExecutionContext::run(
+            new ExecutionFrame(agentId: $this->host->getId()),
+            static fn () => $tabs->actions->setTabLanguage(
+                self::TAB_ENGLISH, TabLadderInputs::fromRow($tabs[self::TAB_ENGLISH]), $languageId, $localeId,
+            ),
+        ));
+        $this->carryFrames();
     }
 
     /**
@@ -723,6 +1182,7 @@ final class TabLanguageSwitchIntegrationTest extends HilosSessionIntegrationTest
             $agent = match ($destinations[0]->agentType) {
                 TabLanguageSwitchTestSessionsLibrary::AGENT_TYPE => $this->sessions,
                 TabLanguageSwitchTestHost::AGENT_TYPE => $this->host,
+                HilosAgentType::HILOS_I18N_LIBRARY => $this->i18n,
                 default => self::fail('Unexpected destination: ' . $destinations[0]->agentType),
             };
             ExecutionContext::run(new ExecutionFrame(agentId: $agent->getId()), static fn () => $agent->onSignalAgent(
@@ -874,7 +1334,39 @@ abstract class TabLanguageSwitchTestHilos extends Hilos
         HilosAgentType::HILOS_I18N_LIBRARY => [AgentRegistryKey::WORKER => I18nLibraryAgent::class],
     ];
 
+    public const array PAGES = [TranslationProfilePage::PAGE => TranslationProfilePage::class];
+    public const array GROUPS = [TabLanguageSwitchTestStrings::GROUP => TabLanguageSwitchTestStrings::class];
+
     protected const array FEATURES = [HilosFeature::I18N];
+    protected const ?string TRANSLATION_CATALOG = TabLanguageSwitchTestCatalog::class;
+}
+
+final class TabLanguageSwitchTestStrings extends AbstractHilosStringsGroup
+{
+    public const string SUBSCRIPTION_AGENT_TYPE = HilosAgentType::HILOS_I18N_LIBRARY;
+}
+
+final class TabLanguageSwitchTestCatalog implements CatalogProviderInterface
+{
+    /** @return array<string, mixed> A key containing a separator and two distinct text variants */
+    public static function getCatalog(): array
+    {
+        return [
+            ...TranslationProfileCatalog::getCatalog(),
+            TranslationKey::GROUPS => [
+                'Menu:more' => [
+                    TranslationKey::PURPOSE => 'Regional menu',
+                    TranslationKey::STRINGS => [
+                        'greeting' => [
+                            TranslationKey::TEXT => [
+                                'ru-UA' => 'Привет из Киева', 'ru-RU' => 'Привет из Москвы', 'ru' => 'Привет', 'en' => 'Hello',
+                            ],
+                        ],
+                    ],
+                ],
+            ],
+        ];
+    }
 }
 
 /** Uses ordinary topology resolution against the fixture project registry. */

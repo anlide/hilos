@@ -18,7 +18,6 @@ use stdClass;
 final class DeliveryCoalescer
 {
     private const string PAGE_FRAME_PREFIX = 'subscription_page_';
-    private const string PAGE_FRAME_ERROR = 'subscription_page_error';
 
     /** @var array<int, DeliveryFrame> Ordered survivors; replaced positions are removed */
     private array $frames = [];
@@ -164,7 +163,7 @@ final class DeliveryCoalescer
         }
         $body = $envelope->{SignalPayloadConstants::FIELD_DATA};
         $type = $frame->getType();
-        if (str_starts_with($type, self::PAGE_FRAME_PREFIX) && $type !== self::PAGE_FRAME_ERROR
+        if (str_starts_with($type, self::PAGE_FRAME_PREFIX) && $type !== DeliveryFrame::PAGE_FRAME_ERROR
             && !$body instanceof stdClass
         ) {
             return serialize([$type, null, null]);
@@ -180,7 +179,7 @@ final class DeliveryCoalescer
         if ($tableKey !== null && !is_string($tableKey)) {
             return null;
         }
-        if (str_starts_with($type, self::PAGE_FRAME_PREFIX) && $type !== self::PAGE_FRAME_ERROR) {
+        if (str_starts_with($type, self::PAGE_FRAME_PREFIX) && $type !== DeliveryFrame::PAGE_FRAME_ERROR) {
             return serialize([$type, $page, $tableKey]);
         }
         if (!is_string($page)) {

@@ -12,7 +12,9 @@ use Hilos\Auth\Library\AbstractSessionsLibraryAgent;
 use Hilos\Auth\Method\AuthMethodDirectory;
 use Hilos\Auth\Method\AuthMethodSettingsCatalog;
 use Hilos\Auth\Method\PasskeyAddressPolicy;
+use Hilos\Auth\Session\AbstractSessionConnectionsAgent;
 use Hilos\Auth\Session\DTO\SessionStateSignalData;
+use Hilos\Cluster\Connections\ConnectionOrderResult;
 use Hilos\Constants\EnvConstants;
 use Hilos\Constants\HilosSignalConstants;
 use Hilos\Constants\HttpConstants;
@@ -28,6 +30,7 @@ use Hilos\Core\Execution\ExecutionFrame;
 use Hilos\Core\Feature\Definition\AuthFeature;
 use Hilos\Core\Feature\HilosFeature;
 use Hilos\Core\Group\DTO\GroupLeaveAllSignalData;
+use Hilos\Core\Group\GroupOperationDispatch;
 use Hilos\Core\Router\AgentSignalData;
 use Hilos\Core\Router\Destination\AgentDestination;
 use Hilos\Core\Router\DTO\SignalDTO;
@@ -58,6 +61,7 @@ use Hilos\Hilos;
 use Hilos\HilosException;
 use Hilos\I18n\DTO\LocaleFormats;
 use Hilos\I18n\MeasurementSystem;
+use Hilos\I18n\Translation\TabTranslations;
 use Hilos\I18n\Weekday;
 use Hilos\Runtime\Ordinary\RtOrdinaryAdmission;
 use Hilos\Runtime\RtRowReader;
@@ -74,6 +78,7 @@ use Hilos\Runtime\View\Collection\HilosSessionConnections;
 use Hilos\Runtime\View\Context\RtContext;
 use Hilos\Runtime\View\Item\HilosSessionConnection;
 use Hilos\Socket\WebSocket\DTO\HandshakeResponseSignalData;
+use Hilos\Socket\WebSocket\DTO\WebSocketCloseSignalDTO;
 use Hilos\Socket\WebSocket\DTO\WebSocketHandshakeSignalDTO;
 use Hilos\Tests\Fixtures\WireContract;
 use Hilos\Tests\Fixtures\WireContractCase;
@@ -93,20 +98,10 @@ use ReflectionProperty;
  * through the daemon's real frame encoder. The harness is the form of
  * {@see TabLanguageHandshakeIntegrationTest}, copied so the two cases stand apart.
  *
- * The cases, which run in the file's order: a guest, whose tab connects before the default language,
- * Spanish, has its row - the reference holds German alone then - and is told no language; a signed-in
- * person who chose German, keeps a theme and a time zone of their own, and opened the page on the German
- * language address, after Spanish has its row; a person an administrator took over, told the default; and
- * that administrator signed in on a node in admin view mode, under settings the case writes - theme
- * switching off with a dark default, a passkey allowed to start an account on an unproven address, every
- * impersonation setting off its default - so none of those blocks is what the browser reads in its absence.
- * It runs last: until then the settings table is empty and the mode is off, so the earlier cases carry the
- * framework's defaults.
- * Every input is the test's: the people, the sessions, the reference, the language addresses, the mail
- * transport the code-delivery answer reads, the one sign-in method the project wires, a password, the
- * settings and the mode. No case carries a photo, a pending ack, an unfinished registration step or an
- * "Access closed" card: the fixture project declares no profile photo feature, and the other three come
- * from flows outside the handshake.
+ * The guest connects first without I18N and then with it. Until the person case seeds Spanish,
+ * the default language has no row, including during registration. The person chose German and
+ * opened the German address. The impersonated person uses the default language. The administrator
+ * connects last, after changes to the admin view mode, theme, passkey and impersonation settings.
  */
 final class HandshakeResponseIntegrationTest extends HilosSessionIntegrationTestCase
 {
@@ -173,6 +168,17 @@ final class HandshakeResponseIntegrationTest extends HilosSessionIntegrationTest
     public function testSendsTheHandshakeResponseFramesOfItsWireContractSample(): void
     {
         WireContract::read('frame/handshake_response.json')->prove([
+            'without-i18n' => function (WireContractCase $case): void {
+                $app = new ReflectionProperty(Hilos::class, 'appClass');
+                $app->setValue(null, HandshakeResponseWithoutI18nTestHilos::class);
+                try {
+                    $signal = $this->handshakeResponse(self::TAB_GUEST, self::TOKEN_GUEST);
+                    self::assertNull($signal->data->data->translationRevision);
+                    $case->assertSent(WireContractServer::frame($signal));
+                } finally {
+                    $app->setValue(null, HandshakeResponseTestHilos::class);
+                }
+            },
             'guest' => fn (WireContractCase $case) => $case->assertSent(
                 WireContractServer::frame($this->handshakeResponse(self::TAB_GUEST, self::TOKEN_GUEST)),
             ),
@@ -255,6 +261,80 @@ final class HandshakeResponseIntegrationTest extends HilosSessionIntegrationTest
         self::assertInstanceOf(GroupLeaveAllSignalData::class, $leave);
         self::assertSame([self::TAB_GUEST], $leave->acceptKeys);
         self::assertSame($previousGeneration, $leave->throughMembershipGeneration);
+    }
+
+    public function testTheSameLanguageNeedsAcceptanceAfterIdentityChangesAndCloseEndsTheRow(): void
+    {
+        $this->seedLanguage('es', 'Español');
+        $guest = $this->handshakeResponse(self::TAB_GUEST, self::TOKEN_GUEST, self::ORIGIN_DE);
+        self::assertSame(1, $guest->data->data->translationRevision);
+        $row = Hilos::$rt->handshakeResponseConnections[self::TAB_GUEST];
+        self::assertSame(0, $row->translationGeneration);
+        $language = TabTranslations::forConnection(self::TAB_GUEST);
+        self::assertNotNull($language);
+        $session = Hilos::$db->sessions->findByToken(self::TOKEN_PERSON);
+        self::assertNotNull($session);
+        $owner = new ExecutionFrame(agentId: $this->host->getId());
+        ExecutionContext::run(
+            $owner,
+            static fn () => $row->actions->applySessionIdentity($session->id, $session->userId, $session->token),
+        );
+        self::assertSame(1, $row->membershipGeneration);
+        self::assertSame(0, $row->translationGeneration);
+        self::assertSame(1, $row->translationRevision);
+        self::assertSame($language->languageId, $row->languageId);
+        self::assertNull(TabTranslations::forConnection(self::TAB_GUEST));
+
+        $person = $this->handshakeResponse(self::TAB_GUEST, self::TOKEN_PERSON, self::ORIGIN_DE);
+        self::assertSame($guest->data->data->tabLanguage, $person->data->data->tabLanguage);
+        self::assertSame(2, $person->data->data->translationRevision);
+        self::assertSame(1, $row->translationGeneration);
+        self::assertSame($language->languageId, TabTranslations::forConnection(self::TAB_GUEST)?->languageId);
+
+        ExecutionContext::run($owner, function () use ($session): void {
+            $this->host->onSignalConnectionClose(new WebSocketCloseSignalDTO(self::TAB_GUEST), 'test', 'close');
+            $frame = new SessionStateSignalData($session->token, $session->id, $session->userId, [self::TAB_GUEST]);
+            $this->host->onSignalAgent(new AgentSignalData($frame), 'test', HilosSignalConstants::HILOS_SESSION_STATE);
+        });
+        self::assertNull(Hilos::$rt->handshakeResponseConnections[self::TAB_GUEST]);
+        foreach ($this->carryFrames() as $signal) {
+            self::assertNotSame(HandshakeResponseTestHost::HANDSHAKE_RESPONSE, $signal->signalName->getName());
+        }
+    }
+
+    public function testADeferredGuestResponseKeepsTheDecisionItWasQueuedWith(): void
+    {
+        $this->seedLanguage('es', 'Español');
+        $first = $this->handshakeResponse(self::TAB_GUEST, self::TOKEN_GUEST);
+        $session = Hilos::$db->sessions->findByToken(self::TOKEN_GUEST);
+        self::assertNotNull($session);
+        $frame = new SessionStateSignalData($session->token, $session->id, null, [self::TAB_GUEST]);
+        ExecutionContext::run(new ExecutionFrame(agentId: $this->host->getId()), fn () => $this->host->sendHandshakeResponse(
+            HandshakeResponseTestHost::HANDSHAKE_RESPONSE, self::TAB_GUEST, new HandshakeResponseSignalData(), $frame,
+        ));
+        $operation = Hilos::$sr->getNextQueuedSignal();
+        self::assertInstanceOf(GroupOperationDispatch::class, $operation);
+        $queued = Hilos::$sr->getNextQueuedSignal();
+        self::assertNotNull($queued);
+        $receipt = Hilos::$sr->groupReplyReceipt($queued);
+        self::assertNotNull($receipt);
+        self::assertSame($operation->socketReplies, $receipt);
+        self::assertTrue($receipt->isPending());
+        $receipt->hold($queued);
+
+        $next = $this->handshakeResponse(self::TAB_GUEST, self::TOKEN_GUEST, self::ORIGIN_DE);
+        self::assertSame(2, $next->data->data->translationRevision);
+        self::assertNotSame($first->data->data->tabLanguage, $next->data->data->tabLanguage);
+
+        ($operation->complete)(ConnectionOrderResult::Absent, null);
+        $released = $receipt->takeReplies();
+        self::assertCount(1, $released);
+        $restored = SignalDTO::fromArray($released[0]->toArray());
+        self::assertInstanceOf(WebSocketSignalData::class, $restored->data);
+        self::assertSame(self::TAB_GUEST, $restored->data->targetAcceptKey);
+        self::assertInstanceOf(HandshakeResponseSignalData::class, $restored->data->data);
+        self::assertSame(1, $restored->data->data->translationRevision);
+        self::assertSame($first->data->data->tabLanguage, $restored->data->data->tabLanguage);
     }
 
     /** @throws HilosException When the schema or fixture setup fails */
@@ -367,10 +447,13 @@ final class HandshakeResponseIntegrationTest extends HilosSessionIntegrationTest
             static fn (SignalDTO $signal): bool => $signal->signalName->getName() === HandshakeResponseTestHost::HANDSHAKE_RESPONSE,
         ));
         self::assertCount(1, $responses);
+        self::assertEquals($this->host->getAgentSignalSource(), $responses[0]->signalSource);
+        self::assertSame([], $responses[0]->meta);
         self::assertSame(SignalTypeConstants::WS_USER, $responses[0]->signalType->getType());
         self::assertInstanceOf(WebSocketSignalData::class, $responses[0]->data);
         self::assertSame($acceptKey, $responses[0]->data->targetAcceptKey);
         self::assertInstanceOf(HandshakeResponseSignalData::class, $responses[0]->data->data);
+        self::assertSame(Hilos::$rt->handshakeResponseConnections[$acceptKey]->translationRevision, $responses[0]->data->data->translationRevision);
 
         return $responses[0];
     }
@@ -436,6 +519,10 @@ final class HandshakeResponseIntegrationTest extends HilosSessionIntegrationTest
         $frames = [];
         while (($queued = Hilos::$sr->getNextQueuedSignal()) !== null) {
             $signal = SignalDTO::fromArray($queued->toArray());
+            self::assertEquals($queued->signalSource, $signal->signalSource);
+            self::assertSame($queued->signalName->getName(), $signal->signalName->getName());
+            self::assertSame($queued->signalType->getType(), $signal->signalType->getType());
+            self::assertSame($queued->meta, $signal->meta);
             $frames[] = $signal;
             if ($signal->signalType->getType() !== SignalTypeConstants::AGENT_SIGNAL) {
                 continue;
@@ -483,16 +570,17 @@ final class HandshakeResponseTestSessionsLibrary extends AbstractSessionsLibrary
 }
 
 /** Minimal project session receiver, using the framework's identity builder and stamped send. */
-final class HandshakeResponseTestHost extends AbstractAgent
+final class HandshakeResponseTestHost extends AbstractSessionConnectionsAgent
 {
     public const string AGENT_TYPE = 'handshake_response_test_host';
     public const string HANDSHAKE_RESPONSE = 'handshake_response';
     public const array AGENT_SIGNALS = [HilosSignalConstants::HILOS_SESSION_STATE => SessionStateSignalData::class];
     public const array OWNS_RT = [HandshakeResponseTestRuntime::handshakeResponseConnections => TruthSourceOperation::ALL];
 
-    /** No lifecycle cleanup is needed in this in-process fixture. */
-    public function onStop(): void
+    /** @return string Signal carrying this project's handshake */
+    protected function sessionHandshakeSignalName(): string
     {
+        return self::HANDSHAKE_RESPONSE;
     }
 
     /**
@@ -509,17 +597,7 @@ final class HandshakeResponseTestHost extends AbstractAgent
                 if (!$data->data instanceof SessionStateSignalData) {
                     throw new InvalidAgentSignalPayloadException($name, SessionStateSignalData::class, $data->data);
                 }
-                $state = $data->data;
-                $identity = $this->handshakeIdentity($state);
-                $connections = Hilos::$rt->handshakeResponseConnections;
-                foreach ($connections->acceptKeysForSessionFrame($state->acceptKeys, $state->sessionToken) as $acceptKey) {
-                    if (!isset($connections[$acceptKey])) {
-                        $connections->actions->register($acceptKey, $state->userId, $state->sessionToken, $state->sessionId);
-                    } else {
-                        $connections[$acceptKey]->actions->bindUser($state->userId);
-                    }
-                    $this->sendHandshakeResponse(self::HANDSHAKE_RESPONSE, $acceptKey, $identity, $state);
-                }
+                $this->applySessionState($data->data);
                 return;
             default:
                 throw new AgentUnknownSignalException($name);
@@ -538,6 +616,12 @@ abstract class HandshakeResponseTestHilos extends Hilos
     protected const array FEATURES = [HilosFeature::I18N];
 
     protected const string AUTH_METHOD_DIRECTORY = HandshakeResponseTestAuthMethodDirectory::class;
+}
+
+/** Same handshake and sign-in configuration with the language feature off. */
+abstract class HandshakeResponseWithoutI18nTestHilos extends HandshakeResponseTestHilos
+{
+    protected const array FEATURES = [];
 }
 
 /** The settings a handshake response is stamped with: impersonation, theme and the sign-in method set, at their defaults. */

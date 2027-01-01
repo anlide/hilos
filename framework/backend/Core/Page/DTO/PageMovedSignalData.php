@@ -5,9 +5,11 @@ declare(strict_types=1);
 namespace Hilos\Core\Page\DTO;
 
 use Hilos\BaseDTO;
+use Hilos\Core\Exception\InvalidArgumentException;
 use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\Core\Page\Exception\PageMovedException;
 use Hilos\Core\Router\SignalDataInterface;
+use Hilos\I18n\Translation\TabTranslationDecision;
 use stdClass;
 
 /**
@@ -31,6 +33,7 @@ final class PageMovedSignalData extends BaseDTO implements SignalDataInterface
 
     /** Wire key for every route param of the new address. */
     public const string targetParams = 'targetParams';
+    public const string translationRevision = 'translationRevision';
 
     /**
      * Creates page moved signal data.
@@ -39,13 +42,19 @@ final class PageMovedSignalData extends BaseDTO implements SignalDataInterface
      * @param array<string, mixed> $params Params that were judged, as the subscription holds them
      * @param string $targetPage Page the address moved to
      * @param array<string, string> $targetParams Every route param of the new address
+     * @param ?int $translationRevision Decision accepted for this connection, absent on unnumbered answers
+     * @throws InvalidArgumentException When the revision is outside the browser integer range
      */
     public function __construct(
         public readonly string $page,
         public readonly array $params,
         public readonly string $targetPage,
         public readonly array $targetParams,
+        public readonly ?int $translationRevision = null,
     ) {
+        if ($translationRevision !== null && !TabTranslationDecision::isSafeNumber($translationRevision)) {
+            throw new InvalidArgumentException('Translation revision must be a positive safe integer');
+        }
     }
 
     /**
@@ -62,14 +71,15 @@ final class PageMovedSignalData extends BaseDTO implements SignalDataInterface
             self::params => (object) $this->params,
             self::targetPage => $this->targetPage,
             self::targetParams => (object) $this->targetParams,
+            ...($this->translationRevision === null ? [] : [self::translationRevision => $this->translationRevision]),
         ];
     }
 
     /**
      * Creates the answer from array.
      *
-     * All four keys are required. Both pages must be non-empty text, the judged params a map,
-     * and the target params a map of non-empty strings.
+     * Both addresses are required. Both pages must be non-empty text, the judged params a map,
+     * and the target params a map of non-empty strings. The translation revision is optional.
      *
      * @param array<string, mixed> $data Source data
      * @return static Moved answer
@@ -77,6 +87,11 @@ final class PageMovedSignalData extends BaseDTO implements SignalDataInterface
      */
     public static function fromArray(array $data): static
     {
+        $revision = array_key_exists(self::translationRevision, $data) ? self::requireInt($data, self::translationRevision) : null;
+        if ($revision !== null && !TabTranslationDecision::isSafeNumber($revision)) {
+            throw new InvalidFormatException('Translation revision must be a positive safe integer');
+        }
+
         // toArray() keeps an empty map as {} through JSON, and the typed IPC envelope also
         // roundtrips the array directly, before JSON has turned the object into an array.
         foreach ([self::params, self::targetParams] as $mapKey) {
@@ -109,6 +124,7 @@ final class PageMovedSignalData extends BaseDTO implements SignalDataInterface
             params: $params,
             targetPage: $targetPage,
             targetParams: $targetParams,
+            translationRevision: $revision,
         );
     }
 }

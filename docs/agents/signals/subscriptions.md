@@ -85,12 +85,35 @@ The public `PARAM` group family `hilos_strings:<key>` admits guests and
 signed-in tabs. For example, `hilos_strings:layout` selects the `layout` group
 in the merged translation catalog. The entire case-sensitive suffix names the
 group; subscription params do not choose a language or supply string values.
-After the socket master applies the join, the library sends one
-`group_response` for the accepted full name to that connection, using its
-recorded language and locale. An explicit repeat join answers again with the
-tab's current pair. See
-[interface translations](../architecture/language-and-region.md#interface-translations)
+After the socket master reports `Applied`,
+`AbstractHilosStringsGroup::buildGroupPayload()` reads the accepted language,
+text variant and revision for the current generation. The library sends one
+addressed `group_response` for the accepted full name. An explicit repeat join
+answers under a fresh entry. A current entry also receives an
+[addressed refresh](../architecture/browser-source-fanout.md#addressed-strings-refresh)
+when the tab accepts a new translation decision. The entry and its refresh
+survive page navigation. Leaving, replacing the join, changing identity or
+losing the physical socket closes the old wait. A new socket or generation
+needs its own admitted join.
+
+For a declared group, an accepted null language yields a successful
+`group_response` with `payload.strings: []` and the accepted revision. A
+declared empty group or an unavailable reader also yields an empty list.
+Failure while reading or assembling a current answer yields
+`subscription_group_error` with `500 internal_error` and the revision when
+one was read. An early admission refusal keeps its usual unnumbered form.
+See [Interface Translations](../architecture/language-and-region.md#from-users-to-profile)
 for the payload and first-use record.
+
+The transport outcome ends the internal refresh send. The browser receives
+content only through the addressed `group_response`. If placement, worker
+admission or confirmed delivery of the request fails terminally, the
+socket master checks the original physical address, generation, join and
+revision. `DaemonGroupOperationsTrait::refuseStringsRefresh()` queues one
+`subscription_group_error` with the full accepted group, that revision and
+the same safe `500 internal_error` message used for a failed build, provided
+that attempt still awaits an answer. A superseded or ended attempt falls
+away silently. See [the transport outcome](../architecture/transport.md#the-outcome-a-sender-is-owed).
 
 A class declares its name WITHOUT a param; the param travels after a colon on the
 wire, and resolution is exact name first, then the head up to the first colon. So a

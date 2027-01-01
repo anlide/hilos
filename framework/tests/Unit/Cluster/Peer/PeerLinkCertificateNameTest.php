@@ -203,6 +203,7 @@ final class PeerLinkCertificateNameTest extends TestCase
      * @param bool $withSession Whether the previous release sends the node session
      * @param int $version Peer release announced in hello or welcome
      * @param bool $withLimits Whether the previous release advertises transport limits
+     * @param bool $withVoting Whether the previous release sends the master voting fact
      */
     #[TestWith([false, 33], 'v33 wire')]
     #[TestWith([true, 37], 'v37 complete handshake')]
@@ -215,8 +216,12 @@ final class PeerLinkCertificateNameTest extends TestCase
     #[TestWith([true, 64, true], 'v64 complete handshake')]
     #[TestWith([true, 65, true], 'v65 complete handshake')]
     #[TestWith([true, 66, true], 'v66 complete handshake')]
-    public function testPreviousProtocolHelloAndWelcomeAreRefusedBeforeRegistration(bool $withSession, int $version, bool $withLimits = false): void
-    {
+    #[TestWith([true, 68, true], 'v68 complete handshake')]
+    #[TestWith([true, 69, true, true], 'v69 complete handshake')]
+    #[TestWith([true, 70, true, true], 'v70 complete handshake')]
+    public function testPreviousProtocolHelloAndWelcomeAreRefusedBeforeRegistration(
+        bool $withSession, int $version, bool $withLimits = false, bool $withVoting = false,
+    ): void {
         $reason = $withSession
             ? sprintf('Incompatible peer protocol version %d, expected %d', $version, PeerProtocol::VERSION)
             : 'Peer handshake is missing the session field';
@@ -225,7 +230,7 @@ final class PeerLinkCertificateNameTest extends TestCase
             $server = $this->server();
             $link = $this->link($near, dialer: $dialer, transport: new NamedPeerTestTransport($near, self::REMOTE_NODE), server: $server);
             if ($dialer && $withSession && $withLimits) {
-                $link->startHandshake();
+                $this->readLocalHandshake($link, $far, $dialer);
             }
             $wire = [
                 'type' => $dialer ? PeerWelcomeDTO::MESSAGE_TYPE : PeerHelloDTO::MESSAGE_TYPE,
@@ -248,12 +253,17 @@ final class PeerLinkCertificateNameTest extends TestCase
             if ($withLimits) {
                 $wire[PeerHandshakeDTO::FIELD_LIMITS] = PeerTestLimits::onWire()->toArray();
             }
+            if ($withVoting) {
+                $wire[PeerHandshakeDTO::FIELD_VOTING] = PeerTestVoting::forRole(self::REMOTE_NODE)->toArray();
+            }
             $this->assertNotFalse(socket_write($far, json_encode($wire, JSON_THROW_ON_ERROR) . "\n"));
             $link->read();
 
             $this->assertTrue($link->shouldClose());
             $this->assertNull($link->candidateIdentity());
             $this->assertNull($link->remoteIdentity());
+            $this->assertNull($link->nodeSession());
+            $this->assertArrayNotHasKey(self::REMOTE_NODE, $server->activeLinkSnapshot());
             $this->assertNotContains(self::REMOTE_NODE, $this->registeredNodeIds());
             $this->assertSame($reason, $server->lastHandshakeRefusal(self::REMOTE_NODE), 'An admission of the node can tell why');
         }
@@ -270,9 +280,13 @@ final class PeerLinkCertificateNameTest extends TestCase
         $link = $this->link($near, $dialer, new NamedPeerTestTransport($near, self::REMOTE_NODE), $server);
         $address = new PeerAddress('10.0.0.2', 8095);
         $handshake = $this->readLocalHandshake($link, $far, $dialer, $address);
-        $this->assertSame(70, $handshake->protocolVersion);
+        $this->assertSame(71, $handshake->protocolVersion);
+        $this->assertEquals(PeerTestLimits::onWire(), $handshake->limits);
+        $this->assertEquals(PeerTestVoting::forRole(self::LOCAL_NODE), $handshake->voting);
 
         if ($dialer) {
+            $this->assertNull($handshake->session);
+            $offer = PeerTestSession::fresh();
             $this->deliver($far, new PeerWelcomeDTO(
                 PeerProtocol::VERSION,
                 self::REMOTE_NODE,
@@ -285,13 +299,21 @@ final class PeerLinkCertificateNameTest extends TestCase
                 keepNew: true,
                 voting: PeerTestVoting::forRole(self::REMOTE_NODE),
                 address: $address,
-                session: PeerTestSession::fresh(),
+                session: $offer,
             ));
             $link->read();
+        } else {
+            $this->assertInstanceOf(PeerWelcomeDTO::class, $handshake);
+            $this->assertTrue($handshake->keepNew);
+            $offer = $handshake->session;
+            $this->assertNotNull($offer);
+            $this->assertSame(0, $offer->receivedThrough);
         }
 
         $this->assertFalse($link->shouldClose());
         $this->assertSame(self::REMOTE_NODE, $link->remoteIdentity()?->nodeId);
+        $this->assertSame($offer->id, $link->nodeSession()?->id);
+        $this->assertSame($link, $server->activeLinkSnapshot()[self::REMOTE_NODE]);
         $node = Hilos::$cluster->registry()->node(self::REMOTE_NODE);
         $this->assertTrue($node?->online);
         $this->assertEquals($address, $node->address);

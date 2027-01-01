@@ -12,6 +12,7 @@ use Hilos\Auth\Session\SessionRotationTicket;
 use Hilos\Auth\Session\SessionToken;
 use Hilos\Auth\Throttle\ThrottleIdentity;
 use Hilos\Cluster\Connections\ClusterAcceptKey;
+use Hilos\Cluster\Connections\ConnectionOrderResult;
 use Hilos\Cluster\Exception\ClusterConfigurationException;
 use Hilos\Cluster\Exception\ClusterDisabledException;
 use Hilos\Cluster\Peer\Topic\FreezeJsonWriter;
@@ -50,6 +51,7 @@ use Hilos\Core\Daemon\WorkerManager;
 use Hilos\Core\Exception\InvalidArgumentException;
 use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\Core\Exception\LogicException;
+use Hilos\Core\Feature\HilosFeature;
 use Hilos\Core\Http\RequestQueryParams;
 use Hilos\Core\Page\Config\PageAgentIndexSource;
 use Hilos\Core\Page\DTO\PageActionErrorSignalData;
@@ -88,6 +90,7 @@ use Hilos\Socket\WebSocket\Delivery\PageOpeningRecoveryBasis;
 use Hilos\Socket\WebSocket\Delivery\PolicyPageRecoverySource;
 use Hilos\Socket\WebSocket\Delivery\RelayedPageRecovery;
 use Hilos\Socket\WebSocket\Delivery\ScopedSocketWrite;
+use Hilos\Socket\WebSocket\Delivery\SocketTranslations;
 use Hilos\Socket\WebSocket\Delivery\DeliveryQueue;
 use Hilos\Socket\WebSocket\Delivery\DeliveryRequestLifetime;
 use Hilos\Socket\WebSocket\Delivery\DeliverySettingsMirror;
@@ -328,6 +331,11 @@ abstract class WebSocketClient extends AbstractClient implements WebSocketClient
 
     /** Monotonic within this accepted connection; browser input never supplies this counter. */
     private int $deliverySequence = 0;
+
+    /** Browser subscribe ordinal bound to subscriptionDeliveryId. A handoff changes only the token. */
+    private int $translationOpening = 0;
+
+    private ?SocketTranslations $translations = null;
 
     /** Latest page token parsed on this socket. */
     private ?string $latestPageDeliveryId = null;
@@ -1404,6 +1412,7 @@ abstract class WebSocketClient extends AbstractClient implements WebSocketClient
             $this->writeBuffer = '';
         }
         $this->cancelDeliveries();
+        $this->translations = null;
         $this->deliveryQueue?->close();
         $this->closingDeliveryQueue?->close();
         $this->closingDeliveryQueue = null;
@@ -1558,7 +1567,7 @@ abstract class WebSocketClient extends AbstractClient implements WebSocketClient
     private function queueDeliveryPacket(DeliveryPacket $packet): void
     {
         $bytes = $this->buildFrameHeader(strlen($packet->text), self::OPCODE_TEXT) . $packet->text;
-        if ($packet->deliveryId !== null || $packet->groupAuthority !== null) {
+        if ($packet->deliveryId !== null || $packet->groupAuthority !== null || $packet->translation !== null) {
             $fallback = $packet->unscopedText;
             $this->scopedWrites ??= new SplQueue();
             $this->scopedWrites->enqueue(new ScopedSocketWrite(
@@ -1571,6 +1580,7 @@ abstract class WebSocketClient extends AbstractClient implements WebSocketClient
                 nodeRecovery: $packet->nodeRecovery,
                 nodeUpdateRecovery: $packet->nodeUpdateRecovery,
                 groupAuthority: $packet->groupAuthority,
+                translation: $packet->translation,
             ));
         } elseif ($packet->subscriptionIndependentRefusal && $this->scopedWrites !== null) {
             $this->independentRefusalWrites ??= new SplQueue();
@@ -1675,12 +1685,32 @@ abstract class WebSocketClient extends AbstractClient implements WebSocketClient
                     }
                 }
             }
-            $canWrite = $frame->groupAuthority?->__invoke() ?? false;
-            if ($frame->deliveryId !== null && $frame->deliveryId === $current
-                && ($frame->reroute === null || $frame->reroute->currentRegistration($this->acceptKey) !== null)) {
-                $canWrite = $frame->recovery || $this->hasCurrentPageDeliveryIdentity();
+            // A retained language handshake has a socket decision but no page or group scope.
+            $canWrite = $frame->groupAuthority?->__invoke() ?? ($frame->deliveryId === null && $frame->translation !== null);
+            $pageCurrent = $frame->deliveryId !== null && $frame->deliveryId === $current
+                && ($frame->reroute === null || $frame->reroute->currentRegistration($this->acceptKey) !== null);
+            if ($frame->translation !== null && ($pageCurrent || $canWrite)) {
+                // A graceful drain can finish an admitted frame, but cannot wait for an absent source.
+                $wait = !$this->closeWhenOutputDrained && !$this->forceDeliveryDrain && $this->terminalCloseFrame === null;
+                $permission = ($frame->translation->check)($wait);
+                if ($permission === ConnectionOrderResult::Deferred && $wait) {
+                    if ($before === 0 && $refusal !== null && !$discardedBeforeFrame) {
+                        return $this->offerIndependentRefusal();
+                    }
+                    $limit = $before;
+                    break;
+                }
+                if ($permission !== ConnectionOrderResult::Applied) {
+                    $canWrite = $pageCurrent = false;
+                }
+            }
+            if ($pageCurrent) {
+                $claimed = $frame->translation?->identity;
+                $canWrite = $frame->recovery || $this->hasCurrentPageDeliveryIdentity($claimed);
                 if (!$canWrite) {
                     $this->notePageDeliveryIdentityLost();
+                } elseif ($claimed !== null) {
+                    $this->bindPageDeliveryIdentity($frame->deliveryId, $claimed);
                 }
             }
             if ($canWrite) {
@@ -1853,6 +1883,11 @@ abstract class WebSocketClient extends AbstractClient implements WebSocketClient
         $this->writePosition += $written;
         if ($frame !== null && $frame->offset < $startedThrough) {
             // The peer is owed the complete WebSocket frame, including upon a later scope change.
+            if ($frame->translation?->group !== null) {
+                $frame->translation->group->deliveredRevision = $frame->translation->revision;
+            } elseif ($frame->deliveryId !== null) {
+                $frame->translation?->admitProfile();
+            }
             if ($this->offeredNodeUpdateDeliveryId !== null) {
                 $this->writtenNodeUpdateDeliveryId = $this->offeredNodeUpdateDeliveryId;
                 $this->writtenNodeUpdateRegistration = Hilos::$sr?->pageSubscription($this->acceptKey);
@@ -2554,6 +2589,20 @@ abstract class WebSocketClient extends AbstractClient implements WebSocketClient
         $this->sendDeliveryFrame(DeliveryFrame::fromJson($data));
     }
 
+    /** @return SocketTranslations Delivery state shared by the handshakes and group answers of this socket */
+    public function translations(): SocketTranslations
+    {
+        return $this->translations ??= new SocketTranslations();
+    }
+
+    /** Recheck a packed translation whose copy or membership changed while the writer was stopped. */
+    public function wakeTranslationWriter(): void
+    {
+        if ($this->scopedWrites?->bottom()->translation !== null) {
+            $this->markReady();
+        }
+    }
+
     /** @return ?string The scope still permitted to publish bytes for the current subscription */
     private function pagePublicationScope(): ?string
     {
@@ -2717,9 +2766,46 @@ abstract class WebSocketClient extends AbstractClient implements WebSocketClient
         if ($frame->pageDeliveryId !== null && $frame->pageDeliveryId !== $authority) {
             return BrowserDeliveryAdmission::Ended;
         }
+        $page = $frame->numberedPage();
+        if ($page !== null) {
+            if ($frame->pageDeliveryId === null || !$this->isCurrentPageSubscription($page, $frame->pageDeliveryId)) {
+                return BrowserDeliveryAdmission::Ended;
+            }
+            $frame = $frame->withTranslationOpening($this->translationOpening);
+        }
+        $translation = $frame->translation;
+        if ($translation !== null) {
+            $permission = ($translation->check)(false);
+            if ($permission === ConnectionOrderResult::Stale) {
+                if ($page !== null && $frame->getType() === SignalTypeConstants::PAGE_RESPONSE) {
+                    $this->deliveryQueue?->refuseOpeningPage($frame->pageDeliveryId);
+                }
+                return BrowserDeliveryAdmission::Ended;
+            }
+            if ($page !== null && $permission === ConnectionOrderResult::Applied) {
+                if (!$this->hasCurrentPageDeliveryIdentity($translation->identity)) {
+                    if ($frame->getType() === SignalTypeConstants::PAGE_RESPONSE) {
+                        $this->deliveryQueue?->refuseOpeningPage($frame->pageDeliveryId);
+                    }
+                    $this->notePageDeliveryIdentityLost();
+                    return BrowserDeliveryAdmission::Ended;
+                }
+                if ($translation->identity !== null) {
+                    $this->bindPageDeliveryIdentity($frame->pageDeliveryId, $translation->identity);
+                }
+            }
+        }
 
-        $this->effectiveDeliveryQueue()->enqueue($frame, $this->deliveryNowMs());
+        $this->effectiveDeliveryQueue()->enqueue($frame, $this->deliveryNowMs(), Hilos::hasFeature(HilosFeature::I18N));
+        if ($translation?->group !== null) {
+            $translation->group->queuedRevision = $translation->revision;
+            $this->wakeTranslationWriter();
+        }
         $admission = $this->finishFrameAdmission();
+        if ($admission !== BrowserDeliveryAdmission::Ended && $page !== null && $translation !== null
+            && $permission === ConnectionOrderResult::Applied) {
+            $translation->admitProfile();
+        }
         if ($admission !== BrowserDeliveryAdmission::Ended && ($registration = $boundRecovery?->__invoke()) !== null) {
             if (!$frame->nodeUpdateRecovery) {
                 $predecessor = $this->nodeRecoveryPredecessor($registration);
@@ -3367,6 +3453,7 @@ abstract class WebSocketClient extends AbstractClient implements WebSocketClient
     /** Release publication for the superseded opening. */
     private function retirePagePublication(): void
     {
+        $this->wakeTranslationWriter();
         $this->subscribedPage = null;
         $this->subscriptionDeliveryId = null;
         $this->acceptedPageDeliveryId = null;
@@ -3403,6 +3490,7 @@ abstract class WebSocketClient extends AbstractClient implements WebSocketClient
         $deliveryId = $this->acceptKey . ':' . ++$this->deliverySequence;
         $request = new WebSocketPageSubscribeSignalDTO($this->acceptKey, $page, $params, deliveryId: $deliveryId);
         $this->effectiveDeliveryQueue()->holdPageHandoff($deliveryId, $this->deliveryNowMs());
+        $this->wakeTranslationWriter();
         $this->openingRecovery = null;
         $this->recoveryPage = null;
         $this->writtenNodeUpdateRegistration = null;
@@ -3988,6 +4076,7 @@ abstract class WebSocketClient extends AbstractClient implements WebSocketClient
                 if ($dto instanceof WebSocketPageSubscribeSignalDTO) {
                     $this->pendingSubscribe = $dto;
                     $this->subscribedPage = $page;
+                    $this->translationOpening++;
                     $this->subscriptionDeliveryId = $deliveryId;
                     $this->acceptedPageDeliveryId = $deliveryId;
                     $this->pageOpeningIdentity = $this->readPageOpeningIdentity();

@@ -139,6 +139,7 @@ use Hilos\Database\Object\Item\SecondFactor as ObjectSecondFactor;
 use Hilos\Database\Settings\Exception\SettingException;
 use Hilos\Database\View\Collection\DbCollection;
 use Hilos\Hilos;
+use Hilos\I18n\Translation\TabTranslationDecision;
 use Hilos\Integrations\ServiceKey\ModelProviderServiceKeys;
 use Hilos\Runtime\Exception\Item\RtItemPropertyNotFoundException;
 use Hilos\Runtime\Exception\Rt\RtCollectionNotFoundException;
@@ -1517,6 +1518,9 @@ abstract class BrowserContext
         PageRouteParams $params,
     ): ?array {
         $router = Hilos::$sr;
+        if ($reported === null && $router?->getTableViewport($acceptKey, $tableKey) === null) {
+            $reported = $router?->pageFanOutAnswer($acceptKey)?->subscription?->openingWindow($acceptKey, $tableKey);
+        }
         try {
             $viewport = $this->viewportForViewer(
                 $page,
@@ -1973,6 +1977,23 @@ abstract class BrowserContext
     protected function observesOwnPageChange(string $page, string $acceptKey, SourceChange $change): bool
     {
         return false;
+    }
+
+    /**
+     * @param string $acceptKey Physical connection holding this page
+     * @param PageSubscription $subscription Current worker mirror
+     * @param SourceChange $change Grouped source fact, local or applied from another worker
+     * @return bool Whether the final accepted decision needs a new full answer on this opening
+     */
+    private function observesTranslationChange(string $acceptKey, PageSubscription $subscription, SourceChange $change): bool
+    {
+        if ($change->kind !== SourceChange::KIND_RT || $change->sourceId !== $acceptKey
+            || $change->sourceKey !== Hilos::$rt?->sessionConnectionsRegistry()?->getCollectionName()) {
+            return false;
+        }
+        $revision = TabTranslationDecision::capture($acceptKey)?->revision;
+
+        return $revision !== null && $subscription->needsTranslation($revision);
     }
 
     /**
@@ -3473,6 +3494,7 @@ abstract class BrowserContext
                     page: $page,
                     httpCode: HttpConstants::HTTP_INTERNAL_ERROR,
                     errorCode: self::DELIVERY_FAILURE_CODE,
+                    translationRevision: TabTranslationDecision::capture($acceptKey)?->revision,
                 ),
                 $acceptKey,
                 $context,
@@ -3523,15 +3545,22 @@ abstract class BrowserContext
         $page = $subscription->page;
         $pageParams = $subscription->stringParams();
         $pageConfig = $this->pageConfig($page);
-        if ($pageConfig !== null && !$this->judgePageFanOut($guardAllows, $pageConfig, $acceptKey, $subscription, $pageParams)) {
+        $allowed = $pageConfig === null || $this->judgePageFanOut($guardAllows, $pageConfig, $acceptKey, $subscription, $pageParams);
+        if (!$this->isFanOutCurrent($acceptKey)) {
             return;
         }
-        if (!$this->isFanOutCurrent($acceptKey)) {
+        if (!$allowed) {
+            // The first refusal never left. Ask the subscribe path to judge it again, including this guard.
+            if ($subscription->owesOpeningRefusal($acceptKey) && $this->observesTranslationChange($acceptKey, $subscription, $change)) {
+                unset($signalTables[$acceptKey]);
+                $this->resendPageWhole($page, $acceptKey);
+            }
             return;
         }
 
         $observed = $this->observesOwnPageChange($page, $acceptKey, $change)
-            || $this->observesPersonPageChange($page, $acceptKey, $change);
+            || $this->observesPersonPageChange($page, $acceptKey, $change)
+            || $this->observesTranslationChange($acceptKey, $subscription, $change);
         if (!$this->isFanOutCurrent($acceptKey)) {
             return;
         }

@@ -15,6 +15,7 @@ use Hilos\I18n\Weekday;
 use Hilos\Socket\WebSocket\DTO\HandshakeResponseSignalData;
 use Hilos\Users\DTO\AccountStandingStateSignalData;
 use PHPUnit\Framework\Attributes\DataProvider;
+use PHPUnit\Framework\Attributes\TestWith;
 use PHPUnit\Framework\TestCase;
 
 /**
@@ -138,7 +139,7 @@ final class HandshakeResponseSignalDataTest extends TestCase
 
     /** @param ?string $reason Live explanation carried by an anonymous response */
     #[DataProvider('accessLossReasons')]
-    public function testAccessLossReasonSurvivesEachStampAndRoundtrip(?string $reason): void
+    public function testAccessLossReasonAndTranslationRevisionSurviveEachStampAndRoundtrip(?string $reason): void
     {
         $frame = new HandshakeResponseSignalData(
             pendingAck: 'auth_registered',
@@ -155,6 +156,7 @@ final class HandshakeResponseSignalDataTest extends TestCase
             ],
             themeSettings: ['switchingEnabled' => true, 'defaultTheme' => 'dark'],
             tabLanguage: self::tabLanguage(),
+            translationRevision: 7,
             languageChoice: ['languageId' => 3, 'localeId' => null],
             accessLossReason: $reason,
         );
@@ -165,14 +167,16 @@ final class HandshakeResponseSignalDataTest extends TestCase
             $frame->withAdminViewMode(true),
             $frame->withImpersonationPolicy($frame->impersonationPolicy),
             $frame->withThemeSettings($frame->themeSettings),
-            $frame->withTabLanguage($frame->tabLanguage),
+            $frame->withTabLanguage($frame->tabLanguage, $frame->translationRevision),
             $frame->withLanguageChoice($frame->languageChoice),
+            $frame->withLanguageAddresses($frame->languageAddresses),
             $frame->withSessionContext(self::SERVER_TIME_MS, self::PENDING_AUTH_STEP, self::CODE_DELIVERY, self::AUTH_METHODS, true),
             $frame->withAccessLossReason($reason),
         ];
         foreach ($copies as $copy) {
             self::assertEquals($frame, $copy);
             self::assertSame($reason, $copy->toArray()['data']['accessLossReason']);
+            self::assertSame(7, $copy->toArray()['data']['translationRevision']);
             self::assertEquals($frame, HandshakeResponseSignalData::fromArray($copy->toArray()));
         }
         self::assertNull($frame->withAccessLossReason(null)->accessLossReason);
@@ -1118,6 +1122,7 @@ final class HandshakeResponseSignalDataTest extends TestCase
         foreach ($responses as $response) {
             $this->assertArrayHasKey('tabLanguage', $response->toArray()['data']);
             $this->assertNull($response->toArray()['data']['tabLanguage']);
+            $this->assertArrayNotHasKey('translationRevision', $response->toArray()['data']);
             $this->assertNull(HandshakeResponseSignalData::fromArray($response->toArray())->tabLanguage);
         }
     }
@@ -1132,6 +1137,37 @@ final class HandshakeResponseSignalDataTest extends TestCase
         $this->assertSame(self::tabLanguage(null), $signedIn->toArray()['data']['tabLanguage']);
         $this->assertSame(self::tabLanguage(null), HandshakeResponseSignalData::fromArray($signedIn->toArray())->tabLanguage);
         $this->assertNull($signedIn->withTabLanguage(null)->tabLanguage);
+    }
+
+    public function testReplacingTheLanguageAlsoReplacesItsRevision(): void
+    {
+        $numbered = new HandshakeResponseSignalData(selfId: 41)->withTabLanguage(self::tabLanguage(), 2);
+        $cleared = $numbered->withTabLanguage(null, 3);
+        $restored = HandshakeResponseSignalData::fromArray($cleared->toArray());
+        self::assertNull($restored->tabLanguage);
+        self::assertSame(3, $restored->translationRevision);
+        self::assertSame(2, $numbered->translationRevision);
+        self::assertArrayNotHasKey('translationRevision', $numbered->withTabLanguage(null)->toArray()['data']);
+    }
+
+    public function testAStampCannotStartTheRevisionAtZero(): void
+    {
+        $this->expectException(InvalidArgumentException::class);
+
+        new HandshakeResponseSignalData()->withTabLanguage(null, 0);
+    }
+
+    /** @param mixed $revision A value outside the optional positive integer field */
+    #[TestWith([0])]
+    #[TestWith([null])]
+    #[TestWith([1.5])]
+    public function testASuppliedTranslationRevisionMustBeAPositiveInteger(mixed $revision): void
+    {
+        $payload = new HandshakeResponseSignalData()->toArray();
+        $payload['data']['translationRevision'] = $revision;
+        $this->expectException(InvalidFormatException::class);
+
+        HandshakeResponseSignalData::fromArray($payload);
     }
 
     public function testTabLanguageSurvivesEveryOtherStamp(): void

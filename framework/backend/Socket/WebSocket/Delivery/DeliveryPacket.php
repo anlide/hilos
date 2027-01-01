@@ -21,6 +21,7 @@ final readonly class DeliveryPacket
      * @param ?Closure(): ?PageSubscription $nodeRecovery NODE registration while its original recovery scope still holds
      * @param bool $nodeUpdateRecovery Whether the guard also requires the exact lost NODE update
      * @param ?Closure(): bool $groupAuthority Original group membership to check at the first byte
+     * @param ?TranslationDelivery $translation Original language decision checked before starting this frame
      */
     public function __construct(
         public string $text,
@@ -32,6 +33,7 @@ final readonly class DeliveryPacket
         public ?Closure $nodeRecovery = null,
         public bool $nodeUpdateRecovery = false,
         public ?Closure $groupAuthority = null,
+        public ?TranslationDelivery $translation = null,
     ) {
     }
 }

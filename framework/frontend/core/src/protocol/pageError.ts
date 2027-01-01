@@ -38,6 +38,8 @@ const pageErrorCrumbSchema = z.object({
  */
 export const pageSubscriptionErrorSchema = z.looseObject({
   page: z.string().min(1),
+  translationRevision: z.int().positive().optional(),
+  translationOpening: z.int().positive().optional(),
   httpCode: z.number().int(),
   errorCode: z.string(),
   title: z.string().min(1),

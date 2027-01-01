@@ -57,6 +57,7 @@ use Hilos\Core\Router\SignalRouter;
 use Hilos\Core\Router\SignalSource;
 use Hilos\Core\Router\WebSocketSignalData;
 use Hilos\Core\Sync\DTO\DbSyncUpdatedSignalData;
+use Hilos\Core\Sync\DTO\RtSyncUpdatedSignalData;
 use Hilos\Core\TruthSource\TruthSourceKeys;
 use Hilos\Database\Entity\Item\User as UserEntity;
 use Hilos\HilosException;
@@ -64,6 +65,7 @@ use Hilos\I18n\I18nTestCommandConstants;
 use Hilos\Runtime\Ordinary\RtOrdinaryAdmission;
 use Hilos\Runtime\Ordinary\RtOrdinaryQueue;
 use Hilos\Runtime\Row\RtRowArena;
+use Hilos\Runtime\State\Item\HilosSessionConnection as StateHilosSessionConnection;
 use Hilos\Socket\Command\DTO\CommandReplyDTO;
 use Hilos\Socket\Command\DTO\CommandRequestDTO;
 use Hilos\Socket\WebSocket\DTO\HandshakeResponseSignalData;
@@ -790,9 +792,25 @@ final class EcommerceShopAgentHandshakeTest extends IntegrationTestCase
         }
         self::assertInstanceOf(GroupOperationDispatch::class, $export);
         self::assertSame(ConnectionsOrderKind::LeaveGroupFamily, $export->operation->kind);
+        $language = Hilos::$sr->takeNextQueuedSignal();
+        self::assertInstanceOf(SignalDTO::class, $language);
+        self::assertSame(SignalConstants::RT_SYNC_UPDATED, $language->signalName->getName());
+        self::assertInstanceOf(RtSyncUpdatedSignalData::class, $language->data);
+        self::assertSame(EcommerceShopRtContext::connections, $language->data->collectionKey);
+        self::assertSame($acceptKey, $language->data->stateId);
+        $row = Hilos::$rt->sessionConnectionsRegistry()[$acceptKey];
+        self::assertSame(1, $row->translationRevision);
+        self::assertSame(1, $language->data->row[StateHilosSessionConnection::translationRevision]);
+        self::assertSame($row->membershipGeneration, $language->data->row[StateHilosSessionConnection::translationGeneration]);
+        self::assertArrayHasKey(StateHilosSessionConnection::translationRevision, $language->data->previous);
+        self::assertNull($language->data->previous[StateHilosSessionConnection::translationRevision]);
         $handshake = Hilos::$sr->takeNextQueuedSignal();
         self::assertInstanceOf(SignalDTO::class, $handshake);
         self::assertSame(EcommerceShopSignalConstants::HANDSHAKE_RESPONSE, $handshake->signalName->getName());
+        self::assertInstanceOf(WebSocketSignalData::class, $handshake->data);
+        self::assertSame($acceptKey, $handshake->data->targetAcceptKey);
+        self::assertInstanceOf(HandshakeResponseSignalData::class, $handshake->data->data);
+        self::assertSame(1, $handshake->data->data->translationRevision);
         self::assertSame(
             EcommerceShopSignalConstants::GUEST_CART_TRANSFER_WAKE,
             Hilos::$sr->takeNextQueuedSignal()?->signalName->getName(),

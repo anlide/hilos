@@ -254,7 +254,7 @@ final class I18nStringsGroupTest extends I18nStringsGroupEnvironment
 
         $receipt = $this->applyJoin($join);
         $this->assertUnused();
-        $this->consumeJoin(self::TAB, $receipt, self::layout('ru', 'Выйти', 'Обзор'));
+        $this->consumeJoin(self::TAB, $receipt, self::layout('ru', 'Выйти', 'Обзор'), 1);
         $this->assertUsedOnce(self::TAB);
     }
 
@@ -266,19 +266,20 @@ final class I18nStringsGroupTest extends I18nStringsGroupEnvironment
         $guest = $this->pendingJoin(self::TAB);
         $member = $this->pendingJoin(self::MEMBER_TAB);
         $english = $this->applyJoin($member);
-        $this->consumeJoin(self::MEMBER_TAB, $english, self::layout('en', 'Sign out', 'Overview'));
+        $this->consumeJoin(self::MEMBER_TAB, $english, self::layout('en', 'Sign out', 'Overview'), 1);
         $this->assertUsedOnce(self::MEMBER_TAB);
         $russian = $this->applyJoin($guest);
-        $this->consumeJoin(self::TAB, $russian, self::layout('ru', 'Выйти', 'Обзор'));
+        $this->consumeJoin(self::TAB, $russian, self::layout('ru', 'Выйти', 'Обзор'), 1);
         $this->assertUsedOnce(self::MEMBER_TAB);
 
         $this->applyGuestSession('he');
         self::assertSame($guest->operation->membershipGeneration, GroupMembership::generation(self::TAB));
+        self::assertSame(1, Hilos::$rt->sessionConnectionsRegistry()[self::MEMBER_TAB]->translationRevision);
         $this->assertMembership(self::TAB, $russian);
         $this->assertMembership(self::MEMBER_TAB, $english);
         $hebrew = $this->applyJoin($this->pendingJoin(self::TAB));
         self::assertNotSame($russian->groupOperationId, $hebrew->groupOperationId);
-        $this->consumeJoin(self::TAB, $hebrew, self::layout('he', 'התנתקות', 'סקירה כללית'));
+        $this->consumeJoin(self::TAB, $hebrew, self::layout('he', 'התנתקות', 'סקירה כללית'), 2);
         $this->assertUsedOnce(self::MEMBER_TAB);
     }
 
@@ -288,7 +289,7 @@ final class I18nStringsGroupTest extends I18nStringsGroupEnvironment
         $this->openTab(self::TAB, null, null);
         self::assertNull(TabTranslations::forConnection(self::TAB));
         $receipt = $this->applyJoin($this->pendingJoin(self::TAB));
-        $this->consumeJoin(self::TAB, $receipt, []);
+        $this->consumeJoin(self::TAB, $receipt, [], null);
         $this->assertUsedOnce(self::TAB);
 
         $params = ['language' => 'ru'];
@@ -331,6 +332,8 @@ final class I18nStringsGroupTest extends I18nStringsGroupEnvironment
 
         $receipt = $this->applyJoin($this->pendingJoin(self::TAB));
         $this->assertUnused();
+        $revision = Hilos::$rt->sessionConnectionsRegistry()[self::TAB]->translationRevision;
+        self::assertSame(2, $revision);
         // Break the default-language read only after admission, while this generation still holds.
         putenv(EnvConstants::HILOS_DEFAULT_LANGUAGE->name . '=unknown');
         try {
@@ -341,7 +344,7 @@ final class I18nStringsGroupTest extends I18nStringsGroupEnvironment
         $this->assertRefusal(self::LAYOUT, 500, 'internal_error', 'Internal error during group subscription', [
             SignalDTO::GROUP_OPERATION_ID => $receipt->groupOperationId,
             SignalDTO::RESOLVED_GROUP => self::LAYOUT,
-        ]);
+        ], $revision);
         $this->assertMembership(self::TAB, $receipt);
         $this->assertUnused();
     }
@@ -570,9 +573,12 @@ final class I18nStringsGroupTest extends I18nStringsGroupEnvironment
      * @param string $key Tab that requested the layout
      * @param GroupOperationResultDTO $receipt Receipt parsed from the real join
      * @param list<array<string, mixed>> $strings Full expected snapshot
+     * @param ?int $expectedRevision Expected sequence of the tab's independently established decision
      */
-    private function consumeJoin(string $key, GroupOperationResultDTO $receipt, array $strings): void
+    private function consumeJoin(string $key, GroupOperationResultDTO $receipt, array $strings, ?int $expectedRevision): void
     {
+        $revision = Hilos::$rt->sessionConnectionsRegistry()[$key]->translationRevision;
+        self::assertSame($expectedRevision, $revision);
         $this->deliver($receipt);
         self::assertSame([], iterator_to_array($this->ipc->pendingGroupConnections()));
         $frame = $this->takeAnswer($key, SignalTypeConstants::GROUP_RESPONSE, [
@@ -581,7 +587,12 @@ final class I18nStringsGroupTest extends I18nStringsGroupEnvironment
         ]);
         self::assertInstanceOf(GroupResponseSignalData::class, $frame->data);
         self::assertInstanceOf(SignalData::class, $frame->data->payload);
-        self::assertSame(['group' => self::LAYOUT, 'payload' => ['strings' => $strings]], $frame->data->toArray());
+        self::assertSame($revision, $frame->data->translationRevision);
+        $expected = ['group' => self::LAYOUT];
+        if ($revision !== null) {
+            $expected['translationRevision'] = $revision;
+        }
+        self::assertSame($expected + ['payload' => ['strings' => $strings]], $frame->data->toArray());
     }
 
     /**
@@ -590,12 +601,18 @@ final class I18nStringsGroupTest extends I18nStringsGroupEnvironment
      * @param string $code Domain refusal
      * @param string $message Explanation for this request
      * @param array<string, string> $meta Attempt or accepted membership the refusal belongs to
+     * @param ?int $revision Current decision for an accepted group, absent for an early refusal
      */
-    private function assertRefusal(string $group, int $status, string $code, string $message, array $meta): void
+    private function assertRefusal(string $group, int $status, string $code, string $message, array $meta, ?int $revision = null): void
     {
         $frame = $this->takeAnswer(self::TAB, SignalConstants::SUBSCRIPTION_GROUP_ERROR, $meta);
         self::assertInstanceOf(GroupSubscriptionErrorSignalData::class, $frame->data);
-        self::assertSame(['group' => $group, 'httpCode' => $status, 'errorCode' => $code, 'message' => $message], $frame->data->toArray());
+        self::assertSame($revision, $frame->data->translationRevision);
+        $expected = ['group' => $group];
+        if ($revision !== null) {
+            $expected['translationRevision'] = $revision;
+        }
+        self::assertSame($expected + ['httpCode' => $status, 'errorCode' => $code, 'message' => $message], $frame->data->toArray());
     }
 
     /**

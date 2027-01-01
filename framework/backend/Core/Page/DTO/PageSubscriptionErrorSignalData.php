@@ -7,12 +7,14 @@ namespace Hilos\Core\Page\DTO;
 use Hilos\BaseDTO;
 use Hilos\Constants\HilosPageConstants;
 use Hilos\Constants\HttpConstants;
+use Hilos\Core\Exception\InvalidArgumentException;
 use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\Core\Page\PageErrorCode;
 use Hilos\Core\Page\PageErrorMessages;
 use Hilos\Core\Router\SignalDataInterface;
 use Hilos\Database\Pages\PageCatalogConstants;
 use Hilos\Database\Pages\PageCatalogResolver;
+use Hilos\I18n\Translation\TabTranslationDecision;
 
 /**
  * PageSubscriptionErrorSignalData - Error signal data for page subscription failures.
@@ -24,6 +26,7 @@ class PageSubscriptionErrorSignalData extends BaseDTO implements SignalDataInter
 {
     /** Wire key for the optional ready deletion line. Absent when the refusal has none. */
     public const string transitionMessage = 'transitionMessage';
+    public const string translationRevision = 'translationRevision';
 
     /** @var int Fewest links a refusal trail carries: one ancestor and the requested page */
     private const int PAGE_BREADCRUMB_MIN_LINKS = 2;
@@ -38,6 +41,8 @@ class PageSubscriptionErrorSignalData extends BaseDTO implements SignalDataInter
      * @param string $message Public refusal description
      * @param ?string $transitionMessage Ready deletion line, or null when the refusal has none
      * @param ?list<array{page: string, label: string}> $pageBreadcrumb Static refusal trail, or null when the refusal has none
+     * @param ?int $translationRevision Decision accepted for this connection, absent on unnumbered answers
+     * @throws InvalidArgumentException When the revision is outside the browser integer range
      */
     public function __construct(
         public readonly string $page,
@@ -47,7 +52,11 @@ class PageSubscriptionErrorSignalData extends BaseDTO implements SignalDataInter
         public readonly string $message,
         public readonly ?string $transitionMessage = null,
         public readonly ?array $pageBreadcrumb = null,
+        public readonly ?int $translationRevision = null,
     ) {
+        if ($translationRevision !== null && !TabTranslationDecision::isSafeNumber($translationRevision)) {
+            throw new InvalidArgumentException('Translation revision must be a positive safe integer');
+        }
     }
 
     /**
@@ -66,20 +75,23 @@ class PageSubscriptionErrorSignalData extends BaseDTO implements SignalDataInter
      * @param int $httpCode HTTP status of the refusal
      * @param string $errorCode Machine-readable refusal code
      * @param ?string $transitionMessage Ready deletion line, or null when the refusal has none
+     * @param ?int $translationRevision Decision accepted for this connection, absent on unnumbered answers
      * @return static Refusal with catalog wording
+     * @throws InvalidArgumentException When the revision is outside the browser integer range
      */
     public static function forStatus(
         string $page,
         int $httpCode,
         string $errorCode,
         ?string $transitionMessage = null,
+        ?int $translationRevision = null,
     ): static {
         $text = PageErrorMessages::forStatus($httpCode);
         $pageBreadcrumb = self::carriesBreadcrumb($page, $httpCode, $errorCode)
             ? PageCatalogResolver::refusalBreadcrumb($page)
             : null;
 
-        return new static($page, $httpCode, $errorCode, $text->title, $text->message, $transitionMessage, $pageBreadcrumb);
+        return new static($page, $httpCode, $errorCode, $text->title, $text->message, $transitionMessage, $pageBreadcrumb, $translationRevision);
     }
 
     /**
@@ -105,6 +117,9 @@ class PageSubscriptionErrorSignalData extends BaseDTO implements SignalDataInter
         if ($this->pageBreadcrumb !== null) {
             $payload[PageCatalogConstants::WIRE_PAGE_BREADCRUMB] = $this->pageBreadcrumb;
         }
+        if ($this->translationRevision !== null) {
+            $payload[self::translationRevision] = $this->translationRevision;
+        }
 
         return $payload;
     }
@@ -123,6 +138,11 @@ class PageSubscriptionErrorSignalData extends BaseDTO implements SignalDataInter
      */
     public static function fromArray(array $data): static
     {
+        $revision = array_key_exists(self::translationRevision, $data) ? self::requireInt($data, self::translationRevision) : null;
+        if ($revision !== null && !TabTranslationDecision::isSafeNumber($revision)) {
+            throw new InvalidFormatException('Translation revision must be a positive safe integer');
+        }
+
         $title = self::requireString($data, 'title');
         $message = self::requireString($data, 'message');
         if ($title === '' || $message === '') {
@@ -149,6 +169,7 @@ class PageSubscriptionErrorSignalData extends BaseDTO implements SignalDataInter
             pageBreadcrumb: array_key_exists(PageCatalogConstants::WIRE_PAGE_BREADCRUMB, $data)
                 ? self::readBreadcrumb($data[PageCatalogConstants::WIRE_PAGE_BREADCRUMB])
                 : null,
+            translationRevision: $revision,
         );
     }
 

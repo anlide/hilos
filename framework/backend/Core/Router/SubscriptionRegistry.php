@@ -22,9 +22,11 @@ use Hilos\Core\Daemon\RtNativeRetirement;
 use Hilos\Core\Daemon\SignalHoldIndex;
 use Hilos\Core\Group\Config\GroupAddressSource;
 use Hilos\Core\Page\PageResource;
+use Hilos\I18n\DTO\StringsRefreshSignalData;
 use Hilos\Socket\WebSocket\Delivery\DeliveryCleanup;
 use Hilos\Runtime\State\Item\HilosConnection;
 use SplQueue;
+use stdClass;
 use WeakMap;
 use WeakReference;
 
@@ -86,6 +88,9 @@ final class SubscriptionRegistry
      * the connection writes or reads this binding (docs/agents/framework-first.md).
      */
     private array $pageScopedGroups = [];
+
+    /** @var array<string, stdClass> Lifetime token for deferred group effects on the active page, keyed by accept key */
+    private array $pageScopedGroupAdmissions = [];
 
     /** @var array<string, array<string, TableViewportSubscription>> Table viewports keyed by accept key, then table key */
     private array $tableViewports = [];
@@ -264,6 +269,7 @@ final class SubscriptionRegistry
 
         $this->forgetNodePage($acceptKey);
         $this->forgetServingPage($acceptKey);
+        unset($this->pageScopedGroupAdmissions[$acceptKey]);
         $this->forgetPageScopedGroup($acceptKey);
         ($this->pages[$acceptKey] ?? null)?->markProbeOpeningHeld(false);
         $generation = ++$this->subscriptionSequence;
@@ -554,8 +560,15 @@ final class SubscriptionRegistry
         if ($bound !== null && $bound['group'] === $group) {
             unset($this->pageScopedGroups[$acceptKey]);
         }
+        if (isset($this->groups[$acceptKey][$group]->translations)) {
+            $this->groups[$acceptKey][$group]->target->getClient()?->wakeTranslationWriter();
+        }
         $this->groupGenerations[$acceptKey][$group] = $generation;
-        $this->groups[$acceptKey][$group] = new GroupSubscription($params, $membershipGeneration, $target, $groupOperationId);
+        $translations = $target !== null && $groupOperationId !== null && StringsRefreshSignalData::isStringsGroup($group)
+            ? new GroupTranslationDelivery() : null;
+        $this->groups[$acceptKey][$group] = new GroupSubscription(
+            $params, $membershipGeneration, $target, $groupOperationId, translations: $translations,
+        );
         $this->groupRevisions[$acceptKey] = $generation;
     }
 
@@ -598,6 +611,7 @@ final class SubscriptionRegistry
             return;
         }
         $this->groupMembershipCutoffs[$key] = $through;
+        $target->getClient()?->wakeTranslationWriter();
         if (isset($this->groupRevisions[$key])) {
             $this->groupRevisions[$key] = ++$this->subscriptionSequence;
         }
@@ -781,6 +795,30 @@ final class SubscriptionRegistry
     }
 
     /**
+     * Ties a deferred membership effect to the active opening's current admission.
+     *
+     * @param string $acceptKey Connection holding the opening
+     * @param string $page Active page identifier
+     * @param string $openingId Exact opening token of the active page subscription
+     * @param Closure(): void $effect Membership effect awaiting confirmation
+     * @return ?Closure(): void Effect that runs while the registry still holds its admission
+     */
+    public function guardPageScopedGroupEffect(string $acceptKey, string $page, string $openingId, Closure $effect): ?Closure
+    {
+        $current = $this->pages[$acceptKey] ?? null;
+        if ($current?->page !== $page || $current->openingToken() !== $openingId) {
+            return null;
+        }
+
+        $admission = WeakReference::create($this->pageScopedGroupAdmissions[$acceptKey] ??= new stdClass());
+        return static function () use ($admission, $effect): void {
+            if ($admission->get() !== null) {
+                $effect();
+            }
+        };
+    }
+
+    /**
      * Binds one local group membership to the connection's exact active page opening.
      *
      * A duplicate full answer for the same opening, group, socket and generation keeps the
@@ -862,9 +900,9 @@ final class SubscriptionRegistry
     }
 
     /**
-     * Releases the page-scoped local group bound to one exact page opening.
+     * Ends the membership and its deferred effects for one exact page opening.
      *
-     * Idempotent when no membership is bound or when a newer opening is already active.
+     * A later full answer for the opening can capture a fresh admission.
      *
      * @param string $acceptKey Connection whose page opening failed or was refused
      * @param string $page Page identifier of the failed opening
@@ -874,6 +912,10 @@ final class SubscriptionRegistry
     {
         if ($acceptKey === '' || $page === '' || $openingId === '') {
             return;
+        }
+        $current = $this->pages[$acceptKey] ?? null;
+        if ($current?->page === $page && $current->openingToken() === $openingId) {
+            unset($this->pageScopedGroupAdmissions[$acceptKey]);
         }
         $bound = $this->pageScopedGroups[$acceptKey] ?? null;
         if ($bound === null || $bound['page'] !== $page || $bound['openingId'] !== $openingId) {
@@ -1268,6 +1310,9 @@ final class SubscriptionRegistry
         $bound = $this->pageScopedGroups[$acceptKey] ?? null;
         if ($bound !== null && $bound['group'] === $group && $bound['subscription'] === $this->groups[$acceptKey][$group]) {
             unset($this->pageScopedGroups[$acceptKey]);
+        }
+        if (isset($this->groups[$acceptKey][$group]->translations)) {
+            $this->groups[$acceptKey][$group]->target->getClient()?->wakeTranslationWriter();
         }
         $slot = $this->groupNameSlots[$acceptKey][$group];
         $this->groupNameIndexes[$acceptKey]->remove($slot);
@@ -1946,6 +1991,21 @@ final class SubscriptionRegistry
     }
 
     /**
+     * Capture both bounds before the first step. A repeat join can reuse a slot but gets a fresh creation sequence.
+     *
+     * @param BrowserDeliveryTarget $target Original socket
+     * @param int $generation Confirmed connection generation
+     * @return Generator<int|string, ?GroupSubscription> Full name and original join, or a skipped position
+     */
+    public function stringsGroupCandidates(BrowserDeliveryTarget $target, int $generation): Generator
+    {
+        return $this->walkStringsGroups(
+            ($this->groupNameIndexes[$target->acceptKey] ?? new SignalHoldIndex())->candidates(),
+            $this->subscriptionSequence, $target, $generation,
+        );
+    }
+
+    /**
      * @param BrowserDeliveryTarget $target Exact recipient of the answer
      * @param string $group Full group name admitted by the original join
      * @param int $generation Identity of the connection at admission
@@ -2085,6 +2145,7 @@ final class SubscriptionRegistry
     private function forgetPageState(string $acceptKey): void
     {
         $this->forgetServingPage($acceptKey);
+        unset($this->pageScopedGroupAdmissions[$acceptKey]);
         $this->forgetPageScopedGroup($acceptKey);
         $slot = $this->pageSlots[$acceptKey] ?? null;
         if ($slot !== null) {
@@ -2169,6 +2230,28 @@ final class SubscriptionRegistry
             $revision = $subscription?->paramsRevision ?? $this->groupGenerations[$acceptKey][$group] ?? null;
             yield $acceptKey => $revision !== null && $revision <= $cutoff && $subscription !== null
                 && $this->isCurrentGroupSubscription($acceptKey, $group, $subscription) ? $subscription : null;
+        }
+    }
+
+    /**
+     * @param Generator<int, int> $slots Original positions of this socket alone
+     * @param int $through Last eligible join, independent of later parameter edits
+     * @param BrowserDeliveryTarget $target Exact local socket
+     * @param int $generation Confirmed identity generation
+     * @return Generator<int|string, ?GroupSubscription> One step per visited position, including skips
+     */
+    private function walkStringsGroups(Generator $slots, int $through, BrowserDeliveryTarget $target, int $generation): Generator
+    {
+        $key = $target->acceptKey;
+        foreach ($slots as $slot) {
+            $name = $this->groupNames[$key][$slot] ?? null;
+            $entry = $name === null ? null : ($this->groups[$key][$name] ?? null);
+            if ($entry?->translations !== null && $this->groupGenerations[$key][$name] <= $through
+                && $this->confirmedGroupSubscription($target, $name, $generation, $entry->groupOperationId) === $entry) {
+                yield $name => $entry;
+            } else {
+                yield;
+            }
         }
     }
 

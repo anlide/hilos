@@ -384,7 +384,11 @@ delivers page data:
   `pageGuardsAllow()` per accept key (memoized for the pass) before delivering.
 - **viewport** — `sendTableWindow` runs the same check before sending a window.
 
-While a guard fails, the fan-out delivers **nothing** to that connection.
+While a guard fails, the fan-out delivers no page data to that connection.
+If a language change superseded a queued first 403 or 404, the
+[subscription retry](browser-source-fanout.md#page-translation-refresh)
+runs the guard again and can report a current 403 or 404 even while delivery
+owes a full answer.
 
 A broken declaration is skipped the same way, but for one subscription only: the
 fan-out catches `PageInternalErrorException` around each subscription's turn,
