@@ -490,8 +490,9 @@ or threshold.
   and nothing assembles the cluster anew by itself.
 
 **Test stands.** A fresh scenario or browser run clears the voter files before
-startup and assembles from empty stores. Restarts within a run use the saved
-files. See [Cluster Harness](../testing/cluster-harness.md).
+startup and assembles from empty stores. So does the cleanup of a stand's
+temporary master. Other restarts within a run use the saved files. See
+[Cluster Harness](../testing/cluster-harness.md).
 
 ## Steps
 
@@ -528,9 +529,9 @@ vote.
 | Two of `{A,B,C}` have saved, `A` included | `{A,B,C}`, accepted | 2 |
 
 A cluster stand runs the thresholds 2 → 3 → 2 and these scenarios on live
-processes (not in the code yet — HIL-2804). After the stand's temporary fourth
-master is cleaned up, its voter set is the original one again
-(not in the code yet — HIL-2794).
+processes (not in the code yet — HIL-2804). The cleanup of the stand's temporary
+fourth master assembles the voter set anew from the original list: the same
+masters under record number 1, with new file numbers.
 
 **(b) The former leader is in a minority.** It steps down when it loses the
 live majority of its saved set. When it reconnects, a higher term in the

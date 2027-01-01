@@ -1,5 +1,5 @@
-# The cluster stand of binance-btc-tracker (HIL-1215): three masters, two slaves and a
-# stranger on one database.
+# The cluster stand of binance-btc-tracker (HIL-1215): three masters, two slaves, a
+# stranger and a temporary fourth master on one database.
 #
 # One shared MariaDB carrying the primary and its derived journal for the whole stand — the model
 # Hilos is built on, and what makes "node A writes a row, node B reads it" sayable —
@@ -11,12 +11,17 @@
 # master set, and timeouts all come from CLUSTER_* env, so the same image is a
 # master or a data-plane node purely by configuration.
 #
+# The temporary fourth master, m4, does not come up with the stand: the harness command
+# `temporary-master up` raises it beside the running five. It is a master outside
+# CLUSTER_MASTER_SET, so it joins without a vote, and `temporary-master down` returns
+# the stand to its five nodes (HIL-2794).
+#
 # A compose project of its own, beside the demo's local and test stacks rather than inside
 # one of them: the demo's e2e steps take their whole project down when they start, and a
 # fleet inside it would fall in the middle of its matrix. The nodes run the whole demo —
 # every agent it registers, the framework's cluster probes among them — and publish nothing
 # on the host: the harness reaches them through the cli container. One nginx entry
-# serves all masters on the stand network; hilos_stand_master selects a master,
+# serves m1, m2 and m3 on the stand network; hilos_stand_master selects one of them,
 # while a request without that cookie rotates through them.
 # The cluster-directory key below names the demo's shared $fs directory on this stand.
 # The e2e profile adds Mailpit and a one-shot Playwright runner; `cluster.py e2e`
@@ -31,12 +36,13 @@ x-hilos-cluster:
   cli: binance-btc-tracker-cluster-cli
   entry: binance-btc-tracker-cluster-entry
   stranger: x1
+  temporary-master: m4
   # FsContext::DATA_EXPORT lives at /app/data/data_export. Scenario 29 gives one node an
   # empty copy of its own; scenario 30 looks for a data export copy in the shared directory.
   cluster-directory:
     name: data_export
     path: /app/data/data_export
-  scenarios: [1, 2, 5, 7, 8, 10, 13, 17, 20, 23, 25, 29, 30, 32, 33, 34, 35, 36, 38, 41, 42, 44, 45, 46, 47, 57, 58, 59, 60, 61, 62]
+  scenarios: [1, 2, 5, 7, 8, 10, 13, 17, 20, 23, 25, 29, 30, 32, 33, 34, 35, 36, 38, 41, 42, 44, 45, 46, 47, 57, 58, 59, 60, 61, 62, 64]
   e2e:
     runner: binance-btc-tracker-cluster-e2e-runner
     capabilities: [delivery]

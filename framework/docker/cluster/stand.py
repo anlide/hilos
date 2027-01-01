@@ -11,6 +11,8 @@ of the same file:
     cli: <the service whose container `docker exec` sends commands to the nodes through>
     entry: <the service of the stand's one browser entry; optional>
     stranger: <CLUSTER_NODE_ID of the node under a profile a scenario raises; optional>
+    temporary-master: <CLUSTER_NODE_ID of one more master, under a profile of its own, that
+      `temporary-master up` raises beside the stand's nodes; not the stranger; optional>
     cluster-directory: {name: <the directory's name in $fs>, path: <its path inside a node's container>}
       optional: a cluster directory of the stand's project, which scenario 29 gives one node a
       copy of its own and scenario 30 reads
@@ -47,7 +49,7 @@ import json
 import posixpath
 import shlex
 import subprocess
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 # The top-level key of the block in the stand's compose file.
@@ -200,6 +202,9 @@ class Stand:
     # Other CLI mount destinations that fresh test cleanup must check for overlap.
     cli_other_mount_targets: tuple[str, ...] = ()
     cli_inherits_mounts: bool = False
+    # The master under a profile that `temporary-master up` adds to the running stand, or None.
+    # Not a member as declared: with_temporary_master() counts it among them.
+    temporary_master: Node | None = None
 
     @property
     def database_servers(self):
@@ -234,10 +239,20 @@ class Stand:
         return node
 
     def node(self, node_id):
-        """A member or the stranger by id: the nodes whose logs the harness may read."""
-        if self.stranger is not None and node_id == self.stranger.id:
-            return self.stranger
+        """A member, the stranger or the temporary master by id: the nodes whose logs the
+        harness may read."""
+        for node in (self.stranger, self.temporary_master):
+            if node is not None and node_id == node.id:
+                return node
         return self.member(node_id)
+
+    def with_temporary_master(self):
+        """A copy of the stand that counts its temporary master among the members and masters."""
+        if self.temporary_master is None:
+            raise StandRefused(f"{self.project} has no temporary master ({BLOCK}.temporary-master)")
+        members = dict(sorted({**self.members, self.temporary_master.id: self.temporary_master}.items()))
+        return replace(self, members=members,
+                       masters=[node_id for node_id, node in members.items() if node.role == ROLE_MASTER])
 
 
 def resolved_config(compose_path):
@@ -306,6 +321,7 @@ def stand_from_config(shown, compose, config):
         if stranger is None or stranger.profile is None:
             raise StandRefused(f"{shown}: {BLOCK}.stranger names {block['stranger']}, "
                                "which is not a node under a profile")
+    temporary_master = _temporary_master(shown, block, nodes, stranger)
 
     members = {node_id: node for node_id, node in sorted(nodes.items()) if node.profile is None}
     entry = _entry(shown, block, services, network_keys)
@@ -335,7 +351,24 @@ def stand_from_config(shown, compose, config):
         cli_log_mount=cli_log_mount,
         cli_other_mount_targets=tuple(cli_other_mount_targets),
         cli_inherits_mounts=bool(cli_spec.get("volumes_from")),
+        temporary_master=temporary_master,
     )
+
+
+def _temporary_master(shown, block, nodes, stranger):
+    """The optional master under a profile, refusing a node the harness could not add to the stand."""
+    node_id = block.get("temporary-master")
+    if node_id is None:
+        return None
+    named = f"{shown}: {BLOCK}.temporary-master names {node_id}"
+    node = nodes.get(str(node_id))
+    if node is None or node.profile is None:
+        raise StandRefused(f"{named}, which is not a node under a profile")
+    if node is stranger:
+        raise StandRefused(f"{named}, which is the stranger of the stand")
+    if node.role != ROLE_MASTER:
+        raise StandRefused(f"{named}, which is not a master")
+    return node
 
 
 def _e2e(shown, project, block, services, entry):

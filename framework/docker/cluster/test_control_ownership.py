@@ -1,5 +1,6 @@
 """Application writers keep their addressed carrier; log cleanup stays in its own bind."""
 
+import itertools
 import os
 import subprocess
 import tempfile
@@ -46,7 +47,7 @@ class ControlOwnershipTest(unittest.TestCase):
                     run.assert_called_once_with(argv, input=None, text=True, stdout=subprocess.PIPE,
                                                 stderr=subprocess.PIPE, timeout=timeout)
 
-    def test_log_cleanup_maps_members_and_stranger_to_the_explicit_log_root(self):
+    def test_log_cleanup_maps_members_stranger_and_temporary_master_to_the_explicit_log_root(self):
         with tempfile.TemporaryDirectory() as directory:
             demo = Path(directory) / "demo"
             root = demo / "data/logs-cluster"
@@ -55,9 +56,12 @@ class ControlOwnershipTest(unittest.TestCase):
                                     cli_log_mount=mount, cli_other_mount_targets=(), cli_inherits_mounts=False,
                                     members={"m1": SimpleNamespace(id="m1", service="example-m1", log_dir=root / "m1"),
                                              "s1": SimpleNamespace(id="s1", service="example-s1", log_dir=root / "workers/s1")},
-                                    stranger=SimpleNamespace(id="x1", service="example-x1", log_dir=root / "x1"))
+                                    stranger=SimpleNamespace(id="x1", service="example-x1", log_dir=root / "x1"),
+                                    temporary_master=SimpleNamespace(id="m4", service="example-m4",
+                                                                     log_dir=root / "m4"))
             sources = [node.log_dir for node in control._logged_nodes(stand)]
-            paths = ["/hilos-test-logs/m1", "/hilos-test-logs/workers/s1", "/hilos-test-logs/x1"]
+            paths = ["/hilos-test-logs/m1", "/hilos-test-logs/workers/s1", "/hilos-test-logs/x1",
+                     "/hilos-test-logs/m4"]
             self.assertEqual(paths, control._test_log_directories(stand))
             with patch.object(control, "compose", side_effect=[control.Outcome(0, "example-cli\n", ""),
                                                                0, 29]) as compose:
@@ -95,7 +99,8 @@ class ControlOwnershipTest(unittest.TestCase):
         cli.update(cli_spec or {})
         services = {"example-cli": cli}
         for node, source, profiles, ip in (("m1", member, [], "192.0.2.10"),
-                                          ("x1", stranger, ["stranger"], "192.0.2.11")):
+                                          ("x1", stranger, ["stranger"], "192.0.2.11"),
+                                          ("m4", root / "optional/m4", ["temporary-master"], "192.0.2.12")):
             service = f"example-{node}"
             services[service] = {
                 "container_name": service,
@@ -108,7 +113,8 @@ class ControlOwnershipTest(unittest.TestCase):
         config = {"name": "example", "services": services, "networks": {"nodes": {"name": "example-nodes"}},
                   "configs": {"settings": {"file": str(demo / "settings")}},
                   "secrets": {"key": {"file": str(demo / "key")}},
-                  "x-hilos-cluster": {"cli": "example-cli", "stranger": "x1", "scenarios": [1]}}
+                  "x-hilos-cluster": {"cli": "example-cli", "stranger": "x1", "temporary-master": "m4",
+                                      "scenarios": [1]}}
         parsed = stand_from_config("example.yml", demo / "docker/docker-compose.cluster.yml", config)
         return parsed, member, stranger
 
@@ -183,7 +189,7 @@ class ControlOwnershipTest(unittest.TestCase):
         self.assertEqual(result.returncode, code)
         return result
 
-    def test_scenario_and_browser_cleanup_delete_their_own_files_on_members_and_stranger(self):
+    def test_scenario_and_browser_cleanup_delete_their_own_files_on_every_logged_node(self):
         kept = {".gitkeep", "protected-mode.state.json", "protected-mode.state.json.tmp",
                 "archive/.gitkeep", "archive/protected-mode.state.json.saved"}
         logs = {"daemon.log", "placement-mode.state.json.saved", "voter-set.state.json.saved",
@@ -201,7 +207,8 @@ class ControlOwnershipTest(unittest.TestCase):
                 previous = Path(directory) / "previous"
                 previous.mkdir()
                 (previous / "daemon.log").write_text("previous log")
-                for source in (member, stranger):
+                sources = (member, stranger, stand.temporary_master.log_dir)
+                for source in sources:
                     for name in FRESH_STATE_FILES | kept | (logs - {"empty"}):
                         path = source / name
                         path.parent.mkdir(parents=True, exist_ok=True)
@@ -212,7 +219,7 @@ class ControlOwnershipTest(unittest.TestCase):
                 result = self.execute_cleanup(cleanup, stand, member.parent)
                 self.assertEqual(0, result.returncode, result.stderr)
                 self.assertEqual("previous log", (previous / "daemon.log").read_text())
-                for source in (member, stranger):
+                for source in sources:
                     found = {str(path.relative_to(source)) for path in source.rglob("*")}
                     self.assertEqual(remaining | {"archive"}, found)
                     for name in remaining - {"empty", "archive-link"}:
@@ -347,15 +354,16 @@ class ControlOwnershipTest(unittest.TestCase):
                 self.assertEqual("previous log", old_log.read_text())
                 self.assertEqual(cleanup is control.clear_test_logs, stranger.is_dir())
 
-    def test_both_cleanups_refuse_a_running_stranger_before_deleting_member_files(self):
-        for cleanup in (control.reset_test_cluster_state, control.clear_test_logs):
-            with self.subTest(cleanup=cleanup.__name__), tempfile.TemporaryDirectory() as directory:
+    def test_both_cleanups_refuse_a_running_node_under_a_profile_before_deleting_member_files(self):
+        for cleanup, running in itertools.product((control.reset_test_cluster_state, control.clear_test_logs),
+                                                  ("example-x1", "example-m4")):
+            with self.subTest(cleanup=cleanup.__name__, running=running), tempfile.TemporaryDirectory() as directory:
                 stand, member, stranger = self.cleanup_stand(directory)
                 for source in (member, stranger):
                     source.mkdir(parents=True)
                     (source / "placement-mode.state.json").write_text(source.name)
-                with patch.object(control, "compose", return_value=control.Outcome(0, "example-x1\n", "")) as compose:
-                    with self.assertRaisesRegex(StandRefused, "needs stopped nodes: example-x1"):
+                with patch.object(control, "compose", return_value=control.Outcome(0, running + "\n", "")) as compose:
+                    with self.assertRaisesRegex(StandRefused, f"needs stopped nodes: {running}"):
                         cleanup(stand)
                 compose.assert_called_once_with(stand, "--profile", "*", "ps", "--status", "running", "--services")
                 for source in (member, stranger):
@@ -371,17 +379,18 @@ class ControlOwnershipTest(unittest.TestCase):
             sources = [Path(directory) / "outside", demo / "data/other", demo, root,
                        root / "m1/../m2", root / "linked", root / "linked/child",
                        root / "external/child"]
-            stand = SimpleNamespace(project="example", demo_dir=demo,
+            stand = SimpleNamespace(project="example", demo_dir=demo, stranger=None, temporary_master=None,
                                     members={"m1": SimpleNamespace(id="m1", service="example-m1", log_dir=root / "m1")})
-            for source in sources:
-                with self.subTest(source=source):
-                    stand.stranger = SimpleNamespace(id="x1", service="example-x1", log_dir=source)
+            for role, source in itertools.product(("stranger", "temporary_master"), sources):
+                with self.subTest(role=role, source=source):
+                    stand.stranger = stand.temporary_master = None
+                    setattr(stand, role, SimpleNamespace(id="n9", service="example-n9", log_dir=source))
                     with patch.object(control, "compose") as compose, patch.object(control, "_run") as run:
                         with self.assertRaises(StandRefused):
                             control.clear_test_logs(stand)
                     compose.assert_not_called()
                     run.assert_not_called()
-            stand.stranger = None
+            stand.stranger = stand.temporary_master = None
             moved = demo / "data/real-logs"
             root.rename(moved)
             root.symlink_to(moved, target_is_directory=True)

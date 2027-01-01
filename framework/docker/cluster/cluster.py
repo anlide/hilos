@@ -44,6 +44,13 @@ Usage: framework/docker/cluster/run <compose-file> <command> [args]
   logs <node>          follow a node's container logs
   stranger up|down     start / remove the stand's stranger, a node certified by an authority
                        the cluster does not trust (HIL-1034, scenario 17)
+  temporary-master up|down
+                       up: build and start the stand's temporary master alone, leaving the
+                       running nodes as they are; down: return the stand to its declared nodes -
+                       stop all, reset saved placement and voter state, up - with the database
+                       and volumes kept, whether that master is alive, killed or absent. While
+                       its container exists, status, logs and the node commands count it as a
+                       node, except the entry-* ones: the entry does not serve it (HIL-2794)
   own-directory <node> on|off
                        recreate a node with an empty copy of the stand's cluster directory
                        of its own / back on the stand's (scenario 29, HIL-1243)
@@ -104,9 +111,12 @@ COMMANDS = ("up", "down", "restart", "status", "inspect", "inspect-local", "clie
             "freeze-daemon", "watchdog-expire-heartbeat", "watchdog-expire-stop",
             "container-id", "container-log",
             "partition", "heal", "cut", "mend", "logs",
-            "stranger", "own-directory", "own-env", "db-sql", "db-log", "db-kill", "db-start",
+            "stranger", "temporary-master", "own-directory", "own-env", "db-sql", "db-log", "db-kill", "db-start",
             "db-voter-kill", "db-voter-start", "db-voter-log", "db-cut", "db-mend",
             "db-proxy", "scenarios", "e2e", "unit")
+# The commands that address the stand as it stands now, its raised temporary master included.
+# The entry does not serve that master, and every other command takes the stand as declared.
+AS_IT_STANDS = ("status", "logs", *(name for name in control.NODE_COMMANDS if not name.startswith("entry-")))
 
 
 def check_registry(stand, shown):
@@ -196,6 +206,8 @@ def dispatch(stand, command, args, prog):
         return control.down(stand, volumes=bool(args))
     if command == "restart":
         return control.restart(stand, prog)
+    if command == "temporary-master":
+        return control.temporary_master(stand, args[0] if len(args) == 1 else None, prog)
     if command == "status":
         return control.status(stand)
     if command == "logs":
@@ -273,6 +285,8 @@ def main(argv):
             return run_e2e_time_zone(compose, args)
         stand = load_stand(compose)
         check_registry(stand, compose)
+        if command in AS_IT_STANDS:
+            stand = control.as_it_stands(stand)
         return dispatch(stand, command, args, shlex.join([prog, compose]))
     except StandRefused as refusal:
         print(f"cluster: {refusal}", file=sys.stderr)

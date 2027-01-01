@@ -56,7 +56,7 @@ target on the host project bind. This carrier runs backend commands; the test
 suites keep their existing separate services. Nodes use `APP_ENV=dev` and
 tracked defaults. Cluster startup neither copies nor overwrites host `.env`
 files. Only Mailpit and Playwright need the `e2e` profile; Binance's foreign
-node uses `stranger`.
+node uses `stranger` and its temporary fourth master `temporary-master`.
 
 From a demo directory, one direct command starts its ordinary local aggregate:
 
@@ -117,9 +117,9 @@ database data.
 
 `up` uses the single root Compose command above. It builds and recreates default
 services with current code; it does not build every optional profile. The first
-optional `e2e` or `stranger` startup builds its own services. `restart` performs
-ordinary `down` followed by `up`. Ordinary `up`, `down` and `restart` retain both
-databases, protected-mode stores, saved placement modes with their revisions
+optional `e2e`, `stranger` or `temporary-master` startup builds its own services.
+`restart` performs ordinary `down` followed by `up`. Ordinary `up`, `down` and
+`restart` retain both databases, protected-mode stores, saved placement modes with their revisions
 and voter files. They retain logs and any saved freeze. The harness also keeps
 the voter file during ordinary `kill` and `start`. The demo aliases include
 `test:cluster:restart`, `test:cluster:inspect -- m1`,
@@ -196,6 +196,44 @@ slots, that puts a probe on each however unevenly they are loaded, as long as th
 busiest still has a slot free. If a node is left without a started pinned probe
 all the same, `prepare` fails with the leader's picture and asks for no ballast.
 
+A stand may declare one more master under a profile, its temporary master
+(`x-hilos-cluster.temporary-master`, HIL-2794); today Binance does, with `m4`. The
+harness command `temporary-master up` builds and starts that service alone, beside
+the running nodes. The node is outside `CLUSTER_MASTER_SET`, so it joins without a
+vote. While its container exists, running or killed, `status`, `logs` and the
+commands that address a node count it among the nodes, except the `entry-*` ones,
+`own-directory` and `own-env`.
+
+`temporary-master down` returns the stand to the nodes it declares, whether that
+master is alive, killed or was never raised: it takes every container down, clears
+the four saved state files of every node and starts the declared nodes. The
+database and the volumes stay. `restart` takes the temporary master down too but
+keeps the saved files, so a voter set that had come to name it would outlive it.
+The next fresh run returns the stand as well, and `test:cluster:down` removes the
+container with the rest.
+
+A scenario takes the node through `fourth_master()` of
+`framework/docker/cluster/temporary_master.py`, for the length of a `with` block.
+The block starts once the leader knows the node online with its placement mode
+confirmed `open` and the node holds the voter record of the others without a vote.
+Inside it the temporary master is one of `MASTERS` and `ALL_NODES`. Leaving the
+block, by a failure too, runs `temporary-master down` and waits for the declared
+nodes alone, their first voter record, the ordinary fleet and the same database. A
+harness killed inside the block leaves that to the next fresh run or to the
+command. A cleanup that fails stops the matrix with `FATAL` and keeps the block's
+own failure in the report. The voter file numbers and the starts of the nodes are
+new after it.
+
+Scenario 64 is such a block. Each block costs a full restart of the stand, so add
+the steps that need this master inside the block of 64 before raising it a second
+time. Inside a block:
+
+- Do not call `control.restart()`: it takes the temporary master down.
+- Use `voter_snapshot()` only while the voters are the original ones. It accepts
+  record number 1 alone and fails after a vote is granted or removed.
+- Call `cut` and `mend` only while every node is running: they lay and lift routes
+  inside each node's network.
+
 Every new `scenarios` invocation validates its selection and prerequisites
 before `down --volumes`. Every fresh `e2e` run checks the stand's browser
 declaration, phase selection and frontend build before that same teardown.
@@ -206,9 +244,9 @@ to `/hilos-test-logs`. Before preparing output permissions, both cleanups
 refuse a non-empty `volumes_from` because inherited mount destinations are
 absent from the CLI's direct mount declarations. They also refuse any other
 declared mount at or below `/hilos-test-logs`. Every declared node's log path,
-including `stranger`'s, must be strictly inside that host root, and the
-stopped-node check covers all profiles. Inside the CLI, both cleanup paths
-check every node log path and its ancestors for directory shape and symlinks.
+the stranger's and the temporary master's included, must be strictly inside
+that host root, and the stopped-node check covers all profiles. Inside the CLI,
+both cleanup paths check every node log path and its ancestors for directory shape and symlinks.
 Then they check all four exact root-level names at every node before the first
 deletion.
 

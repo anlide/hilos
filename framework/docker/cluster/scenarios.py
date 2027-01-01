@@ -143,6 +143,9 @@ Plus scenarios beyond that matrix:
  63 workload leaves the stand  ballast and pinned probes fill the slaves' ram and leave slots, a
     as it found it             released place starts the waiting ballast without a second ask, and
                                after each cleanup everybody else's work is where it was (HIL-2795)
+ 64 temporary fourth master    a fourth master raised beside the running nodes joins without a vote
+                               and restarts none of them; its cleanup returns the stand to the
+                               declared nodes, their voter set and the same database (HIL-2794)
 
 Scenario 48 is carried by online-testing's three-master stand and runs after
 scenarios 21, 24 and 40 there. It brings the watchdog's 60-second silence and
@@ -168,6 +171,7 @@ from subprocess import TimeoutExpired
 import control
 import erasure
 import merge
+import temporary_master
 import workload
 from account_operations import StandUnusable
 
@@ -1310,55 +1314,60 @@ def scenario_4_slave_kill_failover():
                 raise AssertionError(message)
 
 
+def voter_views_ready(views):
+    """Predicate: every node has published its voter record, and every slave the leader's.
+
+    Ask it only of views that name a leader: it reads the first one."""
+    leader = leaders(views)[0]
+    for node in ALL_NODES:
+        view = views.get(node)
+        # Inspect publishes both fields as null while the record is unavailable.
+        if not view or all(field in view and view[field] is None for field in ("voterSet", "quorumSize")):
+            return False
+        if node in SLAVES and view.get("leaderId") != leader:
+            return False
+    return True
+
+
+def voter_snapshot(node, view):
+    """Check the initial VoterSetRecord and its VoterPairs as serialized by inspect."""
+    record = view.get("voterSet")
+    assert isinstance(record, dict), f"{node} voterSet must be a record, got {record!r}"
+    fields = {"number", "changeId", "term", "voters"}
+    assert record.keys() == fields, (
+        f"{node} voterSet fields: missing {sorted(fields - record.keys())}, "
+        f"unexpected {sorted(record.keys() - fields)}"
+    )
+    number, term = record["number"], record["term"]
+    assert type(number) is int and number == 1, f"{node} voterSet.number must be integer 1, got {number!r}"
+    assert record["changeId"] is None, f"{node} voterSet.changeId must be null, got {record['changeId']!r}"
+    assert type(term) is int and term >= 0, f"{node} voterSet.term must be a nonnegative integer, got {term!r}"
+    voters = record["voters"]
+    assert isinstance(voters, list) and voters, f"{node} voterSet.voters must be a nonempty list, got {voters!r}"
+
+    pairs = []
+    file_ids = set()
+    for index, voter in enumerate(voters):
+        pair = f"{node} voterSet.voters[{index}]"
+        assert isinstance(voter, dict), f"{pair} must be a voter pair, got {voter!r}"
+        node_id, file_id = voter.get("nodeId"), voter.get("fileId")
+        assert isinstance(node_id, str) and node_id, f"{pair}.nodeId must be a nonempty string, got {node_id!r}"
+        assert isinstance(file_id, str) and re.fullmatch(r"[0-9a-f]{32}", file_id), \
+            f"{pair}.fileId must be 32 lowercase hex characters, got {file_id!r}"
+        assert len(voter) == 2, f"{pair} has unexpected fields: {sorted(voter.keys() - {'nodeId', 'fileId'})}"
+        assert not pairs or pairs[-1][0] < node_id, f"{pair}.nodeId must be unique and ascending, got {node_id!r}"
+        assert file_id not in file_ids, f"{pair}.fileId is repeated: {file_id!r}"
+        pairs.append((node_id, file_id))
+        file_ids.add(file_id)
+
+    quorum = view.get("quorumSize")
+    majority = len(pairs) // 2 + 1
+    assert type(quorum) is int and quorum == majority, \
+        f"{node} quorumSize must be integer {majority} for {len(pairs)} voters, got {quorum!r}"
+    return number, tuple(pairs), quorum
+
+
 def scenario_5_leader_kill_reelection():
-    def voter_views_ready(views):
-        leader = leaders(views)[0]
-        for node in ALL_NODES:
-            view = views.get(node)
-            # Inspect publishes both fields as null while the record is unavailable.
-            if not view or all(field in view and view[field] is None for field in ("voterSet", "quorumSize")):
-                return False
-            if node in SLAVES and view.get("leaderId") != leader:
-                return False
-        return True
-
-    def voter_snapshot(node, view):
-        """Check the initial VoterSetRecord and its VoterPairs as serialized by inspect."""
-        record = view.get("voterSet")
-        assert isinstance(record, dict), f"{node} voterSet must be a record, got {record!r}"
-        fields = {"number", "changeId", "term", "voters"}
-        assert record.keys() == fields, (
-            f"{node} voterSet fields: missing {sorted(fields - record.keys())}, "
-            f"unexpected {sorted(record.keys() - fields)}"
-        )
-        number, term = record["number"], record["term"]
-        assert type(number) is int and number == 1, f"{node} voterSet.number must be integer 1, got {number!r}"
-        assert record["changeId"] is None, f"{node} voterSet.changeId must be null, got {record['changeId']!r}"
-        assert type(term) is int and term >= 0, f"{node} voterSet.term must be a nonnegative integer, got {term!r}"
-        voters = record["voters"]
-        assert isinstance(voters, list) and voters, f"{node} voterSet.voters must be a nonempty list, got {voters!r}"
-
-        pairs = []
-        file_ids = set()
-        for index, voter in enumerate(voters):
-            pair = f"{node} voterSet.voters[{index}]"
-            assert isinstance(voter, dict), f"{pair} must be a voter pair, got {voter!r}"
-            node_id, file_id = voter.get("nodeId"), voter.get("fileId")
-            assert isinstance(node_id, str) and node_id, f"{pair}.nodeId must be a nonempty string, got {node_id!r}"
-            assert isinstance(file_id, str) and re.fullmatch(r"[0-9a-f]{32}", file_id), \
-                f"{pair}.fileId must be 32 lowercase hex characters, got {file_id!r}"
-            assert len(voter) == 2, f"{pair} has unexpected fields: {sorted(voter.keys() - {'nodeId', 'fileId'})}"
-            assert not pairs or pairs[-1][0] < node_id, f"{pair}.nodeId must be unique and ascending, got {node_id!r}"
-            assert file_id not in file_ids, f"{pair}.fileId is repeated: {file_id!r}"
-            pairs.append((node_id, file_id))
-            file_ids.add(file_id)
-
-        quorum = view.get("quorumSize")
-        majority = len(pairs) // 2 + 1
-        assert type(quorum) is int and quorum == majority, \
-            f"{node} quorumSize must be integer {majority} for {len(pairs)} voters, got {quorum!r}"
-        return number, tuple(pairs), quorum
-
     def voter_snapshots(views):
         return {node: voter_snapshot(node, views[node]) for node in ALL_NODES}
 
@@ -2804,6 +2813,11 @@ def scenario_61_merge_survives_sender_death_and_full_restore():
 def scenario_63_workload_leaves_the_stand_as_found():
     """The workload fills the slaves, is refilled and taken back twice, and the rest stays as it was."""
     return workload.scenario_63_workload_leaves_the_stand_as_found(sys.modules[__name__])
+
+
+def scenario_64_temporary_fourth_master():
+    """A temporary master joins the running stand without a vote, and the stand returns to its own nodes."""
+    return temporary_master.scenario_64_temporary_fourth_master(sys.modules[__name__])
 
 
 def probe_event_time(epoch_us):
@@ -9461,8 +9475,8 @@ def scenario_55_primary_and_replica_lost_and_restored():
 
 class Need(namedtuple("Need", "masters slaves stranger slave_ram nodes master_ram database_members "
                      "cluster_directory entry database_replicas database_votes working_masters bare_master "
-                     "masters_exactly database_voters",
-                     defaults=(0, 0, False, False, 0, False, 0, False, False, 0, 0, 0, False, 0, 0))):
+                     "masters_exactly database_voters temporary_master",
+                     defaults=(0, 0, False, False, 0, False, 0, False, False, 0, 0, 0, False, 0, 0, False))):
     """The shape of stand a scenario is written against: at least `masters` masters and `slaves`
     slaves, a stranger, a slave that declares ram, at least `nodes` members in all, every master
     declaring ram - masters that carry placed work themselves - and a database of at least
@@ -9472,8 +9486,8 @@ class Need(namedtuple("Need", "masters slaves stranger slave_ram nodes master_ra
     `working_masters` masters that declare ram, a master that declares none, and exactly
     `masters_exactly` masters when it is not 0 - a shape whose quorum is every master, so that
     losing the leader leaves no heir, and at least `database_voters` voters - arbitrators that
-    vote and hold no data. What a scenario names by role - the third master, the
-    second slave - is what it needs."""
+    vote and hold no data - and a temporary master, a node under a profile that the stand names.
+    What a scenario names by role - the third master, the second slave - is what it needs."""
 
 
 class Scenario(namedtuple("Scenario", "name run need")):
@@ -9537,6 +9551,9 @@ SCENARIOS = [
              Need(masters=3, slaves=2)),
     # After startup observers and 44; its full restart restores the original stand too.
     Scenario("45 upload pool across nodes", scenario_45_upload_pool_across_nodes, Need(masters=2, slaves=2)),
+    # Beside 45: it ends in a full restart of the stand too, one that also clears the saved placement and
+    # voter state, so the scenarios below meet the declared nodes and a voter set gathered afresh.
+    Scenario("64 temporary fourth master", scenario_64_temporary_fourth_master, Need(masters=3, temporary_master=True)),
     # Beside 8: both cut the network and recreate whom they cut; it needs the fleet placed, not as
     # the first placement laid it.
     Scenario("36 slave cut off with its leader stops its work",
@@ -9829,6 +9846,8 @@ def unmet_need(stand, scenario):
         return "it needs a master that declares no ram, the stand has none"
     if need.stranger and stand.stranger is None:
         return "it needs a stranger, the stand has none"
+    if need.temporary_master and stand.temporary_master is None:
+        return "it needs a temporary master, the stand names none"
     if need.cluster_directory and stand.cluster_directory is None:
         return "it needs a cluster directory, the stand names none"
     if need.entry and stand.entry is None:

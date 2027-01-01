@@ -25,7 +25,9 @@ default services. Up, down and restart preserve saved protected mode, placement 
 Only down with volumes wipes the database. Fresh test startup resets saved placement and voter
 state with nodes stopped. Browser startup does this as part of log cleanup, preserving every
 freeze store and .gitkeep. Tests open recognized freezes through existing owner commands before
-fleet readiness.
+fleet readiness. A stand that declares a temporary master returns to its own nodes through
+`temporary-master down`: every node stopped, saved placement and voter state reset, then an
+ordinary up, with the database and volumes kept.
 """
 
 import csv
@@ -52,6 +54,10 @@ CLI_ENTRY = [*WRITER_EXEC, "php", "backend/Bootstrap/cli.php"]
 # The helper that steps into a node's network namespace to lay or lift a blackhole route - busybox
 # `ip` does it, and the node images carry no ip tool (HIL-1287).
 NETNS_IMAGE = "alpine:3.24.2"
+# What a node saves beside its logs about its placement mode and its voter set, unfinished writes
+# included: the files reset_test_cluster_state() removes.
+CLUSTER_STATE_FILES = ("placement-mode.state.json", "placement-mode.state.json.tmp",
+                       "voter-set.state.json", "voter-set.state.json.tmp")
 
 
 def _run(args, merge_stderr=False, input_text=None, timeout=None):
@@ -83,9 +89,20 @@ def _cli_profiles(stand):
 
 # ------------------------------------------------------------------ stand lifecycle
 
+def _node_profile(node):
+    """The flags that let compose find a node's service under its profile; none for an ordinary node."""
+    return ["--profile", node.profile] if node.profile is not None else []
+
+
+def _profiled_nodes(stand):
+    """The declared nodes that do not come up with the stand: the stranger and the temporary master."""
+    return [node for node in (stand.stranger, stand.temporary_master) if node is not None]
+
+
 def _logged_nodes(stand):
-    """Every node of the stand that writes logs: the members, and the stranger when there is one."""
-    return [*stand.members.values(), *([stand.stranger] if stand.stranger is not None else [])]
+    """Every node of the stand that writes logs: the members, then the nodes under a profile."""
+    return [*stand.members.values(),
+            *(node for node in _profiled_nodes(stand) if node.id not in stand.members)]
 
 
 def _test_log_root(stand):
@@ -144,7 +161,7 @@ def _test_log_directories(stand):
 
 
 def _running_logged_nodes(stand):
-    """Read every profile so a running optional stranger cannot escape the stopped barrier."""
+    """Read every profile so a running stranger or temporary master cannot escape the stopped barrier."""
     running = compose(stand, "--profile", "*", "ps", "--status", "running", "--services")
     return running, set(running.out.splitlines()) & {node.service for node in _logged_nodes(stand)}
 
@@ -212,9 +229,7 @@ for directory do
         esac
     done
 done
-state_files='placement-mode.state.json placement-mode.state.json.tmp
-voter-set.state.json voter-set.state.json.tmp'
-for directory do
+''' + f"state_files={shlex.quote(' '.join(CLUSTER_STATE_FILES))}\n" + '''for directory do
     for name in $state_files; do
         path=$directory/$name
         if [ ! -L "$path" ] && [ -d "$path" ]; then
@@ -230,7 +245,8 @@ done
 
 
 def reset_test_cluster_state(stand):
-    """Reset placement and voter state in each stopped node's log root for a fresh scenario run."""
+    """Reset placement and voter state in each stopped node's log root, for a fresh scenario run
+    or for the stand's return from its temporary master."""
     return _clean_test_logs(stand, '''for directory do
     for name in $state_files; do
         path=$directory/$name
@@ -275,10 +291,11 @@ def up(stand, prog):
     code = compose(stand, "up", "-d", "--build", "--force-recreate", capture=False)
     if code != 0:
         return code
-    if stand.stranger is not None and stand.stranger.service in live:
-        code = compose(stand, "up", "-d", "--build", "--no-deps", stand.stranger.service, capture=False)
-        if code != 0:
-            return code
+    for node in _profiled_nodes(stand):
+        if node.service in live:
+            code = compose(stand, "up", "-d", "--build", "--no-deps", node.service, capture=False)
+            if code != 0:
+                return code
     print("cluster: up. Give the mesh a few seconds to elect a leader, then:")
     print(f"  {prog} status      # see roster + leader per node")
     print(f"  {prog} scenarios   # run the assertion matrix")
@@ -329,6 +346,39 @@ def run_e2e_runner(stand, env, *argv, no_deps=False):
 def restart(stand, prog):
     code = down(stand)
     return code if code != 0 else up(stand, prog)
+
+
+def temporary_master(stand, action, prog):
+    """The temporary master of the stand (HIL-2794): up on its own, without touching the running
+    nodes; down returns the whole stand to the nodes it declares, whether that master is alive,
+    killed or was never raised. Answers with the exit code of the step that failed, or 0."""
+    node = stand.temporary_master
+    if node is None:
+        raise StandRefused(f"{stand.project} has no temporary master (x-hilos-cluster.temporary-master)")
+    if action == "up":
+        return compose(stand, *_node_profile(node), "up", "-d", "--build", "--no-deps", node.service,
+                       capture=False)
+    if action == "down":
+        # The surviving nodes may have saved a voter set that names it, so removing its container
+        # alone would leave them a set they were not declared with.
+        code = down(stand)
+        if code == 0:
+            code = reset_test_cluster_state(stand)
+        return code if code != 0 else up(stand, prog)
+    raise StandRefused("usage: cluster temporary-master {up|down}")
+
+
+def as_it_stands(stand):
+    """The stand a person's command addresses now: with its temporary master among the members
+    while that container exists, running or killed. `cut` isolates by the list of members, and a
+    node missing from the list would stay a bridge between the sides."""
+    if stand.temporary_master is None:
+        return stand
+    present = compose(stand, "--profile", "*", "ps", "-a", "--services")
+    if present.code != 0:
+        said = present.err.strip().splitlines()
+        raise StandRefused(f"{stand.project}: cannot list its containers: {said[-1] if said else present.code}")
+    return stand.with_temporary_master() if stand.temporary_master.service in present.out.splitlines() else stand
 
 
 # ------------------------------------------------------------------ reading the nodes
@@ -903,7 +953,8 @@ def start(stand, node_id, *, timeout=None):
     (Hilos\\Core\\Daemon\\OrphanReaper) — so `--force-recreate` here would hide exactly what
     scenario 9 guards."""
     node = stand.member(node_id)
-    return _said(compose(stand, "up", "-d", node.service, timeout=timeout), f"cluster: started {node.container}")
+    return _said(compose(stand, *_node_profile(node), "up", "-d", node.service, timeout=timeout),
+                 f"cluster: started {node.container}")
 
 
 def recreate(stand, node_id):
@@ -911,7 +962,7 @@ def recreate(stand, node_id):
     socket stack — healing a partition, where reconnecting the interface would leave half-open
     sockets on both sides — and never for an ordinary restart."""
     node = stand.member(node_id)
-    return _said(compose(stand, "up", "-d", "--force-recreate", node.service),
+    return _said(compose(stand, *_node_profile(node), "up", "-d", "--force-recreate", node.service),
                  f"cluster: recreated {node.container}")
 
 
@@ -1408,7 +1459,8 @@ def db_mend(stand, *services):
 
 def logs(stand, node_id):
     """Follow a node's container logs."""
-    return compose(stand, "logs", "-f", stand.member(node_id).service, capture=False)
+    node = stand.member(node_id)
+    return compose(stand, *_node_profile(node), "logs", "-f", node.service, capture=False)
 
 
 def stranger(stand, action=None):

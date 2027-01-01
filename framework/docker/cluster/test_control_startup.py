@@ -26,7 +26,9 @@ class SharedOutputStartupTest(unittest.TestCase):
                                      members={"m1": SimpleNamespace(id="m1", service="example-m1",
                                                                    log_dir=demo / "data/logs-cluster/m1")},
                                      stranger=SimpleNamespace(id="x1", service="example-x1",
-                                                              log_dir=demo / "data/logs-cluster/x1"))
+                                                              log_dir=demo / "data/logs-cluster/x1"),
+                                     temporary_master=SimpleNamespace(id="m4", service="example-m4",
+                                                                      log_dir=demo / "data/logs-cluster/m4"))
         stack.enter_context(redirect_stdout(io.StringIO()))
 
     def test_live_up_stops_members_and_stranger_before_preparation_and_restores_only_the_active_stranger(self):
@@ -45,6 +47,19 @@ class SharedOutputStartupTest(unittest.TestCase):
         self.assertEqual(call(self.stand, "up", "-d", "--build", "--force-recreate", capture=False), requests[4])
         self.assertEqual(call(self.stand, "up", "-d", "--build", "--no-deps", "example-x1", capture=False), requests[5])
 
+    def test_live_up_returns_each_node_under_a_profile_that_was_running(self):
+        for live in (["example-m4"], ["example-m4", "example-x1"]):
+            with self.subTest(live=live):
+                running = control.Outcome(0, "".join(f"{name}\n" for name in ["example-m1", *live]), "")
+                with patch.object(control, "compose", side_effect=[running, 0, control.Outcome(0, "", ""),
+                                                                   0, 0, *[0 for _ in live]]) as compose:
+                    self.assertEqual(0, control.up(self.stand, "cluster"))
+                requests = compose.call_args_list
+                self.assertEqual(call(self.stand, "--profile", "*", "stop", "example-m1", *live, capture=False),
+                                 requests[1])
+                self.assertEqual([call(self.stand, "up", "-d", "--build", "--no-deps", name, capture=False)
+                                  for name in reversed(live)], requests[5:])
+
     def test_cold_up_prepares_before_default_start_without_enabling_a_profile_or_cleaning_logs(self):
         for stranger in (self.stand.stranger, None):
             self.stand.stranger = stranger
@@ -58,21 +73,22 @@ class SharedOutputStartupTest(unittest.TestCase):
                                  compose.call_args_list[-1])
 
     def test_failed_inspection_stop_preparation_or_startup_never_proceeds_to_the_next_stage(self):
-        live = control.Outcome(0, "example-m1\nexample-x1\n", "")
+        live = control.Outcome(0, "example-m1\nexample-m4\nexample-x1\n", "")
         stopped = control.Outcome(0, "", "")
         for replies, code in [([control.Outcome(11, "", "ps refused")], 11),
                               ([live, 12], 12),
                               ([stopped, control.Outcome(13, "", "ps refused")], 13),
                               ([live, 0, stopped, 14], 14),
                               ([live, 0, stopped, 0, 15], 15),
-                              ([live, 0, stopped, 0, 0, 16], 16)]:
+                              ([live, 0, stopped, 0, 0, 16], 16),
+                              ([live, 0, stopped, 0, 0, 0, 17], 17)]:
             with self.subTest(replies=replies):
                 with patch.object(control, "compose", side_effect=replies) as compose:
                     self.assertEqual(code, control.up(self.stand, "cluster"))
                 self.assertEqual(len(replies), compose.call_count)
 
     def test_a_node_still_running_after_stop_refuses_preparation_and_startup(self):
-        for service in ("example-m1", "example-x1"):
+        for service in ("example-m1", "example-x1", "example-m4"):
             with self.subTest(service=service):
                 with patch.object(control, "compose", side_effect=[control.Outcome(0, service + "\n", ""),
                                                                    0, control.Outcome(0, service + "\n", "")]) as compose:

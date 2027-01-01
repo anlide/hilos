@@ -200,6 +200,37 @@ services:
       cluster-net:
         ipv4_address: 10.${HILOS_STAND_NET_BINANCE_BTC_TRACKER_CLUSTER:-221}.0.16
 
+  binance-btc-tracker-cluster-m4:
+    extends: {file: ./node.yml, service: node}
+    container_name: binance-btc-tracker-cluster-m4${HILOS_STAND_SUFFIX:-}
+    entrypoint: [sh, /hilos/framework/docker/test-writer-entrypoint.sh]
+    ports: !reset []
+    # Fixed local identity: HILOS_CLUSTER_NODE_ENV selects only a standalone node.
+    env_file: !override
+      - ../../.env.example
+      - ./common.env
+      - ./nodes/m4.env
+      - ../test-origins.env
+    # Temporary fourth master, raised only by the harness's temporary-master command.
+    profiles: [temporary-master]
+    environment:
+      HILOS_TEST_OWNER_ROOT: /app
+      HILOS_TEST_WRITE_DIRS: /app/data /app/data/data_export /app/data/status /var/log/hilos /app/vendor
+      HILOS_TEST_OWN_DIRS: /hilos-test-logs
+      HOME: /tmp
+    volumes:
+      - ../../data/logs-cluster:/hilos-test-logs
+      - data:/app/data
+      - data-export:/app/data/data_export
+      - status:/app/data/status
+      - ../../data/logs-cluster/m4:/var/log/hilos
+    depends_on:
+      binance-btc-tracker-cluster-mysql:
+        condition: service_healthy
+    networks:
+      cluster-net:
+        ipv4_address: 10.${HILOS_STAND_NET_BINANCE_BTC_TRACKER_CLUSTER:-221}.0.17
+
 volumes:
   # The stand's own data root: the export agent deletes files without ready rows in its
   # own database at start and hourly, so the local installation's data/ must stay out of
@@ -210,7 +241,7 @@ volumes:
 
   # Exports sit on a volume of their own over that root because the entry reads them at
   # its own path, /data_export, and its part is shared with standalone and stays as is.
-  # All six nodes and the entry share this disk.
+  # Every node and the entry share this disk.
   data-export:
     name: hilos-binance-btc-tracker-cluster-data-export${HILOS_STAND_SUFFIX:-}
 

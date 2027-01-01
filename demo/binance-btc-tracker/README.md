@@ -200,9 +200,11 @@ pointed at a subset.
 
 `docker/docker-compose.cluster.yml` raises this demo as a Hilos cluster: three
 masters, `m1`–`m3`, that declare no capacity and so take no placed work; two
-slaves, `s1` and `s2`, both `worker,ram=10`; and `x1`, a node certified by an
-authority the cluster does not trust, under the compose profile `stranger` so
-it never comes up with the rest. All of them share one MariaDB 11.4 server,
+slaves, `s1` and `s2`, both `worker,ram=10`; and two nodes under compose profiles
+of their own, so they never come up with the rest. `x1`, under `stranger`, is
+certified by an authority the cluster does not trust. `m4`, under
+`temporary-master`, is a temporary fourth master, `worker,ram=10`, outside
+`CLUSTER_MASTER_SET`, so it joins without a vote. All of them share one MariaDB 11.4 server,
 with the primary database and its derived journal, on default subnet
 `10.221.0.0/16`. This local aggregate publishes nothing on the host.
 It is a compose project of its own,
@@ -236,8 +238,9 @@ upload pool across nodes, 47 another project time zone refused, 57
 millisecond moments survive a real hot FULL restore, 58 erasure frames and
 owner recovery, 59 erasure waits and restrict, 60 partial erasure survives
 FULL restore, 61 merge recovery after sender worker death and FULL restore,
-and 62 session resumption, restart detection and signal outcomes after loss
-of a worker or its island. Scenario 58 recovers a lost ask, routes live duplicate frames,
+62 session resumption, restart detection and signal outcomes after loss
+of a worker or its island, and 64 a temporary fourth master that joins without
+a vote and is cleaned up. Scenario 58 recovers a lost ask, routes live duplicate frames,
 and loses the root's host after personal commit while mail debt remains open.
 The root starts on the surviving slave; the original holder stays alive.
 A stale ask from that holder produces an observed participant answer without
@@ -338,6 +341,20 @@ leadership neighbours on a fresh stand from the repository root:
 composer -d demo/binance-btc-tracker run test:cluster:scenarios -- 5 7 8 44
 ```
 
+Scenario 64 raises `m4` beside the five running nodes. None of them restarts, and
+all six report the same first voter record of `m1`–`m3` with a quorum of two. The
+cleanup takes the whole stand down, clears the saved placement and voter files
+and starts the five nodes again on the same database. To do the same by hand, from
+this demo directory:
+
+```bash
+../../framework/docker/cluster/run docker/docker-compose.cluster.yml temporary-master up
+../../framework/docker/cluster/run docker/docker-compose.cluster.yml temporary-master down
+```
+
+`down` works whether `m4` is alive, killed or was never raised, and answers with the
+exit code of the step that failed.
+
 The e2e profile adds Mailpit and a Playwright runner. The browser enters through
 one stand entry; every context selects a master with `hilos_stand_master` before
 its first navigation. Browsers start on a follower master. In
@@ -367,7 +384,7 @@ stores. Cleanup runs with nodes stopped and never removes a saved freeze.
 Copy the previous run's logs before starting the next one.
 
 The harness commands — `kill`, `partition`, `cut`, `crash-daemon`, `inspect`,
-`stranger up`, `own-directory s1 on` and the rest — use the shell entry point
+`stranger up`, `temporary-master up`, `own-directory s1 on` and the rest — use the shell entry point
 from this demo directory. It builds and runs a disposable container, using the
 current repository through a mount. The first invocation builds its image
 automatically; later builds use Docker's normal cache. It runs as your UID:GID
@@ -408,7 +425,8 @@ and per-node `env_file: !override`. Local nodes load tracked `.env.example`,
 The CLI mounts tracked `tests/.env` read-only at `/app/tests/.env`,
 inside `/app/tests` tmpfs so Docker cannot create a missing mount target on the
 host bind. Test suites keep their own services. No host env file is copied or
-overwritten. Only browser tooling uses `e2e`; the stranger uses `stranger`.
+overwritten. Only browser tooling uses `e2e`; the stranger uses `stranger`, and
+the temporary fourth master uses `temporary-master`.
 
 From this demo directory, ordinary startup is one direct Compose command:
 
@@ -534,8 +552,8 @@ machine. Nothing here is a template for a real cluster — issue your own.
 
 | File | What it is | Used by |
 |---|---|---|
-| `ca.pem` | the stand authority's certificate, no key | `CLUSTER_TLS_CA_FILE` of the five nodes |
-| `m1.pem` … `s2.pem` | a node certificate (CN = node id) followed by its key | `CLUSTER_TLS_CERT_FILE` of that node |
+| `ca.pem` | the stand authority's certificate, no key | `CLUSTER_TLS_CA_FILE` of the five nodes and of the temporary master `m4` |
+| `m1.pem` … `m4.pem`, `s1.pem`, `s2.pem` | a node certificate (CN = node id) followed by its key | `CLUSTER_TLS_CERT_FILE` of that node |
 | `x1.pem` | node `x1`, signed by a *foreign* authority | the stranger of scenario 17 |
 | `stranger-ca.pem` | that foreign authority's certificate | `x1`'s trust file, so `x1` passes its own start-up check |
 
@@ -559,7 +577,7 @@ cli() {  # one framework CLI command in a throwaway container, no network needed
 mkdir -p /tmp/cluster-ca && t=demo/binance-btc-tracker/docker/tls
 cli cluster:tls:ca > /tmp/cluster-ca/cluster-ca.pem
 cli cluster:tls:trust /ca/cluster-ca.pem > $t/ca.pem
-for n in m1 m2 m3 s1 s2; do cli cluster:tls:issue $n /ca/cluster-ca.pem > $t/$n.pem; done
+for n in m1 m2 m3 m4 s1 s2; do cli cluster:tls:issue $n /ca/cluster-ca.pem > $t/$n.pem; done
 # the stranger: a second, foreign authority
 cli cluster:tls:ca > /tmp/cluster-ca/foreign-ca.pem
 cli cluster:tls:trust /ca/foreign-ca.pem > $t/stranger-ca.pem
