@@ -28,7 +28,7 @@ final class SignalDispatch
     /** Fixed ownership slots; clearing one must not skip another slot after a throwing finalizer. */
     private const array PAYLOAD_FIELDS = [
         'work', 'continuations', 'signal', 'frame', 'release', 'destinations', 'physical', 'reparkPlacementAsk',
-        'clientTarget', 'clientServer', 'rtConfirmation', 'groupOperation', 'onAdmissionFailure',
+        'clientTarget', 'clientServer', 'rtConfirmation', 'groupOperation', 'onAdmissionFailure', 'translatedGroup',
     ];
 
     private const array PAYLOAD_MAPS = ['agentsDelivered', 'predecessorsChecked'];
@@ -38,6 +38,9 @@ final class SignalDispatch
     public ?DeliveryFrame $frame = null;
 
     public bool $framePrepared = false;
+
+    /** Editions of a translated group's update, in place of the one shared frame. */
+    public ?TranslatedGroupFrames $translatedGroup = null;
 
     public bool $waitingForFreezeBatch = false;
 

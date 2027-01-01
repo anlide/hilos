@@ -21,7 +21,7 @@ final readonly class CountryCardSummary
     public string $defaultLocale;
 
     /**
-     * @param ?string $name Nonempty base name in the default language, or null when there is none
+     * @param ?string $name Nonempty name in the reader's language, or null when there is none
      * @param bool $isOwn Whether the code is absent from the built-in catalog
      * @param ?int $defaultLocaleId Selected locale ID, or null
      * @param ?string $defaultLocaleCode Code of the chosen default locale, or null when none is chosen

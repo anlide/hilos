@@ -47,11 +47,16 @@ use Hilos\Database\View\Collection\Languages;
 use Hilos\Database\View\Item\Language;
 use Hilos\Environment\EnvAccessor;
 use Hilos\Environment\EnvCatalogStub;
+use Hilos\Groups\AbstractHilosLanguagesGroup;
 use Hilos\Hilos;
 use Hilos\Hilos as HilosFacade;
+use Hilos\I18n\DTO\AvailableLanguageRow;
+use Hilos\I18n\DTO\AvailableLanguagesSignalData;
+use Hilos\I18n\DTO\AvailableLocaleRow;
 use Hilos\I18n\DTO\StringsGroupSignalData;
-use Hilos\I18n\DTO\StringsRefreshSignalData;
+use Hilos\I18n\DTO\TranslatedGroupRefreshSignalData;
 use Hilos\I18n\Library\I18nLibraryAgent;
+use Hilos\I18n\Translation\TabTranslations;
 use Hilos\I18n\Translation\TranslationCatalog;
 use Hilos\I18n\Translation\TranslationKey;
 use Hilos\I18n\Translation\TranslationReader;
@@ -253,6 +258,9 @@ final class SignalRouterGroupSubscriptionRoutingTest extends TestCase
                     ),
                     'strings-refresh' => fn(WireContractCase $case) => $this->proveRefresh($case, 2, 7),
                     'strings-cleared' => fn(WireContractCase $case) => $this->proveRefresh($case, 3, null),
+                    'languages-refresh' => fn(WireContractCase $case) => $this->proveRefresh(
+                        $case, 2, 7, group: AbstractHilosLanguagesGroup::GROUP,
+                    ),
                 ]);
             });
         } finally {
@@ -309,9 +317,11 @@ final class SignalRouterGroupSubscriptionRoutingTest extends TestCase
      * @param int $revision Decision on the socket master
      * @param ?int $languageId Language accepted on that socket
      * @param bool $readFails Whether the library loses its language reference during assembly
+     * @param string $group Full name of the accepted group
      */
-    private function proveRefresh(WireContractCase $case, int $revision, ?int $languageId, bool $readFails = false): void
-    {
+    private function proveRefresh(
+        WireContractCase $case, int $revision, ?int $languageId, bool $readFails = false, string $group = 'hilos_strings:layout',
+    ): void {
         $app = new ReflectionProperty(Hilos::class, 'appClass');
         $catalogs = new ReflectionProperty(Hilos::class, 'translationCatalogs');
         $previousApp = $app->getValue();
@@ -334,14 +344,16 @@ final class SignalRouterGroupSubscriptionRoutingTest extends TestCase
                 $language->method('__get')->willReturn('ru');
                 $languages->method('offsetExists')->willReturnMap([[7, true], ['en', true]]);
                 $languages->method('offsetGet')->willReturnMap([[7, $language]]);
+                $languages->method('available')->willReturnCallback(static fn (?TabTranslations $reader): AvailableLanguagesSignalData
+                    => self::languageList($reader?->languageId === 7 ? 'Великобритания' : 'United Kingdom'));
             }
             Hilos::$db = $this->createStub(HilosDbContext::class);
             Hilos::$db->method('__get')->willReturnMap([[HilosDbContext::languages, $languages]]);
-            $worker = new StringsRefreshTestWorker();
-            $request = new StringsRefreshSignalData('tab-refresh', 'hilos_strings:layout', 4, 'join-layout', $revision, $languageId, null);
+            $worker = new TranslatedGroupRefreshTestWorker();
+            $request = new TranslatedGroupRefreshSignalData('tab-refresh', $group, 4, 'join-layout', $revision, $languageId, null);
             Hilos::$sr->queueSignal(
                 new SignalSource(SignalSource::DAEMON), new SignalType(SignalTypeConstants::AGENT_SIGNAL),
-                new SignalName(HilosSignalConstants::HILOS_STRINGS_REFRESH), new AgentSignalData($request),
+                new SignalName(HilosSignalConstants::HILOS_TRANSLATED_GROUP_REFRESH), new AgentSignalData($request),
             );
             $queued = Hilos::$sr->takeNextQueuedSignal();
             self::assertInstanceOf(SignalDTO::class, $queued);
@@ -350,7 +362,7 @@ final class SignalRouterGroupSubscriptionRoutingTest extends TestCase
             $signal = SignalDTO::fromArray($queued->toArray());
             self::assertSame(SignalSource::DAEMON, $signal->signalSource->getSource());
             self::assertSame(SignalTypeConstants::AGENT_SIGNAL, $signal->signalType->getType());
-            self::assertSame(HilosSignalConstants::HILOS_STRINGS_REFRESH, $signal->signalName->getName());
+            self::assertSame(HilosSignalConstants::HILOS_TRANSLATED_GROUP_REFRESH, $signal->signalName->getName());
             self::assertTrue(SignalDelivery::confirms($signal));
             self::assertInstanceOf(AgentSignalData::class, $signal->data);
             self::assertEquals($request, $signal->data->data);
@@ -371,14 +383,16 @@ final class SignalRouterGroupSubscriptionRoutingTest extends TestCase
             );
             self::assertSame([
                 SignalDTO::GROUP_MEMBERSHIP_GENERATION => 4, SignalDTO::GROUP_OPERATION_ID => 'join-layout',
-                SignalDTO::RESOLVED_GROUP => 'hilos_strings:layout',
+                SignalDTO::RESOLVED_GROUP => $group,
             ], SignalDTO::groupMeta($answer->meta));
             self::assertInstanceOf(WebSocketSignalData::class, $answer->data);
             $body = $answer->data->data;
             self::assertInstanceOf($readFails ? GroupSubscriptionErrorSignalData::class : GroupResponseSignalData::class, $body);
-            self::assertSame('hilos_strings:layout', $body->group);
+            self::assertSame($group, $body->group);
             self::assertSame($revision, $body->translationRevision);
-            if ($body instanceof GroupResponseSignalData) {
+            if ($body instanceof GroupResponseSignalData && $group === AbstractHilosLanguagesGroup::GROUP) {
+                self::assertSame(self::languageList('Великобритания')->toArray(), $body->payload?->toArray());
+            } elseif ($body instanceof GroupResponseSignalData) {
                 self::assertSame(['strings' => $languageId === null ? [] : [
                     ['key' => 'menu_logout', 'tag' => 'ru', 'params' => [], 'number' => null, 'text' => 'Выйти'],
                 ]], $body->payload?->toArray());
@@ -397,6 +411,18 @@ final class SignalRouterGroupSubscriptionRoutingTest extends TestCase
             putenv(EnvConstants::HILOS_DEFAULT_LANGUAGE->name . ($previousDefault === false ? '' : '=' . $previousDefault));
             ExecutionContext::setCurrentAgentId($previousAgent);
         }
+    }
+
+    /**
+     * @param string $countryName Country name for one reader
+     * @return AvailableLanguagesSignalData List with one regional locale
+     */
+    private static function languageList(string $countryName): AvailableLanguagesSignalData
+    {
+        return new AvailableLanguagesSignalData([new AvailableLanguageRow(1, 'en', 'English', [
+            new AvailableLocaleRow(2, 'en', null, null),
+            new AvailableLocaleRow(3, 'en-GB', 'gb', $countryName),
+        ])]);
     }
 
     /**
@@ -645,7 +671,7 @@ final class SignalRouterStringsTestGroup extends SignalRouterAdmittingTestGroup
     }
 }
 
-final class StringsRefreshTestWorker extends WorkerManager
+final class TranslatedGroupRefreshTestWorker extends WorkerManager
 {
     public function __construct()
     {

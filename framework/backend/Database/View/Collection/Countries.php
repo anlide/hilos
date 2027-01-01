@@ -38,9 +38,6 @@ class Countries extends DbCollection
     public const string DB_ITEM_CLASS = Country::class;
     public const string OBJECT_COLLECTION_CLASS = ObjectCountries::class;
 
-    /** Interface strings are written in English until the interface is translated (HIL-2280). */
-    private const string INTERFACE_LANGUAGE_CODE = 'en';
-
     /**
      * @return CountryOverviewTally Counts over installed rows, classified by catalog membership
      * @throws DatabaseException When reading the reference fails
@@ -67,15 +64,19 @@ class Countries extends DbCollection
 
     /**
      * @param int $countryId Country primary id
-     * @return CountryCardSummary Current read-only card facts
+     * @param ?TabTranslations $reader Translation context of the card's tab, or null for the default language
+     * @return CountryCardSummary Current read-only card facts, the name in the reader's language
      * @throws DatabaseException When a country or dependent row query fails
      * @throws InvalidArgumentException When the country no longer exists
      * @throws LogicException When collection classes are not configured
      * @throws EnvException When the default language setting is absent
      * @throws EnvInvalidValueException When its configured code is unknown
      * @throws InvalidFormatException When a projected ID is not positive
+     * @throws ItemNotFoundException When the default language disappears during lookup
+     * @throws CollectionNotFoundException When the country names collection is missing
+     * @throws DbCollectionNotReadableException When the country names collection is unreadable
      */
-    public function cardSummary(int $countryId): CountryCardSummary
+    public function cardSummary(int $countryId, ?TabTranslations $reader = null): CountryCardSummary
     {
         if (!isset($this[$countryId])) {
             throw new InvalidArgumentException("Country {$countryId} does not exist");
@@ -92,7 +93,7 @@ class Countries extends DbCollection
         usort($choices, static fn (CountryLocaleChoice $a, CountryLocaleChoice $b): int => strcmp($a->code, $b->code));
 
         return new CountryCardSummary(
-            name: $this->nameInDefaultLanguage($countryId),
+            name: $this->nameForReader($countryId, $reader),
             isOwn: BuiltInI18nCatalog::country($country->code) === null,
             defaultLocaleId: $country->defaultLocaleId,
             defaultLocaleCode: $defaultLocale?->code,
@@ -123,37 +124,24 @@ class Countries extends DbCollection
     }
 
     /**
-     * @return array<int, string> Nonempty interface-language base names by country primary id, empty without the language
-     * @throws DatabaseException When the lookup fails
-     * @throws LogicException When collection classes are not configured
-     * @throws InvalidArgumentException When a loaded object has the wrong type
-     * @throws ItemNotFoundException When the resolved interface language row disappears
-     * @throws CollectionNotFoundException When a reference collection is missing
-     * @throws DbCollectionNotReadableException When a reference collection is unreadable
-     */
-    public function namesInInterfaceLanguage(): array
-    {
-        if (!isset(Hilos::$db->languages[self::INTERFACE_LANGUAGE_CODE])) {
-            return [];
-        }
-
-        return Hilos::$db->countryNames->baseNamesInLanguage(Hilos::$db->languages[self::INTERFACE_LANGUAGE_CODE]->id);
-    }
-
-    /**
-     * SCAFFOLD: per-reader delivery of the country card will call this (HIL-2995).
-     *
      * @param int $countryId Country primary id
-     * @param TabTranslations $reader Translation context of the recipient's tab
+     * @param ?TabTranslations $reader Translation context of the recipient's tab, or null for the default language
      * @return ?string Selected name, or null when missing or empty
      * @throws DatabaseException When the lookup fails
      * @throws InvalidArgumentException When the entity column is invalid
      * @throws LogicException When collection classes are not configured
      * @throws CollectionNotFoundException When the country names collection is missing
      * @throws DbCollectionNotReadableException When the country names collection is unreadable
+     * @throws ItemNotFoundException When the default language disappears during lookup
+     * @throws EnvException When the default language setting is absent
+     * @throws EnvInvalidValueException When its configured code is unknown
      */
-    public function nameForReader(int $countryId, TabTranslations $reader): ?string
+    public function nameForReader(int $countryId, ?TabTranslations $reader): ?string
     {
+        if ($reader === null) {
+            return $this->nameInDefaultLanguage($countryId);
+        }
+
         return Hilos::$db->countryNames->namesForLanguageVariant(
             $reader->languageId,
             $reader->variantLocaleId,
@@ -162,19 +150,26 @@ class Countries extends DbCollection
     }
 
     /**
-     * SCAFFOLD: the available-language list (HIL-2995) and the countries table (HIL-3002) will call this.
+     * SCAFFOLD: the countries table will call this too (HIL-3002).
      *
-     * @param TabTranslations $reader Translation context of the recipient's tab
-     * @return array<int, string> Nonempty selected names by country primary id
+     * @param ?TabTranslations $reader Translation context of the recipient's tab, or null for the default language
+     * @return array<int, string> Nonempty selected names by country primary id, empty without the default language row
      * @throws DatabaseException When the lookup fails
      * @throws InvalidArgumentException When the entity column is invalid
      * @throws LogicException When collection classes are not configured
      * @throws CollectionNotFoundException When the country names collection is missing
      * @throws DbCollectionNotReadableException When the country names collection is unreadable
+     * @throws ItemNotFoundException When the default language disappears during lookup
+     * @throws EnvException When the default language setting is absent
+     * @throws EnvInvalidValueException When its configured code is unknown
      */
-    public function namesForReader(TabTranslations $reader): array
+    public function namesForReader(?TabTranslations $reader): array
     {
-        return Hilos::$db->countryNames->namesForLanguageVariant($reader->languageId, $reader->variantLocaleId);
+        $languageId = $reader === null ? Hilos::$db->languages->defaultLanguageId() : $reader->languageId;
+
+        return $languageId === null
+            ? []
+            : Hilos::$db->countryNames->namesForLanguageVariant($languageId, $reader?->variantLocaleId);
     }
 
     /**

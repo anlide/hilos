@@ -335,10 +335,13 @@ Editions on language addresses and `hreflang` — HIL-130.
   in the browser as `hilosAvailableLanguages`. On a cluster, the list stays
   live while the library's node is up, subject to the
   [group membership lifetime](../signals/subscriptions.md#group-subscription).
-- The list uses each country's base English name and falls back to its code
-  when that name is missing. The server can read [country names](#country-names)
-  in the tab's language and variant. Send each member of `hilos_languages`
-  the list with that reader's names (not in the code yet — HIL-2995).
+- The list names each country for the tab that holds it, in the tab's accepted
+  language and variant, and carries the country's code in capitals when that
+  reader has no [name](#country-names) for it. A tab without an accepted
+  language reads the default language. A new language or variant brings the tab
+  its whole list again, and so does a committed change of the reference; the
+  order of these frames is in
+  [The language list](../signals/subscriptions.md#the-language-list).
 - The menu's suggestions come from the browser only, never from the country:
   the whole variant when it is available, otherwise the language without a
   region. The header menu reads them from `navigator.languages`
@@ -397,16 +400,18 @@ generation even when the language is the same.
 |---|---|
 | `handshake_response` | `data.data.translationRevision`, beside `tabLanguage` |
 | Full `page_response`, `subscription_page_error`, `page_moved` | `data.translationRevision` when the outcome has an accepted decision. The socket adds `data.translationOpening` on delivery to the matching opening. |
-| `group_response`, `subscription_group_error` | `data.translationRevision` on a strings-group outcome with a decision. A refusal before admission carries no revision. |
+| `group_response`, `subscription_group_error` | `data.translationRevision` on an outcome of `hilos_languages` or `hilos_strings:<key>` with a decision. A refusal before admission carries no revision. |
 
 The numbers are positive safe integers when present. Replies without a
 translation number retain the earlier wire shape. Ordinary partial page
-updates carry neither number. The socket counts each `page_subscribe` it
+updates carry neither number, and neither does `hilos_languages_state`: it
+[follows the outcome](../signals/subscriptions.md#the-language-list) of the
+decision it was written for. The socket counts each `page_subscribe` it
 opens, starting at 1 on a new socket. A parameter update or a server resend
 keeps the opening, and opening the same page again takes a new number.
 The [socket's delivery frame](../../../framework/backend/Socket/WebSocket/Delivery/DeliveryFrame.php)
 adds the number to the browser frame using the original opening's authority.
-Across nodes this uses [peer protocol 70](transport.md#the-node-session).
+Across nodes this uses [peer protocol 71](transport.md#the-node-session).
 
 ### Which Set Wins
 
@@ -662,7 +667,7 @@ The library marks the catalog key as used after it assembles a complete
 successful answer, including an empty one, and before returning it for delivery.
 The mark is recorded once per key and lives until a clean start. Catalog reads,
 pending or stale attempts, refusals before entry, failed content assembly,
-parameter updates and [addressed refreshes](browser-source-fanout.md#addressed-strings-refresh)
+parameter updates and [addressed refreshes](browser-source-fanout.md#addressed-group-refresh)
 create no mark.
 
 For Users → Profile on `ru-RU`, suppose the complete catalog sets for the
@@ -712,7 +717,8 @@ applying the supplied navigation title, session heading value, sign-out value,
 `lang` and `dir` under one decision remains future work
 (not in the code yet — HIL-2998). The server already rebuilds the
 [current page answer](browser-source-fanout.md#page-translation-refresh) and
-[repeats the content of confirmed strings joins](browser-source-fanout.md#addressed-strings-refresh).
+[repeats the content of confirmed joins](browser-source-fanout.md#addressed-group-refresh)
+of the strings groups and of the language list.
 These deliveries use the existing page opening and group memberships.
 The Users and Shared header rows in
 [First Screens In Each SDK](#first-screens-in-each-sdk) cover the visible
@@ -754,16 +760,20 @@ text and arrow.
 
 ### Country Names
 
-Today the language list uses base English names. The
-[country card](../../../framework/backend/Database/View/Collection/Countries.php)
-and [countries table](../../../framework/backend/Tables/I18n/HilosI18nCountriesTable.php)
-read base names in the default language.
+The language list and the country card name a country for the tab that reads
+them: [`Countries::namesForReader()` and `nameForReader()`](../../../framework/backend/Database/View/Collection/Countries.php)
+take its [reader](#interface-translations), and a tab without one reads base
+names in the default language. The
+[countries table](../../../framework/backend/Tables/I18n/HilosI18nCountriesTable.php)
+reads base names in the default language for everybody.
 
-The language window already shows native language names, puts the countryless
-locale first and keeps the supplied order for the other variants, sorted by
-their displayed English country name or code. With the built-in names and
-`en`, `en-GB` and `en-US` all available, it shows `English` and lists `en`
-first, then `en-GB` (`United Kingdom`) and `en-US` (`United States`).
+The language window shows native language names, puts the countryless locale
+first and keeps the supplied order for the other variants. The server sorts
+them by the name or code that reader sees, comparing bytes and ignoring the
+case of ASCII letters only. With the built-in names and `en`, `en-GB` and
+`en-US` all available, an English reader sees `English` and under it `en`
+first, then `en-GB` (`United Kingdom`) and `en-US` (`United States`). A
+Russian reader sees `Великобритания` at `en-GB`.
 
 - The server reads one country's name or a map of names by country primary ID
   using the tab's recorded language. The locale counts as a variant when it
@@ -778,12 +788,19 @@ first, then `en-GB` (`United Kingdom`) and `en-US` (`United States`).
   looking at `en-GB` gets that name when there is no `ru-UA` override.
   Saving `''` as the `ru-UA` override leaves `gb` unnamed for that reader
   until someone enters new text or deletes the override.
-- Update the open country card and the available-language list for each
-  recipient in that recipient's language (not in the code yet — HIL-2995).
-- Order the chooser's country variants by the country name or code supplied
-  for that reader (not in the code yet — HIL-3000).
+- An open country card and the language list follow both the tab and the
+  reference. A new language or variant rebuilds the card with its
+  [page answer](browser-source-fanout.md#page-translation-refresh) and the
+  list with an [addressed refresh](browser-source-fanout.md#addressed-group-refresh).
+  A committed change reaches each open card as that tab's own summary and each
+  member of the group as [its own list](browser-source-fanout.md#updates-written-for-each-reader).
+- Without a name for the reader the list carries the country code in capitals,
+  so the chooser shows the code, and the card's `summary.name` is null.
+- Order the chooser's country variants by the name or code supplied for that
+  reader under the rules of the reader's language
+  (not in the code yet — HIL-3000).
 - When the reader's selected name is missing or empty, display the country
-  code in the chooser and table. On the card, pair the code with a localized
+  code in the table. On the card, pair the code with a localized
   “Unnamed country” label. Preserve the stored value and its origin
   (not in the code yet — HIL-3000).
 - Search and sort the name column by the displayed name or substitute

@@ -215,7 +215,7 @@ final class DeliveryQueue
         if ($frame->translation !== null && !$standalone) {
             $this->openRunHasTranslation = true;
         }
-        // The socket's decision and strings joins outlive an incomplete page packet.
+        // The socket's decision and its translated groups' joins outlive an incomplete page packet.
         if ($frame->subscriptionIndependentRefusal || $frame->translation?->group !== null || $frame->retainedHandshake !== null) {
             $this->independentFrames[] = $frame;
             $this->independentFrameBytes += WebSocketClient::frameHeaderBytes(strlen($frame->json)) + strlen($frame->json);

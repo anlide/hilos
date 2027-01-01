@@ -15,7 +15,7 @@ final class TranslationDelivery
     /**
      * @param ?int $revision Original decision, absent for a join that preceded it
      * @param Closure(bool): ConnectionOrderResult $check Recheck the copy and register a wake only for a blocked writer
-     * @param ?GroupTranslationDelivery $group Exact strings join, absent for page answers
+     * @param ?GroupTranslationDelivery $group Exact join of a translated group, absent for page answers
      * @param ?PageHandoffIdentity $identity Original identity to check even if the answer precedes its row
      * @param ?Closure(): void $bindProfile Membership effect awaiting confirmation of this page answer
      */

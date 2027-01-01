@@ -5,7 +5,10 @@ declare(strict_types=1);
 namespace Hilos\Database\View\Collection;
 
 use Hilos\Core\Exception\InvalidArgumentException;
+use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\Core\Exception\LogicException;
+use Hilos\Core\Group\DTO\TranslatedGroupEdition;
+use Hilos\Core\Group\DTO\TranslatedGroupSignalData;
 use Hilos\Database\Actions\Collection\LanguagesActions;
 use Hilos\Database\DatabaseException;
 use Hilos\Database\Exception\DbCollectionNotReadableException;
@@ -17,12 +20,15 @@ use Hilos\Environment\Exception\EnvException;
 use Hilos\Environment\Exception\EnvInvalidValueException;
 use Hilos\Hilos;
 use Hilos\HilosException;
+use Hilos\I18n\AvailableLanguagesComposition;
 use Hilos\I18n\DefaultLanguage;
 use Hilos\I18n\DTO\AvailableLanguageRow;
 use Hilos\I18n\DTO\AvailableLanguagesSignalData;
 use Hilos\I18n\DTO\AvailableLocaleRow;
 use Hilos\I18n\DTO\LanguageCardSummary;
 use Hilos\I18n\DTO\LanguageOverviewTally;
+use Hilos\I18n\Translation\TabTranslations;
+use Hilos\I18n\Translation\TranslationPair;
 
 /**
  * Languages support code strings and primary-id integers as offsets.
@@ -96,57 +102,75 @@ class Languages extends DbCollection
     /**
      * Projects the complete catalog held by the i18n library.
      *
-     * @return AvailableLanguagesSignalData Available languages with their available locales
+     * @param ?TabTranslations $reader Translation context of the recipient's tab, or null for the default language
+     * @return AvailableLanguagesSignalData Available languages with their available locales, countries named for the reader
      * @throws DatabaseException When the reference cannot be read
      * @throws InvalidArgumentException When a loaded object has the wrong type
      * @throws LogicException When collection classes are not configured
      * @throws CollectionNotFoundException When a reference collection is missing
      * @throws DbCollectionNotReadableException When a reference collection is unreadable
      * @throws ItemNotFoundException When a locale's required country is missing
+     * @throws EnvException When the default language setting is absent
+     * @throws EnvInvalidValueException When its configured code is unknown
      * @throws HilosException When a language or a locale's relations cannot be read
      */
-    public function available(): AvailableLanguagesSignalData
+    public function available(?TabTranslations $reader): AvailableLanguagesSignalData
     {
-        $enabledLanguages = [];
+        $composition = $this->composition();
+
+        return $composition->labeled($composition->countryLabels(Hilos::$db->countries->namesForReader($reader)));
+    }
+
+    /**
+     * Writes the list for every pair a tab may stand on: each language alone and each of its regional locales,
+     * switched off ones included, because a tab keeps its pair until its language is reassessed. Each pair reads
+     * what {@see self::available()} gives the tab holding it.
+     *
+     * @return TranslatedGroupSignalData Distinct lists, the one for a reader without a language among them
+     * @throws DatabaseException When the reference cannot be read
+     * @throws InvalidArgumentException When a loaded object has the wrong type
+     * @throws InvalidFormatException When a reader pair or an edition is inconsistent
+     * @throws LogicException When collection classes are not configured
+     * @throws CollectionNotFoundException When a reference collection is missing
+     * @throws DbCollectionNotReadableException When a reference collection is unreadable
+     * @throws ItemNotFoundException When a locale's required country is missing
+     * @throws EnvException When the default language setting is absent
+     * @throws EnvInvalidValueException When its configured code is unknown
+     * @throws HilosException When a language or a locale's relations cannot be read
+     */
+    public function availableByReaders(): TranslatedGroupSignalData
+    {
+        $pairs = [new TranslationPair(null, null)];
         foreach ($this->getIterator() as $language) {
-            if ($this->isAvailable($language)) {
-                $enabledLanguages[$language->id] = $language;
-            }
+            $pairs[] = new TranslationPair($language->id, null);
         }
-
-        $countryNames = null;
-        $localesByLanguage = [];
         foreach (Hilos::$db->locales as $locale) {
-            if (!Hilos::$db->locales->isAvailable($locale)) {
-                continue;
+            if (TabTranslations::variantLocale($locale->languageId, $locale->id) !== null) {
+                $pairs[] = new TranslationPair($locale->languageId, $locale->id);
             }
-
-            $countryCode = null;
-            $countryName = null;
-            if ($locale->countryId !== null) {
-                $country = Hilos::$db->countries[$locale->countryId];
-                $countryCode = $country->code;
-                $countryNames ??= Hilos::$db->countries->namesInInterfaceLanguage();
-                $countryName = $countryNames[$country->id] ?? strtoupper($countryCode);
-            }
-            $localesByLanguage[$locale->languageId][] = new AvailableLocaleRow($locale->id, $locale->code, $countryCode, $countryName);
         }
 
-        $languages = [];
-        foreach ($enabledLanguages as $language) {
-            $locales = $localesByLanguage[$language->id] ?? [];
-            usort($locales, static function (AvailableLocaleRow $first, AvailableLocaleRow $second): int {
-                if ($first->countryName === null || $second->countryName === null) {
-                    return ($first->countryName !== null) <=> ($second->countryName !== null) ?: strcmp($first->code, $second->code);
-                }
-
-                return strcasecmp($first->countryName, $second->countryName) ?: strcmp($first->code, $second->code);
-            });
-            $languages[] = new AvailableLanguageRow($language->id, $language->code, $language->nativeName, $locales);
+        $composition = $this->composition();
+        $names = Hilos::$db->countryNames->variants();
+        $defaultLanguageId = $this->defaultLanguageId();
+        $labels = [];
+        $readers = [];
+        foreach ($pairs as $pair) {
+            // No tab gets a translation context before the default language row exists, so no pair has names either.
+            $pairLabels = $composition->countryLabels($defaultLanguageId === null
+                ? []
+                : $names->select($pair->languageId ?? $defaultLanguageId, $pair->variantLocaleId));
+            $content = serialize($pairLabels);
+            $labels[$content] = $pairLabels;
+            $readers[$content][] = $pair;
         }
-        usort($languages, static fn (AvailableLanguageRow $first, AvailableLanguageRow $second): int => strcmp($first->code, $second->code));
 
-        return new AvailableLanguagesSignalData($languages);
+        $editions = [];
+        foreach ($readers as $content => $sameReaders) {
+            $editions[] = new TranslatedGroupEdition($sameReaders, $composition->labeled($labels[$content]));
+        }
+
+        return new TranslatedGroupSignalData($editions);
     }
 
     /**
@@ -204,5 +228,48 @@ class Languages extends DbCollection
         /** @var Language $language */
         $language = parent::offsetGet($offset);
         return $language;
+    }
+
+    /**
+     * @return AvailableLanguagesComposition What is on offer, before any reader's country names
+     * @throws DatabaseException When the reference cannot be read
+     * @throws InvalidArgumentException When a loaded object has the wrong type
+     * @throws LogicException When collection classes are not configured
+     * @throws CollectionNotFoundException When a reference collection is missing
+     * @throws DbCollectionNotReadableException When a reference collection is unreadable
+     * @throws ItemNotFoundException When a locale's required country is missing
+     * @throws HilosException When a language or a locale's relations cannot be read
+     */
+    private function composition(): AvailableLanguagesComposition
+    {
+        $localesByLanguage = [];
+        $countryCodes = [];
+        foreach (Hilos::$db->locales as $locale) {
+            if (!Hilos::$db->locales->isAvailable($locale)) {
+                continue;
+            }
+
+            $countryCode = null;
+            if ($locale->countryId !== null) {
+                $countryCode = Hilos::$db->countries[$locale->countryId]->code;
+                $countryCodes[$locale->countryId] = $countryCode;
+            }
+            $localesByLanguage[$locale->languageId][] = new AvailableLocaleRow($locale->id, $locale->code, $countryCode, null);
+        }
+
+        $languages = [];
+        foreach ($this->getIterator() as $language) {
+            if ($this->isAvailable($language)) {
+                $languages[] = new AvailableLanguageRow(
+                    $language->id,
+                    $language->code,
+                    $language->nativeName,
+                    $localesByLanguage[$language->id] ?? [],
+                );
+            }
+        }
+        usort($languages, static fn (AvailableLanguageRow $first, AvailableLanguageRow $second): int => strcmp($first->code, $second->code));
+
+        return new AvailableLanguagesComposition($languages, $countryCodes);
     }
 }

@@ -120,7 +120,7 @@ final class GroupSubscriptionDispatcher
      * @param ?string $groupJoinAttemptId Unfinished browser attempt ended by this refusal
      * @param ?string $groupOperationId Exact join when the content failed after acceptance
      * @param ?string $acceptedGroup Full name of the accepted join
-     * @param ?int $translationRevision Decision read by the accepted strings group
+     * @param ?int $translationRevision Decision read by the accepted translated group
      * @throws InvalidArgumentException When the refusal signal cannot be named
      */
     private function refuseFailure(

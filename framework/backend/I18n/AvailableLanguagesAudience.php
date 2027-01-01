@@ -6,6 +6,7 @@ namespace Hilos\I18n;
 
 use Hilos\Constants\HilosSignalConstants;
 use Hilos\Core\Exception\InvalidArgumentException;
+use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\Core\Exception\LogicException;
 use Hilos\Core\Source\SourceChange;
 use Hilos\Core\Source\SourceChangeProvenance;
@@ -20,13 +21,14 @@ use Hilos\Hilos;
 use Hilos\HilosException;
 use Hilos\I18n\Library\I18nLibraryAgent;
 
-/** Coalesces committed catalog writes into one snapshot per pass of the writer's worker. */
+/** Coalesces committed catalog writes into one update per pass of the writer's worker, written for every reader. */
 final class AvailableLanguagesAudience implements SourceChangeSubscriberInterface
 {
     private static bool $dirty = false;
 
     /**
-     * The library that wrote the rows sends the update to the whole group across the cluster.
+     * The library that wrote the rows sends the update to the whole group across the cluster, and each socket
+     * master picks the list of the tab's own language.
      *
      * @param SourceChange $change Committed source fact
      * @param SourceChangeProvenance $provenance Origin used to ignore applied remote writes
@@ -50,12 +52,13 @@ final class AvailableLanguagesAudience implements SourceChangeSubscriberInterfac
     }
 
     /**
-     * Clears the pending update once the frame is queued. A failed snapshot build
-     * leaves the update pending for the worker's next pass.
+     * Clears the pending update once all its lists are queued in one frame. A failed build
+     * sends nothing and leaves the update pending for the worker's next pass.
      *
      * @param I18nLibraryAgent $agent Catalog writer serving the group
      * @throws DatabaseException When the reference cannot be read
      * @throws InvalidArgumentException When a loaded object has the wrong type or the signal name is empty
+     * @throws InvalidFormatException When a reader pair or an edition is inconsistent
      * @throws LogicException When collection classes are not configured
      * @throws CollectionNotFoundException When a reference collection is missing
      * @throws DbCollectionNotReadableException When a reference collection is unreadable
@@ -71,7 +74,7 @@ final class AvailableLanguagesAudience implements SourceChangeSubscriberInterfac
         $agent->sendToGroup(
             HilosSignalConstants::HILOS_LANGUAGES_STATE,
             AbstractHilosLanguagesGroup::GROUP,
-            Hilos::$db->languages->available(),
+            Hilos::$db->languages->availableByReaders(),
         );
         self::$dirty = false;
     }

@@ -104,22 +104,29 @@ use Hilos\Core\Execution\ExecutionFrame;
 use Hilos\Core\Feature\Definition\I18nFeature;
 use Hilos\Core\Feature\HilosFeature;
 use Hilos\Core\Group\DTO\GroupResponseSignalData;
+use Hilos\Core\Group\DTO\TranslatedGroupEdition;
+use Hilos\Core\Group\DTO\TranslatedGroupSignalData;
 use Hilos\Core\Group\GroupSubscriptionDispatcher;
 use Hilos\Core\Page\HilosPageFactory;
 use Hilos\Core\Router\GroupSubscription;
 use Hilos\Database\View\Collection\Languages;
 use Hilos\Database\View\Item\Language;
+use Hilos\Groups\AbstractHilosLanguagesGroup;
 use Hilos\I18n\Catalog\BuiltInI18nCatalog;
+use Hilos\I18n\DTO\AvailableLanguageRow;
+use Hilos\I18n\DTO\AvailableLanguagesSignalData;
+use Hilos\I18n\DTO\AvailableLocaleRow;
 use Hilos\I18n\DTO\LocaleFormats;
 use Hilos\I18n\DTO\TabLadderInputs;
 use Hilos\I18n\DTO\TabLanguage;
 use Hilos\I18n\Translation\TabTranslationDecision;
 use Hilos\I18n\Translation\TranslationKey;
+use Hilos\I18n\Translation\TranslationPair;
 use Hilos\Runtime\State\Item\HilosUsedStringGroup;
 use Hilos\Runtime\View\Actions\Collection\HilosSessionConnectionsActions;
 use Hilos\Runtime\View\Actions\Item\HilosSessionConnectionActions;
 use Hilos\DataExport\DataExportGroup;
-use Hilos\I18n\DTO\StringsRefreshSignalData;
+use Hilos\I18n\DTO\TranslatedGroupRefreshSignalData;
 use Hilos\I18n\Library\I18nLibraryAgent;
 use Hilos\Auth\Session\DTO\SessionRotateSignalData;
 use Hilos\Auth\Session\DTO\SessionStateSignalData;
@@ -279,6 +286,7 @@ use Hilos\Socket\Transport\SocketTransportInterface;
 use Hilos\Socket\Transport\SocketWriteRetention;
 use Hilos\Socket\WebSocket\Delivery\DeliveryFrame;
 use Hilos\Socket\WebSocket\Delivery\DeliveryPacket;
+use Hilos\Socket\WebSocket\Delivery\DeliverySettingsCatalog;
 use Hilos\Socket\WebSocket\Delivery\DeliverySettingsMirror;
 use Hilos\Socket\WebSocket\Delivery\PageOpeningRecovery;
 use Hilos\Socket\WebSocket\Delivery\RelayedPageRecovery;
@@ -2001,7 +2009,7 @@ final class WebSocketDeliveryIntegrationTest extends TestCase
             self::assertInstanceOf(PeerClientSignalDTO::class, $seen[0][1]);
             self::assertInstanceOf(HandshakeResponseSignalData::class, $seen[0][1]->signal->data->data);
             self::assertInstanceOf(PeerSignalDTO::class, $seen[1][1]);
-            $expected = new StringsRefreshSignalData($key, $group, 0, 'original', 2, null, null);
+            $expected = new TranslatedGroupRefreshSignalData($key, $group, 0, 'original', 2, null, null);
             self::assertEquals($expected, $seen[1][1]->signal->data->data);
             [Hilos::$sr, Hilos::$cluster, Hilos::$rt, Hilos::$browser, Hilos::$table] = $contexts['socket'];
             $client->write();
@@ -2019,7 +2027,7 @@ final class WebSocketDeliveryIntegrationTest extends TestCase
             self::assertNotNull($request->deliveryId);
             self::assertSame($library->getId(), $request->agentId);
             self::assertSame(SignalSource::DAEMON, $request->signal->signalSource->getSource());
-            self::assertSame(HilosSignalConstants::HILOS_STRINGS_REFRESH, $request->signal->signalName->getName());
+            self::assertSame(HilosSignalConstants::HILOS_TRANSLATED_GROUP_REFRESH, $request->signal->signalName->getName());
             self::assertEquals($expected, $request->signal->data->data);
             self::assertNull($ipc->getNextMessage());
             $expired = str_starts_with($result, 'expired');
@@ -2067,6 +2075,104 @@ final class WebSocketDeliveryIntegrationTest extends TestCase
                 $workerLink->close();
                 $ipc->close();
             }
+            foreach ($wires as $neighbors) {
+                foreach ($neighbors as [$link, $reader]) {
+                    $link->close();
+                    socket_close($reader);
+                }
+            }
+            [Hilos::$sr, Hilos::$cluster, Hilos::$rt, Hilos::$browser, Hilos::$table] = $previous;
+            $app->setValue(null, $previousApp);
+        }
+    }
+
+    public function testALanguageListUpdateFromAnotherNodeGivesEachTabItsOwnList(): void
+    {
+        $app = new ReflectionProperty(Hilos::class, 'appClass');
+        $previousApp = Hilos::appClass();
+        $previous = [Hilos::$sr, Hilos::$cluster, Hilos::$rt, Hilos::$browser, Hilos::$table];
+        $group = AbstractHilosLanguagesGroup::GROUP;
+        $languages = [7 => 'Estados Unidos', 8 => 'United States'];
+        $keys = $tabs = [];
+        foreach (array_keys($languages) as $languageId) {
+            $keys[$languageId] = ClusterAcceptKey::compose('socket', str_repeat((string)$languageId, ClusterAcceptKey::RANDOM_LENGTH));
+            $tabs[$languageId] = $this->connect($keys[$languageId]);
+        }
+        $list = static fn (string $country): AvailableLanguagesSignalData => new AvailableLanguagesSignalData([
+            new AvailableLanguageRow(8, 'en', 'English', [new AvailableLocaleRow(18, 'en-US', 'us', $country)]),
+        ]);
+        $masters = ['socket' => $this->master, 'library' => new DeliveryFlowMaster()];
+        $masters['library']->registerServer(new DeliveryFlowServer());
+        $masters['library']->registerServer(new DeliveryFlowWorkerServer($masters['library']->getAgentManagerDaemon()));
+        $wires = $contexts = $peers = [];
+        try {
+            $app->setValue(null, DeliveryTranslationHilos::class);
+            foreach ($masters as $node => $master) {
+                $cluster = new ClusterContext();
+                $this->registerPagePeer($cluster, $master, $node, ...array_values($keys));
+                $cluster->registerClientSignalSink($master);
+                $runtime = $this->sessionHandoffRuntime($keys[7], 101);
+                $runtime->connectionsSource()->add(SessionViewConnection::create($keys[8], null, sessionId: 102));
+                $contexts[$node] = [new SignalRouter(), $cluster, $runtime, new DeliveryFlowBrowser(), null];
+                [Hilos::$sr, Hilos::$cluster, Hilos::$rt, Hilos::$browser, Hilos::$table] = $contexts[$node];
+                $other = $node === 'socket' ? 'library' : 'socket';
+                [$peers[$node], $link, $reader] = $this->connectPeer($node, $other);
+                $wires[$node][$other] = [$link, $reader];
+                $master->registerServer($peers[$node]);
+            }
+            foreach ($peers as $node => $peer) {
+                [Hilos::$sr, Hilos::$cluster, Hilos::$rt, Hilos::$browser, Hilos::$table] = $contexts[$node];
+                $other = $node === 'socket' ? 'library' : 'socket';
+                $this->installPeerSession($peer, $wires[$node][$other][0], $other, remoteStart: $peers[$other]->localStart());
+            }
+
+            [Hilos::$sr, Hilos::$cluster, Hilos::$rt, Hilos::$browser, Hilos::$table] = $contexts['socket'];
+            foreach ($keys as $languageId => $key) {
+                $target = $this->server->clientTarget($key);
+                $generation = $this->master->currentLocalGroupGeneration($target);
+                self::assertSame(0, $generation);
+                Hilos::$sr->subscribeLocalGroup($target, new GroupJoinSignalData($group, $key, [], $generation), groupOperationId: 'join');
+                $this->applyHandoffFact($this->master, SignalTypeConstants::RT_SYNC_UPDATED, new RtSyncUpdatedSignalData(
+                    DeliveryFlowSessionRuntime::connections, $key, [
+                        SessionViewConnection::translationRevision => 1, SessionViewConnection::translationGeneration => 0,
+                        SessionViewConnection::languageId => $languageId,
+                    ],
+                ));
+                $language = new TabLanguage($languageId, 'en', false, null, null, LocaleFormats::ofCatalog(BuiltInI18nCatalog::locale('en')));
+                Hilos::$sr->queueSignal(
+                    new SignalSource(SignalSource::AGENT), new SignalType(SignalTypeConstants::WS_USER), new SignalName('session_answer'),
+                    new WebSocketSignalData(
+                        new HandshakeResponseSignalData(tabLanguage: $language->toArray(), translationRevision: 1), targetAcceptKey: $key,
+                    ),
+                );
+                $this->master->drain();
+                [$client, $socket] = $tabs[$languageId];
+                $client->write();
+                self::assertSame(['session_answer'], array_column($this->read($socket), 'type'));
+            }
+
+            [Hilos::$sr, Hilos::$cluster, Hilos::$rt, Hilos::$browser, Hilos::$table] = $contexts['library'];
+            $update = new TranslatedGroupSignalData([
+                new TranslatedGroupEdition([new TranslationPair(null, null), new TranslationPair(7, null)], $list($languages[7])),
+                new TranslatedGroupEdition([new TranslationPair(8, null), new TranslationPair(8, 18)], $list($languages[8])),
+            ]);
+            $this->queueServingWorkerReply($masters['library'], new SignalDTO(
+                new SignalSource(SignalSource::AGENT), new SignalType(SignalTypeConstants::WS_GROUP),
+                new SignalName(HilosSignalConstants::HILOS_LANGUAGES_STATE), new WebSocketSignalData($update, targetGroup: $group),
+            ));
+            self::assertSame(['library>socket peer_client_fanout'], $this->drainGroupPeerWires($masters, $contexts, $wires));
+
+            [Hilos::$sr, Hilos::$cluster, Hilos::$rt, Hilos::$browser, Hilos::$table] = $contexts['socket'];
+            foreach ($tabs as $languageId => [$client, $socket]) {
+                $client->now += DeliverySettingsCatalog::DEFAULT_WINDOW_MS;
+                $client->write();
+                self::assertSame([[
+                    'type' => 'group_response',
+                    'data' => ['group' => $group, 'translationRevision' => 1, 'payload' => $list($languages[$languageId])->toArray()],
+                ]], $this->read($socket));
+                self::assertFalse($client->hasPendingWrite());
+            }
+        } finally {
             foreach ($wires as $neighbors) {
                 foreach ($neighbors as [$link, $reader]) {
                     $link->close();
@@ -2156,7 +2262,7 @@ final class WebSocketDeliveryIntegrationTest extends TestCase
             $welcome = PeerDTO::fromWire($next->deliveredFrames('socket')[0]);
             self::assertInstanceOf(PeerHelloDTO::class, $hello);
             self::assertInstanceOf(PeerWelcomeDTO::class, $welcome);
-            self::assertSame([72, 72], [$hello->protocolVersion, $welcome->protocolVersion]);
+            self::assertSame([73, 73], [$hello->protocolVersion, $welcome->protocolVersion]);
 
             $order = new PlacementId('serving', 1, 1);
             $entry = new PeerPlacedAgentEntry($agent, null, $order, PlacementState::Started, workerStarted: true);
@@ -2244,8 +2350,8 @@ final class WebSocketDeliveryIntegrationTest extends TestCase
                 self::assertInstanceOf(DaemonAgentMessageDTO::class, $request);
                 self::assertNotNull($request->deliveryId);
                 self::assertSame($library->getId(), $request->agentId);
-                self::assertSame(HilosSignalConstants::HILOS_STRINGS_REFRESH, $request->signal->signalName->getName());
-                self::assertEquals(new StringsRefreshSignalData($key, $group, 0, 'original', 2, null, null), $request->signal->data->data);
+                self::assertSame(HilosSignalConstants::HILOS_TRANSLATED_GROUP_REFRESH, $request->signal->signalName->getName());
+                self::assertEquals(new TranslatedGroupRefreshSignalData($key, $group, 0, 'original', 2, null, null), $request->signal->data->data);
                 self::assertNull($ipc->getNextMessage());
                 if ($expired) {
                     $ipc->send(new WorkerAgentSignalOutcomeDTO($request->deliveryId, DeliveryOutcome::Expired));
@@ -4047,8 +4153,10 @@ final class WebSocketDeliveryIntegrationTest extends TestCase
                 self::assertCount(1, $this->worker->requests);
                 $refresh = array_pop($this->worker->requests);
                 self::assertInstanceOf(DaemonAgentMessageDTO::class, $refresh);
-                self::assertEquals(new StringsRefreshSignalData($key, TranslationDeliveryFixture::LAYOUT, 0, $entry->groupOperationId, 2, 2, null),
-                    $refresh->signal->data->data);
+                self::assertEquals(
+                    new TranslatedGroupRefreshSignalData($key, TranslationDeliveryFixture::LAYOUT, 0, $entry->groupOperationId, 2, 2, null),
+                    $refresh->signal->data->data,
+                );
                 $answers = $this->translationPageAnswers($workerRouter, $refresh, $fact);
                 self::assertCount(2, $answers);
                 self::assertSame($entry->groupOperationId, $answers[0]->meta[SignalDTO::GROUP_OPERATION_ID]);

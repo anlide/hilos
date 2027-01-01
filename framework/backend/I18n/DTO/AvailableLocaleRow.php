@@ -19,7 +19,7 @@ final class AvailableLocaleRow extends BaseDTO
      * @param int $id Locale primary ID
      * @param string $code Locale code as stored
      * @param ?string $countryCode Country code as stored, or null for a countryless locale
-     * @param ?string $countryName Base interface-language country name or its code, or null for a countryless locale
+     * @param ?string $countryName Country name in the reader's language or its uppercase code, or null for a countryless locale
      */
     public function __construct(
         public readonly int $id,

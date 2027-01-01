@@ -1120,11 +1120,14 @@ Edits of the languages table reach every open tab through the ordinary
 edits of the countries table (HIL-1475).
 The columns are nonpersonal, so [admin view mode](admin-view-mode.md) shows
 the whole section without allowing the viewer to change anything.
-The country list and card header read the base in the installation's default
-language (HIL-1475 and HIL-1482). An empty base and an absent base both leave
-that lookup without a label. The list then shows the country code and the card
-header shows “Unnamed country” alongside the code. A saved empty manual base
-still exists as a locked row.
+The country list reads the base in the installation's default language
+(HIL-1475). The card header reads the name for the tab that opened it: the
+correction of its exact variant, even an empty one, otherwise the base in its
+language, and the default language's base while the tab has no accepted
+language. An empty selected text leaves either lookup without a label, and so
+does the absence of any row to select. The list then shows the country code
+and the card header shows “Unnamed country” alongside the code. A saved empty
+manual base still exists as a locked row.
 Every success message of the section names its object the same way — a language
 by native name and code, a country by its default-language base name and code
 (the code alone when the lookup yields no label), a name by whose and in which
@@ -1134,8 +1137,9 @@ For lookup by the reader's language and region, see
 
 ## What This Page Does Not Decide
 
-The i18n library alone reads the reference to build the list every tab holds.
-The `hilos_languages` group delivers that list.
+The i18n library alone reads the reference to build the language lists the tabs
+hold. The `hilos_languages` group delivers each tab
+[the one in its language](../signals/subscriptions.md#the-language-list).
 
 Related rules and work outside this page include the following.
 

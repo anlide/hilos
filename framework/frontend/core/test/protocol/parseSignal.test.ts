@@ -226,6 +226,45 @@ describe('parseSignal', () => {
           },
         })
       },
+      'languages-refresh': (contractCase) => {
+        expect(
+          parseSignal(contractCase.text, GROUP_SIGNAL_SCHEMAS),
+        ).toStrictEqual({
+          ok: true,
+          signal: {
+            kind: 'project',
+            type: SIGNAL_TYPE_GROUP_RESPONSE,
+            data: {
+              group: 'hilos_languages',
+              translationRevision: 2,
+              payload: {
+                languages: [
+                  {
+                    id: 1,
+                    code: 'en',
+                    nativeName: 'English',
+                    locales: [
+                      {
+                        id: 2,
+                        code: 'en',
+                        countryCode: null,
+                        countryName: null,
+                      },
+                      {
+                        id: 3,
+                        code: 'en-GB',
+                        countryCode: 'gb',
+                        countryName: 'Великобритания',
+                      },
+                    ],
+                  },
+                ],
+              },
+            },
+            envelope: contractCase.frame,
+          },
+        })
+      },
     })
   })
 

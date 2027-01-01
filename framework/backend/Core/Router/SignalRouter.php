@@ -3477,11 +3477,11 @@ class SignalRouter
     /**
      * @param BrowserDeliveryTarget $target Original local socket
      * @param int $generation Confirmed identity generation
-     * @return Generator<int|string, ?GroupSubscription> Original accepted strings joins, one step per visited group
+     * @return Generator<int|string, ?GroupSubscription> Original accepted joins of translated groups, one step per visited group
      */
-    public function stringsGroupCandidates(BrowserDeliveryTarget $target, int $generation): Generator
+    public function translatedGroupCandidates(BrowserDeliveryTarget $target, int $generation): Generator
     {
-        return $this->subscriptions->stringsGroupCandidates($target, $generation);
+        return $this->subscriptions->translatedGroupCandidates($target, $generation);
     }
 
     /**

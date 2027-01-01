@@ -6,6 +6,10 @@ namespace Hilos\Tests\Unit\I18n;
 
 use Generator;
 use Hilos\Constants\SignalTypeConstants;
+use Hilos\Core\Daemon\TranslatedGroupFrames;
+use Hilos\Core\Feature\HilosFeature;
+use Hilos\Core\Group\DTO\TranslatedGroupEdition;
+use Hilos\Core\Group\DTO\TranslatedGroupSignalData;
 use Hilos\Core\Router\DTO\SignalDTO;
 use Hilos\Core\Router\SignalRouter;
 use Hilos\Core\Router\WebSocketSignalData;
@@ -21,35 +25,38 @@ use Hilos\I18n\DTO\AvailableLanguageRow;
 use Hilos\I18n\DTO\AvailableLanguagesSignalData;
 use Hilos\I18n\DTO\AvailableLocaleRow;
 use Hilos\I18n\Library\I18nLibraryAgent;
+use Hilos\I18n\Translation\TabTranslationDecision;
+use Hilos\I18n\Translation\TranslationPair;
 use Hilos\Tests\Fixtures\WireContract;
 use Hilos\Tests\Fixtures\WireContractCase;
 use Hilos\Tests\Fixtures\WireContractServer;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
+use ReflectionProperty;
 
-/** Exercises the process-local reaction and the queued frame without a database. */
+/** Exercises the process-local reaction, the queued update and the frame of one of its editions without a database. */
 final class AvailableLanguagesAudienceTest extends TestCase
 {
     private ?HilosDbContext $previousDb;
     private ?SignalRouter $previousRouter;
     private I18nLibraryAgent $agent;
-    private AvailableLanguagesSignalData $snapshot;
+    private TranslatedGroupSignalData $update;
+    private string $previousApp;
 
     protected function setUp(): void
     {
         $this->previousDb = Hilos::$db;
         $this->previousRouter = Hilos::$sr;
+        $this->previousApp = Hilos::appClass();
         AvailableLanguagesAudience::reset();
         $this->agent = new I18nLibraryAgent();
-        $this->snapshot = new AvailableLanguagesSignalData([
-            new AvailableLanguageRow(1, 'en', 'English', [
-                new AvailableLocaleRow(2, 'en', null, null),
-                new AvailableLocaleRow(3, 'en-GB', 'gb', 'United Kingdom'),
-            ]),
+        $this->update = new TranslatedGroupSignalData([
+            new TranslatedGroupEdition([new TranslationPair(7, null)], self::content('Reino Unido')),
+            new TranslatedGroupEdition([new TranslationPair(null, null), new TranslationPair(1, 3)], self::content('United Kingdom')),
         ]);
 
         $languages = $this->createStub(Languages::class);
-        $languages->method('available')->willReturn($this->snapshot);
+        $languages->method('availableByReaders')->willReturn($this->update);
         Hilos::$db = $this->createStub(HilosDbContext::class);
         Hilos::$db->method('__get')->willReturnMap([[HilosDbContext::languages, $languages]]);
         Hilos::$sr = new SignalRouter();
@@ -60,10 +67,11 @@ final class AvailableLanguagesAudienceTest extends TestCase
         AvailableLanguagesAudience::reset();
         Hilos::$sr = $this->previousRouter;
         Hilos::$db = $this->previousDb;
+        new ReflectionProperty(Hilos::class, 'appClass')->setValue(null, $this->previousApp);
     }
 
     #[DataProvider('sourceChanges')]
-    public function testOnlyLocalCatalogWritesQueueOneGroupFrame(
+    public function testOnlyLocalCatalogWritesQueueOneUpdateWithEveryEdition(
         SourceChange $change,
         SourceChangeProvenance $provenance,
         bool $shouldSend,
@@ -82,8 +90,7 @@ final class AvailableLanguagesAudienceTest extends TestCase
             self::assertSame(SignalTypeConstants::WS_GROUP, $signal->signalType->getType());
             self::assertInstanceOf(WebSocketSignalData::class, $signal->data);
             self::assertSame(AbstractHilosLanguagesGroup::GROUP, $signal->data->targetGroup);
-            self::assertInstanceOf(AvailableLanguagesSignalData::class, $signal->data->data);
-            self::assertSame($this->snapshot->toArray(), $signal->data->data->toArray());
+            self::assertEquals($this->update, $signal->data->data);
         } else {
             self::assertNull($signal);
         }
@@ -105,18 +112,26 @@ final class AvailableLanguagesAudienceTest extends TestCase
         self::assertInstanceOf(WebSocketSignalData::class, $signal->data);
         self::assertSame(AbstractHilosLanguagesGroup::GROUP, $signal->data->targetGroup);
 
+        self::assertInstanceOf(TranslatedGroupSignalData::class, $signal->data->data);
+        new ReflectionProperty(Hilos::class, 'appClass')->setValue(null, AvailableLanguagesAudienceTestHilos::class);
+        $undecided = TabTranslationDecision::capture('tab');
+        self::assertNotNull($undecided);
+        $frame = new TranslatedGroupFrames($signal, AbstractHilosLanguagesGroup::GROUP, $signal->data->data)
+            ->frame($undecided, false, new WireContractServer()->prepareSignalFrame(...));
+        self::assertNotNull($frame);
+
         WireContract::read('frame/hilos_languages_state.json')->prove([
-            'catalog' => static fn (WireContractCase $case) => $case->assertSent(WireContractServer::frame($signal)),
+            'catalog' => static fn (WireContractCase $case) => $case->assertSent($frame->json),
         ]);
     }
 
-    /** A failed snapshot read leaves the committed change pending for the next tick. */
-    public function testFailedSnapshotIsRetriedWithoutAnotherWrite(): void
+    /** A failed build sends no edition at all and leaves the committed change pending for the next tick. */
+    public function testAFailedBuildIsRetriedWholeWithoutAnotherWrite(): void
     {
         $failure = new DatabaseException('Catalog read failed');
         $workingDb = Hilos::$db;
         $languages = $this->createStub(Languages::class);
-        $languages->method('available')->willThrowException($failure);
+        $languages->method('availableByReaders')->willThrowException($failure);
         Hilos::$db = $this->createStub(HilosDbContext::class);
         Hilos::$db->method('__get')->willReturnMap([[HilosDbContext::languages, $languages]]);
 
@@ -141,8 +156,7 @@ final class AvailableLanguagesAudienceTest extends TestCase
         self::assertSame(SignalTypeConstants::WS_GROUP, $signal->signalType->getType());
         self::assertInstanceOf(WebSocketSignalData::class, $signal->data);
         self::assertSame(AbstractHilosLanguagesGroup::GROUP, $signal->data->targetGroup);
-        self::assertInstanceOf(AvailableLanguagesSignalData::class, $signal->data->data);
-        self::assertSame($this->snapshot->toArray(), $signal->data->data->toArray());
+        self::assertSame($this->update, $signal->data->data);
         self::assertNull(Hilos::$sr->getNextQueuedSignal());
 
         AvailableLanguagesAudience::onAgentTick($this->agent);
@@ -178,4 +192,24 @@ final class AvailableLanguagesAudienceTest extends TestCase
 
         self::assertNull(Hilos::$sr->getNextQueuedSignal());
     }
+
+    /**
+     * @param string $countryName Country name as this edition's readers see it
+     * @return AvailableLanguagesSignalData One language with its base and its named variant
+     */
+    private static function content(string $countryName): AvailableLanguagesSignalData
+    {
+        return new AvailableLanguagesSignalData([
+            new AvailableLanguageRow(1, 'en', 'English', [
+                new AvailableLocaleRow(2, 'en', null, null),
+                new AvailableLocaleRow(3, 'en-GB', 'gb', $countryName),
+            ]),
+        ]);
+    }
+}
+
+/** Application with interface translations, where a tab without a decision is a known state. */
+abstract class AvailableLanguagesAudienceTestHilos extends Hilos
+{
+    protected const array FEATURES = [HilosFeature::I18N];
 }

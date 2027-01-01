@@ -16,4 +16,7 @@ final class SocketTranslations
 
     /** @var ?Generator<int, void> Original walk stopped between visits by loss of RT confirmation */
     public ?Generator $interrupted = null;
+
+    /** A join was left owing a list because this socket's copy was not confirmed. */
+    public bool $listsOwed = false;
 }

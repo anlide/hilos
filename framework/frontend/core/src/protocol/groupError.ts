@@ -1,9 +1,14 @@
 // The group-join frames (`group_response` / `subscription_group_error`): the two
 // answers a `group_subscribe` gets, and there is no third — a join that reaches
 // nobody is refused by the master rather than dropped, and a group class that
-// carries no content still answers with an empty frame. Framework-owned like
-// page_response, they ride the project-signal seam (registered in
-// GROUP_SIGNAL_SCHEMAS) rather than a parse-boundary kind of their own.
+// carries no content still answers with an empty frame. An accepted translated
+// group (the list of languages, a strings group) gets either answer again, with
+// no new join, when the tab takes another language decision. The list of
+// languages can also come again as `group_response` after a change of the
+// reference: docs/agents/signals/subscriptions.md, "The language list".
+// Framework-owned like page_response, they ride the project-signal seam
+// (registered in GROUP_SIGNAL_SCHEMAS) rather than a parse-boundary kind of
+// their own.
 //
 // The response payload is deliberately unvalidated here: the frame type is common
 // to every group, so what `payload` holds is whatever THAT group builds, and only
@@ -31,7 +36,7 @@ export type GroupResponse = z.infer<typeof groupResponseSchema>
 
 /**
  * An early refusal echoes the requested group name. A failure while building
- * or refreshing an accepted strings group also carries the decision number
+ * or refreshing an accepted translated group also carries the decision number
  * when known. Its requested name is already the full membership name.
  */
 export const groupSubscriptionErrorSchema = z.looseObject({

@@ -62,6 +62,8 @@ use Hilos\I18n\Exception\I18nRowFrozenException;
 use Hilos\I18n\MeasurementSystem;
 use Hilos\I18n\Catalog\BuiltInI18nCatalog;
 use Hilos\I18n\DTO\LanguageCardSummary;
+use Hilos\I18n\Translation\TabTranslations;
+use Hilos\I18n\Translation\TranslationCatalog;
 use Hilos\I18n\Weekday;
 use PHPUnit\Framework\Attributes\DataProvider;
 
@@ -1037,6 +1039,72 @@ final class I18nReferenceIntegrationTest extends FrameworkIntegrationTestCase
         $assertStage([$country->id => 'United States'], $rows);
     }
 
+    /** Every pair a tab can stand on finds the list its own join would answer with, switched off ones included. */
+    public function testAvailableLanguagesAreWrittenOnceForEveryPairOfReaders(): void
+    {
+        $es = Hilos::$db->languages->actions->create('es', 'Español', false);
+        $en = Hilos::$db->languages->actions->create('en', 'English', false);
+        $fr = Hilos::$db->languages->actions->create('fr', 'Français', false);
+        $es->actions->switchOn();
+        $en->actions->switchOn();
+        $us = Hilos::$db->countries->actions->create('us', '$', 'USD');
+        $gb = Hilos::$db->countries->actions->create('gb', '£', 'GBP');
+        $ca = Hilos::$db->countries->actions->create('ca', '$', 'CAD');
+        $us->actions->switchOn();
+        $gb->actions->switchOn();
+        $enBase = self::createLocale($en, null);
+        $enUs = self::createLocale($en, $us);
+        $enGb = self::createLocale($en, $gb);
+        $enCa = self::createLocale($en, $ca);
+        $frCa = self::createLocale($fr, $ca);
+        $esUs = self::createLocale($es, $us);
+        foreach ([$enBase, $enUs, $enGb, $enCa] as $locale) {
+            $locale->actions->switchOn();
+        }
+        $names = Hilos::$db->countryNames->actions;
+        $names->createCatalogBase($us, $es, 'Estados Unidos');
+        $names->createCatalogBase($gb, $es, 'Reino Unido');
+        $names->createCatalogBase($us, $en, 'United States');
+        $names->createCatalogBase($gb, $en, 'United Kingdom');
+        $names->createCatalogBase($ca, $en, 'Canada');
+        $names->createManual($us, $en, $enGb, '');
+        $names->createManual($ca, $en, $enUs, 'Not offered, so it splits no edition');
+
+        $usRow = [$enUs->id, 'en-US', 'us'];
+        $gbRow = [$enGb->id, 'en-GB', 'gb'];
+        $list = static fn (array ...$regional): array => ['languages' => [
+            ['id' => $en->id, 'code' => 'en', 'nativeName' => 'English', 'locales' => array_map(
+                static fn (array $locale): array => array_combine(['id', 'code', 'countryCode', 'countryName'], $locale),
+                [[$enBase->id, 'en', null, null], ...$regional],
+            )],
+            ['id' => $es->id, 'code' => 'es', 'nativeName' => 'Español', 'locales' => []],
+        ]];
+        $inCodes = $list([...$gbRow, 'GB'], [...$usRow, 'US']);
+
+        Hilos::$db->languages->availableByReaders();
+        $this->assertQuietReads(function () use ($es, $en, $fr, $enUs, $enGb, $enCa, $frCa, $esUs, $usRow, $gbRow, $list, $inCodes): void {
+            $this->assertAvailableEditions([
+                [[[null, null], [$es->id, null], [$es->id, $esUs->id]], $list([...$usRow, 'Estados Unidos'], [...$gbRow, 'Reino Unido'])],
+                [
+                    [[$en->id, null], [$en->id, $enUs->id], [$en->id, $enCa->id]],
+                    $list([...$gbRow, 'United Kingdom'], [...$usRow, 'United States']),
+                ],
+                [[[$fr->id, null], [$fr->id, $frCa->id]], $inCodes],
+                [[[$en->id, $enGb->id]], $list([...$gbRow, 'United Kingdom'], [...$usRow, 'US'])],
+            ]);
+
+            // The default language has no row yet: no tab has a translation context, so all of them read codes.
+            putenv(EnvConstants::HILOS_DEFAULT_LANGUAGE->name . '=de');
+            $this->assertAvailableEditions([[
+                [
+                    [null, null], [$es->id, null], [$en->id, null], [$fr->id, null], [$en->id, $enUs->id],
+                    [$en->id, $enGb->id], [$en->id, $enCa->id], [$fr->id, $frCa->id], [$es->id, $esUs->id],
+                ],
+                $inCodes,
+            ]]);
+        });
+    }
+
     /** @throws HilosException When a database or action fails unexpectedly */
     public function testNameActionsRejectMissingBaseForeignLocaleAndWideName(): void
     {
@@ -1923,6 +1991,27 @@ final class I18nReferenceIntegrationTest extends FrameworkIntegrationTestCase
         $read();
         self::assertSame($selects + $languageCards, self::selectCount(), 'Warm helpers must not SELECT beyond the people count of a card');
         self::assertSame($changes, $this->changes->count, 'Reads must not announce source changes');
+    }
+
+    /**
+     * @param list<array{list<array{?int, ?int}>, array<string, mixed>}> $expected Readers and list of every edition
+     */
+    private function assertAvailableEditions(array $expected): void
+    {
+        $catalog = TranslationCatalog::fromDeclarations([], []);
+        $actual = [];
+        foreach (Hilos::$db->languages->availableByReaders()->editions as $edition) {
+            $readers = [];
+            foreach ($edition->readers as $reader) {
+                $readers[] = [$reader->languageId, $reader->variantLocaleId];
+                $joined = Hilos::$db->languages->available(
+                    TabTranslations::forDecision($catalog, $reader->languageId, $reader->variantLocaleId),
+                );
+                self::assertSame($joined->toArray(), $edition->data->toArray());
+            }
+            $actual[] = [$readers, $edition->data->toArray()];
+        }
+        self::assertSame($expected, $actual);
     }
 
     /**

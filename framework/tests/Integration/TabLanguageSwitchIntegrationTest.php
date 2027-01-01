@@ -54,13 +54,15 @@ use Hilos\Core\TruthSource\TruthSourceRegistry;
 use Hilos\Database\Database;
 use Hilos\Database\DatabaseException;
 use Hilos\Database\Schema\Schema;
+use Hilos\Groups\AbstractHilosLanguagesGroup;
 use Hilos\Groups\AbstractHilosStringsGroup;
 use Hilos\Hilos;
 use Hilos\HilosException;
+use Hilos\I18n\AvailableLanguagesAudience;
 use Hilos\I18n\DTO\LocaleFormats;
-use Hilos\I18n\DTO\StringsRefreshSignalData;
 use Hilos\I18n\DTO\TabLadderInputs;
 use Hilos\I18n\DTO\TabLanguage;
+use Hilos\I18n\DTO\TranslatedGroupRefreshSignalData;
 use Hilos\I18n\Translation\TabTranslationDecision;
 use Hilos\I18n\Translation\TranslationKey;
 use Hilos\I18n\I18nTestCommandConstants;
@@ -113,7 +115,7 @@ require_once __DIR__ . '/TranslationDeliveryFixture.php';
  */
 final class TabLanguageSwitchIntegrationTest extends HilosSessionIntegrationTestCase
 {
-    private const array TABLES = ['hilos_language', 'hilos_country', 'hilos_locale'];
+    private const array TABLES = ['hilos_language', 'hilos_country', 'hilos_locale', 'hilos_country_name'];
     private const int PERSON = 7;
     private const string TOKEN_ACCOUNT = 'fedcba9876543210fedcba9876543210';
     private const string TOKEN_CHOSEN = '0123456789abcdef0123456789abcdef';
@@ -131,6 +133,7 @@ final class TabLanguageSwitchIntegrationTest extends HilosSessionIntegrationTest
     private const string TAB_COUNTRY = 'tab-switch-country';
     private const string TAB_ADDRESS = 'tab-switch-address';
     private const string STRINGS_GROUP = 'hilos_strings:Menu:more';
+    private const string LANGUAGES_GROUP = 'hilos_languages';
 
     private TabLanguageSwitchTestSessionsLibrary $sessions;
     private TabLanguageSwitchTestHost $host;
@@ -213,6 +216,101 @@ final class TabLanguageSwitchIntegrationTest extends HilosSessionIntegrationTest
             $delivery->send(PageTranslationSocket::take(SignalTypeConstants::WS_USER, SignalTypeConstants::PAGE_RESPONSE));
             self::assertSame(['page_response' => ['page' => $page, 'payload' => ['data' => ['nickname' => 'Ada']]]], $delivery->read($key));
             self::assertSame([], $delivery->refreshes());
+            self::assertNull(Hilos::$sr->getNextQueuedSignal());
+        } finally {
+            $delivery->close();
+        }
+    }
+
+    /**
+     * The accepted membership gets one whole list per decision. Its country names follow the language and the variant, never the formats.
+     * A change of the catalog reaches it without a request, read for the decision the tab stands on.
+     */
+    public function testTheLanguageListFollowsTheLanguageAndVariantOfItsTabWithoutANewJoin(): void
+    {
+        $this->asLibrary(static function (): void {
+            foreach ([
+                ['ru', 'en', null, 'Russia'], ['ua', 'en', null, 'Ukraine'],
+                ['ru', 'ru', null, 'Россия'], ['ua', 'ru', null, 'Украина'],
+                ['ru', 'ru', 'ru-RU', 'Российская Федерация'],
+            ] as [$country, $language, $variant, $name]) {
+                Hilos::$db->countryNames->actions->createManual(
+                    Hilos::$db->countries[$country], Hilos::$db->languages[$language],
+                    $variant === null ? null : Hilos::$db->locales[$variant], $name,
+                );
+            }
+        });
+        $this->carryFrames();
+        $delivery = new TranslationDeliveryFixture($this->i18n);
+        $key = self::TAB_ENGLISH;
+        try {
+            $joined = $delivery->startJoin($key, self::LANGUAGES_GROUP)();
+            $delivery->send($joined);
+            $operation = $joined->meta[SignalDTO::GROUP_OPERATION_ID];
+            $entry = $delivery->membership($key, self::LANGUAGES_GROUP, $operation);
+            self::assertSame(['group_response' => $this->languageList(1, 'Russia', 'Ukraine')], $delivery->read($key));
+
+            foreach ([
+                [2, 'ru', null, 'Россия', 'Украина'],
+                [3, 'en', null, 'Russia', 'Ukraine'],
+                [4, 'ru', 'ru-RU', 'Российская Федерация', 'Украина'],
+                [5, 'ru', 'ru-UA', 'Россия', 'Украина'],
+                [6, 'ru', 'ru-RU', 'Российская Федерация', 'Украина'],
+            ] as [$revision, $language, $variant, $russia, $ukraine]) {
+                $answers = $delivery->responses($this->guestChoice($key, $language, $variant));
+                self::assertCount(1, $answers);
+                $delivery->send(...$answers);
+                $frames = $delivery->read($key);
+                self::assertSame(['handshake_response', 'group_response'], array_keys($frames));
+                self::assertSame($revision, $frames['handshake_response']['data']['translationRevision']);
+                self::assertSame($this->languageList($revision, $russia, $ukraine), $frames['group_response']);
+                self::assertSame($entry, $delivery->membership($key, self::LANGUAGES_GROUP, $operation));
+                self::assertSame($revision, $entry->translations->deliveredRevision);
+            }
+
+            $this->asLibrary(static function (): void {
+                Hilos::$db->locales['ru-RU']->actions->switchOff();
+                Hilos::$db->locales['ru-RU']->actions->update(self::formats('DD/MM/YYYY'));
+                Hilos::$db->locales['ru-RU']->actions->switchOn();
+            });
+            self::assertSame([], $delivery->responses($this->tick()));
+            self::assertSame([], $delivery->responses($this->guestChoice($key, 'ru', 'ru-RU')));
+            $frames = $delivery->read($key);
+            self::assertSame(['handshake_response'], array_keys($frames));
+            self::assertSame('DD/MM/YYYY', $frames['handshake_response']['data']['tabLanguage']['formats']['date']);
+            self::assertSame(6, $frames['handshake_response']['data']['translationRevision']);
+            self::assertSame(6, $entry->translations->requestedRevision);
+
+            $neighbor = self::TAB_BROWSER;
+            $delivery->send($delivery->startJoin($neighbor, self::LANGUAGES_GROUP)());
+            self::assertSame([], $delivery->responses($this->guestChoice($neighbor, 'ru', 'ru-UA')));
+            self::assertSame($this->languageList(1, 'Россия', 'Украина'), $delivery->read($neighbor)['group_response']);
+            SourceChangeBus::subscribe(new AvailableLanguagesAudience());
+            $this->asLibrary(static fn () => Hilos::$db->countryNames->findOverride(
+                Hilos::$db->countries['ru']->id, Hilos::$db->languages['ru']->id, Hilos::$db->locales['ru-RU']->id,
+            )->actions->edit('РФ'));
+            self::assertSame([], $delivery->responses($this->tick()), 'The update itself carries every list');
+            self::assertSame(['hilos_languages_state' => $this->languageList(6, 'РФ', 'Украина')['payload']], $delivery->read($key));
+            self::assertSame(['hilos_languages_state' => $this->languageList(1, 'Россия', 'Украина')['payload']], $delivery->read($neighbor));
+
+            $this->asLibrary(function (): void {
+                Hilos::$db->locales['ru-RU']->actions->switchOff();
+                AvailableLanguagesAudience::onAgentTick($this->i18n);
+            });
+            self::assertSame([], $delivery->responses($this->carryFrames()));
+            $withoutVariant = $this->languageList(6, null, 'Украина')['payload'];
+            self::assertSame(['hilos_languages_state' => $withoutVariant], $delivery->read($key));
+            self::assertSame(6, TabTranslationDecision::capture($key)->revision);
+            self::assertSame(['hilos_languages_state' => $withoutVariant], $delivery->read($neighbor));
+            $answers = $delivery->responses($this->tick());
+            self::assertCount(1, $answers);
+            $delivery->send(...$answers);
+            $frames = $delivery->read($key);
+            self::assertSame(['handshake_response', 'group_response'], array_keys($frames));
+            self::assertSame(7, $frames['handshake_response']['data']['translationRevision']);
+            self::assertSame($this->languageList(7, null, 'Украина'), $frames['group_response']);
+            self::assertSame([], $delivery->read($neighbor));
+            self::assertSame($entry, $delivery->membership($key, self::LANGUAGES_GROUP, $operation));
             self::assertNull(Hilos::$sr->getNextQueuedSignal());
         } finally {
             $delivery->close();
@@ -431,7 +529,7 @@ final class TabLanguageSwitchIntegrationTest extends HilosSessionIntegrationTest
     {
         $decision = TabTranslationDecision::capture(self::TAB_ENGLISH);
         self::assertSame(1, $decision->revision);
-        $request = new StringsRefreshSignalData(
+        $request = new TranslatedGroupRefreshSignalData(
             self::TAB_ENGLISH, self::STRINGS_GROUP, $decision->generation, 'join', 2, $this->ids['ru'], $this->ids['ru-UA-locale'],
         );
         $answer = $this->refresh($request);
@@ -450,7 +548,9 @@ final class TabLanguageSwitchIntegrationTest extends HilosSessionIntegrationTest
         } finally {
             RtStaleness::clear(TabLanguageSwitchTestRuntime::tabLanguageSwitchConnections, [self::TAB_ENGLISH]);
         }
-        $empty = $this->refresh(new StringsRefreshSignalData(self::TAB_ENGLISH, self::STRINGS_GROUP, $decision->generation, 'join', 4, null, null));
+        $empty = $this->refresh(
+            new TranslatedGroupRefreshSignalData(self::TAB_ENGLISH, self::STRINGS_GROUP, $decision->generation, 'join', 4, null, null),
+        );
         self::assertSame(4, $empty->translationRevision);
         self::assertSame(['strings' => []], $empty->payload->toArray());
         self::assertNull(Hilos::$rt->hilosUsedStringGroups['Menu:more']);
@@ -807,6 +907,7 @@ final class TabLanguageSwitchIntegrationTest extends HilosSessionIntegrationTest
     /** @throws HilosException When the parent schema teardown fails */
     protected function tearDown(): void
     {
+        AvailableLanguagesAudience::reset();
         TabLanguageReassessment::reset();
         foreach ([$this->sessions, $this->host, $this->i18n] as $agent) {
             TruthSourceRegistry::unregisterAgent($agent->getId());
@@ -877,6 +978,27 @@ final class TabLanguageSwitchIntegrationTest extends HilosSessionIntegrationTest
     }
 
     /**
+     * @param int $revision Decision the list was read for
+     * @param ?string $russia Name of Russia for the reader, or null while its locale is switched off
+     * @param string $ukraine Name of Ukraine for the reader
+     * @return array<string, mixed> Whole answer of the language group
+     */
+    private function languageList(int $revision, ?string $russia, string $ukraine): array
+    {
+        $locale = fn (string $code, ?string $countryCode = null, ?string $countryName = null): array => [
+            'id' => $this->ids[$code . '-locale'], 'code' => $code, 'countryCode' => $countryCode, 'countryName' => $countryName,
+        ];
+
+        return ['group' => self::LANGUAGES_GROUP, 'translationRevision' => $revision, 'payload' => ['languages' => [
+            ['id' => $this->ids['de'], 'code' => 'de', 'nativeName' => 'Deutsch', 'locales' => [$locale('de')]],
+            ['id' => $this->ids['en'], 'code' => 'en', 'nativeName' => 'English', 'locales' => [$locale('en')]],
+            ['id' => $this->ids['ru'], 'code' => 'ru', 'nativeName' => 'Русский', 'locales' => [
+                $locale('ru'), ...($russia === null ? [] : [$locale('ru-RU', 'ru', $russia)]), $locale('ru-UA', 'ua', $ukraine),
+            ]],
+        ]]];
+    }
+
+    /**
      * @param GroupSocketFixture $socket Live master applying the actual join order
      * @param Closure(): void $beforeReceipt Change between application and assembly
      * @return GroupResponseSignalData|GroupSubscriptionErrorSignalData Restored response to the accepted operation
@@ -910,14 +1032,14 @@ final class TabLanguageSwitchIntegrationTest extends HilosSessionIntegrationTest
     }
 
     /**
-     * @param StringsRefreshSignalData $request Socket decision independent of the worker copy
+     * @param TranslatedGroupRefreshSignalData $request Socket decision independent of the worker copy
      * @return ?GroupResponseSignalData Addressed answer, absent for a superseded request
      */
-    private function refresh(StringsRefreshSignalData $request): ?GroupResponseSignalData
+    private function refresh(TranslatedGroupRefreshSignalData $request): ?GroupResponseSignalData
     {
         Hilos::$sr->queueSignal(
             new SignalSource(SignalSource::DAEMON), new SignalType(SignalTypeConstants::AGENT_SIGNAL),
-            new SignalName(HilosSignalConstants::HILOS_STRINGS_REFRESH), new AgentSignalData($request),
+            new SignalName(HilosSignalConstants::HILOS_TRANSLATED_GROUP_REFRESH), new AgentSignalData($request),
         );
         $frames = $this->carryFrames();
         self::assertEquals($request, $frames[0]->data->data);
@@ -1335,10 +1457,18 @@ abstract class TabLanguageSwitchTestHilos extends Hilos
     ];
 
     public const array PAGES = [TranslationProfilePage::PAGE => TranslationProfilePage::class];
-    public const array GROUPS = [TabLanguageSwitchTestStrings::GROUP => TabLanguageSwitchTestStrings::class];
+    public const array GROUPS = [
+        TabLanguageSwitchTestStrings::GROUP => TabLanguageSwitchTestStrings::class,
+        TabLanguageSwitchTestLanguages::GROUP => TabLanguageSwitchTestLanguages::class,
+    ];
 
     protected const array FEATURES = [HilosFeature::I18N];
     protected const ?string TRANSLATION_CATALOG = TabLanguageSwitchTestCatalog::class;
+}
+
+final class TabLanguageSwitchTestLanguages extends AbstractHilosLanguagesGroup
+{
+    public const string SUBSCRIPTION_AGENT_TYPE = HilosAgentType::HILOS_I18N_LIBRARY;
 }
 
 final class TabLanguageSwitchTestStrings extends AbstractHilosStringsGroup

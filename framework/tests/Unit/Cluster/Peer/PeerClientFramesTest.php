@@ -30,12 +30,15 @@ use Hilos\Cluster\Peer\Topic\ConnectionsOrderKind;
 use Hilos\Cluster\Peer\Topic\ConnectionsPageRelease;
 use Hilos\Cluster\Peer\Topic\ConnectionsPicture;
 use Hilos\Cluster\Peer\Topic\PeerTopicName;
+use Hilos\Constants\HilosSignalConstants;
 use Hilos\Constants\HttpConstants;
 use Hilos\Constants\SignalConstants;
 use Hilos\Constants\SignalTypeConstants;
 use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\Core\Group\DTO\GroupJoinSignalData;
 use Hilos\Core\Group\DTO\GroupLeaveAllSignalData;
+use Hilos\Core\Group\DTO\TranslatedGroupEdition;
+use Hilos\Core\Group\DTO\TranslatedGroupSignalData;
 use Hilos\Core\Page\DTO\PageAccessReassessUserSignalData;
 use Hilos\Core\Page\DTO\PageResubscribeSignalData;
 use Hilos\Core\Router\DTO\SignalDTO;
@@ -44,6 +47,11 @@ use Hilos\Core\Router\SignalName;
 use Hilos\Core\Router\SignalSource;
 use Hilos\Core\Router\SignalType;
 use Hilos\Core\Router\WebSocketSignalData;
+use Hilos\Groups\AbstractHilosLanguagesGroup;
+use Hilos\I18n\DTO\AvailableLanguageRow;
+use Hilos\I18n\DTO\AvailableLanguagesSignalData;
+use Hilos\I18n\DTO\AvailableLocaleRow;
+use Hilos\I18n\Translation\TranslationPair;
 use Hilos\Socket\Http\DTO\HttpReplyDTO;
 use Hilos\Socket\Http\DTO\HttpRequestDTO;
 use Hilos\Socket\Command\DTO\CommandReplyDTO;
@@ -543,6 +551,33 @@ final class PeerClientFramesTest extends TestCase
         $this->assertInstanceOf(WebSocketSignalData::class, $targeting);
         $this->assertSame('room-7', $targeting->targetGroup);
         $this->assertSame('ak-9', $targeting->excludeAcceptKey);
+    }
+
+    /** The library's worker hands one update to its master, and that master to every other node. */
+    public function testATranslatedGroupUpdateKeepsItsEditionsFromTheWorkerToAnotherNode(): void
+    {
+        $list = static fn (string $country): AvailableLanguagesSignalData => new AvailableLanguagesSignalData([
+            new AvailableLanguageRow(8, 'en', 'English', [new AvailableLocaleRow(18, 'en-US', 'us', $country)]),
+        ]);
+        $update = new TranslatedGroupSignalData([
+            new TranslatedGroupEdition([new TranslationPair(null, null), new TranslationPair(7, null)], $list('Estados Unidos')),
+            new TranslatedGroupEdition([new TranslationPair(8, 18)], $list('')),
+        ]);
+        $signal = new SignalDTO(
+            new SignalSource(SignalSource::AGENT), new SignalType(SignalTypeConstants::WS_GROUP),
+            new SignalName(HilosSignalConstants::HILOS_LANGUAGES_STATE),
+            new WebSocketSignalData($update, targetGroup: AbstractHilosLanguagesGroup::GROUP),
+        );
+
+        $atMaster = WorkerDTO::factoryWorkerDTO(new WorkerAgentMessageDTO(null, $signal)->toJson());
+        self::assertInstanceOf(WorkerAgentMessageDTO::class, $atMaster);
+        $atNode = PeerDTO::fromWire(new PeerClientFanoutDTO('node-A', $atMaster->signal)->toJson());
+
+        self::assertInstanceOf(PeerClientFanoutDTO::class, $atNode);
+        self::assertSame(HilosSignalConstants::HILOS_LANGUAGES_STATE, $atNode->signal->signalName->getName());
+        self::assertInstanceOf(WebSocketSignalData::class, $atNode->signal->data);
+        self::assertSame(AbstractHilosLanguagesGroup::GROUP, $atNode->signal->data->targetGroup);
+        self::assertEquals($update, $atNode->signal->data->data);
     }
 
     /**

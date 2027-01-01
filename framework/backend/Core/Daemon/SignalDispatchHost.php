@@ -109,6 +109,7 @@ interface SignalDispatchHost
      * @param Destination $destination One local browser address or fan-out marker
      * @return Generator<int, void> Shared frame preparation and bounded physical delivery
      * @throws InvalidFormatException When a matching completion reads an invalid delivery window
+     * @throws InvalidArgumentException When the answer to a translated group's join cannot be named or numbered
      */
     public function deliverSignalClient(SignalDispatch $dispatch, WebSocketServer $server, Destination $destination): Generator;
 

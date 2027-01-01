@@ -34,7 +34,7 @@ final class GroupResponseSignalData extends BaseDTO implements SignalDataInterfa
      *
      * @param string $group Full group name the connection joined
      * @param ?SignalDataInterface $payload Content the group built, or null when it carries none
-     * @param ?int $translationRevision Decision used for an accepted strings group
+     * @param ?int $translationRevision Decision used for an accepted translated group
      * @throws InvalidArgumentException When the revision is outside the browser integer range
      */
     public function __construct(

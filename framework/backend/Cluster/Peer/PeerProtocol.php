@@ -109,11 +109,15 @@ namespace Hilos\Cluster\Peer;
  * 72 — peer_leader_command carries cluster:vote:grant and cluster:vote:status with the voter set number and the
  *      change identifier; its nested reply names the accepted or refused change, the leader's voter record and the
  *      masters the candidate is not linked to (HIL-2792).
+ * 73 — hilos_strings_refresh is now hilos_translated_group_refresh and also addresses the hilos_languages group,
+ *      whose replies carry the revision of the decision they used. The hilos_languages_state update of that group
+ *      carries TranslatedGroupSignalData, one edition per list with its readers, and the socket master sends each
+ *      tab the one it reads (HIL-2995).
  */
 final class PeerProtocol
 {
     /** @var int Current peer wire-protocol version */
-    public const int VERSION = 72;
+    public const int VERSION = 73;
 
     /**
      * Reports whether a remote-declared protocol version can share this channel.

@@ -41,7 +41,9 @@ use Hilos\I18n\Browser\CountryCardBrowserData;
 use Hilos\I18n\DTO\CountryCardSummary;
 use Hilos\I18n\DTO\I18nOverviewData;
 use Hilos\I18n\DTO\LocaleFormats;
+use Hilos\I18n\DTO\TabLadderInputs;
 use Hilos\I18n\Library\I18nLibraryAgent;
+use Hilos\I18n\LocaleTemplates;
 use Hilos\I18n\MeasurementSystem;
 use Hilos\I18n\Weekday;
 use Hilos\Socket\WebSocket\DTO\WebSocketPageSubscribeSignalDTO;
@@ -434,6 +436,60 @@ final class I18nCountryCardTest extends IntegrationTestCase
             Hilos::$rt->hilosAdminViewModeRuntime?->actions->set(false);
             RtTruthSourceRegistry::unregisterDaemon(AdminViewModeRuntime::RT_ITEM);
         }
+    }
+
+    public function testTwoViewersReadTheCountryNameEachInTheirOwnLanguage(): void
+    {
+        $admin = Hilos::$db->users->actions->createWithName('Country card translator');
+        $admin->actions->setAdmin(true);
+        $session = Hilos::$db->sessions->actions->createAnonymous(substr(hash('sha256', __METHOD__), 0, 32));
+        $session->actions->bindUser((int)$admin->id);
+        foreach (['card-one', 'card-two'] as $acceptKey) {
+            Hilos::$rt->connections->actions->register($acceptKey, (int)$admin->id, $session->token, (int)$session->id);
+        }
+        $this->underAgent($this->agent, static function (): void {
+            $english = Hilos::$db->languages->actions->create('en', 'English', false);
+            $german = Hilos::$db->languages->actions->create('de', 'Deutsch', false);
+            $country = Hilos::$db->countries->actions->create('qx', '¤', 'XQX');
+            $american = Hilos::$db->locales->actions->create(
+                $english,
+                Hilos::$db->countries->actions->create('us', '$', 'USD'),
+                LocaleTemplates::firsts(),
+            );
+            $names = Hilos::$db->countryNames->actions;
+            $names->createManual($country, $english, null, 'Qxland');
+            $names->createManual($country, $english, $american, 'The Qx States');
+            $names->createManual($country, $german, null, 'Qxreich');
+        });
+        $this->setCardLanguage('card-one', 'en', 'en-US');
+        $this->setCardLanguage('card-two', 'de', null);
+        $this->worker->recordCommittedSync();
+        self::assertSame([], Hilos::$browser->flushToSignalRouter());
+        $this->drainByAcceptKey();
+
+        $this->subscribe('card-one', 'qx');
+        $this->subscribe('card-two', 'qx');
+        self::assertSame(['card-one' => 'The Qx States', 'card-two' => 'Qxreich'], $this->drainCardNames());
+
+        foreach (['The Qx Union' => 'The Qx Union', '' => null] as $text => $shown) {
+            $this->underAgent($this->agent, static fn () => Hilos::$db->countryNames->findOverride(
+                Hilos::$db->countries['qx']->id,
+                Hilos::$db->languages['en']->id,
+                Hilos::$db->locales['en-US']->id,
+            )->actions->edit($text));
+            $this->worker->recordCommittedSync();
+            self::assertSame([], Hilos::$browser->flushToSignalRouter());
+            self::assertSame(['card-one' => $shown, 'card-two' => 'Qxreich'], $this->drainCardNames());
+        }
+
+        $this->setCardLanguage('card-two', 'en', null);
+        $this->worker->recordCommittedSync();
+        self::assertSame([], Hilos::$browser->flushToSignalRouter());
+        $responses = $this->drainCardResponses();
+        self::assertCount(1, $responses);
+        self::assertSame(2, $responses[0]->translationRevision);
+        $this->assertCountryHead($responses[0]);
+        self::assertSame('Qxland', $this->cardOf($responses[0])[CountryCardBrowserData::FIELD_SUMMARY]['name']);
     }
 
     /** @param class-string<CountryDetailPage|CountryNamesPage> $pageClass Country tab opened by the viewer */
@@ -857,6 +913,39 @@ final class I18nCountryCardTest extends IntegrationTestCase
                 PageCatalogConstants::WIRE_CRUMB_LABEL => $pageCrumb,
             ],
         ];
+    }
+
+    /**
+     * @param string $acceptKey Open browser window
+     * @param string $language Language accepted for its tab
+     * @param ?string $variant Regional locale accepted with it, or null for base texts
+     */
+    private function setCardLanguage(string $acceptKey, string $language, ?string $variant): void
+    {
+        $this->underAgent($this->agent, static fn () => Hilos::$rt->connections->actions->setTabLanguage(
+            $acceptKey,
+            TabLadderInputs::fromRow(null),
+            Hilos::$db->languages[$language]->id,
+            $variant === null ? null : Hilos::$db->locales[$variant]->id,
+        ));
+    }
+
+    /** @return array<string, ?string> Country name in the one card answer queued for each connection */
+    private function drainCardNames(): array
+    {
+        $names = [];
+        foreach ($this->drainByAcceptKey() as $acceptKey => $signals) {
+            $responses = array_values(array_filter(
+                $signals,
+                static fn (SignalDTO $signal): bool => $signal->signalName->getName() === SignalTypeConstants::PAGE_RESPONSE,
+            ));
+            self::assertCount(1, $responses);
+            self::assertInstanceOf(PageResponseSignalData::class, $responses[0]->data->data);
+            $names[$acceptKey] = $this->cardOf($responses[0]->data->data)[CountryCardBrowserData::FIELD_SUMMARY]['name'];
+        }
+        ksort($names);
+
+        return $names;
     }
 
     /** @return list<PageResponseSignalData> Responses queued since the last call */

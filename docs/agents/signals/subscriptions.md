@@ -48,12 +48,13 @@ replaced, its pending outcomes cannot release work for the replacement. See
 
 For a current browser attempt, queue one answer or one refusal, including a
 `group_response` when the payload is empty. A repeat join can answer again and
-still leave one membership. A successful response and a refusal while building
-content are tied to the exact accepted entry and its generation through the
-first physical byte. Closing the
-socket, changing generation, leaving the group, or replacing that entry
-retires its queued answer. A stale attempt for an old connection or identity
-falls away silently. See [group fan-out](../architecture/browser-source-fanout.md#group-fan-out).
+still leave one membership. `hilos_languages` and `hilos_strings:<key>` can
+also be answered again without a join, as described for each of them below.
+A successful response and a refusal while building content are tied to the
+exact accepted entry and its generation through the first physical byte.
+Closing the socket, changing generation, leaving the group, or replacing that
+entry retires its queued answer. A stale attempt for an old connection or
+identity falls away silently. See [group fan-out](../architecture/browser-source-fanout.md#group-fan-out).
 
 The answer carries the full name that S accepted. The refusal echoes the
 requested name so the client can match its pending join.
@@ -79,7 +80,9 @@ entity settles who may name it (`GroupAddressSource`):
 | `SESSION` | the SERVER, out of the session behind the connection | not served yet — the first group that needs it names it |
 | `PARAM` | the CLIENT, and the group class judges admission | `<name>:<id>` or `<name>:<catalogKey>` |
 
-The `hilos_languages` `SINGLETON` group admits every connection, including guests, and answers each join with the full list of available languages.
+The `hilos_languages` `SINGLETON` group admits every connection, including
+guests, and answers each join with the full list of available languages, as
+described in [The language list](#the-language-list).
 
 The public `PARAM` group family `hilos_strings:<key>` admits guests and
 signed-in tabs. For example, `hilos_strings:layout` selects the `layout` group
@@ -90,7 +93,7 @@ After the socket master reports `Applied`,
 text variant and revision for the current generation. The library sends one
 addressed `group_response` for the accepted full name. An explicit repeat join
 answers under a fresh entry. A current entry also receives an
-[addressed refresh](../architecture/browser-source-fanout.md#addressed-strings-refresh)
+[addressed refresh](../architecture/browser-source-fanout.md#addressed-group-refresh)
 when the tab accepts a new translation decision. The entry and its refresh
 survive page navigation. Leaving, replacing the join, changing identity or
 losing the physical socket closes the old wait. A new socket or generation
@@ -109,11 +112,12 @@ The transport outcome ends the internal refresh send. The browser receives
 content only through the addressed `group_response`. If placement, worker
 admission or confirmed delivery of the request fails terminally, the
 socket master checks the original physical address, generation, join and
-revision. `DaemonGroupOperationsTrait::refuseStringsRefresh()` queues one
+revision. `DaemonGroupOperationsTrait::refuseTranslatedGroupRefresh()` queues one
 `subscription_group_error` with the full accepted group, that revision and
 the same safe `500 internal_error` message used for a failed build, provided
 that attempt still awaits an answer. A superseded or ended attempt falls
-away silently. See [the transport outcome](../architecture/transport.md#the-outcome-a-sender-is-owed).
+away silently, and so does a request sent before a newer language list reached
+the join. See [the transport outcome](../architecture/transport.md#the-outcome-a-sender-is-owed).
 
 A class declares its name WITHOUT a param; the param travels after a colon on the
 wire, and resolution is exact name first, then the head up to the first colon. So a
@@ -121,6 +125,42 @@ name with a param sent to a group the server addresses itself is refused with
 `group_address_mismatch` rather than checked against the identity: someone else's
 "my" group cannot be NAMED, which is a stronger thing than "can be named, but we
 check".
+
+#### The language list
+
+Every answer and update of `hilos_languages` is the whole list, its countries
+[named for that tab](../architecture/language-and-region.md#country-names). A
+tab without an accepted decision reads the default language. While the join
+stands, two things bring the list again without a new one:
+
+- a new decision, through the
+  [addressed refresh](../architecture/browser-source-fanout.md#addressed-group-refresh).
+  A change confined to formats is no new decision and brings nothing;
+- a committed change of the reference, through an
+  [update written for each reader](../architecture/browser-source-fanout.md#updates-written-for-each-reader).
+
+| Frame | When the tab gets it |
+|---|---|
+| `group_response` with `translationRevision: N` | The answer to decision `N`; an update while no answer or refusal numbered `N` has been written; an update the socket master had to request from the library |
+| `group_response` without the number | The answer to a join and every update while the tab has no decision |
+| `hilos_languages_state` | Every other update under decision `N`. Its payload is the list alone, without a number |
+| `subscription_group_error` with `translationRevision: N` | A failure to answer decision `N`. The browser keeps the list it has and joins again with the next `handshake_response` that names a language |
+
+For a browser that follows the numbers:
+
+- A decision replaced before its outcome was written can be left without one.
+  Wait for the latest decision.
+- `group_response` with the same `N` can come more than once under one join. A
+  repeat can carry a newer list, so apply it whole and do not drop it as a
+  duplicate.
+- `hilos_languages_state` comes after an outcome of the decision it was written
+  for, and belongs to the last decision whose outcome the tab has received.
+- A refresh and an update leave after the `handshake_response` of their
+  decision. The answer to a join that was still pending when the decision
+  changed can come before it, because the library reads the decision itself.
+- While the socket master cannot confirm the tab's decision, an update brings
+  no frame. The list follows once it can, as `group_response` with the number;
+  a tab without a decision gets it with its first decision or the next update.
 
 #### Update or leave a group
 

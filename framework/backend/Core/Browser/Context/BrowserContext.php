@@ -140,6 +140,7 @@ use Hilos\Database\Settings\Exception\SettingException;
 use Hilos\Database\View\Collection\DbCollection;
 use Hilos\Hilos;
 use Hilos\I18n\Translation\TabTranslationDecision;
+use Hilos\I18n\Translation\TabTranslations;
 use Hilos\Integrations\ServiceKey\ModelProviderServiceKeys;
 use Hilos\Runtime\Exception\Item\RtItemPropertyNotFoundException;
 use Hilos\Runtime\Exception\Rt\RtCollectionNotFoundException;
@@ -4120,7 +4121,7 @@ abstract class BrowserContext
 
         if ($browserKey === CountryCardBrowserData::DATA && $field === CountryCardBrowserData::FIELD_SUMMARY) {
             try {
-                return Hilos::$db->countries->cardSummary((int)$rowKey)->toArray();
+                return Hilos::$db->countries->cardSummary((int)$rowKey, TabTranslations::forConnection($acceptKey))->toArray();
             } catch (HilosException $exception) {
                 throw new PageInternalErrorException('Country card summary could not be resolved', $exception);
             }

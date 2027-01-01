@@ -372,6 +372,8 @@ current membership on the accepted generation at physical delivery.
 The serving worker may move or restart while S and the WebSocket stay live.
 An accepted membership still participates in the next admissible publication
 from the new owner, without a new join or an automatic `group_response`.
+A publication of a [translated group](#updates-written-for-each-reader) can
+itself reach a tab under that name.
 The serving worker's unfinished requests end with their original attempt.
 If S restarts or the socket closes, the new socket needs its own join.
 
@@ -382,13 +384,71 @@ table snapshot recovery below applies to their own deliveries. See
 [group admission and responses](../signals/subscriptions.md#group-subscription)
 and [group operation transport](transport.md#group-operations-on-the-socket-master).
 
-### Addressed Strings Refresh
+### Updates Written For Each Reader
 
-For `hilos_strings:<key>`, the socket master compares an admitted addressed
-`handshake_response` with the confirmed RT decision for that socket, including
-its generation and recipient. In
+The content of `hilos_languages` and of `hilos_strings:<key>` depends on the
+tab's accepted language and text variant. These are the translated groups, and
+[`TranslatedGroupRefreshSignalData::isTranslatedGroup()`](../../../framework/backend/I18n/DTO/TranslatedGroupRefreshSignalData.php)
+names them. A publication to one carries
+[`TranslatedGroupSignalData`](../../../framework/backend/Core/Group/DTO/TranslatedGroupSignalData.php):
+each distinct content once, with every language pair that reads it. Any other
+payload is dropped with an error in the log. The strings groups publish
+nothing today.
+
+The language list is published by the i18n library. Its own committed write to
+languages, locales, countries or country names marks the list, and the next
+pass of its worker sends one `hilos_languages_state` for all the writes before
+it ([`AvailableLanguagesAudience`](../../../framework/backend/I18n/AvailableLanguagesAudience.php)).
+[`Languages::availableByReaders()`](../../../framework/backend/Database/View/Collection/Languages.php)
+writes the list for a reader without a language, for each language and for
+each of its locales with a country. Switched-off ones are included, because a
+tab keeps its pair until its language is reassessed; the list itself offers
+only what is available. A failed build sends nothing and stays marked for the
+next pass.
+
+The publication takes the path above and reaches every master whole. Each
+master finds the edition of each local member by the pair of its decision in
+[`DaemonGroupOperationsTrait::translatedGroupDelivery()`](../../../framework/backend/Core/Daemon/DaemonGroupOperationsTrait.php).
+`TranslatedGroupFrames` indexes the editions once per publication and prepares
+a browser frame once for all the local tabs that get the same content under
+the same name and number.
+
+For the join the new content is a new edition of its answer:
+`GroupTranslationDelivery::beginEdition()` retires the unwritten frames of the
+earlier one and lets the same decision be requested and answered again. The
+state of the tab then decides what it is sent.
+
+| State of the tab | What leaves for it |
+|---|---|
+| Decision `N` is confirmed and its handshake was admitted to the socket; this join has written no answer or refusal numbered `N` | `group_response` numbered `N` with the new content |
+| The same, after such an outcome was written | The published signal, without a number |
+| The confirmed copy has no decision, and no numbered handshake waits for it | `group_response` without a number, with the content for a reader without a language |
+| No edition names the pair of decision `N`: the row of its language or locale is gone | Nothing; the master sends the [addressed request](#addressed-group-refresh) for `N` |
+| The handshake of the decision has not reached the socket, or the copy is unconfirmed | Nothing; the join is marked as owing the content (`listOwed`) |
+
+A copy restored behind the decision already reported to the tab counts as
+unconfirmed. The content of a marked join is requested once: by the walk of
+the decision's handshake, which takes such a join even when it is still
+unanswered, or, for a decision already reported, after the copy is confirmed
+again. The request begins an edition of its own, so an answer composed before
+the change and still unwritten does not stand for it. The request needs a
+decision, so a marked join of a tab without one waits for the first decision
+or the next publication.
+
+Editions are counted on the socket master alone; the request and its answer
+carry no edition. An answer that was composed before the change and arrives
+between the request for the owed content and the reply to it is taken for that
+reply, and the tab keeps the older list until the next publication or
+decision.
+
+### Addressed Group Refresh
+
+For the joins of translated groups, the socket master compares an admitted
+addressed `handshake_response` with the confirmed RT decision for that socket,
+including its generation and recipient. In
 [`DaemonGroupOperationsTrait::observeTranslationHandshake()`](../../../framework/backend/Core/Daemon/DaemonGroupOperationsTrait.php)
-a new revision starts one bounded walk of the socket's existing strings joins.
+a new revision starts one bounded walk of the socket's existing joins of these
+groups.
 Repeated handshakes for that revision leave the walk alone. If the copy is
 behind, a connection-row change or [RT confirmation](transport.md#rt-snapshot-confirmation)
 wakes it. If confirmation is lost during the walk, the same finite tail
@@ -396,32 +456,45 @@ resumes. The walk skips entries that have left or been replaced and ends if
 the socket, generation or decision changes.
 
 The first decision of a generation can use the answers of still-unanswered
-joins. If a late first answer uses an older decision, the socket master
-discards it and requests the latest confirmed one for that join once.
+joins that owe no content. If a late first answer uses an older decision, the
+socket master discards it and requests the latest confirmed one for that join
+once.
 A newer decision whose handshake has yet to be confirmed gets its own walk.
-`GroupTranslationDelivery` keeps the requested, queued and written revisions
-with the accepted join, including through parameter updates.
+`GroupTranslationDelivery` keeps the edition, its requested, queued and written
+revisions, the last decision whose outcome was written in an earlier edition
+and the mark of an owed content with the accepted join, including through
+parameter updates.
 
-The master sends the confirmed `hilos_strings_refresh` agent request to the
-existing `hilos_i18n_library`. The worker builds the content from the accepted
-language and variant in the request, even when its local copy is behind. A
+The master sends the confirmed `hilos_translated_group_refresh` agent request
+to the existing `hilos_i18n_library`. The worker builds the content from the
+accepted language and variant in the request, even when its local copy is
+behind: the strings of the named group, or the whole language list. A
 ready copy with a newer revision in that generation can retire the request.
 The answer returns to the original socket and group operation through the
 [addressed group path](../signals/subscriptions.md#group-subscription).
-The refresh reuses the accepted membership and leaves its first-use record
-alone. It goes to one socket, outside the `WS_GROUP` publication path.
+The refresh reuses the accepted membership and leaves the first-use record of
+a strings group alone. It goes to one socket, outside the `WS_GROUP`
+publication path.
+
+The library answers a failed build with the numbered refusal itself. A
+[wiring refusal](../code-style/wiring-refusals.md) leaves its handler instead,
+which ends the delivery of the request, and the socket master sends the tab
+the same refusal with the same number.
 
 ### Translation Checks At The Socket
 
 For local and peer returns, the socket checks the physical address and
 generation, plus the exact group entry or page opening. A numbered answer
 ahead of the RT copy waits for confirmation. A superseded one ends its own
-attempt. [`WebSocketClient::bytesToWrite()`](../../../framework/backend/Socket/Client/WebSocketClient.php)
+attempt. A frame of a translated group, a published update included, also
+belongs to the join's [edition](#updates-written-for-each-reader) at the time
+it was queued and ends when a newer edition begins.
+[`WebSocketClient::bytesToWrite()`](../../../framework/backend/Socket/Client/WebSocketClient.php)
 checks those conditions again after packing and before the first byte,
 including the owner identity on the ordinary page path. A frame whose
 write has started finishes with its original numbers. Page cancellation can
 retire an unwritten page frame while the socket's numbered handshake and
-independent strings answer remain eligible in their original order.
+the frames of its translated groups remain eligible in their original order.
 For a profile section served by its person, a full answer can bind the
 second-factor group on confirmed admission. A numbered answer waiting for
 the copy binds when the confirmed write starts. Ending the subscription or

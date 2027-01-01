@@ -17,7 +17,7 @@ final readonly class GroupSubscription
      * @param ?int $paramsRevision Sequence of the last parameter change, when updated since joining
      * @param ?string $pageScope Page key this membership is bound to, absent for independent groups
      * @param ?string $pageOpeningId Exact socket opening token this membership is bound to, absent for independent groups
-     * @param ?GroupTranslationDelivery $translations Local delivery state of an accepted strings join
+     * @param ?GroupTranslationDelivery $translations Local delivery state of an accepted join of a translated group
      */
     public function __construct(
         public array $params,

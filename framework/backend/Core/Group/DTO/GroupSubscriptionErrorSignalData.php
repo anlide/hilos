@@ -15,7 +15,7 @@ use Hilos\I18n\Translation\TabTranslationDecision;
 
 /**
  * A refusal echoes the requested name. A failure after admission can also identify
- * the accepted strings decision whose content could not be delivered.
+ * the accepted translation decision whose content could not be delivered.
  */
 final class GroupSubscriptionErrorSignalData extends BaseDTO implements SignalDataInterface
 {
@@ -32,7 +32,7 @@ final class GroupSubscriptionErrorSignalData extends BaseDTO implements SignalDa
      * @param int $httpCode HTTP status code (404, 403, 400, 401, 500)
      * @param string $errorCode Machine-readable refusal code {@see GroupSubscriptionException::$errorCode}
      * @param string $message Human-readable refusal message
-     * @param ?int $translationRevision Decision used for an accepted strings group
+     * @param ?int $translationRevision Decision used for an accepted translated group
      * @throws InvalidArgumentException When the revision is outside the browser integer range
      */
     public function __construct(

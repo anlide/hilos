@@ -302,6 +302,7 @@ use Hilos\Environment\Exception\EnvException;
 use Hilos\Environment\NonProductionGate;
 use Hilos\Hilos;
 use Hilos\HilosException;
+use Hilos\I18n\DTO\TranslatedGroupRefreshSignalData;
 use Hilos\Socket\Client\ClientInterface;
 use Hilos\Socket\Client\Interface\WebSocketClientInterface;
 use Hilos\Socket\Client\WebSocketClient;
@@ -7534,6 +7535,7 @@ abstract class DaemonManager extends BaseManager implements
      * @param Destination $destination One local browser address or fan-out marker
      * @return Generator<int, void> Shared frame preparation and bounded physical delivery
      * @throws InvalidFormatException When a matching completion reads an invalid delivery window
+     * @throws InvalidArgumentException When the answer to a translated group's join cannot be named or numbered
      */
     public function deliverSignalClient(SignalDispatch $dispatch, WebSocketServer $server, Destination $destination): Generator
     {
@@ -7564,6 +7566,12 @@ abstract class DaemonManager extends BaseManager implements
                 && (!$signal->signalSource instanceof PendingPageRefusalSource || $signal->signalSource->isCurrent())) {
                 $this->sendSignalToWebSocketClient($dispatch, $server, $signal, $destination->acceptKey);
             }
+            return;
+        }
+        $group = $signal->signalType->getType() === SignalTypeConstants::WS_GROUP && $signal->data instanceof WebSocketSignalData
+            ? $signal->data->targetGroup : null;
+        if ($group !== null && TranslatedGroupRefreshSignalData::isTranslatedGroup($group)) {
+            yield from $this->translatedGroupDelivery($dispatch, $signal, $group, $destination);
             return;
         }
         if (!$dispatch->framePrepared) {

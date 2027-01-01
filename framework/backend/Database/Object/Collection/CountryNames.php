@@ -13,6 +13,7 @@ use Hilos\Database\Entity\Item\CountryName as EntityCountryName;
 use Hilos\Database\Object\Item\CountryName as ObjectCountryName;
 use Hilos\Database\Object\Objects;
 use Hilos\HilosException;
+use Hilos\I18n\CountryNameVariants;
 
 /**
  * Translated country names, loaded as a whole on first read.
@@ -101,21 +102,29 @@ class CountryNames extends Objects
         $keys = $countryId === null
             ? $this->loadByColumn(EntityCountryName::language_id, $languageId)
             : $this->loadByColumn(EntityCountryName::country_id, $countryId);
-        $bases = [];
-        $overrides = [];
+        $variants = new CountryNameVariants();
         foreach ($keys as $id) {
-            $name = $this->objects[$id];
-            if ($name->languageId !== $languageId) {
-                continue;
-            }
-            if ($name->localeId === null) {
-                $bases[$name->countryId] = $name->name;
-            } elseif ($name->localeId === $variantLocaleId) {
-                $overrides[$name->countryId] = $name->name;
-            }
+            $variants->add($this->objects[$id]);
         }
 
-        return array_filter($overrides + $bases, static fn (string $name): bool => $name !== '');
+        return $variants->select($languageId, $variantLocaleId);
+    }
+
+    /**
+     * Walks the collection once for a caller that selects names for many readers.
+     *
+     * @return CountryNameVariants Every name in every language, ready to select from
+     * @throws DatabaseException When loading the names fails
+     * @throws LogicException When collection classes are not configured
+     */
+    public function variants(): CountryNameVariants
+    {
+        $variants = new CountryNameVariants();
+        foreach ($this as $name) {
+            $variants->add($name);
+        }
+
+        return $variants;
     }
 
     /**

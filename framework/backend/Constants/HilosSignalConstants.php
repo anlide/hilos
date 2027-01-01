@@ -78,6 +78,7 @@ use Hilos\Core\Analytics\DTO\AnalyticsJournalLoadedSignalData;
 use Hilos\Core\Analytics\DTO\AnalyticsJournalPortionSignalData;
 use Hilos\Core\Analytics\DTO\AnalyticsJournalReadSignalData;
 use Hilos\Core\Analytics\DTO\AnalyticsJournalReadySignalData;
+use Hilos\Core\Group\DTO\TranslatedGroupSignalData;
 use Hilos\Core\Router\SignalSource;
 use Hilos\Database\ChangeLog\CustomTriggerFiredSignalData;
 use Hilos\Database\ChangeLog\CustomTriggerRowsSignalData;
@@ -324,8 +325,8 @@ final class HilosSignalConstants
     /** Subscription signal for Hilos i18n groups list. */
     public const string SUBSCRIPTION_PAGE_HILOS_I18N_GROUPS = 'subscription_page_hilos_i18n_groups';
 
-    /** Socket master to the i18n library for one accepted strings membership. */
-    public const string HILOS_STRINGS_REFRESH = 'hilos_strings_refresh';
+    /** Socket master to the i18n library for one accepted membership of the language list or of a strings group. */
+    public const string HILOS_TRANSLATED_GROUP_REFRESH = 'hilos_translated_group_refresh';
 
     /** Subscription signal for Hilos i18n actions list. */
     public const string SUBSCRIPTION_PAGE_HILOS_I18N_ACTIONS = 'subscription_page_hilos_i18n_actions';
@@ -2591,9 +2592,12 @@ final class HilosSignalConstants
     public const string HILOS_DATA_EXPORT_STATE = 'hilos_data_export_state';
 
     /**
-     * Server → client (WS_GROUP). The available-language list after committed writes that can change it.
+     * Server → client (WS_GROUP). The available-language list after committed writes that can change it,
+     * in the tab's own language. It follows the group_response or the refusal of the decision the tab stands on,
+     * and until then that response carries the new list itself.
      *
-     * Payload {languages: [...]} uses {@see AvailableLanguagesSignalData}.
+     * Payload {languages: [...]} uses {@see AvailableLanguagesSignalData}. Between the server's own processes
+     * the same name carries {@see TranslatedGroupSignalData} with the lists of all readers.
      */
     public const string HILOS_LANGUAGES_STATE = 'hilos_languages_state';
 

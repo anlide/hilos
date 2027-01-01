@@ -18,12 +18,12 @@ use Hilos\Core\Router\SignalDelivery;
 use Hilos\Core\Router\SignalName;
 use Hilos\Core\Router\SignalSource;
 use Hilos\Core\Router\SignalType;
-use Hilos\I18n\DTO\StringsRefreshSignalData;
+use Hilos\I18n\DTO\TranslatedGroupRefreshSignalData;
 use Hilos\I18n\Library\I18nLibraryAgent;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 
-final class StringsRefreshSignalDataTest extends TestCase
+final class TranslatedGroupRefreshSignalDataTest extends TestCase
 {
     /** @return iterable<string, array{?int, ?int}> Accepted language and text variant */
     public static function decisions(): iterable
@@ -40,19 +40,19 @@ final class StringsRefreshSignalDataTest extends TestCase
     #[DataProvider('decisions')]
     public function testConfirmedRequestPreservesBothNullableFieldsAndTheWholeKey(?int $languageId, ?int $variantLocaleId): void
     {
-        $request = new StringsRefreshSignalData('tab', 'hilos_strings:Menu:more', 0, 'join', 2, $languageId, $variantLocaleId);
+        $request = new TranslatedGroupRefreshSignalData('tab', 'hilos_strings:Menu:more', 0, 'join', 2, $languageId, $variantLocaleId);
         $queued = new SignalDTO(
             new SignalSource(SignalSource::DAEMON), new SignalType(SignalTypeConstants::AGENT_SIGNAL),
-            new SignalName(HilosSignalConstants::HILOS_STRINGS_REFRESH), new AgentSignalData($request),
+            new SignalName(HilosSignalConstants::HILOS_TRANSLATED_GROUP_REFRESH), new AgentSignalData($request),
         );
         $signal = SignalDTO::fromArray($queued->toArray());
         self::assertSame(SignalSource::DAEMON, $signal->signalSource->getSource());
         self::assertSame(SignalTypeConstants::AGENT_SIGNAL, $signal->signalType->getType());
-        self::assertSame('hilos_strings_refresh', $signal->signalName->getName());
+        self::assertSame('hilos_translated_group_refresh', $signal->signalName->getName());
         self::assertTrue(SignalDelivery::confirms($signal));
         self::assertInstanceOf(AgentSignalData::class, $signal->data);
         $restored = $signal->data->data;
-        self::assertInstanceOf(StringsRefreshSignalData::class, $restored);
+        self::assertInstanceOf(TranslatedGroupRefreshSignalData::class, $restored);
         self::assertSame('Menu:more', $restored->catalogKey());
         self::assertSame([
             'acceptKey' => 'tab', 'group' => 'hilos_strings:Menu:more', 'membershipGeneration' => 0,
@@ -60,10 +60,23 @@ final class StringsRefreshSignalDataTest extends TestCase
         ], $restored->toArray());
     }
 
+    public function testTheLanguageListIsNamedWithoutAKey(): void
+    {
+        $request = TranslatedGroupRefreshSignalData::fromArray(
+            new TranslatedGroupRefreshSignalData('tab', 'hilos_languages', 0, 'join', 2, 7, 18)->toArray(),
+        );
+        self::assertSame('hilos_languages', $request->group);
+        self::assertNull($request->catalogKey());
+
+        self::assertFalse(TranslatedGroupRefreshSignalData::isTranslatedGroup('hilos_languages:42'));
+        $this->expectException(InvalidFormatException::class);
+        new TranslatedGroupRefreshSignalData('tab', 'hilos_languages:42', 0, 'join', 2, 7, 18);
+    }
+
     /** @return iterable<string, array{array<string, mixed>}> Incomplete or inconsistent request */
     public static function incompleteRequests(): iterable
     {
-        $valid = new StringsRefreshSignalData('tab', 'hilos_strings:layout', 0, 'join', 2, null, null)->toArray();
+        $valid = new TranslatedGroupRefreshSignalData('tab', 'hilos_strings:layout', 0, 'join', 2, null, null)->toArray();
         foreach ($valid as $field => $value) {
             $missing = $valid;
             unset($missing[$field]);
@@ -83,22 +96,24 @@ final class StringsRefreshSignalDataTest extends TestCase
     public function testAnIncompleteRequestCannotBeRead(array $data): void
     {
         $this->expectException(InvalidFormatException::class);
-        StringsRefreshSignalData::fromArray($data);
+        TranslatedGroupRefreshSignalData::fromArray($data);
     }
 
     public function testTheHandlerRequiresItsDeclaredPayload(): void
     {
         $this->expectException(InvalidAgentSignalPayloadException::class);
         new I18nLibraryAgent()->onSignalAgent(
-            new AgentSignalData(new SignalData()), SignalSource::DAEMON, HilosSignalConstants::HILOS_STRINGS_REFRESH,
+            new AgentSignalData(new SignalData()), SignalSource::DAEMON, HilosSignalConstants::HILOS_TRANSLATED_GROUP_REFRESH,
         );
     }
 
     public function testOnlyTheSocketMasterRequestsARefresh(): void
     {
-        $request = new StringsRefreshSignalData('tab', 'hilos_strings:layout', 0, 'join', 2, null, null);
+        $request = new TranslatedGroupRefreshSignalData('tab', 'hilos_strings:layout', 0, 'join', 2, null, null);
         $this->expectException(AgentUnknownSignalException::class);
-        new I18nLibraryAgent()->onSignalAgent(new AgentSignalData($request), SignalSource::WORKER, HilosSignalConstants::HILOS_STRINGS_REFRESH);
+        new I18nLibraryAgent()->onSignalAgent(
+            new AgentSignalData($request), SignalSource::WORKER, HilosSignalConstants::HILOS_TRANSLATED_GROUP_REFRESH,
+        );
     }
 
     /** @return iterable<string, array{class-string, array<string, mixed>}> Both answers require safe positive numbers when numbered */

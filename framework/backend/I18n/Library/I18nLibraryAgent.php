@@ -39,7 +39,7 @@ use Hilos\I18n\DTO\I18nTestLanguageCreateDTO;
 use Hilos\I18n\DTO\I18nTestLocaleCreateDTO;
 use Hilos\I18n\DTO\LocaleFormats;
 use Hilos\I18n\DTO\StringsGroupSignalData;
-use Hilos\I18n\DTO\StringsRefreshSignalData;
+use Hilos\I18n\DTO\TranslatedGroupRefreshSignalData;
 use Hilos\I18n\Exception\TranslationCatalogException;
 use Hilos\I18n\I18nTestCommandConstants;
 use Hilos\I18n\LocaleTemplates;
@@ -78,7 +78,7 @@ final class I18nLibraryAgent extends AbstractHilosAgent
     public const string AGENT_TYPE = HilosAgentType::HILOS_I18N_LIBRARY;
 
     public const array AGENT_SIGNALS = [
-        HilosSignalConstants::HILOS_STRINGS_REFRESH => StringsRefreshSignalData::class,
+        HilosSignalConstants::HILOS_TRANSLATED_GROUP_REFRESH => TranslatedGroupRefreshSignalData::class,
     ];
 
     /** The test-only i18n setup is answered here because this library owns the rows of its tables. */
@@ -142,19 +142,20 @@ final class I18nLibraryAgent extends AbstractHilosAgent
      * @throws AgentUnknownSignalException When the library does not serve this signal from this sender
      * @throws InvalidAgentSignalPayloadException When the declared payload is missing
      * @throws InvalidArgumentException When the answer cannot be addressed or numbered
+     * @throws HilosException When wiring refuses access to the reference
      */
     public function onSignalAgent(AgentSignalData $data, string $sender, string $name): void
     {
         switch ($name) {
-            case HilosSignalConstants::HILOS_STRINGS_REFRESH:
+            case HilosSignalConstants::HILOS_TRANSLATED_GROUP_REFRESH:
                 $request = $data->data;
-                if (!$request instanceof StringsRefreshSignalData) {
-                    throw new InvalidAgentSignalPayloadException($name, StringsRefreshSignalData::class, $request);
+                if (!$request instanceof TranslatedGroupRefreshSignalData) {
+                    throw new InvalidAgentSignalPayloadException($name, TranslatedGroupRefreshSignalData::class, $request);
                 }
                 if ($sender !== SignalSource::DAEMON) {
                     throw new AgentUnknownSignalException($name);
                 }
-                $this->refreshStrings($request);
+                $this->refreshTranslatedGroup($request);
                 return;
 
             default:
@@ -302,12 +303,13 @@ final class I18nLibraryAgent extends AbstractHilosAgent
     }
 
     /**
-     * A ready local row can retire an older request. The socket master's pair supplies the texts even when this copy is behind.
+     * A ready local row can retire an older request. The socket master's pair selects the content even when this copy is behind.
      *
-     * @param StringsRefreshSignalData $request One accepted join and translation decision
+     * @param TranslatedGroupRefreshSignalData $request One accepted join and translation decision
      * @throws InvalidArgumentException When the answer cannot be addressed or numbered
+     * @throws HilosException When wiring refuses access to the reference
      */
-    private function refreshStrings(StringsRefreshSignalData $request): void
+    private function refreshTranslatedGroup(TranslatedGroupRefreshSignalData $request): void
     {
         $collection = Hilos::$rt?->sessionConnectionsSource()?->getCollectionName();
         if ($collection !== null && SourceInterestRegistry::isReady(SourceChange::KIND_RT, $collection)
@@ -320,12 +322,21 @@ final class I18nLibraryAgent extends AbstractHilosAgent
 
         try {
             $catalog = Hilos::translationCatalog();
-            $group = $catalog?->group($request->catalogKey())
-                ?? throw new TranslationCatalogException('The accepted translation group is no longer declared');
-            $translations = TabTranslations::forDecision($catalog, $request->languageId, $request->variantLocaleId);
-            $answer = new GroupResponseSignalData(
-                $request->group, StringsGroupSignalData::fromGroup($group, $translations?->reader), $request->translationRevision,
-            );
+            $translations = $catalog === null
+                ? null
+                : TabTranslations::forDecision($catalog, $request->languageId, $request->variantLocaleId);
+            $catalogKey = $request->catalogKey();
+            if ($catalogKey === null) {
+                $content = Hilos::$db->languages->available($translations);
+            } else {
+                $group = $catalog?->group($catalogKey)
+                    ?? throw new TranslationCatalogException('The accepted translation group is no longer declared');
+                $content = StringsGroupSignalData::fromGroup($group, $translations?->reader);
+            }
+            $answer = new GroupResponseSignalData($request->group, $content, $request->translationRevision);
+        } catch (WiringRefusal $refusal) {
+            // The failed delivery makes the socket master refuse the tab in the same words.
+            throw $refusal;
         } catch (Throwable $failure) {
             Logger::error("Cannot refresh group {$request->group}: {$failure->getMessage()}");
             $answer = GroupSubscriptionErrorSignalData::internalError($request->group, $request->translationRevision);

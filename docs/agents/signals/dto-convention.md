@@ -13,6 +13,7 @@ before writing.
 |---|---|
 | `WebSocketSignalData` | Wraps WS-bound data with `targetAcceptKey` or `targetGroup` |
 | `AgentSignalData` | Wraps agent-to-agent data with inner `$data` and the receipt number of the action that sent it (`receipt`) |
+| `TranslatedGroupSignalData` | Carries one publication to a group whose content depends on the reader's language: `editions`, each a distinct content with the language pairs that read it. It is the inner data of a `WebSocketSignalData` with `targetGroup`; the browser receives [the content of its own edition](../architecture/browser-source-fanout.md#updates-written-for-each-reader), never this form |
 
 ## Creating a signal DTO
 

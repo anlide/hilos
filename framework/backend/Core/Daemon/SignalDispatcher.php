@@ -1875,6 +1875,7 @@ class SignalDispatcher
      * @param Generator<int, ?Destination> $destinations Captured local-only candidates
      * @return Generator<int, void> One-hop local destination and physical portions
      * @throws InvalidFormatException When a matching completion reads an invalid delivery window
+     * @throws InvalidArgumentException When the answer to a translated group's join cannot be named or numbered
      */
     private function walkClientFanout(SignalDispatch $dispatch, WebSocketServer $server, Generator $destinations): Generator
     {

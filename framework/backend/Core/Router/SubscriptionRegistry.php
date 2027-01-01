@@ -22,7 +22,7 @@ use Hilos\Core\Daemon\RtNativeRetirement;
 use Hilos\Core\Daemon\SignalHoldIndex;
 use Hilos\Core\Group\Config\GroupAddressSource;
 use Hilos\Core\Page\PageResource;
-use Hilos\I18n\DTO\StringsRefreshSignalData;
+use Hilos\I18n\DTO\TranslatedGroupRefreshSignalData;
 use Hilos\Socket\WebSocket\Delivery\DeliveryCleanup;
 use Hilos\Runtime\State\Item\HilosConnection;
 use SplQueue;
@@ -564,7 +564,7 @@ final class SubscriptionRegistry
             $this->groups[$acceptKey][$group]->target->getClient()?->wakeTranslationWriter();
         }
         $this->groupGenerations[$acceptKey][$group] = $generation;
-        $translations = $target !== null && $groupOperationId !== null && StringsRefreshSignalData::isStringsGroup($group)
+        $translations = $target !== null && $groupOperationId !== null && TranslatedGroupRefreshSignalData::isTranslatedGroup($group)
             ? new GroupTranslationDelivery() : null;
         $this->groups[$acceptKey][$group] = new GroupSubscription(
             $params, $membershipGeneration, $target, $groupOperationId, translations: $translations,
@@ -1997,9 +1997,9 @@ final class SubscriptionRegistry
      * @param int $generation Confirmed connection generation
      * @return Generator<int|string, ?GroupSubscription> Full name and original join, or a skipped position
      */
-    public function stringsGroupCandidates(BrowserDeliveryTarget $target, int $generation): Generator
+    public function translatedGroupCandidates(BrowserDeliveryTarget $target, int $generation): Generator
     {
-        return $this->walkStringsGroups(
+        return $this->walkTranslatedGroups(
             ($this->groupNameIndexes[$target->acceptKey] ?? new SignalHoldIndex())->candidates(),
             $this->subscriptionSequence, $target, $generation,
         );
@@ -2240,7 +2240,7 @@ final class SubscriptionRegistry
      * @param int $generation Confirmed identity generation
      * @return Generator<int|string, ?GroupSubscription> One step per visited position, including skips
      */
-    private function walkStringsGroups(Generator $slots, int $through, BrowserDeliveryTarget $target, int $generation): Generator
+    private function walkTranslatedGroups(Generator $slots, int $through, BrowserDeliveryTarget $target, int $generation): Generator
     {
         $key = $target->acceptKey;
         foreach ($slots as $slot) {

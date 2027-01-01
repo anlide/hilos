@@ -14,6 +14,7 @@ use Hilos\Database\Object\Exception\ObjectGetIdStringNotImplementedException;
 use Hilos\Database\Object\Item\CountryName as ObjectCountryName;
 use Hilos\Database\View\Item\CountryName;
 use Hilos\HilosException;
+use Hilos\I18n\CountryNameVariants;
 
 /**
  * Translated country names use primary ids as offsets.
@@ -107,6 +108,18 @@ class CountryNames extends DbCollection
     public function namesForLanguageVariant(int $languageId, ?int $variantLocaleId, ?int $countryId = null): array
     {
         return $this->objectCollection->namesForLanguageVariant($languageId, $variantLocaleId, $countryId);
+    }
+
+    /**
+     * Walks the collection once for a caller that selects names for many readers.
+     *
+     * @return CountryNameVariants Every name in every language, ready to select from
+     * @throws DatabaseException When loading the names fails
+     * @throws LogicException When collection classes are not configured
+     */
+    public function variants(): CountryNameVariants
+    {
+        return $this->objectCollection->variants();
     }
 
     /**

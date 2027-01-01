@@ -39,6 +39,8 @@ use Hilos\Core\Feature\HilosFeature;
 use Hilos\Core\Group\AbstractGroup;
 use Hilos\Core\Group\DTO\GroupResponseSignalData;
 use Hilos\Core\Group\DTO\GroupSubscriptionErrorSignalData;
+use Hilos\Core\Group\DTO\TranslatedGroupEdition;
+use Hilos\Core\Group\DTO\TranslatedGroupSignalData;
 use Hilos\Core\Group\GroupNameMatch;
 use Hilos\Core\Router\AgentSignalData;
 use Hilos\Core\Router\SignalDelivery;
@@ -56,6 +58,7 @@ use Hilos\Core\Router\Destination\RemoteClientDestination;
 use Hilos\Core\Router\Destination\AgentDestination;
 use Hilos\Core\Router\DTO\SignalDTO;
 use Hilos\Core\Router\SignalData;
+use Hilos\Core\Router\SignalDataInterface;
 use Hilos\Core\Router\SignalName;
 use Hilos\Core\Router\SignalRouter;
 use Hilos\Core\Router\SignalSource;
@@ -65,13 +68,18 @@ use Hilos\Core\Execution\ExecutionContext;
 use Hilos\Core\Sync\DTO\RtSyncUpdatedSignalData;
 use Hilos\Core\TruthSource\TruthSourceKeys;
 use Hilos\Environment\EnvAccessor;
+use Hilos\Groups\AbstractHilosLanguagesGroup;
 use Hilos\Hilos;
+use Hilos\I18n\DTO\AvailableLanguageRow;
+use Hilos\I18n\DTO\AvailableLanguagesSignalData;
+use Hilos\I18n\DTO\AvailableLocaleRow;
 use Hilos\I18n\DTO\LocaleFormats;
-use Hilos\I18n\DTO\StringsRefreshSignalData;
 use Hilos\I18n\DTO\TabLanguage;
+use Hilos\I18n\DTO\TranslatedGroupRefreshSignalData;
 use Hilos\I18n\Library\I18nLibraryAgentDaemon;
 use Hilos\I18n\MeasurementSystem;
 use Hilos\I18n\Translation\TabTranslationDecision;
+use Hilos\I18n\Translation\TranslationPair;
 use Hilos\I18n\Weekday;
 use Hilos\Runtime\RtSyncApplicator;
 use Hilos\Runtime\Stream\RtSyncStreamOperation;
@@ -87,6 +95,7 @@ use Hilos\Socket\Server\AbstractServer;
 use Hilos\Socket\Server\WebSocketServer;
 use Hilos\Socket\Server\WorkerServer;
 use Hilos\Socket\Transport\PlainSocketTransport;
+use Hilos\Socket\WebSocket\Delivery\DeliverySettingsCatalog;
 use Hilos\Socket\WebSocket\DTO\HandshakeResponseSignalData;
 use Hilos\Socket\WebSocket\DTO\WebSocketGroupSubscribeSignalDTO;
 use Hilos\Socket\WebSocket\DTO\WebSocketGroupUnsubscribeSignalDTO;
@@ -95,6 +104,7 @@ use Hilos\Socket\Worker\DTO\DaemonAgentMessageDTO;
 use Hilos\Socket\Worker\DTO\WorkerAgentStartedDTO;
 use Hilos\Socket\Worker\DTO\WorkerGroupLeaveAllDTO;
 use Hilos\Socket\Worker\WorkerDTO;
+use Hilos\Utils\Logger;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use ReflectionClass;
@@ -121,6 +131,7 @@ final class DaemonManagerGroupAuthorityTest extends TestCase
     private ?RtContext $previousRt;
     private string $previousApp;
     private const string CONNECTION_OWNER = 'group-authority-connections';
+    private const string LANGUAGES_GROUP = AbstractHilosLanguagesGroup::GROUP;
     private GroupAuthorityManager $manager;
     private GroupAuthorityWorkers $workers;
     private WorkerClient $worker;
@@ -231,7 +242,7 @@ final class DaemonManagerGroupAuthorityTest extends TestCase
         };
         $send('DD/MM/YYYY');
         self::assertSame(2, $this->browser->translations()->confirmedRevision);
-        self::assertEquals(new StringsRefreshSignalData('C', $group, 4, 'initial', 2, 7, 18), $this->readRefresh()->signal->data->data);
+        self::assertEquals(new TranslatedGroupRefreshSignalData('C', $group, 4, 'initial', 2, 7, 18), $this->readRefresh()->signal->data->data);
         $this->acceptStringsJoin($target, 'hilos_strings:later', 'later');
         $send('YYYY-MM-DD');
         self::assertFalse($this->worker->hasPendingWrite());
@@ -301,7 +312,7 @@ final class DaemonManagerGroupAuthorityTest extends TestCase
         self::assertFalse($this->browser->hasPendingWrite());
         $this->applyDecision(4);
         $this->queueLanguage(4);
-        self::assertEquals(new StringsRefreshSignalData('C', $group, 4, 'original', 4, null, null), $this->readRefresh()->signal->data->data);
+        self::assertEquals(new TranslatedGroupRefreshSignalData('C', $group, 4, 'original', 4, null, null), $this->readRefresh()->signal->data->data);
     }
 
     public function testHandshakeWaitsForItsOwnDecisionAndCatchesUpOneLateFirstAnswer(): void
@@ -335,7 +346,7 @@ final class DaemonManagerGroupAuthorityTest extends TestCase
         self::assertSame(3, $delivery->requestedRevision);
         self::assertTrue($this->worker->hasPendingWrite());
         $request = $this->readRefresh();
-        self::assertEquals(new StringsRefreshSignalData('C', $group, 4, 'first', 3, null, null), $request->signal->data->data);
+        self::assertEquals(new TranslatedGroupRefreshSignalData('C', $group, 4, 'first', 3, null, null), $request->signal->data->data);
         $this->receive(new WorkerAgentSignalOutcomeDTO($request->deliveryId, DeliveryOutcome::Done));
         self::assertFalse($this->browser->hasPendingWrite());
         $this->queueStringsAnswer($group, 'first', 3);
@@ -461,22 +472,416 @@ final class DaemonManagerGroupAuthorityTest extends TestCase
         self::assertFalse($this->browser->hasPendingWrite());
     }
 
-    private function queueLanguage(?int $revision): void
+    public function testOneUpdateGivesEachTabItsOwnListPreparedOnceAndNeverTheEditions(): void
     {
-        Hilos::$sr->queueSignal(
-            new SignalSource(SignalSource::AGENT), new SignalType(SignalTypeConstants::WS_USER), new SignalName('session_answer'),
-            new WebSocketSignalData(new HandshakeResponseSignalData(translationRevision: $revision), targetAcceptKey: 'C'),
+        $target = $this->stringsTarget();
+        $this->queueLanguage(2, 7);
+        $this->acceptStringsJoin($target, self::LANGUAGES_GROUP, 'answered');
+        $this->queueListAnswer('answered', 2, 'first answer');
+        self::assertSame(['session_answer', 'group_response#2 first answer'], $this->takeFrames());
+        [$second, $secondEnd] = $this->unansweredTab('D', 8);
+        [$third, $thirdEnd] = $this->unansweredTab('E', 8);
+        $logFile = sys_get_temp_dir() . '/group-authority-' . uniqid() . '.log';
+        Logger::setLogFile($logFile);
+        try {
+            foreach ([new SignalData(['editions' => [['readers' => 'nobody']]]), self::languages('untranslated')] as $content) {
+                $this->queueListUpdate($content);
+                self::assertSame([[], [], []], [
+                    $this->takeFrames(), $this->takeFrames($second, $secondEnd), $this->takeFrames($third, $thirdEnd),
+                ]);
+            }
+            self::assertSame(2, substr_count(
+                file_get_contents($logFile), 'Translated group update dropped: hilos_languages_state for hilos_languages',
+            ));
+        } finally {
+            Logger::resetLogFile();
+            unlink($logFile);
+        }
+
+        $encoded = $this->manager->encodedFrames;
+        $this->queueLists(['Estados Unidos' => [[null, null], [7, null]], 'USA' => [[7, 18]], 'United States' => [[8, null]]]);
+        self::assertSame(2, $this->manager->encodedFrames - $encoded, 'Two tabs of one list and one number share their frame');
+        self::assertSame(['hilos_languages_state USA'], $this->takeFrames());
+        self::assertSame(['group_response#1 United States'], $this->takeFrames($second, $secondEnd));
+        self::assertSame(['group_response#1 United States'], $this->takeFrames($third, $thirdEnd));
+    }
+
+    public function testTheListIsTheNumberedAnswerOfADecisionUntilTheTabReceivesItsOutcome(): void
+    {
+        $target = $this->stringsTarget();
+        $this->startStringsLibrary();
+        $this->queueLanguage(2, 7);
+        $this->acceptStringsJoin($target, self::LANGUAGES_GROUP, 'list');
+        $this->takeFrames();
+        $this->queueLists(['before the first answer left' => [[7, 18]]]);
+        $this->queueLists(['newest' => [[7, 18]]]);
+        $this->queueListAnswer('list', null, 'late without a number');
+        $this->queueListAnswer('list', 2, 'late');
+        self::assertSame(['group_response#2 newest'], $this->takeFrames());
+        $this->queueLists(['replaced in the queue' => [[7, 18]]]);
+        $this->queueLists(['next' => [[7, 18]]]);
+        self::assertSame(['hilos_languages_state next'], $this->takeFrames());
+
+        $this->applyDecision(3, 8);
+        $this->queueLanguage(3, 8);
+        self::assertSame(['list#3'], $this->readRequests());
+        $this->queueLists(['between the request and its answer' => [[8, null]]]);
+        $this->queueListAnswer('list', 3, 'late');
+        self::assertSame(['session_answer', 'group_response#3 between the request and its answer'], $this->takeFrames());
+        $this->queueLists(['later' => [[8, null]]]);
+        self::assertSame(['hilos_languages_state later'], $this->takeFrames());
+
+        $this->applyDecision(4, 8);
+        $this->queueLanguage(4, 8);
+        self::assertSame(['list#4'], $this->readRequests());
+        $this->queueStringsAnswer(self::LANGUAGES_GROUP, 'list', 4, refusal: true);
+        self::assertSame(['session_answer', 'subscription_group_error#4'], $this->takeFrames());
+        $this->queueLists(['after the refusal' => [[8, null]]]);
+        self::assertSame(['hilos_languages_state after the refusal'], $this->takeFrames());
+        self::assertSame([], $this->readRequests());
+    }
+
+    public function testAJoinWhoseFirstAnswerWasLostGetsTheNextUpdate(): void
+    {
+        $target = $this->stringsTarget();
+        $this->startStringsLibrary();
+        $this->acceptStringsJoin($target, self::LANGUAGES_GROUP, 'list');
+        $this->queueLanguage(2, 7);
+        self::assertSame([], $this->readRequests(), 'The handshake leaves the first answer to the join itself');
+        self::assertSame(['session_answer'], $this->takeFrames());
+        // The worker that owed the first answer is gone, and nobody else knows about the debt.
+        $this->queueLists(['next update' => [[7, 18]]]);
+        self::assertSame(['group_response#2 next update'], $this->takeFrames());
+        self::assertSame([], $this->readRequests());
+    }
+
+    /** @return iterable<string, array{string}> Reasons a tab cannot be given the new list at once */
+    public static function unconfirmedReaders(): iterable
+    {
+        foreach (['decision not reported', 'copy', 'copy twice'] as $case) {
+            yield $case => [$case];
+        }
+    }
+
+    /** @param string $case What the socket master still waits for when the update arrives */
+    #[DataProvider('unconfirmedReaders')]
+    public function testATabThatCannotBeServedAsksOnceForTheMissedListAfterConfirmation(string $case): void
+    {
+        $target = $this->stringsTarget();
+        $this->startStringsLibrary();
+        $this->queueLanguage(2, 7);
+        $this->acceptStringsJoin($target, 'hilos_strings:layout', 'strings');
+        $this->queueStringsAnswer('hilos_strings:layout', 'strings', 2);
+        $this->acceptStringsJoin($target, self::LANGUAGES_GROUP, 'answered');
+        $this->queueListAnswer('answered', 2, 'first answer');
+        self::assertSame(['session_answer', 'group_response#2', 'group_response#2 first answer'], $this->takeFrames());
+        // Its own first answer is on the way, and the missed list is no reason to ask for it.
+        $this->acceptStringsJoin($target, 'hilos_strings:pending', 'pending');
+        $reported = $case !== 'decision not reported';
+        [$second, $secondEnd] = $this->unansweredTab('D', 8, $reported);
+        $revision = $reported ? 2 : 3;
+        $confirmation = $this->manager->rtCopyConfirmation();
+        if ($reported) {
+            $confirmation->awaitPeers(true);
+        } else {
+            $this->applyDecision(3, 8);
+        }
+
+        $this->queueLists(['missed' => [[7, 18], [8, null]]]);
+        if ($reported) {
+            // Composed before the catalog changed, so it cannot stand for the missed list.
+            $this->queueListAnswer('D', 1, 'late first answer', 'D');
+        }
+        if ($case === 'copy twice') {
+            $this->manager->noteSignalWorkerFact(null);
+            $this->drainScheduler();
+            Hilos::$rt->sessionConnectionsSource()->get('C')->applyDiff([SessionViewConnection::translationRevision => 1]);
+            $confirmation->awaitPeers(false);
+            $this->manager->noteSignalWorkerFact('unrelated');
+            $this->drainScheduler();
+            self::assertSame(['D#1'], $this->readRequests(), 'A copy restored behind the reported decision is not confirmed yet');
+            Hilos::$rt->sessionConnectionsSource()->get('C')->applyDiff([SessionViewConnection::translationRevision => 2]);
+        }
+        self::assertSame([], $this->readRequests());
+        self::assertSame([], $this->takeFrames());
+        if ($reported) {
+            $confirmation->awaitPeers(false);
+            $this->manager->noteSignalWorkerFact(null);
+            $this->drainScheduler();
+        } else {
+            $this->queueLanguage(3, 8);
+            $this->queueLanguage(1, 8, 'D');
+        }
+        self::assertEqualsCanonicalizing(match ($case) {
+            'decision not reported' => ['strings#3', 'answered#3', 'pending#3', 'D#1'],
+            'copy' => ['answered#2', 'D#1'],
+            default => ['answered#2'],
+        }, $this->readRequests());
+        $this->manager->noteSignalWorkerFact(null);
+        $this->drainScheduler();
+        self::assertSame([], $this->readRequests());
+
+        $this->queueListAnswer('answered', $revision, 'fresh');
+        $this->queueListAnswer('D', 1, 'fresh', 'D');
+        self::assertSame([...($reported ? [] : ['session_answer']), "group_response#{$revision} fresh"], $this->takeFrames());
+        self::assertSame([...($reported ? [] : ['session_answer']), 'group_response#1 fresh'], $this->takeFrames($second, $secondEnd));
+        // The update that reaches the tab before the wake pays the debt of the one it missed.
+        $confirmation->awaitPeers(true);
+        $this->queueLists(['missed again' => [[7, 18], [8, null]]]);
+        $confirmation->awaitPeers(false);
+        $this->queueLists(['next' => [[7, 18], [8, null]]]);
+        $this->manager->noteSignalWorkerFact(null);
+        $this->drainScheduler();
+        self::assertSame([], $this->readRequests());
+        self::assertSame(['hilos_languages_state next'], $this->takeFrames());
+        self::assertSame(['hilos_languages_state next'], $this->takeFrames($second, $secondEnd));
+    }
+
+    public function testALateRefusalOfAnEarlierRequestKeepsTheNewAnswer(): void
+    {
+        $target = $this->stringsTarget();
+        $this->startStringsLibrary();
+        $this->queueLanguage(2, 7);
+        $this->acceptStringsJoin($target, self::LANGUAGES_GROUP, 'list');
+        $this->queueListAnswer('list', 2, 'first answer');
+        $this->takeFrames();
+        $this->applyDecision(3, 8);
+        $this->queueLanguage(3, 8);
+        $earlier = $this->readRefresh();
+        // The language's row is gone from the catalog, so the update has no list for this tab yet.
+        $this->queueLists(['base' => [[null, null]]]);
+        $later = $this->readRefresh();
+        self::assertEquals(new TranslatedGroupRefreshSignalData('C', self::LANGUAGES_GROUP, 4, 'list', 3, 8, null), $later->signal->data->data);
+        $this->receive(new WorkerAgentSignalOutcomeDTO($earlier->deliveryId, DeliveryOutcome::Expired));
+        $this->drainScheduler();
+        self::assertSame(['session_answer'], $this->takeFrames());
+        $this->queueListAnswer('list', 3, 'asked for');
+        self::assertSame(['group_response#3 asked for'], $this->takeFrames());
+
+        $this->applyDecision(4, 8);
+        $this->queueLanguage(4, 8);
+        self::assertSame(['list#4'], $this->readRequests());
+        $this->queueStringsAnswer(self::LANGUAGES_GROUP, 'list', 4, refusal: true);
+        $this->queueLists(['newer than the refusal' => [[8, null]]]);
+        self::assertSame(['session_answer', 'group_response#4 newer than the refusal'], $this->takeFrames());
+    }
+
+    public function testATabWithoutADecisionReadsTheListOfNoReaderUntilItsDecisionIsOnTheWay(): void
+    {
+        $this->stringsTarget();
+        $this->startStringsLibrary();
+        [$tab, $end] = $this->attachTab('D');
+        $this->acceptStringsJoin($this->socketServer->clientTarget('D'), self::LANGUAGES_GROUP, 'D');
+        $this->queueLists(['base' => [[null, null]], 'other' => [[8, null]]]);
+        $this->queueListAnswer('D', null, 'late first answer', 'D');
+        self::assertSame(['group_response base'], $this->takeFrames($tab, $end));
+        $this->queueLists(['changed base' => [[null, null]], 'other' => [[8, null]]]);
+        self::assertSame(['group_response changed base'], $this->takeFrames($tab, $end));
+
+        $this->queueLanguage(1, 8, 'D');
+        $this->queueLists(['newest base' => [[null, null]], 'other' => [[8, null]]]);
+        self::assertSame(['session_answer'], $this->takeFrames($tab, $end));
+        self::assertSame([], $this->readRequests());
+        $this->applyDecision(1, 8, 'D');
+        self::assertSame(['D#1'], $this->readRequests());
+    }
+
+    /** @return iterable<string, array{string}> Facts that retire a list already packed for the socket */
+    public static function retiredLists(): iterable
+    {
+        yield 'decision' => ['decision'];
+        yield 'generation' => ['generation'];
+    }
+
+    /** @param string $change Fact that arrives before the first byte */
+    #[DataProvider('retiredLists')]
+    public function testAListOfAnEarlierDecisionOrPersonIsNeverStarted(string $change): void
+    {
+        $target = $this->stringsTarget();
+        $this->startStringsLibrary();
+        $this->queueLanguage(2, 7);
+        $this->acceptStringsJoin($target, self::LANGUAGES_GROUP, 'list');
+        $this->takeFrames();
+        $this->queueLists(['retired' => [[7, 18]]]);
+        $this->browser->now += DeliverySettingsCatalog::DEFAULT_WINDOW_MS;
+        new ReflectionMethod(WebSocketClient::class, 'drainDelivery')->invoke($this->browser);
+        self::assertGreaterThan(0, $this->browser->transportBytes());
+        if ($change === 'decision') {
+            $this->applyDecision(3, 8);
+            $this->queueLanguage(3, 8);
+            self::assertSame(['list#3'], $this->readRequests());
+            self::assertSame(['session_answer'], $this->takeFrames());
+        } else {
+            Hilos::$rt->sessionConnectionsSource()->get('C')->applyDiff([SessionViewConnection::membershipGeneration => 5]);
+            self::assertSame([], $this->takeFrames());
+        }
+    }
+
+    public function testAListSurvivesMovingToAnotherPageBeforeItIsSent(): void
+    {
+        $target = $this->stringsTarget();
+        $this->queueLanguage(2, 7);
+        $this->acceptStringsJoin($target, self::LANGUAGES_GROUP, 'list');
+        $this->queueListAnswer('list', 2, 'first answer');
+        $this->takeFrames();
+        $this->browser->acceptJson('{"type":"page_subscribe","page":"catalog","params":{}}');
+        self::assertSame(SignalTypeConstants::PAGE_SUBSCRIBE, Hilos::$sr->takeNextQueuedSignal()?->signalType->getType());
+        $this->queueLists(['kept' => [[7, 18]]]);
+        self::assertSame([], $this->takeFrames());
+        $this->browser->acceptJson('{"type":"page_subscribe","page":"product","params":{}}');
+        self::assertSame(SignalTypeConstants::PAGE_SUBSCRIBE, Hilos::$sr->takeNextQueuedSignal()?->signalType->getType());
+        self::assertSame([], $this->takeFrames());
+        $this->browser->completeDelivery('product', 'C:2');
+        self::assertSame(['hilos_languages_state kept'], $this->takeFrames());
+    }
+
+    /**
+     * @param string $acceptKey Another tab of the same socket master, without a decision of its own
+     * @return array{DeliveryTestClient, Socket} Its socket and the browser's end of it
+     */
+    private function attachTab(string $acceptKey): array
+    {
+        [$local, $end] = $this->pair();
+        $client = new DeliveryTestClient($local);
+        $client->acceptKey = $acceptKey;
+        $this->socketServer->attach($client);
+        $connection = SessionViewConnection::create($acceptKey, null);
+        $connection->applyDiff([SessionViewConnection::membershipGeneration => 4]);
+        Hilos::$rt->sessionConnectionsSource()->add($connection);
+        Hilos::$sr->observeLocalGroupGeneration($this->socketServer->clientTarget($acceptKey), 4);
+        return [$client, $end];
+    }
+
+    /**
+     * @param string $acceptKey Another tab, also the operation of its join to the language list
+     * @param int $languageId Language of its first decision
+     * @param bool $reported Whether its handshake has already brought that decision
+     * @return array{DeliveryTestClient, Socket} Its socket and the browser's end of it
+     */
+    private function unansweredTab(string $acceptKey, int $languageId, bool $reported = true): array
+    {
+        $tab = $this->attachTab($acceptKey);
+        $this->applyDecision(1, $languageId, $acceptKey);
+        if ($reported) {
+            $this->queueLanguage(1, $languageId, $acceptKey);
+            self::assertSame(['session_answer'], $this->takeFrames(...$tab));
+        }
+        $this->acceptStringsJoin($this->socketServer->clientTarget($acceptKey), self::LANGUAGES_GROUP, $acceptKey);
+        return $tab;
+    }
+
+    /**
+     * @param string $country Country name telling this list from the others
+     * @return AvailableLanguagesSignalData One language with one named variant
+     */
+    private static function languages(string $country): AvailableLanguagesSignalData
+    {
+        return new AvailableLanguagesSignalData([
+            new AvailableLanguageRow(8, 'en', 'English', [new AvailableLocaleRow(18, 'en-US', 'us', $country)]),
+        ]);
+    }
+
+    /** @param array<string, list<array{?int, ?int}>> $lists Language pairs reading each list, by its country name */
+    private function queueLists(array $lists): void
+    {
+        $editions = [];
+        foreach ($lists as $country => $readers) {
+            $editions[] = new TranslatedGroupEdition(
+                array_map(static fn (array $reader): TranslationPair => new TranslationPair(...$reader), $readers), self::languages($country),
+            );
+        }
+        $this->queueListUpdate(new TranslatedGroupSignalData($editions));
+    }
+
+    /** @param SignalDataInterface $content Update as the library's worker queues it */
+    private function queueListUpdate(SignalDataInterface $content): void
+    {
+        $signal = new SignalDTO(
+            new SignalSource(SignalSource::AGENT, HilosAgentType::HILOS_I18N_LIBRARY), new SignalType(SignalTypeConstants::WS_GROUP),
+            new SignalName(HilosSignalConstants::HILOS_LANGUAGES_STATE), new WebSocketSignalData($content, targetGroup: self::LANGUAGES_GROUP),
+        );
+        Hilos::$sr->queueWorkerSignal(SignalDTO::fromArray($signal->toArray()), null);
+        $this->drainScheduler();
+    }
+
+    private function queueListAnswer(string $operation, ?int $revision, string $country, string $acceptKey = 'C'): void
+    {
+        Hilos::$sr->queueGroupSubscriptionAnswer(
+            new SignalSource(SignalSource::AGENT, HilosAgentType::HILOS_I18N_LIBRARY), $acceptKey,
+            new GroupResponseSignalData(self::LANGUAGES_GROUP, self::languages($country), $revision), 4, $operation,
         );
         $this->drainScheduler();
     }
 
-    private function applyDecision(int $revision): void
+    /** @return list<string> Every request written to the library, as the join's operation and the decision */
+    private function readRequests(): array
+    {
+        $this->worker->write();
+        $requests = [];
+        foreach (array_filter(explode("\n", $this->readBytes($this->workerEnd))) as $line) {
+            $request = WorkerDTO::factoryWorkerDTO($line)->signal->data->data;
+            self::assertInstanceOf(TranslatedGroupRefreshSignalData::class, $request);
+            $requests[] = "{$request->groupOperationId}#{$request->translationRevision}";
+        }
+        return $requests;
+    }
+
+    /**
+     * @param ?DeliveryTestClient $tab Socket of another tab, or null for the fixture's own
+     * @param ?Socket $end Browser's end of that socket
+     * @return list<string> Received frames in order: the type, the number of an answer and the country name of a list
+     */
+    private function takeFrames(?DeliveryTestClient $tab = null, ?Socket $end = null): array
+    {
+        $tab ??= $this->browser;
+        $tab->now += DeliverySettingsCatalog::DEFAULT_WINDOW_MS;
+        $bytes = '';
+        do {
+            // Each frame that is checked at its first byte leaves in a write of its own.
+            $tab->write();
+            $part = $this->readBytes($end ?? $this->browserEnd);
+            $bytes .= $part;
+        } while ($part !== '');
+        $frames = [];
+        while ($bytes !== '') {
+            [$offset, $length] = match (ord($bytes[1])) {
+                126 => [4, unpack('n', substr($bytes, 2, 2))[1]],
+                127 => [10, unpack('J', substr($bytes, 2, 8))[1]],
+                default => [2, ord($bytes[1])],
+            };
+            $frame = json_decode(substr($bytes, $offset, $length), true, flags: JSON_THROW_ON_ERROR);
+            array_push($frames, ...($frame['type'] === SignalTypeConstants::SIGNAL_BATCH ? $frame['data']['frames'] : [$frame]));
+            $bytes = substr($bytes, $offset + $length);
+        }
+        return array_map(static function (array $frame): string {
+            self::assertArrayNotHasKey(TranslatedGroupSignalData::editions, $frame['data']);
+            $number = $frame['type'] === 'session_answer' ? null : ($frame['data']['translationRevision'] ?? null);
+            $list = $frame['type'] === SignalTypeConstants::GROUP_RESPONSE ? $frame['data']['payload'] : $frame['data'];
+            $country = $list['languages'][0]['locales'][0]['countryName'] ?? null;
+            return $frame['type'] . ($number === null ? '' : "#{$number}") . ($country === null ? '' : " {$country}");
+        }, $frames);
+    }
+
+    private function queueLanguage(?int $revision, ?int $languageId = null, string $acceptKey = 'C'): void
+    {
+        $formats = new LocaleFormats(
+            'DD/MM/YYYY', 'HH:mm:ss', '1,000.00', '+XX-XXXX-XXXX', 'Street, House, City, Index', MeasurementSystem::METRIC, 'und', Weekday::MONDAY,
+        );
+        $tab = $languageId === null ? null : new TabLanguage($languageId, 'en', false, 12, 'en-GB', $formats)->toArray();
+        Hilos::$sr->queueSignal(
+            new SignalSource(SignalSource::AGENT), new SignalType(SignalTypeConstants::WS_USER), new SignalName('session_answer'),
+            new WebSocketSignalData(new HandshakeResponseSignalData(tabLanguage: $tab, translationRevision: $revision), targetAcceptKey: $acceptKey),
+        );
+        $this->drainScheduler();
+    }
+
+    private function applyDecision(int $revision, ?int $languageId = null, string $acceptKey = 'C'): void
     {
         new ReflectionMethod(DaemonManager::class, 'handleDaemonSignal')->invoke($this->manager, new SignalDTO(
             new SignalSource(SignalSource::AGENT), new SignalType(SignalTypeConstants::RT_SYNC_UPDATED), new SignalName('connections'),
-            new RtSyncUpdatedSignalData(BindUserGroupsRtContext::connections, 'C', [
-                SessionViewConnection::translationRevision => $revision, SessionViewConnection::languageId => null,
-                SessionViewConnection::translationVariantId => null,
+            new RtSyncUpdatedSignalData(BindUserGroupsRtContext::connections, $acceptKey, [
+                SessionViewConnection::translationRevision => $revision, SessionViewConnection::languageId => $languageId,
+                SessionViewConnection::translationVariantId => null, SessionViewConnection::translationGeneration => 4,
             ]),
         ));
         $this->drainScheduler();
@@ -513,7 +918,7 @@ final class DaemonManagerGroupAuthorityTest extends TestCase
         self::assertTrue($walk->valid());
         $first = $this->readRefresh();
         self::assertEquals(
-            new StringsRefreshSignalData('C', 'hilos_strings:first', 4, 'join-hilos_strings:first', 2, 7, 18), $first->signal->data->data,
+            new TranslatedGroupRefreshSignalData('C', 'hilos_strings:first', 4, 'join-hilos_strings:first', 2, 7, 18), $first->signal->data->data,
         );
         $this->receive(new WorkerAgentSignalOutcomeDTO($first->deliveryId, DeliveryOutcome::Done));
         self::assertNull(Hilos::$sr->takeNextQueuedSignal(), 'A transport receipt cannot supply browser content');
@@ -531,7 +936,7 @@ final class DaemonManagerGroupAuthorityTest extends TestCase
         $walk->next();
         $last = $this->readRefresh();
         self::assertEquals(
-            new StringsRefreshSignalData('C', 'hilos_strings:last:part', 4, 'join-hilos_strings:last:part', 2, 7, 18),
+            new TranslatedGroupRefreshSignalData('C', 'hilos_strings:last:part', 4, 'join-hilos_strings:last:part', 2, 7, 18),
             $last->signal->data->data,
         );
         $walk->next();
@@ -593,7 +998,7 @@ final class DaemonManagerGroupAuthorityTest extends TestCase
             self::assertTrue($next->valid());
             $message = $this->readRefresh();
             self::assertEquals(
-                new StringsRefreshSignalData('C', 'hilos_strings:' . $operation, 4, $operation, 3, null, null), $message->signal->data->data,
+                new TranslatedGroupRefreshSignalData('C', 'hilos_strings:' . $operation, 4, $operation, 3, null, null), $message->signal->data->data,
             );
             $next->next();
         }
@@ -1429,7 +1834,7 @@ final class DaemonManagerGroupAuthorityTest extends TestCase
      */
     private function refreshWalk(BrowserDeliveryTarget $target): Generator
     {
-        return new ReflectionMethod(DaemonManager::class, 'refreshStringsGroups')->invoke(
+        return new ReflectionMethod(DaemonManager::class, 'refreshTranslatedGroups')->invoke(
             $this->manager, $target, TabTranslationDecision::capture($target->acceptKey),
         );
     }
@@ -1447,10 +1852,10 @@ final class DaemonManagerGroupAuthorityTest extends TestCase
         $request = SignalDTO::fromArray($frame->signal->toArray());
         self::assertSame(SignalSource::DAEMON, $request->signalSource->getSource());
         self::assertSame(SignalTypeConstants::AGENT_SIGNAL, $request->signalType->getType());
-        self::assertSame(HilosSignalConstants::HILOS_STRINGS_REFRESH, $request->signalName->getName());
+        self::assertSame(HilosSignalConstants::HILOS_TRANSLATED_GROUP_REFRESH, $request->signalName->getName());
         self::assertTrue(SignalDelivery::confirms($request));
         self::assertInstanceOf(AgentSignalData::class, $request->data);
-        self::assertInstanceOf(StringsRefreshSignalData::class, $request->data->data);
+        self::assertInstanceOf(TranslatedGroupRefreshSignalData::class, $request->data->data);
         return $frame;
     }
 
@@ -1834,6 +2239,18 @@ final class GroupAuthorityRouter extends SignalRouter
 
 final class GroupAuthorityManager extends DaemonManager
 {
+    public int $encodedFrames = 0;
+
+    /**
+     * @param SignalDTO $signal Browser frame about to be encoded
+     * @return ?string Production encoding
+     */
+    protected function encodeSignalFrame(SignalDTO $signal): ?string
+    {
+        ++$this->encodedFrames;
+        return parent::encodeSignalFrame($signal);
+    }
+
     /** @return SignalRouter Production lazy router with a fixture group owner */
     protected function createSignalRouter(): SignalRouter
     {

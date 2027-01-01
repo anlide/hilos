@@ -554,7 +554,7 @@ its session.
 
 **Protocol version.** Both `peer_hello` and `peer_welcome` carry
 `protocolVersion`. The receiver requires exact equality with
-`PeerProtocol::VERSION` (currently `72`) before activating the link. Version 47
+`PeerProtocol::VERSION` (currently `73`) before activating the link. Version 47
 introduced the two placement topics and their repair frame. Version 48 added
 the receiver-side after-write mark on marked control. Version 49 made protected-mode enable and
 disable numbered requests, with ready nested in the enable outcome; enable can
@@ -611,6 +611,14 @@ Version 72 adds the variants `cluster:vote:grant` and `cluster:vote:status` to
 `peer_leader_command` and `peer_leader_command_result`. The request carries the
 voter set number and the change identifier. The reply adds the leader's voter
 record and the masters a candidate is not linked to.
+Version 73 renames the `hilos_strings_refresh` request to
+`hilos_translated_group_refresh`. It now also addresses `hilos_languages`,
+whose replies carry the revision of the decision they used. The
+`hilos_languages_state` publication of that group carries
+`TranslatedGroupSignalData`, one edition per distinct list with its readers,
+and each socket master sends a tab
+[the edition it reads](browser-source-fanout.md#updates-written-for-each-reader)
+(HIL-2995).
 Nodes with different protocol versions refuse each other's handshake.
 Upgrade all nodes in the cluster together to the same protocol version.
 The upgrade procedure belongs to HIL-2808.

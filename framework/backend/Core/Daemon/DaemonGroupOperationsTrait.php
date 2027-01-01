@@ -23,7 +23,10 @@ use Hilos\Core\Exception\InvalidArgumentException;
 use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\Core\Group\DTO\GroupJoinSignalData;
 use Hilos\Core\Group\DTO\GroupSubscriptionErrorSignalData;
+use Hilos\Core\Group\DTO\TranslatedGroupSignalData;
 use Hilos\Core\Group\GroupErrorCode;
+use Hilos\Core\Router\Destination\Destination;
+use Hilos\Core\Router\Destination\WebSocketDestination;
 use Hilos\Core\Router\DTO\SignalDTO;
 use Hilos\Core\Router\GroupOperationAuthority;
 use Hilos\Core\Router\GroupSubscription;
@@ -31,10 +34,11 @@ use Hilos\Core\Router\LocalAgentSignalSend;
 use Hilos\Core\Router\PreparedGroupUpdate;
 use Hilos\Core\Router\SignalRouter;
 use Hilos\Core\Router\SignalSource;
+use Hilos\Core\Router\WebSocketSignalData;
 use Hilos\Hilos;
 use Hilos\HilosException;
-use Hilos\I18n\DTO\StringsRefreshSignalData;
 use Hilos\I18n\DTO\TabLanguage;
+use Hilos\I18n\DTO\TranslatedGroupRefreshSignalData;
 use Hilos\I18n\Translation\TabTranslationDecision;
 use Hilos\Runtime\Exception\Actions\RtActionsStateCollectionNullException;
 use Hilos\Runtime\Exception\Rt\RtCollectionNotReadableException;
@@ -1026,6 +1030,15 @@ trait DaemonGroupOperationsTrait
             $state->interrupted = null;
             $this->dispatchSourceWork(static fn (): Generator => $walk, null, defer: true);
         }
+        if ($state->listsOwed) {
+            $state->listsOwed = false;
+            $decision = $this->reportedTranslation($target);
+            if ($decision?->revision !== null) {
+                $router = Hilos::$sr;
+                $walk = $this->sendOwedGroupLists($router, $target, $router->translatedGroupCandidates($target, $decision->generation));
+                $this->dispatchSourceWork(static fn (): Generator => $walk, null, defer: true);
+            }
+        }
     }
 
     /**
@@ -1055,7 +1068,7 @@ trait DaemonGroupOperationsTrait
         $state->generation = $decision->generation;
         $state->confirmedRevision = $revision;
         $state->interrupted = null;
-        $walk = $this->refreshStringsGroups($target, $decision, $first);
+        $walk = $this->refreshTranslatedGroups($target, $decision, $first);
         $this->dispatchSourceWork(static fn (): Generator => $walk, null, defer: true);
     }
 
@@ -1065,13 +1078,15 @@ trait DaemonGroupOperationsTrait
      * @param bool $first Whether unanswered joins can supply this generation's first decision themselves
      * @return Generator<int, void> One visit per original position, including skips
      */
-    private function refreshStringsGroups(BrowserDeliveryTarget $target, TabTranslationDecision $decision, bool $first = false): Generator
+    private function refreshTranslatedGroups(BrowserDeliveryTarget $target, TabTranslationDecision $decision, bool $first = false): Generator
     {
         if ($decision->revision === null || $decision->generation === null || !$decision->isCurrent($target->acceptKey)) {
             return $this->emptySignalDelivery();
         }
         $router = Hilos::$sr;
-        return $this->sendStringsRefreshes($router, $target, $decision, $router->stringsGroupCandidates($target, $decision->generation), $first);
+        return $this->sendTranslatedGroupRefreshes(
+            $router, $target, $decision, $router->translatedGroupCandidates($target, $decision->generation), $first,
+        );
     }
 
     /**
@@ -1079,11 +1094,11 @@ trait DaemonGroupOperationsTrait
      * @param BrowserDeliveryTarget $target Exact local socket
      * @param TabTranslationDecision $decision Original accepted pair
      * @param Generator<int|string, ?GroupSubscription> $entries Finite cohort captured before the first portion
-     * @param bool $first Whether the first answer is sufficient for an unanswered join
+     * @param bool $first Whether the first answer is sufficient for an unanswered join that no later list has passed by
      * @param bool $advance Whether this cursor's current position was already visited
      * @return Generator<int, void> Bounded work for the signal dispatcher
      */
-    private function sendStringsRefreshes(
+    private function sendTranslatedGroupRefreshes(
         SignalRouter $router, BrowserDeliveryTarget $target, TabTranslationDecision $decision, Generator $entries, bool $first,
         bool $advance = false,
     ): Generator {
@@ -1093,7 +1108,7 @@ trait DaemonGroupOperationsTrait
                 // Preserve the finite tail and resume before the next visit, without recapturing later joins.
                 $state = $target->getClient()->translations();
                 if ($state->confirmedRevision === $decision->revision) {
-                    $state->interrupted = $this->sendStringsRefreshes($router, $target, $decision, $entries, $first, $advance);
+                    $state->interrupted = $this->sendTranslatedGroupRefreshes($router, $target, $decision, $entries, $first, $advance);
                     $this->awaitTranslationCopy($target);
                 }
                 return;
@@ -1108,8 +1123,8 @@ trait DaemonGroupOperationsTrait
                 return;
             }
             $entry = $entries->current();
-            if ($entry !== null && (!$first || $entry->translations->answered)) {
-                $this->requestStringsRefresh($router, $target, $copy, $entries->key(), $entry);
+            if ($entry !== null && (!$first || $entry->translations->answered || $entry->translations->listOwed)) {
+                $this->requestTranslatedGroupRefresh($router, $target, $copy, $entries->key(), $entry);
             }
             $advance = true;
             yield;
@@ -1123,33 +1138,145 @@ trait DaemonGroupOperationsTrait
      * @param string $group Full group name
      * @param GroupSubscription $entry Current admission
      */
-    private function requestStringsRefresh(
+    private function requestTranslatedGroupRefresh(
         SignalRouter $router, BrowserDeliveryTarget $target, TabTranslationDecision $decision, string $group, GroupSubscription $entry,
     ): void {
         $revision = $decision->revision;
-        if ($entry->translations->requestedRevision >= $revision || $entry->translations->queuedRevision >= $revision) {
+        $translations = $entry->translations;
+        if ($translations->listOwed && $revision !== null) {
+            // An answer older than the missed list may have arrived since. It must not stand for the one requested here.
+            $translations->beginEdition();
+            $translations->listOwed = false;
+        } elseif ($translations->requestedRevision >= $revision || $translations->queuedRevision >= $revision) {
             return;
         }
         $generation = $entry->membershipGeneration;
         $operationId = $entry->groupOperationId;
-        $entry->translations->requestedRevision = $revision;
+        $edition = $translations->edition;
+        $translations->requestedRevision = $revision;
         $send = new LocalAgentSignalSend(
             $router->nextAgentSendId(),
             // Both preparation and transport can fail before an earlier streamed decision reaches this copy.
             masterFailure: fn () => $this->agentManagerDaemon->afterStreamedWrites(
-                fn () => $this->refuseStringsRefresh($target, $group, $generation, $operationId, $revision),
+                fn () => $this->refuseTranslatedGroupRefresh($target, $group, $generation, $operationId, $revision, $edition),
             ),
         );
         try {
-            $request = new StringsRefreshSignalData(
+            $request = new TranslatedGroupRefreshSignalData(
                 $target->acceptKey, $group, $generation, $operationId, $revision, $decision->languageId, $decision->variantLocaleId,
             );
         } catch (InvalidFormatException $failure) {
-            Logger::error('Cannot prepare a strings refresh: ' . $failure->getMessage());
+            Logger::error('Cannot prepare a translated group refresh: ' . $failure->getMessage());
             $send->failMasterAdmission();
             return;
         }
-        $this->sendMasterSignal(HilosAgentType::HILOS_I18N_LIBRARY, null, HilosSignalConstants::HILOS_STRINGS_REFRESH, $request, $send);
+        $this->sendMasterSignal(HilosAgentType::HILOS_I18N_LIBRARY, null, HilosSignalConstants::HILOS_TRANSLATED_GROUP_REFRESH, $request, $send);
+    }
+
+    /**
+     * @param BrowserDeliveryTarget $target Socket about to be given content in its own language
+     * @return ?TabTranslationDecision Decision its handshake already brought, or its confirmed absence; null while the socket has to wait
+     */
+    private function reportedTranslation(BrowserDeliveryTarget $target): ?TabTranslationDecision
+    {
+        $state = $target->getClient()?->translations();
+        $decision = $this->confirmedTranslation($target, null);
+        // A copy restored behind the reported decision is as unconfirmed as a lost one.
+        if ($decision === ConnectionOrderResult::Deferred || ($decision instanceof TabTranslationDecision
+            && $this->confirmedTranslation($target, $state->confirmedRevision) === ConnectionOrderResult::Deferred)) {
+            $state->listsOwed = true;
+            $this->awaitTranslationCopy($target);
+            return null;
+        }
+        // The walk of the handshake still on its way serves the joins it finds owing a list.
+        return $decision instanceof TabTranslationDecision && $state->pending === null
+            && ($decision->revision === null || $decision->revision === $state->confirmedRevision) ? $decision : null;
+    }
+
+    /**
+     * @param SignalRouter $router Original socket master's membership registry
+     * @param BrowserDeliveryTarget $target Exact local socket whose copy has just been confirmed
+     * @param Generator<int|string, ?GroupSubscription> $entries Joins of this socket alone
+     * @return Generator<int, void> One visit per join, stopping for a decision or a copy still on its way
+     */
+    private function sendOwedGroupLists(SignalRouter $router, BrowserDeliveryTarget $target, Generator $entries): Generator
+    {
+        foreach ($entries as $group => $entry) {
+            if ($router !== Hilos::$sr) {
+                return;
+            }
+            if ($entry?->translations->listOwed) {
+                $decision = $this->reportedTranslation($target);
+                if ($decision?->revision === null) {
+                    return;
+                }
+                $this->requestTranslatedGroupRefresh($router, $target, $decision, $group, $entry);
+            }
+            yield;
+        }
+    }
+
+    /**
+     * Gives one join of a translated group the content of its own reader. The browser never gets the editions themselves.
+     *
+     * Each update begins a new edition of the join's answer, so only the newest content leaves the socket's queue.
+     *
+     * @param SignalDispatch $dispatch Original update, whose editions are indexed once for all its recipients
+     * @param SignalDTO $signal Update of the whole group
+     * @param string $group Full group name
+     * @param Destination $destination One recipient captured from the group
+     * @return Generator<int, void> Bounded physical delivery, empty for a join that has to wait or ask
+     * @throws InvalidArgumentException When the answer cannot be named or numbered
+     */
+    private function translatedGroupDelivery(SignalDispatch $dispatch, SignalDTO $signal, string $group, Destination $destination): Generator
+    {
+        if (!$dispatch->framePrepared) {
+            $dispatch->framePrepared = true;
+            $update = $signal->data instanceof WebSocketSignalData ? $signal->data->data : null;
+            if ($update instanceof TranslatedGroupSignalData) {
+                $dispatch->translatedGroup = new TranslatedGroupFrames($signal, $group, $update);
+            } else {
+                Logger::error("Translated group update dropped: {$signal->signalName->getName()} for {$group} carries no editions");
+            }
+        }
+        $router = Hilos::$sr;
+        $frames = $dispatch->translatedGroup;
+        $entry = $destination instanceof WebSocketDestination && $router->isCurrentClientDestination($destination)
+            ? $destination->subscription : null;
+        if ($frames === null || !$entry instanceof GroupSubscription || $entry->translations === null) {
+            return;
+        }
+
+        $target = $entry->target;
+        $translations = $entry->translations;
+        $translations->beginEdition();
+        $decision = $this->reportedTranslation($target);
+        if ($decision === null) {
+            $translations->listOwed = true;
+            return;
+        }
+        if (!$frames->serves($decision)) {
+            // The tab still stands on a language or locale whose row is gone.
+            $this->requestTranslatedGroupRefresh($router, $target, $decision, $group, $entry);
+            return;
+        }
+        $answersJoin = $decision->revision === null || $translations->answeredRevision !== $decision->revision;
+        $frame = $frames->frame($decision, $answersJoin, $this->prepareSignalFrame(...));
+        if ($frame === null) {
+            return;
+        }
+        $translations->answered = true;
+        $translations->listOwed = false;
+        $generation = $entry->membershipGeneration;
+        $operationId = $entry->groupOperationId;
+        // The join outlives changes to its parameters and to the page, and its delivery state names it exactly.
+        $current = static fn (): bool => Hilos::$sr === $router
+            && $router->confirmedGroupDestination($target, $group, $generation, $operationId)?->subscription->translations === $translations;
+        yield from $this->walkTargetClientFrame(
+            $dispatch, $target,
+            $frame->withGroupAuthority($current)->withTranslation($this->translationDelivery($target, $decision->revision, $group, $entry)),
+            null,
+        );
     }
 
     /**
@@ -1170,11 +1297,13 @@ trait DaemonGroupOperationsTrait
         $router = Hilos::$sr;
         $generation = $entry?->membershipGeneration;
         $group = $entry?->translations;
+        $edition = $group?->edition;
         $check = static function (bool $writing) use (
-            $owner, $target, $revision, &$generation, $group, $name, $entry, $router, $admission,
+            $owner, $target, $revision, &$generation, $group, $edition, $name, $entry, $router, $admission,
         ): ConnectionOrderResult {
             $master = $owner->get();
-            if ($master === null || $router !== Hilos::$sr || ($group !== null && ($group->requestedRevision > $revision
+            if ($master === null || $router !== Hilos::$sr || ($group !== null && ($group->edition !== $edition
+                || $group->requestedRevision > $revision
                 || ($group->deliveredRevision !== null && $group->deliveredRevision >= $revision) || $group->queuedRevision > $revision))) {
                 return ConnectionOrderResult::Stale;
             }
@@ -1198,7 +1327,7 @@ trait DaemonGroupOperationsTrait
             }
             // The first answer may arrive after the initial walk skipped this still-unanswered join.
             if ($entry !== null && $target->getClient()->translations()->confirmedRevision === $decision->revision) {
-                $master->requestStringsRefresh($router, $target, $decision, $name, $entry);
+                $master->requestTranslatedGroupRefresh($router, $target, $decision, $name, $entry);
             }
             return ConnectionOrderResult::Stale;
         };
@@ -1213,15 +1342,16 @@ trait DaemonGroupOperationsTrait
      * @param int $generation Original membership generation
      * @param string $operationId Admission whose request failed
      * @param int $revision Original decision behind the request
+     * @param int $edition Content the request asked for, retired once a newer list reached the join
      * @throws InvalidArgumentException When the refusal cannot be named or numbered
      */
-    private function refuseStringsRefresh(
-        BrowserDeliveryTarget $target, string $group, int $generation, string $operationId, int $revision,
+    private function refuseTranslatedGroupRefresh(
+        BrowserDeliveryTarget $target, string $group, int $generation, string $operationId, int $revision, int $edition,
     ): void {
         $router = Hilos::$sr;
         $entry = $router?->confirmedGroupDestination($target, $group, $generation, $operationId)?->subscription;
         if (!$entry instanceof GroupSubscription || $entry->translations?->requestedRevision !== $revision
-            || $entry->translations->queuedRevision >= $revision) {
+            || $entry->translations->edition !== $edition || $entry->translations->queuedRevision >= $revision) {
             return;
         }
         $decision = TabTranslationDecision::capture($target->acceptKey);

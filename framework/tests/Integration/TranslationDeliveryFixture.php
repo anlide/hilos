@@ -40,7 +40,7 @@ use Hilos\Core\Sync\DTO\RtSyncCreatedSignalData;
 use Hilos\Core\Sync\DTO\RtSyncUpdatedSignalData;
 use Hilos\Groups\AbstractHilosStringsGroup;
 use Hilos\Hilos;
-use Hilos\I18n\DTO\StringsRefreshSignalData;
+use Hilos\I18n\DTO\TranslatedGroupRefreshSignalData;
 use Hilos\I18n\Library\I18nLibraryAgent;
 use Hilos\I18n\Library\I18nLibraryAgentDaemon;
 use Hilos\I18n\Translation\TabTranslationDecision;
@@ -80,7 +80,7 @@ final class TranslationDeliveryFixture extends WorkerManager
     private readonly ?BrowserContext $previousBrowser;
 
     /**
-     * @param I18nLibraryAgent $library Owner of both the fixture pages and the strings group
+     * @param I18nLibraryAgent $library Owner of both the fixture pages and the translated groups
      * @param ?BrowserContext $browser Optional page access policy
      */
     public function __construct(private readonly I18nLibraryAgent $library, ?BrowserContext $browser = null)
@@ -144,7 +144,7 @@ final class TranslationDeliveryFixture extends WorkerManager
 
     /**
      * @param string $key Socket that requested the group
-     * @param string $group Full catalog address
+     * @param string $group Full group name; only a strings group leaves a first-use record
      * @return Closure(): SignalDTO Resume the owner when it receives the socket's actual receipt
      */
     public function startJoin(string $key, string $group): Closure
@@ -163,8 +163,8 @@ final class TranslationDeliveryFixture extends WorkerManager
         Assert::assertNotNull($receipt->groupOperationId);
 
         return function () use ($key, $group, $frame, $order, $receipt, $generation): SignalDTO {
-            [, $catalogKey] = explode(':', $group, 2);
-            $first = !isset(Hilos::$rt->hilosUsedStringGroups[$catalogKey]);
+            $catalogKey = explode(':', $group, 2)[1] ?? null;
+            $first = $catalogKey !== null && !isset(Hilos::$rt->hilosUsedStringGroups[$catalogKey]);
             ExecutionContext::run($frame, static fn () => ($order->complete)($receipt->groupResult, $receipt->groupOperationId));
             if ($first) {
                 $mark = Hilos::$sr->getNextQueuedSignal();
@@ -214,6 +214,8 @@ final class TranslationDeliveryFixture extends WorkerManager
             } elseif ($signal->data instanceof WebSocketSignalData && $signal->data->data instanceof HandshakeResponseSignalData
                 && isset($this->pairs()[$signal->data->targetAcceptKey])) {
                 $this->send($signal);
+            } elseif ($signal->signalType->getType() === SignalTypeConstants::WS_GROUP) {
+                $this->onMaster(fn () => $this->sockets->router->queueWorkerSignal($signal, null));
             }
         }
         Assert::assertSame([], Hilos::$browser->flushToSignalRouter());
@@ -236,10 +238,10 @@ final class TranslationDeliveryFixture extends WorkerManager
             Assert::assertInstanceOf(DaemonAgentMessageDTO::class, $request);
             Assert::assertSame($this->library->getId(), $request->agentId);
             Assert::assertNotNull($request->deliveryId);
-            Assert::assertSame(HilosSignalConstants::HILOS_STRINGS_REFRESH, $request->signal->signalName->getName());
+            Assert::assertSame(HilosSignalConstants::HILOS_TRANSLATED_GROUP_REFRESH, $request->signal->signalName->getName());
             Assert::assertInstanceOf(AgentSignalData::class, $request->signal->data);
             $data = $request->signal->data->data;
-            Assert::assertInstanceOf(StringsRefreshSignalData::class, $data);
+            Assert::assertInstanceOf(TranslatedGroupRefreshSignalData::class, $data);
             $this->dispatchToLibrary($request, $data->acceptKey);
             $answer = $this->groupAnswer($data->acceptKey, $data->group, $data->membershipGeneration, $data->groupOperationId);
             Assert::assertSame($data->translationRevision, $answer->data->data->translationRevision);
