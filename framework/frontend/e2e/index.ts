@@ -330,6 +330,31 @@ export {
   type AnalyticsVisitReadyResult,
   type AnalyticsVisitWaitingResult,
 } from './analytics.js'
+export {
+  AnalyticsVisitCommandRefusedError,
+  DIRECT_ANALYTICS_ENTRY_SOURCE,
+  createIsolatedVisitSession,
+  dropWebSocketConnection,
+  readHandshakeResponseIdentity,
+  startImpersonation,
+  stopImpersonation,
+  type AnalyticsVisitAccountOptions,
+  type AnalyticsVisitConnectionDropRequest,
+  type AnalyticsVisitExpectedIdentity,
+  type AnalyticsVisitFixtureCommandChannel,
+  type AnalyticsVisitSessionIdentity,
+  type DroppedWebSocketConnection,
+  type IsolatedVisitSession,
+  type IsolatedVisitSessionOptions,
+  type IsolatedVisitTab,
+  type RecordVisitActionOptions,
+  type StandaloneVisitPageOptions,
+  type StartedImpersonation,
+  type StartImpersonationRequest,
+  type StoppedImpersonation,
+  type StopImpersonationRequest,
+  type WaitAnalyticsVisitOptions,
+} from './analyticsVisitFixtures.js'
 
 export {
   CHANGE_LOG_PATH,

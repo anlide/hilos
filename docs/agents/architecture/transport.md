@@ -1941,7 +1941,14 @@ incoming frame proves life on its first read, including a frame held for RT.
 - The declaration is explicit, in one place in the code, and open to a
   monopolistic agent and an ordinary one alike; nothing extends it, because any
   fresh frame from the worker clears the declaration. Until that frame or the
-  close, the master offers the worker no new agent.
+  close, the master offers the worker no new agent. When a connected worker loop
+  iteration finishes without exiting while a `longOperation()` declaration is
+  still open, with no outgoing bytes written or buffered since the declaration
+  (`WorkerDaemonClient::queuedWriteOffset()` unchanged) and no pending writes or
+  deferred write turns (`WorkerDaemonClient::hasPendingWrite()` false),
+  `WorkerManager` emits and writes `worker_pong` itself so an idle worker does
+  not stay `busy` on the master; the rules for calling `longOperation()` and for
+  how the master clears `busy` do not change.
 
 The numbers are the ones the container watchdog already holds the master to:
 `MasterHeartbeat::STALE_SECONDS` and `MasterHeartbeat::STOP_GRACE_SECONDS`.
@@ -2869,7 +2876,7 @@ connection, or dropped by its receiver. **Today** says what follows.
 | `worker_registered` | lost only with the connection; the worker keeps no deadline for it | `unguaranteed` — the connection's own first exchange | today |
 | **Worker liveness** | | | |
 | `worker_ping` | asks a quiet worker for a reply | `unguaranteed` | |
-| `worker_pong` | answers the master on the same link | `unguaranteed` | |
+| `worker_pong` | answers `worker_ping` on the same link, and clears `busy` at iteration end after a silent `longOperation()` | `unguaranteed` | |
 | `worker_long_operation` | declares an agent's silence allowance before its work starts | `reliable` | |
 | **Lifecycle orders, master to worker** | | | |
 | `agent_start` | the worker reports a completed start, including for an already started instance, or reports a refused first start. The order has no separate deadline. Worker loss ends the wait | `request` — its outcome is `agent_started` or `agent_start_failed` | today |

@@ -346,6 +346,8 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
     protected ?WorkerDaemonClient $daemonClient = null;
     /** The ordinary RT stream of the current daemon connection; a new connection is a new epoch */
     private ?RtSyncStreamChannel $rtSyncStream = null;
+    /** Daemon client write offset right after the last longOperation() declaration on this connection */
+    private ?int $declaredLongOperationWriteOffset = null;
 
     /** Shares of this worker's RT pass: the stream with the ordinary one, the arena's retirement with its own */
     private ?RtWorkScheduler $rtWork = null;
@@ -807,6 +809,8 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
                 } catch (Throwable $failure) {
                     $this->endUnit(WorkerTickUnit::ANALYTICS, self::ADDRESS_ANALYTICS_TICK, $failure);
                 }
+
+                $this->clearIdleLongOperation();
             }
 
             // Close the windows the contained-failure limiter has been counting in, so a
@@ -1087,6 +1091,7 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
         $this->daemonClient ??= new WorkerDaemonClient();
         $this->daemonClient->connect();
         $this->rtSyncStream = null;
+        $this->declaredLongOperationWriteOffset = null;
         $this->rtStreamOwed = false;
         $this->rtSnapshotsAsked = [];
         $this->rtInterestNumber = 0;
@@ -6381,6 +6386,7 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
             $this->agentSignalOutcomes = [];
             $this->localSignalFailures = [];
         } finally {
+            $this->declaredLongOperationWriteOffset = null;
             $this->cleaningUp = false;
         }
     }
@@ -6396,6 +6402,7 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
         $stream = $this->rtSyncStream;
         $this->rtSyncStream = null;
         $this->rtStreamOwed = false;
+        $this->declaredLongOperationWriteOffset = null;
         $this->rejectDeferredPageAnswers();
         $this->waitingInTurn = [];
         RtOrdinaryAdmission::consumeBy(null);
@@ -6721,10 +6728,47 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
             }
             $this->dispatchProcessSignals();
             if ($mayWrite() && !$client->hasPendingWrite()) {
+                $this->declaredLongOperationWriteOffset = $client->queuedWriteOffset();
                 return;
             }
         }
         throw new AgentException('Cannot enter a long operation after losing the daemon or starting shutdown');
+    }
+
+    /**
+     * Releases a silent long-operation declaration before the worker waits for work.
+     *
+     * The master clears busy only on a fresh frame or EOF, so an operation that queued no
+     * outgoing bytes must emit a pong frame once any deferred write turns finish.
+     */
+    private function clearIdleLongOperation(): void
+    {
+        $client = $this->daemonClient;
+        if ($this->declaredLongOperationWriteOffset === null || $this->shouldExit || $client === null || !$client->isConnected()) {
+            $this->declaredLongOperationWriteOffset = null;
+            return;
+        }
+        if ($client->queuedWriteOffset() !== $this->declaredLongOperationWriteOffset) {
+            $this->declaredLongOperationWriteOffset = null;
+            return;
+        }
+        if ($client->hasPendingWrite()) {
+            return;
+        }
+
+        $this->declaredLongOperationWriteOffset = null;
+        $client->send(new WorkerPongDTO());
+        try {
+            $client->write();
+        } catch (SocketException $e) {
+            if (!$client->isConnected()) {
+                $this->logError('Connection to daemon lost: ' . $e->getMessage());
+                $this->shouldExit = true;
+                $this->retireDaemonRtStream();
+                return;
+            }
+            $this->logError('Daemon client error: ' . $e->getMessage());
+        }
     }
 
     /**

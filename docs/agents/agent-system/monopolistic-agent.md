@@ -62,7 +62,11 @@ open, the host refuses a [planned move](../architecture/daemon-lifecycle.md#what
 of any agent on that worker.
 
 The first fresh frame the master receives from the worker clears the
-declaration. It cannot be extended. After 60 seconds of silence without a
+declaration. It cannot be extended. If a declared step finishes without writing
+or buffering any outgoing bytes to the master and no pending write turns remain
+at the end of a connected, non-exiting worker loop iteration, `WorkerManager`
+emits and writes `worker_pong` itself so the declaration clears right away.
+After 60 seconds of silence without a
 declaration or 60 seconds past its deadline, the master sends SIGTERM. If the
 worker is still running 5 seconds later, the master sends SIGKILL. Replacement
 follows the ordinary [worker loss path](../architecture/worker-lifecycle.md#pulse-and-a-silent-worker).

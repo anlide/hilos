@@ -2157,6 +2157,71 @@ const updated = await waitAnalyticsVisit(expect, sendCommand, {
 })
 ```
 
+For live multi-tab, reconnect, account-transition and takeover visit scenarios,
+use the isolated browser visit helpers rather than hand-wiring browser contexts,
+socket observers or teardown:
+
+- **Command wrappers** (`framework/frontend/scripts/analyticsVisitFixtures.mjs`,
+  re-exported from `framework/frontend/e2e/analyticsVisitFixtures.ts` and
+  `framework/frontend/e2e/index.ts`): `dropWebSocketConnection`
+  (`test:connection:drop`), `startImpersonation` (`impersonate:start`),
+  `stopImpersonation` (`impersonate:stop`), and
+  `AnalyticsVisitCommandRefusedError` (distinguishing a definite daemon refusal
+  from a lost, timed-out or indeterminate reply). Every wrapper validates exact
+  request and reply shapes and rejects with fixed constant messages so accept
+  keys, session tokens, user ids and raw channel errors never leak into logs.
+- **E2E session and tab helpers**
+  (`framework/frontend/e2e/analyticsVisitFixtures.ts`, re-exported from
+  `framework/frontend/e2e/index.ts`):
+  - `createIsolatedVisitSession(expect, browser, cleanup, options?)` opens a
+    fresh `BrowserContext` with empty `storageState`, seeds distinct per-session
+    accounts `userA` and admin `adminB` via `seedTestUser` and `setAdmin`
+    (without force-purging existing accounts or sessions), and registers LIFO
+    teardown on `TestCleanupScope`.
+  - `IsolatedVisitSession` provides `openStandalonePage` (pre-arming entry and
+    socket watchers, capturing the first-admitted `entryKey` via
+    `analyticsVisitEntryKey` before rotation, confirming initial
+    `handshake_response` identity, and closing prior tabs after readiness unless
+    `keepPreviousOpen: true`), `bindAdminPage`, `expectIdentity`,
+    `expectAdminReady` (confirming `adminB` without impersonation and
+    `nav-admin` `data-access="full"`), `startImpersonation`,
+    `stopImpersonation`, `confirmAdminRestored` (for UI `impersonation-stop`,
+    waiting for the rotated socket and retiring deferred command recovery),
+    `dropConnection` (`test:connection:drop` by `acceptKey`, or
+    `mode: 'liveness'` over `test:connection:liveness` via
+    `bringLivenessMomentToNow` on a single open tab, proving old-socket closure,
+    a new welcomed socket with expected identity and page readiness), and
+    `waitVisit` (wrapping `waitAnalyticsVisit`).
+  - `IsolatedVisitTab` exposes `entryKey` captured before rotation,
+    `socketsOpened()`, `currentConfirmedIdentity()`, `expectedAction`,
+    `recordAction` (requiring the original admitted socket, or waiting for a
+    healthy live socket when `allowsSessionRotation: true`), and `close()`.
+  - `readHandshakeResponseIdentity` validates `entities.currentUser` and
+    `entities.impersonatedBy` on `handshake_response` frames, and
+    `DIRECT_ANALYTICS_ENTRY_SOURCE` supplies the direct arrival source with all
+    six fields null.
+- **Cleanup contract:** `startImpersonation` registers conditional
+  `impersonate:stop` recovery on `cleanup.defer` *before* sending
+  `impersonate:start`, and state-changing command calls
+  (`seedTestUser`/`setAdmin`, `bindTestSession`, `startImpersonation`,
+  `stopImpersonation`, `dropConnection`) run inside `cleanup.run(...)` so
+  teardown awaits in-flight operations before running.
+  Definite start refusals mark recovery `not_started`; an active takeover calls
+  `impersonate:stop` with the live session token and verifies restored `adminB`
+  identity and full `nav-admin` access; an uncertain start reply (lost, timed
+  out or malformed) opens a fresh confirmed tab within the standard poll window
+  to check for a late takeover, stops it with the live cookie token if observed,
+  and fails cleanup if the start outcome remains unconfirmed. Remaining
+  watchers, tabs and the browser context always close in LIFO order even on
+  failure.
+- **Real-time and timeout discipline:** keep live visit scenarios strictly under
+  real-time polling with no minute wait, no `waitForTimeout`, no `test.slow()`,
+  and no raised `waitAnalyticsVisit` timeouts. PMD's live scenario in
+  `demo/pmd/tests/e2e/tests/analytics-browser-session.spec.ts` extends `test`
+  locally with `cleanupFixtures` (`visitTest`) to prove overlapping tabs,
+  `test:connection:drop` reconnect, nested interrupted-takeover cleanup, and six
+  distinct published visits in one browser session.
+
 Solar's React `analytics.spec.ts` uses the shared Overview helper with the
 `'react'` kit, keeps the snapshot oracle and carries the count links — each
 opens Browser sessions on its own period, and Period, Reset, F5, Back and

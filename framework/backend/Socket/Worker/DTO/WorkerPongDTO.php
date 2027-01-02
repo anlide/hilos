@@ -8,7 +8,7 @@ use Hilos\Constants\WorkerConstants;
 use Hilos\Socket\DeliveryClass;
 use Hilos\Socket\Worker\WorkerDTO;
 
-/** Answers the master's liveness question on the same connection. */
+/** Answers the master's liveness question and clears a silent long operation at iteration end on the same connection. */
 final class WorkerPongDTO extends WorkerDTO
 {
     public const string MESSAGE_TYPE = WorkerConstants::MESSAGE_WORKER_PONG;

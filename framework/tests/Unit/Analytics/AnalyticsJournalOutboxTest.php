@@ -272,6 +272,121 @@ final class AnalyticsJournalOutboxTest extends TestCase
     }
 
     /**
+     * Identity boundary events leave at once, including right after a browser-session rename resets the interval.
+     *
+     * @param string $eventKind Identity boundary event kind
+     * @param ?int $subjectUserId Subject account under takeover, or null
+     * @param bool $afterRename Whether a browser-session rename already flushed and reset the interval
+     */
+    #[DataProvider('identityBoundaryEvents')]
+    public function testIdentityBoundaryPersonEventsFlushWithoutWaitingForTheSecond(
+        string $eventKind,
+        ?int $subjectUserId,
+        bool $afterRename,
+    ): void {
+        $collector = new AnalyticsCollector();
+        $token = 'token-after';
+        if ($afterRename) {
+            $collector->renameBrowserSession('token-before', $token);
+            $this->assertSame([[AnalyticsJournalRecord::TYPE_BROWSER_SESSION_RENAME]], array_map(
+                static fn(array $batch): array => array_column($batch, 't'),
+                $this->batches(),
+            ));
+        }
+
+        $collector->logPersonEvent(new AnalyticsPersonEvent(
+            $token, 42, $subjectUserId, 7, $eventKind, null, null, null, '127.0.0.1', self::T0,
+        ));
+
+        $batches = $this->batches();
+        $this->assertCount(1, $batches);
+        $this->assertCount(1, $batches[0]);
+        $record = $batches[0][0];
+        $this->assertSame(AnalyticsJournalRecord::TYPE_PERSON_EVENT, $record['t']);
+        $this->assertSame($eventKind, $record['eventKind']);
+        $this->assertSame(42, $record['userId']);
+        $this->assertSame($subjectUserId, $record['subjectUserId']);
+        $this->assertSame($token, $record['sessionToken']);
+    }
+
+    /** @return iterable<string, array{string, ?int, bool}> Identity boundary events with optional takeover subject and prior rename */
+    public static function identityBoundaryEvents(): iterable
+    {
+        yield 'sign_in' => [AnalyticsPersonEvent::SIGN_IN, null, false];
+        yield 'sign_out' => [AnalyticsPersonEvent::SIGN_OUT, null, false];
+        yield 'takeover_start' => [AnalyticsPersonEvent::TAKEOVER_START, 99, false];
+        yield 'takeover_stop' => [AnalyticsPersonEvent::TAKEOVER_STOP, 99, false];
+        yield 'sign_in after rename' => [AnalyticsPersonEvent::SIGN_IN, null, true];
+        yield 'sign_out after rename' => [AnalyticsPersonEvent::SIGN_OUT, null, true];
+        yield 'takeover_start after rename' => [AnalyticsPersonEvent::TAKEOVER_START, 99, true];
+        yield 'takeover_stop after rename' => [AnalyticsPersonEvent::TAKEOVER_STOP, 99, true];
+    }
+
+    /**
+     * Ordinary person events stay buffered until flush, and non-positive actors neither record nor flush.
+     */
+    public function testOrdinaryPersonEventsStayInTheOutboxUntilFlush(): void
+    {
+        $collector = new AnalyticsCollector();
+        $collector->logPersonEvent(new AnalyticsPersonEvent(
+            'token', 42, null, 7, AnalyticsPersonEvent::PAGE_OPEN, null, 'home', ['tab' => 'main'], '127.0.0.1', self::T0,
+        ));
+        $collector->logPersonEvent(new AnalyticsPersonEvent(
+            'token', 42, null, 7, AnalyticsPersonEvent::PAGE_UPDATE, null, 'home', ['tab' => 'details'], '127.0.0.1', self::T0 + 1,
+        ));
+        $collector->logPersonEvent(new AnalyticsPersonEvent(
+            'token', 42, null, 7, AnalyticsPersonEvent::ACTION, 'send', null, null, '127.0.0.1', self::T0 + 2, self::USER_ACTION_KEY,
+        ));
+        $collector->logPersonEvent(new AnalyticsPersonEvent(
+            'token', 0, null, 7, AnalyticsPersonEvent::SIGN_OUT, null, null, null, '127.0.0.1', self::T0 + 3,
+        ));
+        $collector->logPersonEvent(new AnalyticsPersonEvent(
+            'token', -1, null, 7, AnalyticsPersonEvent::SIGN_OUT, null, null, null, '127.0.0.1', self::T0 + 4,
+        ));
+
+        $this->assertSame([], $this->batches());
+
+        $collector->flush();
+        $batches = $this->batches();
+        $this->assertCount(1, $batches);
+        $this->assertSame([
+            AnalyticsPersonEvent::PAGE_OPEN,
+            AnalyticsPersonEvent::PAGE_UPDATE,
+            AnalyticsPersonEvent::ACTION,
+        ], array_column($batches[0], 'eventKind'));
+        $this->assertSame([
+            AnalyticsJournalRecord::TYPE_PERSON_EVENT,
+            AnalyticsJournalRecord::TYPE_PERSON_EVENT,
+            AnalyticsJournalRecord::TYPE_PERSON_EVENT,
+        ], array_column($batches[0], 't'));
+    }
+
+    /**
+     * Under the freeze an identity boundary event queues no frame and counts one restore loss.
+     */
+    public function testIdentityBoundaryPersonEventUnderFreezeCountsSingleRestoreLossWithoutFlushing(): void
+    {
+        $this->freeze(ProtectedModeRuntime::PHASE_ACTIVE);
+        $collector = new AnalyticsCollector();
+        $collector->logPersonEvent(new AnalyticsPersonEvent(
+            'token', 42, null, 7, AnalyticsPersonEvent::SIGN_OUT, null, null, null, '127.0.0.1', self::T0,
+        ));
+
+        $this->assertSame([], $this->frames());
+
+        $this->freeze(ProtectedModeRuntime::PHASE_VERIFYING);
+        $collector->flush();
+
+        $frames = $this->frames();
+        $this->assertCount(1, $frames);
+        $this->assertSame([], $frames[0]->lines);
+        $this->assertSame(0, $frames[0]->events);
+        $this->assertCount(1, $frames[0]->losses);
+        $this->assertSame(AnalyticsLossReason::RESTORE, $frames[0]->losses[0]->reason);
+        $this->assertSame(1, $frames[0]->losses[0]->events);
+    }
+
+    /**
      * @throws InvalidArgumentException When a batch cannot be named
      */
     public function testABatchLeavesOnceASecond(): void

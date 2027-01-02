@@ -59,6 +59,14 @@ final class AnalyticsCollector
         HilosAgentType::HILOS_ANALYTICS_VISITS,
     ];
 
+    /** @var list<string> Identity boundary events that flush immediately */
+    private const array IDENTITY_BOUNDARY_EVENTS = [
+        AnalyticsPersonEvent::SIGN_IN,
+        AnalyticsPersonEvent::SIGN_OUT,
+        AnalyticsPersonEvent::TAKEOVER_START,
+        AnalyticsPersonEvent::TAKEOVER_STOP,
+    ];
+
     private readonly AnalyticsJournalOutbox $outbox;
 
     /** @var array<string, ?AnalyticsOpenPage> WebSocket accept key to its open page, or null */
@@ -214,6 +222,10 @@ final class AnalyticsCollector
     /**
      * Records an event attributed to an authenticated person.
      *
+     * Identity boundaries (`sign_in`, `sign_out`, `takeover_start`, `takeover_stop`) flush immediately
+     * like {@see self::renameBrowserSession()}; `page_open`, `page_update`, and `action` wait for the
+     * one-second batch interval.
+     *
      * @param AnalyticsPersonEvent $event Event with its actor resolved at the source
      */
     public function logPersonEvent(AnalyticsPersonEvent $event): void
@@ -223,6 +235,9 @@ final class AnalyticsCollector
         }
 
         $this->record(AnalyticsJournalRecord::personEvent($event), null);
+        if (in_array($event->eventKind, self::IDENTITY_BOUNDARY_EVENTS, true)) {
+            $this->flush();
+        }
     }
 
     /**

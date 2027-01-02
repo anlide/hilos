@@ -394,6 +394,16 @@ class WorkerDaemonClient extends AbstractSocket
     }
 
     /**
+     * Monotonic count of bytes already handed to the socket or waiting in the write buffer.
+     *
+     * @return int Byte offset on the current daemon connection
+     */
+    public function queuedWriteOffset(): int
+    {
+        return $this->writePosition + strlen($this->writeBuffer);
+    }
+
+    /**
      * Wait until the socket takes more bytes, no longer than the given time.
      *
      * Returns either way - ready or out of time - and writes nothing: the caller

@@ -73,7 +73,11 @@ every process, including master ── Hilos::$ac ──► AnalyticsJournalOutb
   (`WorkerManager::cleanup()` sends it with the stop hooks' frames). The master
   queues its batch through its signal router, which `dispatchSignals()` delivers
   to the journal agent of that same node.
-  A browser-session rename flushes at once. New action and signal bodies and
+  A browser-session rename flushes at once. The four identity boundary events
+  (`sign_in`, `sign_out`, `takeover_start`, `takeover_stop`) recorded through
+  `AnalyticsCollector::logPersonEvent()` also flush at once when the event
+  carries a positive `userId`, while `page_open`, `page_update`, and `action`
+  person events stay on the one-second outbox batching. New action and signal bodies and
   arbitrary API request parameters are discarded at the source
   ([../signals/dto-convention.md](../signals/dto-convention.md)): the file on the
   node's disk is storage too. An append frame carries the number of event
@@ -3338,6 +3342,60 @@ receipt.
   inconsistency or publication phase `failed` without a proven result returns
   `Cannot read analytics visit`. None of these error messages echo probe values,
   entry keys, action names or SQL details.
+
+Two isolated visit test helpers build on this pipeline without inserting visit
+rows by hand or leaking state between examples:
+
+- **Server-side PHP fixture** (`framework/tests/Fixtures/Analytics/`:
+  `AnalyticsVisitFixture`, `AnalyticsVisitFixtureWriter`,
+  `AnalyticsVisitFixturePlan`, `AnalyticsVisitFixtureResult`,
+  `AnalyticsVisitFixtureExpectedVisit`, `AnalyticsVisitFixtureExpectedEvent`):
+  `create()`, `createTabReconnects()`, and `createAccountTransitions()` build
+  deterministic millisecond examples in memory (overlapping tabs across two
+  nodes, token rotation, `+20 000` / `+59 999` / `+60 000` / `+60 001` ms gaps,
+  and guest/account/takeover transitions) without touching the database, disk,
+  RT or static state, and `calculate()` verifies them through
+  `AnalyticsPresenceCalculator` and `AnalyticsVisitCalculator`. `load()`,
+  `publish()`, and `prepareAndPublish()` create per-fixture users via the
+  caller's `users`-owner runner, write and read `.jsonl` files through
+  `AnalyticsJournalDirectory::readPortion()` and `AnalyticsJournalLoader`,
+  publish under one database `AnalyticsVisitAuthority` via
+  `AnalyticsVisitFixtureWriter` (which supplies the configured or explicit
+  `coveredThroughTs` over the plan's explicit `baseTs` through an external
+  coverage-provider callback such as
+  `AnalyticsVisitWriterIntegrationTestCase::proveJournal()`, also configurable
+  via `AnalyticsVisitFixture::withCoverageProvider()`, refuses to move
+  `coveredThroughTs` backwards under a usable publication, starts
+  `AnalyticsVisitPublisher::start()` without a time argument, and verifies a
+  non-null `throughLossId`), and bind expected visits to published
+  `browserSessionId`, `visitNo`, and `publishedGeneration` via
+  `AnalyticsVisitFixtureResult::bindPublishedVisits()`.
+  Repeatable idempotent `cleanup()` runs through `FixtureCleanup` (registered
+  before the first side effect and invoked on `load()`/`prepareAndPublish()`
+  failure and by default on `publish()` failure while keeping the original
+  exception): it deletes owned visit versions via ORM
+  `actions->delete()` across all six child collections (`analyticsVisitEvents`,
+  `analyticsVisitAnchors`, `analyticsVisitRecords`, `analyticsVisitHolds`,
+  `analyticsVisitUserTraces`, `analyticsVisitSlices`) before
+  `analyticsVisitSnapshots`, deletes owned raw analytics rows and newly created
+  unreferenced dictionary rows by parameterized SQL on
+  `DatabaseConnectionDefaults::PRIMARY_INDEX` without touching
+  `hilos_analytics_visit_head`, the `hilos_analytics_visit_input` guard row,
+  `hilos_analytics_journal_progress`, `Hilos::$rt`, pre-existing shared
+  dictionaries or neighboring fixtures, deletes the fixture users, and removes
+  the temporary journal directory.
+- **Browser visit helpers** (`framework/frontend/scripts/analyticsVisitFixtures.mjs`
+  for `test:connection:drop`, `impersonate:start`, and `impersonate:stop`, plus
+  `framework/frontend/e2e/analyticsVisitFixtures.ts`, re-exported from
+  `framework/frontend/e2e/index.ts`, composing `test:connection:liveness` via
+  `bringLivenessMomentToNow` and `waitAnalyticsVisit`): create an isolated
+  `BrowserContext` with per-session accounts and `TestCleanupScope` teardown
+  that registers conditional `impersonate:stop` recovery before
+  `impersonate:start`, uses the live session token and verifies restored admin
+  identity (failing cleanup if an uncertain start reply cannot be resolved),
+  and always closes observers, tabs and context; see
+  [testing-strategy.md](../frontend/testing-strategy.md) and PMD's live
+  scenario in `demo/pmd/tests/e2e/tests/analytics-browser-session.spec.ts`.
 
 `browser` is a short browser/version and operating-system label, not a raw
 User-Agent excerpt of 160 characters. An unrecognized User-Agent falls back to

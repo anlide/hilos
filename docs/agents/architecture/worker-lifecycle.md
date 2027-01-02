@@ -148,7 +148,11 @@ Replaying that frame later does not reset the count again.
 
 A [declared long operation](../agent-system/monopolistic-agent.md#timing-in-a-dedicated-worker)
 marks the whole worker busy. The master offers it no new agent until the first
-fresh frame clears the declaration or the connection closes. Without a
+fresh frame clears the declaration or the connection closes. When a connected
+worker loop iteration finishes without exiting while a declaration is still
+open, with no outgoing bytes written or buffered since it and no pending write
+turns, `WorkerManager` emits and writes `worker_pong` itself so the master
+clears `busy` right away. Without a
 declaration, the worker gets 60 seconds from its last frame. With one, it gets
 60 seconds from the declared deadline. If the master observes its timer more
 than 5 seconds late, it restarts the silence count. Once it sends SIGTERM, the
